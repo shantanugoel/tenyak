@@ -103,5 +103,27 @@ fn main() {
             "with this plan, {} more full-context ({}-token) sequences fit",
             extra_seqs, max_len
         );
+
+        // Projection only, NOT implemented: an NVFP4 KV cache would hold the
+        // attention KV at 4 bits plus a per-16-element scale (~4.5 bits per
+        // element) instead of bf16's 16.  The pooled indexer keys stay bf16,
+        // since they are 32x smaller per token and the indexer reads them
+        // directly.
+        let kv_per_token =
+            (state.n_full * 2 * tc.num_key_value_heads * tc.head_dim() * 2) as f64;
+        let idx_per_token = (state.n_full * tc.indexer_head_dim * 2) as f64
+            / tc.indexer_compress_ratio.max(1) as f64;
+        let nvfp4_per_token = kv_per_token * 4.5 / 16.0 + idx_per_token;
+        let state_budget = total_mem
+            .saturating_sub(weight_bytes + ws.device_bytes() as u64)
+            as f64;
+        let nvfp4_seqs =
+            (state_budget / (fixed as f64 + nvfp4_per_token * max_len as f64)).floor() as usize;
+        println!(
+            "projection, NVFP4 KV (not implemented): {:.2} KiB/token -> {nvfp4_seqs} streams at \
+             {max_len} tokens ({:.2} GiB/slot)",
+            nvfp4_per_token / 1024.0,
+            (fixed as f64 + nvfp4_per_token * max_len as f64) / (1024.0 * 1024.0 * 1024.0)
+        );
     }
 }
