@@ -63,6 +63,39 @@ the wrong way under autotuning (128 -> 146 ms), so cuBLASLt cannot do better
 than ~10.7 TFLOP/s on the `[T,8192]x[8192,256]` shape and a custom kernel is the
 only route there.
 
+**See `docs/RESEARCH.md` for a full survey.** Its most load-bearing findings:
+
+* **Decode DeltaNet is not the target I thought.** `Stage::DeltaNet` brackets the
+  whole `gdn_block`, which contains the `in_proj_qkv/z/b/a` and `out_proj` GEMMs:
+  67.4 MB/layer x 30 = 2.02 GB = 9.1 ms of the measured 10.5 ms. The recurrent
+  kernel's own floor is 0.55 ms. So DeltaNet decode is already *more* efficient
+  than the step average, not 25x off it.
+* **QSA attention prefill is memory-bound, so tensor cores will not give 5-10x.**
+  A chunk reads 2048 queries x 2 KV heads x 2051 keys x 512 B x 2 = 86 GB of KV,
+  which at 222 GB/s is 387 ms — *more* than the measured 253.6 ms, so L2 reuse is
+  already happening. At 1M the measured 323 ms/chunk is 83% of the DRAM roofline.
+  The real lever is the merged **vLLM PR #55430 tile-union**: adjacent rows'
+  selections have Jaccard ~0.9, so merge a group of queries' selections and read
+  the KV once. Measured 1.42-1.50x kernel, 1.45x in situ — worth ~80-120 ms, not
+  ~200.
+* **DeltaNet prefill is 7.5% of FMA peak with 1 CTA per SM** — 88.5 KiB of shared
+  memory forces one block per SM, only 128 of the 2048-block grid does work, and
+  `ndv=4` recomputes the `[64][64]` UT and intra matrices 4x. `cp.async`
+  vectorisation alone is measured at 2.82x on sm_120, tiling only 1.37x. Worth
+  ~190 ms.
+* **Clean negatives:** CUDA graphs are worth ~0 on our decode (500 launches x
+  ~2 us of Rust = 1 ms of CPU against a 45 ms step); L2 persistence is useless
+  against a 6.70 GB/token working set; `cudaMemAdvise` does not close the managed
+  memory gap on GB10 (165 vs 241 GB/s), so the existing loader design is right;
+  sm_121 has no wgmma/tcgen05/TMEM, so warp-level `mma.sync` is the only option;
+  `lm_head` is already at 239 GB/s.
+
+**Where the research and my own measurement disagree:** it predicts the prefill
+chunk optimum is T~8192 with a 3.5x MoE win. Measured, 4096 was best (1843
+tok/s) and 8192 was worse (1801). At chunk 4096 the MoE stage is 468 ms per call
+= 234 ms per 2048-token equivalent against 280.7 at chunk 2048, so the win is
+1.2x, not 3.5x. Trust the measurement.
+
 **The biggest single remaining prefill win is tensor cores in the QSA attention
 kernel.** `k_qsa_attn_part` is FMA with a 5-step `__shfl_xor` reduction per
 (query head, key) pair — **40 dependent shuffles per key**, which is what holds
