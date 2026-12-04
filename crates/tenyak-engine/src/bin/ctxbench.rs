@@ -1,0 +1,170 @@
+//! Long-context prefill and decode on a real checkpoint.
+//!
+//! Prefills `N` sequences to `--len` tokens in `--chunk`-token calls, printing
+//! each chunk's cost so the prefill scaling with context is visible, then runs
+//! `--decode` decode steps.  This is the full-context path: the state pool is
+//! allocated for the whole context up front, so a run here proves the memory
+//! plan as well as the speed.
+//!
+//! ```text
+//! ./target/release/ctxbench models/qwen4-35b-a3b --len 32768 --chunk 2048 --decode 8
+//! ./target/release/ctxbench models/qwen4-35b-a3b --slots 2 --len 524288 --chunk 2048
+//! ```
+
+use std::path::Path;
+use std::time::Instant;
+
+use tenyak_engine::Engine;
+use tenyak_model::Config;
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn gib(b: usize) -> f64 {
+    b as f64 / 1024.0 / 1024.0 / 1024.0
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!(
+            "usage: ctxbench <model-dir> [--slots N] [--len N] [--chunk N] [--decode N] [--repeat N]"
+        );
+        std::process::exit(2);
+    }
+    let model_dir = Path::new(&args[1]);
+    let slots: usize = arg(&args, "--slots").map(|v| v.parse().unwrap()).unwrap_or(1);
+    let len: usize = arg(&args, "--len").map(|v| v.parse().unwrap()).unwrap_or(32768);
+    let chunk: usize = arg(&args, "--chunk").map(|v| v.parse().unwrap()).unwrap_or(2048);
+    let decode: usize = arg(&args, "--decode").map(|v| v.parse().unwrap()).unwrap_or(8);
+    let repeat: usize = arg(&args, "--repeat").map(|v| v.parse().unwrap()).unwrap_or(1);
+
+    let cfg = Config::load(model_dir).expect("config");
+    let vocab = cfg.text_config.vocab_size;
+    let eos = cfg.text_config.eos_token_id().unwrap_or(0);
+
+    let t_load = Instant::now();
+    // one batched call carries `slots * chunk` rows; the pool has to hold the
+    // context *plus* the decode steps that follow it
+    let mut engine =
+        Engine::new(model_dir, slots * chunk, slots, len + decode, slots).expect("engine");
+    let load = t_load.elapsed();
+    println!(
+        "engine load: {:?}  (state {:.2} GiB, workspace {:.2} GiB, {slots} slots x {len} tokens)",
+        load,
+        gib(engine.state.device_bytes()),
+        gib(engine.ws.device_bytes()),
+    );
+
+    // deterministic, distinct per slot, never EOS during prefill
+    let stream = |slot: usize, step: usize| -> u32 {
+        ((slot * 7919 + step * 31 + 5) % (vocab - 1)) as u32
+    };
+
+    for pass in 0..repeat {
+        println!("\n=== pass {} ===", pass + 1);
+        for _ in 0..slots {
+            engine.new_sequence().expect("slot");
+        }
+
+        // ---- chunked prefill ---------------------------------------------
+        let mut logits: Vec<f32> = Vec::new();
+        let t_pre = Instant::now();
+        let mut done = 0usize;
+        let mut first_chunk_ms = 0f64;
+        let mut last_chunk_ms = 0f64;
+        while done < len {
+            let n = chunk.min(len - done);
+            let mut toks = Vec::with_capacity(slots * n);
+            let mut ids = Vec::with_capacity(slots * n);
+            for s in 0..slots {
+                for t in 0..n {
+                    toks.push(stream(s, done + t));
+                    ids.push(s);
+                }
+            }
+            let t0 = Instant::now();
+            logits = engine.forward_batch(&toks, &ids).expect("prefill chunk");
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if done == 0 {
+                first_chunk_ms = ms;
+            }
+            last_chunk_ms = ms;
+            done += n;
+            println!(
+                "  prefill {:>8} / {len}: {:>9.2} ms  ({:>8.1} tok/s, chunk {n})",
+                done,
+                ms,
+                (slots * n) as f64 / (ms / 1e3)
+            );
+        }
+        let prefill = t_pre.elapsed();
+        println!(
+            "prefill {slots} x {len} tokens: {:?}  ({:.1} tok/s overall, {:.3} ms/token)",
+            prefill,
+            (slots * len) as f64 / prefill.as_secs_f64(),
+            prefill.as_secs_f64() * 1e3 / (slots * len) as f64
+        );
+        println!(
+            "  first chunk {:.1} ms vs last chunk {:.1} ms  ({:.2}x growth over the context)",
+            first_chunk_ms,
+            last_chunk_ms,
+            last_chunk_ms / first_chunk_ms.max(1e-9)
+        );
+
+        // ---- decode ------------------------------------------------------
+        let mut next: Vec<u32> = Vec::with_capacity(slots);
+        for s in 0..slots {
+            if logits.is_empty() {
+                next.push(stream(s, len));
+            } else {
+                let row = &logits[s * vocab..(s + 1) * vocab];
+                let mut best = (0usize, f32::NEG_INFINITY);
+                for (i, x) in row.iter().enumerate() {
+                    if *x > best.1 {
+                        best = (i, *x);
+                    }
+                }
+                next.push(best.0 as u32);
+            }
+        }
+        let t_dec = Instant::now();
+        for _ in 0..decode {
+            logits = engine
+                .forward_batch(&next, &(0..slots).collect::<Vec<_>>())
+                .expect("decode");
+            for s in 0..slots {
+                if logits.is_empty() {
+                    next[s] = stream(s, len + 1);
+                } else {
+                    let row = &logits[s * vocab..(s + 1) * vocab];
+                    let mut best = (0usize, f32::NEG_INFINITY);
+                    for (i, x) in row.iter().enumerate() {
+                        if *x > best.1 {
+                            best = (i, *x);
+                        }
+                    }
+                    next[s] = best.0 as u32;
+                }
+            }
+        }
+        let dec = t_dec.elapsed();
+        let _ = eos;
+        println!(
+            "decode {decode} steps x {slots} streams at context {len}: {:?}  \
+             {:.2} ms/step, {:.1} tok/s aggregate, {:.3} ms/token",
+            dec,
+            dec.as_secs_f64() * 1e3 / decode.max(1) as f64,
+            (decode * slots) as f64 / dec.as_secs_f64(),
+            dec.as_secs_f64() * 1e3 / (decode * slots).max(1) as f64
+        );
+
+        for s in 0..slots {
+            engine.free_sequence(s);
+        }
+    }
+}
