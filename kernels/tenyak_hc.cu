@@ -567,12 +567,18 @@ __global__ __launch_bounds__(HC_NT, HU_MINB) void k_hc_up_mix(
 // it is two weight-streaming kernels.  Same rounding points as above.
 
 constexpr int HS_TG = 4;     // tokens per pass (smem holds their normed rows)
-constexpr int HS_RPB = 2;    // down/inject rows per block
+#ifndef HS_RPB_DEF
+#define HS_RPB_DEF 3
+#endif
+#ifndef HS_MINB
+#define HS_MINB 2
+#endif
+constexpr int HS_RPB = HS_RPB_DEF; // down/inject rows per block
 constexpr int HS_KIT = 4;    // K <= HS_KIT * 2048
 
 // low[t, r] (r < lowr) and inj[t, r - lowr] for this block's rows; block 0 also
 // writes inv[t, c] for k_hcs_up_mix.
-__global__ __launch_bounds__(HC_NT) void k_hcs_down(
+__global__ __launch_bounds__(HC_NT, HS_MINB) void k_hcs_down(
     const bf16 *__restrict__ x, const bf16 *__restrict__ w_norm, const bf16 *__restrict__ w_down,
     const bf16 *__restrict__ w_inj, bf16 *__restrict__ low, bf16 *__restrict__ inj,
     float *__restrict__ inv_out, int T, int h, int hc, int lowr, int nrows, float eps,
@@ -723,6 +729,17 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
         wpre[c] = (n < h && c < hc && lane * 8 < lowr)
                       ? __ldcs(reinterpret_cast<const uint4 *>(w_up + (size_t)(c * h + n) * lowr + lane * 8))
                       : make_uint4(0, 0, 0, 0);
+    // x, inv and the norm weight for every (token, stream) this warp needs,
+    // one per lane (lane = 4 t + c), so the epilogue does not wait on them
+    float xpre = 0.f, ivpre = 0.f, w1pre = 0.f;
+    if (n < h) {
+        const int tt = lane >> 2, cc = lane & 3;
+        if (tt < T && cc < hc) {
+            xpre = to_f(x[(size_t)tt * K + (size_t)cc * h + n]);
+            ivpre = inv[(size_t)tt * hc + cc];
+        }
+        if (lane < hc) w1pre = 1.f + to_f(w_norm[(size_t)lane * h + n]);
+    }
     for (int i = tid * 8; i < T * lowr; i += HC_NT * 8)
         *reinterpret_cast<uint4 *>(sL + i) = *reinterpret_cast<const uint4 *>(low + i);
     __syncthreads();
@@ -751,7 +768,7 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
                 for (int q = 0; q < 8; ++q) d[t] += wf[q] * to_f(lb[q]);
             }
         }
-        const float w1 = 1.f + to_f(w_norm[(size_t)c * h + n]);
+        const float w1 = __shfl_sync(0xffffffffu, w1pre, c);
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
             if (t >= T) break;
@@ -760,8 +777,9 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
             for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
             const bf16 mw = to_b(v);
             const bf16 gate = to_b(1.f / (1.f + expf(-to_f(mw))));
-            const float xv = to_f(x[(size_t)t * K + (size_t)c * h + n]);
-            const bf16 nv = to_b((xv * inv[(size_t)t * hc + c]) * w1);
+            const float xv = __shfl_sync(0xffffffffu, xpre, t * 4 + c);
+            const float ivv = __shfl_sync(0xffffffffu, ivpre, t * 4 + c);
+            const bf16 nv = to_b((xv * ivv) * w1);
             accm[t] += to_f(to_b(to_f(gate) * to_f(nv)));
         }
     }
@@ -790,7 +808,9 @@ extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *
     if (!ty_hc_small_ok(T, h, hc, lowr)) return -1;
     cudaStream_t st = (cudaStream_t)stream;
     const int nrows = lowr + (w_inj ? hc : 0);
-    const size_t sm1 = (size_t)HS_TG * hc * h * sizeof(bf16);
+    // only as many token rows as this call has: at T = 1 a 4-token buffer
+    // (64 KB) allowed one block per SM and the 130 blocks ran in 3 waves
+    const size_t sm1 = (size_t)(T < HS_TG ? T : HS_TG) * hc * h * sizeof(bf16);
     static size_t attr1 = 0;
     if (sm1 > attr1) {
         TY_CHECK(cudaFuncSetAttribute(k_hcs_down, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm1));

@@ -143,6 +143,11 @@ fn main() {
     let seld = up_i(&idx);
     let (o_fma, ms_fma) = run(&seld, "fma", bench);
     let (o_tc, ms_tc) = run(&seld, "tc", bench);
+    // the split-KV combine (small T): two-pass (default) vs the serial online one
+    std::env::set_var("TENYAK_QSA_COMB", "online");
+    let (o_onl, ms_onl) = run(&seld, "fma", bench);
+    std::env::remove_var("TENYAK_QSA_COMB");
+    println!("fma with online combine {ms_onl:.3} ms vs two-pass {ms_fma:.3} ms");
     let flops = (t * hq * w * d * 4) as f64;
     println!(
         "ctx {ctx} T {t}: fma {ms_fma:.2} ms ({:.2} TFLOP/s nominal)   tc {ms_tc:.2} ms ({:.2} TFLOP/s nominal)  -> {:.2}x",
@@ -177,7 +182,7 @@ fn main() {
         o
     };
     let sample: Vec<usize> = (0..48).map(|i| (i * 7919 + 13) % t).chain([0, t - 1]).collect();
-    let (mut e_fma, mut e_tc, mut e_ab, mut mref) = (0f64, 0f64, 0f64, 0f64);
+    let (mut e_fma, mut e_tc, mut e_ab, mut mref, mut e_onl) = (0f64, 0f64, 0f64, 0f64, 0f64);
     for &r in &sample {
         for h in 0..hq {
             let rf = reference(&idx, r, h);
@@ -186,6 +191,7 @@ fn main() {
                 mref = mref.max(rf[i].abs());
                 e_fma = e_fma.max((o_fma[k] as f64 - rf[i]).abs());
                 e_tc = e_tc.max((o_tc[k] as f64 - rf[i]).abs());
+                e_onl = e_onl.max((o_onl[k] as f64 - rf[i]).abs());
             }
         }
     }
@@ -198,8 +204,8 @@ fn main() {
         "vs fp64 reference (sampled {} rows x {hq} heads): fma {e_fma:.3e}  tc {e_tc:.3e}  max|ref| {mref:.3e}  bf16 ulp@max {ulp:.3e}",
         sample.len()
     );
-    println!("fma vs tc, all rows: max abs {e_ab:.3e}");
-    let ok = e_tc <= 2.0 * ulp && e_tc <= 2.0 * e_fma.max(ulp);
+    println!("fma vs tc, all rows: max abs {e_ab:.3e}; fma(online combine) vs fp64 {e_onl:.3e}");
+    let ok = e_tc <= 2.0 * ulp && e_tc <= 2.0 * e_fma.max(ulp) && e_fma <= 2.0 * e_onl.max(ulp);
 
     // negative control: drop one selected group from one row -> must differ
     let mut bad = idx.clone();

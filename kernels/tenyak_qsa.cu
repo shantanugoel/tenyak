@@ -1206,7 +1206,15 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     const int max_pos = (max_groups * compress_ratio) + 1;
     int cg_max = max_pos / compress_ratio;
     if (cg_max > max_groups) cg_max = max_groups;
-    int nchunks = (cg_max + 511) / 512;
+    // TENYAK_QSA_SCORE_GPB: minimum groups per block (default 64).  It was
+    // 512, which at decode left a 2048-group (8k-token) scan on 5 of 48 SMs:
+    // 75 us per layer; the query preparation it amortises is ~1 us.
+    static int gpb = -1;
+    if (gpb < 0) {
+        const char *e = getenv("TENYAK_QSA_SCORE_GPB");
+        gpb = (e && atoi(e) > 0) ? atoi(e) : 64;
+    }
+    int nchunks = (cg_max + gpb - 1) / gpb;
     if (nchunks < 1) nchunks = 1;
     if (nchunks > 512) nchunks = 512;
     // With many queries already filling the machine, chunking buys less; cap
@@ -1849,6 +1857,63 @@ __global__ void k_qsa_attn_comb(const float *__restrict__ ws, bf16 *__restrict__
     const float inv_l = (l > 0.f) ? (1.0f / l) : 0.f;
     out[((size_t)t * Hq + hk) * D + d] = to_b(a * inv_l);
 }
+// Same combine, two-pass: the global max over the chunks first (a block
+// reduction over the per-chunk maxima in shared memory), then every chunk's
+// partial is scaled by exp(m_c - M) and summed.  The online version above
+// walks the chunks serially, and each step waits on an L2 load: at decode with
+// 86 chunks that is ~31 us for 16 heads.  Here the loads are independent and
+// unrolled.  The result is the ordinary max-subtracted softmax (the online
+// rescaling's extra roundings are gone), so it can differ from the online form
+// in the last fp32 bits.
+// grid (T, Hq), block: up to 256 threads striding over D; smem 2*nchunks floats
+__global__ void k_qsa_attn_comb2(const float *__restrict__ ws, bf16 *__restrict__ out, int T,
+                                 int Hq, int Hkv, int D, int n_rep, int nchunks) {
+    extern __shared__ float sc[]; // [nchunks] scale factors, then [nchunks] l
+    __shared__ float red[32];
+    const int t = blockIdx.x;
+    const int hk = blockIdx.y;
+    const int r = hk - (hk / n_rep) * n_rep;
+    const int kvh = hk / n_rep;
+    const int stride = n_rep * (D + 2);
+    const float *w = ws + (size_t)((t * Hkv + kvh) * nchunks) * stride;
+    float m = -INFINITY;
+    for (int c = threadIdx.x; c < nchunks; c += blockDim.x) {
+        const float mc = w[(size_t)c * stride + r];
+        sc[c] = mc;
+        sc[nchunks + c] = w[(size_t)c * stride + n_rep + r];
+        m = fmaxf(m, mc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < (blockDim.x + 31) / 32) ? red[threadIdx.x] : -INFINITY;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float M = red[0];
+    for (int c = threadIdx.x; c < nchunks; c += blockDim.x)
+        sc[c] = (sc[c] == -INFINITY) ? 0.f : expf(sc[c] - M);
+    __syncthreads();
+    float l = 0.f;
+    for (int c = 0; c < nchunks; ++c) l += sc[nchunks + c] * sc[c];
+    const float inv_l = (l > 0.f) ? (1.0f / l) : 0.f;
+    const float *wa = w + 2 * n_rep + (size_t)r * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float a = 0.f;
+#pragma unroll 8
+        for (int c = 0; c < nchunks; ++c) {
+            const float s = sc[c];
+            const float v = wa[(size_t)c * stride + d];
+            a += (s != 0.f) ? v * s : 0.f;
+        }
+        out[((size_t)t * Hq + hk) * D + d] = to_b(a * inv_l);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4b. the previous kernel, kept only as a measurement baseline
 // ---------------------------------------------------------------------------
@@ -2159,9 +2224,19 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
                   ws, T, Hq, Hkv, D, W, max_len, n_rep, scale, kpc, nchunks);
     TY_CHECK(cudaGetLastError());
 
-    const int cthreads = 64;
-    dim3 cgrid(T, Hkv * n_rep, (D + cthreads - 1) / cthreads);
-    k_qsa_attn_comb<<<cgrid, cthreads, 0, st>>>(ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
+    // TENYAK_QSA_COMB=online: the serial online-softmax combine (re-read per
+    // call, for A/B checks)
+    const char *ce = getenv("TENYAK_QSA_COMB");
+    if (ce && strcmp(ce, "online") == 0) {
+        const int cthreads = 64;
+        dim3 cgrid(T, Hkv * n_rep, (D + cthreads - 1) / cthreads);
+        k_qsa_attn_comb<<<cgrid, cthreads, 0, st>>>(ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
+    } else {
+        const int cthreads = D < 256 ? ((D + 31) / 32) * 32 : 256;
+        dim3 cgrid(T, Hkv * n_rep);
+        k_qsa_attn_comb2<<<cgrid, cthreads, 2 * nchunks * sizeof(float), st>>>(
+            ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
+    }
     TY_CHECK(cudaGetLastError());
     return 0;
 }

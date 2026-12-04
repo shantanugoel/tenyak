@@ -72,6 +72,13 @@ fn main() {
         .collect();
     sources.sort();
 
+    // TENYAK_NVCC_FLAGS: extra nvcc arguments (space separated), e.g.
+    // "-DHS_RPB_DEF=3" for a tuning sweep without editing a kernel.
+    println!("cargo:rerun-if-env-changed=TENYAK_NVCC_FLAGS");
+    let extra: Vec<String> = env::var("TENYAK_NVCC_FLAGS")
+        .map(|v| v.split_whitespace().map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+
     for src in &sources {
         println!("cargo:rerun-if-changed={}", src.display());
         let stem = src.file_stem().unwrap().to_string_lossy().to_string();
@@ -92,6 +99,7 @@ fn main() {
                 "-o",
                 obj.to_str().unwrap(),
             ])
+            .args(&extra)
             .status()
             .expect("failed to launch nvcc");
         assert!(status.success(), "nvcc failed on {}", src.display());
