@@ -98,6 +98,45 @@ fn main() {
     let dt = t.elapsed().as_secs_f64() / iters as f64;
     println!("GPU read mapped file : {:7.3} s  {:6.1} GB/s", dt, gbps(gib, dt));
 
+    // ---- 3b. GPU read: mapped file-backed host, with transparent huge pages
+    //
+    // The mapped-file read above is ~26% slower than device memory, and that
+    // gap is what makes a zero-copy cold start unattractive: it would cost
+    // decode speed forever.  But it may not be a memory-path cost at all -- on
+    // hardware-coherent Grace the GPU walks the same page tables the CPU does,
+    // so a 4 KiB PTE per page means a TLB miss every 4 KiB.  THP is in
+    // `madvise` mode on this box, so `MADV_HUGEPAGE` on the mapping is enough,
+    // no root needed.  If this reads near device speed, cold boot stops needing
+    // to copy 67.7 GiB at all.
+    {
+        let mmap2 = unsafe { MmapOptions::new().map(&file).unwrap() };
+        let base = mmap2.as_ptr() as usize;
+        let aligned = base & !(2 * 1024 * 1024 - 1);
+        unsafe {
+            libc::madvise(aligned as *mut std::os::raw::c_void, gib + (base - aligned),
+                          libc::MADV_HUGEPAGE);
+        }
+        // touch so the huge pages are actually populated before we register
+        let mut acc: u64 = 0;
+        for i in (0..gib).step_by(4096) {
+            acc += unsafe { *(mmap2.as_ptr().add(i) as *const u8) } as u64;
+        }
+        std::hint::black_box(acc);
+        let mapped2 =
+            MappedHost::register(mmap2.as_ptr() as *mut std::os::raw::c_void, gib).unwrap();
+        sum_f32(mapped2.device_ptr() as *const f32, d_out.as_ptr() as *mut f32, n_f32, &stream)
+            .unwrap();
+        stream.sync().unwrap();
+        let t = Instant::now();
+        for _ in 0..iters {
+            sum_f32(mapped2.device_ptr() as *const f32, d_out.as_ptr() as *mut f32, n_f32, &stream)
+                .unwrap();
+        }
+        stream.sync().unwrap();
+        let dt = t.elapsed().as_secs_f64() / iters as f64;
+        println!("GPU read mapped+THP  : {:7.3} s  {:6.1} GB/s", dt, gbps(gib, dt));
+    }
+
     // ---- 4. GPU read: anonymous pinned host ----------------------------
     let mut pinned = PinnedBuf::new(gib).unwrap();
     {
