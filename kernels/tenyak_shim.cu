@@ -9,10 +9,17 @@
 //     Ct[n, m] = Wt[k, n]^T * At[k, m]
 // with transa = T, transb = N, and lda = ldb = k, ldc = n.
 
+#include <mutex>
+#include <vector>
+#include <string>
+#include <cstring>
+#include <cctype>
+#include <sys/stat.h>
 #include <cuda_runtime.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #define TY_CHECK(expr)                                                       \
@@ -42,8 +49,16 @@ extern "C" int ty_device_info(char *name, int name_len, int *cc_major,
     return 0;
 }
 
+// TENYAK_POISON=<byte> fills every fresh allocation with that byte (debug: an
+// uninitialised read then shows up as a fixed pattern, e.g. 255 -> NaN).
 extern "C" int ty_malloc(void **p, size_t bytes) {
     TY_CHECK(cudaMalloc(p, bytes));
+    static int poison = -2;
+    if (poison == -2) {
+        const char *e = getenv("TENYAK_POISON");
+        poison = e ? atoi(e) : -1;
+    }
+    if (poison >= 0 && bytes) TY_CHECK(cudaMemset(*p, poison, bytes));
     return 0;
 }
 extern "C" int ty_free(void *p) {
@@ -168,7 +183,72 @@ struct LtPlan {
     bool valid;
 };
 
-static constexpr int LT_PLAN_SLOTS = 96;
+static constexpr int LT_PLAN_SLOTS = 512;
+
+// ---- persisted autotune choices
+//
+// The timed choice between cuBLASLt candidates is noisy, so two processes can
+// pick different algorithms for one shape -- and with them a different fp32
+// summation order, which made the real forwardcheck flip between runs.  The
+// first process to tune a shape appends "m n k ws_mb index" to a cache file
+// (per GPU and cuBLASLt version); every later process reuses that index, so
+// results are reproducible on a machine.  TENYAK_LT_CACHE overrides the path,
+// TENYAK_LT_CACHE=off disables it.
+struct LtChoice { int m, n, k, ws_mb, idx; };
+static std::mutex g_lt_cache_mu;
+static std::vector<LtChoice> g_lt_cache;
+static std::string g_lt_cache_path;
+static bool g_lt_cache_loaded = false;
+
+static void lt_cache_load() {
+    if (g_lt_cache_loaded) return;
+    g_lt_cache_loaded = true;
+    const char *e = getenv("TENYAK_LT_CACHE");
+    if (e && strcmp(e, "off") == 0) return;
+    std::string path;
+    if (e && *e) {
+        path = e;
+    } else {
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        std::string dir = xdg && *xdg ? std::string(xdg) : (home ? std::string(home) + "/.cache" : "");
+        if (dir.empty()) return;
+        dir += "/tenyak";
+        mkdir(dir.c_str(), 0755);
+        cudaDeviceProp prop;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaGetDeviceProperties(&prop, dev);
+        std::string name = prop.name;
+        for (char &c : name)
+            if (!isalnum((unsigned char)c)) c = '_';
+        path = dir + "/ltplans-" + name + "-" + std::to_string((long)cublasLtGetVersion()) + ".txt";
+    }
+    g_lt_cache_path = path;
+    FILE *f = fopen(path.c_str(), "r");
+    if (!f) return;
+    LtChoice c;
+    while (fscanf(f, "%d %d %d %d %d", &c.m, &c.n, &c.k, &c.ws_mb, &c.idx) == 5) g_lt_cache.push_back(c);
+    fclose(f);
+}
+
+static int lt_cache_find(int m, int n, int k, int ws_mb) {
+    std::lock_guard<std::mutex> g(g_lt_cache_mu);
+    lt_cache_load();
+    for (const auto &c : g_lt_cache)
+        if (c.m == m && c.n == n && c.k == k && c.ws_mb == ws_mb) return c.idx;
+    return -1;
+}
+
+static void lt_cache_add(int m, int n, int k, int ws_mb, int idx) {
+    std::lock_guard<std::mutex> g(g_lt_cache_mu);
+    g_lt_cache.push_back({m, n, k, ws_mb, idx});
+    if (g_lt_cache_path.empty()) return;
+    FILE *f = fopen(g_lt_cache_path.c_str(), "a");
+    if (!f) return;
+    fprintf(f, "%d %d %d %d %d\n", m, n, k, ws_mb, idx);
+    fclose(f);
+}
 
 struct TyLt {
     cublasLtHandle_t handle;
@@ -282,8 +362,20 @@ extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
             goto cleanup;
         }
 
+        // TENYAK_LT_TUNE=0: take the heuristic's first candidate.  Timing picks
+        // can differ from process to process (noise), and with them the fp32
+        // summation order, so the timed choice is not reproducible.
+        static int tune = -1;
+        if (tune < 0) {
+            const char *e = getenv("TENYAK_LT_TUNE");
+            tune = (e && e[0] == '0') ? 0 : 1;
+        }
         int best = 0;
-        if (returned > 1) {
+        const int ws_mb = (int)(lt->workspace_bytes >> 20);
+        const int cached = (tune && returned > 1) ? lt_cache_find(m, n, k, ws_mb) : -1;
+        if (cached >= 0 && cached < returned) {
+            best = cached;
+        } else if (tune && returned > 1) {
             cudaEvent_t ev0, ev1;
             if (cudaEventCreate(&ev0) == cudaSuccess &&
                 cudaEventCreate(&ev1) == cudaSuccess) {
@@ -309,6 +401,7 @@ extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
                 }
                 cudaEventDestroy(ev0);
                 cudaEventDestroy(ev1);
+                lt_cache_add(m, n, k, ws_mb, best);
             }
         }
 

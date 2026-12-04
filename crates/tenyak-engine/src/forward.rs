@@ -43,15 +43,17 @@ use crate::workspace::Workspace;
 /// verify (k+1 rows of one slot) and a plain decode step are both well under it.
 const GDN_RECURRENT_MAX_ROWS: usize = 16;
 
-/// Rows per DeltaNet chunk.  64 is the model's `chunk_size`; the kernel uses
-/// ~88.5 KiB of shared memory at C=64, which fits only one block per SM.
-/// `TENYAK_GDN_CHUNK=32` halves the tile buffers and may fit two.
+/// Rows per DeltaNet chunk.  The model's `chunk_size` is 64, but the chunked
+/// form is exact for any chunk length (only fp32 summation order changes), and
+/// at C=32 both the pre-pass (21 vs 51 KiB of smem) and the chunk kernel (~50 vs
+/// ~90 KiB) fit two or more blocks per SM: 7.1 -> 5.7 ms per layer at T=4096
+/// (`gdncheck --chunk`).  `TENYAK_GDN_CHUNK=64` restores the model's value.
 fn gdn_chunk_rows() -> i32 {
     std::env::var("TENYAK_GDN_CHUNK")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|&c| c > 0 && c % 4 == 0 && c <= 64)
-        .unwrap_or(64)
+        .unwrap_or(32)
 }
 
 fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
@@ -295,8 +297,13 @@ impl Engine {
         );
         // The chunk path's pre-pass writes 10*C scales and two C*C UT matrices
         // per (chunk, value head), so the workspace is sized by all three.
-        let gdn_bytes =
-            kernels::gdn_chunk_workspace_bytes_ex(max_tokens, cfg.linear_num_value_heads, 64);
+        // Chunks restart at every segment: a call packing `slots` sequences has
+        // up to ceil(max_tokens/64) + slots - 1 of them.
+        let gdn_bytes = kernels::gdn_chunk_workspace_bytes_ex(
+            max_tokens + 64 * slots,
+            cfg.linear_num_value_heads,
+            64,
+        );
         let qsa_bytes = kernels::qsa_indexer_workspace_bytes(max_tokens, slots, state.max_groups);
         let moe_ws = DeviceBuf::new(moe_bytes.max(256)).map_err(|e| format!("moe ws: {e}"))?;
         let gdn_ws = DeviceBuf::new(gdn_bytes.max(256)).map_err(|e| format!("gdn ws: {e}"))?;

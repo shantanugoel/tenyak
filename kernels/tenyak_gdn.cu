@@ -48,6 +48,7 @@
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 
 #define TY_CHECK(expr)                                                       \
@@ -274,28 +275,55 @@ __device__ __forceinline__ void gemm_nt_bf16(const bf16 *__restrict__ A, int la,
 // ---------------------------------------------------------------------------
 // segment table: split the packed rows into contiguous runs of equal slot.
 // ---------------------------------------------------------------------------
-__global__ void k_gdn_scan_slots(const int *__restrict__ slot, int T, int *__restrict__ nseg,
-                                  int *__restrict__ seg_slot, int *__restrict__ seg_start,
-                                  int *__restrict__ seg_count) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    int n = 0;
-    int i = 0;
-    while (i < T) {
-        const int s = slot[i];
-        int j = i + 1;
-        while (j + 4 <= T) {
-            const int s0 = slot[j], s1 = slot[j + 1], s2 = slot[j + 2], s3 = slot[j + 3];
-            if (s0 != s || s1 != s || s2 != s || s3 != s) break;
-            j += 4;
+// One block of 1024 threads: a row starts a segment when its slot differs from
+// the previous row's; a block-wide prefix count numbers the starts.  The old
+// single-thread walk took ~0.27 ms at T=4096 (x30 layers per call).
+__global__ void __launch_bounds__(1024) k_gdn_scan_slots(const int *__restrict__ slot, int T,
+                                                         int *__restrict__ nseg,
+                                                         int *__restrict__ seg_slot,
+                                                         int *__restrict__ seg_start,
+                                                         int *__restrict__ seg_count) {
+    __shared__ int warp_tot[32];
+    __shared__ int carry;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (tid == 0) carry = 0;
+    __syncthreads();
+    for (int base = 0; base < T; base += 1024) {
+        const int r = base + tid;
+        const int st = (r < T && (r == 0 || slot[r] != slot[r - 1])) ? 1 : 0;
+        // inclusive warp scan
+        int x = st;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffff, x, o);
+            if (lane >= o) x += y;
         }
-        while (j < T && slot[j] == s) ++j;
-        seg_slot[n] = s;
-        seg_start[n] = i;
-        seg_count[n] = j - i;
-        ++n;
-        i = j;
+        if (lane == 31) warp_tot[warp] = x;
+        __syncthreads();
+        if (warp == 0) {
+            int w = warp_tot[lane];
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffff, w, o);
+                if (lane >= o) w += y;
+            }
+            warp_tot[lane] = w; // inclusive over warps
+        }
+        __syncthreads();
+        const int idx = carry + (warp ? warp_tot[warp - 1] : 0) + x - 1; // this start's index
+        if (st) {
+            seg_slot[idx] = slot[r];
+            seg_start[idx] = r;
+        }
+        __syncthreads();
+        if (tid == 0) carry += warp_tot[31];
+        __syncthreads();
     }
-    *nseg = n;
+    const int n = carry;
+    // counts from consecutive starts
+    for (int i = tid; i < n; i += 1024)
+        seg_count[i] = ((i + 1 < n) ? seg_start[i + 1] : T) - seg_start[i];
+    if (tid == 0) *nseg = n;
 }
 
 // 16-byte global->shared copy that bypasses registers, so the gather can be in
@@ -317,6 +345,36 @@ __device__ __forceinline__ void gdn_cp_async_wait() {
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 }
 
+// T' = strict_lower((I + L)^-1) for a unit-lower C x C system, L given
+// transposed (Lt[j*C + i] = L[i][j], zero for j >= i).  Column c of T is a
+// forward substitution of its own; 256/C threads share a column, each holding
+// the rows i == p (mod 256/C) in registers, and the solved x_j is broadcast by
+// a shuffle inside the column's lane group, so there is no block barrier.
+template <int C>
+__device__ __forceinline__ void gdn_inverse_cols(const float *__restrict__ Lt,
+                                                 float *__restrict__ dst, int tid, int lane) {
+    constexpr int P = GDN_BLK / C;  // threads per column (4 or 8)
+    constexpr int R = C / P;        // rows per thread
+    const int c = tid / P, p = tid % P;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = (P * r + p == c) ? 1.f : 0.f;
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+        const float xj = __shfl_sync(0xffffffff, acc[j / P], (lane & ~(P - 1)) | (j % P));
+#pragma unroll
+        for (int r = j / P; r < R; ++r) {
+            const int i = P * r + p;
+            if (i > j) acc[r] -= Lt[j * C + i] * xj;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int i = P * r + p;
+        dst[i * C + c] = (i > c) ? acc[r] : 0.f;
+    }
+}
+
 // Parallel phase of the chunked gated delta rule.
 //
 // Both UT matrices the chunk kernel needs are independent of the value-head
@@ -334,7 +392,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_prepass(
     const int *__restrict__ nseg_ptr, const int *__restrict__ seg_slot,
     const int *__restrict__ seg_start, const int *__restrict__ seg_count,
     float *__restrict__ aux_out, float *__restrict__ utk_out, float *__restrict__ utq_out,
-    int Hk, int Hv, int Dk, int C, int Hpk, int nchunks) {
+    int Hk, int Hv, int Dk, int C, int Hpk, int nchunks, int inv) {
     extern __shared__ char smem_raw[];
     float *sAux = (float *)smem_raw;              // 10 * C
     bf16 *sK = (bf16 *)(sAux + 10 * C);           // C * Dk
@@ -432,15 +490,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_prepass(
     // slower, because a plain per-element dot over shared memory loses badly to
     // the tiled path.
     float *sUTk = (float *)(sQ + (size_t)C * Dk);
-    gemm_tn_bf16(sK, Dk, sK, Dk, sUTk, C, C, C, Dk);
-    __syncthreads();
-    for (int idx = tid; idx < C * C; idx += GDN_BLK) {
-        const int t = idx / C, sq = idx - t * C;
-        const float pd = (sq <= t) ? __expf(sAux[4 * C + t] - sAux[4 * C + sq]) : 0.f;
-        const float ks = sAux[1 * C + t] * sAux[1 * C + sq];
-        utk_out[((size_t)chunk_id * Hv + hv) * C * C + idx] = sUTk[idx] * (sAux[2 * C + t] * ks * pd);
-    }
-    __syncthreads();
+    // q.k^T first: with `inv` the sQ region is reused for L^T afterwards
     gemm_tn_bf16(sQ, Dk, sK, Dk, sUTk, C, C, C, Dk);
     __syncthreads();
     for (int idx = tid; idx < C * C; idx += GDN_BLK) {
@@ -448,6 +498,38 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_prepass(
         const float pd = (sq <= t) ? __expf(sAux[4 * C + t] - sAux[4 * C + sq]) : 0.f;
         utq_out[((size_t)chunk_id * Hv + hv) * C * C + idx] =
             sUTk[idx] * (sAux[0 * C + t] * sAux[1 * C + sq] * pd);
+    }
+    __syncthreads();
+    gemm_tn_bf16(sK, Dk, sK, Dk, sUTk, C, C, C, Dk);
+    __syncthreads();
+    float *utk_dst = utk_out + ((size_t)chunk_id * Hv + hv) * C * C;
+    if (!inv) {
+        for (int idx = tid; idx < C * C; idx += GDN_BLK) {
+            const int t = idx / C, sq = idx - t * C;
+            const float pd = (sq <= t) ? __expf(sAux[4 * C + t] - sAux[4 * C + sq]) : 0.f;
+            const float ks = sAux[1 * C + t] * sAux[1 * C + sq];
+            utk_dst[idx] = sUTk[idx] * (sAux[2 * C + t] * ks * pd);
+        }
+    } else {
+        // T' = strict_lower((I + L)^-1) with L the strictly lower scaled k.k^T,
+        // which is what upstream's row loop builds before `attn + eye`; the
+        // chunk kernel then applies it as a GEMM (v_new = T @ rhs) instead of a
+        // 64-step forward substitution inside the sequential chunk walk.
+        // L is stored transposed (column j contiguous) in the dead sQ region so
+        // the row-readers of a column hit different banks.  C is 32 or 64.
+        float *Lt = (float *)sQ;
+        for (int idx = tid; idx < C * C; idx += GDN_BLK) {
+            const int t = idx / C, sq = idx - t * C;
+            float v = 0.f;
+            if (sq < t) {
+                const float pd = __expf(sAux[4 * C + t] - sAux[4 * C + sq]);
+                v = sUTk[idx] * (sAux[2 * C + t] * (sAux[1 * C + t] * sAux[1 * C + sq]) * pd);
+            }
+            Lt[sq * C + t] = v;
+        }
+        __syncthreads();
+        if (C == 64) gdn_inverse_cols<64>(Lt, utk_dst, tid, lane);
+        else gdn_inverse_cols<32>(Lt, utk_dst, tid, lane);
     }
     // ---- the scales, for the chunk kernel
     float *dst = aux_out + ((size_t)chunk_id * Hv + hv) * 10 * C;
@@ -480,7 +562,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
     const int *__restrict__ seg_count, float *__restrict__ state, bf16 *__restrict__ out,
     int Hk, int Hv, int Dk, int Dv, int C, int ndv, int Hpk, int DKP,
     const float *__restrict__ aux_in, const float *__restrict__ utk_in,
-    const float *__restrict__ utq_in) {
+    const float *__restrict__ utq_in, int inv, int cap) {
     extern __shared__ char smem_raw[];
 
     bf16 *sK = (bf16 *)smem_raw;
@@ -595,7 +677,8 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
             // The ten per-row scales and both UT matrices are independent of the
             // value-head block, so k_gdn_prepass computed them once per
             // (chunk, head) rather than ndv=4 times here.
-            const size_t ch = (size_t)(chunk_base + c0 / C) * Hv + hv;
+            // the launcher sized the pre-pass area for `cap` chunks
+            const size_t ch = (size_t)min(chunk_base + c0 / C, cap - 1) * Hv + hv;
             {
                 const float *src = aux_in + ch * 10 * C;
                 for (int i = tid; i < 10 * C; i += GDN_BLK) sAux[i] = src[i];
@@ -612,14 +695,25 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
             __syncthreads();
             for (int idx = tid; idx < C * DV_BLK; idx += GDN_BLK) {
                 const int t = idx / DV_BLK, e = idx - t * DV_BLK;
-                sVN[idx] = sAux[2 * C + t] * to_f(sV[(size_t)t * DV_BLK + e]) - sVN[idx];
+                const float r = sAux[2 * C + t] * to_f(sV[(size_t)t * DV_BLK + e]) - sVN[idx];
+                sVN[idx] = r;
+                if (inv) sOut[idx] = r;
             }
             __syncthreads();
+            // With `inv`, v_new = (I + T') @ rhs lands in sOut and the two
+            // buffers swap roles for the rest of the chunk.
+            float *vn = inv ? sOut : sVN;
+            float *ob = inv ? sVN : sOut;
+            if (inv) {
+                gemm_nn_f32acc<2>(sUT, C, sVN, DV_BLK, sOut, DV_BLK, C, DV_BLK, C);
+                __syncthreads();
+            } else
 
             // ---------------- P3: forward substitution (I + strict_lower(ut)) X = rhs
             // The rows are strictly sequential, but the inner sum over j is split
             // over GDN_BLK/DV_BLK groups so that the dependency chain per row is
             // 8x shorter; the group partials are combined through shared memory.
+            // (the `else` of the `inv` branch above)
             {
                 const int e = tid & (DV_BLK - 1);
                 const int g = tid / DV_BLK;
@@ -646,9 +740,9 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                 for (int idx = tid; idx < C * C; idx += GDN_BLK) sUT[idx] = src[idx];
             }
             __syncthreads();
-            gemm_nn_bf16<2>(sQ, DKP, sAux + 7 * C, sST, DV_BLK, sOut, DV_BLK, C, DV_BLK, Dk);
+            gemm_nn_bf16<2>(sQ, DKP, sAux + 7 * C, sST, DV_BLK, ob, DV_BLK, C, DV_BLK, Dk);
             __syncthreads();
-            gemm_nn_f32acc<2>(sUT, C, sVN, DV_BLK, sOut, DV_BLK, C, DV_BLK, C);
+            gemm_nn_f32acc<2>(sUT, C, vn, DV_BLK, ob, DV_BLK, C, DV_BLK, C);
             __syncthreads();
 
             // store the chunk output
@@ -656,7 +750,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                 const int t = idx / DV_BLK, e = idx - t * DV_BLK;
                 if (t < cn && dv0 + e < Dv)
                     out[(size_t)(row0 + c0 + t) * v_stride + (size_t)hv * Dv + dv0 + e] =
-                        to_b(sOut[idx]);
+                        to_b(ob[idx]);
             }
             __syncthreads();
 
@@ -666,7 +760,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                 for (int idx = tid; idx < Dk * DV_BLK; idx += GDN_BLK) sST[idx] *= cd;
             }
             __syncthreads();
-            gemm_nt_bf16<4>(sK, DKP, sAux + 9 * C, sVN, DV_BLK, sST, DV_BLK, Dk, DV_BLK, C);
+            gemm_nt_bf16<4>(sK, DKP, sAux + 9 * C, vn, DV_BLK, sST, DV_BLK, Dk, DV_BLK, C);
             __syncthreads();
         }
 
@@ -936,13 +1030,23 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
         attr_set = true;
     }
 
-    k_gdn_scan_slots<<<1, 32, 0, (cudaStream_t)stream>>>(slot, T, nseg, seg_slot, seg_start,
+    k_gdn_scan_slots<<<1, 1024, 0, (cudaStream_t)stream>>>(slot, T, nseg, seg_slot, seg_start,
                                                          seg_count);
 
     // Parallel phase: everything that does not depend on the value-head block.
-    const int nchunks = (T + C - 1) / C;
+    //
+    // Chunks restart at every segment, so a call with several packed sequences
+    // has up to ceil(T/C) + nseg - 1 chunks, not ceil(T/C).  The number of
+    // segments is only known on the device, so the pre-pass area is sized by
+    // what the workspace holds (`cap` chunks); blocks past the real chunk count
+    // exit at once, and the kernels never index past `cap`.
     const size_t per = (size_t)10 * C + 2 * (size_t)C * C;
-    float *aux = (float *)((char *)workspace + ty_gdn_workspace_bytes(T));
+    const size_t base_bytes = ty_gdn_workspace_bytes(T);
+    const int nchunks_min = (T + C - 1) / C;
+    const size_t cap_sz = (workspace_bytes - base_bytes) / ((size_t)Hv * per * sizeof(float));
+    if (cap_sz < (size_t)nchunks_min) return -2;
+    const int nchunks = (int)(cap_sz > (size_t)(nchunks_min + T) ? (size_t)(nchunks_min + T) : cap_sz);
+    float *aux = (float *)((char *)workspace + base_bytes);
     float *utk = aux + (size_t)nchunks * Hv * 10 * C;
     float *utq = utk + (size_t)nchunks * Hv * C * C;
     const size_t pre_smem = (size_t)10 * C * sizeof(float) +
@@ -957,11 +1061,15 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
             pre_attr = true;
         }
     }
+    // TENYAK_GDN_INV=0 keeps the in-loop forward substitution
+    const char *inv_e = getenv("TENYAK_GDN_INV"); // re-read per call (gdncheck A/Bs it)
+    const int inv_env = (inv_e && inv_e[0] == '0') ? 0 : 1;
+    const int inv = (inv_env && (C == 64 || C == 32) && C * C * (int)sizeof(float) <= C * Dk * (int)sizeof(bf16)) ? 1 : 0;
     dim3 pgrid((unsigned)nchunks, (unsigned)Hv);
     k_gdn_prepass<<<pgrid, GDN_BLK, pre_smem, (cudaStream_t)stream>>>(
         (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)a, (const bf16 *)b, A_log,
         dt_bias, nseg, seg_slot, seg_start, seg_count, aux, utk, utq, Hk, Hv, Dk, C, Hpk,
-        nchunks);
+        nchunks, inv);
     TY_CHECK(cudaGetLastError());
     (void)per;
 
@@ -971,7 +1079,7 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
     k_gdn_chunk<GDN_DV_BLK><<<grid, GDN_BLK, smem, (cudaStream_t)stream>>>(
         (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, (const bf16 *)a,
         (const bf16 *)b, A_log, dt_bias, nseg, seg_slot, seg_start, seg_count, (float *)state,
-        (bf16 *)out, Hk, Hv, Dk, Dv, C, ndv, Hpk, DKP, aux, utk, utq);
+        (bf16 *)out, Hk, Hv, Dk, Dv, C, ndv, Hpk, DKP, aux, utk, utq, inv, nchunks);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -1006,7 +1114,7 @@ extern "C" int ty_gdn_recurrent(const void *q_raw, const void *k_raw, const void
     }
 
     // rows of one slot form a contiguous segment and must be applied in order
-    k_gdn_scan_slots<<<1, 32, 0, (cudaStream_t)stream>>>(slot, T, nseg, seg_slot, seg_start,
+    k_gdn_scan_slots<<<1, 1024, 0, (cudaStream_t)stream>>>(slot, T, nseg, seg_slot, seg_start,
                                                          seg_count);
 
     const long long total = (long long)T * Hv * ndv;

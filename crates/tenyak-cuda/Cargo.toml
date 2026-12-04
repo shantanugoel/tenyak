@@ -43,3 +43,7 @@ path = "src/bin/moecheck.rs"
 [[bin]]
 name = "hccheck"
 path = "src/bin/hccheck.rs"
+
+[[bin]]
+name = "gdncheck"
+path = "src/bin/gdncheck.rs"
