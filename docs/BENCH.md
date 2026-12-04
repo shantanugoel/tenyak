@@ -232,7 +232,49 @@ so 60 GiB of expert weights must be read and there is nothing to amortise.
 
 ---
 
-## Many parallel streams (32 streams, context 1,024, 40 layers)
+## Many parallel streams
+
+### 3 streams at 524,288 context each — the long-context concurrency goal
+
+This is the tightest memory case the project can run, and it works.
+
+| | measured |
+|---|---|
+| state pool | 31.12 GiB (3 × 10.37) |
+| workspace | 1.38 GiB |
+| resident weights | 67.69 GiB |
+| **prefill** | 3 × 524,288 = 1,572,864 tokens in **1606.0 s (26.8 min), 979.4 tok/s** |
+| **decode** | 32 steps × 3 streams, **93.57 ms/step, 32.1 tok/s aggregate, 31.19 ms/token** |
+
+Decode per token at 3 streams (31.19 ms) is **better than 1 stream at 64k**
+(50.8 ms), because three streams amortise the weight reads. Prefill at 979 tok/s
+also beats the single-stream 64k figure of 1465 tok/s per chunk only after
+accounting for the 63.6 s cold load; the warm per-call rate is 3.16–3.34 s for
+6144 rows (about 1900 tok/s) at short context, rising to ~7 s at 512k.
+
+The 3 × 512k stage profile, single cold pass:
+
+```
+PREFILL (per 6144-row call, 6156 ms)     DECODE (per step, 92.7 ms)
+       qsa indexer    2535.4 ms  41.2%          moe       28.0 ms  30.2%
+    weight promote    1174.8 ms  19.1%        other       19.6 ms  21.1%
+          deltanet     888.4 ms  14.4%  ngram upload       15.6 ms  16.8%
+     qsa attention     858.8 ms  14.0%     deltanet       14.6 ms  15.8%
+             other     748.3 ms  12.2%  qsa indexer       13.3 ms  14.3%
+               moe     647.6 ms  10.5%  qsa attention       1.7 ms   1.8%
+      ngram upload     477.5 ms   7.8%
+```
+
+**4 streams at 512k has not been run successfully.** `memplan` plans it at 111.0
+of 121.7 GiB, and an earlier attempt allocated its 41.49 GiB state pool and then
+died with `cudaMalloc: out of memory` in the *background warmer*, which tried to
+make all 67.7 GiB of weights resident with only ~10 GiB of slack. That is now
+fixed — `ModelStore` has a warm budget derived from the device total minus the
+state pool, workspace and an 8 GiB margin, and the warmer stops rather than
+overspending — but 4 × 512k has not been re-run since. 3 × 512k leaves 21 GiB of
+headroom instead of 10 and is the configuration measured above.
+
+### 32 streams, context 1,024, 40 layers
 
 | | batched | sequential | speedup |
 |---|---|---|---|
@@ -243,10 +285,11 @@ Batching 32 streams costs only 3.4× the wall time of one stream for 32× the
 tokens, which confirms the decode step is **weight-bandwidth-bound**: the MoE
 experts and dense projections are read once for the whole batch.
 
-Why prefill scales only 2.97× while decode scales 9.31× is still open. The
-leading hypothesis is that a 32-stream prefill batch touches nearly all 256
-experts per layer, so it is bandwidth-bound on 60 GiB of expert weights and has
-nothing left to amortise — but that has not been measured.
+Why prefill scales only 2.97× while decode scales 9.31× is now explained by a
+measurement rather than a guess: a 2048-token chunk touches all 256 experts per
+layer, so prefill MoE is at its bandwidth floor (60 GiB of expert weights per
+chunk ≈ 290 ms at 222 GB/s, measured 298.8 ms). There is nothing left to
+amortise across streams.
 
 ---
 
