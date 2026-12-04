@@ -1,0 +1,281 @@
+//! The thread that owns the scheduler.
+//!
+//! Threading model: **one** thread owns the `Scheduler`, the `Engine` and the
+//! GPU — it builds them, so the CUDA context is created and used on one thread
+//! and the engine never crosses a thread boundary (it holds raw pointers and is
+//! not `Send`).  That thread loops: drain commands from an mpsc channel, step
+//! the scheduler, let each request's hooks push events into that request's own
+//! channel, and block on the command channel when there is nothing to generate.
+//! HTTP threads only tokenise, hand a request over and read events back.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use tenyak_engine::{Engine, Scheduler};
+use tenyak_tokenizer::Tokenizer;
+
+use crate::generate::{GenEvent, GenerateRequest, ServeHooks};
+
+enum Command {
+    Submit {
+        req: Box<GenerateRequest>,
+        reply: Sender<Result<u64, String>>,
+    },
+    Cancel(u64),
+    Shutdown,
+}
+
+/// How to build the engine.  The engine thread does the building.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub model_dir: PathBuf,
+    /// Rows one step may feed (the engine's `max_tokens`).
+    pub row_budget: usize,
+    pub slots: usize,
+    pub max_len: usize,
+    pub prefill_chunk: usize,
+    /// Build the vision tower, for this many patches at most.
+    pub vision_max_patches: Option<usize>,
+}
+
+/// What the engine thread reports back once it is up.
+#[derive(Clone, Debug)]
+pub struct EngineInfo {
+    pub vocab: usize,
+    pub eos: u32,
+    pub max_len: usize,
+    pub slots: usize,
+    pub has_vision: bool,
+}
+
+/// Counters the HTTP layer reads without locking anything.
+#[derive(Default)]
+pub struct WorkerStats {
+    pub steps: AtomicU64,
+    pub rows: AtomicU64,
+    pub active: AtomicUsize,
+    pub failed: AtomicU64,
+}
+
+/// A handle to the engine thread.  Dropping it stops the thread.
+pub struct WorkerHandle {
+    cmd: Sender<Command>,
+    stats: Arc<WorkerStats>,
+    info: EngineInfo,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    /// Hand a request to the engine thread and wait for its id.
+    ///
+    /// The request's `events` sender is where tokens come back.
+    pub fn submit(&self, req: GenerateRequest) -> Result<u64, String> {
+        let (reply_tx, reply_rx) = channel();
+        self.cmd
+            .send(Command::Submit {
+                req: Box::new(req),
+                reply: reply_tx,
+            })
+            .map_err(|_| "the engine thread has stopped".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "the engine thread did not answer".to_string())?
+    }
+
+    /// Ask the engine to drop a request.  Returns immediately; the request's
+    /// hooks still send a terminal event.
+    pub fn cancel(&self, id: u64) {
+        let _ = self.cmd.send(Command::Cancel(id));
+    }
+
+    pub fn stats(&self) -> &Arc<WorkerStats> {
+        &self.stats
+    }
+
+    pub fn info(&self) -> &EngineInfo {
+        &self.info
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd.send(Command::Shutdown);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Build the engine on a new thread and start serving.
+///
+/// Blocks until the engine is up (or failed to build), so a caller can report a
+/// load failure instead of finding out on the first request.
+pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, String> {
+    let (cmd_tx, cmd_rx) = channel::<Command>();
+    let (ready_tx, ready_rx) = channel::<Result<EngineInfo, String>>();
+    let stats = Arc::new(WorkerStats::default());
+    let stats_bg = stats.clone();
+    let thread = std::thread::Builder::new()
+        .name("tenyak-engine".into())
+        .spawn(move || {
+            let built = build(&cfg);
+            let (mut sched, info) = match built {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            if ready_tx.send(Ok(info)).is_err() {
+                return;
+            }
+            run(&mut sched, &cmd_rx, &tok, &stats_bg);
+        })
+        .map_err(|e| format!("could not spawn the engine thread: {e}"))?;
+    let info = ready_rx
+        .recv()
+        .map_err(|_| "the engine thread died while loading".to_string())??;
+    Ok(WorkerHandle {
+        cmd: cmd_tx,
+        stats,
+        info,
+        thread: Some(thread),
+    })
+}
+
+fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
+    let mut engine = Engine::new(
+        &cfg.model_dir,
+        cfg.row_budget,
+        cfg.slots,
+        cfg.max_len,
+        cfg.slots,
+    )?;
+    if let Some(patches) = cfg.vision_max_patches {
+        engine.enable_vision(patches)?;
+    }
+    let info = EngineInfo {
+        vocab: engine.cfg.vocab_size,
+        eos: engine.eos() as u32,
+        max_len: engine.state.max_len,
+        slots: engine.state.slots,
+        has_vision: engine.vision().is_some(),
+    };
+    let sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
+    Ok((sched, info))
+}
+
+fn run(
+    sched: &mut Scheduler,
+    cmd_rx: &Receiver<Command>,
+    tok: &Arc<Tokenizer>,
+    stats: &Arc<WorkerStats>,
+) {
+    let mut active: HashMap<u64, Sender<GenEvent>> = HashMap::new();
+    loop {
+        // ---- commands ---------------------------------------------------
+        loop {
+            let cmd = match cmd_rx.try_recv() {
+                Ok(c) => c,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            };
+            if !handle(cmd, sched, &mut active, tok, stats) {
+                return;
+            }
+        }
+        stats.active.store(active.len(), Ordering::Relaxed);
+
+        // ---- generate ---------------------------------------------------
+        if sched.is_idle() {
+            match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(cmd) => {
+                    if !handle(cmd, sched, &mut active, tok, stats) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            continue;
+        }
+
+        match sched.step() {
+            Ok(report) => {
+                stats.steps.fetch_add(1, Ordering::Relaxed);
+                stats.rows.fetch_add(report.rows as u64, Ordering::Relaxed);
+                for id in report.finished {
+                    active.remove(&id);
+                }
+            }
+            Err(e) => {
+                // A step failed.  Everything live is failed and dropped: a
+                // scheduler whose state we cannot reason about must not keep
+                // producing tokens.
+                stats.failed.fetch_add(1, Ordering::Relaxed);
+                let ids: Vec<u64> = active.keys().copied().collect();
+                for id in ids {
+                    if let Some(tx) = active.remove(&id) {
+                        let _ = tx.send(GenEvent::Failed {
+                            message: e.clone(),
+                        });
+                    }
+                    sched.cancel(id);
+                }
+                // Reap the cancelled sequences so their slots come back.
+                let _ = sched.step();
+            }
+        }
+    }
+}
+
+/// Returns `false` when the thread should stop.
+fn handle(
+    cmd: Command,
+    sched: &mut Scheduler,
+    active: &mut HashMap<u64, Sender<GenEvent>>,
+    tok: &Arc<Tokenizer>,
+    stats: &Arc<WorkerStats>,
+) -> bool {
+    match cmd {
+        Command::Submit { req, reply } => {
+            let events = req.events.clone();
+            let hooks = ServeHooks::new(tok.clone(), &req);
+            let outcome = sched.submit_with(
+                req.tokens,
+                req.max_new_tokens,
+                req.images,
+                req.image_token_id,
+                Some(Box::new(hooks)),
+            );
+            match outcome {
+                Ok(id) => {
+                    active.insert(id, events);
+                    let _ = reply.send(Ok(id));
+                }
+                Err(e) => {
+                    stats.failed.fetch_add(1, Ordering::Relaxed);
+                    let _ = events.send(GenEvent::Failed {
+                        message: e.clone(),
+                    });
+                    let _ = reply.send(Err(e));
+                }
+            }
+            true
+        }
+        Command::Cancel(id) => {
+            sched.cancel(id);
+            true
+        }
+        Command::Shutdown => false,
+    }
+}
