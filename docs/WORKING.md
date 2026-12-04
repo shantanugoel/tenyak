@@ -60,8 +60,8 @@ milliseconds instead of a minute and costs almost no memory.
 ```bash
 export PATH=/usr/local/cuda-13.0/bin:$PATH
 export TENYAK_KERNEL_DIR=$PWD/kernels
-export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_moe.cu,tenyak_vision.cu
-cargo build --release -p tenyak-cuda -p tenyak-engine
+export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_moe.cu,tenyak_vision.cu,tenyak_nvfp4.cu
+cargo build --release --workspace
 ```
 
 `TENYAK_KERNEL_FILES` is the list of `.cu` files `build.rs` compiles; add a new
@@ -96,6 +96,54 @@ ln -sfn /home/shantanu/experiments/tenyak-engine/tmp tmp
   permission gate. Write the script to `tmp/` and run it.
 * Do not `git add -A` inside a worktree: `models` and `tmp` are symlinks to the
   parent checkout. Add explicit paths.
+* **Never edit a running bash script.** Bash reads a script incrementally by
+  byte offset, so rewriting one that is executing makes it run garbage from the
+  new text. This silently corrupted a `tools/baseline` run. Write a new file, or
+  wait for the run to finish.
+* **Do not install `torchvision` into `tmp/venv-oracle`.** The checkpoint's
+  `preprocessor_config.json` names `Qwen2VLImageProcessorFast`, but the oracle
+  venv has no torchvision, so `AutoImageProcessor` resolves to the PIL backend
+  — and that PIL path is what the committed vision goldens were produced with.
+  The torchvision bicubic is *not* Pillow's, so adding torchvision would
+  silently move every vision golden.
+* **`tmp/prompt-16k.txt` is 16,384 token ids, one per line — not prose.**
+  `docs/BENCH.md` and `docs/MTP.md` both call it "a real-text prompt (Paul
+  Graham essays)"; it is not. `tools/refbench/detok.py` turns it back into text.
+* **`text_config.eos_token_id` is 248044 (`<|endoftext|>`), not the chat
+  terminator `<|im_end|>` (248046).** `generation_config.eos_token_id` is
+  `[248046, 248044]`. A serve layer that stops on `Engine::eos()` alone runs
+  past `<|im_end|>`; `tenyak-serve` stops on all three sources.
+* **The `Engine` is `!Send`** — it holds raw CUDA handles. It must be
+  constructed on the thread that uses it, which is why `tenyak-serve` builds it
+  inside the worker thread rather than handing it over a channel.
+* **The tiny oracle model cannot be given the real tokenizer's control tokens.**
+  `CoreBpe::new` requires all 256 byte values as mergeable ranks and places the
+  reserved slots at `[num_base, num_base+276)`, so a 256-wide model can never
+  carry them. `tenyak-serve`'s `mktinytok` generates a byte-level tokenizer
+  instead, and the chat template's delimiters come out as ordinary ASCII.
+
+## Measuring
+
+The stage profiler splits a forward into named stages. `TENYAK_PROFILE=1` is
+host-side only and never synchronises, so it is safe inside a benchmark — but
+the host returns from a forward long before the GPU has finished, which is how a
+73 s prefill looks like 4 s of work. `TENYAK_GPUPROF=1` additionally syncs at
+every stage boundary and reports real GPU time; it costs throughput, so use it
+for attribution, not for headline numbers. `ctxbench` prints separate prefill
+and decode profiles; read **pass 2**, since pass 1 includes the cold weight load.
+
+`TENYAK_WARM` selects the cold-start strategy: `0` promote strictly on demand,
+`1` bounded-window parallel prefetch + promote (default), `2` unbounded
+prefault of everything. Mode 2 is the control and is expected to lose — see
+`ModelStore::spawn_warmer_with_prefetch`. `TENYAK_NGRAM_THREADS` sets the gather
+thread count (default 8).
+
+`tools/coldcache` evicts the weight page cache with `posix_fadvise(DONTNEED)`,
+which needs no root — this box has no passwordless sudo, so
+`/proc/sys/vm/drop_caches` is not available. `tools/coldboot` measures cold
+start, and deliberately evicts *inside* the exclusive lease: evicting first and
+then waiting for the GPU lets another process warm the cache, which invalidated
+one sweep before it was caught.
 
 ## Model facts that are easy to get wrong
 

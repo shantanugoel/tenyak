@@ -45,10 +45,79 @@ pub struct Api {
     pub vocab: usize,
     /// The engine's own end-of-sequence token.
     pub engine_eos: u32,
+    /// Sampling defaults from the checkpoint's `generation_config.json`.
+    ///
+    /// The model ships `temperature 1.0, top_k 20, top_p 0.95`.  The OpenAI
+    /// defaults are `temperature 1, top_p 1, top_k 0`, which is pure ancestral
+    /// sampling over a 248k vocabulary and measurably worse.  A request that
+    /// omits a parameter should get the checkpoint's own choice, not OpenAI's
+    /// placeholder, so these are the defaults.
+    pub defaults: ModelDefaults,
     pub default_max_tokens: usize,
     pub max_max_tokens: usize,
     counter: AtomicU64,
     created: u64,
+}
+
+/// The sampling defaults a checkpoint declares in `generation_config.json`.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelDefaults {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+}
+
+impl Default for ModelDefaults {
+    fn default() -> Self {
+        // OpenAI's defaults, used only when the checkpoint declares none.
+        ModelDefaults { temperature: 1.0, top_p: 1.0, top_k: 0 }
+    }
+}
+
+impl ModelDefaults {
+    /// Read `<model-dir>/generation_config.json`.
+    ///
+    /// A missing or malformed file is not an error: the OpenAI defaults are a
+    /// reasonable fallback, and refusing to serve because of an optional
+    /// metadata file would be worse than serving with them.
+    pub fn load(model_dir: &std::path::Path) -> Self {
+        let path = model_dir.join("generation_config.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        let d = Self::default();
+        ModelDefaults {
+            temperature: v.get("temperature").and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(d.temperature),
+            top_p: v.get("top_p").and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(d.top_p),
+            top_k: v.get("top_k").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(d.top_k),
+        }
+    }
+
+    /// `generation_config.eos_token_id`, which is a list for this checkpoint:
+    /// `[248046 (<|im_end|>), 248044 (<|endoftext|>)]`.  `text_config.eos_token_id`
+    /// alone is only 248044, so stopping on it would run past the chat
+    /// terminator.
+    pub fn eos_ids(model_dir: &std::path::Path) -> Vec<u32> {
+        let path = model_dir.join("generation_config.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Vec::new();
+        };
+        match v.get("eos_token_id") {
+            Some(serde_json::Value::Number(n)) => {
+                n.as_u64().map(|x| vec![x as u32]).unwrap_or_default()
+            }
+            Some(serde_json::Value::Array(a)) => {
+                a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl Api {
@@ -68,6 +137,7 @@ impl Api {
             max_len: 4096,
             vocab: 0,
             engine_eos: 0,
+            defaults: ModelDefaults::default(),
             default_max_tokens: 512,
             max_max_tokens: 4096,
             counter: AtomicU64::new(0),
@@ -126,7 +196,7 @@ impl Api {
         if let Err(e) = parsed.validate() {
             return conn.send(&error(400, "invalid_request_error", &e));
         }
-        let sampling = match parsed.sampling() {
+        let sampling = match parsed.sampling(&self.defaults) {
             Ok(s) => s,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
@@ -293,7 +363,7 @@ impl Api {
         if let Err(e) = parsed.validate() {
             return conn.send(&error(400, "invalid_request_error", &e));
         }
-        let sampling = match parsed.sampling() {
+        let sampling = match parsed.sampling(&self.defaults) {
             Ok(s) => s,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
@@ -1006,11 +1076,11 @@ impl ChatRequest {
         Ok(())
     }
 
-    fn sampling(&self) -> Result<SamplingParams, String> {
+    fn sampling(&self, d: &ModelDefaults) -> Result<SamplingParams, String> {
         let p = SamplingParams {
-            temperature: self.temperature.unwrap_or(1.0),
-            top_p: self.top_p.unwrap_or(1.0),
-            top_k: self.top_k.unwrap_or(0),
+            temperature: self.temperature.unwrap_or(d.temperature),
+            top_p: self.top_p.unwrap_or(d.top_p),
+            top_k: self.top_k.unwrap_or(d.top_k),
             repetition_penalty: self.repetition_penalty.unwrap_or(1.0),
             presence_penalty: self.presence_penalty.unwrap_or(0.0),
             frequency_penalty: self.frequency_penalty.unwrap_or(0.0),
@@ -1056,11 +1126,11 @@ impl CompletionRequest {
         Ok(())
     }
 
-    fn sampling(&self) -> Result<SamplingParams, String> {
+    fn sampling(&self, d: &ModelDefaults) -> Result<SamplingParams, String> {
         let p = SamplingParams {
-            temperature: self.temperature.unwrap_or(1.0),
-            top_p: self.top_p.unwrap_or(1.0),
-            top_k: self.top_k.unwrap_or(0),
+            temperature: self.temperature.unwrap_or(d.temperature),
+            top_p: self.top_p.unwrap_or(d.top_p),
+            top_k: self.top_k.unwrap_or(d.top_k),
             repetition_penalty: self.repetition_penalty.unwrap_or(1.0),
             presence_penalty: self.presence_penalty.unwrap_or(0.0),
             frequency_penalty: self.frequency_penalty.unwrap_or(0.0),

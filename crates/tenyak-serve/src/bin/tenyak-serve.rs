@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tenyak_serve::api::Api;
+use tenyak_serve::api::{Api, ModelDefaults};
 use tenyak_serve::http::Server;
 use tenyak_serve::images::NoImageProcessor;
 use tenyak_serve::worker::{self, EngineConfig};
@@ -174,8 +174,18 @@ fn main() {
     api.max_len = info.max_len;
     api.vocab = info.vocab;
     api.engine_eos = info.eos;
+    api.defaults = ModelDefaults::load(&a.model);
     api.default_max_tokens = a.default_max_tokens;
     api.max_max_tokens = a.max_max_tokens;
+    eprintln!(
+        "sampling defaults from generation_config.json: temperature {}, top_p {}, top_k {} \
+         (a request that omits them gets these, not the OpenAI defaults)",
+        api.defaults.temperature, api.defaults.top_p, api.defaults.top_k
+    );
+    let cfg_eos = ModelDefaults::eos_ids(&a.model);
+    if !cfg_eos.is_empty() {
+        eprintln!("generation_config eos_token_id: {cfg_eos:?}");
+    }
 
     let server = Server::bind(&a.listen, a.max_conns).unwrap_or_else(|e| {
         eprintln!("could not bind {}: {e}", a.listen);

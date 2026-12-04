@@ -25,7 +25,7 @@ pub mod sampler;
 pub mod stop;
 pub mod worker;
 
-pub use api::Api;
+pub use api::{Api, ModelDefaults};
 pub use generate::{Finish, GenEvent, GenerateRequest};
 pub use images::{ImageError, ImageProcessor, ImageRequest, NoImageProcessor};
 pub use sampler::{Rng, Sampler, SamplingParams, TokenHistory};
