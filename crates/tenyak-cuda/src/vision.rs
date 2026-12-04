@@ -82,8 +82,30 @@ extern "C" {
         v_col: c_int,
         v_row: c_int,
         scale: f32,
+        variant: c_int,
         stream: *mut c_void,
     ) -> c_int;
+}
+
+/// Which attention implementation to run.
+pub mod variant {
+    /// The original FMA (CUDA-core) flash-attention kernel.
+    pub const FMA: i32 = 0;
+    /// bf16 tensor cores (`mma.m16n8k16`), the default.
+    pub const MMA: i32 = 1;
+}
+
+/// The attention variant the plain [`attn`] wrapper uses.
+///
+/// `TENYAK_VISION_ATTN=fma|mma` overrides it; the default is the tensor-core
+/// path.  Read once, so a benchmark loop does not pay for `getenv`.
+pub fn default_variant() -> i32 {
+    use std::sync::OnceLock;
+    static V: OnceLock<i32> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("TENYAK_VISION_ATTN").as_deref() {
+        Ok("fma") | Ok("0") => variant::FMA,
+        _ => variant::MMA,
+    })
 }
 
 fn check(rc: c_int) -> CudaResult<()> {
@@ -249,7 +271,8 @@ pub fn rope_axial(
     })
 }
 
-/// Non-causal full attention inside each `cu_seqlens` segment.
+/// Non-causal full attention inside each `cu_seqlens` segment, using
+/// [`default_variant`].
 #[allow(clippy::too_many_arguments)]
 pub fn attn(
     stream: &Stream,
@@ -271,6 +294,53 @@ pub fn attn(
     v_row: usize,
     scale: f32,
 ) -> CudaResult<()> {
+    attn_variant(
+        stream,
+        q,
+        k,
+        v,
+        cu_seqlens,
+        out,
+        tokens,
+        heads,
+        dim,
+        num_segments,
+        max_seg_len,
+        q_col,
+        q_row,
+        k_col,
+        k_row,
+        v_col,
+        v_row,
+        scale,
+        default_variant(),
+    )
+}
+
+/// Non-causal full attention inside each `cu_seqlens` segment, with the
+/// implementation chosen explicitly ([`variant::FMA`] or [`variant::MMA`]).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_variant(
+    stream: &Stream,
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    cu_seqlens: *const c_void,
+    out: *mut c_void,
+    tokens: usize,
+    heads: usize,
+    dim: usize,
+    num_segments: usize,
+    max_seg_len: usize,
+    q_col: usize,
+    q_row: usize,
+    k_col: usize,
+    k_row: usize,
+    v_col: usize,
+    v_row: usize,
+    scale: f32,
+    variant: i32,
+) -> CudaResult<()> {
     check(unsafe {
         ty_vision_attn(
             q,
@@ -290,6 +360,7 @@ pub fn attn(
             v_col as c_int,
             v_row as c_int,
             scale,
+            variant,
             stream.as_ptr(),
         )
     })
