@@ -876,6 +876,7 @@ impl Engine {
                 self.cap(&format!("layer.{l}.post_ple"), self.ws.hidden.as_ptr(), t * hdim);
             }
 
+            self.gmark(Stage::Other);
             hyper_connection(
                 &self.lt, &self.stream, &self.store, &lw.attn_hc,
                 self.ws.hidden.as_ptr() as *const c_void,
@@ -884,6 +885,7 @@ impl Engine {
                 t, hdim, h, hc, low, eps,
             )?;
 
+            self.gmark(Stage::HyperConn);
             self.mark(&format!("layer {l} attn hc"), &t0);
             // The hyper-connection output is what the attention block (and the
             // QSA indexer's projection) consumes.  Its stage buffers are still
@@ -914,6 +916,7 @@ impl Engine {
                 qi += 1;
                 self.mark(&format!("layer {l} qsa"), &t0);
             }
+            self.gmark(Stage::Other);
             ops::hc_post(
                 &self.stream,
                 self.ws.hidden.as_ptr() as *const c_void,
@@ -923,7 +926,9 @@ impl Engine {
                 t, h, hc,
             )
             .map_err(|e| format!("attn hc_post: {e}"))?;
+            self.gmark(Stage::HcPost);
 
+            self.gmark(Stage::Other);
             hyper_connection(
                 &self.lt, &self.stream, &self.store, &lw.mlp_hc,
                 self.ws.hidden.as_ptr() as *const c_void,
@@ -932,6 +937,7 @@ impl Engine {
                 t, hdim, h, hc, low, eps,
             )?;
 
+            self.gmark(Stage::HyperConn);
             self.mark(&format!("layer {l} mlp hc"), &t0);
             self.gmark(Stage::Other);
             self.moe_block(
@@ -951,6 +957,7 @@ impl Engine {
             if self.cfg.is_full_attention(l) {
                 self.cap_i32(&format!("qsa.{l}.topk_indices"), self.ws.idx_out.as_ptr(), t * (self.cfg.indexer_budget + self.cfg.indexer_compress_ratio - 1));
             }
+            self.gmark(Stage::Other);
             ops::hc_post(
                 &self.stream,
                 self.ws.hidden.as_ptr() as *const c_void,
@@ -960,6 +967,7 @@ impl Engine {
                 t, h, hc,
             )
             .map_err(|e| format!("mlp hc_post: {e}"))?;
+            self.gmark(Stage::HcPost);
             self.cap(&format!("layer.{l}.hidden_out"), self.ws.hidden.as_ptr(), t * hdim);
             if l + 1 >= self.max_layers {
                 self.mark("stopping early (TENYAK_MAX_LAYERS)", &t0);
@@ -990,6 +998,7 @@ impl Engine {
             h,
         )
         .map_err(|e| format!("logits gather: {e}"))?;
+        self.gmark(Stage::Other);
         let head = self.store.device_ptr(self.w.lm_head)?;
         self.lt
             .gemm_bf16_raw(
@@ -1002,6 +1011,7 @@ impl Engine {
                 h,
             )
             .map_err(|e| format!("lm_head: {e}"))?;
+        self.gmark(Stage::LmHead);
         self.stream.sync().map_err(|e| format!("sync: {e}"))?;
 
         // ---- host-side bookkeeping -------------------------------------

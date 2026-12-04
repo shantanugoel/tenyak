@@ -33,12 +33,20 @@ pub enum Stage {
     DeltaNet,
     /// The MoE router plus grouped expert GEMMs.
     Moe,
-    /// Everything else: norms, hyper-connections, projections, lm_head.
+    /// The hyper-connection mix: grouped RMSNorm, the down/up low-rank
+    /// projections, and the stream reduction.  Two per layer.
+    HyperConn,
+    /// The per-stream injection that writes a block's output back.
+    HcPost,
+    /// The final `lm_head` projection to the 248320-token vocabulary.
+    LmHead,
+    /// Everything else: the attention/DeltaNet projections and norms that sit
+    /// before the first named stage of a block.
     Other,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 9] = [
+    pub const ALL: [Stage; 12] = [
         Stage::NgramHash,
         Stage::NgramGather,
         Stage::NgramUpload,
@@ -47,6 +55,9 @@ impl Stage {
         Stage::QsaAttention,
         Stage::DeltaNet,
         Stage::Moe,
+        Stage::HyperConn,
+        Stage::HcPost,
+        Stage::LmHead,
         Stage::Other,
     ];
 
@@ -60,7 +71,10 @@ impl Stage {
             Stage::QsaAttention => 5,
             Stage::DeltaNet => 6,
             Stage::Moe => 7,
-            Stage::Other => 8,
+            Stage::HyperConn => 8,
+            Stage::HcPost => 9,
+            Stage::LmHead => 10,
+            Stage::Other => 11,
         }
     }
 
@@ -74,6 +88,9 @@ impl Stage {
             Stage::QsaAttention => "qsa attention",
             Stage::DeltaNet => "deltanet",
             Stage::Moe => "moe",
+            Stage::HyperConn => "hyper-conn",
+            Stage::HcPost => "hc-post",
+            Stage::LmHead => "lm_head",
             Stage::Other => "other",
         }
     }
@@ -82,7 +99,7 @@ impl Stage {
 /// Nanoseconds accumulated per stage, plus the call count.
 #[derive(Debug, Default)]
 pub struct Profile {
-    ns: [AtomicU64; 9],
+    ns: [AtomicU64; 12],
     calls: AtomicU64,
     /// Wall time of every profiled call, so the report can show how much of a
     /// call was *not* attributed to a named stage.
@@ -114,7 +131,7 @@ impl Profile {
     }
 
     pub fn total(&self) -> f64 {
-        (0..9).map(|i| self.ns[i].load(Ordering::Relaxed) as f64).sum::<f64>() / 1e9
+        (0..12).map(|i| self.ns[i].load(Ordering::Relaxed) as f64).sum::<f64>() / 1e9
     }
 
     /// Wall time of every profiled call, in seconds.
@@ -142,7 +159,7 @@ impl Profile {
         let wall = self.wall();
         let denom = if wall > 0.0 { wall } else { self.total().max(1e-12) };
         let calls = self.calls().max(1) as f64;
-        let mut rows: Vec<(f64, &'static str)> = (0..9)
+        let mut rows: Vec<(f64, &'static str)> = (0..12)
             .map(|i| {
                 let s = self.ns[i].load(Ordering::Relaxed) as f64 / 1e9;
                 (s, Stage::ALL[i].name())
