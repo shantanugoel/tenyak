@@ -648,6 +648,14 @@ length is honest — the loss is the two trunk forwards per step.  Speculative
 decoding would need either an accept length near `k` or a batch large enough
 that the extra rows are free.
 
+**The second half of that sentence is not yet measurable.**  `speculative_step`
+takes one slot: it drafts, verifies and rolls back a single sequence, so
+`mtpspeed` can only measure one stream.  The head's state is allocated per slot
+(`[slots, …]`), but a batched draft/verify with per-slot acceptance and per-slot
+rollback is not implemented.  Until it is, every number in this section is a
+batch-size-1 number, and MTP should be treated as off by default for the
+many-stream case this engine is built for.
+
 ### 11.4 Corrections to this document
 
 * **§4.3 / §0** — "accept length 3.30–3.49 tokens/step" is SGLang's number for
