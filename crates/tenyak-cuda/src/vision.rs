@@ -40,6 +40,7 @@ extern "C" {
     ) -> c_int;
     fn ty_vision_gelu_tanh(x: *mut c_void, n: usize, stream: *mut c_void) -> c_int;
     fn ty_vision_gelu_erf(x: *mut c_void, n: usize, stream: *mut c_void) -> c_int;
+    fn ty_vision_silu(x: *mut c_void, n: usize, stream: *mut c_void) -> c_int;
     fn ty_vision_pos_embed(
         table: *const c_void,
         indices: *const c_void,
@@ -180,6 +181,13 @@ pub fn gelu_tanh(stream: &Stream, x: *mut c_void, n: usize) -> CudaResult<()> {
 /// In-place exact `nn.GELU()` (the merger's activation).
 pub fn gelu_erf(stream: &Stream, x: *mut c_void, n: usize) -> CudaResult<()> {
     check(unsafe { ty_vision_gelu_erf(x, n, stream.as_ptr()) })
+}
+
+/// In-place SiLU.  **Not** part of the tower: this exists only so
+/// `visioncheck`'s negative control can substitute a genuinely wrong
+/// activation.
+pub fn silu(stream: &Stream, x: *mut c_void, n: usize) -> CudaResult<()> {
+    check(unsafe { ty_vision_silu(x, n, stream.as_ptr()) })
 }
 
 /// `out[p, d] = sum_t w[p, t] * table[idx[p, t], d]` — the resampled position

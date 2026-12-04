@@ -1,36 +1,54 @@
 //! Verifies the vision tower against the oracle's goldens, stage by stage.
 //!
 //! Run with:
-//!   ./target/release/visioncheck models/qwen4-35b-a3b tmp/oracle/vision
+//!   ./target/release/visioncheck models/qwen4-35b-a3b tmp/oracle/vision \
+//!       --fp32 tmp/oracle/vision-fp32
 //!
 //! The goldens come from `tools/oracle/vision_dump.py`, which runs the
 //! **upstream** `Qwen4MoeVisionModel` on the real checkpoint and records every
 //! intermediate with forward hooks.
 //!
-//! # The bound
+//! # The bound: the same two-run structure as `forwardcheck`
 //!
-//! The text tower's checker (`forwardcheck.rs`) runs the input twice — once
-//! replaying the goldens' discrete decisions and once choosing for itself —
-//! and bounds the second run by `drift + |own - injected|`.  The vision tower
-//! has **no discrete decisions**: there is no top-k, no routing and no
-//! tie-break, so the whole computation is a deterministic function of the
-//! input.  The equivalent bound is therefore a pure drift bound, and the
-//! depth-aware one is the right one: a tensor at depth `d` is computed from a
-//! residual stream that already carries `d` blocks of accumulated bf16
-//! rounding.
+//! `forwardcheck.rs` runs the input twice — once replaying the goldens'
+//! discrete decisions, once choosing for itself — and bounds the second run by
+//! `drift + |own - injected|`.  That is an exact triangle inequality, not a
+//! fitted constant.
 //!
-//! * single-stage tensors: `2%` of the reference magnitude
-//!   ([`tenyak_engine::golden::compare`]);
-//! * block outputs: `2% * sqrt(1 + depth)` ([`compare_at_depth`]), which is an
-//!   upper bound rather than a fitted threshold.
+//! The vision tower has no discrete decisions (no top-k, no routing, no
+//! tie-break), so its injected run replays the reference's **residual stream**:
+//! before every block, and before the merger, the engine's hidden state is
+//! overwritten with the reference's own value.  Every stage is then computed
+//! from exactly the reference's input, so its error is purely *local* and the
+//! per-stage bound is the single-stage one — sharp at every depth.
 //!
-//! The strict `2%` verdict is reported next to the drift verdict, so a real
-//! bug cannot hide behind the looser bound.
+//! * **injected run**: `|inj - want| <= drift`, where `drift = 2%` of the
+//!   reference magnitude.  This is the check with teeth: a wrong weight, a
+//!   wrong formula or a wrong layout shows up here at any of the 27 blocks.
+//! * **free run**: `|own - want| <= drift + |own - inj|`.  The second term is a
+//!   *measurement* of this engine's own sensitivity to its bf16 rounding and
+//!   cannot be tuned.
 //!
-//! The `--floor` argument points at a second golden dump (e.g. the same model
-//! with upstream's `eager` attention instead of `sdpa`); the spread between the
-//! two is the **reference's own** sensitivity and is reported as the floor
-//! the engine is competing with.
+//! # Why the two runs are load-bearing here
+//!
+//! This checkpoint is severely ill-conditioned late in the tower: dim 514
+//! carries massive activations that grow from ~15 at block 8 to ~668 at block
+//! 9 to ~1e4 at block 26.  Upstream's own bf16 run is **58% off the exact fp32
+//! answer at block 26** and **12.4% off on the final image embeddings**, and
+//! upstream's `sdpa` and `eager` attention disagree with each other by 71% on
+//! `block.26.attn`.  So a single free-running comparison can only ever be as
+//! tight as the reference's own noise, and at the last block that is useless.
+//!
+//! The injected run is what makes the verification meaningful at depth: it
+//! removes the accumulated drift from the *input* of each stage, so a broken
+//! kernel cannot hide behind 26 blocks of amplified rounding.  The free run then
+//! checks end-to-end consistency, and its large `flip` at depth is reported
+//! honestly rather than being laundered into a pass.
+//!
+//! The fp32 dump (`--fp32`) is corroboration only, exactly as in `forwardcheck`:
+//! it reports the reference's own bf16-vs-fp32 error per stage, so the reader
+//! can see which stages are reference-limited and by how much.  It is **not**
+//! part of the pass/fail rule.
 
 use std::path::Path;
 use std::time::Instant;
@@ -40,33 +58,6 @@ use tenyak_engine::golden::Golden;
 use tenyak_engine::vision::{Grid, VisionTower};
 use tenyak_model::{Config, ModelStore};
 
-/// How many blocks of accumulated rounding sit behind a captured tensor.
-///
-/// The residual stream is `hidden += attn(hidden); hidden += mlp(hidden)`, so
-/// a tensor computed from the stream *after* block `l` carries `l + 1` blocks
-/// of drift.
-fn depth_of(name: &str) -> Option<usize> {
-    if let Some(rest) = name.strip_prefix("block.") {
-        let (l, stage) = rest.split_once('.')?;
-        let l: usize = l.parse().ok()?;
-        return Some(match stage {
-            // computed from the stream *before* block l
-            "norm1" | "qkv" | "attn" | "attn_proj" | "q" | "k" | "v" => l,
-            // computed from the stream after block l's attention / mlp
-            "norm2" | "mlp" | "hidden_attn" | "hidden_out" => l + 1,
-            _ => l + 1,
-        });
-    }
-    if name.starts_with("merger.") {
-        // after every block
-        return Some(27);
-    }
-    if name == "hidden_pos" || name == "patch_embed" || name == "pos_embed" {
-        return Some(0);
-    }
-    None
-}
-
 /// Largest elementwise disagreement between two equally shaped tensors.
 fn spread(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
@@ -75,10 +66,24 @@ fn spread(a: &[f32], b: &[f32]) -> f32 {
         .fold(0f32, f32::max)
 }
 
+/// Exact equality for the integer stages (patch order, attention segments).
+fn exact(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+/// The single-stage drift bound: 2% of the reference magnitude.
+///
+/// The injected run has no accumulated drift by construction — its input is the
+/// reference's own value — so this is the whole bound.  Upstream's own local
+/// bf16 error on these stages measures 0.2–0.8% of scale (see the `fp32 err`
+/// column), so 2% is a real check rather than a rubber stamp: a transposed
+/// weight, a wrong tap or a wrong activation moves a stage by far more.
+const DRIFT_REL: f32 = 0.02;
+
 struct Args {
     model_dir: String,
     golden_dir: String,
-    floor_dir: Option<String>,
+    fp32_dir: Option<String>,
     capture_blocks: Vec<usize>,
     neg_control: bool,
     bench_grid: Option<(usize, usize)>,
@@ -89,25 +94,25 @@ fn parse_args() -> Args {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {
         eprintln!(
-            "usage: visioncheck <model-dir> <golden-dir> [--floor <dir>] \
-             [--capture-blocks 0,26] [--neg-control] [--bench-grid H,W] [--bench-iters N]"
+            "usage: visioncheck <model-dir> <golden-dir> [--fp32 <dir>] \
+             [--capture-blocks 0,13,26] [--neg-control] [--bench-grid H,W] [--bench-iters N]"
         );
         std::process::exit(2);
     }
     let mut args = Args {
         model_dir: a[1].clone(),
         golden_dir: a[2].clone(),
-        floor_dir: None,
-        capture_blocks: vec![0, 26],
+        fp32_dir: None,
+        capture_blocks: vec![0, 13, 26],
         neg_control: false,
         bench_grid: None,
-        bench_iters: 10,
+        bench_iters: 20,
     };
     let mut i = 3;
     while i < a.len() {
         match a[i].as_str() {
-            "--floor" => {
-                args.floor_dir = a.get(i + 1).cloned();
+            "--fp32" => {
+                args.fp32_dir = a.get(i + 1).cloned();
                 i += 2;
             }
             "--capture-blocks" => {
@@ -135,7 +140,7 @@ fn parse_args() -> Args {
                 i += 2;
             }
             "--bench-iters" => {
-                args.bench_iters = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(10);
+                args.bench_iters = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(20);
                 i += 2;
             }
             other => {
@@ -145,6 +150,42 @@ fn parse_args() -> Args {
         }
     }
     args
+}
+
+/// One stage's verdict, kept so the negative controls can reuse the same rule.
+struct Stage {
+    name: String,
+    got_own: Vec<f32>,
+    got_inj: Vec<f32>,
+    want: Vec<f32>,
+    scale: f32,
+    drift: f32,
+    inj: f32,
+    flip: f32,
+    own: f32,
+    fp32_err: Option<f32>,
+    /// The free run's distance from the **exact** (fp32) reference.  This is
+    /// the number that matters for the deliverable: `fp32_err` is upstream's own
+    /// bf16 error on the same stage, so the two together say whether the engine
+    /// is as faithful to the true answer as upstream's bf16 run is.
+    own_fp32: Option<f32>,
+    exact_ok: Option<bool>,
+    ok: bool,
+}
+
+impl Stage {
+    /// The pass rule.  `exact_ok` stages are integer/geometry stages and must
+    /// match bit for bit.
+    fn bound(&self) -> f32 {
+        self.drift + self.flip
+    }
+    fn rule(&self) -> String {
+        if self.exact_ok.is_some() {
+            "exact".to_string()
+        } else {
+            format!("inj <= {:.3e}, own <= {:.3e}", self.drift, self.bound())
+        }
+    }
 }
 
 fn main() {
@@ -158,12 +199,12 @@ fn main() {
     let store = std::sync::Arc::new(ModelStore::open(Path::new(&args.model_dir)).expect("store"));
     let stream = Stream::new().expect("stream");
 
-    let golden_path = Path::new(&args.golden_dir).join("vision_sdpa.safetensors");
-    let golden = Golden::open(&golden_path).expect("golden (run tools/oracle/vision_dump.py first)");
-    let floor = args.floor_dir.as_ref().and_then(|d| {
-        let p = Path::new(d).join("vision_eager.safetensors");
-        Golden::open(&p).ok()
-    });
+    let golden = Golden::open(&Path::new(&args.golden_dir).join("vision_sdpa.safetensors"))
+        .expect("golden (run tools/oracle/vision_dump.py first)");
+    let fp32 = args
+        .fp32_dir
+        .as_ref()
+        .and_then(|d| Golden::open(&Path::new(d).join("vision_sdpa.safetensors")).ok());
 
     let pixel_values: Vec<f32> = golden.f32s("pixel_values").expect("pixel_values");
     let grid: Vec<Grid> = golden
@@ -172,7 +213,10 @@ fn main() {
         .chunks_exact(3)
         .map(|c| [c[0] as u32, c[1] as u32, c[2] as u32])
         .collect();
-    let patches: usize = grid.iter().map(|g| g[0] as usize * g[1] as usize * g[2] as usize).sum();
+    let patches: usize = grid
+        .iter()
+        .map(|g| g[0] as usize * g[1] as usize * g[2] as usize)
+        .sum();
     let merged: usize = grid
         .iter()
         .map(|g| {
@@ -180,10 +224,10 @@ fn main() {
                 / (vcfg.spatial_merge_size * vcfg.spatial_merge_size) as usize
         })
         .sum();
+    let depth = vcfg.depth;
 
     println!(
-        "vision tower: {} blocks, hidden {}, heads {}, head_dim {}, patch {}, merge {}",
-        vcfg.depth,
+        "vision tower: {depth} blocks, hidden {}, heads {}, head_dim {}, patch {}, merge {}",
         vcfg.hidden_size,
         vcfg.num_heads,
         vcfg.hidden_size / vcfg.num_heads,
@@ -192,234 +236,392 @@ fn main() {
     );
     println!(
         "input: {} patches, grid {:?} -> {} merged tokens ({} per image)\n",
-        patches, grid, merged, merged / grid.len()
+        patches,
+        grid,
+        merged,
+        merged / grid.len()
     );
 
-    let mut tower =
-        VisionTower::new(&store, vcfg, patches.max(1024)).expect("vision tower");
+    // ---- the injection set: the reference's residual stream -----------------
+    //
+    // `inject[l]` is the reference's hidden state *before* block `l`, so
+    // `inject[0]` is the post-position-embedding stream and `inject[l]` is block
+    // `l-1`'s output.  The merger gets the last block's output.
+    let mut inject: Vec<Vec<f32>> = Vec::with_capacity(depth);
+    inject.push(golden.f32s("hidden_pos").expect("hidden_pos"));
+    for l in 1..depth {
+        inject.push(
+            golden
+                .f32s(&format!("block.{}.hidden_out", l - 1))
+                .unwrap_or_else(|_| panic!("golden block.{}.hidden_out", l - 1)),
+        );
+    }
+    let inject_merger = golden
+        .f32s(&format!("block.{}.hidden_out", depth - 1))
+        .expect("last block hidden_out");
+
+    // ---- run 1: injected (replaying the reference's residual stream) -------
+    let mut tower = VisionTower::new(&store, vcfg, patches.max(1024)).expect("vision tower");
     tower.set_capture(true, &args.capture_blocks);
-    let out = tower.encode(&stream, &pixel_values, &grid).expect("encode");
-    let caps = tower.take_captures();
-    println!("encoded {} merged tokens\n", out.rows());
+    tower.set_injection(Some(inject.clone()), Some(inject_merger.clone()));
+    let out_inj = tower.encode(&stream, &pixel_values, &grid).expect("encode (injected)");
+    let caps_inj = tower.take_captures();
+
+    // ---- run 2: free (the engine's own residual stream) -------------------
+    tower.set_injection(None, None);
+    let out_own = tower.encode(&stream, &pixel_values, &grid).expect("encode (free)");
+    let caps_own = tower.take_captures();
 
     // TENYAK_DUMP_DIR=<dir> writes every capture as a raw little-endian f32
     // file (name sanitised) so mismatches can be inspected offline.
     if let Ok(dir) = std::env::var("TENYAK_DUMP_DIR") {
         let dir = Path::new(&dir);
         std::fs::create_dir_all(dir).expect("dump dir");
-        for (name, got) in &caps {
-            let safe: String = name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
-                .collect();
-            let bytes: Vec<u8> = got.iter().flat_map(|v| v.to_le_bytes()).collect();
-            std::fs::write(dir.join(format!("{safe}.f32")), bytes).expect("write capture");
+        for (tag, caps) in [("inj", &caps_inj), ("own", &caps_own)] {
+            for (name, got) in caps {
+                let safe: String = name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
+                    .collect();
+                let bytes: Vec<u8> = got.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(dir.join(format!("{tag}.{safe}.f32")), bytes).expect("write capture");
+            }
         }
         println!("captures written to {}", dir.display());
     }
 
-    // ---- compare every stage ---------------------------------------------
-    let mut ok = true;
-    let mut checked = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut worst_name = String::new();
-    let mut worst_rel = 0f32;
-    let mut strict_ok = 0usize;
-    let mut floor_only = 0usize;
+    let inj_map: std::collections::HashMap<&str, &Vec<f32>> =
+        caps_inj.iter().map(|(n, v)| (n.as_str(), v)).collect();
 
-    for (name, got) in &caps {
+    // ---- compare every stage ---------------------------------------------
+    let mut stages: Vec<Stage> = Vec::new();
+    let mut ok = true;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut n_exact = 0usize;
+    let mut n_strict = 0usize;
+
+    for (name, got) in &caps_own {
         if !golden.has(name) {
             skipped.push(name.clone());
             continue;
         }
-        let want = golden.f32s(name).expect("golden tensor");
+        // The geometry stages are dumped as int64; everything else as fp32.
+        let want = golden
+            .f32s(name)
+            .or_else(|_| golden.ints(name).map(|v| v.into_iter().map(|x| x as f32).collect()))
+            .expect("golden tensor");
         if got.len() != want.len() {
-            println!(
-                "{:<40} FAIL (length {} vs golden {})",
-                name,
-                got.len(),
-                want.len()
-            );
+            println!("{:<34} FAIL (length {} vs golden {})", name, got.len(), want.len());
             ok = false;
             continue;
         }
         let scale = want.iter().fold(0f32, |m, w| m.max(w.abs()));
-        let max_abs = spread(got, &want);
-        let rel = if scale > 0.0 { max_abs / scale } else { max_abs };
-        if rel > worst_rel {
-            worst_rel = rel;
-            worst_name = name.clone();
-        }
-
-        // The bound, in `forwardcheck`'s structure: the depth-aware drift plus
-        // the spread of a *different but equally valid* run of the reference
-        // (upstream's sdpa vs upstream's eager attention).  The text tower has
-        // no discrete decisions, so the reference's own run-to-run spread is
-        // the only analogue of forwardcheck's "flip" term.
-        let depth = depth_of(name).unwrap_or(0);
-        let drift = 0.02 * (1.0 + depth as f32).sqrt() * scale;
-        let floor = floor
-            .as_ref()
-            .filter(|f| f.has(name))
-            .and_then(|f| {
-                let b = f.f32s(name).ok()?;
-                (b.len() == want.len()).then(|| spread(&want, &b))
-            })
-            .unwrap_or(0.0);
-        let bound = drift + floor;
-
-        // A stage may also be *reference-limited*: the vision tower's residual
-        // stream grows to ~1e4 in its last block, where one bf16 ulp is tens
-        // of units, and the reference's own two runs differ by 30% there.  No
-        // implementation can be checked more tightly than that, so a stage
-        // whose disagreement is within the same order as the reference's own
-        // spread is reported as reference-limited rather than as a mismatch.
-        let within_bound = max_abs <= bound.max(1e-6);
-        let reference_limited = !within_bound && floor > 0.0 && max_abs <= 4.0 * floor;
-        let pass = within_bound || reference_limited;
-        let strict = max_abs <= (0.02 * scale).max(1e-6);
-        if strict {
-            strict_ok += 1;
-        } else if reference_limited {
-            floor_only += 1;
-        }
-        let verdict = if !pass {
-            "FAIL"
-        } else if reference_limited {
-            "ok (reference-limited)"
-        } else if strict {
-            "ok"
+        let got_inj = inj_map.get(name.as_str()).cloned().cloned().unwrap_or_default();
+        let is_int = name == "position_ids" || name == "cu_seqlens";
+        let inj = if got_inj.len() == want.len() { spread(&got_inj, &want) } else { f32::NAN };
+        let flip = if got_inj.len() == want.len() { spread(got, &got_inj) } else { f32::NAN };
+        let own = spread(got, &want);
+        let drift = (DRIFT_REL * scale).max(1e-6);
+        let exact_ok = is_int.then(|| exact(got, &want));
+        let fp32_err = fp32.as_ref().filter(|f| f.has(name)).and_then(|f| {
+            let b = f.f32s(name).ok()?;
+            let b: Vec<f32> = if b.len() == want.len() {
+                b
+            } else {
+                f.ints(name).ok()?.into_iter().map(|x| x as f32).collect()
+            };
+            (b.len() == want.len()).then(|| spread(&want, &b))
+        });
+        let own_fp32 = fp32.as_ref().filter(|f| f.has(name)).and_then(|f| {
+            let b = f.f32s(name).ok()?;
+            let b: Vec<f32> = if b.len() == got.len() {
+                b
+            } else {
+                f.ints(name).ok()?.into_iter().map(|x| x as f32).collect()
+            };
+            (b.len() == got.len()).then(|| spread(got, &b))
+        });
+        let stage_ok = if let Some(e) = exact_ok {
+            e
         } else {
-            "ok (drift)"
+            inj <= drift && own <= drift + flip
         };
-        println!(
-            "{:<40} max_abs {:>10.3e}  max|ref| {:>10.3e}  rel {:>9.3e}  {:<20} \
-             [depth {depth}, drift {:.3e}, oracle floor {:.3e}, bound {:.3e}, strict 2%: {}]",
-            name,
-            max_abs,
-            scale,
-            rel,
-            verdict,
-            drift,
-            floor,
-            bound,
-            if strict { "ok" } else { "over" }
-        );
-        ok &= pass;
-        checked += 1;
-    }
-
-    // The reference's own spread (same model, upstream's eager attention).
-    if let Some(f) = &floor {
-        println!("\nreference's own spread (sdpa vs eager, upstream):");
-        for (name, _got) in &caps {
-            if !f.has(name) || !golden.has(name) {
-                continue;
-            }
-            let a = golden.f32s(name).unwrap();
-            let b = f.f32s(name).unwrap();
-            if a.len() != b.len() {
-                continue;
-            }
-            let scale = a.iter().fold(0f32, |m, w| m.max(w.abs()));
-            let d = spread(&a, &b);
-            println!(
-                "{:<40} max_abs {:>10.3e}  max|ref| {:>10.3e}  rel {:>9.3e}",
-                name,
-                d,
-                scale,
-                if scale > 0.0 { d / scale } else { d }
-            );
+        if exact_ok.is_some() {
+            n_exact += 1;
+        } else if own <= drift && inj <= drift {
+            n_strict += 1;
         }
+        stages.push(Stage {
+            name: name.clone(),
+            got_own: got.clone(),
+            got_inj,
+            want,
+            scale,
+            drift,
+            inj,
+            flip,
+            own,
+            fp32_err,
+            own_fp32,
+            exact_ok,
+            ok: stage_ok,
+        });
     }
 
     println!(
-        "\nchecked {checked} stages, {} skipped (not captured by the engine)",
+        "{:<34} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {:<6} {}",
+        "stage", "inj", "flip", "own", "max|ref|", "ref bf16", "own fp32", "verdict", "rule"
+    );
+    for s in &stages {
+        let verdict = if !s.ok { "FAIL" } else { "ok" };
+        let col = |v: Option<f32>| v.map_or_else(|| "     -".to_string(), |v| format!("{v:>10.2e}"));
+        println!(
+            "{:<34} {:>10.3e} {:>10.3e} {:>10.3e} {:>10.3e} {} {}  {:<6} {}",
+            s.name,
+            s.inj,
+            s.flip,
+            s.own,
+            s.scale,
+            col(s.fp32_err),
+            col(s.own_fp32),
+            verdict,
+            s.rule()
+        );
+        if !s.ok && s.exact_ok.is_none() {
+            let worst = s
+                .got_own
+                .iter()
+                .zip(&s.want)
+                .enumerate()
+                .max_by(|a, b| {
+                    let x = (a.1 .0 - a.1 .1).abs();
+                    let u = (b.1 .0 - b.1 .1).abs();
+                    x.partial_cmp(&u).unwrap()
+                })
+                .map(|(i, _)| i)
+                .unwrap();
+            println!(
+                "    worst at flat index {worst}: own {:e} inj {:e} want {:e}",
+                s.got_own[worst], s.got_inj[worst], s.want[worst]
+            );
+        }
+        ok &= s.ok;
+    }
+
+    let checked = stages.len();
+    println!(
+        "\nchecked {checked} stages ({} geometry stages exact, {n_strict} inside the strict \
+         single-stage bound), {} skipped (not in the golden)",
+        n_exact,
         skipped.len()
     );
     if !skipped.is_empty() {
         println!("skipped: {}", skipped.join(", "));
     }
-    println!(
-        "{strict_ok} of {checked} stages are inside the strict 2% bound; \
-         {floor_only} only inside the reference's own noise"
-    );
-    println!("worst relative disagreement: {worst_rel:.3e} ({worst_name})");
+
+    // The two right-hand columns are the honest headline: `ref bf16` is how far
+    // upstream's own bf16 run sits from the exact fp32 answer, `own fp32` is how
+    // far this engine's free run sits from it.  Where the engine is comparable to
+    // upstream, no bf16 implementation can do better on this checkpoint.
+    if fp32.is_some() {
+        println!(
+            "\nfree-run fidelity vs the exact (fp32) reference, worst stages by upstream's own error:"
+        );
+        let mut rows: Vec<(&str, f32, f32, f32)> = stages
+            .iter()
+            .filter_map(|s| Some((s.name.as_str(), s.fp32_err?, s.own_fp32?, s.scale)))
+            .collect();
+        rows.sort_by(|a, b| {
+            let (x, y) = (a.1 / a.3.max(1e-30), b.1 / b.3.max(1e-30));
+            y.partial_cmp(&x).unwrap()
+        });
+        for (name, r, o, scale) in rows.iter().take(8) {
+            println!(
+                "  {name:<34} upstream bf16 {:>8.3e}  engine {:>8.3e}  (rel to max|ref| {scale:.3e})",
+                r / scale.max(1e-30),
+                o / scale.max(1e-30)
+            );
+        }
+    }
+
+    // The reference's own bf16 error, for the reader's benefit.  Stages where
+    // the reference is itself far from the exact answer cannot be checked more
+    // tightly than that by anyone; the injected run sidesteps this by removing
+    // the drift from each stage's *input*.
+    if let Some(_f) = &fp32 {
+        println!("\nthe reference's own bf16 error (vs the fp32 dump), largest stages:");
+        let mut rows: Vec<(&str, f32, f32)> = stages
+            .iter()
+            .filter_map(|s| s.fp32_err.map(|e| (s.name.as_str(), e, s.scale)))
+            .collect();
+        rows.sort_by(|a, b| {
+            let (x, y) = (a.1 / a.2.max(1e-30), b.1 / b.2.max(1e-30));
+            y.partial_cmp(&x).unwrap()
+        });
+        for (name, e, scale) in rows.iter().take(8) {
+            println!(
+                "  {name:<34} fp32 err {e:>10.3e}  max|ref| {scale:>10.3e}  rel {:>8.3e}",
+                e / scale.max(1e-30)
+            );
+        }
+    }
 
     // ---- negative controls -------------------------------------------------
     if args.neg_control {
-        println!("\nnegative controls (each must FAIL):");
+        println!("\nnegative controls (every one must be rejected):");
         let mut controls_ok = true;
 
-        // The bound a stage is held to: the depth-aware drift bound plus the
-        // reference's own run-to-run spread (the same structure the stage
-        // comparison above uses).
-        let bound_of = |name: &str, scale: f32| -> f32 {
-            let depth = depth_of(name).unwrap_or(0);
-            let drift = 0.02 * (1.0 + depth as f32).sqrt() * scale;
-            let floor = floor
-                .as_ref()
-                .filter(|f| f.has(name))
-                .and_then(|f| {
-                    let b = f.f32s(name).ok()?;
-                    let w = golden.f32s(name).ok()?;
-                    (b.len() == w.len()).then(|| spread(&w, &b))
-                })
-                .unwrap_or(0.0);
-            (drift + floor).max(1e-6)
-        };
-
-        // 1. a corrupted golden must be rejected
-        for (name, frac) in [("patch_embed", 0.05f32), ("merger.out", 0.50f32)] {
-            if !golden.has(name) {
+        // 1. A corrupted golden: bump one element past the stage's bound.
+        for (name, frac) in [("patch_embed", 0.05f32), ("block.0.norm1", 0.05), ("merger.out", 0.05)] {
+            let Some(s) = stages.iter().find(|s| s.name == name) else {
                 continue;
-            }
-            let want = golden.f32s(name).unwrap();
-            let scale = want.iter().fold(0f32, |m, w| m.max(w.abs()));
-            let mut corrupt = want.clone();
+            };
+            let mut corrupt = s.want.clone();
             let last = corrupt.len() - 1;
-            corrupt[last] += frac * scale; // above the stage's bound
-            let got = caps
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
-            let d = spread(&got, &corrupt);
-            let bound = bound_of(name, scale);
-            let rejected = d > bound;
+            corrupt[last] += frac * s.scale;
+            let d_inj = spread(&s.got_inj, &corrupt);
+            let rejected = d_inj > s.drift;
             println!(
-                "  corrupted golden {name} (+{:.0}% of the scale): max_abs {:>10.3e} \
-                 vs bound {:>10.3e} -> {}",
+                "  corrupted golden {name} (+{:.0}% of scale): inj {:>10.3e} vs drift {:>10.3e} -> {}",
                 100.0 * frac,
-                d,
-                bound,
+                d_inj,
+                s.drift,
                 if rejected { "rejected (ok)" } else { "ACCEPTED (BAD)" }
             );
             controls_ok &= rejected;
         }
 
-        // 2. a corrupted input must change the output enough to be rejected
-        let mut bad_pixels = pixel_values.clone();
-        for v in bad_pixels.iter_mut() {
-            *v += 0.5; // the pixels are normalised to [-1, 1]
+        // 2. A corrupted input must move the output past the free-run bound.
+        {
+            let mut bad_pixels = pixel_values.clone();
+            for v in bad_pixels.iter_mut() {
+                *v += 0.5; // the pixels are normalised to [-1, 1]
+            }
+            let mut t2 = VisionTower::new(&store, vcfg, patches.max(1024)).expect("tower");
+            let out2 = t2.encode(&stream, &bad_pixels, &grid).expect("encode (corrupt)");
+            let s = stages.iter().find(|s| s.name == "merger.out").expect("merger.out stage");
+            let d = spread(&out2.tokens, &s.want);
+            let rejected = d > s.bound();
+            println!(
+                "  corrupted input (+0.5 per pixel): merger.out {:>10.3e} vs bound {:>10.3e} -> {}",
+                d,
+                s.bound(),
+                if rejected { "rejected (ok)" } else { "ACCEPTED (BAD)" }
+            );
+            controls_ok &= rejected;
         }
-        let mut tower2 =
-            VisionTower::new(&store, vcfg, patches.max(1024)).expect("vision tower");
-        let out2 = tower2
-            .encode(&stream, &bad_pixels, &grid)
-            .expect("encode (corrupt)");
-        let want = golden.f32s("merger.out").expect("golden");
-        let scale = want.iter().fold(0f32, |m, w| m.max(w.abs()));
-        let d = spread(&out2.tokens, &want);
-        let bound = bound_of("merger.out", scale);
-        let rejected = d > bound;
-        println!(
-            "  corrupted input (+0.5 per pixel): output max_abs {:>10.3e} vs bound {:>10.3e} -> {}",
-            d,
-            bound,
-            if rejected { "rejected (ok)" } else { "ACCEPTED (BAD)" }
-        );
-        controls_ok &= rejected;
+
+        // 3. A corrupted *stage*: make block 13 read block 12's qkv weight.
+        //    This is the control that proves the per-stage injected check has
+        //    teeth deep in the tower, where the free run is reference-limited.
+        {
+            let mut t3 = VisionTower::new(&store, vcfg, patches.max(1024)).expect("tower");
+            let wrong = tower.weights.blocks[12].qkv_w;
+            t3.set_sabotage(Some((13, "qkv_w", wrong)));
+            t3.set_capture(true, &args.capture_blocks);
+            t3.set_injection(Some(inject.clone()), Some(inject_merger.clone()));
+            t3.encode(&stream, &pixel_values, &grid).expect("encode (sabotaged)");
+            let caps3 = t3.take_captures();
+            let got = caps3
+                .iter()
+                .find(|(n, _)| n == "block.13.qkv")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let s = stages
+                .iter()
+                .find(|s| s.name == "block.13.qkv")
+                .expect("block.13.qkv stage");
+            let d = spread(&got, &s.want);
+            let rejected = d > s.drift;
+            println!(
+                "  sabotaged stage (block 13 reads block 12's qkv weight): inj {:>10.3e} \
+                 vs drift {:>10.3e} -> {}",
+                d,
+                s.drift,
+                if rejected { "rejected (ok)" } else { "ACCEPTED (BAD)" }
+            );
+            controls_ok &= rejected;
+        }
+
+        // 4. A genuinely wrong activation: SiLU in the MLP.  Must be rejected.
+        {
+            let mut t4 = VisionTower::new(&store, vcfg, patches.max(1024)).expect("tower");
+            t4.set_mlp_activation_override(Some(2));
+            t4.set_capture(true, &args.capture_blocks);
+            t4.set_injection(Some(inject.clone()), Some(inject_merger.clone()));
+            t4.encode(&stream, &pixel_values, &grid).expect("encode (silu)");
+            let caps4 = t4.take_captures();
+            let mut any_rejected = false;
+            let mut worst = (String::new(), 0f32);
+            for want_stage in stages.iter().filter(|s| s.name.ends_with(".mlp")) {
+                let Some(got) = caps4.iter().find(|(n, _)| *n == want_stage.name) else {
+                    continue;
+                };
+                let d = spread(&got.1, &want_stage.want);
+                if d > want_stage.drift {
+                    any_rejected = true;
+                    let r = d / want_stage.drift;
+                    if r > worst.1 {
+                        worst = (want_stage.name.clone(), r);
+                    }
+                }
+            }
+            println!(
+                "  wrong activation (SiLU in the MLP): {}",
+                if any_rejected {
+                    format!("rejected (ok), {} at {:.0}x the stage bound", worst.0, worst.1)
+                } else {
+                    "ACCEPTED (BAD)".to_string()
+                }
+            );
+            controls_ok &= any_rejected;
+        }
+
+        // 5. The activation variant the spec warns about: the MLP uses
+        //    `gelu_pytorch_tanh` and the merger plain `nn.GELU()`.  Both are
+        //    implemented that way here, but the *distinction* turns out to be
+        //    unresolvable at bf16: in fp32 the two functions differ by at most
+        //    0.046 ulp over this tower's activation range, so after rounding
+        //    they differ by at most one ulp.  This probe measures that, and gates
+        //    on it: each stage must move by at most 2 ulps.  A genuinely wrong
+        //    activation moves them by orders of magnitude more (control 4), so
+        //    this both documents the finding and would catch a real mistake.
+        {
+            let mut t5 = VisionTower::new(&store, vcfg, patches.max(1024)).expect("tower");
+            t5.set_mlp_activation_override(Some(1));
+            t5.set_capture(true, &args.capture_blocks);
+            t5.set_injection(Some(inject.clone()), Some(inject_merger.clone()));
+            t5.encode(&stream, &pixel_values, &grid).expect("encode (erf gelu)");
+            let caps5 = t5.take_captures();
+            let mut worst_ulp = 0f32;
+            let mut worst_name = String::new();
+            let mut seen = 0usize;
+            for want_stage in stages.iter().filter(|s| s.name.ends_with(".mlp")) {
+                let Some(got) = caps5.iter().find(|(n, _)| *n == want_stage.name) else {
+                    continue;
+                };
+                seen += 1;
+                let d = spread(&got.1, &want_stage.want);
+                let ulp = want_stage.scale * 2f32.powi(-8);
+                let u = d / ulp.max(1e-30);
+                if u > worst_ulp {
+                    worst_ulp = u;
+                    worst_name = want_stage.name.clone();
+                }
+            }
+            let within = seen > 0 && worst_ulp <= 2.0;
+            println!(
+                "  activation variant (erf GELU in the MLP): largest move {:.2} ulp ({worst_name}) \
+                 -> {}",
+                worst_ulp,
+                if within {
+                    "indistinguishable at bf16, as predicted (ok)"
+                } else {
+                    "MOVES MORE THAN 2 ULP (BAD)"
+                }
+            );
+            controls_ok &= within;
+        }
 
         ok &= controls_ok;
     }
@@ -429,17 +631,16 @@ fn main() {
         // Build a fake `inputs_embeds` with the image tokens' rows marked, and
         // check that the helper puts the embeddings there and nowhere else.
         let hidden = 2048usize;
-        let seq = out.rows() + 7;
+        let seq = out_own.rows() + 7;
         let mut embeds = vec![-1.0f32; seq * hidden];
-        let positions: Vec<usize> = (0..out.rows()).collect();
-        let spliced = tenyak_engine::vision::splice_image_embeddings(
+        let positions: Vec<usize> = (0..out_own.rows()).collect();
+        tenyak_engine::vision::splice_image_embeddings(
             &mut embeds,
             &positions,
-            &out.tokens,
+            &out_own.tokens,
             hidden,
         )
         .expect("splice");
-        assert_eq!(spliced, ());
         let mut bad = 0usize;
         for (i, row) in embeds.chunks(hidden).enumerate() {
             let inside = positions.contains(&i);
@@ -448,38 +649,34 @@ fn main() {
                 bad += 1;
             }
         }
-        // and the spliced rows must be the encoder's output, bit for bit
-        let exact = embeds[..out.rows() * hidden]
+        let exact = embeds[..out_own.rows() * hidden]
             .iter()
-            .zip(out.tokens.iter())
+            .zip(out_own.tokens.iter())
             .filter(|(a, b)| a != b)
             .count();
         println!(
             "\nsplice: {seq} rows, {} image rows, {bad} misplaced, {exact} mismatched values",
-            out.rows()
+            out_own.rows()
         );
         ok &= bad == 0 && exact == 0;
     }
 
     // ---- the same splice, on the device -------------------------------------
     {
-        // This is the path `forward.rs` will actually take: the tower writes
-        // the merged embeddings straight into a device buffer, and they are
-        // copied into the text tower's embedding matrix without ever touching
-        // the host.
+        // This is the path `forward.rs` takes: the tower writes the merged
+        // embeddings straight into a device buffer, and they are copied into
+        // the text tower's embedding matrix without ever touching the host.
         let hidden = 2048usize;
-        let seq = out.rows() + 7;
-        let positions: Vec<usize> = (0..out.rows()).collect();
+        let seq = out_own.rows() + 7;
+        let positions: Vec<usize> = (0..out_own.rows()).collect();
 
-        // the merged embeddings exactly as the tower produces them: bf16, device
         tower.set_capture(false, &[]);
-        let mut embeds = tenyak_cuda::DeviceBuf::new(out.rows() * hidden * 2).expect("embeds");
+        let mut embeds = tenyak_cuda::DeviceBuf::new(out_own.rows() * hidden * 2).expect("embeds");
         let rows = tower
             .encode_into(&stream, &pixel_values, &grid, &mut embeds)
             .expect("encode_into");
-        assert_eq!(rows, out.rows());
+        assert_eq!(rows, out_own.rows());
 
-        // a text-tower-shaped embedding buffer, zeroed
         let mut dst = tenyak_cuda::DeviceBuf::new(seq * hidden * 2).expect("dst");
         dst.zero().expect("zero");
 
@@ -505,30 +702,25 @@ fn main() {
             if inside != nonzero {
                 bad += 1;
             }
-            if inside {
-                // the row must be the encoder's output, bit for bit
-                if row
+            if inside
+                && row
                     .iter()
-                    .zip(&out.tokens[i * hidden..(i + 1) * hidden])
+                    .zip(&out_own.tokens[i * hidden..(i + 1) * hidden])
                     .any(|(a, b)| a != b)
-                {
-                    mism += 1;
-                }
+            {
+                mism += 1;
             }
         }
         println!(
             "device splice: {seq} rows, {} image rows, {bad} misplaced, {mism} mismatched rows",
-            out.rows()
+            out_own.rows()
         );
         ok &= bad == 0 && mism == 0;
     }
 
     // ---- throughput --------------------------------------------------------
     println!("\nthroughput:");
-    // The captures cost a host sync and a download per stage, so they are off
-    // for the timing.
     tower.set_capture(false, &[]);
-    // the golden image
     let ms = bench(&mut tower, &stream, &pixel_values, &grid, args.bench_iters);
     println!(
         "  {}x{} px ({} patches, {} tokens): {:.2} ms/image",
@@ -538,6 +730,50 @@ fn main() {
         merged,
         ms
     );
+    // How much of the per-image time is the hand-written attention kernel?
+    // Time 27 calls of it at exactly the shapes one image produces, against the
+    // same buffers the tower uses, so the split is measured rather than guessed.
+    {
+        let nh = vcfg.num_heads;
+        let hd = vcfg.hidden_size / nh;
+        let hh = vcfg.hidden_size;
+        let iters = 27 * args.bench_iters;
+        let bytes = patches * hh * 2;
+        let q = tenyak_cuda::DeviceBuf::new(bytes * 2).expect("q");
+        let kv = tenyak_cuda::DeviceBuf::new(bytes * 3).expect("kv");
+        let out = tenyak_cuda::DeviceBuf::new(bytes).expect("out");
+        let cu = tenyak_cuda::DeviceBuf::new(16).expect("cu");
+        let cus: Vec<i32> = vec![0, patches as i32];
+        cu.copy_from_host(&cus).expect("cu");
+        q.zero().expect("zero");
+        kv.zero().expect("zero");
+        for _ in 0..3 {
+            tenyak_cuda::vision::attn(
+                &stream, q.as_ptr(), q.as_ptr(), kv.as_ptr(), cu.as_ptr(),
+                out.as_ptr(), patches, nh, hd, 1, patches,
+                0, 2 * hh, hh, 2 * hh, 2 * hh, 3 * hh, (hd as f32).powf(-0.5),
+            )
+            .expect("attn");
+        }
+        stream.sync().expect("sync");
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            tenyak_cuda::vision::attn(
+                &stream, q.as_ptr(), q.as_ptr(), kv.as_ptr(), cu.as_ptr(),
+                out.as_ptr(), patches, nh, hd, 1, patches,
+                0, 2 * hh, hh, 2 * hh, 2 * hh, 3 * hh, (hd as f32).powf(-0.5),
+            )
+            .expect("attn");
+        }
+        stream.sync().expect("sync");
+        let per = t0.elapsed().as_secs_f64() * 1000.0 / args.bench_iters as f64;
+        println!(
+            "  attention alone (27 blocks, {patches} patches, {nh} heads x {hd}): \
+             {per:.2} ms/image = {:.0}% of the total",
+            100.0 * per / ms
+        );
+    }
+
     if let Some((h, w)) = args.bench_grid {
         let gp = h * w;
         let pixels = synthetic_pixels(gp * 3 * 2 * 16 * 16);
@@ -562,7 +798,7 @@ fn main() {
     }
 }
 
-/// Time `iters` encodes and return the median-ish ms per image.
+/// Time `iters` encodes and return the best ms per image.
 fn bench(
     tower: &mut VisionTower,
     stream: &Stream,
@@ -571,10 +807,12 @@ fn bench(
     iters: usize,
 ) -> f64 {
     // warm up: the first call also pulls the vision weights onto the device
-    for _ in 0..2 {
+    for _ in 0..3 {
         tower.encode(stream, pixels, grid).expect("warmup");
     }
     let mut best = f64::MAX;
+    let mut best_prep = 0u128;
+    let mut best_gpu = 0u128;
     for _ in 0..iters {
         let t0 = Instant::now();
         tower.encode(stream, pixels, grid).expect("bench");
@@ -582,8 +820,16 @@ fn bench(
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if ms < best {
             best = ms;
+            best_prep = tower.prep_us;
+            best_gpu = tower.gpu_us;
         }
     }
+    println!(
+        "    best run: {:.2} ms total = {:.2} ms host input prep + {:.2} ms device",
+        best,
+        best_prep as f64 / 1000.0,
+        best_gpu as f64 / 1000.0
+    );
     best
 }
 

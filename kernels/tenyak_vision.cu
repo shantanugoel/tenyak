@@ -349,6 +349,24 @@ extern "C" int ty_vision_gelu_erf(void *x, size_t n, void *stream) {
     return 0;
 }
 
+// SiLU, used only by visioncheck's negative control: it is a *genuinely* wrong
+// activation for this tower, and the control needs something that is not merely
+// a different-but-equivalent rounding of the right function.
+__global__ void k_vision_silu(bf16 *x, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = to_f(x[i]);
+    x[i] = to_b(v / (1.0f + __expf(-v)));
+}
+
+extern "C" int ty_vision_silu(void *x, size_t n, void *stream) {
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    k_vision_silu<<<blocks, threads, 0, (cudaStream_t)stream>>>((bf16 *)x, n);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
 // ------------------------------------------------- position-embed resample
 //
 // The learned position table is a 48x48 grid that upstream bilinearly

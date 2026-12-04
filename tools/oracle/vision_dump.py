@@ -115,7 +115,9 @@ def load_visual_state_dict(model_dir: str) -> dict[str, torch.Tensor]:
     return sd
 
 
-def build_model(model_dir: str, device: str) -> tuple[Qwen4MoeVisionModel, dict[str, Any]]:
+def build_model(
+    model_dir: str, device: str, dtype: str = "bf16"
+) -> tuple[Qwen4MoeVisionModel, dict[str, Any]]:
     with open(os.path.join(model_dir, "config.json")) as fh:
         full = json.load(fh)
     vc = Qwen4MoeVisionConfig(**full["vision_config"])
@@ -125,13 +127,13 @@ def build_model(model_dir: str, device: str) -> tuple[Qwen4MoeVisionModel, dict[
     missing, unexpected = model.load_state_dict(sd, strict=True)
     assert not missing and not unexpected, (missing, unexpected)
 
-    # Cast to bf16 the way `from_pretrained(dtype="bfloat16")` does — but keep
-    # the rotary `inv_freq` in fp32: it is a non-persistent buffer, so a
-    # blanket `.to(bfloat16)` would round it and change every image token.
-    # Save the exact fp32 values *before* the cast and put them back after.
+    # The rotary `inv_freq` is a non-persistent buffer, so a blanket cast would
+    # round it and change every image token.  Save the exact fp32 values before
+    # the cast and put them back after.
     inv_freq = model.rotary_emb.inv_freq.detach().clone()
     original_inv_freq = model.rotary_emb.original_inv_freq.detach().clone()
-    model = model.to(torch.bfloat16)
+    torch_dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[dtype]
+    model = model.to(torch_dtype)
     model.rotary_emb.inv_freq = inv_freq
     model.rotary_emb.original_inv_freq = original_inv_freq
     model = model.to(device)
@@ -140,6 +142,7 @@ def build_model(model_dir: str, device: str) -> tuple[Qwen4MoeVisionModel, dict[
         "vision_config": full["vision_config"],
         "num_visual_tensors": len(sd),
         "rope_parameters": getattr(vc, "rope_parameters", None),
+        "dtype": dtype,
     }
     return model, meta
 
@@ -153,9 +156,11 @@ def run(
     grid_thw: torch.Tensor,
     capture_blocks: list[int],
     deep_only: bool,
+    dtype: str = "bf16",
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     device = pixel_values.device
     cfg = model.config
+    torch_dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[dtype]
     merge = cfg.spatial_merge_size
 
     captures: dict[str, torch.Tensor] = {}
@@ -209,7 +214,7 @@ def run(
 
     # The rotary tables, from upstream's own rotary embedding.
     cos, sin = model.rotary_emb(hidden_pos, position_ids)
-    captures["pos_embed"] = pos_embeds.to(torch.bfloat16)
+    captures["pos_embed"] = pos_embeds.to(torch_dtype)
     captures["hidden_pos"] = hidden_pos
     captures["rope.cos"] = cos
     captures["rope.sin"] = sin
@@ -268,6 +273,7 @@ def main() -> None:
     ap.add_argument("--out", default="tmp/oracle/vision")
     ap.add_argument("--attn-impl", default="sdpa", choices=["sdpa", "eager"])
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"])
     ap.add_argument("--image-width", type=int, default=640)
     ap.add_argument("--image-height", type=int, default=480)
     ap.add_argument(
@@ -290,14 +296,16 @@ def main() -> None:
     pixel_values = processed["pixel_values"].to(torch.float32)
     grid_thw = processed["image_grid_thw"]
 
-    model, meta = build_model(args.model, args.device)
+    model, meta = build_model(args.model, args.device, args.dtype)
     model.config._attn_implementation = args.attn_impl
     model.config._attn_implementation_internal = args.attn_impl
 
     pixel_values = pixel_values.to(args.device)
     grid_thw = grid_thw.to(args.device)
 
-    captures, checks = run(model, pixel_values, grid_thw, capture_blocks, args.deep_only)
+    captures, checks = run(
+        model, pixel_values, grid_thw, capture_blocks, args.deep_only, args.dtype
+    )
 
     tensors: dict[str, torch.Tensor] = {
         "pixel_values": pixel_values.detach().to(torch.float32).cpu().contiguous(),

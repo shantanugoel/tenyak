@@ -625,6 +625,24 @@ pub struct VisionTower {
     /// Verification only: blocks whose internals are captured.
     capture_blocks: Vec<usize>,
     captures: RefCell<Vec<(String, Vec<f32>)>>,
+    /// Verification only: the reference's own residual stream, injected before
+    /// each block (see [`VisionTower::set_injection`]).
+    inject: Option<Vec<Vec<f32>>>,
+    /// Verification only: the reference's residual stream before the merger.
+    inject_merger: Option<Vec<f32>>,
+    /// Verification only: a deliberately wrong weight id, used by the negative
+    /// control to prove the per-stage check has teeth.  `(block, field, id)`.
+    sabotage: Option<(usize, &'static str, usize)>,
+    /// Diagnostics: microseconds spent in the host-side input preparation
+    /// (geometry, f32->bf16 pixels, rotary tables, uploads) on the last call.
+    pub prep_us: u128,
+    /// Diagnostics: microseconds from the first kernel launch to the end of the
+    /// last one, on the last call.
+    pub gpu_us: u128,
+    /// Verification only: which wrong activation to substitute into the MLP.
+    /// `0` = none (the correct `gelu_pytorch_tanh`), `1` = the merger's exact
+    /// erf GELU, `2` = SiLU.  See [`VisionTower::set_mlp_activation_override`].
+    sabotage_gelu: u8,
 }
 
 impl VisionTower {
@@ -648,6 +666,12 @@ impl VisionTower {
             capture: false,
             capture_blocks: Vec::new(),
             captures: RefCell::new(Vec::new()),
+            inject: None,
+            inject_merger: None,
+            sabotage: None,
+            sabotage_gelu: 0,
+            prep_us: 0,
+            gpu_us: 0,
         })
     }
 
@@ -658,6 +682,53 @@ impl VisionTower {
         if !on {
             self.captures.borrow_mut().clear();
         }
+    }
+
+    /// Verification only: replay the reference's residual stream.
+    ///
+    /// This is `forwardcheck`'s injected run, transposed to a tower with no
+    /// discrete decisions.  `blocks[l]` is the reference's hidden state *before*
+    /// block `l` (`blocks[0]` is the post-position-embedding stream), and
+    /// `merger` is the reference's stream before the merger.  Each is uploaded
+    /// as bf16 and replaces the engine's own value, so every stage downstream of
+    /// it is computed from exactly the reference's input and its error is purely
+    /// local.
+    ///
+    /// With no injection the tower runs free, and the difference between the two
+    /// runs is a measurement of this engine's own sensitivity to its bf16
+    /// rounding — the term the free run's bound needs.
+    pub fn set_injection(&mut self, blocks: Option<Vec<Vec<f32>>>, merger: Option<Vec<f32>>) {
+        self.inject = blocks;
+        self.inject_merger = merger;
+    }
+
+    /// Verification only: make one block read a *wrong* weight tensor.
+    ///
+    /// `field` is one of `"norm1_w"`, `"norm1_b"`, `"norm2_w"`, `"norm2_b"`,
+    /// `"qkv_w"`, `"qkv_b"`, `"proj_w"`, `"proj_b"`, `"fc1_w"`, `"fc1_b"`,
+    /// `"fc2_w"`, `"fc2_b"`.  Used by the negative control.
+    pub fn set_sabotage(&mut self, spec: Option<(usize, &'static str, usize)>) {
+        self.sabotage = spec;
+    }
+
+    /// Verification only: substitute a different activation into the MLP.
+    ///
+    /// `None` restores the correct `gelu_pytorch_tanh`.  `Some(1)` uses the
+    /// merger's exact `nn.GELU()` — a legitimate alternative that turns out to
+    /// be numerically indistinguishable at bf16.  `Some(2)` uses SiLU, which is
+    /// genuinely wrong.  Both exist only for `visioncheck`'s negative controls.
+    pub fn set_mlp_activation_override(&mut self, which: Option<u8>) {
+        self.sabotage_gelu = which.unwrap_or(0);
+    }
+
+    /// Resolve a block weight id, applying the negative control's sabotage.
+    fn block_ptr(&self, l: usize, field: &str, id: usize) -> Result<*mut c_void, String> {
+        if let Some((bl, bf, bid)) = self.sabotage {
+            if bl == l && bf == field {
+                return self.store.device_ptr(bid);
+            }
+        }
+        self.store.device_ptr(id)
     }
 
     pub fn take_captures(&mut self) -> Vec<(String, Vec<f32>)> {
@@ -799,6 +870,7 @@ impl VisionTower {
         pixel_values: &[f32],
         grid_thw: &[Grid],
     ) -> Result<(usize, Vec<usize>), String> {
+        let t_prep = std::time::Instant::now();
         let geo = build_geometry(grid_thw, self.cfg.spatial_merge_size, self.cfg.num_grid_per_side)?;
         let p = geo.patches;
         let want = p * self.cfg.patch_elems();
@@ -813,6 +885,25 @@ impl VisionTower {
             return Err("no patches".to_string());
         }
 
+        // The host-side geometry is a stage like any other: upstream's
+        // `get_vision_position_ids` / `get_vision_cu_seqlens` decide the patch
+        // order and the attention segmentation, and a mistake in either is
+        // invisible in a magnitude comparison, so capture them exactly.
+        if self.capture {
+            let flat: Vec<f32> = geo
+                .positions
+                .iter()
+                .flat_map(|&(h, w)| [h as f32, w as f32])
+                .collect();
+            self.captures
+                .borrow_mut()
+                .push(("position_ids".to_string(), flat));
+            self.captures.borrow_mut().push((
+                "cu_seqlens".to_string(),
+                geo.cu_seqlens.iter().map(|v| *v as f32).collect(),
+            ));
+        }
+
         // ---- upload the inputs -------------------------------------------
         let pixels: Vec<u16> = pixel_values.iter().map(|v| f32_to_bf16(*v)).collect();
         self.ws.pixel.copy_from_host(&pixels).map_err(|e| format!("pixel H2D: {e}"))?;
@@ -823,6 +914,8 @@ impl VisionTower {
         self.ws.cos.copy_from_host(&cos).map_err(|e| format!("cos H2D: {e}"))?;
         self.ws.sin.copy_from_host(&sin).map_err(|e| format!("sin H2D: {e}"))?;
         stream.sync().map_err(|e| format!("vision input sync: {e}"))?;
+        self.prep_us = t_prep.elapsed().as_micros();
+        let t_gpu = std::time::Instant::now();
 
         // ---- patch embed ---------------------------------------------------
         let h = self.cfg.hidden_size;
@@ -895,9 +988,21 @@ impl VisionTower {
         for (l, bw) in self.weights.blocks.iter().enumerate() {
             let full = self.capture && self.capture_blocks.contains(&l);
 
+            // Replay the reference's residual stream into this block's input.
+            if let Some(inj) = &self.inject {
+                if let Some(h) = inj.get(l) {
+                    let bits: Vec<u16> = h.iter().map(|v| f32_to_bf16(*v)).collect();
+                    self.ws
+                        .hidden
+                        .copy_from_host(&bits)
+                        .map_err(|e| format!("inject block {l}: {e}"))?;
+                    stream.sync().map_err(|e| format!("inject sync {l}: {e}"))?;
+                }
+            }
+
             // norm1
-            let w = self.store.device_ptr(bw.norm1_w)?;
-            let b = self.store.device_ptr(bw.norm1_b)?;
+            let w = self.block_ptr(l, "norm1_w", bw.norm1_w)?;
+            let b = self.block_ptr(l, "norm1_b", bw.norm1_b)?;
             vk::layernorm(
                 stream,
                 self.ws.hidden.as_ptr(),
@@ -914,8 +1019,8 @@ impl VisionTower {
             }
 
             // qkv
-            let w = self.store.device_ptr(bw.qkv_w)?;
-            let b = self.store.device_ptr(bw.qkv_b)?;
+            let w = self.block_ptr(l, "qkv_w", bw.qkv_w)?;
+            let b = self.block_ptr(l, "qkv_b", bw.qkv_b)?;
             self.lt.linear(
                 stream,
                 self.ws.normed.as_ptr(),
@@ -1018,8 +1123,8 @@ impl VisionTower {
             }
 
             // attention projection + residual
-            let w = self.store.device_ptr(bw.proj_w)?;
-            let b = self.store.device_ptr(bw.proj_b)?;
+            let w = self.block_ptr(l, "proj_w", bw.proj_w)?;
+            let b = self.block_ptr(l, "proj_b", bw.proj_b)?;
             self.lt.linear(
                 stream,
                 self.ws.attn.as_ptr(),
@@ -1047,8 +1152,8 @@ impl VisionTower {
             }
 
             // norm2 + MLP + residual
-            let w = self.store.device_ptr(bw.norm2_w)?;
-            let b = self.store.device_ptr(bw.norm2_b)?;
+            let w = self.block_ptr(l, "norm2_w", bw.norm2_w)?;
+            let b = self.block_ptr(l, "norm2_b", bw.norm2_b)?;
             vk::layernorm(
                 stream,
                 self.ws.hidden.as_ptr(),
@@ -1064,8 +1169,8 @@ impl VisionTower {
                 self.cap(stream, &format!("block.{l}.norm2"), self.ws.normed.as_ptr(), p * h);
             }
 
-            let w = self.store.device_ptr(bw.fc1_w)?;
-            let b = self.store.device_ptr(bw.fc1_b)?;
+            let w = self.block_ptr(l, "fc1_w", bw.fc1_w)?;
+            let b = self.block_ptr(l, "fc1_b", bw.fc1_b)?;
             self.lt.linear(
                 stream,
                 self.ws.normed.as_ptr(),
@@ -1080,15 +1185,16 @@ impl VisionTower {
             if full {
                 self.cap(stream, &format!("block.{l}.fc1"), self.ws.fc1.as_ptr(), p * self.cfg.intermediate_size);
             }
-            vk::gelu_tanh(
-                stream,
-                self.ws.fc1.as_ptr(),
-                p * self.cfg.intermediate_size,
-            )
+            let n_act = p * self.cfg.intermediate_size;
+            match self.sabotage_gelu {
+                1 => vk::gelu_erf(stream, self.ws.fc1.as_ptr(), n_act),
+                2 => vk::silu(stream, self.ws.fc1.as_ptr(), n_act),
+                _ => vk::gelu_tanh(stream, self.ws.fc1.as_ptr(), n_act),
+            }
             .map_err(|e| format!("block {l} gelu: {e}"))?;
 
-            let w = self.store.device_ptr(bw.fc2_w)?;
-            let b = self.store.device_ptr(bw.fc2_b)?;
+            let w = self.block_ptr(l, "fc2_w", bw.fc2_w)?;
+            let b = self.block_ptr(l, "fc2_b", bw.fc2_b)?;
             self.lt.linear(
                 stream,
                 self.ws.fc1.as_ptr(),
@@ -1115,6 +1221,15 @@ impl VisionTower {
         }
 
         // ---- merger --------------------------------------------------------
+        // Replay the reference's stream into the merger's input.
+        if let Some(h) = &self.inject_merger {
+            let bits: Vec<u16> = h.iter().map(|v| f32_to_bf16(*v)).collect();
+            self.ws
+                .hidden
+                .copy_from_host(&bits)
+                .map_err(|e| format!("inject merger: {e}"))?;
+            stream.sync().map_err(|e| format!("inject merger sync: {e}"))?;
+        }
         let w = self.store.device_ptr(self.weights.merger_norm_w)?;
         let b = self.store.device_ptr(self.weights.merger_norm_b)?;
         vk::layernorm(
@@ -1163,6 +1278,9 @@ impl VisionTower {
         )
         .map_err(|e| format!("merger fc2: {e}"))?;
         self.cap(stream, "merger.out", self.ws.mout.as_ptr(), m * self.cfg.out_hidden_size);
+
+        stream.sync().map_err(|e| format!("vision sync: {e}"))?;
+        self.gpu_us = t_gpu.elapsed().as_micros();
 
         Ok((m, geo.merged_per_image))
     }

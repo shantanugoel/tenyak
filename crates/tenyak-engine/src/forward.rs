@@ -30,6 +30,7 @@ use tenyak_model::{Config, ModelStore, NgramHasher, TextConfig};
 
 use crate::hc::hyper_connection;
 use crate::rope::RopeTable;
+use crate::vision::{splice_image_embeddings_device, Grid, VisionTower};
 use crate::state::{QsaState, StatePool};
 use crate::weights::{GdnWeights, MoeWeights, QsaWeights, Weights};
 use crate::workspace::Workspace;
@@ -49,6 +50,19 @@ pub struct Group {
     pub slot: usize,
     pub start: usize,
     pub len: usize,
+}
+
+/// One image handed to a forward call.
+///
+/// `pixel_values` is the image processor's output: one row per patch, each row
+/// holding `in_channels * temporal_patch_size * patch_size * patch_size` values
+/// in `(channel, temporal, patch_h, patch_w)` order.  `grid` is that image's
+/// `(t, h, w)` patch grid.  The engine does not implement the processor; see
+/// `crate::vision`'s module docs.
+#[derive(Debug, Clone)]
+pub struct ImageInput {
+    pub pixel_values: Vec<f32>,
+    pub grid: Grid,
 }
 
 pub struct Engine {
@@ -100,6 +114,15 @@ pub struct Engine {
     /// allocated once: `cudaMalloc`/`cudaFree` of the recurrent state costs
     /// more than the copy itself.
     pub(crate) snap_buf: DeviceBuf,
+    /// The vision tower, once [`Engine::enable_vision`] has built it.
+    pub vision: Option<VisionTower>,
+    /// The checkpoint's `vision_config`, kept from `Engine::new`.
+    vision_config: Option<tenyak_model::VisionConfig>,
+    /// The token id that marks an image placeholder row, from the config's
+    /// `image_token_id`.
+    image_token_id: Option<u64>,
+    /// Scratch for the merged image embeddings, grown on demand.
+    vision_out: Option<DeviceBuf>,
 }
 
 impl Engine {
@@ -110,7 +133,10 @@ impl Engine {
         max_len: usize,
         logits_rows: usize,
     ) -> Result<Self, String> {
-        let cfg = Config::load(model_dir)?.text_config;
+        let full_cfg = Config::load(model_dir)?;
+        let image_token_id = full_cfg.image_token_id;
+        let vision_config = full_cfg.vision_config;
+        let cfg = full_cfg.text_config;
         let store = Arc::new(ModelStore::open(model_dir)?);
         let w = Weights::resolve(store.clone(), &cfg)?;
         let stream = Stream::new().map_err(|e| format!("stream: {e}"))?;
@@ -232,7 +258,109 @@ impl Engine {
             mtp,
             last_rows: vec![0; slots],
             snap_buf,
+            vision: None,
+            vision_config,
+            image_token_id,
+            vision_out: None,
         })
+    }
+
+    /// Build the vision tower for this checkpoint.
+    ///
+    /// The tower is opt-in because it allocates its own workspace and a second
+    /// cuBLASLt handle; a text-only run should not pay for either.  `max_patches`
+    /// is the largest `t * h * w` a single call will encode.
+    pub fn enable_vision(&mut self, max_patches: usize) -> Result<(), String> {
+        let vcfg = self
+            .vision_config
+            .clone()
+            .ok_or("the checkpoint has no vision_config")?;
+        if vcfg.out_hidden_size != self.cfg.hidden_size {
+            return Err(format!(
+                "vision out_hidden_size {} != text hidden_size {}",
+                vcfg.out_hidden_size, self.cfg.hidden_size
+            ));
+        }
+        let tower = VisionTower::new(&self.store, &vcfg, max_patches)?;
+        self.vision = Some(tower);
+        Ok(())
+    }
+
+    /// The vision tower, if [`Engine::enable_vision`] has been called.
+    pub fn vision(&self) -> Option<&VisionTower> {
+        self.vision.as_ref()
+    }
+
+    /// Encode `images` and write their embeddings over the `image_token_id`
+    /// rows of the freshly gathered `[T, hidden]` embedding matrix.
+    ///
+    /// This is the whole text-side integration: upstream's
+    /// `Qwen4MoeModel.get_image_features` produces one embedding per merged
+    /// patch token, and `inputs_embeds.masked_scatter(image_token_mask, ...)`
+    /// puts them at the placeholder rows in image order.  Doing it here — after
+    /// `gather_rows` and before `repeat_streams` — means the hyper-connection
+    /// expansion and every layer downstream see the image embeddings, and no
+    /// host round-trip is needed.
+    fn splice_images(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageInput],
+        t: usize,
+        h: usize,
+    ) -> Result<(), String> {
+        let image_token = self
+            .image_token_id
+            .ok_or("the checkpoint has no image_token_id")?;
+        let tower = self
+            .vision
+            .as_mut()
+            .ok_or("forward called with images but enable_vision() was never called")?;
+
+        // The placeholder rows, in sequence order.
+        let positions: Vec<usize> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, &tok)| tok as u64 == image_token)
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut want = 0usize;
+        for img in images {
+            want += tower.cfg.merged_per_image(&img.grid);
+        }
+        if positions.len() != want {
+            return Err(format!(
+                "the prompt carries {} image placeholder tokens but the images produce {want} merged tokens",
+                positions.len()
+            ));
+        }
+
+        // One scratch buffer big enough for every image in this call.
+        let need = want.max(1) * h * 2;
+        if self.vision_out.as_ref().map_or(true, |b| b.bytes() < need) {
+            self.vision_out =
+                Some(DeviceBuf::new(need).map_err(|e| format!("vision output buffer: {e}"))?);
+        }
+        let out = self.vision_out.as_mut().expect("vision_out");
+
+        let mut cursor = 0usize;
+        for img in images {
+            let rows = tower
+                .encode_into(&self.stream, &img.pixel_values, &[img.grid], out)
+                .map_err(|e| format!("vision encode: {e}"))?;
+            let dst_rows = &positions[cursor..cursor + rows];
+            splice_image_embeddings_device(&self.stream, out, dst_rows, &mut self.ws.emb, h)
+                .map_err(|e| format!("vision splice: {e}"))?;
+            cursor += rows;
+        }
+        if cursor != positions.len() {
+            return Err(format!(
+                "vision produced {cursor} tokens for {} placeholders",
+                positions.len()
+            ));
+        }
+        debug_assert!(positions.iter().all(|&p| p < t));
+        Ok(())
     }
 
     /// Verification only: replace the indexer's selection with a recording.
@@ -364,6 +492,22 @@ impl Engine {
     /// Run `tokens` for the sequence in `slot` and return the logits of the
     /// last `logits_rows` positions (row-major, `[rows, vocab]`).
     pub fn forward(&mut self, slot: usize, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        self.forward_with_images(slot, tokens, &[])
+    }
+
+    /// `forward`, with images whose embeddings replace the `image_token_id`
+    /// rows of the embedding matrix.
+    ///
+    /// `images` must be in the same order as the images appear in the prompt,
+    /// and the prompt must carry exactly one `image_token_id` placeholder per
+    /// merged patch token (`t * h * w / spatial_merge_size^2` per image).
+    /// Requires [`Engine::enable_vision`].
+    pub fn forward_with_images(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        images: &[ImageInput],
+    ) -> Result<Vec<f32>, String> {
         let t = tokens.len();
         if t == 0 {
             return Err("empty token list".into());
@@ -371,7 +515,7 @@ impl Engine {
         let first = t.saturating_sub(self.ws.logits_rows);
         let rows: Vec<usize> = (first..t).collect();
         let slots = vec![slot; t];
-        self.forward_impl(tokens, &slots, &rows)
+        self.forward_impl(tokens, &slots, &rows, images)
     }
 
     /// Run one batched step over several sequences at once.
@@ -388,9 +532,19 @@ impl Engine {
     /// Returns one logits row per sequence: the last position of each group,
     /// in group order (`[n_groups, vocab]`).
     pub fn forward_batch(&mut self, tokens: &[u32], slots: &[usize]) -> Result<Vec<f32>, String> {
+        self.forward_batch_with_images(tokens, slots, &[])
+    }
+
+    /// `forward_batch`, with images.  See [`Engine::forward_with_images`].
+    pub fn forward_batch_with_images(
+        &mut self,
+        tokens: &[u32],
+        slots: &[usize],
+        images: &[ImageInput],
+    ) -> Result<Vec<f32>, String> {
         let groups = Self::groups(tokens.len(), slots)?;
         let rows: Vec<usize> = groups.iter().map(|g| g.start + g.len - 1).collect();
-        self.forward_impl(tokens, slots, &rows)
+        self.forward_impl(tokens, slots, &rows, images)
     }
 
     /// Split `slots` into contiguous per-slot runs.  A slot may not appear twice:
@@ -424,6 +578,7 @@ impl Engine {
         tokens: &[u32],
         slots: &[usize],
         rows: &[usize],
+        images: &[ImageInput],
     ) -> Result<Vec<f32>, String> {
         let t = tokens.len();
         if t == 0 {
@@ -499,6 +654,12 @@ impl Engine {
             h,
         )
         .map_err(|e| format!("embed: {e}"))?;
+        // Images: overwrite the placeholder rows of the [T, h] embedding matrix
+        // before it is expanded into the hyper-connection streams, so every
+        // layer downstream sees the image embeddings.
+        if !images.is_empty() {
+            self.splice_images(tokens, images, t, h)?;
+        }
         ops::repeat_streams(&self.stream, self.ws.emb.as_ptr() as *const c_void, self.ws.hidden.as_ptr(), t, h, hc)
             .map_err(|e| format!("repeat: {e}"))?;
         self.cap("embed_tokens.out", self.ws.emb.as_ptr(), t * h);
