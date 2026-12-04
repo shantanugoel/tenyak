@@ -10,6 +10,7 @@ use std::os::raw::{c_char, c_int, c_void};
 pub mod kernels;
 pub mod ops;
 pub mod testutil;
+pub mod vision;
 
 #[repr(C)]
 pub struct LtHandle {

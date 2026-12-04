@@ -33,3 +33,7 @@ path = "src/bin/memplan.rs"
 [[bin]]
 name = "forwardcheck"
 path = "src/bin/forwardcheck.rs"
+
+[[bin]]
+name = "visioncheck"
+path = "src/bin/visioncheck.rs"

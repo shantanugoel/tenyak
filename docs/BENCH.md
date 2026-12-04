@@ -11,7 +11,7 @@ Reproduce:
 ```bash
 export PATH=/usr/local/cuda-13.0/bin:$PATH
 export TENYAK_KERNEL_DIR=$PWD/tmp/kernels-frozen
-export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_moe.cu
+export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_moe.cu,tenyak_vision.cu
 cargo build --release -p tenyak-cuda -p tenyak-engine
 ```
 

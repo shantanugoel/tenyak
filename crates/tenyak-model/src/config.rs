@@ -53,6 +53,12 @@ fn d_seed() -> u64 {
 fn d_indexer_head_dim() -> usize {
     256
 }
+fn d_gelu_tanh() -> String {
+    "gelu_pytorch_tanh".to_string()
+}
+fn d_vision_theta() -> f64 {
+    10_000.0
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RopeParams {
@@ -278,6 +284,21 @@ pub struct VisionConfig {
     pub num_position_embeddings: Option<usize>,
     #[serde(default)]
     pub in_channels: Option<usize>,
+    /// The MLP's activation; upstream's default is the tanh approximation of
+    /// GELU (`gelu_pytorch_tanh`).  The merger's activation is always the exact
+    /// `nn.GELU()`.
+    #[serde(default = "d_gelu_tanh")]
+    pub hidden_act: String,
+    /// Axial RoPE parameters.  Upstream standardises a missing
+    /// `rope_parameters` to `{"rope_theta": 10000.0, "rope_type": "axial"}`.
+    #[serde(default)]
+    pub rope_parameters: Option<VisionRopeParams>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VisionRopeParams {
+    #[serde(default = "d_vision_theta")]
+    pub rope_theta: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

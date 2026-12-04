@@ -22,14 +22,14 @@
 
 use std::os::raw::c_void;
 
-use tenyak_cuda::{memset, DeviceBuf};
+use tenyak_cuda::{memset, DeviceBuf, Stream};
 use tenyak_model::TextConfig;
 
 /// A `[n_layer, slots, ...]` buffer plus the size of one `(layer, slot)` slice.
-struct Layered {
+pub struct Layered {
     buf: DeviceBuf,
     /// Bytes of one `(layer, slot)` slice.
-    per: usize,
+    pub per: usize,
     /// Number of layers in this buffer.
     layers: usize,
     /// Number of slots in this buffer.
@@ -37,7 +37,7 @@ struct Layered {
 }
 
 impl Layered {
-    fn new(layers: usize, slots: usize, per: usize, what: &str) -> Result<Self, String> {
+    pub fn new(layers: usize, slots: usize, per: usize, what: &str) -> Result<Self, String> {
         let bytes = layers * slots * per;
         let b = DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))?;
         b.zero().map_err(|e| format!("zero {what}: {e}"))?;
@@ -45,11 +45,34 @@ impl Layered {
     }
 
     /// Pointer to `(layer, slot)`'s slice: `base(layer) + slot * per`.
-    fn at(&self, layer: usize, slot: usize) -> *mut c_void {
+    pub fn at(&self, layer: usize, slot: usize) -> *mut c_void {
         assert!(layer < self.layers, "layer {layer} out of range {}", self.layers);
         assert!(slot < self.slots, "slot {slot} out of range {}", self.slots);
         unsafe { (self.buf.as_ptr() as *mut u8).add((layer * self.slots + slot) * self.per) as *mut c_void }
     }
+
+    pub fn bytes(&self) -> usize {
+        self.buf.bytes()
+    }
+}
+
+/// The per-layer state the QSA kernels read and write.
+///
+/// The kernels take one layer's whole `[slots, ...]` array and index it by
+/// slot, so this bundles the layer-base pointers of one sparse-attention
+/// layer.  The MTP head has its own QSA layer and therefore its own set.
+#[derive(Clone, Copy)]
+pub struct QsaState {
+    pub kv_k: *mut c_void,
+    pub kv_v: *mut c_void,
+    /// The pooled indexer keys, one row per compression group.
+    pub idx_k: *mut c_void,
+    /// The raw indexer keys of the tokens that do not fill a complete group.
+    pub idx_tail: *mut c_void,
+    pub idx_tail_pos: *mut i32,
+    pub idx_tail_len: *mut i32,
+    pub idx_ngroups: *mut i32,
+    pub kv_len: *mut i32,
 }
 
 pub struct StatePool {
@@ -190,6 +213,20 @@ impl StatePool {
         self.ple_conv.at(pi, slot)
     }
 
+    /// The QSA state of sparse-attention layer `qi`.
+    pub fn qsa_state(&self, qi: usize) -> QsaState {
+        QsaState {
+            kv_k: self.kv_k.at(qi, 0),
+            kv_v: self.kv_v.at(qi, 0),
+            idx_k: self.idx_k.at(qi, 0),
+            idx_tail: self.idx_tail.at(qi, 0),
+            idx_tail_pos: self.idx_tail_pos.at(qi, 0) as *mut i32,
+            idx_tail_len: self.idx_tail_len.at(qi, 0) as *mut i32,
+            idx_ngroups: self.idx_ngroups.at(qi, 0) as *mut i32,
+            kv_len: self.kv_len.at(qi, 0) as *mut i32,
+        }
+    }
+
     // ---- per-layer bases ------------------------------------------------
     //
     // The batched kernels take one layer's whole `[slots, ...]` array and index
@@ -303,6 +340,119 @@ impl StatePool {
         for layer in 0..self.kv_len.layers {
             let p = self.kv_len.at(layer, slot);
             memset(p, 0, 4).map_err(|e| format!("reset kv_len: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The device pieces of one slot's recurrent state, in a fixed order.
+    ///
+    /// These are the parts a forward pass *changes irreversibly*: the
+    /// DeltaNet recurrence, the two conv histories, and the indexer's
+    /// compression-group bookkeeping.  The KV cache is not among them — its
+    /// rows are addressed by position, so a rejected row is simply
+    /// overwritten by the next write.
+    fn pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        let mut v: Vec<(*mut c_void, usize)> = Vec::new();
+        for l in 0..self.gdn_state.layers {
+            v.push((self.gdn_state.at(l, slot), self.gdn_state.per));
+        }
+        for l in 0..self.gdn_conv.layers {
+            v.push((self.gdn_conv.at(l, slot), self.gdn_conv.per));
+        }
+        for l in 0..self.ple_conv.layers {
+            v.push((self.ple_conv.at(l, slot), self.ple_conv.per));
+        }
+        for l in 0..self.idx_tail.layers {
+            v.push((self.idx_tail.at(l, slot), self.idx_tail.per));
+            v.push((self.idx_tail_pos.at(l, slot), self.idx_tail_pos.per));
+            v.push((self.idx_tail_len.at(l, slot), self.idx_tail_len.per));
+            v.push((self.idx_ngroups.at(l, slot), self.idx_ngroups.per));
+            v.push((self.kv_len.at(l, slot), self.kv_len.per));
+        }
+        v
+    }
+
+    /// How many bytes one slot's snapshot needs.
+    pub fn snapshot_bytes(&self, slot: usize) -> usize {
+        self.pieces(slot).iter().map(|(_, n)| n).sum::<usize>().max(4)
+    }
+
+    /// Save one slot's recurrent state into `data`.
+    ///
+    /// The caller owns the buffer: a speculative step takes a snapshot and
+    /// restores it again a moment later, and allocating (and freeing) the
+    /// buffer each time costs more than the copy itself.
+    pub fn snapshot_into(
+        &self,
+        slot: usize,
+        stream: &Stream,
+        data: &DeviceBuf,
+    ) -> Result<(), String> {
+        if data.bytes() < self.snapshot_bytes(slot) {
+            return Err(format!(
+                "the snapshot buffer holds {} bytes, but the state needs {}",
+                data.bytes(),
+                self.snapshot_bytes(slot)
+            ));
+        }
+        let pieces = self.pieces(slot);
+        let mut off = 0usize;
+        for (src, n) in &pieces {
+            let dst = unsafe { data.as_ptr().add(off) };
+            copy_device_to_device(stream, dst, *src, *n)
+                .map_err(|e| format!("snapshot copy: {e}"))?;
+            off += n;
+        }
+        Ok(())
+    }
+}
+
+/// `cudaMemcpyDeviceToDevice`.
+const MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
+
+/// Copy `bytes` from one device range to another.
+fn copy_device_to_device(
+    stream: &Stream,
+    dst: *mut c_void,
+    src: *mut c_void,
+    bytes: usize,
+) -> Result<(), String> {
+    tenyak_cuda::memcpy_async(
+        dst,
+        src as *const c_void,
+        bytes,
+        MEMCPY_DEVICE_TO_DEVICE,
+        stream,
+    )
+    .map_err(|e| format!("device copy: {e}"))
+}
+
+/// A saved copy of one slot's recurrent state.
+///
+/// Restoring it and replaying the accepted tokens is how a speculative
+/// forward that turned out to be wrong is undone: the DeltaNet recurrence and
+/// the conv histories have no inverse, so the only way back to the state at
+/// the accepted length is to recompute it.
+///
+/// The buffer is the caller's, so a snapshot can be taken and restored
+/// without allocating.
+pub struct StateSnapshot;
+
+impl StateSnapshot {
+    /// Copy a saved state back over `slot`.
+    pub fn restore(
+        pool: &StatePool,
+        slot: usize,
+        stream: &Stream,
+        data: &DeviceBuf,
+    ) -> Result<(), String> {
+        let pieces = pool.pieces(slot);
+        let mut off = 0usize;
+        for (dst, n) in &pieces {
+            let src = unsafe { data.as_ptr().add(off) };
+            copy_device_to_device(stream, *dst, src, *n)
+                .map_err(|e| format!("restore: {e}"))?;
+            off += n;
         }
         Ok(())
     }

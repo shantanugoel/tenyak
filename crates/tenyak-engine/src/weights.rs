@@ -96,6 +96,36 @@ pub struct Weights {
     pub lm_head: usize,
     pub final_hc: HcWeights,
     pub layers: Vec<LayerWeights>,
+    /// The MTP (multi-token prediction) head, when the checkpoint has one.
+    ///
+    /// `Qwen/Qwen4-35B-A3B` ships a one-layer `mtp.*` head; a checkpoint
+    /// without it (the oracle's tiny model before the MTP weights were added)
+    /// simply has `None` here.
+    pub mtp: Option<MtpWeights>,
+}
+
+/// The MTP head's own weights.
+///
+/// The head is one decoder layer with its own hyper-connections, its own QSA
+/// sparse attention (indexer included) and its own 256-expert MoE, plus the
+/// two "pre-FC" projections that fuse the token embedding with the trunk's
+/// hc-wide hidden state.  It shares the trunk's `embed_tokens` and `lm_head`.
+#[derive(Debug, Clone, Copy)]
+pub struct MtpWeights {
+    /// `fc_embedding.weight`, `[hidden, hidden]`
+    pub fc_embedding: usize,
+    /// `fc_hidden.weight`, `[hidden, hidden]`, shared by every HC stream.
+    pub fc_hidden: usize,
+    /// `pre_fc_norm_embedding.weight`, `[hidden]`
+    pub pre_fc_norm_embedding: usize,
+    /// `pre_fc_norm_hidden.weight`, `[hc_count * hidden]`
+    pub pre_fc_norm_hidden: usize,
+    /// `hyper_connection_mixer`, mix-only (no `block_inject_weight`).
+    pub mixer: HcWeights,
+    pub attn_hc: HcWeights,
+    pub mlp_hc: HcWeights,
+    pub qsa: QsaWeights,
+    pub moe: MoeWeights,
 }
 
 struct Resolver<'a> {
@@ -138,6 +168,67 @@ impl<'a> Resolver<'a> {
                 None
             },
         })
+    }
+
+    /// Resolve the MTP head, if the checkpoint has one.
+    ///
+    /// The head lives at the *top level* of the checkpoint (`mtp.*`, not
+    /// `model.language_model.mtp.*`), and every tensor it needs has the same
+    /// shape as its trunk counterpart — the head is a copy of the trunk's
+    /// architecture with its own weights.
+    fn mtp(&self, cfg: &TextConfig) -> Result<Option<MtpWeights>, String> {
+        if self.store.require("mtp.fc_embedding.weight").is_err() {
+            return Ok(None);
+        }
+        let h = cfg.hidden_size;
+        let hdim = cfg.hc_count * h;
+        let e = cfg.num_experts;
+        let i = cfg.moe_intermediate_size;
+        let si = cfg.shared_expert_intermediate_size;
+        let hd = cfg.head_dim();
+        let nh = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let idx_h = cfg.indexer_n_heads.ok_or("indexer_n_heads missing")?;
+        let idx_d = cfg.indexer_head_dim;
+
+        let lp = "mtp.layers.0.";
+        let sa = format!("{lp}self_attn.");
+        let qsa = QsaWeights {
+            q_proj: self.shaped(&format!("{sa}q_proj.weight"), &[nh * hd * 2, h])?,
+            k_proj: self.shaped(&format!("{sa}k_proj.weight"), &[nkv * hd, h])?,
+            v_proj: self.shaped(&format!("{sa}v_proj.weight"), &[nkv * hd, h])?,
+            o_proj: self.shaped(&format!("{sa}o_proj.weight"), &[h, nh * hd])?,
+            q_norm: self.shaped(&format!("{sa}q_norm.weight"), &[hd])?,
+            k_norm: self.shaped(&format!("{sa}k_norm.weight"), &[hd])?,
+            index_qk_proj: self.shaped(
+                &format!("{sa}indexer.index_qk_proj.weight"),
+                &[(idx_h + cfg.indexer_kv_heads) * idx_d, h],
+            )?,
+            index_q_norm: self.shaped(&format!("{sa}indexer.q_layernorm.weight"), &[idx_d])?,
+            index_k_norm: self.shaped(&format!("{sa}indexer.k_layernorm.weight"), &[idx_d])?,
+        };
+        let m = format!("{lp}mlp.");
+        let moe = MoeWeights {
+            router: self.shaped(&format!("{m}gate.weight"), &[e, h])?,
+            gate_up_proj: self.shaped(&format!("{m}experts.gate_up_proj"), &[e, 2 * i, h])?,
+            down_proj: self.shaped(&format!("{m}experts.down_proj"), &[e, h, i])?,
+            shared_gate_proj: self.shaped(&format!("{m}shared_expert.gate_proj.weight"), &[si, h])?,
+            shared_up_proj: self.shaped(&format!("{m}shared_expert.up_proj.weight"), &[si, h])?,
+            shared_down_proj: self.shaped(&format!("{m}shared_expert.down_proj.weight"), &[h, si])?,
+            shared_gate: self.shaped(&format!("{m}shared_expert_gate.weight"), &[1, h])?,
+        };
+
+        Ok(Some(MtpWeights {
+            fc_embedding: self.shaped("mtp.fc_embedding.weight", &[h, h])?,
+            fc_hidden: self.shaped("mtp.fc_hidden.weight", &[h, h])?,
+            pre_fc_norm_embedding: self.shaped("mtp.pre_fc_norm_embedding.weight", &[h])?,
+            pre_fc_norm_hidden: self.shaped("mtp.pre_fc_norm_hidden.weight", &[hdim])?,
+            mixer: self.hc("mtp.hyper_connection_mixer", cfg, false)?,
+            attn_hc: self.hc(&format!("{lp}attn_hyper_connection"), cfg, true)?,
+            mlp_hc: self.hc(&format!("{lp}mlp_hyper_connection"), cfg, true)?,
+            qsa,
+            moe,
+        }))
     }
 }
 
@@ -249,12 +340,14 @@ impl Weights {
             });
         }
 
+        let mtp = r.mtp(cfg)?;
         Ok(Self {
             store,
             embed_tokens,
             lm_head,
             final_hc,
             layers,
+            mtp,
         })
     }
 }

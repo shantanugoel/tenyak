@@ -30,7 +30,7 @@ use tenyak_model::{Config, ModelStore, NgramHasher, TextConfig};
 
 use crate::hc::hyper_connection;
 use crate::rope::RopeTable;
-use crate::state::StatePool;
+use crate::state::{QsaState, StatePool};
 use crate::weights::{GdnWeights, MoeWeights, QsaWeights, Weights};
 use crate::workspace::Workspace;
 
@@ -87,6 +87,19 @@ pub struct Engine {
     /// Verification only: replace the router's decision with a recording,
     /// `<dir>/router.<layer>.idx.i32` + `<dir>/router.<layer>.w.bf16`.
     inject_router_dir: Option<String>,
+    /// Verification only: the injection directory for the MTP head's layer.
+    pub(crate) inject_mtp_dir: Option<String>,
+    /// The slot the current call's captures report on (verification runs one
+    /// slot at a time).
+    cap_slot: usize,
+    /// The MTP head, when the checkpoint has one.
+    pub mtp: Option<crate::mtp::MtpHead>,
+    /// Per slot: how many rows the last forward covered.
+    pub last_rows: Vec<usize>,
+    /// The buffer a speculative step's state snapshot is taken in.  It is
+    /// allocated once: `cudaMalloc`/`cudaFree` of the recurrent state costs
+    /// more than the copy itself.
+    pub(crate) snap_buf: DeviceBuf,
 }
 
 impl Engine {
@@ -161,6 +174,32 @@ impl Engine {
         let pinned = PinnedBuf::new(pinned_bytes.max(4096)).map_err(|e| format!("pinned: {e}"))?;
 
         stream.sync().map_err(|e| format!("sync: {e}"))?;
+        // The MTP head, when the checkpoint has one.  Its workspace holds the
+        // activations of the head's own layer; `max_rows` is how many rows it
+        // may process in one call (the draft steps are one row each, the
+        // context fill after a prefill is chunked).
+        let mtp = match &w.mtp {
+            None => None,
+            Some(mw) => {
+                let max_rows = max_tokens.min(256).max(8);
+                // The head keeps the indexer bookkeeping of the last
+                // `snap_rows` rows, so a rejection can rewind it.  It must
+                // hold a whole draft's rows — the draft writes `k` rows and
+                // the rewind may target any of them — plus one, or a row
+                // would overwrite the snapshot of a row still needed.
+                let snap_rows = max_rows;
+                Some(crate::mtp::MtpHead::new(
+                    *mw,
+                    &cfg,
+                    slots,
+                    max_len,
+                    max_rows,
+                    snap_rows,
+                )?)
+            }
+        };
+        let snap_buf = DeviceBuf::new(state.snapshot_bytes(0).max(4))
+            .map_err(|e| format!("snapshot buffer: {e}"))?;
         Ok(Self {
             cfg,
             store,
@@ -188,6 +227,11 @@ impl Engine {
             inject_qsa_dir: std::env::var("TENYAK_QSA_IDX_DIR").ok(),
             inject_qsa_file: std::env::var("TENYAK_QSA_IDX").ok(),
             inject_router_dir: std::env::var("TENYAK_ROUTER_DIR").ok(),
+            inject_mtp_dir: None,
+            cap_slot: 0,
+            mtp,
+            last_rows: vec![0; slots],
+            snap_buf,
         })
     }
 
@@ -208,6 +252,12 @@ impl Engine {
         self.inject_router_dir = dir;
     }
 
+    /// Verification only: replace the MTP head's router and indexer decisions
+    /// with the recordings in `dir` (`router.mtp.*` and `qsa.mtp.i32`).
+    pub fn set_mtp_injection(&mut self, dir: Option<String>) {
+        self.inject_mtp_dir = dir;
+    }
+
     /// Verification only: download named intermediates during `forward`.
     pub fn set_capture(&mut self, on: bool) {
         self.capture = on;
@@ -224,7 +274,7 @@ impl Engine {
         )
     }
 
-    fn cap(&self, name: &str, p: *mut c_void, n: usize) {
+    pub(crate) fn cap(&self, name: &str, p: *mut c_void, n: usize) {
         if !self.capture {
             return;
         }
@@ -261,7 +311,7 @@ impl Engine {
         self.captures.borrow_mut().push((name.to_string(), v));
     }
 
-    fn cap_i32(&self, name: &str, p: *mut c_void, n: usize) {
+    pub(crate) fn cap_i32(&self, name: &str, p: *mut c_void, n: usize) {
         if !self.capture {
             return;
         }
@@ -383,6 +433,12 @@ impl Engine {
             return Err(format!("{} tokens exceeds max_tokens {}", t, self.ws.max_tokens));
         }
         let groups = Self::groups(t, slots)?;
+        // The captures report one slot's state (verification runs one slot),
+        // and the MTP head needs to know how many rows this call covered.
+        self.cap_slot = groups[0].slot;
+        for g in &groups {
+            self.last_rows[g.slot] = g.len;
+        }
         for g in &groups {
             if g.slot >= self.state.slots {
                 return Err(format!("slot {} out of range {}", g.slot, self.state.slots));
@@ -487,7 +543,15 @@ impl Engine {
                 gi += 1;
                 self.mark(&format!("layer {l} gdn"), &t0);
             } else {
-                self.qsa_block(lw.qsa.as_ref().unwrap(), &groups, l, qi, t, h)?;
+                self.qsa_block(
+                    &self.ws,
+                    &self.state.qsa_state(qi),
+                    lw.qsa.as_ref().unwrap(),
+                    &l.to_string(),
+                    self.inject_qsa_dir.as_deref(),
+                    t,
+                    h,
+                )?;
                 qi += 1;
                 self.mark(&format!("layer {l} qsa"), &t0);
             }
@@ -510,12 +574,16 @@ impl Engine {
             )?;
 
             self.mark(&format!("layer {l} mlp hc"), &t0);
-            self.moe_block(&lw.moe, l, t, h)?;
+            self.moe_block(
+                &self.ws,
+                &lw.moe,
+                &l.to_string(),
+                self.inject_router_dir.as_deref(),
+                t,
+                h,
+            )?;
             self.cap(&format!("layer.{l}.mlp_out"), self.ws.block_out.as_ptr(), t * h);
             self.mark(&format!("layer {l} moe"), &t0);
-            self.cap(&format!("router.{l}.logits"), self.ws.router_logits.as_ptr(), t * self.cfg.num_experts);
-            self.cap_i32(&format!("router.{l}.topk_indices"), self.ws.route_idx.as_ptr(), t * self.cfg.num_experts_per_tok);
-            self.cap(&format!("router.{l}.topk_weights"), self.ws.route_w_bf16.as_ptr(), t * self.cfg.num_experts_per_tok);
             // Only meaningful on the sparse-attention layers: on the linear
             // ones `idx_out` still holds the previous layer's selection, and
             // capturing it would publish stale bytes under a real-looking name.
@@ -832,7 +900,16 @@ impl Engine {
         Ok(())
     }
 
-    fn qsa_block(&self, qsa: &QsaWeights, groups: &[Group], l: usize, qi: usize, t: usize, h: usize) -> Result<(), String> {
+    pub(crate) fn qsa_block(
+        &self,
+        ws: &Workspace,
+        st: &QsaState,
+        qsa: &QsaWeights,
+        tag: &str,
+        inject: Option<&str>,
+        t: usize,
+        h: usize,
+    ) -> Result<(), String> {
         let cfg = &self.cfg;
         let s = &self.stream;
         let nh = cfg.num_attention_heads;
@@ -857,23 +934,23 @@ impl Engine {
         let wik = self.store.device_ptr(qsa.index_k_norm)?;
 
         // q_proj emits [T, nh, 2*hd]: query first, gate second
-        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wq as *const c_void, self.ws.q.as_ptr(), t, nh * hd * 2, h)
+        self.lt.gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wq as *const c_void, ws.q.as_ptr(), t, nh * hd * 2, h)
             .map_err(|e| format!("q_proj: {e}"))?;
-        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wk as *const c_void, self.ws.k.as_ptr(), t, nkv * hd, h)
+        self.lt.gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wk as *const c_void, ws.k.as_ptr(), t, nkv * hd, h)
             .map_err(|e| format!("k_proj: {e}"))?;
-        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wv as *const c_void, self.ws.v.as_ptr(), t, nkv * hd, h)
+        self.lt.gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wv as *const c_void, ws.v.as_ptr(), t, nkv * hd, h)
             .map_err(|e| format!("v_proj: {e}"))?;
-        ops::split_halves(s, self.ws.q.as_ptr() as *const c_void, self.ws.attn.as_ptr(), self.ws.qsa_gate.as_ptr(), t, nh, hd)
+        ops::split_halves(s, ws.q.as_ptr() as *const c_void, ws.attn.as_ptr(), ws.qsa_gate.as_ptr(), t, nh, hd)
             .map_err(|e| format!("q split: {e}"))?;
 
-        kernels::qsa_norm_heads(s, self.ws.attn.as_ptr() as *const c_void, wqn as *const c_void, self.ws.attn.as_ptr(), t, nh, hd, cfg.rms_norm_eps)
+        kernels::qsa_norm_heads(s, ws.attn.as_ptr() as *const c_void, wqn as *const c_void, ws.attn.as_ptr(), t, nh, hd, cfg.rms_norm_eps)
             .map_err(|e| format!("q_norm: {e}"))?;
-        kernels::qsa_norm_heads(s, self.ws.k.as_ptr() as *const c_void, wkn as *const c_void, self.ws.k.as_ptr(), t, nkv, hd, cfg.rms_norm_eps)
+        kernels::qsa_norm_heads(s, ws.k.as_ptr() as *const c_void, wkn as *const c_void, ws.k.as_ptr(), t, nkv, hd, cfg.rms_norm_eps)
             .map_err(|e| format!("k_norm: {e}"))?;
         kernels::qsa_rope_qk(
-            s, self.ws.attn.as_ptr(), self.ws.k.as_ptr(),
+            s, ws.attn.as_ptr(), ws.k.as_ptr(),
             self.rope.cos.as_ptr() as *const f32, self.rope.sin.as_ptr() as *const f32,
-            self.ws.positions.as_ptr() as *const i32, t, nh, nkv, hd, rd,
+            ws.positions.as_ptr() as *const i32, t, nh, nkv, hd, rd,
         )
         .map_err(|e| format!("rope: {e}"))?;
 
@@ -881,12 +958,12 @@ impl Engine {
         self.mark("qsa qkv+norm+rope", &tq);
         // indexer: which KV positions may be attended
         self.lt
-            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, widx as *const c_void, self.ws.idx_qk.as_ptr(), t, (idx_h + idx_kv) * idx_d, h)
+            .gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, widx as *const c_void, ws.idx_qk.as_ptr(), t, (idx_h + idx_kv) * idx_d, h)
             .map_err(|e| format!("index_qk: {e}"))?;
         self.mark("qsa index_qk", &tq);
         self.cap(
-            &format!("qsa.{l}.idx_qk"),
-            self.ws.idx_qk.as_ptr(),
+            &format!("qsa.{tag}.idx_qk"),
+            ws.idx_qk.as_ptr(),
             t * (idx_h + idx_kv) * idx_d,
         );
 
@@ -901,8 +978,8 @@ impl Engine {
         //   TENYAK_QSA_IDX=<file>       one file, for a model with one QSA layer
         //   TENYAK_QSA_IDX_DIR=<dir>    `<dir>/qsa.<layer>.i32` per QSA layer,
         //                               which is what a 40-layer dump needs
-        let inject_path: Option<String> = match (&self.inject_qsa_dir, &self.inject_qsa_file) {
-            (Some(dir), _) => Some(format!("{dir}/qsa.{l}.i32")),
+        let inject_path: Option<String> = match (inject, &self.inject_qsa_file) {
+            (Some(dir), _) => Some(format!("{dir}/qsa.{tag}.i32")),
             (None, Some(p)) => Some(p.clone()),
             (None, None) => None,
         };
@@ -915,23 +992,23 @@ impl Engine {
                     bytes.len()
                 ));
             }
-            self.ws.idx_out.copy_from_host(&bytes).map_err(|e| format!("idx inject: {e}"))?;
+            ws.idx_out.copy_from_host(&bytes).map_err(|e| format!("idx inject: {e}"))?;
         } else {
         kernels::qsa_indexer(
             s,
-            self.ws.idx_qk.as_ptr() as *const c_void,
+            ws.idx_qk.as_ptr() as *const c_void,
             wiq as *const c_void,
             wik as *const c_void,
             self.rope.cos.as_ptr() as *const f32,
             self.rope.sin.as_ptr() as *const f32,
-            self.ws.slots.as_ptr() as *const i32,
-            self.ws.positions.as_ptr() as *const i32,
-            self.state.idx_k_layer(qi),
-            self.state.idx_tail_layer(qi),
-            self.state.idx_tail_pos_layer(qi),
-            self.state.idx_tail_len_layer(qi),
-            self.state.idx_ngroups_layer(qi),
-            self.ws.idx_out.as_ptr() as *mut i32,
+            ws.slots.as_ptr() as *const i32,
+            ws.positions.as_ptr() as *const i32,
+            st.idx_k,
+            st.idx_tail,
+            st.idx_tail_pos,
+            st.idx_tail_len,
+            st.idx_ngroups,
+            ws.idx_out.as_ptr() as *mut i32,
             self.qsa_ws.as_ptr(), self.qsa_ws.bytes(),
             t, slots, max_groups, idx_h, idx_kv, idx_d, rd, budget, ratio, cfg.rms_norm_eps,
         )
@@ -945,53 +1022,61 @@ impl Engine {
         // sparse attention over the selected positions
         kernels::qsa_attention(
             s,
-            self.ws.attn.as_ptr() as *const c_void,
-            self.ws.k.as_ptr() as *const c_void,
-            self.ws.v.as_ptr() as *const c_void,
-            self.ws.idx_out.as_ptr() as *const i32,
-            self.state.kv_k_layer(qi),
-            self.state.kv_v_layer(qi),
-            self.ws.slots.as_ptr() as *const i32,
-            self.ws.positions.as_ptr() as *const i32,
-            self.state.kv_len_layer(qi),
-            self.ws.attn.as_ptr(),
+            ws.attn.as_ptr() as *const c_void,
+            ws.k.as_ptr() as *const c_void,
+            ws.v.as_ptr() as *const c_void,
+            ws.idx_out.as_ptr() as *const i32,
+            st.kv_k,
+            st.kv_v,
+            ws.slots.as_ptr() as *const i32,
+            ws.positions.as_ptr() as *const i32,
+            st.kv_len,
+            ws.attn.as_ptr(),
             t, slots, self.state.max_len, nh, nkv, hd, width,
         )
         .map_err(|e| format!("attention: {e}"))?;
         self.mark("qsa attention", &tq);
 
         // Captures report the first group's cache (verification runs one slot).
-        let cap_slot = groups[0].slot;
+        let cap_slot = self.cap_slot;
         self.cap(
-            &format!("qsa.{l}.keys"),
-            self.state.kv_k(qi, cap_slot),
+            &format!("qsa.{tag}.keys"),
+            st.kv_k,
             self.state.max_len * nkv * hd,
         );
         self.cap(
-            &format!("qsa.{l}.values"),
-            self.state.kv_v(qi, cap_slot),
+            &format!("qsa.{tag}.values"),
+            st.kv_v,
             self.state.max_len * nkv * hd,
         );
 
         // attn * sigmoid(gate)
-        ops::sigmoid(s, self.ws.qsa_gate.as_ptr(), t * nh * hd).map_err(|e| format!("gate: {e}"))?;
+        ops::sigmoid(s, ws.qsa_gate.as_ptr(), t * nh * hd).map_err(|e| format!("gate: {e}"))?;
         ops::mul(
             s,
-            self.ws.attn.as_ptr() as *const c_void,
-            self.ws.qsa_gate.as_ptr() as *const c_void,
-            self.ws.attn.as_ptr(),
+            ws.attn.as_ptr() as *const c_void,
+            ws.qsa_gate.as_ptr() as *const c_void,
+            ws.attn.as_ptr(),
             t * nh * hd,
         )
         .map_err(|e| format!("gate mul: {e}"))?;
         self.mark("qsa gate", &tq);
 
         self.lt
-            .gemm_bf16_raw(s, self.ws.attn.as_ptr() as *const c_void, wo as *const c_void, self.ws.block_out.as_ptr(), t, h, nh * hd)
+            .gemm_bf16_raw(s, ws.attn.as_ptr() as *const c_void, wo as *const c_void, ws.block_out.as_ptr(), t, h, nh * hd)
             .map_err(|e| format!("o_proj: {e}"))?;
         Ok(())
     }
 
-    fn moe_block(&self, moe: &MoeWeights, l: usize, t: usize, h: usize) -> Result<(), String> {
+    pub(crate) fn moe_block(
+        &self,
+        ws: &Workspace,
+        moe: &MoeWeights,
+        tag: &str,
+        inject: Option<&str>,
+        t: usize,
+        h: usize,
+    ) -> Result<(), String> {
         let cfg = &self.cfg;
         let s = &self.stream;
         let e = cfg.num_experts;
@@ -1008,7 +1093,7 @@ impl Engine {
         let wgate = self.store.device_ptr(moe.shared_gate)?;
 
         self.lt
-            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wr as *const c_void, self.ws.router_logits.as_ptr(), t, e, h)
+            .gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wr as *const c_void, ws.router_logits.as_ptr(), t, e, h)
             .map_err(|e| format!("router: {e}"))?;
 
         // Verification aid, the router analogue of TENYAK_QSA_IDX_DIR:
@@ -1024,30 +1109,30 @@ impl Engine {
         // valid tie-break".  Injecting the recorded decision verifies the expert
         // path exactly, and the router itself is checked separately against its
         // own logits.
-        let router_dir = self.inject_router_dir.clone();
+        let router_dir = inject.map(|d| d.to_string());
         if let Some(dir) = &router_dir {
-            let ipath = format!("{dir}/router.{l}.idx.i32");
-            let wpath = format!("{dir}/router.{l}.w.bf16");
+            let ipath = format!("{dir}/router.{tag}.idx.i32");
+            let wpath = format!("{dir}/router.{tag}.w.bf16");
             let idx = std::fs::read(&ipath).map_err(|er| format!("{ipath}: {er}"))?;
             let wts = std::fs::read(&wpath).map_err(|er| format!("{wpath}: {er}"))?;
             if idx.len() != t * k * 4 || wts.len() != t * k * 2 {
                 return Err(format!(
-                    "router injection layer {l}: idx {} bytes (want {}), w {} bytes (want {})",
+                    "router injection layer {tag}: idx {} bytes (want {}), w {} bytes (want {})",
                     idx.len(),
                     t * k * 4,
                     wts.len(),
                     t * k * 2
                 ));
             }
-            self.ws.route_idx.copy_from_host(&idx).map_err(|er| format!("route_idx inject: {er}"))?;
-            self.ws.route_w_bf16.copy_from_host(&wts).map_err(|er| format!("route_w inject: {er}"))?;
+            ws.route_idx.copy_from_host(&idx).map_err(|er| format!("route_idx inject: {er}"))?;
+            ws.route_w_bf16.copy_from_host(&wts).map_err(|er| format!("route_w inject: {er}"))?;
         } else {
             kernels::moe_route(
                 s,
-                self.ws.router_logits.as_ptr() as *const c_void,
-                self.ws.route_w.as_ptr() as *mut f32,
-                self.ws.route_w_bf16.as_ptr(),
-                self.ws.route_idx.as_ptr() as *mut i32,
+                ws.router_logits.as_ptr() as *const c_void,
+                ws.route_w.as_ptr() as *mut f32,
+                ws.route_w_bf16.as_ptr(),
+                ws.route_idx.as_ptr() as *mut i32,
                 t, e, k, cfg.norm_topk_prob,
             )
             .map_err(|e| format!("route: {e}"))?;
@@ -1064,55 +1149,72 @@ impl Engine {
         }
         kernels::moe_experts(
             s,
-            self.ws.mixed.as_ptr() as *const c_void,
-            self.ws.route_w_bf16.as_ptr() as *const c_void,
-            self.ws.route_idx.as_ptr() as *const i32,
+            ws.mixed.as_ptr() as *const c_void,
+            ws.route_w_bf16.as_ptr() as *const c_void,
+            ws.route_idx.as_ptr() as *const i32,
             wgu as *const c_void,
             wd as *const c_void,
-            self.ws.expert_out.as_ptr(),
+            ws.expert_out.as_ptr(),
             self.moe_ws.as_ptr(), self.moe_ws.bytes(),
             t, e, k, h, i,
         )
         .map_err(|e| format!("experts: {e}"))?;
 
-        self.cap(&format!("moe.{l}.experts"), self.ws.expert_out.as_ptr(), t * h);
+        self.cap(&format!("moe.{tag}.experts"), ws.expert_out.as_ptr(), t * h);
+        // the router's own logits and its decision, captured for the check
+        // (`router.<layer>.*` for the trunk, `router.mtp.*` for the head)
+        self.cap(
+            &format!("router.{tag}.logits"),
+            ws.router_logits.as_ptr(),
+            t * cfg.num_experts,
+        );
+        self.cap_i32(
+            &format!("router.{tag}.topk_indices"),
+            ws.route_idx.as_ptr(),
+            t * cfg.num_experts_per_tok,
+        );
+        self.cap(
+            &format!("router.{tag}.topk_weights"),
+            ws.route_w_bf16.as_ptr(),
+            t * cfg.num_experts_per_tok,
+        );
         // shared expert: down(silu(gate) * up) * sigmoid(shared_expert_gate)
         self.lt
-            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wsg as *const c_void, self.ws.sh_gate.as_ptr(), t, si, h)
+            .gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wsg as *const c_void, ws.sh_gate.as_ptr(), t, si, h)
             .map_err(|e| format!("shared gate: {e}"))?;
         self.lt
-            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wsu as *const c_void, self.ws.sh_up.as_ptr(), t, si, h)
+            .gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wsu as *const c_void, ws.sh_up.as_ptr(), t, si, h)
             .map_err(|e| format!("shared up: {e}"))?;
         ops::silu_mul(
             s,
-            self.ws.sh_gate.as_ptr() as *const c_void,
-            self.ws.sh_up.as_ptr() as *const c_void,
-            self.ws.sh_gate.as_ptr(),
+            ws.sh_gate.as_ptr() as *const c_void,
+            ws.sh_up.as_ptr() as *const c_void,
+            ws.sh_gate.as_ptr(),
             t * si,
         )
         .map_err(|e| format!("shared silu: {e}"))?;
         self.lt
-            .gemm_bf16_raw(s, self.ws.sh_gate.as_ptr() as *const c_void, wsd as *const c_void, self.ws.sh_out.as_ptr(), t, h, si)
+            .gemm_bf16_raw(s, ws.sh_gate.as_ptr() as *const c_void, wsd as *const c_void, ws.sh_out.as_ptr(), t, h, si)
             .map_err(|e| format!("shared down: {e}"))?;
         self.lt
-            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wgate as *const c_void, self.ws.sh_gate_sig.as_ptr(), t, 1, h)
+            .gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wgate as *const c_void, ws.sh_gate_sig.as_ptr(), t, 1, h)
             .map_err(|e| format!("shared expert gate: {e}"))?;
-        self.cap(&format!("moe.{l}.shared_expert"), self.ws.sh_out.as_ptr(), t * h);
-        ops::sigmoid(s, self.ws.sh_gate_sig.as_ptr(), t).map_err(|e| format!("shared sigmoid: {e}"))?;
+        self.cap(&format!("moe.{tag}.shared_expert"), ws.sh_out.as_ptr(), t * h);
+        ops::sigmoid(s, ws.sh_gate_sig.as_ptr(), t).map_err(|e| format!("shared sigmoid: {e}"))?;
         ops::mul_row_scalar(
             s,
-            self.ws.sh_out.as_ptr() as *const c_void,
-            self.ws.sh_gate_sig.as_ptr() as *const c_void,
-            self.ws.sh_out.as_ptr(),
+            ws.sh_out.as_ptr() as *const c_void,
+            ws.sh_gate_sig.as_ptr() as *const c_void,
+            ws.sh_out.as_ptr(),
             t, h,
         )
         .map_err(|e| format!("shared gate mul: {e}"))?;
 
         ops::add(
             s,
-            self.ws.expert_out.as_ptr() as *const c_void,
-            self.ws.sh_out.as_ptr() as *const c_void,
-            self.ws.block_out.as_ptr(),
+            ws.expert_out.as_ptr() as *const c_void,
+            ws.sh_out.as_ptr() as *const c_void,
+            ws.block_out.as_ptr(),
             t * h,
         )
         .map_err(|e| format!("moe add: {e}"))?;

@@ -7,3 +7,7 @@ models/
 # rust / build output
 target/
 *.safetensors
+
+# python bytecode
+__pycache__/
+*.pyc
