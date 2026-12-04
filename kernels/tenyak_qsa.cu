@@ -68,6 +68,8 @@
 #include <cstdint>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #define TY_CHECK(expr)                                                       \
     do {                                                                     \
@@ -562,6 +564,210 @@ __global__ void k_qsa_score(const bf16 *__restrict__ qk_raw, const bf16 *__restr
     }
 }
 
+// ---- 3d': tiled scoring ----------------------------------------------------
+//
+// `k_qsa_score` gives every query its own pass over the whole key set, so a
+// prefill chunk of T queries reads T * G * 256 B of pooled keys -- 137 GB per
+// layer at 1M context.  The key set is identical for every query in the chunk,
+// so this kernel blocks over *queries* too: one block owns BQ = 8 warps * QP
+// consecutive queries and a chunk of groups, stages 32 group keys in shared
+// memory once, and reuses them across all BQ of its queries.  The key set is
+// then read T/BQ times instead of T times.
+//
+// The per-(query, group) arithmetic is deliberately unchanged: one warp still
+// reduces one D_idx-wide dot product per head with VD sequential FMAs per lane
+// followed by a 32-lane butterfly, then relu-and-sums over the heads and scales
+// by rsqrt(D_idx).  Only the source of the key bytes differs, so the scores are
+// bit-identical to `k_qsa_score`.
+//
+// Write coalescing: the butterfly leaves the score in *every* lane, so instead
+// of a 4-byte store from lane 0 the warp keeps a running `myval` selected by
+// `lane == j` and stores 32 consecutive groups at the end of the tile.
+
+// Warp-local variant of `qsa_prepare_query`: prepares one query into a private
+// `Hq_idx * D_idx` bf16 scratch row.  Every value it writes has already been
+// rounded to bf16, so a bf16 scratch is lossless.  Each lane reads back exactly
+// the dims it wrote itself in the RoPE pass, and the scale pass is separated
+// from it by a `__syncwarp()`, so this is race-free for any `rotary_dim`.
+__device__ __forceinline__ void qsa_prepare_query_warp(const bf16 *__restrict__ qk_raw,
+                                                       const bf16 *__restrict__ q_norm_w,
+                                                       const float *__restrict__ cos_tab,
+                                                       const float *__restrict__ sin_tab,
+                                                       bf16 *__restrict__ q_sh, int t, int p,
+                                                       int Hq_idx, int D_idx, int rotary_dim,
+                                                       float eps, int lane) {
+    const size_t qkv_dim = (size_t)(Hq_idx + 1) * D_idx; // Hq_idx + Hkv_idx(=1)
+    const bf16 *xr = qk_raw + (size_t)t * qkv_dim;
+    for (int h = 0; h < Hq_idx; ++h) {
+        const bf16 *row = xr + (size_t)h * D_idx;
+        double acc = 0.0;
+        for (int i = lane; i < D_idx; i += 32) {
+            const double v = (double)to_f(row[i]);
+            acc = ty_dadd(acc, ty_dmul(v, v));
+        }
+        for (int off = 16; off > 0; off >>= 1) acc = ty_dadd(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+        const float inv = (float)(1.0 / sqrt(acc / (double)D_idx + (double)eps));
+        for (int i = lane; i < D_idx; i += 32) {
+            const float v = to_f(row[i]) * inv;
+            q_sh[(size_t)h * D_idx + i] = to_b(v * (1.0f + to_f(q_norm_w[i])));
+        }
+    }
+    __syncwarp();
+    const int half = rotary_dim >> 1;
+    const float *cs = cos_tab + (size_t)p * rotary_dim;
+    const float *sn = sin_tab + (size_t)p * rotary_dim;
+    for (int h = 0; h < Hq_idx; ++h) {
+        bf16 *qh = q_sh + (size_t)h * D_idx;
+        for (int i = lane; i < half; i += 32) {
+            const float x0 = to_f(qh[i]);
+            const float x1 = to_f(qh[i + half]);
+            qh[i] = to_b(rsub(rmul(x0, cs[i]), rmul(x1, sn[i])));
+            qh[i + half] = to_b(radd(rmul(x1, cs[i + half]), rmul(x0, sn[i + half])));
+        }
+    }
+    __syncwarp();
+}
+
+// HQ = Hq_idx, VD = D_idx / 32, QP = queries per warp.  Must be launched with
+// exactly 256 threads (8 warps).
+template <int HQ, int VD, int QP>
+__global__ __launch_bounds__(256) void k_qsa_score_tiled(
+    const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
+    const bf16 *__restrict__ idx_k_cache, const float *__restrict__ cos_tab,
+    const float *__restrict__ sin_tab, const int *__restrict__ slot,
+    const int *__restrict__ pos, float *__restrict__ scores, int T, int D_idx,
+    int rotary_dim, int compress_ratio, int max_groups, int nchunks, float eps) {
+    constexpr int NW = 8;
+    constexpr int NT = NW * 32;
+    constexpr int BQ = NW * QP;
+    constexpr int SG = 32; // groups per shared-memory key tile
+
+    // The per-warp query scratch and the key tile have disjoint lifetimes, so
+    // they share one union region; 32 ints follow it for the cgmax reduction.
+    extern __shared__ char smem_raw[];
+    const size_t q_bytes = (size_t)NW * HQ * D_idx * sizeof(bf16);
+    const size_t k_bytes = (size_t)SG * D_idx * sizeof(bf16);
+    const size_t un = q_bytes > k_bytes ? q_bytes : k_bytes;
+    bf16 *q_sh = (bf16 *)smem_raw;
+    bf16 *ktile = (bf16 *)smem_raw;
+    int *red = (int *)(smem_raw + un);
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int tbase = blockIdx.x * BQ;
+    const int chunk_id = blockIdx.y;
+
+    bf16 *q_sh_w = q_sh + (size_t)warp * HQ * D_idx;
+    float q[QP][HQ][VD];
+    int trow[QP], cgq[QP], srow[QP];
+    bool tiled[QP];
+    int cgmax = 0;
+
+    const int s_blk = slot[min(tbase, T - 1)];
+    for (int i = 0; i < QP; ++i) {
+        const int t = tbase + warp * QP + i;
+        trow[i] = t;
+        cgq[i] = 0;
+        srow[i] = s_blk;
+        tiled[i] = false;
+        if (t >= T) continue;
+        const int p = pos[t];
+        int c = (p + 1) / compress_ratio;
+        if (c > max_groups) c = max_groups;
+        cgq[i] = c;
+        if (c > cgmax) cgmax = c;
+        srow[i] = slot[t];
+        tiled[i] = (srow[i] == s_blk);
+        qsa_prepare_query_warp(qk_raw, q_norm_w, cos_tab, sin_tab, q_sh_w, t, p, HQ, D_idx,
+                               rotary_dim, eps, lane);
+#pragma unroll
+        for (int h = 0; h < HQ; ++h)
+#pragma unroll
+            for (int v = 0; v < VD; ++v)
+                q[i][h][v] = to_f(q_sh_w[(size_t)h * D_idx + lane * VD + v]);
+    }
+
+    // block-wide max of the visible group count: rows of one slot are ordered
+    // by position, but a block can straddle a slot boundary, so reduce.
+    for (int off = 16; off > 0; off >>= 1)
+        cgmax = max(cgmax, __shfl_xor_sync(0xffffffffu, cgmax, off));
+    if (lane == 0) red[warp] = cgmax;
+    __syncthreads();
+    if (warp == 0) {
+        int v = (lane < NW) ? red[lane] : 0;
+        for (int off = 16; off > 0; off >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, off));
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    cgmax = red[0];
+    __syncthreads();
+    if (cgmax <= 0) return;
+
+    const int per = (cgmax + nchunks - 1) / nchunks;
+    const int g0 = chunk_id * per;
+    const int g1 = min(cgmax, g0 + per);
+    if (g0 >= g1) return;
+
+    const float inv_sqrt_d = ty_rsqrt((float)D_idx);
+    const int dvec = D_idx >> 3; // bf16x8 per 128-bit load; D_idx % 8 == 0
+
+    for (int gt = g0; gt < g1; gt += SG) {
+        const int nt = min(SG, g1 - gt);
+        // stage the tile: warp 0 always owns s_blk, so the tile is never dead
+        for (int e = tid; e < nt * dvec; e += NT) {
+            const int gg = e / dvec;
+            const int dv = e - gg * dvec;
+            *(uint4 *)(ktile + (size_t)gg * D_idx + (size_t)dv * 8) =
+                *(const uint4 *)(idx_k_cache + ((size_t)s_blk * max_groups + gt + gg) * D_idx +
+                                 (size_t)dv * 8);
+        }
+        __syncthreads();
+
+        float myval[QP];
+#pragma unroll
+        for (int i = 0; i < QP; ++i) myval[i] = 0.f;
+
+        for (int j = 0; j < nt; ++j) {
+            const int g = gt + j;
+#pragma unroll
+            for (int i = 0; i < QP; ++i) {
+                if (g >= cgq[i]) continue;
+                float kd[VD];
+                if (tiled[i]) {
+#pragma unroll
+                    for (int v = 0; v < VD; ++v)
+                        kd[v] = to_f(ktile[(size_t)j * D_idx + lane * VD + v]);
+                } else {
+                    const bf16 *kg =
+                        idx_k_cache + ((size_t)srow[i] * max_groups + g) * D_idx;
+#pragma unroll
+                    for (int v = 0; v < VD; ++v) kd[v] = to_f(kg[lane * VD + v]);
+                }
+                float acc_score = 0.f;
+#pragma unroll
+                for (int h = 0; h < HQ; ++h) {
+                    float a = 0.f;
+#pragma unroll
+                    for (int v = 0; v < VD; ++v) a += q[i][h][v] * kd[v];
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        a += __shfl_xor_sync(0xffffffffu, a, off);
+                    acc_score += (a > 0.f) ? a : 0.f;
+                }
+                if (lane == j) myval[i] = acc_score * inv_sqrt_d;
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < QP; ++i) {
+            const int g = gt + lane;
+            if (lane < nt && g < cgq[i] && trow[i] < T)
+                scores[(size_t)trow[i] * max_groups + g] = myval[i];
+        }
+        __syncthreads();
+    }
+}
+
 // Deterministic top-k over the scores `k_qsa_score` wrote, one block per query.
 __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict__ pos,
                              float *__restrict__ scores, int *__restrict__ out_idx, int T,
@@ -650,6 +856,39 @@ __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict
             val = (tp < query_count) ? tp : -1;
         }
         orow[e] = val;
+    }
+}
+
+// Verification aid: run both scoring kernels over the same inputs and compare
+// the fp32 scores bit for bit.  `TENYAK_QSA_SELFCHECK=1` enables it; it costs a
+// second T*max_groups buffer and a device->host copy, so it is debug-only.
+static int qsa_selfcheck_left = -1;
+
+// A/B switch for benchmarking: `TENYAK_QSA_SCORER=old` keeps the per-query
+// scoring kernel so the slope can be measured with one binary.
+static int qsa_force_old = -1;
+
+static void qsa_selfcheck_compare(const float *ref, const float *got, size_t n, int T,
+                                  int max_groups) {
+    size_t bad = 0, first = (size_t)-1;
+    double worst = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (ref[i] != got[i]) {
+            if (bad == 0) first = i;
+            ++bad;
+            const double d = (double)ref[i] - (double)got[i];
+            if (d < 0 ? -d : d) worst = (d < 0 ? -d : d) > worst ? (d < 0 ? -d : d) : worst;
+        }
+    }
+    if (bad == 0) {
+        fprintf(stderr, "[tenyak] qsa selfcheck T=%d max_groups=%d: %zu scores BIT-IDENTICAL\n",
+                T, max_groups, n);
+    } else {
+        fprintf(stderr,
+                "[tenyak] qsa selfcheck T=%d max_groups=%d: %zu of %zu scores differ "
+                "(first at row %zu group %zu, max |d| %.3e)\n",
+                T, max_groups, bad, n, first / (size_t)max_groups, first % (size_t)max_groups,
+                worst);
     }
 }
 
@@ -744,11 +983,130 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     }
 
     dim3 sgrid(T, nchunks);
-    k_qsa_score<<<sgrid, threads, score_smem, st>>>(
-        (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab, sin_tab,
-        slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio, max_groups,
-        nchunks, eps);
-    TY_CHECK(cudaGetLastError());
+    bool tiled_ok = (T >= 32) && (D_idx % 32 == 0) && (D_idx % 8 == 0) &&
+                    (D_idx / 32 <= 8) && (rotary_dim <= D_idx) &&
+                    (Hq_idx == 1 || Hq_idx == 2 || Hq_idx == 4 || Hq_idx == 8);
+    if (qsa_force_old < 0) {
+        const char *e = getenv("TENYAK_QSA_SCORER");
+        qsa_force_old = (e && strcmp(e, "old") == 0) ? 1 : 0;
+    }
+    if (qsa_force_old) tiled_ok = false;
+
+    if (qsa_selfcheck_left < 0) {
+        const char *e = getenv("TENYAK_QSA_SELFCHECK");
+        qsa_selfcheck_left = (e && atoi(e) > 0) ? atoi(e) : 0;
+    }
+    float *ref_scores = nullptr;
+    if (tiled_ok && qsa_selfcheck_left > 0) {
+        --qsa_selfcheck_left;
+        const size_t nb = (size_t)T * (size_t)max_groups * sizeof(float);
+        if (cudaMalloc((void **)&ref_scores, nb) != cudaSuccess) {
+            ref_scores = nullptr;
+            fprintf(stderr, "[tenyak] qsa selfcheck: cudaMalloc(%zu) failed\n", nb);
+        } else {
+            k_qsa_score<<<sgrid, threads, score_smem, st>>>(
+                (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
+                sin_tab, slot, pos, ref_scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
+                compress_ratio, max_groups, nchunks, eps);
+            TY_CHECK(cudaGetLastError());
+        }
+    }
+
+    if (!tiled_ok) {
+        k_qsa_score<<<sgrid, threads, score_smem, st>>>(
+            (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
+            sin_tab, slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio,
+            max_groups, nchunks, eps);
+        TY_CHECK(cudaGetLastError());
+    } else {
+        // Tiled scoring.  BQ = 8 warps * 4 queries, so a 2048-token prefill chunk
+        // is 64 query-blocks and the 67 MB key set at 1M is read 64 times
+        // instead of 2048 times.  Chunk the groups so the grid fills the machine
+        // several times over without starving a block of groups.
+        const int BQ = 8 * 4;
+        const int nq = (T + BQ - 1) / BQ;
+        int tchunk = (int)(((long long)512 + nq - 1) / nq);
+        int max_tchunk = cg_max / 64;
+        if (max_tchunk < 1) max_tchunk = 1;
+        if (tchunk > max_tchunk) tchunk = max_tchunk;
+        if (tchunk > 512) tchunk = 512;
+        if (tchunk < 1) tchunk = 1;
+
+        const size_t q_bytes = (size_t)8 * Hq_idx * D_idx * sizeof(bf16);
+        const size_t k_bytes = (size_t)32 * D_idx * sizeof(bf16);
+        const size_t un = q_bytes > k_bytes ? q_bytes : k_bytes;
+        const size_t tiled_smem = un + 32 * sizeof(int);
+        dim3 tgrid(nq, tchunk);
+
+#define TY_QSA_TILED(HQ_, VD_)                                                            \
+    k_qsa_score_tiled<HQ_, VD_, 4><<<tgrid, threads, tiled_smem, st>>>(                   \
+        (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,  \
+        sin_tab, slot, pos, scores, T, D_idx, rotary_dim, compress_ratio, max_groups,      \
+        tchunk, eps)
+
+        const int vd = D_idx / 32;
+        bool launched = true;
+        if (Hq_idx == 4) {
+            switch (vd) {
+            case 1: TY_QSA_TILED(4, 1); break;
+            case 2: TY_QSA_TILED(4, 2); break;
+            case 4: TY_QSA_TILED(4, 4); break;
+            case 8: TY_QSA_TILED(4, 8); break;
+            default: launched = false; break;
+            }
+        } else if (Hq_idx == 1) {
+            switch (vd) {
+            case 1: TY_QSA_TILED(1, 1); break;
+            case 2: TY_QSA_TILED(1, 2); break;
+            case 4: TY_QSA_TILED(1, 4); break;
+            case 8: TY_QSA_TILED(1, 8); break;
+            default: launched = false; break;
+            }
+        } else if (Hq_idx == 2) {
+            switch (vd) {
+            case 1: TY_QSA_TILED(2, 1); break;
+            case 2: TY_QSA_TILED(2, 2); break;
+            case 4: TY_QSA_TILED(2, 4); break;
+            case 8: TY_QSA_TILED(2, 8); break;
+            default: launched = false; break;
+            }
+        } else if (Hq_idx == 8) {
+            switch (vd) {
+            case 1: TY_QSA_TILED(8, 1); break;
+            case 2: TY_QSA_TILED(8, 2); break;
+            case 4: TY_QSA_TILED(8, 4); break;
+            case 8: TY_QSA_TILED(8, 8); break;
+            default: launched = false; break;
+            }
+        } else {
+            launched = false;
+        }
+#undef TY_QSA_TILED
+        if (launched) {
+            TY_CHECK(cudaGetLastError());
+        } else {
+            k_qsa_score<<<sgrid, threads, score_smem, st>>>(
+                (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
+                sin_tab, slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
+                compress_ratio, max_groups, nchunks, eps);
+            TY_CHECK(cudaGetLastError());
+        }
+    }
+
+    if (ref_scores) {
+        const size_t n = (size_t)T * (size_t)max_groups;
+        float *ha = (float *)malloc(n * sizeof(float));
+        float *hb = (float *)malloc(n * sizeof(float));
+        if (ha && hb) {
+            TY_CHECK(cudaStreamSynchronize(st));
+            TY_CHECK(cudaMemcpy(ha, ref_scores, n * sizeof(float), cudaMemcpyDeviceToHost));
+            TY_CHECK(cudaMemcpy(hb, scores, n * sizeof(float), cudaMemcpyDeviceToHost));
+            qsa_selfcheck_compare(ha, hb, n, T, max_groups);
+        }
+        free(ha);
+        free(hb);
+        cudaFree(ref_scores);
+    }
 
     k_qsa_select<<<T, threads, sel_smem, st>>>(
         slot, pos, scores, out_idx, T, compress_ratio, budget, group_budget, max_groups,
