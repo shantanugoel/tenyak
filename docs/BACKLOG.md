@@ -77,24 +77,34 @@ Instrumented split of a cold 67.7 GiB load (12 threads):
 threads**, against a 19.9 s wall. `cudaMalloc` is the largest aggregate cost
 because 1338 separate allocations contend on the CUDA allocator.
 
-**Two attempts at this have now been tried and both failed. Do not retry them
-blindly.**
+**Cold boot has ~2× run-to-run variance, which is the first thing to fix.**
+Identical runs of `tools/coldboot 8 "1"` with unchanged code have measured
+**19.9 s, 27.8 s, 36.7 s and 41.2 s**. Until that is understood, no cold-boot
+change can be evaluated from a single sample — and the two experiments below
+were each judged on one, so their verdicts are *inconclusive*, not settled.
 
-* **Slab allocation (tried, reverted).** Group file-adjacent tensors into runs
-  capped at 256 MiB and promote a run as one `cudaMalloc` plus one `cudaMemcpy`,
-  cutting 1338 allocations to ~270. Measured **19.9 s → 36.7 s**, with aggregate
-  `cudaMalloc` *up* from 203 s to 269 s and `H2D copy` up from 99 s to 124 s.
-  Larger allocations contend worse on the allocator, not better, and the 16-byte
-  padding needed to keep each tensor's offset cuBLASLt-aligned turned the single
-  per-run memcpy back into 1338 per-tensor copies. The implementation is in the
-  history if someone wants to try a different granularity — the failure mode to
-  avoid is a per-tensor offset inside a slab that is not 16-byte aligned, which
-  makes `cublasLtMatmul` return `CUBLAS_STATUS_NOT_SUPPORTED` (15) and looks like
-  a mysterious GEMM failure rather than an alignment bug.
+Instrumented split of a cold 67.7 GiB load (12 threads):
+`cudaMalloc 203.0 s, H2D copy 98.7 s, MADV_DONTNEED 0.8 s` — **aggregate over
+threads**, against a 19.9 s wall. `cudaMalloc` is the largest aggregate cost
+because 1338 separate allocations contend on the CUDA allocator.
+
+* **Slab allocation (tried, reverted, verdict inconclusive).** Group file-adjacent
+  tensors into runs capped at 256 MiB and promote a run as one `cudaMalloc` plus
+  one `cudaMemcpy`, cutting 1338 allocations to ~270. One run measured 36.7 s
+  against a 19.9 s baseline — but the baseline has since measured 41.2 s on
+  unchanged code, so that comparison does not support a conclusion either way.
+  Aggregate `cudaMalloc` did go *up* (203 s → 269 s), which is the one signal
+  that survives: larger allocations may contend worse on the allocator, not
+  better. Re-measure with repeats before judging. The implementation is in the
+  history; the trap to avoid is a per-tensor offset inside a slab that is not
+  16-byte aligned, which makes `cublasLtMatmul` return
+  `CUBLAS_STATUS_NOT_SUPPORTED` (15) and presents as a mysterious GEMM failure in
+  whatever layer first touches the tensor rather than as an alignment bug.
 * **Caching cuBLASLt descriptors and the resolved algo per (m, n, k) (tried,
   reverted).** Decode 49.4 → 49.3 ms: noise. And it was actively harmful — the
   cache was a file-scope `static`, so a plan resolved against one `TyLt` handle
-  was reused with another, and `cublasLtMatmul` rejected it.
+  was reused with another, and `cublasLtMatmul` rejected it. That verdict stands,
+  because it was a correctness failure, not a timing comparison.
 
 **What is left, unmeasured:**
 
@@ -115,10 +125,15 @@ blindly.**
   the pages the first token touches, at the cost of ~26% slower decode until the
   promotion finishes.
 * **Engine construction itself is not free on a cold cache.** One cold run spent
-  23.0 s in `Engine::new` against 0.3–3.4 s on others. That variance is
-  unexplained and worth understanding before optimising the warmer further —
-  if `Engine::new` is sometimes 23 s, no amount of warmer tuning gets cold boot
-  under 10 s.
+  23.0 s in `Engine::new` against 0.3–3.4 s on others. That is probably the
+  warmer racing ahead and starving `Engine::new`'s own allocations, since
+  `release_warmer()` is called before `Weights::resolve` — but it is unverified,
+  and it caps any warmer tuning: if construction is sometimes 23 s, no amount of
+  warmer work gets cold boot under 10 s.
+
+**The first thing to do here is make the measurement repeatable.** Run
+`tools/coldboot 8 "1"` five times and report the distribution before changing
+anything; a 2× spread means a single before/after pair proves nothing.
 
 ---
 
