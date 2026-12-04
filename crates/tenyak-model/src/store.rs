@@ -97,8 +97,25 @@ fn page_size() -> usize {
 }
 
 impl ModelStore {
+    /// Open the whole checkpoint: every shard is `mmap`'d and every tensor is
+    /// indexed.  Nothing is copied to the device until [`Self::device_ptr`]
+    /// asks for a tensor.
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let files = Self::discover(dir)?;
+        Self::open_impl(dir, None)
+    }
+
+    /// Open only the tensors whose name starts with `prefix`.
+    ///
+    /// Shards that hold no such tensor are not opened at all, so a consumer
+    /// that needs one module — the vision tower, say — never maps the other
+    /// 100 GiB.  Tensors outside the prefix are not indexed and
+    /// [`Self::require`] will not find them.
+    pub fn open_prefixed(dir: &Path, prefix: &str) -> Result<Self, String> {
+        Self::open_impl(dir, Some(prefix))
+    }
+
+    fn open_impl(dir: &Path, prefix: Option<&str>) -> Result<Self, String> {
+        let files = Self::discover(dir, prefix)?;
         let mut shards = Vec::with_capacity(files.len());
         let mut infos = Vec::new();
         let mut index = HashMap::new();
@@ -111,6 +128,11 @@ impl ModelStore {
             let mut names: Vec<&String> = header.tensors.keys().collect();
             names.sort();
             for name in names {
+                if let Some(p) = prefix {
+                    if !name.starts_with(p) {
+                        continue;
+                    }
+                }
                 let m = &header.tensors[name];
                 let id = infos.len();
                 infos.push(TensorInfo {
@@ -146,7 +168,7 @@ impl ModelStore {
         })
     }
 
-    fn discover(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    fn discover(dir: &Path, prefix: Option<&str>) -> Result<Vec<PathBuf>, String> {
         let idx = dir.join("model.safetensors.index.json");
         if idx.exists() {
             let s = std::fs::read_to_string(&idx).map_err(|e| format!("{}: {e}", idx.display()))?;
@@ -157,7 +179,9 @@ impl ModelStore {
                 .and_then(|w| w.as_object())
                 .ok_or_else(|| "index has no weight_map".to_string())?;
             let mut set: Vec<String> = wm
-                .values()
+                .iter()
+                .filter(|(name, _)| prefix.map_or(true, |p| name.starts_with(p)))
+                .map(|(_, f)| f)
                 .filter_map(|f| f.as_str().map(|s| s.to_string()))
                 .collect();
             set.sort();
@@ -169,6 +193,13 @@ impl ModelStore {
                     return Err(format!("missing shard {}", p.display()));
                 }
                 out.push(p);
+            }
+            if out.is_empty() {
+                return Err(format!(
+                    "no shard in {} holds a tensor with prefix {:?}",
+                    dir.display(),
+                    prefix.unwrap_or("")
+                ));
             }
             return Ok(out);
         }

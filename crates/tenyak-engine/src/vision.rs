@@ -643,6 +643,10 @@ pub struct VisionTower {
     /// `0` = none (the correct `gelu_pytorch_tanh`), `1` = the merger's exact
     /// erf GELU, `2` = SiLU.  See [`VisionTower::set_mlp_activation_override`].
     sabotage_gelu: u8,
+    /// Which attention implementation to run (`tenyak_cuda::vision::variant`).
+    /// Defaults to [`tenyak_cuda::vision::default_variant`]; benchmarks set it
+    /// explicitly so one process can measure both.
+    pub attn_variant: i32,
 }
 
 impl VisionTower {
@@ -670,9 +674,16 @@ impl VisionTower {
             inject_merger: None,
             sabotage: None,
             sabotage_gelu: 0,
+            attn_variant: vk::default_variant(),
             prep_us: 0,
             gpu_us: 0,
         })
+    }
+
+    /// Choose the attention implementation
+    /// (`tenyak_cuda::vision::variant::FMA` or `variant::MMA`).
+    pub fn set_attn_variant(&mut self, variant: i32) {
+        self.attn_variant = variant;
     }
 
     /// Verification only: capture named intermediates.
@@ -1097,7 +1108,7 @@ impl VisionTower {
 
             // attention: q and k come from the rotated buffer, v from the qkv
             // buffer's third slice.
-            vk::attn(
+            vk::attn_variant(
                 stream,
                 self.ws.qk.as_ptr(),
                 self.ws.qk.as_ptr(),
@@ -1116,6 +1127,7 @@ impl VisionTower {
                 2 * h,  // v's column
                 3 * h,  // v's row stride
                 scale,
+                self.attn_variant,
             )
             .map_err(|e| format!("block {l} attention: {e}"))?;
             if full {

@@ -88,6 +88,9 @@ struct Args {
     neg_control: bool,
     bench_grid: Option<(usize, usize)>,
     bench_iters: usize,
+    /// Open the *whole* checkpoint instead of the vision-only view.  Only
+    /// useful for measuring what the vision-only store saves.
+    full_store: bool,
 }
 
 fn parse_args() -> Args {
@@ -95,7 +98,8 @@ fn parse_args() -> Args {
     if a.len() < 3 {
         eprintln!(
             "usage: visioncheck <model-dir> <golden-dir> [--fp32 <dir>] \
-             [--capture-blocks 0,13,26] [--neg-control] [--bench-grid H,W] [--bench-iters N]"
+             [--capture-blocks 0,13,26] [--neg-control] [--bench-grid H,W] \
+             [--bench-iters N] [--full-store]"
         );
         std::process::exit(2);
     }
@@ -107,6 +111,7 @@ fn parse_args() -> Args {
         neg_control: false,
         bench_grid: None,
         bench_iters: 20,
+        full_store: false,
     };
     let mut i = 3;
     while i < a.len() {
@@ -142,6 +147,10 @@ fn parse_args() -> Args {
             "--bench-iters" => {
                 args.bench_iters = a.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(20);
                 i += 2;
+            }
+            "--full-store" => {
+                args.full_store = true;
+                i += 1;
             }
             other => {
                 eprintln!("unknown argument {other}");
@@ -191,13 +200,36 @@ impl Stage {
 fn main() {
     let args = parse_args();
 
+    let t_cfg = Instant::now();
     let cfg = Config::load(Path::new(&args.model_dir)).expect("config");
     let vcfg = cfg
         .vision_config
         .as_ref()
         .expect("the checkpoint has no vision_config");
-    let store = std::sync::Arc::new(ModelStore::open(Path::new(&args.model_dir)).expect("store"));
+    let t_cfg = t_cfg.elapsed();
+
+    // The tower only ever reads `model.visual.*`, so open a store that maps
+    // just the four shards holding those 333 tensors instead of all 33.  The
+    // tensors are promoted to device memory lazily, so nothing else is ever
+    // copied — this only stops the other ~93 GiB from being mapped at all.
+    let t_store = Instant::now();
+    let store = std::sync::Arc::new(if args.full_store {
+        ModelStore::open(Path::new(&args.model_dir)).expect("store")
+    } else {
+        ModelStore::open_prefixed(Path::new(&args.model_dir), "model.visual.").expect("store")
+    });
+    let t_store = t_store.elapsed();
     let stream = Stream::new().expect("stream");
+    println!(
+        "store: {} of {} shards mapped, {} tensors indexed, {:.2} GiB of tensor bytes \
+         (config {:.1} ms, store open {:.1} ms)",
+        store.shards.len(),
+        if args.full_store { 33 } else { 4 },
+        store.infos.len(),
+        store.total_bytes() as f64 / (1u64 << 30) as f64,
+        t_cfg.as_secs_f64() * 1e3,
+        t_store.as_secs_f64() * 1e3
+    );
 
     let golden = Golden::open(&Path::new(&args.golden_dir).join("vision_sdpa.safetensors"))
         .expect("golden (run tools/oracle/vision_dump.py first)");
@@ -261,11 +293,19 @@ fn main() {
         .expect("last block hidden_out");
 
     // ---- run 1: injected (replaying the reference's residual stream) -------
+    let t_weights = Instant::now();
     let mut tower = VisionTower::new(&store, vcfg, patches.max(1024)).expect("vision tower");
     tower.set_capture(true, &args.capture_blocks);
     tower.set_injection(Some(inject.clone()), Some(inject_merger.clone()));
     let out_inj = tower.encode(&stream, &pixel_values, &grid).expect("encode (injected)");
     let caps_inj = tower.take_captures();
+    println!(
+        "weights: {} tensors promoted to the device, {:.3} GiB resident, \
+         first encode (tower build + promote + 27 blocks) {:.2} s",
+        store.warmed_tensors.load(std::sync::atomic::Ordering::Relaxed),
+        store.resident_bytes() as f64 / (1u64 << 30) as f64,
+        t_weights.elapsed().as_secs_f64()
+    );
 
     // ---- run 2: free (the engine's own residual stream) -------------------
     tower.set_injection(None, None);
@@ -730,9 +770,32 @@ fn main() {
         merged,
         ms
     );
-    // How much of the per-image time is the hand-written attention kernel?
-    // Time 27 calls of it at exactly the shapes one image produces, against the
-    // same buffers the tower uses, so the split is measured rather than guessed.
+    // The same image through the other attention implementation, so the
+    // before/after is measured in one process under one lease rather than
+    // across two runs.
+    {
+        let other = if tower.attn_variant == tenyak_cuda::vision::variant::MMA {
+            tenyak_cuda::vision::variant::FMA
+        } else {
+            tenyak_cuda::vision::variant::MMA
+        };
+        tower.set_attn_variant(other);
+        let ms_other = bench(&mut tower, &stream, &pixel_values, &grid, args.bench_iters);
+        tower.set_attn_variant(tenyak_cuda::vision::default_variant());
+        println!(
+            "  {}x{} px with attention variant {}: {:.2} ms/image  ({:.2}x vs variant {})",
+            grid[0][2] * vcfg.patch_size as u32,
+            grid[0][1] * vcfg.patch_size as u32,
+            if other == tenyak_cuda::vision::variant::MMA { "mma" } else { "fma" },
+            ms_other,
+            ms_other / ms,
+            if tower.attn_variant == tenyak_cuda::vision::variant::MMA { "mma" } else { "fma" },
+        );
+    }
+    // How much of the per-image time is the attention kernel?  Time 27 calls
+    // of it at exactly the shapes one image produces, against the same buffers
+    // the tower uses, so the split is measured rather than guessed.  Both
+    // implementations are timed.
     {
         let nh = vcfg.num_heads;
         let hd = vcfg.hidden_size / nh;
@@ -747,31 +810,38 @@ fn main() {
         cu.copy_from_host(&cus).expect("cu");
         q.zero().expect("zero");
         kv.zero().expect("zero");
-        for _ in 0..3 {
-            tenyak_cuda::vision::attn(
-                &stream, q.as_ptr(), q.as_ptr(), kv.as_ptr(), cu.as_ptr(),
-                out.as_ptr(), patches, nh, hd, 1, patches,
-                0, 2 * hh, hh, 2 * hh, 2 * hh, 3 * hh, (hd as f32).powf(-0.5),
-            )
-            .expect("attn");
+        for (name, variant) in [
+            ("mma", tenyak_cuda::vision::variant::MMA),
+            ("fma", tenyak_cuda::vision::variant::FMA),
+        ] {
+            for _ in 0..3 {
+                tenyak_cuda::vision::attn_variant(
+                    &stream, q.as_ptr(), q.as_ptr(), kv.as_ptr(), cu.as_ptr(),
+                    out.as_ptr(), patches, nh, hd, 1, patches,
+                    0, 2 * hh, hh, 2 * hh, 2 * hh, 3 * hh, (hd as f32).powf(-0.5),
+                    variant,
+                )
+                .expect("attn");
+            }
+            stream.sync().expect("sync");
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                tenyak_cuda::vision::attn_variant(
+                    &stream, q.as_ptr(), q.as_ptr(), kv.as_ptr(), cu.as_ptr(),
+                    out.as_ptr(), patches, nh, hd, 1, patches,
+                    0, 2 * hh, hh, 2 * hh, 2 * hh, 3 * hh, (hd as f32).powf(-0.5),
+                    variant,
+                )
+                .expect("attn");
+            }
+            stream.sync().expect("sync");
+            let per = t0.elapsed().as_secs_f64() * 1000.0 / args.bench_iters as f64;
+            println!(
+                "  attention alone, {name} (27 blocks, {patches} patches, {nh} heads x {hd}): \
+                 {per:.2} ms/image = {:.0}% of the total",
+                100.0 * per / ms
+            );
         }
-        stream.sync().expect("sync");
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            tenyak_cuda::vision::attn(
-                &stream, q.as_ptr(), q.as_ptr(), kv.as_ptr(), cu.as_ptr(),
-                out.as_ptr(), patches, nh, hd, 1, patches,
-                0, 2 * hh, hh, 2 * hh, 2 * hh, 3 * hh, (hd as f32).powf(-0.5),
-            )
-            .expect("attn");
-        }
-        stream.sync().expect("sync");
-        let per = t0.elapsed().as_secs_f64() * 1000.0 / args.bench_iters as f64;
-        println!(
-            "  attention alone (27 blocks, {patches} patches, {nh} heads x {hd}): \
-             {per:.2} ms/image = {:.0}% of the total",
-            100.0 * per / ms
-        );
     }
 
     if let Some((h, w)) = args.bench_grid {
@@ -779,15 +849,21 @@ fn main() {
         let pixels = synthetic_pixels(gp * 3 * 2 * 16 * 16);
         let g = vec![[1u32, h as u32, w as u32]];
         let mut t = VisionTower::new(&store, vcfg, gp.max(1024)).expect("tower");
-        let ms = bench(&mut t, &stream, &pixels, &g, args.bench_iters);
-        println!(
-            "  {}x{} px ({} patches, {} tokens): {:.2} ms/image",
-            w * vcfg.patch_size as usize,
-            h * vcfg.patch_size as usize,
-            gp,
-            gp / (vcfg.spatial_merge_size * vcfg.spatial_merge_size) as usize,
-            ms
-        );
+        for (name, variant) in [
+            ("mma", tenyak_cuda::vision::variant::MMA),
+            ("fma", tenyak_cuda::vision::variant::FMA),
+        ] {
+            t.set_attn_variant(variant);
+            let ms = bench(&mut t, &stream, &pixels, &g, args.bench_iters);
+            println!(
+                "  {}x{} px ({} patches, {} tokens), attention {name}: {:.2} ms/image",
+                w * vcfg.patch_size as usize,
+                h * vcfg.patch_size as usize,
+                gp,
+                gp / (vcfg.spatial_merge_size * vcfg.spatial_merge_size) as usize,
+                ms
+            );
+        }
     }
 
     if ok {
