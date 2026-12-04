@@ -1413,6 +1413,12 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
 
 #define QSA_TILE 64
 #define QSA_MAX_REP 16
+// keys per online-softmax tile of the rewritten attention kernel
+#ifndef QSA_ATTN_TILE
+#define QSA_ATTN_TILE 256
+#endif
+// the split-K partials scratch (see `qsa_part_workspace`)
+#define QSA_PART_BYTES (8u << 20)
 
 // write this row's k/v into the KV cache
 __global__ void k_qsa_cache_write(const bf16 *__restrict__ k, const bf16 *__restrict__ v,
@@ -1434,10 +1440,426 @@ __global__ void k_qsa_cache_write(const bf16 *__restrict__ k, const bf16 *__rest
     if (threadIdx.x == 0) atomicMax(&kv_len[s], p + 1);
 }
 
+// ---------------------------------------------------------------------------
+// 4a. the rewritten attention
+// ---------------------------------------------------------------------------
+//
+// One block owns ONE (query, kv head) and a contiguous range of that query's
+// selected positions.  Two independent parameters:
+//
+//   QD  = D/32   dims per lane in the QK phase.  A warp's 32 lanes then cover
+//                exactly one 256-dim key, so one 16 B load per lane fetches a
+//                whole key and no key is ever fetched twice by the block.
+//
+//   NWB          warps per block.  In the PV phase warp w owns the
+//                32*VEC = D/NWB dims starting at w*D/NWB, VEC = QD/NWB of them
+//                per lane, so the NWB warps tile D exactly and no cross-warp
+//                merge of the accumulator is ever needed.
+//
+// The old kernel gave one warp one key and had it reduce a 256-wide dot
+// product with five dependent `__shfl_xor_sync` rounds per query head, and it
+// launched `<<<T, Hkv>>>` blocks -- two blocks on a 48-SM GPU at decode.  The
+// reductions are the same here (same per-lane product order, same butterfly),
+// so a score is bit-identical to the old kernel's; what changes is that the
+// online softmax now runs on 256-key tiles instead of 64-key tiles, which
+// moves the fp32 rescale points.
+//
+// Both gather loops are unrolled over several keys with the loads issued
+// before any of them is consumed.  Without that the warp has exactly one
+// outstanding 512 B request at a time and the kernel runs at memory *latency*
+// rather than memory bandwidth.
+//
+// Decode splits the selected positions over `nchunks` blocks (flash-decoding)
+// and merges the partial `(max, sum, weighted-V)` triples in a second kernel.
+
+// Two keys in flight per warp is enough to cover the DRAM latency and keeps
+// the register cost of the staged K halves down; four measured slower.
+#ifndef QSA_QK_UNROLL
+#define QSA_QK_UNROLL 2
+#endif
+#ifndef QSA_PV_UNROLL
+#define QSA_PV_UNROLL 8
+#endif
+
+template <int N>
+__device__ __forceinline__ void qsa_load_f(float *dst, const bf16 *src) {
+    if (N == 8) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(src);
+        const bf16 *b = reinterpret_cast<const bf16 *>(&v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = to_f(b[j]);
+    } else if (N == 4) {
+        const uint2 v = *reinterpret_cast<const uint2 *>(src);
+        const bf16 *b = reinterpret_cast<const bf16 *>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) dst[j] = to_f(b[j]);
+    } else if (N == 2) {
+        const unsigned v = *reinterpret_cast<const unsigned *>(src);
+        const bf16 *b = reinterpret_cast<const bf16 *>(&v);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) dst[j] = to_f(b[j]);
+    } else {
+#pragma unroll
+        for (int j = 0; j < N; ++j) dst[j] = to_f(src[j]);
+    }
+}
+
+template <int N>
+__device__ __forceinline__ void qsa_load_ff(float *dst, const float *src) {
+    if (N == 8) {
+        const float4 a = *reinterpret_cast<const float4 *>(src);
+        const float4 b = *reinterpret_cast<const float4 *>(src + 4);
+        dst[0] = a.x; dst[1] = a.y; dst[2] = a.z; dst[3] = a.w;
+        dst[4] = b.x; dst[5] = b.y; dst[6] = b.z; dst[7] = b.w;
+    } else if (N == 4) {
+        const float4 a = *reinterpret_cast<const float4 *>(src);
+        dst[0] = a.x; dst[1] = a.y; dst[2] = a.z; dst[3] = a.w;
+    } else if (N == 2) {
+        const float2 a = *reinterpret_cast<const float2 *>(src);
+        dst[0] = a.x; dst[1] = a.y;
+    } else {
+#pragma unroll
+        for (int j = 0; j < N; ++j) dst[j] = src[j];
+    }
+}
+
+// Shared-memory layout of one attention block.
+struct QsaAttnSmem {
+    bf16 *q;      // [n_rep][D]
+    float *sc;    // [QSA_ATTN_TILE][n_rep]  scores, then p = exp(score - max)
+    int *idx;     // [QSA_ATTN_TILE]        selected position, -1 for padding
+    int *safe;    // [QSA_ATTN_TILE]        the same, clamped to 0 so a padded
+                  //                        entry can still be loaded blindly
+    float *m;     // [n_rep]                running max
+    float *l;     // [n_rep]                running sum of p
+    float *corr;  // [n_rep]                rescale applied to the accumulator
+    float *tmax;  // [n_rep]                max over the current tile
+};
+
+__device__ __forceinline__ QsaAttnSmem qsa_attn_smem(char *raw, int n_rep, int D) {
+    QsaAttnSmem s;
+    s.q = (bf16 *)raw;
+    s.sc = (float *)(s.q + (size_t)n_rep * D);
+    s.idx = (int *)(s.sc + (size_t)QSA_ATTN_TILE * n_rep);
+    s.safe = s.idx + QSA_ATTN_TILE;
+    s.m = (float *)(s.safe + QSA_ATTN_TILE);
+    s.l = s.m + n_rep;
+    s.corr = s.l + n_rep;
+    s.tmax = s.corr + n_rep;
+    return s;
+}
+
+__host__ __forceinline__ size_t qsa_attn_smem_bytes(int n_rep, int D) {
+    return (size_t)n_rep * D * sizeof(bf16) + (size_t)QSA_ATTN_TILE * n_rep * sizeof(float) +
+           (size_t)QSA_ATTN_TILE * 2 * sizeof(int) + (size_t)n_rep * 4 * sizeof(float);
+}
+
+// Runs the online softmax over the selected positions [k0, k1) of one query
+// and one kv head.  On return `acc[r*VEC + v]` holds this thread's dims of the
+// un-normalised weighted V for query head r, and `sm.m` / `sm.l` the running
+// max and sum.  `q` already points at this query's `n_rep` head rows.
+template <int QD, int NWB>
+__device__ __forceinline__ void qsa_attn_core(const bf16 *__restrict__ q,
+                                              const bf16 *__restrict__ kbase,
+                                              const bf16 *__restrict__ vbase,
+                                              const int *__restrict__ idx_row, int k0, int k1,
+                                              int D, int HkvD, int n_rep, float scale,
+                                              char *smem_raw,
+                                              float (&acc)[QSA_MAX_REP * (QD / NWB)]) {
+    constexpr int VEC = QD / NWB; // dims per lane in the PV phase
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int dim0 = warp * (32 * VEC) + lane * VEC; // this thread's first dim
+    const int nthreads = NWB * 32;
+
+    QsaAttnSmem sm = qsa_attn_smem(smem_raw, n_rep, D);
+
+    for (int e = tid; e < n_rep * D; e += nthreads) sm.q[e] = q[e];
+    if (tid < n_rep) {
+        sm.m[tid] = -INFINITY;
+        sm.l[tid] = 0.f;
+    }
+#pragma unroll
+    for (int r = 0; r < QSA_MAX_REP; ++r)
+#pragma unroll
+        for (int v = 0; v < VEC; ++v) acc[r * VEC + v] = 0.f;
+    __syncthreads();
+
+    for (int base = k0; base < k1; base += QSA_ATTN_TILE) {
+        const int nt = min(QSA_ATTN_TILE, k1 - base);
+        for (int i = tid; i < nt; i += nthreads) {
+            const int p = idx_row[base + i];
+            sm.idx[i] = p;
+            sm.safe[i] = (p >= 0) ? p : 0;
+        }
+        __syncthreads();
+
+        // ---- QK: warp w takes keys w, w+NWB, w+2*NWB, ... ----
+        {
+            int i = warp;
+            for (; i + (QSA_QK_UNROLL - 1) * NWB < nt; i += QSA_QK_UNROLL * NWB) {
+                float kf[QSA_QK_UNROLL][QD];
+#pragma unroll
+                for (int u = 0; u < QSA_QK_UNROLL; ++u)
+                    qsa_load_f<QD>(kf[u], kbase + (size_t)sm.safe[i + u * NWB] * HkvD +
+                                            lane * QD);
+#pragma unroll
+                for (int u = 0; u < QSA_QK_UNROLL; ++u) {
+                    const int p = sm.idx[i + u * NWB];
+                    float *srow = sm.sc + (size_t)(i + u * NWB) * n_rep;
+#pragma unroll
+                    for (int r = 0; r < QSA_MAX_REP; ++r) {
+                        if (r < n_rep) {
+                            float qf[QD];
+                            qsa_load_f<QD>(qf, sm.q + (size_t)r * D + lane * QD);
+                            float a = 0.f;
+#pragma unroll
+                            for (int j = 0; j < QD; ++j) a += qf[j] * kf[u][j];
+                            for (int off = 16; off > 0; off >>= 1)
+                                a += __shfl_xor_sync(0xffffffffu, a, off);
+                            if (lane == 0) srow[r] = (p >= 0) ? a * scale : -INFINITY;
+                        }
+                    }
+                }
+            }
+            for (; i < nt; i += NWB) {
+                const int p = sm.idx[i];
+                float kf[QD];
+                qsa_load_f<QD>(kf, kbase + (size_t)sm.safe[i] * HkvD + lane * QD);
+                float *srow = sm.sc + (size_t)i * n_rep;
+#pragma unroll
+                for (int r = 0; r < QSA_MAX_REP; ++r) {
+                    if (r < n_rep) {
+                        float qf[QD];
+                        qsa_load_f<QD>(qf, sm.q + (size_t)r * D + lane * QD);
+                        float a = 0.f;
+#pragma unroll
+                        for (int j = 0; j < QD; ++j) a += qf[j] * kf[j];
+                        for (int off = 16; off > 0; off >>= 1)
+                            a += __shfl_xor_sync(0xffffffffu, a, off);
+                        if (lane == 0) srow[r] = (p >= 0) ? a * scale : -INFINITY;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- tile max per head ----
+        for (int r = warp; r < n_rep; r += NWB) {
+            float mx = -INFINITY;
+            for (int i = lane; i < nt; i += 32) {
+                const float v = sm.sc[(size_t)i * n_rep + r];
+                if (v > mx) mx = v;
+            }
+            for (int off = 16; off > 0; off >>= 1)
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            if (lane == 0) sm.tmax[r] = mx;
+        }
+        __syncthreads();
+
+        // ---- running max / sum update ----
+        for (int r = tid; r < n_rep; r += nthreads) {
+            const float mn = sm.m[r];
+            const float m_new = fmaxf(mn, sm.tmax[r]);
+            const float corr = (mn == -INFINITY) ? 0.f : expf(mn - m_new);
+            sm.m[r] = m_new;
+            sm.corr[r] = corr;
+            sm.l[r] *= corr;
+        }
+        __syncthreads();
+
+        // ---- p = exp(score - m), in place over the score tile ----
+        for (int e = tid; e < nt * n_rep; e += nthreads) {
+            const int r = e - (e / n_rep) * n_rep;
+            const float sc = sm.sc[e];
+            sm.sc[e] = (sc == -INFINITY) ? 0.f : expf(sc - sm.m[r]);
+        }
+        __syncthreads();
+
+        // ---- sum of p ----
+        for (int r = warp; r < n_rep; r += NWB) {
+            float ls = 0.f;
+            for (int i = lane; i < nt; i += 32) ls += sm.sc[(size_t)i * n_rep + r];
+            for (int off = 16; off > 0; off >>= 1)
+                ls += __shfl_xor_sync(0xffffffffu, ls, off);
+            if (lane == 0) sm.l[r] += ls;
+        }
+        __syncthreads();
+
+        // ---- rescale the accumulator, then accumulate P*V ----
+#pragma unroll
+        for (int r = 0; r < QSA_MAX_REP; ++r)
+            if (r < n_rep)
+#pragma unroll
+                for (int v = 0; v < VEC; ++v) acc[r * VEC + v] *= sm.corr[r];
+
+        // A padded entry has p == 0, so loading its (clamped) V and
+        // multiplying adds exactly zero: the load can be issued blindly and the
+        // accumulation order over keys is unchanged.
+        int i = 0;
+        for (; i + QSA_PV_UNROLL <= nt; i += QSA_PV_UNROLL) {
+            float vv[QSA_PV_UNROLL][VEC];
+#pragma unroll
+            for (int u = 0; u < QSA_PV_UNROLL; ++u)
+                qsa_load_f<VEC>(vv[u], vbase + (size_t)sm.safe[i + u] * HkvD + dim0);
+            const float *prow = sm.sc + (size_t)i * n_rep;
+#pragma unroll
+            for (int u = 0; u < QSA_PV_UNROLL; ++u)
+#pragma unroll
+                for (int r = 0; r < QSA_MAX_REP; ++r)
+                    if (r < n_rep)
+#pragma unroll
+                        for (int v = 0; v < VEC; ++v)
+                            acc[r * VEC + v] += prow[(size_t)u * n_rep + r] * vv[u][v];
+        }
+        for (; i < nt; ++i) {
+            float vv[VEC];
+            qsa_load_f<VEC>(vv, vbase + (size_t)sm.safe[i] * HkvD + dim0);
+            const float *prow = sm.sc + (size_t)i * n_rep;
+#pragma unroll
+            for (int r = 0; r < QSA_MAX_REP; ++r)
+                if (r < n_rep)
+#pragma unroll
+                    for (int v = 0; v < VEC; ++v) acc[r * VEC + v] += prow[r] * vv[v];
+        }
+        __syncthreads();
+    }
+}
+
+// The whole selection for one (query, kv head): writes the final output.
+template <int QD, int NWB>
 __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ k_cache,
-                            const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
-                            const int *__restrict__ slot, bf16 *__restrict__ out, int T, int Hq,
-                            int Hkv, int D, int W, int max_len, int n_rep, float scale) {
+                           const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
+                           const int *__restrict__ slot, bf16 *__restrict__ out, int T, int Hq,
+                           int Hkv, int D, int W, int max_len, int n_rep, float scale) {
+    extern __shared__ char smem_raw[];
+    constexpr int VEC = QD / NWB;
+    const int t = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int s = slot[t];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int HkvD = Hkv * D;
+
+    float acc[QSA_MAX_REP * VEC];
+    const bf16 *qbase = q + ((size_t)t * Hq + (size_t)kvh * n_rep) * D;
+    const bf16 *kbase = k_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
+    const bf16 *vbase = v_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
+    qsa_attn_core<QD, NWB>(qbase, kbase, vbase, out_idx + (size_t)t * W, 0, W, D, HkvD, n_rep,
+                           scale, smem_raw, acc);
+
+    QsaAttnSmem sm = qsa_attn_smem(smem_raw, n_rep, D);
+    const int dim0 = warp * (32 * VEC) + lane * VEC;
+#pragma unroll
+    for (int r = 0; r < QSA_MAX_REP; ++r) {
+        if (r < n_rep) {
+            const float l = sm.l[r];
+            const float inv_l = (l > 0.f) ? (1.0f / l) : 0.f;
+#pragma unroll
+            for (int v = 0; v < VEC; ++v)
+                out[((size_t)t * Hq + (size_t)kvh * n_rep + r) * D + dim0 + v] =
+                    to_b(acc[r * VEC + v] * inv_l);
+        }
+    }
+}
+
+// One chunk of the selection: writes a partial (max, sum, weighted-V).
+//
+// Partials live at `ws + (((t*Hkv + kvh)*nchunks + c) * n_rep*(D+2))`, laid out
+// as n_rep maxima, n_rep sums, then n_rep*D accumulator values.
+template <int QD, int NWB>
+__global__ void k_qsa_attn_part(const bf16 *__restrict__ q, const bf16 *__restrict__ k_cache,
+                                const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
+                                const int *__restrict__ slot, float *__restrict__ ws, int T,
+                                int Hq, int Hkv, int D, int W, int max_len, int n_rep,
+                                float scale, int kpc, int nchunks) {
+    extern __shared__ char smem_raw[];
+    constexpr int VEC = QD / NWB;
+    const int c = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int t = blockIdx.z;
+    const int s = slot[t];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int HkvD = Hkv * D;
+    const int k0 = c * kpc;
+    const int k1 = min(W, k0 + kpc);
+    const int stride = n_rep * (D + 2);
+
+    float acc[QSA_MAX_REP * VEC];
+    float *w = ws + (size_t)((t * Hkv + kvh) * nchunks + c) * stride;
+
+    if (k0 < k1) {
+        const bf16 *qbase = q + ((size_t)t * Hq + (size_t)kvh * n_rep) * D;
+        const bf16 *kbase = k_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
+        const bf16 *vbase = v_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
+        qsa_attn_core<QD, NWB>(qbase, kbase, vbase, out_idx + (size_t)t * W, k0, k1, D, HkvD,
+                               n_rep, scale, smem_raw, acc);
+        QsaAttnSmem sm = qsa_attn_smem(smem_raw, n_rep, D);
+        const int dim0 = warp * (32 * VEC) + lane * VEC;
+        if (tid < n_rep) {
+            w[tid] = sm.m[tid];
+            w[n_rep + tid] = sm.l[tid];
+        }
+#pragma unroll
+        for (int r = 0; r < QSA_MAX_REP; ++r)
+            if (r < n_rep)
+#pragma unroll
+                for (int v = 0; v < VEC; ++v)
+                    w[2 * n_rep + (size_t)r * D + dim0 + v] = acc[r * VEC + v];
+    } else {
+        // an empty chunk: the merge treats max == -inf as "contributes nothing"
+        if (tid < n_rep) {
+            w[tid] = -INFINITY;
+            w[n_rep + tid] = 0.f;
+        }
+    }
+}
+
+// Merge the partials of one (query, kv head, query head) and write the output.
+__global__ void k_qsa_attn_comb(const float *__restrict__ ws, bf16 *__restrict__ out, int T,
+                                int Hq, int Hkv, int D, int n_rep, int nchunks) {
+    const int t = blockIdx.x;
+    const int hk = blockIdx.y; // kvh * n_rep + r
+    const int r = hk - (hk / n_rep) * n_rep;
+    const int kvh = hk / n_rep;
+    const int dchunk = blockIdx.z;
+    const int d = dchunk * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+
+    const int stride = n_rep * (D + 2);
+    const float *w = ws + (size_t)((t * Hkv + kvh) * nchunks) * stride;
+
+    float m = -INFINITY, l = 0.f, a = 0.f;
+    for (int c = 0; c < nchunks; ++c) {
+        const float *wc = w + (size_t)c * stride;
+        const float mc = wc[r];
+        if (mc == -INFINITY) continue;
+        const float lc = wc[n_rep + r];
+        const float m_new = fmaxf(m, mc);
+        const float so = (m == -INFINITY) ? 0.f : expf(m - m_new);
+        const float sn = expf(mc - m_new);
+        a = a * so + wc[2 * n_rep + (size_t)r * D + d] * sn;
+        l = l * so + lc * sn;
+        m = m_new;
+    }
+    const float inv_l = (l > 0.f) ? (1.0f / l) : 0.f;
+    out[((size_t)t * Hq + hk) * D + d] = to_b(a * inv_l);
+}
+// ---------------------------------------------------------------------------
+// 4b. the previous kernel, kept only as a measurement baseline
+// ---------------------------------------------------------------------------
+//
+// Selected with `TENYAK_QSA_ATTN=legacy`.  It is not used by the engine.
+
+__global__ void k_qsa_attn_legacy(const bf16 *__restrict__ q, const bf16 *__restrict__ k_cache,
+                                  const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
+                                  const int *__restrict__ slot, bf16 *__restrict__ out, int T,
+                                  int Hq, int Hkv, int D, int W, int max_len, int n_rep,
+                                  float scale) {
     extern __shared__ char smem_raw[];
     const int t = blockIdx.x;
     const int kvh = blockIdx.y;
@@ -1481,7 +1903,6 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
             idx_sh[i] = (base + i < W) ? idx_row[base + i] : -1;
         __syncthreads();
 
-        // ---- QK ----
         for (int r = 0; r < n_rep; ++r) {
             for (int i = warp; i < QSA_TILE; i += nwarps) {
                 const int p = idx_sh[i];
@@ -1497,7 +1918,6 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
         }
         __syncthreads();
 
-        // ---- tile max per head ----
         for (int r = warp; r < n_rep; r += nwarps) {
             float mx = -INFINITY;
             for (int i = lane; i < QSA_TILE; i += 32) {
@@ -1512,9 +1932,8 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
         bool empty = true;
         for (int r = 0; r < n_rep; ++r)
             if (tmax_sh[r] > -INFINITY) empty = false;
-        if (empty) continue; // uniform across the block
+        if (empty) continue;
 
-        // ---- running max / sum update ----
         for (int r = tid; r < n_rep; r += nthreads) {
             const float mn = m_sh[r];
             const float m_new = fmaxf(mn, tmax_sh[r]);
@@ -1525,7 +1944,6 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
         }
         __syncthreads();
 
-        // ---- p = exp(score - m) ----
         for (int e = tid; e < n_rep * QSA_TILE; e += nthreads) {
             const int r = e / QSA_TILE;
             const int i = e - r * QSA_TILE;
@@ -1534,7 +1952,6 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
         }
         __syncthreads();
 
-        // ---- sum of p ----
         for (int r = warp; r < n_rep; r += nwarps) {
             float ls = 0.f;
             for (int i = lane; i < QSA_TILE; i += 32) ls += p_sh[(size_t)r * QSA_TILE + i];
@@ -1543,7 +1960,6 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
         }
         __syncthreads();
 
-        // ---- rescale the accumulator and accumulate P*V ----
 #pragma unroll
         for (int r = 0; r < QSA_MAX_REP; ++r)
             if (r < n_rep) acc[r] *= corr_sh[r];
@@ -1562,7 +1978,6 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
         __syncthreads();
     }
 
-    // ---- write the output ----
     for (int r = 0; r < n_rep; ++r) {
         const int h = kvh * n_rep + r;
         bf16 *orow = out + ((size_t)t * Hq + h) * D;
@@ -1571,6 +1986,65 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
         for (int d = tid; d < D; d += nthreads) orow[d] = to_b(acc[r] * inv_l);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 4c. launch
+// ---------------------------------------------------------------------------
+
+// A fixed 8 MiB device scratch for the split-K partials.  It is allocated on
+// first use and never freed: at most ~400 blocks' worth of partials is ever
+// needed (see `ty_qsa_attention`), so it cannot grow, and the pointer is
+// stable for the lifetime of the process.
+static void *g_qsa_part = nullptr;
+
+static void *qsa_part_workspace(size_t bytes) {
+    if (bytes > QSA_PART_BYTES) return nullptr;
+    if (!g_qsa_part) {
+        void *p = nullptr;
+        if (cudaMalloc(&p, QSA_PART_BYTES) != cudaSuccess) return nullptr;
+        g_qsa_part = p;
+    }
+    return g_qsa_part;
+}
+
+static int qsa_attn_legacy_mode() {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("TENYAK_QSA_ATTN");
+        mode = (e && !strcmp(e, "legacy")) ? 1 : 0;
+    }
+    return mode;
+}
+
+// `QD` is D/32 (dims per lane in the QK phase) and `NWB` the warps per block;
+// only pairs with NWB dividing QD are instantiated.
+#define QSA_CASE(kernel, qd, nwb, grid, threads, smem, st, ...)                                   \
+    case (qd) * 16 + (nwb):                                                                      \
+        kernel<qd, nwb><<<grid, threads, smem, st>>>(__VA_ARGS__);                                \
+        break;
+
+#define QSA_LAUNCH(kernel, qd, nwb, grid, threads, smem, st, ...)                                 \
+    do {                                                                                          \
+        switch ((qd) * 16 + (nwb)) {                                                              \
+            QSA_CASE(kernel, 1, 1, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 2, 1, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 2, 2, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 3, 1, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 4, 1, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 4, 2, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 4, 4, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 5, 1, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 6, 1, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 6, 2, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 7, 1, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 8, 1, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 8, 2, grid, threads, smem, st, __VA_ARGS__)                          \
+            QSA_CASE(kernel, 8, 4, grid, threads, smem, st, __VA_ARGS__)                          \
+            default:                                                                              \
+                kernel<8, 8><<<grid, threads, smem, st>>>(__VA_ARGS__);                           \
+                break;                                                                            \
+        }                                                                                         \
+    } while (0)
 
 extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
                                 const int *out_idx, void *k_cache, void *v_cache,
@@ -1589,18 +2063,86 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
                                          (bf16 *)v_cache, slot, pos, kv_len, T, Hkv, D, max_len);
     TY_CHECK(cudaGetLastError());
 
-    const size_t smem = (size_t)n_rep * D * sizeof(float) +
-                        (size_t)n_rep * QSA_TILE * sizeof(float) * 2 +
-                        (size_t)n_rep * 4 * sizeof(float) + (size_t)QSA_TILE * sizeof(int);
-    dim3 grid(T, Hkv);
     const float scale = 1.0f / sqrtf((float)D); // host side: correctly rounded
-    k_qsa_attn<<<grid, 256, smem, st>>>((const bf16 *)q, (const bf16 *)k_cache,
-                                        (const bf16 *)v_cache, out_idx, slot, (bf16 *)out, T,
-                                        Hq, Hkv, D, W, max_len, n_rep, scale);
+
+    if (qsa_attn_legacy_mode()) {
+        const size_t smem = (size_t)n_rep * D * sizeof(float) +
+                            (size_t)n_rep * QSA_TILE * sizeof(float) * 2 +
+                            (size_t)n_rep * 4 * sizeof(float) + (size_t)QSA_TILE * sizeof(int);
+        dim3 grid(T, Hkv);
+        k_qsa_attn_legacy<<<grid, 256, smem, st>>>(
+            (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, out_idx, slot,
+            (bf16 *)out, T, Hq, Hkv, D, W, max_len, n_rep, scale);
+        TY_CHECK(cudaGetLastError());
+        return 0;
+    }
+
+    // `qd` is forced by D: a warp's 32 lanes must cover exactly one key in the
+    // QK phase.  `nwb` is free; fewer warps means fewer redundant reads of the
+    // p tile in the PV phase and a wider V load, more warps means more
+    // latency hiding.  `TENYAK_QSA_NWB` overrides it for tuning.
+    const int qd = D / 32;
+    // Half the warps, each owning twice the dims of the accumulator: the PV
+    // phase then reads the p tile half as often and the V load is twice as
+    // wide.  Measured on D=256: 8 warps 404 ms, 4 warps 254 ms, 2 warps 309 ms
+    // per 2048-token chunk.
+    int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
+    if (const char *e = getenv("TENYAK_QSA_NWB")) {
+        const int v = atoi(e);
+        if (v >= 1 && v <= qd && (qd % v) == 0) nwb = v;
+    }
+    const int threads = nwb * 32;
+    const size_t smem = qsa_attn_smem_bytes(n_rep, D);
+
+    // Flash-decoding: split the selected positions over enough blocks to fill
+    // the GPU.  A decode step is T = 1 and Hkv = 2, which is two blocks; a
+    // 2048-token prefill chunk is already 4096.  The chunk length is rounded up
+    // to a whole number of keys per warp so no warp is left idle.
+    const int want_blocks = 192;
+    int nchunks = 1;
+    int kpc = W;
+    if ((long long)T * Hkv < want_blocks && W > nwb) {
+        nchunks = (int)(((long long)want_blocks + (long long)T * Hkv - 1) / ((long long)T * Hkv));
+        int per = (W + nchunks - 1) / nchunks;
+        per = ((per + nwb - 1) / nwb) * nwb;
+        if (per < nwb) per = nwb;
+        kpc = per;
+        nchunks = (W + kpc - 1) / kpc;
+        if (nchunks < 1) nchunks = 1;
+    }
+
+    const int stride = n_rep * (D + 2);
+    const size_t need = (size_t)T * Hkv * nchunks * stride * sizeof(float);
+    float *ws = nullptr;
+    if (nchunks > 1) {
+        ws = (float *)qsa_part_workspace(need);
+        if (!ws) { // scratch unavailable: fall back to one block per (query, kv head)
+            nchunks = 1;
+            kpc = W;
+        }
+    }
+
+    if (nchunks <= 1) {
+        dim3 grid(T, Hkv);
+        QSA_LAUNCH(k_qsa_attn, qd, nwb, grid, threads, smem, st,
+                      (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, out_idx,
+                      slot, (bf16 *)out, T, Hq, Hkv, D, W, max_len, n_rep, scale);
+        TY_CHECK(cudaGetLastError());
+        return 0;
+    }
+
+    dim3 grid(nchunks, Hkv, T);
+    QSA_LAUNCH(k_qsa_attn_part, qd, nwb, grid, threads, smem, st,
+                  (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, out_idx, slot,
+                  ws, T, Hq, Hkv, D, W, max_len, n_rep, scale, kpc, nchunks);
+    TY_CHECK(cudaGetLastError());
+
+    const int cthreads = 64;
+    dim3 cgrid(T, Hkv * n_rep, (D + cthreads - 1) / cthreads);
+    k_qsa_attn_comb<<<cgrid, cthreads, 0, st>>>(ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
-
 // ===========================================================================
 // 5. gate
 // ===========================================================================
