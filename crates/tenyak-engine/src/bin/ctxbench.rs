@@ -60,9 +60,23 @@ fn main() {
         gib(engine.ws.device_bytes()),
     );
 
-    // deterministic, distinct per slot, never EOS during prefill
+    // `--prompt FILE` (one token id per line) feeds real text, cycled if
+    // shorter than the context and offset per slot; otherwise a deterministic
+    // synthetic stream, distinct per slot, never EOS during prefill.  The
+    // synthetic stream is not text: attention and indexer selections on it do
+    // not look like they do on a real prompt.
+    let prompt: Option<Vec<u32>> = arg(&args, "--prompt").map(|p| {
+        std::fs::read_to_string(&p)
+            .expect("prompt file")
+            .split_whitespace()
+            .map(|x| x.parse::<u32>().expect("token id"))
+            .collect()
+    });
     let stream = |slot: usize, step: usize| -> u32 {
-        ((slot * 7919 + step * 31 + 5) % (vocab - 1)) as u32
+        match &prompt {
+            Some(ids) => ids[(slot * 7919 + step) % ids.len()],
+            None => ((slot * 7919 + step * 31 + 5) % (vocab - 1)) as u32,
+        }
     };
 
     for pass in 0..repeat {

@@ -2046,6 +2046,18 @@ static int qsa_attn_legacy_mode() {
         }                                                                                         \
     } while (0)
 
+extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void *k_cache,
+                                   const void *v_cache, const int *slot, const int *pos,
+                                   void *out, int T, int S, int max_len, int Hq, int Hkv, int D,
+                                   int W, void *stream, int *ran);
+
+// Read every call (one getenv per layer is free) so a check can A/B both paths
+// in one process.
+static int qsa_attn_tc_mode() {
+    const char *e = getenv("TENYAK_QSA_ATTN");
+    return (e && (!strcmp(e, "fma") || !strcmp(e, "legacy"))) ? 0 : 1;
+}
+
 extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
                                 const int *out_idx, void *k_cache, void *v_cache,
                                 const int *slot, const int *pos, int *kv_len, void *out,
@@ -2064,6 +2076,16 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
     TY_CHECK(cudaGetLastError());
 
     const float scale = 1.0f / sqrtf((float)D); // host side: correctly rounded
+
+    // Prefill-sized calls take the tensor-core tile-union kernel
+    // (tenyak_qsa_tc.cu); decode and short verify calls keep flash-decoding.
+    if (T >= 64 && qsa_attn_tc_mode()) {
+        int ran = 0;
+        const int rc = ty_qsa_attention_tc(q, out_idx, k_cache, v_cache, slot, pos, out, T, S,
+                                           max_len, Hq, Hkv, D, W, stream, &ran);
+        if (rc != 0) return rc;
+        if (ran) return 0;
+    }
 
     if (qsa_attn_legacy_mode()) {
         const size_t smem = (size_t)n_rep * D * sizeof(float) +
