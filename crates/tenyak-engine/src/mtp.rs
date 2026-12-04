@@ -154,6 +154,10 @@ pub struct MtpHead {
     pub ws: Workspace,
     /// The head's own QSA layer state.
     pub state: MtpState,
+    /// `hidden_size`.
+    h: usize,
+    /// `hc_count * hidden_size`.
+    hdim: usize,
     /// Per slot: how many rows of the head's KV cache are written.
     pub rows: Vec<usize>,
     /// Per slot: the last row's `multi_hidden`, kept so that a draft step can
@@ -207,6 +211,8 @@ impl MtpHead {
             w,
             ws,
             state,
+            h,
+            hdim,
             rows: vec![0; slots],
             last_multi,
             last_sample,
@@ -228,6 +234,26 @@ impl MtpHead {
             + self.zr.bytes()
             + self.last_multi.bytes()
             + self.last_sample.bytes()
+    }
+
+    /// Zero one slot's head state, so a reused slot never inherits the previous
+    /// sequence's rows, indexer groups or row counter.
+    pub fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
+        self.state.reset_slot(slot)?;
+        tenyak_cuda::memset(
+            unsafe { self.last_multi.as_ptr().add(slot * self.hdim * 2) },
+            0,
+            self.hdim * 2,
+        )
+        .map_err(|e| format!("mtp reset multi: {e}"))?;
+        tenyak_cuda::memset(
+            unsafe { self.last_sample.as_ptr().add(slot * self.h * 2) },
+            0,
+            self.h * 2,
+        )
+        .map_err(|e| format!("mtp reset sample: {e}"))?;
+        self.rows[slot] = 0;
+        Ok(())
     }
 
     /// The head's QSA state for one slot.
@@ -346,6 +372,27 @@ pub struct SpecStep {
     pub tokens: Vec<u32>,
 }
 
+/// Where one speculative step's wall clock went.
+///
+/// A speculative step is *two* trunk forwards whenever the head is not fully
+/// accepted (the rollback replay), so this is what decides whether the head
+/// pays for itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpecTiming {
+    /// The head's `k` draft rows plus their `lm_head` GEMMs.
+    pub draft_s: f64,
+    /// The trunk's batched verify forward over `k + 1` tokens.
+    pub verify_s: f64,
+    /// Restoring the state snapshot and replaying the accepted tokens.
+    pub rollback_s: f64,
+    /// Filling the head's rows the step made fillable.
+    pub sync_s: f64,
+    /// How many times a rollback happened.
+    pub rollbacks: usize,
+    /// How many steps this covers.
+    pub steps: usize,
+}
+
 /// The greedy token of one logits row.
 fn argmax(row: &[f32]) -> u32 {
     let mut best = (0usize, f32::NEG_INFINITY);
@@ -415,17 +462,37 @@ impl Engine {
         ops::rmsnorm(s, ws.emb.as_ptr(), w_pe as *const c_void, ws.emb.as_ptr(), t, h, eps, true)
             .map_err(|e| format!("mtp norm emb: {e}"))?;
         self.cap("mtp.normed_emb", ws.emb.as_ptr(), t * h);
-        ops::rmsnorm(
-            s,
-            hidden,
-            w_ph as *const c_void,
-            ws.normed.as_ptr(),
-            t,
-            hdim,
-            eps,
-            true,
-        )
-        .map_err(|e| format!("mtp norm hidden: {e}"))?;
+        // `docs/MTP.md` §9.1 leaves one real ambiguity: vLLM and SGLang take a
+        // single RMS over all `hc_count * hidden` elements, llama.cpp takes one
+        // per stream.  The checkpoint's `[hc_count * hidden]` gamma fits both,
+        // so the reading has to be settled by measurement — hence the switch.
+        // `TENYAK_MTP_HIDDEN_NORM=stream` selects llama.cpp's reading.
+        let per_stream = std::env::var("TENYAK_MTP_HIDDEN_NORM").as_deref() == Ok("stream");
+        if per_stream {
+            ops::rmsnorm_grouped(
+                s,
+                hidden,
+                w_ph as *const c_void,
+                ws.normed.as_ptr(),
+                t,
+                hdim,
+                h,
+                eps,
+            )
+            .map_err(|e| format!("mtp norm hidden (stream): {e}"))?;
+        } else {
+            ops::rmsnorm(
+                s,
+                hidden,
+                w_ph as *const c_void,
+                ws.normed.as_ptr(),
+                t,
+                hdim,
+                eps,
+                true,
+            )
+            .map_err(|e| format!("mtp norm hidden: {e}"))?;
+        }
         self.cap("mtp.normed_hidden", ws.normed.as_ptr(), t * hdim);
 
         // Z = fc_embedding(x~)
@@ -498,15 +565,21 @@ impl Engine {
             low,
             eps,
         )?;
+        self.cap("mtp.attn_mixed", ws.mixed.as_ptr(), t * h);
+        // The QSA kernels index the state by the per-token slot id in
+        // `ws.slots`, so they must be handed the **layer base** — handing them
+        // a slot's slice as well would offset twice and walk off the end of the
+        // allocation for any slot but 0.
         self.qsa_block(
             ws,
-            &mtp.slot_state(slot),
+            &mtp.state.qsa_state(),
             &mtp.w.qsa,
             "mtp",
             self.inject_mtp_dir.as_deref(),
             t,
             h,
         )?;
+        self.cap("mtp.attn_block", ws.block_out.as_ptr(), t * h);
         ops::hc_post(
             s,
             ws.hidden.as_ptr() as *const c_void,
@@ -518,6 +591,7 @@ impl Engine {
             hc,
         )
         .map_err(|e| format!("mtp attn post: {e}"))?;
+        self.cap("mtp.after_attn", ws.hidden.as_ptr(), t * hdim);
         let width = cfg.indexer_budget + cfg.indexer_compress_ratio - 1;
         self.cap_i32("qsa.mtp.topk_indices", ws.idx_out.as_ptr(), t * width);
 
@@ -539,7 +613,9 @@ impl Engine {
             low,
             eps,
         )?;
+        self.cap("mtp.mlp_mixed", ws.mixed.as_ptr(), t * h);
         self.moe_block(ws, &mtp.w.moe, "mtp", self.inject_mtp_dir.as_deref(), t, h)?;
+        self.cap("mtp.mlp_block", ws.block_out.as_ptr(), t * h);
         ops::hc_post(
             s,
             ws.hidden.as_ptr() as *const c_void,
@@ -577,18 +653,24 @@ impl Engine {
         Ok(())
     }
 
-    /// The MTP head's logits for the rows it just processed.
+    /// The MTP head's logits for the rows the layer just produced.
     ///
     /// The head shares the trunk's `lm_head`, so this is one GEMM over the
     /// `sample_hidden` the layer produced.
     pub fn mtp_logits(&self, rows: usize) -> Result<Vec<f32>, String> {
+        let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
+        self.mtp_logits_from(mtp.ws.mixed.as_ptr() as *const c_void, rows)
+    }
+
+    /// The MTP head's logits for a `sample_hidden` already held elsewhere.
+    pub fn mtp_logits_from(&self, src: *const c_void, rows: usize) -> Result<Vec<f32>, String> {
         let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
         let h = self.cfg.hidden_size;
         let vocab = self.cfg.vocab_size;
         let head = self.store.device_ptr(self.w.lm_head)?;
         self.lt.gemm_bf16_raw(
             &self.stream,
-            mtp.ws.mixed.as_ptr() as *const c_void,
+            src,
             head as *const c_void,
             mtp.ws.logits.as_ptr(),
             rows,
@@ -602,6 +684,18 @@ impl Engine {
             .copy_to_host(&mut bits)
             .map_err(|e| format!("mtp logits d2h: {e}"))?;
         Ok(bits.into_iter().map(tenyak_cuda::bf16_to_f32).collect())
+    }
+
+    /// The head's logits for the last row it wrote in `slot`.
+    ///
+    /// A draft step whose row is already in the head's cache reads the row's
+    /// `sample_hidden` from here rather than from the head's workspace, which
+    /// may since have been overwritten by a longer chunk.
+    pub fn mtp_logits_slot(&self, slot: usize) -> Result<Vec<f32>, String> {
+        let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
+        let h = self.cfg.hidden_size;
+        let src = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *const c_void;
+        self.mtp_logits_from(src, 1)
     }
 }
 
@@ -657,9 +751,12 @@ impl Engine {
         for i in 0..k {
             let p = l - 1 + i;
             let written = self.mtp.as_ref().unwrap().rows[slot];
-            if written == p + 1 {
-                // the row is already in the head's cache (the context fill
-                // wrote it): reuse its outputs
+            let logits = if written == p + 1 {
+                // The row is already in the head's cache (the context fill
+                // wrote it, and it is the head's last row for this slot): reuse
+                // its outputs.  `last_sample`/`last_multi` hold exactly that
+                // row, whereas the head's workspace may hold a longer chunk.
+                self.mtp_logits_slot(slot)?
             } else if written == p {
                 // the row is the next one to write
                 let hidden: *const c_void = if i == 0 {
@@ -678,13 +775,13 @@ impl Engine {
                     unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) as *const c_void }
                 };
                 self.mtp_write_row(slot, p, cur, hidden)?;
+                self.mtp_logits(1)?
             } else {
                 return Err(format!(
                     "the MTP head is at row {written} but the draft needs row {p}"
                 ));
-            }
+            };
             // the head's logits -> the drafted token
-            let logits = self.mtp_logits(1)?;
             let d = argmax(&logits[..self.cfg.vocab_size]);
             drafts.push(d);
             cur = d;
@@ -749,20 +846,19 @@ impl Engine {
             let base = self.ws.hidden.as_ptr() as *mut u8;
             let hidden = unsafe { base.add((p - a) * hdim * 2) as *const c_void };
             self.mtp_layer(&toks, &positions, slot, hidden, n)?;
-            // keep the last row's outputs and the indexer bookkeeping
+            // keep the last row's outputs and the indexer bookkeeping.  The
+            // chunk's *last* row is the one the next draft step continues
+            // from, and it is `n - 1` rows into the head's workspace.
             {
                 let mtp = self.mtp.as_ref().unwrap();
+                let h = self.cfg.hidden_size;
                 let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
                 let sample =
-                    unsafe { mtp.last_sample.as_ptr().add(slot * self.cfg.hidden_size * 2) }
-                        as *mut c_void;
-                copy_d2d(&self.stream, multi, mtp.ws.hidden.as_ptr() as *const c_void, hdim * 2)?;
-                copy_d2d(
-                    &self.stream,
-                    sample,
-                    mtp.ws.mixed.as_ptr() as *const c_void,
-                    self.cfg.hidden_size * 2,
-                )?;
+                    unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;
+                let src_multi = unsafe { mtp.ws.hidden.as_ptr().add((n - 1) * hdim * 2) };
+                let src_sample = unsafe { mtp.ws.mixed.as_ptr().add((n - 1) * h * 2) };
+                copy_d2d(&self.stream, multi, src_multi as *const c_void, hdim * 2)?;
+                copy_d2d(&self.stream, sample, src_sample as *const c_void, h * 2)?;
             }
             {
                 let mtp = self.mtp.as_mut().unwrap();
@@ -819,7 +915,10 @@ impl Engine {
         }
 
         // ---- draft -------------------------------------------------------
+        let t_draft = std::time::Instant::now();
         let drafts = self.mtp_draft(slot, token, k)?;
+        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        let draft_s = t_draft.elapsed().as_secs_f64();
 
         // ---- verify ------------------------------------------------------
         let mut toks = Vec::with_capacity(k + 1);
@@ -827,7 +926,9 @@ impl Engine {
         toks.extend_from_slice(&drafts);
         self.state.snapshot_into(slot, &self.stream, &self.snap_buf)?;
         let ngram_ctx = self.state.ngram_ctx[slot].clone();
+        let t_verify = std::time::Instant::now();
         let mut logits = self.forward(slot, &toks)?;
+        let verify_s = t_verify.elapsed().as_secs_f64();
 
         // ---- accept the longest matching prefix ---------------------------
         let mut accepted = 0usize;
@@ -845,8 +946,11 @@ impl Engine {
         // are the ones at [l + 1, l + accepted], so the state has to go back
         // to the start of the forward and the accepted tokens have to be
         // replayed.
+        let t_roll = std::time::Instant::now();
         let mut kept = toks.clone();
+        let mut rollbacks = 0usize;
         if accepted < k {
+            rollbacks = 1;
             crate::state::StateSnapshot::restore(&self.state, slot, &self.stream, &self.snap_buf)?;
             self.state.ngram_ctx[slot] = ngram_ctx;
             self.state.seq_len[slot] = l;
@@ -861,6 +965,7 @@ impl Engine {
             mtp.load_snapshot(slot, l + accepted - 1, &st, &self.stream)?;
             mtp.rows[slot] = l + accepted;
         }
+        let rollback_s = t_roll.elapsed().as_secs_f64();
 
         // ---- the bonus token ----------------------------------------------
         // The last logits row is the trunk's prediction for the token at the
@@ -871,7 +976,19 @@ impl Engine {
         // ---- fill the head's rows ------------------------------------------
         // The head's rows up to the new sequence length can now be filled with
         // the trunk's hidden state; the rows the draft already wrote stay.
+        let t_sync = std::time::Instant::now();
         self.mtp_sync(slot, &kept, bonus)?;
+        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        let sync_s = t_sync.elapsed().as_secs_f64();
+
+        if let Some(t) = self.spec_timing.as_mut() {
+            t.draft_s += draft_s;
+            t.verify_s += verify_s;
+            t.rollback_s += rollback_s;
+            t.sync_s += sync_s;
+            t.rollbacks += rollbacks;
+            t.steps += 1;
+        }
 
         let mut out = drafts[..accepted].to_vec();
         out.push(bonus);
@@ -879,5 +996,69 @@ impl Engine {
             accepted,
             tokens: out,
         })
+    }
+
+    /// Start (or restart) the speculative-step timing accumulator.
+    pub fn reset_spec_timing(&mut self) {
+        self.spec_timing = Some(SpecTiming::default());
+    }
+
+    /// The accumulated speculative-step timing, if `reset_spec_timing` was
+    /// called.
+    pub fn spec_timing(&self) -> Option<SpecTiming> {
+        self.spec_timing
+    }
+
+    /// An exact test of the rollback machinery.
+    ///
+    /// `tokens` is a run of at least two tokens: `tokens[0]` is the one the
+    /// trunk is asked about and `tokens[1..]` is the "rejected tail" that must
+    /// not survive the restore.  The sequence is:
+    ///
+    /// 1. snapshot the state at the current length;
+    /// 2. forward `tokens[0]` alone and keep its logits (`a`);
+    /// 3. forward `tokens[1..]`, which advances the DeltaNet recurrence, both
+    ///    conv histories, the PLE conv, the KV cache and the indexer's
+    ///    compression groups past where they should be;
+    /// 4. restore the snapshot, rewind `seq_len` and the n-gram context;
+    /// 5. forward `tokens[0]` again and keep its logits (`b`).
+    ///
+    /// If the snapshot covers every piece of state a forward irreversibly
+    /// changes, `a` and `b` are **bit-identical** — the same kernels, the same
+    /// inputs, the same state.  Any difference at all means the restore missed
+    /// something.  Returns the largest elementwise difference.
+    pub fn rollback_selftest(&mut self, slot: usize, tokens: &[u32]) -> Result<f32, String> {
+        if tokens.len() < 2 {
+            return Err("the rollback self-test needs at least 2 tokens".into());
+        }
+        let v = self.cfg.vocab_size;
+        let l = self.state.seq_len[slot];
+        let first = tokens[0];
+
+        self.state.snapshot_into(slot, &self.stream, &self.snap_buf)?;
+        let ngram_ctx = self.state.ngram_ctx[slot].clone();
+
+        let a = self.forward(slot, &[first])?;
+        let a = a[a.len() - v..].to_vec();
+
+        let _ = self.forward(slot, &tokens[1..])?;
+        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+
+        crate::state::StateSnapshot::restore(&self.state, slot, &self.stream, &self.snap_buf)?;
+        self.state.ngram_ctx[slot] = ngram_ctx;
+        self.state.seq_len[slot] = l;
+        let b = self.forward(slot, &[first])?;
+        let b = &b[b.len() - v..];
+
+        let mut worst = 0f32;
+        let mut n_diff = 0usize;
+        for (x, y) in a.iter().zip(b) {
+            if x != y {
+                n_diff += 1;
+            }
+            worst = worst.max((x - y).abs());
+        }
+        let _ = n_diff;
+        Ok(worst)
     }
 }

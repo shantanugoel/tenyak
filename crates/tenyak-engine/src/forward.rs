@@ -100,6 +100,9 @@ pub struct Engine {
     /// allocated once: `cudaMalloc`/`cudaFree` of the recurrent state costs
     /// more than the copy itself.
     pub(crate) snap_buf: DeviceBuf,
+    /// Where the speculative steps' wall clock went, when
+    /// `reset_spec_timing` has been called.
+    pub(crate) spec_timing: Option<crate::mtp::SpecTiming>,
 }
 
 impl Engine {
@@ -232,6 +235,7 @@ impl Engine {
             mtp,
             last_rows: vec![0; slots],
             snap_buf,
+            spec_timing: None,
         })
     }
 
@@ -352,6 +356,13 @@ impl Engine {
             .alloc_slot(self.eos())
             .ok_or("no free sequence slot")?;
         self.state.reset_slot(slot)?;
+        // The MTP head keeps its own rows, indexer groups and row counter, so
+        // it has to be cleared with the trunk's state or a reused slot would
+        // inherit the previous sequence's draft rows.
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.reset_slot(slot)?;
+        }
+        self.last_rows[slot] = 0;
         Ok(slot)
     }
 

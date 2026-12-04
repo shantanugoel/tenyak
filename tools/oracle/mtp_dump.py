@@ -107,12 +107,17 @@ def main(argv: list[str] | None = None) -> int:
     # the head runs on its own one-layer cache
     head_cfg = copy.deepcopy(tc)
     head_cfg.num_hidden_layers = 1
-    # the checkpoint's own MTP layer type ("full_attention" — which is the
-    # indexed-attention path: `layer_type` only chooses between the DeltaNet
-    # and the attention layer, and the attention layer always uses the
-    # indexer)
+    # The checkpoint's own MTP layer type.  `Qwen4MoeTextConfig.__init__`
+    # normalises `"full_attention"` to `"indexed_attention"` for both
+    # `layer_types` and `mtp_layer_types`, but assigning the attribute directly
+    # on a deep copy skips that, and `DynamicCache` then builds a plain
+    # `DynamicLayer` whose `get_compression_tail` raises.  So normalise here,
+    # exactly as the config class does.
     mtp_cfg = getattr(tc, "mtp", None) or {}
-    head_cfg.layer_types = list(mtp_cfg.get("layer_types") or ["indexed_attention"])
+    raw = list(mtp_cfg.get("layer_types") or ["indexed_attention"])
+    head_cfg.layer_types = [
+        "indexed_attention" if layer == "full_attention" else layer for layer in raw
+    ]
     head_cfg.ple_layer_ids = []
     cache = DynamicCache(config=head_cfg)
 
@@ -145,8 +150,9 @@ def main(argv: list[str] | None = None) -> int:
     h4 = head.mlp.shared_expert.register_forward_hook(shared_hook)
 
     position_ids = torch.arange(t, device=args.device).view(1, 1, -1)
+    stages: dict[str, torch.Tensor] = {}
     with torch.no_grad():
-        sample, multi = head(shift, hidden, position_ids, cache, text.rotary_emb)
+        sample, multi = head(shift, hidden, position_ids, cache, text.rotary_emb, stages)
         logits = model.lm_head(sample)
     h1.remove()
     h2.remove()
@@ -170,6 +176,11 @@ def main(argv: list[str] | None = None) -> int:
         "moe.mtp.experts": parts["experts"].reshape(t, -1).detach().float().cpu(),
         "moe.mtp.shared_expert": parts["shared_expert"].reshape(t, -1).detach().float().cpu(),
     }
+    # The head's own stage tensors.  Without these the check only sees the
+    # head's two outputs, and a wrong `o_proj` or a wrong hyper-connection
+    # inside the layer can hide inside the residual's 2% drift budget.
+    for name, value in stages.items():
+        tensors[f"mtp.{name}"] = value.reshape(t, -1).detach().float().cpu()
     # the fused input, for a stage-by-stage diff
     with torch.no_grad():
         fused = head.fuse(shift, hidden)

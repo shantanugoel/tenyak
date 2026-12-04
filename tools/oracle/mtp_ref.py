@@ -126,10 +126,13 @@ class MtpHead(nn.Module):
         position_ids: torch.Tensor,
         cache,
         rotary_emb,
+        capture: dict | None = None,
     ):
         """Run the head over `token_ids` / `hidden`.
 
-        Returns `(sample_hidden, multi_hidden)`.
+        Returns `(sample_hidden, multi_hidden)`.  When `capture` is given, the
+        head's own stage tensors are stored in it, so a check can pin the
+        wiring *inside* the layer and not only at its two outputs.
         """
         b, t, hdim = hidden.shape
         hc = self.config.hc_count
@@ -162,6 +165,12 @@ class MtpHead(nn.Module):
 
         sample_hidden = self.hyper_connection_mixer(multi_hidden)
         assert sample_hidden.shape[-1] == h and multi_hidden.shape[-1] == hc * h
+        if capture is not None:
+            capture["attn_mixed"] = mixed
+            capture["attn_block"] = attn_out
+            capture["after_attn"] = after_attn
+            capture["mlp_mixed"] = mixed2
+            capture["mlp_block"] = mlp_out
         return sample_hidden, multi_hidden
 
 
