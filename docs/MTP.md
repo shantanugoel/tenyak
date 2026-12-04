@@ -1,7 +1,12 @@
 # MTP head in `Qwen/Qwen4-35B-A3B` — exact semantics
 
-Status: **research, read-only**. Nothing here is implemented yet.
-Every claim is tagged **[V]** (verified in a source I read, URL given) or
+Status: **implemented and verified** in `crates/tenyak-engine/src/mtp.rs`.
+`mtpcheck` passes 23/23 on the tiny oracle model and on the real checkpoint;
+`mtpspeed` measures the accept length and the decode speedup.  §11 records what
+the measurements showed, including where this document's expectations did not
+hold.
+
+Every claim below is tagged **[V]** (verified in a source I read, URL given) or
 **[I]** (inferred / cross-engine agreement without a single authoritative
 source). Open questions are in §9.
 
@@ -573,3 +578,107 @@ https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/model-00033-of-00033.safe
 
 Local files read: `tmp/modeling_qwen4_moe.py`, `tmp/configuration_qwen4_moe.py`,
 `tmp/model.safetensors.index.json`, `models/qwen4-35b-a3b/config.json`.
+
+---
+
+## 11. What the implementation and the measurements showed
+
+Added after `mtp.rs` was finished and verified.  Everything here is measured on
+this machine (NVIDIA GB10, sm_121), on the real checkpoint, one stream, warm
+(second) pass, GPU uncontended.
+
+### 11.1 Verification
+
+`mtpcheck` runs the head twice — once replaying the goldens' router and indexer
+decisions, once choosing for itself — and bounds the second run by
+`drift + |own - injected|`, the same exact triangle inequality `forwardcheck`
+uses.  **23/23 checks pass on both the tiny oracle model and the real
+checkpoint.**  The goldens come from `tools/oracle/mtp_ref.py`, which assembles
+the head from upstream's own modules; the dump also carries the head's
+`attn_mixed`, `attn_block`, `after_attn`, `mlp_mixed` and `mlp_block`, so a
+wrong `o_proj` or a wrong hyper-connection inside the layer cannot hide in the
+residual's 2 % drift budget.
+
+### 11.2 The accept length is real, and much lower than §4.3 suggested
+
+§4.3 quotes SGLang's **3.30–3.49 tokens/step**.  Measured here, warm, real
+prompt (Paul Graham essays, `tmp/prompt-16k.txt`):
+
+| context | k=1 | k=2 | k=3 | k=4 |
+|---|---|---|---|---|
+| 512 | 0.662 | 1.000 | 1.254 | 1.272 |
+| 16,384 | 0.675 | 0.939 | 1.000 | 1.000 |
+
+The accept length **saturates at ~1.0**: at 16k the fourth drafted token was
+never accepted once in 64 steps, and the k=3 and k=4 histograms are identical.
+That is a property of the head, not of this engine: the reference
+implementation's own top-1 agreement with the trunk, measured independently in
+`tmp/mtp-work/head_agreement.py`, is **36/47 = 76.6 %** on the first 48 tokens
+and **29/47 = 61.7 %** on tokens 1008–1055 — the same ~0.65–0.77 band the
+engine's k=1 accept length lands in.
+
+### 11.3 MTP does not pay for itself at batch size 1
+
+Warm, context 16,384, 128 decode tokens, 1 stream:
+
+| | ms/token | speedup | accept length | tokens/step |
+|---|---|---|---|---|
+| baseline (trunk alone) | 79.27 | 1.000× | — | 1.000 |
+| k = 1 | 77.39 | **1.024×** | 0.675 | 1.675 |
+| k = 2 | 91.12 | 0.870× | 0.939 | 1.939 |
+| k = 3 | 105.40 | 0.752× | 1.000 | 2.000 |
+| k = 4 | 113.37 | 0.699× | 1.000 | 2.000 |
+
+The per-step breakdown at k=1 explains it: draft 6.1 ms, verify 90.8 ms,
+rollback 27.1 ms (32.5 % of steps rolled back), head sync 4.8 ms — 128.8 ms for
+1.675 tokens.  Two structural costs dominate:
+
+1. **The rollback replay is a whole extra trunk forward.** The DeltaNet
+   recurrence and the conv histories have no inverse, so a rejected draft is
+   undone by restoring a snapshot and re-running the accepted tokens. That
+   costs one trunk forward whenever the head is not fully accepted — 32.5 % of
+   steps at k=1, 100 % at k=4.
+2. **The verify forward is not free at T = k+1.** 90.8 ms for 2 tokens against
+   79.3 ms for 1, and 98.0 ms for 5. The decode step is *not* purely
+   weight-bandwidth-bound (only 8 of 256 experts are read per token, so a step
+   reads ~8 GiB, not 67.7 GiB), so extra rows cost real time.
+
+So the head's own arithmetic is cheap (6 ms for one draft) and the accept
+length is honest — the loss is the two trunk forwards per step.  Speculative
+decoding would need either an accept length near `k` or a batch large enough
+that the extra rows are free.
+
+### 11.4 Corrections to this document
+
+* **§4.3 / §0** — "accept length 3.30–3.49 tokens/step" is SGLang's number for
+  their configuration; it does not reproduce here.  Measured accept length is
+  1.0–1.3 tokens/step at k=3–4.
+* **§9.1 (`pre_fc_norm_hidden` reduction)** — **settled in favour of the single
+  8192-wide RMS** (vLLM/SGLang), by measured accept length.  `mtp.rs` implements
+  it and `TENYAK_MTP_HIDDEN_NORM=stream` selects llama.cpp's per-stream
+  reading.  Real checkpoint, context 512, 256 decode tokens, warm:
+
+  | k | global 8192 RMS | per-stream 2048 RMS |
+  |---|---|---|
+  | 1 | 0.662 | 0.702 |
+  | 2 | **1.000** | 0.890 |
+  | 3 | **1.254** | 0.816 |
+  | 4 | **1.272** | 0.849 |
+
+  The k=1 difference is inside the noise of ~150 steps (SE ≈ 0.04), but the
+  k=3 and k=4 gaps are ~4 standard errors and grow with depth, which is what a
+  wrong reduction would do — the error compounds along the draft chain.  A
+  first 32-token A/B was inconclusive; the 256-token one is not.
+* **§9.4 (`mtp.rope_theta`)** — resolved: `config.json`'s
+  `text_config.rope_parameters.rope_theta` is **10000000**, the same as
+  `mtp.rope_theta`.  The trunk's theta *is* in the config; this document was
+  looking for a top-level `rope_theta` key.
+* **§9.9** — "no HF/official PyTorch implementation … has not been validated
+  numerically" is still true of the *wiring*.  `mtpcheck` validates the engine
+  against `mtp_ref.py`, and both share the same wiring, so an error in the
+  wiring would pass both.  The independent evidence is the accept length in
+  §11.2, which the reference reproduces on its own.
+* **§5.2 (rollback)** — the head's KV cache and indexer side-tables are
+  rewound from a per-row snapshot ring (`snap_rows`), which is why a rejection
+  can restore the head's compression-group bookkeeping exactly.  The trunk's
+  rollback is verified bit-exactly by `mtpspeed --selftest`.

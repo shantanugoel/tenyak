@@ -123,6 +123,9 @@ pub struct Engine {
     image_token_id: Option<u64>,
     /// Scratch for the merged image embeddings, grown on demand.
     vision_out: Option<DeviceBuf>,
+    /// Where the speculative steps' wall clock went, when
+    /// `reset_spec_timing` has been called.
+    pub(crate) spec_timing: Option<crate::mtp::SpecTiming>,
 }
 
 impl Engine {
@@ -262,6 +265,7 @@ impl Engine {
             vision_config,
             image_token_id,
             vision_out: None,
+            spec_timing: None,
         })
     }
 
@@ -480,6 +484,13 @@ impl Engine {
             .alloc_slot(self.eos())
             .ok_or("no free sequence slot")?;
         self.state.reset_slot(slot)?;
+        // The MTP head keeps its own rows, indexer groups and row counter, so
+        // it has to be cleared with the trunk's state or a reused slot would
+        // inherit the previous sequence's draft rows.
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.reset_slot(slot)?;
+        }
+        self.last_rows[slot] = 0;
         Ok(slot)
     }
 
