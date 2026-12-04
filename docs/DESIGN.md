@@ -1,0 +1,350 @@
+# tenyak-engine — design notes
+
+Custom inference engine for **Qwen/Qwen4-35B-A3B** on a single NVIDIA GB10
+(Grace Blackwell) box, unquantized BF16 weights, with correctness checked
+against the upstream Hugging Face implementation.
+
+Status: research + design. Nothing here is implemented yet.
+
+---
+
+## 1. The machine
+
+Measured on this box (`lscpu`, `nvidia-smi`, `/proc/meminfo`):
+
+| Thing | Value |
+|---|---|
+| GPU | NVIDIA GB10, compute capability **12.1** (sm_121), CUDA 13.0 |
+| CPU | 20 cores: 10× Cortex-X925 + 10× Cortex-A725 (aarch64) |
+| Memory | **121.6 GiB unified** LPDDR5x, shared CPU+GPU, **273 GB/s** nominal |
+| Disk | 3.7 TB NVMe, 2.0 TB free |
+| Swap | none |
+| Toolchain | `nvcc` at `/usr/local/cuda-13.0/bin/nvcc`, rustc 1.100, zig 0.17.1 |
+
+The GB10 has **no separate VRAM**. GPU allocations and CPU allocations come
+out of the same 121.6 GiB pool, and both read it at the same ~273 GB/s. So
+there is exactly one fast tier (DRAM) and one slow tier (NVMe).
+
+Published calibration for this exact platform (arXiv 2611.20289, "Benchmarking
+LLM Inference on Desktop-Scale NVIDIA Grace Blackwell Clusters"):
+
+* Dense-model decode reaches **216–244 GB/s effective weight-read bandwidth**
+  (1.12–1.27× the theoretical time to read weights once at 273 GB/s).
+* A comparable 35B-A3B MoE in BF16 measures **34 ms inter-token latency at
+  concurrency 1** (~29 tok/s) and **154 tok/s peak** at high concurrency.
+* MoE checkpoints need only 0.11–0.52× of their full-weight read time,
+  because only active experts are touched.
+
+Those numbers are the bar. A custom engine should beat 34 ms/token at c=1 and
+154 tok/s aggregate.
+
+## 2. The model
+
+`config.json` + `README.md` + upstream `modeling_qwen4_moe.py` (the correctness
+spec). It is **not** a conventional MoE transformer.
+
+```
+Qwen4MoeForConditionalGeneration   56.8B params BF16 = 113.6 GB (33 shards)
+├── visual            27-layer ViT, hidden 1152, patch 16, merge 2   (~0.4B)
+└── language_model    40 layers = 10 × [3× GatedDeltaNet → MoE, 1× QSA → MoE]
+    ├── embed_tokens   248320 × 2048                                  (0.51B)
+    ├── lm_head        248320 × 2048, untied                          (0.51B)
+    ├── PLE @ layer 2  n-gram hashed embedding, 16 heads × 128 dim   (20.5B)
+    ├── GDN ×30        32 V heads / 16 QK heads, head_dim 128, conv k=4
+    ├── QSA ×10        16 Q / 2 KV heads, head_dim 256, RoPE on 64 dims
+    │                  indexer: 4 Q heads / 1 KV head, dim 128, budget 2048
+    ├── MoE ×40        256 experts top-8 + 1 shared, intermediate 512
+    ├── hyper-conn ×80 4 residual streams, rank-256 gate
+    └── mtp            1 extra layer (transformers ignores it; vLLM uses it)
+```
+
+Verified against the checkpoint (`model.safetensors.index.json`, 1466 tensors,
+all BF16):
+
+| Tensor | Shape |
+|---|---|
+| `...layers.N.mlp.experts.gate_up_proj` | `[256, 1024, 2048]` |
+| `...layers.N.mlp.experts.down_proj` | `[256, 2048, 512]` |
+| `...layers.N.linear_attn.in_proj_qkv.weight` | `[8192, 2048]` (q 2048 + k 2048 + v 4096) |
+| `...layers.N.self_attn.q_proj.weight` | `[8192, 2048]` (16 heads × 256 × **2**: query + gate) |
+| `...layers.N.self_attn.indexer.index_qk_proj.weight` | `[640, 2048]` ((4+1) × 128) |
+| `embed_tokens.weight`, `lm_head.weight` | `[248320, 2048]`, untied |
+| `...layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}.weight` | `[1250028, 128]` each |
+| `mtp.fc_embedding.weight`, `mtp.fc_hidden.weight` | `[2048, 2048]` |
+
+The n-gram table is stored as **128 equal contiguous shards** of the padded
+vocabulary: 128 × 1,250,028 = 160,003,584 rows (= 512 × 312,507, so already
+divisible by `make_ngram_vocab_size_divisible_by`). Each token needs 16 rows of
+128 dims, which land in 16 different shards — so a gather is 16 reads spread
+across 16 shards, not one contiguous read. PLE lives on `layers[1]`
+(`ple_layer_ids: [2]` is 1-based).
+
+MTP is a full QSA layer (`mtp.layers.0.self_attn.*` incl. its own indexer, plus
+`mtp.layers.0.mlp.*` with its own 256-expert MoE) with `pre_fc_norm_embedding` /
+`pre_fc_norm_hidden` and `fc_embedding` / `fc_hidden` projections, and no
+dedicated embeddings or LM head (`mtp_use_dedicated_embeddings: false`).
+
+Parameter budget (BF16 bytes):
+
+| Part | Params | Bytes |
+|---|---|---|
+| n-gram embedding table | 20.5B | **41 GB** |
+| routed experts (40×256×3.15M) | 32.2B | **64.4 GB** |
+| everything else (attn, GDN, HC, embeds, MTP, vision) | ~4.1B | ~8 GB |
+| **total** | **56.8B** | **113.6 GB** |
+
+Active per token: 8 routed experts × 40 layers = 1.01B, plus shared expert
+0.13B, plus dense ~2.8B ≈ **3.9B params = 7.8 GB of weight traffic per token**.
+
+### 2.1 The parts that are easy to get wrong
+
+**Gated DeltaNet (30 of 40 layers).** `in_proj_qkv` → depthwise causal conv1d
+(k=4, 8192 channels, SiLU) → split q/k/v → `beta = sigmoid(in_proj_b)`,
+`g = -exp(A_log) * softplus(in_proj_a + dt_bias)` → gated delta rule with
+**L2-normalized q and k** and q scaled by `head_dim^-0.5` → `RMSNormGated`
+(output gate type is **sigmoid**, applied as `silu`-style norm-then-gate:
+`norm(x) * w * sigmoid(z)`) → `out_proj`. Recurrent state is
+`[32 v_heads, 128, 128]` **fp32**, i.e. **60 MiB per stream**, fixed size
+regardless of context length. Prefill uses the chunked UT-transform form
+(chunk 64); decode uses the per-token recurrent form. Both must agree.
+
+**Qwen Sparse Attention (10 layers).** The indexer builds *pooled key blocks*
+of `compress_ratio=4` tokens: mean of raw indexer keys → `k_layernorm` → RoPE
+rotated to the **first member's** position. Query keys are scored
+`relu(q·k).sum over 4 heads / sqrt(128)`, then the top `budget/group_size = 512`
+blocks (2048 tokens) plus the incomplete tail block are selected. Main
+attention then runs over just those. Note the attention also has a **gate**:
+`q_proj` outputs `2 × head_dim` per head; the second half is a sigmoid gate
+applied to the attention output before `o_proj`.
+
+**mRoPE.** `partial_rotary_factor = 0.25` → 64 rotary dims of 256, θ=1e7,
+`mrope_section = [11,11,10]`, **interleaved** recomposition (H and W
+frequencies are strided into the T frequencies every 3rd slot). For text-only
+input all three position rows are equal, so this collapses to plain RoPE — but
+the interleaving must still be implemented for image/video later.
+
+**n-gram PLE at layer 2.** 16 hash heads. For n ∈ {2,3}:
+`mixed = t0*m0 ^ t1*m1 [^ t2*m2]` in u64, then `row = mixed % prime_h + offset_h`,
+where each head's modulus is the (h+1)-th prime above 10,000,000. Multipliers
+come from a splitmix64 construction seeded by `config.seed + 10007*ple_layer_index`.
+Tokens before a segment start (and after an EOS) read as EOS. Each token
+touches **16 rows × 128 dims × 2 B = 4 KiB**. Then: `key_proj`/`value_proj`
+(2048→8192 / 2048→2048), per-stream grouped RMSNorm, a signed-sqrt gate
+(`sqrt(|s|.clamp_min(1e-6)) * sign(s)`), and a depthwise conv dilated by
+`ngram_size=3` with kernel 4 (state length 9) plus SiLU.
+
+**Hyper-connections.** The residual is 4 streams × 2048 wide. Each sublayer does
+`hc_norm` (grouped RMSNorm, group = 2048) → `silu(down/4)` → `sigmoid(up)` →
+mean over streams to get the block input; and `2*sigmoid(inject/4)` per stream
+to write the block output back. There are two of these per layer (attention and
+MoE), plus a final `use_combine=False` mixer.
+
+**RMSNorm convention.** `Qwen4MoeTextRMSNorm` weights are stored **zero-centred**
+and applied as `x * rsqrt(mean(x²)+eps) * (1 + w)`, computed in fp32.
+
+**MTP.** `_keys_to_ignore_on_load_unexpected = [r"^mtp\."]` — the checkpoint
+ships MTP weights that upstream transformers does not load. vLLM's day-0 blog
+says the MTP layer "proposes 3 draft tokens per decode step". Semantics must be
+taken from vLLM's implementation; treat as phase 2.
+
+## 3. Memory plan — the central decision
+
+### 3.0 Measured memory hierarchy (this box)
+
+`crates/tenyak-cuda/src/bin/{zerocopy,tiers}.rs` measure the real numbers:
+
+| Path | Measured |
+|---|---|
+| NVMe cold `pread`, 1 thread | **1.26 GB/s** |
+| NVMe cold `pread`, 8 threads | **2.78 GB/s** |
+| page-cache warm `pread` | 28.7 GB/s |
+| GPU read, `mmap` + `cudaHostRegister` (zero-copy) | **162.8 GB/s** |
+| GPU read, anonymous pinned host | 135.1 GB/s |
+| GPU read, device memory | **221.9 GB/s** |
+| pinned host → device copy | 51.2 GB/s |
+| cold n-gram gather (16 × 4 KiB random) | 3.93 ms/token (1 thread) → **0.71 ms** (8 threads) |
+| warm n-gram gather | 0.014 ms/token |
+
+Two conclusions that drive the design:
+
+1. **Zero-copy works.** `cudaHostRegister` succeeds on file-backed `mmap`, and
+   the host and device pointers are *identical* — the GPU reads the same
+   physical pages, so there is no copy and no duplicate RAM. This is what makes
+   `mmap`'d safetensors usable directly.
+2. **Mapped host memory is ~26% slower than device memory** (163 vs 222 GB/s),
+   and this is *not* about file-backed pages — anonymous pinned host is slower
+   still (135 GB/s). It is the host access path. So weights should end up in
+   device memory, and mapped host is the fast-start fallback.
+
+The disk is the real limit: 1.3–2.8 GB/s means **113.6 GB cannot be loaded
+quickly**, and a first token that touches 7.6 GB of weights costs 3–6 s cold.
+
+### 3.1 Budget
+
+113.6 GB of weights against 121.6 GiB of RAM. If everything is resident:
+
+```
+121.6 GiB total
+-105.8 GiB weights
+-  ~6   GiB OS + activations + CUDA context
+=  ~10   GiB for KV cache and recurrent state
+```
+
+Cache cost per token, derived from the config:
+
+| Structure | Bytes/token |
+|---|---|
+| QSA K+V (10 layers × 2 heads × 256 × 2 × 2 B) | 20 KiB |
+| indexer pooled keys (10 layers × 128 × 2 B / 4) | 0.6 KiB |
+| **total** | **~20.6 KiB/token** |
+
+plus a **fixed 60 MiB fp32 GDN state + ~1.5 MB conv state per stream**.
+
+So fully-resident weights leave room for ~0.5M tokens of KV: a handful of
+streams at 32K, and *no* way to serve many streams at long context. That fails
+the "many parallel streams with full context" requirement.
+
+**The fix is the n-gram table.** It is 41 GB, it is accessed 4 KiB per token at
+16 random places, and it is only read at one layer. Keep it `mmap`'d from NVMe
+and never pin it:
+
+```
+121.6 GiB total
+- 67.6 GiB resident weights (experts 60 + rest 7.6)
+-  ~6   GiB OS + activations
+= ~48   GiB for KV + state  →  ~2.3M tokens BF16 KV
+                            →  ~6M tokens if KV is NVFP4
+```
+
+The n-gram table stays in the page cache, which the kernel evicts under
+pressure, while resident weights are unswappable (swap is off). A cold gather
+costs 0.71 ms/token with 8 reader threads — 2% of a 34 ms decode step — and
+0.014 ms once those rows are cached.
+
+**Loader policy (three tiers).**
+
+1. **Boot:** `mmap` all 33 shards. Nothing is read or copied, so the process is
+   serving immediately. `cudaHostRegister` the weight regions so they are
+   GPU-addressable zero-copy.
+2. **Background warm:** copy tensors page-cache → device memory at 51 GB/s
+   (device memory is 26% faster to read), then `madvise(MADV_DONTNEED)` the
+   source so the pages are not double-counted. Copy order: dense weights first
+   (8.2 GB), then experts by layer. The copy is only as fast as the disk can
+   supply uncached pages, so this runs at 1.3–2.8 GB/s on a cold boot and at
+   51 GB/s once cached.
+3. **n-gram table:** never copied. Per token, `pread` the 16 rows (8 threads or
+   `io_uring`) into a pinned staging buffer and gather from there.
+
+Reads prefer the device pointer when it exists and fall back to the mapped host
+pointer otherwise, so a token is never blocked on the warmer.
+
+**Cold boot, honestly.** Engine start is instant (mmap only). The *first token*
+still needs its 7.6 GB of weights, which is 3–6 s from this NVMe. Prefill is
+worse: a 2048-token chunk touches all 256 experts per layer, i.e. 64.4 GB, so
+the first cold prefill is 23–50 s. Both are disk-bound, not engine-bound, and
+both disappear on a warm start (weights already in page cache) — which is the
+common case for a long-lived server, and the case we optimise for. Overlap
+helps: prefetch layer *i+1*'s experts while computing layer *i*, so cold
+prefill costs roughly the disk read time rather than read-then-compute.
+
+**The model was trained for an NVFP4 KV cache.** vLLM's day-0 post says it
+serves this model with NVFP4 KV on SM12x (which GB10 is) and that 1M context
+then fits in 8 GiB. That is a cache format the model was trained with, not a
+weight quantization, so it is the right way to get "many streams at full
+context". Default plan: **BF16 weights, BF16 KV, NVFP4 KV as a later option.**
+
+## 4. Performance model
+
+Decode is bandwidth-bound. Traffic per token at BF16: dense ~5.6 GB (of which
+`lm_head` alone is 1.0 GB) + active experts ~2.0 GB ≈ **7.6 GB**, which at the
+measured 222 GB/s of device memory is **34 ms/token ≈ 29 tok/s** — matching the
+published 34 ms for a comparable model. While weights are still only
+zero-copy-mapped it is 7.6 GB / 163 GB/s = **47 ms/token**, so getting weights
+into device memory is worth ~28% of decode speed. There is no way around the
+7.6 GB without quantizing weights; the levers are:
+
+1. **MTP speculative decoding.** 3 drafts + 1 bonus per step: dense weights are
+   read once per step instead of 4×. Rough model: ~17 GB per step for ~3.4
+   accepted tokens ≈ 5 GB/token vs 7.6 GB/token → **~1.5×**. Phase 2.
+2. **Continuous batching.** Dense weights are read once per step regardless of
+   batch size, and expert reads are shared across tokens. At B=32 the union of
+   experts per layer is ~120 of 256, so per-token traffic falls to ~1.1 GB —
+   **~5 ms/token aggregate, ~200 tok/s**. This is where parallel streams pay off.
+3. **Cold boot.** Engine start is instant because nothing is parsed or copied.
+   The first token's 7.6 GB comes off NVMe at 1.3–2.8 GB/s → **3–6 s**, and the
+   first cold prefill chunk (all 256 experts per layer, 64.4 GB) is **23–50 s**.
+   Both are disk-bound. Warm starts — page cache already populated, which is the
+   normal case for a long-running server — skip this entirely.
+4. **Prefill.** 3.9B active params × 2 FLOP ≈ 7.8 GFLOP/token, but a 2048-token
+   chunk touches nearly all 256 experts per layer, so it is *also* bandwidth
+   bound: 64.4 GB of experts per chunk ≈ 290 ms at 222 GB/s ≈ **7,000 tok/s**.
+   Chunked prefill at ~1024–2048 tokens balances the two.
+
+## 5. Architecture
+
+**Rust host + CUDA C++ kernels**, built with `cargo` and a `build.rs` that
+shells out to `nvcc -arch=sm_121`. Rust owns mmap, scheduling, batching,
+tokenization and the server; CUDA owns the math. GEMMs go through cuBLASLt
+(BF16 tensor cores); everything else is hand-written.
+
+Kernel inventory (roughly in dependency order):
+
+| Kernel | Notes |
+|---|---|
+| `rmsnorm` / `rmsnorm_grouped` | fp32 accumulate, `(1+w)` convention |
+| `hc_mix` / `hc_post` | hyper-connection mix and per-stream injection |
+| `embedding` + `ngram_gather` | 16 hashed rows/token; async `pread`/`io_uring` from mmap |
+| `causal_conv1d` (+ update) | depthwise, k=4, with state |
+| `gated_delta_rule_chunk` | prefill: UT-transform, chunk 64 |
+| `gated_delta_rule_recurrent` | decode: single-token state update |
+| `indexer_pool` / `indexer_score_topk` | block pooling, rope, relu-MQA scoring, top-512 |
+| `sparse_attention` | attend to selected blocks + tail |
+| `moe_router` / `moe_grouped_gemm` | top-8 of 256, shared expert, sigmoid gate |
+| `lm_head` + sampling | 248320 vocab |
+
+Memory layout: safetensors are already the right format — `mmap` them in place,
+keep a tensor-name → (file, offset, shape, dtype) index, and hand device
+pointers straight to cuBLAS. No conversion step, no cold-boot cost. Weights are
+page-locked with `cudaHostRegister` so they are GPU-addressable zero-copy, and a
+background warmer promotes them to device memory (see §3.1). A packed "tenyak"
+format is only worth it later if we want experts laid out for gather-friendly
+grouped GEMM.
+
+## 6. Correctness oracle
+
+The upstream `transformers` implementation *is* the spec, so:
+
+1. Build a harness that runs `Qwen4MoeForConditionalGeneration` in torch on
+   this box and dumps, for a fixed token sequence: final logits, per-layer
+   hidden states, and per-layer router selections.
+2. Compare our engine against it layer by layer, not just at the logits. A
+   wrong GDN state or a wrong indexer selection can still produce plausible
+   text, so intermediate taps are essential.
+3. Second cross-check: llama.cpp's `qwen4exp` implementation, which is
+   independent and already supports this architecture.
+
+Tolerance: BF16 with fp32 accumulation should agree to ~1e-2 relative on
+logits; require identical argmax over a few hundred positions.
+
+## 7. Build order
+
+1. Oracle harness + golden dumps.
+2. Rust scaffold: mmap safetensors index, tensor registry, CUDA context,
+   cuBLASLt smoke test.
+3. Tokenizer (tiktoken BPE + Qwen4 special tokens + chat template).
+4. Text-only forward pass, layer by layer, verified against golden taps.
+5. Decode loop with GDN state + QSA KV cache; verify against incremental
+   oracle runs (prefill-then-decode must equal one-shot).
+6. Scheduler: continuous batching, chunked prefill, paged KV.
+7. MTP speculative decoding; NVFP4 KV option.
+8. Benchmarks: cold boot, TTFT, prefill tok/s, decode tok/s at c=1..64,
+   compared against vLLM/llama.cpp on the same box.
+
+## 8. Open questions
+
+* Exact MTP weight names and semantics (transformers drops them).
+* Whether the indexer needs raw keys retained for all tokens, or only the
+  tail — llama.cpp stores both, but the reference only needs the tail.
+* Whether GDN state can be stored in BF16 instead of fp32 without measurable
+  quality loss (60 MiB/stream is a lot at high stream counts).
+* NVFP4 KV numerics on sm_121 and whether FlashInfer's CAKE path is usable.

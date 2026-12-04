@@ -1,0 +1,1121 @@
+//! The forward pass.
+//!
+//! One call processes `T` tokens of one sequence (a prefill chunk, or a single
+//! decode step) through the whole model and returns the logits for the last
+//! `logits_rows` positions. Every buffer is preallocated; a call only uploads
+//! the token ids / positions / slot and the PLE n-gram rows.
+//!
+//! Layer structure, matching `Qwen4MoeTextDecoderLayer.forward`:
+//!
+//! ```text
+//! hidden += PLE(hidden, ids)                      (PLE layers only)
+//! mixed, inj = attn_hyper_connection(hidden)
+//! block      = DeltaNet(mixed) | QSA(mixed)
+//! hidden     = hidden + inj * block
+//! mixed, inj = mlp_hyper_connection(hidden)
+//! block      = MoE(mixed)
+//! hidden     = hidden + inj * block
+//! ```
+//!
+//! and after the last layer `logits = lm_head(hyper_connection_mixer(hidden))`
+//! — there is no final norm.
+
+use std::cell::RefCell;
+use std::os::raw::c_void;
+use std::path::Path;
+use std::sync::Arc;
+
+use tenyak_cuda::{bf16_to_f32, kernels, ops, DeviceBuf, Lt, PinnedBuf, Stream, MEMCPY_HOST_TO_DEVICE};
+use tenyak_model::{Config, ModelStore, NgramHasher, TextConfig};
+
+use crate::hc::hyper_connection;
+use crate::rope::RopeTable;
+use crate::state::StatePool;
+use crate::weights::{GdnWeights, MoeWeights, QsaWeights, Weights};
+use crate::workspace::Workspace;
+
+fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
+    unsafe { (p as *mut u8).add(bytes) as *mut c_void }
+}
+
+/// One sequence's run of rows inside a batched call.
+///
+/// A batched call lays its tokens out as `[group 0 rows][group 1 rows]...`, and
+/// every group belongs to exactly one slot.  `start` is the group's first row
+/// and `len` its row count, so `start..start + len` is the group's slice of every
+/// per-token buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct Group {
+    pub slot: usize,
+    pub start: usize,
+    pub len: usize,
+}
+
+pub struct Engine {
+    pub cfg: TextConfig,
+    pub store: Arc<ModelStore>,
+    pub w: Weights,
+    pub stream: Stream,
+    pub lt: Lt,
+    pub rope: RopeTable,
+    pub ws: Workspace,
+    pub state: StatePool,
+    /// Per layer, `Some` on PLE layers.
+    hashers: Vec<Option<NgramHasher>>,
+    /// Per DeltaNet layer: fp32 `[2 * Hv]`, `A_log` then `dt_bias`.
+    gdn_params: Vec<Option<DeviceBuf>>,
+    moe_ws: DeviceBuf,
+    gdn_ws: DeviceBuf,
+    qsa_ws: DeviceBuf,
+    pinned: PinnedBuf,
+    /// Activation the DeltaNet gated RMSNorm applies to its gate, from the
+    /// config's `output_gate_type` ("sigmoid" for Qwen4-35B-A3B).
+    gate_act: ops::GateActivation,
+    /// Verification only: when set, `forward` downloads named intermediates.
+    /// Debug: sync after each stage and print how long it took.
+    trace: bool,
+    /// Debug: stop after this many layers.
+    max_layers: usize,
+    capture: bool,
+    captures: RefCell<Vec<(String, Vec<f32>)>>,
+    captures_i: RefCell<Vec<(String, Vec<i64>)>>,
+    /// Verification only: replace the indexer's selection with a recording.
+    /// `<dir>/qsa.<layer>.i32` per sparse-attention layer.
+    inject_qsa_dir: Option<String>,
+    /// Same, for a model with a single sparse-attention layer.
+    inject_qsa_file: Option<String>,
+    /// Verification only: replace the router's decision with a recording,
+    /// `<dir>/router.<layer>.idx.i32` + `<dir>/router.<layer>.w.bf16`.
+    inject_router_dir: Option<String>,
+}
+
+impl Engine {
+    pub fn new(
+        model_dir: &Path,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+    ) -> Result<Self, String> {
+        let cfg = Config::load(model_dir)?.text_config;
+        let store = Arc::new(ModelStore::open(model_dir)?);
+        let w = Weights::resolve(store.clone(), &cfg)?;
+        let stream = Stream::new().map_err(|e| format!("stream: {e}"))?;
+        let lt = Lt::new(64).ok_or("cuBLASLt init failed")?;
+        let rope = RopeTable::new(&cfg, &stream, max_len)?;
+        let ws = Workspace::new(&cfg, max_tokens, logits_rows)?;
+        let state = StatePool::new(&cfg, slots, max_len)?;
+
+        // PLE hashers
+        let mut hashers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            hashers.push(match cfg.ple_index_for_layer(l) {
+                Some(idx) => Some(NgramHasher::from_store(&store, &cfg, l, idx)?),
+                None => None,
+            });
+        }
+
+        // A_log / dt_bias are bf16 in the checkpoint but the kernels want fp32
+        let hv = cfg.linear_num_value_heads;
+        let mut gdn_params = Vec::with_capacity(cfg.num_hidden_layers);
+        for lw in &w.layers {
+            gdn_params.push(match lw.gdn {
+                None => None,
+                Some(g) => {
+                    let read = |id: usize| -> Vec<f32> {
+                        store
+                            .host_bytes(id)
+                            .chunks_exact(2)
+                            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                            .collect()
+                    };
+                    let mut v = read(g.a_log);
+                    v.extend(read(g.dt_bias));
+                    assert_eq!(v.len(), 2 * hv);
+                    let b = DeviceBuf::new(v.len() * 4).map_err(|e| format!("gdn params: {e}"))?;
+                    b.copy_from_host(&v).map_err(|e| format!("gdn params: {e}"))?;
+                    Some(b)
+                }
+            });
+        }
+
+        let gate_act = ops::GateActivation::from_name(cfg.output_gate()).ok_or_else(|| {
+            format!("unsupported output_gate_type {:?}", cfg.output_gate())
+        })?;
+
+        let moe_bytes = kernels::moe_workspace_bytes(
+            max_tokens,
+            cfg.num_experts,
+            cfg.num_experts_per_tok,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size,
+        );
+        let gdn_bytes = kernels::gdn_chunk_workspace_bytes(max_tokens);
+        let qsa_bytes = kernels::qsa_indexer_workspace_bytes(max_tokens, slots, state.max_groups);
+        let moe_ws = DeviceBuf::new(moe_bytes.max(256)).map_err(|e| format!("moe ws: {e}"))?;
+        let gdn_ws = DeviceBuf::new(gdn_bytes.max(256)).map_err(|e| format!("gdn ws: {e}"))?;
+        let qsa_ws = DeviceBuf::new(qsa_bytes.max(256)).map_err(|e| format!("qsa ws: {e}"))?;
+
+        let ngram_row_bytes = store.ngram.as_ref().map(|t| t.row_bytes).unwrap_or(0);
+        let pinned_bytes = max_tokens * cfg.ngram_heads() * ngram_row_bytes;
+        let pinned = PinnedBuf::new(pinned_bytes.max(4096)).map_err(|e| format!("pinned: {e}"))?;
+
+        stream.sync().map_err(|e| format!("sync: {e}"))?;
+        Ok(Self {
+            cfg,
+            store,
+            w,
+            stream,
+            lt,
+            rope,
+            ws,
+            state,
+            hashers,
+            gdn_params,
+            moe_ws,
+            gdn_ws,
+            qsa_ws,
+            pinned,
+            gate_act,
+            trace: std::env::var("TENYAK_TRACE").is_ok(),
+            max_layers: std::env::var("TENYAK_MAX_LAYERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(usize::MAX),
+            capture: false,
+            captures: RefCell::new(Vec::new()),
+            captures_i: RefCell::new(Vec::new()),
+            inject_qsa_dir: std::env::var("TENYAK_QSA_IDX_DIR").ok(),
+            inject_qsa_file: std::env::var("TENYAK_QSA_IDX").ok(),
+            inject_router_dir: std::env::var("TENYAK_ROUTER_DIR").ok(),
+        })
+    }
+
+    /// Verification only: replace the indexer's selection with a recording.
+    ///
+    /// `dir` is read as `<dir>/qsa.<layer>.i32` for every sparse-attention
+    /// layer; `file` is a single recording for a model with one such layer.
+    /// Passing `None` for both restores the engine's own indexer, so one
+    /// process can measure what a different selection actually changes.
+    pub fn set_indexer_injection(&mut self, dir: Option<String>, file: Option<String>) {
+        self.inject_qsa_dir = dir;
+        self.inject_qsa_file = file;
+    }
+
+    /// Verification only: replace the router's decision with a recording read
+    /// from `<dir>/router.<layer>.idx.i32` and `<dir>/router.<layer>.w.bf16`.
+    pub fn set_router_injection(&mut self, dir: Option<String>) {
+        self.inject_router_dir = dir;
+    }
+
+    /// Verification only: download named intermediates during `forward`.
+    pub fn set_capture(&mut self, on: bool) {
+        self.capture = on;
+        if !on {
+            self.captures.borrow_mut().clear();
+            self.captures_i.borrow_mut().clear();
+        }
+    }
+
+    pub fn take_captures(&mut self) -> (Vec<(String, Vec<f32>)>, Vec<(String, Vec<i64>)>) {
+        (
+            std::mem::take(&mut *self.captures.borrow_mut()),
+            std::mem::take(&mut *self.captures_i.borrow_mut()),
+        )
+    }
+
+    fn cap(&self, name: &str, p: *mut c_void, n: usize) {
+        if !self.capture {
+            return;
+        }
+        self.stream.sync().expect("capture sync");
+        let mut bits = vec![0u16; n];
+        // copy_to_host works on whole buffers, so use the raw shim for slices
+        unsafe {
+            let rc = tenyak_cuda::device_to_host(
+                bits.as_mut_ptr() as *mut c_void,
+                p as *const c_void,
+                n * 2,
+            );
+            assert_eq!(rc, 0, "capture {name}");
+        }
+        self.captures
+            .borrow_mut()
+            .push((name.to_string(), bits.into_iter().map(bf16_to_f32).collect()));
+    }
+
+    fn cap_f32(&self, name: &str, p: *mut c_void, n: usize) {
+        if !self.capture {
+            return;
+        }
+        self.stream.sync().expect("capture sync");
+        let mut v = vec![0f32; n];
+        unsafe {
+            let rc = tenyak_cuda::device_to_host(
+                v.as_mut_ptr() as *mut c_void,
+                p as *const c_void,
+                n * 4,
+            );
+            assert_eq!(rc, 0, "capture {name}");
+        }
+        self.captures.borrow_mut().push((name.to_string(), v));
+    }
+
+    fn cap_i32(&self, name: &str, p: *mut c_void, n: usize) {
+        if !self.capture {
+            return;
+        }
+        self.stream.sync().expect("capture sync");
+        let mut v = vec![0i32; n];
+        unsafe {
+            let rc = tenyak_cuda::device_to_host(
+                v.as_mut_ptr() as *mut c_void,
+                p as *const c_void,
+                n * 4,
+            );
+            assert_eq!(rc, 0, "capture {name}");
+        }
+        self.captures_i
+            .borrow_mut()
+            .push((name.to_string(), v.into_iter().map(|x| x as i64).collect()));
+    }
+
+    fn mark(&self, what: &str, t0: &std::time::Instant) {
+        if self.trace {
+            let _ = self.stream.sync();
+            eprintln!(
+                "[trace] {:>9.2} ms  {}",
+                t0.elapsed().as_secs_f64() * 1e3,
+                what
+            );
+        }
+    }
+
+    pub fn eos(&self) -> u64 {
+        self.cfg.eos_token_id().unwrap_or(0)
+    }
+
+    /// Start a sequence in a free slot.
+    pub fn new_sequence(&mut self) -> Result<usize, String> {
+        let slot = self
+            .state
+            .alloc_slot(self.eos())
+            .ok_or("no free sequence slot")?;
+        self.state.reset_slot(slot)?;
+        Ok(slot)
+    }
+
+    /// Release a slot so another sequence can use it.  The caller must not use
+    /// `slot` again without calling `new_sequence`.
+    pub fn free_sequence(&mut self, slot: usize) {
+        self.state.free_slot(slot);
+    }
+
+    /// Run `tokens` for the sequence in `slot` and return the logits of the
+    /// last `logits_rows` positions (row-major, `[rows, vocab]`).
+    pub fn forward(&mut self, slot: usize, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let t = tokens.len();
+        if t == 0 {
+            return Err("empty token list".into());
+        }
+        let first = t.saturating_sub(self.ws.logits_rows);
+        let rows: Vec<usize> = (first..t).collect();
+        let slots = vec![slot; t];
+        self.forward_impl(tokens, &slots, &rows)
+    }
+
+    /// Run one batched step over several sequences at once.
+    ///
+    /// `tokens[i]` belongs to the sequence in slot `slots[i]`, and each slot's
+    /// tokens must be contiguous.  The usual shapes are
+    ///
+    /// * **decode**: one token per live slot — the whole batch is one call, so
+    ///   the MoE weights and every dense projection are read once for all
+    ///   streams instead of once per stream;
+    /// * **prefill**: several sequences of different lengths, or one sequence's
+    ///   chunk, in the same call.
+    ///
+    /// Returns one logits row per sequence: the last position of each group,
+    /// in group order (`[n_groups, vocab]`).
+    pub fn forward_batch(&mut self, tokens: &[u32], slots: &[usize]) -> Result<Vec<f32>, String> {
+        let groups = Self::groups(tokens.len(), slots)?;
+        let rows: Vec<usize> = groups.iter().map(|g| g.start + g.len - 1).collect();
+        self.forward_impl(tokens, slots, &rows)
+    }
+
+    /// Split `slots` into contiguous per-slot runs.  A slot may not appear twice:
+    /// its rows have to be adjacent for the stateful kernels (conv, DeltaNet,
+    /// indexer) to walk them in order.
+    fn groups(t: usize, slots: &[usize]) -> Result<Vec<Group>, String> {
+        if slots.len() != t {
+            return Err(format!("{} tokens but {} slot ids", t, slots.len()));
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        for (i, &s) in slots.iter().enumerate() {
+            match groups.last_mut() {
+                Some(g) if g.slot == s => g.len += 1,
+                _ => {
+                    if groups.iter().any(|g| g.slot == s) {
+                        return Err(format!(
+                            "slot {s} appears in more than one run; each sequence's tokens must be contiguous"
+                        ));
+                    }
+                    groups.push(Group { slot: s, start: i, len: 1 });
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    /// The batched forward pass.  `rows` selects which token positions get a
+    /// logits row, in the order returned.
+    fn forward_impl(
+        &mut self,
+        tokens: &[u32],
+        slots: &[usize],
+        rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let t = tokens.len();
+        if t == 0 {
+            return Err("empty token list".into());
+        }
+        if t > self.ws.max_tokens {
+            return Err(format!("{} tokens exceeds max_tokens {}", t, self.ws.max_tokens));
+        }
+        let groups = Self::groups(t, slots)?;
+        for g in &groups {
+            if g.slot >= self.state.slots {
+                return Err(format!("slot {} out of range {}", g.slot, self.state.slots));
+            }
+            let end = self.state.seq_len[g.slot] + g.len;
+            if end > self.state.max_len {
+                return Err(format!(
+                    "sequence length {} exceeds max_len {}",
+                    end, self.state.max_len
+                ));
+            }
+        }
+        if rows.is_empty() {
+            return Err("no logits rows requested".into());
+        }
+        if rows.len() > self.ws.logits_rows {
+            return Err(format!(
+                "{} logits rows requested, workspace holds {}",
+                rows.len(),
+                self.ws.logits_rows
+            ));
+        }
+        if let Some(bad) = rows.iter().find(|&&r| r >= t) {
+            return Err(format!("logits row {bad} out of range for {t} tokens"));
+        }
+        let nrows = rows.len();
+        let h = self.cfg.hidden_size;
+        let hc = self.cfg.hc_count;
+        let hdim = hc * h;
+        let low = self.cfg.hc_lowrank;
+        let eps = self.cfg.rms_norm_eps;
+        let vocab = self.cfg.vocab_size;
+
+        // ---- inputs ----------------------------------------------------
+        let ids: Vec<i32> = tokens.iter().map(|x| *x as i32).collect();
+        let mut positions: Vec<i32> = Vec::with_capacity(t);
+        for g in &groups {
+            let base = self.state.seq_len[g.slot];
+            positions.extend((base..base + g.len).map(|p| p as i32));
+        }
+        let slot_ids: Vec<i32> = slots.iter().map(|s| *s as i32).collect();
+        let gstart: Vec<i32> = groups.iter().map(|g| g.start as i32).collect();
+        let gslot: Vec<i32> = groups.iter().map(|g| g.slot as i32).collect();
+        self.ws.token_ids.copy_from_host(&ids).map_err(|e| format!("ids: {e}"))?;
+        self.ws.positions.copy_from_host(&positions).map_err(|e| format!("pos: {e}"))?;
+        self.ws.slots.copy_from_host(&slot_ids).map_err(|e| format!("slots: {e}"))?;
+        self.ws.group_start.copy_from_host(&gstart).map_err(|e| format!("group_start: {e}"))?;
+        self.ws.group_slot.copy_from_host(&gslot).map_err(|e| format!("group_slot: {e}"))?;
+
+        // ---- embedding: [T, h] -> [T, hc*h] -----------------------------
+        let emb = self.store.device_ptr(self.w.embed_tokens)?;
+        ops::gather_rows(
+            &self.stream,
+            emb as *const c_void,
+            self.ws.token_ids.as_ptr() as *const c_void,
+            self.ws.emb.as_ptr(),
+            t,
+            h,
+        )
+        .map_err(|e| format!("embed: {e}"))?;
+        ops::repeat_streams(&self.stream, self.ws.emb.as_ptr() as *const c_void, self.ws.hidden.as_ptr(), t, h, hc)
+            .map_err(|e| format!("repeat: {e}"))?;
+        self.cap("embed_tokens.out", self.ws.emb.as_ptr(), t * h);
+
+        let t0 = std::time::Instant::now();
+        self.mark("embed", &t0);
+        // ---- layers ----------------------------------------------------
+        let mut gi = 0usize; // DeltaNet layer index
+        let mut qi = 0usize; // QSA layer index
+        for l in 0..self.w.layers.len() {
+            let lw = self.w.layers[l];
+            self.cap(&format!("layer.{l}.hidden_in"), self.ws.hidden.as_ptr(), t * hdim);
+
+            if lw.ple.is_some() {
+                self.ple(&groups, tokens, l, t, hdim, h, hc)?;
+                self.mark(&format!("layer {l} ple"), &t0);
+                // upstream feeds the hyper-connection the *post-PLE* state, so
+                // this — not `hidden_in` — is its input
+                self.cap(&format!("layer.{l}.post_ple"), self.ws.hidden.as_ptr(), t * hdim);
+            }
+
+            hyper_connection(
+                &self.lt, &self.stream, &self.store, &lw.attn_hc,
+                self.ws.hidden.as_ptr() as *const c_void,
+                self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
+                self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
+                t, hdim, h, hc, low, eps,
+            )?;
+
+            self.mark(&format!("layer {l} attn hc"), &t0);
+            // The hyper-connection output is what the attention block (and the
+            // QSA indexer's projection) consumes.  Its stage buffers are still
+            // live here — the next hyper-connection call is the MLP one — so
+            // capture them to bisect a mismatch against upstream stage by stage.
+            self.cap(&format!("hc.{l}.attn_mixed"), self.ws.mixed.as_ptr(), t * h);
+            self.cap(&format!("hc.{l}.attn_normed"), self.ws.normed.as_ptr(), t * hdim);
+            self.cap(&format!("hc.{l}.attn_low"), self.ws.lowrank.as_ptr(), t * low);
+            self.cap(&format!("hc.{l}.attn_mixw"), self.ws.mix_w.as_ptr(), t * hdim);
+            if let Some(gdn) = &lw.gdn {
+                let params = self.gdn_params[l].as_ref().unwrap().as_ptr();
+                self.gdn_block(gdn, params, &groups, l, gi, t, h)?;
+                gi += 1;
+                self.mark(&format!("layer {l} gdn"), &t0);
+            } else {
+                self.qsa_block(lw.qsa.as_ref().unwrap(), &groups, l, qi, t, h)?;
+                qi += 1;
+                self.mark(&format!("layer {l} qsa"), &t0);
+            }
+            ops::hc_post(
+                &self.stream,
+                self.ws.hidden.as_ptr() as *const c_void,
+                self.ws.block_out.as_ptr() as *const c_void,
+                self.ws.inj.as_ptr() as *const c_void,
+                self.ws.hidden.as_ptr(),
+                t, h, hc,
+            )
+            .map_err(|e| format!("attn hc_post: {e}"))?;
+
+            hyper_connection(
+                &self.lt, &self.stream, &self.store, &lw.mlp_hc,
+                self.ws.hidden.as_ptr() as *const c_void,
+                self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
+                self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
+                t, hdim, h, hc, low, eps,
+            )?;
+
+            self.mark(&format!("layer {l} mlp hc"), &t0);
+            self.moe_block(&lw.moe, l, t, h)?;
+            self.cap(&format!("layer.{l}.mlp_out"), self.ws.block_out.as_ptr(), t * h);
+            self.mark(&format!("layer {l} moe"), &t0);
+            self.cap(&format!("router.{l}.logits"), self.ws.router_logits.as_ptr(), t * self.cfg.num_experts);
+            self.cap_i32(&format!("router.{l}.topk_indices"), self.ws.route_idx.as_ptr(), t * self.cfg.num_experts_per_tok);
+            self.cap(&format!("router.{l}.topk_weights"), self.ws.route_w_bf16.as_ptr(), t * self.cfg.num_experts_per_tok);
+            // Only meaningful on the sparse-attention layers: on the linear
+            // ones `idx_out` still holds the previous layer's selection, and
+            // capturing it would publish stale bytes under a real-looking name.
+            if self.cfg.is_full_attention(l) {
+                self.cap_i32(&format!("qsa.{l}.topk_indices"), self.ws.idx_out.as_ptr(), t * (self.cfg.indexer_budget + self.cfg.indexer_compress_ratio - 1));
+            }
+            ops::hc_post(
+                &self.stream,
+                self.ws.hidden.as_ptr() as *const c_void,
+                self.ws.block_out.as_ptr() as *const c_void,
+                self.ws.inj.as_ptr() as *const c_void,
+                self.ws.hidden.as_ptr(),
+                t, h, hc,
+            )
+            .map_err(|e| format!("mlp hc_post: {e}"))?;
+            self.cap(&format!("layer.{l}.hidden_out"), self.ws.hidden.as_ptr(), t * hdim);
+            if l + 1 >= self.max_layers {
+                self.mark("stopping early (TENYAK_MAX_LAYERS)", &t0);
+                return Ok(Vec::new());
+            }
+        }
+
+        // ---- final mixer + head ----------------------------------------
+        hyper_connection(
+            &self.lt, &self.stream, &self.store, &self.w.final_hc,
+            self.ws.hidden.as_ptr() as *const c_void,
+            self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
+            self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
+            t, hdim, h, hc, low, eps,
+        )?;
+
+        self.cap("final_hidden_state", self.ws.mixed.as_ptr(), t * h);
+        // Gather the requested rows into a contiguous `[nrows, h]` block so the
+        // head is one GEMM no matter which positions the caller wants.
+        let ridx: Vec<i32> = rows.iter().map(|r| *r as i32).collect();
+        self.ws.row_idx.copy_from_host(&ridx).map_err(|e| format!("row_idx: {e}"))?;
+        ops::gather_rows(
+            &self.stream,
+            self.ws.mixed.as_ptr() as *const c_void,
+            self.ws.row_idx.as_ptr() as *const c_void,
+            self.ws.logits_in.as_ptr(),
+            nrows,
+            h,
+        )
+        .map_err(|e| format!("logits gather: {e}"))?;
+        let head = self.store.device_ptr(self.w.lm_head)?;
+        self.lt
+            .gemm_bf16_raw(
+                &self.stream,
+                self.ws.logits_in.as_ptr() as *const c_void,
+                head as *const c_void,
+                self.ws.logits.as_ptr(),
+                nrows,
+                vocab,
+                h,
+            )
+            .map_err(|e| format!("lm_head: {e}"))?;
+        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+
+        // ---- host-side bookkeeping -------------------------------------
+        // (the n-gram context was advanced in `ple`)
+        for g in &groups {
+            self.state.seq_len[g.slot] += g.len;
+        }
+
+        let mut bits = vec![0u16; nrows * vocab];
+        self.ws
+            .logits
+            .copy_to_host(&mut bits)
+            .map_err(|e| format!("logits d2h: {e}"))?;
+        Ok(bits.into_iter().map(bf16_to_f32).collect())
+    }
+
+    /// Greedy next token.
+    pub fn greedy(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, String> {
+        let logits = self.forward(slot, tokens)?;
+        let v = self.cfg.vocab_size;
+        let row = &logits[logits.len() - v..];
+        let mut best = (0usize, f32::NEG_INFINITY);
+        for (i, x) in row.iter().enumerate() {
+            if *x > best.1 {
+                best = (i, *x);
+            }
+        }
+        Ok(best.0 as u32)
+    }
+
+    // ------------------------------------------------------------ blocks
+
+    fn ple(&mut self, groups: &[Group], tokens: &[u32], layer: usize, t: usize, hdim: usize, h: usize, hc: usize) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let pe = cfg.ple_embed_dim();
+        let hasher = self.hashers[layer].as_ref().ok_or("no hasher")?;
+        let table = self.store.ngram.as_ref().ok_or("no n-gram table")?;
+        let heads = hasher.ngram_heads;
+        let row_bytes = table.row_bytes;
+
+        // Row ids on the host, then gather the rows out of the page cache.
+        // Each group hashes against its own slot's n-gram context, so the ids
+        // come out in row order across the whole batch.
+        let mut rows = Vec::with_capacity(t * heads);
+        for g in groups {
+            let ctx = self.state.ngram_ctx[g.slot].clone();
+            let ids: Vec<u64> = tokens[g.start..g.start + g.len]
+                .iter()
+                .map(|x| *x as u64)
+                .collect();
+            hasher.rows(&ctx, &ids, &mut rows);
+            self.state.ngram_ctx[g.slot] = hasher.next_context(&ctx, &ids);
+        }
+        let nbytes = t * heads * row_bytes;
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.pinned.host_ptr() as *mut u8, nbytes) };
+        for (i, r) in rows.iter().enumerate() {
+            self.store
+                .gather_ngram_row(*r as usize, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;
+        }
+
+        tenyak_cuda::memcpy_async(
+            self.ws.ple_emb.as_ptr(),
+            self.pinned.host_ptr(),
+            nbytes,
+            MEMCPY_HOST_TO_DEVICE,
+            &self.stream,
+        )
+        .map_err(|e| format!("ple emb: {e}"))?;
+
+        let ple = self.w.layers[layer].ple.unwrap();
+        let w_key = self.store.device_ptr(ple.key_proj)?;
+        let w_val = self.store.device_ptr(ple.value_proj)?;
+        let w_nk = self.store.device_ptr(ple.norm_key)?;
+        let w_nq = self.store.device_ptr(ple.norm_query)?;
+        let w_nc = self.store.device_ptr(ple.norm_conv)?;
+        let w_conv = self.store.device_ptr(ple.conv)?;
+        let s = &self.stream;
+
+        self.lt
+            .gemm_bf16_raw(s, self.ws.ple_emb.as_ptr() as *const c_void, w_key as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, pe)
+            .map_err(|e| format!("ple key: {e}"))?;
+        self.lt
+            .gemm_bf16_raw(s, self.ws.ple_emb.as_ptr() as *const c_void, w_val as *const c_void, self.ws.ple_val.as_ptr(), t, h, pe)
+            .map_err(|e| format!("ple value: {e}"))?;
+        ops::rmsnorm_grouped(s, self.ws.ple_key.as_ptr() as *const c_void, w_nk as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, h, cfg.rms_norm_eps)
+            .map_err(|e| format!("ple norm_key: {e}"))?;
+        ops::rmsnorm_grouped(s, self.ws.hidden.as_ptr() as *const c_void, w_nq as *const c_void, self.ws.normed.as_ptr(), t, hdim, h, cfg.rms_norm_eps)
+            .map_err(|e| format!("ple norm_query: {e}"))?;
+        ops::ple_gate(
+            s,
+            self.ws.ple_key.as_ptr() as *const c_void,
+            self.ws.normed.as_ptr() as *const c_void,
+            self.ws.ple_val.as_ptr() as *const c_void,
+            self.ws.ple_gated.as_ptr(),
+            t, hc, h,
+        )
+        .map_err(|e| format!("ple gate: {e}"))?;
+        ops::rmsnorm_grouped(s, self.ws.ple_gated.as_ptr() as *const c_void, w_nc as *const c_void, self.ws.ple_gated_n.as_ptr(), t, hdim, h, cfg.rms_norm_eps)
+            .map_err(|e| format!("ple norm_conv: {e}"))?;
+
+        // the dilated conv state is [n_ple, slots, hdim, (k-1)*dilation]
+        let ple_idx = cfg.ple_index_for_layer(layer).unwrap();
+        ops::causal_conv1d_dilated_slots(
+            s,
+            self.ws.ple_gated_n.as_ptr() as *const c_void,
+            w_conv as *const c_void,
+            self.state.ple_conv_layer(ple_idx),
+            self.ws.group_start.as_ptr() as *const i32,
+            self.ws.group_slot.as_ptr() as *const i32,
+            self.ws.ple_conv_out.as_ptr(),
+            t, hdim, cfg.ple_conv_kernel_size, cfg.ngram_size, true,
+            groups.len(),
+        )
+        .map_err(|e| format!("ple conv: {e}"))?;
+        ops::add(s, self.ws.ple_gated.as_ptr() as *const c_void, self.ws.ple_conv_out.as_ptr() as *const c_void, self.ws.ple_gated.as_ptr(), t * hdim)
+            .map_err(|e| format!("ple add: {e}"))?;
+        ops::add(s, self.ws.hidden.as_ptr() as *const c_void, self.ws.ple_gated.as_ptr() as *const c_void, self.ws.hidden.as_ptr(), t * hdim)
+            .map_err(|e| format!("ple residual: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_block(&self, gdn: &GdnWeights, params: *mut c_void, groups: &[Group], l: usize, gi: usize, t: usize, h: usize) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let s = &self.stream;
+        let hv = cfg.linear_num_value_heads;
+        let hk = cfg.linear_num_key_heads;
+        let dk = cfg.linear_key_head_dim;
+        let dv = cfg.linear_value_head_dim;
+        let key_dim = dk * hk;
+        let val_dim = dv * hv;
+        let conv_dim = key_dim * 2 + val_dim;
+
+        let wqkv = self.store.device_ptr(gdn.in_proj_qkv)?;
+        let wz = self.store.device_ptr(gdn.in_proj_z)?;
+        let wb = self.store.device_ptr(gdn.in_proj_b)?;
+        let wa = self.store.device_ptr(gdn.in_proj_a)?;
+        let wconv = self.store.device_ptr(gdn.conv)?;
+        let wnorm = self.store.device_ptr(gdn.norm)?;
+        let wout = self.store.device_ptr(gdn.out_proj)?;
+
+        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wqkv as *const c_void, self.ws.qkv.as_ptr(), t, conv_dim, h)
+            .map_err(|e| format!("qkv: {e}"))?;
+        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wz as *const c_void, self.ws.z.as_ptr(), t, val_dim, h)
+            .map_err(|e| format!("z: {e}"))?;
+        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wb as *const c_void, self.ws.b.as_ptr(), t, hv, h)
+            .map_err(|e| format!("b: {e}"))?;
+        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wa as *const c_void, self.ws.a.as_ptr(), t, hv, h)
+            .map_err(|e| format!("a: {e}"))?;
+
+        self.cap(&format!("deltanet.{l}.qkv"), self.ws.qkv.as_ptr(), t * conv_dim);
+        self.cap(&format!("deltanet.{l}.z"), self.ws.z.as_ptr(), t * val_dim);
+        self.cap(&format!("deltanet.{l}.b"), self.ws.b.as_ptr(), t * hv);
+        self.cap(&format!("deltanet.{l}.a"), self.ws.a.as_ptr(), t * hv);
+
+        // depthwise causal conv over the concatenated channels, in place; one
+        // launch for every stream in the batch, each with its own history
+        let conv_state = self.state.gdn_conv_layer(gi);
+        ops::causal_conv1d_slots(
+            s,
+            self.ws.qkv.as_ptr() as *const c_void,
+            wconv as *const c_void,
+            conv_state,
+            self.ws.group_start.as_ptr() as *const i32,
+            self.ws.group_slot.as_ptr() as *const i32,
+            self.ws.qkv.as_ptr(),
+            t, conv_dim, cfg.linear_conv_kernel_dim, true,
+            groups.len(),
+        )
+        .map_err(|e| format!("gdn conv: {e}"))?;
+        // `deltanet.{l}.conv` in the goldens is the conv output *before* SiLU,
+        // stored channel-major; forwardcheck applies SiLU and transposes.
+        self.cap(&format!("deltanet.{l}.conv"), self.ws.qkv.as_ptr(), t * conv_dim);
+
+        ops::split_cols3(
+            s,
+            self.ws.qkv.as_ptr() as *const c_void,
+            self.ws.gdn_q.as_ptr(),
+            self.ws.gdn_k.as_ptr(),
+            self.ws.gdn_v.as_ptr(),
+            t, key_dim, key_dim, val_dim,
+        )
+        .map_err(|e| format!("gdn split: {e}"))?;
+        self.cap(&format!("deltanet.{l}.q"), self.ws.gdn_q.as_ptr(), t * key_dim);
+        self.cap(&format!("deltanet.{l}.k"), self.ws.gdn_k.as_ptr(), t * key_dim);
+        self.cap(&format!("deltanet.{l}.v"), self.ws.gdn_v.as_ptr(), t * val_dim);
+
+        let state_ptr = self.state.gdn_state_layer(gi);
+        let a_log = params as *const f32;
+        let dt_bias = unsafe { (params as *const f32).add(hv) };
+        let slot_ptr = self.ws.slots.as_ptr() as *const i32;
+
+        // One launch for the whole batch: both kernels build their segments from
+        // the per-token slot ids and walk each segment in order.  A batch made
+        // only of single-token steps (decode) takes the recurrent path; anything
+        // with a longer run takes the chunked one.
+        if groups.len() == t {
+            kernels::gdn_recurrent(
+                s,
+                self.ws.gdn_q.as_ptr() as *const c_void,
+                self.ws.gdn_k.as_ptr() as *const c_void,
+                self.ws.gdn_v.as_ptr() as *const c_void,
+                self.ws.a.as_ptr() as *const c_void,
+                self.ws.b.as_ptr() as *const c_void,
+                a_log, dt_bias, slot_ptr, state_ptr,
+                self.ws.core.as_ptr(),
+                self.gdn_ws.as_ptr(), self.gdn_ws.bytes(),
+                t, hk, hv, dk, dv,
+            )
+            .map_err(|e| format!("gdn recurrent: {e}"))?;
+        } else {
+            kernels::gdn_chunk(
+                s,
+                self.ws.gdn_q.as_ptr() as *const c_void,
+                self.ws.gdn_k.as_ptr() as *const c_void,
+                self.ws.gdn_v.as_ptr() as *const c_void,
+                self.ws.a.as_ptr() as *const c_void,
+                self.ws.b.as_ptr() as *const c_void,
+                a_log, dt_bias, slot_ptr, state_ptr,
+                self.ws.core.as_ptr(),
+                self.gdn_ws.as_ptr(), self.gdn_ws.bytes(),
+                t, hk, hv, dk, dv, 64,
+            )
+            .map_err(|e| format!("gdn chunk: {e}"))?;
+        }
+
+        // Captures report the first group's state (verification runs one slot).
+        let cap_slot = groups[0].slot;
+        self.cap(
+            &format!("deltanet.{l}.conv_state"),
+            self.state.gdn_conv(gi, cap_slot),
+            conv_dim * (cfg.linear_conv_kernel_dim - 1),
+        );
+        self.cap_f32(
+            &format!("deltanet.{l}.recurrent_state"),
+            self.state.gdn_state(gi, cap_slot) as *mut c_void,
+            hv * dk * dv,
+        );
+        self.cap(&format!("deltanet.{l}.core"), self.ws.core.as_ptr(), t * val_dim);
+        self.cap(&format!("deltanet.{l}.gate"), self.ws.z.as_ptr(), t * val_dim);
+
+        ops::norm_gated(
+            s,
+            self.ws.core.as_ptr() as *const c_void,
+            wnorm as *const c_void,
+            self.ws.z.as_ptr() as *const c_void,
+            self.ws.core.as_ptr(),
+            t * hv, dv, cfg.rms_norm_eps, self.gate_act,
+        )
+        .map_err(|e| format!("gdn norm: {e}"))?;
+        self.cap(&format!("deltanet.{l}.norm_out"), self.ws.core.as_ptr(), t * val_dim);
+
+        self.lt
+            .gemm_bf16_raw(s, self.ws.core.as_ptr() as *const c_void, wout as *const c_void, self.ws.block_out.as_ptr(), t, h, val_dim)
+            .map_err(|e| format!("gdn out: {e}"))?;
+        self.cap(&format!("deltanet.{l}.out"), self.ws.block_out.as_ptr(), t * h);
+        Ok(())
+    }
+
+    fn qsa_block(&self, qsa: &QsaWeights, groups: &[Group], l: usize, qi: usize, t: usize, h: usize) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let s = &self.stream;
+        let nh = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim();
+        let rd = cfg.rotary_dim();
+        let idx_h = cfg.indexer_n_heads.ok_or("indexer_n_heads missing")?;
+        let idx_kv = cfg.indexer_kv_heads;
+        let idx_d = cfg.indexer_head_dim;
+        let budget = cfg.indexer_budget;
+        let ratio = cfg.indexer_compress_ratio;
+        let width = budget + ratio - 1;
+
+        let wq = self.store.device_ptr(qsa.q_proj)?;
+        let wk = self.store.device_ptr(qsa.k_proj)?;
+        let wv = self.store.device_ptr(qsa.v_proj)?;
+        let wo = self.store.device_ptr(qsa.o_proj)?;
+        let wqn = self.store.device_ptr(qsa.q_norm)?;
+        let wkn = self.store.device_ptr(qsa.k_norm)?;
+        let widx = self.store.device_ptr(qsa.index_qk_proj)?;
+        let wiq = self.store.device_ptr(qsa.index_q_norm)?;
+        let wik = self.store.device_ptr(qsa.index_k_norm)?;
+
+        // q_proj emits [T, nh, 2*hd]: query first, gate second
+        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wq as *const c_void, self.ws.q.as_ptr(), t, nh * hd * 2, h)
+            .map_err(|e| format!("q_proj: {e}"))?;
+        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wk as *const c_void, self.ws.k.as_ptr(), t, nkv * hd, h)
+            .map_err(|e| format!("k_proj: {e}"))?;
+        self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wv as *const c_void, self.ws.v.as_ptr(), t, nkv * hd, h)
+            .map_err(|e| format!("v_proj: {e}"))?;
+        ops::split_halves(s, self.ws.q.as_ptr() as *const c_void, self.ws.attn.as_ptr(), self.ws.qsa_gate.as_ptr(), t, nh, hd)
+            .map_err(|e| format!("q split: {e}"))?;
+
+        kernels::qsa_norm_heads(s, self.ws.attn.as_ptr() as *const c_void, wqn as *const c_void, self.ws.attn.as_ptr(), t, nh, hd, cfg.rms_norm_eps)
+            .map_err(|e| format!("q_norm: {e}"))?;
+        kernels::qsa_norm_heads(s, self.ws.k.as_ptr() as *const c_void, wkn as *const c_void, self.ws.k.as_ptr(), t, nkv, hd, cfg.rms_norm_eps)
+            .map_err(|e| format!("k_norm: {e}"))?;
+        kernels::qsa_rope_qk(
+            s, self.ws.attn.as_ptr(), self.ws.k.as_ptr(),
+            self.rope.cos.as_ptr() as *const f32, self.rope.sin.as_ptr() as *const f32,
+            self.ws.positions.as_ptr() as *const i32, t, nh, nkv, hd, rd,
+        )
+        .map_err(|e| format!("rope: {e}"))?;
+
+        let tq = std::time::Instant::now();
+        self.mark("qsa qkv+norm+rope", &tq);
+        // indexer: which KV positions may be attended
+        self.lt
+            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, widx as *const c_void, self.ws.idx_qk.as_ptr(), t, (idx_h + idx_kv) * idx_d, h)
+            .map_err(|e| format!("index_qk: {e}"))?;
+        self.mark("qsa index_qk", &tq);
+        self.cap(
+            &format!("qsa.{l}.idx_qk"),
+            self.ws.idx_qk.as_ptr(),
+            t * (idx_h + idx_kv) * idx_d,
+        );
+
+        let slots = self.state.slots;
+        let max_groups = self.state.max_groups;
+        // Verification aid: replace the indexer's output with a recorded
+        // selection (int32 [T][width], row-major).  This lets the sparse-attention
+        // kernel, the final mixer and the LM head be checked against the goldens
+        // while the indexer itself is being fixed.  The indexer is then skipped
+        // entirely, so the recording must match this call's T.
+        //
+        //   TENYAK_QSA_IDX=<file>       one file, for a model with one QSA layer
+        //   TENYAK_QSA_IDX_DIR=<dir>    `<dir>/qsa.<layer>.i32` per QSA layer,
+        //                               which is what a 40-layer dump needs
+        let inject_path: Option<String> = match (&self.inject_qsa_dir, &self.inject_qsa_file) {
+            (Some(dir), _) => Some(format!("{dir}/qsa.{l}.i32")),
+            (None, Some(p)) => Some(p.clone()),
+            (None, None) => None,
+        };
+        if let Some(path) = &inject_path {
+            let bytes = std::fs::read(path).map_err(|e| format!("indexer injection {path}: {e}"))?;
+            let want = t * width * 4;
+            if bytes.len() != want {
+                return Err(format!(
+                    "indexer injection {path}: {} bytes, expected {want} (T={t}, width={width})",
+                    bytes.len()
+                ));
+            }
+            self.ws.idx_out.copy_from_host(&bytes).map_err(|e| format!("idx inject: {e}"))?;
+        } else {
+        kernels::qsa_indexer(
+            s,
+            self.ws.idx_qk.as_ptr() as *const c_void,
+            wiq as *const c_void,
+            wik as *const c_void,
+            self.rope.cos.as_ptr() as *const f32,
+            self.rope.sin.as_ptr() as *const f32,
+            self.ws.slots.as_ptr() as *const i32,
+            self.ws.positions.as_ptr() as *const i32,
+            self.state.idx_k_layer(qi),
+            self.state.idx_tail_layer(qi),
+            self.state.idx_tail_pos_layer(qi),
+            self.state.idx_tail_len_layer(qi),
+            self.state.idx_ngroups_layer(qi),
+            self.ws.idx_out.as_ptr() as *mut i32,
+            self.qsa_ws.as_ptr(), self.qsa_ws.bytes(),
+            t, slots, max_groups, idx_h, idx_kv, idx_d, rd, budget, ratio, cfg.rms_norm_eps,
+        )
+        .map_err(|e| format!("indexer: {e}"))?;
+        }
+        self.mark(
+            if inject_path.is_some() { "qsa indexer (injected)" } else { "qsa indexer" },
+            &tq,
+        );
+
+        // sparse attention over the selected positions
+        kernels::qsa_attention(
+            s,
+            self.ws.attn.as_ptr() as *const c_void,
+            self.ws.k.as_ptr() as *const c_void,
+            self.ws.v.as_ptr() as *const c_void,
+            self.ws.idx_out.as_ptr() as *const i32,
+            self.state.kv_k_layer(qi),
+            self.state.kv_v_layer(qi),
+            self.ws.slots.as_ptr() as *const i32,
+            self.ws.positions.as_ptr() as *const i32,
+            self.state.kv_len_layer(qi),
+            self.ws.attn.as_ptr(),
+            t, slots, self.state.max_len, nh, nkv, hd, width,
+        )
+        .map_err(|e| format!("attention: {e}"))?;
+        self.mark("qsa attention", &tq);
+
+        // Captures report the first group's cache (verification runs one slot).
+        let cap_slot = groups[0].slot;
+        self.cap(
+            &format!("qsa.{l}.keys"),
+            self.state.kv_k(qi, cap_slot),
+            self.state.max_len * nkv * hd,
+        );
+        self.cap(
+            &format!("qsa.{l}.values"),
+            self.state.kv_v(qi, cap_slot),
+            self.state.max_len * nkv * hd,
+        );
+
+        // attn * sigmoid(gate)
+        ops::sigmoid(s, self.ws.qsa_gate.as_ptr(), t * nh * hd).map_err(|e| format!("gate: {e}"))?;
+        ops::mul(
+            s,
+            self.ws.attn.as_ptr() as *const c_void,
+            self.ws.qsa_gate.as_ptr() as *const c_void,
+            self.ws.attn.as_ptr(),
+            t * nh * hd,
+        )
+        .map_err(|e| format!("gate mul: {e}"))?;
+        self.mark("qsa gate", &tq);
+
+        self.lt
+            .gemm_bf16_raw(s, self.ws.attn.as_ptr() as *const c_void, wo as *const c_void, self.ws.block_out.as_ptr(), t, h, nh * hd)
+            .map_err(|e| format!("o_proj: {e}"))?;
+        Ok(())
+    }
+
+    fn moe_block(&self, moe: &MoeWeights, l: usize, t: usize, h: usize) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let s = &self.stream;
+        let e = cfg.num_experts;
+        let k = cfg.num_experts_per_tok;
+        let i = cfg.moe_intermediate_size;
+        let si = cfg.shared_expert_intermediate_size;
+
+        let wr = self.store.device_ptr(moe.router)?;
+        let wgu = self.store.device_ptr(moe.gate_up_proj)?;
+        let wd = self.store.device_ptr(moe.down_proj)?;
+        let wsg = self.store.device_ptr(moe.shared_gate_proj)?;
+        let wsu = self.store.device_ptr(moe.shared_up_proj)?;
+        let wsd = self.store.device_ptr(moe.shared_down_proj)?;
+        let wgate = self.store.device_ptr(moe.shared_gate)?;
+
+        self.lt
+            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wr as *const c_void, self.ws.router_logits.as_ptr(), t, e, h)
+            .map_err(|e| format!("router: {e}"))?;
+
+        // Verification aid, the router analogue of TENYAK_QSA_IDX_DIR:
+        // `TENYAK_ROUTER_DIR=<dir>` replaces the routing decision with a
+        // recorded one — `router.<l>.idx.i32` (int32 [T][K]) and
+        // `router.<l>.w.bf16` (bf16 [T][K]).
+        //
+        // This is needed because the router's top-k over 256 experts has many
+        // *exact* bf16 ties, and upstream's `torch.topk` breaks them in an
+        // unspecified order.  A tie-flip changes one token's expert sum by that
+        // expert's whole contribution, so comparing a routed sum against the
+        // goldens cannot distinguish "wrong kernel" from "different but equally
+        // valid tie-break".  Injecting the recorded decision verifies the expert
+        // path exactly, and the router itself is checked separately against its
+        // own logits.
+        let router_dir = self.inject_router_dir.clone();
+        if let Some(dir) = &router_dir {
+            let ipath = format!("{dir}/router.{l}.idx.i32");
+            let wpath = format!("{dir}/router.{l}.w.bf16");
+            let idx = std::fs::read(&ipath).map_err(|er| format!("{ipath}: {er}"))?;
+            let wts = std::fs::read(&wpath).map_err(|er| format!("{wpath}: {er}"))?;
+            if idx.len() != t * k * 4 || wts.len() != t * k * 2 {
+                return Err(format!(
+                    "router injection layer {l}: idx {} bytes (want {}), w {} bytes (want {})",
+                    idx.len(),
+                    t * k * 4,
+                    wts.len(),
+                    t * k * 2
+                ));
+            }
+            self.ws.route_idx.copy_from_host(&idx).map_err(|er| format!("route_idx inject: {er}"))?;
+            self.ws.route_w_bf16.copy_from_host(&wts).map_err(|er| format!("route_w inject: {er}"))?;
+        } else {
+            kernels::moe_route(
+                s,
+                self.ws.router_logits.as_ptr() as *const c_void,
+                self.ws.route_w.as_ptr() as *mut f32,
+                self.ws.route_w_bf16.as_ptr(),
+                self.ws.route_idx.as_ptr() as *mut i32,
+                t, e, k, cfg.norm_topk_prob,
+            )
+            .map_err(|e| format!("route: {e}"))?;
+        }
+        // `ty_moe_experts` used to read workspace state that had to be zero on
+        // entry: with a workspace left over from a previous call, a T=1 decode
+        // step after a T=48 prefill produced a routed-expert sum wrong by ~20x
+        // the reference magnitude.  The kernel no longer depends on it, so the
+        // memset is off; `TENYAK_MOE_ZERO=force` reinstates it to reproduce the
+        // old behaviour.
+        if std::env::var("TENYAK_MOE_ZERO").as_deref() == Ok("force") {
+            tenyak_cuda::memset(self.moe_ws.as_ptr(), 0, self.moe_ws.bytes())
+                .map_err(|e| format!("zero moe_ws: {e}"))?;
+        }
+        kernels::moe_experts(
+            s,
+            self.ws.mixed.as_ptr() as *const c_void,
+            self.ws.route_w_bf16.as_ptr() as *const c_void,
+            self.ws.route_idx.as_ptr() as *const i32,
+            wgu as *const c_void,
+            wd as *const c_void,
+            self.ws.expert_out.as_ptr(),
+            self.moe_ws.as_ptr(), self.moe_ws.bytes(),
+            t, e, k, h, i,
+        )
+        .map_err(|e| format!("experts: {e}"))?;
+
+        self.cap(&format!("moe.{l}.experts"), self.ws.expert_out.as_ptr(), t * h);
+        // shared expert: down(silu(gate) * up) * sigmoid(shared_expert_gate)
+        self.lt
+            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wsg as *const c_void, self.ws.sh_gate.as_ptr(), t, si, h)
+            .map_err(|e| format!("shared gate: {e}"))?;
+        self.lt
+            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wsu as *const c_void, self.ws.sh_up.as_ptr(), t, si, h)
+            .map_err(|e| format!("shared up: {e}"))?;
+        ops::silu_mul(
+            s,
+            self.ws.sh_gate.as_ptr() as *const c_void,
+            self.ws.sh_up.as_ptr() as *const c_void,
+            self.ws.sh_gate.as_ptr(),
+            t * si,
+        )
+        .map_err(|e| format!("shared silu: {e}"))?;
+        self.lt
+            .gemm_bf16_raw(s, self.ws.sh_gate.as_ptr() as *const c_void, wsd as *const c_void, self.ws.sh_out.as_ptr(), t, h, si)
+            .map_err(|e| format!("shared down: {e}"))?;
+        self.lt
+            .gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wgate as *const c_void, self.ws.sh_gate_sig.as_ptr(), t, 1, h)
+            .map_err(|e| format!("shared expert gate: {e}"))?;
+        self.cap(&format!("moe.{l}.shared_expert"), self.ws.sh_out.as_ptr(), t * h);
+        ops::sigmoid(s, self.ws.sh_gate_sig.as_ptr(), t).map_err(|e| format!("shared sigmoid: {e}"))?;
+        ops::mul_row_scalar(
+            s,
+            self.ws.sh_out.as_ptr() as *const c_void,
+            self.ws.sh_gate_sig.as_ptr() as *const c_void,
+            self.ws.sh_out.as_ptr(),
+            t, h,
+        )
+        .map_err(|e| format!("shared gate mul: {e}"))?;
+
+        ops::add(
+            s,
+            self.ws.expert_out.as_ptr() as *const c_void,
+            self.ws.sh_out.as_ptr() as *const c_void,
+            self.ws.block_out.as_ptr(),
+            t * h,
+        )
+        .map_err(|e| format!("moe add: {e}"))?;
+        Ok(())
+    }
+}

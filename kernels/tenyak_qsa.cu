@@ -1,0 +1,906 @@
+// tenyak QSA (Qwen Sparse Attention) kernels.
+//
+// Implements the Qwen4-MoE "QSA" path of `Qwen/Qwen4-35B-A3B`:
+//   * the *indexer*  (Qwen4MoeTextQSAIndexer): mean-pools raw indexer keys
+//     into compression groups of `compress_ratio` tokens, scores every group
+//     with a relu-MQA head, and selects the top `budget / compress_ratio`
+//     complete groups plus the (incomplete) tail group.
+//   * the *attention* (Qwen4MoeTextAttention): sparse GQA attention over
+//     exactly the positions that the indexer selected.
+//
+// Reference: tmp/modeling_qwen4_moe.py (transformers Qwen4-MoE).
+//
+// ---------------------------------------------------------------------------
+// Conventions (identical to kernels/tenyak_ops.cu)
+// ---------------------------------------------------------------------------
+//   * activations / weights are `__nv_bfloat16` (bf16), row-major, contiguous.
+//   * every kernel computes in fp32 (fp64 for the RMSNorm reductions) and
+//     rounds exactly once, on store, with `__float2bfloat16`.
+//   * there is no batch dimension.  Rows are tokens (T).  Multiple sequences
+//     are packed: the caller passes `slot[T]` (sequence id) and `pos[T]`
+//     (0-based position of the row inside its own sequence).
+//   * `extern "C" int ty_qsa_xxx(..., void* stream)` returns 0 on success or a
+//     non-zero `cudaError_t`.  Launches are asynchronous; no synchronisation.
+//
+// ---------------------------------------------------------------------------
+// Cache layouts (the Rust host must match these exactly)
+// ---------------------------------------------------------------------------
+//   compressed indexer keys, one row per compression group
+//       bf16  idx_k_cache  [S][max_groups][D_idx]
+//              group g holds the mean-pooled, k_layernorm'ed and RoPE'd key of
+//              the tokens with rank [g*compress_ratio, (g+1)*compress_ratio).
+//              A group whose tokens are not all present yet ("incomplete") is
+//              stored as well and overwritten when it completes; it is never
+//              selected for scoring.
+//
+//   the "tail": the raw (un-normalised, un-RoPE'd) indexer keys of the tokens
+//   that do not yet fill a complete group
+//       bf16  idx_tail_k   [S][compress_ratio][D_idx]
+//       int32 idx_tail_pos [S][compress_ratio]     position of each tail token
+//       int32 idx_tail_len [S]                      number of valid tail tokens
+//       int32 idx_ngroups  [S]                      number of completed groups
+//
+//   main attention KV cache (shared with the other layers' kernels)
+//       bf16  k_cache [S][max_len][Hkv][D]
+//       bf16  v_cache [S][max_len][Hkv][D]
+//       int32 kv_len  [S]                           == pos+1 of the last token
+//
+// ---------------------------------------------------------------------------
+// Workspace
+// ---------------------------------------------------------------------------
+//   `ty_qsa_indexer` needs T*max_groups fp32 (the per-row group scores) plus
+//   3*S int32 (row_begin / row_len / first position per slot).  Call
+//   `ty_qsa_indexer_workspace()` for the exact byte count.  No other entry
+//   point needs a workspace.
+//
+// ---------------------------------------------------------------------------
+// Assumptions
+// ---------------------------------------------------------------------------
+//   * `pos[t]` is the 0-based position of row t *inside its own sequence* and
+//     the rows of one sequence are contiguous in t and ordered by position.
+//     The indexer's "rank" (the index of a token inside the sequence) is then
+//     identical to `pos`.
+//   * `compress_ratio` is even and `rotary_dim` is even.
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cmath>
+#include <cstdint>
+#include <climits>
+#include <cstdio>
+
+#define TY_CHECK(expr)                                                       \
+    do {                                                                     \
+        cudaError_t _e = (expr);                                             \
+        if (_e != cudaSuccess) {                                             \
+            fprintf(stderr, "[tenyak] CUDA error %s at %s:%d: %s\n",         \
+                    #expr, __FILE__, __LINE__, cudaGetErrorString(_e));      \
+            return (int)_e;                                                  \
+        }                                                                    \
+    } while (0)
+
+typedef __nv_bfloat16 bf16;
+
+__device__ __forceinline__ float to_f(bf16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ bf16 to_b(float v) { return __float2bfloat16(v); }
+
+// Explicit round-to-nearest fp64 ops: they keep the kernel bit-identical to
+// the host reference, whose compiler cannot contract `a*b + c` into an FMA.
+__device__ __forceinline__ double ty_dmul(double a, double b) { return __dmul_rn(a, b); }
+__device__ __forceinline__ double ty_dadd(double a, double b) { return __dadd_rn(a, b); }
+
+// explicit round-to-nearest helpers: they keep the RoPE bit-identical to the
+// host reference (whose compiler does not contract mul+add into an FMA).
+__device__ __forceinline__ float rmul(float a, float b) { return __fmul_rn(a, b); }
+__device__ __forceinline__ float radd(float a, float b) { return __fadd_rn(a, b); }
+__device__ __forceinline__ float rsub(float a, float b) { return __fsub_rn(a, b); }
+__device__ __forceinline__ float ty_rsqrt(float x) { return __fdiv_rn(1.0f, __fsqrt_rn(x)); }
+
+// monotonic uint32 key of a non-negative float (sign bit cleared)
+__device__ __forceinline__ unsigned fkey(float f) {
+    return __float_as_uint(f) & 0x7fffffffu;
+}
+
+// smallest power of two >= n.  Saturates instead of overflowing: `p <<= 1`
+// would be undefined for n > 2^30.
+static inline int npow2(int n) {
+    if (n <= 1) return 1;
+    unsigned p = 1u;
+    while (p < (unsigned)n && p < (1u << 30)) p <<= 1;
+    return (int)p;
+}
+
+// ===========================================================================
+// 1. RMSNorm over head_dim, with (1 + w)
+// ===========================================================================
+//
+//   out[t,h,:] = bf16( x[t,h,:] * rsqrt(mean(x^2)+eps) * (1 + w) )
+//
+// The sum of squares is accumulated in fp64 so that the result does not depend
+// on the reduction order (the squares of bf16 values are exact in fp32 and
+// their sum is exact in fp64 for any realistic dynamic range).
+
+__global__ void k_qsa_norm_heads(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
+                                 bf16 *__restrict__ out, int rows, int D, float eps) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= rows) return;
+
+    const bf16 *xr = x + (size_t)row * D;
+    bf16 *orow = out + (size_t)row * D;
+
+    double acc = 0.0;
+    for (int i = lane; i < D; i += 32) {
+        const double v = (double)to_f(xr[i]);
+        acc = ty_dadd(acc, ty_dmul(v, v));
+    }
+    for (int off = 16; off > 0; off >>= 1) acc = ty_dadd(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+
+    const float inv = (float)(1.0 / sqrt(acc / (double)D + (double)eps));
+    for (int i = lane; i < D; i += 32) {
+        const float v = to_f(xr[i]) * inv;
+        const float wv = to_f(w[i]);
+        orow[i] = to_b(v * (1.0f + wv));
+    }
+}
+
+extern "C" int ty_qsa_norm_heads(const void *x, const void *w, void *out, int T, int H,
+                                 int D, float eps, void *stream) {
+    const int rows = T * H;
+    if (rows <= 0) return 0;
+    const int threads = 256;
+    const int wpb = threads / 32;
+    k_qsa_norm_heads<<<(rows + wpb - 1) / wpb, threads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)x, (const bf16 *)w, (bf16 *)out, rows, D, eps);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ===========================================================================
+// 2. partial RoPE (rotate_half convention) on q and k
+// ===========================================================================
+//
+//   out[i]      = x[i]*cos[i] - x[i+half]*sin[i]              (i <  half)
+//   out[i+half] = x[i+half]*cos[i+half] + x[i]*sin[i+half]
+//   out[i]      = x[i]                                        (i >= rotary_dim)
+//
+// half = rotary_dim/2.  cos/sin are looked up in the host-provided fp32 table
+// at row `pos[t]`; the angles are never recomputed here.
+
+__global__ void k_qsa_rope(const bf16 *__restrict__ x, bf16 *__restrict__ out,
+                            const float *__restrict__ cos_tab,
+                            const float *__restrict__ sin_tab, const int *__restrict__ pos,
+                            int T, int H, int D, int rotary_dim) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int r = blockIdx.x * warps_per_block + warp;
+    if (r >= T * H) return;
+
+    const int t = r / H;
+    const bf16 *xr = x + (size_t)r * D;
+    bf16 *orow = out + (size_t)r * D;
+
+    const float *cs = cos_tab + (size_t)pos[t] * rotary_dim;
+    const float *sn = sin_tab + (size_t)pos[t] * rotary_dim;
+    const int half = rotary_dim >> 1;
+
+    if (lane < half) {
+        const float c0 = cs[lane], s0 = sn[lane];
+        const float c1 = cs[lane + half], s1 = sn[lane + half];
+        const float x0 = to_f(xr[lane]), x1 = to_f(xr[lane + half]);
+        orow[lane] = to_b(rsub(rmul(x0, c0), rmul(x1, s0)));
+        orow[lane + half] = to_b(radd(rmul(x1, c1), rmul(x0, s1)));
+    }
+    for (int i = rotary_dim + lane; i < D; i += 32) orow[i] = xr[i];
+}
+
+extern "C" int ty_qsa_rope_qk(const void *q, const void *k, const float *cos_tab,
+                              const float *sin_tab, const int *pos, int T, int Hq, int Hkv,
+                              int D, int rotary_dim, void *stream) {
+    const int threads = 256;
+    const int wpb = threads / 32;
+    if (T > 0 && Hq > 0) {
+        k_qsa_rope<<<(T * Hq + wpb - 1) / wpb, threads, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)q, (bf16 *)q, cos_tab, sin_tab, pos, T, Hq, D, rotary_dim);
+        TY_CHECK(cudaGetLastError());
+    }
+    if (T > 0 && Hkv > 0) {
+        k_qsa_rope<<<(T * Hkv + wpb - 1) / wpb, threads, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)k, (bf16 *)k, cos_tab, sin_tab, pos, T, Hkv, D, rotary_dim);
+        TY_CHECK(cudaGetLastError());
+    }
+    return 0;
+}
+
+// ===========================================================================
+// 3. the QSA indexer
+// ===========================================================================
+
+// ---- 3a: per-slot bookkeeping ---------------------------------------------
+
+__global__ void k_qsa_slot_map(const int *__restrict__ slot, const int *__restrict__ pos,
+                                int T, int S, int *__restrict__ row_begin,
+                                int *__restrict__ row_len, int *__restrict__ p0) {
+    for (int s = threadIdx.x; s < S; s += blockDim.x) {
+        row_len[s] = 0;
+        row_begin[s] = INT_MAX;
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < T; t += blockDim.x) atomicAdd(&row_len[slot[t]], 1);
+    __syncthreads();
+    // The rows of one slot are contiguous; the first row of a slot is the one
+    // whose predecessor belongs to another slot.
+    for (int t = threadIdx.x; t < T; t += blockDim.x) {
+        const int s = slot[t];
+        if (t == 0 || slot[t - 1] != s) atomicMin(&row_begin[s], t);
+    }
+    __syncthreads();
+    for (int s = threadIdx.x; s < S; s += blockDim.x) {
+        const int rb = row_begin[s];
+        p0[s] = (rb == INT_MAX) ? 0 : pos[rb];
+    }
+}
+
+// ---- 3b: pooling ----------------------------------------------------------
+//
+// one block per (slot, group).  The block gathers the `compress_ratio` raw keys
+// of the group (from the persistent tail and/or from the incoming rows),
+// mean-pools them, applies k_layernorm and the group-start RoPE and stores the
+// result in idx_k_cache.
+
+__global__ void k_qsa_pool(const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ k_norm_w,
+                            const float *__restrict__ cos_tab,
+                            const float *__restrict__ sin_tab,
+                            const bf16 *__restrict__ idx_tail_k,
+                            bf16 *__restrict__ idx_k_cache, const int *__restrict__ row_begin,
+                            const int *__restrict__ row_len, const int *__restrict__ p0,
+                            const int *__restrict__ idx_ngroups,
+                            const int *__restrict__ idx_tail_len, int Hq_idx, int Hkv_idx,
+                            int D_idx, int rotary_dim, int compress_ratio, int max_groups,
+                            float eps) {
+    extern __shared__ char smem_raw[];
+    const int slot_id = blockIdx.y;
+    const int ng = idx_ngroups[slot_id];
+    const int rb = row_begin[slot_id];
+    const int rl = row_len[slot_id];
+    if (rl <= 0) return;
+
+    const int p_first = p0[slot_id];
+    const int p_last = p_first + rl - 1;
+    const int g = ng + blockIdx.x;
+    if (g > p_last / compress_ratio) return;
+
+    float *m_sh = (float *)smem_raw;             // D_idx floats
+    bf16 *n_sh = (bf16 *)(m_sh + D_idx);         // D_idx bf16 (normalised)
+    double *s_red = (double *)(n_sh + D_idx);    // 32 doubles (block reduction scratch)
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nwarps = nthreads >> 5;
+
+    const size_t qkv_dim = (size_t)(Hq_idx + Hkv_idx) * D_idx;
+    const bf16 *k_base = qk_raw + (size_t)Hq_idx * D_idx; // k part of a row
+
+    // --- mean of the group's raw keys (per dimension) ---
+    for (int d = tid; d < D_idx; d += nthreads) m_sh[d] = 0.f;
+    __syncthreads();
+    for (int i = 0; i < compress_ratio; ++i) {
+        const int p = g * compress_ratio + i;
+        const bf16 *src = nullptr;
+        if (p < p_first) {
+            src = idx_tail_k + ((size_t)slot_id * compress_ratio + (p - ng * compress_ratio)) * D_idx;
+        } else if (p <= p_last) {
+            src = k_base + (size_t)(rb + (p - p_first)) * qkv_dim;
+        }
+        if (src) {
+            for (int d = tid; d < D_idx; d += nthreads) m_sh[d] += to_f(src[d]);
+        }
+    }
+    __syncthreads();
+    for (int d = tid; d < D_idx; d += nthreads) m_sh[d] = to_f(to_b(m_sh[d] * (1.0f / (float)compress_ratio)));
+    __syncthreads();
+
+    // --- RMSNorm over D_idx (fp64 accumulation) ---
+    double acc = 0.0;
+    for (int d = tid; d < D_idx; d += nthreads) {
+        const double v = (double)m_sh[d];
+        acc = ty_dadd(acc, ty_dmul(v, v));
+    }
+    for (int off = 16; off > 0; off >>= 1) acc = ty_dadd(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+    if (lane == 0) s_red[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        double t = (lane < nwarps) ? s_red[lane] : 0.0;
+        for (int off = 16; off > 0; off >>= 1) t = ty_dadd(t, __shfl_xor_sync(0xffffffffu, t, off));
+        if (lane == 0) s_red[0] = t;
+    }
+    __syncthreads();
+    acc = s_red[0];
+    const float inv = (float)(1.0 / sqrt(acc / (double)D_idx + (double)eps));
+
+    // --- scale by (1 + w); upstream rounds to bf16 here ---
+    for (int d = tid; d < D_idx; d += nthreads) {
+        const float v = m_sh[d] * inv;
+        n_sh[d] = to_b(v * (1.0f + to_f(k_norm_w[d])));
+    }
+    __syncthreads();
+
+    // --- RoPE with the group-start position (rank == position) ---
+    const int half = rotary_dim >> 1;
+    const int gpos = g * compress_ratio;
+    const float *cs = cos_tab + (size_t)gpos * rotary_dim;
+    const float *sn = sin_tab + (size_t)gpos * rotary_dim;
+    for (int d = tid; d < D_idx; d += nthreads) {
+        if (d >= rotary_dim) {
+            m_sh[d] = to_f(n_sh[d]);
+        } else if (d < half) {
+            const float x0 = to_f(n_sh[d]);
+            const float x1 = to_f(n_sh[d + half]);
+            m_sh[d] = to_f(to_b(rsub(rmul(x0, cs[d]), rmul(x1, sn[d]))));
+        } else {
+            const float x0 = to_f(n_sh[d - half]);
+            const float x1 = to_f(n_sh[d]);
+            m_sh[d] = to_f(to_b(radd(rmul(x1, cs[d]), rmul(x0, sn[d]))));
+        }
+    }
+    __syncthreads();
+
+    bf16 *crow = idx_k_cache + ((size_t)slot_id * max_groups + g) * D_idx;
+    for (int d = tid; d < D_idx; d += nthreads) crow[d] = to_b(m_sh[d]);
+}
+
+// ---- 3c: tail bookkeeping --------------------------------------------------
+//
+// After the call the tail holds the raw keys of the tokens that do not fill a
+// complete group.
+
+__global__ void k_qsa_tail_update(const bf16 *__restrict__ qk_raw,
+                                  bf16 *__restrict__ idx_tail_k,
+                                  int *__restrict__ idx_tail_pos, int *__restrict__ idx_tail_len,
+                                  int *__restrict__ idx_ngroups, const int *__restrict__ row_begin,
+                                  const int *__restrict__ row_len, const int *__restrict__ p0,
+                                  int Hq_idx, int Hkv_idx, int D_idx, int compress_ratio) {
+    const int slot_id = blockIdx.x;
+    const int rb = row_begin[slot_id];
+    const int rl = row_len[slot_id];
+    if (rl <= 0) return;
+
+    const int ng = idx_ngroups[slot_id];
+    const int p_first = p0[slot_id];
+    const int p_last = p_first + rl - 1;
+    const int new_ng = (p_last + 1) / compress_ratio;
+    const int new_len = (p_last + 1) - new_ng * compress_ratio;
+
+    const size_t qkv_dim = (size_t)(Hq_idx + Hkv_idx) * D_idx;
+    const bf16 *k_base = qk_raw + (size_t)Hq_idx * D_idx;
+
+    const int total = new_len * D_idx;
+    for (int e = threadIdx.x; e < total; e += blockDim.x) {
+        const int j = e / D_idx;
+        const int d = e - j * D_idx;
+        const int p = new_ng * compress_ratio + j;
+        const bf16 *src;
+        if (p < p_first)
+            src = idx_tail_k + ((size_t)slot_id * compress_ratio + (p - ng * compress_ratio)) * D_idx;
+        else
+            src = k_base + (size_t)(rb + (p - p_first)) * qkv_dim;
+        idx_tail_k[((size_t)slot_id * compress_ratio + j) * D_idx + d] = src[d];
+    }
+    for (int j = threadIdx.x; j < new_len; j += blockDim.x)
+        idx_tail_pos[(size_t)slot_id * compress_ratio + j] = new_ng * compress_ratio + j;
+    if (threadIdx.x == 0) {
+        idx_tail_len[slot_id] = new_len;
+        idx_ngroups[slot_id] = new_ng;
+    }
+}
+
+// ---- 3d: scoring + selection ----------------------------------------------
+
+// block-wide integer sum; `sw` must have at least 32 ints.
+__device__ __forceinline__ int block_sum_int(int v, int *sw, int nwarps, int tid,
+                                              int lane, int warp) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    if (lane == 0) sw[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        int t = (lane < nwarps) ? sw[lane] : 0;
+        for (int off = 16; off > 0; off >>= 1) t += __shfl_xor_sync(0xffffffffu, t, off);
+        if (lane == 0) sw[0] = t;
+    }
+    __syncthreads();
+    const int total = sw[0];
+    __syncthreads();
+    return total;
+}
+
+// block-wide exclusive prefix sum over `scan[tid]`
+__device__ __forceinline__ int block_excl_scan(int v, int *scan, int tid, int nthreads) {
+    scan[tid] = v;
+    __syncthreads();
+    for (int off = 1; off < nthreads; off <<= 1) {
+        const int t = (tid >= off) ? scan[tid - off] : 0;
+        __syncthreads();
+        scan[tid] += t;
+        __syncthreads();
+    }
+    const int base = scan[tid] - v;
+    __syncthreads();
+    return base;
+}
+
+// ascending bitonic sort of unsigned long long keys
+__device__ void bitonic_sort_ull(unsigned long long *a, int n, int tid, int nthreads) {
+    for (int k = 2; k <= n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n; i += nthreads) {
+                const int l = i ^ j;
+                if (l > i) {
+                    const bool dir = ((i & k) == 0);
+                    const unsigned long long ai = a[i], al = a[l];
+                    if (dir ? (ai > al) : (ai < al)) {
+                        a[i] = al;
+                        a[l] = ai;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void k_qsa_index(const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
+                             const bf16 *__restrict__ idx_k_cache,
+                             const float *__restrict__ cos_tab,
+                             const float *__restrict__ sin_tab, const int *__restrict__ slot,
+                             const int *__restrict__ pos, float *__restrict__ scores,
+                             int *__restrict__ out_idx, int T, int Hq_idx, int Hkv_idx,
+                             int D_idx, int rotary_dim, int budget, int compress_ratio,
+                             int group_budget, int max_groups, float eps, int idx_width,
+                             int npow2_pairs) {
+    extern __shared__ char smem_raw[];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nwarps = nthreads >> 5;
+
+    // shared layout
+    const int inv_n = (Hq_idx + 1) & ~1; // keep the u64 array 8-byte aligned
+    float *q_sh = (float *)smem_raw;                                 // Hq_idx*D_idx
+    float *inv_sh = q_sh + (size_t)Hq_idx * D_idx;                   // inv_n
+    unsigned long long *pairs = (unsigned long long *)(inv_sh + inv_n); // npow2_pairs
+    int *sw = (int *)(pairs + npow2_pairs);                          // 32 ints
+    int *scan = sw + 32;                                             // nthreads ints
+    int *cnt = scan + nthreads;                                      // 1 int
+
+    const int s = slot[t];
+    const int p = pos[t];
+    const int query_count = p + 1;
+    const size_t qkv_dim = (size_t)(Hq_idx + Hkv_idx) * D_idx;
+
+    // ---- normalise + rope the indexer query ------------------------------
+    for (int h = warp; h < Hq_idx; h += nwarps) {
+        const bf16 *xr = qk_raw + ((size_t)t * qkv_dim + (size_t)h * D_idx);
+        double acc = 0.0;
+        for (int i = lane; i < D_idx; i += 32) {
+            const double v = (double)to_f(xr[i]);
+            acc = ty_dadd(acc, ty_dmul(v, v));
+        }
+        for (int off = 16; off > 0; off >>= 1) acc = ty_dadd(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+        if (lane == 0) inv_sh[h] = (float)(1.0 / sqrt(acc / (double)D_idx + (double)eps));
+    }
+    __syncthreads();
+    for (int h = warp; h < Hq_idx; h += nwarps) {
+        const bf16 *xr = qk_raw + ((size_t)t * qkv_dim + (size_t)h * D_idx);
+        for (int i = lane; i < D_idx; i += 32) {
+            const float v = to_f(xr[i]) * inv_sh[h];
+            q_sh[(size_t)h * D_idx + i] = to_f(to_b(v * (1.0f + to_f(q_norm_w[i]))));
+        }
+    }
+    __syncthreads();
+    {
+        const int half = rotary_dim >> 1;
+        const float *cs = cos_tab + (size_t)p * rotary_dim;
+        const float *sn = sin_tab + (size_t)p * rotary_dim;
+        for (int h = warp; h < Hq_idx; h += nwarps) {
+            for (int i = lane; i < half; i += 32) {
+                const float x0 = q_sh[(size_t)h * D_idx + i];
+                const float x1 = q_sh[(size_t)h * D_idx + i + half];
+                q_sh[(size_t)h * D_idx + i] = to_f(to_b(rsub(rmul(x0, cs[i]), rmul(x1, sn[i]))));
+                q_sh[(size_t)h * D_idx + i + half] =
+                    to_f(to_b(radd(rmul(x1, cs[i + half]), rmul(x0, sn[i + half]))));
+            }
+        }
+    }
+    __syncthreads();
+
+    // ---- score every visible group ---------------------------------------
+    int cg = query_count / compress_ratio;
+    if (cg > max_groups) cg = max_groups;
+    float *srow = scores + (size_t)t * max_groups;
+    const bf16 *cache_base = idx_k_cache + (size_t)s * max_groups * D_idx;
+    const int vd = D_idx / 32; // dims per lane (D_idx must be a multiple of 32)
+    const float inv_sqrt_d = ty_rsqrt((float)D_idx);
+    for (int g = warp; g < cg; g += nwarps) {
+        const bf16 *kg = cache_base + (size_t)g * D_idx;
+        float acc_score = 0.f;
+        for (int h = 0; h < Hq_idx; ++h) {
+            float a = 0.f;
+            for (int j = 0; j < vd; ++j)
+                a += q_sh[(size_t)h * D_idx + lane * vd + j] * to_f(kg[lane * vd + j]);
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+            acc_score += (a > 0.f) ? a : 0.f;
+        }
+        if (lane == 0) srow[g] = acc_score * inv_sqrt_d;
+    }
+    __syncthreads();
+
+    // ---- deterministic top-k ----------------------------------------------
+    const int k_sel = min(group_budget, cg);
+    if (k_sel > 0) {
+        const int chunk = (cg + nthreads - 1) / nthreads;
+        const int lo = tid * chunk;
+        const int hi = min(cg, lo + chunk);
+
+        // binary search for the k_sel-th largest key.  The midpoint must be
+        // computed without overflowing: `hi_u - lo_u + 1` wraps to 0 when
+        // hi_u == 0xffffffff, which would freeze the search.
+        unsigned lo_u = 0u, hi_u = 0xffffffffu;
+        while (lo_u < hi_u) {
+            const unsigned mid = lo_u + ((hi_u - lo_u) >> 1) + 1u;
+            int cnt_local = 0;
+            for (int g = lo; g < hi; ++g) cnt_local += (fkey(srow[g]) >= mid) ? 1 : 0;
+            const int c = block_sum_int(cnt_local, sw, nwarps, tid, lane, warp);
+            if (c >= k_sel) lo_u = mid; else hi_u = mid - 1u;
+        }
+        const unsigned v = lo_u;
+
+        int c_gt = 0;
+        for (int g = lo; g < hi; ++g) c_gt += (fkey(srow[g]) > v) ? 1 : 0;
+        c_gt = block_sum_int(c_gt, sw, nwarps, tid, lane, warp);
+        const int need = k_sel - c_gt; // number of "== v" entries to keep
+
+        // ties must be the first `need` in index order -> per-thread counts + scan
+        int tie_local = 0;
+        for (int g = lo; g < hi; ++g) tie_local += (fkey(srow[g]) == v) ? 1 : 0;
+        const int tie_base = block_excl_scan(tie_local, scan, tid, nthreads);
+
+        if (tid == 0) *cnt = 0;
+        __syncthreads();
+
+        int written = 0;
+        for (int g = lo; g < hi; ++g) {
+            const unsigned key = fkey(srow[g]);
+            if (key > v) {
+                const int p = atomicAdd(cnt, 1);
+                pairs[p] = ((unsigned long long)(~key) << 32) | (unsigned)g;
+            } else if (key == v && tie_base + written < need) {
+                pairs[c_gt + tie_base + written] = ((unsigned long long)(~key) << 32) | (unsigned)g;
+                ++written;
+            }
+        }
+        __syncthreads();
+
+        for (int i = tid; i < npow2_pairs; i += nthreads)
+            if (i >= k_sel) pairs[i] = 0xffffffffffffffffull;
+        __syncthreads();
+        bitonic_sort_ull(pairs, npow2_pairs, tid, nthreads);
+    }
+
+    // ---- write out_idx ----------------------------------------------------
+    int *orow = out_idx + (size_t)t * idx_width;
+    for (int e = tid; e < idx_width; e += nthreads) {
+        int val;
+        if (k_sel > 0 && e < k_sel * compress_ratio) {
+            const int g = (int)(pairs[e / compress_ratio] & 0xffffffffu);
+            val = g * compress_ratio + (e % compress_ratio);
+        } else if (e < budget) {
+            val = -1;
+        } else {
+            const int tp = cg * compress_ratio + (e - budget);
+            val = (tp < query_count) ? tp : -1;
+        }
+        orow[e] = val;
+    }
+}
+
+extern "C" int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *bytes) {
+    if (!bytes) return -1;
+    *bytes = (size_t)T * (size_t)max_groups * sizeof(float) + (size_t)S * 3 * sizeof(int);
+    return 0;
+}
+
+static inline size_t ty_qsa_indexer_workspace_bytes(int T, int S, int max_groups) {
+    return (size_t)T * (size_t)max_groups * sizeof(float) + (size_t)S * 3 * sizeof(int);
+}
+
+extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
+                               const void *k_norm_w, const float *cos_tab,
+                               const float *sin_tab, const int *slot, const int *pos,
+                               void *idx_k_cache, void *idx_tail_k, int *idx_tail_pos,
+                               int *idx_tail_len, int *idx_ngroups, int *out_idx,
+                               void *workspace, size_t workspace_bytes, int T, int S,
+                               int max_groups, int Hq_idx, int Hkv_idx, int D_idx,
+                               int rotary_dim, int budget, int compress_ratio, float eps,
+                               void *stream) {
+    if (T <= 0) return 0;
+    if (Hkv_idx != 1) return -1; // upstream squeezes the single indexer kv head
+    if (D_idx % 32 != 0) return -1;
+    if (compress_ratio % 2 != 0 || rotary_dim % 2 != 0) return -1;
+
+    const int threads = 256;
+    const int nwarps = threads / 32;
+    const int group_budget = budget / compress_ratio;
+    const int npow2_pairs = npow2(group_budget > 0 ? group_budget : 1);
+    // the selection sorts `group_budget` keys in shared memory
+    if (npow2_pairs > 4096) return -1;
+    const size_t need = ty_qsa_indexer_workspace_bytes(T, S, max_groups);
+    if (workspace_bytes < need) return -1;
+
+    char *ws = (char *)workspace;
+    int *row_begin = (int *)ws;
+    int *row_len = row_begin + S;
+    int *p0 = row_len + S;
+    float *scores = (float *)(p0 + S);
+
+    cudaStream_t st = (cudaStream_t)stream;
+
+    k_qsa_slot_map<<<1, 256, 0, st>>>(slot, pos, T, S, row_begin, row_len, p0);
+    TY_CHECK(cudaGetLastError());
+
+    // pooling: one block per (slot, group)
+    const int max_g = (T + compress_ratio - 1) / compress_ratio + 1;
+    const size_t pool_smem = (size_t)D_idx * sizeof(float) + (size_t)D_idx * sizeof(bf16) +
+                             (size_t)32 * sizeof(double);
+    dim3 pgrid(max_g, S);
+    k_qsa_pool<<<pgrid, threads, pool_smem, st>>>(
+        (const bf16 *)qk_raw, (const bf16 *)k_norm_w, cos_tab, sin_tab,
+        (const bf16 *)idx_tail_k, (bf16 *)idx_k_cache, row_begin, row_len, p0, idx_ngroups,
+        idx_tail_len, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio, max_groups, eps);
+    TY_CHECK(cudaGetLastError());
+
+    k_qsa_tail_update<<<S, 256, 0, st>>>((const bf16 *)qk_raw, (bf16 *)idx_tail_k,
+                                         idx_tail_pos, idx_tail_len, idx_ngroups, row_begin,
+                                         row_len, p0, Hq_idx, Hkv_idx, D_idx, compress_ratio);
+    TY_CHECK(cudaGetLastError());
+
+    // scoring + selection
+    // shared: q_sh (Hq_idx*D_idx floats) | inv_sh (Hq_idx floats, padded to 8B)
+    //         | pairs (npow2_pairs u64) | sw (32 ints) | scan (nthreads ints)
+    //         | cnt (1 int)
+    const size_t q_bytes = (size_t)Hq_idx * D_idx * sizeof(float);
+    const size_t inv_bytes = (size_t)(((Hq_idx + 1) & ~1) * (int)sizeof(float));
+    const size_t pairs_bytes = (size_t)npow2_pairs * sizeof(unsigned long long);
+    const size_t idx_smem = q_bytes + inv_bytes + pairs_bytes +
+                            (size_t)(32 + threads + 1) * sizeof(int);
+    const int idx_width = budget + compress_ratio - 1;
+    k_qsa_index<<<T, threads, idx_smem, st>>>(
+        (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab, sin_tab,
+        slot, pos, scores, out_idx, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, budget,
+        compress_ratio, group_budget, max_groups, eps, idx_width, npow2_pairs);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ===========================================================================
+// 4. sparse GQA attention
+// ===========================================================================
+
+#define QSA_TILE 64
+#define QSA_MAX_REP 16
+
+// write this row's k/v into the KV cache
+__global__ void k_qsa_cache_write(const bf16 *__restrict__ k, const bf16 *__restrict__ v,
+                                   bf16 *__restrict__ k_cache, bf16 *__restrict__ v_cache,
+                                   const int *__restrict__ slot, const int *__restrict__ pos,
+                                   int *__restrict__ kv_len, int T, int Hkv, int D,
+                                   int max_len) {
+    const int t = blockIdx.x;
+    const int s = slot[t];
+    const int p = pos[t];
+    const bf16 *krow = k + (size_t)t * Hkv * D;
+    const bf16 *vrow = v + (size_t)t * Hkv * D;
+    bf16 *kdst = k_cache + ((size_t)s * max_len + p) * Hkv * D;
+    bf16 *vdst = v_cache + ((size_t)s * max_len + p) * Hkv * D;
+    for (int e = threadIdx.x; e < Hkv * D; e += blockDim.x) {
+        kdst[e] = krow[e];
+        vdst[e] = vrow[e];
+    }
+    if (threadIdx.x == 0) atomicMax(&kv_len[s], p + 1);
+}
+
+__global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ k_cache,
+                            const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
+                            const int *__restrict__ slot, bf16 *__restrict__ out, int T, int Hq,
+                            int Hkv, int D, int W, int max_len, int n_rep, float scale) {
+    extern __shared__ char smem_raw[];
+    const int t = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int s = slot[t];
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nwarps = nthreads >> 5;
+
+    float *q_sh = (float *)smem_raw;                              // n_rep*D
+    float *sc_sh = q_sh + (size_t)n_rep * D;                      // n_rep*TILE
+    float *p_sh = sc_sh + (size_t)n_rep * QSA_TILE;                // n_rep*TILE
+    float *m_sh = p_sh + (size_t)n_rep * QSA_TILE;                 // n_rep
+    float *l_sh = m_sh + n_rep;                                   // n_rep
+    float *corr_sh = l_sh + n_rep;                                // n_rep
+    float *tmax_sh = corr_sh + n_rep;                             // n_rep
+    int *idx_sh = (int *)(tmax_sh + n_rep);                       // TILE
+
+    for (int r = 0; r < n_rep; ++r) {
+        const bf16 *qr = q + ((size_t)t * Hq + kvh * n_rep + r) * D;
+        for (int d = tid; d < D; d += nthreads) q_sh[(size_t)r * D + d] = to_f(qr[d]);
+    }
+    for (int r = 0; r < n_rep; ++r) {
+        m_sh[r] = -INFINITY;
+        l_sh[r] = 0.f;
+    }
+    __syncthreads();
+
+    float acc[QSA_MAX_REP];
+#pragma unroll
+    for (int r = 0; r < QSA_MAX_REP; ++r) acc[r] = 0.f;
+
+    const int *idx_row = out_idx + (size_t)t * W;
+    const int vd = D / 32;
+    const bf16 *kbase = k_cache + ((size_t)s * max_len) * Hkv * D + (size_t)kvh * D;
+    const bf16 *vbase = v_cache + ((size_t)s * max_len) * Hkv * D + (size_t)kvh * D;
+    const bool has_dim = (tid < D);
+
+    for (int base = 0; base < W; base += QSA_TILE) {
+        for (int i = tid; i < QSA_TILE; i += nthreads)
+            idx_sh[i] = (base + i < W) ? idx_row[base + i] : -1;
+        __syncthreads();
+
+        // ---- QK ----
+        for (int r = 0; r < n_rep; ++r) {
+            for (int i = warp; i < QSA_TILE; i += nwarps) {
+                const int p = idx_sh[i];
+                float a = 0.f;
+                if (p >= 0) {
+                    const bf16 *kp = kbase + (size_t)p * Hkv * D;
+                    const float *qs = q_sh + (size_t)r * D + lane * vd;
+                    for (int j = 0; j < vd; ++j) a += qs[j] * to_f(kp[lane * vd + j]);
+                }
+                for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+                if (lane == 0) sc_sh[(size_t)r * QSA_TILE + i] = (p >= 0) ? a * scale : -INFINITY;
+            }
+        }
+        __syncthreads();
+
+        // ---- tile max per head ----
+        for (int r = warp; r < n_rep; r += nwarps) {
+            float mx = -INFINITY;
+            for (int i = lane; i < QSA_TILE; i += 32) {
+                const float v = sc_sh[(size_t)r * QSA_TILE + i];
+                if (v > mx) mx = v;
+            }
+            for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            if (lane == 0) tmax_sh[r] = mx;
+        }
+        __syncthreads();
+
+        bool empty = true;
+        for (int r = 0; r < n_rep; ++r)
+            if (tmax_sh[r] > -INFINITY) empty = false;
+        if (empty) continue; // uniform across the block
+
+        // ---- running max / sum update ----
+        for (int r = tid; r < n_rep; r += nthreads) {
+            const float mn = m_sh[r];
+            const float m_new = fmaxf(mn, tmax_sh[r]);
+            const float corr = (mn == -INFINITY) ? 0.f : expf(mn - m_new);
+            m_sh[r] = m_new;
+            corr_sh[r] = corr;
+            l_sh[r] *= corr;
+        }
+        __syncthreads();
+
+        // ---- p = exp(score - m) ----
+        for (int e = tid; e < n_rep * QSA_TILE; e += nthreads) {
+            const int r = e / QSA_TILE;
+            const int i = e - r * QSA_TILE;
+            const float sc = sc_sh[(size_t)r * QSA_TILE + i];
+            p_sh[(size_t)r * QSA_TILE + i] = (sc == -INFINITY) ? 0.f : expf(sc - m_sh[r]);
+        }
+        __syncthreads();
+
+        // ---- sum of p ----
+        for (int r = warp; r < n_rep; r += nwarps) {
+            float ls = 0.f;
+            for (int i = lane; i < QSA_TILE; i += 32) ls += p_sh[(size_t)r * QSA_TILE + i];
+            for (int off = 16; off > 0; off >>= 1) ls += __shfl_xor_sync(0xffffffffu, ls, off);
+            if (lane == 0) l_sh[r] += ls;
+        }
+        __syncthreads();
+
+        // ---- rescale the accumulator and accumulate P*V ----
+#pragma unroll
+        for (int r = 0; r < QSA_MAX_REP; ++r)
+            if (r < n_rep) acc[r] *= corr_sh[r];
+
+        if (has_dim) {
+            for (int i = 0; i < QSA_TILE; ++i) {
+                const int p = idx_sh[i];
+                if (p < 0) continue;
+                const bf16 *vp = vbase + (size_t)p * Hkv * D;
+                const float vv = to_f(vp[tid]);
+#pragma unroll
+                for (int r = 0; r < QSA_MAX_REP; ++r)
+                    if (r < n_rep) acc[r] += p_sh[(size_t)r * QSA_TILE + i] * vv;
+            }
+        }
+        __syncthreads();
+    }
+
+    // ---- write the output ----
+    for (int r = 0; r < n_rep; ++r) {
+        const int h = kvh * n_rep + r;
+        bf16 *orow = out + ((size_t)t * Hq + h) * D;
+        const float l = l_sh[r];
+        const float inv_l = (l > 0.f) ? (1.0f / l) : 0.f;
+        for (int d = tid; d < D; d += nthreads) orow[d] = to_b(acc[r] * inv_l);
+    }
+}
+
+extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
+                                const int *out_idx, void *k_cache, void *v_cache,
+                                const int *slot, const int *pos, int *kv_len, void *out,
+                                int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                                void *stream) {
+    if (T <= 0) return 0;
+    if (D > 256 || D % 32 != 0) return -1;
+    if (Hq % Hkv != 0) return -1;
+    const int n_rep = Hq / Hkv;
+    if (n_rep > QSA_MAX_REP) return -1;
+
+    cudaStream_t st = (cudaStream_t)stream;
+
+    k_qsa_cache_write<<<T, 256, 0, st>>>((const bf16 *)k, (const bf16 *)v, (bf16 *)k_cache,
+                                         (bf16 *)v_cache, slot, pos, kv_len, T, Hkv, D, max_len);
+    TY_CHECK(cudaGetLastError());
+
+    const size_t smem = (size_t)n_rep * D * sizeof(float) +
+                        (size_t)n_rep * QSA_TILE * sizeof(float) * 2 +
+                        (size_t)n_rep * 4 * sizeof(float) + (size_t)QSA_TILE * sizeof(int);
+    dim3 grid(T, Hkv);
+    const float scale = 1.0f / sqrtf((float)D); // host side: correctly rounded
+    k_qsa_attn<<<grid, 256, smem, st>>>((const bf16 *)q, (const bf16 *)k_cache,
+                                        (const bf16 *)v_cache, out_idx, slot, (bf16 *)out, T,
+                                        Hq, Hkv, D, W, max_len, n_rep, scale);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ===========================================================================
+// 5. gate
+// ===========================================================================
+//
+//   out[t,h,d] = attn[t,h,d] * sigmoid(gate[t,h])
+
+__global__ void k_qsa_gate_mul(const bf16 *__restrict__ attn, const bf16 *__restrict__ gate,
+                                bf16 *__restrict__ out, int rows, int D) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const float g = 1.0f / (1.0f + expf(-to_f(gate[row])));
+    const bf16 *arow = attn + (size_t)row * D;
+    bf16 *orow = out + (size_t)row * D;
+    for (int d = tid; d < D; d += nthreads) orow[d] = to_b(to_f(arow[d]) * g);
+}
+
+extern "C" int ty_qsa_gate_mul(const void *attn, const void *gate, void *out, int T, int H,
+                               int D, void *stream) {
+    if (T <= 0 || H <= 0) return 0;
+    k_qsa_gate_mul<<<T * H, 256, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)attn, (const bf16 *)gate, (bf16 *)out, T * H, D);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}

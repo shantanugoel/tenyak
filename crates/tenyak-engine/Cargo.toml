@@ -1,0 +1,35 @@
+[package]
+name = "tenyak-engine"
+version = "0.1.0"
+edition = "2021"
+description = "tenyak inference engine: forward pass, decode loop and scheduler for Qwen4-35B-A3B"
+
+[dependencies]
+tenyak-cuda = { path = "../tenyak-cuda" }
+tenyak-model = { path = "../tenyak-model" }
+tenyak-tokenizer = { path = "../tenyak-tokenizer" }
+libc = "0.2"
+
+[lib]
+name = "tenyak_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "enginecheck"
+path = "src/bin/enginecheck.rs"
+
+[[bin]]
+name = "stagecheck"
+path = "src/bin/stagecheck.rs"
+
+[[bin]]
+name = "plecheck"
+path = "src/bin/plecheck.rs"
+
+[[bin]]
+name = "memplan"
+path = "src/bin/memplan.rs"
+
+[[bin]]
+name = "forwardcheck"
+path = "src/bin/forwardcheck.rs"

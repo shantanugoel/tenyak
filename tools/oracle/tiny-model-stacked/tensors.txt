@@ -1,0 +1,147 @@
+lm_head.weight	shape=[256, 128]	dtype=BF16	numel=32768	bytes=65536
+model.language_model.embed_tokens.weight	shape=[256, 128]	dtype=BF16	numel=32768	bytes=65536
+model.language_model.hyper_connection_mixer.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.hyper_connection_mixer.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.hyper_connection_mixer.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight	shape=[4, 512]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.0.attn_hyper_connection.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.0.linear_attn.A_log	shape=[4]	dtype=BF16	numel=4	bytes=8
+model.language_model.layers.0.linear_attn.conv1d.weight	shape=[128, 1, 4]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.0.linear_attn.dt_bias	shape=[4]	dtype=BF16	numel=4	bytes=8
+model.language_model.layers.0.linear_attn.in_proj_a.weight	shape=[4, 128]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.0.linear_attn.in_proj_b.weight	shape=[4, 128]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.0.linear_attn.in_proj_qkv.weight	shape=[128, 128]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.0.linear_attn.in_proj_z.weight	shape=[64, 128]	dtype=BF16	numel=8192	bytes=16384
+model.language_model.layers.0.linear_attn.norm.weight	shape=[16]	dtype=BF16	numel=16	bytes=32
+model.language_model.layers.0.linear_attn.out_proj.weight	shape=[128, 64]	dtype=BF16	numel=8192	bytes=16384
+model.language_model.layers.0.mlp.experts.down_proj	shape=[8, 128, 32]	dtype=BF16	numel=32768	bytes=65536
+model.language_model.layers.0.mlp.experts.gate_up_proj	shape=[8, 64, 128]	dtype=BF16	numel=65536	bytes=131072
+model.language_model.layers.0.mlp.gate.weight	shape=[8, 128]	dtype=BF16	numel=1024	bytes=2048
+model.language_model.layers.0.mlp.shared_expert.down_proj.weight	shape=[128, 32]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.0.mlp.shared_expert.gate_proj.weight	shape=[32, 128]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.0.mlp.shared_expert.up_proj.weight	shape=[32, 128]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.0.mlp.shared_expert_gate.weight	shape=[1, 128]	dtype=BF16	numel=128	bytes=256
+model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight	shape=[4, 512]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.1.attn_hyper_connection.block_inject_weight.weight	shape=[4, 512]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.1.attn_hyper_connection.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.1.attn_hyper_connection.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.1.attn_hyper_connection.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.1.linear_attn.A_log	shape=[4]	dtype=BF16	numel=4	bytes=8
+model.language_model.layers.1.linear_attn.conv1d.weight	shape=[128, 1, 4]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.1.linear_attn.dt_bias	shape=[4]	dtype=BF16	numel=4	bytes=8
+model.language_model.layers.1.linear_attn.in_proj_a.weight	shape=[4, 128]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.1.linear_attn.in_proj_b.weight	shape=[4, 128]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.1.linear_attn.in_proj_qkv.weight	shape=[128, 128]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.1.linear_attn.in_proj_z.weight	shape=[64, 128]	dtype=BF16	numel=8192	bytes=16384
+model.language_model.layers.1.linear_attn.norm.weight	shape=[16]	dtype=BF16	numel=16	bytes=32
+model.language_model.layers.1.linear_attn.out_proj.weight	shape=[128, 64]	dtype=BF16	numel=8192	bytes=16384
+model.language_model.layers.1.mlp.experts.down_proj	shape=[8, 128, 32]	dtype=BF16	numel=32768	bytes=65536
+model.language_model.layers.1.mlp.experts.gate_up_proj	shape=[8, 64, 128]	dtype=BF16	numel=65536	bytes=131072
+model.language_model.layers.1.mlp.gate.weight	shape=[8, 128]	dtype=BF16	numel=1024	bytes=2048
+model.language_model.layers.1.mlp.shared_expert.down_proj.weight	shape=[128, 32]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.1.mlp.shared_expert.gate_proj.weight	shape=[32, 128]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.1.mlp.shared_expert.up_proj.weight	shape=[32, 128]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.1.mlp.shared_expert_gate.weight	shape=[1, 128]	dtype=BF16	numel=128	bytes=256
+model.language_model.layers.1.mlp_hyper_connection.block_inject_weight.weight	shape=[4, 512]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.1.mlp_hyper_connection.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.1.ple.conv1d.weight	shape=[512, 1, 4]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.1.ple.key_proj.weight	shape=[512, 128]	dtype=BF16	numel=65536	bytes=131072
+model.language_model.layers.1.ple.norm_conv.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.1.ple.norm_key.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.1.ple.norm_query.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.1.ple.ple_embedding.layer_multipliers	shape=[3]	dtype=I64	numel=3	bytes=24
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight	shape=[416, 8]	dtype=BF16	numel=3328	bytes=6656
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight	shape=[416, 8]	dtype=BF16	numel=3328	bytes=6656
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight	shape=[416, 8]	dtype=BF16	numel=3328	bytes=6656
+model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight	shape=[416, 8]	dtype=BF16	numel=3328	bytes=6656
+model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets	shape=[16]	dtype=I64	numel=16	bytes=128
+model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes	shape=[16]	dtype=I64	numel=16	bytes=128
+model.language_model.layers.1.ple.value_proj.weight	shape=[128, 128]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.2.attn_hyper_connection.block_inject_weight.weight	shape=[4, 512]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.2.attn_hyper_connection.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.2.attn_hyper_connection.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.2.attn_hyper_connection.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.2.linear_attn.A_log	shape=[4]	dtype=BF16	numel=4	bytes=8
+model.language_model.layers.2.linear_attn.conv1d.weight	shape=[128, 1, 4]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.2.linear_attn.dt_bias	shape=[4]	dtype=BF16	numel=4	bytes=8
+model.language_model.layers.2.linear_attn.in_proj_a.weight	shape=[4, 128]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.2.linear_attn.in_proj_b.weight	shape=[4, 128]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.2.linear_attn.in_proj_qkv.weight	shape=[128, 128]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.2.linear_attn.in_proj_z.weight	shape=[64, 128]	dtype=BF16	numel=8192	bytes=16384
+model.language_model.layers.2.linear_attn.norm.weight	shape=[16]	dtype=BF16	numel=16	bytes=32
+model.language_model.layers.2.linear_attn.out_proj.weight	shape=[128, 64]	dtype=BF16	numel=8192	bytes=16384
+model.language_model.layers.2.mlp.experts.down_proj	shape=[8, 128, 32]	dtype=BF16	numel=32768	bytes=65536
+model.language_model.layers.2.mlp.experts.gate_up_proj	shape=[8, 64, 128]	dtype=BF16	numel=65536	bytes=131072
+model.language_model.layers.2.mlp.gate.weight	shape=[8, 128]	dtype=BF16	numel=1024	bytes=2048
+model.language_model.layers.2.mlp.shared_expert.down_proj.weight	shape=[128, 32]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.2.mlp.shared_expert.gate_proj.weight	shape=[32, 128]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.2.mlp.shared_expert.up_proj.weight	shape=[32, 128]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.2.mlp.shared_expert_gate.weight	shape=[1, 128]	dtype=BF16	numel=128	bytes=256
+model.language_model.layers.2.mlp_hyper_connection.block_inject_weight.weight	shape=[4, 512]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.2.mlp_hyper_connection.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.2.mlp_hyper_connection.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.2.mlp_hyper_connection.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.3.attn_hyper_connection.block_inject_weight.weight	shape=[4, 512]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.3.attn_hyper_connection.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.3.attn_hyper_connection.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.3.attn_hyper_connection.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.3.mlp.experts.down_proj	shape=[8, 128, 32]	dtype=BF16	numel=32768	bytes=65536
+model.language_model.layers.3.mlp.experts.gate_up_proj	shape=[8, 64, 128]	dtype=BF16	numel=65536	bytes=131072
+model.language_model.layers.3.mlp.gate.weight	shape=[8, 128]	dtype=BF16	numel=1024	bytes=2048
+model.language_model.layers.3.mlp.shared_expert.down_proj.weight	shape=[128, 32]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.3.mlp.shared_expert.gate_proj.weight	shape=[32, 128]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.3.mlp.shared_expert.up_proj.weight	shape=[32, 128]	dtype=BF16	numel=4096	bytes=8192
+model.language_model.layers.3.mlp.shared_expert_gate.weight	shape=[1, 128]	dtype=BF16	numel=128	bytes=256
+model.language_model.layers.3.mlp_hyper_connection.block_inject_weight.weight	shape=[4, 512]	dtype=BF16	numel=2048	bytes=4096
+model.language_model.layers.3.mlp_hyper_connection.hc_norm.weight	shape=[512]	dtype=BF16	numel=512	bytes=1024
+model.language_model.layers.3.mlp_hyper_connection.input_mix_weight_down.weight	shape=[32, 512]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.3.mlp_hyper_connection.input_mix_weight_up.weight	shape=[512, 32]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight	shape=[160, 128]	dtype=BF16	numel=20480	bytes=40960
+model.language_model.layers.3.self_attn.indexer.k_layernorm.weight	shape=[32]	dtype=BF16	numel=32	bytes=64
+model.language_model.layers.3.self_attn.indexer.q_layernorm.weight	shape=[32]	dtype=BF16	numel=32	bytes=64
+model.language_model.layers.3.self_attn.k_norm.weight	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.language_model.layers.3.self_attn.k_proj.weight	shape=[128, 128]	dtype=BF16	numel=16384	bytes=32768
+model.language_model.layers.3.self_attn.o_proj.weight	shape=[128, 256]	dtype=BF16	numel=32768	bytes=65536
+model.language_model.layers.3.self_attn.q_norm.weight	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.language_model.layers.3.self_attn.q_proj.weight	shape=[512, 128]	dtype=BF16	numel=65536	bytes=131072
+model.language_model.layers.3.self_attn.v_proj.weight	shape=[128, 128]	dtype=BF16	numel=16384	bytes=32768
+model.visual.blocks.0.attn.proj.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.0.attn.proj.weight	shape=[64, 64]	dtype=BF16	numel=4096	bytes=8192
+model.visual.blocks.0.attn.qkv.bias	shape=[192]	dtype=BF16	numel=192	bytes=384
+model.visual.blocks.0.attn.qkv.weight	shape=[192, 64]	dtype=BF16	numel=12288	bytes=24576
+model.visual.blocks.0.mlp.linear_fc1.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.0.mlp.linear_fc1.weight	shape=[64, 64]	dtype=BF16	numel=4096	bytes=8192
+model.visual.blocks.0.mlp.linear_fc2.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.0.mlp.linear_fc2.weight	shape=[64, 64]	dtype=BF16	numel=4096	bytes=8192
+model.visual.blocks.0.norm1.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.0.norm1.weight	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.0.norm2.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.0.norm2.weight	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.1.attn.proj.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.1.attn.proj.weight	shape=[64, 64]	dtype=BF16	numel=4096	bytes=8192
+model.visual.blocks.1.attn.qkv.bias	shape=[192]	dtype=BF16	numel=192	bytes=384
+model.visual.blocks.1.attn.qkv.weight	shape=[192, 64]	dtype=BF16	numel=12288	bytes=24576
+model.visual.blocks.1.mlp.linear_fc1.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.1.mlp.linear_fc1.weight	shape=[64, 64]	dtype=BF16	numel=4096	bytes=8192
+model.visual.blocks.1.mlp.linear_fc2.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.1.mlp.linear_fc2.weight	shape=[64, 64]	dtype=BF16	numel=4096	bytes=8192
+model.visual.blocks.1.norm1.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.1.norm1.weight	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.1.norm2.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.blocks.1.norm2.weight	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.merger.linear_fc1.bias	shape=[256]	dtype=BF16	numel=256	bytes=512
+model.visual.merger.linear_fc1.weight	shape=[256, 256]	dtype=BF16	numel=65536	bytes=131072
+model.visual.merger.linear_fc2.bias	shape=[128]	dtype=BF16	numel=128	bytes=256
+model.visual.merger.linear_fc2.weight	shape=[128, 256]	dtype=BF16	numel=32768	bytes=65536
+model.visual.merger.norm.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.merger.norm.weight	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.patch_embed.proj.bias	shape=[64]	dtype=BF16	numel=64	bytes=128
+model.visual.patch_embed.proj.weight	shape=[64, 3, 2, 16, 16]	dtype=BF16	numel=98304	bytes=196608
+model.visual.pos_embed.weight	shape=[2304, 64]	dtype=BF16	numel=147456	bytes=294912

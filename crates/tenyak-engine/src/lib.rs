@@ -1,0 +1,15 @@
+//! tenyak-engine: forward pass, decode loop and scheduler for Qwen4-35B-A3B.
+
+pub mod forward;
+pub mod golden;
+pub mod hc;
+pub mod rope;
+pub mod scheduler;
+pub mod state;
+pub mod weights;
+pub mod workspace;
+
+pub use forward::Engine;
+pub use rope::RopeTable;
+pub use scheduler::{Scheduler, StepReport};
+pub use weights::Weights;

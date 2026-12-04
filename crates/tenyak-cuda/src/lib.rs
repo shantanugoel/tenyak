@@ -1,0 +1,478 @@
+//! Safe-ish wrappers over the CUDA shim in `kernels/tenyak_shim.cu`.
+//!
+//! Everything here is deliberately minimal: raw pointers, explicit streams,
+//! and an error code convention (`0` = success). Higher layers own the
+//! lifetimes.
+
+use std::ffi::CStr;
+use std::os::raw::{c_char, c_int, c_void};
+
+pub mod kernels;
+pub mod ops;
+pub mod testutil;
+
+#[repr(C)]
+pub struct LtHandle {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn ty_device_info(
+        name: *mut c_char,
+        name_len: c_int,
+        cc_major: *mut c_int,
+        cc_minor: *mut c_int,
+        total_mem: *mut usize,
+        sm_count: *mut c_int,
+    ) -> c_int;
+
+    fn ty_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
+    fn ty_free(p: *mut c_void) -> c_int;
+    fn ty_host_to_device(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
+    fn ty_device_to_host(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
+    fn ty_memset(dst: *mut c_void, value: c_int, bytes: usize) -> c_int;
+
+    fn ty_stream_create(s: *mut *mut c_void) -> c_int;
+    fn ty_stream_destroy(s: *mut c_void) -> c_int;
+    fn ty_stream_sync(s: *mut c_void) -> c_int;
+    fn ty_device_sync() -> c_int;
+
+    fn ty_add_f32(
+        a: *const f32,
+        b: *const f32,
+        c: *mut f32,
+        n: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_lt_create(workspace_mb: usize) -> *mut LtHandle;
+    fn ty_lt_destroy(lt: *mut LtHandle);
+    fn ty_lt_gemm_bf16(
+        lt: *mut LtHandle,
+        stream: *mut c_void,
+        a: *const c_void,
+        w: *const c_void,
+        c: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+    ) -> c_int;
+
+    fn ty_host_register(p: *mut c_void, bytes: usize) -> c_int;
+    fn ty_host_unregister(p: *mut c_void) -> c_int;
+    fn ty_host_device_ptr(dp: *mut *mut c_void, p: *mut c_void) -> c_int;
+    fn ty_malloc_host(p: *mut *mut c_void, bytes: usize) -> c_int;
+    fn ty_free_host(p: *mut c_void) -> c_int;
+    fn ty_memcpy_async(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        kind: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_sum_f32(x: *const f32, out: *mut f32, n: usize, stream: *mut c_void) -> c_int;
+}
+
+pub const MEMCPY_HOST_TO_DEVICE: i32 = 1;
+pub const MEMCPY_DEVICE_TO_HOST: i32 = 2;
+
+pub type CudaResult<T> = Result<T, i32>;
+
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    pub total_mem: usize,
+    pub sm_count: i32,
+}
+
+pub fn device_info() -> CudaResult<DeviceInfo> {
+    let mut buf = [0 as c_char; 256];
+    let (mut major, mut minor, mut sm) = (0, 0, 0);
+    let mut total = 0usize;
+    let rc = unsafe {
+        ty_device_info(
+            buf.as_mut_ptr(),
+            buf.len() as c_int,
+            &mut major,
+            &mut minor,
+            &mut total,
+            &mut sm,
+        )
+    };
+    if rc != 0 {
+        return Err(rc);
+    }
+    let name = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    Ok(DeviceInfo {
+        name,
+        cc_major: major,
+        cc_minor: minor,
+        total_mem: total,
+        sm_count: sm,
+    })
+}
+
+/// A device allocation. Freed on drop.
+pub struct DeviceBuf {
+    ptr: *mut c_void,
+    bytes: usize,
+}
+
+impl DeviceBuf {
+    pub fn new(bytes: usize) -> CudaResult<Self> {
+        let mut ptr = std::ptr::null_mut();
+        let rc = unsafe { ty_malloc(&mut ptr, bytes) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self { ptr, bytes })
+    }
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn copy_from_host<T: Copy>(&self, src: &[T]) -> CudaResult<()> {
+        assert!(src.len() * std::mem::size_of::<T>() <= self.bytes);
+        let rc = unsafe {
+            ty_host_to_device(
+                self.ptr,
+                src.as_ptr() as *const c_void,
+                std::mem::size_of_val(src),
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+    pub fn copy_to_host<T: Copy>(&self, dst: &mut [T]) -> CudaResult<()> {
+        assert!(dst.len() * std::mem::size_of::<T>() <= self.bytes);
+        let rc = unsafe {
+            ty_device_to_host(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr,
+                std::mem::size_of_val(dst),
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+    pub fn zero(&self) -> CudaResult<()> {
+        let rc = unsafe { ty_memset(self.ptr, 0, self.bytes) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        unsafe { ty_free(self.ptr) };
+    }
+}
+
+// SAFETY: a device allocation is a plain handle into the process-wide CUDA
+// primary context. It may be created on one thread and used on another, and
+// concurrent access is serialised by the driver (all our mutations go through
+// cudaMemcpy on a stream). The only thing that would be unsound is freeing the
+// buffer while another thread uses it, which `Drop` + the borrow checker
+// already prevent.
+unsafe impl Send for DeviceBuf {}
+unsafe impl Sync for DeviceBuf {}
+
+pub struct Stream {
+    ptr: *mut c_void,
+}
+
+impl Stream {
+    pub fn new() -> CudaResult<Self> {
+        let mut ptr = std::ptr::null_mut();
+        let rc = unsafe { ty_stream_create(&mut ptr) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self { ptr })
+    }
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+    pub fn sync(&self) -> CudaResult<()> {
+        let rc = unsafe { ty_stream_sync(self.ptr) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe { ty_stream_destroy(self.ptr) };
+    }
+}
+
+// SAFETY: a CUDA stream may be used from any thread; the driver serialises the
+// operations submitted to it. We only ever submit, never destroy concurrently.
+unsafe impl Send for Stream {}
+unsafe impl Sync for Stream {}
+
+pub fn device_sync() -> CudaResult<()> {
+    let rc = unsafe { ty_device_sync() };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+pub fn add_f32(a: &DeviceBuf, b: &DeviceBuf, c: &DeviceBuf, n: usize, s: &Stream) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_add_f32(
+            a.as_ptr() as *const f32,
+            b.as_ptr() as *const f32,
+            c.as_ptr() as *mut f32,
+            n as c_int,
+            s.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+/// cuBLASLt context with a reusable workspace.
+pub struct Lt {
+    handle: *mut LtHandle,
+}
+
+impl Lt {
+    pub fn new(workspace_mb: usize) -> Option<Self> {
+        let handle = unsafe { ty_lt_create(workspace_mb) };
+        if handle.is_null() {
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    /// `C[m,n] = A[m,k] * W[n,k]^T`, all row-major bf16, fp32 accumulate.
+    ///
+    /// Pointers may be device allocations, or page-locked mapped host memory
+    /// (see [`MappedHost`]) — which is how weights are read without a copy.
+    pub fn gemm_bf16_raw(
+        &self,
+        stream: &Stream,
+        a: *const c_void,
+        w: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> CudaResult<()> {
+        let rc = unsafe {
+            ty_lt_gemm_bf16(
+                self.handle,
+                stream.as_ptr(),
+                a,
+                w,
+                c,
+                m as c_int,
+                n as c_int,
+                k as c_int,
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+
+    /// Convenience wrapper for device-allocated operands.
+    pub fn gemm_bf16(
+        &self,
+        stream: &Stream,
+        a: &DeviceBuf,
+        w: &DeviceBuf,
+        c: &DeviceBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> CudaResult<()> {
+        self.gemm_bf16_raw(stream, a.as_ptr(), w.as_ptr(), c.as_ptr(), m, n, k)
+    }
+}
+
+impl Drop for Lt {
+    fn drop(&mut self) {
+        unsafe { ty_lt_destroy(self.handle) };
+    }
+}
+
+/// Page-lock a host range (typically an mmap'd weight shard) and return the
+/// GPU-visible pointer for it. On GB10 this is true zero-copy: the GPU reads
+/// the same physical pages the CPU does, so no copy and no duplicate RAM.
+pub struct MappedHost {
+    host: *mut c_void,
+    device: *mut c_void,
+    bytes: usize,
+}
+
+impl MappedHost {
+    pub fn register(host: *mut c_void, bytes: usize) -> CudaResult<Self> {
+        let rc = unsafe { ty_host_register(host, bytes) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        let mut device = std::ptr::null_mut();
+        let rc = unsafe { ty_host_device_ptr(&mut device, host) };
+        if rc != 0 {
+            unsafe { ty_host_unregister(host) };
+            return Err(rc);
+        }
+        Ok(Self {
+            host,
+            device,
+            bytes,
+        })
+    }
+    pub fn device_ptr(&self) -> *mut c_void {
+        self.device
+    }
+    pub fn host_ptr(&self) -> *mut c_void {
+        self.host
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for MappedHost {
+    fn drop(&mut self) {
+        unsafe { ty_host_unregister(self.host) };
+    }
+}
+
+// SAFETY: the registered range is immutable host memory for as long as the
+// mapping lives; the GPU reads it through the same physical pages.
+unsafe impl Send for MappedHost {}
+unsafe impl Sync for MappedHost {}
+
+/// Pinned host buffer, mapped into the GPU address space (staging for the
+/// n-gram rows we read out of the page cache).
+pub struct PinnedBuf {
+    host: *mut c_void,
+    device: *mut c_void,
+    bytes: usize,
+}
+
+impl PinnedBuf {
+    pub fn new(bytes: usize) -> CudaResult<Self> {
+        let mut host = std::ptr::null_mut();
+        let rc = unsafe { ty_malloc_host(&mut host, bytes) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        let mut device = std::ptr::null_mut();
+        let rc = unsafe { ty_host_device_ptr(&mut device, host) };
+        if rc != 0 {
+            unsafe { ty_free_host(host) };
+            return Err(rc);
+        }
+        Ok(Self {
+            host,
+            device,
+            bytes,
+        })
+    }
+    pub fn host_ptr(&self) -> *mut c_void {
+        self.host
+    }
+    pub fn device_ptr(&self) -> *mut c_void {
+        self.device
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// # Safety
+    /// `len` must not exceed the buffer size.
+    pub unsafe fn host_slice_mut<T: Copy>(&mut self, len: usize) -> &mut [T] {
+        assert!(len * std::mem::size_of::<T>() <= self.bytes);
+        std::slice::from_raw_parts_mut(self.host as *mut T, len)
+    }
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        unsafe { ty_free_host(self.host) };
+    }
+}
+
+// SAFETY: same reasoning as DeviceBuf — pinned host memory is a process-wide
+// handle, and `host_slice_mut` is `&mut`, so Rust still forbids concurrent
+// mutable access.
+unsafe impl Send for PinnedBuf {}
+unsafe impl Sync for PinnedBuf {}
+
+pub fn memcpy_async(
+    dst: *mut c_void,
+    src: *const c_void,
+    bytes: usize,
+    kind: i32,
+    s: &Stream,
+) -> CudaResult<()> {
+    let rc = unsafe { ty_memcpy_async(dst, src, bytes, kind, s.as_ptr()) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+/// Raw device -> host copy of an arbitrary range (used by the capture hooks).
+///
+/// # Safety
+/// `src` must point at `bytes` readable device bytes and `dst` at that much
+/// writable host memory.
+pub unsafe fn device_to_host(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32 {
+    ty_device_to_host(dst, src, bytes)
+}
+
+/// Zero (or fill) a device range. Used to reset one sequence slot's state
+/// without touching the others.
+pub fn memset(dst: *mut c_void, value: i32, bytes: usize) -> CudaResult<()> {
+    let rc = unsafe { ty_memset(dst, value, bytes) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+/// Sum `n` floats on the device; used for bandwidth probes.
+pub fn sum_f32(x: *const f32, out: *mut f32, n: usize, s: &Stream) -> CudaResult<()> {
+    let rc = unsafe { ty_sum_f32(x, out, n, s.as_ptr()) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+// ---- bf16 helpers (host side) -------------------------------------------
+
+/// bf16 -> f32 (bf16 is the top 16 bits of an f32).
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// f32 -> bf16, round-to-nearest-even.
+pub fn f32_to_bf16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let rounding_bias = 0x7fff + ((b >> 16) & 1);
+    ((b + rounding_bias) >> 16) as u16
+}

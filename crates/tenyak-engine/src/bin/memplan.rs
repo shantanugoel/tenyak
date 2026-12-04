@@ -1,0 +1,107 @@
+//! Prints the engine's memory plan for a config: weights, per-sequence state,
+//! activation workspace, and how many concurrent full-context streams fit.
+//!
+//! Needs only `config.json`, so it can be run before the weights finish
+//! downloading.
+//!
+//! Run with:
+//!   ./target/release/memplan models/qwen4-35b-a3b [--slots 8] [--len 32768] [--tokens 2048]
+
+use std::path::Path;
+
+use tenyak_cuda::{device_info, Stream};
+use tenyak_engine::state::StatePool;
+use tenyak_engine::workspace::Workspace;
+use tenyak_model::{Config, ModelStore};
+
+fn gib(b: u64) -> f64 {
+    b as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let model_dir = Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b"));
+    let mut slots = 8usize;
+    let mut max_len = 32768usize;
+    let mut max_tokens = 2048usize;
+    let mut i = 2;
+    while i + 1 < args.len() {
+        match args[i].as_str() {
+            "--slots" => slots = args[i + 1].parse().unwrap(),
+            "--len" => max_len = args[i + 1].parse().unwrap(),
+            "--tokens" => max_tokens = args[i + 1].parse().unwrap(),
+            _ => {}
+        }
+        i += 2;
+    }
+
+    let cfg = Config::load(model_dir).expect("config");
+    let tc = &cfg.text_config;
+    let info = device_info().expect("device");
+    println!("device: {} ({} MiB), {} SMs", info.name, info.total_mem >> 20, info.sm_count);
+
+    println!(
+        "config: {} layers ({} DeltaNet, {} QSA), hidden {}, hc {}x{}, vocab {}, {} experts top-{}",
+        tc.num_hidden_layers,
+        (0..tc.num_hidden_layers).filter(|&l| !tc.is_full_attention(l)).count(),
+        (0..tc.num_hidden_layers).filter(|&l| tc.is_full_attention(l)).count(),
+        tc.hidden_size,
+        tc.hc_count,
+        tc.hc_lowrank,
+        tc.vocab_size,
+        tc.num_experts,
+        tc.num_experts_per_tok
+    );
+
+    // weights, if the store can be opened (all shards present)
+    let (weight_bytes, ngram_bytes) = match ModelStore::open(model_dir) {
+        Ok(s) => (s.warmable_bytes(), s.ngram_bytes()),
+        Err(e) => {
+            println!("(weights not fully present: {e})");
+            (0, 0)
+        }
+    };
+    if weight_bytes > 0 {
+        println!(
+            "weights: {:.1} GiB resident (experts + dense), n-gram table {:.1} GiB streamed, total params {:.2}B",
+            gib(weight_bytes),
+            gib(ngram_bytes),
+            (weight_bytes + ngram_bytes) as f64 / 2.0 / 1e9
+        );
+    }
+
+    let _s = Stream::new().expect("stream");
+    let state = StatePool::new(tc, slots, max_len).expect("state pool");
+    let ws = Workspace::new(tc, max_tokens, 1).expect("workspace");
+    let (fixed, per_token) = state.per_slot_bytes();
+    println!(
+        "state: {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
+        slots,
+        max_len,
+        gib(state.device_bytes() as u64),
+        fixed as f64 / (1024.0 * 1024.0),
+        per_token as f64 / 1024.0
+    );
+    println!(
+        "workspace: {} tokens = {:.2} GiB",
+        max_tokens,
+        gib(ws.device_bytes() as u64)
+    );
+
+    let total_mem = info.total_mem as u64;
+    let used = weight_bytes + state.device_bytes() as u64 + ws.device_bytes() as u64;
+    let headroom = total_mem.saturating_sub(used);
+    println!(
+        "total {:.1} GiB, planned {:.1} GiB, headroom {:.1} GiB",
+        gib(total_mem),
+        gib(used),
+        gib(headroom)
+    );
+    if per_token > 0 && weight_bytes > 0 {
+        let extra_seqs = headroom as usize / (fixed + per_token * max_len);
+        println!(
+            "with this plan, {} more full-context ({}-token) sequences fit",
+            extra_seqs, max_len
+        );
+    }
+}

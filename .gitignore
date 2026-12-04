@@ -1,0 +1,9 @@
+# scratch / research artifacts (safe to delete)
+tmp/
+
+# model weights (113 GB, downloaded from Hugging Face)
+models/
+
+# rust / build output
+target/
+*.safetensors

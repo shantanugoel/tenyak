@@ -1,0 +1,22 @@
+[package]
+name = "tenyak-tokenizer"
+version = "0.1.0"
+edition = "2021"
+description = "Qwen4 tokenizer: tiktoken BPE + the Qwen4 chat encoding protocol"
+
+[dependencies]
+# Same regex engine tiktoken itself uses, so the pre-tokenizer splits text
+# byte-for-byte like the reference implementation.
+fancy-regex = "0.14"
+serde = { version = "1", features = ["derive"] }
+# `preserve_order` keeps JSON object key order, which the reference protocol
+# depends on when it re-serializes tool schemas.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lib]
+name = "tenyak_tokenizer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tenyak-tokenize"
+path = "src/bin/tenyak-tokenize.rs"

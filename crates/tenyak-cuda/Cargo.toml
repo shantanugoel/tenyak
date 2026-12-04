@@ -1,0 +1,33 @@
+[package]
+name = "tenyak-cuda"
+version = "0.1.0"
+edition = "2021"
+description = "Thin Rust FFI over the tenyak CUDA kernels and cuBLASLt"
+
+[dependencies]
+memmap2 = "0.9"
+libc = "0.2"
+
+[lib]
+name = "tenyak_cuda"
+path = "src/lib.rs"
+
+[[bin]]
+name = "smoke"
+path = "src/bin/smoke.rs"
+
+[[bin]]
+name = "zerocopy"
+path = "src/bin/zerocopy.rs"
+
+[[bin]]
+name = "tiers"
+path = "src/bin/tiers.rs"
+
+[[bin]]
+name = "opstest"
+path = "src/bin/opstest.rs"
+
+[[bin]]
+name = "pletest"
+path = "src/bin/pletest.rs"

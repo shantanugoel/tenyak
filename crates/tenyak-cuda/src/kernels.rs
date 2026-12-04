@@ -1,0 +1,424 @@
+//! FFI over the GDN, QSA and MoE kernels (`kernels/tenyak_gdn.cu`,
+//! `kernels/tenyak_qsa.cu`, `kernels/tenyak_moe.cu`).
+//!
+//! Layouts and preconditions are documented at the top of each `.cu` file; the
+//! wrappers here only add the Rust signatures.
+
+use std::os::raw::{c_int, c_void};
+
+use crate::{CudaResult, Stream};
+
+extern "C" {
+    // ---- GDN -----------------------------------------------------------
+    fn ty_gdn_chunk_workspace_bytes(t: c_int) -> usize;
+    fn ty_gdn_chunk(
+        q_raw: *const c_void,
+        k_raw: *const c_void,
+        v_raw: *const c_void,
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        slot: *const c_int,
+        state: *mut f32,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        hk: c_int,
+        hv: c_int,
+        dk: c_int,
+        dv: c_int,
+        chunk_size: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_gdn_recurrent(
+        q_raw: *const c_void,
+        k_raw: *const c_void,
+        v_raw: *const c_void,
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        slot: *const c_int,
+        state: *mut f32,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        hk: c_int,
+        hv: c_int,
+        dk: c_int,
+        dv: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_gdn_norm_gated(
+        x: *const c_void,
+        w: *const c_void,
+        gate: *const c_void,
+        out: *mut c_void,
+        rows: c_int,
+        dim: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    // ---- QSA -----------------------------------------------------------
+    fn ty_qsa_norm_heads(
+        x: *const c_void,
+        w: *const c_void,
+        out: *mut c_void,
+        t: c_int,
+        h: c_int,
+        d: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_qsa_rope_qk(
+        q: *mut c_void,
+        k: *mut c_void,
+        cos_tab: *const f32,
+        sin_tab: *const f32,
+        pos: *const c_int,
+        t: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        rotary_dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_qsa_indexer_workspace(t: c_int, s: c_int, max_groups: c_int, bytes: *mut usize) -> c_int;
+    fn ty_qsa_indexer(
+        qk_raw: *const c_void,
+        q_norm_w: *const c_void,
+        k_norm_w: *const c_void,
+        cos_tab: *const f32,
+        sin_tab: *const f32,
+        slot: *const c_int,
+        pos: *const c_int,
+        idx_k_cache: *mut c_void,
+        idx_tail_k: *mut c_void,
+        idx_tail_pos: *mut c_int,
+        idx_tail_len: *mut c_int,
+        idx_ngroups: *mut c_int,
+        out_idx: *mut c_int,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        s: c_int,
+        max_groups: c_int,
+        hq_idx: c_int,
+        hkv_idx: c_int,
+        d_idx: c_int,
+        rotary_dim: c_int,
+        budget: c_int,
+        compress_ratio: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_qsa_attention(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out_idx: *const c_int,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        slot: *const c_int,
+        pos: *const c_int,
+        kv_len: *mut c_int,
+        out: *mut c_void,
+        t: c_int,
+        s: c_int,
+        max_len: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        w: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    // ---- MoE -----------------------------------------------------------
+    fn ty_moe_route(
+        logits: *const c_void,
+        weights: *mut f32,
+        weights_bf16: *mut c_void,
+        indices: *mut c_int,
+        t: c_int,
+        e: c_int,
+        k: c_int,
+        norm_topk_prob: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_moe_workspace_bytes(t: c_int, e: c_int, k: c_int, h: c_int, i: c_int) -> usize;
+    fn ty_moe_experts(
+        x: *const c_void,
+        weights_bf16: *const c_void,
+        indices: *const c_int,
+        gate_up_proj: *const c_void,
+        down_proj: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        e: c_int,
+        k: c_int,
+        h: c_int,
+        i: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+}
+
+fn check(rc: c_int) -> CudaResult<()> {
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- GDN
+
+pub fn gdn_chunk_workspace_bytes(t: usize) -> usize {
+    unsafe { ty_gdn_chunk_workspace_bytes(t as c_int) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_chunk(
+    s: &Stream,
+    q_raw: *const c_void,
+    k_raw: *const c_void,
+    v_raw: *const c_void,
+    a: *const c_void,
+    b: *const c_void,
+    a_log: *const f32,
+    dt_bias: *const f32,
+    slot: *const i32,
+    state: *mut f32,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+    chunk_size: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_gdn_chunk(
+            q_raw, k_raw, v_raw, a, b, a_log, dt_bias, slot, state, out, workspace,
+            workspace_bytes, t as c_int, hk as c_int, hv as c_int, dk as c_int, dv as c_int,
+            chunk_size as c_int, s.as_ptr(),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recurrent(
+    s: &Stream,
+    q_raw: *const c_void,
+    k_raw: *const c_void,
+    v_raw: *const c_void,
+    a: *const c_void,
+    b: *const c_void,
+    a_log: *const f32,
+    dt_bias: *const f32,
+    slot: *const i32,
+    state: *mut f32,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_gdn_recurrent(
+            q_raw, k_raw, v_raw, a, b, a_log, dt_bias, slot, state, out, workspace,
+            workspace_bytes, t as c_int, hk as c_int, hv as c_int, dk as c_int, dv as c_int,
+            s.as_ptr(),
+        )
+    })
+}
+
+/// `out = x * rsqrt(mean(x^2)+eps) * w * silu(gate)`, with `w` used directly.
+pub fn gdn_norm_gated(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    gate: *const c_void,
+    out: *mut c_void,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_gdn_norm_gated(x, w, gate, out, rows as c_int, dim as c_int, eps, s.as_ptr())
+    })
+}
+
+// ---------------------------------------------------------------- QSA
+
+/// Per-head RMSNorm with `1 + w` over `[T, H, D]`.
+pub fn qsa_norm_heads(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    out: *mut c_void,
+    t: usize,
+    h: usize,
+    d: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe { ty_qsa_norm_heads(x, w, out, t as c_int, h as c_int, d as c_int, eps, s.as_ptr()) })
+}
+
+/// In-place partial RoPE on q and k.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_rope_qk(
+    s: &Stream,
+    q: *mut c_void,
+    k: *mut c_void,
+    cos_tab: *const f32,
+    sin_tab: *const f32,
+    pos: *const i32,
+    t: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    rotary_dim: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_rope_qk(
+            q, k, cos_tab, sin_tab, pos, t as c_int, hq as c_int, hkv as c_int, d as c_int,
+            rotary_dim as c_int, s.as_ptr(),
+        )
+    })
+}
+
+pub fn qsa_indexer_workspace_bytes(t: usize, s: usize, max_groups: usize) -> usize {
+    let mut b = 0usize;
+    unsafe { ty_qsa_indexer_workspace(t as c_int, s as c_int, max_groups as c_int, &mut b) };
+    b
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_indexer(
+    s: &Stream,
+    qk_raw: *const c_void,
+    q_norm_w: *const c_void,
+    k_norm_w: *const c_void,
+    cos_tab: *const f32,
+    sin_tab: *const f32,
+    slot: *const i32,
+    pos: *const i32,
+    idx_k_cache: *mut c_void,
+    idx_tail_k: *mut c_void,
+    idx_tail_pos: *mut i32,
+    idx_tail_len: *mut i32,
+    idx_ngroups: *mut i32,
+    out_idx: *mut i32,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    slots: usize,
+    max_groups: usize,
+    hq_idx: usize,
+    hkv_idx: usize,
+    d_idx: usize,
+    rotary_dim: usize,
+    budget: usize,
+    compress_ratio: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_indexer(
+            qk_raw, q_norm_w, k_norm_w, cos_tab, sin_tab, slot, pos, idx_k_cache, idx_tail_k,
+            idx_tail_pos, idx_tail_len, idx_ngroups, out_idx, workspace, workspace_bytes,
+            t as c_int, slots as c_int, max_groups as c_int, hq_idx as c_int, hkv_idx as c_int,
+            d_idx as c_int, rotary_dim as c_int, budget as c_int, compress_ratio as c_int, eps,
+            s.as_ptr(),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attention(
+    s: &Stream,
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out_idx: *const i32,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    slot: *const i32,
+    pos: *const i32,
+    kv_len: *mut i32,
+    out: *mut c_void,
+    t: usize,
+    slots: usize,
+    max_len: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_attention(
+            q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
+            slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
+            s.as_ptr(),
+        )
+    })
+}
+
+// ---------------------------------------------------------------- MoE
+
+pub fn moe_route(
+    s: &Stream,
+    logits: *const c_void,
+    weights: *mut f32,
+    weights_bf16: *mut c_void,
+    indices: *mut i32,
+    t: usize,
+    e: usize,
+    k: usize,
+    norm_topk_prob: bool,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_moe_route(
+            logits, weights, weights_bf16, indices, t as c_int, e as c_int, k as c_int,
+            norm_topk_prob as c_int, s.as_ptr(),
+        )
+    })
+}
+
+pub fn moe_workspace_bytes(t: usize, e: usize, k: usize, h: usize, i: usize) -> usize {
+    unsafe { ty_moe_workspace_bytes(t as c_int, e as c_int, k as c_int, h as c_int, i as c_int) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts(
+    s: &Stream,
+    x: *const c_void,
+    weights_bf16: *const c_void,
+    indices: *const c_int,
+    gate_up_proj: *const c_void,
+    down_proj: *const c_void,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    e: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_moe_experts(
+            x, weights_bf16, indices, gate_up_proj, down_proj, out, workspace, workspace_bytes,
+            t as c_int, e as c_int, k as c_int, h as c_int, i as c_int, s.as_ptr(),
+        )
+    })
+}
