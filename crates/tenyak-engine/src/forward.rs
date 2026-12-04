@@ -36,6 +36,13 @@ use crate::state::{QsaState, StatePool};
 use crate::weights::{GdnWeights, MoeWeights, QsaWeights, Weights};
 use crate::workspace::Workspace;
 
+/// Longest DeltaNet segment that still takes the recurrent kernel.
+///
+/// The chunked kernel pads to C=64 tokens, so above this the padding is a
+/// smaller fraction of the work and the chunked path's parallelism wins.  An MTP
+/// verify (k+1 rows of one slot) and a plain decode step are both well under it.
+const GDN_RECURRENT_MAX_ROWS: usize = 16;
+
 fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
     unsafe { (p as *mut u8).add(bytes) as *mut c_void }
 }
@@ -1221,10 +1228,17 @@ impl Engine {
         let slot_ptr = self.ws.slots.as_ptr() as *const i32;
 
         // One launch for the whole batch: both kernels build their segments from
-        // the per-token slot ids and walk each segment in order.  A batch made
-        // only of single-token steps (decode) takes the recurrent path; anything
-        // with a longer run takes the chunked one.
-        if groups.len() == t {
+        // the per-token slot ids and walk each segment in order.
+        //
+        // The recurrent path is not only for single-token decode.  The chunked
+        // kernel pads every segment to C=64 tokens and runs one block per SM, so
+        // a short segment pays for 64 rows of work.  That is exactly an MTP
+        // verify: k+1 rows of one slot, which under `groups.len() == t` took the
+        // chunked path for all 30 DeltaNet layers.  The recurrent kernel walks
+        // any segment length row by row, so it is the right choice whenever the
+        // longest segment is short.
+        let max_seg = groups.iter().map(|g| g.len).max().unwrap_or(0);
+        if max_seg <= GDN_RECURRENT_MAX_ROWS {
             kernels::gdn_recurrent(
                 s,
                 self.ws.gdn_q.as_ptr() as *const c_void,
