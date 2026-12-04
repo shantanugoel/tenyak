@@ -519,11 +519,13 @@ fix it or document it with the number.
 
 ## Tier 4 — correctness hygiene
 
-### 9. `decodecheck` 410/414
+### 9. `decodecheck` 411/414
 
-The four misses are all tiny-magnitude DeltaNet tensors at decode steps:
-`step.0.deltanet.2.norm_out`, `step.7.deltanet.2.core`,
-`step.7.deltanet.2.norm_out`, `step.7.deltanet.2.out`. `decodecheck` has no
+The three misses are all tiny-magnitude DeltaNet tensors at decode steps:
+`step.7.deltanet.2.core`, `step.7.deltanet.2.norm_out`,
+`step.7.deltanet.2.out`.  (`step.0.deltanet.2.norm_out` was the fourth until
+cuBLASLt's split-K reduction was forced to fp32: its error fell 1.24e-3 ->
+3.46e-4 and step.7's core error 2.93e-6 -> 2.08e-6.) `decodecheck` has no
 two-run flip treatment, so it cannot distinguish a real kernel error from a
 router/indexer tie-flip accumulated over steps.
 

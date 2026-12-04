@@ -49,15 +49,16 @@ The bar that must not regress:
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
 | `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
 | `nvfp4test` | 82 checks |
-| `decodecheck` | 414 checks, **4 known failures** |
+| `decodecheck` | 414 checks, **3 known failures** |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
 
-`decodecheck`'s four failures are tiny-magnitude DeltaNet tensors at decode
+`decodecheck`'s three failures are tiny-magnitude DeltaNet tensors at decode
 steps, and it has no two-run flip treatment, so it cannot distinguish a real
 kernel error from a router/indexer tie-flip accumulated over steps. They are
-`step.0.deltanet.2.norm_out`, `step.7.deltanet.2.core`,
-`step.7.deltanet.2.norm_out`, `step.7.deltanet.2.out` — **exactly these four and
-no more**.
+`step.7.deltanet.2.core`, `step.7.deltanet.2.norm_out`,
+`step.7.deltanet.2.out` — **exactly these three and no more**.  (A fourth,
+`step.0.deltanet.2.norm_out`, was cuBLASLt rounding small-m outputs twice; it
+passed once the split-K reduction was forced to fp32 — see `ltcheck`.)
 
 ## Serve
 
