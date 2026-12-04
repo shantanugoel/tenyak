@@ -23,7 +23,7 @@ T=./target/release
 run_1m() {
   echo "=== 1 stream, 1,048,576 context ==="
   TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM=1 tools/gpu --exclusive \
-    $T/ctxbench "$MODEL" --slots 1 --len 1048576 --chunk 2048 --decode 32 --repeat 1 \
+    $T/ctxbench "$MODEL" --slots 1 --len 1048576 --chunk 4096 --decode 32 --repeat 1 \
     > tmp/logs/long-1m.log 2>&1
   echo "  exit $?  log tmp/logs/long-1m.log"
   grep -E 'prefill 1 x|decode |first chunk' tmp/logs/long-1m.log
@@ -36,7 +36,7 @@ run_4x512k() {
   # plan.  It is also the run most likely to fail on memory pressure, so the
   # exit status is reported rather than assumed.
   TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM=1 tools/gpu --exclusive \
-    $T/ctxbench "$MODEL" --slots 4 --len 524288 --chunk 2048 --decode 32 --repeat 1 \
+    $T/ctxbench "$MODEL" --slots 4 --len 524288 --chunk 4096 --decode 32 --repeat 1 \
     > tmp/logs/long-4x512k.log 2>&1
   local rc=$?
   echo "  exit $rc  log tmp/logs/long-4x512k.log"

@@ -117,6 +117,25 @@ layers, which is ~3 ms at 222 GB/s — and decode measures 16.3 ms, so there is
 still ~5× of headroom. Prefill re-reads that set once per query-block, and a
 2048-query chunk at 1M is 2.09 s of indexer.
 
+### Prefill chunk size: 4096 is the optimum, measured
+
+A prefill chunk of `T` tokens touches roughly `256 * (1 - (1 - 8/256)^T)` distinct
+experts, so per *token* the expert weight traffic falls as `1/T` until all 256 are
+touched — which happens by `T ~ 128`. Bigger chunks are therefore better, until
+the chunk becomes compute-bound instead. Measured, 65,536 context, warm, GPUPROF:
+
+| chunk | prefill tok/s |
+|---|---|
+| 512 | 1447.2 |
+| 1024 | 1679.0 |
+| 2048 | 1762.7 |
+| **4096** | **1843.4** |
+| 8192 | 1801.4 |
+
+4096 is the optimum and is +4.6% over the 2048 that was the default. At 8192 the
+chunk goes compute-bound (64 TFLOP per chunk) and falls back. The cost is
+workspace: 0.92 GiB at 4096 rows against 0.46 GiB at 2048.
+
 ### Prefill was I/O-bound on the n-gram table, not on compute
 
 Each token gathers 16 rows of 128 bf16 = 256 B at uniformly random offsets
