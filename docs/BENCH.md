@@ -10,7 +10,7 @@ Reproduce:
 
 ```bash
 export PATH=/usr/local/cuda-13.0/bin:$PATH
-export TENYAK_KERNEL_DIR=$PWD/tmp/kernels-frozen
+export TENYAK_KERNEL_DIR=$PWD/kernels
 export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_moe.cu,tenyak_vision.cu
 cargo build --release -p tenyak-cuda -p tenyak-engine
 ```
@@ -72,9 +72,30 @@ An NVFP4 KV cache would cut the 20,480 B/token to ~5,760 B/token (4-bit plus a
 per-16-element scale), giving roughly 6.25 KiB/token overall and about **8 streams
 at 1M** and **16 at 512k**. That is a projection; NVFP4 KV is not implemented.
 
+## Vision tower
+
+Measured with `visioncheck --bench-grid H,W --bench-iters 30`: idle GPU, warm
+second pass, best of 30. Host input prep is 0.4 ms; the rest is device time.
+
+| resolution | patches | merged tokens | ms/image |
+|---|---|---|---|
+| 640×480 | 1,200 | 300 | **55.2** |
+| 1024×768 | 3,072 | 768 | 274.9 |
+| 1024×1024 | 4,096 | 1,024 | 426.6 |
+| 2048×1152 | 9,216 | 2,304 | 2,094.1 |
+
+At 640×480 that is ~1.18 TFLOP in 54.7 ms of device time, or ~21.7 TFLOP/s
+overall. **The attention kernel is the bottleneck and is not yet tuned:** 33–35 ms
+of the 55 ms (60–64%), running at ~5 TFLOP/s against ~53 TFLOP/s for the
+cuBLASLt GEMMs, because it uses FMA rather than tensor cores. It is O(P²), so it
+reaches ~93% of the total at 2048×1152. Tensor-core attention is the obvious next
+optimisation and has not been attempted.
+
 ## Not yet measured
 
 - No comparison against vLLM, SGLang or TokenSpeed on this machine.
 - No 512k or 1M context run (memory plan verified, throughput not).
 - No MTP speculative decoding (in progress).
-- No vision tower (in progress).
+- No end-to-end image+text generation run: the vision tower is verified
+  stage-by-stage and its embeddings splice into the embedding matrix correctly
+  (`visionfwd`, 300/300 rows bit-identical), but no VQA prompt has been decoded.
