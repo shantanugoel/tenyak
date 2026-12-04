@@ -57,6 +57,15 @@ extern "C" {
         hc: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_hc_mix_reduce_sigmoid(
+        w: *const c_void,
+        normed: *const c_void,
+        out: *mut c_void,
+        rows: c_int,
+        dim: c_int,
+        hc: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_hc_mix_reduce(
         w: *const c_void,
         normed: *const c_void,
@@ -348,6 +357,28 @@ pub fn repeat_streams(
 
 /// `mixed[t, h] = mean_c( w[t, c, h] * normed[t, c, h] )` — the hyper-connection
 /// input mix, where `w` and `normed` are `[rows, hc, dim]`.
+pub fn hc_mix_reduce_sigmoid(
+    s: &Stream,
+    w: *const c_void,
+    normed: *const c_void,
+    out: *mut c_void,
+    rows: usize,
+    dim: usize,
+    hc: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_hc_mix_reduce_sigmoid(
+            w,
+            normed,
+            out,
+            rows as c_int,
+            dim as c_int,
+            hc as c_int,
+            s.as_ptr(),
+        )
+    })
+}
+
 pub fn hc_mix_reduce(
     s: &Stream,
     w: *const c_void,

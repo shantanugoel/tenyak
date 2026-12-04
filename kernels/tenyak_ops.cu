@@ -275,6 +275,47 @@ __global__ void k_hc_mix_reduce(const bf16 *__restrict__ w,
     }
 }
 
+// Fused `sigmoid` + `hc_mix_reduce`.
+//
+// These were two kernels over [rows, dim*hc]: one applying sigmoid in place to
+// `w`, one reducing it against `normed`.  Together they moved 3 x rows*dim*hc
+// bf16, and the hyper-connection runs twice per layer over 40 layers, so the
+// pair was ~5.4 GB of pure elementwise traffic per 2048-token chunk -- about
+// half of the whole hyper-conn stage.  Fusing removes one full read+write.
+//
+// The rounding is preserved exactly: sigmoid is computed in fp32 and rounded to
+// bf16 before it multiplies `normed`, and the product is rounded to bf16 before
+// it accumulates, matching `k_sigmoid` followed by `k_hc_mix_reduce`.
+__global__ void k_hc_mix_reduce_sigmoid(const bf16 *__restrict__ w,
+                                        const bf16 *__restrict__ normed,
+                                        bf16 *__restrict__ out, int rows, int dim, int hc) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const bf16 *wr = w + (size_t)r * dim * hc;
+    const bf16 *nr = normed + (size_t)r * dim * hc;
+    bf16 *orow = out + (size_t)r * dim;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float acc = 0.f;
+        for (int c = 0; c < hc; ++c) {
+            const size_t k = (size_t)c * dim + i;
+            const bf16 gate = to_b(1.f / (1.f + expf(-to_f(wr[k]))));
+            bf16 prod = to_b(to_f(gate) * to_f(nr[k]));
+            acc += to_f(prod);
+        }
+        orow[i] = to_b(acc / (float)hc);
+    }
+}
+
+extern "C" int ty_hc_mix_reduce_sigmoid(const void *w, const void *normed, void *out,
+                                        int rows, int dim, int hc, void *stream) {
+    int threads = dim < 1024 ? ((dim + 31) / 32) * 32 : 1024;
+    if (threads < 32) threads = 32;
+    k_hc_mix_reduce_sigmoid<<<rows, threads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)w, (const bf16 *)normed, (bf16 *)out, rows, dim, hc);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
 extern "C" int ty_hc_mix_reduce(const void *w, const void *normed, void *out,
                                 int rows, int dim, int hc, void *stream) {
     int threads = dim < 1024 ? ((dim + 31) / 32) * 32 : 1024;

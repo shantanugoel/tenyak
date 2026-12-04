@@ -49,9 +49,11 @@ pub fn hyper_connection(
         .map_err(|e| format!("hc silu: {e}"))?;
     lt.gemm_bf16_raw(s, lowrank as *const c_void, w_up as *const c_void, mix_w, t, hdim, low)
         .map_err(|e| format!("hc up: {e}"))?;
-    ops::sigmoid(s, mix_w, t * hdim).map_err(|e| format!("hc sigmoid: {e}"))?;
-    ops::hc_mix_reduce(s, mix_w as *const c_void, normed as *const c_void, mixed, t, h, hc_count)
-        .map_err(|e| format!("hc mix: {e}"))?;
+    // Fused: the sigmoid and the stream reduction were two passes over
+    // [T, hc_count * hidden], which at 80 calls per forward was ~5.4 GB of pure
+    // elementwise traffic per 2048-token chunk -- about half the stage.
+    ops::hc_mix_reduce_sigmoid(s, mix_w as *const c_void, normed as *const c_void, mixed, t, h, hc_count)
+        .map_err(|e| format!("hc mix+sigmoid: {e}"))?;
     if let Some(inject) = hc.inject {
         let w_inj = store.device_ptr(inject)?;
         lt.gemm_bf16_raw(s, normed as *const c_void, w_inj as *const c_void, inj, t, hc_count, hdim)
