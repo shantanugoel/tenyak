@@ -282,7 +282,10 @@ impl Engine {
             cfg.hidden_size,
             cfg.moe_intermediate_size,
         );
-        let gdn_bytes = kernels::gdn_chunk_workspace_bytes(max_tokens);
+        // The chunk path's pre-pass writes 10*C scales and two C*C UT matrices
+        // per (chunk, value head), so the workspace is sized by all three.
+        let gdn_bytes =
+            kernels::gdn_chunk_workspace_bytes_ex(max_tokens, cfg.linear_num_value_heads, 64);
         let qsa_bytes = kernels::qsa_indexer_workspace_bytes(max_tokens, slots, state.max_groups);
         let moe_ws = DeviceBuf::new(moe_bytes.max(256)).map_err(|e| format!("moe ws: {e}"))?;
         let gdn_ws = DeviceBuf::new(gdn_bytes.max(256)).map_err(|e| format!("gdn ws: {e}"))?;

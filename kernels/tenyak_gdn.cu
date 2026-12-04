@@ -317,6 +317,144 @@ __device__ __forceinline__ void gdn_cp_async_wait() {
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 }
 
+// Parallel phase of the chunked gated delta rule.
+//
+// Both UT matrices the chunk kernel needs are independent of the value-head
+// block: `k.k^T` scaled (for P3's forward substitution) and `q.k^T` scaled (for
+// P4's intra-chunk attention).  So are the ten per-row scales.  The chunk kernel
+// runs ndv=4 value-head blocks per head and recomputed all of it four times.
+//
+// This computes it once per (chunk, head) into a workspace, which is the split
+// upstream's own `chunk_gated_delta_rule` uses: a parallel phase over chunks,
+// then the sequential state scan.  docs/ADVICE.md §2.2 has the estimate.
+__global__ void __launch_bounds__(GDN_BLK) k_gdn_prepass(
+    const bf16 *__restrict__ q_raw, const bf16 *__restrict__ k_raw,
+    const bf16 *__restrict__ a_in, const bf16 *__restrict__ b_in,
+    const float *__restrict__ A_log, const float *__restrict__ dt_bias,
+    const int *__restrict__ nseg_ptr, const int *__restrict__ seg_slot,
+    const int *__restrict__ seg_start, const int *__restrict__ seg_count,
+    float *__restrict__ aux_out, float *__restrict__ utk_out, float *__restrict__ utq_out,
+    int Hk, int Hv, int Dk, int C, int Hpk, int nchunks) {
+    extern __shared__ char smem_raw[];
+    float *sAux = (float *)smem_raw;              // 10 * C
+    bf16 *sK = (bf16 *)(sAux + 10 * C);           // C * Dk
+    bf16 *sQ = sK + (size_t)C * Dk;               // C * Dk
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nwarps = GDN_BLK >> 5;
+    const int chunk_id = blockIdx.x;
+    const int hv = blockIdx.y;
+    const int hk = hv / Hpk;
+
+    // Which segment and which rows this chunk covers.  One block per
+    // (chunk, head), so the chunk index walks the segments' row ranges.
+    const int nseg = *nseg_ptr;
+    int seg = -1, c0 = 0;
+    {
+        int base = 0;
+        for (int i = 0; i < nseg; ++i) {
+            const int n = seg_count[i];
+            const int nch = (n + C - 1) / C;
+            if (chunk_id < base + nch) { seg = i; c0 = (chunk_id - base) * C; break; }
+            base += nch;
+        }
+    }
+    if (seg < 0) return;
+    const int row0 = seg_start[seg] + c0;
+    const int cn = min(C, seg_count[seg] - c0);
+
+    const size_t qk_stride = (size_t)Hk * Dk;
+    const bf16 *qp = q_raw + (size_t)row0 * qk_stride + (size_t)hk * Dk;
+    const bf16 *kp = k_raw + (size_t)row0 * qk_stride + (size_t)hk * Dk;
+
+    for (int i = tid; i < C * Dk; i += GDN_BLK) {
+        const int t = i / Dk, dk = i - t * Dk;
+        const bool ok = (t < cn);
+        sQ[(size_t)t * Dk + dk] = ok ? qp[(size_t)t * qk_stride + dk] : to_b(0.f);
+        sK[(size_t)t * Dk + dk] = ok ? kp[(size_t)t * qk_stride + dk] : to_b(0.f);
+    }
+    __syncthreads();
+
+    // ---- l2 norm scales, 4 lanes per row
+    {
+        const float negAlog = -expf(A_log[hv]);
+        const float dtb = dt_bias[hv];
+        const int t0 = tid >> 2, step = GDN_BLK >> 2;
+        const int nit = (C + step - 1) / step;
+        for (int it = 0; it < nit; ++it) {
+            const int t = t0 + it * step;
+            float sq = 0.f, sk = 0.f;
+            if (t < C) {
+                for (int dk = (tid & 3); dk < Dk; dk += 4) {
+                    const float vq = to_f(sQ[(size_t)t * Dk + dk]);
+                    const float vk = to_f(sK[(size_t)t * Dk + dk]);
+                    sq += vq * vq;
+                    sk += vk * vk;
+                }
+            }
+            sq += __shfl_xor_sync(0xffffffff, sq, 1);
+            sq += __shfl_xor_sync(0xffffffff, sq, 2);
+            sk += __shfl_xor_sync(0xffffffff, sk, 1);
+            sk += __shfl_xor_sync(0xffffffff, sk, 2);
+            if ((tid & 3) == 0 && t < C) {
+                const bool ok = (t < cn);
+                const float bv = ok ? to_f(b_in[((size_t)row0 + t) * Hv + hv]) : 0.f;
+                const float av = ok ? to_f(a_in[((size_t)row0 + t) * Hv + hv]) : 0.f;
+                sAux[0 * C + t] = rsqrtf(sq + GDN_L2_EPS) * rsqrtf((float)Dk);
+                sAux[1 * C + t] = rsqrtf(sk + GDN_L2_EPS);
+                sAux[2 * C + t] = ok ? sigmoid_f(bv) : 0.f;
+                sAux[3 * C + t] = ok ? negAlog * softplus_f(av + dtb) : 0.f;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float acc = 0.f;
+        for (int t = 0; t < C; ++t) { acc += sAux[3 * C + t]; sAux[4 * C + t] = acc; }
+        sAux[6 * C + 0] = expf(acc);
+    }
+    __syncthreads();
+    for (int t = tid; t < C; t += GDN_BLK) {
+        const float ec = expf(sAux[4 * C + t]);
+        sAux[5 * C + t] = ec;
+        sAux[7 * C + t] = sAux[0 * C + t] * ec;
+        sAux[8 * C + t] = sAux[2 * C + t] * sAux[1 * C + t] * ec;
+        const float cum_last = sAux[4 * C + (C - 1)];
+        sAux[9 * C + t] = sAux[1 * C + t] * expf(cum_last - sAux[4 * C + t]);
+    }
+    __syncthreads();
+
+    // ---- the two scaled UT matrices.
+    //
+    // Built with the same tiled GEMM the chunk kernel used, not a naive loop:
+    // the naive version was the first thing tried and it made the stage 43%
+    // slower, because a plain per-element dot over shared memory loses badly to
+    // the tiled path.
+    float *sUTk = (float *)(sQ + (size_t)C * Dk);
+    gemm_tn_bf16(sK, Dk, sK, Dk, sUTk, C, C, C, Dk);
+    __syncthreads();
+    for (int idx = tid; idx < C * C; idx += GDN_BLK) {
+        const int t = idx / C, sq = idx - t * C;
+        const float pd = (sq <= t) ? __expf(sAux[4 * C + t] - sAux[4 * C + sq]) : 0.f;
+        const float ks = sAux[1 * C + t] * sAux[1 * C + sq];
+        utk_out[((size_t)chunk_id * Hv + hv) * C * C + idx] = sUTk[idx] * (sAux[2 * C + t] * ks * pd);
+    }
+    __syncthreads();
+    gemm_tn_bf16(sQ, Dk, sK, Dk, sUTk, C, C, C, Dk);
+    __syncthreads();
+    for (int idx = tid; idx < C * C; idx += GDN_BLK) {
+        const int t = idx / C, sq = idx - t * C;
+        const float pd = (sq <= t) ? __expf(sAux[4 * C + t] - sAux[4 * C + sq]) : 0.f;
+        utq_out[((size_t)chunk_id * Hv + hv) * C * C + idx] =
+            sUTk[idx] * (sAux[0 * C + t] * sAux[1 * C + sq] * pd);
+    }
+    // ---- the scales, for the chunk kernel
+    float *dst = aux_out + ((size_t)chunk_id * Hv + hv) * 10 * C;
+    for (int i = tid; i < 10 * C; i += GDN_BLK) dst[i] = sAux[i];
+    __syncthreads();
+}
+
 // ---------------------------------------------------------------------------
 // chunked path
 // ---------------------------------------------------------------------------
@@ -340,7 +478,9 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
     const float *__restrict__ dt_bias, const int *__restrict__ nseg_ptr,
     const int *__restrict__ seg_slot, const int *__restrict__ seg_start,
     const int *__restrict__ seg_count, float *__restrict__ state, bf16 *__restrict__ out,
-    int Hk, int Hv, int Dk, int Dv, int C, int ndv, int Hpk, int DKP) {
+    int Hk, int Hv, int Dk, int Dv, int C, int ndv, int Hpk, int DKP,
+    const float *__restrict__ aux_in, const float *__restrict__ utk_in,
+    const float *__restrict__ utq_in) {
     extern __shared__ char smem_raw[];
 
     bf16 *sK = (bf16 *)smem_raw;
@@ -367,6 +507,11 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
         const int nrows = seg_count[seg];
         const int slotid = seg_slot[seg];
         const int dv0 = dvb * DV_BLK;
+        // This block walks every chunk of its segment, so its chunk index within
+        // the whole batch advances with c0 and must match what k_gdn_prepass
+        // wrote.
+        int chunk_base = 0;
+        for (int i = 0; i < seg; ++i) chunk_base += (seg_count[i] + C - 1) / C;
 
         // ---- load the incoming state tile
         {
@@ -447,68 +592,18 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
             gdn_cp_async_wait();
             __syncthreads();
 
-            // l2 norm scales (4 lanes per row, uniform trip count)
+            // The ten per-row scales and both UT matrices are independent of the
+            // value-head block, so k_gdn_prepass computed them once per
+            // (chunk, head) rather than ndv=4 times here.
+            const size_t ch = (size_t)(chunk_base + c0 / C) * Hv + hv;
             {
-                const int t0 = tid >> 2;
-                const int step = GDN_BLK >> 2;
-                const int nit = (C + step - 1) / step;
-                for (int it = 0; it < nit; ++it) {
-                    const int t = t0 + it * step;
-                    float sq = 0.f, sk = 0.f;
-                    if (t < C) {
-                        for (int dk = (tid & 3); dk < Dk; dk += 4) {
-                            const float vq = to_f(sQ[(size_t)t * DKP + dk]);
-                            const float vk = to_f(sK[(size_t)t * DKP + dk]);
-                            sq += vq * vq;
-                            sk += vk * vk;
-                        }
-                    }
-                    sq += __shfl_xor_sync(0xffffffff, sq, 1);
-                    sq += __shfl_xor_sync(0xffffffff, sq, 2);
-                    sk += __shfl_xor_sync(0xffffffff, sk, 1);
-                    sk += __shfl_xor_sync(0xffffffff, sk, 2);
-                    if ((tid & 3) == 0 && t < C) {
-                        // upstream scales the query by Dk^-0.5 right after the l2 norm
-                        sAux[0 * C + t] = rsqrtf(sq + GDN_L2_EPS) * rsqrtf((float)Dk);
-                        sAux[1 * C + t] = rsqrtf(sk + GDN_L2_EPS);
-                    }
-                }
+                const float *src = aux_in + ch * 10 * C;
+                for (int i = tid; i < 10 * C; i += GDN_BLK) sAux[i] = src[i];
             }
-            // cumulative log decay inside the chunk + derived scales
-            if (tid == 0) {
-                float acc = 0.f;
-                for (int t = 0; t < C; ++t) {
-                    acc += sAux[3 * C + t];
-                    sAux[4 * C + t] = acc;
-                }
-                sAux[6 * C + 0] = expf(acc); // chunk decay = exp(cum_decay[C-1])
-            }
-            __syncthreads();
-            for (int t = tid; t < C; t += GDN_BLK) {
-                const float ec = expf(sAux[4 * C + t]);
-                sAux[5 * C + t] = ec;
-                sAux[7 * C + t] = sAux[0 * C + t] * ec;                    // q_mod scale
-                sAux[8 * C + t] = sAux[2 * C + t] * sAux[1 * C + t] * ec;  // decayed k_beta
-                // k_mod scale: kscale * exp(cum_decay[C-1] - cum_decay[t]).
-                // The difference is formed before the exp: exp(cum) may underflow
-                // to 0 for long chunks, and the ratio must not be formed.
-                const float cum_last = sAux[4 * C + (C - 1)];
-                sAux[9 * C + t] = sAux[1 * C + t] * expf(cum_last - sAux[4 * C + t]);
-            }
-            __syncthreads();
-
-            // ---------------- P1: UT matrix  ut[t][s] = (k_beta[t].k[s]) * pd[t][s]
-            gemm_tn_bf16(sK, DKP, sK, DKP, sUT, C, C, C, Dk);
-            __syncthreads();
-            for (int idx = tid; idx < C * C; idx += GDN_BLK) {
-                const int t = idx / C, s = idx - t * C;
-                // __expf: branch free.  expf() lowers to an out-of-line call for
-                // the general range, which dominates this loop (2*C*C calls per
-                // chunk).  The relative error of __expf is ~2 ulp, i.e. far below
-                // the bf16 rounding of the output.
-                const float pd = (s <= t) ? __expf(sAux[4 * C + t] - sAux[4 * C + s]) : 0.f;
-                const float ks = sAux[1 * C + t] * sAux[1 * C + s];
-                sUT[idx] = sUT[idx] * (sAux[2 * C + t] * ks * pd);
+            // ---------------- P1: UT matrix for the forward substitution
+            {
+                const float *src = utk_in + ch * C * C;
+                for (int idx = tid; idx < C * C; idx += GDN_BLK) sUT[idx] = src[idx];
             }
             __syncthreads();
 
@@ -544,18 +639,11 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
             }
 
             // ---------------- P4: out = q_mod @ S_old + intra @ v_new
-            // sUT is dead now -> reuse it for the intra-chunk attention matrix.
-            gemm_tn_bf16(sQ, DKP, sK, DKP, sUT, C, C, C, Dk);
-            __syncthreads();
-            for (int idx = tid; idx < C * C; idx += GDN_BLK) {
-                const int t = idx / C, s = idx - t * C;
-                // __expf: branch free.  expf() lowers to an out-of-line call for
-                // the general range, which dominates this loop (2*C*C calls per
-                // chunk).  The relative error of __expf is ~2 ulp, i.e. far below
-                // the bf16 rounding of the output.
-                const float pd = (s <= t) ? __expf(sAux[4 * C + t] - sAux[4 * C + s]) : 0.f;
-                // q carries qscale[t] (which includes Dk^-0.5), k carries kscale[s]
-                sUT[idx] = sUT[idx] * (sAux[0 * C + t] * sAux[1 * C + s] * pd);
+            // sUT is dead now -> reload it with the intra-chunk attention matrix
+            // the pre-pass computed, rather than rebuilding it here.
+            {
+                const float *src = utq_in + ch * C * C;
+                for (int idx = tid; idx < C * C; idx += GDN_BLK) sUT[idx] = src[idx];
             }
             __syncthreads();
             gemm_nn_bf16<2>(sQ, DKP, sAux + 7 * C, sST, DV_BLK, sOut, DV_BLK, C, DV_BLK, Dk);
@@ -797,7 +885,19 @@ __global__ void __launch_bounds__(256) k_gdn_norm_gated(const bf16 *__restrict__
 extern "C" size_t ty_gdn_workspace_bytes(int T) {
     return sizeof(int) * (size_t)(1 + 3 * T);
 }
-extern "C" size_t ty_gdn_chunk_workspace_bytes(int T) { return ty_gdn_workspace_bytes(T); }
+
+// The chunk path also needs the pre-pass outputs: 10*C scales plus two C*C UT
+// matrices, per (chunk, head).  `chunk_size` and `Hv` are needed to size it, so
+// this is a separate entry point rather than a variant of the recurrent one.
+extern "C" size_t ty_gdn_chunk_workspace_bytes(int T) {
+    return ty_gdn_workspace_bytes(T);
+}
+extern "C" size_t ty_gdn_chunk_workspace_bytes_ex(int T, int Hv, int chunk_size) {
+    const int C = chunk_size;
+    const size_t nchunks = (size_t)((T + C - 1) / C);
+    const size_t per = (size_t)10 * C + 2 * (size_t)C * C;
+    return ty_gdn_workspace_bytes(T) + nchunks * (size_t)Hv * per * sizeof(float);
+}
 
 extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_raw,
                              const void *a, const void *b, const float *A_log,
@@ -839,13 +939,39 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
     k_gdn_scan_slots<<<1, 32, 0, (cudaStream_t)stream>>>(slot, T, nseg, seg_slot, seg_start,
                                                          seg_count);
 
+    // Parallel phase: everything that does not depend on the value-head block.
+    const int nchunks = (T + C - 1) / C;
+    const size_t per = (size_t)10 * C + 2 * (size_t)C * C;
+    float *aux = (float *)((char *)workspace + ty_gdn_workspace_bytes(T));
+    float *utk = aux + (size_t)nchunks * Hv * 10 * C;
+    float *utq = utk + (size_t)nchunks * Hv * C * C;
+    const size_t pre_smem = (size_t)10 * C * sizeof(float) +
+                            (size_t)2 * C * Dk * sizeof(bf16) +
+                            (size_t)C * C * sizeof(float);
+    {
+        static bool pre_attr = false;
+        if (!pre_attr) {
+            TY_CHECK(cudaFuncSetAttribute((const void *)k_gdn_prepass,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                          (int)pre_smem));
+            pre_attr = true;
+        }
+    }
+    dim3 pgrid((unsigned)nchunks, (unsigned)Hv);
+    k_gdn_prepass<<<pgrid, GDN_BLK, pre_smem, (cudaStream_t)stream>>>(
+        (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)a, (const bf16 *)b, A_log,
+        dt_bias, nseg, seg_slot, seg_start, seg_count, aux, utk, utq, Hk, Hv, Dk, C, Hpk,
+        nchunks);
+    TY_CHECK(cudaGetLastError());
+    (void)per;
+
     const long long total = (long long)T * Hv * ndv;
     int grid = (int)(total < 2048 ? total : 2048);
     if (grid < 1) grid = 1;
     k_gdn_chunk<GDN_DV_BLK><<<grid, GDN_BLK, smem, (cudaStream_t)stream>>>(
         (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, (const bf16 *)a,
         (const bf16 *)b, A_log, dt_bias, nseg, seg_slot, seg_start, seg_count, (float *)state,
-        (bf16 *)out, Hk, Hv, Dk, Dv, C, ndv, Hpk, DKP);
+        (bf16 *)out, Hk, Hv, Dk, Dv, C, ndv, Hpk, DKP, aux, utk, utq);
     TY_CHECK(cudaGetLastError());
     return 0;
 }

@@ -11,6 +11,7 @@ use crate::{CudaResult, Stream};
 extern "C" {
     // ---- GDN -----------------------------------------------------------
     fn ty_gdn_chunk_workspace_bytes(t: c_int) -> usize;
+    fn ty_gdn_chunk_workspace_bytes_ex(t: c_int, hv: c_int, chunk_size: c_int) -> usize;
     fn ty_gdn_chunk(
         q_raw: *const c_void,
         k_raw: *const c_void,
@@ -179,6 +180,12 @@ fn check(rc: c_int) -> CudaResult<()> {
 
 pub fn gdn_chunk_workspace_bytes(t: usize) -> usize {
     unsafe { ty_gdn_chunk_workspace_bytes(t as c_int) }
+}
+
+/// Workspace for the chunk path including the pre-pass outputs, which are sized
+/// by (chunks, value heads, chunk size) rather than by `t` alone.
+pub fn gdn_chunk_workspace_bytes_ex(t: usize, hv: usize, chunk_size: usize) -> usize {
+    unsafe { ty_gdn_chunk_workspace_bytes_ex(t as c_int, hv as c_int, chunk_size as c_int) }
 }
 
 #[allow(clippy::too_many_arguments)]
