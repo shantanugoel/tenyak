@@ -863,6 +863,44 @@ fn main() {
                 gp / (vcfg.spatial_merge_size * vcfg.spatial_merge_size) as usize,
                 ms
             );
+            // The attention share at this shape, measured the same way as above.
+            let nh = vcfg.num_heads;
+            let hd = vcfg.hidden_size / nh;
+            let hh = vcfg.hidden_size;
+            let bytes = gp * hh * 2;
+            let q = tenyak_cuda::DeviceBuf::new(bytes * 2).expect("q");
+            let kv = tenyak_cuda::DeviceBuf::new(bytes * 3).expect("kv");
+            let out = tenyak_cuda::DeviceBuf::new(bytes).expect("out");
+            let cu = tenyak_cuda::DeviceBuf::new(16).expect("cu");
+            let cus: Vec<i32> = vec![0, gp as i32];
+            cu.copy_from_host(&cus).expect("cu");
+            q.zero().expect("zero");
+            kv.zero().expect("zero");
+            let iters = 27 * args.bench_iters;
+            for _ in 0..3 {
+                tenyak_cuda::vision::attn_variant(
+                    &stream, q.as_ptr(), q.as_ptr(), kv.as_ptr(), cu.as_ptr(),
+                    out.as_ptr(), gp, nh, hd, 1, gp, 0, 2 * hh, hh, 2 * hh, 2 * hh,
+                    3 * hh, (hd as f32).powf(-0.5), variant,
+                )
+                .expect("attn");
+            }
+            stream.sync().expect("sync");
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                tenyak_cuda::vision::attn_variant(
+                    &stream, q.as_ptr(), q.as_ptr(), kv.as_ptr(), cu.as_ptr(),
+                    out.as_ptr(), gp, nh, hd, 1, gp, 0, 2 * hh, hh, 2 * hh, 2 * hh,
+                    3 * hh, (hd as f32).powf(-0.5), variant,
+                )
+                .expect("attn");
+            }
+            stream.sync().expect("sync");
+            let per = t0.elapsed().as_secs_f64() * 1000.0 / args.bench_iters as f64;
+            println!(
+                "      attention alone, {name}: {per:.2} ms/image = {:.0}% of the total",
+                100.0 * per / ms
+            );
         }
     }
 
