@@ -759,8 +759,9 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
                        // and 44 words, so ldmatrix's 8 rows land on 8 distinct
                        // bank groups (12*r mod 32 for r = 0..7)
 #define MMA_KT 5       // k16 tiles over the padded head dim
-#define MMA_NT 8       // n8 tiles over the VBN keys of one tile
+#define MMA_NT 4       // n8 tiles over the VBN keys of one tile
 #define MMA_OT 9       // n8 tiles over the 72 output dims
+#define MMA_BN 32      // keys per tile
 
 __device__ __forceinline__ uint32_t ty_smem_addr(const void *p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -817,9 +818,9 @@ __device__ __forceinline__ void ty_load_tile(bf16 (*dst)[MMA_LD],
                                               const bf16 *__restrict__ src,
                                               int base, int rows, int col,
                                               int row_stride, int head_off,
-                                              int tid) {
+                                              int tile_rows, int tid) {
     const int per_row = VHEAD_DIM / 8;   // 9 x 16 B per row
-    const int total = VBM * per_row;
+    const int total = tile_rows * per_row;
     for (int i = tid; i < total; i += VTHREADS) {
         int r = i / per_row;
         int g = i - r * per_row;
@@ -833,14 +834,14 @@ __device__ __forceinline__ void ty_load_tile(bf16 (*dst)[MMA_LD],
     }
 }
 
-__global__ __launch_bounds__(VTHREADS) void k_vision_attn_mma(
+__global__ __launch_bounds__(VTHREADS, 4) void k_vision_attn_mma(
     const bf16 *__restrict__ q, const bf16 *__restrict__ k,
     const bf16 *__restrict__ v, const int *__restrict__ cu_seqlens,
     bf16 *__restrict__ out, int heads, int q_col, int q_row, int k_col,
     int k_row, int v_col, int v_row, float scale) {
     __shared__ __align__(16) bf16 Qs[VBM][MMA_LD];
-    __shared__ __align__(16) bf16 Ks[VBN][MMA_LD];
-    __shared__ __align__(16) bf16 Vs[VBN][MMA_LD];
+    __shared__ __align__(16) bf16 Ks[MMA_BN][MMA_LD];
+    __shared__ __align__(16) bf16 Vs[MMA_BN][MMA_LD];
 
     const int seg = blockIdx.z;
     const int head = blockIdx.y;
@@ -881,11 +882,13 @@ __global__ __launch_bounds__(VTHREADS) void k_vision_attn_mma(
     // ---- the MMA pad columns: zero once, the tile loads never touch them ----
     for (int i = tid; i < VBM; i += VTHREADS) {
         *reinterpret_cast<uint4 *>(&Qs[i][VHEAD_DIM]) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4 *>(&Ks[i][VHEAD_DIM]) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4 *>(&Vs[i][VHEAD_DIM]) = make_uint4(0, 0, 0, 0);
+        if (i < MMA_BN) {
+            *reinterpret_cast<uint4 *>(&Ks[i][VHEAD_DIM]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&Vs[i][VHEAD_DIM]) = make_uint4(0, 0, 0, 0);
+        }
     }
 
-    ty_load_tile(Qs, q, q0, nq, q_col, q_row, head_off, tid);
+    ty_load_tile(Qs, q, q0, nq, q_col, q_row, head_off, VBM, tid);
     __syncthreads();
 
     // ---- the Q fragments stay in registers for the whole segment ----
@@ -906,12 +909,15 @@ __global__ __launch_bounds__(VTHREADS) void k_vision_attn_mma(
     float m_i[2] = {-INFINITY, -INFINITY};
     float l_i[2] = {0.f, 0.f};
     const int mykey = 2 * (lane & 3);   // this thread's first key in an n8 tile
+    // The softmax runs in base 2: exp(x) = exp2(x * log2 e), so log2(e) is
+    // folded into the score scale and every exponential becomes one MUFU.EX2.
+    scale *= 1.4426950408889634f;
 
-    for (int kt = 0; kt < seg_len; kt += VBN) {
-        const int kc = min(VBN, seg_len - kt);
+    for (int kt = 0; kt < seg_len; kt += MMA_BN) {
+        const int kc = min(MMA_BN, seg_len - kt);
 
-        ty_load_tile(Ks, k, seg_start + kt, kc, k_col, k_row, head_off, tid);
-        ty_load_tile(Vs, v, seg_start + kt, kc, v_col, v_row, head_off, tid);
+        ty_load_tile(Ks, k, seg_start + kt, kc, k_col, k_row, head_off, MMA_BN, tid);
+        ty_load_tile(Vs, v, seg_start + kt, kc, v_col, v_row, head_off, MMA_BN, tid);
         __syncthreads();
 
         // ---- scores: S[16 x 64] = scale * Q K^T ----
@@ -962,7 +968,7 @@ __global__ __launch_bounds__(VTHREADS) void k_vision_attn_mma(
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             float newm = fmaxf(m_i[r], tmax[r]);
-            corr[r] = (m_i[r] == -INFINITY) ? 0.f : expf(m_i[r] - newm);
+            corr[r] = (m_i[r] == -INFINITY) ? 0.f : exp2f(m_i[r] - newm);
             m_i[r] = newm;
         }
 
@@ -972,7 +978,7 @@ __global__ __launch_bounds__(VTHREADS) void k_vision_attn_mma(
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 float p = (8 * j + mykey + (e & 1) < kc)
-                              ? expf(s[j][e] - m_i[e >> 1])
+                              ? exp2f(s[j][e] - m_i[e >> 1])
                               : 0.f;
                 s[j][e] = p;
                 tsum[e >> 1] += p;
@@ -999,7 +1005,7 @@ __global__ __launch_bounds__(VTHREADS) void k_vision_attn_mma(
         // The A fragment for keys 16m..16m+15 is exactly the C fragments of
         // n8 tiles 2m and 2m+1, so P never leaves registers.
 #pragma unroll
-        for (int m = 0; m < VBN / 16; ++m) {
+        for (int m = 0; m < MMA_BN / 16; ++m) {
             uint32_t pf[4];
             pf[0] = ty_pack2(s[2 * m][0], s[2 * m][1]);       // A[g][2t]
             pf[1] = ty_pack2(s[2 * m][2], s[2 * m][3]);       // A[g+8][2t]
