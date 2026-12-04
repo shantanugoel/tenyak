@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Cold start, N times, with the distribution.
+#
+#   tools/coldboot-repeat [n] [len] [mode]
+#
+# Cold boot has measured 19.9 s, 27.8 s, 36.7 s and 41.2 s across identical
+# runs, so a single before/after pair proves nothing.  This runs the same cold
+# start N times and reports min / median / max and the spread, which is the only
+# thing a cold-boot change should be judged against.
+#
+# Each iteration evicts the weight page cache inside the exclusive GPU lease, so
+# nothing can warm it while the run waits for the GPU.
+
+set -uo pipefail
+cd "$(dirname "$0")/.."
+export PATH=/usr/local/cuda-13.0/bin:$PATH
+
+N="${1:-5}"
+LEN="${2:-8}"
+MODE="${3:-1}"
+mkdir -p tmp/logs
+
+if [[ "${TENYAK_COLD_INNER:-0}" != "1" ]]; then
+  exec env TENYAK_COLD_INNER=1 tools/gpu --exclusive --needs-gib 105 \
+    bash "$0" "$N" "$LEN" "$MODE"
+fi
+
+times=()
+for i in $(seq 1 "$N"); do
+  python3 tools/coldcache models/qwen4-35b-a3b > /dev/null
+  log="tmp/logs/coldrep-mode${MODE}-len${LEN}-${i}.log"
+  TENYAK_PROFILE=1 TENYAK_GPUPROF=1 \
+  TENYAK_WARM="$MODE" TENYAK_WARM_THREADS=8 TENYAK_WARM_WINDOW=32 \
+    ./target/release/ctxbench models/qwen4-35b-a3b \
+    --slots 1 --len "$LEN" --chunk "$LEN" --decode 1 --repeat 1 \
+    > "$log" 2>&1
+  t=$(grep -oE 'first chunk [0-9.]+' "$log" | head -1 | awk '{print $3}')
+  load=$(grep -oE 'engine load: [0-9.]+' "$log" | head -1 | awk '{print $3}')
+  echo "run $i: first chunk ${t} ms, engine load ${load} ms"
+  times+=("$t")
+done
+
+printf '%s\n' "${times[@]}" | sort -n | awk -v n="$N" '
+  { a[NR]=$1 }
+  END {
+    if (n == 0) { print "no samples"; exit }
+    med = (n % 2) ? a[(n+1)/2] : (a[n/2]+a[n/2+1])/2
+    printf "\nN=%d  min %.1f s  median %.1f s  max %.1f s  spread %.2fx\n",
+           n, a[1]/1000, med/1000, a[n]/1000, a[n]/a[1]
+  }'

@@ -165,7 +165,7 @@ impl Engine {
         let warm_threads = std::env::var("TENYAK_WARM_THREADS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(8usize);
+            .unwrap_or(12usize);
         let warm_window = std::env::var("TENYAK_WARM_WINDOW")
             .ok()
             .and_then(|v| v.parse().ok())
