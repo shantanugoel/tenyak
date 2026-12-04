@@ -97,6 +97,8 @@ pub struct Engine {
     gpuprof: bool,
     /// Moving cursor for `gmark`.
     cursor: RefCell<std::time::Instant>,
+    /// Whether the background warmer has been released yet.
+    warmer_released: bool,
     /// Debug: stop after this many layers.
     max_layers: usize,
     capture: bool,
@@ -177,6 +179,21 @@ impl Engine {
                 store.spawn_prefaulter(warm_threads);
             }
         }
+        // Release the warmer immediately rather than after the first forward.
+        //
+        // Gating it until the first forward was tried and is measurably worse:
+        // an 8-token prompt then took 83.5 s to its first chunk against 27.8 s
+        // with the warmer running, because the first forward promoted serially
+        // at 0.89 GB/s while the disk does 10.78 GB/s across threads.
+        //
+        // The reason a short prompt cannot be fast is structural, not a
+        // scheduling choice: each layer's routed experts are ONE tensor of
+        // shape [256, 1024, 2048], so touching a single expert promotes all
+        // 256 of them.  An 8-token prompt promoted 1338 tensors / 67.69 GiB --
+        // the entire checkpoint.  Until the store can promote a sub-range of an
+        // expert tensor, every first token costs the whole weight set, and
+        // parallel warming is the only lever.  See docs/BENCH.md.
+        store.release_warmer();
         let w = Weights::resolve(store.clone(), &cfg)?;
         let stream = Stream::new().map_err(|e| format!("stream: {e}"))?;
         let lt = Lt::new(64).ok_or("cuBLASLt init failed")?;
@@ -285,6 +302,7 @@ impl Engine {
             profile: Self::profile_from_env(),
             gpuprof: std::env::var("TENYAK_GPUPROF").is_ok(),
             cursor: RefCell::new(std::time::Instant::now()),
+            warmer_released: false,
             max_layers: std::env::var("TENYAK_MAX_LAYERS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1008,7 +1026,11 @@ impl Engine {
             hasher.rows(&ctx, &ids, &mut rows);
             self.state.ngram_ctx[g.slot] = hasher.next_context(&ctx, &ids);
         }
-        self.prof(Stage::NgramHash, t_hash.elapsed());
+        // In GPU-profiling mode `gmark` already attributes this interval, and
+        // attributing it here as well would double-count it.
+        if !self.gpuprof {
+            self.prof(Stage::NgramHash, t_hash.elapsed());
+        }
 
         let nbytes = t * heads * row_bytes;
         let dst = unsafe { std::slice::from_raw_parts_mut(self.pinned.host_ptr() as *mut u8, nbytes) };
@@ -1018,7 +1040,9 @@ impl Engine {
         // docs for what readahead amplification cost before this was fixed.
         let t_gather = std::time::Instant::now();
         self.store.gather_ngram_rows(&rows, dst)?;
-        self.prof(Stage::NgramGather, t_gather.elapsed());
+        if !self.gpuprof {
+            self.prof(Stage::NgramGather, t_gather.elapsed());
+        }
 
         let t_up = std::time::Instant::now();
         tenyak_cuda::memcpy_async(
@@ -1029,7 +1053,9 @@ impl Engine {
             &self.stream,
         )
         .map_err(|e| format!("ple emb: {e}"))?;
-        self.prof(Stage::NgramUpload, t_up.elapsed());
+        if !self.gpuprof {
+            self.prof(Stage::NgramUpload, t_up.elapsed());
+        }
 
         let ple = self.w.layers[layer].ple.unwrap();
         let w_key = self.store.device_ptr(ple.key_proj)?;
@@ -1336,7 +1362,9 @@ impl Engine {
             t, slots, max_groups, idx_h, idx_kv, idx_d, rd, budget, ratio, cfg.rms_norm_eps,
         )
         .map_err(|e| format!("indexer: {e}"))?;
-        self.prof(Stage::Indexer, t_idx.elapsed());
+        if !self.gpuprof {
+            self.prof(Stage::Indexer, t_idx.elapsed());
+        }
         self.gmark(Stage::Indexer);
         }
         self.mark(
@@ -1361,7 +1389,9 @@ impl Engine {
             t, slots, self.state.max_len, nh, nkv, hd, width,
         )
         .map_err(|e| format!("attention: {e}"))?;
-        self.prof(Stage::QsaAttention, t_attn.elapsed());
+        if !self.gpuprof {
+            self.prof(Stage::QsaAttention, t_attn.elapsed());
+        }
         self.gmark(Stage::QsaAttention);
         self.mark("qsa attention", &tq);
 

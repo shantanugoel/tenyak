@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
@@ -111,6 +111,16 @@ pub struct ModelStore {
     promote_malloc_ns: AtomicU64,
     promote_copy_ns: AtomicU64,
     promote_drop_ns: AtomicU64,
+    /// Gate the warmer waits on before it starts promoting.
+    ///
+    /// Warming competes with the first forward for the same CUDA allocator and
+    /// the same disk, and a short prompt needs only ~9 GiB of the 67.7 GiB: the
+    /// dense path, 8 experts per layer, and lm_head.  With the warmer running
+    /// from engine construction, an 8-token prompt still took 27.8 s to its
+    /// first chunk, because its own allocations queued behind 1338 of the
+    /// warmer's.  So the warmer waits until the first forward has returned and
+    /// only then fills in the rest.
+    warm_gate: Arc<AtomicBool>,
 }
 
 fn page_size() -> usize {
@@ -187,6 +197,7 @@ impl ModelStore {
             promote_malloc_ns: AtomicU64::new(0),
             promote_copy_ns: AtomicU64::new(0),
             promote_drop_ns: AtomicU64::new(0),
+            warm_gate: Arc::new(AtomicBool::new(false)),
         };
         store.mark_ngram_random();
         Ok(store)
@@ -420,11 +431,25 @@ impl ModelStore {
             .sum()
     }
 
+    /// Open the gate the background warmer waits on.  Called once the first
+    /// forward has returned, so a short prompt's first token is not queued
+    /// behind 1338 of the warmer's allocations.
+    pub fn release_warmer(&self) {
+        self.warm_gate.store(true, Ordering::Release);
+    }
+
+    fn wait_for_warm_gate(&self) {
+        while !self.warm_gate.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// Promote tensors in the background. Returns a handle; the thread exits
     /// when everything warmable is resident.
     pub fn spawn_warmer(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
         let store = Arc::clone(self);
         std::thread::spawn(move || {
+            store.wait_for_warm_gate();
             for id in store.warm_order() {
                 if store.is_resident(id) {
                     continue;
@@ -481,6 +506,7 @@ impl ModelStore {
             let done = Arc::clone(&done);
             let order = order.clone();
             handles.push(std::thread::spawn(move || {
+                store.wait_for_warm_gate();
                 for (i, &id) in order.iter().enumerate() {
                     if i % threads != k {
                         continue;
@@ -505,6 +531,7 @@ impl ModelStore {
             let front = Arc::clone(&front);
             let order = order.clone();
             std::thread::spawn(move || {
+                store.wait_for_warm_gate();
                 for (i, &id) in order.iter().enumerate() {
                     if i % threads != k {
                         continue;
@@ -655,7 +682,7 @@ impl ModelStore {
     /// a touch cannot be dropped, so it gets the disk's actual parallel
     /// bandwidth.
     pub fn prefault(&self, id: usize) {
-        let i = &self.infos[id];
+        let _i = &self.infos[id];
         let ps = page_size();
         let bytes = self.host_bytes(id);
         let base = bytes.as_ptr();
