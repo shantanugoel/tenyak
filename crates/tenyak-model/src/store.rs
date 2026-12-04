@@ -34,6 +34,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::io::IntoRawFd;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -72,6 +73,8 @@ pub struct Shard {
     pub path: PathBuf,
     pub mmap: Mmap,
     pub header: ShardHeader,
+    /// Kept open so promotion can `posix_fadvise` the source range away.
+    pub fd: std::os::unix::io::RawFd,
 }
 
 /// The sharded n-gram embedding table.
@@ -205,10 +208,16 @@ impl ModelStore {
                 });
                 index.insert(name.clone(), id);
             }
+            // A second descriptor for the same file: `posix_fadvise` works on
+            // an fd, and the one `mmap` borrowed is owned by `Mmap`.
+            let fd = std::fs::File::open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .into_raw_fd();
             shards.push(Shard {
                 path: path.clone(),
                 mmap,
                 header,
+                fd,
             });
         }
 
@@ -429,15 +438,41 @@ impl ModelStore {
         )
     }
 
+    /// Release the source pages of a tensor that is now resident on the device.
+    ///
+    /// This must use `posix_fadvise`, not `madvise`.  On a *shared file*
+    /// mapping `MADV_DONTNEED` only drops the page-table entries; the pages stay
+    /// in the page cache.  Measured on this box with no engine running, 38.1 of
+    /// 61.5 GiB of expert weights were still cached after a load that had
+    /// `madvise`d every tensor away -- so during a cold load every later
+    /// `cudaMalloc` has to reclaim pages that same load just read.  That is the
+    /// most likely explanation for the ~3.6 GiB/s apparent commit rate, the
+    /// ~203 s of aggregate `cudaMalloc` time, and the 19.9-41.2 s spread in cold
+    /// boot.  `POSIX_FADV_DONTNEED` evicts clean pages from the page cache.
+    ///
+    /// On unified memory this matters twice over: a device copy plus its
+    /// page-cache source double-counts against 121.6 GiB.
     fn drop_source_pages(&self, id: usize) {
         let info = &self.infos[id];
         let ps = page_size();
-        let base = self.shards[info.shard].mmap.as_ptr() as usize;
-        let start = base + info.offset;
-        let aligned = start & !(ps - 1);
-        let len = (start + info.nbytes) - aligned;
+        let shard = &self.shards[info.shard];
+        let start = info.offset & !(ps - 1);
+        let end = (info.offset + info.nbytes + ps - 1) & !(ps - 1);
         unsafe {
-            libc::madvise(aligned as *mut c_void, len, libc::MADV_DONTNEED);
+            libc::posix_fadvise(
+                shard.fd,
+                start as libc::off_t,
+                (end - start) as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+            // Also drop the mapping's page-table entries, which is what
+            // MADV_DONTNEED is for; it is cheap and keeps the mapping honest.
+            let base = shard.mmap.as_ptr() as usize;
+            libc::madvise(
+                (base + start) as *mut c_void,
+                end - start,
+                libc::MADV_DONTNEED,
+            );
         }
     }
 

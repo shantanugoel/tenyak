@@ -30,7 +30,7 @@ for i in $(seq 1 "$N"); do
   python3 tools/coldcache models/qwen4-35b-a3b > /dev/null
   log="tmp/logs/coldrep-mode${MODE}-len${LEN}-${i}.log"
   TENYAK_PROFILE=1 TENYAK_GPUPROF=1 \
-  TENYAK_WARM="$MODE" TENYAK_WARM_THREADS=8 TENYAK_WARM_WINDOW=32 \
+  TENYAK_WARM="$MODE" TENYAK_WARM_THREADS=12 TENYAK_WARM_WINDOW=48 \
     ./target/release/ctxbench models/qwen4-35b-a3b \
     --slots 1 --len "$LEN" --chunk "$LEN" --decode 1 --repeat 1 \
     > "$log" 2>&1
