@@ -77,9 +77,32 @@ Instrumented split of a cold 67.7 GiB load (12 threads):
 threads**, against a 19.9 s wall. `cudaMalloc` is the largest aggregate cost
 because 1338 separate allocations contend on the CUDA allocator.
 
-* **Slab allocation.** Allocate one buffer for a run of tensors instead of 1338
-  separate ones. Consecutive tensors in a shard are already adjacent in the
-  file, so a run is one sequential read. This is the biggest single win.
+**Two attempts at this have now been tried and both failed. Do not retry them
+blindly.**
+
+* **Slab allocation (tried, reverted).** Group file-adjacent tensors into runs
+  capped at 256 MiB and promote a run as one `cudaMalloc` plus one `cudaMemcpy`,
+  cutting 1338 allocations to ~270. Measured **19.9 s → 36.7 s**, with aggregate
+  `cudaMalloc` *up* from 203 s to 269 s and `H2D copy` up from 99 s to 124 s.
+  Larger allocations contend worse on the allocator, not better, and the 16-byte
+  padding needed to keep each tensor's offset cuBLASLt-aligned turned the single
+  per-run memcpy back into 1338 per-tensor copies. The implementation is in the
+  history if someone wants to try a different granularity — the failure mode to
+  avoid is a per-tensor offset inside a slab that is not 16-byte aligned, which
+  makes `cublasLtMatmul` return `CUBLAS_STATUS_NOT_SUPPORTED` (15) and looks like
+  a mysterious GEMM failure rather than an alignment bug.
+* **Caching cuBLASLt descriptors and the resolved algo per (m, n, k) (tried,
+  reverted).** Decode 49.4 → 49.3 ms: noise. And it was actively harmful — the
+  cache was a file-scope `static`, so a plan resolved against one `TyLt` handle
+  was reused with another, and `cublasLtMatmul` rejected it.
+
+**What is left, unmeasured:**
+
+* **Reduce allocation count without making allocations bigger.** The 1338
+  tensors include many tiny ones (norm weights, biases, `A_log`, `dt_bias`).
+  Merging only *small* tensors into shared buffers keeps the big expert
+  allocations exactly as they are while removing the cheap-but-numerous ones.
+  This is the opposite of the failed experiment and is worth a measurement.
 * **Partial expert residency** would let a 1-token prompt promote ~9 GiB instead
   of 70. But a worker measured that **`cudaMalloc` on GB10 commits physical RAM
   eagerly** — a 32 GiB allocation that was never touched still dropped
@@ -90,7 +113,12 @@ because 1338 separate allocations contend on the CUDA allocator.
   ranges and serve from mapped host memory (measured 162.8 GB/s vs 221.9 GB/s
   device), promoting to device in the background. Cold boot would then need only
   the pages the first token touches, at the cost of ~26% slower decode until the
-  promotion finishes. Worth measuring once slab allocation lands.
+  promotion finishes.
+* **Engine construction itself is not free on a cold cache.** One cold run spent
+  23.0 s in `Engine::new` against 0.3–3.4 s on others. That variance is
+  unexplained and worth understanding before optimising the warmer further —
+  if `Engine::new` is sometimes 23 s, no amount of warmer tuning gets cold boot
+  under 10 s.
 
 ---
 
