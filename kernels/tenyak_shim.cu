@@ -156,10 +156,26 @@ extern "C" int ty_add_f32(const float *a, const float *b, float *c, int n,
 
 // ------------------------------------------------------------------ cuBLASLt
 
+// A resolved plan for one GEMM shape.  Kept inside TyLt rather than in a
+// file-scope static: an earlier attempt used a static, and a plan resolved
+// against one handle was then reused with another, which cublasLtMatmul rejects
+// with CUBLAS_STATUS_NOT_SUPPORTED.
+struct LtPlan {
+    int m, n, k;
+    cublasLtMatmulDesc_t op;
+    cublasLtMatrixLayout_t la, lb, lc;
+    cublasLtMatmulAlgo_t algo;
+    bool valid;
+};
+
+static constexpr int LT_PLAN_SLOTS = 96;
+
 struct TyLt {
     cublasLtHandle_t handle;
     void *workspace;
     size_t workspace_bytes;
+    LtPlan plans[LT_PLAN_SLOTS];
+    int plan_count;
 };
 
 extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
@@ -169,6 +185,8 @@ extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
         return nullptr;
     }
     lt->workspace_bytes = workspace_mb * 1024ull * 1024ull;
+    lt->plan_count = 0;
+    for (int i = 0; i < LT_PLAN_SLOTS; ++i) lt->plans[i].valid = false;
     if (cudaMalloc(&lt->workspace, lt->workspace_bytes) != cudaSuccess) {
         cublasLtDestroy(lt->handle);
         delete lt;
@@ -179,73 +197,45 @@ extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
 
 extern "C" void ty_lt_destroy(TyLt *lt) {
     if (!lt) return;
+    for (int i = 0; i < lt->plan_count; ++i) {
+        LtPlan *p = &lt->plans[i];
+        if (p->valid) {
+            if (p->lc) cublasLtMatrixLayoutDestroy(p->lc);
+            if (p->lb) cublasLtMatrixLayoutDestroy(p->lb);
+            if (p->la) cublasLtMatrixLayoutDestroy(p->la);
+            if (p->op) cublasLtMatmulDescDestroy(p->op);
+        }
+    }
     cudaFree(lt->workspace);
     cublasLtDestroy(lt->handle);
     delete lt;
 }
 
 // C[m,n] = A[m,k] * W[n,k]^T, bf16 in / fp32 accumulate / bf16 out, row-major.
-// One forward issues ~360 GEMMs, and the shapes repeat: 80 hyper-connections at
-// the same three shapes, 30 DeltaNet in/out projections, 10 QSA blocks at six
-// shapes.  Building the descriptor, the three layouts, the preference and
-// running the heuristic on every call costs tens of microseconds each, which at
-// decode is real: ~240 hyper-connection GEMMs alone are a measurable share of a
-// 52 ms step.
-//
-// So cache the resolved plan per (m, n, k).  The layouts are part of the key
-// because they encode m, n and k; the descriptor and preference never vary.
-struct LtPlan {
-    int m, n, k;
-    cublasLtMatmulDesc_t op;
-    cublasLtMatrixLayout_t la, lb, lc;
-    cublasLtMatmulAlgo_t algo;
-    bool valid;
-};
-
-static constexpr int LT_PLAN_SLOTS = 64;
-static LtPlan g_plans[LT_PLAN_SLOTS];
-static int g_plan_count = 0;
-
-static LtPlan *lt_find_plan(int m, int n, int k) {
-    for (int i = 0; i < g_plan_count; ++i) {
-        LtPlan *p = &g_plans[i];
-        if (p->m == m && p->n == n && p->k == k) return p;
-    }
-    return nullptr;
-}
-
 extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
                                const void *W, void *C, int m, int n, int k) {
-    int status = 0;
-    LtPlan *plan = lt_find_plan(m, n, k);
+    const float alpha = 1.0f, beta = 0.0f;
 
-    if (!plan) {
-        if (g_plan_count >= LT_PLAN_SLOTS) {
-            // More distinct shapes than slots: fall back to the uncached path
-            // rather than evicting, which would thrash.
-            plan = nullptr;
-        } else {
-            plan = &g_plans[g_plan_count];
-            plan->m = m; plan->n = n; plan->k = k; plan->valid = false;
+    // Fast path: a plan for this shape was already resolved and tuned.
+    for (int i = 0; i < lt->plan_count; ++i) {
+        LtPlan *p = &lt->plans[i];
+        if (p->valid && p->m == m && p->n == n && p->k == k) {
+            cublasStatus_t ms = cublasLtMatmul(
+                lt->handle, p->op, &alpha, W, p->la, A, p->lb, &beta, C, p->lc,
+                C, p->lc, &p->algo, lt->workspace, lt->workspace_bytes,
+                (cudaStream_t)stream);
+            if (ms != CUBLAS_STATUS_SUCCESS) {
+                fprintf(stderr, "[tenyak] cublasLtMatmul failed: %d\n", (int)ms);
+                return -5;
+            }
+            return 0;
         }
-    }
-
-    if (plan && plan->valid) {
-        const float alpha = 1.0f, beta = 0.0f;
-        cublasStatus_t ms = cublasLtMatmul(
-            lt->handle, plan->op, &alpha, W, plan->la, A, plan->lb, &beta, C,
-            plan->lc, C, plan->lc, &plan->algo, lt->workspace,
-            lt->workspace_bytes, (cudaStream_t)stream);
-        if (ms != CUBLAS_STATUS_SUCCESS) {
-            fprintf(stderr, "[tenyak] cublasLtMatmul failed: %d\n", (int)ms);
-            return -5;
-        }
-        return 0;
     }
 
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
+    int status = 0;
 
     if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
         CUBLAS_STATUS_SUCCESS)
@@ -276,30 +266,67 @@ extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
         &lt->workspace_bytes, sizeof(lt->workspace_bytes));
 
     {
-        cublasLtMatmulHeuristicResult_t heur[1];
+        // Ask for several candidates and time them.  The hyper-connection
+        // GEMMs are [T,8192]x[8192,256]: with n=256 a 128x128 tiling leaves only
+        // 32 output tiles for 48 SMs, and the single heuristic candidate cuBLASLt
+        // returns first is not always the one that handles that well.  These
+        // GEMMs are ~11% of prefill, so the choice of algorithm is worth a
+        // one-off measurement per shape.
+        constexpr int MAX_CAND = 8;
+        cublasLtMatmulHeuristicResult_t heur[MAX_CAND];
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
-            lt->handle, op, la, lb, lc, lc, pref, 1, heur, &returned);
+            lt->handle, op, la, lb, lc, lc, pref, MAX_CAND, heur, &returned);
         if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
             status = -4;
             goto cleanup;
         }
-        const float alpha = 1.0f, beta = 0.0f;
+
+        int best = 0;
+        if (returned > 1) {
+            cudaEvent_t ev0, ev1;
+            if (cudaEventCreate(&ev0) == cudaSuccess &&
+                cudaEventCreate(&ev1) == cudaSuccess) {
+                float best_ms = 1e30f;
+                for (int c = 0; c < returned; ++c) {
+                    // warm up, then time a few iterations
+                    cublasLtMatmul(lt->handle, op, &alpha, W, la, A, lb, &beta,
+                                   C, lc, C, lc, &heur[c].algo, lt->workspace,
+                                   lt->workspace_bytes, (cudaStream_t)stream);
+                    cudaStreamSynchronize((cudaStream_t)stream);
+                    cudaEventRecord(ev0, (cudaStream_t)stream);
+                    for (int it = 0; it < 3; ++it) {
+                        cublasLtMatmul(lt->handle, op, &alpha, W, la, A, lb,
+                                       &beta, C, lc, C, lc, &heur[c].algo,
+                                       lt->workspace, lt->workspace_bytes,
+                                       (cudaStream_t)stream);
+                    }
+                    cudaEventRecord(ev1, (cudaStream_t)stream);
+                    cudaEventSynchronize(ev1);
+                    float ms = 0.f;
+                    cudaEventElapsedTime(&ms, ev0, ev1);
+                    if (ms < best_ms) { best_ms = ms; best = c; }
+                }
+                cudaEventDestroy(ev0);
+                cudaEventDestroy(ev1);
+            }
+        }
+
         cublasStatus_t ms = cublasLtMatmul(
             lt->handle, op, &alpha, W, la, A, lb, &beta, C, lc, C, lc,
-            &heur[0].algo, lt->workspace, lt->workspace_bytes,
+            &heur[best].algo, lt->workspace, lt->workspace_bytes,
             (cudaStream_t)stream);
         if (ms != CUBLAS_STATUS_SUCCESS) {
             fprintf(stderr, "[tenyak] cublasLtMatmul failed: %d\n", (int)ms);
             status = -5;
             goto cleanup;
         }
-        if (plan) {
-            // Keep the resolved plan; the caller never mutates these handles.
-            plan->op = op; plan->la = la; plan->lb = lb; plan->lc = lc;
-            plan->algo = heur[0].algo; plan->valid = true;
-            ++g_plan_count;
-            return 0;
+        if (lt->plan_count < LT_PLAN_SLOTS) {
+            LtPlan *p = &lt->plans[lt->plan_count++];
+            p->m = m; p->n = n; p->k = k;
+            p->op = op; p->la = la; p->lb = lb; p->lc = lc;
+            p->algo = heur[best].algo; p->valid = true;
+            return 0; // ownership moved into the plan
         }
     }
 
