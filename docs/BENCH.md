@@ -87,10 +87,35 @@ the 8-token prompt), because the first forward then promotes serially.
 | context | prefill | decode |
 |---|---|---|
 | 1,024 | — | 50.9 ms/token (19.7 tok/s) |
-| 16,384 | 948–1146 tok/s | 79.3 ms/token (12.6 tok/s) |
-| 65,536 | **2.06 s / 2048-token chunk (994 tok/s)** | **76.7 ms/token (13.0 tok/s)** |
-| 131,072 | 2.6–3.7 s / chunk (551–780 tok/s) | 139.8 ms/token before the indexer fix |
-| 524,288 | see below | see below |
+| 16,384 | 1.21 s / 2048-token chunk (1691 tok/s) | 79.3 ms/token before the QSA rewrites |
+| 65,536 | **1.398 s / chunk (1465 tok/s)** | **50.8 ms/token (19.7 tok/s)** |
+| 131,072 | 1.53 s / chunk | — |
+| **1,048,576** | **1796.6 s total (29.9 min), 583.6 tok/s overall** | **69.86 ms/token (14.3 tok/s)** |
+
+**1M context runs end to end.** The 1M row is a single cold pass, so it includes
+a 61.4 s cold weight load; excluding that the prefill is 1735 s, or 604 tok/s.
+Per-chunk cost grows from 1.21 s at 16k to 4.16 s at 1M, which is the indexer's
+remaining O(chunk × context) term — see the stage profile below.
+
+The 1M stage profile, single cold pass, 512 prefill calls + 32 decode steps:
+
+```
+PREFILL (1780 s)                       DECODE (69.6 ms/token)
+       qsa indexer    1071.1 s  60.2%        other       17.9 ms  25.8%
+    weight promote     481.6 s  27.1%  qsa indexer       16.3 ms  23.5%
+               moe     186.2 s  10.5%         moe       15.7 ms  22.6%
+          deltanet     172.6 s   9.7%    deltanet       13.9 ms  20.0%
+     qsa attention     165.5 s   9.3%  ngram upload        4.7 ms   6.7%
+             other     118.0 s   6.6%  qsa attention       1.0 ms   1.4%
+      ngram upload      66.7 s   3.7%
+```
+
+So at 1M the indexer is still 60% of prefill and 23.5% of decode. It is
+bandwidth-bound now rather than latency-bound: at 1M the pooled key set is
+262,144 groups × 256 B = 67 MB per layer, 671 MB across the 10 full-attention
+layers, which is ~3 ms at 222 GB/s — and decode measures 16.3 ms, so there is
+still ~5× of headroom. Prefill re-reads that set once per query-block, and a
+2048-query chunk at 1M is 2.09 s of indexer.
 
 ### Prefill was I/O-bound on the n-gram table, not on compute
 
@@ -395,17 +420,18 @@ caveats.
 
 ## Not yet measured
 
-- **512k and 1M throughput.** `memplan` verifies the allocation; throughput at
-  those lengths is in progress. A 1M prefill is ~30–50 minutes and a 4 × 512k
-  prefill is longer, so these are run by `tools/longruns` with logs in
-  `tmp/logs/`.
+- **4 concurrent streams at 512k.** The memory plan says it fits at 111.0 of
+  121.7 GiB; `tools/longruns 4x512k` runs it. It is the tightest memory case in
+  the project: 41.49 GiB of state plus 67.7 GiB of weights plus 1.83 GiB of
+  workspace leaves ~12 GiB of page cache for a 38 GiB n-gram table that a
+  2M-token prefill touches essentially in full.
 - **MTP at batch > 1.** `speculative_step` takes one slot, so every MTP number
   above is a batch-size-1 number.
-- **4 concurrent streams at 512k.** The memory plan says it fits at 111.0 of
-  121.7 GiB; it has not been run.
 - **A llama.cpp GPU comparison.** The install and harness exist; the numbers do
   not.
 - **No end-to-end image+text generation on the real checkpoint.** The tower is
   verified stage by stage, its embeddings splice correctly (`visionfwd`, 300/300
   rows bit-identical), and the processor is bit-exact, but no VQA prompt has
   been decoded end to end.
+- **Warm (second-pass) numbers at 1M.** The 1M row above is a single cold pass;
+  a `--repeat 2` run at 1M would take an hour and has not been done.
