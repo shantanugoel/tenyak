@@ -1,6 +1,6 @@
 //! Continuous batching over the engine's slots.
 //!
-//! One [`Scheduler::step`] is one `forward_batch` call that mixes
+//! One [`Scheduler::step`] is one batched forward call that mixes
 //!
 //! * **decoding** sequences — one row each, every live slot advances one token;
 //! * **prefilling** sequences — as many rows as the remaining row budget allows,
@@ -14,12 +14,27 @@
 //! Slots are a fixed pool: a request is bound to a slot when it is admitted and
 //! keeps it until it finishes, which is what lets the stateful kernels (DeltaNet
 //! recurrence, conv history, QSA KV cache, PLE n-gram context) stay per-slot.
+//!
+//! ## What a request may ask for
+//!
+//! [`Scheduler::submit`] is the original greedy, EOS-or-length request and is
+//! unchanged.  [`Scheduler::submit_with`] adds, without forking the planner:
+//!
+//! * a per-request [`RequestHooks`] that chooses the token from each logits row
+//!   (so a sampler, a stop-string matcher and a streaming callback live outside
+//!   the engine) and that is told when the request ends and why;
+//! * images, which are spliced over the prompt's placeholder rows.
+//!
+//! Images are the one place where the batching has to give way: the engine
+//! matches an image to the `image_token_id` rows of a *whole call*, in order, so
+//! a chunk that carries placeholders cannot share a call with a sequence that
+//! carries none.  A step therefore runs at most two calls — a text call and an
+//! image call — and a placeholder run is never split across two calls.
 
 use std::collections::VecDeque;
 
-use crate::forward::Engine;
+use crate::forward::{Engine, ImageInput};
 
-#[derive(Debug)]
 struct Live {
     id: u64,
     slot: usize,
@@ -30,6 +45,16 @@ struct Live {
     max_new_tokens: usize,
     /// Set once the sequence has produced its last token.
     finished: bool,
+    /// Why it finished, once it has.
+    finish: Option<FinishReason>,
+    /// Per-request sampling and observation, when the caller supplied any.
+    hooks: Option<Box<dyn RequestHooks>>,
+    /// Images whose placeholder rows have not been fed yet, in prompt order.
+    images: VecDeque<ImageInput>,
+    /// `(start offset in the prompt, length)` of the placeholder run of each
+    /// pending image, in the same order.
+    runs: VecDeque<(usize, usize)>,
+    prompt_len: usize,
 }
 
 impl Live {
@@ -38,10 +63,46 @@ impl Live {
     }
 }
 
+/// Why the scheduler stopped a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    /// The sampled token is the model's end-of-sequence token.
+    Eos,
+    /// `max_new_tokens` was reached.
+    Length,
+    /// [`RequestHooks::on_token`] asked to stop.
+    Stopped,
+    /// [`Scheduler::cancel`] was called.
+    Cancelled,
+    /// A dry run consumed the prompt; nothing was sampled.
+    DryRun,
+}
+
+/// Per-request sampling and observation.
+///
+/// The scheduler owns the batch and the slots; everything a request needs that
+/// is not the model lives behind this trait, so the engine crate stays free of
+/// sampling policy, stop strings and streaming.
+pub trait RequestHooks {
+    /// Choose the next token from one logits row, `vocab_size` wide.
+    ///
+    /// The row is the scheduler's own buffer and may be modified in place — a
+    /// sampler that applies penalties can avoid copying a megabyte.
+    fn sample(&mut self, row: &mut [f32]) -> u32;
+
+    /// A token was emitted.  Returning `true` finishes the request now, with
+    /// [`FinishReason::Stopped`].
+    fn on_token(&mut self, token: u32) -> bool;
+
+    /// The request is being reaped and its slot is about to be freed.  Called
+    /// exactly once, whatever ended the request.
+    fn on_finish(&mut self, tokens: &[u32], reason: FinishReason);
+}
+
 /// What one [`Scheduler::step`] did.
 #[derive(Debug, Default)]
 pub struct StepReport {
-    /// Rows in the batched call (prefill rows + decode rows).
+    /// Rows in the batched call(s) (prefill rows + decode rows).
     pub rows: usize,
     /// Sequences that advanced a decode token this step.
     pub decoding: usize,
@@ -53,6 +114,16 @@ pub struct StepReport {
     pub finished: Vec<u64>,
 }
 
+struct Pending {
+    id: u64,
+    tokens: Vec<u32>,
+    max_new_tokens: usize,
+    images: Vec<ImageInput>,
+    /// `(start offset in the prompt, length)` of each image's placeholder run.
+    runs: VecDeque<(usize, usize)>,
+    hooks: Option<Box<dyn RequestHooks>>,
+}
+
 pub struct Scheduler {
     engine: Engine,
     /// Maximum rows one step may feed.  Must not exceed the engine's
@@ -60,7 +131,7 @@ pub struct Scheduler {
     row_budget: usize,
     /// Longest prefill chunk a single sequence may contribute to one step.
     prefill_chunk: usize,
-    pending: VecDeque<(u64, Vec<u32>, usize)>,
+    pending: VecDeque<Pending>,
     live: Vec<Live>,
     /// Generated tokens of every request that has finished, in completion order.
     finished: Vec<(u64, Vec<u32>)>,
@@ -127,11 +198,98 @@ impl Scheduler {
     }
 
     /// Queue a prompt.  Returns the request id.
+    ///
+    /// Greedy sampling, stopping at the model's EOS token or `max_new_tokens`.
+    /// This is the path the checks use; [`Scheduler::submit_with`] is the one a
+    /// server uses.
     pub fn submit(&mut self, tokens: Vec<u32>, max_new_tokens: usize) -> u64 {
+        self.submit_with(tokens, max_new_tokens, Vec::new(), None, None)
+            .expect("submit without images cannot fail")
+    }
+
+    /// Queue a prompt with per-request hooks and images.
+    ///
+    /// `images` must be in the order the images appear in the prompt, and the
+    /// prompt must carry one contiguous run of `image_token_id` placeholders per
+    /// image, as long as that image's merged token count — the engine splices
+    /// the merged embeddings over those rows in order and rejects a mismatch.
+    /// `image_token_id` comes from the checkpoint's `config.json`.
+    ///
+    /// Fails before anything reaches the GPU if the engine has no vision tower,
+    /// if the placeholder runs do not line up with `images`, or if one image's
+    /// placeholders could never fit in `row_budget`.
+    pub fn submit_with(
+        &mut self,
+        tokens: Vec<u32>,
+        max_new_tokens: usize,
+        images: Vec<ImageInput>,
+        image_token_id: Option<u64>,
+        hooks: Option<Box<dyn RequestHooks>>,
+    ) -> Result<u64, String> {
         let id = self.next_id;
+        let mut runs: VecDeque<(usize, usize)> = VecDeque::new();
+        if !images.is_empty() {
+            if self.engine.vision().is_none() {
+                return Err(
+                    "a request carries images but the engine has no vision tower: \
+                     call Engine::enable_vision before submitting"
+                        .into(),
+                );
+            }
+            let Some(image_token) = image_token_id else {
+                return Err(
+                    "a request carries images but no image_token_id was given; \
+                     read it from the checkpoint's config.json"
+                        .into(),
+                );
+            };
+            runs = placeholder_runs(&tokens, &images, Some(image_token));
+            if runs.len() != images.len() {
+                return Err(format!(
+                    "the prompt has {} runs of image placeholders but {} images were given",
+                    runs.len(),
+                    images.len()
+                ));
+            }
+            if let Some(&(s, l)) = runs.iter().max_by_key(|r| r.1) {
+                if l > self.row_budget {
+                    return Err(format!(
+                        "the image at prompt offset {s} expands to {l} placeholder tokens, \
+                         more than the row budget {}",
+                        self.row_budget
+                    ));
+                }
+            }
+        }
         self.next_id += 1;
-        self.pending.push_back((id, tokens, max_new_tokens));
-        id
+        self.pending.push_back(Pending {
+            id,
+            tokens,
+            max_new_tokens,
+            images,
+            runs,
+            hooks,
+        });
+        Ok(id)
+    }
+
+    /// Drop a queued or running request.  Returns whether it was still active.
+    ///
+    /// A queued request is dropped immediately; a running one is marked finished
+    /// and its slot is freed by the next [`Scheduler::step`], which also calls
+    /// [`RequestHooks::on_finish`] with [`FinishReason::Cancelled`].
+    pub fn cancel(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.pending.iter().position(|p| p.id == id) {
+            self.pending.remove(pos);
+            self.finished.push((id, Vec::new()));
+            return true;
+        }
+        if let Some(seq) = self.live.iter_mut().find(|l| l.id == id) {
+            seq.finished = true;
+            seq.finish = Some(FinishReason::Cancelled);
+            return true;
+        }
+        false
     }
 
     pub fn is_idle(&self) -> bool {
@@ -145,7 +303,12 @@ impl Scheduler {
 
     /// Whether `id` is still queued or running.
     pub fn is_active(&self, id: u64) -> bool {
-        self.pending.iter().any(|p| p.0 == id) || self.live.iter().any(|l| l.id == id)
+        self.pending.iter().any(|p| p.id == id) || self.live.iter().any(|l| l.id == id)
+    }
+
+    /// How many requests are queued or running.
+    pub fn active(&self) -> usize {
+        self.pending.len() + self.live.len()
     }
 
     /// Run one batched step.  Returns an empty report when there is nothing to
@@ -158,41 +321,54 @@ impl Scheduler {
 
         // ---- admit: fill free slots from the queue ----------------------
         while self.live.len() < self.engine.state.slots {
-            let Some((id, tokens, max_new_tokens)) = self.pending.pop_front() else {
+            let Some(p) = self.pending.pop_front() else {
                 break;
             };
-            if tokens.is_empty() {
+            if p.tokens.is_empty() {
                 // nothing to prefill: the request is vacuous, drop it
-                report.finished.push(id);
-                self.finished.push((id, Vec::new()));
+                report.finished.push(p.id);
+                self.finished.push((p.id, Vec::new()));
+                if let Some(mut h) = p.hooks {
+                    h.on_finish(&[], FinishReason::Length);
+                }
                 continue;
             }
-            if tokens.len() >= self.engine.state.max_len {
+            if p.tokens.len() >= self.engine.state.max_len {
                 return Err(format!(
-                    "request {id}: prompt of {} tokens does not leave room in max_len {}",
-                    tokens.len(),
+                    "request {}: prompt of {} tokens does not leave room in max_len {}",
+                    p.id,
+                    p.tokens.len(),
                     self.engine.state.max_len
                 ));
             }
             let slot = self.engine.new_sequence()?;
             self.live.push(Live {
-                id,
+                id: p.id,
                 slot,
-                remaining: tokens,
+                prompt_len: p.tokens.len(),
+                remaining: p.tokens,
                 generated: Vec::new(),
-                max_new_tokens,
+                max_new_tokens: p.max_new_tokens,
                 finished: false,
+                finish: None,
+                hooks: p.hooks,
+                images: p.images.into(),
+                runs: p.runs,
             });
         }
 
         // ---- build the batch -------------------------------------------
         // Decoders first: they need exactly one row each and must not be
         // starved by a long prefill.  Whatever budget is left goes to prefill.
-        let mut tokens: Vec<u32> = Vec::new();
-        let mut slots: Vec<usize> = Vec::new();
+        let mut text_tokens: Vec<u32> = Vec::new();
+        let mut text_slots: Vec<usize> = Vec::new();
         // (index into `live`, rows contributed, is the last row of this group
         //  the one to sample from)
-        let mut plan: Vec<(usize, usize, bool)> = Vec::new();
+        let mut text_plan: Vec<(usize, usize, bool)> = Vec::new();
+        let mut img_tokens: Vec<u32> = Vec::new();
+        let mut img_slots: Vec<usize> = Vec::new();
+        let mut img_plan: Vec<(usize, usize, bool)> = Vec::new();
+        let mut img_images: Vec<ImageInput> = Vec::new();
 
         let mut budget = self.row_budget;
         for (i, seq) in self.live.iter_mut().enumerate() {
@@ -201,9 +377,9 @@ impl Scheduler {
             }
             // a decoding sequence: its next input is the token it just produced
             let next = *seq.generated.last().expect("decoder has a token");
-            tokens.push(next);
-            slots.push(seq.slot);
-            plan.push((i, 1, true));
+            text_tokens.push(next);
+            text_slots.push(seq.slot);
+            text_plan.push((i, 1, true));
             budget -= 1;
         }
 
@@ -214,35 +390,87 @@ impl Scheduler {
             if budget == 0 {
                 break;
             }
-            let take = seq.remaining.len().min(self.prefill_chunk).min(budget);
+            let off = seq.prompt_len - seq.remaining.len();
+            // A prompt that still carries placeholder rows is not chunked below
+            // the size of its largest run, so that no image is ever split
+            // across two calls.
+            let want = if seq.runs.is_empty() {
+                seq.remaining.len().min(self.prefill_chunk).min(budget)
+            } else {
+                seq.remaining.len().min(budget)
+            };
+            let take = adjust_for_runs(&seq.runs, off, want, budget);
+            if take == 0 {
+                // this step's leftover budget cannot hold the next run yet
+                continue;
+            }
+            let mut chunk_images: Vec<ImageInput> = Vec::new();
+            while let Some(&(s, l)) = seq.runs.front() {
+                if s >= off + take {
+                    break;
+                }
+                debug_assert!(s >= off && s + l <= off + take);
+                seq.runs.pop_front();
+                if let Some(img) = seq.images.pop_front() {
+                    chunk_images.push(img);
+                }
+            }
             let chunk: Vec<u32> = seq.remaining.drain(..take).collect();
-            tokens.extend_from_slice(&chunk);
-            slots.extend(std::iter::repeat(seq.slot).take(take));
             // Sample only once the whole prompt has been consumed, and only if
             // the request asked for any tokens at all.
             let last = seq.remaining.is_empty() && seq.max_new_tokens > 0;
-            plan.push((i, take, last));
+            if chunk_images.is_empty() {
+                text_tokens.extend_from_slice(&chunk);
+                text_slots.extend(std::iter::repeat(seq.slot).take(take));
+                text_plan.push((i, take, last));
+            } else {
+                img_tokens.extend_from_slice(&chunk);
+                img_slots.extend(std::iter::repeat(seq.slot).take(take));
+                img_images.extend(chunk_images);
+                img_plan.push((i, take, last));
+            }
             budget -= take;
         }
 
-        if plan.is_empty() {
+        if text_plan.is_empty() && img_plan.is_empty() {
             // everything live is finished but not yet reaped
             self.reap(&mut report);
             return Ok(report);
         }
 
-        let logits = self.engine.forward_batch(&tokens, &slots)?;
-        report.rows = tokens.len();
+        if !text_plan.is_empty() {
+            self.run_call(&text_tokens, &text_slots, &text_plan, &[], &mut report)?;
+            report.rows += text_tokens.len();
+        }
+        if !img_plan.is_empty() {
+            self.run_call(&img_tokens, &img_slots, &img_plan, &img_images, &mut report)?;
+            report.rows += img_tokens.len();
+        }
+
+        self.reap(&mut report);
+        Ok(report)
+    }
+
+    /// One forward call and the sampling that follows it.
+    fn run_call(
+        &mut self,
+        tokens: &[u32],
+        slots: &[usize],
+        plan: &[(usize, usize, bool)],
+        images: &[ImageInput],
+        report: &mut StepReport,
+    ) -> Result<(), String> {
+        let mut logits = self.engine.forward_batch_with_images(tokens, slots, images)?;
 
         if self.dry_run {
             // no sampling: a sequence is done once its prompt is consumed
-            for &(i, _, _) in &plan {
+            for &(i, _, _) in plan {
                 if self.live[i].remaining.is_empty() {
                     self.live[i].finished = true;
+                    self.live[i].finish = Some(FinishReason::DryRun);
                 }
             }
-            self.reap(&mut report);
-            return Ok(report);
+            return Ok(());
         }
         if logits.is_empty() {
             return Err(
@@ -252,7 +480,6 @@ impl Scheduler {
             );
         }
 
-        // ---- sample -----------------------------------------------------
         let vocab = self.engine.cfg.vocab_size;
         let eos = self.engine.eos() as u32;
         for (k, &(i, rows, sample)) in plan.iter().enumerate() {
@@ -266,27 +493,37 @@ impl Scheduler {
                 let seq = &mut self.live[i];
                 if seq.remaining.is_empty() && seq.max_new_tokens == 0 {
                     seq.finished = true;
+                    seq.finish = Some(FinishReason::Length);
                 }
                 continue;
             }
-            let row = &logits[k * vocab..(k + 1) * vocab];
-            let mut best = (0usize, f32::NEG_INFINITY);
-            for (j, x) in row.iter().enumerate() {
-                if *x > best.1 {
-                    best = (j, *x);
-                }
-            }
-            let tok = best.0 as u32;
+            let row = &mut logits[k * vocab..(k + 1) * vocab];
             let seq = &mut self.live[i];
+            let tok = match seq.hooks.as_mut() {
+                Some(h) => h.sample(row),
+                None => greedy_row(row),
+            };
             seq.generated.push(tok);
             report.emitted.push((seq.id, tok));
-            if tok == eos || seq.generated.len() >= seq.max_new_tokens {
+            let mut reason = None;
+            if let Some(h) = seq.hooks.as_mut() {
+                if h.on_token(tok) {
+                    reason = Some(FinishReason::Stopped);
+                }
+            }
+            if reason.is_none() {
+                if tok == eos {
+                    reason = Some(FinishReason::Eos);
+                } else if seq.generated.len() >= seq.max_new_tokens {
+                    reason = Some(FinishReason::Length);
+                }
+            }
+            if let Some(r) = reason {
                 seq.finished = true;
+                seq.finish = Some(r);
             }
         }
-
-        self.reap(&mut report);
-        Ok(report)
+        Ok(())
     }
 
     /// Free the slots of finished sequences.
@@ -294,9 +531,12 @@ impl Scheduler {
         let mut i = 0;
         while i < self.live.len() {
             if self.live[i].finished {
-                let seq = self.live.swap_remove(i);
+                let mut seq = self.live.swap_remove(i);
                 self.engine.free_sequence(seq.slot);
                 report.finished.push(seq.id);
+                if let Some(h) = seq.hooks.as_mut() {
+                    h.on_finish(&seq.generated, seq.finish.unwrap_or(FinishReason::Length));
+                }
                 self.finished.push((seq.id, seq.generated));
             } else {
                 i += 1;
@@ -325,5 +565,145 @@ impl Scheduler {
         let mut done = std::mem::take(&mut self.finished);
         done.sort_by_key(|(id, _)| *id);
         done
+    }
+
+}
+
+/// The first index of the largest value, ties going to the lowest index.
+///
+/// Deliberately the same rule the engine's own `greedy` uses, so a request that
+/// asks for greedy sampling through hooks and one that does not get the same
+/// tokens.
+fn greedy_row(row: &[f32]) -> u32 {
+    let mut best = (0usize, f32::NEG_INFINITY);
+    for (i, x) in row.iter().enumerate() {
+        if *x > best.1 {
+            best = (i, *x);
+        }
+    }
+    best.0 as u32
+}
+
+/// The `(start, length)` of each contiguous run of image placeholders, in prompt
+/// order.  One run per image; the engine rejects a call whose placeholder count
+/// does not match the images' merged token count, so a mismatch surfaces as an
+/// error rather than as a silent mis-splice.
+fn placeholder_runs(
+    tokens: &[u32],
+    images: &[ImageInput],
+    image_token_id: Option<u64>,
+) -> VecDeque<(usize, usize)> {
+    let mut runs = VecDeque::new();
+    if images.is_empty() {
+        return runs;
+    }
+    let Some(image_token) = image_token_id else {
+        return runs;
+    };
+    let mut start = None;
+    for (i, &t) in tokens.iter().enumerate() {
+        if t as u64 == image_token {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            runs.push_back((s, i - s));
+        }
+    }
+    if let Some(s) = start {
+        runs.push_back((s, tokens.len() - s));
+    }
+    runs
+}
+
+/// Grow or shrink a chunk so that it does not split a placeholder run.
+///
+/// `off` is how much of the prompt has been consumed, `want` the chunk the
+/// planner would like and `limit` the rows it may use.  Returns 0 when the next
+/// run cannot fit in what is left, in which case the sequence waits a step.
+fn adjust_for_runs(
+    runs: &VecDeque<(usize, usize)>,
+    off: usize,
+    want: usize,
+    limit: usize,
+) -> usize {
+    if runs.is_empty() {
+        return want;
+    }
+    let end = off + want;
+    for &(s, l) in runs.iter() {
+        if s >= end {
+            break;
+        }
+        if s + l <= off {
+            continue; // already consumed; cannot happen, but be explicit
+        }
+        if s >= off {
+            // The run starts inside this chunk: take all of it, or stop before it.
+            let whole = s + l - off;
+            return if whole <= limit { whole } else { s - off };
+        }
+        // The run started before this chunk, which the planner never does.
+        let need = s + l - off;
+        return need.min(limit);
+    }
+    want
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image() -> ImageInput {
+        ImageInput {
+            pixel_values: Vec::new(),
+            grid: [1, 2, 2],
+        }
+    }
+
+    #[test]
+    fn placeholder_runs_are_contiguous_and_ordered() {
+        // no images: nothing to plan around
+        assert!(placeholder_runs(&[1, 2, 3], &[], Some(2)).is_empty());
+        // one run in the middle
+        let r = placeholder_runs(&[1, 2, 2, 2, 3], &[image()], Some(2));
+        assert_eq!(r, VecDeque::from([(1, 3)]));
+        // two runs, in prompt order
+        let r = placeholder_runs(&[2, 9, 2, 2, 9], &[image(), image()], Some(2));
+        assert_eq!(r, VecDeque::from([(0, 1), (2, 2)]));
+        // a run at the very end
+        let r = placeholder_runs(&[9, 2, 2], &[image()], Some(2));
+        assert_eq!(r, VecDeque::from([(1, 2)]));
+        // no image token id: nothing to plan around
+        assert!(placeholder_runs(&[1, 2, 3], &[image()], None).is_empty());
+    }
+
+    #[test]
+    fn a_chunk_never_splits_a_placeholder_run() {
+        // no runs: the chunk is whatever was asked for
+        assert_eq!(adjust_for_runs(&VecDeque::new(), 0, 8, 16), 8);
+        // the run fits: the chunk grows to swallow it whole
+        let runs = VecDeque::from([(4, 6)]);
+        assert_eq!(adjust_for_runs(&runs, 0, 8, 16), 10);
+        // the run does not fit in the budget: stop before it
+        let runs = VecDeque::from([(4, 6)]);
+        assert_eq!(adjust_for_runs(&runs, 0, 8, 8), 4);
+        // ... and if it starts at the offset, the sequence waits a step
+        let runs = VecDeque::from([(0, 6)]);
+        assert_eq!(adjust_for_runs(&runs, 0, 8, 4), 0);
+        // the run is beyond the chunk: the chunk is unchanged
+        let runs = VecDeque::from([(20, 4)]);
+        assert_eq!(adjust_for_runs(&runs, 0, 8, 16), 8);
+        // already consumed runs are skipped
+        let runs = VecDeque::from([(0, 2), (6, 3)]);
+        assert_eq!(adjust_for_runs(&runs, 4, 4, 16), 5);
+    }
+
+    #[test]
+    fn greedy_row_matches_the_engines_own_rule() {
+        // ties go to the lowest index, NaN is ignored
+        assert_eq!(greedy_row(&[1.0, 3.0, 3.0, 2.0]), 1);
+        assert_eq!(greedy_row(&[f32::NAN, 0.5]), 1);
+        assert_eq!(greedy_row(&[f32::NEG_INFINITY; 3]), 0);
     }
 }

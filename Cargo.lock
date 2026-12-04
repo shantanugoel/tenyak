@@ -213,6 +213,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenyak-serve"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tenyak-engine",
+ "tenyak-model",
+ "tenyak-tokenizer",
+]
+
+[[package]]
 name = "tenyak-tokenizer"
 version = "0.1.0"
 dependencies = [
