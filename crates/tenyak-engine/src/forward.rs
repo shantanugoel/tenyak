@@ -29,6 +29,7 @@ use tenyak_cuda::{bf16_to_f32, kernels, ops, DeviceBuf, Lt, PinnedBuf, Stream, M
 use tenyak_model::{Config, ModelStore, NgramHasher, TextConfig};
 
 use crate::hc::hyper_connection;
+use crate::profile::{Profile, Stage};
 use crate::rope::RopeTable;
 use crate::vision::{splice_image_embeddings_device, Grid, VisionTower};
 use crate::state::{QsaState, StatePool};
@@ -88,6 +89,14 @@ pub struct Engine {
     /// Verification only: when set, `forward` downloads named intermediates.
     /// Debug: sync after each stage and print how long it took.
     trace: bool,
+    /// Stage profile, when `TENYAK_PROFILE` is set.  Never synchronises the
+    /// stream, so it is safe to leave on inside a benchmark.
+    profile: Option<Arc<Profile>>,
+    /// `TENYAK_GPUPROF`: synchronise at every stage boundary so the profile
+    /// reports real GPU time instead of host launch time.
+    gpuprof: bool,
+    /// Moving cursor for `gmark`.
+    cursor: RefCell<std::time::Instant>,
     /// Debug: stop after this many layers.
     max_layers: usize,
     capture: bool,
@@ -141,6 +150,33 @@ impl Engine {
         let vision_config = full_cfg.vision_config;
         let cfg = full_cfg.text_config;
         let store = Arc::new(ModelStore::open(model_dir)?);
+        // Cold start: warm the weights in the background with a *bounded*
+        // read-ahead.  `TENYAK_WARM` selects the mode:
+        //   0     no background warming at all (promote strictly on demand)
+        //   1     bounded-window prefetch + promote (default)
+        //   2     unbounded prefault of everything -- the control; measurably
+        //         slower than 1 on this box, see `spawn_warmer_with_prefetch`
+        let warm_mode = std::env::var("TENYAK_WARM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1usize);
+        let warm_threads = std::env::var("TENYAK_WARM_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8usize);
+        let warm_window = std::env::var("TENYAK_WARM_WINDOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(24usize);
+        match warm_mode {
+            0 => {}
+            1 => {
+                store.spawn_warmer_with_prefetch(warm_threads, warm_window);
+            }
+            _ => {
+                store.spawn_prefaulter(warm_threads);
+            }
+        }
         let w = Weights::resolve(store.clone(), &cfg)?;
         let stream = Stream::new().map_err(|e| format!("stream: {e}"))?;
         let lt = Lt::new(64).ok_or("cuBLASLt init failed")?;
@@ -246,6 +282,9 @@ impl Engine {
             pinned,
             gate_act,
             trace: std::env::var("TENYAK_TRACE").is_ok(),
+            profile: Self::profile_from_env(),
+            gpuprof: std::env::var("TENYAK_GPUPROF").is_ok(),
+            cursor: RefCell::new(std::time::Instant::now()),
             max_layers: std::env::var("TENYAK_MAX_LAYERS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -473,6 +512,48 @@ impl Engine {
         }
     }
 
+    /// Accumulate `dt` into the named stage of the profile, when one is on.
+    ///
+    /// Unlike [`Engine::mark`] this never synchronises the stream, so it is
+    /// safe to leave in a benchmark: the stage boundaries it measures are
+    /// host-side (a gather, a blocking copy, a launch sequence) and the total
+    /// still adds up to the wall time of the call.
+    #[inline]
+    pub fn prof(&self, stage: Stage, dt: std::time::Duration) {
+        if let Some(p) = &self.profile {
+            p.add(stage, dt);
+        }
+    }
+
+    /// Attribute everything launched since the previous `gmark` to `stage`,
+    /// synchronising the stream so the measurement is real GPU time.
+    ///
+    /// Only active under `TENYAK_GPUPROF`, because the sync serialises the
+    /// pipeline and costs throughput.  Without it a profile only sees host-side
+    /// time, and the host returns from a forward long before the GPU has
+    /// finished the kernels it queued -- which is how a 73 s prefill can look
+    /// like 4 s of work.
+    fn gmark(&self, stage: Stage) {
+        if !self.gpuprof {
+            return;
+        }
+        let _ = self.stream.sync();
+        let mut cur = self.cursor.borrow_mut();
+        let now = std::time::Instant::now();
+        self.prof(stage, now.duration_since(*cur));
+        *cur = now;
+    }
+
+    /// Start a profile, or `None` when `TENYAK_PROFILE` is unset.
+    fn profile_from_env() -> Option<Arc<Profile>> {
+        std::env::var("TENYAK_PROFILE").ok().map(|_| Arc::new(Profile::default()))
+    }
+
+    /// The accumulated stage profile, if one is running.
+    pub fn profile(&self) -> Option<Arc<Profile>> {
+        self.profile.clone()
+    }
+
     pub fn eos(&self) -> u64 {
         self.cfg.eos_token_id().unwrap_or(0)
     }
@@ -546,6 +627,34 @@ impl Engine {
         self.forward_batch_with_images(tokens, slots, &[])
     }
 
+    /// Queue readahead for the n-gram rows `tokens` will need, without
+    /// advancing any state.
+    ///
+    /// Call this with the *next* chunk's tokens while the current chunk is still
+    /// computing: the pages land in the page cache during the GPU work, so the
+    /// next gather's page faults are minor instead of major.  On a long prefill
+    /// this is the difference between the 38 GiB n-gram table's disk reads being
+    /// hidden under compute and being paid in full.
+    ///
+    /// Safe to call with tokens that are never fed to the model — it only
+    /// touches the page cache.  A no-op on a checkpoint with no n-gram table.
+    pub fn prefetch_ngram(&self, slot: usize, tokens: &[u32]) {
+        let Some(layer) = (0..self.cfg.num_hidden_layers)
+            .find(|&l| self.cfg.ple_index_for_layer(l).is_some())
+        else {
+            return;
+        };
+        let Some(hasher) = self.hashers[layer].as_ref() else { return };
+        if tokens.is_empty() {
+            return;
+        }
+        let ctx = self.state.ngram_ctx[slot].clone();
+        let ids: Vec<u64> = tokens.iter().map(|x| *x as u64).collect();
+        let mut rows: Vec<u32> = Vec::with_capacity(tokens.len() * hasher.ngram_heads);
+        hasher.rows(&ctx, &ids, &mut rows);
+        self.store.prefault_ngram_rows(&rows);
+    }
+
     /// `forward_batch`, with images.  See [`Engine::forward_with_images`].
     pub fn forward_batch_with_images(
         &mut self,
@@ -585,6 +694,31 @@ impl Engine {
     /// The batched forward pass.  `rows` selects which token positions get a
     /// logits row, in the order returned.
     fn forward_impl(
+        &mut self,
+        tokens: &[u32],
+        slots: &[usize],
+        rows: &[usize],
+        images: &[ImageInput],
+    ) -> Result<Vec<f32>, String> {
+        let t_call = std::time::Instant::now();
+        let promote0 = self.store.promote_ns();
+        *self.cursor.borrow_mut() = t_call;
+        let result = self.forward_impl_inner(tokens, slots, rows, images);
+        // First-touch weight promotion blocks on the disk, so it is reported
+        // separately: it is what makes a cold call cost tens of seconds.
+        self.prof(
+            Stage::WeightPromote,
+            std::time::Duration::from_nanos(self.store.promote_ns().saturating_sub(promote0)),
+        );
+        self.gmark(Stage::Other);
+        if let Some(p) = &self.profile {
+            p.count();
+            p.add_total(t_call.elapsed());
+        }
+        result
+    }
+
+    fn forward_impl_inner(
         &mut self,
         tokens: &[u32],
         slots: &[usize],
@@ -685,7 +819,9 @@ impl Engine {
             self.cap(&format!("layer.{l}.hidden_in"), self.ws.hidden.as_ptr(), t * hdim);
 
             if lw.ple.is_some() {
+                self.gmark(Stage::Other);
                 self.ple(&groups, tokens, l, t, hdim, h, hc)?;
+                self.gmark(Stage::NgramUpload);
                 self.mark(&format!("layer {l} ple"), &t0);
                 // upstream feeds the hyper-connection the *post-PLE* state, so
                 // this — not `hidden_in` — is its input
@@ -711,10 +847,13 @@ impl Engine {
             self.cap(&format!("hc.{l}.attn_mixw"), self.ws.mix_w.as_ptr(), t * hdim);
             if let Some(gdn) = &lw.gdn {
                 let params = self.gdn_params[l].as_ref().unwrap().as_ptr();
+                self.gmark(Stage::Other);
                 self.gdn_block(gdn, params, &groups, l, gi, t, h)?;
+                self.gmark(Stage::DeltaNet);
                 gi += 1;
                 self.mark(&format!("layer {l} gdn"), &t0);
             } else {
+                self.gmark(Stage::Other);
                 self.qsa_block(
                     &self.ws,
                     &self.state.qsa_state(qi),
@@ -746,6 +885,7 @@ impl Engine {
             )?;
 
             self.mark(&format!("layer {l} mlp hc"), &t0);
+            self.gmark(Stage::Other);
             self.moe_block(
                 &self.ws,
                 &lw.moe,
@@ -754,6 +894,7 @@ impl Engine {
                 t,
                 h,
             )?;
+            self.gmark(Stage::Moe);
             self.cap(&format!("layer.{l}.mlp_out"), self.ws.block_out.as_ptr(), t * h);
             self.mark(&format!("layer {l} moe"), &t0);
             // Only meaningful on the sparse-attention layers: on the linear
@@ -856,6 +997,7 @@ impl Engine {
         // Row ids on the host, then gather the rows out of the page cache.
         // Each group hashes against its own slot's n-gram context, so the ids
         // come out in row order across the whole batch.
+        let t_hash = std::time::Instant::now();
         let mut rows = Vec::with_capacity(t * heads);
         for g in groups {
             let ctx = self.state.ngram_ctx[g.slot].clone();
@@ -866,13 +1008,19 @@ impl Engine {
             hasher.rows(&ctx, &ids, &mut rows);
             self.state.ngram_ctx[g.slot] = hasher.next_context(&ctx, &ids);
         }
+        self.prof(Stage::NgramHash, t_hash.elapsed());
+
         let nbytes = t * heads * row_bytes;
         let dst = unsafe { std::slice::from_raw_parts_mut(self.pinned.host_ptr() as *mut u8, nbytes) };
-        for (i, r) in rows.iter().enumerate() {
-            self.store
-                .gather_ngram_row(*r as usize, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;
-        }
+        // Batched and multi-threaded: each row is a 256-byte read at a random
+        // offset in a 38 GiB table, so a cold gather is latency-bound and one
+        // thread can only keep one read in flight.  See `ModelStore`'s module
+        // docs for what readahead amplification cost before this was fixed.
+        let t_gather = std::time::Instant::now();
+        self.store.gather_ngram_rows(&rows, dst)?;
+        self.prof(Stage::NgramGather, t_gather.elapsed());
 
+        let t_up = std::time::Instant::now();
         tenyak_cuda::memcpy_async(
             self.ws.ple_emb.as_ptr(),
             self.pinned.host_ptr(),
@@ -881,6 +1029,7 @@ impl Engine {
             &self.stream,
         )
         .map_err(|e| format!("ple emb: {e}"))?;
+        self.prof(Stage::NgramUpload, t_up.elapsed());
 
         let ple = self.w.layers[layer].ple.unwrap();
         let w_key = self.store.device_ptr(ple.key_proj)?;
@@ -1166,6 +1315,8 @@ impl Engine {
             }
             ws.idx_out.copy_from_host(&bytes).map_err(|e| format!("idx inject: {e}"))?;
         } else {
+        let t_idx = std::time::Instant::now();
+        self.gmark(Stage::Other);
         kernels::qsa_indexer(
             s,
             ws.idx_qk.as_ptr() as *const c_void,
@@ -1185,6 +1336,8 @@ impl Engine {
             t, slots, max_groups, idx_h, idx_kv, idx_d, rd, budget, ratio, cfg.rms_norm_eps,
         )
         .map_err(|e| format!("indexer: {e}"))?;
+        self.prof(Stage::Indexer, t_idx.elapsed());
+        self.gmark(Stage::Indexer);
         }
         self.mark(
             if inject_path.is_some() { "qsa indexer (injected)" } else { "qsa indexer" },
@@ -1192,6 +1345,7 @@ impl Engine {
         );
 
         // sparse attention over the selected positions
+        let t_attn = std::time::Instant::now();
         kernels::qsa_attention(
             s,
             ws.attn.as_ptr() as *const c_void,
@@ -1207,6 +1361,8 @@ impl Engine {
             t, slots, self.state.max_len, nh, nkv, hd, width,
         )
         .map_err(|e| format!("attention: {e}"))?;
+        self.prof(Stage::QsaAttention, t_attn.elapsed());
+        self.gmark(Stage::QsaAttention);
         self.mark("qsa attention", &tq);
 
         // Captures report the first group's cache (verification runs one slot).

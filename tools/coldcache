@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Force a genuinely cold weight cache, without root.
+
+`docs/BACKLOG.md` asks for cold-boot numbers "on a cold process (drop the page
+cache or use a fresh boot; state the method)".  Dropping the whole page cache
+needs root and this box has no passwordless sudo, but `posix_fadvise` with
+`POSIX_FADV_DONTNEED` evicts a file's clean pages from the page cache without
+any privilege.  That is exactly the state a fresh boot would be in for the
+weights, which is what a cold-boot measurement needs.
+
+    tools/coldcache models/qwen4-35b-a3b          # evict every shard
+    tools/coldcache models/qwen4-35b-a3b --keep-ngram
+    tools/coldcache --report models/qwen4-35b-a3b # how much is cached now
+
+`--keep-ngram` leaves the 38 GiB n-gram table cached, which isolates "cold
+weights" from "cold n-gram table" -- two different bottlenecks with different
+fixes, and mixing them makes a cold-boot number uninterpretable.
+
+Note this only evicts *clean* pages.  A page the kernel has dirty, or one that
+is still mapped and in use by a running process, stays.  Nothing should be
+running against the checkpoint when you use this.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import sys
+
+
+def shards(model_dir: str) -> list[str]:
+    out = sorted(glob.glob(os.path.join(model_dir, "*.safetensors")))
+    if not out:
+        sys.exit(f"no .safetensors in {model_dir}")
+    return out
+
+
+def is_ngram(path: str) -> bool:
+    """A shard is n-gram-bearing if its header mentions the table.
+
+    Cheaper and more robust than parsing the index: we only need to know
+    whether to skip it under --keep-ngram.
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1 << 20)
+    except OSError:
+        return False
+    return b"ngram_embedding" in head
+
+
+def cached_bytes(path: str) -> int:
+    """Bytes of this file resident in the page cache, via mincore.
+
+    `mmap.mmap` does not expose its base address, so map through libc directly.
+    """
+    import ctypes
+    import mmap as _mmap
+
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long
+    ]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte)]
+
+    size = os.path.getsize(path)
+    if size == 0:
+        return 0
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        addr = libc.mmap(None, size, _mmap.PROT_READ, _mmap.MAP_SHARED, fd, 0)
+        if addr is None or addr == ctypes.c_void_p(-1).value:
+            return -1
+        try:
+            pagesize = os.sysconf("SC_PAGE_SIZE")
+            npages = (size + pagesize - 1) // pagesize
+            vec = (ctypes.c_ubyte * npages)()
+            if libc.mincore(ctypes.c_void_p(addr), size, vec) != 0:
+                return -1
+            return sum(1 for v in vec if v & 1) * pagesize
+        finally:
+            libc.munmap(ctypes.c_void_p(addr), size)
+    finally:
+        os.close(fd)
+
+
+def evict(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("model_dir")
+    ap.add_argument("--keep-ngram", action="store_true", help="leave n-gram shards cached")
+    ap.add_argument("--report", action="store_true", help="only report what is cached")
+    args = ap.parse_args()
+
+    files = shards(args.model_dir)
+    total = 0
+    evicted = 0
+    for p in files:
+        size = os.path.getsize(p)
+        total += size
+        ngram = is_ngram(p)
+        if args.report:
+            c = cached_bytes(p)
+            tag = "ngram" if ngram else "weights"
+            print(f"{c / 2**30:8.2f} GiB cached of {size / 2**30:7.2f} GiB  [{tag}]  {os.path.basename(p)}")
+            continue
+        if args.keep_ngram and ngram:
+            continue
+        evict(p)
+        evicted += size
+    if not args.report:
+        print(f"evicted {evicted / 2**30:.2f} GiB of {total / 2**30:.2f} GiB "
+              f"across {len(files)} shards"
+              + (" (n-gram shards kept)" if args.keep_ngram else ""))
+
+
+if __name__ == "__main__":
+    main()

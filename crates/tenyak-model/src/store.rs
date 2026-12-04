@@ -12,6 +12,25 @@
 //! We deliberately do not `cudaHostRegister` the shards: registration
 //! page-locks the whole range, and shards mix expert weights with n-gram rows,
 //! so registering would pin the very table we want the kernel to evict.
+//!
+//! ## The n-gram table is read randomly, and readahead destroys it
+//!
+//! Each token gathers 16 rows of 128 bf16 = 256 B, and those rows land at
+//! uniformly random offsets across a 38 GiB table.  Every gather is therefore a
+//! cold 4 KiB page fault with no locality at all.  The kernel's default
+//! readahead reads a window around each fault, and on this access pattern that
+//! window is pure waste.
+//!
+//! Measured on a 512k-token prefill before this was fixed: a 2048-token chunk
+//! needs 2048 * 16 * 256 B = 8.4 MB of n-gram bytes, but the process read
+//! ~1.7 GB from disk to serve it — about 200x amplification — at 271 MB/s.
+//! That alone put prefill at ~6.3 s per 2048-token chunk (~320 tok/s) and made
+//! it *rise* with context as the page cache filled.
+//!
+//! So the n-gram ranges are marked `MADV_RANDOM`, which disables readahead and
+//! makes each fault read exactly the page it needs, and the gather itself runs
+//! on several threads because the reads are latency- rather than
+//! bandwidth-bound.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -85,6 +104,10 @@ pub struct ModelStore {
     stream: Stream,
     pub warmed_bytes: AtomicU64,
     pub warmed_tensors: AtomicU64,
+    /// Nanoseconds spent blocked in first-touch promotion.  A cold call spends
+    /// tens of seconds here and nothing else, so it is worth separating from
+    /// compute when profiling.
+    promote_ns: AtomicU64,
 }
 
 fn page_size() -> usize {
@@ -94,6 +117,19 @@ fn page_size() -> usize {
     } else {
         v as usize
     }
+}
+
+/// How many threads a batched n-gram gather may use.
+///
+/// Overridable with `TENYAK_NGRAM_THREADS`; the default of 8 is the point where
+/// `docs/DESIGN.md` §3.0 measured the gather stop improving (3.93 ms/token on
+/// one thread, 0.71 ms/token on eight).
+pub fn ngram_gather_threads() -> usize {
+    std::env::var("TENYAK_NGRAM_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(8)
 }
 
 impl ModelStore {
@@ -133,7 +169,8 @@ impl ModelStore {
 
         let resident = (0..infos.len()).map(|_| OnceLock::new()).collect();
         let ngram = Self::find_ngram_table(&infos, &index);
-        Ok(Self {
+
+        let store = Self {
             dir: dir.to_path_buf(),
             shards,
             infos,
@@ -143,7 +180,44 @@ impl ModelStore {
             stream: Stream::new().map_err(|e| format!("cuda stream: {e}"))?,
             warmed_bytes: AtomicU64::new(0),
             warmed_tensors: AtomicU64::new(0),
-        })
+            promote_ns: AtomicU64::new(0),
+        };
+        store.mark_ngram_random();
+        Ok(store)
+    }
+
+    /// Mark every n-gram tensor's pages `MADV_RANDOM` so the kernel stops
+    /// reading a readahead window around each of the 16 random row gathers per
+    /// token.  See the module docs for the measured cost of not doing this.
+    ///
+    /// The other tensors in the same shards are left alone: they are promoted
+    /// to device memory in large sequential copies, where readahead helps.
+    fn mark_ngram_random(&self) {
+        let ps = page_size();
+        // Per shard, the page ranges the n-gram tensors cover, merged so that
+        // two tensors sharing a page do not produce overlapping advice calls.
+        let mut per_shard: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for i in self.infos.iter().filter(|i| i.is_ngram()) {
+            let base = self.shards[i.shard].mmap.as_ptr() as usize;
+            let start = (base + i.offset) & !(ps - 1);
+            let end = (base + i.offset + i.nbytes + ps - 1) & !(ps - 1);
+            per_shard.entry(i.shard).or_default().push((start, end));
+        }
+        for ranges in per_shard.values_mut() {
+            ranges.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            for &(s, e) in ranges.iter() {
+                match merged.last_mut() {
+                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                    _ => merged.push((s, e)),
+                }
+            }
+            for (s, e) in merged {
+                unsafe {
+                    libc::madvise(s as *mut c_void, e - s, libc::MADV_RANDOM);
+                }
+            }
+        }
     }
 
     fn discover(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -247,6 +321,7 @@ impl ModelStore {
     }
 
     fn copy_to_device(&self, id: usize) -> Result<DeviceBuf, String> {
+        let t0 = std::time::Instant::now();
         let info = &self.infos[id];
         let buf = DeviceBuf::new(info.nbytes).map_err(|e| format!("cudaMalloc: {e}"))?;
         buf.copy_from_host(self.host_bytes(id))
@@ -260,7 +335,14 @@ impl ModelStore {
         self.warmed_bytes
             .fetch_add(info.nbytes as u64, Ordering::Relaxed);
         self.warmed_tensors.fetch_add(1, Ordering::Relaxed);
+        self.promote_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(buf)
+    }
+
+    /// Nanoseconds spent blocked in first-touch promotion so far.
+    pub fn promote_ns(&self) -> u64 {
+        self.promote_ns.load(Ordering::Relaxed)
     }
 
     fn drop_source_pages(&self, id: usize) {
@@ -324,6 +406,108 @@ impl ModelStore {
         })
     }
 
+    /// Promote tensors in the background, with a bounded look-ahead of
+    /// `prefetch` tensors read ahead of the promoter on `threads` threads.
+    ///
+    /// This is the cold-start path, and the look-ahead bound is the whole
+    /// point.  Reading *everything* ahead is worse than reading nothing: this
+    /// box has one memory pool, so a prefaulted weight is a page-cache page
+    /// that the promoter's `cudaMalloc` then has to evict to make room for the
+    /// device copy.  Measured on a 64k cold start, an unbounded 16-thread
+    /// prefault took 108.9 s to the first chunk against 82.6 s with no
+    /// prefault at all -- filling the cache made the load slower, because every
+    /// page was read twice.
+    ///
+    /// With the window bounded to a few tensors, the pages are still in cache
+    /// when the promoter reaches them, and the transient double-counting stays
+    /// at a few hundred MB instead of 67.7 GiB.
+    ///
+    /// Dense weights come first (see [`ModelStore::warm_order`]) so a short
+    /// prompt's first token does not wait behind 60 GiB of experts it will not
+    /// touch.
+    pub fn spawn_warmer_with_prefetch(
+        self: &Arc<Self>,
+        threads: usize,
+        prefetch: usize,
+    ) -> std::thread::JoinHandle<()> {
+        let order = self.warm_order();
+        let threads = threads.max(1);
+        let prefetch = prefetch.max(1);
+        // Index of the tensor the promoter is on; prefetchers stay within
+        // `prefetch` of it and wait otherwise.
+        let front = Arc::new(AtomicU64::new(0));
+        let promoter = {
+            let store = Arc::clone(self);
+            let front = Arc::clone(&front);
+            let order = order.clone();
+            std::thread::spawn(move || {
+                for (i, &id) in order.iter().enumerate() {
+                    front.store(i as u64, Ordering::Relaxed);
+                    if store.is_resident(id) {
+                        continue;
+                    }
+                    if let Err(e) = store.device_ptr(id) {
+                        eprintln!("[warmer] tensor {} failed: {e}", store.infos[id].name);
+                    }
+                }
+                front.store(order.len() as u64, Ordering::Relaxed);
+            })
+        };
+        for k in 0..threads {
+            let store = Arc::clone(self);
+            let front = Arc::clone(&front);
+            let order = order.clone();
+            std::thread::spawn(move || {
+                for (i, &id) in order.iter().enumerate() {
+                    if i % threads != k {
+                        continue;
+                    }
+                    // Do not run more than `prefetch` tensors ahead of the
+                    // promoter: that is what bounds the double-counted memory.
+                    while (i as u64).saturating_sub(front.load(Ordering::Relaxed))
+                        > prefetch as u64
+                    {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    if !store.is_resident(id) {
+                        store.prefault(id);
+                    }
+                }
+            });
+        }
+        promoter
+    }
+
+    /// Queue readahead for every warmable tensor, across `threads` threads, in
+    /// [`ModelStore::warm_order`] order (dense weights first).
+    ///
+    /// **Prefer [`ModelStore::spawn_warmer_with_prefetch`].**  This fills the
+    /// whole page cache with weights, which on a single-memory-pool box makes a
+    /// cold load *slower* -- see that function's docs for the measurement.
+    /// Kept because it is the right tool when the destination is not device
+    /// memory, and as the control for that measurement.
+    pub fn spawn_prefaulter(self: &Arc<Self>, threads: usize) -> Vec<std::thread::JoinHandle<()>> {
+        let order = self.warm_order();
+        let threads = threads.max(1).min(order.len().max(1));
+        let per = order.len().div_ceil(threads);
+        (0..threads)
+            .filter_map(|i| {
+                let chunk: Vec<usize> = order[i * per..((i + 1) * per).min(order.len())].to_vec();
+                if chunk.is_empty() {
+                    return None;
+                }
+                let store = Arc::clone(self);
+                Some(std::thread::spawn(move || {
+                    for id in chunk {
+                        if !store.is_resident(id) {
+                            store.prefault(id);
+                        }
+                    }
+                }))
+            })
+            .collect()
+    }
+
     /// Copy one n-gram row out of the page cache into `dst`.
     /// `dst` must be `row_bytes` long. Touching a cold row faults it in.
     pub fn gather_ngram_row(&self, row: usize, dst: &mut [u8]) -> Result<(), String> {
@@ -338,6 +522,138 @@ impl ModelStore {
         let src = self.host_bytes(tid);
         dst.copy_from_slice(&src[off..off + t.row_bytes]);
         Ok(())
+    }
+
+    /// Gather many n-gram rows into `dst`, which must be `rows.len() *
+    /// row_bytes` long.
+    ///
+    /// Each row is a 256-byte read at a uniformly random offset in a 38 GiB
+    /// table, so a cold gather is a 4 KiB page fault per row and the cost is
+    /// read *latency*, not bandwidth: one thread can only keep one read in
+    /// flight.  Splitting the rows across threads therefore scales almost
+    /// linearly until the NVMe queue is saturated.  `docs/DESIGN.md` §3.0
+    /// measured 3.93 ms/token on one thread against 0.71 ms/token on eight.
+    ///
+    /// A small batch is gathered serially: spawning threads to read a handful
+    /// of rows costs more than the reads.
+    pub fn gather_ngram_rows(&self, rows: &[u32], dst: &mut [u8]) -> Result<(), String> {
+        let t = self
+            .ngram
+            .as_ref()
+            .ok_or_else(|| "no n-gram table".to_string())?;
+        let row_bytes = t.row_bytes;
+        if dst.len() != rows.len() * row_bytes {
+            return Err(format!(
+                "gather_ngram_rows: {} rows need {} bytes, got {}",
+                rows.len(),
+                rows.len() * row_bytes,
+                dst.len()
+            ));
+        }
+        for &r in rows {
+            if r as usize >= t.total_rows {
+                return Err(format!("n-gram row {r} out of range {}", t.total_rows));
+            }
+        }
+
+        // Threads to use: enough to saturate the NVMe queue, but not so many
+        // that they fight the GPU's own threads for the 20 cores.
+        let threads = ngram_gather_threads().min(rows.len() / 64).max(1);
+        if threads <= 1 {
+            for (i, &r) in rows.iter().enumerate() {
+                self.gather_ngram_row(r as usize, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;
+            }
+            return Ok(());
+        }
+
+        let per = rows.len().div_ceil(threads);
+        let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            let mut rest: &mut [u8] = dst;
+            for chunk in rows.chunks(per) {
+                let (head, tail) = rest.split_at_mut(chunk.len() * row_bytes);
+                rest = tail;
+                let err_ref = &err;
+                scope.spawn(move || {
+                    for (i, &r) in chunk.iter().enumerate() {
+                        if let Err(e) = self
+                            .gather_ngram_row(r as usize, &mut head[i * row_bytes..(i + 1) * row_bytes])
+                        {
+                            if let Ok(mut slot) = err_ref.lock() {
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        match err.into_inner() {
+            Ok(Some(e)) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Prefault a tensor's pages so a later copy to device memory reads from
+    /// the page cache instead of the disk.  `MADV_WILLNEED` queues the readahead
+    /// and returns immediately, so this is cheap to call from a prefetch thread.
+    pub fn prefault(&self, id: usize) {
+        let i = &self.infos[id];
+        let ps = page_size();
+        let base = self.shards[i.shard].mmap.as_ptr() as usize;
+        let start = (base + i.offset) & !(ps - 1);
+        let end = (base + i.offset + i.nbytes + ps - 1) & !(ps - 1);
+        unsafe {
+            libc::madvise(start as *mut c_void, end - start, libc::MADV_WILLNEED);
+        }
+    }
+
+    /// Queue readahead for the pages holding `rows`.
+    ///
+    /// This is what lets a long prefill overlap its n-gram disk reads with its
+    /// GPU compute: the caller issues this for chunk *i+1* while chunk *i* is
+    /// still running, so by the time the gather happens the pages are already
+    /// in the page cache and the faults are minor instead of major.
+    ///
+    /// The rows are `MADV_RANDOM` (see the module docs), which suppresses the
+    /// kernel's own speculative readahead but not an explicit `MADV_WILLNEED`,
+    /// so this asks for exactly the pages that will be needed and nothing else.
+    pub fn prefault_ngram_rows(&self, rows: &[u32]) {
+        let Some(t) = self.ngram.as_ref() else { return };
+        let ps = page_size();
+        let threads = ngram_gather_threads().min(rows.len() / 256).max(1);
+        let per = rows.len().div_ceil(threads);
+        // Absolute address of each n-gram shard's first byte, indexed by the
+        // shard number `NgramTable::locate` returns.
+        let shard_base: Vec<usize> = t
+            .tensor_ids
+            .iter()
+            .map(|&tid| {
+                let i = &self.infos[tid];
+                self.shards[i.shard].mmap.as_ptr() as usize + i.offset
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for chunk in rows.chunks(per) {
+                let shard_base = &shard_base;
+                scope.spawn(move || {
+                    for &r in chunk {
+                        let row = r as usize;
+                        if row >= t.total_rows {
+                            continue;
+                        }
+                        let at = shard_base[row / t.rows_per_shard]
+                            + (row % t.rows_per_shard) * t.row_bytes;
+                        let start = at & !(ps - 1);
+                        unsafe {
+                            libc::madvise(start as *mut c_void, ps, libc::MADV_WILLNEED);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     pub fn total_bytes(&self) -> u64 {

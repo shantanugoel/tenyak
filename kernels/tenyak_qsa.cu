@@ -451,37 +451,21 @@ __device__ void bitonic_sort_ull(unsigned long long *a, int n, int tid, int nthr
     }
 }
 
-__global__ void k_qsa_index(const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
-                             const bf16 *__restrict__ idx_k_cache,
-                             const float *__restrict__ cos_tab,
-                             const float *__restrict__ sin_tab, const int *__restrict__ slot,
-                             const int *__restrict__ pos, float *__restrict__ scores,
-                             int *__restrict__ out_idx, int T, int Hq_idx, int Hkv_idx,
-                             int D_idx, int rotary_dim, int budget, int compress_ratio,
-                             int group_budget, int max_groups, float eps, int idx_width,
-                             int npow2_pairs) {
-    extern __shared__ char smem_raw[];
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int nthreads = blockDim.x;
-    const int lane = tid & 31, warp = tid >> 5;
-    const int nwarps = nthreads >> 5;
-
-    // shared layout
-    const int inv_n = (Hq_idx + 1) & ~1; // keep the u64 array 8-byte aligned
-    float *q_sh = (float *)smem_raw;                                 // Hq_idx*D_idx
-    float *inv_sh = q_sh + (size_t)Hq_idx * D_idx;                   // inv_n
-    unsigned long long *pairs = (unsigned long long *)(inv_sh + inv_n); // npow2_pairs
-    int *sw = (int *)(pairs + npow2_pairs);                          // 32 ints
-    int *scan = sw + 32;                                             // nthreads ints
-    int *cnt = scan + nthreads;                                      // 1 int
-
-    const int s = slot[t];
-    const int p = pos[t];
-    const int query_count = p + 1;
-    const size_t qkv_dim = (size_t)(Hq_idx + Hkv_idx) * D_idx;
-
-    // ---- normalise + rope the indexer query ------------------------------
+// Normalise and RoPE one indexer query into `q_sh` (Hq_idx * D_idx floats).
+//
+// Split out of the scoring kernel because the scoring grid now has many blocks
+// per query, and each of them needs the prepared query.  It is a handful of
+// 128-wide rows, so recomputing it per block costs nothing next to the scan.
+__device__ __forceinline__ void qsa_prepare_query(const bf16 *__restrict__ qk_raw,
+                                                  const bf16 *__restrict__ q_norm_w,
+                                                  const float *__restrict__ cos_tab,
+                                                  const float *__restrict__ sin_tab,
+                                                  float *__restrict__ q_sh,
+                                                  float *__restrict__ inv_sh, int t, int p,
+                                                  int Hq_idx, int D_idx, int rotary_dim,
+                                                  float eps, int tid, int lane, int warp,
+                                                  int nwarps) {
+    const size_t qkv_dim = (size_t)(Hq_idx + 1) * D_idx; // Hq_idx + Hkv_idx(=1)
     for (int h = warp; h < Hq_idx; h += nwarps) {
         const bf16 *xr = qk_raw + ((size_t)t * qkv_dim + (size_t)h * D_idx);
         double acc = 0.0;
@@ -516,15 +500,55 @@ __global__ void k_qsa_index(const bf16 *__restrict__ qk_raw, const bf16 *__restr
         }
     }
     __syncthreads();
+}
 
-    // ---- score every visible group ---------------------------------------
-    int cg = query_count / compress_ratio;
+// Score one chunk of the visible groups for one query.
+//
+// Grid is (T, nchunks): one block per (query, group-chunk).  This is the fix
+// for long-context decode.  The old kernel launched `<<<T, threads>>>` and did
+// the whole group scan inside one block per query, so a decode step -- T = 1 --
+// put a single block on a 48-SM GPU and scanned every group with it.  Decode
+// then cost ~0.58 us per token of context, which extrapolates to well over half
+// a second per token at 1M.  Splitting the scan over chunks puts the whole GPU
+// on it.
+__global__ void k_qsa_score(const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
+                            const bf16 *__restrict__ idx_k_cache,
+                            const float *__restrict__ cos_tab,
+                            const float *__restrict__ sin_tab, const int *__restrict__ slot,
+                            const int *__restrict__ pos, float *__restrict__ scores,
+                            int T, int Hq_idx, int Hkv_idx, int D_idx, int rotary_dim,
+                            int compress_ratio, int max_groups, int nchunks, float eps) {
+    extern __shared__ char smem_raw[];
+    const int t = blockIdx.x;
+    const int chunk_id = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nwarps = nthreads >> 5;
+
+    const int inv_n = (Hq_idx + 1) & ~1;
+    float *q_sh = (float *)smem_raw;
+    float *inv_sh = q_sh + (size_t)Hq_idx * D_idx;
+
+    const int s = slot[t];
+    const int p = pos[t];
+    qsa_prepare_query(qk_raw, q_norm_w, cos_tab, sin_tab, q_sh, inv_sh, t, p, Hq_idx, D_idx,
+                      rotary_dim, eps, tid, lane, warp, nwarps);
+
+    int cg = (p + 1) / compress_ratio;
     if (cg > max_groups) cg = max_groups;
+    if (cg <= 0) return;
+
+    const int per = (cg + nchunks - 1) / nchunks;
+    const int g0 = chunk_id * per;
+    const int g1 = min(cg, g0 + per);
+    if (g0 >= g1) return;
+
     float *srow = scores + (size_t)t * max_groups;
     const bf16 *cache_base = idx_k_cache + (size_t)s * max_groups * D_idx;
     const int vd = D_idx / 32; // dims per lane (D_idx must be a multiple of 32)
     const float inv_sqrt_d = ty_rsqrt((float)D_idx);
-    for (int g = warp; g < cg; g += nwarps) {
+    for (int g = g0 + warp; g < g1; g += nwarps) {
         const bf16 *kg = cache_base + (size_t)g * D_idx;
         float acc_score = 0.f;
         for (int h = 0; h < Hq_idx; ++h) {
@@ -536,9 +560,31 @@ __global__ void k_qsa_index(const bf16 *__restrict__ qk_raw, const bf16 *__restr
         }
         if (lane == 0) srow[g] = acc_score * inv_sqrt_d;
     }
-    __syncthreads();
+}
 
-    // ---- deterministic top-k ----------------------------------------------
+// Deterministic top-k over the scores `k_qsa_score` wrote, one block per query.
+__global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict__ pos,
+                             float *__restrict__ scores, int *__restrict__ out_idx, int T,
+                             int compress_ratio, int budget, int group_budget, int max_groups,
+                             int idx_width, int npow2_pairs) {
+    extern __shared__ char smem_raw[];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int nwarps = nthreads >> 5;
+
+    unsigned long long *pairs = (unsigned long long *)smem_raw;
+    int *sw = (int *)(pairs + npow2_pairs);
+    int *scan = sw + 32;
+    int *cnt = scan + nthreads;
+
+    const int p = pos[t];
+    const int query_count = p + 1;
+    int cg = query_count / compress_ratio;
+    if (cg > max_groups) cg = max_groups;
+    float *srow = scores + (size_t)t * max_groups;
+
     const int k_sel = min(group_budget, cg);
     if (k_sel > 0) {
         const int chunk = (cg + nthreads - 1) / nthreads;
@@ -667,20 +713,46 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
                                          row_len, p0, Hq_idx, Hkv_idx, D_idx, compress_ratio);
     TY_CHECK(cudaGetLastError());
 
-    // scoring + selection
-    // shared: q_sh (Hq_idx*D_idx floats) | inv_sh (Hq_idx floats, padded to 8B)
-    //         | pairs (npow2_pairs u64) | sw (32 ints) | scan (nthreads ints)
-    //         | cnt (1 int)
+    // scoring, then selection
     const size_t q_bytes = (size_t)Hq_idx * D_idx * sizeof(float);
     const size_t inv_bytes = (size_t)(((Hq_idx + 1) & ~1) * (int)sizeof(float));
+    const size_t score_smem = q_bytes + inv_bytes;
     const size_t pairs_bytes = (size_t)npow2_pairs * sizeof(unsigned long long);
-    const size_t idx_smem = q_bytes + inv_bytes + pairs_bytes +
-                            (size_t)(32 + threads + 1) * sizeof(int);
+    const size_t sel_smem = pairs_bytes + (size_t)(32 + threads + 1) * sizeof(int);
     const int idx_width = budget + compress_ratio - 1;
-    k_qsa_index<<<T, threads, idx_smem, st>>>(
+
+    // How many chunks to split each query's group scan into.
+    //
+    // A decode step is T = 1, so without chunking the whole scan runs in one
+    // block on a 48-SM GPU.  Aim for enough blocks to fill the machine several
+    // times over, but keep at least ~512 groups per block so the per-block
+    // query preparation stays amortised.
+    const int max_pos = (max_groups * compress_ratio) + 1;
+    int cg_max = max_pos / compress_ratio;
+    if (cg_max > max_groups) cg_max = max_groups;
+    int nchunks = (cg_max + 511) / 512;
+    if (nchunks < 1) nchunks = 1;
+    if (nchunks > 512) nchunks = 512;
+    // With many queries already filling the machine, chunking buys less; cap
+    // the grid so a 2048-token prefill chunk does not launch millions of blocks.
+    const long long want_blocks = 4096;
+    long long have = (long long)T * nchunks;
+    if (have > want_blocks && T > 1) {
+        int cap = (int)(want_blocks / T);
+        if (cap < 1) cap = 1;
+        if (nchunks > cap) nchunks = cap;
+    }
+
+    dim3 sgrid(T, nchunks);
+    k_qsa_score<<<sgrid, threads, score_smem, st>>>(
         (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab, sin_tab,
-        slot, pos, scores, out_idx, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, budget,
-        compress_ratio, group_budget, max_groups, eps, idx_width, npow2_pairs);
+        slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio, max_groups,
+        nchunks, eps);
+    TY_CHECK(cudaGetLastError());
+
+    k_qsa_select<<<T, threads, sel_smem, st>>>(
+        slot, pos, scores, out_idx, T, compress_ratio, budget, group_budget, max_groups,
+        idx_width, npow2_pairs);
     TY_CHECK(cudaGetLastError());
     return 0;
 }

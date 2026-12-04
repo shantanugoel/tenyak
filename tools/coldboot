@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Cold-boot measurement: evict the weight page cache, then time engine
+# construction and the first forward.
+#
+#   tools/coldboot [len] [modes]
+#
+# `len`   prompt length to prefill in the first chunk (default 2048).
+# `modes` TENYAK_WARM settings to compare (default "0 1 2").
+#
+# Method, so the number means something:
+#
+#   * The whole sweep runs inside ONE `tools/gpu --exclusive` lease, and each
+#     mode's `tools/coldcache` runs inside it too.  That ordering matters: if the
+#     cache is evicted before the lease is taken, another process can warm it
+#     while this script waits for the GPU, and the "cold" run is not cold.  That
+#     bug invalidated one sweep before it was caught.
+#   * `tools/coldcache` evicts every shard with posix_fadvise(DONTNEED), which
+#     needs no root and is the state a fresh boot would be in.  The n-gram table
+#     is evicted too: a cold boot has a cold n-gram table, and mixing the two
+#     makes a cold-boot number uninterpretable.
+#   * Only the FIRST chunk is timed.  That is time-to-first-token for a prompt
+#     of that length.  Steady-state decode is measured elsewhere and must never
+#     be read off a cold run.
+#
+# The three modes are controls for each other:
+#   0  promote strictly on demand: single-threaded demand faults, no overlap
+#   1  bounded-window parallel prefetch + promote (the default)
+#   2  unbounded prefault of all 67.7 GiB, then promote
+# Mode 2 is expected to LOSE to mode 1: this box has one memory pool, so a
+# prefaulted weight is a page-cache page the promoter's cudaMalloc then evicts.
+
+set -uo pipefail
+cd "$(dirname "$0")/.."
+export PATH=/usr/local/cuda-13.0/bin:$PATH
+
+LEN="${1:-2048}"
+MODES="${2:-0 1 2}"
+mkdir -p tmp/logs
+
+# Re-enter under the exclusive lease so the eviction happens while we hold it.
+if [[ "${TENYAK_COLD_INNER:-0}" != "1" ]]; then
+  exec env TENYAK_COLD_INNER=1 tools/gpu --exclusive bash "$0" "$LEN" "$MODES"
+fi
+
+for mode in $MODES; do
+  python3 tools/coldcache models/qwen4-35b-a3b > /dev/null
+  log="tmp/logs/coldboot-mode${mode}-len${LEN}.log"
+  echo "=== TENYAK_WARM=$mode  len=$LEN ==="
+  TENYAK_WARM="$mode" ./target/release/ctxbench models/qwen4-35b-a3b \
+    --slots 1 --len "$LEN" --chunk "$LEN" --decode 1 --repeat 1 \
+    > "$log" 2>&1
+  grep -E 'engine load|first chunk' "$log" | head -3
+  echo "  log: $log"
+  echo
+done

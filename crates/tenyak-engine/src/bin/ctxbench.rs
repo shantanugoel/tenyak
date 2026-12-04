@@ -74,6 +74,9 @@ fn main() {
         // ---- chunked prefill ---------------------------------------------
         let mut logits: Vec<f32> = Vec::new();
         let t_pre = Instant::now();
+        if let Some(p) = engine.profile() {
+            p.reset();
+        }
         let mut done = 0usize;
         let mut first_chunk_ms = 0f64;
         let mut last_chunk_ms = 0f64;
@@ -85,6 +88,17 @@ fn main() {
                 for t in 0..n {
                     toks.push(stream(s, done + t));
                     ids.push(s);
+                }
+            }
+            // Overlap the next chunk's n-gram disk reads with this chunk's GPU
+            // work.  Without this the 38 GiB table's page faults are paid in
+            // full before every chunk, serially.
+            let ahead = chunk.min(len - (done + n));
+            if ahead > 0 {
+                for s in 0..slots {
+                    let next: Vec<u32> =
+                        (0..ahead).map(|t| stream(s, done + n + t)).collect();
+                    engine.prefetch_ngram(s, &next);
                 }
             }
             let t0 = Instant::now();
@@ -116,7 +130,8 @@ fn main() {
             last_chunk_ms / first_chunk_ms.max(1e-9)
         );
 
-        // ---- decode ------------------------------------------------------
+        // Capture the prefill attribution before the decode loop resets it.
+        let prefill_profile = engine.profile().map(|p| p.report());
         let mut next: Vec<u32> = Vec::with_capacity(slots);
         for s in 0..slots {
             if logits.is_empty() {
@@ -133,8 +148,10 @@ fn main() {
             }
         }
         let t_dec = Instant::now();
-        for _ in 0..decode {
-            logits = engine
+        if let Some(p) = engine.profile() {
+            p.reset();
+        }
+        for _ in 0..decode {            logits = engine
                 .forward_batch(&next, &(0..slots).collect::<Vec<_>>())
                 .expect("decode");
             for s in 0..slots {
@@ -162,6 +179,15 @@ fn main() {
             (decode * slots) as f64 / dec.as_secs_f64(),
             dec.as_secs_f64() * 1e3 / (decode * slots).max(1) as f64
         );
+
+        if let Some(p) = engine.profile() {
+            println!("\nstage profile, pass {} DECODE:", pass + 1);
+            print!("{}", p.report());
+        }
+        if let Some(r) = prefill_profile {
+            println!("\nstage profile, pass {} PREFILL:", pass + 1);
+            print!("{r}");
+        }
 
         for s in 0..slots {
             engine.free_sequence(s);

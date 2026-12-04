@@ -4,6 +4,7 @@ pub mod forward;
 pub mod mtp;
 pub mod golden;
 pub mod hc;
+pub mod profile;
 pub mod rope;
 pub mod scheduler;
 pub mod state;
@@ -12,6 +13,7 @@ pub mod weights;
 pub mod workspace;
 
 pub use forward::Engine;
+pub use profile::{Profile, Stage};
 pub use rope::RopeTable;
 pub use scheduler::{Scheduler, StepReport};
 pub use vision::{Grid, VisionOutput, VisionTower};
