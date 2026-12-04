@@ -63,6 +63,15 @@ the wrong way under autotuning (128 -> 146 ms), so cuBLASLt cannot do better
 than ~10.7 TFLOP/s on the `[T,8192]x[8192,256]` shape and a custom kernel is the
 only route there.
 
+**MoE tile height: tried, does not pay.** `TY_BM` 64 -> 128 (so one tile covers
+an expert's ~128 tokens at chunk 4096, instead of streaming its weights twice)
+needed `TY_BK` 64 -> 32 to fit shared memory (55.8 KB against a 48 KB limit).
+Measured: MoE prefill 469.3 -> 479.1 ms and MoE decode 15.4 -> 16.7 ms, both
+worse. The K-loop order is preserved so numerics were identical (forwardcheck
+68/68), which means the loss is the shorter K tile, not a correctness change.
+Reverted. The advisor's +7-13% estimate assumed `cp.async` would come with it;
+without that, the shorter K tile costs more than the taller M tile gains.
+
 **See `docs/RESEARCH.md` for a full survey.** Its most load-bearing findings:
 
 * **Decode DeltaNet is not the target I thought.** `Stage::DeltaNet` brackets the
