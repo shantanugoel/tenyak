@@ -742,3 +742,139 @@ extern "C" int ty_norm_gated(const void *x, const void *w, const void *gate, voi
     TY_CHECK(cudaGetLastError());
     return 0;
 }
+
+// ------------------------------------------- fused DeltaNet conv + split
+//
+// `k_causal_conv1d_slots` walks every row of a segment sequentially inside one
+// thread, so a 4096-row prefill ran 8192 threads for 4096 dependent steps each
+// (1.58 ms per layer).  This version tiles time as well as channels: each
+// thread produces `TY_CONV_TT` rows of two adjacent channels and rebuilds its
+// K-1 history from the input rows (or the slot's conv state at a segment
+// start).  The arithmetic per output is identical -- fp32, weights applied
+// oldest-first, one bf16 rounding after SiLU -- so the result is bit-identical
+// to the sequential kernel.
+//
+// The output goes straight into the three q|k|v tensors the delta rule wants,
+// which removes `k_split_cols3`.  The input is left intact (no in-place), and
+// the conv state is advanced by a second, tiny kernel that runs after every
+// read of the old state has finished.
+#define TY_CONV_TT 16
+
+__device__ __forceinline__ int ty_find_group(const int *__restrict__ gs, int n, int t) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if (gs[mid] <= t) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+
+__global__ void k_conv1d_split3(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
+                                const bf16 *__restrict__ state_base,
+                                const int *__restrict__ group_start,
+                                const int *__restrict__ group_slot,
+                                bf16 *__restrict__ oa, bf16 *__restrict__ ob,
+                                bf16 *__restrict__ oc, int T, int d0, int d1, int d2,
+                                int K, int silu, int n_groups) {
+    const int C = d0 + d1 + d2;
+    const int c = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= C) return;
+    const int ta = blockIdx.y * TY_CONV_TT;
+    if (ta >= T) return;
+    const int tb = min(T, ta + TY_CONV_TT);
+
+    float w0[8], w1[8];
+    for (int k = 0; k < K; ++k) {
+        w0[k] = to_f(w[(size_t)c * K + k]);
+        w1[k] = to_f(w[(size_t)(c + 1) * K + k]);
+    }
+    bf16 *dst;
+    int dc, dd;
+    if (c < d0) { dst = oa; dc = c; dd = d0; }
+    else if (c < d0 + d1) { dst = ob; dc = c - d0; dd = d1; }
+    else { dst = oc; dc = c - d0 - d1; dd = d2; }
+
+    // win[i] = input at time t-i for the current row t (i = 0..K-1)
+    float h0[8], h1[8];
+    int g = ty_find_group(group_start, n_groups, ta);
+    int gs = group_start[g];
+    int ge = (g + 1 < n_groups) ? group_start[g + 1] : T;
+    auto load_hist = [&](int t) {
+        // fill h[1..K-1] = input at t-1 .. t-(K-1)
+        const bf16 *st = state_base + (size_t)group_slot[g] * C * (K - 1);
+        for (int i = 1; i < K; ++i) {
+            const int r = t - i;
+            if (r >= gs) {
+                const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162 *>(x + (size_t)r * C + c);
+                h0[i] = __low2float(v); h1[i] = __high2float(v);
+            } else {
+                const int idx = (K - 1) - (gs - r);
+                h0[i] = to_f(st[(size_t)c * (K - 1) + idx]);
+                h1[i] = to_f(st[(size_t)(c + 1) * (K - 1) + idx]);
+            }
+        }
+    };
+    load_hist(ta);
+    for (int t = ta; t < tb; ++t) {
+        if (t >= ge) {
+            g += 1;
+            gs = group_start[g];
+            ge = (g + 1 < n_groups) ? group_start[g + 1] : T;
+            load_hist(t);
+        }
+        const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162 *>(x + (size_t)t * C + c);
+        h0[0] = __low2float(v); h1[0] = __high2float(v);
+        float a0 = 0.f, a1 = 0.f;
+        for (int k = 0; k < K; ++k) {
+            a0 += w0[k] * h0[K - 1 - k];
+            a1 += w1[k] * h1[K - 1 - k];
+        }
+        if (silu) {
+            a0 = a0 / (1.f + expf(-a0));
+            a1 = a1 / (1.f + expf(-a1));
+        }
+        *reinterpret_cast<__nv_bfloat162 *>(dst + (size_t)t * dd + dc) = __floats2bfloat162_rn(a0, a1);
+        for (int i = K - 1; i > 0; --i) { h0[i] = h0[i - 1]; h1[i] = h1[i - 1]; }
+    }
+}
+
+// new_state[j] = input at row (end - (K-1) + j), taken from the old state when
+// the segment is shorter than K-1.
+__global__ void k_conv1d_state_update(const bf16 *__restrict__ x, bf16 *__restrict__ state_base,
+                                      const int *__restrict__ group_start,
+                                      const int *__restrict__ group_slot, int T, int C,
+                                      int K, int n_groups) {
+    const int g = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= n_groups || c >= C) return;
+    const int gs = group_start[g];
+    const int ge = (g + 1 < n_groups) ? group_start[g + 1] : T;
+    bf16 *st = state_base + (size_t)group_slot[g] * C * (K - 1) + (size_t)c * (K - 1);
+    bf16 old[8], nw[8];
+    for (int j = 0; j < K - 1; ++j) old[j] = st[j];
+    for (int j = 0; j < K - 1; ++j) {
+        const int r = ge - (K - 1) + j;
+        nw[j] = (r >= gs) ? x[(size_t)r * C + c] : old[(K - 1) - (gs - r)];
+    }
+    for (int j = 0; j < K - 1; ++j) st[j] = nw[j];
+}
+
+extern "C" int ty_conv1d_split3(const void *x, const void *w, void *state_base,
+                                const int *group_start, const int *group_slot, void *a,
+                                void *b, void *c, int T, int d0, int d1, int d2, int K,
+                                int silu, int n_groups, void *stream) {
+    if (K > 8 || (d0 & 1) || (d1 & 1) || (d2 & 1)) return -1;
+    if (n_groups <= 0 || T <= 0) return 0;
+    const int C = d0 + d1 + d2;
+    const int threads = 128;
+    dim3 grid((C / 2 + threads - 1) / threads, (T + TY_CONV_TT - 1) / TY_CONV_TT);
+    k_conv1d_split3<<<grid, threads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)x, (const bf16 *)w, (const bf16 *)state_base, group_start, group_slot,
+        (bf16 *)a, (bf16 *)b, (bf16 *)c, T, d0, d1, d2, K, silu, n_groups);
+    TY_CHECK(cudaGetLastError());
+    dim3 g2((C + 255) / 256, n_groups);
+    k_conv1d_state_update<<<g2, 256, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)x, (bf16 *)state_base, group_start, group_slot, T, C, K, n_groups);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}

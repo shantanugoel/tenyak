@@ -176,6 +176,25 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn ty_conv1d_split3(
+        x: *const c_void,
+        w: *const c_void,
+        state_base: *mut c_void,
+        group_start: *const c_int,
+        group_slot: *const c_int,
+        a: *mut c_void,
+        b: *mut c_void,
+        c: *mut c_void,
+        t: c_int,
+        d0: c_int,
+        d1: c_int,
+        d2: c_int,
+        k: c_int,
+        silu: c_int,
+        n_groups: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     fn ty_split_cols3(
         x: *const c_void,
         a: *mut c_void,
@@ -484,6 +503,39 @@ pub fn causal_conv1d_slots(
             silu as c_int,
             n_groups as c_int,
             s.as_ptr(),
+        )
+    })
+}
+
+/// [`causal_conv1d_slots`] fused with [`split_cols3`]: the conv output goes
+/// straight into the three column blocks `a | b | c` (widths `d0, d1, d2`),
+/// `x` is left untouched, and the slot conv states are advanced.  Time-tiled,
+/// so a long prefill segment runs in parallel; bit-identical to the
+/// sequential kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_split3(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    state_base: *mut c_void,
+    group_start: *const i32,
+    group_slot: *const i32,
+    a: *mut c_void,
+    b: *mut c_void,
+    c: *mut c_void,
+    t: usize,
+    d0: usize,
+    d1: usize,
+    d2: usize,
+    k: usize,
+    silu: bool,
+    n_groups: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_conv1d_split3(
+            x, w, state_base, group_start, group_slot, a, b, c,
+            t as c_int, d0 as c_int, d1 as c_int, d2 as c_int, k as c_int,
+            silu as c_int, n_groups as c_int, s.as_ptr(),
         )
     })
 }

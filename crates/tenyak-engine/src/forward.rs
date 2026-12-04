@@ -534,6 +534,21 @@ impl Engine {
             .push((name.to_string(), bits.into_iter().map(bf16_to_f32).collect()));
     }
 
+    /// Download `n` bf16 values as f32 (capture mode only).
+    fn download_bf16(&self, p: *mut c_void, n: usize) -> Vec<f32> {
+        self.stream.sync().expect("capture sync");
+        let mut bits = vec![0u16; n];
+        unsafe {
+            let rc = tenyak_cuda::device_to_host(
+                bits.as_mut_ptr() as *mut c_void,
+                p as *const c_void,
+                n * 2,
+            );
+            assert_eq!(rc, 0, "download");
+        }
+        bits.into_iter().map(bf16_to_f32).collect()
+    }
+
     fn cap_f32(&self, name: &str, p: *mut c_void, n: usize) {
         if !self.capture {
             return;
@@ -1204,34 +1219,41 @@ impl Engine {
         self.cap(&format!("deltanet.{l}.b"), self.ws.b.as_ptr(), t * hv);
         self.cap(&format!("deltanet.{l}.a"), self.ws.a.as_ptr(), t * hv);
 
-        // depthwise causal conv over the concatenated channels, in place; one
-        // launch for every stream in the batch, each with its own history
+        // depthwise causal conv over the concatenated channels, fused with the
+        // q|k|v split; one launch for every stream in the batch, each with its
+        // own history.  `qkv` keeps the pre-conv projection.
         let conv_state = self.state.gdn_conv_layer(gi);
-        ops::causal_conv1d_slots(
+        ops::conv1d_split3(
             s,
             self.ws.qkv.as_ptr() as *const c_void,
             wconv as *const c_void,
             conv_state,
             self.ws.group_start.as_ptr() as *const i32,
             self.ws.group_slot.as_ptr() as *const i32,
-            self.ws.qkv.as_ptr(),
-            t, conv_dim, cfg.linear_conv_kernel_dim, true,
+            self.ws.gdn_q.as_ptr(),
+            self.ws.gdn_k.as_ptr(),
+            self.ws.gdn_v.as_ptr(),
+            t, key_dim, key_dim, val_dim, cfg.linear_conv_kernel_dim, true,
             groups.len(),
         )
         .map_err(|e| format!("gdn conv: {e}"))?;
         // `deltanet.{l}.conv` in the goldens is the conv output *before* SiLU,
-        // stored channel-major; forwardcheck applies SiLU and transposes.
-        self.cap(&format!("deltanet.{l}.conv"), self.ws.qkv.as_ptr(), t * conv_dim);
-
-        ops::split_cols3(
-            s,
-            self.ws.qkv.as_ptr() as *const c_void,
-            self.ws.gdn_q.as_ptr(),
-            self.ws.gdn_k.as_ptr(),
-            self.ws.gdn_v.as_ptr(),
-            t, key_dim, key_dim, val_dim,
-        )
-        .map_err(|e| format!("gdn split: {e}"))?;
+        // stored channel-major; forwardcheck applies SiLU and transposes.  The
+        // capture is the [T, q|k|v] concatenation the unfused kernel produced.
+        if self.capture {
+            let (q, k, v) = (
+                self.download_bf16(self.ws.gdn_q.as_ptr(), t * key_dim),
+                self.download_bf16(self.ws.gdn_k.as_ptr(), t * key_dim),
+                self.download_bf16(self.ws.gdn_v.as_ptr(), t * val_dim),
+            );
+            let mut cat = Vec::with_capacity(t * conv_dim);
+            for r in 0..t {
+                cat.extend_from_slice(&q[r * key_dim..(r + 1) * key_dim]);
+                cat.extend_from_slice(&k[r * key_dim..(r + 1) * key_dim]);
+                cat.extend_from_slice(&v[r * val_dim..(r + 1) * val_dim]);
+            }
+            self.captures.borrow_mut().push((format!("deltanet.{l}.conv"), cat));
+        }
         self.cap(&format!("deltanet.{l}.q"), self.ws.gdn_q.as_ptr(), t * key_dim);
         self.cap(&format!("deltanet.{l}.k"), self.ws.gdn_k.as_ptr(), t * key_dim);
         self.cap(&format!("deltanet.{l}.v"), self.ws.gdn_v.as_ptr(), t * val_dim);
