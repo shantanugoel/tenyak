@@ -1,8 +1,11 @@
 # scratch / research artifacts (safe to delete)
-tmp/
+# No trailing slash: these must also match the symlinks that T3 worktrees
+# create in place of the real directories, or `git add -A` there stages a
+# symlink to 113 GB of weights.
+tmp
 
 # model weights (113 GB, downloaded from Hugging Face)
-models/
+models
 
 # rust / build output
 target/
