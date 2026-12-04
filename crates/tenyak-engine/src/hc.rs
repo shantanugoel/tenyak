@@ -37,6 +37,18 @@ pub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
     on && t >= min_t && ops::hc_fused_ok(h, hc_count, low)
 }
 
+/// Whether a `t`-row call takes the decode-sized kernels: `t <=
+/// TENYAK_HC_SMALL_MAX_T` (default 2; 0 disables).  Each block of the small down
+/// kernel re-normalises every token's row, so the cost grows with `t`, and from
+/// t = 3 the unfused cuBLASLt path is faster (`hccheck --t N`).
+pub fn small(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
+    static MAX_T: OnceLock<usize> = OnceLock::new();
+    let max_t = *MAX_T.get_or_init(|| {
+        std::env::var("TENYAK_HC_SMALL_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+    });
+    t <= max_t && ops::hc_small_ok(t, h, hc_count, low)
+}
+
 /// `out = hidden + inj * block_out` per stream (`out` may alias `hidden`), and
 /// when the next hyper-connection is fused, its per-stream inverse RMS.
 /// Returns whether `inv` now holds the stats of `out`.
@@ -86,6 +98,17 @@ pub fn hyper_connection(
     let w_norm = store.device_ptr(hc.norm)?;
     let w_down = store.device_ptr(hc.down)?;
     let w_up = store.device_ptr(hc.up)?;
+    if small(t, h, hc_count, low) {
+        let w_inj = match hc.inject {
+            Some(i) => store.device_ptr(i)? as *const c_void,
+            None => std::ptr::null(),
+        };
+        return ops::hc_fused_small(
+            s, hidden, w_norm as *const c_void, w_down as *const c_void, w_up as *const c_void,
+            w_inj, lowrank, mixed, inj, inv, t, h, hc_count, low, eps,
+        )
+        .map_err(|e| format!("hc small: {e}"));
+    }
     if fused(t, h, hc_count, low) {
         if !inv_ready {
             ops::hc_stats(s, hidden, inv, t, h, hc_count, eps).map_err(|e| format!("hc stats: {e}"))?;

@@ -73,6 +73,11 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     fn ty_sum_f32(x: *const f32, out: *mut f32, n: usize, stream: *mut c_void) -> c_int;
+
+    fn ty_graph_begin(stream: *mut c_void) -> c_int;
+    fn ty_graph_end(stream: *mut c_void, exec: *mut *mut c_void) -> c_int;
+    fn ty_graph_launch(exec: *mut c_void, stream: *mut c_void) -> c_int;
+    fn ty_graph_destroy(exec: *mut c_void) -> c_int;
 }
 
 pub const MEMCPY_HOST_TO_DEVICE: i32 = 1;
@@ -215,6 +220,55 @@ impl Stream {
         Ok(())
     }
 }
+
+impl Stream {
+    /// Start recording this stream's work into a graph instead of running it
+    /// (thread-local capture mode).
+    pub fn begin_capture(&self) -> CudaResult<()> {
+        let rc = unsafe { ty_graph_begin(self.ptr) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+
+    /// Stop recording and instantiate what was recorded.  Fails if anything
+    /// invalidated the capture (an illegal call on this thread while it was
+    /// recording); nothing recorded has run either way.
+    pub fn end_capture(&self) -> CudaResult<GraphExec> {
+        let mut exec = std::ptr::null_mut();
+        let rc = unsafe { ty_graph_end(self.ptr, &mut exec) };
+        if rc != 0 || exec.is_null() {
+            return Err(if rc != 0 { rc } else { -1 });
+        }
+        Ok(GraphExec { ptr: exec })
+    }
+}
+
+/// An instantiated CUDA graph.
+pub struct GraphExec {
+    ptr: *mut c_void,
+}
+
+impl GraphExec {
+    pub fn launch(&self, s: &Stream) -> CudaResult<()> {
+        let rc = unsafe { ty_graph_launch(self.ptr, s.as_ptr()) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GraphExec {
+    fn drop(&mut self) {
+        unsafe { ty_graph_destroy(self.ptr) };
+    }
+}
+
+// SAFETY: an executable graph is a process-wide handle like a stream.
+unsafe impl Send for GraphExec {}
+unsafe impl Sync for GraphExec {}
 
 impl Drop for Stream {
     fn drop(&mut self) {

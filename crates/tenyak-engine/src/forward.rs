@@ -21,11 +21,12 @@
 //! — there is no final norm.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-use tenyak_cuda::{bf16_to_f32, kernels, ops, DeviceBuf, Lt, PinnedBuf, Stream, MEMCPY_HOST_TO_DEVICE};
+use tenyak_cuda::{bf16_to_f32, kernels, ops, DeviceBuf, GraphExec, Lt, PinnedBuf, Stream, MEMCPY_HOST_TO_DEVICE};
 use tenyak_model::{Config, ModelStore, NgramHasher, TextConfig};
 
 use crate::hc::hyper_connection;
@@ -73,6 +74,16 @@ pub struct Group {
     pub len: usize,
 }
 
+/// What a captured device pass depends on besides device memory: every kernel
+/// argument and launch shape is a function of these (token ids, positions,
+/// slots and logits rows are uploaded to fixed buffers before the launch).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct GraphKey {
+    t: usize,
+    lens: Vec<usize>,
+    nrows: usize,
+}
+
 /// One image handed to a forward call.
 ///
 /// `pixel_values` is the image processor's output: one row per patch, each row
@@ -103,6 +114,20 @@ pub struct Engine {
     gdn_ws: DeviceBuf,
     qsa_ws: DeviceBuf,
     pinned: PinnedBuf,
+    /// Bytes of `pinned` per PLE layer: each layer's n-gram rows are gathered
+    /// before any kernel is launched, so they need separate staging.
+    pinned_stride: usize,
+    /// Replayable device passes, keyed by the call's shape (see `GraphKey`).
+    graphs: HashMap<GraphKey, GraphExec>,
+    /// How often each shape ran eagerly; a shape is captured on its second
+    /// call, once the first has resolved every cuBLASLt plan, promoted every
+    /// weight and sized every lazily allocated workspace.
+    graph_seen: HashMap<GraphKey, u32>,
+    /// Shapes whose capture failed; they stay eager.
+    graph_failed: HashSet<GraphKey>,
+    /// `TENYAK_GRAPH_MAX_T`: largest call (in tokens) that is graphed; 0 turns
+    /// graphs off.
+    graph_max_t: usize,
     /// Activation the DeltaNet gated RMSNorm applies to its gate, from the
     /// config's `output_gate_type` ("sigmoid" for Qwen4-35B-A3B).
     gate_act: ops::GateActivation,
@@ -310,8 +335,9 @@ impl Engine {
         let qsa_ws = DeviceBuf::new(qsa_bytes.max(256)).map_err(|e| format!("qsa ws: {e}"))?;
 
         let ngram_row_bytes = store.ngram.as_ref().map(|t| t.row_bytes).unwrap_or(0);
-        let pinned_bytes = max_tokens * cfg.ngram_heads() * ngram_row_bytes;
-        let pinned = PinnedBuf::new(pinned_bytes.max(4096)).map_err(|e| format!("pinned: {e}"))?;
+        let pinned_stride = max_tokens * cfg.ngram_heads() * ngram_row_bytes;
+        let n_ple = cfg.ple_layer_ids.len().max(1);
+        let pinned = PinnedBuf::new((pinned_stride * n_ple).max(4096)).map_err(|e| format!("pinned: {e}"))?;
 
         stream.sync().map_err(|e| format!("sync: {e}"))?;
         // The MTP head, when the checkpoint has one.  Its workspace holds the
@@ -355,6 +381,14 @@ impl Engine {
             gdn_ws,
             qsa_ws,
             pinned,
+            pinned_stride,
+            graphs: HashMap::new(),
+            graph_seen: HashMap::new(),
+            graph_failed: HashSet::new(),
+            graph_max_t: std::env::var("TENYAK_GRAPH_MAX_T")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64),
             gate_act,
             trace: std::env::var("TENYAK_TRACE").is_ok(),
             profile: Self::profile_from_env(),
@@ -645,6 +679,21 @@ impl Engine {
         self.profile.clone()
     }
 
+    /// Largest call (in tokens) that is recorded into a CUDA graph and
+    /// replayed; 0 turns graphs off.  Dropping the limit also drops the
+    /// graphs already captured.
+    pub fn set_graph_max_t(&mut self, max_t: usize) {
+        self.graph_max_t = max_t;
+        self.graphs.clear();
+        self.graph_seen.clear();
+        self.graph_failed.clear();
+    }
+
+    /// How many device passes are currently held as graphs.
+    pub fn graph_count(&self) -> usize {
+        self.graphs.len()
+    }
+
     pub fn eos(&self) -> u64 {
         self.cfg.eos_token_id().unwrap_or(0)
     }
@@ -856,11 +905,6 @@ impl Engine {
             return Err(format!("logits row {bad} out of range for {t} tokens"));
         }
         let nrows = rows.len();
-        let h = self.cfg.hidden_size;
-        let hc = self.cfg.hc_count;
-        let hdim = hc * h;
-        let low = self.cfg.hc_lowrank;
-        let eps = self.cfg.rms_norm_eps;
         let vocab = self.cfg.vocab_size;
 
         // ---- inputs ----------------------------------------------------
@@ -878,6 +922,106 @@ impl Engine {
         self.ws.slots.copy_from_host(&slot_ids).map_err(|e| format!("slots: {e}"))?;
         self.ws.group_start.copy_from_host(&gstart).map_err(|e| format!("group_start: {e}"))?;
         self.ws.group_slot.copy_from_host(&gslot).map_err(|e| format!("group_slot: {e}"))?;
+        let ridx: Vec<i32> = rows.iter().map(|r| *r as i32).collect();
+        self.ws.row_idx.copy_from_host(&ridx).map_err(|e| format!("row_idx: {e}"))?;
+
+        // ---- host half of the PLE layers -------------------------------
+        // The n-gram rows are hashed and gathered into pinned staging before
+        // any kernel is queued, so the device pass below is pure GPU work that
+        // can be recorded into a graph and replayed.
+        for l in 0..self.w.layers.len().min(self.max_layers) {
+            if self.w.layers[l].ple.is_some() {
+                self.ple_host(&groups, tokens, l, t)?;
+            }
+        }
+
+        // ---- device pass: eager, or captured once and replayed ----------
+        let key = GraphKey { t, lens: groups.iter().map(|g| g.len).collect(), nrows };
+        let graphable = self.graph_max_t > 0
+            && t <= self.graph_max_t
+            && images.is_empty()
+            && !self.capture
+            && !self.trace
+            && !self.gpuprof
+            && self.max_layers >= self.w.layers.len()
+            && self.inject_qsa_dir.is_none()
+            && self.inject_qsa_file.is_none()
+            && self.inject_router_dir.is_none()
+            && std::env::var("TENYAK_MOE_ZERO").as_deref() != Ok("force");
+        let mut done = false;
+        if graphable {
+            if let Some(g) = self.graphs.get(&key) {
+                g.launch(&self.stream).map_err(|e| format!("graph launch: {e}"))?;
+                done = true;
+            } else if !self.graph_failed.contains(&key)
+                && self.graph_seen.get(&key).copied().unwrap_or(0) >= 1
+                && !self.store.warming()
+            {
+                self.stream.begin_capture().map_err(|e| format!("graph begin: {e}"))?;
+                let r = self.device_pass(tokens, images, &groups, t, nrows);
+                match (r, self.stream.end_capture()) {
+                    (Ok(_), Ok(g)) => {
+                        if self.graphs.len() >= 64 {
+                            self.graphs.clear();
+                        }
+                        g.launch(&self.stream).map_err(|e| format!("graph launch: {e}"))?;
+                        self.graphs.insert(key.clone(), g);
+                        done = true;
+                    }
+                    (r, g) => {
+                        eprintln!(
+                            "[tenyak] graph capture for T={t} failed ({}), running it eagerly",
+                            match (&r, &g) {
+                                (Err(e), _) => e.clone(),
+                                (_, Err(e)) => format!("cuda {e}"),
+                                _ => String::new(),
+                            }
+                        );
+                        self.graph_failed.insert(key.clone());
+                    }
+                }
+            } else {
+                *self.graph_seen.entry(key.clone()).or_insert(0) += 1;
+            }
+        }
+        if !done && self.device_pass(tokens, images, &groups, t, nrows)? {
+            return Ok(Vec::new());
+        }
+        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+
+        // ---- host-side bookkeeping -------------------------------------
+        // (the n-gram context was advanced in `ple`)
+        for g in &groups {
+            self.state.seq_len[g.slot] += g.len;
+        }
+
+        let mut bits = vec![0u16; nrows * vocab];
+        self.ws
+            .logits
+            .copy_to_host(&mut bits)
+            .map_err(|e| format!("logits d2h: {e}"))?;
+        Ok(bits.into_iter().map(bf16_to_f32).collect())
+    }
+
+    /// Everything a forward call queues on the stream, from the embedding
+    /// gather to the LM head.  Inputs must already be in the workspace (and
+    /// the PLE rows in pinned staging); nothing here touches the host, so the
+    /// whole pass can be recorded into a CUDA graph.  Returns `true` when
+    /// `TENYAK_MAX_LAYERS` stopped it early.
+    fn device_pass(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageInput],
+        groups: &[Group],
+        t: usize,
+        nrows: usize,
+    ) -> Result<bool, String> {
+        let h = self.cfg.hidden_size;
+        let hc = self.cfg.hc_count;
+        let hdim = hc * h;
+        let low = self.cfg.hc_lowrank;
+        let eps = self.cfg.rms_norm_eps;
+        let vocab = self.cfg.vocab_size;
 
         // ---- embedding: [T, h] -> [T, hc*h] -----------------------------
         let emb = self.store.device_ptr(self.w.embed_tokens)?;
@@ -914,7 +1058,7 @@ impl Engine {
 
             if lw.ple.is_some() {
                 self.gmark(Stage::Other);
-                self.ple(&groups, tokens, l, t, hdim, h, hc)?;
+                self.ple_device(groups, l, t, hdim, h, hc)?;
                 inv_ready = false;
                 self.gmark(Stage::NgramUpload);
                 self.mark(&format!("layer {l} ple"), &t0);
@@ -941,14 +1085,14 @@ impl Engine {
             self.cap(&format!("hc.{l}.attn_mixed"), self.ws.mixed.as_ptr(), t * h);
             self.cap(&format!("hc.{l}.attn_low"), self.ws.lowrank.as_ptr(), t * low);
             // the fused path never materialises these
-            if !crate::hc::fused(t, h, hc, low) {
+            if !crate::hc::fused(t, h, hc, low) && !crate::hc::small(t, h, hc, low) {
                 self.cap(&format!("hc.{l}.attn_normed"), self.ws.normed.as_ptr(), t * hdim);
                 self.cap(&format!("hc.{l}.attn_mixw"), self.ws.mix_w.as_ptr(), t * hdim);
             }
             if let Some(gdn) = &lw.gdn {
                 let params = self.gdn_params[l].as_ref().unwrap().as_ptr();
                 self.gmark(Stage::Other);
-                self.gdn_block(gdn, params, &groups, l, gi, t, h)?;
+                self.gdn_block(gdn, params, groups, l, gi, t, h)?;
                 self.gmark(Stage::DeltaNet);
                 gi += 1;
                 self.mark(&format!("layer {l} gdn"), &t0);
@@ -1021,7 +1165,7 @@ impl Engine {
             self.cap(&format!("layer.{l}.hidden_out"), self.ws.hidden.as_ptr(), t * hdim);
             if l + 1 >= self.max_layers {
                 self.mark("stopping early (TENYAK_MAX_LAYERS)", &t0);
-                return Ok(Vec::new());
+                return Ok(true);
             }
         }
 
@@ -1037,8 +1181,6 @@ impl Engine {
         self.cap("final_hidden_state", self.ws.mixed.as_ptr(), t * h);
         // Gather the requested rows into a contiguous `[nrows, h]` block so the
         // head is one GEMM no matter which positions the caller wants.
-        let ridx: Vec<i32> = rows.iter().map(|r| *r as i32).collect();
-        self.ws.row_idx.copy_from_host(&ridx).map_err(|e| format!("row_idx: {e}"))?;
         ops::gather_rows(
             &self.stream,
             self.ws.mixed.as_ptr() as *const c_void,
@@ -1062,20 +1204,7 @@ impl Engine {
             )
             .map_err(|e| format!("lm_head: {e}"))?;
         self.gmark(Stage::LmHead);
-        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
-
-        // ---- host-side bookkeeping -------------------------------------
-        // (the n-gram context was advanced in `ple`)
-        for g in &groups {
-            self.state.seq_len[g.slot] += g.len;
-        }
-
-        let mut bits = vec![0u16; nrows * vocab];
-        self.ws
-            .logits
-            .copy_to_host(&mut bits)
-            .map_err(|e| format!("logits d2h: {e}"))?;
-        Ok(bits.into_iter().map(bf16_to_f32).collect())
+        Ok(false)
     }
 
     /// Greedy next token.
@@ -1094,9 +1223,10 @@ impl Engine {
 
     // ------------------------------------------------------------ blocks
 
-    fn ple(&mut self, groups: &[Group], tokens: &[u32], layer: usize, t: usize, hdim: usize, h: usize, hc: usize) -> Result<(), String> {
+    /// Host half of a PLE layer: hash the n-gram ids and gather their rows
+    /// into this layer's pinned staging.  Advances the slots' n-gram contexts.
+    fn ple_host(&mut self, groups: &[Group], tokens: &[u32], layer: usize, t: usize) -> Result<(), String> {
         let cfg = &self.cfg;
-        let pe = cfg.ple_embed_dim();
         let hasher = self.hashers[layer].as_ref().ok_or("no hasher")?;
         let table = self.store.ngram.as_ref().ok_or("no n-gram table")?;
         let heads = hasher.ngram_heads;
@@ -1123,7 +1253,9 @@ impl Engine {
         }
 
         let nbytes = t * heads * row_bytes;
-        let dst = unsafe { std::slice::from_raw_parts_mut(self.pinned.host_ptr() as *mut u8, nbytes) };
+        let ple_idx = cfg.ple_index_for_layer(layer).ok_or("not a PLE layer")?;
+        let stage = unsafe { (self.pinned.host_ptr() as *mut u8).add(ple_idx * self.pinned_stride) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(stage, nbytes) };
         // Batched and multi-threaded: each row is a 256-byte read at a random
         // offset in a 38 GiB table, so a cold gather is latency-bound and one
         // thread can only keep one read in flight.  See `ModelStore`'s module
@@ -1133,11 +1265,22 @@ impl Engine {
         if !self.gpuprof {
             self.prof(Stage::NgramGather, t_gather.elapsed());
         }
+        Ok(())
+    }
 
+    /// Device half of a PLE layer: upload the staged rows and apply the layer.
+    fn ple_device(&self, groups: &[Group], layer: usize, t: usize, hdim: usize, h: usize, hc: usize) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let pe = cfg.ple_embed_dim();
+        let hasher = self.hashers[layer].as_ref().ok_or("no hasher")?;
+        let table = self.store.ngram.as_ref().ok_or("no n-gram table")?;
+        let nbytes = t * hasher.ngram_heads * table.row_bytes;
+        let ple_idx = cfg.ple_index_for_layer(layer).ok_or("not a PLE layer")?;
+        let stage = unsafe { (self.pinned.host_ptr() as *mut u8).add(ple_idx * self.pinned_stride) };
         let t_up = std::time::Instant::now();
         tenyak_cuda::memcpy_async(
             self.ws.ple_emb.as_ptr(),
-            self.pinned.host_ptr(),
+            stage as *const c_void,
             nbytes,
             MEMCPY_HOST_TO_DEVICE,
             &self.stream,
@@ -1179,7 +1322,6 @@ impl Engine {
             .map_err(|e| format!("ple norm_conv: {e}"))?;
 
         // the dilated conv state is [n_ple, slots, hdim, (k-1)*dilation]
-        let ple_idx = cfg.ple_index_for_layer(layer).unwrap();
         ops::causal_conv1d_dilated_slots(
             s,
             self.ws.ple_gated_n.as_ptr() as *const c_void,

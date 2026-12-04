@@ -1,0 +1,113 @@
+//! CUDA-graph replay against eager launches: the same prompt, the same
+//! greedy decode, once with graphs off and once with them on, compared
+//! bitwise step by step.  Covers single-stream decode (T=1, positions moving
+//! every step), a two-stream batched decode (T=2) and an MTP-verify-shaped
+//! call (one group of 3 rows).  A replayed graph keeps every host-side kernel
+//! argument it was captured with, so a kernel that takes something per-step
+//! by value (a position, a length) shows up here as a mismatch from the
+//! third step on.
+//!
+//! Negative control: the eager run repeated with one decode token changed
+//! must differ, so the comparison is not vacuous.
+//!
+//! ```text
+//! ./target/release/graphcheck models/qwen4-35b-a3b [--prompt 300] [--steps 12]
+//! ```
+
+use std::path::Path;
+
+use tenyak_engine::Engine;
+
+fn arg(args: &[String], name: &str, d: usize) -> usize {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|v| v.parse().unwrap()).unwrap_or(d)
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut b = (0usize, f32::NEG_INFINITY);
+    for (i, x) in v.iter().enumerate() {
+        if *x > b.1 {
+            b = (i, *x);
+        }
+    }
+    b.0 as u32
+}
+
+/// Prompt, then `steps` single-token steps on slot A, then `steps` batched
+/// steps on A and B, then `steps` 3-row steps on A.  Returns every logits
+/// vector in order.  `flip`: replace the token of single step 2.
+fn run(e: &mut Engine, prompt: &[u32], steps: usize, flip: bool) -> Vec<Vec<f32>> {
+    let v = e.cfg.vocab_size;
+    let mut out = Vec::new();
+    let a = e.new_sequence().unwrap();
+    let b = e.new_sequence().unwrap();
+    let la = e.forward(a, prompt).unwrap();
+    let lb = e.forward(b, &prompt[..prompt.len() / 2]).unwrap();
+    let mut ta = argmax(&la[la.len() - v..]);
+    let mut tb = argmax(&lb[lb.len() - v..]);
+    out.push(la);
+    out.push(lb);
+    for i in 0..steps {
+        let tok = if flip && i == 2 { (ta + 1) % v as u32 } else { ta };
+        let l = e.forward(a, &[tok]).unwrap();
+        ta = argmax(&l);
+        out.push(l);
+    }
+    for _ in 0..steps {
+        let l = e.forward_batch(&[ta, tb], &[a, b]).unwrap();
+        ta = argmax(&l[..v]);
+        tb = argmax(&l[v..]);
+        out.push(l);
+    }
+    for _ in 0..steps {
+        let toks = [ta, (ta + 7) % v as u32, (ta + 13) % v as u32];
+        let l = e.forward(a, &toks).unwrap();
+        ta = argmax(&l[l.len() - v..]);
+        out.push(l);
+    }
+    e.free_sequence(a);
+    e.free_sequence(b);
+    out
+}
+
+fn first_diff(x: &[Vec<f32>], y: &[Vec<f32>]) -> Option<(usize, usize)> {
+    for (i, (p, q)) in x.iter().zip(y).enumerate() {
+        let n = p.iter().zip(q).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        if n > 0 || p.len() != q.len() {
+            return Some((i, n));
+        }
+    }
+    None
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let model = Path::new(&args[1]);
+    let plen = arg(&args, "--prompt", 300);
+    let steps = arg(&args, "--steps", 12);
+    let prompt: Vec<u32> = (0..plen).map(|i| ((i * 7919 + 13) % 150000) as u32).collect();
+    let mut e = Engine::new(model, plen.max(64), 2, plen + 4 * steps + 16, 4).expect("engine");
+
+    e.set_graph_max_t(0);
+    let eager = run(&mut e, &prompt, steps, false);
+    let eager2 = run(&mut e, &prompt, steps, false);
+    let flipped = run(&mut e, &prompt, steps, true);
+    e.set_graph_max_t(64);
+    let graphed = run(&mut e, &prompt, steps, false);
+    let ngraphs = e.graph_count();
+    let graphed2 = run(&mut e, &prompt, steps, false);
+
+    let det = first_diff(&eager, &eager2);
+    let g1 = first_diff(&eager, &graphed);
+    let g2 = first_diff(&eager, &graphed2);
+    let neg = first_diff(&eager, &flipped);
+    println!("calls per run {}; graphs held after run 1: {ngraphs}", eager.len());
+    println!("eager vs eager:       {}", det.map(|(i, n)| format!("call {i}: {n} differ")).unwrap_or("identical".into()));
+    println!("eager vs graphs (1):  {}", g1.map(|(i, n)| format!("call {i}: {n} differ")).unwrap_or("identical".into()));
+    println!("eager vs graphs (2):  {}", g2.map(|(i, n)| format!("call {i}: {n} differ")).unwrap_or("identical".into()));
+    println!("negative control:     {}", neg.map(|(i, n)| format!("call {i}: {n} differ -> detected")).unwrap_or("NOT DETECTED".into()));
+    let ok = det.is_none() && g1.is_none() && g2.is_none() && neg.map(|(i, _)| i == 4).unwrap_or(false) && ngraphs >= 3;
+    println!("graphcheck: {}", if ok { "PASS" } else { "FAIL" });
+    if !ok {
+        std::process::exit(1);
+    }
+}

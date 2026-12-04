@@ -560,7 +560,253 @@ __global__ __launch_bounds__(HC_NT, HU_MINB) void k_hc_up_mix(
     cp_wait<0>();
 }
 
+// ------------------------------------------------------------- small T
+//
+// Decode / MTP-verify sized calls (T <= 8).  The unfused path is eight launches
+// per hyper-connection (80 per token) and several of them run 1-4 blocks; here
+// it is two weight-streaming kernels.  Same rounding points as above.
+
+constexpr int HS_TG = 4;     // tokens per pass (smem holds their normed rows)
+constexpr int HS_RPB = 2;    // down/inject rows per block
+constexpr int HS_KIT = 4;    // K <= HS_KIT * 2048
+
+// low[t, r] (r < lowr) and inj[t, r - lowr] for this block's rows; block 0 also
+// writes inv[t, c] for k_hcs_up_mix.
+__global__ __launch_bounds__(HC_NT) void k_hcs_down(
+    const bf16 *__restrict__ x, const bf16 *__restrict__ w_norm, const bf16 *__restrict__ w_down,
+    const bf16 *__restrict__ w_inj, bf16 *__restrict__ low, bf16 *__restrict__ inj,
+    float *__restrict__ inv_out, int T, int h, int hc, int lowr, int nrows, float eps,
+    float inv_hc) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    bf16 *sN = (bf16 *)smem; // [HS_TG][K]
+    __shared__ float red[HS_TG][4][HC_NT / 32];
+    __shared__ float sInv[HS_TG][4];
+    __shared__ float part[HS_RPB][HS_TG][HC_NT / 32];
+    const int K = hc * h;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int r0 = blockIdx.x * HS_RPB;
+    // This block's weight rows, issued before the stats pass so their DRAM
+    // latency overlaps it (K <= HS_KIT * 2048, checked by ty_hc_small_ok).
+    uint4 wreg[HS_RPB][HS_KIT];
+#pragma unroll
+    for (int r = 0; r < HS_RPB; ++r) {
+        const int row = r0 + r;
+        const bf16 *wr = (row < lowr) ? w_down + (size_t)row * K
+                                      : w_inj + (size_t)((row < nrows ? row : lowr) - lowr) * K;
+#pragma unroll
+        for (int it = 0; it < HS_KIT; ++it) {
+            const int i = it * HC_NT * 8 + tid * 8;
+            wreg[r][it] = (row < nrows && i < K) ? __ldcs(reinterpret_cast<const uint4 *>(wr + i))
+                                                 : make_uint4(0, 0, 0, 0);
+        }
+    }
+
+    for (int t0 = 0; t0 < T; t0 += HS_TG) {
+        const int tn = min(HS_TG, T - t0);
+        // per-stream sums of squares
+        for (int tt = 0; tt < tn; ++tt) {
+            const bf16 *xr = x + (size_t)(t0 + tt) * K;
+            for (int c = 0; c < hc; ++c) {
+                float s = 0.f;
+                for (int i = tid * 8; i < h; i += HC_NT * 8) {
+                    const uint4 v = *reinterpret_cast<const uint4 *>(xr + (size_t)c * h + i);
+                    const bf16 *b = reinterpret_cast<const bf16 *>(&v);
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        const float f = to_f(b[q]);
+                        s += f * f;
+                    }
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+                if (lane == 0) red[tt][c][warp] = s;
+            }
+        }
+        __syncthreads();
+        if (tid < tn * hc) {
+            const int tt = tid / hc, c = tid % hc;
+            float s = 0.f;
+#pragma unroll
+            for (int w = 0; w < HC_NT / 32; ++w) s += red[tt][c][w];
+            const float iv = rsqrtf(s / (float)h + eps);
+            sInv[tt][c] = iv;
+            if (blockIdx.x == 0) inv_out[(size_t)(t0 + tt) * hc + c] = iv;
+        }
+        __syncthreads();
+        // normed rows into smem
+        for (int tt = 0; tt < tn; ++tt) {
+            const bf16 *xr = x + (size_t)(t0 + tt) * K;
+            for (int i = tid * 8; i < K; i += HC_NT * 8) {
+                const uint4 v = *reinterpret_cast<const uint4 *>(xr + i);
+                const uint4 wv = *reinterpret_cast<const uint4 *>(w_norm + i);
+                const bf16 *b = reinterpret_cast<const bf16 *>(&v);
+                const bf16 *wb = reinterpret_cast<const bf16 *>(&wv);
+                const float iv = sInv[tt][i / h];
+                uint4 o;
+                bf16 *ob = reinterpret_cast<bf16 *>(&o);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) ob[q] = to_b((to_f(b[q]) * iv) * (1.f + to_f(wb[q])));
+                *reinterpret_cast<uint4 *>(sN + (size_t)tt * K + i) = o;
+            }
+        }
+        __syncthreads();
+        // dots: every thread strides K for each of the block's rows
+        float acc[HS_RPB][HS_TG];
+#pragma unroll
+        for (int r = 0; r < HS_RPB; ++r)
+#pragma unroll
+            for (int tt = 0; tt < HS_TG; ++tt) acc[r][tt] = 0.f;
+#pragma unroll
+        for (int it = 0; it < HS_KIT; ++it) {
+            const int i = it * HC_NT * 8 + tid * 8;
+            if (i >= K) break;
+#pragma unroll
+            for (int r = 0; r < HS_RPB; ++r) {
+                const bf16 *wb = reinterpret_cast<const bf16 *>(&wreg[r][it]);
+#pragma unroll
+                for (int tt = 0; tt < HS_TG; ++tt) {
+                    if (tt >= tn) break;
+                    const uint4 nv = *reinterpret_cast<const uint4 *>(sN + (size_t)tt * K + i);
+                    const bf16 *nb = reinterpret_cast<const bf16 *>(&nv);
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) acc[r][tt] += to_f(nb[q]) * to_f(wb[q]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < HS_RPB; ++r)
+#pragma unroll
+            for (int tt = 0; tt < HS_TG; ++tt) {
+                float v = acc[r][tt];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+                if (lane == 0) part[r][tt][warp] = v;
+            }
+        __syncthreads();
+        if (tid < HS_RPB * tn) {
+            const int r = tid / tn, tt = tid % tn;
+            const int row = r0 + r;
+            if (row < nrows) {
+                float v = 0.f;
+#pragma unroll
+                for (int w = 0; w < HC_NT / 32; ++w) v += part[r][tt][w];
+                const int t = t0 + tt;
+                if (row < lowr) {
+                    const float u = to_f(to_b(v)) * inv_hc;
+                    low[(size_t)t * lowr + row] = to_b(u / (1.f + expf(-u)));
+                } else {
+                    const bf16 sc = to_b(to_f(to_b(v)) * inv_hc);
+                    const bf16 sg = to_b(1.f / (1.f + expf(-to_f(sc))));
+                    inj[(size_t)t * hc + (row - lowr)] = to_b(2.f * to_f(sg));
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// mixed[t, n]: one warp per n (8 per block), the four stream dots of length
+// lowr split over the lanes, then gate / product / mean.
+__global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
+    const bf16 *__restrict__ low, const bf16 *__restrict__ w_up, const bf16 *__restrict__ x,
+    const float *__restrict__ inv, const bf16 *__restrict__ w_norm, bf16 *__restrict__ mixed,
+    int T, int h, int hc, int lowr) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    bf16 *sL = (bf16 *)smem; // [T][lowr]
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int K = hc * h;
+    const int n = blockIdx.x * (HC_NT / 32) + warp;
+    // the warp's four weight chunks first, so their latency overlaps the low load
+    uint4 wpre[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+        wpre[c] = (n < h && c < hc && lane * 8 < lowr)
+                      ? __ldcs(reinterpret_cast<const uint4 *>(w_up + (size_t)(c * h + n) * lowr + lane * 8))
+                      : make_uint4(0, 0, 0, 0);
+    for (int i = tid * 8; i < T * lowr; i += HC_NT * 8)
+        *reinterpret_cast<uint4 *>(sL + i) = *reinterpret_cast<const uint4 *>(low + i);
+    __syncthreads();
+    if (n >= h) return;
+    float accm[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) accm[t] = 0.f;
+    for (int c = 0; c < hc; ++c) {
+        // each weight chunk is loaded once and dotted with every token's low
+        const bf16 *wr = w_up + (size_t)(c * h + n) * lowr;
+        float d[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) d[t] = 0.f;
+        for (int k = lane * 8; k < lowr; k += 256) {
+            const uint4 wv = (k == lane * 8) ? wpre[c & 3] : *reinterpret_cast<const uint4 *>(wr + k);
+            const bf16 *wb = reinterpret_cast<const bf16 *>(&wv);
+            float wf[8];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) wf[q] = to_f(wb[q]);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t >= T) break;
+                const uint4 lv = *reinterpret_cast<const uint4 *>(sL + (size_t)t * lowr + k);
+                const bf16 *lb = reinterpret_cast<const bf16 *>(&lv);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) d[t] += wf[q] * to_f(lb[q]);
+            }
+        }
+        const float w1 = 1.f + to_f(w_norm[(size_t)c * h + n]);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t >= T) break;
+            float v = d[t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+            const bf16 mw = to_b(v);
+            const bf16 gate = to_b(1.f / (1.f + expf(-to_f(mw))));
+            const float xv = to_f(x[(size_t)t * K + (size_t)c * h + n]);
+            const bf16 nv = to_b((xv * inv[(size_t)t * hc + c]) * w1);
+            accm[t] += to_f(to_b(to_f(gate) * to_f(nv)));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= T) break;
+        if (lane == 0) mixed[(size_t)t * h + n] = to_b(accm[t] / (float)hc);
+    }
+}
+
 } // namespace
+
+// Whether ty_hc_fused_small handles this call.
+extern "C" int ty_hc_small_ok(int T, int h, int hc, int lowr) {
+    return T >= 1 && T <= 8 && hc >= 1 && hc <= 4 && h % 8 == 0 && lowr % 256 == 0 &&
+           hc * h <= HS_KIT * HC_NT * 8 &&
+           (size_t)HS_TG * hc * h * 2 <= 96 * 1024;
+}
+
+// T <= 8: low, mixed, inj (if w_inj) straight from x; `inv` is fp32 [T, hc]
+// scratch written here.
+extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *w_down,
+                                 const void *w_up, const void *w_inj, void *low, void *mixed,
+                                 void *inj, float *inv, int T, int h, int hc, int lowr, float eps,
+                                 void *stream) {
+    if (!ty_hc_small_ok(T, h, hc, lowr)) return -1;
+    cudaStream_t st = (cudaStream_t)stream;
+    const int nrows = lowr + (w_inj ? hc : 0);
+    const size_t sm1 = (size_t)HS_TG * hc * h * sizeof(bf16);
+    static size_t attr1 = 0;
+    if (sm1 > attr1) {
+        TY_CHECK(cudaFuncSetAttribute(k_hcs_down, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm1));
+        attr1 = sm1;
+    }
+    k_hcs_down<<<(nrows + HS_RPB - 1) / HS_RPB, HC_NT, sm1, st>>>(
+        (const bf16 *)x, (const bf16 *)w_norm, (const bf16 *)w_down, (const bf16 *)w_inj,
+        (bf16 *)low, (bf16 *)inj, inv, T, h, hc, lowr, nrows, eps, 1.f / (float)hc);
+    TY_CHECK(cudaGetLastError());
+    const size_t sm2 = (size_t)T * lowr * sizeof(bf16);
+    k_hcs_up_mix<<<(h + HC_NT / 32 - 1) / (HC_NT / 32), HC_NT, sm2, st>>>(
+        (const bf16 *)low, (const bf16 *)w_up, (const bf16 *)x, inv, (const bf16 *)w_norm,
+        (bf16 *)mixed, T, h, hc, lowr);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
 
 extern "C" int ty_hc_stats(const void *x, float *inv, int rows, int h, int hc, float eps,
                            void *stream) {

@@ -89,6 +89,24 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     fn ty_hc_fused_ok(h: c_int, hc: c_int, lowr: c_int) -> c_int;
+    fn ty_hc_small_ok(t: c_int, h: c_int, hc: c_int, lowr: c_int) -> c_int;
+    fn ty_hc_fused_small(
+        x: *const c_void,
+        w_norm: *const c_void,
+        w_down: *const c_void,
+        w_up: *const c_void,
+        w_inj: *const c_void,
+        low: *mut c_void,
+        mixed: *mut c_void,
+        inj: *mut c_void,
+        inv: *mut f32,
+        t: c_int,
+        h: c_int,
+        hc: c_int,
+        lowr: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_hc_fused(
         x: *const c_void,
         inv: *const f32,
@@ -900,5 +918,36 @@ pub fn hc_fused(
 ) -> CudaResult<()> {
     check(unsafe {
         ty_hc_fused(x, inv, w_norm, w_down, w_up, w_inj, low, mixed, inj, t as c_int, h as c_int, hc as c_int, lowr as c_int, s.as_ptr())
+    })
+}
+
+/// Whether [`hc_fused_small`] handles a `t`-row call.
+pub fn hc_small_ok(t: usize, h: usize, hc: usize, lowr: usize) -> bool {
+    unsafe { ty_hc_small_ok(t as c_int, h as c_int, hc as c_int, lowr as c_int) != 0 }
+}
+
+/// The hyper-connection mix for decode-sized calls (`t <= 8`): two
+/// weight-streaming kernels that compute the per-stream RMS themselves.  `inv`
+/// is fp32 `[t, hc]` scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_fused_small(
+    s: &Stream,
+    x: *const c_void,
+    w_norm: *const c_void,
+    w_down: *const c_void,
+    w_up: *const c_void,
+    w_inj: *const c_void,
+    low: *mut c_void,
+    mixed: *mut c_void,
+    inj: *mut c_void,
+    inv: *mut f32,
+    t: usize,
+    h: usize,
+    hc: usize,
+    lowr: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_hc_fused_small(x, w_norm, w_down, w_up, w_inj, low, mixed, inj, inv, t as c_int, h as c_int, hc as c_int, lowr as c_int, eps, s.as_ptr())
     })
 }

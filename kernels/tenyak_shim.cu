@@ -431,3 +431,41 @@ cleanup:
     if (op) cublasLtMatmulDescDestroy(op);
     return status;
 }
+
+// ---- CUDA graphs -----------------------------------------------------------
+// The decode step is ~1350 small launches; replaying them as one graph cuts the
+// GPU's kernel-to-kernel gap from ~2.2 us to ~0.9 us on GB10.  Capture is
+// thread-local, so other threads' CUDA calls are not affected; any illegal call
+// on this thread while capturing (a sync, a cudaMalloc) invalidates the capture
+// and `ty_graph_end` reports it, after which the caller runs eagerly.
+extern "C" int ty_graph_begin(void *stream) {
+    TY_CHECK(cudaStreamBeginCapture((cudaStream_t)stream, cudaStreamCaptureModeThreadLocal));
+    return 0;
+}
+extern "C" int ty_graph_end(void *stream, void **exec) {
+    cudaGraph_t g = nullptr;
+    *exec = nullptr;
+    cudaError_t e = cudaStreamEndCapture((cudaStream_t)stream, &g);
+    if (e != cudaSuccess || !g) {
+        cudaGetLastError();
+        if (g) cudaGraphDestroy(g);
+        return e != cudaSuccess ? (int)e : -1;
+    }
+    cudaGraphExec_t x = nullptr;
+    e = cudaGraphInstantiate(&x, g, 0);
+    cudaGraphDestroy(g);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        return (int)e;
+    }
+    *exec = (void *)x;
+    return 0;
+}
+extern "C" int ty_graph_launch(void *exec, void *stream) {
+    TY_CHECK(cudaGraphLaunch((cudaGraphExec_t)exec, (cudaStream_t)stream));
+    return 0;
+}
+extern "C" int ty_graph_destroy(void *exec) {
+    if (exec) cudaGraphExecDestroy((cudaGraphExec_t)exec);
+    return 0;
+}

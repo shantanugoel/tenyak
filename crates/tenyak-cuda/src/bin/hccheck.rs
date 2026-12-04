@@ -116,7 +116,16 @@ fn main() {
         ops::scale(&s, inj_o.as_ptr(), t * hc, 1.0 / hc as f32).unwrap();
         ops::sigmoid_scale(&s, p(&inj_o), inj_o.as_ptr(), t * hc, 2.0).unwrap();
     };
+    let small = t <= 8;
     let fused = |xb: &DeviceBuf, wnb: &DeviceBuf, stats: bool| {
+        if small {
+            ops::hc_fused_small(
+                &s, p(xb), p(wnb), p(&wdd), p(&wud), p(&wid),
+                low_n.as_ptr(), mixed_n.as_ptr(), inj_n.as_ptr(), inv.as_ptr() as *mut f32, t, h, hc, low, eps,
+            )
+            .unwrap();
+            return;
+        }
         if stats {
             ops::hc_stats(&s, p(xb), inv.as_ptr() as *mut f32, t, h, hc, eps).unwrap();
         }
@@ -138,6 +147,10 @@ fn main() {
         best
     };
     assert!(ops::hc_fused_ok(h, hc, low));
+    if small {
+        assert!(ops::hc_small_ok(t, h, hc, low));
+        println!("(t <= 8: testing the decode-sized kernels)");
+    }
     let ms_old = time(&old);
     let ms_new = time(&|| fused(&xd, &wnd, true));
     let ms_core = time(&|| fused(&xd, &wnd, false));
@@ -162,7 +175,8 @@ fn main() {
     println!("unfused vs fused: low max {dl:.3e} ({nl} of {} differ)  mixed max {dm:.3e} ({nm} of {})  inj max {di:.3e} ({ni} of {})", lo.len(), mo.len(), io.len());
 
     // fp64 reference with upstream's roundings on sampled rows
-    let rows = [0usize, 1, t / 3, t / 2, t - 1];
+    let mut rows: Vec<usize> = vec![0usize, 1, t / 3, t / 2, t - 1].into_iter().filter(|&r| r < t).collect();
+    rows.dedup();
     let (mut el, mut em, mut ei) = ([0f64; 2], [0f64; 2], [0f64; 2]);
     let (mut ml, mut mm) = (0f64, 0f64);
     for &r in &rows {

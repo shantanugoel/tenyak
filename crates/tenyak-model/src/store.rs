@@ -37,7 +37,7 @@ use std::fs::File;
 use std::os::unix::io::IntoRawFd;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
@@ -97,6 +97,14 @@ impl NgramTable {
     }
 }
 
+/// Decrements `warm_running` however a promoter thread exits.
+struct WarmGuard(Arc<ModelStore>);
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        self.0.warm_running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct ModelStore {
     pub dir: PathBuf,
     pub shards: Vec<Shard>,
@@ -124,6 +132,10 @@ pub struct ModelStore {
     /// warmer's.  So the warmer waits until the first forward has returned and
     /// only then fills in the rest.
     warm_gate: Arc<AtomicBool>,
+    /// Promoter threads that have not exited yet.  They issue `cudaMalloc` and
+    /// legacy-stream copies, which would invalidate a graph capture on the
+    /// engine's (blocking) stream, so the engine only captures once this is 0.
+    warm_running: AtomicUsize,
     /// Ceiling on resident weight bytes, set by the engine from the device's
     /// total minus everything else it has already allocated.
     ///
@@ -239,6 +251,7 @@ impl ModelStore {
             promote_copy_ns: AtomicU64::new(0),
             promote_drop_ns: AtomicU64::new(0),
             warm_gate: Arc::new(AtomicBool::new(false)),
+            warm_running: AtomicUsize::new(0),
             warm_budget: AtomicU64::new(u64::MAX),
             warm_halted: AtomicBool::new(false),
         };
@@ -547,6 +560,11 @@ impl ModelStore {
         self.warm_gate.store(true, Ordering::Release);
     }
 
+    /// Whether a background promoter may still issue CUDA calls.
+    pub fn warming(&self) -> bool {
+        self.warm_running.load(Ordering::Acquire) > 0
+    }
+
     fn wait_for_warm_gate(&self) {
         while !self.warm_gate.load(Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -557,7 +575,9 @@ impl ModelStore {
     /// when everything warmable is resident.
     pub fn spawn_warmer(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
         let store = Arc::clone(self);
+        self.warm_running.fetch_add(1, Ordering::AcqRel);
         std::thread::spawn(move || {
+            let _running = WarmGuard(Arc::clone(&store));
             store.wait_for_warm_gate();
             for id in store.warm_order() {
                 if store.is_resident(id) {
@@ -617,7 +637,9 @@ impl ModelStore {
             let front = Arc::clone(&front);
             let done = Arc::clone(&done);
             let order = order.clone();
+            self.warm_running.fetch_add(1, Ordering::AcqRel);
             handles.push(std::thread::spawn(move || {
+                let _running = WarmGuard(Arc::clone(&store));
                 store.wait_for_warm_gate();
                 for (i, &id) in order.iter().enumerate() {
                     if i % threads != k {
