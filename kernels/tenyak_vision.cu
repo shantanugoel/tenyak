@@ -719,12 +719,19 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
 // The same algorithm, with the two inner products on bf16 tensor cores:
 //
 //   scores  S = scale * Q K^T   ->  5 x mma.m16n8k16 per n8 tile of keys
-//   output  O = P V             ->  4 x mma.m16n8k16 per n8 tile of dims
+//   output  O = P V             ->  2 x mma.m16n8k16 per n8 tile of dims
 //
 // Geometry: one block owns VBM = 64 queries of one (segment, head) and walks
-// the segment in tiles of VBN = 64 keys.  The block is 4 warps; **each warp
+// the segment in tiles of MMA_BN = 32 keys.  The block is 4 warps; **each warp
 // owns 16 query rows**, which is exactly the m16 of the MMA, so no warp ever
 // has to cooperate with another on a tile.
+//
+// The tile sizes are the ones the measurements picked, not the ones that look
+// best on paper.  32 keys rather than 64 halves the score accumulator and the
+// K/V tiles, which takes the kernel from 147 registers / 33792 B of shared (3
+// blocks per SM) to 122 registers / 22528 B (4 blocks per SM) and was worth
+// 1.47x on its own.  16 keys is too far the other way (more softmax passes per
+// key than it gains in occupancy): 0.246 ms/layer against 0.194 for 32.
 //
 // What the MMA fragment layouts buy us, in this order:
 //
@@ -748,18 +755,20 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
 // exactly.  The 11% of extra MMA work costs less than the extra instruction
 // issue a mixed m16n8k16 / m16n8k8 sequence would need.
 //
-// Numerics: identical to the FMA kernel up to the P.V product.  Scores are
-// bf16 x bf16 with fp32 accumulation, the softmax is fp32, and P is rounded to
-// bf16 before P.V — which is what upstream's sdpa does too (it casts the
-// softmax output to the query dtype before the second matmul), so this is if
-// anything *closer* to the reference than the fp32 P the FMA kernel used.
+// Numerics: identical to the FMA kernel up to the P.V product and the base of
+// the softmax.  Scores are bf16 x bf16 with fp32 accumulation, the softmax is
+// fp32, and P is rounded to bf16 before P.V — which is what upstream's sdpa
+// does too (it casts the softmax output to the query dtype before the second
+// matmul), so this is if anything *closer* to the reference than the fp32 P
+// the FMA kernel used.  The exponentials are base 2 (`exp2f`) with `log2 e`
+// folded into the score scale; that is exact up to fp32 rounding and turns
+// each one into a single MUFU.EX2, worth 1.27x.
 
-#define MMA_DP 80      // 72 padded to 5 k16 tiles
 #define MMA_LD 88      // shared row stride in halves: 176 B rows, 16-B aligned
                        // and 44 words, so ldmatrix's 8 rows land on 8 distinct
                        // bank groups (12*r mod 32 for r = 0..7)
-#define MMA_KT 5       // k16 tiles over the padded head dim
-#define MMA_NT 4       // n8 tiles over the VBN keys of one tile
+#define MMA_KT 5       // k16 tiles over the head dim padded 72 -> 80
+#define MMA_NT 4       // n8 tiles over the MMA_BN keys of one tile
 #define MMA_OT 9       // n8 tiles over the 72 output dims
 #define MMA_BN 32      // keys per tile
 
