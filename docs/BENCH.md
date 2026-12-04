@@ -88,7 +88,7 @@ the 8-token prompt), because the first forward then promotes serially.
 |---|---|---|
 | 1,024 | — | 50.9 ms/token (19.7 tok/s) |
 | 16,384 | 1.21 s / 2048-token chunk (1691 tok/s) | 79.3 ms/token before the QSA rewrites |
-| 65,536 | **1.398 s / chunk (1465 tok/s)** | **50.8 ms/token (19.7 tok/s)** |
+| 65,536 | **1.149 s / chunk (1751 tok/s)** | **44.86 ms/token (22.3 tok/s)** |
 | 131,072 | 1.53 s / chunk | — |
 | **1,048,576** | **1796.6 s total (29.9 min), 583.6 tok/s overall** | **69.86 ms/token (14.3 tok/s)** |
 

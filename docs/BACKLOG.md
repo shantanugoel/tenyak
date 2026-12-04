@@ -56,6 +56,24 @@ Warm pass 2 at 65,536 context, 1 stream, `TENYAK_GPUPROF=1`:
 Work these in order: **`other` first** (it is the furthest from its floor and
 the cheapest to diagnose), then DeltaNet, then QSA attention.
 
+**Done since this was written:** `other` was split into hyper-conn, hc-post and
+lm_head, and cuBLASLt algorithm autotuning took decode from 49.2 to **44.86
+ms/token (22.3 tok/s)** and prefill to **1751 tok/s**. Prefill hyper-conn moved
+the wrong way under autotuning (128 -> 146 ms), so cuBLASLt cannot do better
+than ~10.7 TFLOP/s on the `[T,8192]x[8192,256]` shape and a custom kernel is the
+only route there.
+
+**The biggest single remaining prefill win is tensor cores in the QSA attention
+kernel.** `k_qsa_attn_part` is FMA with a 5-step `__shfl_xor` reduction per
+(query head, key) pair — **40 dependent shuffles per key**, which is what holds
+it to 1.36 TFLOP/s on 344 GFLOP per chunk. `mma.sync.aligned.m16n8k16` appears
+only in `tenyak_moe.cu` and `tenyak_vision.cu` today. The QK product is a
+`[n_rep=8 queries, 256 dims] x [256 dims, nt keys]` GEMM and the PV product is
+`[queries, keys] x [keys, 256]`, so both are mma-shaped. Converting them should
+be worth 5-10x on 253.6 ms, i.e. ~200 ms of the 1149 ms prefill. This is a real
+rewrite with fragment-layout work, not a tuning pass, and it changes the score
+reduction order — so it needs the two-run drift bound checked, not assumed.
+
 ### 0.2 Decode: 50.8 ms/token → target ~32 ms (30+ tok/s)
 
 | stage | ms/token | share | floor | headroom |
