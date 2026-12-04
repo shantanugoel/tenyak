@@ -1236,3 +1236,183 @@ extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
     TY_CHECK(cudaGetLastError());
     return 0;
 }
+
+// ============================================================== decode path
+//
+// A decode step routes one token (or a handful) to K=8 of 256 experts: the
+// grouped GEMM above then runs 64 useful blocks on 48 SMs at ~180 GB/s, plus
+// a sort, a cast and the shared expert's five separate launches.  These two
+// kernels are the whole routed + shared MLP for T <= a few tokens:
+//
+//   k_moed_up    per (token, expert-or-shared) pair, gate|up GEMV with the
+//                activation fused:  h = bf16( bf16(silu(bf16 g)) * bf16 u )
+//                and the shared expert's gate logit  sg = bf16(sigmoid(bf16 .))
+//   k_moed_down  per (token, output row): the K routed dots and the shared dot,
+//                combined in a fixed order (deterministic, no atomics):
+//                  experts = bf16( sum_j bf16(d_j) * w_j )      (j = 0..K-1)
+//                  shared  = bf16( bf16(d_s) * sg )
+//                  out     = bf16( experts + shared )
+//
+// The roundings are upstream's: every nn.Linear output is bf16, act_fn(gate)
+// is a bf16 tensor before the multiply, sigmoid(shared_expert_gate(x)) is
+// bf16, and the gated shared output and the final add are bf16 operations.
+// The routed sum keeps the grouped path's fp32 accumulation (see
+// k_moe_combine).  Weights stream through once, so they are read with
+// evict-first loads.
+
+__device__ __forceinline__ uint4 ld_stream16(const bf16 *p) {
+    return __ldcs(reinterpret_cast<const uint4 *>(p));
+}
+__device__ __forceinline__ float dot8(uint4 a, uint4 b) {
+    const __nv_bfloat162 *x = reinterpret_cast<const __nv_bfloat162 *>(&a);
+    const __nv_bfloat162 *y = reinterpret_cast<const __nv_bfloat162 *>(&b);
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 fx = __bfloat1622float2(x[i]);
+        const float2 fy = __bfloat1622float2(y[i]);
+        s = fmaf(fx.x, fy.x, s);
+        s = fmaf(fx.y, fy.y, s);
+    }
+    return s;
+}
+#define MD_NPW 2      // gate|up output features per warp
+#define MD_WARPS 8
+
+// grid: (ceil(max(I, Is) / (MD_WARPS * MD_NPW)), T * (K + 1)), block 256
+__global__ __launch_bounds__(256) void k_moed_up(
+    const bf16 *__restrict__ x, const int *__restrict__ idx, const bf16 *__restrict__ Wgu,
+    const bf16 *__restrict__ Wsg, const bf16 *__restrict__ Wsu, const bf16 *__restrict__ Wse,
+    bf16 *__restrict__ hbuf, bf16 *__restrict__ sgate, int K, int H, int I, int Is, int Imax) {
+    const int pair = blockIdx.y;
+    const int t = pair / (K + 1), j = pair % (K + 1);
+    const bool shared = (j == K);
+    const int nI = shared ? Is : I;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n0 = (blockIdx.x * MD_WARPS + warp) * MD_NPW;
+    // the shared expert gate's single row rides along in one warp
+    const bool with_sg = shared && blockIdx.x == 0 && warp == 0;
+    if (n0 >= nI && !with_sg) return;
+    const bf16 *G, *U;
+    if (shared) {
+        G = Wsg;
+        U = Wsu;
+    } else {
+        const int e = idx[t * K + j];
+        G = Wgu + (size_t)e * 2 * I * H;
+        U = G + (size_t)I * H;
+    }
+    const bf16 *xr = x + (size_t)t * H;
+    float g[MD_NPW], u[MD_NPW], s = 0.f;
+#pragma unroll
+    for (int q = 0; q < MD_NPW; ++q) g[q] = u[q] = 0.f;
+#pragma unroll 4
+    for (int c = lane * 8; c < H; c += 256) {
+        const uint4 xv = *reinterpret_cast<const uint4 *>(xr + c);
+#pragma unroll
+        for (int q = 0; q < MD_NPW; ++q) {
+            if (n0 + q < nI) {
+                g[q] += dot8(ld_stream16(G + (size_t)(n0 + q) * H + c), xv);
+                u[q] += dot8(ld_stream16(U + (size_t)(n0 + q) * H + c), xv);
+            }
+        }
+        if (with_sg) s += dot8(ld_stream16(Wse + c), xv);
+    }
+#pragma unroll
+    for (int q = 0; q < MD_NPW; ++q) {
+        const float gs = warp_sum(g[q]);
+        const float us = warp_sum(u[q]);
+        if (lane == q && n0 + q < nI) {
+            const bf16 gb = to_b(gs);
+            const bf16 sb = to_b(silu_f(to_f(gb)));
+            hbuf[(size_t)pair * Imax + n0 + q] = to_b(to_f(sb) * to_f(to_b(us)));
+        }
+    }
+    if (with_sg) {
+        s = warp_sum(s);
+        if (lane == 0) sgate[t] = to_b(1.f / (1.f + expf(-to_f(to_b(s)))));
+    }
+}
+
+// grid: (ceil(H / MD_WARPS), T), block 256: one warp per output row
+template <int KK>
+__global__ __launch_bounds__(256) void k_moed_down(
+    const bf16 *__restrict__ hbuf, const int *__restrict__ idx, const bf16 *__restrict__ wts,
+    const bf16 *__restrict__ Wd, const bf16 *__restrict__ Wsd, const bf16 *__restrict__ sgate,
+    bf16 *__restrict__ out, bf16 *__restrict__ dbg_experts, bf16 *__restrict__ dbg_shared, int H,
+    int I, int Is, int Imax) {
+    const int t = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n = blockIdx.x * MD_WARPS + warp;
+    if (n >= H) return;
+    const bf16 *hp = hbuf + (size_t)t * (KK + 1) * Imax;
+    float d[KK + 1];
+    const bf16 *W[KK];
+#pragma unroll
+    for (int j = 0; j < KK; ++j) {
+        d[j] = 0.f;
+        W[j] = Wd + ((size_t)idx[t * KK + j] * H + n) * I;
+    }
+    d[KK] = 0.f;
+#pragma unroll 2
+    for (int c = lane * 8; c < I; c += 256) {
+#pragma unroll
+        for (int j = 0; j < KK; ++j)
+            d[j] += dot8(ld_stream16(W[j] + c), *reinterpret_cast<const uint4 *>(hp + (size_t)j * Imax + c));
+    }
+    for (int c = lane * 8; c < Is; c += 256)
+        d[KK] += dot8(ld_stream16(Wsd + (size_t)n * Is + c),
+                      *reinterpret_cast<const uint4 *>(hp + (size_t)KK * Imax + c));
+#pragma unroll
+    for (int j = 0; j <= KK; ++j) d[j] = warp_sum(d[j]);
+    if (lane == 0) {
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < KK; ++j) a += to_f(to_b(d[j])) * to_f(wts[t * KK + j]);
+        const bf16 eo = to_b(a);
+        const bf16 so = to_b(d[KK]);
+        const bf16 sh = to_b(to_f(so) * to_f(sgate[t]));
+        out[(size_t)t * H + n] = to_b(to_f(eo) + to_f(sh));
+        if (dbg_experts) dbg_experts[(size_t)t * H + n] = eo;
+        if (dbg_shared) dbg_shared[(size_t)t * H + n] = so;
+    }
+}
+
+// Whether the decode path handles this shape.
+extern "C" int ty_moe_decode_ok(int T, int K, int H, int I, int Is) {
+    return T >= 1 && T <= 64 && K == 8 && H % 8 == 0 && I % 8 == 0 && Is % 8 == 0;
+}
+
+extern "C" size_t ty_moe_decode_workspace_bytes(int T, int K, int I, int Is) {
+    const int Imax = I > Is ? I : Is;
+    return ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)) + ty_align256((size_t)T * sizeof(bf16));
+}
+
+// Routed + shared MLP for a small T.
+//   x [T,H]; idx [T,K] int32; wts [T,K] bf16 routing weights
+//   Wgu [E,2I,H]; Wd [E,H,I]; Wsg, Wsu [Is,H]; Wsd [H,Is]; Wse [1,H]
+//   out [T,H] = experts + sigmoid(shared_gate) * shared
+//   dbg_experts / dbg_shared [T,H] (optional): the routed sum and the ungated
+//   shared expert output, for captures.
+extern "C" int ty_moe_decode(const void *x, const int *idx, const void *wts, const void *Wgu,
+                             const void *Wd, const void *Wsg, const void *Wsu, const void *Wsd,
+                             const void *Wse, void *out, void *dbg_experts, void *dbg_shared,
+                             void *workspace, size_t workspace_bytes, int T, int K, int H, int I,
+                             int Is, void *stream) {
+    if (!ty_moe_decode_ok(T, K, H, I, Is)) return -1;
+    if (workspace_bytes < ty_moe_decode_workspace_bytes(T, K, I, Is)) return -1;
+    const int Imax = I > Is ? I : Is;
+    bf16 *hbuf = (bf16 *)workspace;
+    bf16 *sg = (bf16 *)((char *)workspace + ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)));
+    cudaStream_t st = (cudaStream_t)stream;
+    dim3 g1((unsigned)((Imax + MD_WARPS * MD_NPW - 1) / (MD_WARPS * MD_NPW)), (unsigned)(T * (K + 1)));
+    k_moed_up<<<g1, 256, 0, st>>>((const bf16 *)x, idx, (const bf16 *)Wgu, (const bf16 *)Wsg,
+                                  (const bf16 *)Wsu, (const bf16 *)Wse, hbuf, sg, K, H, I, Is, Imax);
+    TY_CHECK(cudaGetLastError());
+    dim3 g2((unsigned)((H + MD_WARPS - 1) / MD_WARPS), (unsigned)T);
+    k_moed_down<8><<<g2, 256, 0, st>>>(hbuf, idx, (const bf16 *)wts, (const bf16 *)Wd,
+                                       (const bf16 *)Wsd, sg, (bf16 *)out, (bf16 *)dbg_experts,
+                                       (bf16 *)dbg_shared, H, I, Is, Imax);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}

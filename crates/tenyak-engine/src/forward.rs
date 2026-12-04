@@ -49,6 +49,10 @@ const GDN_RECURRENT_MAX_ROWS: usize = 16;
 /// at C=32 both the pre-pass (21 vs 51 KiB of smem) and the chunk kernel (~50 vs
 /// ~90 KiB) fit two or more blocks per SM: 7.1 -> 5.7 ms per layer at T=4096
 /// (`gdncheck --chunk`).  `TENYAK_GDN_CHUNK=64` restores the model's value.
+fn moe_decode_max_t() -> usize {
+    std::env::var("TENYAK_MOE_DECODE_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
+}
+
 fn gdn_chunk_rows() -> i32 {
     std::env::var("TENYAK_GDN_CHUNK")
         .ok()
@@ -1740,6 +1744,44 @@ impl Engine {
                 t, e, k, cfg.norm_topk_prob,
             )
             .map_err(|e| format!("route: {e}"))?;
+        }
+        // Small T: routed + shared experts in two fused launches (see
+        // `k_moed_up` / `k_moed_down`).  `TENYAK_MOE_DECODE_MAX_T` (default 4)
+        // bounds it; each (token, expert) pair reads its expert's weights, so a
+        // batch with repeated experts reads them more than once.
+        if t <= moe_decode_max_t() && kernels::moe_decode_ok(t, k, h, i, si)
+            && kernels::moe_decode_workspace_bytes(t, k, i, si) <= self.moe_ws.bytes()
+        {
+            let (dbg_e, dbg_s) = if self.capture {
+                (ws.expert_out.as_ptr(), ws.sh_out.as_ptr())
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            kernels::moe_decode(
+                s,
+                ws.mixed.as_ptr() as *const c_void,
+                ws.route_idx.as_ptr() as *const i32,
+                ws.route_w_bf16.as_ptr() as *const c_void,
+                wgu as *const c_void,
+                wd as *const c_void,
+                wsg as *const c_void,
+                wsu as *const c_void,
+                wsd as *const c_void,
+                wgate as *const c_void,
+                ws.block_out.as_ptr(),
+                dbg_e,
+                dbg_s,
+                self.moe_ws.as_ptr(),
+                self.moe_ws.bytes(),
+                t, k, h, i, si,
+            )
+            .map_err(|e| format!("moe decode: {e}"))?;
+            self.cap(&format!("moe.{tag}.experts"), ws.expert_out.as_ptr(), t * h);
+            self.cap(&format!("router.{tag}.logits"), ws.router_logits.as_ptr(), t * cfg.num_experts);
+            self.cap_i32(&format!("router.{tag}.topk_indices"), ws.route_idx.as_ptr(), t * cfg.num_experts_per_tok);
+            self.cap(&format!("router.{tag}.topk_weights"), ws.route_w_bf16.as_ptr(), t * cfg.num_experts_per_tok);
+            self.cap(&format!("moe.{tag}.shared_expert"), ws.sh_out.as_ptr(), t * h);
+            return Ok(());
         }
         // `ty_moe_experts` used to read workspace state that had to be zero on
         // entry: with a workspace left over from a previous call, a T=1 decode

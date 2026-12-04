@@ -167,6 +167,73 @@ extern "C" {
         i: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_moe_decode_ok(t: c_int, k: c_int, h: c_int, i: c_int, is: c_int) -> c_int;
+    fn ty_moe_decode_workspace_bytes(t: c_int, k: c_int, i: c_int, is: c_int) -> usize;
+    fn ty_moe_decode(
+        x: *const c_void,
+        idx: *const c_int,
+        wts: *const c_void,
+        wgu: *const c_void,
+        wd: *const c_void,
+        wsg: *const c_void,
+        wsu: *const c_void,
+        wsd: *const c_void,
+        wse: *const c_void,
+        out: *mut c_void,
+        dbg_experts: *mut c_void,
+        dbg_shared: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        k: c_int,
+        h: c_int,
+        i: c_int,
+        is: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+}
+
+/// Whether [`moe_decode`] handles this shape.
+pub fn moe_decode_ok(t: usize, k: usize, h: usize, i: usize, is: usize) -> bool {
+    unsafe { ty_moe_decode_ok(t as c_int, k as c_int, h as c_int, i as c_int, is as c_int) != 0 }
+}
+
+pub fn moe_decode_workspace_bytes(t: usize, k: usize, i: usize, is: usize) -> usize {
+    unsafe { ty_moe_decode_workspace_bytes(t as c_int, k as c_int, i as c_int, is as c_int) }
+}
+
+/// Routed and shared experts of a small-T call in two launches:
+/// `out = experts(x) + sigmoid(shared_gate(x)) * shared(x)`.  `dbg_experts` /
+/// `dbg_shared` (nullable) receive the routed sum and the ungated shared output.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_decode(
+    s: &Stream,
+    x: *const c_void,
+    idx: *const c_int,
+    wts: *const c_void,
+    wgu: *const c_void,
+    wd: *const c_void,
+    wsg: *const c_void,
+    wsu: *const c_void,
+    wsd: *const c_void,
+    wse: *const c_void,
+    out: *mut c_void,
+    dbg_experts: *mut c_void,
+    dbg_shared: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    is: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_moe_decode(
+            x, idx, wts, wgu, wd, wsg, wsu, wsd, wse, out, dbg_experts, dbg_shared, workspace,
+            workspace_bytes, t as c_int, k as c_int, h as c_int, i as c_int, is as c_int, s.as_ptr(),
+        )
+    })
 }
 
 fn check(rc: c_int) -> CudaResult<()> {

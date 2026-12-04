@@ -585,14 +585,17 @@ extern "C" int ty_mul_row_scalar(const void *a, const void *b, void *out, int ro
     return 0;
 }
 
-// out = silu(a) * b, elementwise. Used by the shared expert (and by the
+// out = bf16(silu(a)) * b, elementwise. Used by the shared expert (and by the
 // routed experts' activation when that is not fused into the grouped GEMM).
+// Upstream's `act_fn(gate_proj(x)) * up_proj(x)` runs on bf16 tensors, so the
+// activation is a bf16 tensor before the multiply -- the same rounding the
+// routed experts' fused epilogue applies.
 __global__ void k_silu_mul(const bf16 *__restrict__ a, const bf16 *__restrict__ b,
                            bf16 *__restrict__ out, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float g = to_f(a[i]);
-        out[i] = to_b(g / (1.f + expf(-g)) * to_f(b[i]));
+        out[i] = to_b(to_f(to_b(g / (1.f + expf(-g)))) * to_f(b[i]));
     }
 }
 

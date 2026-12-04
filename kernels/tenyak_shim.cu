@@ -222,7 +222,9 @@ static void lt_cache_load() {
         std::string name = prop.name;
         for (char &c : name)
             if (!isalnum((unsigned char)c)) c = '_';
-        path = dir + "/ltplans-" + name + "-" + std::to_string((long)cublasLtGetVersion()) + ".txt";
+        // "2": candidates are drawn from the fp32-reduction-only heuristic
+        // list (see ty_lt_gemm_bf16), so indices from the old list are void
+        path = dir + "/ltplans2-" + name + "-" + std::to_string((long)cublasLtGetVersion()) + ".txt";
     }
     g_lt_cache_path = path;
     FILE *f = fopen(path.c_str(), "r");
@@ -344,6 +346,17 @@ extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
     cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
         &lt->workspace_bytes, sizeof(lt->workspace_bytes));
+    {
+        // Split-K partials must be reduced in fp32.  With the default mask the
+        // heuristic also offers kernels that reduce them in the output type
+        // (bf16) or in place in C, which rounds every output twice: at m = 2..16
+        // the timed choice for 5 of the model's 8 projection shapes was such a
+        // kernel, and only ~55-60% of its outputs equalled the once-rounded
+        // product (ltcheck).  Upstream's linear rounds once.
+        uint32_t mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
+    }
 
     {
         // Ask for several candidates and time them.  The hyper-connection

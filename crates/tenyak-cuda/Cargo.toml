@@ -41,6 +41,14 @@ name = "moecheck"
 path = "src/bin/moecheck.rs"
 
 [[bin]]
+name = "moedcheck"
+path = "src/bin/moedcheck.rs"
+
+[[bin]]
+name = "ltcheck"
+path = "src/bin/ltcheck.rs"
+
+[[bin]]
 name = "hccheck"
 path = "src/bin/hccheck.rs"
 
