@@ -4,6 +4,7 @@ pub mod forward;
 pub mod mtp;
 pub mod golden;
 pub mod hc;
+pub mod imageproc;
 pub mod rope;
 pub mod scheduler;
 pub mod state;
