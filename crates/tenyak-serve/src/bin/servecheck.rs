@@ -1,0 +1,293 @@
+//! Scheduler-level checks for the API the server uses.
+//!
+//! The HTTP transcript exercises the happy path; this exercises the parts of
+//! `submit_with` / `RequestHooks` / `cancel` that a transcript cannot reach, and
+//! every one of them has a control that must behave differently.
+//!
+//! ```text
+//! tools/gpu ./target/release/servecheck tools/oracle/tiny-model-stacked
+//! ```
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use tenyak_engine::forward::ImageInput;
+use tenyak_engine::scheduler::{FinishReason, RequestHooks, Scheduler};
+use tenyak_engine::Engine;
+
+const SLOTS: usize = 3;
+const MAX_LEN: usize = 128;
+const ROW_BUDGET: usize = 16;
+const PREFILL_CHUNK: usize = 8;
+
+#[derive(Default)]
+struct Observed {
+    tokens: Vec<u32>,
+    finish: Option<FinishReason>,
+    finished_tokens: Vec<u32>,
+}
+
+/// A hook that samples greedily (so its output must equal the scheduler's own
+/// greedy path) and optionally stops after N tokens.
+struct Recording {
+    seen: Arc<Mutex<Observed>>,
+    stop_after: Option<usize>,
+    /// When set, the hook's own sampling is deliberately wrong.
+    wrong: bool,
+}
+
+impl RequestHooks for Recording {
+    fn sample(&mut self, row: &mut [f32]) -> u32 {
+        if self.wrong {
+            // Negative control: always the lowest index, whatever the row says.
+            return 0;
+        }
+        let mut best = (0usize, f32::NEG_INFINITY);
+        for (i, x) in row.iter().enumerate() {
+            if *x > best.1 {
+                best = (i, *x);
+            }
+        }
+        best.0 as u32
+    }
+
+    fn on_token(&mut self, token: u32) -> bool {
+        let mut o = self.seen.lock().unwrap();
+        o.tokens.push(token);
+        match self.stop_after {
+            Some(n) => o.tokens.len() >= n,
+            None => false,
+        }
+    }
+
+    fn on_finish(&mut self, tokens: &[u32], reason: FinishReason) {
+        let mut o = self.seen.lock().unwrap();
+        o.finish = Some(reason);
+        o.finished_tokens = tokens.to_vec();
+    }
+}
+
+fn prompt(seed: usize, len: usize, vocab: usize) -> Vec<u32> {
+    (0..len)
+        .map(|i| ((seed * 977 + i * 13 + 3) % (vocab - 1)) as u32)
+        .collect()
+}
+
+fn engine(dir: &Path) -> Engine {
+    Engine::new(dir, ROW_BUDGET, SLOTS, MAX_LEN, SLOTS).expect("engine")
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: servecheck <model-dir>");
+        std::process::exit(2);
+    }
+    let dir = Path::new(&args[1]);
+    let vocab = tenyak_model::Config::load(dir).expect("config").text_config.vocab_size;
+    let mut failures = 0usize;
+    let mut check = |name: &str, ok: bool, detail: String| {
+        if ok {
+            println!("{name}: ok  {detail}");
+        } else {
+            println!("{name}: FAIL  {detail}");
+            failures += 1;
+        }
+    };
+
+    // ---- 1. images without a vision tower are refused, and the control passes
+    let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+    let image = ImageInput {
+        pixel_values: Vec::new(),
+        grid: [1, 2, 2],
+    };
+    let err = sched
+        .submit_with(vec![1, 2, 3], 4, vec![image.clone()], Some(2), None)
+        .err()
+        .unwrap_or_default();
+    check(
+        "images without a vision tower",
+        err.contains("enable_vision"),
+        format!("error was {err:?}"),
+    );
+    // control: the same call without images is accepted
+    let id = sched
+        .submit_with(vec![1, 2, 3], 4, Vec::new(), None, None)
+        .expect("no images must be accepted");
+    check("the same request without images", id == 0, format!("id {id}"));
+
+    // ---- 2. a placeholder count that does not match the images is refused
+    // (this needs a vision tower, so it is checked through the planner's own
+    //  helper instead; see the unit tests in scheduler.rs)
+
+    // ---- 3. a hook that samples greedily gives the scheduler's own tokens
+    let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+    let p = prompt(1, 5, vocab);
+    let plain = sched.submit(p.clone(), 6);
+    let seen = Arc::new(Mutex::new(Observed::default()));
+    let hooked = sched.submit_with(
+        p.clone(),
+        6,
+        Vec::new(),
+        None,
+        Some(Box::new(Recording {
+            seen: seen.clone(),
+            stop_after: None,
+            wrong: false,
+        })),
+    )
+    .expect("submit");
+    while !sched.is_idle() {
+        sched.step().expect("step");
+    }
+    let done = sched.take_finished();
+    let want = done.iter().find(|(i, _)| *i == plain).map(|(_, v)| v.clone());
+    let got = done.iter().find(|(i, _)| *i == hooked).map(|(_, v)| v.clone());
+    check(
+        "a greedy hook matches the scheduler's greedy path",
+        want.is_some() && want == got,
+        format!("plain {want:?} hooked {got:?}"),
+    );
+    let o = seen.lock().unwrap();
+    check(
+        "the hook saw every token and was told why it ended",
+        o.tokens == *got.as_ref().unwrap_or(&Vec::new())
+            && matches!(o.finish, Some(FinishReason::Length) | Some(FinishReason::Eos)),
+        format!("saw {:?} finish {:?}", o.tokens, o.finish),
+    );
+    drop(o);
+
+    // ---- 4. negative control: a hook that samples wrongly does not match
+    let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+    let plain = sched.submit(p.clone(), 4);
+    let seen_bad = Arc::new(Mutex::new(Observed::default()));
+    let bad = sched.submit_with(
+        p.clone(),
+        4,
+        Vec::new(),
+        None,
+        Some(Box::new(Recording {
+            seen: seen_bad.clone(),
+            stop_after: None,
+            wrong: true,
+        })),
+    )
+    .expect("submit");
+    while !sched.is_idle() {
+        sched.step().expect("step");
+    }
+    let done = sched.take_finished();
+    let want = done.iter().find(|(i, _)| *i == plain).map(|(_, v)| v.clone());
+    let got = done.iter().find(|(i, _)| *i == bad).map(|(_, v)| v.clone());
+    check(
+        "NEGATIVE CONTROL: a wrong hook must not match the greedy path",
+        want.is_some() && got.is_some() && want != got,
+        format!("plain {want:?} wrong {got:?}"),
+    );
+
+    // ---- 5. on_token can stop a request early, with the right reason
+    let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+    let seen = Arc::new(Mutex::new(Observed::default()));
+    sched
+        .submit_with(
+            p.clone(),
+            64,
+            Vec::new(),
+            None,
+            Some(Box::new(Recording {
+                seen: seen.clone(),
+                stop_after: Some(2),
+                wrong: false,
+            })),
+        )
+        .expect("submit");
+    while !sched.is_idle() {
+        sched.step().expect("step");
+    }
+    let o = seen.lock().unwrap();
+    check(
+        "on_token stops a request at its own token count",
+        o.tokens.len() == 2 && o.finish == Some(FinishReason::Stopped),
+        format!("{} tokens, finish {:?}", o.tokens.len(), o.finish),
+    );
+    drop(o);
+
+    // ---- 6. cancel frees the slot and reports Cancelled
+    let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+    let seen = Arc::new(Mutex::new(Observed::default()));
+    let id = sched
+        .submit_with(
+            prompt(2, 3, vocab),
+            64,
+            Vec::new(),
+            None,
+            Some(Box::new(Recording {
+                seen: seen.clone(),
+                stop_after: None,
+                wrong: false,
+            })),
+        )
+        .expect("submit");
+    sched.step().expect("step");
+    let cancelled = sched.cancel(id);
+    sched.step().expect("step after cancel");
+    let o = seen.lock().unwrap();
+    check(
+        "cancel stops a live request with FinishReason::Cancelled",
+        cancelled && o.finish == Some(FinishReason::Cancelled),
+        format!("cancelled {cancelled}, finish {:?}", o.finish),
+    );
+    drop(o);
+    check(
+        "the scheduler is idle and its slots are free again",
+        sched.is_idle(),
+        format!("active {}", sched.active()),
+    );
+    // control: cancelling something that is not there is a no-op
+    check(
+        "cancelling an unknown id reports false",
+        !sched.cancel(9999),
+        format!("cancel(9999) returned {}", sched.cancel(9999)),
+    );
+
+    // ---- 7. a prompt that does not fit is an error, not a silent truncation
+    let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+    let too_long = prompt(3, MAX_LEN + 4, vocab);
+    let id = sched.submit(too_long, 2);
+    let err = sched.step().err().unwrap_or_default();
+    check(
+        "a prompt longer than max_len is refused",
+        err.contains("max_len"),
+        format!("error was {err:?}"),
+    );
+    let _ = id;
+
+    // ---- 8. cancel on a queued request drops it before admission
+    let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+    let a = sched.submit(prompt(4, 5, vocab), 4);
+    let b = sched.submit(prompt(5, 5, vocab), 4);
+    let dropped = sched.cancel(b);
+    while !sched.is_idle() {
+        sched.step().expect("step");
+    }
+    let done = sched.take_finished();
+    let a_tokens = done.iter().find(|(i, _)| *i == a).map(|(_, v)| v.len()).unwrap_or(0);
+    let b_tokens = done.iter().find(|(i, _)| *i == b).map(|(_, v)| v.len());
+    check(
+        "a queued request can be cancelled before it is admitted",
+        dropped && a_tokens > 0 && b_tokens == Some(0),
+        format!("dropped {dropped}, a generated {a_tokens} tokens, b generated {b_tokens:?}"),
+    );
+    check(
+        "a cancelled queued request is no longer active",
+        !sched.is_active(b),
+        format!("is_active(b) = {}", sched.is_active(b)),
+    );
+
+    if failures == 0 {
+        println!("servecheck: PASS");
+    } else {
+        println!("servecheck: FAIL ({failures})");
+        std::process::exit(1);
+    }
+}

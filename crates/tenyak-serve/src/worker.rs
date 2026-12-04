@@ -273,7 +273,18 @@ fn handle(
             true
         }
         Command::Cancel(id) => {
-            sched.cancel(id);
+            let was_active = sched.cancel(id);
+            // A request cancelled while it was still queued never reached a
+            // slot, so its hooks were dropped with the queue entry and nothing
+            // will send a terminal event.  Say so here, or the HTTP thread
+            // waits for a token that will never come.
+            if was_active && !sched.is_active(id) {
+                if let Some(tx) = active.remove(&id) {
+                    let _ = tx.send(GenEvent::Failed {
+                        message: "the request was cancelled before it reached the engine".into(),
+                    });
+                }
+            }
             true
         }
         Command::Shutdown => false,

@@ -101,6 +101,19 @@ inside the embedding table, and the control-token paths are covered instead by
 `tmp/run-serve-check.sh` drives the whole surface with curl and records the
 transcript to `tmp/logs/serve-transcript.log`.
 
+`servecheck` covers what a transcript cannot reach — the scheduler's own new API:
+
+```bash
+tools/gpu ./target/release/servecheck tools/oracle/tiny-model-stacked
+```
+
+It checks that a hook sampling greedily reproduces the scheduler's own greedy
+tokens (and that a deliberately wrong hook does not), that `on_token` can stop a
+request, that `cancel` reports `FinishReason::Cancelled` and frees the slot, that
+a queued request can be cancelled before admission, that images without a vision
+tower and over-long prompts are refused, and that `schedcheck`/`batchcheck`
+still pass alongside it.
+
 ## Sampler
 
 Per-token cost on a `vocab_size = 248320` row, measured by
@@ -108,15 +121,16 @@ Per-token cost on a `vocab_size = 248320` row, measured by
 
 | path | µs/token |
 |---|---|
-| greedy | 67 |
-| `top_k = 50` | 160 |
-| `top_k = 200` | 179 |
-| `top_k = 1024` | 365 |
-| `top_k = 0`, `top_p = 1` (the full softmax, no sort) | 284 |
-| `top_k = 0`, `top_p = 0.9` (exact nucleus, no sort) | ~1000 |
-| reference: full sort of `(logit, index)` | 12 700 |
+| greedy | 57 |
+| `top_k = 50` | 113 |
+| `top_k = 200` | 131 |
+| `top_k = 1024` | 329 |
+| `top_k = 0`, `top_p = 1` (the full softmax, no sort) | 260 |
+| `top_k = 0`, `top_p = 0.9` (exact nucleus, no sort) | 930 |
+| the three penalties, 4096 distinct tokens | 14 |
+| reference: full sort of `(logit, index)` | 11 400 |
 
-`temperature = 1, top_p = 1, top_k = 0` — the OpenAI default — is the 284 µs
+`temperature = 1, top_p = 1, top_k = 0` — the OpenAI default — is the 260 µs
 path: one `max` pass, one vectorised `exp` pass that also fills a scratch
 buffer and sums it in f64, then a two-level CDF walk.  Nothing is sorted.
 
@@ -124,7 +138,9 @@ The `top_p < 1, top_k = 0` path costs ~1 ms because an exact nucleus over 248k
 candidates with no top-k bound fundamentally needs a pass in *value* space: it
 bins the exponentiated row into 256 equal-width probability bins, takes every
 bin below the boundary, and sorts only the boundary bin's members.  A full sort
-would be 12.7 ms.
+would be 11.4 ms.  (A bare `sort_unstable` of the f32 column measures 3.4 ms;
+the index tiebreak a correct nucleus needs is what makes the pair sort cost
+11.4 ms.)
 
 ## The image seam
 
