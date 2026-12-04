@@ -10,14 +10,58 @@
 //!
 //! `inj` is only produced for the per-block hyper-connections; the final
 //! `hyper_connection_mixer` has no `block_inject_weight`.
+//!
+//! For `T >= TENYAK_HC_FUSED_MIN_T` (default 512) the whole mix runs as two
+//! fused kernels (`kernels/tenyak_hc.cu`) that never materialise `normed` or
+//! `mix_w`; they take the per-stream inverse RMS of `hidden`, which
+//! [`post`] produces for free while it writes `hidden`.  `TENYAK_HC_FUSED=0`
+//! restores the unfused path (whose `normed` / `mix_w` captures are useful when
+//! bisecting against upstream).
 
 use std::os::raw::c_void;
+use std::sync::OnceLock;
 
 use tenyak_cuda::{ops, Lt, Stream};
 use tenyak_model::ModelStore;
 
 use crate::weights::HcWeights;
 
+/// Whether a `t`-row call takes the fused kernels.
+pub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
+    static CFG: OnceLock<(bool, usize)> = OnceLock::new();
+    let (on, min_t) = *CFG.get_or_init(|| {
+        let on = std::env::var("TENYAK_HC_FUSED").map(|v| v != "0").unwrap_or(true);
+        let min_t = std::env::var("TENYAK_HC_FUSED_MIN_T").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        (on, min_t)
+    });
+    on && t >= min_t && ops::hc_fused_ok(h, hc_count, low)
+}
+
+/// `out = hidden + inj * block_out` per stream (`out` may alias `hidden`), and
+/// when the next hyper-connection is fused, its per-stream inverse RMS.
+/// Returns whether `inv` now holds the stats of `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn post(
+    s: &Stream,
+    hidden: *const c_void,
+    block_out: *const c_void,
+    inj: *const c_void,
+    out: *mut c_void,
+    inv: *mut f32,
+    t: usize,
+    h: usize,
+    hc_count: usize,
+    low: usize,
+    eps: f32,
+) -> Result<bool, String> {
+    let want = fused(t, h, hc_count, low);
+    ops::hc_post_stats(s, hidden, block_out, inj, out, if want { inv } else { std::ptr::null_mut() }, t, h, hc_count, eps)
+        .map_err(|e| format!("hc post: {e}"))?;
+    Ok(want)
+}
+
+/// The hyper-connection mix.  `inv` is fp32 `[t, hc_count]` scratch; when
+/// `inv_ready` it already holds the stats of `hidden` (from [`post`]).
 #[allow(clippy::too_many_arguments)]
 pub fn hyper_connection(
     lt: &Lt,
@@ -36,10 +80,26 @@ pub fn hyper_connection(
     hc_count: usize,
     low: usize,
     eps: f32,
+    inv: *mut f32,
+    inv_ready: bool,
 ) -> Result<(), String> {
     let w_norm = store.device_ptr(hc.norm)?;
     let w_down = store.device_ptr(hc.down)?;
     let w_up = store.device_ptr(hc.up)?;
+    if fused(t, h, hc_count, low) {
+        if !inv_ready {
+            ops::hc_stats(s, hidden, inv, t, h, hc_count, eps).map_err(|e| format!("hc stats: {e}"))?;
+        }
+        let w_inj = match hc.inject {
+            Some(i) => store.device_ptr(i)? as *const c_void,
+            None => std::ptr::null(),
+        };
+        return ops::hc_fused(
+            s, hidden, inv, w_norm as *const c_void, w_down as *const c_void, w_up as *const c_void,
+            w_inj, lowrank, mixed, inj, t, h, hc_count, low,
+        )
+        .map_err(|e| format!("hc fused: {e}"));
+    }
 
     ops::rmsnorm_grouped(s, hidden, w_norm as *const c_void, normed, t, hdim, h, eps)
         .map_err(|e| format!("hc norm: {e}"))?;

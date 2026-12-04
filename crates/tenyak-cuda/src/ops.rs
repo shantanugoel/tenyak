@@ -75,6 +75,36 @@ extern "C" {
         hc: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_hc_stats(x: *const c_void, inv: *mut f32, rows: c_int, h: c_int, hc: c_int, eps: f32, stream: *mut c_void) -> c_int;
+    fn ty_hc_post_stats(
+        hyper: *const c_void,
+        block_out: *const c_void,
+        inj: *const c_void,
+        out: *mut c_void,
+        inv: *mut f32,
+        rows: c_int,
+        h: c_int,
+        hc: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_hc_fused_ok(h: c_int, hc: c_int, lowr: c_int) -> c_int;
+    fn ty_hc_fused(
+        x: *const c_void,
+        inv: *const f32,
+        w_norm: *const c_void,
+        w_down: *const c_void,
+        w_up: *const c_void,
+        w_inj: *const c_void,
+        low: *mut c_void,
+        mixed: *mut c_void,
+        inj: *mut c_void,
+        t: c_int,
+        h: c_int,
+        hc: c_int,
+        lowr: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_hc_post(
         hyper: *const c_void,
         block_out: *const c_void,
@@ -814,5 +844,61 @@ pub fn norm_gated(
             activation as c_int,
             s.as_ptr(),
         )
+    })
+}
+
+/// `inv[r, c] = rsqrt(mean(x[r, c, :]^2) + eps)` for `x` `[rows, hc, h]`; `inv`
+/// is fp32 `[rows, hc]`.  The input of [`hc_fused`].
+pub fn hc_stats(s: &Stream, x: *const c_void, inv: *mut f32, rows: usize, h: usize, hc: usize, eps: f32) -> CudaResult<()> {
+    check(unsafe { ty_hc_stats(x, inv, rows as c_int, h as c_int, hc as c_int, eps, s.as_ptr()) })
+}
+
+/// [`hc_post`] that also writes the per-stream inverse RMS of what it stores
+/// (for the next [`hc_fused`]); `inv` may be null.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_post_stats(
+    s: &Stream,
+    hyper: *const c_void,
+    block_out: *const c_void,
+    inj: *const c_void,
+    out: *mut c_void,
+    inv: *mut f32,
+    rows: usize,
+    h: usize,
+    hc: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_hc_post_stats(hyper, block_out, inj, out, inv, rows as c_int, h as c_int, hc as c_int, eps, s.as_ptr())
+    })
+}
+
+/// Whether [`hc_fused`] handles these dimensions.
+pub fn hc_fused_ok(h: usize, hc: usize, lowr: usize) -> bool {
+    unsafe { ty_hc_fused_ok(h as c_int, hc as c_int, lowr as c_int) != 0 }
+}
+
+/// The whole hyper-connection mix (`kernels/tenyak_hc.cu`) from `x`
+/// `[t, hc*h]` and its [`hc_stats`]: writes `low` `[t, lowr]`, `mixed`
+/// `[t, h]` and, when `w_inj` is non-null, `inj` `[t, hc]`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_fused(
+    s: &Stream,
+    x: *const c_void,
+    inv: *const f32,
+    w_norm: *const c_void,
+    w_down: *const c_void,
+    w_up: *const c_void,
+    w_inj: *const c_void,
+    low: *mut c_void,
+    mixed: *mut c_void,
+    inj: *mut c_void,
+    t: usize,
+    h: usize,
+    hc: usize,
+    lowr: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_hc_fused(x, inv, w_norm, w_down, w_up, w_inj, low, mixed, inj, t as c_int, h as c_int, hc as c_int, lowr as c_int, s.as_ptr())
     })
 }

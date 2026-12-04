@@ -17,6 +17,9 @@ pub struct Workspace {
     pub lowrank: DeviceBuf,
     pub mixed: DeviceBuf,
     pub inj: DeviceBuf,
+    /// fp32 `[T, hc_count]`: per-stream inverse RMS of `hidden`, the input of
+    /// the fused hyper-connection kernels (`kernels/tenyak_hc.cu`).
+    pub hc_inv: DeviceBuf,
     pub block_out: DeviceBuf,
     pub emb: DeviceBuf,
 
@@ -117,6 +120,7 @@ impl Workspace {
             lowrank: b(bf(t, cfg.hc_lowrank), "lowrank")?,
             mixed: b(bf(t, h), "mixed")?,
             inj: b(bf(t, cfg.hc_count), "inj")?,
+            hc_inv: b(t * cfg.hc_count * 4, "hc_inv")?,
             block_out: b(bf(t, h), "block_out")?,
             emb: b(bf(t, h), "emb")?,
 
@@ -172,7 +176,7 @@ impl Workspace {
     pub fn device_bytes(&self) -> usize {
         [
             &self.hidden, &self.normed, &self.mix_w, &self.lowrank, &self.mixed, &self.inj,
-            &self.block_out, &self.emb, &self.qkv, &self.z, &self.a, &self.b, &self.core,
+            &self.hc_inv, &self.block_out, &self.emb, &self.qkv, &self.z, &self.a, &self.b, &self.core,
             &self.q, &self.k, &self.v, &self.attn, &self.qsa_gate, &self.idx_qk,
             &self.gdn_q, &self.gdn_k, &self.gdn_v, &self.idx_out, &self.router_logits,
             &self.route_w, &self.route_w_bf16, &self.route_idx, &self.expert_out,

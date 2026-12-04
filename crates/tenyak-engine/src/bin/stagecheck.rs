@@ -183,6 +183,7 @@ fn main() {
     let normed = DeviceBuf::new(t * hdim * 2).unwrap();
     let lowrank = DeviceBuf::new(t * low * 2).unwrap();
     let mix_w = DeviceBuf::new(t * hdim * 2).unwrap();
+    let hc_inv = DeviceBuf::new(t * hc * 4).unwrap();
     let mixed = DeviceBuf::new(t * h * 2).unwrap();
     let inj = DeviceBuf::new(t * hc * 2).unwrap();
 
@@ -228,7 +229,7 @@ fn main() {
         hyper_connection(
             &lt, &s, &store, &lw.attn_hc, hidden.as_ptr() as *const c_void,
             normed.as_ptr(), lowrank.as_ptr(), mix_w.as_ptr(), mixed.as_ptr(), inj.as_ptr(),
-            t, hdim, h, hc, low, tc.rms_norm_eps,
+            t, hdim, h, hc, low, tc.rms_norm_eps, hc_inv.as_ptr() as *mut f32, false,
         )
         .expect("attn hc");
 
@@ -314,7 +315,7 @@ fn main() {
         hyper_connection(
             &lt, &s, &store, &lw.mlp_hc, hidden.as_ptr() as *const c_void,
             normed.as_ptr(), lowrank.as_ptr(), mix_w.as_ptr(), mixed.as_ptr(), inj.as_ptr(),
-            t, hdim, h, hc, low, tc.rms_norm_eps,
+            t, hdim, h, hc, low, tc.rms_norm_eps, hc_inv.as_ptr() as *mut f32, false,
         )
         .expect("mlp hc");
 
@@ -381,7 +382,7 @@ fn main() {
         hyper_connection(
             &lt, &s, &store, &w.final_hc, hidden.as_ptr() as *const c_void,
             normed.as_ptr(), lowrank.as_ptr(), mix_w.as_ptr(), mixed.as_ptr(), inj.as_ptr(),
-            t, hdim, h, hc, low, tc.rms_norm_eps,
+            t, hdim, h, hc, low, tc.rms_norm_eps, hc_inv.as_ptr() as *mut f32, false,
         )
         .expect("final hc");
         s.sync().unwrap();

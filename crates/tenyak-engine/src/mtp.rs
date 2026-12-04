@@ -564,6 +564,8 @@ impl Engine {
             hc,
             low,
             eps,
+            ws.hc_inv.as_ptr() as *mut f32,
+            false,
         )?;
         self.cap("mtp.attn_mixed", ws.mixed.as_ptr(), t * h);
         // The QSA kernels index the state by the per-token slot id in
@@ -612,6 +614,8 @@ impl Engine {
             hc,
             low,
             eps,
+            ws.hc_inv.as_ptr() as *mut f32,
+            false,
         )?;
         self.cap("mtp.mlp_mixed", ws.mixed.as_ptr(), t * h);
         self.moe_block(ws, &mtp.w.moe, "mtp", self.inject_mtp_dir.as_deref(), t, h)?;
@@ -646,6 +650,8 @@ impl Engine {
             hc,
             low,
             eps,
+            ws.hc_inv.as_ptr() as *mut f32,
+            false,
         )?;
         // the two outputs: the lm_head's input and the next draft step's input
         self.cap("mtp.sample_hidden", ws.mixed.as_ptr(), t * h);

@@ -898,6 +898,9 @@ impl Engine {
         // ---- layers ----------------------------------------------------
         let mut gi = 0usize; // DeltaNet layer index
         let mut qi = 0usize; // QSA layer index
+        // whether ws.hc_inv holds the stats of ws.hidden (see hc::post)
+        let mut inv_ready = false;
+        let hc_inv = self.ws.hc_inv.as_ptr() as *mut f32;
         for l in 0..self.w.layers.len() {
             let lw = self.w.layers[l];
             self.cap(&format!("layer.{l}.hidden_in"), self.ws.hidden.as_ptr(), t * hdim);
@@ -905,6 +908,7 @@ impl Engine {
             if lw.ple.is_some() {
                 self.gmark(Stage::Other);
                 self.ple(&groups, tokens, l, t, hdim, h, hc)?;
+                inv_ready = false;
                 self.gmark(Stage::NgramUpload);
                 self.mark(&format!("layer {l} ple"), &t0);
                 // upstream feeds the hyper-connection the *post-PLE* state, so
@@ -918,7 +922,7 @@ impl Engine {
                 self.ws.hidden.as_ptr() as *const c_void,
                 self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
                 self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
-                t, hdim, h, hc, low, eps,
+                t, hdim, h, hc, low, eps, hc_inv, inv_ready,
             )?;
 
             self.gmark(Stage::HyperConn);
@@ -928,9 +932,12 @@ impl Engine {
             // live here — the next hyper-connection call is the MLP one — so
             // capture them to bisect a mismatch against upstream stage by stage.
             self.cap(&format!("hc.{l}.attn_mixed"), self.ws.mixed.as_ptr(), t * h);
-            self.cap(&format!("hc.{l}.attn_normed"), self.ws.normed.as_ptr(), t * hdim);
             self.cap(&format!("hc.{l}.attn_low"), self.ws.lowrank.as_ptr(), t * low);
-            self.cap(&format!("hc.{l}.attn_mixw"), self.ws.mix_w.as_ptr(), t * hdim);
+            // the fused path never materialises these
+            if !crate::hc::fused(t, h, hc, low) {
+                self.cap(&format!("hc.{l}.attn_normed"), self.ws.normed.as_ptr(), t * hdim);
+                self.cap(&format!("hc.{l}.attn_mixw"), self.ws.mix_w.as_ptr(), t * hdim);
+            }
             if let Some(gdn) = &lw.gdn {
                 let params = self.gdn_params[l].as_ref().unwrap().as_ptr();
                 self.gmark(Stage::Other);
@@ -953,15 +960,15 @@ impl Engine {
                 self.mark(&format!("layer {l} qsa"), &t0);
             }
             self.gmark(Stage::Other);
-            ops::hc_post(
+            inv_ready = crate::hc::post(
                 &self.stream,
                 self.ws.hidden.as_ptr() as *const c_void,
                 self.ws.block_out.as_ptr() as *const c_void,
                 self.ws.inj.as_ptr() as *const c_void,
                 self.ws.hidden.as_ptr(),
-                t, h, hc,
+                hc_inv, t, h, hc, low, eps,
             )
-            .map_err(|e| format!("attn hc_post: {e}"))?;
+            .map_err(|e| format!("attn {e}"))?;
             self.gmark(Stage::HcPost);
 
             self.gmark(Stage::Other);
@@ -970,7 +977,7 @@ impl Engine {
                 self.ws.hidden.as_ptr() as *const c_void,
                 self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
                 self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
-                t, hdim, h, hc, low, eps,
+                t, hdim, h, hc, low, eps, hc_inv, inv_ready,
             )?;
 
             self.gmark(Stage::HyperConn);
@@ -994,15 +1001,15 @@ impl Engine {
                 self.cap_i32(&format!("qsa.{l}.topk_indices"), self.ws.idx_out.as_ptr(), t * (self.cfg.indexer_budget + self.cfg.indexer_compress_ratio - 1));
             }
             self.gmark(Stage::Other);
-            ops::hc_post(
+            inv_ready = crate::hc::post(
                 &self.stream,
                 self.ws.hidden.as_ptr() as *const c_void,
                 self.ws.block_out.as_ptr() as *const c_void,
                 self.ws.inj.as_ptr() as *const c_void,
                 self.ws.hidden.as_ptr(),
-                t, h, hc,
+                hc_inv, t, h, hc, low, eps,
             )
-            .map_err(|e| format!("mlp hc_post: {e}"))?;
+            .map_err(|e| format!("mlp {e}"))?;
             self.gmark(Stage::HcPost);
             self.cap(&format!("layer.{l}.hidden_out"), self.ws.hidden.as_ptr(), t * hdim);
             if l + 1 >= self.max_layers {
@@ -1017,7 +1024,7 @@ impl Engine {
             self.ws.hidden.as_ptr() as *const c_void,
             self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
             self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
-            t, hdim, h, hc, low, eps,
+            t, hdim, h, hc, low, eps, hc_inv, inv_ready,
         )?;
 
         self.cap("final_hidden_state", self.ws.mixed.as_ptr(), t * h);
