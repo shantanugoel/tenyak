@@ -298,6 +298,25 @@ __global__ void k_gdn_scan_slots(const int *__restrict__ slot, int T, int *__res
     *nseg = n;
 }
 
+// 16-byte global->shared copy that bypasses registers, so the gather can be in
+// flight while the previous chunk's math runs.  A source size of 0 zero-fills
+// the destination, which is how an out-of-range row is padded without a
+// separate store.  docs/RESEARCH.md records cp.async vectorisation at 2.82x on
+// sm_120 for this shape, against 1.37x for tiling alone.
+__device__ __forceinline__ void gdn_cp_async16(void *smem_dst, const void *gmem_src,
+                                               int src_bytes) {
+    unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :
+                 : "r"(d), "l"(gmem_src), "r"(src_bytes));
+}
+__device__ __forceinline__ void gdn_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void gdn_cp_async_wait() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
 // ---------------------------------------------------------------------------
 // chunked path
 // ---------------------------------------------------------------------------
@@ -383,16 +402,14 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                     for (int i = tid; i < C * nv; i += GDN_BLK) {
                         const int t = i / nv, c = i - t * nv;
                         const bool ok = (t < cn);
-                        uint4 vq = make_uint4(0, 0, 0, 0), vk = vq;
-                        if (ok) {
-                            vq = *reinterpret_cast<const uint4 *>(
-                                qp + (size_t)t * qk_stride + (size_t)c * 8);
-                            vk = *reinterpret_cast<const uint4 *>(
-                                kp + (size_t)t * qk_stride + (size_t)c * 8);
-                        }
-                        *reinterpret_cast<uint4 *>(&sQ[(size_t)t * DKP + (size_t)c * 8]) = vq;
-                        *reinterpret_cast<uint4 *>(&sK[(size_t)t * DKP + (size_t)c * 8]) = vk;
+                        gdn_cp_async16(&sQ[(size_t)t * DKP + (size_t)c * 8],
+                                       qp + (size_t)t * qk_stride + (size_t)c * 8,
+                                       ok ? 16 : 0);
+                        gdn_cp_async16(&sK[(size_t)t * DKP + (size_t)c * 8],
+                                       kp + (size_t)t * qk_stride + (size_t)c * 8,
+                                       ok ? 16 : 0);
                     }
+                    gdn_cp_async_commit();
                 } else {
                     for (int i = tid; i < C * Dk; i += GDN_BLK) {
                         const int t = i / Dk, dk = i - t * Dk;
@@ -406,12 +423,9 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                     for (int i = tid; i < C * nv; i += GDN_BLK) {
                         const int t = i / nv, c = i - t * nv;
                         const bool ok = (t < cn) && (dv0 + c * 8 + 7 < Dv);
-                        uint4 vv = make_uint4(0, 0, 0, 0);
-                        if (ok) {
-                            vv = *reinterpret_cast<const uint4 *>(
-                                vp + (size_t)t * v_stride + (size_t)c * 8);
-                        }
-                        *reinterpret_cast<uint4 *>(&sV[(size_t)t * DV_BLK + (size_t)c * 8]) = vv;
+                        gdn_cp_async16(&sV[(size_t)t * DV_BLK + (size_t)c * 8],
+                                       vp + (size_t)t * v_stride + (size_t)c * 8,
+                                       ok ? 16 : 0);
                     }
                 } else {
                     for (int i = tid; i < C * DV_BLK; i += GDN_BLK) {
@@ -430,6 +444,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                     sAux[3 * C + t] = ok ? negAlog * softplus_f(av + dtb) : 0.f;
                 }
             }
+            gdn_cp_async_wait();
             __syncthreads();
 
             // l2 norm scales (4 lanes per row, uniform trip count)
