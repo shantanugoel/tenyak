@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Run a command under the machine's GPU lease.
+#
+# Why this exists: the GB10 has one GPU and 121.6 GiB of unified memory that
+# the resident weights (67.7 GiB) come out of.  Two processes that both load the
+# real checkpoint do not fit, and a timing taken next to another process is
+# worthless.  So every command that touches the GPU goes through here.
+#
+#   tools/gpu ./target/release/opstest                       # short run
+#   tools/gpu --exclusive ./target/release/ctxbench ...      # benchmark
+#
+# Two locks, always taken in this order (so they cannot deadlock):
+#
+#   tmp/gpu.bench.lock   benchmarks take it EXCLUSIVE, short runs take it
+#                         SHARED.  A benchmark therefore waits for running
+#                         short runs to drain and blocks new ones for its whole
+#                         duration; short runs may overlap each other.
+#   tmp/gpu.lock         EXCLUSIVE for everyone.  No two GPU processes ever run
+#                         at the same instant, whatever the mode.
+#
+# The locks are advisory flock, so they only work if everyone uses this script.
+# If you are about to run something GPU-touching, run it through here.
+#
+# Set TENYAK_GPU_LEASE=0 to bypass (debugging a hang in the lease itself).
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p tmp
+
+exclusive=0
+if [[ "${1:-}" == "--exclusive" ]]; then
+  exclusive=1
+  shift
+fi
+if [[ $# -eq 0 ]]; then
+  echo "usage: tools/gpu [--exclusive] <command> [args...]" >&2
+  exit 2
+fi
+if [[ "${TENYAK_GPU_LEASE:-1}" == "0" ]]; then
+  exec "$@"
+fi
+
+# The fds stay open across exec, so the locks are held for the child's whole
+# lifetime and released by the kernel when it exits -- including on a crash.
+exec 9>"tmp/gpu.bench.lock"
+if [[ $exclusive -eq 1 ]]; then
+  flock -x 9
+else
+  flock -s 9
+fi
+exec 8>"tmp/gpu.lock"
+flock -x 8
+
+if [[ $exclusive -eq 1 ]]; then
+  echo "[gpu] $(date +%H:%M:%S) bench lease: $*" >&2
+fi
+exec "$@"
