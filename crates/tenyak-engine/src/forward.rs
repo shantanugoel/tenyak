@@ -201,6 +201,36 @@ impl Engine {
         let ws = Workspace::new(&cfg, max_tokens, logits_rows)?;
         let state = StatePool::new(&cfg, slots, max_len)?;
 
+        // Cap the background warmer so it cannot spend memory the state pool
+        // and workspace already claimed.
+        //
+        // This is not hypothetical: 4 x 512k allocates 41.49 GiB of state plus
+        // 1.83 GiB of workspace, and the warmer then tried to make all 67.7 GiB
+        // of weights resident in a 121.7 GiB pool with ~10 GiB of slack.  It
+        // died with `cudaMalloc: out of memory` from the warmer thread on layer
+        // 22, and the whole run was lost.
+        //
+        // The margin covers the CUDA context, the n-gram staging buffer, the
+        // MoE/GDN/QSA workspaces allocated below, and the transient
+        // double-counting of a copy in flight.  `cudaMalloc` on GB10 commits
+        // physical RAM eagerly, so an over-estimate here is a real OOM and not
+        // a reservation.
+        if let Ok(info) = tenyak_cuda::device_info() {
+            let margin = 8usize << 30;
+            let claimed = state.device_bytes() + ws.device_bytes() + margin;
+            let budget = info.total_mem.saturating_sub(claimed) as u64;
+            store.set_warm_budget(budget);
+            if budget < store.warmable_bytes() {
+                eprintln!(
+                    "[engine] warm budget {:.1} GiB is below the {:.1} GiB of \\
+                     warmable weights: the warmer will stop early and the rest \\
+                     promotes on demand",
+                    budget as f64 / 1024.0 / 1024.0 / 1024.0,
+                    store.warmable_bytes() as f64 / 1024.0 / 1024.0 / 1024.0
+                );
+            }
+        }
+
         // PLE hashers
         let mut hashers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {

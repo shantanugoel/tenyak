@@ -121,6 +121,16 @@ pub struct ModelStore {
     /// warmer's.  So the warmer waits until the first forward has returned and
     /// only then fills in the rest.
     warm_gate: Arc<AtomicBool>,
+    /// Ceiling on resident weight bytes, set by the engine from the device's
+    /// total minus everything else it has already allocated.
+    ///
+    /// Without this the warmer happily promotes all 67.7 GiB into a pool that
+    /// has already given 41.49 GiB to a 4 x 512k state pool, and the run dies
+    /// with a `cudaMalloc: out of memory` from the warmer thread.  Measured:
+    /// 4 x 512k allocated its state fine, then OOM'd in the warmer on layer 22.
+    warm_budget: AtomicU64,
+    /// Set once the warmer has given up for want of budget, so it logs once.
+    warm_halted: AtomicBool,
 }
 
 fn page_size() -> usize {
@@ -220,6 +230,8 @@ impl ModelStore {
             promote_copy_ns: AtomicU64::new(0),
             promote_drop_ns: AtomicU64::new(0),
             warm_gate: Arc::new(AtomicBool::new(false)),
+            warm_budget: AtomicU64::new(u64::MAX),
+            warm_halted: AtomicBool::new(false),
         };
         store.mark_ngram_random();
         Ok(store)
@@ -462,6 +474,37 @@ impl ModelStore {
             .sum()
     }
 
+    /// Cap the bytes the background warmer may make resident.
+    ///
+    /// The engine sets this to the device total minus the state pool, the
+    /// workspace and a safety margin.  The warmer stops when it would exceed
+    /// it; promotion on demand from the forward pass is unaffected, so a
+    /// request that genuinely needs more than the budget still gets a real
+    /// `cudaMalloc` error rather than a silently wrong answer.
+    pub fn set_warm_budget(&self, bytes: u64) {
+        self.warm_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Whether the warmer may promote `nbytes` more.
+    fn warm_fits(&self, nbytes: usize) -> bool {
+        let budget = self.warm_budget.load(Ordering::Relaxed);
+        if budget == u64::MAX {
+            return true;
+        }
+        if self.warmed_bytes.load(Ordering::Relaxed) + nbytes as u64 <= budget {
+            return true;
+        }
+        if !self.warm_halted.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[warmer] stopping: {} GiB resident of a {} GiB budget; \
+                 promotion on demand still works",
+                self.warmed_bytes.load(Ordering::Relaxed) as f64 / 1024.0 / 1024.0 / 1024.0,
+                budget as f64 / 1024.0 / 1024.0 / 1024.0
+            );
+        }
+        false
+    }
+
     /// Open the gate the background warmer waits on.  Called once the first
     /// forward has returned, so a short prompt's first token is not queued
     /// behind 1338 of the warmer's allocations.
@@ -484,6 +527,9 @@ impl ModelStore {
             for id in store.warm_order() {
                 if store.is_resident(id) {
                     continue;
+                }
+                if !store.warm_fits(store.infos[id].nbytes) {
+                    return;
                 }
                 if let Err(e) = store.device_ptr(id) {
                     eprintln!("[warmer] tensor {} failed: {e}", store.infos[id].name);
@@ -545,6 +591,9 @@ impl ModelStore {
                     front.fetch_max(i as u64, Ordering::Relaxed);
                     if store.is_resident(id) {
                         continue;
+                    }
+                    if !store.warm_fits(store.infos[id].nbytes) {
+                        return;
                     }
                     if let Err(e) = store.device_ptr(id) {
                         eprintln!("[warmer] tensor {} failed: {e}", store.infos[id].name);
