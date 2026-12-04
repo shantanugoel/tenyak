@@ -11,7 +11,90 @@ number quoted here.
 
 ---
 
-## 0. Verified state (the bar to keep)
+## Tier 0 — performance: what is physically reachable, and what is not
+
+Derived from the checkpoint's own tensor shapes and this box's measured
+bandwidths. **Read this before chasing a target, because one of the three
+headline targets is not reachable.**
+
+**Decode must read 6.70 GB of BF16 weights per token**: 3.368 GiB of dense
+weights + 0.947 GiB of `lm_head` + 8/256 of 61.5 GiB of experts = 6.237 GiB.
+At the measured 222 GB/s device read bandwidth that is **30.2 ms/token = 33.2
+tok/s**. Measured today: **50.8 ms/token (19.7 tok/s)**. So there is **1.68×
+available and the ceiling is ~33 tok/s**.
+
+> **80 tok/s decode would need 2.77 GB/token — 2.41× less weight traffic than
+> BF16 allows.** It is not reachable on this machine without quantising weights
+> (forbidden by §1) or making speculative decoding actually pay (§6). Anyone
+> posting 80 tok/s is running quantised weights, a smaller model, or a discrete
+> GPU with several times GB10's 273 GB/s of memory bandwidth. The honest
+> decode target here is **30–33 tok/s**, and the only route past it is MTP.
+
+**Prefill must read 70.67 GB per 2048-token chunk** (a chunk routes to all 256
+experts per layer, so all 61.5 GiB of experts plus 4.3 GiB of dense + lm_head).
+At 222 GB/s that is **318 ms/chunk = 6434 tok/s**. Measured today at 64k:
+**1398 ms/chunk (1465 tok/s)**. So there is **4.4× available**, and **3000+ tok/s
+prefill is reachable**.
+
+**Cold boot floor is 6.7 s**: 67.7 GiB at the measured 10.78 GB/s (16 threads).
+Measured today: 19.9 s (8-token prompt), 27.0 s (2048-token). So **<10 s is
+reachable**.
+
+### 0.1 Prefill: 1398 ms/chunk → target ~450 ms (3000+ tok/s)
+
+Warm pass 2 at 65,536 context, 1 stream, `TENYAK_GPUPROF=1`:
+
+| stage | ms/chunk | share | floor | headroom |
+|---|---|---|---|---|
+| deltanet | 334.7 | 23.9% | — | ~1% of peak compute: **huge** |
+| moe | 298.8 | 21.4% | ~290 | **at its bandwidth floor — no room** |
+| qsa attention | 273.6 | 19.6% | — | ~2.5% of peak compute: **big** |
+| other | 208.6 | 14.9% | ~15 | **14× off — investigate first, likely cheap** |
+| PLE + n-gram | 194.1 | 13.9% | — | mislabelled; decompose it |
+| qsa indexer | 88.5 | 6.3% | ~60 | ~1.5× |
+
+Work these in order: **`other` first** (it is the furthest from its floor and
+the cheapest to diagnose), then DeltaNet, then QSA attention.
+
+### 0.2 Decode: 50.8 ms/token → target ~32 ms (30+ tok/s)
+
+| stage | ms/token | share | floor | headroom |
+|---|---|---|---|---|
+| other | 16.7 | 32.9% | ~13.5 | 1.2× |
+| moe | 15.4 | 30.4% | ~10.1 | 1.5× |
+| deltanet | 13.9 | 27.4% | ~0.55 | **25×** |
+| qsa indexer | 2.0 | 4.0% | ~0.4 | 5× |
+| ngram upload | 2.0 | 3.9% | ~0.2 | — |
+| qsa attention | 0.7 | 1.4% | 0.19 | done |
+
+**DeltaNet is the decode target**: 30 layers × 4 MiB of fp32 state read and
+written is 120 MB, which is 0.55 ms at 222 GB/s, and it measures 13.9 ms.
+
+### 0.3 Cold boot: 19.9 s → target <10 s
+
+Instrumented split of a cold 67.7 GiB load (12 threads):
+`cudaMalloc 203.0 s, H2D copy 98.7 s, MADV_DONTNEED 0.8 s` — **aggregate over
+threads**, against a 19.9 s wall. `cudaMalloc` is the largest aggregate cost
+because 1338 separate allocations contend on the CUDA allocator.
+
+* **Slab allocation.** Allocate one buffer for a run of tensors instead of 1338
+  separate ones. Consecutive tensors in a shard are already adjacent in the
+  file, so a run is one sequential read. This is the biggest single win.
+* **Partial expert residency** would let a 1-token prompt promote ~9 GiB instead
+  of 70. But a worker measured that **`cudaMalloc` on GB10 commits physical RAM
+  eagerly** — a 32 GiB allocation that was never touched still dropped
+  `MemAvailable` by 32.5 GiB and cost 8.9 s. So "allocate the whole tensor, copy
+  only the routed slices" does **not** work; residency has to allocate per
+  slice, not per tensor.
+* **Zero-copy cold start** is the other route: `cudaHostRegister` the weight
+  ranges and serve from mapped host memory (measured 162.8 GB/s vs 221.9 GB/s
+  device), promoting to device in the background. Cold boot would then need only
+  the pages the first token touches, at the cost of ~26% slower decode until the
+  promotion finishes. Worth measuring once slab allocation lands.
+
+---
+
+## 1. Verified state (the bar to keep)
 
 | check | result |
 |---|---|
@@ -45,7 +128,7 @@ Measured performance (warm, GPU uncontended, 1 stream, 40 layers):
 
 ---
 
-## 1. Ground rules
+## 2. Ground rules
 
 **Constraints**
 
