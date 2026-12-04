@@ -91,11 +91,50 @@ cuBLASLt GEMMs, because it uses FMA rather than tensor cores. It is O(P²), so i
 reaches ~93% of the total at 2048×1152. Tensor-core attention is the obvious next
 optimisation and has not been attempted.
 
+## MTP speculative decoding
+
+`mtpspeed` with a real-text prompt (`tmp/prompt-16k.txt`, Paul Graham essays):
+16,384 context, 1 stream, warm second pass, GPU uncontended, all depths in one
+process so they share one baseline.
+
+| | ms/token | speedup | accept length | tokens/step |
+|---|---|---|---|---|
+| baseline (trunk alone) | 78.73 | 1.000× | — | 1.000 |
+| k = 1 | 78.32 | 1.005× | 0.625 | 1.625 |
+| k = 2 | 93.10 | 0.846× | 0.882 | 1.882 |
+| k = 3 | 94.96 | 0.829× | 1.167 | 2.167 |
+| k = 4 | 104.20 | 0.756× | 1.167 | 2.167 |
+
+**MTP does not pay at batch size 1.** k=1 is parity — 1.005× is inside
+run-to-run noise, not a win — and every deeper draft loses. Per step at k=1:
+draft 6.2 ms, verify 85.8 ms, rollback 29.9 ms (37.5% of steps rolled back),
+head sync 4.6 ms = 126.4 ms for 1.625 tokens. The accept length saturates: the
+k=3 and k=4 histograms are identical, so the fourth drafted token was never
+accepted once in 64 steps.
+
+Two structural costs cause it. A rejection costs a whole extra trunk forward,
+because the DeltaNet recurrence and conv histories have no inverse, so rollback
+restores a snapshot and replays the accepted tokens — 37.5% of steps at k=1,
+100% at k=4. And the verify forward is not free at T=k+1 (85.8 ms for 2 rows
+against 78.7 ms for 1), because a decode step reads only ~8 of 256 experts and
+so is not purely weight-bandwidth-bound.
+
+Rollback is exact: `mtpspeed --selftest` snapshots, advances 1–4 tokens,
+restores and replays, and reports max |logit difference| 0.000e0 on all four
+trials. Note that `--verify`'s token comparison is weak evidence on its own — it
+reports 55 of 64 committed tokens differing from greedy decoding, but the first
+divergence is a row whose top-2 logit gap is exactly 0.0, a bf16 tie, and one
+flip makes every later token differ. The strong evidence is `mtpcheck` 23/23 on
+both the tiny oracle model and the real checkpoint, plus the bit-identical
+rollback self-test.
+
 ## Not yet measured
 
 - No comparison against vLLM, SGLang or TokenSpeed on this machine.
 - No 512k or 1M context run (memory plan verified, throughput not).
-- No MTP speculative decoding (in progress).
+- No MTP at batch > 1: `speculative_step` takes one slot, so a batched
+  draft/verify with per-slot acceptance and per-slot rollback would have to be
+  implemented first. Every MTP number above is a batch-size-1 number.
 - No end-to-end image+text generation run: the vision tower is verified
   stage-by-stage and its embeddings splice into the embedding matrix correctly
   (`visionfwd`, 300/300 rows bit-identical), but no VQA prompt has been decoded.
