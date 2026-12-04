@@ -108,6 +108,9 @@ pub struct ModelStore {
     /// tens of seconds here and nothing else, so it is worth separating from
     /// compute when profiling.
     promote_ns: AtomicU64,
+    promote_malloc_ns: AtomicU64,
+    promote_copy_ns: AtomicU64,
+    promote_drop_ns: AtomicU64,
 }
 
 fn page_size() -> usize {
@@ -181,6 +184,9 @@ impl ModelStore {
             warmed_bytes: AtomicU64::new(0),
             warmed_tensors: AtomicU64::new(0),
             promote_ns: AtomicU64::new(0),
+            promote_malloc_ns: AtomicU64::new(0),
+            promote_copy_ns: AtomicU64::new(0),
+            promote_drop_ns: AtomicU64::new(0),
         };
         store.mark_ngram_random();
         Ok(store)
@@ -324,25 +330,49 @@ impl ModelStore {
         let t0 = std::time::Instant::now();
         let info = &self.infos[id];
         let buf = DeviceBuf::new(info.nbytes).map_err(|e| format!("cudaMalloc: {e}"))?;
+        let t_malloc = t0.elapsed();
+        let t1 = std::time::Instant::now();
         buf.copy_from_host(self.host_bytes(id))
             .map_err(|e| format!("H2D {}: {e}", info.name))?;
         self.stream
             .sync()
             .map_err(|e| format!("stream sync: {e}"))?;
+        let t_copy = t1.elapsed();
+        let t2 = std::time::Instant::now();
         // The device copy is now authoritative; let the kernel reclaim the
         // page-cache pages so we do not pay for the weights twice.
         self.drop_source_pages(id);
+        let t_drop = t2.elapsed();
         self.warmed_bytes
             .fetch_add(info.nbytes as u64, Ordering::Relaxed);
         self.warmed_tensors.fetch_add(1, Ordering::Relaxed);
         self.promote_ns
             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.promote_malloc_ns
+            .fetch_add(t_malloc.as_nanos() as u64, Ordering::Relaxed);
+        self.promote_copy_ns
+            .fetch_add(t_copy.as_nanos() as u64, Ordering::Relaxed);
+        self.promote_drop_ns
+            .fetch_add(t_drop.as_nanos() as u64, Ordering::Relaxed);
         Ok(buf)
     }
 
     /// Nanoseconds spent blocked in first-touch promotion so far.
     pub fn promote_ns(&self) -> u64 {
         self.promote_ns.load(Ordering::Relaxed)
+    }
+
+    /// The promotion split: `cudaMalloc`, the host-to-device copy (which is
+    /// where a cold page-cache read actually happens), and the `MADV_DONTNEED`
+    /// that releases the source pages.  A cold boot is almost entirely one of
+    /// these three, and which one decides the fix.
+    pub fn promote_breakdown(&self) -> (f64, f64, f64, u64) {
+        (
+            self.promote_malloc_ns.load(Ordering::Relaxed) as f64 / 1e9,
+            self.promote_copy_ns.load(Ordering::Relaxed) as f64 / 1e9,
+            self.promote_drop_ns.load(Ordering::Relaxed) as f64 / 1e9,
+            self.warmed_tensors.load(Ordering::Relaxed),
+        )
     }
 
     fn drop_source_pages(&self, id: usize) {
@@ -433,26 +463,43 @@ impl ModelStore {
         let order = self.warm_order();
         let threads = threads.max(1);
         let prefetch = prefetch.max(1);
-        // Index of the tensor the promoter is on; prefetchers stay within
-        // `prefetch` of it and wait otherwise.
+        // Index of the tensor the promoters have reached; prefetchers stay
+        // within `prefetch` of it and wait otherwise.
         let front = Arc::new(AtomicU64::new(0));
-        let promoter = {
+        let done = Arc::new(AtomicU64::new(0));
+
+        // Promoters.  `copy_to_device` is a synchronous `cudaMemcpy` from a
+        // file-backed mmap, so the cold page faults happen on the *calling*
+        // thread: one promoter reads the disk at 0.89 GB/s, sixteen read it at
+        // its real parallel rate.  Measured split of a cold 70.19 GiB load with
+        // one promoter: H2D copy 84.99 s, cudaMalloc 19.47 s, MADV_DONTNEED
+        // 0.39 s.
+        let mut handles = Vec::new();
+        for k in 0..threads {
             let store = Arc::clone(self);
             let front = Arc::clone(&front);
+            let done = Arc::clone(&done);
             let order = order.clone();
-            std::thread::spawn(move || {
+            handles.push(std::thread::spawn(move || {
                 for (i, &id) in order.iter().enumerate() {
-                    front.store(i as u64, Ordering::Relaxed);
+                    if i % threads != k {
+                        continue;
+                    }
+                    front.fetch_max(i as u64, Ordering::Relaxed);
                     if store.is_resident(id) {
                         continue;
                     }
                     if let Err(e) = store.device_ptr(id) {
                         eprintln!("[warmer] tensor {} failed: {e}", store.infos[id].name);
                     }
+                    done.fetch_add(1, Ordering::Relaxed);
                 }
-                front.store(order.len() as u64, Ordering::Relaxed);
-            })
-        };
+            }));
+        }
+
+        // Prefetchers: touch the pages of tensors a bounded distance ahead of
+        // the promoters, so the copy finds them in RAM.  The bound is what keeps
+        // the double-counted memory small; see the doc comment.
         for k in 0..threads {
             let store = Arc::clone(self);
             let front = Arc::clone(&front);
@@ -462,8 +509,6 @@ impl ModelStore {
                     if i % threads != k {
                         continue;
                     }
-                    // Do not run more than `prefetch` tensors ahead of the
-                    // promoter: that is what bounds the double-counted memory.
                     while (i as u64).saturating_sub(front.load(Ordering::Relaxed))
                         > prefetch as u64
                     {
@@ -475,7 +520,10 @@ impl ModelStore {
                 }
             });
         }
-        promoter
+
+        // The returned handle joins the first promoter only; the rest are
+        // detached.  Every thread exits once `warm_order` is exhausted.
+        handles.swap_remove(0)
     }
 
     /// Queue readahead for every warmable tensor, across `threads` threads, in
@@ -596,17 +644,29 @@ impl ModelStore {
         }
     }
 
-    /// Prefault a tensor's pages so a later copy to device memory reads from
-    /// the page cache instead of the disk.  `MADV_WILLNEED` queues the readahead
-    /// and returns immediately, so this is cheap to call from a prefetch thread.
+    /// Fault a tensor's pages into the page cache so a later copy to device
+    /// memory reads from RAM instead of the disk.
+    ///
+    /// This deliberately *touches* one byte per page rather than issuing
+    /// `MADV_WILLNEED`.  Measured on a cold 67.7 GiB load, `MADV_WILLNEED` on
+    /// eight threads moved the first-chunk time only from 100.1 s to 89.0 s,
+    /// while the same disk reads 10.78 GB/s with sixteen threads doing real
+    /// reads.  `MADV_WILLNEED` queues readahead that the kernel then throttles;
+    /// a touch cannot be dropped, so it gets the disk's actual parallel
+    /// bandwidth.
     pub fn prefault(&self, id: usize) {
         let i = &self.infos[id];
         let ps = page_size();
-        let base = self.shards[i.shard].mmap.as_ptr() as usize;
-        let start = (base + i.offset) & !(ps - 1);
-        let end = (base + i.offset + i.nbytes + ps - 1) & !(ps - 1);
-        unsafe {
-            libc::madvise(start as *mut c_void, end - start, libc::MADV_WILLNEED);
+        let bytes = self.host_bytes(id);
+        let base = bytes.as_ptr();
+        let mut off = 0usize;
+        while off < bytes.len() {
+            // SAFETY: `off < bytes.len()`, and reading the mapping is sound --
+            // it is a read-only file mapping that outlives `self`.
+            unsafe {
+                std::ptr::read_volatile(base.add(off));
+            }
+            off += ps;
         }
     }
 

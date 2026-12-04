@@ -46,7 +46,7 @@ for mode in $MODES; do
   python3 tools/coldcache models/qwen4-35b-a3b > /dev/null
   log="tmp/logs/coldboot-mode${mode}-len${LEN}.log"
   echo "=== TENYAK_WARM=$mode  len=$LEN ==="
-  TENYAK_WARM="$mode" ./target/release/ctxbench models/qwen4-35b-a3b \
+  TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM="$mode" ./target/release/ctxbench models/qwen4-35b-a3b \
     --slots 1 --len "$LEN" --chunk "$LEN" --decode 1 --repeat 1 \
     > "$log" 2>&1
   grep -E 'engine load|first chunk' "$log" | head -3

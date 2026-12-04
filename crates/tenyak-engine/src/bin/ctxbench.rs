@@ -188,6 +188,22 @@ fn main() {
             println!("\nstage profile, pass {} PREFILL:", pass + 1);
             print!("{r}");
         }
+        // A cold load is almost entirely one of cudaMalloc, the H2D copy (which
+        // is where a cold page-cache read happens) or MADV_DONTNEED.  Which one
+        // decides the fix, so split them.
+        let (t_malloc, t_copy, t_drop, n) = engine.store.promote_breakdown();
+        if n > 0 {
+            println!(
+                "\nweight promotion over {n} tensors: cudaMalloc {:.2}s, H2D copy {:.2}s, \
+                 MADV_DONTNEED {:.2}s  (total {:.2}s, {:.2} GiB -> {:.2} GB/s)",
+                t_malloc,
+                t_copy,
+                t_drop,
+                t_malloc + t_copy + t_drop,
+                engine.store.resident_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
+                engine.store.resident_bytes() as f64 / (t_malloc + t_copy + t_drop).max(1e-9) / 1e9
+            );
+        }
 
         for s in 0..slots {
             engine.free_sequence(s);
