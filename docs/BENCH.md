@@ -36,26 +36,49 @@ Measurement tooling, all of which exists to keep a number honest:
 
 | | |
 |---|---|
-| engine construction (mmap + index + buffers) | 390–600 ms |
-| first forward, cold, promote-on-demand (`TENYAK_WARM=0`) | **97.9 s** |
-| first forward, cold, bounded-window warmer (`TENYAK_WARM=1`) | see `tools/coldboot` |
+| engine construction (mmap + index + buffers) | 0.3–3.4 s |
+| first forward, cold, 2048-token prompt, promote-on-demand (`TENYAK_WARM=0`) | 100.1 s |
+| first forward, cold, 2048-token prompt, unbounded prefault (`TENYAK_WARM=2`) | 95.8 s |
+| first forward, cold, 2048-token prompt, bounded-window warmer (`TENYAK_WARM=1`) | **27.0 s** |
+| first forward, cold, 8-token prompt, `TENYAK_WARM=1` | **19.9 s** |
 | n-gram PLE table (38.1 GiB) | never copied; streamed per token |
 
-Cold boot is **disk-bound, not engine-bound**: construction is sub-second and the
-67.7 GiB of resident weights dominate. Two things make it worse than it looks:
+Cold boot is **disk- and allocator-bound, not engine-bound**. Instrumenting the
+promotion path split a cold 70 GiB load into its parts:
+
+```
+cudaMalloc 19.47 s,  H2D copy 84.99 s,  MADV_DONTNEED 0.39 s
+```
+
+The H2D copy is a synchronous `cudaMemcpy` out of a file-backed mmap, so the
+cold page faults happen on the *calling* thread: one promoter reads the NVMe at
+0.89 GB/s. **The same disk reads 8 GiB in 0.80 s with sixteen threads
+(10.78 GB/s)** — promotion was 15× off what the hardware can do. Promoting on 12
+threads and touching pages rather than issuing `MADV_WILLNEED` took the
+2048-token first chunk from 100.1 s to 27.0 s.
+
+Two things still bound it:
 
 * `ModelStore::copy_to_device` calls `madvise(MADV_DONTNEED)` on the source
   pages after promoting a tensor, which is necessary — on unified memory a
   device copy plus its page-cache source would double-count against 121.6 GiB —
-  but it means **a restart always re-reads all 67.7 GiB**. There is no warm boot
+  but it means **a restart always re-reads everything**. There is no warm boot
   in the page-cache sense; every process start is a cold load.
-* An **unbounded** prefault of all 67.7 GiB makes the load *slower*, not
-  faster: this box has one memory pool, so a prefaulted weight is a page-cache
-  page that the promoter's `cudaMalloc` then has to evict. Measured 108.9 s to
-  the first chunk against 82.6 s with no prefault at all. The default is
-  therefore a **bounded-window** warmer (`TENYAK_WARM=1`) that reads a few
-  tensors ahead of the promoter, keeping the double-counted memory to a few
-  hundred MB.
+* **A short prompt cannot be much faster than a long one.** Each layer's routed
+  experts are *one* tensor of shape `[256, 1024, 2048]`, so touching a single
+  expert promotes all 256 of them. An 8-token prompt promoted 1344 tensors /
+  70.70 GiB — the entire checkpoint. Until the store can promote a sub-range of
+  an expert tensor, every first token costs the whole weight set. The fix is
+  partial residency (allocate the tensor, copy only the routed experts' slices,
+  track a slice bitmap), which needs no new file format because the slices are
+  contiguous inside the existing safetensors tensor. That would put a 1-token
+  cold TTFT near 2–3 s instead of 19.9 s.
+
+An **unbounded** prefault of all 67.7 GiB makes the load *slower* than a bounded
+one: this box has one memory pool, so a prefaulted weight is a page-cache page
+that the promoter's `cudaMalloc` then has to evict (95.8 s vs 27.0 s). A gate
+that parks the warmer until the first forward returns is also worse (83.5 s for
+the 8-token prompt), because the first forward then promotes serially.
 
 ---
 
@@ -224,20 +247,46 @@ candidate if quality matters more than the last 2× of capacity.**
 ## Vision tower
 
 Measured with `visioncheck --bench-grid H,W --bench-iters 30`: idle GPU, warm
-second pass, best of 30.
+second pass, best of 30, both attention variants timed in one process.
 
-| resolution | patches | merged tokens | ms/image |
-|---|---|---|---|
-| 640×480 | 1,200 | 300 | **55.2** |
-| 1024×768 | 3,072 | 768 | 274.9 |
-| 1024×1024 | 4,096 | 1,024 | 426.6 |
-| 2048×1152 | 9,216 | 2,304 | 2,094.1 |
+| resolution | patches | before (FMA) | after (MMA) | speedup | attention before | attention after |
+|---|---|---|---|---|---|---|
+| 640×480 | 1,200 | **55.2** | **27.2** | 2.03× | 33.2 ms (60%) | **5.2 ms (19%)** |
+| 1024×768 | 3,072 | 274.4 | **94.9** | 2.89× | 217.0 ms (79%) | 40.1 ms (42%) |
+| 1024×1024 | 4,096 | 426.9 | **150.1** | 2.84× | 349.0 ms (82%) | 77.9 ms (52%) |
+| 2048×1152 | 9,216 | 2098.1 | **672.5** | 3.12× | 1702.9 ms (81%) | 282.6 ms (42%) |
 
-At 640×480 attention alone was 33.23 ms of the 55 ms (60%), running at ~5 TFLOP/s
-against ~53 TFLOP/s for the cuBLASLt GEMMs because it used FMA rather than tensor
-cores. It is O(P²), so it reached ~93% of the total at 2048×1152.
+Attention throughput went 5.4 → **34.2 TFLOP/s** at P=1200 and 38.5 at P=9216,
+against ~45–53 for the cuBLASLt GEMMs in the same tower. The FMA column
+reproduces the previous numbers to the digit, so the method is unchanged.
 
-The image processor now exists and is **bit-exact** against the oracle's
+The kernel is a hand-written bf16 `mma.m16n8k16` flash attention: 4 warps per
+block, each owning 16 query rows, so the score `C` fragment is already the `A`
+fragment the P·V MMA wants and P never round-trips through shared memory.
+`ldmatrix` feeds K directly and V through `ldmatrix.trans`; head dim 72 is padded
+to 80 for the score MMA and exact on the output side. Two measured tuning wins
+were base-2 softmax (1.27×) and 32-key tiles (1.47×). `TENYAK_VISION_ATTN=fma`
+switches back to the old kernel, which is kept verbatim.
+
+Semantics taken from the oracle, not guessed: `attention_mask=None`,
+`is_causal=False`, `scaling = 72**-0.5`, and `cu_seqlens` splits q/k/v per
+temporal frame — full bidirectional within a frame, frames never see each other,
+no window attention.
+
+`visioncheck … --neg-control` still passes **92 stages, 0 skipped, all 7
+negative controls rejecting**; `visionfwd` still **300/300 image rows
+bit-identical**. `compute-sanitizer` memcheck / racecheck / synccheck report
+0 errors and 0 hazards in the new kernel.
+
+`visioncheck` now opens a **prefixed store** (`ModelStore::open_prefixed`) and
+maps 4 shards / 0.83 GiB instead of 33 shards / 105.84 GiB, so it cannot promote
+a text tensor by accident. Note the premise that this would save a 60 s load was
+wrong and was measured rather than assumed: `ModelStore::open` already promotes
+lazily, and the tower only ever asks for `model.visual.*`, so `--full-store` and
+prefixed both resident 333 tensors / 0.832 GiB with the same first-encode time.
+The 60 s cold load belongs to binaries that construct an `Engine`.
+
+The image processor exists and is **bit-exact** against the oracle's
 `pixel_values` (1,843,200 values, 0 differing, plus 43 further reference images
 covering upscale, 5000×4000 downscale, banker's-rounding edges, 150:1 aspect and
 every PNG colour type / bit depth / `tRNS` / Adam7 / filter combination).
