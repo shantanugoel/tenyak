@@ -124,47 +124,86 @@ scored the whole group range. Decode cost ~0.58 µs per token of context:
 50.9 ms at 1k, 79.3 at 16k, 113.5 at 64k, 139.8 at 128k.
 
 Splitting the scan into a chunked scoring kernel with grid `(T, nchunks)` plus a
-per-query selection kernel made decode at 64k **113.5 → 79.2 ms/token** —
-i.e. the same cost as at 16k, so decode is now essentially context-independent
-over the range measured.
+per-query selection kernel made decode at 64k **113.5 → 79.2 ms/token**.
+
+### The QSA kernels were the real bottleneck, and both are now rewritten
+
+With a GPU-synced stage profile the picture was unambiguous: QSA attention was
+44.7% of prefill and 34.6% of decode, and the indexer's cost grew linearly with
+context because **each query read the whole pooled key set for itself**. At 1M a
+2048-query chunk read 137 GB of pooled keys per layer — 1.4 TB across the 10
+full-attention layers — for a key set that is only 67 MB and identical for every
+query in the chunk.
+
+Two rewrites, both verified against the full baseline:
+
+* **Attention** (`k_qsa_attn`) is now flash-decoding: the selected positions are
+  split across blocks, each producing a partial `(max, sum, weighted-V)` with
+  online softmax, and a combine pass merges them. At decode the grid was
+  `(T, Hkv)` = **2 blocks**; it is now hundreds.
+* **Indexer scoring** is tiled over **queries** as well as groups, so a block
+  loads a chunk of pooled keys once and reuses them across every query in its
+  block, and the selection uses a radix select instead of 32 binary-search
+  passes over the key space.
+
+Measured at 65,536 context, warm pass 2, 1 stream:
+
+| stage | before | after |
+|---|---|---|
+| decode `qsa attention` | 26.54 ms | **0.72 ms** (37×) |
+| decode `qsa indexer` | 6.66 ms | **2.01 ms** (3.3×) |
+| **decode total** | **76.72 ms/token (13.0 tok/s)** | **50.81 ms/token (19.7 tok/s)** |
+| prefill `qsa attention` | 923.1 ms/chunk | **273.6 ms** (3.4×) |
+| prefill `qsa indexer` | 332.7 ms/chunk | **88.5 ms** (3.8×) |
+| **prefill total** | **2064 ms/chunk (994 tok/s)** | **1398 ms/chunk (1465 tok/s)** |
+
+**Decode at 64k is now faster than the 50.9 ms measured at 1k context**, so it is
+context-independent over the range measured. Prefill at 64k now beats the
+long-standing 16k figure of 948–1146 tok/s.
+
+The indexer slope flattened with it. Per 2048-token chunk before → after:
+1,949 → 1,257 ms at 16k, 2,459 → 1,310 ms at 64k, 3,110 → 1,535 ms at 131k. A 1M
+prefill that projected to ~65 minutes now runs in ~19.
 
 ---
 
 ## Where the time goes
 
 Warm pass, 65,536 context, 1 stream, 40 layers, `TENYAK_GPUPROF=1`.
-`ctxbench` prints prefill and decode separately; these are pass 2.
+`ctxbench` prints prefill and decode separately; these are pass 2, after both
+QSA kernel rewrites.
 
 ```
-PREFILL  (per 2048-token chunk, 2064 ms total)
-     qsa attention      923.1 ms   44.7%
-       qsa indexer      332.7 ms   16.1%
-          deltanet      313.1 ms   15.2%
-               moe      280.2 ms   13.6%
-             other      193.4 ms    9.4%
-      ngram upload       40.5 ms    2.0%
-      ngram gather       34.7 ms    1.7%
+PREFILL  (per 2048-token chunk, 1398 ms total)
+          deltanet      334.7 ms   23.9%
+               moe      298.8 ms   21.4%
+     qsa attention      273.6 ms   19.6%
+             other      208.6 ms   14.9%
+      ngram upload      194.1 ms   13.9%
+       qsa indexer       88.5 ms    6.3%
 
-DECODE   (per token, 76.7 ms total)
-     qsa attention       26.5 ms   34.6%
-             other       16.7 ms   21.8%
-               moe       15.3 ms   20.0%
-          deltanet       13.8 ms   17.9%
-       qsa indexer        6.7 ms    8.7%
+DECODE   (per token, 50.8 ms total)
+             other       16.7 ms   32.9%
+               moe       15.4 ms   30.4%
+          deltanet       13.9 ms   27.4%
+       qsa indexer        2.0 ms    4.0%
+      ngram upload        2.0 ms    3.9%
+     qsa attention        0.7 ms    1.4%
 ```
 
 Reading these against their floors:
 
 | stage | measured | floor | note |
 |---|---|---|---|
-| decode QSA attention | 26.5 ms | 0.19 ms | 2051 positions × 2 heads × 256 × 2 B × 2 × 10 layers = 42 MB. Grid is `(T, Hkv)` = **2 blocks** at decode. |
-| decode DeltaNet | 13.8 ms | ~0.5 ms | 30 layers × 4 MB of state read+write. 128 blocks, so occupancy is fine; the inner reduction is the cost. |
-| decode MoE | 15.3 ms | ~10.1 ms | 8 experts × 40 layers × 6.3 MB + shared expert. |
+| decode DeltaNet | 13.9 ms | ~0.5 ms | 30 layers × 4 MB of state read+write. 128 blocks, so occupancy is fine; the inner reduction is the cost. **Now the largest decode headroom.** |
+| decode MoE | 15.4 ms | ~10.1 ms | 8 experts × 40 layers × 6.3 MB + shared expert. |
 | decode other | 16.7 ms | ~13.5 ms | lm_head 1 GB, GDN in_proj 1 GB, QSA projections 0.3 GB, hyper-connections 0.16 GB. Near its floor. |
-| prefill QSA attention | 923 ms | 390 ms | 2048 queries × 2051 keys; with no cross-query reuse the KV traffic is 86 GB per chunk. The selected key set is nearly identical for every query in a chunk, so the reuse is there to be had. |
+| prefill DeltaNet | 334.7 ms | — | 30 layers, chunked UT-transform. |
+| prefill MoE | 298.8 ms | ~290 ms | 60 GiB of expert weights per chunk at 222 GB/s. At its floor. |
 
-**QSA attention is the largest stage in both, and both are far from their
-floor.** It is the current optimisation target.
+DeltaNet is now the largest remaining opportunity at decode, and MoE prefill is
+at its bandwidth floor — a 2048-token chunk touches all 256 experts per layer,
+so 60 GiB of expert weights must be read and there is nothing to amortise.
 
 ---
 

@@ -1,0 +1,126 @@
+# tenyak-engine
+
+A custom inference engine for **Qwen/Qwen4-35B-A3B** on a single NVIDIA GB10
+(Grace Blackwell, sm_121, CUDA 13.0, aarch64, 20 cores, 121.6 GiB unified
+memory, no swap). Rust host + hand-written CUDA kernels, BF16 weights, no weight
+quantisation. Correctness is checked against the upstream Hugging Face
+implementation, stage by stage rather than only at the logits.
+
+The model is not a conventional MoE transformer: 40 text layers of which 30 are
+Gated DeltaNet and 10 are Qwen Sparse Attention with a pooled-key indexer, a
+38 GiB hashed n-gram embedding table read 4 KiB per token, 4-stream
+hyper-connections, and an MTP head the reference implementation ignores.
+`docs/DESIGN.md` has the architecture; `docs/BENCH.md` has the measurements.
+
+## Build
+
+```bash
+export PATH=/usr/local/cuda-13.0/bin:$PATH
+export TENYAK_KERNEL_DIR=$PWD/kernels
+export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_moe.cu,tenyak_vision.cu,tenyak_nvfp4.cu
+cargo build --release --workspace
+```
+
+`TENYAK_KERNEL_FILES` is the list of `.cu` files `build.rs` compiles; add a new
+kernel file to it. Never point `TENYAK_KERNEL_DIR` at `tmp/kernels-frozen` — it
+is stale and predates `ty_vision_silu`.
+
+## Verify
+
+```bash
+tools/baseline fast     # tiny-model checks, ~1 min
+tools/baseline real     # needs the 67.7 GiB checkpoint, ~3 min
+tools/baseline all
+```
+
+The bar that must not regress:
+
+| check | result |
+|---|---|
+| `opstest` | 20 checks, 0 failed |
+| `pletest` | all PLE checks passed |
+| `stagecheck` | passed |
+| `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
+| `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
+| `forwardcheck` tiny, un-injected | 68/68 |
+| `forwardcheck` real 40-layer, un-injected | 653/653 |
+| `mtpcheck` tiny / real | 23/23 each |
+| `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
+| `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
+| `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
+| `nvfp4test` | 82 checks |
+| `decodecheck` | 414 checks, **4 known failures** |
+| `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
+
+`decodecheck`'s four failures are tiny-magnitude DeltaNet tensors at decode
+steps, and it has no two-run flip treatment, so it cannot distinguish a real
+kernel error from a router/indexer tie-flip accumulated over steps. They are
+`step.0.deltanet.2.norm_out`, `step.7.deltanet.2.core`,
+`step.7.deltanet.2.norm_out`, `step.7.deltanet.2.out` — **exactly these four and
+no more**.
+
+## Serve
+
+```bash
+tools/gpu ./target/release/tenyak-serve \
+  --model models/qwen4-35b-a3b \
+  --tokenizer models/qwen4-35b-a3b \
+  --model-id qwen4-35b-a3b \
+  --slots 4 --max-len 524288 --row-budget 8192 --prefill-chunk 2048 \
+  --listen 127.0.0.1:8099
+```
+
+OpenAI-compatible: `/v1/chat/completions` (SSE streaming and non-streaming),
+`/v1/completions`, `/v1/models`, `/health`. A request that omits a sampling
+parameter gets the checkpoint's own `generation_config.json` defaults
+(`temperature 1.0, top_k 20, top_p 0.95`), not OpenAI's — pure ancestral
+sampling over a 248k vocabulary is measurably worse. Flags and the tiny-model
+recipe are in `crates/tenyak-serve/README.md`.
+
+The engine is `!Send` (it holds raw CUDA handles), so `tenyak-serve` builds it
+inside the worker thread that owns it. The HTTP threads only tokenise and hand
+requests over a channel.
+
+## Measure
+
+The box has **one GPU and one memory pool**, and the checkpoint is 67.7 GiB
+resident, so two processes cannot both load it and any timing taken beside
+another process is worthless. Every GPU command goes through the lease:
+
+```bash
+tools/gpu ./target/release/opstest                     # short correctness run
+tools/gpu --exclusive ./target/release/ctxbench ...    # benchmark: exclusive
+```
+
+```bash
+# prefill + decode at a given context, with per-stage attribution
+TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM=1 tools/gpu --exclusive \
+  ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 65536 --chunk 2048 --decode 32 --repeat 2
+
+tools/coldboot 2048 "0 1 2"     # cold start, evicting the page cache inside the lease
+tools/longruns 1m 4x512k        # the headline long-context runs
+python3 tools/coldcache --report models/qwen4-35b-a3b
+```
+
+Read **pass 2** of any `--repeat 2` run: pass 1 includes the cold weight load.
+`TENYAK_GPUPROF` synchronises the stream at each stage boundary so the profile
+is real GPU time; without it a profile only sees host launch time, and the host
+returns from a forward long before the GPU has finished.
+
+## Layout
+
+| path | what |
+|---|---|
+| `crates/tenyak-cuda` | CUDA bindings, cuBLASLt wrapper, kernel launchers, `nvfp4test` |
+| `crates/tenyak-model` | config, safetensors index, the three-tier weight store, n-gram hashing |
+| `crates/tenyak-engine` | forward pass, state pool, scheduler, MTP, vision tower, image processor, profiler |
+| `crates/tenyak-tokenizer` | tiktoken BPE, Qwen4 special tokens, chat template |
+| `crates/tenyak-serve` | sampler, generate loop, OpenAI HTTP server |
+| `kernels/` | the CUDA kernels |
+| `tools/oracle/` | the Hugging Face correctness oracle and its golden dumpers |
+| `tools/refbench/` | llama.cpp reference harness |
+| `docs/` | `DESIGN.md` (architecture), `BENCH.md` (measurements), `WORKING.md` (working agreement), `MTP.md`, `BACKLOG.md` |
+
+`docs/WORKING.md` is the thing to read before touching anything: it has the
+build commands, the GPU lease rules, the environment traps that have already
+cost hours, and the verification discipline.
