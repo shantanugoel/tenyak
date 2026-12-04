@@ -424,35 +424,61 @@ the tower, not a bottleneck. PNG only; JPEG returns an explicit error.
 
 ## MTP speculative decoding
 
-`mtpspeed` with a 16,384-token prompt, 1 stream, warm second pass, GPU
-uncontended, all depths in one process so they share one baseline.
+**On real text, MTP does not pay at any depth.** The table that used to be here
+was measured before every QSA rewrite and before cuBLASLt autotuning, so its
+78.73 ms baseline no longer exists. Re-measured on the current build at 16,384
+context, real-text prompt (`tmp/prompt-16k.txt`, which is the token ids of Paul
+Graham prose — see the trap below), warm second pass:
 
 | | ms/token | speedup | accept length | tokens/step |
 |---|---|---|---|---|
-| baseline (trunk alone) | 78.73 | 1.000× | — | 1.000 |
-| k = 1 | 78.32 | 1.005× | 0.625 | 1.625 |
-| k = 2 | 93.10 | 0.846× | 0.882 | 1.882 |
-| k = 3 | 94.96 | 0.829× | 1.167 | 2.167 |
-| k = 4 | 104.20 | 0.756× | 1.167 | 2.167 |
+| baseline | **43.22** | 1.000× | — | 1.000 |
+| k = 1 | 47.19 | 0.916× | 0.684 | 1.684 |
+| k = 2 | 64.28 | 0.672× | 0.833 | 1.833 |
+| k = 3 | 70.47 | 0.613× | 0.939 | 1.939 |
+| k = 4 | 77.39 | 0.559× | 0.939 | 1.939 |
 
-**MTP does not pay at batch size 1.** k=1 is parity — 1.005× is inside run-to-run
-noise, not a win — and every deeper draft loses. Per step at k=1: draft 6.2 ms,
-verify 85.8 ms, rollback 29.9 ms (37.5% of steps rolled back), head sync 4.6 ms
-= 126.4 ms for 1.625 tokens. The accept length saturates: the k=3 and k=4
-histograms are identical, so the fourth drafted token was never accepted once in
-64 steps.
+Per step at k=1: draft 4.94 ms, verify 58.22 ms, rollback 13.98 ms (31.6% of
+steps), head sync 1.52 ms = 78.65 ms for 1.684 tokens. The accept length
+saturates at 0.939 for k≥3, so the fourth drafted token was never accepted.
 
-Two structural costs cause it. A rejection costs a whole extra trunk forward,
-because the DeltaNet recurrence and conv histories have no inverse, so rollback
-restores a snapshot and replays the accepted tokens — 37.5% of steps at k=1,
-100% at k=4. And the verify forward is not free at T=k+1 (85.8 ms for 2 rows
-against 78.7 ms for 1), because a decode step reads only ~8 of 256 experts and
-so is not purely weight-bandwidth-bound.
+### The trap: a random-token prompt makes MTP look like a 1.64× win
+
+Run **without** `--prompt`, the same binary reports k=3 at **26.60 ms/token, a
+1.641× speedup, accept length 2.474**. That is not a result. `mtpspeed`'s own
+comment says the default prompt is random token ids where "every prediction is
+arbitrary and the accept length is noise". A synthetic prompt puts the model in a
+repetitive regime where the head's drafts are trivially accepted. This is exactly
+the failure mode that makes SGLang's published 3.30–3.49 tokens/step unusable as
+a target — their own page says the benchmark is `--dataset-name random-ids` and
+warns the prompts "often produced repetitive output".
+
+**Any speculative-decoding number on this model must state its prompt.** The
+honest comparator is vLLM's greedy Gemma-4 MTP on real text: 2.28 tokens/step at
+k=2, against our 1.833.
+
+### Why it cannot pay here, with the arithmetic
+
+The per-row verify cost is the **MoE expert read** and it is irreducible: 8 of 256
+experts per row × 251.6 MB per expert × 40 layers = 2.0 GB, which is 16% of the
+current 6.70 GB/token. That caps MTP at 1.3–1.5× even with a perfect head, rather
+than the 2–3× dense-model engines report.
+
+Rollback is the one structural cost we could remove. vLLM avoids it entirely: its
+GDN kernel reads the state of the last accepted token and **stores a state after
+every speculative token** into `num_spec+1` slots, with the conv history sized
+`K-1+num_spec` and a read offset of `accepted-1`. Zero extra forwards, zero conv
+copies. But removing all 13.98 ms of rollback at k=1 gives 64.67 ms for 1.684
+tokens = **38.4 ms/token, only 1.13×**, and at k=3 it gives 43.6 ms/token —
+0.99×. **The accept length, not the rollback, is what kills it.**
+
+A further correctness problem: the verify is greedy while the served default is
+`temperature 1.0, top_k 20, top_p 0.95`, so the speculative path emits the wrong
+distribution. `docs/RESEARCH-MTP.md` has the full analysis and seven things it
+could not verify.
 
 Rollback is exact: `mtpspeed --selftest` snapshots, advances 1–4 tokens, restores
 and replays, and reports max |logit difference| 0.000e0 on all four trials.
-
----
 
 ## Reference engines
 
