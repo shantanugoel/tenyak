@@ -43,6 +43,17 @@ use crate::workspace::Workspace;
 /// verify (k+1 rows of one slot) and a plain decode step are both well under it.
 const GDN_RECURRENT_MAX_ROWS: usize = 16;
 
+/// Rows per DeltaNet chunk.  64 is the model's `chunk_size`; the kernel uses
+/// ~88.5 KiB of shared memory at C=64, which fits only one block per SM.
+/// `TENYAK_GDN_CHUNK=32` halves the tile buffers and may fit two.
+fn gdn_chunk_rows() -> i32 {
+    std::env::var("TENYAK_GDN_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&c| c > 0 && c % 4 == 0 && c <= 64)
+        .unwrap_or(64)
+}
+
 fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
     unsafe { (p as *mut u8).add(bytes) as *mut c_void }
 }
@@ -1266,7 +1277,7 @@ impl Engine {
                 a_log, dt_bias, slot_ptr, state_ptr,
                 self.ws.core.as_ptr(),
                 self.gdn_ws.as_ptr(), self.gdn_ws.bytes(),
-                t, hk, hv, dk, dv, 64,
+                t, hk, hv, dk, dv, gdn_chunk_rows() as usize,
             )
             .map_err(|e| format!("gdn chunk: {e}"))?;
         }

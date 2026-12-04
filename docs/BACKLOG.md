@@ -72,6 +72,30 @@ worse. The K-loop order is preserved so numerics were identical (forwardcheck
 Reverted. The advisor's +7-13% estimate assumed `cp.async` would come with it;
 without that, the shorter K tile costs more than the taller M tile gains.
 
+**DeltaNet chunk size 32: tried, does not pay.** The chunk kernel uses ~88.5 KiB
+of shared memory at C=64, which fits only one block per SM, so C=32 was tried to
+halve the tile buffers and fit two. Measured: prefill deltanet 526.9 -> 567.6 ms
+per call, decode 12.18 -> 12.05 ms (noise). The extra chunk iterations cost more
+than the occupancy gains. The knob is kept as `TENYAK_GDN_CHUNK` (default 64) so
+it can be re-tried cheaply.
+
+**DFlash2 (RadixArk) — the first genuinely better drafter, but not yet.**
+`docs/RESEARCH-DFLASH2.md` has the full analysis. It is **not** an MTP head: it
+is a separate 395M-parameter block-diffusion draft model (0.736 GiB, 5 dense GQA
+layers, no MoE/QSA/GDN, EAGLE-3-style taps from target layers 19/23/27/31/35, a
+rank-256 candidate selector over the full 248k vocab) that proposes 7 tokens in
+**one** draft forward. Its claimed 4.354 accept length is *output tokens per
+verification step*, with no tok/s and no baseline, pooled over five math/code
+datasets; **the only real-prose row, MT-Bench, is 2.785 (T=1.0) / 3.008
+(greedy)**, and it was measured at concurrency 64 on GB300 against an NVFP4
+target — not BF16, not batch 1, not this box. On our arithmetic it would pay at
+block 4 with the rollback replay deleted (32.56 ms/token, 1.320x), and break-even
+needs AL 2.59 without rollback or 3.24 with it. Block 8 is the wrong size for us
+either way, because a marginal verify row costs 17.8% of a forward here.
+
+**The prerequisite is deleting the rollback replay**, which is worth 1.1-1.25x on
+our *existing* MTP head and is required before DFlash2 can pay at all.
+
 **See `docs/RESEARCH.md` for a full survey.** Its most load-bearing findings:
 
 * **Decode DeltaNet is not the target I thought.** `Stage::DeltaNet` brackets the
