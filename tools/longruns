@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# The long-context measurements that answer the project's headline goals.
+#
+#   tools/longruns [which...]
+#
+# which: coldboot | 1m | 4x512k | all
+#
+# Each one holds the exclusive GPU bench lease for a long time, so they run
+# strictly one after another and each writes its own log.  Nothing here is
+# comparable to a warm number unless the log says which pass it came from:
+# pass 1 includes the cold weight load, pass 2 does not.
+#
+# The state pool must be allocated for `len + decode`, which ctxbench does.
+
+set -uo pipefail
+cd "$(dirname "$0")/.."
+export PATH=/usr/local/cuda-13.0/bin:$PATH
+mkdir -p tmp/logs
+
+MODEL=models/qwen4-35b-a3b
+T=./target/release
+
+run_1m() {
+  echo "=== 1 stream, 1,048,576 context ==="
+  TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM=1 tools/gpu --exclusive \
+    $T/ctxbench "$MODEL" --slots 1 --len 1048576 --chunk 2048 --decode 32 --repeat 1 \
+    > tmp/logs/long-1m.log 2>&1
+  echo "  exit $?  log tmp/logs/long-1m.log"
+  grep -E 'prefill 1 x|decode |first chunk' tmp/logs/long-1m.log
+}
+
+run_4x512k() {
+  echo "=== 4 streams, 524,288 context each ==="
+  # 4 x 10.37 GiB of state + 67.7 GiB of weights + 1.83 GiB of workspace at
+  # 8192 rows is 111 GiB of 121.7, so this is the run that proves the memory
+  # plan.  It is also the run most likely to fail on memory pressure, so the
+  # exit status is reported rather than assumed.
+  TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM=1 tools/gpu --exclusive \
+    $T/ctxbench "$MODEL" --slots 4 --len 524288 --chunk 2048 --decode 32 --repeat 1 \
+    > tmp/logs/long-4x512k.log 2>&1
+  local rc=$?
+  echo "  exit $rc  log tmp/logs/long-4x512k.log"
+  if [[ $rc -ne 0 ]]; then
+    echo "  FAILED -- tail:"
+    tail -15 tmp/logs/long-4x512k.log
+  else
+    grep -E 'engine load|prefill 4 x|decode |first chunk' tmp/logs/long-4x512k.log
+  fi
+}
+
+run_coldboot() {
+  echo "=== cold boot, 2048-token prompt ==="
+  tools/coldboot 2048 "0 1 2"
+}
+
+which="${*:-all}"
+for w in $which; do
+  case "$w" in
+    coldboot) run_coldboot ;;
+    1m) run_1m ;;
+    4x512k) run_4x512k ;;
+    all) run_coldboot; run_1m; run_4x512k ;;
+    *) echo "unknown: $w" >&2; exit 2 ;;
+  esac
+  echo
+done
+echo "=== longruns done $(date) ==="

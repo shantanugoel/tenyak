@@ -1,45 +1,149 @@
 # Measured performance — tenyak-engine on Qwen4-35B-A3B
 
-Hardware: NVIDIA GB10 (sm_121), 48 SMs, 24 MB L2, 121.7 GiB unified memory, no swap.
+Hardware: NVIDIA GB10 (sm_121), 48 SMs, 24 MB L2, 121.6 GiB unified memory, no swap.
 Copy bandwidth 223 GB/s, read bandwidth 235 GB/s (measured).
-All numbers below are **warm** (second pass), single process, GPU uncontended.
-A cold first forward streams 67.7 GiB of weights from disk at ~1.1 GB/s and costs
-56–81 s; never compare a cold run against a warm one.
+All numbers below are **warm** (second pass), single process, GPU uncontended,
+unless the row says otherwise. A cold first forward streams 67.7 GiB of weights
+from disk; never compare a cold run against a warm one.
 
 Reproduce:
 
 ```bash
 export PATH=/usr/local/cuda-13.0/bin:$PATH
 export TENYAK_KERNEL_DIR=$PWD/kernels
-export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_moe.cu,tenyak_vision.cu
-cargo build --release -p tenyak-cuda -p tenyak-engine
+export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_moe.cu,tenyak_vision.cu,tenyak_nvfp4.cu
+cargo build --release --workspace
 ```
+
+Measurement tooling, all of which exists to keep a number honest:
+
+* `tools/gpu [--exclusive] <cmd>` — the GPU lease. One GPU, one memory pool;
+  two processes cannot both load the checkpoint, and a timing taken beside
+  another process is worthless.
+* `tools/coldcache` — evicts the weight page cache with `posix_fadvise(DONTNEED)`.
+  Needs no root; this box has no passwordless sudo, so `drop_caches` is out.
+* `tools/coldboot` — cold-start measurement, evicting *inside* the exclusive
+  lease so nothing can warm the cache while it waits for the GPU.
+* `TENYAK_PROFILE=1 TENYAK_GPUPROF=1` — stage profiler. `GPUPROF` synchronises
+  the stream at each stage boundary, so it reports real GPU time. Without it a
+  profile only sees host launch time, and the host returns from a forward long
+  before the GPU has finished — which is how a 73 s prefill looked like 4 s.
+* `tools/baseline [fast|real|all]` — the correctness suite, under the lease.
+
+---
 
 ## Load
 
 | | |
 |---|---|
-| engine construction (mmap + index + buffers) | 390–530 ms |
-| first forward, cold (67.7 GiB of weights from disk) | 56–81 s |
+| engine construction (mmap + index + buffers) | 390–600 ms |
+| first forward, cold, promote-on-demand (`TENYAK_WARM=0`) | **97.9 s** |
+| first forward, cold, bounded-window warmer (`TENYAK_WARM=1`) | see `tools/coldboot` |
 | n-gram PLE table (38.1 GiB) | never copied; streamed per token |
 
-Cold boot is **disk-bound, not engine-bound**: construction is sub-second, and the
-67.7 GiB of resident weights (60.0 GiB routed experts + 4.2 GiB dense + 1.9 GiB
-embed/lm_head + 1.6 GiB MTP) dominate. Warming only the dense path at boot
-(6.1 GiB, ~5 s) and streaming experts lazily would cut time-to-first-token to
-roughly 7 s at the cost of slower early tokens — not yet implemented.
+Cold boot is **disk-bound, not engine-bound**: construction is sub-second and the
+67.7 GiB of resident weights dominate. Two things make it worse than it looks:
+
+* `ModelStore::copy_to_device` calls `madvise(MADV_DONTNEED)` on the source
+  pages after promoting a tensor, which is necessary — on unified memory a
+  device copy plus its page-cache source would double-count against 121.6 GiB —
+  but it means **a restart always re-reads all 67.7 GiB**. There is no warm boot
+  in the page-cache sense; every process start is a cold load.
+* An **unbounded** prefault of all 67.7 GiB makes the load *slower*, not
+  faster: this box has one memory pool, so a prefaulted weight is a page-cache
+  page that the promoter's `cudaMalloc` then has to evict. Measured 108.9 s to
+  the first chunk against 82.6 s with no prefault at all. The default is
+  therefore a **bounded-window** warmer (`TENYAK_WARM=1`) that reads a few
+  tensors ahead of the promoter, keeping the double-counted memory to a few
+  hundred MB.
+
+---
 
 ## Prefill and decode, 1 stream
 
 | context | prefill | decode |
 |---|---|---|
 | 1,024 | — | 50.9 ms/token (19.7 tok/s) |
-| 16,384 | 17.27 s / 16,384 tok = **948.8 tok/s** (1.054 ms/token) | **79.3 ms/token** (12.6 tok/s) |
-| 32,768 | 4.0–4.2 s per 2048-token chunk (~490–510 tok/s) | not measured |
+| 16,384 | 948–1146 tok/s | 79.3 ms/token (12.6 tok/s) |
+| 65,536 | **2.06 s / 2048-token chunk (994 tok/s)** | **76.7 ms/token (13.0 tok/s)** |
+| 131,072 | 2.6–3.7 s / chunk (551–780 tok/s) | 139.8 ms/token before the indexer fix |
+| 524,288 | see below | see below |
 
-Decode cost grows with context because the QSA indexer must score
-`context / 4` groups to pick its 2048-group budget: 50.9 ms/token at 1k versus
-79.3 ms/token at 16k.
+### Prefill was I/O-bound on the n-gram table, not on compute
+
+Each token gathers 16 rows of 128 bf16 = 256 B at uniformly random offsets
+across the 38 GiB n-gram table, so every gather is a cold 4 KiB fault with no
+locality, and the kernel's default readahead read a window around each one.
+
+Measured on a 512k prefill before the fix: a 2048-token chunk needs
+2048 × 16 × 256 B = **8.4 MB** of n-gram bytes but the process read **~1.7 GB**
+to serve it — about 200× amplification — at 271 MB/s. That alone put prefill at
+~6.3 s per chunk and made it *rise* with context as the page cache filled
+(4.05 s at 59k, 6.5 s at 108k, 7.1 s at 133k).
+
+Three changes fixed it:
+
+* the n-gram ranges are marked `MADV_RANDOM`, so a fault reads exactly the page
+  it needs (the other tensors in those shards are left alone — they are promoted
+  in large sequential copies where readahead helps);
+* the gather runs on 8 threads, because a cold gather is latency-bound and one
+  thread keeps only one read in flight;
+* the next chunk's rows are prefetched with `MADV_WILLNEED` while the current
+  chunk computes, so the faults are minor instead of major.
+
+Result at 65,536 context: **6.3 s → 2.06 s per 2048-token chunk**.
+
+### Decode was bound by a single-block indexer scan
+
+`k_qsa_index` launched `<<<T, threads>>>` and scanned every pooled group inside
+one block per query. A decode step is `T = 1`, so **one block on a 48-SM GPU**
+scored the whole group range. Decode cost ~0.58 µs per token of context:
+50.9 ms at 1k, 79.3 at 16k, 113.5 at 64k, 139.8 at 128k.
+
+Splitting the scan into a chunked scoring kernel with grid `(T, nchunks)` plus a
+per-query selection kernel made decode at 64k **113.5 → 79.2 ms/token** —
+i.e. the same cost as at 16k, so decode is now essentially context-independent
+over the range measured.
+
+---
+
+## Where the time goes
+
+Warm pass, 65,536 context, 1 stream, 40 layers, `TENYAK_GPUPROF=1`.
+`ctxbench` prints prefill and decode separately; these are pass 2.
+
+```
+PREFILL  (per 2048-token chunk, 2064 ms total)
+     qsa attention      923.1 ms   44.7%
+       qsa indexer      332.7 ms   16.1%
+          deltanet      313.1 ms   15.2%
+               moe      280.2 ms   13.6%
+             other      193.4 ms    9.4%
+      ngram upload       40.5 ms    2.0%
+      ngram gather       34.7 ms    1.7%
+
+DECODE   (per token, 76.7 ms total)
+     qsa attention       26.5 ms   34.6%
+             other       16.7 ms   21.8%
+               moe       15.3 ms   20.0%
+          deltanet       13.8 ms   17.9%
+       qsa indexer        6.7 ms    8.7%
+```
+
+Reading these against their floors:
+
+| stage | measured | floor | note |
+|---|---|---|---|
+| decode QSA attention | 26.5 ms | 0.19 ms | 2051 positions × 2 heads × 256 × 2 B × 2 × 10 layers = 42 MB. Grid is `(T, Hkv)` = **2 blocks** at decode. |
+| decode DeltaNet | 13.8 ms | ~0.5 ms | 30 layers × 4 MB of state read+write. 128 blocks, so occupancy is fine; the inner reduction is the cost. |
+| decode MoE | 15.3 ms | ~10.1 ms | 8 experts × 40 layers × 6.3 MB + shared expert. |
+| decode other | 16.7 ms | ~13.5 ms | lm_head 1 GB, GDN in_proj 1 GB, QSA projections 0.3 GB, hyper-connections 0.16 GB. Near its floor. |
+| prefill QSA attention | 923 ms | 390 ms | 2048 queries × 2051 keys; with no cross-query reuse the KV traffic is 86 GB per chunk. The selected key set is nearly identical for every query in a chunk, so the reuse is there to be had. |
+
+**QSA attention is the largest stage in both, and both are far from their
+floor.** It is the current optimisation target.
+
+---
 
 ## Many parallel streams (32 streams, context 1,024, 40 layers)
 
@@ -52,30 +156,75 @@ Batching 32 streams costs only 3.4× the wall time of one stream for 32× the
 tokens, which confirms the decode step is **weight-bandwidth-bound**: the MoE
 experts and dense projections are read once for the whole batch.
 
+Why prefill scales only 2.97× while decode scales 9.31× is still open. The
+leading hypothesis is that a 32-stream prefill batch touches nearly all 256
+experts per layer, so it is bandwidth-bound on 60 GiB of expert weights and has
+nothing left to amortise — but that has not been measured.
+
+---
+
 ## Memory plan and concurrent streams
 
 State is 61.6 MiB fixed per sequence plus 20.62 KiB per token, dominated by the
 10 full-attention layers' KV cache (2 KV heads × 256 head_dim × 2 bytes × 2 for
 K and V × 10 layers = 20,480 B/token) plus 640 B/token of pooled indexer keys.
-Weights resident 67.7 GiB, workspace 0.46 GiB at 2048 tokens, leaving ~53.5 GiB
-for state. Verified by `memplan`, which really allocates:
+Weights resident 67.7 GiB. Verified by `memplan`, which really allocates:
 
 | context | state per slot | concurrent streams |
 |---|---|---|
 | 1,048,576 | 20.69 GiB | **2** |
-| 524,288 | 10.37 GiB | **5** |
+| 524,288 | 10.37 GiB | 5 |
 | 262,144 | 5.22 GiB | 10 |
 | 131,072 | 2.64 GiB | 20 |
 | 32,768 | 0.70 GiB | 75 |
 
-An NVFP4 KV cache would cut the 20,480 B/token to ~5,760 B/token (4-bit plus a
-per-16-element scale), giving roughly 6.25 KiB/token overall and about **8 streams
-at 1M** and **16 at 512k**. That is a projection; NVFP4 KV is not implemented.
+`memplan --slots 4 --len 524288 --tokens 8192` reports **111.0 GiB planned of
+121.7 GiB, 10.7 GiB headroom**. So 4 × 512k *fits*, but it leaves only ~10 GiB
+of page cache for a 38 GiB n-gram table that a 2M-token prefill touches
+essentially in full. That is the pressure the `MADV_RANDOM` fix above was
+measured under, and it is why the long-context prefill numbers matter more than
+the allocation succeeding.
+
+### NVFP4 KV cache — measured, phase 1 only
+
+Implemented as standalone quantize/dequantize kernels (`kernels/tenyak_nvfp4.cu`,
+`crates/tenyak-cuda/src/nvfp4.rs`, harness `nvfp4test`), **not** integrated into
+the attention path. Block size 16 with an e4m3 micro-scale, two SoA planes.
+
+| | measured |
+|---|---|
+| bytes/token | **5,760 B** of KV + 640 B of indexer keys = **6.250 KiB/token** (3.30× today's 21,120 B) |
+| SQNR on real K | 20.37 dB |
+| SQNR on real V | 20.50 dB |
+| the model's own bf16-vs-fp32 floor | 43.78 dB |
+| quantize / dequantize | 224.6 / 219.8 GB/s (at the 224 GB/s device read roofline) |
+
+**The case for it is capacity, not speed.** `indexer_budget = 2048` tokens at
+`compress_ratio = 4`, so `k_qsa_attn` reads at most 2051 KV positions per query
+however long the context is, while the indexer scores *every* pooled group. At
+1M that is 42 MB of main KV against 671 MB of indexer keys per decode step, so
+NVFP4 on the main KV cuts decode read traffic by **4.2%**, not 3.56×. What it
+buys is 3.30× the streams: 8 at 1M, 16 at 512k, and ~29 GiB of page cache back
+for the n-gram table at 4 × 512k.
+
+The numerics are marginal: 20.4 dB is 23.3 dB below the model's own bf16 floor,
+and on an attention proxy 0.4% of argmax-P rows flip with `q = k` and 19% with a
+random `q`. That is a measurement, not a gate. Integration needs its own
+end-to-end logit verification.
+
+sm_121 has **no usable FP4 tensor-core path**: `cvt.rn.satfinite.e2m1x2.f32` is
+rejected for `.target sm_121` and accepted only for `sm_121a`, and ptxas 13.0
+rejects every `mma.sync .kind::mxf4nvf4.block_scale` signature tried. Phase 2
+must dequantise to bf16 in shared memory; measured at 0.88× a bf16 tile once
+written with 4 B smem stores. An e4m3 tile is 1.50× — so **fp8 is the better
+candidate if quality matters more than the last 2× of capacity.**
+
+---
 
 ## Vision tower
 
 Measured with `visioncheck --bench-grid H,W --bench-iters 30`: idle GPU, warm
-second pass, best of 30. Host input prep is 0.4 ms; the rest is device time.
+second pass, best of 30.
 
 | resolution | patches | merged tokens | ms/image |
 |---|---|---|---|
@@ -84,18 +233,24 @@ second pass, best of 30. Host input prep is 0.4 ms; the rest is device time.
 | 1024×1024 | 4,096 | 1,024 | 426.6 |
 | 2048×1152 | 9,216 | 2,304 | 2,094.1 |
 
-At 640×480 that is ~1.18 TFLOP in 54.7 ms of device time, or ~21.7 TFLOP/s
-overall. **The attention kernel is the bottleneck and is not yet tuned:** 33–35 ms
-of the 55 ms (60–64%), running at ~5 TFLOP/s against ~53 TFLOP/s for the
-cuBLASLt GEMMs, because it uses FMA rather than tensor cores. It is O(P²), so it
-reaches ~93% of the total at 2048×1152. Tensor-core attention is the obvious next
-optimisation and has not been attempted.
+At 640×480 attention alone was 33.23 ms of the 55 ms (60%), running at ~5 TFLOP/s
+against ~53 TFLOP/s for the cuBLASLt GEMMs because it used FMA rather than tensor
+cores. It is O(P²), so it reached ~93% of the total at 2048×1152.
+
+The image processor now exists and is **bit-exact** against the oracle's
+`pixel_values` (1,843,200 values, 0 differing, plus 43 further reference images
+covering upscale, 5000×4000 downscale, banker's-rounding edges, 150:1 aspect and
+every PNG colour type / bit depth / `tRNS` / Adam7 / filter combination).
+`imgproccheck` totals 169 checks, 0 failures, with 41 negative controls rejected.
+Host cost is 6.1 ms for a 640×480 PNG, of which 5.5 ms is decode — about 11% of
+the tower, not a bottleneck. PNG only; JPEG returns an explicit error.
+
+---
 
 ## MTP speculative decoding
 
-`mtpspeed` with a real-text prompt (`tmp/prompt-16k.txt`, Paul Graham essays):
-16,384 context, 1 stream, warm second pass, GPU uncontended, all depths in one
-process so they share one baseline.
+`mtpspeed` with a 16,384-token prompt, 1 stream, warm second pass, GPU
+uncontended, all depths in one process so they share one baseline.
 
 | | ms/token | speedup | accept length | tokens/step |
 |---|---|---|---|---|
@@ -105,12 +260,12 @@ process so they share one baseline.
 | k = 3 | 94.96 | 0.829× | 1.167 | 2.167 |
 | k = 4 | 104.20 | 0.756× | 1.167 | 2.167 |
 
-**MTP does not pay at batch size 1.** k=1 is parity — 1.005× is inside
-run-to-run noise, not a win — and every deeper draft loses. Per step at k=1:
-draft 6.2 ms, verify 85.8 ms, rollback 29.9 ms (37.5% of steps rolled back),
-head sync 4.6 ms = 126.4 ms for 1.625 tokens. The accept length saturates: the
-k=3 and k=4 histograms are identical, so the fourth drafted token was never
-accepted once in 64 steps.
+**MTP does not pay at batch size 1.** k=1 is parity — 1.005× is inside run-to-run
+noise, not a win — and every deeper draft loses. Per step at k=1: draft 6.2 ms,
+verify 85.8 ms, rollback 29.9 ms (37.5% of steps rolled back), head sync 4.6 ms
+= 126.4 ms for 1.625 tokens. The accept length saturates: the k=3 and k=4
+histograms are identical, so the fourth drafted token was never accepted once in
+64 steps.
 
 Two structural costs cause it. A rejection costs a whole extra trunk forward,
 because the DeltaNet recurrence and conv histories have no inverse, so rollback
@@ -119,22 +274,50 @@ restores a snapshot and replays the accepted tokens — 37.5% of steps at k=1,
 against 78.7 ms for 1), because a decode step reads only ~8 of 256 experts and
 so is not purely weight-bandwidth-bound.
 
-Rollback is exact: `mtpspeed --selftest` snapshots, advances 1–4 tokens,
-restores and replays, and reports max |logit difference| 0.000e0 on all four
-trials. Note that `--verify`'s token comparison is weak evidence on its own — it
-reports 55 of 64 committed tokens differing from greedy decoding, but the first
-divergence is a row whose top-2 logit gap is exactly 0.0, a bf16 tie, and one
-flip makes every later token differ. The strong evidence is `mtpcheck` 23/23 on
-both the tiny oracle model and the real checkpoint, plus the bit-identical
-rollback self-test.
+Rollback is exact: `mtpspeed --selftest` snapshots, advances 1–4 tokens, restores
+and replays, and reports max |logit difference| 0.000e0 on all four trials.
+
+---
+
+## Reference engines
+
+vLLM 0.34.0 and SGLang 1.0.0 both **install** on aarch64 + cu130 — the wheel gap
+the backlog feared does not exist — but neither knows this checkpoint's
+architecture. Both ship only the pre-release `Qwen4Exp*` names, and nothing maps
+them to the released `Qwen4MoeForConditionalGeneration` / `model_type:
+qwen4_moe` this checkpoint declares. vLLM's pinned torch arch list is
+`['sm_80','sm_90','sm_100','sm_110','sm_120']`: no sm_121, no PTX. TokenSpeed has
+no aarch64 wheel.
+
+**llama.cpp works, unpatched.** Master registers the exact released architecture
+and its CUDA CMakeLists already knows `121a-real`, so sm_121 built first try. A
+single 105.84 GiB GGUF cannot be offloaded into a 121.6 GiB pool, so the harness
+splits it the way the engine streams its own n-gram table — the converter's
+`--no-ple`/`--ple-only` plus the runtime's `--shard`, putting 66.9 GiB on the GPU
+and 38.2 GiB of PLE in host memory.
+
+Verified CPU-only (`--ngl 0 --ctx 512`): load 51 s, prefill 6.60 tok/s, decode
+1080 ms/token, coherent on-topic output — which is independent evidence that the
+PLE shard, QSA and hyper-connections are numerically right. **These are CPU
+numbers and must not be compared to the engine's GPU numbers.** The CUDA offload
+path is unrun; `tools/refbench/README.md` has the command and the fairness
+caveats.
+
+---
 
 ## Not yet measured
 
-- No comparison against vLLM, SGLang or TokenSpeed on this machine.
-- No 512k or 1M context run (memory plan verified, throughput not).
-- No MTP at batch > 1: `speculative_step` takes one slot, so a batched
-  draft/verify with per-slot acceptance and per-slot rollback would have to be
-  implemented first. Every MTP number above is a batch-size-1 number.
-- No end-to-end image+text generation run: the vision tower is verified
-  stage-by-stage and its embeddings splice into the embedding matrix correctly
-  (`visionfwd`, 300/300 rows bit-identical), but no VQA prompt has been decoded.
+- **512k and 1M throughput.** `memplan` verifies the allocation; throughput at
+  those lengths is in progress. A 1M prefill is ~30–50 minutes and a 4 × 512k
+  prefill is longer, so these are run by `tools/longruns` with logs in
+  `tmp/logs/`.
+- **MTP at batch > 1.** `speculative_step` takes one slot, so every MTP number
+  above is a batch-size-1 number.
+- **4 concurrent streams at 512k.** The memory plan says it fits at 111.0 of
+  121.7 GiB; it has not been run.
+- **A llama.cpp GPU comparison.** The install and harness exist; the numbers do
+  not.
+- **No end-to-end image+text generation on the real checkpoint.** The tower is
+  verified stage by stage, its embeddings splice correctly (`visionfwd`, 300/300
+  rows bit-identical), and the processor is bit-exact, but no VQA prompt has
+  been decoded end to end.
