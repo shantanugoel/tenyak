@@ -83,6 +83,13 @@ __device__ __forceinline__ float silu_f(float v) { return v / (1.f + expf(-v)); 
 #define TY_PAD 8                       // smem row padding (avoids bank conflicts)
 #define TY_NTHREADS 128
 #define TY_WARPS (TY_NTHREADS / 32)
+// Narrow tile for decode-sized calls: one live row per tile, so the padded mma
+// work is what costs.  16 is the smallest height mma.m16n8k16 accepts.
+#define TY_BM_NARROW 16
+// BN must be 64 here: with 4 warps all in N, WN = BN/4 must be >= 16 so NI >= 2
+// and the B fragment array is not zero-sized.  BN=32 gives WN=8, NI=1.
+#define TY_BN_NARROW 64
+#define TY_BM_NARROW_MAX_T 8
 
 // Upper bound on the number of M-tiles: each expert contributes at most
 // ceil(count/BM) tiles, so the total is <= P/BM + E.
@@ -493,11 +500,11 @@ extern "C" size_t ty_moe_workspace_bytes(int T, int E, int K, int H, int I) {
 // TY_BM pairs each.
 extern "C" int ty_moe_sort_pairs(const void *indices, const void *weights_bf16,
                                  void *workspace, size_t workspace_bytes, int T,
-                                 int E, int K, void *stream) {
+                                 int E, int K, int BM, void *stream) {
     if (T <= 0) return 0;
     if (E <= 0 || K <= 0 || K > E) return -1;
     size_t P = (size_t)T * K;
-    size_t max_tiles = ty_moe_max_tiles(P, E);
+    size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)T, 2048, 1);  // H/I irrelevant here
     if (workspace_bytes < w.acc + 64) return -1;
@@ -514,7 +521,7 @@ extern "C" int ty_moe_sort_pairs(const void *indices, const void *weights_bf16,
     cudaStream_t st = (cudaStream_t)stream;
     int nth = 256;
     k_moe_sort_all<<<1, nth, (size_t)(4 * E + (nth + 31) / 32) * sizeof(int), st>>>(
-        (const int *)indices, (const bf16 *)weights_bf16, (int)P, K, E, TY_BM,
+        (const int *)indices, (const bf16 *)weights_bf16, (int)P, K, E, BM,
         (int)max_tiles, pt, pw, count, off, te, ts, tc);
     TY_CHECK(cudaGetLastError());
     return 0;
@@ -560,7 +567,7 @@ __device__ __forceinline__ void sts16(bf16 *p, const uint32_t in[4]) {
 // are reproduced.
 //
 // Grid: (M-tiles, ceil(I/BN)), block: 128 threads (4 warps, 2x2).
-template <int BM, int BN, int BK, int NTHREADS>
+template <int BM, int BN, int BK, int NTHREADS, int NWM, int NWN>
 __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_gate_up(
     const bf16 *__restrict__ x, const bf16 *__restrict__ Wg,
     const int *__restrict__ tile_expert, const int *__restrict__ tile_start,
@@ -568,7 +575,6 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_gate_up(
     bf16 *__restrict__ hout, float *__restrict__ acc, size_t acc_n, int H, int I) {
     constexpr int PAD = TY_PAD;
     constexpr int LD = BK + PAD;
-    constexpr int NWM = 2, NWN = 2;
     constexpr int WM = BM / NWM, WN = BN / NWN;
     constexpr int MI = WM / 16, NI = WN / 8;      // mma tiles per warp
     constexpr int CH = BK / 8;                    // 16B chunks per row
@@ -721,7 +727,7 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_gate_up(
 // The per-expert contributions of one token are summed in fp32 (upstream
 // sums them in bf16 with index_add_); the linear output is rounded to bf16
 // first, exactly like upstream's nn.functional.linear.
-template <int BM, int BN, int BK, int NTHREADS>
+template <int BM, int BN, int BK, int NTHREADS, int NWM, int NWN>
 __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
     const bf16 *__restrict__ hbuf, const bf16 *__restrict__ Wd,
     const bf16 *__restrict__ pair_weight, const int *__restrict__ tile_expert,
@@ -729,7 +735,6 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
     const int *__restrict__ pair_token, float *__restrict__ acc, int H, int I) {
     constexpr int PAD = TY_PAD;
     constexpr int LD = BK + PAD;
-    constexpr int NWM = 2, NWN = 2;
     constexpr int WM = BM / NWM, WN = BN / NWN;
     constexpr int MI = WM / 16, NI = WN / 8;
     constexpr int CH = BK / 8;
@@ -890,14 +895,23 @@ extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
     if (H % 8 || I % 8) return -1;          // 16B chunk granularity
 
     size_t P = (size_t)T * K;
-    size_t max_tiles = ty_moe_max_tiles(P, E);
+    // A decode step has one live row per tile, so BM=64 pads 63 of them and
+    // burns 128.8 GFLOP/token of pure padding -- 6.44 ms at 20 TFLOP/s, which is
+    // the entire gap between MoE's 9.6 ms DRAM floor and its measured 15.4 ms.
+    // mma.m16n8k16 needs M >= 16, so 16 is the smallest tile that keeps tensor
+    // cores: 4x less padded work.  The warp tiling changes with it, because
+    // BM=16 cannot split two ways in M and still fill a 16-row mma.  The tile
+    // height decides how many tiles the sorter produces, so it is chosen here,
+    // before `max_tiles`.
+    const int BM = (T <= TY_BM_NARROW_MAX_T) ? TY_BM_NARROW : TY_BM;
+    size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
     size_t need = w.acc + ty_align256((size_t)T * H * sizeof(float));
     if (workspace_bytes < need) return -1;
 
     int rc = ty_moe_sort_pairs(indices, weights_bf16, workspace, workspace_bytes,
-                               T, E, K, stream);
+                               T, E, K, BM, stream);
     if (rc) return rc;
 
     char *ws = (char *)workspace;
@@ -915,16 +929,28 @@ extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
     // blockIdx.x = N tile, blockIdx.y = M tile: consecutive blocks then work
     // on the same expert (same gathered activations), so the activation tile
     // is fetched from DRAM once and hits in L2 for the other N tiles.
-    dim3 g1((unsigned)((I + TY_BN - 1) / TY_BN), (unsigned)max_tiles);
-    k_moe_gemm_gate_up<TY_BM, TY_BN, TY_BK, TY_NTHREADS><<<g1, TY_NTHREADS, 0, st>>>(
-        (const bf16 *)x, (const bf16 *)gate_up_proj, te, ts, tc, pt, hbuf, acc,
-        (size_t)T * H, H, I);
-    TY_CHECK(cudaGetLastError());
-
-    dim3 g2((unsigned)((H + TY_BN - 1) / TY_BN), (unsigned)max_tiles);
-    k_moe_gemm_down<TY_BM, TY_BN, TY_BK, TY_NTHREADS><<<g2, TY_NTHREADS, 0, st>>>(
-        hbuf, (const bf16 *)down_proj, pw, te, ts, tc, pt, acc, H, I);
-    TY_CHECK(cudaGetLastError());
+    const int BN = (BM == TY_BM_NARROW) ? TY_BN_NARROW : TY_BN;
+    dim3 g1((unsigned)((I + BN - 1) / BN), (unsigned)max_tiles);
+    dim3 g2((unsigned)((H + BN - 1) / BN), (unsigned)max_tiles);
+    if (BM == TY_BM_NARROW) {
+        k_moe_gemm_gate_up<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
+            <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
+                                         tc, pt, hbuf, acc, (size_t)T * H, H, I);
+        TY_CHECK(cudaGetLastError());
+        k_moe_gemm_down<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
+            <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, pw, te, ts, tc, pt,
+                                         acc, H, I);
+        TY_CHECK(cudaGetLastError());
+    } else {
+        k_moe_gemm_gate_up<TY_BM, TY_BN, TY_BK, TY_NTHREADS, 2, 2>
+            <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
+                                         tc, pt, hbuf, acc, (size_t)T * H, H, I);
+        TY_CHECK(cudaGetLastError());
+        k_moe_gemm_down<TY_BM, TY_BN, TY_BK, TY_NTHREADS, 2, 2>
+            <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, pw, te, ts, tc, pt,
+                                         acc, H, I);
+        TY_CHECK(cudaGetLastError());
+    }
 
     size_t nout = (size_t)T * H;
     int nth = 256;
