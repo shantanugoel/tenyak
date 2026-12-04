@@ -35,3 +35,7 @@ path = "src/bin/pletest.rs"
 [[bin]]
 name = "qsatccheck"
 path = "src/bin/qsatccheck.rs"
+
+[[bin]]
+name = "moecheck"
+path = "src/bin/moecheck.rs"

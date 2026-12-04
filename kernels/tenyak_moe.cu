@@ -48,6 +48,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 #define TY_CHECK(expr)                                                       \
     do {                                                                     \
@@ -363,7 +364,8 @@ __global__ void k_moe_sort_all(const int *__restrict__ indices,
                                 int *__restrict__ count, int *__restrict__ off,
                                 int *__restrict__ tile_expert,
                                 int *__restrict__ tile_start,
-                                int *__restrict__ tile_count) {
+                                int *__restrict__ tile_count,
+                                int *__restrict__ pair_slot) {
     // shared: [0,E) counts, [E,2E) tiles per expert, [2E,3E) pair offsets,
     //         [3E,4E) tile offsets, then the warp scan scratch
     extern __shared__ int scnt[];
@@ -427,10 +429,14 @@ __global__ void k_moe_sort_all(const int *__restrict__ indices,
     __syncthreads();
     for (int p = tid; p < P; p += nth) {
         int e = indices[p];
-        if (e < 0 || e >= E) continue;
+        if (e < 0 || e >= E) {
+            if (pair_slot) pair_slot[p] = -1;
+            continue;
+        }
         int slot = off[e] + atomicAdd(&scnt[e], 1);
         pair_token[slot] = p / K;
         pair_weight[slot] = weights[p];
+        if (pair_slot) pair_slot[p] = slot;
     }
 }
 
@@ -445,6 +451,8 @@ struct MoeWs {
     size_t tile_start;    // int32 [max_tiles]
     size_t tile_count;    // int32 [max_tiles]
     size_t h;             // bf16  [P, I]
+    size_t pair_slot;     // int32 [P]     sorted slot of original pair p
+    size_t y;             // bf16  [P, H]  per-pair down output (pipelined path)
     size_t acc;           // fp32  [T, H]
 };
 
@@ -460,7 +468,10 @@ static inline void moe_ws_layout(MoeWs &w, size_t P, int E, size_t max_tiles,
     w.tile_expert = o;   o += ty_align256(max_tiles * sizeof(int));
     w.tile_start = o;    o += ty_align256(max_tiles * sizeof(int));
     w.tile_count = o;    o += ty_align256(max_tiles * sizeof(int));
+    w.pair_slot = o;     o += ty_align256(P * sizeof(int));   // before the H/I-sized parts:
+                                                              // the sorter lays out with H=I=0
     w.h = o;             o += ty_align256(P * I * sizeof(bf16));
+    w.y = o;             o += ty_align256(P * H * sizeof(bf16));
     w.acc = o;           o += ty_align256(T * H * sizeof(float));
     o = ty_align256(o);
 }
@@ -506,8 +517,8 @@ extern "C" int ty_moe_sort_pairs(const void *indices, const void *weights_bf16,
     size_t P = (size_t)T * K;
     size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
-    moe_ws_layout(w, P, E, max_tiles, (size_t)T, 2048, 1);  // H/I irrelevant here
-    if (workspace_bytes < w.acc + 64) return -1;
+    moe_ws_layout(w, P, E, max_tiles, (size_t)T, 0, 0);  // H/I irrelevant here
+    if (workspace_bytes < w.pair_slot + P * sizeof(int)) return -1;
 
     char *ws = (char *)workspace;
     int *count = (int *)(ws + w.expert_count);
@@ -517,12 +528,13 @@ extern "C" int ty_moe_sort_pairs(const void *indices, const void *weights_bf16,
     int *tc = (int *)(ws + w.tile_count);
     int *pt = (int *)(ws + w.pair_token);
     bf16 *pw = (bf16 *)(ws + w.pair_weight);
+    int *ps = (int *)(ws + w.pair_slot);
 
     cudaStream_t st = (cudaStream_t)stream;
     int nth = 256;
     k_moe_sort_all<<<1, nth, (size_t)(4 * E + (nth + 31) / 32) * sizeof(int), st>>>(
         (const int *)indices, (const bf16 *)weights_bf16, (int)P, K, E, BM,
-        (int)max_tiles, pt, pw, count, off, te, ts, tc);
+        (int)max_tiles, pt, pw, count, off, te, ts, tc, ps);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -863,6 +875,238 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
     }
 }
 
+// ======================================================== pipelined prefill GEMM
+//
+// The BM=64/BN=32 kernels above stage the next K tile through registers and
+// run at 7-12 TFLOP/s at a 4096-token chunk (nsys: gate_up 231 ms, down 200 ms
+// per call).  This version is the classic sm_80 multistage design that the
+// static 48 KB shared-memory limit ruled out: a 3-stage cp.async pipeline in
+// 96 KB of *dynamic* shared memory, XOR-swizzled rows so ldmatrix is
+// conflict-free, 8 warps and a 128-row M tile.
+//
+// The K dimension is still walked in 16-wide mma steps in increasing order and
+// every output element is owned by one thread for the whole K loop, so each
+// fp32 accumulation is performed in exactly the same order as the kernels
+// above: gate_up is bit-identical to them, and down differs only in the
+// (already unordered) atomic sum over experts.
+
+#define TP_BM 128
+#define TP_BK 64
+#define TP_STAGES 3
+#define TP_NT 256
+
+__device__ __forceinline__ void tp_cp16(void *dst, const void *src, bool valid) {
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src),
+                 "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void tp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> __device__ __forceinline__ void tp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+// [rows][BK=64] bf16 tile, 8 chunks of 16 B per row, chunk ^= row & 7
+__device__ __forceinline__ int tp_off(int row, int chunk) {
+    return row * TP_BK + ((chunk ^ (row & 7)) << 3);
+}
+
+// MODE 0: gate_up.  B rows [0,BN) are gate rows n0.., rows [BN,2BN) up rows
+//         I+n0..; epilogue writes bf16(silu(bf16 g)) * bf16(u) into hout.
+// MODE 1: down.     B rows [0,BN) are down rows n0..; epilogue atomically
+//         adds bf16(acc) * w into the fp32 token accumulator.
+template <int MODE, int BN, int NWM, int NWN>
+__global__ __launch_bounds__(TP_NT) void k_moe_gemm_pipe(
+    const bf16 *__restrict__ A, const bf16 *__restrict__ W,
+    const int *__restrict__ tile_expert, const int *__restrict__ tile_start,
+    const int *__restrict__ tile_count, const int *__restrict__ pair_token,
+    const bf16 *__restrict__ pair_weight, bf16 *__restrict__ hout, float *__restrict__ acc,
+    size_t acc_n, int H, int I) {
+    constexpr int BROWS = (MODE == 0) ? 2 * BN : BN;
+    constexpr int WM = TP_BM / NWM, WN = BN / NWN;
+    constexpr int MI = WM / 16, NI = WN / 8;
+    constexpr int NACC = (MODE == 0) ? 2 : 1;
+    static_assert(NI % 2 == 0, "B fragments load 16 columns at a time");
+    extern __shared__ __align__(16) unsigned char tp_smem[];
+    bf16 *sA = (bf16 *)tp_smem;                          // [S][BM][BK]
+    bf16 *sB = sA + TP_STAGES * TP_BM * TP_BK;           // [S][BROWS][BK]
+    int *sTok = (int *)(sB + TP_STAGES * BROWS * TP_BK); // [BM]
+    float *sW = (float *)(sTok + TP_BM);                 // [BM]
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp / NWN, wn = warp % NWN;
+    const int tile = blockIdx.y;
+    const int n0 = blockIdx.x * BN;
+
+    if (MODE == 0) {
+        for (size_t i = (size_t)(blockIdx.y * gridDim.x + blockIdx.x) * TP_NT + tid; i < acc_n;
+             i += (size_t)gridDim.x * gridDim.y * TP_NT)
+            acc[i] = 0.f;
+    }
+    const int cnt = tile_count[tile];
+    if (cnt <= 0) return;
+    const int e = tile_expert[tile];
+    const int p0 = tile_start[tile];
+    for (int m = tid; m < TP_BM; m += TP_NT) {
+        sTok[m] = (m < cnt) ? pair_token[p0 + m] : -1;
+        if (MODE == 1) sW[m] = (m < cnt) ? to_f(pair_weight[p0 + m]) : 0.f;
+    }
+    __syncthreads();
+
+    const int K = (MODE == 0) ? H : I;
+    const bf16 *Wbase = (MODE == 0) ? W + (size_t)e * (2 * I) * H : W + (size_t)e * H * I;
+    const int nrows_w = (MODE == 0) ? I : H; // valid output features
+
+    auto load_stage = [&](int kt, int st) {
+        const int k0 = kt * TP_BK;
+        bf16 *a = sA + st * TP_BM * TP_BK;
+        bf16 *b = sB + st * BROWS * TP_BK;
+#pragma unroll
+        for (int i = 0; i < TP_BM * 8 / TP_NT; ++i) {
+            const int c = i * TP_NT + tid;
+            const int row = c >> 3, ch = c & 7;
+            const bf16 *src;
+            bool ok;
+            if (MODE == 0) {
+                const int tok = sTok[row];
+                ok = tok >= 0;
+                src = A + (size_t)(ok ? tok : 0) * H + k0 + ch * 8;
+            } else {
+                ok = row < cnt;
+                src = A + (size_t)(p0 + (ok ? row : 0)) * I + k0 + ch * 8;
+            }
+            tp_cp16(a + tp_off(row, ch), src, ok);
+        }
+#pragma unroll
+        for (int i = 0; i < BROWS * 8 / TP_NT; ++i) {
+            const int c = i * TP_NT + tid;
+            const int row = c >> 3, ch = c & 7;
+            int g;
+            if (MODE == 0) g = (row < BN) ? (n0 + row) : (n0 + row - BN);
+            else g = n0 + row;
+            const bool ok = g < nrows_w;
+            const size_t wrow = (MODE == 0 && row >= BN) ? (size_t)(I + g) : (size_t)g;
+            tp_cp16(b + tp_off(row, ch), Wbase + (ok ? wrow : 0) * K + k0 + ch * 8, ok);
+        }
+    };
+
+    float ac[NACC][MI][NI][4];
+#pragma unroll
+    for (int z = 0; z < NACC; ++z)
+#pragma unroll
+        for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) ac[z][mi][ni][q] = 0.f;
+
+    const int niter = K / TP_BK;
+#pragma unroll
+    for (int s = 0; s < TP_STAGES - 1; ++s) {
+        if (s < niter) load_stage(s, s);
+        tp_commit();
+    }
+    for (int kt = 0; kt < niter; ++kt) {
+        tp_wait<TP_STAGES - 2>();
+        __syncthreads();
+        {
+            const int nk = kt + TP_STAGES - 1;
+            if (nk < niter) load_stage(nk, nk % TP_STAGES);
+            tp_commit();
+        }
+        const int st = kt % TP_STAGES;
+        const bf16 *a = sA + st * TP_BM * TP_BK;
+        const bf16 *b = sB + st * BROWS * TP_BK;
+#pragma unroll
+        for (int ks = 0; ks < TP_BK / 16; ++ks) {
+            uint32_t af[MI][4];
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) {
+                const int row = wm * WM + mi * 16 + (lane & 15);
+                const int ch = ks * 2 + (lane >> 4);
+                ldmatrix_x4(af[mi], a + tp_off(row, ch));
+            }
+#pragma unroll
+            for (int z = 0; z < NACC; ++z) {
+                uint32_t bf[NI / 2][4];
+#pragma unroll
+                for (int h = 0; h < NI / 2; ++h) {
+                    const int row = z * BN + wn * WN + h * 16 + (lane & 7) + ((lane >> 4) << 3);
+                    const int ch = ks * 2 + ((lane >> 3) & 1);
+                    ldmatrix_x4(bf[h], b + tp_off(row, ch));
+                }
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+                    for (int ni = 0; ni < NI; ++ni) {
+                        uint32_t bb[2] = {bf[ni >> 1][2 * (ni & 1)], bf[ni >> 1][2 * (ni & 1) + 1]};
+                        mma_m16n8k16(ac[z][mi][ni], af[mi], bb);
+                    }
+            }
+        }
+    }
+    tp_wait<0>();
+
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+#pragma unroll
+            for (int hq = 0; hq < 2; ++hq) {
+                const int m = wm * WM + mi * 16 + (lane >> 2) + hq * 8;
+                const int n = n0 + wn * WN + ni * 8 + 2 * (lane & 3);
+                if (m >= cnt || n >= nrows_w) continue;
+                if (MODE == 0) {
+                    bf16 o2[2];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const bf16 gb = to_b(ac[0][mi][ni][hq * 2 + j]);
+                        const bf16 sb = to_b(silu_f(to_f(gb)));
+                        const bf16 ub = to_b(ac[NACC - 1][mi][ni][hq * 2 + j]);
+                        o2[j] = to_b(to_f(sb) * to_f(ub));
+                    }
+                    *reinterpret_cast<__nv_bfloat162 *>(hout + (size_t)(p0 + m) * I + n) =
+                        __halves2bfloat162(o2[0], o2[1]);
+                } else {
+                    // bf16(linear output) per pair; the weighted sum over a
+                    // token's experts happens in k_moe_combine, in fixed order
+                    *reinterpret_cast<__nv_bfloat162 *>(hout + (size_t)(p0 + m) * H + n) =
+                        __floats2bfloat162_rn(ac[0][mi][ni][hq * 2 + 0],
+                                              ac[0][mi][ni][hq * 2 + 1]);
+                }
+            }
+        }
+    }
+}
+
+// out[t, :] = bf16( sum_j bf16(y[slot(t,j), :]) * w[t, j] ), j in order 0..K-1.
+// Replaces 67M fp32 atomics per layer (at T=4096) into a 32 MB accumulator
+// that does not fit in L2, and is deterministic.
+__global__ void k_moe_combine(const bf16 *__restrict__ y, const int *__restrict__ pair_slot,
+                              const bf16 *__restrict__ weights, bf16 *__restrict__ out, int T,
+                              int K, int H) {
+    const int t = blockIdx.x;
+    const int c = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
+    if (t >= T || c >= H) return;
+    float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < K; ++j) {
+        const int sl = pair_slot[t * K + j];
+        if (sl < 0) continue;
+        const float wv = to_f(weights[t * K + j]);
+        const uint4 v = *reinterpret_cast<const uint4 *>(y + (size_t)sl * H + c);
+        const bf16 *b = reinterpret_cast<const bf16 *>(&v);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) a[q] += to_f(b[q]) * wv;
+    }
+    uint4 o;
+    bf16 *ob = reinterpret_cast<bf16 *>(&o);
+#pragma unroll
+    for (int q = 0; q < 8; ++q) ob[q] = to_b(a[q]);
+    *reinterpret_cast<uint4 *>(out + (size_t)t * H + c) = o;
+}
+
+static inline size_t tp_smem_bytes(int brows) {
+    return (size_t)TP_STAGES * (TP_BM + brows) * TP_BK * sizeof(bf16) + TP_BM * 8;
+}
+
 // ------------------------------------------------------------------ epilogue
 
 // out[t, n] = bf16(acc[t, n])
@@ -903,7 +1147,15 @@ extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
     // BM=16 cannot split two ways in M and still fill a 16-row mma.  The tile
     // height decides how many tiles the sorter produces, so it is chosen here,
     // before `max_tiles`.
-    const int BM = (T <= TY_BM_NARROW_MAX_T) ? TY_BM_NARROW : TY_BM;
+    // Prefill-sized calls take the pipelined 128-row kernel; it needs H and I
+    // to be multiples of its 64-wide K tile.  TENYAK_MOE_PIPE=0 disables it.
+    // (re-read per call, so a check can A/B both paths in one process)
+    const char *pe = getenv("TENYAK_MOE_PIPE");
+    const int pipe_env = pe ? atoi(pe) : 1;
+    const char *pm = getenv("TENYAK_MOE_PIPE_MIN_T");
+    const int pipe_min_t = pm ? atoi(pm) : 256;
+    const bool pipe = pipe_env && T >= pipe_min_t && (H % TP_BK) == 0 && (I % TP_BK) == 0;
+    const int BM = pipe ? TP_BM : (T <= TY_BM_NARROW_MAX_T) ? TY_BM_NARROW : TY_BM;
     size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
@@ -932,7 +1184,33 @@ extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
     const int BN = (BM == TY_BM_NARROW) ? TY_BN_NARROW : TY_BN;
     dim3 g1((unsigned)((I + BN - 1) / BN), (unsigned)max_tiles);
     dim3 g2((unsigned)((H + BN - 1) / BN), (unsigned)max_tiles);
-    if (BM == TY_BM_NARROW) {
+    if (pipe) {
+        constexpr int BN1 = 64, BN2 = 128;
+        const size_t sm1 = tp_smem_bytes(2 * BN1), sm2 = tp_smem_bytes(BN2);
+        static bool attr = false;
+        if (!attr) {
+            TY_CHECK(cudaFuncSetAttribute(k_moe_gemm_pipe<0, BN1, 2, 4>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm1));
+            TY_CHECK(cudaFuncSetAttribute(k_moe_gemm_pipe<1, BN2, 2, 4>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm2));
+            attr = true;
+        }
+        dim3 p1((unsigned)((I + BN1 - 1) / BN1), (unsigned)max_tiles);
+        dim3 p2((unsigned)((H + BN2 - 1) / BN2), (unsigned)max_tiles);
+        bf16 *ybuf = (bf16 *)(ws + w.y);
+        const int *ps = (const int *)(ws + w.pair_slot);
+        k_moe_gemm_pipe<0, BN1, 2, 4><<<p1, TP_NT, sm1, st>>>(
+            (const bf16 *)x, (const bf16 *)gate_up_proj, te, ts, tc, pt, pw, hbuf, acc, 0, H,
+            I);
+        TY_CHECK(cudaGetLastError());
+        k_moe_gemm_pipe<1, BN2, 2, 4><<<p2, TP_NT, sm2, st>>>(
+            hbuf, (const bf16 *)down_proj, te, ts, tc, pt, pw, ybuf, acc, 0, H, I);
+        TY_CHECK(cudaGetLastError());
+        dim3 cg((unsigned)T, (unsigned)((H / 8 + 127) / 128));
+        k_moe_combine<<<cg, 128, 0, st>>>(ybuf, ps, (const bf16 *)weights_bf16, outb, T, K, H);
+        TY_CHECK(cudaGetLastError());
+        return 0;
+    } else if (BM == TY_BM_NARROW) {
         k_moe_gemm_gate_up<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
             <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
                                          tc, pt, hbuf, acc, (size_t)T * H, H, I);
