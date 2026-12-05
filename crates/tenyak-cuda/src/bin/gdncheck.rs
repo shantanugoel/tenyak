@@ -182,7 +182,17 @@ fn main() {
     let neg = dneg > 4.0 * ulp.max(eo_old);
     println!("negative control (row {row} head 7 beta shifted): out diff {dneg:.3e} -> {}", if neg { "rejected" } else { "NOT DETECTED" });
 
-    let ok = eo_new <= 2.0 * eo_old.max(ulp) && es_new <= 2.0 * es_old.max(1e-6 * ms) && e64_new <= 2.0 * e64_old.max(m64 * 2f64.powi(-8)) && neg;
+    // the pipelined chunk kernel (default) against the unpipelined one with the
+    // same pre-pass inverse: same products in the same order, so bitwise equal
+    std::env::set_var("TENYAK_GDN_CHUNK2", "0");
+    let (o_c1, s_c1, ms_c1) = run("1", &bd, bench);
+    std::env::remove_var("TENYAK_GDN_CHUNK2");
+    let nb_o = o_c1.iter().zip(&o_new).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    let nb_s = s_c1.iter().zip(&s_new).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    println!("unpipelined chunk kernel {ms_c1:.3} ms: {nb_o} out and {nb_s} state values differ bitwise from the default");
+    let bitwise = nb_o == 0 && nb_s == 0;
+
+    let ok = bitwise && eo_new <= 2.0 * eo_old.max(ulp) && es_new <= 2.0 * es_old.max(1e-6 * ms) && e64_new <= 2.0 * e64_old.max(m64 * 2f64.powi(-8)) && neg;
     println!("{}", if ok { "gdncheck: PASS" } else { "gdncheck: FAIL" });
     if !ok {
         std::process::exit(1);

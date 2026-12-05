@@ -44,15 +44,16 @@ use crate::workspace::Workspace;
 /// verify (k+1 rows of one slot) and a plain decode step are both well under it.
 const GDN_RECURRENT_MAX_ROWS: usize = 16;
 
-/// Rows per DeltaNet chunk.  The model's `chunk_size` is 64, but the chunked
-/// form is exact for any chunk length (only fp32 summation order changes), and
-/// at C=32 both the pre-pass (21 vs 51 KiB of smem) and the chunk kernel (~50 vs
-/// ~90 KiB) fit two or more blocks per SM: 7.1 -> 5.7 ms per layer at T=4096
-/// (`gdncheck --chunk`).  `TENYAK_GDN_CHUNK=64` restores the model's value.
+/// Largest row count that takes the fused small-T MoE path (`moe_decode`).
 fn moe_decode_max_t() -> usize {
     std::env::var("TENYAK_MOE_DECODE_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
 }
 
+/// Rows per DeltaNet chunk.  The model's `chunk_size` is 64, but the chunked
+/// form is exact for any chunk length (only fp32 summation order changes), and
+/// at C=32 the chunk kernel (49 KiB of smem) fits two blocks per SM where C=64
+/// (~91 KiB) fits one: 2.70 vs 4.36 ms per layer at T=4096, C=16 2.80 ms
+/// (`gdncheck --chunk`).  `TENYAK_GDN_CHUNK=64` restores the model's value.
 fn gdn_chunk_rows() -> i32 {
     std::env::var("TENYAK_GDN_CHUNK")
         .ok()
