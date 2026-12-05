@@ -2,6 +2,7 @@
 name = "tenyak-engine"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "tenyak inference engine: forward pass, decode loop and scheduler for Qwen4-35B-A3B"
 
 [dependencies]

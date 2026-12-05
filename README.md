@@ -75,3 +75,7 @@ Useful flags: `--slots N` (concurrent requests, default 4) and `--max-len N`
 - [`docs/DESIGN.md`](docs/DESIGN.md): architecture
 - [`docs/BENCH.md`](docs/BENCH.md): every measurement and how it was taken
 - [`docs/BACKLOG.md`](docs/BACKLOG.md): what's left, and what didn't work
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).

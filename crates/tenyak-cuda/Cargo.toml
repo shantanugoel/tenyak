@@ -2,6 +2,7 @@
 name = "tenyak-cuda"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Thin Rust FFI over the tenyak CUDA kernels and cuBLASLt"
 
 [dependencies]
