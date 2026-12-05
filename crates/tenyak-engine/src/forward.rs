@@ -171,10 +171,16 @@ pub struct Engine {
     pub dflash: Option<crate::dflash::DflashDraft>,
     /// Per slot: how many rows the last forward covered.
     pub last_rows: Vec<usize>,
-    /// The buffer a speculative step's state snapshot is taken in.  It is
-    /// allocated once: `cudaMalloc`/`cudaFree` of the recurrent state costs
-    /// more than the copy itself.
+    /// Per slot: the row of the last forward's output where its rows start
+    /// (its group's offset in that call's batch).
+    pub last_off: Vec<usize>,
+    /// The buffer a speculative step's state snapshots are taken in, one
+    /// `snap_seg` bytes apart per sequence of the verify.  It is allocated
+    /// once (and grown when a verify carries more sequences): `cudaMalloc`/
+    /// `cudaFree` of the recurrent state costs more than the copy itself.
     pub(crate) snap_buf: DeviceBuf,
+    /// Bytes of one sequence's snapshot in `snap_buf`, rounded to 256.
+    pub(crate) snap_seg: usize,
     /// The vision tower, once [`Engine::enable_vision`] has built it.
     pub vision: Option<VisionTower>,
     /// The checkpoint's `vision_config`, kept from `Engine::new`.
@@ -405,7 +411,8 @@ impl Engine {
                 )?)
             }
         };
-        let snap_buf = DeviceBuf::new(state.snapshot_bytes(0).max(4))
+        let snap_seg = state.snapshot_bytes(0).max(4).next_multiple_of(256);
+        let snap_buf = DeviceBuf::new(snap_seg)
             .map_err(|e| format!("snapshot buffer: {e}"))?;
         Ok(Self {
             cfg,
@@ -449,7 +456,9 @@ impl Engine {
             cap_slot: 0,
             mtp,
             last_rows: vec![0; slots],
+            last_off: vec![0; slots],
             snap_buf,
+            snap_seg,
             vision: None,
             vision_config,
             image_token_id,
@@ -921,6 +930,7 @@ impl Engine {
         self.cap_slot = groups[0].slot;
         for g in &groups {
             self.last_rows[g.slot] = g.len;
+            self.last_off[g.slot] = g.start;
         }
         for g in &groups {
             if g.slot >= self.state.slots {
@@ -1495,12 +1505,13 @@ impl Engine {
         // any segment length row by row, so it is the right choice whenever the
         // longest segment is short.
         let max_seg = groups.iter().map(|g| g.len).max().unwrap_or(0);
-        // A recording forward is a speculative verify of one sequence, which
-        // has left the snapshot of its DeltaNet states to this kernel: the
-        // state it loads is the state before the verify.
+        // A recording forward is a speculative verify, which has left the
+        // snapshot of its sequences' DeltaNet states to this kernel: the state
+        // it loads is the state before the verify.  Sequence `i` of the call
+        // snapshots at `snap_buf + i * snap_seg`.
         let snap: *mut f32 = if self.recording {
-            if groups.len() != 1 || max_seg > GDN_RECURRENT_MAX_ROWS {
-                return Err("a recording forward must be one short sequence".into());
+            if max_seg > GDN_RECURRENT_MAX_ROWS || groups.len() * self.snap_seg > self.snap_buf.bytes() {
+                return Err("a recording forward must be short sequences with a snapshot each".into());
             }
             unsafe { self.snap_buf.as_ptr().add(gi * self.state.gdn_state_bytes()) as *mut f32 }
         } else {
@@ -1517,6 +1528,7 @@ impl Engine {
                 a_log, dt_bias, slot_ptr, state_ptr,
                 self.ws.core.as_ptr(),
                 snap,
+                self.snap_seg / 4,
                 self.gdn_ws.as_ptr(), self.gdn_ws.bytes(),
                 t, hk, hv, dk, dv,
             )
@@ -1940,6 +1952,17 @@ impl Engine {
     }
 }
 
+/// One sequence's part of a replay (see [`Engine::replay_multi`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReplaySeg {
+    pub slot: usize,
+    /// Position of the first replayed row.
+    pub pos0: usize,
+    /// Its row in the recorded forward.
+    pub r0: usize,
+    pub n: usize,
+}
+
 /// Speculative verify: recording the stateful ops' inputs, and replaying
 /// them on the accepted rows (see [`crate::mtp::SpecRecord`]).
 impl Engine {
@@ -1985,6 +2008,25 @@ impl Engine {
         self.graphs.clear();
     }
 
+    /// Make sure `snap_buf` holds `n` per-sequence snapshots.
+    pub(crate) fn ensure_snap_segments(&mut self, n: usize) -> Result<(), String> {
+        let want = n.max(1) * self.snap_seg;
+        if self.snap_buf.bytes() >= want {
+            return Ok(());
+        }
+        // recording graphs captured with the old buffer would write into freed memory
+        self.graphs.retain(|k, _| !k.rec);
+        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        self.snap_buf = DeviceBuf::new(want).map_err(|e| format!("snapshot buffer: {e}"))?;
+        Ok(())
+    }
+
+    /// A batched forward that returns the logits of the call's rows `rows`
+    /// (indices into `tokens`), in that order.
+    pub(crate) fn forward_rows(&mut self, tokens: &[u32], slots: &[usize], rows: &[usize]) -> Result<Vec<f32>, String> {
+        self.forward_impl(tokens, slots, rows, &[])
+    }
+
     pub(crate) fn ensure_spec_record(&mut self, rows: usize) -> Result<(), String> {
         if self.spec_rec.as_ref().map(|r| r.rows >= rows).unwrap_or(false) {
             return Ok(());
@@ -2001,22 +2043,51 @@ impl Engine {
     /// length.  The slot's state must be the one before row `r0`; `seq_len`
     /// and the n-gram context are the caller's.
     pub(crate) fn replay_stateful(&mut self, slot: usize, l0: usize, r0: usize, n: usize) -> Result<(), String> {
-        let rec = self.spec_rec.as_ref().ok_or("no recorded forward to replay")?;
-        if r0 + n > rec.rows {
-            return Err(format!("replay of rows {r0}..{} but the record holds {}", r0 + n, rec.rows));
-        }
-        if n == 0 {
+        self.replay_multi(&[ReplaySeg { slot, pos0: l0 + r0, r0, n }])
+    }
+
+    /// [`Engine::replay_stateful`] for several sequences of one recorded
+    /// forward at once: segment `i` advances `segs[i].slot` by the recorded
+    /// rows `r0..r0 + n`, at positions `pos0..pos0 + n`.  Their rows are
+    /// gathered into one contiguous batch, so the sequential ops run once for
+    /// all of them.
+    pub(crate) fn replay_multi(&mut self, segs: &[ReplaySeg]) -> Result<(), String> {
+        let segs: Vec<ReplaySeg> = segs.iter().copied().filter(|g| g.n > 0).collect();
+        if segs.is_empty() {
             return Ok(());
         }
+        let rec = self.spec_rec.as_ref().ok_or("no recorded forward to replay")?;
+        for g in &segs {
+            if g.r0 + g.n > rec.rows {
+                return Err(format!("replay of rows {}..{} but the record holds {}", g.r0, g.r0 + g.n, rec.rows));
+            }
+            if g.n > GDN_RECURRENT_MAX_ROWS {
+                return Err(format!("replay of {} rows: the recurrent kernel takes at most {GDN_RECURRENT_MAX_ROWS}", g.n));
+            }
+        }
+        let n: usize = segs.iter().map(|g| g.n).sum();
         let cfg = &self.cfg;
         let s = &self.stream;
         // the forward that recorded has finished, so its inputs may be overwritten
         s.sync().map_err(|e| format!("sync: {e}"))?;
-        let positions: Vec<i32> = (l0 + r0..l0 + r0 + n).map(|p| p as i32).collect();
+        let mut positions: Vec<i32> = Vec::with_capacity(n);
+        let mut slot_ids: Vec<i32> = Vec::with_capacity(n);
+        let mut gstart: Vec<i32> = Vec::with_capacity(segs.len());
+        let mut gslot: Vec<i32> = Vec::with_capacity(segs.len());
+        for g in &segs {
+            gstart.push(positions.len() as i32);
+            gslot.push(g.slot as i32);
+            positions.extend((g.pos0..g.pos0 + g.n).map(|p| p as i32));
+            slot_ids.extend(std::iter::repeat_n(g.slot as i32, g.n));
+        }
+        // kv_len = max(pos) + 1 per sequence, uploaded per QSA layer below;
+        // the host values must outlive the async copies (synced at the end)
+        let kv_lens: Vec<i32> = segs.iter().map(|g| (g.pos0 + g.n) as i32).collect();
         self.ws.positions.copy_from_host(&positions).map_err(|e| format!("pos: {e}"))?;
-        self.ws.slots.copy_from_host(&vec![slot as i32; n]).map_err(|e| format!("slots: {e}"))?;
-        self.ws.group_start.copy_from_host(&[0i32]).map_err(|e| format!("group_start: {e}"))?;
-        self.ws.group_slot.copy_from_host(&[slot as i32]).map_err(|e| format!("group_slot: {e}"))?;
+        self.ws.slots.copy_from_host(&slot_ids).map_err(|e| format!("slots: {e}"))?;
+        self.ws.group_start.copy_from_host(&gstart).map_err(|e| format!("group_start: {e}"))?;
+        self.ws.group_slot.copy_from_host(&gslot).map_err(|e| format!("group_slot: {e}"))?;
+        let ngroups = segs.len();
 
         let hv = cfg.linear_num_value_heads;
         let hk = cfg.linear_num_key_heads;
@@ -2034,14 +2105,18 @@ impl Engine {
         let ratio = cfg.indexer_compress_ratio;
         let slots = self.state.slots;
         let max_groups = self.state.max_groups;
-        if n > GDN_RECURRENT_MAX_ROWS {
-            return Err(format!("replay of {n} rows: the recurrent kernel takes at most {GDN_RECURRENT_MAX_ROWS}"));
-        }
 
+        // gather each segment's recorded rows into one contiguous batch
         let copy = |dst: *mut c_void, src: *mut c_void, row_bytes: usize| -> Result<(), String> {
-            let src = unsafe { (src as *const u8).add(r0 * row_bytes) } as *const c_void;
-            tenyak_cuda::memcpy_async(dst, src, n * row_bytes, MEMCPY_DEVICE_TO_DEVICE, s)
-                .map_err(|e| format!("replay copy: {e}"))
+            let mut at = 0usize;
+            for g in &segs {
+                let from = unsafe { (src as *const u8).add(g.r0 * row_bytes) } as *const c_void;
+                let to = unsafe { (dst as *mut u8).add(at * row_bytes) } as *mut c_void;
+                tenyak_cuda::memcpy_async(to, from, g.n * row_bytes, MEMCPY_DEVICE_TO_DEVICE, s)
+                    .map_err(|e| format!("replay copy: {e}"))?;
+                at += g.n;
+            }
+            Ok(())
         };
 
         let (mut gi, mut qi) = (0usize, 0usize);
@@ -2060,7 +2135,7 @@ impl Engine {
                     self.ws.group_slot.as_ptr() as *const i32,
                     self.ws.ple_conv_out.as_ptr(),
                     n, hdim, cfg.ple_conv_kernel_size, cfg.ngram_size, true,
-                    1,
+                    ngroups,
                 )
                 .map_err(|e| format!("replay ple conv: {e}"))?;
             }
@@ -2081,7 +2156,7 @@ impl Engine {
                     self.ws.gdn_k.as_ptr(),
                     self.ws.gdn_v.as_ptr(),
                     n, key_dim, key_dim, val_dim, cfg.linear_conv_kernel_dim, true,
-                    1,
+                    ngroups,
                 )
                 .map_err(|e| format!("replay gdn conv: {e}"))?;
                 let params = self.gdn_params[l].as_ref().ok_or("no gdn params")?.as_ptr();
@@ -2128,11 +2203,11 @@ impl Engine {
                 )
                 .map_err(|e| format!("replay indexer: {e}"))?;
                 // the attention kernel keeps kv_len = max(pos) + 1
-                let kv_len = (l0 + r0 + n) as i32;
-                let p = unsafe { st.kv_len.add(slot) } as *mut c_void;
-                tenyak_cuda::memcpy_async(p, &kv_len as *const i32 as *const c_void, 4, MEMCPY_HOST_TO_DEVICE, s)
-                    .map_err(|e| format!("replay kv_len: {e}"))?;
-                s.sync().map_err(|e| format!("sync: {e}"))?;
+                for (g, kv_len) in segs.iter().zip(&kv_lens) {
+                    let p = unsafe { st.kv_len.add(g.slot) } as *mut c_void;
+                    tenyak_cuda::memcpy_async(p, kv_len as *const i32 as *const c_void, 4, MEMCPY_HOST_TO_DEVICE, s)
+                        .map_err(|e| format!("replay kv_len: {e}"))?;
+                }
                 qi += 1;
             }
         }

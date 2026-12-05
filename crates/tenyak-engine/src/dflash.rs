@@ -187,7 +187,9 @@ impl DflashDraft {
 
         let cache = dbuf(slots * NL * RING * KVROW * 2, "cache")?;
         cache.zero().map_err(|e| format!("dflash cache zero: {e}"))?;
-        let b = MAX_BLOCK;
+        // draft buffers hold one block per slot: a multi-sequence step
+        // drafts every slot in one forward
+        let b = MAX_BLOCK * slots.max(1);
         let (tkv, tki) = dk::topk_scratch_bytes(b);
         Ok(Self {
             w,
@@ -208,7 +210,7 @@ impl DflashDraft {
             ctx_kv: dbuf(max_rows * NL * 512 * 2, "ctx_kv")?,
             max_rows,
             ids: dbuf(b * 4, "ids")?,
-            anchor: dbuf(4, "anchor")?,
+            anchor: dbuf(slots.max(1) * 4, "anchor")?,
             x: dbuf(b * H * 2, "x")?,
             r: dbuf(b * H * 2, "r")?,
             n: dbuf(b * H * 2, "n")?,
@@ -226,8 +228,8 @@ impl DflashDraft {
             cand_i: dbuf(b * 16 * 4, "cand_i")?,
             hp: dbuf(b * RANK * 2, "hp")?,
             out: dbuf(b * 4, "out")?,
-            ml: dbuf(b * 16 * NSPLIT * 2 * 4, "ml")?,
-            acc: dbuf(b * 16 * NSPLIT * 128 * 4, "acc")?,
+            ml: dbuf(MAX_BLOCK * 16 * NSPLIT * 2 * 4, "ml")?,
+            acc: dbuf(MAX_BLOCK * 16 * NSPLIT * 128 * 4, "acc")?,
             vocab,
             conf: Vec::new(),
         })
@@ -311,25 +313,48 @@ impl Engine {
 
     /// Draft `block - 1` tokens after `anchor`, the token at position
     /// `seq_len[slot]` (not yet run through the trunk), with the lm_head
-    /// restricted to the first `cols` token ids.
+    /// restricted to the first `cols` token ids.  The per-row confidences
+    /// are left in `conf`.
     pub fn dflash_draft(&mut self, slot: usize, anchor: u32, cols: usize) -> Result<Vec<u32>, String> {
+        let mut r = self.dflash_draft_multi(&[(slot, anchor)], cols)?;
+        let (d, c) = r.pop().ok_or("dflash: no draft")?;
+        self.dflash.as_mut().unwrap().conf = c;
+        Ok(d)
+    }
+
+    /// [`Engine::dflash_draft`] for several sequences in one drafter
+    /// forward (each block attends only to its own slot's ring), so the
+    /// drafter's and the lm_head's weights are read once for all of them.
+    /// Returns `(drafts, confidences)` per `(slot, anchor)`.
+    pub fn dflash_draft_multi(&mut self, seqs: &[(usize, u32)], cols: usize) -> Result<Vec<(Vec<u32>, Vec<f32>)>, String> {
         let df = self.dflash.as_ref().ok_or("dflash is not enabled")?;
-        let a = self.state.seq_len[slot];
+        let m = seqs.len();
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        if m > df.slots.max(1) {
+            return Err(format!("dflash: {m} sequences, buffers for {}", df.slots));
+        }
         let b = df.block;
         let np = b - 1;
+        let rows = m * b;
         let cols = cols.clamp(16, df.vocab);
         let s = &self.stream;
-        let e = |m: &'static str| move |c| format!("dflash draft {m}: {c}");
-        let mut ids = vec![MASK_ID as i32; b];
-        ids[0] = anchor as i32;
+        let e = |w: &'static str| move |c| format!("dflash draft {w}: {c}");
+        let mut ids = vec![MASK_ID as i32; rows];
+        for (j, &(_, anchor)) in seqs.iter().enumerate() {
+            ids[j * b] = anchor as i32;
+        }
+        let anchors: Vec<i32> = seqs.iter().map(|q| q.1 as i32).collect();
         df.ids.copy_from_host(&ids).map_err(e("ids"))?;
-        df.anchor.copy_from_host(&[anchor as i32]).map_err(e("anchor"))?;
+        df.anchor.copy_from_host(&anchors).map_err(e("anchor"))?;
         let emb = self.store.device_ptr(self.w.embed_tokens)?;
-        ops::gather_rows(s, emb as *const c_void, df.ids.as_ptr(), df.x.as_ptr(), b, H).map_err(e("embed"))?;
-        let gemm = |a_: *const c_void, w_: *const c_void, c_: *mut c_void, m: usize, n: usize, k: usize, what: &'static str| {
-            self.lt.gemm_bf16_raw(s, a_, w_, c_, m, n, k).map_err(e(what))
+        ops::gather_rows(s, emb as *const c_void, df.ids.as_ptr(), df.x.as_ptr(), rows, H).map_err(e("embed"))?;
+        let gemm = |a_: *const c_void, w_: *const c_void, c_: *mut c_void, mm: usize, n: usize, k: usize, what: &'static str| {
+            self.lt.gemm_bf16_raw(s, a_, w_, c_, mm, n, k).map_err(e(what))
         };
-        let hb = b * H;
+        let at = |buf: &DeviceBuf, elems: usize| unsafe { (buf.as_ptr() as *mut u8).add(elems * 2) as *mut c_void };
+        let hb = rows * H;
         for l in 0..NL {
             let o = df.lo[l];
             // residual stream: R = X (layer 0) or X + R; N = rms(R)
@@ -339,70 +364,86 @@ impl Engine {
             } else {
                 ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
             }
-            ops::rmsnorm(s, df.r.as_ptr(), df.wp(o.in_ln), df.n.as_ptr(), b, H, EPS, false).map_err(e("in_ln"))?;
-            // attention, wrapped in the grouped conv
-            gemm(df.n.as_ptr(), df.wp(o.att_proj), df.cproj.as_ptr(), b, 512, H, "att proj")?;
-            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 0, df.wp(o.att_base), df.n2.as_ptr(), b, b, H, GROUP).map_err(e("conv"))?;
-            gemm(df.n2.as_ptr(), df.wp(o.qkv), df.qkv.as_ptr(), b, QKV, H, "qkv")?;
-            dk::qk_norm_rope(s, df.qkv.as_ptr(), b, QKV, df.wp(o.q_norm), df.wp(o.k_norm), a, THETA, EPS).map_err(e("qk"))?;
-            dk::attn(s, df.qkv.as_ptr(), QKV, df.cache_layer(slot, l), RING, a, b, WINDOW, NSPLIT, df.ml.as_ptr(), df.acc.as_ptr(), df.att.as_ptr())
-                .map_err(e("attn"))?;
-            gemm(df.att.as_ptr(), df.wp(o.o), df.n2.as_ptr(), b, H, H, "o")?;
+            ops::rmsnorm(s, df.r.as_ptr(), df.wp(o.in_ln), df.n.as_ptr(), rows, H, EPS, false).map_err(e("in_ln"))?;
+            // attention, wrapped in the grouped conv (which stays within each block)
+            gemm(df.n.as_ptr(), df.wp(o.att_proj), df.cproj.as_ptr(), rows, 512, H, "att proj")?;
+            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 0, df.wp(o.att_base), df.n2.as_ptr(), rows, b, H, GROUP).map_err(e("conv"))?;
+            gemm(df.n2.as_ptr(), df.wp(o.qkv), df.qkv.as_ptr(), rows, QKV, H, "qkv")?;
+            for (j, &(slot, _)) in seqs.iter().enumerate() {
+                let a = self.state.seq_len[slot];
+                let qkv = at(&df.qkv, j * b * QKV);
+                dk::qk_norm_rope(s, qkv, b, QKV, df.wp(o.q_norm), df.wp(o.k_norm), a, THETA, EPS).map_err(e("qk"))?;
+                dk::attn(s, qkv, QKV, df.cache_layer(slot, l), RING, a, b, WINDOW, NSPLIT, df.ml.as_ptr(), df.acc.as_ptr(), at(&df.att, j * b * H))
+                    .map_err(e("attn"))?;
+            }
+            gemm(df.att.as_ptr(), df.wp(o.o), df.n2.as_ptr(), rows, H, H, "o")?;
             let att_out_base = unsafe { (df.wp(o.att_base) as *const u8).add(2 * H * 2) } as *const c_void;
-            dk::conv(s, df.n2.as_ptr(), df.cproj.as_ptr(), 1, att_out_base, df.x.as_ptr(), b, b, H, GROUP).map_err(e("conv"))?;
+            dk::conv(s, df.n2.as_ptr(), df.cproj.as_ptr(), 1, att_out_base, df.x.as_ptr(), rows, b, H, GROUP).map_err(e("conv"))?;
             ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
-            ops::rmsnorm(s, df.r.as_ptr(), df.wp(o.post_ln), df.n.as_ptr(), b, H, EPS, false).map_err(e("post_ln"))?;
+            ops::rmsnorm(s, df.r.as_ptr(), df.wp(o.post_ln), df.n.as_ptr(), rows, H, EPS, false).map_err(e("post_ln"))?;
             // MLP, wrapped in the grouped conv
-            gemm(df.n.as_ptr(), df.wp(o.mlp_proj), df.cproj.as_ptr(), b, 512, H, "mlp proj")?;
-            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 0, df.wp(o.mlp_base), df.n2.as_ptr(), b, b, H, GROUP).map_err(e("conv"))?;
-            gemm(df.n2.as_ptr(), df.wp(o.gate), df.g.as_ptr(), b, FF, H, "gate")?;
-            gemm(df.n2.as_ptr(), df.wp(o.up), df.u.as_ptr(), b, FF, H, "up")?;
-            ops::silu_mul(s, df.g.as_ptr(), df.u.as_ptr(), df.act.as_ptr(), b * FF).map_err(e("silu"))?;
-            gemm(df.act.as_ptr(), df.wp(o.down), df.n.as_ptr(), b, H, FF, "down")?;
+            gemm(df.n.as_ptr(), df.wp(o.mlp_proj), df.cproj.as_ptr(), rows, 512, H, "mlp proj")?;
+            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 0, df.wp(o.mlp_base), df.n2.as_ptr(), rows, b, H, GROUP).map_err(e("conv"))?;
+            gemm(df.n2.as_ptr(), df.wp(o.gate), df.g.as_ptr(), rows, FF, H, "gate")?;
+            gemm(df.n2.as_ptr(), df.wp(o.up), df.u.as_ptr(), rows, FF, H, "up")?;
+            ops::silu_mul(s, df.g.as_ptr(), df.u.as_ptr(), df.act.as_ptr(), rows * FF).map_err(e("silu"))?;
+            gemm(df.act.as_ptr(), df.wp(o.down), df.n.as_ptr(), rows, H, FF, "down")?;
             let mlp_out_base = unsafe { (df.wp(o.mlp_base) as *const u8).add(2 * H * 2) } as *const c_void;
-            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 1, mlp_out_base, df.x.as_ptr(), b, b, H, GROUP).map_err(e("conv"))?;
+            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 1, mlp_out_base, df.x.as_ptr(), rows, b, H, GROUP).map_err(e("conv"))?;
         }
         ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
-        ops::rmsnorm(s, df.r.as_ptr(), df.wp(df.norm), df.n.as_ptr(), b, H, EPS, false).map_err(e("norm"))?;
-        // proposals from rows 1..b
-        let rows1 = unsafe { (df.n.as_ptr() as *const u8).add(H * 2) } as *const c_void;
-        let head = self.store.device_ptr(self.w.lm_head)?;
-        gemm(rows1, head as *const c_void, df.logits.as_ptr(), np, cols, H, "lm_head")?;
-        dk::topk16(s, df.logits.as_ptr(), np, cols, cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.cand_v.as_ptr() as *mut f32, df.cand_i.as_ptr() as *mut i32)
+        ops::rmsnorm(s, df.r.as_ptr(), df.wp(df.norm), df.n.as_ptr(), rows, H, EPS, false).map_err(e("norm"))?;
+        // proposals: rows 1..b of each block.  A single block runs the
+        // lm_head over those rows only; several run it over every row (the
+        // anchor rows' outputs are ignored) so it stays one GEMM.
+        let head = self.store.device_ptr(self.w.lm_head)? as *const c_void;
+        let (r0, nr) = if m == 1 { (1, np) } else { (0, rows) };
+        let src = at(&df.n, r0 * H) as *const c_void;
+        gemm(src, head, df.logits.as_ptr(), nr, cols, H, "lm_head")?;
+        dk::topk16(s, df.logits.as_ptr(), nr, cols, cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.cand_v.as_ptr() as *mut f32, df.cand_i.as_ptr() as *mut i32)
             .map_err(e("topk"))?;
-        gemm(rows1, df.wp(df.hproj), df.hp.as_ptr(), np, RANK, H, "hproj")?;
-        dk::select(
-            s,
-            df.cand_i.as_ptr() as *const i32,
-            df.cand_v.as_ptr() as *const f32,
-            df.hp.as_ptr(),
-            df.wp(df.pred_cb),
-            df.wp(df.succ_cb),
-            RANK,
-            np,
-            df.anchor.as_ptr() as *const i32,
-            df.out.as_ptr() as *mut i32,
-        )
-        .map_err(e("select"))?;
-        let mut out = vec![0i32; np];
-        let mut cv = vec![0f32; np * 16];
-        let mut ci = vec![0i32; np * 16];
+        gemm(src, df.wp(df.hproj), df.hp.as_ptr(), nr, RANK, H, "hproj")?;
+        for j in 0..m {
+            // this block's first proposal row within the `nr` rows above
+            let q = j * b + 1 - r0;
+            dk::select(
+                s,
+                unsafe { (df.cand_i.as_ptr() as *const i32).add(q * 16) },
+                unsafe { (df.cand_v.as_ptr() as *const f32).add(q * 16) },
+                at(&df.hp, q * RANK) as *const c_void,
+                df.wp(df.pred_cb),
+                df.wp(df.succ_cb),
+                RANK,
+                np,
+                unsafe { (df.anchor.as_ptr() as *const i32).add(j) },
+                unsafe { (df.out.as_ptr() as *mut i32).add(j * np) },
+            )
+            .map_err(e("select"))?;
+        }
+        let mut out = vec![0i32; m * np];
+        let mut cv = vec![0f32; nr * 16];
+        let mut ci = vec![0i32; nr * 16];
         s.sync().map_err(e("sync"))?;
         df.out.copy_to_host(&mut out[..]).map_err(e("d2h"))?;
         df.cand_v.copy_to_host(&mut cv[..]).map_err(e("d2h"))?;
         df.cand_i.copy_to_host(&mut ci[..]).map_err(e("d2h"))?;
-        let conf = (0..np)
-            .map(|r| {
-                let v = &cv[r * 16..r * 16 + 16];
-                let m = v[0];
-                let z: f32 = v.iter().map(|x| (x - m).exp()).sum();
-                match ci[r * 16..r * 16 + 16].iter().position(|&t| t == out[r]) {
-                    Some(j) => (v[j] - m).exp() / z,
-                    None => 0.0,
-                }
+        Ok((0..m)
+            .map(|j| {
+                let toks = &out[j * np..(j + 1) * np];
+                let conf = (0..np)
+                    .map(|i| {
+                        let r = j * b + 1 - r0 + i;
+                        let v = &cv[r * 16..r * 16 + 16];
+                        let mx = v[0];
+                        let z: f32 = v.iter().map(|x| (x - mx).exp()).sum();
+                        match ci[r * 16..r * 16 + 16].iter().position(|&t| t == toks[i]) {
+                            Some(k) => (v[k] - mx).exp() / z,
+                            None => 0.0,
+                        }
+                    })
+                    .collect();
+                (toks.iter().map(|&x| x as u32).collect(), conf)
             })
-            .collect();
-        self.dflash.as_mut().unwrap().conf = conf;
-        Ok(out.into_iter().map(|x| x as u32).collect())
+            .collect())
     }
 }

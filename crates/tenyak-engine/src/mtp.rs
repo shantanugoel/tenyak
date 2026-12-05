@@ -377,6 +377,18 @@ pub struct SpecStep {
 /// A speculative step is *two* trunk forwards whenever the head is not fully
 /// accepted (the rollback replay), so this is what decides whether the head
 /// pays for itself.
+/// One sequence of a [`Engine::spec_verify_multi`].
+#[derive(Debug, Clone)]
+pub struct SpecSeq {
+    pub slot: usize,
+    /// The token at position `seq_len[slot]`, not yet run through the trunk.
+    pub token: u32,
+    /// The drafted tokens after it (may be empty: a plain decode row).
+    pub drafts: Vec<u32>,
+    /// Keep this sequence's MTP head in step with its trunk.
+    pub sync_head: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpecTiming {
     /// The head's `k` draft rows plus their `lm_head` GEMMs.
@@ -409,6 +421,20 @@ impl Engine {
         hidden: *const c_void,
         t: usize,
     ) -> Result<(), String> {
+        self.mtp_layer_rows(tokens, positions, &vec![slot; t], hidden, t)
+    }
+
+    /// [`Engine::mtp_layer`] over rows of several sequences: row `i` belongs
+    /// to `slots[i]`, and each slot's rows must be contiguous and in position
+    /// order.
+    pub fn mtp_layer_rows(
+        &self,
+        tokens: &[u32],
+        positions: &[usize],
+        slots: &[usize],
+        hidden: *const c_void,
+        t: usize,
+    ) -> Result<(), String> {
         let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
         if t > mtp.ws.max_tokens {
             return Err(format!(
@@ -427,7 +453,7 @@ impl Engine {
 
         let ids: Vec<i32> = tokens.iter().map(|x| *x as i32).collect();
         let pos: Vec<i32> = positions.iter().map(|x| *x as i32).collect();
-        let slots: Vec<i32> = vec![slot as i32; t];
+        let slots: Vec<i32> = slots.iter().map(|x| *x as i32).collect();
         ws.token_ids.copy_from_host(&ids).map_err(|e| format!("mtp ids: {e}"))?;
         ws.positions.copy_from_host(&pos).map_err(|e| format!("mtp pos: {e}"))?;
         ws.slots.copy_from_host(&slots).map_err(|e| format!("mtp slots: {e}"))?;
@@ -783,7 +809,8 @@ impl Engine {
                         return Err("the trunk has not run yet".into());
                     }
                     let base = self.ws.hidden.as_ptr() as *mut u8;
-                    unsafe { base.add((rows - 1) * hdim * 2) as *const c_void }
+                    let row = self.last_off[slot] + rows - 1;
+                    unsafe { base.add(row * hdim * 2) as *const c_void }
                 } else {
                     let mtp = self.mtp.as_ref().unwrap();
                     unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) as *const c_void }
@@ -859,7 +886,8 @@ impl Engine {
             }
             let positions: Vec<usize> = (p..p + n).collect();
             let base = self.ws.hidden.as_ptr() as *mut u8;
-            let hidden = unsafe { base.add((p - a) * hdim * 2) as *const c_void };
+            let row = self.last_off[slot] + p - a;
+            let hidden = unsafe { base.add(row * hdim * 2) as *const c_void };
             self.mtp_layer(&toks, &positions, slot, hidden, n)?;
             // keep the last row's outputs and the indexer bookkeeping.  The
             // chunk's *last* row is the one the next draft step continues
@@ -1131,6 +1159,349 @@ impl Engine {
             tokens: out,
             verified_rows: k + 1,
         })
+    }
+
+    /// [`Engine::mtp_sync`] for several sequences of the last forward at
+    /// once: `(slot, tokens, next_token)` per sequence, with `tokens` that
+    /// sequence's rows of the forward.  The rows of all of them go through
+    /// the head's layer together, so its weights are read once.
+    pub fn mtp_sync_multi(&mut self, items: &[(usize, &[u32], u32)]) -> Result<(), String> {
+        if self.mtp.is_none() {
+            return Ok(());
+        }
+        struct Row {
+            slot: usize,
+            p: usize,
+            tok: u32,
+            src: usize,
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        for &(slot, tokens, next) in items {
+            let n = self.last_rows[slot];
+            if n == 0 {
+                continue;
+            }
+            let b = self.state.seq_len[slot];
+            let a = b - n;
+            let head = self.mtp.as_ref().unwrap().rows[slot];
+            if head + 1 > b {
+                continue;
+            }
+            if head < a {
+                return Err(format!(
+                    "the MTP head is at row {head} but the trunk's last forward of slot {slot} started at {a}"
+                ));
+            }
+            if tokens.len() < b - a {
+                return Err(format!("slot {slot}: {} tokens for a forward of {} rows", tokens.len(), b - a));
+            }
+            let off = self.last_off[slot];
+            for q in head..b {
+                let tok = if q + 1 == b { next } else { tokens[q - a + 1] };
+                rows.push(Row { slot, p: q, tok, src: off + q - a });
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let hdim = self.cfg.hc_count * self.cfg.hidden_size;
+        let h = self.cfg.hidden_size;
+        let chunk = self.mtp.as_ref().unwrap().ws.max_tokens;
+        let mut i0 = 0;
+        while i0 < rows.len() {
+            let part = &rows[i0..(i0 + chunk).min(rows.len())];
+            let n = part.len();
+            let toks: Vec<u32> = part.iter().map(|r| r.tok).collect();
+            let positions: Vec<usize> = part.iter().map(|r| r.p).collect();
+            let slots: Vec<usize> = part.iter().map(|r| r.slot).collect();
+            let base = self.ws.hidden.as_ptr() as *mut u8;
+            let contiguous = part.windows(2).all(|w| w[1].src == w[0].src + 1);
+            let hidden: *const c_void = if contiguous {
+                unsafe { base.add(part[0].src * hdim * 2) as *const c_void }
+            } else {
+                // gather the rows into the head's own hidden buffer: the
+                // layer reads its input (the pre-FC norm) before it writes
+                // that buffer
+                let mtp = self.mtp.as_ref().unwrap();
+                let dst = mtp.ws.hidden.as_ptr() as *mut u8;
+                let mut j = 0;
+                while j < n {
+                    let mut e = j + 1;
+                    while e < n && part[e].src == part[e - 1].src + 1 {
+                        e += 1;
+                    }
+                    copy_d2d(
+                        &self.stream,
+                        unsafe { dst.add(j * hdim * 2) } as *mut c_void,
+                        unsafe { base.add(part[j].src * hdim * 2) } as *const c_void,
+                        (e - j) * hdim * 2,
+                    )?;
+                    j = e;
+                }
+                dst as *const c_void
+            };
+            self.mtp_layer_rows(&toks, &positions, &slots, hidden, n)?;
+            // per slot: keep its last row's outputs and bookkeeping
+            let mtp = self.mtp.as_mut().unwrap();
+            for (j, r) in part.iter().enumerate() {
+                if j + 1 < n && part[j + 1].slot == r.slot {
+                    continue;
+                }
+                let multi = unsafe { mtp.last_multi.as_ptr().add(r.slot * hdim * 2) } as *mut c_void;
+                let sample = unsafe { mtp.last_sample.as_ptr().add(r.slot * h * 2) } as *mut c_void;
+                let src_multi = unsafe { mtp.ws.hidden.as_ptr().add(j * hdim * 2) };
+                let src_sample = unsafe { mtp.ws.mixed.as_ptr().add(j * h * 2) };
+                copy_d2d(&self.stream, multi, src_multi as *const c_void, hdim * 2)?;
+                copy_d2d(&self.stream, sample, src_sample as *const c_void, h * 2)?;
+                mtp.rows[r.slot] = r.p + 1;
+                let st = mtp.slot_state(r.slot);
+                mtp.save_snapshot(r.slot, r.p, &st, &self.stream)?;
+            }
+            i0 += n;
+        }
+        Ok(())
+    }
+
+    /// The MTP head's first draft for each of `slots`, in one `lm_head` GEMM
+    /// over the first `cols` token ids: `(token, probability)` per slot, the
+    /// probability being the draft's softmax share over those columns.  Every
+    /// slot's head must be in step with its trunk (its last row written).
+    pub fn mtp_draft1_multi(&mut self, slots: &[usize], cols: usize) -> Result<Vec<(u32, f32)>, String> {
+        let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
+        for &slot in slots {
+            if mtp.rows[slot] != self.state.seq_len[slot] || self.state.seq_len[slot] == 0 {
+                return Err(format!(
+                    "slot {slot}: the MTP head is at row {} but the trunk at {}",
+                    mtp.rows[slot], self.state.seq_len[slot]
+                ));
+            }
+        }
+        let Some(&hi) = slots.iter().max() else { return Ok(Vec::new()) };
+        let cols = cols.clamp(1, self.cfg.vocab_size);
+        let logits = self.mtp_logits_cols(mtp.last_sample.as_ptr() as *const c_void, hi + 1, cols)?;
+        Ok(slots
+            .iter()
+            .map(|&slot| {
+                let row = &logits[slot * cols..(slot + 1) * cols];
+                let d = argmax(row);
+                let m = row[d as usize];
+                let z: f32 = row.iter().map(|x| (x - m).exp()).sum();
+                (d, 1.0 / z)
+            })
+            .collect())
+    }
+
+    /// The head's next draft for each `(slot, token)`, `token` being the
+    /// slot's latest draft (the token at `seq_len + i`): one head row per
+    /// slot, all in one layer call, continuing each slot's recursion from its
+    /// `last_multi`, then one `lm_head` GEMM.  The rows written here are
+    /// rewound by [`Engine::spec_verify_multi`] if not accepted.
+    pub fn mtp_draft_next_multi(&mut self, seqs: &[(usize, u32)], cols: usize) -> Result<Vec<(u32, f32)>, String> {
+        let n = seqs.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let hdim = self.cfg.hc_count * self.cfg.hidden_size;
+        let h = self.cfg.hidden_size;
+        let cols = cols.clamp(1, self.cfg.vocab_size);
+        let positions: Vec<usize> = seqs.iter().map(|&(slot, _)| self.mtp.as_ref().unwrap().rows[slot]).collect();
+        for (&(slot, _), &p) in seqs.iter().zip(&positions) {
+            if p < self.state.seq_len[slot] {
+                return Err(format!("slot {slot}: the MTP head is behind its trunk"));
+            }
+        }
+        {
+            // the recursion's input rows, gathered from the per-slot last_multi
+            let mtp = self.mtp.as_ref().unwrap();
+            let dst = mtp.ws.hidden.as_ptr() as *mut u8;
+            for (j, &(slot, _)) in seqs.iter().enumerate() {
+                copy_d2d(
+                    &self.stream,
+                    unsafe { dst.add(j * hdim * 2) } as *mut c_void,
+                    unsafe { (mtp.last_multi.as_ptr() as *const u8).add(slot * hdim * 2) } as *const c_void,
+                    hdim * 2,
+                )?;
+            }
+        }
+        let toks: Vec<u32> = seqs.iter().map(|q| q.1).collect();
+        let slots: Vec<usize> = seqs.iter().map(|q| q.0).collect();
+        let hidden = self.mtp.as_ref().unwrap().ws.hidden.as_ptr() as *const c_void;
+        self.mtp_layer_rows(&toks, &positions, &slots, hidden, n)?;
+        let mtp = self.mtp.as_mut().unwrap();
+        for (j, &(slot, _)) in seqs.iter().enumerate() {
+            let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
+            let sample = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;
+            copy_d2d(&self.stream, multi, unsafe { mtp.ws.hidden.as_ptr().add(j * hdim * 2) } as *const c_void, hdim * 2)?;
+            copy_d2d(&self.stream, sample, unsafe { mtp.ws.mixed.as_ptr().add(j * h * 2) } as *const c_void, h * 2)?;
+            mtp.rows[slot] = positions[j] + 1;
+            let st = mtp.slot_state(slot);
+            mtp.save_snapshot(slot, positions[j], &st, &self.stream)?;
+        }
+        let mtp = self.mtp.as_ref().unwrap();
+        let logits = self.mtp_logits_cols(mtp.ws.mixed.as_ptr() as *const c_void, n, cols)?;
+        Ok((0..n)
+            .map(|j| {
+                let row = &logits[j * cols..(j + 1) * cols];
+                let d = argmax(row);
+                let m = row[d as usize];
+                let z: f32 = row.iter().map(|x| (x - m).exp()).sum();
+                (d, 1.0 / z)
+            })
+            .collect())
+    }
+
+    /// One speculative verify over several sequences at once.
+    ///
+    /// Each sequence contributes `token` and its drafts as one contiguous
+    /// group of a single batched forward; then, per sequence, the longest
+    /// prefix the trunk agrees with is committed (`pick(i, row)` is called
+    /// for sequence `i`'s rows in order, exactly as in
+    /// [`Engine::speculative_step_with`]), and the sequences that rejected a
+    /// draft are rolled back together: their snapshots are restored and the
+    /// stateful ops replayed over their accepted rows in one batch.  A
+    /// sequence with no drafts is a plain decode row.
+    ///
+    /// With `sync_head` set on a sequence, its MTP head is kept in step with
+    /// the trunk (all such sequences' rows go through the head together).
+    pub fn spec_verify_multi(
+        &mut self,
+        seqs: &[SpecSeq],
+        mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<Vec<SpecStep>, String> {
+        if !spec_replay() {
+            return Err("a multi-sequence verify needs the stateful replay (TENYAK_SPEC_REPLAY)".into());
+        }
+        let n = seqs.len();
+        let t: usize = seqs.iter().map(|q| q.drafts.len() + 1).sum();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if t > self.ws.logits_rows {
+            return Err(format!("a verify of {t} rows, but the engine keeps {} logits rows", self.ws.logits_rows));
+        }
+        let v = self.cfg.vocab_size;
+        let mut toks: Vec<u32> = Vec::with_capacity(t);
+        let mut slots: Vec<usize> = Vec::with_capacity(t);
+        let mut offs: Vec<usize> = Vec::with_capacity(n);
+        let mut lens: Vec<usize> = Vec::with_capacity(n);
+        for q in seqs {
+            offs.push(toks.len());
+            lens.push(self.state.seq_len[q.slot]);
+            toks.push(q.token);
+            toks.extend_from_slice(&q.drafts);
+            slots.extend(std::iter::repeat_n(q.slot, q.drafts.len() + 1));
+        }
+
+        // ---- verify ------------------------------------------------------
+        self.ensure_snap_segments(n)?;
+        for (j, q) in seqs.iter().enumerate() {
+            // the DeltaNet states are saved by the recording verify itself
+            self.state.snapshot_at(q.slot, &self.stream, &self.snap_buf, j * self.snap_seg, false)?;
+        }
+        let ctxs: Vec<Vec<u64>> = seqs.iter().map(|q| self.state.ngram_ctx[q.slot].clone()).collect();
+        self.ensure_spec_record(t)?;
+        let t_verify = std::time::Instant::now();
+        self.recording = true;
+        let rows: Vec<usize> = (0..t).collect();
+        let r = self.forward_rows(&toks, &slots, &rows);
+        self.recording = false;
+        let mut logits = r?;
+        let verify_s = t_verify.elapsed().as_secs_f64();
+
+        // ---- accept ------------------------------------------------------
+        let mut steps: Vec<SpecStep> = Vec::with_capacity(n);
+        let mut stopped: Vec<bool> = Vec::with_capacity(n);
+        for (j, q) in seqs.iter().enumerate() {
+            let k = q.drafts.len();
+            let mut out: Vec<u32> = Vec::with_capacity(k + 1);
+            let mut stop = false;
+            for i in 0..=k {
+                let r0 = (offs[j] + i) * v;
+                let (tok, s) = pick(j, &mut logits[r0..r0 + v]);
+                out.push(tok);
+                if s {
+                    stop = true;
+                    break;
+                }
+                if i == k || tok != q.drafts[i] {
+                    break;
+                }
+            }
+            steps.push(SpecStep { accepted: out.len() - 1, tokens: out, verified_rows: k + 1 });
+            stopped.push(stop);
+        }
+
+        // ---- roll back -----------------------------------------------------
+        let t_roll = std::time::Instant::now();
+        let mut segs: Vec<crate::forward::ReplaySeg> = Vec::new();
+        for (j, q) in seqs.iter().enumerate() {
+            let acc = steps[j].accepted;
+            if stopped[j] || acc == q.drafts.len() {
+                continue;
+            }
+            crate::state::StateSnapshot::restore_at(&self.state, q.slot, &self.stream, &self.snap_buf, j * self.snap_seg)?;
+            segs.push(crate::forward::ReplaySeg { slot: q.slot, pos0: lens[j], r0: offs[j], n: acc + 1 });
+        }
+        let rollbacks = segs.len();
+        self.replay_multi(&segs)?;
+        for (j, q) in seqs.iter().enumerate() {
+            let acc = steps[j].accepted;
+            if stopped[j] || acc == q.drafts.len() {
+                continue;
+            }
+            let kept = &toks[offs[j]..offs[j] + acc + 1];
+            self.state.ngram_ctx[q.slot] = self.ngram_ctx_after(&ctxs[j], kept);
+            self.state.seq_len[q.slot] = lens[j] + acc + 1;
+            self.last_rows[q.slot] = acc + 1;
+        }
+        for (j, q) in seqs.iter().enumerate() {
+            let acc = steps[j].accepted;
+            if !q.sync_head || stopped[j] {
+                continue;
+            }
+            // Head rows past the accepted length were drafted from tokens the
+            // trunk did not commit (or did not verify): rewind its bookkeeping
+            // to the last good row.
+            let head = self.mtp.as_mut().ok_or("no MTP head")?;
+            if head.rows[q.slot] > lens[j] + acc {
+                let st = head.slot_state(q.slot);
+                head.load_snapshot(q.slot, lens[j] + acc - 1, &st, &self.stream)?;
+                head.rows[q.slot] = lens[j] + acc;
+            }
+        }
+        let rollback_s = t_roll.elapsed().as_secs_f64();
+
+        // ---- fill the heads' rows ------------------------------------------
+        let t_sync = std::time::Instant::now();
+        let items: Vec<(usize, &[u32], u32)> = seqs
+            .iter()
+            .enumerate()
+            .filter(|(j, q)| q.sync_head && !stopped[*j])
+            .map(|(j, q)| {
+                let acc = steps[j].accepted;
+                (q.slot, &toks[offs[j]..offs[j] + acc + 1], steps[j].tokens[acc])
+            })
+            .collect();
+        if !items.is_empty() {
+            self.mtp_sync_multi(&items)?;
+        }
+        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        let sync_s = t_sync.elapsed().as_secs_f64();
+        if let Some(tm) = self.spec_timing.as_mut() {
+            tm.verify_s += verify_s;
+            tm.rollback_s += rollback_s;
+            tm.sync_s += sync_s;
+            tm.rollbacks += rollbacks;
+            tm.steps += 1;
+        }
+        Ok(steps)
+    }
+
+    /// Add a draft's wall clock to the speculative-step timing, if kept.
+    pub fn note_draft_time(&mut self, secs: f64) {
+        if let Some(t) = self.spec_timing.as_mut() {
+            t.draft_s += secs;
+        }
     }
 
     /// Start (or restart) the speculative-step timing accumulator.

@@ -102,7 +102,16 @@ Integrated and exact: 18.9 ms/token mean over 7 chat prompts (1.67× plain,
 * **Sampling:** acceptance is "sampled token equals the draft" (exact but
   conservative). Rejection sampling against the drafter's distribution would
   accept more at temperature > 0.
-* **Only single-stream**, like MTP.
+* **Several streams: done** (MTP and DFlash2, exact; 4 chat streams 67.9 →
+  81.5 / 87.8 tok/s, `docs/BENCH.md` "Speculative decoding with several
+  streams"). Left there: the 16-row verify cap binds for DFlash2 on easy text
+  (row invariance past 16 needs the skinny GEMM and the decode HC kernels at
+  M = 32); a second MTP draft per stream pays at 2 streams but not at 4; the
+  planner's acceptance estimates are uncalibrated (the top-16 confidence
+  over-estimates, but scaling it down measured worse). The server's output
+  still depends on arrival timing whenever a prefill shares a call with
+  decode rows (plain batching too) — separating those calls would make
+  concurrent output schedule-independent, at some prefill/decode overlap.
 
 ### 0.4 Boot
 
@@ -335,7 +344,7 @@ separate question from speed.
 
 ### 6. Batched MTP: can speculation pay at many streams?
 
-*Update: at batch 1, k=1 now pays 1.32× on prose (replay rollback, in-kernel GDN snapshot, skinny verify GEMMs); the scheduler speculates only while exactly one sequence is live. The table below is the old measurement. Batch > 1 is still unmeasured.*
+*Update: done for up to 4 streams (the default slot count): one verify per step carries every stream's drafts, 1.13–1.33× (MTP) and 1.19–1.56× (DFlash2) over plain batching; see `docs/BENCH.md`. Not measured at 32 streams, where the verify cap (16 rows) leaves no room for drafts — the planner then verifies plain rows only. The table below is the old batch-1 measurement.*
 
 **Why:** MTP is correct but loses at batch size 1, and the engine's purpose is
 many parallel streams. `speculative_step` takes a **single slot**, so the batch>1

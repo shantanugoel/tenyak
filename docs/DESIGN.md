@@ -269,6 +269,10 @@ into device memory is worth ~28% of decode speed. There is no way around the
 1. **MTP speculative decoding.** 3 drafts + 1 bonus per step: dense weights are
    read once per step instead of 4×. Rough model: ~17 GB per step for ~3.4
    accepted tokens ≈ 5 GB/token vs 7.6 GB/token → **~1.5×**. Phase 2.
+   Implemented for one stream and for several: with several, one verify per
+   step carries every stream's drafts, so dense weights are still read once
+   per step, and a planner spends verify rows where the drafts are likely to
+   be accepted (each extra row costs ~5–8 ms of expert reads).
 2. **Continuous batching.** Dense weights are read once per step regardless of
    batch size, and expert reads are shared across tokens. At B=32 the union of
    experts per layer is ~120 of 256, so per-token traffic falls to ~1.1 GB —

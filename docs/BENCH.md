@@ -57,7 +57,7 @@ GEMV's weight prefetch, which is why removing one no longer moves the number:
 measure a decode change with `TENYAK_PDL=0` (`tmp/prof/decprof.sh`) to see its
 standalone cost, and with PDL on to see whether it matters.
 
-### Decode, 4 concurrent streams (plain; speculation is single-stream)
+### Decode, 4 concurrent streams (plain)
 
 | context | total tok/s | per stream | ms/step | prefill (4 × len) |
 |---|---|---|---|---|
@@ -73,6 +73,68 @@ experts (up to 32 of 256 per layer instead of 8), so the step reads ~2× the
 expert bytes. How much the streams' experts overlap depends on the text, which
 is why 32k is faster than 8k here; both reproduce (54.9 / 48.7 / 55.0 ms on
 reruns).
+
+### Speculative decoding with several streams
+
+`multibench` (new), the requests submitted together, 256 tokens each, total
+decode tok/s from the step where every request has its first token, pass 2,
+weights held. Every speculative run is **token-for-token identical** to the
+plain run of the same batch (`--cmp`).
+
+| streams (prompts) | plain | MTP | DFlash2 | vs plain |
+|---|---|---|---|---|
+| 2 (write, code) | 48.8 | **64.8** | **76.3** | 1.33× / 1.56× |
+| 3 (explain, math, analyze) | 59.4 | **71.3** | **74.4** | 1.20× / 1.25× |
+| 4 (write, code, explain, math) | 67.9 | **81.5** | **87.8** | 1.20× / 1.29× |
+| 4 (analyze, zh, 7k doc, write) | 68.8 | **78.1** | **81.6** | 1.13× / 1.19× |
+| 4 raw-text continuations at 7–8k context | 69.3 | **76.3** | **74.0** | 1.10× / 1.07× |
+
+Through `tenyak-serve` (4 concurrent chat requests, 256 tokens each, wall
+time including prefill and HTTP): plain 60.5, MTP 74.1, DFlash2 84.9 tok/s.
+
+How a step works (`Scheduler::multi_spec_step`, `Engine::spec_verify_multi`):
+
+* **Draft all streams at once.** MTP: one `lm_head` GEMM over every slot's
+  last head state (plus, with two streams, a second draft: one head layer
+  call for all of them). DFlash2: one drafter forward over `streams × 8`
+  rows, each block attending only to its own slot's context ring.
+* **Plan the rows.** Each stream's drafts come with cumulative acceptance
+  estimates (the MTP head's softmax max; DFlash2's top-16 confidence
+  product). A planner adds draft rows best-first while one more row raises
+  expected tokens per millisecond under the cost model
+  `22.9 + 1.08 × E[distinct experts](rows)` ms, up to 16 rows in all.
+  Streams with unlikely drafts verify just their own token.
+* **One verify** over every stream's rows. Rollback is per stream but done
+  together: the recurrent kernel snapshots each stream's DeltaNet state as
+  it loads it, and the replay of the accepted rows' stateful ops runs once
+  for all rejected streams.
+* **One head sync** for every MTP stream.
+
+Exactness rests on row invariance up to 16 rows: the decode hyper-connection
+kernels now take up to 16 rows (`TENYAK_HC_SMALL_MAX_T`, was 8) and the
+skinny GEMM up to 16 (`TENYAK_SKINNY_MAX_M`, was 12); `rowinv --t 11/16` on
+real text: every logits row bit-identical to a one-row step.
+
+Per 4-stream step (write/code/explain/math): MTP 79.7 ms = verify 74.4 (7
+rows) + head sync 2.2 + draft 1.6 + rollback 0.6, 6.5 tokens; DFlash2 89.4
+ms = verify 82.5 (9.7 rows) + draft 4.6 + rollback 2.0, 7.8 tokens. The cap
+binds for DFlash2 (math drafts 7 certain tokens most steps), and the planner
+is not sensitive to its constants (`TENYAK_SPEC_COST` 22.9,0.6 / 0.8 / 1.3:
+87.2–88.0 tok/s; scaling the estimates by 0.85 or 0.7: worse).
+
+A multi-stream draft shares one `lm_head` GEMM, so one stream drafting over
+the full vocabulary costs everyone (32 rows × 248k columns: 4.6 ms vs 1.2 ms
+for the 64k prefix). Streams draft over the prefix unless a quarter of their
+recent tokens lie past it (one stream alone: 5%), and chat-template tokens
+no longer count toward that share. Single-stream speeds moved slightly up with
+the latter (write MTP 23.46 → 22.99 ms/token, DFlash2 21.60 → 21.16).
+
+Arrival timing still matters to the server's output: a request whose prompt
+is prefilled in the same call as other streams' decode rows sees those rows
+computed by the large-T kernels, which round differently. That is true of
+plain batching too (two identical rounds of 4 concurrent requests, plain
+decoding, differ at a near-tie in every request), so the guarantee is per
+schedule: speculation never changes what that schedule would have produced.
 
 ### Speculative decoding (MTP head, k=1) — on by default when DFlash2 is not loaded
 

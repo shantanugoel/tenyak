@@ -1220,8 +1220,8 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
     const float *__restrict__ dt_bias, const int *__restrict__ nseg_ptr,
     const int *__restrict__ seg_slot, const int *__restrict__ seg_start,
     const int *__restrict__ seg_count, float *__restrict__ state, bf16 *__restrict__ out,
-    float *__restrict__ snap, const int *__restrict__ row_slot, int T, int Hk, int Hv, int Dk,
-    int Dv, int ndv, int Hpk) {
+    float *__restrict__ snap, long long snap_stride, const int *__restrict__ row_slot, int T,
+    int Hk, int Hv, int Dk, int Dv, int ndv, int Hpk) {
     pdl_trigger();
     extern __shared__ char smem_raw[];
 
@@ -1268,7 +1268,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
             int sl, r0, nr;
             find_seg(seg, sl, r0, nr);
             const float *src = state + ((size_t)sl * Hv + hv) * Dk * Dv + dv0;
-            float *sv = snap ? snap + (size_t)hv * Dk * Dv + dv0 : nullptr;
+            float *sv = snap ? snap + (size_t)seg * snap_stride + (size_t)hv * Dk * Dv + dv0 : nullptr;
             for (int idx = tid; idx < Dk * DV_BLK; idx += GDN_BLK) {
                 const int dk = idx / DV_BLK, ee = idx - dk * DV_BLK;
                 const float v = (dv0 + ee < Dv) ? __ldcs(src + (size_t)dk * Dv + ee) : 0.f;
@@ -1298,14 +1298,15 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
         }
 
         // load the state tile once; it is carried across the rows of the
-        // segment.  With `snap` (one segment only: a speculative verify) the
-        // state as it was before this call is also saved there, which is the
-        // snapshot a rejected draft restores, without a separate copy.
+        // segment.  With `snap` (a speculative verify) the state as it was
+        // before this call is also saved there, segment `seg` at
+        // `snap + seg * snap_stride`: the snapshot a rejected draft restores,
+        // without a separate copy.
         if (preloaded && wi == (int)blockIdx.x) {
             // loaded before the wait
         } else {
             const float *src = state + ((size_t)slotid * Hv + hv) * Dk * Dv + dv0;
-            float *sv = snap ? snap + (size_t)hv * Dk * Dv + dv0 : nullptr;
+            float *sv = snap ? snap + (size_t)seg * snap_stride + (size_t)hv * Dk * Dv + dv0 : nullptr;
             for (int idx = tid; idx < Dk * DV_BLK; idx += GDN_BLK) {
                 const int dk = idx / DV_BLK, ee = idx - dk * DV_BLK;
                 const float v = (dv0 + ee < Dv) ? src[(size_t)dk * Dv + ee] : 0.f;
@@ -1597,12 +1598,13 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
     return 0;
 }
 
-// `snap` (optional, one slot only): receives that slot's state as it was
-// before the call, [Hv, Dk, Dv] fp32.
+// `snap` (optional): receives each segment's state as it was before the call,
+// [Hv, Dk, Dv] fp32, segment `i` (the i-th run of equal slot ids) at
+// `snap + i * snap_stride` floats.
 extern "C" int ty_gdn_recurrent_snap(const void *q_raw, const void *k_raw, const void *v_raw,
                                      const void *a, const void *b, const float *A_log,
                                      const float *dt_bias, const int *slot, float *state, void *out,
-                                     float *snap, void *workspace, size_t workspace_bytes, int T,
+                                     float *snap, long long snap_stride, void *workspace, size_t workspace_bytes, int T,
                                      int Hk, int Hv, int Dk, int Dv, void *stream) {
     if (T <= 0) return 0;
     if (workspace == nullptr || workspace_bytes < ty_gdn_chunk_workspace_bytes(T)) return -2;
@@ -1641,7 +1643,7 @@ extern "C" int ty_gdn_recurrent_snap(const void *q_raw, const void *k_raw, const
     if (grid < 1) grid = 1;
     launch_pdl(k_gdn_recurrent<GDN_DV_BLK>, dim3(grid), dim3(GDN_BLK), smem, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, (const bf16 *)a,
         (const bf16 *)b, A_log, dt_bias, nseg, seg_slot, seg_start, seg_count, (float *)state,
-        (bf16 *)out, snap, inl ? slot : nullptr, T, Hk, Hv, Dk, Dv, ndv, Hpk);
+        (bf16 *)out, snap, snap_stride, inl ? slot : nullptr, T, Hk, Hv, Dk, Dv, ndv, Hpk);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -1652,7 +1654,7 @@ extern "C" int ty_gdn_recurrent(const void *q_raw, const void *k_raw, const void
                                  void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
                                  int Dk, int Dv, void *stream) {
     return ty_gdn_recurrent_snap(q_raw, k_raw, v_raw, a, b, A_log, dt_bias, slot, state, out,
-                                 nullptr, workspace, workspace_bytes, T, Hk, Hv, Dk, Dv, stream);
+                                 nullptr, 0, workspace, workspace_bytes, T, Hk, Hv, Dk, Dv, stream);
 }
 
 extern "C" int ty_gdn_norm_gated(const void *x, const void *w, const void *gate, void *out,

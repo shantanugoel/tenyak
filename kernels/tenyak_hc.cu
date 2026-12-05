@@ -714,17 +714,24 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
     pdl_wait_launder(low, x, inv, mixed);
     // x, inv and the norm weight for every (token, stream) this warp needs,
     // one per lane (lane = 4 t + c), so the epilogue does not wait on them
-    float xpre[NP], ivpre = 0.f, w1pre[NP];
-    {
-        const int tt = lane >> 2, cc = lane & 3;
+    // (tokens 8..15, when TM > 8, in a second set: lane = 4 (t - 8) + c)
+    constexpr int XS = TM > 8 ? 2 : 1;
+    float xpre[XS][NP], ivpre[XS], w1pre[NP];
+#pragma unroll
+    for (int xs = 0; xs < XS; ++xs) {
+        const int tt = (lane >> 2) + 8 * xs, cc = lane & 3;
         const bool ok = tt < T && cc < hc;
-        if (ok) ivpre = inv[(size_t)tt * hc + cc];
+        ivpre[xs] = ok ? inv[(size_t)tt * hc + cc] : 0.f;
 #pragma unroll
         for (int j = 0; j < NP; ++j) {
             const int n = nb + j;
-            xpre[j] = (ok && n < h) ? to_f(x[(size_t)tt * K + (size_t)cc * h + n]) : 0.f;
-            w1pre[j] = (lane < hc && n < h) ? 1.f + to_f(w_norm[(size_t)lane * h + n]) : 0.f;
+            xpre[xs][j] = (ok && n < h) ? to_f(x[(size_t)tt * K + (size_t)cc * h + n]) : 0.f;
         }
+    }
+#pragma unroll
+    for (int j = 0; j < NP; ++j) {
+        const int n = nb + j;
+        w1pre[j] = (lane < hc && n < h) ? 1.f + to_f(w_norm[(size_t)lane * h + n]) : 0.f;
     }
     for (int i = tid * 8; i < T * lowr; i += HC_NT * 8)
         *reinterpret_cast<uint4 *>(sL + i) = *reinterpret_cast<const uint4 *>(low + i);
@@ -768,8 +775,9 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
                 for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
                 const bf16 mw = to_b(v);
                 const bf16 gate = to_b(1.f / (1.f + expf(-to_f(mw))));
-                const float xv = __shfl_sync(0xffffffffu, xpre[j], t * 4 + c);
-                const float ivv = __shfl_sync(0xffffffffu, ivpre, t * 4 + c);
+                const int xs = t >= 8 ? 1 : 0;
+                const float xv = __shfl_sync(0xffffffffu, xpre[xs < XS ? xs : 0][j], (t & 7) * 4 + c);
+                const float ivv = __shfl_sync(0xffffffffu, ivpre[xs < XS ? xs : 0], (t & 7) * 4 + c);
                 const bf16 nv = to_b((xv * ivv) * w1);
                 accm[t] += to_f(to_b(to_f(gate) * to_f(nv)));
             }
@@ -786,7 +794,7 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
 
 // Whether ty_hc_fused_small handles this call.
 extern "C" int ty_hc_small_ok(int T, int h, int hc, int lowr) {
-    return T >= 1 && T <= 8 && hc >= 1 && hc <= 4 && h % 8 == 0 && lowr % 256 == 0 &&
+    return T >= 1 && T <= 16 && hc >= 1 && hc <= 4 && h % 8 == 0 && lowr % 256 == 0 &&
            hc * h <= HS_KIT * HC_NT * 8 &&
            (size_t)HS_TG * hc * h * 2 <= 96 * 1024;
 }
@@ -807,7 +815,7 @@ extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *
         if (r) return r;
     }
     const int nrows = lowr + (w_inj ? hc : 0);
-    auto down = T == 1 ? k_hcs_down<1> : T == 2 ? k_hcs_down<2> : T <= 4 ? k_hcs_down<4> : k_hcs_down<8>;
+    auto down = T == 1 ? k_hcs_down<1> : T == 2 ? k_hcs_down<2> : T <= 4 ? k_hcs_down<4> : T <= 8 ? k_hcs_down<8> : k_hcs_down<16>;
     TY_CHECK(launch_pdl(down, dim3((nrows + HS_RPB - 1) / HS_RPB), dim3(HC_NT), 0, st,
                         (const bf16 *)x, (const float *)inv, (const bf16 *)w_norm,
                         (const bf16 *)w_down, (const bf16 *)w_inj, (bf16 *)low, (bf16 *)inj, T, h,
@@ -817,7 +825,7 @@ extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *
     // ~0.3 ms per T = 1 forward); HS_UP_NP = 2 columns per warp (one wave of
     // 128 blocks) measured slower than 1
     constexpr int NP = HS_UP_NP;
-    auto up = T == 1 ? k_hcs_up_mix<1, NP> : T == 2 ? k_hcs_up_mix<2, NP> : T <= 4 ? k_hcs_up_mix<4, NP> : k_hcs_up_mix<8, NP>;
+    auto up = T == 1 ? k_hcs_up_mix<1, NP> : T == 2 ? k_hcs_up_mix<2, NP> : T <= 4 ? k_hcs_up_mix<4, NP> : T <= 8 ? k_hcs_up_mix<8, NP> : k_hcs_up_mix<16, NP>;
     const int cols = (HC_NT / 32) * NP;
     TY_CHECK(launch_pdl(up, dim3((h + cols - 1) / cols), dim3(HC_NT), sm2,
                         st, (const bf16 *)low, (const bf16 *)w_up, (const bf16 *)x,

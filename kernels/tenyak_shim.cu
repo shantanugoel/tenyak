@@ -434,12 +434,14 @@ extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int 
                               void *stream);
 
 // Rows at or below which the weight-streaming kernel in tenyak_skinny.cu
-// replaces cuBLASLt (TENYAK_SKINNY_MAX_M, default 12; 0 = always cuBLASLt).
+// replaces cuBLASLt (TENYAK_SKINNY_MAX_M, default 16, the most it handles;
+// 0 = always cuBLASLt).  Its rows are computed independently of M, which is
+// what keeps a speculative verify of up to 16 rows exact.
 static int skinny_max_m() {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("TENYAK_SKINNY_MAX_M");
-        v = e ? atoi(e) : 12;
+        v = e ? atoi(e) : 16;
     }
     return v;
 }

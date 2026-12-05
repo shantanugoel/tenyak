@@ -36,6 +36,7 @@ The bar that must not regress:
 | `forwardcheck` tiny, un-injected | 68/68 |
 | `forwardcheck` real 40-layer, un-injected | 653/653 |
 | `mtpcheck` tiny / real | 23/23 each |
+| `schedcheck` real `--spec-only` (+ `TENYAK_DFLASH`) | one- and multi-sequence speculation identical to plain decoding, greedy and sampled |
 | `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
 | `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
@@ -71,9 +72,14 @@ tools/gpu ./target/release/tenyak-hold models/qwen4-35b-a3b &
 ```
 
 The holder takes 67.7 GiB while it runs; kill it by PID to release it.
-Speculative decoding with the checkpoint's MTP head is on by default for a
-single live request (`TENYAK_SPEC_K=0` turns it off); every committed token is
-still chosen by the request's own sampler, so the output is unchanged.
+Speculative decoding with the checkpoint's MTP head is on by default, for one
+request or several (`TENYAK_SPEC_K=0` turns it off, `TENYAK_SPEC_MULTI=0` keeps
+it to one request); every committed token is still chosen by the request's own
+sampler, so the output is unchanged. With several requests decoding, one verify
+carries all of them: `TENYAK_SPEC_ROWS` caps its rows (default and maximum 16,
+the row-invariant range), `TENYAK_SPEC_COST=A,B` sets the planner's step cost
+model, `TENYAK_SPEC_MTP_K` the MTP drafts per stream, and `TENYAK_SPEC_TRACE=1`
+logs every step's plan and acceptance.
 Faster: download `RadixArk/Qwen4-35B-A3B-Dflash2` (0.74 GiB) and set
 `TENYAK_DFLASH=<its dir>` — the DFlash2 drafter then replaces the MTP head,
 1.24× faster than it on average and still token-for-token identical to plain
@@ -105,6 +111,12 @@ tools/gpu --exclusive ./target/release/ctxbench ...    # benchmark: exclusive
 # prefill + decode at a given context, with per-stage attribution
 TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM=1 tools/gpu --exclusive \
   ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 65536 --chunk 2048 --decode 32 --repeat 2
+
+# concurrent requests through the scheduler; --save/--cmp check exactness
+TENYAK_SPEC_K=0 ./target/release/multibench models/qwen4-35b-a3b \
+  --prompts tmp/chat/write.ids,tmp/chat/code.ids --decode 256 --save tmp/multi/plain
+./target/release/multibench models/qwen4-35b-a3b \
+  --prompts tmp/chat/write.ids,tmp/chat/code.ids --decode 256 --cmp tmp/multi/plain
 
 tools/coldboot 2048 "0 1 2"     # cold start, evicting the page cache inside the lease
 tools/longruns 1m 4x512k        # the headline long-context runs

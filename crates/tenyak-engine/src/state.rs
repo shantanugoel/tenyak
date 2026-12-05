@@ -412,15 +412,30 @@ impl StatePool {
         data: &DeviceBuf,
         skip: usize,
     ) -> Result<(), String> {
-        if data.bytes() < self.snapshot_bytes(slot) {
+        self.snapshot_at(slot, stream, data, 0, skip == 0)
+    }
+
+    /// [`StatePool::snapshot_into`] (or, without `with_gdn`,
+    /// [`StatePool::snapshot_into_except_gdn`]) into `data` at byte offset
+    /// `at`: a multi-sequence verify keeps one snapshot per sequence.
+    pub fn snapshot_at(
+        &self,
+        slot: usize,
+        stream: &Stream,
+        data: &DeviceBuf,
+        at: usize,
+        with_gdn: bool,
+    ) -> Result<(), String> {
+        let skip = if with_gdn { 0 } else { self.gdn_state.layers };
+        if data.bytes() < at + self.snapshot_bytes(slot) {
             return Err(format!(
-                "the snapshot buffer holds {} bytes, but the state needs {}",
+                "the snapshot buffer holds {} bytes, but the state needs {} at offset {at}",
                 data.bytes(),
                 self.snapshot_bytes(slot)
             ));
         }
         let pieces = self.pieces(slot);
-        let mut off = 0usize;
+        let mut off = at;
         for (i, (src, n)) in pieces.iter().enumerate() {
             if i >= skip {
                 let dst = unsafe { data.as_ptr().add(off) };
@@ -472,8 +487,19 @@ impl StateSnapshot {
         stream: &Stream,
         data: &DeviceBuf,
     ) -> Result<(), String> {
+        Self::restore_at(pool, slot, stream, data, 0)
+    }
+
+    /// [`StateSnapshot::restore`] from byte offset `at` of `data`.
+    pub fn restore_at(
+        pool: &StatePool,
+        slot: usize,
+        stream: &Stream,
+        data: &DeviceBuf,
+        at: usize,
+    ) -> Result<(), String> {
         let pieces = pool.pieces(slot);
-        let mut off = 0usize;
+        let mut off = at;
         for (dst, n) in &pieces {
             let src = unsafe { data.as_ptr().add(off) };
             copy_device_to_device(stream, *dst, src, *n)

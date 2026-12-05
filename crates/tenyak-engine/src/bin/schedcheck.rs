@@ -19,7 +19,7 @@
 
 use std::path::Path;
 
-use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K};
+use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
 
 /// Temperature sampling with a seeded generator, so two runs that sample the
@@ -187,10 +187,10 @@ fn main() {
     // ---- speculative decoding (MTP head) --------------------------------
     // One request alone, plain decoding against speculative steps of k = 1, 3
     // and 7: the committed tokens must be identical, greedy and sampled.  That
-    // holds bitwise because every kernel computes a row of a verify of up to 8
+    // holds bitwise because every kernel computes a row of a verify of up to 16
     // rows exactly as it computes a 1-row call (the QSA split, the skinny GEMM,
     // the fused small-T MoE, the decode hyper-connection kernels up to
-    // `TENYAK_HC_SMALL_MAX_T` = 8; `rowinv` checks it tensor by tensor).  With
+    // `TENYAK_HC_SMALL_MAX_T` = 16; `rowinv` checks it tensor by tensor).  With
     // `TENYAK_DFLASH` set the same comparison runs for the DFlash2 drafter.
     // The positive control is that speculative steps ran.
     if !dry {
@@ -295,6 +295,83 @@ fn main() {
                 println!("FAIL dflash: {steps} speculative steps, {acc} drafts accepted");
             } else {
                 println!("dflash: greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)");
+            }
+        }
+    }
+
+    // ---- speculative decoding over several sequences at once ------------
+    // Three requests submitted together (prefilled in shared chunks, then
+    // decoded in one batch): every request's tokens with speculation on must
+    // equal its tokens with it off.  Once every sequence is decoding, a step
+    // is one verify carrying all of them, each with the draft rows the
+    // planner gave it (up to SPEC_MAX_ROWS in all, the row-invariant range).
+    // Runs for the MTP head, and for DFlash2 when `TENYAK_DFLASH` is set.
+    if !dry {
+        let dflash = std::env::var("TENYAK_DFLASH").ok();
+        let mut drafters: Vec<Option<String>> = vec![None];
+        if dflash.is_some() {
+            drafters.push(dflash.clone());
+        }
+        for drafter in drafters {
+            let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
+            if e.mtp.is_none() && drafter.is_none() {
+                println!("multi-sequence speculative: the checkpoint has no MTP head, skipped");
+                continue;
+            }
+            if let Some(dir) = &drafter {
+                e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+            }
+            let name = if drafter.is_some() { "dflash" } else { "mtp" };
+            let mut eng = Some(e);
+            let mut run = |ps: &[Vec<u32>], n: usize, spec: bool, sampled: bool| -> (Vec<Vec<u32>>, (u64, u64)) {
+                let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
+                sc.set_speculative(spec as usize);
+                let ids: Vec<u64> = ps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let hooks: Option<Box<dyn RequestHooks>> = if sampled {
+                            Some(Box::new(Seeded { state: 0x9E3779B97F4A7C15 ^ (i as u64 + 1), temp: 1.5 }))
+                        } else {
+                            None
+                        };
+                        sc.submit_with(p.clone(), n, Vec::new(), None, hooks).expect("submit")
+                    })
+                    .collect();
+                while !sc.is_idle() {
+                    sc.step().expect("step");
+                }
+                let done = sc.take_finished();
+                let outs = ids.iter().map(|id| done.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap()).collect();
+                let st = sc.spec_stats();
+                eng = Some(sc.into_engine());
+                (outs, st)
+            };
+            let pattern: Vec<u32> = (0..48).map(|i| (100 + (i % 12) * 7) as u32 % (vocab as u32 - 1)).collect();
+            let sets: Vec<Vec<Vec<u32>>> = vec![
+                vec![prompt(10, 5, vocab), prompt(11, 19, vocab), pattern.clone()],
+                vec![prompt(12, 1, vocab), pattern.clone()],
+            ];
+            let (mut steps, mut acc) = (0u64, 0u64);
+            for ps in &sets {
+                for sampled in [false, true] {
+                    let (want, _) = run(ps, 40, false, sampled);
+                    let (got, (s, a)) = run(ps, 40, true, sampled);
+                    steps += s;
+                    acc += a;
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        if g != w {
+                            ok = false;
+                            println!("FAIL multi-sequence {name} sampled={sampled} request {i}: tokens differ\n  spec  {g:?}\n  plain {w:?}");
+                        }
+                    }
+                }
+            }
+            if steps == 0 {
+                ok = false;
+                println!("FAIL multi-sequence {name}: no speculative step ran");
+            } else {
+                println!("multi-sequence speculative ({name}): 3 and 2 requests, greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)");
             }
         }
     }

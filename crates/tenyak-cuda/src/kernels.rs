@@ -45,6 +45,7 @@ extern "C" {
         state: *mut f32,
         out: *mut c_void,
         snap: *mut f32,
+        snap_stride: i64,
         workspace: *mut c_void,
         workspace_bytes: usize,
         t: c_int,
@@ -389,8 +390,9 @@ pub fn gdn_recurrent(
     })
 }
 
-/// [`gdn_recurrent`] that also saves the (single) slot's state as it was
-/// before the call into `snap`, `[hv, dk, dv]` fp32.
+/// [`gdn_recurrent`] that also saves each segment's state as it was before
+/// the call, `[hv, dk, dv]` fp32: the i-th run of equal slot ids at
+/// `snap + i * snap_stride` floats.
 pub fn gdn_recurrent_snap(
     s: &Stream,
     q_raw: *const c_void,
@@ -404,6 +406,7 @@ pub fn gdn_recurrent_snap(
     state: *mut f32,
     out: *mut c_void,
     snap: *mut f32,
+    snap_stride: usize,
     workspace: *mut c_void,
     workspace_bytes: usize,
     t: usize,
@@ -414,7 +417,7 @@ pub fn gdn_recurrent_snap(
 ) -> CudaResult<()> {
     check(unsafe {
         ty_gdn_recurrent_snap(
-            q_raw, k_raw, v_raw, a, b, a_log, dt_bias, slot, state, out, snap, workspace,
+            q_raw, k_raw, v_raw, a, b, a_log, dt_bias, slot, state, out, snap, snap_stride as i64, workspace,
             workspace_bytes, t as c_int, hk as c_int, hv as c_int, dk as c_int, dv as c_int,
             s.as_ptr(),
         )

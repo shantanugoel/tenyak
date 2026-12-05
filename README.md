@@ -23,13 +23,15 @@ Qwen4-35B-A3B, BF16, DGX Spark. Decode is one stream unless it says otherwise:
 | decode, 4 concurrent streams, 8k / 32k / 64k / 128k context | **72.9 / 82.2 / 72.9 / 71.6 tok/s** total (18–20 tok/s per stream) |
 | decode with the built-in MTP head (server default) | **42.6 tok/s** (mean over 7 chat prompts) |
 | decode with the DFlash2 drafter (optional) | **52.8 tok/s** mean: prose ~46, code 67, math 77 |
+| 2 / 4 concurrent chat streams: plain → MTP → DFlash2 | **48.8 → 64.8 → 76.3** / **67.9 → 81.5 → 87.8 tok/s** total |
 | prefill, 8k / 32k / 64k / 128k context | **5,404 / 5,543 / 5,347 / 4,981 tok/s** |
 | cold start to all 67.7 GiB of weights resident | **9.7 s** (first reply to a short prompt: 3.7 s) |
 | warm start with `tenyak-hold` running | **1.6 s** |
 
 Speculative decoding (MTP, DFlash2) is exact: output is token-for-token
-identical to plain decoding. It is used when one request is running; with
-several, the server decodes them as a plain batch.
+identical to plain decoding. It works with any number of concurrent requests:
+each step verifies every stream's drafts in one batched forward, and a cost
+model decides how many draft rows each stream gets.
 
 ## Run it
 

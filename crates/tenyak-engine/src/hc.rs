@@ -38,15 +38,15 @@ pub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
 }
 
 /// Whether a `t`-row call takes the decode-sized kernels: `t <=
-/// TENYAK_HC_SMALL_MAX_T` (default 8; 0 disables).  Every row of a call goes
+/// TENYAK_HC_SMALL_MAX_T` (default 16; 0 disables).  Every row of a call goes
 /// through the same arithmetic in these kernels whatever `t` is, so a
-/// speculative verify of up to 8 rows computes each row bit-identically to a
+/// speculative verify of up to 16 rows computes each row bit-identically to a
 /// one-row decode step; the unfused cuBLASLt path rounds differently, and a
 /// verify through it can flip a near-tie that plain decoding would not.
 pub fn small(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
     static MAX_T: OnceLock<usize> = OnceLock::new();
     let max_t = *MAX_T.get_or_init(|| {
-        std::env::var("TENYAK_HC_SMALL_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+        std::env::var("TENYAK_HC_SMALL_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
     });
     t <= max_t && ops::hc_small_ok(t, h, hc_count, low)
 }

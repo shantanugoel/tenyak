@@ -1,0 +1,141 @@
+//! Concurrent generation through the scheduler: submit several prompts at
+//! once, generate `--decode` tokens for each, and report the aggregate decode
+//! rate and what speculative decoding did.
+//!
+//! ```text
+//! ./target/release/multibench models/qwen4-35b-a3b --prompts tmp/chat/write.ids,tmp/chat/code.ids,... --decode 256
+//! TENYAK_SPEC_K=0 ./target/release/multibench ... --save tmp/multi/plain   # plain decoding, keep the outputs
+//! ./target/release/multibench ... --cmp tmp/multi/plain                    # speculative, compare
+//! ```
+//!
+//! Prompt files hold token ids, whitespace-separated.  `--save DIR` writes
+//! each request's output to `DIR/<n>.out`; `--cmp DIR` reports, per request,
+//! whether it is identical to the saved one.  The batch runs `--repeat` times
+//! (default 2) on one engine; pass 1 warms the weights from disk.
+
+use std::path::Path;
+use std::time::Instant;
+
+use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_engine::{Engine, Scheduler};
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn read_ids(p: &str) -> Vec<u32> {
+    std::fs::read_to_string(p)
+        .unwrap_or_else(|e| panic!("{p}: {e}"))
+        .split_whitespace()
+        .map(|x| x.parse().expect("token id"))
+        .collect()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: multibench <model-dir> --prompts F1,F2,.. [--decode N] [--repeat N] [--len N] [--save DIR] [--cmp DIR]");
+        std::process::exit(2);
+    }
+    let dir = Path::new(&args[1]);
+    let files: Vec<String> = arg(&args, "--prompts").expect("--prompts").split(',').map(|s| s.to_string()).collect();
+    let mut prompts: Vec<Vec<u32>> = files.iter().map(|f| read_ids(f)).collect();
+    if let Some(n) = arg(&args, "--len").and_then(|v| v.parse::<usize>().ok()) {
+        for p in &mut prompts {
+            p.truncate(n);
+        }
+    }
+    let decode: usize = arg(&args, "--decode").and_then(|v| v.parse().ok()).unwrap_or(256);
+    let repeat: usize = arg(&args, "--repeat").and_then(|v| v.parse().ok()).unwrap_or(2);
+    let n = prompts.len();
+    let longest = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
+    let budget: usize = arg(&args, "--budget")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| prompts.iter().map(|p| p.len()).sum::<usize>().max(SPEC_MAX_ROWS).max(n));
+    let max_len = longest + decode + 16;
+
+    let mut engine = Engine::new(dir, budget, n, max_len, n.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
+    engine.enable_dflash_from_env().expect("dflash");
+    let mut sched = Scheduler::new(engine, budget, budget).expect("scheduler");
+    println!(
+        "{n} prompts ({} tokens), decode {decode} each, speculative k={}{}",
+        prompts.iter().map(|p| p.len().to_string()).collect::<Vec<_>>().join("/"),
+        sched.speculative(),
+        if sched.engine().dflash.is_some() { " (DFlash2)" } else { "" }
+    );
+    let mut first: Option<Vec<Vec<u32>>> = None;
+    for pass in 1..=repeat {
+        let (s0, a0) = sched.spec_stats();
+        let r0 = sched.spec_rows();
+        sched.engine_mut().reset_spec_timing();
+        let t0 = Instant::now();
+        let ids: Vec<u64> = prompts.iter().map(|p| sched.submit(p.clone(), decode)).collect();
+        let mut t_dec: Option<Instant> = None;
+        let mut emitted = 0usize;
+        let mut steps = 0usize;
+        let mut started = 0usize;
+        while !sched.is_idle() {
+            let r = sched.step().expect("step");
+            if t_dec.is_some() {
+                emitted += r.emitted.len();
+                steps += 1;
+            } else {
+                started += r.emitted.len();
+                if started >= n {
+                    // every request has its first token: decoding from here
+                    t_dec = Some(Instant::now());
+                }
+            }
+        }
+        let t_end = Instant::now();
+        let done = sched.take_finished();
+        let outs: Vec<Vec<u32>> =
+            ids.iter().map(|id| done.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap()).collect();
+        let td = t_dec.unwrap_or(t_end);
+        let dec = (t_end - td).as_secs_f64();
+        let (s1, a1) = sched.spec_stats();
+        let r1 = sched.spec_rows();
+        println!(
+            "pass {pass}: prefill+first tokens {:.1} ms; decode {emitted} tokens in {:.1} ms = {:.2} tok/s total over {steps} steps; spec steps {} drafts {} accepted {}",
+            (td - t0).as_secs_f64() * 1e3,
+            dec * 1e3,
+            emitted as f64 / dec.max(1e-9),
+            s1 - s0,
+            r1 - r0,
+            a1 - a0,
+        );
+        if let Some(t) = sched.engine().spec_timing() {
+            if t.steps > 0 {
+                let m = |x: f64| x * 1e3 / t.steps as f64;
+                println!(
+                    "  per spec step: verify {:.2} ms, rollback {:.2} ms ({} rollbacks), head sync {:.2} ms, draft {:.2} ms; step {:.2} ms",
+                    m(t.verify_s), m(t.rollback_s), t.rollbacks, m(t.sync_s), m(t.draft_s), dec * 1e3 / steps.max(1) as f64
+                );
+            }
+        }
+        match &first {
+            None => first = Some(outs),
+            Some(f) if *f != outs => println!("  note: pass {pass} output differs from pass 1"),
+            _ => {}
+        }
+    }
+    let first = first.unwrap();
+    if let Some(d) = arg(&args, "--save") {
+        std::fs::create_dir_all(&d).unwrap();
+        for (i, o) in first.iter().enumerate() {
+            let s: Vec<String> = o.iter().map(|t| t.to_string()).collect();
+            std::fs::write(format!("{d}/{i}.out"), s.join("\n")).unwrap();
+        }
+    }
+    if let Some(d) = arg(&args, "--cmp") {
+        for (i, o) in first.iter().enumerate() {
+            let r = read_ids(&format!("{d}/{i}.out"));
+            let m = r.len().min(o.len());
+            match (0..m).find(|&j| r[j] != o[j]) {
+                None if r.len() == o.len() => println!("request {i} ({}): identical over {m} tokens", files[i]),
+                None => println!("request {i} ({}): identical over {m} tokens, lengths {} vs {}", files[i], o.len(), r.len()),
+                Some(j) => println!("request {i} ({}): DIFFERS at token {j} of {m}: {} vs {}", files[i], o[j], r[j]),
+            }
+        }
+    }
+}
