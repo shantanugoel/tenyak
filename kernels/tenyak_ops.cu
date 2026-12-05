@@ -883,6 +883,89 @@ __global__ void k_conv1d_split3(const bf16 *__restrict__ x, const bf16 *__restri
     }
 }
 
+// Prefill form of k_conv1d_split3: 8 channels per thread (16 B loads and
+// stores instead of 4 B) and the tile's TY_CONV_TT input rows loaded up front,
+// so they are all in flight together.  Per element the arithmetic is
+// k_conv1d_split3's (same products, same order, same silu), so the outputs
+// are bit-identical.  Needs d0, d1, d2 % 8 == 0 (an 8-channel group never
+// straddles two outputs).
+template <int K>
+__global__ void __launch_bounds__(128) k_conv1d_split3_v8(
+    const bf16 *__restrict__ x, const bf16 *__restrict__ w, const bf16 *__restrict__ state_base,
+    const int *__restrict__ group_start, const int *__restrict__ group_slot,
+    bf16 *__restrict__ oa, bf16 *__restrict__ ob, bf16 *__restrict__ oc, int T, int d0, int d1,
+    int d2, int silu, int n_groups) {
+    const int C = d0 + d1 + d2;
+    const int c = 8 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= C) return;
+    const int ta = blockIdx.y * TY_CONV_TT;
+    if (ta >= T) return;
+    const int tb = min(T, ta + TY_CONV_TT);
+    uint4 xr[TY_CONV_TT];
+#pragma unroll
+    for (int j = 0; j < TY_CONV_TT; ++j)
+        if (ta + j < tb) xr[j] = *reinterpret_cast<const uint4 *>(x + (size_t)(ta + j) * C + c);
+    float wv[8][K];
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+#pragma unroll
+        for (int k = 0; k < K; ++k) wv[q][k] = to_f(w[(size_t)(c + q) * K + k]);
+    bf16 *dst;
+    int dc, dd;
+    if (c < d0) { dst = oa; dc = c; dd = d0; }
+    else if (c < d0 + d1) { dst = ob; dc = c - d0; dd = d1; }
+    else { dst = oc; dc = c - d0 - d1; dd = d2; }
+
+    float h[8][K];  // h[q][i] = input of channel c+q at row t-i
+    int g = ty_find_group(group_start, n_groups, ta);
+    int gs = group_start[g];
+    int ge = (g + 1 < n_groups) ? group_start[g + 1] : T;
+    auto load_hist = [&](int t) {
+        const bf16 *st = state_base + (size_t)group_slot[g] * C * (K - 1);
+#pragma unroll
+        for (int i = 1; i < K; ++i) {
+            const int r = t - i;
+            if (r >= gs) {
+                const uint4 v = *reinterpret_cast<const uint4 *>(x + (size_t)r * C + c);
+                const bf16 *vb = reinterpret_cast<const bf16 *>(&v);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) h[q][i] = to_f(vb[q]);
+            } else {
+                const int idx = (K - 1) - (gs - r);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) h[q][i] = to_f(st[(size_t)(c + q) * (K - 1) + idx]);
+            }
+        }
+    };
+    load_hist(ta);
+#pragma unroll
+    for (int j = 0; j < TY_CONV_TT; ++j) {
+        const int t = ta + j;
+        if (t >= tb) break;
+        if (t >= ge) {
+            g += 1;
+            gs = group_start[g];
+            ge = (g + 1 < n_groups) ? group_start[g + 1] : T;
+            load_hist(t);
+        }
+        const bf16 *vb = reinterpret_cast<const bf16 *>(&xr[j]);
+        uint4 o;
+        bf16 *ob8 = reinterpret_cast<bf16 *>(&o);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            h[q][0] = to_f(vb[q]);
+            float a = 0.f;
+#pragma unroll
+            for (int k = 0; k < K; ++k) a += wv[q][k] * h[q][K - 1 - k];
+            if (silu) a = a / (1.f + expf(-a));
+            ob8[q] = to_b(a);
+#pragma unroll
+            for (int i = K - 1; i > 0; --i) h[q][i] = h[q][i - 1];
+        }
+        *reinterpret_cast<uint4 *>(dst + (size_t)t * dd + dc) = o;
+    }
+}
+
 // new_state[j] = input at row (end - (K-1) + j), taken from the old state when
 // the segment is shorter than K-1.
 __global__ void k_conv1d_state_update(const bf16 *__restrict__ x, bf16 *__restrict__ state_base,
@@ -916,6 +999,17 @@ extern "C" int ty_conv1d_split3(const void *x, const void *w, void *state_base,
     const int threads = 128;
     dim3 grid((C / 2 + threads - 1) / threads, (T + TY_CONV_TT - 1) / TY_CONV_TT);
     const int fuse = T <= TY_CONV_TT;
+    if (!fuse && K == 4 && (d0 % 8) == 0 && (d1 % 8) == 0 && (d2 % 8) == 0) {
+        dim3 g8((C / 8 + threads - 1) / threads, (T + TY_CONV_TT - 1) / TY_CONV_TT);
+        k_conv1d_split3_v8<4><<<g8, threads, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)x, (const bf16 *)w, (const bf16 *)state_base, group_start, group_slot,
+            (bf16 *)a, (bf16 *)b, (bf16 *)c, T, d0, d1, d2, silu, n_groups);
+        TY_CHECK(cudaGetLastError());
+        dim3 g2((C + 255) / 256, n_groups);
+        launch_pdl(k_conv1d_state_update, dim3(g2), dim3(256), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (bf16 *)state_base, group_start, group_slot, T, C, K, n_groups);
+        TY_CHECK(cudaGetLastError());
+        return 0;
+    }
     launch_pdl(k_conv1d_split3, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (const bf16 *)state_base, group_start, group_slot,
         (bf16 *)a, (bf16 *)b, (bf16 *)c, T, d0, d1, d2, K, silu, n_groups, fuse);
     TY_CHECK(cudaGetLastError());
