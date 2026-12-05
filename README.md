@@ -6,7 +6,7 @@ A from-scratch inference engine for
 weights with no quantisation, and an OpenAI-compatible server.
 
 *tenyak = **ten**sor **yak**-shaving: building an entire inference engine just
-to run one model the way I want on my own machine.*
+to run models the way I want on my own machine.*
 
 ## Performance
 
