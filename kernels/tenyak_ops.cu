@@ -770,7 +770,9 @@ extern "C" int ty_norm_gated(const void *x, const void *w, const void *gate, voi
 // The output goes straight into the three q|k|v tensors the delta rule wants,
 // which removes `k_split_cols3`.  The input is left intact (no in-place), and
 // the conv state is advanced by a second, tiny kernel that runs after every
-// read of the old state has finished.
+// read of the old state has finished -- except when T <= TY_CONV_TT (decode,
+// verify): then each thread owns its channels for every row and advances
+// their state itself at the end.
 #define TY_CONV_TT 16
 
 __device__ __forceinline__ int ty_find_group(const int *__restrict__ gs, int n, int t) {
@@ -788,21 +790,23 @@ __global__ void k_conv1d_split3(const bf16 *__restrict__ x, const bf16 *__restri
                                 const int *__restrict__ group_slot,
                                 bf16 *__restrict__ oa, bf16 *__restrict__ ob,
                                 bf16 *__restrict__ oc, int T, int d0, int d1, int d2,
-                                int K, int silu, int n_groups) {
+                                int K, int silu, int n_groups, int fuse_state) {
     pdl_trigger();
-    pdl_wait_launder(x, w, state_base, group_start, group_slot, oa, ob, oc);
     const int C = d0 + d1 + d2;
     const int c = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
+    // the conv weights are constant: load them before waiting on the producer
+    // of x (.cs loads stay above the wait; .nc ones would be sunk below it)
+    float w0[8], w1[8];
+    if (c < C)
+        for (int k = 0; k < K; ++k) {
+            w0[k] = to_f(__ldcs(w + (size_t)c * K + k));
+            w1[k] = to_f(__ldcs(w + (size_t)(c + 1) * K + k));
+        }
+    pdl_wait_launder(x, w, state_base, group_start, group_slot, oa, ob, oc);
     if (c >= C) return;
     const int ta = blockIdx.y * TY_CONV_TT;
     if (ta >= T) return;
     const int tb = min(T, ta + TY_CONV_TT);
-
-    float w0[8], w1[8];
-    for (int k = 0; k < K; ++k) {
-        w0[k] = to_f(w[(size_t)c * K + k]);
-        w1[k] = to_f(w[(size_t)(c + 1) * K + k]);
-    }
     bf16 *dst;
     int dc, dd;
     if (c < d0) { dst = oa; dc = c; dd = d0; }
@@ -851,6 +855,32 @@ __global__ void k_conv1d_split3(const bf16 *__restrict__ x, const bf16 *__restri
         *reinterpret_cast<__nv_bfloat162 *>(dst + (size_t)t * dd + dc) = __floats2bfloat162_rn(a0, a1);
         for (int i = K - 1; i > 0; --i) { h0[i] = h0[i - 1]; h1[i] = h1[i - 1]; }
     }
+    if (!fuse_state) return;
+    // One row block covers every row (T <= TY_CONV_TT), so this thread has done
+    // all the reads of its two channels' old state and can advance it itself
+    // (k_conv1d_state_update, inlined).
+    bf16 *stw = const_cast<bf16 *>(state_base);
+    for (int gg = 0; gg < n_groups; ++gg) {
+        const int s0 = group_start[gg];
+        const int s1 = (gg + 1 < n_groups) ? group_start[gg + 1] : T;
+        bf16 *st = stw + (size_t)group_slot[gg] * C * (K - 1);
+        bf16 n0[8], n1[8];
+        for (int j = 0; j < K - 1; ++j) {
+            const int r = s1 - (K - 1) + j;
+            if (r >= s0) {
+                n0[j] = x[(size_t)r * C + c];
+                n1[j] = x[(size_t)r * C + c + 1];
+            } else {
+                const int idx = (K - 1) - (s0 - r);
+                n0[j] = st[(size_t)c * (K - 1) + idx];
+                n1[j] = st[(size_t)(c + 1) * (K - 1) + idx];
+            }
+        }
+        for (int j = 0; j < K - 1; ++j) {
+            st[(size_t)c * (K - 1) + j] = n0[j];
+            st[(size_t)(c + 1) * (K - 1) + j] = n1[j];
+        }
+    }
 }
 
 // new_state[j] = input at row (end - (K-1) + j), taken from the old state when
@@ -885,9 +915,11 @@ extern "C" int ty_conv1d_split3(const void *x, const void *w, void *state_base,
     const int C = d0 + d1 + d2;
     const int threads = 128;
     dim3 grid((C / 2 + threads - 1) / threads, (T + TY_CONV_TT - 1) / TY_CONV_TT);
+    const int fuse = T <= TY_CONV_TT;
     launch_pdl(k_conv1d_split3, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (const bf16 *)state_base, group_start, group_slot,
-        (bf16 *)a, (bf16 *)b, (bf16 *)c, T, d0, d1, d2, K, silu, n_groups);
+        (bf16 *)a, (bf16 *)b, (bf16 *)c, T, d0, d1, d2, K, silu, n_groups, fuse);
     TY_CHECK(cudaGetLastError());
+    if (fuse) return 0;
     dim3 g2((C + 255) / 256, n_groups);
     launch_pdl(k_conv1d_state_update, dim3(g2), dim3(256), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (bf16 *)state_base, group_start, group_slot, T, C, K, n_groups);
     TY_CHECK(cudaGetLastError());

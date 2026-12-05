@@ -72,6 +72,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <iterator>
+#include <vector>
 
 #define TY_CHECK(expr)                                                       \
     do {                                                                     \
@@ -806,6 +809,238 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
     }
 }
 
+// ------------------------------------------------------------ mma scoring
+//
+// k_qsa_score_tiled computes every (query, head, group) dot with FMAs and a
+// 5-step shuffle reduction: ~2 TFLOP/s, 8 ms per layer at an 8192-row chunk.
+// Here the dots are mma.sync.m16n8k16 (bf16 in, fp32 accumulate): a block
+// owns 64 queries (16 per warp), stages 64 key groups at a time with
+// cp.async (double buffered), and for each head h computes the 16 x 64 tile
+// q_h . k^T; relu and the sum over heads happen in registers in head order
+// 0..3, as upstream's `scores.relu().sum(dim=-2)`.  The products are exact
+// in fp32 either way (bf16 x bf16), so only the fp32 summation order of the
+// 128-wide dot differs from the FMA kernel -- upstream's own fp32 matmul has
+// a third order.  The queries come prepared (rmsnorm + rope, the same
+// arithmetic as the other scorers) from k_qsa_prep_q.
+//
+// A block whose rows span several sequences runs the key loop once per
+// distinct slot and writes only that slot's rows.
+#define QSM_BQ 64
+#define QSM_KG 32  // 64 does not fit sm_121's 99 KB per block
+#define QSM_HQ 4
+#define QSM_D 128
+#define QSM_QS (QSM_HQ * QSM_D + 8)  // query row stride (bf16), 16 B pad
+#define QSM_KS (QSM_D + 8)           // key row stride (bf16), 16 B pad
+
+__device__ __forceinline__ void qsm_ldsm_x4(uint32_t r[4], const bf16 *p) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void qsm_mma(float c[4], const uint32_t a[4], const uint32_t b[2]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ void qsm_cp16(void *dst, const void *src, bool valid) {
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src),
+                 "r"(valid ? 16 : 0));
+}
+
+// qprep[t, h, :] = the bf16 query k_qsa_score_tiled prepares in shared memory
+// (qsa_prepare_query_warp: rmsnorm with the fp64 sum, then rope), one warp per
+// (row, head).  Preparing inside the scorer serialised ~64 of these
+// latency-bound chains per warp and was redone by every group split.
+__global__ __launch_bounds__(QSM_HQ * 32) void k_qsa_prep_q(
+    const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
+    const float *__restrict__ cos_tab, const float *__restrict__ sin_tab,
+    const int *__restrict__ pos, bf16 *__restrict__ qprep, int T, int rotary_dim, float eps) {
+    __shared__ bf16 sh[QSM_HQ][QSM_D];
+    pdl_trigger();
+    pdl_wait_launder(qk_raw, q_norm_w, cos_tab, sin_tab, pos, qprep);
+    const int t = blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (t >= T) return;
+    const bf16 *row = qk_raw + (size_t)t * (QSM_HQ + 1) * QSM_D + (size_t)h * QSM_D;
+    bf16 *qh = sh[h];
+    double acc = 0.0;
+    for (int i = lane; i < QSM_D; i += 32) {
+        const double v = (double)to_f(row[i]);
+        acc = ty_dadd(acc, ty_dmul(v, v));
+    }
+    for (int off = 16; off > 0; off >>= 1) acc = ty_dadd(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+    const float inv = (float)(1.0 / sqrt(acc / (double)QSM_D + (double)eps));
+    for (int i = lane; i < QSM_D; i += 32) {
+        const float v = to_f(row[i]) * inv;
+        qh[i] = to_b(v * (1.0f + to_f(q_norm_w[i])));
+    }
+    __syncwarp();
+    const int half = rotary_dim >> 1;
+    const int p = pos[t];
+    const float *cs = cos_tab + (size_t)p * rotary_dim;
+    const float *sn = sin_tab + (size_t)p * rotary_dim;
+    for (int i = lane; i < half; i += 32) {
+        const float x0 = to_f(qh[i]);
+        const float x1 = to_f(qh[i + half]);
+        qh[i] = to_b(rsub(rmul(x0, cs[i]), rmul(x1, sn[i])));
+        qh[i + half] = to_b(radd(rmul(x1, cs[i + half]), rmul(x0, sn[i + half])));
+    }
+    __syncwarp();
+    bf16 *dst = qprep + ((size_t)t * QSM_HQ + h) * QSM_D;
+    for (int i = lane; i < QSM_D; i += 32) dst[i] = qh[i];
+}
+
+__global__ __launch_bounds__(128) void k_qsa_score_mma(
+    const bf16 *__restrict__ qprep, const bf16 *__restrict__ idx_k_cache,
+    const int *__restrict__ slot, const int *__restrict__ pos, float *__restrict__ scores,
+    int T, int compress_ratio, int max_groups, int nchunks) {
+    extern __shared__ __align__(16) unsigned char qsm_smem[];
+    bf16 *sQ = (bf16 *)qsm_smem;                    // [BQ][QS]
+    bf16 *sK = sQ + QSM_BQ * QSM_QS;                // [2][KG][KS]
+    int *sRow = (int *)(sK + 2 * QSM_KG * QSM_KS);  // [BQ] slot of row (-1 past T)
+    int *sCg = sRow + QSM_BQ;                       // [BQ] visible groups of row
+    int *sSlots = sCg + QSM_BQ;                     // [BQ] distinct slots
+    int *sNs = sSlots + QSM_BQ;                     // [1]
+    // no early trigger: k_qsa_select's blocks would only sit on the SMs
+    pdl_wait_launder(qprep, idx_k_cache, slot, pos, scores);
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tbase = blockIdx.x * QSM_BQ;
+
+    for (int i = tid; i < QSM_BQ; i += 128) {
+        const int t = tbase + i;
+        int s = -1, c = 0;
+        if (t < T) {
+            s = slot[t];
+            c = (pos[t] + 1) / compress_ratio;
+            if (c > max_groups) c = max_groups;
+        }
+        sRow[i] = s;
+        sCg[i] = c;
+    }
+    // the prepared queries (k_qsa_prep_q); rows past T are zero
+    for (int c = tid; c < QSM_BQ * QSM_HQ * QSM_D / 8; c += 128) {
+        const int i = c / (QSM_HQ * QSM_D / 8), ch = c % (QSM_HQ * QSM_D / 8);
+        const int t = tbase + i;
+        qsm_cp16(sQ + (size_t)i * QSM_QS + ch * 8,
+                 qprep + (size_t)(t < T ? t : 0) * QSM_HQ * QSM_D + ch * 8, t < T);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    if (tid == 0) {
+        int ns = 0;
+        for (int i = 0; i < QSM_BQ; ++i) {
+            const int s = sRow[i];
+            if (s < 0) continue;
+            bool seen = false;
+            for (int j = 0; j < ns; ++j) seen |= (sSlots[j] == s);
+            if (!seen) sSlots[ns++] = s;
+        }
+        *sNs = ns;
+    }
+    __syncthreads();
+    const int ns = *sNs;
+    const float inv_sqrt_d = ty_rsqrt((float)QSM_D);
+
+    // this thread's two output rows (mma accumulator layout)
+    const int r0 = warp * 16 + (lane >> 2), r1 = r0 + 8;
+    const int t0 = tbase + r0, t1 = tbase + r1;
+
+    for (int si = 0; si < ns; ++si) {
+        const int s = sSlots[si];
+        int cgmax = 0;
+        for (int i = 0; i < QSM_BQ; ++i)
+            if (sRow[i] == s && sCg[i] > cgmax) cgmax = sCg[i];
+        const int per = (cgmax + nchunks - 1) / nchunks;
+        const int g0 = blockIdx.y * per;
+        const int g1 = min(cgmax, g0 + per);
+        if (g0 >= g1) continue;  // uniform across the block
+        const bool w0 = sRow[r0] == s, w1 = sRow[r1] == s;
+        const int c0 = sCg[r0], c1 = sCg[r1];
+        const bf16 *kbase = idx_k_cache + (size_t)s * max_groups * QSM_D;
+
+        auto load_tile = [&](int gt, int buf) {
+            bf16 *dst = sK + (size_t)buf * QSM_KG * QSM_KS;
+            // KG groups x 16 chunks of 16 B, KG/8 per thread
+#pragma unroll
+            for (int i = 0; i < QSM_KG / 8; ++i) {
+                const int c = i * 128 + tid;
+                const int row = c >> 4, ch = c & 15;
+                const bool ok = gt + row < g1;
+                qsm_cp16(dst + row * QSM_KS + ch * 8,
+                         kbase + (size_t)(ok ? gt + row : g0) * QSM_D + ch * 8, ok);
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+        };
+
+        int buf = 0;
+        load_tile(g0, 0);
+        for (int gt = g0; gt < g1; gt += QSM_KG) {
+            if (gt + QSM_KG < g1) {
+                load_tile(gt + QSM_KG, buf ^ 1);
+                asm volatile("cp.async.wait_group 1;\n" ::);
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::);
+            }
+            __syncthreads();
+            const bf16 *kt = sK + (size_t)buf * QSM_KG * QSM_KS;
+            float sum[QSM_KG / 8][4];
+#pragma unroll
+            for (int n = 0; n < QSM_KG / 8; ++n)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) sum[n][q] = 0.f;
+#pragma unroll
+            for (int h = 0; h < QSM_HQ; ++h) {
+                float acc[QSM_KG / 8][4];
+#pragma unroll
+                for (int n = 0; n < QSM_KG / 8; ++n)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) acc[n][q] = 0.f;
+#pragma unroll
+                for (int ks = 0; ks < QSM_D / 16; ++ks) {
+                    uint32_t af[4];
+                    qsm_ldsm_x4(af, sQ + (size_t)(warp * 16 + (lane & 15)) * QSM_QS + h * QSM_D +
+                                        ks * 16 + (lane >> 4) * 8);
+#pragma unroll
+                    for (int hb = 0; hb < QSM_KG / 16; ++hb) {
+                        uint32_t bfr[4];
+                        qsm_ldsm_x4(bfr, kt + (size_t)(hb * 16 + (lane & 7) + ((lane >> 4) << 3)) * QSM_KS +
+                                             ks * 16 + ((lane >> 3) & 1) * 8);
+                        const uint32_t b0[2] = {bfr[0], bfr[1]}, b1[2] = {bfr[2], bfr[3]};
+                        qsm_mma(acc[2 * hb], af, b0);
+                        qsm_mma(acc[2 * hb + 1], af, b1);
+                    }
+                }
+#pragma unroll
+                for (int n = 0; n < QSM_KG / 8; ++n)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) sum[n][q] += acc[n][q] > 0.f ? acc[n][q] : 0.f;
+            }
+#pragma unroll
+            for (int n = 0; n < QSM_KG / 8; ++n) {
+                const int g = gt + n * 8 + 2 * (lane & 3);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    if (w0 && g + j < g1 && g + j < c0)
+                        scores[(size_t)t0 * max_groups + g + j] = sum[n][j] * inv_sqrt_d;
+                    if (w1 && g + j < g1 && g + j < c1)
+                        scores[(size_t)t1 * max_groups + g + j] = sum[n][2 + j] * inv_sqrt_d;
+                }
+            }
+            __syncthreads();  // the buffer is refilled next iteration
+            buf ^= 1;
+        }
+    }
+}
+
+static inline size_t qsa_score_mma_smem() {
+    return (size_t)QSM_BQ * QSM_QS * sizeof(bf16) + (size_t)2 * QSM_KG * QSM_KS * sizeof(bf16) +
+           (size_t)(3 * QSM_BQ + 1) * sizeof(int);
+}
+
 // block-wide integer max; `sw` must have at least 32 ints.
 __device__ __forceinline__ int block_max_int(int v, int *sw, int nwarps, int tid,
                                               int lane, int warp) {
@@ -1124,14 +1359,20 @@ static void qsa_selfcheck_compare_idx(const int *ref, const int *got, size_t n, 
     }
 }
 
-extern "C" int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *bytes) {
-    if (!bytes) return -1;
-    *bytes = (size_t)T * (size_t)max_groups * sizeof(float) + (size_t)S * 3 * sizeof(int);
-    return 0;
+// scores [T, max_groups] fp32 | slot map S*3 ints | (256-aligned) prepared
+// queries for the mma scorer, [T, QSM_HQ, QSM_D] bf16
+static inline size_t ty_qsa_qprep_offset(int T, int S, int max_groups) {
+    const size_t b = (size_t)T * (size_t)max_groups * sizeof(float) + (size_t)S * 3 * sizeof(int);
+    return (b + 255) & ~(size_t)255;
+}
+static inline size_t ty_qsa_indexer_workspace_bytes(int T, int S, int max_groups) {
+    return ty_qsa_qprep_offset(T, S, max_groups) + (size_t)T * QSM_HQ * QSM_D * sizeof(bf16);
 }
 
-static inline size_t ty_qsa_indexer_workspace_bytes(int T, int S, int max_groups) {
-    return (size_t)T * (size_t)max_groups * sizeof(float) + (size_t)S * 3 * sizeof(int);
+extern "C" int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *bytes) {
+    if (!bytes) return -1;
+    *bytes = ty_qsa_indexer_workspace_bytes(T, S, max_groups);
+    return 0;
 }
 
 extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
@@ -1278,7 +1519,46 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         }
     }
 
-    if (!tiled_ok) {
+    static int qsa_mma_scorer = -1;
+    if (qsa_mma_scorer < 0) {
+        const char *e = getenv("TENYAK_QSA_SCORER");
+        qsa_mma_scorer = (e && (strcmp(e, "tiled") == 0 || strcmp(e, "old") == 0)) ? 0 : 1;
+    }
+    const bool mma_ok = tiled_ok && qsa_mma_scorer && T >= QSM_BQ && Hq_idx == QSM_HQ &&
+                        D_idx == QSM_D && rotary_dim <= D_idx;
+    if (mma_ok) {
+        // 64 queries per block; split the groups so the grid is ~512 blocks
+        const int nq = (T + QSM_BQ - 1) / QSM_BQ;
+        int mchunk = (int)(((long long)512 + nq - 1) / nq);
+        int max_mchunk = cg_max / QSM_KG;
+        if (max_mchunk < 1) max_mchunk = 1;
+        if (mchunk > max_mchunk) mchunk = max_mchunk;
+        if (mchunk < 1) mchunk = 1;
+        {
+            static int fc = -2;
+            if (fc == -2) {
+                const char *e = getenv("TENYAK_QSA_MMA_CHUNK");
+                fc = e ? atoi(e) : -1;
+            }
+            if (fc > 0) mchunk = fc;
+        }
+        const size_t msmem = qsa_score_mma_smem();
+        static bool mattr = false;
+        if (!mattr) {
+            TY_CHECK(cudaFuncSetAttribute(k_qsa_score_mma,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)msmem));
+            mattr = true;
+        }
+        bf16 *qprep = (bf16 *)((char *)workspace + ty_qsa_qprep_offset(T, S, max_groups));
+        launch_pdl(k_qsa_prep_q, dim3(T), dim3(QSM_HQ * 32), 0, (cudaStream_t)(st),
+                   (const bf16 *)qk_raw, (const bf16 *)q_norm_w, cos_tab, sin_tab, pos, qprep, T,
+                   rotary_dim, eps);
+        TY_CHECK(cudaGetLastError());
+        launch_pdl(k_qsa_score_mma, dim3(nq, mchunk), dim3(128), msmem, (cudaStream_t)(st),
+                   (const bf16 *)qprep, (const bf16 *)idx_k_cache, slot, pos, scores, T,
+                   compress_ratio, max_groups, mchunk);
+        TY_CHECK(cudaGetLastError());
+    } else if (!tiled_ok) {
         launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
             sin_tab, slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio,
             max_groups, nchunks, eps);
@@ -1389,6 +1669,67 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             TY_CHECK(cudaMemcpy(ib, out_idx, ni * sizeof(int), cudaMemcpyDeviceToHost));
             qsa_selfcheck_compare(sa, sb, ns, T, max_groups);
             qsa_selfcheck_compare_idx(ia, ib, ni, T, idx_width);
+            if (mma_ok) {
+                // Which scorer's top groups are closer to the exact ones?  For
+                // rows whose selections differ, score every visible group in
+                // fp64 from the same prepared query and keys and compare each
+                // scorer's top-`group_budget` set against the exact one.
+                const bf16 *qprep_d = (const bf16 *)((const char *)workspace + ty_qsa_qprep_offset(T, S, max_groups));
+                std::vector<bf16> hq((size_t)T * QSM_HQ * QSM_D);
+                std::vector<int> hslot(T), hpos(T);
+                TY_CHECK(cudaMemcpy(hq.data(), qprep_d, hq.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+                TY_CHECK(cudaMemcpy(hslot.data(), slot, T * sizeof(int), cudaMemcpyDeviceToHost));
+                TY_CHECK(cudaMemcpy(hpos.data(), pos, T * sizeof(int), cudaMemcpyDeviceToHost));
+                std::vector<bf16> hk((size_t)max_groups * QSM_D);
+                int cur_slot = -1, rows = 0;
+                long long miss_a = 0, miss_b = 0;
+                for (int t = 0; t < T && rows < 256; ++t) {
+                    if (memcmp(ia + (size_t)t * idx_width, ib + (size_t)t * idx_width, idx_width * sizeof(int)) == 0) continue;
+                    int cg = (hpos[t] + 1) / compress_ratio;
+                    if (cg > max_groups) cg = max_groups;
+                    if (cg <= group_budget) continue;
+                    if (hslot[t] != cur_slot) {
+                        cur_slot = hslot[t];
+                        TY_CHECK(cudaMemcpy(hk.data(), (const bf16 *)idx_k_cache + (size_t)cur_slot * max_groups * QSM_D,
+                                            hk.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+                    }
+                    std::vector<double> ex(cg);
+                    for (int g = 0; g < cg; ++g) {
+                        double sc = 0.0;
+                        for (int h = 0; h < QSM_HQ; ++h) {
+                            double d = 0.0;
+                            for (int i = 0; i < QSM_D; ++i)
+                                d += (double)__bfloat162float(hq[((size_t)t * QSM_HQ + h) * QSM_D + i]) *
+                                     (double)__bfloat162float(hk[(size_t)g * QSM_D + i]);
+                            sc += d > 0 ? d : 0;
+                        }
+                        ex[g] = sc;
+                    }
+                    auto top = [&](auto key) {
+                        std::vector<int> o(cg);
+                        for (int g = 0; g < cg; ++g) o[g] = g;
+                        std::stable_sort(o.begin(), o.end(), [&](int x, int y) { return key(x) > key(y); });
+                        o.resize(group_budget);
+                        std::sort(o.begin(), o.end());
+                        return o;
+                    };
+                    const auto te = top([&](int g) { return ex[g]; });
+                    const auto ta = top([&](int g) { return (double)sa[(size_t)t * max_groups + g]; });
+                    const auto tb = top([&](int g) { return (double)sb[(size_t)t * max_groups + g]; });
+                    auto miss = [&](const std::vector<int> &x) {
+                        std::vector<int> d;
+                        std::set_difference(x.begin(), x.end(), te.begin(), te.end(), std::back_inserter(d));
+                        return (long long)d.size();
+                    };
+                    miss_a += miss(ta);
+                    miss_b += miss(tb);
+                    ++rows;
+                }
+                fprintf(stderr,
+                        "[tenyak] qsa selfcheck exact (fp64) top-%d over %d differing rows: "
+                        "FMA scorer %lld groups off, mma scorer %lld groups off\n",
+                        group_budget, rows, miss_a, miss_b);
+            }
         }
         free(sa);
         free(sb);
