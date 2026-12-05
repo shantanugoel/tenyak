@@ -260,6 +260,13 @@ impl Api {
             "steps": s.steps.load(Ordering::Relaxed),
             "rows": s.rows.load(Ordering::Relaxed),
             "failed_requests": s.failed.load(Ordering::Relaxed),
+            "prefix_cache": {
+                "enabled": self.worker.info().prefix_checkpoints.is_some(),
+                "hits": s.prefix_hits.load(Ordering::Relaxed),
+                "misses": s.prefix_misses.load(Ordering::Relaxed),
+                "cached_tokens": s.prefix_cached_tokens.load(Ordering::Relaxed),
+                "prompt_tokens": s.prefix_prompt_tokens.load(Ordering::Relaxed),
+            },
         });
         conn.send(&Response::json(200, &body))
     }
@@ -637,6 +644,7 @@ impl Api {
             reasoning,
             completion_tokens,
             token_ids,
+            cached_tokens,
             ..
         } = events
         else {
@@ -668,11 +676,7 @@ impl Api {
                 "message": message,
                 "finish_reason": finish_reason,
             }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            },
+            "usage": usage(prompt_tokens, completion_tokens, cached_tokens),
         });
         conn.send(&Response::json(200, &body))
     }
@@ -716,6 +720,7 @@ impl Api {
             .unwrap_or(false);
         let prompt_tokens = req.prompt_tokens;
         let mut completion_tokens = 0usize;
+        let mut cached = 0usize;
         loop {
             let ev = match self.next_event(conn, id, &rx) {
                 Next::Event(ev) => ev,
@@ -751,8 +756,10 @@ impl Api {
                     tool_text,
                     content,
                     reasoning,
+                    cached_tokens,
                 } => {
                     completion_tokens = n;
+                    cached = cached_tokens;
                     let mut finish_reason = finish.as_openai();
                     // Content after a `<tool_call>` was held back: it is either
                     // tool calls, sent now as one delta, or (if it does not
@@ -790,11 +797,7 @@ impl Api {
                 "created": self.created,
                 "model": self.model_id,
                 "choices": [],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                },
+                "usage": usage(prompt_tokens, completion_tokens, cached),
             });
             conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
         }
@@ -818,6 +821,7 @@ impl Api {
             finish,
             content,
             completion_tokens,
+            cached_tokens,
             ..
         } = events
         else {
@@ -834,11 +838,7 @@ impl Api {
                 "logprobs": Value::Null,
                 "finish_reason": finish.as_openai(),
             }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            },
+            "usage": usage(prompt_tokens, completion_tokens, cached_tokens),
         });
         conn.send(&Response::json(200, &body))
     }
@@ -864,6 +864,7 @@ impl Api {
             .and_then(|o| o.include_usage)
             .unwrap_or(false);
         let mut completion_tokens = 0usize;
+        let mut cached = 0usize;
         loop {
             let ev = match self.next_event(conn, id, &rx) {
                 Next::Event(ev) => ev,
@@ -894,8 +895,9 @@ impl Api {
                     conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
                 }
                 GenEvent::Token { .. } => {}
-                GenEvent::Done { finish, completion_tokens: n, .. } => {
+                GenEvent::Done { finish, completion_tokens: n, cached_tokens, .. } => {
                     completion_tokens = n;
+                    cached = cached_tokens;
                     let body = json!({
                         "id": id_str,
                         "object": "text_completion",
@@ -932,11 +934,7 @@ impl Api {
                 "created": self.created,
                 "model": self.model_id,
                 "choices": [],
-                "usage": {
-                    "prompt_tokens": req.prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": req.prompt_tokens + completion_tokens,
-                },
+                "usage": usage(req.prompt_tokens, completion_tokens, cached),
             });
             conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
         }
@@ -1572,6 +1570,17 @@ impl CompletionRequest {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// The `usage` object: OpenAI's, with the prompt tokens the prefix cache
+/// reused in `prompt_tokens_details.cached_tokens`.
+fn usage(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Value {
+    json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "prompt_tokens_details": { "cached_tokens": cached_tokens },
+    })
+}
 
 pub fn error(status: u16, kind: &str, message: &str) -> Response {
     Response::json(

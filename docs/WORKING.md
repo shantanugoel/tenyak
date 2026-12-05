@@ -269,6 +269,7 @@ accept lengths came out ~1 token/step too high.
 | `TENYAK_QSA_TC_SELFCHECK=N` | off | TC attention, compacted vs uncompacted |
 | `TENYAK_QSA_ATTN_SELFCHECK=N` | off | TC attention vs the FMA `k_qsa_attn` |
 | `TENYAK_GDN_CHUNK2` | on | `0` uses the older GDN chunk kernel |
+| `TENYAK_RESET_POISON` | off | verification: a slot reset fills the KV rows and pooled indexer keys with NaN (`1`), or every state buffer (`all`, the control); output must not change with `1` |
 
 The QSA attention writes its output over `q` (in place); any self-check that
 re-runs it must copy `q` first.
@@ -328,6 +329,7 @@ re-runs it must copy `q` first.
 | `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
 | `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
 | `TENYAK_DFLASH=models/dflash2 schedcheck <real> --spec-only` | PASS: MTP k=1/3/7 and DFlash2, greedy and sampled, identical to plain decoding |
+| `prefixcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: prefix-cache hits bit-identical to cold runs split alike, negative controls caught, speculation after hits == plain |
 | `forwardcheck` tiny, un-injected | 68/68 |
 | `forwardcheck` real 40-layer, un-injected | 653/653 |
 | `mtpcheck` tiny / real | 23/23 each |

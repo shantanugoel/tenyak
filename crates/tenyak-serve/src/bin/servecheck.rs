@@ -25,6 +25,7 @@ struct Observed {
     tokens: Vec<u32>,
     finish: Option<FinishReason>,
     finished_tokens: Vec<u32>,
+    cached: Option<usize>,
 }
 
 /// A hook that samples greedily (so its output must equal the scheduler's own
@@ -64,6 +65,10 @@ impl RequestHooks for Recording {
         let mut o = self.seen.lock().unwrap();
         o.finish = Some(reason);
         o.finished_tokens = tokens.to_vec();
+    }
+
+    fn on_admit(&mut self, cached: usize) {
+        self.seen.lock().unwrap().cached = Some(cached);
     }
 }
 
@@ -288,6 +293,53 @@ fn main() {
         "a cancelled queued request is no longer active",
         !sched.is_active(b),
         format!("is_active(b) = {}", sched.is_active(b)),
+    );
+
+    // ---- 9. prefix cache: a request cancelled mid-prefill leaves its slot
+    // holding exactly what it fed, frees it, and the next request resumes there
+    drop(sched); // one engine at a time: the real model fits only once
+    let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+    sched.enable_prefix_cache(Default::default()).expect("prefix cache");
+    let long = prompt(6, 60, vocab);
+    let seen = Arc::new(Mutex::new(Observed::default()));
+    let rec = |seen: &Arc<Mutex<Observed>>| -> Option<Box<dyn RequestHooks>> {
+        Some(Box::new(Recording { seen: seen.clone(), stop_after: None, wrong: false }))
+    };
+    let id = sched.submit_with(long.clone(), 4, Vec::new(), None, rec(&seen)).expect("submit");
+    sched.step().expect("step");
+    sched.step().expect("step");
+    sched.cancel(id);
+    sched.step().expect("step after cancel");
+    let slots_free = (0..SLOTS).all(|s| !sched.engine().state.in_use[s]);
+    let held: Vec<(usize, Vec<u32>, bool)> = (0..SLOTS)
+        .filter_map(|s| sched.prefix_cache().unwrap().entry(s).map(|e| (sched.engine().state.seq_len[s], e.tokens, e.valid)))
+        .filter(|e| !e.1.is_empty())
+        .collect();
+    let fed_ok = held.len() == 1 && held[0].2 && held[0].0 == held[0].1.len() && held[0].1[..] == long[..held[0].0]
+        && held[0].0 > 0 && held[0].0 < long.len();
+    check(
+        "prefix cache: a request cancelled mid-prefill leaves its slot holding exactly the fed tokens",
+        sched.is_idle() && slots_free && fed_ok && seen.lock().unwrap().finish == Some(FinishReason::Cancelled),
+        format!("idle {}, slots free {slots_free}, held {:?}", sched.is_idle(), held.iter().map(|h| (h.0, h.1.len(), h.2)).collect::<Vec<_>>()),
+    );
+    // control: the same prompt resumes there and reports it as cached; then
+    // more requests than slots all run (no slot leaked)
+    let seen2 = Arc::new(Mutex::new(Observed::default()));
+    sched.submit_with(long.clone(), 4, Vec::new(), None, rec(&seen2)).expect("submit");
+    for k in 0..SLOTS + 1 {
+        sched.submit(prompt(20 + k, 9, vocab), 3);
+    }
+    while !sched.is_idle() {
+        sched.step().expect("step");
+    }
+    let cached = seen2.lock().unwrap().cached;
+    let want = held.first().map(|h| h.0);
+    let stats = sched.prefix_cache().unwrap().stats();
+    check(
+        "prefix cache: the same prompt resumes where the cancelled one stopped, and every slot is reused",
+        cached.is_some() && cached == want && stats.hits >= 1 && stats.misses >= 1
+            && (0..SLOTS).all(|s| !sched.engine().state.in_use[s]),
+        format!("cached {cached:?} (fed {want:?}), {} hits, {} misses", stats.hits, stats.misses),
     );
 
     if failures == 0 {

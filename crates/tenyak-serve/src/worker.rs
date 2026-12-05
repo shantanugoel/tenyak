@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::{Engine, Scheduler};
 use tenyak_tokenizer::Tokenizer;
 
@@ -41,6 +42,8 @@ pub struct EngineConfig {
     pub prefill_chunk: usize,
     /// Build the vision tower, for this many patches at most.
     pub vision_max_patches: Option<usize>,
+    /// The prefix cache with this many snapshots per slot; `None`: off.
+    pub prefix_checkpoints: Option<usize>,
 }
 
 /// What the engine thread reports back once it is up.
@@ -51,6 +54,11 @@ pub struct EngineInfo {
     pub max_len: usize,
     pub slots: usize,
     pub has_vision: bool,
+    /// Snapshots per slot of the prefix cache, when it is on.
+    pub prefix_checkpoints: Option<usize>,
+    /// Device bytes of one prefix-cache snapshot and of the whole pool.
+    pub prefix_snapshot_bytes: usize,
+    pub prefix_pool_bytes: usize,
 }
 
 /// Counters the HTTP layer reads without locking anything.
@@ -60,6 +68,12 @@ pub struct WorkerStats {
     pub rows: AtomicU64,
     pub active: AtomicUsize,
     pub failed: AtomicU64,
+    /// Prefix cache: admissions that reused state, that did not, prompt
+    /// tokens reused and prompt tokens admitted.
+    pub prefix_hits: AtomicU64,
+    pub prefix_misses: AtomicU64,
+    pub prefix_cached_tokens: AtomicU64,
+    pub prefix_prompt_tokens: AtomicU64,
 }
 
 /// A handle to the engine thread.  Dropping it stops the thread.
@@ -168,14 +182,24 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     if engine.enable_dflash_from_env()? {
         eprintln!("[tenyak] DFlash2 drafter on (block {})", engine.dflash.as_ref().map_or(0, |d| d.block));
     }
-    let info = EngineInfo {
+    let mut info = EngineInfo {
         vocab: engine.cfg.vocab_size,
         eos: engine.eos() as u32,
         max_len: engine.state.max_len,
         slots: engine.state.slots,
         has_vision: engine.vision().is_some(),
+        prefix_checkpoints: cfg.prefix_checkpoints,
+        prefix_snapshot_bytes: 0,
+        prefix_pool_bytes: 0,
     };
-    let sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
+    let mut sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
+    if let Some(n) = cfg.prefix_checkpoints {
+        sched.enable_prefix_cache(PrefixConfig { checkpoints: n, ..PrefixConfig::default() })?;
+        let pc = sched.prefix_cache_mut().expect("just enabled");
+        pc.set_log(true);
+        info.prefix_snapshot_bytes = pc.snapshot_bytes();
+        info.prefix_pool_bytes = pc.device_bytes();
+    }
     Ok((sched, info))
 }
 
@@ -218,6 +242,13 @@ fn run(
             Ok(report) => {
                 stats.steps.fetch_add(1, Ordering::Relaxed);
                 stats.rows.fetch_add(report.rows as u64, Ordering::Relaxed);
+                if let Some(p) = sched.prefix_cache() {
+                    let p = p.stats();
+                    stats.prefix_hits.store(p.hits, Ordering::Relaxed);
+                    stats.prefix_misses.store(p.misses, Ordering::Relaxed);
+                    stats.prefix_cached_tokens.store(p.cached_tokens, Ordering::Relaxed);
+                    stats.prefix_prompt_tokens.store(p.prompt_tokens, Ordering::Relaxed);
+                }
                 for id in report.finished {
                     active.remove(&id);
                 }

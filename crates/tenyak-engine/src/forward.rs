@@ -111,6 +111,18 @@ pub(crate) struct MropeSpan {
 /// in `(channel, temporal, patch_h, patch_w)` order.  `grid` is that image's
 /// `(t, h, w)` patch grid.  The engine does not implement the processor; see
 /// `crate::vision`'s module docs.
+/// How much of a slot's state [`Engine::claim_sequence`] clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotReset {
+    /// Everything, as [`Engine::new_sequence`] does.
+    All,
+    /// Only what is not addressed by position (see
+    /// [`crate::state::StatePool::reset_slot_state`]).
+    State,
+    /// Nothing: the slot resumes where it was (a prefix-cache hit).
+    Keep,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageInput {
     pub pixel_values: Vec<f32>,
@@ -225,6 +237,11 @@ pub struct Engine {
     pub(crate) spec_rec: Option<crate::mtp::SpecRecord>,
     /// Whether the next forward records into `spec_rec`.
     pub(crate) recording: bool,
+    /// A speculative step that stops its sequence still rolls back to the
+    /// committed rows and syncs the MTP head, so the slot's state is the
+    /// state after exactly the fed tokens (the prefix cache resumes from it).
+    /// Off: the state is left as the verify left it, the slot being freed.
+    pub spec_settle: bool,
 }
 
 impl Drop for Engine {
@@ -499,6 +516,7 @@ impl Engine {
             spec_rec: None,
             dflash: None,
             recording: false,
+            spec_settle: false,
         })
     }
 
@@ -960,6 +978,39 @@ impl Engine {
     /// `slot` again without calling `new_sequence`.
     pub fn free_sequence(&mut self, slot: usize) {
         self.state.free_slot(slot);
+    }
+
+    /// Start a sequence in a chosen free slot (the prefix cache's admission),
+    /// clearing as much of its state as `reset` says.
+    pub fn claim_sequence(&mut self, slot: usize, reset: SlotReset) -> Result<(), String> {
+        if slot >= self.state.slots {
+            return Err(format!("slot {slot} out of range {}", self.state.slots));
+        }
+        self.state.claim_slot(slot, self.eos(), reset == SlotReset::Keep)?;
+        match reset {
+            SlotReset::All => {
+                self.state.reset_slot(slot)?;
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.reset_slot(slot)?;
+                }
+            }
+            SlotReset::State => {
+                self.state.reset_slot_state(slot)?;
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.reset_slot_state(slot)?;
+                }
+            }
+            SlotReset::Keep => return Ok(()),
+        }
+        self.mrope_spans[slot].clear();
+        self.last_rows[slot] = 0;
+        Ok(())
+    }
+
+    /// Release a slot but keep its length and state, so the prefix cache can
+    /// resume it ([`Engine::claim_sequence`] with [`SlotReset::Keep`]).
+    pub fn release_sequence(&mut self, slot: usize) {
+        self.state.in_use[slot] = false;
     }
 
     /// Run `tokens` for the sequence in `slot` and return the logits of the

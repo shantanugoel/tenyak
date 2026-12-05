@@ -315,6 +315,21 @@ impl StatePool {
         Some(slot)
     }
 
+    /// Take `slot` for a new sequence.  With `keep`, the slot's length and
+    /// n-gram context stay as they are (a prefix-cache hit resumes from
+    /// them); otherwise they start over as in [`StatePool::alloc_slot`].
+    pub fn claim_slot(&mut self, slot: usize, eos: u64, keep: bool) -> Result<(), String> {
+        if self.in_use[slot] {
+            return Err(format!("slot {slot} is in use"));
+        }
+        self.in_use[slot] = true;
+        if !keep {
+            self.seq_len[slot] = 0;
+            self.ngram_ctx[slot] = vec![eos; self.ngram_ctx[slot].len()];
+        }
+        Ok(())
+    }
+
     pub fn free_slot(&mut self, slot: usize) {
         self.in_use[slot] = false;
         self.seq_len[slot] = 0;
@@ -322,19 +337,50 @@ impl StatePool {
 
     /// Zero one slot's device state, so a reused slot never inherits the
     /// previous sequence's recurrence, conv history, KV or indexer tables.
+    ///
+    /// `TENYAK_RESET_POISON=1` (verification only) fills the positional
+    /// buffers (KV rows, pooled indexer keys) with bf16 NaN instead of
+    /// zeros: a kernel that read a row at or past `kv_len` / `ngroups` would
+    /// then turn the logits into NaN.  That is how
+    /// [`StatePool::reset_slot_state`] (which leaves those buffers alone) was
+    /// shown to be enough.  `TENYAK_RESET_POISON=all` poisons every buffer,
+    /// the control that shows the poison does reach the logits when read.
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
-        for l in self.layered() {
+        for (i, l) in self.layered().iter().enumerate() {
             if l.per == 0 || l.layers == 0 {
                 continue;
             }
+            let value = if reset_poison(POSITIONAL.contains(&i)) { 0xFF } else { 0 };
             for layer in 0..l.layers {
                 let p = l.at(layer, slot);
-                memset(p, 0, l.per).map_err(|e| format!("reset slot {slot}: {e}"))?;
+                memset(p, value, l.per).map_err(|e| format!("reset slot {slot}: {e}"))?;
             }
         }
         for layer in 0..self.kv_len.layers {
             let p = self.kv_len.at(layer, slot);
             memset(p, 0, 4).map_err(|e| format!("reset kv_len: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Zero only the parts of one slot's state that are not addressed by
+    /// position: the DeltaNet recurrence and conv history, the PLE conv, the
+    /// indexer tail and group counters, and `kv_len`.  The KV rows and the
+    /// pooled indexer keys are left as they are: every kernel reads them only
+    /// below `kv_len` / `ngroups` (checked with `TENYAK_RESET_POISON`), and a
+    /// new sequence overwrites each row before it reads it.  At 128k this
+    /// skips a 2.6 GiB memset per slot.
+    pub fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
+        for (i, l) in self.layered().iter().enumerate() {
+            if l.per == 0 || l.layers == 0 || POSITIONAL.contains(&i) {
+                continue;
+            }
+            for layer in 0..l.layers {
+                memset(l.at(layer, slot), 0, l.per).map_err(|e| format!("reset slot {slot}: {e}"))?;
+            }
+        }
+        for layer in 0..self.kv_len.layers {
+            memset(self.kv_len.at(layer, slot), 0, 4).map_err(|e| format!("reset kv_len: {e}"))?;
         }
         Ok(())
     }
@@ -346,7 +392,7 @@ impl StatePool {
     /// compression-group bookkeeping.  The KV cache is not among them — its
     /// rows are addressed by position, so a rejected row is simply
     /// overwritten by the next write.
-    fn pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+    pub(crate) fn pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         let mut v: Vec<(*mut c_void, usize)> = Vec::new();
         for l in 0..self.gdn_state.layers {
             v.push((self.gdn_state.at(l, slot), self.gdn_state.per));
@@ -448,11 +494,27 @@ impl StatePool {
     }
 }
 
+/// Indices into [`StatePool::layered`] of the buffers addressed by position
+/// (KV rows, pooled indexer keys): a cut-back leaves them as they are.
+const POSITIONAL: [usize; 3] = [2, 3, 4];
+
+/// `TENYAK_RESET_POISON`: see [`StatePool::reset_slot`].  `1` poisons the
+/// positional buffers, `all` (the control) every buffer.
+pub(crate) fn reset_poison(positional: bool) -> bool {
+    static P: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let level = *P.get_or_init(|| match std::env::var("TENYAK_RESET_POISON").as_deref() {
+        Ok("1") => 1,
+        Ok("all") => 2,
+        _ => 0,
+    });
+    level == 2 || (level == 1 && positional)
+}
+
 /// `cudaMemcpyDeviceToDevice`.
 const MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
 /// Copy `bytes` from one device range to another.
-fn copy_device_to_device(
+pub(crate) fn copy_device_to_device(
     stream: &Stream,
     dst: *mut c_void,
     src: *mut c_void,

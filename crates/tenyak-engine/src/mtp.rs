@@ -129,18 +129,29 @@ impl MtpState {
             + self.kv_len.bytes()
     }
 
-    /// Zero one slot's head state.
+    /// Zero one slot's head state (`TENYAK_RESET_POISON`: see
+    /// [`crate::state::StatePool::reset_slot`]).
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
-        for l in [
-            &self.kv_k,
-            &self.kv_v,
-            &self.idx_k,
-            &self.idx_tail,
-            &self.idx_tail_pos,
-            &self.idx_tail_len,
-            &self.idx_ngroups,
-            &self.kv_len,
+        for (l, positional) in [
+            (&self.kv_k, true),
+            (&self.kv_v, true),
+            (&self.idx_k, true),
+            (&self.idx_tail, false),
+            (&self.idx_tail_pos, false),
+            (&self.idx_tail_len, false),
+            (&self.idx_ngroups, false),
+            (&self.kv_len, false),
         ] {
+            let value = if crate::state::reset_poison(positional) { 0xFF } else { 0 };
+            tenyak_cuda::memset(l.at(0, slot), value, l.per).map_err(|e| format!("mtp reset: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// [`MtpState::reset_slot`] without the positional buffers (KV rows,
+    /// pooled indexer keys); see [`crate::state::StatePool::reset_slot_state`].
+    pub fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
+        for l in [&self.idx_tail, &self.idx_tail_pos, &self.idx_tail_len, &self.idx_ngroups, &self.kv_len] {
             tenyak_cuda::memset(l.at(0, slot), 0, l.per).map_err(|e| format!("mtp reset: {e}"))?;
         }
         Ok(())
@@ -257,6 +268,36 @@ impl MtpHead {
         .map_err(|e| format!("mtp reset sample: {e}"))?;
         self.rows[slot] = 0;
         Ok(())
+    }
+
+    /// [`MtpHead::reset_slot`] without the positional buffers (see
+    /// [`crate::state::StatePool::reset_slot_state`]).
+    pub fn reset_slot_state(&mut self, slot: usize) -> Result<(), String> {
+        self.state.reset_slot_state(slot)?;
+        for (buf, n) in [(&self.last_multi, self.hdim * 2), (&self.last_sample, self.h * 2)] {
+            tenyak_cuda::memset(unsafe { buf.as_ptr().add(slot * n) }, 0, n)
+                .map_err(|e| format!("mtp reset: {e}"))?;
+        }
+        self.rows[slot] = 0;
+        Ok(())
+    }
+
+    /// The device pieces of one slot's head state that are not addressed by
+    /// position: the indexer tail, tail positions, tail length, group count
+    /// and `kv_len`, then the last row's `multi_hidden` and `sample_hidden`.
+    /// A prefix-cache snapshot saves these next to the trunk's.
+    pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        let st = self.slot_state(slot);
+        let l = self.snap_layout;
+        vec![
+            (st.idx_tail, l[0]),
+            (st.idx_tail_pos as *mut c_void, l[1]),
+            (st.idx_tail_len as *mut c_void, l[2]),
+            (st.idx_ngroups as *mut c_void, l[3]),
+            (st.kv_len as *mut c_void, l[4]),
+            (unsafe { self.last_multi.as_ptr().add(slot * self.hdim * 2) }, self.hdim * 2),
+            (unsafe { self.last_sample.as_ptr().add(slot * self.h * 2) }, self.h * 2),
+        ]
     }
 
     /// The head's QSA state for one slot.
@@ -1123,7 +1164,7 @@ impl Engine {
             }
         }
         let accepted = out.len() - 1;
-        if stopped {
+        if stopped && !self.spec_settle {
             if let Some(t) = self.spec_timing.as_mut() {
                 t.draft_s += draft_s;
                 t.verify_s += verify_s;
@@ -1484,6 +1525,9 @@ impl Engine {
         // ---- roll back -----------------------------------------------------
         let t_roll = std::time::Instant::now();
         let mut segs: Vec<crate::forward::ReplaySeg> = Vec::new();
+        // with `spec_settle`, a stopped sequence is settled like the others
+        let settle = self.spec_settle;
+        let stopped: Vec<bool> = stopped.into_iter().map(|s| s && !settle).collect();
         for (j, q) in seqs.iter().enumerate() {
             let acc = steps[j].accepted;
             if stopped[j] || acc == q.drafts.len() {

@@ -41,6 +41,8 @@ pub const WINDOW: usize = 2048;
 const RING: usize = WINDOW + 64;
 /// bf16 per ring position per layer: k heads then v heads (2 x 2 x 128).
 const KVROW: usize = 512;
+/// Bytes of one slot's context ring.
+pub const RING_BYTES: usize = NL * RING * KVROW * 2;
 pub const MAX_BLOCK: usize = 8;
 const NSPLIT: usize = 8;
 /// The target layers whose attention input is tapped.
@@ -241,6 +243,13 @@ impl DflashDraft {
 
     fn cache_layer(&self, slot: usize, l: usize) -> *const c_void {
         unsafe { (self.cache.as_ptr() as *const u8).add(((slot * NL + l) * RING * KVROW) * 2) as *const c_void }
+    }
+
+    /// One slot's context ring (`[NL][RING][KVROW]` bf16, contiguous).  A
+    /// prefix-cache snapshot saves it, so a resume after a cut-back of more
+    /// than `RING - WINDOW` positions drafts from the right context.
+    pub(crate) fn ring(&self, slot: usize) -> (*mut c_void, usize) {
+        (self.cache_layer(slot, 0) as *mut c_void, RING_BYTES)
     }
 
     pub fn device_bytes(&self) -> usize {

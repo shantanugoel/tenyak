@@ -235,6 +235,37 @@ def run(base):
         "messages": user("x", {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,aGVsbG8="}}), **no_think})
     check("refused: a data URL that is not a video", s == 400, str(r)[:150])
 
+    # ---- prefix cache --------------------------------------------------------
+    # turn 2 of a chat (the previous turn sent back as the client got it)
+    # resumes from turn 1's slot: at least the whole turn-1 prompt is reused
+    doc = open(os.path.join(ROOT, "refdata/prompts/essay.txt")).read()[:14000]
+    t1 = [{"role": "user", "content": doc + "\n\nIn one sentence, what is this essay about?"}]
+    s, r1 = call(base, "/v1/chat/completions", {"messages": t1, "max_tokens": 1024, "temperature": 0})
+    u1 = r1.get("usage", {}) if s == 200 else {}
+    check("usage.prompt_tokens_details.cached_tokens is reported",
+          s == 200 and "cached_tokens" in u1.get("prompt_tokens_details", {}), json.dumps(u1))
+    m1 = r1["choices"][0]["message"] if s == 200 else {}
+    t2 = t1 + [{"role": "assistant", "content": m1.get("content"), "reasoning_content": m1.get("reasoning_content")},
+               {"role": "user", "content": "Now say it in five words."}]
+    s, ch = call(base, "/v1/chat/completions", {"messages": t2, "max_tokens": 1024, "temperature": 0, "stream": True,
+                                                "stream_options": {"include_usage": True}}, stream=True)
+    u2 = ([c["usage"] for c in ch if c.get("usage")] or [{}])[-1] if s == 200 else {}
+    cached = u2.get("prompt_tokens_details", {}).get("cached_tokens", -1)
+    check("the next turn resumes at least at the end of the previous prompt (streamed usage)",
+          s == 200 and cached >= u1.get("prompt_tokens", 1 << 30) and cached < u2.get("prompt_tokens", 0),
+          f"turn 1: {u1.get('prompt_tokens')} prompt + {u1.get('completion_tokens')} completion tokens; "
+          f"turn 2: {cached} of {u2.get('prompt_tokens')} cached")
+    # another document shares no cache point with anything sent before
+    other = open(os.path.join(ROOT, "refdata/prompts/essay.txt")).read()[20000:24000]
+    s, r = call(base, "/v1/completions", {"prompt": other, "max_tokens": 4, "temperature": 0})
+    c3 = r.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", -1) if s == 200 else -1
+    check("an unrelated prompt reuses nothing (completions usage)", s == 200 and c3 == 0, json.dumps(r.get("usage")))
+    s, h = call(base, "/health", key=None)
+    pc = h.get("prefix_cache", {}) if s == 200 else {}
+    check("/health counts prefix-cache hits and misses",
+          pc.get("enabled") is True and pc.get("hits", 0) >= 1 and pc.get("misses", 0) >= 1
+          and pc.get("cached_tokens", 0) >= cached, json.dumps(pc))
+
     s, h = call(base, "/health", key=None)
     check("health after everything", s == 200 and h.get("failed_requests") == 0, json.dumps(h))
 

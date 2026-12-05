@@ -1,0 +1,588 @@
+//! Prefix-cache check: a request that resumes from a cached state computes
+//! exactly what a cold run computes.
+//!
+//! A hit that resumes at `r` reuses the state the slot's earlier calls left
+//! at `r`.  The cold reference is the same prompt on a cleared slot, with its
+//! prefill forced to end a call at every position where the cached history's
+//! calls ended up to `r` (`Scheduler::submit_split`); from `r` on both runs
+//! are planned alike.  Every logits row a request samples from must then be
+//! bit-identical (compared as a hash of the row's bits), and so must the
+//! tokens.  It is not compared with a single-call cold prefill: other
+//! chunking already rounds differently.
+//!
+//! Covered, on one slot unless said otherwise:
+//!
+//! * the same prompt twice: resumes `tail` tokens before its end, from the
+//!   tail snapshot, and repeats the first run's rows bit for bit;
+//! * multi-turn: the next prompt extends the previous one plus its reply,
+//!   and resumes at the slot's live end;
+//! * a prompt that diverges in the middle of the reply falls back to the
+//!   end-of-prompt snapshot;
+//! * a request cancelled mid-prefill leaves the slot holding exactly the
+//!   tokens it fed, and the same prompt then resumes there;
+//! * two conversations on two slots each resume on their own slot;
+//! * an image prompt never resumes past its first placeholder row (two
+//!   different images behind the same text), when the checkpoint has a
+//!   vision tower;
+//! * speculative decoding after hits (MTP k = 1 and 3, greedy and sampled;
+//!   DFlash2 with `TENYAK_DFLASH`) commits the same tokens as plain decoding.
+//!
+//! Negative controls: a resume that skips the restore, one that restores all
+//! but the DeltaNet recurrences, and one that restores another snapshot must
+//! each make a snapshot hit differ from its cold reference.
+//!
+//! ```text
+//! tools/gpu ./target/release/prefixcheck tools/oracle/tiny-model-mtp
+//! TENYAK_DFLASH=models/dflash2 tools/gpu ./target/release/prefixcheck models/qwen4-35b-a3b
+//! ```
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
+use tenyak_engine::forward::ImageInput;
+use tenyak_engine::prefix::{Admission, CachePoint, Fault, PrefixConfig};
+use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
+use tenyak_engine::{Engine, Scheduler};
+use tenyak_model::Config;
+
+/// What one request produced.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Out {
+    tokens: Vec<u32>,
+    /// FNV-1a of the bits of every logits row the request sampled from.
+    hashes: Vec<u64>,
+    cached: usize,
+}
+
+struct Rec {
+    out: Rc<RefCell<Out>>,
+    /// Seeded temperature sampling instead of greedy.
+    seed: Option<u64>,
+}
+
+fn fnv(row: &[f32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for x in row {
+        for b in x.to_bits().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+impl RequestHooks for Rec {
+    fn sample(&mut self, row: &mut [f32]) -> u32 {
+        self.out.borrow_mut().hashes.push(fnv(row));
+        let Some(state) = self.seed.as_mut() else {
+            return tenyak_engine::pick::argmax(row);
+        };
+        let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0f64;
+        for x in row.iter_mut() {
+            *x = ((*x - m) / 1.2).exp();
+            sum += *x as f64;
+        }
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        let u = (*state >> 11) as f64 / (1u64 << 53) as f64 * sum;
+        let mut acc = 0f64;
+        for (i, x) in row.iter().enumerate() {
+            acc += *x as f64;
+            if acc >= u {
+                return i as u32;
+            }
+        }
+        (row.len() - 1) as u32
+    }
+    fn on_token(&mut self, t: u32) -> bool {
+        self.out.borrow_mut().tokens.push(t);
+        false
+    }
+    fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
+    fn on_admit(&mut self, cached: usize) {
+        self.out.borrow_mut().cached = cached;
+    }
+}
+
+#[derive(Clone)]
+struct Req {
+    tokens: Vec<u32>,
+    max_new: usize,
+    images: Vec<ImageInput>,
+}
+
+fn req(tokens: Vec<u32>, max_new: usize) -> Req {
+    Req { tokens, max_new, images: Vec::new() }
+}
+
+/// One request of a scenario: what it asked, what it got, how it was
+/// admitted, and the call ends of the history it resumed (for its cold
+/// reference).
+struct Step {
+    name: &'static str,
+    req: Req,
+    out: Out,
+    adm: Admission,
+    splits: Vec<usize>,
+}
+
+/// The engine is handed from scheduler to scheduler (the real model fits once).
+struct Ctx {
+    eng: Option<Engine>,
+    budget: usize,
+    chunk: usize,
+    pcfg: PrefixConfig,
+    image_token: Option<u64>,
+    sampled: bool,
+}
+
+impl Ctx {
+    fn sched(&mut self, spec: usize, fault: Fault) -> Scheduler {
+        let mut sc = Scheduler::new(self.eng.take().expect("engine"), self.budget, self.chunk).expect("scheduler");
+        sc.set_speculative(spec);
+        sc.enable_prefix_cache(self.pcfg).expect("prefix cache");
+        let pc = sc.prefix_cache_mut().unwrap();
+        pc.set_record(true);
+        pc.set_fault(fault);
+        sc
+    }
+    fn put(&mut self, sc: Scheduler) {
+        self.eng = Some(sc.into_engine());
+    }
+    fn hooks(&self, out: &Rc<RefCell<Out>>) -> Box<dyn RequestHooks> {
+        Box::new(Rec { out: out.clone(), seed: self.sampled.then_some(0x9E3779B97F4A7C15) })
+    }
+
+    /// Submit `r` and run it to the end on `sc`.
+    fn run(&self, sc: &mut Scheduler, name: &'static str, r: &Req) -> Step {
+        let before: Vec<Vec<usize>> = (0..sc.engine().state.slots)
+            .map(|s| sc.prefix_cache().unwrap().entry(s).unwrap().calls)
+            .collect();
+        let out = Rc::new(RefCell::new(Out::default()));
+        let images = r.images.clone();
+        let tok = if images.is_empty() { None } else { self.image_token };
+        sc.submit_with(r.tokens.clone(), r.max_new, images, tok, Some(self.hooks(&out))).expect("submit");
+        while !sc.is_idle() {
+            sc.step().expect("step");
+        }
+        let adm = sc.take_admissions().pop().expect("an admission").1;
+        let splits = before[adm.slot].iter().copied().filter(|&c| c <= adm.cached).collect();
+        let out = out.borrow().clone();
+        Step { name, req: r.clone(), out, adm, splits }
+    }
+
+    /// The cold reference of `st`: the same prompt on a cleared slot, its
+    /// calls ending where the resumed history's did.
+    fn cold(&mut self, st: &Step) -> Out {
+        let mut sc = self.sched(0, Fault::None);
+        let out = Rc::new(RefCell::new(Out::default()));
+        let tok = if st.req.images.is_empty() { None } else { self.image_token };
+        let mut splits = st.splits.clone();
+        splits.push(st.adm.cached);
+        sc.submit_split(st.req.tokens.clone(), st.req.max_new, st.req.images.clone(), tok, splits, Some(self.hooks(&out)))
+            .expect("submit");
+        while !sc.is_idle() {
+            sc.step().expect("step");
+        }
+        let adm = sc.take_admissions().pop().expect("an admission").1;
+        assert_eq!(adm.cached, 0, "a cold reference must not resume");
+        self.put(sc);
+        let o = out.borrow().clone();
+        o
+    }
+}
+
+struct Prompts {
+    p1: Vec<u32>,
+    x: Vec<u32>,
+    y: Vec<u32>,
+    z: Vec<u32>,
+    m: usize,
+}
+
+/// The one-slot conversation: same prompt twice, extend, diverge, cancel
+/// mid-prefill, resume.  Returns the steps (the cancelled request has none)
+/// and the speculative steps run and drafts accepted.
+fn conversation(ctx: &mut Ctx, spec: usize, fault: Fault, p: &Prompts, cancel_check: &mut Vec<String>) -> (Vec<Step>, (u64, u64)) {
+    let mut sc = ctx.sched(spec, fault);
+    let mut steps = Vec::new();
+    let r1 = ctx.run(&mut sc, "first prompt", &req(p.p1.clone(), p.m));
+    let r2 = ctx.run(&mut sc, "same prompt again", &req(p.p1.clone(), p.m));
+    // multi-turn: the previous prompt, its whole reply, and a new message
+    let mut p2 = p.p1.clone();
+    p2.extend(&r2.out.tokens);
+    p2.extend(&p.x);
+    let r3 = ctx.run(&mut sc, "next turn", &req(p2, p.m));
+    // the reply re-rendered differently from its middle on
+    let mut p3 = p.p1.clone();
+    p3.extend(&r2.out.tokens[..(r2.out.tokens.len() / 2).max(1)]);
+    p3.extend(&p.y);
+    let r4 = ctx.run(&mut sc, "diverges mid-reply", &req(p3.clone(), p.m));
+    steps.extend([r1, r2, r3, r4]);
+    if fault != Fault::None {
+        let st = sc.spec_stats();
+        ctx.put(sc);
+        return (steps, st);
+    }
+
+    // cancel mid-prefill: the slot keeps exactly what was fed
+    let mut p4 = p3.clone();
+    p4.extend(&r_tokens(&steps[3]));
+    p4.extend(&p.z);
+    let out = Rc::new(RefCell::new(Out::default()));
+    let id = sc.submit_with(p4.clone(), p.m, Vec::new(), None, Some(ctx.hooks(&out))).expect("submit");
+    sc.step().expect("step");
+    sc.step().expect("step");
+    let adm = sc.take_admissions().pop().expect("admission").1;
+    sc.cancel(id);
+    while !sc.is_idle() {
+        sc.step().expect("step");
+    }
+    let e = sc.prefix_cache().unwrap().entry(adm.slot).unwrap();
+    let held = sc.engine().state.seq_len[adm.slot];
+    let fed_ok = e.valid && e.tokens.len() == held && e.tokens[..] == p4[..held] && held > adm.cached && held < p4.len();
+    cancel_check.push(format!(
+        "cancelled mid-prefill after {held} of {} tokens (resumed at {}): slot holds {} tokens, {}",
+        p4.len(),
+        adm.cached,
+        e.tokens.len(),
+        if fed_ok { "equal to the fed prompt prefix" } else { "NOT the fed tokens" }
+    ));
+    if !fed_ok {
+        cancel_check.push("FAIL".into());
+    }
+    let r6 = ctx.run(&mut sc, "same prompt after a cancel", &req(p4, p.m));
+    steps.push(r6);
+    let st = sc.spec_stats();
+    ctx.put(sc);
+    (steps, st)
+}
+
+fn clone_step(st: &Step) -> Step {
+    Step { name: st.name, req: st.req.clone(), out: st.out.clone(), adm: st.adm.clone(), splits: st.splits.clone() }
+}
+
+fn r_tokens(st: &Step) -> Vec<u32> {
+    st.out.tokens.clone()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: prefixcheck <model-dir>");
+        std::process::exit(2);
+    }
+    let dir = Path::new(&args[1]);
+    let cfg = Config::load(dir).expect("config");
+    let vocab = cfg.text_config.vocab_size;
+    let tiny = vocab < 1024;
+    let has_vision = cfg.vision_config.is_some() && cfg.image_token_id.is_some();
+    let image_token = cfg.image_token_id;
+
+    // Sizes: the tiny model gets a low tail threshold so its short prompts
+    // exercise the tail snapshot; the real one runs the serving defaults on
+    // ~2.6k-token prompts in 1024-row steps.
+    let (budget, chunk, max_len, m) = if tiny { (32, 16, 1024, 12) } else { (1024, 512, 8192, 24) };
+    let pcfg = if tiny {
+        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4 }
+    } else {
+        PrefixConfig::default()
+    };
+    // text: the tiny model's ids 2..=5 are its image/video/vision markers
+    let text = |seed: usize, len: usize| -> Vec<u32> {
+        if tiny {
+            (0..len).map(|i| (8 + (seed * 977 + i * 13 + i * i * 7) % (vocab - 9)) as u32).collect()
+        } else {
+            let doc: Vec<u32> = std::fs::read_to_string("refdata/prompts/longdoc.ids")
+                .expect("refdata/prompts/longdoc.ids")
+                .split_whitespace()
+                .map(|t| t.parse().unwrap())
+                .collect();
+            let off = (seed * 1031) % (doc.len() - len);
+            doc[off..off + len].to_vec()
+        }
+    };
+    let prompts = if tiny {
+        Prompts { p1: text(1, 100), x: text(2, 30), y: text(3, 20), z: text(4, 70), m }
+    } else {
+        Prompts { p1: text(0, 2600), x: text(1, 300), y: text(2, 200), z: text(3, 2000), m }
+    };
+
+    let mut eng = Engine::new(dir, budget, 2, max_len, SPEC_MAX_ROWS).expect("engine");
+    // (the tiny model's vision config is not one the engine's tower supports)
+    let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
+    let has_head = eng.mtp.is_some();
+    let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg, image_token, sampled: false };
+    let mut fails = 0usize;
+    let mut fail = |msg: String| {
+        println!("FAIL {msg}");
+        fails += 1;
+    };
+
+    // ---- the conversation, plain greedy ---------------------------------
+    let mut notes = Vec::new();
+    let plain = conversation(&mut ctx, 0, Fault::None, &prompts, &mut notes).0;
+    for n in &notes {
+        if n == "FAIL" {
+            fail("cancel mid-prefill".into());
+        } else {
+            println!("{n}");
+        }
+    }
+    let l1 = prompts.p1.len();
+    let want: Vec<(Option<CachePoint>, Option<usize>)> = vec![
+        (None, Some(0)),
+        (Some(CachePoint::PromptTail), Some(l1 - pcfg.tail)),
+        (Some(CachePoint::LiveEnd), None),
+        (Some(CachePoint::PromptEnd), Some(l1)),
+        (Some(CachePoint::LiveEnd), None),
+    ];
+    let mut hits = 0usize;
+    for (st, (src, at)) in plain.iter().zip(&want) {
+        let a = &st.adm;
+        let ok_src = a.source == *src && at.is_none_or(|r| a.cached == r) && (src.is_none() || a.cached > 0);
+        if !ok_src {
+            fail(format!("{}: resumed at {} from {:?}, expected {:?} at {:?}", st.name, a.cached, a.source, src, at));
+        }
+        if a.cached != st.out.cached {
+            fail(format!("{}: on_admit reported {} cached tokens, admission {}", st.name, st.out.cached, a.cached));
+        }
+        if a.source.is_none() {
+            println!("{}: prompt {} tokens, miss", st.name, a.prompt_len);
+            continue;
+        }
+        hits += 1;
+        let cold = ctx.cold(st);
+        let same = cold.hashes == st.out.hashes && cold.tokens == st.out.tokens;
+        println!(
+            "{}: prompt {} tokens, resumed at {} ({}{}), {} logits rows {} the cold run split there",
+            st.name,
+            a.prompt_len,
+            a.cached,
+            a.source.map_or("", |s| s.as_str()),
+            if a.head_stale { ", head row stale" } else { "" },
+            st.out.hashes.len(),
+            if same { "bit-identical to" } else { "DIFFER from" }
+        );
+        if !same || st.out.hashes.is_empty() {
+            fail(format!("{}: hit differs from its cold reference", st.name));
+        }
+    }
+    // control for the method: the multi-turn hit against a cold run in the
+    // prompt's natural chunks (no forced splits).  Kernels that round
+    // differently by call shape (the real checkpoint) make rows differ, which
+    // is why the reference splits where the history did; the tiny model's
+    // kernels do not, so there they agree.
+    {
+        let mut unsplit = Step { splits: Vec::new(), ..clone_step(&plain[2]) };
+        unsplit.adm.cached = 0;
+        let cold = ctx.cold(&unsplit);
+        let differ = cold.hashes.iter().zip(&plain[2].out.hashes).filter(|(a, b)| a != b).count();
+        println!(
+            "control: {} against a cold run in its natural chunks: {differ} of {} rows differ",
+            plain[2].name,
+            plain[2].out.hashes.len()
+        );
+    }
+    // the same prompt twice repeats the first run's rows exactly (both feed
+    // the tail and decode alike)
+    if plain[1].out.tokens != plain[0].out.tokens || plain[1].out.hashes != plain[0].out.hashes {
+        fail("the same prompt twice: the second run's rows differ from the first's".into());
+    } else {
+        println!("same prompt twice: {} rows identical to the first run", plain[0].out.hashes.len());
+    }
+
+    // ---- negative controls ------------------------------------------------
+    for fault in [Fault::SkipRestore, Fault::SkipRecurrent, Fault::WrongSnapshot] {
+        let mut n = Vec::new();
+        let steps = conversation(&mut ctx, 0, fault, &prompts, &mut n).0;
+        let mut caught = 0usize;
+        let mut restores = 0usize;
+        for st in steps.iter().filter(|s| matches!(s.adm.source, Some(CachePoint::PromptTail | CachePoint::PromptEnd))) {
+            restores += 1;
+            let cold = ctx.cold(st);
+            if cold.hashes != st.out.hashes {
+                caught += 1;
+            }
+        }
+        let ok = restores >= 2 && caught == restores;
+        println!(
+            "NEGATIVE CONTROL {fault:?}: {caught} of {restores} snapshot resumes differ from their cold reference{}",
+            if ok { " (ok)" } else { "" }
+        );
+        if !ok {
+            fail(format!("negative control {fault:?} was not caught"));
+        }
+    }
+
+    // ---- two conversations on two slots ----------------------------------
+    {
+        let mut sc = ctx.sched(0, Fault::None);
+        let (a1, b1) = if tiny { (text(5, 60), text(6, 70)) } else { (text(5, 1500), text(6, 1800)) };
+        let ra1 = ctx.run(&mut sc, "conversation A, turn 1", &req(a1.clone(), m));
+        let rb1 = ctx.run(&mut sc, "conversation B, turn 1", &req(b1.clone(), m));
+        let mut a2 = a1.clone();
+        a2.extend(&ra1.out.tokens);
+        a2.extend(&prompts.x);
+        let mut b2 = b1.clone();
+        b2.extend(&rb1.out.tokens);
+        b2.extend(&prompts.y);
+        let rb2 = ctx.run(&mut sc, "conversation B, turn 2", &req(b2, m));
+        let ra2 = ctx.run(&mut sc, "conversation A, turn 2", &req(a2, m));
+        ctx.put(sc);
+        for (t1, t2) in [(&ra1, &ra2), (&rb1, &rb2)] {
+            let ok = t2.adm.slot == t1.adm.slot && t2.adm.source == Some(CachePoint::LiveEnd);
+            let cold = ctx.cold(t2);
+            let same = cold.hashes == t2.out.hashes && cold.tokens == t2.out.tokens;
+            println!(
+                "{}: slot {} (turn 1 used {}), resumed at {} ({}), {}",
+                t2.name,
+                t2.adm.slot,
+                t1.adm.slot,
+                t2.adm.cached,
+                t2.adm.source.map_or("miss", |s| s.as_str()),
+                if same { "bit-identical to the cold run" } else { "DIFFERS from the cold run" }
+            );
+            if !ok || !same {
+                fail(format!("{}: wrong slot or resume, or differs", t2.name));
+            }
+        }
+        if ra1.adm.slot == rb1.adm.slot {
+            fail("the two conversations shared one slot".into());
+        }
+    }
+
+    // ---- images: never resumed past the first placeholder ----------------
+    if has_vision {
+        let mut sc = ctx.sched(0, Fault::None);
+        let tok = image_token.unwrap() as u32;
+        let grid = [1u32, 8, 8];
+        let n_img = (grid[1] * grid[2] / 4) as usize;
+        let image = |seed: u64| -> ImageInput {
+            let mut s = seed;
+            let pv = (0..(grid[1] * grid[2]) as usize * 1536)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+                })
+                .collect();
+            ImageInput { pixel_values: pv, grid }
+        };
+        let t = if tiny { text(7, 40) } else { text(7, 600) };
+        let u = if tiny { text(8, 24) } else { text(8, 200) };
+        let mut with_image = t.clone();
+        with_image.extend(std::iter::repeat_n(tok, n_img));
+        with_image.extend(&u);
+        let r0 = ctx.run(&mut sc, "text before the image", &req(t.clone(), m));
+        let ra = ctx.run(&mut sc, "image A", &Req { tokens: with_image.clone(), max_new: m, images: vec![image(1)] });
+        let rb = ctx.run(&mut sc, "image B, same text", &Req { tokens: with_image.clone(), max_new: m, images: vec![image(2)] });
+        ctx.put(sc);
+        let _ = r0;
+        // image B's tokens equal image A's (the same placeholder ids), so
+        // its token match runs past the image; the resume must not
+        if rb.adm.lcp <= t.len() {
+            fail(format!("image B: the token match ended at {}, the check needs it past the image", rb.adm.lcp));
+        }
+        for st in [&ra, &rb] {
+            let ok = st.adm.cached == t.len() && st.adm.source == Some(CachePoint::PromptEnd);
+            let cold = ctx.cold(st);
+            let same = cold.hashes == st.out.hashes && cold.tokens == st.out.tokens;
+            println!(
+                "{}: common prefix {} of {}, resumed at {} (first placeholder at {}), {}",
+                st.name,
+                st.adm.lcp,
+                st.adm.prompt_len,
+                st.adm.cached,
+                t.len(),
+                if same { "bit-identical to the cold run" } else { "DIFFERS from the cold run" }
+            );
+            if !ok || !same {
+                fail(format!("{}: resumed past the placeholder or differs", st.name));
+            }
+        }
+        if ra.out.hashes == rb.out.hashes {
+            fail("two different images gave the same rows".into());
+        }
+    } else {
+        println!("images: the checkpoint has no vision tower, skipped");
+    }
+
+    // ---- speculation after hits == plain ---------------------------------
+    let mut spec_runs: Vec<(String, usize, bool)> = Vec::new();
+    if has_head {
+        for k in [1usize, 3] {
+            spec_runs.push((format!("MTP k={k}"), k, false));
+        }
+        spec_runs.push(("MTP k=1 sampled".into(), 1, true));
+    }
+    let plain_sampled = {
+        ctx.sampled = true;
+        let mut n = Vec::new();
+        let v = conversation(&mut ctx, 0, Fault::None, &prompts, &mut n).0;
+        ctx.sampled = false;
+        v
+    };
+    let check_spec = |name: &str, ctx: &mut Ctx, k: usize, sampled: bool, fail: &mut dyn FnMut(String)| {
+        ctx.sampled = sampled;
+        let mut n = Vec::new();
+        let (steps, (nsteps, acc)) = conversation(ctx, k, Fault::None, &prompts, &mut n);
+        ctx.sampled = false;
+        let reference = if sampled { &plain_sampled } else { &plain };
+        // with the MTP head drafting, every hit must keep the head in step
+        // (or speculation would quietly stop after a hit)
+        let hits: Vec<&Step> = steps.iter().filter(|s| s.adm.source.is_some()).collect();
+        let lost = hits.iter().filter(|s| !s.adm.head).count();
+        let stale = hits.iter().filter(|s| s.adm.head_stale).count();
+        if !name.starts_with("DFlash") {
+            println!("{name}: {} hits, MTP head in step after {} ({stale} with a stale row)", hits.len(), hits.len() - lost);
+            if lost > 0 {
+                fail(format!("{name}: {lost} hits lost the MTP head"));
+            }
+        }
+        let mut same = 0usize;
+        for (s, p) in steps.iter().zip(reference) {
+            if s.out.tokens == p.out.tokens && s.adm.cached == p.adm.cached && s.adm.source == p.adm.source {
+                same += 1;
+            } else {
+                fail(format!("{name}: {} differs from plain decoding", s.name));
+            }
+        }
+        println!(
+            "{name}: {same} of {} requests (after hits) identical to plain decoding ({nsteps} speculative steps, {acc} drafts accepted)",
+            reference.len()
+        );
+        if nsteps == 0 || steps.len() != reference.len() {
+            fail(format!("{name}: no speculative step ran"));
+        }
+    };
+    for (name, k, sampled) in &spec_runs {
+        check_spec(name, &mut ctx, *k, *sampled, &mut fail);
+    }
+    if let Ok(df) = std::env::var("TENYAK_DFLASH") {
+        let mut e = ctx.eng.take().unwrap();
+        e.enable_dflash(Path::new(&df), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+        ctx.eng = Some(e);
+        // plain decoding with the drafter loaded (its ring is now in every
+        // snapshot) must not change, and DFlash2 must match it
+        let mut n = Vec::new();
+        let again = conversation(&mut ctx, 0, Fault::None, &prompts, &mut n).0;
+        let same = again.len() == plain.len() && again.iter().zip(&plain).all(|(a, b)| a.out == b.out && a.adm.cached == b.adm.cached);
+        println!("plain with the DFlash2 drafter loaded: {}", if same { "identical" } else { "DIFFERS" });
+        if !same {
+            fail("plain decoding changed with the DFlash2 drafter loaded".into());
+        }
+        check_spec("DFlash2", &mut ctx, 1, false, &mut fail);
+        check_spec("DFlash2 sampled", &mut ctx, 1, true, &mut fail);
+    }
+
+    println!("{hits} hits checked against cold references");
+    if fails == 0 {
+        println!("prefixcheck: PASS");
+    } else {
+        println!("prefixcheck: FAIL ({fails})");
+        std::process::exit(1);
+    }
+}

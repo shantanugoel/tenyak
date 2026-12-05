@@ -26,6 +26,7 @@ Qwen4-35B-A3B, BF16, DGX Spark. Decode is one stream unless it says otherwise:
 | decode with the DFlash2 drafter (optional) | **52.8 tok/s** mean: prose ~46, code 67, math 77 |
 | 2 / 4 concurrent chat streams: plain → MTP → DFlash2 | **48.8 → 64.8 → 76.3** / **67.9 → 81.5 → 87.8 tok/s** total |
 | prefill, 8k / 32k / 64k / 128k context | **5,404 / 5,543 / 5,347 / 4,981 tok/s** |
+| next chat turn, prefix cache (server default), 8k / 32k / 64k history | **0.30 / 0.33 / 0.30 s** to first token (1.6 / 6.0 / 13.1 s without) |
 | cold start to all 67.7 GiB of weights resident | **9.7 s** (first reply to a short prompt: 3.7 s) |
 | warm start with `tenyak-hold` running | **1.6 s** |
 

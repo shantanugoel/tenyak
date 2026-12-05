@@ -60,6 +60,8 @@ pub enum GenEvent {
         /// Text from the first `<tool_call>` on, which a stream holds back
         /// (it is also in `content`).  Empty when there was none.
         tool_text: String,
+        /// Prompt tokens reused from the prefix cache.
+        cached_tokens: usize,
     },
     /// The engine refused or failed the request.  Terminal, like `Done`.
     Failed {
@@ -122,6 +124,7 @@ pub struct ServeHooks {
     completion_tokens: usize,
     token_ids: Vec<u32>,
     done_sent: bool,
+    cached_tokens: usize,
 }
 
 impl ServeHooks {
@@ -151,6 +154,7 @@ impl ServeHooks {
             completion_tokens: 0,
             token_ids: Vec::new(),
             done_sent: false,
+            cached_tokens: 0,
         }
     }
 
@@ -180,6 +184,7 @@ impl ServeHooks {
             completion_tokens: self.completion_tokens,
             token_ids: std::mem::take(&mut self.token_ids),
             tool_text: std::mem::take(&mut self.tool_text),
+            cached_tokens: self.cached_tokens,
         });
     }
 }
@@ -252,6 +257,10 @@ impl RequestHooks for ServeHooks {
             return true;
         }
         false
+    }
+
+    fn on_admit(&mut self, cached_tokens: usize) {
+        self.cached_tokens = cached_tokens;
     }
 
     fn on_finish(&mut self, _tokens: &[u32], reason: FinishReason) {

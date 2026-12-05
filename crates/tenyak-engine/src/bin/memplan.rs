@@ -6,6 +6,7 @@
 //!
 //! Run with:
 //!   ./target/release/memplan models/qwen4-35b-a3b [--slots 8] [--len 32768] [--tokens 2048]
+//!       [--prefix-checkpoints 4] [--dflash]
 
 use std::path::Path;
 
@@ -24,12 +25,20 @@ fn main() {
     let mut slots = 8usize;
     let mut max_len = 32768usize;
     let mut max_tokens = 2048usize;
+    let mut checkpoints = tenyak_engine::prefix::DEFAULT_CHECKPOINTS;
+    let mut dflash = false;
     let mut i = 2;
-    while i + 1 < args.len() {
+    while i < args.len() {
         match args[i].as_str() {
+            "--dflash" => {
+                dflash = true;
+                i += 1;
+                continue;
+            }
             "--slots" => slots = args[i + 1].parse().unwrap(),
             "--len" => max_len = args[i + 1].parse().unwrap(),
             "--tokens" => max_tokens = args[i + 1].parse().unwrap(),
+            "--prefix-checkpoints" => checkpoints = args[i + 1].parse().unwrap(),
             _ => {}
         }
         i += 2;
@@ -88,8 +97,20 @@ fn main() {
         gib(ws.device_bytes() as u64)
     );
 
+    // the prefix cache's snapshot pool (tenyak-serve: --prefix-checkpoints,
+    // off with --no-prefix-cache)
+    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0;
+    let snap = tenyak_engine::prefix::snapshot_bytes(&state, tc, mtp, dflash).next_multiple_of(256);
+    let prefix_bytes = (slots * checkpoints * snap) as u64;
+    println!(
+        "prefix cache: {checkpoints} snapshots/slot x {:.1} MiB{} = {:.2} GiB",
+        snap as f64 / (1024.0 * 1024.0),
+        if dflash { " (with the DFlash2 ring)" } else { "" },
+        gib(prefix_bytes)
+    );
+
     let total_mem = info.total_mem as u64;
-    let used = weight_bytes + state.device_bytes() as u64 + ws.device_bytes() as u64;
+    let used = weight_bytes + state.device_bytes() as u64 + ws.device_bytes() as u64 + prefix_bytes;
     let headroom = total_mem.saturating_sub(used);
     println!(
         "total {:.1} GiB, planned {:.1} GiB, headroom {:.1} GiB",

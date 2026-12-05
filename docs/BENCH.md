@@ -298,6 +298,35 @@ unpacked attention differs by 1 ulp in 0.002–0.02% of outputs, and the mma
 scorer's selections are no farther from an fp64 exact top-k than the FMA
 scorer's (6 vs 8 groups off over ~4000 rows).
 
+### Prefix cache: time to first token of a chat's next turn
+
+| history | cache | turn 1 (cold) | turn 2: +reply +256 new | regenerate turn 2 |
+|---|---|---|---|---|
+| 8,192 | off | 1,561 ms | 1,595 ms | 1,606 ms |
+| 8,192 | on | 1,674 ms | **301 ms** (8,255 of 8,512 cached) | **51 ms** (8,508 of 8,512) |
+| 32,000 | off | 6,009 ms | 6,058 ms | 6,027 ms |
+| 32,000 | on | 6,304 ms | **330 ms** (32,000 of 32,257) | **54 ms** (32,253 of 32,257) |
+| 65,536 | off | 13,100 ms | 13,257 ms | 13,244 ms |
+| 65,536 | on | 13,053 ms | **302 ms** (65,599 of 65,856) | **54 ms** (65,852 of 65,856) |
+
+(`prefixbench --history 8192,32000,65536 --reps 2`, best of 2, one slot, row
+budget 16384, MTP k=1, under `tools/gpu --exclusive`. The history is
+`longdoc.ids` + `essay.ids` cycled, sent as raw tokens; turn 1 answers with
+up to 64 tokens, turn 2 is turn 1's prompt + reply + 256 new tokens, then
+turn 2 is sent again.) Turn 2 resumes at the live end (prompt + reply but its
+last token); at 32,000 the model ended its reply after one token, so that row
+resumes at the prompt end. The regenerate resumes 4 tokens before the end and
+costs one 4-row call. Turn 2's ~300 ms is the 257 new rows plus the 4-row call
+for its own `prompt_len - 4` point.
+
+The cost on a miss is that `prompt_len - 4` point. A cold run with the cache
+off whose prefill is split there (`split` in the output) took 1,688 / 6,214 /
+13,047 ms against 1,561 / 6,009 / 13,100 ms unsplit: 0 to ~0.2 s, within the
+run-to-run spread at 64k. It is more than the 4-row call itself (~60 ms at
+32k) because the MTP head fill of the chunk before the split, which otherwise
+runs after the first token, now runs before the 4-row call (a 4-row step right
+after a 16,380-row chunk took 220 ms in a per-step trace at 32k).
+
 ### Boot
 
 | | engine load | first forward | process wall |

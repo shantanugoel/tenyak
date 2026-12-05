@@ -47,6 +47,8 @@ cargo test  --release -p tenyak-serve
 | `--default-max-tokens N` | the rest of the context | when a request does not say |
 | `--max-max-tokens N` | none | above this a request is refused, not clamped |
 | `--max-conns N` | 64 | concurrent connections |
+| `--no-prefix-cache` | | prefill every prompt from scratch (see "Prefix cache") |
+| `--prefix-checkpoints N` | 4 | recurrent-state snapshots kept per slot, 61.6 MiB each; 0 keeps only each slot's live end |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `generation_config.json` | sampling defaults for requests that omit them |
 | `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
 | `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
@@ -63,7 +65,8 @@ weights are mapped; the first token also pays the cold weight stream.
 
 ### Endpoints
 
-* `GET /health` — `{status, model, active_requests, steps, rows, failed_requests}`
+* `GET /health` — `{status, model, active_requests, steps, rows, failed_requests,
+  prefix_cache: {enabled, hits, misses, cached_tokens, prompt_tokens}}`
 * `GET /v1/models`
 * `POST /v1/chat/completions` — streaming (SSE) and non-streaming; image and
   video content parts (`image_url` / `video_url`, or HF's `image` / `video`)
@@ -97,11 +100,42 @@ per-frame pixel cap), and each frame pair goes into the prompt as
 writes it.  `videoproccheck` holds this to the checkpoint's own output, bit
 for bit.
 
+`usage` (and the streamed usage chunk with `stream_options.include_usage`)
+carries `prompt_tokens_details.cached_tokens`: the prompt tokens the prefix
+cache reused.
+
 Refused with a 400 rather than silently ignored, because they change the
 output: `n != 1`, `logprobs: true`, `top_logprobs > 0`, `logit_bias`, a
 `response_format` other than `text`, `echo`, `suffix`, `ignore_eos: true`,
 `mm_processor_kwargs.do_sample_frames: false`, and a `max_tokens` above the
 server's limit or the context.  Their no-op values are accepted.
+
+### Prefix cache
+
+On by default.  A finished request's state stays in its slot; a request whose
+prompt starts with what an idle slot was fed resumes there and prefills only
+the rest.  It resumes at the slot's live end (the next turn of a chat, when
+the previous reply re-tokenises to the ids the model sampled), at the end of
+an earlier prompt (a next turn whose reply renders or tokenises differently),
+or 4 tokens before the end of
+an earlier prompt of 2048+ tokens (the same or an edited last message).
+Matching stops at the first image or video placeholder.  The engine's model
+is a hybrid whose recurrent state cannot be cut back, which is why only these
+points are reusable; `docs/DESIGN.md` §5.1 has the details.
+
+Memory: the KV of an idle slot is the cache (no extra memory); the snapshots
+are `--prefix-checkpoints` × `--slots` × 61.6 MiB (+10.3 MiB each with DFlash2),
+printed at startup.  Each admission logs one line:
+
+```text
+[tenyak] prefix: request 7 -> slot 1, prompt 33012 tokens, reused 32710 (live end)
+```
+
+A hit computes exactly what a cold run computes when its prefill is split at
+the same points, which is not bit-identical to a cold run of the whole
+prompt in other chunks (the same class of difference as `--prefill-chunk`):
+with a fixed `seed`, a prompt that resumes from a cached conversation can
+sample differently than on a fresh server.
 
 ### Threading
 

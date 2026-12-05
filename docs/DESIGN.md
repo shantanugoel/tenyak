@@ -383,6 +383,69 @@ background warmer promotes them to device memory (see §3.1). A packed "tenyak"
 format is only worth it later if we want experts laid out for gather-friendly
 grouped GEMM.
 
+### 5.1 Prefix cache (`crates/tenyak-engine/src/prefix.rs`)
+
+A finished request's state stays in its slot, and the next request whose
+prompt starts with the tokens that slot was fed resumes there instead of
+prefilling them again (`tenyak-serve` default; `--no-prefix-cache` turns it
+off). Phase 1 reuses a slot only for a request admitted into that same slot;
+copies between slots and snapshots at message boundaries are #4.
+
+The hybrid makes this more than "keep the KV":
+
+| state | cut back to an earlier length? | size |
+|---|---|---|
+| QSA KV rows + pooled indexer keys (trunk and MTP head) | yes: rows are addressed by position and read only below `kv_len` / `ngroups`, so resetting the length is enough (speculative rollback relies on the same) | 20.6 KiB / token |
+| DeltaNet recurrence + conv, PLE conv, indexer tail / group counters / `kv_len`, MTP head's last row, n-gram context | no: valid only at exactly the length it was computed at | 61.6 MiB per copy, any length |
+
+So a slot can resume at its **live end** and at **snapshots**: copies of the
+second row's state, `--prefix-checkpoints` per slot (default 4, oldest
+evicted, shown at startup and by `memplan`; 10.3 MiB more each with the
+DFlash2 ring). A prompt resumes at `r = max cache point <= min(LCP,
+prompt_len - 1, first image row)`, where LCP is against the tokens the slot
+was fed (every generated token but the last). Cache points:
+
+* the live end, free: the next turn of a chat (with `preserve_thinking`, the
+  default) re-renders the previous reply, and when that re-tokenises to the
+  ids the model sampled, the next prompt extends the slot. The model does
+  sometimes sample a split the tokenizer would not produce; the match then
+  ends there and the turn resumes at the prompt end (`tools/serve_e2e.py`:
+  a 534-token reply diverged at its 270th token, so 3170 of 3721 tokens
+  were reused);
+* the end of the prompt, before the first decode step, free: a next turn that
+  re-renders the reply differently (thinking stripped, tool calls
+  re-serialised) still matches up to here;
+* `prompt_len - 4` for prompts of 2048+ tokens: those 4 rows go in a call of
+  their own. A regenerated or edited last message resumes here. On a miss
+  this costs 0 to ~0.2 s of TTFT (the 4-row call, plus the MTP head fill of
+  the chunk before it, which moves ahead of the first token; `docs/BENCH.md`).
+
+Admission takes, among idle slots, the one with the deepest resume point,
+else the least recently used. Resuming at `r` drops the slot's snapshots past
+`r`; a miss clears only the second row's state (the KV memset is not needed:
+`TENYAK_RESET_POISON=1` fills the KV and pooled keys with NaN on every reset,
+and plain, MTP and DFlash2 output on the 4-stream gate set stayed identical to
+the reference). Image and video placeholders end the match, since different
+images share one placeholder id.
+
+**Exactness.** A hit resuming at `r` computes exactly what a cold run of the
+same prompt computes when its calls end where the slot's history's did up to
+`r` (`prefixcheck` compares every sampled logits row, bit for bit). It is not
+the same as a cold run in other chunks: chunking already changes the
+rounding, the same class of difference as `--prefill-chunk`. A consequence: a
+repeated long prompt with a fixed seed is reproducible (both runs split at
+`prompt_len - 4`), but a prompt that resumes from a cached history is not
+bit-identical to the same prompt sent to a fresh server.
+
+**Speculation.** To keep the live end exact, a speculative step that stops a
+request (EOS, stop string, length) still rolls back to the committed rows and
+syncs the MTP head, and the head fill owed by a finished request's last call
+still runs (both only with the cache on; a few ms per request). The head's
+row `r - 1` was computed from the token the old sequence had at `r`; if the
+new prompt has another token there, that one head row is stale, which can
+cost draft acceptance, never output. The DFlash2 ring is part of a snapshot,
+so drafts after a cut-back read the right context.
+
 ## 6. Correctness oracle
 
 The upstream `transformers` implementation *is* the spec, so:

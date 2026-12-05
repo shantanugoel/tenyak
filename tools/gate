@@ -8,14 +8,16 @@
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
 
 Stages
-  fast     tiny-model suite (opstest .. schedcheck/MTP; forwardcheck on both the
+  fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
            the bf16 ones on dequantised weights), unit tests
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
-           schedcheck --spec-only (MTP and DFlash2), visioncheck, visionfwd,
+           schedcheck --spec-only (MTP and DFlash2), prefixcheck (prefix-cache
+           hits bit-identical to cold runs split alike, speculation after
+           hits == plain, MTP and DFlash2), visioncheck, visionfwd,
            mmcheck against HF bf16 (image prompt; logit drift bounded) and
            mmcheck --spec (speculation after images, MTP and DFlash2), and the same
            for a video prompt (rotary rows exact, logit drift under the image
@@ -82,7 +84,7 @@ NEEDS = {
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
              "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp"],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
-    "correct": [MODEL, DFLASH, "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
+    "correct": [MODEL, DFLASH, "refdata/prompts/longdoc.ids", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
                 "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache"],
@@ -157,6 +159,8 @@ class Gate:
                     r"^\d+ checks, all passed")
         self.expect("fast", "mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp"], r"^\d+ checks, all passed")
         self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
+        self.expect("fast", "prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+                    detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("fast", "nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
         self.expect("fast", "forwardcheck tiny per-expert", [f"{T}/forwardcheck", "tools/oracle/tiny-model",
                     "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"], r"^\d+ checks, all passed")
@@ -195,6 +199,8 @@ class Gate:
         for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
             self.expect("correct", f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS",
                         env=env, real=True)
+        self.expect("correct", "prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
+                    env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
                                                "--capture-blocks", "0,6,13,20,26", "--neg-control"], r"^PASS$", real=True,
                     detail_re=r"rejected \(ok\)")

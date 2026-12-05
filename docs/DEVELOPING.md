@@ -27,9 +27,9 @@ tools/gate correct exact      # any subset of: fast cpu correct exact perf
 
 | stage | what must hold |
 |---|---|
-| `fast` | the tiny-model suite below (including `forwardcheck` on the per-expert `tools/oracle/tiny-model`), `decodecheck` with exactly its 3 known failures, `moefp8check` (FP8 expert kernels bitwise equal to the BF16 kernels on dequantised weights), unit tests |
+| `fast` | the tiny-model suite below (including `forwardcheck` on the per-expert `tools/oracle/tiny-model` and `prefixcheck` on `tiny-model-mtp`), `decodecheck` with exactly its 3 known failures, `moefp8check` (FP8 expert kernels bitwise equal to the BF16 kernels on dequantised weights), unit tests |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), a decoder fuzz under an 8 GB cap, `videoproccheck` (bit-identical to the checkpoint's video processor) |
-| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2 |
+| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `prefixcheck` (prefix-cache hits bit-identical to cold runs split alike; MTP and DFlash2 after hits == plain), `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2 |
 | `exact` | `multibench` at 4, 2 and 1 streams: MTP and DFlash2 output identical to plain output of the same build, and plain output identical to the saved reference |
 | `fp8` | the FP8 checkpoint `models/qwen4-35b-a3b-fp8` (in the default run when present, else skipped with a note): `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor (argmax agreement at most 3 points below the floor's, mean-NLL shift at most twice the floor's or 0.01), `multibench` speculation == plain and plain == `bench/ref/fp8_multi-*` |
 | `perf` | 8k and 64k prefill tok/s and decode ms/token, multibench tok/s, cold first token, cold fully resident, warm (holder) first token, against `bench/baseline.json`; with the `fp8` stage also the `fp8_*` metrics (8k, multibench, cold, warm) |
@@ -90,6 +90,7 @@ The bar that must not regress:
 | `forwardcheck` real 40-layer, un-injected | 653/653 |
 | `mtpcheck` tiny / real | 23/23 each |
 | `schedcheck` real `--spec-only` (+ `TENYAK_DFLASH`) | one- and multi-sequence speculation identical to plain decoding, greedy and sampled |
+| `prefixcheck` tiny (`tiny-model-mtp`) / real (+ `TENYAK_DFLASH`) | every prefix-cache hit (same prompt twice, next turn, divergence mid-reply, after a cancel mid-prefill, two conversations on two slots, two images behind the same text) bit-identical to its cold reference; 3 negative controls (skipped, partial and wrong restore) caught; MTP k=1/3 and DFlash2 after hits identical to plain |
 | `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
 | `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
@@ -148,7 +149,8 @@ Faster: download `RadixArk/Qwen4-35B-A3B-Dflash2` (0.74 GiB) and set
 decoding.
 
 OpenAI-compatible: `/v1/chat/completions` (SSE streaming and non-streaming),
-`/v1/completions`, `/v1/models`, `/health`. A request that omits a sampling
+`/v1/completions`, `/v1/models`, `/health`. The prefix cache is on
+(`--no-prefix-cache`, `--prefix-checkpoints N`; `docs/DESIGN.md` §5.1). A request that omits a sampling
 parameter gets the checkpoint's own `generation_config.json` defaults
 (`temperature 1.0, top_k 20, top_p 0.95`), not OpenAI's — pure ancestral
 sampling over a 248k vocabulary is measurably worse. Flags and the tiny-model
@@ -205,6 +207,9 @@ refdata/venv-video/bin/python tools/oracle/video/refgen.py      # encodes refdat
 tools/gpu refdata/venv-oracle/bin/python -m tools.oracle.mm_video_dump --case refdata/video/ref/testsrc2-default \
     --ids refdata/mm/video-chat.ids --out refdata/mm/video-ref
 tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/video-ref [--spec 96]
+
+# Time to first token of a chat's next turn, prefix cache off and on (8k/32k/64k of history)
+tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536
 
 # The server end to end on the real checkpoint (API key, thinking, sampling, tools, video)
 tools/gpu tools/serve_e2e.py

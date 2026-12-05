@@ -52,6 +52,8 @@ struct Args {
     video_max_frames: Option<usize>,
     video_frame_tokens: Option<u64>,
     api_key: Option<String>,
+    prefix_cache: bool,
+    prefix_checkpoints: usize,
 }
 
 fn usage() -> ! {
@@ -72,6 +74,12 @@ fn usage() -> ! {
   --api-key KEY             require `Authorization: Bearer KEY` (default: none;
                             also read from TENYAK_API_KEY)
   --max-conns N             concurrent connections (default 64)
+
+ prefix cache (a request whose prompt starts with what an idle slot was fed
+ resumes from that slot's state)
+  --no-prefix-cache         prefill every prompt from scratch
+  --prefix-checkpoints N    recurrent-state snapshots kept per slot (default 4,
+                            ~62 MiB each); 0 keeps only each slot's live end
 
  completion length
   --default-max-tokens N    when a request does not say (default: the rest of
@@ -134,6 +142,8 @@ fn parse() -> Args {
         video_max_frames: None,
         video_frame_tokens: None,
         api_key: std::env::var("TENYAK_API_KEY").ok().filter(|k| !k.is_empty()),
+        prefix_cache: true,
+        prefix_checkpoints: tenyak_engine::prefix::DEFAULT_CHECKPOINTS,
     };
     fn num<T: std::str::FromStr>(flag: &str, v: String) -> T {
         v.parse().unwrap_or_else(|_| {
@@ -195,6 +205,8 @@ fn parse() -> Args {
             "--video-frame-tokens" => a.video_frame_tokens = Some(num(flag, value(&mut i))),
             "--api-key" => a.api_key = Some(value(&mut i)),
             "--max-conns" => a.max_conns = value(&mut i).parse().expect("max-conns"),
+            "--no-prefix-cache" => a.prefix_cache = false,
+            "--prefix-checkpoints" => a.prefix_checkpoints = num(flag, value(&mut i)),
             "-h" | "--help" => usage(),
             other => {
                 eprintln!("unknown argument {other}");
@@ -243,6 +255,7 @@ fn main() {
                 .vision
                 .unwrap_or(cfg.vision_config.is_some())
                 .then_some(a.vision_max_patches),
+            prefix_checkpoints: a.prefix_cache.then_some(a.prefix_checkpoints),
         },
         tok.clone(),
     )
@@ -261,6 +274,14 @@ fn main() {
         info.slots,
         info.has_vision
     );
+    match info.prefix_checkpoints {
+        Some(n) => eprintln!(
+            "prefix cache on: {n} snapshots per slot of {:.1} MiB, {:.2} GiB in all",
+            info.prefix_snapshot_bytes as f64 / (1024.0 * 1024.0),
+            info.prefix_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        ),
+        None => eprintln!("prefix cache off"),
+    }
 
     let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {
         let p = QwenImageProcessor::from_model_dir(&a.model, a.vision_max_patches).unwrap_or_else(|e| {

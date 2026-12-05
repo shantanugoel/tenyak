@@ -34,6 +34,7 @@
 use std::collections::VecDeque;
 
 use crate::forward::{Engine, ImageInput};
+use crate::prefix::{Admission, CachePoint, Owed, PrefixCache, PrefixConfig};
 
 struct Live {
     id: u64,
@@ -63,6 +64,18 @@ struct Live {
     /// Running share of this sequence's tokens (prompt and output) whose id
     /// is at or past `DRAFT_PREFIX`; see [`Scheduler::draft_cols`].
     hi_share: f32,
+    /// Admitted through the prefix cache: `fed` is kept and the slot is
+    /// handed back to the cache when the request ends.
+    via_cache: bool,
+    /// Every token fed to the trunk for this sequence, from position 0
+    /// (only with `via_cache`).
+    fed: Vec<u32>,
+    /// Prompt positions where a prefill call must end, and the cache point
+    /// to snapshot there (`None`: a forced split, see
+    /// [`Scheduler::submit_split`]).  Sorted.
+    cuts: Vec<(usize, Option<CachePoint>)>,
+    /// Ends of this sequence's prefill calls (with `PrefixCache::set_record`).
+    calls: Vec<usize>,
 }
 
 /// A draft over the first `DRAFT_PREFIX` token ids reads a quarter of the
@@ -268,6 +281,10 @@ pub trait RequestHooks {
     /// The request is being reaped and its slot is about to be freed.  Called
     /// exactly once, whatever ended the request.
     fn on_finish(&mut self, tokens: &[u32], reason: FinishReason);
+
+    /// The request got a slot; the first `cached_tokens` prompt tokens were
+    /// reused from the prefix cache (0 without one, or on a miss).
+    fn on_admit(&mut self, _cached_tokens: usize) {}
 }
 
 /// What one [`Scheduler::step`] did.
@@ -293,6 +310,10 @@ struct Pending {
     /// `(start offset in the prompt, length)` of each image's placeholder run.
     runs: VecDeque<(usize, usize)>,
     hooks: Option<Box<dyn RequestHooks>>,
+    /// Forced ends of prefill calls; non-empty only from `submit_split`,
+    /// which also keeps the request from resuming from the prefix cache.
+    splits: Vec<usize>,
+    cold: bool,
 }
 
 pub struct Scheduler {
@@ -322,14 +343,18 @@ pub struct Scheduler {
     /// Speculative steps run and drafts accepted, for reporting.
     spec_steps: u64,
     spec_accepted: u64,
-    /// A head fill owed by the last call: `(request id, the call's tokens,
-    /// the token after them)`.  It runs at the start of the next step — the
-    /// hidden states it reads stay in the engine's workspace until the next
-    /// forward — so a prompt's fill (~90 ms at 8k) is not part of its
+    /// A head fill owed by the last call: `(request id, slot, the call's
+    /// tokens, the token after them)`.  It runs at the start of the next step
+    /// — the hidden states it reads stay in the engine's workspace until the
+    /// next forward — so a prompt's fill (~90 ms at 8k) is not part of its
     /// time to first token.
-    pending_sync: Vec<(u64, Vec<u32>, u32)>,
+    pending_sync: Vec<(u64, usize, Vec<u32>, u32)>,
     /// Draft rows verified by multi-sequence steps, for reporting.
     spec_rows: u64,
+    /// The prefix cache, when enabled ([`Scheduler::enable_prefix_cache`]).
+    prefix: Option<PrefixCache>,
+    /// Admissions, kept for checks (`PrefixCache::set_record`).
+    admissions: Vec<(u64, Admission)>,
 }
 
 fn tenyak_engine_draft_env() -> Option<usize> {
@@ -392,6 +417,8 @@ impl Scheduler {
             spec_accepted: 0,
             pending_sync: Vec::new(),
             spec_rows: 0,
+            prefix: None,
+            admissions: Vec::new(),
         })
         .map(|mut sc| {
             sc.set_speculative(default_spec_k());
@@ -437,6 +464,30 @@ impl Scheduler {
     /// Draft rows verified by multi-sequence steps so far.
     pub fn spec_rows(&self) -> u64 {
         self.spec_rows
+    }
+
+    /// Turn the prefix cache on (see [`crate::prefix`]): a finished request's
+    /// state stays in its slot, and a request whose prompt starts with what
+    /// a free slot was fed resumes there.  Allocates `cfg.checkpoints`
+    /// snapshots per slot.  Call before submitting anything, and after the
+    /// DFlash2 drafter (if any) is enabled.  A dry run does not use it.
+    pub fn enable_prefix_cache(&mut self, cfg: PrefixConfig) -> Result<(), String> {
+        if !self.is_idle() {
+            return Err("enable the prefix cache before submitting requests".into());
+        }
+        self.prefix = Some(PrefixCache::new(&self.engine, cfg)?);
+        self.engine.spec_settle = true;
+        Ok(())
+    }
+    pub fn prefix_cache(&self) -> Option<&PrefixCache> {
+        self.prefix.as_ref()
+    }
+    pub fn prefix_cache_mut(&mut self) -> Option<&mut PrefixCache> {
+        self.prefix.as_mut()
+    }
+    /// The admissions since the last call, with `PrefixCache::set_record`.
+    pub fn take_admissions(&mut self) -> Vec<(u64, Admission)> {
+        std::mem::take(&mut self.admissions)
     }
 
     /// Plan and run batches without sampling; see [`Scheduler::dry_run`].
@@ -535,7 +586,31 @@ impl Scheduler {
             images,
             runs,
             hooks,
+            splits: Vec::new(),
+            cold: false,
         });
+        Ok(id)
+    }
+
+    /// Verification: queue a prompt whose prefill calls end at each of
+    /// `splits` (on top of the usual chunking), and which never resumes from
+    /// the prefix cache (its slot is cleared completely).  This is the cold
+    /// reference a prefix-cache hit is compared with: the same prompt, the
+    /// same call boundaries up to the resume point.
+    pub fn submit_split(
+        &mut self,
+        tokens: Vec<u32>,
+        max_new_tokens: usize,
+        images: Vec<ImageInput>,
+        image_token_id: Option<u64>,
+        splits: Vec<usize>,
+        hooks: Option<Box<dyn RequestHooks>>,
+    ) -> Result<u64, String> {
+        let id = self.submit_with(tokens, max_new_tokens, images, image_token_id, hooks)?;
+        if let Some(p) = self.pending.back_mut() {
+            p.splits = splits;
+            p.cold = true;
+        }
         Ok(id)
     }
 
@@ -580,6 +655,17 @@ impl Scheduler {
     /// Run one batched step.  Returns an empty report when there is nothing to
     /// do (no queued or live sequences).
     pub fn step(&mut self) -> Result<StepReport, String> {
+        let r = self.step_inner();
+        if r.is_err() {
+            // the slots' states can no longer be trusted
+            if let Some(pc) = self.prefix.as_mut() {
+                pc.invalidate_all();
+            }
+        }
+        r
+    }
+
+    fn step_inner(&mut self) -> Result<StepReport, String> {
         let mut report = StepReport::default();
         self.flush_sync();
         if self.pending.is_empty() && self.live.is_empty() {
@@ -608,23 +694,64 @@ impl Scheduler {
                     self.engine.state.max_len
                 ));
             }
-            let slot = self.engine.new_sequence()?;
+            let mut head_synced = self.spec_k > 0 && !self.engine.dflash.is_some();
+            let mut tokens = p.tokens;
+            let mut fed = Vec::new();
+            let mut cuts: Vec<(usize, Option<CachePoint>)> = p.splits.iter().map(|&c| (c, None)).collect();
+            let via_cache = self.prefix.is_some() && !self.dry_run;
+            let (slot, cached) = match self.prefix.as_mut().filter(|_| via_cache) {
+                Some(pc) => {
+                    let a = pc.admit(&mut self.engine, p.id, &tokens, !p.cold)?;
+                    if pc.logging() {
+                        eprintln!("{}", PrefixCache::describe(&a, p.id));
+                    }
+                    if a.source.is_some() {
+                        head_synced &= a.head;
+                    }
+                    let first_image = tokens.iter().position(|&t| self.engine.is_vision_placeholder(t)).unwrap_or(tokens.len());
+                    cuts.extend(pc.cache_points(&tokens, a.cached, first_image).into_iter().map(|(c, k)| (c, Some(k))));
+                    let (slot, r) = (a.slot, a.cached);
+                    if pc.recording() {
+                        self.admissions.push((p.id, a));
+                    }
+                    fed = tokens[..r].to_vec();
+                    tokens.drain(..r);
+                    (slot, r)
+                }
+                None => (self.engine.new_sequence()?, 0),
+            };
+            cuts.retain(|&(c, _)| c > cached && c < cached + tokens.len() + 1);
+            cuts.sort_by_key(|c| c.0);
+            cuts.dedup_by_key(|c| c.0);
+            let mut hooks = p.hooks;
+            if let Some(h) = hooks.as_mut() {
+                h.on_admit(cached);
+            }
             self.live.push(Live {
                 id: p.id,
                 slot,
-                prompt_len: p.tokens.len(),
-                remaining: p.tokens,
+                prompt_len: cached + tokens.len(),
+                remaining: tokens,
                 generated: Vec::new(),
                 max_new_tokens: p.max_new_tokens,
                 finished: false,
                 finish: None,
-                hooks: p.hooks,
+                hooks,
                 images: p.images.into(),
                 runs: p.runs,
-                head_synced: self.spec_k > 0 && !self.engine.dflash.is_some(),
+                head_synced,
                 hi_share: 0.0,
+                via_cache,
+                fed,
+                cuts,
+                calls: Vec::new(),
             });
             if let Some(l) = self.live.last_mut() {
+                if cached > 0 {
+                    let prompt = std::mem::take(&mut l.fed);
+                    l.note_tokens(&prompt);
+                    l.fed = prompt;
+                }
                 let prompt = std::mem::take(&mut l.remaining);
                 l.note_tokens(&prompt);
                 l.remaining = prompt;
@@ -682,6 +809,12 @@ impl Scheduler {
             }
             // a decoding sequence: its next input is the token it just produced
             let next = *seq.generated.last().expect("decoder has a token");
+            if seq.via_cache {
+                seq.fed.push(next);
+                if self.prefix.as_ref().is_some_and(|p| p.recording()) {
+                    seq.calls.push(seq.fed.len());
+                }
+            }
             text_tokens.push(next);
             text_slots.push(seq.slot);
             text_plan.push((i, 1, true));
@@ -706,10 +839,17 @@ impl Scheduler {
             } else {
                 seq.remaining.len().min(budget)
             };
-            let take = adjust_for_runs(&seq.runs, off, want, budget);
+            let mut take = adjust_for_runs(&seq.runs, off, want, budget);
             if take == 0 {
                 // this step's leftover budget cannot hold the next run yet
                 continue;
+            }
+            // end the call at the next cache point (or forced split), unless
+            // that would split a placeholder run
+            if let Some(&(c, _)) = seq.cuts.iter().find(|(c, _)| *c > off) {
+                if c < off + take && !seq.runs.iter().any(|&(s, l)| s < c && s + l > c) {
+                    take = c - off;
+                }
             }
             let mut chunk_images: Vec<ImageInput> = Vec::new();
             while let Some(&(s, l)) = seq.runs.front() {
@@ -723,6 +863,12 @@ impl Scheduler {
                 }
             }
             let chunk: Vec<u32> = seq.remaining.drain(..take).collect();
+            if seq.via_cache {
+                seq.fed.extend_from_slice(&chunk);
+                if self.prefix.as_ref().is_some_and(|p| p.recording()) {
+                    seq.calls.push(off + take);
+                }
+            }
             // Sample only once the whole prompt has been consumed, and only if
             // the request asked for any tokens at all.
             let last = seq.remaining.is_empty() && seq.max_new_tokens > 0;
@@ -825,7 +971,9 @@ impl Scheduler {
         }
         for (i, off, rows) in sync_after {
             let seq = &mut self.live[i];
-            if !seq.finished {
+            // A finished sequence's head is synced too when its slot goes
+            // back to the prefix cache: its live end may be resumed.
+            if !seq.finished || seq.via_cache {
                 // the token after this call's rows: the next prompt token, or
                 // the one just sampled
                 let next = match seq.remaining.first() {
@@ -833,9 +981,29 @@ impl Scheduler {
                     None => seq.generated.last().copied(),
                 };
                 match next {
-                    Some(next) => self.pending_sync.push((seq.id, tokens[off..off + rows].to_vec(), next)),
+                    Some(next) => self.pending_sync.push((seq.id, seq.slot, tokens[off..off + rows].to_vec(), next)),
                     None => seq.head_synced = false,
                 }
+            }
+        }
+        // snapshots at the cache points these calls ended on (taken once the
+        // head fill above has run)
+        if let Some(pc) = self.prefix.as_mut() {
+            for &(i, _, _) in plan {
+                let seq = &mut self.live[i];
+                if !seq.via_cache {
+                    continue;
+                }
+                let pos = self.engine.state.seq_len[seq.slot];
+                if let Some(&(_, Some(kind))) = seq.cuts.iter().find(|c| c.0 == pos) {
+                    let head_next = if seq.head_synced {
+                        seq.remaining.first().or(seq.generated.last()).copied()
+                    } else {
+                        None
+                    };
+                    pc.owe(Owed { slot: seq.slot, id: seq.id, pos, kind, head_next });
+                }
+                seq.cuts.retain(|c| c.0 > pos);
             }
         }
         Ok(())
@@ -846,23 +1014,34 @@ impl Scheduler {
     fn flush_sync(&mut self) {
         let owed = std::mem::take(&mut self.pending_sync);
         let mut items: Vec<(usize, &[u32], u32)> = Vec::with_capacity(owed.len());
-        let mut ids: Vec<u64> = Vec::with_capacity(owed.len());
-        for (id, toks, next) in &owed {
-            if let Some(seq) = self.live.iter().find(|l| l.id == *id) {
-                if !seq.finished && seq.head_synced {
-                    items.push((seq.slot, toks, *next));
-                    ids.push(*id);
+        let mut ids: Vec<(u64, usize)> = Vec::with_capacity(owed.len());
+        for (id, slot, toks, next) in &owed {
+            let ok = match self.live.iter().find(|l| l.id == *id) {
+                Some(seq) => (!seq.finished || seq.via_cache) && seq.head_synced,
+                // reaped, its slot back in the prefix cache and not taken since
+                None => self.prefix.as_ref().is_some_and(|p| p.released_by(*slot, *id)),
+            };
+            if ok {
+                items.push((*slot, toks, *next));
+                ids.push((*id, *slot));
+            }
+        }
+        if !items.is_empty() {
+            if let Err(e) = self.engine.mtp_sync_multi(&items) {
+                let list: Vec<u64> = ids.iter().map(|x| x.0).collect();
+                eprintln!("[tenyak] MTP head sync failed ({e}); speculative decoding off for requests {list:?}");
+                for seq in self.live.iter_mut().filter(|l| list.contains(&l.id)) {
+                    seq.head_synced = false;
+                }
+                if let Some(pc) = self.prefix.as_mut() {
+                    for &(id, slot) in &ids {
+                        pc.head_lost(slot, id);
+                    }
                 }
             }
         }
-        if items.is_empty() {
-            return;
-        }
-        if let Err(e) = self.engine.mtp_sync_multi(&items) {
-            eprintln!("[tenyak] MTP head sync failed ({e}); speculative decoding off for requests {ids:?}");
-            for seq in self.live.iter_mut().filter(|l| ids.contains(&l.id)) {
-                seq.head_synced = false;
-            }
+        if let Some(pc) = self.prefix.as_mut() {
+            pc.take_owed(&self.engine);
         }
     }
 
@@ -895,6 +1074,17 @@ impl Scheduler {
         self.spec_accepted += step.accepted as u64;
         report.decoding += 1;
         report.rows += step.verified_rows;
+        if self.live[0].via_cache {
+            // fed: the step's token and the accepted drafts (the settled state)
+            let seq = &mut self.live[0];
+            let l0 = seq.fed.len();
+            seq.fed.push(token);
+            seq.fed.extend_from_slice(&emitted[..emitted.len().saturating_sub(1)]);
+            if self.prefix.as_ref().is_some_and(|p| p.recording()) {
+                // a verify computes each row as a one-row call would
+                seq.calls.extend(l0 + 1..=seq.fed.len());
+            }
+        }
         let id = self.live[0].id;
         for t in emitted {
             report.emitted.push((id, t));
@@ -1033,7 +1223,16 @@ impl Scheduler {
         report.decoding += n;
         report.rows += n + drafted;
         for (i, toks) in emitted.into_iter().enumerate() {
-            let id = self.live[i].id;
+            let seq = &mut self.live[i];
+            if seq.via_cache {
+                let l0 = seq.fed.len();
+                seq.fed.push(seqs[i].token);
+                seq.fed.extend_from_slice(&toks[..toks.len().saturating_sub(1)]);
+                if self.prefix.as_ref().is_some_and(|p| p.recording()) {
+                    seq.calls.extend(l0 + 1..=seq.fed.len());
+                }
+            }
+            let id = seq.id;
             report.emitted.extend(toks.into_iter().map(|t| (id, t)));
         }
         Ok(())
@@ -1045,7 +1244,21 @@ impl Scheduler {
         while i < self.live.len() {
             if self.live[i].finished {
                 let mut seq = self.live.swap_remove(i);
-                self.engine.free_sequence(seq.slot);
+                match self.prefix.as_mut().filter(|_| seq.via_cache) {
+                    Some(pc) => {
+                        // the token the head's last row consumed (see run_call)
+                        let head_next = if seq.head_synced {
+                            seq.remaining.first().or(seq.generated.last()).copied()
+                        } else {
+                            None
+                        };
+                        let fed = std::mem::take(&mut seq.fed);
+                        let calls = std::mem::take(&mut seq.calls);
+                        pc.release(&self.engine, seq.slot, seq.id, fed, head_next, calls);
+                        self.engine.release_sequence(seq.slot);
+                    }
+                    None => self.engine.free_sequence(seq.slot),
+                }
                 report.finished.push(seq.id);
                 if let Some(h) = seq.hooks.as_mut() {
                     h.on_finish(&seq.generated, seq.finish.unwrap_or(FinishReason::Length));
