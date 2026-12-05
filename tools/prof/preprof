@@ -1,0 +1,19 @@
+#!/bin/bash
+# usage: tools/prof/preprof NAME [LEN] [CHUNK] [extra env...] -> per-kernel table per prefill call
+cd "$(dirname "$0")/../.."; mkdir -p tmp/prof
+N=${1:-pp}; L=${2:-8192}; C=${3:-4096}; shift 3
+rm -f tmp/prof/$N.sqlite tmp/prof/$N.nsys-rep
+env "$@" tools/gpu --exclusive nsys profile -o tmp/prof/$N target/release/ctxbench models/qwen4-35b-a3b --len $L --chunk $C --decode 0 > /dev/null 2>&1
+nsys export --type sqlite -o tmp/prof/$N.sqlite tmp/prof/$N.nsys-rep >/dev/null 2>&1
+python3 - tmp/prof/$N.sqlite $((L / C)) <<'PY'
+import sqlite3,sys,collections
+db=sqlite3.connect(sys.argv[1]); cur=db.cursor(); n=int(sys.argv[2])
+names=dict(cur.execute("select id,value from StringIds"))
+ks=cur.execute("select start,end,shortName from CUPTI_ACTIVITY_KIND_KERNEL order by start").fetchall()
+tot=collections.defaultdict(lambda:[0,0])
+for s,e,nm in ks: tot[names[nm]][0]+=e-s; tot[names[nm]][1]+=1
+busy=sum(e-s for s,e,_ in ks)
+print(f"calls {n}: busy {busy/1e6/n:.1f} ms/call, kernels/call {len(ks)/n:.0f}")
+for k,(t,c) in sorted(tot.items(),key=lambda x:-x[1][0])[:32]:
+    print(f"{t/1e6/n:8.2f} ms {c/n:6.1f}x {t/c/1e3:9.1f} us  {k[:60]}")
+PY

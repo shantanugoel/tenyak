@@ -471,34 +471,24 @@ divergence is distinguishable from a tie, and it still passes.
 
 ## Tier 5 — housekeeping
 
-### 11. Clean `tmp/`
+### 11. Clean `tmp/`: DONE
 
-**Keep:** `tmp/venv-oracle` (the oracle needs it), `tmp/oracle/{tiny-*,real-*}`
-goldens, `tmp/oracle/vision*`, and anything an item above needs to reproduce a
-number.
-**Safe to drop:** `tmp/oracle/*-old-dump`, `tmp/vcaps`, `tmp/mtp-work`,
-`tmp/vision-work`, `tmp/parent-review`, `tmp/kernels-frozen` (stale),
-`tmp/imgproc-work`, `tmp/nvfp4-work`, `tmp/venv-ref` (the unused vLLM install),
-`tmp/venv-tok`, and `tmp/refbench/gguf` (106 GB, reproducible in ~5 min via
-`tools/refbench/convert.sh`).
+Cleaned 2026-12-05 (138 GB → 6.3 GB). What is left is what a check, the gate
+or a documented command reads: `tmp/oracle` goldens, `tmp/venv-oracle`,
+`tmp/imgproc-work`, `tmp/jpeg`, `tmp/mm`, `tmp/chat`, `tmp/nll`, `tmp/gate`
+(the gate's references and its latest run), `tmp/nvfp4-work`,
+`tmp/tokenizer-ref`, `tmp/tiny-tokenizer`, `tmp/prompt-16k.txt`,
+`tmp/test-image.png`, the upstream `modeling_`/`configuration_qwen4_moe.py`,
+`tmp/run-serve-check.sh`, `tmp/cmp_floor.py`, and `tmp/llama.cpp-checkout`.
+The llama.cpp GGUFs (`tmp/refbench/gguf`) are gone; `tools/refbench/convert.sh`
+rebuilds them in ~5 min. The profiling scripts moved to `tools/prof/`.
 
-Re-run `tools/baseline fast` after cleaning to prove nothing needed the deleted
-files.
+### 12. Retire the merged worktrees: DONE
 
-### 12. Retire the merged worktrees and zombie task records
-
-- Both older delegate branches are merged into master. The worktrees at
-  `~/.t3/worktrees/tenyak-engine/t3-0235b218-…` and `…/t3-4fcb038d-…` can be
-  removed with `git worktree remove` (the branches stay).
-- Merged and safe to remove: `t3/implement-image-processor`,
-  `t3/nvfp4-kv-kernels`, `t3/serve-sampler-http`,
-  `t3/reference-engine-benchmark`, `t3/optimize-vision-attention`,
-  `t3/qsa-flash-attention`, `t3/tile-qsa-indexer-scoring`.
-- Four background-task records still report `running` and cannot be cancelled:
-  `task_stop` answers `"Task is owned by another runtime"` because they belong to
-  a runtime instance that died at an earlier T3 restart. They were proven inert
-  (no process, no GPU work, no network, no writes). Only restarting T3 Code
-  clears them.
+Every `t3/*` branch and worktree is removed: all were merged into `main` or
+superseded (partial expert residency landed as 3393d1d; the Gated DeltaNet
+work is done, §5). The one research report that existed only in a worktree is
+now `docs/RESEARCH-2.md`.
 
 ### 13. Documentation
 

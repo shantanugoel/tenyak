@@ -13,8 +13,7 @@ cargo build --release --workspace
 
 `build.rs` compiles every `.cu` in `kernels/`. `TENYAK_KERNEL_FILES=a.cu,b.cu`
 pins a subset (for when a kernel elsewhere is half-written); a pinned list
-that omits a file another one calls fails at link time. Never point `TENYAK_KERNEL_DIR` at `tmp/kernels-frozen` — it
-is stale and predates `ty_vision_silu`.
+that omits a file another one calls fails at link time.
 
 ## Verify
 

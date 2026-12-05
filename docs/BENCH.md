@@ -54,7 +54,7 @@ The floor is the weight read: routed experts 2.01 GB + GDN 2.02 + `lm_head`
 28.3 ms at 233 GB/s**. Decode is at **1.13× its floor**. Under PDL the small
 kernels (norms, router, conv, GDN recurrence, combine) run underneath the next
 GEMV's weight prefetch, which is why removing one no longer moves the number:
-measure a decode change with `TENYAK_PDL=0` (`tmp/prof/decprof.sh`) to see its
+measure a decode change with `TENYAK_PDL=0` (`tools/prof/decprof`) to see its
 standalone cost, and with PDL on to see whether it matters.
 
 ### Decode, 4 concurrent streams (plain)
@@ -227,7 +227,7 @@ call). Net 1548 → 1476 ms per 8192 tokens (`TENYAK_PDL=0` profile), +6.6% at
 64k). The cost is 1.77 GiB more workspace (3.54 GiB) and ~0.1 s more engine
 start; decode is unchanged (32.6 ms either way at 32k over 64 steps — a 4-step
 run had suggested otherwise). The per-part table below is from the 8192-row
-profile. Where a 8192-row chunk's ~1544 ms goes (`tmp/prof/preprof.sh`,
+profile. Where a 8192-row chunk's ~1544 ms goes (`tools/prof/preprof`,
 `TENYAK_PDL=0`, 8–16k context):
 
 | part | ms/chunk | against its floor |

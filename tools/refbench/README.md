@@ -57,7 +57,9 @@ for both files.
 | `tmp/llama.cpp/` | 495 MB (source + CUDA build) |
 
 `tmp/refbench/gguf/` is reproducible from `convert.sh` in ~5 minutes, so it is
-safe to delete once the measurements are done. `tmp/venv-ref/` is only there to
+safe to delete once the measurements are done. (It, `tmp/venv-ref/` and the
+llama.cpp build were deleted after the comparison in `docs/BENCH.md`; rebuild
+them with the steps above to measure again.) `tmp/venv-ref/` is only there to
 document the vLLM attempt and can be deleted now — see "What was tried" below.
 Note `docs/BACKLOG.md` item 11 cleans `tmp/`; these three paths are new and are
 not in its keep list.

@@ -67,8 +67,7 @@ cargo build --release --workspace
 
 `build.rs` compiles every `.cu` in `kernels/`. `TENYAK_KERNEL_FILES=a.cu,b.cu`
 pins a subset (for when a kernel elsewhere is half-written); a pinned list
-that omits a file another one calls fails at link time. `tmp/kernels-frozen` is **stale** (predates `ty_vision_silu`)
-— never point `TENYAK_KERNEL_DIR` at it.
+that omits a file another one calls fails at link time.
 
 **If you are working in a git worktree, use your own build directory:**
 
@@ -170,8 +169,8 @@ prefetch. Consequences:
 
 * A stage profile with PDL on attributes time to the wrong kernels. For each
   kernel's standalone duration profile with `TENYAK_PDL=0`
-  (`tmp/prof/decprof.sh NAME [ENV]`, `tmp/prof/preprof.sh NAME LEN CHUNK [ENV]`;
-  `tmp/prof/marg.py` computes marginal costs).
+  (`tools/prof/decprof NAME [ENV]`, `tools/prof/preprof NAME LEN CHUNK [ENV]`;
+  `tools/prof/marg.py` computes marginal costs).
 * Deleting a small kernel often gives **zero** decode gain with PDL on. Judge a
   decode change with PDL on; judge where time goes with it off.
 

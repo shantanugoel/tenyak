@@ -1,0 +1,26 @@
+#!/bin/bash
+# usage: tools/prof/decprof NAME [extra env...]  -> per-kernel table over the last 16 decode steps at 8k
+cd "$(dirname "$0")/../.."; mkdir -p tmp/prof
+N=${1:-dp}; shift
+rm -f tmp/prof/$N.sqlite tmp/prof/$N.nsys-rep
+env "$@" tools/gpu --exclusive nsys profile --cuda-graph-trace=node -o tmp/prof/$N target/release/ctxbench models/qwen4-35b-a3b --len 8192 --decode 24 > /dev/null 2>&1
+nsys export --type sqlite -o tmp/prof/$N.sqlite tmp/prof/$N.nsys-rep >/dev/null 2>&1
+python3 - tmp/prof/$N.sqlite <<'PY'
+import sqlite3,sys,collections
+db=sqlite3.connect(sys.argv[1]); cur=db.cursor()
+names=dict(cur.execute("select id,value from StringIds"))
+ks=cur.execute("select start,end,shortName from CUPTI_ACTIVITY_KIND_KERNEL order by start").fetchall()
+# decode steps end with the lm_head gemv (the longest kernel); find the last 17 of them
+big=sorted(range(len(ks)),key=lambda i:-(ks[i][1]-ks[i][0]))[:400]
+heads=sorted(i for i in big if ks[i][1]-ks[i][0]>3e6)
+heads=heads[-17:]
+lo,hi=heads[0]+1,heads[-1]+1
+sel=ks[lo:hi]; n=len(heads)-1
+tot=collections.defaultdict(lambda:[0,0])
+busy=sum(e-s for s,e,_ in sel)
+for s,e,nm in sel: tot[names[nm]][0]+=e-s; tot[names[nm]][1]+=1
+span=sel[-1][1]-sel[0][0]
+print(f"steps {n}: span {span/1e6/n:.2f} ms/step busy {busy/1e6/n:.2f} gaps {(span-busy)/1e6/n:.2f} kernels/step {len(sel)/n:.0f}")
+for k,(t,c) in sorted(tot.items(),key=lambda x:-x[1][0])[:22]:
+    print(f"{t/1e6/n:8.3f} ms {c/n:6.1f}x {t/c/1e3:8.1f} us  {k[:50]}")
+PY
