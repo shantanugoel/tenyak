@@ -210,6 +210,19 @@ impl Drop for Engine {
 /// mapped pinned memory instead of copying them to the device first.
 const PLE_MAPPED_MAX_T: usize = 8;
 
+/// Capture mode only: `TENYAK_CAP_ONLY=a,b,...` keeps just the named captures
+/// (exact names), so a long sequence can dump a few tensors without syncing
+/// and downloading every stage.
+fn cap_wanted(name: &str) -> bool {
+    static ONLY: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    match ONLY.get_or_init(|| {
+        std::env::var("TENYAK_CAP_ONLY").ok().map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+    }) {
+        Some(list) => list.iter().any(|n| n == name),
+        None => true,
+    }
+}
+
 impl Engine {
     pub fn new(
         model_dir: &Path,
@@ -588,7 +601,7 @@ impl Engine {
     }
 
     pub(crate) fn cap(&self, name: &str, p: *mut c_void, n: usize) {
-        if !self.capture {
+        if !self.capture || !cap_wanted(name) {
             return;
         }
         self.stream.sync().expect("capture sync");
@@ -623,7 +636,7 @@ impl Engine {
     }
 
     fn cap_f32(&self, name: &str, p: *mut c_void, n: usize) {
-        if !self.capture {
+        if !self.capture || !cap_wanted(name) {
             return;
         }
         self.stream.sync().expect("capture sync");
@@ -640,7 +653,7 @@ impl Engine {
     }
 
     pub(crate) fn cap_i32(&self, name: &str, p: *mut c_void, n: usize) {
-        if !self.capture {
+        if !self.capture || !cap_wanted(name) {
             return;
         }
         self.stream.sync().expect("capture sync");

@@ -8,6 +8,32 @@ Every claim below is tagged **[V]** (read in a primary source, URL given) or
 
 ## 0. Verdict
 
+> **Update 2026-12-05 — measured on our BF16 target (supersedes §0.3 and §6.1/6.4).**
+> The tap is the **hyper-connection pre-mixed attention input of layer L+1**
+> (`hc.{L+1}.attn_mixed` in our captures, i.e. what layer L+1's attention block
+> consumes) for L in 19/23/27/31/35 — SGLang's usual "capture the input of layer
+> id+1" convention, applied after the HC pre-mix. Found empirically: of seven
+> candidates (stream mean/sum of the layer output or input, single streams,
+> the layer's own attn/mlp mix, the next layer's attn mix) only this one gives a
+> sane acceptance; every other one collapses to AL 1.2–1.6 with zero acceptance
+> past slot 4. Reference forward: `tmp/dflash/al.py` (written from SGLang
+> `models/dflash.py` + `speculative/dflash_worker_v2.py`), taps dumped by
+> `dflashdump` (`TENYAK_CAP_ONLY` capture filter), greedy, 768 generated tokens
+> per prompt, step chain replayed exactly (anchor p -> p + accepted + 1):
+>
+> | prompt | AL block 2 / 3 / 4 / 5 / 6 / 8 | slot-1 acceptance |
+> |---|---|---|
+> | English prose, 8k context | 1.77 / 2.33 / 2.71 / 2.95 / 3.13 / **3.27** | 0.79 |
+> | code, 8k context | 1.77 / 2.33 / 2.68 / 3.07 / 3.25 / **3.51** | 0.81 |
+> | Chinese, 431 tokens | 1.56 / 1.81 / 2.02 / 2.10 / 2.14 / **2.17** | 0.61 |
+>
+> (MT-Bench greedy on the card: 3.008.) Verify cost on our engine at 8k context
+> (`specprobe`): T=1 32.2 ms, 2 38.5, 3 45.1, 4 48.7, 5 52.7, 6 56.2, 7 62.7,
+> 8 68.0. With a ~3–7 ms draft that projects to ~19–21 ms/token at block 4–6
+> on prose and code, against 24.2 for MTP k=1 and 32.0 for plain decode —
+> **worth integrating**; block 8 is past the optimum.
+
+
 **1. It is not an MTP head. It is a separate 395 M-parameter block-diffusion draft
 model.** `DFlash2DraftModel`: 5 dense causal GQA layers + grouped dynamic
 convolutions + a rank-256 candidate selector, 0.736 GiB in BF16, 81 tensors. It

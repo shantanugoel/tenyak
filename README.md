@@ -29,12 +29,12 @@ Methods and per-component breakdowns are in `docs/BENCH.md` "Current numbers".
 ```bash
 export PATH=/usr/local/cuda-13.0/bin:$PATH
 export TENYAK_KERNEL_DIR=$PWD/kernels
-export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_qsa_tc.cu,tenyak_hc.cu,tenyak_moe.cu,tenyak_vision.cu,tenyak_nvfp4.cu
 cargo build --release --workspace
 ```
 
-`TENYAK_KERNEL_FILES` is the list of `.cu` files `build.rs` compiles; add a new
-kernel file to it. Never point `TENYAK_KERNEL_DIR` at `tmp/kernels-frozen` — it
+`build.rs` compiles every `.cu` in `kernels/`. `TENYAK_KERNEL_FILES=a.cu,b.cu`
+pins a subset (for when a kernel elsewhere is half-written); a pinned list
+that omits a file another one calls fails at link time. Never point `TENYAK_KERNEL_DIR` at `tmp/kernels-frozen` — it
 is stale and predates `ty_vision_silu`.
 
 ## Verify
