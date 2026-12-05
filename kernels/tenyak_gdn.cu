@@ -77,6 +77,9 @@ __device__ __forceinline__ float softplus_f(float x) {
 #define GDN_BLK 256
 #define GDN_L2_EPS 1e-6f
 #define GDN_DV_BLK 32 // Dv columns per block
+#ifndef GDN_INLINE_SEG_T
+#define GDN_INLINE_SEG_T 64 // recurrent calls up to this many rows segment in-kernel
+#endif
 #define GDN_GROUPS (GDN_BLK / GDN_DV_BLK)
 
 // ---------------------------------------------------------------------------
@@ -1218,9 +1221,9 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
     const float *__restrict__ dt_bias, const int *__restrict__ nseg_ptr,
     const int *__restrict__ seg_slot, const int *__restrict__ seg_start,
     const int *__restrict__ seg_count, float *__restrict__ state, bf16 *__restrict__ out,
-    float *__restrict__ snap, int Hk, int Hv, int Dk, int Dv, int ndv, int Hpk) {
+    float *__restrict__ snap, const int *__restrict__ row_slot, int T, int Hk, int Hv, int Dk,
+    int Dv, int ndv, int Hpk) {
     pdl_trigger();
-    pdl_wait_launder(q_raw, k_raw, v_raw, a_in, b_in, A_log, dt_bias, nseg_ptr, seg_slot, seg_start, seg_count, state, out, snap);
     extern __shared__ char smem_raw[];
 
     float *sST = (float *)smem_raw;          // [Dk][DV_BLK]
@@ -1232,7 +1235,52 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
     const int nwork = Hv * ndv;
     const int e = tid % DV_BLK;
     const int grp = tid / DV_BLK;
-    const int num_segments = *nseg_ptr;
+
+    // With `row_slot` (a short call) the segments are found here from the
+    // per-row slot ids, which the host uploaded before the forward, instead
+    // of by k_gdn_scan_slots: nothing this block needs before its first
+    // tile is written by the kernels in front of it, so the tile (2 MiB per
+    // layer in all) streams in before the PDL wait.  Only the rows' q/k/v/a/b
+    // come from the previous kernel.
+    int num_segments = 0;
+    auto find_seg = [&](int seg, int &sl, int &r0, int &nr) {
+        // the seg-th run of equal slot ids among the T rows
+        int k = -1;
+        sl = 0; r0 = 0; nr = 0;
+        for (int r = 0; r < T; ++r) {
+            const int sr = row_slot[r];
+            if (r == 0 || sr != row_slot[r - 1]) {
+                if (++k > seg) break;
+                if (k == seg) { sl = sr; r0 = r; }
+            }
+            if (k == seg) ++nr;
+        }
+    };
+    bool preloaded = false;
+    if (row_slot) {
+        for (int r = 0; r < T; ++r)
+            if (r == 0 || row_slot[r] != row_slot[r - 1]) ++num_segments;
+        const int wi = blockIdx.x;
+        if (wi < num_segments * nwork) {
+            const int seg = wi / nwork;
+            const int rem = wi - seg * nwork;
+            const int hv = rem / ndv;
+            const int dv0 = (rem - hv * ndv) * DV_BLK;
+            int sl, r0, nr;
+            find_seg(seg, sl, r0, nr);
+            const float *src = state + ((size_t)sl * Hv + hv) * Dk * Dv + dv0;
+            float *sv = snap ? snap + (size_t)hv * Dk * Dv + dv0 : nullptr;
+            for (int idx = tid; idx < Dk * DV_BLK; idx += GDN_BLK) {
+                const int dk = idx / DV_BLK, ee = idx - dk * DV_BLK;
+                const float v = (dv0 + ee < Dv) ? __ldcs(src + (size_t)dk * Dv + ee) : 0.f;
+                ((float *)smem_raw)[idx] = v;
+                if (sv && dv0 + ee < Dv) sv[(size_t)dk * Dv + ee] = v;
+            }
+            preloaded = true;
+        }
+    }
+    pdl_wait_launder(q_raw, k_raw, v_raw, a_in, b_in, A_log, dt_bias, nseg_ptr, seg_slot, seg_start, seg_count, state, out, snap);
+    if (!row_slot) num_segments = *nseg_ptr;
 
     for (int wi = blockIdx.x; wi < num_segments * nwork; wi += gridDim.x) {
         const int seg = wi / nwork;
@@ -1241,15 +1289,22 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
         const int dvb = rem - hv * ndv;
         const int hk = hv / Hpk;
         const int dv0 = dvb * DV_BLK;
-        const int slotid = seg_slot[seg];
-        const int row0 = seg_start[seg];
-        const int nrows = seg_count[seg];
+        int slotid, row0, nrows;
+        if (row_slot) {
+            find_seg(seg, slotid, row0, nrows);
+        } else {
+            slotid = seg_slot[seg];
+            row0 = seg_start[seg];
+            nrows = seg_count[seg];
+        }
 
         // load the state tile once; it is carried across the rows of the
         // segment.  With `snap` (one segment only: a speculative verify) the
         // state as it was before this call is also saved there, which is the
         // snapshot a rejected draft restores, without a separate copy.
-        {
+        if (preloaded && wi == (int)blockIdx.x) {
+            // loaded before the wait
+        } else {
             const float *src = state + ((size_t)slotid * Hv + hv) * Dk * Dv + dv0;
             float *sv = snap ? snap + (size_t)hv * Dk * Dv + dv0 : nullptr;
             for (int idx = tid; idx < Dk * DV_BLK; idx += GDN_BLK) {
@@ -1574,16 +1629,20 @@ extern "C" int ty_gdn_recurrent_snap(const void *q_raw, const void *k_raw, const
         attr_set = true;
     }
 
-    // rows of one slot form a contiguous segment and must be applied in order
-    launch_pdl(k_gdn_scan_slots, dim3(1), dim3(1024), 0, (cudaStream_t)((cudaStream_t)stream), slot, T, nseg, seg_slot, seg_start,
-                                                         seg_count);
+    // Rows of one slot form a contiguous segment and must be applied in order.
+    // A short call finds its segments inside the recurrent kernel (see there);
+    // a long one gets the table from k_gdn_scan_slots.
+    const bool inl = T <= GDN_INLINE_SEG_T;
+    if (!inl)
+        launch_pdl(k_gdn_scan_slots, dim3(1), dim3(1024), 0, (cudaStream_t)((cudaStream_t)stream), slot, T, nseg, seg_slot, seg_start,
+                   seg_count);
 
     const long long total = (long long)T * Hv * ndv;
     int grid = (int)(total < 65535 ? total : 65535);
     if (grid < 1) grid = 1;
     launch_pdl(k_gdn_recurrent<GDN_DV_BLK>, dim3(grid), dim3(GDN_BLK), smem, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, (const bf16 *)a,
         (const bf16 *)b, A_log, dt_bias, nseg, seg_slot, seg_start, seg_count, (float *)state,
-        (bf16 *)out, snap, Hk, Hv, Dk, Dv, ndv, Hpk);
+        (bf16 *)out, snap, inl ? slot : nullptr, T, Hk, Hv, Dk, Dv, ndv, Hpk);
     TY_CHECK(cudaGetLastError());
     return 0;
 }

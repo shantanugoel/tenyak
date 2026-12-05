@@ -579,7 +579,10 @@ constexpr int HS_TG = 4;     // tokens per pass (smem holds their normed rows)
 #define HS_MINB 2
 #endif
 constexpr int HS_RPB = HS_RPB_DEF; // down/inject rows per block
-constexpr int HS_KIT = 4;    // K <= HS_KIT * 2048
+constexpr int HS_KIT = 4;
+#ifndef HS_UP_NP
+#define HS_UP_NP 1
+#endif    // K <= HS_KIT * 2048
 
 // low[t, r] (r < lowr) and inj[t, r - lowr] for this block's rows; block 0 also
 // writes inv[t, c] for k_hcs_up_mix.
@@ -719,8 +722,11 @@ __global__ __launch_bounds__(HC_NT, HS_MINB) void k_hcs_down(
     }
 }
 
-// mixed[t, n]: one warp per n (8 per block), the four stream dots of length
-// lowr split over the lanes, then gate / product / mean.
+// mixed[t, n]: NP consecutive n per warp (8 warps per block), the four stream
+// dots of length lowr split over the lanes, then gate / product / mean.  TM
+// bounds T, so the accumulators are sized to the call.  All of a warp's
+// weight chunks are loaded before the PDL wait.
+template <int TM, int NP>
 __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
     const bf16 *__restrict__ low, const bf16 *__restrict__ w_up, const bf16 *__restrict__ x,
     const float *__restrict__ inv, const bf16 *__restrict__ w_norm, bf16 *__restrict__ mixed,
@@ -729,75 +735,84 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
     bf16 *sL = (bf16 *)smem; // [T][lowr]
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int K = hc * h;
-    const int n = blockIdx.x * (HC_NT / 32) + warp;
+    const int nb = (blockIdx.x * (HC_NT / 32) + warp) * NP;
     pdl_trigger();
-    // the warp's four weight chunks first, so their latency overlaps the low load
-    // (and the end of k_hcs_down)
-    uint4 wpre[4];
+    uint4 wpre[NP][4];
 #pragma unroll
-    for (int c = 0; c < 4; ++c)
-        wpre[c] = (n < h && c < hc && lane * 8 < lowr)
-                      ? __ldcs(reinterpret_cast<const uint4 *>(w_up + (size_t)(c * h + n) * lowr + lane * 8))
-                      : make_uint4(0, 0, 0, 0);
+    for (int j = 0; j < NP; ++j)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            wpre[j][c] = (nb + j < h && c < hc && lane * 8 < lowr)
+                             ? __ldcs(reinterpret_cast<const uint4 *>(w_up + (size_t)(c * h + nb + j) * lowr + lane * 8))
+                             : make_uint4(0, 0, 0, 0);
     pdl_wait_launder(low, x, inv, mixed);
     // x, inv and the norm weight for every (token, stream) this warp needs,
     // one per lane (lane = 4 t + c), so the epilogue does not wait on them
-    float xpre = 0.f, ivpre = 0.f, w1pre = 0.f;
-    if (n < h) {
+    float xpre[NP], ivpre = 0.f, w1pre[NP];
+    {
         const int tt = lane >> 2, cc = lane & 3;
-        if (tt < T && cc < hc) {
-            xpre = to_f(x[(size_t)tt * K + (size_t)cc * h + n]);
-            ivpre = inv[(size_t)tt * hc + cc];
+        const bool ok = tt < T && cc < hc;
+        if (ok) ivpre = inv[(size_t)tt * hc + cc];
+#pragma unroll
+        for (int j = 0; j < NP; ++j) {
+            const int n = nb + j;
+            xpre[j] = (ok && n < h) ? to_f(x[(size_t)tt * K + (size_t)cc * h + n]) : 0.f;
+            w1pre[j] = (lane < hc && n < h) ? 1.f + to_f(w_norm[(size_t)lane * h + n]) : 0.f;
         }
-        if (lane < hc) w1pre = 1.f + to_f(w_norm[(size_t)lane * h + n]);
     }
     for (int i = tid * 8; i < T * lowr; i += HC_NT * 8)
         *reinterpret_cast<uint4 *>(sL + i) = *reinterpret_cast<const uint4 *>(low + i);
     __syncthreads();
-    if (n >= h) return;
-    float accm[8];
 #pragma unroll
-    for (int t = 0; t < 8; ++t) accm[t] = 0.f;
-    for (int c = 0; c < hc; ++c) {
-        // each weight chunk is loaded once and dotted with every token's low
-        const bf16 *wr = w_up + (size_t)(c * h + n) * lowr;
-        float d[8];
+    for (int j = 0; j < NP; ++j) {
+        const int n = nb + j;
+        if (n >= h) break;
+        float accm[TM];
 #pragma unroll
-        for (int t = 0; t < 8; ++t) d[t] = 0.f;
-        for (int k = lane * 8; k < lowr; k += 256) {
-            const uint4 wv = (k == lane * 8) ? wpre[c & 3] : *reinterpret_cast<const uint4 *>(wr + k);
-            const bf16 *wb = reinterpret_cast<const bf16 *>(&wv);
-            float wf[8];
+        for (int t = 0; t < TM; ++t) accm[t] = 0.f;
 #pragma unroll
-            for (int q = 0; q < 8; ++q) wf[q] = to_f(wb[q]);
+        for (int c = 0; c < 4; ++c) {
+            if (c >= hc) break;
+            // each weight chunk is loaded once and dotted with every token's low
+            const bf16 *wr = w_up + (size_t)(c * h + n) * lowr;
+            float d[TM];
 #pragma unroll
-            for (int t = 0; t < 8; ++t) {
+            for (int t = 0; t < TM; ++t) d[t] = 0.f;
+            for (int k = lane * 8; k < lowr; k += 256) {
+                const uint4 wv = (k == lane * 8) ? wpre[j][c] : *reinterpret_cast<const uint4 *>(wr + k);
+                const bf16 *wb = reinterpret_cast<const bf16 *>(&wv);
+                float wf[8];
+#pragma unroll
+                for (int q = 0; q < 8; ++q) wf[q] = to_f(wb[q]);
+#pragma unroll
+                for (int t = 0; t < TM; ++t) {
+                    if (t >= T) break;
+                    const uint4 lv = *reinterpret_cast<const uint4 *>(sL + (size_t)t * lowr + k);
+                    const bf16 *lb = reinterpret_cast<const bf16 *>(&lv);
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) d[t] += wf[q] * to_f(lb[q]);
+                }
+            }
+            const float w1 = __shfl_sync(0xffffffffu, w1pre[j], c);
+#pragma unroll
+            for (int t = 0; t < TM; ++t) {
                 if (t >= T) break;
-                const uint4 lv = *reinterpret_cast<const uint4 *>(sL + (size_t)t * lowr + k);
-                const bf16 *lb = reinterpret_cast<const bf16 *>(&lv);
+                float v = d[t];
 #pragma unroll
-                for (int q = 0; q < 8; ++q) d[t] += wf[q] * to_f(lb[q]);
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+                const bf16 mw = to_b(v);
+                const bf16 gate = to_b(1.f / (1.f + expf(-to_f(mw))));
+                const float xv = __shfl_sync(0xffffffffu, xpre[j], t * 4 + c);
+                const float ivv = __shfl_sync(0xffffffffu, ivpre, t * 4 + c);
+                const bf16 nv = to_b((xv * ivv) * w1);
+                accm[t] += to_f(to_b(to_f(gate) * to_f(nv)));
             }
         }
-        const float w1 = __shfl_sync(0xffffffffu, w1pre, c);
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < TM; ++t) {
             if (t >= T) break;
-            float v = d[t];
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
-            const bf16 mw = to_b(v);
-            const bf16 gate = to_b(1.f / (1.f + expf(-to_f(mw))));
-            const float xv = __shfl_sync(0xffffffffu, xpre, t * 4 + c);
-            const float ivv = __shfl_sync(0xffffffffu, ivpre, t * 4 + c);
-            const bf16 nv = to_b((xv * ivv) * w1);
-            accm[t] += to_f(to_b(to_f(gate) * to_f(nv)));
+            if (lane == 0) mixed[(size_t)t * h + n] = to_b(accm[t] / (float)hc);
         }
-    }
-#pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        if (t >= T) break;
-        if (lane == 0) mixed[(size_t)t * h + n] = to_b(accm[t] / (float)hc);
     }
 }
 
@@ -832,7 +847,13 @@ extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *
                         (const bf16 *)w_inj, (bf16 *)low, (bf16 *)inj, inv, T, h, hc, lowr, nrows,
                         eps, 1.f / (float)hc));
     const size_t sm2 = (size_t)T * lowr * sizeof(bf16);
-    TY_CHECK(launch_pdl(k_hcs_up_mix, dim3((h + HC_NT / 32 - 1) / (HC_NT / 32)), dim3(HC_NT), sm2,
+    // accumulators sized to the call (the 8-token version's registers cost
+    // ~0.3 ms per T = 1 forward); HS_UP_NP = 2 columns per warp (one wave of
+    // 128 blocks) measured slower than 1
+    constexpr int NP = HS_UP_NP;
+    auto up = T == 1 ? k_hcs_up_mix<1, NP> : T == 2 ? k_hcs_up_mix<2, NP> : T <= 4 ? k_hcs_up_mix<4, NP> : k_hcs_up_mix<8, NP>;
+    const int cols = (HC_NT / 32) * NP;
+    TY_CHECK(launch_pdl(up, dim3((h + cols - 1) / cols), dim3(HC_NT), sm2,
                         st, (const bf16 *)low, (const bf16 *)w_up, (const bf16 *)x,
                         (const float *)inv, (const bf16 *)w_norm, (bf16 *)mixed, T, h, hc, lowr));
     return 0;
