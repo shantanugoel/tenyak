@@ -189,6 +189,14 @@ pub struct Engine {
     pub(crate) spec_timing: Option<crate::mtp::SpecTiming>,
 }
 
+impl Drop for Engine {
+    /// Background promoters hold the store; stop them so it is freed with
+    /// the engine instead of after warm-up finishes.
+    fn drop(&mut self) {
+        self.store.stop_warmers();
+    }
+}
+
 impl Engine {
     pub fn new(
         model_dir: &Path,
@@ -961,6 +969,7 @@ impl Engine {
             } else if !self.graph_failed.contains(&key)
                 && self.graph_seen.get(&key).copied().unwrap_or(0) >= 1
                 && !self.store.warming()
+                && self.store.all_resident()
             {
                 self.stream.begin_capture().map_err(|e| format!("graph begin: {e}"))?;
                 let r = self.device_pass(tokens, images, &groups, t, nrows);
@@ -993,6 +1002,8 @@ impl Engine {
             return Ok(Vec::new());
         }
         self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        // the first pass has its experts: background promotion may take the rest
+        self.store.release_expert_warmer();
 
         // ---- host-side bookkeeping -------------------------------------
         // (the n-gram context was advanced in `ple`)
@@ -1694,8 +1705,10 @@ impl Engine {
         let si = cfg.shared_expert_intermediate_size;
 
         let wr = self.store.device_ptr(moe.router)?;
-        let wgu = self.store.device_ptr(moe.gate_up_proj)?;
-        let wd = self.store.device_ptr(moe.down_proj)?;
+        // the reserved ranges: while the store is still promoting, only the
+        // experts this call routes to are made resident (below, after routing)
+        let wgu = self.store.base_ptr(moe.gate_up_proj)?;
+        let wd = self.store.base_ptr(moe.down_proj)?;
         let wsg = self.store.device_ptr(moe.shared_gate_proj)?;
         let wsu = self.store.device_ptr(moe.shared_up_proj)?;
         let wsd = self.store.device_ptr(moe.shared_down_proj)?;
@@ -1745,6 +1758,23 @@ impl Engine {
                 t, e, k, cfg.norm_topk_prob,
             )
             .map_err(|e| format!("route: {e}"))?;
+        }
+        // Boot: some experts may not be resident yet.  Read the routing back
+        // and promote the experts it uses before any kernel reads them (the
+        // expert kernels touch only routed experts' weights).  Never reached
+        // in a graph capture: capture waits for `all_resident`.
+        if !(self.store.is_resident(moe.gate_up_proj) && self.store.is_resident(moe.down_proj)) {
+            let mut idx = vec![0i32; t * k];
+            ws.route_idx.copy_to_host(&mut idx).map_err(|e| format!("route_idx d2h: {e}"))?;
+            let mut used = vec![false; e];
+            for &x in &idx {
+                if x >= 0 && (x as usize) < e {
+                    used[x as usize] = true;
+                }
+            }
+            let which: Vec<usize> = (0..e).filter(|&x| used[x]).collect();
+            self.store.ensure_slices(moe.gate_up_proj, &which)?;
+            self.store.ensure_slices(moe.down_proj, &which)?;
         }
         // Small T: routed + shared experts in two fused launches (see
         // `k_moed_up` / `k_moed_down`).  `TENYAK_MOE_DECODE_MAX_T` (default 4)

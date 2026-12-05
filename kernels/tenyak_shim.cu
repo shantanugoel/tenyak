@@ -126,6 +126,110 @@ extern "C" int ty_host_device_ptr(void **dp, void *p) {
     return 0;
 }
 
+// ------------------------------------------------ virtual memory (VMM)
+//
+// A tensor whose slices are made resident on demand: the address range is
+// reserved up front (no physical memory), and each slice is backed by its own
+// physical allocation when it is first needed.  Used for the stacked expert
+// tensors, so a short prompt's first token needs only the experts it routes to
+// instead of all 256 per layer.  The driver entry points are looked up through
+// the runtime, so the host links nothing beyond cudart.
+#include <cuda.h>
+namespace {
+struct Vmm {
+    decltype(&cuMemCreate) create = nullptr;
+    decltype(&cuMemRelease) release = nullptr;
+    decltype(&cuMemAddressReserve) reserve = nullptr;
+    decltype(&cuMemAddressFree) addr_free = nullptr;
+    decltype(&cuMemMap) map = nullptr;
+    decltype(&cuMemUnmap) unmap = nullptr;
+    decltype(&cuMemSetAccess) set_access = nullptr;
+    decltype(&cuMemGetAllocationGranularity) gran = nullptr;
+    bool ok = false;
+};
+const Vmm &vmm() {
+    static Vmm v = [] {
+        Vmm v;
+        auto get = [](const char *name, void **fn) {
+            cudaDriverEntryPointQueryResult q;
+            return cudaGetDriverEntryPoint(name, fn, cudaEnableDefault, &q) == cudaSuccess &&
+                   q == cudaDriverEntryPointSuccess && *fn != nullptr;
+        };
+        v.ok = get("cuMemCreate", (void **)&v.create) && get("cuMemRelease", (void **)&v.release) &&
+               get("cuMemAddressReserve", (void **)&v.reserve) &&
+               get("cuMemAddressFree", (void **)&v.addr_free) && get("cuMemMap", (void **)&v.map) &&
+               get("cuMemUnmap", (void **)&v.unmap) && get("cuMemSetAccess", (void **)&v.set_access) &&
+               get("cuMemGetAllocationGranularity", (void **)&v.gran);
+        return v;
+    }();
+    return v;
+}
+CUmemAllocationProp vmm_prop() {
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    prop.location.id = dev;
+    return prop;
+}
+}  // namespace
+
+// Allocation granularity in bytes (0 if the VMM API is unavailable).
+extern "C" size_t ty_vmm_granularity(void) {
+    const Vmm &v = vmm();
+    if (!v.ok) return 0;
+    CUmemAllocationProp prop = vmm_prop();
+    size_t g = 0;
+    if (v.gran(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) return 0;
+    return g;
+}
+
+// Reserve `bytes` of device address space (a multiple of the granularity).
+extern "C" int ty_vmm_reserve(void **va, size_t bytes) {
+    const Vmm &v = vmm();
+    if (!v.ok) return -1;
+    CUdeviceptr p = 0;
+    CUresult r = v.reserve(&p, bytes, 0, 0, 0);
+    if (r != CUDA_SUCCESS) return (int)r;
+    *va = (void *)p;
+    return 0;
+}
+
+// Back [va, va+bytes) with a fresh physical allocation, readable and writable
+// by this device.  `handle` receives the allocation for ty_vmm_unmap.
+extern "C" int ty_vmm_map(void *va, size_t bytes, unsigned long long *handle) {
+    const Vmm &v = vmm();
+    if (!v.ok) return -1;
+    CUmemAllocationProp prop = vmm_prop();
+    CUmemGenericAllocationHandle h;
+    CUresult r = v.create(&h, bytes, &prop, 0);
+    if (r != CUDA_SUCCESS) return (int)r;
+    r = v.map((CUdeviceptr)va, bytes, 0, h, 0);
+    if (r != CUDA_SUCCESS) { v.release(h); return (int)r; }
+    CUmemAccessDesc ad = {};
+    ad.location = prop.location;
+    ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    r = v.set_access((CUdeviceptr)va, bytes, &ad, 1);
+    if (r != CUDA_SUCCESS) { v.unmap((CUdeviceptr)va, bytes); v.release(h); return (int)r; }
+    *handle = (unsigned long long)h;
+    return 0;
+}
+
+extern "C" int ty_vmm_unmap(void *va, size_t bytes, unsigned long long handle) {
+    const Vmm &v = vmm();
+    if (!v.ok) return -1;
+    CUresult r = v.unmap((CUdeviceptr)va, bytes);
+    CUresult r2 = v.release((CUmemGenericAllocationHandle)handle);
+    return r != CUDA_SUCCESS ? (int)r : (int)r2;
+}
+
+extern "C" int ty_vmm_free(void *va, size_t bytes) {
+    const Vmm &v = vmm();
+    if (!v.ok) return -1;
+    return (int)v.addr_free((CUdeviceptr)va, bytes);
+}
+
 // Pinned staging buffer (for the n-gram rows we pread out of the page cache).
 extern "C" int ty_malloc_host(void **p, size_t bytes) {
     TY_CHECK(cudaHostAlloc(p, bytes, cudaHostAllocMapped));

@@ -37,11 +37,11 @@ use std::fs::File;
 use std::os::unix::io::IntoRawFd;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
-use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, MEMCPY_HOST_TO_DEVICE};
+use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_HOST_TO_DEVICE};
 
 use crate::safetensors::{Dtype, ShardHeader};
 
@@ -100,12 +100,79 @@ impl NgramTable {
     }
 }
 
+/// A stacked expert tensor made resident one expert at a time.
+///
+/// Each layer's routed experts are one tensor (`[256, 1024, 2048]` for
+/// gate_up, `[256, 2048, 512]` for down), so promoting by tensor made the first
+/// token of an 8-token prompt wait for all 67.7 GiB.  Here the tensor's device
+/// address range is reserved up front and each expert's 4 MiB / 2 MiB slice is
+/// backed by its own physical allocation when first needed (the slices are
+/// whole multiples of the 2 MiB mapping granularity).  The kernels index the
+/// stacked tensor as before; the forward pass makes the experts a call routes
+/// to resident before launching them (`ensure_slices`).
+struct Sliced {
+    range: VmmRange,
+    slice_bytes: usize,
+    /// per expert: 0 absent, 1 being promoted, 2 resident
+    state: Vec<AtomicU8>,
+    nres: AtomicUsize,
+}
+
+/// Whether stacked expert tensors are promoted per expert
+/// (`TENYAK_SLICED=0` promotes them whole).  Needs staged promotion and the
+/// CUDA virtual memory API.
+fn sliced_promotion() -> bool {
+    static M: OnceLock<bool> = OnceLock::new();
+    *M.get_or_init(|| {
+        staged_promotion()
+            && std::env::var("TENYAK_SLICED").as_deref() != Ok("0")
+            && VmmRange::granularity() > 0
+    })
+}
+
 /// Decrements `warm_running` however a promoter thread exits.
-struct WarmGuard(Arc<ModelStore>);
+struct WarmGuard(Option<Arc<ModelStore>>);
 impl Drop for WarmGuard {
     fn drop(&mut self) {
-        self.0.warm_running.fetch_sub(1, Ordering::AcqRel);
+        if let Some(store) = self.0.take() {
+            store.warm_running.fetch_sub(1, Ordering::AcqRel);
+        }
     }
+}
+
+/// The first local of every promoter thread, so it is dropped last: after
+/// the thread's own reference to the store (the last one frees every device
+/// buffer) and its pinned staging are gone, it tells the exit handler this
+/// thread will make no more CUDA calls.
+struct ExitGuard;
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        STAGE.with(|c| drop(c.borrow_mut().take()));
+        WARM_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Process exit while promoter threads are still copying: CUDA tears itself
+/// down in an `atexit` handler, and a promoter inside a driver call at that
+/// moment crashed the process (exit 139 after a passing forwardcheck).  This
+/// handler is registered after CUDA initialises, so it runs first: it tells
+/// the promoters to stop and waits (bounded) for them to leave.
+static WARM_STOP: AtomicBool = AtomicBool::new(false);
+static WARM_THREADS: AtomicUsize = AtomicUsize::new(0);
+extern "C" fn stop_warmers_at_exit() {
+    WARM_STOP.store(true, Ordering::Release);
+    let t0 = std::time::Instant::now();
+    while WARM_THREADS.load(Ordering::Acquire) > 0
+        && t0.elapsed() < std::time::Duration::from_secs(5)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+fn register_exit_stop() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        libc::atexit(stop_warmers_at_exit);
+    });
 }
 
 pub struct ModelStore {
@@ -115,6 +182,21 @@ pub struct ModelStore {
     pub index: HashMap<String, usize>,
     pub ngram: Option<NgramTable>,
     resident: Vec<OnceLock<DeviceBuf>>,
+    /// Stacked expert tensors (`[E, ...]`) whose experts become resident one
+    /// at a time; `None` for everything else.  See [`Sliced`].
+    sliced: Vec<Option<Sliced>>,
+    /// Expert slices a forward pass is waiting for.  Promoter threads take
+    /// these before their own background order, and the waiting thread works
+    /// the queue too.
+    urgent: std::sync::Mutex<std::collections::VecDeque<(usize, usize)>>,
+    /// Set once every warmable tensor is fully resident.
+    all_resident: AtomicBool,
+    /// See [`ModelStore::release_expert_warmer`].
+    expert_gate: AtomicBool,
+    /// Forward passes currently waiting in `ensure_slices`.  Background
+    /// promotion starts no new read while this is non-zero, so a waiting pass
+    /// gets the whole disk instead of a share of it.
+    urgent_waiters: AtomicUsize,
     /// Held while a tensor is being promoted, so a second thread asking for it
     /// waits for the first copy instead of reading the tensor again.
     promoting: Vec<std::sync::Mutex<()>>,
@@ -142,6 +224,8 @@ pub struct ModelStore {
     /// legacy-stream copies, which would invalidate a graph capture on the
     /// engine's (blocking) stream, so the engine only captures once this is 0.
     warm_running: AtomicUsize,
+    /// Set by `stop_warmers`.
+    stop: AtomicBool,
     /// Ceiling on resident weight bytes, set by the engine from the device's
     /// total minus everything else it has already allocated.
     ///
@@ -287,7 +371,35 @@ impl ModelStore {
         }
 
         let resident = (0..infos.len()).map(|_| OnceLock::new()).collect();
-        let promoting = (0..infos.len()).map(|_| std::sync::Mutex::new(())).collect();
+        // the CUDA context must exist before address space can be reserved
+        let stream = Stream::new().map_err(|e| format!("cuda stream: {e}"))?;
+        register_exit_stop();
+        let gran = VmmRange::granularity();
+        let mut sliced = Vec::with_capacity(infos.len());
+        for i in &infos {
+            let n = i.shape.first().copied().unwrap_or(0);
+            let ok = sliced_promotion()
+                && i.is_expert()
+                && i.shape.len() >= 2
+                && n > 1
+                && i.nbytes % n == 0
+                && (i.nbytes / n) % gran == 0;
+            sliced.push(if ok {
+                let range = VmmRange::reserve(i.nbytes)
+                    .map_err(|e| format!("reserve {}: cuda error {e}", i.name))?;
+                Some(Sliced {
+                    range,
+                    slice_bytes: i.nbytes / n,
+                    state: (0..n).map(|_| AtomicU8::new(0)).collect(),
+                    nres: AtomicUsize::new(0),
+                })
+            } else {
+                None
+            });
+        }
+        let promoting = (0..infos.len())
+            .map(|_| std::sync::Mutex::new(()))
+            .collect();
         let ngram = Self::find_ngram_table(&infos, &index);
 
         let store = Self {
@@ -297,8 +409,13 @@ impl ModelStore {
             index,
             ngram,
             resident,
+            sliced,
+            urgent: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            all_resident: AtomicBool::new(false),
+            expert_gate: AtomicBool::new(!sliced_promotion()),
+            urgent_waiters: AtomicUsize::new(0),
             promoting,
-            stream: Stream::new().map_err(|e| format!("cuda stream: {e}"))?,
+            stream,
             warmed_bytes: AtomicU64::new(0),
             warmed_tensors: AtomicU64::new(0),
             promote_ns: AtomicU64::new(0),
@@ -307,6 +424,7 @@ impl ModelStore {
             promote_drop_ns: AtomicU64::new(0),
             warm_gate: Arc::new(AtomicBool::new(false)),
             warm_running: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
             warm_budget: AtomicU64::new(u64::MAX),
             warm_halted: AtomicBool::new(false),
         };
@@ -439,7 +557,170 @@ impl ModelStore {
     }
 
     pub fn is_resident(&self, id: usize) -> bool {
-        self.resident[id].get().is_some()
+        match &self.sliced[id] {
+            Some(sl) => sl.nres.load(Ordering::Acquire) == sl.state.len(),
+            None => self.resident[id].get().is_some(),
+        }
+    }
+
+    /// Whether every weight except the n-gram table is fully resident (so a
+    /// forward pass will not have to stop for a promotion).
+    pub fn all_resident(&self) -> bool {
+        if self.all_resident.load(Ordering::Acquire) {
+            return true;
+        }
+        let all = self
+            .infos
+            .iter()
+            .filter(|i| !i.is_ngram())
+            .all(|i| self.is_resident(i.id));
+        if all {
+            self.all_resident.store(true, Ordering::Release);
+        }
+        all
+    }
+
+    /// Whether tensor `id` is promoted one expert at a time.
+    pub fn is_sliced(&self, id: usize) -> bool {
+        self.sliced[id].is_some()
+    }
+
+    /// Device address of tensor `id` without promoting it: for a sliced tensor
+    /// the reserved range, whose experts may not be resident yet (see
+    /// [`ModelStore::ensure_slices`]); anything else is promoted as by
+    /// [`ModelStore::device_ptr`].
+    pub fn base_ptr(&self, id: usize) -> Result<*mut c_void, String> {
+        match &self.sliced[id] {
+            Some(sl) => Ok(sl.range.as_ptr()),
+            None => self.device_ptr(id),
+        }
+    }
+
+    /// Make experts `which` of sliced tensor `id` resident, promoting the
+    /// absent ones (with the promoter threads' help) and waiting for any that
+    /// another thread is already promoting.
+    pub fn ensure_slices(&self, id: usize, which: &[usize]) -> Result<(), String> {
+        let Some(sl) = &self.sliced[id] else {
+            self.device_ptr(id)?;
+            return Ok(());
+        };
+        if sl.nres.load(Ordering::Acquire) == sl.state.len() {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.urgent_waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiting = Waiting(&self.urgent_waiters);
+        let mut claimed = Vec::new();
+        for &e in which {
+            if sl.state[e]
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                claimed.push(e);
+            }
+        }
+        if !claimed.is_empty() {
+            let mut q = self.urgent.lock().unwrap_or_else(|e| e.into_inner());
+            q.extend(claimed.iter().map(|&e| (id, e)));
+        }
+        // work the queue (ours and anyone else's) until it is empty, then wait
+        // for slices other threads still have in flight
+        while let Some((qid, e)) = self.pop_urgent() {
+            self.promote_slice(qid, e)?;
+        }
+        for &e in which {
+            while sl.state[e].load(Ordering::Acquire) != 2 {
+                if let Some((qid, qe)) = self.pop_urgent() {
+                    self.promote_slice(qid, qe)?;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(20));
+                }
+            }
+        }
+        self.promote_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if std::env::var_os("TENYAK_SLICE_LOG").is_some() {
+            eprintln!(
+                "[slices] {} want {} claimed {} in {:.1} ms",
+                self.infos[id].name,
+                which.len(),
+                claimed.len(),
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(())
+    }
+
+    fn pop_urgent(&self) -> Option<(usize, usize)> {
+        self.urgent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    /// Back expert `e` of sliced tensor `id` with device memory and copy it in.
+    /// The caller has moved the slice's state from 0 to 1.
+    fn promote_slice(&self, id: usize, e: usize) -> Result<(), String> {
+        self.promote_run(id, e, e + 1)
+    }
+
+    /// [`ModelStore::promote_slice`] for experts `e0..e1` at once: one mapping
+    /// and one staged copy.  The VMM calls cost ~110 us per mapping and
+    /// serialise across threads, so the background order maps runs; a forward
+    /// pass's scattered experts go one at a time.
+    fn promote_run(&self, id: usize, e0: usize, e1: usize) -> Result<(), String> {
+        let sl = self.sliced[id].as_ref().expect("sliced tensor");
+        let info = &self.infos[id];
+        let off = e0 * sl.slice_bytes;
+        let len = (e1 - e0) * sl.slice_bytes;
+        let t0 = std::time::Instant::now();
+        if let Err(rc) = sl.range.map(off, len) {
+            for e in e0..e1 {
+                sl.state[e].store(0, Ordering::Release);
+            }
+            return Err(format!(
+                "map {} experts {e0}..{e1}: cuda error {rc}",
+                info.name
+            ));
+        }
+        let t_malloc = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let dst = unsafe { (sl.range.as_ptr() as *mut u8).add(off) } as *mut c_void;
+        self.staged_copy_range(id, off, len, dst)?;
+        let t_copy = t1.elapsed();
+        let t2 = std::time::Instant::now();
+        self.drop_source_range(id, off, len);
+        let t_drop = t2.elapsed();
+        self.warmed_bytes.fetch_add(len as u64, Ordering::Relaxed);
+        self.promote_malloc_ns
+            .fetch_add(t_malloc.as_nanos() as u64, Ordering::Relaxed);
+        self.promote_copy_ns
+            .fetch_add(t_copy.as_nanos() as u64, Ordering::Relaxed);
+        self.promote_drop_ns
+            .fetch_add(t_drop.as_nanos() as u64, Ordering::Relaxed);
+        for e in e0..e1 {
+            sl.state[e].store(2, Ordering::Release);
+        }
+        let n = e1 - e0;
+        if sl.nres.fetch_add(n, Ordering::AcqRel) + n == sl.state.len() {
+            self.warmed_tensors.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Let the background promoters start on expert weights.  Until this is
+    /// called they promote dense tensors and then only serve forward passes'
+    /// requests, so the first prompt's routed experts do not queue behind
+    /// 60 GiB of experts it does not use.  The engine calls it once its first
+    /// forward pass has returned.
+    pub fn release_expert_warmer(&self) {
+        self.expert_gate.store(true, Ordering::Release);
     }
 
     pub fn resident_bytes(&self) -> u64 {
@@ -448,6 +729,13 @@ impl ModelStore {
 
     /// Device pointer for a tensor, copying it into device memory on first use.
     pub fn device_ptr(&self, id: usize) -> Result<*mut c_void, String> {
+        if let Some(sl) = &self.sliced[id] {
+            if sl.nres.load(Ordering::Acquire) != sl.state.len() {
+                let all: Vec<usize> = (0..sl.state.len()).collect();
+                self.ensure_slices(id, &all)?;
+            }
+            return Ok(sl.range.as_ptr());
+        }
         if let Some(b) = self.resident[id].get() {
             return Ok(b.as_ptr());
         }
@@ -468,7 +756,7 @@ impl ModelStore {
         let t_malloc = t0.elapsed();
         let t1 = std::time::Instant::now();
         if staged_promotion() {
-            self.staged_copy(id, &buf)?;
+            self.staged_copy_range(id, 0, info.nbytes, buf.as_ptr())?;
         } else {
             buf.copy_from_host(self.host_bytes(id))
                 .map_err(|e| format!("H2D {}: {e}", info.name))?;
@@ -480,7 +768,7 @@ impl ModelStore {
         let t2 = std::time::Instant::now();
         // The device copy is now authoritative; let the kernel reclaim the
         // page-cache pages so we do not pay for the weights twice.
-        self.drop_source_pages(id);
+        self.drop_source_range(id, 0, info.nbytes);
         let t_drop = t2.elapsed();
         self.warmed_bytes
             .fetch_add(info.nbytes as u64, Ordering::Relaxed);
@@ -498,12 +786,12 @@ impl ModelStore {
 
     /// Fraction of tensor `id`'s pages in the page cache (`mincore` on the
     /// mapping).
-    fn cached_fraction(&self, id: usize) -> f64 {
+    fn cached_fraction(&self, id: usize, off0: usize, nbytes: usize) -> f64 {
         let info = &self.infos[id];
         let ps = page_size();
         let base = self.shards[info.shard].mmap.as_ptr() as usize;
-        let start = (base + info.offset) & !(ps - 1);
-        let end = (base + info.offset + info.nbytes + ps - 1) & !(ps - 1);
+        let start = (base + info.offset + off0) & !(ps - 1);
+        let end = (base + info.offset + off0 + nbytes + ps - 1) & !(ps - 1);
         let npages = (end - start) / ps;
         let mut v = vec![0u8; npages];
         let rc = unsafe { libc::mincore(start as *mut c_void, end - start, v.as_mut_ptr()) };
@@ -524,31 +812,45 @@ impl ModelStore {
     /// GiB that the allocator otherwise hands out at ~27 GB/s (2.5 s).  Here the
     /// disk read is a plain `pread` with no CUDA call in flight, and the copy is
     /// an async DMA from pinned memory.
-    fn staged_copy(&self, id: usize, dst: &DeviceBuf) -> Result<(), String> {
+    fn staged_copy_range(
+        &self,
+        id: usize,
+        off0: usize,
+        nbytes: usize,
+        dst: *mut c_void,
+    ) -> Result<(), String> {
         let info = &self.infos[id];
         let shard = &self.shards[info.shard];
-        let cached = self.cached_fraction(id);
+        let cached = self.cached_fraction(id, off0, nbytes);
         let direct = staging() == Staging::Direct && shard.dfd >= 0 && cached < 0.5;
         let fd = if direct { shard.dfd } else { shard.fd };
         STAGE.with(|cell| -> Result<(), String> {
             let mut st = cell.borrow_mut();
             if st.is_none() {
-                let mk = || PinnedBuf::new(STAGE_BYTES + 2 * DIRECT_ALIGN).map_err(|e| format!("staging buffer: {e}"));
+                let mk = || {
+                    PinnedBuf::new(STAGE_BYTES + 2 * DIRECT_ALIGN)
+                        .map_err(|e| format!("staging buffer: {e}"))
+                };
                 let ms = || Stream::new_nonblocking().map_err(|e| format!("staging stream: {e}"));
-                *st = Some(Stage { buf: [mk()?, mk()?], streams: [ms()?, ms()?] });
+                *st = Some(Stage {
+                    buf: [mk()?, mk()?],
+                    streams: [ms()?, ms()?],
+                });
             }
             let stage = st.as_ref().unwrap();
             let mut off = 0usize;
             let mut k = 0usize;
-            while off < info.nbytes {
-                let len = STAGE_BYTES.min(info.nbytes - off);
+            while off < nbytes {
+                let len = STAGE_BYTES.min(nbytes - off);
                 let b = k & 1;
                 // the DMA that last used this buffer must be done before refilling it
-                stage.streams[b].sync().map_err(|e| format!("staging sync: {e}"))?;
+                stage.streams[b]
+                    .sync()
+                    .map_err(|e| format!("staging sync: {e}"))?;
                 let host = stage.buf[b].host_ptr() as *mut u8;
                 // the file range to read: exact when buffered, widened to whole
                 // blocks when direct (the DMA then starts `head` bytes in)
-                let want0 = info.offset + off;
+                let want0 = info.offset + off0 + off;
                 let (rd0, head, rdlen) = if direct {
                     let a = want0 & !(DIRECT_ALIGN - 1);
                     let e = (want0 + len + DIRECT_ALIGN - 1) & !(DIRECT_ALIGN - 1);
@@ -570,12 +872,16 @@ impl ModelStore {
                         return Err(format!(
                             "read {}: {}",
                             info.name,
-                            if r == 0 { "unexpected EOF".to_string() } else { std::io::Error::last_os_error().to_string() }
+                            if r == 0 {
+                                "unexpected EOF".to_string()
+                            } else {
+                                std::io::Error::last_os_error().to_string()
+                            }
                         ));
                     }
                     got += r as usize;
                 }
-                let d = unsafe { (dst.as_ptr() as *mut u8).add(off) } as *mut c_void;
+                let d = unsafe { (dst as *mut u8).add(off) } as *mut c_void;
                 let src = unsafe { host.add(head) } as *const c_void;
                 memcpy_async(d, src, len, MEMCPY_HOST_TO_DEVICE, &stage.streams[b])
                     .map_err(|e| format!("H2D {}: {e}", info.name))?;
@@ -621,12 +927,22 @@ impl ModelStore {
     ///
     /// On unified memory this matters twice over: a device copy plus its
     /// page-cache source double-counts against 121.6 GiB.
-    fn drop_source_pages(&self, id: usize) {
+    ///
+    /// For part of a tensor (one expert) only the pages wholly inside the range
+    /// are dropped; a boundary page shared with a neighbouring expert stays.
+    fn drop_source_range(&self, id: usize, off0: usize, nbytes: usize) {
         let info = &self.infos[id];
         let ps = page_size();
         let shard = &self.shards[info.shard];
-        let start = info.offset & !(ps - 1);
-        let end = (info.offset + info.nbytes + ps - 1) & !(ps - 1);
+        let (a, b) = (info.offset + off0, info.offset + off0 + nbytes);
+        let (start, end) = if off0 == 0 && nbytes == info.nbytes {
+            (a & !(ps - 1), (b + ps - 1) & !(ps - 1))
+        } else {
+            ((a + ps - 1) & !(ps - 1), b & !(ps - 1))
+        };
+        if end <= start {
+            return;
+        }
         unsafe {
             libc::posix_fadvise(
                 shard.fd,
@@ -716,13 +1032,30 @@ impl ModelStore {
         self.warm_gate.store(true, Ordering::Release);
     }
 
+    /// Process exit, or the owner asked the promoters to stop.
+    fn stopping(&self) -> bool {
+        WARM_STOP.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire)
+    }
+
+    /// Stop every background promoter and wait for them to leave.  Promoters
+    /// hold a reference to the store, so without this an owner that drops
+    /// its engine mid-warm-up keeps the whole store (and its device memory)
+    /// alive while the next one loads: servecheck on the real model built a
+    /// second engine that way and ran out of memory.
+    pub fn stop_warmers(&self) {
+        self.stop.store(true, Ordering::Release);
+        while self.warm_running.load(Ordering::Acquire) > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Whether a background promoter may still issue CUDA calls.
     pub fn warming(&self) -> bool {
         self.warm_running.load(Ordering::Acquire) > 0
     }
 
     fn wait_for_warm_gate(&self) {
-        while !self.warm_gate.load(Ordering::Acquire) {
+        while !self.warm_gate.load(Ordering::Acquire) && !self.stopping() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
@@ -732,10 +1065,16 @@ impl ModelStore {
     pub fn spawn_warmer(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
         let store = Arc::clone(self);
         self.warm_running.fetch_add(1, Ordering::AcqRel);
+        WARM_THREADS.fetch_add(1, Ordering::AcqRel);
         std::thread::spawn(move || {
-            let _running = WarmGuard(Arc::clone(&store));
+            let _exit = ExitGuard;
+            let store = store;
+            let _running = WarmGuard(Some(Arc::clone(&store)));
             store.wait_for_warm_gate();
             for id in store.warm_order() {
+                if store.stopping() {
+                    return;
+                }
                 if store.is_resident(id) {
                     continue;
                 }
@@ -788,16 +1127,138 @@ impl ModelStore {
         // one promoter: H2D copy 84.99 s, cudaMalloc 19.47 s, MADV_DONTNEED
         // 0.39 s.
         let mut handles = Vec::new();
+        if sliced_promotion() {
+            // One shared work list: whole dense tensors, then sliced tensors
+            // one expert at a time (in file order, so layer by layer).  A
+            // worker takes the next item off a shared cursor, and before each
+            // one serves whatever a forward pass is waiting for.
+            const RUN: usize = 4; // experts per background mapping
+            let mut items: Vec<(usize, usize)> = Vec::new(); // (id, first expert or usize::MAX)
+            for &id in &order {
+                match &self.sliced[id] {
+                    Some(sl) => items.extend((0..sl.state.len()).step_by(RUN).map(|e| (id, e))),
+                    None => items.push((id, usize::MAX)),
+                }
+            }
+            let items = Arc::new(items);
+            let cursor = Arc::new(AtomicUsize::new(0));
+            // A few threads never take background experts: a decode step
+            // during the warm-up asks for ~16 slices per layer, and with every
+            // thread inside a background read it waited for one to finish.
+            let urgent_only = if threads >= 8 { 4 } else { 0 };
+            for k in 0..threads {
+                let store = Arc::clone(self);
+                let items = Arc::clone(&items);
+                let cursor = Arc::clone(&cursor);
+                self.warm_running.fetch_add(1, Ordering::AcqRel);
+                WARM_THREADS.fetch_add(1, Ordering::AcqRel);
+                handles.push(std::thread::spawn(move || {
+                    let _exit = ExitGuard;
+                    let store = store;
+                    let _running = WarmGuard(Some(Arc::clone(&store)));
+                    store.wait_for_warm_gate();
+                    loop {
+                        if store.stopping() {
+                            return;
+                        }
+                        while let Some((id, e)) = store.pop_urgent() {
+                            if let Err(err) = store.promote_slice(id, e) {
+                                eprintln!(
+                                    "[warmer] {} expert {e} failed: {err}",
+                                    store.infos[id].name
+                                );
+                            }
+                        }
+                        // a forward pass is waiting: no new background read
+                        if store.urgent_waiters.load(Ordering::Acquire) > 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                            continue;
+                        }
+                        // experts wait for the gate; urgent requests keep being served
+                        let next = cursor.load(Ordering::Relaxed);
+                        if let Some(&(_, e)) = items.get(next) {
+                            if e != usize::MAX
+                                && (k < urgent_only || !store.expert_gate.load(Ordering::Acquire))
+                            {
+                                std::thread::sleep(std::time::Duration::from_micros(50));
+                                continue;
+                            }
+                        } else if k < urgent_only {
+                            // background order done: stay while anything is
+                            // still being promoted, then exit
+                            if store.all_resident() {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                            continue;
+                        }
+                        let i = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(id, e)) = items.get(i) else { return };
+                        if e == usize::MAX {
+                            if store.is_resident(id) {
+                                continue;
+                            }
+                            if !store.warm_fits(store.infos[id].nbytes) {
+                                return;
+                            }
+                            if let Err(err) = store.device_ptr(id) {
+                                eprintln!("[warmer] tensor {} failed: {err}", store.infos[id].name);
+                            }
+                        } else {
+                            let sl = store.sliced[id].as_ref().expect("sliced");
+                            let end = (e + RUN).min(sl.state.len());
+                            if !store.warm_fits((end - e) * sl.slice_bytes) {
+                                return;
+                            }
+                            // claim what is still absent and promote each
+                            // contiguous claimed stretch with one mapping
+                            let mut x = e;
+                            while x < end {
+                                if sl.state[x]
+                                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                                    .is_err()
+                                {
+                                    x += 1;
+                                    continue;
+                                }
+                                let mut y = x + 1;
+                                while y < end
+                                    && sl.state[y]
+                                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                                        .is_ok()
+                                {
+                                    y += 1;
+                                }
+                                if let Err(err) = store.promote_run(id, x, y) {
+                                    eprintln!(
+                                        "[warmer] {} experts {x}..{y} failed: {err}",
+                                        store.infos[id].name
+                                    );
+                                }
+                                x = y;
+                            }
+                        }
+                    }
+                }));
+            }
+            return handles.swap_remove(0);
+        }
         for k in 0..threads {
             let store = Arc::clone(self);
             let front = Arc::clone(&front);
             let done = Arc::clone(&done);
             let order = order.clone();
             self.warm_running.fetch_add(1, Ordering::AcqRel);
+            WARM_THREADS.fetch_add(1, Ordering::AcqRel);
             handles.push(std::thread::spawn(move || {
-                let _running = WarmGuard(Arc::clone(&store));
+                let _exit = ExitGuard;
+                let store = store;
+                let _running = WarmGuard(Some(Arc::clone(&store)));
                 store.wait_for_warm_gate();
                 for (i, &id) in order.iter().enumerate() {
+                    if store.stopping() {
+                        return;
+                    }
                     if i % threads != k {
                         continue;
                     }
@@ -837,6 +1298,9 @@ impl ModelStore {
                     while (i as u64).saturating_sub(front.load(Ordering::Relaxed))
                         > prefetch as u64
                     {
+                        if store.stopping() {
+                            return;
+                        }
                         std::thread::sleep(std::time::Duration::from_micros(200));
                     }
                     if !store.is_resident(id) {

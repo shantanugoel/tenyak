@@ -121,6 +121,7 @@ fn main() {
     //  helper instead; see the unit tests in scheduler.rs)
 
     // ---- 3. a hook that samples greedily gives the scheduler's own tokens
+    drop(sched); // one engine at a time: the real model fits only once
     let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
     let p = prompt(1, 5, vocab);
     let plain = sched.submit(p.clone(), 6);
@@ -158,6 +159,7 @@ fn main() {
     drop(o);
 
     // ---- 4. negative control: a hook that samples wrongly does not match
+    drop(sched); // one engine at a time: the real model fits only once
     let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
     let plain = sched.submit(p.clone(), 4);
     let seen_bad = Arc::new(Mutex::new(Observed::default()));
@@ -186,6 +188,7 @@ fn main() {
     );
 
     // ---- 5. on_token can stop a request early, with the right reason
+    drop(sched); // one engine at a time: the real model fits only once
     let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
     let seen = Arc::new(Mutex::new(Observed::default()));
     sched
@@ -213,6 +216,7 @@ fn main() {
     drop(o);
 
     // ---- 6. cancel frees the slot and reports Cancelled
+    drop(sched); // one engine at a time: the real model fits only once
     let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
     let seen = Arc::new(Mutex::new(Observed::default()));
     let id = sched
@@ -251,6 +255,7 @@ fn main() {
     );
 
     // ---- 7. a prompt that does not fit is an error, not a silent truncation
+    drop(sched); // one engine at a time: the real model fits only once
     let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
     let too_long = prompt(3, MAX_LEN + 4, vocab);
     let id = sched.submit(too_long, 2);
@@ -263,6 +268,7 @@ fn main() {
     let _ = id;
 
     // ---- 8. cancel on a queued request drops it before admission
+    drop(sched); // one engine at a time: the real model fits only once
     let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
     let a = sched.submit(prompt(4, 5, vocab), 4);
     let b = sched.submit(prompt(5, 5, vocab), 4);

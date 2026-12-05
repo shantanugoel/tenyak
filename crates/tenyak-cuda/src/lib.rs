@@ -61,6 +61,12 @@ extern "C" {
         k: c_int,
     ) -> c_int;
 
+    fn ty_vmm_granularity() -> usize;
+    fn ty_vmm_reserve(va: *mut *mut c_void, bytes: usize) -> c_int;
+    fn ty_vmm_map(va: *mut c_void, bytes: usize, handle: *mut u64) -> c_int;
+    fn ty_vmm_unmap(va: *mut c_void, bytes: usize, handle: u64) -> c_int;
+    fn ty_vmm_free(va: *mut c_void, bytes: usize) -> c_int;
+
     fn ty_host_register(p: *mut c_void, bytes: usize) -> c_int;
     fn ty_host_unregister(p: *mut c_void) -> c_int;
     fn ty_host_device_ptr(dp: *mut *mut c_void, p: *mut c_void) -> c_int;
@@ -196,6 +202,73 @@ impl Drop for DeviceBuf {
 // already prevent.
 unsafe impl Send for DeviceBuf {}
 unsafe impl Sync for DeviceBuf {}
+
+/// A reserved device address range whose pieces are backed by physical memory
+/// on demand (the CUDA virtual memory API).  Reserving costs no memory; each
+/// [`VmmRange::map`] commits exactly the bytes it covers.  Everything mapped is
+/// released on drop.
+pub struct VmmRange {
+    va: *mut c_void,
+    bytes: usize,
+    maps: std::sync::Mutex<Vec<(usize, usize, u64)>>,
+}
+
+impl VmmRange {
+    /// Mapping granularity in bytes, or 0 when the VMM API is unavailable.
+    pub fn granularity() -> usize {
+        static G: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *G.get_or_init(|| unsafe { ty_vmm_granularity() })
+    }
+    /// Reserve `bytes` (rounded up to the granularity) of address space.
+    pub fn reserve(bytes: usize) -> CudaResult<Self> {
+        let g = Self::granularity();
+        if g == 0 {
+            return Err(-1);
+        }
+        let bytes = bytes.div_ceil(g) * g;
+        let mut va = std::ptr::null_mut();
+        let rc = unsafe { ty_vmm_reserve(&mut va, bytes) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self { va, bytes, maps: std::sync::Mutex::new(Vec::new()) })
+    }
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.va
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// Back `[off, off + len)` with new physical memory.  Both must be
+    /// multiples of the granularity, and the range must not be mapped yet.
+    pub fn map(&self, off: usize, len: usize) -> CudaResult<()> {
+        let g = Self::granularity();
+        assert!(off % g == 0 && len % g == 0 && off + len <= self.bytes);
+        let mut h = 0u64;
+        let p = unsafe { (self.va as *mut u8).add(off) } as *mut c_void;
+        let rc = unsafe { ty_vmm_map(p, len, &mut h) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        self.maps.lock().unwrap_or_else(|e| e.into_inner()).push((off, len, h));
+        Ok(())
+    }
+}
+
+impl Drop for VmmRange {
+    fn drop(&mut self) {
+        let maps = std::mem::take(&mut *self.maps.lock().unwrap_or_else(|e| e.into_inner()));
+        for (off, len, h) in maps {
+            unsafe { ty_vmm_unmap((self.va as *mut u8).add(off) as *mut c_void, len, h) };
+        }
+        unsafe { ty_vmm_free(self.va, self.bytes) };
+    }
+}
+
+// SAFETY: as for DeviceBuf: a handle into the process-wide primary context;
+// `maps` is behind a mutex.
+unsafe impl Send for VmmRange {}
+unsafe impl Sync for VmmRange {}
 
 pub struct Stream {
     ptr: *mut c_void,
