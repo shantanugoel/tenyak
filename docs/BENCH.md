@@ -57,6 +57,23 @@ GEMV's weight prefetch, which is why removing one no longer moves the number:
 measure a decode change with `TENYAK_PDL=0` (`tmp/prof/decprof.sh`) to see its
 standalone cost, and with PDL on to see whether it matters.
 
+### Decode, 4 concurrent streams (plain; speculation is single-stream)
+
+| context | total tok/s | per stream | ms/step | prefill (4 × len) |
+|---|---|---|---|---|
+| 8,192 | **72.9** | 18.2 | 54.9 | 5,837 tok/s |
+| 32,768 | **82.2** | 20.5 | 48.7 | 5,555 tok/s |
+| 65,536 | **72.9** | 18.2 | 54.9 | 5,339 tok/s |
+| 131,072 | **71.6** | 17.9 | 55.9 | 4,982 tok/s |
+
+`ctxbench --slots 4 --len L --chunk 4096 --decode 32|64 --repeat 2
+--wait-resident`, pass 2, weights held by `tenyak-hold`. A 4-stream step costs
+49–56 ms against 32 ms for one stream: the 4 tokens route to mostly different
+experts (up to 32 of 256 per layer instead of 8), so the step reads ~2× the
+expert bytes. How much the streams' experts overlap depends on the text, which
+is why 32k is faster than 8k here; both reproduce (54.9 / 48.7 / 55.0 ms on
+reruns).
+
 ### Speculative decoding (MTP head, k=1) — on by default when DFlash2 is not loaded
 
 `schedbench`, 8k context, the request's own sampler picks each committed token

@@ -10,19 +10,21 @@ to run one model the way I want on my own machine.*
 
 ## Performance
 
-One stream, BF16, DGX Spark:
+BF16, DGX Spark. Decode is one stream unless it says otherwise:
 
 | | |
 |---|---|
 | decode (plain), 8k / 32k / 64k / 128k context | **31.3 / 31.1 / 30.4 / 29.5 tok/s** |
+| decode, 4 concurrent streams, 8k / 32k / 64k / 128k context | **72.9 / 82.2 / 72.9 / 71.6 tok/s** total (18–20 tok/s per stream) |
 | decode with the built-in MTP head (server default) | **42.6 tok/s** (mean over 7 chat prompts) |
 | decode with the DFlash2 drafter (optional) | **52.8 tok/s** mean: prose ~46, code 67, math 77 |
 | prefill, 8k / 32k / 64k / 128k context | **5,404 / 5,543 / 5,347 / 4,981 tok/s** |
 | cold start to all 67.7 GiB of weights resident | **9.7 s** (first reply to a short prompt: 3.7 s) |
 | warm start with `tenyak-hold` running | **1.6 s** |
 
-Speculative decoding is exact: MTP and DFlash2 output is token-for-token
-identical to plain decoding.
+Speculative decoding (MTP, DFlash2) is exact: output is token-for-token
+identical to plain decoding. It is used when one request is running; with
+several, the server decodes them as a plain batch.
 
 ## Run it
 
