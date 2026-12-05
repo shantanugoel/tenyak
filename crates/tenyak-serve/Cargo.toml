@@ -33,3 +33,6 @@ path = "src/bin/mktinytok.rs"
 [[bin]]
 name = "servecheck"
 path = "src/bin/servecheck.rs"
+
+[lints]
+workspace = true

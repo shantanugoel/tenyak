@@ -118,7 +118,7 @@ fn main() {
             "step used {} rows, budget is {row_budget}",
             r.rows
         );
-        assert!(r.rows > 0 || r.finished.len() > 0, "step did nothing");
+        assert!(r.rows > 0 || !r.finished.is_empty(), "step did nothing");
         if steps > 10_000 {
             println!("FAIL: scheduler did not converge");
             std::process::exit(1);

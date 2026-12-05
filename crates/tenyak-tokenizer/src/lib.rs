@@ -179,7 +179,7 @@ impl Tokenizer {
             if segment.trainable {
                 labels.extend(toks.iter().map(|&t| t as i64));
             } else {
-                labels.extend(std::iter::repeat(IGNORE_INDEX).take(toks.len()));
+                labels.extend(std::iter::repeat_n(IGNORE_INDEX, toks.len()));
             }
         }
         Ok((ids, labels))

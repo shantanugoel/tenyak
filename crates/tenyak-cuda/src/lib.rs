@@ -6,9 +6,8 @@
 //!
 //! The kernel wrappers take device pointers and hand them to the GPU; the host
 //! never dereferences them, so they are not `unsafe fn` (clippy's
-//! `not_unsafe_ptr_arg_deref` cannot see that), and they take one argument per
-//! kernel parameter (`too_many_arguments`).
-#![allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+//! `not_unsafe_ptr_arg_deref` cannot see that).
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
@@ -182,7 +181,7 @@ impl DeviceBuf {
         self.bytes
     }
     pub fn copy_from_host<T: Copy>(&self, src: &[T]) -> CudaResult<()> {
-        assert!(src.len() * std::mem::size_of::<T>() <= self.bytes);
+        assert!(std::mem::size_of_val(src) <= self.bytes);
         let rc = unsafe {
             ty_host_to_device(
                 self.ptr,
@@ -196,7 +195,7 @@ impl DeviceBuf {
         Ok(())
     }
     pub fn copy_to_host<T: Copy>(&self, dst: &mut [T]) -> CudaResult<()> {
-        assert!(dst.len() * std::mem::size_of::<T>() <= self.bytes);
+        assert!(std::mem::size_of_val(dst) <= self.bytes);
         let rc = unsafe {
             ty_device_to_host(
                 dst.as_mut_ptr() as *mut c_void,
@@ -304,7 +303,7 @@ impl VmmRange {
     /// multiples of the granularity, and the range must not be mapped yet.
     pub fn map(&self, off: usize, len: usize) -> CudaResult<()> {
         let g = Self::granularity();
-        assert!(off % g == 0 && len % g == 0 && off + len <= self.bytes);
+        assert!(off.is_multiple_of(g) && len.is_multiple_of(g) && off + len <= self.bytes);
         let mut h = 0u64;
         let p = unsafe { (self.va as *mut u8).add(off) } as *mut c_void;
         let rc = unsafe { ty_vmm_map(p, len, &mut h) };

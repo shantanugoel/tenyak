@@ -55,3 +55,6 @@ path = "src/bin/hccheck.rs"
 [[bin]]
 name = "gdncheck"
 path = "src/bin/gdncheck.rs"
+
+[lints]
+workspace = true

@@ -54,7 +54,6 @@ pub fn small(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
 /// `out = hidden + inj * block_out` per stream (`out` may alias `hidden`), and
 /// when the next hyper-connection is fused, its per-stream inverse RMS.
 /// Returns whether `inv` now holds the stats of `out`.
-#[allow(clippy::too_many_arguments)]
 pub fn post(
     s: &Stream,
     hidden: *const c_void,
@@ -76,7 +75,6 @@ pub fn post(
 
 /// The hyper-connection mix.  `inv` is fp32 `[t, hc_count]` scratch; when
 /// `inv_ready` it already holds the stats of `hidden` (from [`post`]).
-#[allow(clippy::too_many_arguments)]
 pub fn hyper_connection(
     lt: &Lt,
     s: &Stream,

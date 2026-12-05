@@ -229,7 +229,7 @@ pub fn process_rgb(rgb: &RgbImage, cfg: &ImageProcConfig) -> Result<(Vec<f32>, G
             cfg.patch_size
         ));
     }
-    if grid_h % cfg.merge_size != 0 || grid_w % cfg.merge_size != 0 {
+    if !grid_h.is_multiple_of(cfg.merge_size) || !grid_w.is_multiple_of(cfg.merge_size) {
         return Err(format!(
             "patch grid {grid_h}x{grid_w} is not divisible by merge_size {}",
             cfg.merge_size
@@ -250,14 +250,11 @@ fn round_half_even(x: f64) -> i64 {
     let f = x.floor();
     let d = x - f;
     let fi = f as i64;
-    if d > 0.5 {
+    // above half, or exactly half with an odd floor: round up
+    if d > 0.5 || (!(d < 0.5) && fi % 2 != 0) {
         fi + 1
-    } else if d < 0.5 {
-        fi
-    } else if fi % 2 == 0 {
-        fi
     } else {
-        fi + 1
+        fi
     }
 }
 
@@ -733,7 +730,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
     let npix = width as usize * height as usize;
     let mut samples = vec![0u16; npix * spp];
     if interlace == 0 {
-        let stride = (width as usize * spp * bit_depth as usize + 7) / 8;
+        let stride = (width as usize * spp * bit_depth as usize).div_ceil(8);
         let body = unfilter(&raw, height as usize, stride, bpp)?;
         for y in 0..height as usize {
             let line = &body[y * stride..(y + 1) * stride];
@@ -747,7 +744,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
             if sw == 0 || sh == 0 {
                 continue;
             }
-            let stride = (sw * spp * bit_depth as usize + 7) / 8;
+            let stride = (sw * spp * bit_depth as usize).div_ceil(8);
             let body = unfilter(&raw[off..], sh, stride, bpp)?;
             off += sh * (1 + stride);
             let mut line = vec![0u16; sw * spp];
@@ -1040,7 +1037,7 @@ fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
     if cmf & 0x0F != 8 {
         return Err(format!("unsupported zlib compression method {}", cmf & 0x0F));
     }
-    if ((cmf as u16) << 8 | flg as u16) % 31 != 0 {
+    if !(((cmf as u16) << 8) | flg as u16).is_multiple_of(31) {
         return Err("zlib header check failed".to_string());
     }
     if flg & 0x20 != 0 {

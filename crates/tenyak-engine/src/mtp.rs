@@ -271,15 +271,15 @@ impl MtpHead {
                 (s.idx_tail as *mut u8).add(slot * per(&self.state.idx_tail)) as *mut c_void
             },
             idx_tail_pos: unsafe {
-                (s.idx_tail_pos as *mut i32).add(slot * per(&self.state.idx_tail_pos) / 4)
+                s.idx_tail_pos.add(slot * per(&self.state.idx_tail_pos) / 4)
             },
             idx_tail_len: unsafe {
-                (s.idx_tail_len as *mut i32).add(slot * per(&self.state.idx_tail_len) / 4)
+                s.idx_tail_len.add(slot * per(&self.state.idx_tail_len) / 4)
             },
             idx_ngroups: unsafe {
-                (s.idx_ngroups as *mut i32).add(slot * per(&self.state.idx_ngroups) / 4)
+                s.idx_ngroups.add(slot * per(&self.state.idx_ngroups) / 4)
             },
-            kv_len: unsafe { (s.kv_len as *mut i32).add(slot * per(&self.state.kv_len) / 4) },
+            kv_len: unsafe { s.kv_len.add(slot * per(&self.state.kv_len) / 4) },
         }
     }
 

@@ -300,7 +300,6 @@ fn check(rc: c_int) -> CudaResult<()> {
 /// Qwen4 uses two flavours: `Qwen4MoeTextRMSNorm` scales by `1 + w`
 /// (`add_one = true`), while the gated norm inside the DeltaNet scales by `w`
 /// directly.
-#[allow(clippy::too_many_arguments)]
 pub fn rmsnorm(
     s: &Stream,
     x: *const c_void,
@@ -328,7 +327,6 @@ pub fn rmsnorm(
 /// RMSNorm applied independently to each `group`-sized block of a row, always
 /// scaling by `1 + w`. Used by the hyper-connection norm, where a row of
 /// `hc_count * hidden` is normalised per stream.
-#[allow(clippy::too_many_arguments)]
 pub fn rmsnorm_grouped(
     s: &Stream,
     x: *const c_void,
@@ -489,7 +487,6 @@ pub fn hc_post(
 
 /// Depthwise causal conv1d over `[T, C]` with kernel `K`, left-padded from
 /// `state` (`[C, K-1]`, oldest first) and updating it in place.
-#[allow(clippy::too_many_arguments)]
 pub fn causal_conv1d(
     s: &Stream,
     x: *const c_void,
@@ -523,7 +520,6 @@ pub fn causal_conv1d(
 ///
 /// This is what lets a multi-stream decode step run one conv launch per layer
 /// instead of one per stream.
-#[allow(clippy::too_many_arguments)]
 pub fn causal_conv1d_slots(
     s: &Stream,
     x: *const c_void,
@@ -561,7 +557,6 @@ pub fn causal_conv1d_slots(
 /// `x` is left untouched, and the slot conv states are advanced.  Time-tiled,
 /// so a long prefill segment runs in parallel; bit-identical to the
 /// sequential kernel.
-#[allow(clippy::too_many_arguments)]
 pub fn conv1d_split3(
     s: &Stream,
     x: *const c_void,
@@ -659,7 +654,6 @@ pub fn ple_gate(
 
 /// Dilated depthwise causal conv1d over `[T, C]`, kernel `K`, dilation `D`,
 /// silu, with a `[C, (K-1)*D]` state (oldest first) updated in place.
-#[allow(clippy::too_many_arguments)]
 pub fn causal_conv1d_dilated(
     s: &Stream,
     x: *const c_void,
@@ -691,7 +685,6 @@ pub fn causal_conv1d_dilated(
 /// Batched [`causal_conv1d_dilated`]; `state_base` is one layer's
 /// `[slots, C, (K-1)*D]` state array, indexed by slot.  See
 /// [`causal_conv1d_slots`] for the grouping contract.
-#[allow(clippy::too_many_arguments)]
 pub fn causal_conv1d_dilated_slots(
     s: &Stream,
     x: *const c_void,
@@ -731,7 +724,6 @@ pub fn causal_conv1d_dilated_slots(
 /// `x` and `out` are `[rows, heads, dim]` bf16; `cos_tab`/`sin_tab` are fp32
 /// `[max_pos, rotary_dim]`; `pos` is `int32[rows]`. The first `rotary_dim`
 /// dims are rotated, the rest copied through.
-#[allow(clippy::too_many_arguments)]
 pub fn rope_partial(
     s: &Stream,
     x: *const c_void,
@@ -800,7 +792,6 @@ pub fn mul_row_scalar(
 }
 
 /// Copy three column ranges out of `[rows, d0+d1+d2]`.
-#[allow(clippy::too_many_arguments)]
 pub fn split_cols3(
     s: &Stream,
     x: *const c_void,
@@ -839,7 +830,6 @@ impl GateActivation {
 
 /// `Qwen4MoeTextRMSNormGated`: `out = act(gate) * (w * rmsnorm(x))`, with the
 /// three bf16 roundings upstream performs.
-#[allow(clippy::too_many_arguments)]
 pub fn norm_gated(
     s: &Stream,
     x: *const c_void,
@@ -874,7 +864,6 @@ pub fn hc_stats(s: &Stream, x: *const c_void, inv: *mut f32, rows: usize, h: usi
 
 /// [`hc_post`] that also writes the per-stream inverse RMS of what it stores
 /// (for the next [`hc_fused`]); `inv` may be null.
-#[allow(clippy::too_many_arguments)]
 pub fn hc_post_stats(
     s: &Stream,
     hyper: *const c_void,
@@ -900,7 +889,6 @@ pub fn hc_fused_ok(h: usize, hc: usize, lowr: usize) -> bool {
 /// The whole hyper-connection mix (`kernels/tenyak_hc.cu`) from `x`
 /// `[t, hc*h]` and its [`hc_stats`]: writes `low` `[t, lowr]`, `mixed`
 /// `[t, h]` and, when `w_inj` is non-null, `inj` `[t, hc]`.
-#[allow(clippy::too_many_arguments)]
 pub fn hc_fused(
     s: &Stream,
     x: *const c_void,
@@ -930,7 +918,6 @@ pub fn hc_small_ok(t: usize, h: usize, hc: usize, lowr: usize) -> bool {
 /// The hyper-connection mix for decode-sized calls (`t <= 8`): two
 /// weight-streaming kernels that compute the per-stream RMS themselves.  `inv`
 /// is fp32 `[t, hc]` scratch.
-#[allow(clippy::too_many_arguments)]
 pub fn hc_fused_small(
     s: &Stream,
     x: *const c_void,

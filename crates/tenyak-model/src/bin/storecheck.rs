@@ -31,7 +31,7 @@ fn main() {
     pick.extend(by_size.iter().take(n / 4));
     pick.extend(
         ids.iter()
-            .filter(|&&i| store.infos[i].offset % 4096 != 0)
+            .filter(|&&i| !store.infos[i].offset.is_multiple_of(4096))
             .take(n / 4),
     );
     pick.extend(
@@ -66,7 +66,7 @@ fn main() {
             bad += 1;
         }
         bytes += info.nbytes;
-        unaligned += (info.offset % 4096 != 0) as usize;
+        unaligned += !info.offset.is_multiple_of(4096) as usize;
         multi += (info.nbytes > (16 << 20)) as usize;
         if let Some((pid, pdev)) = &prev {
             let other = store.host_bytes(*pid);
@@ -93,7 +93,7 @@ fn main() {
     let mut sl_pick: Vec<usize> = sliced
         .iter()
         .copied()
-        .filter(|&i| store.infos[i].offset % 4096 != 0)
+        .filter(|&i| !store.infos[i].offset.is_multiple_of(4096))
         .take(1)
         .collect();
     let more: Vec<usize> = sliced

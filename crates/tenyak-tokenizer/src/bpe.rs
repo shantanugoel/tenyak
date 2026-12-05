@@ -170,7 +170,7 @@ impl CoreBpe {
             start = mat.end();
         }
         if start < text.len() {
-            out.extend(self.encode_bytes(text[start..].as_bytes()));
+            out.extend(self.encode_bytes(&text.as_bytes()[start..]));
         }
         out
     }

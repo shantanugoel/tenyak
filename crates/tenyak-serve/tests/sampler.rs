@@ -277,7 +277,9 @@ fn check_penalties(make: Factory) -> Verdict {
         presence_penalty: 0.5,
         frequency_penalty: 0.25,
     };
-    // order: repetition, then presence, then frequency
+    // order: repetition, then presence, then frequency (written out as the
+    // formula, hence `1.0 / 2.0 - 0.5`)
+    #[allow(clippy::eq_op)]
     let want = [
         1.0 / 2.0 - 0.5 - 0.25,        // positive: divided, then both subtracted
         -2.0 * 2.0 - 0.5 - 0.25 * 3.0, // negative: multiplied, then both subtracted

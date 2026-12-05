@@ -1063,12 +1063,12 @@ mod tests {
     #[test]
     fn tool_spec_normalisation() {
         let bare = serde_json::json!({"name": "f", "parameters": {"type": "object"}});
-        let normalized = ChatEncoder::normalize_tools(Some(&[bare.clone()])).unwrap();
+        let normalized = ChatEncoder::normalize_tools(Some(std::slice::from_ref(&bare))).unwrap();
         assert_eq!(normalized[0]["type"], "function");
         assert_eq!(normalized[0]["function"]["name"], "f");
 
         let wrapped = serde_json::json!({"type": "function", "function": {"name": "f"}});
-        let normalized = ChatEncoder::normalize_tools(Some(&[wrapped.clone()])).unwrap();
+        let normalized = ChatEncoder::normalize_tools(Some(std::slice::from_ref(&wrapped))).unwrap();
         assert_eq!(normalized[0], wrapped);
     }
 

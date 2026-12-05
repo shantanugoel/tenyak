@@ -137,7 +137,7 @@ impl DflashDraft {
         // copy of every layer's k|v rows for the context projection.
         let mut host: Vec<u8> = Vec::with_capacity(file.len() + NL * 512 * H * 2 + (1 << 20));
         let push = |host: &mut Vec<u8>, parts: &[&[u8]]| -> usize {
-            while host.len() % 256 != 0 {
+            while !host.len().is_multiple_of(256) {
                 host.push(0);
             }
             let off = host.len();

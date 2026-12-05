@@ -133,10 +133,7 @@ fn chat_template_matches_reference() {
                 other => Some(
                     other
                         .as_array()
-                        .expect("tools array")
-                        .iter()
-                        .cloned()
-                        .collect(),
+                        .expect("tools array").to_vec(),
                 ),
             },
             add_generation_prompt: case["add_generation_prompt"].as_bool().unwrap(),

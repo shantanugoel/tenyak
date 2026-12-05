@@ -8,15 +8,15 @@
 pub fn row_max(row: &[f32]) -> f32 {
     const L: usize = 16;
     let mut acc = [f32::NEG_INFINITY; L];
-    let mut chunks = row.chunks_exact(L);
-    for c in &mut chunks {
+    let (chunks, rem) = row.as_chunks::<L>();
+    for c in chunks {
         for j in 0..L {
             let x = c[j];
             acc[j] = if x > acc[j] { x } else { acc[j] };
         }
     }
     let mut m = f32::NEG_INFINITY;
-    for &x in acc.iter().chain(chunks.remainder()) {
+    for &x in acc.iter().chain(rem) {
         if x > m {
             m = x;
         }

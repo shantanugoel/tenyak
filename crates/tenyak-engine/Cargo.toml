@@ -37,3 +37,6 @@ path = "src/bin/forwardcheck.rs"
 [[bin]]
 name = "visioncheck"
 path = "src/bin/visioncheck.rs"
+
+[lints]
+workspace = true

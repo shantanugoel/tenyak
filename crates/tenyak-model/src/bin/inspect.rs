@@ -15,8 +15,10 @@ fn read_i64(store: &ModelStore, name: &str) -> Option<Vec<i64>> {
     }
     let b = store.host_bytes(info.id);
     Some(
-        b.chunks_exact(8)
-            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
             .collect(),
     )
 }

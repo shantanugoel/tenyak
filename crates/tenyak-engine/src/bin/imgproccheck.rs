@@ -452,7 +452,7 @@ fn read_f32(p: &Path) -> Option<Vec<f32>> {
         return None;
     }
     Some(
-        raw.chunks_exact(4)
+        raw.as_chunks::<4>().0.iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
     )
@@ -534,7 +534,7 @@ fn main() {
     let oracle_grid_want: Option<Vec<i64>> = oracle_grid.as_ref().and_then(|p| {
         let raw = fs::read(p).ok()?;
         Some(
-            raw.chunks_exact(8)
+            raw.as_chunks::<8>().0.iter()
                 .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
                 .collect(),
         )
@@ -841,7 +841,7 @@ fn main() {
             // gives 416.  1000/32 == 31.25 -> 992 either way, so only the
             // width differs.
             let want = smart_resize(1000, 400, 32, 65_536, 16_777_216).unwrap();
-            let bad_w = (((400.0f64 / 32.0).round() as u32) * 32) as u32;
+            let bad_w = ((400.0f64 / 32.0).round() as u32) * 32;
             let rejected = bad_w != want.1;
             if !rejected {
                 control_failures += 1;

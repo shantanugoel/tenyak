@@ -40,7 +40,6 @@ fn download_bf16(b: &DeviceBuf, n: usize) -> Vec<f32> {
 }
 
 /// The PLE layer, minus the n-gram gather (the caller supplies `ple_emb`).
-#[allow(clippy::too_many_arguments)]
 fn run_ple(
     lt: &Lt,
     s: &Stream,
@@ -161,7 +160,7 @@ fn main() {
                 .gather_ngram_row(*r as usize, &mut host[i * table.row_bytes..(i + 1) * table.row_bytes])
                 .expect("row");
         }
-        let bits: Vec<u16> = host.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let bits: Vec<u16> = host.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let b = DeviceBuf::new(bits.len() * 2).unwrap();
         b.copy_from_host(&bits).unwrap();
         s.sync().unwrap();

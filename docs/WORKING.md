@@ -295,6 +295,11 @@ re-runs it must copy `q` first.
 | `decodecheck` | 414 checks, **3 known failures** (`step.7.deltanet.2.{core,norm_out,out}`) |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
 
+`cargo build --release --workspace --all-targets` and `cargo clippy --release
+--workspace --all-targets` are both warning-free; keep them that way. The
+lint policy (four numeric-code lints allowed, with the reasons) is in the
+workspace `Cargo.toml`.
+
 `tools/baseline [fast|real|all]` runs this suite under the GPU lease and logs to
 `tmp/logs/`. Run at least the `fast` half before you claim a change is safe.
 

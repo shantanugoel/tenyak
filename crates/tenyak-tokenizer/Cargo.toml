@@ -20,3 +20,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "tenyak-tokenize"
 path = "src/bin/tenyak-tokenize.rs"
+
+[lints]
+workspace = true

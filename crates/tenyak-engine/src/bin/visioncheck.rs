@@ -242,7 +242,7 @@ fn main() {
     let grid: Vec<Grid> = golden
         .ints("grid_thw")
         .expect("grid_thw")
-        .chunks_exact(3)
+        .as_chunks::<3>().0.iter()
         .map(|c| [c[0] as u32, c[1] as u32, c[2] as u32])
         .collect();
     let patches: usize = grid
@@ -253,7 +253,7 @@ fn main() {
         .iter()
         .map(|g| {
             g[0] as usize * g[1] as usize * g[2] as usize
-                / (vcfg.spatial_merge_size * vcfg.spatial_merge_size) as usize
+                / (vcfg.spatial_merge_size * vcfg.spatial_merge_size)
         })
         .sum();
     let depth = vcfg.depth;
@@ -409,8 +409,8 @@ fn main() {
     }
 
     println!(
-        "{:<34} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {:<6} {}",
-        "stage", "inj", "flip", "own", "max|ref|", "ref bf16", "own fp32", "verdict", "rule"
+        "{:<34} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {:<6} rule",
+        "stage", "inj", "flip", "own", "max|ref|", "ref bf16", "own fp32", "verdict"
     );
     for s in &stages {
         let verdict = if !s.ok { "FAIL" } else { "ok" };
@@ -857,10 +857,10 @@ fn main() {
             let ms = bench(&mut t, &stream, &pixels, &g, args.bench_iters);
             println!(
                 "  {}x{} px ({} patches, {} tokens), attention {name}: {:.2} ms/image",
-                w * vcfg.patch_size as usize,
-                h * vcfg.patch_size as usize,
+                w * vcfg.patch_size,
+                h * vcfg.patch_size,
                 gp,
-                gp / (vcfg.spatial_merge_size * vcfg.spatial_merge_size) as usize,
+                gp / (vcfg.spatial_merge_size * vcfg.spatial_merge_size),
                 ms
             );
             // The attention share at this shape, measured the same way as above.

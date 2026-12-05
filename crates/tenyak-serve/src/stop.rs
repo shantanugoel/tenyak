@@ -167,7 +167,7 @@ impl StreamDecoder {
                 let bytes = self.tok.decode_bytes(seq).len();
                 // A longer match wins; on a tie, the token sequence wins
                 // because it is the more precise statement of intent.
-                if best.map_or(true, |b| bytes > b.bytes) {
+                if best.is_none_or(|b| bytes > b.bytes) {
                     best = Some(StopHit {
                         kind: StopKind::TokenSeq,
                         bytes,
@@ -186,7 +186,7 @@ impl StreamDecoder {
                     kind: StopKind::Text,
                     bytes: t.len(),
                 };
-                if best.map_or(true, |b| hit.bytes > b.bytes) {
+                if best.is_none_or(|b| hit.bytes > b.bytes) {
                     best = Some(hit);
                 }
             }

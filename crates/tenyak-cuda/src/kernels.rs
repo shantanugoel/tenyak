@@ -281,7 +281,6 @@ pub fn moe_decode_workspace_bytes(t: usize, k: usize, i: usize, is: usize) -> us
 /// Routed and shared experts of a small-T call in two launches:
 /// `out = experts(x) + sigmoid(shared_gate(x)) * shared(x)`.  `dbg_experts` /
 /// `dbg_shared` (nullable) receive the routed sum and the ungated shared output.
-#[allow(clippy::too_many_arguments)]
 pub fn moe_decode(
     s: &Stream,
     x: *const c_void,
@@ -331,7 +330,6 @@ pub fn gdn_chunk_workspace_bytes_ex(t: usize, hv: usize, chunk_size: usize) -> u
     unsafe { ty_gdn_chunk_workspace_bytes_ex(t as c_int, hv as c_int, chunk_size as c_int) }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn gdn_chunk(
     s: &Stream,
     q_raw: *const c_void,
@@ -362,7 +360,6 @@ pub fn gdn_chunk(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn gdn_recurrent(
     s: &Stream,
     q_raw: *const c_void,
@@ -394,7 +391,6 @@ pub fn gdn_recurrent(
 
 /// [`gdn_recurrent`] that also saves the (single) slot's state as it was
 /// before the call into `snap`, `[hv, dk, dv]` fp32.
-#[allow(clippy::too_many_arguments)]
 pub fn gdn_recurrent_snap(
     s: &Stream,
     q_raw: *const c_void,
@@ -446,7 +442,6 @@ pub fn gdn_norm_gated(
 /// Per-head RMSNorm with `1 + w` over `[T, H, D]`.
 /// q_proj's [T, H, 2*D] output (query | gate per head) -> the normalised,
 /// rotated query [T, H, D]: split + q_norm + rope in one pass, bit-identical.
-#[allow(clippy::too_many_arguments)]
 pub fn qsa_q_prep(
     s: &Stream,
     x: *const c_void,
@@ -471,7 +466,6 @@ pub fn qsa_q_prep(
 
 /// [`qsa_attention`] followed by `out *= bf16(sigmoid(gate))`, the gate of row
 /// (t, h) at `gate + (t * hq + h) * gate_ld` (fused into the tensor-core path).
-#[allow(clippy::too_many_arguments)]
 pub fn qsa_attention_gated(
     s: &Stream,
     q: *const c_void,
@@ -517,7 +511,6 @@ pub fn qsa_norm_heads(
 }
 
 /// In-place partial RoPE on q and k.
-#[allow(clippy::too_many_arguments)]
 pub fn qsa_rope_qk(
     s: &Stream,
     q: *mut c_void,
@@ -545,7 +538,6 @@ pub fn qsa_indexer_workspace_bytes(t: usize, s: usize, max_groups: usize) -> usi
     b
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn qsa_indexer(
     s: &Stream,
     qk_raw: *const c_void,
@@ -585,7 +577,6 @@ pub fn qsa_indexer(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn qsa_attention(
     s: &Stream,
     q: *const c_void,
@@ -640,11 +631,9 @@ pub fn moe_workspace_bytes(t: usize, e: usize, k: usize, h: usize, i: usize) -> 
     unsafe { ty_moe_workspace_bytes(t as c_int, e as c_int, k as c_int, h as c_int, i as c_int) }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// [`moe_experts`] with the shared expert folded into its last pass:
 /// `out = bf16(experts + bf16(sh_out * bf16(sigmoid(sh_gate_logit[t]))))`;
 /// `dbg_experts` (may be null) receives the routed sum.
-#[allow(clippy::too_many_arguments)]
 pub fn moe_experts_shared(
     s: &Stream,
     x: *const c_void,

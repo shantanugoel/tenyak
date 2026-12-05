@@ -24,7 +24,7 @@ pub struct RopeTable {
 impl RopeTable {
     pub fn new(cfg: &TextConfig, stream: &Stream, max_pos: usize) -> Result<Self, String> {
         let rotary_dim = cfg.rotary_dim();
-        if rotary_dim == 0 || rotary_dim % 2 != 0 {
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
             return Err(format!("bad rotary_dim {rotary_dim}"));
         }
         let half = rotary_dim / 2;

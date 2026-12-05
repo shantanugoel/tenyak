@@ -136,7 +136,7 @@ impl TowerConfig {
     pub fn from_config(cfg: &VisionConfig) -> Result<Self, String> {
         let hidden = cfg.hidden_size;
         let heads = cfg.num_heads;
-        if hidden % heads != 0 {
+        if !hidden.is_multiple_of(heads) {
             return Err(format!("vision hidden_size {hidden} not divisible by {heads} heads"));
         }
         let head_dim = hidden / heads;

@@ -25,37 +25,31 @@ pub fn tap_copy(s: &Stream, src: *const c_void, dst: *mut c_void, rows: usize, h
 }
 
 /// Per-head RMSNorm + NeoX rope of the q and k heads of a `[rows, ld]` qkv block, in place.
-#[allow(clippy::too_many_arguments)]
 pub fn qk_norm_rope(s: &Stream, qkv: *mut c_void, rows: usize, ld: usize, qw: *const c_void, kw: *const c_void, pos0: usize, theta: f32, eps: f32) -> CudaResult<()> {
     check(unsafe { ty_df_qk_norm_rope(qkv, rows as c_int, ld as c_int, qw, kw, pos0 as c_int, theta, eps, s.as_ptr()) })
 }
 
 /// k_norm + rope the context K of every layer and store K/V into the per-slot ring.
-#[allow(clippy::too_many_arguments)]
 pub fn ctx_write(s: &Stream, kv: *const c_void, n: usize, nlayer: usize, kw: *const c_void, pos: *const c_int, slot: *const c_int, cache: *mut c_void, ring: usize, theta: f32, eps: f32) -> CudaResult<()> {
     check(unsafe { ty_df_ctx_write(kv, n as c_int, nlayer as c_int, kw, pos, slot, cache, ring as c_int, theta, eps, s.as_ptr()) })
 }
 
 /// Grouped dynamic conv, `side` 0 (input) or 1 (output).
-#[allow(clippy::too_many_arguments)]
 pub fn conv(s: &Stream, x: *const c_void, proj: *const c_void, side: usize, base: *const c_void, out: *mut c_void, rows: usize, block: usize, h: usize, group: usize) -> CudaResult<()> {
     check(unsafe { ty_df_conv(x, proj, side as c_int, base, out, rows as c_int, block as c_int, h as c_int, group as c_int, s.as_ptr()) })
 }
 
 /// Block attention over the ring + the causal block.
-#[allow(clippy::too_many_arguments)]
 pub fn attn(s: &Stream, qkv: *const c_void, ld: usize, cache_l: *const c_void, ring: usize, a: usize, rows: usize, window: usize, nsplit: usize, scratch_ml: *mut c_void, scratch_acc: *mut c_void, out: *mut c_void) -> CudaResult<()> {
     check(unsafe { ty_df_attn(qkv, ld as c_int, cache_l, ring as c_int, a as c_int, rows as c_int, window as c_int, nsplit as c_int, scratch_ml, scratch_acc, out, s.as_ptr()) })
 }
 
 /// Row-wise top-16 (descending) over the first `cols` of a `[rows, ld]` bf16 matrix.
-#[allow(clippy::too_many_arguments)]
 pub fn topk16(s: &Stream, x: *const c_void, rows: usize, cols: usize, ld: usize, scratch_v: *mut c_void, scratch_i: *mut c_void, out_v: *mut f32, out_i: *mut c_int) -> CudaResult<()> {
     check(unsafe { ty_df_topk16(x, rows as c_int, cols as c_int, ld as c_int, scratch_v, scratch_i, out_v, out_i, s.as_ptr()) })
 }
 
 /// Greedy walk of the candidate selector's lattice.
-#[allow(clippy::too_many_arguments)]
 pub fn select(s: &Stream, cand: *const c_int, unary: *const f32, hp: *const c_void, p: *const c_void, sc: *const c_void, rank: usize, n: usize, anchor: *const c_int, out: *mut c_int) -> CudaResult<()> {
     check(unsafe { ty_df_select(cand, unary, hp, p, sc, rank as c_int, n as c_int, anchor, out, s.as_ptr()) })
 }

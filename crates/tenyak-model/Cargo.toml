@@ -30,3 +30,6 @@ path = "src/bin/ngramcheck.rs"
 [[bin]]
 name = "tenyak-hold"
 path = "src/bin/tenyak-hold.rs"
+
+[lints]
+workspace = true

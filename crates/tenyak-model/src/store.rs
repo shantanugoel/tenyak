@@ -561,11 +561,11 @@ impl ModelStore {
         for &id in &ids {
             let n = self.infos[id].nbytes;
             let a = if n >= BIG { BIG } else { SMALL_ALIGN };
-            total = (total + a - 1) / a * a;
+            total = total.div_ceil(a) * a;
             offs[id] = total;
             total += n;
         }
-        total = (total + BIG - 1) / BIG * BIG;
+        total = total.div_ceil(BIG) * BIG;
         let arena = DeviceBuf::new(total.max(BIG)).map_err(|e| format!("arena cudaMalloc: {e}"))?;
         let base = arena.as_ptr() as usize;
         let next = AtomicUsize::new(0);
@@ -658,7 +658,7 @@ impl ModelStore {
                 .ok_or_else(|| "index has no weight_map".to_string())?;
             let mut set: Vec<String> = wm
                 .iter()
-                .filter(|(name, _)| prefix.map_or(true, |p| name.starts_with(p)))
+                .filter(|(name, _)| prefix.is_none_or(|p| name.starts_with(p)))
                 .map(|(_, f)| f)
                 .filter_map(|f| f.as_str().map(|s| s.to_string()))
                 .collect();

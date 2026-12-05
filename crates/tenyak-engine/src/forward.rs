@@ -330,8 +330,10 @@ impl Engine {
                     let read = |id: usize| -> Vec<f32> {
                         store
                             .host_bytes(id)
-                            .chunks_exact(2)
-                            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| bf16_to_f32(u16::from_le_bytes(*c)))
                             .collect()
                     };
                     let mut v = read(g.a_log);
@@ -386,7 +388,7 @@ impl Engine {
                 // prompt row in chunks of `max_rows`, and each chunk reads the
                 // routed experts it touches: at 256 rows an 8192-token prompt
                 // took 32 chunks (~240 ms of TTFT), at 2048 it takes 4.
-                let max_rows = max_tokens.min(2048).max(8);
+                let max_rows = max_tokens.clamp(8, 2048);
                 // The head keeps the indexer bookkeeping of the last
                 // `snap_rows` rows, so a rejection can rewind it.  It must
                 // hold a whole draft's rows — the draft writes `k` rows and
@@ -531,7 +533,7 @@ impl Engine {
 
         // One scratch buffer big enough for every image in this call.
         let need = want.max(1) * h * 2;
-        if self.vision_out.as_ref().map_or(true, |b| b.bytes() < need) {
+        if self.vision_out.as_ref().is_none_or(|b| b.bytes() < need) {
             self.vision_out =
                 Some(DeviceBuf::new(need).map_err(|e| format!("vision output buffer: {e}"))?);
         }
@@ -1404,7 +1406,6 @@ impl Engine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn gdn_block(&self, gdn: &GdnWeights, params: *mut c_void, groups: &[Group], l: usize, gi: usize, t: usize, h: usize) -> Result<(), String> {
         let cfg = &self.cfg;
         let s = &self.stream;
@@ -2046,9 +2047,8 @@ impl Engine {
         let (mut gi, mut qi) = (0usize, 0usize);
         for l in 0..self.w.layers.len() {
             let lw = self.w.layers[l];
-            if lw.ple.is_some() {
+            if let Some(ple) = lw.ple {
                 let pi = cfg.ple_index_for_layer(l).ok_or("not a PLE layer")?;
-                let ple = lw.ple.unwrap();
                 let w_conv = self.store.device_ptr(ple.conv)?;
                 copy(self.ws.ple_gated_n.as_ptr(), rec.ple(pi), rec.hdim * 2)?;
                 ops::causal_conv1d_dilated_slots(
@@ -2129,7 +2129,7 @@ impl Engine {
                 .map_err(|e| format!("replay indexer: {e}"))?;
                 // the attention kernel keeps kv_len = max(pos) + 1
                 let kv_len = (l0 + r0 + n) as i32;
-                let p = unsafe { (st.kv_len as *mut i32).add(slot) } as *mut c_void;
+                let p = unsafe { st.kv_len.add(slot) } as *mut c_void;
                 tenyak_cuda::memcpy_async(p, &kv_len as *const i32 as *const c_void, 4, MEMCPY_HOST_TO_DEVICE, s)
                     .map_err(|e| format!("replay kv_len: {e}"))?;
                 s.sync().map_err(|e| format!("sync: {e}"))?;

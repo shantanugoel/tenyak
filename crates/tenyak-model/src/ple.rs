@@ -49,8 +49,10 @@ impl NgramHasher {
         let read_i64 = |id: usize| -> Vec<u64> {
             store
                 .host_bytes(id)
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u64)
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c) as u64)
                 .collect()
         };
         let multipliers = read_i64(mult_id);

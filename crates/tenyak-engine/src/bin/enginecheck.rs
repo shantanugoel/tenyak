@@ -17,8 +17,10 @@ fn read_f32(dump: &Path, name: &str) -> Vec<f32> {
     let h = ShardHeader::parse(&bytes).expect("header");
     let m = h.tensors.get(name).unwrap_or_else(|| panic!("{name} missing"));
     bytes[h.data_start + m.start..h.data_start + m.end]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 

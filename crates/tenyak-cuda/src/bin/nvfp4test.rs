@@ -206,12 +206,12 @@ fn load_kv(path: &str) -> Option<(usize, usize, usize, usize, Vec<f32>)> {
     let nkv: usize = it.next()?.parse().ok()?;
     let t: usize = it.next()?.parse().ok()?;
     let hd: usize = it.next()?.parse().ok()?;
-    let bytes = std::fs::metadata(&path).ok()?.len() as usize;
+    let bytes = std::fs::metadata(path).ok()?.len() as usize;
     let expect = layers * 2 * nkv * t * hd * 4;
     assert_eq!(bytes, expect, "{path}: size {bytes} != {expect}");
-    let raw = std::fs::read(&path).ok()?;
+    let raw = std::fs::read(path).ok()?;
     let x: Vec<f32> = raw
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     Some((layers, nkv, t, hd, x))

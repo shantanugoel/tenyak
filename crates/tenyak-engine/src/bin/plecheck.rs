@@ -75,7 +75,7 @@ fn main() {
 
         // round-trip through a device buffer, like the engine will
         let bits: Vec<u16> = host
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let s = Stream::new().unwrap();

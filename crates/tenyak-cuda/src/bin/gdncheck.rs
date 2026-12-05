@@ -136,7 +136,7 @@ fn main() {
     let kh = hh / (hv / hk);
     let mut sref = vec![0f64; dk * dv];
     for i in 0..dk * dv {
-        sref[i] = state0[(1 * hv + hh) * dk * dv + i] as f64;
+        sref[i] = state0[(hv + hh) * dk * dv + i] as f64;
     }
     let (mut e64_old, mut e64_new, mut e64_rec, mut m64) = (0f64, 0f64, 0f64, 0f64);
     for r in 0..split {

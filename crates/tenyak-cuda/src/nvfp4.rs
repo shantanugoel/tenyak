@@ -69,7 +69,6 @@ fn check(rc: c_int) -> CudaResult<()> {
 /// # Safety
 /// `x` must be `rows*dim` bf16, `q` `rows*dim/2` bytes and `s`
 /// `rows*dim/blk*scale_dtype_bytes(scale_dtype)` bytes, all device pointers.
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn quantize_raw(
     stream: &Stream,
     x: *const c_void,
@@ -96,7 +95,6 @@ pub unsafe fn quantize_raw(
 
 /// # Safety
 /// Same buffer contract as [`quantize_raw`], with `out` `rows*dim` bf16.
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn dequantize_raw(
     stream: &Stream,
     q: *const c_void,

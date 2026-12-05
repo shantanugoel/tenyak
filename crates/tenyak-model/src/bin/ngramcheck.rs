@@ -43,8 +43,10 @@ impl Dump {
         }
         Ok(self
             .raw(name)?
-            .chunks_exact(8)
-            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
             .collect())
     }
 }
@@ -161,7 +163,7 @@ fn main() {
         let mut step = 0usize;
         loop {
             let ids_name = format!("step.{step}.input_ids");
-            if d.header.tensors.get(&ids_name).is_none() {
+            if !d.header.tensors.contains_key(&ids_name) {
                 break;
             }
             let ids: Vec<u64> = d.i64s(&ids_name).unwrap().into_iter().map(|v| v as u64).collect();

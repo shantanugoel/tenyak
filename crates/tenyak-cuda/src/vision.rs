@@ -134,7 +134,6 @@ impl Lt {
     /// The bias is applied by the GEMM's epilogue, i.e. added to the fp32
     /// accumulator before the single rounding to bf16 — what upstream's
     /// `F.linear` does.
-    #[allow(clippy::too_many_arguments)]
     pub fn linear(
         &self,
         stream: &Stream,
@@ -170,7 +169,6 @@ impl Drop for Lt {
 
 /// `out = (x - mean) * rsqrt(var + eps) * w + b` over `[rows, dim]`, fp32
 /// internally, one rounding.
-#[allow(clippy::too_many_arguments)]
 pub fn layernorm(
     stream: &Stream,
     x: *const c_void,
@@ -214,7 +212,6 @@ pub fn silu(stream: &Stream, x: *mut c_void, n: usize) -> CudaResult<()> {
 
 /// `out[p, d] = sum_t w[p, t] * table[idx[p, t], d]` — the resampled position
 /// embedding, fp32 internally, one rounding.
-#[allow(clippy::too_many_arguments)]
 pub fn pos_embed(
     stream: &Stream,
     table: *const c_void,
@@ -238,7 +235,6 @@ pub fn pos_embed(
 }
 
 /// Axial 2-D RoPE (`rotate_half` convention), fp32 internally, out of place.
-#[allow(clippy::too_many_arguments)]
 pub fn rope_axial(
     stream: &Stream,
     src: *const c_void,
@@ -273,7 +269,6 @@ pub fn rope_axial(
 
 /// Non-causal full attention inside each `cu_seqlens` segment, using
 /// [`default_variant`].
-#[allow(clippy::too_many_arguments)]
 pub fn attn(
     stream: &Stream,
     q: *const c_void,
@@ -319,7 +314,6 @@ pub fn attn(
 
 /// Non-causal full attention inside each `cu_seqlens` segment, with the
 /// implementation chosen explicitly ([`variant::FMA`] or [`variant::MMA`]).
-#[allow(clippy::too_many_arguments)]
 pub fn attn_variant(
     stream: &Stream,
     q: *const c_void,

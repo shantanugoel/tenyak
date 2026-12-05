@@ -59,7 +59,7 @@ fn main() {
     let grid: Vec<Grid> = golden
         .ints("grid_thw")
         .expect("grid_thw")
-        .chunks_exact(3)
+        .as_chunks::<3>().0.iter()
         .map(|c| [c[0] as u32, c[1] as u32, c[2] as u32])
         .collect();
     let merged: usize = grid
@@ -75,7 +75,7 @@ fn main() {
     let pre = [9707u32, 11, 1879, 0, 248053];
     let post = [248054u32, 13, 1879];
     let mut tokens: Vec<u32> = pre.to_vec();
-    tokens.extend(std::iter::repeat(image_token).take(merged));
+    tokens.extend(std::iter::repeat_n(image_token, merged));
     tokens.extend_from_slice(&post);
     let t = tokens.len();
     let positions: Vec<usize> = tokens

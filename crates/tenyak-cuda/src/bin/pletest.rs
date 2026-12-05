@@ -62,7 +62,6 @@ fn dilated_conv_ref(
 
 /// CPU transcription of the PLE layer, minus the two projections (the caller
 /// supplies their outputs directly) and minus the n-gram gather.
-#[allow(clippy::too_many_arguments)]
 fn ple_ref(
     key_raw: &[f32],
     value: &[f32],
@@ -148,10 +147,10 @@ fn run_case(case: &Case, rng: &mut Rng, s: &Stream) -> bool {
     let dconv = DeviceBuf::new(t * hdim * 2).unwrap();
     let dout = DeviceBuf::new(t * hdim * 2).unwrap();
 
-    ops::rmsnorm_grouped(&s, dkey.as_ptr() as *const c_void, dwkey.as_ptr() as *const c_void, dkey_n.as_ptr(), t, hdim, dim, eps).unwrap();
-    ops::rmsnorm_grouped(&s, dhid.as_ptr() as *const c_void, dwq.as_ptr() as *const c_void, dq_n.as_ptr(), t, hdim, dim, eps).unwrap();
+    ops::rmsnorm_grouped(s, dkey.as_ptr() as *const c_void, dwkey.as_ptr() as *const c_void, dkey_n.as_ptr(), t, hdim, dim, eps).unwrap();
+    ops::rmsnorm_grouped(s, dhid.as_ptr() as *const c_void, dwq.as_ptr() as *const c_void, dq_n.as_ptr(), t, hdim, dim, eps).unwrap();
     ops::ple_gate(
-        &s,
+        s,
         dkey_n.as_ptr() as *const c_void,
         dq_n.as_ptr() as *const c_void,
         dval.as_ptr() as *const c_void,
@@ -161,9 +160,9 @@ fn run_case(case: &Case, rng: &mut Rng, s: &Stream) -> bool {
         dim,
     )
     .unwrap();
-    ops::rmsnorm_grouped(&s, dgated.as_ptr() as *const c_void, dwc.as_ptr() as *const c_void, dgated_n.as_ptr(), t, hdim, dim, eps).unwrap();
+    ops::rmsnorm_grouped(s, dgated.as_ptr() as *const c_void, dwc.as_ptr() as *const c_void, dgated_n.as_ptr(), t, hdim, dim, eps).unwrap();
     ops::causal_conv1d_dilated(
-        &s,
+        s,
         dgated_n.as_ptr() as *const c_void,
         dconvw.as_ptr() as *const c_void,
         dstate.as_ptr(),
@@ -175,7 +174,7 @@ fn run_case(case: &Case, rng: &mut Rng, s: &Stream) -> bool {
         true,
     )
     .unwrap();
-    ops::add(&s, dgated.as_ptr() as *const c_void, dconv.as_ptr() as *const c_void, dout.as_ptr(), t * hdim).unwrap();
+    ops::add(s, dgated.as_ptr() as *const c_void, dconv.as_ptr() as *const c_void, dout.as_ptr(), t * hdim).unwrap();
     s.sync().unwrap();
 
     let (want, want_state) = ple_ref(

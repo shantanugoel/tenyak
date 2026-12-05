@@ -48,8 +48,8 @@
 
 use std::collections::HashMap;
 
-const LN2_HI: f32 = 6.9314578036e-1;
-const LN2_LO: f32 = 1.4286067653e-6;
+const LN2_HI: f32 = 6.931_457_5e-1;
+const LN2_LO: f32 = 1.428_606_8e-6;
 const LOG2E: f32 = std::f32::consts::LOG2_E;
 
 /// Elements per block in the exponentiation and prefix-sum passes.
@@ -64,13 +64,7 @@ const HIST_BINS: usize = 256;
 /// rather than to `NaN`.
 #[inline(always)]
 pub fn exp_f32(x: f32) -> f32 {
-    let x = if x < -87.0 {
-        -87.0
-    } else if x > 88.0 {
-        88.0
-    } else {
-        x
-    };
+    let x = x.clamp(-87.0, 88.0);
     let k = (x * LOG2E).round();
     // Two-part ln2: the high part has only 12 significant bits, so `k * LN2_HI`
     // is exact and the cancellation in `x - k * LN2_HI` costs nothing.

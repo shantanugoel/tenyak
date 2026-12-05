@@ -119,7 +119,7 @@ fn main() {
         // touch so the huge pages are actually populated before we register
         let mut acc: u64 = 0;
         for i in (0..gib).step_by(4096) {
-            acc += unsafe { *(mmap2.as_ptr().add(i) as *const u8) } as u64;
+            acc += unsafe { *mmap2.as_ptr().add(i) } as u64;
         }
         std::hint::black_box(acc);
         let mapped2 =

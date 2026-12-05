@@ -555,11 +555,11 @@ impl Scheduler {
             let last = seq.remaining.is_empty() && seq.max_new_tokens > 0;
             if chunk_images.is_empty() {
                 text_tokens.extend_from_slice(&chunk);
-                text_slots.extend(std::iter::repeat(seq.slot).take(take));
+                text_slots.extend(std::iter::repeat_n(seq.slot, take));
                 text_plan.push((i, take, last));
             } else {
                 img_tokens.extend_from_slice(&chunk);
-                img_slots.extend(std::iter::repeat(seq.slot).take(take));
+                img_slots.extend(std::iter::repeat_n(seq.slot, take));
                 img_images.extend(chunk_images);
                 img_plan.push((i, take, last));
             }

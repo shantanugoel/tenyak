@@ -151,7 +151,7 @@ pub fn expand_image_placeholders(
         };
         next += 1;
         let _ = start;
-        out.extend(std::iter::repeat(image_token).take(n));
+        out.extend(std::iter::repeat_n(image_token, n));
     }
     if next != counts.len() {
         return Err(format!(

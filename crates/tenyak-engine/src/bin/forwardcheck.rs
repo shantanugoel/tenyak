@@ -162,7 +162,7 @@ fn compare_terms(
     let flip = flip.unwrap_or(0.0);
     let bound = drift + flip;
     let own_ok = own <= bound.max(1e-6);
-    let inj_ok = inj.map_or(true, |a| a <= drift.max(1e-6));
+    let inj_ok = inj.is_none_or(|a| a <= drift.max(1e-6));
     let ok = own_ok && inj_ok;
     let verdict = match (own_ok, inj_ok, strict) {
         (false, _, _) => "FAIL",
