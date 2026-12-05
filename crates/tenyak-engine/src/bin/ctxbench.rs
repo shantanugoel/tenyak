@@ -9,6 +9,7 @@
 //! ```text
 //! ./target/release/ctxbench models/qwen4-35b-a3b --len 32768 --chunk 2048 --decode 8
 //! ./target/release/ctxbench models/qwen4-35b-a3b --slots 2 --len 524288 --chunk 2048
+//! ./target/release/ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident
 //! ```
 
 use std::path::Path;
@@ -165,7 +166,8 @@ fn main() {
         if let Some(p) = engine.profile() {
             p.reset();
         }
-        for _ in 0..decode {            logits = engine
+        for _ in 0..decode {
+            logits = engine
                 .forward_batch(&next, &(0..slots).collect::<Vec<_>>())
                 .expect("decode");
             for s in 0..slots {
@@ -222,5 +224,18 @@ fn main() {
         for s in 0..slots {
             engine.free_sequence(s);
         }
+    }
+    // `--wait-resident`: how long after engine start every weight is on the
+    // device (the background warmer streams in what the prompt did not route
+    // to), i.e. "cold process to fully loaded".
+    if args.iter().any(|a| a == "--wait-resident") {
+        while engine.store.warming() || !engine.store.all_resident() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!(
+            "all weights resident ({:.1} GiB) {:.2} s after engine start",
+            engine.store.resident_bytes() as f64 / (1u64 << 30) as f64,
+            t_load.elapsed().as_secs_f64()
+        );
     }
 }

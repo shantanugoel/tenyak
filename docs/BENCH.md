@@ -173,6 +173,12 @@ scorer's (6 vs 8 groups off over ~4000 rows).
 `tmp/boot.sh` (cold: evicts with `tools/coldcache` inside the lease) and
 `ctxbench --len N --chunk N` against a running holder.
 
+**Cold process to fully loaded** (every one of the 67.7 GiB on the device):
+**8.1–8.2 s after engine start, 9.6–9.7 s process wall** (`ctxbench --len 8
+--chunk 8 --decode 1 --wait-resident` after `tools/coldcache`, two runs). The
+first token is out at ~2.4 s; the background warmer streams the experts the
+prompt did not route to. Floor: 72.7 GB at the measured 10.8 GB/s = 6.7 s.
+
 * **Cold** is disk-bound. A short prompt promotes only the experts it routes to
   (per-expert VMM slices), so an 8-token first token reads a few GiB. A
   2048-token prompt touches all 256 experts per layer: ~64 GB at the measured
