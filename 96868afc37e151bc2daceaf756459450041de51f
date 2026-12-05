@@ -1,0 +1,62 @@
+# gate FAIL: 96868afc3
+2026-12-06T00:13:53, 16.0 min, stages: fast cpu correct exact perf
+
+| stage | check | result | detail |
+|---|---|---|---|
+| build | cargo build --release | pass | ok |
+| fast | opstest | pass | 20 checks, 0 failed |
+| fast | pletest | pass | all PLE checks passed |
+| fast | stagecheck | pass | stage checks passed |
+| fast | batchcheck | pass | batchcheck: PASS (1862 tensors, 3 error paths rejected) |
+| fast | schedcheck tiny | pass | schedcheck: PASS |
+| fast | decodecheck | pass | exactly the 3 known failures |
+| fast | forwardcheck tiny | pass | 68 checks, all passed |
+| fast | mtpcheck tiny | pass | 23 checks, all passed |
+| fast | schedcheck tiny MTP | pass | schedcheck: PASS |
+| fast | nvfp4test | pass | 82 checks, 0 failed |
+| fast | clippy warning-free | pass | no warnings |
+| fast | unit tests | pass | 49 passed |
+| cpu | imgproccheck | pass | RESULT: PASS |
+| cpu | jpegcheck | pass | 231 files: 231 identical to PIL |
+| cpu | decoder fuzz | pass | fuzz: 14211 decoded, 18789 refused, 0 panics |
+| correct | forwardcheck | pass | 653 checks, all passed |
+| correct | mtpcheck | pass | 23 checks, all passed |
+| correct | graphcheck | pass | graphcheck: PASS |
+| correct | servecheck | pass | servecheck: PASS |
+| correct | schedcheck spec MTP | pass | schedcheck: PASS |
+| correct | schedcheck spec DFlash2 | pass | schedcheck: PASS |
+| correct | visioncheck | pass | rejected (ok) |
+| correct | visionfwd | pass | 300 of 300 |
+| correct | mmcheck vs HF | pass | greedy: 48 tokens identical to HF |
+| correct | mmcheck logit drift | pass | mean |dlogit| 0.5048 (max 0.55) |
+| correct | mmcheck --spec MTP | pass | 131 drafts accepted |
+| correct | mmcheck --spec DFlash2 | pass | 169 drafts accepted |
+| exact | plain 4x vs reference | pass | identical tokens |
+| exact | mtp 4x == plain | pass | 4 streams identical, 399 drafts accepted |
+| exact | dflash 4x == plain | pass | 4 streams identical, 532 drafts accepted |
+| exact | plain 2x vs reference | **FAIL** | plain output DRIFTED from the reference |
+| exact | mtp 2x == plain | pass | 2 streams identical, 260 drafts accepted |
+| exact | dflash 2x == plain | pass | 2 streams identical, 327 drafts accepted |
+| exact | plain 1x vs reference | pass | identical tokens |
+| exact | mtp 1x == plain | pass | 1 streams identical, 110 drafts accepted |
+| exact | dflash 1x == plain | pass | 1 streams identical, 141 drafts accepted |
+| perf | all metrics | pass | 16 within tolerance |
+
+| metric | now | baseline | Δ | tol | status | note |
+|---|---|---|---|---|---|---|
+| cold_first_s | 2.381 | 2.436 | -2.23% | 12.0% | ok |  |
+| cold_resident_s | 8.050 | 8.070 | -0.25% | 12.0% | ok |  |
+| decode_64k_ms | 32.932 | 32.884 | +0.15% | 2.0% | ok |  |
+| decode_8k_ms | 32.192 | 32.069 | +0.38% | 2.0% | ok |  |
+| multi_1x_dflash_tps | 46.720 | 46.830 | -0.23% | 3.0% | ok |  |
+| multi_1x_mtp_tps | 43.070 | 43.100 | -0.07% | 3.0% | ok |  |
+| multi_1x_plain_tps | 31.700 | 31.760 | -0.19% | 3.0% | ok |  |
+| multi_2x_dflash_tps | 74.380 | 75.020 | -0.85% | 3.0% | ok |  |
+| multi_2x_mtp_tps | 64.620 | 64.280 | +0.53% | 3.0% | ok |  |
+| multi_2x_plain_tps | 48.490 | 48.450 | +0.08% | 3.0% | ok |  |
+| multi_4x_dflash_tps | 80.930 | 81.410 | -0.59% | 3.0% | ok |  |
+| multi_4x_mtp_tps | 77.620 | 77.430 | +0.25% | 3.0% | ok |  |
+| multi_4x_plain_tps | 68.280 | 68.310 | -0.04% | 3.0% | ok |  |
+| prefill_64k_tps | 5333.300 | 5331.200 | +0.04% | 2.5% | ok |  |
+| prefill_8k_tps | 5405.900 | 5392.600 | +0.25% | 2.5% | ok |  |
+| warm_first_s | 1.505 | 1.500 | +0.36% | 15.0% | ok |  |
