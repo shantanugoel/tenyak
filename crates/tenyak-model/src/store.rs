@@ -118,6 +118,12 @@ struct Sliced {
     nres: AtomicUsize,
 }
 
+/// Whether `ModelStore::open` looks for a weight holder (`TENYAK_HOLD=0`
+/// turns it off; the holder itself sets that before it opens the store).
+fn holder_enabled() -> bool {
+    std::env::var("TENYAK_HOLD").as_deref() != Ok("0")
+}
+
 /// Whether stacked expert tensors are promoted per expert
 /// (`TENYAK_SLICED=0` promotes them whole).  Needs staged promotion and the
 /// CUDA virtual memory API.
@@ -236,6 +242,10 @@ pub struct ModelStore {
     warm_budget: AtomicU64,
     /// Set once the warmer has given up for want of budget, so it logs once.
     warm_halted: AtomicBool,
+    /// The weight holder's arena, when the weights were imported from one
+    /// (see [`ModelStore::import_holder`]): every tensor is then resident from
+    /// the start and nothing is read from disk but the n-gram table.
+    imported: Option<tenyak_cuda::IpcImport>,
 }
 
 /// Per-thread staging for weight promotion: two pinned buffers, each with its
@@ -427,9 +437,179 @@ impl ModelStore {
             stop: AtomicBool::new(false),
             warm_budget: AtomicU64::new(u64::MAX),
             warm_halted: AtomicBool::new(false),
+            imported: None,
         };
         store.mark_ngram_random();
+        let mut store = store;
+        if holder_enabled() {
+            match store.import_holder() {
+                Ok(true) => {}
+                Ok(false) => {}
+                Err(e) => eprintln!("[store] weight holder not used: {e}"),
+            }
+        }
         Ok(store)
+    }
+
+    // ------------------------------------------------------------ holder
+
+    /// Where the holder for this model directory publishes its manifest.
+    pub fn holder_manifest_path(dir: &Path) -> PathBuf {
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // FNV-1a of the canonical path: one holder per model directory
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in canon.to_string_lossy().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        PathBuf::from(format!("/dev/shm/tenyak-hold-{h:016x}"))
+    }
+
+    /// Whether the weights came from a holder.
+    pub fn is_imported(&self) -> bool {
+        self.imported.is_some()
+    }
+
+    /// Map a running weight holder's arena and make every tensor resident from
+    /// it.  `Ok(false)` when there is no live holder for this directory.
+    ///
+    /// The holder (`tenyak-hold`) copies every weight but the n-gram table
+    /// into one device allocation and shares it through CUDA IPC, so an engine
+    /// start costs the CUDA context and one `cudaIpcOpenMemHandle` instead of
+    /// 67.7 GiB of disk reads: that is the warm boot.  The weights are
+    /// read-only to every engine, so any number of them can share one arena.
+    fn import_holder(&mut self) -> Result<bool, String> {
+        let path = Self::holder_manifest_path(&self.dir);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(false);
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some("tenyak-hold v1") {
+            return Err(format!("{}: not a v1 manifest", path.display()));
+        }
+        let mut pid = 0i32;
+        let mut handle = [0u8; 64];
+        let mut bytes = 0usize;
+        let mut table: HashMap<&str, (usize, usize)> = HashMap::new();
+        for l in lines {
+            let f: Vec<&str> = l.split(' ').collect();
+            match f.as_slice() {
+                ["pid", v] => pid = v.parse().map_err(|_| "bad pid")?,
+                ["bytes", v] => bytes = v.parse().map_err(|_| "bad bytes")?,
+                ["handle", v] => {
+                    if v.len() != 128 {
+                        return Err("bad handle".into());
+                    }
+                    for i in 0..64 {
+                        handle[i] = u8::from_str_radix(&v[2 * i..2 * i + 2], 16)
+                            .map_err(|_| "bad handle")?;
+                    }
+                }
+                ["t", name, off, n] => {
+                    let off: usize = off.parse().map_err(|_| "bad offset")?;
+                    let n: usize = n.parse().map_err(|_| "bad size")?;
+                    table.insert(name, (off, n));
+                }
+                _ => {}
+            }
+        }
+        // a manifest outliving its holder (killed with -9) is stale
+        if pid <= 0 || unsafe { libc::kill(pid, 0) } != 0 {
+            return Ok(false);
+        }
+        let mut place = Vec::new();
+        for i in self.infos.iter().filter(|i| !i.is_ngram()) {
+            match table.get(i.name.as_str()) {
+                Some(&(off, n)) if n == i.nbytes && off + n <= bytes => place.push((i.id, off)),
+                _ => return Err(format!("the holder has no matching {}", i.name)),
+            }
+        }
+        let arena = tenyak_cuda::IpcImport::open(&handle)
+            .map_err(|e| format!("cudaIpcOpenMemHandle: cuda error {e}"))?;
+        let base = arena.as_ptr() as *mut u8;
+        for (id, off) in place {
+            let n = self.infos[id].nbytes;
+            let view = unsafe { DeviceBuf::borrowed(base.add(off) as *mut c_void, n) };
+            let _ = self.resident[id].set(view);
+            // the reserved expert range is not needed: the arena holds them
+            self.sliced[id] = None;
+            self.warmed_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            self.warmed_tensors.fetch_add(1, Ordering::Relaxed);
+        }
+        self.all_resident.store(true, Ordering::Release);
+        self.expert_gate.store(true, Ordering::Release);
+        self.imported = Some(arena);
+        Ok(true)
+    }
+
+    /// The holder's side: copy every weight but the n-gram table into one
+    /// device allocation (on `threads` reader threads), and publish its IPC
+    /// handle and layout at [`ModelStore::holder_manifest_path`].  The caller
+    /// keeps the returned arena alive for as long as engines may use it.
+    pub fn export_holder(&self, threads: usize) -> Result<(DeviceBuf, PathBuf), String> {
+        // Tensors of 2 MiB and more start on a 2 MiB boundary, the GPU's large
+        // page: packed at 4 KiB, every 4 MiB expert slice straddled three
+        // pages instead of two, and the TLB misses of the scattered expert
+        // reads made a decode step 8% slower (34.8 vs 32.0 ms).  The big
+        // tensors go first; the small ones are packed after them.
+        const BIG: usize = 2 << 20;
+        const SMALL_ALIGN: usize = 4096;
+        let mut ids: Vec<usize> = self.warm_order();
+        ids.sort_by_key(|&id| self.infos[id].nbytes < BIG);
+        let mut offs = vec![0usize; self.infos.len()];
+        let mut total = 0usize;
+        for &id in &ids {
+            let n = self.infos[id].nbytes;
+            let a = if n >= BIG { BIG } else { SMALL_ALIGN };
+            total = (total + a - 1) / a * a;
+            offs[id] = total;
+            total += n;
+        }
+        total = (total + BIG - 1) / BIG * BIG;
+        let arena = DeviceBuf::new(total.max(BIG)).map_err(|e| format!("arena cudaMalloc: {e}"))?;
+        let base = arena.as_ptr() as usize;
+        let next = AtomicUsize::new(0);
+        let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|sc| {
+            for _ in 0..threads.max(1) {
+                sc.spawn(|| loop {
+                    let k = next.fetch_add(1, Ordering::AcqRel);
+                    if k >= ids.len() || err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let id = ids[k];
+                    let n = self.infos[id].nbytes;
+                    let dst = (base + offs[id]) as *mut c_void;
+                    if let Err(e) = self.staged_copy_range(id, 0, n, dst) {
+                        *err.lock().unwrap() = Some(e);
+                        break;
+                    }
+                    self.drop_source_range(id, 0, n);
+                    self.warmed_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                });
+            }
+        });
+        if let Some(e) = err.into_inner().unwrap() {
+            return Err(e);
+        }
+        let handle = arena.ipc_handle().map_err(|e| format!("cudaIpcGetMemHandle: {e}"))?;
+        let mut m = String::from("tenyak-hold v1\n");
+        m += &format!("model {}\n", self.dir.display());
+        m += &format!("pid {}\n", std::process::id());
+        m += &format!("bytes {total}\n");
+        m += "handle ";
+        for b in handle {
+            m += &format!("{b:02x}");
+        }
+        m += "\n";
+        for &id in &ids {
+            m += &format!("t {} {} {}\n", self.infos[id].name, offs[id], self.infos[id].nbytes);
+        }
+        let path = Self::holder_manifest_path(&self.dir);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, m).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((arena, path))
     }
 
     /// Mark every n-gram tensor's pages `MADV_RANDOM` so the kernel stops
@@ -1063,6 +1243,9 @@ impl ModelStore {
     /// Promote tensors in the background. Returns a handle; the thread exits
     /// when everything warmable is resident.
     pub fn spawn_warmer(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
+        if self.is_imported() {
+            return std::thread::spawn(|| {});
+        }
         let store = Arc::clone(self);
         self.warm_running.fetch_add(1, Ordering::AcqRel);
         WARM_THREADS.fetch_add(1, Ordering::AcqRel);
@@ -1112,6 +1295,9 @@ impl ModelStore {
         threads: usize,
         prefetch: usize,
     ) -> std::thread::JoinHandle<()> {
+        if self.is_imported() {
+            return std::thread::spawn(|| {});
+        }
         let order = self.warm_order();
         let threads = threads.max(1);
         let prefetch = prefetch.max(1);
@@ -1324,6 +1510,9 @@ impl ModelStore {
     /// Kept because it is the right tool when the destination is not device
     /// memory, and as the control for that measurement.
     pub fn spawn_prefaulter(self: &Arc<Self>, threads: usize) -> Vec<std::thread::JoinHandle<()>> {
+        if self.is_imported() {
+            return Vec::new();
+        }
         let order = self.warm_order();
         let threads = threads.max(1).min(order.len().max(1));
         let per = order.len().div_ceil(threads);

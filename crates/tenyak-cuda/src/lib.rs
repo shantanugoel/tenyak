@@ -30,6 +30,9 @@ extern "C" {
 
     fn ty_malloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     fn ty_free(p: *mut c_void) -> c_int;
+    fn ty_ipc_get(p: *mut c_void, handle: *mut c_void) -> c_int;
+    fn ty_ipc_open(p: *mut *mut c_void, handle: *const c_void) -> c_int;
+    fn ty_ipc_close(p: *mut c_void) -> c_int;
     fn ty_host_to_device(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
     fn ty_device_to_host(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
     fn ty_memset(dst: *mut c_void, value: c_int, bytes: usize) -> c_int;
@@ -134,6 +137,8 @@ pub fn device_info() -> CudaResult<DeviceInfo> {
 pub struct DeviceBuf {
     ptr: *mut c_void,
     bytes: usize,
+    /// false for a view into memory someone else frees (an IPC import)
+    owned: bool,
 }
 
 impl DeviceBuf {
@@ -143,7 +148,25 @@ impl DeviceBuf {
         if rc != 0 {
             return Err(rc);
         }
-        Ok(Self { ptr, bytes })
+        Ok(Self { ptr, bytes, owned: true })
+    }
+    /// A non-owning view of `bytes` at `ptr`, which must stay valid for the
+    /// view's lifetime; dropping it frees nothing.
+    ///
+    /// # Safety
+    /// `ptr..ptr+bytes` must be device memory that outlives the view.
+    pub unsafe fn borrowed(ptr: *mut c_void, bytes: usize) -> Self {
+        Self { ptr, bytes, owned: false }
+    }
+    /// The 64-byte CUDA IPC handle of this allocation (it must be a whole
+    /// `cudaMalloc` allocation).
+    pub fn ipc_handle(&self) -> CudaResult<[u8; 64]> {
+        let mut h = [0u8; 64];
+        let rc = unsafe { ty_ipc_get(self.ptr, h.as_mut_ptr() as *mut c_void) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(h)
     }
     pub fn as_ptr(&self) -> *mut c_void {
         self.ptr
@@ -190,9 +213,40 @@ impl DeviceBuf {
 
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
-        unsafe { ty_free(self.ptr) };
+        if self.owned {
+            unsafe { ty_free(self.ptr) };
+        }
     }
 }
+
+/// Another process's device allocation, opened from its CUDA IPC handle and
+/// closed on drop.
+pub struct IpcImport {
+    ptr: *mut c_void,
+}
+
+impl IpcImport {
+    pub fn open(handle: &[u8; 64]) -> CudaResult<Self> {
+        let mut ptr = std::ptr::null_mut();
+        let rc = unsafe { ty_ipc_open(&mut ptr, handle.as_ptr() as *const c_void) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self { ptr })
+    }
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+}
+
+impl Drop for IpcImport {
+    fn drop(&mut self) {
+        unsafe { ty_ipc_close(self.ptr) };
+    }
+}
+
+unsafe impl Send for IpcImport {}
+unsafe impl Sync for IpcImport {}
 
 // SAFETY: a device allocation is a plain handle into the process-wide CUDA
 // primary context. It may be created on one thread and used on another, and

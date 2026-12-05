@@ -26,3 +26,7 @@ path = "src/bin/storecheck.rs"
 [[bin]]
 name = "ngramcheck"
 path = "src/bin/ngramcheck.rs"
+
+[[bin]]
+name = "tenyak-hold"
+path = "src/bin/tenyak-hold.rs"

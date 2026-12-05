@@ -66,6 +66,26 @@ extern "C" int ty_free(void *p) {
     return 0;
 }
 
+// Legacy CUDA IPC: share one device allocation with other processes (the
+// weight holder, see tenyak-model's `hold` module).  `handle` is 64 bytes.
+extern "C" int ty_ipc_get(void *p, void *handle) {
+    static_assert(sizeof(cudaIpcMemHandle_t) == 64, "cudaIpcMemHandle_t size");
+    TY_CHECK(cudaIpcGetMemHandle((cudaIpcMemHandle_t *)handle, p));
+    return 0;
+}
+
+extern "C" int ty_ipc_open(void **p, const void *handle) {
+    cudaIpcMemHandle_t h;
+    memcpy(&h, handle, sizeof h);
+    TY_CHECK(cudaIpcOpenMemHandle(p, h, cudaIpcMemLazyEnablePeerAccess));
+    return 0;
+}
+
+extern "C" int ty_ipc_close(void *p) {
+    TY_CHECK(cudaIpcCloseMemHandle(p));
+    return 0;
+}
+
 extern "C" int ty_host_to_device(void *dst, const void *src, size_t bytes) {
     TY_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
     return 0;
