@@ -23,6 +23,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#define PDL_GROUP 128
+#include "tenyak_pdl.cuh"
+
 #ifndef SK_UNROLL
 #define SK_UNROLL 8  // chunks in flight per lane x R, for M <= 2
 #endif
@@ -77,6 +80,9 @@ k_skinny(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ 
 #pragma unroll
         for (int m = 0; m < M; ++m) acc[r][m] = 0.f;
 
+    // let the next kernel launch (it waits for this one before reading y)
+    pdl_trigger();
+    if (row0 >= n) pdl_wait_launder(x, y);
     if (row0 < n) {
         // rows past n read row n-1 (valid memory) and are never stored
         const uint4 *wr[R];
@@ -85,6 +91,7 @@ k_skinny(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ 
             int row = min(row0 + r, n - 1);
             wr[r] = reinterpret_cast<const uint4 *>(w + (size_t)row * k);
         }
+        pdl_wait_launder(x, y);
         const uint4 *xr = reinterpret_cast<const uint4 *>(x);
         for (int c = c0 + lane; c < c1; c += 32 * U) {
             uint4 wv[U][R];
@@ -146,9 +153,8 @@ template <int M, int R, int KS, int W>
 cudaError_t launch(const void *x, const void *w, void *y, int n, int k, cudaStream_t s) {
     int rows_per_block = (W / KS) * R;
     int blocks = (n + rows_per_block - 1) / rows_per_block;
-    k_skinny<M, R, KS, W><<<blocks, W * 32, 0, s>>>(
-        (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)w, (__nv_bfloat16 *)y, n, k);
-    return cudaGetLastError();
+    return launch_pdl(k_skinny<M, R, KS, W>, dim3(blocks), dim3(W * 32), 0, s,
+                      (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)w, (__nv_bfloat16 *)y, n, k);
 }
 
 // The shape picks the tiling: enough blocks to cover the SMs several times

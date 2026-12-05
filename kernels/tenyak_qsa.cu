@@ -63,6 +63,8 @@
 //   * `compress_ratio` is even and `rotary_dim` is even.
 
 #include <cuda_runtime.h>
+#define PDL_GROUP 16
+#include "tenyak_pdl.cuh"
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
@@ -124,6 +126,8 @@ static inline int npow2(int n) {
 
 __global__ void k_qsa_norm_heads(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
                                  bf16 *__restrict__ out, int rows, int D, float eps) {
+    pdl_trigger();
+    pdl_wait_launder(x, w, out);
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int warps_per_block = blockDim.x >> 5;
@@ -154,8 +158,7 @@ extern "C" int ty_qsa_norm_heads(const void *x, const void *w, void *out, int T,
     if (rows <= 0) return 0;
     const int threads = 256;
     const int wpb = threads / 32;
-    k_qsa_norm_heads<<<(rows + wpb - 1) / wpb, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, (bf16 *)out, rows, D, eps);
+    launch_pdl(k_qsa_norm_heads, dim3((rows + wpb - 1) / wpb), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (bf16 *)out, rows, D, eps);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -175,6 +178,8 @@ __global__ void k_qsa_rope(const bf16 *__restrict__ x, bf16 *__restrict__ out,
                             const float *__restrict__ cos_tab,
                             const float *__restrict__ sin_tab, const int *__restrict__ pos,
                             int T, int H, int D, int rotary_dim) {
+    pdl_trigger();
+    pdl_wait_launder(x, out, cos_tab, sin_tab, pos);
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int warps_per_block = blockDim.x >> 5;
@@ -205,13 +210,11 @@ extern "C" int ty_qsa_rope_qk(const void *q, const void *k, const float *cos_tab
     const int threads = 256;
     const int wpb = threads / 32;
     if (T > 0 && Hq > 0) {
-        k_qsa_rope<<<(T * Hq + wpb - 1) / wpb, threads, 0, (cudaStream_t)stream>>>(
-            (const bf16 *)q, (bf16 *)q, cos_tab, sin_tab, pos, T, Hq, D, rotary_dim);
+        launch_pdl(k_qsa_rope, dim3((T * Hq + wpb - 1) / wpb), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)q, (bf16 *)q, cos_tab, sin_tab, pos, T, Hq, D, rotary_dim);
         TY_CHECK(cudaGetLastError());
     }
     if (T > 0 && Hkv > 0) {
-        k_qsa_rope<<<(T * Hkv + wpb - 1) / wpb, threads, 0, (cudaStream_t)stream>>>(
-            (const bf16 *)k, (bf16 *)k, cos_tab, sin_tab, pos, T, Hkv, D, rotary_dim);
+        launch_pdl(k_qsa_rope, dim3((T * Hkv + wpb - 1) / wpb), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)k, (bf16 *)k, cos_tab, sin_tab, pos, T, Hkv, D, rotary_dim);
         TY_CHECK(cudaGetLastError());
     }
     return 0;
@@ -226,6 +229,8 @@ extern "C" int ty_qsa_rope_qk(const void *q, const void *k, const float *cos_tab
 __global__ void k_qsa_slot_map(const int *__restrict__ slot, const int *__restrict__ pos,
                                 int T, int S, int *__restrict__ row_begin,
                                 int *__restrict__ row_len, int *__restrict__ p0) {
+    pdl_trigger();
+    pdl_wait_launder(slot, pos, row_begin, row_len, p0);
     for (int s = threadIdx.x; s < S; s += blockDim.x) {
         row_len[s] = 0;
         row_begin[s] = INT_MAX;
@@ -263,6 +268,8 @@ __global__ void k_qsa_pool(const bf16 *__restrict__ qk_raw, const bf16 *__restri
                             const int *__restrict__ idx_tail_len, int Hq_idx, int Hkv_idx,
                             int D_idx, int rotary_dim, int compress_ratio, int max_groups,
                             float eps) {
+    pdl_trigger();
+    pdl_wait_launder(qk_raw, k_norm_w, cos_tab, sin_tab, idx_tail_k, idx_k_cache, row_begin, row_len, p0, idx_ngroups, idx_tail_len);
     extern __shared__ char smem_raw[];
     const int slot_id = blockIdx.y;
     const int ng = idx_ngroups[slot_id];
@@ -365,6 +372,8 @@ __global__ void k_qsa_tail_update(const bf16 *__restrict__ qk_raw,
                                   int *__restrict__ idx_ngroups, const int *__restrict__ row_begin,
                                   const int *__restrict__ row_len, const int *__restrict__ p0,
                                   int Hq_idx, int Hkv_idx, int D_idx, int compress_ratio) {
+    pdl_trigger();
+    pdl_wait_launder(qk_raw, idx_tail_k, idx_tail_pos, idx_tail_len, idx_ngroups, row_begin, row_len, p0);
     const int slot_id = blockIdx.x;
     const int rb = row_begin[slot_id];
     const int rl = row_len[slot_id];
@@ -520,6 +529,8 @@ __global__ void k_qsa_score(const bf16 *__restrict__ qk_raw, const bf16 *__restr
                             const int *__restrict__ pos, float *__restrict__ scores,
                             int T, int Hq_idx, int Hkv_idx, int D_idx, int rotary_dim,
                             int compress_ratio, int max_groups, int nchunks, float eps) {
+    pdl_trigger();
+    pdl_wait_launder(qk_raw, q_norm_w, idx_k_cache, cos_tab, sin_tab, slot, pos, scores);
     extern __shared__ char smem_raw[];
     const int t = blockIdx.x;
     const int chunk_id = blockIdx.y;
@@ -829,6 +840,8 @@ __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict
                              float *__restrict__ scores, int *__restrict__ out_idx, int T,
                              int compress_ratio, int budget, int group_budget, int max_groups,
                              int idx_width, int npow2_pairs) {
+    pdl_trigger();
+    pdl_wait_launder(slot, pos, scores, out_idx);
     extern __shared__ char smem_raw[];
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1165,7 +1178,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         cudaEventRecord(ev0, st);
     }
 
-    k_qsa_slot_map<<<1, 256, 0, st>>>(slot, pos, T, S, row_begin, row_len, p0);
+    launch_pdl(k_qsa_slot_map, dim3(1), dim3(256), 0, (cudaStream_t)(st), slot, pos, T, S, row_begin, row_len, p0);
     TY_CHECK(cudaGetLastError());
 
     // pooling: one block per (slot, group)
@@ -1173,13 +1186,12 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     const size_t pool_smem = (size_t)D_idx * sizeof(float) + (size_t)D_idx * sizeof(bf16) +
                              (size_t)32 * sizeof(double);
     dim3 pgrid(max_g, S);
-    k_qsa_pool<<<pgrid, threads, pool_smem, st>>>(
-        (const bf16 *)qk_raw, (const bf16 *)k_norm_w, cos_tab, sin_tab,
+    launch_pdl(k_qsa_pool, dim3(pgrid), dim3(threads), pool_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)k_norm_w, cos_tab, sin_tab,
         (const bf16 *)idx_tail_k, (bf16 *)idx_k_cache, row_begin, row_len, p0, idx_ngroups,
         idx_tail_len, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio, max_groups, eps);
     TY_CHECK(cudaGetLastError());
 
-    k_qsa_tail_update<<<S, 256, 0, st>>>((const bf16 *)qk_raw, (bf16 *)idx_tail_k,
+    launch_pdl(k_qsa_tail_update, dim3(S), dim3(256), 0, (cudaStream_t)(st), (const bf16 *)qk_raw, (bf16 *)idx_tail_k,
                                          idx_tail_pos, idx_tail_len, idx_ngroups, row_begin,
                                          row_len, p0, Hq_idx, Hkv_idx, D_idx, compress_ratio);
     TY_CHECK(cudaGetLastError());
@@ -1255,8 +1267,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             ref_scores = nullptr;
             ref_idx = nullptr;
         } else {
-            k_qsa_score<<<sgrid, threads, score_smem, st>>>(
-                (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
+            launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
                 sin_tab, slot, pos, ref_scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
                 compress_ratio, max_groups, nchunks, eps);
             TY_CHECK(cudaGetLastError());
@@ -1268,8 +1279,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     }
 
     if (!tiled_ok) {
-        k_qsa_score<<<sgrid, threads, score_smem, st>>>(
-            (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
+        launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
             sin_tab, slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio,
             max_groups, nchunks, eps);
         TY_CHECK(cudaGetLastError());
@@ -1340,8 +1350,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         if (launched) {
             TY_CHECK(cudaGetLastError());
         } else {
-            k_qsa_score<<<sgrid, threads, score_smem, st>>>(
-                (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
+            launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
                 sin_tab, slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
                 compress_ratio, max_groups, nchunks, eps);
             TY_CHECK(cudaGetLastError());
@@ -1360,8 +1369,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             slot, pos, scores, out_idx, T, compress_ratio, budget, group_budget, max_groups,
             idx_width, npow2_pairs);
     } else {
-        k_qsa_select<<<T, threads, sel_smem, st>>>(
-            slot, pos, scores, out_idx, T, compress_ratio, budget, group_budget, max_groups,
+        launch_pdl(k_qsa_select, dim3(T), dim3(threads), sel_smem, (cudaStream_t)(st), slot, pos, scores, out_idx, T, compress_ratio, budget, group_budget, max_groups,
             idx_width, npow2_pairs);
     }
     TY_CHECK(cudaGetLastError());
@@ -1434,6 +1442,8 @@ __global__ void k_qsa_cache_write(const bf16 *__restrict__ k, const bf16 *__rest
                                    const int *__restrict__ slot, const int *__restrict__ pos,
                                    int *__restrict__ kv_len, int T, int Hkv, int D,
                                    int max_len) {
+    pdl_trigger();
+    pdl_wait_launder(k, v, k_cache, v_cache, slot, pos, kv_len);
     const int t = blockIdx.x;
     const int s = slot[t];
     const int p = pos[t];
@@ -1741,6 +1751,8 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
                            const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
                            const int *__restrict__ slot, bf16 *__restrict__ out, int T, int Hq,
                            int Hkv, int D, int W, int max_len, int n_rep, float scale) {
+    pdl_trigger();
+    pdl_wait_launder(q, k_cache, v_cache, out_idx, slot, out);
     extern __shared__ char smem_raw[];
     constexpr int VEC = QD / NWB;
     const int t = blockIdx.x;
@@ -1783,6 +1795,8 @@ __global__ void k_qsa_attn_part(const bf16 *__restrict__ q, const bf16 *__restri
                                 const int *__restrict__ slot, float *__restrict__ ws, int T,
                                 int Hq, int Hkv, int D, int W, int max_len, int n_rep,
                                 float scale, int kpc, int nchunks) {
+    pdl_trigger();
+    pdl_wait_launder(q, k_cache, v_cache, out_idx, slot, ws);
     extern __shared__ char smem_raw[];
     constexpr int VEC = QD / NWB;
     const int c = blockIdx.x;
@@ -1868,6 +1882,8 @@ __global__ void k_qsa_attn_comb(const float *__restrict__ ws, bf16 *__restrict__
 // grid (T, Hq), block: up to 256 threads striding over D; smem 2*nchunks floats
 __global__ void k_qsa_attn_comb2(const float *__restrict__ ws, bf16 *__restrict__ out, int T,
                                  int Hq, int Hkv, int D, int n_rep, int nchunks) {
+    pdl_trigger();
+    pdl_wait_launder(ws, out);
     extern __shared__ float sc[]; // [nchunks] scale factors, then [nchunks] l
     __shared__ float red[32];
     const int t = blockIdx.x;
@@ -2085,7 +2101,7 @@ static int qsa_attn_legacy_mode() {
 // only pairs with NWB dividing QD are instantiated.
 #define QSA_CASE(kernel, qd, nwb, grid, threads, smem, st, ...)                                   \
     case (qd) * 16 + (nwb):                                                                      \
-        kernel<qd, nwb><<<grid, threads, smem, st>>>(__VA_ARGS__);                                \
+        launch_pdl(kernel<qd, nwb>, dim3(grid), dim3(threads), smem, st, __VA_ARGS__);            \
         break;
 
 #define QSA_LAUNCH(kernel, qd, nwb, grid, threads, smem, st, ...)                                 \
@@ -2106,7 +2122,7 @@ static int qsa_attn_legacy_mode() {
             QSA_CASE(kernel, 8, 2, grid, threads, smem, st, __VA_ARGS__)                          \
             QSA_CASE(kernel, 8, 4, grid, threads, smem, st, __VA_ARGS__)                          \
             default:                                                                              \
-                kernel<8, 8><<<grid, threads, smem, st>>>(__VA_ARGS__);                           \
+                launch_pdl(kernel<8, 8>, dim3(grid), dim3(threads), smem, st, __VA_ARGS__);       \
                 break;                                                                            \
         }                                                                                         \
     } while (0)
@@ -2136,7 +2152,7 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
 
     cudaStream_t st = (cudaStream_t)stream;
 
-    k_qsa_cache_write<<<T, 256, 0, st>>>((const bf16 *)k, (const bf16 *)v, (bf16 *)k_cache,
+    launch_pdl(k_qsa_cache_write, dim3(T), dim3(256), 0, (cudaStream_t)(st), (const bf16 *)k, (const bf16 *)v, (bf16 *)k_cache,
                                          (bf16 *)v_cache, slot, pos, kv_len, T, Hkv, D, max_len);
     TY_CHECK(cudaGetLastError());
 
@@ -2234,8 +2250,7 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
     } else {
         const int cthreads = D < 256 ? ((D + 31) / 32) * 32 : 256;
         dim3 cgrid(T, Hkv * n_rep);
-        k_qsa_attn_comb2<<<cgrid, cthreads, 2 * nchunks * sizeof(float), st>>>(
-            ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
+        launch_pdl(k_qsa_attn_comb2, dim3(cgrid), dim3(cthreads), 2 * nchunks * sizeof(float), (cudaStream_t)(st), ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
     }
     TY_CHECK(cudaGetLastError());
     return 0;

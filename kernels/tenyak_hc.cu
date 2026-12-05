@@ -32,6 +32,9 @@
 #include <cstdio>
 #include <cstdlib>
 
+#define PDL_GROUP 64
+#include "tenyak_pdl.cuh"
+
 typedef __nv_bfloat16 bf16;
 
 #define TY_CHECK(expr)                                                       \
@@ -120,6 +123,8 @@ __global__ __launch_bounds__(HC_NT) void k_hc_post_stats(
     const bf16 *__restrict__ hyper, const bf16 *__restrict__ block_out,
     const bf16 *__restrict__ inj, bf16 *__restrict__ out, float *__restrict__ inv, int rows,
     int h, int hc, float eps) {
+    pdl_trigger();
+    pdl_wait_launder(hyper, block_out, inj, out, inv);
     const int r = blockIdx.x;
     if (r >= rows) return;
     __shared__ float red[4][HC_NT / 32];
@@ -591,8 +596,10 @@ __global__ __launch_bounds__(HC_NT, HS_MINB) void k_hcs_down(
     const int K = hc * h;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int r0 = blockIdx.x * HS_RPB;
+    pdl_trigger();
     // This block's weight rows, issued before the stats pass so their DRAM
-    // latency overlaps it (K <= HS_KIT * 2048, checked by ty_hc_small_ok).
+    // latency overlaps it (K <= HS_KIT * 2048, checked by ty_hc_small_ok),
+    // and before the previous kernel has finished writing x.
     uint4 wreg[HS_RPB][HS_KIT];
 #pragma unroll
     for (int r = 0; r < HS_RPB; ++r) {
@@ -606,6 +613,7 @@ __global__ __launch_bounds__(HC_NT, HS_MINB) void k_hcs_down(
                                                  : make_uint4(0, 0, 0, 0);
         }
     }
+    pdl_wait_launder(x, low, inj, inv_out);
 
     for (int t0 = 0; t0 < T; t0 += HS_TG) {
         const int tn = min(HS_TG, T - t0);
@@ -722,13 +730,16 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int K = hc * h;
     const int n = blockIdx.x * (HC_NT / 32) + warp;
+    pdl_trigger();
     // the warp's four weight chunks first, so their latency overlaps the low load
+    // (and the end of k_hcs_down)
     uint4 wpre[4];
 #pragma unroll
     for (int c = 0; c < 4; ++c)
         wpre[c] = (n < h && c < hc && lane * 8 < lowr)
                       ? __ldcs(reinterpret_cast<const uint4 *>(w_up + (size_t)(c * h + n) * lowr + lane * 8))
                       : make_uint4(0, 0, 0, 0);
+    pdl_wait_launder(low, x, inv, mixed);
     // x, inv and the norm weight for every (token, stream) this warp needs,
     // one per lane (lane = 4 t + c), so the epilogue does not wait on them
     float xpre = 0.f, ivpre = 0.f, w1pre = 0.f;
@@ -816,15 +827,14 @@ extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *
         TY_CHECK(cudaFuncSetAttribute(k_hcs_down, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm1));
         attr1 = sm1;
     }
-    k_hcs_down<<<(nrows + HS_RPB - 1) / HS_RPB, HC_NT, sm1, st>>>(
-        (const bf16 *)x, (const bf16 *)w_norm, (const bf16 *)w_down, (const bf16 *)w_inj,
-        (bf16 *)low, (bf16 *)inj, inv, T, h, hc, lowr, nrows, eps, 1.f / (float)hc);
-    TY_CHECK(cudaGetLastError());
+    TY_CHECK(launch_pdl(k_hcs_down, dim3((nrows + HS_RPB - 1) / HS_RPB), dim3(HC_NT), sm1, st,
+                        (const bf16 *)x, (const bf16 *)w_norm, (const bf16 *)w_down,
+                        (const bf16 *)w_inj, (bf16 *)low, (bf16 *)inj, inv, T, h, hc, lowr, nrows,
+                        eps, 1.f / (float)hc));
     const size_t sm2 = (size_t)T * lowr * sizeof(bf16);
-    k_hcs_up_mix<<<(h + HC_NT / 32 - 1) / (HC_NT / 32), HC_NT, sm2, st>>>(
-        (const bf16 *)low, (const bf16 *)w_up, (const bf16 *)x, inv, (const bf16 *)w_norm,
-        (bf16 *)mixed, T, h, hc, lowr);
-    TY_CHECK(cudaGetLastError());
+    TY_CHECK(launch_pdl(k_hcs_up_mix, dim3((h + HC_NT / 32 - 1) / (HC_NT / 32)), dim3(HC_NT), sm2,
+                        st, (const bf16 *)low, (const bf16 *)w_up, (const bf16 *)x,
+                        (const float *)inv, (const bf16 *)w_norm, (bf16 *)mixed, T, h, hc, lowr));
     return 0;
 }
 
@@ -843,10 +853,9 @@ extern "C" int ty_hc_post_stats(const void *hyper, const void *block_out, const 
                                 void *stream) {
     if (hc > 4 || h % 8) return -1;
     if (rows <= 0) return 0;
-    k_hc_post_stats<<<rows, HC_NT, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)hyper, (const bf16 *)block_out, (const bf16 *)inj, (bf16 *)out, inv, rows,
-        h, hc, eps);
-    TY_CHECK(cudaGetLastError());
+    TY_CHECK(launch_pdl(k_hc_post_stats, dim3(rows), dim3(HC_NT), 0, (cudaStream_t)stream,
+                        (const bf16 *)hyper, (const bf16 *)block_out, (const bf16 *)inj,
+                        (bf16 *)out, inv, rows, h, hc, eps));
     return 0;
 }
 

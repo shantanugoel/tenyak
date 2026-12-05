@@ -6,6 +6,8 @@
 // gates, then back).
 
 #include <cuda_runtime.h>
+#define PDL_GROUP 2
+#include "tenyak_pdl.cuh"
 #include <cuda_bf16.h>
 #include <climits>
 #include <cmath>
@@ -80,6 +82,8 @@ __global__ void k_rmsnorm_grouped(const bf16 *__restrict__ x,
                                   const bf16 *__restrict__ w,
                                   bf16 *__restrict__ out, int rows, int dim,
                                   int group, float eps) {
+    pdl_trigger();
+    pdl_wait_launder(x, w, out);
     int r = blockIdx.x;
     int g = blockIdx.y;
     if (r >= rows || g >= dim / group) return;
@@ -115,8 +119,7 @@ extern "C" int ty_rmsnorm_grouped(const void *x, const void *w, void *out,
     int threads = group < 1024 ? ((group + 31) / 32) * 32 : 1024;
     if (threads < 32) threads = 32;
     dim3 grid(rows, dim / group);
-    k_rmsnorm_grouped<<<grid, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, (bf16 *)out, rows, dim, group, eps);
+    launch_pdl(k_rmsnorm_grouped, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (bf16 *)out, rows, dim, group, eps);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -140,13 +143,15 @@ extern "C" int ty_silu_scale(void *x, size_t n, float scale, void *stream) {
 }
 
 __global__ void k_sigmoid(bf16 *__restrict__ x, size_t n) {
+    pdl_trigger();
+    pdl_wait_launder(x);
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = to_b(1.f / (1.f + expf(-to_f(x[i]))));
 }
 
 extern "C" int ty_sigmoid(void *x, size_t n, void *stream) {
     int threads = 256;
-    k_sigmoid<<<(n + threads - 1) / threads, threads, 0, (cudaStream_t)stream>>>((bf16 *)x, n);
+    launch_pdl(k_sigmoid, dim3((n + threads - 1) / threads), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (bf16 *)x, n);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -176,14 +181,15 @@ extern "C" int ty_sigmoid_scale(const void *x, void *out, size_t n, float scale,
 
 __global__ void k_mul(const bf16 *__restrict__ a, const bf16 *__restrict__ b,
                       bf16 *__restrict__ out, size_t n) {
+    pdl_trigger();
+    pdl_wait_launder(a, b, out);
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = to_b(to_f(a[i]) * to_f(b[i]));
 }
 
 extern "C" int ty_mul(const void *a, const void *b, void *out, size_t n, void *stream) {
     int threads = 256;
-    k_mul<<<(n + threads - 1) / threads, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)a, (const bf16 *)b, (bf16 *)out, n);
+    launch_pdl(k_mul, dim3((n + threads - 1) / threads), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)a, (const bf16 *)b, (bf16 *)out, n);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -208,6 +214,8 @@ extern "C" int ty_add(const void *a, const void *b, void *out, size_t n, void *s
 __global__ void k_gather_rows(const bf16 *__restrict__ table,
                               const int *__restrict__ idx, bf16 *__restrict__ out,
                               int rows, int dim) {
+    pdl_trigger();
+    pdl_wait_launder(table, idx, out);
     int r = blockIdx.x;
     if (r >= rows) return;
     const bf16 *src = table + (size_t)idx[r] * dim;
@@ -219,8 +227,7 @@ extern "C" int ty_gather_rows(const void *table, const void *idx, void *out,
                               int rows, int dim, void *stream) {
     int threads = dim < 1024 ? ((dim + 31) / 32) * 32 : 1024;
     if (threads < 32) threads = 32;
-    k_gather_rows<<<rows, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)table, (const int *)idx, (bf16 *)out, rows, dim);
+    launch_pdl(k_gather_rows, dim3(rows), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)table, (const int *)idx, (bf16 *)out, rows, dim);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -230,6 +237,8 @@ extern "C" int ty_gather_rows(const void *table, const void *idx, void *out,
 // x: [T, H] -> out: [T, hc*H] with every stream a copy of x.
 __global__ void k_repeat_streams(const bf16 *__restrict__ x, bf16 *__restrict__ out,
                                  int rows, int dim, int hc) {
+    pdl_trigger();
+    pdl_wait_launder(x, out);
     int r = blockIdx.x;
     if (r >= rows) return;
     const bf16 *src = x + (size_t)r * dim;
@@ -243,8 +252,7 @@ extern "C" int ty_repeat_streams(const void *x, void *out, int rows, int dim,
                                  int hc, void *stream) {
     int threads = dim < 1024 ? ((dim + 31) / 32) * 32 : 1024;
     if (threads < 32) threads = 32;
-    k_repeat_streams<<<rows, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (bf16 *)out, rows, dim, hc);
+    launch_pdl(k_repeat_streams, dim3(rows), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (bf16 *)out, rows, dim, hc);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -541,6 +549,8 @@ extern "C" int ty_split_cols3(const void *x, void *a, void *b, void *c, int rows
 // query is the first half of every head and the sigmoid gate the second.
 __global__ void k_split_halves(const bf16 *__restrict__ x, bf16 *__restrict__ a,
                                bf16 *__restrict__ b, int rows, int heads, int dim) {
+    pdl_trigger();
+    pdl_wait_launder(x, a, b);
     int r = blockIdx.x;
     int h = blockIdx.y;
     if (r >= rows || h >= heads) return;
@@ -558,8 +568,7 @@ extern "C" int ty_split_halves(const void *x, void *a, void *b, int rows, int he
     int threads = dim < 1024 ? ((dim + 31) / 32) * 32 : 1024;
     if (threads < 32) threads = 32;
     dim3 grid(rows, heads);
-    k_split_halves<<<grid, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (bf16 *)a, (bf16 *)b, rows, heads, dim);
+    launch_pdl(k_split_halves, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (bf16 *)a, (bf16 *)b, rows, heads, dim);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -701,6 +710,8 @@ extern "C" int ty_argmax(const void *x, int *out_idx, void *out_val, int rows,
 __global__ void k_norm_gated(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
                              const bf16 *__restrict__ gate, bf16 *__restrict__ out,
                              int rows, int dim, float eps, int activation) {
+    pdl_trigger();
+    pdl_wait_launder(x, w, gate, out);
     const int r = blockIdx.x;
     if (r >= rows) return;
     const bf16 *xr = x + (size_t)r * dim;
@@ -739,8 +750,7 @@ extern "C" int ty_norm_gated(const void *x, const void *w, const void *gate, voi
     if (activation != 0 && activation != 1) return -1;
     int threads = dim < 1024 ? ((dim + 31) / 32) * 32 : 1024;
     if (threads < 32) threads = 32;
-    k_norm_gated<<<rows, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, (const bf16 *)gate, (bf16 *)out, rows, dim, eps,
+    launch_pdl(k_norm_gated, dim3(rows), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (const bf16 *)gate, (bf16 *)out, rows, dim, eps,
         activation);
     TY_CHECK(cudaGetLastError());
     return 0;
@@ -779,6 +789,8 @@ __global__ void k_conv1d_split3(const bf16 *__restrict__ x, const bf16 *__restri
                                 bf16 *__restrict__ oa, bf16 *__restrict__ ob,
                                 bf16 *__restrict__ oc, int T, int d0, int d1, int d2,
                                 int K, int silu, int n_groups) {
+    pdl_trigger();
+    pdl_wait_launder(x, w, state_base, group_start, group_slot, oa, ob, oc);
     const int C = d0 + d1 + d2;
     const int c = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (c >= C) return;
@@ -847,6 +859,8 @@ __global__ void k_conv1d_state_update(const bf16 *__restrict__ x, bf16 *__restri
                                       const int *__restrict__ group_start,
                                       const int *__restrict__ group_slot, int T, int C,
                                       int K, int n_groups) {
+    pdl_trigger();
+    pdl_wait_launder(x, state_base, group_start, group_slot);
     const int g = blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= n_groups || c >= C) return;
@@ -871,13 +885,11 @@ extern "C" int ty_conv1d_split3(const void *x, const void *w, void *state_base,
     const int C = d0 + d1 + d2;
     const int threads = 128;
     dim3 grid((C / 2 + threads - 1) / threads, (T + TY_CONV_TT - 1) / TY_CONV_TT);
-    k_conv1d_split3<<<grid, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, (const bf16 *)state_base, group_start, group_slot,
+    launch_pdl(k_conv1d_split3, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (const bf16 *)state_base, group_start, group_slot,
         (bf16 *)a, (bf16 *)b, (bf16 *)c, T, d0, d1, d2, K, silu, n_groups);
     TY_CHECK(cudaGetLastError());
     dim3 g2((C + 255) / 256, n_groups);
-    k_conv1d_state_update<<<g2, 256, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (bf16 *)state_base, group_start, group_slot, T, C, K, n_groups);
+    launch_pdl(k_conv1d_state_update, dim3(g2), dim3(256), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (bf16 *)state_base, group_start, group_slot, T, C, K, n_groups);
     TY_CHECK(cudaGetLastError());
     return 0;
 }

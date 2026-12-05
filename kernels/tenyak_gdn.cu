@@ -45,6 +45,8 @@
 //     k_cumdecay = A^-1 decayed_k_beta (identical result, one matmul less).
 
 #include <cuda_runtime.h>
+#define PDL_GROUP 4
+#include "tenyak_pdl.cuh"
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdio>
@@ -283,6 +285,8 @@ __global__ void __launch_bounds__(1024) k_gdn_scan_slots(const int *__restrict__
                                                          int *__restrict__ seg_slot,
                                                          int *__restrict__ seg_start,
                                                          int *__restrict__ seg_count) {
+    pdl_trigger();
+    pdl_wait_launder(slot, nseg, seg_slot, seg_start, seg_count);
     __shared__ int warp_tot[32];
     __shared__ int carry;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -1215,6 +1219,8 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
     const int *__restrict__ seg_slot, const int *__restrict__ seg_start,
     const int *__restrict__ seg_count, float *__restrict__ state, bf16 *__restrict__ out,
     int Hk, int Hv, int Dk, int Dv, int ndv, int Hpk) {
+    pdl_trigger();
+    pdl_wait_launder(q_raw, k_raw, v_raw, a_in, b_in, A_log, dt_bias, nseg_ptr, seg_slot, seg_start, seg_count, state, out);
     extern __shared__ char smem_raw[];
 
     float *sST = (float *)smem_raw;          // [Dk][DV_BLK]
@@ -1455,7 +1461,7 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
         attr_set = true;
     }
 
-    k_gdn_scan_slots<<<1, 1024, 0, (cudaStream_t)stream>>>(slot, T, nseg, seg_slot, seg_start,
+    launch_pdl(k_gdn_scan_slots, dim3(1), dim3(1024), 0, (cudaStream_t)((cudaStream_t)stream), slot, T, nseg, seg_slot, seg_start,
                                                          seg_count);
 
     // Parallel phase: everything that does not depend on the value-head block.
@@ -1561,14 +1567,13 @@ extern "C" int ty_gdn_recurrent(const void *q_raw, const void *k_raw, const void
     }
 
     // rows of one slot form a contiguous segment and must be applied in order
-    k_gdn_scan_slots<<<1, 1024, 0, (cudaStream_t)stream>>>(slot, T, nseg, seg_slot, seg_start,
+    launch_pdl(k_gdn_scan_slots, dim3(1), dim3(1024), 0, (cudaStream_t)((cudaStream_t)stream), slot, T, nseg, seg_slot, seg_start,
                                                          seg_count);
 
     const long long total = (long long)T * Hv * ndv;
     int grid = (int)(total < 65535 ? total : 65535);
     if (grid < 1) grid = 1;
-    k_gdn_recurrent<GDN_DV_BLK><<<grid, GDN_BLK, smem, (cudaStream_t)stream>>>(
-        (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, (const bf16 *)a,
+    launch_pdl(k_gdn_recurrent<GDN_DV_BLK>, dim3(grid), dim3(GDN_BLK), smem, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, (const bf16 *)a,
         (const bf16 *)b, A_log, dt_bias, nseg, seg_slot, seg_start, seg_count, (float *)state,
         (bf16 *)out, Hk, Hv, Dk, Dv, ndv, Hpk);
     TY_CHECK(cudaGetLastError());

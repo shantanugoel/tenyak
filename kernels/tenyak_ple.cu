@@ -13,6 +13,8 @@
 // Norms (`norm_key`, `norm_query`, `norm_conv`) reuse ty_rmsnorm_grouped.
 
 #include <cuda_runtime.h>
+#define PDL_GROUP 32
+#include "tenyak_pdl.cuh"
 #include <cuda_bf16.h>
 #include <climits>
 #include <cmath>
@@ -45,6 +47,8 @@ __global__ void k_ple_gate(const bf16 *__restrict__ key,
                            const bf16 *__restrict__ query,
                            const bf16 *__restrict__ value,
                            bf16 *__restrict__ out, int rows, int hc, int dim) {
+    pdl_trigger();
+    pdl_wait_launder(key, query, value, out);
     int r = blockIdx.x;
     int c = blockIdx.y;
     if (r >= rows || c >= hc) return;
@@ -85,8 +89,7 @@ extern "C" int ty_ple_gate(const void *key, const void *query, const void *value
     int threads = dim < 1024 ? ((dim + 31) / 32) * 32 : 1024;
     if (threads < 32) threads = 32;
     dim3 grid(rows, hc);
-    k_ple_gate<<<grid, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)key, (const bf16 *)query, (const bf16 *)value, (bf16 *)out,
+    launch_pdl(k_ple_gate, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)key, (const bf16 *)query, (const bf16 *)value, (bf16 *)out,
         rows, hc, dim);
     TY_CHECK(cudaGetLastError());
     return 0;
@@ -153,6 +156,8 @@ __global__ void k_causal_conv1d_dilated_slots(const bf16 *__restrict__ x,
                                               const int *__restrict__ group_slot,
                                               bf16 *__restrict__ out, int T, int C,
                                               int K, int D, int silu, int n_groups) {
+    pdl_trigger();
+    pdl_wait_launder(x, w, state_base, group_start, group_slot, out);
     int g = blockIdx.y;
     if (g >= n_groups) return;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -193,8 +198,7 @@ extern "C" int ty_causal_conv1d_dilated_slots(const void *x, const void *w,
     if (n_groups <= 0) return 0;
     int threads = 128;
     dim3 grid((C + threads - 1) / threads, n_groups);
-    k_causal_conv1d_dilated_slots<<<grid, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, (bf16 *)state_base, group_start, group_slot,
+    launch_pdl(k_causal_conv1d_dilated_slots, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (bf16 *)state_base, group_start, group_slot,
         (bf16 *)out, T, C, K, D, silu, n_groups);
     TY_CHECK(cudaGetLastError());
     return 0;

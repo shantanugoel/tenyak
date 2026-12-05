@@ -42,6 +42,8 @@
 //     multiply; so do we.
 
 #include <cuda_runtime.h>
+#define PDL_GROUP 8
+#include "tenyak_pdl.cuh"
 #include <cuda_bf16.h>
 #include <climits>
 #include <cmath>
@@ -199,6 +201,8 @@ __global__ void k_moe_route(const bf16 *__restrict__ logits,
                              float *__restrict__ w_f32, bf16 *__restrict__ w_bf16,
                              int *__restrict__ idx_out, int E, int K,
                              int norm_topk_prob) {
+    pdl_trigger();
+    pdl_wait_launder(logits, w_f32, w_bf16, idx_out);
     extern __shared__ unsigned long long smem[];
     unsigned long long *mask = smem;                       // ceil(E/64) words
     float *sv = (float *)(mask + ((E + 63) / 64));         // K floats
@@ -267,8 +271,7 @@ extern "C" int ty_moe_route(const void *logits, float *weights, void *weights_bf
     int nth = 256;
     size_t smem = ((size_t)((E + 63) / 64)) * sizeof(unsigned long long) +
                   (size_t)K * (sizeof(float) + sizeof(int));
-    k_moe_route<<<T, nth, smem, (cudaStream_t)stream>>>(
-        (const bf16 *)logits, weights, (bf16 *)weights_bf16, indices, E, K,
+    launch_pdl(k_moe_route, dim3(T), dim3(nth), smem, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)logits, weights, (bf16 *)weights_bf16, indices, E, K,
         norm_topk_prob ? 1 : 0);
     TY_CHECK(cudaGetLastError());
     return 0;
@@ -1284,6 +1287,8 @@ __global__ __launch_bounds__(256) void k_moed_up(
     const bf16 *__restrict__ x, const int *__restrict__ idx, const bf16 *__restrict__ Wgu,
     const bf16 *__restrict__ Wsg, const bf16 *__restrict__ Wsu, const bf16 *__restrict__ Wse,
     bf16 *__restrict__ hbuf, bf16 *__restrict__ sgate, int K, int H, int I, int Is, int Imax) {
+    pdl_trigger();
+    pdl_wait_launder(x, idx, Wgu, Wsg, Wsu, Wse, hbuf, sgate);  // idx and x come from the previous kernels
     const int pair = blockIdx.y;
     const int t = pair / (K + 1), j = pair % (K + 1);
     const bool shared = (j == K);
@@ -1341,6 +1346,8 @@ __global__ __launch_bounds__(256) void k_moed_down(
     const bf16 *__restrict__ Wd, const bf16 *__restrict__ Wsd, const bf16 *__restrict__ sgate,
     bf16 *__restrict__ out, bf16 *__restrict__ dbg_experts, bf16 *__restrict__ dbg_shared, int H,
     int I, int Is, int Imax) {
+    pdl_trigger();
+    pdl_wait_launder(hbuf, idx, wts, Wd, Wsd, sgate, out, dbg_experts, dbg_shared);
     const int t = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int n = blockIdx.x * MD_WARPS + warp;
@@ -1406,13 +1413,12 @@ extern "C" int ty_moe_decode(const void *x, const int *idx, const void *wts, con
     bf16 *sg = (bf16 *)((char *)workspace + ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)));
     cudaStream_t st = (cudaStream_t)stream;
     dim3 g1((unsigned)((Imax + MD_WARPS * MD_NPW - 1) / (MD_WARPS * MD_NPW)), (unsigned)(T * (K + 1)));
-    k_moed_up<<<g1, 256, 0, st>>>((const bf16 *)x, idx, (const bf16 *)Wgu, (const bf16 *)Wsg,
-                                  (const bf16 *)Wsu, (const bf16 *)Wse, hbuf, sg, K, H, I, Is, Imax);
-    TY_CHECK(cudaGetLastError());
+    TY_CHECK(launch_pdl(k_moed_up, g1, dim3(256), 0, st, (const bf16 *)x, idx, (const bf16 *)Wgu,
+                        (const bf16 *)Wsg, (const bf16 *)Wsu, (const bf16 *)Wse, hbuf, sg, K, H, I,
+                        Is, Imax));
     dim3 g2((unsigned)((H + MD_WARPS - 1) / MD_WARPS), (unsigned)T);
-    k_moed_down<8><<<g2, 256, 0, st>>>(hbuf, idx, (const bf16 *)wts, (const bf16 *)Wd,
-                                       (const bf16 *)Wsd, sg, (bf16 *)out, (bf16 *)dbg_experts,
-                                       (bf16 *)dbg_shared, H, I, Is, Imax);
-    TY_CHECK(cudaGetLastError());
+    TY_CHECK(launch_pdl(k_moed_down<8>, g2, dim3(256), 0, st, (const bf16 *)hbuf, idx,
+                        (const bf16 *)wts, (const bf16 *)Wd, (const bf16 *)Wsd, (const bf16 *)sg,
+                        (bf16 *)out, (bf16 *)dbg_experts, (bf16 *)dbg_shared, H, I, Is, Imax));
     return 0;
 }
