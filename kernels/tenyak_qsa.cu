@@ -2506,10 +2506,59 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
     // Prefill-sized calls take the tensor-core tile-union kernel
     // (tenyak_qsa_tc.cu); decode and short verify calls keep flash-decoding.
     if (T >= 64 && qsa_attn_tc_mode()) {
+        // TENYAK_QSA_ATTN_SELFCHECK=N: for N calls, also run the FMA kernel
+        // (per query, fp32, no tensor cores) on a copy of q -- the call is in
+        // place -- and report how far the tensor-core output is from it.
+        static int sc_left = -1;
+        if (sc_left < 0) {
+            const char *e = getenv("TENYAK_QSA_ATTN_SELFCHECK");
+            sc_left = e ? atoi(e) : 0;
+        }
+        const size_t nel = (size_t)T * Hq * D;
+        bf16 *qcopy = nullptr;
+        if (sc_left > 0 && cudaMalloc((void **)&qcopy, nel * sizeof(bf16)) == cudaSuccess)
+            TY_CHECK(cudaMemcpyAsync(qcopy, q, nel * sizeof(bf16), cudaMemcpyDeviceToDevice, st));
         int ran = 0;
         const int rc = ty_qsa_attention_tc(q, out_idx, k_cache, v_cache, slot, pos, out, T, S,
                                            max_len, Hq, Hkv, D, W, stream, &ran);
         if (rc != 0) return rc;
+        if (qcopy) {
+            --sc_left;
+            bf16 *ref = nullptr;
+            if (ran && cudaMalloc((void **)&ref, nel * sizeof(bf16)) == cudaSuccess) {
+                const int qd = D / 32;
+                const int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
+                const size_t smem = qsa_attn_smem_bytes(n_rep, D);
+                dim3 grid(T, Hkv);
+                QSA_LAUNCH(k_qsa_attn, qd, nwb, grid, nwb * 32, smem, st, (const bf16 *)qcopy,
+                           (const bf16 *)k_cache, (const bf16 *)v_cache, out_idx, slot, ref, T,
+                           Hq, Hkv, D, W, max_len, n_rep, scale);
+                TY_CHECK(cudaStreamSynchronize(st));
+                std::vector<bf16> ha(nel), hb(nel);
+                cudaMemcpy(ha.data(), ref, nel * sizeof(bf16), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hb.data(), out, nel * sizeof(bf16), cudaMemcpyDeviceToHost);
+                size_t bad = 0, ulp2 = 0;
+                double worst = 0, se = 0, sa = 0;
+                for (size_t i = 0; i < nel; ++i) {
+                    const float a = __bfloat162float(ha[i]), b = __bfloat162float(hb[i]);
+                    sa += (double)a * a;
+                    se += ((double)a - b) * ((double)a - b);
+                    if (a != b) {
+                        ++bad;
+                        const double d = fabs((double)a - b);
+                        if (d > worst) worst = d;
+                        // more than one bf16 ulp apart
+                        if (d > fabs((double)a) * (1.0 / 128) * 1.0001 + 1e-30) ++ulp2;
+                    }
+                }
+                fprintf(stderr,
+                        "[tenyak] qsa attn selfcheck T=%d: tc vs fma: %zu of %zu differ (%zu by "
+                        "more than 1 ulp), max |d| %.3e, rel rms %.3e\n",
+                        T, bad, nel, ulp2, worst, sa > 0 ? sqrt(se / sa) : 0.0);
+                cudaFree(ref);
+            }
+            cudaFree(qcopy);
+        }
         if (ran) return 0;
     }
 

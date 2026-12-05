@@ -27,6 +27,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -176,6 +177,11 @@ __device__ __forceinline__ void qtc_cp16(void *dst, const void *src, bool valid)
     const int sz = valid ? 16 : 0;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(sz));
 }
+__device__ __forceinline__ void qtc_cp4(void *dst, const void *src, bool valid) {
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(d), "l"(src),
+                 "r"(valid ? 4 : 0));
+}
 __device__ __forceinline__ void qtc_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void qtc_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
@@ -217,12 +223,13 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
     const int *__restrict__ slot, const int *__restrict__ tiles, const int *__restrict__ ntiles,
     const int *__restrict__ upos, const unsigned *__restrict__ umask,
     const int *__restrict__ ucount, bf16 *__restrict__ out, int Hq, int Hkv, int max_len, int W,
-    float scale_log2) {
+    float scale_log2, int compact) {
     constexpr int NT = R * 16;
     extern __shared__ __align__(16) unsigned char qtc_smem[];
     bf16 *Ks = (bf16 *)qtc_smem;                     // [2][KT][D]
     bf16 *Vs = Ks + 2 * QTC_KT * QTC_D;              // [2][KT][D]
-    unsigned *Ms = (unsigned *)(Vs + 2 * QTC_KT * QTC_D); // [2][KT]
+    unsigned *Ms = (unsigned *)(Vs + 2 * QTC_KT * QTC_D); // [3][KT] masks, [3][KT] positions
+    int *Ls = (int *)(Ms + 6 * QTC_KT);              // [R/2 warps][KT]
 
     const int tile = blockIdx.x;
     if (tile >= *ntiles) return;
@@ -258,44 +265,82 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
     const bf16 *kb = k_cache + (size_t)s * max_len * row_stride + (size_t)kvh * QTC_D;
     const bf16 *vbp = v_cache + (size_t)s * max_len * row_stride + (size_t)kvh * QTC_D;
 
-    auto load_tile = [&](int kt, int st) {
-        bf16 *K = Ks + st * QTC_KT * QTC_D;
-        bf16 *V = Vs + st * QTC_KT * QTC_D;
+    // The union entries (position, query mask) of tile kt+2 are staged into a
+    // 3-slot ring with cp.async while tile kt+1's K/V rows are gathered using
+    // tile kt+1's, already in shared memory.  Reading them from global inside
+    // the gather put a dependent round trip in front of every tile.
+    unsigned *Mr = Ms;                    // [3][KT] masks (0 past the union)
+    int *Pr = (int *)(Ms + 3 * QTC_KT);   // [3][KT] positions
+    auto load_idx = [&](int kt) {
+        if (tid < 2 * QTC_KT) {
+            const int sl = kt % 3, r = tid & (QTC_KT - 1);
+            const int e = kt * QTC_KT + r;
+            const bool ok = e < n;
+            if (tid < QTC_KT) qtc_cp4(Mr + sl * QTC_KT + r, umask + ubase + (ok ? e : 0), ok);
+            else qtc_cp4(Pr + sl * QTC_KT + r, upos + ubase + (ok ? e : 0), ok);
+        }
+    };
+    auto load_kv = [&](int kt) {
+        bf16 *K = Ks + (kt & 1) * QTC_KT * QTC_D;
+        bf16 *V = Vs + (kt & 1) * QTC_KT * QTC_D;
+        const int sl = kt % 3;
         for (int c = tid; c < QTC_KT * 32; c += NT) {
             const int row = c >> 5, ch = c & 31;
-            const int e = kt * QTC_KT + row;
-            bool valid = false;
-            int p = 0;
-            if (e < n) {
-                valid = umask[ubase + e] != 0u;
-                p = valid ? upos[ubase + e] : 0;
-            }
+            const bool valid = Mr[sl * QTC_KT + row] != 0u;
+            const int p = valid ? Pr[sl * QTC_KT + row] : 0;
             qtc_cp16(K + qtc_off(row, ch), kb + (size_t)p * row_stride + ch * 8, valid);
             qtc_cp16(V + qtc_off(row, ch), vbp + (size_t)p * row_stride + ch * 8, valid);
         }
-        if (tid < QTC_KT) {
-            const int e = kt * QTC_KT + tid;
-            Ms[st * QTC_KT + tid] = (e < n) ? umask[ubase + e] : 0u;
-        }
-        qtc_commit();
     };
 
     const int nkt = (n + QTC_KT - 1) / QTC_KT;
-    if (nkt > 0) load_tile(0, 0);
+    if (nkt > 0) {
+        load_idx(0);
+        if (nkt > 1) load_idx(1);
+        qtc_commit();
+        qtc_wait<0>();
+        __syncthreads();
+        load_kv(0);
+        qtc_commit();
+    }
     for (int kt = 0; kt < nkt; ++kt) {
         const int st = kt & 1;
-        if (kt + 1 < nkt) {
-            load_tile(kt + 1, st ^ 1);
-            qtc_wait<1>();
-        } else {
-            qtc_wait<0>();
-        }
-        __syncthreads();
+        // the only group in flight is {K/V of kt, entries of kt+1}
+        qtc_wait<0>();
+        __syncthreads();  // also: every warp is done with tile kt-1's buffers
+        if (kt + 2 < nkt) load_idx(kt + 2);
+        if (kt + 1 < nkt) load_kv(kt + 1);
+        qtc_commit();
         const bf16 *K = Ks + st * QTC_KT * QTC_D;
         const bf16 *V = Vs + st * QTC_KT * QTC_D;
-        const unsigned *M = Ms + st * QTC_KT;
+        const unsigned *M = Mr + (kt % 3) * QTC_KT;
 
-        // ---- S = Q K^T : 16 rows x 32 keys per warp ----
+        // ---- this warp's entries of the tile ----
+        // The union holds every key any of the block's R tokens selected,
+        // ~2-4x one selection, and this warp's two tokens see only theirs.
+        // ldmatrix takes a row address per lane, so the warp packs the
+        // entries ta or tb selected (in tile order) and runs QK on ceil(c/8)
+        // key columns and PV on ceil(c/16) key steps instead of 4 and 2.
+        // Each token still meets its keys in the same 32-entry windows, so
+        // the running max and P's bf16 rounding are unchanged.
+        // compact == 0: the identity list, i.e. the unpacked kernel.
+        int *lst = Ls + warp * QTC_KT;
+        const unsigned mk_l = M[lane];
+        const bool sel_l = !compact || (((mk_l >> ta) | (mk_l >> tb)) & 1u);
+        const unsigned bits = __ballot_sync(0xffffffffu, sel_l);
+        const int c = __popc(bits);
+        if (sel_l) lst[__popc(bits & ((1u << lane) - 1u))] = lane;
+        __syncwarp();
+        if (c > 0) {
+        const int nj = (c + 7) >> 3, nk2 = (c + 15) >> 4;
+
+        // ---- S = Q K^T : 16 rows x (8 * nj) keys per warp ----
+        int krow[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int sl = 8 * j + (lane & 7);
+            krow[j] = sl < c ? lst[sl] : 0;
+        }
         float sc[4][4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.f;
@@ -303,12 +348,13 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
         for (int kk2 = 0; kk2 < 8; ++kk2) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                unsigned b0, b1, b2, b3;
-                const int row = 8 * j + (lane & 7);
-                const int ch = 4 * kk2 + (lane >> 3);
-                qtc_ldsm4(b0, b1, b2, b3, K + qtc_off(row, ch));
-                qtc_mma(sc[j], qf[2 * kk2], b0, b1);
-                qtc_mma(sc[j], qf[2 * kk2 + 1], b2, b3);
+                if (j < nj) {
+                    unsigned b0, b1, b2, b3;
+                    const int ch = 4 * kk2 + (lane >> 3);
+                    qtc_ldsm4(b0, b1, b2, b3, K + qtc_off(krow[j], ch));
+                    qtc_mma(sc[j], qf[2 * kk2], b0, b1);
+                    qtc_mma(sc[j], qf[2 * kk2 + 1], b2, b3);
+                }
             }
         }
 
@@ -318,7 +364,8 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
         for (int j = 0; j < 4; ++j) {
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                const unsigned mk = M[8 * j + 2 * q4 + e];
+                const int sl = 8 * j + 2 * q4 + e;
+                const unsigned mk = sl < c ? M[lst[sl]] : 0u;
                 const float s0 = ((mk >> ta) & 1u) ? sc[j][e] * scale_log2 : -INFINITY;
                 const float s1 = ((mk >> tb) & 1u) ? sc[j][2 + e] * scale_log2 : -INFINITY;
                 sc[j][e] = s0;
@@ -365,18 +412,22 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
         // ---- O += P V ----
 #pragma unroll
         for (int j2 = 0; j2 < 2; ++j2) {
-#pragma unroll
-            for (int d = 0; d < 32; d += 2) {
-                unsigned b0, b1, b2, b3;
+            if (j2 < nk2) {
                 const int mi = lane >> 3;
-                const int row = 16 * j2 + (mi & 1) * 8 + (lane & 7);
-                const int ch = d + (mi >> 1);
-                qtc_ldsm4t(b0, b1, b2, b3, V + qtc_off(row, ch));
-                qtc_mma(o[d], pa[j2], b0, b1);
-                qtc_mma(o[d + 1], pa[j2], b2, b3);
+                const int sl = 16 * j2 + (mi & 1) * 8 + (lane & 7);
+                const int vrow = sl < c ? lst[sl] : 0;
+#pragma unroll
+                for (int d = 0; d < 32; d += 2) {
+                    unsigned b0, b1, b2, b3;
+                    const int ch = d + (mi >> 1);
+                    qtc_ldsm4t(b0, b1, b2, b3, V + qtc_off(vrow, ch));
+                    qtc_mma(o[d], pa[j2], b0, b1);
+                    qtc_mma(o[d + 1], pa[j2], b2, b3);
+                }
             }
         }
-        __syncthreads();
+        }  // c > 0
+        __syncwarp();  // lst is rewritten next tile
     }
 
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
@@ -476,9 +527,28 @@ extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void
                 T, R, nt, su / nt, su / nt / W, W, sr / nt);
         free(uc); free(tl);
     }
-    const size_t asmem = (size_t)2 * 2 * QTC_KT * QTC_D * sizeof(bf16) + 2 * QTC_KT * 4;
+    const size_t asmem = (size_t)2 * 2 * QTC_KT * QTC_D * sizeof(bf16) + 6 * QTC_KT * 4 +
+                         (size_t)(R / 2) * QTC_KT * 4;
+    static int compact = -1;
+    if (compact < 0) {
+        const char *e = getenv("TENYAK_QSA_TC_COMPACT");
+        compact = (e && e[0] == '0') ? 0 : 1;
+    }
     const float scale_log2 = (1.0f / sqrtf((float)D)) * 1.4426950408889634f;
     dim3 grid(maxt, Hkv);
+    // TENYAK_QSA_TC_SELFCHECK=N: for N calls, rerun with the identity entry
+    // list (the unpacked kernel) and report how far the packed output is.
+    // The engine runs this in place (out == q), so q is copied first.
+    static int sc_left = -1;
+    if (sc_left < 0) {
+        const char *e = getenv("TENYAK_QSA_TC_SELFCHECK");
+        sc_left = e ? atoi(e) : 0;
+    }
+    bf16 *qcopy = nullptr;
+    const size_t nq_el = (size_t)T * Hq * QTC_D;
+    if (sc_left > 0 && compact && R == 16 &&
+        cudaMalloc((void **)&qcopy, nq_el * sizeof(bf16)) == cudaSuccess)
+        TY_CHECK(cudaMemcpyAsync(qcopy, q, nq_el * sizeof(bf16), cudaMemcpyDeviceToDevice, st));
     if (R == 8) {
         static bool a8 = false;
         if (!a8) {
@@ -488,7 +558,7 @@ extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void
         }
         k_qsa_tc_attn<8><<<grid, 8 * 16, asmem, st>>>(
             (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles, ntiles,
-            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2);
+            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact);
     } else {
         static bool a16 = false;
         if (!a16) {
@@ -498,9 +568,44 @@ extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void
         }
         k_qsa_tc_attn<16><<<grid, 16 * 16, asmem, st>>>(
             (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles, ntiles,
-            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2);
+            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact);
     }
     TY_CHECK(cudaGetLastError());
+    if (qcopy) {
+        --sc_left;
+        const size_t n = nq_el;
+        bf16 *ref = nullptr;
+        if (cudaMalloc((void **)&ref, n * sizeof(bf16)) == cudaSuccess) {
+            k_qsa_tc_attn<16><<<grid, 16 * 16, asmem, st>>>(
+                (const bf16 *)qcopy, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles,
+                ntiles, upos, umask, ucount, ref, Hq, Hkv, max_len, W, scale_log2, 0);
+            TY_CHECK(cudaStreamSynchronize(st));
+            bf16 *ha = (bf16 *)malloc(n * sizeof(bf16)), *hb = (bf16 *)malloc(n * sizeof(bf16));
+            cudaMemcpy(ha, ref, n * sizeof(bf16), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hb, out, n * sizeof(bf16), cudaMemcpyDeviceToHost);
+            size_t bad = 0;
+            double worst = 0, worst_rel = 0, sa = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const float a = __bfloat162float(ha[i]), b = __bfloat162float(hb[i]);
+                sa += fabs(a);
+                if (a != b) {
+                    ++bad;
+                    const double d = fabs((double)a - b);
+                    if (d > worst) worst = d;
+                    const double rl = d / (fabs(a) > 1e-3 ? fabs(a) : 1e-3);
+                    if (rl > worst_rel) worst_rel = rl;
+                }
+            }
+            fprintf(stderr,
+                    "[qsa-tc] selfcheck T=%d: packed vs unpacked: %zu of %zu bf16 outputs differ, "
+                    "max |d| %.3e, max rel %.3e, mean |out| %.3e\n",
+                    T, bad, n, worst, worst_rel, sa / n);
+            free(ha);
+            free(hb);
+            cudaFree(ref);
+        }
+        cudaFree(qcopy);
+    }
     *ran = 1;
     return 0;
 }
