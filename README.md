@@ -16,10 +16,11 @@ hyper-connections, and an MTP head the reference implementation ignores.
 
 | | |
 |---|---|
-| decode, 8k / 64k / 128k context | **32.0 / 33.4 / 34.4 ms/token** (floor ~28.3: 6.6 GB of weights per token) |
+| decode, 8k / 64k / 128k context | **31.9 / 32.9 / 33.9 ms/token** (floor ~28.3: 6.6 GB of weights per token) |
 | decode with the MTP head, k=1 (default), 7 chat prompts | **23.5 ms/token** mean (1.34×) |
 | decode with the DFlash2 drafter (`TENYAK_DFLASH`), 7 chat prompts | **18.9 ms/token** mean (1.67×): prose 21.4–21.6, code 15.0, math 13.0 |
-| prefill, 8192-token chunks, 8k / 64k / 128k | **4,700 / 4,973 / 4,672 tok/s** |
+| prefill, 16384-token chunks, 8k / 32k / 64k / 128k | **5,404 / 5,543 / 5,347 / 4,981 tok/s** |
+| cold process to all 67.7 GiB resident | **9.6–9.7 s** wall (8.1–8.2 s after engine start; disk floor 6.7 s) |
 | cold boot, 8-token prompt | **3.67 s** process wall |
 | warm boot via `tenyak-hold`, 8-token / 8192-token prompt | **1.61 s / 3.8 s** process wall |
 
@@ -80,7 +81,7 @@ tools/gpu ./target/release/tenyak-serve \
   --model models/qwen4-35b-a3b \
   --tokenizer models/qwen4-35b-a3b \
   --model-id qwen4-35b-a3b \
-  --slots 4 --max-len 524288 --row-budget 8192 --prefill-chunk 2048 \
+  --slots 4 --max-len 524288 --row-budget 16384 --prefill-chunk 2048 \
   --listen 127.0.0.1:8099
 ```
 

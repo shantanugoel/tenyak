@@ -20,10 +20,10 @@ beaten.
 
 | | measured | floor | gap | status |
 |---|---|---|---|---|
-| decode, 1 stream, 8k–128k | 32.0–34.4 ms/token | 28.3 ms (6.6 GB/token at 233 GB/s) | 1.13–1.22× | near floor |
+| decode, 1 stream, 8k–128k | 31.9–33.9 ms/token | 28.3 ms (6.6 GB/token at 233 GB/s) | 1.13–1.20× | near floor |
 | decode with MTP k=1 (prose) | 23.5–24.4 ms/token | — | 1.30–1.34× over plain decode | on by default |
 | decode with DFlash2 (`TENYAK_DFLASH`), 7 chat prompts | 18.9 ms/token mean (13.0–21.6) | — | 1.67× plain, 1.24× MTP | opt-in, exact |
-| prefill, 8192-row chunk | 4,700–4,970 tok/s | ~1.0 s/chunk (MoE + dense GEMMs at their roofs) | ~1.5× | see 0.1 |
+| prefill, 16384-row chunk, 8k–128k | 4,980–5,540 tok/s | ~1.0 s per 8192 rows (MoE + dense GEMMs at their roofs) | ~1.45× | see 0.1 |
 | cold boot, 8-token prompt | 3.67 s process wall | disk | — | partial expert residency |
 | cold boot, 2048-token prompt | 7.8 s first forward | 6.3 s (64 GB at 10.8 GB/s) | 1.24× | disk-bound |
 | warm boot (holder), 8-token prompt | 1.61 s process wall | — | — | `tenyak-hold` |
@@ -40,6 +40,29 @@ without speculation. Quantising weights is out of scope (BF16 only).
 | cuBLAS dense GEMMs | ~40 ms | 71–85 of 103 TFLOP/s; a hand-written mma GEMM would have to beat cuBLASLt's autotuned plans |
 | GDN prepass | ~15 ms | the chunk recurrence itself is fp32 CUDA-core bound; bf16/TF32 MMA would change results, 3xTF32 measured no faster; 3 blocks/SM measured slower |
 | MoE combine | ~20 ms | 61 ms/chunk |
+
+*Update:* the chunk is now 16384 (+6.6%: MoE weights amortised over more
+rows). Tried after that, all negative or too small to keep:
+
+* **hc_post fused into the next mix's down projection** (`k_hc_post_down`:
+  x formed in smem from the hyper / block_out stages, stored once, never
+  re-read; per-stream partial sums scaled by the inverse RMS when a stream's
+  K range ends).  Exact `out`, low/mixed within ~2 bf16 ulp, NLL at the noise
+  floor (`nllcheck`), but 4.44 vs 2.70 + 1.92 ms at T=16384: no end-to-end
+  gain.  BK 16/32/64, 2–8 stages, 256/512 threads, streaming stores all
+  measured; the `out` stores alone cost ~1.7 ms in it, and without perf
+  counters (`RmProfilingAdminOnly=1`, no passwordless sudo, so no `ncu`) the
+  cause was not pinned down.  `createpolicy` L2 hints fault on sm_121.
+* **HC tile sweep** (`HU_BMX=128`, `HU_STAGES=3`, `HD_STAGES=3/HD_MINB=1`,
+  combinations): the defaults stay best (3.81 ms of kernels at T=16384, the
+  variants 3.96–4.82).
+* Why those kernels sit at ~150 GB/s of DRAM: they are L2-bound, not
+  DRAM-bound.  A cp.async tile pipeline with a 32 KB weight tile per stage at
+  one block per SM reaches only ~770 GB/s of L2 → SM traffic (plain loads with
+  enough blocks reach ~1.6 TB/s), and the weight re-read per 64-row M tile is
+  `T·N·K·2·(1/BM + 1/BN)` ≈ 1.6 GB per `k_hc_down` call at T=16384.  A win
+  needs bigger M tiles *and* more bytes in flight than 99 KB of smem allows
+  at 1–2 blocks/SM.
 
 Clean negatives this round (do not retry without a new idea): 3-stage K/V
 pipeline in the QSA TC attention (no gain over 2-stage), 8-row-per-warp TC
@@ -68,9 +91,14 @@ Integrated and exact: 18.9 ms/token mean over 7 chat prompts (1.67× plain,
   (it over-estimates the full-vocab probability), or a learned/empirical
   per-position acceptance model; cheaper extra MoE rows would help every
   speculative path.
-* **Draft cost** (~3.8 ms): the target `lm_head` over the draft vocabulary is
-  most of it. A smaller draft vocabulary on prose, or a CUDA graph over the
-  5 layers, would shave ~1–2 ms/step.
+* **Draft cost** (3.82 ms): measured, nothing left at BF16. nsys shows the
+  draft GPU-busy for its whole wall time (102 kernels, 3.85 ms busy, no
+  launch gaps), 3.47 ms of it `k_skinny` reading 0.79 GB (0.52 GB drafter +
+  the 64k-column `lm_head` slice) at ~228 GB/s, the DRAM roof — so a CUDA
+  graph has nothing to remove. A 32k draft vocabulary saves ~0.6 ms/step of
+  head reads but loses as much acceptance (2.5–5% of prose/code tokens sit at
+  ids 32k–64k): 20.38 vs 20.53 ms/token over write/code/analyze/explain, ±3%
+  per prompt either way. The 64k prefix stays.
 * **Sampling:** acceptance is "sampled token equals the draft" (exact but
   conservative). Rejection sampling against the drafter's distribution would
   accept more at temperature > 0.

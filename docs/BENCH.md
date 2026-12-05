@@ -31,7 +31,7 @@ Measurement tooling, all of which exists to keep a number honest:
 
 ---
 
-## Current numbers (2026-12-05, commit 2156936)
+## Current numbers (2026-12-05, commit d4f7821+)
 
 Everything after this section is **history**: it was measured on older builds and
 is kept for the reasoning, not the figures. Where a later section contradicts
@@ -44,9 +44,10 @@ no `GPUPROF` (headline numbers are not taken with stage syncs).
 
 | context | ms/token | tok/s | how |
 |---|---|---|---|
-| 8,192 | **32.0** | 31.3 | `schedbench`, k=0, CUDA graph + PDL |
-| 65,536 | **33.4** | 29.9 | `ctxbench --len 65536 --chunk 8192 --decode 32 --repeat 2`, pass 2 |
-| 131,072 | **34.4** | 29.1 | same, `--len 131072` |
+| 8,192 | **31.9** | 31.4 | `ctxbench --len 8192 --chunk 8192 --decode 32 --repeat 2 --wait-resident`, pass 2 |
+| 32,768 | **32.2** | 31.0 | same, `--len 32768 --chunk 16384` |
+| 65,536 | **32.9** | 30.4 | same, `--len 65536 --chunk 16384` |
+| 131,072 | **33.9** | 29.5 | same, `--len 131072 --chunk 16384` |
 
 The floor is the weight read: routed experts 2.01 GB + GDN 2.02 + `lm_head`
 1.02 + hyper-connections 0.69 + QSA 0.57 + shared expert 0.25 = **6.6 GB/token,
@@ -130,12 +131,24 @@ to one block per SM): T=8 0.097 → 0.051 ms, T=1 0.022 → 0.018 ms
 
 | context | chunk | tok/s | per chunk |
 |---|---|---|---|
-| 8,192 | 8,192 | **4,700** (1.75 s incl. first-call setup; 1.54 s GPU-busy) | 1.54–1.75 s |
-| 65,536 | 8,192 | **4,973** (13.18 s) | 1.51 → 1.68 s first→last |
-| 131,072 | 8,192 | ****4,672** (28.06 s)** | 1.52 → 1.93 s first→last |
+| 8,192 | 8,192 | **5,404** (1.52 s) | |
+| 32,768 | 16,384 | **5,543** (5.91 s) | |
+| 65,536 | 16,384 | **5,347** (12.26 s) | was 4,973 at chunk 8192 |
+| 131,072 | 16,384 | **4,981** (26.32 s) | was 4,672 at chunk 8192 |
 
-8192 is now the best chunk (it was 4096 before the MoE, QSA and GDN prefill
-rewrites). Where a 8192-row chunk's ~1544 ms goes (`tmp/prof/preprof.sh`,
+(`ctxbench --len L --chunk C --decode 32 --repeat 2 --wait-resident`, pass 2,
+weights held by `tenyak-hold`.)
+
+**16384 is now the best chunk** and `tenyak-serve`'s default `--row-budget`:
+per 8192 tokens the MoE grouped GEMM drops 447 → 362 ms (each expert's weights
+are read once per chunk, so a bigger chunk amortises them) and the dense GEMMs
+214 → 193 ms; QSA attention grows 103 → 123 ms (a longer causal span per
+call). Net 1548 → 1476 ms per 8192 tokens (`TENYAK_PDL=0` profile), +6.6% at
+32k (5,413 vs 5,078 tok/s). 32768 is slower again (5,087 vs 5,264 tok/s at
+64k). The cost is 1.77 GiB more workspace (3.54 GiB) and ~0.1 s more engine
+start; decode is unchanged (32.6 ms either way at 32k over 64 steps — a 4-step
+run had suggested otherwise). The per-part table below is from the 8192-row
+profile. Where a 8192-row chunk's ~1544 ms goes (`tmp/prof/preprof.sh`,
 `TENYAK_PDL=0`, 8–16k context):
 
 | part | ms/chunk | against its floor |

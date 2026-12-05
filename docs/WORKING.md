@@ -202,6 +202,30 @@ TENYAK_SPEC_K=0 ./target/release/schedbench M --prompt P --len N --decode 256 --
 TENYAK_DFLASH=models/dflash2 ./target/release/schedbench M --prompt P --len N --decode 256 --cmp ref.txt
 ```
 
+**Changes that are allowed to round differently** (a moved bf16 rounding
+point, a new reduction order) are judged at the logits, against the noise
+floor of a change that is known to be harmless — a different prefill chunk:
+
+```bash
+TENYAK_HC_FUSED=0 ./target/release/nllcheck M --ids tmp/nll/essay.ids --chunk 2048 --n 6144 --save ref.txt
+./target/release/nllcheck M --ids tmp/nll/essay.ids --chunk 2048 --n 6144 --cmp ref.txt          # the change
+TENYAK_HC_FUSED=0 ./target/release/nllcheck M --ids tmp/nll/essay.ids --chunk 1024 --n 6144 --cmp ref.txt  # noise floor
+```
+
+`tmp/nll/essay.ids` is `tmp/chat/essay.txt` encoded with `tenyak-tokenize encode
+--ordinary` (7000 ids). On raw essay text (ppl ~8) the noise floor is 92.4% argmax agreement and
+mean NLL within ±0.005; per-position |ΔNLL| ~0.14 is normal for this model
+(MoE routing flips amplify bf16 noise — the HF reference and the engine agree
+on the mean to 0.03 but on argmax only 84–91% of positions). `causalcheck`
+diffs every capture of an n1-row prefill against the first n1 rows of an
+n2-row one, to tell a causality leak (a jump) from that amplification
+(steady growth from rel ~1e-5).
+
+**Do not judge the model's quality on text inside a user turn.**
+`<|im_start|>user\n` + an essay scores NLL ~4.4 in both the engine and the HF
+reference, against ~2.0 for the same text raw or in an assistant turn: the
+model is not trained to predict user text.
+
 Do not measure acceptance on raw-text greedy continuations: they fall into
 repetition loops that any drafter predicts, which is how DFlash2's first
 accept lengths came out ~1 token/step too high.
