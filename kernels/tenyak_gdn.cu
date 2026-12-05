@@ -2,7 +2,7 @@
 //
 // Matches HF transformers `Qwen4MoeTextGatedDeltaNet` /
 // `torch_chunk_gated_delta_rule` / `torch_recurrent_gated_delta_rule`
-// (see tmp/modeling_qwen4_moe.py) with `use_qk_l2norm_in_kernel=True`.
+// (see refdata/upstream/modeling_qwen4_moe.py) with `use_qk_l2norm_in_kernel=True`.
 //
 // Conventions (same as kernels/tenyak_ops.cu):
 //   * activations and weights are row-major bf16, compute is fp32 and the

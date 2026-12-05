@@ -3,9 +3,9 @@
 Usage::
 
     python -m tools.oracle.mtp_dump --model tools/oracle/tiny-model-stacked \\
-        --out tmp/oracle/tiny-mtp
+        --out tools/oracle/goldens/tiny-mtp
     python -m tools.oracle.mtp_dump --model models/qwen4-35b-a3b \\
-        --out tmp/oracle/real-mtp --dtype bfloat16 --seq-len 48
+        --out refdata/oracle/real-mtp --dtype bfloat16 --seq-len 48
 
 The dump contains the head's own intermediates, computed by the reference
 implementation in :mod:`tools.oracle.mtp_ref` (which is built on upstream's

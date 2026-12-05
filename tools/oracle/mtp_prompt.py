@@ -14,7 +14,7 @@ there, the repository's own `docs/` are used instead — real prose either way.
 Usage::
 
     python -m tools.oracle.mtp_prompt --model models/qwen4-35b-a3b \\
-        --out tmp/prompt-16k.txt --tokens 16384
+        --out refdata/prompts/prompt-16k.txt --tokens 16384
 """
 
 from __future__ import annotations

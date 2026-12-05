@@ -395,7 +395,7 @@ within noise.
 
 ### 3.4 DeltaNet prefill: upstream's two-phase form first, tensor cores second
 
-Upstream's `torch_chunk_gated_delta_rule` (local `tmp/modeling_qwen4_moe.py:243`)
+Upstream's `torch_chunk_gated_delta_rule` (local `refdata/upstream/modeling_qwen4_moe.py:243`)
 is explicitly two-phase:
 
 * **Phase 1, parallel over all chunks:** `ut_system`, `intra_chunk_attn`, and two
@@ -554,5 +554,5 @@ nobody has measured.
 * Local: `crates/tenyak-engine/src/{mtp.rs,forward.rs,state.rs,bin/mtpspeed.rs}`,
   `crates/tenyak-model/src/store.rs`, `kernels/{tenyak_moe.cu,tenyak_gdn.cu}`,
   `crates/tenyak-cuda/src/bin/tiers.rs`, `tmp/mtp-work/head_agreement.py`,
-  `tmp/modeling_qwen4_moe.py:243–372`, `/sys/kernel/mm/transparent_hugepage/*`,
+  `refdata/upstream/modeling_qwen4_moe.py:243–372`, `/sys/kernel/mm/transparent_hugepage/*`,
   and `mincore` over the model shards.

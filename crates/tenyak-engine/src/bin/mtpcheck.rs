@@ -12,7 +12,7 @@
 //! exact rather than fitted.
 //!
 //! ```text
-//! ./target/release/mtpcheck tmp/oracle/tiny-model-mtp tmp/oracle/tiny-mtp
+//! ./target/release/mtpcheck tools/oracle/tiny-model-mtp tools/oracle/goldens/tiny-mtp
 //! ```
 
 use std::path::{Path, PathBuf};

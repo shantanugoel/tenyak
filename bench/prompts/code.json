@@ -1,0 +1,1 @@
+{"messages": [{"role": "user", "content": "Write a Python module that reads a CSV file, infers the type of each column (int, float, date or string), and computes per-column summary statistics. Include docstrings, type hints and a few pytest tests."}]}

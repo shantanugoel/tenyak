@@ -2,7 +2,7 @@
 //! against the oracle's golden `rope.cos` / `rope.sin`.
 //!
 //! Run with:
-//!   ./target/release/enginecheck tools/oracle/tiny-model-stacked tmp/oracle/tiny-bf16
+//!   ./target/release/enginecheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
 
 use std::path::Path;
 use std::sync::Arc;

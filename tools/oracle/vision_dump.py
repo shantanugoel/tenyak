@@ -3,7 +3,7 @@
 Usage::
 
     python -m tools.oracle.vision_dump --model models/qwen4-35b-a3b \
-        --out tmp/oracle/vision [--attn-impl sdpa|eager]
+        --out refdata/oracle/vision [--attn-impl sdpa|eager]
 
 The dumper builds only the `model.visual.*` half of the checkpoint (the text
 tower is ~100 GiB and is not needed here), runs the **upstream** implementation
@@ -270,7 +270,7 @@ def run(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="models/qwen4-35b-a3b")
-    ap.add_argument("--out", default="tmp/oracle/vision")
+    ap.add_argument("--out", default="refdata/oracle/vision")
     ap.add_argument("--attn-impl", default="sdpa", choices=["sdpa", "eager"])
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"])

@@ -17,8 +17,8 @@ architecture is days old and is not in any release), plus `torch`.
 ```bash
 cd <repo root>
 
-python3 -m venv --system-site-packages tmp/venv-oracle      # sees the system torch
-tmp/venv-oracle/bin/pip install \
+python3 -m venv --system-site-packages refdata/venv-oracle      # sees the system torch
+refdata/venv-oracle/bin/pip install \
     "git+https://github.com/huggingface/transformers.git" --no-deps \
     huggingface_hub regex tokenizers safetensors tqdm numpy
 ```
@@ -32,8 +32,8 @@ Versions used for the committed goldens:
 | GPU | NVIDIA GB10, 121.6 GiB unified memory |
 
 `transformers` `5.27.0.dev0` is byte-identical to the upstream spec files that
-shipped with this task (`tmp/modeling_qwen4_moe.py`,
-`tmp/configuration_qwen4_moe.py`).
+shipped with this task (`refdata/upstream/modeling_qwen4_moe.py`,
+`refdata/upstream/configuration_qwen4_moe.py`).
 
 Two upstream switches are pinned by the dumper so that the goldens come from the
 **reference PyTorch implementation** and not from optional accelerators:
@@ -49,7 +49,7 @@ Two upstream switches are pinned by the dumper so that the goldens come from the
 ## 1. The tiny model
 
 ```bash
-tmp/venv-oracle/bin/python -m tools.oracle.tiny_model \
+refdata/venv-oracle/bin/python -m tools.oracle.tiny_model \
     --out tools/oracle/tiny-model \
     --stacked-out tools/oracle/tiny-model-stacked
 ```
@@ -119,9 +119,9 @@ n-gram shards concatenate back to the runtime embedding.
 ## 2. The golden dumper
 
 ```bash
-tmp/venv-oracle/bin/python -m tools.oracle.dump \
+refdata/venv-oracle/bin/python -m tools.oracle.dump \
     --model tools/oracle/tiny-model \
-    --out   tmp/oracle/tiny-bf16 \
+    --out   tools/oracle/goldens/tiny-bf16 \
     --dtype bfloat16 \
     --device cuda
 ```
@@ -147,8 +147,8 @@ python -m tools.oracle.dump --model <dir> --out <dir>
 `model.safetensors.index.json`) and exits with status 1 if it is not, e.g.
 
 ```bash
-tmp/venv-oracle/bin/python -m tools.oracle.dump --model models/qwen4-35b-a3b \
-    --out tmp/oracle/real --preflight-only
+refdata/venv-oracle/bin/python -m tools.oracle.dump --model models/qwen4-35b-a3b \
+    --out refdata/oracle/real --preflight-only
 ```
 
 ### Output layout
@@ -226,12 +226,12 @@ logits and a single-shot forward of the same token sequence).
 
 ```bash
 cd <repo root>
-tmp/venv-oracle/bin/python -m tools.oracle.tiny_model --out tools/oracle/tiny-model \
+refdata/venv-oracle/bin/python -m tools.oracle.tiny_model --out tools/oracle/tiny-model \
     --stacked-out tools/oracle/tiny-model-stacked
-tmp/venv-oracle/bin/python -m tools.oracle.dump --model tools/oracle/tiny-model \
-    --out tmp/oracle/tiny-bf16 --dtype bfloat16 --device cuda
-tmp/venv-oracle/bin/python -m tools.oracle.dump --model tools/oracle/tiny-model \
-    --out tmp/oracle/tiny-fp32 --dtype float32  --device cuda
+refdata/venv-oracle/bin/python -m tools.oracle.dump --model tools/oracle/tiny-model \
+    --out tools/oracle/goldens/tiny-bf16 --dtype bfloat16 --device cuda
+refdata/venv-oracle/bin/python -m tools.oracle.dump --model tools/oracle/tiny-model \
+    --out tools/oracle/goldens/tiny-fp32 --dtype float32  --device cuda
 ```
 
 The default sequence lengths are **48**, **300** and **301**.  48 and 300 are the
@@ -265,9 +265,9 @@ floor; anything above that is a real mismatch.
 ## 3. Real-checkpoint mode
 
 ```bash
-tmp/venv-oracle/bin/python -m tools.oracle.dump \
+refdata/venv-oracle/bin/python -m tools.oracle.dump \
     --model models/qwen4-35b-a3b \
-    --out   tmp/oracle/real-bf16 \
+    --out   refdata/oracle/real-bf16 \
     --dtype bfloat16 \
     --device cpu --device-map auto \
     --seq-len 48
@@ -368,7 +368,7 @@ produce silent mismatches.
 ## 5. Validating the goldens
 
 ```bash
-tmp/venv-oracle/bin/python -m tools.oracle.validate --goldens tmp/oracle/tiny-bf16
+refdata/venv-oracle/bin/python -m tools.oracle.validate --goldens tools/oracle/goldens/tiny-bf16
 ```
 
 `tools/oracle/validate.py` re-derives the upstream PLE n-gram hashing with a

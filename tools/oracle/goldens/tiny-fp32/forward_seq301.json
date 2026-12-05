@@ -1,0 +1,804 @@
+{
+  "tensors": {
+    "input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        301
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token ids fed to the model [batch, seq_len]"
+    },
+    "logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Final LM-head logits [batch, seq_len, vocab_size]"
+    },
+    "final_hidden_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Text-model output after `hyper_connection_mixer` [batch, seq_len, hidden_size]"
+    },
+    "embed_tokens.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Token embeddings [batch, seq_len, hidden_size]"
+    },
+    "rope.position_ids": {
+      "dtype": "int64",
+      "shape": [
+        3,
+        1,
+        301
+      ],
+      "upstream_dtype": "int64",
+      "description": "Position ids handed to the rotary embedding [3, batch, seq_len] (the three mRoPE rows are identical for text-only input)"
+    },
+    "rope.cos": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "RoPE cos, already recomposed for mRoPE [batch, seq_len, rope_dim]"
+    },
+    "rope.sin": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "RoPE sin, already recomposed for mRoPE [batch, seq_len, rope_dim]"
+    },
+    "layer.0.hidden_in": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer input (the hc_count-wide residual stream) [batch, seq_len, hc_count*hidden_size]"
+    },
+    "layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output (the hc_count-wide residual stream) [batch, seq_len, hc_count*hidden_size]"
+    },
+    "layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output (shared expert + routed experts, before the hyper-connection injection) [batch, seq_len, hidden_size]"
+    },
+    "router.0.logits": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        8
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router logits [tokens, num_experts]"
+    },
+    "router.0.probs": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        8
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router softmax probabilities (fp32) [tokens, num_experts]"
+    },
+    "router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        301,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [tokens, num_experts_per_tok]"
+    },
+    "router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights, normalised [tokens, num_experts_per_tok]"
+    },
+    "layer.1.hidden_in": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer input (the hc_count-wide residual stream) [batch, seq_len, hc_count*hidden_size]"
+    },
+    "layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output (the hc_count-wide residual stream) [batch, seq_len, hc_count*hidden_size]"
+    },
+    "layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output (shared expert + routed experts, before the hyper-connection injection) [batch, seq_len, hidden_size]"
+    },
+    "router.1.logits": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        8
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router logits [tokens, num_experts]"
+    },
+    "router.1.probs": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        8
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router softmax probabilities (fp32) [tokens, num_experts]"
+    },
+    "router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        301,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [tokens, num_experts_per_tok]"
+    },
+    "router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights, normalised [tokens, num_experts_per_tok]"
+    },
+    "layer.2.hidden_in": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer input (the hc_count-wide residual stream) [batch, seq_len, hc_count*hidden_size]"
+    },
+    "layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output (the hc_count-wide residual stream) [batch, seq_len, hc_count*hidden_size]"
+    },
+    "layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output (shared expert + routed experts, before the hyper-connection injection) [batch, seq_len, hidden_size]"
+    },
+    "router.2.logits": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        8
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router logits [tokens, num_experts]"
+    },
+    "router.2.probs": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        8
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router softmax probabilities (fp32) [tokens, num_experts]"
+    },
+    "router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        301,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [tokens, num_experts_per_tok]"
+    },
+    "router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights, normalised [tokens, num_experts_per_tok]"
+    },
+    "layer.3.hidden_in": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer input (the hc_count-wide residual stream) [batch, seq_len, hc_count*hidden_size]"
+    },
+    "layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output (the hc_count-wide residual stream) [batch, seq_len, hc_count*hidden_size]"
+    },
+    "layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output (shared expert + routed experts, before the hyper-connection injection) [batch, seq_len, hidden_size]"
+    },
+    "router.3.logits": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        8
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router logits [tokens, num_experts]"
+    },
+    "router.3.probs": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        8
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router softmax probabilities (fp32) [tokens, num_experts]"
+    },
+    "router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        301,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [tokens, num_experts_per_tok]"
+    },
+    "router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights, normalised [tokens, num_experts_per_tok]"
+    },
+    "qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        301,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection: physical KV indices per query, [batch, queries, indexer_budget + indexer_compress_ratio - 1]; -1 == not selected"
+    },
+    "qsa.3.selected_groups": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        301,
+        8
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection expressed as compression-group indices [batch, queries, indexer_budget // indexer_compress_ratio]"
+    },
+    "ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        301,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram embedding row ids actually gathered [batch, seq_len, (ngram_size-1)*heads_per_ngram]"
+    },
+    "ple.ngram_embeddings.layer1": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE n-gram embeddings [batch, seq_len, ple_embed_dim]"
+    },
+    "deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        301,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        301,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        76,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        1204,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        301,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    }
+  }
+}

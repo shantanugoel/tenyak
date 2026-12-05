@@ -3,7 +3,7 @@
 Reference data for `crates/tenyak-engine/src/imageproc.rs` and its check
 binary `imgproccheck`.  Nothing here touches the GPU.
 
-The oracle is Hugging Face Transformers in `tmp/venv-oracle`.  Note that
+The oracle is Hugging Face Transformers in `refdata/venv-oracle`.  Note that
 `AutoImageProcessor.from_pretrained("models/qwen4-35b-a3b")` resolves to
 **`Qwen2VLImageProcessorPil`**, not the `Qwen2VLImageProcessorFast` named in
 `preprocessor_config.json`, because `torchvision` is not installed.  The PIL
@@ -12,12 +12,12 @@ backend is what `imageproc.rs` reproduces.
 ## Generating the references
 
 ```bash
-tmp/venv-oracle/bin/python tools/oracle/imageproc/refgen.py     # 15 cases
-tmp/venv-oracle/bin/python tools/oracle/imageproc/refgen2.py    # 28 exotic PNG cases
-tmp/venv-oracle/bin/python tools/oracle/imageproc/dump_oracle_golden.py
+refdata/venv-oracle/bin/python tools/oracle/imageproc/refgen.py     # 15 cases
+refdata/venv-oracle/bin/python tools/oracle/imageproc/refgen2.py    # 28 exotic PNG cases
+refdata/venv-oracle/bin/python tools/oracle/imageproc/dump_oracle_golden.py
 ```
 
-`refgen.py` writes, per case, into `tmp/imgproc-work/ref`:
+`refgen.py` writes, per case, into `refdata/imgproc-work/ref`:
 
 | file | what |
 |---|---|
@@ -39,17 +39,17 @@ interlace, sub-8-bit truecolour, explicit `tRNS`, all five scanline filters)
 using the small encoder in `pngwrite.py`.
 
 `dump_oracle_golden.py` extracts the `pixel_values` / `grid_thw` tensors from
-`tmp/oracle/vision/vision_sdpa.safetensors` into raw little-endian files so
+`refdata/oracle/vision/vision_sdpa.safetensors` into raw little-endian files so
 `imgproccheck` can read the oracle's own golden without a safetensors
 dependency.
 
 ## Running the check
 
 ```bash
-./target/release/imgproccheck tmp/imgproc-work/ref \
-    --oracle-golden tmp/imgproc-work/oracle_golden.pv.f32 \
-    --oracle-grid   tmp/imgproc-work/oracle_golden.grid.i64 \
-    --oracle-manifest tmp/oracle/vision/manifest.json \
+./target/release/imgproccheck refdata/imgproc-work/ref \
+    --oracle-golden refdata/imgproc-work/oracle_golden.pv.f32 \
+    --oracle-grid   refdata/imgproc-work/oracle_golden.grid.i64 \
+    --oracle-manifest refdata/oracle/vision/manifest.json \
     --neg-control --bench
 ```
 
@@ -62,8 +62,8 @@ every reference bit-exactly then the Rust port is a transliteration rather than
 a design.  They are kept as executable documentation.
 
 ```bash
-tmp/venv-oracle/bin/python tools/oracle/imageproc/model_decode.py   # 43 exact
-tmp/venv-oracle/bin/python tools/oracle/imageproc/model_resize.py   # 42 exact
+refdata/venv-oracle/bin/python tools/oracle/imageproc/model_decode.py   # 43 exact
+refdata/venv-oracle/bin/python tools/oracle/imageproc/model_resize.py   # 42 exact
 ```
 
 `model_resize.py` is slow (~2 minutes) because it is a scalar Python loop over

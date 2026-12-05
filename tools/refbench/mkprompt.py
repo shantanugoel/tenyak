@@ -4,7 +4,7 @@
 The engine's `ctxbench` takes `--len N` in tokens, so a reference measurement has
 to be given a prompt of the same token length, not the same character length.
 This builds one by repeating a base text (`tmp/refbench/prompt-16k-text.txt`,
-the prose that `tmp/prompt-16k.txt`'s 16,384 token ids detokenize to — the same
+the prose that `refdata/prompts/prompt-16k.txt`'s 16,384 token ids detokenize to — the same
 prompt `mtpspeed` uses; run detok.py first) and trimming the tail, using
 `llama-tokenize --show-count` as the counting oracle so the number is what
 llama.cpp itself will see, not what some other tokenizer says.

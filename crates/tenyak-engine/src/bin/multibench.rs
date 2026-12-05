@@ -3,7 +3,7 @@
 //! rate and what speculative decoding did.
 //!
 //! ```text
-//! ./target/release/multibench models/qwen4-35b-a3b --prompts tmp/chat/write.ids,tmp/chat/code.ids,... --decode 256
+//! ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids,bench/prompts/code.ids,... --decode 256
 //! TENYAK_SPEC_K=0 ./target/release/multibench ... --save tmp/multi/plain   # plain decoding, keep the outputs
 //! ./target/release/multibench ... --cmp tmp/multi/plain                    # speculative, compare
 //! ```

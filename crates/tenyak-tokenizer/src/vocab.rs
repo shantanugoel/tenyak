@@ -14,7 +14,7 @@ use crate::error::{Result, TokenizerError};
 /// Number of reserved special-token slots appended after the mergeable ranks.
 ///
 /// Mirrors `Qwen4Tokenizer.num_reserved_special_tokens` in the reference
-/// implementation (`tmp/tokenizer-ref/tokenization_qwen4.py`). The resulting
+/// implementation (`refdata/tokenizer-ref/tokenization_qwen4.py`). The resulting
 /// vocabulary size is 248044 + 276 = 248320.
 pub const NUM_RESERVED_SPECIAL_TOKENS: usize = 276;
 

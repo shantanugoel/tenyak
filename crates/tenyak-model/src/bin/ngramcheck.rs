@@ -4,7 +4,7 @@
 //! the EOS window reset).
 //!
 //! Run with:
-//!   ./target/release/ngramcheck tools/oracle/tiny-model-stacked tmp/oracle/tiny-bf16
+//!   ./target/release/ngramcheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
 
 use std::path::Path;
 

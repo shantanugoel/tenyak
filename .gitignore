@@ -14,3 +14,8 @@ target/
 # python bytecode
 __pycache__/
 *.pyc
+
+# local reference data: goldens from the real checkpoint, image corpora, the
+# oracle venv. Never committed (too big, or not ours to publish), never deleted
+# by a tmp/ cleanup. See docs/DEVELOPING.md.
+refdata

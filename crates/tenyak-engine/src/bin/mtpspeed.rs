@@ -18,7 +18,7 @@
 //! disk, so only a later pass is a fair measurement.
 //!
 //! ```text
-//! ./target/release/mtpspeed models/qwen4-35b-a3b --prompt tmp/prompt-16k.txt \
+//! ./target/release/mtpspeed models/qwen4-35b-a3b --prompt refdata/prompts/prompt-16k.txt \
 //!     --len 16384 --chunk 2048 --decode 64 --k 4 --repeat 2 --verify
 //! ```
 

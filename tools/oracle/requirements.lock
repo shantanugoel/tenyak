@@ -1,0 +1,25 @@
+# The oracle venv (refdata/venv-oracle), created with
+#   python3.12 -m venv --system-site-packages refdata/venv-oracle
+#   refdata/venv-oracle/bin/python -m pip install -r tools/oracle/requirements.lock
+# It takes these from outside the venv (system / user site-packages), and the
+# goldens depend on them:
+#   pillow==10.2.0   (Ubuntu 24.04 python3-pil)
+#   torch==2.14.1+cu130   (CUDA 13 aarch64 wheel; installed at ~/.local/lib/python3.12/site-packages/torch)
+# Pillow 10.2.0 links libjpeg-turbo 2.1.5; the image goldens and jpegcheck's
+# references are bit-exact against that pairing. Never install torchvision here
+# (docs/WORKING.md): it switches AutoImageProcessor to a different resize.
+anyio==4.16.0
+click==8.5.1
+h11==0.16.0
+hf-xet==1.8.0
+httpcore2==2.17.1
+httpx2==2.17.1
+huggingface_hub==2.5.0
+idna==3.21
+numpy==2.5.5
+regex==2026.12.2
+safetensors==0.8.0
+tokenizers==0.23.3
+tqdm==4.70.1
+transformers @ git+https://github.com/huggingface/transformers.git@c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c
+truststore==0.10.5

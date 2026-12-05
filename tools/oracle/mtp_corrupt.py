@@ -6,8 +6,8 @@ deliberately damaged goldens: the engine's (correct) numbers must then fall
 
 Usage::
 
-    python -m tools.oracle.mtp_corrupt --src tmp/oracle/tiny-mtp \\
-        --dst tmp/oracle/tiny-mtp-bad --scale 1e-2
+    python -m tools.oracle.mtp_corrupt --src tools/oracle/goldens/tiny-mtp \\
+        --dst tools/oracle/goldens/tiny-mtp-bad --scale 1e-2
 
 ``--scale`` is the relative perturbation applied to the chosen tensors:
 

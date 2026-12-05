@@ -1,5 +1,5 @@
 // tenyak GDN kernel tests: CUDA kernels vs a CPU fp32 reference transcribed
-// from tmp/modeling_qwen4_moe.py (Qwen4MoeTextGatedDeltaNet).
+// from refdata/upstream/modeling_qwen4_moe.py (Qwen4MoeTextGatedDeltaNet).
 //
 //   * ty_gdn_chunk     vs torch_chunk_gated_delta_rule
 //   * ty_gdn_recurrent vs torch_recurrent_gated_delta_rule

@@ -32,7 +32,7 @@ USAGE:
   tenyak-tokenize info    --model-dir DIR
 
 OPTIONS:
-  --model-dir DIR   Directory holding tiktoken.model (default: tmp/tokenizer-ref)
+  --model-dir DIR   Directory holding tiktoken.model (default: refdata/tokenizer-ref)
   --chat FILE       Chat JSON file, or - for stdin
   --input FILE      JSON array of strings (encode-batch)
   --ordinary        Encode without recognising control tokens
@@ -61,7 +61,7 @@ struct Args {
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut out = Args {
-        model_dir: PathBuf::from("tmp/tokenizer-ref"),
+        model_dir: PathBuf::from("refdata/tokenizer-ref"),
         chat: None,
         input: None,
         ordinary: false,

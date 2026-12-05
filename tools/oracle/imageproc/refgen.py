@@ -1,6 +1,6 @@
 """Reference generator for the image-processor work.
 
-For each case it writes, into tmp/imgproc-work/ref:
+For each case it writes, into refdata/imgproc-work/ref:
 
   <name>.png          the input image
   <name>.rgb.u8       PIL decode + convert("RGB"), raw (H, W, 3) uint8
@@ -35,7 +35,7 @@ from transformers.image_utils import ChannelDimension
 from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import smart_resize
 
 MODEL = "models/qwen4-35b-a3b"
-OUT = "tmp/imgproc-work/ref"
+OUT = "refdata/imgproc-work/ref"
 
 RESAMPLE = 3  # PILImageResampling.BICUBIC
 
@@ -82,9 +82,9 @@ def build_cases():
         return Image.fromarray((make_scene(w, h, seed) * 255).astype(np.uint8))
 
     # the golden's own input, verbatim
-    cases.append(("golden", Image.open("tmp/oracle/vision/input.png"), True))
-    # the other PNG that lives in tmp/ (a different 640x480 scene)
-    cases.append(("tmp_test_image", Image.open("tmp/test-image.png"), True))
+    cases.append(("golden", Image.open("refdata/oracle/vision/input.png"), True))
+    # the other PNG in refdata/ (a different 640x480 scene)
+    cases.append(("tmp_test_image", Image.open("refdata/test-image.png"), True))
 
     # upsample: 150x200 -> min_pixels branch
     cases.append(("up_200x150", scene(200, 150, 11), True))

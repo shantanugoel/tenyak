@@ -13,8 +13,8 @@
 //!   5. do the negative controls actually fail;
 //!   6. quantise / dequantise throughput.
 //!
-//! Real KV data comes from `tmp/nvfp4-work/real_kv.f32`, dumped by
-//! `tmp/nvfp4-work/dump_kv.py` out of the oracle goldens in `tmp/oracle/` — the
+//! Real KV data comes from `refdata/nvfp4-work/real_kv.f32`, dumped by
+//! `refdata/nvfp4-work/dump_kv.py` out of the oracle goldens in `refdata/oracle/` — the
 //! real checkpoint's KV cache, no model load. If that file is missing the
 //! real-data sections are skipped and say so.
 //!
@@ -66,7 +66,7 @@ struct Metrics {
     max_abs: f64,
     #[allow(dead_code)]
     max_ref: f64,
-    /// max|err| / max|ref| -- the same statistic `tmp/cmp_floor.py` reports for
+    /// max|err| / max|ref| -- the same statistic `tools/cmp_floor.py` reports for
     /// the oracle's own bf16-vs-fp32 floor.
     max_over_max: f64,
     /// max |err| / rms(ref)
@@ -650,7 +650,7 @@ fn report_attention(gpu: &Gpu, kv: &(usize, usize, usize, usize, Vec<f32>)) {
     println!("   query is a PROXY: the goldens carry no q, so we use (a) q = k and (b) a");
     println!("   random Gaussian q with the same per-head rms as k. Logits are q.k/sqrt(d),");
     println!("   causal softmax, output = P.V. Reported against the model's own bf16-vs-fp32");
-    println!("   KV floor measured by tmp/cmp_floor.py on the tiny oracle (max/max 0.0160).");
+    println!("   KV floor measured by tools/cmp_floor.py on the tiny oracle (max/max 0.0160).");
 
     let blk = CHOSEN.0;
     let sdt = CHOSEN.1;
@@ -751,11 +751,11 @@ fn report_attention(gpu: &Gpu, kv: &(usize, usize, usize, usize, Vec<f32>)) {
 /// NVFP4 against the model's own bf16 storage floor, on identical data.
 fn report_floor(rep: &mut Report, gpu: &Gpu) {
     println!("\n== NVFP4 vs the model's own bf16-vs-fp32 KV floor (tiny oracle, same tensor) ==");
-    let Some((_, _, _, hd, bf)) = load_kv("tmp/nvfp4-work/tiny_kv_bf16.f32") else {
+    let Some((_, _, _, hd, bf)) = load_kv("refdata/nvfp4-work/tiny_kv_bf16.f32") else {
         println!("   (tiny dumps missing -- skipped)");
         return;
     };
-    let Some((_, _, _, _, fp)) = load_kv("tmp/nvfp4-work/tiny_kv_fp32.f32") else {
+    let Some((_, _, _, _, fp)) = load_kv("refdata/nvfp4-work/tiny_kv_fp32.f32") else {
         println!("   (tiny dumps missing -- skipped)");
         return;
     };
@@ -1238,7 +1238,7 @@ fn main() {
     check_host_model(&mut rep);
 
     let mut data = synthetic(4096, HEAD_DIM);
-    if let Some((layers, nkv, t, hd, x)) = load_kv("tmp/nvfp4-work/real_kv.f32") {
+    if let Some((layers, nkv, t, hd, x)) = load_kv("refdata/nvfp4-work/real_kv.f32") {
         let per = nkv * t * hd;
         let mut k = Vec::with_capacity(layers * per);
         let mut v = Vec::with_capacity(layers * per);
@@ -1264,7 +1264,7 @@ fn main() {
         check_dequant_identity(&mut rep, &gpu, &small[0]);
         report_attention(&gpu, &(layers, nkv, t, hd, x));
     } else {
-        println!("\n!! tmp/nvfp4-work/real_kv.f32 missing: real-data sections skipped");
+        println!("\n!! refdata/nvfp4-work/real_kv.f32 missing: real-data sections skipped");
         check_gpu_bit_exact(&mut rep, &gpu, &data);
     }
 

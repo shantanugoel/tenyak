@@ -185,7 +185,7 @@ def tail(resized: np.ndarray, patch_size=16, merge_size=2, temporal_patch_size=2
 
 
 def main() -> None:
-    ref = "tmp/imgproc-work/ref"
+    ref = "refdata/imgproc-work/ref"
     bad = 0
     good = 0
     for jpath in sorted(glob.glob(os.path.join(ref, "*.json"))):

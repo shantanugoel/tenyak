@@ -1,0 +1,99 @@
+{
+  "input_ids": [
+    48
+  ],
+  "mtp.shift_ids": [
+    48
+  ],
+  "mtp.logits": [
+    48,
+    256
+  ],
+  "trunk.logits": [
+    48,
+    256
+  ],
+  "mtp.sample_hidden": [
+    48,
+    128
+  ],
+  "mtp.multi_hidden": [
+    48,
+    512
+  ],
+  "router.mtp.logits": [
+    48,
+    8
+  ],
+  "router.mtp.topk_weights": [
+    48,
+    2
+  ],
+  "router.mtp.topk_indices": [
+    48,
+    2
+  ],
+  "qsa.mtp.topk_indices": [
+    48,
+    35
+  ],
+  "moe.mtp.experts": [
+    48,
+    128
+  ],
+  "moe.mtp.shared_expert": [
+    48,
+    128
+  ],
+  "mtp.attn_mixed": [
+    48,
+    128
+  ],
+  "mtp.attn_block": [
+    48,
+    128
+  ],
+  "mtp.after_attn": [
+    48,
+    512
+  ],
+  "mtp.mlp_mixed": [
+    48,
+    128
+  ],
+  "mtp.mlp_block": [
+    48,
+    128
+  ],
+  "mtp.fused": [
+    48,
+    512
+  ],
+  "mtp.trunk_hidden": [
+    48,
+    512
+  ],
+  "mtp.emb_raw": [
+    48,
+    128
+  ],
+  "mtp.w_emb": [
+    128
+  ],
+  "mtp.normed_emb": [
+    48,
+    128
+  ],
+  "mtp.normed_hidden": [
+    48,
+    512
+  ],
+  "mtp.z": [
+    48,
+    128
+  ],
+  "mtp.f": [
+    48,
+    512
+  ]
+}

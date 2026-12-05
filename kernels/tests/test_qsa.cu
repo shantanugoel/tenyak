@@ -1,7 +1,7 @@
 // Self-contained test for the tenyak QSA kernels.
 //
 // The CPU reference is a direct transcription of the upstream implementation
-// (tmp/modeling_qwen4_moe.py):
+// (refdata/upstream/modeling_qwen4_moe.py):
 //   * select_topk_indices / prepare_compression_groups / select_compression_indices
 //   * Qwen4MoeTextQSAIndexer.forward
 //   * Qwen4MoeTextAttention.forward / repeat_kv / eager_attention_forward

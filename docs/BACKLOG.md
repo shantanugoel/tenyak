@@ -184,8 +184,8 @@ Vision tower 640×480 **27.2 ms/image**. State: 61.6 MiB fixed per sequence +
 
 See `docs/WORKING.md` for the full list. The ones that cost the most: never edit
 a running bash script (bash re-reads by byte offset); never install `torchvision`
-into `tmp/venv-oracle` (it silently switches the vision goldens to a different
-bicubic); `tmp/prompt-16k.txt` is token ids, not prose; `text_config.eos_token_id`
+into `refdata/venv-oracle` (it silently switches the vision goldens to a different
+bicubic); `refdata/prompts/prompt-16k.txt` is token ids, not prose; `text_config.eos_token_id`
 is 248044, not the chat terminator 248046; the `Engine` is `!Send`.
 
 **Build and verify**
@@ -473,15 +473,13 @@ divergence is distinguishable from a tie, and it still passes.
 
 ### 11. Clean `tmp/`: DONE
 
-Cleaned 2026-12-05 (138 GB → 6.3 GB). What is left is what a check, the gate
-or a documented command reads: `tmp/oracle` goldens, `tmp/venv-oracle`,
-`tmp/imgproc-work`, `tmp/jpeg`, `tmp/mm`, `tmp/chat`, `tmp/nll`, `tmp/gate`
-(the gate's references and its latest run), `tmp/nvfp4-work`,
-`tmp/tokenizer-ref`, `tmp/tiny-tokenizer`, `tmp/prompt-16k.txt`,
-`tmp/test-image.png`, the upstream `modeling_`/`configuration_qwen4_moe.py`,
-`tmp/run-serve-check.sh`, `tmp/cmp_floor.py`, and `tmp/llama.cpp-checkout`.
-The llama.cpp GGUFs (`tmp/refbench/gguf`) are gone; `tools/refbench/convert.sh`
-rebuilds them in ~5 min. The profiling scripts moved to `tools/prof/`.
+Cleaned 2026-12-05 (138 GB → under 1 GB). Reference data moved out of `tmp/`
+so a cleanup cannot take it: small inputs are in git (`bench/prompts`,
+`bench/ref`, `tools/oracle/goldens`, `tools/oracle/tiny-model-mtp`), the rest is
+in the gitignored `refdata/` (see "Where data lives" in `docs/DEVELOPING.md`).
+`tmp/` is scratch only. The llama.cpp GGUFs (`tmp/refbench/gguf`) are gone;
+`tools/refbench/convert.sh` rebuilds them in ~5 min. The profiling scripts
+moved to `tools/prof/`.
 
 ### 12. Retire the merged worktrees: DONE
 
@@ -499,6 +497,6 @@ now `docs/RESEARCH-2.md`.
   date, and §3.1's three-tier loader description should mention that the
   "background warm" tier is implemented and that `MADV_DONTNEED` means a restart
   is always a cold load.
-- `docs/MTP.md` and the old `docs/BENCH.md` line both call `tmp/prompt-16k.txt`
+- `docs/MTP.md` and the old `docs/BENCH.md` line both call `refdata/prompts/prompt-16k.txt`
   "a real-text prompt (Paul Graham essays)". It is 16,384 token ids, one per
   line. `tools/refbench/detok.py` turns it back into prose.

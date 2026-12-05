@@ -48,12 +48,12 @@ MODEL = "models/qwen4-35b-a3b"
 DFLASH = "models/dflash2"
 T = "./target/release"
 BASELINE = "bench/baseline.json"
-GATE_REF = "tmp/gate/ref"
+GATE_REF = "bench/ref"
 STAGES = ["fast", "cpu", "correct", "exact", "perf"]
-CHAT = "tmp/chat"
+CHAT = "bench/prompts"
 # multibench prompt sets: name -> prompt files
 SETS = {
-    "4x": [f"{CHAT}/analyze.ids", f"{CHAT}/zh.ids", f"{CHAT}/longdoc.ids", f"{CHAT}/write.ids"],
+    "4x": [f"{CHAT}/analyze.ids", f"{CHAT}/zh.ids", "refdata/prompts/longdoc.ids", f"{CHAT}/write.ids"],
     "2x": [f"{CHAT}/write.ids", f"{CHAT}/code.ids"],
     "1x": [f"{CHAT}/write.ids"],
 }
@@ -65,11 +65,11 @@ MM_DLOGIT_MAX = 0.55
 
 # data every stage needs, and where it comes from
 NEEDS = {
-    "fast": ["tools/oracle/tiny-model-stacked", "tmp/oracle/tiny-bf16", "tmp/oracle/tiny-fp32",
-             "tmp/oracle/tiny-model-mtp", "tmp/oracle/tiny-mtp"],
-    "cpu": ["tmp/imgproc-work/ref", "tmp/jpeg"],
-    "correct": [MODEL, DFLASH, "tmp/oracle/real-bf16", "tmp/oracle/real-mtp", "tmp/oracle/vision",
-                "tmp/oracle/vision-fp32", "tmp/mm/ref", "tmp/test-image.png"],
+    "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
+             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp"],
+    "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg"],
+    "correct": [MODEL, DFLASH, "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
+                "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/test-image.png"],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache"],
 }
@@ -126,21 +126,21 @@ class Gate:
 
     # ---- stages ---------------------------------------------------------
     def stage_fast(self):
-        tiny, mtp = "tools/oracle/tiny-model-stacked", "tmp/oracle/tiny-model-mtp"
+        tiny, mtp = "tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp"
         L3 = {"TENYAK_MAX_LAYERS": "3"}
         self.expect("fast", "opstest", [f"{T}/opstest"], r"^\d+ checks, 0 failed")
         self.expect("fast", "pletest", [f"{T}/pletest"], r"all PLE checks passed")
-        self.expect("fast", "stagecheck", [f"{T}/stagecheck", tiny, "tmp/oracle/tiny-bf16"], r"stage checks passed")
+        self.expect("fast", "stagecheck", [f"{T}/stagecheck", tiny, "tools/oracle/goldens/tiny-bf16"], r"stage checks passed")
         self.expect("fast", "batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
         self.expect("fast", "schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
-        rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tmp/oracle/tiny-fp32"], env=L3)
+        rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env=L3)
         fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
         known = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
         self.check("fast", "decodecheck", fails == known,
                    "exactly the 3 known failures" if fails == known else f"failures {fails}")
-        self.expect("fast", "forwardcheck tiny", [f"{T}/forwardcheck", tiny, "tmp/oracle/tiny-bf16", "tmp/oracle/tiny-fp32"],
+        self.expect("fast", "forwardcheck tiny", [f"{T}/forwardcheck", tiny, "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"],
                     r"^\d+ checks, all passed")
-        self.expect("fast", "mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tmp/oracle/tiny-mtp"], r"^\d+ checks, all passed")
+        self.expect("fast", "mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp"], r"^\d+ checks, all passed")
         self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
         self.expect("fast", "nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
         rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
@@ -154,38 +154,38 @@ class Gate:
         self.check("fast", "unit tests", rc == 0 and not failed, f"{passed} passed" if rc == 0 else f"rc={rc} {failed[:1]}")
 
     def stage_cpu(self):
-        w = "tmp/imgproc-work"
+        w = "refdata/imgproc-work"
         self.expect("cpu", "imgproccheck", [f"{T}/imgproccheck", f"{w}/ref", "--oracle-golden", f"{w}/oracle_golden.pv.f32",
                                             "--oracle-grid", f"{w}/oracle_golden.grid.i64", "--oracle-manifest",
-                                            "tmp/oracle/vision/manifest.json", "--neg-control"],
+                                            "refdata/oracle/vision/manifest.json", "--neg-control"],
                     r"RESULT: PASS", detail_re=r"^(\d+ checks.*|RESULT: PASS)$")
-        self.expect("cpu", "jpegcheck", [f"{T}/jpegcheck", "tmp/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
+        self.expect("cpu", "jpegcheck", [f"{T}/jpegcheck", "refdata/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
                     detail_re=r"\d+ files: \d+ identical to PIL")
         # capped: a runaway allocation fails the check instead of OOM-killing the box
-        self.expect("cpu", "decoder fuzz", ["bash", "-c", f"ulimit -v 8000000; exec {T}/jpegcheck tmp/jpeg --fuzz 200"],
+        self.expect("cpu", "decoder fuzz", ["bash", "-c", f"ulimit -v 8000000; exec {T}/jpegcheck refdata/jpeg --fuzz 200"],
                     r"fuzz: .* 0 panics")
 
     def stage_correct(self):
         M = MODEL
-        self.expect("correct", "forwardcheck", [f"{T}/forwardcheck", M, "tmp/oracle/real-bf16"], r"^\d+ checks, all passed", real=True)
-        self.expect("correct", "mtpcheck", [f"{T}/mtpcheck", M, "tmp/oracle/real-mtp"], r"^\d+ checks, all passed", real=True)
+        self.expect("correct", "forwardcheck", [f"{T}/forwardcheck", M, "refdata/oracle/real-bf16"], r"^\d+ checks, all passed", real=True)
+        self.expect("correct", "mtpcheck", [f"{T}/mtpcheck", M, "refdata/oracle/real-mtp"], r"^\d+ checks, all passed", real=True)
         self.expect("correct", "graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", real=True)
         self.expect("correct", "servecheck", [f"{T}/servecheck", M], r"servecheck: PASS", real=True)
         for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
             self.expect("correct", f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS",
                         env=env, real=True)
-        self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "tmp/oracle/vision", "--fp32", "tmp/oracle/vision-fp32",
+        self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
                                                "--capture-blocks", "0,6,13,20,26", "--neg-control"], r"^PASS$", real=True,
                     detail_re=r"rejected \(ok\)")
-        self.expect("correct", "visionfwd", [f"{T}/visionfwd", M, "tmp/oracle/vision"], r"^PASS$", real=True,
+        self.expect("correct", "visionfwd", [f"{T}/visionfwd", M, "refdata/oracle/vision"], r"^PASS$", real=True,
                     detail_re=r"image rows matching the tower's output bit for bit: (\d+ of \d+)")
-        ok, out = self.expect("correct", "mmcheck vs HF", [f"{T}/mmcheck", M, "tmp/mm/ref", "--image", "tmp/test-image.png"],
+        ok, out = self.expect("correct", "mmcheck vs HF", [f"{T}/mmcheck", M, "refdata/mm/ref", "--image", "refdata/test-image.png"],
                               r"greedy: \d+ tokens identical", real=True, detail_re=r"greedy: .*")
         m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
         d = float(m.group(1)) if m else float("inf")
         self.check("correct", "mmcheck logit drift", d <= MM_DLOGIT_MAX, f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX})")
         for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
-            self.expect("correct", f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "tmp/mm/ref", "--spec", "96"],
+            self.expect("correct", f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/ref", "--spec", "96"],
                         r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
                         detail_re=r"(\d+ drafts accepted)")
 

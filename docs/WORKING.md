@@ -86,7 +86,9 @@ ln -sfn <main checkout>/tmp tmp
 ## Environment traps that have already cost hours
 
 * **Never use `/tmp`.** It is a ramdisk and is lost on reboot. Use the
-  gitignored `tmp/` inside the project.
+  gitignored `tmp/` inside the project for scratch. Reference data (goldens,
+  corpora, the oracle venv) lives in `refdata/`, never in `tmp/`: `tmp/` is
+  wiped by cleanups, `refdata/` is not (see `docs/DEVELOPING.md`).
 * `TENYAK_MAX_LAYERS` makes `forward` return empty logits — never set it for a
   check that needs logits.
 * `ctxbench` must allocate `len + decode` for the state pool or decode panics
@@ -101,13 +103,13 @@ ln -sfn <main checkout>/tmp tmp
   byte offset, so rewriting one that is executing makes it run garbage from the
   new text. This silently corrupted a `tools/baseline` run. Write a new file, or
   wait for the run to finish.
-* **Do not install `torchvision` into `tmp/venv-oracle`.** The checkpoint's
+* **Do not install `torchvision` into `refdata/venv-oracle`.** The checkpoint's
   `preprocessor_config.json` names `Qwen2VLImageProcessorFast`, but the oracle
   venv has no torchvision, so `AutoImageProcessor` resolves to the PIL backend
   — and that PIL path is what the committed vision goldens were produced with.
   The torchvision bicubic is *not* Pillow's, so adding torchvision would
   silently move every vision golden.
-* **`tmp/prompt-16k.txt` is 16,384 token ids, one per line — not prose.**
+* **`refdata/prompts/prompt-16k.txt` is 16,384 token ids, one per line — not prose.**
   `docs/BENCH.md` and `docs/MTP.md` both call it "a real-text prompt (Paul
   Graham essays)"; it is not. `tools/refbench/detok.py` turns it back into text.
 * **`text_config.eos_token_id` is 248044 (`<|endoftext|>`), not the chat
@@ -194,11 +196,11 @@ runs T rows in one forward; every kernel on that path must compute row i the
 same way it would in a one-row forward, or a near-tie flips. Check with
 `rowinv` (row i of a T-row forward vs the i-th of T one-row forwards, every
 capture and the logits) and end to end with `schedbench --save` (k=0) then
-`--cmp` (speculative), on chat prompts — `tmp/chat/*.ids`, scripts
-`tmp/chat/sched2.sh`:
+`--cmp` (speculative), on chat prompts — `bench/prompts/*.ids`, scripts
+`bench/prompts/sched2.sh`:
 
 ```bash
-tools/gpu ./target/release/rowinv models/qwen4-35b-a3b --prompt tmp/chat/math.ids --cont tmp/chat/math.sched0 --skip 148 --t 8
+tools/gpu ./target/release/rowinv models/qwen4-35b-a3b --prompt bench/prompts/math.ids --cont bench/prompts/math.sched0 --skip 148 --t 8
 TENYAK_SPEC_K=0 ./target/release/schedbench M --prompt P --len N --decode 256 --save ref.txt
 TENYAK_DFLASH=models/dflash2 ./target/release/schedbench M --prompt P --len N --decode 256 --cmp ref.txt
 ```
@@ -208,12 +210,12 @@ point, a new reduction order) are judged at the logits, against the noise
 floor of a change that is known to be harmless — a different prefill chunk:
 
 ```bash
-TENYAK_HC_FUSED=0 ./target/release/nllcheck M --ids tmp/nll/essay.ids --chunk 2048 --n 6144 --save ref.txt
-./target/release/nllcheck M --ids tmp/nll/essay.ids --chunk 2048 --n 6144 --cmp ref.txt          # the change
-TENYAK_HC_FUSED=0 ./target/release/nllcheck M --ids tmp/nll/essay.ids --chunk 1024 --n 6144 --cmp ref.txt  # noise floor
+TENYAK_HC_FUSED=0 ./target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 2048 --n 6144 --save ref.txt
+./target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 2048 --n 6144 --cmp ref.txt          # the change
+TENYAK_HC_FUSED=0 ./target/release/nllcheck M --ids refdata/prompts/essay.ids --chunk 1024 --n 6144 --cmp ref.txt  # noise floor
 ```
 
-`tmp/nll/essay.ids` is `tmp/chat/essay.txt` encoded with `tenyak-tokenize encode
+`refdata/prompts/essay.ids` is `refdata/prompts/essay.txt` encoded with `tenyak-tokenize encode
 --ordinary` (7000 ids). On raw essay text (ppl ~8) the noise floor is 92.4% argmax agreement and
 mean NLL within ±0.005; per-position |ΔNLL| ~0.14 is normal for this model
 (MoE routing flips amplify bf16 noise — the HF reference and the engine agree
@@ -300,7 +302,7 @@ re-runs it must copy `q` first.
   not a fitted constant. The injected run must separately stay inside `drift`,
   or a broken kernel can launder itself through a large flip term.
 * The oracle is Hugging Face Transformers, in `tools/oracle/`, with its venv at
-  `tmp/venv-oracle`. Goldens are in `tmp/oracle/`.
+  `refdata/venv-oracle`. Goldens are in `refdata/oracle/`.
 
 ## Baseline that must not regress
 

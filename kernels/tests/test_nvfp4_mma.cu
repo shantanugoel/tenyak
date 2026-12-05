@@ -3,7 +3,7 @@
 // MUST be built with the architecture-specific target:
 //
 //   nvcc -std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a \
-//        kernels/tests/test_nvfp4_mma.cu -o tmp/nvfp4-work/test_nvfp4_mma
+//        kernels/tests/test_nvfp4_mma.cu -o refdata/nvfp4-work/test_nvfp4_mma
 //
 // It is NOT part of the cargo build (build.rs only compiles top-level
 // kernels/*.cu), because it needs `sm_121a` while the engine builds `sm_121`.

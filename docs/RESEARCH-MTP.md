@@ -63,7 +63,7 @@ Two consequences:
    alongside where they differ.
 
 **Do this first:** `mtpspeed <model> --len 16384 --decode 512 --k 1,2,3,4
---prompt tmp/prompt-16k.txt --repeat 2`. Also raise `--decode` from 64: at
+--prompt refdata/prompts/prompt-16k.txt --repeat 2`. Also raise `--decode` from 64: at
 k=4 the harness commits 64 tokens in ~30 steps, so the accept-length
 standard error is ≈ 0.09 on α₁ and the "4th draft never accepted in 64 steps"
 claim only bounds α₄ < 0.10 at 95 %. 64 steps is not enough to measure an

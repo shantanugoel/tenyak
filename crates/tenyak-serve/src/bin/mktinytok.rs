@@ -14,7 +14,7 @@
 //! `crates/tenyak-serve/src/stop.rs`'s tests against the real tokenizer.
 //!
 //! ```text
-//! mktinytok tmp/tiny-tokenizer
+//! mktinytok refdata/tiny-tokenizer
 //! ```
 //!
 //! This exists only so the HTTP path can be exercised end to end against a model

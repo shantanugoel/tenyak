@@ -13,9 +13,9 @@ saves what `mmcheck` compares the engine against:
 
 ```bash
 ./target/release/tenyak-tokenize chat --model-dir models/qwen4-35b-a3b \\
-    --chat tmp/mm/chat.json --ids-only > tmp/mm/chat.ids
-tmp/venv-oracle/bin/python -m tools.oracle.mm_dump --image tmp/test-image.png \\
-    --ids tmp/mm/chat.ids --out tmp/mm/ref
+    --chat refdata/mm/chat.json --ids-only > refdata/mm/chat.ids
+refdata/venv-oracle/bin/python -m tools.oracle.mm_dump --image refdata/test-image.png \\
+    --ids refdata/mm/chat.ids --out refdata/mm/ref
 ```
 
 ``--ids`` is the chat-templated prompt with a single ``<|image_pad|>``, as the

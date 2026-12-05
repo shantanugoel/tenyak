@@ -1,7 +1,7 @@
 """Second reference pass: exotic PNG variants (bit depths, colour types, tRNS,
 Adam7, all five scanline filters) that Pillow's own writer cannot produce.
 
-Writes the same file set as refgen.py into tmp/imgproc-work/ref.
+Writes the same file set as refgen.py into refdata/imgproc-work/ref.
 """
 
 from __future__ import annotations

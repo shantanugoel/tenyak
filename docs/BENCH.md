@@ -162,7 +162,7 @@ it off.
 checkpoint, 0.74 GiB) replaces the MTP head as the drafter: one forward of a
 5-layer dense model proposes up to 7 tokens from target hidden states tapped
 at layers 20/24/28/32/36 (`docs/RESEARCH-DFLASH2.md`). `schedbench`, 256
-generated tokens after a chat-templated prompt (`tmp/chat/*.ids`), greedy,
+generated tokens after a chat-templated prompt (`bench/prompts/*.ids`), greedy,
 every run **token-for-token identical to plain decoding** (`--cmp`):
 
 | prompt | plain | MTP k=1 | **DFlash2** (block 8, τ 0.3) | tokens / step | vs plain | vs MTP |
@@ -696,7 +696,7 @@ the tower, not a bottleneck. PNG only; JPEG returns an explicit error.
 **On real text, MTP does not pay at any depth.** The table that used to be here
 was measured before every QSA rewrite and before cuBLASLt autotuning, so its
 78.73 ms baseline no longer exists. Re-measured on the current build at 16,384
-context, real-text prompt (`tmp/prompt-16k.txt`, which is the token ids of Paul
+context, real-text prompt (`refdata/prompts/prompt-16k.txt`, which is the token ids of Paul
 Graham prose — see the trap below), warm second pass:
 
 | | ms/token | speedup | accept length | tokens/step |

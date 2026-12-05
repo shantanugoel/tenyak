@@ -49,9 +49,24 @@ recorded with `tools/gate --update-baseline` (commit `bench/baseline.json`
 with the change). The gate holds one `tools/gpu --exclusive` lease throughout,
 runs real-model steps under `tools/memwatch`, writes logs and a report to
 `tmp/gate/runs/<time>/`, and on a clean tree attaches the report to HEAD as a
-git note (`git notes --ref=gate show`). Its reference data lives in `tmp/`
-(oracle goldens, `tmp/chat/*.ids`, `tmp/mm/ref`, `tmp/jpeg`, `tmp/gate/ref`);
-it lists anything missing before starting.
+git note (`git notes --ref=gate show`). It lists any reference data it
+cannot find before starting (see "Where data lives" below).
+
+### Where data lives
+
+| path | what | in git |
+|---|---|---|
+| `bench/prompts/` | the chat prompts the gate and benchmarks feed (`.json` + tokenized `.ids`) | yes |
+| `bench/baseline.json`, `bench/ref/` | the gate's performance baseline and plain-decoding reference outputs (this machine's) | yes |
+| `tools/oracle/tiny-model*`, `tools/oracle/goldens/` | the tiny test models and their HF goldens (the fast suite runs on a fresh clone) | yes |
+| `tools/oracle/requirements.lock` | the oracle venv's exact packages (transformers is a git build) | yes |
+| `refdata/` | prompts built from third-party essays (`prompts/`: `longdoc`, `essay`, `prompt-16k.txt`), goldens from the real checkpoint (`oracle/`, `mm/`), image corpora (`imgproc-work/`, `jpeg/` — includes third-party photos), `nvfp4-work/`, `tokenizer-ref/`, `tiny-tokenizer/`, `test-image.png`, upstream `modeling_`/`configuration_qwen4_moe.py`, and the oracle venv | no (gitignored, ~6 GB) |
+| `tmp/` | scratch only: logs, locks, gate runs, profiles, check outputs | no |
+
+**`tmp/` may be wiped at any time; `refdata/` must not be.** Regenerating
+`refdata/` needs the 67 GB checkpoint and the exact oracle venv, and HF
+outputs from another torch/transformers build will not match bit for bit.
+Back it up rather than rebuild it.
 
 The older per-suite runner still works:
 
@@ -77,7 +92,7 @@ The bar that must not regress:
 | `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
 | `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
-| `jpegcheck tmp/jpeg` | 231/231 files (223 JPEGs, 8 PNG `eXIf` orientations) bit-identical to Pillow; `--fuzz 1000` (165k mutated files) no panics — run it under `ulimit -v 8000000` |
+| `jpegcheck refdata/jpeg` | 231/231 files (223 JPEGs, 8 PNG `eXIf` orientations) bit-identical to Pillow; `--fuzz 1000` (165k mutated files) no panics — run it under `ulimit -v 8000000` |
 | `mmcheck` real, image prompt vs HF bf16 | `pixel_values` bit-identical, rotary rows equal HF's `position_ids`, 48/48 greedy tokens identical, mean \|Δlogit\| 0.50 (text-only prompts: 0.19–0.22) |
 | `mmcheck --spec 160` real (+ `TENYAK_DFLASH`) | image requests alone and next to a text request: speculative output identical to plain, drafts accepted |
 | `nvfp4test` | 82 checks |
@@ -154,9 +169,9 @@ TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM=1 tools/gpu --exclusive \
 
 # concurrent requests through the scheduler; --save/--cmp check exactness
 TENYAK_SPEC_K=0 ./target/release/multibench models/qwen4-35b-a3b \
-  --prompts tmp/chat/write.ids,tmp/chat/code.ids --decode 256 --save tmp/multi/plain
+  --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --save tmp/multi/plain
 ./target/release/multibench models/qwen4-35b-a3b \
-  --prompts tmp/chat/write.ids,tmp/chat/code.ids --decode 256 --cmp tmp/multi/plain
+  --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --cmp tmp/multi/plain
 
 tools/coldboot 2048 "0 1 2"     # cold start, evicting the page cache inside the lease
 tools/longruns 1m 4x512k        # the headline long-context runs
@@ -169,15 +184,15 @@ HF Transformers on the real checkpoint):
 ```bash
 # the prompt as the server renders it, one <|image_pad|>
 ./target/release/tenyak-tokenize chat --model-dir models/qwen4-35b-a3b \
-    --chat tmp/mm/chat.json --ids-only > tmp/mm/chat.ids
-tmp/venv-oracle/bin/python -m tools.oracle.mm_dump --image tmp/test-image.png \
-    --ids tmp/mm/chat.ids --out tmp/mm/ref --last 40          # --text-only: control run
-tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b tmp/mm/ref --image tmp/test-image.png
-tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b tmp/mm/ref --spec 160   # speculation after images
+    --chat refdata/mm/chat.json --ids-only > refdata/mm/chat.ids
+refdata/venv-oracle/bin/python -m tools.oracle.mm_dump --image refdata/test-image.png \
+    --ids refdata/mm/chat.ids --out refdata/mm/ref --last 40          # --text-only: control run
+tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/ref --image refdata/test-image.png
+tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/ref --spec 160   # speculation after images
 
 # JPEG decoder vs Pillow: build a corpus (PIL + ImageMagick variants, --extra photos)
-tmp/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out tmp/jpeg --extra ~/Pictures/*.jpg
-./target/release/jpegcheck tmp/jpeg && (ulimit -v 8000000; ./target/release/jpegcheck tmp/jpeg --fuzz 1000)
+refdata/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out refdata/jpeg --extra ~/Pictures/*.jpg
+./target/release/jpegcheck refdata/jpeg && (ulimit -v 8000000; ./target/release/jpegcheck refdata/jpeg --fuzz 1000)
 ```
 
 `TENYAK_MROPE=0` falls back to plain positions for image rows (for measuring

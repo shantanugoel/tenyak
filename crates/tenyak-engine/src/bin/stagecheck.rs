@@ -13,7 +13,7 @@
 //!   * `ple.conv_state` is the PLE dilated-conv state after the sequence.
 //!
 //! Run with:
-//!   ./target/release/stagecheck tools/oracle/tiny-model-stacked tmp/oracle/tiny-bf16
+//!   ./target/release/stagecheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
 
 use std::os::raw::c_void;
 use std::path::Path;

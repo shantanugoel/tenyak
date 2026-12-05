@@ -83,9 +83,9 @@ the GPU generating for nobody.
 vocabulary that the real Qwen4 tokenizer's ids do not fit, so:
 
 ```bash
-./target/release/mktinytok tmp/tiny-tokenizer
+./target/release/mktinytok refdata/tiny-tokenizer
 tools/gpu ./target/release/tenyak-serve \
-  --model tools/oracle/tiny-model-stacked --tokenizer tmp/tiny-tokenizer \
+  --model tools/oracle/tiny-model-stacked --tokenizer refdata/tiny-tokenizer \
   --slots 2 --max-len 256 --row-budget 32 --prefill-chunk 16 \
   --listen 127.0.0.1:8099 --default-max-tokens 8 --max-max-tokens 64
 ```
@@ -98,7 +98,7 @@ never be given control tokens as single ids.  The chat template's
 inside the embedding table, and the control-token paths are covered instead by
 `src/stop.rs`'s tests against the real tokenizer.
 
-`tmp/run-serve-check.sh` drives the whole surface with curl and records the
+`tools/run-serve-check.sh` drives the whole surface with curl and records the
 transcript to `tmp/logs/serve-transcript.log`.
 
 `servecheck` covers what a transcript cannot reach — the scheduler's own new API:

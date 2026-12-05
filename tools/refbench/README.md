@@ -59,16 +59,13 @@ for both files.
 `tmp/refbench/gguf/` is reproducible from `convert.sh` in ~5 minutes, so it is
 safe to delete once the measurements are done. (It, `tmp/venv-ref/` and the
 llama.cpp build were deleted after the comparison in `docs/BENCH.md`; rebuild
-them with the steps above to measure again.) `tmp/venv-ref/` is only there to
-document the vLLM attempt and can be deleted now — see "What was tried" below.
-Note `docs/BACKLOG.md` item 11 cleans `tmp/`; these three paths are new and are
-not in its keep list.
+them with the steps above to measure again.)
 
 ## How to run it
 
 ```bash
-# 1. the prompt has to be TEXT; tmp/prompt-16k.txt is 16,384 token ids
-tmp/venv-oracle/bin/python \
+# 1. the prompt has to be TEXT; refdata/prompts/prompt-16k.txt is 16,384 token ids
+refdata/venv-oracle/bin/python \
     tools/refbench/detok.py                 # -> tmp/refbench/prompt-16k-text.txt
 
 # 2. prompt of an exact token length (llama.cpp's own tokenizer counts it)

@@ -18,7 +18,7 @@ ROOT=$(cd "$HERE/../.." && pwd)
 LLAMA=$ROOT/tmp/llama.cpp
 MODEL=${MODEL:-$ROOT/models/qwen4-35b-a3b}
 OUT=${OUT:-$ROOT/tmp/refbench/gguf}
-PY=${PY:-$ROOT/tmp/venv-oracle/bin/python}
+PY=${PY:-$ROOT/refdata/venv-oracle/bin/python}
 
 mkdir -p "$OUT"
 cd "$LLAMA"

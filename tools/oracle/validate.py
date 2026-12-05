@@ -2,7 +2,7 @@
 
 Usage::
 
-    python -m tools.oracle.validate --goldens tmp/oracle/tiny-bf16
+    python -m tools.oracle.validate --goldens tools/oracle/goldens/tiny-bf16
 
 The checks re-derive the upstream algorithms *independently* (a second
 implementation of the PLE n-gram hashing, and the invariants the QSA indexer

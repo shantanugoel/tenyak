@@ -1,6 +1,6 @@
 """A pure-Python model of the decoder I intend to write in Rust.
 
-If this reproduces every `*.rgb.u8` in tmp/imgproc-work/ref, the Rust port only
+If this reproduces every `*.rgb.u8` in refdata/imgproc-work/ref, the Rust port only
 has to be a transliteration, not a design.
 """
 
@@ -266,7 +266,7 @@ def decode_rgb(data: bytes):
 
 
 def main() -> None:
-    ref = "tmp/imgproc-work/ref"
+    ref = "refdata/imgproc-work/ref"
     bad = 0
     good = 0
     for jpath in sorted(glob.glob(os.path.join(ref, "*.json"))):

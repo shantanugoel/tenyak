@@ -7,7 +7,7 @@
 //! the state carry-over between calls.
 //!
 //! Run with:
-//!   ./target/release/decodecheck tools/oracle/tiny-model-stacked tmp/oracle/tiny-bf16
+//!   ./target/release/decodecheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
 //!
 //! `TENYAK_MAX_LAYERS=n` stops the forward after `n` layers, which is how the
 //! QSA layer can be skipped while its kernel is being fixed.

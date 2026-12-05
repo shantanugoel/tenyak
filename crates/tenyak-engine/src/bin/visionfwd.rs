@@ -2,7 +2,7 @@
 //! `image_token_id` rows of the embedding matrix, in order, and nowhere else.
 //!
 //! ```text
-//! ./target/release/visionfwd models/qwen4-35b-a3b tmp/oracle/vision
+//! ./target/release/visionfwd models/qwen4-35b-a3b refdata/oracle/vision
 //! ```
 //!
 //! This is deliberately *not* a full 27-layer run.  The splice is the only

@@ -3,7 +3,7 @@
 //! decode rate and what speculative decoding did.
 //!
 //! ```text
-//! ./target/release/schedbench models/qwen4-35b-a3b --prompt tmp/prompt-16k.txt --len 8192 --decode 128
+//! ./target/release/schedbench models/qwen4-35b-a3b --prompt refdata/prompts/prompt-16k.txt --len 8192 --decode 128
 //! TENYAK_SPEC_K=0 ./target/release/schedbench ...     # plain decoding
 //! ```
 //!

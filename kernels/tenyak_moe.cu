@@ -25,7 +25,7 @@
 //                         o      = down_proj[e] @ h
 //                         out[t] = sum_k  w[t,k] * o
 //
-// Upstream (tmp/modeling_qwen4_moe.py, Qwen4MoeTextExperts.forward) loops
+// Upstream (refdata/upstream/modeling_qwen4_moe.py, Qwen4MoeTextExperts.forward) loops
 // over the experts that are hit, computes the same expression per expert and
 // accumulates with index_add_.  Here the pairs are sorted by expert instead,
 // so every expert's weights are streamed exactly once per call.

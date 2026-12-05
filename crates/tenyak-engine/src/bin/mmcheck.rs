@@ -3,9 +3,9 @@
 //! same checkpoint, image and prompt).
 //!
 //! ```text
-//! ./target/release/mmcheck models/qwen4-35b-a3b tmp/mm/ref [--image tmp/test-image.png]
+//! ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/ref [--image refdata/test-image.png]
 //! TENYAK_MROPE=0 ./target/release/mmcheck ...     # image tokens at plain positions (A/B)
-//! ./target/release/mmcheck ... --inject-vision tmp/oracle/vision   # upstream's tower stream
+//! ./target/release/mmcheck ... --inject-vision refdata/oracle/vision   # upstream's tower stream
 //! ./target/release/mmcheck ... --spec 160          # speculative decoding after an image (below)
 //! TENYAK_DFLASH=models/dflash2 ./target/release/mmcheck ... --spec 160
 //! ```

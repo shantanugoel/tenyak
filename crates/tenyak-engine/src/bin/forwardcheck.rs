@@ -2,7 +2,7 @@
 //! every intermediate the oracle dumped, layer by layer.
 //!
 //! Run with:
-//!   ./target/release/forwardcheck tools/oracle/tiny-model-stacked tmp/oracle/tiny-bf16
+//!   ./target/release/forwardcheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
 
 use std::path::{Path, PathBuf};
 

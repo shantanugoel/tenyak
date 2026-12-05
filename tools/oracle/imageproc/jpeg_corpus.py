@@ -7,7 +7,7 @@ For every `<name>.jpg` it writes `<name>.rgb`: a 12-byte header
 `load_image` and vLLM's loader hand the image processor.  Real photos given
 with `--extra` are decoded the same way.
 
-    tmp/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out tmp/jpeg [--extra a.jpg b.jpg]
+    refdata/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out refdata/jpeg [--extra a.jpg b.jpg]
 """
 import argparse, io, os, shutil, struct, subprocess
 import numpy as np

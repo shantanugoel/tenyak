@@ -1,9 +1,9 @@
 //! The JPEG decoder against PIL, file by file.
 //!
 //! ```text
-//! tmp/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out tmp/jpeg [--extra photo.jpg ..]
-//! ./target/release/jpegcheck tmp/jpeg
-//! (ulimit -v 8000000; ./target/release/jpegcheck tmp/jpeg --fuzz 200)   # must not panic; the cap turns a
+//! refdata/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out refdata/jpeg [--extra photo.jpg ..]
+//! ./target/release/jpegcheck refdata/jpeg
+//! (ulimit -v 8000000; ./target/release/jpegcheck refdata/jpeg --fuzz 200)   # must not panic; the cap turns a
 //!                                         # runaway allocation into a failed test, not an OOM
 //! ```
 //!
@@ -19,7 +19,7 @@ use std::time::Instant;
 use tenyak_engine::imageproc::{decode_image, process_rgb, ImageProcConfig, RgbImage};
 
 fn main() {
-    let dir = std::env::args().nth(1).unwrap_or_else(|| "tmp/jpeg".into());
+    let dir = std::env::args().nth(1).unwrap_or_else(|| "refdata/jpeg".into());
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .expect("corpus dir")
         .filter_map(|e| e.ok()?.file_name().into_string().ok())

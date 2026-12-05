@@ -2,8 +2,8 @@
 
 Usage::
 
-    python -m tools.oracle.dump --model tools/oracle/tiny-model --out tmp/oracle/tiny
-    python -m tools.oracle.dump --model models/qwen4-35b-a3b --out tmp/oracle/real --dtype bf16
+    python -m tools.oracle.dump --model tools/oracle/tiny-model --out refdata/oracle/tiny
+    python -m tools.oracle.dump --model models/qwen4-35b-a3b --out refdata/oracle/real --dtype bf16
 
 For every requested sequence length the dumper runs a *single-shot* forward and
 records every intermediate we care about; it then runs a *prefill + N single-token

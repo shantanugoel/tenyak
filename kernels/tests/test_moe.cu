@@ -1,7 +1,7 @@
 // tenyak MoE kernel tests: router + routed expert grouped GEMMs.
 //
 // Self-contained C++ main() with a CPU reference transcribed from
-// tmp/modeling_qwen4_moe.py (Qwen4MoeTextTopKRouter.forward and
+// refdata/upstream/modeling_qwen4_moe.py (Qwen4MoeTextTopKRouter.forward and
 // Qwen4MoeTextExperts.forward).
 //
 //   ./test_moe            run everything

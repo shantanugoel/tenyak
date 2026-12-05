@@ -3,7 +3,7 @@
 //! and must reproduce the oracle's `ple.ngram_embeddings`.
 //!
 //! Run with:
-//!   ./target/release/plecheck tools/oracle/tiny-model-stacked tmp/oracle/tiny-bf16
+//!   ./target/release/plecheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
 
 use std::path::Path;
 use std::sync::Arc;

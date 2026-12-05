@@ -1,0 +1,5331 @@
+{
+  "tensors": {
+    "prefill.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        32
+      ],
+      "upstream_dtype": "int64",
+      "description": "Prefill token ids [batch, prefill_len]"
+    },
+    "prefill.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Prefill logits [batch, prefill_len, vocab_size]"
+    },
+    "prefill.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "prefill.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "prefill.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "prefill.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "prefill.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "prefill.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "prefill.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        32,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "prefill.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        32,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "prefill.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        8,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "prefill.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "prefill.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "prefill.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "prefill.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "prefill.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "prefill.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "prefill.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "prefill.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "prefill.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "prefill.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "prefill.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "prefill.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "prefill.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "prefill.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "prefill.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "prefill.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "prefill.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "prefill.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        128,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "prefill.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        32,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.0.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token fed to this decode step [batch, 1]"
+    },
+    "step.0.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decode-step logits [batch, 1, vocab_size]"
+    },
+    "step.0.layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.0.layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.0.router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.0.router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.0.layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.0.layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.0.router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.0.router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.0.layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.0.layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.0.router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.0.router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.0.layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.0.layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.0.router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.0.router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.0.qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        1,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection [batch, 1, indexer_budget + indexer_compress_ratio - 1]"
+    },
+    "step.0.ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram row ids [batch, 1, ngram_heads]"
+    },
+    "step.0.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.0.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.0.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.0.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.0.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.0.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.0.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        33,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.0.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        33,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.0.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        9,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "step.0.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "step.0.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "step.0.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "step.0.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.0.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.0.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.0.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.0.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.0.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.0.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.0.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.0.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.0.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.0.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.0.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.0.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.0.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.0.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.0.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.0.moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.0.moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.0.moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.0.moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.0.moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.0.moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.0.moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.0.moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.1.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token fed to this decode step [batch, 1]"
+    },
+    "step.1.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decode-step logits [batch, 1, vocab_size]"
+    },
+    "step.1.layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.1.layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.1.router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.1.router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.1.layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.1.layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.1.router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.1.router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.1.layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.1.layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.1.router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.1.router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.1.layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.1.layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.1.router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.1.router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.1.qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        1,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection [batch, 1, indexer_budget + indexer_compress_ratio - 1]"
+    },
+    "step.1.ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram row ids [batch, 1, ngram_heads]"
+    },
+    "step.1.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.1.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.1.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.1.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.1.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.1.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.1.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        34,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.1.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        34,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.1.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        9,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "step.1.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "step.1.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "step.1.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "step.1.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.1.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.1.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.1.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.1.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.1.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.1.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.1.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.1.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.1.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.1.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.1.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.1.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.1.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.1.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.1.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.1.moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.1.moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.1.moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.1.moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.1.moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.1.moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.1.moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.1.moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.2.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token fed to this decode step [batch, 1]"
+    },
+    "step.2.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decode-step logits [batch, 1, vocab_size]"
+    },
+    "step.2.layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.2.layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.2.router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.2.router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.2.layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.2.layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.2.router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.2.router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.2.layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.2.layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.2.router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.2.router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.2.layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.2.layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.2.router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.2.router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.2.qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        1,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection [batch, 1, indexer_budget + indexer_compress_ratio - 1]"
+    },
+    "step.2.ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram row ids [batch, 1, ngram_heads]"
+    },
+    "step.2.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.2.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.2.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.2.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.2.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.2.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.2.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        35,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.2.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        35,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.2.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        9,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "step.2.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "step.2.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "step.2.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "step.2.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.2.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.2.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.2.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.2.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.2.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.2.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.2.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.2.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.2.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.2.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.2.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.2.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.2.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.2.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.2.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.2.moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.2.moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.2.moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.2.moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.2.moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.2.moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.2.moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.2.moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.3.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token fed to this decode step [batch, 1]"
+    },
+    "step.3.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decode-step logits [batch, 1, vocab_size]"
+    },
+    "step.3.layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.3.layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.3.router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.3.router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.3.layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.3.layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.3.router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.3.router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.3.layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.3.layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.3.router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.3.router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.3.layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.3.layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.3.router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.3.router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.3.qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        1,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection [batch, 1, indexer_budget + indexer_compress_ratio - 1]"
+    },
+    "step.3.ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram row ids [batch, 1, ngram_heads]"
+    },
+    "step.3.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.3.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.3.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.3.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.3.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.3.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.3.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        36,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.3.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        36,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.3.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        9,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "step.3.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "step.3.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "step.3.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "step.3.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.3.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.3.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.3.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.3.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.3.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.3.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.3.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.3.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.3.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.3.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.3.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.3.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.3.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.3.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.3.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.3.moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.3.moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.3.moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.3.moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.3.moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.3.moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.3.moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.3.moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.4.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token fed to this decode step [batch, 1]"
+    },
+    "step.4.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decode-step logits [batch, 1, vocab_size]"
+    },
+    "step.4.layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.4.layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.4.router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.4.router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.4.layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.4.layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.4.router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.4.router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.4.layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.4.layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.4.router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.4.router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.4.layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.4.layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.4.router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.4.router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.4.qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        1,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection [batch, 1, indexer_budget + indexer_compress_ratio - 1]"
+    },
+    "step.4.ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram row ids [batch, 1, ngram_heads]"
+    },
+    "step.4.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.4.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.4.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.4.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.4.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.4.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.4.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        37,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.4.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        37,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.4.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        10,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "step.4.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "step.4.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "step.4.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "step.4.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.4.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.4.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.4.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.4.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.4.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.4.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.4.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.4.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.4.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.4.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.4.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.4.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.4.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.4.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.4.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.4.moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.4.moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.4.moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.4.moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.4.moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.4.moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.4.moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.4.moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.5.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token fed to this decode step [batch, 1]"
+    },
+    "step.5.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decode-step logits [batch, 1, vocab_size]"
+    },
+    "step.5.layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.5.layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.5.router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.5.router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.5.layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.5.layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.5.router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.5.router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.5.layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.5.layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.5.router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.5.router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.5.layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.5.layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.5.router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.5.router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.5.qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        1,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection [batch, 1, indexer_budget + indexer_compress_ratio - 1]"
+    },
+    "step.5.ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram row ids [batch, 1, ngram_heads]"
+    },
+    "step.5.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.5.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.5.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.5.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.5.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.5.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.5.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        38,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.5.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        38,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.5.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        10,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "step.5.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "step.5.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "step.5.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "step.5.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.5.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.5.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.5.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.5.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.5.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.5.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.5.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.5.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.5.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.5.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.5.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.5.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.5.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.5.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.5.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.5.moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.5.moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.5.moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.5.moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.5.moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.5.moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.5.moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.5.moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.6.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token fed to this decode step [batch, 1]"
+    },
+    "step.6.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decode-step logits [batch, 1, vocab_size]"
+    },
+    "step.6.layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.6.layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.6.router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.6.router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.6.layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.6.layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.6.router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.6.router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.6.layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.6.layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.6.router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.6.router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.6.layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.6.layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.6.router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.6.router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.6.qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        1,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection [batch, 1, indexer_budget + indexer_compress_ratio - 1]"
+    },
+    "step.6.ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram row ids [batch, 1, ngram_heads]"
+    },
+    "step.6.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.6.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.6.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.6.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.6.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.6.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.6.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        39,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.6.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        39,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.6.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        10,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "step.6.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "step.6.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "step.6.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "step.6.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.6.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.6.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.6.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.6.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.6.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.6.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.6.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.6.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.6.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.6.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.6.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.6.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.6.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.6.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.6.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.6.moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.6.moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.6.moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.6.moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.6.moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.6.moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.6.moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.6.moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.7.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1
+      ],
+      "upstream_dtype": "int64",
+      "description": "Token fed to this decode step [batch, 1]"
+    },
+    "step.7.logits": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        256
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decode-step logits [batch, 1, vocab_size]"
+    },
+    "step.7.layer.0.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.7.layer.0.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.7.router.0.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.7.router.0.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.7.layer.1.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.7.layer.1.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.7.router.1.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.7.router.1.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.7.layer.2.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.7.layer.2.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.7.router.2.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.7.router.2.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.7.layer.3.hidden_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        512
+      ],
+      "upstream_dtype": "float32",
+      "description": "Decoder layer output [batch, 1, hc_count*hidden_size]"
+    },
+    "step.7.layer.3.mlp_out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE block output [batch, 1, hidden_size]"
+    },
+    "step.7.router.3.topk_indices": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "MoE router top-k expert indices [batch, top_k]"
+    },
+    "step.7.router.3.topk_weights": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "float32",
+      "description": "MoE router top-k weights [batch, top_k]"
+    },
+    "step.7.qsa.3.topk_indices": {
+      "dtype": "int32",
+      "shape": [
+        1,
+        1,
+        35
+      ],
+      "upstream_dtype": "int32",
+      "description": "QSA indexer selection [batch, 1, indexer_budget + indexer_compress_ratio - 1]"
+    },
+    "step.7.ple.ngram_ids.layer1": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        1,
+        16
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram row ids [batch, 1, ngram_heads]"
+    },
+    "step.7.deltanet.0.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.7.deltanet.0.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.7.deltanet.1.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.7.deltanet.1.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.7.deltanet.2.recurrent_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        16,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet recurrent state S [batch, num_v_heads, head_k_dim, head_v_dim], fp32"
+    },
+    "step.7.deltanet.2.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "Gated DeltaNet causal conv1d state: the last `linear_conv_kernel_dim` projected tokens [batch, conv_dim, kernel]"
+    },
+    "step.7.qsa.3.keys": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        40,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA key cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.7.qsa.3.values": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        2,
+        40,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA value cache [batch, num_kv_heads, kv_len, head_dim]"
+    },
+    "step.7.qsa.3.compressed_states": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        10,
+        32
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer pooled key per compression group [batch, num_groups, index_head_dim]"
+    },
+    "step.7.qsa.3.compression_tail": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        4,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "QSA indexer compression tail: [key | cos | sin] of the unfinished group [batch, compress_ratio, index_head_dim + 2*rope_dim]"
+    },
+    "step.7.ple.conv_state": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        512,
+        9
+      ],
+      "upstream_dtype": "float32",
+      "description": "PLE dilated depthwise conv state [batch, hc_count*hidden_size, (k-1)*dilation]"
+    },
+    "step.7.ple.ngram_context": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        2
+      ],
+      "upstream_dtype": "int64",
+      "description": "PLE n-gram context: the previous token ids [batch, ngram_size-1]"
+    },
+    "step.7.deltanet.0.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.7.deltanet.0.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.7.deltanet.0.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.7.deltanet.0.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.7.deltanet.0.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.0.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.0.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.0.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.7.deltanet.1.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.7.deltanet.1.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.7.deltanet.1.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.7.deltanet.1.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.7.deltanet.1.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.1.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.1.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.1.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.7.deltanet.2.qkv": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_qkv output (pre-conv) [batch, seq_len, 2*key_dim + value_dim]"
+    },
+    "step.7.deltanet.2.z": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        64
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_z output (the gate) [batch, seq_len, value_dim]"
+    },
+    "step.7.deltanet.2.b": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_b output [batch, seq_len, num_v_heads]"
+    },
+    "step.7.deltanet.2.a": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        4
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet in_proj_a output [batch, seq_len, num_v_heads]"
+    },
+    "step.7.deltanet.2.core": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-delta-rule output, before the gated RMSNorm [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.2.gate": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated-RMSNorm gate (z, reshaped) [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.2.norm_out": {
+      "dtype": "float32",
+      "shape": [
+        4,
+        16
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet gated RMSNorm output [batch, seq_len, num_v_heads, head_v_dim]"
+    },
+    "step.7.deltanet.2.out": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "DeltaNet out_proj output [batch, seq_len, hidden_size]"
+    },
+    "step.7.moe.0.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.7.moe.0.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.7.moe.1.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.7.moe.1.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.7.moe.2.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.7.moe.2.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "step.7.moe.3.shared_expert": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Shared expert output, before the sigmoid gate [tokens, hidden_size]"
+    },
+    "step.7.moe.3.experts": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        128
+      ],
+      "upstream_dtype": "float32",
+      "description": "Sum of the routed experts, weighted and renormalised [tokens, hidden_size]"
+    },
+    "decode.input_ids": {
+      "dtype": "int64",
+      "shape": [
+        1,
+        8
+      ],
+      "upstream_dtype": "int64",
+      "description": "All decode-step input tokens, in order [batch, num_steps]"
+    }
+  }
+}

@@ -1,8 +1,8 @@
 //! Verifies the vision tower against the oracle's goldens, stage by stage.
 //!
 //! Run with:
-//!   ./target/release/visioncheck models/qwen4-35b-a3b tmp/oracle/vision \
-//!       --fp32 tmp/oracle/vision-fp32
+//!   ./target/release/visioncheck models/qwen4-35b-a3b refdata/oracle/vision \
+//!       --fp32 refdata/oracle/vision-fp32
 //!
 //! The goldens come from `tools/oracle/vision_dump.py`, which runs the
 //! **upstream** `Qwen4MoeVisionModel` on the real checkpoint and records every

@@ -8,7 +8,7 @@
 //   * the *attention* (Qwen4MoeTextAttention): sparse GQA attention over
 //     exactly the positions that the indexer selected.
 //
-// Reference: tmp/modeling_qwen4_moe.py (transformers Qwen4-MoE).
+// Reference: refdata/upstream/modeling_qwen4_moe.py (transformers Qwen4-MoE).
 //
 // ---------------------------------------------------------------------------
 // Conventions (identical to kernels/tenyak_ops.cu)

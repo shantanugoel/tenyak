@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Detokenize `tmp/prompt-16k.txt` into real text for llama.cpp.
+"""Detokenize `refdata/prompts/prompt-16k.txt` into real text for llama.cpp.
 
-`tmp/prompt-16k.txt` is **not** text: it is 16,384 token ids, one per line,
+`refdata/prompts/prompt-16k.txt` is **not** text: it is 16,384 token ids, one per line,
 written by `tools/oracle/mtp_prompt.py` so the engine's harness can replay
 exactly the same prompt. llama.cpp takes text (`-f`), so the ids have to be
 turned back into prose first.
@@ -12,7 +12,7 @@ reference engine sees the same prompt the engine does, not a similar one.
 
 Usage:
     python3 tools/refbench/detok.py \
-        --ids tmp/prompt-16k.txt --out tmp/refbench/prompt-16k-text.txt
+        --ids refdata/prompts/prompt-16k.txt --out tmp/refbench/prompt-16k-text.txt
 """
 from __future__ import annotations
 

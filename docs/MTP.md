@@ -75,7 +75,7 @@ Note `text_config` has **no** `rope_parameters` / `rope_theta` key of its own
 Shapes were read directly from the safetensors **headers** of shards 31–33 of 33
 (HTTP range request on
 `https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/model-000{31,32,33}-of-00033.safetensors`),
-cross-checked against the local `tmp/model.safetensors.index.json`. **[V]**
+cross-checked against the local `models/qwen4-35b-a3b/model.safetensors.index.json`. **[V]**
 
 > ⚠️ The task briefing said `mtp.pre_fc_norm_hidden.weight` is `[2048]`.
 > **It is `[8192]`.** That is `hc_count(4) × hidden_size(2048)`, i.e. one
@@ -462,9 +462,9 @@ transformers has no MTP support at all.
 |---|---|---|
 | V25 | `https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py` | **no MTP support**: `_keys_to_ignore_on_load_unexpected = [r"^mtp\."]`; the eager HC algebra `Qwen4MoeTextGatedResidual` / `Qwen4MoeTextDecoderLayer`; the indexer projection shape `(index_n_heads + index_kv_heads) * index_head_dim` |
 | V26 | `https://raw.githubusercontent.com/huggingface/transformers/main/src/transformers/models/qwen4_moe/configuration_qwen4_moe.py` | `num_mtp_layers` ← `mtp_num_hidden_layers`; `mtp_layer_types` ← `mtp.layer_types`; `"full_attention" → "indexed_attention"`; `hc_count > 1` enforced |
-| V27 | local `tmp/modeling_qwen4_moe.py` (identical to V25 — same file, same line numbers) | `Qwen4MoeTextRMSNorm(hc_hidden_size, group_size=hidden_size)`; `hidden_states.repeat(1, 1, hc_count)`; `hyper_connection_mixer` = `use_combine=False` |
+| V27 | local `refdata/upstream/modeling_qwen4_moe.py` (identical to V25 — same file, same line numbers) | `Qwen4MoeTextRMSNorm(hc_hidden_size, group_size=hidden_size)`; `hidden_states.repeat(1, 1, hc_count)`; `hyper_connection_mixer` = `use_combine=False` |
 | V28 | local `models/qwen4-35b-a3b/config.json` | §1.1 |
-| V29 | local `tmp/model.safetensors.index.json` + safetensors headers of shards 31–33 | §1.2 shapes |
+| V29 | local `models/qwen4-35b-a3b/model.safetensors.index.json` + safetensors headers of shards 31–33 | §1.2 shapes |
 
 ### 8.5 Inferred (not directly read in a source)
 
@@ -576,8 +576,8 @@ https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/model-00032-of-00033.safe
 https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/model-00033-of-00033.safetensors   (header only, HTTP Range)
 ```
 
-Local files read: `tmp/modeling_qwen4_moe.py`, `tmp/configuration_qwen4_moe.py`,
-`tmp/model.safetensors.index.json`, `models/qwen4-35b-a3b/config.json`.
+Local files read: `refdata/upstream/modeling_qwen4_moe.py`, `refdata/upstream/configuration_qwen4_moe.py`,
+`models/qwen4-35b-a3b/model.safetensors.index.json`, `models/qwen4-35b-a3b/config.json`.
 
 ---
 
@@ -602,7 +602,7 @@ residual's 2 % drift budget.
 ### 11.2 The accept length is real, and much lower than §4.3 suggested
 
 §4.3 quotes SGLang's **3.30–3.49 tokens/step**.  Measured here, warm, real
-prompt (Paul Graham essays, `tmp/prompt-16k.txt`):
+prompt (Paul Graham essays, `refdata/prompts/prompt-16k.txt`):
 
 | context | k=1 | k=2 | k=3 | k=4 |
 |---|---|---|---|---|

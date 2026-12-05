@@ -4,13 +4,13 @@
 model has none, so this script writes a copy of ``tiny-model-stacked`` with a
 synthetic one-layer MTP head added.
 
-The copy is written to ``tmp/`` (git-ignored) and the committed checkpoints are
-left untouched — the trunk's weights are copied verbatim, so the goldens the
+The copy is written next to them (``tools/oracle/tiny-model-mtp``, committed)
+and the other checkpoints are left untouched — the trunk's weights are copied verbatim, so the goldens the
 oracle already dumped for the tiny model stay valid.
 
 Usage::
 
-    python -m tools.oracle.mtp_tiny --out tmp/oracle/tiny-model-mtp
+    python -m tools.oracle.mtp_tiny --out tools/oracle/tiny-model-mtp
 """
 
 from __future__ import annotations
@@ -109,7 +109,7 @@ def build_mtp_weights(dtype: torch.dtype) -> dict[str, torch.Tensor]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src", default="tools/oracle/tiny-model-stacked")
-    ap.add_argument("--out", default="tmp/oracle/tiny-model-mtp")
+    ap.add_argument("--out", default="tools/oracle/tiny-model-mtp")
     ap.add_argument("--dtype", default="bfloat16")
     args = ap.parse_args(argv)
 
