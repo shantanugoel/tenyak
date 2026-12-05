@@ -670,9 +670,13 @@ impl Engine {
 
     /// The MTP head's logits for a `sample_hidden` already held elsewhere.
     pub fn mtp_logits_from(&self, src: *const c_void, rows: usize) -> Result<Vec<f32>, String> {
+        self.mtp_logits_cols(src, rows, self.cfg.vocab_size)
+    }
+
+    /// The head's logits over the first `vocab` token ids only.
+    fn mtp_logits_cols(&self, src: *const c_void, rows: usize, vocab: usize) -> Result<Vec<f32>, String> {
         let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
         let h = self.cfg.hidden_size;
-        let vocab = self.cfg.vocab_size;
         let head = self.store.device_ptr(self.w.lm_head)?;
         self.lt.gemm_bf16_raw(
             &self.stream,
@@ -762,7 +766,10 @@ impl Engine {
                 // wrote it, and it is the head's last row for this slot): reuse
                 // its outputs.  `last_sample`/`last_multi` hold exactly that
                 // row, whereas the head's workspace may hold a longer chunk.
-                self.mtp_logits_slot(slot)?
+                let mtp = self.mtp.as_ref().unwrap();
+                let h = self.cfg.hidden_size;
+                let src = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *const c_void;
+                self.mtp_logits_cols(src, 1, draft_vocab(self.cfg.vocab_size))?
             } else if written == p {
                 // the row is the next one to write
                 let hidden: *const c_void = if i == 0 {
@@ -781,14 +788,15 @@ impl Engine {
                     unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) as *const c_void }
                 };
                 self.mtp_write_row(slot, p, cur, hidden)?;
-                self.mtp_logits(1)?
+                let mtp = self.mtp.as_ref().unwrap();
+                self.mtp_logits_cols(mtp.ws.mixed.as_ptr() as *const c_void, 1, draft_vocab(self.cfg.vocab_size))?
             } else {
                 return Err(format!(
                     "the MTP head is at row {written} but the draft needs row {p}"
                 ));
             };
             // the head's logits -> the drafted token
-            let d = argmax(&logits[..self.cfg.vocab_size]);
+            let d = argmax(&logits);
             drafts.push(d);
             cur = d;
         }
@@ -932,8 +940,15 @@ impl Engine {
         toks.extend_from_slice(&drafts);
         self.state.snapshot_into(slot, &self.stream, &self.snap_buf)?;
         let ngram_ctx = self.state.ngram_ctx[slot].clone();
+        let replay = spec_replay();
+        if replay {
+            self.ensure_spec_record(k + 1)?;
+        }
         let t_verify = std::time::Instant::now();
-        let mut logits = self.forward(slot, &toks)?;
+        self.recording = replay;
+        let r = self.forward(slot, &toks);
+        self.recording = false;
+        let mut logits = r?;
         let verify_s = t_verify.elapsed().as_secs_f64();
 
         // ---- accept the longest matching prefix ---------------------------
@@ -958,10 +973,20 @@ impl Engine {
         if accepted < k {
             rollbacks = 1;
             crate::state::StateSnapshot::restore(&self.state, slot, &self.stream, &self.snap_buf)?;
-            self.state.ngram_ctx[slot] = ngram_ctx;
-            self.state.seq_len[slot] = l;
             kept = toks[..=accepted].to_vec();
-            logits = self.forward(slot, &kept)?;
+            if replay {
+                // re-run only the stateful ops on the accepted rows; the
+                // verify's logits for those rows stand
+                self.replay_stateful(slot, l, 0, accepted + 1)?;
+                self.state.ngram_ctx[slot] = self.ngram_ctx_after(&ngram_ctx, &kept);
+                self.state.seq_len[slot] = l + accepted + 1;
+                self.last_rows[slot] = accepted + 1;
+                logits.truncate((accepted + 1) * v);
+            } else {
+                self.state.ngram_ctx[slot] = ngram_ctx;
+                self.state.seq_len[slot] = l;
+                logits = self.forward(slot, &kept)?;
+            }
             // The head's rows past the accepted length are stale: they were
             // written from the rejected draft tokens.  The head's indexer
             // bookkeeping is rewound to the last good row, so the next row
@@ -1015,6 +1040,54 @@ impl Engine {
         self.spec_timing
     }
 
+    /// An exact test of the stateful replay.
+    ///
+    /// Runs a recorded forward over `tokens` and keeps the state it ends in
+    /// (`F`).  Then, from the snapshot taken before it:
+    ///
+    /// 1. replaying all rows must give `F` bit for bit;
+    /// 2. replaying all rows but the last must *not* give `F` (the negative
+    ///    control: the comparison can see a one-row difference);
+    /// 3. replaying the last row on top of (2) must give `F` bit for bit,
+    ///    which is what a rollback to an accepted prefix relies on.
+    ///
+    /// Leaves the slot at the end of `tokens`.  Returns the three outcomes.
+    pub fn replay_selftest(&mut self, slot: usize, tokens: &[u32]) -> Result<(bool, bool, bool), String> {
+        let n = tokens.len();
+        if n < 2 {
+            return Err("the replay self-test needs at least 2 tokens".into());
+        }
+        let l = self.state.seq_len[slot];
+        let bytes = self.state.snapshot_bytes(slot);
+        let tmp = DeviceBuf::new(bytes).map_err(|e| format!("selftest buffer: {e}"))?;
+        let download = |eng: &Self| -> Result<Vec<u8>, String> {
+            eng.state.snapshot_into(slot, &eng.stream, &tmp)?;
+            eng.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            let mut v = vec![0u8; bytes];
+            tmp.copy_to_host(&mut v).map_err(|e| format!("d2h: {e}"))?;
+            Ok(v)
+        };
+        self.state.snapshot_into(slot, &self.stream, &self.snap_buf)?;
+        self.ensure_spec_record(n)?;
+        self.recording = true;
+        let r = self.forward(slot, tokens);
+        self.recording = false;
+        r?;
+        let f = download(self)?;
+
+        crate::state::StateSnapshot::restore(&self.state, slot, &self.stream, &self.snap_buf)?;
+        self.replay_stateful(slot, l, 0, n)?;
+        let full = download(self)? == f;
+
+        crate::state::StateSnapshot::restore(&self.state, slot, &self.stream, &self.snap_buf)?;
+        self.replay_stateful(slot, l, 0, n - 1)?;
+        let differs = download(self)? != f;
+        self.replay_stateful(slot, l, n - 1, 1)?;
+        let composed = download(self)? == f;
+        self.last_rows[slot] = n;
+        Ok((full, differs, composed))
+    }
+
     /// An exact test of the rollback machinery.
     ///
     /// `tokens` is a run of at least two tokens: `tokens[0]` is the one the
@@ -1066,5 +1139,91 @@ impl Engine {
         }
         let _ = n_diff;
         Ok(worst)
+    }
+}
+
+/// How many token ids a draft considers: the first `TENYAK_MTP_DRAFT_VOCAB`
+/// (default: all).  The verify still scores the full vocabulary, so this
+/// changes only how often a draft is accepted, never what is committed.
+fn draft_vocab(vocab: usize) -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| {
+        std::env::var("TENYAK_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX)
+    });
+    n.min(vocab)
+}
+
+/// Whether a rejected draft is undone by replaying the stateful ops on the
+/// accepted rows (the default) instead of a whole trunk forward
+/// (`TENYAK_SPEC_REPLAY=forward`).
+pub(crate) fn spec_replay() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TENYAK_SPEC_REPLAY").as_deref() != Ok("forward"))
+}
+
+/// The inputs of every stateful op of one recorded forward.
+///
+/// A speculative verify runs the drafted tokens through the trunk in one
+/// forward.  When a draft is rejected, the state has to end up where it would
+/// be after only the accepted rows.  Everything a forward changes
+/// irreversibly is a small sequential op — the DeltaNet conv and recurrence,
+/// the PLE conv and the indexer's compression groups — and each of them
+/// processes its rows in order, so row `r`'s update depends only on rows
+/// `0..=r`.  Recording those ops' inputs during the verify lets the rollback
+/// restore the snapshot and re-run just those ops on the accepted rows,
+/// instead of a whole trunk forward.  The rows are the verify's own, so the
+/// state is exactly the one the verify computed for them.
+pub(crate) struct SpecRecord {
+    pub(crate) buf: DeviceBuf,
+    /// Rows per layer.
+    pub(crate) rows: usize,
+    pub(crate) conv_dim: usize,
+    pub(crate) hv: usize,
+    pub(crate) idx_w: usize,
+    pub(crate) hdim: usize,
+    n_gdn: usize,
+    n_qsa: usize,
+}
+
+impl SpecRecord {
+    pub(crate) fn new(cfg: &TextConfig, rows: usize) -> Result<Self, String> {
+        let n_gdn = (0..cfg.num_hidden_layers).filter(|&l| !cfg.is_full_attention(l)).count();
+        let n_qsa = cfg.num_hidden_layers - n_gdn;
+        let n_ple = cfg.ple_layer_ids.len();
+        let key_dim = cfg.linear_key_head_dim * cfg.linear_num_key_heads;
+        let conv_dim = key_dim * 2 + cfg.linear_value_head_dim * cfg.linear_num_value_heads;
+        let hv = cfg.linear_num_value_heads;
+        let idx_w = (cfg.indexer_n_heads.unwrap_or(0) + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+        let hdim = cfg.hc_count * cfg.hidden_size;
+        let bytes = rows * 2 * (n_gdn * (conv_dim + 2 * hv) + n_qsa * idx_w + n_ple * hdim);
+        let buf = DeviceBuf::new(bytes.max(4)).map_err(|e| format!("spec record: {e}"))?;
+        Ok(Self { buf, rows, conv_dim, hv, idx_w, hdim, n_gdn, n_qsa })
+    }
+
+    fn at(&self, off: usize) -> *mut c_void {
+        unsafe { (self.buf.as_ptr() as *mut u8).add(off) as *mut c_void }
+    }
+
+    /// DeltaNet layer `gi`: the pre-conv `qkv`, then `a`, then `b`, each
+    /// `[rows, ...]` bf16.
+    pub(crate) fn gdn(&self, gi: usize) -> (*mut c_void, *mut c_void, *mut c_void) {
+        let per = self.rows * 2 * (self.conv_dim + 2 * self.hv);
+        let base = gi * per;
+        let a = base + self.rows * 2 * self.conv_dim;
+        let b = a + self.rows * 2 * self.hv;
+        (self.at(base), self.at(a), self.at(b))
+    }
+
+    /// QSA layer `qi`: the indexer's `idx_qk` projection, `[rows, idx_w]`.
+    pub(crate) fn qsa(&self, qi: usize) -> *mut c_void {
+        let base = self.n_gdn * self.rows * 2 * (self.conv_dim + 2 * self.hv);
+        self.at(base + qi * self.rows * 2 * self.idx_w)
+    }
+
+    /// PLE layer `pi`: the dilated conv's input, `[rows, hdim]`.
+    pub(crate) fn ple(&self, pi: usize) -> *mut c_void {
+        let base = self.n_gdn * self.rows * 2 * (self.conv_dim + 2 * self.hv)
+            + self.n_qsa * self.rows * 2 * self.idx_w;
+        self.at(base + pi * self.rows * 2 * self.hdim)
     }
 }

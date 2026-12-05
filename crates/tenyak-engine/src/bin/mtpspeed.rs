@@ -356,8 +356,24 @@ fn main() {
                 "FAIL (the restore missed some state)"
             }
         );
+        // the stateful replay that a rejected draft uses instead of a forward
+        let mut replay_ok = true;
+        for trial in 0..4 {
+            let toks: Vec<u32> = (0..(2 + trial)).map(|j| prompt[(n + 40 + trial * 5 + j) % len]).collect();
+            let (full, differs, composed) = engine.replay_selftest(slot, &toks).expect("replay self-test");
+            println!(
+                "  replay trial {trial} ({} rows): all rows {}, all but the last {} (negative control), \
+                 then the last {}",
+                toks.len(),
+                if full { "bit-identical" } else { "DIFFERENT" },
+                if differs { "differ" } else { "DO NOT DIFFER" },
+                if composed { "bit-identical" } else { "DIFFERENT" },
+            );
+            replay_ok &= full && differs && composed;
+        }
+        println!("  replay self-test: {}", if replay_ok { "ok" } else { "FAIL" });
         engine.free_sequence(slot);
-        if worst != 0.0 {
+        if worst != 0.0 || !replay_ok {
             std::process::exit(1);
         }
     }

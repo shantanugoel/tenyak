@@ -43,6 +43,8 @@ use crate::workspace::Workspace;
 /// smaller fraction of the work and the chunked path's parallelism wins.  An MTP
 /// verify (k+1 rows of one slot) and a plain decode step are both well under it.
 const GDN_RECURRENT_MAX_ROWS: usize = 16;
+/// `cudaMemcpyDeviceToDevice`.
+const MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
 /// Largest row count that takes the fused small-T MoE path (`moe_decode`).
 fn moe_decode_max_t() -> usize {
@@ -87,6 +89,8 @@ struct GraphKey {
     t: usize,
     lens: Vec<usize>,
     nrows: usize,
+    /// Whether the pass records its stateful inputs (a speculative verify).
+    rec: bool,
 }
 
 /// One image handed to a forward call.
@@ -187,6 +191,11 @@ pub struct Engine {
     /// Where the speculative steps' wall clock went, when
     /// `reset_spec_timing` has been called.
     pub(crate) spec_timing: Option<crate::mtp::SpecTiming>,
+    /// The stateful ops' inputs of the last recorded forward (see
+    /// [`crate::mtp::SpecRecord`]), allocated by the first speculative step.
+    pub(crate) spec_rec: Option<crate::mtp::SpecRecord>,
+    /// Whether the next forward records into `spec_rec`.
+    pub(crate) recording: bool,
 }
 
 impl Drop for Engine {
@@ -428,6 +437,8 @@ impl Engine {
             image_token_id,
             vision_out: None,
             spec_timing: None,
+            spec_rec: None,
+            recording: false,
         })
     }
 
@@ -949,7 +960,7 @@ impl Engine {
         }
 
         // ---- device pass: eager, or captured once and replayed ----------
-        let key = GraphKey { t, lens: groups.iter().map(|g| g.len).collect(), nrows };
+        let key = GraphKey { t, lens: groups.iter().map(|g| g.len).collect(), nrows, rec: self.recording };
         let graphable = self.graph_max_t > 0
             && t <= self.graph_max_t
             && images.is_empty()
@@ -1123,6 +1134,7 @@ impl Engine {
                     t,
                     h,
                 )?;
+                self.record_qsa(qi, t)?;
                 qi += 1;
                 self.mark(&format!("layer {l} qsa"), &t0);
             }
@@ -1336,6 +1348,7 @@ impl Engine {
         .map_err(|e| format!("ple gate: {e}"))?;
         ops::rmsnorm_grouped(s, self.ws.ple_gated.as_ptr() as *const c_void, w_nc as *const c_void, self.ws.ple_gated_n.as_ptr(), t, hdim, h, cfg.rms_norm_eps)
             .map_err(|e| format!("ple norm_conv: {e}"))?;
+        self.record_ple(ple_idx, t)?;
 
         // the dilated conv state is [n_ple, slots, hdim, (k-1)*dilation]
         ops::causal_conv1d_dilated_slots(
@@ -1385,6 +1398,7 @@ impl Engine {
             .map_err(|e| format!("b: {e}"))?;
         self.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wa as *const c_void, self.ws.a.as_ptr(), t, hv, h)
             .map_err(|e| format!("a: {e}"))?;
+        self.record_gdn(gi, t)?;
 
         self.cap(&format!("deltanet.{l}.qkv"), self.ws.qkv.as_ptr(), t * conv_dim);
         self.cap(&format!("deltanet.{l}.z"), self.ws.z.as_ptr(), t * val_dim);
@@ -1896,5 +1910,213 @@ impl Engine {
         )
         .map_err(|e| format!("moe add: {e}"))?;
         Ok(())
+    }
+}
+
+/// Speculative verify: recording the stateful ops' inputs, and replaying
+/// them on the accepted rows (see [`crate::mtp::SpecRecord`]).
+impl Engine {
+    fn record_rows(&self, dst: *mut c_void, src: *const c_void, row_bytes: usize, t: usize) -> Result<(), String> {
+        let rec = self.spec_rec.as_ref().ok_or("recording without a record buffer")?;
+        if t > rec.rows {
+            return Err(format!("a recorded forward of {t} rows, but the record holds {}", rec.rows));
+        }
+        tenyak_cuda::memcpy_async(dst, src, t * row_bytes, MEMCPY_DEVICE_TO_DEVICE, &self.stream)
+            .map_err(|e| format!("spec record: {e}"))
+    }
+
+    fn record_gdn(&self, gi: usize, t: usize) -> Result<(), String> {
+        if !self.recording {
+            return Ok(());
+        }
+        let rec = self.spec_rec.as_ref().ok_or("recording without a record buffer")?;
+        let (qkv, a, b) = rec.gdn(gi);
+        self.record_rows(qkv, self.ws.qkv.as_ptr() as *const c_void, rec.conv_dim * 2, t)?;
+        self.record_rows(a, self.ws.a.as_ptr() as *const c_void, rec.hv * 2, t)?;
+        self.record_rows(b, self.ws.b.as_ptr() as *const c_void, rec.hv * 2, t)
+    }
+
+    fn record_qsa(&self, qi: usize, t: usize) -> Result<(), String> {
+        if !self.recording {
+            return Ok(());
+        }
+        let rec = self.spec_rec.as_ref().ok_or("recording without a record buffer")?;
+        self.record_rows(rec.qsa(qi), self.ws.idx_qk.as_ptr() as *const c_void, rec.idx_w * 2, t)
+    }
+
+    fn record_ple(&self, pi: usize, t: usize) -> Result<(), String> {
+        if !self.recording {
+            return Ok(());
+        }
+        let rec = self.spec_rec.as_ref().ok_or("recording without a record buffer")?;
+        self.record_rows(rec.ple(pi), self.ws.ple_gated_n.as_ptr() as *const c_void, rec.hdim * 2, t)
+    }
+
+    /// Make sure the record holds `rows` rows.
+    pub(crate) fn ensure_spec_record(&mut self, rows: usize) -> Result<(), String> {
+        if self.spec_rec.as_ref().map(|r| r.rows >= rows).unwrap_or(false) {
+            return Ok(());
+        }
+        // graphs captured with the old buffer would write into freed memory
+        self.graphs.retain(|k, _| !k.rec);
+        self.spec_rec = Some(crate::mtp::SpecRecord::new(&self.cfg, rows.max(8))?);
+        Ok(())
+    }
+
+    /// Advance `slot`'s state by the recorded rows `r0..r0 + n` of the last
+    /// recorded forward, which started at position `l0`: the DeltaNet conv and
+    /// recurrence, the PLE conv, the indexer's compression groups and the KV
+    /// length.  The slot's state must be the one before row `r0`; `seq_len`
+    /// and the n-gram context are the caller's.
+    pub(crate) fn replay_stateful(&mut self, slot: usize, l0: usize, r0: usize, n: usize) -> Result<(), String> {
+        let rec = self.spec_rec.as_ref().ok_or("no recorded forward to replay")?;
+        if r0 + n > rec.rows {
+            return Err(format!("replay of rows {r0}..{} but the record holds {}", r0 + n, rec.rows));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let cfg = &self.cfg;
+        let s = &self.stream;
+        // the forward that recorded has finished, so its inputs may be overwritten
+        s.sync().map_err(|e| format!("sync: {e}"))?;
+        let positions: Vec<i32> = (l0 + r0..l0 + r0 + n).map(|p| p as i32).collect();
+        self.ws.positions.copy_from_host(&positions).map_err(|e| format!("pos: {e}"))?;
+        self.ws.slots.copy_from_host(&vec![slot as i32; n]).map_err(|e| format!("slots: {e}"))?;
+        self.ws.group_start.copy_from_host(&[0i32]).map_err(|e| format!("group_start: {e}"))?;
+        self.ws.group_slot.copy_from_host(&[slot as i32]).map_err(|e| format!("group_slot: {e}"))?;
+
+        let hv = cfg.linear_num_value_heads;
+        let hk = cfg.linear_num_key_heads;
+        let dk = cfg.linear_key_head_dim;
+        let dv = cfg.linear_value_head_dim;
+        let key_dim = dk * hk;
+        let val_dim = dv * hv;
+        let conv_dim = key_dim * 2 + val_dim;
+        let hdim = cfg.hc_count * cfg.hidden_size;
+        let rd = cfg.rotary_dim();
+        let idx_h = cfg.indexer_n_heads.ok_or("indexer_n_heads missing")?;
+        let idx_kv = cfg.indexer_kv_heads;
+        let idx_d = cfg.indexer_head_dim;
+        let budget = cfg.indexer_budget;
+        let ratio = cfg.indexer_compress_ratio;
+        let slots = self.state.slots;
+        let max_groups = self.state.max_groups;
+        if n > GDN_RECURRENT_MAX_ROWS {
+            return Err(format!("replay of {n} rows: the recurrent kernel takes at most {GDN_RECURRENT_MAX_ROWS}"));
+        }
+
+        let copy = |dst: *mut c_void, src: *mut c_void, row_bytes: usize| -> Result<(), String> {
+            let src = unsafe { (src as *const u8).add(r0 * row_bytes) } as *const c_void;
+            tenyak_cuda::memcpy_async(dst, src, n * row_bytes, MEMCPY_DEVICE_TO_DEVICE, s)
+                .map_err(|e| format!("replay copy: {e}"))
+        };
+
+        let (mut gi, mut qi) = (0usize, 0usize);
+        for l in 0..self.w.layers.len() {
+            let lw = self.w.layers[l];
+            if lw.ple.is_some() {
+                let pi = cfg.ple_index_for_layer(l).ok_or("not a PLE layer")?;
+                let ple = lw.ple.unwrap();
+                let w_conv = self.store.device_ptr(ple.conv)?;
+                copy(self.ws.ple_gated_n.as_ptr(), rec.ple(pi), rec.hdim * 2)?;
+                ops::causal_conv1d_dilated_slots(
+                    s,
+                    self.ws.ple_gated_n.as_ptr() as *const c_void,
+                    w_conv as *const c_void,
+                    self.state.ple_conv_layer(pi),
+                    self.ws.group_start.as_ptr() as *const i32,
+                    self.ws.group_slot.as_ptr() as *const i32,
+                    self.ws.ple_conv_out.as_ptr(),
+                    n, hdim, cfg.ple_conv_kernel_size, cfg.ngram_size, true,
+                    1,
+                )
+                .map_err(|e| format!("replay ple conv: {e}"))?;
+            }
+            if let Some(gdn) = &lw.gdn {
+                let (qkv, a, b) = rec.gdn(gi);
+                copy(self.ws.qkv.as_ptr(), qkv, conv_dim * 2)?;
+                copy(self.ws.a.as_ptr(), a, hv * 2)?;
+                copy(self.ws.b.as_ptr(), b, hv * 2)?;
+                let wconv = self.store.device_ptr(gdn.conv)?;
+                ops::conv1d_split3(
+                    s,
+                    self.ws.qkv.as_ptr() as *const c_void,
+                    wconv as *const c_void,
+                    self.state.gdn_conv_layer(gi),
+                    self.ws.group_start.as_ptr() as *const i32,
+                    self.ws.group_slot.as_ptr() as *const i32,
+                    self.ws.gdn_q.as_ptr(),
+                    self.ws.gdn_k.as_ptr(),
+                    self.ws.gdn_v.as_ptr(),
+                    n, key_dim, key_dim, val_dim, cfg.linear_conv_kernel_dim, true,
+                    1,
+                )
+                .map_err(|e| format!("replay gdn conv: {e}"))?;
+                let params = self.gdn_params[l].as_ref().ok_or("no gdn params")?.as_ptr();
+                let a_log = params as *const f32;
+                let dt_bias = unsafe { (params as *const f32).add(hv) };
+                kernels::gdn_recurrent(
+                    s,
+                    self.ws.gdn_q.as_ptr() as *const c_void,
+                    self.ws.gdn_k.as_ptr() as *const c_void,
+                    self.ws.gdn_v.as_ptr() as *const c_void,
+                    self.ws.a.as_ptr() as *const c_void,
+                    self.ws.b.as_ptr() as *const c_void,
+                    a_log, dt_bias, self.ws.slots.as_ptr() as *const i32,
+                    self.state.gdn_state_layer(gi),
+                    self.ws.core.as_ptr(),
+                    self.gdn_ws.as_ptr(), self.gdn_ws.bytes(),
+                    n, hk, hv, dk, dv,
+                )
+                .map_err(|e| format!("replay gdn recurrent: {e}"))?;
+                gi += 1;
+            } else {
+                let qsa = lw.qsa.as_ref().ok_or("no qsa weights")?;
+                let wiq = self.store.device_ptr(qsa.index_q_norm)?;
+                let wik = self.store.device_ptr(qsa.index_k_norm)?;
+                let st = self.state.qsa_state(qi);
+                copy(self.ws.idx_qk.as_ptr(), rec.qsa(qi), rec.idx_w * 2)?;
+                kernels::qsa_indexer(
+                    s,
+                    self.ws.idx_qk.as_ptr() as *const c_void,
+                    wiq as *const c_void,
+                    wik as *const c_void,
+                    self.rope.cos.as_ptr() as *const f32,
+                    self.rope.sin.as_ptr() as *const f32,
+                    self.ws.slots.as_ptr() as *const i32,
+                    self.ws.positions.as_ptr() as *const i32,
+                    st.idx_k,
+                    st.idx_tail,
+                    st.idx_tail_pos,
+                    st.idx_tail_len,
+                    st.idx_ngroups,
+                    self.ws.idx_out.as_ptr() as *mut i32,
+                    self.qsa_ws.as_ptr(), self.qsa_ws.bytes(),
+                    n, slots, max_groups, idx_h, idx_kv, idx_d, rd, budget, ratio, cfg.rms_norm_eps,
+                )
+                .map_err(|e| format!("replay indexer: {e}"))?;
+                // the attention kernel keeps kv_len = max(pos) + 1
+                let kv_len = (l0 + r0 + n) as i32;
+                let p = unsafe { (st.kv_len as *mut i32).add(slot) } as *mut c_void;
+                tenyak_cuda::memcpy_async(p, &kv_len as *const i32 as *const c_void, 4, MEMCPY_HOST_TO_DEVICE, s)
+                    .map_err(|e| format!("replay kv_len: {e}"))?;
+                s.sync().map_err(|e| format!("sync: {e}"))?;
+                qi += 1;
+            }
+        }
+        s.sync().map_err(|e| format!("sync: {e}"))?;
+        Ok(())
+    }
+
+    /// The n-gram context of `slot` advanced by `tokens` (the PLE hashers all
+    /// share one context).
+    pub(crate) fn ngram_ctx_after(&self, ctx: &[u64], tokens: &[u32]) -> Vec<u64> {
+        let Some(layer) = (0..self.cfg.num_hidden_layers).find(|&l| self.cfg.ple_index_for_layer(l).is_some()) else {
+            return ctx.to_vec();
+        };
+        let Some(hasher) = self.hashers[layer].as_ref() else { return ctx.to_vec() };
+        let ids: Vec<u64> = tokens.iter().map(|x| *x as u64).collect();
+        hasher.next_context(ctx, &ids)
     }
 }
