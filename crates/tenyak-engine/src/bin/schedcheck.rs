@@ -185,14 +185,14 @@ fn main() {
     }
 
     // ---- speculative decoding (MTP head) --------------------------------
-    // One request alone, plain decoding against speculative steps of k = 1:
-    // the committed tokens must be identical, greedy and sampled.  That holds
-    // bitwise because every kernel computes a row of a 2-row call exactly as
-    // it computes a 1-row call (the QSA split, the decode hyper-connection
-    // kernels).  From k = 2 the verify has 3+ rows and the hyper-connection
-    // takes the unfused path (`TENYAK_HC_SMALL_MAX_T`), so its rows are not
-    // bitwise equal and only k = 1 is checked exactly.  The positive control
-    // is that speculative steps ran.
+    // One request alone, plain decoding against speculative steps of k = 1, 3
+    // and 7: the committed tokens must be identical, greedy and sampled.  That
+    // holds bitwise because every kernel computes a row of a verify of up to 8
+    // rows exactly as it computes a 1-row call (the QSA split, the skinny GEMM,
+    // the fused small-T MoE, the decode hyper-connection kernels up to
+    // `TENYAK_HC_SMALL_MAX_T` = 8; `rowinv` checks it tensor by tensor).  With
+    // `TENYAK_DFLASH` set the same comparison runs for the DFlash2 drafter.
+    // The positive control is that speculative steps ran.
     if !dry {
         let probe = Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
         let has_head = probe.mtp.is_some();
@@ -226,7 +226,7 @@ fn main() {
                 let p = if len == 0 { pattern.clone() } else { prompt(seed, len, vocab) };
                 for sampled in [false, true] {
                     let (want, _) = run(&p, 40, 0, sampled);
-                    for k in 1..=1usize {
+                    for k in [1usize, 3, 7] {
                         let (got, (s, a)) = run(&p, 40, k, sampled);
                         steps += s;
                         acc += a;
@@ -246,7 +246,55 @@ fn main() {
                 ok = false;
                 println!("FAIL speculative: no speculative step ran");
             } else {
-                println!("speculative: k=1, greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)");
+                println!("speculative: k=1/3/7, greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)");
+            }
+        }
+    }
+    if !dry {
+        if let Ok(dir) = std::env::var("TENYAK_DFLASH") {
+            let mut e = Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
+            e.enable_dflash(Path::new(&dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+            let mut eng = Some(e);
+            let mut run = |p: &[u32], n: usize, spec: bool, sampled: bool| -> (Vec<u32>, (u64, u64)) {
+                let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
+                sc.set_speculative(spec as usize);
+                assert_eq!(sc.speculative() > 0, spec, "DFlash2 speculation was not enabled");
+                let hooks: Option<Box<dyn RequestHooks>> = if sampled {
+                    Some(Box::new(Seeded { state: 0x9E3779B97F4A7C15, temp: 1.5 }))
+                } else {
+                    None
+                };
+                let id = sc.submit_with(p.to_vec(), n, Vec::new(), None, hooks).expect("submit");
+                while !sc.is_idle() {
+                    sc.step().expect("step");
+                }
+                let out = sc.take_finished().into_iter().find(|(i, _)| *i == id).map(|(_, v)| v).unwrap();
+                let st = sc.spec_stats();
+                eng = Some(sc.into_engine());
+                (out, st)
+            };
+            let (mut steps, mut acc) = (0u64, 0u64);
+            let pattern: Vec<u32> = (0..48).map(|i| (100 + (i % 12) * 7) as u32 % (vocab as u32 - 1)).collect();
+            for (seed, len) in [(10usize, 5usize), (11, 19), (12, 1), (0, 0)] {
+                let p = if len == 0 { pattern.clone() } else { prompt(seed, len, vocab) };
+                for sampled in [false, true] {
+                    let (want, _) = run(&p, 40, false, sampled);
+                    let (got, (s, a)) = run(&p, 40, true, sampled);
+                    steps += s;
+                    acc += a;
+                    if got != want {
+                        ok = false;
+                        println!(
+                            "FAIL dflash sampled={sampled} prompt {seed}: tokens differ\n  spec  {got:?}\n  plain {want:?}"
+                        );
+                    }
+                }
+            }
+            if steps == 0 || acc == 0 {
+                ok = false;
+                println!("FAIL dflash: {steps} speculative steps, {acc} drafts accepted");
+            } else {
+                println!("dflash: greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)");
             }
         }
     }
