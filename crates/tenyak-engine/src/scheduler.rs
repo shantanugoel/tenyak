@@ -61,9 +61,30 @@ struct Live {
     /// good (its rows cannot be filled later: the trunk's hidden states are
     /// gone).
     head_synced: bool,
+    /// Running share of this sequence's tokens (prompt and output) whose id
+    /// is at or past `DRAFT_PREFIX`; see [`Scheduler::draft_cols`].
+    hi_share: f32,
 }
 
+/// A draft over the first `DRAFT_PREFIX` token ids reads a quarter of the
+/// 1 GB `lm_head` (1.3-1.8 ms of a ~48 ms speculative step).  English and code
+/// almost never use the ids past it (~2% of tokens); Chinese uses them for
+/// ~80%.  A sequence drafts over the prefix while its share of such tokens is
+/// below `DRAFT_PREFIX_MAX_SHARE` — a draft can only lose acceptance, never
+/// change what is committed.
+const DRAFT_PREFIX: usize = 65536;
+const DRAFT_PREFIX_MAX_SHARE: f32 = 0.05;
+/// Weight of one token in the running share (an EMA over ~64 tokens).
+const HI_SHARE_ALPHA: f32 = 1.0 / 64.0;
+
 impl Live {
+    fn note_tokens(&mut self, toks: &[u32]) {
+        for &t in toks {
+            let hi = if (t as usize) >= DRAFT_PREFIX { 1.0 } else { 0.0 };
+            self.hi_share += HI_SHARE_ALPHA * (hi - self.hi_share);
+        }
+    }
+
     fn is_prefilling(&self) -> bool {
         !self.remaining.is_empty()
     }
@@ -157,6 +178,16 @@ pub struct Scheduler {
     /// Speculative steps run and drafts accepted, for reporting.
     spec_steps: u64,
     spec_accepted: u64,
+    /// A head fill owed by the last call: `(request id, the call's tokens,
+    /// the token after them)`.  It runs at the start of the next step — the
+    /// hidden states it reads stay in the engine's workspace until the next
+    /// forward — so a prompt's fill (~90 ms at 8k) is not part of its
+    /// time to first token.
+    pending_sync: Option<(u64, Vec<u32>, u32)>,
+}
+
+fn tenyak_engine_draft_env() -> Option<usize> {
+    crate::mtp::draft_vocab_env()
 }
 
 /// Longest draft a speculative step may use; the engine must keep
@@ -213,6 +244,7 @@ impl Scheduler {
             spec_k: 0,
             spec_steps: 0,
             spec_accepted: 0,
+            pending_sync: None,
         })
         .map(|mut sc| {
             sc.set_speculative(default_spec_k());
@@ -379,6 +411,7 @@ impl Scheduler {
     /// do (no queued or live sequences).
     pub fn step(&mut self) -> Result<StepReport, String> {
         let mut report = StepReport::default();
+        self.flush_sync();
         if self.pending.is_empty() && self.live.is_empty() {
             return Ok(report);
         }
@@ -419,7 +452,13 @@ impl Scheduler {
                 images: p.images.into(),
                 runs: p.runs,
                 head_synced: self.spec_k > 0,
+                hi_share: 0.0,
             });
+            if let Some(l) = self.live.last_mut() {
+                let prompt = std::mem::take(&mut l.remaining);
+                l.note_tokens(&prompt);
+                l.remaining = prompt;
+            }
         }
 
         // ---- speculative step: one sequence, decoding, nothing queued -----
@@ -599,6 +638,7 @@ impl Scheduler {
                 None => greedy_row(row),
             };
             seq.generated.push(tok);
+            seq.note_tokens(&[tok]);
             report.emitted.push((seq.id, tok));
             let mut reason = None;
             if let Some(h) = seq.hooks.as_mut() {
@@ -628,17 +668,30 @@ impl Scheduler {
                     None => seq.generated.last().copied(),
                 };
                 match next {
-                    Some(next) => {
-                        if let Err(e) = self.engine.mtp_sync(seq.slot, tokens, next) {
-                            eprintln!("[tenyak] MTP head sync failed ({e}); speculative decoding off for request {}", seq.id);
-                            seq.head_synced = false;
-                        }
-                    }
+                    Some(next) => self.pending_sync = Some((seq.id, tokens.to_vec(), next)),
                     None => seq.head_synced = false,
                 }
             }
         }
         Ok(())
+    }
+
+    /// Run the head fill the last call left owed (see `pending_sync`).  Must
+    /// run before the next forward.
+    fn flush_sync(&mut self) {
+        let Some((id, toks, next)) = self.pending_sync.take() else {
+            return;
+        };
+        let Some(seq) = self.live.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
+        if seq.finished || !seq.head_synced {
+            return;
+        }
+        if let Err(e) = self.engine.mtp_sync(seq.slot, &toks, next) {
+            eprintln!("[tenyak] MTP head sync failed ({e}); speculative decoding off for request {id}");
+            seq.head_synced = false;
+        }
     }
 
     /// One speculative step for `live[0]` (see [`Scheduler::set_speculative`]).
@@ -649,16 +702,23 @@ impl Scheduler {
             seq.max_new_tokens - seq.generated.len()
         };
         let k = self.spec_k.min(left - 1);
+        let vocab = self.engine.cfg.vocab_size;
+        let cols = match tenyak_engine_draft_env() {
+            Some(n) => n.min(vocab),
+            None if self.live[0].hi_share < DRAFT_PREFIX_MAX_SHARE => DRAFT_PREFIX.min(vocab),
+            None => vocab,
+        };
         let seq = &mut self.live[0];
         let token = *seq.generated.last().expect("decoder has a token");
         let slot = seq.slot;
         let mut emitted: Vec<u32> = Vec::with_capacity(k + 1);
-        let step = self.engine.speculative_step_with(slot, token, k, |_, row| {
+        let step = self.engine.speculative_step_with(slot, token, k, cols, |_, row| {
             let tok = match seq.hooks.as_mut() {
                 Some(h) => h.sample(row),
                 None => greedy_row(row),
             };
             seq.generated.push(tok);
+            seq.note_tokens(&[tok]);
             emitted.push(tok);
             let mut reason = None;
             if let Some(h) = seq.hooks.as_mut() {

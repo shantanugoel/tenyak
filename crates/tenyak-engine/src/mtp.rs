@@ -190,7 +190,10 @@ impl MtpHead {
         max_rows: usize,
         snap_rows: usize,
     ) -> Result<Self, String> {
-        let ws = Workspace::new(cfg, max_rows, max_rows)?;
+        // logits are only ever taken for a few rows (a draft is one row; the
+        // checks take a chunk's worth), so the buffer is not sized by
+        // max_rows: at 2048 rows it would be 1 GB
+        let ws = Workspace::new(cfg, max_rows, max_rows.min(256))?;
         let state = MtpState::new(cfg, slots, max_len)?;
         let h = cfg.hidden_size;
         let hdim = cfg.hc_count * h;
@@ -676,6 +679,9 @@ impl Engine {
     /// The head's logits over the first `vocab` token ids only.
     fn mtp_logits_cols(&self, src: *const c_void, rows: usize, vocab: usize) -> Result<Vec<f32>, String> {
         let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
+        if rows > mtp.ws.logits_rows {
+            return Err(format!("{rows} rows of head logits, the head keeps {}", mtp.ws.logits_rows));
+        }
         let h = self.cfg.hidden_size;
         let head = self.store.device_ptr(self.w.lm_head)?;
         self.lt.gemm_bf16_raw(
@@ -751,6 +757,13 @@ impl Engine {
     /// `l - 1`, and the recursion continues with the head's own
     /// `multi_hidden`.
     pub fn mtp_draft(&mut self, slot: usize, token: u32, k: usize) -> Result<Vec<u32>, String> {
+        let cols = draft_vocab(self.cfg.vocab_size);
+        self.mtp_draft_cols(slot, token, k, cols)
+    }
+
+    /// [`Engine::mtp_draft`] over the first `cols` token ids only.
+    pub fn mtp_draft_cols(&mut self, slot: usize, token: u32, k: usize, cols: usize) -> Result<Vec<u32>, String> {
+        let cols = cols.clamp(1, self.cfg.vocab_size);
         let l = self.state.seq_len[slot];
         if l == 0 {
             return Err("cannot draft before the trunk has seen a token".into());
@@ -769,7 +782,7 @@ impl Engine {
                 let mtp = self.mtp.as_ref().unwrap();
                 let h = self.cfg.hidden_size;
                 let src = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *const c_void;
-                self.mtp_logits_cols(src, 1, draft_vocab(self.cfg.vocab_size))?
+                self.mtp_logits_cols(src, 1, cols)?
             } else if written == p {
                 // the row is the next one to write
                 let hidden: *const c_void = if i == 0 {
@@ -789,7 +802,7 @@ impl Engine {
                 };
                 self.mtp_write_row(slot, p, cur, hidden)?;
                 let mtp = self.mtp.as_ref().unwrap();
-                self.mtp_logits_cols(mtp.ws.mixed.as_ptr() as *const c_void, 1, draft_vocab(self.cfg.vocab_size))?
+                self.mtp_logits_cols(mtp.ws.mixed.as_ptr() as *const c_void, 1, cols)?
             } else {
                 return Err(format!(
                     "the MTP head is at row {written} but the draft needs row {p}"
@@ -905,7 +918,8 @@ impl Engine {
         token: u32,
         k: usize,
     ) -> Result<SpecStep, String> {
-        self.speculative_step_with(slot, token, k, |_, row| (argmax(row), false))
+        let cols = draft_vocab(self.cfg.vocab_size);
+        self.speculative_step_with(slot, token, k, cols, |_, row| (argmax(row), false))
     }
 
     /// [`Engine::speculative_step`] with the caller choosing the tokens.
@@ -922,11 +936,15 @@ impl Engine {
     ///
     /// When `pick` stops the sequence, the state is left as the verify left it
     /// (the slot is about to be freed) and the head is not synced.
+    ///
+    /// The head drafts over the first `draft_cols` token ids (see
+    /// [`Engine::mtp_draft_cols`]); the verify always scores all of them.
     pub fn speculative_step_with(
         &mut self,
         slot: usize,
         token: u32,
         k: usize,
+        draft_cols: usize,
         mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
         if self.mtp.is_none() {
@@ -954,7 +972,7 @@ impl Engine {
 
         // ---- draft -------------------------------------------------------
         let t_draft = std::time::Instant::now();
-        let drafts = self.mtp_draft(slot, token, k)?;
+        let drafts = self.mtp_draft_cols(slot, token, k, draft_cols)?;
         self.stream.sync().map_err(|e| format!("sync: {e}"))?;
         let draft_s = t_draft.elapsed().as_secs_f64();
 
@@ -1180,14 +1198,17 @@ impl Engine {
 }
 
 /// How many token ids a draft considers: the first `TENYAK_MTP_DRAFT_VOCAB`
-/// (default: all).  The verify still scores the full vocabulary, so this
+/// (default: all; the scheduler picks per request, see
+/// `Scheduler::set_speculative`).  The verify still scores the full vocabulary, so this
 /// changes only how often a draft is accepted, never what is committed.
-fn draft_vocab(vocab: usize) -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let n = *N.get_or_init(|| {
-        std::env::var("TENYAK_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX)
-    });
-    n.min(vocab)
+pub fn draft_vocab(vocab: usize) -> usize {
+    draft_vocab_env().unwrap_or(usize::MAX).min(vocab)
+}
+
+/// `TENYAK_MTP_DRAFT_VOCAB`, if set.
+pub fn draft_vocab_env() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("TENYAK_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()))
 }
 
 /// Whether a rejected draft is undone by replaying the stateful ops on the

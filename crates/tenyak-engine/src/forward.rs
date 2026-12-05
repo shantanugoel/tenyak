@@ -369,7 +369,11 @@ impl Engine {
         let mtp = match &w.mtp {
             None => None,
             Some(mw) => {
-                let max_rows = max_tokens.min(256).max(8);
+                // The context fill after a prefill runs the head over every
+                // prompt row in chunks of `max_rows`, and each chunk reads the
+                // routed experts it touches: at 256 rows an 8192-token prompt
+                // took 32 chunks (~240 ms of TTFT), at 2048 it takes 4.
+                let max_rows = max_tokens.min(2048).max(8);
                 // The head keeps the indexer bookkeeping of the last
                 // `snap_rows` rows, so a rejection can rewind it.  It must
                 // hold a whole draft's rows — the draft writes `k` rows and
