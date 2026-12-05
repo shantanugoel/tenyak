@@ -1,4 +1,4 @@
-# tenyak
+<p align="center"><img src="assets/banner.jpg" alt="tenyak" width="880"></p>
 
 A from-scratch inference engine for
 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on an
