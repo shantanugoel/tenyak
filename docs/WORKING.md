@@ -286,6 +286,7 @@ re-runs it must copy `q` first.
 | `stagecheck` | passed |
 | `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
 | `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
+| `TENYAK_DFLASH=models/dflash2 schedcheck <real> --spec-only` | PASS: MTP k=1/3/7 and DFlash2, greedy and sampled, identical to plain decoding |
 | `forwardcheck` tiny, un-injected | 68/68 |
 | `forwardcheck` real 40-layer, un-injected | 653/653 |
 | `mtpcheck` tiny / real | 23/23 each |
