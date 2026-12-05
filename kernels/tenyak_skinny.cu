@@ -41,6 +41,16 @@ __device__ __forceinline__ uint4 ld_stream(const void *p) {
     return v;
 }
 
+// The same stream as a coherent evict-first load: ptxas keeps these above a
+// griddepcontrol.wait, where it sinks the .nc (CONSTANT) form below it.
+__device__ __forceinline__ uint4 ld_pre(const void *p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ float2 bf2(uint32_t u) {
     // bf16 -> fp32 is exact: the bits shift into the high half
     return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000u));
@@ -91,15 +101,18 @@ k_skinny(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ 
             int row = min(row0 + r, n - 1);
             wr[r] = reinterpret_cast<const uint4 *>(w + (size_t)row * k);
         }
+        // The first iteration's weights are loaded before the wait (they are
+        // constant), so they stream while the previous kernel drains.  The
+        // addresses are clamped instead of predicated.
+        uint4 wv0[U][R];
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                wv0[u][r] = ld_pre(wr[r] + min(c0 + lane + 32 * u, c1 - 1));
         pdl_wait_launder(x, y);
         const uint4 *xr = reinterpret_cast<const uint4 *>(x);
-        for (int c = c0 + lane; c < c1; c += 32 * U) {
-            uint4 wv[U][R];
-#pragma unroll
-            for (int u = 0; u < U; ++u)
-#pragma unroll
-                for (int r = 0; r < R; ++r)
-                    if (c + 32 * u < c1) wv[u][r] = ld_stream(wr[r] + c + 32 * u);
+        auto body = [&](const uint4 (&wv)[U][R], int c) {
 #pragma unroll
             for (int u = 0; u < U; ++u) {
                 if (c + 32 * u < c1) {
@@ -111,6 +124,16 @@ k_skinny(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ 
                     }
                 }
             }
+        };
+        body(wv0, c0 + lane);
+        for (int c = c0 + lane + 32 * U; c < c1; c += 32 * U) {
+            uint4 wv[U][R];
+#pragma unroll
+            for (int u = 0; u < U; ++u)
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (c + 32 * u < c1) wv[u][r] = ld_stream(wr[r] + c + 32 * u);
+            body(wv, c);
         }
     }
 
