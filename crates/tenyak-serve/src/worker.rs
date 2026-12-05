@@ -164,6 +164,9 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     if let Some(patches) = cfg.vision_max_patches {
         engine.enable_vision(patches)?;
     }
+    if engine.enable_dflash_from_env()? {
+        eprintln!("[tenyak] DFlash2 drafter on (block {})", engine.dflash.as_ref().map_or(0, |d| d.block));
+    }
     let info = EngineInfo {
         vocab: engine.cfg.vocab_size,
         eos: engine.eos() as u32,

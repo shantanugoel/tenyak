@@ -192,7 +192,7 @@ fn tenyak_engine_draft_env() -> Option<usize> {
 
 /// Longest draft a speculative step may use; the engine must keep
 /// `SPEC_MAX_K + 1` logits rows for it.
-pub const SPEC_MAX_K: usize = 4;
+pub const SPEC_MAX_K: usize = 7;
 
 /// The default draft length: `TENYAK_SPEC_K` (0 turns speculative decoding
 /// off), else 1 — at k = 1 the head's draft is accepted ~75-80% of the time on
@@ -260,9 +260,22 @@ impl Scheduler {
     /// plain decoding would produce.  `k = 0` turns it off; it is also off
     /// when the checkpoint has no head or the engine keeps too few logits
     /// rows.
+    ///
+    /// With the DFlash2 drafter enabled ([`Engine::enable_dflash`]) the step
+    /// drafts with it instead, up to its block length (any `k > 0` turns it
+    /// on), and the MTP head is not kept in sync at all.
     pub fn set_speculative(&mut self, k: usize) {
+        if let Some(df) = self.engine.dflash.as_ref() {
+            let b = df.block.min(self.engine.ws.logits_rows);
+            self.spec_k = if k > 0 && b >= 2 { b - 1 } else { 0 };
+            return;
+        }
         let ok = self.engine.mtp.is_some() && self.engine.ws.logits_rows > k;
         self.spec_k = if ok { k.min(SPEC_MAX_K) } else { 0 };
+    }
+    /// Whether speculative steps draft with DFlash2 (else the MTP head).
+    fn dflash(&self) -> bool {
+        self.engine.dflash.is_some()
     }
     pub fn speculative(&self) -> usize {
         self.spec_k
@@ -451,7 +464,7 @@ impl Scheduler {
                 hooks: p.hooks,
                 images: p.images.into(),
                 runs: p.runs,
-                head_synced: self.spec_k > 0,
+                head_synced: self.spec_k > 0 && !self.engine.dflash.is_some(),
                 hi_share: 0.0,
             });
             if let Some(l) = self.live.last_mut() {
@@ -466,7 +479,8 @@ impl Scheduler {
             let seq = &self.live[0];
             let left = seq.max_new_tokens.saturating_sub(seq.generated.len());
             let room = self.engine.state.max_len - self.engine.state.seq_len[seq.slot];
-            if !seq.finished && !seq.is_prefilling() && seq.head_synced && left >= 2 && room > self.spec_k + 1
+            let ready = seq.head_synced || self.dflash();
+            if !seq.finished && !seq.is_prefilling() && ready && left >= 2 && room > self.spec_k + 1
             {
                 self.spec_step(&mut report)?;
                 self.reap(&mut report);
@@ -712,7 +726,8 @@ impl Scheduler {
         let token = *seq.generated.last().expect("decoder has a token");
         let slot = seq.slot;
         let mut emitted: Vec<u32> = Vec::with_capacity(k + 1);
-        let step = self.engine.speculative_step_with(slot, token, k, cols, |_, row| {
+        let dflash = self.engine.dflash.is_some();
+        let pick = |_: usize, row: &mut [f32]| {
             let tok = match seq.hooks.as_mut() {
                 Some(h) => h.sample(row),
                 None => greedy_row(row),
@@ -738,11 +753,16 @@ impl Scheduler {
                 seq.finish = Some(r);
             }
             (tok, seq.finished)
-        })?;
+        };
+        let step = if dflash {
+            self.engine.dflash_step_with(slot, token, k, cols, pick)?
+        } else {
+            self.engine.speculative_step_with(slot, token, k, cols, pick)?
+        };
         self.spec_steps += 1;
         self.spec_accepted += step.accepted as u64;
         report.decoding += 1;
-        report.rows += k + 1;
+        report.rows += step.verified_rows;
         let id = self.live[0].id;
         for t in emitted {
             report.emitted.push((id, t));

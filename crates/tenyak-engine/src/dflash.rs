@@ -1,0 +1,408 @@
+//! DFlash2 block-diffusion drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`).
+//!
+//! A separate 5-layer dense model that proposes `block - 1` tokens in one
+//! forward from the target's hidden states.  What it reads from the trunk is
+//! the hyper-connection pre-mixed **attention input** of layers 20, 24, 28,
+//! 32 and 36 (`target_layer_ids` 19/23/27/31/35 + 1 — SGLang's "capture the
+//! input of layer id+1" convention, measured: every other candidate tensor
+//! collapses the accept length, `docs/RESEARCH-DFLASH2.md`).
+//!
+//! Every trunk forward copies those five `[rows, 2048]` tensors into a tap
+//! buffer, projects them (`hidden_norm(fc(concat))`) and writes each layer's
+//! context K/V into a per-slot ring of `RING` positions.  A draft step then
+//! runs the block `[anchor, MASK x (block-1)]` at positions `l .. l+block`
+//! over that ring (sliding window 2048) and walks the candidate selector.
+//!
+//! Semantics follow SGLang `models/dflash.py` + `speculative/dflash_worker_v2.py`;
+//! `tools/oracle/dflash2_ref.py` is the PyTorch reference.
+
+use std::os::raw::c_void;
+use std::path::Path;
+
+use tenyak_cuda::{dflash as dk, ops, DeviceBuf};
+use tenyak_model::safetensors::ShardHeader;
+
+use crate::Engine;
+
+const H: usize = 2048;
+const NL: usize = 5;
+const QKV: usize = 2560; // 16*128 q + 2*128 k + 2*128 v
+const FF: usize = 6144;
+const RANK: usize = 256;
+const NTAP: usize = 5;
+const MASK_ID: u32 = 248077;
+const THETA: f32 = 1.0e7;
+const EPS: f32 = 1e-6;
+const GROUP: usize = 16;
+pub const WINDOW: usize = 2048;
+/// Ring positions per slot: the window plus room for a verify's rows, so a
+/// verify's (possibly rejected) rows never alias a position still in the
+/// next draft's window.
+const RING: usize = WINDOW + 64;
+/// bf16 per ring position per layer: k heads then v heads (2 x 2 x 128).
+const KVROW: usize = 512;
+pub const MAX_BLOCK: usize = 8;
+const NSPLIT: usize = 8;
+/// The target layers whose attention input is tapped.
+pub const TAP_LAYERS: [usize; NTAP] = [20, 24, 28, 32, 36];
+
+#[derive(Default, Clone, Copy)]
+struct LayerOff {
+    qkv: usize,
+    o: usize,
+    gate: usize,
+    up: usize,
+    down: usize,
+    in_ln: usize,
+    post_ln: usize,
+    q_norm: usize,
+    k_norm: usize,
+    att_base: usize,
+    att_proj: usize,
+    mlp_base: usize,
+    mlp_proj: usize,
+}
+
+pub struct DflashDraft {
+    w: DeviceBuf,
+    lo: [LayerOff; NL],
+    fc: usize,
+    hidden_norm: usize,
+    norm: usize,
+    hproj: usize,
+    pred_cb: usize,
+    succ_cb: usize,
+    kv_all: usize,
+    knorm_all: usize,
+    /// Verify width: the anchor plus `block - 1` proposals.
+    pub block: usize,
+    /// `[slots][NL][RING][KVROW]` bf16.
+    cache: DeviceBuf,
+    slots: usize,
+    // trunk-side context buffers, `[max_rows, ..]`
+    pub(crate) taps: DeviceBuf,
+    ctx_proj: DeviceBuf,
+    ctx_kv: DeviceBuf,
+    pub(crate) max_rows: usize,
+    // draft-step buffers
+    ids: DeviceBuf,
+    anchor: DeviceBuf,
+    x: DeviceBuf,
+    r: DeviceBuf,
+    n: DeviceBuf,
+    n2: DeviceBuf,
+    cproj: DeviceBuf,
+    qkv: DeviceBuf,
+    att: DeviceBuf,
+    g: DeviceBuf,
+    u: DeviceBuf,
+    act: DeviceBuf,
+    logits: DeviceBuf,
+    tk_v: DeviceBuf,
+    tk_i: DeviceBuf,
+    cand_v: DeviceBuf,
+    cand_i: DeviceBuf,
+    hp: DeviceBuf,
+    out: DeviceBuf,
+    ml: DeviceBuf,
+    acc: DeviceBuf,
+    vocab: usize,
+    /// Per draft row of the last `dflash_draft`: the chosen token's softmax
+    /// probability over that row's top 16 logits (an over-estimate of the
+    /// full-vocab probability, used only to decide how much to verify).
+    pub conf: Vec<f32>,
+}
+
+fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
+    DeviceBuf::new(bytes.max(16)).map_err(|e| format!("dflash {what}: cuda {e}"))
+}
+
+impl DflashDraft {
+    /// Load `dir/model.safetensors` and allocate the per-slot rings and the
+    /// tap buffers for forwards of up to `max_rows` rows.
+    pub fn load(dir: &Path, slots: usize, max_rows: usize, vocab: usize, block: usize) -> Result<Self, String> {
+        let block = block.clamp(2, MAX_BLOCK);
+        let path = dir.join("model.safetensors");
+        let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let hdr = ShardHeader::parse(&file)?;
+        let get = |name: &str, numel: usize| -> Result<&[u8], String> {
+            let m = hdr.tensors.get(name).ok_or_else(|| format!("dflash: missing tensor {name}"))?;
+            let b = &file[hdr.data_start + m.start..hdr.data_start + m.end];
+            if b.len() != numel * 2 {
+                return Err(format!("dflash: {name} has {} bytes, expected {}", b.len(), numel * 2));
+            }
+            Ok(b)
+        };
+        // Assemble the device layout on the host: fused qkv per layer, and a
+        // copy of every layer's k|v rows for the context projection.
+        let mut host: Vec<u8> = Vec::with_capacity(file.len() + NL * 512 * H * 2 + (1 << 20));
+        let push = |host: &mut Vec<u8>, parts: &[&[u8]]| -> usize {
+            while host.len() % 256 != 0 {
+                host.push(0);
+            }
+            let off = host.len();
+            for p in parts {
+                host.extend_from_slice(p);
+            }
+            off
+        };
+        let mut lo = [LayerOff::default(); NL];
+        for (l, o) in lo.iter_mut().enumerate() {
+            let p = |s: &str| format!("layers.{l}.{s}");
+            let q = get(&p("self_attn.q_proj.weight"), H * H)?;
+            let k = get(&p("self_attn.k_proj.weight"), 256 * H)?;
+            let v = get(&p("self_attn.v_proj.weight"), 256 * H)?;
+            o.qkv = push(&mut host, &[q, k, v]);
+            o.o = push(&mut host, &[get(&p("self_attn.o_proj.weight"), H * H)?]);
+            o.gate = push(&mut host, &[get(&p("mlp.gate_proj.weight"), FF * H)?]);
+            o.up = push(&mut host, &[get(&p("mlp.up_proj.weight"), FF * H)?]);
+            o.down = push(&mut host, &[get(&p("mlp.down_proj.weight"), H * FF)?]);
+            o.in_ln = push(&mut host, &[get(&p("input_layernorm.weight"), H)?]);
+            o.post_ln = push(&mut host, &[get(&p("post_attention_layernorm.weight"), H)?]);
+            o.q_norm = push(&mut host, &[get(&p("self_attn.q_norm.weight"), 128)?]);
+            o.k_norm = push(&mut host, &[get(&p("self_attn.k_norm.weight"), 128)?]);
+            o.att_base = push(&mut host, &[get(&p("attention_conv.base_kernel"), 4 * H)?]);
+            o.att_proj = push(&mut host, &[get(&p("attention_conv.kernel_projection.weight"), 512 * H)?]);
+            o.mlp_base = push(&mut host, &[get(&p("mlp_conv.base_kernel"), 4 * H)?]);
+            o.mlp_proj = push(&mut host, &[get(&p("mlp_conv.kernel_projection.weight"), 512 * H)?]);
+        }
+        let fc = push(&mut host, &[get("fc.weight", H * NTAP * H)?]);
+        let hidden_norm = push(&mut host, &[get("hidden_norm.weight", H)?]);
+        let norm = push(&mut host, &[get("norm.weight", H)?]);
+        let hproj = push(&mut host, &[get("candidate_selector.hidden_projection.weight", RANK * H)?]);
+        let pred_cb = push(&mut host, &[get("candidate_selector.predecessor_codebook", vocab * RANK)?]);
+        let succ_cb = push(&mut host, &[get("candidate_selector.successor_codebook", vocab * RANK)?]);
+        let mut kv_parts: Vec<&[u8]> = Vec::new();
+        let mut kn_parts: Vec<&[u8]> = Vec::new();
+        for l in 0..NL {
+            kv_parts.push(get(&format!("layers.{l}.self_attn.k_proj.weight"), 256 * H)?);
+            kv_parts.push(get(&format!("layers.{l}.self_attn.v_proj.weight"), 256 * H)?);
+            kn_parts.push(get(&format!("layers.{l}.self_attn.k_norm.weight"), 128)?);
+        }
+        let kv_all = push(&mut host, &kv_parts);
+        let knorm_all = push(&mut host, &kn_parts);
+        let w = dbuf(host.len(), "weights")?;
+        w.copy_from_host(&host).map_err(|e| format!("dflash upload: {e}"))?;
+        drop(host);
+
+        let cache = dbuf(slots * NL * RING * KVROW * 2, "cache")?;
+        cache.zero().map_err(|e| format!("dflash cache zero: {e}"))?;
+        let b = MAX_BLOCK;
+        let (tkv, tki) = dk::topk_scratch_bytes(b);
+        Ok(Self {
+            w,
+            lo,
+            fc,
+            hidden_norm,
+            norm,
+            hproj,
+            pred_cb,
+            succ_cb,
+            kv_all,
+            knorm_all,
+            block,
+            cache,
+            slots,
+            taps: dbuf(max_rows * NTAP * H * 2, "taps")?,
+            ctx_proj: dbuf(max_rows * H * 2, "ctx_proj")?,
+            ctx_kv: dbuf(max_rows * NL * 512 * 2, "ctx_kv")?,
+            max_rows,
+            ids: dbuf(b * 4, "ids")?,
+            anchor: dbuf(4, "anchor")?,
+            x: dbuf(b * H * 2, "x")?,
+            r: dbuf(b * H * 2, "r")?,
+            n: dbuf(b * H * 2, "n")?,
+            n2: dbuf(b * H * 2, "n2")?,
+            cproj: dbuf(b * 512 * 2, "cproj")?,
+            qkv: dbuf(b * QKV * 2, "qkv")?,
+            att: dbuf(b * H * 2, "att")?,
+            g: dbuf(b * FF * 2, "g")?,
+            u: dbuf(b * FF * 2, "u")?,
+            act: dbuf(b * FF * 2, "act")?,
+            logits: dbuf(b * vocab * 2, "logits")?,
+            tk_v: dbuf(tkv, "tk_v")?,
+            tk_i: dbuf(tki, "tk_i")?,
+            cand_v: dbuf(b * 16 * 4, "cand_v")?,
+            cand_i: dbuf(b * 16 * 4, "cand_i")?,
+            hp: dbuf(b * RANK * 2, "hp")?,
+            out: dbuf(b * 4, "out")?,
+            ml: dbuf(b * 16 * NSPLIT * 2 * 4, "ml")?,
+            acc: dbuf(b * 16 * NSPLIT * 128 * 4, "acc")?,
+            vocab,
+            conf: Vec::new(),
+        })
+    }
+
+    fn wp(&self, off: usize) -> *const c_void {
+        unsafe { (self.w.as_ptr() as *const u8).add(off) as *const c_void }
+    }
+
+    fn cache_layer(&self, slot: usize, l: usize) -> *const c_void {
+        unsafe { (self.cache.as_ptr() as *const u8).add(((slot * NL + l) * RING * KVROW) * 2) as *const c_void }
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.w.bytes() + self.slots * NL * RING * KVROW * 2 + self.max_rows * (NTAP * H + H + NL * 512) * 2
+    }
+
+    /// Which tap (0..5) layer `l`'s attention input feeds, if any.
+    pub fn tap_index(l: usize) -> Option<usize> {
+        TAP_LAYERS.iter().position(|&x| x == l)
+    }
+}
+
+impl Engine {
+    /// Load the DFlash2 drafter from `dir`.  Must be called before the first
+    /// forward of any sequence that will speculate with it: the context ring
+    /// is filled by every forward from then on.  Drops captured graphs, which
+    /// do not contain the tap copies.
+    /// `TENYAK_DFLASH=<dir>` (block `TENYAK_DFLASH_BLOCK`, default 8): load the
+    /// drafter if asked.  Call before any sequence is prefilled: the drafter
+    /// reads context the trunk records during every forward.
+    pub fn enable_dflash_from_env(&mut self) -> Result<bool, String> {
+        let Ok(dir) = std::env::var("TENYAK_DFLASH") else { return Ok(false) };
+        let block = std::env::var("TENYAK_DFLASH_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_BLOCK);
+        if !(2..=MAX_BLOCK).contains(&block) || block > self.ws.logits_rows {
+            return Err(format!("TENYAK_DFLASH_BLOCK={block}: must be 2..={MAX_BLOCK} and at most the {} logits rows", self.ws.logits_rows));
+        }
+        self.enable_dflash(Path::new(&dir), block)?;
+        Ok(true)
+    }
+
+    pub fn enable_dflash(&mut self, dir: &Path, block: usize) -> Result<(), String> {
+        let d = DflashDraft::load(dir, self.state.slots, self.ws.max_tokens, self.cfg.vocab_size, block)?;
+        self.dflash = Some(d);
+        self.drop_graphs();
+        Ok(())
+    }
+
+    /// Copy layer `l`'s attention input rows `[r0, t)` into the tap buffer.
+    pub(crate) fn dflash_tap(&self, l: usize, r0: usize, t: usize) -> Result<(), String> {
+        let (Some(df), Some(j)) = (self.dflash.as_ref(), DflashDraft::tap_index(l)) else {
+            return Ok(());
+        };
+        let src = unsafe { (self.ws.mixed.as_ptr() as *const u8).add(r0 * H * 2) } as *const c_void;
+        dk::tap_copy(&self.stream, src, df.taps.as_ptr(), t - r0, H, NTAP, j).map_err(|e| format!("dflash tap: {e}"))
+    }
+
+    /// Project the tapped rows `[r0, t)` and write their context K/V into the
+    /// rings of their slots, at their positions.
+    pub(crate) fn dflash_ctx(&self, r0: usize, t: usize) -> Result<(), String> {
+        let Some(df) = self.dflash.as_ref() else { return Ok(()) };
+        let n = t - r0;
+        if n == 0 {
+            return Ok(());
+        }
+        let s = &self.stream;
+        let e = |m: &'static str| move |c| format!("dflash ctx {m}: {c}");
+        self.lt
+            .gemm_bf16_raw(s, df.taps.as_ptr(), df.wp(df.fc), df.ctx_proj.as_ptr(), n, H, NTAP * H)
+            .map_err(e("fc"))?;
+        ops::rmsnorm(s, df.ctx_proj.as_ptr(), df.wp(df.hidden_norm), df.ctx_proj.as_ptr(), n, H, EPS, false)
+            .map_err(e("norm"))?;
+        self.lt
+            .gemm_bf16_raw(s, df.ctx_proj.as_ptr(), df.wp(df.kv_all), df.ctx_kv.as_ptr(), n, NL * 512, H)
+            .map_err(e("kv"))?;
+        let pos = unsafe { (self.ws.positions.as_ptr() as *const i32).add(r0) };
+        let slot = unsafe { (self.ws.slots.as_ptr() as *const i32).add(r0) };
+        dk::ctx_write(s, df.ctx_kv.as_ptr(), n, NL, df.wp(df.knorm_all), pos, slot, df.cache.as_ptr(), RING, THETA, EPS)
+            .map_err(e("write"))
+    }
+
+    /// Draft `block - 1` tokens after `anchor`, the token at position
+    /// `seq_len[slot]` (not yet run through the trunk), with the lm_head
+    /// restricted to the first `cols` token ids.
+    pub fn dflash_draft(&mut self, slot: usize, anchor: u32, cols: usize) -> Result<Vec<u32>, String> {
+        let df = self.dflash.as_ref().ok_or("dflash is not enabled")?;
+        let a = self.state.seq_len[slot];
+        let b = df.block;
+        let np = b - 1;
+        let cols = cols.clamp(16, df.vocab);
+        let s = &self.stream;
+        let e = |m: &'static str| move |c| format!("dflash draft {m}: {c}");
+        let mut ids = vec![MASK_ID as i32; b];
+        ids[0] = anchor as i32;
+        df.ids.copy_from_host(&ids).map_err(e("ids"))?;
+        df.anchor.copy_from_host(&[anchor as i32]).map_err(e("anchor"))?;
+        let emb = self.store.device_ptr(self.w.embed_tokens)?;
+        ops::gather_rows(s, emb as *const c_void, df.ids.as_ptr(), df.x.as_ptr(), b, H).map_err(e("embed"))?;
+        let gemm = |a_: *const c_void, w_: *const c_void, c_: *mut c_void, m: usize, n: usize, k: usize, what: &'static str| {
+            self.lt.gemm_bf16_raw(s, a_, w_, c_, m, n, k).map_err(e(what))
+        };
+        let hb = b * H;
+        for l in 0..NL {
+            let o = df.lo[l];
+            // residual stream: R = X (layer 0) or X + R; N = rms(R)
+            if l == 0 {
+                tenyak_cuda::memcpy_async(df.r.as_ptr(), df.x.as_ptr(), hb * 2, 3, s)
+                    .map_err(e("copy"))?;
+            } else {
+                ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
+            }
+            ops::rmsnorm(s, df.r.as_ptr(), df.wp(o.in_ln), df.n.as_ptr(), b, H, EPS, false).map_err(e("in_ln"))?;
+            // attention, wrapped in the grouped conv
+            gemm(df.n.as_ptr(), df.wp(o.att_proj), df.cproj.as_ptr(), b, 512, H, "att proj")?;
+            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 0, df.wp(o.att_base), df.n2.as_ptr(), b, b, H, GROUP).map_err(e("conv"))?;
+            gemm(df.n2.as_ptr(), df.wp(o.qkv), df.qkv.as_ptr(), b, QKV, H, "qkv")?;
+            dk::qk_norm_rope(s, df.qkv.as_ptr(), b, QKV, df.wp(o.q_norm), df.wp(o.k_norm), a, THETA, EPS).map_err(e("qk"))?;
+            dk::attn(s, df.qkv.as_ptr(), QKV, df.cache_layer(slot, l), RING, a, b, WINDOW, NSPLIT, df.ml.as_ptr(), df.acc.as_ptr(), df.att.as_ptr())
+                .map_err(e("attn"))?;
+            gemm(df.att.as_ptr(), df.wp(o.o), df.n2.as_ptr(), b, H, H, "o")?;
+            let att_out_base = unsafe { (df.wp(o.att_base) as *const u8).add(2 * H * 2) } as *const c_void;
+            dk::conv(s, df.n2.as_ptr(), df.cproj.as_ptr(), 1, att_out_base, df.x.as_ptr(), b, b, H, GROUP).map_err(e("conv"))?;
+            ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
+            ops::rmsnorm(s, df.r.as_ptr(), df.wp(o.post_ln), df.n.as_ptr(), b, H, EPS, false).map_err(e("post_ln"))?;
+            // MLP, wrapped in the grouped conv
+            gemm(df.n.as_ptr(), df.wp(o.mlp_proj), df.cproj.as_ptr(), b, 512, H, "mlp proj")?;
+            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 0, df.wp(o.mlp_base), df.n2.as_ptr(), b, b, H, GROUP).map_err(e("conv"))?;
+            gemm(df.n2.as_ptr(), df.wp(o.gate), df.g.as_ptr(), b, FF, H, "gate")?;
+            gemm(df.n2.as_ptr(), df.wp(o.up), df.u.as_ptr(), b, FF, H, "up")?;
+            ops::silu_mul(s, df.g.as_ptr(), df.u.as_ptr(), df.act.as_ptr(), b * FF).map_err(e("silu"))?;
+            gemm(df.act.as_ptr(), df.wp(o.down), df.n.as_ptr(), b, H, FF, "down")?;
+            let mlp_out_base = unsafe { (df.wp(o.mlp_base) as *const u8).add(2 * H * 2) } as *const c_void;
+            dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 1, mlp_out_base, df.x.as_ptr(), b, b, H, GROUP).map_err(e("conv"))?;
+        }
+        ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
+        ops::rmsnorm(s, df.r.as_ptr(), df.wp(df.norm), df.n.as_ptr(), b, H, EPS, false).map_err(e("norm"))?;
+        // proposals from rows 1..b
+        let rows1 = unsafe { (df.n.as_ptr() as *const u8).add(H * 2) } as *const c_void;
+        let head = self.store.device_ptr(self.w.lm_head)?;
+        gemm(rows1, head as *const c_void, df.logits.as_ptr(), np, cols, H, "lm_head")?;
+        dk::topk16(s, df.logits.as_ptr(), np, cols, cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.cand_v.as_ptr() as *mut f32, df.cand_i.as_ptr() as *mut i32)
+            .map_err(e("topk"))?;
+        gemm(rows1, df.wp(df.hproj), df.hp.as_ptr(), np, RANK, H, "hproj")?;
+        dk::select(
+            s,
+            df.cand_i.as_ptr() as *const i32,
+            df.cand_v.as_ptr() as *const f32,
+            df.hp.as_ptr(),
+            df.wp(df.pred_cb),
+            df.wp(df.succ_cb),
+            RANK,
+            np,
+            df.anchor.as_ptr() as *const i32,
+            df.out.as_ptr() as *mut i32,
+        )
+        .map_err(e("select"))?;
+        let mut out = vec![0i32; np];
+        let mut cv = vec![0f32; np * 16];
+        let mut ci = vec![0i32; np * 16];
+        s.sync().map_err(e("sync"))?;
+        df.out.copy_to_host(&mut out[..]).map_err(e("d2h"))?;
+        df.cand_v.copy_to_host(&mut cv[..]).map_err(e("d2h"))?;
+        df.cand_i.copy_to_host(&mut ci[..]).map_err(e("d2h"))?;
+        let conf = (0..np)
+            .map(|r| {
+                let v = &cv[r * 16..r * 16 + 16];
+                let m = v[0];
+                let z: f32 = v.iter().map(|x| (x - m).exp()).sum();
+                match ci[r * 16..r * 16 + 16].iter().position(|&t| t == out[r]) {
+                    Some(j) => (v[j] - m).exp() / z,
+                    None => 0.0,
+                }
+            })
+            .collect();
+        self.dflash.as_mut().unwrap().conf = conf;
+        Ok(out.into_iter().map(|x| x as u32).collect())
+    }
+}

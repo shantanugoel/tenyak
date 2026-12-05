@@ -40,7 +40,8 @@ fn main() {
     let budget: usize = arg(&args, "--budget").and_then(|v| v.parse().ok()).unwrap_or(8192);
     let max_len = prompt.len() + decode + 16;
 
-    let engine = Engine::new(dir, budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
+    let mut engine = Engine::new(dir, budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
+    engine.enable_dflash_from_env().expect("dflash");
     let mut sched = Scheduler::new(engine, budget, budget).expect("scheduler");
     println!(
         "prompt {} tokens, decode {decode}, speculative k={}",
@@ -87,6 +88,17 @@ fn main() {
             None => first = Some(out),
             Some(f) if *f != out => println!("  note: pass {pass} output differs from pass 1"),
             _ => {}
+        }
+    }
+    if let (Some(f), Some(p)) = (&first, arg(&args, "--save")) {
+        std::fs::write(&p, f.iter().map(|t| t.to_string()).collect::<Vec<_>>().join("\n")).unwrap();
+    }
+    if let (Some(f), Some(p)) = (&first, arg(&args, "--cmp")) {
+        let r: Vec<u32> = std::fs::read_to_string(&p).unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
+        let n = r.len().min(f.len());
+        match (0..n).find(|&i| r[i] != f[i]) {
+            None => println!("identical to {p} over {n} tokens"),
+            Some(i) => println!("DIFFERS from {p} at token {i} of {n}: {} vs {}", f[i], r[i]),
         }
     }
     if let Some(f) = first {

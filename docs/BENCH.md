@@ -56,7 +56,7 @@ GEMV's weight prefetch, which is why removing one no longer moves the number:
 measure a decode change with `TENYAK_PDL=0` (`tmp/prof/decprof.sh`) to see its
 standalone cost, and with PDL on to see whether it matters.
 
-### Speculative decoding (MTP head, k=1) — now on by default
+### Speculative decoding (MTP head, k=1) — on by default when DFlash2 is not loaded
 
 `schedbench`, 8k context, the request's own sampler picks each committed token
 (output identical to plain decoding):
@@ -75,6 +75,56 @@ skinny GEMM covers M ≤ 12 so a verify reads each weight once, the fused MoE
 path covers T ≤ 16, the draft `lm_head` is restricted to a per-request draft
 vocabulary, and the head's fill is off the TTFT path. `TENYAK_SPEC_K=0` turns
 it off.
+
+### Speculative decoding with the DFlash2 drafter — opt-in, 1.67× plain
+
+`TENYAK_DFLASH=models/dflash2` (the `RadixArk/Qwen4-35B-A3B-Dflash2`
+checkpoint, 0.74 GiB) replaces the MTP head as the drafter: one forward of a
+5-layer dense model proposes up to 7 tokens from target hidden states tapped
+at layers 20/24/28/32/36 (`docs/RESEARCH-DFLASH2.md`). `schedbench`, 256
+generated tokens after a chat-templated prompt (`tmp/chat/*.ids`), greedy,
+every run **token-for-token identical to plain decoding** (`--cmp`):
+
+| prompt | plain | MTP k=1 | **DFlash2** (block 8, τ 0.3) | tokens / step | vs plain | vs MTP |
+|---|---|---|---|---|---|---|
+| write (prose) | 31.49 | 23.46 | **21.60** | 2.24 | 1.46× | 1.09× |
+| explain | 31.52 | 24.37 | **21.38** | 2.52 | 1.47× | 1.14× |
+| code | 31.52 | 22.71 | **14.97** | 3.75 | 2.11× | 1.52× |
+| analyze | 31.54 | 24.32 | **19.77** | 2.52 | 1.60× | 1.23× |
+| math | 31.52 | 21.36 | **12.96** | 4.70 | 2.43× | 1.65× |
+| Chinese | 31.61 | 24.79 | **20.53** | 2.58 | 1.54× | 1.21× |
+| 7k-token document | 31.98 | 23.61 | **21.33** | 2.52 | 1.50× | 1.11× |
+| **mean** | 31.60 | 23.52 | **18.93** | | **1.67×** | **1.24×** |
+
+(MTP k=1 for explain/code/analyze/zh/longdoc is from the run before the small
+hyper-connection kernel was rewritten; plain moved by ≤ 0.2 ms with it.)
+
+How the step is spent: the draft is ~3.8 ms (5 layers at M ≤ 8, the target
+`lm_head` over a 65,536-column draft vocabulary, top-16 + the rank-256
+candidate selector); the verify is ~32 ms + **~7.7 ms per extra row** on real
+text — distinct tokens route to distinct experts, so a verify row costs most
+of a MoE layer's expert reads (`specprobe`'s consecutive token ids share
+experts and underestimate this by ~2×). That cost is why the drafter's own
+confidence decides how much is verified: the draft is cut where the running
+product of the chosen tokens' top-16 softmax probabilities drops below
+`TENYAK_DF_TAU` (default 0.3). Untruncated, block 4–5 was best and prose lost
+to MTP (write 26.4, analyze 30.0 ms/token); with τ 0.3 block 8 is best
+everywhere. τ 0.15–0.5 are within ~1 ms of each other.
+
+**Exactness needed one fix.** Before it, every DFlash run diverged from plain
+decoding somewhere (token 3–214) — and so did MTP with k=3. The cause was the
+hyper-connection mix: calls of 1–2 rows took the fused small kernels, 3+ rows
+the unfused cuBLASLt path, which rounds differently, so a verify of ≥ 3 rows
+could flip a near-tie (top-2 logit gaps of 0.125–0.375 at the flips). The
+small kernels now take up to 8 rows (`TENYAK_HC_SMALL_MAX_T`, default 8) and
+compute every row the same way whatever the row count; `rowinv` checks that
+row i of a T-row forward is bit-identical to the i-th of T one-row forwards
+(T = 3 and 8: every capture and every logit identical; with the old default
+the first difference is `hc.2.mlp_mixed`). The small down kernel was rewritten
+for this (one pass, the per-stream RMS taken from `hc_post_stats` instead of
+recomputed, no shared copy of the rows — at T ≥ 4 that 64 KB copy had cut it
+to one block per SM): T=8 0.097 → 0.051 ms, T=1 0.022 → 0.018 ms
+(`hccheck --t N --bench 50`), and plain decoding is bit-identical to before.
 
 ### Prefill
 

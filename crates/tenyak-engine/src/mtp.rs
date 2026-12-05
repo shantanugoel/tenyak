@@ -373,6 +373,8 @@ pub struct SpecStep {
     /// The tokens this step commits: the accepted drafts, then the bonus
     /// token the trunk sampled from the first rejected position.
     pub tokens: Vec<u32>,
+    /// Rows the verify forward ran (the drafts plus the token before them).
+    pub verified_rows: usize,
 }
 
 /// Where one speculative step's wall clock went.
@@ -936,19 +938,10 @@ impl Engine {
         token: u32,
         k: usize,
         draft_cols: usize,
-        mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
+        pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
         if self.mtp.is_none() {
             return Err("this checkpoint has no MTP head".into());
-        }
-        let l = self.state.seq_len[slot];
-        let v = self.cfg.vocab_size;
-        if self.ws.logits_rows < k + 1 {
-            return Err(format!(
-                "the engine was built with {} logits rows, but a speculative step with k={k} needs {}",
-                self.ws.logits_rows,
-                k + 1
-            ));
         }
         {
             let mtp = self.mtp.as_ref().unwrap();
@@ -966,6 +959,66 @@ impl Engine {
         let drafts = self.mtp_draft_cols(slot, token, k, draft_cols)?;
         self.stream.sync().map_err(|e| format!("sync: {e}"))?;
         let draft_s = t_draft.elapsed().as_secs_f64();
+        self.spec_verify(slot, token, drafts, draft_s, true, pick)
+    }
+
+    /// A speculative step drafted by the DFlash2 drafter (see
+    /// [`Engine::enable_dflash`]): `block - 1` tokens in one draft forward,
+    /// verified, accepted and rolled back exactly like
+    /// [`Engine::speculative_step_with`].
+    pub fn dflash_step_with(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_k: usize,
+        draft_cols: usize,
+        pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<SpecStep, String> {
+        let t_draft = std::time::Instant::now();
+        let mut drafts = self.dflash_draft(slot, token, draft_cols)?;
+        drafts.truncate(max_k.max(1));
+        // verify only the prefix the drafter is confident in: every extra
+        // verify row costs most of a MoE layer's expert reads
+        let tau = dflash_tau();
+        if tau > 0.0 {
+            let conf = &self.dflash.as_ref().unwrap().conf;
+            let mut c = 1.0f32;
+            let mut keep = 0;
+            while keep < drafts.len() {
+                c *= conf[keep];
+                if c < tau {
+                    break;
+                }
+                keep += 1;
+            }
+            drafts.truncate(keep.max(1));
+        }
+        let draft_s = t_draft.elapsed().as_secs_f64();
+        self.spec_verify(slot, token, drafts, draft_s, false, pick)
+    }
+
+    /// Verify `drafts` after `token`, commit the accepted prefix plus the
+    /// bonus token, and roll the trunk back past a rejection.  `mtp` keeps
+    /// the MTP head's rows in step with the trunk.
+    fn spec_verify(
+        &mut self,
+        slot: usize,
+        token: u32,
+        drafts: Vec<u32>,
+        draft_s: f64,
+        mtp: bool,
+        mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<SpecStep, String> {
+        let k = drafts.len();
+        let l = self.state.seq_len[slot];
+        let v = self.cfg.vocab_size;
+        if self.ws.logits_rows < k + 1 {
+            return Err(format!(
+                "the engine was built with {} logits rows, but a speculative step with k={k} needs {}",
+                self.ws.logits_rows,
+                k + 1
+            ));
+        }
 
         // ---- verify ------------------------------------------------------
         let mut toks = Vec::with_capacity(k + 1);
@@ -1013,7 +1066,7 @@ impl Engine {
                 t.verify_s += verify_s;
                 t.steps += 1;
             }
-            return Ok(SpecStep { accepted, tokens: out });
+            return Ok(SpecStep { accepted, tokens: out, verified_rows: k + 1 });
         }
 
         // ---- roll back ----------------------------------------------------
@@ -1045,10 +1098,12 @@ impl Engine {
             // written from the rejected draft tokens.  The head's indexer
             // bookkeeping is rewound to the last good row, so the next row
             // can be written as if it had never been.
-            let mtp = self.mtp.as_mut().unwrap();
-            let st = mtp.slot_state(slot);
-            mtp.load_snapshot(slot, l + accepted - 1, &st, &self.stream)?;
-            mtp.rows[slot] = l + accepted;
+            if mtp {
+                let head = self.mtp.as_mut().unwrap();
+                let st = head.slot_state(slot);
+                head.load_snapshot(slot, l + accepted - 1, &st, &self.stream)?;
+                head.rows[slot] = l + accepted;
+            }
         }
         let rollback_s = t_roll.elapsed().as_secs_f64();
 
@@ -1061,7 +1116,9 @@ impl Engine {
         // The head's rows up to the new sequence length can now be filled with
         // the trunk's hidden state; the rows the draft already wrote stay.
         let t_sync = std::time::Instant::now();
-        self.mtp_sync(slot, &kept, bonus)?;
+        if mtp {
+            self.mtp_sync(slot, &kept, bonus)?;
+        }
         self.stream.sync().map_err(|e| format!("sync: {e}"))?;
         let sync_s = t_sync.elapsed().as_secs_f64();
 
@@ -1077,6 +1134,7 @@ impl Engine {
         Ok(SpecStep {
             accepted,
             tokens: out,
+            verified_rows: k + 1,
         })
     }
 
@@ -1280,4 +1338,13 @@ impl SpecRecord {
             + self.n_qsa * self.rows * 2 * self.idx_w;
         self.at(base + pi * self.rows * 2 * self.hdim)
     }
+}
+
+/// `TENYAK_DF_TAU` (default 0.3): verify a DFlash draft only while the
+/// running product of its per-token confidences stays at or above this
+/// (0 = verify the whole block).  Each extra verify row costs ~7-8 ms of
+/// expert reads on real text, so a long unlikely tail is not worth checking.
+fn dflash_tau() -> f32 {
+    static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("TENYAK_DF_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3))
 }

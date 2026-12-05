@@ -188,12 +188,33 @@ must be ≤ 512. **`forwardcheck` does not reach the tensor-core QSA path**
 (its prompts are shorter than 64 rows); the QSA self-checks below are how that
 path is validated.
 
+**Speculative decoding must stay bit-identical to plain decoding.** A verify
+runs T rows in one forward; every kernel on that path must compute row i the
+same way it would in a one-row forward, or a near-tie flips. Check with
+`rowinv` (row i of a T-row forward vs the i-th of T one-row forwards, every
+capture and the logits) and end to end with `schedbench --save` (k=0) then
+`--cmp` (speculative), on chat prompts — `tmp/chat/*.ids`, scripts
+`tmp/chat/sched2.sh`:
+
+```bash
+tools/gpu ./target/release/rowinv models/qwen4-35b-a3b --prompt tmp/chat/math.ids --cont tmp/chat/math.sched0 --skip 148 --t 8
+TENYAK_SPEC_K=0 ./target/release/schedbench M --prompt P --len N --decode 256 --save ref.txt
+TENYAK_DFLASH=models/dflash2 ./target/release/schedbench M --prompt P --len N --decode 256 --cmp ref.txt
+```
+
+Do not measure acceptance on raw-text greedy continuations: they fall into
+repetition loops that any drafter predicts, which is how DFlash2's first
+accept lengths came out ~1 token/step too high.
+
 ## Knobs
 
 | variable | default | effect |
 |---|---|---|
-| `TENYAK_SPEC_K` | 1 | MTP draft length in the scheduler; 0 = off, max 4 |
+| `TENYAK_SPEC_K` | 1 | MTP draft length in the scheduler; 0 = speculation off (MTP or DFlash2), max 7 |
 | `TENYAK_MTP_DRAFT_VOCAB` | per-request | force the draft `lm_head` column count |
+| `TENYAK_DFLASH=<dir>` | off | load the DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`); speculative steps then draft with it instead of the MTP head |
+| `TENYAK_DFLASH_BLOCK` | 8 | DFlash2 block length (drafts up to block − 1 tokens), 2..8 |
+| `TENYAK_DF_TAU` | 0.3 | verify a DFlash2 draft only while the product of its tokens' confidences stays ≥ this; 0 verifies the whole block |
 | `TENYAK_SPEC_REPLAY` | replay | `forward` undoes a rejected draft with a full trunk forward (slow; control) |
 | `TENYAK_PDL` | on | `0` launches without programmatic dependent launch |
 | `TENYAK_GRAPH_MAX_T` | 64 | largest row count replayed as a CUDA graph |
@@ -201,6 +222,7 @@ path is validated.
 | `TENYAK_MOE_DECODE_MAX_T` | 16 | largest T on the fused small-T MoE path |
 | `TENYAK_MOE_PIPE_MIN_T` | 256 | smallest T on the pipelined grouped MoE GEMM |
 | `TENYAK_HC_FUSED_MIN_T` | 512 | smallest T on the fused hyper-connection kernels |
+| `TENYAK_HC_SMALL_MAX_T` | 8 | largest T on the decode-sized hyper-connection kernels. Below 8 a speculative verify of more rows goes through the unfused path, rounds differently, and stops being bit-identical to plain decoding |
 | `TENYAK_HOLD` | on | `0` ignores a running weight holder |
 | `TENYAK_STAGED` | direct | weight promotion: `direct` (O_DIRECT → pinned → DMA), `buffered`, `0` (plain memcpy) |
 | `TENYAK_SLICED` | on | `0` promotes stacked expert tensors whole instead of per expert |

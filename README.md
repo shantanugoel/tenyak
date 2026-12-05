@@ -17,7 +17,8 @@ hyper-connections, and an MTP head the reference implementation ignores.
 | | |
 |---|---|
 | decode, 8k / 64k / 128k context | **32.0 / 33.4 / 34.4 ms/token** (floor ~28.3: 6.6 GB of weights per token) |
-| decode with the MTP head, k=1 (default), prose / code | **24.2 / 24.3 ms/token** (1.32× / 1.31×) |
+| decode with the MTP head, k=1 (default), 7 chat prompts | **23.5 ms/token** mean (1.34×) |
+| decode with the DFlash2 drafter (`TENYAK_DFLASH`), 7 chat prompts | **18.9 ms/token** mean (1.67×): prose 21.4–21.6, code 15.0, math 13.0 |
 | prefill, 8192-token chunks, 8k / 64k / 128k | **4,700 / 4,973 / 4,672 tok/s** |
 | cold boot, 8-token prompt | **3.67 s** process wall |
 | warm boot via `tenyak-hold`, 8-token / 8192-token prompt | **1.61 s / 3.8 s** process wall |
@@ -95,6 +96,10 @@ The holder takes 67.7 GiB while it runs; kill it by PID to release it.
 Speculative decoding with the checkpoint's MTP head is on by default for a
 single live request (`TENYAK_SPEC_K=0` turns it off); every committed token is
 still chosen by the request's own sampler, so the output is unchanged.
+Faster: download `RadixArk/Qwen4-35B-A3B-Dflash2` (0.74 GiB) and set
+`TENYAK_DFLASH=<its dir>` — the DFlash2 drafter then replaces the MTP head,
+1.24× faster than it on average and still token-for-token identical to plain
+decoding.
 
 OpenAI-compatible: `/v1/chat/completions` (SSE streaming and non-streaming),
 `/v1/completions`, `/v1/models`, `/health`. A request that omits a sampling

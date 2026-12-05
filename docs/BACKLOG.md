@@ -21,7 +21,8 @@ beaten.
 | | measured | floor | gap | status |
 |---|---|---|---|---|
 | decode, 1 stream, 8k–128k | 32.0–34.4 ms/token | 28.3 ms (6.6 GB/token at 233 GB/s) | 1.13–1.22× | near floor |
-| decode with MTP k=1 (prose) | 24.2 ms/token | — | 1.32× over plain decode | on by default |
+| decode with MTP k=1 (prose) | 23.5–24.4 ms/token | — | 1.30–1.34× over plain decode | on by default |
+| decode with DFlash2 (`TENYAK_DFLASH`), 7 chat prompts | 18.9 ms/token mean (13.0–21.6) | — | 1.67× plain, 1.24× MTP | opt-in, exact |
 | prefill, 8192-row chunk | 4,700–4,970 tok/s | ~1.0 s/chunk (MoE + dense GEMMs at their roofs) | ~1.5× | see 0.1 |
 | cold boot, 8-token prompt | 3.67 s process wall | disk | — | partial expert residency |
 | cold boot, 2048-token prompt | 7.8 s first forward | 6.3 s (64 GB at 10.8 GB/s) | 1.24× | disk-bound |
@@ -51,19 +52,29 @@ in 99 KB smem), MoE down-weight L2 prefetch (all variants), GDN chunk2 at
 At 1.13× of the weight-read floor. Under PDL, short kernels hide underneath
 the next GEMV's prefetch, so fusing them gives nothing measurable: the
 remaining gap is GEMV efficiency (skinny GEMM, MoE gather) and the few
-serialising launches. The real decode lever left is speculation (0.3).
+serialising launches. The real decode lever is speculation (0.3).
 
-### 0.3 Speculation: DFlash2
+### 0.3 Speculation: DFlash2 — done (opt-in), what is left
 
-MTP k=1 gives 1.32× on prose. `RadixArk/Qwen4-35B-A3B-Dflash2` drafts 7 tokens
-in one forward of a 0.74 GiB dense model and claims AL 3.0 (greedy) on
-MT-Bench against an NVFP4 target. **Measure its acceptance against our BF16
-target on our own text before integrating** — `docs/RESEARCH-DFLASH2.md` §6
-lists what is unknown, the main one being which tensor is tapped at target
-layers 19/23/27/31/35 (the reference capture was in a private fork). Break-even
-on our cost model is roughly AL ≥ 2.6 at block 4 with replay rollback; a k=1
-verify already costs ~1.2× a decode step and a 5–8-row verify is still cheap
-because the skinny GEMM covers M ≤ 12 and the fused MoE path T ≤ 16.
+Integrated and exact: 18.9 ms/token mean over 7 chat prompts (1.67× plain,
+1.24× MTP k=1); `docs/BENCH.md` has the table. Left, roughly in order of value:
+
+* **Make it the default when the checkpoint is present.** It is opt-in only
+  because it is a separate 0.74 GiB download; nothing measured argues for MTP
+  over it.
+* **Verify rows are the cost.** A step is ~32 ms + ~7.7 ms per extra verify
+  row (expert reads; distinct tokens route to distinct experts) + ~3.8 ms
+  draft. Ideas: a better stopping rule than the top-16 confidence product
+  (it over-estimates the full-vocab probability), or a learned/empirical
+  per-position acceptance model; cheaper extra MoE rows would help every
+  speculative path.
+* **Draft cost** (~3.8 ms): the target `lm_head` over the draft vocabulary is
+  most of it. A smaller draft vocabulary on prose, or a CUDA graph over the
+  5 layers, would shave ~1–2 ms/step.
+* **Sampling:** acceptance is "sampled token equals the draft" (exact but
+  conservative). Rejection sampling against the drafter's distribution would
+  accept more at temperature > 0.
+* **Only single-stream**, like MTP.
 
 ### 0.4 Boot
 

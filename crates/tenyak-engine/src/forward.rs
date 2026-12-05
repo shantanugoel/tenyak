@@ -173,6 +173,8 @@ pub struct Engine {
     cap_slot: usize,
     /// The MTP head, when the checkpoint has one.
     pub mtp: Option<crate::mtp::MtpHead>,
+    /// The DFlash2 drafter, if enabled ([`Engine::enable_dflash`]).
+    pub dflash: Option<crate::dflash::DflashDraft>,
     /// Per slot: how many rows the last forward covered.
     pub last_rows: Vec<usize>,
     /// The buffer a speculative step's state snapshot is taken in.  It is
@@ -459,6 +461,7 @@ impl Engine {
             vision_out: None,
             spec_timing: None,
             spec_rec: None,
+            dflash: None,
             recording: false,
         })
     }
@@ -1094,6 +1097,9 @@ impl Engine {
 
         let t0 = std::time::Instant::now();
         self.mark("embed", &t0);
+        // The DFlash2 context ring only needs a sequence's last WINDOW
+        // positions; a single-sequence call keeps just those rows.
+        let dflash_r0 = if groups.len() == 1 { t.saturating_sub(crate::dflash::WINDOW) } else { 0 };
         // ---- layers ----------------------------------------------------
         let mut gi = 0usize; // DeltaNet layer index
         let mut qi = 0usize; // QSA layer index
@@ -1131,6 +1137,9 @@ impl Engine {
             // live here — the next hyper-connection call is the MLP one — so
             // capture them to bisect a mismatch against upstream stage by stage.
             self.cap(&format!("hc.{l}.attn_mixed"), self.ws.mixed.as_ptr(), t * h);
+            if self.dflash.is_some() {
+                self.dflash_tap(l, dflash_r0, t)?;
+            }
             self.cap(&format!("hc.{l}.attn_low"), self.ws.lowrank.as_ptr(), t * low);
             // the fused path never materialises these
             if !crate::hc::fused(t, h, hc, low) && !crate::hc::small(t, h, hc, low) {
@@ -1219,6 +1228,10 @@ impl Engine {
                 self.mark("stopping early (TENYAK_MAX_LAYERS)", &t0);
                 return Ok(true);
             }
+        }
+
+        if self.dflash.is_some() {
+            self.dflash_ctx(dflash_r0, t)?;
         }
 
         // ---- final mixer + head ----------------------------------------
@@ -1979,6 +1992,11 @@ impl Engine {
     }
 
     /// Make sure the record holds `rows` rows.
+    /// Forget every captured graph (they are re-captured on demand).
+    pub(crate) fn drop_graphs(&mut self) {
+        self.graphs.clear();
+    }
+
     pub(crate) fn ensure_spec_record(&mut self, rows: usize) -> Result<(), String> {
         if self.spec_rec.as_ref().map(|r| r.rows >= rows).unwrap_or(false) {
             return Ok(());

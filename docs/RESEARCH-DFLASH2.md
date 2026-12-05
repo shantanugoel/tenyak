@@ -1,6 +1,6 @@
 # `RadixArk/Qwen4-35B-A3B-Dflash2` — what it is, whether the 4.x claim survives, and whether we should use it
 
-Status: **research only. Nothing was run on the GPU and no engine code was touched.**
+Status: **integrated (opt-in, `TENYAK_DFLASH`); see the update at the top of §0.** The rest of this document is the original pre-measurement research and is kept for its reasoning — its cost model and projections are superseded.
 Every claim below is tagged **[V]** (read in a primary source, URL given) or
 **[I]** (inferred). Numbers computed here are marked **[C]**.
 
@@ -8,31 +8,46 @@ Every claim below is tagged **[V]** (read in a primary source, URL given) or
 
 ## 0. Verdict
 
-> **Update 2026-12-05 — measured on our BF16 target (supersedes §0.3 and §6.1/6.4).**
-> The tap is the **hyper-connection pre-mixed attention input of layer L+1**
-> (`hc.{L+1}.attn_mixed` in our captures, i.e. what layer L+1's attention block
-> consumes) for L in 19/23/27/31/35 — SGLang's usual "capture the input of layer
-> id+1" convention, applied after the HC pre-mix. Found empirically: of seven
-> candidates (stream mean/sum of the layer output or input, single streams,
-> the layer's own attn/mlp mix, the next layer's attn mix) only this one gives a
-> sane acceptance; every other one collapses to AL 1.2–1.6 with zero acceptance
-> past slot 4. Reference forward: `tmp/dflash/al.py` (written from SGLang
-> `models/dflash.py` + `speculative/dflash_worker_v2.py`), taps dumped by
-> `dflashdump` (`TENYAK_CAP_ONLY` capture filter), greedy, 768 generated tokens
-> per prompt, step chain replayed exactly (anchor p -> p + accepted + 1):
+> **Update 2026-12-05 (2) — integrated, measured end to end. Supersedes the
+> first update and §0.3, §3 and §6.1/6.4.** `TENYAK_DFLASH=models/dflash2`
+> turns it on (`crates/tenyak-engine/src/dflash.rs`, `kernels/tenyak_dflash.cu`).
+> Through the scheduler, 256 greedy tokens after chat-templated prompts, every
+> output identical to plain decoding: **18.93 ms/token mean over 7 prompts,
+> against 31.60 plain and 23.52 for MTP k=1 — 1.67× plain, 1.24× MTP**; prose
+> 21.4–21.6, Chinese 20.5, code 15.0, math 13.0. Table and method in
+> `docs/BENCH.md` "Speculative decoding with the DFlash2 drafter".
 >
-> | prompt | AL block 2 / 3 / 4 / 5 / 6 / 8 | slot-1 acceptance |
-> |---|---|---|
-> | English prose, 8k context | 1.77 / 2.33 / 2.71 / 2.95 / 3.13 / **3.27** | 0.79 |
-> | code, 8k context | 1.77 / 2.33 / 2.68 / 3.07 / 3.25 / **3.51** | 0.81 |
-> | Chinese, 431 tokens | 1.56 / 1.81 / 2.02 / 2.10 / 2.14 / **2.17** | 0.61 |
+> **The tap** is the hyper-connection pre-mixed attention input of layer L+1
+> (`hc.{L+1}.attn_mixed`) for L in 19/23/27/31/35 — SGLang's "capture the
+> input of layer id+1" convention applied after the HC pre-mix. Found
+> empirically (of seven candidates only this one gives a sane acceptance) and
+> confirmed by SGLang PR #55182. The CUDA drafter matches the Python reference
+> (`tmp/dflash/al.py`) token for token on the first anchors and in mean
+> acceptance over 64 anchors.
 >
-> (MT-Bench greedy on the card: 3.008.) Verify cost on our engine at 8k context
-> (`specprobe`): T=1 32.2 ms, 2 38.5, 3 45.1, 4 48.7, 5 52.7, 6 56.2, 7 62.7,
-> 8 68.0. With a ~3–7 ms draft that projects to ~19–21 ms/token at block 4–6
-> on prose and code, against 24.2 for MTP k=1 and 32.0 for plain decode —
-> **worth integrating**; block 8 is past the optimum.
-
+> **Corrections to the first update.** Its accept lengths (prose 3.27, code
+> 3.51 at block 8) were inflated: greedy raw-text continuations fall into
+> repetition loops that any drafter predicts perfectly — the first 256 anchors
+> of the "prose" run accepted ~1.1–1.2 tokens. On chat prompts, block 5–8
+> give 2.2–2.6 tokens/step on prose and 3.3–5.0 on code/math. Its
+> verify costs (from `specprobe`, consecutive token ids) were ~2× too
+> optimistic per row: on real text each extra verify row costs ~7.7 ms
+> because distinct tokens read distinct experts. Untruncated, DFlash2 lost to
+> MTP k=1 on prose.
+>
+> **What made it win:** (1) verify only the confident prefix — the draft is
+> cut where the running product of the chosen tokens' top-16 softmax
+> probabilities drops below `TENYAK_DF_TAU` (default 0.3), so a step verifies
+> ~3 rows on prose and ~5–8 on code/math; (2) the scheduler path (logits
+> sampled per row, no 8 MB logits copy back per step). **Exactness** needed the
+> hyper-connection small kernels to cover verifies of up to 8 rows (they used
+> to stop at 2, and the unfused 3+-row path flipped near-ties); see BENCH.
+> Draft ~3.8 ms; rollback replay ~1.4 ms; τ in 0.15–0.5 is flat.
+>
+> Not done: sampling-time acceptance is the trunk sampler's own (a draft is
+> kept only if the sampled token equals it), which is exact but accepts less
+> than rejection sampling against the drafter's distribution would; the
+> drafter runs only for a single live sequence, like MTP.
 
 **1. It is not an MTP head. It is a separate 395 M-parameter block-diffusion draft
 model.** `DFlash2DraftModel`: 5 dense causal GQA layers + grouped dynamic

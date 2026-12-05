@@ -1,5 +1,6 @@
 //! tenyak-engine: forward pass, decode loop and scheduler for Qwen4-35B-A3B.
 
+pub mod dflash;
 pub mod forward;
 pub mod mtp;
 pub mod pick;

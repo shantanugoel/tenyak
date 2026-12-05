@@ -7,6 +7,7 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 
+pub mod dflash;
 pub mod kernels;
 pub mod nvfp4;
 pub mod ops;
