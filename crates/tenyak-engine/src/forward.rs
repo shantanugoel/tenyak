@@ -1867,38 +1867,9 @@ impl Engine {
             tenyak_cuda::memset(self.moe_ws.as_ptr(), 0, self.moe_ws.bytes())
                 .map_err(|e| format!("zero moe_ws: {e}"))?;
         }
-        kernels::moe_experts(
-            s,
-            ws.mixed.as_ptr() as *const c_void,
-            ws.route_w_bf16.as_ptr() as *const c_void,
-            ws.route_idx.as_ptr() as *const i32,
-            wgu as *const c_void,
-            wd as *const c_void,
-            ws.expert_out.as_ptr(),
-            self.moe_ws.as_ptr(), self.moe_ws.bytes(),
-            t, e, k, h, i,
-        )
-        .map_err(|e| format!("experts: {e}"))?;
-
-        self.cap(&format!("moe.{tag}.experts"), ws.expert_out.as_ptr(), t * h);
-        // the router's own logits and its decision, captured for the check
-        // (`router.<layer>.*` for the trunk, `router.mtp.*` for the head)
-        self.cap(
-            &format!("router.{tag}.logits"),
-            ws.router_logits.as_ptr(),
-            t * cfg.num_experts,
-        );
-        self.cap_i32(
-            &format!("router.{tag}.topk_indices"),
-            ws.route_idx.as_ptr(),
-            t * cfg.num_experts_per_tok,
-        );
-        self.cap(
-            &format!("router.{tag}.topk_weights"),
-            ws.route_w_bf16.as_ptr(),
-            t * cfg.num_experts_per_tok,
-        );
-        // shared expert: down(silu(gate) * up) * sigmoid(shared_expert_gate)
+        // shared expert: down(silu(gate) * up), and its gate logit; the gate
+        // (sigmoid, product) and the add to the routed sum are the epilogue
+        // of the experts' last pass
         self.lt
             .gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wsg as *const c_void, ws.sh_gate.as_ptr(), t, si, h)
             .map_err(|e| format!("shared gate: {e}"))?;
@@ -1920,24 +1891,42 @@ impl Engine {
             .gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wgate as *const c_void, ws.sh_gate_sig.as_ptr(), t, 1, h)
             .map_err(|e| format!("shared expert gate: {e}"))?;
         self.cap(&format!("moe.{tag}.shared_expert"), ws.sh_out.as_ptr(), t * h);
-        ops::sigmoid(s, ws.sh_gate_sig.as_ptr(), t).map_err(|e| format!("shared sigmoid: {e}"))?;
-        ops::mul_row_scalar(
+
+        let dbg_e = if self.capture { ws.expert_out.as_ptr() } else { std::ptr::null_mut() };
+        kernels::moe_experts_shared(
             s,
+            ws.mixed.as_ptr() as *const c_void,
+            ws.route_w_bf16.as_ptr() as *const c_void,
+            ws.route_idx.as_ptr() as *const i32,
+            wgu as *const c_void,
+            wd as *const c_void,
+            ws.block_out.as_ptr(),
+            self.moe_ws.as_ptr(), self.moe_ws.bytes(),
+            t, e, k, h, i,
             ws.sh_out.as_ptr() as *const c_void,
             ws.sh_gate_sig.as_ptr() as *const c_void,
-            ws.sh_out.as_ptr(),
-            t, h,
+            dbg_e,
         )
-        .map_err(|e| format!("shared gate mul: {e}"))?;
+        .map_err(|e| format!("experts: {e}"))?;
 
-        ops::add(
-            s,
-            ws.expert_out.as_ptr() as *const c_void,
-            ws.sh_out.as_ptr() as *const c_void,
-            ws.block_out.as_ptr(),
-            t * h,
-        )
-        .map_err(|e| format!("moe add: {e}"))?;
+        self.cap(&format!("moe.{tag}.experts"), ws.expert_out.as_ptr(), t * h);
+        // the router's own logits and its decision, captured for the check
+        // (`router.<layer>.*` for the trunk, `router.mtp.*` for the head)
+        self.cap(
+            &format!("router.{tag}.logits"),
+            ws.router_logits.as_ptr(),
+            t * cfg.num_experts,
+        );
+        self.cap_i32(
+            &format!("router.{tag}.topk_indices"),
+            ws.route_idx.as_ptr(),
+            t * cfg.num_experts_per_tok,
+        );
+        self.cap(
+            &format!("router.{tag}.topk_weights"),
+            ws.route_w_bf16.as_ptr(),
+            t * cfg.num_experts_per_tok,
+        );
         Ok(())
     }
 }

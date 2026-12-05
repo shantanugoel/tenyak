@@ -188,6 +188,25 @@ extern "C" {
         i: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_moe_experts_ex(
+        x: *const c_void,
+        weights_bf16: *const c_void,
+        indices: *const c_int,
+        gate_up_proj: *const c_void,
+        down_proj: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        e: c_int,
+        k: c_int,
+        h: c_int,
+        i: c_int,
+        sh_out: *const c_void,
+        sh_gate_logit: *const c_void,
+        dbg_experts: *mut c_void,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_moe_decode_ok(t: c_int, k: c_int, h: c_int, i: c_int, is: c_int) -> c_int;
     fn ty_moe_decode_workspace_bytes(t: c_int, k: c_int, i: c_int, is: c_int) -> usize;
     fn ty_moe_decode(
@@ -527,6 +546,38 @@ pub fn moe_workspace_bytes(t: usize, e: usize, k: usize, h: usize, i: usize) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
+/// [`moe_experts`] with the shared expert folded into its last pass:
+/// `out = bf16(experts + bf16(sh_out * bf16(sigmoid(sh_gate_logit[t]))))`;
+/// `dbg_experts` (may be null) receives the routed sum.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_shared(
+    s: &Stream,
+    x: *const c_void,
+    weights_bf16: *const c_void,
+    indices: *const c_int,
+    gate_up_proj: *const c_void,
+    down_proj: *const c_void,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    e: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    sh_out: *const c_void,
+    sh_gate_logit: *const c_void,
+    dbg_experts: *mut c_void,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_moe_experts_ex(
+            x, weights_bf16, indices, gate_up_proj, down_proj, out, workspace, workspace_bytes,
+            t as c_int, e as c_int, k as c_int, h as c_int, i as c_int, sh_out, sh_gate_logit,
+            dbg_experts, s.as_ptr(),
+        )
+    })
+}
+
 pub fn moe_experts(
     s: &Stream,
     x: *const c_void,

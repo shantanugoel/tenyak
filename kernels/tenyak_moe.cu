@@ -1083,9 +1083,22 @@ __global__ __launch_bounds__(TP_NT) void k_moe_gemm_pipe(
 // out[t, :] = bf16( sum_j bf16(y[slot(t,j), :]) * w[t, j] ), j in order 0..K-1.
 // Replaces 67M fp32 atomics per layer (at T=4096) into a 32 MB accumulator
 // that does not fit in L2, and is deterministic.
+// With `sh` (the shared expert's ungated output [T, H]) the shared gate and the
+// final add are folded in, with upstream's bf16 roundings (k_sigmoid,
+// k_mul_row_scalar, k_add, which this replaces):
+//   sg = bf16(sigmoid(gl[t]));  out = bf16(experts + bf16(sh * sg))
+// and `dbg`, if set, receives the routed sum alone.
+__device__ __forceinline__ bf16 moe_shared_mix(bf16 eo, bf16 so, float sg) {
+    return to_b(to_f(eo) + to_f(to_b(to_f(so) * sg)));
+}
+__device__ __forceinline__ float moe_shared_gate(const bf16 *gl, int t) {
+    return to_f(to_b(1.f / (1.f + expf(-to_f(gl[t])))));
+}
+
 __global__ void k_moe_combine(const bf16 *__restrict__ y, const int *__restrict__ pair_slot,
                               const bf16 *__restrict__ weights, bf16 *__restrict__ out, int T,
-                              int K, int H) {
+                              int K, int H, const bf16 *__restrict__ sh,
+                              const bf16 *__restrict__ gl, bf16 *__restrict__ dbg) {
     const int t = blockIdx.x;
     const int c = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (t >= T || c >= H) return;
@@ -1103,6 +1116,14 @@ __global__ void k_moe_combine(const bf16 *__restrict__ y, const int *__restrict_
     bf16 *ob = reinterpret_cast<bf16 *>(&o);
 #pragma unroll
     for (int q = 0; q < 8; ++q) ob[q] = to_b(a[q]);
+    if (sh) {
+        if (dbg) *reinterpret_cast<uint4 *>(dbg + (size_t)t * H + c) = o;
+        const float sg = moe_shared_gate(gl, t);
+        const uint4 sv = *reinterpret_cast<const uint4 *>(sh + (size_t)t * H + c);
+        const bf16 *sb = reinterpret_cast<const bf16 *>(&sv);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) ob[q] = moe_shared_mix(ob[q], sb[q], sg);
+    }
     *reinterpret_cast<uint4 *>(out + (size_t)t * H + c) = o;
 }
 
@@ -1114,9 +1135,18 @@ static inline size_t tp_smem_bytes(int brows) {
 
 // out[t, n] = bf16(acc[t, n])
 __global__ void k_moe_cast_out(const float *__restrict__ acc,
-                               bf16 *__restrict__ out, size_t n) {
+                               bf16 *__restrict__ out, size_t n, int H,
+                               const bf16 *__restrict__ sh, const bf16 *__restrict__ gl,
+                               bf16 *__restrict__ dbg) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = to_b(acc[i]);
+    if (i >= n) return;
+    const bf16 eo = to_b(acc[i]);
+    if (!sh) {
+        out[i] = eo;
+        return;
+    }
+    if (dbg) dbg[i] = eo;
+    out[i] = moe_shared_mix(eo, sh[i], moe_shared_gate(gl, (int)(i / H)));
 }
 
 // ============================================================== entry point
@@ -1132,11 +1162,32 @@ __global__ void k_moe_cast_out(const float *__restrict__ acc,
 //
 // The expert weights may live in device memory or in zero-copy mapped host
 // memory; any valid device pointer works.
+// ty_moe_experts_ex: the same, plus the shared expert folded into the final
+// pass when `sh_out` is set: out = bf16(experts + bf16(sh_out *
+// bf16(sigmoid(sh_gate_logit[t])))), and `dbg_experts` (optional) gets the
+// routed sum.
+extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
+                                 const int *indices, const void *gate_up_proj,
+                                 const void *down_proj, void *out, void *workspace,
+                                 size_t workspace_bytes, int T, int E, int K, int H, int I,
+                                 const void *sh_out, const void *sh_gate_logit,
+                                 void *dbg_experts, void *stream);
 extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
                               const int *indices, const void *gate_up_proj,
                               const void *down_proj, void *out, void *workspace,
                               size_t workspace_bytes, int T, int E, int K, int H,
                               int I, void *stream) {
+    return ty_moe_experts_ex(x, weights_bf16, indices, gate_up_proj, down_proj, out, workspace,
+                             workspace_bytes, T, E, K, H, I, nullptr, nullptr, nullptr, stream);
+}
+extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
+                                 const int *indices, const void *gate_up_proj,
+                                 const void *down_proj, void *out, void *workspace,
+                                 size_t workspace_bytes, int T, int E, int K, int H, int I,
+                                 const void *sh_out, const void *sh_gate_logit,
+                                 void *dbg_experts, void *stream) {
+    const bf16 *shb = (const bf16 *)sh_out, *glb = (const bf16 *)sh_gate_logit;
+    bf16 *dbgb = (bf16 *)dbg_experts;
     if (T <= 0) return 0;
     if (E <= 0 || K <= 0 || H <= 0 || I <= 0) return -1;
     if (H % 8 || I % 8) return -1;          // 16B chunk granularity
@@ -1210,7 +1261,8 @@ extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
             hbuf, (const bf16 *)down_proj, te, ts, tc, pt, pw, ybuf, acc, 0, H, I);
         TY_CHECK(cudaGetLastError());
         dim3 cg((unsigned)T, (unsigned)((H / 8 + 127) / 128));
-        k_moe_combine<<<cg, 128, 0, st>>>(ybuf, ps, (const bf16 *)weights_bf16, outb, T, K, H);
+        k_moe_combine<<<cg, 128, 0, st>>>(ybuf, ps, (const bf16 *)weights_bf16, outb, T, K, H,
+                                          shb, glb, dbgb);
         TY_CHECK(cudaGetLastError());
         return 0;
     } else if (BM == TY_BM_NARROW) {
@@ -1235,7 +1287,8 @@ extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
 
     size_t nout = (size_t)T * H;
     int nth = 256;
-    k_moe_cast_out<<<(unsigned)((nout + nth - 1) / nth), nth, 0, st>>>(acc, outb, nout);
+    k_moe_cast_out<<<(unsigned)((nout + nth - 1) / nth), nth, 0, st>>>(acc, outb, nout, H, shb,
+                                                                      glb, dbgb);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
