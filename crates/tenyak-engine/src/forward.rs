@@ -1590,17 +1590,20 @@ impl Engine {
             .map_err(|e| format!("k_proj: {e}"))?;
         self.lt.gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wv as *const c_void, ws.v.as_ptr(), t, nkv * hd, h)
             .map_err(|e| format!("v_proj: {e}"))?;
-        ops::split_halves(s, ws.q.as_ptr() as *const c_void, ws.attn.as_ptr(), ws.qsa_gate.as_ptr(), t, nh, hd)
-            .map_err(|e| format!("q split: {e}"))?;
-
-        kernels::qsa_norm_heads(s, ws.attn.as_ptr() as *const c_void, wqn as *const c_void, ws.attn.as_ptr(), t, nh, hd, cfg.rms_norm_eps)
-            .map_err(|e| format!("q_norm: {e}"))?;
+        // the query half: split + q_norm + rope in one pass into `attn`; the
+        // gate half stays in `q` for the attention epilogue
+        kernels::qsa_q_prep(
+            s, ws.q.as_ptr() as *const c_void, wqn as *const c_void, ws.attn.as_ptr(),
+            self.rope.cos.as_ptr() as *const f32, self.rope.sin.as_ptr() as *const f32,
+            ws.positions.as_ptr() as *const i32, t, nh, hd, rd, cfg.rms_norm_eps,
+        )
+        .map_err(|e| format!("q prep: {e}"))?;
         kernels::qsa_norm_heads(s, ws.k.as_ptr() as *const c_void, wkn as *const c_void, ws.k.as_ptr(), t, nkv, hd, cfg.rms_norm_eps)
             .map_err(|e| format!("k_norm: {e}"))?;
         kernels::qsa_rope_qk(
             s, ws.attn.as_ptr(), ws.k.as_ptr(),
             self.rope.cos.as_ptr() as *const f32, self.rope.sin.as_ptr() as *const f32,
-            ws.positions.as_ptr() as *const i32, t, nh, nkv, hd, rd,
+            ws.positions.as_ptr() as *const i32, t, 0, nkv, hd, rd,
         )
         .map_err(|e| format!("rope: {e}"))?;
 
@@ -1677,7 +1680,9 @@ impl Engine {
 
         // sparse attention over the selected positions
         let t_attn = std::time::Instant::now();
-        kernels::qsa_attention(
+        // attn * sigmoid(gate), the gate read from q_proj's output
+        let gate = unsafe { (ws.q.as_ptr() as *const u16).add(hd) } as *const c_void;
+        kernels::qsa_attention_gated(
             s,
             ws.attn.as_ptr() as *const c_void,
             ws.k.as_ptr() as *const c_void,
@@ -1690,6 +1695,7 @@ impl Engine {
             st.kv_len,
             ws.attn.as_ptr(),
             t, slots, self.state.max_len, nh, nkv, hd, width,
+            gate, 2 * hd,
         )
         .map_err(|e| format!("attention: {e}"))?;
         if !self.gpuprof {
@@ -1711,17 +1717,6 @@ impl Engine {
             self.state.max_len * nkv * hd,
         );
 
-        // attn * sigmoid(gate)
-        ops::sigmoid(s, ws.qsa_gate.as_ptr(), t * nh * hd).map_err(|e| format!("gate: {e}"))?;
-        ops::mul(
-            s,
-            ws.attn.as_ptr() as *const c_void,
-            ws.qsa_gate.as_ptr() as *const c_void,
-            ws.attn.as_ptr(),
-            t * nh * hd,
-        )
-        .map_err(|e| format!("gate mul: {e}"))?;
-        self.mark("qsa gate", &tq);
 
         self.lt
             .gemm_bf16_raw(s, ws.attn.as_ptr() as *const c_void, wo as *const c_void, ws.block_out.as_ptr(), t, h, nh * hd)

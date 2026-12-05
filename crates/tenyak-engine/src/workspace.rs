@@ -39,8 +39,6 @@ pub struct Workspace {
     pub k: DeviceBuf,
     pub v: DeviceBuf,
     pub attn: DeviceBuf,
-    /// The sigmoid gate half of `q_proj`'s output.
-    pub qsa_gate: DeviceBuf,
     /// `index_qk_proj` output, `[T, (indexer_q_heads + indexer_kv_heads) * dim]`.
     pub idx_qk: DeviceBuf,
     /// i32 `[T, budget + ratio - 1]`
@@ -137,7 +135,6 @@ impl Workspace {
             k: b(bf(t, nkv * hd), "k")?,
             v: b(bf(t, nkv * hd), "v")?,
             attn: b(bf(t, nh * hd), "attn")?,
-            qsa_gate: b(bf(t, nh * hd), "qsa_gate")?,
             idx_qk: b(bf(t, (cfg.indexer_n_heads.unwrap_or(0) + cfg.indexer_kv_heads) * cfg.indexer_head_dim), "idx_qk")?,
             idx_out: b(t * idx_width * 4, "idx_out")?,
 
@@ -177,7 +174,7 @@ impl Workspace {
         [
             &self.hidden, &self.normed, &self.mix_w, &self.lowrank, &self.mixed, &self.inj,
             &self.hc_inv, &self.block_out, &self.emb, &self.qkv, &self.z, &self.a, &self.b, &self.core,
-            &self.q, &self.k, &self.v, &self.attn, &self.qsa_gate, &self.idx_qk,
+            &self.q, &self.k, &self.v, &self.attn, &self.idx_qk,
             &self.gdn_q, &self.gdn_k, &self.gdn_v, &self.idx_out, &self.router_logits,
             &self.route_w, &self.route_w_bf16, &self.route_idx, &self.expert_out,
             &self.sh_gate, &self.sh_up, &self.sh_out, &self.sh_gate_sig, &self.ple_emb,

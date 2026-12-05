@@ -223,6 +223,78 @@ extern "C" int ty_qsa_rope_qk(const void *q, const void *k, const float *cos_tab
     return 0;
 }
 
+// q_proj emits [T, H, 2*D]: query first, gate second.  The query half is
+// normalised and rotated straight out of it into `out` [T, H, D] -- the
+// arithmetic of k_split_halves + k_qsa_norm_heads + k_qsa_rope, bit for bit
+// (the normalised row goes through shared memory as bf16, exactly what the
+// rope kernel would have read) -- and the gate half stays where it is for the
+// attention epilogue.  One warp per (row, head).
+__global__ void k_qsa_q_prep(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
+                             bf16 *__restrict__ out, const float *__restrict__ cos_tab,
+                             const float *__restrict__ sin_tab, const int *__restrict__ pos,
+                             int T, int H, int D, int rotary_dim, float eps) {
+    extern __shared__ bf16 qp_sh[];
+    pdl_trigger();
+    pdl_wait_launder(x, w, out, cos_tab, sin_tab, pos);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= T * H) return;
+    const int t = r / H;
+    const bf16 *xr = x + (size_t)r * 2 * D;
+    bf16 *nr = qp_sh + (size_t)warp * D;
+    bf16 *orow = out + (size_t)r * D;
+    double acc = 0.0;
+    for (int i = lane; i < D; i += 32) {
+        const double v = (double)to_f(xr[i]);
+        acc = ty_dadd(acc, ty_dmul(v, v));
+    }
+    for (int off = 16; off > 0; off >>= 1) acc = ty_dadd(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+    const float inv = (float)(1.0 / sqrt(acc / (double)D + (double)eps));
+    for (int i = lane; i < D; i += 32) {
+        const float v = to_f(xr[i]) * inv;
+        nr[i] = to_b(v * (1.0f + to_f(w[i])));
+    }
+    __syncwarp();
+    const float *cs = cos_tab + (size_t)pos[t] * rotary_dim;
+    const float *sn = sin_tab + (size_t)pos[t] * rotary_dim;
+    const int half = rotary_dim >> 1;
+    if (lane < half) {
+        const float c0 = cs[lane], s0 = sn[lane];
+        const float c1 = cs[lane + half], s1 = sn[lane + half];
+        const float x0 = to_f(nr[lane]), x1 = to_f(nr[lane + half]);
+        orow[lane] = to_b(rsub(rmul(x0, c0), rmul(x1, s0)));
+        orow[lane + half] = to_b(radd(rmul(x1, c1), rmul(x0, s1)));
+    }
+    for (int i = rotary_dim + lane; i < D; i += 32) orow[i] = nr[i];
+}
+
+extern "C" int ty_qsa_q_prep(const void *x, const void *w, void *out, const float *cos_tab,
+                             const float *sin_tab, const int *pos, int T, int H, int D,
+                             int rotary_dim, float eps, void *stream) {
+    const int rows = T * H;
+    if (rows <= 0) return 0;
+    if (rotary_dim > 64 || rotary_dim > D || (rotary_dim & 1)) return -1;
+    const int threads = 256, wpb = threads / 32;
+    launch_pdl(k_qsa_q_prep, dim3((rows + wpb - 1) / wpb), dim3(threads),
+               (size_t)wpb * D * sizeof(bf16), (cudaStream_t)stream, (const bf16 *)x,
+               (const bf16 *)w, (bf16 *)out, cos_tab, sin_tab, pos, T, H, D, rotary_dim, eps);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// out[r, d] = bf16(out[r, d] * bf16(sigmoid(gate[r * gate_ld + d]))): the
+// k_sigmoid + k_mul pair on a gate read in place from q_proj's output.
+__global__ void k_qsa_gate_strided(bf16 *__restrict__ out, const bf16 *__restrict__ gate,
+                                   int rows, int D, int gate_ld) {
+    pdl_trigger();
+    pdl_wait_launder(out, gate);
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * D) return;
+    const size_t r = i / D, d = i - r * D;
+    const bf16 sg = to_b(1.f / (1.f + expf(-to_f(gate[r * gate_ld + d]))));
+    out[i] = to_b(to_f(out[i]) * to_f(sg));
+}
+
 // ===========================================================================
 // 3. the QSA indexer
 // ===========================================================================
@@ -2475,7 +2547,7 @@ static int qsa_attn_legacy_mode() {
 extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void *k_cache,
                                    const void *v_cache, const int *slot, const int *pos,
                                    void *out, int T, int S, int max_len, int Hq, int Hkv, int D,
-                                   int W, void *stream, int *ran);
+                                   int W, const void *gate, int gate_ld, void *stream, int *ran);
 
 // Read every call (one getenv per layer is free) so a check can A/B both paths
 // in one process.
@@ -2484,11 +2556,46 @@ static int qsa_attn_tc_mode() {
     return (e && (!strcmp(e, "fma") || !strcmp(e, "legacy"))) ? 0 : 1;
 }
 
+// `gate` (may be null): out = bf16(attn * bf16(sigmoid(gate))), the gate of
+// row (t, h) at gate + (t * Hq + h) * gate_ld.  The tensor-core path applies
+// it in its epilogue (*fused = 1); otherwise the caller runs the gate pass.
+static int qsa_attention_core(const void *q, const void *k, const void *v,
+                              const int *out_idx, void *k_cache, void *v_cache,
+                              const int *slot, const int *pos, int *kv_len, void *out,
+                              int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                              const void *gate, int gate_ld, int *fused, void *stream);
+
+extern "C" int ty_qsa_attention_gated(const void *q, const void *k, const void *v,
+                                      const int *out_idx, void *k_cache, void *v_cache,
+                                      const int *slot, const int *pos, int *kv_len, void *out,
+                                      int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                                      const void *gate, int gate_ld, void *stream) {
+    int fused = 0;
+    const int rc = qsa_attention_core(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out,
+                                      T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, &fused, stream);
+    if (rc != 0 || !gate || fused || T <= 0) return rc;
+    const size_t n = (size_t)T * Hq * D;
+    launch_pdl(k_qsa_gate_strided, dim3((unsigned)((n + 255) / 256)), dim3(256), 0,
+               (cudaStream_t)stream, (bf16 *)out, (const bf16 *)gate, T * Hq, D, gate_ld);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
 extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
                                 const int *out_idx, void *k_cache, void *v_cache,
                                 const int *slot, const int *pos, int *kv_len, void *out,
                                 int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                                 void *stream) {
+    return ty_qsa_attention_gated(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, T,
+                                  S, max_len, Hq, Hkv, D, W, nullptr, 0, stream);
+}
+
+static int qsa_attention_core(const void *q, const void *k, const void *v,
+                              const int *out_idx, void *k_cache, void *v_cache,
+                              const int *slot, const int *pos, int *kv_len, void *out,
+                              int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                              const void *gate, int gate_ld, int *fused, void *stream) {
+    *fused = 0;
     if (T <= 0) return 0;
     if (D > 256 || D % 32 != 0) return -1;
     if (Hq % Hkv != 0) return -1;
@@ -2519,9 +2626,12 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
         if (sc_left > 0 && cudaMalloc((void **)&qcopy, nel * sizeof(bf16)) == cudaSuccess)
             TY_CHECK(cudaMemcpyAsync(qcopy, q, nel * sizeof(bf16), cudaMemcpyDeviceToDevice, st));
         int ran = 0;
+        // the selfcheck compares ungated outputs
+        const void *tc_gate = qcopy ? nullptr : gate;
         const int rc = ty_qsa_attention_tc(q, out_idx, k_cache, v_cache, slot, pos, out, T, S,
-                                           max_len, Hq, Hkv, D, W, stream, &ran);
+                                           max_len, Hq, Hkv, D, W, tc_gate, gate_ld, stream, &ran);
         if (rc != 0) return rc;
+        if (ran && tc_gate) *fused = 1;
         if (qcopy) {
             --sc_left;
             bf16 *ref = nullptr;

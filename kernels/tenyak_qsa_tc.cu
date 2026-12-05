@@ -223,7 +223,7 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
     const int *__restrict__ slot, const int *__restrict__ tiles, const int *__restrict__ ntiles,
     const int *__restrict__ upos, const unsigned *__restrict__ umask,
     const int *__restrict__ ucount, bf16 *__restrict__ out, int Hq, int Hkv, int max_len, int W,
-    float scale_log2, int compact) {
+    float scale_log2, int compact, const bf16 *__restrict__ gate, int gate_ld) {
     constexpr int NT = R * 16;
     extern __shared__ __align__(16) unsigned char qtc_smem[];
     bf16 *Ks = (bf16 *)qtc_smem;                     // [2][KT][D]
@@ -436,19 +436,26 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
     const float i0 = (l0 > 0.f) ? 1.f / l0 : 0.f;
     const float i1 = (l1 > 0.f) ? 1.f / l1 : 0.f;
+    // with `gate`: out = bf16(bf16(o / l) * bf16(sigmoid(gate))), the
+    // k_sigmoid + k_mul pair the caller would otherwise run
+    auto store = [&](int tok, float a0, float a1, int d) {
+        const size_t row = (size_t)(r0 + tok) * Hq + kvh * QTC_NREP + g;
+        __nv_bfloat162 v = __floats2bfloat162_rn(a0, a1);
+        if (gate) {
+            const bf16 *gr = gate + row * gate_ld + 8 * d + 2 * q4;
+            const float g0 = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-__bfloat162float(gr[0])))));
+            const float g1 = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-__bfloat162float(gr[1])))));
+            v = __floats2bfloat162_rn(__low2float(v) * g0, __high2float(v) * g1);
+        }
+        *reinterpret_cast<__nv_bfloat162 *>(out + row * QTC_D + 8 * d + 2 * q4) = v;
+    };
     if (va) {
-        bf16 *orow = out + ((size_t)(r0 + ta) * Hq + kvh * QTC_NREP + g) * QTC_D + 2 * q4;
 #pragma unroll
-        for (int d = 0; d < 32; ++d)
-            *reinterpret_cast<__nv_bfloat162 *>(orow + 8 * d) =
-                __floats2bfloat162_rn(o[d][0] * i0, o[d][1] * i0);
+        for (int d = 0; d < 32; ++d) store(ta, o[d][0] * i0, o[d][1] * i0, d);
     }
     if (vb) {
-        bf16 *orow = out + ((size_t)(r0 + tb) * Hq + kvh * QTC_NREP + g) * QTC_D + 2 * q4;
 #pragma unroll
-        for (int d = 0; d < 32; ++d)
-            *reinterpret_cast<__nv_bfloat162 *>(orow + 8 * d) =
-                __floats2bfloat162_rn(o[d][2] * i1, o[d][3] * i1);
+        for (int d = 0; d < 32; ++d) store(tb, o[d][2] * i1, o[d][3] * i1, d);
     }
 }
 
@@ -474,7 +481,7 @@ static int qtc_r() {
 extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void *k_cache,
                                    const void *v_cache, const int *slot, const int *pos,
                                    void *out, int T, int S, int max_len, int Hq, int Hkv, int D,
-                                   int W, void *stream, int *ran) {
+                                   int W, const void *gate, int gate_ld, void *stream, int *ran) {
     *ran = 0;
     if (D != QTC_D || Hq != Hkv * QTC_NREP || T <= 0 || T > 65536) return 0;
     const int R = qtc_r();
@@ -558,7 +565,7 @@ extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void
         }
         k_qsa_tc_attn<8><<<grid, 8 * 16, asmem, st>>>(
             (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles, ntiles,
-            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact);
+            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact, (const bf16 *)gate, gate_ld);
     } else {
         static bool a16 = false;
         if (!a16) {
@@ -568,7 +575,7 @@ extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void
         }
         k_qsa_tc_attn<16><<<grid, 16 * 16, asmem, st>>>(
             (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles, ntiles,
-            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact);
+            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact, (const bf16 *)gate, gate_ld);
     }
     TY_CHECK(cudaGetLastError());
     if (qcopy) {
@@ -578,7 +585,8 @@ extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void
         if (cudaMalloc((void **)&ref, n * sizeof(bf16)) == cudaSuccess) {
             k_qsa_tc_attn<16><<<grid, 16 * 16, asmem, st>>>(
                 (const bf16 *)qcopy, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles,
-                ntiles, upos, umask, ucount, ref, Hq, Hkv, max_len, W, scale_log2, 0);
+                ntiles, upos, umask, ucount, ref, Hq, Hkv, max_len, W, scale_log2, 0,
+                (const bf16 *)gate, gate_ld);
             TY_CHECK(cudaStreamSynchronize(st));
             bf16 *ha = (bf16 *)malloc(n * sizeof(bf16)), *hb = (bf16 *)malloc(n * sizeof(bf16));
             cudaMemcpy(ha, ref, n * sizeof(bf16), cudaMemcpyDeviceToHost);

@@ -86,6 +86,42 @@ extern "C" {
     ) -> c_int;
 
     // ---- QSA -----------------------------------------------------------
+    fn ty_qsa_q_prep(
+        x: *const c_void,
+        w: *const c_void,
+        out: *mut c_void,
+        cos: *const f32,
+        sin: *const f32,
+        pos: *const c_int,
+        t: c_int,
+        h: c_int,
+        d: c_int,
+        rotary_dim: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_qsa_attention_gated(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out_idx: *const c_int,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        slot: *const c_int,
+        pos: *const c_int,
+        kv_len: *mut c_int,
+        out: *mut c_void,
+        t: c_int,
+        s: c_int,
+        max_len: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        w: c_int,
+        gate: *const c_void,
+        gate_ld: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_qsa_norm_heads(
         x: *const c_void,
         w: *const c_void,
@@ -408,6 +444,65 @@ pub fn gdn_norm_gated(
 // ---------------------------------------------------------------- QSA
 
 /// Per-head RMSNorm with `1 + w` over `[T, H, D]`.
+/// q_proj's [T, H, 2*D] output (query | gate per head) -> the normalised,
+/// rotated query [T, H, D]: split + q_norm + rope in one pass, bit-identical.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_q_prep(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    out: *mut c_void,
+    cos: *const f32,
+    sin: *const f32,
+    pos: *const i32,
+    t: usize,
+    h: usize,
+    d: usize,
+    rotary_dim: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_q_prep(
+            x, w, out, cos, sin, pos, t as c_int, h as c_int, d as c_int, rotary_dim as c_int, eps,
+            s.as_ptr(),
+        )
+    })
+}
+
+/// [`qsa_attention`] followed by `out *= bf16(sigmoid(gate))`, the gate of row
+/// (t, h) at `gate + (t * hq + h) * gate_ld` (fused into the tensor-core path).
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attention_gated(
+    s: &Stream,
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out_idx: *const i32,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    slot: *const i32,
+    pos: *const i32,
+    kv_len: *mut i32,
+    out: *mut c_void,
+    t: usize,
+    slots: usize,
+    max_len: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+    gate: *const c_void,
+    gate_ld: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_attention_gated(
+            q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
+            slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
+            gate, gate_ld as c_int, s.as_ptr(),
+        )
+    })
+}
+
 pub fn qsa_norm_heads(
     s: &Stream,
     x: *const c_void,
