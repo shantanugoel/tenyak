@@ -35,8 +35,9 @@
 //     silu*up product) and accumulates the per-expert contributions into a
 //     bf16 tensor with index_add_.  Here the GEMMs accumulate in fp32 (same
 //     as upstream's cuBLAS calls) but the *sum over experts* is accumulated in
-//     fp32 as well, which is strictly more accurate than upstream's bf16
-//     accumulation.  All intermediate bf16 roundings that upstream performs
+//     fp32 as well, in a fixed order (the token's experts in router order, in
+//     k_moe_combine / the decode kernels), which is strictly more accurate
+//     than upstream's bf16 accumulation and bitwise deterministic.  All intermediate bf16 roundings that upstream performs
 //     are reproduced exactly (see k_moe_gemm_gate_up / k_moe_gemm_down).
 //   * upstream's `silu(gate) * up` rounds silu(gate) to bf16 before the
 //     multiply; so do we.
@@ -311,7 +312,8 @@ extern "C" int ty_moe_route(const void *logits, float *weights, void *weights_bf
 //     max_tiles, so stale descriptors from a previous call with a different
 //     shape would otherwise be picked up),
 //   * the h buffer is written for every pair by the gate/up GEMM,
-//   * the fp32 accumulator is zeroed by the gate/up GEMM.
+//   * the y buffer is written for every pair by the down GEMM, and the
+//     combine reads only the slots of real pairs.
 // The workspace may therefore be reused across calls with different
 // T/E/K/H/I.
 
@@ -745,9 +747,8 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_gate_up(
 template <int BM, int BN, int BK, int NTHREADS, int NWM, int NWN>
 __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
     const bf16 *__restrict__ hbuf, const bf16 *__restrict__ Wd,
-    const bf16 *__restrict__ pair_weight, const int *__restrict__ tile_expert,
-    const int *__restrict__ tile_start, const int *__restrict__ tile_count,
-    const int *__restrict__ pair_token, float *__restrict__ acc, int H, int I) {
+    const int *__restrict__ tile_expert, const int *__restrict__ tile_start,
+    const int *__restrict__ tile_count, bf16 *__restrict__ y, int H, int I) {
     constexpr int PAD = TY_PAD;
     constexpr int LD = BK + PAD;
     constexpr int WM = BM / NWM, WN = BN / NWN;
@@ -759,8 +760,6 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
 
     __shared__ bf16 sA[2][BM][LD];
     __shared__ bf16 sB[2][BN][LD];
-    __shared__ int sTok[BM];
-    __shared__ float sW[BM];
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp / NWN, wn = warp % NWN;
@@ -770,12 +769,6 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
     const int e = tile_expert[tile];
     const int p0 = tile_start[tile];
     const int n0 = blockIdx.x * BN;
-
-    for (int m = tid; m < BM; m += NTHREADS) {
-        sTok[m] = (m < cnt) ? pair_token[p0 + m] : -1;
-        sW[m] = (m < cnt) ? to_f(pair_weight[p0 + m]) : 0.f;
-    }
-    __syncthreads();
 
     const bf16 *Wbase = Wd + (size_t)e * H * I;
     const int ridx = tid / CH;
@@ -870,9 +863,11 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
                 int m = wm * WM + mi * 16 + (lane >> 2) + ((q >= 2) ? 8 : 0);
                 int n = n0 + wn * WN + ni * 8 + 2 * (lane & 3) + (q & 1);
                 if (m >= cnt || n >= H) continue;
-                int tok = sTok[m];
-                float v = to_f(to_b(ac[mi][ni][q])) * sW[m];
-                atomicAdd(&acc[(size_t)tok * H + n], v);
+                // bf16(linear output) per pair; the weighted sum over a
+                // token's experts happens in k_moe_combine, in fixed order
+                // (an fp32 atomicAdd here made the sum's order, and so its
+                // rounding, depend on block scheduling)
+                y[(size_t)(p0 + m) * H + n] = to_b(ac[mi][ni][q]);
             }
         }
     }
@@ -890,8 +885,8 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
 // The K dimension is still walked in 16-wide mma steps in increasing order and
 // every output element is owned by one thread for the whole K loop, so each
 // fp32 accumulation is performed in exactly the same order as the kernels
-// above: gate_up is bit-identical to them, and down differs only in the
-// (already unordered) atomic sum over experts.
+// above: gate_up and down are bit-identical to them (both write per-pair
+// outputs that k_moe_combine sums in a fixed order).
 
 #define TP_BM 128
 #define TP_BK 64
@@ -914,8 +909,8 @@ __device__ __forceinline__ int tp_off(int row, int chunk) {
 
 // MODE 0: gate_up.  B rows [0,BN) are gate rows n0.., rows [BN,2BN) up rows
 //         I+n0..; epilogue writes bf16(silu(bf16 g)) * bf16(u) into hout.
-// MODE 1: down.     B rows [0,BN) are down rows n0..; epilogue atomically
-//         adds bf16(acc) * w into the fp32 token accumulator.
+// MODE 1: down.     B rows [0,BN) are down rows n0..; epilogue writes
+//         bf16(acc) per pair into hout (y), summed by k_moe_combine.
 template <int MODE, int BN, int NWM, int NWN>
 __global__ __launch_bounds__(TP_NT) void k_moe_gemm_pipe(
     const bf16 *__restrict__ A, const bf16 *__restrict__ W,
@@ -1133,22 +1128,6 @@ static inline size_t tp_smem_bytes(int brows) {
 
 // ------------------------------------------------------------------ epilogue
 
-// out[t, n] = bf16(acc[t, n])
-__global__ void k_moe_cast_out(const float *__restrict__ acc,
-                               bf16 *__restrict__ out, size_t n, int H,
-                               const bf16 *__restrict__ sh, const bf16 *__restrict__ gl,
-                               bf16 *__restrict__ dbg) {
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const bf16 eo = to_b(acc[i]);
-    if (!sh) {
-        out[i] = eo;
-        return;
-    }
-    if (dbg) dbg[i] = eo;
-    out[i] = moe_shared_mix(eo, sh[i], moe_shared_gate(gl, (int)(i / H)));
-}
-
 // ============================================================== entry point
 
 // Routed experts.
@@ -1265,30 +1244,31 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
                                           shb, glb, dbgb);
         TY_CHECK(cudaGetLastError());
         return 0;
-    } else if (BM == TY_BM_NARROW) {
+    }
+    // the grouped kernels: per-pair bf16 down outputs, then the same fixed-order
+    // combine as the pipelined path (deterministic; no fp32 accumulator)
+    bf16 *ybuf = (bf16 *)(ws + w.y);
+    const int *ps = (const int *)(ws + w.pair_slot);
+    if (BM == TY_BM_NARROW) {
         k_moe_gemm_gate_up<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
             <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
-                                         tc, pt, hbuf, acc, (size_t)T * H, H, I);
+                                         tc, pt, hbuf, acc, 0, H, I);
         TY_CHECK(cudaGetLastError());
         k_moe_gemm_down<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
-            <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, pw, te, ts, tc, pt,
-                                         acc, H, I);
+            <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, te, ts, tc, ybuf, H, I);
         TY_CHECK(cudaGetLastError());
     } else {
         k_moe_gemm_gate_up<TY_BM, TY_BN, TY_BK, TY_NTHREADS, 2, 2>
             <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
-                                         tc, pt, hbuf, acc, (size_t)T * H, H, I);
+                                         tc, pt, hbuf, acc, 0, H, I);
         TY_CHECK(cudaGetLastError());
         k_moe_gemm_down<TY_BM, TY_BN, TY_BK, TY_NTHREADS, 2, 2>
-            <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, pw, te, ts, tc, pt,
-                                         acc, H, I);
+            <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, te, ts, tc, ybuf, H, I);
         TY_CHECK(cudaGetLastError());
     }
-
-    size_t nout = (size_t)T * H;
-    int nth = 256;
-    k_moe_cast_out<<<(unsigned)((nout + nth - 1) / nth), nth, 0, st>>>(acc, outb, nout, H, shb,
-                                                                      glb, dbgb);
+    dim3 cg((unsigned)T, (unsigned)((H / 8 + 127) / 128));
+    k_moe_combine<<<cg, 128, 0, st>>>(ybuf, ps, (const bf16 *)weights_bf16, outb, T, K, H, shb,
+                                      glb, dbgb);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
