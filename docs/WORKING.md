@@ -78,8 +78,8 @@ so concurrent agents do not serialise on one cargo lock or clobber each other's
 binaries. And recreate the symlinks a worktree does not inherit:
 
 ```bash
-ln -sfn /home/shantanu/experiments/tenyak-engine/models models
-ln -sfn /home/shantanu/experiments/tenyak-engine/tmp tmp
+ln -sfn <main checkout>/models models
+ln -sfn <main checkout>/tmp tmp
 ```
 
 ## Environment traps that have already cost hours

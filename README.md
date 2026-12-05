@@ -1,158 +1,77 @@
-# tenyak-engine
+# tenyak
 
-A custom inference engine for **Qwen/Qwen4-35B-A3B** on a single NVIDIA GB10
-(Grace Blackwell, sm_121, CUDA 13.0, aarch64, 20 cores, 121.6 GiB unified
-memory, no swap). Rust host + hand-written CUDA kernels, BF16 weights, no weight
-quantisation. Correctness is checked against the upstream Hugging Face
-implementation, stage by stage rather than only at the logits.
+A from-scratch inference engine for
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on an
+**NVIDIA DGX Spark** (GB10): Rust plus hand-written CUDA kernels, full BF16
+weights with no quantisation, and an OpenAI-compatible server.
 
-The model is not a conventional MoE transformer: 40 text layers of which 30 are
-Gated DeltaNet and 10 are Qwen Sparse Attention with a pooled-key indexer, a
-38 GiB hashed n-gram embedding table read 4 KiB per token, 4-stream
-hyper-connections, and an MTP head the reference implementation ignores.
-`docs/DESIGN.md` has the architecture; `docs/BENCH.md` has the measurements.
+*tenyak = **ten**sor **yak**-shaving: building an entire inference engine just
+to run one model the way I want on my own machine.*
 
-## Performance (1 stream, BF16, GB10)
+## Performance
+
+One stream, BF16, DGX Spark:
 
 | | |
 |---|---|
-| decode, 8k / 64k / 128k context | **31.9 / 32.9 / 33.9 ms/token** (floor ~28.3: 6.6 GB of weights per token) |
-| decode with the MTP head, k=1 (default), 7 chat prompts | **23.5 ms/token** mean (1.34×) |
-| decode with the DFlash2 drafter (`TENYAK_DFLASH`), 7 chat prompts | **18.9 ms/token** mean (1.67×): prose 21.4–21.6, code 15.0, math 13.0 |
-| prefill, 16384-token chunks, 8k / 32k / 64k / 128k | **5,404 / 5,543 / 5,347 / 4,981 tok/s** |
-| cold process to all 67.7 GiB resident | **9.6–9.7 s** wall (8.1–8.2 s after engine start; disk floor 6.7 s) |
-| cold boot, 8-token prompt | **3.67 s** process wall |
-| warm boot via `tenyak-hold`, 8-token / 8192-token prompt | **1.61 s / 3.8 s** process wall |
+| decode (plain), 8k / 32k / 64k / 128k context | **31.3 / 31.1 / 30.4 / 29.5 tok/s** |
+| decode with the built-in MTP head (server default) | **42.6 tok/s** (mean over 7 chat prompts) |
+| decode with the DFlash2 drafter (optional) | **52.8 tok/s** mean: prose ~46, code 67, math 77 |
+| prefill, 8k / 32k / 64k / 128k context | **5,404 / 5,543 / 5,347 / 4,981 tok/s** |
+| cold start to all 67.7 GiB of weights resident | **9.7 s** (first reply to a short prompt: 3.7 s) |
+| warm start with `tenyak-hold` running | **1.6 s** |
 
-Methods and per-component breakdowns are in `docs/BENCH.md` "Current numbers".
+Speculative decoding is exact: MTP and DFlash2 output is token-for-token
+identical to plain decoding.
 
-## Build
+## Run it
 
-```bash
-export PATH=/usr/local/cuda-13.0/bin:$PATH
-export TENYAK_KERNEL_DIR=$PWD/kernels
-cargo build --release --workspace
-```
-
-`build.rs` compiles every `.cu` in `kernels/`. `TENYAK_KERNEL_FILES=a.cu,b.cu`
-pins a subset (for when a kernel elsewhere is half-written); a pinned list
-that omits a file another one calls fails at link time. Never point `TENYAK_KERNEL_DIR` at `tmp/kernels-frozen` — it
-is stale and predates `ty_vision_silu`.
-
-## Verify
+You need a DGX Spark (or another GB10 box) with CUDA 13, Rust ≥ 1.88
+(`rustup`), and ~120 GB of free disk.
 
 ```bash
-tools/baseline fast     # tiny-model checks, ~1 min
-tools/baseline real     # needs the 67.7 GiB checkpoint, ~3 min
-tools/baseline all
+git clone https://github.com/shantanugoel/tenyak && cd tenyak
+cargo build --release
+
+pip install -U huggingface_hub
+hf download Qwen/Qwen4-35B-A3B --local-dir models/qwen4-35b-a3b
+
+./target/release/tenyak-serve --model models/qwen4-35b-a3b --listen 127.0.0.1:8080
 ```
 
-The bar that must not regress:
-
-| check | result |
-|---|---|
-| `opstest` | 20 checks, 0 failed |
-| `pletest` | all PLE checks passed |
-| `stagecheck` | passed |
-| `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
-| `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
-| `forwardcheck` tiny, un-injected | 68/68 |
-| `forwardcheck` real 40-layer, un-injected | 653/653 |
-| `mtpcheck` tiny / real | 23/23 each |
-| `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
-| `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
-| `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
-| `nvfp4test` | 82 checks |
-| `decodecheck` | 414 checks, **3 known failures** |
-| `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
-
-`decodecheck`'s three failures are tiny-magnitude DeltaNet tensors at decode
-steps, and it has no two-run flip treatment, so it cannot distinguish a real
-kernel error from a router/indexer tie-flip accumulated over steps. They are
-`step.7.deltanet.2.core`, `step.7.deltanet.2.norm_out`,
-`step.7.deltanet.2.out` — **exactly these three and no more**.  (A fourth,
-`step.0.deltanet.2.norm_out`, was cuBLASLt rounding small-m outputs twice; it
-passed once the split-K reduction was forced to fp32 — see `ltcheck`.)
-
-## Serve
+Then talk to it like any OpenAI endpoint:
 
 ```bash
-tools/gpu ./target/release/tenyak-serve \
-  --model models/qwen4-35b-a3b \
-  --tokenizer models/qwen4-35b-a3b \
-  --model-id qwen4-35b-a3b \
-  --slots 4 --max-len 524288 --row-budget 16384 --prefill-chunk 2048 \
-  --listen 127.0.0.1:8099
+curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello!"}],"stream":false}'
 ```
 
-For fast restarts, keep the weights resident in a holder process; every engine
-that opens the same model directory then maps them over CUDA IPC instead of
-reading 67.7 GiB from disk (~0.7 s instead of a cold load):
+It serves `/v1/chat/completions` (streaming and not), `/v1/completions`,
+`/v1/models` and `/health`.
+
+**Faster decode (optional).** Download the
+[DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+(0.74 GiB) and point the server at it:
 
 ```bash
-tools/gpu ./target/release/tenyak-hold models/qwen4-35b-a3b &
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/dflash2
+TENYAK_DFLASH=models/dflash2 ./target/release/tenyak-serve --model models/qwen4-35b-a3b
 ```
 
-The holder takes 67.7 GiB while it runs; kill it by PID to release it.
-Speculative decoding with the checkpoint's MTP head is on by default for a
-single live request (`TENYAK_SPEC_K=0` turns it off); every committed token is
-still chosen by the request's own sampler, so the output is unchanged.
-Faster: download `RadixArk/Qwen4-35B-A3B-Dflash2` (0.74 GiB) and set
-`TENYAK_DFLASH=<its dir>` — the DFlash2 drafter then replaces the MTP head,
-1.24× faster than it on average and still token-for-token identical to plain
-decoding.
-
-OpenAI-compatible: `/v1/chat/completions` (SSE streaming and non-streaming),
-`/v1/completions`, `/v1/models`, `/health`. A request that omits a sampling
-parameter gets the checkpoint's own `generation_config.json` defaults
-(`temperature 1.0, top_k 20, top_p 0.95`), not OpenAI's — pure ancestral
-sampling over a 248k vocabulary is measurably worse. Flags and the tiny-model
-recipe are in `crates/tenyak-serve/README.md`.
-
-The engine is `!Send` (it holds raw CUDA handles), so `tenyak-serve` builds it
-inside the worker thread that owns it. The HTTP threads only tokenise and hand
-requests over a channel.
-
-## Measure
-
-The box has **one GPU and one memory pool**, and the checkpoint is 67.7 GiB
-resident, so two processes cannot both load it and any timing taken beside
-another process is worthless. Every GPU command goes through the lease:
+**Instant restarts (optional).** Keep the weights resident in a holder process;
+any server started afterwards maps them in under a second. The holder uses
+67.7 GiB while it runs.
 
 ```bash
-tools/gpu ./target/release/opstest                     # short correctness run
-tools/gpu --exclusive ./target/release/ctxbench ...    # benchmark: exclusive
+./target/release/tenyak-hold models/qwen4-35b-a3b &
 ```
 
-```bash
-# prefill + decode at a given context, with per-stage attribution
-TENYAK_PROFILE=1 TENYAK_GPUPROF=1 TENYAK_WARM=1 tools/gpu --exclusive \
-  ./target/release/ctxbench models/qwen4-35b-a3b --slots 1 --len 65536 --chunk 2048 --decode 32 --repeat 2
+Useful flags: `--slots N` (concurrent requests, default 4) and `--max-len N`
+(context per request, default 8192). `tenyak-serve --help` lists the rest.
 
-tools/coldboot 2048 "0 1 2"     # cold start, evicting the page cache inside the lease
-tools/longruns 1m 4x512k        # the headline long-context runs
-python3 tools/coldcache --report models/qwen4-35b-a3b
-```
+## More
 
-Read **pass 2** of any `--repeat 2` run: pass 1 includes the cold weight load.
-`TENYAK_GPUPROF` synchronises the stream at each stage boundary so the profile
-is real GPU time; without it a profile only sees host launch time, and the host
-returns from a forward long before the GPU has finished.
-
-## Layout
-
-| path | what |
-|---|---|
-| `crates/tenyak-cuda` | CUDA bindings, cuBLASLt wrapper, kernel launchers, `nvfp4test` |
-| `crates/tenyak-model` | config, safetensors index, the three-tier weight store, n-gram hashing |
-| `crates/tenyak-engine` | forward pass, state pool, scheduler, MTP, vision tower, image processor, profiler |
-| `crates/tenyak-tokenizer` | tiktoken BPE, Qwen4 special tokens, chat template |
-| `crates/tenyak-serve` | sampler, generate loop, OpenAI HTTP server |
-| `kernels/` | the CUDA kernels |
-| `tools/oracle/` | the Hugging Face correctness oracle and its golden dumpers |
-| `tools/refbench/` | llama.cpp reference harness |
-| `docs/` | `DESIGN.md` (architecture), `BENCH.md` (measurements), `WORKING.md` (working agreement), `MTP.md`, `BACKLOG.md` |
-
-`docs/WORKING.md` is the thing to read before touching anything: it has the
-build commands, the GPU lease rules, the environment traps that have already
-cost hours, and the verification discipline.
+- [`docs/DEVELOPING.md`](docs/DEVELOPING.md): build details, the correctness suite, benchmarking, source layout
+- [`docs/DESIGN.md`](docs/DESIGN.md): architecture
+- [`docs/BENCH.md`](docs/BENCH.md): every measurement and how it was taken
+- [`docs/BACKLOG.md`](docs/BACKLOG.md): what's left, and what didn't work

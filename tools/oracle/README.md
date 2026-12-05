@@ -15,7 +15,7 @@ The oracle needs `transformers` from **GitHub main** (the `qwen4_moe`
 architecture is days old and is not in any release), plus `torch`.
 
 ```bash
-cd /home/shantanu/experiments/tenyak-engine
+cd <repo root>
 
 python3 -m venv --system-site-packages tmp/venv-oracle      # sees the system torch
 tmp/venv-oracle/bin/pip install \
@@ -225,7 +225,7 @@ logits and a single-shot forward of the same token sequence).
 ### Reproducing everything
 
 ```bash
-cd /home/shantanu/experiments/tenyak-engine
+cd <repo root>
 tmp/venv-oracle/bin/python -m tools.oracle.tiny_model --out tools/oracle/tiny-model \
     --stacked-out tools/oracle/tiny-model-stacked
 tmp/venv-oracle/bin/python -m tools.oracle.dump --model tools/oracle/tiny-model \

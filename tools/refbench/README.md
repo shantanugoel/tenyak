@@ -66,7 +66,7 @@ not in its keep list.
 
 ```bash
 # 1. the prompt has to be TEXT; tmp/prompt-16k.txt is 16,384 token ids
-/home/shantanu/experiments/tenyak-engine/tmp/venv-oracle/bin/python \
+tmp/venv-oracle/bin/python \
     tools/refbench/detok.py                 # -> tmp/refbench/prompt-16k-text.txt
 
 # 2. prompt of an exact token length (llama.cpp's own tokenizer counts it)

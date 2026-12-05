@@ -16,9 +16,9 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 LLAMA=$ROOT/tmp/llama.cpp
-MODEL=${MODEL:-/home/shantanu/experiments/tenyak-engine/models/qwen4-35b-a3b}
+MODEL=${MODEL:-$ROOT/models/qwen4-35b-a3b}
 OUT=${OUT:-$ROOT/tmp/refbench/gguf}
-PY=${PY:-/home/shantanu/experiments/tenyak-engine/tmp/venv-oracle/bin/python}
+PY=${PY:-$ROOT/tmp/venv-oracle/bin/python}
 
 mkdir -p "$OUT"
 cd "$LLAMA"
