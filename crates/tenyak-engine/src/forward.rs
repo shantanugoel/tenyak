@@ -48,7 +48,7 @@ const MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
 /// Largest row count that takes the fused small-T MoE path (`moe_decode`).
 fn moe_decode_max_t() -> usize {
-    std::env::var("TENYAK_MOE_DECODE_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
+    std::env::var("TENYAK_MOE_DECODE_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
 }
 
 /// Rows per DeltaNet chunk.  The model's `chunk_size` is 64, but the chunked
@@ -1818,9 +1818,11 @@ impl Engine {
             self.store.ensure_slices(moe.down_proj, &which)?;
         }
         // Small T: routed + shared experts in two fused launches (see
-        // `k_moed_up` / `k_moed_down`).  `TENYAK_MOE_DECODE_MAX_T` (default 4)
-        // bounds it; each (token, expert) pair reads its expert's weights, so a
-        // batch with repeated experts reads them more than once.
+        // `k_moed_up` / `k_moed_down`).  `TENYAK_MOE_DECODE_MAX_T` (default 16)
+        // bounds it.  Each (token, expert) pair reads its expert's weights, but
+        // the pairs of one row tile run together, so an expert several rows
+        // share mostly comes from L2: at 5..16 rows this beats the grouped
+        // GEMM by 2-3 ms per forward.
         if t <= moe_decode_max_t() && kernels::moe_decode_ok(t, k, h, i, si)
             && kernels::moe_decode_workspace_bytes(t, k, i, si) <= self.moe_ws.bytes()
         {

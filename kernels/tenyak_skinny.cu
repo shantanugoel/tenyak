@@ -1,5 +1,5 @@
 // Skinny GEMM for decode and speculative verify: y[M][N] = x[M][K] . W[N][K]^T
-// with M <= 8, bf16 in, fp32 accumulation, every output rounded to bf16 once.
+// with M <= 16, bf16 in, fp32 accumulation, every output rounded to bf16 once.
 //
 // At M = 1..8 a projection is a pure weight stream: the weights are read once
 // and the arithmetic is M FLOP per byte.  cuBLASLt's choice there is a gemv
@@ -191,12 +191,14 @@ cudaError_t launch_m(const void *x, const void *w, void *y, int n, int k, cudaSt
         e = getenv("TENYAK_SKINNY_BIG_W");
         big_w = e ? atoi(e) : 4;
     }
+    // a lane stores one (row, m) sum, so R * M must fit in a warp
+    constexpr int RB = M > 8 ? 2 : 4;
     if (n >= big_n) {
         switch (big_w) {
-            case 1: return launch<M, 4, 1, 1>(x, w, y, n, k, s);
-            case 2: return launch<M, 4, 1, 2>(x, w, y, n, k, s);
-            case 8: return launch<M, 4, 1, 8>(x, w, y, n, k, s);
-            default: return launch<M, 4, 1, 4>(x, w, y, n, k, s);
+            case 1: return launch<M, RB, 1, 1>(x, w, y, n, k, s);
+            case 2: return launch<M, RB, 1, 2>(x, w, y, n, k, s);
+            case 8: return launch<M, RB, 1, 8>(x, w, y, n, k, s);
+            default: return launch<M, RB, 1, 4>(x, w, y, n, k, s);
         }
     }
     if (n >= 192 * 4 || k < 1024) return launch<M, 2, 2, 4>(x, w, y, n, k, s);  // 4 rows/block
@@ -209,7 +211,7 @@ cudaError_t launch_m(const void *x, const void *w, void *y, int n, int k, cudaSt
 // falls back), or a negative CUDA error.
 extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int n, int k,
                               void *stream) {
-    if (m < 1 || m > 8 || n < 1 || k < 8 || (k & 7) != 0) return 1;
+    if (m < 1 || m > 16 || n < 1 || k < 8 || (k & 7) != 0) return 1;
     if ((((uintptr_t)x) | ((uintptr_t)w)) & 15) return 1;
     cudaStream_t s = (cudaStream_t)stream;
     cudaError_t e;
@@ -221,7 +223,15 @@ extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int 
         case 5: e = launch_m<5>(x, w, y, n, k, s); break;
         case 6: e = launch_m<6>(x, w, y, n, k, s); break;
         case 7: e = launch_m<7>(x, w, y, n, k, s); break;
-        default: e = launch_m<8>(x, w, y, n, k, s); break;
+        case 8: e = launch_m<8>(x, w, y, n, k, s); break;
+        case 9: e = launch_m<9>(x, w, y, n, k, s); break;
+        case 10: e = launch_m<10>(x, w, y, n, k, s); break;
+        case 11: e = launch_m<11>(x, w, y, n, k, s); break;
+        case 12: e = launch_m<12>(x, w, y, n, k, s); break;
+        case 13: e = launch_m<13>(x, w, y, n, k, s); break;
+        case 14: e = launch_m<14>(x, w, y, n, k, s); break;
+        case 15: e = launch_m<15>(x, w, y, n, k, s); break;
+        default: e = launch_m<16>(x, w, y, n, k, s); break;
     }
     return e == cudaSuccess ? 0 : -(int)e;
 }

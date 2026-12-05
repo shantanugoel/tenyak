@@ -1433,8 +1433,12 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
 #ifndef QSA_ATTN_TILE
 #define QSA_ATTN_TILE 256
 #endif
-// the split-K partials scratch (see `qsa_part_workspace`)
-#define QSA_PART_BYTES (8u << 20)
+// the split-K partials scratch (see `qsa_part_workspace`).  Sized for the
+// row-invariant split up to QSA_SPLIT_INVARIANT_T = 16 rows on the real shape
+// (16 rows x 2 kv heads x 96 chunks x 8 x 258 floats = 25.4 MB): a smaller
+// scratch made 6..16-row verifies fall back to one block per (row, kv head),
+// ~1 ms per layer at 9 rows and not row-invariant.
+#define QSA_PART_BYTES (32u << 20)
 
 // write this row's k/v into the KV cache
 __global__ void k_qsa_cache_write(const bf16 *__restrict__ k, const bf16 *__restrict__ v,
