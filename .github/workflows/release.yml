@@ -1,0 +1,78 @@
+# Build the server binaries for a DGX Spark (linux-aarch64, CUDA 13, sm_121)
+# and publish them as a GitHub release.
+#
+#   git tag v0.1.0 && git push origin v0.1.0     # build + release
+#   Actions -> release -> Run workflow             # build only (dry run)
+#
+# The runner has no GPU; nvcc only needs the toolkit to compile the kernels.
+# The binaries link libcudart / libcublasLt dynamically, which every CUDA 13
+# install (including DGX OS) already has.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the crate version
+        if: github.ref_type == 'tag'
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have=$(grep -m1 '^version' crates/tenyak-serve/Cargo.toml | cut -d'"' -f2)
+          if [ "$want" != "$have" ]; then
+            echo "tag $GITHUB_REF_NAME does not match crate version $have" >&2
+            exit 1
+          fi
+
+      - name: Install the CUDA 13.0 toolkit (compiler, runtime, cuBLAS)
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0 libcublas-dev-13-0
+          /usr/local/cuda-13.0/bin/nvcc --version
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Build
+        run: cargo build --release --locked --bin tenyak-serve --bin tenyak-hold --bin tenyak-tokenize
+
+      - name: Package
+        id: pkg
+        run: |
+          ver="${GITHUB_REF_NAME}"
+          [ "$GITHUB_REF_TYPE" = tag ] || ver="dev-${GITHUB_SHA::7}"
+          name="tenyak-${ver}-linux-aarch64-cuda13"
+          mkdir -p "dist/$name/bin"
+          cp target/release/tenyak-serve target/release/tenyak-hold target/release/tenyak-tokenize "dist/$name/bin/"
+          cp README.md LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: dist/${{ steps.pkg.outputs.name }}.tar.gz*
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ -f "$notes" ]; then args=(--notes-file "$notes"); else args=(--generate-notes); fi
+          gh release create "$GITHUB_REF_NAME" --title "tenyak ${GITHUB_REF_NAME}" "${args[@]}" \
+            dist/${{ steps.pkg.outputs.name }}.tar.gz dist/${{ steps.pkg.outputs.name }}.tar.gz.sha256
