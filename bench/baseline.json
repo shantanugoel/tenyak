@@ -2,7 +2,7 @@
   "commit": "689e45b8a5feda1bcfdf3b280e0ef69dcb3c624f",
   "dirty": true,
   "recorded": "2026-12-05T22:40:00",
-  "note": "BF16, DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline`.",
+  "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8), DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline` (fp8_* added by hand from gate runs before the FP8 support was committed; A/B of an fp8_* suspect needs a base commit with FP8 support, --base).",
   "metrics": {
     "cold_first_s": {
       "value": 2.4357,
@@ -23,6 +23,76 @@
       "value": 32.069,
       "higher_is_better": false,
       "tol_pct": 2.0
+    },
+    "fp8_cold_first_s": {
+      "value": 2.3489,
+      "higher_is_better": false,
+      "tol_pct": 12.0
+    },
+    "fp8_cold_resident_s": {
+      "value": 5.08,
+      "higher_is_better": false,
+      "tol_pct": 12.0
+    },
+    "fp8_decode_8k_ms": {
+      "value": 27.613,
+      "higher_is_better": false,
+      "tol_pct": 2.0
+    },
+    "fp8_multi_1x_dflash_tps": {
+      "value": 64.0,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_multi_1x_mtp_tps": {
+      "value": 51.87,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_multi_1x_plain_tps": {
+      "value": 36.79,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_multi_2x_dflash_tps": {
+      "value": 91.53,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_multi_2x_mtp_tps": {
+      "value": 82.48,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_multi_2x_plain_tps": {
+      "value": 60.61,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_multi_4x_dflash_tps": {
+      "value": 103.49,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_multi_4x_mtp_tps": {
+      "value": 103.44,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_multi_4x_plain_tps": {
+      "value": 92.65,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "fp8_prefill_8k_tps": {
+      "value": 5512.0,
+      "higher_is_better": true,
+      "tol_pct": 2.5
+    },
+    "fp8_warm_first_s": {
+      "value": 1.1399,
+      "higher_is_better": false,
+      "tol_pct": 15.0
     },
     "multi_1x_dflash_tps": {
       "value": 46.83,

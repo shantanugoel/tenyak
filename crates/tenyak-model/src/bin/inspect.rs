@@ -159,12 +159,14 @@ fn main() {
     if let Some(t) = &store.ngram {
         println!("\n== n-gram table ==");
         println!(
-            "{} shards x {} rows x {} dims = {} rows ({:.2} GB), row = {} B",
+            "{} shards x {} rows x {} dims = {} rows ({:.2} GB, {:?}), row = {} B stored, {} B gathered",
             t.tensor_ids.len(),
             t.rows_per_shard,
             t.dim,
             t.total_rows,
-            (t.total_rows * t.row_bytes) as f64 / 1e9,
+            (t.total_rows * t.src_row_bytes) as f64 / 1e9,
+            store.infos[t.tensor_ids[0]].dtype,
+            t.src_row_bytes,
             t.row_bytes
         );
         // Verify the constants against the reference construction.

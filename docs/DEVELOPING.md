@@ -27,11 +27,12 @@ tools/gate correct exact      # any subset of: fast cpu correct exact perf
 
 | stage | what must hold |
 |---|---|
-| `fast` | the tiny-model suite below, `decodecheck` with exactly its 3 known failures, unit tests |
+| `fast` | the tiny-model suite below (including `forwardcheck` on the per-expert `tools/oracle/tiny-model`), `decodecheck` with exactly its 3 known failures, `moefp8check` (FP8 expert kernels bitwise equal to the BF16 kernels on dequantised weights), unit tests |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), a decoder fuzz under an 8 GB cap, `videoproccheck` (bit-identical to the checkpoint's video processor) |
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2 |
 | `exact` | `multibench` at 4, 2 and 1 streams: MTP and DFlash2 output identical to plain output of the same build, and plain output identical to the saved reference |
-| `perf` | 8k and 64k prefill tok/s and decode ms/token, multibench tok/s, cold first token, cold fully resident, warm (holder) first token, against `bench/baseline.json` |
+| `fp8` | the FP8 checkpoint `models/qwen4-35b-a3b-fp8` (in the default run when present, else skipped with a note): `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor (argmax agreement at most 3 points below the floor's, mean-NLL shift at most twice the floor's or 0.01), `multibench` speculation == plain and plain == `bench/ref/fp8_multi-*` |
+| `perf` | 8k and 64k prefill tok/s and decode ms/token, multibench tok/s, cold first token, cold fully resident, warm (holder) first token, against `bench/baseline.json`; with the `fp8` stage also the `fp8_*` metrics (8k, multibench, cold, warm) |
 
 A metric outside its tolerance (prefill 2.5%, decode 2%, multibench 3%, cold
 12%, warm 15%, all a few times the measured run-to-run noise) is not failed on
@@ -100,6 +101,8 @@ The bar that must not regress:
 | `mmcheck --spec 96` real, video (+ `TENYAK_DFLASH`) | speculative output identical to plain, drafts accepted |
 | `tools/serve_e2e.py` real | the OpenAI surface: auth, thinking on/off (streamed and not), sampling parameters and seeds, `min_tokens`, refusals, tool calls (streamed and not), video by path / data URL / frame options |
 | `nvfp4test` | 82 checks |
+| `moefp8check` | PASS: decode (T 1..16) and grouped (T 17..4096) FP8 expert kernels bitwise equal to the BF16 kernels on `fp8_dequant` weights, `fp8_dequant` equal to a host `bf16(e4m3(q)·s)`, deterministic, 4 negative controls (one block scale ×1.01) detected |
+| `storecheck models/qwen4-35b-a3b-fp8` | PASS: fused expert tensors and scales byte-equal to their pieces, 2-expert slices, FP8 n-gram rows equal `bf16(e4m3(q)·scale)` |
 | `decodecheck` | 414 checks, **3 known failures** |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
 
@@ -226,7 +229,7 @@ returns from a forward long before the GPU has finished.
 | path | what |
 |---|---|
 | `crates/tenyak-cuda` | CUDA bindings, cuBLASLt wrapper, kernel launchers, `nvfp4test` |
-| `crates/tenyak-model` | config, safetensors index, the three-tier weight store, n-gram hashing |
+| `crates/tenyak-model` | config (and `quantization_config` validation), safetensors index, checkpoint layout adapters (`layout.rs`: per-expert → stacked), the three-tier weight store, n-gram hashing |
 | `crates/tenyak-engine` | forward pass, state pool, scheduler, MTP, vision tower, image processor, profiler |
 | `crates/tenyak-tokenizer` | tiktoken BPE, Qwen4 special tokens, chat template |
 | `crates/tenyak-serve` | sampler, generate loop, OpenAI HTTP server |

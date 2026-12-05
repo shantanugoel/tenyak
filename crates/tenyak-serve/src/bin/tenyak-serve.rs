@@ -252,8 +252,9 @@ fn main() {
     });
     let info = handle.info().clone();
     eprintln!(
-        "engine ready in {:.2}s: vocab {}, eos {}, max_len {}, slots {}, vision {}",
+        "engine ready in {:.2}s: weights {}, vocab {}, eos {}, max_len {}, slots {}, vision {}",
         t0.elapsed().as_secs_f64(),
+        cfg.weight_format(),
         info.vocab,
         info.eos,
         info.max_len,

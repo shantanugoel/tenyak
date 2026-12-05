@@ -318,12 +318,134 @@ pub struct Config {
     pub vision_end_token_id: Option<u64>,
     #[serde(default)]
     pub tie_word_embeddings: bool,
+    /// Present on a quantised checkpoint.  [`Config::load`] rejects any
+    /// scheme the engine does not implement, so a checkpoint is never run with
+    /// its weights misread.
+    #[serde(default)]
+    pub quantization_config: Option<QuantConfig>,
+}
+
+/// `config.json`'s `quantization_config`, as transformers'
+/// `FineGrainedFP8Config` writes it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuantConfig {
+    pub quant_method: String,
+    #[serde(default)]
+    pub fmt: Option<String>,
+    #[serde(default)]
+    pub weight_block_size: Option<Vec<usize>>,
+    #[serde(default)]
+    pub activation_scheme: Option<String>,
+    #[serde(default)]
+    pub weight_per_tensor: Option<bool>,
+    #[serde(default)]
+    pub scale_fmt: Option<String>,
+    #[serde(default)]
+    pub modules_to_not_convert: Option<Vec<String>>,
+    #[serde(default)]
+    pub modules_to_convert: Option<Vec<String>>,
+}
+
+/// The FP8 weight block the kernels implement.
+pub const FP8_BLOCK: usize = 128;
+
+impl QuantConfig {
+    /// Whether the engine implements this scheme.
+    ///
+    /// Supported: `fp8` with E4M3 weights and fp32 `weight_scale_inv` per
+    /// 128x128 block (DeepSeek-V3 style, `Qwen/Qwen4-35B-A3B-FP8`).  Weights
+    /// are dequantised in the kernels to `bf16(q * scale)`, the value
+    /// transformers' `Fp8Dequantize` gives them, and multiplied with bf16
+    /// activations; activations are never quantised, so
+    /// `activation_scheme: dynamic` (per-token FP8 activations in upstream's
+    /// FP8 GEMMs, a speed device) is accepted and not reproduced.  Which
+    /// tensors are FP8 is read from the checkpoint's dtypes, not from the
+    /// module lists.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.quant_method.as_str() {
+            "fp8" => {
+                if let Some(f) = &self.fmt {
+                    if f != "e4m3" {
+                        return Err(format!("fp8 fmt {f:?} is not supported (only e4m3)"));
+                    }
+                }
+                if self.weight_per_tensor == Some(true) {
+                    return Err("per-tensor FP8 weight scales are not supported".into());
+                }
+                match self.weight_block_size.as_deref() {
+                    Some([a, b]) if *a == FP8_BLOCK && *b == FP8_BLOCK => {}
+                    other => {
+                        return Err(format!(
+                            "fp8 weight_block_size {other:?} is not supported (only [128, 128])"
+                        ))
+                    }
+                }
+                if let Some(f) = &self.scale_fmt {
+                    if f != "float" {
+                        return Err(format!("fp8 scale_fmt {f:?} is not supported (only fp32 scales)"));
+                    }
+                }
+                if let Some(a) = &self.activation_scheme {
+                    if a != "dynamic" {
+                        return Err(format!("fp8 activation_scheme {a:?} is not supported"));
+                    }
+                }
+                Ok(())
+            }
+            m => Err(format!("quantization method {m:?} is not supported")),
+        }
+    }
 }
 
 impl Config {
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
         let p = dir.join("config.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))
+        let c: Self = serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        if let Some(q) = &c.quantization_config {
+            q.validate().map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        Ok(c)
+    }
+
+    /// A short name for the weight format, for logs and `/v1/models`.
+    pub fn weight_format(&self) -> &'static str {
+        match &self.quantization_config {
+            Some(q) if q.quant_method == "fp8" => "fp8-e4m3-block128",
+            Some(_) => "quantized",
+            None => "bf16",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(json: &str) -> QuantConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn accepts_the_fp8_release() {
+        let c = q(r#"{"quant_method":"fp8","weight_per_tensor":false,"act_per_tensor":false,
+                     "activation_scheme":"dynamic","weight_block_size":[128,128],
+                     "modules_to_convert":["ple.ple_embedding.ngram_embedding"]}"#);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn refuses_what_the_kernels_do_not_implement() {
+        for bad in [
+            r#"{"quant_method":"fp8","weight_block_size":[64,64]}"#,
+            r#"{"quant_method":"fp8"}"#,
+            r#"{"quant_method":"fp8","weight_block_size":[128,128],"weight_per_tensor":true}"#,
+            r#"{"quant_method":"fp8","weight_block_size":[128,128],"activation_scheme":"static"}"#,
+            r#"{"quant_method":"fp8","weight_block_size":[128,128],"scale_fmt":"ue8m0"}"#,
+            r#"{"quant_method":"fp8","weight_block_size":[128,128],"fmt":"e5m2"}"#,
+            r#"{"quant_method":"awq"}"#,
+        ] {
+            assert!(q(bad).validate().is_err(), "{bad}");
+        }
     }
 }

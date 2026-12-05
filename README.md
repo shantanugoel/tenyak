@@ -9,7 +9,8 @@ to run models the way I want on my own machine.*
 
 | model | weights | notes |
 |---|---|---|
-| [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | BF16, no quantisation | text; built-in MTP head; optional [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter |
+| [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | BF16, no quantisation | text, images, video; built-in MTP head; optional [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter |
+| [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | FP8 E4M3 routed experts and n-gram table (128×128 block scales), the rest BF16 | everything the BF16 model has; 37 GiB resident instead of 67.7, decode ~15% faster |
 
 More models will follow.
 
@@ -28,6 +29,24 @@ Qwen4-35B-A3B, BF16, DGX Spark. Decode is one stream unless it says otherwise:
 | cold start to all 67.7 GiB of weights resident | **9.7 s** (first reply to a short prompt: 3.7 s) |
 | warm start with `tenyak-hold` running | **1.6 s** |
 
+**Qwen4-35B-A3B-FP8** on the same box (the gate's runs; [`docs/BENCH.md`](docs/BENCH.md#fp8-checkpoint)):
+
+| | BF16 | FP8 |
+|---|---|---|
+| resident weights / n-gram table in page cache | 67.7 / 38.1 GiB | **37.0 / 19.1 GiB** |
+| decode (plain), 8k / 64k context | 32.1 / 33.0 ms/token | **27.6 / 28.6 ms/token** (36.2 / 35.0 tok/s) |
+| 1 stream, chat: plain → MTP → DFlash2 | 31.6 → 42.7 → 46.7 tok/s | **36.8 → 51.9 → 64.0 tok/s** |
+| 4 concurrent chat streams: plain → MTP → DFlash2 | 68.2 → 77.4 → 81.2 tok/s total | **92.7 → 103.4 → 103.5 tok/s** total |
+| prefill, 8k context | 5,385 tok/s | 5,512 tok/s |
+| cold start to fully resident / warm start (holder) | 8.1 / 1.5 s | **5.1 / 1.1 s** |
+
+FP8 weights are used as `bf16(q × scale)`, the value transformers'
+`Fp8Dequantize` gives them, with BF16 activations: the FP8 expert kernels are
+bit-identical to the BF16 kernels run on the dequantised weights. On raw text
+the FP8 model's next-token argmax agrees with the BF16 model's at 91.1% of
+positions and its mean NLL is within 0.007, next to 92.7% and 0.005 for BF16
+against itself at a different prefill chunk size.
+
 Speculative decoding (MTP, DFlash2) is exact: output is token-for-token
 identical to plain decoding. It works with any number of concurrent requests:
 each step verifies every stream's drafts in one batched forward, and a cost
@@ -36,7 +55,7 @@ model decides how many draft rows each stream gets.
 ## Run it
 
 You need a DGX Spark (or another GB10 box) with CUDA 13, Rust ≥ 1.88
-(`rustup`), and ~120 GB of free disk.
+(`rustup`), and ~120 GB of free disk (~60 GB for the FP8 checkpoint).
 
 ```bash
 git clone https://github.com/shantanugoel/tenyak && cd tenyak
@@ -46,6 +65,14 @@ pip install -U huggingface_hub
 hf download Qwen/Qwen4-35B-A3B --local-dir models/qwen4-35b-a3b
 
 ./target/release/tenyak-serve --model models/qwen4-35b-a3b --listen 127.0.0.1:8080
+```
+
+For the FP8 checkpoint (55 GiB to download, 37 GiB resident) download it and
+point `--model` at it instead; the format is read from the checkpoint:
+
+```bash
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir models/qwen4-35b-a3b-fp8
+./target/release/tenyak-serve --model models/qwen4-35b-a3b-fp8 --listen 127.0.0.1:8080
 ```
 
 Then talk to it like any OpenAI endpoint:
@@ -69,7 +96,7 @@ TENYAK_DFLASH=models/dflash2 ./target/release/tenyak-serve --model models/qwen4-
 
 **Instant restarts (optional).** Keep the weights resident in a holder process;
 any server started afterwards maps them in under a second. The holder uses
-67.7 GiB while it runs.
+67.7 GiB while it runs (37.0 GiB for the FP8 checkpoint).
 
 ```bash
 ./target/release/tenyak-hold models/qwen4-35b-a3b &

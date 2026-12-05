@@ -31,6 +31,52 @@ Measurement tooling, all of which exists to keep a number honest:
 
 ---
 
+## FP8 checkpoint
+
+`Qwen/Qwen4-35B-A3B-FP8` (2026-12-06, on top of 3112042). Measured by
+`tools/gate` (`fp8` stage and the `fp8_*` perf metrics), next to the same
+gate's BF16 numbers from the same build; the BF16 column is that build's full
+gate run, every metric within tolerance of `bench/baseline.json`.
+
+| | BF16 | FP8 | how |
+|---|---|---|---|
+| resident weights | 67.7 GiB | **37.0 GiB** | trunk routed experts in FP8 30.0 GiB, everything else 7.0 GiB |
+| n-gram table (page cache) | 38.15 GiB | **19.07 GiB** | E4M3 rows, one per-tensor scale |
+| decode 8k, ms/token | 32.15 | **27.61** | `ctxbench --len 8192 --chunk 8192 --decode 256 --repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0` |
+| decode 64k, ms/token | 33.04 | **28.58** | same, `--len 65536 --chunk 16384` |
+| prefill 8k, tok/s | 5,385 | 5,512 | same run |
+| prefill 64k, tok/s | 5,311 | 5,267 | same run |
+| multibench 1x plain / MTP / DFlash2, tok/s | 31.6 / 42.7 / 46.7 | **36.8 / 51.9 / 64.0** | `multibench --decode 256`, gate sets |
+| multibench 2x plain / MTP / DFlash2, tok/s total | 48.4 / 64.5 / 74.3 | **60.6 / 82.5 / 91.5** | |
+| multibench 4x plain / MTP / DFlash2, tok/s total | 68.2 / 77.4 / 81.2 | **92.7 / 103.4 / 103.5** | |
+| cold: first token / fully resident, s | 2.41 / 8.05 | **2.35 / 5.08** | `tools/coldcache` then `ctxbench --len 8 --wait-resident` |
+| warm (holder) first token, s | 1.47 | **1.14** | `tenyak-hold` running |
+
+Speculative output (MTP and DFlash2, 1/2/4 streams) is token-for-token
+identical to plain FP8 output; plain FP8 output is pinned in
+`bench/ref/fp8_multi-*`.
+
+**Quality** (`nllcheck`, `refdata/prompts/essay.ids`, 6144 positions, against
+BF16 with 2048-row chunks):
+
+| | argmax agreement | mean NLL shift | mean \|ΔNLL\| |
+|---|---|---|---|
+| BF16, 1024-row chunks (the noise floor) | 92.7% | −0.0052 | 0.142 |
+| FP8, 2048-row chunks | 91.1% | −0.0066 | 0.168 |
+
+**Kernels** (`moefp8check`, real shapes, synthetic weights; bitwise equal to the
+BF16 kernels on the dequantised weights at every size):
+
+| | BF16 | FP8 |
+|---|---|---|
+| `moe_decode`, T = 1 / 4 / 16 | 0.243 / 0.851 / 2.786 ms | 0.143 / 0.462 / 1.444 ms |
+| grouped experts T = 64 / 512 / 4096 | 6.20 / 7.45 / 9.67 ms | 3.42 / 4.08 / 6.94 ms |
+
+At T = 4096 the gate_up / down passes are 5.60 / 3.12 ms (BF16) against
+3.73 / 2.32 ms (FP8), so a 16384-row prefill chunk is still mostly bound by the
+dense GEMMs and the BF16 tensor-core math: FP8 prefill is about BF16's.
+Decode is where the halved expert bytes show (−4.5 ms/token, 40 layers).
+
 ## Current numbers (2026-12-05, commit d4f7821+)
 
 Everything after this section is **history**: it was measured on older builds and

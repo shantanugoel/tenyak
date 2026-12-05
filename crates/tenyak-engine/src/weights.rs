@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use tenyak_model::{ModelStore, TextConfig};
+use tenyak_model::{Dtype, ModelStore, TextConfig, FP8_BLOCK};
 
 const PREFIX: &str = "model.language_model.";
 
@@ -54,14 +54,26 @@ pub struct QsaWeights {
     pub index_k_norm: usize,
 }
 
+/// The routed experts' weight format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertFormat {
+    /// bf16 weights
+    Bf16,
+    /// E4M3 weights with fp32 `weight_scale_inv` per 128x128 block:
+    /// `gate_up_scale` `[E, 2*ceil(I/128), ceil(H/128)]` (gate blocks, then up
+    /// blocks), `down_scale` `[E, ceil(H/128), ceil(I/128)]`.
+    Fp8Block { gate_up_scale: usize, down_scale: usize },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MoeWeights {
     pub router: usize,
-    /// Stacked `[E, 2*I, H]`; the per-expert checkpoint layout is not supported
-    /// (the released model ships stacked, as does the oracle's stacked variant).
+    /// Stacked `[E, 2*I, H]`.  A per-expert checkpoint is presented stacked
+    /// by the store (`tenyak_model::layout`).
     pub gate_up_proj: usize,
     /// Stacked `[E, H, I]`
     pub down_proj: usize,
+    pub format: ExpertFormat,
     pub shared_gate_proj: usize,
     pub shared_up_proj: usize,
     pub shared_down_proj: usize,
@@ -136,6 +148,13 @@ impl<'a> Resolver<'a> {
     /// Resolve and check the shape, so a config/checkpoint disagreement fails
     /// at load instead of as a silent wrong answer later.
     fn shaped(&self, name: &str, want: &[usize]) -> Result<usize, String> {
+        self.typed(name, want, Dtype::BF16)
+    }
+
+    /// [`Self::shaped`] for a dtype other than bf16.  Every tensor's dtype is
+    /// checked: a quantised checkpoint that quantises something the engine
+    /// reads as bf16 must fail here, not compute garbage.
+    fn typed(&self, name: &str, want: &[usize], dtype: Dtype) -> Result<usize, String> {
         let t = self.store.require(name)?;
         if t.shape != want {
             return Err(format!(
@@ -143,7 +162,47 @@ impl<'a> Resolver<'a> {
                 t.shape, want
             ));
         }
+        if t.dtype != dtype {
+            return Err(format!(
+                "{name}: dtype {:?}, but the engine reads it as {dtype:?}",
+                t.dtype
+            ));
+        }
         Ok(t.id)
+    }
+
+    /// An MoE block's weights (`m` ends in `mlp.`): bf16 or FP8 experts,
+    /// decided by the checkpoint's dtype.
+    fn moe(&self, m: &str, cfg: &TextConfig) -> Result<MoeWeights, String> {
+        let (e, h, i) = (cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size);
+        let si = cfg.shared_expert_intermediate_size;
+        let gu = format!("{m}experts.gate_up_proj");
+        let dn = format!("{m}experts.down_proj");
+        let (gate_up_proj, down_proj, format) = match self.store.require(&gu)?.dtype {
+            Dtype::BF16 => (self.shaped(&gu, &[e, 2 * i, h])?, self.shaped(&dn, &[e, h, i])?, ExpertFormat::Bf16),
+            Dtype::F8E4M3 => {
+                let (bi, bh) = (i.div_ceil(FP8_BLOCK), h.div_ceil(FP8_BLOCK));
+                (
+                    self.typed(&gu, &[e, 2 * i, h], Dtype::F8E4M3)?,
+                    self.typed(&dn, &[e, h, i], Dtype::F8E4M3)?,
+                    ExpertFormat::Fp8Block {
+                        gate_up_scale: self.typed(&format!("{gu}_scale_inv"), &[e, 2 * bi, bh], Dtype::F32)?,
+                        down_scale: self.typed(&format!("{dn}_scale_inv"), &[e, bh, bi], Dtype::F32)?,
+                    },
+                )
+            }
+            d => return Err(format!("{gu}: expert weights in {d:?} are not supported")),
+        };
+        Ok(MoeWeights {
+            router: self.shaped(&format!("{m}gate.weight"), &[e, h])?,
+            gate_up_proj,
+            down_proj,
+            format,
+            shared_gate_proj: self.shaped(&format!("{m}shared_expert.gate_proj.weight"), &[si, h])?,
+            shared_up_proj: self.shaped(&format!("{m}shared_expert.up_proj.weight"), &[si, h])?,
+            shared_down_proj: self.shaped(&format!("{m}shared_expert.down_proj.weight"), &[h, si])?,
+            shared_gate: self.shaped(&format!("{m}shared_expert_gate.weight"), &[1, h])?,
+        })
     }
 
     fn hc(&self, module: &str, cfg: &TextConfig, with_inject: bool) -> Result<HcWeights, String> {
@@ -178,9 +237,6 @@ impl<'a> Resolver<'a> {
         }
         let h = cfg.hidden_size;
         let hdim = cfg.hc_count * h;
-        let e = cfg.num_experts;
-        let i = cfg.moe_intermediate_size;
-        let si = cfg.shared_expert_intermediate_size;
         let hd = cfg.head_dim();
         let nh = cfg.num_attention_heads;
         let nkv = cfg.num_key_value_heads;
@@ -203,16 +259,7 @@ impl<'a> Resolver<'a> {
             index_q_norm: self.shaped(&format!("{sa}indexer.q_layernorm.weight"), &[idx_d])?,
             index_k_norm: self.shaped(&format!("{sa}indexer.k_layernorm.weight"), &[idx_d])?,
         };
-        let m = format!("{lp}mlp.");
-        let moe = MoeWeights {
-            router: self.shaped(&format!("{m}gate.weight"), &[e, h])?,
-            gate_up_proj: self.shaped(&format!("{m}experts.gate_up_proj"), &[e, 2 * i, h])?,
-            down_proj: self.shaped(&format!("{m}experts.down_proj"), &[e, h, i])?,
-            shared_gate_proj: self.shaped(&format!("{m}shared_expert.gate_proj.weight"), &[si, h])?,
-            shared_up_proj: self.shaped(&format!("{m}shared_expert.up_proj.weight"), &[si, h])?,
-            shared_down_proj: self.shaped(&format!("{m}shared_expert.down_proj.weight"), &[h, si])?,
-            shared_gate: self.shaped(&format!("{m}shared_expert_gate.weight"), &[1, h])?,
-        };
+        let moe = self.moe(&format!("{lp}mlp."), cfg)?;
 
         Ok(Some(MtpWeights {
             fc_embedding: self.shaped("mtp.fc_embedding.weight", &[h, h])?,
@@ -241,9 +288,6 @@ impl Weights {
         let key_dim = cfg.linear_key_head_dim * cfg.linear_num_key_heads;
         let val_dim = cfg.linear_value_head_dim * cfg.linear_num_value_heads;
         let conv_dim = key_dim * 2 + val_dim;
-        let e = cfg.num_experts;
-        let i = cfg.moe_intermediate_size;
-        let si = cfg.shared_expert_intermediate_size;
         let hd = cfg.head_dim();
         let nh = cfg.num_attention_heads;
         let nkv = cfg.num_key_value_heads;
@@ -296,16 +340,7 @@ impl Weights {
                 None
             };
 
-            let m = format!("{lp}mlp.");
-            let moe = MoeWeights {
-                router: r.shaped(&format!("{m}gate.weight"), &[e, h])?,
-                gate_up_proj: r.shaped(&format!("{m}experts.gate_up_proj"), &[e, 2 * i, h])?,
-                down_proj: r.shaped(&format!("{m}experts.down_proj"), &[e, h, i])?,
-                shared_gate_proj: r.shaped(&format!("{m}shared_expert.gate_proj.weight"), &[si, h])?,
-                shared_up_proj: r.shaped(&format!("{m}shared_expert.up_proj.weight"), &[si, h])?,
-                shared_down_proj: r.shaped(&format!("{m}shared_expert.down_proj.weight"), &[h, si])?,
-                shared_gate: r.shaped(&format!("{m}shared_expert_gate.weight"), &[1, h])?,
-            };
+            let moe = r.moe(&format!("{lp}mlp."), cfg)?;
 
             let ple = match cfg.ple_index_for_layer(l) {
                 None => None,

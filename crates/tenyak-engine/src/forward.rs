@@ -34,7 +34,7 @@ use crate::profile::{Profile, Stage};
 use crate::rope::RopeTable;
 use crate::vision::{splice_image_embeddings_device, Grid, VisionTower};
 use crate::state::{QsaState, StatePool};
-use crate::weights::{GdnWeights, MoeWeights, QsaWeights, Weights};
+use crate::weights::{ExpertFormat, GdnWeights, MoeWeights, QsaWeights, Weights};
 use crate::workspace::Workspace;
 
 /// Longest DeltaNet segment that still takes the recurrent kernel.
@@ -2000,6 +2000,14 @@ impl Engine {
         let wsu = self.store.device_ptr(moe.shared_up_proj)?;
         let wsd = self.store.device_ptr(moe.shared_down_proj)?;
         let wgate = self.store.device_ptr(moe.shared_gate)?;
+        // FP8 experts: their block scales (small; resident with the dense weights)
+        let fp8 = match moe.format {
+            ExpertFormat::Bf16 => None,
+            ExpertFormat::Fp8Block { gate_up_scale, down_scale } => Some(kernels::Fp8Scales {
+                gate_up: self.store.device_ptr(gate_up_scale)? as *const f32,
+                down: self.store.device_ptr(down_scale)? as *const f32,
+            }),
+        };
 
         self.lt
             .gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wr as *const c_void, ws.router_logits.as_ptr(), t, e, h)
@@ -2077,24 +2085,45 @@ impl Engine {
             } else {
                 (std::ptr::null_mut(), std::ptr::null_mut())
             };
-            kernels::moe_decode(
-                s,
-                ws.mixed.as_ptr() as *const c_void,
-                ws.route_idx.as_ptr() as *const i32,
-                ws.route_w_bf16.as_ptr() as *const c_void,
-                wgu as *const c_void,
-                wd as *const c_void,
-                wsg as *const c_void,
-                wsu as *const c_void,
-                wsd as *const c_void,
-                wgate as *const c_void,
-                ws.block_out.as_ptr(),
-                dbg_e,
-                dbg_s,
-                self.moe_ws.as_ptr(),
-                self.moe_ws.bytes(),
-                t, k, h, i, si,
-            )
+            match fp8 {
+                None => kernels::moe_decode(
+                    s,
+                    ws.mixed.as_ptr() as *const c_void,
+                    ws.route_idx.as_ptr() as *const i32,
+                    ws.route_w_bf16.as_ptr() as *const c_void,
+                    wgu as *const c_void,
+                    wd as *const c_void,
+                    wsg as *const c_void,
+                    wsu as *const c_void,
+                    wsd as *const c_void,
+                    wgate as *const c_void,
+                    ws.block_out.as_ptr(),
+                    dbg_e,
+                    dbg_s,
+                    self.moe_ws.as_ptr(),
+                    self.moe_ws.bytes(),
+                    t, k, h, i, si,
+                ),
+                Some(sc) => kernels::moe_decode_fp8(
+                    s,
+                    ws.mixed.as_ptr() as *const c_void,
+                    ws.route_idx.as_ptr() as *const i32,
+                    ws.route_w_bf16.as_ptr() as *const c_void,
+                    wgu as *const c_void,
+                    wd as *const c_void,
+                    sc,
+                    wsg as *const c_void,
+                    wsu as *const c_void,
+                    wsd as *const c_void,
+                    wgate as *const c_void,
+                    ws.block_out.as_ptr(),
+                    dbg_e,
+                    dbg_s,
+                    self.moe_ws.as_ptr(),
+                    self.moe_ws.bytes(),
+                    t, k, h, i, si,
+                ),
+            }
             .map_err(|e| format!("moe decode: {e}"))?;
             self.cap(&format!("moe.{tag}.experts"), ws.expert_out.as_ptr(), t * h);
             self.cap(&format!("router.{tag}.logits"), ws.router_logits.as_ptr(), t * cfg.num_experts);
@@ -2139,20 +2168,37 @@ impl Engine {
         self.cap(&format!("moe.{tag}.shared_expert"), ws.sh_out.as_ptr(), t * h);
 
         let dbg_e = if self.capture { ws.expert_out.as_ptr() } else { std::ptr::null_mut() };
-        kernels::moe_experts_shared(
-            s,
-            ws.mixed.as_ptr() as *const c_void,
-            ws.route_w_bf16.as_ptr() as *const c_void,
-            ws.route_idx.as_ptr() as *const i32,
-            wgu as *const c_void,
-            wd as *const c_void,
-            ws.block_out.as_ptr(),
-            self.moe_ws.as_ptr(), self.moe_ws.bytes(),
-            t, e, k, h, i,
-            ws.sh_out.as_ptr() as *const c_void,
-            ws.sh_gate_sig.as_ptr() as *const c_void,
-            dbg_e,
-        )
+        match fp8 {
+            None => kernels::moe_experts_shared(
+                s,
+                ws.mixed.as_ptr() as *const c_void,
+                ws.route_w_bf16.as_ptr() as *const c_void,
+                ws.route_idx.as_ptr() as *const i32,
+                wgu as *const c_void,
+                wd as *const c_void,
+                ws.block_out.as_ptr(),
+                self.moe_ws.as_ptr(), self.moe_ws.bytes(),
+                t, e, k, h, i,
+                ws.sh_out.as_ptr() as *const c_void,
+                ws.sh_gate_sig.as_ptr() as *const c_void,
+                dbg_e,
+            ),
+            Some(sc) => kernels::moe_experts_fp8(
+                s,
+                ws.mixed.as_ptr() as *const c_void,
+                ws.route_w_bf16.as_ptr() as *const c_void,
+                ws.route_idx.as_ptr() as *const i32,
+                wgu as *const c_void,
+                wd as *const c_void,
+                sc,
+                ws.block_out.as_ptr(),
+                self.moe_ws.as_ptr(), self.moe_ws.bytes(),
+                t, e, k, h, i,
+                ws.sh_out.as_ptr() as *const c_void,
+                ws.sh_gate_sig.as_ptr() as *const c_void,
+                dbg_e,
+            ),
+        }
         .map_err(|e| format!("experts: {e}"))?;
 
         self.cap(&format!("moe.{tag}.experts"), ws.expert_out.as_ptr(), t * h);

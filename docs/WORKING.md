@@ -10,9 +10,13 @@ item list and the verified baseline; `docs/BENCH.md` has measured numbers;
 A Rust + CUDA inference engine for the NVIDIA DGX Spark: a single GB10
 (Grace Blackwell, sm_121, CUDA 13.0, aarch64, 20 CPU cores, **121.6 GiB
 unified memory, no swap**). It is meant to host more than one model; the
-first, and so far the only one, is **Qwen/Qwen4-35B-A3B**, and most of the
-code and every number in these docs is about it. Weights are BF16 and stay
-BF16 — no weight quantisation. Streaming the n-gram table from disk is fine.
+first is **Qwen/Qwen4-35B-A3B**, and most of the code and every number in
+these docs is about it. It runs from two checkpoints: the BF16 release and
+**Qwen/Qwen4-35B-A3B-FP8** (FP8 routed experts and n-gram table; see
+"Weight formats" in `docs/DESIGN.md`). More models and quantisations will
+follow, and **adding one must not cost an existing model a feature or any
+performance**: `tools/gate` holds every checkpoint present to its correctness,
+exactness and perf baseline. Streaming the n-gram table from disk is fine.
 
 The goals for Qwen4-35B-A3B, in the user's words: best performance and quality for
 
@@ -30,6 +34,9 @@ This is the constraint that shapes all parallel work.
   warmed (60.0 GiB routed experts + 4.2 GiB dense + 1.9 GiB embed/lm_head +
   1.6 GiB MTP). The 38.15 GiB n-gram PLE table is never copied; it is streamed
   per token from the mmap and lives in the page cache.
+* The FP8 checkpoint (`models/qwen4-35b-a3b-fp8`) is 54.6 GiB on disk and
+  **37.0 GiB resident** (30.0 GiB FP8 routed experts); its n-gram table is
+  19.07 GiB of E4M3 rows.
 * **Two processes cannot both load the real checkpoint.** They will not fit.
 * Any timing taken while another process is on the GPU is worthless.
 
@@ -284,6 +291,13 @@ re-runs it must copy `q` first.
 * Real checkpoint bytes: 105.84 GiB = routed experts 60.00 + PLE n-gram 38.15
   (never copied) + dense 4.20 + embed/lm_head 1.89 + MTP 1.60. Vision: 333
   tensors under `model.visual.`; MTP: 31 tensors under `mtp.`.
+* The FP8 checkpoint stores routed experts **per expert**
+  (`experts.{e}.{gate,up,down}_proj.weight` + `weight_scale_inv`, 64,361
+  tensors in all); the store presents them as the stacked tensors the
+  kernels use, without copying (`tenyak_model::layout`). Only routed experts
+  (trunk and MTP) and the n-gram table are FP8; vision, shared experts,
+  attention, GDN, HC, embeddings and lm_head are BF16. The n-gram table has one
+  BF16 `weight_scale` and is dequantised in the gather.
 
 ## Verification discipline — not optional
 
@@ -321,6 +335,10 @@ re-runs it must copy `q` first.
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
 | `decodecheck` | 414 checks, **3 known failures** (`step.7.deltanet.2.{core,norm_out,out}`) |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
+| `forwardcheck` tiny per-expert (`tools/oracle/tiny-model`) | 68/68 |
+| `moefp8check` | PASS: FP8 expert kernels bitwise equal to the BF16 ones on dequantised weights, T = 1..4096; 4 negative controls detected |
+| `storecheck` FP8 / BF16 | PASS (fused tensors, FP8 n-gram rows) |
+| `tools/gate fp8` | NLL vs BF16 inside the noise-floor bound; MTP/DFlash2 == plain; plain == `bench/ref/fp8_multi-*` |
 
 `cargo build --release --workspace --all-targets` and `cargo clippy --release
 --workspace --all-targets` are both warning-free; keep them that way. The

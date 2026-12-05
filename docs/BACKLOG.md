@@ -29,7 +29,18 @@ beaten.
 | warm boot (holder), 8-token prompt | 1.61 s process wall | — | — | `tenyak-hold` |
 
 **Not reachable without changing the weights:** decode faster than ~28 ms/token
-without speculation. Quantising weights is out of scope (BF16 only).
+without speculation on the BF16 checkpoint. The FP8 checkpoint
+(`Qwen/Qwen4-35B-A3B-FP8`, `docs/DESIGN.md` §2.2) decodes at 27.6 ms/token
+plain; its open items are in "FP8 follow-ups" below.
+
+### FP8 follow-ups (2026-12-06)
+
+| item | why | notes |
+|---|---|---|
+| FP8 decode kernel bandwidth | `k_moed_up_fp8` / `k_moed_down_fp8` read 8 bytes per lane per step (the BF16 kernels' element assignment, kept for bitwise identity) and reach ~160–200 GB/s standalone | wider loads change each lane's `fmaf` chain: then the check against BF16 becomes a tolerance, and row invariance must be re-proven with `rowinv` |
+| W8A8 FP8-MMA expert GEMM for prefill | prefill is ~BF16's (5.5k tok/s at 8k); `mma.e4m3` doubles tensor throughput | quantises activations (upstream's own FP8 GEMMs do); opt-in, judged by `nllcheck` against the W8A16 path |
+| `fp8_*` A/B in the gate | the A/B fallback for a suspect `fp8_*` metric builds the baseline commit, which must support FP8 | re-record `bench/baseline.json` (`tools/gate --update-baseline`) once this is committed |
+| FP8 numbers at 128k–1M and 4×512k | only 8k/64k and the multibench sets were measured | the freed 30 GiB is room for state: `memplan` with the FP8 checkpoint |
 
 ### 0.1 Prefill: what is left, per 8192-row chunk (~1544 ms GPU-busy)
 
@@ -155,7 +166,10 @@ Vision tower 640×480 **27.2 ms/image**. State: 61.6 MiB fixed per sequence +
 
 **Constraints**
 
-- Rust or Zig; **no weight quantization**. Streaming n-gram embeddings from disk
+- Rust or Zig. Weight formats are whatever a supported checkpoint ships (BF16,
+  FP8 block-128 so far), read from the checkpoint and refused at load when
+  unsupported; adding one must not cost an existing checkpoint a feature or
+  any performance. Streaming n-gram embeddings from disk
   is explicitly acceptable.
 - Never use `/tmp` — it is a ramdisk and is lost on reboot. Use the gitignored
   `tmp/` inside the project.

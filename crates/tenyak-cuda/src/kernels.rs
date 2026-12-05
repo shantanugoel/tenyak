@@ -245,6 +245,52 @@ extern "C" {
         dbg_experts: *mut c_void,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_moe_decode_fp8(
+        x: *const c_void,
+        idx: *const c_int,
+        wts: *const c_void,
+        wgu: *const c_void,
+        sgu: *const f32,
+        wd: *const c_void,
+        sd: *const f32,
+        wsg: *const c_void,
+        wsu: *const c_void,
+        wsd: *const c_void,
+        wse: *const c_void,
+        out: *mut c_void,
+        dbg_experts: *mut c_void,
+        dbg_shared: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        k: c_int,
+        h: c_int,
+        i: c_int,
+        is: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_moe_experts_fp8(
+        x: *const c_void,
+        weights_bf16: *const c_void,
+        indices: *const c_int,
+        gate_up_proj: *const c_void,
+        gate_up_scale: *const f32,
+        down_proj: *const c_void,
+        down_scale: *const f32,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        e: c_int,
+        k: c_int,
+        h: c_int,
+        i: c_int,
+        sh_out: *const c_void,
+        sh_gate_logit: *const c_void,
+        dbg_experts: *mut c_void,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_fp8_dequant(q: *const c_void, s: *const f32, out: *mut c_void, r: usize, c: c_int, stream: *mut c_void) -> c_int;
     fn ty_moe_decode_ok(t: c_int, k: c_int, h: c_int, i: c_int, is: c_int) -> c_int;
     fn ty_moe_decode_workspace_bytes(t: c_int, k: c_int, i: c_int, is: c_int) -> usize;
     fn ty_moe_decode(
@@ -311,6 +357,87 @@ pub fn moe_decode(
             workspace_bytes, t as c_int, k as c_int, h as c_int, i as c_int, is as c_int, s.as_ptr(),
         )
     })
+}
+
+/// The fp32 128x128 block scales of FP8 routed experts (`weight_scale_inv`):
+/// `gate_up` `[E, 2*ceil(I/128), ceil(H/128)]`, `down` `[E, ceil(H/128),
+/// ceil(I/128)]`.  See the "FP8 experts" section of `kernels/tenyak_moe.cu`.
+#[derive(Debug, Clone, Copy)]
+pub struct Fp8Scales {
+    pub gate_up: *const f32,
+    pub down: *const f32,
+}
+
+/// [`moe_decode`] with FP8 routed experts (`wgu`, `wd` E4M3).  Bit-identical
+/// to [`moe_decode`] on the weights dequantised by [`fp8_dequant`].
+pub fn moe_decode_fp8(
+    s: &Stream,
+    x: *const c_void,
+    idx: *const c_int,
+    wts: *const c_void,
+    wgu: *const c_void,
+    wd: *const c_void,
+    sc: Fp8Scales,
+    wsg: *const c_void,
+    wsu: *const c_void,
+    wsd: *const c_void,
+    wse: *const c_void,
+    out: *mut c_void,
+    dbg_experts: *mut c_void,
+    dbg_shared: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    is: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_moe_decode_fp8(
+            x, idx, wts, wgu, sc.gate_up, wd, sc.down, wsg, wsu, wsd, wse, out, dbg_experts,
+            dbg_shared, workspace, workspace_bytes, t as c_int, k as c_int, h as c_int, i as c_int,
+            is as c_int, s.as_ptr(),
+        )
+    })
+}
+
+/// [`moe_experts_shared`] with FP8 routed experts.  Always the pipelined
+/// grouped GEMM (H and I multiples of 64); bit-identical to
+/// [`moe_experts_shared`]'s pipelined path on the dequantised weights.
+pub fn moe_experts_fp8(
+    s: &Stream,
+    x: *const c_void,
+    weights_bf16: *const c_void,
+    indices: *const c_int,
+    gate_up_proj: *const c_void,
+    down_proj: *const c_void,
+    sc: Fp8Scales,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    e: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    sh_out: *const c_void,
+    sh_gate_logit: *const c_void,
+    dbg_experts: *mut c_void,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_moe_experts_fp8(
+            x, weights_bf16, indices, gate_up_proj, sc.gate_up, down_proj, sc.down, out, workspace,
+            workspace_bytes, t as c_int, e as c_int, k as c_int, h as c_int, i as c_int, sh_out,
+            sh_gate_logit, dbg_experts, s.as_ptr(),
+        )
+    })
+}
+
+/// Dequantise a block-FP8 `[rows, cols]` matrix (scales `[ceil(rows/128),
+/// ceil(cols/128)]`) to bf16 `bf16(q * s)`, transformers' `Fp8Dequantize`.
+pub fn fp8_dequant(s: &Stream, q: *const c_void, scales: *const f32, out: *mut c_void, rows: usize, cols: usize) -> CudaResult<()> {
+    check(unsafe { ty_fp8_dequant(q, scales, out, rows, cols as c_int, s.as_ptr()) })
 }
 
 fn check(rc: c_int) -> CudaResult<()> {

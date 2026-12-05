@@ -3,13 +3,15 @@
 
     tools/gate                 # everything (~30 min); run before merging to main
     tools/gate fast            # tiny-model suite + CPU checks (~2 min)
-    tools/gate correct exact   # pick stages: fast cpu correct exact perf
+    tools/gate correct exact   # pick stages: fast cpu correct exact fp8 perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
 
 Stages
-  fast     tiny-model suite (opstest .. schedcheck/MTP), decodecheck with exactly
-           its 3 known failures, unit tests
+  fast     tiny-model suite (opstest .. schedcheck/MTP; forwardcheck on both the
+           stacked and the per-expert tiny checkpoint), decodecheck with exactly
+           its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
+           the bf16 ones on dequantised weights), unit tests
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
@@ -22,8 +24,14 @@ Stages
            of the same build, and plain output must equal the saved reference
            (a change there means the numerics moved: pass --allow-drift once
            forwardcheck has vouched for it, then --update-baseline)
+  fp8      the FP8 checkpoint (models/qwen4-35b-a3b-fp8; part of the default
+           run when it is present): storecheck (fused expert tensors, FP8
+           n-gram rows), NLL / argmax against bf16 next to bf16's own chunk-size
+           noise floor, multibench speculation == plain and plain == its saved
+           reference (bench/ref/fp8_multi-*)
   perf     8k / 64k prefill and decode, multibench throughput (from `exact`),
-           cold start and warm (holder) start, against bench/baseline.json.
+           cold start and warm (holder) start, against bench/baseline.json;
+           with the fp8 stage also fp8_* (8k, multibench, cold and warm start).
            A metric outside its tolerance is re-measured A/B against the base
            build (--base, default: the commit the baseline was recorded at),
            alternating runs, before it is called a regression.
@@ -48,11 +56,14 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MODEL = "models/qwen4-35b-a3b"
+FP8_MODEL = "models/qwen4-35b-a3b-fp8"
 DFLASH = "models/dflash2"
 T = "./target/release"
 BASELINE = "bench/baseline.json"
 GATE_REF = "bench/ref"
-STAGES = ["fast", "cpu", "correct", "exact", "perf"]
+STAGES = ["fast", "cpu", "correct", "exact", "fp8", "perf"]
+# stages the default run may skip: fp8 needs the optional FP8 checkpoint
+OPTIONAL = {"fp8": FP8_MODEL}
 CHAT = "bench/prompts"
 # multibench prompt sets: name -> prompt files
 SETS = {
@@ -75,6 +86,7 @@ NEEDS = {
                 "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache"],
+    "fp8": [FP8_MODEL, MODEL, DFLASH, "refdata/prompts/essay.ids"] + sorted({p for s in SETS.values() for p in s}),
 }
 
 
@@ -146,12 +158,16 @@ class Gate:
         self.expect("fast", "mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp"], r"^\d+ checks, all passed")
         self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
         self.expect("fast", "nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
+        self.expect("fast", "forwardcheck tiny per-expert", [f"{T}/forwardcheck", "tools/oracle/tiny-model",
+                    "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"], r"^\d+ checks, all passed")
+        self.expect("fast", "moefp8check", [f"{T}/moefp8check", "--bench", "0"], r"moefp8check: PASS",
+                    detail_re=r"^moefp8check: PASS$")
         rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
         warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
         self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
                    else f"rc={rc}, {warns} warnings/errors")
         rc, out = self.run("unit tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer",
-                                          "-p", "tenyak-serve", "-p", "tenyak-engine", "--lib"])
+                                          "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "--lib"])
         passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", out))
         failed = re.findall(r"test result: FAILED.*", out)
         self.check("fast", "unit tests", rc == 0 and not failed, f"{passed} passed" if rc == 0 else f"rc={rc} {failed[:1]}")
@@ -211,46 +227,75 @@ class Gate:
                         r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
                         detail_re=r"(\d+ drafts accepted)")
 
-    def multibench(self, key, files, env, extra):
-        rc, out = self.run(f"multibench {key}", [f"{T}/multibench", MODEL, "--prompts", ",".join(files), "--decode", "256"] + extra,
+    def multibench(self, key, files, env, extra, model=MODEL, bin_dir=T):
+        rc, out = self.run(f"multibench {key}", [f"{bin_dir}/multibench", model, "--prompts", ",".join(files), "--decode", "256"] + extra,
                            env=env, real=True)
         m = re.search(r"pass 2: .*= ([0-9.]+) tok/s total", out)
         return rc, out, (float(m.group(1)) if m else None)
 
-    def stage_exact(self):
-        run = os.path.join(self.dir, "multi")
+    def stage_exact(self, stage="exact", model=MODEL, prefix=""):
+        run = os.path.join(self.dir, f"{prefix}multi")
         for s, files in SETS.items():
-            plain_dir, ref = f"{run}/{s}-plain", f"{GATE_REF}/multi-{s}"
+            plain_dir, ref = f"{run}/{s}-plain", f"{GATE_REF}/{prefix}multi-{s}"
             for name, env in DRAFTERS.items():
                 extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
-                rc, out, tps = self.multibench(f"{s}-{name}", files, env, extra)
+                rc, out, tps = self.multibench(f"{prefix}{s}-{name}", files, env, extra, model=model)
                 if tps is not None:
-                    self.metrics[f"multi_{s}_{name}_tps"] = tps
+                    self.metrics[f"{prefix}multi_{s}_{name}_tps"] = tps
                 if name == "plain":
                     if rc != 0 or tps is None:
-                        self.check("exact", f"multibench {s} plain", False, f"rc={rc}")
+                        self.check(stage, f"multibench {s} plain", False, f"rc={rc}")
                         break
                     if self.args.update_baseline or not os.path.isdir(ref):
-                        self.check("exact", f"plain {s} vs reference", True, "reference (re)recorded")
+                        self.check(stage, f"plain {s} vs reference", True, "reference (re)recorded")
                         shutil.rmtree(ref, ignore_errors=True)
                         shutil.copytree(plain_dir, ref)
                     else:
                         same = all(open(f"{ref}/{f}").read() == open(f"{plain_dir}/{f}").read() for f in os.listdir(ref))
                         ok = same or self.args.allow_drift
-                        self.check("exact", f"plain {s} vs reference", ok,
+                        self.check(stage, f"plain {s} vs reference", ok,
                                    "identical tokens" if same else "plain output DRIFTED from the reference"
                                    + (" (allowed)" if self.args.allow_drift else ""))
                     continue
                 n = len(files)
                 same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
                 acc = re.search(r"pass 2: .*accepted (\d+)", out)
-                self.check("exact", f"{name} {s} == plain", rc == 0 and same,
+                self.check(stage, f"{name} {s} == plain", rc == 0 and same,
                            f"{n} streams identical, {acc.group(1) if acc else '?'} drafts accepted" if same
                            else f"rc={rc}; " + "; ".join(re.findall(r"DIFFERS.*", out)[:2]))
 
+    # ---- fp8 ------------------------------------------------------------
+    def nll(self, model, chunk, tag, extra):
+        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
+                                               "--n", "6144", "--chunk", str(chunk)] + extra, real=True)
+        m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
+        return rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
+
+    def stage_fp8(self):
+        self.expect("fp8", "storecheck", [f"{T}/storecheck", FP8_MODEL], r"storecheck: PASS",
+                    detail_re=r"^(FP8 n-gram rows: .*|storecheck: PASS)$", real=True)
+        # Quantisation moves the numerics, so the bar is bf16's own noise floor
+        # (the same text prefilled in 1024- instead of 2048-token chunks): FP8
+        # may lose at most 3 points of argmax agreement more than the floor,
+        # and its mean-NLL shift may be at most twice the floor's (or 0.01).
+        # Measured when this was set up: floor 92.7% / -0.0052, FP8 91.1% / -0.0066.
+        ref = os.path.join(self.dir, "nll-bf16-2048.txt")
+        rc0, _ = self.nll(MODEL, 2048, "bf16 2048", ["--save", ref])
+        rc1, floor = self.nll(MODEL, 1024, "bf16 1024 (floor)", ["--cmp", ref])
+        rc2, q = self.nll(FP8_MODEL, 2048, "fp8 2048", ["--cmp", ref])
+        if rc0 or rc1 or rc2 or not floor or not q:
+            self.check("fp8", "NLL vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")
+        else:
+            fa, qa = floor[0] / floor[1], q[0] / q[1]
+            ok = qa >= fa - 0.03 and abs(q[2]) <= max(2 * abs(floor[2]), 0.01)
+            self.check("fp8", "NLL vs bf16", ok,
+                       f"argmax agree {qa:.1%} (floor {fa:.1%}), mean NLL shift {q[2]:+.4f} (floor {floor[2]:+.4f}), "
+                       f"mean |dNLL| {q[3]:.3f} (floor {floor[3]:.3f})")
+        self.stage_exact("fp8", FP8_MODEL, "fp8_")
+
     # ---- perf -----------------------------------------------------------
-    def ctxbench(self, bin_dir, length, chunk, tag):
-        rc, out = self.run(f"ctxbench {tag}", [f"{bin_dir}/ctxbench", MODEL, "--len", str(length), "--chunk", str(chunk),
+    def ctxbench(self, bin_dir, length, chunk, tag, model=MODEL):
+        rc, out = self.run(f"ctxbench {tag}", [f"{bin_dir}/ctxbench", model, "--len", str(length), "--chunk", str(chunk),
                                                "--decode", "256", "--repeat", "2", "--wait-resident"],
                            env={"TENYAK_SPEC_K": "0"}, real=True)
         p2 = out.split("=== pass 2 ===")[-1]
@@ -258,11 +303,11 @@ class Gate:
         dc = re.search(r"decode 256 steps .* ([0-9.]+) ms/token", p2)
         return (float(pf.group(1)) if pf else None), (float(dc.group(1)) if dc else None)
 
-    def boot(self, bin_dir, tag):
+    def boot(self, bin_dir, tag, model=MODEL):
         """(cold first-token wall s, cold fully-resident s, warm first-token wall s)"""
         res = []
-        self.run("coldcache", ["python3", "tools/coldcache", MODEL])
-        rc, out = self.run(f"cold {tag}", [f"{bin_dir}/ctxbench", MODEL, "--slots", "1", "--len", "8", "--chunk", "8",
+        self.run("coldcache", ["python3", "tools/coldcache", model])
+        rc, out = self.run(f"cold {tag}", [f"{bin_dir}/ctxbench", model, "--slots", "1", "--len", "8", "--chunk", "8",
                                            "--decode", "1", "--repeat", "1", "--wait-resident"], real=True)
         el = re.search(r"engine load: ([0-9.]+)(ms|s)", out)
         fc = re.search(r"first chunk ([0-9.]+) ms", out)
@@ -275,7 +320,7 @@ class Gate:
         res.append(float(rs.group(1)) if rs else None)
         # warm: the holder keeps the weights; a new engine maps them
         log = open(os.path.join(self.dir, "logs", f"holder-{tag}.log"), "w")
-        h = subprocess.Popen([f"{bin_dir}/tenyak-hold", MODEL], cwd=ROOT, env=self.env, stdout=log, stderr=subprocess.STDOUT)
+        h = subprocess.Popen([f"{bin_dir}/tenyak-hold", model], cwd=ROOT, env=self.env, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.time() + 300
             while time.time() < deadline and h.poll() is None:
@@ -283,7 +328,7 @@ class Gate:
                     break
                 time.sleep(0.5)
             t0 = time.time()
-            rc, out = self.run(f"warm {tag}", [f"{bin_dir}/ctxbench", MODEL, "--slots", "1", "--len", "8", "--chunk", "8",
+            rc, out = self.run(f"warm {tag}", [f"{bin_dir}/ctxbench", model, "--slots", "1", "--len", "8", "--chunk", "8",
                                                "--decode", "1", "--repeat", "1"])
             res.append(time.time() - t0 if rc == 0 else None)
         finally:
@@ -305,11 +350,19 @@ class Gate:
             got["prefill_64k_tps"], got["decode_64k_ms"] = self.ctxbench(bin_dir, 65536, 16384, f"64k {tag}")
         if want("cold_first_s", "cold_resident_s", "warm_first_s"):
             got["cold_first_s"], got["cold_resident_s"], got["warm_first_s"] = self.boot(bin_dir, tag)
+        if "fp8" in self.stages or any(k.startswith("fp8_") for k in which or []):
+            if want("fp8_prefill_8k_tps", "fp8_decode_8k_ms"):
+                got["fp8_prefill_8k_tps"], got["fp8_decode_8k_ms"] = self.ctxbench(bin_dir, 8192, 8192, f"fp8 8k {tag}",
+                                                                                   model=FP8_MODEL)
+            if want("fp8_cold_first_s", "fp8_cold_resident_s", "fp8_warm_first_s"):
+                got["fp8_cold_first_s"], got["fp8_cold_resident_s"], got["fp8_warm_first_s"] = \
+                    self.boot(bin_dir, f"fp8 {tag}", model=FP8_MODEL)
         for k in list(which or []):
-            m = re.match(r"multi_(\w+?)_(\w+)_tps", k)
-            if m and m.group(1) in SETS:
-                _, _, got[k] = self.multibench(f"{m.group(1)}-{m.group(2)} {tag}", SETS[m.group(1)],
-                                               DRAFTERS[m.group(2)], [])
+            m = re.match(r"(fp8_)?multi_(\w+?)_(\w+)_tps", k)
+            if m and m.group(2) in SETS:
+                model = FP8_MODEL if m.group(1) else MODEL
+                _, _, got[k] = self.multibench(f"{m.group(1) or ''}{m.group(2)}-{m.group(3)} {tag}", SETS[m.group(2)],
+                                               DRAFTERS[m.group(3)], [], model=model, bin_dir=bin_dir)
         return {k: v for k, v in got.items() if which is None or k in which}
 
     def base_bins(self):
@@ -342,6 +395,7 @@ class Gate:
             for s in SETS:
                 for d in DRAFTERS:
                     self.metrics.update(self.measure(T, "new", [f"multi_{s}_{d}_tps"]))
+        # (fp8_multi_* come from the fp8 stage, which runs whenever fp8 metrics are measured)
         if self.args.update_baseline:
             return
         base = self.baseline.get("metrics", {})
@@ -392,7 +446,10 @@ class Gate:
     # ---- the whole thing ------------------------------------------------
     def main(self):
         a = self.args
-        self.stages = a.stages or STAGES
+        self.stages = a.stages or [s for s in STAGES if s not in OPTIONAL or os.path.isdir(os.path.join(ROOT, OPTIONAL[s]))]
+        skipped = [s for s in STAGES if s not in self.stages and not a.stages]
+        if skipped:
+            print(f"gate: skipping {' '.join(skipped)} ({', '.join(OPTIONAL[s] for s in skipped)} not present)")
         if a.update_baseline and "perf" not in self.stages:
             sys.exit("--update-baseline needs the perf stage")
         bf = a.baseline_file or os.path.join(ROOT, BASELINE)
@@ -428,11 +485,11 @@ class Gate:
         for k, v in sorted(self.metrics.items()):
             if v is None:
                 continue
-            kind = k.split("_")[0]
+            kind = k.removeprefix("fp8_").split("_")[0]
             metrics[k] = {"value": round(v, 4), "higher_is_better": k.endswith("_tps"), "tol_pct": tol[kind]}
         data = {"commit": head, "dirty": dirty, "recorded": datetime.datetime.now().isoformat(timespec="seconds"),
-                "note": "BF16, DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by "
-                        "`tools/gate --update-baseline`.", "metrics": metrics}
+                "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8), DGX Spark, plain unless named; ms/s "
+                        "lower is better, tok/s higher. Written by `tools/gate --update-baseline`.", "metrics": metrics}
         os.makedirs(os.path.dirname(os.path.join(ROOT, BASELINE)), exist_ok=True)
         with open(os.path.join(ROOT, BASELINE), "w") as f:
             json.dump(data, f, indent=2)
@@ -458,7 +515,7 @@ class Gate:
         json.dump({"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics},
                   open(os.path.join(self.dir, "report.json"), "w"), indent=1)
         print("\n" + report)
-        if not dirty and set(self.stages) == set(STAGES):
+        if not dirty and set(STAGES) - set(OPTIONAL) <= set(self.stages):
             subprocess.run(["git", "notes", "--ref=gate", "add", "-f", "-F", os.path.join(self.dir, "report.md"), head],
                            cwd=ROOT, capture_output=True)
             print(f"attached as a git note: git notes --ref=gate show {head[:9]}")

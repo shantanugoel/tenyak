@@ -18,6 +18,10 @@ pub enum Dtype {
     U32,
     U64,
     Bool,
+    /// OCP FP8 E4M3 ("E4M3FN": no infinities, 0x7f/0xff are NaN).
+    F8E4M3,
+    /// OCP FP8 E5M2.
+    F8E5M2,
     Other,
 }
 
@@ -36,6 +40,8 @@ impl Dtype {
             "U32" => Dtype::U32,
             "U64" => Dtype::U64,
             "BOOL" => Dtype::Bool,
+            "F8_E4M3" => Dtype::F8E4M3,
+            "F8_E5M2" => Dtype::F8E5M2,
             _ => Dtype::Other,
         }
     }
@@ -44,7 +50,7 @@ impl Dtype {
             Dtype::BF16 | Dtype::F16 | Dtype::U16 => 2,
             Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
             Dtype::F64 | Dtype::I64 | Dtype::U64 => 8,
-            Dtype::I8 | Dtype::U8 | Dtype::Bool | Dtype::Other => 1,
+            Dtype::I8 | Dtype::U8 | Dtype::Bool | Dtype::F8E4M3 | Dtype::F8E5M2 | Dtype::Other => 1,
         }
     }
 }

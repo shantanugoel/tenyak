@@ -2,8 +2,8 @@
 
 tenyak is an inference engine for the NVIDIA DGX Spark (GB10). This document
 covers its first model, **Qwen/Qwen4-35B-A3B**, run with unquantized BF16
-weights and checked against the upstream Hugging Face implementation; the
-machine facts in section 1 apply to every model.
+weights and checked against the upstream Hugging Face implementation, and its
+FP8 release (§2.2); the machine facts in section 1 apply to every model.
 
 Written before the implementation: the architecture analysis still holds, but
 the plans and estimates are history. `docs/BENCH.md` has what was built and
@@ -162,6 +162,59 @@ and applied as `x * rsqrt(mean(x²)+eps) * (1 + w)`, computed in fp32.
 ships MTP weights that upstream transformers does not load. vLLM's day-0 blog
 says the MTP layer "proposes 3 draft tokens per decode step". Semantics must be
 taken from vLLM's implementation; treat as phase 2.
+
+### 2.2 Weight formats (added with Qwen/Qwen4-35B-A3B-FP8)
+
+A checkpoint's format is read from the checkpoint itself, at three levels, and
+anything the engine does not implement is refused at load, never run:
+
+1. **`config.json` `quantization_config`** (`QuantConfig::validate`): only
+   `fp8` with E4M3 weights, fp32 `weight_scale_inv` and a `[128, 128]` block
+   is accepted. Other methods, block sizes, per-tensor weight scales, UE8M0
+   scales and static activation scales are errors.
+2. **The store's layout adapters** (`tenyak_model::layout`). A checkpoint
+   that stores routed experts per expert (`experts.{e}.gate_proj.weight`, …,
+   as the FP8 release and the oracle's `tiny-model` do) is presented as the
+   stacked tensors the kernels index (`experts.gate_up_proj [E, 2I, H]` =
+   each expert's gate rows then up rows; `experts.down_proj [E, H, I]`), and
+   their block scales as `experts.gate_up_proj_scale_inv [E, 2⌈I/128⌉,
+   ⌈H/128⌉]` / `experts.down_proj_scale_inv [E, ⌈H/128⌉, ⌈I/128⌉]`. A fused
+   tensor is a list of file byte ranges (`Piece`s); nothing is copied until
+   promotion, which reads the pieces into one contiguous device allocation
+   (small pieces, like the 256-byte scales, are packed into one staging DMA).
+   Per-expert residency works as before; a slice is one expert when an
+   expert is whole 2 MiB mapping granules and `per` experts when it is
+   smaller (FP8 `down_proj` is 1 MiB: two experts per slice). The holder
+   exports and imports fused tensors like any other.
+3. **The weight registry** (`weights.rs`) checks every tensor's dtype as well
+   as its shape. Routed experts are `ExpertFormat::Bf16` or
+   `ExpertFormat::Fp8Block`; everything else must be BF16, so a future
+   checkpoint that quantises, say, attention fails here until that path
+   exists.
+
+**FP8 numerics.** A weight is used as `bf16(f32(q) · s)` — exactly what
+transformers' `Fp8Dequantize` produces — and multiplied with BF16
+activations in the BF16 kernels' order: `k_moed_up_fp8` / `k_moed_down_fp8`
+(decode and verify, T ≤ 16) give each lane the same 8 elements and the same
+`fmaf` chain as `k_moed_up` / `k_moed_down`, and `k_moe_gemm_pipe_fp8` (every
+larger T) streams E4M3 B tiles through `cp.async`, dequantises each stage
+once into the BF16 tile layout of `k_moe_gemm_pipe`, and runs its mma loop
+unchanged. They are therefore **bit-identical to the BF16 kernels on the
+dequantised weights** (`moefp8check`), and everything proven of the BF16 path —
+row invariance for speculative verification, determinism — carries over.
+Upstream's FP8 GEMMs also quantise activations per token group (W8A8,
+`activation_scheme: dynamic`); that is a speed device of those kernels, not
+part of the model, and it is not reproduced. The n-gram table's E4M3 rows are
+dequantised in the host gather through a 256-entry table of
+`bf16(e4m3(q) · weight_scale)` (upstream's `FP8Embedding`), so the engine's
+PLE path sees BF16 rows as before and the table costs half the page cache.
+
+Why only the experts: they are 30 of the 37 resident GiB and the only weights
+FP8 shrinks in this checkpoint. Decode reads 1.0 GB less per token
+(−4.5 ms); a 16384-row prefill chunk stays bound by the dense GEMMs and BF16
+tensor-core math, so prefill is about BF16's. A W8A8 FP8-MMA expert GEMM
+would raise prefill further at the cost of activation rounding; it would have
+to be opt-in and measured against this path.
 
 ## 3. Memory plan — the central decision
 

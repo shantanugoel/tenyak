@@ -45,16 +45,31 @@ use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_H
 
 use crate::safetensors::{Dtype, ShardHeader};
 
+/// A byte range of one shard file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub shard: usize,
+    /// Absolute byte offset within the shard file.
+    pub offset: usize,
+    pub nbytes: usize,
+}
+
 #[derive(Debug)]
 pub struct TensorInfo {
     pub id: usize,
     pub name: String,
+    /// The first piece's shard and offset.  Only meaningful on its own for a
+    /// tensor with one piece (see [`TensorInfo::is_contiguous`]).
     pub shard: usize,
     /// Absolute byte offset within the shard file.
     pub offset: usize,
     pub nbytes: usize,
     pub shape: Vec<usize>,
     pub dtype: Dtype,
+    /// Where the bytes live, in order.  One piece for a tensor stored as such;
+    /// several for a logical tensor fused from per-expert tensors (see
+    /// [`crate::layout`]).  Promotion concatenates them.
+    pub pieces: Vec<Piece>,
 }
 
 impl TensorInfo {
@@ -67,6 +82,24 @@ impl TensorInfo {
     pub fn is_expert(&self) -> bool {
         self.name.contains(".experts.")
     }
+    /// One byte range in one shard (everything the checkpoint stores as a
+    /// tensor; not a fused per-expert tensor).
+    pub fn is_contiguous(&self) -> bool {
+        self.pieces.len() == 1
+    }
+}
+
+/// A part of a byte range of a tensor that lies in one piece.
+#[derive(Debug, Clone, Copy)]
+struct Seg {
+    shard: usize,
+    /// absolute file offset
+    file_off: usize,
+    len: usize,
+    /// offset from the start of the requested range
+    rel: usize,
+    /// the segment is a whole piece
+    whole: bool,
 }
 
 pub struct Shard {
@@ -88,7 +121,16 @@ pub struct NgramTable {
     pub rows_per_shard: usize,
     pub total_rows: usize,
     pub dim: usize,
+    /// Bytes of one *gathered* row, which is always bf16: what the engine
+    /// stages and uploads.
     pub row_bytes: usize,
+    /// Bytes of one row as stored (`row_bytes` for a bf16 table, `dim` for
+    /// an FP8 one).
+    pub src_row_bytes: usize,
+    /// FP8 table: the bf16 value of every byte code, `bf16(f32(q) * scale)`
+    /// with the table's per-tensor `weight_scale` (upstream's
+    /// `FP8Embedding.forward`: `rows.to(scale.dtype) * scale`).
+    pub decode: Option<std::sync::Arc<[u16; 256]>>,
 }
 
 impl NgramTable {
@@ -96,8 +138,18 @@ impl NgramTable {
     pub fn locate(&self, row: usize) -> (usize, usize) {
         let shard = row / self.rows_per_shard;
         let within = row % self.rows_per_shard;
-        (self.tensor_ids[shard], within * self.row_bytes)
+        (self.tensor_ids[shard], within * self.src_row_bytes)
     }
+}
+
+/// fp32 -> bf16 bits, round to nearest even (NaN stays NaN).
+pub fn f32_to_bf16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    if x.is_nan() {
+        return ((b >> 16) | 0x40) as u16;
+    }
+    let round = 0x7fff + ((b >> 16) & 1);
+    (b.wrapping_add(round) >> 16) as u16
 }
 
 /// A stacked expert tensor made resident one expert at a time.
@@ -110,10 +162,17 @@ impl NgramTable {
 /// whole multiples of the 2 MiB mapping granularity).  The kernels index the
 /// stacked tensor as before; the forward pass makes the experts a call routes
 /// to resident before launching them (`ensure_slices`).
+///
+/// A slice is the unit of residency.  It is one expert when an expert is a
+/// whole number of mapping granules (BF16: 4 MiB gate_up, 2 MiB down), and
+/// `per` consecutive experts when an expert is smaller than a granule (FP8
+/// down_proj is 1 MiB, so a slice is two experts).
 struct Sliced {
     range: VmmRange,
     slice_bytes: usize,
-    /// per expert: 0 absent, 1 being promoted, 2 resident
+    /// experts per slice
+    per: usize,
+    /// per slice: 0 absent, 1 being promoted, 2 resident
     state: Vec<AtomicU8>,
     nres: AtomicUsize,
 }
@@ -257,6 +316,30 @@ struct Stage {
 }
 
 const STAGE_BYTES: usize = 16 << 20;
+/// Pieces of a fused tensor below this are packed into one staging DMA.
+const PACK_MAX: usize = 1 << 20;
+
+/// `pread` exactly `len` bytes at `off` into `dst`.
+fn pread_exact(fd: i32, dst: *mut u8, len: usize, off: usize, name: &str) -> Result<(), String> {
+    let mut got = 0usize;
+    while got < len {
+        let r = unsafe {
+            libc::pread(fd, dst.add(got) as *mut c_void, len - got, (off + got) as libc::off_t)
+        };
+        if r <= 0 {
+            return Err(format!(
+                "read {name}: {}",
+                if r == 0 {
+                    "unexpected EOF".to_string()
+                } else {
+                    std::io::Error::last_os_error().to_string()
+                }
+            ));
+        }
+        got += r as usize;
+    }
+    Ok(())
+}
 /// O_DIRECT needs file offsets and lengths in whole blocks; the staging
 /// buffers carry this much slack for the unaligned head and tail.
 const DIRECT_ALIGN: usize = 4096;
@@ -358,6 +441,11 @@ impl ModelStore {
                     nbytes: m.end - m.start,
                     shape: m.shape.clone(),
                     dtype: m.dtype,
+                    pieces: vec![Piece {
+                        shard: si,
+                        offset: header.data_start + m.start,
+                        nbytes: m.end - m.start,
+                    }],
                 });
                 index.insert(name.clone(), id);
             }
@@ -380,6 +468,10 @@ impl ModelStore {
             });
         }
 
+        // per-expert checkpoints (e.g. the FP8 release) -> the stacked layout
+        crate::layout::fuse_per_expert(&mut infos, &mut index)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+
         let resident = (0..infos.len()).map(|_| OnceLock::new()).collect();
         // the CUDA context must exist before address space can be reserved
         let stream = Stream::new().map_err(|e| format!("cuda stream: {e}"))?;
@@ -388,19 +480,33 @@ impl ModelStore {
         let mut sliced = Vec::with_capacity(infos.len());
         for i in &infos {
             let n = i.shape.first().copied().unwrap_or(0);
+            let per_expert = i.nbytes.checked_div(n).unwrap_or(0);
+            // experts per slice: 1 if an expert is whole granules, else the
+            // number of experts that make one granule
+            let per = if gran == 0 || per_expert == 0 {
+                0
+            } else if per_expert % gran == 0 {
+                1
+            } else if gran.is_multiple_of(per_expert) && n.is_multiple_of(gran / per_expert) {
+                gran / per_expert
+            } else {
+                0
+            };
             let ok = sliced_promotion()
                 && i.is_expert()
                 && i.shape.len() >= 2
                 && n > 1
                 && i.nbytes % n == 0
-                && (i.nbytes / n) % gran == 0;
+                && per > 0
+                && n / per > 1;
             sliced.push(if ok {
                 let range = VmmRange::reserve(i.nbytes)
                     .map_err(|e| format!("reserve {}: cuda error {e}", i.name))?;
                 Some(Sliced {
                     range,
-                    slice_bytes: i.nbytes / n,
-                    state: (0..n).map(|_| AtomicU8::new(0)).collect(),
+                    slice_bytes: per_expert * per,
+                    per,
+                    state: (0..n / per).map(|_| AtomicU8::new(0)).collect(),
                     nres: AtomicUsize::new(0),
                 })
             } else {
@@ -410,7 +516,7 @@ impl ModelStore {
         let promoting = (0..infos.len())
             .map(|_| std::sync::Mutex::new(()))
             .collect();
-        let ngram = Self::find_ngram_table(&infos, &index);
+        let ngram = Self::find_ngram_table(&infos, &index, &shards)?;
 
         let store = Self {
             dir: dir.to_path_buf(),
@@ -694,7 +800,8 @@ impl ModelStore {
     fn find_ngram_table(
         infos: &[TensorInfo],
         index: &HashMap<String, usize>,
-    ) -> Option<NgramTable> {
+        shards: &[Shard],
+    ) -> Result<Option<NgramTable>, String> {
         // shard_0 .. shard_{N-1} under one ngram_embedding module
         let mut ids: Vec<(usize, usize)> = Vec::new();
         for (name, &id) in index {
@@ -705,20 +812,58 @@ impl ModelStore {
             }
         }
         if ids.is_empty() {
-            return None;
+            return Ok(None);
         }
         ids.sort();
         let tensor_ids: Vec<usize> = ids.iter().map(|(_, id)| *id).collect();
         let first = &infos[tensor_ids[0]];
         let rows_per_shard = first.shape[0];
         let dim = first.shape[1];
-        Some(NgramTable {
+        for &id in &tensor_ids {
+            let i = &infos[id];
+            if i.shape != first.shape || i.dtype != first.dtype {
+                return Err(format!(
+                    "{}: {:?} {:?} differs from {}'s {:?} {:?}",
+                    i.name, i.shape, i.dtype, first.name, first.shape, first.dtype
+                ));
+            }
+        }
+        let decode = match first.dtype {
+            Dtype::BF16 => None,
+            Dtype::F8E4M3 => {
+                // one per-tensor scale for every shard: `<module>.weight_scale`
+                let module = &first.name[..first.name.find("shard_").unwrap()];
+                let sname = format!("{module}weight_scale");
+                let si = index
+                    .get(&sname)
+                    .map(|&id| &infos[id])
+                    .ok_or_else(|| format!("FP8 n-gram table without {sname}"))?;
+                let b = &shards[si.shard].mmap[si.offset..si.offset + si.nbytes];
+                let scale = match (si.dtype, si.nbytes) {
+                    (Dtype::BF16, 2) => f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16),
+                    (Dtype::F32, 4) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    _ => return Err(format!("{sname}: {:?} {:?}, expected one BF16 or F32", si.dtype, si.shape)),
+                };
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(format!("{sname} = {scale}"));
+                }
+                let mut lut = [0u16; 256];
+                for (c, v) in lut.iter_mut().enumerate() {
+                    *v = f32_to_bf16_bits(tenyak_cuda::nvfp4::e4m3_to_f32(c as u8) * scale);
+                }
+                Some(Arc::new(lut))
+            }
+            d => return Err(format!("{}: n-gram table dtype {d:?} is not supported", first.name)),
+        };
+        Ok(Some(NgramTable {
             total_rows: rows_per_shard * tensor_ids.len(),
             tensor_ids,
             rows_per_shard,
             dim,
-            row_bytes: dim * first.dtype.bytes(),
-        })
+            row_bytes: dim * 2,
+            src_row_bytes: dim * first.dtype.bytes(),
+            decode,
+        }))
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
@@ -730,10 +875,27 @@ impl ModelStore {
             .ok_or_else(|| format!("tensor not found: {name}"))
     }
 
-    /// Raw bytes as they sit in the page cache.
+    /// Raw bytes as they sit in the page cache.  Panics for a tensor fused
+    /// from several pieces; [`ModelStore::host_copy`] handles both.
     pub fn host_bytes(&self, id: usize) -> &[u8] {
         let i = &self.infos[id];
+        assert!(
+            i.is_contiguous(),
+            "{} is fused from {} pieces and has no contiguous host bytes",
+            i.name,
+            i.pieces.len()
+        );
         &self.shards[i.shard].mmap[i.offset..i.offset + i.nbytes]
+    }
+
+    /// The tensor's bytes, concatenated from its pieces.
+    pub fn host_copy(&self, id: usize) -> Vec<u8> {
+        let i = &self.infos[id];
+        let mut v = Vec::with_capacity(i.nbytes);
+        for p in &i.pieces {
+            v.extend_from_slice(&self.shards[p.shard].mmap[p.offset..p.offset + p.nbytes]);
+        }
+        v
     }
 
     pub fn is_resident(&self, id: usize) -> bool {
@@ -780,6 +942,22 @@ impl ModelStore {
     /// absent ones (with the promoter threads' help) and waiting for any that
     /// another thread is already promoting.
     pub fn ensure_slices(&self, id: usize, which: &[usize]) -> Result<(), String> {
+        let Some(sl) = &self.sliced[id] else {
+            self.device_ptr(id)?;
+            return Ok(());
+        };
+        if sl.per == 1 {
+            return self.ensure_units(id, which);
+        }
+        let mut units: Vec<usize> = which.iter().map(|&e| e / sl.per).collect();
+        units.dedup();
+        units.sort_unstable();
+        units.dedup();
+        self.ensure_units(id, &units)
+    }
+
+    /// [`ModelStore::ensure_slices`] in slice indices.
+    fn ensure_units(&self, id: usize, which: &[usize]) -> Result<(), String> {
         let Some(sl) = &self.sliced[id] else {
             self.device_ptr(id)?;
             return Ok(());
@@ -912,7 +1090,7 @@ impl ModelStore {
         if let Some(sl) = &self.sliced[id] {
             if sl.nres.load(Ordering::Acquire) != sl.state.len() {
                 let all: Vec<usize> = (0..sl.state.len()).collect();
-                self.ensure_slices(id, &all)?;
+                self.ensure_units(id, &all)?;
             }
             return Ok(sl.range.as_ptr());
         }
@@ -938,8 +1116,12 @@ impl ModelStore {
         if staged_promotion() {
             self.staged_copy_range(id, 0, info.nbytes, buf.as_ptr())?;
         } else {
-            buf.copy_from_host(self.host_bytes(id))
-                .map_err(|e| format!("H2D {}: {e}", info.name))?;
+            let r = if info.is_contiguous() {
+                buf.copy_from_host(self.host_bytes(id))
+            } else {
+                buf.copy_from_host(&self.host_copy(id))
+            };
+            r.map_err(|e| format!("H2D {}: {e}", info.name))?;
             self.stream
                 .sync()
                 .map_err(|e| format!("stream sync: {e}"))?;
@@ -964,14 +1146,39 @@ impl ModelStore {
         Ok(buf)
     }
 
-    /// Fraction of tensor `id`'s pages in the page cache (`mincore` on the
-    /// mapping).
-    fn cached_fraction(&self, id: usize, off0: usize, nbytes: usize) -> f64 {
+    /// The pieces of tensor `id` that bytes `off0..off0 + nbytes` cover, in
+    /// order.  One segment for a contiguous tensor.
+    fn segments(&self, id: usize, off0: usize, nbytes: usize) -> Vec<Seg> {
         let info = &self.infos[id];
+        let mut out = Vec::new();
+        let (lo, hi) = (off0, off0 + nbytes);
+        let mut at = 0usize; // tensor offset of the current piece
+        for p in &info.pieces {
+            let (a, b) = (at.max(lo), (at + p.nbytes).min(hi));
+            if a < b {
+                out.push(Seg {
+                    shard: p.shard,
+                    file_off: p.offset + (a - at),
+                    len: b - a,
+                    rel: a - lo,
+                    whole: a == at && b == at + p.nbytes,
+                });
+            }
+            at += p.nbytes;
+            if at >= hi {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Fraction of a file range's pages in the page cache (`mincore` on the
+    /// mapping).
+    fn cached_fraction(&self, shard: usize, file_off: usize, nbytes: usize) -> f64 {
         let ps = page_size();
-        let base = self.shards[info.shard].mmap.as_ptr() as usize;
-        let start = (base + info.offset + off0) & !(ps - 1);
-        let end = (base + info.offset + off0 + nbytes + ps - 1) & !(ps - 1);
+        let base = self.shards[shard].mmap.as_ptr() as usize;
+        let start = (base + file_off) & !(ps - 1);
+        let end = (base + file_off + nbytes + ps - 1) & !(ps - 1);
         let npages = (end - start) / ps;
         let mut v = vec![0u8; npages];
         let rc = unsafe { libc::mincore(start as *mut c_void, end - start, v.as_mut_ptr()) };
@@ -992,6 +1199,11 @@ impl ModelStore {
     /// GiB that the allocator otherwise hands out at ~27 GB/s (2.5 s).  Here the
     /// disk read is a plain `pread` with no CUDA call in flight, and the copy is
     /// an async DMA from pinned memory.
+    ///
+    /// A fused tensor (several pieces) is copied piece by piece; pieces under
+    /// [`PACK_MAX`] (FP8 block scales are 256 B each) are packed into one
+    /// staging buffer with buffered reads and moved in one DMA, instead of one
+    /// read-widened `O_DIRECT` read and one DMA per piece.
     fn staged_copy_range(
         &self,
         id: usize,
@@ -1000,10 +1212,7 @@ impl ModelStore {
         dst: *mut c_void,
     ) -> Result<(), String> {
         let info = &self.infos[id];
-        let shard = &self.shards[info.shard];
-        let cached = self.cached_fraction(id, off0, nbytes);
-        let direct = staging() == Staging::Direct && shard.dfd >= 0 && cached < 0.5;
-        let fd = if direct { shard.dfd } else { shard.fd };
+        let segs = self.segments(id, off0, nbytes);
         STAGE.with(|cell| -> Result<(), String> {
             let mut st = cell.borrow_mut();
             if st.is_none() {
@@ -1018,61 +1227,116 @@ impl ModelStore {
                 });
             }
             let stage = st.as_ref().unwrap();
-            let mut off = 0usize;
             let mut k = 0usize;
-            while off < nbytes {
-                let len = STAGE_BYTES.min(nbytes - off);
-                let b = k & 1;
-                // the DMA that last used this buffer must be done before refilling it
-                stage.streams[b]
-                    .sync()
-                    .map_err(|e| format!("staging sync: {e}"))?;
-                let host = stage.buf[b].host_ptr() as *mut u8;
-                // the file range to read: exact when buffered, widened to whole
-                // blocks when direct (the DMA then starts `head` bytes in)
-                let want0 = info.offset + off0 + off;
-                let (rd0, head, rdlen) = if direct {
-                    let a = want0 & !(DIRECT_ALIGN - 1);
-                    let e = (want0 + len + DIRECT_ALIGN - 1) & !(DIRECT_ALIGN - 1);
-                    (a, want0 - a, e - a)
-                } else {
-                    (want0, 0, len)
-                };
-                let mut got = 0usize;
-                while got < head + len {
-                    let r = unsafe {
-                        libc::pread(
-                            fd,
-                            host.add(got) as *mut c_void,
-                            rdlen - got,
-                            (rd0 + got) as libc::off_t,
-                        )
-                    };
-                    if r <= 0 {
-                        return Err(format!(
-                            "read {}: {}",
-                            info.name,
-                            if r == 0 {
-                                "unexpected EOF".to_string()
-                            } else {
-                                std::io::Error::last_os_error().to_string()
-                            }
-                        ));
-                    }
-                    got += r as usize;
-                }
-                let d = unsafe { (dst as *mut u8).add(off) } as *mut c_void;
-                let src = unsafe { host.add(head) } as *const c_void;
-                memcpy_async(d, src, len, MEMCPY_HOST_TO_DEVICE, &stage.streams[b])
+            // small pieces being packed: (buffer, bytes filled, rel of the first)
+            let mut pack: Option<(usize, usize, usize)> = None;
+            let flush = |pack: &mut Option<(usize, usize, usize)>| -> Result<(), String> {
+                if let Some((b, fill, rel)) = pack.take() {
+                    let d = unsafe { (dst as *mut u8).add(rel) } as *mut c_void;
+                    memcpy_async(
+                        d,
+                        stage.buf[b].host_ptr() as *const c_void,
+                        fill,
+                        MEMCPY_HOST_TO_DEVICE,
+                        &stage.streams[b],
+                    )
                     .map_err(|e| format!("H2D {}: {e}", info.name))?;
-                off += len;
-                k += 1;
+                }
+                Ok(())
+            };
+            for seg in &segs {
+                if info.is_contiguous() || seg.len >= PACK_MAX {
+                    flush(&mut pack)?;
+                    self.stage_segment(stage, &mut k, seg, dst, &info.name)?;
+                    continue;
+                }
+                if matches!(pack, Some((_, fill, _)) if fill + seg.len > STAGE_BYTES) {
+                    flush(&mut pack)?;
+                }
+                if pack.is_none() {
+                    let b = k & 1;
+                    k += 1;
+                    stage.streams[b]
+                        .sync()
+                        .map_err(|e| format!("staging sync: {e}"))?;
+                    pack = Some((b, 0, seg.rel));
+                }
+                let (b, fill, _) = pack.as_mut().unwrap();
+                let host = unsafe { (stage.buf[*b].host_ptr() as *mut u8).add(*fill) };
+                pread_exact(self.shards[seg.shard].fd, host, seg.len, seg.file_off, &info.name)?;
+                *fill += seg.len;
             }
+            flush(&mut pack)?;
             for s in &stage.streams {
                 s.sync().map_err(|e| format!("staging sync: {e}"))?;
             }
             Ok(())
         })
+    }
+
+    /// One segment through the two staging buffers, `STAGE_BYTES` at a time:
+    /// `O_DIRECT` unless its pages are mostly cached already (a warm boot).
+    fn stage_segment(
+        &self,
+        stage: &Stage,
+        k: &mut usize,
+        seg: &Seg,
+        dst: *mut c_void,
+        name: &str,
+    ) -> Result<(), String> {
+        let shard = &self.shards[seg.shard];
+        let cached = self.cached_fraction(seg.shard, seg.file_off, seg.len);
+        let direct = staging() == Staging::Direct && shard.dfd >= 0 && cached < 0.5;
+        let fd = if direct { shard.dfd } else { shard.fd };
+        let mut off = 0usize;
+        while off < seg.len {
+            let len = STAGE_BYTES.min(seg.len - off);
+            let b = *k & 1;
+            // the DMA that last used this buffer must be done before refilling it
+            stage.streams[b]
+                .sync()
+                .map_err(|e| format!("staging sync: {e}"))?;
+            let host = stage.buf[b].host_ptr() as *mut u8;
+            // the file range to read: exact when buffered, widened to whole
+            // blocks when direct (the DMA then starts `head` bytes in)
+            let want0 = seg.file_off + off;
+            let (rd0, head, rdlen) = if direct {
+                let a = want0 & !(DIRECT_ALIGN - 1);
+                let e = (want0 + len + DIRECT_ALIGN - 1) & !(DIRECT_ALIGN - 1);
+                (a, want0 - a, e - a)
+            } else {
+                (want0, 0, len)
+            };
+            let mut got = 0usize;
+            while got < head + len {
+                let r = unsafe {
+                    libc::pread(
+                        fd,
+                        host.add(got) as *mut c_void,
+                        rdlen - got,
+                        (rd0 + got) as libc::off_t,
+                    )
+                };
+                if r <= 0 {
+                    return Err(format!(
+                        "read {name}: {}",
+                        if r == 0 {
+                            "unexpected EOF".to_string()
+                        } else {
+                            std::io::Error::last_os_error().to_string()
+                        }
+                    ));
+                }
+                got += r as usize;
+            }
+            let d = unsafe { (dst as *mut u8).add(seg.rel + off) } as *mut c_void;
+            let src = unsafe { host.add(head) } as *const c_void;
+            memcpy_async(d, src, len, MEMCPY_HOST_TO_DEVICE, &stage.streams[b])
+                .map_err(|e| format!("H2D {name}: {e}"))?;
+            off += len;
+            *k += 1;
+        }
+        Ok(())
     }
 
     /// Nanoseconds spent blocked in first-touch promotion so far.
@@ -1111,33 +1375,34 @@ impl ModelStore {
     /// For part of a tensor (one expert) only the pages wholly inside the range
     /// are dropped; a boundary page shared with a neighbouring expert stays.
     fn drop_source_range(&self, id: usize, off0: usize, nbytes: usize) {
-        let info = &self.infos[id];
         let ps = page_size();
-        let shard = &self.shards[info.shard];
-        let (a, b) = (info.offset + off0, info.offset + off0 + nbytes);
-        let (start, end) = if off0 == 0 && nbytes == info.nbytes {
-            (a & !(ps - 1), (b + ps - 1) & !(ps - 1))
-        } else {
-            ((a + ps - 1) & !(ps - 1), b & !(ps - 1))
-        };
-        if end <= start {
-            return;
-        }
-        unsafe {
-            libc::posix_fadvise(
-                shard.fd,
-                start as libc::off_t,
-                (end - start) as libc::off_t,
-                libc::POSIX_FADV_DONTNEED,
-            );
-            // Also drop the mapping's page-table entries, which is what
-            // MADV_DONTNEED is for; it is cheap and keeps the mapping honest.
-            let base = shard.mmap.as_ptr() as usize;
-            libc::madvise(
-                (base + start) as *mut c_void,
-                end - start,
-                libc::MADV_DONTNEED,
-            );
+        for seg in self.segments(id, off0, nbytes) {
+            let shard = &self.shards[seg.shard];
+            let (a, b) = (seg.file_off, seg.file_off + seg.len);
+            let (start, end) = if seg.whole {
+                (a & !(ps - 1), (b + ps - 1) & !(ps - 1))
+            } else {
+                ((a + ps - 1) & !(ps - 1), b & !(ps - 1))
+            };
+            if end <= start {
+                continue;
+            }
+            unsafe {
+                libc::posix_fadvise(
+                    shard.fd,
+                    start as libc::off_t,
+                    (end - start) as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+                // Also drop the mapping's page-table entries, which is what
+                // MADV_DONTNEED is for; it is cheap and keeps the mapping honest.
+                let base = shard.mmap.as_ptr() as usize;
+                libc::madvise(
+                    (base + start) as *mut c_void,
+                    end - start,
+                    libc::MADV_DONTNEED,
+                );
+            }
         }
     }
 
@@ -1151,9 +1416,11 @@ impl ModelStore {
             .filter(|i| !i.is_ngram())
             .map(|i| i.id)
             .collect();
+        // FP8 block scales are named like experts but are small and needed by
+        // every expert call, so they go with the dense weights
         ids.sort_by_key(|&id| {
             let i = &self.infos[id];
-            (i.is_expert() as u8, i.shard, i.offset)
+            ((i.is_expert() && i.nbytes >= 64 << 20) as u8, i.shard, i.offset)
         });
         ids
     }
@@ -1545,8 +1812,15 @@ impl ModelStore {
             return Err(format!("n-gram row {row} out of range {}", t.total_rows));
         }
         let (tid, off) = t.locate(row);
-        let src = self.host_bytes(tid);
-        dst.copy_from_slice(&src[off..off + t.row_bytes]);
+        let src = &self.host_bytes(tid)[off..off + t.src_row_bytes];
+        match &t.decode {
+            None => dst.copy_from_slice(src),
+            Some(lut) => {
+                for (d, &q) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    *d = lut[q as usize].to_le_bytes();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1633,18 +1907,19 @@ impl ModelStore {
     /// a touch cannot be dropped, so it gets the disk's actual parallel
     /// bandwidth.
     pub fn prefault(&self, id: usize) {
-        let _i = &self.infos[id];
         let ps = page_size();
-        let bytes = self.host_bytes(id);
-        let base = bytes.as_ptr();
-        let mut off = 0usize;
-        while off < bytes.len() {
-            // SAFETY: `off < bytes.len()`, and reading the mapping is sound --
-            // it is a read-only file mapping that outlives `self`.
-            unsafe {
-                std::ptr::read_volatile(base.add(off));
+        for p in &self.infos[id].pieces {
+            let bytes = &self.shards[p.shard].mmap[p.offset..p.offset + p.nbytes];
+            let base = bytes.as_ptr();
+            let mut off = 0usize;
+            while off < bytes.len() {
+                // SAFETY: `off < bytes.len()`, and reading the mapping is sound --
+                // it is a read-only file mapping that outlives `self`.
+                unsafe {
+                    std::ptr::read_volatile(base.add(off));
+                }
+                off += ps;
             }
-            off += ps;
         }
     }
 
@@ -1683,7 +1958,7 @@ impl ModelStore {
                             continue;
                         }
                         let at = shard_base[row / t.rows_per_shard]
-                            + (row % t.rows_per_shard) * t.row_bytes;
+                            + (row % t.rows_per_shard) * t.src_row_bytes;
                         let start = at & !(ps - 1);
                         unsafe {
                             libc::madvise(start as *mut c_void, ps, libc::MADV_WILLNEED);

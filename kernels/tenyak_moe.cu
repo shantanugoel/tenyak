@@ -1461,3 +1461,496 @@ extern "C" int ty_moe_decode(const void *x, const int *idx, const void *wts, con
                         (bf16 *)out, (bf16 *)dbg_experts, (bf16 *)dbg_shared, H, I, Is, Imax));
     return 0;
 }
+
+// ================================================================ FP8 experts
+//
+// Routed experts stored as OCP E4M3 with an fp32 `weight_scale_inv` per
+// 128x128 block (Qwen/Qwen4-35B-A3B-FP8; DeepSeek-V3-style block FP8):
+//
+//   Wgu  u8  [E, 2I, H]          Sgu  f32 [E, 2*ceil(I/128), ceil(H/128)]
+//   Wd   u8  [E, H, I]           Sd   f32 [E, ceil(H/128), ceil(I/128)]
+//
+// gate row n of expert e uses scale row n/128, up row n uses ceil(I/128) +
+// n/128 (the store concatenates each expert's gate then up blocks).
+//
+// Numerics: a weight is used as bf16(f32(q) * s) -- exactly the value
+// transformers' Fp8Dequantize gives it -- and everything after that is the
+// bf16 kernels' arithmetic, element for element and in the same order.  So
+// these kernels are bit-identical to the bf16 kernels run on the dequantised
+// weights (`moefp8check` holds them to that), and every property the bf16
+// path has (row invariance for speculative verification, determinism) carries
+// over.  Activations stay bf16: upstream's dynamic FP8 activation
+// quantisation is a speed device of its FP8 GEMMs and is not reproduced.
+
+#include <cuda_fp8.h>
+
+#define FP8_BLK 128
+
+// 8 E4M3 weights -> f32 values of bf16(f32(q) * s)
+__device__ __forceinline__ void fp8_deq8(uint2 q, float s, float w[8]) {
+    const __nv_fp8x2_storage_t *p = reinterpret_cast<const __nv_fp8x2_storage_t *>(&q);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(p[i], __NV_E4M3);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&hr));
+        const float2 r = __bfloat1622float2(__floats2bfloat162_rn(f.x * s, f.y * s));
+        w[2 * i] = r.x;
+        w[2 * i + 1] = r.y;
+    }
+}
+// the same 8 values as packed bf16 (one 16-byte smem chunk)
+__device__ __forceinline__ uint4 fp8_deq8_bf16(uint2 q, float s) {
+    const __nv_fp8x2_storage_t *p = reinterpret_cast<const __nv_fp8x2_storage_t *>(&q);
+    uint4 o;
+    uint32_t *ov = reinterpret_cast<uint32_t *>(&o);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(p[i], __NV_E4M3);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&hr));
+        const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * s, f.y * s);
+        ov[i] = *reinterpret_cast<const uint32_t *>(&b);
+    }
+    return o;
+}
+__device__ __forceinline__ uint2 ld_stream8(const uint8_t *p) {
+    return __ldcs(reinterpret_cast<const uint2 *>(p));
+}
+// dot8 with the weights from fp8: the same fmaf chain as dot8(w, x)
+__device__ __forceinline__ float dot8_fp8(uint2 q, float s, uint4 b) {
+    float w[8];
+    fp8_deq8(q, s, w);
+    const __nv_bfloat162 *y = reinterpret_cast<const __nv_bfloat162 *>(&b);
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 fy = __bfloat1622float2(y[i]);
+        acc = fmaf(w[2 * i], fy.x, acc);
+        acc = fmaf(w[2 * i + 1], fy.y, acc);
+    }
+    return acc;
+}
+
+// ------------------------------------------------------------ decode path
+//
+// k_moed_up / k_moed_down with FP8 routed experts (the shared expert stays
+// bf16).  Same grids, same lane-to-element assignment (8 elements per lane,
+// 256 per warp step), same fmaf order.
+
+__global__ __launch_bounds__(256) void k_moed_up_fp8(
+    const bf16 *__restrict__ x, const int *__restrict__ idx, const uint8_t *__restrict__ Wgu,
+    const float *__restrict__ Sgu, const bf16 *__restrict__ Wsg, const bf16 *__restrict__ Wsu,
+    const bf16 *__restrict__ Wse, bf16 *__restrict__ hbuf, bf16 *__restrict__ sgate, int K, int H,
+    int I, int Is, int Imax) {
+    pdl_trigger();
+    pdl_wait_launder(x, idx, Wgu, Sgu, Wsg, Wsu, Wse, hbuf, sgate);
+    const int pair = blockIdx.x;
+    const int t = pair / (K + 1), j = pair % (K + 1);
+    const bool shared = (j == K);
+    const int nI = shared ? Is : I;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n0 = (blockIdx.y * MD_WARPS + warp) * MD_NPW;
+    const bool with_sg = shared && blockIdx.y == 0 && warp == 0;
+    if (n0 >= nI && !with_sg) return;
+    const bf16 *xr = x + (size_t)t * H;
+    float g[MD_NPW], u[MD_NPW], s = 0.f;
+#pragma unroll
+    for (int q = 0; q < MD_NPW; ++q) g[q] = u[q] = 0.f;
+    if (shared) {
+#pragma unroll 4
+        for (int c = lane * 8; c < H; c += 256) {
+            const uint4 xv = *reinterpret_cast<const uint4 *>(xr + c);
+#pragma unroll
+            for (int q = 0; q < MD_NPW; ++q) {
+                if (n0 + q < nI) {
+                    g[q] += dot8(ld_stream16(Wsg + (size_t)(n0 + q) * H + c), xv);
+                    u[q] += dot8(ld_stream16(Wsu + (size_t)(n0 + q) * H + c), xv);
+                }
+            }
+            if (with_sg) s += dot8(ld_stream16(Wse + c), xv);
+        }
+    } else {
+        const int e = idx[t * K + j];
+        const uint8_t *G = Wgu + (size_t)e * 2 * I * H;
+        const uint8_t *U = G + (size_t)I * H;
+        const int bi = (I + FP8_BLK - 1) / FP8_BLK, bh = (H + FP8_BLK - 1) / FP8_BLK;
+        const float *S = Sgu + (size_t)e * 2 * bi * bh;
+#pragma unroll 4
+        for (int c = lane * 8; c < H; c += 256) {
+            const uint4 xv = *reinterpret_cast<const uint4 *>(xr + c);
+            const int kb = c / FP8_BLK;
+#pragma unroll
+            for (int q = 0; q < MD_NPW; ++q) {
+                const int n = n0 + q;
+                if (n < nI) {
+                    const float sg_ = S[(n / FP8_BLK) * bh + kb];
+                    const float su_ = S[(bi + n / FP8_BLK) * bh + kb];
+                    g[q] += dot8_fp8(ld_stream8(G + (size_t)n * H + c), sg_, xv);
+                    u[q] += dot8_fp8(ld_stream8(U + (size_t)n * H + c), su_, xv);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < MD_NPW; ++q) {
+        const float gs = warp_sum(g[q]);
+        const float us = warp_sum(u[q]);
+        if (lane == q && n0 + q < nI) {
+            const bf16 gb = to_b(gs);
+            const bf16 sb = to_b(silu_f(to_f(gb)));
+            hbuf[(size_t)pair * Imax + n0 + q] = to_b(to_f(sb) * to_f(to_b(us)));
+        }
+    }
+    if (with_sg) {
+        s = warp_sum(s);
+        if (lane == 0) sgate[t] = to_b(1.f / (1.f + expf(-to_f(to_b(s)))));
+    }
+}
+
+template <int KK>
+__global__ __launch_bounds__(256) void k_moed_down_fp8(
+    const bf16 *__restrict__ hbuf, const int *__restrict__ idx, const bf16 *__restrict__ wts,
+    const uint8_t *__restrict__ Wd, const float *__restrict__ Sd, const bf16 *__restrict__ Wsd,
+    const bf16 *__restrict__ sgate, bf16 *__restrict__ out, bf16 *__restrict__ dbg_experts,
+    bf16 *__restrict__ dbg_shared, int H, int I, int Is, int Imax) {
+    pdl_trigger();
+    pdl_wait_launder(hbuf, idx, wts, Wd, Sd, Wsd, sgate, out, dbg_experts, dbg_shared);
+    const int t = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n = blockIdx.y * MD_WARPS + warp;
+    if (n >= H) return;
+    const int bi = (I + FP8_BLK - 1) / FP8_BLK, bh = (H + FP8_BLK - 1) / FP8_BLK;
+    const bf16 *hp = hbuf + (size_t)t * (KK + 1) * Imax;
+    float d[KK + 1];
+    const uint8_t *W[KK];
+    const float *S[KK];
+#pragma unroll
+    for (int j = 0; j < KK; ++j) {
+        d[j] = 0.f;
+        const int e = idx[t * KK + j];
+        W[j] = Wd + ((size_t)e * H + n) * I;
+        S[j] = Sd + ((size_t)e * bh + n / FP8_BLK) * bi;
+    }
+    d[KK] = 0.f;
+#pragma unroll 2
+    for (int c = lane * 8; c < I; c += 256) {
+        const int kb = c / FP8_BLK;
+#pragma unroll
+        for (int j = 0; j < KK; ++j)
+            d[j] += dot8_fp8(ld_stream8(W[j] + c), S[j][kb],
+                             *reinterpret_cast<const uint4 *>(hp + (size_t)j * Imax + c));
+    }
+    for (int c = lane * 8; c < Is; c += 256)
+        d[KK] += dot8(ld_stream16(Wsd + (size_t)n * Is + c),
+                      *reinterpret_cast<const uint4 *>(hp + (size_t)KK * Imax + c));
+#pragma unroll
+    for (int j = 0; j <= KK; ++j) d[j] = warp_sum(d[j]);
+    if (lane == 0) {
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < KK; ++j) a += to_f(to_b(d[j])) * to_f(wts[t * KK + j]);
+        const bf16 eo = to_b(a);
+        const bf16 so = to_b(d[KK]);
+        const bf16 sh = to_b(to_f(so) * to_f(sgate[t]));
+        out[(size_t)t * H + n] = to_b(to_f(eo) + to_f(sh));
+        if (dbg_experts) dbg_experts[(size_t)t * H + n] = eo;
+        if (dbg_shared) dbg_shared[(size_t)t * H + n] = so;
+    }
+}
+
+// ty_moe_decode with FP8 routed experts; the same contract otherwise.
+extern "C" int ty_moe_decode_fp8(const void *x, const int *idx, const void *wts, const void *Wgu,
+                                 const float *Sgu, const void *Wd, const float *Sd,
+                                 const void *Wsg, const void *Wsu, const void *Wsd,
+                                 const void *Wse, void *out, void *dbg_experts, void *dbg_shared,
+                                 void *workspace, size_t workspace_bytes, int T, int K, int H,
+                                 int I, int Is, void *stream) {
+    if (!ty_moe_decode_ok(T, K, H, I, Is)) return -1;
+    if (workspace_bytes < ty_moe_decode_workspace_bytes(T, K, I, Is)) return -1;
+    const int Imax = I > Is ? I : Is;
+    bf16 *hbuf = (bf16 *)workspace;
+    bf16 *sg = (bf16 *)((char *)workspace + ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)));
+    cudaStream_t st = (cudaStream_t)stream;
+    dim3 g1((unsigned)(T * (K + 1)), (unsigned)((Imax + MD_WARPS * MD_NPW - 1) / (MD_WARPS * MD_NPW)));
+    TY_CHECK(launch_pdl(k_moed_up_fp8, g1, dim3(256), 0, st, (const bf16 *)x, idx,
+                        (const uint8_t *)Wgu, Sgu, (const bf16 *)Wsg, (const bf16 *)Wsu,
+                        (const bf16 *)Wse, hbuf, sg, K, H, I, Is, Imax));
+    dim3 g2((unsigned)T, (unsigned)((H + MD_WARPS - 1) / MD_WARPS));
+    TY_CHECK(launch_pdl(k_moed_down_fp8<8>, g2, dim3(256), 0, st, (const bf16 *)hbuf, idx,
+                        (const bf16 *)wts, (const uint8_t *)Wd, Sd, (const bf16 *)Wsd,
+                        (const bf16 *)sg, (bf16 *)out, (bf16 *)dbg_experts, (bf16 *)dbg_shared,
+                        H, I, Is, Imax));
+    return 0;
+}
+
+// ------------------------------------------------------ pipelined grouped GEMM
+//
+// k_moe_gemm_pipe with an FP8 B operand: B tiles arrive by cp.async as bytes
+// (half the traffic), each stage is dequantised once into a bf16 tile in the
+// layout k_moe_gemm_pipe's B tile has, and the mma loop and epilogue are
+// k_moe_gemm_pipe's, unchanged.  Bit-identical to k_moe_gemm_pipe on the
+// dequantised weights.
+
+#define TPF_BKB 64 // fp8 bytes per B row per stage (= TP_BK elements)
+
+template <int MODE, int BN, int NWM, int NWN>
+__global__ __launch_bounds__(TP_NT) void k_moe_gemm_pipe_fp8(
+    const bf16 *__restrict__ A, const uint8_t *__restrict__ W, const float *__restrict__ Sc,
+    const int *__restrict__ tile_expert, const int *__restrict__ tile_start,
+    const int *__restrict__ tile_count, const int *__restrict__ pair_token,
+    bf16 *__restrict__ hout, int H, int I) {
+    constexpr int BROWS = (MODE == 0) ? 2 * BN : BN;
+    constexpr int WM = TP_BM / NWM, WN = BN / NWN;
+    constexpr int MI = WM / 16, NI = WN / 8;
+    constexpr int NACC = (MODE == 0) ? 2 : 1;
+    static_assert(NI % 2 == 0, "B fragments load 16 columns at a time");
+    extern __shared__ __align__(16) unsigned char tp_smem[];
+    bf16 *sA = (bf16 *)tp_smem;                                   // [S][BM][BK]
+    bf16 *sB = sA + TP_STAGES * TP_BM * TP_BK;                    // [BROWS][BK] bf16
+    uint8_t *sQ = (uint8_t *)(sB + BROWS * TP_BK);                // [S][BROWS][BKB] fp8
+    int *sTok = (int *)(sQ + TP_STAGES * BROWS * TPF_BKB);        // [BM]
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp / NWN, wn = warp % NWN;
+    const int tile = blockIdx.y;
+    const int n0 = blockIdx.x * BN;
+
+    const int cnt = tile_count[tile];
+    if (cnt <= 0) return;
+    const int e = tile_expert[tile];
+    const int p0 = tile_start[tile];
+    for (int m = tid; m < TP_BM; m += TP_NT) sTok[m] = (m < cnt) ? pair_token[p0 + m] : -1;
+    __syncthreads();
+
+    const int K = (MODE == 0) ? H : I;
+    const uint8_t *Wbase = (MODE == 0) ? W + (size_t)e * (2 * I) * H : W + (size_t)e * H * I;
+    const int nrows_w = (MODE == 0) ? I : H;
+    const int bi = (I + FP8_BLK - 1) / FP8_BLK, bh = (H + FP8_BLK - 1) / FP8_BLK;
+    // scale matrix of this expert: [srows][scols]
+    const int scols = (MODE == 0) ? bh : bi;
+    const float *Sbase = Sc + (size_t)e * ((MODE == 0) ? 2 * bi * bh : bh * bi);
+
+    auto load_stage = [&](int kt, int st) {
+        const int k0 = kt * TP_BK;
+        bf16 *a = sA + st * TP_BM * TP_BK;
+        uint8_t *q = sQ + st * BROWS * TPF_BKB;
+#pragma unroll
+        for (int i = 0; i < TP_BM * 8 / TP_NT; ++i) {
+            const int c = i * TP_NT + tid;
+            const int row = c >> 3, ch = c & 7;
+            const bf16 *src;
+            bool ok;
+            if (MODE == 0) {
+                const int tok = sTok[row];
+                ok = tok >= 0;
+                src = A + (size_t)(ok ? tok : 0) * H + k0 + ch * 8;
+            } else {
+                ok = row < cnt;
+                src = A + (size_t)(p0 + (ok ? row : 0)) * I + k0 + ch * 8;
+            }
+            tp_cp16(a + tp_off(row, ch), src, ok);
+        }
+        // B: BROWS rows of 64 bytes = 4 chunks of 16
+#pragma unroll
+        for (int i = 0; i < (BROWS * 4 + TP_NT - 1) / TP_NT; ++i) {
+            const int c = i * TP_NT + tid;
+            if (c >= BROWS * 4) break;
+            const int row = c >> 2, ch = c & 3;
+            int g;
+            if (MODE == 0) g = (row < BN) ? (n0 + row) : (n0 + row - BN);
+            else g = n0 + row;
+            const bool ok = g < nrows_w;
+            const size_t wrow = (MODE == 0 && row >= BN) ? (size_t)(I + g) : (size_t)g;
+            tp_cp16(q + row * TPF_BKB + ch * 16, Wbase + (ok ? wrow : 0) * K + k0 + ch * 16, ok);
+        }
+    };
+
+    // stage st (k tile kt) -> sB as bf16(q * s), in k_moe_gemm_pipe's swizzle
+    auto dequant_stage = [&](int kt, int st) {
+        const int kb = (kt * TP_BK) / FP8_BLK;
+        const uint8_t *q = sQ + st * BROWS * TPF_BKB;
+#pragma unroll
+        for (int i = 0; i < BROWS * 8 / TP_NT; ++i) {
+            const int c = i * TP_NT + tid;
+            const int row = c >> 3, ch = c & 7;
+            int srow;
+            if (MODE == 0) srow = (row < BN) ? (n0 + row) / FP8_BLK : bi + (n0 + row - BN) / FP8_BLK;
+            else srow = (n0 + row) / FP8_BLK;
+            const int g = (MODE == 0) ? ((row < BN) ? n0 + row : n0 + row - BN) : n0 + row;
+            // rows past the matrix were zero-filled by cp.async; any scale works
+            const float s = (g < nrows_w) ? Sbase[srow * scols + kb] : 0.f;
+            const uint2 v = *reinterpret_cast<const uint2 *>(q + row * TPF_BKB + ch * 8);
+            *reinterpret_cast<uint4 *>(sB + tp_off(row, ch)) = fp8_deq8_bf16(v, s);
+        }
+    };
+
+    float ac[NACC][MI][NI][4];
+#pragma unroll
+    for (int z = 0; z < NACC; ++z)
+#pragma unroll
+        for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) ac[z][mi][ni][q] = 0.f;
+
+    const int niter = K / TP_BK;
+#pragma unroll
+    for (int s = 0; s < TP_STAGES - 1; ++s) {
+        if (s < niter) load_stage(s, s);
+        tp_commit();
+    }
+    for (int kt = 0; kt < niter; ++kt) {
+        tp_wait<TP_STAGES - 2>();
+        __syncthreads();   // stage kt landed; the previous mma loop is done with sB
+        {
+            const int nk = kt + TP_STAGES - 1;
+            if (nk < niter) load_stage(nk, nk % TP_STAGES);
+            tp_commit();
+        }
+        const int st = kt % TP_STAGES;
+        dequant_stage(kt, st);
+        __syncthreads();
+        const bf16 *a = sA + st * TP_BM * TP_BK;
+        const bf16 *b = sB;
+#pragma unroll
+        for (int ks = 0; ks < TP_BK / 16; ++ks) {
+            uint32_t af[MI][4];
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) {
+                const int row = wm * WM + mi * 16 + (lane & 15);
+                const int ch = ks * 2 + (lane >> 4);
+                ldmatrix_x4(af[mi], a + tp_off(row, ch));
+            }
+#pragma unroll
+            for (int z = 0; z < NACC; ++z) {
+                uint32_t bf[NI / 2][4];
+#pragma unroll
+                for (int h = 0; h < NI / 2; ++h) {
+                    const int row = z * BN + wn * WN + h * 16 + (lane & 7) + ((lane >> 4) << 3);
+                    const int ch = ks * 2 + ((lane >> 3) & 1);
+                    ldmatrix_x4(bf[h], b + tp_off(row, ch));
+                }
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+                    for (int ni = 0; ni < NI; ++ni) {
+                        uint32_t bb[2] = {bf[ni >> 1][2 * (ni & 1)], bf[ni >> 1][2 * (ni & 1) + 1]};
+                        mma_m16n8k16(ac[z][mi][ni], af[mi], bb);
+                    }
+            }
+        }
+    }
+    tp_wait<0>();
+
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+#pragma unroll
+            for (int hq = 0; hq < 2; ++hq) {
+                const int m = wm * WM + mi * 16 + (lane >> 2) + hq * 8;
+                const int n = n0 + wn * WN + ni * 8 + 2 * (lane & 3);
+                if (m >= cnt || n >= nrows_w) continue;
+                if (MODE == 0) {
+                    bf16 o2[2];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const bf16 gb = to_b(ac[0][mi][ni][hq * 2 + j]);
+                        const bf16 sb = to_b(silu_f(to_f(gb)));
+                        const bf16 ub = to_b(ac[NACC - 1][mi][ni][hq * 2 + j]);
+                        o2[j] = to_b(to_f(sb) * to_f(ub));
+                    }
+                    *reinterpret_cast<__nv_bfloat162 *>(hout + (size_t)(p0 + m) * I + n) =
+                        __halves2bfloat162(o2[0], o2[1]);
+                } else {
+                    *reinterpret_cast<__nv_bfloat162 *>(hout + (size_t)(p0 + m) * H + n) =
+                        __floats2bfloat162_rn(ac[0][mi][ni][hq * 2 + 0],
+                                              ac[0][mi][ni][hq * 2 + 1]);
+                }
+            }
+        }
+    }
+}
+
+static inline size_t tpf_smem_bytes(int brows) {
+    return (size_t)TP_STAGES * TP_BM * TP_BK * sizeof(bf16) + (size_t)brows * TP_BK * sizeof(bf16) +
+           (size_t)TP_STAGES * brows * TPF_BKB + TP_BM * sizeof(int);
+}
+
+// ty_moe_experts_ex with FP8 routed experts.  Every T takes the pipelined
+// grouped GEMM (it needs H and I to be multiples of 64); a call small enough
+// for the decode path should use ty_moe_decode_fp8.
+extern "C" int ty_moe_experts_fp8(const void *x, const void *weights_bf16, const int *indices,
+                                  const void *gate_up_proj, const float *gate_up_scale,
+                                  const void *down_proj, const float *down_scale, void *out,
+                                  void *workspace, size_t workspace_bytes, int T, int E, int K,
+                                  int H, int I, const void *sh_out, const void *sh_gate_logit,
+                                  void *dbg_experts, void *stream) {
+    if (T <= 0) return 0;
+    if (E <= 0 || K <= 0 || H <= 0 || I <= 0) return -1;
+    if (H % TP_BK || I % TP_BK) return -1;
+    const size_t P = (size_t)T * K;
+    const int BM = TP_BM;
+    const size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
+    MoeWs w;
+    moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
+    if (workspace_bytes < w.acc) return -1;
+    int rc = ty_moe_sort_pairs(indices, weights_bf16, workspace, workspace_bytes, T, E, K, BM,
+                               stream);
+    if (rc) return rc;
+    char *ws = (char *)workspace;
+    const int *te = (const int *)(ws + w.tile_expert);
+    const int *ts = (const int *)(ws + w.tile_start);
+    const int *tc = (const int *)(ws + w.tile_count);
+    const int *pt = (const int *)(ws + w.pair_token);
+    const int *ps = (const int *)(ws + w.pair_slot);
+    bf16 *hbuf = (bf16 *)(ws + w.h);
+    bf16 *ybuf = (bf16 *)(ws + w.y);
+    cudaStream_t st = (cudaStream_t)stream;
+    constexpr int BN1 = 64, BN2 = 128;
+    const size_t sm1 = tpf_smem_bytes(2 * BN1), sm2 = tpf_smem_bytes(BN2);
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_moe_gemm_pipe_fp8<0, BN1, 2, 4>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm1));
+        TY_CHECK(cudaFuncSetAttribute(k_moe_gemm_pipe_fp8<1, BN2, 2, 4>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm2));
+        attr = true;
+    }
+    dim3 p1((unsigned)((I + BN1 - 1) / BN1), (unsigned)max_tiles);
+    dim3 p2((unsigned)((H + BN2 - 1) / BN2), (unsigned)max_tiles);
+    k_moe_gemm_pipe_fp8<0, BN1, 2, 4><<<p1, TP_NT, sm1, st>>>(
+        (const bf16 *)x, (const uint8_t *)gate_up_proj, gate_up_scale, te, ts, tc, pt, hbuf, H, I);
+    TY_CHECK(cudaGetLastError());
+    k_moe_gemm_pipe_fp8<1, BN2, 2, 4><<<p2, TP_NT, sm2, st>>>(
+        hbuf, (const uint8_t *)down_proj, down_scale, te, ts, tc, pt, ybuf, H, I);
+    TY_CHECK(cudaGetLastError());
+    dim3 cg((unsigned)T, (unsigned)((H / 8 + 127) / 128));
+    k_moe_combine<<<cg, 128, 0, st>>>(ybuf, ps, (const bf16 *)weights_bf16, (bf16 *)out, T, K, H,
+                                      (const bf16 *)sh_out, (const bf16 *)sh_gate_logit,
+                                      (bf16 *)dbg_experts);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Dequantise block-FP8 [R, C] (fp32 scales [ceil(R/128), ceil(C/128)]) to
+// bf16(q * s), the reference the FP8 kernels are checked against.
+__global__ void k_fp8_dequant(const uint8_t *__restrict__ q, const float *__restrict__ s,
+                              bf16 *__restrict__ out, size_t R, int C) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= R * (size_t)C) return;
+    const size_t r = i / C;
+    const int c = (int)(i % C);
+    const int bc = (C + FP8_BLK - 1) / FP8_BLK;
+    const __nv_fp8_e4m3 v = *reinterpret_cast<const __nv_fp8_e4m3 *>(q + i);
+    out[i] = to_b(float(v) * s[(r / FP8_BLK) * bc + c / FP8_BLK]);
+}
+extern "C" int ty_fp8_dequant(const void *q, const float *s, void *out, size_t R, int C,
+                              void *stream) {
+    const size_t n = R * (size_t)C;
+    if (!n) return 0;
+    k_fp8_dequant<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const uint8_t *)q, s, (bf16 *)out, R, C);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}

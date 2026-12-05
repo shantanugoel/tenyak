@@ -1,0 +1,335 @@
+//! Check of the FP8 routed-expert kernels at the real model's shapes.
+//!
+//! The FP8 kernels use each weight as `bf16(f32(q) * s)` (transformers'
+//! `Fp8Dequantize`) and otherwise do the bf16 kernels' arithmetic in the same
+//! order, so the bar is **bitwise identity** with the bf16 kernels run on the
+//! dequantised weights:
+//!
+//! 1. `fp8_dequant` against a host evaluation of `bf16(e4m3(q) * s)`;
+//! 2. `moe_decode_fp8` vs `moe_decode` (T = 1..16, the decode and speculative
+//!    verify sizes): output, routed sum and shared output;
+//! 3. `moe_experts_fp8` vs the bf16 pipelined grouped GEMM
+//!    (`TENYAK_MOE_PIPE_MIN_T=1`) at prefill sizes;
+//! 4. run-to-run determinism of both FP8 paths;
+//! 5. negative controls: one block scale of one routed expert nudged by one
+//!    ulp-ish factor must change the output of each path.
+//!
+//! Then kernel timings, bf16 against FP8.
+//!
+//! ```text
+//! tools/gpu ./target/release/moefp8check [--bench 20]
+//! ```
+
+use std::os::raw::c_void;
+use std::time::Instant;
+
+use tenyak_cuda::kernels::{self, Fp8Scales};
+use tenyak_cuda::nvfp4::e4m3_to_f32;
+use tenyak_cuda::testutil::Rng;
+use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
+
+fn arg(args: &[String], name: &str, d: usize) -> usize {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|v| v.parse().unwrap()).unwrap_or(d)
+}
+fn up<T: Copy>(v: &[T]) -> DeviceBuf {
+    let b = DeviceBuf::new(std::mem::size_of_val(v).max(256)).unwrap();
+    b.copy_from_host(v).unwrap();
+    b
+}
+fn down16(b: &DeviceBuf, n: usize) -> Vec<u16> {
+    let mut v = vec![0u16; n];
+    b.copy_to_host(&mut v).unwrap();
+    v
+}
+
+const BLK: usize = 128;
+
+struct Report {
+    fails: usize,
+}
+impl Report {
+    fn check(&mut self, name: &str, ok: bool, detail: String) {
+        println!("  [{}] {name}{}", if ok { "ok" } else { "FAIL" }, if detail.is_empty() { String::new() } else { format!(": {detail}") });
+        if !ok {
+            self.fails += 1;
+        }
+    }
+}
+
+/// bitwise compare of two bf16 buffers; (equal, mismatches, first index)
+fn same(a: &[u16], b: &[u16]) -> (bool, usize, Option<usize>) {
+    let mut n = 0;
+    let mut first = None;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if x != y {
+            n += 1;
+            first.get_or_insert(i);
+        }
+    }
+    (n == 0, n, first)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let bench = arg(&args, "--bench", 20);
+    let (e, k, h, i, is) = (256usize, 8usize, 2048usize, 512usize, 512usize);
+    let (bi, bh) = (i.div_ceil(BLK), h.div_ceil(BLK));
+    let s = Stream::new().unwrap();
+    let mut rep = Report { fails: 0 };
+
+    // ---- weights: random E4M3 codes (no NaN), arbitrary fp32 block scales
+    let mut rng = Rng(7);
+    let mut codes = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| loop {
+                let c = (rng.next_u64() & 0xff) as u8;
+                if c & 0x7f != 0x7f {
+                    break c;
+                }
+            })
+            .collect()
+    };
+    let qgu = codes(e * 2 * i * h);
+    let qd = codes(e * h * i);
+    let mut rng = Rng(9);
+    // realistic magnitudes: |w| = |q| * s with |q| up to 448 and s ~ 1e-4
+    let mut scales = |n: usize| -> Vec<f32> { (0..n).map(|_| 1e-4 * (1.0 + rng.unit().abs() * 3.0)).collect() };
+    let sgu = scales(e * 2 * bi * bh);
+    let sd = scales(e * bh * bi);
+
+    let d_qgu = up(&qgu);
+    let d_qd = up(&qd);
+    let d_sgu = up(&sgu);
+    let d_sd = up(&sd);
+    let sc = Fp8Scales { gate_up: d_sgu.as_ptr() as *const f32, down: d_sd.as_ptr() as *const f32 };
+
+    // ---- 1. the dequantised reference weights
+    println!("== fp8_dequant vs host bf16(e4m3(q) * s) ==");
+    let d_wgu = DeviceBuf::new(e * 2 * i * h * 2).unwrap();
+    let d_wd = DeviceBuf::new(e * h * i * 2).unwrap();
+    kernels::fp8_dequant(&s, d_qgu.as_ptr(), sc.gate_up, d_wgu.as_ptr(), e * 2 * i, h).unwrap();
+    kernels::fp8_dequant(&s, d_qd.as_ptr(), sc.down, d_wd.as_ptr(), e * h, i).unwrap();
+    s.sync().unwrap();
+    {
+        let wgu = down16(&d_wgu, e * 2 * i * h);
+        let wd = down16(&d_wd, e * h * i);
+        let mut bad = 0usize;
+        for x in [0usize, 1, 77, 255] {
+            for r in 0..2 * i {
+                for c in 0..h {
+                    let at = (x * 2 * i + r) * h + c;
+                    let sv = sgu[(x * 2 * bi + r / BLK) * bh + c / BLK];
+                    if wgu[at] != f32_to_bf16(e4m3_to_f32(qgu[at]) * sv) {
+                        bad += 1;
+                    }
+                }
+            }
+            for r in 0..h {
+                for c in 0..i {
+                    let at = (x * h + r) * i + c;
+                    let sv = sd[(x * bh + r / BLK) * bi + c / BLK];
+                    if wd[at] != f32_to_bf16(e4m3_to_f32(qd[at]) * sv) {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+        rep.check("4 experts' gate_up and down, every element", bad == 0, format!("{bad} mismatches"));
+    }
+
+    // ---- shared expert (bf16) and inputs
+    let mut rng = Rng(11);
+    let mut gen = |n: usize, sc: f32| -> Vec<u16> { (0..n).map(|_| f32_to_bf16(rng.unit() * sc)).collect() };
+    let wsg = up(&gen(is * h, 0.05));
+    let wsu = up(&gen(is * h, 0.05));
+    let wsd = up(&gen(h * is, 0.05));
+    let wse = up(&gen(h, 0.05));
+    let tmax = 4096usize;
+    let x_all = gen(tmax * h, 1.0);
+    let sh_all = gen(tmax * h, 0.5);
+    let gl_all = gen(tmax, 2.0);
+    let mut idx_all = vec![0i32; tmax * k];
+    let mut wts_all = vec![0u16; tmax * k];
+    let mut rng2 = Rng(5);
+    for r in 0..tmax {
+        let mut chosen: Vec<i32> = Vec::new();
+        while chosen.len() < k {
+            let ex = ((rng2.unit() + 1.0) * 0.5 * e as f32) as i32 % e as i32;
+            if !chosen.contains(&ex) {
+                chosen.push(ex);
+            }
+        }
+        for j in 0..k {
+            idx_all[r * k + j] = chosen[j];
+            wts_all[r * k + j] = f32_to_bf16((rng2.unit() + 1.0) * 0.1);
+        }
+    }
+    let ws_bytes = kernels::moe_workspace_bytes(tmax, e, k, h, i)
+        .max(kernels::moe_decode_workspace_bytes(64, k, i, is));
+    let ws = DeviceBuf::new(ws_bytes).unwrap();
+    let out_a = DeviceBuf::new(tmax * h * 2).unwrap();
+    let out_b = DeviceBuf::new(tmax * h * 2).unwrap();
+    let dbg_a = DeviceBuf::new(tmax * h * 2).unwrap();
+    let dbg_b = DeviceBuf::new(tmax * h * 2).unwrap();
+    let dsh_a = DeviceBuf::new(tmax * h * 2).unwrap();
+    let dsh_b = DeviceBuf::new(tmax * h * 2).unwrap();
+    let x = up(&x_all);
+    let sh = up(&sh_all);
+    let gl = up(&gl_all);
+    let idx = up(&idx_all);
+    let wts = up(&wts_all);
+    let null = std::ptr::null_mut::<c_void>();
+
+    let dec_bf16 = |t: usize, out: &DeviceBuf, de: *mut c_void, ds: *mut c_void| {
+        kernels::moe_decode(
+            &s, x.as_ptr(), idx.as_ptr() as *const i32, wts.as_ptr(), d_wgu.as_ptr(), d_wd.as_ptr(),
+            wsg.as_ptr(), wsu.as_ptr(), wsd.as_ptr(), wse.as_ptr(), out.as_ptr(), de, ds,
+            ws.as_ptr(), ws.bytes(), t, k, h, i, is,
+        )
+        .unwrap();
+    };
+    let dec_fp8 = |t: usize, sc: Fp8Scales, out: &DeviceBuf, de: *mut c_void, ds: *mut c_void| {
+        kernels::moe_decode_fp8(
+            &s, x.as_ptr(), idx.as_ptr() as *const i32, wts.as_ptr(), d_qgu.as_ptr(), d_qd.as_ptr(), sc,
+            wsg.as_ptr(), wsu.as_ptr(), wsd.as_ptr(), wse.as_ptr(), out.as_ptr(), de, ds,
+            ws.as_ptr(), ws.bytes(), t, k, h, i, is,
+        )
+        .unwrap();
+    };
+    let grp_bf16 = |t: usize, out: &DeviceBuf, de: *mut c_void| {
+        kernels::moe_experts_shared(
+            &s, x.as_ptr(), wts.as_ptr(), idx.as_ptr() as *const i32, d_wgu.as_ptr(), d_wd.as_ptr(),
+            out.as_ptr(), ws.as_ptr(), ws.bytes(), t, e, k, h, i, sh.as_ptr(), gl.as_ptr(), de,
+        )
+        .unwrap();
+    };
+    let grp_fp8 = |t: usize, sc: Fp8Scales, out: &DeviceBuf, de: *mut c_void| {
+        kernels::moe_experts_fp8(
+            &s, x.as_ptr(), wts.as_ptr(), idx.as_ptr() as *const i32, d_qgu.as_ptr(), d_qd.as_ptr(), sc,
+            out.as_ptr(), ws.as_ptr(), ws.bytes(), t, e, k, h, i, sh.as_ptr(), gl.as_ptr(), de,
+        )
+        .unwrap();
+    };
+
+    // ---- 2. decode path
+    println!("\n== moe_decode_fp8 vs moe_decode on the dequantised weights (bitwise) ==");
+    for t in [1usize, 2, 3, 4, 5, 8, 12, 16] {
+        dec_bf16(t, &out_a, dbg_a.as_ptr(), dsh_a.as_ptr());
+        dec_fp8(t, sc, &out_b, dbg_b.as_ptr(), dsh_b.as_ptr());
+        s.sync().unwrap();
+        let n = t * h;
+        let (o, on, of) = same(&down16(&out_a, n), &down16(&out_b, n));
+        let (r, rn, _) = same(&down16(&dbg_a, n), &down16(&dbg_b, n));
+        let (q, qn, _) = same(&down16(&dsh_a, n), &down16(&dsh_b, n));
+        rep.check(
+            &format!("T={t:<3} out / routed sum / shared"),
+            o && r && q,
+            if o && r && q { String::new() } else { format!("{on}/{rn}/{qn} mismatches, first out {of:?}") },
+        );
+    }
+
+    // ---- 3. grouped path
+    println!("\n== moe_experts_fp8 vs the bf16 pipelined grouped GEMM (bitwise) ==");
+    std::env::set_var("TENYAK_MOE_PIPE_MIN_T", "1");
+    for t in [17usize, 40, 64, 255, 256, 1000, 4096] {
+        grp_bf16(t, &out_a, dbg_a.as_ptr());
+        grp_fp8(t, sc, &out_b, dbg_b.as_ptr());
+        s.sync().unwrap();
+        let n = t * h;
+        let (o, on, of) = same(&down16(&out_a, n), &down16(&out_b, n));
+        let (r, rn, _) = same(&down16(&dbg_a, n), &down16(&dbg_b, n));
+        rep.check(
+            &format!("T={t:<4} out / routed sum"),
+            o && r,
+            if o && r { String::new() } else { format!("{on}/{rn} mismatches, first {of:?}") },
+        );
+    }
+    std::env::remove_var("TENYAK_MOE_PIPE_MIN_T");
+
+    // ---- 4. determinism
+    println!("\n== determinism ==");
+    for (t, grouped) in [(1usize, false), (16, false), (4096, true)] {
+        let run = |out: &DeviceBuf| {
+            if grouped {
+                grp_fp8(t, sc, out, null)
+            } else {
+                dec_fp8(t, sc, out, null, null)
+            }
+        };
+        run(&out_a);
+        run(&out_b);
+        s.sync().unwrap();
+        let (ok, n, _) = same(&down16(&out_a, t * h), &down16(&out_b, t * h));
+        rep.check(&format!("T={t} two runs"), ok, format!("{n} mismatches"));
+    }
+
+    // ---- 5. negative controls: one block scale of token 0's first expert
+    println!("\n== negative controls ==");
+    {
+        let ex = idx_all[0] as usize;
+        let mut sgu2 = sgu.clone();
+        sgu2[ex * 2 * bi * bh + bi * bh] *= 1.01; // its first up block
+        let mut sd2 = sd.clone();
+        sd2[ex * bh * bi] *= 1.01; // its first down block
+        let d_sgu2 = up(&sgu2);
+        let d_sd2 = up(&sd2);
+        for (name, sc2) in [
+            ("gate_up scale", Fp8Scales { gate_up: d_sgu2.as_ptr() as *const f32, down: sc.down }),
+            ("down scale", Fp8Scales { gate_up: sc.gate_up, down: d_sd2.as_ptr() as *const f32 }),
+        ] {
+            for (t, grouped) in [(1usize, false), (300, true)] {
+                if grouped {
+                    std::env::set_var("TENYAK_MOE_PIPE_MIN_T", "1");
+                    grp_bf16(t, &out_a, null);
+                    grp_fp8(t, sc2, &out_b, null);
+                    std::env::remove_var("TENYAK_MOE_PIPE_MIN_T");
+                } else {
+                    dec_bf16(t, &out_a, null, null);
+                    dec_fp8(t, sc2, &out_b, null, null);
+                }
+                s.sync().unwrap();
+                let (eq, n, _) = same(&down16(&out_a, t * h), &down16(&out_b, t * h));
+                rep.check(&format!("{name} x1.01, T={t}: detected"), !eq, format!("{n} elements differ"));
+            }
+        }
+    }
+
+    // ---- timings
+    if bench > 0 {
+        println!("\n== kernel time (ms, mean of {bench}) ==");
+        let time = |f: &dyn Fn()| -> f64 {
+            f();
+            s.sync().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..bench {
+                f();
+            }
+            s.sync().unwrap();
+            t0.elapsed().as_secs_f64() * 1e3 / bench as f64
+        };
+        for t in [1usize, 4, 16] {
+            let a = time(&|| dec_bf16(t, &out_a, null, null));
+            let b = time(&|| dec_fp8(t, sc, &out_b, null, null));
+            println!("  decode T={t:<5} bf16 {a:7.3}  fp8 {b:7.3}  ({:.2}x)", a / b);
+        }
+        for t in [64usize, 512, 4096] {
+            let a = time(&|| grp_bf16(t, &out_a, null));
+            let b = time(&|| grp_fp8(t, sc, &out_b, null));
+            println!("  grouped T={t:<4} bf16 {a:7.3}  fp8 {b:7.3}  ({:.2}x)  [bf16 default dispatch]", a / b);
+        }
+        std::env::set_var("TENYAK_MOE_PIPE_MIN_T", "1");
+        for t in [64usize, 512] {
+            let a = time(&|| grp_bf16(t, &out_a, null));
+            println!("  grouped T={t:<4} bf16 pipelined {a:7.3}");
+        }
+        std::env::remove_var("TENYAK_MOE_PIPE_MIN_T");
+    }
+
+    let _ = bf16_to_f32(0);
+    if rep.fails == 0 {
+        println!("\nmoefp8check: PASS");
+    } else {
+        println!("\nmoefp8check: FAIL ({} checks)", rep.fails);
+        std::process::exit(1);
+    }
+}
