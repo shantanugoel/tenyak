@@ -405,9 +405,32 @@ extern "C" void ty_lt_destroy(TyLt *lt) {
 }
 
 // C[m,n] = A[m,k] * W[n,k]^T, bf16 in / fp32 accumulate / bf16 out, row-major.
+extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int n, int k,
+                              void *stream);
+
+// Rows at or below which the weight-streaming kernel in tenyak_skinny.cu
+// replaces cuBLASLt (TENYAK_SKINNY_MAX_M, default 8; 0 = always cuBLASLt).
+static int skinny_max_m() {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TENYAK_SKINNY_MAX_M");
+        v = e ? atoi(e) : 8;
+    }
+    return v;
+}
+
 extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
                                const void *W, void *C, int m, int n, int k) {
     const float alpha = 1.0f, beta = 0.0f;
+
+    if (m <= skinny_max_m()) {
+        int r = ty_skinny_gemm(A, W, C, m, n, k, stream);
+        if (r == 0) return 0;
+        if (r < 0) {
+            fprintf(stderr, "[tenyak] skinny gemm failed: %d\n", -r);
+            return -6;
+        }
+    }
 
     // Fast path: a plan for this shape was already resolved and tuned.
     for (int i = 0; i < lt->plan_count; ++i) {
