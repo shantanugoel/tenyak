@@ -23,8 +23,9 @@ use std::time::Duration;
 
 /// Largest header block accepted.
 const MAX_HEADER: usize = 64 * 1024;
-/// Largest request body accepted (a base64 image is the big one).
-const MAX_BODY: usize = 64 * 1024 * 1024;
+/// Largest request body accepted: a base64 video is the big one (a URL or a
+/// local path avoids the 4/3 inflation and this limit altogether).
+const MAX_BODY: usize = 256 * 1024 * 1024;
 /// How long a connection may sit idle between requests.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 

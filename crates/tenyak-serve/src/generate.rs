@@ -57,6 +57,9 @@ pub enum GenEvent {
         /// Every token the engine emitted, control tokens included, so the
         /// protocol parser can see the whole response.
         token_ids: Vec<u32>,
+        /// Text from the first `<tool_call>` on, which a stream holds back
+        /// (it is also in `content`).  Empty when there was none.
+        tool_text: String,
     },
     /// The engine refused or failed the request.  Terminal, like `Done`.
     Failed {
@@ -79,6 +82,8 @@ pub struct GenerateRequest {
     pub images: Vec<ImageInput>,
     pub image_token_id: Option<u64>,
     pub max_new_tokens: usize,
+    /// End-of-sequence tokens are masked until this many tokens were emitted.
+    pub min_tokens: usize,
     pub sampling: SamplingParams,
     pub seed: Option<u64>,
     pub stops: StopSpec,
@@ -87,6 +92,12 @@ pub struct GenerateRequest {
     /// `<think>` / `</think>`, when the tokenizer has them.
     pub think_open: Option<u32>,
     pub think_close: Option<u32>,
+    /// The generation prompt left a `<think>` block open, so the response
+    /// starts in its reasoning.
+    pub starts_in_reasoning: bool,
+    /// `<tool_call>`, when the request offered tools: content from it on is
+    /// held back from the stream and parsed as tool calls at the end.
+    pub tool_call_open: Option<u32>,
     /// Where the events go.
     pub events: Sender<GenEvent>,
 }
@@ -100,6 +111,10 @@ pub struct ServeHooks {
     think_open: Option<u32>,
     think_close: Option<u32>,
     in_reasoning: bool,
+    tool_call_open: Option<u32>,
+    in_tool_call: bool,
+    tool_text: String,
+    min_tokens: usize,
     content: String,
     reasoning: String,
     finish: Option<Finish>,
@@ -122,8 +137,13 @@ impl ServeHooks {
             think_open: req.think_open,
             think_close: req.think_close,
             // The chat template opens the reasoning block itself when thinking
-            // is on, so generation starts inside it.
-            in_reasoning: req.think_close.is_some(),
+            // is on, so generation starts inside it; with thinking off it
+            // writes an empty, closed block and generation starts in content.
+            in_reasoning: req.starts_in_reasoning && req.think_close.is_some(),
+            tool_call_open: req.tool_call_open,
+            in_tool_call: false,
+            tool_text: String::new(),
+            min_tokens: req.min_tokens,
             content: String::new(),
             reasoning: String::new(),
             finish: None,
@@ -146,6 +166,9 @@ impl ServeHooks {
             if self.in_reasoning {
                 self.reasoning.push_str(&tail);
             } else {
+                if self.in_tool_call {
+                    self.tool_text.push_str(&tail);
+                }
                 self.content.push_str(&tail);
             }
         }
@@ -156,12 +179,20 @@ impl ServeHooks {
             reasoning: std::mem::take(&mut self.reasoning),
             completion_tokens: self.completion_tokens,
             token_ids: std::mem::take(&mut self.token_ids),
+            tool_text: std::mem::take(&mut self.tool_text),
         });
     }
 }
 
 impl RequestHooks for ServeHooks {
     fn sample(&mut self, row: &mut [f32]) -> u32 {
+        if self.completion_tokens < self.min_tokens {
+            for &t in &self.stop_tokens {
+                if let Some(x) = row.get_mut(t as usize) {
+                    *x = f32::NEG_INFINITY;
+                }
+            }
+        }
         self.sampler.sample(row, &self.history)
     }
 
@@ -183,12 +214,19 @@ impl RequestHooks for ServeHooks {
             self.in_reasoning = true;
             return false;
         }
+        if !self.in_reasoning && Some(token) == self.tool_call_open {
+            self.in_tool_call = true;
+        }
 
         let (delta, hit) = self.decoder.push(token);
         if !delta.is_empty() {
             let (content, reasoning) = if self.in_reasoning {
                 self.reasoning.push_str(&delta);
                 (String::new(), delta)
+            } else if self.in_tool_call {
+                self.content.push_str(&delta);
+                self.tool_text.push_str(&delta);
+                (String::new(), String::new())
             } else {
                 self.content.push_str(&delta);
                 (delta, String::new())

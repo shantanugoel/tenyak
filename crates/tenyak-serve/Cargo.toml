@@ -35,5 +35,9 @@ path = "src/bin/mktinytok.rs"
 name = "servecheck"
 path = "src/bin/servecheck.rs"
 
+[[bin]]
+name = "videoproccheck"
+path = "src/bin/videoproccheck.rs"
+
 [lints]
 workspace = true

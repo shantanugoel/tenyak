@@ -28,7 +28,7 @@ tools/gate correct exact      # any subset of: fast cpu correct exact perf
 | stage | what must hold |
 |---|---|
 | `fast` | the tiny-model suite below, `decodecheck` with exactly its 3 known failures, unit tests |
-| `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), a decoder fuzz under an 8 GB cap |
+| `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), a decoder fuzz under an 8 GB cap, `videoproccheck` (bit-identical to the checkpoint's video processor) |
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2 |
 | `exact` | `multibench` at 4, 2 and 1 streams: MTP and DFlash2 output identical to plain output of the same build, and plain output identical to the saved reference |
 | `perf` | 8k and 64k prefill tok/s and decode ms/token, multibench tok/s, cold first token, cold fully resident, warm (holder) first token, against `bench/baseline.json` |
@@ -95,6 +95,10 @@ The bar that must not regress:
 | `jpegcheck refdata/jpeg` | 231/231 files (223 JPEGs, 8 PNG `eXIf` orientations) bit-identical to Pillow; `--fuzz 1000` (165k mutated files) no panics — run it under `ulimit -v 8000000` |
 | `mmcheck` real, image prompt vs HF bf16 | `pixel_values` bit-identical, rotary rows equal HF's `position_ids`, 48/48 greedy tokens identical, mean \|Δlogit\| 0.50 (text-only prompts: 0.19–0.22) |
 | `mmcheck --spec 160` real (+ `TENYAK_DFLASH`) | image requests alone and next to a text request: speculative output identical to plain, drafts accepted |
+| `videoproccheck` | 11 cases (H.264, HEVC, VP9, MPEG-4; 4:2:0 and 4:4:4; 64×48 to 1080p; odd frame counts; a start offset): decoded frames, indices, `pixel_values_videos`, prompt text and ids bit-identical to transformers + the checkpoint's processor; 4/4 negative controls caught |
+| `mmcheck` real, video prompt vs HF bf16 | 1100 video rows + 91 text rows: rotary rows equal HF's `position_ids`; mean \|Δlogit\| 0.46; greedy identical for 28/48 tokens, then a flip at a 0.5-logit gap; teacher-forced on HF's tokens, 18/19 later steps agree (the miss at a 0.25 gap). Control `TENYAK_MROPE=0`: 1099 rows off, \|Δlogit\| 0.64, diverges at token 0 |
+| `mmcheck --spec 96` real, video (+ `TENYAK_DFLASH`) | speculative output identical to plain, drafts accepted |
+| `tools/serve_e2e.py` real | the OpenAI surface: auth, thinking on/off (streamed and not), sampling parameters and seeds, `min_tokens`, refusals, tool calls (streamed and not), video by path / data URL / frame options |
 | `nvfp4test` | 82 checks |
 | `decodecheck` | 414 checks, **3 known failures** |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
@@ -190,6 +194,18 @@ refdata/venv-oracle/bin/python -m tools.oracle.mm_dump --image refdata/test-imag
 tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/ref --image refdata/test-image.png
 tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/ref --spec 160   # speculation after images
 
+# Video: the processor vs transformers (needs refdata/venv-video, below), then the model vs HF
+refdata/venv-video/bin/python tools/oracle/video/refgen.py      # encodes refdata/video/*, writes refdata/video/ref
+./target/release/videoproccheck models/qwen4-35b-a3b refdata/video
+./target/release/tenyak-tokenize chat --model-dir models/qwen4-35b-a3b \
+    --chat refdata/mm/video-chat.json --ids-only > refdata/mm/video-chat.ids
+tools/gpu refdata/venv-oracle/bin/python -m tools.oracle.mm_video_dump --case refdata/video/ref/testsrc2-default \
+    --ids refdata/mm/video-chat.ids --out refdata/mm/video-ref
+tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/video-ref [--spec 96]
+
+# The server end to end on the real checkpoint (API key, thinking, sampling, tools, video)
+tools/gpu tools/serve_e2e.py
+
 # JPEG decoder vs Pillow: build a corpus (PIL + ImageMagick variants, --extra photos)
 refdata/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out refdata/jpeg --extra ~/Pictures/*.jpg
 ./target/release/jpegcheck refdata/jpeg && (ulimit -v 8000000; ./target/release/jpegcheck refdata/jpeg --fuzz 1000)
@@ -222,3 +238,19 @@ returns from a forward long before the GPU has finished.
 `docs/WORKING.md` is the thing to read before touching anything: it has the
 build commands, the GPU lease rules, the environment traps that have already
 cost hours, and the verification discipline.
+
+### `refdata/venv-video`
+
+transformers' video processor needs `torchvision` and `torchcodec`, which must
+never go into `refdata/venv-oracle` (`torchvision` switches the *image*
+processor to a different bicubic). `refdata/venv-video` is a separate venv that
+sees the oracle venv's packages through a `.pth` file and adds only those two:
+
+```bash
+python3 -m venv --system-site-packages refdata/venv-video
+refdata/venv-oracle/bin/python -c 'import site; print(site.getsitepackages()[0])' \
+    > refdata/venv-video/lib/python3.12/site-packages/oracle.pth
+refdata/venv-video/bin/pip install --no-deps torchvision==0.29.1 torchcodec==1.0.0   # the +cu130 builds
+```
+
+Use it only for `tools/oracle/video/refgen.py`.

@@ -17,7 +17,7 @@ FAILS=0
 
 tools/gpu ./target/release/tenyak-serve \
   --model tools/oracle/tiny-model-stacked \
-  --tokenizer tmp/tiny-tokenizer \
+  --tokenizer refdata/tiny-tokenizer \
   --model-id tiny-stacked \
   --slots 2 --max-len 256 --row-budget 32 --prefill-chunk 16 \
   --listen 127.0.0.1:$PORT \
@@ -59,7 +59,7 @@ req() { # req NAME EXPECTED_STATUS METHOD PATH [BODY]
 
 {
   echo "# tenyak-serve transcript, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "# model: tools/oracle/tiny-model-stacked (vocab 256), tokenizer: tmp/tiny-tokenizer"
+  echo "# model: tools/oracle/tiny-model-stacked (vocab 256), tokenizer: refdata/tiny-tokenizer"
   echo "# server stderr is in $ERR"
   echo
 
@@ -91,8 +91,17 @@ req() { # req NAME EXPECTED_STATUS METHOD PATH [BODY]
     '{"messages":[{"role":"user","content":"hi"}],"logprobs":true}'
   req "NEGATIVE: an image without a processor must be 501" 501 POST /v1/chat/completions \
     '{"messages":[{"role":"user","content":[{"type":"text","text":"what is this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}]}'
-  req "NEGATIVE: a remote image URL must be refused" 400 POST /v1/chat/completions \
+  # refused before anything is fetched: no network access is attempted
+  req "NEGATIVE: a remote image URL without a processor must be 501" 501 POST /v1/chat/completions \
     '{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}'
+  req "NEGATIVE: a video without a processor must be 501" 501 POST /v1/chat/completions \
+    '{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,aGVsbG8="}}]}]}'
+  req "NEGATIVE: min_p out of range" 400 POST /v1/chat/completions \
+    '{"messages":[{"role":"user","content":"hi"}],"min_p":1.5}'
+  req "NEGATIVE: an unknown reasoning effort" 400 POST /v1/chat/completions \
+    '{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"extreme"}'
+  req "chat, min_p and top_k -1" 200 POST /v1/chat/completions \
+    '{"messages":[{"role":"user","content":"hello"}],"max_tokens":8,"min_p":0.1,"top_k":-1,"seed":3}'
   req "NEGATIVE: max_tokens above the server's limit" 400 POST /v1/chat/completions \
     '{"messages":[{"role":"user","content":"hello"}],"max_tokens":4096}'
   req "NEGATIVE: max_tokens of zero" 400 POST /v1/chat/completions \

@@ -506,10 +506,13 @@ impl Scheduler {
                         .into(),
                 );
             };
-            runs = placeholder_runs(&tokens, &images, Some(image_token));
+            // A video arrives as one image per frame pair whose placeholder
+            // rows carry `video_token_id`; both kinds are vision rows.
+            let ids = [Some(image_token), self.engine.video_token_id()];
+            runs = placeholder_runs(&tokens, &images, &ids);
             if runs.len() != images.len() {
                 return Err(format!(
-                    "the prompt has {} runs of image placeholders but {} images were given",
+                    "the prompt has {} runs of image/video placeholders but {} images were given",
                     runs.len(),
                     images.len()
                 ));
@@ -1094,30 +1097,32 @@ fn greedy_row(row: &[f32]) -> u32 {
     crate::pick::argmax(row)
 }
 
-/// The `(start, length)` of each contiguous run of image placeholders, in prompt
-/// order.  One run per image; the engine rejects a call whose placeholder count
-/// does not match the images' merged token count, so a mismatch surfaces as an
-/// error rather than as a silent mis-splice.
+/// The `(start, length)` of each contiguous run of one placeholder id (an image,
+/// or one frame pair of a video), in prompt order.  One run per image; the
+/// engine rejects a call whose placeholder count does not match the images'
+/// merged token count, so a mismatch surfaces as an error rather than as a
+/// silent mis-splice.
 fn placeholder_runs(
     tokens: &[u32],
     images: &[ImageInput],
-    image_token_id: Option<u64>,
+    placeholder_ids: &[Option<u64>],
 ) -> VecDeque<(usize, usize)> {
     let mut runs = VecDeque::new();
     if images.is_empty() {
         return runs;
     }
-    let Some(image_token) = image_token_id else {
-        return runs;
-    };
-    let mut start = None;
+    let is_ph = |t: u32| placeholder_ids.contains(&Some(t as u64));
+    let mut start: Option<usize> = None;
     for (i, &t) in tokens.iter().enumerate() {
-        if t as u64 == image_token {
-            if start.is_none() {
-                start = Some(i);
+        if let Some(s) = start {
+            if t == tokens[s] {
+                continue;
             }
-        } else if let Some(s) = start.take() {
             runs.push_back((s, i - s));
+            start = None;
+        }
+        if is_ph(t) {
+            start = Some(i);
         }
     }
     if let Some(s) = start {
@@ -1174,18 +1179,24 @@ mod tests {
     #[test]
     fn placeholder_runs_are_contiguous_and_ordered() {
         // no images: nothing to plan around
-        assert!(placeholder_runs(&[1, 2, 3], &[], Some(2)).is_empty());
+        let img = [Some(2), None];
+        assert!(placeholder_runs(&[1, 2, 3], &[], &img).is_empty());
         // one run in the middle
-        let r = placeholder_runs(&[1, 2, 2, 2, 3], &[image()], Some(2));
+        let r = placeholder_runs(&[1, 2, 2, 2, 3], &[image()], &img);
         assert_eq!(r, VecDeque::from([(1, 3)]));
         // two runs, in prompt order
-        let r = placeholder_runs(&[2, 9, 2, 2, 9], &[image(), image()], Some(2));
+        let r = placeholder_runs(&[2, 9, 2, 2, 9], &[image(), image()], &img);
         assert_eq!(r, VecDeque::from([(0, 1), (2, 2)]));
         // a run at the very end
-        let r = placeholder_runs(&[9, 2, 2], &[image()], Some(2));
+        let r = placeholder_runs(&[9, 2, 2], &[image()], &img);
         assert_eq!(r, VecDeque::from([(1, 2)]));
         // no image token id: nothing to plan around
-        assert!(placeholder_runs(&[1, 2, 3], &[image()], None).is_empty());
+        assert!(placeholder_runs(&[1, 2, 3], &[image()], &[None, None]).is_empty());
+        // image (2) and video (5) runs; a change of id ends a run even when
+        // the two touch, and video frame pairs separated by text are separate
+        let both = [Some(2), Some(5)];
+        let r = placeholder_runs(&[2, 2, 5, 5, 9, 5, 5, 1], &[image(), image(), image()], &both);
+        assert_eq!(r, VecDeque::from([(0, 2), (2, 2), (5, 2)]));
     }
 
     #[test]

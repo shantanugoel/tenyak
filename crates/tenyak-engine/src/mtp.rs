@@ -1284,15 +1284,12 @@ impl Engine {
             };
             // a row whose next token is an image placeholder inside this
             // forward takes that row's spliced (vision) embedding
-            let emb_from: Vec<(usize, usize)> = match self.image_token_id {
-                Some(img) => part
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.tok as u64 == img && r.next_in_call)
-                    .map(|(j, r)| (j, r.src + 1))
-                    .collect(),
-                None => Vec::new(),
-            };
+            let emb_from: Vec<(usize, usize)> = part
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.next_in_call && self.is_vision_placeholder(r.tok))
+                .map(|(j, r)| (j, r.src + 1))
+                .collect();
             self.mtp_layer_rows_emb(&toks, &positions, &slots, hidden, n, &emb_from)?;
             // per slot: keep its last row's outputs and bookkeeping
             let mtp = self.mtp.as_mut().unwrap();

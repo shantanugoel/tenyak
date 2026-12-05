@@ -286,7 +286,7 @@ pub fn process_rgb(rgb: &RgbImage, cfg: &ImageProcConfig) -> Result<(Vec<f32>, G
 // ---------------------------------------------------------------------------
 
 /// Python's `round()` on a float: round-half-to-even.
-fn round_half_even(x: f64) -> i64 {
+pub(crate) fn round_half_even(x: f64) -> i64 {
     let f = x.floor();
     let d = x - f;
     let fi = f as i64;

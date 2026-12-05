@@ -75,19 +75,52 @@ any server started afterwards maps them in under a second. The holder uses
 ./target/release/tenyak-hold models/qwen4-35b-a3b &
 ```
 
-**Images (optional).** Add `--vision` and send PNG or JPEG images as OpenAI
-`image_url` parts with base64 data URLs:
+**Images and video.** The vision tower is built by default (`--no-vision`
+skips it and saves ~1 GB). Send OpenAI `image_url` / `video_url` content parts
+(or HF-style `{"type": "image" | "video", ...}`) as base64 data URLs, `http(s)`
+URLs, or local files under `--allowed-local-media-path DIR`:
 
 ```bash
-./target/release/tenyak-serve --model models/qwen4-35b-a3b --vision
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": [
+    {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
+    {"type": "text", "text": "What happens in this video?"}]}]}'
 ```
 
-The image processor matches upstream's `pixel_values` bit for bit, M-RoPE
-positions match HF's, and MTP / DFlash2 speculation keeps working after an
-image. Video is not supported.
+Images are PNG or JPEG. Video is anything `ffmpeg` decodes (it must be on
+`PATH`; without it video parts are refused and everything else works). Frames
+are sampled at 2 fps (4 to 768 frames) and each frame pair costs at most 768
+tokens; `mm_processor_kwargs: {"fps": 1}` or `{"num_frames": 16}` (also
+accepted on the content part) changes the sampling, and `--video-fps`,
+`--video-max-frames` and `--video-frame-tokens` change the defaults. Both
+processors match the checkpoint's own (transformers) `pixel_values` bit for
+bit, including frame decoding, sampling and the per-frame timestamps; M-RoPE
+positions match HF's, and MTP / DFlash2 speculation keeps working after them.
 
-Useful flags: `--slots N` (concurrent requests, default 4) and `--max-len N`
-(context per request, default 8192). `tenyak-serve --help` lists the rest.
+**Sampling and thinking.** A request that omits a parameter gets the
+checkpoint's `generation_config.json` (temperature 1.0, top_p 0.95, top_k 20),
+which suits thinking mode. Supported: `temperature`, `top_p`, `top_k` (`-1` =
+off), `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`
+(or `repeat_penalty`), `seed`, `min_tokens`, `stop`, `stop_token_ids`,
+`max_tokens`, `tools` (streamed tool calls too) and `tool_choice: "none"`.
+Thinking is on by default; turn it off or change the effort with
+`"chat_template_kwargs": {"enable_thinking": false}` or
+`{"reasoning_effort": "xhigh" | "high" | "low" | "off"}` (also accepted at the
+top level, and OpenAI's `none`/`minimal`/`medium`). Earlier turns' reasoning is
+kept (`preserve_thinking`, default on). For non-thinking use the model card
+suggests `temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5`; server
+flags set any of these as the default, e.g.
+
+```bash
+./target/release/tenyak-serve --model models/qwen4-35b-a3b --reasoning-effort off \
+    --temperature 0.7 --top-p 0.8 --presence-penalty 1.5
+```
+
+Useful flags: `--slots N` (concurrent requests, default 4), `--max-len N`
+(context per request, default 131072; 2.6 GiB of state per slot at that
+length), `--api-key KEY` (or `TENYAK_API_KEY`). Without `max_tokens` a
+response may run to the end of the context. `tenyak-serve --help` lists the
+rest.
 
 ## More
 

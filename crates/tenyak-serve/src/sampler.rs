@@ -18,9 +18,13 @@
 //!
 //! 1. **greedy** (`temperature <= 0` or `top_k == 1`): one chunked `argmax`.
 //! 2. **bounded top-k** (`0 < top_k < vocab`): a binary-heap partial selection
-//!    of exactly `top_k` candidates, then temperature, top-p *within* that set
-//!    and an inverse-CDF draw.  Never touches the whole row.
-//! 3. **whole row** (`top_k == 0`): one `max` pass, one `exp` pass that also
+//!    of exactly `top_k` candidates, then temperature, min-p and top-p *within*
+//!    that set and an inverse-CDF draw.  Never touches the whole row.
+//! 3. **min-p over the whole row** (`top_k == 0`, `min_p > 0`): one `max` pass,
+//!    one pass that keeps the tokens whose tempered probability is at least
+//!    `min_p` times the most likely one's, a sort of just those, then top-p and
+//!    an inverse-CDF draw.
+//! 4. **whole row** (`top_k == 0`): one `max` pass, one `exp` pass that also
 //!    writes the exponentiated row into a scratch buffer and sums it in f64,
 //!    and then
 //!    * `top_p >= 1`: a two-level CDF walk (block sums, then one block) — the
@@ -33,6 +37,14 @@
 //! Both whole-row paths are exact: the top-p nucleus they produce is the same
 //! set a full descending sort would produce, which `tests/sampler.rs` checks
 //! against a naive reference on random rows.
+//!
+//! ## Order of the filters
+//!
+//! Temperature first, then the probability filters.  `min_p` and `top_k` both
+//! keep a prefix of the tokens sorted by probability, so their order does not
+//! matter; `top_p` is taken over what they kept, renormalised — vLLM's order
+//! (its min-p logits processor runs before its top-k/top-p sampler).  HF
+//! applies min-p after top-p instead; the two only differ when both are set.
 //!
 //! ## exp
 //!
@@ -229,6 +241,9 @@ pub struct SamplingParams {
     pub top_p: f32,
     /// Keep only the `top_k` most likely tokens; `0` disables it.
     pub top_k: usize,
+    /// Keep only the tokens whose (tempered) probability is at least `min_p`
+    /// times the most likely token's; `0` disables it.
+    pub min_p: f32,
     /// HF's repetition penalty: positive logits are divided by it, non-positive
     /// ones multiplied.  `1` disables it.
     pub repetition_penalty: f32,
@@ -244,6 +259,7 @@ impl Default for SamplingParams {
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
@@ -275,6 +291,9 @@ impl SamplingParams {
         }
         if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
             return Err(format!("top_p must be in (0, 1], got {}", self.top_p));
+        }
+        if !self.min_p.is_finite() || self.min_p < 0.0 || self.min_p > 1.0 {
+            return Err(format!("min_p must be in [0, 1], got {}", self.min_p));
         }
         if !self.repetition_penalty.is_finite() || self.repetition_penalty <= 0.0 {
             return Err(format!(
@@ -764,11 +783,70 @@ impl Sampler {
         if p.top_k > 0 && p.top_k < n {
             return self.sample_bounded(row, p.top_k);
         }
+        if p.min_p > 0.0 {
+            return self.sample_min_p(row);
+        }
         self.sample_whole_row(row)
     }
 
-    /// `top_k` in `1..n`: partial selection, then temperature, top-p inside the
-    /// selected set, then an inverse-CDF draw.
+    /// Keep the leading `cands` (probability descending, the first one the
+    /// most likely) whose probability is at least `min_p` times the first's.
+    fn min_p_len(probs: &[f32], min_p: f32) -> usize {
+        if min_p <= 0.0 || probs.is_empty() {
+            return probs.len();
+        }
+        let floor = min_p * probs[0];
+        probs.iter().position(|&p| p < floor).unwrap_or(probs.len()).max(1)
+    }
+
+    /// `top_k == 0` with `min_p > 0`: only the tokens that survive min-p are
+    /// collected and sorted.  Their tempered probabilities relative to the
+    /// best token are `exp((x - max) / T) >= min_p`, i.e. `x >= max + T ln
+    /// min_p`; every element is exponentiated once and only survivors are kept.
+    fn sample_min_p(&mut self, row: &[f32]) -> u32 {
+        let m = row_max(row);
+        if !m.is_finite() {
+            return argmax(row);
+        }
+        let inv_t = 1.0 / self.params.temperature;
+        let min_p = self.params.min_p;
+        let Scratch { cands, probs, .. } = &mut self.scratch;
+        cands.clear();
+        for (i, &x) in row.iter().enumerate() {
+            // NaN fails the comparison and is never a candidate.
+            let e = exp_f32((x - m) * inv_t);
+            if e >= min_p {
+                cands.push((i as u32, e));
+            }
+        }
+        if cands.is_empty() {
+            return argmax(row);
+        }
+        if self.params.top_p >= 1.0 {
+            // no nucleus: every candidate stays, and a draw over them in index
+            // order has the same distribution as one in value order
+            let u = self.rng.next_f32();
+            return inverse_cdf(cands, u);
+        }
+        cands.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        probs.clear();
+        probs.extend(cands.iter().map(|c| c.1));
+        let keep = if self.params.top_p < 1.0 {
+            nucleus_len(probs, self.params.top_p)
+        } else {
+            probs.len()
+        };
+        cands.truncate(keep);
+        let u = self.rng.next_f32();
+        inverse_cdf(cands, u)
+    }
+
+    /// `top_k` in `1..n`: partial selection, then temperature, min-p and top-p
+    /// inside the selected set, then an inverse-CDF draw.
     fn sample_bounded(&mut self, row: &[f32], k: usize) -> u32 {
         let Scratch {
             heap,
@@ -784,6 +862,8 @@ impl Sampler {
         let m = cands[0].1;
         probs.clear();
         probs.extend(cands.iter().map(|&(_, x)| exp_f32((x - m) * inv_t)));
+        let kept = Self::min_p_len(probs, self.params.min_p);
+        probs.truncate(kept);
         let keep = if self.params.top_p < 1.0 {
             nucleus_len(probs, self.params.top_p)
         } else {
@@ -804,6 +884,7 @@ impl Sampler {
     fn sample_whole_row(&mut self, row: &[f32]) -> u32 {
         let m = row_max(row);
         let n = row.len();
+        let inv_t = 1.0 / self.params.temperature;
         let Scratch {
             probs,
             blocks,
@@ -818,7 +899,7 @@ impl Sampler {
         for (src, dst) in row.chunks(BLOCK).zip(probs[..n].chunks_mut(BLOCK)) {
             let mut b = 0f32;
             for (d, &x) in dst.iter_mut().zip(src) {
-                let e = exp_f32(x - m);
+                let e = exp_f32((x - m) * inv_t);
                 *d = e;
                 b += e;
             }

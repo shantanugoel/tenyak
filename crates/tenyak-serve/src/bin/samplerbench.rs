@@ -136,6 +136,26 @@ fn main() {
     let us = time(reps, || s.sample_row(&peaked) as u64);
     println!("{:<46} {:>10.1}", "Sampler top_k=0, top_p=0.9 (peaked row)", us);
 
+    // min_p without top_k: the candidates above the threshold are gathered
+    // and sorted, so the cost follows how many there are
+    for (label, row) in [("flat", &base), ("peaked", &peaked)] {
+        for mp in [0.05f32, 0.1] {
+            let mut s = Sampler::new(SamplingParams { min_p: mp, ..Default::default() }, Some(1));
+            let us = time(reps, || {
+                work.copy_from_slice(row);
+                s.sample_row(&work) as u64
+            });
+            println!("{:<46} {:>10.1}", format!("Sampler top_k=0, min_p={mp} ({label} row)"), us);
+        }
+    }
+    // min_p with top_k = 20 (the model card's setting): bounded path
+    let mut s = Sampler::new(SamplingParams { min_p: 0.05, top_k: 20, top_p: 0.95, ..Default::default() }, Some(1));
+    let us = time(reps, || {
+        work.copy_from_slice(&peaked);
+        s.sample_row(&work) as u64
+    });
+    println!("{:<46} {:>10.1}", "Sampler top_k=20, top_p=0.95, min_p=0.05 (peaked)", us);
+
     // Penalties on a realistic history: 4096 distinct tokens.
     let history = TokenHistory::with_tokens(&(0..4096u32).map(|t| t * 7 % vocab as u32).collect::<Vec<_>>());
     let params = SamplingParams {

@@ -10,9 +10,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tenyak_serve::api::{Api, ModelDefaults};
+use tenyak_serve::api::{parse_effort, Api, ChatDefaults, ModelDefaults};
 use tenyak_serve::http::Server;
 use tenyak_serve::images::{ImageProcessor, NoImageProcessor, QwenImageProcessor};
+use tenyak_serve::media::MediaPolicy;
+use tenyak_serve::video::{FfmpegVideoProcessor, NoVideoProcessor, VideoProcessor};
 use tenyak_serve::worker::{self, EngineConfig};
 use tenyak_model::Config;
 use tenyak_tokenizer::Tokenizer;
@@ -26,11 +28,30 @@ struct Args {
     row_budget: usize,
     prefill_chunk: usize,
     model_id: String,
-    vision: bool,
+    /// `None`: on when the checkpoint has a vision tower.
+    vision: Option<bool>,
     vision_max_patches: usize,
-    default_max_tokens: usize,
-    max_max_tokens: usize,
+    default_max_tokens: Option<usize>,
+    max_max_tokens: Option<usize>,
     max_conns: usize,
+    // sampling defaults over generation_config.json
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<usize>,
+    min_p: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+    chat: ChatDefaults,
+    // media
+    no_remote_media: bool,
+    local_media: Option<PathBuf>,
+    media_max_mb: u64,
+    video: bool,
+    video_fps: Option<f64>,
+    video_max_frames: Option<usize>,
+    video_frame_tokens: Option<u64>,
+    api_key: Option<String>,
 }
 
 fn usage() -> ! {
@@ -42,17 +63,41 @@ fn usage() -> ! {
   --listen ADDR             default 127.0.0.1:8080
   --model-id NAME           the id /v1/models reports (default: the directory name)
   --slots N                 concurrent sequences (default 4)
-  --max-len N               context length per sequence (default 8192)
   --row-budget N            rows one scheduler step may feed (default 16384)
   --prefill-chunk N         prompt tokens per sequence per step while other
                             sequences are decoding (default 1024); with none
                             decoding a prompt gets the whole row budget
-  --vision                  build the vision tower and accept PNG/JPEG image_url parts
+  --max-len N               context length per sequence (default 131072);
+                            memory is 61.6 MiB + 20.6 KiB per token per slot
+  --api-key KEY             require `Authorization: Bearer KEY` (default: none;
+                            also read from TENYAK_API_KEY)
+  --max-conns N             concurrent connections (default 64)
+
+ completion length
+  --default-max-tokens N    when a request does not say (default: the rest of
+                            the context, as vLLM does)
+  --max-max-tokens N        upper bound on max_tokens (default: none)
+
+ sampling defaults: a request's own values win, then these flags, then
+ the checkpoint's generation_config.json
+  --temperature X  --top-p X  --top-k N  --min-p X
+  --presence-penalty X  --frequency-penalty X  --repetition-penalty X
+  --reasoning-effort L      xhigh | high | low | off (default: the model's, high)
+  --no-preserve-thinking    drop earlier turns' reasoning from the prompt
+
+ images and video
+  --no-vision               do not build the vision tower (saves ~1 GB);
+                            image and video parts are then refused
   --vision-max-patches N    patches the tower allocates for (default 4096); a
-                            larger image is scaled down to fit
-  --default-max-tokens N    when a request does not say (default 512)
-  --max-max-tokens N        upper bound on max_tokens (default 4096)
-  --max-conns N             concurrent connections (default 64)"
+                            larger image or video frame is scaled down to fit
+  --no-video                refuse video parts even with the tower built
+  --video-fps X             frames sampled per second (default: the checkpoint's, 2)
+  --video-max-frames N      at most this many frames (default: the checkpoint's, 768)
+  --video-frame-tokens N    at most this many tokens per frame pair (default 768)
+  --no-remote-media         do not fetch http(s) media URLs
+  --allowed-local-media-path DIR
+                            serve file:// and absolute-path media under DIR
+  --media-max-mb N          largest media file accepted (default 1024)"
     );
     std::process::exit(2);
 }
@@ -64,16 +109,38 @@ fn parse() -> Args {
         tokenizer: PathBuf::new(),
         listen: "127.0.0.1:8080".into(),
         slots: 4,
-        max_len: 8192,
+        max_len: 131072,
         row_budget: 16384,
         prefill_chunk: 1024,
         model_id: String::new(),
-        vision: false,
+        vision: None,
         vision_max_patches: 4096,
-        default_max_tokens: 512,
-        max_max_tokens: 4096,
+        default_max_tokens: None,
+        max_max_tokens: None,
         max_conns: 64,
+        temperature: None,
+        top_p: None,
+        top_k: None,
+        min_p: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+        repetition_penalty: None,
+        chat: ChatDefaults::default(),
+        no_remote_media: false,
+        local_media: None,
+        media_max_mb: 1024,
+        video: true,
+        video_fps: None,
+        video_max_frames: None,
+        video_frame_tokens: None,
+        api_key: std::env::var("TENYAK_API_KEY").ok().filter(|k| !k.is_empty()),
     };
+    fn num<T: std::str::FromStr>(flag: &str, v: String) -> T {
+        v.parse().unwrap_or_else(|_| {
+            eprintln!("{flag}: not a valid value: {v:?}");
+            usage()
+        })
+    }
     let mut i = 1;
     while i < argv.len() {
         let flag = argv[i].as_str();
@@ -93,16 +160,40 @@ fn parse() -> Args {
             "--max-len" => a.max_len = value(&mut i).parse().expect("max-len"),
             "--row-budget" => a.row_budget = value(&mut i).parse().expect("row-budget"),
             "--prefill-chunk" => a.prefill_chunk = value(&mut i).parse().expect("prefill-chunk"),
-            "--vision" => a.vision = true,
+            "--vision" => a.vision = Some(true),
+            "--no-vision" => a.vision = Some(false),
             "--vision-max-patches" => {
                 a.vision_max_patches = value(&mut i).parse().expect("vision-max-patches")
             }
-            "--default-max-tokens" => {
-                a.default_max_tokens = value(&mut i).parse().expect("default-max-tokens")
+            "--default-max-tokens" => a.default_max_tokens = Some(num(flag, value(&mut i))),
+            "--max-max-tokens" => a.max_max_tokens = Some(num(flag, value(&mut i))),
+            "--temperature" => a.temperature = Some(num(flag, value(&mut i))),
+            "--top-p" => a.top_p = Some(num(flag, value(&mut i))),
+            "--top-k" => {
+                let k: i64 = num(flag, value(&mut i));
+                a.top_k = Some(k.max(0) as usize);
             }
-            "--max-max-tokens" => {
-                a.max_max_tokens = value(&mut i).parse().expect("max-max-tokens")
+            "--min-p" => a.min_p = Some(num(flag, value(&mut i))),
+            "--presence-penalty" => a.presence_penalty = Some(num(flag, value(&mut i))),
+            "--frequency-penalty" => a.frequency_penalty = Some(num(flag, value(&mut i))),
+            "--repetition-penalty" | "--repeat-penalty" => {
+                a.repetition_penalty = Some(num(flag, value(&mut i)))
             }
+            "--reasoning-effort" => {
+                a.chat.reasoning_effort = Some(parse_effort(&value(&mut i)).unwrap_or_else(|e| {
+                    eprintln!("--reasoning-effort: {e}");
+                    usage()
+                }))
+            }
+            "--no-preserve-thinking" => a.chat.preserve_thinking = Some(false),
+            "--no-remote-media" => a.no_remote_media = true,
+            "--allowed-local-media-path" => a.local_media = Some(PathBuf::from(value(&mut i))),
+            "--media-max-mb" => a.media_max_mb = num(flag, value(&mut i)),
+            "--no-video" => a.video = false,
+            "--video-fps" => a.video_fps = Some(num(flag, value(&mut i))),
+            "--video-max-frames" => a.video_max_frames = Some(num(flag, value(&mut i))),
+            "--video-frame-tokens" => a.video_frame_tokens = Some(num(flag, value(&mut i))),
+            "--api-key" => a.api_key = Some(value(&mut i)),
             "--max-conns" => a.max_conns = value(&mut i).parse().expect("max-conns"),
             "-h" | "--help" => usage(),
             other => {
@@ -148,7 +239,10 @@ fn main() {
             slots: a.slots,
             max_len: a.max_len,
             prefill_chunk: a.prefill_chunk,
-            vision_max_patches: a.vision.then_some(a.vision_max_patches),
+            vision_max_patches: a
+                .vision
+                .unwrap_or(cfg.vision_config.is_some())
+                .then_some(a.vision_max_patches),
         },
         tok.clone(),
     )
@@ -180,8 +274,49 @@ fn main() {
     } else {
         (Arc::new(NoImageProcessor), "none".to_string())
     };
+    let (video, video_desc): (Arc<dyn VideoProcessor>, String) = if info.has_vision && a.video {
+        let mut p = FfmpegVideoProcessor::from_model_dir(&a.model, a.vision_max_patches)
+            .unwrap_or_else(|e| {
+                eprintln!("video processor: {e}");
+                std::process::exit(1);
+            });
+        if let Some(x) = a.video_fps {
+            p.cfg.fps = x;
+        }
+        if let Some(x) = a.video_max_frames {
+            p.cfg.max_frames = x;
+        }
+        if let Some(x) = a.video_frame_tokens {
+            p.cfg.max_video_tokens = x;
+        }
+        match p.available() {
+            Ok(()) => {
+                let d = format!(
+                    "{} fps, {}..{} frames, <= {} tokens per frame pair",
+                    p.cfg.fps, p.cfg.min_frames, p.cfg.max_frames, p.cfg.max_video_tokens
+                );
+                (Arc::new(p), d)
+            }
+            Err(e) => {
+                eprintln!("video input is off: {e} (install ffmpeg to serve video parts)");
+                (Arc::new(NoVideoProcessor), "none (no ffmpeg)".to_string())
+            }
+        }
+    } else {
+        (Arc::new(NoVideoProcessor), "none".to_string())
+    };
     let mut api = Api::new(handle, tok, a.model_id.clone(), processor);
+    api.video = video;
+    api.media = MediaPolicy {
+        allow_remote: !a.no_remote_media,
+        local_root: a.local_media.clone(),
+        max_bytes: a.media_max_mb << 20,
+        ..MediaPolicy::default()
+    };
+    api.api_key = a.api_key.clone();
+    api.chat_defaults = a.chat;
     api.image_token_id = cfg.image_token_id.map(|t| t as u32);
+    api.video_token_id = cfg.video_token_id.map(|t| t as u32);
     api.spatial_merge = cfg
         .vision_config
         .as_ref()
@@ -190,14 +325,36 @@ fn main() {
     api.max_len = info.max_len;
     api.vocab = info.vocab;
     api.engine_eos = info.eos;
-    api.defaults = ModelDefaults::load(&a.model);
+    let mut d = ModelDefaults::load(&a.model);
+    d.temperature = a.temperature.unwrap_or(d.temperature);
+    d.top_p = a.top_p.unwrap_or(d.top_p);
+    d.top_k = a.top_k.unwrap_or(d.top_k);
+    d.min_p = a.min_p.unwrap_or(d.min_p);
+    d.presence_penalty = a.presence_penalty.unwrap_or(d.presence_penalty);
+    d.frequency_penalty = a.frequency_penalty.unwrap_or(d.frequency_penalty);
+    d.repetition_penalty = a.repetition_penalty.unwrap_or(d.repetition_penalty);
+    if let Err(e) = d.sampling(&Default::default()) {
+        eprintln!("bad sampling defaults: {e}");
+        std::process::exit(2);
+    }
+    api.defaults = d;
     api.default_max_tokens = a.default_max_tokens;
     api.max_max_tokens = a.max_max_tokens;
     eprintln!(
-        "sampling defaults from generation_config.json: temperature {}, top_p {}, top_k {} \
-         (a request that omits them gets these, not the OpenAI defaults)",
-        api.defaults.temperature, api.defaults.top_p, api.defaults.top_k
+        "sampling defaults (generation_config.json, then flags): temperature {}, top_p {}, \
+         top_k {}, min_p {}, presence {}, frequency {}, repetition {}; reasoning effort {}",
+        d.temperature,
+        d.top_p,
+        d.top_k,
+        d.min_p,
+        d.presence_penalty,
+        d.frequency_penalty,
+        d.repetition_penalty,
+        a.chat.reasoning_effort.map(|e| e.as_str()).unwrap_or("model default (high)")
     );
+    if a.api_key.is_none() && !a.listen.starts_with("127.") && !a.listen.starts_with("localhost") {
+        eprintln!("warning: listening on {} without --api-key", a.listen);
+    }
     let cfg_eos = ModelDefaults::eos_ids(&a.model);
     if !cfg_eos.is_empty() {
         eprintln!("generation_config eos_token_id: {cfg_eos:?}");
@@ -208,7 +365,7 @@ fn main() {
         std::process::exit(1);
     });
     eprintln!(
-        "listening on http://{} as model {:?} (image processor: {proc_desc})",
+        "listening on http://{} as model {:?} (images: {proc_desc}; video: {video_desc})",
         server.local_addr().map(|a| a.to_string()).unwrap_or_default(),
         a.model_id
     );

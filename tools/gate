@@ -10,11 +10,14 @@
 Stages
   fast     tiny-model suite (opstest .. schedcheck/MTP), decodecheck with exactly
            its 3 known failures, unit tests
-  cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz)
+  cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
+           the video pipeline against the checkpoint's processor (videoproccheck)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), visioncheck, visionfwd,
            mmcheck against HF bf16 (image prompt; logit drift bounded) and
-           mmcheck --spec (speculation after images, MTP and DFlash2)
+           mmcheck --spec (speculation after images, MTP and DFlash2), and the same
+           for a video prompt (rotary rows exact, logit drift under the image
+           bound; greedy agreement is reported, it diverges at a 0.5-logit tie)
   exact    multibench: speculative output (MTP, DFlash2) must equal plain output
            of the same build, and plain output must equal the saved reference
            (a change there means the numerics moved: pass --allow-drift once
@@ -67,9 +70,9 @@ MM_DLOGIT_MAX = 0.55
 NEEDS = {
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
              "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp"],
-    "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg"],
+    "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
-                "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/test-image.png"],
+                "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache"],
 }
@@ -164,6 +167,8 @@ class Gate:
         # capped: a runaway allocation fails the check instead of OOM-killing the box
         self.expect("cpu", "decoder fuzz", ["bash", "-c", f"ulimit -v 8000000; exec {T}/jpegcheck refdata/jpeg --fuzz 200"],
                     r"fuzz: .* 0 panics")
+        self.expect("cpu", "videoproccheck", [f"{T}/videoproccheck", MODEL, "refdata/video"], r"videoproccheck: PASS",
+                    detail_re=r"videoproccheck: \d+ cases.*")
 
     def stage_correct(self):
         M = MODEL
@@ -186,6 +191,23 @@ class Gate:
         self.check("correct", "mmcheck logit drift", d <= MM_DLOGIT_MAX, f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX})")
         for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
             self.expect("correct", f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/ref", "--spec", "96"],
+                        r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
+                        detail_re=r"(\d+ drafts accepted)")
+
+        # video: frame pairs as (1, h, w) images behind <|video_pad|>, timestamps between
+        rc, out = self.run("mmcheck video", [f"{T}/mmcheck", M, "refdata/mm/video-ref"], real=True)
+        rot = re.search(r"rotary rows: \d+ text rows, (\d+) off upstream's position; (\d+) image rows, (\d+) whose", out)
+        self.check("correct", "mmcheck video rotary rows", rot is not None and rot.group(1) == "0" and rot.group(3) == "0"
+                   and int(rot.group(2)) > 0, rot.group(0) if rot else f"rc={rc}: no rotary line")
+        m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
+        d = float(m.group(1)) if m else float("inf")
+        g = re.search(r"^(greedy: .*?)( \(our logit.*)?$", out, re.M)
+        t = re.search(r"^teacher-forced.*?(\d+ of \d+ later steps agree)", out, re.M)
+        self.check("correct", "mmcheck video logit drift", d <= MM_DLOGIT_MAX,
+                   f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX}); {g.group(1) if g else '?'}"
+                   + (f"; forced: {t.group(1)}" if t else ""))
+        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+            self.expect("correct", f"mmcheck video --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/video-ref", "--spec", "96"],
                         r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
                         detail_re=r"(\d+ drafts accepted)")
 

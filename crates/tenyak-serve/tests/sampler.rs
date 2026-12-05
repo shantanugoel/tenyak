@@ -145,6 +145,30 @@ impl SamplerLike for FirstToken {
     }
 }
 
+/// Negative control: ignores `temperature` (samples at T = 1).
+struct NoTemperature(Sampler);
+impl SamplerLike for NoTemperature {
+    fn sample(&mut self, row: &mut [f32], history: &TokenHistory) -> u32 {
+        self.0.set_params(SamplingParams {
+            temperature: 1.0,
+            ..*self.0.params()
+        });
+        self.0.sample(row, history)
+    }
+}
+
+/// Negative control: ignores `min_p`.
+struct NoMinP(Sampler);
+impl SamplerLike for NoMinP {
+    fn sample(&mut self, row: &mut [f32], history: &TokenHistory) -> u32 {
+        self.0.set_params(SamplingParams {
+            min_p: 0.0,
+            ..*self.0.params()
+        });
+        self.0.sample(row, history)
+    }
+}
+
 type Factory<'a> = &'a dyn Fn(SamplingParams, Option<u64>) -> Box<dyn SamplerLike>;
 
 // ---------------------------------------------------------------- the checks
@@ -273,6 +297,7 @@ fn check_penalties(make: Factory) -> Verdict {
         temperature: 1.0,
         top_p: 1.0,
         top_k: 0,
+        min_p: 0.0,
         repetition_penalty: 2.0,
         presence_penalty: 0.5,
         frequency_penalty: 0.25,
@@ -352,6 +377,95 @@ fn check_full_softmax_chi_square(make: Factory) -> Verdict {
         return Verdict::Fail(format!(
             "chi-square {chi2:.1} is implausibly small: the test is degenerate"
         ));
+    }
+    Verdict::Pass
+}
+
+/// The distribution a request's parameters define, computed independently in
+/// f64: tempered softmax, then min-p and top-k (both keep a prefix of the
+/// tokens sorted by probability), then top-p over what is left, renormalised.
+fn reference_distribution(row: &[f32], p: &SamplingParams) -> Vec<f64> {
+    let t = p.temperature as f64;
+    let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mut order: Vec<usize> = (0..row.len()).collect();
+    order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap().then(a.cmp(&b)));
+    let e: Vec<f64> = row.iter().map(|&x| ((x as f64 - m) / t).exp()).collect();
+    let mut keep: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&i| p.min_p <= 0.0 || e[i] >= p.min_p as f64)
+        .collect();
+    if p.top_k > 0 {
+        keep.truncate(p.top_k);
+    }
+    if p.top_p < 1.0 {
+        let total: f64 = keep.iter().map(|&i| e[i]).sum();
+        let mut cum = 0.0;
+        let mut n = keep.len();
+        for (j, &i) in keep.iter().enumerate() {
+            cum += e[i];
+            if cum >= p.top_p as f64 * total {
+                n = j + 1;
+                break;
+            }
+        }
+        keep.truncate(n);
+    }
+    let total: f64 = keep.iter().map(|&i| e[i]).sum();
+    let mut out = vec![0.0; row.len()];
+    for &i in &keep {
+        out[i] = e[i] / total;
+    }
+    out
+}
+
+/// Temperature, min-p, top-k and top-p together, on every sampler path: the
+/// whole-row CDF walk (`top_k = 0, top_p = 1`), the histogram nucleus
+/// (`top_k = 0, top_p < 1`), the min-p gather (`top_k = 0, min_p > 0`) and the
+/// bounded top-k path.  Each draws from the reference distribution and never
+/// from a token the reference gives no mass.
+fn check_filters_on_every_path(make: Factory) -> Verdict {
+    let n_cat = 24usize;
+    let row: Vec<f32> = (0..n_cat).map(|i| 2.0 - 0.23 * i as f32 + 0.05 * ((i * 7) % 5) as f32).collect();
+    let cases = [
+        SamplingParams { temperature: 0.5, ..Default::default() },
+        SamplingParams { temperature: 1.7, ..Default::default() },
+        SamplingParams { temperature: 0.6, top_p: 0.83, ..Default::default() },
+        SamplingParams { temperature: 0.7, min_p: 0.15, ..Default::default() },
+        SamplingParams { temperature: 1.3, min_p: 0.3, top_p: 0.9, ..Default::default() },
+        SamplingParams { temperature: 0.8, top_k: 12, min_p: 0.2, top_p: 0.93, ..Default::default() },
+        SamplingParams { temperature: 0.4, top_k: 16, ..Default::default() },
+    ];
+    for (ci, params) in cases.iter().enumerate() {
+        let want = reference_distribution(&row, params);
+        let support = want.iter().filter(|&&p| p > 0.0).count();
+        let mut s = make(*params, Some(7 + ci as u64));
+        let n = 200_000u64;
+        let mut counts = vec![0u64; n_cat];
+        for _ in 0..n {
+            let mut r = row.clone();
+            let tok = s.sample(&mut r, &TokenHistory::new()) as usize;
+            if tok >= n_cat {
+                return Verdict::Fail(format!("case {ci}: out-of-range token {tok}"));
+            }
+            counts[tok] += 1;
+        }
+        if let Some(i) = (0..n_cat).find(|&i| want[i] == 0.0 && counts[i] > 0) {
+            return Verdict::Fail(format!(
+                "case {ci} {params:?}: drew token {i} {} times, which the filters exclude",
+                counts[i]
+            ));
+        }
+        let expected: Vec<f64> = want.iter().map(|p| p * n as f64).collect();
+        let chi2 = chi_square(&counts, &expected);
+        // support - 1 degrees of freedom; p = 1e-4 sits below 3 * df + 20 for
+        // every df here.  A wrong temperature lands in the thousands.
+        let bound = 3.0 * (support as f64 - 1.0) + 20.0;
+        if chi2 > bound {
+            return Verdict::Fail(format!(
+                "case {ci} {params:?}: chi-square {chi2:.1} > {bound:.0} over {support} tokens"
+            ));
+        }
     }
     Verdict::Pass
 }
@@ -582,6 +696,29 @@ fn full_softmax_chi_square_and_its_negative_control_fails() {
     let broken: Factory = &|_, _| Box::new(Uniform(Rng::from_seed(0xBEEF)));
     let v = check_full_softmax_chi_square(broken);
     assert!(v.is_fail(), "negative control passed: {v:?}");
+}
+
+#[test]
+fn every_filter_on_every_path_and_the_negative_controls_fail() {
+    let good: Factory = &|p, s| Box::new(Good(Sampler::new(p, s)));
+    assert_eq!(check_filters_on_every_path(good), Verdict::Pass);
+    let no_t: Factory = &|p, s| Box::new(NoTemperature(Sampler::new(p, s)));
+    let v = check_filters_on_every_path(no_t);
+    assert!(v.is_fail(), "ignoring temperature passed: {v:?}");
+    let no_min_p: Factory = &|p, s| Box::new(NoMinP(Sampler::new(p, s)));
+    let v = check_filters_on_every_path(no_min_p);
+    assert!(v.is_fail(), "ignoring min_p passed: {v:?}");
+}
+
+#[test]
+fn whole_row_temperature_is_applied() {
+    // The regression: with top_k = 0 the whole-row path sampled at T = 1 no
+    // matter what temperature the request asked for.
+    let row: Vec<f32> = (0..8).map(|i| -(i as f32)).collect();
+    let mut cold = Sampler::new(SamplingParams { temperature: 0.1, ..Default::default() }, Some(3));
+    let hits = (0..2000).filter(|_| cold.sample_row(&row) == 0).count();
+    // P(token 0) at T = 0.1 is 1 - 4.5e-5; at T = 1 it would be 0.63.
+    assert!(hits >= 1995, "T = 0.1 drew the best token only {hits} of 2000 times");
 }
 
 #[test]

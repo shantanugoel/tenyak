@@ -6,12 +6,15 @@ Sampler, generate loop and an OpenAI-compatible HTTP server for `tenyak-engine`.
 crates/tenyak-serve
 ├── src/sampler.rs    one logits row in, one token id out
 ├── src/images.rs     the seam an image processor drops into
+├── src/video.rs      ffprobe/ffmpeg decoding + the checkpoint's video processor
+├── src/media.rs      where media bytes come from (data URL, http(s), local file)
+├── src/proc.rs       subprocess deadlines
 ├── src/stop.rs       incremental detokenisation + stop detection
 ├── src/generate.rs   one request's state, as scheduler hooks
 ├── src/worker.rs     the thread that owns the Scheduler
 ├── src/http.rs       a hand-rolled HTTP/1.1 server
 ├── src/api.rs        the OpenAI request/response shapes
-└── src/bin/          tenyak-serve, samplerbench, mktinytok
+└── src/bin/          tenyak-serve, samplerbench, mktinytok, servecheck, videoproccheck
 ```
 
 ## Build
@@ -21,7 +24,7 @@ export PATH=/usr/local/cuda-13.0/bin:$PATH
 export TENYAK_KERNEL_DIR=$PWD/kernels
 export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_qsa_tc.cu,tenyak_hc.cu,tenyak_moe.cu,tenyak_vision.cu,tenyak_nvfp4.cu
 cargo build --release -p tenyak-serve
-cargo test  --release -p tenyak-serve     # 14 unit + 14 sampler integration tests
+cargo test  --release -p tenyak-serve
 ```
 
 ## Run
@@ -36,15 +39,24 @@ cargo test  --release -p tenyak-serve     # 14 unit + 14 sampler integration tes
 | `--tokenizer DIR` | `--model` | tokenizer files |
 | `--listen ADDR` | `127.0.0.1:8080` | |
 | `--model-id NAME` | the directory name | what `/v1/models` reports |
+| `--api-key KEY` | `$TENYAK_API_KEY`, else none | require `Authorization: Bearer KEY` (or `x-api-key`); `/health` stays open |
 | `--slots N` | 4 | concurrent sequences |
-| `--max-len N` | 8192 | context per sequence |
-| `--row-budget N` | 8192 | rows one scheduler step may feed |
+| `--max-len N` | 131072 | context per sequence (61.6 MiB + 20.6 KiB per token per slot) |
+| `--row-budget N` | 16384 | rows one scheduler step may feed |
 | `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while other sequences are decoding; with none decoding a prompt gets the whole row budget (every call reads all experts, so bigger prefill calls amortise that) |
-| `--vision` | off | build the vision tower and accept PNG/JPEG `image_url` parts |
-| `--vision-max-patches N` | 4096 | patches the tower allocates for; a larger image is scaled down to fit |
-| `--default-max-tokens N` | 512 | when a request does not say |
-| `--max-max-tokens N` | 4096 | above this a request is refused, not clamped |
+| `--default-max-tokens N` | the rest of the context | when a request does not say |
+| `--max-max-tokens N` | none | above this a request is refused, not clamped |
 | `--max-conns N` | 64 | concurrent connections |
+| `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `generation_config.json` | sampling defaults for requests that omit them |
+| `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
+| `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
+| `--no-vision` / `--vision` | on when the checkpoint has a tower | build the vision tower |
+| `--vision-max-patches N` | 4096 | patches the tower allocates for; a larger image or frame pair is scaled down to fit |
+| `--no-video` | | refuse video parts even with the tower built |
+| `--video-fps X`, `--video-max-frames N`, `--video-frame-tokens N` | 2, 768, 768 | frame sampling and the per-frame-pair token cap |
+| `--no-remote-media` | | do not fetch `http(s)` media URLs |
+| `--allowed-local-media-path DIR` | none | serve `file://` URLs and absolute paths under `DIR` |
+| `--media-max-mb N` | 1024 | largest media file accepted |
 
 The engine is built **on its own thread**, so the process comes up only once the
 weights are mapped; the first token also pays the cold weight stream.
@@ -53,19 +65,43 @@ weights are mapped; the first token also pays the cold weight stream.
 
 * `GET /health` — `{status, model, active_requests, steps, rows, failed_requests}`
 * `GET /v1/models`
-* `POST /v1/chat/completions` — streaming (SSE) and non-streaming; OpenAI
-  `image_url` content parts with base64 data URLs (PNG or JPEG, with `--vision`)
+* `POST /v1/chat/completions` — streaming (SSE) and non-streaming; image and
+  video content parts (`image_url` / `video_url`, or HF's `image` / `video`)
+  as base64 data URLs, `http(s)` URLs (fetched with `curl`) or allowed local
+  files
 * `POST /v1/completions` — a string prompt or an array of token ids
 
-Honoured: `temperature`, `top_p`, `top_k`, `max_tokens` /
-`max_completion_tokens`, `stop` (string or array), `stop_token_ids`,
-`include_stop_str_in_output`, `seed`, `presence_penalty`, `frequency_penalty`,
-`repetition_penalty`, `stream`, `stream_options.include_usage`, `tools`,
-`reasoning_effort`, `enable_thinking`, `model`.
+Honoured: `temperature`, `top_p`, `top_k` (`-1` or `0` = off), `min_p`,
+`max_tokens` / `max_completion_tokens`, `min_tokens`, `stop` (string or
+array), `stop_token_ids`, `include_stop_str_in_output`, `seed`,
+`presence_penalty`, `frequency_penalty`, `repetition_penalty` (or
+`repeat_penalty`), `stream`, `stream_options.include_usage`, `tools`,
+`tool_choice: "none"` (other values are accepted, and the model decides),
+`model`.  Filters apply in vLLM's order: penalties, temperature, then
+`min_p` and `top_k`, then `top_p` over what is left.
+
+Thinking: `reasoning_effort` (`xhigh`, `high`, `low`, `off`; `none`,
+`minimal`, `medium` map to the nearest), `enable_thinking` and
+`preserve_thinking`, either at the top level or in `chat_template_kwargs`
+(which wins), or as `reasoning: {"effort": ...}`.  With thinking on the
+response carries `reasoning_content`; with it off, everything is `content`.
+Tool calls come back as `tool_calls` with `finish_reason: "tool_calls"`; a
+stream holds back the text from `<tool_call>` on and sends the parsed calls as
+one delta at the end.
+
+Video: `mm_processor_kwargs: {"fps": X}` or `{"num_frames": N}`, or the same
+keys on the content part.  Frames are decoded with `ffmpeg`, sampled and resized
+exactly as transformers' `Qwen3VLVideoProcessor` does (with qwen-vl-utils'
+per-frame pixel cap), and each frame pair goes into the prompt as
+`<t seconds><|vision_start|>…<|vision_end|>`, as the checkpoint's processor
+writes it.  `videoproccheck` holds this to the checkpoint's own output, bit
+for bit.
 
 Refused with a 400 rather than silently ignored, because they change the
-output: `n != 1`, `logprobs`, `top_logprobs`, `logit_bias`, `response_format`,
-`echo`, `suffix`, and a `max_tokens` above the server's limit.
+output: `n != 1`, `logprobs: true`, `top_logprobs > 0`, `logit_bias`, a
+`response_format` other than `text`, `echo`, `suffix`, `ignore_eos: true`,
+`mm_processor_kwargs.do_sample_frames: false`, and a `max_tokens` above the
+server's limit or the context.  Their no-op values are accepted.
 
 ### Threading
 
@@ -127,6 +163,8 @@ Per-token cost on a `vocab_size = 248320` row, measured by
 | `top_k = 1024` | 329 |
 | `top_k = 0`, `top_p = 1` (the full softmax, no sort) | 260 |
 | `top_k = 0`, `top_p = 0.9` (exact nucleus, no sort) | 930 |
+| `top_k = 0`, `min_p = 0.05` (peaked row / flat row) | 860 / 1 200 |
+| `top_k = 20`, `top_p = 0.95`, `min_p = 0.05` (the model card's `top_k`) | 114 |
 | the three penalties, 4096 distinct tokens | 14 |
 | reference: full sort of `(logit, index)` | 11 400 |
 

@@ -297,8 +297,19 @@ Pillow's bomb limit (178,956,970 pixels) before allocating; the PNG inflater
 also stops at the bytes the image needs (a zlib bomb). The server decodes one
 image at a time.
 
-**Still open:** video (`pixel_values_videos`, temporal patches, T-axis M-RoPE);
-`http(s)` image URLs; GIF/WebP; orientation kept only in a PNG "Raw profile
+**Video** is served too: `ffmpeg` decodes, frames are sampled and resized as
+transformers' `Qwen3VLVideoProcessor` does (bicubic with antialias, ported from
+PyTorch's separable uint8 kernel; qwen-vl-utils' per-frame cap on), and each
+frame pair enters the prompt as a `(1, h, w)` image behind `<|video_pad|>`
+with its `<t seconds>` text, which is how upstream splits `video_grid_thw`.
+`videoproccheck` is bit-identical on 11 clips; `mmcheck` on a video prompt has
+exact rotary rows and image-level logit drift (0.46), with greedy text
+diverging at token 28 on a 0.5-logit tie. `http(s)` and local media URLs work
+for images and video.
+
+**Still open:** GIF/WebP images; video audio tracks (ignored); `do_sample_frames:
+false`; videos are processed one at a time (a process-wide lock), each costing
+up to ~300 MB of host memory (the 25M-pixel budget as f32); orientation kept only in a PNG "Raw profile
 type exif" text chunk.
 
 ---

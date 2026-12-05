@@ -211,6 +211,10 @@ pub struct Engine {
     /// The token id that marks an image placeholder row, from the config's
     /// `image_token_id`.
     pub(crate) image_token_id: Option<u64>,
+    /// The token id that marks a video placeholder row (`video_token_id`).  A
+    /// video reaches the engine as one [`ImageInput`] of grid `(1, h, w)` per
+    /// frame pair, whose placeholder rows carry this id instead.
+    pub(crate) video_token_id: Option<u64>,
     /// Scratch for the merged image embeddings, grown on demand.
     vision_out: Option<DeviceBuf>,
     /// Where the speculative steps' wall clock went, when
@@ -258,6 +262,7 @@ impl Engine {
     ) -> Result<Self, String> {
         let full_cfg = Config::load(model_dir)?;
         let image_token_id = full_cfg.image_token_id;
+        let video_token_id = full_cfg.video_token_id;
         let vision_config = full_cfg.vision_config;
         let cfg = full_cfg.text_config;
         let store = Arc::new(ModelStore::open(model_dir)?);
@@ -488,6 +493,7 @@ impl Engine {
             vision: None,
             vision_config,
             image_token_id,
+            video_token_id,
             vision_out: None,
             spec_timing: None,
             spec_rec: None,
@@ -600,7 +606,7 @@ impl Engine {
     }
 
     fn plan_image_rope(&mut self, tokens: &[u32], groups: &[Group], images: &[ImageInput]) -> Result<(), String> {
-        let image_token = self.image_token_id.ok_or("the checkpoint has no image_token_id")? as u32;
+        self.image_token_id.ok_or("the checkpoint has no image_token_id")?;
         let merge = self.vision.as_ref().ok_or("images but no vision tower")?.cfg.spatial_merge_size.max(1);
         if self.img_rope_base == 0 {
             return Err("images but the rotary table has no image region".into());
@@ -617,16 +623,17 @@ impl Engine {
         let mut next = 0usize;
         let mut r = 0usize;
         while r < t {
-            if tokens[r] != image_token {
+            if !self.is_vision_placeholder(tokens[r]) {
                 r += 1;
                 continue;
             }
+            let kind = tokens[r];
             let img = images.get(next).ok_or("more image placeholders than images")?;
             next += 1;
             let (lt, lh, lw) = (img.grid[0] as usize, img.grid[1] as usize / merge, img.grid[2] as usize / merge);
             let n = lt * lh * lw;
             let (slot, row0) = at[r];
-            if n == 0 || r + n > t || (r..r + n).any(|i| tokens[i] != image_token || at[i] != (slot, row0 + i - r)) {
+            if n == 0 || r + n > t || (r..r + n).any(|i| tokens[i] != kind || at[i] != (slot, row0 + i - r)) {
                 return Err(format!("image {} does not cover {n} contiguous placeholder rows of one sequence", next - 1));
             }
             let s0 = self.rope_row(slot, row0) as i64;
@@ -658,6 +665,17 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether `tok` marks a row the vision tower fills: the checkpoint's
+    /// `image_token_id` or `video_token_id`.
+    pub fn is_vision_placeholder(&self, tok: u32) -> bool {
+        Some(tok as u64) == self.image_token_id || Some(tok as u64) == self.video_token_id
+    }
+
+    /// The checkpoint's `video_token_id`, if it has one.
+    pub fn video_token_id(&self) -> Option<u64> {
+        self.video_token_id
+    }
+
     /// The vision tower, if [`Engine::enable_vision`] has been called.
     pub fn vision(&self) -> Option<&VisionTower> {
         self.vision.as_ref()
@@ -685,21 +703,20 @@ impl Engine {
         t: usize,
         h: usize,
     ) -> Result<(), String> {
-        let image_token = self
-            .image_token_id
+        self.image_token_id
             .ok_or("the checkpoint has no image_token_id")?;
+        // The placeholder rows (image or video), in sequence order.
+        let positions: Vec<usize> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, &tok)| self.is_vision_placeholder(tok))
+            .map(|(i, _)| i)
+            .collect();
         let tower = self
             .vision
             .as_mut()
             .ok_or("forward called with images but enable_vision() was never called")?;
 
-        // The placeholder rows, in sequence order.
-        let positions: Vec<usize> = tokens
-            .iter()
-            .enumerate()
-            .filter(|(_, &tok)| tok as u64 == image_token)
-            .map(|(i, _)| i)
-            .collect();
 
         let mut want = 0usize;
         for img in images {

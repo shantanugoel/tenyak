@@ -14,6 +14,10 @@
 //! * [`http`] — a hand-rolled HTTP/1.1 server: keep-alive, `Content-Length`,
 //!   chunked responses and SSE.
 //! * [`api`] — the OpenAI request and response shapes.
+//! * [`media`] — where an image's or video's bytes come from (data URLs,
+//!   `http(s)` via `curl`, allowed local files).
+//! * [`video`] — video decoding with `ffmpeg` and the checkpoint's video
+//!   processor (`tenyak_engine::videoproc`).
 //!
 //! See `README.md` in this crate for how to run the server.
 
@@ -21,8 +25,11 @@ pub mod api;
 pub mod generate;
 pub mod http;
 pub mod images;
+pub mod media;
+pub mod proc;
 pub mod sampler;
 pub mod stop;
+pub mod video;
 pub mod worker;
 
 pub use api::{Api, ModelDefaults};

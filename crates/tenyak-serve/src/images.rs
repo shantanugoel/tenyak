@@ -80,6 +80,12 @@ impl std::error::Error for ImageError {}
 /// threads, before a request is handed to the engine thread.
 pub trait ImageProcessor: Send + Sync {
     fn process(&self, image: &ImageRequest) -> Result<ImageInput, ImageError>;
+
+    /// Whether this processor can serve images at all, so a request can be
+    /// refused before its media is fetched.
+    fn enabled(&self) -> bool {
+        true
+    }
 }
 
 /// The default processor: refuses, with a message that names the gap.
@@ -89,6 +95,10 @@ pub struct NoImageProcessor;
 impl ImageProcessor for NoImageProcessor {
     fn process(&self, _image: &ImageRequest) -> Result<ImageInput, ImageError> {
         Err(ImageError::NotConfigured)
+    }
+
+    fn enabled(&self) -> bool {
+        false
     }
 }
 

@@ -7,6 +7,7 @@
 //! TENYAK_MROPE=0 ./target/release/mmcheck ...     # image tokens at plain positions (A/B)
 //! ./target/release/mmcheck ... --inject-vision refdata/oracle/vision   # upstream's tower stream
 //! ./target/release/mmcheck ... --spec 160          # speculative decoding after an image (below)
+//! ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/video-ref   # a video (mm_video_dump.py)
 //! TENYAK_DFLASH=models/dflash2 ./target/release/mmcheck ... --spec 160
 //! ```
 //!
@@ -28,6 +29,11 @@
 //! 3. one prefill of the whole prompt: argmax agreement over every row and the
 //!    logits of the last rows against HF's;
 //! 4. greedy decoding after it, token for token against HF's `generate`.
+//!
+//! A video reference (`mm_video_dump.py`, marked by a `video` tensor) is run
+//! the way the server runs one: each frame pair is an image of grid
+//! `(1, h, w)` behind `<|video_pad|>` placeholders, with the timestamp text
+//! between pairs; upstream splits `video_grid_thw` the same way.
 //!
 //! Exit status 1 if the rotary rows or the greedy tokens differ.
 
@@ -61,6 +67,7 @@ fn main() {
     let pixel_values = g.f32s("pixel_values").expect("pixel_values");
     let gr = g.ints("grid_thw").expect("grid_thw");
     let grid = [gr[0] as u32, gr[1] as u32, gr[2] as u32];
+    let is_video = g.has("video");
     let pos = g.ints("position_ids").expect("position_ids");
     let last = g.f32s("last_logits").expect("last_logits");
     let pam = g.ints("prompt_argmax").expect("prompt_argmax");
@@ -70,6 +77,25 @@ fn main() {
     let vocab = full.text_config.vocab_size;
     let k_last = last.len() / vocab;
     let mut bad = false;
+    // the placeholder id, and the vision inputs in prompt order
+    let placeholder = if is_video {
+        full.video_token_id.expect("video_token_id")
+    } else {
+        full.image_token_id.expect("image_token_id")
+    };
+    let inputs: Vec<ImageInput> = if grid[0] == 0 {
+        Vec::new()
+    } else if is_video {
+        let per = (grid[1] * grid[2]) as usize;
+        let row = pixel_values.len() / (grid[0] as usize * per);
+        pixel_values
+            .chunks_exact(per * row)
+            .map(|c| ImageInput { pixel_values: c.to_vec(), grid: [1, grid[1], grid[2]] })
+            .collect()
+    } else {
+        vec![ImageInput { pixel_values: pixel_values.clone(), grid }]
+    };
+    let max_patches = inputs.iter().map(|x| (x.grid[0] * x.grid[1] * x.grid[2]) as usize).max().unwrap_or(0);
 
     if let Some(i) = args.iter().position(|a| a == "--image") {
         let png = std::fs::read(&args[i + 1]).expect("image");
@@ -83,18 +109,17 @@ fn main() {
 
     if let Some(i) = args.iter().position(|a| a == "--spec") {
         let n: usize = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(128);
-        let image_token = full.image_token_id.expect("image_token_id");
-        let ok = spec_check(dir, &ids, ImageInput { pixel_values, grid }, image_token, n);
+        let ok = spec_check(dir, &ids, inputs, placeholder, n);
         std::process::exit(if ok && !bad { 0 } else { 1 });
     }
 
     let max_len = t + gen.len() + 16;
     let mut e = Engine::new(dir, t, 1, max_len, t).expect("engine");
     // a text-only control run has an empty grid
-    let images: Vec<ImageInput> = if grid[0] == 0 {
+    let images: Vec<ImageInput> = if inputs.is_empty() {
         Vec::new()
     } else {
-        e.enable_vision((grid[0] * grid[1] * grid[2]) as usize).expect("vision");
+        e.enable_vision(max_patches).expect("vision");
         // --inject-vision DIR: replay upstream's stream into the merger (the
         // vision golden of this image), isolating the tower's bf16 drift
         if let Some(i) = args.iter().position(|a| a == "--inject-vision") {
@@ -104,7 +129,7 @@ fn main() {
             e.vision_mut().unwrap().set_injection(None, Some(m));
             println!("vision: upstream's stream injected before the merger (after block {last})");
         }
-        vec![ImageInput { pixel_values, grid }]
+        inputs
     };
     let rows: Vec<usize> = (0..t).collect();
     let t0 = std::time::Instant::now();
@@ -112,7 +137,7 @@ fn main() {
     println!("prefill of {t} tokens ({} image) in {:.1} ms", images.len(), t0.elapsed().as_secs_f64() * 1e3);
 
     // ---- rotary rows -------------------------------------------------------
-    let image_token = full.image_token_id.expect("image_token_id") as u32;
+    let image_token = placeholder as u32;
     let rd = e.rope.rotary_dim;
     let mut cos = vec![0f32; e.rope.cos.bytes() / 4];
     let mut sin = vec![0f32; e.rope.sin.bytes() / 4];
@@ -180,15 +205,49 @@ fn main() {
     // ---- greedy decode -----------------------------------------------------
     let mut tok = argmax(&logits[(t - 1) * vocab..t * vocab]) as u32;
     let mut out = vec![tok];
+    // our logit gap between our pick and HF's at each step, to tell a near-tie
+    // flip (a gap well inside the measured logit drift) from a real error
+    let gap = |l: &[f32], i: usize| l[argmax(l)] - l[gen.get(i).copied().unwrap_or(0) as usize];
+    let mut gaps = vec![gap(&logits[(t - 1) * vocab..t * vocab], 0)];
+    // after a divergence, keep feeding HF's tokens (teacher forcing): a
+    // near-tie flip leaves every later step agreeing; a real error does not
+    let mut forced: Option<usize> = None;
+    let mut forced_miss: Vec<(usize, f32)> = Vec::new();
     while out.len() < gen.len() {
-        let l = e.forward(0, &[tok]).expect("decode");
+        let i = out.len();
+        if forced.is_none() && out[i - 1] != gen[i - 1] {
+            forced = Some(i - 1);
+        }
+        let feed = if forced.is_some() { gen[i - 1] } else { tok };
+        let l = e.forward(0, &[feed]).expect("decode");
         tok = argmax(&l[..vocab]) as u32;
+        gaps.push(gap(&l[..vocab], i));
+        if forced.is_some() && tok != gen[i] {
+            forced_miss.push((i, gaps[i]));
+        }
         out.push(tok);
+    }
+    if let Some(f) = forced {
+        println!(
+            "teacher-forced on HF's tokens after token {f}: {} of {} later steps agree with HF{}",
+            gen.len() - 1 - f - forced_miss.len(),
+            gen.len() - 1 - f,
+            if forced_miss.is_empty() { String::new() } else { format!("; misses (step, gap): {forced_miss:?}") }
+        );
+        // the greedy run's own tokens stop at the divergence
+        out.truncate(f + 1);
+        out.resize(gen.len(), u32::MAX);
     }
     match (0..gen.len()).find(|&i| out[i] != gen[i]) {
         None => println!("greedy: {} tokens identical to HF", gen.len()),
         Some(i) => {
-            println!("greedy: DIFFERS at token {i} of {}: ours {} HF {}", gen.len(), out[i], gen[i]);
+            println!(
+                "greedy: DIFFERS at token {i} of {}: ours {} HF {} (our logit for ours - for HF's: {:.4})",
+                gen.len(),
+                out[i],
+                gen[i],
+                gaps[i]
+            );
             println!("  ours {:?}\n  HF   {:?}", out, gen);
             bad = true;
         }
@@ -198,7 +257,7 @@ fn main() {
 
 /// Greedy generation through the scheduler with speculation off, then on:
 /// identical outputs, and the acceptance it got.
-fn spec_check(dir: &Path, ids: &[u32], image: ImageInput, image_token: u64, n: usize) -> bool {
+fn spec_check(dir: &Path, ids: &[u32], images: Vec<ImageInput>, image_token: u64, n: usize) -> bool {
     // the same prompt without its image: drop the placeholders and the
     // vision_start / vision_end around them
     let first = ids.iter().position(|&x| x as u64 == image_token).expect("an image");
@@ -210,7 +269,8 @@ fn spec_check(dir: &Path, ids: &[u32], image: ImageInput, image_token: u64, n: u
     let budget = 2 * ids.len() + text.len() + SPEC_MAX_ROWS;
     let mut e = Engine::new(dir, budget, slots, ids.len() + n + 32, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS))
         .expect("engine");
-    e.enable_vision((image.grid[0] * image.grid[1] * image.grid[2]) as usize).expect("vision");
+    let max_patches = images.iter().map(|x| (x.grid[0] * x.grid[1] * x.grid[2]) as usize).max().expect("an image");
+    e.enable_vision(max_patches).expect("vision");
     let dflash = e.enable_dflash_from_env().expect("dflash");
     let mut sched = Scheduler::new(e, budget, budget).expect("scheduler");
     let k0 = sched.speculative();
@@ -233,7 +293,7 @@ fn spec_check(dir: &Path, ids: &[u32], image: ImageInput, image_token: u64, n: u
             let mut idv = Vec::new();
             for &img in &reqs {
                 let id = if img {
-                    sched.submit_with(ids.to_vec(), n, vec![image.clone()], Some(image_token), None).expect("submit")
+                    sched.submit_with(ids.to_vec(), n, images.clone(), Some(image_token), None).expect("submit")
                 } else {
                     sched.submit(text.clone(), n)
                 };
