@@ -88,6 +88,13 @@ extern "C" int ty_stream_create(void **s) {
     TY_CHECK(cudaStreamCreateWithFlags((cudaStream_t *)s, cudaStreamDefault));
     return 0;
 }
+// A stream that does not synchronise with the legacy default stream: for
+// background copies (weight promotion) that must not stall, or be stalled by,
+// the engine's own blocking stream and plain cudaMemcpy calls.
+extern "C" int ty_stream_create_nb(void **s) {
+    TY_CHECK(cudaStreamCreateWithFlags((cudaStream_t *)s, cudaStreamNonBlocking));
+    return 0;
+}
 extern "C" int ty_stream_destroy(void *s) {
     TY_CHECK(cudaStreamDestroy((cudaStream_t)s));
     return 0;
@@ -482,3 +489,4 @@ extern "C" int ty_graph_destroy(void *exec) {
     if (exec) cudaGraphExecDestroy((cudaGraphExec_t)exec);
     return 0;
 }
+

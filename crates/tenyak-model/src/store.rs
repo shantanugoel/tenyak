@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
-use tenyak_cuda::{DeviceBuf, Stream};
+use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, MEMCPY_HOST_TO_DEVICE};
 
 use crate::safetensors::{Dtype, ShardHeader};
 
@@ -75,6 +75,9 @@ pub struct Shard {
     pub header: ShardHeader,
     /// Kept open so promotion can `posix_fadvise` the source range away.
     pub fd: std::os::unix::io::RawFd,
+    /// The same file opened `O_DIRECT` (-1 if that failed), for promotion
+    /// reads that bypass the page cache.
+    pub dfd: std::os::unix::io::RawFd,
 }
 
 /// The sharded n-gram embedding table.
@@ -112,6 +115,9 @@ pub struct ModelStore {
     pub index: HashMap<String, usize>,
     pub ngram: Option<NgramTable>,
     resident: Vec<OnceLock<DeviceBuf>>,
+    /// Held while a tensor is being promoted, so a second thread asking for it
+    /// waits for the first copy instead of reading the tensor again.
+    promoting: Vec<std::sync::Mutex<()>>,
     stream: Stream,
     pub warmed_bytes: AtomicU64,
     pub warmed_tensors: AtomicU64,
@@ -146,6 +152,47 @@ pub struct ModelStore {
     warm_budget: AtomicU64,
     /// Set once the warmer has given up for want of budget, so it logs once.
     warm_halted: AtomicBool,
+}
+
+/// Per-thread staging for weight promotion: two pinned buffers, each with its
+/// own non-blocking stream, so one chunk's host-to-device DMA overlaps the
+/// `pread` of the next.
+struct Stage {
+    buf: [PinnedBuf; 2],
+    streams: [Stream; 2],
+}
+
+const STAGE_BYTES: usize = 16 << 20;
+/// O_DIRECT needs file offsets and lengths in whole blocks; the staging
+/// buffers carry this much slack for the unaligned head and tail.
+const DIRECT_ALIGN: usize = 4096;
+
+thread_local! {
+    static STAGE: std::cell::RefCell<Option<Stage>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How promotion reads a tensor (`TENYAK_STAGED`):
+///   `0`         one synchronous `cudaMemcpy` straight out of the mmap (old)
+///   `buffered`  `pread` through the page cache into pinned staging
+///   default     `O_DIRECT` reads into pinned staging, except for a tensor whose
+///               pages are already mostly cached (a warm boot), which is read
+///               buffered
+#[derive(Clone, Copy, PartialEq)]
+enum Staging {
+    Off,
+    Buffered,
+    Direct,
+}
+fn staging() -> Staging {
+    static M: OnceLock<Staging> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("TENYAK_STAGED").as_deref() {
+        Ok("0") => Staging::Off,
+        Ok("buffered") => Staging::Buffered,
+        _ => Staging::Direct,
+    })
+}
+fn staged_promotion() -> bool {
+    staging() != Staging::Off
 }
 
 fn page_size() -> usize {
@@ -225,15 +272,22 @@ impl ModelStore {
             let fd = std::fs::File::open(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?
                 .into_raw_fd();
+            let dfd = {
+                use std::os::unix::ffi::OsStrExt;
+                let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+                unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECT) }
+            };
             shards.push(Shard {
                 path: path.clone(),
                 mmap,
                 header,
                 fd,
+                dfd,
             });
         }
 
         let resident = (0..infos.len()).map(|_| OnceLock::new()).collect();
+        let promoting = (0..infos.len()).map(|_| std::sync::Mutex::new(())).collect();
         let ngram = Self::find_ngram_table(&infos, &index);
 
         let store = Self {
@@ -243,6 +297,7 @@ impl ModelStore {
             index,
             ngram,
             resident,
+            promoting,
             stream: Stream::new().map_err(|e| format!("cuda stream: {e}"))?,
             warmed_bytes: AtomicU64::new(0),
             warmed_tensors: AtomicU64::new(0),
@@ -396,6 +451,10 @@ impl ModelStore {
         if let Some(b) = self.resident[id].get() {
             return Ok(b.as_ptr());
         }
+        let _busy = self.promoting[id].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = self.resident[id].get() {
+            return Ok(b.as_ptr());
+        }
         let buf = self.copy_to_device(id)?;
         // If another thread won the race, `set` returns our buffer and drops it.
         let _ = self.resident[id].set(buf);
@@ -408,11 +467,15 @@ impl ModelStore {
         let buf = DeviceBuf::new(info.nbytes).map_err(|e| format!("cudaMalloc: {e}"))?;
         let t_malloc = t0.elapsed();
         let t1 = std::time::Instant::now();
-        buf.copy_from_host(self.host_bytes(id))
-            .map_err(|e| format!("H2D {}: {e}", info.name))?;
-        self.stream
-            .sync()
-            .map_err(|e| format!("stream sync: {e}"))?;
+        if staged_promotion() {
+            self.staged_copy(id, &buf)?;
+        } else {
+            buf.copy_from_host(self.host_bytes(id))
+                .map_err(|e| format!("H2D {}: {e}", info.name))?;
+            self.stream
+                .sync()
+                .map_err(|e| format!("stream sync: {e}"))?;
+        }
         let t_copy = t1.elapsed();
         let t2 = std::time::Instant::now();
         // The device copy is now authoritative; let the kernel reclaim the
@@ -431,6 +494,99 @@ impl ModelStore {
         self.promote_drop_ns
             .fetch_add(t_drop.as_nanos() as u64, Ordering::Relaxed);
         Ok(buf)
+    }
+
+    /// Fraction of tensor `id`'s pages in the page cache (`mincore` on the
+    /// mapping).
+    fn cached_fraction(&self, id: usize) -> f64 {
+        let info = &self.infos[id];
+        let ps = page_size();
+        let base = self.shards[info.shard].mmap.as_ptr() as usize;
+        let start = (base + info.offset) & !(ps - 1);
+        let end = (base + info.offset + info.nbytes + ps - 1) & !(ps - 1);
+        let npages = (end - start) / ps;
+        let mut v = vec![0u8; npages];
+        let rc = unsafe { libc::mincore(start as *mut c_void, end - start, v.as_mut_ptr()) };
+        if rc != 0 {
+            return 0.0;
+        }
+        let cached = v.iter().filter(|b| **b & 1 != 0).count();
+        cached as f64 / npages.max(1) as f64
+    }
+
+    /// Copy tensor `id` from its shard into `dst` through this thread's pinned
+    /// staging buffers.
+    ///
+    /// The old path was one synchronous `cudaMemcpy` out of the mmap.  On a
+    /// cold cache that faults every page in from disk *inside* the driver call,
+    /// and with 12 promoter threads the faults serialised the other threads'
+    /// `cudaMalloc`s behind it: 170 s of aggregate `cudaMalloc` time for 67.7
+    /// GiB that the allocator otherwise hands out at ~27 GB/s (2.5 s).  Here the
+    /// disk read is a plain `pread` with no CUDA call in flight, and the copy is
+    /// an async DMA from pinned memory.
+    fn staged_copy(&self, id: usize, dst: &DeviceBuf) -> Result<(), String> {
+        let info = &self.infos[id];
+        let shard = &self.shards[info.shard];
+        let cached = self.cached_fraction(id);
+        let direct = staging() == Staging::Direct && shard.dfd >= 0 && cached < 0.5;
+        let fd = if direct { shard.dfd } else { shard.fd };
+        STAGE.with(|cell| -> Result<(), String> {
+            let mut st = cell.borrow_mut();
+            if st.is_none() {
+                let mk = || PinnedBuf::new(STAGE_BYTES + 2 * DIRECT_ALIGN).map_err(|e| format!("staging buffer: {e}"));
+                let ms = || Stream::new_nonblocking().map_err(|e| format!("staging stream: {e}"));
+                *st = Some(Stage { buf: [mk()?, mk()?], streams: [ms()?, ms()?] });
+            }
+            let stage = st.as_ref().unwrap();
+            let mut off = 0usize;
+            let mut k = 0usize;
+            while off < info.nbytes {
+                let len = STAGE_BYTES.min(info.nbytes - off);
+                let b = k & 1;
+                // the DMA that last used this buffer must be done before refilling it
+                stage.streams[b].sync().map_err(|e| format!("staging sync: {e}"))?;
+                let host = stage.buf[b].host_ptr() as *mut u8;
+                // the file range to read: exact when buffered, widened to whole
+                // blocks when direct (the DMA then starts `head` bytes in)
+                let want0 = info.offset + off;
+                let (rd0, head, rdlen) = if direct {
+                    let a = want0 & !(DIRECT_ALIGN - 1);
+                    let e = (want0 + len + DIRECT_ALIGN - 1) & !(DIRECT_ALIGN - 1);
+                    (a, want0 - a, e - a)
+                } else {
+                    (want0, 0, len)
+                };
+                let mut got = 0usize;
+                while got < head + len {
+                    let r = unsafe {
+                        libc::pread(
+                            fd,
+                            host.add(got) as *mut c_void,
+                            rdlen - got,
+                            (rd0 + got) as libc::off_t,
+                        )
+                    };
+                    if r <= 0 {
+                        return Err(format!(
+                            "read {}: {}",
+                            info.name,
+                            if r == 0 { "unexpected EOF".to_string() } else { std::io::Error::last_os_error().to_string() }
+                        ));
+                    }
+                    got += r as usize;
+                }
+                let d = unsafe { (dst.as_ptr() as *mut u8).add(off) } as *mut c_void;
+                let src = unsafe { host.add(head) } as *const c_void;
+                memcpy_async(d, src, len, MEMCPY_HOST_TO_DEVICE, &stage.streams[b])
+                    .map_err(|e| format!("H2D {}: {e}", info.name))?;
+                off += len;
+                k += 1;
+            }
+            for s in &stage.streams {
+                s.sync().map_err(|e| format!("staging sync: {e}"))?;
+            }
+            Ok(())
+        })
     }
 
     /// Nanoseconds spent blocked in first-touch promotion so far.
@@ -663,7 +819,12 @@ impl ModelStore {
         // Prefetchers: touch the pages of tensors a bounded distance ahead of
         // the promoters, so the copy finds them in RAM.  The bound is what keeps
         // the double-counted memory small; see the doc comment.
-        for k in 0..threads {
+        //
+        // Not with staged promotion: its promoters issue their own 16 MiB reads
+        // (and O_DIRECT ones never look in the page cache), so page-at-a-time
+        // touching would only read everything twice.
+        let prefetchers = if staged_promotion() { 0 } else { threads };
+        for k in 0..prefetchers {
             let store = Arc::clone(self);
             let front = Arc::clone(&front);
             let order = order.clone();

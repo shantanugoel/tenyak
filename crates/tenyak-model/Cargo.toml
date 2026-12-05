@@ -20,5 +20,9 @@ name = "inspect"
 path = "src/bin/inspect.rs"
 
 [[bin]]
+name = "storecheck"
+path = "src/bin/storecheck.rs"
+
+[[bin]]
 name = "ngramcheck"
 path = "src/bin/ngramcheck.rs"

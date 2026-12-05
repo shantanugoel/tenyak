@@ -35,6 +35,7 @@ extern "C" {
     fn ty_memset(dst: *mut c_void, value: c_int, bytes: usize) -> c_int;
 
     fn ty_stream_create(s: *mut *mut c_void) -> c_int;
+    fn ty_stream_create_nb(s: *mut *mut c_void) -> c_int;
     fn ty_stream_destroy(s: *mut c_void) -> c_int;
     fn ty_stream_sync(s: *mut c_void) -> c_int;
     fn ty_device_sync() -> c_int;
@@ -204,6 +205,16 @@ impl Stream {
     pub fn new() -> CudaResult<Self> {
         let mut ptr = std::ptr::null_mut();
         let rc = unsafe { ty_stream_create(&mut ptr) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self { ptr })
+    }
+    /// A non-blocking stream: it does not synchronise with the legacy default
+    /// stream (see `ty_stream_create_nb`).
+    pub fn new_nonblocking() -> CudaResult<Self> {
+        let mut ptr = std::ptr::null_mut();
+        let rc = unsafe { ty_stream_create_nb(&mut ptr) };
         if rc != 0 {
             return Err(rc);
         }
