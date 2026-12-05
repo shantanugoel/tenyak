@@ -43,7 +43,7 @@ fn usage() -> ! {
   --model-id NAME           the id /v1/models reports (default: the directory name)
   --slots N                 concurrent sequences (default 4)
   --max-len N               context length per sequence (default 8192)
-  --row-budget N            rows one scheduler step may feed (default 8192)
+  --row-budget N            rows one scheduler step may feed (default 16384)
   --prefill-chunk N         prompt tokens per sequence per step while other
                             sequences are decoding (default 1024); with none
                             decoding a prompt gets the whole row budget
@@ -64,7 +64,7 @@ fn parse() -> Args {
         listen: "127.0.0.1:8080".into(),
         slots: 4,
         max_len: 8192,
-        row_budget: 8192,
+        row_budget: 16384,
         prefill_chunk: 1024,
         model_id: String::new(),
         vision: false,
