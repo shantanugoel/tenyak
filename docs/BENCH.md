@@ -2,7 +2,7 @@
 
 Hardware: NVIDIA GB10 (sm_121), 48 SMs, 24 MB L2, 121.6 GiB unified memory, no swap.
 Copy bandwidth 223 GB/s, read bandwidth 235 GB/s (measured).
-All numbers below are **warm** (second pass), single process, GPU uncontended,
+All numbers are **warm** (second pass), single process, GPU uncontended,
 unless the row says otherwise. A cold first forward streams 67.7 GiB of weights
 from disk; never compare a cold run against a warm one.
 
@@ -31,6 +31,124 @@ Measurement tooling, all of which exists to keep a number honest:
 * `tools/baseline [fast|real|all]` — the correctness suite, under the lease.
 
 ---
+
+## Current numbers (2026-12-05, commit 2156936)
+
+Everything after this section is **history**: it was measured on older builds and
+is kept for the reasoning, not the figures. Where a later section contradicts
+this one, this one is right.
+
+All rows: BF16 weights and activations, 1 stream, warm, `tools/gpu --exclusive`,
+no `GPUPROF` (headline numbers are not taken with stage syncs).
+
+### Decode
+
+| context | ms/token | tok/s | how |
+|---|---|---|---|
+| 8,192 | **32.0** | 31.3 | `schedbench`, k=0, CUDA graph + PDL |
+| 65,536 | **33.4** | 29.9 | `ctxbench --len 65536 --chunk 8192 --decode 32 --repeat 2`, pass 2 |
+| 131,072 | **34.4** | 29.1 | same, `--len 131072` |
+
+The floor is the weight read: routed experts 2.01 GB + GDN 2.02 + `lm_head`
+1.02 + hyper-connections 0.69 + QSA 0.57 + shared expert 0.25 = **6.6 GB/token,
+28.3 ms at 233 GB/s**. Decode is at **1.13× its floor**. Under PDL the small
+kernels (norms, router, conv, GDN recurrence, combine) run underneath the next
+GEMV's weight prefetch, which is why removing one no longer moves the number:
+measure a decode change with `TENYAK_PDL=0` (`tmp/prof/decprof.sh`) to see its
+standalone cost, and with PDL on to see whether it matters.
+
+### Speculative decoding (MTP head, k=1) — now on by default
+
+`schedbench`, 8k context, the request's own sampler picks each committed token
+(output identical to plain decoding):
+
+| prompt | k=1 ms/token | k=0 ms/token | speedup | drafts accepted |
+|---|---|---|---|---|
+| English prose | **24.17** | 31.95 | **1.32×** | 0.775 / step |
+| code | **24.31** | 31.93 | **1.31×** | 0.789 / step |
+| Chinese, 431 tokens | 27.71 | 31.69 | 1.14× | 0.595 / step |
+
+A k=1 step costs ~42.6 ms (2-row verify ~38.3 ms + draft + overhead) for
+1 + accept tokens. k ≥ 2 is slower on every prompt measured. What turned the
+old 0.92× into 1.32×: the rollback is a replay of only the stateful ops on the
+accepted rows (not a forward), the GDN state snapshot is taken in-kernel, the
+skinny GEMM covers M ≤ 12 so a verify reads each weight once, the fused MoE
+path covers T ≤ 16, the draft `lm_head` is restricted to a per-request draft
+vocabulary, and the head's fill is off the TTFT path. `TENYAK_SPEC_K=0` turns
+it off.
+
+### Prefill
+
+| context | chunk | tok/s | per chunk |
+|---|---|---|---|
+| 8,192 | 8,192 | **4,700** (1.75 s incl. first-call setup; 1.54 s GPU-busy) | 1.54–1.75 s |
+| 65,536 | 8,192 | **4,973** (13.18 s) | 1.51 → 1.68 s first→last |
+| 131,072 | 8,192 | ****4,672** (28.06 s)** | 1.52 → 1.93 s first→last |
+
+8192 is now the best chunk (it was 4096 before the MoE, QSA and GDN prefill
+rewrites). Where a 8192-row chunk's ~1544 ms goes (`tmp/prof/preprof.sh`,
+`TENYAK_PDL=0`, 8–16k context):
+
+| part | ms/chunk | against its floor |
+|---|---|---|
+| MoE grouped GEMMs (gate_up 6.97 + down 4.34 ms/layer) | ~453 | gate_up floor ~5.8, down ~4.3 ms/layer: ~1.15× |
+| cuBLAS dense GEMMs (q/k/v/o, GDN in/out, shared expert, `lm_head`) | ~330 | 71–85 TFLOP/s of a 103 TFLOP/s `mma.sync` peak |
+| hyper-connections | ~273 | ~1.3× |
+| GDN chunked recurrence + prepass | 140 + 38 | fp32 CUDA-core bound; bf16/TF32 tensor cores would lose accuracy, 3xTF32 does not pay |
+| QSA (indexer + scorer + attention + prologue) | ~140 | was ~270 |
+| MoE combine | 61 | |
+| GDN gated norm | 30 | |
+| conv, norms, router, rest | ~80 | |
+
+What moved this session, per 8192-row chunk: QSA indexer scoring on tensor
+cores (8.08 → 0.82 ms/layer), QSA attention on tensor cores with per-warp
+selection compaction (18.0 → 9.45 ms/layer), MoE shared-expert gate and final
+add folded into the combine (−28 ms), QSA q prologue and output gate fused
+(−27 ms), 8-channel conv kernel (1.78 → 1.31 ms/layer, −14 ms). All
+bit-identical except the two tensor-core QSA kernels, which were validated by
+self-checks (see `TENYAK_QSA_*_SELFCHECK` in `docs/WORKING.md`): packed vs
+unpacked attention differs by 1 ulp in 0.002–0.02% of outputs, and the mma
+scorer's selections are no farther from an fp64 exact top-k than the FMA
+scorer's (6 vs 8 groups off over ~4000 rows).
+
+### Boot
+
+| | engine load | first forward | process wall |
+|---|---|---|---|
+| **cold**, 8-token prompt | 0.85 s | 1.57 s | **3.67 s** |
+| **cold**, 2048-token prompt | 0.87 s | 7.82 s | 10.4 s |
+| **warm (holder)**, 8-token prompt | 0.64 s | 0.11 s | **1.61 s** |
+| **warm (holder)**, 2048-token prompt | 0.67 s | 0.70 s | 2.28 s |
+| **warm (holder)**, 8192-token prompt + 16 decoded | 0.74 s | 1.75 s | 3.8 s |
+
+`tmp/boot.sh` (cold: evicts with `tools/coldcache` inside the lease) and
+`ctxbench --len N --chunk N` against a running holder.
+
+* **Cold** is disk-bound. A short prompt promotes only the experts it routes to
+  (per-expert VMM slices), so an 8-token first token reads a few GiB. A
+  2048-token prompt touches all 256 experts per layer: ~64 GB at the measured
+  10.8 GB/s is a 6.3 s floor against 7.8 s measured.
+* **"Warm page cache" does not exist**: the store evicts each tensor's page
+  cache after promoting it (on unified memory the copy plus its cache would
+  double-count), so a second process start is a cold start.
+* **Warm boot is the holder.** `tenyak-hold <model-dir>` loads the 67.7 GiB once
+  (~10 s) into one device allocation and publishes a CUDA IPC handle in
+  `/dev/shm`; every engine that opens the same model directory maps it instead
+  of reading the disk. The first engine forward right after the holder finished
+  loading once took 7.2 s for 8192 tokens; it did not reproduce in four later
+  runs (1.74–1.75 s).
+
+### Correctness gates after every change above
+
+`forwardcheck` real 653/653, `mtpcheck` 23/23, `graphcheck`, `servecheck`,
+`schedcheck --spec-only`, the tiny suite (`decodecheck` with its 3 known
+failures), and a bit-exact logits comparison with `detcheck --t N --dump/--cmp`
+against the previous build at T = 1, 20 and 400 (decode, mid and prefill
+paths) for every change that claims to be bit-identical.
+
+---
+
+# History
 
 ## Load
 
@@ -64,6 +182,8 @@ Two things still bound it:
   device copy plus its page-cache source would double-count against 121.6 GiB —
   but it means **a restart always re-reads everything**. There is no warm boot
   in the page-cache sense; every process start is a cold load.
+  *(Still true of the page cache. Warm boot now exists as the weight holder,
+  `tenyak-hold` — see "Current numbers → Boot".)*
 * **A short prompt cannot be much faster than a long one.** Each layer's routed
   experts are *one* tensor of shape `[256, 1024, 2048]`, so touching a single
   expert promotes all 256 of them. An 8-token prompt promoted 1344 tensors /
@@ -423,6 +543,8 @@ the tower, not a bottleneck. PNG only; JPEG returns an explicit error.
 ---
 
 ## MTP speculative decoding
+
+*(Superseded: k=1 now pays 1.32× on prose — see "Current numbers". This section is the measurement that motivated the rollback-replay and verify-cost work.)*
 
 **On real text, MTP does not pay at any depth.** The table that used to be here
 was measured before every QSA rewrite and before cuBLASLt autotuning, so its

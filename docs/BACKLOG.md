@@ -11,213 +11,67 @@ number quoted here.
 
 ---
 
-## Tier 0 — performance: what is physically reachable, and what is not
+## Tier 0 — performance: where each number stands against its floor (2026-12-05)
 
-Derived from the checkpoint's own tensor shapes and this box's measured
-bandwidths. **Read this before chasing a target, because one of the three
-headline targets is not reachable.**
+`docs/BENCH.md` "Current numbers" has the measurements and methods. The
+previous version of this tier (targets from 50.8 ms decode / 1465 tok/s
+prefill / 19.9 s cold boot) is in git history; every target in it was met or
+beaten.
 
-**Decode must read 6.70 GB of BF16 weights per token**: 3.368 GiB of dense
-weights + 0.947 GiB of `lm_head` + 8/256 of 61.5 GiB of experts = 6.237 GiB.
-At the measured 222 GB/s device read bandwidth that is **30.2 ms/token = 33.2
-tok/s**. Measured today: **50.8 ms/token (19.7 tok/s)**. So there is **1.68×
-available and the ceiling is ~33 tok/s**.
-
-> **80 tok/s decode would need 2.77 GB/token — 2.41× less weight traffic than
-> BF16 allows.** It is not reachable on this machine without quantising weights
-> (forbidden by §1) or making speculative decoding actually pay (§6). Anyone
-> posting 80 tok/s is running quantised weights, a smaller model, or a discrete
-> GPU with several times GB10's 273 GB/s of memory bandwidth. The honest
-> decode target here is **30–33 tok/s**, and the only route past it is MTP.
-
-**Prefill must read 70.67 GB per 2048-token chunk** (a chunk routes to all 256
-experts per layer, so all 61.5 GiB of experts plus 4.3 GiB of dense + lm_head).
-At 222 GB/s that is **318 ms/chunk = 6434 tok/s**. Measured today at 64k:
-**1398 ms/chunk (1465 tok/s)**. So there is **4.4× available**, and **3000+ tok/s
-prefill is reachable**.
-
-**Cold boot floor is 6.7 s**: 67.7 GiB at the measured 10.78 GB/s (16 threads).
-Measured today: 19.9 s (8-token prompt), 27.0 s (2048-token). So **<10 s is
-reachable**.
-
-### 0.1 Prefill: 1398 ms/chunk → target ~450 ms (3000+ tok/s)
-
-Warm pass 2 at 65,536 context, 1 stream, `TENYAK_GPUPROF=1`:
-
-| stage | ms/chunk | share | floor | headroom |
+| | measured | floor | gap | status |
 |---|---|---|---|---|
-| deltanet | 334.7 | 23.9% | — | ~1% of peak compute: **huge** |
-| moe | 298.8 | 21.4% | ~290 | **at its bandwidth floor — no room** |
-| qsa attention | 273.6 | 19.6% | — | ~2.5% of peak compute: **big** |
-| other | 208.6 | 14.9% | ~15 | **14× off — investigate first, likely cheap** |
-| PLE + n-gram | 194.1 | 13.9% | — | mislabelled; decompose it |
-| qsa indexer | 88.5 | 6.3% | ~60 | ~1.5× |
+| decode, 1 stream, 8k–128k | 32.0–34.4 ms/token | 28.3 ms (6.6 GB/token at 233 GB/s) | 1.13–1.22× | near floor |
+| decode with MTP k=1 (prose) | 24.2 ms/token | — | 1.32× over plain decode | on by default |
+| prefill, 8192-row chunk | 4,700–4,970 tok/s | ~1.0 s/chunk (MoE + dense GEMMs at their roofs) | ~1.5× | see 0.1 |
+| cold boot, 8-token prompt | 3.67 s process wall | disk | — | partial expert residency |
+| cold boot, 2048-token prompt | 7.8 s first forward | 6.3 s (64 GB at 10.8 GB/s) | 1.24× | disk-bound |
+| warm boot (holder), 8-token prompt | 1.61 s process wall | — | — | `tenyak-hold` |
 
-Work these in order: **`other` first** (it is the furthest from its floor and
-the cheapest to diagnose), then DeltaNet, then QSA attention.
+**Not reachable without changing the weights:** decode faster than ~28 ms/token
+without speculation. Quantising weights is out of scope (BF16 only).
 
-**Done since this was written:** `other` was split into hyper-conn, hc-post and
-lm_head, and cuBLASLt algorithm autotuning took decode from 49.2 to **44.86
-ms/token (22.3 tok/s)** and prefill to **1751 tok/s**. Prefill hyper-conn moved
-the wrong way under autotuning (128 -> 146 ms), so cuBLASLt cannot do better
-than ~10.7 TFLOP/s on the `[T,8192]x[8192,256]` shape and a custom kernel is the
-only route there.
+### 0.1 Prefill: what is left, per 8192-row chunk (~1544 ms GPU-busy)
 
-**MoE tile height: tried, does not pay.** `TY_BM` 64 -> 128 (so one tile covers
-an expert's ~128 tokens at chunk 4096, instead of streaming its weights twice)
-needed `TY_BK` 64 -> 32 to fit shared memory (55.8 KB against a 48 KB limit).
-Measured: MoE prefill 469.3 -> 479.1 ms and MoE decode 15.4 -> 16.7 ms, both
-worse. The K-loop order is preserved so numerics were identical (forwardcheck
-68/68), which means the loss is the shorter K tile, not a correctness change.
-Reverted. The advisor's +7-13% estimate assumed `cp.async` would come with it;
-without that, the shorter K tile costs more than the taller M tile gains.
+| item | estimated gain | notes |
+|---|---|---|
+| MoE grouped GEMM tuning | 60–70 ms | gate_up 6.97 vs ~5.8 ms/layer floor, down 4.34 vs ~4.3. An L2 prefetch of the down weights was tried in several forms and did not pay. |
+| HC down / up-mix | ~55 ms | ~1.3× its floor |
+| cuBLAS dense GEMMs | ~40 ms | 71–85 of 103 TFLOP/s; a hand-written mma GEMM would have to beat cuBLASLt's autotuned plans |
+| GDN prepass | ~15 ms | the chunk recurrence itself is fp32 CUDA-core bound; bf16/TF32 MMA would change results, 3xTF32 measured no faster; 3 blocks/SM measured slower |
+| MoE combine | ~20 ms | 61 ms/chunk |
 
-**DeltaNet chunk size 32: tried, does not pay.** The chunk kernel uses ~88.5 KiB
-of shared memory at C=64, which fits only one block per SM, so C=32 was tried to
-halve the tile buffers and fit two. Measured: prefill deltanet 526.9 -> 567.6 ms
-per call, decode 12.18 -> 12.05 ms (noise). The extra chunk iterations cost more
-than the occupancy gains. The knob is kept as `TENYAK_GDN_CHUNK` (default 64) so
-it can be re-tried cheaply.
+Clean negatives this round (do not retry without a new idea): 3-stage K/V
+pipeline in the QSA TC attention (no gain over 2-stage), 8-row-per-warp TC
+attention (R=8 14.8 ms vs R=16 9.45 ms), 64-group scorer key tiles (do not fit
+in 99 KB smem), MoE down-weight L2 prefetch (all variants), GDN chunk2 at
+3 blocks/SM.
 
-**DFlash2 (RadixArk) — the first genuinely better drafter, but not yet.**
-`docs/RESEARCH-DFLASH2.md` has the full analysis. It is **not** an MTP head: it
-is a separate 395M-parameter block-diffusion draft model (0.736 GiB, 5 dense GQA
-layers, no MoE/QSA/GDN, EAGLE-3-style taps from target layers 19/23/27/31/35, a
-rank-256 candidate selector over the full 248k vocab) that proposes 7 tokens in
-**one** draft forward. Its claimed 4.354 accept length is *output tokens per
-verification step*, with no tok/s and no baseline, pooled over five math/code
-datasets; **the only real-prose row, MT-Bench, is 2.785 (T=1.0) / 3.008
-(greedy)**, and it was measured at concurrency 64 on GB300 against an NVFP4
-target — not BF16, not batch 1, not this box. On our arithmetic it would pay at
-block 4 with the rollback replay deleted (32.56 ms/token, 1.320x), and break-even
-needs AL 2.59 without rollback or 3.24 with it. Block 8 is the wrong size for us
-either way, because a marginal verify row costs 17.8% of a forward here.
+### 0.2 Decode
 
-**The prerequisite is deleting the rollback replay**, which is worth 1.1-1.25x on
-our *existing* MTP head and is required before DFlash2 can pay at all.
+At 1.13× of the weight-read floor. Under PDL, short kernels hide underneath
+the next GEMV's prefetch, so fusing them gives nothing measurable: the
+remaining gap is GEMV efficiency (skinny GEMM, MoE gather) and the few
+serialising launches. The real decode lever left is speculation (0.3).
 
-**See `docs/RESEARCH.md` for a full survey.** Its most load-bearing findings:
+### 0.3 Speculation: DFlash2
 
-* **Decode DeltaNet is not the target I thought.** `Stage::DeltaNet` brackets the
-  whole `gdn_block`, which contains the `in_proj_qkv/z/b/a` and `out_proj` GEMMs:
-  67.4 MB/layer x 30 = 2.02 GB = 9.1 ms of the measured 10.5 ms. The recurrent
-  kernel's own floor is 0.55 ms. So DeltaNet decode is already *more* efficient
-  than the step average, not 25x off it.
-* **QSA attention prefill is memory-bound, so tensor cores will not give 5-10x.**
-  A chunk reads 2048 queries x 2 KV heads x 2051 keys x 512 B x 2 = 86 GB of KV,
-  which at 222 GB/s is 387 ms — *more* than the measured 253.6 ms, so L2 reuse is
-  already happening. At 1M the measured 323 ms/chunk is 83% of the DRAM roofline.
-  The real lever is the merged **vLLM PR #55430 tile-union**: adjacent rows'
-  selections have Jaccard ~0.9, so merge a group of queries' selections and read
-  the KV once. Measured 1.42-1.50x kernel, 1.45x in situ — worth ~80-120 ms, not
-  ~200.
-* **DeltaNet prefill is 7.5% of FMA peak with 1 CTA per SM** — 88.5 KiB of shared
-  memory forces one block per SM, only 128 of the 2048-block grid does work, and
-  `ndv=4` recomputes the `[64][64]` UT and intra matrices 4x. `cp.async`
-  vectorisation alone is measured at 2.82x on sm_120, tiling only 1.37x. Worth
-  ~190 ms.
-* **Clean negatives:** CUDA graphs are worth ~0 on our decode (500 launches x
-  ~2 us of Rust = 1 ms of CPU against a 45 ms step); L2 persistence is useless
-  against a 6.70 GB/token working set; `cudaMemAdvise` does not close the managed
-  memory gap on GB10 (165 vs 241 GB/s), so the existing loader design is right;
-  sm_121 has no wgmma/tcgen05/TMEM, so warp-level `mma.sync` is the only option;
-  `lm_head` is already at 239 GB/s.
+MTP k=1 gives 1.32× on prose. `RadixArk/Qwen4-35B-A3B-Dflash2` drafts 7 tokens
+in one forward of a 0.74 GiB dense model and claims AL 3.0 (greedy) on
+MT-Bench against an NVFP4 target. **Measure its acceptance against our BF16
+target on our own text before integrating** — `docs/RESEARCH-DFLASH2.md` §6
+lists what is unknown, the main one being which tensor is tapped at target
+layers 19/23/27/31/35 (the reference capture was in a private fork). Break-even
+on our cost model is roughly AL ≥ 2.6 at block 4 with replay rollback; a k=1
+verify already costs ~1.2× a decode step and a 5–8-row verify is still cheap
+because the skinny GEMM covers M ≤ 12 and the fused MoE path T ≤ 16.
 
-**Where the research and my own measurement disagree:** it predicts the prefill
-chunk optimum is T~8192 with a 3.5x MoE win. Measured, 4096 was best (1843
-tok/s) and 8192 was worse (1801). At chunk 4096 the MoE stage is 468 ms per call
-= 234 ms per 2048-token equivalent against 280.7 at chunk 2048, so the win is
-1.2x, not 3.5x. Trust the measurement.
+### 0.4 Boot
 
-**The biggest single remaining prefill win is tensor cores in the QSA attention
-kernel.** `k_qsa_attn_part` is FMA with a 5-step `__shfl_xor` reduction per
-(query head, key) pair — **40 dependent shuffles per key**, which is what holds
-it to 1.36 TFLOP/s on 344 GFLOP per chunk. `mma.sync.aligned.m16n8k16` appears
-only in `tenyak_moe.cu` and `tenyak_vision.cu` today. The QK product is a
-`[n_rep=8 queries, 256 dims] x [256 dims, nt keys]` GEMM and the PV product is
-`[queries, keys] x [keys, 256]`, so both are mma-shaped. Converting them should
-be worth 5-10x on 253.6 ms, i.e. ~200 ms of the 1149 ms prefill. This is a real
-rewrite with fragment-layout work, not a tuning pass, and it changes the score
-reduction order — so it needs the two-run drift bound checked, not assumed.
-
-### 0.2 Decode: 50.8 ms/token → target ~32 ms (30+ tok/s)
-
-| stage | ms/token | share | floor | headroom |
-|---|---|---|---|---|
-| other | 16.7 | 32.9% | ~13.5 | 1.2× |
-| moe | 15.4 | 30.4% | ~10.1 | 1.5× |
-| deltanet | 13.9 | 27.4% | ~0.55 | **25×** |
-| qsa indexer | 2.0 | 4.0% | ~0.4 | 5× |
-| ngram upload | 2.0 | 3.9% | ~0.2 | — |
-| qsa attention | 0.7 | 1.4% | 0.19 | done |
-
-**DeltaNet is the decode target**: 30 layers × 4 MiB of fp32 state read and
-written is 120 MB, which is 0.55 ms at 222 GB/s, and it measures 13.9 ms.
-
-### 0.3 Cold boot: 19.9 s → target <10 s
-
-Instrumented split of a cold 67.7 GiB load (12 threads):
-`cudaMalloc 203.0 s, H2D copy 98.7 s, MADV_DONTNEED 0.8 s` — **aggregate over
-threads**, against a 19.9 s wall. `cudaMalloc` is the largest aggregate cost
-because 1338 separate allocations contend on the CUDA allocator.
-
-**Cold boot has ~2× run-to-run variance, which is the first thing to fix.**
-Identical runs of `tools/coldboot 8 "1"` with unchanged code have measured
-**19.9 s, 27.8 s, 36.7 s and 41.2 s**. Until that is understood, no cold-boot
-change can be evaluated from a single sample — and the two experiments below
-were each judged on one, so their verdicts are *inconclusive*, not settled.
-
-Instrumented split of a cold 67.7 GiB load (12 threads):
-`cudaMalloc 203.0 s, H2D copy 98.7 s, MADV_DONTNEED 0.8 s` — **aggregate over
-threads**, against a 19.9 s wall. `cudaMalloc` is the largest aggregate cost
-because 1338 separate allocations contend on the CUDA allocator.
-
-* **Slab allocation (tried, reverted, verdict inconclusive).** Group file-adjacent
-  tensors into runs capped at 256 MiB and promote a run as one `cudaMalloc` plus
-  one `cudaMemcpy`, cutting 1338 allocations to ~270. One run measured 36.7 s
-  against a 19.9 s baseline — but the baseline has since measured 41.2 s on
-  unchanged code, so that comparison does not support a conclusion either way.
-  Aggregate `cudaMalloc` did go *up* (203 s → 269 s), which is the one signal
-  that survives: larger allocations may contend worse on the allocator, not
-  better. Re-measure with repeats before judging. The implementation is in the
-  history; the trap to avoid is a per-tensor offset inside a slab that is not
-  16-byte aligned, which makes `cublasLtMatmul` return
-  `CUBLAS_STATUS_NOT_SUPPORTED` (15) and presents as a mysterious GEMM failure in
-  whatever layer first touches the tensor rather than as an alignment bug.
-* **Caching cuBLASLt descriptors and the resolved algo per (m, n, k) (tried,
-  reverted).** Decode 49.4 → 49.3 ms: noise. And it was actively harmful — the
-  cache was a file-scope `static`, so a plan resolved against one `TyLt` handle
-  was reused with another, and `cublasLtMatmul` rejected it. That verdict stands,
-  because it was a correctness failure, not a timing comparison.
-
-**What is left, unmeasured:**
-
-* **Reduce allocation count without making allocations bigger.** The 1338
-  tensors include many tiny ones (norm weights, biases, `A_log`, `dt_bias`).
-  Merging only *small* tensors into shared buffers keeps the big expert
-  allocations exactly as they are while removing the cheap-but-numerous ones.
-  This is the opposite of the failed experiment and is worth a measurement.
-* **Partial expert residency** would let a 1-token prompt promote ~9 GiB instead
-  of 70. But a worker measured that **`cudaMalloc` on GB10 commits physical RAM
-  eagerly** — a 32 GiB allocation that was never touched still dropped
-  `MemAvailable` by 32.5 GiB and cost 8.9 s. So "allocate the whole tensor, copy
-  only the routed slices" does **not** work; residency has to allocate per
-  slice, not per tensor.
-* **Zero-copy cold start** is the other route: `cudaHostRegister` the weight
-  ranges and serve from mapped host memory (measured 162.8 GB/s vs 221.9 GB/s
-  device), promoting to device in the background. Cold boot would then need only
-  the pages the first token touches, at the cost of ~26% slower decode until the
-  promotion finishes.
-* **Engine construction itself is not free on a cold cache.** One cold run spent
-  23.0 s in `Engine::new` against 0.3–3.4 s on others. That is probably the
-  warmer racing ahead and starving `Engine::new`'s own allocations, since
-  `release_warmer()` is called before `Weights::resolve` — but it is unverified,
-  and it caps any warmer tuning: if construction is sometimes 23 s, no amount of
-  warmer work gets cold boot under 10 s.
-
-**The first thing to do here is make the measurement repeatable.** Run
-`tools/coldboot 8 "1"` five times and report the distribution before changing
-anything; a 2× spread means a single before/after pair proves nothing.
+Cold boot is now disk-bound for anything beyond a short prompt, and warm boot
+is the holder. Remaining: a cold 2048-token first forward is 7.8 s against a
+6.3 s read floor (overlap engine construction with the first reads), and the
+first forward after the holder finished loading once took 7.2 s for 8192
+tokens and did not reproduce — if it is seen again, profile it.
 
 ---
 
@@ -237,21 +91,15 @@ anything; a 2× spread means a single before/after pair proves nothing.
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
 | `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
 | `nvfp4test` | 82 checks |
-| `decodecheck` | 414 checks, **4 known failures** (§9) |
+| `decodecheck` | 414 checks, **3 known failures** (§9) |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
 
 `tools/baseline [fast|real|all]` runs this under the GPU lease.
 
-Measured performance (warm, GPU uncontended, 1 stream, 40 layers):
-
-- 1 stream @64k: prefill **1398 ms / 2048-token chunk (1465 tok/s)**, decode
-  **50.8 ms/token (19.7 tok/s)**
-- decode is now **context-independent** over 1k–64k: 50.9 ms at 1k, 50.8 at 64k
-- cold start, 2048-token prompt **27.0 s**; 8-token prompt **19.9 s**
-- vision tower 640×480 **27.2 ms/image** (was 55.2)
-- state: 61.6 MiB fixed per sequence + 20.62 KiB/token → 2 streams @1M,
-  5 @512k, 10 @256k, 20 @128k, 75 @32k. `memplan --slots 4 --len 524288
-  --tokens 8192` plans **111.0 of 121.7 GiB**.
+Measured performance: see Tier 0 and `docs/BENCH.md` "Current numbers".
+Vision tower 640×480 **27.2 ms/image**. State: 61.6 MiB fixed per sequence +
+20.62 KiB/token → 2 streams @1M, 5 @512k, 10 @256k, 20 @128k, 75 @32k.
+`memplan --slots 4 --len 524288 --tokens 8192` plans **111.0 of 121.7 GiB**.
 
 ---
 
@@ -313,7 +161,9 @@ deliberately evicts *inside* the lease.
 
 ## Tier 1 — gaps against the stated requirements
 
-### 1. Cold boot: 27.0 s → target ~3 s for a first token
+### 1. Cold boot: 27.0 s → target ~3 s for a first token — DONE (3.67 s process wall, 8-token prompt)
+
+*Partial expert residency (per-expert VMM slices, commit 3393d1d) and staged O_DIRECT promotion landed. The text below is the original brief.*
 
 **Why:** "superfast cold-boot load" was an explicit requirement. It is now 3.7×
 better than the 100.1 s this started at, but it is still 27 s.
@@ -425,6 +275,8 @@ third cross-check.
 
 ### 5. Gated DeltaNet: now the largest decode headroom
 
+*Update: done for decode (the recurrence is hidden under PDL; GDN's decode cost is its 2.02 GB of projections). Prefill GDN went 334.7 ms/2048-chunk → 178 ms per 8192-row chunk. The text below is the original brief.*
+
 **Why:** after the QSA rewrites, DeltaNet is 27.4% of decode (13.9 of 50.8 ms)
 and 23.9% of prefill (334.7 of 1398 ms). The decode floor is ~0.55 ms — 30
 layers × 4 MiB of fp32 state read and written at 222 GB/s — so it is ~25× off.
@@ -443,6 +295,8 @@ change identity.
 separate question from speed.
 
 ### 6. Batched MTP: can speculation pay at many streams?
+
+*Update: at batch 1, k=1 now pays 1.32× on prose (replay rollback, in-kernel GDN snapshot, skinny verify GEMMs); the scheduler speculates only while exactly one sequence is live. The table below is the old measurement. Batch > 1 is still unmeasured.*
 
 **Why:** MTP is correct but loses at batch size 1, and the engine's purpose is
 many parallel streams. `speculative_step` takes a **single slot**, so the batch>1

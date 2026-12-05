@@ -145,6 +145,78 @@ start, and deliberately evicts *inside* the exclusive lease: evicting first and
 then waiting for the GPU lets another process warm the cache, which invalidated
 one sweep before it was caught.
 
+## Warm boot: the weight holder
+
+```bash
+tools/gpu ./target/release/tenyak-hold models/qwen4-35b-a3b &   # ~10 s, holds 67.7 GiB
+./target/release/ctxbench models/qwen4-35b-a3b ...               # maps it in ~0.7 s
+kill <holder pid>                                                # by PID, never pkill -f
+```
+
+The holder copies every weight except the n-gram table into one device
+allocation and publishes its CUDA IPC handle in `/dev/shm/tenyak-hold-*`. Any
+engine opening the same model directory imports it read-only. **While it runs,
+67.7 GiB is taken**: an engine with `TENYAK_HOLD=0`, or a second checkpoint, or
+a PyTorch reference, will not fit beside it. Stop it before a cold-boot
+measurement or anything memory-hungry.
+
+## Profiling under PDL
+
+Decode kernels use programmatic dependent launch: each kernel loads its weights
+before `griddepcontrol.wait`, so short kernels hide underneath the next GEMV's
+prefetch. Consequences:
+
+* A stage profile with PDL on attributes time to the wrong kernels. For each
+  kernel's standalone duration profile with `TENYAK_PDL=0`
+  (`tmp/prof/decprof.sh NAME [ENV]`, `tmp/prof/preprof.sh NAME LEN CHUNK [ENV]`;
+  `tmp/prof/marg.py` computes marginal costs).
+* Deleting a small kernel often gives **zero** decode gain with PDL on. Judge a
+  decode change with PDL on; judge where time goes with it off.
+
+## Bit-exactness check for "should be identical" changes
+
+```bash
+git stash; cargo build --release ...
+tools/gpu ./target/release/detcheck models/qwen4-35b-a3b --t 400 --runs 1 --nocap --dump tmp/det_400.bin
+git stash pop; cargo build --release ...
+tools/gpu ./target/release/detcheck models/qwen4-35b-a3b --t 400 --runs 1 --nocap --cmp tmp/det_400.bin
+```
+
+Use T = 1 (decode split), T = 20 (mid path) and T = 400 (pipelined MoE ≥ 256,
+tensor-core QSA ≥ 64). `detcheck`'s engine has a 512-token context, so `--t`
+must be ≤ 512. **`forwardcheck` does not reach the tensor-core QSA path**
+(its prompts are shorter than 64 rows); the QSA self-checks below are how that
+path is validated.
+
+## Knobs
+
+| variable | default | effect |
+|---|---|---|
+| `TENYAK_SPEC_K` | 1 | MTP draft length in the scheduler; 0 = off, max 4 |
+| `TENYAK_MTP_DRAFT_VOCAB` | per-request | force the draft `lm_head` column count |
+| `TENYAK_SPEC_REPLAY` | replay | `forward` undoes a rejected draft with a full trunk forward (slow; control) |
+| `TENYAK_PDL` | on | `0` launches without programmatic dependent launch |
+| `TENYAK_GRAPH_MAX_T` | 64 | largest row count replayed as a CUDA graph |
+| `TENYAK_SKINNY_MAX_M` | 12 | largest M served by the skinny (one-weight-stream) GEMM |
+| `TENYAK_MOE_DECODE_MAX_T` | 16 | largest T on the fused small-T MoE path |
+| `TENYAK_MOE_PIPE_MIN_T` | 256 | smallest T on the pipelined grouped MoE GEMM |
+| `TENYAK_HC_FUSED_MIN_T` | 512 | smallest T on the fused hyper-connection kernels |
+| `TENYAK_HOLD` | on | `0` ignores a running weight holder |
+| `TENYAK_STAGED` | direct | weight promotion: `direct` (O_DIRECT → pinned → DMA), `buffered`, `0` (plain memcpy) |
+| `TENYAK_SLICED` | on | `0` promotes stacked expert tensors whole instead of per expert |
+| `TENYAK_WARM` | 1 | cold-start prefetch strategy (see "Measuring") |
+| `TENYAK_LT_TUNE`, `TENYAK_LT_CACHE` | on | cuBLASLt algorithm autotuning and its plan cache |
+| `TENYAK_QSA_SCORER` | mma | `tiled` / `old` select the CUDA-core indexer scorers |
+| `TENYAK_QSA_MMA_CHUNK` | ~512 blocks | group-split of the tensor-core scorer |
+| `TENYAK_QSA_TC_COMPACT` | on | `0` disables per-warp selection compaction in TC attention |
+| `TENYAK_QSA_SELFCHECK=N` | off | compare indexer selections with the reference scorer; rows that differ get an fp64 exact top-k so you can see which side is right |
+| `TENYAK_QSA_TC_SELFCHECK=N` | off | TC attention, compacted vs uncompacted |
+| `TENYAK_QSA_ATTN_SELFCHECK=N` | off | TC attention vs the FMA `k_qsa_attn` |
+| `TENYAK_GDN_CHUNK2` | on | `0` uses the older GDN chunk kernel |
+
+The QSA attention writes its output over `q` (in place); any self-check that
+re-runs it must copy `q` first.
+
 ## Model facts that are easy to get wrong
 
 * 40 text layers = **30 `linear_attention` (Gated DeltaNet) + 10
@@ -197,7 +269,7 @@ one sweep before it was caught.
 | `mtpcheck` tiny / real | 23/23 each |
 | `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
-| `decodecheck` | 414 checks, **4 known failures** |
+| `decodecheck` | 414 checks, **3 known failures** (`step.7.deltanet.2.{core,norm_out,out}`) |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
 
 `tools/baseline [fast|real|all]` runs this suite under the GPU lease and logs to

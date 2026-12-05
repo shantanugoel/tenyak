@@ -12,6 +12,18 @@ Gated DeltaNet and 10 are Qwen Sparse Attention with a pooled-key indexer, a
 hyper-connections, and an MTP head the reference implementation ignores.
 `docs/DESIGN.md` has the architecture; `docs/BENCH.md` has the measurements.
 
+## Performance (1 stream, BF16, GB10)
+
+| | |
+|---|---|
+| decode, 8k / 64k / 128k context | **32.0 / 33.4 / 34.4 ms/token** (floor ~28.3: 6.6 GB of weights per token) |
+| decode with the MTP head, k=1 (default), prose / code | **24.2 / 24.3 ms/token** (1.32× / 1.31×) |
+| prefill, 8192-token chunks, 8k / 64k / 128k | **4,700 / 4,973 / 4,672 tok/s** |
+| cold boot, 8-token prompt | **3.67 s** process wall |
+| warm boot via `tenyak-hold`, 8-token / 8192-token prompt | **1.61 s / 3.8 s** process wall |
+
+Methods and per-component breakdowns are in `docs/BENCH.md` "Current numbers".
+
 ## Build
 
 ```bash
@@ -70,6 +82,19 @@ tools/gpu ./target/release/tenyak-serve \
   --slots 4 --max-len 524288 --row-budget 8192 --prefill-chunk 2048 \
   --listen 127.0.0.1:8099
 ```
+
+For fast restarts, keep the weights resident in a holder process; every engine
+that opens the same model directory then maps them over CUDA IPC instead of
+reading 67.7 GiB from disk (~0.7 s instead of a cold load):
+
+```bash
+tools/gpu ./target/release/tenyak-hold models/qwen4-35b-a3b &
+```
+
+The holder takes 67.7 GiB while it runs; kill it by PID to release it.
+Speculative decoding with the checkpoint's MTP head is on by default for a
+single live request (`TENYAK_SPEC_K=0` turns it off); every committed token is
+still chosen by the request's own sampler, so the output is unchanged.
 
 OpenAI-compatible: `/v1/chat/completions` (SSE streaming and non-streaming),
 `/v1/completions`, `/v1/models`, `/health`. A request that omits a sampling
