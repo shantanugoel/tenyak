@@ -43,8 +43,10 @@ fn usage() -> ! {
   --model-id NAME           the id /v1/models reports (default: the directory name)
   --slots N                 concurrent sequences (default 4)
   --max-len N               context length per sequence (default 8192)
-  --row-budget N            rows one scheduler step may feed (default 2048)
-  --prefill-chunk N         prompt tokens per sequence per step (default 512)
+  --row-budget N            rows one scheduler step may feed (default 8192)
+  --prefill-chunk N         prompt tokens per sequence per step while other
+                            sequences are decoding (default 1024); with none
+                            decoding a prompt gets the whole row budget
   --vision                  build the vision tower (images still need a processor)
   --vision-max-patches N    patches the tower allocates for (default 4096)
   --default-max-tokens N    when a request does not say (default 512)
@@ -62,8 +64,8 @@ fn parse() -> Args {
         listen: "127.0.0.1:8080".into(),
         slots: 4,
         max_len: 8192,
-        row_budget: 2048,
-        prefill_chunk: 512,
+        row_budget: 8192,
+        prefill_chunk: 1024,
         model_id: String::new(),
         vision: false,
         vision_max_patches: 4096,

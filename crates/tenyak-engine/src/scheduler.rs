@@ -129,7 +129,12 @@ pub struct Scheduler {
     /// Maximum rows one step may feed.  Must not exceed the engine's
     /// `max_tokens`, and must leave room for one row per live slot.
     row_budget: usize,
-    /// Longest prefill chunk a single sequence may contribute to one step.
+    /// Longest prefill chunk a single sequence may contribute to a step that
+    /// also carries decoding sequences.  A step with no decoder gives its whole
+    /// budget to prefill: every call reads all 256 experts of every layer
+    /// (~60 GB) whatever its row count, so a lone prompt fed 512 rows at a time
+    /// re-read the expert weights 4x as often as the 2048-row budget allowed.
+    /// The cap only exists to bound decoders' inter-token latency.
     prefill_chunk: usize,
     pending: VecDeque<Pending>,
     live: Vec<Live>,
@@ -371,6 +376,7 @@ impl Scheduler {
         let mut img_images: Vec<ImageInput> = Vec::new();
 
         let mut budget = self.row_budget;
+        let mut decoders = 0usize;
         for (i, seq) in self.live.iter_mut().enumerate() {
             if seq.finished || seq.is_prefilling() {
                 continue;
@@ -381,7 +387,9 @@ impl Scheduler {
             text_slots.push(seq.slot);
             text_plan.push((i, 1, true));
             budget -= 1;
+            decoders += 1;
         }
+        let chunk_cap = if decoders > 0 { self.prefill_chunk } else { self.row_budget };
 
         for (i, seq) in self.live.iter_mut().enumerate() {
             if seq.finished || !seq.is_prefilling() {
@@ -395,7 +403,7 @@ impl Scheduler {
             // the size of its largest run, so that no image is ever split
             // across two calls.
             let want = if seq.runs.is_empty() {
-                seq.remaining.len().min(self.prefill_chunk).min(budget)
+                seq.remaining.len().min(chunk_cap).min(budget)
             } else {
                 seq.remaining.len().min(budget)
             };

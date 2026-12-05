@@ -38,8 +38,8 @@ cargo test  --release -p tenyak-serve     # 14 unit + 14 sampler integration tes
 | `--model-id NAME` | the directory name | what `/v1/models` reports |
 | `--slots N` | 4 | concurrent sequences |
 | `--max-len N` | 8192 | context per sequence |
-| `--row-budget N` | 2048 | rows one scheduler step may feed |
-| `--prefill-chunk N` | 512 | prompt tokens per sequence per step |
+| `--row-budget N` | 8192 | rows one scheduler step may feed |
+| `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while other sequences are decoding; with none decoding a prompt gets the whole row budget (every call reads all experts, so bigger prefill calls amortise that) |
 | `--vision` | off | build the vision tower |
 | `--vision-max-patches N` | 4096 | patches the tower allocates for |
 | `--default-max-tokens N` | 512 | when a request does not say |
