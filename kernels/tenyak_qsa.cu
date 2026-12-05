@@ -614,7 +614,6 @@ __global__ void k_qsa_score(const bf16 *__restrict__ qk_raw, const bf16 *__restr
     const int lane = tid & 31, warp = tid >> 5;
     const int nwarps = nthreads >> 5;
 
-    const int inv_n = (Hq_idx + 1) & ~1;
     float *q_sh = (float *)smem_raw;
     float *inv_sh = q_sh + (size_t)Hq_idx * D_idx;
 
@@ -1462,7 +1461,6 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     if (compress_ratio % 2 != 0 || rotary_dim % 2 != 0) return -1;
 
     const int threads = 256;
-    const int nwarps = threads / 32;
     const int group_budget = budget / compress_ratio;
     const int npow2_pairs = npow2(group_budget > 0 ? group_budget : 1);
     // the selection sorts `group_budget` keys in shared memory

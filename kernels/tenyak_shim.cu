@@ -123,7 +123,10 @@ extern "C" int ty_stream_sync(void *s) {
     TY_CHECK(cudaStreamSynchronize((cudaStream_t)s));
     return 0;
 }
-extern "C" int ty_device_sync(void) { TY_CHECK(cudaDeviceSynchronize()); }
+extern "C" int ty_device_sync(void) {
+    TY_CHECK(cudaDeviceSynchronize());
+    return 0;
+}
 
 // ------------------------------------------------- zero-copy host mappings
 
@@ -172,7 +175,9 @@ const Vmm &vmm() {
         Vmm v;
         auto get = [](const char *name, void **fn) {
             cudaDriverEntryPointQueryResult q;
-            return cudaGetDriverEntryPoint(name, fn, cudaEnableDefault, &q) == cudaSuccess &&
+            // the cuMem* VMM signatures have not changed since CUDA 10.2;
+            // ask for the 12.0 ABI explicitly (the unversioned lookup is deprecated)
+            return cudaGetDriverEntryPointByVersion(name, fn, 12000, cudaEnableDefault, &q) == cudaSuccess &&
                    q == cudaDriverEntryPointSuccess && *fn != nullptr;
         };
         v.ok = get("cuMemCreate", (void **)&v.create) && get("cuMemRelease", (void **)&v.release) &&

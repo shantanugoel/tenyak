@@ -410,8 +410,7 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_prepass(
     bf16 *sQ = sK + (size_t)C * DKP;              // C * DKP
 
     const int tid = threadIdx.x;
-    const int lane = tid & 31, warp = tid >> 5;
-    const int nwarps = GDN_BLK >> 5;
+    const int lane = tid & 31;
     const int chunk_id = blockIdx.x;
     const int hv = blockIdx.y;
     const int hk = hv / Hpk;
