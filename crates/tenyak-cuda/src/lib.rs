@@ -98,6 +98,7 @@ extern "C" {
 
 pub const MEMCPY_HOST_TO_DEVICE: i32 = 1;
 pub const MEMCPY_DEVICE_TO_HOST: i32 = 2;
+pub const MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
 pub type CudaResult<T> = Result<T, i32>;
 

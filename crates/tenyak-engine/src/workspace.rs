@@ -66,6 +66,11 @@ pub struct Workspace {
     // host -> device inputs
     pub token_ids: DeviceBuf,
     pub positions: DeviceBuf,
+    /// i32 `[T]`: each row's rotary-table row, when [`Workspace::mrope`] is
+    /// set (a sequence that has seen an image); otherwise the rotary rows are
+    /// the positions and this is not read.
+    pub rope_pos: DeviceBuf,
+    pub mrope: std::cell::Cell<bool>,
     pub slots: DeviceBuf,
     /// i32 `[n_groups]` — first row of each sequence group in this call.
     pub group_start: DeviceBuf,
@@ -157,6 +162,8 @@ impl Workspace {
 
             token_ids: b(t * 4, "token_ids")?,
             positions: b(t * 4, "positions")?,
+            rope_pos: b(t * 4, "rope_pos")?,
+            mrope: std::cell::Cell::new(false),
             slots: b(t * 4, "slots")?,
             // at most one group per row
             group_start: b(t * 4, "group_start")?,
@@ -170,6 +177,16 @@ impl Workspace {
         })
     }
 
+    /// The rotary rows the kernels read: [`Workspace::rope_pos`] or the
+    /// positions.
+    pub fn rope_rows(&self) -> *const i32 {
+        if self.mrope.get() {
+            self.rope_pos.as_ptr() as *const i32
+        } else {
+            self.positions.as_ptr() as *const i32
+        }
+    }
+
     pub fn device_bytes(&self) -> usize {
         [
             &self.hidden, &self.normed, &self.mix_w, &self.lowrank, &self.mixed, &self.inj,
@@ -179,7 +196,7 @@ impl Workspace {
             &self.route_w, &self.route_w_bf16, &self.route_idx, &self.expert_out,
             &self.sh_gate, &self.sh_up, &self.sh_out, &self.sh_gate_sig, &self.ple_emb,
             &self.ple_key, &self.ple_val, &self.ple_gated, &self.ple_gated_n,
-            &self.ple_conv_out, &self.token_ids, &self.positions, &self.slots,
+            &self.ple_conv_out, &self.token_ids, &self.positions, &self.rope_pos, &self.slots,
             &self.group_start, &self.group_slot,
             &self.logits, &self.argmax_idx, &self.logits_in, &self.row_idx,
         ]

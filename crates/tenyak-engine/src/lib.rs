@@ -8,6 +8,7 @@ pub mod pick;
 pub mod golden;
 pub mod hc;
 pub mod imageproc;
+pub mod jpeg;
 pub mod profile;
 pub mod rope;
 pub mod scheduler;

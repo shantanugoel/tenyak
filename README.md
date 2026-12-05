@@ -75,6 +75,17 @@ any server started afterwards maps them in under a second. The holder uses
 ./target/release/tenyak-hold models/qwen4-35b-a3b &
 ```
 
+**Images (optional).** Add `--vision` and send PNG or JPEG images as OpenAI
+`image_url` parts with base64 data URLs:
+
+```bash
+./target/release/tenyak-serve --model models/qwen4-35b-a3b --vision
+```
+
+The image processor matches upstream's `pixel_values` bit for bit, M-RoPE
+positions match HF's, and MTP / DFlash2 speculation keeps working after an
+image. Video is not supported.
+
 Useful flags: `--slots N` (concurrent requests, default 4) and `--max-len N`
 (context per request, default 8192). `tenyak-serve --help` lists the rest.
 

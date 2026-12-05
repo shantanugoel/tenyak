@@ -3,11 +3,11 @@
 //! The engine's [`ImageInput`] is *already processed*: one row per patch, each
 //! holding `in_channels * temporal_patch_size * patch_size * patch_size` values
 //! in `(channel, temporal, patch_h, patch_w)` order, plus the `(t, h, w)` patch
-//! grid.  Turning a PNG or a JPEG into that — resize, normalise, patchify — is
-//! the image processor's job, and it is **not implemented here**.
+//! grid.  Turning image bytes into that (decode, resize, normalise, patchify)
+//! is the image processor's job: [`QwenImageProcessor`] does it with
+//! `tenyak_engine::imageproc`, bit-exact with HF's processor.
 //!
-//! What this module fixes is the contract, so the processor can drop in without
-//! anything else moving:
+//! The contract between the server and the processor:
 //!
 //! ```text
 //!   image bytes ──▶ ImageProcessor::process ──▶ ImageInput { pixel_values, grid }
@@ -21,8 +21,8 @@
 //! per merged patch token, and passes the images to the scheduler in prompt
 //! order.
 //!
-//! The default is [`NoImageProcessor`], which refuses with a message that says
-//! exactly what is missing.  The server answers 501 in that case.
+//! Without `--vision` the server uses [`NoImageProcessor`], which refuses with
+//! a message that says exactly what is missing; the server answers 501.
 //!
 //! ## Why the placeholder expansion lives here and not in the processor
 //!
@@ -32,8 +32,10 @@
 //! cannot silently mis-splice an image.
 
 use std::fmt;
+use std::path::Path;
 
 use tenyak_engine::forward::ImageInput;
+use tenyak_engine::imageproc::{decode_image, process_rgb, ImageProcConfig};
 use tenyak_engine::vision::Grid;
 
 /// One image as the client sent it.
@@ -102,6 +104,120 @@ where
 {
     fn process(&self, image: &ImageRequest) -> Result<ImageInput, ImageError> {
         (self.0)(image)
+    }
+}
+
+/// The checkpoint's own processor: decode (PNG, or JPEG with its EXIF
+/// orientation applied, both bit-exact with PIL), `smart_resize`, bicubic resize,
+/// normalise and patchify, bit-exact with HF `Qwen2VLImageProcessorPil`
+/// (see `tenyak_engine::imageproc`).
+///
+/// The configuration comes from the checkpoint's `preprocessor_config.json`,
+/// with one change: `max_pixels` is lowered to what the vision tower was
+/// allocated for (`--vision-max-patches` × `patch_size²`), the same knob as
+/// HF's `size={"longest_edge": ...}`.  A larger image is scaled down to fit
+/// rather than refused; a smaller one is processed exactly as upstream does.
+#[derive(Debug, Clone, Copy)]
+pub struct QwenImageProcessor {
+    pub cfg: ImageProcConfig,
+}
+
+impl QwenImageProcessor {
+    /// Read `<dir>/preprocessor_config.json` (the defaults when it is
+    /// missing) and cap `max_pixels` at `max_patches` patches.
+    pub fn from_model_dir(dir: &Path, max_patches: usize) -> Result<Self, String> {
+        let mut cfg = ImageProcConfig::default();
+        let path = dir.join("preprocessor_config.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let v: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            let u = |k: &str| v.get(k).and_then(|x| x.as_u64());
+            if let Some(x) = u("patch_size") {
+                cfg.patch_size = x as u32;
+            }
+            if let Some(x) = u("temporal_patch_size") {
+                cfg.temporal_patch_size = x as u32;
+            }
+            if let Some(x) = u("merge_size") {
+                cfg.merge_size = x as u32;
+            }
+            let size = v.get("size");
+            if let Some(x) = size.and_then(|s| s.get("shortest_edge")).and_then(|x| x.as_u64()).or(u("min_pixels")) {
+                cfg.min_pixels = x;
+            }
+            if let Some(x) = size.and_then(|s| s.get("longest_edge")).and_then(|x| x.as_u64()).or(u("max_pixels")) {
+                cfg.max_pixels = x;
+            }
+            let triple = |k: &str| -> Option<[f32; 3]> {
+                let a = v.get(k)?.as_array()?;
+                if a.len() != 3 {
+                    return None;
+                }
+                Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32])
+            };
+            if let Some(m) = triple("image_mean") {
+                cfg.image_mean = m;
+            }
+            if let Some(s) = triple("image_std") {
+                cfg.image_std = s;
+            }
+            if let Some(x) = v.get("rescale_factor").and_then(|x| x.as_f64()) {
+                cfg.rescale_factor = x;
+            }
+        }
+        let cap = max_patches as u64 * cfg.patch_size as u64 * cfg.patch_size as u64;
+        cfg.max_pixels = cfg.max_pixels.min(cap);
+        if cfg.max_pixels < cfg.min_pixels {
+            return Err(format!(
+                "the vision tower holds {max_patches} patches ({cap} pixels), fewer than the \
+                 processor's minimum of {} pixels; raise --vision-max-patches",
+                cfg.min_pixels
+            ));
+        }
+        Ok(Self { cfg })
+    }
+}
+
+/// What the bytes are, from their signature (the media type a client sends
+/// is not trusted).
+fn sniff(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "unknown"
+    }
+}
+
+/// One image is decoded at a time: a decode at the pixel limit holds a few GB
+/// of scratch, and the HTTP threads must not be able to stack them up next to
+/// a 67 GB model.
+static DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl ImageProcessor for QwenImageProcessor {
+    fn process(&self, image: &ImageRequest) -> Result<ImageInput, ImageError> {
+        let _one = DECODE.lock().unwrap_or_else(|e| e.into_inner());
+        let rgb = match sniff(&image.bytes) {
+            // PNG eXIf / JPEG EXIF orientation applied, as upstream's loaders do
+            "png" | "jpeg" => decode_image(&image.bytes).map_err(ImageError::Unsupported)?,
+            "unknown" => {
+                return Err(ImageError::Unsupported(
+                    "the bytes are neither PNG nor JPEG; send one of those".into(),
+                ))
+            }
+            other => {
+                return Err(ImageError::Unsupported(format!(
+                    "{other} images are not supported; send PNG or JPEG"
+                )))
+            }
+        };
+        let (pixel_values, grid) = process_rgb(&rgb, &self.cfg).map_err(ImageError::Failed)?;
+        Ok(ImageInput { pixel_values, grid })
     }
 }
 
@@ -300,5 +416,40 @@ mod tests {
         assert!(matches!(err, ImageError::NotConfigured));
         let msg = err.to_string();
         assert!(msg.contains("no image processor is configured"), "{msg}");
+    }
+
+    #[test]
+    fn the_qwen_processor_reads_the_config_and_caps_at_the_tower() {
+        let dir = std::env::temp_dir().join(format!("tenyak-imgproc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("preprocessor_config.json"),
+            r#"{"size": {"longest_edge": 16777216, "shortest_edge": 65536}, "patch_size": 16,
+               "temporal_patch_size": 2, "merge_size": 2, "image_mean": [0.5, 0.5, 0.5],
+               "image_std": [0.25, 0.5, 0.5]}"#,
+        )
+        .unwrap();
+        let p = QwenImageProcessor::from_model_dir(&dir, 4096).unwrap();
+        assert_eq!(p.cfg.max_pixels, 4096 * 256);
+        assert_eq!(p.cfg.min_pixels, 65536);
+        assert_eq!(p.cfg.image_std, [0.25, 0.5, 0.5]);
+        // a tower smaller than the processor's minimum is a configuration error
+        assert!(QwenImageProcessor::from_model_dir(&dir, 100).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+        // no config file: the defaults, capped
+        let p = QwenImageProcessor::from_model_dir(Path::new("/nonexistent"), 8192).unwrap();
+        assert_eq!(p.cfg.max_pixels, 8192 * 256);
+    }
+
+    #[test]
+    fn the_qwen_processor_refuses_what_it_cannot_decode() {
+        let p = QwenImageProcessor::from_model_dir(Path::new("/nonexistent"), 4096).unwrap();
+        let req = |b: &[u8]| ImageRequest { bytes: b.to_vec(), mime: None };
+        assert!(matches!(p.process(&req(b"hello")), Err(ImageError::Unsupported(_))));
+        assert!(matches!(p.process(&req(b"GIF89a....")), Err(ImageError::Unsupported(_))));
+        // a JPEG signature with nothing after it
+        assert!(matches!(p.process(&req(&[0xFF, 0xD8, 0xFF, 0xE0])), Err(ImageError::Unsupported(_))));
+        // a PNG signature with a broken body
+        assert!(p.process(&req(b"\x89PNG\r\n\x1a\n\0\0")).is_err());
     }
 }

@@ -435,6 +435,24 @@ impl Engine {
         hidden: *const c_void,
         t: usize,
     ) -> Result<(), String> {
+        self.mtp_layer_rows_emb(tokens, positions, slots, hidden, t, &[])
+    }
+
+    /// [`Engine::mtp_layer_rows`], with the input embedding of some rows
+    /// taken from the trunk's last forward instead of the token table:
+    /// `(row, trunk_row)` copies row `trunk_row` of the trunk's spliced
+    /// embedding matrix.  That is how an image token reaches the head: its
+    /// embedding is the vision tower's output, not a table row (vLLM's MTP
+    /// takes the target's multimodal embeddings the same way).
+    pub fn mtp_layer_rows_emb(
+        &self,
+        tokens: &[u32],
+        positions: &[usize],
+        slots: &[usize],
+        hidden: *const c_void,
+        t: usize,
+        emb_from: &[(usize, usize)],
+    ) -> Result<(), String> {
         let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
         if t > mtp.ws.max_tokens {
             return Err(format!(
@@ -453,6 +471,9 @@ impl Engine {
 
         let ids: Vec<i32> = tokens.iter().map(|x| *x as i32).collect();
         let pos: Vec<i32> = positions.iter().map(|x| *x as i32).collect();
+        // the head's attention rotates by the trunk's rotary rows (M-RoPE
+        // after an image), as vLLM's MTP does with the target's positions
+        self.set_rope_rows(ws, slots.iter().copied().zip(positions.iter().copied()))?;
         let slots: Vec<i32> = slots.iter().map(|x| *x as i32).collect();
         ws.token_ids.copy_from_host(&ids).map_err(|e| format!("mtp ids: {e}"))?;
         ws.positions.copy_from_host(&pos).map_err(|e| format!("mtp pos: {e}"))?;
@@ -469,6 +490,25 @@ impl Engine {
             h,
         )
         .map_err(|e| format!("mtp embed: {e}"))?;
+        // runs of rows whose embedding comes from the trunk
+        let mut i = 0;
+        while i < emb_from.len() {
+            let mut e = i + 1;
+            while e < emb_from.len() && emb_from[e].0 == emb_from[e - 1].0 + 1 && emb_from[e].1 == emb_from[e - 1].1 + 1 {
+                e += 1;
+            }
+            let (dst, src) = emb_from[i];
+            if dst + (e - i) > t || src + (e - i) > self.ws.max_tokens {
+                return Err("mtp: embedding rows out of range".into());
+            }
+            copy_d2d(
+                s,
+                unsafe { (ws.emb.as_ptr() as *mut u8).add(dst * h * 2) } as *mut c_void,
+                unsafe { (self.ws.emb.as_ptr() as *const u8).add(src * h * 2) } as *const c_void,
+                (e - i) * h * 2,
+            )?;
+            i = e;
+        }
         self.cap("mtp.emb_raw", ws.emb.as_ptr(), t * h);
 
         // the two pre-FC norms: `1 + w`, the hidden one over all hc*hidden
@@ -1174,6 +1214,8 @@ impl Engine {
             p: usize,
             tok: u32,
             src: usize,
+            /// The next token is a row of the same forward (not the sampled one).
+            next_in_call: bool,
         }
         let mut rows: Vec<Row> = Vec::new();
         for &(slot, tokens, next) in items {
@@ -1198,7 +1240,7 @@ impl Engine {
             let off = self.last_off[slot];
             for q in head..b {
                 let tok = if q + 1 == b { next } else { tokens[q - a + 1] };
-                rows.push(Row { slot, p: q, tok, src: off + q - a });
+                rows.push(Row { slot, p: q, tok, src: off + q - a, next_in_call: q + 1 < b });
             }
         }
         if rows.is_empty() {
@@ -1240,7 +1282,18 @@ impl Engine {
                 }
                 dst as *const c_void
             };
-            self.mtp_layer_rows(&toks, &positions, &slots, hidden, n)?;
+            // a row whose next token is an image placeholder inside this
+            // forward takes that row's spliced (vision) embedding
+            let emb_from: Vec<(usize, usize)> = match self.image_token_id {
+                Some(img) => part
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.tok as u64 == img && r.next_in_call)
+                    .map(|(j, r)| (j, r.src + 1))
+                    .collect(),
+                None => Vec::new(),
+            };
+            self.mtp_layer_rows_emb(&toks, &positions, &slots, hidden, n, &emb_from)?;
             // per slot: keep its last row's outputs and bookkeeping
             let mtp = self.mtp.as_mut().unwrap();
             for (j, r) in part.iter().enumerate() {

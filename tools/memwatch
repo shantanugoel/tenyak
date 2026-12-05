@@ -1,0 +1,15 @@
+#!/bin/bash
+# Run "$@", kill it (and its children) if MemAvailable drops below 12 GiB, and
+# log the lowest MemAvailable seen. The box has no swap: an OOM kills whatever
+# the kernel picks, so a run that is about to exhaust memory is stopped first.
+"$@" & P=$!
+min=999999
+while kill -0 $P 2>/dev/null; do
+  a=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
+  [ $a -lt $min ] && min=$a
+  if [ $a -lt 12 ]; then echo "WATCHDOG: avail ${a}G, killing"; pkill -9 -P $P; kill -9 $P; fi
+  sleep 0.2
+done
+wait $P; rc=$?
+echo "min_avail=${min}G rc=$rc"
+exit $rc

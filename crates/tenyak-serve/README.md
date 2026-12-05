@@ -40,8 +40,8 @@ cargo test  --release -p tenyak-serve     # 14 unit + 14 sampler integration tes
 | `--max-len N` | 8192 | context per sequence |
 | `--row-budget N` | 8192 | rows one scheduler step may feed |
 | `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while other sequences are decoding; with none decoding a prompt gets the whole row budget (every call reads all experts, so bigger prefill calls amortise that) |
-| `--vision` | off | build the vision tower |
-| `--vision-max-patches N` | 4096 | patches the tower allocates for |
+| `--vision` | off | build the vision tower and accept PNG/JPEG `image_url` parts |
+| `--vision-max-patches N` | 4096 | patches the tower allocates for; a larger image is scaled down to fit |
 | `--default-max-tokens N` | 512 | when a request does not say |
 | `--max-max-tokens N` | 4096 | above this a request is refused, not clamped |
 | `--max-conns N` | 64 | concurrent connections |
@@ -54,7 +54,7 @@ weights are mapped; the first token also pays the cold weight stream.
 * `GET /health` — `{status, model, active_requests, steps, rows, failed_requests}`
 * `GET /v1/models`
 * `POST /v1/chat/completions` — streaming (SSE) and non-streaming; OpenAI
-  `image_url` content parts with base64 data URLs
+  `image_url` content parts with base64 data URLs (PNG or JPEG, with `--vision`)
 * `POST /v1/completions` — a string prompt or an array of token ids
 
 Honoured: `temperature`, `top_p`, `top_k`, `max_tokens` /
@@ -155,14 +155,25 @@ pub trait ImageProcessor: Send + Sync {
 `ImageRequest` is the base64-decoded file bytes plus the media type from the
 data URL; `ImageInput` is the engine's pre-processed `pixel_values` in
 `(channel, temporal, patch_h, patch_w)` order plus the `(t, h, w)` patch grid.
-The default is `NoImageProcessor`, which answers
-`ImageError::NotConfigured` and a message naming the gap; the server turns that
-into a 501.
+With `--vision` the server uses `QwenImageProcessor`, which reads the
+checkpoint's `preprocessor_config.json` (pixel bounds, patch/merge sizes,
+mean/std) and caps the pixel budget at `--vision-max-patches`. It sniffs the
+bytes rather than trusting the media type, decodes PNG or JPEG
+(`tenyak_engine::imageproc` / `tenyak_engine::jpeg`), applies EXIF orientation
+(JPEG `APP1`, PNG `eXIf`),
+refuses anything over Pillow's 178,956,970-pixel bomb limit before allocating
+(and a PNG whose deflate stream inflates past what the image needs), decodes one
+image at a time, and resizes and normalises exactly like upstream's processor: `pixel_values` are
+bit-identical to HF's (the JPEG decoder is a port of libjpeg-turbo, bit-exact
+against Pillow on 223 files including progressive, restart-marker, grayscale,
+every chroma subsampling and every EXIF orientation). GIF, WebP and anything
+else are refused with a 400. Without `--vision` it is `NoImageProcessor`, which
+answers `ImageError::NotConfigured`; the server turns that into a 501.
 
-To plug the real processor in, implement the trait (or wrap a closure in
-`FnImageProcessor`) and pass it to `Api::new` in `src/bin/tenyak-serve.rs`.
-Nothing else moves: the server already decodes the data URL, calls the
-processor, expands the prompt's single `<|image_pad|>` placeholder into one
+Another processor can be plugged in by implementing the trait (or wrapping a
+closure in `FnImageProcessor`) and passing it to `Api::new` in
+`src/bin/tenyak-serve.rs`. Nothing else moves: the server decodes the data URL,
+calls the processor, expands the prompt's single `<|image_pad|>` placeholder into one
 placeholder per merged patch token, and hands the images to
 `Scheduler::submit_with` in prompt order.  The engine re-derives the merged
 token count and rejects a mismatch, so a wrong grid fails loudly instead of
@@ -170,7 +181,7 @@ mis-splicing.
 
 ## What is not here
 
-* No image processor (see above).
+* No video, and images only as base64 data URLs (no `http(s)` fetching); GIF and
+  WebP are refused.
 * No `n > 1`, no logprobs, no logit bias, no structured output.
 * No chunked *request* bodies, no TLS, no HTTP/2 — this is a local server.
-* No MTP / speculative decoding in the serve path.

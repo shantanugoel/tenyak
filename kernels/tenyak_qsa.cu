@@ -340,11 +340,13 @@ __global__ void k_qsa_pool(const bf16 *__restrict__ qk_raw, const bf16 *__restri
                             bf16 *__restrict__ idx_k_cache, const int *__restrict__ row_begin,
                             const int *__restrict__ row_len, const int *__restrict__ p0,
                             const int *__restrict__ idx_ngroups,
-                            const int *__restrict__ idx_tail_len, int Hq_idx, int Hkv_idx,
+                            const int *__restrict__ idx_tail_len,
+                            const int *__restrict__ rpos, const int *__restrict__ idx_tail_pos,
+                            int Hq_idx, int Hkv_idx,
                             int D_idx, int rotary_dim, int compress_ratio, int max_groups,
                             float eps) {
     pdl_trigger();
-    pdl_wait_launder(qk_raw, k_norm_w, cos_tab, sin_tab, idx_tail_k, idx_k_cache, row_begin, row_len, p0, idx_ngroups, idx_tail_len);
+    pdl_wait_launder(qk_raw, k_norm_w, cos_tab, sin_tab, idx_tail_k, idx_k_cache, row_begin, row_len, p0, idx_ngroups, idx_tail_len, rpos, idx_tail_pos);
     extern __shared__ char smem_raw[];
     const int slot_id = blockIdx.y;
     const int ng = idx_ngroups[slot_id];
@@ -412,11 +414,16 @@ __global__ void k_qsa_pool(const bf16 *__restrict__ qk_raw, const bf16 *__restri
     }
     __syncthreads();
 
-    // --- RoPE with the group-start position (rank == position) ---
+    // --- RoPE with the group-start token's rotary row ---
+    // That row is the group start's position for text; under M-RoPE (after an
+    // image) it is whatever row the forward gave that token, which the tail
+    // keeps for a group that started in an earlier call.
     const int half = rotary_dim >> 1;
     const int gpos = g * compress_ratio;
-    const float *cs = cos_tab + (size_t)gpos * rotary_dim;
-    const float *sn = sin_tab + (size_t)gpos * rotary_dim;
+    const int grow = gpos < p_first ? idx_tail_pos[(size_t)slot_id * compress_ratio + (gpos - ng * compress_ratio)]
+                                    : rpos[rb + (gpos - p_first)];
+    const float *cs = cos_tab + (size_t)grow * rotary_dim;
+    const float *sn = sin_tab + (size_t)grow * rotary_dim;
     for (int d = tid; d < D_idx; d += nthreads) {
         if (d >= rotary_dim) {
             m_sh[d] = to_f(n_sh[d]);
@@ -446,9 +453,10 @@ __global__ void k_qsa_tail_update(const bf16 *__restrict__ qk_raw,
                                   int *__restrict__ idx_tail_pos, int *__restrict__ idx_tail_len,
                                   int *__restrict__ idx_ngroups, const int *__restrict__ row_begin,
                                   const int *__restrict__ row_len, const int *__restrict__ p0,
+                                  const int *__restrict__ rpos,
                                   int Hq_idx, int Hkv_idx, int D_idx, int compress_ratio) {
     pdl_trigger();
-    pdl_wait_launder(qk_raw, idx_tail_k, idx_tail_pos, idx_tail_len, idx_ngroups, row_begin, row_len, p0);
+    pdl_wait_launder(qk_raw, idx_tail_k, idx_tail_pos, idx_tail_len, idx_ngroups, row_begin, row_len, p0, rpos);
     const int slot_id = blockIdx.x;
     const int rb = row_begin[slot_id];
     const int rl = row_len[slot_id];
@@ -475,8 +483,15 @@ __global__ void k_qsa_tail_update(const bf16 *__restrict__ qk_raw,
             src = k_base + (size_t)(rb + (p - p_first)) * qkv_dim;
         idx_tail_k[((size_t)slot_id * compress_ratio + j) * D_idx + d] = src[d];
     }
-    for (int j = threadIdx.x; j < new_len; j += blockDim.x)
-        idx_tail_pos[(size_t)slot_id * compress_ratio + j] = new_ng * compress_ratio + j;
+    // the rotary row of each tail token (its position for text): the pool
+    // reads the first one when the group completes.  A tail token from an
+    // earlier call stays at its own index (new_ng == ng then), so in place is
+    // safe.
+    for (int j = threadIdx.x; j < new_len; j += blockDim.x) {
+        const int p = new_ng * compress_ratio + j;
+        if (p >= p_first)
+            idx_tail_pos[(size_t)slot_id * compress_ratio + j] = rpos[rb + (p - p_first)];
+    }
     if (threadIdx.x == 0) {
         idx_tail_len[slot_id] = new_len;
         idx_ngroups[slot_id] = new_ng;
@@ -601,11 +616,12 @@ __global__ void k_qsa_score(const bf16 *__restrict__ qk_raw, const bf16 *__restr
                             const bf16 *__restrict__ idx_k_cache,
                             const float *__restrict__ cos_tab,
                             const float *__restrict__ sin_tab, const int *__restrict__ slot,
-                            const int *__restrict__ pos, float *__restrict__ scores,
+                            const int *__restrict__ pos, const int *__restrict__ rpos,
+                            float *__restrict__ scores,
                             int T, int Hq_idx, int Hkv_idx, int D_idx, int rotary_dim,
                             int compress_ratio, int max_groups, int nchunks, float eps) {
     pdl_trigger();
-    pdl_wait_launder(qk_raw, q_norm_w, idx_k_cache, cos_tab, sin_tab, slot, pos, scores);
+    pdl_wait_launder(qk_raw, q_norm_w, idx_k_cache, cos_tab, sin_tab, slot, pos, rpos, scores);
     extern __shared__ char smem_raw[];
     const int t = blockIdx.x;
     const int chunk_id = blockIdx.y;
@@ -619,7 +635,7 @@ __global__ void k_qsa_score(const bf16 *__restrict__ qk_raw, const bf16 *__restr
 
     const int s = slot[t];
     const int p = pos[t];
-    qsa_prepare_query(qk_raw, q_norm_w, cos_tab, sin_tab, q_sh, inv_sh, t, p, Hq_idx, D_idx,
+    qsa_prepare_query(qk_raw, q_norm_w, cos_tab, sin_tab, q_sh, inv_sh, t, rpos[t], Hq_idx, D_idx,
                       rotary_dim, eps, tid, lane, warp, nwarps);
 
     int cg = (p + 1) / compress_ratio;
@@ -752,8 +768,8 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
     const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
     const bf16 *__restrict__ idx_k_cache, const float *__restrict__ cos_tab,
     const float *__restrict__ sin_tab, const int *__restrict__ slot,
-    const int *__restrict__ pos, float *__restrict__ scores, int T, int D_idx,
-    int rotary_dim, int compress_ratio, int max_groups, int nchunks, float eps) {
+    const int *__restrict__ pos, const int *__restrict__ rpos, float *__restrict__ scores,
+    int T, int D_idx, int rotary_dim, int compress_ratio, int max_groups, int nchunks, float eps) {
     constexpr int NW = 8;
     constexpr int NT = NW * 32;
     constexpr int BQ = NW * QP;
@@ -795,7 +811,7 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
         if (c > cgmax) cgmax = c;
         srow[i] = slot[t];
         tiled[i] = (srow[i] == s_blk);
-        qsa_prepare_query_warp(qk_raw, q_norm_w, cos_tab, sin_tab, q_sh_w, t, p, HQ, D_idx,
+        qsa_prepare_query_warp(qk_raw, q_norm_w, cos_tab, sin_tab, q_sh_w, t, rpos[t], HQ, D_idx,
                                rotary_dim, eps, lane);
 #pragma unroll
         for (int h = 0; h < HQ; ++h)
@@ -928,10 +944,10 @@ __device__ __forceinline__ void qsm_cp16(void *dst, const void *src, bool valid)
 __global__ __launch_bounds__(QSM_HQ * 32) void k_qsa_prep_q(
     const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
     const float *__restrict__ cos_tab, const float *__restrict__ sin_tab,
-    const int *__restrict__ pos, bf16 *__restrict__ qprep, int T, int rotary_dim, float eps) {
+    const int *__restrict__ rpos, bf16 *__restrict__ qprep, int T, int rotary_dim, float eps) {
     __shared__ bf16 sh[QSM_HQ][QSM_D];
     pdl_trigger();
-    pdl_wait_launder(qk_raw, q_norm_w, cos_tab, sin_tab, pos, qprep);
+    pdl_wait_launder(qk_raw, q_norm_w, cos_tab, sin_tab, rpos, qprep);
     const int t = blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (t >= T) return;
     const bf16 *row = qk_raw + (size_t)t * (QSM_HQ + 1) * QSM_D + (size_t)h * QSM_D;
@@ -949,7 +965,7 @@ __global__ __launch_bounds__(QSM_HQ * 32) void k_qsa_prep_q(
     }
     __syncwarp();
     const int half = rotary_dim >> 1;
-    const int p = pos[t];
+    const int p = rpos[t];
     const float *cs = cos_tab + (size_t)p * rotary_dim;
     const float *sn = sin_tab + (size_t)p * rotary_dim;
     for (int i = lane; i < half; i += 32) {
@@ -1449,6 +1465,7 @@ extern "C" int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *by
 extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
                                const void *k_norm_w, const float *cos_tab,
                                const float *sin_tab, const int *slot, const int *pos,
+                               const int *rope_pos,
                                void *idx_k_cache, void *idx_tail_k, int *idx_tail_pos,
                                int *idx_tail_len, int *idx_ngroups, int *out_idx,
                                void *workspace, size_t workspace_bytes, int T, int S,
@@ -1457,6 +1474,8 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
                                void *stream) {
     if (T <= 0) return 0;
     if (Hkv_idx != 1) return -1; // upstream squeezes the single indexer kv head
+    // rotary rows: the positions, unless the caller has M-RoPE rows
+    const int *rpos = rope_pos ? rope_pos : pos;
     if (D_idx % 32 != 0) return -1;
     if (compress_ratio % 2 != 0 || rotary_dim % 2 != 0) return -1;
 
@@ -1499,12 +1518,12 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     dim3 pgrid(max_g, S);
     launch_pdl(k_qsa_pool, dim3(pgrid), dim3(threads), pool_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)k_norm_w, cos_tab, sin_tab,
         (const bf16 *)idx_tail_k, (bf16 *)idx_k_cache, row_begin, row_len, p0, idx_ngroups,
-        idx_tail_len, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio, max_groups, eps);
+        idx_tail_len, rpos, (const int *)idx_tail_pos, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio, max_groups, eps);
     TY_CHECK(cudaGetLastError());
 
     launch_pdl(k_qsa_tail_update, dim3(S), dim3(256), 0, (cudaStream_t)(st), (const bf16 *)qk_raw, (bf16 *)idx_tail_k,
                                          idx_tail_pos, idx_tail_len, idx_ngroups, row_begin,
-                                         row_len, p0, Hq_idx, Hkv_idx, D_idx, compress_ratio);
+                                         row_len, p0, rpos, Hq_idx, Hkv_idx, D_idx, compress_ratio);
     TY_CHECK(cudaGetLastError());
 
     if (qsa_timing) cudaEventRecord(ev1, st);
@@ -1579,7 +1598,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             ref_idx = nullptr;
         } else {
             launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
-                sin_tab, slot, pos, ref_scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
+                sin_tab, slot, pos, rpos, ref_scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
                 compress_ratio, max_groups, nchunks, eps);
             TY_CHECK(cudaGetLastError());
             k_qsa_select_bsearch<<<T, threads, sel_smem, st>>>(
@@ -1621,7 +1640,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         }
         bf16 *qprep = (bf16 *)((char *)workspace + ty_qsa_qprep_offset(T, S, max_groups));
         launch_pdl(k_qsa_prep_q, dim3(T), dim3(QSM_HQ * 32), 0, (cudaStream_t)(st),
-                   (const bf16 *)qk_raw, (const bf16 *)q_norm_w, cos_tab, sin_tab, pos, qprep, T,
+                   (const bf16 *)qk_raw, (const bf16 *)q_norm_w, cos_tab, sin_tab, rpos, qprep, T,
                    rotary_dim, eps);
         TY_CHECK(cudaGetLastError());
         launch_pdl(k_qsa_score_mma, dim3(nq, mchunk), dim3(128), msmem, (cudaStream_t)(st),
@@ -1630,7 +1649,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         TY_CHECK(cudaGetLastError());
     } else if (!tiled_ok) {
         launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
-            sin_tab, slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio,
+            sin_tab, slot, pos, rpos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio,
             max_groups, nchunks, eps);
         TY_CHECK(cudaGetLastError());
     } else {
@@ -1656,7 +1675,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
 #define TY_QSA_TILED(HQ_, VD_)                                                            \
     k_qsa_score_tiled<HQ_, VD_, 4><<<tgrid, threads, tiled_smem, st>>>(                   \
         (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,  \
-        sin_tab, slot, pos, scores, T, D_idx, rotary_dim, compress_ratio, max_groups,      \
+        sin_tab, slot, pos, rpos, scores, T, D_idx, rotary_dim, compress_ratio, max_groups, \
         tchunk, eps)
 
         const int vd = D_idx / 32;
@@ -1701,7 +1720,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             TY_CHECK(cudaGetLastError());
         } else {
             launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
-                sin_tab, slot, pos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
+                sin_tab, slot, pos, rpos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
                 compress_ratio, max_groups, nchunks, eps);
             TY_CHECK(cudaGetLastError());
         }

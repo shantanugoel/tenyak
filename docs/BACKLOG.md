@@ -280,10 +280,26 @@ default path. A request that omits a sampling parameter now gets the
 checkpoint's own `generation_config.json` defaults (`temperature 1.0, top_k 20,
 top_p 0.95`) rather than OpenAI's.
 
-**Still open:** no end-to-end VQA has been decoded on the real checkpoint. The
-tower is verified stage by stage, the splice is verified (`visionfwd` 300/300),
-the processor is bit-exact, and the server has the seam — but nothing has run an
-image through all of it and produced text.
+**Images end to end: DONE.** `tenyak-serve --vision` accepts PNG and JPEG
+(`QwenImageProcessor`; the JPEG decoder is a libjpeg-turbo port, 223/223 files
+bit-identical to Pillow, EXIF orientation applied). Image rows get M-RoPE
+positions (they were plain positions before, which moved logits: mean |Δlogit|
+vs HF bf16 0.63 → 0.50; text prompts sit at 0.19–0.22 and image prompts are
+simply more sensitive — injecting HF's own vision stream does not lower it).
+`mmcheck` checks the whole path against HF: `pixel_values` bit-identical,
+rotary rows equal to `get_rope_index`, 48/48 greedy tokens identical. The MTP
+head now stays synced across image calls (image rows go through the head; a row
+whose next token is an image placeholder takes the spliced vision embedding),
+so image requests get MTP and DFlash2 speculation, exactly (`mmcheck --spec`).
+
+PNG `eXIf` orientation is applied too, and both decoders refuse an image over
+Pillow's bomb limit (178,956,970 pixels) before allocating; the PNG inflater
+also stops at the bytes the image needs (a zlib bomb). The server decodes one
+image at a time.
+
+**Still open:** video (`pixel_values_videos`, temporal patches, T-axis M-RoPE);
+`http(s)` image URLs; GIF/WebP; orientation kept only in a PNG "Raw profile
+type exif" text chunk.
 
 ---
 

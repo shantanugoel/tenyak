@@ -1,0 +1,88 @@
+{
+  "commit": "689e45b8a5feda1bcfdf3b280e0ef69dcb3c624f",
+  "dirty": true,
+  "recorded": "2026-12-05T22:40:00",
+  "note": "BF16, DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline`.",
+  "metrics": {
+    "cold_first_s": {
+      "value": 2.4357,
+      "higher_is_better": false,
+      "tol_pct": 12.0
+    },
+    "cold_resident_s": {
+      "value": 8.07,
+      "higher_is_better": false,
+      "tol_pct": 12.0
+    },
+    "decode_64k_ms": {
+      "value": 32.884,
+      "higher_is_better": false,
+      "tol_pct": 2.0
+    },
+    "decode_8k_ms": {
+      "value": 32.069,
+      "higher_is_better": false,
+      "tol_pct": 2.0
+    },
+    "multi_1x_dflash_tps": {
+      "value": 46.83,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "multi_1x_mtp_tps": {
+      "value": 43.1,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "multi_1x_plain_tps": {
+      "value": 31.76,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "multi_2x_dflash_tps": {
+      "value": 75.02,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "multi_2x_mtp_tps": {
+      "value": 64.28,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "multi_2x_plain_tps": {
+      "value": 48.45,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "multi_4x_dflash_tps": {
+      "value": 81.41,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "multi_4x_mtp_tps": {
+      "value": 77.43,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "multi_4x_plain_tps": {
+      "value": 68.31,
+      "higher_is_better": true,
+      "tol_pct": 3.0
+    },
+    "prefill_64k_tps": {
+      "value": 5331.2,
+      "higher_is_better": true,
+      "tol_pct": 2.5
+    },
+    "prefill_8k_tps": {
+      "value": 5392.6,
+      "higher_is_better": true,
+      "tol_pct": 2.5
+    },
+    "warm_first_s": {
+      "value": 1.5,
+      "higher_is_better": false,
+      "tol_pct": 15.0
+    }
+  }
+}

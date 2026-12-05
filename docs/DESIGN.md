@@ -123,8 +123,21 @@ applied to the attention output before `o_proj`.
 **mRoPE.** `partial_rotary_factor = 0.25` → 64 rotary dims of 256, θ=1e7,
 `mrope_section = [11,11,10]`, **interleaved** recomposition (H and W
 frequencies are strided into the T frequencies every 3rd slot). For text-only
-input all three position rows are equal, so this collapses to plain RoPE — but
-the interleaving must still be implemented for image/video later.
+input all three position rows are equal, so this collapses to plain RoPE and the
+engine uses the plain table. An image's merged token `k` (grid `lh × lw`,
+starting at rotary position `s`) gets `(s + k/(lh·lw), s + (k/lw) % lh, s + k % lw)`,
+and the text after it continues at `s + max(lh, lw)`. The engine keeps a
+per-row *rotary* row (`ws.rope_pos`) separate from the KV row (`positions`):
+text rows map to the plain table at `row + delta`, image rows to a pool
+after the plain table, filled by `plan_image_rope` when the image is prefilled.
+The pool is shared by the slots, starts with room for one largest image per
+slot (4 × 1024 rows = 2 MiB by default), takes first fit among the live
+images' rows, and doubles (re-capturing graphs) only when more image tokens
+are live at once; a sequence's rows are freed when its slot is reused. Attention, the QSA indexer (which also stores the
+rotary row of each pooled group's start) and the MTP head all read the rotary
+row. `TENYAK_MROPE=0` turns this off (plain positions for image rows), for
+measuring what it buys: mean |Δlogit| against HF bf16 is 0.50 with it, 0.63
+without.
 
 **n-gram PLE at layer 2.** 16 hash heads. For n ∈ {2,3}:
 `mixed = t0*m0 ^ t1*m1 [^ t2*m2]` in u64, then `row = mixed % prime_h + offset_h`,

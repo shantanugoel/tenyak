@@ -155,6 +155,7 @@ extern "C" {
         sin_tab: *const f32,
         slot: *const c_int,
         pos: *const c_int,
+        rope_pos: *const c_int,
         idx_k_cache: *mut c_void,
         idx_tail_k: *mut c_void,
         idx_tail_pos: *mut c_int,
@@ -550,6 +551,7 @@ pub fn qsa_indexer(
     sin_tab: *const f32,
     slot: *const i32,
     pos: *const i32,
+    rope_pos: *const i32,
     idx_k_cache: *mut c_void,
     idx_tail_k: *mut c_void,
     idx_tail_pos: *mut i32,
@@ -571,7 +573,7 @@ pub fn qsa_indexer(
 ) -> CudaResult<()> {
     check(unsafe {
         ty_qsa_indexer(
-            qk_raw, q_norm_w, k_norm_w, cos_tab, sin_tab, slot, pos, idx_k_cache, idx_tail_k,
+            qk_raw, q_norm_w, k_norm_w, cos_tab, sin_tab, slot, pos, rope_pos, idx_k_cache, idx_tail_k,
             idx_tail_pos, idx_tail_len, idx_ngroups, out_idx, workspace, workspace_bytes,
             t as c_int, slots as c_int, max_groups as c_int, hq_idx as c_int, hkv_idx as c_int,
             d_idx as c_int, rotary_dim as c_int, budget as c_int, compress_ratio as c_int, eps,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use tenyak_serve::api::{Api, ModelDefaults};
 use tenyak_serve::http::Server;
-use tenyak_serve::images::NoImageProcessor;
+use tenyak_serve::images::{ImageProcessor, NoImageProcessor, QwenImageProcessor};
 use tenyak_serve::worker::{self, EngineConfig};
 use tenyak_model::Config;
 use tenyak_tokenizer::Tokenizer;
@@ -47,8 +47,9 @@ fn usage() -> ! {
   --prefill-chunk N         prompt tokens per sequence per step while other
                             sequences are decoding (default 1024); with none
                             decoding a prompt gets the whole row budget
-  --vision                  build the vision tower (images still need a processor)
-  --vision-max-patches N    patches the tower allocates for (default 4096)
+  --vision                  build the vision tower and accept PNG/JPEG image_url parts
+  --vision-max-patches N    patches the tower allocates for (default 4096); a
+                            larger image is scaled down to fit
   --default-max-tokens N    when a request does not say (default 512)
   --max-max-tokens N        upper bound on max_tokens (default 4096)
   --max-conns N             concurrent connections (default 64)"
@@ -166,7 +167,20 @@ fn main() {
         info.has_vision
     );
 
-    let mut api = Api::new(handle, tok, a.model_id.clone(), Arc::new(NoImageProcessor));
+    let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {
+        let p = QwenImageProcessor::from_model_dir(&a.model, a.vision_max_patches).unwrap_or_else(|e| {
+            eprintln!("image processor: {e}");
+            std::process::exit(1);
+        });
+        let d = format!(
+            "PNG/JPEG, {}..{} pixels, patch {}",
+            p.cfg.min_pixels, p.cfg.max_pixels, p.cfg.patch_size
+        );
+        (Arc::new(p), d)
+    } else {
+        (Arc::new(NoImageProcessor), "none".to_string())
+    };
+    let mut api = Api::new(handle, tok, a.model_id.clone(), processor);
     api.image_token_id = cfg.image_token_id.map(|t| t as u32);
     api.spatial_merge = cfg
         .vision_config
@@ -194,7 +208,7 @@ fn main() {
         std::process::exit(1);
     });
     eprintln!(
-        "listening on http://{} as model {:?} (image processor: none)",
+        "listening on http://{} as model {:?} (image processor: {proc_desc})",
         server.local_addr().map(|a| a.to_string()).unwrap_or_default(),
         a.model_id
     );

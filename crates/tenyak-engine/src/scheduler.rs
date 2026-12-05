@@ -57,8 +57,8 @@ struct Live {
     prompt_len: usize,
     /// Whether the MTP head has seen every row of this sequence, so a
     /// speculative step may draft from it.  The head is filled after every
-    /// call (before the next forward overwrites the trunk's hidden states); a
-    /// call with images leaves it behind for good.
+    /// call (before the next forward overwrites the trunk's hidden states),
+    /// image rows included.
     head_synced: bool,
     /// Running share of this sequence's tokens (prompt and output) whose id
     /// is at or past `DRAFT_PREFIX`; see [`Scheduler::draft_cols`].
@@ -768,18 +768,14 @@ impl Scheduler {
     ) -> Result<(), String> {
         let mut logits = self.engine.forward_batch_with_images(tokens, slots, images)?;
         // Keep every sequence's MTP head in step with the trunk (the fill
-        // runs before the next forward); a call with images leaves its
-        // sequences' heads behind for good.
+        // runs before the next forward).  Image rows go through the head too:
+        // their embeddings are read from this forward's spliced input, so
+        // speculation carries on after an image.
         let mut sync_after: Vec<(usize, usize, usize)> = Vec::new();
         let mut off = 0usize;
         for &(i, rows, _) in plan {
-            let seq = &mut self.live[i];
-            if seq.head_synced {
-                if images.is_empty() {
-                    sync_after.push((i, off, rows));
-                } else {
-                    seq.head_synced = false;
-                }
+            if self.live[i].head_synced {
+                sync_after.push((i, off, rows));
             }
             off += rows;
         }

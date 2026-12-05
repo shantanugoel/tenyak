@@ -87,6 +87,21 @@ struct GraphKey {
     nrows: usize,
     /// Whether the pass records its stateful inputs (a speculative verify).
     rec: bool,
+    /// Whether the rotary rows come from `rope_pos` (M-RoPE after an image)
+    /// rather than the positions: the kernels are given a different pointer.
+    mrope: bool,
+}
+
+/// One image in a sequence, for M-RoPE: its placeholder rows `start..end`
+/// have their own rotary rows, and every text row after it sits at
+/// `row + delta_after` (upstream's `get_rope_index`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MropeSpan {
+    pub start: usize,
+    pub end: usize,
+    pub delta_after: i64,
+    /// where this image's rows sit in the rotary table's image pool
+    pub off: usize,
 }
 
 /// One image handed to a forward call.
@@ -174,6 +189,14 @@ pub struct Engine {
     /// Per slot: the row of the last forward's output where its rows start
     /// (its group's offset in that call's batch).
     pub last_off: Vec<usize>,
+    /// M-RoPE: each slot's image spans, in row order.  Empty for a text-only
+    /// sequence, whose rotary rows are its positions.
+    pub(crate) mrope_spans: Vec<Vec<MropeSpan>>,
+    /// First row of the rotary table's image region (`slots * max_len` rows
+    /// after the plain table); 0 until [`Engine::enable_vision`].
+    img_rope_base: usize,
+    /// rows in the image pool after `img_rope_base` (grows on demand)
+    img_rope_cap: usize,
     /// The buffer a speculative step's state snapshots are taken in, one
     /// `snap_seg` bytes apart per sequence of the verify.  It is allocated
     /// once (and grown when a verify carries more sequences): `cudaMalloc`/
@@ -187,7 +210,7 @@ pub struct Engine {
     vision_config: Option<tenyak_model::VisionConfig>,
     /// The token id that marks an image placeholder row, from the config's
     /// `image_token_id`.
-    image_token_id: Option<u64>,
+    pub(crate) image_token_id: Option<u64>,
     /// Scratch for the merged image embeddings, grown on demand.
     vision_out: Option<DeviceBuf>,
     /// Where the speculative steps' wall clock went, when
@@ -457,6 +480,9 @@ impl Engine {
             mtp,
             last_rows: vec![0; slots],
             last_off: vec![0; slots],
+            mrope_spans: vec![Vec::new(); slots],
+            img_rope_base: 0,
+            img_rope_cap: 0,
             snap_buf,
             snap_seg,
             vision: None,
@@ -488,12 +514,158 @@ impl Engine {
         }
         let tower = VisionTower::new(&self.store, &vcfg, max_patches)?;
         self.vision = Some(tower);
+        // image tokens get their own rotary rows, from a pool shared by the
+        // slots: room for one largest image per slot to start with, doubled
+        // if more image tokens are live at once (512 bytes a row, so sizing
+        // it by slots x max_len would cost 1 GiB at 4 x 512k)
+        let merge = self.vision.as_ref().unwrap().cfg.spatial_merge_size.max(1);
+        let mut cap = self.state.slots * (max_patches.max(1) / (merge * merge)).max(1);
+        // TENYAK_MROPE_POOL=N starts it at N rows (tests the growth path)
+        if let Some(n) = std::env::var("TENYAK_MROPE_POOL").ok().and_then(|v| v.parse().ok()) {
+            cap = n;
+        }
+        let max_pos = self.rope.max_pos;
+        self.rope = self.rope.grown(&self.stream, cap)?;
+        self.img_rope_base = max_pos;
+        self.img_rope_cap = cap;
+        self.graphs.clear();
+        Ok(())
+    }
+
+    /// The rotary-table row of `slot`'s row `row`: its own row for an image
+    /// token, otherwise `row` shifted by the images before it.
+    pub fn rope_row(&self, slot: usize, row: usize) -> i32 {
+        let mut delta = 0i64;
+        for sp in &self.mrope_spans[slot] {
+            if row >= sp.end {
+                delta = sp.delta_after;
+            } else if row >= sp.start {
+                return (self.img_rope_base + sp.off + row - sp.start) as i32;
+            } else {
+                break;
+            }
+        }
+        (row as i64 + delta) as i32
+    }
+
+    /// Upload the rotary rows of a call's `(slot, row)` pairs into
+    /// `ws.rope_pos` when any of them needs M-RoPE; otherwise the kernels read
+    /// the positions, exactly as for text.
+    pub(crate) fn set_rope_rows(&self, ws: &Workspace, rows: impl Iterator<Item = (usize, usize)> + Clone) -> Result<(), String> {
+        let on = !self.mrope_spans.iter().all(|v| v.is_empty())
+            && rows.clone().any(|(s, _)| !self.mrope_spans[s].is_empty());
+        if on {
+            let v: Vec<i32> = rows.map(|(s, r)| self.rope_row(s, r)).collect();
+            ws.rope_pos.copy_from_host(&v).map_err(|e| format!("rope_pos: {e}"))?;
+        }
+        ws.mrope.set(on);
+        Ok(())
+    }
+
+    /// Give each image of this call its M-RoPE rows (upstream's
+    /// `get_vision_position_ids`): merged token `k` of an image whose first
+    /// token sits at rotary position `s` has T/H/W positions
+    /// `(s + k / (h*w), s + (k / w) % h, s + k % w)` over the merged grid, and
+    /// the text after it continues at `s + max(h, w)`.
+    /// `n` contiguous rows of the image pool (first fit among the live
+    /// images' rows; the pool doubles, and the captured graphs that baked the
+    /// old table in are dropped, when nothing fits).
+    fn alloc_image_rope(&mut self, n: usize) -> Result<usize, String> {
+        let mut used: Vec<(usize, usize)> =
+            self.mrope_spans.iter().flatten().map(|sp| (sp.off, sp.off + sp.end - sp.start)).collect();
+        used.sort_unstable();
+        let mut at = 0usize;
+        for &(a, b) in &used {
+            if a >= at + n {
+                break;
+            }
+            at = at.max(b);
+        }
+        if at + n > self.img_rope_cap {
+            let mut cap = self.img_rope_cap.max(1);
+            while at + n > cap {
+                cap *= 2;
+            }
+            self.rope = self.rope.grown(&self.stream, cap)?;
+            self.img_rope_cap = cap;
+            self.graphs.clear();
+            if std::env::var_os("TENYAK_MROPE_TRACE").is_some() {
+                eprintln!("[mrope] image pool grown to {cap} rows");
+            }
+        }
+        if std::env::var_os("TENYAK_MROPE_TRACE").is_some() {
+            eprintln!("[mrope] {n} image rows at pool row {at} of {}", self.img_rope_cap);
+        }
+        Ok(at)
+    }
+
+    fn plan_image_rope(&mut self, tokens: &[u32], groups: &[Group], images: &[ImageInput]) -> Result<(), String> {
+        let image_token = self.image_token_id.ok_or("the checkpoint has no image_token_id")? as u32;
+        let merge = self.vision.as_ref().ok_or("images but no vision tower")?.cfg.spatial_merge_size.max(1);
+        if self.img_rope_base == 0 {
+            return Err("images but the rotary table has no image region".into());
+        }
+        let t = tokens.len();
+        let mut at: Vec<(usize, usize)> = vec![(0, 0); t];
+        for g in groups {
+            let base = self.state.seq_len[g.slot];
+            for i in 0..g.len {
+                at[g.start + i] = (g.slot, base + i);
+            }
+        }
+        let rd = self.rope.rotary_dim;
+        let mut next = 0usize;
+        let mut r = 0usize;
+        while r < t {
+            if tokens[r] != image_token {
+                r += 1;
+                continue;
+            }
+            let img = images.get(next).ok_or("more image placeholders than images")?;
+            next += 1;
+            let (lt, lh, lw) = (img.grid[0] as usize, img.grid[1] as usize / merge, img.grid[2] as usize / merge);
+            let n = lt * lh * lw;
+            let (slot, row0) = at[r];
+            if n == 0 || r + n > t || (r..r + n).any(|i| tokens[i] != image_token || at[i] != (slot, row0 + i - r)) {
+                return Err(format!("image {} does not cover {n} contiguous placeholder rows of one sequence", next - 1));
+            }
+            let s0 = self.rope_row(slot, row0) as i64;
+            let pos: Vec<[i64; 3]> = (0..n)
+                .map(|k| [s0 + (k / (lh * lw)) as i64, s0 + ((k / lw) % lh) as i64, s0 + (k % lw) as i64])
+                .collect();
+            let (cos, sin) = crate::rope::mrope_rows(&self.cfg, &pos);
+            let pool = self.alloc_image_rope(n)?;
+            let off = (self.img_rope_base + pool) * rd * 4;
+            for (buf, host) in [(&self.rope.cos, &cos), (&self.rope.sin, &sin)] {
+                tenyak_cuda::memcpy_async(
+                    unsafe { (buf.as_ptr() as *mut u8).add(off) } as *mut c_void,
+                    host.as_ptr() as *const c_void,
+                    host.len() * 4,
+                    MEMCPY_HOST_TO_DEVICE,
+                    &self.stream,
+                )
+                .map_err(|e| format!("mrope rows: {e}"))?;
+            }
+            // the host rows must outlive the copies
+            self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            let delta_after = s0 + lh.max(lw) as i64 - (row0 + n) as i64;
+            self.mrope_spans[slot].push(MropeSpan { start: row0, end: row0 + n, delta_after, off: pool });
+            r += n;
+        }
+        if next != images.len() {
+            return Err(format!("{} images but {next} placeholder runs", images.len()));
+        }
         Ok(())
     }
 
     /// The vision tower, if [`Engine::enable_vision`] has been called.
     pub fn vision(&self) -> Option<&VisionTower> {
         self.vision.as_ref()
+    }
+
+    /// The vision tower, mutable (verification: injections).
+    pub fn vision_mut(&mut self) -> Option<&mut VisionTower> {
+        self.vision.as_mut()
     }
 
     /// Encode `images` and write their embeddings over the `image_token_id`
@@ -859,6 +1031,18 @@ impl Engine {
         self.forward_impl(tokens, slots, &rows, images)
     }
 
+    /// `forward_batch_with_images` returning the logits of `rows` (in that
+    /// order) instead of each sequence's last row.  For verification.
+    pub fn forward_rows_with_images(
+        &mut self,
+        tokens: &[u32],
+        slots: &[usize],
+        rows: &[usize],
+        images: &[ImageInput],
+    ) -> Result<Vec<f32>, String> {
+        self.forward_impl(tokens, slots, rows, images)
+    }
+
     /// Split `slots` into contiguous per-slot runs.  A slot may not appear twice:
     /// its rows have to be adjacent for the stateful kernels (conv, DeltaNet,
     /// indexer) to walk them in order.
@@ -978,6 +1162,23 @@ impl Engine {
         let ridx: Vec<i32> = rows.iter().map(|r| *r as i32).collect();
         self.ws.row_idx.copy_from_host(&ridx).map_err(|e| format!("row_idx: {e}"))?;
 
+        // ---- rotary rows (M-RoPE once a sequence has an image) -----------
+        // A sequence that restarts or was cut back below an image forgets it.
+        for g in &groups {
+            let base = self.state.seq_len[g.slot];
+            self.mrope_spans[g.slot].retain(|sp| sp.end <= base);
+        }
+        // TENYAK_MROPE=0: plain positions for image tokens too (the old,
+        // non-upstream behaviour; for A/B checks only)
+        if !images.is_empty() && std::env::var("TENYAK_MROPE").as_deref() != Ok("0") {
+            self.plan_image_rope(tokens, &groups, images)?;
+        }
+        {
+            let seq_len = &self.state.seq_len;
+            let pairs = groups.iter().flat_map(|g| (0..g.len).map(move |i| (g.slot, seq_len[g.slot] + i)));
+            self.set_rope_rows(&self.ws, pairs)?;
+        }
+
         // ---- host half of the PLE layers -------------------------------
         // The n-gram rows are hashed and gathered into pinned staging before
         // any kernel is queued, so the device pass below is pure GPU work that
@@ -989,7 +1190,13 @@ impl Engine {
         }
 
         // ---- device pass: eager, or captured once and replayed ----------
-        let key = GraphKey { t, lens: groups.iter().map(|g| g.len).collect(), nrows, rec: self.recording };
+        let key = GraphKey {
+            t,
+            lens: groups.iter().map(|g| g.len).collect(),
+            nrows,
+            rec: self.recording,
+            mrope: self.ws.mrope.get(),
+        };
         let graphable = self.graph_max_t > 0
             && t <= self.graph_max_t
             && images.is_empty()
@@ -1627,7 +1834,7 @@ impl Engine {
         kernels::qsa_q_prep(
             s, ws.q.as_ptr() as *const c_void, wqn as *const c_void, ws.attn.as_ptr(),
             self.rope.cos.as_ptr() as *const f32, self.rope.sin.as_ptr() as *const f32,
-            ws.positions.as_ptr() as *const i32, t, nh, hd, rd, cfg.rms_norm_eps,
+            ws.rope_rows(), t, nh, hd, rd, cfg.rms_norm_eps,
         )
         .map_err(|e| format!("q prep: {e}"))?;
         kernels::qsa_norm_heads(s, ws.k.as_ptr() as *const c_void, wkn as *const c_void, ws.k.as_ptr(), t, nkv, hd, cfg.rms_norm_eps)
@@ -1635,7 +1842,7 @@ impl Engine {
         kernels::qsa_rope_qk(
             s, ws.attn.as_ptr(), ws.k.as_ptr(),
             self.rope.cos.as_ptr() as *const f32, self.rope.sin.as_ptr() as *const f32,
-            ws.positions.as_ptr() as *const i32, t, 0, nkv, hd, rd,
+            ws.rope_rows(), t, 0, nkv, hd, rd,
         )
         .map_err(|e| format!("rope: {e}"))?;
 
@@ -1690,6 +1897,7 @@ impl Engine {
             self.rope.sin.as_ptr() as *const f32,
             ws.slots.as_ptr() as *const i32,
             ws.positions.as_ptr() as *const i32,
+            ws.rope_rows(),
             st.idx_k,
             st.idx_tail,
             st.idx_tail_pos,
@@ -2087,6 +2295,7 @@ impl Engine {
         self.ws.slots.copy_from_host(&slot_ids).map_err(|e| format!("slots: {e}"))?;
         self.ws.group_start.copy_from_host(&gstart).map_err(|e| format!("group_start: {e}"))?;
         self.ws.group_slot.copy_from_host(&gslot).map_err(|e| format!("group_slot: {e}"))?;
+        self.set_rope_rows(&self.ws, segs.iter().flat_map(|g| (g.pos0..g.pos0 + g.n).map(move |p| (g.slot, p))))?;
         let ngroups = segs.len();
 
         let hv = cfg.linear_num_value_heads;
@@ -2192,6 +2401,7 @@ impl Engine {
                     self.rope.sin.as_ptr() as *const f32,
                     self.ws.slots.as_ptr() as *const i32,
                     self.ws.positions.as_ptr() as *const i32,
+                    self.ws.rope_rows(),
                     st.idx_k,
                     st.idx_tail,
                     st.idx_tail_pos,

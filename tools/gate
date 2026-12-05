@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""The pre-merge gate: correctness, exactness and performance, pass/fail.
+
+    tools/gate                 # everything (~30 min); run before merging to main
+    tools/gate fast            # tiny-model suite + CPU checks (~2 min)
+    tools/gate correct exact   # pick stages: fast cpu correct exact perf
+    tools/gate --update-baseline   # record this build's numbers as the baseline
+    tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
+
+Stages
+  fast     tiny-model suite (opstest .. schedcheck/MTP), decodecheck with exactly
+           its 3 known failures, unit tests
+  cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz)
+  correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
+           schedcheck --spec-only (MTP and DFlash2), visioncheck, visionfwd,
+           mmcheck against HF bf16 (image prompt; logit drift bounded) and
+           mmcheck --spec (speculation after images, MTP and DFlash2)
+  exact    multibench: speculative output (MTP, DFlash2) must equal plain output
+           of the same build, and plain output must equal the saved reference
+           (a change there means the numerics moved: pass --allow-drift once
+           forwardcheck has vouched for it, then --update-baseline)
+  perf     8k / 64k prefill and decode, multibench throughput (from `exact`),
+           cold start and warm (holder) start, against bench/baseline.json.
+           A metric outside its tolerance is re-measured A/B against the base
+           build (--base, default: the commit the baseline was recorded at),
+           alternating runs, before it is called a regression.
+
+Everything runs inside one `tools/gpu --exclusive` lease, one model at a time,
+real-model runs under `tools/memwatch`.  Logs and a report land in
+tmp/gate/runs/<time>/; on a clean tree the report is also attached to HEAD as a
+git note (`git notes --ref=gate show HEAD`).  Exit status 0 means every stage
+passed.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+MODEL = "models/qwen4-35b-a3b"
+DFLASH = "models/dflash2"
+T = "./target/release"
+BASELINE = "bench/baseline.json"
+GATE_REF = "tmp/gate/ref"
+STAGES = ["fast", "cpu", "correct", "exact", "perf"]
+CHAT = "tmp/chat"
+# multibench prompt sets: name -> prompt files
+SETS = {
+    "4x": [f"{CHAT}/analyze.ids", f"{CHAT}/zh.ids", f"{CHAT}/longdoc.ids", f"{CHAT}/write.ids"],
+    "2x": [f"{CHAT}/write.ids", f"{CHAT}/code.ids"],
+    "1x": [f"{CHAT}/write.ids"],
+}
+DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "mtp": {}, "dflash": {"TENYAK_DFLASH": DFLASH}}
+# mean |dlogit| of the image prompt's last 40 rows against HF bf16: 0.50 when
+# this was set up (text prompts 0.19-0.22); a kernel change that moves it past
+# this is an accuracy regression even if greedy tokens still agree
+MM_DLOGIT_MAX = 0.55
+
+# data every stage needs, and where it comes from
+NEEDS = {
+    "fast": ["tools/oracle/tiny-model-stacked", "tmp/oracle/tiny-bf16", "tmp/oracle/tiny-fp32",
+             "tmp/oracle/tiny-model-mtp", "tmp/oracle/tiny-mtp"],
+    "cpu": ["tmp/imgproc-work/ref", "tmp/jpeg"],
+    "correct": [MODEL, DFLASH, "tmp/oracle/real-bf16", "tmp/oracle/real-mtp", "tmp/oracle/vision",
+                "tmp/oracle/vision-fp32", "tmp/mm/ref", "tmp/test-image.png"],
+    "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
+    "perf": [MODEL, "tools/coldcache"],
+}
+
+
+class Gate:
+    def __init__(self, args):
+        self.args = args
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.dir = os.path.join(ROOT, "tmp/gate/runs", stamp)
+        os.makedirs(os.path.join(self.dir, "logs"), exist_ok=True)
+        self.checks = []  # (stage, name, ok, detail)
+        self.metrics = {}  # name -> value
+        self.metric_rows = []  # (name, value, base, delta%, tol, status, note)
+        self.env = dict(os.environ)
+        self.env["PATH"] = "/usr/local/cuda-13.0/bin:" + self.env.get("PATH", "")
+        self.env.setdefault("TENYAK_KERNEL_DIR", os.path.join(ROOT, "kernels"))
+
+    # ---- running things -------------------------------------------------
+    def run(self, name, cmd, env=None, real=False, timeout=3600, cwd=ROOT):
+        """Run `cmd`, log it, return (rc, output)."""
+        e = dict(self.env)
+        e.update(env or {})
+        if real:
+            cmd = ["tools/memwatch"] + cmd
+        log = os.path.join(self.dir, "logs", re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".log")
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, errors="replace", timeout=timeout)
+            out, rc = p.stdout, p.returncode
+        except subprocess.TimeoutExpired as x:
+            out, rc = (x.stdout or "") if isinstance(x.stdout, str) else "", -9
+            out += f"\n[gate] TIMEOUT after {timeout}s"
+        with open(log, "a") as f:
+            f.write(f"$ {' '.join(cmd)}\n{out}\n[gate] rc={rc} {time.time() - t0:.1f}s\n")
+        return rc, out
+
+    def check(self, stage, name, ok, detail):
+        self.checks.append((stage, name, bool(ok), detail))
+        print(f"  {'PASS' if ok else 'FAIL'}  {name:<34} {detail}", flush=True)
+
+    def expect(self, stage, name, cmd, pattern, env=None, real=False, detail_re=None):
+        """A check that passes when it exits 0 and its output matches `pattern`."""
+        rc, out = self.run(name, cmd, env=env, real=real)
+        ok = rc == 0 and re.search(pattern, out, re.M) is not None
+        m = re.findall(detail_re or pattern, out, re.M)
+        tail = [l for l in out.strip().splitlines() if l and not l.startswith("[")]
+        detail = (m[-1] if m and isinstance(m[-1], str) else " ".join(m[-1]) if m else "") or (tail[-1] if tail else "")
+        if not ok:
+            detail = f"rc={rc}: " + (tail[-1] if tail else "no output")
+        self.check(stage, name, ok, detail.strip()[:110])
+        return ok, out
+
+    # ---- stages ---------------------------------------------------------
+    def stage_fast(self):
+        tiny, mtp = "tools/oracle/tiny-model-stacked", "tmp/oracle/tiny-model-mtp"
+        L3 = {"TENYAK_MAX_LAYERS": "3"}
+        self.expect("fast", "opstest", [f"{T}/opstest"], r"^\d+ checks, 0 failed")
+        self.expect("fast", "pletest", [f"{T}/pletest"], r"all PLE checks passed")
+        self.expect("fast", "stagecheck", [f"{T}/stagecheck", tiny, "tmp/oracle/tiny-bf16"], r"stage checks passed")
+        self.expect("fast", "batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
+        self.expect("fast", "schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
+        rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tmp/oracle/tiny-fp32"], env=L3)
+        fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
+        known = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
+        self.check("fast", "decodecheck", fails == known,
+                   "exactly the 3 known failures" if fails == known else f"failures {fails}")
+        self.expect("fast", "forwardcheck tiny", [f"{T}/forwardcheck", tiny, "tmp/oracle/tiny-bf16", "tmp/oracle/tiny-fp32"],
+                    r"^\d+ checks, all passed")
+        self.expect("fast", "mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tmp/oracle/tiny-mtp"], r"^\d+ checks, all passed")
+        self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
+        self.expect("fast", "nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
+        rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
+        warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
+        self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
+                   else f"rc={rc}, {warns} warnings/errors")
+        rc, out = self.run("unit tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer",
+                                          "-p", "tenyak-serve", "-p", "tenyak-engine", "--lib"])
+        passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", out))
+        failed = re.findall(r"test result: FAILED.*", out)
+        self.check("fast", "unit tests", rc == 0 and not failed, f"{passed} passed" if rc == 0 else f"rc={rc} {failed[:1]}")
+
+    def stage_cpu(self):
+        w = "tmp/imgproc-work"
+        self.expect("cpu", "imgproccheck", [f"{T}/imgproccheck", f"{w}/ref", "--oracle-golden", f"{w}/oracle_golden.pv.f32",
+                                            "--oracle-grid", f"{w}/oracle_golden.grid.i64", "--oracle-manifest",
+                                            "tmp/oracle/vision/manifest.json", "--neg-control"],
+                    r"RESULT: PASS", detail_re=r"^(\d+ checks.*|RESULT: PASS)$")
+        self.expect("cpu", "jpegcheck", [f"{T}/jpegcheck", "tmp/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
+                    detail_re=r"\d+ files: \d+ identical to PIL")
+        # capped: a runaway allocation fails the check instead of OOM-killing the box
+        self.expect("cpu", "decoder fuzz", ["bash", "-c", f"ulimit -v 8000000; exec {T}/jpegcheck tmp/jpeg --fuzz 200"],
+                    r"fuzz: .* 0 panics")
+
+    def stage_correct(self):
+        M = MODEL
+        self.expect("correct", "forwardcheck", [f"{T}/forwardcheck", M, "tmp/oracle/real-bf16"], r"^\d+ checks, all passed", real=True)
+        self.expect("correct", "mtpcheck", [f"{T}/mtpcheck", M, "tmp/oracle/real-mtp"], r"^\d+ checks, all passed", real=True)
+        self.expect("correct", "graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", real=True)
+        self.expect("correct", "servecheck", [f"{T}/servecheck", M], r"servecheck: PASS", real=True)
+        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+            self.expect("correct", f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS",
+                        env=env, real=True)
+        self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "tmp/oracle/vision", "--fp32", "tmp/oracle/vision-fp32",
+                                               "--capture-blocks", "0,6,13,20,26", "--neg-control"], r"^PASS$", real=True,
+                    detail_re=r"rejected \(ok\)")
+        self.expect("correct", "visionfwd", [f"{T}/visionfwd", M, "tmp/oracle/vision"], r"^PASS$", real=True,
+                    detail_re=r"image rows matching the tower's output bit for bit: (\d+ of \d+)")
+        ok, out = self.expect("correct", "mmcheck vs HF", [f"{T}/mmcheck", M, "tmp/mm/ref", "--image", "tmp/test-image.png"],
+                              r"greedy: \d+ tokens identical", real=True, detail_re=r"greedy: .*")
+        m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
+        d = float(m.group(1)) if m else float("inf")
+        self.check("correct", "mmcheck logit drift", d <= MM_DLOGIT_MAX, f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX})")
+        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+            self.expect("correct", f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "tmp/mm/ref", "--spec", "96"],
+                        r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
+                        detail_re=r"(\d+ drafts accepted)")
+
+    def multibench(self, key, files, env, extra):
+        rc, out = self.run(f"multibench {key}", [f"{T}/multibench", MODEL, "--prompts", ",".join(files), "--decode", "256"] + extra,
+                           env=env, real=True)
+        m = re.search(r"pass 2: .*= ([0-9.]+) tok/s total", out)
+        return rc, out, (float(m.group(1)) if m else None)
+
+    def stage_exact(self):
+        run = os.path.join(self.dir, "multi")
+        for s, files in SETS.items():
+            plain_dir, ref = f"{run}/{s}-plain", f"{GATE_REF}/multi-{s}"
+            for name, env in DRAFTERS.items():
+                extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
+                rc, out, tps = self.multibench(f"{s}-{name}", files, env, extra)
+                if tps is not None:
+                    self.metrics[f"multi_{s}_{name}_tps"] = tps
+                if name == "plain":
+                    if rc != 0 or tps is None:
+                        self.check("exact", f"multibench {s} plain", False, f"rc={rc}")
+                        break
+                    if self.args.update_baseline or not os.path.isdir(ref):
+                        self.check("exact", f"plain {s} vs reference", True, "reference (re)recorded")
+                        shutil.rmtree(ref, ignore_errors=True)
+                        shutil.copytree(plain_dir, ref)
+                    else:
+                        same = all(open(f"{ref}/{f}").read() == open(f"{plain_dir}/{f}").read() for f in os.listdir(ref))
+                        ok = same or self.args.allow_drift
+                        self.check("exact", f"plain {s} vs reference", ok,
+                                   "identical tokens" if same else "plain output DRIFTED from the reference"
+                                   + (" (allowed)" if self.args.allow_drift else ""))
+                    continue
+                n = len(files)
+                same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
+                acc = re.search(r"pass 2: .*accepted (\d+)", out)
+                self.check("exact", f"{name} {s} == plain", rc == 0 and same,
+                           f"{n} streams identical, {acc.group(1) if acc else '?'} drafts accepted" if same
+                           else f"rc={rc}; " + "; ".join(re.findall(r"DIFFERS.*", out)[:2]))
+
+    # ---- perf -----------------------------------------------------------
+    def ctxbench(self, bin_dir, length, chunk, tag):
+        rc, out = self.run(f"ctxbench {tag}", [f"{bin_dir}/ctxbench", MODEL, "--len", str(length), "--chunk", str(chunk),
+                                               "--decode", "256", "--repeat", "2", "--wait-resident"],
+                           env={"TENYAK_SPEC_K": "0"}, real=True)
+        p2 = out.split("=== pass 2 ===")[-1]
+        pf = re.search(r"prefill 1 x \d+ tokens: .*\(([0-9.]+) tok/s overall", p2)
+        dc = re.search(r"decode 256 steps .* ([0-9.]+) ms/token", p2)
+        return (float(pf.group(1)) if pf else None), (float(dc.group(1)) if dc else None)
+
+    def boot(self, bin_dir, tag):
+        """(cold first-token wall s, cold fully-resident s, warm first-token wall s)"""
+        res = []
+        self.run("coldcache", ["python3", "tools/coldcache", MODEL])
+        rc, out = self.run(f"cold {tag}", [f"{bin_dir}/ctxbench", MODEL, "--slots", "1", "--len", "8", "--chunk", "8",
+                                           "--decode", "1", "--repeat", "1", "--wait-resident"], real=True)
+        el = re.search(r"engine load: ([0-9.]+)(ms|s)", out)
+        fc = re.search(r"first chunk ([0-9.]+) ms", out)
+        rs = re.search(r"all weights resident .* ([0-9.]+) s after engine start", out)
+        if el and fc:
+            load = float(el.group(1)) / (1000 if el.group(2) == "ms" else 1)
+            res.append(load + float(fc.group(1)) / 1000)
+        else:
+            res.append(None)
+        res.append(float(rs.group(1)) if rs else None)
+        # warm: the holder keeps the weights; a new engine maps them
+        log = open(os.path.join(self.dir, "logs", f"holder-{tag}.log"), "w")
+        h = subprocess.Popen([f"{bin_dir}/tenyak-hold", MODEL], cwd=ROOT, env=self.env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.time() + 300
+            while time.time() < deadline and h.poll() is None:
+                if "resident in" in open(log.name).read():
+                    break
+                time.sleep(0.5)
+            t0 = time.time()
+            rc, out = self.run(f"warm {tag}", [f"{bin_dir}/ctxbench", MODEL, "--slots", "1", "--len", "8", "--chunk", "8",
+                                               "--decode", "1", "--repeat", "1"])
+            res.append(time.time() - t0 if rc == 0 else None)
+        finally:
+            h.terminate()  # by PID; it releases the weights on SIGTERM
+            try:
+                h.wait(60)
+            except subprocess.TimeoutExpired:
+                h.kill()
+            log.close()
+        return res
+
+    def measure(self, bin_dir, tag, which=None):
+        """Measure `which` metrics (all by default) with the binaries in bin_dir."""
+        got = {}
+        want = lambda *ks: which is None or any(k in which for k in ks)
+        if want("prefill_8k_tps", "decode_8k_ms"):
+            got["prefill_8k_tps"], got["decode_8k_ms"] = self.ctxbench(bin_dir, 8192, 8192, f"8k {tag}")
+        if want("prefill_64k_tps", "decode_64k_ms"):
+            got["prefill_64k_tps"], got["decode_64k_ms"] = self.ctxbench(bin_dir, 65536, 16384, f"64k {tag}")
+        if want("cold_first_s", "cold_resident_s", "warm_first_s"):
+            got["cold_first_s"], got["cold_resident_s"], got["warm_first_s"] = self.boot(bin_dir, tag)
+        for k in list(which or []):
+            m = re.match(r"multi_(\w+?)_(\w+)_tps", k)
+            if m and m.group(1) in SETS:
+                _, _, got[k] = self.multibench(f"{m.group(1)}-{m.group(2)} {tag}", SETS[m.group(1)],
+                                               DRAFTERS[m.group(2)], [])
+        return {k: v for k, v in got.items() if which is None or k in which}
+
+    def base_bins(self):
+        base = self.args.base or self.baseline.get("commit")
+        if not base:
+            return None, None
+        sha = subprocess.run(["git", "rev-parse", "--verify", base + "^{commit}"], cwd=ROOT, capture_output=True,
+                             text=True).stdout.strip()
+        if not sha:
+            return None, base
+        wt = os.path.join(ROOT, "tmp/gate/base")
+        cur = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip() \
+            if os.path.isdir(wt) else ""
+        if cur != sha:
+            subprocess.run(["git", "worktree", "remove", "--force", wt], cwd=ROOT, capture_output=True)
+            shutil.rmtree(wt, ignore_errors=True)
+            subprocess.run(["git", "worktree", "add", "--detach", wt, sha], cwd=ROOT, check=True, capture_output=True)
+        env = {"TENYAK_KERNEL_DIR": os.path.join(wt, "kernels"), "CARGO_TARGET_DIR": os.path.join(wt, "target")}
+        rc, _ = self.run("build base", ["cargo", "build", "--release", "-p", "tenyak-engine", "-p", "tenyak-model",
+                                        "--bin", "ctxbench", "--bin", "multibench", "--bin", "tenyak-hold"],
+                         env=env, cwd=wt, timeout=3600)
+        return (os.path.join(wt, "target/release") if rc == 0 else None), sha[:9]
+
+    def stage_perf(self):
+        only = set(self.args.metrics.split(",")) if self.args.metrics else None
+        if only:
+            self.metrics = {k: v for k, v in self.metrics.items() if k in only}
+        self.metrics.update(self.measure(T, "new", sorted(only) if only else None))
+        if "exact" not in self.stages and not only:  # multibench throughput comes from the exact stage
+            for s in SETS:
+                for d in DRAFTERS:
+                    self.metrics.update(self.measure(T, "new", [f"multi_{s}_{d}_tps"]))
+        if self.args.update_baseline:
+            return
+        base = self.baseline.get("metrics", {})
+        suspect = []
+        for k, v in sorted(self.metrics.items()):
+            b = base.get(k)
+            if v is None:
+                self.metric_rows.append((k, None, b and b["value"], None, None, "FAIL", "not measured"))
+                continue
+            if not b:
+                self.metric_rows.append((k, v, None, None, None, "new", "no baseline"))
+                continue
+            d = (v - b["value"]) / b["value"] * 100
+            worse = -d if b["higher_is_better"] else d
+            ok = worse <= b["tol_pct"]
+            self.metric_rows.append([k, v, b["value"], d, b["tol_pct"], "ok" if ok else "SUSPECT", ""])
+            if not ok:
+                suspect.append(k)
+        if suspect:
+            print(f"  {len(suspect)} metric(s) outside tolerance; re-measuring A/B against the base build", flush=True)
+            bins, sha = self.base_bins()
+            for row in self.metric_rows:
+                k = row[0]
+                if k not in suspect:
+                    continue
+                if not bins:
+                    row[5], row[6] = "FAIL", f"no base build ({sha}) to A/B against"
+                    continue
+                news, bases = [], []
+                for _ in range(2):  # alternate, so drift in machine state hits both
+                    news.append(self.measure(T, "ab-new", [k]).get(k))
+                    bases.append(self.measure(bins, f"ab-base-{sha}", [k]).get(k))
+                if None in news or None in bases:
+                    row[5], row[6] = "FAIL", "A/B run failed"
+                    continue
+                n, b = statistics.mean(news), statistics.mean(bases)
+                hib = base[k]["higher_is_better"]
+                worse = (b - n) / b * 100 if hib else (n - b) / b * 100
+                ok = worse <= base[k]["tol_pct"]
+                row[5] = "ok (A/B)" if ok else "REGRESSION"
+                row[6] = f"A/B vs {sha}: new {n:.3f} base {b:.3f} ({-worse if hib else worse:+.2f}%)"
+        for row in self.metric_rows:
+            if row[5] not in ("ok", "ok (A/B)", "new"):
+                self.check("perf", row[0], False, row[6] or "outside tolerance")
+        if all(r[5] in ("ok", "ok (A/B)", "new") for r in self.metric_rows):
+            self.check("perf", "all metrics", True, f"{len(self.metric_rows)} within tolerance")
+
+    # ---- the whole thing ------------------------------------------------
+    def main(self):
+        a = self.args
+        self.stages = a.stages or STAGES
+        if a.update_baseline and "perf" not in self.stages:
+            sys.exit("--update-baseline needs the perf stage")
+        bf = a.baseline_file or os.path.join(ROOT, BASELINE)
+        self.baseline = json.load(open(bf)) if os.path.exists(bf) else {}
+        if a.update_baseline and (a.metrics or a.baseline_file):
+            sys.exit("--update-baseline records every metric into bench/baseline.json")
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT,
+                                    capture_output=True, text=True).stdout.strip())
+        missing = [p for s in self.stages for p in NEEDS[s] if not os.path.exists(os.path.join(ROOT, p))]
+        if missing:
+            print("missing reference data (see docs/DEVELOPING.md, 'Verify' and 'Images'):")
+            for p in sorted(set(missing)):
+                print("  ", p)
+            sys.exit(2)
+        print(f"gate: {head[:9]}{' + uncommitted changes' if dirty else ''}, stages {' '.join(self.stages)}; logs {self.dir}")
+        t0 = time.time()
+        if not a.no_build:
+            rc, out = self.run("build", ["cargo", "build", "--release", "--workspace"], timeout=3600)
+            self.check("build", "cargo build --release", rc == 0, "ok" if rc == 0 else out.strip().splitlines()[-1][:110])
+            if rc != 0:
+                return self.finish(head, dirty, t0)
+        for s in self.stages:
+            print(f"== {s}", flush=True)
+            getattr(self, f"stage_{s}")()
+        if a.update_baseline:
+            self.write_baseline(head, dirty)
+        return self.finish(head, dirty, t0)
+
+    def write_baseline(self, head, dirty):
+        tol = {"prefill": 2.5, "decode": 2.0, "multi": 3.0, "cold": 12.0, "warm": 15.0}
+        metrics = {}
+        for k, v in sorted(self.metrics.items()):
+            if v is None:
+                continue
+            kind = k.split("_")[0]
+            metrics[k] = {"value": round(v, 4), "higher_is_better": k.endswith("_tps"), "tol_pct": tol[kind]}
+        data = {"commit": head, "dirty": dirty, "recorded": datetime.datetime.now().isoformat(timespec="seconds"),
+                "note": "BF16, DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by "
+                        "`tools/gate --update-baseline`.", "metrics": metrics}
+        os.makedirs(os.path.dirname(os.path.join(ROOT, BASELINE)), exist_ok=True)
+        with open(os.path.join(ROOT, BASELINE), "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        print(f"baseline written: {BASELINE} ({len(metrics)} metrics)")
+
+    def finish(self, head, dirty, t0):
+        ok = all(c[2] for c in self.checks)
+        lines = [f"# gate {'PASS' if ok else 'FAIL'}: {head[:9]}{' (dirty tree)' if dirty else ''}",
+                 f"{datetime.datetime.now().isoformat(timespec='seconds')}, {(time.time() - t0) / 60:.1f} min, "
+                 f"stages: {' '.join(self.stages)}", "", "| stage | check | result | detail |", "|---|---|---|---|"]
+        lines += [f"| {s} | {n} | {'pass' if o else '**FAIL**'} | {d} |" for s, n, o, d in self.checks]
+        if self.metric_rows:
+            lines += ["", "| metric | now | baseline | Δ | tol | status | note |", "|---|---|---|---|---|---|---|"]
+            for k, v, b, d, tol, st, note in self.metric_rows:
+                f = lambda x: "" if x is None else f"{x:.3f}"
+                lines.append(f"| {k} | {f(v)} | {f(b)} | {'' if d is None else f'{d:+.2f}%'} | "
+                             f"{'' if tol is None else f'{tol}%'} | {st} | {note} |")
+        elif self.metrics:
+            lines += ["", "| metric | value |", "|---|---|"] + [f"| {k} | {v} |" for k, v in sorted(self.metrics.items())]
+        report = "\n".join(lines) + "\n"
+        open(os.path.join(self.dir, "report.md"), "w").write(report)
+        json.dump({"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics},
+                  open(os.path.join(self.dir, "report.json"), "w"), indent=1)
+        print("\n" + report)
+        if not dirty and set(self.stages) == set(STAGES):
+            subprocess.run(["git", "notes", "--ref=gate", "add", "-f", "-F", os.path.join(self.dir, "report.md"), head],
+                           cwd=ROOT, capture_output=True)
+            print(f"attached as a git note: git notes --ref=gate show {head[:9]}")
+        print(f"report: {self.dir}/report.md")
+        return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stages", nargs="*", metavar="stage", help=" ".join(STAGES))
+    ap.add_argument("--update-baseline", action="store_true", help="record this build's perf numbers and plain outputs")
+    ap.add_argument("--allow-drift", action="store_true", help="plain output may differ from the saved reference")
+    ap.add_argument("--base", help="commit to A/B a suspect metric against (default: the baseline's commit)")
+    ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--metrics", help="perf: measure only these (comma-separated names from bench/baseline.json)")
+    ap.add_argument("--baseline-file", help="compare against this file instead of bench/baseline.json")
+    args = ap.parse_args()
+    bad = [s for s in args.stages if s not in STAGES]
+    if bad:
+        ap.error(f"unknown stage {bad}; stages are {' '.join(STAGES)}")
+    # one exclusive lease for the whole gate: nothing interleaves with a timing,
+    # and the cold-start eviction happens while we hold it
+    if os.environ.get("TENYAK_GATE_INNER") != "1":
+        os.environ["TENYAK_GATE_INNER"] = "1"
+        os.execvp(os.path.join(ROOT, "tools/gpu"), [os.path.join(ROOT, "tools/gpu"), "--exclusive", sys.executable,
+                                                    os.path.abspath(__file__)] + sys.argv[1:])
+    os.chdir(ROOT)
+    sys.exit(Gate(args).main())
+
+
+if __name__ == "__main__":
+    main()

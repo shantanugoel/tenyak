@@ -79,11 +79,16 @@
 //! * any alpha is composited onto opaque white with Pillow's integer
 //!   `ImagingAlphaComposite` (7 extra precision bits, `SHIFTFORDIV255`).
 //!
-//! JPEG is **not** supported and returns an error.  Matching libjpeg-turbo's
-//! IDCT and chroma upsampling bit-for-bit is a separate problem from matching
-//! Pillow's resampler, and the oracle's own pipeline is PNG; adding a JPEG
-//! decoder without quantifying that difference would be a silent accuracy
-//! regression.  See [`decode_png`] for where a different decoder would slot in.
+//! JPEG goes through [`crate::jpeg`], a port of the libjpeg-turbo paths PIL
+//! runs (integer IDCT, fancy upsampling, fixed-point YCbCr), with the EXIF
+//! orientation applied as `ImageOps.exif_transpose` does in HF's `load_image`
+//! and vLLM's loader.  `jpegcheck` holds it to PIL: 223 files (every sampling
+//! mode, progressive, restarts, grayscale, all eight orientations, real
+//! photos up to 10000x5622) decode to identical pixels, so the model input is
+//! identical too.  [`decode_image`] picks the decoder by signature and, for a
+//! PNG, applies its `eXIf` orientation as Pillow does ([`decode_png`] alone
+//! does not; an orientation only in a "Raw profile type exif" text chunk is
+//! not read).
 //!
 //! # Example
 //!
@@ -175,14 +180,14 @@ pub const CHANNELS: usize = 3;
 // public entry points
 // ---------------------------------------------------------------------------
 
-/// Decode `bytes` as a PNG and produce `(pixel_values, grid)`.
+/// Decode `bytes` (PNG or JPEG) and produce `(pixel_values, grid)`.
 ///
 /// `pixel_values` is row-major `[t*h*w, in_channels * temporal_patch_size *
 /// patch_size * patch_size]` in `(channel, temporal, patch_h, patch_w)` order,
 /// which is exactly what [`crate::forward::ImageInput`] expects.  `grid` is
 /// `[t, h, w]` in patches; `t` is always 1 for a still image.
 ///
-/// Returns `Err` for a non-PNG input, a malformed PNG, an image whose aspect
+/// Returns `Err` for an input that is neither PNG nor JPEG, a malformed file, an image whose aspect
 /// ratio exceeds 200:1 (`smart_resize` rejects it), or a configuration that
 /// cannot produce at least one patch.
 pub fn process_image(bytes: &[u8]) -> Result<(Vec<f32>, Grid), String> {
@@ -191,8 +196,43 @@ pub fn process_image(bytes: &[u8]) -> Result<(Vec<f32>, Grid), String> {
 
 /// [`process_image`] with an explicit configuration.
 pub fn process_image_with(bytes: &[u8], cfg: &ImageProcConfig) -> Result<(Vec<f32>, Grid), String> {
-    let rgb = decode_png(bytes)?;
+    let rgb = decode_image(bytes)?;
     process_rgb(&rgb, cfg)
+}
+
+/// Decode a PNG or a JPEG (by signature) to RGB, as PIL's
+/// `exif_transpose(Image.open(..)).convert("RGB")` would (the JPEG path is
+/// [`crate::jpeg`]).
+pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, String> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        crate::jpeg::decode_jpeg(bytes)
+    } else {
+        let img = decode_png(bytes)?;
+        Ok(match png_exif_orientation(bytes) {
+            Some(o) => crate::jpeg::apply_orientation(img, o),
+            None => img,
+        })
+    }
+}
+
+/// The EXIF orientation of a PNG's `eXIf` chunk (the last one, as Pillow keeps
+/// the last), wherever it sits relative to `IDAT`.
+fn png_exif_orientation(bytes: &[u8]) -> Option<u16> {
+    let mut pos = 8usize;
+    let mut exif: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let body = bytes.get(pos + 8..(pos + 8).checked_add(len)?)?;
+        match &bytes[pos + 4..pos + 8] {
+            b"eXIf" => exif = Some(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    // some writers keep JPEG's "Exif\0\0" prefix; Pillow strips it
+    let t = exif?;
+    crate::jpeg::exif_orientation(t.strip_prefix(b"Exif\0\0").unwrap_or(t))
 }
 
 /// Run the processor on an already-decoded RGB image.
@@ -625,17 +665,12 @@ impl RgbImage {
 /// methods, all five scanline filters, `PLTE`, `tRNS`.  Chunk CRCs are **not**
 /// verified, matching Pillow.
 ///
-/// A different decoder (JPEG, WebP, ...) would slot in here: everything
+/// [`decode_image`] dispatches between this and the JPEG decoder; everything
 /// downstream of [`process_rgb`] only needs an [`RgbImage`].
 pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
     if bytes.len() < 8 || bytes[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
-            return Err(
-                "JPEG input is not supported: matching libjpeg-turbo's IDCT and chroma \
-                 upsampling bit-for-bit is a separate problem from matching Pillow's \
-                 resampler, and has not been quantified against the oracle. Convert to PNG."
-                    .to_string(),
-            );
+            return Err("this is a JPEG: decode it with decode_image or jpeg::decode_jpeg".to_string());
         }
         return Err("not a PNG (expected the 8-byte PNG signature)".to_string());
     }
@@ -695,6 +730,14 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
     if width == 0 || height == 0 {
         return Err("PNG has a zero dimension".to_string());
     }
+    // Pillow's decompression-bomb limit, checked before anything is allocated:
+    // a few bytes of header must not be able to ask for gigabytes
+    if width as u64 * height as u64 > crate::jpeg::MAX_PIXELS {
+        return Err(format!(
+            "PNG is {width}x{height}, over the {} pixel limit",
+            crate::jpeg::MAX_PIXELS
+        ));
+    }
     if compression != 0 {
         return Err(format!("unsupported PNG compression method {compression}"));
     }
@@ -723,7 +766,10 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
         ));
     }
 
-    let raw = inflate_zlib(&idat)?;
+    // the most the scanlines can take, Adam7's per-pass rounding and filter
+    // bytes included; a zlib bomb stops here instead of exhausting memory
+    let stride_max = (width as usize * spp * bit_depth as usize).div_ceil(8);
+    let raw = inflate_zlib(&idat, height as usize * (stride_max + 4) + 64)?;
     let bpp = ((bit_depth as usize * spp) / 8).max(1);
 
     // ---- deinterlace into a flat per-pixel sample grid --------------------
@@ -1028,7 +1074,9 @@ fn unpack_into(line: &[u8], count: usize, bit_depth: u8, dst: &mut [u16]) {
 // ---------------------------------------------------------------------------
 
 /// Inflate a zlib stream (RFC 1950): 2-byte header, deflate data, Adler-32.
-fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
+///
+/// More than `limit` bytes of output is an error.
+fn inflate_zlib(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     if data.len() < 2 {
         return Err("zlib stream is too short".to_string());
     }
@@ -1044,7 +1092,7 @@ fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("zlib preset dictionaries are not supported".to_string());
     }
     let mut br = BitReader::new(&data[2..]);
-    let out = inflate(&mut br)?;
+    let out = inflate(&mut br, limit)?;
     // Adler-32 trailer, big-endian, over the uncompressed data.  A zlib stream
     // always carries it; `bytes_consumed` is the true byte offset (it discounts
     // whole bytes still sitting unread in the bit buffer).
@@ -1266,9 +1314,12 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-fn inflate(br: &mut BitReader) -> Result<Vec<u8>, String> {
+fn inflate(br: &mut BitReader, limit: usize) -> Result<Vec<u8>, String> {
     let mut out: Vec<u8> = Vec::new();
     loop {
+        if out.len() > limit {
+            return Err(format!("deflate data inflates past the {limit} bytes the image needs"));
+        }
         let last = br.bits(1);
         let btype = br.bits(2);
         match btype {
@@ -1301,7 +1352,7 @@ fn inflate(br: &mut BitReader) -> Result<Vec<u8>, String> {
                 let dl = [5u8; 30];
                 let lit = Huffman::new(&ll)?;
                 let dist = Huffman::new(&dl)?;
-                inflate_block(br, &mut out, &lit, &dist)?;
+                inflate_block(br, &mut out, &lit, &dist, limit)?;
             }
             2 => {
                 let hlit = br.bits(5) as usize + 257;
@@ -1363,7 +1414,7 @@ fn inflate(br: &mut BitReader) -> Result<Vec<u8>, String> {
                 }
                 let lit = Huffman::new(&lengths[..hlit])?;
                 let dist = Huffman::new(&lengths[hlit..])?;
-                inflate_block(br, &mut out, &lit, &dist)?;
+                inflate_block(br, &mut out, &lit, &dist, limit)?;
             }
             _ => return Err("invalid deflate block type 3".to_string()),
         }
@@ -1379,8 +1430,12 @@ fn inflate_block(
     out: &mut Vec<u8>,
     lit: &Huffman,
     dist: &Huffman,
+    limit: usize,
 ) -> Result<(), String> {
     loop {
+        if out.len() > limit {
+            return Err(format!("deflate data inflates past the {limit} bytes the image needs"));
+        }
         let sym = lit.decode(br)? as usize;
         if sym < 256 {
             out.push(sym as u8);
@@ -1551,8 +1606,61 @@ mod tests {
             ),
         ];
         for (z, want) in cases {
-            assert_eq!(inflate_zlib(z).unwrap(), want);
+            assert_eq!(inflate_zlib(z, usize::MAX).unwrap(), want);
         }
+    }
+
+    /// A PNG from raw chunks (CRCs are not checked by the decoder).
+    fn png_of(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        for (tag, body) in chunks {
+            v.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            v.extend_from_slice(*tag);
+            v.extend_from_slice(body);
+            v.extend_from_slice(&[0; 4]);
+        }
+        v
+    }
+
+    fn ihdr(w: u32, h: u32) -> Vec<u8> {
+        let mut b = w.to_be_bytes().to_vec();
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+        b
+    }
+
+    #[test]
+    fn a_header_cannot_ask_for_a_huge_image() {
+        // 40 bytes claiming 2^31 x 2^31 pixels: refused before any allocation
+        let png = png_of(&[(b"IHDR", ihdr(1 << 31, 1 << 31)), (b"IDAT", vec![0x78, 0x9C]), (b"IEND", vec![])]);
+        let e = decode_png(&png).unwrap_err();
+        assert!(e.contains("pixel limit"), "{e}");
+    }
+
+    #[test]
+    fn a_zlib_bomb_stops_at_what_the_image_needs() {
+        // fixed-Huffman deflate: literal 0, then (length 258, distance 1)
+        // repeated: ~258 bytes of output per 2 bytes of input, for a 4x4 image
+        let mut z = vec![0x78, 0x9C];
+        let mut bits: Vec<u8> = vec![1, 1, 0]; // BFINAL, BTYPE=01 (LSB first)
+        let put = |code: u32, n: u32, bits: &mut Vec<u8>| {
+            for i in (0..n).rev() {
+                bits.push(((code >> i) & 1) as u8);
+            }
+        };
+        put(0b00110000, 8, &mut bits); // literal 0
+        for _ in 0..100_000 {
+            put(0b11000101, 8, &mut bits); // length symbol 285 (258)
+            put(0, 5, &mut bits); // distance code 0 (1)
+        }
+        put(0, 7, &mut bits); // end of block
+        for c in bits.chunks(8) {
+            z.push(c.iter().enumerate().fold(0u8, |a, (i, &b)| a | (b << i)));
+        }
+        z.extend_from_slice(&[0; 4]);
+        let png = png_of(&[(b"IHDR", ihdr(4, 4)), (b"IDAT", z), (b"IEND", vec![])]);
+        let e = decode_png(&png).unwrap_err();
+        assert!(e.contains("inflates past"), "{e}");
     }
 
     #[test]

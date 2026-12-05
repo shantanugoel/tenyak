@@ -326,8 +326,11 @@ re-runs it must copy `q` first.
 lint policy (four numeric-code lints allowed, with the reasons) is in the
 workspace `Cargo.toml`.
 
-`tools/baseline [fast|real|all]` runs this suite under the GPU lease and logs to
-`tmp/logs/`. Run at least the `fast` half before you claim a change is safe.
+`tools/gate fast cpu` (~2 min) runs the tiny suite, clippy, unit tests and the
+image decoders; run at least that before you claim a change is safe. A branch
+is merged to `main` only after a full `tools/gate` passes (correctness,
+exactness of speculation, and performance against `bench/baseline.json`; see
+`docs/DEVELOPING.md`). `tools/baseline [fast|real|all]` is the older runner.
 
 ## Reporting
 

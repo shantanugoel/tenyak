@@ -18,6 +18,44 @@ is stale and predates `ty_vision_silu`.
 
 ## Verify
 
+**Before merging to `main`, run the gate** and merge only on `gate PASS`:
+
+```bash
+tools/gate                    # everything, ~30 min, exit 0 = pass
+tools/gate fast cpu           # ~2 min while iterating
+tools/gate correct exact      # any subset of: fast cpu correct exact perf
+```
+
+| stage | what must hold |
+|---|---|
+| `fast` | the tiny-model suite below, `decodecheck` with exactly its 3 known failures, unit tests |
+| `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), a decoder fuzz under an 8 GB cap |
+| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2 |
+| `exact` | `multibench` at 4, 2 and 1 streams: MTP and DFlash2 output identical to plain output of the same build, and plain output identical to the saved reference |
+| `perf` | 8k and 64k prefill tok/s and decode ms/token, multibench tok/s, cold first token, cold fully resident, warm (holder) first token, against `bench/baseline.json` |
+
+A metric outside its tolerance (prefill 2.5%, decode 2%, multibench 3%, cold
+12%, warm 15%, all a few times the measured run-to-run noise) is not failed on
+the spot: the gate builds the base commit (`--base REF`, default the commit the
+baseline was recorded at) in `tmp/gate/base` and measures both builds
+alternately, twice each, and fails only if the new build is slower than the
+base by more than the tolerance. Machine drift moves both builds alike. (Decode
+is measured over 256 steps: 32-step runs read ~12% slow on this box, for every
+build alike.)
+
+A change that legitimately moves the numerics (plain output no longer equals
+the reference) passes with `--allow-drift` once `forwardcheck`/`mmcheck` vouch
+for it; a change that legitimately moves performance, or the drift, is then
+recorded with `tools/gate --update-baseline` (commit `bench/baseline.json`
+with the change). The gate holds one `tools/gpu --exclusive` lease throughout,
+runs real-model steps under `tools/memwatch`, writes logs and a report to
+`tmp/gate/runs/<time>/`, and on a clean tree attaches the report to HEAD as a
+git note (`git notes --ref=gate show`). Its reference data lives in `tmp/`
+(oracle goldens, `tmp/chat/*.ids`, `tmp/mm/ref`, `tmp/jpeg`, `tmp/gate/ref`);
+it lists anything missing before starting.
+
+The older per-suite runner still works:
+
 ```bash
 tools/baseline fast     # tiny-model checks, ~1 min
 tools/baseline real     # needs the 67.7 GiB checkpoint, ~3 min
@@ -40,6 +78,9 @@ The bar that must not regress:
 | `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
 | `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
+| `jpegcheck tmp/jpeg` | 231/231 files (223 JPEGs, 8 PNG `eXIf` orientations) bit-identical to Pillow; `--fuzz 1000` (165k mutated files) no panics — run it under `ulimit -v 8000000` |
+| `mmcheck` real, image prompt vs HF bf16 | `pixel_values` bit-identical, rotary rows equal HF's `position_ids`, 48/48 greedy tokens identical, mean \|Δlogit\| 0.50 (text-only prompts: 0.19–0.22) |
+| `mmcheck --spec 160` real (+ `TENYAK_DFLASH`) | image requests alone and next to a text request: speculative output identical to plain, drafts accepted |
 | `nvfp4test` | 82 checks |
 | `decodecheck` | 414 checks, **3 known failures** |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
@@ -122,6 +163,28 @@ tools/coldboot 2048 "0 1 2"     # cold start, evicting the page cache inside the
 tools/longruns 1m 4x512k        # the headline long-context runs
 python3 tools/coldcache --report models/qwen4-35b-a3b
 ```
+
+Images, end to end against upstream (one 67 GB model at a time: the oracle runs
+HF Transformers on the real checkpoint):
+
+```bash
+# the prompt as the server renders it, one <|image_pad|>
+./target/release/tenyak-tokenize chat --model-dir models/qwen4-35b-a3b \
+    --chat tmp/mm/chat.json --ids-only > tmp/mm/chat.ids
+tmp/venv-oracle/bin/python -m tools.oracle.mm_dump --image tmp/test-image.png \
+    --ids tmp/mm/chat.ids --out tmp/mm/ref --last 40          # --text-only: control run
+tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b tmp/mm/ref --image tmp/test-image.png
+tools/gpu ./target/release/mmcheck models/qwen4-35b-a3b tmp/mm/ref --spec 160   # speculation after images
+
+# JPEG decoder vs Pillow: build a corpus (PIL + ImageMagick variants, --extra photos)
+tmp/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out tmp/jpeg --extra ~/Pictures/*.jpg
+./target/release/jpegcheck tmp/jpeg && (ulimit -v 8000000; ./target/release/jpegcheck tmp/jpeg --fuzz 1000)
+```
+
+`TENYAK_MROPE=0` falls back to plain positions for image rows (for measuring
+M-RoPE's effect; see `docs/DESIGN.md`). `TENYAK_MROPE_POOL=1` starts the image
+rotary pool at one row so every image exercises its growth path (run `mmcheck
+--spec` with it); `TENYAK_MROPE_TRACE=1` logs where each image's rows land.
 
 Read **pass 2** of any `--repeat 2` run: pass 1 includes the cold weight load.
 `TENYAK_GPUPROF` synchronises the stream at each stage boundary so the profile
