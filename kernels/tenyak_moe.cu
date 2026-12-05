@@ -1282,21 +1282,25 @@ __device__ __forceinline__ float dot8(uint4 a, uint4 b) {
 #define MD_NPW 2      // gate|up output features per warp
 #define MD_WARPS 8
 
-// grid: (ceil(max(I, Is) / (MD_WARPS * MD_NPW)), T * (K + 1)), block 256
+// grid: (T * (K + 1), ceil(max(I, Is) / (MD_WARPS * MD_NPW))), block 256.
+// The pair is the fast grid dimension, so every pair's blocks for one row
+// tile run together: an expert that two tokens route to (and the shared
+// expert, which every token uses) has its rows read from DRAM once and hit
+// in L2 for the other tokens.
 __global__ __launch_bounds__(256) void k_moed_up(
     const bf16 *__restrict__ x, const int *__restrict__ idx, const bf16 *__restrict__ Wgu,
     const bf16 *__restrict__ Wsg, const bf16 *__restrict__ Wsu, const bf16 *__restrict__ Wse,
     bf16 *__restrict__ hbuf, bf16 *__restrict__ sgate, int K, int H, int I, int Is, int Imax) {
     pdl_trigger();
     pdl_wait_launder(x, idx, Wgu, Wsg, Wsu, Wse, hbuf, sgate);  // idx and x come from the previous kernels
-    const int pair = blockIdx.y;
+    const int pair = blockIdx.x;
     const int t = pair / (K + 1), j = pair % (K + 1);
     const bool shared = (j == K);
     const int nI = shared ? Is : I;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.x * MD_WARPS + warp) * MD_NPW;
+    const int n0 = (blockIdx.y * MD_WARPS + warp) * MD_NPW;
     // the shared expert gate's single row rides along in one warp
-    const bool with_sg = shared && blockIdx.x == 0 && warp == 0;
+    const bool with_sg = shared && blockIdx.y == 0 && warp == 0;
     if (n0 >= nI && !with_sg) return;
     const bf16 *G, *U;
     if (shared) {
@@ -1339,7 +1343,9 @@ __global__ __launch_bounds__(256) void k_moed_up(
     }
 }
 
-// grid: (ceil(H / MD_WARPS), T), block 256: one warp per output row
+// grid: (T, ceil(H / MD_WARPS)), block 256: one warp per output row.  The
+// token is the fast grid dimension, so the tokens' blocks for one row tile
+// run together and an expert row two tokens share is read from DRAM once.
 template <int KK>
 __global__ __launch_bounds__(256) void k_moed_down(
     const bf16 *__restrict__ hbuf, const int *__restrict__ idx, const bf16 *__restrict__ wts,
@@ -1348,9 +1354,9 @@ __global__ __launch_bounds__(256) void k_moed_down(
     int I, int Is, int Imax) {
     pdl_trigger();
     pdl_wait_launder(hbuf, idx, wts, Wd, Wsd, sgate, out, dbg_experts, dbg_shared);
-    const int t = blockIdx.y;
+    const int t = blockIdx.x;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int n = blockIdx.x * MD_WARPS + warp;
+    const int n = blockIdx.y * MD_WARPS + warp;
     if (n >= H) return;
     const bf16 *hp = hbuf + (size_t)t * (KK + 1) * Imax;
     float d[KK + 1];
@@ -1412,11 +1418,11 @@ extern "C" int ty_moe_decode(const void *x, const int *idx, const void *wts, con
     bf16 *hbuf = (bf16 *)workspace;
     bf16 *sg = (bf16 *)((char *)workspace + ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)));
     cudaStream_t st = (cudaStream_t)stream;
-    dim3 g1((unsigned)((Imax + MD_WARPS * MD_NPW - 1) / (MD_WARPS * MD_NPW)), (unsigned)(T * (K + 1)));
+    dim3 g1((unsigned)(T * (K + 1)), (unsigned)((Imax + MD_WARPS * MD_NPW - 1) / (MD_WARPS * MD_NPW)));
     TY_CHECK(launch_pdl(k_moed_up, g1, dim3(256), 0, st, (const bf16 *)x, idx, (const bf16 *)Wgu,
                         (const bf16 *)Wsg, (const bf16 *)Wsu, (const bf16 *)Wse, hbuf, sg, K, H, I,
                         Is, Imax));
-    dim3 g2((unsigned)((H + MD_WARPS - 1) / MD_WARPS), (unsigned)T);
+    dim3 g2((unsigned)T, (unsigned)((H + MD_WARPS - 1) / MD_WARPS));
     TY_CHECK(launch_pdl(k_moed_down<8>, g2, dim3(256), 0, st, (const bf16 *)hbuf, idx,
                         (const bf16 *)wts, (const bf16 *)Wd, (const bf16 *)Wsd, (const bf16 *)sg,
                         (bf16 *)out, (bf16 *)dbg_experts, (bf16 *)dbg_shared, H, I, Is, Imax));

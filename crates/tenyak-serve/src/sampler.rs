@@ -85,30 +85,8 @@ pub fn exp_f32(x: f32) -> f32 {
 // ---------------------------------------------------------------- reductions
 
 /// The largest value in `row`; `-inf` when no element is greater than `-inf`.
-///
-/// Written as 8-element chunks with an inner reduction so the loop vectorises;
-/// that is 46 µs against 131 µs for the obvious `for` loop.
 pub fn row_max(row: &[f32]) -> f32 {
-    const L: usize = 8;
-    let mut m = f32::NEG_INFINITY;
-    let mut chunks = row.chunks_exact(L);
-    for c in &mut chunks {
-        let mut a = c[0];
-        for &x in &c[1..] {
-            if x > a {
-                a = x;
-            }
-        }
-        if a > m {
-            m = a;
-        }
-    }
-    for &x in chunks.remainder() {
-        if x > m {
-            m = x;
-        }
-    }
-    m
+    tenyak_engine::pick::row_max(row)
 }
 
 /// The index of the largest value, ties going to the lowest index.
@@ -117,16 +95,7 @@ pub fn row_max(row: &[f32]) -> f32 {
 /// element is `-inf` or `NaN` yields 0 — the same answer the engine's own
 /// greedy loop gives, so the greedy sampler path cannot drift from it.
 pub fn argmax(row: &[f32]) -> u32 {
-    let m = row_max(row);
-    if !(m > f32::NEG_INFINITY) {
-        return 0;
-    }
-    for (i, &x) in row.iter().enumerate() {
-        if x == m {
-            return i as u32;
-        }
-    }
-    0
+    tenyak_engine::pick::argmax(row)
 }
 
 // ---------------------------------------------------------------- rng

@@ -396,16 +396,7 @@ pub struct SpecTiming {
     pub steps: usize,
 }
 
-/// The greedy token of one logits row.
-fn argmax(row: &[f32]) -> u32 {
-    let mut best = (0usize, f32::NEG_INFINITY);
-    for (i, x) in row.iter().enumerate() {
-        if *x > best.1 {
-            best = (i, *x);
-        }
-    }
-    best.0 as u32
-}
+use crate::pick::argmax;
 
 impl Engine {
     /// Run the MTP head's layer over `t` rows.
@@ -980,9 +971,14 @@ impl Engine {
         let mut toks = Vec::with_capacity(k + 1);
         toks.push(token);
         toks.extend_from_slice(&drafts);
-        self.state.snapshot_into(slot, &self.stream, &self.snap_buf)?;
-        let ngram_ctx = self.state.ngram_ctx[slot].clone();
         let replay = spec_replay();
+        // A recording verify saves the DeltaNet states itself (see `gdn_block`)
+        if replay {
+            self.state.snapshot_into_except_gdn(slot, &self.stream, &self.snap_buf)?;
+        } else {
+            self.state.snapshot_into(slot, &self.stream, &self.snap_buf)?;
+        }
+        let ngram_ctx = self.state.ngram_ctx[slot].clone();
         if replay {
             self.ensure_spec_record(k + 1)?;
         }

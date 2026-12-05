@@ -388,6 +388,35 @@ impl StatePool {
         stream: &Stream,
         data: &DeviceBuf,
     ) -> Result<(), String> {
+        self.snapshot_into_from(slot, stream, data, 0)
+    }
+
+    /// One DeltaNet layer's recurrent state for one slot, in bytes.  The
+    /// snapshot starts with these, layer by layer.
+    pub fn gdn_state_bytes(&self) -> usize {
+        self.gdn_state.per
+    }
+
+    /// [`StatePool::snapshot_into`] without the DeltaNet recurrent states:
+    /// the speculative verify's recurrent kernel saves those itself
+    /// ([`StatePool::gdn_state_bytes`] per layer from the start of `data`)
+    /// as it loads them.
+    pub fn snapshot_into_except_gdn(
+        &self,
+        slot: usize,
+        stream: &Stream,
+        data: &DeviceBuf,
+    ) -> Result<(), String> {
+        self.snapshot_into_from(slot, stream, data, self.gdn_state.layers)
+    }
+
+    fn snapshot_into_from(
+        &self,
+        slot: usize,
+        stream: &Stream,
+        data: &DeviceBuf,
+        skip: usize,
+    ) -> Result<(), String> {
         if data.bytes() < self.snapshot_bytes(slot) {
             return Err(format!(
                 "the snapshot buffer holds {} bytes, but the state needs {}",
@@ -397,10 +426,12 @@ impl StatePool {
         }
         let pieces = self.pieces(slot);
         let mut off = 0usize;
-        for (src, n) in &pieces {
-            let dst = unsafe { data.as_ptr().add(off) };
-            copy_device_to_device(stream, dst, *src, *n)
-                .map_err(|e| format!("snapshot copy: {e}"))?;
+        for (i, (src, n)) in pieces.iter().enumerate() {
+            if i >= skip {
+                let dst = unsafe { data.as_ptr().add(off) };
+                copy_device_to_device(stream, dst, *src, *n)
+                    .map_err(|e| format!("snapshot copy: {e}"))?;
+            }
             off += n;
         }
         Ok(())

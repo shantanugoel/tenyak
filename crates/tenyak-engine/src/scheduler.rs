@@ -799,13 +799,7 @@ impl Scheduler {
 /// asks for greedy sampling through hooks and one that does not get the same
 /// tokens.
 fn greedy_row(row: &[f32]) -> u32 {
-    let mut best = (0usize, f32::NEG_INFINITY);
-    for (i, x) in row.iter().enumerate() {
-        if *x > best.1 {
-            best = (i, *x);
-        }
-    }
-    best.0 as u32
+    crate::pick::argmax(row)
 }
 
 /// The `(start, length)` of each contiguous run of image placeholders, in prompt

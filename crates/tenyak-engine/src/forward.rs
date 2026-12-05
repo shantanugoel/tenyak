@@ -206,6 +206,10 @@ impl Drop for Engine {
     }
 }
 
+/// The largest call whose PLE layer reads the staged n-gram rows straight from
+/// mapped pinned memory instead of copying them to the device first.
+const PLE_MAPPED_MAX_T: usize = 8;
+
 impl Engine {
     pub fn new(
         model_dir: &Path,
@@ -1246,14 +1250,7 @@ impl Engine {
     pub fn greedy(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, String> {
         let logits = self.forward(slot, tokens)?;
         let v = self.cfg.vocab_size;
-        let row = &logits[logits.len() - v..];
-        let mut best = (0usize, f32::NEG_INFINITY);
-        for (i, x) in row.iter().enumerate() {
-            if *x > best.1 {
-                best = (i, *x);
-            }
-        }
-        Ok(best.0 as u32)
+        Ok(crate::pick::argmax(&logits[logits.len() - v..]))
     }
 
     // ------------------------------------------------------------ blocks
@@ -1312,18 +1309,29 @@ impl Engine {
         let nbytes = t * hasher.ngram_heads * table.row_bytes;
         let ple_idx = cfg.ple_index_for_layer(layer).ok_or("not a PLE layer")?;
         let stage = unsafe { (self.pinned.host_ptr() as *mut u8).add(ple_idx * self.pinned_stride) };
-        let t_up = std::time::Instant::now();
-        tenyak_cuda::memcpy_async(
-            self.ws.ple_emb.as_ptr(),
-            stage as *const c_void,
-            nbytes,
-            MEMCPY_HOST_TO_DEVICE,
-            &self.stream,
-        )
-        .map_err(|e| format!("ple emb: {e}"))?;
-        if !self.gpuprof {
-            self.prof(Stage::NgramUpload, t_up.elapsed());
-        }
+        // A decode-sized call reads the staged rows in place: the staging is
+        // mapped pinned memory (one DRAM on this machine), and a copy node in
+        // the middle of the decode graph costs ~140 us of idle GPU (the copy
+        // engine round trip, and the PDL chain is broken around it).  A
+        // prefill chunk's GEMMs re-read their input many times, so it still
+        // gets a device copy.
+        let emb: *const c_void = if t <= PLE_MAPPED_MAX_T {
+            unsafe { (self.pinned.device_ptr() as *const u8).add(ple_idx * self.pinned_stride) as *const c_void }
+        } else {
+            let t_up = std::time::Instant::now();
+            tenyak_cuda::memcpy_async(
+                self.ws.ple_emb.as_ptr(),
+                stage as *const c_void,
+                nbytes,
+                MEMCPY_HOST_TO_DEVICE,
+                &self.stream,
+            )
+            .map_err(|e| format!("ple emb: {e}"))?;
+            if !self.gpuprof {
+                self.prof(Stage::NgramUpload, t_up.elapsed());
+            }
+            self.ws.ple_emb.as_ptr() as *const c_void
+        };
 
         let ple = self.w.layers[layer].ple.unwrap();
         let w_key = self.store.device_ptr(ple.key_proj)?;
@@ -1335,10 +1343,10 @@ impl Engine {
         let s = &self.stream;
 
         self.lt
-            .gemm_bf16_raw(s, self.ws.ple_emb.as_ptr() as *const c_void, w_key as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, pe)
+            .gemm_bf16_raw(s, emb, w_key as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, pe)
             .map_err(|e| format!("ple key: {e}"))?;
         self.lt
-            .gemm_bf16_raw(s, self.ws.ple_emb.as_ptr() as *const c_void, w_val as *const c_void, self.ws.ple_val.as_ptr(), t, h, pe)
+            .gemm_bf16_raw(s, emb, w_val as *const c_void, self.ws.ple_val.as_ptr(), t, h, pe)
             .map_err(|e| format!("ple value: {e}"))?;
         ops::rmsnorm_grouped(s, self.ws.ple_key.as_ptr() as *const c_void, w_nk as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, h, cfg.rms_norm_eps)
             .map_err(|e| format!("ple norm_key: {e}"))?;
@@ -1467,8 +1475,19 @@ impl Engine {
         // any segment length row by row, so it is the right choice whenever the
         // longest segment is short.
         let max_seg = groups.iter().map(|g| g.len).max().unwrap_or(0);
+        // A recording forward is a speculative verify of one sequence, which
+        // has left the snapshot of its DeltaNet states to this kernel: the
+        // state it loads is the state before the verify.
+        let snap: *mut f32 = if self.recording {
+            if groups.len() != 1 || max_seg > GDN_RECURRENT_MAX_ROWS {
+                return Err("a recording forward must be one short sequence".into());
+            }
+            unsafe { self.snap_buf.as_ptr().add(gi * self.state.gdn_state_bytes()) as *mut f32 }
+        } else {
+            std::ptr::null_mut()
+        };
         if max_seg <= GDN_RECURRENT_MAX_ROWS {
-            kernels::gdn_recurrent(
+            kernels::gdn_recurrent_snap(
                 s,
                 self.ws.gdn_q.as_ptr() as *const c_void,
                 self.ws.gdn_k.as_ptr() as *const c_void,
@@ -1477,6 +1496,7 @@ impl Engine {
                 self.ws.b.as_ptr() as *const c_void,
                 a_log, dt_bias, slot_ptr, state_ptr,
                 self.ws.core.as_ptr(),
+                snap,
                 self.gdn_ws.as_ptr(), self.gdn_ws.bytes(),
                 t, hk, hv, dk, dv,
             )

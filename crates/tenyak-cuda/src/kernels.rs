@@ -33,6 +33,27 @@ extern "C" {
         chunk_size: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_gdn_recurrent_snap(
+        q_raw: *const c_void,
+        k_raw: *const c_void,
+        v_raw: *const c_void,
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        slot: *const c_int,
+        state: *mut f32,
+        out: *mut c_void,
+        snap: *mut f32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        hk: c_int,
+        hv: c_int,
+        dk: c_int,
+        dv: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_gdn_recurrent(
         q_raw: *const c_void,
         k_raw: *const c_void,
@@ -310,6 +331,39 @@ pub fn gdn_recurrent(
     check(unsafe {
         ty_gdn_recurrent(
             q_raw, k_raw, v_raw, a, b, a_log, dt_bias, slot, state, out, workspace,
+            workspace_bytes, t as c_int, hk as c_int, hv as c_int, dk as c_int, dv as c_int,
+            s.as_ptr(),
+        )
+    })
+}
+
+/// [`gdn_recurrent`] that also saves the (single) slot's state as it was
+/// before the call into `snap`, `[hv, dk, dv]` fp32.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recurrent_snap(
+    s: &Stream,
+    q_raw: *const c_void,
+    k_raw: *const c_void,
+    v_raw: *const c_void,
+    a: *const c_void,
+    b: *const c_void,
+    a_log: *const f32,
+    dt_bias: *const f32,
+    slot: *const i32,
+    state: *mut f32,
+    out: *mut c_void,
+    snap: *mut f32,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_gdn_recurrent_snap(
+            q_raw, k_raw, v_raw, a, b, a_log, dt_bias, slot, state, out, snap, workspace,
             workspace_bytes, t as c_int, hk as c_int, hv as c_int, dk as c_int, dv as c_int,
             s.as_ptr(),
         )

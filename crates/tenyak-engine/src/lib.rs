@@ -2,6 +2,7 @@
 
 pub mod forward;
 pub mod mtp;
+pub mod pick;
 pub mod golden;
 pub mod hc;
 pub mod imageproc;
