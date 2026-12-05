@@ -76,7 +76,7 @@ fn parse() -> Args {
     let mut i = 1;
     while i < argv.len() {
         let flag = argv[i].as_str();
-        let mut value = |i: &mut usize| -> String {
+        let value = |i: &mut usize| -> String {
             *i += 1;
             argv.get(*i).cloned().unwrap_or_else(|| {
                 eprintln!("{flag} needs a value");

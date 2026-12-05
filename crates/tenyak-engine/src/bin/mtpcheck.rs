@@ -240,7 +240,7 @@ fn main() {
     }
 
     // the integer tensors: the router's top-k and the indexer's selection
-    let mut ints: Vec<(String, Vec<i64>)> = caps_i.clone();
+    let ints: Vec<(String, Vec<i64>)> = caps_i.clone();
     for (name, got) in &ints {
         let Some(golden) = g.ints(name).ok() else {
             println!("{name}: not in the goldens (skipped)");
@@ -403,7 +403,7 @@ fn main() {
         row_logits.iter().filter(|x| **x > v).count()
     };
 
-    let mut report = |label: &str, run: &[f32], budget: f32| -> bool {
+    let report = |label: &str, run: &[f32], budget: f32| -> bool {
         let mut n_flip = 0usize;
         let mut n_explained = 0usize;
         let mut n_outside_top2 = 0usize;

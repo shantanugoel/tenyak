@@ -64,10 +64,6 @@ fn gdn_chunk_rows() -> i32 {
         .unwrap_or(32)
 }
 
-fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
-    unsafe { (p as *mut u8).add(bytes) as *mut c_void }
-}
-
 /// One sequence's run of rows inside a batched call.
 ///
 /// A batched call lays its tokens out as `[group 0 rows][group 1 rows]...`, and
@@ -151,8 +147,6 @@ pub struct Engine {
     gpuprof: bool,
     /// Moving cursor for `gmark`.
     cursor: RefCell<std::time::Instant>,
-    /// Whether the background warmer has been released yet.
-    warmer_released: bool,
     /// Debug: stop after this many layers.
     max_layers: usize,
     capture: bool,
@@ -439,7 +433,6 @@ impl Engine {
             profile: Self::profile_from_env(),
             gpuprof: std::env::var("TENYAK_GPUPROF").is_ok(),
             cursor: RefCell::new(std::time::Instant::now()),
-            warmer_released: false,
             max_layers: std::env::var("TENYAK_MAX_LAYERS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1730,18 +1723,12 @@ impl Engine {
         self.gmark(Stage::QsaAttention);
         self.mark("qsa attention", &tq);
 
-        // Captures report the first group's cache (verification runs one slot).
-        let cap_slot = self.cap_slot;
-        self.cap(
-            &format!("qsa.{tag}.keys"),
-            st.kv_k,
-            self.state.max_len * nkv * hd,
-        );
-        self.cap(
-            &format!("qsa.{tag}.values"),
-            st.kv_v,
-            self.state.max_len * nkv * hd,
-        );
+        // Captures report the first group's cache (verification runs one slot);
+        // `st` points at slot 0 of this layer and the slots are contiguous.
+        let per_slot = self.state.max_len * nkv * hd;
+        let slot_off = |p: *mut c_void| unsafe { (p as *mut u8).add(self.cap_slot * per_slot * 2) as *mut c_void };
+        self.cap(&format!("qsa.{tag}.keys"), slot_off(st.kv_k), per_slot);
+        self.cap(&format!("qsa.{tag}.values"), slot_off(st.kv_v), per_slot);
 
 
         self.lt

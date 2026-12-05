@@ -133,10 +133,6 @@ struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    fn id(&self, name: &str) -> Result<usize, String> {
-        self.store.require(name).map(|t| t.id)
-    }
-
     /// Resolve and check the shape, so a config/checkpoint disagreement fails
     /// at load instead of as a silent wrong answer later.
     fn shaped(&self, name: &str, want: &[usize]) -> Result<usize, String> {

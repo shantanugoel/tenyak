@@ -50,7 +50,7 @@ use std::collections::HashMap;
 
 const LN2_HI: f32 = 6.9314578036e-1;
 const LN2_LO: f32 = 1.4286067653e-6;
-const LOG2E: f32 = 1.4426950408889634;
+const LOG2E: f32 = std::f32::consts::LOG2_E;
 
 /// Elements per block in the exponentiation and prefix-sum passes.
 const BLOCK: usize = 64;

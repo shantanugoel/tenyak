@@ -58,7 +58,7 @@ fn main() {
     let mut checked = 0usize;
     let mut skipped: Vec<String> = Vec::new();
 
-    let mut check = |prefix: &str,
+    let check = |prefix: &str,
                      engine: &mut Engine,
                      ok: &mut bool,
                      checked: &mut usize,

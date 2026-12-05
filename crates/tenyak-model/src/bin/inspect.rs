@@ -2,7 +2,6 @@
 //! it takes to open, whether the n-gram constants in the checkpoint match the
 //! reference construction, and (optionally) how long a full warm takes.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 

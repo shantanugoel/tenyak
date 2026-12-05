@@ -353,11 +353,6 @@ fn copy_d2d(
         .map_err(|e| format!("device copy: {e}"))
 }
 
-/// The row-major bf16 element count of `[rows, cols]`.
-fn bf16_bytes(rows: usize, cols: usize) -> usize {
-    rows * cols * 2
-}
-
 // ---------------------------------------------------------------------------
 // The head, on the engine
 // ---------------------------------------------------------------------------

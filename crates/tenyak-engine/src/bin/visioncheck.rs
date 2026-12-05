@@ -297,7 +297,7 @@ fn main() {
     let mut tower = VisionTower::new(&store, vcfg, patches.max(1024)).expect("vision tower");
     tower.set_capture(true, &args.capture_blocks);
     tower.set_injection(Some(inject.clone()), Some(inject_merger.clone()));
-    let out_inj = tower.encode(&stream, &pixel_values, &grid).expect("encode (injected)");
+    let _out_inj = tower.encode(&stream, &pixel_values, &grid).expect("encode (injected)");
     let caps_inj = tower.take_captures();
     println!(
         "weights: {} tensors promoted to the device, {:.3} GiB resident, \

@@ -119,11 +119,6 @@ pub struct StatePool {
     pub max_groups: usize,
 }
 
-fn buf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
-    let b = DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))?;
-    b.zero().map_err(|e| format!("zero {what}: {e}"))?;
-    Ok(b)
-}
 
 impl StatePool {
     pub fn new(cfg: &TextConfig, slots: usize, max_len: usize) -> Result<Self, String> {

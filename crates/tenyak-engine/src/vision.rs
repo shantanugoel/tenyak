@@ -229,7 +229,7 @@ impl VisionWeights {
         let nh = cfg.num_heads;
         let merged = h * cfg.spatial_merge_size * cfg.spatial_merge_size;
 
-        let mut shaped = |name: &str, want: &[usize]| -> Result<usize, String> {
+        let shaped = |name: &str, want: &[usize]| -> Result<usize, String> {
             let t = store.require(name)?;
             if t.shape != want {
                 return Err(format!(

@@ -3,6 +3,12 @@
 //! Everything here is deliberately minimal: raw pointers, explicit streams,
 //! and an error code convention (`0` = success). Higher layers own the
 //! lifetimes.
+//!
+//! The kernel wrappers take device pointers and hand them to the GPU; the host
+//! never dereferences them, so they are not `unsafe fn` (clippy's
+//! `not_unsafe_ptr_arg_deref` cannot see that), and they take one argument per
+//! kernel parameter (`too_many_arguments`).
+#![allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};

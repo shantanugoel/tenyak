@@ -68,8 +68,8 @@ fn main() {
         path.display()
     );
     unsafe {
-        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
     while !STOP.load(Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(200));
