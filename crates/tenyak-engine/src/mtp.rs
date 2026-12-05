@@ -905,6 +905,30 @@ impl Engine {
         token: u32,
         k: usize,
     ) -> Result<SpecStep, String> {
+        self.speculative_step_with(slot, token, k, |_, row| (argmax(row), false))
+    }
+
+    /// [`Engine::speculative_step`] with the caller choosing the tokens.
+    ///
+    /// `pick(i, row)` is called for the verify's logits rows in order and
+    /// returns the token committed at that position and whether the sequence
+    /// stops there.  Row `i + 1` is only offered when row `i`'s token equals
+    /// draft `i`: the row was computed from that draft, so it is the true
+    /// next-token distribution only then.  Sampling each row and accepting a
+    /// draft iff the sample equals it commits exactly the sequence that
+    /// sampling one token at a time would — for a deterministic draft this is
+    /// the same law as speculative rejection sampling — so `pick` may be any
+    /// sampler, not only argmax.
+    ///
+    /// When `pick` stops the sequence, the state is left as the verify left it
+    /// (the slot is about to be freed) and the head is not synced.
+    pub fn speculative_step_with(
+        &mut self,
+        slot: usize,
+        token: u32,
+        k: usize,
+        mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<SpecStep, String> {
         if self.mtp.is_none() {
             return Err("this checkpoint has no MTP head".into());
         }
@@ -952,14 +976,30 @@ impl Engine {
         let verify_s = t_verify.elapsed().as_secs_f64();
 
         // ---- accept the longest matching prefix ---------------------------
-        let mut accepted = 0usize;
-        for i in 0..k {
-            let row = &logits[i * v..(i + 1) * v];
-            if argmax(row) == drafts[i] {
-                accepted += 1;
-            } else {
+        // `out[i]` is the token committed at position l + 1 + i; drafts
+        // 0..accepted matched, and out[accepted] is the bonus (the trunk's own
+        // token at the first mismatch, or after the last draft).
+        let mut out: Vec<u32> = Vec::with_capacity(k + 1);
+        let mut stopped = false;
+        for i in 0..=k {
+            let (tok, stop) = pick(i, &mut logits[i * v..(i + 1) * v]);
+            out.push(tok);
+            if stop {
+                stopped = true;
                 break;
             }
+            if i == k || tok != drafts[i] {
+                break;
+            }
+        }
+        let accepted = out.len() - 1;
+        if stopped {
+            if let Some(t) = self.spec_timing.as_mut() {
+                t.draft_s += draft_s;
+                t.verify_s += verify_s;
+                t.steps += 1;
+            }
+            return Ok(SpecStep { accepted, tokens: out });
         }
 
         // ---- roll back ----------------------------------------------------
@@ -981,11 +1021,11 @@ impl Engine {
                 self.state.ngram_ctx[slot] = self.ngram_ctx_after(&ngram_ctx, &kept);
                 self.state.seq_len[slot] = l + accepted + 1;
                 self.last_rows[slot] = accepted + 1;
-                logits.truncate((accepted + 1) * v);
             } else {
                 self.state.ngram_ctx[slot] = ngram_ctx;
                 self.state.seq_len[slot] = l;
-                logits = self.forward(slot, &kept)?;
+                // the rows' logits were already picked from the verify
+                self.forward(slot, &kept)?;
             }
             // The head's rows past the accepted length are stale: they were
             // written from the rejected draft tokens.  The head's indexer
@@ -999,10 +1039,9 @@ impl Engine {
         let rollback_s = t_roll.elapsed().as_secs_f64();
 
         // ---- the bonus token ----------------------------------------------
-        // The last logits row is the trunk's prediction for the token at the
-        // new sequence length — the bonus that replaces the first rejected
-        // draft.
-        let bonus = argmax(&logits[logits.len() - v..]);
+        // The trunk's token at the new sequence length, which replaces the
+        // first rejected draft.
+        let bonus = out[accepted];
 
         // ---- fill the head's rows ------------------------------------------
         // The head's rows up to the new sequence length can now be filled with
@@ -1021,8 +1060,6 @@ impl Engine {
             t.steps += 1;
         }
 
-        let mut out = drafts[..accepted].to_vec();
-        out.push(bonus);
         Ok(SpecStep {
             accepted,
             tokens: out,

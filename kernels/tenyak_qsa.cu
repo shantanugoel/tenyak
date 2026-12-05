@@ -2204,8 +2204,15 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
     const int want_blocks = 192;
     int nchunks = 1;
     int kpc = W;
+    // Up to QSA_SPLIT_INVARIANT_T rows the split is the T = 1 split for every
+    // row, so a row's attention is computed (and rounded) the same whatever
+    // else is in the call: a speculative verify's rows then equal the
+    // one-token decode steps they stand for.  Past it, the blocks are shared
+    // out over the rows.
+    constexpr int QSA_SPLIT_INVARIANT_T = 16;
     if ((long long)T * Hkv < want_blocks && W > nwb) {
-        nchunks = (int)(((long long)want_blocks + (long long)T * Hkv - 1) / ((long long)T * Hkv));
+        const long long rows = T <= QSA_SPLIT_INVARIANT_T ? 1 : (long long)T;
+        nchunks = (int)(((long long)want_blocks + rows * Hkv - 1) / (rows * Hkv));
         int per = (W + nchunks - 1) / nchunks;
         per = ((per + nwb - 1) / nwb) * nwb;
         if (per < nwb) per = nwb;

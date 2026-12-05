@@ -1149,6 +1149,7 @@ impl Engine {
             )
             .map_err(|e| format!("attn {e}"))?;
             self.gmark(Stage::HcPost);
+            self.cap(&format!("layer.{l}.post_attn"), self.ws.hidden.as_ptr(), t * hdim);
 
             self.gmark(Stage::Other);
             hyper_connection(
@@ -1161,6 +1162,8 @@ impl Engine {
 
             self.gmark(Stage::HyperConn);
             self.mark(&format!("layer {l} mlp hc"), &t0);
+            self.cap(&format!("hc.{l}.mlp_mixed"), self.ws.mixed.as_ptr(), t * h);
+            self.cap(&format!("hc.{l}.mlp_low"), self.ws.lowrank.as_ptr(), t * low);
             self.gmark(Stage::Other);
             self.moe_block(
                 &self.ws,

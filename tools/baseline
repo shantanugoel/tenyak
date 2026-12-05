@@ -23,11 +23,13 @@ run() { echo; echo "### $*"; "$@" 2>&1 | tail -25; }
     TENYAK_MAX_LAYERS=3 run $T/decodecheck tools/oracle/tiny-model-stacked tmp/oracle/tiny-fp32
     run $T/forwardcheck tools/oracle/tiny-model-stacked tmp/oracle/tiny-bf16 tmp/oracle/tiny-fp32
     run $T/mtpcheck tmp/oracle/tiny-model-mtp tmp/oracle/tiny-mtp
+    run $T/schedcheck tmp/oracle/tiny-model-mtp
     run cargo test -p tenyak-tokenizer --release
   fi
   if [[ "$mode" == "real" || "$mode" == "all" ]]; then
     run $T/forwardcheck models/qwen4-35b-a3b tmp/oracle/real-bf16
     run $T/mtpcheck models/qwen4-35b-a3b tmp/oracle/real-mtp
+    run $T/schedcheck models/qwen4-35b-a3b --spec-only
     run $T/visioncheck models/qwen4-35b-a3b tmp/oracle/vision --fp32 tmp/oracle/vision-fp32 --capture-blocks 0,6,13,20,26 --neg-control
     run $T/visionfwd models/qwen4-35b-a3b tmp/oracle/vision
   fi

@@ -19,7 +19,41 @@
 
 use std::path::Path;
 
+use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K};
 use tenyak_engine::{Engine, Scheduler};
+
+/// Temperature sampling with a seeded generator, so two runs that sample the
+/// same rows in the same order produce the same tokens.
+struct Seeded {
+    state: u64,
+    temp: f32,
+}
+impl RequestHooks for Seeded {
+    fn sample(&mut self, row: &mut [f32]) -> u32 {
+        let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0f64;
+        for x in row.iter_mut() {
+            *x = ((*x - m) / self.temp).exp();
+            sum += *x as f64;
+        }
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        let u = (self.state >> 11) as f64 / (1u64 << 53) as f64 * sum;
+        let mut acc = 0f64;
+        for (i, x) in row.iter().enumerate() {
+            acc += *x as f64;
+            if acc >= u {
+                return i as u32;
+            }
+        }
+        (row.len() - 1) as u32
+    }
+    fn on_token(&mut self, _token: u32) -> bool {
+        false
+    }
+    fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
+}
 use tenyak_model::Config;
 
 fn prompt(seed: usize, len: usize, vocab: usize) -> Vec<u32> {
@@ -55,8 +89,14 @@ fn main() {
     // Without logits (an early-stopped model) the scheduler runs in dry-run mode
     // and only the row planning is checked.
     let dry = std::env::var("TENYAK_MAX_LAYERS").is_ok();
+    // `--spec-only`: just the speculative section (the batched-vs-solo section
+    // needs batch-invariant kernels, which the tiny model has and the real
+    // checkpoint's T > 2 paths do not)
+    let spec_only = args.iter().any(|a| a == "--spec-only");
+    let mut ok = true;
 
     // ---- batched through the scheduler --------------------------------
+    if !spec_only {
     let engine = Engine::new(model_dir, row_budget, slots, max_len, slots).expect("engine");
     let mut sched = Scheduler::new(engine, row_budget, prefill_chunk).expect("scheduler");
     sched.set_dry_run(dry);
@@ -85,13 +125,13 @@ fn main() {
         }
     }
     let batched = sched.take_finished();
+    drop(sched); // one engine at a time: the real model fits only once
     println!(
         "scheduler: {} requests in {steps} steps, max {max_rows} rows/step, {emitted_total} tokens emitted",
         requests.len()
     );
 
     // ---- each request alone -------------------------------------------
-    let mut ok = true;
     if dry {
         // planning-only: every prompt must have been consumed and every request
         // finished, with nothing left queued or live
@@ -138,6 +178,75 @@ fn main() {
             if got.len() > *n {
                 println!("FAIL request {id}: generated {} tokens, asked for {n}", got.len());
                 ok = false;
+            }
+        }
+    }
+
+    }
+
+    // ---- speculative decoding (MTP head) --------------------------------
+    // One request alone, plain decoding against speculative steps of k = 1:
+    // the committed tokens must be identical, greedy and sampled.  That holds
+    // bitwise because every kernel computes a row of a 2-row call exactly as
+    // it computes a 1-row call (the QSA split, the decode hyper-connection
+    // kernels).  From k = 2 the verify has 3+ rows and the hyper-connection
+    // takes the unfused path (`TENYAK_HC_SMALL_MAX_T`), so its rows are not
+    // bitwise equal and only k = 1 is checked exactly.  The positive control
+    // is that speculative steps ran.
+    if !dry {
+        let probe = Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
+        let has_head = probe.mtp.is_some();
+        drop(probe);
+        if !has_head {
+            println!("speculative: the checkpoint has no MTP head, skipped");
+        } else {
+            // one engine for every run (the real model fits only once)
+            let mut eng = Some(Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine"));
+            let mut run = |p: &[u32], n: usize, k: usize, sampled: bool| -> (Vec<u32>, (u64, u64)) {
+                let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
+                sc.set_speculative(k);
+                assert_eq!(sc.speculative(), k, "speculative k={k} was not enabled");
+                let hooks: Option<Box<dyn RequestHooks>> = if sampled {
+                    Some(Box::new(Seeded { state: 0x9E3779B97F4A7C15, temp: 1.5 }))
+                } else {
+                    None
+                };
+                let id = sc.submit_with(p.to_vec(), n, Vec::new(), None, hooks).expect("submit");
+                while !sc.is_idle() {
+                    sc.step().expect("step");
+                }
+                let out = sc.take_finished().into_iter().find(|(i, _)| *i == id).map(|(_, v)| v).unwrap();
+                let st = sc.spec_stats();
+                eng = Some(sc.into_engine());
+                (out, st)
+            };
+            let (mut steps, mut acc) = (0u64, 0u64);
+            let pattern: Vec<u32> = (0..48).map(|i| (100 + (i % 12) * 7) as u32 % (vocab as u32 - 1)).collect();
+            for (seed, len) in [(10usize, 5usize), (11, 19), (12, 1), (0, 0)] {
+                let p = if len == 0 { pattern.clone() } else { prompt(seed, len, vocab) };
+                for sampled in [false, true] {
+                    let (want, _) = run(&p, 40, 0, sampled);
+                    for k in 1..=1usize {
+                        let (got, (s, a)) = run(&p, 40, k, sampled);
+                        steps += s;
+                        acc += a;
+                        if got != want {
+                            ok = false;
+                            println!(
+                                "FAIL speculative k={k} sampled={sampled} prompt {seed}: tokens differ\n  spec  {got:?}\n  plain {want:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            // A random head (the tiny oracle) never has a draft accepted, so
+            // only the rejection path runs there; the real checkpoint covers
+            // acceptance.  Steps must have run either way.
+            if steps == 0 {
+                ok = false;
+                println!("FAIL speculative: no speculative step ran");
+            } else {
+                println!("speculative: k=1, greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)");
             }
         }
     }

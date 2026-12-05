@@ -55,6 +55,12 @@ struct Live {
     /// pending image, in the same order.
     runs: VecDeque<(usize, usize)>,
     prompt_len: usize,
+    /// Whether the MTP head has seen every row of this sequence, so a
+    /// speculative step may draft from it.  The head is filled after a call
+    /// that carries this sequence alone; a batched call leaves it behind for
+    /// good (its rows cannot be filled later: the trunk's hidden states are
+    /// gone).
+    head_synced: bool,
 }
 
 impl Live {
@@ -146,6 +152,26 @@ pub struct Scheduler {
     /// the whole admission / chunking / batching path on a model that is stopped
     /// early (`TENYAK_MAX_LAYERS`) and therefore produces no logits.
     dry_run: bool,
+    /// Draft length of a speculative step (0 = off).  See [`Scheduler::step`].
+    spec_k: usize,
+    /// Speculative steps run and drafts accepted, for reporting.
+    spec_steps: u64,
+    spec_accepted: u64,
+}
+
+/// Longest draft a speculative step may use; the engine must keep
+/// `SPEC_MAX_K + 1` logits rows for it.
+pub const SPEC_MAX_K: usize = 4;
+
+/// The default draft length: `TENYAK_SPEC_K` (0 turns speculative decoding
+/// off), else 1 — at k = 1 the head's draft is accepted ~75-80% of the time on
+/// prose and a two-row verify costs ~1.3 one-row steps.
+pub fn default_spec_k() -> usize {
+    std::env::var("TENYAK_SPEC_K")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .min(SPEC_MAX_K)
 }
 
 impl Scheduler {
@@ -184,7 +210,34 @@ impl Scheduler {
             finished: Vec::new(),
             next_id: 0,
             dry_run: false,
+            spec_k: 0,
+            spec_steps: 0,
+            spec_accepted: 0,
         })
+        .map(|mut sc| {
+            sc.set_speculative(default_spec_k());
+            sc
+        })
+    }
+
+    /// Speculative decoding with the checkpoint's MTP head: while exactly one
+    /// sequence is live, decoding and nothing is queued, a step drafts `k`
+    /// tokens with the head and verifies them in one `k + 1`-row forward.
+    /// The committed tokens are the ones the request's sampler picks row by
+    /// row (see [`Engine::speculative_step_with`]), so the output is what
+    /// plain decoding would produce.  `k = 0` turns it off; it is also off
+    /// when the checkpoint has no head or the engine keeps too few logits
+    /// rows.
+    pub fn set_speculative(&mut self, k: usize) {
+        let ok = self.engine.mtp.is_some() && self.engine.ws.logits_rows > k;
+        self.spec_k = if ok { k.min(SPEC_MAX_K) } else { 0 };
+    }
+    pub fn speculative(&self) -> usize {
+        self.spec_k
+    }
+    /// `(speculative steps, drafts accepted)` so far.
+    pub fn spec_stats(&self) -> (u64, u64) {
+        (self.spec_steps, self.spec_accepted)
     }
 
     /// Plan and run batches without sampling; see [`Scheduler::dry_run`].
@@ -193,6 +246,12 @@ impl Scheduler {
     }
     pub fn dry_run(&self) -> bool {
         self.dry_run
+    }
+
+    /// Give the engine back (its slots are freed as requests finish; a
+    /// scheduler that is not idle leaves live slots behind).
+    pub fn into_engine(self) -> Engine {
+        self.engine
     }
 
     pub fn engine(&self) -> &Engine {
@@ -359,7 +418,21 @@ impl Scheduler {
                 hooks: p.hooks,
                 images: p.images.into(),
                 runs: p.runs,
+                head_synced: self.spec_k > 0,
             });
+        }
+
+        // ---- speculative step: one sequence, decoding, nothing queued -----
+        if self.spec_k > 0 && !self.dry_run && self.pending.is_empty() && self.live.len() == 1 {
+            let seq = &self.live[0];
+            let left = seq.max_new_tokens.saturating_sub(seq.generated.len());
+            let room = self.engine.state.max_len - self.engine.state.seq_len[seq.slot];
+            if !seq.finished && !seq.is_prefilling() && seq.head_synced && left >= 2 && room > self.spec_k + 1
+            {
+                self.spec_step(&mut report)?;
+                self.reap(&mut report);
+                return Ok(report);
+            }
         }
 
         // ---- build the batch -------------------------------------------
@@ -469,6 +542,20 @@ impl Scheduler {
         report: &mut StepReport,
     ) -> Result<(), String> {
         let mut logits = self.engine.forward_batch_with_images(tokens, slots, images)?;
+        // Keep the MTP head of a sequence that runs alone in step with the
+        // trunk; one that shares a call falls behind for good.
+        let alone = plan.len() == 1;
+        let mut sync_after: Option<usize> = None;
+        for &(i, _, _) in plan {
+            let seq = &mut self.live[i];
+            if seq.head_synced {
+                if alone && images.is_empty() {
+                    sync_after = Some(i);
+                } else {
+                    seq.head_synced = false;
+                }
+            }
+        }
 
         if self.dry_run {
             // no sampling: a sequence is done once its prompt is consumed
@@ -530,6 +617,75 @@ impl Scheduler {
                 seq.finished = true;
                 seq.finish = Some(r);
             }
+        }
+        if let Some(i) = sync_after {
+            let seq = &mut self.live[i];
+            if !seq.finished {
+                // the token after this call's rows: the next prompt token, or
+                // the one just sampled
+                let next = match seq.remaining.first() {
+                    Some(&t) => Some(t),
+                    None => seq.generated.last().copied(),
+                };
+                match next {
+                    Some(next) => {
+                        if let Err(e) = self.engine.mtp_sync(seq.slot, tokens, next) {
+                            eprintln!("[tenyak] MTP head sync failed ({e}); speculative decoding off for request {}", seq.id);
+                            seq.head_synced = false;
+                        }
+                    }
+                    None => seq.head_synced = false,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One speculative step for `live[0]` (see [`Scheduler::set_speculative`]).
+    fn spec_step(&mut self, report: &mut StepReport) -> Result<(), String> {
+        let eos = self.engine.eos() as u32;
+        let left = {
+            let seq = &self.live[0];
+            seq.max_new_tokens - seq.generated.len()
+        };
+        let k = self.spec_k.min(left - 1);
+        let seq = &mut self.live[0];
+        let token = *seq.generated.last().expect("decoder has a token");
+        let slot = seq.slot;
+        let mut emitted: Vec<u32> = Vec::with_capacity(k + 1);
+        let step = self.engine.speculative_step_with(slot, token, k, |_, row| {
+            let tok = match seq.hooks.as_mut() {
+                Some(h) => h.sample(row),
+                None => greedy_row(row),
+            };
+            seq.generated.push(tok);
+            emitted.push(tok);
+            let mut reason = None;
+            if let Some(h) = seq.hooks.as_mut() {
+                if h.on_token(tok) {
+                    reason = Some(FinishReason::Stopped);
+                }
+            }
+            if reason.is_none() {
+                if tok == eos {
+                    reason = Some(FinishReason::Eos);
+                } else if seq.generated.len() >= seq.max_new_tokens {
+                    reason = Some(FinishReason::Length);
+                }
+            }
+            if let Some(r) = reason {
+                seq.finished = true;
+                seq.finish = Some(r);
+            }
+            (tok, seq.finished)
+        })?;
+        self.spec_steps += 1;
+        self.spec_accepted += step.accepted as u64;
+        report.decoding += 1;
+        report.rows += k + 1;
+        let id = self.live[0].id;
+        for t in emitted {
+            report.emitted.push((id, t));
         }
         Ok(())
     }

@@ -158,7 +158,8 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         cfg.row_budget,
         cfg.slots,
         cfg.max_len,
-        cfg.slots,
+        // a speculative step verifies up to SPEC_MAX_K + 1 rows of one slot
+        cfg.slots.max(tenyak_engine::scheduler::SPEC_MAX_K + 1),
     )?;
     if let Some(patches) = cfg.vision_max_patches {
         engine.enable_vision(patches)?;
