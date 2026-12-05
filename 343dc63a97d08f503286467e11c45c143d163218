@@ -1,5 +1,5 @@
-# gate FAIL: 343dc63a9
-2026-12-05T23:21:46, 16.0 min, stages: fast cpu correct exact perf
+# gate PASS: 343dc63a9
+2026-12-05T23:51:33, 14.0 min, stages: fast cpu correct exact perf
 
 | stage | check | result | detail |
 |---|---|---|---|
@@ -21,7 +21,7 @@
 | cpu | decoder fuzz | pass | fuzz: 14211 decoded, 18789 refused, 0 panics |
 | correct | forwardcheck | pass | 653 checks, all passed |
 | correct | mtpcheck | pass | 23 checks, all passed |
-| correct | graphcheck | **FAIL** | rc=1: min_avail=44G rc=1 |
+| correct | graphcheck | pass | graphcheck: PASS |
 | correct | servecheck | pass | servecheck: PASS |
 | correct | schedcheck spec MTP | pass | schedcheck: PASS |
 | correct | schedcheck spec DFlash2 | pass | schedcheck: PASS |
@@ -44,19 +44,19 @@
 
 | metric | now | baseline | Δ | tol | status | note |
 |---|---|---|---|---|---|---|
-| cold_first_s | 2.383 | 2.436 | -2.18% | 12.0% | ok |  |
-| cold_resident_s | 8.050 | 8.070 | -0.25% | 12.0% | ok |  |
-| decode_64k_ms | 33.011 | 32.884 | +0.39% | 2.0% | ok |  |
-| decode_8k_ms | 32.114 | 32.069 | +0.14% | 2.0% | ok |  |
-| multi_1x_dflash_tps | 46.480 | 46.830 | -0.75% | 3.0% | ok |  |
-| multi_1x_mtp_tps | 43.070 | 43.100 | -0.07% | 3.0% | ok |  |
-| multi_1x_plain_tps | 31.720 | 31.760 | -0.13% | 3.0% | ok |  |
-| multi_2x_dflash_tps | 75.180 | 75.020 | +0.21% | 3.0% | ok |  |
-| multi_2x_mtp_tps | 64.220 | 64.280 | -0.09% | 3.0% | ok |  |
-| multi_2x_plain_tps | 48.500 | 48.450 | +0.10% | 3.0% | ok |  |
-| multi_4x_dflash_tps | 81.200 | 81.410 | -0.26% | 3.0% | ok |  |
-| multi_4x_mtp_tps | 77.460 | 77.430 | +0.04% | 3.0% | ok |  |
-| multi_4x_plain_tps | 68.240 | 68.310 | -0.10% | 3.0% | ok |  |
-| prefill_64k_tps | 5330.000 | 5331.200 | -0.02% | 2.5% | ok |  |
-| prefill_8k_tps | 5417.000 | 5392.600 | +0.45% | 2.5% | ok |  |
-| warm_first_s | 1.456 | 1.500 | -2.96% | 15.0% | ok |  |
+| cold_first_s | 2.361 | 2.436 | -3.06% | 12.0% | ok |  |
+| cold_resident_s | 8.040 | 8.070 | -0.37% | 12.0% | ok |  |
+| decode_64k_ms | 32.977 | 32.884 | +0.28% | 2.0% | ok |  |
+| decode_8k_ms | 32.180 | 32.069 | +0.35% | 2.0% | ok |  |
+| multi_1x_dflash_tps | 46.720 | 46.830 | -0.23% | 3.0% | ok |  |
+| multi_1x_mtp_tps | 43.090 | 43.100 | -0.02% | 3.0% | ok |  |
+| multi_1x_plain_tps | 31.700 | 31.760 | -0.19% | 3.0% | ok |  |
+| multi_2x_dflash_tps | 75.080 | 75.020 | +0.08% | 3.0% | ok |  |
+| multi_2x_mtp_tps | 64.260 | 64.280 | -0.03% | 3.0% | ok |  |
+| multi_2x_plain_tps | 48.450 | 48.450 | +0.00% | 3.0% | ok |  |
+| multi_4x_dflash_tps | 80.970 | 81.410 | -0.54% | 3.0% | ok |  |
+| multi_4x_mtp_tps | 77.580 | 77.430 | +0.19% | 3.0% | ok |  |
+| multi_4x_plain_tps | 68.220 | 68.310 | -0.13% | 3.0% | ok |  |
+| prefill_64k_tps | 5328.300 | 5331.200 | -0.05% | 2.5% | ok |  |
+| prefill_8k_tps | 5420.200 | 5392.600 | +0.51% | 2.5% | ok |  |
+| warm_first_s | 1.479 | 1.500 | -1.42% | 15.0% | ok |  |
