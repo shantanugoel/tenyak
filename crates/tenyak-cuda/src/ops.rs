@@ -100,6 +100,7 @@ extern "C" {
         mixed: *mut c_void,
         inj: *mut c_void,
         inv: *mut f32,
+        inv_ready: c_int,
         t: c_int,
         h: c_int,
         hc: c_int,
@@ -941,6 +942,7 @@ pub fn hc_fused_small(
     mixed: *mut c_void,
     inj: *mut c_void,
     inv: *mut f32,
+    inv_ready: bool,
     t: usize,
     h: usize,
     hc: usize,
@@ -948,6 +950,9 @@ pub fn hc_fused_small(
     eps: f32,
 ) -> CudaResult<()> {
     check(unsafe {
-        ty_hc_fused_small(x, w_norm, w_down, w_up, w_inj, low, mixed, inj, inv, t as c_int, h as c_int, hc as c_int, lowr as c_int, eps, s.as_ptr())
+        ty_hc_fused_small(
+            x, w_norm, w_down, w_up, w_inj, low, mixed, inj, inv, inv_ready as c_int, t as c_int, h as c_int, hc as c_int,
+            lowr as c_int, eps, s.as_ptr(),
+        )
     })
 }

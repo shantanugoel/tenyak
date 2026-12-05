@@ -87,6 +87,8 @@ constexpr int HC_NT = 256; // 8 warps
 __global__ __launch_bounds__(HC_NT) void k_hc_stats(const bf16 *__restrict__ x,
                                                     float *__restrict__ inv, int rows, int h,
                                                     int hc, float eps) {
+    pdl_trigger();
+    pdl_wait_launder(x, inv);
     const int r = blockIdx.x;
     if (r >= rows) return;
     __shared__ float red[4][HC_NT / 32];
@@ -584,25 +586,28 @@ constexpr int HS_KIT = 4;
 #define HS_UP_NP 1
 #endif    // K <= HS_KIT * 2048
 
-// low[t, r] (r < lowr) and inj[t, r - lowr] for this block's rows; block 0 also
-// writes inv[t, c] for k_hcs_up_mix.
+// low[t, r] (r < lowr) and inj[t, r - lowr] for this block's rows, from x and
+// its per-stream inverse RMS `inv` [T, hc] (written by hc_post_stats or
+// hc_stats, in the same order a block-wide reduction here would use).  One
+// pass: a thread's 16-byte chunk i of a weight row lines up with chunk i of
+// every token's row, so it normalises its own chunks of x in registers and
+// dots them straight away -- no shared copy of the rows, nothing re-read, and
+// the work per extra token is a handful of independent L2 loads.  Each
+// (row, token) sum runs over the chunks in the same order whatever T is, so a
+// row's outputs do not depend on how many rows share the call.
+template <int TM>
 __global__ __launch_bounds__(HC_NT, HS_MINB) void k_hcs_down(
-    const bf16 *__restrict__ x, const bf16 *__restrict__ w_norm, const bf16 *__restrict__ w_down,
-    const bf16 *__restrict__ w_inj, bf16 *__restrict__ low, bf16 *__restrict__ inj,
-    float *__restrict__ inv_out, int T, int h, int hc, int lowr, int nrows, float eps,
-    float inv_hc) {
-    extern __shared__ __align__(16) unsigned char smem[];
-    bf16 *sN = (bf16 *)smem; // [HS_TG][K]
-    __shared__ float red[HS_TG][4][HC_NT / 32];
-    __shared__ float sInv[HS_TG][4];
-    __shared__ float part[HS_RPB][HS_TG][HC_NT / 32];
+    const bf16 *__restrict__ x, const float *__restrict__ inv, const bf16 *__restrict__ w_norm,
+    const bf16 *__restrict__ w_down, const bf16 *__restrict__ w_inj, bf16 *__restrict__ low,
+    bf16 *__restrict__ inj, int T, int h, int hc, int lowr, int nrows, float inv_hc) {
+    __shared__ float part[HS_RPB][TM][HC_NT / 32];
     const int K = hc * h;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int r0 = blockIdx.x * HS_RPB;
     pdl_trigger();
-    // This block's weight rows, issued before the stats pass so their DRAM
-    // latency overlaps it (K <= HS_KIT * 2048, checked by ty_hc_small_ok),
-    // and before the previous kernel has finished writing x.
+    // This block's weight rows and the norm weight, issued before the PDL wait
+    // so their DRAM latency overlaps the previous kernel (K <= HS_KIT * 2048,
+    // checked by ty_hc_small_ok).
     uint4 wreg[HS_RPB][HS_KIT];
 #pragma unroll
     for (int r = 0; r < HS_RPB; ++r) {
@@ -616,109 +621,70 @@ __global__ __launch_bounds__(HC_NT, HS_MINB) void k_hcs_down(
                                                  : make_uint4(0, 0, 0, 0);
         }
     }
-    pdl_wait_launder(x, low, inj, inv_out);
+    pdl_wait_launder(x, inv, low, inj);
 
-    for (int t0 = 0; t0 < T; t0 += HS_TG) {
-        const int tn = min(HS_TG, T - t0);
-        // per-stream sums of squares
-        for (int tt = 0; tt < tn; ++tt) {
-            const bf16 *xr = x + (size_t)(t0 + tt) * K;
-            for (int c = 0; c < hc; ++c) {
-                float s = 0.f;
-                for (int i = tid * 8; i < h; i += HC_NT * 8) {
-                    const uint4 v = *reinterpret_cast<const uint4 *>(xr + (size_t)c * h + i);
-                    const bf16 *b = reinterpret_cast<const bf16 *>(&v);
+    // tokens in groups of G (4 x 16-byte loads in flight per token, and the
+    // group's sums, fit the register budget next to the weights)
+    constexpr int G = TM < 4 ? TM : 4;
+#pragma unroll 1
+    for (int g0 = 0; g0 < T; g0 += G) {
+        float acc[HS_RPB][G];
 #pragma unroll
-                    for (int q = 0; q < 8; ++q) {
-                        const float f = to_f(b[q]);
-                        s += f * f;
-                    }
-                }
+        for (int r = 0; r < HS_RPB; ++r)
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
-                if (lane == 0) red[tt][c][warp] = s;
-            }
-        }
-        __syncthreads();
-        if (tid < tn * hc) {
-            const int tt = tid / hc, c = tid % hc;
-            float s = 0.f;
+            for (int tt = 0; tt < G; ++tt) acc[r][tt] = 0.f;
 #pragma unroll
-            for (int w = 0; w < HC_NT / 32; ++w) s += red[tt][c][w];
-            const float iv = rsqrtf(s / (float)h + eps);
-            sInv[tt][c] = iv;
-            if (blockIdx.x == 0) inv_out[(size_t)(t0 + tt) * hc + c] = iv;
-        }
-        __syncthreads();
-        // normed rows into smem
-        for (int tt = 0; tt < tn; ++tt) {
-            const bf16 *xr = x + (size_t)(t0 + tt) * K;
-            for (int i = tid * 8; i < K; i += HC_NT * 8) {
+        for (int tt = 0; tt < G; ++tt) {
+            if (g0 + tt >= T) break;
+            const bf16 *xr = x + (size_t)(g0 + tt) * K;
+#pragma unroll
+            for (int it = 0; it < HS_KIT; ++it) {
+                const int i = it * HC_NT * 8 + tid * 8;
+                if (i >= K) break;
                 const uint4 v = *reinterpret_cast<const uint4 *>(xr + i);
-                const uint4 wv = *reinterpret_cast<const uint4 *>(w_norm + i);
+                const float iv = inv[(size_t)(g0 + tt) * hc + i / h];
+                const uint4 wnv = __ldg(reinterpret_cast<const uint4 *>(w_norm + i));
                 const bf16 *b = reinterpret_cast<const bf16 *>(&v);
-                const bf16 *wb = reinterpret_cast<const bf16 *>(&wv);
-                const float iv = sInv[tt][i / h];
-                uint4 o;
-                bf16 *ob = reinterpret_cast<bf16 *>(&o);
+                const bf16 *wnb = reinterpret_cast<const bf16 *>(&wnv);
+                float nf[8];
 #pragma unroll
-                for (int q = 0; q < 8; ++q) ob[q] = to_b((to_f(b[q]) * iv) * (1.f + to_f(wb[q])));
-                *reinterpret_cast<uint4 *>(sN + (size_t)tt * K + i) = o;
-            }
-        }
-        __syncthreads();
-        // dots: every thread strides K for each of the block's rows
-        float acc[HS_RPB][HS_TG];
+                for (int q = 0; q < 8; ++q) nf[q] = to_f(to_b((to_f(b[q]) * iv) * (1.f + to_f(wnb[q]))));
 #pragma unroll
-        for (int r = 0; r < HS_RPB; ++r)
+                for (int r = 0; r < HS_RPB; ++r) {
+                    const bf16 *wb = reinterpret_cast<const bf16 *>(&wreg[r][it]);
 #pragma unroll
-            for (int tt = 0; tt < HS_TG; ++tt) acc[r][tt] = 0.f;
-#pragma unroll
-        for (int it = 0; it < HS_KIT; ++it) {
-            const int i = it * HC_NT * 8 + tid * 8;
-            if (i >= K) break;
-#pragma unroll
-            for (int r = 0; r < HS_RPB; ++r) {
-                const bf16 *wb = reinterpret_cast<const bf16 *>(&wreg[r][it]);
-#pragma unroll
-                for (int tt = 0; tt < HS_TG; ++tt) {
-                    if (tt >= tn) break;
-                    const uint4 nv = *reinterpret_cast<const uint4 *>(sN + (size_t)tt * K + i);
-                    const bf16 *nb = reinterpret_cast<const bf16 *>(&nv);
-#pragma unroll
-                    for (int q = 0; q < 8; ++q) acc[r][tt] += to_f(nb[q]) * to_f(wb[q]);
+                    for (int q = 0; q < 8; ++q) acc[r][tt] += nf[q] * to_f(wb[q]);
                 }
             }
         }
 #pragma unroll
         for (int r = 0; r < HS_RPB; ++r)
 #pragma unroll
-            for (int tt = 0; tt < HS_TG; ++tt) {
+            for (int tt = 0; tt < G; ++tt) {
+                if (g0 + tt >= T) break;
                 float v = acc[r][tt];
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
-                if (lane == 0) part[r][tt][warp] = v;
+                if (lane == 0) part[r][g0 + tt][warp] = v;
             }
-        __syncthreads();
-        if (tid < HS_RPB * tn) {
-            const int r = tid / tn, tt = tid % tn;
-            const int row = r0 + r;
-            if (row < nrows) {
-                float v = 0.f;
+    }
+    __syncthreads();
+    if (tid < HS_RPB * T) {
+        const int r = tid / T, t = tid % T;
+        const int row = r0 + r;
+        if (row < nrows) {
+            float v = 0.f;
 #pragma unroll
-                for (int w = 0; w < HC_NT / 32; ++w) v += part[r][tt][w];
-                const int t = t0 + tt;
-                if (row < lowr) {
-                    const float u = to_f(to_b(v)) * inv_hc;
-                    low[(size_t)t * lowr + row] = to_b(u / (1.f + expf(-u)));
-                } else {
-                    const bf16 sc = to_b(to_f(to_b(v)) * inv_hc);
-                    const bf16 sg = to_b(1.f / (1.f + expf(-to_f(sc))));
-                    inj[(size_t)t * hc + (row - lowr)] = to_b(2.f * to_f(sg));
-                }
+            for (int w = 0; w < HC_NT / 32; ++w) v += part[r][t][w];
+            if (row < lowr) {
+                const float u = to_f(to_b(v)) * inv_hc;
+                low[(size_t)t * lowr + row] = to_b(u / (1.f + expf(-u)));
+            } else {
+                const bf16 sc = to_b(to_f(to_b(v)) * inv_hc);
+                const bf16 sg = to_b(1.f / (1.f + expf(-to_f(sc))));
+                inj[(size_t)t * hc + (row - lowr)] = to_b(2.f * to_f(sg));
             }
         }
-        __syncthreads();
     }
 }
 
@@ -825,27 +791,27 @@ extern "C" int ty_hc_small_ok(int T, int h, int hc, int lowr) {
            (size_t)HS_TG * hc * h * 2 <= 96 * 1024;
 }
 
-// T <= 8: low, mixed, inj (if w_inj) straight from x; `inv` is fp32 [T, hc]
-// scratch written here.
+// T <= 8: low, mixed, inj (if w_inj) straight from x.  `inv` is fp32 [T, hc]:
+// the per-stream inverse RMS of x when `inv_ready` (hc_post_stats wrote it),
+// else scratch that hc_stats fills first.
+extern "C" int ty_hc_stats(const void *x, float *inv, int rows, int h, int hc, float eps,
+                           void *stream);
 extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *w_down,
                                  const void *w_up, const void *w_inj, void *low, void *mixed,
-                                 void *inj, float *inv, int T, int h, int hc, int lowr, float eps,
-                                 void *stream) {
+                                 void *inj, float *inv, int inv_ready, int T, int h, int hc,
+                                 int lowr, float eps, void *stream) {
     if (!ty_hc_small_ok(T, h, hc, lowr)) return -1;
     cudaStream_t st = (cudaStream_t)stream;
-    const int nrows = lowr + (w_inj ? hc : 0);
-    // only as many token rows as this call has: at T = 1 a 4-token buffer
-    // (64 KB) allowed one block per SM and the 130 blocks ran in 3 waves
-    const size_t sm1 = (size_t)(T < HS_TG ? T : HS_TG) * hc * h * sizeof(bf16);
-    static size_t attr1 = 0;
-    if (sm1 > attr1) {
-        TY_CHECK(cudaFuncSetAttribute(k_hcs_down, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm1));
-        attr1 = sm1;
+    if (!inv_ready) {
+        const int r = ty_hc_stats(x, inv, T, h, hc, eps, stream);
+        if (r) return r;
     }
-    TY_CHECK(launch_pdl(k_hcs_down, dim3((nrows + HS_RPB - 1) / HS_RPB), dim3(HC_NT), sm1, st,
-                        (const bf16 *)x, (const bf16 *)w_norm, (const bf16 *)w_down,
-                        (const bf16 *)w_inj, (bf16 *)low, (bf16 *)inj, inv, T, h, hc, lowr, nrows,
-                        eps, 1.f / (float)hc));
+    const int nrows = lowr + (w_inj ? hc : 0);
+    auto down = T == 1 ? k_hcs_down<1> : T == 2 ? k_hcs_down<2> : T <= 4 ? k_hcs_down<4> : k_hcs_down<8>;
+    TY_CHECK(launch_pdl(down, dim3((nrows + HS_RPB - 1) / HS_RPB), dim3(HC_NT), 0, st,
+                        (const bf16 *)x, (const float *)inv, (const bf16 *)w_norm,
+                        (const bf16 *)w_down, (const bf16 *)w_inj, (bf16 *)low, (bf16 *)inj, T, h,
+                        hc, lowr, nrows, 1.f / (float)hc));
     const size_t sm2 = (size_t)T * lowr * sizeof(bf16);
     // accumulators sized to the call (the 8-token version's registers cost
     // ~0.3 ms per T = 1 forward); HS_UP_NP = 2 columns per warp (one wave of
@@ -863,8 +829,8 @@ extern "C" int ty_hc_stats(const void *x, float *inv, int rows, int h, int hc, f
                            void *stream) {
     if (hc > 4 || h % 8) return -1;
     if (rows <= 0) return 0;
-    k_hc_stats<<<rows, HC_NT, 0, (cudaStream_t)stream>>>((const bf16 *)x, inv, rows, h, hc, eps);
-    TY_CHECK(cudaGetLastError());
+    TY_CHECK(launch_pdl(k_hc_stats, dim3(rows), dim3(HC_NT), 0, (cudaStream_t)stream,
+                        (const bf16 *)x, inv, rows, h, hc, eps));
     return 0;
 }
 

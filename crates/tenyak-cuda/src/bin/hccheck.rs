@@ -121,7 +121,7 @@ fn main() {
         if small {
             ops::hc_fused_small(
                 &s, p(xb), p(wnb), p(&wdd), p(&wud), p(&wid),
-                low_n.as_ptr(), mixed_n.as_ptr(), inj_n.as_ptr(), inv.as_ptr() as *mut f32, t, h, hc, low, eps,
+                low_n.as_ptr(), mixed_n.as_ptr(), inj_n.as_ptr(), inv.as_ptr() as *mut f32, !stats, t, h, hc, low, eps,
             )
             .unwrap();
             return;

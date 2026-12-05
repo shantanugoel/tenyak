@@ -38,13 +38,15 @@ pub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
 }
 
 /// Whether a `t`-row call takes the decode-sized kernels: `t <=
-/// TENYAK_HC_SMALL_MAX_T` (default 2; 0 disables).  Each block of the small down
-/// kernel re-normalises every token's row, so the cost grows with `t`, and from
-/// t = 3 the unfused cuBLASLt path is faster (`hccheck --t N`).
+/// TENYAK_HC_SMALL_MAX_T` (default 8; 0 disables).  Every row of a call goes
+/// through the same arithmetic in these kernels whatever `t` is, so a
+/// speculative verify of up to 8 rows computes each row bit-identically to a
+/// one-row decode step; the unfused cuBLASLt path rounds differently, and a
+/// verify through it can flip a near-tie that plain decoding would not.
 pub fn small(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
     static MAX_T: OnceLock<usize> = OnceLock::new();
     let max_t = *MAX_T.get_or_init(|| {
-        std::env::var("TENYAK_HC_SMALL_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+        std::env::var("TENYAK_HC_SMALL_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
     });
     t <= max_t && ops::hc_small_ok(t, h, hc_count, low)
 }
@@ -66,7 +68,7 @@ pub fn post(
     low: usize,
     eps: f32,
 ) -> Result<bool, String> {
-    let want = fused(t, h, hc_count, low);
+    let want = fused(t, h, hc_count, low) || small(t, h, hc_count, low);
     ops::hc_post_stats(s, hidden, block_out, inj, out, if want { inv } else { std::ptr::null_mut() }, t, h, hc_count, eps)
         .map_err(|e| format!("hc post: {e}"))?;
     Ok(want)
@@ -105,7 +107,7 @@ pub fn hyper_connection(
         };
         return ops::hc_fused_small(
             s, hidden, w_norm as *const c_void, w_down as *const c_void, w_up as *const c_void,
-            w_inj, lowrank, mixed, inj, inv, t, h, hc_count, low, eps,
+            w_inj, lowrank, mixed, inj, inv, inv_ready, t, h, hc_count, low, eps,
         )
         .map_err(|e| format!("hc small: {e}"));
     }
