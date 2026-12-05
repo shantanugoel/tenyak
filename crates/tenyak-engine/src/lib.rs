@@ -1,4 +1,5 @@
-//! tenyak-engine: forward pass, decode loop and scheduler for Qwen4-35B-A3B.
+//! tenyak-engine: forward pass, decode loop and scheduler. The supported model
+//! is Qwen4-35B-A3B.
 
 pub mod dflash;
 pub mod forward;

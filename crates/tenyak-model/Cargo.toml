@@ -3,7 +3,7 @@ name = "tenyak-model"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Qwen4 config parsing, safetensors mmap store, and weight residency for tenyak-engine"
+description = "Model config parsing (currently Qwen4), safetensors mmap store, and weight residency for tenyak"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

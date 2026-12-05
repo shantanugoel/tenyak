@@ -3,7 +3,7 @@ name = "tenyak-engine"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "tenyak inference engine: forward pass, decode loop and scheduler for Qwen4-35B-A3B"
+description = "tenyak inference engine for DGX Spark: forward pass, decode loop and scheduler (currently Qwen4-35B-A3B)"
 
 [dependencies]
 tenyak-cuda = { path = "../tenyak-cuda" }

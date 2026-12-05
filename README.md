@@ -1,16 +1,21 @@
 <p align="center"><img src="assets/banner.jpg" alt="tenyak" width="880"></p>
 
-A from-scratch inference engine for
-[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on an
-**NVIDIA DGX Spark** (GB10): Rust plus hand-written CUDA kernels, full BF16
-weights with no quantisation, and an OpenAI-compatible server.
+An ultra fast inference engine for **NVIDIA DGX Spark** (GB10): Rust plus hand-written CUDA kernels, and an OpenAI-compatible server.
 
 *tenyak = **ten**sor **yak**-shaving: building an entire inference engine just
 to run models the way I want on my own machine.*
 
+## Supported models
+
+| model | weights | notes |
+|---|---|---|
+| [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | BF16, no quantisation | text; built-in MTP head; optional [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter |
+
+More models will follow.
+
 ## Performance
 
-BF16, DGX Spark. Decode is one stream unless it says otherwise:
+Qwen4-35B-A3B, BF16, DGX Spark. Decode is one stream unless it says otherwise:
 
 | | |
 |---|---|

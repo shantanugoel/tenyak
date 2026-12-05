@@ -1,4 +1,4 @@
-# Working agreement — tenyak-engine
+# Working agreement — tenyak
 
 Read this before touching anything. It is the shared context for every agent
 working in this repo, including delegated ones. `docs/BACKLOG.md` has the
@@ -7,12 +7,14 @@ item list and the verified baseline; `docs/BENCH.md` has measured numbers;
 
 ## What this is
 
-A custom Rust + CUDA inference engine for **Qwen/Qwen4-35B-A3B** on a single
-NVIDIA GB10 (Grace Blackwell, sm_121, CUDA 13.0, aarch64, 20 CPU cores,
-**121.6 GiB unified memory, no swap**). Weights are BF16 and stay BF16 — no
-weight quantisation. Streaming the n-gram table from disk is fine.
+A Rust + CUDA inference engine for the NVIDIA DGX Spark: a single GB10
+(Grace Blackwell, sm_121, CUDA 13.0, aarch64, 20 CPU cores, **121.6 GiB
+unified memory, no swap**). It is meant to host more than one model; the
+first, and so far the only one, is **Qwen/Qwen4-35B-A3B**, and most of the
+code and every number in these docs is about it. Weights are BF16 and stay
+BF16 — no weight quantisation. Streaming the n-gram table from disk is fine.
 
-The goals, in the user's words: best performance and quality for
+The goals for Qwen4-35B-A3B, in the user's words: best performance and quality for
 
 * **1 stream at 1M context**, and
 * **4 concurrent streams at 512k context each**,

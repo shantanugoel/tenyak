@@ -1,10 +1,13 @@
-# tenyak-engine — design notes
+# tenyak — design notes
 
-Custom inference engine for **Qwen/Qwen4-35B-A3B** on a single NVIDIA GB10
-(Grace Blackwell) box, unquantized BF16 weights, with correctness checked
-against the upstream Hugging Face implementation.
+tenyak is an inference engine for the NVIDIA DGX Spark (GB10). This document
+covers its first model, **Qwen/Qwen4-35B-A3B**, run with unquantized BF16
+weights and checked against the upstream Hugging Face implementation; the
+machine facts in section 1 apply to every model.
 
-Status: research + design. Nothing here is implemented yet.
+Written before the implementation: the architecture analysis still holds, but
+the plans and estimates are history. `docs/BENCH.md` has what was built and
+measured.
 
 ---
 
