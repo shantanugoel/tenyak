@@ -118,7 +118,7 @@ fn main() {
         grid: [1, 2, 2],
     };
     let err = sched
-        .submit_with(vec![1, 2, 3], 4, vec![image.clone()], Some(2), None)
+        .submit_with(vec![1, 2, 3], 4, vec![image.clone()], Some(2), Vec::new(), None)
         .err()
         .unwrap_or_default();
     check(
@@ -128,7 +128,7 @@ fn main() {
     );
     // control: the same call without images is accepted
     let id = sched
-        .submit_with(vec![1, 2, 3], 4, Vec::new(), None, None)
+        .submit_with(vec![1, 2, 3], 4, Vec::new(), None, Vec::new(), None)
         .expect("no images must be accepted");
     check("the same request without images", id == 0, format!("id {id}"));
 
@@ -147,6 +147,7 @@ fn main() {
         6,
         Vec::new(),
         None,
+        Vec::new(),
         Some(Box::new(Recording {
             seen: seen.clone(),
             stop_after: None,
@@ -184,6 +185,7 @@ fn main() {
         4,
         Vec::new(),
         None,
+        Vec::new(),
         Some(Box::new(Recording {
             seen: seen_bad.clone(),
             stop_after: None,
@@ -213,6 +215,7 @@ fn main() {
             64,
             Vec::new(),
             None,
+            Vec::new(),
             Some(Box::new(Recording {
                 seen: seen.clone(),
                 stop_after: Some(2),
@@ -241,6 +244,7 @@ fn main() {
             64,
             Vec::new(),
             None,
+            Vec::new(),
             Some(Box::new(Recording {
                 seen: seen.clone(),
                 stop_after: None,
@@ -316,7 +320,7 @@ fn main() {
     let rec = |seen: &Arc<Mutex<Observed>>| -> Option<Box<dyn RequestHooks>> {
         Some(Box::new(Recording { seen: seen.clone(), stop_after: None, wrong: false }))
     };
-    let id = sched.submit_with(long.clone(), 4, Vec::new(), None, rec(&seen)).expect("submit");
+    let id = sched.submit_with(long.clone(), 4, Vec::new(), None, Vec::new(), rec(&seen)).expect("submit");
     sched.step().expect("step");
     sched.step().expect("step");
     sched.cancel(id);
@@ -336,7 +340,7 @@ fn main() {
     // control: the same prompt resumes there and reports it as cached; then
     // more requests than slots all run (no slot leaked)
     let seen2 = Arc::new(Mutex::new(Observed::default()));
-    sched.submit_with(long.clone(), 4, Vec::new(), None, rec(&seen2)).expect("submit");
+    sched.submit_with(long.clone(), 4, Vec::new(), None, Vec::new(), rec(&seen2)).expect("submit");
     for k in 0..SLOTS + 1 {
         sched.submit(prompt(20 + k, 9, vocab), 3);
     }
@@ -371,7 +375,7 @@ fn main() {
             for &g in &group {
                 let o = Arc::new(Mutex::new(Observed::default()));
                 let hook = Recording { seen: o.clone(), stop_after: None, wrong: false };
-                ids.push(sched.submit_with(prompt(g, 6, vocab), 24, Vec::new(), None, Some(Box::new(hook))).expect("submit"));
+                ids.push(sched.submit_with(prompt(g, 6, vocab), 24, Vec::new(), None, Vec::new(), Some(Box::new(hook))).expect("submit"));
                 seen.push(o);
             }
             while !sched.is_idle() {

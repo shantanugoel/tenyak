@@ -293,7 +293,7 @@ fn spec_check(dir: &Path, ids: &[u32], images: Vec<ImageInput>, image_token: u64
             let mut idv = Vec::new();
             for &img in &reqs {
                 let id = if img {
-                    sched.submit_with(ids.to_vec(), n, images.clone(), Some(image_token), None).expect("submit")
+                    sched.submit_with(ids.to_vec(), n, images.clone(), Some(image_token), Vec::new(), None).expect("submit")
                 } else {
                     sched.submit(text.clone(), n)
                 };

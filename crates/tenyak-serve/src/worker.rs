@@ -45,6 +45,11 @@ pub struct EngineConfig {
     pub vision_max_patches: Option<usize>,
     /// The prefix cache with this many snapshots per slot; `None`: off.
     pub prefix_checkpoints: Option<usize>,
+    /// Message boundaries become cache points this far past the previous
+    /// one, and (between the first and the last) this far apart; see
+    /// `tenyak_engine::prefix::PrefixConfig`.
+    pub prefix_min_split: usize,
+    pub prefix_min_spacing: usize,
 }
 
 /// What the engine thread reports back once it is up.
@@ -77,6 +82,11 @@ pub struct WorkerStats {
     pub prefix_misses: AtomicU64,
     pub prefix_cached_tokens: AtomicU64,
     pub prefix_prompt_tokens: AtomicU64,
+    /// Hits copied from another slot, the tokens they reused, and requests
+    /// that waited for a running prefill's cache point.
+    pub prefix_copies: AtomicU64,
+    pub prefix_copied_tokens: AtomicU64,
+    pub prefix_waits: AtomicU64,
     /// What `/metrics` exports.
     pub metrics: Metrics,
 }
@@ -94,6 +104,9 @@ impl WorkerStats {
             prefix_misses: AtomicU64::new(0),
             prefix_cached_tokens: AtomicU64::new(0),
             prefix_prompt_tokens: AtomicU64::new(0),
+            prefix_copies: AtomicU64::new(0),
+            prefix_copied_tokens: AtomicU64::new(0),
+            prefix_waits: AtomicU64::new(0),
             metrics: Metrics::new(max_len),
         }
     }
@@ -226,7 +239,12 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     };
     let mut sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
     if let Some(n) = cfg.prefix_checkpoints {
-        sched.enable_prefix_cache(PrefixConfig { checkpoints: n, ..PrefixConfig::default() })?;
+        sched.enable_prefix_cache(PrefixConfig {
+            checkpoints: n,
+            min_split: cfg.prefix_min_split,
+            min_spacing: cfg.prefix_min_spacing,
+            ..PrefixConfig::default()
+        })?;
         let pc = sched.prefix_cache_mut().expect("just enabled");
         pc.set_log(true);
         info.prefix_snapshot_bytes = pc.snapshot_bytes();
@@ -348,6 +366,7 @@ fn handle(
                 req.max_new_tokens,
                 req.images,
                 req.image_token_id,
+                req.cache_points.clone(),
                 Some(Box::new(hooks)),
             );
             match outcome {
@@ -405,6 +424,10 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
         stats.prefix_misses.store(p.misses, Ordering::Relaxed);
         stats.prefix_cached_tokens.store(p.cached_tokens, Ordering::Relaxed);
         stats.prefix_prompt_tokens.store(p.prompt_tokens, Ordering::Relaxed);
+        stats.prefix_copies.store(p.copies, Ordering::Relaxed);
+        stats.prefix_copied_tokens.store(p.copied_tokens, Ordering::Relaxed);
+        stats.prefix_waits.store(p.waits, Ordering::Relaxed);
+        m.prefix_copies.store(p.copies, Ordering::Relaxed);
         m.prefix_queries.store(p.prompt_tokens, Ordering::Relaxed);
         m.prefix_hits.store(p.cached_tokens, Ordering::Relaxed);
         let (held, cap) = pc.snapshots_held();

@@ -135,6 +135,33 @@ impl Tokenizer {
         Ok(self.segments_to_tokens(&segments))
     }
 
+    /// [`Tokenizer::apply_chat_template`], plus the positions in the ids where
+    /// a message starts that a prefix cache may snapshot at, in order: where
+    /// the leading system block (system messages and the tool definitions)
+    /// ends, then where each later user message starts.  Each one is the
+    /// position of a `<|im_start|>`.
+    pub fn apply_chat_template_with_boundaries(
+        &self,
+        messages: &[Message],
+        opts: &ChatOptions,
+    ) -> Result<(Vec<u32>, Vec<usize>)> {
+        let segments = self.render_segments(messages, opts)?;
+        let mut ids = Vec::new();
+        let mut points = Vec::new();
+        let mut in_system = true;
+        for segment in &segments {
+            if segment.tag.ends_with("/role") && segment.text.starts_with(vocab::IM_START) {
+                let role = segment.tag.split('/').next().unwrap_or("");
+                if role != "sys" && (in_system || role == "user") {
+                    points.push(ids.len());
+                    in_system = false;
+                }
+            }
+            ids.extend(self.tokenize_segment(&segment.text, segment.allow_special));
+        }
+        Ok((ids, points))
+    }
+
     /// Render a conversation into segments without tokenizing it.
     pub fn render_segments(
         &self,

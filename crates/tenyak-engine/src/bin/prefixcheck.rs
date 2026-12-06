@@ -27,9 +27,26 @@
 //! * speculative decoding after hits (MTP k = 1 and 3, greedy and sampled;
 //!   DFlash2 with `TENYAK_DFLASH`) commits the same tokens as plain decoding.
 //!
+//! Across slots (the engine has 4):
+//!
+//! * a conversation that shares a system prompt with an earlier one resumes
+//!   at the message boundary after it, its state copied from the earlier
+//!   one's slot; its logits rows are bit-identical to the cold run split
+//!   there, and so is the slot's whole state at the end (KV rows, pooled
+//!   indexer keys, the MTP head's rows, the running state: `slot_digest`),
+//!   with the MTP head drafting;
+//! * 4 conversations sharing a system prompt, submitted together: the first
+//!   prefills it, the other three wait for its snapshot and report it as
+//!   cached;
+//! * copying from a slot that is decoding (plain, MTP, DFlash2) gives that
+//!   slot exactly the output it has when the copy is taken from an idle slot
+//!   holding the same state, and the copy the same output too.
+//!
 //! Negative controls: a resume that skips the restore, one that restores all
 //! but the DeltaNet recurrences, and one that restores another snapshot must
-//! each make a snapshot hit differ from its cold reference.
+//! each make a snapshot hit differ from its cold reference; a copy that
+//! leaves out the KV rows, the pooled indexer keys or the MTP head's rows
+//! (NaN-filled in the target) must make the copied slot's state differ.
 //!
 //! ```text
 //! tools/gpu ./target/release/prefixcheck tools/oracle/tiny-model-mtp
@@ -112,10 +129,12 @@ struct Req {
     tokens: Vec<u32>,
     max_new: usize,
     images: Vec<ImageInput>,
+    /// Message boundaries, as the chat encoder would pass them.
+    points: Vec<usize>,
 }
 
 fn req(tokens: Vec<u32>, max_new: usize) -> Req {
-    Req { tokens, max_new, images: Vec::new() }
+    Req { tokens, max_new, images: Vec::new(), points: Vec::new() }
 }
 
 /// One request of a scenario: what it asked, what it got, how it was
@@ -158,26 +177,32 @@ impl Ctx {
 
     /// Submit `r` and run it to the end on `sc`.
     fn run(&self, sc: &mut Scheduler, name: &'static str, r: &Req) -> Step {
-        let before: Vec<Vec<usize>> = (0..sc.engine().state.slots)
-            .map(|s| sc.prefix_cache().unwrap().entry(s).unwrap().calls)
-            .collect();
         let out = Rc::new(RefCell::new(Out::default()));
-        let images = r.images.clone();
-        let tok = if images.is_empty() { None } else { self.image_token };
-        sc.submit_with(r.tokens.clone(), r.max_new, images, tok, Some(self.hooks(&out))).expect("submit");
+        self.submit(sc, r, &out);
         while !sc.is_idle() {
             sc.step().expect("step");
         }
         let adm = sc.take_admissions().pop().expect("an admission").1;
-        let splits = before[adm.slot].iter().copied().filter(|&c| c <= adm.cached).collect();
+        let splits = adm.splits.clone();
         let out = out.borrow().clone();
         Step { name, req: r.clone(), out, adm, splits }
+    }
+
+    fn submit(&self, sc: &mut Scheduler, r: &Req, out: &Rc<RefCell<Out>>) -> u64 {
+        let images = r.images.clone();
+        let tok = if images.is_empty() { None } else { self.image_token };
+        sc.submit_with(r.tokens.clone(), r.max_new, images, tok, r.points.clone(), Some(self.hooks(out))).expect("submit")
     }
 
     /// The cold reference of `st`: the same prompt on a cleared slot, its
     /// calls ending where the resumed history's did.
     fn cold(&mut self, st: &Step) -> Out {
-        let mut sc = self.sched(0, Fault::None);
+        self.cold_spec(st, 0).0
+    }
+
+    /// [`Ctx::cold`] with speculation `spec`, and the slot's state at the end.
+    fn cold_spec(&mut self, st: &Step, spec: usize) -> (Out, Vec<(&'static str, u64)>) {
+        let mut sc = self.sched(spec, Fault::None);
         let out = Rc::new(RefCell::new(Out::default()));
         let tok = if st.req.images.is_empty() { None } else { self.image_token };
         let mut splits = st.splits.clone();
@@ -189,9 +214,10 @@ impl Ctx {
         }
         let adm = sc.take_admissions().pop().expect("an admission").1;
         assert_eq!(adm.cached, 0, "a cold reference must not resume");
+        let digest = sc.engine().slot_digest(adm.slot).expect("digest");
         self.put(sc);
         let o = out.borrow().clone();
-        o
+        (o, digest)
     }
 }
 
@@ -233,7 +259,7 @@ fn conversation(ctx: &mut Ctx, spec: usize, fault: Fault, p: &Prompts, cancel_ch
     p4.extend(&r_tokens(&steps[3]));
     p4.extend(&p.z);
     let out = Rc::new(RefCell::new(Out::default()));
-    let id = sc.submit_with(p4.clone(), p.m, Vec::new(), None, Some(ctx.hooks(&out))).expect("submit");
+    let id = ctx.submit(&mut sc, &req(p4.clone(), p.m), &out);
     sc.step().expect("step");
     sc.step().expect("step");
     let adm = sc.take_admissions().pop().expect("admission").1;
@@ -259,6 +285,93 @@ fn conversation(ctx: &mut Ctx, spec: usize, fault: Fault, p: &Prompts, cancel_ch
     let st = sc.spec_stats();
     ctx.put(sc);
     (steps, st)
+}
+
+/// Conversations that share a system prompt: `sys`, then `mk` (the token a
+/// message starts with), then a user message; the encoder's boundary is at
+/// the end of `sys`.
+struct Shared {
+    sys: Vec<u32>,
+    mk: u32,
+    users: Vec<Vec<u32>>,
+    m: usize,
+}
+
+impl Shared {
+    fn conv(&self, i: usize) -> Req {
+        let mut t = self.sys.clone();
+        t.push(self.mk);
+        t.extend(&self.users[i]);
+        Req { tokens: t, max_new: self.m, images: Vec::new(), points: vec![self.sys.len()] }
+    }
+}
+
+/// Conversation 1, then conversation 2 sharing its system prompt; returns
+/// both and the state of conversation 2's slot at the end.
+fn shared_system(ctx: &mut Ctx, sh: &Shared, spec: usize, fault: Fault) -> (Step, Step, Vec<(&'static str, u64)>) {
+    let mut sc = ctx.sched(spec, fault);
+    let r1 = ctx.run(&mut sc, "conversation 1", &sh.conv(0));
+    let r2 = ctx.run(&mut sc, "conversation 2, same system prompt", &sh.conv(1));
+    let d2 = sc.engine().slot_digest(r2.adm.slot).expect("digest");
+    ctx.put(sc);
+    (r1, r2, d2)
+}
+
+/// Two conversations leave the system prompt's snapshot in two slots; a
+/// third (A) decodes while a fourth (B) is admitted and copies the system
+/// prompt from A's slot (`prefer_busy`) or from an idle one.  Returns A's and
+/// B's outputs and B's admission.
+fn busy_copy(ctx: &mut Ctx, sh: &Shared, spec: usize, prefer_busy: bool) -> (Out, Out, Admission, Admission) {
+    let mut sc = ctx.sched(spec, Fault::None);
+    sc.prefix_cache_mut().unwrap().set_prefer_busy(prefer_busy);
+    ctx.run(&mut sc, "holder 1", &sh.conv(0));
+    ctx.run(&mut sc, "holder 2", &sh.conv(1));
+    let (oa, ob) = (Rc::new(RefCell::new(Out::default())), Rc::new(RefCell::new(Out::default())));
+    let mut a = sh.conv(2);
+    a.max_new = 3 * sh.m;
+    ctx.submit(&mut sc, &a, &oa);
+    let mut guard = 0;
+    while oa.borrow().tokens.len() < 3 {
+        sc.step().expect("step");
+        guard += 1;
+        assert!(guard < 10_000, "A never decoded");
+    }
+    ctx.submit(&mut sc, &sh.conv(3), &ob);
+    while !sc.is_idle() {
+        sc.step().expect("step");
+    }
+    let mut adms = sc.take_admissions();
+    adms.sort_by_key(|x| x.0);
+    ctx.put(sc);
+    let n = adms.len();
+    let (oa, ob) = (oa.borrow().clone(), ob.borrow().clone());
+    (oa, ob, adms[n - 2].1.clone(), adms[n - 1].1.clone())
+}
+
+fn busy_copy_check(ctx: &mut Ctx, sh: &Shared, spec: usize, name: &str, fail: &mut dyn FnMut(String)) {
+    let (a1, b1, aa, ab1) = busy_copy(ctx, sh, spec, true);
+    let (a2, b2, _, ab2) = busy_copy(ctx, sh, spec, false);
+    let busy_ok = ab1.copied && ab1.from_busy && ab1.from == aa.slot && ab1.cached == sh.sys.len();
+    let idle_ok = ab2.copied && !ab2.from_busy && ab2.cached == sh.sys.len();
+    let same_a = a1 == a2 && !a1.tokens.is_empty();
+    let same_b = b1.tokens == b2.tokens && b1.hashes == b2.hashes;
+    println!(
+        "{name}: B copied {} tokens from busy slot {} (A decoding, {} of {} tokens out) vs from idle slot {}: A's {} rows {}, B's {}",
+        ab1.cached,
+        ab1.from,
+        3,
+        a1.tokens.len(),
+        ab2.from,
+        a1.hashes.len(),
+        if same_a { "identical" } else { "DIFFER" },
+        if same_b { "identical" } else { "DIFFER" }
+    );
+    if !busy_ok || !idle_ok {
+        fail(format!("{name}: the copies were not taken from a busy and an idle slot ({ab1:?} / {ab2:?})"));
+    }
+    if !same_a || !same_b {
+        fail(format!("{name}: copying from a decoding slot changed an output"));
+    }
 }
 
 fn clone_step(st: &Step) -> Step {
@@ -287,7 +400,7 @@ fn main() {
     // ~2.6k-token prompts in 1024-row steps.
     let (budget, chunk, max_len, m) = if tiny { (32, 16, 1024, 12) } else { (1024, 512, 8192, 24) };
     let pcfg = if tiny {
-        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4 }
+        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16 }
     } else {
         PrefixConfig::default()
     };
@@ -311,7 +424,7 @@ fn main() {
         Prompts { p1: text(0, 2600), x: text(1, 300), y: text(2, 200), z: text(3, 2000), m }
     };
 
-    let mut eng = Engine::new(dir, budget, 2, max_len, SPEC_MAX_ROWS).expect("engine");
+    let mut eng = Engine::new(dir, budget, 4, max_len, SPEC_MAX_ROWS).expect("engine");
     // (the tiny model's vision config is not one the engine's tower supports)
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
     let has_head = eng.mtp.is_some();
@@ -477,8 +590,8 @@ fn main() {
         with_image.extend(std::iter::repeat_n(tok, n_img));
         with_image.extend(&u);
         let r0 = ctx.run(&mut sc, "text before the image", &req(t.clone(), m));
-        let ra = ctx.run(&mut sc, "image A", &Req { tokens: with_image.clone(), max_new: m, images: vec![image(1)] });
-        let rb = ctx.run(&mut sc, "image B, same text", &Req { tokens: with_image.clone(), max_new: m, images: vec![image(2)] });
+        let ra = ctx.run(&mut sc, "image A", &Req { tokens: with_image.clone(), max_new: m, images: vec![image(1)], points: Vec::new() });
+        let rb = ctx.run(&mut sc, "image B, same text", &Req { tokens: with_image.clone(), max_new: m, images: vec![image(2)], points: Vec::new() });
         ctx.put(sc);
         let _ = r0;
         // image B's tokens equal image A's (the same placeholder ids), so
@@ -508,6 +621,129 @@ fn main() {
         }
     } else {
         println!("images: the checkpoint has no vision tower, skipped");
+    }
+
+    // ---- across slots ---------------------------------------------------
+    let sh = Shared {
+        sys: if tiny { text(10, 40) } else { text(10, 2500) },
+        mk: text(9, 1)[0],
+        users: (0..4).map(|i| if tiny { text(20 + i, 20) } else { text(20 + i, 300) }).collect(),
+        m,
+    };
+    let k_head = if has_head { 1 } else { 0 };
+    {
+        let (r1, r2, d2) = shared_system(&mut ctx, &sh, k_head, Fault::None);
+        let a = &r2.adm;
+        let ok = r1.adm.source.is_none()
+            && a.source == Some(CachePoint::Message)
+            && a.cached == sh.sys.len()
+            && a.copied
+            && a.from == r1.adm.slot
+            && !a.head_stale
+            && (a.head || !has_head);
+        let (cold, dc) = ctx.cold_spec(&r2, k_head);
+        let same = cold.hashes == r2.out.hashes && cold.tokens == r2.out.tokens;
+        let diff: Vec<&str> = d2.iter().zip(&dc).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+        println!(
+            "{}: resumed at {} ({}), copied from slot {} into slot {}{}, {} logits rows {} the cold run split there, state at the end {}",
+            r2.name,
+            a.cached,
+            a.source.map_or("miss", |s| s.as_str()),
+            a.from,
+            a.slot,
+            if has_head { format!(", MTP k={k_head}, head in step: {}", a.head) } else { String::new() },
+            r2.out.hashes.len(),
+            if same { "bit-identical to" } else { "DIFFER from" },
+            if diff.is_empty() { "identical (every part)".to_string() } else { format!("DIFFERS in {diff:?}") }
+        );
+        if !ok || !same || !diff.is_empty() || r2.out.hashes.is_empty() {
+            fail(format!("{}: wrong resume, or differs from its cold run", r2.name));
+        }
+        hits += 1;
+    }
+    // negative controls: a copy that leaves a part out
+    let mut copy_faults = vec![Fault::SkipKvRows, Fault::SkipIndexerKeys];
+    if has_head {
+        copy_faults.push(Fault::SkipHeadRows);
+    }
+    for fault in copy_faults {
+        let (_, r2, d2) = shared_system(&mut ctx, &sh, k_head, fault);
+        let (cold, dc) = ctx.cold_spec(&r2, k_head);
+        let diff: Vec<&str> = d2.iter().zip(&dc).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+        let rows = cold.hashes != r2.out.hashes;
+        let ok = r2.adm.copied && !diff.is_empty();
+        println!(
+            "NEGATIVE CONTROL {fault:?}: copied state differs in {diff:?}{}{}",
+            if rows { ", logits rows differ too" } else { ", logits rows identical" },
+            if ok { " (ok)" } else { "" }
+        );
+        if !ok {
+            fail(format!("negative control {fault:?} was not caught"));
+        }
+    }
+    // 4 conversations at once
+    {
+        let mut sc = ctx.sched(0, Fault::None);
+        let outs: Vec<Rc<RefCell<Out>>> = (0..4).map(|_| Rc::new(RefCell::new(Out::default()))).collect();
+        let reqs: Vec<Req> = (0..4).map(|i| sh.conv(i)).collect();
+        for (r, o) in reqs.iter().zip(&outs) {
+            ctx.submit(&mut sc, r, o);
+        }
+        while !sc.is_idle() {
+            sc.step().expect("step");
+        }
+        let mut adms = sc.take_admissions();
+        adms.sort_by_key(|a| a.0);
+        let waits = sc.prefix_cache().unwrap().stats().waits;
+        ctx.put(sc);
+        // (their rows are not compared with cold runs: decoding four rows a
+        // call rounds differently from one, on both checkpoints; the copies
+        // themselves are held exact above and below)
+        let mut cached_ok = 0usize;
+        for (i, ((_, a), o)) in adms.iter().zip(&outs).enumerate() {
+            let o = o.borrow();
+            let want = if i == 0 { 0 } else { sh.sys.len() };
+            if a.cached == want && o.cached == want && !o.tokens.is_empty() {
+                cached_ok += 1;
+            }
+            println!(
+                "4 conversations at once, #{}: slot {}, cached {} (reported {}){}",
+                i + 1,
+                a.slot,
+                a.cached,
+                o.cached,
+                if a.copied { format!(", copied from {} slot {}", if a.from_busy { "busy" } else { "idle" }, a.from) } else { String::new() }
+            );
+        }
+        println!("4 conversations at once: {cached_ok} of 4 report the expected cached prefix, {waits} waited for the first one's prefill");
+        if cached_ok != 4 || adms.len() != 4 {
+            fail("4 conversations at once: the shared system prompt was not reused by every follower".into());
+        }
+    }
+    // control: the same four without the encoder's boundary share nothing
+    // the cache keeps (the first one's snapshots lie past where they differ)
+    {
+        let mut sc = ctx.sched(0, Fault::None);
+        for i in 0..4 {
+            let mut r = sh.conv(i);
+            r.points.clear();
+            ctx.submit(&mut sc, &r, &Rc::new(RefCell::new(Out::default())));
+        }
+        while !sc.is_idle() {
+            sc.step().expect("step");
+        }
+        let cached: Vec<usize> = sc.take_admissions().iter().map(|a| a.1.cached).collect();
+        ctx.put(sc);
+        let ok = cached.iter().all(|&c| c == 0);
+        println!("control: the same 4 without message boundaries: cached {cached:?}{}", if ok { " (ok)" } else { "" });
+        if !ok {
+            fail("control: conversations without boundaries resumed".into());
+        }
+    }
+    // copying from a busy slot
+    busy_copy_check(&mut ctx, &sh, 0, "plain", &mut fail);
+    if has_head {
+        busy_copy_check(&mut ctx, &sh, 1, "MTP k=1", &mut fail);
     }
 
     // ---- speculation after hits == plain ---------------------------------
@@ -575,6 +811,7 @@ fn main() {
             fail("plain decoding changed with the DFlash2 drafter loaded".into());
         }
         check_spec("DFlash2", &mut ctx, 1, false, &mut fail);
+        busy_copy_check(&mut ctx, &sh, 1, "DFlash2", &mut fail);
         check_spec("DFlash2 sampled", &mut ctx, 1, true, &mut fail);
     }
 

@@ -83,6 +83,10 @@ pub struct MtpState {
     idx_ngroups: Layered,
     /// i32 `[slots]`
     kv_len: Layered,
+    /// Bytes of one KV row and of one pooled indexer key, and tokens per key.
+    row: usize,
+    group: usize,
+    ratio: usize,
 }
 
 impl MtpState {
@@ -101,7 +105,25 @@ impl MtpState {
             idx_tail_len: Layered::new(1, slots, 4, "mtp idx_tail_len")?,
             idx_ngroups: Layered::new(1, slots, 4, "mtp idx_ngroups")?,
             kv_len: Layered::new(1, slots, 4, "mtp kv_len")?,
+            row: nkv * hd * 2,
+            group: idx_dim * 2,
+            ratio,
         })
+    }
+
+    /// The head's KV rows `[0, r)` (k, then v) and the pooled indexer keys of
+    /// the `r / ratio` complete groups of one slot (see
+    /// [`crate::state::StatePool::positional`]).  `kv` / `idx` select them.
+    pub(crate) fn positional(&self, slot: usize, r: usize, kv: bool, idx: bool) -> Vec<(*mut c_void, usize)> {
+        let mut v = Vec::new();
+        if kv {
+            v.push((self.kv_k.at(0, slot), r * self.row));
+            v.push((self.kv_v.at(0, slot), r * self.row));
+        }
+        if idx {
+            v.push((self.idx_k.at(0, slot), (r / self.ratio) * self.group));
+        }
+        v
     }
 
     /// The layer-base pointers the QSA kernels index by slot.

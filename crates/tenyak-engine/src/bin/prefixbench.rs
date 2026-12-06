@@ -10,8 +10,18 @@
 //! with the serving defaults (row budget 16384, prefill chunk 1024, MTP
 //! speculation).  TTFT is submit to the first emitted token.
 //!
+//! `--splitcost N1,N2,...` instead measures what one cache-point split costs
+//! a cold prompt of each length: time to first token unsplit, and split at
+//! 1024 tokens, at the middle, and 4 tokens before the end.
+//!
+//! `--shared S1,S2,...` measures two conversations that share a system
+//! prompt of S tokens (two slots): the second one's TTFT with the cache off,
+//! and on, where its system prompt is copied from the first one's slot.
+//!
 //! ```text
 //! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536
+//! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --splitcost 1536,3072,8192,16384,32768
+//! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --shared 4096,16384,65536
 //! ```
 
 use std::path::Path;
@@ -29,9 +39,14 @@ fn read_ids(p: &str) -> Vec<u32> {
 /// Submit, step until the request emits, then run it to the end.  Returns
 /// (TTFT in seconds, generated tokens, cached prompt tokens).
 fn turn(sc: &mut Scheduler, prompt: &[u32], n: usize, splits: Vec<usize>) -> (f64, Vec<u32>, usize) {
+    turn_at(sc, prompt, n, splits, Vec::new())
+}
+
+/// [`turn`] with message boundaries `points` (see `Scheduler::submit_with`).
+fn turn_at(sc: &mut Scheduler, prompt: &[u32], n: usize, splits: Vec<usize>, points: Vec<usize>) -> (f64, Vec<u32>, usize) {
     let t0 = Instant::now();
     let id = if splits.is_empty() {
-        sc.submit(prompt.to_vec(), n)
+        sc.submit_with(prompt.to_vec(), n, Vec::new(), None, points, None).expect("submit")
     } else {
         sc.submit_split(prompt.to_vec(), n, Vec::new(), None, splits, None).expect("submit")
     };
@@ -51,6 +66,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = Path::new(args.get(1).map(String::as_str).unwrap_or("models/qwen4-35b-a3b"));
     let mut hist: Vec<usize> = vec![8192, 32768, 65536];
+    let mut splitcost: Vec<usize> = Vec::new();
+    let mut shared: Vec<usize> = Vec::new();
     let (mut reply, mut new, mut reps) = (64usize, 256usize, 2usize);
     let mut i = 2;
     while i + 1 < args.len() {
@@ -60,6 +77,8 @@ fn main() {
             "--reply" => reply = v.parse().expect("--reply"),
             "--new" => new = v.parse().expect("--new"),
             "--reps" => reps = v.parse().expect("--reps"),
+            "--splitcost" => splitcost = v.split(',').map(|x| x.parse().expect("--splitcost")).collect(),
+            "--shared" => shared = v.split(',').map(|x| x.parse().expect("--shared")).collect(),
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -67,6 +86,12 @@ fn main() {
     // real text, cycled to the longest history plus the new messages
     let mut text: Vec<u32> = Vec::new();
     let sources = ["refdata/prompts/longdoc.ids", "refdata/prompts/essay.ids"];
+    if !splitcost.is_empty() {
+        hist = splitcost.clone();
+    }
+    if !shared.is_empty() {
+        hist = shared.clone();
+    }
     let need = hist.iter().max().copied().unwrap_or(0) + 4 * new;
     while text.len() < need {
         for s in sources {
@@ -75,15 +100,83 @@ fn main() {
     }
     let max_len = hist.iter().max().unwrap() + reply + 2 * new + 64;
     let budget = 16384;
-    let engine = Engine::new(dir, budget, 1, max_len, SPEC_MAX_K.max(SPEC_MAX_ROWS) + 1).expect("engine");
+    let slots = if shared.is_empty() { 1 } else { 2 };
+    let engine = Engine::new(dir, budget, slots, max_len, SPEC_MAX_K.max(SPEC_MAX_ROWS) + 1).expect("engine");
     let mut eng = Some(engine);
-    println!("history  cache  turn-1 TTFT  turn-2 TTFT (cached)        regenerate TTFT (cached)");
     // warm-up: the first prefill of a process pays the weight promotion
     {
         let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
         turn(&mut sc, &text[..4096], 4, Vec::new());
         eng = Some(sc.into_engine());
     }
+    if !shared.is_empty() {
+        // two conversations with one system prompt of S tokens and different
+        // first messages of `new` tokens: the second one's TTFT, cache off
+        // and on (the system prompt copied from the first one's slot)
+        println!("system  cache  conversation 1 TTFT  conversation 2 TTFT (cached)");
+        for &n in &shared {
+            let sys = &text[..n];
+            let conv = |k: usize| -> Vec<u32> {
+                let mut p = sys.to_vec();
+                p.extend(&text[n + k * new..n + (k + 1) * new]);
+                p
+            };
+            for cache in [false, true] {
+                let (mut t1, mut t2, mut c2) = (f64::INFINITY, f64::INFINITY, 0);
+                for _ in 0..reps {
+                    let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
+                    if cache {
+                        sc.enable_prefix_cache(PrefixConfig::default()).expect("prefix cache");
+                        sc.prefix_cache_mut().unwrap().set_record(true);
+                    }
+                    let (a, _, _) = turn_at(&mut sc, &conv(0), reply, Vec::new(), vec![n]);
+                    let (b, _, c) = turn_at(&mut sc, &conv(1), 4, Vec::new(), vec![n]);
+                    t1 = t1.min(a);
+                    if b < t2 {
+                        (t2, c2) = (b, c);
+                    }
+                    eng = Some(sc.into_engine());
+                }
+                println!(
+                    "{n:>6}  {:>5}  {:>16.0} ms  {:>9.0} ms ({c2} of {})",
+                    if cache { "on" } else { "off" },
+                    t1 * 1e3,
+                    t2 * 1e3,
+                    n + new
+                );
+            }
+        }
+        return;
+    }
+    if !splitcost.is_empty() {
+        // the TTFT cost of one cache-point split on a miss: the prompt cold,
+        // unsplit and split at 1024 tokens (a system prompt), at its middle,
+        // and 4 tokens before its end
+        println!("prompt  split at   TTFT (best of {reps})  cost");
+        for &n in &splitcost {
+            let mut base = 0.0;
+            for at in [None, Some(1024), Some(n / 2), Some(n - 4)] {
+                let mut best = f64::INFINITY;
+                for _ in 0..reps {
+                    let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
+                    let (t, _, _) = turn(&mut sc, &text[..n], 4, at.map(|c| vec![c]).unwrap_or_default());
+                    best = best.min(t);
+                    eng = Some(sc.into_engine());
+                }
+                if at.is_none() {
+                    base = best;
+                }
+                println!(
+                    "{n:>6}  {:>8}  {:>12.0} ms  {:>+6.0} ms",
+                    at.map_or("-".to_string(), |c| c.to_string()),
+                    best * 1e3,
+                    (best - base) * 1e3
+                );
+            }
+        }
+        return;
+    }
+    println!("history  cache  turn-1 TTFT  turn-2 TTFT (cached)        regenerate TTFT (cached)");
     for &h in &hist {
         let msg = &text[h..h + new];
         // "split": the cache off, turn 1's prefill split at H - 4 as the cache

@@ -49,7 +49,9 @@ cargo test  --release -p tenyak-serve
 | `--max-max-tokens N` | none | above this a request is refused, not clamped |
 | `--max-conns N` | 64 | concurrent connections |
 | `--no-prefix-cache` | | prefill every prompt from scratch (see "Prefix cache") |
-| `--prefix-checkpoints N` | 4 | recurrent-state snapshots kept per slot, 61.6 MiB each; 0 keeps only each slot's live end |
+| `--prefix-checkpoints N` | 4 | recurrent-state snapshots in the pool per slot (one pool of N × `--slots`), 61.6 MiB each; 0 keeps only each slot's live end |
+| `--prefix-min-split N` | 2048 | a chat message boundary is snapshotted only N+ tokens past the previous cache point (each costs a miss ~0.25 s of TTFT) |
+| `--prefix-min-spacing N` | 8192 | message boundaries between the first and the last: only N+ tokens apart |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `generation_config.json` | sampling defaults for requests that omit them |
 | `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
 | `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
@@ -68,7 +70,10 @@ weights are mapped; the first token also pays the cold weight stream.
 
 * `GET /health` — `{status, model, active_requests, running_requests,
   waiting_requests, steps, rows, failed_requests, prefix_cache: {enabled, hits,
-  misses, cached_tokens, prompt_tokens}}` (`active` = running + waiting)
+  misses, cached_tokens, prompt_tokens, copies, copied_tokens, waits}}`
+  (`active` = running + waiting; `copies`: hits whose state was copied from
+  another slot, included in `hits`; `waits`: requests that waited for a
+  running prefill to reach a cache point they share)
 * `GET /metrics` — Prometheus text format, vLLM's metric names (see "Timings
   and metrics")
 * `GET /v1/models`
@@ -117,22 +122,41 @@ server's limit or the context.  Their no-op values are accepted.
 ### Prefix cache
 
 On by default.  A finished request's state stays in its slot; a request whose
-prompt starts with what an idle slot was fed resumes there and prefills only
-the rest.  It resumes at the slot's live end (the next turn of a chat, when
-the previous reply re-tokenises to the ids the model sampled), at the end of
-an earlier prompt (a next turn whose reply renders or tokenises differently),
-or 4 tokens before the end of
-an earlier prompt of 2048+ tokens (the same or an edited last message).
+prompt starts with what any slot was fed, idle or busy, resumes from that
+state and prefills only the rest.  When the state is in another slot, its KV
+rows are copied over (well under a millisecond for 8k tokens): different
+conversations that share a system prompt and tool definitions prefill them
+once.  A request resumes at
+
+* an idle slot's live end (the next turn of a chat, when the previous reply
+  re-tokenises to the ids the model sampled);
+* the end of an earlier prompt (a next turn whose reply renders or
+  tokenises differently);
+* a chat message boundary: the end of the system + tools block, or the start
+  of a user message (a regenerated or edited last message).  A boundary is
+  kept only `--prefix-min-split` tokens past the previous cache point, since
+  each one ends a prefill call (~0.25 s on a miss); ones between the first
+  and the last also `--prefix-min-spacing` apart.  `/v1/completions` prompts
+  have no boundaries;
+* 4 tokens before the end of an earlier prompt of 2048+ tokens, when no
+  boundary is that close to the end.
+
 Matching stops at the first image or video placeholder.  The engine's model
 is a hybrid whose recurrent state cannot be cut back, which is why only these
-points are reusable; `docs/DESIGN.md` §5.1 has the details.
+points are reusable; `docs/DESIGN.md` §5.1 has the details.  A hit in another
+slot goes to the free slot that loses the fewest cached tokens, so a new
+conversation is copied into an empty slot rather than over an idle one.  A
+request that arrives while another one is still prefilling a prefix they
+share waits for it to get there, then copies it.
 
-Memory: the KV of an idle slot is the cache (no extra memory); the snapshots
-are `--prefix-checkpoints` × `--slots` × 61.6 MiB (+10.3 MiB each with DFlash2),
-printed at startup.  Each admission logs one line:
+Memory: the KV of a slot is the cache (no extra memory); the snapshots are
+one pool of `--prefix-checkpoints` × `--slots` × 61.6 MiB (+10.3 MiB each
+with DFlash2), the least recently used evicted first, printed at startup.
+Each admission logs one line:
 
 ```text
 [tenyak] prefix: request 7 -> slot 1, prompt 33012 tokens, reused 32710 (live end)
+[tenyak] prefix: request 34 -> slot 3, prompt 2695 tokens, reused 2681 (message boundary, copied from busy slot 0)
 ```
 
 A hit computes exactly what a cold run computes when its prefill is split at
@@ -180,6 +204,7 @@ built for vLLM work unchanged; every sample has a `model_name` label (the
 | `vllm:num_requests_running`, `vllm:num_requests_waiting` | gauge | requests holding a slot; queued for one |
 | `vllm:kv_cache_usage_perc` | gauge | positions held by running requests over `slots × max_len` (0..1, as vLLM); an idle slot kept for the prefix cache counts as free |
 | `tenyak:prefix_cache_snapshot_usage_perc` | gauge | prefix-cache snapshots held over `slots × --prefix-checkpoints` (0..1) |
+| `tenyak:prefix_cache_copies_total` | counter | prefix-cache hits whose state was copied from another slot (requests; their tokens are in `vllm:prefix_cache_hits_total`) |
 | `vllm:prompt_tokens_total` | counter | prompt tokens, cached ones included, counted when a request's prefill is done |
 | `vllm:generation_tokens_total` | counter | generated tokens |
 | `vllm:request_success_total{finished_reason}` | counter | finished requests: `stop`, `length`, `abort` (client went away or cancelled), `error` (a step failed) |

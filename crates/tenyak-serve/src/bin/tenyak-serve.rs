@@ -54,6 +54,8 @@ struct Args {
     api_key: Option<String>,
     prefix_cache: bool,
     prefix_checkpoints: usize,
+    prefix_min_split: usize,
+    prefix_min_spacing: usize,
 }
 
 fn usage() -> ! {
@@ -75,11 +77,19 @@ fn usage() -> ! {
                             also read from TENYAK_API_KEY)
   --max-conns N             concurrent connections (default 64)
 
- prefix cache (a request whose prompt starts with what an idle slot was fed
- resumes from that slot's state)
+ prefix cache (a request whose prompt starts with what some slot was fed
+ resumes from that state, copied over if it is in another slot)
   --no-prefix-cache         prefill every prompt from scratch
-  --prefix-checkpoints N    recurrent-state snapshots kept per slot (default 4,
-                            ~62 MiB each); 0 keeps only each slot's live end
+  --prefix-checkpoints N    recurrent-state snapshots in the pool, per slot
+                            (default 4, ~62 MiB each); 0 keeps only each
+                            slot's live end
+  --prefix-min-split N      a chat message boundary (end of the system and
+                            tools block, start of the last user message) is
+                            snapshotted only N+ tokens past the previous
+                            cache point; each costs a prefill ~0.25 s on a
+                            miss (default 2048)
+  --prefix-min-spacing N    boundaries in between: only N+ tokens apart
+                            (default 8192)
 
  completion length
   --default-max-tokens N    when a request does not say (default: the rest of
@@ -144,6 +154,8 @@ fn parse() -> Args {
         api_key: std::env::var("TENYAK_API_KEY").ok().filter(|k| !k.is_empty()),
         prefix_cache: true,
         prefix_checkpoints: tenyak_engine::prefix::DEFAULT_CHECKPOINTS,
+        prefix_min_split: tenyak_engine::prefix::MIN_SPLIT,
+        prefix_min_spacing: tenyak_engine::prefix::MIN_SPACING,
     };
     fn num<T: std::str::FromStr>(flag: &str, v: String) -> T {
         v.parse().unwrap_or_else(|_| {
@@ -207,6 +219,8 @@ fn parse() -> Args {
             "--max-conns" => a.max_conns = value(&mut i).parse().expect("max-conns"),
             "--no-prefix-cache" => a.prefix_cache = false,
             "--prefix-checkpoints" => a.prefix_checkpoints = num(flag, value(&mut i)),
+            "--prefix-min-split" => a.prefix_min_split = num(flag, value(&mut i)),
+            "--prefix-min-spacing" => a.prefix_min_spacing = num(flag, value(&mut i)),
             "-h" | "--help" => usage(),
             other => {
                 eprintln!("unknown argument {other}");
@@ -256,6 +270,8 @@ fn main() {
                 .unwrap_or(cfg.vision_config.is_some())
                 .then_some(a.vision_max_patches),
             prefix_checkpoints: a.prefix_cache.then_some(a.prefix_checkpoints),
+            prefix_min_split: a.prefix_min_split,
+            prefix_min_spacing: a.prefix_min_spacing,
         },
         tok.clone(),
     )
@@ -276,9 +292,12 @@ fn main() {
     );
     match info.prefix_checkpoints {
         Some(n) => eprintln!(
-            "prefix cache on: {n} snapshots per slot of {:.1} MiB, {:.2} GiB in all",
+            "prefix cache on: a pool of {} snapshots ({n} per slot) of {:.1} MiB, {:.2} GiB in all; \
+             message boundaries {}+ tokens past the last cache point",
+            n * info.slots,
             info.prefix_snapshot_bytes as f64 / (1024.0 * 1024.0),
-            info.prefix_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            info.prefix_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            a.prefix_min_split
         ),
         None => eprintln!("prefix cache off"),
     }

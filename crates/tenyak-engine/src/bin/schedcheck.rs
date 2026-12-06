@@ -211,7 +211,7 @@ fn main() {
                 } else {
                     None
                 };
-                let id = sc.submit_with(p.to_vec(), n, Vec::new(), None, hooks).expect("submit");
+                let id = sc.submit_with(p.to_vec(), n, Vec::new(), None, Vec::new(), hooks).expect("submit");
                 while !sc.is_idle() {
                     sc.step().expect("step");
                 }
@@ -264,7 +264,7 @@ fn main() {
                 } else {
                     None
                 };
-                let id = sc.submit_with(p.to_vec(), n, Vec::new(), None, hooks).expect("submit");
+                let id = sc.submit_with(p.to_vec(), n, Vec::new(), None, Vec::new(), hooks).expect("submit");
                 while !sc.is_idle() {
                     sc.step().expect("step");
                 }
@@ -335,7 +335,7 @@ fn main() {
                         } else {
                             None
                         };
-                        sc.submit_with(p.clone(), n, Vec::new(), None, hooks).expect("submit")
+                        sc.submit_with(p.clone(), n, Vec::new(), None, Vec::new(), hooks).expect("submit")
                     })
                     .collect();
                 while !sc.is_idle() {

@@ -117,6 +117,8 @@ pub struct StatePool {
     pub n_full: usize,
     pub n_ple: usize,
     pub max_groups: usize,
+    /// `indexer_compress_ratio`: tokens per pooled indexer key.
+    pub ratio: usize,
 }
 
 
@@ -167,6 +169,7 @@ impl StatePool {
             n_full,
             n_ple,
             max_groups,
+            ratio,
         })
     }
 
@@ -411,6 +414,32 @@ impl StatePool {
             v.push((self.kv_len.at(l, slot), self.kv_len.per));
         }
         v
+    }
+
+    /// The device ranges of one slot that hold its first `r` positions: the
+    /// KV rows `[0, r)` of every QSA layer (k, then v) and the pooled indexer
+    /// keys of the `r / ratio` complete groups, per layer.  Copying them and a
+    /// snapshot taken at `r` from one slot to another gives the second slot
+    /// the first one's state at `r` (the per-slot layout is contiguous, so
+    /// each range is one copy).  `idx`: include the pooled keys.
+    pub(crate) fn positional(&self, slot: usize, r: usize, idx: bool) -> Vec<(*mut c_void, usize)> {
+        let row = self.kv_k.per / self.max_len.max(1);
+        let group = self.idx_k.per / self.max_groups.max(1);
+        let mut v = Vec::new();
+        for l in 0..self.kv_k.layers {
+            v.push((self.kv_k.at(l, slot), r * row));
+            v.push((self.kv_v.at(l, slot), r * row));
+            if idx {
+                v.push((self.idx_k.at(l, slot), (r / self.ratio) * group));
+            }
+        }
+        v
+    }
+
+    /// [`StatePool::positional`]'s pooled-key ranges alone.
+    pub(crate) fn pooled_keys(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        let group = self.idx_k.per / self.max_groups.max(1);
+        (0..self.idx_k.layers).map(|l| (self.idx_k.at(l, slot), (r / self.ratio) * group)).collect()
     }
 
     /// How many bytes one slot's snapshot needs.

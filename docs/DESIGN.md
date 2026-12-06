@@ -385,11 +385,12 @@ grouped GEMM.
 
 ### 5.1 Prefix cache (`crates/tenyak-engine/src/prefix.rs`)
 
-A finished request's state stays in its slot, and the next request whose
-prompt starts with the tokens that slot was fed resumes there instead of
-prefilling them again (`tenyak-serve` default; `--no-prefix-cache` turns it
-off). Phase 1 reuses a slot only for a request admitted into that same slot;
-copies between slots and snapshots at message boundaries are #4.
+A finished request's state stays in its slot, and a request whose prompt
+starts with tokens some slot was fed resumes from that state instead of
+prefilling them again: in that slot, or in another one the state is copied
+to (`tenyak-serve` default; `--no-prefix-cache` turns it off; the
+scheduler's library default is off, so benches and gate references are
+unchanged).
 
 The hybrid makes this more than "keep the KV":
 
@@ -398,12 +399,24 @@ The hybrid makes this more than "keep the KV":
 | QSA KV rows + pooled indexer keys (trunk and MTP head) | yes: rows are addressed by position and read only below `kv_len` / `ngroups`, so resetting the length is enough (speculative rollback relies on the same) | 20.6 KiB / token |
 | DeltaNet recurrence + conv, PLE conv, indexer tail / group counters / `kv_len`, MTP head's last row, n-gram context | no: valid only at exactly the length it was computed at | 61.6 MiB per copy, any length |
 
-So a slot can resume at its **live end** and at **snapshots**: copies of the
-second row's state, `--prefix-checkpoints` per slot (default 4, oldest
-evicted, shown at startup and by `memplan`; 10.3 MiB more each with the
-DFlash2 ring). A prompt resumes at `r = max cache point <= min(LCP,
-prompt_len - 1, first image row)`, where LCP is against the tokens the slot
-was fed (every generated token but the last). Cache points:
+So a state can be resumed at a slot's **live end** and at **snapshots**:
+copies of the second row's state (10.3 MiB more each with the DFlash2 ring).
+And since the per-slot layout is contiguous, another slot gets the same
+state at `r` by copying the first kind's rows `[0, r)` (the 10 QSA layers'
+KV rows, the pooled keys of the `r / 4` complete groups, the head's rows:
+8k tokens are 165 MB, well under 1 ms) and restoring a snapshot taken at
+`r` (`Engine::copy_prefix`; `Engine::copy_running` + `fork_sequence` copy a
+live state, for `n > 1`).
+
+**Matching.** A prompt resumes at `r = max cache point <= min(LCP,
+prompt_len - 1, first image row)` over every slot, where LCP is against the
+tokens that slot was fed. An idle slot offers its live end and the snapshots
+it holds; a busy one (prefilling or decoding) only its snapshots: its rows
+below its committed length do not change while it decodes (rollback only
+rewinds rows past it), so they are copied between two of its steps. Image
+and video placeholders end the match (different images share one id).
+
+**Cache points.**
 
 * the live end, free: the next turn of a chat (with `preserve_thinking`, the
   default) re-renders the previous reply, and when that re-tokenises to the
@@ -412,30 +425,62 @@ was fed (every generated token but the last). Cache points:
   ends there and the turn resumes at the prompt end (`tools/serve_e2e.py`:
   a 534-token reply diverged at its 270th token, so 3170 of 3721 tokens
   were reused);
-* the end of the prompt, before the first decode step, free: a next turn that
-  re-renders the reply differently (thinking stripped, tool calls
-  re-serialised) still matches up to here;
-* `prompt_len - 4` for prompts of 2048+ tokens: those 4 rows go in a call of
-  their own. A regenerated or edited last message resumes here. On a miss
-  this costs 0 to ~0.2 s of TTFT (the 4-row call, plus the MTP head fill of
-  the chunk before it, which moves ahead of the first token; `docs/BENCH.md`).
+* the end of the prompt, before the first decode step, free;
+* message boundaries from the chat encoder
+  (`Tokenizer::apply_chat_template_with_boundaries`, passed as
+  `submit_with(.., cache_points, ..)`): where the system + tools block ends
+  (shared by every conversation of an agent client) and where each user
+  message starts (the last one is what a regenerated or edited message
+  reuses). Each ends a prefill call, which costs a miss ~0.25 s of TTFT
+  (`docs/BENCH.md`: an extra read of every expert, and the head fill of the
+  call before it moving ahead of the first token) unless it happens to fall
+  on a chunk boundary. So the first and the last boundary are cache points
+  only when at least `--prefix-min-split` (2048) tokens past the previous
+  cache point (a hit there then saves more than the split cost), the ones
+  between them only when also `--prefix-min-spacing` (8192, llama.cpp's
+  default) apart;
+* `prompt_len - 4` for prompts of 2048+ tokens (its own 4-row call, 50 to
+  ~200 ms on a miss), unless a boundary that is a cache point lies within
+  `--prefix-min-split` of it.
 
-Admission takes, among idle slots, the one with the deepest resume point,
-else the least recently used. Resuming at `r` drops the slot's snapshots past
-`r`; a miss clears only the second row's state (the KV memset is not needed:
-`TENYAK_RESET_POISON=1` fills the KV and pooled keys with NaN on every reset,
-and plain, MTP and DFlash2 output on the 4-stream gate set stayed identical to
-the reference). Image and video placeholders end the match, since different
-images share one placeholder id.
+**Snapshot pool.** One pool for all slots, `--prefix-checkpoints` per slot
+(default 4, so 16 for 4 slots; shown at startup and by `memplan`), least
+recently used (taken or restored) evicted first. A snapshot belongs to its
+*holders*: the slots whose rows `[0, pos)` are the ones it was taken
+against, i.e. the slot that took it and every slot those rows were copied
+to. When a slot is overwritten from `p` on (a request resumes there at `p`;
+a miss or a copy into it overwrites from 0) it stops holding its snapshots
+past `p`, and a snapshot nobody holds is freed. Holding is tracked per slot
+rather than by a hash of the tokens because two slots that prefilled the
+same tokens in different calls hold different bits.
+
+**Placement.** A live-end resume stays in its slot. A snapshot hit goes to
+the free slot that loses the fewest cached tokens (a holder loses what it
+holds past `r`, any other slot all it holds; ties: a holder, then the least
+recently used), so a conversation's next turn stays in place and a new
+conversation that shares only the system prompt with an idle one is copied
+into an empty slot instead of overwriting that conversation. A miss takes an
+empty slot, else the least recently used, and clears only the second row's
+state (`TENYAK_RESET_POISON=1` fills the KV and pooled keys with NaN on
+every reset, and plain, MTP and DFlash2 output on the 4-stream gate set
+stayed identical to the reference).
+
+**Requests that arrive together.** A queued request whose prompt shares a
+cache point that a running prefill has not reached yet waits for it (until
+the snapshot exists), then copies it, instead of prefilling the same tokens
+in the same batches (`/health` `prefix_cache.waits`). Four chats sharing a
+system prompt sent at once: one prefills it, three report it as cached.
 
 **Exactness.** A hit resuming at `r` computes exactly what a cold run of the
-same prompt computes when its calls end where the slot's history's did up to
-`r` (`prefixcheck` compares every sampled logits row, bit for bit). It is not
-the same as a cold run in other chunks: chunking already changes the
-rounding, the same class of difference as `--prefill-chunk`. A consequence: a
-repeated long prompt with a fixed seed is reproducible (both runs split at
-`prompt_len - 4`), but a prompt that resumes from a cached history is not
-bit-identical to the same prompt sent to a fresh server.
+same prompt computes when its calls end where the reused history's did up to
+`r`, whether the state was resumed in place or copied (`prefixcheck`
+compares every sampled logits row, and after a copy the slot's whole state,
+bit for bit). It is not the same as a cold run in other chunks: chunking
+already changes the rounding, the same class of difference as
+`--prefill-chunk`. A consequence: a repeated long prompt with a fixed seed
+is reproducible (both runs split at `prompt_len - 4`), but a prompt that
+resumes from a cached history is not bit-identical to the same prompt sent
+to a fresh server.
 
 **Speculation.** To keep the live end exact, a speculative step that stops a
 request (EOS, stop string, length) still rolls back to the committed rows and
@@ -443,8 +488,9 @@ syncs the MTP head, and the head fill owed by a finished request's last call
 still runs (both only with the cache on; a few ms per request). The head's
 row `r - 1` was computed from the token the old sequence had at `r`; if the
 new prompt has another token there, that one head row is stale, which can
-cost draft acceptance, never output. The DFlash2 ring is part of a snapshot,
-so drafts after a cut-back read the right context.
+cost draft acceptance, never output (at a message boundary both have
+`<|im_start|>`). The DFlash2 ring is part of a snapshot, so drafts after a
+cut-back or a copy read the right context.
 
 ## 6. Correctness oracle
 

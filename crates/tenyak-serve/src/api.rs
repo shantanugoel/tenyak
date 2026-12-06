@@ -268,6 +268,9 @@ impl Api {
                 "misses": s.prefix_misses.load(Ordering::Relaxed),
                 "cached_tokens": s.prefix_cached_tokens.load(Ordering::Relaxed),
                 "prompt_tokens": s.prefix_prompt_tokens.load(Ordering::Relaxed),
+                "copies": s.prefix_copies.load(Ordering::Relaxed),
+                "copied_tokens": s.prefix_copied_tokens.load(Ordering::Relaxed),
+                "waits": s.prefix_waits.load(Ordering::Relaxed),
             },
         });
         conn.send(&Response::json(200, &body))
@@ -371,7 +374,7 @@ impl Api {
         opts.reasoning_effort = thinking.reasoning_effort;
         opts.preserve_thinking = thinking.preserve_thinking;
         let thinking_opened = thinking.opened();
-        let tokens = match self.tok.apply_chat_template(&messages, &opts) {
+        let (tokens, mut cache_points) = match self.tok.apply_chat_template_with_boundaries(&messages, &opts) {
             Ok(v) => v,
             Err(e) => {
                 return conn.send(&error(
@@ -381,6 +384,13 @@ impl Api {
                 ))
             }
         };
+        // expanding media moves every position past the first placeholder;
+        // the cache never resumes past one anyway
+        let first_media = tokens
+            .iter()
+            .position(|&t| Some(t) == self.image_token_id || Some(t) == self.video_token_id)
+            .unwrap_or(tokens.len());
+        cache_points.retain(|&p| p <= first_media);
         let (tokens, media) = if images.is_empty() && videos.is_empty() {
             (tokens, Vec::new())
         } else {
@@ -407,6 +417,7 @@ impl Api {
         let gen = GenerateRequest {
             prompt_tokens: tokens.len(),
             tokens,
+            cache_points,
             image_token_id: if media.is_empty() { None } else { self.image_token_id.map(|t| t as u64) },
             images: media,
             max_new_tokens: max_new,
@@ -595,6 +606,7 @@ impl Api {
         let gen = GenerateRequest {
             prompt_tokens: tokens.len(),
             tokens,
+            cache_points: Vec::new(),
             images: Vec::new(),
             image_token_id: None,
             max_new_tokens: max_new,

@@ -329,14 +329,14 @@ re-runs it must copy `q` first.
 | `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
 | `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
 | `TENYAK_DFLASH=models/dflash2 schedcheck <real> --spec-only` | PASS: MTP k=1/3/7 and DFlash2, greedy and sampled, identical to plain decoding |
-| `prefixcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: prefix-cache hits bit-identical to cold runs split alike, negative controls caught, speculation after hits == plain |
+| `prefixcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: prefix-cache hits (in place and copied between slots) bit-identical to cold runs split alike, copies from decoding slots change nothing, negative controls caught, speculation after hits == plain |
 | `forwardcheck` tiny, un-injected | 68/68 |
 | `forwardcheck` real 40-layer, un-injected | 653/653 |
 | `mtpcheck` tiny / real | 23/23 each |
 | `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
 | `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
 | `decodecheck` | 414 checks, **3 known failures** (`step.7.deltanet.2.{core,norm_out,out}`) |
-| `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
+| `cargo test -p tenyak-tokenizer` | 13 unit + 7 crosscheck (against `refdata/tokenizer-ref`) + 1 doc-test |
 | `forwardcheck` tiny per-expert (`tools/oracle/tiny-model`) | 68/68 |
 | `moefp8check` | PASS: FP8 expert kernels bitwise equal to the BF16 ones on dequantised weights, T = 1..4096; 4 negative controls detected |
 | `storecheck` FP8 / BF16 | PASS (fused tensors, FP8 n-gram rows) |

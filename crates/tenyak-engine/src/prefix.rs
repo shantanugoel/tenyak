@@ -1,6 +1,6 @@
-//! Prefix cache, phase 1: a finished request's state stays in its slot, and a
-//! new request whose prompt starts with the tokens that slot was fed resumes
-//! from there instead of prefilling them again.
+//! Prefix cache: a request whose prompt starts with tokens some slot was fed
+//! resumes from that slot's state instead of prefilling them again, in the
+//! slot itself or in another one the state is copied to.
 //!
 //! # What can be reused
 //!
@@ -18,18 +18,25 @@
 //!
 //! So a slot can be resumed at its **live end** (its state as it is) and at
 //! the positions where the running part was copied aside, its **snapshots**.
+//! And because the per-slot layout is contiguous, another slot can be given
+//! the same state at `r` by copying the positional rows `[0, r)` (20.6 KiB a
+//! token: 165 MB for 8k, well under a millisecond) and restoring a snapshot
+//! taken at `r` ([`Engine::copy_prefix`]).
+//!
 //! A new prompt resumes at
 //!
 //! ```text
 //! r = max cache point p  with  p <= min(LCP, prompt_len - 1, first image row)
 //! ```
 //!
-//! where LCP is the common prefix of the prompt and the tokens the slot was
-//! fed (prompt plus every generated token but the last, which is never fed).
-//! At least one prompt token is always fed, so the request gets its first
-//! logits from a forward as usual.  An image or video placeholder ends the
-//! match: different images share one placeholder id, so a token match past
-//! one would reuse another image's state.
+//! over every slot, idle or busy, where LCP is the common prefix of the
+//! prompt and the tokens that slot was fed.  An idle slot offers its live end
+//! and the snapshots it holds; a busy one only its snapshots: its rows below
+//! its committed length do not change while it decodes (speculative rollback
+//! only rewinds rows past it), so they can be copied between two of its
+//! steps.  At least one prompt token is always fed, so the request gets its
+//! first logits from a forward as usual.  An image or video placeholder ends
+//! the match: different images share one placeholder id.
 //!
 //! # Cache points
 //!
@@ -39,63 +46,111 @@
 //! * the end of the prompt, free (taken after the prompt's last call, before
 //!   the first decode step): a next turn that renders the reply differently
 //!   still matches up to here;
+//! * message boundaries the chat encoder passes with the request
+//!   ([`crate::Scheduler::submit_with`]'s `cache_points`): the end of the
+//!   system + tools block, which every conversation of an agent client
+//!   shares, and the start of the last user message, which a regenerated or
+//!   edited message reuses.  Boundaries in between are taken only
+//!   [`PrefixConfig::min_spacing`] apart.  Each one ends a prefill call,
+//!   which costs ~0.25 s on a miss (an extra read of every expert, and the
+//!   MTP head fill of the call before it moving ahead of the first token;
+//!   `docs/BENCH.md`), so a boundary is a cache point only when it is at
+//!   least [`PrefixConfig::min_split`] tokens past the previous one or the
+//!   resume point: a hit there then saves more than the split cost;
 //! * `prompt_len - 4` for prompts of at least [`TAIL_MIN_PROMPT`] tokens: the
-//!   last 4 prompt rows go in their own call (about one decode step).  This is
-//!   what a regenerated or edited last message reuses.
+//!   last 4 prompt rows go in their own call (50-200 ms on a miss).  This is
+//!   what a regenerated message reuses when no boundary is near the end.
 //!
-//! Each slot keeps at most [`PrefixConfig::checkpoints`] snapshots, the
-//! oldest evicted first; resuming at `r` drops the slot's snapshots past `r`.
+//! # The snapshot pool
+//!
+//! One pool of `checkpoints * slots` snapshots for all slots, the least
+//! recently used evicted first.  A snapshot belongs to the slots whose rows
+//! `[0, pos)` it was taken against (its *holders*): the slot that took it,
+//! and every slot those rows were copied to.  It is usable only through a
+//! holder.  When a slot is overwritten from position `p` on (a request
+//! resumes there at `p`, or a miss at 0, or a copy at 0), it stops holding
+//! its snapshots past `p`; a snapshot no slot holds is freed.  Holding is
+//! tracked per slot rather than by a hash of the tokens because two slots
+//! that prefilled the same tokens in different calls hold different bits.
 //!
 //! A snapshot holds [`crate::state::StatePool`]'s running pieces, the MTP
 //! head's (indexer tail, groups, `kv_len`, last row's outputs and row count),
 //! the DFlash2 context ring when the drafter is on, and the n-gram context.
 //!
+//! # Where a hit goes
+//!
+//! A resume at a live end stays in that slot.  A snapshot hit goes to the
+//! free slot that loses the fewest cached tokens: a holder loses what it held
+//! past `r`, any other slot everything it held (ties: a holder, then the
+//! least recently used).  So the next turn of a conversation stays in place,
+//! and a new conversation that shares only the system prompt with an idle
+//! one is copied to an empty slot rather than overwriting that conversation.
+//!
 //! # Exactness
 //!
 //! A hit that resumes at `r` computes exactly what a cold run of the same
 //! prompt computes when its prefill is split at the same call boundaries up
-//! to `r` (the slot's state at `r` is the state those calls left).  It is not
-//! bit-identical to a cold run that prefills the prompt in other chunks:
-//! different chunking already changes the numerics, the same class of
-//! difference as `--prefill-chunk`.  `prefixcheck` holds this.
+//! to `r` (the state at `r` is the state those calls left, copied bit for
+//! bit).  It is not bit-identical to a cold run that prefills the prompt in
+//! other chunks: different chunking already changes the numerics, the same
+//! class of difference as `--prefill-chunk`.  `prefixcheck` holds this.
 //!
 //! The MTP head's row `r - 1` was computed from the token the old sequence
 //! had at `r`.  When the new prompt has another token there, that one head
 //! row is stale: drafts read it through the head's attention, which can cost
-//! acceptance, never output (every committed token is the trunk's).
-//!
-//! Phase 1 reuses a slot only for a request admitted into that same slot;
-//! matching, the snapshot list and the resume point are per slot so that
-//! copies between slots and more cache points can be added on top.
+//! acceptance, never output (every committed token is the trunk's).  At a
+//! message boundary both sequences have `<|im_start|>` there.
 
 use std::os::raw::c_void;
 
 use tenyak_cuda::DeviceBuf;
 
-use crate::forward::Engine;
+use crate::forward::{Engine, SlotReset};
 use crate::state::copy_device_to_device;
 
-/// Snapshots per slot when the caller does not say (~0.25 GiB per slot on
-/// Qwen4-35B-A3B): two turns' worth of prompt-tail and prompt-end points.
+/// Snapshots in the pool per slot when the caller does not say (~0.25 GiB
+/// per slot on Qwen4-35B-A3B).
 pub const DEFAULT_CHECKPOINTS: usize = 4;
 /// Prompts at least this long get a snapshot [`TAIL`] tokens before their end.
 pub const TAIL_MIN_PROMPT: usize = 2048;
 /// How far before the end of a long prompt its tail snapshot is taken.
 pub const TAIL: usize = 4;
+/// Message boundaries between the first and the last are cache points only
+/// this far apart (llama.cpp's `--checkpoint-min-step` default).
+pub const MIN_SPACING: usize = 8192;
+/// A message boundary is a cache point only this far past the previous one:
+/// at ~6.5k tokens/s a hit then saves more than the ~0.25 s split costs a
+/// miss (`docs/BENCH.md`).
+pub const MIN_SPLIT: usize = 2048;
 
 /// Prefix-cache settings.
 #[derive(Clone, Copy, Debug)]
 pub struct PrefixConfig {
-    /// Snapshots kept per slot, besides the live end (0: live end only).
+    /// Snapshots in the pool per slot (it holds `checkpoints * slots`; 0:
+    /// live ends only).
     pub checkpoints: usize,
-    /// Prompts at least this long get a snapshot `tail` tokens before their end.
+    /// Prompts at least this long get a snapshot `tail` tokens before their
+    /// end, unless a message boundary is a cache point within `tail` +
+    /// `min_split` of it.
     pub tail_min_prompt: usize,
     pub tail: usize,
+    /// Message boundaries between the first and the last one a request
+    /// passes are cache points only at least this far past the previous one.
+    pub min_spacing: usize,
+    /// A message boundary is a cache point only at least this far past the
+    /// previous cache point (or the resume point).
+    pub min_split: usize,
 }
 
 impl Default for PrefixConfig {
     fn default() -> Self {
-        Self { checkpoints: DEFAULT_CHECKPOINTS, tail_min_prompt: TAIL_MIN_PROMPT, tail: TAIL }
+        Self {
+            checkpoints: DEFAULT_CHECKPOINTS,
+            tail_min_prompt: TAIL_MIN_PROMPT,
+            tail: TAIL,
+            min_spacing: MIN_SPACING,
+            min_split: MIN_SPLIT,
+        }
     }
 }
 
@@ -108,6 +163,8 @@ pub enum CachePoint {
     PromptTail,
     /// The end of a prompt, before its first decode step.
     PromptEnd,
+    /// A message boundary the chat encoder passed.
+    Message,
 }
 
 impl CachePoint {
@@ -116,6 +173,7 @@ impl CachePoint {
             CachePoint::LiveEnd => "live end",
             CachePoint::PromptTail => "prompt tail",
             CachePoint::PromptEnd => "prompt end",
+            CachePoint::Message => "message boundary",
         }
     }
 }
@@ -131,6 +189,32 @@ pub enum Fault {
     SkipRecurrent,
     /// Restore another snapshot of the slot than the one at the resume point.
     WrongSnapshot,
+    /// A copy between slots that leaves out the trunk's KV rows (the target's
+    /// are filled with NaN, so what they held before cannot pass for them).
+    SkipKvRows,
+    /// A copy that leaves out the trunk's pooled indexer keys (NaN-filled).
+    SkipIndexerKeys,
+    /// A copy that leaves out the MTP head's KV rows (NaN-filled).
+    SkipHeadRows,
+}
+
+impl Fault {
+    fn copy(self) -> RowCopy {
+        RowCopy {
+            kv: self != Fault::SkipKvRows,
+            idx: self != Fault::SkipIndexerKeys,
+            head: self != Fault::SkipHeadRows,
+        }
+    }
+}
+
+/// Which positional ranges [`Engine::copy_prefix_parts`] copies; the ones
+/// left out are filled with NaN in the target (negative controls).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowCopy {
+    kv: bool,
+    idx: bool,
+    head: bool,
 }
 
 /// What admission decided for one request.
@@ -140,19 +224,29 @@ pub struct Admission {
     pub prompt_len: usize,
     /// Prompt tokens whose state was reused: the resume point (0 on a miss).
     pub cached: usize,
-    /// Longest common prefix of the prompt and the slot's tokens, before the
+    /// Longest common prefix of the prompt and any slot's tokens, before the
     /// cache-point rule.
     pub lcp: usize,
     /// Where the reused state came from; `None` on a miss.
     pub source: Option<CachePoint>,
+    /// The slot the state was copied from (`slot` itself unless `copied`).
+    pub from: usize,
+    /// The rows `[0, cached)` were copied from another slot.
+    pub copied: bool,
+    /// That slot was busy (prefilling or decoding) at the time.
+    pub from_busy: bool,
     /// Whether the MTP head is in step with the trunk at the resume point.
     pub head: bool,
     /// The head's row `cached - 1` was computed from another token than the
     /// prompt's (see the module docs).
     pub head_stale: bool,
+    /// Ends of the prefill calls that built the reused state, up to
+    /// `cached` (only with [`PrefixCache::set_record`]): the splits of the
+    /// cold run that computes exactly the same.
+    pub splits: Vec<usize>,
 }
 
-/// Running totals, for `/health`.
+/// Running totals, for `/health` and `/metrics`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PrefixStats {
     pub hits: u64,
@@ -163,29 +257,42 @@ pub struct PrefixStats {
     pub prompt_tokens: u64,
     /// Snapshots taken.
     pub snapshots: u64,
+    /// Hits whose state was copied from another slot, and the tokens they
+    /// reused (included in `hits` / `cached_tokens`).
+    pub copies: u64,
+    pub copied_tokens: u64,
+    /// Requests that waited for a running prefill to reach a cache point
+    /// they share, rather than prefilling it themselves.
+    pub waits: u64,
 }
 
 /// One saved state.
 struct Snap {
+    /// Stable identity (list indices move when snapshots are freed).
+    uid: u64,
     pos: usize,
     kind: CachePoint,
-    /// Segment of the slot's snapshot buffer.
+    /// Pool segment.
     seg: usize,
-    /// Age, for eviction.
+    /// Last taken or used, for eviction.
     stamp: u64,
     /// The token the MTP head's last row consumed, when the head was in step.
     head_next: Option<u32>,
     mtp_rows: usize,
     ngram_ctx: Vec<u64>,
+    /// Per slot: whether that slot's rows `[0, pos)` are the ones this
+    /// snapshot was taken against.
+    holders: Vec<bool>,
 }
 
 /// What a slot holds.
 #[derive(Default)]
 struct Entry {
-    /// The tokens the trunk was fed in this slot, in order; its live-end state
-    /// is the state after exactly these.
+    /// The tokens the trunk was fed in this slot, in order; its live-end
+    /// state is the state after exactly these.  While the slot is busy: the
+    /// committed tokens up to its latest snapshot.
     tokens: Vec<u32>,
-    /// `tokens` describes the slot's state (false: nothing to reuse).
+    /// Idle and `tokens` describes the live-end state.
     valid: bool,
     busy: bool,
     /// The request that last used the slot.
@@ -194,10 +301,10 @@ struct Entry {
     /// request kept its head in step.
     head_next: Option<u32>,
     last_used: u64,
-    snaps: Vec<Snap>,
     /// A step failed while the slot was busy: do not trust it when released.
     tainted: bool,
-    /// Where the slot's prefill calls ended (only with `record_calls`).
+    /// Where the prefill calls that built `tokens` ended (only with
+    /// `record_calls`).
     calls: Vec<usize>,
 }
 
@@ -208,6 +315,10 @@ pub(crate) struct Owed {
     pub pos: usize,
     pub kind: CachePoint,
     pub head_next: Option<u32>,
+    /// The tokens fed up to `pos`.
+    pub tokens: Vec<u32>,
+    /// The call ends so far (with `record_calls`).
+    pub calls: Vec<usize>,
 }
 
 /// What a slot holds, for checks.
@@ -215,19 +326,31 @@ pub(crate) struct Owed {
 pub struct EntryInfo {
     pub tokens: Vec<u32>,
     pub valid: bool,
-    /// `(position, kind)` of each snapshot, by position.
+    /// `(position, kind)` of each snapshot the slot holds, by position.
     pub snapshots: Vec<(usize, CachePoint)>,
     /// Ends of the prefill calls of the requests that built `tokens`
     /// (with [`PrefixCache::set_record`]).
     pub calls: Vec<usize>,
 }
 
+/// Where a resume point is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    /// An idle slot's live end.
+    Live(usize),
+    /// A snapshot (index into the pool's list).
+    Snap(usize),
+}
+
 pub struct PrefixCache {
     cfg: PrefixConfig,
     /// Bytes of one snapshot segment (256-aligned).
     seg: usize,
-    /// Per slot, `checkpoints` segments.
+    /// The pool: one buffer per segment.
     bufs: Vec<DeviceBuf>,
+    /// Segments not in use.
+    free: Vec<usize>,
+    snaps: Vec<Snap>,
     entries: Vec<Entry>,
     clock: u64,
     stats: PrefixStats,
@@ -235,23 +358,25 @@ pub struct PrefixCache {
     fault: Fault,
     record_calls: bool,
     log: bool,
+    prefer_busy: bool,
 }
 
 /// The best resume point in one slot holding `tokens`, with snapshots at
-/// `snaps` (positions), for `prompt` with resume points capped at `limit`.
-/// Returns the common prefix length and, if a point is usable, `(r, None)` for
-/// the live end or `(r, Some(i))` for `snaps[i]`.  The live end wins a tie (it
-/// needs no copy).
+/// `snaps` (positions), for `prompt` with resume points capped at `limit`;
+/// the live end counts only with `live`.  Returns the common prefix length
+/// and, if a point is usable, `(r, None)` for the live end or `(r, Some(i))`
+/// for `snaps[i]`.  The live end wins a tie (it needs no copy).
 pub(crate) fn best_resume(
     tokens: &[u32],
     snaps: &[usize],
     prompt: &[u32],
     limit: usize,
+    live: bool,
 ) -> (usize, Option<(usize, Option<usize>)>) {
     let lcp = tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
     let cap = lcp.min(limit);
     let mut best: Option<(usize, Option<usize>)> = None;
-    if !tokens.is_empty() && tokens.len() <= cap {
+    if live && !tokens.is_empty() && tokens.len() <= cap {
         best = Some((tokens.len(), None));
     }
     for (i, &p) in snaps.iter().enumerate() {
@@ -260,6 +385,49 @@ pub(crate) fn best_resume(
         }
     }
     (lcp, best)
+}
+
+/// The cache points of a prompt of `n` tokens resumed at `cached`, given the
+/// message boundaries `msg` (any order) and the first image row `limit_image`
+/// (see the module docs).  Returns `(position, kind)` sorted by position.
+pub(crate) fn plan_cache_points(
+    cfg: &PrefixConfig,
+    n: usize,
+    cached: usize,
+    limit_image: usize,
+    msg: &[usize],
+) -> Vec<(usize, CachePoint)> {
+    let mut v = Vec::new();
+    if cfg.checkpoints == 0 {
+        return v;
+    }
+    let mut m: Vec<usize> = msg.iter().copied().filter(|&c| c > cached && c < n && c <= limit_image).collect();
+    m.sort_unstable();
+    m.dedup();
+    // with no cache point behind the request yet, the first boundary counts
+    // like the last one (llama.cpp's rule); between them, the spacing
+    let first_free = cached == 0;
+    let mut prev = cached;
+    for (k, &c) in m.iter().enumerate() {
+        let edge = (k == 0 && first_free) || k + 1 == m.len();
+        let spaced = c - prev >= cfg.min_spacing;
+        if (edge || spaced) && c - prev >= cfg.min_split {
+            v.push((c, CachePoint::Message));
+            prev = c;
+        }
+    }
+    if n >= cfg.tail_min_prompt && n > cfg.tail {
+        let p = n - cfg.tail;
+        // a boundary close before the end already serves a regenerate
+        let near = v.last().is_some_and(|&(c, _)| p - c.min(p) < cfg.min_split);
+        if p > cached && p <= limit_image && !near && v.last().is_none_or(|&(c, _)| c < p) {
+            v.push((p, CachePoint::PromptTail));
+        }
+    }
+    if n > cached && n <= limit_image {
+        v.push((n, CachePoint::PromptEnd));
+    }
+    v
 }
 
 /// Bytes of one snapshot for a pool `state` of a model with `cfg`, with or
@@ -279,24 +447,24 @@ pub(crate) fn resume_limit(engine: &Engine, prompt: &[u32]) -> usize {
 }
 
 impl PrefixCache {
-    /// Allocate `cfg.checkpoints` snapshot segments per slot of `engine`
+    /// Allocate a pool of `cfg.checkpoints * slots` snapshots for `engine`
     /// (call after the DFlash2 drafter, if any, is enabled: its ring is part
     /// of a snapshot).
     pub fn new(engine: &Engine, cfg: PrefixConfig) -> Result<Self, String> {
         let seg = engine.prefix_snapshot_bytes().next_multiple_of(256);
         let slots = engine.state.slots;
-        let mut bufs = Vec::new();
-        if cfg.checkpoints > 0 {
-            for s in 0..slots {
-                let b = DeviceBuf::new(cfg.checkpoints * seg)
-                    .map_err(|e| format!("prefix cache: {} snapshots of {seg} bytes for slot {s}: cuda {e}", cfg.checkpoints))?;
-                bufs.push(b);
-            }
+        let n = cfg.checkpoints * slots;
+        let mut bufs = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = DeviceBuf::new(seg).map_err(|e| format!("prefix cache: snapshot {i} of {n} ({seg} bytes): cuda {e}"))?;
+            bufs.push(b);
         }
         Ok(Self {
             cfg,
             seg,
             bufs,
+            free: (0..n).rev().collect(),
+            snaps: Vec::new(),
             entries: (0..slots).map(|_| Entry::default()).collect(),
             clock: 0,
             stats: PrefixStats::default(),
@@ -304,6 +472,7 @@ impl PrefixCache {
             fault: Fault::None,
             record_calls: false,
             log: false,
+            prefer_busy: false,
         })
     }
 
@@ -321,14 +490,19 @@ impl PrefixCache {
     pub fn stats(&self) -> PrefixStats {
         self.stats
     }
-    /// Snapshots held, and the pool's capacity (`checkpoints` per slot).
+    /// Snapshots held, and the pool's capacity (`checkpoints * slots`).
     pub fn snapshots_held(&self) -> (usize, usize) {
-        let held = self.entries.iter().map(|e| e.snaps.len()).sum();
-        (held, self.cfg.checkpoints * self.entries.len())
+        (self.snaps.len(), self.bufs.len())
     }
     /// Verification only: resume wrongly on purpose (see [`Fault`]).
     pub fn set_fault(&mut self, f: Fault) {
         self.fault = f;
+    }
+    /// Verification: copy a snapshot hit from a busy holder when there is
+    /// one (by default an idle holder is preferred; either gives the same
+    /// bits).
+    pub fn set_prefer_busy(&mut self, on: bool) {
+        self.prefer_busy = on;
     }
     /// Verification: keep every admission (see
     /// [`crate::Scheduler::take_admissions`]) and the end of every prefill
@@ -343,114 +517,229 @@ impl PrefixCache {
     pub fn set_log(&mut self, on: bool) {
         self.log = on;
     }
+    pub(crate) fn logging(&self) -> bool {
+        self.log
+    }
 
     /// What `slot` holds.
     pub fn entry(&self, slot: usize) -> Option<EntryInfo> {
         let e = self.entries.get(slot)?;
-        let mut snapshots: Vec<(usize, CachePoint)> = e.snaps.iter().map(|s| (s.pos, s.kind)).collect();
+        let mut snapshots: Vec<(usize, CachePoint)> =
+            self.snaps.iter().filter(|s| s.holders[slot]).map(|s| (s.pos, s.kind)).collect();
         snapshots.sort_by_key(|s| s.0);
         Some(EntryInfo { tokens: e.tokens.clone(), valid: e.valid, snapshots, calls: e.calls.clone() })
     }
 
     /// Positions where `prompt` (to be resumed at `cached`) should end a call
-    /// and take a snapshot.
-    pub(crate) fn cache_points(&self, prompt: &[u32], cached: usize, limit_image: usize) -> Vec<(usize, CachePoint)> {
-        let n = prompt.len();
-        let mut v = Vec::new();
-        if self.cfg.checkpoints == 0 {
-            return v;
-        }
-        if n >= self.cfg.tail_min_prompt && n > self.cfg.tail {
-            let p = n - self.cfg.tail;
-            if p > cached && p <= limit_image {
-                v.push((p, CachePoint::PromptTail));
-            }
-        }
-        if n > cached && n <= limit_image {
-            v.push((n, CachePoint::PromptEnd));
-        }
-        v
+    /// and take a snapshot, given the encoder's message boundaries `msg`.
+    pub(crate) fn cache_points(&self, prompt: &[u32], cached: usize, limit_image: usize, msg: &[usize]) -> Vec<(usize, CachePoint)> {
+        plan_cache_points(&self.cfg, prompt.len(), cached, limit_image, msg)
     }
 
-    /// Admit a request: choose a free slot of `engine` (the one with the best
-    /// resume point, else the least recently used), bind it, and bring its
-    /// state to the resume point.
+    /// The deepest resume point for `prompt` over every slot, and the longest
+    /// common prefix with any slot.
+    fn best_point(&self, engine: &Engine, prompt: &[u32], limit: usize) -> (usize, Option<(usize, Point)>) {
+        let mut best: Option<(usize, Point)> = None;
+        let mut best_lcp = 0usize;
+        for (s, e) in self.entries.iter().enumerate() {
+            if e.tainted || !(e.valid || e.busy) {
+                continue;
+            }
+            let held: Vec<usize> = (0..self.snaps.len()).filter(|&i| self.snaps[i].holders[s]).collect();
+            let pos: Vec<usize> = held.iter().map(|&i| self.snaps[i].pos).collect();
+            let live = e.valid && !e.busy && !engine.state.in_use[s];
+            let (lcp, point) = best_resume(&e.tokens, &pos, prompt, limit, live);
+            best_lcp = best_lcp.max(lcp);
+            let Some((r, which)) = point else { continue };
+            let p = match which {
+                None => Point::Live(s),
+                Some(k) => Point::Snap(held[k]),
+            };
+            let better = match best {
+                None => true,
+                Some((br, bp)) => {
+                    r > br
+                        || (r == br
+                            && match (bp, p) {
+                                (Point::Live(_), _) => false,
+                                (Point::Snap(_), Point::Live(_)) => true,
+                                // the same position from two lineages: one a
+                                // free slot holds can resume in place
+                                (Point::Snap(a), Point::Snap(b)) => !self.free_holder(engine, a) && self.free_holder(engine, b),
+                            })
+                }
+            };
+            if better {
+                best = Some((r, p));
+            }
+        }
+        (best_lcp, best)
+    }
+
+    fn free_holder(&self, engine: &Engine, i: usize) -> bool {
+        self.snaps[i].holders.iter().enumerate().any(|(s, &h)| h && !engine.state.in_use[s])
+    }
+
+    /// The resume point `prompt` would get if it were admitted now.
+    pub(crate) fn peek(&self, engine: &Engine, prompt: &[u32]) -> usize {
+        let limit = resume_limit(engine, prompt);
+        self.best_point(engine, prompt, limit).1.map_or(0, |b| b.0)
+    }
+
+    /// A request is about to wait for a running prefill (see
+    /// [`PrefixStats::waits`]).
+    pub(crate) fn note_wait(&mut self) {
+        self.stats.waits += 1;
+    }
+
+    /// Admit a request: choose a free slot of `engine`, bind it, and bring
+    /// its state to the resume point (see the module docs).
     ///
     /// Without `allow_hit` the request is admitted as a miss whose slot is
     /// cleared completely (a cold reference run, for checks).
     pub(crate) fn admit(&mut self, engine: &mut Engine, id: u64, prompt: &[u32], allow_hit: bool) -> Result<Admission, String> {
         let limit = resume_limit(engine, prompt);
-        let mut best: Option<(usize, usize, usize, Option<usize>)> = None; // (r, slot, lcp, snap)
-        let mut lru: Option<usize> = None;
-        let mut best_lcp = 0usize;
-        for s in 0..engine.state.slots {
-            if engine.state.in_use[s] {
-                continue;
-            }
-            let e = &self.entries[s];
-            if lru.is_none_or(|l| e.last_used < self.entries[l].last_used) {
-                lru = Some(s);
-            }
-            if !e.valid || e.busy || !allow_hit {
-                continue;
-            }
-            let pos: Vec<usize> = e.snaps.iter().map(|x| x.pos).collect();
-            let (lcp, point) = best_resume(&e.tokens, &pos, prompt, limit);
-            best_lcp = best_lcp.max(lcp);
-            if let Some((r, snap)) = point {
-                if best.is_none_or(|b| r > b.0) {
-                    best = Some((r, s, lcp, snap));
-                }
-            }
-        }
+        let (lcp, best) = if allow_hit { self.best_point(engine, prompt, limit) } else { (0, None) };
         self.clock += 1;
         self.stats.prompt_tokens += prompt.len() as u64;
-        let Some((r, slot, lcp, snap)) = best else {
-            let slot = lru.ok_or("no free sequence slot")?;
-            let reset = if allow_hit { crate::forward::SlotReset::State } else { crate::forward::SlotReset::All };
+        let slots = engine.state.slots;
+        let free: Vec<usize> = (0..slots).filter(|&s| !engine.state.in_use[s]).collect();
+        if free.is_empty() {
+            return Err("no free sequence slot".into());
+        }
+        let held_len = |e: &Entry| if e.valid { e.tokens.len() } else { 0 };
+        let Some((r, point)) = best else {
+            // a miss: an empty slot, else the least recently used
+            let slot = *free.iter().min_by_key(|&&s| (self.entries[s].valid, self.entries[s].last_used)).expect("a free slot");
+            let reset = if allow_hit { SlotReset::State } else { SlotReset::All };
             engine.claim_sequence(slot, reset)?;
+            self.unhold(slot, 0);
+            self.entries[slot].calls.clear();
             self.begin(slot, id, 0);
             self.stats.misses += 1;
             return Ok(Admission {
                 slot,
                 prompt_len: prompt.len(),
                 cached: 0,
-                lcp: best_lcp,
+                lcp,
                 source: None,
+                from: slot,
+                copied: false,
+                from_busy: false,
                 head: false,
                 head_stale: false,
+                splits: Vec::new(),
             });
         };
-        engine.claim_sequence(slot, crate::forward::SlotReset::Keep)?;
-        let (source, head_next) = match snap {
-            None => (CachePoint::LiveEnd, self.entries[slot].head_next),
-            Some(i) => {
+        let (slot, from, source, head_next) = match point {
+            Point::Live(s) => {
+                engine.claim_sequence(s, SlotReset::Keep)?;
+                (s, s, CachePoint::LiveEnd, self.entries[s].head_next)
+            }
+            Point::Snap(i) => {
+                // the free slot that loses the fewest cached tokens
+                let (uid, holders, head_rows) = {
+                    let sn = &self.snaps[i];
+                    (sn.uid, sn.holders.clone(), sn.mtp_rows.min(r))
+                };
+                let slot = *free
+                    .iter()
+                    .min_by_key(|&&x| {
+                        let e = &self.entries[x];
+                        let lost = if holders[x] { held_len(e).saturating_sub(r) } else { held_len(e) };
+                        (lost, !holders[x], e.last_used)
+                    })
+                    .expect("a free slot");
+                // copy from a holder: an idle one unless told otherwise (all
+                // hold the same bits)
+                let from = if holders[slot] {
+                    slot
+                } else {
+                    let busy = self.prefer_busy;
+                    (0..slots)
+                        .filter(|&s| holders[s])
+                        .min_by_key(|&s| (engine.state.in_use[s] != busy, s))
+                        .expect("a snapshot has a holder")
+                };
+                engine.claim_sequence(slot, SlotReset::Keep)?;
+                if from != slot {
+                    engine.copy_prefix_parts(from, slot, r, head_rows, self.fault.copy())?;
+                    // the slot now holds `from`'s rows [0, r), and with them
+                    // the snapshots taken against them
+                    self.unhold(slot, 0);
+                    for s in self.snaps.iter_mut() {
+                        if s.holders[from] && s.pos <= r {
+                            s.holders[slot] = true;
+                        }
+                    }
+                    // (the prompt agrees with every holder's tokens up to r)
+                    let tokens = prompt[..r].to_vec();
+                    let calls: Vec<usize> = self.entries[from].calls.iter().copied().filter(|&c| c <= r).collect();
+                    let e = &mut self.entries[slot];
+                    e.tokens = tokens;
+                    e.calls = calls;
+                    self.stats.copies += 1;
+                    self.stats.copied_tokens += r as u64;
+                }
+                let i = self.snaps.iter().position(|s| s.uid == uid).expect("the snapshot a hit restores is held");
                 self.restore(engine, slot, i)?;
-                let s = &self.entries[slot].snaps[i];
-                (s.kind, s.head_next)
+                let s = &self.snaps[i];
+                (slot, from, s.kind, s.head_next)
             }
         };
+        let from_busy = from != slot && engine.state.in_use[from] && self.entries[from].busy;
         let head_rows = engine.mtp.as_ref().map(|m| m.rows[slot]);
         let head = head_next.is_some() && head_rows == Some(r);
         let head_stale = head && head_next != prompt.get(r).copied();
+        let splits = if self.record_calls {
+            self.entries[slot].calls.iter().copied().filter(|&c| c <= r).collect()
+        } else {
+            Vec::new()
+        };
         self.begin(slot, id, r);
         self.stats.hits += 1;
         self.stats.cached_tokens += r as u64;
-        Ok(Admission { slot, prompt_len: prompt.len(), cached: r, lcp, source: Some(source), head, head_stale })
+        Ok(Admission {
+            slot,
+            prompt_len: prompt.len(),
+            cached: r,
+            lcp,
+            source: Some(source),
+            from,
+            copied: from != slot,
+            from_busy,
+            head,
+            head_stale,
+            splits,
+        })
+    }
+
+    /// `slot` no longer holds the rows of its snapshots past `p`: drop it
+    /// from their holders, and free the snapshots nobody holds any more.
+    fn unhold(&mut self, slot: usize, p: usize) {
+        for s in self.snaps.iter_mut() {
+            if s.pos > p {
+                s.holders[slot] = false;
+            }
+        }
+        let free = &mut self.free;
+        self.snaps.retain(|s| {
+            let keep = s.holders.iter().any(|&h| h);
+            if !keep {
+                free.push(s.seg);
+            }
+            keep
+        });
     }
 
     /// Mark `slot` busy for request `id`, resumed at `r`: its tokens and
     /// snapshots past `r` no longer describe it.
     fn begin(&mut self, slot: usize, id: u64, r: usize) {
+        self.unhold(slot, r);
         let clock = self.clock;
         let e = &mut self.entries[slot];
         e.tokens.truncate(r);
-        e.snaps.retain(|s| s.pos <= r);
-        if r == 0 {
-            e.calls.clear();
-        } else {
-            e.calls.retain(|&c| c <= r);
-        }
+        e.calls.retain(|&c| c <= r);
         e.busy = true;
         e.valid = false;
         e.owner = id;
@@ -459,22 +748,23 @@ impl PrefixCache {
         e.tainted = false;
     }
 
-    /// Copy snapshot `i` of `slot` back and set the host state to its position.
+    /// Copy snapshot `i` into `slot` and set the host state to its position.
     fn restore(&mut self, engine: &mut Engine, slot: usize, i: usize) -> Result<(), String> {
-        let (pos, seg) = (self.entries[slot].snaps[i].pos, self.entries[slot].snaps[i].seg);
+        self.snaps[i].stamp = self.clock;
+        let (pos, seg) = (self.snaps[i].pos, self.snaps[i].seg);
         let n_linear = engine.state.n_linear;
         match self.fault {
             Fault::SkipRestore => {}
-            Fault::SkipRecurrent => engine.prefix_restore(slot, &self.bufs[slot], seg * self.seg, n_linear)?,
+            Fault::SkipRecurrent => engine.prefix_restore(slot, &self.bufs[seg], 0, n_linear)?,
             Fault::WrongSnapshot => {
-                let other = self.entries[slot].snaps.iter().find(|s| s.pos != pos).map(|s| s.seg);
+                let other = self.snaps.iter().find(|s| s.pos != pos && s.holders[slot]).or_else(|| self.snaps.iter().find(|s| s.pos != pos));
                 if let Some(o) = other {
-                    engine.prefix_restore(slot, &self.bufs[slot], o * self.seg, 0)?;
+                    engine.prefix_restore(slot, &self.bufs[o.seg], 0, 0)?;
                 }
             }
-            Fault::None => engine.prefix_restore(slot, &self.bufs[slot], seg * self.seg, 0)?,
+            _ => engine.prefix_restore(slot, &self.bufs[seg], 0, 0)?,
         }
-        let s = &self.entries[slot].snaps[i];
+        let s = &self.snaps[i];
         engine.state.seq_len[slot] = pos;
         engine.state.ngram_ctx[slot] = s.ngram_ctx.clone();
         if let Some(m) = engine.mtp.as_mut() {
@@ -486,7 +776,7 @@ impl PrefixCache {
 
     /// A call made a snapshot due (see [`Owed`]).
     pub(crate) fn owe(&mut self, o: Owed) {
-        if self.cfg.checkpoints > 0 {
+        if !self.bufs.is_empty() {
             self.owed.push(o);
         }
     }
@@ -507,64 +797,81 @@ impl PrefixCache {
 
     fn save(&mut self, engine: &Engine, o: Owed) -> Result<(), String> {
         self.clock += 1;
-        let clock = self.clock;
-        let cap = self.cfg.checkpoints;
-        let e = &mut self.entries[o.slot];
-        // a snapshot at the same position is replaced; otherwise a free
-        // segment, else the oldest snapshot's
-        let seg = if let Some(i) = e.snaps.iter().position(|s| s.pos == o.pos) {
-            e.snaps.swap_remove(i).seg
-        } else if e.snaps.len() < cap {
-            (0..cap).find(|g| !e.snaps.iter().any(|s| s.seg == *g)).expect("a free segment")
-        } else {
-            let i = (0..e.snaps.len()).min_by_key(|&i| e.snaps[i].stamp).expect("a snapshot");
-            e.snaps.swap_remove(i).seg
+        // (a slot never holds a snapshot at a cache point past its resume
+        // point; drop one anyway rather than hold two)
+        for s in self.snaps.iter_mut() {
+            if s.pos == o.pos {
+                s.holders[o.slot] = false;
+            }
+        }
+        self.unhold(o.slot, usize::MAX);
+        let seg = match self.free.pop() {
+            Some(g) => g,
+            None => {
+                let i = (0..self.snaps.len()).min_by_key(|&i| self.snaps[i].stamp).ok_or("an empty pool")?;
+                self.snaps.swap_remove(i).seg
+            }
         };
-        engine.prefix_save(o.slot, &self.bufs[o.slot], seg * self.seg)?;
+        if let Err(e) = engine.prefix_save(o.slot, &self.bufs[seg], 0) {
+            self.free.push(seg);
+            return Err(e);
+        }
         let mtp_rows = engine.mtp.as_ref().map_or(0, |m| m.rows[o.slot]);
         let head_next = o.head_next.filter(|_| engine.mtp.is_some() && mtp_rows == o.pos);
-        e.snaps.push(Snap {
+        let mut holders = vec![false; self.entries.len()];
+        holders[o.slot] = true;
+        self.snaps.push(Snap {
+            uid: self.clock,
             pos: o.pos,
             kind: o.kind,
             seg,
-            stamp: clock,
+            stamp: self.clock,
             head_next,
             mtp_rows,
             ngram_ctx: engine.state.ngram_ctx[o.slot].clone(),
+            holders,
         });
+        let e = &mut self.entries[o.slot];
+        e.tokens = o.tokens;
+        if self.record_calls {
+            e.calls = o.calls;
+        }
         self.stats.snapshots += 1;
         Ok(())
     }
 
     /// Request `id` left `slot`: it was fed `fed`, and its head's last row
-    /// consumed `head_next` if the head was kept in step.  The slot becomes
-    /// reusable when `fed` agrees with the engine's length for it.
+    /// consumed `head_next` if the head was kept in step; `calls` are the
+    /// call ends of the whole history (with `record_calls`).  The slot
+    /// becomes reusable when `fed` agrees with the engine's length for it.
     pub(crate) fn release(&mut self, engine: &Engine, slot: usize, id: u64, fed: Vec<u32>, head_next: Option<u32>, calls: Vec<usize>) {
         self.clock += 1;
         let clock = self.clock;
-        let e = &mut self.entries[slot];
-        if e.owner != id {
+        if self.entries[slot].owner != id {
             return;
         }
-        let ok = !e.tainted && fed.len() == engine.state.seq_len[slot];
-        if !ok && !e.tainted {
+        let tainted = self.entries[slot].tainted;
+        let ok = !tainted && fed.len() == engine.state.seq_len[slot];
+        if !ok && !tainted {
             eprintln!(
                 "[tenyak] prefix cache: slot {slot} was fed {} tokens but holds {}; not reused",
                 fed.len(),
                 engine.state.seq_len[slot]
             );
         }
+        if !ok {
+            self.unhold(slot, 0);
+        }
+        let record = self.record_calls;
+        let e = &mut self.entries[slot];
         e.busy = false;
         e.valid = ok;
         e.tokens = if ok { fed } else { Vec::new() };
-        if !ok {
-            e.snaps.clear();
-        }
         e.head_next = head_next;
         e.last_used = clock;
         e.tainted = false;
-        if self.record_calls {
-            e.calls.extend(calls);
+        if record {
+            e.calls = calls;
         }
     }
 
@@ -591,8 +898,10 @@ impl PrefixCache {
             }
             e.valid = false;
             e.tokens.clear();
-            e.snaps.clear();
             e.head_next = None;
+        }
+        for s in self.snaps.drain(..) {
+            self.free.push(s.seg);
         }
     }
 
@@ -604,19 +913,16 @@ impl PrefixCache {
                 a.slot, a.prompt_len, a.lcp
             ),
             Some(src) => format!(
-                "[tenyak] prefix: request {id} -> slot {}, prompt {} tokens, reused {} ({}{}{})",
+                "[tenyak] prefix: request {id} -> slot {}, prompt {} tokens, reused {} ({}{}{}{})",
                 a.slot,
                 a.prompt_len,
                 a.cached,
                 src.as_str(),
+                if a.copied { format!(", copied from {} slot {}", if a.from_busy { "busy" } else { "idle" }, a.from) } else { String::new() },
                 if a.lcp > a.cached { format!(", match {}", a.lcp) } else { String::new() },
                 if a.head_stale { ", head row stale" } else { "" }
             ),
         }
-    }
-
-    pub(crate) fn logging(&self) -> bool {
-        self.log
     }
 }
 
@@ -673,6 +979,144 @@ impl Engine {
         self.mrope_spans[slot].retain(|sp| sp.end <= pos);
         self.last_rows[slot] = 0;
     }
+
+    /// Copy the positional state of `src`'s first `r` positions into `dst`:
+    /// the KV rows `[0, r)` of every QSA layer, the pooled indexer keys of the
+    /// `r / ratio` complete groups, and the MTP head's KV rows and pooled
+    /// keys for its first `head_rows` rows (`head_rows <= r`; the head's
+    /// count, see [`crate::mtp::MtpHead::rows`]).  With a snapshot taken in
+    /// `src` at `r` restored over `dst` (or [`Engine::copy_running`] when
+    /// `src` is at exactly `r`), `dst` then holds `src`'s state at `r` bit for
+    /// bit.  `src` may be busy: its rows below its committed length do not
+    /// change while it decodes.  The copies go on the engine's stream, so
+    /// they are ordered with every forward.  `dst` drops any image
+    /// positions (the caller resumes at or before the first image row).
+    ///
+    /// This and [`Engine::copy_running`] are what the prefix cache does on a
+    /// hit in another slot, and what forking a prefilled sequence into more
+    /// slots needs ([`Engine::fork_sequence`]).
+    pub fn copy_prefix(&mut self, src: usize, dst: usize, r: usize, head_rows: usize) -> Result<(), String> {
+        self.copy_prefix_parts(src, dst, r, head_rows, RowCopy { kv: true, idx: true, head: true })
+    }
+
+    /// [`Engine::copy_prefix`] of only the parts `what` selects; the others
+    /// are filled with NaN in `dst` (negative controls).
+    pub(crate) fn copy_prefix_parts(&mut self, src: usize, dst: usize, r: usize, head_rows: usize, what: RowCopy) -> Result<(), String> {
+        let slots = self.state.slots;
+        if src >= slots || dst >= slots || src == dst {
+            return Err(format!("copy_prefix: slots {src} -> {dst} of {slots}"));
+        }
+        if r > self.state.max_len || head_rows > r {
+            return Err(format!("copy_prefix: {r} rows ({head_rows} head rows) of max_len {}", self.state.max_len));
+        }
+        let mut ranges: Vec<(*mut c_void, *mut c_void, usize, bool)> = Vec::new();
+        let kv = self.state.positional(src, r, false).into_iter().zip(self.state.positional(dst, r, false));
+        ranges.extend(kv.map(|(s, d)| (d.0, s.0, s.1, what.kv)));
+        let idx = self.state.pooled_keys(src, r).into_iter().zip(self.state.pooled_keys(dst, r));
+        ranges.extend(idx.map(|(s, d)| (d.0, s.0, s.1, what.idx)));
+        if let Some(m) = self.mtp.as_ref() {
+            let h = m.state.positional(src, head_rows, true, true).into_iter().zip(m.state.positional(dst, head_rows, true, true));
+            ranges.extend(h.map(|(s, d)| (d.0, s.0, s.1, what.head)));
+        }
+        for (d, s, n, copy) in ranges {
+            if n == 0 {
+                continue;
+            }
+            if copy {
+                copy_device_to_device(&self.stream, d, s, n)?;
+            } else {
+                self.stream.sync().map_err(|e| format!("copy_prefix: sync: cuda {e}"))?;
+                tenyak_cuda::memset(d, 0xFF, n).map_err(|e| format!("copy_prefix: poison: cuda {e}"))?;
+                tenyak_cuda::device_sync().map_err(|e| format!("copy_prefix: sync: cuda {e}"))?;
+            }
+        }
+        self.mrope_spans[dst].clear();
+        self.last_rows[dst] = 0;
+        Ok(())
+    }
+
+    /// Copy `src`'s running state (everything a prefix-cache snapshot holds:
+    /// the DeltaNet and conv states, PLE conv, indexer tails and counters,
+    /// the MTP head's bookkeeping, the DFlash2 ring) and its host-side length,
+    /// n-gram context and head row count into `dst`.  With
+    /// [`Engine::copy_prefix`] of `src`'s whole length, `dst` continues
+    /// exactly where `src` is.
+    pub fn copy_running(&mut self, src: usize, dst: usize) -> Result<(), String> {
+        let slots = self.state.slots;
+        if src >= slots || dst >= slots || src == dst {
+            return Err(format!("copy_running: slots {src} -> {dst} of {slots}"));
+        }
+        for ((s, n), (d, _)) in self.prefix_pieces(src).into_iter().zip(self.prefix_pieces(dst)) {
+            copy_device_to_device(&self.stream, d, s, n)?;
+        }
+        self.state.seq_len[dst] = self.state.seq_len[src];
+        self.state.ngram_ctx[dst] = self.state.ngram_ctx[src].clone();
+        if let Some(m) = self.mtp.as_mut() {
+            m.rows[dst] = m.rows[src];
+        }
+        Ok(())
+    }
+
+    /// Start a sequence in the free slot `dst` that is a copy of the sequence
+    /// in `src` as it stands (between two steps): `n > 1` prefills a prompt
+    /// once and forks it.  The MTP head is in step in `dst` exactly when it is
+    /// in `src`; a head fill `src` still owes for its last call is owed by
+    /// `dst` too.  A sequence with images is refused (their rotary rows live
+    /// in a per-slot pool).
+    pub fn fork_sequence(&mut self, src: usize, dst: usize) -> Result<(), String> {
+        if !self.state.in_use.get(src).copied().unwrap_or(false) {
+            return Err(format!("fork_sequence: slot {src} holds no sequence"));
+        }
+        if !self.mrope_spans[src].is_empty() {
+            return Err("fork_sequence: the sequence has images".into());
+        }
+        self.claim_sequence(dst, SlotReset::Keep)?;
+        let len = self.state.seq_len[src];
+        let head = self.mtp.as_ref().map_or(0, |m| m.rows[src].min(len));
+        let r = self.copy_prefix(src, dst, len, head).and_then(|_| self.copy_running(src, dst));
+        if r.is_err() {
+            self.free_sequence(dst);
+        }
+        self.last_rows[dst] = self.last_rows[src];
+        r
+    }
+
+    /// Verification: FNV-1a hashes of `slot`'s state, `(part, hash)`: the
+    /// trunk's KV rows and pooled keys below its length, the MTP head's
+    /// below its row count, and the running pieces.  Two slots that should
+    /// hold the same state must agree on every part.  Synchronises.
+    pub fn slot_digest(&self, slot: usize) -> Result<Vec<(&'static str, u64)>, String> {
+        let len = self.state.seq_len[slot];
+        let mut parts: Vec<(&'static str, Vec<(*mut c_void, usize)>)> = vec![
+            ("trunk kv", self.state.positional(slot, len, false)),
+            ("trunk pooled keys", self.state.pooled_keys(slot, len)),
+        ];
+        if let Some(m) = self.mtp.as_ref() {
+            let h = m.rows[slot].min(len);
+            parts.push(("head kv", m.state.positional(slot, h, true, false)));
+            parts.push(("head pooled keys", m.state.positional(slot, h, false, true)));
+        }
+        parts.push(("running", self.prefix_pieces(slot)));
+        self.stream.sync().map_err(|e| format!("slot_digest: sync: cuda {e}"))?;
+        let mut out = Vec::new();
+        let mut host: Vec<u8> = Vec::new();
+        for (name, ranges) in parts {
+            let mut h = 0xcbf29ce484222325u64;
+            for (p, n) in ranges {
+                host.resize(n, 0);
+                let rc = unsafe { tenyak_cuda::device_to_host(host.as_mut_ptr() as *mut c_void, p as *const c_void, n) };
+                if rc != 0 {
+                    return Err(format!("slot_digest: copy: cuda {rc}"));
+                }
+                for &b in &host {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            out.push((name, h));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -684,23 +1128,23 @@ mod tests {
         let slot: Vec<u32> = (0..20).collect();
         // the prompt extends the slot: the live end
         let p: Vec<u32> = (0..30).collect();
-        assert_eq!(best_resume(&slot, &[8, 16], &p, 29), (20, Some((20, None))));
+        assert_eq!(best_resume(&slot, &[8, 16], &p, 29, true), (20, Some((20, None))));
         // the same prompt again: the live end is past prompt_len - 1, so the
         // deepest snapshot below it
         let p: Vec<u32> = (0..20).collect();
-        assert_eq!(best_resume(&slot, &[8, 16], &p, 19), (20, Some((16, Some(1)))));
+        assert_eq!(best_resume(&slot, &[8, 16], &p, 19, true), (20, Some((16, Some(1)))));
         // divergence at 12: only the snapshot at 8 is usable
         let mut p: Vec<u32> = (0..30).collect();
         p[12] = 999;
-        assert_eq!(best_resume(&slot, &[16, 8], &p, 29), (12, Some((8, Some(1)))));
+        assert_eq!(best_resume(&slot, &[16, 8], &p, 29, true), (12, Some((8, Some(1)))));
         // a snapshot exactly at the divergence is usable (its state covers
         // the common tokens only)
-        assert_eq!(best_resume(&slot, &[12], &p, 29), (12, Some((12, Some(0)))));
+        assert_eq!(best_resume(&slot, &[12], &p, 29, true), (12, Some((12, Some(0)))));
         // nothing in common: a miss
         let p: Vec<u32> = (100..130).collect();
-        assert_eq!(best_resume(&slot, &[8], &p, 29), (0, None));
+        assert_eq!(best_resume(&slot, &[8], &p, 29, true), (0, None));
         // an empty slot never matches
-        assert_eq!(best_resume(&[], &[], &p, 29), (0, None));
+        assert_eq!(best_resume(&[], &[], &p, 29, true), (0, None));
     }
 
     #[test]
@@ -718,15 +1162,42 @@ mod tests {
         let limit = (p.len() - 1).min(first_image);
         assert_eq!(limit, 10);
         // the live end (30) and a snapshot at 20 lie past the image: not used
-        assert_eq!(best_resume(&slot, &[20], &p, limit), (30, None));
+        assert_eq!(best_resume(&slot, &[20], &p, limit, true), (30, None));
         // a snapshot at the placeholder's start is (it holds no image row)
-        assert_eq!(best_resume(&slot, &[20, 10, 4], &p, limit), (30, Some((10, Some(1)))));
+        assert_eq!(best_resume(&slot, &[20, 10, 4], &p, limit, true), (30, Some((10, Some(1)))));
     }
 
     #[test]
     fn the_live_end_wins_a_tie() {
         let slot: Vec<u32> = (0..16).collect();
         let p: Vec<u32> = (0..32).collect();
-        assert_eq!(best_resume(&slot, &[16], &p, 31), (16, Some((16, None))));
+        assert_eq!(best_resume(&slot, &[16], &p, 31, true), (16, Some((16, None))));
+    }
+
+    #[test]
+    fn message_boundaries_are_kept_few() {
+        let cfg = PrefixConfig { checkpoints: 4, tail_min_prompt: 2048, tail: 4, min_spacing: 8192, min_split: 2048 };
+        let pts = |n, cached, msg: &[usize]| plan_cache_points(&cfg, n, cached, n, msg);
+        use CachePoint::*;
+        // a 5k system prompt and a short last message: the system end, the
+        // last message (no tail: it is near), the end
+        assert_eq!(pts(9000, 0, &[5000, 8990]), vec![(5000, Message), (8990, Message), (9000, PromptEnd)]);
+        // a system prompt below min_split is not worth a split
+        assert_eq!(pts(9000, 0, &[1000, 8990]), vec![(8990, Message), (9000, PromptEnd)]);
+        // boundaries in between need the spacing
+        assert_eq!(
+            pts(40000, 0, &[3000, 6000, 12000, 21000, 39990]),
+            vec![(3000, Message), (12000, Message), (21000, Message), (39990, Message), (40000, PromptEnd)]
+        );
+        // resumed past the system end: the next turn's last message is close
+        // to where it resumed, so only the tail and the end
+        assert_eq!(pts(9300, 9000, &[5000, 9100]), vec![(9296, PromptTail), (9300, PromptEnd)]);
+        // a long last message keeps the tail too
+        assert_eq!(pts(20000, 0, &[4000, 10000]), vec![(4000, Message), (10000, Message), (19996, PromptTail), (20000, PromptEnd)]);
+        // nothing past the first image
+        assert_eq!(plan_cache_points(&cfg, 9000, 0, 4500, &[3000, 5000]), vec![(3000, Message)]);
+        // no pool: no cache points
+        let off = PrefixConfig { checkpoints: 0, ..cfg };
+        assert!(plan_cache_points(&off, 9000, 0, 9000, &[5000]).is_empty());
     }
 }

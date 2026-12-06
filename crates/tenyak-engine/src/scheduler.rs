@@ -23,7 +23,9 @@
 //! * a per-request [`RequestHooks`] that chooses the token from each logits row
 //!   (so a sampler, a stop-string matcher and a streaming callback live outside
 //!   the engine) and that is told when the request ends and why;
-//! * images, which are spliced over the prompt's placeholder rows.
+//! * images, which are spliced over the prompt's placeholder rows;
+//! * the prompt's message boundaries, which the prefix cache may end a
+//!   prefill call at and snapshot (see [`crate::prefix`]).
 //!
 //! Images are the one place where the batching has to give way: the engine
 //! matches an image to the `image_token_id` rows of a *whole call*, in order, so
@@ -74,7 +76,9 @@ struct Live {
     /// to snapshot there (`None`: a forced split, see
     /// [`Scheduler::submit_split`]).  Sorted.
     cuts: Vec<(usize, Option<CachePoint>)>,
-    /// Ends of this sequence's prefill calls (with `PrefixCache::set_record`).
+    /// Ends of the prefill calls of this sequence's history: the calls that
+    /// built the state it resumed, then its own (with
+    /// `PrefixCache::set_record`).
     calls: Vec<usize>,
 }
 
@@ -332,6 +336,11 @@ struct Pending {
     /// which also keeps the request from resuming from the prefix cache.
     splits: Vec<usize>,
     cold: bool,
+    /// Message boundaries from the chat encoder (see
+    /// [`Scheduler::submit_with`]).
+    cache_points: Vec<usize>,
+    /// Already counted as waiting for a running prefill.
+    waited: bool,
 }
 
 pub struct Scheduler {
@@ -494,9 +503,10 @@ impl Scheduler {
 
     /// Turn the prefix cache on (see [`crate::prefix`]): a finished request's
     /// state stays in its slot, and a request whose prompt starts with what
-    /// a free slot was fed resumes there.  Allocates `cfg.checkpoints`
-    /// snapshots per slot.  Call before submitting anything, and after the
-    /// DFlash2 drafter (if any) is enabled.  A dry run does not use it.
+    /// some slot was fed resumes from that state, copied into its own slot
+    /// when it is another one.  Allocates a pool of `cfg.checkpoints` snapshots
+    /// per slot.  Call before submitting anything, and after the DFlash2
+    /// drafter (if any) is enabled.  A dry run does not use it.
     pub fn enable_prefix_cache(&mut self, cfg: PrefixConfig) -> Result<(), String> {
         if !self.is_idle() {
             return Err("enable the prefix cache before submitting requests".into());
@@ -543,7 +553,7 @@ impl Scheduler {
     /// This is the path the checks use; [`Scheduler::submit_with`] is the one a
     /// server uses.
     pub fn submit(&mut self, tokens: Vec<u32>, max_new_tokens: usize) -> u64 {
-        self.submit_with(tokens, max_new_tokens, Vec::new(), None, None)
+        self.submit_with(tokens, max_new_tokens, Vec::new(), None, Vec::new(), None)
             .expect("submit without images cannot fail")
     }
 
@@ -555,6 +565,13 @@ impl Scheduler {
     /// the merged embeddings over those rows in order and rejects a mismatch.
     /// `image_token_id` comes from the checkpoint's `config.json`.
     ///
+    /// `cache_points` are prompt positions where a message starts, from the
+    /// chat encoder: the end of the system + tools block first, then the
+    /// start of each user message.  With the prefix cache on, the scheduler
+    /// ends a prefill call at some of them and snapshots the state there, so
+    /// a later prompt that shares the text up to one resumes from it (see
+    /// [`crate::prefix`] for which ones).  Ignored without the cache.
+    ///
     /// Fails before anything reaches the GPU if the engine has no vision tower,
     /// if the placeholder runs do not line up with `images`, or if one image's
     /// placeholders could never fit in `row_budget`.
@@ -564,6 +581,7 @@ impl Scheduler {
         max_new_tokens: usize,
         images: Vec<ImageInput>,
         image_token_id: Option<u64>,
+        cache_points: Vec<usize>,
         hooks: Option<Box<dyn RequestHooks>>,
     ) -> Result<u64, String> {
         let id = self.next_id;
@@ -614,6 +632,8 @@ impl Scheduler {
             hooks,
             splits: Vec::new(),
             cold: false,
+            cache_points,
+            waited: false,
         });
         Ok(id)
     }
@@ -632,7 +652,7 @@ impl Scheduler {
         splits: Vec<usize>,
         hooks: Option<Box<dyn RequestHooks>>,
     ) -> Result<u64, String> {
-        let id = self.submit_with(tokens, max_new_tokens, images, image_token_id, hooks)?;
+        let id = self.submit_with(tokens, max_new_tokens, images, image_token_id, Vec::new(), hooks)?;
         if let Some(p) = self.pending.back_mut() {
             p.splits = splits;
             p.cold = true;
@@ -715,8 +735,24 @@ impl Scheduler {
         }
 
         // ---- admit: fill free slots from the queue ----------------------
-        while self.live.len() < self.engine.state.slots {
-            let Some(p) = self.pending.pop_front() else {
+        // A request whose prompt shares a cache point that a running prefill
+        // is about to reach waits for it (and then copies the state) rather
+        // than prefilling the same tokens alongside it.
+        let mut next = 0usize;
+        while self.live.len() < self.engine.state.slots && next < self.pending.len() {
+            if next < 4 * self.engine.state.slots && self.should_wait(next) {
+                if let Some(p) = self.pending.get_mut(next) {
+                    if !p.waited {
+                        p.waited = true;
+                        if let Some(pc) = self.prefix.as_mut() {
+                            pc.note_wait();
+                        }
+                    }
+                }
+                next += 1;
+                continue;
+            }
+            let Some(p) = self.pending.remove(next) else {
                 break;
             };
             if p.tokens.is_empty() {
@@ -739,6 +775,7 @@ impl Scheduler {
             let mut head_synced = self.spec_k > 0 && !self.engine.dflash.is_some();
             let mut tokens = p.tokens;
             let mut fed = Vec::new();
+            let mut calls = Vec::new();
             let mut cuts: Vec<(usize, Option<CachePoint>)> = p.splits.iter().map(|&c| (c, None)).collect();
             let via_cache = self.prefix.is_some() && !self.dry_run;
             let (slot, cached) = match self.prefix.as_mut().filter(|_| via_cache) {
@@ -751,9 +788,10 @@ impl Scheduler {
                         head_synced &= a.head;
                     }
                     let first_image = tokens.iter().position(|&t| self.engine.is_vision_placeholder(t)).unwrap_or(tokens.len());
-                    cuts.extend(pc.cache_points(&tokens, a.cached, first_image).into_iter().map(|(c, k)| (c, Some(k))));
+                    cuts.extend(pc.cache_points(&tokens, a.cached, first_image, &p.cache_points).into_iter().map(|(c, k)| (c, Some(k))));
                     let (slot, r) = (a.slot, a.cached);
                     if pc.recording() {
+                        calls = a.splits.clone();
                         self.admissions.push((p.id, a));
                     }
                     fed = tokens[..r].to_vec();
@@ -786,7 +824,7 @@ impl Scheduler {
                 via_cache,
                 fed,
                 cuts,
-                calls: Vec::new(),
+                calls,
             });
             if let Some(l) = self.live.last_mut() {
                 if cached > 0 {
@@ -948,6 +986,35 @@ impl Scheduler {
         Ok(report)
     }
 
+    /// Whether `pending[i]` should wait for a running prefill: some live
+    /// sequence is still prefilling towards a cache point its prompt shares
+    /// with this one, deeper than anything this one could resume at now.
+    fn should_wait(&self, i: usize) -> bool {
+        let Some(pc) = self.prefix.as_ref() else {
+            return false;
+        };
+        let p = &self.pending[i];
+        if self.dry_run || p.cold || p.tokens.is_empty() {
+            return false;
+        }
+        let limit = crate::prefix::resume_limit(&self.engine, &p.tokens);
+        let mut deepest = 0usize;
+        for l in self.live.iter().filter(|l| l.via_cache && !l.finished && l.is_prefilling()) {
+            let done = l.prompt_len - l.remaining.len();
+            for &(c, kind) in &l.cuts {
+                if kind.is_none() || c <= done || c > limit || c <= deepest {
+                    continue;
+                }
+                // the prompts agree up to c (l was fed `fed`, the rest is in `remaining`)
+                let fed = l.fed.len().min(done);
+                if p.tokens[..fed] == l.fed[..fed] && p.tokens[fed..c] == l.remaining[..c - fed] {
+                    deepest = c;
+                }
+            }
+        }
+        deepest > 0 && deepest > pc.peek(&self.engine, &p.tokens)
+    }
+
     /// One forward call and the sampling that follows it.
     fn run_call(
         &mut self,
@@ -1043,7 +1110,8 @@ impl Scheduler {
                     } else {
                         None
                     };
-                    pc.owe(Owed { slot: seq.slot, id: seq.id, pos, kind, head_next });
+                    let calls = if pc.recording() { seq.calls.clone() } else { Vec::new() };
+                    pc.owe(Owed { slot: seq.slot, id: seq.id, pos, kind, head_next, tokens: seq.fed.clone(), calls });
                 }
                 seq.cuts.retain(|c| c.0 > pos);
             }

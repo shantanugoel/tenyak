@@ -22,7 +22,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn model_dir() -> PathBuf {
-    repo_root().join("tmp").join("tokenizer-ref")
+    repo_root().join("refdata").join("tokenizer-ref")
 }
 
 fn fixture() -> Value {
@@ -223,4 +223,34 @@ fn readme_golden_example() {
         ],
         "the README's expected token sequence"
     );
+}
+
+#[test]
+fn message_boundaries_are_message_starts() {
+    let Some(tok) = load_tokenizer() else { return };
+    let messages = vec![
+        Message::new("system", "You are a careful assistant."),
+        Message::new("user", "First question?"),
+        Message::new("assistant", "First answer."),
+        Message::new("user", "Second question?"),
+    ];
+    let mut opts = ChatOptions::new();
+    opts.add_generation_prompt = true;
+    let plain = tok.apply_chat_template(&messages, &opts).expect("template");
+    let (ids, points) = tok.apply_chat_template_with_boundaries(&messages, &opts).expect("template");
+    assert_eq!(ids, plain, "the ids are apply_chat_template's");
+    // the system block's end (= the first user message), then the second
+    // user message; the assistant turns and the generation prompt are not
+    assert_eq!(points.len(), 2, "{points:?}");
+    let im_start = tok.special_token_id("<|im_start|>").expect("<|im_start|>");
+    for &p in &points {
+        assert_eq!(ids[p], im_start);
+        assert!(tok.decode(&ids[p..p + 2]).ends_with("user"), "{:?}", tok.decode(&ids[p..p + 3]));
+    }
+    let first_user = tok.decode(&ids[..points[0]]);
+    assert!(first_user.ends_with("<|im_end|>\n") && first_user.contains("careful assistant"));
+    // no system message: the reasoning instruction's turn is the block
+    let (ids2, points2) = tok.apply_chat_template_with_boundaries(&messages[1..], &opts).expect("template");
+    assert_eq!(points2.len(), 2);
+    assert!(points2[0] < points[0] && ids2[points2[0]] == im_start);
 }

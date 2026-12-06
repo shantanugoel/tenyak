@@ -2,7 +2,7 @@
 """The OpenAI surface end to end, against the real checkpoint.
 
     tools/gpu tools/serve_e2e.py [--model models/qwen4-35b-a3b] [--port 8098]
-    tools/gpu tools/serve_e2e.py --tiny     # timings and /metrics only, tiny MTP model, seconds
+    tools/gpu tools/serve_e2e.py --tiny     # timings, /metrics, a shared system prompt; tiny MTP model, seconds
 
 Starts `tenyak-serve` (API key, local media under refdata/video), then drives
 it the way local-model clients do and asserts on every answer.  Each feature
@@ -89,7 +89,8 @@ def main():
     log = open("tmp/logs/serve-e2e-stderr.log", "w")
     if args.tiny:
         cmd = [args.server, "--model", args.model or "tools/oracle/tiny-model-mtp", "--tokenizer", "refdata/tiny-tokenizer",
-               "--no-vision", "--slots", "2", "--max-len", "256", "--row-budget", "32", "--prefill-chunk", "16",
+               "--no-vision", "--slots", "2", "--max-len", "512", "--row-budget", "32", "--prefill-chunk", "16",
+               "--prefix-min-split", "96",
                "--max-max-tokens", "64", "--listen", f"127.0.0.1:{port}", "--api-key", KEY]
     else:
         cmd = [args.server, "--model", args.model or "models/qwen4-35b-a3b", "--listen", f"127.0.0.1:{port}",
@@ -112,6 +113,7 @@ def main():
         if not args.tiny:
             run(base)
         run_metrics(base, args.tiny)
+        run_shared_system(base, args.tiny)
     finally:
         srv.terminate()
         srv.wait(30)
@@ -290,6 +292,49 @@ def run(base):
 
     s, h = call(base, "/health", key=None)
     check("health after everything", s == 200 and h.get("failed_requests") == 0, json.dumps(h))
+
+
+# ---- conversations sharing a system prompt -------------------------------------
+def run_shared_system(base, tiny):
+    # four chats with one system prompt and different questions, sent at
+    # once: the first prefills the system prompt (its end is a cache point),
+    # the others reuse it, copied from its slot (cached_tokens past the
+    # --prefix-min-split boundary rule), whatever order they arrive in
+    if tiny:
+        sys_prompt = "You answer in short sentences. " * 7
+        qs = [f"Question {i}: what is {i} plus {i}?" for i in range(4)]
+        body = {"max_tokens": 4, "temperature": 0}
+        least = 96
+    else:
+        sys_prompt = open(os.path.join(ROOT, "refdata/prompts/essay.txt")).read()[2000:14000]
+        qs = ["Who wrote this?", "Summarise the first paragraph.", "Name one claim it makes.", "Is it persuasive?"]
+        body = {"max_tokens": 16, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+        least = 2048
+    s, h0 = call(base, "/health", key=None)
+    pc0 = h0.get("prefix_cache", {}) if s == 200 else {}
+    out = [None] * 4
+
+    def one(i):
+        msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": qs[i]}]
+        out[i] = call(base, "/v1/chat/completions", {"messages": msgs, **body})
+
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    cached = [(r[1].get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", -1)
+               if r and r[0] == 200 else -1) for r in out]
+    cache_n = [(r[1].get("timings", {}).get("cache_n", -1) if r and r[0] == 200 else -1) for r in out]
+    hit = sorted(c for c in cached if c > 0)
+    s, h1 = call(base, "/health", key=None)
+    pc1 = h1.get("prefix_cache", {}) if s == 200 else {}
+    copies = pc1.get("copies", 0) - pc0.get("copies", 0)
+    waits = pc1.get("waits", 0) - pc0.get("waits", 0)
+    check("4 chats sharing a system prompt, sent at once: each after the first reports the system prompt as cached",
+          sorted(cached).count(0) == 1 and len(hit) == 3 and hit[0] == hit[-1] and hit[0] >= least and cache_n == cached
+          and copies >= 1,
+          f"cached_tokens {cached} (timings.cache_n {cache_n}); {copies} copied from another slot, {waits} waited")
 
 
 # ---- timings and /metrics ------------------------------------------------------

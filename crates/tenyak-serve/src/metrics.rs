@@ -141,6 +141,8 @@ pub struct Metrics {
     /// tokens, not requests).
     pub prefix_queries: AtomicU64,
     pub prefix_hits: AtomicU64,
+    /// Prefix-cache hits whose state was copied from another slot.
+    pub prefix_copies: AtomicU64,
     // ---- histograms -------------------------------------------------------
     pub ttft: Histogram,
     pub itl: Histogram,
@@ -168,6 +170,7 @@ impl Metrics {
             spec_accepted: AtomicU64::new(0),
             prefix_queries: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
+            prefix_copies: AtomicU64::new(0),
             ttft: Histogram::new(TTFT_BUCKETS.to_vec()),
             itl: Histogram::new(ITL_BUCKETS.to_vec()),
             e2e: Histogram::new(REQUEST_BUCKETS.to_vec()),
@@ -233,6 +236,13 @@ impl Metrics {
             ld(&self.prefix_queries),
         );
         counter(&mut out, "vllm:prefix_cache_hits_total", "Prompt tokens reused from the prefix cache.", &label, ld(&self.prefix_hits));
+        counter(
+            &mut out,
+            "tenyak:prefix_cache_copies_total",
+            "Prefix-cache hits whose state was copied from another slot (requests).",
+            &label,
+            ld(&self.prefix_copies),
+        );
 
         histogram(&mut out, "vllm:time_to_first_token_seconds", "Time from arrival to the first token.", &label, &self.ttft);
         histogram(&mut out, "vllm:inter_token_latency_seconds", "Time between a request's successive steps that emitted tokens.", &label, &self.itl);

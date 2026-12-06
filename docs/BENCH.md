@@ -327,6 +327,48 @@ run-to-run spread at 64k. It is more than the 4-row call itself (~60 ms at
 runs after the first token, now runs before the 4-row call (a 4-row step right
 after a 16,380-row chunk took 220 ms in a per-step trace at 32k).
 
+### Prefix cache across slots: a second conversation with the same system prompt
+
+| system prompt | cache | conversation 1 (cold) | conversation 2: same system prompt, another 256-token message |
+|---|---|---|---|
+| 4,096 | off | 930 ms | 930 ms |
+| 4,096 | on | 1,153 ms | **318 ms** (4,096 of 4,352 cached) |
+| 16,384 | off | 3,301 ms | 3,328 ms |
+| 16,384 | on | 3,292 ms | **325 ms** (16,384 of 16,640) |
+| 65,536 | off | 13,243 ms | 13,261 ms |
+| 65,536 | on | 13,228 ms | **323 ms** (65,536 of 65,792) |
+
+(`prefixbench --shared 4096,16384,65536 --reps 2`, best of 2, two slots, row
+budget 16384, MTP k=1, BF16, under `tools/gpu --exclusive`. The system
+prompt is `longdoc.ids` + `essay.ids` cycled, passed with its end as a
+message boundary; conversation 2 lands in the empty slot and its system
+prompt's rows are copied from conversation 1's slot, 1.35 GB at 64k.)
+Conversation 2's ~320 ms is its 256 new rows plus the 4-row call of its own
+`prompt_len - 4` point. Conversation 1 pays the boundary's split: 223 ms at
+4,096, nothing at 16,384 and 65,536, where the boundary falls on the end of a
+16,384-row chunk anyway.
+
+What one split costs a cold prompt (`prefixbench --splitcost
+1536,3072,8192,16384,32768 --reps 3`, best of 3, same setup):
+
+| prompt | unsplit | split at 1,024 | split at the middle | split 4 before the end |
+|---|---|---|---|---|
+| 1,536 | 473 ms | +209 ms | +206 ms | +50 ms |
+| 3,072 | 702 ms | +239 ms | +232 ms | +80 ms |
+| 8,192 | 1,538 ms | +257 ms | +282 ms | +135 ms |
+| 16,384 | 2,894 ms | +230 ms | +333 ms | +217 ms |
+| 32,768 | 6,119 ms | +218 ms | **+4 ms** (16,384: a chunk end) | +222 ms |
+
+A split that adds a prefill call costs ~0.2-0.3 s whatever the prompt
+length: one more read of every expert, plus the MTP head fill of the call
+before it, which now runs ahead of the first token. That is ~1,500 tokens of
+prefill at the ~6.5k tokens/s these prompts prefill at, so a message
+boundary is a cache point only 2,048+ tokens past the previous one
+(`--prefix-min-split`): a hit there saves more than the split cost a miss.
+The 4-row tail split is cheaper on short prompts (4 rows touch at most 32
+of the 256 experts per layer, but the head fill still moves) and is skipped when a
+boundary that is a cache point lies within 2,048 tokens of the end.
+
 ### Boot
 
 | | engine load | first forward | process wall |

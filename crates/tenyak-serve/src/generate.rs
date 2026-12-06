@@ -135,6 +135,9 @@ impl GenEvent {
 pub struct GenerateRequest {
     /// The prompt, including one placeholder run per image.
     pub tokens: Vec<u32>,
+    /// Positions in `tokens` where a message starts that the prefix cache
+    /// may snapshot at (from the chat template; empty for completions).
+    pub cache_points: Vec<usize>,
     /// How many of those tokens are the prompt, for the usage report.
     pub prompt_tokens: usize,
     pub images: Vec<ImageInput>,

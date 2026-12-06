@@ -97,13 +97,14 @@ fn main() {
         gib(ws.device_bytes() as u64)
     );
 
-    // the prefix cache's snapshot pool (tenyak-serve: --prefix-checkpoints,
-    // off with --no-prefix-cache)
+    // the prefix cache's snapshot pool, shared by all slots (tenyak-serve:
+    // --prefix-checkpoints per slot, off with --no-prefix-cache)
     let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0;
     let snap = tenyak_engine::prefix::snapshot_bytes(&state, tc, mtp, dflash).next_multiple_of(256);
     let prefix_bytes = (slots * checkpoints * snap) as u64;
     println!(
-        "prefix cache: {checkpoints} snapshots/slot x {:.1} MiB{} = {:.2} GiB",
+        "prefix cache: a pool of {} snapshots ({checkpoints} per slot) x {:.1} MiB{} = {:.2} GiB",
+        slots * checkpoints,
         snap as f64 / (1024.0 * 1024.0),
         if dflash { " (with the DFlash2 ring)" } else { "" },
         gib(prefix_bytes)
