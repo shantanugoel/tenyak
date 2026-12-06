@@ -96,14 +96,32 @@ pub fn buckets_1_2_5(max: usize) -> Vec<f64> {
 pub enum Outcome {
     Stop = 0,
     Length = 1,
-    /// Cancelled: the client went away.
+    /// Cancelled: the client went away, or a graceful shutdown's grace ran out.
     Abort = 2,
     /// A step failed under it.
     Error = 3,
+    /// `--request-timeout` ran out (tenyak's label; vLLM has no timeout).
+    Timeout = 4,
 }
 
-const OUTCOMES: [(&str, Outcome); 4] =
-    [("stop", Outcome::Stop), ("length", Outcome::Length), ("abort", Outcome::Abort), ("error", Outcome::Error)];
+const OUTCOMES: [(&str, Outcome); 5] = [
+    ("stop", Outcome::Stop),
+    ("length", Outcome::Length),
+    ("abort", Outcome::Abort),
+    ("error", Outcome::Error),
+    ("timeout", Outcome::Timeout),
+];
+
+/// Why a request was turned away before the engine took it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// `--max-queue` requests were already waiting for a slot (429).
+    QueueFull = 0,
+    /// The server is shutting down (503).
+    Draining = 1,
+}
+
+const REJECTIONS: [(&str, Rejection); 2] = [("queue_full", Rejection::QueueFull), ("draining", Rejection::Draining)];
 
 /// A gauge holding an `f64`.
 #[derive(Default)]
@@ -132,7 +150,8 @@ pub struct Metrics {
     /// its prefill is done (or it ended without one).
     pub prompt_tokens: AtomicU64,
     pub generation_tokens: AtomicU64,
-    finished: [AtomicU64; 4],
+    finished: [AtomicU64; 5],
+    rejected: [AtomicU64; 2],
     /// Copied from the scheduler after every step.
     pub spec_drafts: AtomicU64,
     pub spec_draft_tokens: AtomicU64,
@@ -165,6 +184,7 @@ impl Metrics {
             prompt_tokens: AtomicU64::new(0),
             generation_tokens: AtomicU64::new(0),
             finished: Default::default(),
+            rejected: Default::default(),
             spec_drafts: AtomicU64::new(0),
             spec_draft_tokens: AtomicU64::new(0),
             spec_accepted: AtomicU64::new(0),
@@ -188,6 +208,10 @@ impl Metrics {
 
     pub fn finished_count(&self, o: Outcome) -> u64 {
         self.finished[o as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn rejected(&self, r: Rejection) {
+        self.rejected[r as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// The whole exposition, every sample labelled with `model_name`.
@@ -218,6 +242,15 @@ impl Metrics {
         header(&mut out, "vllm:request_success_total", "Finished requests, by finish reason.", "counter");
         for (name, o) in OUTCOMES {
             let _ = writeln!(out, "vllm:request_success_total{{{label},finished_reason=\"{name}\"}} {}", self.finished_count(o));
+        }
+        header(
+            &mut out,
+            "tenyak:request_rejected_total",
+            "Requests turned away before reaching the engine: queue_full (429, --max-queue), draining (503, shutting down).",
+            "counter",
+        );
+        for (name, r) in REJECTIONS {
+            let _ = writeln!(out, "tenyak:request_rejected_total{{{label},reason=\"{name}\"}} {}", self.rejected[r as usize].load(Ordering::Relaxed));
         }
         counter(
             &mut out,
@@ -445,6 +478,8 @@ mod tests {
         m.prompt_tokens.store(1234, Ordering::Relaxed);
         m.finished(Outcome::Stop);
         m.finished(Outcome::Abort);
+        m.finished(Outcome::Timeout);
+        m.rejected(Rejection::QueueFull);
         m.ttft.observe(0.03);
         m.itl.observe(100.0);
         m.prompt_len.observe(70.0);
@@ -455,6 +490,9 @@ mod tests {
         assert_eq!(key("vllm:kv_cache_usage_perc{"), Some(0.125));
         assert_eq!(key("vllm:prompt_tokens_total{"), Some(1234.0));
         assert!(s.iter().any(|(n, v)| n.contains("finished_reason=\"abort\"") && *v == 1.0));
+        assert!(s.iter().any(|(n, v)| n.contains("finished_reason=\"timeout\"") && *v == 1.0));
+        assert!(s.iter().any(|(n, v)| n.starts_with("tenyak:request_rejected_total") && n.contains("reason=\"queue_full\"") && *v == 1.0));
+        assert!(s.iter().any(|(n, v)| n.starts_with("tenyak:request_rejected_total") && n.contains("reason=\"draining\"") && *v == 0.0));
         assert!(s.iter().any(|(n, v)| n.starts_with("vllm:time_to_first_token_seconds_bucket") && n.contains("le=\"0.04\"") && *v == 1.0));
         assert!(s.iter().any(|(n, v)| n.starts_with("vllm:time_to_first_token_seconds_bucket") && n.contains("le=\"0.02\"") && *v == 0.0));
         assert!(s.iter().any(|(n, v)| n.starts_with("vllm:inter_token_latency_seconds_bucket") && n.contains("+Inf") && *v == 1.0));

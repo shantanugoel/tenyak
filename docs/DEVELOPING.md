@@ -27,7 +27,7 @@ tools/gate correct exact      # any subset of: fast cpu correct exact perf
 
 | stage | what must hold |
 |---|---|
-| `fast` | the tiny-model suite below (including `forwardcheck` on the per-expert `tools/oracle/tiny-model` and `prefixcheck` on `tiny-model-mtp`), `decodecheck` with exactly its 3 known failures, `moefp8check` (FP8 expert kernels bitwise equal to the BF16 kernels on dequantised weights), unit tests, `logprobcheck` on `tiny-model-mtp` (below), `serve_e2e.py --tiny` (response `timings` and `/metrics` over HTTP on `tiny-model-mtp`: strict format check, `promtool` when present, metric deltas equal the responses' sums; 4 chats sharing a system prompt sent at once, each after the first reporting it as cached; `json_schema` outputs of the random tiny model all validate, and without the mask none do; bad schemas refused; logprobs, echo, `prompt_logprobs`, an lm-eval-harness loglikelihood request and `logit_bias` over HTTP) |
+| `fast` | the tiny-model suite below (including `forwardcheck` on the per-expert `tools/oracle/tiny-model` and `prefixcheck` on `tiny-model-mtp`), `decodecheck` with exactly its 3 known failures, `moefp8check` (FP8 expert kernels bitwise equal to the BF16 kernels on dequantised weights), unit tests, `logprobcheck` on `tiny-model-mtp` (below), `serve_e2e.py --tiny` (response `timings` and `/metrics` over HTTP on `tiny-model-mtp`: strict format check, `promtool` when present, metric deltas equal the responses' sums; 4 chats sharing a system prompt sent at once, each after the first reporting it as cached; `json_schema` outputs of the random tiny model all validate, and without the mask none do; bad schemas refused; logprobs, echo, `prompt_logprobs`, an lm-eval-harness loglikelihood request and `logit_bias` over HTTP; the basic surface and its refusals, keep-alive, a mid-stream hang-up; `/tokenize` counts equal to the endpoints' `prompt_tokens`; `--max-queue` 429s, `--request-timeout` (stream error event, 504, queued expiry), graceful `SIGTERM` with requests in flight (clean `abort` chunk + `[DONE]`, 503s, exit 0) and CORS, each with a control) |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), a decoder fuzz under an 8 GB cap, `videoproccheck` (bit-identical to the checkpoint's video processor), `grammarcheck` (structured-output grammars on the real tokenizer: valid responses accepted, corrupted ones rejected at the token where they go wrong, invalid schemas refused) |
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `structcheck` with MTP and DFlash2 (requests under a grammar: speculative output == plain output, every output valid; control: verify rows masked from the step's starting state differ), `logprobcheck` with MTP (prompt logprobs against HF) and DFlash2 (`--spec-only`), `prefixcheck` (prefix-cache hits, in place and copied from another slot, bit-identical to cold runs split alike; copying from a decoding slot changes nothing; MTP and DFlash2 after hits == plain), `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2 |
 | `exact` | `multibench` at 4, 2 and 1 streams: MTP and DFlash2 output identical to plain output of the same build, and plain output identical to the saved reference |
@@ -153,8 +153,11 @@ Faster: download `RadixArk/Qwen4-35B-A3B-Dflash2` (0.74 GiB) and set
 decoding.
 
 OpenAI-compatible: `/v1/chat/completions` (SSE streaming and non-streaming),
-`/v1/completions`, `/v1/models`, `/health`, and `/metrics` (Prometheus, vLLM's
-metric names); responses carry llama.cpp's `timings`.  Chat completions
+`/v1/completions`, `/v1/models`, `/health`, `/metrics` (Prometheus, vLLM's
+metric names) and vLLM's `/tokenize` / `/detokenize`; responses carry
+llama.cpp's `timings`.  `--max-queue N` (429 + `Retry-After`),
+`--request-timeout S`, `--cors-origin`; SIGTERM/SIGINT drain gracefully
+(`--shutdown-grace S`, default 30; a second signal exits at once).  Chat completions
 enforce `response_format` (`json_object`, `json_schema`), `tool_choice`
 `required` / a named function and `strict` tools with a token mask
 (llguidance; `crates/tenyak-serve/src/grammar.rs`). Logprobs, `top_logprobs`,
@@ -226,7 +229,7 @@ tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --splitc
 
 # The server end to end on the real checkpoint (API key, thinking, sampling, tools, structured outputs, video, timings, /metrics)
 tools/gpu tools/serve_e2e.py
-tools/gpu tools/serve_e2e.py --tiny   # timings, /metrics, grammar masks; tiny MTP model (part of `gate fast`)
+tools/gpu tools/serve_e2e.py --tiny   # the tiny-model HTTP suite (part of `gate fast`); tools/run-serve-check.sh runs it
 
 # Structured outputs: grammars on the real tokenizer (CPU), speculation under a grammar == plain, decode tok/s with one
 ./target/release/grammarcheck models/qwen4-35b-a3b

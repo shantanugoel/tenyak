@@ -12,6 +12,7 @@
 //!   and the per-token event stream.
 //! * [`worker`] — the thread that owns the `Scheduler` and steps it.
 //! * [`metrics`] — the counters, gauges and histograms `GET /metrics` exports.
+//! * [`signals`] — SIGTERM / SIGINT taken with `sigwait`, for a graceful shutdown.
 //! * [`http`] — a hand-rolled HTTP/1.1 server: keep-alive, `Content-Length`,
 //!   chunked responses and SSE.
 //! * [`api`] — the OpenAI request and response shapes.
@@ -32,6 +33,7 @@ pub mod media;
 pub mod metrics;
 pub mod proc;
 pub mod sampler;
+pub mod signals;
 pub mod stop;
 pub mod video;
 pub mod worker;

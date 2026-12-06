@@ -29,13 +29,20 @@
 //! `chat_template_kwargs` (vLLM's and the model card's way, which wins), or
 //! as `reasoning: {"effort": ...}`.
 //!
+//! Robustness: `--max-queue` (429 + `Retry-After` when that many requests
+//! already wait for a slot), `--request-timeout` (a stream ends with an error
+//! event, a non-streamed request with a 504), a graceful shutdown ([`Api::drain`]:
+//! `/health` answers 503 `draining`, new generation requests 503, running ones
+//! finish or end with `finish_reason: "abort"` after the grace), and vLLM's
+//! `/tokenize` / `/detokenize`.
+//!
 //! Media: `image_url` / `image` and `video_url` / `video` content parts, by
 //! data URL, `http(s)` URL or allowed local file (see [`crate::media`]).
 //! Video sampling can be steered with `mm_processor_kwargs: {"fps": ...}` or
 //! `{"num_frames": ...}`, or the same keys on the content part.
 
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,7 +53,8 @@ use tenyak_engine::forward::ImageInput;
 use tenyak_engine::videoproc::ProcessedVideo;
 use tenyak_tokenizer::{ChatEncoder, ChatOptions, Message, ReasoningEffort, Tokenizer};
 
-use crate::generate::{GenEvent, GenerateRequest, Timings};
+use crate::generate::{Finish, GenEvent, GenerateRequest, Timings};
+use crate::metrics::Rejection;
 use crate::logprobs::{json_logprob, token_text, LogprobsMode, Offsets, TokenLogprob, MAX_TOP};
 use crate::grammar::{build_lark, is_string_schema, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
 use crate::http::{Conn, Handler, Request, Response};
@@ -55,7 +63,7 @@ use crate::media::MediaPolicy;
 use crate::sampler::SamplingParams;
 use crate::stop::StopSpec;
 use crate::video::{placeholder_ids, NoVideoProcessor, VideoOptions, VideoProcessor};
-use crate::worker::WorkerHandle;
+use crate::worker::{SubmitError, WorkerHandle};
 
 /// How often a streaming response checks whether the client is still there.
 const POLL: Duration = Duration::from_millis(50);
@@ -100,6 +108,14 @@ pub struct Api {
     pub api_key: Option<String>,
     /// Which distribution `logprobs` describe (`--logprobs-mode`).
     pub logprobs_mode: LogprobsMode,
+    /// `--max-queue` and `--request-timeout`, as the engine thread enforces
+    /// them (here for `/health` and the error messages).
+    pub max_queue: Option<usize>,
+    pub request_timeout: Option<Duration>,
+    /// Set once a graceful shutdown has begun.
+    draining: AtomicBool,
+    /// Generation requests between arriving and their last byte written.
+    inflight: AtomicUsize,
     /// The grammar compiler, built on the first constrained request.
     grammars: std::sync::OnceLock<Grammars>,
     counter: AtomicU64,
@@ -256,6 +272,10 @@ impl Api {
             max_max_tokens: None,
             api_key: None,
             logprobs_mode: LogprobsMode::Raw,
+            max_queue: None,
+            request_timeout: None,
+            draining: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
             grammars: std::sync::OnceLock::new(),
             counter: AtomicU64::new(0),
             created: now(),
@@ -321,9 +341,11 @@ impl Api {
 
     fn health(&self, conn: &mut Conn) -> io::Result<()> {
         let s = self.worker.stats();
+        let draining = self.draining.load(Ordering::SeqCst);
         let body = json!({
-            "status": "ok",
+            "status": if draining { "draining" } else { "ok" },
             "model": self.model_id,
+            "max_queue": self.max_queue,
             "active_requests": s.active.load(Ordering::Relaxed),
             "running_requests": s.running.load(Ordering::Relaxed),
             "waiting_requests": s.waiting.load(Ordering::Relaxed),
@@ -341,7 +363,65 @@ impl Api {
                 "waits": s.prefix_waits.load(Ordering::Relaxed),
             },
         });
-        conn.send(&Response::json(200, &body))
+        // 503 while draining, so a load balancer stops sending work here
+        conn.send(&Response::json(if draining { 503 } else { 200 }, &body))
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    /// A graceful shutdown: stop taking generation requests (503), let the
+    /// ones in flight finish for up to `grace`, then cancel the rest (each
+    /// ends with `finish_reason: "abort"`, or a 503 if not streamed) and
+    /// wait for their last bytes to be written.  Returns once no generation
+    /// request is left, or 10 s after the cancel at most.
+    pub fn drain(&self, grace: Duration) {
+        self.draining.store(true, Ordering::SeqCst);
+        let inflight = || self.inflight.load(Ordering::SeqCst);
+        let t0 = Instant::now();
+        eprintln!("[tenyak] draining: {} requests in flight, up to {:.1} s to finish", inflight(), grace.as_secs_f64());
+        while inflight() > 0 && t0.elapsed() < grace {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if inflight() > 0 {
+            eprintln!("[tenyak] grace over: cancelling {} requests", inflight());
+            self.worker.abort_all();
+            let t1 = Instant::now();
+            while inflight() > 0 && t1.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        eprintln!("[tenyak] drained in {:.2} s", t0.elapsed().as_secs_f64());
+    }
+
+    /// The answer to a request the engine thread did not take.
+    fn submit_error(&self, e: SubmitError) -> Response {
+        match e {
+            SubmitError::QueueFull { .. } => {
+                error(429, "rate_limit_exceeded", &e.to_string()).with_header("Retry-After", "1")
+            }
+            SubmitError::ShuttingDown => self.shutting_down(),
+            SubmitError::Refused(m) => error(400, "invalid_request_error", &m),
+        }
+    }
+
+    fn shutting_down(&self) -> Response {
+        error(503, "service_unavailable", "the server is shutting down").with_header("Retry-After", "5")
+    }
+
+    fn timeout_message(&self, generated: usize) -> String {
+        let t = self.request_timeout.map_or(0.0, |t| t.as_secs_f64());
+        format!("the request did not finish within the server's --request-timeout of {t} s ({generated} tokens generated)")
+    }
+
+    fn timeout_error(&self, generated: usize) -> Value {
+        json!({
+            "error": {
+                "message": self.timeout_message(generated),
+                "type": "timeout_error",
+                "param": Value::Null,
+                "code": "request_timeout",
+            }
+        })
     }
 
     fn metrics(&self, conn: &mut Conn) -> io::Result<()> {
@@ -423,55 +503,10 @@ impl Api {
         };
 
         // ---- messages, media, prompt ----------------------------------
-        let mut messages = Vec::with_capacity(parsed.messages.len());
-        for m in &parsed.messages {
-            match Message::from_value(m) {
-                Ok(v) => messages.push(v),
-                Err(e) => {
-                    return conn.send(&error(
-                        400,
-                        "invalid_request_error",
-                        &format!("bad message: {e}"),
-                    ))
-                }
-            }
-        }
-        let (images, videos) = match self.load_media(&parsed) {
+        let thinking_opened = thinking.opened();
+        let ChatPrompt { tokens, cache_points, media } = match self.chat_prompt(&parsed, &thinking, true) {
             Ok(v) => v,
             Err(resp) => return conn.send(&resp),
-        };
-
-        let mut opts = ChatOptions::new();
-        opts.tools = if parsed.tool_choice_is_none() { None } else { parsed.tools.clone() };
-        opts.add_generation_prompt = true;
-        opts.enable_thinking = thinking.enable_thinking;
-        opts.reasoning_effort = thinking.reasoning_effort;
-        opts.preserve_thinking = thinking.preserve_thinking;
-        let thinking_opened = thinking.opened();
-        let (tokens, mut cache_points) = match self.tok.apply_chat_template_with_boundaries(&messages, &opts) {
-            Ok(v) => v,
-            Err(e) => {
-                return conn.send(&error(
-                    400,
-                    "invalid_request_error",
-                    &format!("the chat template rejected this conversation: {e}"),
-                ))
-            }
-        };
-        // expanding media moves every position past the first placeholder;
-        // the cache never resumes past one anyway
-        let first_media = tokens
-            .iter()
-            .position(|&t| Some(t) == self.image_token_id || Some(t) == self.video_token_id)
-            .unwrap_or(tokens.len());
-        cache_points.retain(|&p| p <= first_media);
-        let (tokens, media) = if images.is_empty() && videos.is_empty() {
-            (tokens, Vec::new())
-        } else {
-            match self.expand_media(&tokens, images, videos) {
-                Ok(v) => v,
-                Err(resp) => return conn.send(&resp),
-            }
         };
 
         let lp = match parsed.logprob_ask() {
@@ -523,14 +558,52 @@ impl Api {
         };
         let id = match self.worker.submit(gen) {
             Ok(id) => id,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
+            Err(e) => return conn.send(&self.submit_error(e)),
         };
 
         if parsed.stream.unwrap_or(false) {
-            self.stream_chat(conn, id, rx, &parsed)
+            // a write that fails means the client is gone: stop generating
+            // for it (cancelling a finished request does nothing)
+            self.stream_chat(conn, id, rx, &parsed).inspect_err(|_| self.worker.cancel(id))
         } else {
             self.complete_chat(conn, id, rx, &parsed)
         }
+    }
+
+    /// The prompt of a chat request, as the engine is fed it: the chat
+    /// template over its messages, tools and thinking switches, with every
+    /// image and video fetched, processed and expanded into its placeholder
+    /// run.  `/tokenize` counts with this too.
+    fn chat_prompt(&self, parsed: &ChatRequest, thinking: &Thinking, add_generation_prompt: bool) -> Result<ChatPrompt, Response> {
+        let mut messages = Vec::with_capacity(parsed.messages.len());
+        for m in &parsed.messages {
+            let m = Message::from_value(m).map_err(|e| error(400, "invalid_request_error", &format!("bad message: {e}")))?;
+            messages.push(m);
+        }
+        let (images, videos) = self.load_media(parsed)?;
+
+        let mut opts = ChatOptions::new();
+        opts.tools = if parsed.tool_choice_is_none() { None } else { parsed.tools.clone() };
+        opts.add_generation_prompt = add_generation_prompt;
+        opts.enable_thinking = thinking.enable_thinking;
+        opts.reasoning_effort = thinking.reasoning_effort;
+        opts.preserve_thinking = thinking.preserve_thinking;
+        let (tokens, mut cache_points) = self.tok.apply_chat_template_with_boundaries(&messages, &opts).map_err(|e| {
+            error(400, "invalid_request_error", &format!("the chat template rejected this conversation: {e}"))
+        })?;
+        // expanding media moves every position past the first placeholder;
+        // the cache never resumes past one anyway
+        let first_media = tokens
+            .iter()
+            .position(|&t| Some(t) == self.image_token_id || Some(t) == self.video_token_id)
+            .unwrap_or(tokens.len());
+        cache_points.retain(|&p| p <= first_media);
+        let (tokens, media) = if images.is_empty() && videos.is_empty() {
+            (tokens, Vec::new())
+        } else {
+            self.expand_media(&tokens, images, videos)?
+        };
+        Ok(ChatPrompt { tokens, cache_points, media })
     }
 
     /// Fetch and process every image and video of the conversation, in the
@@ -740,16 +813,104 @@ impl Api {
                     for (id, _) in &submitted {
                         self.worker.cancel(*id);
                     }
-                    return conn.send(&error(400, "invalid_request_error", &e));
+                    return conn.send(&self.submit_error(e));
                 }
             }
         }
         if stream {
             let (id, rx) = submitted.pop().expect("one prompt");
-            self.stream_completion(conn, id, rx, &parsed, &prompts[0])
+            self.stream_completion(conn, id, rx, &parsed, &prompts[0]).inspect_err(|_| self.worker.cancel(id))
         } else {
             self.complete_completion(conn, submitted, &parsed, &prompts)
         }
+    }
+
+    // ------------------------------------------------------------ tokenize
+
+    /// vLLM's `/tokenize`: `{"prompt": text}` counts what `/v1/completions`
+    /// feeds the engine for that text; `{"messages": [...]}` with the chat
+    /// endpoint's template options (`tools`, `tool_choice`, the thinking
+    /// switches, `chat_template_kwargs`, media and `mm_processor_kwargs`)
+    /// plus `add_generation_prompt` counts what `/v1/chat/completions` feeds
+    /// it, media placeholders expanded.
+    fn tokenize(&self, req: &Request, conn: &mut Conn) -> io::Result<()> {
+        let bad = |m: &str| error(400, "invalid_request_error", m);
+        let body = match req.json() {
+            Ok(v) => v,
+            Err(e) => return conn.send(&bad(&e)),
+        };
+        let f: TokenizeFields = match serde_json::from_value(body.clone()) {
+            Ok(v) => v,
+            Err(e) => return conn.send(&bad(&format!("could not parse the request: {e}"))),
+        };
+        let has_messages = !matches!(body.get("messages"), None | Some(Value::Null));
+        let tokens = match (&f.prompt, has_messages) {
+            (Some(Value::String(text)), false) => {
+                if f.add_generation_prompt.is_some() || f.continue_final_message.is_some() {
+                    return conn.send(&bad("add_generation_prompt and continue_final_message go with messages, not prompt"));
+                }
+                // this tokenizer adds no BOS/EOS, so add_special_tokens changes nothing
+                self.tok.encode_ordinary(text)
+            }
+            (Some(_), false) => return conn.send(&bad("prompt must be a string")),
+            (None, true) => {
+                if f.continue_final_message == Some(true) {
+                    return conn.send(&bad("continue_final_message is not supported (nor by /v1/chat/completions)"));
+                }
+                if !matches!(f.chat_template, None | Some(Value::Null)) {
+                    return conn.send(&bad("a custom chat_template is not supported; the checkpoint's own template is used"));
+                }
+                let parsed: ChatRequest = match serde_json::from_value(body) {
+                    Ok(v) => v,
+                    Err(e) => return conn.send(&bad(&format!("could not parse the request: {e}"))),
+                };
+                if parsed.messages.is_empty() {
+                    return conn.send(&bad("`messages` must not be empty"));
+                }
+                let thinking = match parsed.thinking(&self.chat_defaults) {
+                    Ok(t) => t,
+                    Err(e) => return conn.send(&bad(&e)),
+                };
+                match self.chat_prompt(&parsed, &thinking, f.add_generation_prompt.unwrap_or(true)) {
+                    Ok(p) => p.tokens,
+                    Err(resp) => return conn.send(&resp),
+                }
+            }
+            _ => return conn.send(&bad("give exactly one of prompt or messages")),
+        };
+        let strs = f.return_token_strs.unwrap_or(false).then(|| {
+            tokens.iter().map(|&t| token_text(&self.token_bytes(t))).collect::<Vec<_>>()
+        });
+        conn.send(&Response::json(
+            200,
+            &json!({
+                "count": tokens.len(),
+                "max_model_len": self.max_len,
+                "tokens": tokens,
+                "token_strs": strs,
+            }),
+        ))
+    }
+
+    /// vLLM's `/detokenize`: `{"tokens": [ids]}` -> `{"prompt": text}`,
+    /// control tokens written out.
+    fn detokenize(&self, req: &Request, conn: &mut Conn) -> io::Result<()> {
+        let bad = |m: &str| error(400, "invalid_request_error", m);
+        let body = match req.json() {
+            Ok(v) => v,
+            Err(e) => return conn.send(&bad(&e)),
+        };
+        let Some(Value::Array(items)) = body.get("tokens") else {
+            return conn.send(&bad("tokens must be an array of token ids"));
+        };
+        let mut ids = Vec::with_capacity(items.len());
+        for v in items {
+            match v.as_u64() {
+                Some(t) if (t as usize) < self.vocab => ids.push(t as u32),
+                _ => return conn.send(&bad(&format!("token {v} is not an id in this model's vocabulary of {}", self.vocab))),
+            }
+        }
+        conn.send(&Response::json(200, &json!({"prompt": self.tok.decode(&ids)})))
     }
 
     // ------------------------------------------------------------ logprobs
@@ -1072,6 +1233,11 @@ impl Api {
                     pending.extend(logprobs.into_iter().skip(received));
                     completion_tokens = n;
                     cached = cached_tokens;
+                    if finish == Finish::Timeout {
+                        conn.write_chunk(format!("data: {}\n\n", self.timeout_error(n)).as_bytes())?;
+                        self.log_done(id, "timeout", prompt_tokens, &timings);
+                        break;
+                    }
                     let mut finish_reason = finish.as_openai();
                     // Content after a `<tool_call>` was held back: it is either
                     // tool calls, sent now as one delta, or (if it does not
@@ -1302,6 +1468,11 @@ impl Api {
                 GenEvent::Done { finish, completion_tokens: n, cached_tokens, timings, logprobs, .. } => {
                     completion_tokens = n;
                     cached = cached_tokens;
+                    if finish == Finish::Timeout {
+                        conn.write_chunk(format!("data: {}\n\n", self.timeout_error(n)).as_bytes())?;
+                        self.log_done(id, "timeout", req.prompt_tokens, &timings);
+                        break;
+                    }
                     pending.extend(logprobs.into_iter().skip(received));
                     let lp = req.lp.sampled.filter(|_| !pending.is_empty()).map(|k| {
                         let items: Vec<(u32, Option<&TokenLogprob>)> = pending.iter().map(|l| (l.token, Some(l))).collect();
@@ -1391,6 +1562,11 @@ impl Api {
                 Next::Event(ev) if ev.is_terminal() => {
                     let ev = *ev;
                     return match ev {
+                        GenEvent::Done { finish: Finish::Timeout, completion_tokens, .. } => {
+                            eprintln!("[tenyak] request {id}: {}", self.timeout_message(completion_tokens));
+                            Err(Response::json(504, &self.timeout_error(completion_tokens)))
+                        }
+                        GenEvent::Done { finish: Finish::Shutdown, .. } => Err(self.shutting_down()),
                         GenEvent::Done { .. } => Ok((ev, prompt)),
                         GenEvent::Failed { message } => {
                             Err(error(500, "server_error", &message))
@@ -1585,6 +1761,29 @@ fn part_video_options(obj: &Map<String, Value>, base: VideoOptions) -> Result<Vi
     })
 }
 
+/// Counts a generation request in flight for as long as it lives.
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    fn enter(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        InFlight(n)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A chat request's prompt; see [`Api::chat_prompt`].
+struct ChatPrompt {
+    tokens: Vec<u32>,
+    cache_points: Vec<usize>,
+    media: Vec<ImageInput>,
+}
+
 enum Next {
     Event(Box<GenEvent>),
     /// The client went away; the request has been cancelled.
@@ -1598,8 +1797,20 @@ impl Handler for Api {
         let path = req.path.trim_end_matches('/');
         // `/metrics` carries no request content, so it is open like `/health`
         let public = matches!(path, "/health" | "/healthz" | "" | "/metrics");
+        if self.draining.load(Ordering::SeqCst) {
+            // keep-alive clients reconnect, and find another server
+            conn.close_after();
+        }
         if !public && !self.authorised(req) {
             return conn.send(&error(401, "authentication_error", "missing or wrong API key"));
+        }
+        let generate = req.method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions");
+        // counted before the draining check, so a drain that finds none in
+        // flight cannot miss one that is about to start
+        let _inflight = generate.then(|| InFlight::enter(&self.inflight));
+        if generate && self.draining.load(Ordering::SeqCst) {
+            self.worker.stats().metrics.rejected(Rejection::Draining);
+            return conn.send(&self.shutting_down());
         }
         match (req.method.as_str(), path) {
             ("GET", "/health") | ("GET", "/healthz") | ("GET", "") => self.health(conn),
@@ -1607,6 +1818,8 @@ impl Handler for Api {
             ("GET", "/v1/models") => self.models(conn),
             ("POST", "/v1/chat/completions") => self.chat(req, conn),
             ("POST", "/v1/completions") => self.completions(req, conn),
+            ("POST", "/tokenize") | ("POST", "/v1/tokenize") => self.tokenize(req, conn),
+            ("POST", "/detokenize") | ("POST", "/v1/detokenize") => self.detokenize(req, conn),
             ("GET", _) => conn.send(&error(
                 404,
                 "invalid_request_error",
@@ -1743,6 +1956,25 @@ pub struct ChatRequest {
     pub logit_bias: Option<Value>,
     #[serde(default)]
     pub response_format: Option<Value>,
+}
+
+/// `/tokenize`'s own fields; the chat ones are read as a [`ChatRequest`].
+#[derive(Debug, Default, Deserialize)]
+struct TokenizeFields {
+    #[serde(default)]
+    prompt: Option<Value>,
+    /// Accepted for vLLM compatibility: this tokenizer adds no BOS or EOS.
+    #[serde(default)]
+    #[allow(dead_code)]
+    add_special_tokens: Option<bool>,
+    #[serde(default)]
+    add_generation_prompt: Option<bool>,
+    #[serde(default)]
+    continue_final_message: Option<bool>,
+    #[serde(default)]
+    return_token_strs: Option<bool>,
+    #[serde(default)]
+    chat_template: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]

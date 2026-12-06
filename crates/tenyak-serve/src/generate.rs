@@ -7,7 +7,7 @@
 //! a planner.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,6 +32,10 @@ pub enum Finish {
     Length,
     /// The client went away, or the request was cancelled.
     Cancelled,
+    /// `--request-timeout` ran out (the HTTP layer answers with an error).
+    Timeout,
+    /// Cancelled by a graceful shutdown after `--shutdown-grace`.
+    Shutdown,
 }
 
 impl Finish {
@@ -40,6 +44,49 @@ impl Finish {
             Finish::Stop => "stop",
             Finish::Length => "length",
             Finish::Cancelled => "stop",
+            Finish::Timeout => "timeout",
+            Finish::Shutdown => "abort",
+        }
+    }
+
+    /// The `finished_reason` `/metrics` counts it under.
+    pub fn outcome(self) -> Outcome {
+        match self {
+            Finish::Stop => Outcome::Stop,
+            Finish::Length => Outcome::Length,
+            Finish::Cancelled | Finish::Shutdown => Outcome::Abort,
+            Finish::Timeout => Outcome::Timeout,
+        }
+    }
+}
+
+/// Why the server, rather than the request itself, ended a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerEnd {
+    /// A step failed under it.
+    Failed = 1,
+    /// `--request-timeout` ran out.
+    Timeout = 2,
+    /// A graceful shutdown cancelled it.
+    Shutdown = 3,
+}
+
+/// The worker's note to a request's hooks of why it cancelled the request,
+/// read when the scheduler reaps it.
+#[derive(Debug, Default)]
+pub struct EndedBy(AtomicU8);
+
+impl EndedBy {
+    pub fn set(&self, why: ServerEnd) {
+        self.0.store(why as u8, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> Option<ServerEnd> {
+        match self.0.load(Ordering::Relaxed) {
+            1 => Some(ServerEnd::Failed),
+            2 => Some(ServerEnd::Timeout),
+            3 => Some(ServerEnd::Shutdown),
+            _ => None,
         }
     }
 }
@@ -142,6 +189,22 @@ pub enum GenEvent {
 impl GenEvent {
     pub fn is_terminal(&self) -> bool {
         matches!(self, GenEvent::Done { .. } | GenEvent::Failed { .. })
+    }
+
+    /// The `Done` of a request the server ended before it got a slot: no
+    /// tokens, only the time it waited.
+    pub fn ended_in_queue(finish: Finish, queue_ms: f64) -> Self {
+        GenEvent::Done {
+            finish,
+            content: String::new(),
+            reasoning: String::new(),
+            completion_tokens: 0,
+            token_ids: Vec::new(),
+            tool_text: String::new(),
+            cached_tokens: 0,
+            timings: Timings { queue_ms, ..Timings::default() },
+            logprobs: Vec::new(),
+        }
     }
 }
 
@@ -251,8 +314,9 @@ pub struct ServeHooks {
     prompt_tokens: usize,
     // ---- timing and accounting ----
     stats: Arc<WorkerStats>,
-    /// Set by the worker when a step failed under this request.
-    failed: Arc<AtomicBool>,
+    /// Set by the worker when it ends this request (a failed step, a
+    /// timeout, a shutdown).
+    ended: Arc<EndedBy>,
     arrived: Instant,
     submitted: Instant,
     admitted: Option<Instant>,
@@ -284,8 +348,8 @@ pub struct ServeHooks {
 }
 
 impl ServeHooks {
-    /// `failed` is the worker's flag for "a step failed under this request".
-    pub fn new(tok: Arc<Tokenizer>, req: &GenerateRequest, stats: Arc<WorkerStats>, failed: Arc<AtomicBool>) -> Self {
+    /// `ended` is where the worker says why it ended this request.
+    pub fn new(tok: Arc<Tokenizer>, req: &GenerateRequest, stats: Arc<WorkerStats>, ended: Arc<EndedBy>) -> Self {
         // A prompt's own tokens are penalised too, which is what the OpenAI
         // presence and frequency penalties mean.
         let history = TokenHistory::with_tokens(&req.tokens);
@@ -315,7 +379,7 @@ impl ServeHooks {
             cached_tokens: 0,
             prompt_tokens: req.tokens.len(),
             stats,
-            failed,
+            ended,
             arrived: req.arrived,
             submitted: Instant::now(),
             admitted: None,
@@ -396,14 +460,10 @@ impl ServeHooks {
         }
         self.accounted = true;
         let finish = self.finish.unwrap_or(Finish::Length);
-        let outcome = if self.failed.load(Ordering::Relaxed) {
+        let outcome = if self.ended.get() == Some(ServerEnd::Failed) {
             Outcome::Error
         } else {
-            match finish {
-                Finish::Stop => Outcome::Stop,
-                Finish::Length => Outcome::Length,
-                Finish::Cancelled => Outcome::Abort,
-            }
+            finish.outcome()
         };
         let secs = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64();
         let m = &self.stats.metrics;
@@ -659,7 +719,11 @@ impl RequestHooks for ServeHooks {
             self.finish = Some(match reason {
                 FinishReason::Eos | FinishReason::Stopped => Finish::Stop,
                 FinishReason::Length | FinishReason::DryRun => Finish::Length,
-                FinishReason::Cancelled => Finish::Cancelled,
+                FinishReason::Cancelled => match self.ended.get() {
+                    Some(ServerEnd::Timeout) => Finish::Timeout,
+                    Some(ServerEnd::Shutdown) => Finish::Shutdown,
+                    _ => Finish::Cancelled,
+                },
             });
         }
         self.send_done();

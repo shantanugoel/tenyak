@@ -570,6 +570,30 @@ matcher over the committed token.
   bounds |Δ logprob| per position by 2·max|Δ logit| of that row, and the
   largest by twice `forwardcheck`'s drift bound without its flip term.
 
+### 5.4 Admission, timeouts and shutdown (`worker.rs`, `api.rs`, `signals.rs`)
+
+* **Where.** The engine thread enforces `--max-queue` and
+  `--request-timeout`, because only it knows the scheduler's queue and can
+  cancel between steps. A submit is refused (429) when the requests queued
+  for a slot, this one included, would exceed the free slots plus the limit;
+  the count is `Scheduler::waiting()`, the same number `/health` and
+  `vllm:num_requests_waiting` show. Deadlines (arrival at the HTTP layer +
+  the timeout) are checked once per scheduler step; an expired request is
+  cancelled, its hooks see the reason (`EndedBy`) when it is reaped and end
+  it with `Finish::Timeout`, and one still queued is answered on the spot.
+  Neither costs anything when its flag is unset.
+* **Signals.** `main` blocks SIGTERM and SIGINT before any thread exists, so
+  every thread inherits the mask, and one thread takes them with `sigwait`:
+  no async-signal-safety constraints, and the shutdown is ordinary code.
+  `Api::drain` flips a flag that turns generation requests into 503s and
+  `/health` into a 503 `draining` (the listener stays open so load balancers
+  can see it), waits for the in-flight count to reach zero or the grace to
+  run out, then sends the engine thread `AbortAll` (cancel everything with
+  `Finish::Shutdown`, refuse later submits). Streams end with
+  `finish_reason: "abort"` and `[DONE]`; then the accept loop stops and the
+  process exits 0. A second signal `_exit`s: an `exit` would run the CUDA
+  runtime's `atexit` teardown under a stepping engine thread.
+
 ## 6. Correctness oracle
 
 The upstream `transformers` implementation *is* the spec, so:

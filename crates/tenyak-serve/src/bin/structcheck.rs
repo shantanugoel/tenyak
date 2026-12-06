@@ -28,7 +28,7 @@
 //! off the same wrapper changes nothing.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
@@ -260,7 +260,7 @@ fn main() {
                 logit_bias: Vec::new(),
             };
             let m = grammars.compile(lark).expect("compile");
-            let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), Arc::new(AtomicBool::new(false)))
+            let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), Arc::default())
                 .with_grammar(Some(m));
             let hooks: Box<dyn RequestHooks> = if stale {
                 Box::new(StaleMask { inner: hooks, stops: stop_tokens.clone(), step: step.clone(), seen_step: 0, held: Vec::new(), stopped: false })

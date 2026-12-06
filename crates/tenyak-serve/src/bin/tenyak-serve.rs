@@ -8,12 +8,14 @@
 //! it against the tiny oracle model.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use tenyak_serve::api::{parse_effort, Api, ChatDefaults, ModelDefaults};
-use tenyak_serve::http::Server;
+use tenyak_serve::http::{Cors, Server};
 use tenyak_serve::images::{ImageProcessor, NoImageProcessor, QwenImageProcessor};
 use tenyak_serve::media::MediaPolicy;
+use tenyak_serve::signals;
 use tenyak_serve::video::{FfmpegVideoProcessor, NoVideoProcessor, VideoProcessor};
 use tenyak_serve::worker::{self, EngineConfig};
 use tenyak_model::Config;
@@ -57,6 +59,10 @@ struct Args {
     prefix_min_split: usize,
     prefix_min_spacing: usize,
     logprobs_mode: tenyak_serve::logprobs::LogprobsMode,
+    max_queue: Option<usize>,
+    request_timeout: Option<f64>,
+    shutdown_grace: f64,
+    cors: Vec<String>,
 }
 
 fn usage() -> ! {
@@ -77,6 +83,16 @@ fn usage() -> ! {
   --api-key KEY             require `Authorization: Bearer KEY` (default: none;
                             also read from TENYAK_API_KEY)
   --max-conns N             concurrent connections (default 64)
+  --max-queue N             at most N requests wait for a slot; more get 429
+                            with Retry-After (default: no bound)
+  --request-timeout S       end a request S seconds after it arrived (queue +
+                            generation): a stream ends with an error event, a
+                            non-streamed request gets 504 (default: none)
+  --shutdown-grace S        on SIGTERM/SIGINT, let running requests finish for
+                            up to S seconds, then cancel them (default 30); a
+                            second signal exits at once
+  --cors-origin ORIGIN      allow browser calls from ORIGIN (scheme://host[:port])
+                            or * (any); repeatable or comma-separated
 
  prefix cache (a request whose prompt starts with what some slot was fed
  resumes from that state, copied over if it is in another slot)
@@ -143,6 +159,10 @@ fn parse() -> Args {
         max_max_tokens: None,
         logprobs_mode: Default::default(),
         max_conns: 64,
+        max_queue: None,
+        request_timeout: None,
+        shutdown_grace: 30.0,
+        cors: Vec::new(),
         temperature: None,
         top_p: None,
         top_k: None,
@@ -230,6 +250,10 @@ fn parse() -> Args {
             "--video-frame-tokens" => a.video_frame_tokens = Some(num(flag, value(&mut i))),
             "--api-key" => a.api_key = Some(value(&mut i)),
             "--max-conns" => a.max_conns = value(&mut i).parse().expect("max-conns"),
+            "--max-queue" => a.max_queue = Some(num(flag, value(&mut i))),
+            "--request-timeout" => a.request_timeout = Some(num(flag, value(&mut i))),
+            "--shutdown-grace" => a.shutdown_grace = num(flag, value(&mut i)),
+            "--cors-origin" => a.cors.push(value(&mut i)),
             "--no-prefix-cache" => a.prefix_cache = false,
             "--prefix-checkpoints" => a.prefix_checkpoints = num(flag, value(&mut i)),
             "--prefix-min-split" => a.prefix_min_split = num(flag, value(&mut i)),
@@ -249,6 +273,12 @@ fn parse() -> Args {
     if a.tokenizer.as_os_str().is_empty() {
         a.tokenizer = a.model.clone();
     }
+    for (flag, v) in [("--request-timeout", a.request_timeout), ("--shutdown-grace", Some(a.shutdown_grace))] {
+        if v.is_some_and(|x| !(x.is_finite() && x >= 0.0)) || (flag == "--request-timeout" && v == Some(0.0)) {
+            eprintln!("{flag}: give a positive number of seconds");
+            usage();
+        }
+    }
     if a.model_id.is_empty() {
         a.model_id = a
             .model
@@ -260,7 +290,39 @@ fn parse() -> Args {
 }
 
 fn main() {
+    // before any thread exists, so that every thread inherits the mask and
+    // the signals reach only the shutdown thread's sigwait
+    let signal_set = signals::block_termination();
     let a = parse();
+    let cors = Cors::parse(&a.cors).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        usage()
+    });
+    // Graceful shutdown: the first SIGTERM/SIGINT drains (`Api::drain`) and
+    // then stops the accept loop, so `main` exits 0; one that arrives while
+    // the engine is still loading exits at once.  A second signal exits at
+    // once.
+    let serving: Arc<OnceLock<(Arc<Api>, Arc<AtomicBool>)>> = Arc::new(OnceLock::new());
+    let grace = std::time::Duration::from_secs_f64(a.shutdown_grace);
+    let serving_sig = serving.clone();
+    std::thread::Builder::new()
+        .name("tenyak-signals".into())
+        .spawn(move || {
+            let first = signals::wait(&signal_set);
+            let Some((api, stop)) = serving_sig.get().cloned() else {
+                eprintln!("[tenyak] {} received while starting up: exiting", signals::name(first));
+                signals::exit_now(0);
+            };
+            eprintln!("[tenyak] {} received: shutting down gracefully (a second signal exits at once)", signals::name(first));
+            std::thread::spawn(move || {
+                api.drain(grace);
+                stop.store(true, Ordering::SeqCst);
+            });
+            let second = signals::wait(&signal_set);
+            eprintln!("[tenyak] {} received again: exiting now", signals::name(second));
+            signals::exit_now(128 + second);
+        })
+        .expect("spawn the signal thread");
     let cfg = Config::load(&a.model).unwrap_or_else(|e| {
         eprintln!("could not read {}: {e}", a.model.display());
         std::process::exit(1);
@@ -285,6 +347,8 @@ fn main() {
             prefix_checkpoints: a.prefix_cache.then_some(a.prefix_checkpoints),
             prefix_min_split: a.prefix_min_split,
             prefix_min_spacing: a.prefix_min_spacing,
+            max_queue: a.max_queue,
+            request_timeout: a.request_timeout.map(std::time::Duration::from_secs_f64),
         },
         tok.clone(),
     )
@@ -395,6 +459,8 @@ fn main() {
     api.default_max_tokens = a.default_max_tokens;
     api.max_max_tokens = a.max_max_tokens;
     api.logprobs_mode = a.logprobs_mode;
+    api.max_queue = a.max_queue;
+    api.request_timeout = a.request_timeout.map(std::time::Duration::from_secs_f64);
     eprintln!(
         "sampling defaults (generation_config.json, then flags): temperature {}, top_p {}, \
          top_k {}, min_p {}, presence {}, frequency {}, repetition {}; reasoning effort {}",
@@ -415,17 +481,35 @@ fn main() {
         eprintln!("generation_config eos_token_id: {cfg_eos:?}");
     }
 
-    let server = Server::bind(&a.listen, a.max_conns).unwrap_or_else(|e| {
-        eprintln!("could not bind {}: {e}", a.listen);
-        std::process::exit(1);
-    });
+    let server = Server::bind(&a.listen, a.max_conns)
+        .unwrap_or_else(|e| {
+            eprintln!("could not bind {}: {e}", a.listen);
+            std::process::exit(1);
+        })
+        .with_cors(cors.clone());
     eprintln!(
         "listening on http://{} as model {:?} (images: {proc_desc}; video: {video_desc})",
         server.local_addr().map(|a| a.to_string()).unwrap_or_default(),
         a.model_id
     );
-    if let Err(e) = server.serve(Arc::new(api)) {
+    eprintln!(
+        "max queue {}, request timeout {}, shutdown grace {} s, CORS {}",
+        a.max_queue.map_or("unbounded".into(), |n| n.to_string()),
+        a.request_timeout.map_or("none".into(), |t| format!("{t} s")),
+        a.shutdown_grace,
+        match &cors {
+            None => "off".to_string(),
+            Some(c) if c.any => "*".to_string(),
+            Some(c) => c.origins.join(", "),
+        }
+    );
+
+    let api = Arc::new(api);
+    let _ = serving.set((api.clone(), server.stop_handle()));
+    if let Err(e) = server.serve(api) {
         eprintln!("the server stopped: {e}");
         std::process::exit(1);
     }
+    eprintln!("[tenyak] shut down cleanly");
+    std::process::exit(0);
 }

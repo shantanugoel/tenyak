@@ -2,7 +2,9 @@
 """The OpenAI surface end to end, against the real checkpoint.
 
     tools/gpu tools/serve_e2e.py [--model models/qwen4-35b-a3b] [--port 8098]
-    tools/gpu tools/serve_e2e.py --tiny     # timings, /metrics, a shared system prompt, grammar masks, logprobs; tiny MTP model
+    tools/gpu tools/serve_e2e.py --tiny     # timings, /metrics, a shared system prompt, grammar masks, logprobs,
+                                            # the basic surface, /tokenize, --max-queue, --request-timeout,
+                                            # graceful shutdown, CORS; tiny MTP model
 
 Starts `tenyak-serve` (API key, local media under refdata/video), then drives
 it the way local-model clients do and asserts on every answer.  Each feature
@@ -16,10 +18,12 @@ the small validator below.  Otherwise standard library only.
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -118,9 +122,15 @@ def main():
         # after the metrics checks, which want histograms with empty buckets
         run_structured(base, args.tiny)
         run_logprobs(base, args.tiny)
+        if args.tiny:
+            run_basics_tiny(base)
+            run_cors_off(base)
     finally:
         srv.terminate()
-        srv.wait(30)
+        code = srv.wait(30)
+    check("SIGTERM with nothing in flight: the server exits 0", code == 0, f"exit {code}")
+    if args.tiny:
+        run_robustness(args)
     print(f"serve_e2e: {'PASS' if not FAILS else 'FAIL: ' + ', '.join(FAILS)}")
     return 1 if FAILS else 0
 
@@ -1134,6 +1144,515 @@ def run_metrics(base, tiny):
           d("vllm:request_success_total", finished_reason="abort") == 1 and d("vllm:request_success_total") == 1
           and val(after, "vllm:num_requests_running") == 0,
           f"abort +{d('vllm:request_success_total', finished_reason='abort'):g}, all +{d('vllm:request_success_total'):g}")
+
+# ---------------------------------------------------------------- the basic surface (tiny)
+
+def raw(base, method, path, body=None, key=KEY, headers=None, timeout=120):
+    """One request on its own connection: (status, lower-cased headers, JSON or text)."""
+    host, port = base[len("http://"):].rsplit(":", 1)
+    c = http.client.HTTPConnection(host, int(port), timeout=timeout)
+    h = dict(headers or {})
+    data = None
+    if body is not None:
+        h["Content-Type"] = "application/json"
+        data = body if isinstance(body, str) else json.dumps(body)
+    if key:
+        h["Authorization"] = f"Bearer {key}"
+    c.request(method, path, body=data, headers=h)
+    r = c.getresponse()
+    text = r.read().decode()
+    hd = {k.lower(): v for k, v in r.getheaders()}
+    c.close()
+    try:
+        return r.status, hd, json.loads(text)
+    except json.JSONDecodeError:
+        return r.status, hd, text
+
+
+class Stream:
+    """A streamed request read on a thread: `events` (parsed `data:` lines),
+    `done` (saw `data: [DONE]`), `ended` (the response or the connection
+    ended), `close()` hangs up."""
+
+    def __init__(self, base, path, body, key=KEY, headers=None):
+        host, port = base[len("http://"):].rsplit(":", 1)
+        self.conn = http.client.HTTPConnection(host, int(port), timeout=120)
+        h = {"Content-Type": "application/json", **(headers or {})}
+        if key:
+            h["Authorization"] = f"Bearer {key}"
+        self.t0 = time.time()
+        self.conn.request("POST", path, body=json.dumps({**body, "stream": True}), headers=h)
+        self.sock = self.conn.sock
+        self.resp = self.conn.getresponse()
+        self.status = self.resp.status
+        self.headers = {k.lower(): v for k, v in self.resp.getheaders()}
+        self.events, self.done, self.end_time = [], False, None
+        self.ended = threading.Event()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            while True:
+                line = self.resp.readline()
+                if not line:
+                    break
+                line = line.decode().rstrip("\r\n")
+                if line == "data: [DONE]":
+                    self.done = True
+                elif line.startswith("data: "):
+                    self.events.append(json.loads(line[6:]))
+        except Exception:
+            pass
+        self.end_time = time.time()
+        self.ended.set()
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.conn.close()
+
+    def finish_reasons(self):
+        return [c["choices"][0]["finish_reason"] for c in self.events if c.get("choices") and c["choices"][0].get("finish_reason")]
+
+    def errors(self):
+        return [c["error"] for c in self.events if "error" in c]
+
+
+def wait_until(fn, timeout=10.0, step=0.05):
+    end = time.time() + timeout
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(step)
+    return fn()
+
+
+def health(base):
+    return call(base, "/health", key=None, timeout=10)
+
+
+def metric(base, name, **labels):
+    return val(parse_metrics(scrape(base)[2]), name, **labels)
+
+
+def running(base, n, timeout=10):
+    """Wait until `n` requests hold a slot.  (Not by watching a stream's
+    events: the random tiny model's bytes seldom form UTF-8, so text, and
+    with it a completions stream's chunks, can be long in coming.)"""
+    return wait_until(lambda: health(base)[1].get("running_requests") == n, timeout)
+
+
+def generated(err):
+    m = re.search(r"\((\d+) tokens generated\)", err.get("message", ""))
+    return int(m.group(1)) if m else -1
+
+
+def run_basics_tiny(base):
+    """What tools/run-serve-check.sh used to drive with curl: the status of
+    every endpoint, the ways each must fail, streaming, keep-alive."""
+    hi = user("hello")
+    s, h = health(base)
+    check("basics: /health", s == 200 and h.get("status") == "ok", str(s))
+    s, m = call(base, "/v1/models")
+    check("basics: /v1/models", s == 200 and m["data"][0]["id"], str(s))
+    s, r = call(base, "/v1/chat/completions", {"messages": hi, "max_tokens": 8, "temperature": 0})
+    check("basics: chat, greedy", s == 200 and r["usage"]["completion_tokens"] >= 1, str(s))
+    outs = []
+    for seed in (1234, 1234, 999):
+        s, r = call(base, "/v1/chat/completions", {"messages": hi, "max_tokens": 16, "min_tokens": 16, "temperature": 0.8,
+                                                   "top_p": 0.9, "top_k": 20, "seed": seed})
+        outs.append(r["choices"][0]["message"]["content"] if s == 200 else None)
+    check("basics: the same seed twice gives the same text, another seed other text",
+          outs[0] is not None and outs[0] == outs[1] and outs[0] != outs[2], repr(outs)[:200])
+    s, r = call(base, "/v1/chat/completions", {"messages": hi, "max_tokens": 16, "temperature": 0, "stop": ["à"]})
+    check("basics: chat with a stop string", s == 200, str(s))
+    s, r = call(base, "/v1/completions", {"prompt": [1, 2, 3, 4, 5, 6, 7, 8], "max_tokens": 8, "temperature": 0})
+    check("basics: completions, token-id prompt", s == 200 and r["usage"]["prompt_tokens"] == 8, str(s))
+    s, r = call(base, "/v1/completions", {"prompt": "hello", "max_tokens": 6, "temperature": 0})
+    check("basics: completions, text prompt", s == 200 and r["usage"]["prompt_tokens"] == 5, str(s))
+    png = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
+    for name, want, path, body in [
+        ("n=2", 400, "/v1/chat/completions", {"messages": hi, "n": 2}),
+        ("top_logprobs without logprobs", 400, "/v1/chat/completions", {"messages": hi, "top_logprobs": 2}),
+        ("an image without a vision tower", 501, "/v1/chat/completions", {"messages": user("what is this", png)}),
+        ("a remote image without a vision tower (nothing fetched)", 501, "/v1/chat/completions",
+         {"messages": user("x", {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}})}),
+        ("a video without a vision tower", 501, "/v1/chat/completions",
+         {"messages": user("x", {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,aGVsbG8="}})}),
+        ("min_p out of range", 400, "/v1/chat/completions", {"messages": hi, "min_p": 1.5}),
+        ("an unknown reasoning effort", 400, "/v1/chat/completions", {"messages": hi, "reasoning_effort": "extreme"}),
+        ("max_tokens above the server's limit", 400, "/v1/chat/completions", {"messages": hi, "max_tokens": 4096}),
+        ("max_tokens 0", 400, "/v1/chat/completions", {"messages": hi, "max_tokens": 0}),
+        ("a token id outside the vocabulary", 400, "/v1/completions", {"prompt": [1, 2, 99999], "max_tokens": 4}),
+        ("malformed JSON", 400, "/v1/chat/completions", "{not json"),
+    ]:
+        s, _, _ = raw(base, "POST", path, body)
+        check(f"basics: refused: {name}", s == want, f"{s}, expected {want}")
+    s, _, _ = raw(base, "GET", "/v1/nope")
+    check("basics: an unknown endpoint is 404", s == 404, str(s))
+    s, _, _ = raw(base, "POST", "/health", {})
+    check("basics: a wrong method is 405", s == 405, str(s))
+    s, ch = call(base, "/v1/chat/completions", {"messages": hi, "max_tokens": 8, "temperature": 0, "stream": True,
+                                                "stream_options": {"include_usage": True}}, stream=True)
+    check("basics: chat stream: role, finish, usage chunk, [DONE]",
+          s == 200 and ch[0]["choices"][0]["delta"].get("role") == "assistant" and len(finish_chunks(ch)) == 1
+          and ch[-1]["choices"] == [] and ch[-1]["usage"]["completion_tokens"] >= 1, str(s))
+    s, ch = call(base, "/v1/completions", {"prompt": "hello", "max_tokens": 6, "temperature": 0, "stream": True}, stream=True)
+    check("basics: completions stream", s == 200 and len(finish_chunks(ch)) == 1, str(s))
+    # keep-alive: two requests on one connection
+    host, port = base[len("http://"):].rsplit(":", 1)
+    c = http.client.HTTPConnection(host, int(port), timeout=30)
+    c.request("GET", "/health")
+    r1 = c.getresponse()
+    r1.read()
+    sock1 = c.sock
+    c.request("GET", "/v1/models", headers={"Authorization": f"Bearer {KEY}"})
+    r2 = c.getresponse()
+    r2.read()
+    check("basics: keep-alive: two requests on one connection", r1.status == 200 and r2.status == 200 and c.sock is sock1)
+    c.close()
+    # both slots at once
+    res = [None, None]
+
+    def one(i):
+        res[i] = call(base, "/v1/completions", {"prompt": [1 + i, 2, 3], "max_tokens": 4})[0]
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(2)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    check("basics: two concurrent requests", res == [200, 200], str(res))
+
+
+def run_cors_off(base):
+    s, hd, _ = raw(base, "GET", "/v1/models", headers={"Origin": "http://ok.example"})
+    check("CORS off (no --cors-origin): no Access-Control-Allow-Origin", s == 200 and "access-control-allow-origin" not in hd,
+          json.dumps(hd))
+    s, hd, _ = raw(base, "OPTIONS", "/v1/chat/completions", key=None,
+                   headers={"Origin": "http://ok.example", "Access-Control-Request-Method": "POST"})
+    check("CORS off: a preflight is not answered", s in (401, 405) and "access-control-allow-origin" not in hd, str(s))
+
+
+# ---------------------------------------------------------------- /tokenize
+
+def run_tokenize(base, max_len):
+    text = "hello world"
+    s, r = call(base, "/tokenize", {"prompt": text})
+    s2, c = call(base, "/v1/completions", {"prompt": text, "max_tokens": 1})
+    check("tokenize: a prompt counts what /v1/completions feeds the engine",
+          s == 200 and s2 == 200 and r["count"] == len(r["tokens"]) == c["usage"]["prompt_tokens"]
+          and r["max_model_len"] == max_len and r["token_strs"] is None, json.dumps(r)[:200])
+    s, d = call(base, "/detokenize", {"tokens": r.get("tokens", [])})
+    check("detokenize: back to the text", s == 200 and d.get("prompt") == text, json.dumps(d)[:200])
+    s, r2 = call(base, "/tokenize", {"prompt": text, "add_special_tokens": False, "return_token_strs": True})
+    check("tokenize: add_special_tokens changes nothing here (no BOS); token_strs spell the text",
+          s == 200 and r2["tokens"] == r["tokens"] and "".join(r2["token_strs"]) == text, json.dumps(r2)[:200])
+    s, r3 = call(base, "/v1/tokenize", {"prompt": text})
+    check("tokenize: also under /v1/", s == 200 and r3 == r, str(s))
+
+    msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "What's the weather in Paris?"}]
+    tool = {"type": "function", "function": {"name": "get_weather", "description": "Weather for a city",
+                                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                                                           "required": ["city"]}}}
+    counts = {}
+    for name, extra in [("plain", {}), ("tools", {"tools": [tool]}),
+                        ("tools, tool_choice none", {"tools": [tool], "tool_choice": "none"}),
+                        ("thinking off", {"chat_template_kwargs": {"enable_thinking": False}}),
+                        ("reasoning_effort low", {"reasoning_effort": "low"})]:
+        s, t = call(base, "/tokenize", {"messages": msgs, **extra})
+        s2, c = call(base, "/v1/chat/completions", {"messages": msgs, "max_tokens": 1, **extra})
+        counts[name] = t.get("count") if s == 200 else None
+        check(f"tokenize: messages ({name}) count what /v1/chat/completions feeds the engine",
+              s == 200 and s2 == 200 and t["count"] == c["usage"]["prompt_tokens"],
+              f"{s} {s2} tokenize {t.get('count') if s == 200 else t} chat {c['usage']['prompt_tokens'] if s2 == 200 else c}")
+    check("tokenize: the template options change the count (tools, tool_choice none, thinking)",
+          len({counts["plain"], counts["tools"], counts["thinking off"], counts["reasoning_effort low"]}) == 4
+          and counts["tools, tool_choice none"] == counts["plain"], json.dumps(counts))
+    s, full = call(base, "/tokenize", {"messages": msgs})
+    s2, bare = call(base, "/tokenize", {"messages": msgs, "add_generation_prompt": False})
+    check("tokenize: add_generation_prompt false drops the assistant prompt (a strict prefix)",
+          s == s2 == 200 and bare["count"] < full["count"] and full["tokens"][:bare["count"]] == bare["tokens"],
+          f"{bare.get('count')} vs {full.get('count')}")
+    for name, path, body, want in [
+        ("prompt and messages", "/tokenize", {"prompt": "x", "messages": msgs}, 400),
+        ("neither", "/tokenize", {}, 400),
+        ("a token-id prompt", "/tokenize", {"prompt": [1, 2]}, 400),
+        ("continue_final_message", "/tokenize", {"messages": msgs, "continue_final_message": True,
+                                                 "add_generation_prompt": False}, 400),
+        ("a custom chat_template", "/tokenize", {"messages": msgs, "chat_template": "{{ messages }}"}, 400),
+        ("a token outside the vocabulary", "/detokenize", {"tokens": [1, 99999]}, 400),
+        ("tokens not a list", "/detokenize", {"tokens": "abc"}, 400),
+    ]:
+        s, _, _ = raw(base, "POST", path, body)
+        check(f"tokenize: refused: {name}", s == want, f"{s}, expected {want}")
+    for path in ("/tokenize", "/detokenize"):
+        s, _, _ = raw(base, "POST", path, {"prompt": "x", "tokens": [1]}, key=None)
+        check(f"{path} needs the API key when one is set", s == 401, str(s))
+
+
+# ---------------------------------------------------------------- robustness
+
+LONG = {"prompt": "hi", "max_tokens": 30000, "min_tokens": 30000}  # ~20 s on the tiny model
+
+
+def start_server(args, extra, label):
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    log = open(f"tmp/logs/serve-e2e-{label}.log", "w")
+    cmd = [args.server, "--model", args.model or "tools/oracle/tiny-model-mtp", "--tokenizer", "refdata/tiny-tokenizer",
+           "--no-vision", "--max-len", "32768", "--row-budget", "32", "--prefill-chunk", "16",
+           "--listen", f"127.0.0.1:{port}", "--api-key", KEY] + extra
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    ok = wait_until(lambda: proc.poll() is not None or _up(base), 120, 0.1)
+    if not ok or proc.poll() is not None:
+        check(f"{label}: the server came up", False, f"see tmp/logs/serve-e2e-{label}.log")
+        return proc, None
+    return proc, base
+
+
+def _up(base):
+    try:
+        return health(base)[0] == 200
+    except Exception:
+        return False
+
+
+def kill_server(proc):
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(30)
+
+
+def run_robustness(args):
+    for label, fn in [("queue", run_queue), ("queue-control", run_queue_control), ("timeout", run_timeout),
+                      ("timeout-queued", run_timeout_queued), ("shutdown", run_shutdown),
+                      ("shutdown-twice", run_shutdown_twice), ("cors-any", run_cors_any)]:
+        extra = {"queue": ["--slots", "1", "--max-queue", "1",
+                           "--cors-origin", "http://ok.example,http://two.example", "--cors-origin", "http://three.example"],
+                 "queue-control": ["--slots", "1"],
+                 "timeout": ["--slots", "1", "--request-timeout", "2"],
+                 "timeout-queued": ["--slots", "1", "--request-timeout", "0.000001"],
+                 "shutdown": ["--slots", "3", "--shutdown-grace", "5"],
+                 "shutdown-twice": ["--slots", "1", "--shutdown-grace", "30"],
+                 "cors-any": ["--slots", "1", "--cors-origin", "*"]}[label]
+        proc, base = start_server(args, extra, label)
+        if base is None:
+            kill_server(proc)
+            continue
+        try:
+            fn(base, proc)
+        except Exception as e:  # a crash in one scenario must not hide the others
+            check(f"{label}: ran to the end", False, repr(e))
+        finally:
+            kill_server(proc)
+
+
+def run_queue(base, proc):
+    """--slots 1 --max-queue 1: one running, one waiting, the third is a 429."""
+    ok_origin = {"Origin": "http://ok.example"}
+    a = Stream(base, "/v1/completions", LONG, headers=ok_origin)
+    check("queue: A streams (holds the only slot)", a.status == 200 and running(base, 1), str(a.status))
+    check("CORS: an SSE response carries Access-Control-Allow-Origin",
+          a.headers.get("access-control-allow-origin") == "http://ok.example" and a.headers.get("vary") == "Origin",
+          json.dumps(a.headers))
+    b = Stream(base, "/v1/completions", LONG)
+    waiting = wait_until(lambda: health(base)[1].get("waiting_requests") == 1, 10)
+    check("queue: B waits for the slot (/health waiting_requests 1)", b.status == 200 and waiting, json.dumps(health(base)[1])[:300])
+    t0 = time.time()
+    s, hd, r = raw(base, "POST", "/v1/completions", LONG, headers=ok_origin)
+    check("queue: C is refused at once with 429 and Retry-After",
+          s == 429 and hd.get("retry-after") == "1" and time.time() - t0 < 2
+          and isinstance(r, dict) and r["error"]["type"] == "rate_limit_exceeded", f"{s} {json.dumps(hd)} {r}")
+    check("CORS: a 429 carries Access-Control-Allow-Origin", hd.get("access-control-allow-origin") == "http://ok.example",
+          json.dumps(hd))
+    s, hd, _ = raw(base, "POST", "/v1/chat/completions", {"messages": user("hi"), "stream": True, "max_tokens": 4})
+    check("queue: a streamed request is refused the same way (429, not a stream)",
+          s == 429 and "text/event-stream" not in hd.get("content-type", ""), str(s))
+    h = health(base)[1]
+    m = parse_metrics(scrape(base)[2])
+    check("queue: /health and /metrics agree: 1 running, 1 waiting, 2 rejected",
+          h["running_requests"] == 1 and h["waiting_requests"] == 1 and h["max_queue"] == 1
+          and val(m, "vllm:num_requests_waiting") == 1 and val(m, "vllm:num_requests_running") == 1
+          and val(m, "tenyak:request_rejected_total", reason="queue_full") == 2,
+          f"health {h['running_requests']}/{h['waiting_requests']}, metrics {val(m, 'vllm:num_requests_running'):g}/"
+          f"{val(m, 'vllm:num_requests_waiting'):g}, rejected {val(m, 'tenyak:request_rejected_total', reason='queue_full'):g}")
+    a.close()
+    b.close()
+    idle = wait_until(lambda: health(base)[1].get("active_requests") == 0, 10)
+    s, r = call(base, "/v1/completions", {"prompt": "hi", "max_tokens": 4})
+    check("queue: once they hang up the slot and the queue are free again", idle and s == 200, str(s))
+
+    # ---- CORS, on the same server ----
+    for origin in ("http://ok.example", "http://two.example", "http://THREE.example"):
+        s, hd, _ = raw(base, "OPTIONS", "/v1/chat/completions", key=None,
+                       headers={"Origin": origin, "Access-Control-Request-Method": "POST",
+                                "Access-Control-Request-Headers": "authorization, content-type"})
+        check(f"CORS: preflight from {origin}: 204, no API key needed",
+              s == 204 and hd.get("access-control-allow-origin") == origin
+              and "POST" in hd.get("access-control-allow-methods", "")
+              and hd.get("access-control-allow-headers") == "authorization, content-type", f"{s} {json.dumps(hd)}")
+    s, hd, _ = raw(base, "OPTIONS", "/v1/chat/completions", key=None,
+                   headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"})
+    check("CORS: preflight from another origin is 403, without the header",
+          s == 403 and "access-control-allow-origin" not in hd, f"{s} {json.dumps(hd)}")
+    s, hd, _ = raw(base, "GET", "/v1/models", headers={"Origin": "http://evil.example"})
+    check("CORS: a response to another origin has no Access-Control-Allow-Origin (Vary: Origin)",
+          s == 200 and "access-control-allow-origin" not in hd and hd.get("vary") == "Origin", json.dumps(hd))
+    for name, method, path, key, want in [("401", "GET", "/v1/models", None, 401), ("404", "GET", "/nope", KEY, 404),
+                                          ("200", "POST", "/tokenize", KEY, 200)]:
+        s, hd, _ = raw(base, method, path, {"prompt": "x"} if method == "POST" else None, key=key,
+                       headers={"Origin": "http://two.example"})
+        check(f"CORS: a {name} carries Access-Control-Allow-Origin",
+              s == want and hd.get("access-control-allow-origin") == "http://two.example", f"{s} {json.dumps(hd)}")
+
+
+def run_queue_control(base, proc):
+    """No --max-queue: the same three requests all get in, and nothing
+    times out.  Then a client hanging up mid-stream frees its slot."""
+    a = Stream(base, "/v1/completions", LONG)
+    running(base, 1)
+    b = Stream(base, "/v1/completions", LONG)
+    c = Stream(base, "/v1/completions", LONG)
+    waiting = wait_until(lambda: health(base)[1].get("waiting_requests") == 2, 10)
+    check("control (no --max-queue): the third request queues too (no 429)",
+          [a.status, b.status, c.status] == [200, 200, 200] and waiting, str([a.status, b.status, c.status]))
+    time.sleep(max(0.0, 3.0 - (time.time() - a.t0)))
+    n = metric(base, "vllm:generation_tokens_total")
+    time.sleep(0.3)
+    more = metric(base, "vllm:generation_tokens_total") - n
+    check("control (no --request-timeout): A still generates after 3 s, no error",
+          not a.ended.is_set() and more > 0 and not a.errors() and health(base)[1]["running_requests"] == 1,
+          f"+{more:g} tokens in 0.3 s")
+    before = parse_metrics(scrape(base)[2])
+    for s in (a, b, c):
+        s.close()
+    idle = wait_until(lambda: health(base)[1].get("active_requests") == 0, 10)
+    steps = health(base)[1]["steps"]
+    time.sleep(1.0)
+    after = parse_metrics(scrape(base)[2])
+    check("hang-up: three clients hung up: nothing runs or waits, the engine stops stepping",
+          idle and health(base)[1]["steps"] == steps
+          and val(after, "vllm:request_success_total", finished_reason="abort")
+          - val(before, "vllm:request_success_total", finished_reason="abort") == 3,
+          f"steps {steps} -> {health(base)[1]['steps']}")
+
+
+def run_timeout(base, proc):
+    """--request-timeout 2: a stream ends with an error event, a non-streamed
+    request is a 504, the slot comes back, /metrics counts timeouts."""
+    s = Stream(base, "/v1/completions", LONG)
+    s.ended.wait(15)
+    took = (s.end_time or time.time()) - s.t0
+    errs = s.errors()
+    check("timeout: the stream generated, then ended with an error event (code request_timeout) and [DONE]",
+          s.status == 200 and len(errs) == 1 and errs[0].get("code") == "request_timeout" and generated(errs[0]) > 100
+          and "error" in s.events[-1] and s.done and not s.finish_reasons() and 2.0 <= took < 4.0,
+          f"errors {errs}, done {s.done}, {took:.2f} s")
+    t0 = time.time()
+    st, hd, r = raw(base, "POST", "/v1/chat/completions", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000})
+    took = time.time() - t0
+    check("timeout: a non-streamed request is a 504 with code request_timeout",
+          st == 504 and isinstance(r, dict) and r["error"]["code"] == "request_timeout" and 2.0 <= took < 4.0,
+          f"{st} {r} {took:.2f} s")
+    idle = wait_until(lambda: health(base)[1].get("active_requests") == 0, 5)
+    st, r = call(base, "/v1/completions", {"prompt": "hi", "max_tokens": 4})
+    m = parse_metrics(scrape(base)[2])
+    check("timeout: the slot came back; /metrics counts both as finished_reason=timeout",
+          idle and st == 200 and val(m, "vllm:request_success_total", finished_reason="timeout") == 2
+          and val(m, "vllm:request_success_total", finished_reason="abort") == 0,
+          f"timeout {val(m, 'vllm:request_success_total', finished_reason='timeout'):g}")
+
+
+def run_timeout_queued(base, proc):
+    """--request-timeout 1 µs: every request is past its deadline when it
+    reaches the engine thread, so it ends while still queued (the path a slow
+    media fetch takes) without ever taking a slot."""
+    s = Stream(base, "/v1/completions", {"prompt": "hi", "max_tokens": 4})
+    s.ended.wait(10)
+    errs = s.errors()
+    check("timeout in the queue: a stream gets only the error event (0 tokens) and [DONE]",
+          s.status == 200 and len(errs) == 1 and errs[0].get("code") == "request_timeout" and "(0 tokens" in errs[0]["message"]
+          and s.done and not any(e.get("choices") for e in s.events), json.dumps(s.events)[:300])
+    st, _, r = raw(base, "POST", "/v1/completions", {"prompt": "hi", "max_tokens": 4})
+    h = health(base)[1]
+    check("timeout in the queue: 504, and the engine never stepped",
+          st == 504 and h["steps"] == 0 and h["active_requests"] == 0
+          and metric(base, "vllm:request_success_total", finished_reason="timeout") == 2, f"{st} steps {h['steps']}")
+
+
+def run_shutdown(base, proc):
+    """--shutdown-grace 5, three requests in flight at SIGTERM: a short stream
+    finishes normally, a long stream ends with finish_reason abort and
+    [DONE] after the grace, a long non-streamed request gets a 503; new
+    requests get 503, /health says draining; the process exits 0."""
+    short = Stream(base, "/v1/completions", {"prompt": "hi", "max_tokens": 3000, "min_tokens": 3000})
+    long = Stream(base, "/v1/chat/completions", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000,
+                                                 "stream_options": {"include_usage": True}})
+    plain = {}
+    t = threading.Thread(target=lambda: plain.update(r=raw(base, "POST", "/v1/completions", LONG)))
+    t.start()
+    started = running(base, 3)
+    t_sig = time.time()
+    proc.send_signal(signal.SIGTERM)
+    draining = wait_until(lambda: health(base)[0] == 503, 2)
+    s, h = health(base)
+    check("shutdown: /health answers 503, status draining", started and draining and h.get("status") == "draining",
+          f"{s} {json.dumps(h)[:200]}")
+    s, hd, r = raw(base, "POST", "/v1/chat/completions", {"messages": user("hi"), "max_tokens": 4})
+    check("shutdown: a new request gets 503 with Retry-After", s == 503 and "retry-after" in hd, f"{s} {r}")
+    s, _, _ = raw(base, "POST", "/tokenize", {"prompt": "x"})
+    check("shutdown: /metrics and /tokenize still answer while draining",
+          s == 200 and metric(base, "tenyak:request_rejected_total", reason="draining") == 1, str(s))
+    short.ended.wait(10)
+    check("shutdown: a request that finishes within the grace ends normally (finish_reason length, [DONE])",
+          short.end_time and short.end_time > t_sig and short.end_time < t_sig + 5 and short.finish_reasons() == ["length"]
+          and short.done, f"{short.finish_reasons()} done {short.done}")
+    long.ended.wait(15)
+    took = (long.end_time or time.time()) - t_sig
+    fin = finish_chunks(long.events)
+    check("shutdown: a stream still running after the grace ends cleanly: finish_reason abort, usage, [DONE]",
+          len(fin) == 1 and fin[0]["choices"][0]["finish_reason"] == "abort" and fin[0]["usage"]["completion_tokens"] > 0
+          and long.events[-1]["choices"] == [] and long.done and not long.errors() and 4.5 <= took < 8,
+          f"{[f['choices'][0]['finish_reason'] for f in fin]} done {long.done} errors {long.errors()} at {took:.2f} s")
+    t.join(15)
+    s, hd, r = plain.get("r", (None, {}, None))
+    check("shutdown: a non-streamed request still running after the grace gets 503", s == 503 and "retry-after" in hd, f"{s} {r}")
+    try:
+        code = proc.wait(10)
+    except subprocess.TimeoutExpired:
+        code = None
+    check("shutdown: the process then exits 0", code == 0, f"exit {code}, {time.time() - t_sig:.2f} s after SIGTERM")
+
+
+def run_shutdown_twice(base, proc):
+    """--shutdown-grace 30: a second signal exits at once, cutting the stream
+    (the control for the clean end above: no [DONE])."""
+    s = Stream(base, "/v1/completions", LONG)
+    running(base, 1)
+    t_sig = time.time()
+    proc.send_signal(signal.SIGTERM)
+    time.sleep(0.3)
+    proc.send_signal(signal.SIGINT)
+    try:
+        code = proc.wait(5)
+    except subprocess.TimeoutExpired:
+        code = None
+    s.ended.wait(5)
+    check("shutdown: a second signal exits at once (130), the stream is cut without [DONE]",
+          code == 130 and time.time() - t_sig < 3 and not s.done and not s.finish_reasons(),
+          f"exit {code}, done {s.done}, {time.time() - t_sig:.2f} s")
+
+
+def run_cors_any(base, proc):
+    s, hd, _ = raw(base, "GET", "/health", key=None)
+    check("CORS *: Access-Control-Allow-Origin * on every response", s == 200 and hd.get("access-control-allow-origin") == "*",
+          json.dumps(hd))
+    s, hd, _ = raw(base, "OPTIONS", "/tokenize", key=None, headers={"Origin": "http://any.example",
+                                                                    "Access-Control-Request-Method": "POST"})
+    check("CORS *: any origin's preflight is 204", s == 204 and hd.get("access-control-allow-origin") == "*", str(s))
+    s, hd, _ = raw(base, "POST", "/v1/completions", "{not json", headers={"Origin": "http://any.example"})
+    check("CORS *: an error carries it too", s == 400 and hd.get("access-control-allow-origin") == "*", str(s))
+    run_tokenize(base, 32768)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,6 @@
 //! spent getting its masks.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
@@ -133,7 +132,7 @@ fn main() {
                         logit_bias: Vec::new(),
                     };
                     let m = lark.map(|l| grammars.compile(l).expect("compile"));
-                    let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), Arc::new(AtomicBool::new(false)))
+                    let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), Arc::default())
                         .with_grammar(m);
                     let hooks: Box<dyn RequestHooks> = Box::new(hooks);
                     sc.submit_with(p, decode, Vec::new(), None, Vec::new(), Some(hooks)).expect("submit");

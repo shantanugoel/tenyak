@@ -14,7 +14,8 @@ Stages
            the bf16 ones on dequantised weights), unit tests, logprobcheck (prompt
            logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
            and tenyak-serve over HTTP (serve_e2e.py --tiny: timings, /metrics,
-           grammar masks, logprobs, logit_bias)
+           grammar masks, logprobs, logit_bias, /tokenize, --max-queue,
+           --request-timeout, graceful shutdown, CORS)
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid

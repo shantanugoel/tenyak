@@ -111,7 +111,8 @@ impl StreamDecoder {
         }
 
         // ---- otherwise hand out what is safe ---------------------------
-        let complete = utf8_prefix_len(&self.bytes);
+        // what was handed out is final: only the rest needs scanning
+        let complete = self.emitted + utf8_prefix_len(&self.bytes[self.emitted..]);
         let hold = self.holdback(complete);
         let end = complete - hold;
         let delta = self.take_delta(end);
@@ -225,33 +226,22 @@ impl StreamDecoder {
     }
 }
 
-/// The length of the longest prefix of `bytes` that is complete UTF-8.
+/// The length of the longest prefix of `bytes` that will not change as more
+/// bytes arrive: everything but an incomplete UTF-8 sequence at the end.  An
+/// invalid sequence is final (`from_utf8_lossy` writes it as U+FFFD), so it
+/// does not hold back what follows it.
 pub fn utf8_prefix_len(bytes: &[u8]) -> usize {
     let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let need = if b < 0x80 {
-            1
-        } else if b >> 5 == 0b110 {
-            2
-        } else if b >> 4 == 0b1110 {
-            3
-        } else if b >> 3 == 0b11110 {
-            4
-        } else {
-            1 // an invalid lead byte: treat it as a one-byte sequence
-        };
-        if i + need > bytes.len() {
-            break;
+    loop {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(_) => return bytes.len(),
+            Err(e) => match e.error_len() {
+                // a sequence cut off by the end: wait for the rest
+                None => return i + e.valid_up_to(),
+                Some(n) => i += e.valid_up_to() + n,
+            },
         }
-        // A continuation byte where a lead byte is expected makes the sequence
-        // invalid; from_utf8 will replace it, so stop before it.
-        if std::str::from_utf8(&bytes[i..i + need]).is_err() {
-            break;
-        }
-        i += need;
     }
-    i
 }
 
 #[cfg(test)]
@@ -380,5 +370,10 @@ mod tests {
         assert_eq!(utf8_prefix_len(b"ab\xC3\xA9"), 4);
         assert_eq!(utf8_prefix_len(b"abc"), 3);
         assert_eq!(utf8_prefix_len(b""), 0);
+        // an invalid sequence does not hold back what follows (it used to
+        // stop a stream's text for good)
+        assert_eq!(utf8_prefix_len(b"a\xC3Ab"), 4);
+        assert_eq!(utf8_prefix_len(b"\xFFab\xE2\x82"), 3);
+        assert_eq!(utf8_prefix_len(b"\x80\x80"), 2);
     }
 }

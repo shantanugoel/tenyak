@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -20,16 +20,44 @@ use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::{Engine, Scheduler};
 use tenyak_tokenizer::Tokenizer;
 
-use crate::generate::{GenEvent, GenerateRequest, ServeHooks};
-use crate::metrics::{Metrics, Outcome};
+use crate::generate::{EndedBy, Finish, GenEvent, GenerateRequest, ServeHooks, ServerEnd};
+use crate::metrics::{Metrics, Outcome, Rejection};
 
 enum Command {
     Submit {
         req: Box<GenerateRequest>,
-        reply: Sender<Result<u64, String>>,
+        reply: Sender<Result<u64, SubmitError>>,
     },
     Cancel(u64),
+    /// Graceful shutdown, once its grace has run out: cancel every request
+    /// and refuse new ones.
+    AbortAll,
     Shutdown,
+}
+
+/// Why the engine thread did not take a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    /// `--max-queue` requests are already waiting for a slot (HTTP 429).
+    QueueFull { waiting: usize, limit: usize },
+    /// The server is shutting down (HTTP 503).
+    ShuttingDown,
+    /// The scheduler refused it (a bad request: HTTP 400), or the engine
+    /// thread is gone.
+    Refused(String),
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SubmitError::QueueFull { waiting, limit } => write!(
+                f,
+                "the server is busy: the queue for a slot is full ({waiting} waiting, --max-queue {limit}); retry later"
+            ),
+            SubmitError::ShuttingDown => write!(f, "the server is shutting down"),
+            SubmitError::Refused(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 /// How to build the engine.  The engine thread does the building.
@@ -50,6 +78,12 @@ pub struct EngineConfig {
     /// `tenyak_engine::prefix::PrefixConfig`.
     pub prefix_min_split: usize,
     pub prefix_min_spacing: usize,
+    /// At most this many requests wait for a slot; more are refused
+    /// (`SubmitError::QueueFull`).  `None`: no bound.
+    pub max_queue: Option<usize>,
+    /// A request still unfinished this long after it arrived (queue plus
+    /// generation) is cancelled and ends with `Finish::Timeout`.
+    pub request_timeout: Option<Duration>,
 }
 
 /// What the engine thread reports back once it is up.
@@ -115,10 +149,14 @@ impl WorkerStats {
 /// What the engine thread keeps for each request it was handed.
 struct Active {
     events: Sender<GenEvent>,
-    /// Tells the request's hooks that a step failed under it.
-    failed: Arc<AtomicBool>,
+    /// Tells the request's hooks why the server ended it.
+    ended: Arc<EndedBy>,
     /// When its last token-emitting step ended (inter-token latency).
     last_emit: Option<Instant>,
+    /// When it reached the engine thread, and when `--request-timeout`
+    /// ends it.
+    submitted: Instant,
+    deadline: Option<Instant>,
 }
 
 /// A handle to the engine thread.  Dropping it stops the thread.
@@ -133,17 +171,23 @@ impl WorkerHandle {
     /// Hand a request to the engine thread and wait for its id.
     ///
     /// The request's `events` sender is where tokens come back.
-    pub fn submit(&self, req: GenerateRequest) -> Result<u64, String> {
+    pub fn submit(&self, req: GenerateRequest) -> Result<u64, SubmitError> {
         let (reply_tx, reply_rx) = channel();
         self.cmd
             .send(Command::Submit {
                 req: Box::new(req),
                 reply: reply_tx,
             })
-            .map_err(|_| "the engine thread has stopped".to_string())?;
+            .map_err(|_| SubmitError::Refused("the engine thread has stopped".into()))?;
         reply_rx
             .recv_timeout(Duration::from_secs(60))
-            .map_err(|_| "the engine thread did not answer".to_string())?
+            .map_err(|_| SubmitError::Refused("the engine thread did not answer".into()))?
+    }
+
+    /// Cancel every request, each ending with `Finish::Shutdown`, and refuse
+    /// any submitted later (graceful shutdown, after its grace).
+    pub fn abort_all(&self) {
+        let _ = self.cmd.send(Command::AbortAll);
     }
 
     /// Ask the engine to drop a request.  Returns immediately; the request's
@@ -197,7 +241,15 @@ pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, Str
             if ready_tx.send(Ok(info)).is_err() {
                 return;
             }
-            run(&mut sched, &cmd_rx, &tok, &stats_bg);
+            let mut w = Worker {
+                active: HashMap::new(),
+                tok,
+                stats: stats_bg,
+                max_queue: cfg.max_queue,
+                timeout: cfg.request_timeout,
+                closing: false,
+            };
+            w.run(&mut sched, &cmd_rx);
         })
         .map_err(|e| format!("could not spawn the engine thread: {e}"))?;
     let info = ready_rx
@@ -253,155 +305,223 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     Ok((sched, info))
 }
 
-fn run(
-    sched: &mut Scheduler,
-    cmd_rx: &Receiver<Command>,
-    tok: &Arc<Tokenizer>,
-    stats: &Arc<WorkerStats>,
-) {
-    let mut active: HashMap<u64, Active> = HashMap::new();
-    loop {
-        // ---- commands ---------------------------------------------------
+/// The engine thread's bookkeeping.
+struct Worker {
+    active: HashMap<u64, Active>,
+    tok: Arc<Tokenizer>,
+    stats: Arc<WorkerStats>,
+    max_queue: Option<usize>,
+    timeout: Option<Duration>,
+    /// Set by `AbortAll`: new requests are refused.
+    closing: bool,
+}
+
+impl Worker {
+    fn run(&mut self, sched: &mut Scheduler, cmd_rx: &Receiver<Command>) {
+        let stats = self.stats.clone();
         loop {
-            let cmd = match cmd_rx.try_recv() {
-                Ok(c) => c,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
-            };
-            if !handle(cmd, sched, &mut active, tok, stats) {
-                return;
-            }
-        }
-        stats.active.store(active.len(), Ordering::Relaxed);
-        publish(sched, stats);
-
-        // ---- generate ---------------------------------------------------
-        if sched.is_idle() {
-            match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(cmd) => {
-                    if !handle(cmd, sched, &mut active, tok, stats) {
-                        return;
-                    }
+            // ---- commands ---------------------------------------------------
+            loop {
+                let cmd = match cmd_rx.try_recv() {
+                    Ok(c) => c,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                };
+                if !self.handle(cmd, sched) {
+                    return;
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
             }
-            continue;
-        }
+            if self.timeout.is_some() {
+                self.expire(sched);
+            }
+            stats.active.store(self.active.len(), Ordering::Relaxed);
+            publish(sched, &stats);
 
-        match sched.step() {
-            Ok(report) => {
-                stats.steps.fetch_add(1, Ordering::Relaxed);
-                stats.rows.fetch_add(report.rows as u64, Ordering::Relaxed);
-                // Inter-token latency: per request, from one step that gave
-                // it tokens to the next (a speculative step's tokens arrive
-                // together, as in vLLM).  The step has already waited for the
-                // GPU to sample, so this clock read is the only cost.
-                if !report.emitted.is_empty() {
-                    let now = Instant::now();
-                    let m = &stats.metrics;
-                    m.generation_tokens.fetch_add(report.emitted.len() as u64, Ordering::Relaxed);
-                    let mut prev = None;
-                    for &(id, _) in &report.emitted {
-                        if prev == Some(id) {
-                            continue;
+            // ---- generate ---------------------------------------------------
+            if sched.is_idle() {
+                match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(cmd) => {
+                        if !self.handle(cmd, sched) {
+                            return;
                         }
-                        prev = Some(id);
-                        if let Some(a) = active.get_mut(&id) {
-                            if let Some(t) = a.last_emit.replace(now) {
-                                if t != now {
-                                    m.itl.observe(now.duration_since(t).as_secs_f64());
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            }
+
+            match sched.step() {
+                Ok(report) => {
+                    stats.steps.fetch_add(1, Ordering::Relaxed);
+                    stats.rows.fetch_add(report.rows as u64, Ordering::Relaxed);
+                    // Inter-token latency: per request, from one step that gave
+                    // it tokens to the next (a speculative step's tokens arrive
+                    // together, as in vLLM).  The step has already waited for the
+                    // GPU to sample, so this clock read is the only cost.
+                    if !report.emitted.is_empty() {
+                        let now = Instant::now();
+                        let m = &stats.metrics;
+                        m.generation_tokens.fetch_add(report.emitted.len() as u64, Ordering::Relaxed);
+                        let mut prev = None;
+                        for &(id, _) in &report.emitted {
+                            if prev == Some(id) {
+                                continue;
+                            }
+                            prev = Some(id);
+                            if let Some(a) = self.active.get_mut(&id) {
+                                if let Some(t) = a.last_emit.replace(now) {
+                                    if t != now {
+                                        m.itl.observe(now.duration_since(t).as_secs_f64());
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                for id in report.finished {
-                    active.remove(&id);
-                }
-                publish(sched, stats);
-            }
-            Err(e) => {
-                // A step failed.  Everything live is failed and dropped: a
-                // scheduler whose state we cannot reason about must not keep
-                // producing tokens.
-                stats.failed.fetch_add(1, Ordering::Relaxed);
-                let ids: Vec<u64> = active.keys().copied().collect();
-                for id in ids {
-                    if let Some(a) = active.remove(&id) {
-                        a.failed.store(true, Ordering::Relaxed);
-                        let _ = a.events.send(GenEvent::Failed {
-                            message: e.clone(),
-                        });
+                    for id in report.finished {
+                        self.active.remove(&id);
                     }
-                    sched.cancel(id);
-                    // a request that held a slot is accounted by its hooks
-                    // when it is reaped; one that did not never will be
-                    if !sched.is_active(id) {
-                        stats.metrics.finished(Outcome::Error);
-                    }
+                    publish(sched, &stats);
                 }
-                // Reap the cancelled sequences so their slots come back.
-                let _ = sched.step();
+                Err(e) => {
+                    // A step failed.  Everything live is failed and dropped: a
+                    // scheduler whose state we cannot reason about must not keep
+                    // producing tokens.
+                    stats.failed.fetch_add(1, Ordering::Relaxed);
+                    let ids: Vec<u64> = self.active.keys().copied().collect();
+                    for id in ids {
+                        if let Some(a) = self.active.remove(&id) {
+                            a.ended.set(ServerEnd::Failed);
+                            let _ = a.events.send(GenEvent::Failed {
+                                message: e.clone(),
+                            });
+                        }
+                        sched.cancel(id);
+                        // a request that held a slot is accounted by its hooks
+                        // when it is reaped; one that did not never will be
+                        if !sched.is_active(id) {
+                            stats.metrics.finished(Outcome::Error);
+                        }
+                    }
+                    // Reap the cancelled sequences so their slots come back.
+                    let _ = sched.step();
+                }
             }
         }
     }
-}
 
-/// Returns `false` when the thread should stop.
-fn handle(
-    cmd: Command,
-    sched: &mut Scheduler,
-    active: &mut HashMap<u64, Active>,
-    tok: &Arc<Tokenizer>,
-    stats: &Arc<WorkerStats>,
-) -> bool {
-    match cmd {
-        Command::Submit { mut req, reply } => {
-            let events = req.events.clone();
-            let failed = Arc::new(AtomicBool::new(false));
-            let grammar = req.grammar.take();
-            let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), failed.clone()).with_grammar(grammar);
-            let outcome = sched.submit_with(
-                req.tokens,
-                req.max_new_tokens,
-                req.images,
-                req.image_token_id,
-                req.cache_points.clone(),
-                Some(Box::new(hooks)),
-            );
-            match outcome {
-                Ok(id) => {
-                    active.insert(id, Active { events, failed, last_emit: None });
-                    let _ = reply.send(Ok(id));
+    /// Returns `false` when the thread should stop.
+    fn handle(&mut self, cmd: Command, sched: &mut Scheduler) -> bool {
+        let stats = self.stats.clone();
+        match cmd {
+            Command::Submit { mut req, reply } => {
+                if self.closing {
+                    stats.metrics.rejected(Rejection::Draining);
+                    let _ = reply.send(Err(SubmitError::ShuttingDown));
+                    return true;
                 }
-                Err(e) => {
-                    stats.failed.fetch_add(1, Ordering::Relaxed);
-                    let _ = events.send(GenEvent::Failed {
-                        message: e.clone(),
-                    });
-                    let _ = reply.send(Err(e));
+                if let Some(limit) = self.max_queue {
+                    // Requests that will have to wait for a slot, this one
+                    // included: the queued ones beyond the free slots.
+                    let free = sched.engine().state.slots.saturating_sub(sched.running());
+                    let waiting = sched.waiting();
+                    if waiting + 1 > limit + free {
+                        stats.metrics.rejected(Rejection::QueueFull);
+                        let _ = reply.send(Err(SubmitError::QueueFull { waiting: waiting.saturating_sub(free), limit }));
+                        return true;
+                    }
                 }
+                let events = req.events.clone();
+                let ended = Arc::new(EndedBy::default());
+                let grammar = req.grammar.take();
+                let deadline = self.timeout.map(|t| req.arrived + t);
+                let hooks = ServeHooks::new(self.tok.clone(), &req, stats.clone(), ended.clone()).with_grammar(grammar);
+                let outcome = sched.submit_with(
+                    req.tokens,
+                    req.max_new_tokens,
+                    req.images,
+                    req.image_token_id,
+                    req.cache_points.clone(),
+                    Some(Box::new(hooks)),
+                );
+                match outcome {
+                    Ok(id) => {
+                        self.active.insert(id, Active { events, ended, last_emit: None, submitted: Instant::now(), deadline });
+                        let _ = reply.send(Ok(id));
+                    }
+                    Err(e) => {
+                        stats.failed.fetch_add(1, Ordering::Relaxed);
+                        let _ = events.send(GenEvent::Failed {
+                            message: e.clone(),
+                        });
+                        let _ = reply.send(Err(SubmitError::Refused(e)));
+                    }
+                }
+                true
             }
-            true
-        }
-        Command::Cancel(id) => {
-            let was_active = sched.cancel(id);
-            // A request cancelled while it was still queued never reached a
-            // slot, so its hooks were dropped with the queue entry and nothing
-            // will send a terminal event.  Say so here, or the HTTP thread
-            // waits for a token that will never come.
-            if was_active && !sched.is_active(id) {
-                if let Some(a) = active.remove(&id) {
-                    stats.metrics.finished(Outcome::Abort);
-                    let _ = a.events.send(GenEvent::Failed {
-                        message: "the request was cancelled before it reached the engine".into(),
-                    });
+            Command::Cancel(id) => {
+                let was_active = sched.cancel(id);
+                // A request cancelled while it was still queued never reached a
+                // slot, so its hooks were dropped with the queue entry and nothing
+                // will send a terminal event.  Say so here, or the HTTP thread
+                // waits for a token that will never come.
+                if was_active && !sched.is_active(id) {
+                    if let Some(a) = self.active.remove(&id) {
+                        stats.metrics.finished(Outcome::Abort);
+                        let _ = a.events.send(GenEvent::Failed {
+                            message: "the request was cancelled before it reached the engine".into(),
+                        });
+                    }
                 }
+                true
             }
-            true
+            Command::AbortAll => {
+                self.closing = true;
+                let ids: Vec<u64> = self.active.keys().copied().collect();
+                for id in ids {
+                    self.end(id, ServerEnd::Shutdown, sched);
+                }
+                true
+            }
+            Command::Shutdown => false,
         }
-        Command::Shutdown => false,
+    }
+
+    /// End the requests whose `--request-timeout` has run out.
+    fn expire(&mut self, sched: &mut Scheduler) {
+        let now = Instant::now();
+        let due: Vec<u64> = self
+            .active
+            .iter()
+            .filter(|(_, a)| a.deadline.is_some_and(|d| now >= d))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in due {
+            self.end(id, ServerEnd::Timeout, sched);
+        }
+    }
+
+    /// Cancel `id` on the server's behalf.  One holding a slot is reaped at
+    /// the next step and its hooks send `Done` with the matching finish; one
+    /// still queued is answered here.
+    fn end(&mut self, id: u64, why: ServerEnd, sched: &mut Scheduler) {
+        let Some(a) = self.active.get_mut(&id) else {
+            return;
+        };
+        // once is enough: the scheduler reaps it at the next step
+        a.deadline = None;
+        a.ended.set(why);
+        let (finish, outcome) = match why {
+            ServerEnd::Timeout => (Finish::Timeout, Outcome::Timeout),
+            ServerEnd::Shutdown => (Finish::Shutdown, Outcome::Abort),
+            ServerEnd::Failed => (Finish::Cancelled, Outcome::Error),
+        };
+        if sched.cancel(id) && !sched.is_active(id) {
+            let a = self.active.remove(&id).expect("present");
+            self.stats.metrics.finished(outcome);
+            let queue_ms = a.submitted.elapsed().as_secs_f64() * 1e3;
+            let _ = a.events.send(GenEvent::ended_in_queue(finish, queue_ms));
+        }
     }
 }
 

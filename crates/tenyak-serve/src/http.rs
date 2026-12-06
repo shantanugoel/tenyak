@@ -13,11 +13,16 @@
 //! Threading: one thread per connection, capped.  The cap exists so a stuck
 //! client cannot fork-bomb the process; the engine thread is the bottleneck, not
 //! these.
+//!
+//! CORS ([`Cors`]) is handled here, below the API: `OPTIONS` preflights are
+//! answered without reaching the handler (or its API key check), and every
+//! response on a connection, SSE and errors included, carries the
+//! `Access-Control-*` headers for the request's `Origin`.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,6 +100,81 @@ impl Response {
             body: body.into().into_bytes(),
         }
     }
+
+    pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+/// `--cors-origin`: which browser origins may call the server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cors {
+    /// `*`: any origin.
+    pub any: bool,
+    /// Exact origins (`scheme://host[:port]`), compared case-insensitively.
+    pub origins: Vec<String>,
+}
+
+impl Cors {
+    /// From the flag's values: each an origin, `*`, or a comma-separated
+    /// list of them.  `None` when none were given.
+    pub fn parse(values: &[String]) -> Result<Option<Cors>, String> {
+        let mut c = Cors::default();
+        for item in values.iter().flat_map(|v| v.split(',')) {
+            let o = item.trim().trim_end_matches('/');
+            if o.is_empty() {
+                continue;
+            }
+            if o == "*" {
+                c.any = true;
+            } else if o.contains("://") && !o[o.find("://").unwrap_or(0) + 3..].contains('/') {
+                c.origins.push(o.to_ascii_lowercase());
+            } else {
+                return Err(format!("--cors-origin {o:?}: an origin is scheme://host[:port] (or *)"));
+            }
+        }
+        Ok((c.any || !c.origins.is_empty()).then_some(c))
+    }
+
+    fn allows(&self, origin: &str) -> bool {
+        self.any || self.origins.iter().any(|o| o.eq_ignore_ascii_case(origin))
+    }
+
+    /// The headers every response to a request from `origin` carries.
+    pub fn headers(&self, origin: Option<&str>) -> Vec<(String, String)> {
+        let mut h = Vec::new();
+        if self.any {
+            h.push(("Access-Control-Allow-Origin".into(), "*".into()));
+        } else {
+            // the answer depends on the request's Origin: caches must know
+            h.push(("Vary".into(), "Origin".into()));
+            match origin {
+                Some(o) if self.allows(o) => h.push(("Access-Control-Allow-Origin".into(), o.to_string())),
+                _ => return h,
+            }
+        }
+        h.push(("Access-Control-Expose-Headers".into(), "Retry-After".into()));
+        h
+    }
+
+    /// The answer to an `OPTIONS` request: 204 with what the preflight asked
+    /// for, or 403 for an origin that is not allowed.
+    pub fn preflight(&self, req: &Request) -> Response {
+        let origin = req.header("origin");
+        if !origin.is_some_and(|o| self.allows(o)) && !self.any {
+            return Response::text(403, "origin not allowed\n");
+        }
+        let mut r = Response { status: 204, headers: Vec::new(), body: Vec::new() };
+        r.headers.push(("Access-Control-Allow-Methods".into(), "GET, POST, OPTIONS".into()));
+        let asked = req.header("access-control-request-headers").map(str::trim).filter(|h| !h.is_empty());
+        r.headers.push((
+            "Access-Control-Allow-Headers".into(),
+            asked.unwrap_or("Authorization, Content-Type, X-API-Key").to_string(),
+        ));
+        r.headers.push(("Access-Control-Max-Age".into(), "600".into()));
+        r
+    }
 }
 
 pub fn status_text(status: u16) -> &'static str {
@@ -126,6 +206,8 @@ pub struct Conn {
     buf: Vec<u8>,
     keep_alive: bool,
     closed: bool,
+    /// Added to every response to the current request (CORS).
+    extra: Vec<(String, String)>,
 }
 
 impl Conn {
@@ -135,6 +217,20 @@ impl Conn {
             buf: Vec::with_capacity(8192),
             keep_alive: true,
             closed: false,
+            extra: Vec::new(),
+        }
+    }
+
+    /// Close the connection after the current response.
+    pub fn close_after(&mut self) {
+        self.keep_alive = false;
+    }
+
+    fn connection_header(&self) -> &'static str {
+        if self.keep_alive {
+            "Connection: keep-alive\r\n\r\n"
+        } else {
+            "Connection: close\r\n\r\n"
         }
     }
 
@@ -257,14 +353,10 @@ impl Conn {
             status_text(resp.status),
             resp.body.len()
         );
-        for (k, v) in &resp.headers {
+        for (k, v) in resp.headers.iter().chain(&self.extra) {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
-        head.push_str(if self.keep_alive {
-            "Connection: keep-alive\r\n\r\n"
-        } else {
-            "Connection: close\r\n\r\n"
-        });
+        head.push_str(self.connection_header());
         self.stream.write_all(head.as_bytes())?;
         self.stream.write_all(&resp.body)?;
         self.stream.flush()
@@ -278,10 +370,10 @@ impl Conn {
             status,
             status_text(status)
         );
-        for (k, v) in &headers {
+        for (k, v) in headers.iter().chain(&self.extra) {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
-        head.push_str("Connection: keep-alive\r\n\r\n");
+        head.push_str(self.connection_header());
         self.stream.write_all(head.as_bytes())?;
         self.stream.flush()
     }
@@ -357,6 +449,8 @@ pub trait Handler: Send + Sync + 'static {
 pub struct Server {
     listener: TcpListener,
     max_conns: usize,
+    cors: Option<Arc<Cors>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -365,36 +459,60 @@ impl Server {
         Ok(Server {
             listener,
             max_conns,
+            cors: None,
+            stop: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn with_cors(mut self, cors: Option<Cors>) -> Self {
+        self.cors = cors.map(Arc::new);
+        self
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
 
-    /// Accept forever, one thread per connection.
+    /// Setting this makes [`Server::serve`] return (within ~100 ms).
+    /// Connections already open are left to their threads.
+    pub fn stop_handle(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    /// Accept until stopped, one thread per connection.
     pub fn serve<H: Handler>(self, handler: Arc<H>) -> io::Result<()> {
         let live = Arc::new(AtomicUsize::new(0));
-        for stream in self.listener.incoming() {
-            let stream = match stream {
-                Ok(s) => s,
+        self.listener.set_nonblocking(true)?;
+        let fd = self.listener.as_raw_fd();
+        while !self.stop.load(Ordering::SeqCst) {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd, for the duration of the call.
+            if unsafe { libc::poll(&mut pfd, 1, 100) } <= 0 {
+                continue;
+            }
+            let stream = match self.listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     eprintln!("accept failed: {e}");
                     continue;
                 }
             };
+            let _ = stream.set_nonblocking(false);
             if live.load(Ordering::Relaxed) >= self.max_conns {
                 let mut conn = Conn::new(stream);
+                conn.extra = self.cors.as_ref().map(|c| c.headers(None)).unwrap_or_default();
                 let _ = conn.send(&Response::text(503, "too many connections\n"));
                 continue;
             }
             live.fetch_add(1, Ordering::Relaxed);
             let slot = live.clone();
             let handler = handler.clone();
+            let cors = self.cors.clone();
             let spawned = std::thread::Builder::new()
                 .name("tenyak-http".into())
                 .spawn(move || {
-                    serve_conn(stream, handler);
+                    serve_conn(stream, handler, cors.as_deref());
                     slot.fetch_sub(1, Ordering::Relaxed);
                 });
             if let Err(e) = spawned {
@@ -406,11 +524,13 @@ impl Server {
     }
 }
 
-fn serve_conn<H: Handler>(stream: TcpStream, handler: Arc<H>) {
+fn serve_conn<H: Handler>(stream: TcpStream, handler: Arc<H>, cors: Option<&Cors>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
     let mut conn = Conn::new(stream);
     loop {
+        // a request that does not parse has no Origin to answer to
+        conn.extra = cors.map(|c| c.headers(None)).unwrap_or_default();
         let req = match conn.read_request() {
             Ok(Some(r)) => r,
             Ok(None) => return,
@@ -426,7 +546,18 @@ fn serve_conn<H: Handler>(stream: TcpStream, handler: Arc<H>) {
             }
         };
         let keep = req.wants_keep_alive();
-        if let Err(e) = handler.handle(&req, &mut conn) {
+        let handled = match cors {
+            Some(c) => {
+                conn.extra = c.headers(req.header("origin"));
+                if req.method == "OPTIONS" {
+                    conn.send(&c.preflight(&req))
+                } else {
+                    handler.handle(&req, &mut conn)
+                }
+            }
+            None => handler.handle(&req, &mut conn),
+        };
+        if let Err(e) = handled {
             // A write failed: the client is gone or the socket is broken.
             if e.kind() != io::ErrorKind::BrokenPipe && e.kind() != io::ErrorKind::ConnectionReset
             {
@@ -436,6 +567,34 @@ fn serve_conn<H: Handler>(stream: TcpStream, handler: Arc<H>) {
         }
         if !keep || !conn.wants_keep_alive() {
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cors(v: &[&str]) -> Cors {
+        Cors::parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap().unwrap()
+    }
+
+    fn get<'a>(h: &'a [(String, String)], k: &str) -> Option<&'a str> {
+        h.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn cors_origins_parse_and_match() {
+        assert_eq!(Cors::parse(&[]).unwrap(), None);
+        let c = cors(&["http://a.example", "https://b.example:8443/,http://c.example"]);
+        assert_eq!(c.origins.len(), 3);
+        assert_eq!(get(&c.headers(Some("https://B.example:8443")), "access-control-allow-origin"), Some("https://B.example:8443"));
+        assert_eq!(get(&c.headers(Some("http://d.example")), "access-control-allow-origin"), None);
+        assert_eq!(get(&c.headers(None), "vary"), Some("Origin"));
+        let any = cors(&["*"]);
+        assert_eq!(get(&any.headers(None), "access-control-allow-origin"), Some("*"));
+        for bad in ["a.example", "http://a.example/path"] {
+            assert!(Cors::parse(&[bad.to_string()]).is_err(), "{bad}");
         }
     }
 }

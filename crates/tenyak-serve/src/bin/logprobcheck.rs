@@ -42,7 +42,6 @@
 //!   logprobs a decode step.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
@@ -130,7 +129,7 @@ impl Ctx {
         req.prompt_logprobs = a.prompt_logprobs;
         req.logprobs_mode = a.mode;
         req.logit_bias = a.bias.clone();
-        let hooks = ServeHooks::new(self.tok.clone(), &req, self.stats.clone(), Arc::new(AtomicBool::new(false)));
+        let hooks = ServeHooks::new(self.tok.clone(), &req, self.stats.clone(), Arc::default());
         let hooks: Box<dyn RequestHooks> = Box::new(hooks);
         sc.submit_with(a.tokens.clone(), a.max_new, Vec::new(), None, Vec::new(), Some(hooks)).expect("submit");
         rx

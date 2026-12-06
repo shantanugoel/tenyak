@@ -14,7 +14,8 @@ crates/tenyak-serve
 ├── src/generate.rs   one request's state, as scheduler hooks
 ├── src/worker.rs     the thread that owns the Scheduler
 ├── src/metrics.rs    what GET /metrics exports (Prometheus text)
-├── src/http.rs       a hand-rolled HTTP/1.1 server
+├── src/signals.rs    SIGTERM/SIGINT via sigwait, for the graceful shutdown
+├── src/http.rs       a hand-rolled HTTP/1.1 server (and CORS)
 ├── src/api.rs        the OpenAI request/response shapes
 └── src/bin/          tenyak-serve, samplerbench, mktinytok, servecheck, videoproccheck,
                       logprobcheck
@@ -50,6 +51,10 @@ cargo test  --release -p tenyak-serve
 | `--default-max-tokens N` | the rest of the context | when a request does not say |
 | `--max-max-tokens N` | none | above this a request is refused, not clamped |
 | `--max-conns N` | 64 | concurrent connections |
+| `--max-queue N` | none | at most N requests wait for a slot; more get 429 with `Retry-After: 1` (see "Queue, timeouts, shutdown") |
+| `--request-timeout S` | none | end a request S seconds after it arrived (queue + generation): a stream gets an error event, a non-streamed request a 504 |
+| `--shutdown-grace S` | 30 | on SIGTERM/SIGINT, running requests get up to S seconds to finish before they are cancelled |
+| `--cors-origin ORIGIN` | none | allow browser calls from `scheme://host[:port]`, or `*`; repeatable or comma-separated |
 | `--no-prefix-cache` | | prefill every prompt from scratch (see "Prefix cache") |
 | `--prefix-checkpoints N` | 4 | recurrent-state snapshots in the pool per slot (one pool of N × `--slots`), 61.6 MiB each; 0 keeps only each slot's live end |
 | `--prefix-min-split N` | 2048 | a chat message boundary is snapshotted only N+ tokens past the previous cache point (each costs a miss ~0.25 s of TTFT) |
@@ -71,12 +76,13 @@ weights are mapped; the first token also pays the cold weight stream.
 
 ### Endpoints
 
-* `GET /health` — `{status, model, active_requests, running_requests,
-  waiting_requests, steps, rows, failed_requests, prefix_cache: {enabled, hits,
-  misses, cached_tokens, prompt_tokens, copies, copied_tokens, waits}}`
-  (`active` = running + waiting; `copies`: hits whose state was copied from
-  another slot, included in `hits`; `waits`: requests that waited for a
-  running prefill to reach a cache point they share)
+* `GET /health` — `{status, model, max_queue, active_requests,
+  running_requests, waiting_requests, steps, rows, failed_requests,
+  prefix_cache: {enabled, hits, misses, cached_tokens, prompt_tokens, copies,
+  copied_tokens, waits}}` (`active` = running + waiting; `copies`: hits whose
+  state was copied from another slot, included in `hits`; `waits`: requests
+  that waited for a running prefill to reach a cache point they share).
+  `status` is `ok` (200), or `draining` with a 503 once a shutdown has begun
 * `GET /metrics` — Prometheus text format, vLLM's metric names (see "Timings
   and metrics")
 * `GET /v1/models`
@@ -86,6 +92,8 @@ weights are mapped; the first token also pays the cold weight stream.
   files
 * `POST /v1/completions` — a string prompt, an array of token ids, or a list
   of either (one choice per prompt, `index` in order; not with `stream`)
+* `POST /tokenize`, `POST /detokenize` (also under `/v1/`) — vLLM's shapes
+  (see "Tokenize")
 
 Honoured: `temperature`, `top_p`, `top_k` (`-1` or `0` = off), `min_p`,
 `max_tokens` / `max_completion_tokens`, `min_tokens`, `stop` (string or
@@ -127,6 +135,77 @@ true`, a `logit_bias` id outside the vocabulary or bias outside [-100, 100],
 schema the grammar compiler cannot handle, `suffix`, `ignore_eos:
 true`, `mm_processor_kwargs.do_sample_frames: false`, and a `max_tokens` above
 the server's limit or the context.  Their no-op values are accepted.
+
+### Tokenize
+
+`POST /tokenize` counts what a generation request would feed the engine:
+
+* `{"prompt": "text"}` — the tokens `/v1/completions` makes of that text
+  (control tokens written in the text stay text, as there).
+* `{"messages": [...]}` — the tokens `/v1/chat/completions` makes of that
+  conversation, with the same template options: `tools`, `tool_choice`
+  (`none` hides the tools), `reasoning_effort`, `enable_thinking`,
+  `preserve_thinking`, `chat_template_kwargs`, `reasoning`, and image and
+  video parts (fetched, processed and expanded into their placeholder runs,
+  so an image costs here what it costs there; `mm_processor_kwargs` too).
+  Plus vLLM's `add_generation_prompt` (default `true`; `false` drops the
+  assistant prompt). `continue_final_message` and a custom `chat_template`
+  are refused (400), as the chat endpoint has neither.
+* `add_special_tokens` is accepted and changes nothing: this tokenizer adds
+  no BOS or EOS. `return_token_strs: true` adds `token_strs`, each token's
+  text (`bytes:\xNN` for one that is not UTF-8 on its own).
+
+The answer is `{"count", "max_model_len", "tokens", "token_strs"}`
+(`token_strs` is `null` unless asked for).  `POST /detokenize` takes
+`{"tokens": [ids]}` and answers `{"prompt": text}`, control tokens written
+out; an id outside the vocabulary is a 400.  Both need the API key when one
+is set.  (vLLM checks its key only under `/v1`, `/v2` and a few other
+prefixes, so its `/tokenize` is open; here only `/health` and `/metrics` are
+open, since a tokenize request can make the server fetch and decode media.)
+
+### Queue, timeouts, shutdown
+
+* **`--max-queue N`.** What is counted is requests waiting for a slot: those
+  the engine thread has accepted that do not hold one yet, i.e. `/health`'s
+  `waiting_requests` and `vllm:num_requests_waiting`.  A request is refused
+  when, counting it, more than `N` would wait beyond the free slots, so with
+  `--slots 4 --max-queue 2` the 7th concurrent request gets
+  `429 {"error": {"type": "rate_limit_exceeded"}}` with `Retry-After: 1`,
+  streamed or not (before any SSE starts).  Requests still being tokenised or
+  having their media fetched are not counted.  Refusals are counted in
+  `tenyak:request_rejected_total{reason="queue_full"}`; they never reached
+  the engine, so they are not in `vllm:request_success_total`.
+* **`--request-timeout S`** (fractions allowed) counts from the moment the
+  HTTP layer received the request, so queueing, media fetching, prefill and
+  decoding all count.  The engine thread checks deadlines once per step,
+  cancels the request and frees its slot.  A stream then ends with
+  `data: {"error": {"type": "timeout_error", "code": "request_timeout",
+  "message": "... (N tokens generated)"}}` and `data: [DONE]` (the usage
+  chunk in between with `stream_options.include_usage`); a non-streamed
+  request gets a `504` with the same error.  `/metrics` counts it as
+  `vllm:request_success_total{finished_reason="timeout"}`, its own label
+  (vLLM has no request timeout; dashboards that sum the counter count it).
+* **Graceful shutdown.** On the first `SIGTERM` or `SIGINT` the server stops
+  taking generation requests (they get `503` with `Retry-After: 5`, counted
+  as `tenyak:request_rejected_total{reason="draining"}`), `/health` answers
+  `503` with `status: "draining"` so load balancers take it out, and every
+  response closes its connection.  The listener stays open so health checks
+  get that answer; `/metrics`, `/v1/models` and `/tokenize` still work.
+  Requests in flight get `--shutdown-grace` seconds to finish; whatever is
+  left is then cancelled: a stream gets a final chunk with `finish_reason:
+  "abort"`, `usage` and `timings`, then `[DONE]`; a non-streamed request a
+  `503`.  They count as `finished_reason="abort"`.  The process then exits
+  0.  A second signal exits at once (128 + the signal: 130 for SIGINT, 143
+  for SIGTERM) without finishing anything.  A signal while the engine is
+  still loading exits at once.
+* **CORS.** `--cors-origin` lists the origins allowed (`*` for any).  An
+  `OPTIONS` preflight is answered `204` without an API key
+  (`Access-Control-Allow-Methods: GET, POST, OPTIONS`, the asked-for
+  `Access-Control-Allow-Headers`, `Max-Age 600`), or `403` for an origin not
+  listed.  Every response to a listed origin, SSE streams and errors
+  included, carries `Access-Control-Allow-Origin` (the origin itself, with
+  `Vary: Origin`, or `*`) and `Access-Control-Expose-Headers: Retry-After`.
+  Without the flag no CORS header is sent and `OPTIONS` is not answered.
 
 ### Logprobs
 
@@ -328,7 +407,8 @@ built for vLLM work unchanged; every sample has a `model_name` label (the
 | `tenyak:prefix_cache_copies_total` | counter | prefix-cache hits whose state was copied from another slot (requests; their tokens are in `vllm:prefix_cache_hits_total`) |
 | `vllm:prompt_tokens_total` | counter | prompt tokens, cached ones included, counted when a request's prefill is done |
 | `vllm:generation_tokens_total` | counter | generated tokens |
-| `vllm:request_success_total{finished_reason}` | counter | finished requests: `stop`, `length`, `abort` (client went away or cancelled), `error` (a step failed) |
+| `vllm:request_success_total{finished_reason}` | counter | finished requests: `stop`, `length`, `abort` (client went away, or cancelled by a shutdown), `error` (a step failed), `timeout` (`--request-timeout`) |
+| `tenyak:request_rejected_total{reason}` | counter | requests turned away before the engine took them: `queue_full` (429), `draining` (503) |
 | `vllm:spec_decode_num_drafts_total`, `..._num_draft_tokens_total`, `..._num_accepted_tokens_total` | counter | draft proposals (one per request per speculative step with a draft), draft tokens verified, accepted |
 | `vllm:prefix_cache_queries_total`, `vllm:prefix_cache_hits_total` | counter | prompt tokens looked up in the prefix cache, and reused (tokens, as vLLM counts) |
 | `vllm:time_to_first_token_seconds` | histogram | arrival to first token |
@@ -375,8 +455,23 @@ never be given control tokens as single ids.  The chat template's
 inside the embedding table, and the control-token paths are covered instead by
 `src/stop.rs`'s tests against the real tokenizer.
 
-`tools/run-serve-check.sh` drives the whole surface with curl and records the
-transcript to `tmp/logs/serve-transcript.log`.
+`tools/serve_e2e.py --tiny` (part of `tools/gate fast`; `tools/run-serve-check.sh`
+runs it under the GPU lease) drives the whole surface over HTTP on
+`tools/oracle/tiny-model-mtp`: every endpoint and the ways each must fail,
+streaming, keep-alive, a client hanging up mid-stream (the engine stops
+stepping), timings and `/metrics`, structured outputs and logprobs, then
+servers of their own for `/tokenize` (counts equal to the chat and
+completions endpoints' `prompt_tokens` under tools and thinking options),
+`--max-queue` (a 429 while `/health` and `/metrics` show the queue full;
+control: without it the same requests queue), `--request-timeout` (a stream
+ends with the error event, a non-streamed request with a 504, the slot comes
+back; a request past its deadline in the queue never takes one; control:
+without it the request runs on), `SIGTERM` with three requests in flight (one
+finishes, a stream ends with `finish_reason: "abort"` and `[DONE]` at the
+grace, a non-streamed one gets 503, new ones 503, `/health` draining, exit 0;
+control: a second signal cuts the stream, exit 130), and CORS (preflights,
+headers on SSE, 401, 404 and 429 answers, none for an unlisted origin or
+without the flag).
 
 `servecheck` covers what a transcript cannot reach — the scheduler's own new API:
 
