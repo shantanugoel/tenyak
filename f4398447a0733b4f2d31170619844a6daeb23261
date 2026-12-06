@@ -1,0 +1,124 @@
+# gate PASS: f4398447a
+2026-12-06T19:23:26, 40.5 min, stages: fast cpu correct exact fp8 perf
+
+| stage | check | result | detail |
+|---|---|---|---|
+| build | cargo build --release | pass | ok |
+| fast | opstest | pass | 20 checks, 0 failed |
+| fast | pletest | pass | all PLE checks passed |
+| fast | stagecheck | pass | stage checks passed |
+| fast | batchcheck | pass | batchcheck: PASS (1862 tensors, 3 error paths rejected) |
+| fast | schedcheck tiny | pass | schedcheck: PASS |
+| fast | decodecheck | pass | exactly the 3 known failures |
+| fast | forwardcheck tiny | pass | 68 checks, all passed |
+| fast | mtpcheck tiny | pass | 23 checks, all passed |
+| fast | schedcheck tiny MTP | pass | schedcheck: PASS |
+| fast | prefixcheck tiny | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 52.0 MiB mapped in 8.77 ms |
+| fast | prefixcheck tiny pooled KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny pooled KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | logprobcheck tiny | pass | MTP k=3: tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true]; 87 draft tok |
+| fast | serve_e2e tiny | pass | promtool check metrics |
+| fast | nvfp4test | pass | 82 checks, 0 failed |
+| fast | forwardcheck tiny per-expert | pass | 68 checks, all passed |
+| fast | moefp8check | pass | moefp8check: PASS |
+| fast | kvqcheck | pass | 12 negative controls caught |
+| fast | schedcheck tiny MTP, fp8 KV | pass | schedcheck: PASS |
+| fast | prefixcheck tiny pooled, fp8 KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny, fp8 KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny, fp8 KV | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 52.0 MiB mapped in 4.34 ms |
+| fast | schedcheck tiny MTP, nvfp4 KV | pass | schedcheck: PASS |
+| fast | prefixcheck tiny pooled, nvfp4 KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny, nvfp4 KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny, nvfp4 KV | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 56.0 MiB mapped in 4.35 ms |
+| fast | clippy warning-free | pass | no warnings |
+| fast | unit tests | pass | 94 passed |
+| cpu | imgproccheck | pass | RESULT: PASS |
+| cpu | jpegcheck | pass | 231 files: 231 identical to PIL |
+| cpu | decoder fuzz | pass | fuzz: 14211 decoded, 18789 refused, 0 panics |
+| cpu | videoproccheck | pass | videoproccheck: 11 cases, 0 failure(s); 4/4 negative controls caught |
+| cpu | grammarcheck | pass | all cases: 411 masks, mean 95 us (p90 30, max 2313) |
+| correct | forwardcheck | pass | 653 checks, all passed |
+| correct | mtpcheck | pass | 23 checks, all passed |
+| correct | graphcheck | pass | graphcheck: PASS |
+| correct | servecheck | pass | servecheck: PASS |
+| correct | schedcheck spec MTP | pass | schedcheck: PASS |
+| correct | structcheck MTP | pass | CONTROL: rows of a verify masked from the step's starting state differ from plain decoding: 4 of 4 requests di |
+| correct | logprobcheck MTP | pass | MTP k=3: tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true]; 163 draft to |
+| correct | schedcheck spec DFlash2 | pass | schedcheck: PASS |
+| correct | structcheck DFlash2 | pass | CONTROL: rows of a verify masked from the step's starting state differ from plain decoding: 4 of 4 requests di |
+| correct | logprobcheck DFlash2 | pass | DFlash2 (default k): tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true];  |
+| correct | prefixcheck | pass | 8 hits checked against cold references |
+| correct | forkcheck | pass | DFlash2: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain (17 + 32 speculative steps) |
+| correct | kvpoolcheck | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 286.0 MiB mapped in 46.04 ms |
+| correct | visioncheck | pass | rejected (ok) |
+| correct | visionfwd | pass | 300 of 300 |
+| correct | mmcheck vs HF | pass | greedy: 48 tokens identical to HF |
+| correct | mmcheck logit drift | pass | mean |dlogit| 0.5048 (max 0.55) |
+| correct | mmcheck --spec MTP | pass | 131 drafts accepted |
+| correct | mmcheck --spec DFlash2 | pass | 169 drafts accepted |
+| correct | mmcheck video rotary rows | pass | rotary rows: 91 text rows, 0 off upstream's position; 1100 image rows, 0 whose |
+| correct | mmcheck video logit drift | pass | mean |dlogit| 0.4646 (max 0.55); greedy: DIFFERS at token 28 of 48: ours 681 HF 553; forced: 18 of 19 later steps agree |
+| correct | mmcheck video --spec MTP | pass | 116 drafts accepted |
+| correct | mmcheck video --spec DFlash2 | pass | 133 drafts accepted |
+| correct | fp8 KV: NLL vs bf16 KV | pass | argmax agree 92.6% (floor 92.6%), mean NLL shift -0.0038 (floor -0.0045), mean |dNLL| 0.153 (floor 0.142) |
+| correct | fp8 KV: mtp 2x == plain | pass | 2 streams identical, 262 drafts accepted |
+| correct | fp8 KV: dflash 2x == plain | pass | 2 streams identical, 314 drafts accepted |
+| correct | nvfp4 KV: NLL vs bf16 KV | pass | argmax agree 90.9% (floor 92.6%), mean NLL shift -0.0008 (floor -0.0045), mean |dNLL| 0.175 (floor 0.142) |
+| correct | nvfp4 KV: mtp 2x == plain | pass | 2 streams identical, 265 drafts accepted |
+| correct | nvfp4 KV: dflash 2x == plain | pass | 2 streams identical, 321 drafts accepted |
+| exact | plain 4x vs reference | pass | identical tokens |
+| exact | mtp 4x == plain | pass | 4 streams identical, 399 drafts accepted |
+| exact | dflash 4x == plain | pass | 4 streams identical, 532 drafts accepted |
+| exact | plain 2x vs reference | pass | identical tokens |
+| exact | mtp 2x == plain | pass | 2 streams identical, 260 drafts accepted |
+| exact | dflash 2x == plain | pass | 2 streams identical, 327 drafts accepted |
+| exact | plain 1x vs reference | pass | identical tokens |
+| exact | mtp 1x == plain | pass | 1 streams identical, 110 drafts accepted |
+| exact | dflash 1x == plain | pass | 1 streams identical, 141 drafts accepted |
+| fp8 | storecheck | pass | storecheck: PASS |
+| fp8 | NLL vs bf16 | pass | argmax agree 91.1% (floor 92.7%), mean NLL shift -0.0066 (floor -0.0052), mean |dNLL| 0.168 (floor 0.142) |
+| fp8 | plain 4x vs reference | pass | identical tokens |
+| fp8 | mtp 4x == plain | pass | 4 streams identical, 400 drafts accepted |
+| fp8 | dflash 4x == plain | pass | 4 streams identical, 536 drafts accepted |
+| fp8 | plain 2x vs reference | pass | identical tokens |
+| fp8 | mtp 2x == plain | pass | 2 streams identical, 263 drafts accepted |
+| fp8 | dflash 2x == plain | pass | 2 streams identical, 322 drafts accepted |
+| fp8 | plain 1x vs reference | pass | identical tokens |
+| fp8 | mtp 1x == plain | pass | 1 streams identical, 110 drafts accepted |
+| fp8 | dflash 1x == plain | pass | 1 streams identical, 156 drafts accepted |
+| perf | all metrics | pass | 30 within tolerance |
+
+| metric | now | baseline | Δ | tol | status | note |
+|---|---|---|---|---|---|---|
+| cold_first_s | 2.485 | 2.436 | +2.01% | 12.0% | ok |  |
+| cold_resident_s | 8.190 | 8.070 | +1.49% | 12.0% | ok |  |
+| decode_64k_ms | 33.011 | 32.884 | +0.39% | 2.0% | ok |  |
+| decode_8k_ms | 32.235 | 32.069 | +0.52% | 2.0% | ok |  |
+| fp8_cold_first_s | 2.335 | 2.349 | -0.58% | 12.0% | ok |  |
+| fp8_cold_resident_s | 5.060 | 5.080 | -0.39% | 12.0% | ok |  |
+| fp8_decode_8k_ms | 27.696 | 27.613 | +0.30% | 2.0% | ok |  |
+| fp8_multi_1x_dflash_tps | 64.030 | 64.000 | +0.05% | 3.0% | ok |  |
+| fp8_multi_1x_mtp_tps | 51.810 | 51.870 | -0.12% | 3.0% | ok |  |
+| fp8_multi_1x_plain_tps | 36.780 | 36.790 | -0.03% | 3.0% | ok |  |
+| fp8_multi_2x_dflash_tps | 91.320 | 91.530 | -0.23% | 3.0% | ok |  |
+| fp8_multi_2x_mtp_tps | 82.080 | 82.480 | -0.48% | 3.0% | ok |  |
+| fp8_multi_2x_plain_tps | 60.850 | 60.610 | +0.40% | 3.0% | ok |  |
+| fp8_multi_4x_dflash_tps | 103.580 | 103.490 | +0.09% | 3.0% | ok |  |
+| fp8_multi_4x_mtp_tps | 103.300 | 103.440 | -0.14% | 3.0% | ok |  |
+| fp8_multi_4x_plain_tps | 92.410 | 92.650 | -0.26% | 3.0% | ok |  |
+| fp8_prefill_8k_tps | 5506.700 | 5512.000 | -0.10% | 2.5% | ok |  |
+| fp8_warm_first_s | 1.169 | 1.140 | +2.54% | 15.0% | ok |  |
+| multi_1x_dflash_tps | 46.550 | 46.830 | -0.60% | 3.0% | ok |  |
+| multi_1x_mtp_tps | 42.970 | 43.100 | -0.30% | 3.0% | ok |  |
+| multi_1x_plain_tps | 31.640 | 31.760 | -0.38% | 3.0% | ok |  |
+| multi_2x_dflash_tps | 74.440 | 75.020 | -0.77% | 3.0% | ok |  |
+| multi_2x_mtp_tps | 64.460 | 64.280 | +0.28% | 3.0% | ok |  |
+| multi_2x_plain_tps | 48.410 | 48.450 | -0.08% | 3.0% | ok |  |
+| multi_4x_dflash_tps | 80.790 | 81.410 | -0.76% | 3.0% | ok |  |
+| multi_4x_mtp_tps | 77.400 | 77.430 | -0.04% | 3.0% | ok |  |
+| multi_4x_plain_tps | 68.110 | 68.310 | -0.29% | 3.0% | ok |  |
+| prefill_64k_tps | 5310.000 | 5331.200 | -0.40% | 2.5% | ok |  |
+| prefill_8k_tps | 5398.000 | 5392.600 | +0.10% | 2.5% | ok |  |
+| warm_first_s | 1.497 | 1.500 | -0.22% | 15.0% | ok |  |
