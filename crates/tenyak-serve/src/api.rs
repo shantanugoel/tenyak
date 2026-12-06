@@ -1,4 +1,7 @@
-//! The OpenAI-compatible surface: request parsing, validation, and the
+//! The HTTP API: OpenAI's chat completions and completions, and (in
+//! [`anthropic`] and [`responses`]) Anthropic's Messages and OpenAI's
+//! Responses, which are translated into chat requests and share the chat
+//! path (`Api::submit_chat`).  Request parsing, validation, and the
 //! streaming and non-streaming response shapes.
 //!
 //! Deliberately permissive about fields it does not know (OpenAI clients send
@@ -41,6 +44,9 @@
 //! Video sampling can be steered with `mm_processor_kwargs: {"fps": ...}` or
 //! `{"num_frames": ...}`, or the same keys on the content part.
 
+pub mod anthropic;
+pub mod responses;
+
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -64,6 +70,9 @@ use crate::sampler::SamplingParams;
 use crate::stop::StopSpec;
 use crate::video::{placeholder_ids, NoVideoProcessor, VideoOptions, VideoProcessor};
 use crate::worker::{SubmitError, WorkerHandle};
+
+/// `--responses-store`'s default.
+pub const DEFAULT_RESPONSES_KEPT: usize = responses::DEFAULT_KEPT;
 
 /// How often a streaming response checks whether the client is still there.
 const POLL: Duration = Duration::from_millis(50);
@@ -116,6 +125,10 @@ pub struct Api {
     draining: AtomicBool,
     /// Generation requests between arriving and their last byte written.
     inflight: AtomicUsize,
+    /// `/v1/responses`: how many finished responses are kept in memory for
+    /// `previous_response_id` (`--responses-store`; 0 keeps none).
+    pub responses_kept: usize,
+    responses: responses::Store,
     /// The grammar compiler, built on the first constrained request.
     grammars: std::sync::OnceLock<Grammars>,
     counter: AtomicU64,
@@ -276,6 +289,8 @@ impl Api {
             request_timeout: None,
             draining: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
+            responses_kept: responses::DEFAULT_KEPT,
+            responses: responses::Store::default(),
             grammars: std::sync::OnceLock::new(),
             counter: AtomicU64::new(0),
             created: now(),
@@ -480,52 +495,43 @@ impl Api {
                 ))
             }
         };
-        if let Err(e) = parsed.validate() {
-            return conn.send(&error(400, "invalid_request_error", &e));
-        }
-        let sampling = match self.defaults.sampling(&parsed.sampling) {
-            Ok(s) => s,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
-        let stops = match parsed.stops() {
-            Ok(s) => s,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
-        let thinking = match parsed.thinking(&self.chat_defaults) {
-            Ok(t) => t,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
-        // a schema or tool_choice the grammar cannot express is refused
-        // before the prompt is built
-        let grammar = match self.chat_grammar(&mut parsed) {
-            Ok(g) => g,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
-
-        // ---- messages, media, prompt ----------------------------------
-        let thinking_opened = thinking.opened();
-        let ChatPrompt { tokens, cache_points, media } = match self.chat_prompt(&parsed, &thinking, true) {
+        let (id, rx) = match self.submit_chat(&mut parsed, arrived) {
             Ok(v) => v,
             Err(resp) => return conn.send(&resp),
         };
+        if parsed.stream.unwrap_or(false) {
+            // a write that fails means the client is gone: stop generating
+            // for it (cancelling a finished request does nothing)
+            self.stream_chat(conn, id, rx, &parsed).inspect_err(|_| self.worker.cancel(id))
+        } else {
+            self.complete_chat(conn, id, rx, &parsed)
+        }
+    }
 
-        let lp = match parsed.logprob_ask() {
-            Ok(v) => v,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
-        let logit_bias = match parse_logit_bias(&parsed.logit_bias, self.vocab) {
-            Ok(v) => v,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
+    /// Validate a chat request, build its prompt and hand it to the engine
+    /// thread.  `/v1/messages` and `/v1/responses` translate their requests
+    /// into a [`ChatRequest`] and come through here too, so every API shares
+    /// the chat template, the sampler, the grammar and the tool-call parser.
+    /// The error is an OpenAI-shaped response.
+    pub(crate) fn submit_chat(&self, parsed: &mut ChatRequest, arrived: Instant) -> Result<(u64, Receiver<GenEvent>), Response> {
+        let bad = |e: String| error(400, "invalid_request_error", &e);
+        parsed.validate().map_err(bad)?;
+        let sampling = self.defaults.sampling(&parsed.sampling).map_err(bad)?;
+        let stops = parsed.stops().map_err(bad)?;
+        let thinking = parsed.thinking(&self.chat_defaults).map_err(bad)?;
+        // a schema or tool_choice the grammar cannot express is refused
+        // before the prompt is built
+        let grammar = self.chat_grammar(parsed).map_err(bad)?;
+
+        // ---- messages, media, prompt ----------------------------------
+        let thinking_opened = thinking.opened();
+        let ChatPrompt { tokens, cache_points, media } = self.chat_prompt(parsed, &thinking, true)?;
+
+        let lp = parsed.logprob_ask().map_err(bad)?;
+        let logit_bias = parse_logit_bias(&parsed.logit_bias, self.vocab).map_err(bad)?;
         let asked = parsed.max_completion_tokens.or(parsed.max_tokens);
-        let max_new = match self.max_new_tokens(asked, tokens.len(), lp.prompt.is_some()) {
-            Ok(v) => v,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
-        let min_tokens = match parsed.sampling.min_tokens(max_new) {
-            Ok(v) => v,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
+        let max_new = self.max_new_tokens(asked, tokens.len(), lp.prompt.is_some()).map_err(bad)?;
+        let min_tokens = parsed.sampling.min_tokens(max_new).map_err(bad)?;
         parsed.prompt_tokens = tokens.len();
         parsed.thinking_opened = thinking_opened;
         parsed.lp = lp;
@@ -556,18 +562,8 @@ impl Api {
             logprobs_mode: self.logprobs_mode,
             logit_bias,
         };
-        let id = match self.worker.submit(gen) {
-            Ok(id) => id,
-            Err(e) => return conn.send(&self.submit_error(e)),
-        };
-
-        if parsed.stream.unwrap_or(false) {
-            // a write that fails means the client is gone: stop generating
-            // for it (cancelling a finished request does nothing)
-            self.stream_chat(conn, id, rx, &parsed).inspect_err(|_| self.worker.cancel(id))
-        } else {
-            self.complete_chat(conn, id, rx, &parsed)
-        }
+        let id = self.worker.submit(gen).map_err(|e| self.submit_error(e))?;
+        Ok((id, rx))
     }
 
     /// The prompt of a chat request, as the engine is fed it: the chat
@@ -1016,7 +1012,18 @@ impl Api {
     /// with the tokenizer's own protocol parser.  It wants the reasoning
     /// block closed, and the template opened it, so the opening control token
     /// is put back in front.
-    fn parse_chat(&self, token_ids: Vec<u32>, content: String, reasoning: String, req: &ChatRequest) -> (String, String, Vec<Value>) {
+    ///
+    /// `stop`: the stop string that ended it.  The parse reads whole tokens,
+    /// so a stop string that fired inside one is still in its text; it is cut
+    /// there, as the stream and the decoder's own text cut it.
+    pub(crate) fn parse_chat(
+        &self,
+        token_ids: Vec<u32>,
+        content: String,
+        reasoning: String,
+        stop: Option<&str>,
+        req: &ChatRequest,
+    ) -> (String, String, Vec<Call>) {
         let mut ids = token_ids;
         if req.thinking_opened {
             if let Some(t) = self.tok.special_token_id("<think>") {
@@ -1028,8 +1035,7 @@ impl Api {
                 let calls = p
                     .tool_calls
                     .iter()
-                    .enumerate()
-                    .map(|(i, tc)| {
+                    .map(|tc| {
                         let mut arguments = tc.arguments.clone();
                         // A constrained call's string parameters were written as
                         // raw text: `42` is the string "42" there, not a number.
@@ -1041,21 +1047,201 @@ impl Api {
                                 }
                             }
                         }
-                        json!({
-                            "index": i,
-                            "id": format!("call_{}_{}", self.counter.fetch_add(1, Ordering::Relaxed), i),
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": serde_json::to_string(&arguments).unwrap_or_default(),
-                            },
-                        })
+                        Call { name: tc.name.clone(), arguments }
                     })
                     .collect();
-                (p.content.unwrap_or_default(), p.reasoning_content.unwrap_or(reasoning), calls)
+                let mut content = p.content.unwrap_or_default();
+                let mut reasoning = p.reasoning_content.unwrap_or(reasoning);
+                // the first occurrence is where it fired: the matcher saw every byte
+                if let Some(s) = stop.filter(|s| !s.is_empty()) {
+                    let keep = if req.include_stop_str_in_output == Some(true) { s.len() } else { 0 };
+                    if let Some(i) = reasoning.find(s) {
+                        reasoning.truncate(i + keep);
+                        content.clear();
+                    } else if let Some(i) = content.find(s) {
+                        content.truncate(i + keep);
+                    }
+                }
+                (content, reasoning, calls)
             }
             Err(_) => (content, reasoning, Vec::new()),
         }
+    }
+
+    /// Chat completions' `tool_calls`.
+    fn openai_calls(&self, calls: &[Call]) -> Vec<Value> {
+        calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                json!({
+                    "index": i,
+                    "id": format!("call_{}_{}", self.counter.fetch_add(1, Ordering::Relaxed), i),
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": c.arguments_json()},
+                })
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------- other APIs' plumbing
+
+    /// How many of `ids` (a response's tokens) are reasoning: from the start
+    /// when the template opened the block, or from a `<think>`, through the
+    /// `</think>` that closes it.
+    pub(crate) fn reasoning_tokens(&self, ids: &[u32], opened: bool) -> usize {
+        let (open, close) = (self.tok.special_token_id("<think>"), self.tok.special_token_id("</think>"));
+        if close.is_none() {
+            return 0;
+        }
+        let (mut n, mut inside) = (0usize, opened);
+        for &t in ids {
+            if inside {
+                n += 1;
+                inside = Some(t) != close;
+            } else if Some(t) == open {
+                n += 1;
+                inside = true;
+            }
+        }
+        n
+    }
+
+    /// How a chat request ended, for the APIs that report it their own way.
+    fn ending(&self, req: &ChatRequest, finish: Finish, stop: Option<String>, calls: bool, ids: &[u32], n: usize, cached: usize, timings: Timings) -> Ending {
+        Ending {
+            finish,
+            stop,
+            calls,
+            prompt_tokens: req.prompt_tokens,
+            completion_tokens: n,
+            cached_tokens: cached,
+            reasoning_tokens: self.reasoning_tokens(ids, req.thinking_opened),
+            timings,
+        }
+    }
+
+    /// Wait for a submitted chat request to finish and split its response
+    /// up (`/v1/messages` and `/v1/responses`, not streamed).  The error is
+    /// an OpenAI-shaped response: 504 for a timeout, 503 for a shutdown.
+    pub(crate) fn finish_chat(&self, conn: &mut Conn, id: u64, rx: Receiver<GenEvent>, req: &ChatRequest) -> Result<ChatOutput, Response> {
+        let (done, _) = self.collect(conn, id, rx)?;
+        let GenEvent::Done { finish, content, reasoning, completion_tokens, token_ids, cached_tokens, timings, stop, .. } = done else {
+            return Err(error(500, "server_error", "the engine ended without a result"));
+        };
+        let ids = token_ids.clone();
+        let (content, reasoning, calls) = self.parse_chat(token_ids, content, reasoning, stop.as_deref(), req);
+        let e = self.ending(req, finish, stop, !calls.is_empty(), &ids, completion_tokens, cached_tokens, *timings);
+        self.log_done(id, if e.calls { "tool_calls" } else { finish.as_openai() }, req.prompt_tokens, &e.timings);
+        Ok(ChatOutput { content, reasoning, calls, ending: e })
+    }
+
+    /// Feed a submitted chat request's output to `emit` as it comes
+    /// (`/v1/messages` and `/v1/responses`, streamed): reasoning and text
+    /// deltas, what the stop matcher held back at the end, the tool calls
+    /// (parsed from the text held back after `<tool_call>`), then how it
+    /// ended.  `Piece::Idle` comes after `idle` without output, for a
+    /// keep-alive.  Returns when the request is over or the client is gone
+    /// (and the request cancelled); an error is a write that failed.
+    pub(crate) fn drive_chat(
+        &self,
+        conn: &mut Conn,
+        id: u64,
+        rx: Receiver<GenEvent>,
+        req: &ChatRequest,
+        idle: Duration,
+        mut emit: impl FnMut(&mut Conn, Piece) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut last = Instant::now();
+        loop {
+            let ev = match rx.recv_timeout(POLL) {
+                Ok(ev) => ev,
+                Err(RecvTimeoutError::Timeout) => {
+                    if conn.peer_gone() {
+                        self.worker.cancel(id);
+                        return Ok(());
+                    }
+                    if last.elapsed() >= idle {
+                        emit(conn, Piece::Idle)?;
+                        last = Instant::now();
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return emit(conn, Piece::Failed("the engine stopped before finishing this request".into()));
+                }
+            };
+            last = Instant::now();
+            match ev {
+                GenEvent::Prompt { .. } => {}
+                GenEvent::Token { content, reasoning, .. } => {
+                    if !reasoning.is_empty() {
+                        emit(conn, Piece::Reasoning(reasoning))?;
+                    }
+                    if !content.is_empty() {
+                        emit(conn, Piece::Text(content))?;
+                    }
+                }
+                GenEvent::Done {
+                    finish,
+                    content,
+                    reasoning,
+                    completion_tokens,
+                    token_ids,
+                    tool_text,
+                    held_content,
+                    held_reasoning,
+                    stop,
+                    cached_tokens,
+                    timings,
+                    ..
+                } => {
+                    if finish == Finish::Timeout {
+                        self.log_done(id, "timeout", req.prompt_tokens, &timings);
+                        return emit(conn, Piece::Timeout(completion_tokens));
+                    }
+                    if !held_reasoning.is_empty() {
+                        emit(conn, Piece::Reasoning(held_reasoning))?;
+                    }
+                    if !held_content.is_empty() {
+                        emit(conn, Piece::Text(held_content))?;
+                    }
+                    let ids = token_ids.clone();
+                    let mut calls = false;
+                    if !tool_text.is_empty() {
+                        let (_, _, parsed) = self.parse_chat(token_ids, content, reasoning, None, req);
+                        if parsed.is_empty() {
+                            emit(conn, Piece::Text(tool_text))?;
+                        } else {
+                            calls = true;
+                            emit(conn, Piece::Calls(parsed))?;
+                        }
+                    }
+                    let e = self.ending(req, finish, stop, calls, &ids, completion_tokens, cached_tokens, *timings);
+                    self.log_done(id, if calls { "tool_calls" } else { finish.as_openai() }, req.prompt_tokens, &e.timings);
+                    return emit(conn, Piece::End(e));
+                }
+                GenEvent::Failed { message } => return emit(conn, Piece::Failed(message)),
+            }
+        }
+    }
+
+    /// Start an SSE response.
+    pub(crate) fn start_sse(&self, conn: &mut Conn) -> io::Result<()> {
+        conn.start_chunked(
+            200,
+            vec![
+                ("Content-Type".into(), "text/event-stream".into()),
+                ("Cache-Control".into(), "no-cache".into()),
+                ("X-Accel-Buffering".into(), "no".into()),
+            ],
+        )
+    }
+
+    /// An id with `prefix`, unique within this server's life.
+    pub(crate) fn uid(&self, prefix: &str) -> String {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}_{:x}{n:06x}", self.created)
     }
 
     fn complete_chat(
@@ -1079,12 +1265,13 @@ impl Api {
             cached_tokens,
             timings,
             logprobs,
+            stop,
             ..
         } = events
         else {
             return conn.send(&error(500, "server_error", "the engine ended without a result"));
         };
-        let (content, reasoning, tool_calls) = self.parse_chat(token_ids, content, reasoning, req);
+        let (content, reasoning, tool_calls) = self.parse_chat(token_ids, content, reasoning, stop.as_deref(), req);
         let mut message = json!({
             "role": "assistant",
             "content": if tool_calls.is_empty() || !content.is_empty() { json!(content) } else { Value::Null },
@@ -1098,7 +1285,7 @@ impl Api {
             finish.as_openai()
         };
         if !tool_calls.is_empty() {
-            message["tool_calls"] = Value::Array(tool_calls);
+            message["tool_calls"] = Value::Array(self.openai_calls(&tool_calls));
         }
         let lp = req.lp.sampled.map_or(Value::Null, |k| json!({"content": self.chat_logprobs(&logprobs, k), "refusal": Value::Null}));
         let mut body = json!({
@@ -1224,11 +1411,14 @@ impl Api {
                     completion_tokens: n,
                     token_ids,
                     tool_text,
+                    held_content,
+                    held_reasoning,
                     content,
                     reasoning,
                     cached_tokens,
                     timings,
                     logprobs,
+                    ..
                 } => {
                     pending.extend(logprobs.into_iter().skip(received));
                     completion_tokens = n;
@@ -1238,16 +1428,27 @@ impl Api {
                         self.log_done(id, "timeout", prompt_tokens, &timings);
                         break;
                     }
+                    // what the stop matcher still held back when it ended
+                    let mut delta = serde_json::Map::new();
+                    if !held_reasoning.is_empty() {
+                        delta.insert("reasoning_content".into(), json!(held_reasoning));
+                    }
+                    if !held_content.is_empty() {
+                        delta.insert("content".into(), json!(held_content));
+                    }
+                    if !delta.is_empty() {
+                        chunk(conn, Value::Object(delta), None, lp_json(&mut pending))?;
+                    }
                     let mut finish_reason = finish.as_openai();
                     // Content after a `<tool_call>` was held back: it is either
                     // tool calls, sent now as one delta, or (if it does not
                     // parse) plain text after all.
                     if !tool_text.is_empty() {
-                        let (_, _, calls) = self.parse_chat(token_ids, content, reasoning, req);
+                        let (_, _, calls) = self.parse_chat(token_ids, content, reasoning, None, req);
                         if calls.is_empty() {
                             chunk(conn, json!({"content": tool_text}), None, lp_json(&mut pending))?;
                         } else {
-                            chunk(conn, json!({"tool_calls": calls}), None, lp_json(&mut pending))?;
+                            chunk(conn, json!({"tool_calls": self.openai_calls(&calls)}), None, lp_json(&mut pending))?;
                             finish_reason = "tool_calls";
                         }
                     }
@@ -1465,7 +1666,7 @@ impl Api {
                     pending.clear();
                     chunk(conn, &content, lp, None, None)?;
                 }
-                GenEvent::Done { finish, completion_tokens: n, cached_tokens, timings, logprobs, .. } => {
+                GenEvent::Done { finish, completion_tokens: n, cached_tokens, timings, logprobs, held_content, .. } => {
                     completion_tokens = n;
                     cached = cached_tokens;
                     if finish == Finish::Timeout {
@@ -1474,6 +1675,15 @@ impl Api {
                         break;
                     }
                     pending.extend(logprobs.into_iter().skip(received));
+                    // what the stop matcher still held back when it ended
+                    if !held_content.is_empty() {
+                        let lp = req.lp.sampled.filter(|_| !pending.is_empty()).map(|k| {
+                            let items: Vec<(u32, Option<&TokenLogprob>)> = pending.iter().map(|l| (l.token, Some(l))).collect();
+                            self.legacy_logprobs(&items, k, &mut offsets)
+                        });
+                        pending.clear();
+                        chunk(conn, &held_content, lp, None, None)?;
+                    }
                     let lp = req.lp.sampled.filter(|_| !pending.is_empty()).map(|k| {
                         let items: Vec<(u32, Option<&TokenLogprob>)> = pending.iter().map(|l| (l.token, Some(l))).collect();
                         self.legacy_logprobs(&items, k, &mut offsets)
@@ -1777,6 +1987,57 @@ impl Drop for InFlight<'_> {
     }
 }
 
+/// A tool call parsed out of a chat response.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Call {
+    pub name: String,
+    pub arguments: Map<String, Value>,
+}
+
+impl Call {
+    /// The arguments as a JSON string, as OpenAI's APIs carry them.
+    pub fn arguments_json(&self) -> String {
+        serde_json::to_string(&self.arguments).unwrap_or_default()
+    }
+}
+
+/// A finished chat response, split up; see [`Api::finish_chat`].
+pub(crate) struct ChatOutput {
+    pub content: String,
+    pub reasoning: String,
+    pub calls: Vec<Call>,
+    pub ending: Ending,
+}
+
+/// How a chat request ended.
+pub(crate) struct Ending {
+    /// `Stop`, `Length`, `Cancelled` or `Shutdown` (a timeout is reported
+    /// on its own).
+    pub finish: Finish,
+    /// The stop string that ended it, if one did.
+    pub stop: Option<String>,
+    /// It ended in tool calls.
+    pub calls: bool,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub cached_tokens: usize,
+    pub reasoning_tokens: usize,
+    pub timings: Timings,
+}
+
+/// One step of a streamed chat response; see [`Api::drive_chat`].
+pub(crate) enum Piece {
+    /// Nothing for a while: a keep-alive is due.
+    Idle,
+    Reasoning(String),
+    Text(String),
+    Calls(Vec<Call>),
+    End(Ending),
+    /// `--request-timeout` ran out after this many tokens.
+    Timeout(usize),
+    Failed(String),
+}
+
 /// A chat request's prompt; see [`Api::chat_prompt`].
 struct ChatPrompt {
     tokens: Vec<u32>,
@@ -1801,16 +2062,19 @@ impl Handler for Api {
             // keep-alive clients reconnect, and find another server
             conn.close_after();
         }
+        // Anthropic's clients get Anthropic's error shape
+        let shape = |r: Response| if path.starts_with("/v1/messages") { anthropic::error_shape(r) } else { r };
         if !public && !self.authorised(req) {
-            return conn.send(&error(401, "authentication_error", "missing or wrong API key"));
+            return conn.send(&shape(error(401, "authentication_error", "missing or wrong API key")));
         }
-        let generate = req.method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions");
+        let generate = req.method == "POST"
+            && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses");
         // counted before the draining check, so a drain that finds none in
         // flight cannot miss one that is about to start
         let _inflight = generate.then(|| InFlight::enter(&self.inflight));
         if generate && self.draining.load(Ordering::SeqCst) {
             self.worker.stats().metrics.rejected(Rejection::Draining);
-            return conn.send(&self.shutting_down());
+            return conn.send(&shape(self.shutting_down()));
         }
         match (req.method.as_str(), path) {
             ("GET", "/health") | ("GET", "/healthz") | ("GET", "") => self.health(conn),
@@ -1818,18 +2082,21 @@ impl Handler for Api {
             ("GET", "/v1/models") => self.models(conn),
             ("POST", "/v1/chat/completions") => self.chat(req, conn),
             ("POST", "/v1/completions") => self.completions(req, conn),
+            ("POST", "/v1/messages") => self.messages(req, conn),
+            ("POST", "/v1/messages/count_tokens") => self.count_tokens(req, conn),
+            ("POST", "/v1/responses") => self.responses(req, conn),
             ("POST", "/tokenize") | ("POST", "/v1/tokenize") => self.tokenize(req, conn),
             ("POST", "/detokenize") | ("POST", "/v1/detokenize") => self.detokenize(req, conn),
-            ("GET", _) => conn.send(&error(
+            ("GET", _) => conn.send(&shape(error(
                 404,
                 "invalid_request_error",
                 &format!("no such endpoint: {} {}", req.method, req.path),
-            )),
-            _ => conn.send(&error(
+            ))),
+            _ => conn.send(&shape(error(
                 405,
                 "invalid_request_error",
                 &format!("{} is not allowed on {}", req.method, req.path),
-            )),
+            ))),
         }
     }
 }

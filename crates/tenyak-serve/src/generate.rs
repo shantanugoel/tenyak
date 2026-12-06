@@ -174,9 +174,19 @@ pub enum GenEvent {
         /// Text from the first `<tool_call>` on, which a stream holds back
         /// (it is also in `content`).  Empty when there was none.
         tool_text: String,
+        /// The end of `content` / `reasoning` that no `Token` event carried:
+        /// what the stop matcher held back as a possible stop-string prefix
+        /// or an incomplete UTF-8 sequence when the response ended.  A
+        /// stream sends it before its finish.  (Held-back text inside a tool
+        /// call is in `tool_text` instead.)
+        held_content: String,
+        held_reasoning: String,
+        /// The stop string that ended the response, when one did.
+        stop: Option<String>,
         /// Prompt tokens reused from the prefix cache.
         cached_tokens: usize,
-        timings: Timings,
+        /// Boxed: it would make every event as large as this one.
+        timings: Box<Timings>,
         /// With `logprobs`: one entry per token of `token_ids`.
         logprobs: Vec<TokenLogprob>,
     },
@@ -201,8 +211,11 @@ impl GenEvent {
             completion_tokens: 0,
             token_ids: Vec::new(),
             tool_text: String::new(),
+            held_content: String::new(),
+            held_reasoning: String::new(),
+            stop: None,
             cached_tokens: 0,
-            timings: Timings { queue_ms, ..Timings::default() },
+            timings: Box::new(Timings { queue_ms, ..Timings::default() }),
             logprobs: Vec::new(),
         }
     }
@@ -488,13 +501,18 @@ impl ServeHooks {
         self.done_sent = true;
         // Whatever the stream held back (an incomplete UTF-8 sequence, or a
         // suffix that never became a stop) belongs in the complete response.
+        // A stream has not sent it yet: it goes out with `Done`.
         let tail = self.decoder.take_tail();
+        let (mut held_content, mut held_reasoning) = (String::new(), String::new());
         if !tail.is_empty() {
             if self.in_reasoning {
                 self.reasoning.push_str(&tail);
+                held_reasoning = tail;
             } else {
                 if self.in_tool_call {
                     self.tool_text.push_str(&tail);
+                } else {
+                    held_content.push_str(&tail);
                 }
                 self.content.push_str(&tail);
             }
@@ -503,7 +521,7 @@ impl ServeHooks {
         let finish = self.finish.unwrap_or(Finish::Length);
         let now = Instant::now();
         self.account(now);
-        let timings = self.timings(now);
+        let timings = Box::new(self.timings(now));
         let _ = self.events.send(GenEvent::Done {
             finish,
             content: std::mem::take(&mut self.content),
@@ -511,6 +529,9 @@ impl ServeHooks {
             completion_tokens: self.completion_tokens,
             token_ids: std::mem::take(&mut self.token_ids),
             tool_text: std::mem::take(&mut self.tool_text),
+            held_content,
+            held_reasoning,
+            stop: self.decoder.stop_text().map(str::to_string),
             cached_tokens: self.cached_tokens,
             timings,
             logprobs: std::mem::take(&mut self.lp_all),

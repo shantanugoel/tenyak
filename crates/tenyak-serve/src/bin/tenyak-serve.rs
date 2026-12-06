@@ -63,6 +63,7 @@ struct Args {
     request_timeout: Option<f64>,
     shutdown_grace: f64,
     cors: Vec<String>,
+    responses_store: usize,
 }
 
 fn usage() -> ! {
@@ -93,6 +94,8 @@ fn usage() -> ! {
                             second signal exits at once
   --cors-origin ORIGIN      allow browser calls from ORIGIN (scheme://host[:port])
                             or * (any); repeatable or comma-separated
+  --responses-store N       /v1/responses: keep the last N responses in memory
+                            for previous_response_id (default 64; 0: none)
 
  prefix cache (a request whose prompt starts with what some slot was fed
  resumes from that state, copied over if it is in another slot)
@@ -163,6 +166,7 @@ fn parse() -> Args {
         request_timeout: None,
         shutdown_grace: 30.0,
         cors: Vec::new(),
+        responses_store: tenyak_serve::api::DEFAULT_RESPONSES_KEPT,
         temperature: None,
         top_p: None,
         top_k: None,
@@ -254,6 +258,7 @@ fn parse() -> Args {
             "--request-timeout" => a.request_timeout = Some(num(flag, value(&mut i))),
             "--shutdown-grace" => a.shutdown_grace = num(flag, value(&mut i)),
             "--cors-origin" => a.cors.push(value(&mut i)),
+            "--responses-store" => a.responses_store = num(flag, value(&mut i)),
             "--no-prefix-cache" => a.prefix_cache = false,
             "--prefix-checkpoints" => a.prefix_checkpoints = num(flag, value(&mut i)),
             "--prefix-min-split" => a.prefix_min_split = num(flag, value(&mut i)),
@@ -460,6 +465,7 @@ fn main() {
     api.max_max_tokens = a.max_max_tokens;
     api.logprobs_mode = a.logprobs_mode;
     api.max_queue = a.max_queue;
+    api.responses_kept = a.responses_store;
     api.request_timeout = a.request_timeout.map(std::time::Duration::from_secs_f64);
     eprintln!(
         "sampling defaults (generation_config.json, then flags): temperature {}, top_p {}, \

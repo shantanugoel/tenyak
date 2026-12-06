@@ -1,6 +1,8 @@
 # tenyak-serve
 
-Sampler, generate loop and an OpenAI-compatible HTTP server for `tenyak-engine`.
+Sampler, generate loop and an HTTP server for `tenyak-engine` that speaks
+OpenAI's chat completions, completions and Responses APIs and Anthropic's
+Messages API.
 
 ```text
 crates/tenyak-serve
@@ -16,7 +18,9 @@ crates/tenyak-serve
 ├── src/metrics.rs    what GET /metrics exports (Prometheus text)
 ├── src/signals.rs    SIGTERM/SIGINT via sigwait, for the graceful shutdown
 ├── src/http.rs       a hand-rolled HTTP/1.1 server (and CORS)
-├── src/api.rs        the OpenAI request/response shapes
+├── src/api.rs        the OpenAI request/response shapes, the shared chat path
+├── src/api/anthropic.rs  /v1/messages: Anthropic's shapes, translated to chat
+├── src/api/responses.rs  /v1/responses: OpenAI's Responses shapes, translated to chat
 └── src/bin/          tenyak-serve, samplerbench, mktinytok, servecheck, videoproccheck,
                       logprobcheck
 ```
@@ -55,6 +59,7 @@ cargo test  --release -p tenyak-serve
 | `--request-timeout S` | none | end a request S seconds after it arrived (queue + generation): a stream gets an error event, a non-streamed request a 504 |
 | `--shutdown-grace S` | 30 | on SIGTERM/SIGINT, running requests get up to S seconds to finish before they are cancelled |
 | `--cors-origin ORIGIN` | none | allow browser calls from `scheme://host[:port]`, or `*`; repeatable or comma-separated |
+| `--responses-store N` | 64 | `/v1/responses` keeps the last N responses in memory for `previous_response_id`; 0 keeps none |
 | `--no-prefix-cache` | | prefill every prompt from scratch (see "Prefix cache") |
 | `--prefix-checkpoints N` | 4 | recurrent-state snapshots in the pool per slot (one pool of N × `--slots`), 61.6 MiB each; 0 keeps only each slot's live end |
 | `--prefix-min-split N` | 2048 | a chat message boundary is snapshotted only N+ tokens past the previous cache point (each costs a miss ~0.25 s of TTFT) |
@@ -94,10 +99,14 @@ weights are mapped; the first token also pays the cold weight stream.
   of either (one choice per prompt, `index` in order; not with `stream`)
 * `POST /tokenize`, `POST /detokenize` (also under `/v1/`) — vLLM's shapes
   (see "Tokenize")
+* `POST /v1/messages`, `POST /v1/messages/count_tokens` — Anthropic's
+  Messages API; `POST /v1/responses` — OpenAI's Responses API, stateless
+  plus `previous_response_id` (see "Anthropic Messages and OpenAI Responses")
 
 Honoured: `temperature`, `top_p`, `top_k` (`-1` or `0` = off), `min_p`,
 `max_tokens` / `max_completion_tokens`, `min_tokens`, `stop` (string or
-array), `stop_token_ids`, `include_stop_str_in_output`, `seed`,
+array; matched on the text, so it can fire inside a token, and the response
+ends where it starts, streamed or not), `stop_token_ids`, `include_stop_str_in_output`, `seed`,
 `presence_penalty`, `frequency_penalty`, `repetition_penalty` (or
 `repeat_penalty`), `stream`, `stream_options.include_usage`, `tools`,
 `tool_choice` (`none`, `auto`, `required`, a named function),
@@ -135,6 +144,123 @@ true`, a `logit_bias` id outside the vocabulary or bias outside [-100, 100],
 schema the grammar compiler cannot handle, `suffix`, `ignore_eos:
 true`, `mm_processor_kwargs.do_sample_frames: false`, and a `max_tokens` above
 the server's limit or the context.  Their no-op values are accepted.
+
+### Anthropic Messages and OpenAI Responses
+
+Both are translated into a chat completions request and go through the same
+path (`Api::submit_chat`): the chat template (and its prefix-cache
+boundaries), the sampler, the grammar and the tool-call parser.  Only the
+request and response shapes are new.  `--api-key` is accepted as
+`x-api-key` or `Authorization: Bearer`; any `model` name is accepted (the
+response reports `--model-id`).  `--max-queue`, `--request-timeout`, the
+graceful shutdown, CORS, `/metrics` and `timings` apply as on the chat
+endpoint, each answering in its API's own shape (below).
+
+**`/v1/messages`** (and `/v1/messages/count_tokens`, which answers
+`{"input_tokens": N}` for the prompt the same fields would build):
+
+| Anthropic | mapped to |
+|---|---|
+| `system` (string or text blocks, joined with a blank line) | a system message |
+| a `system` turn inside `messages` (Claude Code sends these) | a system message in place |
+| `text`, `image` blocks (`base64` or `url` source) | text and `image_url` parts |
+| assistant `thinking` blocks / `tool_use` blocks | the turn's reasoning / tool calls (`input` as arguments) |
+| `tool_result` blocks (string, or text and image blocks) | tool messages, in order, before the rest of that user turn |
+| `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | the same; the chat endpoint's extensions (`min_p`, `seed`, `min_tokens`, the penalties, `logit_bias`) are accepted too |
+| `thinking: {"type": "disabled"}` | effort `off` |
+| `thinking: {"type": "enabled", "budget_tokens": B}` | effort `low` (B < 4096), `high` (B < 16384), else `xhigh`; the budget itself is not a cap (`max_tokens` is) |
+| `thinking: {"type": "adaptive"}` | thinking on at the server's level |
+| `output_config.effort` (`low`, `medium`, `high`, `max`) | effort `low`, `high`, `high`, `xhigh` (wins over the budget) |
+| no `thinking` | the server's default: **the model thinks** (Anthropic's API would not); send `disabled` to turn it off |
+| custom tools (`name`, `description`, `input_schema`, `strict`) | function tools |
+| a tool with `defer_loading: true`; a `tool_reference` block (tool search's result) | left out of the tool list; the deferred tool's definition as text in that turn |
+| `tool_choice` `auto` / `any` / `tool` / `none`, `disable_parallel_tool_use` | `auto` / `required` / a named function / `none`, `parallel_tool_calls: false` (`any` and `tool` are enforced by the grammar) |
+| `output_config.format` / `output_format` `json_schema` | `response_format` `json_schema` (enforced) |
+
+The response is a `message` with `thinking` (signature `""`), `text` and
+`tool_use` (`id` `toolu_…`) blocks; `stop_reason` is `end_turn`,
+`max_tokens`, `stop_sequence` (with `stop_sequence` naming the string) or
+`tool_use`.  `usage.input_tokens` excludes what the prefix cache reused,
+which is `cache_read_input_tokens` (Anthropic's split; their sum is the
+prompt); `cache_creation_input_tokens` is 0.  Streamed: `message_start`
+(usage as known then), `ping`, per block `content_block_start`,
+`content_block_delta` (`text_delta`, `thinking_delta`, then a
+`signature_delta` with `""` before a thinking block closes; a tool call is one
+`input_json_delta` with the whole arguments, sent when the call has been
+parsed at the end), `content_block_stop`, then `message_delta` (stop reason,
+final `usage`, `timings`) and `message_stop`.  A `ping` follows every 10 s of
+silence (a long prefill).  Errors are `{"type": "error", "error": {"type",
+"message"}}` with the type from the status (`invalid_request_error`,
+`authentication_error`, `not_found_error`, `rate_limit_error` for the 429,
+`overloaded_error` for a 503, `timeout_error` for the 504, `api_error`);
+mid-stream, a timeout, a failure or a shutdown past the grace ends the stream
+with an `error` event (`timeout_error`, `api_error`, `overloaded_error`)
+instead of `message_stop`.  Refused (400): server and Anthropic-defined tools
+(`web_search_…`, `bash_…`, …), `document` and other block types, a final
+assistant message (prefill), `mcp_servers`.  Ignored: `metadata`,
+`cache_control`, `service_tier`, `container`, `context_management`,
+`thinking.display`, the signatures sent back.
+
+**`/v1/responses`**:
+
+| Responses | mapped to |
+|---|---|
+| `input` string, or `message` items (`input_text`, `output_text`, `input_image` by URL / data URL) | messages |
+| `reasoning` items (`content` `reasoning_text`, else `summary` text) | the next assistant turn's reasoning |
+| `function_call` / `function_call_output` items | the assistant turn's tool calls / tool messages |
+| `instructions` | a system message (not carried over by `previous_response_id`, as OpenAI documents) |
+| function tools (`strict` only when given), `namespace` groups of them (the model sees `namespace.name`; calls come back with `name` and `namespace` split, as OpenAI writes them), `tool_choice` (`auto`, `none`, `required`, `{"type": "function", "name"}`), `parallel_tool_calls` | the chat endpoint's, enforced the same way |
+| `reasoning.effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) | effort `off`, `low`, `low`, `high`, `high`, `xhigh` |
+| `text.format` (`text`, `json_object`, `json_schema`) | `response_format` (enforced) |
+| `max_output_tokens`, `temperature`, `top_p` | the same, plus the chat endpoint's extensions (`top_k`, `min_p`, `seed`, `min_tokens`, the penalties, `logit_bias`, `stop`) |
+| `previous_response_id` | the stored conversation first: the last `--responses-store` responses (default 64; `store: false` keeps one out) are kept in memory as the messages that led to them plus their own turn; an unknown id (or one from before a restart) is a 400 |
+
+The output items are `reasoning` (the reasoning as its `reasoning_text`
+content, and also as its summary when `reasoning.summary` is set: the model
+writes no separate summary; `encrypted_content` is null), `message`
+(`output_text`) and `function_call` (`call_id` `call_…`).  `status` is
+`completed`, or `incomplete` with `incomplete_details.reason:
+"max_output_tokens"`.  `usage.input_tokens` includes the cached tokens
+(`input_tokens_details.cached_tokens`, OpenAI's split);
+`output_tokens_details.reasoning_tokens` counts the reasoning block.
+Streamed (each event with `sequence_number`): `response.created`,
+`response.in_progress`, per item `response.output_item.added`, then for a
+message `response.content_part.added`, `response.output_text.delta`…,
+`response.output_text.done`, `response.content_part.done`; for reasoning
+the same with `response.reasoning_text.*` (or `response.reasoning_summary_part.*`
+and `response.reasoning_summary_text.*` with a summary asked for); for a call
+`response.function_call_arguments.delta` (the whole arguments) and `.done`;
+then `response.output_item.done`, and `response.completed` (or
+`response.incomplete`) with the whole response.  A timeout, a failure or a
+shutdown past the grace ends it with `response.failed` (`error.code`
+`server_error`, the reason in `message`).  An SSE comment keeps a silent
+stream alive every 10 s.  Errors use OpenAI's shape.  Hosted tools
+(`web_search*`, `file_search`, `code_interpreter`, `image_generation`,
+`computer_use*`, `mcp`, `local_shell`, `tool_search`) are left out: no tool
+runs here, so the model is not shown them (Codex sends `web_search`).
+Refused (400): `custom` and unknown tool types, `input_file` and `file_id`
+images, `item_reference`, `background`, `conversation`, `prompt`
+templates.  Ignored: `include`, `metadata` (echoed), `truncation`, `user`,
+`service_tier`, `prompt_cache_key`, `top_logprobs`.
+
+`tools/sdk_e2e.py` (real checkpoint; `tools/gpu tools/sdk_e2e.py`) drives
+both through the official `anthropic` and `openai` Python SDKs, installed
+into `tmp/sdk-venv` on first use: text, two images (base64 and URL), thinking
+on and off, tools (a call, its result, the answer; forced with `any` /
+`required` / a named tool), each streamed (through the SDKs' own event
+accumulators) and not, plus `count_tokens`, stop sequences, `responses.parse`
+with a pydantic model and `previous_response_id`.  Last run: 41 checks pass
+(anthropic 2.17.0, openai 3.65.0).
+
+Coding agents, checked by hand (a function renamed across two files in a scratch git
+repository): Claude Code 2.1.336 with
+`ANTHROPIC_BASE_URL=http://host:port ANTHROPIC_AUTH_TOKEN=<key> claude -p … --model
+tenyak` made the edits in 9 turns (40 s), and Codex CLI 0.173 with a
+`model_providers.<name>` entry (`base_url = "http://host:port/v1"`,
+`wire_api = "responses"`, `env_key`) made them, ran the test and reported it
+passing (2 min).  Both send large prompts (Claude Code about 19k tokens of
+tools and system prompt, Codex about 49k) and ask for `max_tokens` 32000: give
+the server `--max-len` 131072 or so.
 
 ### Tokenize
 
@@ -193,8 +319,9 @@ open, since a tokenize request can make the server fetch and decode media.)
   get that answer; `/metrics`, `/v1/models` and `/tokenize` still work.
   Requests in flight get `--shutdown-grace` seconds to finish; whatever is
   left is then cancelled: a stream gets a final chunk with `finish_reason:
-  "abort"`, `usage` and `timings`, then `[DONE]`; a non-streamed request a
-  `503`.  They count as `finished_reason="abort"`.  The process then exits
+  "abort"`, `usage` and `timings`, then `[DONE]` (`/v1/messages`: an
+  `error` event of type `overloaded_error`; `/v1/responses`:
+  `response.failed`); a non-streamed request a `503`.  They count as `finished_reason="abort"`.  The process then exits
   0.  A second signal exits at once (128 + the signal: 130 for SIGINT, 143
   for SIGTERM) without finishing anything.  A signal while the engine is
   still loading exits at once.
@@ -471,7 +598,13 @@ finishes, a stream ends with `finish_reason: "abort"` and `[DONE]` at the
 grace, a non-streamed one gets 503, new ones 503, `/health` draining, exit 0;
 control: a second signal cuts the stream, exit 130), and CORS (preflights,
 headers on SSE, 401, 404 and 429 answers, none for an unlisted origin or
-without the flag).
+without the flag).  `/v1/messages` and `/v1/responses` are checked there
+too: their event sequences, `usage` against `count_tokens` / `/tokenize` and
+the prefix cache, streamed text equal to non-streamed, stop sequences,
+`previous_response_id`, `text.format`, refusals in each API's error shape,
+and their 429, timeout and shutdown answers.  Every stream (all four APIs)
+is checked to send the text the stop matcher held back when the response
+ended (a stop-string prefix: `logit_bias` forces `A`s, `stop: ["AB"]`).
 
 `servecheck` covers what a transcript cannot reach — the scheduler's own new API:
 
@@ -558,9 +691,8 @@ mis-splicing.
 
 ## What is not here
 
-* No video, and images only as base64 data URLs (no `http(s)` fetching); GIF and
-  WebP are refused.
-* No `n > 1`; structured output on chat
-  completions only (not `/v1/completions`), and no regex / Lark grammars or
+* GIF and WebP images are refused.
+* No `n > 1`; structured output on chat completions, `/v1/messages` and
+  `/v1/responses` only (not `/v1/completions`), and no regex / Lark grammars or
   structural tags in requests.
 * No chunked *request* bodies, no TLS, no HTTP/2 — this is a local server.

@@ -15,7 +15,8 @@
 //! * [`signals`] — SIGTERM / SIGINT taken with `sigwait`, for a graceful shutdown.
 //! * [`http`] — a hand-rolled HTTP/1.1 server: keep-alive, `Content-Length`,
 //!   chunked responses and SSE.
-//! * [`api`] — the OpenAI request and response shapes.
+//! * [`api`] — the OpenAI (chat completions, completions, Responses) and
+//!   Anthropic (Messages) request and response shapes.
 //! * [`media`] — where an image's or video's bytes come from (data URLs,
 //!   `http(s)` via `curl`, allowed local files).
 //! * [`video`] — video decoding with `ffmpeg` and the checkpoint's video

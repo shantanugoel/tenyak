@@ -125,6 +125,9 @@ def main():
         if args.tiny:
             run_basics_tiny(base)
             run_cors_off(base)
+            run_stream_tail(base)
+            run_messages_tiny(base)
+            run_responses_tiny(base)
     finally:
         srv.terminate()
         code = srv.wait(30)
@@ -160,6 +163,21 @@ def run(base):
         content, reasoning = (joined(ch, "content"), joined(ch, "reasoning_content")) if s == 200 else ("", "x")
         check(f"thinking off ({how}), streamed: answer in content, no reasoning",
               s == 200 and "391" in content and reasoning == "", f"content={content!r} reasoning={reasoning!r}")
+
+    # A stop string that fires inside a token ("5" in " 5"): the non-streamed
+    # response re-parses the whole tokens, and must cut it as the stream does.
+    # Control: without the stop the count goes on past 5.
+    body = {"messages": user("Count from 1 to 10, separated by spaces."), "max_tokens": 64, "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    s, r = call(base, "/v1/chat/completions", {**body, "stop": ["5"]})
+    plain = r["choices"][0]["message"]["content"] if s == 200 else None
+    s, ch = call(base, "/v1/chat/completions", {**body, "stop": ["5"], "stream": True}, stream=True)
+    streamed = joined(ch, "content") if s == 200 else None
+    s, r = call(base, "/v1/chat/completions", body)
+    free = r["choices"][0]["message"]["content"] if s == 200 else ""
+    check("a stop string inside a token is cut from the non-streamed content as from the stream (control: without it, 5 follows)",
+          plain is not None and plain == streamed and "4" in plain and "5" not in plain and "5" in free,
+          f"non-streamed {plain!r}, streamed {streamed!r}, no stop {free!r}")
 
     s, r = call(base, "/v1/chat/completions",
                 {"messages": q, "max_tokens": 2048, "temperature": 0, "reasoning_effort": "low"})
@@ -1171,8 +1189,8 @@ def raw(base, method, path, body=None, key=KEY, headers=None, timeout=120):
 
 class Stream:
     """A streamed request read on a thread: `events` (parsed `data:` lines),
-    `done` (saw `data: [DONE]`), `ended` (the response or the connection
-    ended), `close()` hangs up."""
+    `named` (`(event name or None, data)`), `done` (saw `data: [DONE]`),
+    `ended` (the response or the connection ended), `close()` hangs up."""
 
     def __init__(self, base, path, body, key=KEY, headers=None):
         host, port = base[len("http://"):].rsplit(":", 1)
@@ -1186,11 +1204,12 @@ class Stream:
         self.resp = self.conn.getresponse()
         self.status = self.resp.status
         self.headers = {k.lower(): v for k, v in self.resp.getheaders()}
-        self.events, self.done, self.end_time = [], False, None
+        self.events, self.named, self.done, self.end_time = [], [], False, None
         self.ended = threading.Event()
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
+        name = None
         try:
             while True:
                 line = self.resp.readline()
@@ -1199,8 +1218,13 @@ class Stream:
                 line = line.decode().rstrip("\r\n")
                 if line == "data: [DONE]":
                     self.done = True
+                elif line.startswith("event: "):
+                    name = line[7:]
                 elif line.startswith("data: "):
                     self.events.append(json.loads(line[6:]))
+                    self.named.append((name, self.events[-1]))
+                elif not line:
+                    name = None
         except Exception:
             pass
         self.end_time = time.time()
@@ -1333,6 +1357,200 @@ def run_cors_off(base):
     check("CORS off: a preflight is not answered", s in (401, 405) and "access-control-allow-origin" not in hd, str(s))
 
 
+# ---------------------------------------------------------------- held-back text at the end of a stream
+
+FORCE_A = {"logit_bias": {"65": 100}, "temperature": 0}  # the tiny tokenizer is byte-level: 65 is "A"
+
+
+def messages_text(named):
+    return "".join(d["delta"].get("text", "") for _, d in named if d.get("type") == "content_block_delta")
+
+
+def responses_text(named):
+    return "".join(d["delta"] for _, d in named if d.get("type") == "response.output_text.delta")
+
+
+def run_stream_tail(base):
+    """A stream must send what the stop matcher held back when the response
+    ended.  logit_bias forces "A" every token, and the stop string "AB"
+    makes the last "A" a possible stop prefix: it is held back, never
+    becomes a stop, and the response ends at max_tokens.  The non-streamed
+    response has all 8; a stream that drops the held-back tail has 7."""
+    want = "A" * 8
+    stop = ["AB"]
+    cases = [
+        ("chat", "/v1/chat/completions", {"messages": user("hi"), "max_tokens": 8, "stop": stop},
+         lambda r: r["choices"][0]["message"]["content"], lambda st: joined(st.events, "content")),
+        ("completions", "/v1/completions", {"prompt": "hi", "max_tokens": 8, "stop": stop},
+         lambda r: r["choices"][0]["text"], lambda st: "".join(c["choices"][0]["text"] for c in st.events if c.get("choices"))),
+        ("messages", "/v1/messages", {"messages": user("hi"), "max_tokens": 8, "stop_sequences": stop},
+         lambda r: "".join(b.get("text", "") for b in r["content"]), lambda st: messages_text(st.named)),
+        ("responses", "/v1/responses", {"input": "hi", "max_output_tokens": 8},
+         lambda r: r["output"][0]["content"][0]["text"], lambda st: responses_text(st.named)),
+    ]
+    for name, path, body, plain_text, stream_text in cases:
+        body = {**body, **FORCE_A}
+        if name == "responses":
+            body["stop"] = stop  # the chat endpoint's extension, passed through
+        s, r = call(base, path, body)
+        whole = plain_text(r) if s == 200 else f"{s} {r}"
+        st = Stream(base, path, body)
+        st.ended.wait(30)
+        streamed = stream_text(st) if st.status == 200 else f"{st.status}"
+        check(f"stream tail, {name}: a stop-string prefix held back at the end is streamed (control: non-streamed has it)",
+              whole == want and streamed == want, f"non-streamed {whole!r}, streamed {streamed!r}")
+
+
+# ---------------------------------------------------------------- Anthropic Messages (tiny)
+
+def anth(base, path, body, key=KEY, headers=None):
+    return raw(base, "POST", path, body, key=None, headers={"x-api-key": key, "anthropic-version": "2023-06-01",
+                                                          **(headers or {})} if key else headers)
+
+
+def anth_error(r, kind):
+    return isinstance(r, dict) and r.get("type") == "error" and r.get("error", {}).get("type") == kind
+
+
+def run_messages_tiny(base):
+    hi = [{"role": "user", "content": [{"type": "text", "text": "hello there, how are you today?"}]}]
+    body = {"model": "claude-any-name", "max_tokens": 12, "messages": hi, "system": "You are terse.", "temperature": 0}
+    s, _, n = anth(base, "/v1/messages/count_tokens", {"messages": hi, "system": "You are terse.", "model": "x"})
+    s1, _, r1 = anth(base, "/v1/messages", body)
+    s2, _, r2 = anth(base, "/v1/messages", body)
+    ok = s == 200 and s1 == 200 and s2 == 200
+    check("messages: x-api-key accepted, any model name, a message with a text block",
+          ok and r1["type"] == "message" and r1["role"] == "assistant" and r1["content"][0]["type"] == "text"
+          and r1["stop_reason"] in ("end_turn", "max_tokens") and r1["id"].startswith("msg_"), f"{s1} {str(r1)[:300]}")
+    if not ok:
+        return
+    u1, u2 = r1["usage"], r2["usage"]
+    check("messages: usage: input_tokens + cache_read_input_tokens = count_tokens; the repeat reads the cache",
+          u1["input_tokens"] + u1["cache_read_input_tokens"] == n["input_tokens"]
+          and u2["input_tokens"] + u2["cache_read_input_tokens"] == n["input_tokens"]
+          and u2["cache_read_input_tokens"] > 0 and u1["output_tokens"] >= 1
+          and (r1["stop_reason"] == "max_tokens") == (u1["output_tokens"] == 12)
+          and r2["content"] == r1["content"], f"count {n}, usage {u1} then {u2}")
+    s, _, t = raw(base, "POST", "/tokenize", {"messages": [{"role": "system", "content": "You are terse."}] + hi})
+    check("messages: count_tokens equals /tokenize of the same chat", s == 200 and t["count"] == n["input_tokens"],
+          f"{t.get('count') if s == 200 else s} vs {n['input_tokens']}")
+    # streamed: Anthropic's exact event sequence, the same text
+    st = Stream(base, "/v1/messages", body, key=None, headers={"x-api-key": KEY})
+    st.ended.wait(30)
+    kinds = [d.get("type") for _, d in st.named]
+    names_ok = all(n == d.get("type") for n, d in st.named)
+    expect_head = ["message_start", "ping", "content_block_start"]
+    deltas = [k for k in kinds[3:-3] if k != "ping"]
+    check("messages stream: message_start, ping, content_block_start, text deltas, content_block_stop, message_delta, "
+          "message_stop; every event named after its type",
+          st.status == 200 and names_ok and kinds[:3] == expect_head and set(deltas) <= {"content_block_delta"}
+          and kinds[-3:] == ["content_block_stop", "message_delta", "message_stop"]
+          and st.headers.get("content-type") == "text/event-stream", " ".join(kinds)[:400])
+    md = st.named[-2][1] if len(st.named) >= 2 else {}
+    check("messages stream: the same text as non-streamed, message_delta carries stop_reason and usage",
+          messages_text(st.named) == r1["content"][0]["text"] and md.get("delta", {}).get("stop_reason") == r1["stop_reason"]
+          and md.get("usage", {}).get("output_tokens") == u1["output_tokens"]
+          and md["usage"]["input_tokens"] + md["usage"]["cache_read_input_tokens"] == n["input_tokens"],
+          f"{messages_text(st.named)!r} vs {r1['content'][0]['text']!r}; {md}")
+    # stop_sequences: stop_reason stop_sequence, and which one
+    s, _, r = anth(base, "/v1/messages", {**body, **FORCE_A, "max_tokens": 8, "stop_sequences": ["zz", "AAA"]})
+    check("messages: stop_sequences: stop_reason stop_sequence, stop_sequence names it, the text stops before it",
+          s == 200 and r["stop_reason"] == "stop_sequence" and r["stop_sequence"] == "AAA" and r["content"][0]["text"] == "",
+          str(r)[:300])
+    s, _, r = anth(base, "/v1/messages", {**body, **FORCE_A, "max_tokens": 8, "stop_sequences": ["zz"]})
+    check("CONTROL: a stop sequence that never comes: max_tokens, stop_sequence null",
+          s == 200 and r["stop_reason"] == "max_tokens" and r["stop_sequence"] is None and r["content"][0]["text"] == "A" * 8,
+          str(r)[:300])
+    # errors in Anthropic's shape
+    for name, want, kind, body2, key in [
+        ("max_tokens missing", 400, "invalid_request_error", {"messages": hi}, KEY),
+        ("a server tool", 400, "invalid_request_error", {**body, "tools": [{"type": "web_search_20250305", "name": "web_search"}]}, KEY),
+        ("a document block", 400, "invalid_request_error",
+         {**body, "messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "text", "data": "x"}}]}]}, KEY),
+        ("an image without a vision tower", 501, "api_error",
+         {**body, "messages": [{"role": "user", "content": [{"type": "image", "source": {
+             "type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}]}]}, KEY),
+        ("max_tokens above the server's limit", 400, "invalid_request_error", {**body, "max_tokens": 4096}, KEY),
+        ("a wrong x-api-key", 401, "authentication_error", body, "wrong"),
+    ]:
+        s, _, r = anth(base, "/v1/messages", body2, key=key)
+        check(f"messages: refused in Anthropic's error shape: {name}", s == want and anth_error(r, kind), f"{s} {r}")
+    s, _, r = raw(base, "POST", "/v1/messages", body, key=None)
+    check("messages: no key at all is a 401 in Anthropic's shape", s == 401 and anth_error(r, "authentication_error"), f"{s} {r}")
+
+
+# ---------------------------------------------------------------- OpenAI Responses (tiny)
+
+def run_responses_tiny(base):
+    sys_prompt = "You answer in short sentences. " * 7
+    body = {"model": "any", "instructions": sys_prompt, "input": "hello there", "max_output_tokens": 8, "temperature": 0}
+    s1, r1 = call(base, "/v1/responses", body)
+    s2, r2 = call(base, "/v1/responses", body)
+    if not (s1 == 200 and s2 == 200):
+        check("responses: a plain request", False, f"{s1} {r1}")
+        return
+    msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "hello there"}]
+    _, t = call(base, "/tokenize", {"messages": msgs})
+    out = r1["output"]
+    text = out[0]["content"][0]["text"]
+    check("responses: a response object with one message item, usage against /tokenize, the repeat reads the cache",
+          r1["object"] == "response" and r1["status"] in ("completed", "incomplete") and len(out) == 1
+          and out[0]["type"] == "message" and out[0]["content"][0]["type"] == "output_text"
+          and r1["usage"]["input_tokens"] == t["count"] and r2["usage"]["input_tokens_details"]["cached_tokens"] > 0
+          and r1["usage"]["total_tokens"] == r1["usage"]["input_tokens"] + r1["usage"]["output_tokens"]
+          and (r1["status"] == "incomplete") == (r1["usage"]["output_tokens"] == 8)
+          and (r1["incomplete_details"] or {}).get("reason", "max_output_tokens") == "max_output_tokens"
+          and r1["instructions"] == sys_prompt, json.dumps(r1)[:400])
+    # streamed: the event sequence, sequence numbers, the same text
+    st = Stream(base, "/v1/responses", body)
+    st.ended.wait(30)
+    kinds = [d.get("type") for _, d in st.named]
+    seq = [d.get("sequence_number") for _, d in st.named]
+    final = st.named[-1][1].get("response", {}) if st.named else {}
+    head = ["response.created", "response.in_progress", "response.output_item.added", "response.content_part.added"]
+    tail = ["response.output_text.done", "response.content_part.done", "response.output_item.done", f"response.{r1['status']}"]
+    check("responses stream: created, in_progress, item added, part added, text deltas, text done, part done, item done, "
+          "completed; sequence numbers 0, 1, 2, ...; every event named after its type",
+          st.status == 200 and kinds[:4] == head and kinds[-4:] == tail
+          and set(kinds[4:-4]) <= {"response.output_text.delta"} and seq == list(range(len(seq)))
+          and all(n == d.get("type") for n, d in st.named), " ".join(kinds)[:400])
+    done_text = next((d["text"] for _, d in st.named if d.get("type") == "response.output_text.done"), None)
+    check("responses stream: the deltas, output_text.done and the final response all hold the non-streamed text",
+          responses_text(st.named) == text and done_text == text
+          and final.get("output", [{}])[0].get("content", [{}])[0].get("text") == text
+          and final["usage"]["output_tokens"] == r1["usage"]["output_tokens"], f"{responses_text(st.named)!r} vs {text!r}")
+    # previous_response_id: the stored conversation comes first (instructions do not carry over)
+    s3, r3 = call(base, "/v1/responses", {"input": "and then?", "previous_response_id": r1["id"], "max_output_tokens": 4,
+                                          "temperature": 0})
+    _, t3 = call(base, "/tokenize", {"messages": msgs[1:] + [{"role": "assistant", "content": text},
+                                                            {"role": "user", "content": "and then?"}]})
+    s4, r4 = call(base, "/v1/responses", {"input": "and then?", "max_output_tokens": 4, "temperature": 0})
+    _, t4 = call(base, "/tokenize", {"messages": [{"role": "user", "content": "and then?"}]})
+    check("responses: previous_response_id prepends the stored conversation (prompt = /tokenize of it; control: without, "
+          "only the new input)",
+          s3 == 200 and s4 == 200 and r3["usage"]["input_tokens"] == t3["count"] and r4["usage"]["input_tokens"] == t4["count"]
+          and t3["count"] > t4["count"] and r3["previous_response_id"] == r1["id"],
+          f"{r3.get('usage') if s3 == 200 else r3} vs {t3.get('count')}; control {t4.get('count')}")
+    # text.format json_schema: enforced like response_format
+    schema = {"type": "object", "x-guidance": {"whitespace_flexible": False},
+              "properties": {"a": {"enum": ["x", "yy"]}, "b": {"type": "boolean"}},
+              "required": ["a", "b"], "additionalProperties": False}
+    plain = {k: v for k, v in schema.items() if k != "x-guidance"}
+    good = 0
+    for seed in range(3):
+        s, r = call(base, "/v1/responses", {"input": "JSON please", "max_output_tokens": 40, "temperature": 1.0, "seed": seed,
+                                            "text": {"format": {"type": "json_schema", "name": "t", "schema": schema}}})
+        good += s == 200 and parses_and_validates(r["output"][0]["content"][0]["text"], plain) is None
+    check("responses: text.format json_schema: 3 seeds, every output validates", good == 3, f"{good} of 3")
+    for name, b in [("an unknown previous_response_id", {"input": "x", "previous_response_id": "resp_nope"}),
+                    ("a hosted tool", {"input": "x", "tools": [{"type": "web_search"}]}),
+                    ("an input_file", {"input": [{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}]}),
+                    ("background", {"input": "x", "background": True}),
+                    ("no input", {"model": "m"})]:
+        s, r = call(base, "/v1/responses", b)
+        check(f"responses: refused: {name}", s == 400 and r.get("error", {}).get("type") == "invalid_request_error", f"{s} {r}")
+
+
 # ---------------------------------------------------------------- /tokenize
 
 def run_tokenize(base, max_len):
@@ -1432,7 +1650,7 @@ def run_robustness(args):
                  "queue-control": ["--slots", "1"],
                  "timeout": ["--slots", "1", "--request-timeout", "2"],
                  "timeout-queued": ["--slots", "1", "--request-timeout", "0.000001"],
-                 "shutdown": ["--slots", "3", "--shutdown-grace", "5"],
+                 "shutdown": ["--slots", "5", "--shutdown-grace", "5"],
                  "shutdown-twice": ["--slots", "1", "--shutdown-grace", "30"],
                  "cors-any": ["--slots", "1", "--cors-origin", "*"]}[label]
         proc, base = start_server(args, extra, label)
@@ -1476,6 +1694,12 @@ def run_queue(base, proc):
           and val(m, "tenyak:request_rejected_total", reason="queue_full") == 2,
           f"health {h['running_requests']}/{h['waiting_requests']}, metrics {val(m, 'vllm:num_requests_running'):g}/"
           f"{val(m, 'vllm:num_requests_waiting'):g}, rejected {val(m, 'tenyak:request_rejected_total', reason='queue_full'):g}")
+    s, hd, r = anth(base, "/v1/messages", {"messages": user("hi"), "max_tokens": 4, "stream": True})
+    check("queue: /v1/messages gets the 429 in Anthropic's shape (rate_limit_error), with Retry-After",
+          s == 429 and hd.get("retry-after") == "1" and anth_error(r, "rate_limit_error"), f"{s} {r}")
+    s, hd, r = raw(base, "POST", "/v1/responses", {"input": "hi", "max_output_tokens": 4})
+    check("queue: /v1/responses gets the 429 in OpenAI's shape",
+          s == 429 and hd.get("retry-after") == "1" and r["error"]["type"] == "rate_limit_exceeded", f"{s} {r}")
     a.close()
     b.close()
     idle = wait_until(lambda: health(base)[1].get("active_requests") == 0, 10)
@@ -1561,6 +1785,27 @@ def run_timeout(base, proc):
           idle and st == 200 and val(m, "vllm:request_success_total", finished_reason="timeout") == 2
           and val(m, "vllm:request_success_total", finished_reason="abort") == 0,
           f"timeout {val(m, 'vllm:request_success_total', finished_reason='timeout'):g}")
+    # the other APIs, each in its own shape
+    for path, body, want in [
+        ("/v1/messages", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000}, "error"),
+        ("/v1/responses", {"input": "hi", "max_output_tokens": 30000, "min_tokens": 30000}, "response.failed"),
+    ]:
+        st = Stream(base, path, body)
+        st.ended.wait(15)
+        kinds = [n for n, _ in st.named]
+        last = st.named[-1][1] if st.named else {}
+        if want == "error":
+            ok = anth_error(last, "timeout_error") and "message_stop" not in kinds and kinds[0] == "message_start"
+            msg = last.get("error", {}).get("message", "")
+        else:
+            ok = last.get("response", {}).get("status") == "failed" and "response.completed" not in kinds
+            msg = last.get("response", {}).get("error", {}).get("message", "")
+        check(f"timeout: a {path} stream ends with {want} ({'timeout_error' if want == 'error' else 'status failed'})",
+              st.status == 200 and kinds and kinds[-1] == want and ok and "--request-timeout" in msg and generated({"message": msg}) > 100,
+              f"{kinds[:3]}...{kinds[-2:]} {last}"[:400])
+    st, _, r = anth(base, "/v1/messages", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000})
+    check("timeout: a non-streamed /v1/messages request is a 504 timeout_error", st == 504 and anth_error(r, "timeout_error"),
+          f"{st} {r}")
 
 
 def run_timeout_queued(base, proc):
@@ -1588,10 +1833,12 @@ def run_shutdown(base, proc):
     short = Stream(base, "/v1/completions", {"prompt": "hi", "max_tokens": 3000, "min_tokens": 3000})
     long = Stream(base, "/v1/chat/completions", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000,
                                                  "stream_options": {"include_usage": True}})
+    msg = Stream(base, "/v1/messages", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000})
+    resp = Stream(base, "/v1/responses", {"input": "hi", "max_output_tokens": 30000, "min_tokens": 30000})
     plain = {}
     t = threading.Thread(target=lambda: plain.update(r=raw(base, "POST", "/v1/completions", LONG)))
     t.start()
-    started = running(base, 3)
+    started = running(base, 5)
     t_sig = time.time()
     proc.send_signal(signal.SIGTERM)
     draining = wait_until(lambda: health(base)[0] == 503, 2)
@@ -1603,6 +1850,9 @@ def run_shutdown(base, proc):
     s, _, _ = raw(base, "POST", "/tokenize", {"prompt": "x"})
     check("shutdown: /metrics and /tokenize still answer while draining",
           s == 200 and metric(base, "tenyak:request_rejected_total", reason="draining") == 1, str(s))
+    s, hd, r = anth(base, "/v1/messages", {"messages": user("hi"), "max_tokens": 4})
+    check("shutdown: a new /v1/messages request gets 503 in Anthropic's shape (overloaded_error)",
+          s == 503 and "retry-after" in hd and anth_error(r, "overloaded_error"), f"{s} {r}")
     short.ended.wait(10)
     check("shutdown: a request that finishes within the grace ends normally (finish_reason length, [DONE])",
           short.end_time and short.end_time > t_sig and short.end_time < t_sig + 5 and short.finish_reasons() == ["length"]
@@ -1614,6 +1864,17 @@ def run_shutdown(base, proc):
           len(fin) == 1 and fin[0]["choices"][0]["finish_reason"] == "abort" and fin[0]["usage"]["completion_tokens"] > 0
           and long.events[-1]["choices"] == [] and long.done and not long.errors() and 4.5 <= took < 8,
           f"{[f['choices'][0]['finish_reason'] for f in fin]} done {long.done} errors {long.errors()} at {took:.2f} s")
+    for st, path, want in [(msg, "/v1/messages", "error"), (resp, "/v1/responses", "response.failed")]:
+        st.ended.wait(5)
+        kinds = [n for n, _ in st.named]
+        last = st.named[-1][1] if st.named else {}
+        text = (last.get("error", {}) if want == "error" else last.get("response", {}).get("error") or {}).get("message", "")
+        took = (st.end_time or time.time()) - t_sig
+        check(f"shutdown: a {path} stream still running after the grace ends with {want} "
+              f"({'overloaded_error' if want == 'error' else 'status failed'}), after its deltas",
+              kinds and kinds[-1] == want and "shutting down" in text and len(kinds) > 4 and 4.5 <= took < 8
+              and (anth_error(last, "overloaded_error") if want == "error" else last["response"]["status"] == "failed"),
+              f"{kinds[:3]}...{kinds[-2:]} at {took:.2f} s: {text}")
     t.join(15)
     s, hd, r = plain.get("r", (None, {}, None))
     check("shutdown: a non-streamed request still running after the grace gets 503", s == 503 and "retry-after" in hd, f"{s} {r}")

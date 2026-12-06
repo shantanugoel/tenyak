@@ -83,6 +83,16 @@ impl StreamDecoder {
         self.hit
     }
 
+    /// The stop string that fired, when one did (Anthropic's `stop_sequence`).
+    pub fn stop_text(&self) -> Option<&str> {
+        let hit = self.hit.filter(|h| h.kind == StopKind::Text)?;
+        self.stops
+            .texts
+            .iter()
+            .find(|t| t.len() == hit.bytes && self.bytes.ends_with(t.as_bytes()))
+            .map(String::as_str)
+    }
+
     /// Feed one token.
     ///
     /// Returns the text that became safe to send — possibly empty, while a stop
@@ -288,6 +298,7 @@ mod tests {
         assert_eq!(hit.unwrap().kind, StopKind::Text);
         assert_eq!(d.text(), "hello ");
         assert_eq!(sent, "hello ", "the stop must not leak into the stream");
+        assert_eq!(d.stop_text(), Some("STOP"));
     }
 
     #[test]

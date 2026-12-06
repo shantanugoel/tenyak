@@ -15,7 +15,8 @@ Stages
            logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
            and tenyak-serve over HTTP (serve_e2e.py --tiny: timings, /metrics,
            grammar masks, logprobs, logit_bias, /tokenize, --max-queue,
-           --request-timeout, graceful shutdown, CORS)
+           --request-timeout, graceful shutdown, CORS, /v1/messages and
+           /v1/responses, every stream's held-back tail)
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid
