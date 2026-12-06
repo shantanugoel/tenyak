@@ -21,6 +21,7 @@ pub mod weights;
 pub mod workspace;
 
 pub use forward::Engine;
+pub use tenyak_cuda::kernels::KvDtype;
 pub use profile::{Profile, Stage};
 pub use rope::RopeTable;
 pub use scheduler::{Scheduler, StepReport};

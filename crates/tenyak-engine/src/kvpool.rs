@@ -59,6 +59,11 @@ pub struct KvStats {
 }
 
 impl Engine {
+    /// The KV rows' format (`--kv-cache-dtype`).
+    pub fn kv_dtype(&self) -> crate::KvDtype {
+        self.state.kv_dtype
+    }
+
     /// The pooled KV cache's budget in bytes, `None` for the dense layout.
     pub fn kv_budget(&self) -> Option<usize> {
         self.kv_budget

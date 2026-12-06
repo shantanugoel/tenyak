@@ -72,6 +72,8 @@ pub struct EngineConfig {
     /// `--kv-cache-gb`: one KV budget of this many bytes shared by the slots,
     /// backed on demand; `None`: `slots x max_len` allocated up front.
     pub kv_cache: Option<usize>,
+    /// `--kv-cache-dtype`: the format of the KV rows (trunk and MTP head).
+    pub kv_dtype: tenyak_engine::KvDtype,
     /// Build the vision tower, for this many patches at most.
     pub vision_max_patches: Option<usize>,
     /// The prefix cache with this many snapshots per slot; `None`: off.
@@ -107,6 +109,8 @@ pub struct EngineInfo {
     /// recurrent state and indexer tails when pooled).
     pub kv_budget: Option<usize>,
     pub state_bytes: usize,
+    /// The KV rows' format.
+    pub kv_dtype: tenyak_engine::KvDtype,
     /// Bytes one slot's KV and pooled keys (trunk and MTP head) take at
     /// `max_len`.
     pub kv_slot_max_bytes: usize,
@@ -300,7 +304,7 @@ pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, Str
 }
 
 fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
-    let mut engine = Engine::with_kv_cache(
+    let mut engine = Engine::with_kv_options(
         &cfg.model_dir,
         cfg.row_budget,
         cfg.slots,
@@ -309,6 +313,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         // or SPEC_MAX_ROWS over several
         cfg.slots.max(tenyak_engine::scheduler::SPEC_MAX_K + 1).max(tenyak_engine::scheduler::SPEC_MAX_ROWS),
         cfg.kv_cache,
+        cfg.kv_dtype,
     )?;
     if let Some(patches) = cfg.vision_max_patches {
         engine.enable_vision(patches)?;
@@ -326,6 +331,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         prefix_snapshot_bytes: 0,
         prefix_pool_bytes: 0,
         kv_budget: engine.kv_budget(),
+        kv_dtype: engine.kv_dtype(),
         state_bytes: engine.state.device_bytes() + engine.mtp.as_ref().map_or(0, |m| m.state.device_bytes()),
         kv_slot_max_bytes: engine.kv_fresh(engine.state.max_len),
     };

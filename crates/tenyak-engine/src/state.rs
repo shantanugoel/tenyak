@@ -22,6 +22,7 @@
 
 use std::os::raw::c_void;
 
+use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{memset, DeviceBuf, Stream, VmmRange};
 use tenyak_model::TextConfig;
 
@@ -246,6 +247,9 @@ pub struct QsaState {
     pub idx_tail_len: *mut i32,
     pub idx_ngroups: *mut i32,
     pub kv_len: *mut i32,
+    /// The KV rows' format and the bytes between two slots' rows.
+    pub kv_dtype: KvDtype,
+    pub kv_slot: usize,
 }
 
 pub struct StatePool {
@@ -257,9 +261,11 @@ pub struct StatePool {
     /// bf16 `[n_linear, slots, conv_dim, K-1]` — DeltaNet conv history.
     gdn_conv: Layered,
 
-    /// bf16 `[n_full, slots, max_len, nkv, head_dim]`
+    /// `[n_full, slots, max_len, row]`: one token's row is `kv_row` bytes,
+    /// bf16 `[nkv, head_dim]` or a quantised row (`kernels/tenyak_kvq.cuh`).
+    /// A paged pool rounds each slot's slice up to whole pages.
     kv_k: Layered,
-    /// bf16 `[n_full, slots, max_len, nkv, head_dim]`
+    /// The same for V.
     kv_v: Layered,
     /// bf16 `[n_full, slots, max_groups, indexer_head_dim]` — pooled indexer keys.
     idx_k: Layered,
@@ -295,6 +301,11 @@ pub struct StatePool {
     /// The KV rows and pooled indexer keys are paged (`--kv-cache-gb`):
     /// backed on demand, see [`StatePool::new_paged`].
     pub paged: bool,
+    /// The KV rows' format (`--kv-cache-dtype`); the pooled indexer keys
+    /// are bf16 whatever it is.
+    pub kv_dtype: KvDtype,
+    /// Bytes of one token's row of `kv_k` (and of `kv_v`).
+    pub kv_row: usize,
 }
 
 /// Rows a paged slot is committed past the end of the rows it is about to
@@ -305,16 +316,31 @@ pub const KV_PAD: usize = 128;
 
 
 impl StatePool {
-    pub fn new(cfg: &TextConfig, slots: usize, max_len: usize) -> Result<Self, String> {
+    pub fn new(cfg: &TextConfig, slots: usize, max_len: usize, kv_dtype: KvDtype) -> Result<Self, String> {
         let max_groups = max_len.div_ceil(cfg.indexer_compress_ratio) + 1;
-        Self::build(cfg, slots, max_len, max_groups, false)
+        Self::build(cfg, slots, max_len, max_groups, false, kv_dtype)
+    }
+
+    /// Bytes of one token's row of the K (or V) cache in `kv_dtype`.
+    pub fn kv_row_bytes(cfg: &TextConfig, kv_dtype: KvDtype) -> Result<usize, String> {
+        kv_dtype.row_bytes(cfg.num_key_value_heads, cfg.head_dim()).ok_or_else(|| {
+            format!(
+                "KV cache dtype {} does not support {} kv heads of head_dim {}",
+                kv_dtype.name(),
+                cfg.num_key_value_heads,
+                cfg.head_dim()
+            )
+        })
     }
 
     /// The layout of a paged pool for `max_len`: `max_len` and `max_groups`
     /// rounded up so that one slot's KV rows and its pooled keys are whole
     /// pages (2 MiB on GB10: 2048 rows, 8192 groups), which is what lets each
     /// slice be mapped on its own.  The kernels take both as the per-slot
-    /// stride, so nothing else changes.
+    /// stride, so nothing else changes.  (A quantised KV cache keeps this
+    /// `max_len` and rounds each slot's slice of rows up to a page instead:
+    /// its rows are not a power of two, and its kernels take the stride in
+    /// bytes.)
     pub fn paged_layout(cfg: &TextConfig, max_len: usize) -> (usize, usize) {
         let g = VmmRange::granularity().max(1);
         let row = cfg.num_key_value_heads * cfg.head_dim() * 2;
@@ -329,12 +355,19 @@ impl StatePool {
     /// reserved address space, backed page by page as [`StatePool::kv_commit`]
     /// asks, at [`StatePool::paged_layout`]'s `max_len`.  Everything else is
     /// allocated for every slot as in [`StatePool::new`].
-    pub fn new_paged(cfg: &TextConfig, slots: usize, max_len: usize) -> Result<Self, String> {
+    pub fn new_paged(cfg: &TextConfig, slots: usize, max_len: usize, kv_dtype: KvDtype) -> Result<Self, String> {
         let (len, groups) = Self::paged_layout(cfg, max_len);
-        Self::build(cfg, slots, len, groups, true)
+        Self::build(cfg, slots, len, groups, true, kv_dtype)
     }
 
-    fn build(cfg: &TextConfig, slots: usize, max_len: usize, max_groups: usize, paged: bool) -> Result<Self, String> {
+    fn build(
+        cfg: &TextConfig,
+        slots: usize,
+        max_len: usize,
+        max_groups: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<Self, String> {
         let n_linear = (0..cfg.num_hidden_layers).filter(|&l| !cfg.is_full_attention(l)).count();
         let n_full = cfg.num_hidden_layers - n_linear;
         let n_ple = cfg.ple_layer_ids.len();
@@ -343,11 +376,11 @@ impl StatePool {
         let dk = cfg.linear_key_head_dim;
         let dv = cfg.linear_value_head_dim;
         let conv_dim = dk * cfg.linear_num_key_heads * 2 + dv * hv;
-        let nkv = cfg.num_key_value_heads;
-        let hd = cfg.head_dim();
         let ratio = cfg.indexer_compress_ratio;
         let idx_dim = cfg.indexer_head_dim;
         let positional = if paged { Layered::new_paged } else { Layered::new };
+        let kv_row = Self::kv_row_bytes(cfg, kv_dtype)?;
+        let kv_per = kv_slice_bytes(max_len, kv_row, paged);
 
         let hdim = cfg.hc_count * cfg.hidden_size;
         let ple_state = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
@@ -364,8 +397,8 @@ impl StatePool {
                 conv_dim * (cfg.linear_conv_kernel_dim - 1) * 2,
                 "gdn_conv",
             )?,
-            kv_k: positional(n_full, slots, max_len * nkv * hd * 2, "kv_k")?,
-            kv_v: positional(n_full, slots, max_len * nkv * hd * 2, "kv_v")?,
+            kv_k: positional(n_full, slots, kv_per, "kv_k")?,
+            kv_v: positional(n_full, slots, kv_per, "kv_v")?,
             idx_k: positional(n_full, slots, max_groups * idx_dim * 2, "idx_k")?,
             idx_tail: Layered::new(n_full, slots, ratio * idx_dim * 2, "idx_tail")?,
             idx_tail_pos: Layered::new(n_full, slots, ratio * 4, "idx_tail_pos")?,
@@ -382,6 +415,8 @@ impl StatePool {
             max_groups,
             ratio,
             paged,
+            kv_dtype,
+            kv_row,
         })
     }
 
@@ -391,9 +426,8 @@ impl StatePool {
     /// `(KV rows, pooled keys)`, with [`KV_PAD`] rows of slack.
     fn kv_want(&self, end: usize) -> (usize, usize) {
         let rows = (end + KV_PAD).min(self.max_len);
-        let row = self.kv_k.per / self.max_len.max(1);
         let group = self.idx_k.per / self.max_groups.max(1);
-        (rows * row, (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * group)
+        (rows * self.kv_row, (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * group)
     }
 
     /// Bytes [`StatePool::kv_commit`] of `end` would map for `slot` (0 when
@@ -428,9 +462,8 @@ impl StatePool {
         if !self.paged {
             return self.max_len;
         }
-        let row = self.kv_k.per / self.max_len.max(1);
         let group = self.idx_k.per / self.max_groups.max(1);
-        let kv = self.kv_k.committed_per_layer(slot).min(self.kv_v.committed_per_layer(slot)) / row.max(1);
+        let kv = self.kv_k.committed_per_layer(slot).min(self.kv_v.committed_per_layer(slot)) / self.kv_row.max(1);
         let groups = self.idx_k.committed_per_layer(slot) / group.max(1);
         kv.min(groups.saturating_sub(1) * self.ratio)
     }
@@ -450,8 +483,7 @@ impl StatePool {
     /// Verification only: see [`Layered::remap_for_test`] (KV keys of
     /// sparse-attention layer `qi`, the page under row `row`).
     pub fn kv_remap_for_test(&self, qi: usize, slot: usize, row: usize) -> Result<(), String> {
-        let rb = self.kv_k.per / self.max_len.max(1);
-        self.kv_k.remap_for_test(qi, slot, row * rb)
+        self.kv_k.remap_for_test(qi, slot, row * self.kv_row)
     }
 
     // ---- per-(layer, slot) pointers ------------------------------------
@@ -503,6 +535,8 @@ impl StatePool {
             idx_tail_len: self.idx_tail_len.at(qi, 0) as *mut i32,
             idx_ngroups: self.idx_ngroups.at(qi, 0) as *mut i32,
             kv_len: self.kv_len.at(qi, 0) as *mut i32,
+            kv_dtype: self.kv_dtype,
+            kv_slot: self.kv_k.per,
         }
     }
 
@@ -580,14 +614,8 @@ impl StatePool {
                 l.layers * l.per
             })
             .sum();
-        let per_token: usize = [2usize, 3, 4]
-            .iter()
-            .map(|&i| {
-                let l = self.layered()[i];
-                l.layers * l.per
-            })
-            .sum::<usize>()
-            / self.max_len.max(1);
+        // (a paged slice is rounded up to a page: count the rows themselves)
+        let per_token = self.n_full * (2 * self.kv_row + self.idx_k.per / self.max_len.max(1));
         (fixed, per_token)
     }
 
@@ -706,7 +734,7 @@ impl StatePool {
     /// the first one's state at `r` (the per-slot layout is contiguous, so
     /// each range is one copy).  `idx`: include the pooled keys.
     pub(crate) fn positional(&self, slot: usize, r: usize, idx: bool) -> Vec<(*mut c_void, usize)> {
-        let row = self.kv_k.per / self.max_len.max(1);
+        let row = self.kv_row;
         let group = self.idx_k.per / self.max_groups.max(1);
         let mut v = Vec::new();
         for l in 0..self.kv_k.layers {
@@ -882,6 +910,14 @@ impl StateSnapshot {
         }
         Ok(())
     }
+}
+
+/// Bytes of one `(layer, slot)` slice of KV rows: `max_len` rows, rounded
+/// up to whole pages when paged (a no-op for bf16, whose paged `max_len` is
+/// already a whole number of pages).
+pub(crate) fn kv_slice_bytes(max_len: usize, row: usize, paged: bool) -> usize {
+    let b = max_len * row;
+    if paged { b.next_multiple_of(VmmRange::granularity().max(1)) } else { b }
 }
 
 fn gcd(a: usize, b: usize) -> usize {

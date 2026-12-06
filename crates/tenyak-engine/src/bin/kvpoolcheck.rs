@@ -96,10 +96,12 @@ fn main() {
     }
     let dir = Path::new(&args[1]);
     let cfg = Config::load(dir).expect("config").text_config;
-    let row = cfg.num_key_value_heads * cfg.head_dim() * 2;
+    // (TENYAK_KV_DTYPE: the KV rows' format, as the engines below take it)
+    let dtype = tenyak_engine::KvDtype::from_env().expect("TENYAK_KV_DTYPE");
+    let row = tenyak_engine::state::StatePool::kv_row_bytes(&cfg, dtype).expect("kv row");
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");
-    // rows per page of KV
+    // whole rows per page of KV (a quantised row need not divide the page)
     let r = page / row;
     // request A crosses four page boundaries in prefill and one more while
     // decoding (a slot is backed KV_PAD + SPEC_MAX_K + 1 rows ahead)
@@ -130,7 +132,8 @@ fn main() {
         }
     };
     println!(
-        "page {} KiB = {r} KV rows; A {n_a} tokens, B {n_b}, decode {decode}; phase 3: 4 x {p3} tokens, decode {d3}; spec k {}",
+        "KV {}: page {} KiB = {r} KV rows; A {n_a} tokens, B {n_b}, decode {decode}; phase 3: 4 x {p3} tokens, decode {d3}; spec k {}",
+        dtype.name(),
         page / 1024,
         tenyak_engine::scheduler::default_spec_k()
     );
@@ -156,7 +159,7 @@ fn main() {
         if remap {
             let len = eng.state.seq_len[slot];
             eng.kv_remap_for_test(slot, 0).expect("remap");
-            if (len - 1) / r != 0 {
+            if (len - 1) * row / page != 0 {
                 eng.kv_remap_for_test(slot, len - 1).expect("remap");
             }
         }
@@ -197,7 +200,7 @@ fn main() {
     );
     // pages request A's KV rows (with the slack) span; each one must have
     // been mapped by its own growth step
-    let pages = (n_a + decode + KV_PAD).div_ceil(r);
+    let pages = ((n_a + decode + KV_PAD) * row).div_ceil(page);
     check(
         st.grows as usize >= pages,
         "growth: the slot grew step by step",
@@ -243,7 +246,11 @@ fn main() {
         eng.set_kv_budget(SLOTS * fit + (grown - fit)).expect("budget");
         sched = Scheduler::new(eng, CHUNK, CHUNK).expect("scheduler");
         if prefix {
-            sched.enable_prefix_cache(PrefixConfig { checkpoints: 1, ..PrefixConfig::default() }).expect("prefix cache");
+            // no tail cache point: with quantised KV rows the prompts pass
+            // `tail_min_prompt`, and a split prefill is not bit-identical to
+            // the unconstrained run's
+            let cfg = PrefixConfig { checkpoints: 1, tail_min_prompt: usize::MAX, ..PrefixConfig::default() };
+            sched.enable_prefix_cache(cfg).expect("prefix cache");
         }
         let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3).1).collect();
         // tokens each had when the first preemption happened

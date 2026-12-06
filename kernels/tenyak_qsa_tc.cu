@@ -32,6 +32,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
+
+#include "tenyak_kvq.cuh"
 
 typedef __nv_bfloat16 bf16;
 
@@ -217,18 +220,44 @@ __device__ __forceinline__ int qtc_off(int row, int chunk) {
     return row * QTC_D + ((chunk ^ (row & 7)) << 3);
 }
 
-template <int R>
+// A quantised cache (tenyak_kvq.cuh) is gathered raw into a double-buffered
+// staging area with cp.async, one row of one kv head per (tile row, K|V):
+//   [value bytes][nvfp4: 16 B block scales][fp32 row scale][pad]
+// and dequantised into a single bf16 K/V tile in the layout the bf16 path
+// gathers into, so the MMA code is unchanged.
+template <int FMT> struct QtcStage {
+    static constexpr int HB = FMT == KVQ_NVFP4 ? QTC_D / 2 : QTC_D;  // value bytes
+    static constexpr int BS = FMT == KVQ_NVFP4 ? HB : -1;            // block scales
+    static constexpr int RS = FMT == KVQ_NVFP4 ? HB + 16 : HB;       // row scale
+    static constexpr int ROW = RS + 16;                              // staging row
+    static constexpr int NCH = HB / 16 + (FMT == KVQ_NVFP4 ? 1 : 0) + 1;  // copies per row
+};
+
+template <int FMT>
+__host__ __forceinline__ size_t qtc_smem_bytes(int R) {
+    const size_t tail = 6 * QTC_KT * 4 + (size_t)(R / 2) * QTC_KT * 4;
+    if (FMT == KVQ_BF16) return (size_t)2 * 2 * QTC_KT * QTC_D * sizeof(bf16) + tail;
+    return (size_t)2 * QTC_KT * QTC_D * sizeof(bf16) + (size_t)2 * 2 * QTC_KT * QtcStage<FMT>::ROW + tail;
+}
+
+template <int R, int FMT>
 __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
-    const bf16 *__restrict__ q, const bf16 *__restrict__ k_cache, const bf16 *__restrict__ v_cache,
+    const bf16 *__restrict__ q, const void *__restrict__ k_cache, const void *__restrict__ v_cache,
     const int *__restrict__ slot, const int *__restrict__ tiles, const int *__restrict__ ntiles,
     const int *__restrict__ upos, const unsigned *__restrict__ umask,
     const int *__restrict__ ucount, bf16 *__restrict__ out, int Hq, int Hkv, int max_len, int W,
-    float scale_log2, int compact, const bf16 *__restrict__ gate, int gate_ld) {
+    float scale_log2, int compact, const bf16 *__restrict__ gate, int gate_ld,
+    long long slot_bytes, int row_bytes) {
     constexpr int NT = R * 16;
+    constexpr bool QUANT = FMT != KVQ_BF16;
+    // bf16: K/V tiles double-buffered; quantised: one bf16 tile, staging x2
+    constexpr int NBUF = QUANT ? 1 : 2;
+    using SG = QtcStage<FMT == KVQ_BF16 ? KVQ_FP8 : FMT>;
     extern __shared__ __align__(16) unsigned char qtc_smem[];
-    bf16 *Ks = (bf16 *)qtc_smem;                     // [2][KT][D]
-    bf16 *Vs = Ks + 2 * QTC_KT * QTC_D;              // [2][KT][D]
-    unsigned *Ms = (unsigned *)(Vs + 2 * QTC_KT * QTC_D); // [3][KT] masks, [3][KT] positions
+    bf16 *Ks = (bf16 *)qtc_smem;                     // [NBUF][KT][D]
+    bf16 *Vs = Ks + NBUF * QTC_KT * QTC_D;           // [NBUF][KT][D]
+    uint8_t *Raw = (uint8_t *)(Vs + NBUF * QTC_KT * QTC_D);  // quantised: [2][K|V][KT][ROW]
+    unsigned *Ms = (unsigned *)(Raw + (QUANT ? 2 * 2 * QTC_KT * SG::ROW : 0)); // [3][KT] masks, [3][KT] positions
     int *Ls = (int *)(Ms + 6 * QTC_KT);              // [R/2 warps][KT]
 
     const int tile = blockIdx.x;
@@ -262,8 +291,14 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
 
     const size_t row_stride = (size_t)Hkv * QTC_D;
-    const bf16 *kb = k_cache + (size_t)s * max_len * row_stride + (size_t)kvh * QTC_D;
-    const bf16 *vbp = v_cache + (size_t)s * max_len * row_stride + (size_t)kvh * QTC_D;
+    const bf16 *kb = (const bf16 *)k_cache + (size_t)s * max_len * row_stride + (size_t)kvh * QTC_D;
+    const bf16 *vbp = (const bf16 *)v_cache + (size_t)s * max_len * row_stride + (size_t)kvh * QTC_D;
+    // quantised: the slot's first token row, and where head kvh's pieces are
+    const uint8_t *kq = (const uint8_t *)k_cache + (size_t)s * slot_bytes;
+    const uint8_t *vq = (const uint8_t *)v_cache + (size_t)s * slot_bytes;
+    const int q_val = kvh * SG::HB;
+    const int q_bs = kvq_bs_off(FMT, Hkv, QTC_D) + kvh * (QTC_D / 16);
+    const int q_rs = kvq_rs_off(FMT, Hkv, QTC_D) + kvh * 4;
 
     // The union entries (position, query mask) of tile kt+2 are staged into a
     // 3-slot ring with cp.async while tile kt+1's K/V rows are gathered using
@@ -281,15 +316,71 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
         }
     };
     auto load_kv = [&](int kt) {
-        bf16 *K = Ks + (kt & 1) * QTC_KT * QTC_D;
-        bf16 *V = Vs + (kt & 1) * QTC_KT * QTC_D;
-        const int sl = kt % 3;
-        for (int c = tid; c < QTC_KT * 32; c += NT) {
-            const int row = c >> 5, ch = c & 31;
-            const bool valid = Mr[sl * QTC_KT + row] != 0u;
-            const int p = valid ? Pr[sl * QTC_KT + row] : 0;
-            qtc_cp16(K + qtc_off(row, ch), kb + (size_t)p * row_stride + ch * 8, valid);
-            qtc_cp16(V + qtc_off(row, ch), vbp + (size_t)p * row_stride + ch * 8, valid);
+        if constexpr (QUANT) {
+            // raw rows into staging buffer kt & 1 (an invalid row is zero-filled:
+            // its values and scales are 0, so it dequantises to 0 like bf16's)
+            uint8_t *KR = Raw + (kt & 1) * 2 * QTC_KT * SG::ROW;
+            uint8_t *VR = KR + QTC_KT * SG::ROW;
+            const int sl = kt % 3;
+            for (int c = tid; c < QTC_KT * SG::NCH; c += NT) {
+                const int row = c / SG::NCH, ch = c - row * SG::NCH;
+                const bool valid = Mr[sl * QTC_KT + row] != 0u;
+                const int p = valid ? Pr[sl * QTC_KT + row] : 0;
+                const uint8_t *ks = kq + (size_t)p * row_bytes, *vs = vq + (size_t)p * row_bytes;
+                uint8_t *kd = KR + row * SG::ROW, *vd = VR + row * SG::ROW;
+                if (ch < SG::HB / 16) {
+                    qtc_cp16(kd + ch * 16, ks + q_val + ch * 16, valid);
+                    qtc_cp16(vd + ch * 16, vs + q_val + ch * 16, valid);
+                } else if (ch == SG::NCH - 1) {
+                    qtc_cp4(kd + SG::RS, ks + q_rs, valid);
+                    qtc_cp4(vd + SG::RS, vs + q_rs, valid);
+                } else {
+                    qtc_cp16(kd + SG::BS, ks + q_bs, valid);
+                    qtc_cp16(vd + SG::BS, vs + q_bs, valid);
+                }
+            }
+        } else {
+            bf16 *K = Ks + (kt & 1) * QTC_KT * QTC_D;
+            bf16 *V = Vs + (kt & 1) * QTC_KT * QTC_D;
+            const int sl = kt % 3;
+            for (int c = tid; c < QTC_KT * 32; c += NT) {
+                const int row = c >> 5, ch = c & 31;
+                const bool valid = Mr[sl * QTC_KT + row] != 0u;
+                const int p = valid ? Pr[sl * QTC_KT + row] : 0;
+                qtc_cp16(K + qtc_off(row, ch), kb + (size_t)p * row_stride + ch * 8, valid);
+                qtc_cp16(V + qtc_off(row, ch), vbp + (size_t)p * row_stride + ch * 8, valid);
+            }
+        }
+    };
+    // quantised: staging buffer kt & 1 -> the bf16 tile, 8 elements a step
+    auto dequant = [&](int kt) {
+        const uint8_t *KR = Raw + (kt & 1) * 2 * QTC_KT * SG::ROW;
+        for (int c = tid; c < 2 * QTC_KT * 32; c += NT) {
+            const int kv = c / (QTC_KT * 32), r = c - kv * (QTC_KT * 32);
+            const int row = r >> 5, ch = r & 31;
+            const uint8_t *src = KR + (kv * QTC_KT + row) * SG::ROW;
+            const float rs = *reinterpret_cast<const float *>(src + SG::RS);
+            float f[8];
+            if constexpr (FMT == KVQ_FP8) {
+                const uint2 v = *reinterpret_cast<const uint2 *>(src + ch * 8);
+                const uint16_t *w = reinterpret_cast<const uint16_t *>(&v);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 x = kvq_e4m3x2(w[j]);
+                    f[2 * j] = x.x;
+                    f[2 * j + 1] = x.y;
+                }
+            } else {
+                const float sb = kvq_e4m3(src[SG::BS + ch / 2]);
+                const uint32_t v = *reinterpret_cast<const uint32_t *>(src + ch * 4);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) f[j] = kvq_e2m1((v >> (4 * j)) & 0xfu) * sb;
+            }
+            uint4 o;
+            unsigned *ov = reinterpret_cast<unsigned *>(&o);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) ov[j] = qtc_pack(f[2 * j] * rs, f[2 * j + 1] * rs);
+            *reinterpret_cast<uint4 *>((kv ? Vs : Ks) + qtc_off(row, ch)) = o;
         }
     };
 
@@ -311,8 +402,13 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
         if (kt + 2 < nkt) load_idx(kt + 2);
         if (kt + 1 < nkt) load_kv(kt + 1);
         qtc_commit();
-        const bf16 *K = Ks + st * QTC_KT * QTC_D;
-        const bf16 *V = Vs + st * QTC_KT * QTC_D;
+        if constexpr (QUANT) {
+            // staging kt landed at the wait; every warp is done with the tile
+            dequant(kt);
+            __syncthreads();
+        }
+        const bf16 *K = Ks + (QUANT ? 0 : st) * QTC_KT * QTC_D;
+        const bf16 *V = Vs + (QUANT ? 0 : st) * QTC_KT * QTC_D;
         const unsigned *M = Mr + (kt % 3) * QTC_KT;
 
         // ---- this warp's entries of the tile ----
@@ -478,12 +574,51 @@ static int qtc_r() {
 
 // Returns 1 if the tensor-core path ran, 0 if the caller must use the FMA path.
 // The KV cache must already hold this call's rows.
+template <int R, int FMT>
+static int qtc_launch(dim3 grid, size_t asmem, cudaStream_t st, const bf16 *q, const void *k_cache,
+                      const void *v_cache, const int *slot, const int *tiles, const int *ntiles,
+                      const int *upos, const unsigned *umask, const int *ucount, bf16 *out, int Hq,
+                      int Hkv, int max_len, int W, float scale_log2, int compact,
+                      const bf16 *gate, int gate_ld, long long slot_bytes, int row_bytes) {
+    static bool attr = false;
+    if (!attr) {
+        TY_CHECK(cudaFuncSetAttribute(k_qsa_tc_attn<R, FMT>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)asmem));
+        attr = true;
+    }
+    k_qsa_tc_attn<R, FMT><<<grid, R * 16, asmem, st>>>(q, k_cache, v_cache, slot, tiles, ntiles, upos,
+                                                       umask, ucount, out, Hq, Hkv, max_len, W,
+                                                       scale_log2, compact, gate, gate_ld,
+                                                       slot_bytes, row_bytes);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const void *k_cache,
+                                      const void *v_cache, const int *slot, const int *pos,
+                                      void *out, int T, int S, int max_len, int Hq, int Hkv,
+                                      int D, int W, const void *gate, int gate_ld, int kv_fmt,
+                                      long long slot_bytes, void *stream, int *ran);
+
 extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void *k_cache,
                                    const void *v_cache, const int *slot, const int *pos,
                                    void *out, int T, int S, int max_len, int Hq, int Hkv, int D,
                                    int W, const void *gate, int gate_ld, void *stream, int *ran) {
+    return ty_qsa_attention_tc_kv(q, out_idx, k_cache, v_cache, slot, pos, out, T, S, max_len, Hq,
+                                  Hkv, D, W, gate, gate_ld, KVQ_BF16, 0, stream, ran);
+}
+
+// `kv_fmt` / `slot_bytes`: the cache format and per-slot stride
+// (tenyak_kvq.cuh; bf16 ignores slot_bytes).
+extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const void *k_cache,
+                                      const void *v_cache, const int *slot, const int *pos,
+                                      void *out, int T, int S, int max_len, int Hq, int Hkv,
+                                      int D, int W, const void *gate, int gate_ld, int kv_fmt,
+                                      long long slot_bytes, void *stream, int *ran) {
     *ran = 0;
     if (D != QTC_D || Hq != Hkv * QTC_NREP || T <= 0 || T > 65536) return 0;
+    if (kv_fmt != KVQ_BF16 && kv_fmt != KVQ_FP8 && kv_fmt != KVQ_NVFP4) return 0;
+    const int row_bytes = kvq_row_bytes(kv_fmt, Hkv, D);
     const int R = qtc_r();
     const int nw_max = (max_len >> 7) + 2;
     const size_t usmem = (size_t)nw_max * 8;
@@ -534,8 +669,9 @@ extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void
                 T, R, nt, su / nt, su / nt / W, W, sr / nt);
         free(uc); free(tl);
     }
-    const size_t asmem = (size_t)2 * 2 * QTC_KT * QTC_D * sizeof(bf16) + 6 * QTC_KT * 4 +
-                         (size_t)(R / 2) * QTC_KT * 4;
+    const size_t asmem = kv_fmt == KVQ_FP8     ? qtc_smem_bytes<KVQ_FP8>(R)
+                         : kv_fmt == KVQ_NVFP4 ? qtc_smem_bytes<KVQ_NVFP4>(R)
+                                               : qtc_smem_bytes<KVQ_BF16>(R);
     static int compact = -1;
     if (compact < 0) {
         const char *e = getenv("TENYAK_QSA_TC_COMPACT");
@@ -556,37 +692,40 @@ extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void
     if (sc_left > 0 && compact && R == 16 &&
         cudaMalloc((void **)&qcopy, nq_el * sizeof(bf16)) == cudaSuccess)
         TY_CHECK(cudaMemcpyAsync(qcopy, q, nq_el * sizeof(bf16), cudaMemcpyDeviceToDevice, st));
-    if (R == 8) {
-        static bool a8 = false;
-        if (!a8) {
-            TY_CHECK(cudaFuncSetAttribute(k_qsa_tc_attn<8>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)asmem));
-            a8 = true;
-        }
-        k_qsa_tc_attn<8><<<grid, 8 * 16, asmem, st>>>(
-            (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles, ntiles,
-            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact, (const bf16 *)gate, gate_ld);
-    } else {
-        static bool a16 = false;
-        if (!a16) {
-            TY_CHECK(cudaFuncSetAttribute(k_qsa_tc_attn<16>,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)asmem));
-            a16 = true;
-        }
-        k_qsa_tc_attn<16><<<grid, 16 * 16, asmem, st>>>(
-            (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles, ntiles,
-            upos, umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact, (const bf16 *)gate, gate_ld);
+    {
+#define QTC_GO(RR, F)                                                                              \
+    qtc_launch<RR, F>(grid, asmem, st, (const bf16 *)q, k_cache, v_cache, slot, tiles, ntiles, upos, \
+                      umask, ucount, (bf16 *)out, Hq, Hkv, max_len, W, scale_log2, compact,         \
+                      (const bf16 *)gate, gate_ld, slot_bytes, row_bytes)
+        int rc;
+        if (kv_fmt == KVQ_FP8) rc = R == 8 ? QTC_GO(8, KVQ_FP8) : QTC_GO(16, KVQ_FP8);
+        else if (kv_fmt == KVQ_NVFP4) rc = R == 8 ? QTC_GO(8, KVQ_NVFP4) : QTC_GO(16, KVQ_NVFP4);
+        else rc = R == 8 ? QTC_GO(8, KVQ_BF16) : QTC_GO(16, KVQ_BF16);
+        if (rc != 0) return rc;
     }
-    TY_CHECK(cudaGetLastError());
     if (qcopy) {
         --sc_left;
         const size_t n = nq_el;
         bf16 *ref = nullptr;
         if (cudaMalloc((void **)&ref, n * sizeof(bf16)) == cudaSuccess) {
-            k_qsa_tc_attn<16><<<grid, 16 * 16, asmem, st>>>(
-                (const bf16 *)qcopy, (const bf16 *)k_cache, (const bf16 *)v_cache, slot, tiles,
-                ntiles, upos, umask, ucount, ref, Hq, Hkv, max_len, W, scale_log2, 0,
-                (const bf16 *)gate, gate_ld);
+            const int compact0 = 0;
+            {
+                const bf16 *q0 = qcopy;
+                const int compact = compact0;
+                auto launch16 = [&](auto fmt_tag) {
+                    constexpr int F = decltype(fmt_tag)::value;
+                    return qtc_launch<16, F>(grid, asmem, st, q0, k_cache, v_cache, slot, tiles,
+                                             ntiles, upos, umask, ucount, ref, Hq, Hkv, max_len, W,
+                                             scale_log2, compact, (const bf16 *)gate, gate_ld,
+                                             slot_bytes, row_bytes);
+                };
+                int rc2;
+                if (kv_fmt == KVQ_FP8) rc2 = launch16(std::integral_constant<int, KVQ_FP8>());
+                else if (kv_fmt == KVQ_NVFP4) rc2 = launch16(std::integral_constant<int, KVQ_NVFP4>());
+                else rc2 = launch16(std::integral_constant<int, KVQ_BF16>());
+                if (rc2 != 0) return rc2;
+            }
+#undef QTC_GO
             TY_CHECK(cudaStreamSynchronize(st));
             bf16 *ha = (bf16 *)malloc(n * sizeof(bf16)), *hb = (bf16 *)malloc(n * sizeof(bf16));
             cudaMemcpy(ha, ref, n * sizeof(bf16), cudaMemcpyDeviceToHost);

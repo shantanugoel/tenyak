@@ -65,6 +65,7 @@
 #include <cuda_runtime.h>
 #define PDL_GROUP 16
 #include "tenyak_pdl.cuh"
+#include "tenyak_kvq.cuh"
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
@@ -1892,6 +1893,37 @@ __global__ void k_qsa_cache_write(const bf16 *__restrict__ k, const bf16 *__rest
     if (threadIdx.x == 0) atomicMax(&kv_len[s], p + 1);
 }
 
+// The same write into a quantised cache (tenyak_kvq.cuh): one warp per head
+// row of K or V, `slot_bytes` the cache's per-slot stride, `row_bytes` one
+// token's row.  The row's padding is zeroed so the bytes of a row depend only
+// on its k/v (prefix-cache copies are compared byte for byte).
+template <int FMT, int EPL>
+__global__ void k_qsa_cache_write_q(const bf16 *__restrict__ k, const bf16 *__restrict__ v,
+                                    uint8_t *__restrict__ k_cache, uint8_t *__restrict__ v_cache,
+                                    const int *__restrict__ slot, const int *__restrict__ pos,
+                                    int *__restrict__ kv_len, int T, int Hkv, int D,
+                                    long long slot_bytes, int row_bytes) {
+    pdl_trigger();
+    pdl_wait_launder(k, v, k_cache, v_cache, slot, pos, kv_len);
+    const int t = blockIdx.x;
+    const int s = slot[t];
+    const int p = pos[t];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const size_t at = (size_t)s * slot_bytes + (size_t)p * row_bytes;
+    for (int it = warp; it < 2 * Hkv; it += nw) {
+        const int h = it % Hkv;
+        const bool is_v = it >= Hkv;
+        const bf16 *x = (is_v ? v : k) + ((size_t)t * Hkv + h) * D;
+        kvq_store_head<FMT, EPL>(x, (is_v ? v_cache : k_cache) + at, h, Hkv, D, lane);
+    }
+    const int used = kvq_rs_off(FMT, Hkv, D) + Hkv * 4;
+    for (int b = used + (int)threadIdx.x; b < row_bytes; b += blockDim.x) {
+        k_cache[at + b] = 0;
+        v_cache[at + b] = 0;
+    }
+    if (threadIdx.x == 0) atomicMax(&kv_len[s], p + 1);
+}
+
 // ---------------------------------------------------------------------------
 // 4a. the rewritten attention
 // ---------------------------------------------------------------------------
@@ -2010,14 +2042,21 @@ __host__ __forceinline__ size_t qsa_attn_smem_bytes(int n_rep, int D) {
 // and one kv head.  On return `acc[r*VEC + v]` holds this thread's dims of the
 // un-normalised weighted V for query head r, and `sm.m` / `sm.l` the running
 // max and sum.  `q` already points at this query's `n_rep` head rows.
-template <int QD, int NWB>
+//
+// FMT (tenyak_kvq.cuh) is the cache format.  For bf16, `kbase` / `vbase`
+// already point at this slot's and kv head's first row; for a quantised
+// format they point at the slot's first token row (`row_bytes` apart) and
+// the loads pick head `kvh` out of it, dequantised to the same bf16 values
+// every other kernel sees.
+template <int QD, int NWB, int FMT>
 __device__ __forceinline__ void qsa_attn_core(const bf16 *__restrict__ q,
-                                              const bf16 *__restrict__ kbase,
-                                              const bf16 *__restrict__ vbase,
+                                              const void *__restrict__ kbase,
+                                              const void *__restrict__ vbase,
                                               const int *__restrict__ idx_row, int k0, int k1,
                                               int D, int HkvD, int n_rep, float scale,
                                               char *smem_raw,
-                                              float (&acc)[QSA_MAX_REP * (QD / NWB)]) {
+                                              float (&acc)[QSA_MAX_REP * (QD / NWB)],
+                                              int kvh, int Hkv, int row_bytes) {
     constexpr int VEC = QD / NWB; // dims per lane in the PV phase
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -2053,9 +2092,15 @@ __device__ __forceinline__ void qsa_attn_core(const bf16 *__restrict__ q,
             for (; i + (QSA_QK_UNROLL - 1) * NWB < nt; i += QSA_QK_UNROLL * NWB) {
                 float kf[QSA_QK_UNROLL][QD];
 #pragma unroll
-                for (int u = 0; u < QSA_QK_UNROLL; ++u)
-                    qsa_load_f<QD>(kf[u], kbase + (size_t)sm.safe[i + u * NWB] * HkvD +
-                                            lane * QD);
+                for (int u = 0; u < QSA_QK_UNROLL; ++u) {
+                    if constexpr (FMT == KVQ_BF16)
+                        qsa_load_f<QD>(kf[u], (const bf16 *)kbase +
+                                                (size_t)sm.safe[i + u * NWB] * HkvD + lane * QD);
+                    else
+                        kvq_load<FMT, QD>(kf[u], (const uint8_t *)kbase +
+                                                     (size_t)sm.safe[i + u * NWB] * row_bytes,
+                                          kvh, lane * QD, Hkv, D);
+                }
 #pragma unroll
                 for (int u = 0; u < QSA_QK_UNROLL; ++u) {
                     const int p = sm.idx[i + u * NWB];
@@ -2078,7 +2123,11 @@ __device__ __forceinline__ void qsa_attn_core(const bf16 *__restrict__ q,
             for (; i < nt; i += NWB) {
                 const int p = sm.idx[i];
                 float kf[QD];
-                qsa_load_f<QD>(kf, kbase + (size_t)sm.safe[i] * HkvD + lane * QD);
+                if constexpr (FMT == KVQ_BF16)
+                    qsa_load_f<QD>(kf, (const bf16 *)kbase + (size_t)sm.safe[i] * HkvD + lane * QD);
+                else
+                    kvq_load<FMT, QD>(kf, (const uint8_t *)kbase + (size_t)sm.safe[i] * row_bytes,
+                                      kvh, lane * QD, Hkv, D);
                 float *srow = sm.sc + (size_t)i * n_rep;
 #pragma unroll
                 for (int r = 0; r < QSA_MAX_REP; ++r) {
@@ -2153,8 +2202,13 @@ __device__ __forceinline__ void qsa_attn_core(const bf16 *__restrict__ q,
         for (; i + QSA_PV_UNROLL <= nt; i += QSA_PV_UNROLL) {
             float vv[QSA_PV_UNROLL][VEC];
 #pragma unroll
-            for (int u = 0; u < QSA_PV_UNROLL; ++u)
-                qsa_load_f<VEC>(vv[u], vbase + (size_t)sm.safe[i + u] * HkvD + dim0);
+            for (int u = 0; u < QSA_PV_UNROLL; ++u) {
+                if constexpr (FMT == KVQ_BF16)
+                    qsa_load_f<VEC>(vv[u], (const bf16 *)vbase + (size_t)sm.safe[i + u] * HkvD + dim0);
+                else
+                    kvq_load<FMT, VEC>(vv[u], (const uint8_t *)vbase + (size_t)sm.safe[i + u] * row_bytes,
+                                       kvh, dim0, Hkv, D);
+            }
             const float *prow = sm.sc + (size_t)i * n_rep;
 #pragma unroll
             for (int u = 0; u < QSA_PV_UNROLL; ++u)
@@ -2167,7 +2221,11 @@ __device__ __forceinline__ void qsa_attn_core(const bf16 *__restrict__ q,
         }
         for (; i < nt; ++i) {
             float vv[VEC];
-            qsa_load_f<VEC>(vv, vbase + (size_t)sm.safe[i] * HkvD + dim0);
+            if constexpr (FMT == KVQ_BF16)
+                qsa_load_f<VEC>(vv, (const bf16 *)vbase + (size_t)sm.safe[i] * HkvD + dim0);
+            else
+                kvq_load<FMT, VEC>(vv, (const uint8_t *)vbase + (size_t)sm.safe[i] * row_bytes, kvh,
+                                   dim0, Hkv, D);
             const float *prow = sm.sc + (size_t)i * n_rep;
 #pragma unroll
             for (int r = 0; r < QSA_MAX_REP; ++r)
@@ -2180,11 +2238,14 @@ __device__ __forceinline__ void qsa_attn_core(const bf16 *__restrict__ q,
 }
 
 // The whole selection for one (query, kv head): writes the final output.
-template <int QD, int NWB>
-__global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ k_cache,
-                           const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
+// (a quantised FMT: the cache's per-slot stride is `slot_bytes`, a token row
+// `row_bytes`; max_len is unused)
+template <int QD, int NWB, int FMT>
+__global__ void k_qsa_attn(const bf16 *__restrict__ q, const void *__restrict__ k_cache,
+                           const void *__restrict__ v_cache, const int *__restrict__ out_idx,
                            const int *__restrict__ slot, bf16 *__restrict__ out, int T, int Hq,
-                           int Hkv, int D, int W, int max_len, int n_rep, float scale) {
+                           int Hkv, int D, int W, int max_len, int n_rep, float scale,
+                           long long slot_bytes, int row_bytes) {
     pdl_trigger();
     pdl_wait_launder(q, k_cache, v_cache, out_idx, slot, out);
     extern __shared__ char smem_raw[];
@@ -2199,10 +2260,16 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
 
     float acc[QSA_MAX_REP * VEC];
     const bf16 *qbase = q + ((size_t)t * Hq + (size_t)kvh * n_rep) * D;
-    const bf16 *kbase = k_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
-    const bf16 *vbase = v_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
-    qsa_attn_core<QD, NWB>(qbase, kbase, vbase, out_idx + (size_t)t * W, 0, W, D, HkvD, n_rep,
-                           scale, smem_raw, acc);
+    const void *kbase, *vbase;
+    if constexpr (FMT == KVQ_BF16) {
+        kbase = (const bf16 *)k_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
+        vbase = (const bf16 *)v_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
+    } else {
+        kbase = (const uint8_t *)k_cache + (size_t)s * slot_bytes;
+        vbase = (const uint8_t *)v_cache + (size_t)s * slot_bytes;
+    }
+    qsa_attn_core<QD, NWB, FMT>(qbase, kbase, vbase, out_idx + (size_t)t * W, 0, W, D, HkvD, n_rep,
+                                scale, smem_raw, acc, kvh, Hkv, row_bytes);
 
     QsaAttnSmem sm = qsa_attn_smem(smem_raw, n_rep, D);
     const int dim0 = warp * (32 * VEC) + lane * VEC;
@@ -2223,12 +2290,13 @@ __global__ void k_qsa_attn(const bf16 *__restrict__ q, const bf16 *__restrict__ 
 //
 // Partials live at `ws + (((t*Hkv + kvh)*nchunks + c) * n_rep*(D+2))`, laid out
 // as n_rep maxima, n_rep sums, then n_rep*D accumulator values.
-template <int QD, int NWB>
-__global__ void k_qsa_attn_part(const bf16 *__restrict__ q, const bf16 *__restrict__ k_cache,
-                                const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
+template <int QD, int NWB, int FMT>
+__global__ void k_qsa_attn_part(const bf16 *__restrict__ q, const void *__restrict__ k_cache,
+                                const void *__restrict__ v_cache, const int *__restrict__ out_idx,
                                 const int *__restrict__ slot, float *__restrict__ ws, int T,
                                 int Hq, int Hkv, int D, int W, int max_len, int n_rep,
-                                float scale, int kpc, int nchunks) {
+                                float scale, int kpc, int nchunks, long long slot_bytes,
+                                int row_bytes) {
     pdl_trigger();
     pdl_wait_launder(q, k_cache, v_cache, out_idx, slot, ws);
     extern __shared__ char smem_raw[];
@@ -2250,10 +2318,16 @@ __global__ void k_qsa_attn_part(const bf16 *__restrict__ q, const bf16 *__restri
 
     if (k0 < k1) {
         const bf16 *qbase = q + ((size_t)t * Hq + (size_t)kvh * n_rep) * D;
-        const bf16 *kbase = k_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
-        const bf16 *vbase = v_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
-        qsa_attn_core<QD, NWB>(qbase, kbase, vbase, out_idx + (size_t)t * W, k0, k1, D, HkvD,
-                               n_rep, scale, smem_raw, acc);
+        const void *kbase, *vbase;
+        if constexpr (FMT == KVQ_BF16) {
+            kbase = (const bf16 *)k_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
+            vbase = (const bf16 *)v_cache + (size_t)s * max_len * HkvD + (size_t)kvh * D;
+        } else {
+            kbase = (const uint8_t *)k_cache + (size_t)s * slot_bytes;
+            vbase = (const uint8_t *)v_cache + (size_t)s * slot_bytes;
+        }
+        qsa_attn_core<QD, NWB, FMT>(qbase, kbase, vbase, out_idx + (size_t)t * W, k0, k1, D, HkvD,
+                                    n_rep, scale, smem_raw, acc, kvh, Hkv, row_bytes);
         QsaAttnSmem sm = qsa_attn_smem(smem_raw, n_rep, D);
         const int dim0 = warp * (32 * VEC) + lane * VEC;
         if (tid < n_rep) {
@@ -2535,7 +2609,7 @@ static int qsa_attn_legacy_mode() {
 // only pairs with NWB dividing QD are instantiated.
 #define QSA_CASE(kernel, qd, nwb, grid, threads, smem, st, ...)                                   \
     case (qd) * 16 + (nwb):                                                                      \
-        launch_pdl(kernel<qd, nwb>, dim3(grid), dim3(threads), smem, st, __VA_ARGS__);            \
+        launch_pdl(kernel<qd, nwb, KVQ_BF16>, dim3(grid), dim3(threads), smem, st, __VA_ARGS__);  \
         break;
 
 #define QSA_LAUNCH(kernel, qd, nwb, grid, threads, smem, st, ...)                                 \
@@ -2556,15 +2630,46 @@ static int qsa_attn_legacy_mode() {
             QSA_CASE(kernel, 8, 2, grid, threads, smem, st, __VA_ARGS__)                          \
             QSA_CASE(kernel, 8, 4, grid, threads, smem, st, __VA_ARGS__)                          \
             default:                                                                              \
-                launch_pdl(kernel<8, 8>, dim3(grid), dim3(threads), smem, st, __VA_ARGS__);       \
+                launch_pdl(kernel<8, 8, KVQ_BF16>, dim3(grid), dim3(threads), smem, st, __VA_ARGS__); \
                 break;                                                                            \
         }                                                                                         \
+    } while (0)
+
+// A quantised cache (FMT a constant): only the default warp counts of
+// D = 64, 128, 256 are instantiated; anything else is refused (-1).
+#define QSAQ_CASE(kernel, qd, nwb, fmt, grid, threads, smem, st, ...)                              \
+    case (qd) * 16 + (nwb):                                                                      \
+        launch_pdl(kernel<qd, nwb, fmt>, dim3(grid), dim3(threads), smem, st, __VA_ARGS__);       \
+        break;
+#define QSAQ_LAUNCH(kernel, qd, nwb, fmt, grid, threads, smem, st, ...)                            \
+    do {                                                                                          \
+        switch ((qd) * 16 + (nwb)) {                                                              \
+            QSAQ_CASE(kernel, 2, 2, fmt, grid, threads, smem, st, __VA_ARGS__)                    \
+            QSAQ_CASE(kernel, 4, 2, fmt, grid, threads, smem, st, __VA_ARGS__)                    \
+            QSAQ_CASE(kernel, 8, 4, fmt, grid, threads, smem, st, __VA_ARGS__)                    \
+            default: return -1;                                                                   \
+        }                                                                                         \
+    } while (0)
+// QSA_LAUNCH or QSAQ_LAUNCH by the runtime format `fmt`
+#define QSA_LAUNCH_FMT(fmt, kernel, qd, nwb, grid, threads, smem, st, ...)                         \
+    do {                                                                                          \
+        if ((fmt) == KVQ_FP8)                                                                     \
+            QSAQ_LAUNCH(kernel, qd, nwb, KVQ_FP8, grid, threads, smem, st, __VA_ARGS__);          \
+        else if ((fmt) == KVQ_NVFP4)                                                              \
+            QSAQ_LAUNCH(kernel, qd, nwb, KVQ_NVFP4, grid, threads, smem, st, __VA_ARGS__);        \
+        else                                                                                      \
+            QSA_LAUNCH(kernel, qd, nwb, grid, threads, smem, st, __VA_ARGS__);                    \
     } while (0)
 
 extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void *k_cache,
                                    const void *v_cache, const int *slot, const int *pos,
                                    void *out, int T, int S, int max_len, int Hq, int Hkv, int D,
                                    int W, const void *gate, int gate_ld, void *stream, int *ran);
+extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const void *k_cache,
+                                      const void *v_cache, const int *slot, const int *pos,
+                                      void *out, int T, int S, int max_len, int Hq, int Hkv,
+                                      int D, int W, const void *gate, int gate_ld, int kv_fmt,
+                                      long long slot_bytes, void *stream, int *ran);
 
 // Read every call (one getenv per layer is free) so a check can A/B both paths
 // in one process.
@@ -2576,11 +2681,76 @@ static int qsa_attn_tc_mode() {
 // `gate` (may be null): out = bf16(attn * bf16(sigmoid(gate))), the gate of
 // row (t, h) at gate + (t * Hq + h) * gate_ld.  The tensor-core path applies
 // it in its epilogue (*fused = 1); otherwise the caller runs the gate pass.
+// `kv_fmt` (tenyak_kvq.cuh) is the cache format; `slot_bytes` its per-slot
+// stride in bytes (unused for bf16, whose stride is max_len rows).
 static int qsa_attention_core(const void *q, const void *k, const void *v,
                               const int *out_idx, void *k_cache, void *v_cache,
                               const int *slot, const int *pos, int *kv_len, void *out,
                               int T, int S, int max_len, int Hq, int Hkv, int D, int W,
-                              const void *gate, int gate_ld, int *fused, void *stream);
+                              const void *gate, int gate_ld, int *fused, int kv_fmt,
+                              long long slot_bytes, void *stream);
+
+extern "C" int ty_kv_row_bytes(int kv_fmt, int Hkv, int D) {
+    if (kv_fmt != KVQ_BF16) {
+        // one warp per head row, at most 8 elements a lane, aligned scales
+        if (D % 32 != 0 || D > 256 || kvq_rs_off(kv_fmt, Hkv, D) % 4 != 0) return 0;
+    }
+    return kvq_row_bytes(kv_fmt, Hkv, D);
+}
+
+// Write k/v rows into a quantised cache (or a bf16 one), as the attention
+// does before it reads; standalone for the checks.
+extern "C" int ty_qsa_kv_write(const void *k, const void *v, void *k_cache, void *v_cache,
+                               const int *slot, const int *pos, int *kv_len, int T, int Hkv, int D,
+                               int max_len, int kv_fmt, long long slot_bytes, void *stream) {
+    if (T <= 0) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    const int row = ty_kv_row_bytes(kv_fmt, Hkv, D);
+    if (row == 0) return -1;
+    if (kv_fmt == KVQ_BF16) {
+        launch_pdl(k_qsa_cache_write, dim3(T), dim3(256), 0, st, (const bf16 *)k, (const bf16 *)v,
+                   (bf16 *)k_cache, (bf16 *)v_cache, slot, pos, kv_len, T, Hkv, D, max_len);
+    } else {
+#define KVW(F, E)                                                                                 \
+    launch_pdl(k_qsa_cache_write_q<F, E>, dim3(T), dim3(256), 0, st, (const bf16 *)k,               \
+               (const bf16 *)v, (uint8_t *)k_cache, (uint8_t *)v_cache, slot, pos, kv_len, T, Hkv, \
+               D, slot_bytes, row)
+        const int epl = D / 32;
+        const int key = kv_fmt * 16 + epl;
+        switch (key) {
+            case KVQ_FP8 * 16 + 1: KVW(KVQ_FP8, 1); break;
+            case KVQ_FP8 * 16 + 2: KVW(KVQ_FP8, 2); break;
+            case KVQ_FP8 * 16 + 4: KVW(KVQ_FP8, 4); break;
+            case KVQ_FP8 * 16 + 8: KVW(KVQ_FP8, 8); break;
+            case KVQ_NVFP4 * 16 + 1: KVW(KVQ_NVFP4, 1); break;
+            case KVQ_NVFP4 * 16 + 2: KVW(KVQ_NVFP4, 2); break;
+            case KVQ_NVFP4 * 16 + 4: KVW(KVQ_NVFP4, 4); break;
+            case KVQ_NVFP4 * 16 + 8: KVW(KVQ_NVFP4, 8); break;
+            default: return -1;
+        }
+#undef KVW
+    }
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int ty_qsa_attention_gated_kv(const void *q, const void *k, const void *v,
+                                         const int *out_idx, void *k_cache, void *v_cache,
+                                         const int *slot, const int *pos, int *kv_len, void *out,
+                                         int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                                         const void *gate, int gate_ld, int kv_fmt,
+                                         long long slot_bytes, void *stream) {
+    int fused = 0;
+    const int rc = qsa_attention_core(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out,
+                                      T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, &fused, kv_fmt,
+                                      slot_bytes, stream);
+    if (rc != 0 || !gate || fused || T <= 0) return rc;
+    const size_t n = (size_t)T * Hq * D;
+    launch_pdl(k_qsa_gate_strided, dim3((unsigned)((n + 255) / 256)), dim3(256), 0,
+               (cudaStream_t)stream, (bf16 *)out, (const bf16 *)gate, T * Hq, D, gate_ld);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
 
 extern "C" int ty_qsa_attention_gated(const void *q, const void *k, const void *v,
                                       const int *out_idx, void *k_cache, void *v_cache,
@@ -2589,7 +2759,8 @@ extern "C" int ty_qsa_attention_gated(const void *q, const void *k, const void *
                                       const void *gate, int gate_ld, void *stream) {
     int fused = 0;
     const int rc = qsa_attention_core(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out,
-                                      T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, &fused, stream);
+                                      T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, &fused, KVQ_BF16,
+                                      0, stream);
     if (rc != 0 || !gate || fused || T <= 0) return rc;
     const size_t n = (size_t)T * Hq * D;
     launch_pdl(k_qsa_gate_strided, dim3((unsigned)((n + 255) / 256)), dim3(256), 0,
@@ -2611,19 +2782,28 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
                               const int *out_idx, void *k_cache, void *v_cache,
                               const int *slot, const int *pos, int *kv_len, void *out,
                               int T, int S, int max_len, int Hq, int Hkv, int D, int W,
-                              const void *gate, int gate_ld, int *fused, void *stream) {
+                              const void *gate, int gate_ld, int *fused, int kv_fmt,
+                              long long slot_bytes, void *stream) {
     *fused = 0;
     if (T <= 0) return 0;
     if (D > 256 || D % 32 != 0) return -1;
     if (Hq % Hkv != 0) return -1;
     const int n_rep = Hq / Hkv;
     if (n_rep > QSA_MAX_REP) return -1;
+    const int row_bytes = ty_kv_row_bytes(kv_fmt, Hkv, D);
+    if (row_bytes == 0) return -1;
 
     cudaStream_t st = (cudaStream_t)stream;
 
-    launch_pdl(k_qsa_cache_write, dim3(T), dim3(256), 0, (cudaStream_t)(st), (const bf16 *)k, (const bf16 *)v, (bf16 *)k_cache,
-                                         (bf16 *)v_cache, slot, pos, kv_len, T, Hkv, D, max_len);
-    TY_CHECK(cudaGetLastError());
+    if (kv_fmt == KVQ_BF16) {
+        launch_pdl(k_qsa_cache_write, dim3(T), dim3(256), 0, (cudaStream_t)(st), (const bf16 *)k, (const bf16 *)v, (bf16 *)k_cache,
+                                             (bf16 *)v_cache, slot, pos, kv_len, T, Hkv, D, max_len);
+        TY_CHECK(cudaGetLastError());
+    } else {
+        const int rc = ty_qsa_kv_write(k, v, k_cache, v_cache, slot, pos, kv_len, T, Hkv, D,
+                                       max_len, kv_fmt, slot_bytes, stream);
+        if (rc != 0) return rc;
+    }
 
     const float scale = 1.0f / sqrtf((float)D); // host side: correctly rounded
 
@@ -2645,8 +2825,9 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
         int ran = 0;
         // the selfcheck compares ungated outputs
         const void *tc_gate = qcopy ? nullptr : gate;
-        const int rc = ty_qsa_attention_tc(q, out_idx, k_cache, v_cache, slot, pos, out, T, S,
-                                           max_len, Hq, Hkv, D, W, tc_gate, gate_ld, stream, &ran);
+        const int rc = ty_qsa_attention_tc_kv(q, out_idx, k_cache, v_cache, slot, pos, out, T, S,
+                                              max_len, Hq, Hkv, D, W, tc_gate, gate_ld, kv_fmt,
+                                              slot_bytes, stream, &ran);
         if (rc != 0) return rc;
         if (ran && tc_gate) *fused = 1;
         if (qcopy) {
@@ -2657,9 +2838,10 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
                 const int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
                 const size_t smem = qsa_attn_smem_bytes(n_rep, D);
                 dim3 grid(T, Hkv);
-                QSA_LAUNCH(k_qsa_attn, qd, nwb, grid, nwb * 32, smem, st, (const bf16 *)qcopy,
-                           (const bf16 *)k_cache, (const bf16 *)v_cache, out_idx, slot, ref, T,
-                           Hq, Hkv, D, W, max_len, n_rep, scale);
+                QSA_LAUNCH_FMT(kv_fmt, k_qsa_attn, qd, nwb, grid, nwb * 32, smem, st,
+                               (const bf16 *)qcopy, (const void *)k_cache, (const void *)v_cache,
+                               out_idx, slot, ref, T, Hq, Hkv, D, W, max_len, n_rep, scale,
+                               slot_bytes, row_bytes);
                 TY_CHECK(cudaStreamSynchronize(st));
                 std::vector<bf16> ha(nel), hb(nel);
                 cudaMemcpy(ha.data(), ref, nel * sizeof(bf16), cudaMemcpyDeviceToHost);
@@ -2689,7 +2871,7 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
         if (ran) return 0;
     }
 
-    if (qsa_attn_legacy_mode()) {
+    if (qsa_attn_legacy_mode() && kv_fmt == KVQ_BF16) {
         const size_t smem = (size_t)n_rep * D * sizeof(float) +
                             (size_t)n_rep * QSA_TILE * sizeof(float) * 2 +
                             (size_t)n_rep * 4 * sizeof(float) + (size_t)QSA_TILE * sizeof(int);
@@ -2711,7 +2893,7 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
     // wide.  Measured on D=256: 8 warps 404 ms, 4 warps 254 ms, 2 warps 309 ms
     // per 2048-token chunk.
     int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
-    if (const char *e = getenv("TENYAK_QSA_NWB")) {
+    if (const char *e = kv_fmt == KVQ_BF16 ? getenv("TENYAK_QSA_NWB") : nullptr) {
         const int v = atoi(e);
         if (v >= 1 && v <= qd && (qd % v) == 0) nwb = v;
     }
@@ -2755,17 +2937,19 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
 
     if (nchunks <= 1) {
         dim3 grid(T, Hkv);
-        QSA_LAUNCH(k_qsa_attn, qd, nwb, grid, threads, smem, st,
-                      (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, out_idx,
-                      slot, (bf16 *)out, T, Hq, Hkv, D, W, max_len, n_rep, scale);
+        QSA_LAUNCH_FMT(kv_fmt, k_qsa_attn, qd, nwb, grid, threads, smem, st,
+                       (const bf16 *)q, (const void *)k_cache, (const void *)v_cache, out_idx,
+                       slot, (bf16 *)out, T, Hq, Hkv, D, W, max_len, n_rep, scale, slot_bytes,
+                       row_bytes);
         TY_CHECK(cudaGetLastError());
         return 0;
     }
 
     dim3 grid(nchunks, Hkv, T);
-    QSA_LAUNCH(k_qsa_attn_part, qd, nwb, grid, threads, smem, st,
-                  (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, out_idx, slot,
-                  ws, T, Hq, Hkv, D, W, max_len, n_rep, scale, kpc, nchunks);
+    QSA_LAUNCH_FMT(kv_fmt, k_qsa_attn_part, qd, nwb, grid, threads, smem, st,
+                   (const bf16 *)q, (const void *)k_cache, (const void *)v_cache, out_idx, slot,
+                   ws, T, Hq, Hkv, D, W, max_len, n_rep, scale, kpc, nchunks, slot_bytes,
+                   row_bytes);
     TY_CHECK(cudaGetLastError());
 
     // TENYAK_QSA_COMB=online: the serial online-softmax combine (re-read per

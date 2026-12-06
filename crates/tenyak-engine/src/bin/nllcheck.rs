@@ -3,10 +3,13 @@
 //! the capture-based checks cannot reach (captures turn some fusions off).
 //!
 //! ```text
-//! nllcheck <model> --ids FILE [--chunk 2048] [--n 6144] [--save F] [--cmp F]
+//! nllcheck <model> --ids FILE [--chunk 2048] [--n 6144] [--decode N] [--save F] [--cmp F]
 //! ```
 //! `--save` writes `argmax nll` per position; `--cmp` reports argmax agreement
-//! and the NLL differences against such a file.
+//! and the NLL differences against such a file.  `--decode N` feeds the last
+//! N positions one token per call (the decode kernels instead of the prefill
+//! ones) and reports them separately too.  `TENYAK_KV_DTYPE` selects the KV
+//! cache format, as for every engine built with `Engine::new`.
 
 use std::path::Path;
 
@@ -29,8 +32,10 @@ fn main() {
     let mut e = Engine::new(model, chunk, 1, n + 1, chunk).expect("engine");
     let v = e.cfg.vocab_size;
     let slot = e.new_sequence().unwrap();
+    let decode: usize = arg(&args, "--decode").map(|v| v.parse().unwrap()).unwrap_or(0).min(n);
     let mut out: Vec<(u32, f64)> = Vec::with_capacity(n);
-    for c in ids[..n].chunks(chunk) {
+    let calls = ids[..n - decode].chunks(chunk).chain(ids[n - decode..n].chunks(1));
+    for c in calls {
         let l = e.forward(slot, c).unwrap();
         for i in 0..c.len() {
             let row = &l[i * v..(i + 1) * v];
@@ -47,7 +52,12 @@ fn main() {
         }
     }
     let mean = out.iter().map(|o| o.1).sum::<f64>() / out.len() as f64;
-    println!("{} positions, chunk {chunk}: mean NLL {mean:.6} (ppl {:.4})", out.len(), mean.exp());
+    println!(
+        "{} positions, chunk {chunk}, kv {}: mean NLL {mean:.6} (ppl {:.4})",
+        out.len(),
+        e.kv_dtype().name(),
+        mean.exp()
+    );
     if let Some(f) = arg(&args, "--save") {
         let s: String = out.iter().map(|(a, l)| format!("{a} {l:.9}\n")).collect();
         std::fs::write(f, s).unwrap();
@@ -71,5 +81,13 @@ fn main() {
             "vs ref: argmax agree {agree}/{m}, mean NLL {mean:.6} vs {rmean:.6} ({:+.2e}), mean |dNLL| {mad:.3e}, max {maxd:.3e}",
             mean - rmean
         );
+        if decode > 0 && m == out.len() {
+            // the decoded positions alone
+            let a = m - decode;
+            let agree = (a..m).filter(|&i| r[i].0 == out[i].0).count();
+            let dm = (a..m).map(|i| out[i].1 - r[i].1).sum::<f64>() / decode as f64;
+            let mad = (a..m).map(|i| (out[i].1 - r[i].1).abs()).sum::<f64>() / decode as f64;
+            println!("decoded tail: argmax agree {agree}/{decode}, mean dNLL {dm:+.2e}, mean |dNLL| {mad:.3e}");
+        }
     }
 }

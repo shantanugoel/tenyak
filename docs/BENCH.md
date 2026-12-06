@@ -77,6 +77,81 @@ At T = 4096 the gate_up / down passes are 5.60 / 3.12 ms (BF16) against
 dense GEMMs and the BF16 tensor-core math: FP8 prefill is about BF16's.
 Decode is where the halved expert bytes show (−4.5 ms/token, 40 layers).
 
+## Quantised KV cache
+
+`--kv-cache-dtype fp8 | nvfp4` (2026-12-06, on top of fd27c93; design in
+`docs/DESIGN.md` §5.7). BF16 weights; the KV format is the only difference.
+
+**Memory** (`memplan --slots 4 --len 524288 --tokens 8192 --kv-cache-dtype T`;
+per token: the 10 QSA layers' K and V rows, the MTP head's, and 640 B of bf16
+pooled indexer keys; 52.2 GiB for state after weights and workspace):
+
+| | row (2 heads × 256) | KiB/token (trunk / + MTP head) | tokens/GiB | × bf16 | streams at 128k / 512k / 1M | 4 × 512k planned (of 121.7 GiB) |
+|---|---|---|---|---|---|---|
+| bf16 | 1024 B | 20.62 / 22.69 | 46,218 | 1.00× | 18 / 4 / 2 | 111.9 GiB, 9.8 headroom |
+| fp8 | 528 B | 10.94 / 12.03 | 87,154 | **1.89×** | 33 / 8 / 4 | 92.5 GiB, 29.1 headroom |
+| nvfp4 | 304 B | 6.56 / 7.22 | 145,257 | **3.14×** | 54 / 14 / 7 | 83.8 GiB, 37.9 headroom |
+
+The same ratio holds for `--kv-cache-gb`: the pool's pages are counted in
+bytes of quantised rows.
+
+**Quality** (`nllcheck --decode N`: the last N positions fed one token per
+call, so the decode kernels are measured too; against bf16 KV with 2048-row
+chunks, next to bf16 with 1024-row chunks, the noise floor):
+
+| | essay, 6144 positions: argmax agreement / mean NLL shift / mean \|ΔNLL\| | its last 256, decoded: agreement | War and Peace, 131072 positions | its last 512, decoded |
+|---|---|---|---|---|
+| bf16, 1024-row chunks (floor) | 92.6% / −0.0045 / 0.142 | 241/256 | 90.3% / +0.0015 / 0.212 | 474/512 |
+| fp8 | 92.6% / −0.0038 / 0.153 | 242/256 | 90.0% / +0.0023 / 0.218 | 480/512 |
+| nvfp4 | 90.9% / −0.0008 / 0.175 | 239/256 | 88.3% / +0.0029 / 0.256 | 464/512 |
+
+War and Peace (Gutenberg #2600, the first 131,072 tokens) by context
+window, argmax agreement / mean \|ΔNLL\|:
+
+| | 0–8k | 8k–32k | 32k–64k | 64k–128k | last 512, decoded |
+|---|---|---|---|---|---|
+| bf16, 1024-row chunks | 94.9% / 0.164 | 89.5% / 0.275 | 88.6% / 0.242 | 90.8% / 0.179 | 92.6% / 0.146 |
+| fp8 | 94.1% / 0.180 | 89.3% / 0.282 | 88.5% / 0.247 | 90.6% / 0.184 | 93.8% / 0.144 |
+| nvfp4 | 93.3% / 0.206 | 87.4% / 0.332 | 86.5% / 0.289 | 88.9% / 0.217 | 90.6% / 0.182 |
+
+fp8 is inside the floor everywhere. nvfp4 is about 2 points of argmax
+agreement below it at every length and adds about 0.04 to mean \|ΔNLL\|, with
+no growth over the context; it passes the FP8 checkpoint's bar (3 points,
+shift at most twice the floor's or 0.01) on both texts, by 1.0–1.3 points.
+It is shipped as experimental. The bound is coarse: one-off builds with
+fp8 row scales stored 1.1× too large, fp8 clipped at half its range, and nvfp4
+without block scales still pass it (90.0%, 92.3%, 90.5% on the essay); 1.5×
+scales fail it (76.8%, shift +0.100). Bugs of the first kind are `kvqcheck`'s
+job (bit-exact against a host reference). SQNR (`kvqcheck`, random K/V of the real
+shape): fp8 32.0 dB, nvfp4 20.0 dB (the phase-1 kernels measured 20.4 dB on
+real K).
+
+**Speed** (`TENYAK_SPEC_K=0 ctxbench --decode 256`, holder running; one
+stream: `--repeat 2`, pass 2, chunk 8192 at 8k and 16384 beyond; 4 streams
+at 64k / 128k: one pass):
+
+| | bf16 | fp8 | nvfp4 |
+|---|---|---|---|
+| prefill 8k / 64k / 128k, tok/s | 5,388 / 5,296 / 4,956 | 5,406 / 5,285 / 4,917 | 5,326 / 5,157 / 4,793 |
+| decode 8k / 64k / 128k, ms/token | 32.17 / 33.09 / 34.08 | 32.04 / 32.98 / 33.81 | 32.05 / 33.11 / 33.84 |
+| 4 streams: prefill 8k, tok/s | 6,126 | 6,170 | 6,083 |
+| 4 streams: decode 8k / 64k / 128k, ms/step | 55.41 / 56.60 / 55.55 | 52.56 / 53.59 / 55.53 | 53.16 / 54.42 / 57.61 |
+| multibench 4x plain / MTP, tok/s total | 68.1 / 77.3 | 68.1 / 78.2 | 67.6 / 80.2 |
+| multibench 1x MTP, tok/s | 43.1 | 43.4 | 42.0 |
+
+Speed is bf16's within noise: decode reads at most 2051 KV positions per
+query (the indexer budget), and the indexer, which scores every pooled
+group, still reads bf16 keys. nvfp4's prefill is 1–3% slower (dequantising a
+4-bit tile on CUDA cores in the tensor-core kernel). The case for both is
+capacity. (4 streams × 64k / 128k prefill is left out: a single pass,
+3–6× slower than the one-stream rate for every format, and faster the
+smaller the KV, which is memory pressure, not the format's cost.)
+
+Speculative output (MTP and DFlash2, `schedcheck --spec-only`, multibench 2x
+and 4x) is token-for-token identical to plain output under each format, and
+`prefixcheck`, `forkcheck` and `kvpoolcheck` pass under each on the real
+checkpoint.
+
 ## Current numbers (2026-12-05, commit d4f7821+)
 
 Everything after this section is **history**: it was measured on older builds and
@@ -847,6 +922,8 @@ measured under, and it is why the long-context prefill numbers matter more than
 the allocation succeeding.
 
 ### NVFP4 KV cache — measured, phase 1 only
+
+(Superseded: both fp8 and nvfp4 are integrated now; see "Quantised KV cache" above.)
 
 Implemented as standalone quantize/dequantize kernels (`kernels/tenyak_nvfp4.cu`,
 `crates/tenyak-cuda/src/nvfp4.rs`, harness `nvfp4test`), **not** integrated into

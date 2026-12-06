@@ -27,6 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tenyak_cuda::{bf16_to_f32, kernels, ops, DeviceBuf, GraphExec, Lt, PinnedBuf, Stream, MEMCPY_HOST_TO_DEVICE};
+use tenyak_cuda::kernels::KvDtype;
 use tenyak_model::{Config, ModelStore, NgramHasher, TextConfig};
 
 use crate::hc::hyper_connection;
@@ -298,7 +299,8 @@ fn cap_wanted(name: &str) -> bool {
 impl Engine {
     /// An engine with `slots` sequences of up to `max_len` tokens.  The KV
     /// cache is allocated for all of them up front, unless
-    /// `TENYAK_KV_CACHE_GB` asks for a pooled one ([`Engine::with_kv_cache`]).
+    /// `TENYAK_KV_CACHE_GB` asks for a pooled one ([`Engine::with_kv_cache`]);
+    /// `TENYAK_KV_DTYPE` sets its format (default bf16).
     pub fn new(
         model_dir: &Path,
         max_tokens: usize,
@@ -314,7 +316,8 @@ impl Engine {
     /// the KV rows and pooled indexer keys of every slot (trunk and MTP head)
     /// in one budget of that many bytes, backed on demand (see
     /// [`crate::kvpool`]); `None` allocates `slots x max_len` up front.  With
-    /// a pool, `max_len` is rounded up to whole 2 MiB pages of rows.
+    /// a pool, `max_len` is rounded up to whole 2 MiB pages of rows.  The
+    /// KV format comes from `TENYAK_KV_DTYPE` (default bf16).
     pub fn with_kv_cache(
         model_dir: &Path,
         max_tokens: usize,
@@ -322,6 +325,24 @@ impl Engine {
         max_len: usize,
         logits_rows: usize,
         kv_cache: Option<usize>,
+    ) -> Result<Self, String> {
+        let kv_dtype = KvDtype::from_env()?;
+        Self::with_kv_options(model_dir, max_tokens, slots, max_len, logits_rows, kv_cache, kv_dtype)
+    }
+
+    /// [`Engine::with_kv_cache`] with the KV rows' format given
+    /// (`--kv-cache-dtype`): bf16, or FP8 / NVFP4 quantised on write and
+    /// dequantised in the attention kernels (`kernels/tenyak_kvq.cuh`).  The
+    /// trunk's and the MTP head's KV rows take it; the pooled indexer keys
+    /// stay bf16.
+    pub fn with_kv_options(
+        model_dir: &Path,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+        kv_cache: Option<usize>,
+        kv_dtype: KvDtype,
     ) -> Result<Self, String> {
         let full_cfg = Config::load(model_dir)?;
         let image_token_id = full_cfg.image_token_id;
@@ -378,8 +399,8 @@ impl Engine {
         let rope = RopeTable::new(&cfg, &stream, max_len)?;
         let ws = Workspace::new(&cfg, max_tokens, logits_rows)?;
         let state = match kv_cache {
-            Some(_) => StatePool::new_paged(&cfg, slots, max_len)?,
-            None => StatePool::new(&cfg, slots, max_len)?,
+            Some(_) => StatePool::new_paged(&cfg, slots, max_len, kv_dtype)?,
+            None => StatePool::new(&cfg, slots, max_len, kv_dtype)?,
         };
 
         // Cap the background warmer so it cannot spend memory the state pool
@@ -504,6 +525,7 @@ impl Engine {
                     state.max_len,
                     state.max_groups,
                     state.paged,
+                    state.kv_dtype,
                     max_rows,
                     snap_rows,
                 )?)
@@ -2117,7 +2139,7 @@ impl Engine {
         let t_attn = std::time::Instant::now();
         // attn * sigmoid(gate), the gate read from q_proj's output
         let gate = unsafe { (ws.q.as_ptr() as *const u16).add(hd) } as *const c_void;
-        kernels::qsa_attention_gated(
+        kernels::qsa_attention_gated_kv(
             s,
             ws.attn.as_ptr() as *const c_void,
             ws.k.as_ptr() as *const c_void,
@@ -2131,6 +2153,7 @@ impl Engine {
             ws.attn.as_ptr(),
             t, slots, self.state.max_len, nh, nkv, hd, width,
             gate, 2 * hd,
+            st.kv_dtype, st.kv_slot,
         )
         .map_err(|e| format!("attention: {e}"))?;
         if !self.gpuprof {
@@ -2142,10 +2165,13 @@ impl Engine {
         // Captures report the first group's cache (verification runs one slot);
         // `st` points at slot 0 of this layer and the slots are contiguous.
         // (a pooled cache: only the rows that are backed)
-        let per_slot = self.state.kv_rows(self.cap_slot).min(self.state.max_len) * nkv * hd;
-        let slot_off = |p: *mut c_void| unsafe { (p as *mut u8).add(self.cap_slot * per_slot * 2) as *mut c_void };
-        self.cap(&format!("qsa.{tag}.keys"), slot_off(st.kv_k), per_slot);
-        self.cap(&format!("qsa.{tag}.values"), slot_off(st.kv_v), per_slot);
+        // (a quantised cache is not bf16: its rows are not captured)
+        if st.kv_dtype == KvDtype::Bf16 {
+            let per_slot = self.state.kv_rows(self.cap_slot).min(self.state.max_len) * nkv * hd;
+            let slot_off = |p: *mut c_void| unsafe { (p as *mut u8).add(self.cap_slot * per_slot * 2) as *mut c_void };
+            self.cap(&format!("qsa.{tag}.keys"), slot_off(st.kv_k), per_slot);
+            self.cap(&format!("qsa.{tag}.values"), slot_off(st.kv_v), per_slot);
+        }
 
 
         self.lt

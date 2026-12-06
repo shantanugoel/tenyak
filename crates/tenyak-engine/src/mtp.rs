@@ -68,7 +68,8 @@ use crate::workspace::Workspace;
 /// The layout mirrors the trunk's: `[slots, ...]` per layer, so the kernels
 /// can index it by slot.
 pub struct MtpState {
-    /// bf16 `[slots, max_len, nkv, head_dim]`
+    /// `[slots, max_len, row]` in the trunk's KV format (see
+    /// [`crate::state::StatePool`]'s `kv_k`)
     kv_k: Layered,
     kv_v: Layered,
     /// bf16 `[slots, max_groups, indexer_head_dim]`
@@ -90,32 +91,42 @@ pub struct MtpState {
     /// The trunk pool's per-slot strides.
     max_len: usize,
     max_groups: usize,
+    /// The KV rows' format (the trunk's).
+    kv_dtype: tenyak_cuda::kernels::KvDtype,
 }
 
 impl MtpState {
     /// `max_len` and `max_groups` are the trunk's (the kernels take the
     /// trunk pool's strides for the head's layer too); `paged`: the KV rows
     /// and pooled keys are backed on demand, as the trunk's are.
-    pub fn new(cfg: &TextConfig, slots: usize, max_len: usize, max_groups: usize, paged: bool) -> Result<Self, String> {
-        let nkv = cfg.num_key_value_heads;
-        let hd = cfg.head_dim();
+    pub fn new(
+        cfg: &TextConfig,
+        slots: usize,
+        max_len: usize,
+        max_groups: usize,
+        paged: bool,
+        kv_dtype: tenyak_cuda::kernels::KvDtype,
+    ) -> Result<Self, String> {
         let ratio = cfg.indexer_compress_ratio;
         let idx_dim = cfg.indexer_head_dim;
         let positional = if paged { Layered::new_paged } else { Layered::new };
+        let row = crate::state::StatePool::kv_row_bytes(cfg, kv_dtype)?;
+        let kv_per = crate::state::kv_slice_bytes(max_len, row, paged);
         Ok(Self {
-            kv_k: positional(1, slots, max_len * nkv * hd * 2, "mtp kv_k")?,
-            kv_v: positional(1, slots, max_len * nkv * hd * 2, "mtp kv_v")?,
+            kv_k: positional(1, slots, kv_per, "mtp kv_k")?,
+            kv_v: positional(1, slots, kv_per, "mtp kv_v")?,
             idx_k: positional(1, slots, max_groups * idx_dim * 2, "mtp idx_k")?,
             idx_tail: Layered::new(1, slots, ratio * idx_dim * 2, "mtp idx_tail")?,
             idx_tail_pos: Layered::new(1, slots, ratio * 4, "mtp idx_tail_pos")?,
             idx_tail_len: Layered::new(1, slots, 4, "mtp idx_tail_len")?,
             idx_ngroups: Layered::new(1, slots, 4, "mtp idx_ngroups")?,
             kv_len: Layered::new(1, slots, 4, "mtp kv_len")?,
-            row: nkv * hd * 2,
+            row,
             group: idx_dim * 2,
             ratio,
             max_len,
             max_groups,
+            kv_dtype,
         })
     }
 
@@ -190,6 +201,8 @@ impl MtpState {
             idx_tail_len: self.idx_tail_len.at(0, 0) as *mut i32,
             idx_ngroups: self.idx_ngroups.at(0, 0) as *mut i32,
             kv_len: self.kv_len.at(0, 0) as *mut i32,
+            kv_dtype: self.kv_dtype,
+            kv_slot: self.kv_k.per,
         }
     }
 
@@ -276,6 +289,7 @@ impl MtpHead {
         max_len: usize,
         max_groups: usize,
         paged: bool,
+        kv_dtype: tenyak_cuda::kernels::KvDtype,
         max_rows: usize,
         snap_rows: usize,
     ) -> Result<Self, String> {
@@ -283,7 +297,7 @@ impl MtpHead {
         // checks take a chunk's worth), so the buffer is not sized by
         // max_rows: at 2048 rows it would be 1 GB
         let ws = Workspace::new(cfg, max_rows, max_rows.min(256))?;
-        let state = MtpState::new(cfg, slots, max_len, max_groups, paged)?;
+        let state = MtpState::new(cfg, slots, max_len, max_groups, paged, kv_dtype)?;
         let h = cfg.hidden_size;
         let hdim = cfg.hc_count * h;
         let last_multi =
@@ -399,6 +413,8 @@ impl MtpHead {
                 s.idx_ngroups.add(slot * per(&self.state.idx_ngroups) / 4)
             },
             kv_len: unsafe { s.kv_len.add(slot * per(&self.state.kv_len) / 4) },
+            kv_dtype: s.kv_dtype,
+            kv_slot: s.kv_slot,
         }
     }
 

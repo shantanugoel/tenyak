@@ -416,38 +416,19 @@ the 182.9 tok/s baseline.
 little to amortise. Report the number either way; a clean negative result is a
 deliverable.
 
-### 7. NVFP4 KV cache: measured, integration not started
+### 7. Quantised KV cache: DONE (`--kv-cache-dtype fp8 | nvfp4`)
 
-**Why:** bf16 KV costs 20.62 KiB/token, which caps concurrency at 2 streams at
-1M. The kernels are done and measured: **6.250 KiB/token** (3.30×), 20.4 dB SQNR
-on real KV against the model's own 43.78 dB bf16 floor, quantize/dequantize at
-224.6/219.8 GB/s (at the device read roofline).
+Integrated 2026-12-06 (`docs/DESIGN.md` §5.7, numbers in `docs/BENCH.md`
+"Quantised KV cache"). fp8 (E4M3, a scale per row and head) is within bf16's
+own chunk-size noise at 6k and 128k and holds 1.89× the tokens; nvfp4 (E2M1,
+16-element blocks, E4M3 block scales + a row scale) holds 3.14× and is
+shipped as experimental: about 2 points of argmax agreement below the floor.
+Attention on the quantised cache is bit-identical to the bf16 kernels on the
+dequantised values (`kvqcheck`), so speculation stays identical to plain.
 
-**The case is capacity, not speed.** `indexer_budget = 2048` tokens at
-`compress_ratio = 4`, so `k_qsa_attn` reads at most 2051 KV positions per query
-however long the context is, while the indexer scores *every* pooled group. At
-1M that is 42 MB of main KV against 671 MB of indexer keys per decode step, so
-NVFP4 on the main KV cuts decode read traffic by **4.2%**, not 3.56×. What it
-buys is 3.30× the streams and ~29 GiB of page cache back for the n-gram table at
-4 × 512k.
-
-**The numerics are marginal** and need their own end-to-end verification: on an
-attention proxy 0.4% of argmax-P rows flip with `q = k` and 19% with a random
-`q`. That is a measurement, not a gate.
-
-**sm_121 has no usable FP4 tensor-core path.** `cvt.rn.satfinite.e2m1x2.f32` is
-rejected for `.target sm_121` and accepted only for `sm_121a`; ptxas 13.0 rejects
-every `mma.sync .kind::mxf4nvf4.block_scale` signature tried. Phase 2 must
-dequantise to bf16 in shared memory (measured 0.88× a bf16 tile). **An e4m3 tile
-is 1.50×** — so fp8 is the better candidate if quality matters more than the last
-2× of capacity.
-
-**Entry points:** `kernels/tenyak_nvfp4.cu`, `crates/tenyak-cuda/src/nvfp4.rs`,
-`crates/tenyak-cuda/src/bin/nvfp4test.rs`, `crates/tenyak-engine/src/state.rs`.
-
-**Done when:** a quantised KV path exists **with its own verification** — a
-dequantise-and-compare check against the bf16 path plus a negative control — and
-a measured tok/s and stream-count delta.
+Left: the indexer's pooled keys are still bf16 (640 B of a token's
+10.9 / 6.6 KiB); quantising them would change which positions the indexer
+selects and needs its own quality measurement.
 
 ### 8. Why is 32-stream prefill only 2.97× over sequential?
 

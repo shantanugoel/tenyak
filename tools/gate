@@ -12,7 +12,10 @@ Stages
            pooled KV cache, kvpoolcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
-           the bf16 ones on dequantised weights), unit tests, logprobcheck (prompt
+           the bf16 ones on dequantised weights), kvqcheck (fp8 / nvfp4 KV rows
+           bit-exact, attention on them bitwise equal to bf16 on the dequantised
+           cache) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
+           TENYAK_KV_DTYPE fp8 and nvfp4, unit tests, logprobcheck (prompt
            logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
            and tenyak-serve over HTTP (serve_e2e.py --tiny: timings, /metrics,
            grammar masks, logprobs, logit_bias, /tokenize, --max-queue,
@@ -38,7 +41,10 @@ Stages
            mmcheck against HF bf16 (image prompt; logit drift bounded) and
            mmcheck --spec (speculation after images, MTP and DFlash2), and the same
            for a video prompt (rotary rows exact, logit drift under the image
-           bound; greedy agreement is reported, it diverges at a 0.5-logit tie)
+           bound; greedy agreement is reported, it diverges at a 0.5-logit tie);
+           per KV format (fp8, nvfp4): NLL / argmax against bf16 KV next to
+           bf16's chunk-size floor (the fp8 stage's bound) and multibench 2x
+           speculation == plain
   exact    multibench: speculative output (MTP, DFlash2) must equal plain output
            of the same build, and plain output must equal the saved reference
            (a change there means the numerics moved: pass --allow-drift once
@@ -91,6 +97,8 @@ SETS = {
     "1x": [f"{CHAT}/write.ids"],
 }
 DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "mtp": {}, "dflash": {"TENYAK_DFLASH": DFLASH}}
+# quantised KV cache formats (--kv-cache-dtype; TENYAK_KV_DTYPE for the check binaries)
+KV_DTYPES = ["fp8", "nvfp4"]
 # mean |dlogit| of the image prompt's last 40 rows against HF bf16: 0.50 when
 # this was set up (text prompts 0.19-0.22); a kernel change that moves it past
 # this is an accuracy regression even if greedy tokens still agree
@@ -196,6 +204,18 @@ class Gate:
                     "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"], r"^\d+ checks, all passed")
         self.expect("fast", "moefp8check", [f"{T}/moefp8check", "--bench", "0"], r"moefp8check: PASS",
                     detail_re=r"^moefp8check: PASS$")
+        # quantised KV (--kv-cache-dtype): the kernels against a host transcription and a bf16
+        # cache of the dequantised values; the tiny suite's state plumbing under each format
+        self.expect("fast", "kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
+        for dt in KV_DTYPES:
+            kv = {"TENYAK_KV_DTYPE": dt}
+            self.expect("fast", f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
+            self.expect("fast", f"prefixcheck tiny pooled, {dt} KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+                        env={**kv, "TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
+            self.expect("fast", f"forkcheck tiny, {dt} KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS", env=kv,
+                        detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+            self.expect("fast", f"kvpoolcheck tiny, {dt} KV", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed", env=kv,
+                        detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
         rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
         warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
         self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
@@ -273,6 +293,53 @@ class Gate:
             self.expect("correct", f"mmcheck video --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/video-ref", "--spec", "96"],
                         r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
                         detail_re=r"(\d+ drafts accepted)")
+        self.kv_dtypes()
+
+    def nll_bound(self, stage, name, floor, q):
+        """The quantisation bar (the FP8 checkpoint's): bf16's own noise floor -- the same text
+        prefilled in 1024- instead of 2048-token chunks -- and at most 3 points of argmax
+        agreement below it, a mean-NLL shift at most twice the floor's (or 0.01)."""
+        fa, qa = floor[0] / floor[1], q[0] / q[1]
+        ok = qa >= fa - 0.03 and abs(q[2]) <= max(2 * abs(floor[2]), 0.01)
+        self.check(stage, name, ok,
+                   f"argmax agree {qa:.1%} (floor {fa:.1%}), mean NLL shift {q[2]:+.4f} (floor {floor[2]:+.4f}), "
+                   f"mean |dNLL| {q[3]:.3f} (floor {floor[3]:.3f})")
+
+    def kv_dtypes(self):
+        """--kv-cache-dtype fp8 / nvfp4 on the real checkpoint: NLL against bf16 KV next to
+        bf16's chunk-size floor (essay, 6144 positions, the last 256 decoded one by one), and
+        speculation (MTP, DFlash2) == plain under each format (multibench, 2 streams).
+        Measured when this was set up: floor 92.6% / -0.0045, fp8 92.6% / -0.0038, nvfp4
+        90.9% / -0.0008.  Control (a one-off build): fp8 row scales stored 1.5x fail it
+        (76.8% / +0.100); a 1.1x scale, clipping at half the range and nvfp4 without
+        block scales do not (90.0%, 92.3%, 90.5%) -- kvqcheck's bit-exact reference
+        is what catches those."""
+        ref = os.path.join(self.dir, "nll-kv-bf16-2048.txt")
+        tail = ["--decode", "256"]
+        rc0, _ = self.nll(MODEL, 2048, "kv bf16 2048", ["--save", ref] + tail)
+        rc1, floor = self.nll(MODEL, 1024, "kv bf16 1024 (floor)", ["--cmp", ref] + tail)
+        for dt in KV_DTYPES:
+            kv = {"TENYAK_KV_DTYPE": dt}
+            rc2, q = self.nll(MODEL, 2048, f"kv {dt} 2048", ["--cmp", ref] + tail, env=kv)
+            if rc0 or rc1 or rc2 or not floor or not q:
+                self.check("correct", f"{dt} KV: NLL vs bf16 KV", False, f"rc={rc0}/{rc1}/{rc2}")
+            else:
+                self.nll_bound("correct", f"{dt} KV: NLL vs bf16 KV", floor, q)
+            plain_dir = os.path.join(self.dir, f"kv-{dt}-2x-plain")
+            for name, env in DRAFTERS.items():
+                extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
+                rc, out, _ = self.multibench(f"kv {dt} 2x-{name}", SETS["2x"], {**env, **kv}, extra)
+                if name == "plain":
+                    if rc != 0:
+                        self.check("correct", f"{dt} KV: multibench 2x plain", False, f"rc={rc}")
+                        break
+                    continue
+                n = len(SETS["2x"])
+                same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
+                acc = re.search(r"pass 2: .*accepted (\d+)", out)
+                self.check("correct", f"{dt} KV: {name} 2x == plain", rc == 0 and same,
+                           f"{n} streams identical, {acc.group(1) if acc else '?'} drafts accepted" if same
+                           else f"rc={rc}; " + "; ".join(re.findall(r"DIFFERS.*", out)[:2]))
 
     def multibench(self, key, files, env, extra, model=MODEL, bin_dir=T):
         rc, out = self.run(f"multibench {key}", [f"{bin_dir}/multibench", model, "--prompts", ",".join(files), "--decode", "256"] + extra,
@@ -312,9 +379,9 @@ class Gate:
                            else f"rc={rc}; " + "; ".join(re.findall(r"DIFFERS.*", out)[:2]))
 
     # ---- fp8 ------------------------------------------------------------
-    def nll(self, model, chunk, tag, extra):
+    def nll(self, model, chunk, tag, extra, env=None):
         rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
-                                               "--n", "6144", "--chunk", str(chunk)] + extra, real=True)
+                                               "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True)
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
         return rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
 
@@ -333,11 +400,7 @@ class Gate:
         if rc0 or rc1 or rc2 or not floor or not q:
             self.check("fp8", "NLL vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")
         else:
-            fa, qa = floor[0] / floor[1], q[0] / q[1]
-            ok = qa >= fa - 0.03 and abs(q[2]) <= max(2 * abs(floor[2]), 0.01)
-            self.check("fp8", "NLL vs bf16", ok,
-                       f"argmax agree {qa:.1%} (floor {fa:.1%}), mean NLL shift {q[2]:+.4f} (floor {floor[2]:+.4f}), "
-                       f"mean |dNLL| {q[3]:.3f} (floor {floor[3]:.3f})")
+            self.nll_bound("fp8", "NLL vs bf16", floor, q)
         self.stage_exact("fp8", FP8_MODEL, "fp8_")
 
     # ---- perf -----------------------------------------------------------

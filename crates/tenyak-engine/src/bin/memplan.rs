@@ -7,15 +7,20 @@
 //! Run with:
 //!   ./target/release/memplan models/qwen4-35b-a3b [--slots 8] [--len 32768] [--tokens 2048]
 //!       [--prefix-checkpoints 4] [--dflash] [--kv-cache-gb G] [--seq N]
+//!       [--kv-cache-dtype bf16|fp8|nvfp4]
 //!
 //! `--kv-cache-gb G` plans a pooled KV cache (`tenyak-serve --kv-cache-gb`):
 //! the per-slot fixed state for every slot plus one KV budget of G GiB, and
 //! how many sequences of `--seq` tokens (default 4096) it holds.
+//! `--kv-cache-dtype` plans the KV rows in that format; the dense plan also
+//! prints every format's bytes per token, tokens per GiB and streams at
+//! 128k / 512k / 1M side by side.
 
 use std::path::Path;
 
 use tenyak_cuda::{device_info, Stream};
 use tenyak_engine::state::StatePool;
+use tenyak_engine::KvDtype;
 use tenyak_engine::workspace::Workspace;
 use tenyak_model::{Config, ModelStore};
 
@@ -33,6 +38,7 @@ fn main() {
     let mut dflash = false;
     let mut kv_gb: Option<f64> = None;
     let mut seq = 4096usize;
+    let mut dtype = KvDtype::Bf16;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -47,6 +53,7 @@ fn main() {
             "--prefix-checkpoints" => checkpoints = args[i + 1].parse().unwrap(),
             "--kv-cache-gb" => kv_gb = Some(args[i + 1].parse().unwrap()),
             "--seq" => seq = args[i + 1].parse().unwrap(),
+            "--kv-cache-dtype" => dtype = KvDtype::parse(&args[i + 1]).unwrap(),
             _ => {}
         }
         i += 2;
@@ -91,17 +98,18 @@ fn main() {
     let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0;
     if let Some(gb) = kv_gb {
         // pooled: reserve the address space only; nothing per-token is backed
-        let pool = StatePool::new_paged(tc, slots, max_len).expect("paged state pool");
+        let pool = StatePool::new_paged(tc, slots, max_len, dtype).expect("paged state pool");
         let budget = tenyak_engine::kvpool::gib_bytes(gb).unwrap_or(0) as u64;
         let head = |b: usize| if mtp { b / pool.n_full.max(1) } else { 0 };
         let at = |n: usize| pool.kv_fresh(n) + head(pool.kv_fresh(n));
         let fixed = pool.device_bytes() as u64;
         // the same slots x max_len, dense, as today (trunk + MTP head)
-        let dense = StatePool::new(tc, 1, max_len).expect("state pool");
+        let dense = StatePool::new(tc, 1, max_len, dtype).expect("state pool");
         let (f1, t1) = dense.per_slot_bytes();
         let dense_slot = (f1 + t1 * max_len) as u64 + if mtp { (t1 * max_len / dense.n_full.max(1)) as u64 } else { 0 };
         println!(
-            "pooled KV cache: {slots} slots, max_len {}: per-slot state {:.2} GiB allocated + a {:.2} GiB KV budget = {:.2} GiB",
+            "pooled KV cache ({} rows): {slots} slots, max_len {}: per-slot state {:.2} GiB allocated + a {:.2} GiB KV budget = {:.2} GiB",
+            dtype.name(),
             pool.max_len,
             gib(fixed),
             gib(budget),
@@ -121,11 +129,12 @@ fn main() {
         );
         return;
     }
-    let state = StatePool::new(tc, slots, max_len).expect("state pool");
+    let state = StatePool::new(tc, slots, max_len, dtype).expect("state pool");
     let ws = Workspace::new(tc, max_tokens, 1).expect("workspace");
     let (fixed, per_token) = state.per_slot_bytes();
     println!(
-        "state: {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
+        "state ({} KV rows): {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
+        dtype.name(),
         slots,
         max_len,
         gib(state.device_bytes() as u64),
@@ -166,26 +175,36 @@ fn main() {
             extra_seqs, max_len
         );
 
-        // Projection only, NOT implemented: an NVFP4 KV cache would hold the
-        // attention KV at 4 bits plus a per-16-element scale (~4.5 bits per
-        // element) instead of bf16's 16.  The pooled indexer keys stay bf16,
-        // since they are 32x smaller per token and the indexer reads them
-        // directly.
-        let kv_per_token =
-            (state.n_full * 2 * tc.num_key_value_heads * tc.head_dim() * 2) as f64;
-        let idx_per_token = (state.n_full * tc.indexer_head_dim * 2) as f64
-            / tc.indexer_compress_ratio.max(1) as f64;
-        let nvfp4_per_token = kv_per_token * 4.5 / 16.0 + idx_per_token;
-        let state_budget = total_mem
-            .saturating_sub(weight_bytes + ws.device_bytes() as u64)
-            as f64;
-        let nvfp4_seqs =
-            (state_budget / (fixed as f64 + nvfp4_per_token * max_len as f64)).floor() as usize;
+        // Every KV format side by side (the trunk's QSA layers and the MTP
+        // head's; the pooled indexer keys stay bf16 in all of them).  The
+        // state budget is what the weights and the workspace leave.
+        let state_budget = total_mem.saturating_sub(weight_bytes + ws.device_bytes() as u64);
+        let idx_per_token = state.n_full * tc.indexer_head_dim * 2 / tc.indexer_compress_ratio.max(1);
+        let layers = state.n_full + usize::from(mtp);
         println!(
-            "projection, NVFP4 KV (not implemented): {:.2} KiB/token -> {nvfp4_seqs} streams at \
-             {max_len} tokens ({:.2} GiB/slot)",
-            nvfp4_per_token / 1024.0,
-            (fixed as f64 + nvfp4_per_token * max_len as f64) / (1024.0 * 1024.0 * 1024.0)
+            "KV formats ({} QSA layers{}; pooled indexer keys bf16; {:.1} GiB for state):",
+            state.n_full,
+            if mtp { " + the MTP head's" } else { "" },
+            gib(state_budget)
         );
+        println!("  dtype   row B   KiB/token   tokens/GiB   x bf16   streams at 128k / 512k / 1M");
+        let bf16_tok = layers * (2 * KvDtype::Bf16.row_bytes(tc.num_key_value_heads, tc.head_dim()).unwrap_or(0))
+            + idx_per_token * layers / state.n_full.max(1);
+        for d in KvDtype::ALL {
+            let Some(row) = d.row_bytes(tc.num_key_value_heads, tc.head_dim()) else { continue };
+            let tok = layers * 2 * row + idx_per_token * layers / state.n_full.max(1);
+            let streams = |len: usize| state_budget / (fixed + tok * len).max(1) as u64;
+            println!(
+                "  {:<6} {:>6} {:>11.2} {:>12} {:>7.2}x   {} / {} / {}",
+                d.name(),
+                row,
+                tok as f64 / 1024.0,
+                (1usize << 30) / tok.max(1),
+                bf16_tok as f64 / tok.max(1) as f64,
+                streams(131072),
+                streams(524288),
+                streams(1 << 20)
+            );
+        }
     }
 }

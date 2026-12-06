@@ -321,6 +321,7 @@ serves this model with NVFP4 KV on SM12x (which GB10 is) and that 1M context
 then fits in 8 GiB. That is a cache format the model was trained with, not a
 weight quantization, so it is the right way to get "many streams at full
 context". Default plan: **BF16 weights, BF16 KV, NVFP4 KV as a later option.**
+(Done as `--kv-cache-dtype fp8 | nvfp4`, §5.7; nvfp4 measured experimental.)
 
 ## 4. Performance model
 
@@ -750,6 +751,61 @@ the sequences' own tokens, so the step drafted nothing yet still snapshotted
 every sequence (61.6 MiB each in `snap_buf`, 2 GiB at 32); those steps are
 now plain decode steps, which compute the same rows.
 
+### 5.7 Quantised KV cache (`tenyak_kvq.cuh`, `state.rs`)
+
+`--kv-cache-dtype fp8 | nvfp4` (`Engine::with_kv_options`;
+`TENYAK_KV_DTYPE` for benches and checks) stores the QSA layers' K and V
+rows quantised; bf16 stays the default and its path is the old code.
+
+* **What is quantised.**  The trunk's 10 QSA layers and the MTP head's
+  layer (same kernels, same state code).  The indexer's pooled keys stay
+  bf16: they are 640 B of the 20.6 KiB a token costs, and they decide which
+  2048 positions attention sees, a discrete choice a rounding can flip.
+  Quantising them would buy 3% more tokens; not measured.
+* **Formats.**  A row is one position's K (or V) for all KV heads, stored
+  self-contained: `[codes][block scales][one fp32 scale per head][pad to 16 B]`.
+  - fp8: E4M3 codes, scale `amax/448` per (position, head): 528 B for
+    2 × 256 (bf16: 1024).  A scale per row rather than per block or per
+    tensor: rows are written once, by position, in chunks of any size, so a
+    per-tensor scale would need calibration or rescaling, and per-row keeps
+    the write deterministic per row whatever the chunking (the row
+    invariance the prefix cache and speculation rely on).  It measures
+    32.0 dB SQNR on real-shaped K/V (`kvqcheck`), 12 dB above nvfp4; per
+    32-element blocks would cost 30 B more a row for a format already
+    within bf16's own noise (`docs/BENCH.md`).
+  - nvfp4: E2M1 codes in 16-element blocks, an E4M3 block scale
+    `amax_block/(6·s)` and an fp32 per-(position, head) scale
+    `s = amax/(6·448)` (NVIDIA's two-level layout, the tensor scale made
+    per row for the same reason): 304 B a row, 20.0 dB SQNR.
+  The scales live in the row, so everything that moves rows (prefix-cache
+  row copies, `n > 1` forks, pool pages, `slot_digest`) moves them
+  unchanged; the write zeroes the padding so copies compare bytewise.
+* **Layout.**  Slots are addressed by a byte stride (`QsaState::kv_slot`)
+  rather than `max_len × row`; with the pool each slot's slice is rounded
+  up to whole 2 MiB pages, and `max_len` keeps bf16's page rounding.
+  The pool's page budget counts the smaller rows, so `--kv-cache-gb` holds
+  1.89× (fp8) or 3.14× (nvfp4) the tokens.
+* **Kernels.**  Quantise on write: `k_qsa_cache_write_q`, one warp per
+  (K or V, head) row, scales from warp shuffles.  Dequantise on read, on
+  CUDA cores (sm_121 has no usable FP4 MMA; `docs/BENCH.md`): the FMA
+  `k_qsa_attn` / `k_qsa_attn_part` (decode, verify, short prefill) load
+  codes and scales in place of bf16 vectors; the tensor-core
+  `k_qsa_tc_attn` copies raw rows into shared memory with `cp.async`
+  (double-buffered) and dequantises them into its bf16 tile, so the MMA
+  code is unchanged.  Every reader computes an element as
+  `bf16(float(code) · scale)` (nvfp4: `bf16(float(e2m1 · e4m3) · s)`), so
+  attention over a quantised cache is bit-identical to attention over a
+  bf16 cache holding those values, on every path; that is what keeps
+  speculative decoding token-identical to plain decoding under each format.
+* **Verification.**  `kvqcheck` (gate `fast`): the written bytes equal a
+  host reference bit for bit; decode, verify (T = 8, 40), FMA and
+  tensor-core prefill on the quantised cache equal the bf16 kernels on the
+  dequantised cache bit for bit, and every verify row its own one-row call;
+  controls: a round-toward-zero reference and a corrupted row scale are
+  caught.  The tiny-model scheduler, prefix, fork and pool checks run under
+  each format (`fast`); on the real checkpoint `nllcheck` against bf16 KV
+  next to bf16's chunk-size floor and speculation == plain (`correct`).
+
 ## 6. Correctness oracle
 
 The upstream `transformers` implementation *is* the spec, so:
@@ -787,4 +843,5 @@ logits; require identical argmax over a few hundred positions.
   tail — llama.cpp stores both, but the reference only needs the tail.
 * Whether GDN state can be stored in BF16 instead of fp32 without measurable
   quality loss (60 MiB/stream is a lot at high stream counts).
-* NVFP4 KV numerics on sm_121 and whether FlashInfer's CAKE path is usable.
+* Whether the indexer's pooled keys can be quantised too (§5.7 keeps them
+  bf16; 3% more tokens at stake).

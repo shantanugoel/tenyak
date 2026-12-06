@@ -271,6 +271,7 @@ accept lengths came out ~1 token/step too high.
 | `TENYAK_GDN_CHUNK2` | on | `0` uses the older GDN chunk kernel |
 | `TENYAK_GRAMMAR_TRACE` | off | `1`: `tenyak-serve` logs each constrained request's mask count (and how many the helper had ready), compute time, and the time sampling spent getting masks |
 | `TENYAK_KV_CACHE_GB` | off | an engine built with `Engine::new` (benches, checks) pools its KV cache in this many GiB, backed on demand (`tenyak-serve --kv-cache-gb`; `docs/DESIGN.md` §5.6) |
+| `TENYAK_KV_DTYPE` | `bf16` | an engine built with `Engine::new` stores its QSA KV cache as `fp8` or `nvfp4` (`tenyak-serve --kv-cache-dtype`; `docs/DESIGN.md` §5.7) |
 | `TENYAK_RESET_POISON` | off | verification: a slot reset fills the KV rows and pooled indexer keys with NaN (`1`), or every state buffer (`all`, the control); output must not change with `1` |
 
 The QSA attention writes its output over `q` (in place); any self-check that
@@ -334,6 +335,7 @@ re-runs it must copy `q` first.
 | `prefixcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: prefix-cache hits (in place and copied between slots) bit-identical to cold runs split alike, copies from decoding slots change nothing, negative controls caught, speculation after hits == plain |
 | `kvpoolcheck` tiny-model-mtp / real | PASS: a pooled KV cache grown page by page bit-identical to the dense one (engine, and scheduler with MTP), every page past a free slot's first released, a zeroed page caught, a budget too small for all four preempts and completes them |
 | `forkcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: every choice of `n = 4` / `n = 6` on 4 slots bit-identical to its own request split alike, negative controls caught, MTP and DFlash2 == plain |
+| `kvqcheck`; `TENYAK_KV_DTYPE=fp8` / `nvfp4` on the tiny scheduler, prefix, fork and pool checks and real `schedcheck --spec-only`, `prefixcheck`, `forkcheck`, `kvpoolcheck` | PASS: quantised KV rows bit-exact and attention on them bit-identical to bf16 kernels on the dequantised cache (12 controls caught); every check above passes under each format |
 | `forwardcheck` tiny, un-injected | 68/68 |
 | `forwardcheck` real 40-layer, un-injected | 653/653 |
 | `mtpcheck` tiny / real | 23/23 each |

@@ -382,6 +382,7 @@ impl Api {
             "failed_requests": s.failed.load(Ordering::Relaxed),
             "kv_cache": {
                 "pooled": self.worker.info().kv_budget.is_some(),
+                "dtype": self.worker.info().kv_dtype.name(),
                 "budget_bytes": self.worker.info().kv_budget,
                 "used_bytes": s.kv_used.load(Ordering::Relaxed),
                 "running_bytes": s.kv_running.load(Ordering::Relaxed),

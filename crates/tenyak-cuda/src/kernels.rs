@@ -101,6 +101,47 @@ extern "C" {
         eps: f32,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_kv_row_bytes(kv_fmt: c_int, hkv: c_int, d: c_int) -> c_int;
+    fn ty_qsa_kv_write(
+        k: *const c_void,
+        v: *const c_void,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        slot: *const c_int,
+        pos: *const c_int,
+        kv_len: *mut c_int,
+        t: c_int,
+        hkv: c_int,
+        d: c_int,
+        max_len: c_int,
+        kv_fmt: c_int,
+        slot_bytes: i64,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_qsa_attention_gated_kv(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out_idx: *const c_int,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        slot: *const c_int,
+        pos: *const c_int,
+        kv_len: *mut c_int,
+        out: *mut c_void,
+        t: c_int,
+        s: c_int,
+        max_len: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        w: c_int,
+        gate: *const c_void,
+        gate_ld: c_int,
+        kv_fmt: c_int,
+        slot_bytes: i64,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_qsa_attention_gated(
         q: *const c_void,
         k: *const c_void,
@@ -591,6 +632,130 @@ pub fn qsa_q_prep(
         ty_qsa_q_prep(
             x, w, out, cos, sin, pos, t as c_int, h as c_int, d as c_int, rotary_dim as c_int, eps,
             s.as_ptr(),
+        )
+    })
+}
+
+/// The QSA KV cache's element format (`--kv-cache-dtype`; the layouts are in
+/// `kernels/tenyak_kvq.cuh`).  The pooled indexer keys stay bf16 whatever
+/// this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum KvDtype {
+    /// bf16 `[slots, max_len, nkv, head_dim]`, as it always was.
+    #[default]
+    Bf16,
+    /// E4M3 values, one fp32 scale per (token, head).
+    Fp8,
+    /// E2M1 values in blocks of 16 with an E4M3 scale each, one fp32 scale
+    /// per (token, head).
+    Nvfp4,
+}
+
+impl KvDtype {
+    pub const ALL: [KvDtype; 3] = [KvDtype::Bf16, KvDtype::Fp8, KvDtype::Nvfp4];
+
+    /// The kernels' format code.
+    pub fn code(self) -> i32 {
+        match self {
+            KvDtype::Bf16 => 0,
+            KvDtype::Fp8 => 1,
+            KvDtype::Nvfp4 => 2,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            KvDtype::Bf16 => "bf16",
+            KvDtype::Fp8 => "fp8",
+            KvDtype::Nvfp4 => "nvfp4",
+        }
+    }
+
+    /// `bf16`, `fp8` (also `fp8_e4m3`) or `nvfp4`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "auto" => Ok(KvDtype::Bf16),
+            "fp8" | "fp8_e4m3" | "e4m3" => Ok(KvDtype::Fp8),
+            "nvfp4" | "fp4" => Ok(KvDtype::Nvfp4),
+            o => Err(format!("unknown KV cache dtype {o:?} (bf16, fp8, nvfp4)")),
+        }
+    }
+
+    /// `TENYAK_KV_DTYPE` (benches and checks; default bf16).
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("TENYAK_KV_DTYPE") {
+            Err(_) => Ok(KvDtype::Bf16),
+            Ok(v) => Self::parse(&v).map_err(|e| format!("TENYAK_KV_DTYPE: {e}")),
+        }
+    }
+
+    /// Bytes of one token's row of the K (or V) cache: `nkv` heads of
+    /// `head_dim` values and, quantised, their scales, padded to 16 bytes.
+    /// `None` when the kernels do not support the shape.
+    pub fn row_bytes(self, nkv: usize, head_dim: usize) -> Option<usize> {
+        let b = unsafe { ty_kv_row_bytes(self.code(), nkv as c_int, head_dim as c_int) };
+        (b > 0).then_some(b as usize)
+    }
+}
+
+/// Write `t` rows of k/v (bf16 `[t, hkv, d]`) into a KV cache of format
+/// `dtype` whose per-slot stride is `slot_bytes` (bf16: `max_len` rows), as
+/// the attention does before it reads.
+pub fn qsa_kv_write(
+    s: &Stream,
+    k: *const c_void,
+    v: *const c_void,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    slot: *const i32,
+    pos: *const i32,
+    kv_len: *mut i32,
+    t: usize,
+    hkv: usize,
+    d: usize,
+    max_len: usize,
+    dtype: KvDtype,
+    slot_bytes: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_kv_write(
+            k, v, k_cache, v_cache, slot, pos, kv_len, t as c_int, hkv as c_int, d as c_int,
+            max_len as c_int, dtype.code(), slot_bytes as i64, s.as_ptr(),
+        )
+    })
+}
+
+/// [`qsa_attention_gated`] over a KV cache of format `dtype` whose per-slot
+/// stride is `slot_bytes` (ignored for bf16, whose stride is `max_len` rows).
+pub fn qsa_attention_gated_kv(
+    s: &Stream,
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out_idx: *const i32,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    slot: *const i32,
+    pos: *const i32,
+    kv_len: *mut i32,
+    out: *mut c_void,
+    t: usize,
+    slots: usize,
+    max_len: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+    gate: *const c_void,
+    gate_ld: usize,
+    dtype: KvDtype,
+    slot_bytes: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_attention_gated_kv(
+            q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
+            slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
+            gate, gate_ld as c_int, dtype.code(), slot_bytes as i64, s.as_ptr(),
         )
     })
 }

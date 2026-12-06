@@ -49,8 +49,9 @@ cargo test  --release -p tenyak-serve
 | `--model-id NAME` | the directory name | what `/v1/models` reports |
 | `--api-key KEY` | `$TENYAK_API_KEY`, else none | require `Authorization: Bearer KEY` (or `x-api-key`); `/health` and `/metrics` stay open |
 | `--slots N` | 4 | concurrent sequences |
-| `--max-len N` | 131072 | context per sequence (61.6 MiB + 20.6 KiB per token per slot) |
+| `--max-len N` | 131072 | context per sequence (61.6 MiB + 20.6 KiB per token per slot; 10.9 KiB with `--kv-cache-dtype fp8`, 6.6 KiB with `nvfp4`) |
 | `--kv-cache-gb G` | off | one KV-cache budget of G GiB shared by the slots and backed on demand, instead of `slots × max-len` reserved up front (see "Pooled KV cache") |
+| `--kv-cache-dtype T` | `bf16` | `bf16`, `fp8` or `nvfp4` (experimental): store the attention KV cache quantised (see "Quantised KV cache") |
 | `--row-budget N` | 16384 | rows one scheduler step may feed |
 | `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while other sequences are decoding; with none decoding a prompt gets the whole row budget (every call reads all experts, so bigger prefill calls amortise that) |
 | `--default-max-tokens N` | the rest of the context | when a request does not say |
@@ -84,7 +85,7 @@ weights are mapped; the first token also pays the cold weight stream.
 
 * `GET /health` — `{status, model, max_queue, active_requests,
   running_requests, waiting_requests, waiting_choices, steps, rows, failed_requests,
-  kv_cache: {pooled, budget_bytes, used_bytes, running_bytes, preemptions,
+  kv_cache: {pooled, dtype, budget_bytes, used_bytes, running_bytes, preemptions,
   evictions, unfit}, prefix_cache: {enabled, hits, misses, cached_tokens,
   prompt_tokens, copies, copied_tokens, waits}}` (`kv_cache` counts only with
   `--kv-cache-gb`: bytes backed, of which by running requests;
@@ -577,6 +578,22 @@ dense (`docs/BENCH.md`).  What changes:
 
 The startup log prints the budget and how many full-length sequences it
 would hold; `/health`'s `kv_cache` and the metrics below show it in use.
+
+### Quantised KV cache
+
+`--kv-cache-dtype fp8` stores the 10 attention layers' K and V (and the MTP
+head's) as E4M3 with one fp32 scale per row and head: 528 B per row of
+2 heads × 256 instead of 1024, so a token costs 10.9 KiB instead of 20.6 KiB
+(the indexer's bf16 keys included) and `--kv-cache-gb` or the reservation
+holds 1.89× the tokens.  `--kv-cache-dtype nvfp4` stores them as E2M1 in
+16-element blocks with an E4M3 block scale and an fp32 row scale (304 B a
+row, 6.6 KiB a token, 3.14×); it is marked experimental because it moves the output more than
+bf16's own noise (`docs/BENCH.md` "Quantised KV cache").  The indexer's
+pooled keys stay bf16.  The values are rounded once, when written; prefix
+cache hits, `n > 1` forks, the pool and speculative decoding all work on
+the stored bytes, so speculation is token-identical to plain decoding under
+each format, but output differs from a bf16-KV server's.  `/health` reports
+the format as `kv_cache.dtype`.  `memplan --kv-cache-dtype T` plans it.
 
 ### Timings and metrics
 
