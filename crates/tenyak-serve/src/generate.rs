@@ -6,15 +6,19 @@
 //! stream, so all of that lives outside the engine crate and the scheduler stays
 //! a planner.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks};
 use tenyak_tokenizer::Tokenizer;
 
+use crate::metrics::{Metrics, Outcome};
 use crate::sampler::{Sampler, SamplingParams, TokenHistory};
 use crate::stop::{StopSpec, StreamDecoder};
+use crate::worker::WorkerStats;
 
 /// Why a response ended, in the vocabulary the OpenAI API uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +38,57 @@ impl Finish {
             Finish::Length => "length",
             Finish::Cancelled => "stop",
         }
+    }
+}
+
+/// Where one request's time went, in llama.cpp's `timings` vocabulary.
+///
+/// Host timestamps taken where the engine thread already waits for the GPU
+/// (a token is sampled on the host from logits it copied back), so nothing
+/// here adds a synchronisation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timings {
+    /// Prompt tokens reused from the prefix cache.
+    pub cache_n: usize,
+    /// Prompt tokens prefilled (the prompt minus `cache_n`).
+    pub prompt_n: usize,
+    /// From getting a slot to the first token.
+    pub prompt_ms: f64,
+    /// Generated tokens.
+    pub predicted_n: usize,
+    /// From the first token to the last (llama.cpp's definition: the first
+    /// token's own time is in `prompt_ms`).
+    pub predicted_ms: f64,
+    /// Draft tokens verified, and accepted, by speculative steps.
+    pub draft_n: usize,
+    pub draft_n_accepted: usize,
+    /// From reaching the engine thread to getting a slot.
+    pub queue_ms: f64,
+    /// From arrival at the HTTP layer to the first token.
+    pub ttft_ms: f64,
+}
+
+impl Timings {
+    /// The `timings` object of a response, as llama.cpp's server writes it,
+    /// plus `queue_ms` and `ttft_ms`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let per = |n: usize, ms: f64| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
+        let per_tok = |n: usize, ms: f64| if n > 0 { ms / n as f64 } else { 0.0 };
+        serde_json::json!({
+            "cache_n": self.cache_n,
+            "prompt_n": self.prompt_n,
+            "prompt_ms": self.prompt_ms,
+            "prompt_per_token_ms": per_tok(self.prompt_n, self.prompt_ms),
+            "prompt_per_second": per(self.prompt_n, self.prompt_ms),
+            "predicted_n": self.predicted_n,
+            "predicted_ms": self.predicted_ms,
+            "predicted_per_token_ms": per_tok(self.predicted_n, self.predicted_ms),
+            "predicted_per_second": per(self.predicted_n, self.predicted_ms),
+            "draft_n": self.draft_n,
+            "draft_n_accepted": self.draft_n_accepted,
+            "queue_ms": self.queue_ms,
+            "ttft_ms": self.ttft_ms,
+        })
     }
 }
 
@@ -62,6 +117,7 @@ pub enum GenEvent {
         tool_text: String,
         /// Prompt tokens reused from the prefix cache.
         cached_tokens: usize,
+        timings: Timings,
     },
     /// The engine refused or failed the request.  Terminal, like `Done`.
     Failed {
@@ -102,6 +158,9 @@ pub struct GenerateRequest {
     pub tool_call_open: Option<u32>,
     /// Where the events go.
     pub events: Sender<GenEvent>,
+    /// When the HTTP layer received the request (time to first token and
+    /// end-to-end latency count from here).
+    pub arrived: Instant,
 }
 
 /// The per-request hooks the scheduler calls.
@@ -125,10 +184,25 @@ pub struct ServeHooks {
     token_ids: Vec<u32>,
     done_sent: bool,
     cached_tokens: usize,
+    prompt_tokens: usize,
+    // ---- timing and accounting ----
+    stats: Arc<WorkerStats>,
+    /// Set by the worker when a step failed under this request.
+    failed: Arc<AtomicBool>,
+    arrived: Instant,
+    submitted: Instant,
+    admitted: Option<Instant>,
+    first_token: Option<Instant>,
+    last_token: Option<Instant>,
+    draft_n: usize,
+    draft_n_accepted: usize,
+    /// Metrics recorded (exactly once per request).
+    accounted: bool,
 }
 
 impl ServeHooks {
-    pub fn new(tok: Arc<Tokenizer>, req: &GenerateRequest) -> Self {
+    /// `failed` is the worker's flag for "a step failed under this request".
+    pub fn new(tok: Arc<Tokenizer>, req: &GenerateRequest, stats: Arc<WorkerStats>, failed: Arc<AtomicBool>) -> Self {
         // A prompt's own tokens are penalised too, which is what the OpenAI
         // presence and frequency penalties mean.
         let history = TokenHistory::with_tokens(&req.tokens);
@@ -155,7 +229,75 @@ impl ServeHooks {
             token_ids: Vec::new(),
             done_sent: false,
             cached_tokens: 0,
+            prompt_tokens: req.tokens.len(),
+            stats,
+            failed,
+            arrived: req.arrived,
+            submitted: Instant::now(),
+            admitted: None,
+            first_token: None,
+            last_token: None,
+            draft_n: 0,
+            draft_n_accepted: 0,
+            accounted: false,
         }
+    }
+
+    fn metrics(&self) -> &Metrics {
+        &self.stats.metrics
+    }
+
+    /// This request's timings so far, `now` being its end.
+    fn timings(&self, now: Instant) -> Timings {
+        let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64() * 1e3;
+        let admitted = self.admitted.unwrap_or(now);
+        let first = self.first_token;
+        Timings {
+            cache_n: self.cached_tokens,
+            prompt_n: self.prompt_tokens.saturating_sub(self.cached_tokens),
+            prompt_ms: ms(admitted, first.unwrap_or(now)),
+            predicted_n: self.completion_tokens,
+            predicted_ms: match (first, self.last_token) {
+                (Some(f), Some(l)) => ms(f, l),
+                _ => 0.0,
+            },
+            draft_n: self.draft_n,
+            draft_n_accepted: self.draft_n_accepted,
+            queue_ms: ms(self.submitted, admitted),
+            ttft_ms: first.map_or(0.0, |f| ms(self.arrived, f)),
+        }
+    }
+
+    /// Record the finished request in the server-wide metrics.  Once.
+    fn account(&mut self, now: Instant) {
+        if self.accounted {
+            return;
+        }
+        self.accounted = true;
+        let finish = self.finish.unwrap_or(Finish::Length);
+        let outcome = if self.failed.load(Ordering::Relaxed) {
+            Outcome::Error
+        } else {
+            match finish {
+                Finish::Stop => Outcome::Stop,
+                Finish::Length => Outcome::Length,
+                Finish::Cancelled => Outcome::Abort,
+            }
+        };
+        let secs = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64();
+        let m = &self.stats.metrics;
+        if self.first_token.is_none() {
+            // never got past its prefill: count its prompt now
+            m.prompt_tokens.fetch_add(self.prompt_tokens as u64, Ordering::Relaxed);
+        }
+        m.finished(outcome);
+        m.e2e.observe(secs(self.arrived, self.last_token.unwrap_or(now)));
+        if let (Some(a), Some(f)) = (self.admitted, self.first_token) {
+            m.prefill.observe(secs(a, f));
+            m.decode.observe(secs(f, self.last_token.unwrap_or(f)));
+        }
+        m.prompt_len.observe(self.prompt_tokens as f64);
+        m.gen_len.observe(self.completion_tokens as f64);
     }
 
     fn send_done(&mut self) {
@@ -177,6 +319,9 @@ impl ServeHooks {
             }
         }
         let finish = self.finish.unwrap_or(Finish::Length);
+        let now = Instant::now();
+        self.account(now);
+        let timings = self.timings(now);
         let _ = self.events.send(GenEvent::Done {
             finish,
             content: std::mem::take(&mut self.content),
@@ -185,6 +330,7 @@ impl ServeHooks {
             token_ids: std::mem::take(&mut self.token_ids),
             tool_text: std::mem::take(&mut self.tool_text),
             cached_tokens: self.cached_tokens,
+            timings,
         });
     }
 }
@@ -202,13 +348,23 @@ impl RequestHooks for ServeHooks {
     }
 
     fn on_token(&mut self, token: u32) -> bool {
+        let now = Instant::now();
+        if self.first_token.is_none() {
+            self.first_token = Some(now);
+            let m = self.metrics();
+            m.prompt_tokens.fetch_add(self.prompt_tokens as u64, Ordering::Relaxed);
+            m.ttft.observe(now.saturating_duration_since(self.arrived).as_secs_f64());
+        }
+        self.last_token = Some(now);
         self.completion_tokens += 1;
         self.token_ids.push(token);
         self.history.push(token);
 
+        // A stop only records the reason: the scheduler reaps the request at
+        // the end of this step and `on_finish` sends `Done` then, after a
+        // speculative step's `on_spec` has counted its drafts.
         if self.stop_tokens.contains(&token) {
             self.finish = Some(Finish::Stop);
-            self.send_done();
             return true;
         }
         if Some(token) == self.think_close {
@@ -248,12 +404,12 @@ impl RequestHooks for ServeHooks {
                 // The client is gone: stop burning GPU on it.
                 self.finish = Some(Finish::Cancelled);
                 self.done_sent = true;
+                self.account(Instant::now());
                 return true;
             }
         }
         if hit.is_some() {
             self.finish = Some(Finish::Stop);
-            self.send_done();
             return true;
         }
         false
@@ -261,6 +417,14 @@ impl RequestHooks for ServeHooks {
 
     fn on_admit(&mut self, cached_tokens: usize) {
         self.cached_tokens = cached_tokens;
+        let now = Instant::now();
+        self.admitted = Some(now);
+        self.metrics().queue.observe(now.saturating_duration_since(self.submitted).as_secs_f64());
+    }
+
+    fn on_spec(&mut self, drafted: usize, accepted: usize) {
+        self.draft_n += drafted;
+        self.draft_n_accepted += accepted;
     }
 
     fn on_finish(&mut self, _tokens: &[u32], reason: FinishReason) {

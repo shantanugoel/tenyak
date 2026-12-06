@@ -10,17 +10,18 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::{Engine, Scheduler};
 use tenyak_tokenizer::Tokenizer;
 
 use crate::generate::{GenEvent, GenerateRequest, ServeHooks};
+use crate::metrics::{Metrics, Outcome};
 
 enum Command {
     Submit {
@@ -62,11 +63,13 @@ pub struct EngineInfo {
 }
 
 /// Counters the HTTP layer reads without locking anything.
-#[derive(Default)]
 pub struct WorkerStats {
     pub steps: AtomicU64,
     pub rows: AtomicU64,
     pub active: AtomicUsize,
+    /// Of `active`: holding a slot, and queued for one.
+    pub running: AtomicUsize,
+    pub waiting: AtomicUsize,
     pub failed: AtomicU64,
     /// Prefix cache: admissions that reused state, that did not, prompt
     /// tokens reused and prompt tokens admitted.
@@ -74,6 +77,35 @@ pub struct WorkerStats {
     pub prefix_misses: AtomicU64,
     pub prefix_cached_tokens: AtomicU64,
     pub prefix_prompt_tokens: AtomicU64,
+    /// What `/metrics` exports.
+    pub metrics: Metrics,
+}
+
+impl WorkerStats {
+    pub fn new(max_len: usize) -> Self {
+        WorkerStats {
+            steps: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            active: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            failed: AtomicU64::new(0),
+            prefix_hits: AtomicU64::new(0),
+            prefix_misses: AtomicU64::new(0),
+            prefix_cached_tokens: AtomicU64::new(0),
+            prefix_prompt_tokens: AtomicU64::new(0),
+            metrics: Metrics::new(max_len),
+        }
+    }
+}
+
+/// What the engine thread keeps for each request it was handed.
+struct Active {
+    events: Sender<GenEvent>,
+    /// Tells the request's hooks that a step failed under it.
+    failed: Arc<AtomicBool>,
+    /// When its last token-emitting step ended (inter-token latency).
+    last_emit: Option<Instant>,
 }
 
 /// A handle to the engine thread.  Dropping it stops the thread.
@@ -136,7 +168,7 @@ impl Drop for WorkerHandle {
 pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, String> {
     let (cmd_tx, cmd_rx) = channel::<Command>();
     let (ready_tx, ready_rx) = channel::<Result<EngineInfo, String>>();
-    let stats = Arc::new(WorkerStats::default());
+    let stats = Arc::new(WorkerStats::new(cfg.max_len));
     let stats_bg = stats.clone();
     let thread = std::thread::Builder::new()
         .name("tenyak-engine".into())
@@ -209,7 +241,7 @@ fn run(
     tok: &Arc<Tokenizer>,
     stats: &Arc<WorkerStats>,
 ) {
-    let mut active: HashMap<u64, Sender<GenEvent>> = HashMap::new();
+    let mut active: HashMap<u64, Active> = HashMap::new();
     loop {
         // ---- commands ---------------------------------------------------
         loop {
@@ -223,6 +255,7 @@ fn run(
             }
         }
         stats.active.store(active.len(), Ordering::Relaxed);
+        publish(sched, stats);
 
         // ---- generate ---------------------------------------------------
         if sched.is_idle() {
@@ -242,16 +275,33 @@ fn run(
             Ok(report) => {
                 stats.steps.fetch_add(1, Ordering::Relaxed);
                 stats.rows.fetch_add(report.rows as u64, Ordering::Relaxed);
-                if let Some(p) = sched.prefix_cache() {
-                    let p = p.stats();
-                    stats.prefix_hits.store(p.hits, Ordering::Relaxed);
-                    stats.prefix_misses.store(p.misses, Ordering::Relaxed);
-                    stats.prefix_cached_tokens.store(p.cached_tokens, Ordering::Relaxed);
-                    stats.prefix_prompt_tokens.store(p.prompt_tokens, Ordering::Relaxed);
+                // Inter-token latency: per request, from one step that gave
+                // it tokens to the next (a speculative step's tokens arrive
+                // together, as in vLLM).  The step has already waited for the
+                // GPU to sample, so this clock read is the only cost.
+                if !report.emitted.is_empty() {
+                    let now = Instant::now();
+                    let m = &stats.metrics;
+                    m.generation_tokens.fetch_add(report.emitted.len() as u64, Ordering::Relaxed);
+                    let mut prev = None;
+                    for &(id, _) in &report.emitted {
+                        if prev == Some(id) {
+                            continue;
+                        }
+                        prev = Some(id);
+                        if let Some(a) = active.get_mut(&id) {
+                            if let Some(t) = a.last_emit.replace(now) {
+                                if t != now {
+                                    m.itl.observe(now.duration_since(t).as_secs_f64());
+                                }
+                            }
+                        }
+                    }
                 }
                 for id in report.finished {
                     active.remove(&id);
                 }
+                publish(sched, stats);
             }
             Err(e) => {
                 // A step failed.  Everything live is failed and dropped: a
@@ -260,12 +310,18 @@ fn run(
                 stats.failed.fetch_add(1, Ordering::Relaxed);
                 let ids: Vec<u64> = active.keys().copied().collect();
                 for id in ids {
-                    if let Some(tx) = active.remove(&id) {
-                        let _ = tx.send(GenEvent::Failed {
+                    if let Some(a) = active.remove(&id) {
+                        a.failed.store(true, Ordering::Relaxed);
+                        let _ = a.events.send(GenEvent::Failed {
                             message: e.clone(),
                         });
                     }
                     sched.cancel(id);
+                    // a request that held a slot is accounted by its hooks
+                    // when it is reaped; one that did not never will be
+                    if !sched.is_active(id) {
+                        stats.metrics.finished(Outcome::Error);
+                    }
                 }
                 // Reap the cancelled sequences so their slots come back.
                 let _ = sched.step();
@@ -278,14 +334,15 @@ fn run(
 fn handle(
     cmd: Command,
     sched: &mut Scheduler,
-    active: &mut HashMap<u64, Sender<GenEvent>>,
+    active: &mut HashMap<u64, Active>,
     tok: &Arc<Tokenizer>,
     stats: &Arc<WorkerStats>,
 ) -> bool {
     match cmd {
         Command::Submit { req, reply } => {
             let events = req.events.clone();
-            let hooks = ServeHooks::new(tok.clone(), &req);
+            let failed = Arc::new(AtomicBool::new(false));
+            let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), failed.clone());
             let outcome = sched.submit_with(
                 req.tokens,
                 req.max_new_tokens,
@@ -295,7 +352,7 @@ fn handle(
             );
             match outcome {
                 Ok(id) => {
-                    active.insert(id, events);
+                    active.insert(id, Active { events, failed, last_emit: None });
                     let _ = reply.send(Ok(id));
                 }
                 Err(e) => {
@@ -315,8 +372,9 @@ fn handle(
             // will send a terminal event.  Say so here, or the HTTP thread
             // waits for a token that will never come.
             if was_active && !sched.is_active(id) {
-                if let Some(tx) = active.remove(&id) {
-                    let _ = tx.send(GenEvent::Failed {
+                if let Some(a) = active.remove(&id) {
+                    stats.metrics.finished(Outcome::Abort);
+                    let _ = a.events.send(GenEvent::Failed {
                         message: "the request was cancelled before it reached the engine".into(),
                     });
                 }
@@ -324,5 +382,32 @@ fn handle(
             true
         }
         Command::Shutdown => false,
+    }
+}
+
+/// Copy the scheduler's gauges and totals into the shared stats.
+fn publish(sched: &Scheduler, stats: &WorkerStats) {
+    let m = &stats.metrics;
+    let (running, waiting) = (sched.running(), sched.waiting());
+    stats.running.store(running, Ordering::Relaxed);
+    stats.waiting.store(waiting, Ordering::Relaxed);
+    m.running.set(running as f64);
+    m.waiting.set(waiting as f64);
+    let st = &sched.engine().state;
+    m.kv_usage.set(sched.kv_tokens() as f64 / (st.slots * st.max_len).max(1) as f64);
+    let spec = sched.spec_counts();
+    m.spec_drafts.store(spec.drafts, Ordering::Relaxed);
+    m.spec_draft_tokens.store(spec.draft_tokens, Ordering::Relaxed);
+    m.spec_accepted.store(spec.accepted, Ordering::Relaxed);
+    if let Some(pc) = sched.prefix_cache() {
+        let p = pc.stats();
+        stats.prefix_hits.store(p.hits, Ordering::Relaxed);
+        stats.prefix_misses.store(p.misses, Ordering::Relaxed);
+        stats.prefix_cached_tokens.store(p.cached_tokens, Ordering::Relaxed);
+        stats.prefix_prompt_tokens.store(p.prompt_tokens, Ordering::Relaxed);
+        m.prefix_queries.store(p.prompt_tokens, Ordering::Relaxed);
+        m.prefix_hits.store(p.cached_tokens, Ordering::Relaxed);
+        let (held, cap) = pc.snapshots_held();
+        m.snapshot_usage.set(if cap > 0 { held as f64 / cap as f64 } else { 0.0 });
     }
 }

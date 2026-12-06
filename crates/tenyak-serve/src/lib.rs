@@ -11,6 +11,7 @@
 //! * [`generate`] — one request's worth of state: the sampler, the stop matcher
 //!   and the per-token event stream.
 //! * [`worker`] — the thread that owns the `Scheduler` and steps it.
+//! * [`metrics`] — the counters, gauges and histograms `GET /metrics` exports.
 //! * [`http`] — a hand-rolled HTTP/1.1 server: keep-alive, `Content-Length`,
 //!   chunked responses and SSE.
 //! * [`api`] — the OpenAI request and response shapes.
@@ -26,6 +27,7 @@ pub mod generate;
 pub mod http;
 pub mod images;
 pub mod media;
+pub mod metrics;
 pub mod proc;
 pub mod sampler;
 pub mod stop;
@@ -33,7 +35,7 @@ pub mod video;
 pub mod worker;
 
 pub use api::{Api, ModelDefaults};
-pub use generate::{Finish, GenEvent, GenerateRequest};
+pub use generate::{Finish, GenEvent, GenerateRequest, Timings};
 pub use images::{ImageError, ImageProcessor, ImageRequest, NoImageProcessor};
 pub use sampler::{Rng, Sampler, SamplingParams, TokenHistory};
 pub use worker::{WorkerHandle, WorkerStats};

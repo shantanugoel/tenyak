@@ -26,6 +26,10 @@ struct Observed {
     finish: Option<FinishReason>,
     finished_tokens: Vec<u32>,
     cached: Option<usize>,
+    /// `on_spec` totals: calls, draft tokens, accepted tokens.
+    spec_calls: usize,
+    drafted: usize,
+    accepted: usize,
 }
 
 /// A hook that samples greedily (so its output must equal the scheduler's own
@@ -69,6 +73,13 @@ impl RequestHooks for Recording {
 
     fn on_admit(&mut self, cached: usize) {
         self.seen.lock().unwrap().cached = Some(cached);
+    }
+
+    fn on_spec(&mut self, drafted: usize, accepted: usize) {
+        let mut o = self.seen.lock().unwrap();
+        o.spec_calls += 1;
+        o.drafted += drafted;
+        o.accepted += accepted;
     }
 }
 
@@ -341,6 +352,59 @@ fn main() {
             && (0..SLOTS).all(|s| !sched.engine().state.in_use[s]),
         format!("cached {cached:?} (fed {want:?}), {} hits, {} misses", stats.hits, stats.misses),
     );
+
+    // ---- 10. per-request draft counts (on_spec) add up to the scheduler's
+    // totals, over a lone request (single-sequence speculative steps) and two
+    // together (multi-sequence steps); control: with speculation off every
+    // request reports no drafts and the tokens are the same
+    drop(sched); // one engine at a time: the real model fits only once
+    let run = |k: Option<usize>| {
+        let mut sched = Scheduler::new(engine(dir), ROW_BUDGET, PREFILL_CHUNK).expect("scheduler");
+        if let Some(k) = k {
+            sched.set_speculative(k);
+        }
+        let spec = sched.speculative();
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for group in [vec![7usize], vec![8, 9]] {
+            let mut ids = Vec::new();
+            for &g in &group {
+                let o = Arc::new(Mutex::new(Observed::default()));
+                let hook = Recording { seen: o.clone(), stop_after: None, wrong: false };
+                ids.push(sched.submit_with(prompt(g, 6, vocab), 24, Vec::new(), None, Some(Box::new(hook))).expect("submit"));
+                seen.push(o);
+            }
+            while !sched.is_idle() {
+                sched.step().expect("step");
+            }
+            let done = sched.take_finished();
+            out.extend(ids.iter().map(|id| done.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap_or_default()));
+        }
+        let per: Vec<(usize, usize, usize)> = seen.iter().map(|o| {
+            let o = o.lock().unwrap();
+            (o.spec_calls, o.drafted, o.accepted)
+        }).collect();
+        (spec, sched.spec_counts(), per, out)
+    };
+    let (spec, totals, per, toks_spec) = run(None);
+    if spec == 0 {
+        println!("per-request draft counts: skipped (no MTP head or drafter on this checkpoint)");
+    } else {
+        let sum = per.iter().fold((0u64, 0u64, 0u64), |a, p| (a.0 + p.0 as u64, a.1 + p.1 as u64, a.2 + p.2 as u64));
+        check(
+            "per-request draft counts add up to the scheduler's, and some drafts were verified",
+            sum == (totals.drafts, totals.draft_tokens, totals.accepted)
+                && totals.draft_tokens > 0
+                && per.iter().all(|p| p.2 <= p.1 && p.0 <= p.1),
+            format!("k {spec}: per request (steps, drafted, accepted) {per:?}, scheduler {totals:?}"),
+        );
+        let (_, totals0, per0, toks_plain) = run(Some(0));
+        check(
+            "CONTROL: with speculation off no request reports drafts, and the tokens are the same",
+            totals0 == Default::default() && per0.iter().all(|p| *p == (0, 0, 0)) && toks_plain == toks_spec,
+            format!("per request {per0:?}, scheduler {totals0:?}, tokens identical {}", toks_plain == toks_spec),
+        );
+    }
 
     if failures == 0 {
         println!("servecheck: PASS");

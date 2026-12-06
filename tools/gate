@@ -11,7 +11,8 @@ Stages
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
-           the bf16 ones on dequantised weights), unit tests
+           the bf16 ones on dequantised weights), unit tests, and tenyak-serve's
+           timings and /metrics over HTTP (serve_e2e.py --tiny)
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
@@ -82,7 +83,7 @@ MM_DLOGIT_MAX = 0.55
 # data every stage needs, and where it comes from
 NEEDS = {
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
-             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp"],
+             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer"],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, "refdata/prompts/longdoc.ids", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
                 "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
@@ -161,6 +162,8 @@ class Gate:
         self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
         self.expect("fast", "prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
                     detail_re=r"^(\d+ hits checked against cold references)$")
+        self.expect("fast", "serve_e2e tiny", ["python3", "tools/serve_e2e.py", "--tiny", "--server", f"{T}/tenyak-serve"],
+                    r"^serve_e2e: PASS$", detail_re=r"^ok   (promtool check metrics|/metrics parses strictly)")
         self.expect("fast", "nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
         self.expect("fast", "forwardcheck tiny per-expert", [f"{T}/forwardcheck", "tools/oracle/tiny-model",
                     "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"], r"^\d+ checks, all passed")

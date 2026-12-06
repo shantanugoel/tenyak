@@ -321,6 +321,11 @@ impl PrefixCache {
     pub fn stats(&self) -> PrefixStats {
         self.stats
     }
+    /// Snapshots held, and the pool's capacity (`checkpoints` per slot).
+    pub fn snapshots_held(&self) -> (usize, usize) {
+        let held = self.entries.iter().map(|e| e.snaps.len()).sum();
+        (held, self.cfg.checkpoints * self.entries.len())
+    }
     /// Verification only: resume wrongly on purpose (see [`Fault`]).
     pub fn set_fault(&mut self, f: Fault) {
         self.fault = f;

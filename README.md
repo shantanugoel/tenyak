@@ -84,7 +84,7 @@ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 It serves `/v1/chat/completions` (streaming and not), `/v1/completions`,
-`/v1/models` and `/health`.
+`/v1/models`, `/health` and a Prometheus `/metrics` with vLLM's metric names.
 
 **Faster decode (optional).** Download the
 [DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)

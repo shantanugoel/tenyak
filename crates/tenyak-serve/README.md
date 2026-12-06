@@ -12,6 +12,7 @@ crates/tenyak-serve
 ├── src/stop.rs       incremental detokenisation + stop detection
 ├── src/generate.rs   one request's state, as scheduler hooks
 ├── src/worker.rs     the thread that owns the Scheduler
+├── src/metrics.rs    what GET /metrics exports (Prometheus text)
 ├── src/http.rs       a hand-rolled HTTP/1.1 server
 ├── src/api.rs        the OpenAI request/response shapes
 └── src/bin/          tenyak-serve, samplerbench, mktinytok, servecheck, videoproccheck
@@ -39,7 +40,7 @@ cargo test  --release -p tenyak-serve
 | `--tokenizer DIR` | `--model` | tokenizer files |
 | `--listen ADDR` | `127.0.0.1:8080` | |
 | `--model-id NAME` | the directory name | what `/v1/models` reports |
-| `--api-key KEY` | `$TENYAK_API_KEY`, else none | require `Authorization: Bearer KEY` (or `x-api-key`); `/health` stays open |
+| `--api-key KEY` | `$TENYAK_API_KEY`, else none | require `Authorization: Bearer KEY` (or `x-api-key`); `/health` and `/metrics` stay open |
 | `--slots N` | 4 | concurrent sequences |
 | `--max-len N` | 131072 | context per sequence (61.6 MiB + 20.6 KiB per token per slot) |
 | `--row-budget N` | 16384 | rows one scheduler step may feed |
@@ -65,8 +66,11 @@ weights are mapped; the first token also pays the cold weight stream.
 
 ### Endpoints
 
-* `GET /health` — `{status, model, active_requests, steps, rows, failed_requests,
-  prefix_cache: {enabled, hits, misses, cached_tokens, prompt_tokens}}`
+* `GET /health` — `{status, model, active_requests, running_requests,
+  waiting_requests, steps, rows, failed_requests, prefix_cache: {enabled, hits,
+  misses, cached_tokens, prompt_tokens}}` (`active` = running + waiting)
+* `GET /metrics` — Prometheus text format, vLLM's metric names (see "Timings
+  and metrics")
 * `GET /v1/models`
 * `POST /v1/chat/completions` — streaming (SSE) and non-streaming; image and
   video content parts (`image_url` / `video_url`, or HF's `image` / `video`)
@@ -102,7 +106,7 @@ for bit.
 
 `usage` (and the streamed usage chunk with `stream_options.include_usage`)
 carries `prompt_tokens_details.cached_tokens`: the prompt tokens the prefix
-cache reused.
+cache reused.  Every response also carries llama.cpp's `timings` (below).
 
 Refused with a 400 rather than silently ignored, because they change the
 output: `n != 1`, `logprobs: true`, `top_logprobs > 0`, `logit_bias`, a
@@ -136,6 +140,63 @@ the same points, which is not bit-identical to a cold run of the whole
 prompt in other chunks (the same class of difference as `--prefill-chunk`):
 with a fixed `seed`, a prompt that resumes from a cached conversation can
 sample differently than on a fresh server.
+
+### Timings and metrics
+
+**Per request.** Non-streamed responses carry `usage` and `timings`.  A
+stream puts both on its last chunk, the one with `finish_reason`, whether or
+not the client asked for usage (as llama.cpp does; OpenAI clients ignore the
+extra fields); with `stream_options.include_usage` the separate empty-`choices`
+usage chunk OpenAI specifies still follows it.  `timings` is llama.cpp's
+object, which llama-swap's Activity view reads (input tokens =
+`prompt_n + cache_n`, output = `predicted_n`, and the two rates):
+
+| field | meaning |
+|---|---|
+| `cache_n` | prompt tokens reused from the prefix cache (= `usage.prompt_tokens_details.cached_tokens`) |
+| `prompt_n` | prompt tokens prefilled (`usage.prompt_tokens - cache_n`) |
+| `prompt_ms`, `prompt_per_token_ms`, `prompt_per_second` | from getting a slot to the first token, and `prompt_n` over it |
+| `predicted_n` | generated tokens (= `usage.completion_tokens`) |
+| `predicted_ms`, `predicted_per_token_ms`, `predicted_per_second` | from the first token to the last, and `predicted_n` over it (llama.cpp's definition: the first token is counted, its time is in `prompt_ms`) |
+| `draft_n`, `draft_n_accepted` | draft tokens verified and accepted by speculative steps (MTP or DFlash2) |
+| `queue_ms` | waiting for a slot (tenyak's addition) |
+| `ttft_ms` | from the server receiving the request to the first token, tokenising and media decoding included (tenyak's addition) |
+
+The clock is read on the engine thread where it already waits for the GPU (a
+token is sampled on the host from logits it copied back), so timing adds no
+synchronisation.  Each finished request logs one line:
+
+```text
+[tenyak] request 25: prompt 3721 (cached 3170), generated 140, queue 0.4 ms, ttft 356.6 ms, prefill 1560 tok/s, decode 42.5 tok/s, drafts 60/79 accepted, stop
+```
+
+**Server-wide.** `GET /metrics` is always on and open (it carries no request
+content).  Names are vLLM's, so Grafana dashboards and inference gateways
+built for vLLM work unchanged; every sample has a `model_name` label (the
+`--model-id`).
+
+| metric | type | meaning |
+|---|---|---|
+| `vllm:num_requests_running`, `vllm:num_requests_waiting` | gauge | requests holding a slot; queued for one |
+| `vllm:kv_cache_usage_perc` | gauge | positions held by running requests over `slots × max_len` (0..1, as vLLM); an idle slot kept for the prefix cache counts as free |
+| `tenyak:prefix_cache_snapshot_usage_perc` | gauge | prefix-cache snapshots held over `slots × --prefix-checkpoints` (0..1) |
+| `vllm:prompt_tokens_total` | counter | prompt tokens, cached ones included, counted when a request's prefill is done |
+| `vllm:generation_tokens_total` | counter | generated tokens |
+| `vllm:request_success_total{finished_reason}` | counter | finished requests: `stop`, `length`, `abort` (client went away or cancelled), `error` (a step failed) |
+| `vllm:spec_decode_num_drafts_total`, `..._num_draft_tokens_total`, `..._num_accepted_tokens_total` | counter | draft proposals (one per request per speculative step with a draft), draft tokens verified, accepted |
+| `vllm:prefix_cache_queries_total`, `vllm:prefix_cache_hits_total` | counter | prompt tokens looked up in the prefix cache, and reused (tokens, as vLLM counts) |
+| `vllm:time_to_first_token_seconds` | histogram | arrival to first token |
+| `vllm:inter_token_latency_seconds` (also as `vllm:time_per_output_token_seconds`, vLLM's older name) | histogram | between a request's successive token-emitting steps; a speculative step's tokens arrive together, as in vLLM |
+| `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_prefill_time_seconds`, `vllm:request_decode_time_seconds` | histogram | arrival to last token; waiting for a slot; slot to first token; first to last token |
+| `vllm:request_prompt_tokens`, `vllm:request_generation_tokens` | histogram | per finished request (1-2-5 buckets up to `--max-len`) |
+
+Buckets are vLLM's.  The text is written by hand (`src/metrics.rs`, atomics,
+no dependency); `promtool check metrics` accepts it apart from its lint
+against `:` in names, which vLLM's names carry.  `tools/serve_e2e.py` (real
+checkpoint) and `tools/serve_e2e.py --tiny` (part of `tools/gate fast`) check
+the exposition strictly, run `promtool` when it is on `PATH` or in
+`tmp/promtool/`, and hold every counter's change to the sum over the
+responses that caused it.
 
 ### Threading
 
@@ -181,7 +242,10 @@ It checks that a hook sampling greedily reproduces the scheduler's own greedy
 tokens (and that a deliberately wrong hook does not), that `on_token` can stop a
 request, that `cancel` reports `FinishReason::Cancelled` and frees the slot, that
 a queued request can be cancelled before admission, that images without a vision
-tower and over-long prompts are refused, and that `schedcheck`/`batchcheck`
+tower and over-long prompts are refused, that per-request draft counts
+(`RequestHooks::on_spec`) add up to the scheduler's totals over single- and
+multi-sequence speculative steps (with speculation off as the control; skipped
+on a checkpoint without an MTP head), and that `schedcheck`/`batchcheck`
 still pass alongside it.
 
 ## Sampler

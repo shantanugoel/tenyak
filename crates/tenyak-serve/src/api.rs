@@ -28,7 +28,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -36,7 +36,7 @@ use tenyak_engine::forward::ImageInput;
 use tenyak_engine::videoproc::ProcessedVideo;
 use tenyak_tokenizer::{ChatEncoder, ChatOptions, Message, ReasoningEffort, Tokenizer};
 
-use crate::generate::{GenEvent, GenerateRequest};
+use crate::generate::{GenEvent, GenerateRequest, Timings};
 use crate::http::{Conn, Handler, Request, Response};
 use crate::images::{placeholders_for, ImageError, ImageProcessor, ImageRequest};
 use crate::media::MediaPolicy;
@@ -257,6 +257,8 @@ impl Api {
             "status": "ok",
             "model": self.model_id,
             "active_requests": s.active.load(Ordering::Relaxed),
+            "running_requests": s.running.load(Ordering::Relaxed),
+            "waiting_requests": s.waiting.load(Ordering::Relaxed),
             "steps": s.steps.load(Ordering::Relaxed),
             "rows": s.rows.load(Ordering::Relaxed),
             "failed_requests": s.failed.load(Ordering::Relaxed),
@@ -269,6 +271,32 @@ impl Api {
             },
         });
         conn.send(&Response::json(200, &body))
+    }
+
+    fn metrics(&self, conn: &mut Conn) -> io::Result<()> {
+        let body = self.worker.stats().metrics.render(&self.model_id);
+        conn.send(&Response {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/plain; version=0.0.4; charset=utf-8".into())],
+            body: body.into_bytes(),
+        })
+    }
+
+    /// One log line per finished request.
+    fn log_done(&self, id: u64, finish: &str, prompt_tokens: usize, t: &Timings) {
+        let rate = |n: usize, ms: f64| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
+        eprintln!(
+            "[tenyak] request {id}: prompt {prompt_tokens} (cached {}), generated {}, queue {:.1} ms, ttft {:.1} ms, \
+             prefill {:.0} tok/s, decode {:.1} tok/s, drafts {}/{} accepted, {finish}",
+            t.cache_n,
+            t.predicted_n,
+            t.queue_ms,
+            t.ttft_ms,
+            rate(t.prompt_n, t.prompt_ms),
+            rate(t.predicted_n, t.predicted_ms),
+            t.draft_n_accepted,
+            t.draft_n,
+        );
     }
 
     fn models(&self, conn: &mut Conn) -> io::Result<()> {
@@ -286,6 +314,7 @@ impl Api {
     }
 
     fn chat(&self, req: &Request, conn: &mut Conn) -> io::Result<()> {
+        let arrived = Instant::now();
         let body = match req.json() {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
@@ -391,6 +420,7 @@ impl Api {
             starts_in_reasoning: thinking_opened,
             tool_call_open: if parsed.tools.is_some() { self.tok.special_token_id("<tool_call>") } else { None },
             events: tx,
+            arrived,
         };
         let id = match self.worker.submit(gen) {
             Ok(id) => id,
@@ -520,6 +550,7 @@ impl Api {
     }
 
     fn completions(&self, req: &Request, conn: &mut Conn) -> io::Result<()> {
+        let arrived = Instant::now();
         let body = match req.json() {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
@@ -577,6 +608,7 @@ impl Api {
             starts_in_reasoning: false,
             tool_call_open: None,
             events: tx,
+            arrived,
         };
         let id = match self.worker.submit(gen) {
             Ok(id) => id,
@@ -645,6 +677,7 @@ impl Api {
             completion_tokens,
             token_ids,
             cached_tokens,
+            timings,
             ..
         } = events
         else {
@@ -677,7 +710,9 @@ impl Api {
                 "finish_reason": finish_reason,
             }],
             "usage": usage(prompt_tokens, completion_tokens, cached_tokens),
+            "timings": timings.to_json(),
         });
+        self.log_done(id, finish_reason, prompt_tokens, &timings);
         conn.send(&Response::json(200, &body))
     }
 
@@ -712,13 +747,13 @@ impl Api {
             conn.write_chunk(format!("data: {body}\n\n").as_bytes())
         };
         chunk(conn, json!({"role": "assistant"}), None)?;
+        let prompt_tokens = req.prompt_tokens;
 
         let include_usage = req
             .stream_options
             .as_ref()
             .and_then(|o| o.include_usage)
             .unwrap_or(false);
-        let prompt_tokens = req.prompt_tokens;
         let mut completion_tokens = 0usize;
         let mut cached = 0usize;
         loop {
@@ -757,6 +792,7 @@ impl Api {
                     content,
                     reasoning,
                     cached_tokens,
+                    timings,
                 } => {
                     completion_tokens = n;
                     cached = cached_tokens;
@@ -773,7 +809,23 @@ impl Api {
                             finish_reason = "tool_calls";
                         }
                     }
-                    chunk(conn, json!({}), Some(finish_reason))?;
+                    // llama.cpp's shape: the chunk with the finish reason
+                    // carries `usage` and `timings`, asked for or not
+                    let body = json!({
+                        "id": id_str,
+                        "object": "chat.completion.chunk",
+                        "created": self.created,
+                        "model": self.model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": usage(prompt_tokens, n, cached_tokens),
+                        "timings": timings.to_json(),
+                    });
+                    conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
+                    self.log_done(id, finish_reason, prompt_tokens, &timings);
                     break;
                 }
                 GenEvent::Failed { message } => {
@@ -822,11 +874,13 @@ impl Api {
             content,
             completion_tokens,
             cached_tokens,
+            timings,
             ..
         } = events
         else {
             return conn.send(&error(500, "server_error", "the engine ended without a result"));
         };
+        self.log_done(id, finish.as_openai(), prompt_tokens, &timings);
         let body = json!({
             "id": self.next_id("cmpl"),
             "object": "text_completion",
@@ -839,6 +893,7 @@ impl Api {
                 "finish_reason": finish.as_openai(),
             }],
             "usage": usage(prompt_tokens, completion_tokens, cached_tokens),
+            "timings": timings.to_json(),
         });
         conn.send(&Response::json(200, &body))
     }
@@ -895,7 +950,7 @@ impl Api {
                     conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
                 }
                 GenEvent::Token { .. } => {}
-                GenEvent::Done { finish, completion_tokens: n, cached_tokens, .. } => {
+                GenEvent::Done { finish, completion_tokens: n, cached_tokens, timings, .. } => {
                     completion_tokens = n;
                     cached = cached_tokens;
                     let body = json!({
@@ -909,8 +964,11 @@ impl Api {
                             "logprobs": Value::Null,
                             "finish_reason": finish.as_openai(),
                         }],
+                        "usage": usage(req.prompt_tokens, n, cached_tokens),
+                        "timings": timings.to_json(),
                     });
                     conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
+                    self.log_done(id, finish.as_openai(), req.prompt_tokens, &timings);
                     break;
                 }
                 GenEvent::Failed { message } => {
@@ -1162,12 +1220,14 @@ enum Next {
 impl Handler for Api {
     fn handle(&self, req: &Request, conn: &mut Conn) -> io::Result<()> {
         let path = req.path.trim_end_matches('/');
-        let public = matches!(path, "/health" | "/healthz" | "");
+        // `/metrics` carries no request content, so it is open like `/health`
+        let public = matches!(path, "/health" | "/healthz" | "" | "/metrics");
         if !public && !self.authorised(req) {
             return conn.send(&error(401, "authentication_error", "missing or wrong API key"));
         }
         match (req.method.as_str(), path) {
             ("GET", "/health") | ("GET", "/healthz") | ("GET", "") => self.health(conn),
+            ("GET", "/metrics") => self.metrics(conn),
             ("GET", "/v1/models") => self.models(conn),
             ("POST", "/v1/chat/completions") => self.chat(req, conn),
             ("POST", "/v1/completions") => self.completions(req, conn),

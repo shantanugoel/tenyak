@@ -1,0 +1,472 @@
+//! Server-wide metrics for `GET /metrics`, in the Prometheus text format.
+//!
+//! The names are vLLM's (`vllm:` prefix, a `model_name` label on every
+//! sample), so dashboards and inference gateways built for vLLM read tenyak
+//! unchanged.  The few metrics vLLM has no name for carry a `tenyak:` prefix.
+//!
+//! Everything is an atomic: the engine thread writes (the worker after each
+//! step, a request's hooks when it finishes), HTTP threads read.  Histograms
+//! have fixed buckets (vLLM's) and keep one counter per bucket; a scrape adds
+//! them up, so `_count` always equals the `+Inf` bucket.
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A histogram with fixed upper bounds.
+pub struct Histogram {
+    bounds: Vec<f64>,
+    /// `bounds.len() + 1` counters: one per bound, then the overflow.
+    counts: Vec<AtomicU64>,
+    /// Sum of the observations, as `f64` bits.
+    sum: AtomicU64,
+}
+
+impl Histogram {
+    pub fn new(bounds: Vec<f64>) -> Self {
+        debug_assert!(bounds.windows(2).all(|w| w[0] < w[1]));
+        let counts = (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect();
+        Histogram { bounds, counts, sum: AtomicU64::new(0f64.to_bits()) }
+    }
+
+    pub fn observe(&self, v: f64) {
+        if !v.is_finite() {
+            return;
+        }
+        // first bound >= v: the `le` bucket v falls in
+        let i = self.bounds.partition_point(|&b| b < v);
+        self.counts[i].fetch_add(1, Ordering::Relaxed);
+        let mut cur = self.sum.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(cur) + v).to_bits();
+            match self.sum.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(x) => cur = x,
+            }
+        }
+    }
+
+    /// `(cumulative count per bound, total count, sum)`.
+    pub fn snapshot(&self) -> (Vec<u64>, u64, f64) {
+        let mut cum = Vec::with_capacity(self.bounds.len());
+        let mut n = 0u64;
+        for (i, c) in self.counts.iter().enumerate() {
+            n += c.load(Ordering::Relaxed);
+            if i < self.bounds.len() {
+                cum.push(n);
+            }
+        }
+        (cum, n, f64::from_bits(self.sum.load(Ordering::Relaxed)))
+    }
+}
+
+/// vLLM's buckets for time to first token.
+const TTFT_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0, 160.0,
+    640.0, 2560.0,
+];
+/// vLLM's buckets for inter-token latency.
+const ITL_BUCKETS: &[f64] = &[
+    0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0,
+];
+/// vLLM's buckets for whole-request phases (end to end, queue, prefill, decode).
+const REQUEST_BUCKETS: &[f64] = &[
+    0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 60.0, 120.0, 240.0, 480.0, 960.0,
+    1920.0, 7680.0,
+];
+
+/// 1, 2, 5, 10, 20, 50, ... up to `max` (vLLM's token-count buckets).
+pub fn buckets_1_2_5(max: usize) -> Vec<f64> {
+    let mut v = Vec::new();
+    let mut scale = 1usize;
+    'outer: loop {
+        for m in [1, 2, 5] {
+            let b = m * scale;
+            if b > max {
+                break 'outer;
+            }
+            v.push(b as f64);
+        }
+        scale *= 10;
+    }
+    v
+}
+
+/// How a request ended, as vLLM's `finished_reason` label says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Stop = 0,
+    Length = 1,
+    /// Cancelled: the client went away.
+    Abort = 2,
+    /// A step failed under it.
+    Error = 3,
+}
+
+const OUTCOMES: [(&str, Outcome); 4] =
+    [("stop", Outcome::Stop), ("length", Outcome::Length), ("abort", Outcome::Abort), ("error", Outcome::Error)];
+
+/// A gauge holding an `f64`.
+#[derive(Default)]
+pub struct Gauge(AtomicU64);
+
+impl Gauge {
+    pub fn set(&self, v: f64) {
+        self.0.store(v.to_bits(), Ordering::Relaxed);
+    }
+    pub fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
+/// Every metric `/metrics` exports.
+pub struct Metrics {
+    // ---- gauges (set by the worker after every step and command) ----------
+    pub running: Gauge,
+    pub waiting: Gauge,
+    /// Sequence positions in use over `slots * max_len`.
+    pub kv_usage: Gauge,
+    /// Prefix-cache snapshots held over the pool's capacity.
+    pub snapshot_usage: Gauge,
+    // ---- counters ---------------------------------------------------------
+    /// Prompt tokens of every request (cached ones included), counted once
+    /// its prefill is done (or it ended without one).
+    pub prompt_tokens: AtomicU64,
+    pub generation_tokens: AtomicU64,
+    finished: [AtomicU64; 4],
+    /// Copied from the scheduler after every step.
+    pub spec_drafts: AtomicU64,
+    pub spec_draft_tokens: AtomicU64,
+    pub spec_accepted: AtomicU64,
+    /// Prompt tokens looked up in the prefix cache, and found (vLLM counts
+    /// tokens, not requests).
+    pub prefix_queries: AtomicU64,
+    pub prefix_hits: AtomicU64,
+    // ---- histograms -------------------------------------------------------
+    pub ttft: Histogram,
+    pub itl: Histogram,
+    pub e2e: Histogram,
+    pub queue: Histogram,
+    pub prefill: Histogram,
+    pub decode: Histogram,
+    pub prompt_len: Histogram,
+    pub gen_len: Histogram,
+}
+
+impl Metrics {
+    /// `max_len`: the longest sequence, for the token-count buckets.
+    pub fn new(max_len: usize) -> Self {
+        Metrics {
+            running: Gauge::default(),
+            waiting: Gauge::default(),
+            kv_usage: Gauge::default(),
+            snapshot_usage: Gauge::default(),
+            prompt_tokens: AtomicU64::new(0),
+            generation_tokens: AtomicU64::new(0),
+            finished: Default::default(),
+            spec_drafts: AtomicU64::new(0),
+            spec_draft_tokens: AtomicU64::new(0),
+            spec_accepted: AtomicU64::new(0),
+            prefix_queries: AtomicU64::new(0),
+            prefix_hits: AtomicU64::new(0),
+            ttft: Histogram::new(TTFT_BUCKETS.to_vec()),
+            itl: Histogram::new(ITL_BUCKETS.to_vec()),
+            e2e: Histogram::new(REQUEST_BUCKETS.to_vec()),
+            queue: Histogram::new(REQUEST_BUCKETS.to_vec()),
+            prefill: Histogram::new(REQUEST_BUCKETS.to_vec()),
+            decode: Histogram::new(REQUEST_BUCKETS.to_vec()),
+            prompt_len: Histogram::new(buckets_1_2_5(max_len.max(1))),
+            gen_len: Histogram::new(buckets_1_2_5(max_len.max(1))),
+        }
+    }
+
+    pub fn finished(&self, o: Outcome) {
+        self.finished[o as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn finished_count(&self, o: Outcome) -> u64 {
+        self.finished[o as usize].load(Ordering::Relaxed)
+    }
+
+    /// The whole exposition, every sample labelled with `model_name`.
+    pub fn render(&self, model_name: &str) -> String {
+        let label = format!("model_name=\"{}\"", escape_label(model_name));
+        let mut out = String::with_capacity(16 * 1024);
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64;
+
+        gauge(&mut out, "vllm:num_requests_running", "Requests holding a slot (prefilling or decoding).", &label, self.running.get());
+        gauge(&mut out, "vllm:num_requests_waiting", "Requests queued for a slot.", &label, self.waiting.get());
+        gauge(
+            &mut out,
+            "vllm:kv_cache_usage_perc",
+            "KV-cache usage: sequence positions held by running requests over slots x max_len. 1 means 100 percent.",
+            &label,
+            self.kv_usage.get(),
+        );
+        gauge(
+            &mut out,
+            "tenyak:prefix_cache_snapshot_usage_perc",
+            "Prefix-cache recurrent-state snapshots held over the pool's capacity. 1 means 100 percent.",
+            &label,
+            self.snapshot_usage.get(),
+        );
+
+        counter(&mut out, "vllm:prompt_tokens_total", "Prompt tokens processed, prefix-cache hits included.", &label, ld(&self.prompt_tokens));
+        counter(&mut out, "vllm:generation_tokens_total", "Generated tokens.", &label, ld(&self.generation_tokens));
+        header(&mut out, "vllm:request_success_total", "Finished requests, by finish reason.", "counter");
+        for (name, o) in OUTCOMES {
+            let _ = writeln!(out, "vllm:request_success_total{{{label},finished_reason=\"{name}\"}} {}", self.finished_count(o));
+        }
+        counter(
+            &mut out,
+            "vllm:spec_decode_num_drafts_total",
+            "Speculative draft proposals (one per request per step that verified a draft).",
+            &label,
+            ld(&self.spec_drafts),
+        );
+        counter(&mut out, "vllm:spec_decode_num_draft_tokens_total", "Draft tokens verified.", &label, ld(&self.spec_draft_tokens));
+        counter(&mut out, "vllm:spec_decode_num_accepted_tokens_total", "Draft tokens accepted.", &label, ld(&self.spec_accepted));
+        counter(
+            &mut out,
+            "vllm:prefix_cache_queries_total",
+            "Prompt tokens looked up in the prefix cache.",
+            &label,
+            ld(&self.prefix_queries),
+        );
+        counter(&mut out, "vllm:prefix_cache_hits_total", "Prompt tokens reused from the prefix cache.", &label, ld(&self.prefix_hits));
+
+        histogram(&mut out, "vllm:time_to_first_token_seconds", "Time from arrival to the first token.", &label, &self.ttft);
+        histogram(&mut out, "vllm:inter_token_latency_seconds", "Time between a request's successive steps that emitted tokens.", &label, &self.itl);
+        histogram(
+            &mut out,
+            "vllm:time_per_output_token_seconds",
+            "The same as vllm:inter_token_latency_seconds (vLLM's older name).",
+            &label,
+            &self.itl,
+        );
+        histogram(&mut out, "vllm:e2e_request_latency_seconds", "Time from arrival to the last token.", &label, &self.e2e);
+        histogram(&mut out, "vllm:request_queue_time_seconds", "Time a request waited for a slot.", &label, &self.queue);
+        histogram(&mut out, "vllm:request_prefill_time_seconds", "Time from getting a slot to the first token.", &label, &self.prefill);
+        histogram(&mut out, "vllm:request_decode_time_seconds", "Time from the first token to the last.", &label, &self.decode);
+        histogram(&mut out, "vllm:request_prompt_tokens", "Prompt length of finished requests, in tokens.", &label, &self.prompt_len);
+        histogram(&mut out, "vllm:request_generation_tokens", "Generated tokens of finished requests.", &label, &self.gen_len);
+        out
+    }
+}
+
+fn header(out: &mut String, name: &str, help: &str, kind: &str) {
+    let _ = writeln!(out, "# HELP {name} {}", escape_help(help));
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+}
+
+fn gauge(out: &mut String, name: &str, help: &str, label: &str, v: f64) {
+    header(out, name, help, "gauge");
+    let _ = writeln!(out, "{name}{{{label}}} {}", num(v));
+}
+
+fn counter(out: &mut String, name: &str, help: &str, label: &str, v: f64) {
+    header(out, name, help, "counter");
+    let _ = writeln!(out, "{name}{{{label}}} {}", num(v));
+}
+
+fn histogram(out: &mut String, name: &str, help: &str, label: &str, h: &Histogram) {
+    header(out, name, help, "histogram");
+    let (cum, n, sum) = h.snapshot();
+    for (b, c) in h.bounds.iter().zip(cum) {
+        let _ = writeln!(out, "{name}_bucket{{{label},le=\"{}\"}} {c}", num(*b));
+    }
+    let _ = writeln!(out, "{name}_bucket{{{label},le=\"+Inf\"}} {n}");
+    let _ = writeln!(out, "{name}_sum{{{label}}} {}", num(sum));
+    let _ = writeln!(out, "{name}_count{{{label}}} {n}");
+}
+
+/// A sample value: Rust's shortest round-trip decimal (`1`, `0.025`), which
+/// never uses an exponent and is a valid Go float.
+fn num(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v}")
+    } else if v.is_nan() {
+        "NaN".into()
+    } else if v > 0.0 {
+        "+Inf".into()
+    } else {
+        "-Inf".into()
+    }
+}
+
+fn escape_label(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+fn escape_help(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A strict reader of the text format as this module writes it: every
+    /// family has HELP then TYPE before its samples, names and labels are
+    /// well formed, every sample belongs to the family just declared, values
+    /// parse, and histograms are cumulative with `+Inf == _count`.
+    fn parse(text: &str) -> Result<HashMap<String, f64>, String> {
+        let name_ok = |n: &str| {
+            let mut c = n.chars();
+            c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_' || f == ':')
+                && c.all(|x| x.is_ascii_alphanumeric() || x == '_' || x == ':')
+        };
+        let mut samples = HashMap::new();
+        let mut family: Option<(String, String)> = None;
+        let mut help: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut last_bucket: Option<(String, f64, f64)> = None;
+        if !text.ends_with('\n') {
+            return Err("no trailing newline".into());
+        }
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                let name = rest.split(' ').next().unwrap_or("");
+                if !name_ok(name) || !seen.insert(name.to_string()) {
+                    return Err(format!("bad or repeated HELP: {line}"));
+                }
+                help = Some(name.to_string());
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let mut it = rest.split(' ');
+                let (name, kind) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                if help.as_deref() != Some(name) || !["counter", "gauge", "histogram"].contains(&kind) || it.next().is_some() {
+                    return Err(format!("TYPE without its HELP, or unknown type: {line}"));
+                }
+                family = Some((name.to_string(), kind.to_string()));
+                last_bucket = None;
+                continue;
+            }
+            if line.starts_with('#') || line.is_empty() {
+                return Err(format!("unexpected line: {line:?}"));
+            }
+            let (fam, kind) = family.clone().ok_or("sample before any TYPE")?;
+            let open = line.find('{').ok_or(format!("no labels: {line}"))?;
+            let close = line.rfind('}').ok_or(format!("unclosed labels: {line}"))?;
+            let name = &line[..open];
+            let value: f64 = match line[close + 1..].strip_prefix(' ').ok_or(format!("no value: {line}"))? {
+                "+Inf" => f64::INFINITY,
+                v => v.parse().map_err(|_| format!("bad value: {line}"))?,
+            };
+            let ok_name = match kind.as_str() {
+                "histogram" => [format!("{fam}_bucket"), format!("{fam}_sum"), format!("{fam}_count")].contains(&name.to_string()),
+                _ => name == fam,
+            };
+            if !ok_name || !name_ok(name) {
+                return Err(format!("sample {name} outside its family {fam}"));
+            }
+            let labels = &line[open + 1..close];
+            let mut le = None;
+            let mut has_model = false;
+            let mut rest = labels;
+            while !rest.is_empty() {
+                let eq = rest.find("=\"").ok_or(format!("bad label: {line}"))?;
+                let key = &rest[..eq];
+                if !name_ok(key) || key.contains(':') {
+                    return Err(format!("bad label name {key}"));
+                }
+                let mut end = eq + 2;
+                let b = rest.as_bytes();
+                while end < b.len() && b[end] != b'"' {
+                    end += if b[end] == b'\\' { 2 } else { 1 };
+                }
+                let val = &rest[eq + 2..end];
+                if key == "le" {
+                    le = Some(if val == "+Inf" { f64::INFINITY } else { val.parse::<f64>().map_err(|_| format!("bad le {val}"))? });
+                }
+                has_model |= key == "model_name";
+                rest = &rest[(end + 1).min(rest.len())..];
+                rest = rest.strip_prefix(',').unwrap_or(rest);
+            }
+            if !has_model {
+                return Err(format!("no model_name label: {line}"));
+            }
+            if name.ends_with("_bucket") {
+                let le = le.ok_or("bucket without le")?;
+                if let Some((f, l0, c0)) = &last_bucket {
+                    if *f == fam && (le <= *l0 || value < *c0) {
+                        return Err(format!("buckets not increasing: {line}"));
+                    }
+                }
+                last_bucket = Some((fam.clone(), le, value));
+            }
+            if name.ends_with("_count") && kind == "histogram" {
+                let inf = last_bucket.as_ref().filter(|b| b.1.is_infinite()).map(|b| b.2);
+                if inf != Some(value) {
+                    return Err(format!("{name} {value} != +Inf bucket {inf:?}"));
+                }
+            }
+            if samples.insert(line[..close + 1].to_string(), value).is_some() {
+                return Err(format!("duplicate sample: {line}"));
+            }
+        }
+        Ok(samples)
+    }
+
+    #[test]
+    fn buckets_are_vllms() {
+        assert_eq!(buckets_1_2_5(100), vec![1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0]);
+        assert_eq!(buckets_1_2_5(4096).last(), Some(&2000.0));
+    }
+
+    #[test]
+    fn histogram_buckets_are_le_and_cumulative() {
+        let h = Histogram::new(vec![1.0, 2.0, 5.0]);
+        for v in [0.5, 1.0, 1.5, 5.0, 7.0, f64::NAN] {
+            h.observe(v);
+        }
+        let (cum, n, sum) = h.snapshot();
+        assert_eq!(cum, vec![2, 3, 4]);
+        assert_eq!(n, 5);
+        assert_eq!(sum, 15.0);
+    }
+
+    #[test]
+    fn exposition_is_well_formed() {
+        let m = Metrics::new(4096);
+        m.running.set(2.0);
+        m.kv_usage.set(0.125);
+        m.prompt_tokens.store(1234, Ordering::Relaxed);
+        m.finished(Outcome::Stop);
+        m.finished(Outcome::Abort);
+        m.ttft.observe(0.03);
+        m.itl.observe(100.0);
+        m.prompt_len.observe(70.0);
+        let text = m.render("odd \"model\"\\name\n");
+        let s = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let key = |k: &str| s.iter().find(|(n, _)| n.starts_with(k)).map(|(_, v)| *v);
+        assert_eq!(key("vllm:num_requests_running{"), Some(2.0));
+        assert_eq!(key("vllm:kv_cache_usage_perc{"), Some(0.125));
+        assert_eq!(key("vllm:prompt_tokens_total{"), Some(1234.0));
+        assert!(s.iter().any(|(n, v)| n.contains("finished_reason=\"abort\"") && *v == 1.0));
+        assert!(s.iter().any(|(n, v)| n.starts_with("vllm:time_to_first_token_seconds_bucket") && n.contains("le=\"0.04\"") && *v == 1.0));
+        assert!(s.iter().any(|(n, v)| n.starts_with("vllm:time_to_first_token_seconds_bucket") && n.contains("le=\"0.02\"") && *v == 0.0));
+        assert!(s.iter().any(|(n, v)| n.starts_with("vllm:inter_token_latency_seconds_bucket") && n.contains("+Inf") && *v == 1.0));
+        assert!(text.contains("model_name=\"odd \\\"model\\\"\\\\name\\n\""));
+    }
+
+    #[test]
+    fn the_format_check_rejects_broken_expositions() {
+        // negative controls for `parse`: each mutation must be caught
+        let good = Metrics::new(64).render("m");
+        assert!(parse(&good).is_ok());
+        let bad = [
+            good.replacen("# TYPE vllm:num_requests_running gauge\n", "", 1),
+            good.replacen("{model_name=\"m\"} ", "{} ", 1),
+            good.replacen("le=\"0.01\"} 0", "le=\"0.01\"} 7", 1),
+            good.replacen("vllm:generation_tokens_total{", "vllm:generation_tokens{", 1),
+            good.replacen(" 0\n", " zero\n", 1),
+            good.trim_end().to_string(),
+        ];
+        for (i, b) in bad.iter().enumerate() {
+            assert_ne!(&good, b, "mutation {i} changed nothing");
+            assert!(parse(b).is_err(), "mutation {i} was accepted");
+        }
+    }
+}

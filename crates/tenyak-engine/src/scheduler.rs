@@ -285,6 +285,24 @@ pub trait RequestHooks {
     /// The request got a slot; the first `cached_tokens` prompt tokens were
     /// reused from the prefix cache (0 without one, or on a miss).
     fn on_admit(&mut self, _cached_tokens: usize) {}
+
+    /// A speculative step verified `drafted` (> 0) draft tokens for this
+    /// request and accepted the first `accepted` of them.  Called after the
+    /// step's tokens went through [`RequestHooks::on_token`].
+    fn on_spec(&mut self, _drafted: usize, _accepted: usize) {}
+}
+
+/// Speculative-decoding totals over every request (see
+/// [`Scheduler::spec_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpecCounts {
+    /// Draft proposals: one per sequence per speculative step that verified
+    /// at least one draft token.
+    pub drafts: u64,
+    /// Draft tokens verified.
+    pub draft_tokens: u64,
+    /// Draft tokens accepted.
+    pub accepted: u64,
 }
 
 /// What one [`Scheduler::step`] did.
@@ -351,6 +369,8 @@ pub struct Scheduler {
     pending_sync: Vec<(u64, usize, Vec<u32>, u32)>,
     /// Draft rows verified by multi-sequence steps, for reporting.
     spec_rows: u64,
+    /// Per-sequence draft totals (see [`SpecCounts`]).
+    spec_counts: SpecCounts,
     /// The prefix cache, when enabled ([`Scheduler::enable_prefix_cache`]).
     prefix: Option<PrefixCache>,
     /// Admissions, kept for checks (`PrefixCache::set_record`).
@@ -417,6 +437,7 @@ impl Scheduler {
             spec_accepted: 0,
             pending_sync: Vec::new(),
             spec_rows: 0,
+            spec_counts: SpecCounts::default(),
             prefix: None,
             admissions: Vec::new(),
         })
@@ -464,6 +485,11 @@ impl Scheduler {
     /// Draft rows verified by multi-sequence steps so far.
     pub fn spec_rows(&self) -> u64 {
         self.spec_rows
+    }
+    /// Draft proposals, draft tokens and accepted tokens so far, summed over
+    /// requests (what [`RequestHooks::on_spec`] reports per request).
+    pub fn spec_counts(&self) -> SpecCounts {
+        self.spec_counts
     }
 
     /// Turn the prefix cache on (see [`crate::prefix`]): a finished request's
@@ -650,6 +676,22 @@ impl Scheduler {
     /// How many requests are queued or running.
     pub fn active(&self) -> usize {
         self.pending.len() + self.live.len()
+    }
+
+    /// How many requests are queued, waiting for a slot.
+    pub fn waiting(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// How many requests hold a slot (prefilling or decoding).
+    pub fn running(&self) -> usize {
+        self.live.len()
+    }
+
+    /// Positions in use by the running requests' sequences: the KV rows they
+    /// hold, out of `slots * max_len`.
+    pub fn kv_tokens(&self) -> usize {
+        self.live.iter().map(|l| self.engine.state.seq_len[l.slot]).sum()
     }
 
     /// Run one batched step.  Returns an empty report when there is nothing to
@@ -1072,6 +1114,15 @@ impl Scheduler {
         };
         self.spec_steps += 1;
         self.spec_accepted += step.accepted as u64;
+        let drafted = step.verified_rows - 1;
+        if drafted > 0 {
+            self.spec_counts.drafts += 1;
+            self.spec_counts.draft_tokens += drafted as u64;
+            self.spec_counts.accepted += step.accepted as u64;
+            if let Some(h) = self.live[0].hooks.as_mut() {
+                h.on_spec(drafted, step.accepted);
+            }
+        }
         report.decoding += 1;
         report.rows += step.verified_rows;
         if self.live[0].via_cache {
@@ -1224,6 +1275,15 @@ impl Scheduler {
         report.rows += n + drafted;
         for (i, toks) in emitted.into_iter().enumerate() {
             let seq = &mut self.live[i];
+            let drafted = seqs[i].drafts.len();
+            if drafted > 0 {
+                self.spec_counts.drafts += 1;
+                self.spec_counts.draft_tokens += drafted as u64;
+                self.spec_counts.accepted += steps[i].accepted as u64;
+                if let Some(h) = seq.hooks.as_mut() {
+                    h.on_spec(drafted, steps[i].accepted);
+                }
+            }
             if seq.via_cache {
                 let l0 = seq.fed.len();
                 seq.fed.push(seqs[i].token);

@@ -2,11 +2,14 @@
 """The OpenAI surface end to end, against the real checkpoint.
 
     tools/gpu tools/serve_e2e.py [--model models/qwen4-35b-a3b] [--port 8098]
+    tools/gpu tools/serve_e2e.py --tiny     # timings and /metrics only, tiny MTP model, seconds
 
 Starts `tenyak-serve` (API key, local media under refdata/video), then drives
 it the way local-model clients do and asserts on every answer.  Each feature
 is checked both ways where it can be: the thing working, and the
 neighbouring request that must come out differently (or be refused).
+`/metrics` is checked with `promtool check metrics` when it is on PATH or in
+tmp/promtool/, and always with the strict reader below.
 Standard library only.
 """
 
@@ -14,7 +17,11 @@ import argparse
 import base64
 import json
 import os
+import re
+import shutil
+import socket
 import subprocess
+import threading
 import sys
 import time
 import urllib.error
@@ -63,19 +70,32 @@ def user(text, *parts):
     return [{"role": "user", "content": list(parts) + [{"type": "text", "text": text}] if parts else text}]
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="models/qwen4-35b-a3b")
-    ap.add_argument("--port", type=int, default=8098)
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--server", default="./target/release/tenyak-serve")
+    ap.add_argument("--tiny", action="store_true", help="only timings and /metrics, against tools/oracle/tiny-model-mtp")
     args = ap.parse_args()
-    base = f"http://127.0.0.1:{args.port}"
+    port = args.port or (free_port() if args.tiny else 8098)
+    base = f"http://127.0.0.1:{port}"
     os.makedirs("tmp/logs", exist_ok=True)
     log = open("tmp/logs/serve-e2e-stderr.log", "w")
-    srv = subprocess.Popen(
-        [args.server, "--model", args.model, "--listen", f"127.0.0.1:{args.port}", "--max-len", "16384",
-         "--api-key", KEY, "--allowed-local-media-path", os.path.join(ROOT, "refdata/video"), "--no-remote-media"],
-        stdout=log, stderr=subprocess.STDOUT)
+    if args.tiny:
+        cmd = [args.server, "--model", args.model or "tools/oracle/tiny-model-mtp", "--tokenizer", "refdata/tiny-tokenizer",
+               "--no-vision", "--slots", "2", "--max-len", "256", "--row-budget", "32", "--prefill-chunk", "16",
+               "--max-max-tokens", "64", "--listen", f"127.0.0.1:{port}", "--api-key", KEY]
+    else:
+        cmd = [args.server, "--model", args.model or "models/qwen4-35b-a3b", "--listen", f"127.0.0.1:{port}",
+               "--max-len", "16384", "--api-key", KEY, "--allowed-local-media-path", os.path.join(ROOT, "refdata/video"),
+               "--no-remote-media"]
+    srv = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     try:
         t0 = time.time()
         while True:
@@ -89,7 +109,9 @@ def main():
                 return 1
             time.sleep(1)
         print(f"server up in {time.time() - t0:.0f}s")
-        run(base)
+        if not args.tiny:
+            run(base)
+        run_metrics(base, args.tiny)
     finally:
         srv.terminate()
         srv.wait(30)
@@ -268,6 +290,296 @@ def run(base):
 
     s, h = call(base, "/health", key=None)
     check("health after everything", s == 200 and h.get("failed_requests") == 0, json.dumps(h))
+
+
+# ---- timings and /metrics ------------------------------------------------------
+
+NAME = r"[a-zA-Z_:][a-zA-Z0-9_:]*"
+SAMPLE = re.compile(rf"^({NAME})\{{(.*)\}} (\S+)$")
+LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"(,|$)')
+
+
+def parse_metrics(text):
+    """Strict reader of the Prometheus text format as tenyak writes it: HELP
+    then TYPE before each family's samples, every sample in the family just
+    declared and labelled with model_name, values that parse, histogram
+    buckets cumulative in increasing `le` with +Inf == _count.  Returns
+    {(name, ((label, value), ...)): value}; raises ValueError."""
+    if not text.endswith("\n"):
+        raise ValueError("no trailing newline")
+    out, fam, kind, helped, declared, buckets = {}, None, None, None, set(), []
+    for line in text.split("\n")[:-1]:
+        if line.startswith("# HELP "):
+            helped = line.split(" ")[2]
+            if not re.fullmatch(NAME, helped) or helped in declared:
+                raise ValueError(f"bad or repeated HELP: {line}")
+            declared.add(helped)
+            continue
+        if line.startswith("# TYPE "):
+            parts = line.split(" ")
+            if len(parts) != 4 or parts[2] != helped or parts[3] not in ("counter", "gauge", "histogram"):
+                raise ValueError(f"TYPE without its HELP, or unknown type: {line}")
+            fam, kind, buckets = parts[2], parts[3], []
+            continue
+        m = SAMPLE.match(line)
+        if not m or fam is None:
+            raise ValueError(f"not a sample (or before any TYPE): {line!r}")
+        name, labels_s, value_s = m.groups()
+        allowed = {fam + s for s in ("_bucket", "_sum", "_count")} if kind == "histogram" else {fam}
+        if name not in allowed:
+            raise ValueError(f"sample {name} outside its family {fam}")
+        labels, pos = [], 0
+        while pos < len(labels_s):
+            lm = LABEL.match(labels_s, pos)
+            if not lm:
+                raise ValueError(f"bad labels: {line}")
+            labels.append((lm.group(1), lm.group(2)))
+            pos = lm.end()
+        ld = dict(labels)
+        if "model_name" not in ld or len(ld) != len(labels):
+            raise ValueError(f"no model_name label, or a repeated label: {line}")
+        value = float("inf") if value_s == "+Inf" else float(value_s)
+        if name.endswith("_bucket") and kind == "histogram":
+            le = float("inf") if ld.get("le") == "+Inf" else float(ld["le"])
+            if buckets and (le <= buckets[-1][0] or value < buckets[-1][1]):
+                raise ValueError(f"buckets not increasing: {line}")
+            buckets.append((le, value))
+        if name.endswith("_count") and kind == "histogram":
+            if not buckets or buckets[-1][0] != float("inf") or buckets[-1][1] != value:
+                raise ValueError(f"{name} {value} is not the +Inf bucket")
+        key = (name, tuple(sorted(labels)))
+        if key in out:
+            raise ValueError(f"duplicate sample: {line}")
+        out[key] = value
+    return out
+
+
+def promtool():
+    p = shutil.which("promtool") or os.path.join(ROOT, "tmp/promtool/promtool")
+    return p if os.access(p, os.X_OK) else None
+
+
+def promtool_check(text):
+    """(ok, detail) from `promtool check metrics`.  Its only lint about vLLM's
+    names ("should not contain ':'") is expected and ignored; anything else
+    fails."""
+    r = subprocess.run([promtool(), "check", "metrics"], input=text, capture_output=True, text=True)
+    other = [l for l in (r.stdout + r.stderr).splitlines() if l.strip() and "should not contain ':'" not in l]
+    return not other, "; ".join(other[:3]) or f"clean apart from {len((r.stdout + r.stderr).splitlines())} ':' lints"
+
+
+def scrape(base):
+    req = urllib.request.Request(base + "/metrics")  # no key: public, like /health
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, r.headers.get("Content-Type", ""), r.read().decode()
+
+
+def val(m, name, **labels):
+    """Sum of the samples of `name` whose labels include `labels`."""
+    want = set(labels.items())
+    return sum(v for (n, ls), v in m.items() if n == name and want <= set(ls))
+
+
+def check_timings(what, usage, t):
+    ok = (isinstance(t, dict) and isinstance(usage, dict)
+          and t.get("predicted_n") == usage.get("completion_tokens")
+          and t.get("cache_n") == usage.get("prompt_tokens_details", {}).get("cached_tokens")
+          and t.get("prompt_n", -1) + t.get("cache_n", 0) == usage.get("prompt_tokens")
+          and t.get("prompt_ms", 0) > 0 and t.get("prompt_per_second", 0) > 0
+          and (t["predicted_n"] < 2 or (t.get("predicted_ms", 0) > 0 and t.get("predicted_per_second", 0) > 0))
+          and abs(t.get("predicted_per_second", 0) - (t["predicted_n"] * 1e3 / t["predicted_ms"] if t.get("predicted_ms") else 0))
+          <= 1e-9 * max(1.0, t.get("predicted_per_second", 0))
+          and 0 <= t.get("draft_n_accepted", -1) <= t.get("draft_n", -1)
+          and t.get("queue_ms", -1) >= 0 and t.get("ttft_ms", 0) >= t.get("prompt_ms", 0))
+    # what llama-swap's applyTimings reads: input = prompt_n + cache_n, output
+    # = predicted_n, the two rates
+    check(f"timings: {what}", ok, json.dumps({"usage": usage, "timings": t})[:400])
+    return t if ok else {}
+
+
+def finish_chunks(ch):
+    return [c for c in ch if c.get("choices") and c["choices"][0].get("finish_reason")]
+
+
+def run_metrics(base, tiny):
+    # ---- the exposition itself -----------------------------------------------------
+    s, ctype, text = scrape(base)
+    check("/metrics is open without the API key, as text/plain 0.0.4", s == 200 and "version=0.0.4" in ctype, ctype)
+    try:
+        before = parse_metrics(text)
+        check("/metrics parses strictly", True, f"{len(before)} samples")
+    except ValueError as e:
+        check("/metrics parses strictly", False, str(e))
+        return
+    names = {n for n, _ in before}
+    want = ["vllm:num_requests_running", "vllm:num_requests_waiting", "vllm:kv_cache_usage_perc",
+            "vllm:prompt_tokens_total", "vllm:generation_tokens_total", "vllm:request_success_total",
+            "vllm:spec_decode_num_drafts_total", "vllm:spec_decode_num_draft_tokens_total",
+            "vllm:spec_decode_num_accepted_tokens_total", "vllm:prefix_cache_queries_total",
+            "vllm:prefix_cache_hits_total"] + [f"vllm:{h}_count" for h in (
+                "time_to_first_token_seconds", "inter_token_latency_seconds", "time_per_output_token_seconds",
+                "e2e_request_latency_seconds", "request_queue_time_seconds", "request_prompt_tokens",
+                "request_generation_tokens")]
+    missing = [w for w in want if w not in names]
+    check("/metrics has every metric of the issue", not missing, f"missing {missing}" if missing else f"{len(names)} names")
+    # negative controls for the reader: each broken exposition must be refused
+    mutants = {"non-cumulative bucket": re.sub(r'(le="0.01"\}) 0', r"\1 9", text, count=1),
+               "no model_name": text.replace('{model_name="', '{model="', 1),
+               "sample without TYPE": text.replace("# TYPE vllm:num_requests_waiting gauge\n", "", 1)}
+    for what, bad in mutants.items():
+        try:
+            parse_metrics(bad)
+            refused = False
+        except ValueError:
+            refused = bad != text
+        check(f"NEGATIVE: the reader refuses an exposition with a {what}", refused)
+    if promtool():
+        ok, detail = promtool_check(text)
+        check("promtool check metrics", ok, detail)
+        ok, detail = promtool_check(text.replace("vllm:generation_tokens_total{", "vllm:generation_tokens_total {"
+                                                  , 1).replace(" 0\n", " zero\n", 1))
+        check("NEGATIVE: promtool refuses a broken exposition", not ok, detail)
+    else:
+        print("promtool not found (PATH, tmp/promtool/): checked with the strict reader only")
+
+    # ---- per-request timings -----------------------------------------------------------
+    no_think = {} if tiny else {"chat_template_kwargs": {"enable_thinking": False}}
+    n_tok = 12 if tiny else 48
+    q = user("Count from one to twenty in words, separated by commas.")
+    got = []  # (usage, timings) of every request in the window
+
+    s, r = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": n_tok, "temperature": 0, **no_think})
+    if s == 200:
+        got.append((r["usage"], check_timings("chat, non-streamed", r.get("usage"), r.get("timings"))))
+    else:
+        check("timings: chat, non-streamed", False, str(r)[:200])
+    if tiny and s == 200:
+        # the same request ended by a stop token mid-generation, while
+        # speculation runs: the last step's drafts must still be in its
+        # timings (the real model's chat replies end on <|im_end|> anyway).
+        # The tiny tokenizer is byte-level: a character below 128 is its id.
+        text = r["choices"][0]["message"]["content"]
+        at = next((i for i, c in enumerate(text) if i >= 3 and ord(c) < 128 and c not in text[:i]), None)
+        s2, r2 = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": n_tok, "temperature": 0,
+                                                     "stop_token_ids": [ord(text[at])] if at else []})
+        stopped = s2 == 200 and r2["choices"][0]["finish_reason"] == "stop" and r2["usage"]["completion_tokens"] == at + 1
+        check("a request ended by a stop token mid-generation", stopped, f"stop at character {at}: {str(r2)[:150]}")
+        if stopped:
+            got.append((r2["usage"], check_timings("chat ended by a stop token", r2["usage"], r2.get("timings"))))
+
+    s, ch = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": n_tok, "temperature": 0, "stream": True,
+                                                **no_think}, stream=True)
+    fin = finish_chunks(ch) if s == 200 else []
+    with_usage = [c for c in ch if c.get("usage")] if s == 200 else []
+    check("stream without include_usage: usage and timings ride on the finish chunk, and only there",
+          len(fin) == 1 and with_usage == fin and "timings" in fin[0] and not any(c.get("choices") == [] for c in ch),
+          f"{len(ch)} chunks, {len(fin)} with a finish reason, {len(with_usage)} with usage")
+    if fin and fin[0].get("usage"):
+        got.append((fin[0]["usage"], check_timings("chat, streamed", fin[0]["usage"], fin[0].get("timings"))))
+
+    s, ch = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": n_tok, "temperature": 0, "stream": True,
+                                                "stream_options": {"include_usage": True}, **no_think}, stream=True)
+    fin = finish_chunks(ch) if s == 200 else []
+    last = ch[-1] if s == 200 and ch else {}
+    check("stream with include_usage: the finish chunk has usage and timings, then OpenAI's empty-choices usage chunk",
+          len(fin) == 1 and "timings" in fin[0] and last.get("choices") == [] and last.get("usage") == fin[0].get("usage"),
+          json.dumps(last)[:200])
+    if fin and fin[0].get("usage"):
+        got.append((fin[0]["usage"], check_timings("chat, streamed with include_usage", fin[0]["usage"], fin[0].get("timings"))))
+
+    # completions: a prompt, then the same prompt extended, which resumes at the
+    # first one's end (a prefix-cache cache point): cache_n must say so
+    if tiny:
+        p1 = [(i * 37 + 11) % 200 + 20 for i in range(40)]
+        p2 = p1 + [7, 8, 9, 10]
+    else:
+        p1 = open(os.path.join(ROOT, "refdata/prompts/essay.txt")).read()[30000:33000]
+        p2 = p1 + "\n\nThe end."
+    s, r = call(base, "/v1/completions", {"prompt": p1, "max_tokens": n_tok, "temperature": 0})
+    if s == 200:
+        got.append((r["usage"], check_timings("completions, non-streamed", r.get("usage"), r.get("timings"))))
+    s, ch = call(base, "/v1/completions", {"prompt": p2, "max_tokens": n_tok, "temperature": 0, "stream": True}, stream=True)
+    fin = finish_chunks(ch) if s == 200 else []
+    if fin and fin[0].get("usage"):
+        u = fin[0]["usage"]
+        t = check_timings("completions, streamed (no include_usage)", u, fin[0].get("timings"))
+        got.append((u, t))
+        check("a resumed prompt: timings.cache_n is the reused prefix, prompt_n the rest",
+              t.get("cache_n", 0) > 0 and t.get("prompt_n", 0) + t.get("cache_n", 0) == u["prompt_tokens"]
+              and t["cache_n"] == u["prompt_tokens_details"]["cached_tokens"],
+              f"cache_n {t.get('cache_n')} prompt_n {t.get('prompt_n')} of {u['prompt_tokens']}")
+    else:
+        check("timings: completions, streamed (no include_usage)", False, f"{s}, {len(fin)} finish chunks")
+
+    # control: a refused request is not a request the metrics count
+    s, _ = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 0})
+    check("a refused request (max_tokens 0) is a 400", s == 400, str(s))
+
+    # ---- /metrics moved by exactly what the responses said -----------------------
+    time.sleep(0.3)  # the engine thread publishes after the step that ended the last request
+    after = parse_metrics(scrape(base)[2])
+    d = lambda name, **kw: val(after, name, **kw) - val(before, name, **kw)
+    n = len(got)
+    sp = sum(u["prompt_tokens"] for u, _ in got)
+    sc = sum(u["completion_tokens"] for u, _ in got)
+    sh = sum(u["prompt_tokens_details"]["cached_tokens"] for u, _ in got)
+    sd = sum(t.get("draft_n", 0) for _, t in got)
+    sa = sum(t.get("draft_n_accepted", 0) for _, t in got)
+    reasons = {r: d("vllm:request_success_total", finished_reason=r) for r in ("stop", "length", "abort", "error")}
+    pairs = [
+        ("finished requests", d("vllm:request_success_total"), n),
+        ("e2e latency count", d("vllm:e2e_request_latency_seconds_count"), n),
+        ("ttft count", d("vllm:time_to_first_token_seconds_count"), n),
+        ("prompt tokens", d("vllm:prompt_tokens_total"), sp),
+        ("request_prompt_tokens sum", d("vllm:request_prompt_tokens_sum"), sp),
+        ("generation tokens", d("vllm:generation_tokens_total"), sc),
+        ("request_generation_tokens sum", d("vllm:request_generation_tokens_sum"), sc),
+        ("prefix-cache queries", d("vllm:prefix_cache_queries_total"), sp),
+        ("prefix-cache hits", d("vllm:prefix_cache_hits_total"), sh),
+        ("draft tokens", d("vllm:spec_decode_num_draft_tokens_total"), sd),
+        ("accepted tokens", d("vllm:spec_decode_num_accepted_tokens_total"), sa),
+    ]
+    bad = [f"{w}: metrics {a:g}, responses {b:g}" for w, a, b in pairs if a != b]
+    check("/metrics deltas equal the sums over the responses (the refused request not counted)",
+          not bad and n == (6 if tiny else 5),
+          "; ".join(bad) or f"{n} requests, {sp} prompt / {sc} generated / {sh} cached tokens, {sa} of {sd} drafts accepted, "
+          f"reasons {reasons}")
+    itl = d("vllm:inter_token_latency_seconds_count")
+    check("inter-token latency: one observation per later token-emitting step",
+          0 < itl <= sc - n and d("vllm:time_per_output_token_seconds_count") == itl,
+          f"{itl:g} observations for {sc} tokens over {n} requests")
+    nd = d("vllm:spec_decode_num_drafts_total")
+    check("speculative drafts were counted" if not tiny else "draft proposals are consistent with draft tokens",
+          (sd > 0 and 0 < nd <= sd) if not tiny else nd <= sd, f"{nd:g} proposals, {sd} draft tokens, {sa} accepted")
+    idle = [(k, val(after, k)) for k in ("vllm:num_requests_running", "vllm:num_requests_waiting", "vllm:kv_cache_usage_perc")]
+    check("idle: nothing running or waiting, no KV in use", all(v == 0 for _, v in idle), str(idle))
+
+    # ---- a request in flight, then abandoned (real model: long enough to catch) ----
+    if tiny:
+        return
+    before = after
+    body = json.dumps({"messages": user("Write a long story about a lighthouse."), "max_tokens": 4000, "stream": True,
+                       "temperature": 0, **no_think}).encode()
+    sock = socket.create_connection(("127.0.0.1", int(base.rsplit(":", 1)[1])), timeout=300)
+    sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                 + f"Authorization: Bearer {KEY}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+    buf = b""
+    while buf.count(b"data: ") < 4:  # the role chunk and a few tokens
+        buf += sock.recv(65536)
+    mid = parse_metrics(scrape(base)[2])
+    check("in flight: one request running, KV in use",
+          val(mid, "vllm:num_requests_running") == 1 and val(mid, "vllm:kv_cache_usage_perc") > 0,
+          f"running {val(mid, 'vllm:num_requests_running'):g}, kv {val(mid, 'vllm:kv_cache_usage_perc'):g}")
+    sock.close()
+    for _ in range(100):
+        time.sleep(0.1)
+        after = parse_metrics(scrape(base)[2])
+        if val(after, "vllm:num_requests_running") == 0:
+            break
+    check("abandoned: counted as finished_reason=abort, nothing running",
+          d("vllm:request_success_total", finished_reason="abort") == 1 and d("vllm:request_success_total") == 1
+          and val(after, "vllm:num_requests_running") == 0,
+          f"abort +{d('vllm:request_success_total', finished_reason='abort'):g}, all +{d('vllm:request_success_total'):g}")
 
 
 if __name__ == "__main__":
