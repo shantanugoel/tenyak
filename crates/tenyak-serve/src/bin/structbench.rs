@@ -114,6 +114,7 @@ fn main() {
                         images: Vec::new(),
                         image_token_id: None,
                         max_new_tokens: decode,
+                        n: 1,
                         min_tokens: decode,
                         sampling: SamplingParams::greedy(),
                         seed: None,

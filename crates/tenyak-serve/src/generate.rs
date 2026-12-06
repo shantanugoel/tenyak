@@ -4,7 +4,8 @@
 //! [`ServeHooks`] is the `tenyak_engine::RequestHooks` implementation that
 //! carries the sampler, the penalty history, the stop matcher and the event
 //! stream, so all of that lives outside the engine crate and the scheduler stays
-//! a planner.
+//! a planner.  A request with `n` choices has one per choice
+//! ([`ServeHooks::choice`]), sharing the request's event stream.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -119,6 +120,31 @@ pub struct Timings {
 }
 
 impl Timings {
+    /// The timings of a request with several choices (`n > 1`) from its
+    /// choices' own, `choices[0]` being the one that prefilled the prompt:
+    /// the prompt fields (`cache_n`, `prompt_n`, `prompt_ms`, `queue_ms`,
+    /// `ttft_ms`) are its; `predicted_n` and the draft counts are summed, and
+    /// `predicted_ms` spans from the first choice's first token to the last
+    /// token of any choice.
+    pub fn merged(choices: &[Timings]) -> Timings {
+        let Some(first) = choices.first() else {
+            return Timings::default();
+        };
+        if choices.len() == 1 {
+            return first.clone();
+        }
+        let started: Vec<&Timings> = choices.iter().filter(|t| t.ttft_ms > 0.0).collect();
+        let t0 = started.iter().map(|t| t.ttft_ms).fold(f64::INFINITY, f64::min);
+        let t1 = started.iter().map(|t| t.ttft_ms + t.predicted_ms).fold(0.0, f64::max);
+        Timings {
+            predicted_n: choices.iter().map(|t| t.predicted_n).sum(),
+            predicted_ms: if started.is_empty() { 0.0 } else { (t1 - t0).max(0.0) },
+            draft_n: choices.iter().map(|t| t.draft_n).sum(),
+            draft_n_accepted: choices.iter().map(|t| t.draft_n_accepted).sum(),
+            ..first.clone()
+        }
+    }
+
     /// The `timings` object of a response, as llama.cpp's server writes it,
     /// plus `queue_ms` and `ttft_ms`.
     pub fn to_json(&self) -> serde_json::Value {
@@ -149,6 +175,8 @@ pub enum GenEvent {
     /// safe to send with it; both are empty while a stop string is still
     /// possible, and a token that only flips the `<think>` state sends nothing.
     Token {
+        /// The choice it belongs to (`0..n`).
+        index: usize,
         token: u32,
         content: String,
         reasoning: String,
@@ -158,12 +186,15 @@ pub enum GenEvent {
         logprobs: Vec<TokenLogprob>,
     },
     /// With `prompt_logprobs`: one entry per prompt token, the first `None`
-    /// (nothing precedes it).  Sent once, before the first `Token`.
+    /// (nothing precedes it).  Sent once (by choice 0), before its first
+    /// `Token`.
     Prompt {
         logprobs: Vec<Option<TokenLogprob>>,
     },
-    /// The request is over.  Sent exactly once.
+    /// The choice is over.  Sent exactly once per choice.
     Done {
+        /// The choice (`0..n`).
+        index: usize,
         finish: Finish,
         content: String,
         reasoning: String,
@@ -190,7 +221,8 @@ pub enum GenEvent {
         /// With `logprobs`: one entry per token of `token_ids`.
         logprobs: Vec<TokenLogprob>,
     },
-    /// The engine refused or failed the request.  Terminal, like `Done`.
+    /// The engine refused or failed the request (every choice of it).
+    /// Terminal, like `Done`.
     Failed {
         message: String,
     },
@@ -201,10 +233,11 @@ impl GenEvent {
         matches!(self, GenEvent::Done { .. } | GenEvent::Failed { .. })
     }
 
-    /// The `Done` of a request the server ended before it got a slot: no
+    /// The `Done` of a choice the server ended before it got a slot: no
     /// tokens, only the time it waited.
-    pub fn ended_in_queue(finish: Finish, queue_ms: f64) -> Self {
+    pub fn ended_in_queue(index: usize, finish: Finish, queue_ms: f64) -> Self {
         GenEvent::Done {
+            index,
             finish,
             content: String::new(),
             reasoning: String::new(),
@@ -233,6 +266,10 @@ pub struct GenerateRequest {
     pub images: Vec<ImageInput>,
     pub image_token_id: Option<u64>,
     pub max_new_tokens: usize,
+    /// Choices (OpenAI's `n`): the prompt is prefilled once and forked
+    /// (`tenyak_engine::Scheduler::submit_n`); choice `i` samples with seed
+    /// `seed + i`.  0 is read as 1.
+    pub n: usize,
     /// End-of-sequence tokens are masked until this many tokens were emitted.
     pub min_tokens: usize,
     pub sampling: SamplingParams,
@@ -281,6 +318,7 @@ impl GenerateRequest {
             images: Vec::new(),
             image_token_id: None,
             max_new_tokens,
+            n: 1,
             min_tokens: 0,
             sampling,
             seed: None,
@@ -325,6 +363,9 @@ pub struct ServeHooks {
     done_sent: bool,
     cached_tokens: usize,
     prompt_tokens: usize,
+    /// Which choice of the request this is; only choice 0 counts the prompt
+    /// in the metrics and computes its logprobs.
+    index: usize,
     // ---- timing and accounting ----
     stats: Arc<WorkerStats>,
     /// Set by the worker when it ends this request (a failed step, a
@@ -363,11 +404,20 @@ pub struct ServeHooks {
 impl ServeHooks {
     /// `ended` is where the worker says why it ended this request.
     pub fn new(tok: Arc<Tokenizer>, req: &GenerateRequest, stats: Arc<WorkerStats>, ended: Arc<EndedBy>) -> Self {
+        Self::choice(tok, req, stats, ended, 0)
+    }
+
+    /// The hooks of choice `index` of a request with `n > 1` choices: its
+    /// sampler is seeded with `seed + index` (with no seed, each choice
+    /// draws its own), and only choice 0 counts the prompt and computes
+    /// its logprobs.
+    pub fn choice(tok: Arc<Tokenizer>, req: &GenerateRequest, stats: Arc<WorkerStats>, ended: Arc<EndedBy>, index: usize) -> Self {
+        let prompt_top = if index == 0 { req.prompt_logprobs } else { None };
         // A prompt's own tokens are penalised too, which is what the OpenAI
         // presence and frequency penalties mean.
         let history = TokenHistory::with_tokens(&req.tokens);
         ServeHooks {
-            sampler: Sampler::new(req.sampling, req.seed),
+            sampler: Sampler::new(req.sampling, req.seed.map(|s| s.wrapping_add(index as u64))),
             history,
             decoder: StreamDecoder::new(tok, req.stops.clone()),
             stop_tokens: req.stop_tokens.clone(),
@@ -391,6 +441,7 @@ impl ServeHooks {
             done_sent: false,
             cached_tokens: 0,
             prompt_tokens: req.tokens.len(),
+            index,
             stats,
             ended,
             arrived: req.arrived,
@@ -410,9 +461,9 @@ impl ServeHooks {
             lp_all: Vec::new(),
             bias: req.logit_bias.iter().copied().filter(|&(_, b)| b > -100.0 && b != 0.0).collect(),
             banned: req.logit_bias.iter().filter(|&&(_, b)| b <= -100.0).map(|&(t, _)| t).collect(),
-            prompt_top: req.prompt_logprobs,
-            prompt: if req.prompt_logprobs.is_some() { req.tokens.clone() } else { Vec::new() },
-            prompt_lp: if req.prompt_logprobs.is_some() { vec![None; req.tokens.len()] } else { Vec::new() },
+            prompt_top,
+            prompt: if prompt_top.is_some() { req.tokens.clone() } else { Vec::new() },
+            prompt_lp: if prompt_top.is_some() { vec![None; req.tokens.len()] } else { Vec::new() },
             prompt_filled: 0,
             prompt_sent: false,
         }
@@ -480,7 +531,7 @@ impl ServeHooks {
         };
         let secs = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64();
         let m = &self.stats.metrics;
-        if self.first_token.is_none() {
+        if self.first_token.is_none() && self.index == 0 {
             // never got past its prefill: count its prompt now
             m.prompt_tokens.fetch_add(self.prompt_tokens as u64, Ordering::Relaxed);
         }
@@ -490,7 +541,9 @@ impl ServeHooks {
             m.prefill.observe(secs(a, f));
             m.decode.observe(secs(f, self.last_token.unwrap_or(f)));
         }
-        m.prompt_len.observe(self.prompt_tokens as f64);
+        if self.index == 0 {
+            m.prompt_len.observe(self.prompt_tokens as f64);
+        }
         m.gen_len.observe(self.completion_tokens as f64);
     }
 
@@ -523,6 +576,7 @@ impl ServeHooks {
         self.account(now);
         let timings = Box::new(self.timings(now));
         let _ = self.events.send(GenEvent::Done {
+            index: self.index,
             finish,
             content: std::mem::take(&mut self.content),
             reasoning: std::mem::take(&mut self.reasoning),
@@ -606,7 +660,9 @@ impl RequestHooks for ServeHooks {
         if self.first_token.is_none() {
             self.first_token = Some(now);
             let m = self.metrics();
-            m.prompt_tokens.fetch_add(self.prompt_tokens as u64, Ordering::Relaxed);
+            if self.index == 0 {
+                m.prompt_tokens.fetch_add(self.prompt_tokens as u64, Ordering::Relaxed);
+            }
             m.ttft.observe(now.saturating_duration_since(self.arrived).as_secs_f64());
         }
         self.last_token = Some(now);
@@ -666,6 +722,7 @@ impl RequestHooks for ServeHooks {
             if self
                 .events
                 .send(GenEvent::Token {
+                    index: self.index,
                     token,
                     content,
                     reasoning,

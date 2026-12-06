@@ -5,9 +5,17 @@
 //! streaming and non-streaming response shapes.
 //!
 //! Deliberately permissive about fields it does not know (OpenAI clients send
-//! plenty) and strict about the ones it cannot honour: `n > 1` changes the
-//! *output*, so it is refused with a 400 rather than silently ignored.  Its
-//! no-op value (`n: 1`) is fine.
+//! plenty) and strict about the ones it cannot honour (`best_of` above `n`,
+//! `ignore_eos`, `suffix`): they change the *output*, so they are refused
+//! with a 400 rather than silently ignored.  Their no-op values are fine.
+//!
+//! `n` (1..=[`MAX_N`]) on chat completions and completions: the prompt is
+//! prefilled once and forked into `n` sequences (see
+//! `tenyak_engine::scheduler`, "Forking"), choice `i` sampling with seed
+//! `seed + i`.  Each choice has its own `index`, `finish_reason`, logprobs,
+//! tool-call parsing, grammar and stop matching; a stream interleaves the
+//! choices' chunks.  `usage.prompt_tokens` counts the prompt once,
+//! `completion_tokens` sums the choices.
 //!
 //! Logprobs (see [`crate::logprobs`]): chat `logprobs` / `top_logprobs`,
 //! completions `logprobs` (0..20) and `echo` (the prompt's logprobs, with
@@ -76,6 +84,10 @@ pub const DEFAULT_RESPONSES_KEPT: usize = responses::DEFAULT_KEPT;
 
 /// How often a streaming response checks whether the client is still there.
 const POLL: Duration = Duration::from_millis(50);
+
+/// The most choices (`n`) one request may ask for.  More than the slot
+/// count is fine: the choices that find no free slot start as slots free up.
+pub const MAX_N: usize = 16;
 
 /// Everything the HTTP layer needs that is not the engine.
 pub struct Api {
@@ -364,6 +376,7 @@ impl Api {
             "active_requests": s.active.load(Ordering::Relaxed),
             "running_requests": s.running.load(Ordering::Relaxed),
             "waiting_requests": s.waiting.load(Ordering::Relaxed),
+            "waiting_choices": s.waiting_choices.load(Ordering::Relaxed),
             "steps": s.steps.load(Ordering::Relaxed),
             "rows": s.rows.load(Ordering::Relaxed),
             "failed_requests": s.failed.load(Ordering::Relaxed),
@@ -535,6 +548,7 @@ impl Api {
         parsed.prompt_tokens = tokens.len();
         parsed.thinking_opened = thinking_opened;
         parsed.lp = lp;
+        parsed.choices = choice_count(parsed.n, parsed.best_of).map_err(bad)?;
 
         let stop_tokens = self.stop_tokens(&parsed.stop_token_ids());
         let (tx, rx) = channel();
@@ -545,6 +559,7 @@ impl Api {
             image_token_id: if media.is_empty() { None } else { self.image_token_id.map(|t| t as u64) },
             images: media,
             max_new_tokens: max_new,
+            n: parsed.choices,
             min_tokens,
             sampling,
             seed: parsed.sampling.seed.map(|s| s as u64),
@@ -775,6 +790,10 @@ impl Api {
         }
         parsed.prompt_tokens = prompts.iter().map(Vec::len).sum();
         parsed.lp = lp;
+        parsed.choices = match choice_count(parsed.n, parsed.best_of) {
+            Ok(n) => n,
+            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
+        };
         let stop_tokens = self.stop_tokens(&parsed.stop_token_ids());
         let mut submitted: Vec<(u64, Receiver<GenEvent>)> = Vec::with_capacity(prompts.len());
         for (tokens, &(max_new, min_tokens)) in prompts.iter().zip(&budgets) {
@@ -786,6 +805,7 @@ impl Api {
                 images: Vec::new(),
                 image_token_id: None,
                 max_new_tokens: max_new,
+                n: parsed.choices,
                 min_tokens,
                 sampling,
                 seed: parsed.sampling.seed.map(|s| s as u64),
@@ -1125,8 +1145,8 @@ impl Api {
     /// up (`/v1/messages` and `/v1/responses`, not streamed).  The error is
     /// an OpenAI-shaped response: 504 for a timeout, 503 for a shutdown.
     pub(crate) fn finish_chat(&self, conn: &mut Conn, id: u64, rx: Receiver<GenEvent>, req: &ChatRequest) -> Result<ChatOutput, Response> {
-        let (done, _) = self.collect(conn, id, rx)?;
-        let GenEvent::Done { finish, content, reasoning, completion_tokens, token_ids, cached_tokens, timings, stop, .. } = done else {
+        let (mut done, _) = self.collect(conn, id, rx, 1)?;
+        let GenEvent::Done { finish, content, reasoning, completion_tokens, token_ids, cached_tokens, timings, stop, .. } = done.remove(0) else {
             return Err(error(500, "server_error", "the engine ended without a result"));
         };
         let ids = token_ids.clone();
@@ -1252,60 +1272,75 @@ impl Api {
         req: &ChatRequest,
     ) -> io::Result<()> {
         let prompt_tokens = req.prompt_tokens;
-        let (events, plp) = match self.collect(conn, id, rx) {
+        let (events, plp) = match self.collect(conn, id, rx, req.choices.max(1)) {
             Ok(v) => v,
             Err(resp) => return conn.send(&resp),
         };
-        let GenEvent::Done {
-            finish,
-            content,
-            reasoning,
-            completion_tokens,
-            token_ids,
-            cached_tokens,
-            timings,
-            logprobs,
-            stop,
-            ..
-        } = events
-        else {
-            return conn.send(&error(500, "server_error", "the engine ended without a result"));
-        };
-        let (content, reasoning, tool_calls) = self.parse_chat(token_ids, content, reasoning, stop.as_deref(), req);
-        let mut message = json!({
-            "role": "assistant",
-            "content": if tool_calls.is_empty() || !content.is_empty() { json!(content) } else { Value::Null },
-        });
-        if !reasoning.is_empty() {
-            message["reasoning_content"] = json!(reasoning);
+        let mut choices = Vec::with_capacity(events.len());
+        let mut timings = Vec::with_capacity(events.len());
+        let mut finishes = Vec::with_capacity(events.len());
+        let (mut completion_total, mut cached) = (0usize, 0usize);
+        for ev in events {
+            let GenEvent::Done {
+                index,
+                finish,
+                content,
+                reasoning,
+                completion_tokens,
+                token_ids,
+                cached_tokens,
+                timings: t,
+                logprobs,
+                stop,
+                ..
+            } = ev
+            else {
+                return conn.send(&error(500, "server_error", "the engine ended without a result"));
+            };
+            let (content, reasoning, tool_calls) = self.parse_chat(token_ids, content, reasoning, stop.as_deref(), req);
+            let mut message = json!({
+                "role": "assistant",
+                "content": if tool_calls.is_empty() || !content.is_empty() { json!(content) } else { Value::Null },
+            });
+            if !reasoning.is_empty() {
+                message["reasoning_content"] = json!(reasoning);
+            }
+            let finish_reason = if !tool_calls.is_empty() {
+                "tool_calls"
+            } else {
+                finish.as_openai()
+            };
+            if !tool_calls.is_empty() {
+                message["tool_calls"] = Value::Array(self.openai_calls(&tool_calls));
+            }
+            let lp = req.lp.sampled.map_or(Value::Null, |k| json!({"content": self.chat_logprobs(&logprobs, k), "refusal": Value::Null}));
+            choices.push(json!({
+                "index": index,
+                "message": message,
+                "logprobs": lp,
+                "finish_reason": finish_reason,
+            }));
+            if index == 0 {
+                cached = cached_tokens;
+            }
+            completion_total += completion_tokens;
+            timings.push(*t);
+            finishes.push(finish_reason);
         }
-        let finish_reason = if !tool_calls.is_empty() {
-            "tool_calls"
-        } else {
-            finish.as_openai()
-        };
-        if !tool_calls.is_empty() {
-            message["tool_calls"] = Value::Array(self.openai_calls(&tool_calls));
-        }
-        let lp = req.lp.sampled.map_or(Value::Null, |k| json!({"content": self.chat_logprobs(&logprobs, k), "refusal": Value::Null}));
+        let timings = Timings::merged(&timings);
         let mut body = json!({
             "id": self.next_id("chatcmpl"),
             "object": "chat.completion",
             "created": self.created,
             "model": self.model_id,
-            "choices": [{
-                "index": 0,
-                "message": message,
-                "logprobs": lp,
-                "finish_reason": finish_reason,
-            }],
-            "usage": usage(prompt_tokens, completion_tokens, cached_tokens),
+            "choices": choices,
+            "usage": usage(prompt_tokens, completion_total, cached),
             "timings": timings.to_json(),
         });
         if let (Some(k), Some(p)) = (req.lp.prompt, plp.as_deref()) {
             body["prompt_logprobs"] = self.vllm_prompt_logprobs(p, k);
         }
-        self.log_done(id, finish_reason, prompt_tokens, &timings);
+        self.log_done(id, &finishes.join(","), prompt_tokens, &timings);
         conn.send(&Response::json(200, &body))
     }
 
@@ -1317,6 +1352,7 @@ impl Api {
         req: &ChatRequest,
     ) -> io::Result<()> {
         let id_str = self.next_id("chatcmpl");
+        let n = req.choices.max(1);
         conn.start_chunked(
             200,
             vec![
@@ -1325,9 +1361,9 @@ impl Api {
                 ("X-Accel-Buffering".into(), "no".into()),
             ],
         )?;
-        let chunk = |conn: &mut Conn, delta: Value, finish: Option<&str>, lp: Option<Value>| -> io::Result<()> {
+        let chunk = |conn: &mut Conn, index: usize, delta: Value, finish: Option<&str>, lp: Option<Value>| -> io::Result<()> {
             let mut choice = json!({
-                "index": 0,
+                "index": index,
                 "delta": delta,
                 "finish_reason": finish,
             });
@@ -1343,9 +1379,13 @@ impl Api {
             });
             conn.write_chunk(format!("data: {body}\n\n").as_bytes())
         };
-        chunk(conn, json!({"role": "assistant"}), None, None)?;
-        // logprobs received with `Token` events, and those not sent yet
-        let (mut received, mut pending): (usize, Vec<TokenLogprob>) = (0, Vec::new());
+        for index in 0..n {
+            chunk(conn, index, json!({"role": "assistant"}), None, None)?;
+        }
+        // per choice: logprobs received with `Token` events, and those not
+        // sent yet
+        let mut received = vec![0usize; n];
+        let mut pending: Vec<Vec<TokenLogprob>> = vec![Vec::new(); n];
         let lp_json = |pending: &mut Vec<TokenLogprob>| {
             req.lp.sampled.filter(|_| !pending.is_empty()).map(|k| {
                 let v = json!({"content": self.chat_logprobs(pending, k), "refusal": Value::Null});
@@ -1362,6 +1402,10 @@ impl Api {
             .unwrap_or(false);
         let mut completion_tokens = 0usize;
         let mut cached = 0usize;
+        let mut timings: Vec<Option<Timings>> = vec![None; n];
+        let mut finishes: Vec<&str> = vec![""; n];
+        let mut left = n;
+        let mut timed_out = false;
         loop {
             let ev = match self.next_event(conn, id, &rx) {
                 Next::Event(ev) => *ev,
@@ -1391,9 +1435,10 @@ impl Api {
                     }
                 }
                 GenEvent::Token {
-                    content, reasoning, logprobs, ..
+                    index, content, reasoning, logprobs, ..
                 } => {
-                    received += logprobs.len();
+                    let Some(pending) = pending.get_mut(index).filter(|_| !timed_out) else { continue };
+                    received[index] += logprobs.len();
                     pending.extend(logprobs);
                     let mut delta = serde_json::Map::new();
                     if !content.is_empty() {
@@ -1403,12 +1448,13 @@ impl Api {
                         delta.insert("reasoning_content".into(), json!(reasoning));
                     }
                     if !delta.is_empty() {
-                        chunk(conn, Value::Object(delta), None, lp_json(&mut pending))?;
+                        chunk(conn, index, Value::Object(delta), None, lp_json(pending))?;
                     }
                 }
                 GenEvent::Done {
+                    index,
                     finish,
-                    completion_tokens: n,
+                    completion_tokens: c,
                     token_ids,
                     tool_text,
                     held_content,
@@ -1416,17 +1462,32 @@ impl Api {
                     content,
                     reasoning,
                     cached_tokens,
-                    timings,
+                    timings: t,
                     logprobs,
                     ..
                 } => {
-                    pending.extend(logprobs.into_iter().skip(received));
-                    completion_tokens = n;
-                    cached = cached_tokens;
-                    if finish == Finish::Timeout {
-                        conn.write_chunk(format!("data: {}\n\n", self.timeout_error(n)).as_bytes())?;
-                        self.log_done(id, "timeout", prompt_tokens, &timings);
-                        break;
+                    if index >= n || timings[index].is_some() {
+                        continue;
+                    }
+                    let pending = &mut pending[index];
+                    pending.extend(logprobs.into_iter().skip(received[index]));
+                    completion_tokens += c;
+                    if index == 0 {
+                        cached = cached_tokens;
+                    }
+                    if finish == Finish::Timeout || timed_out {
+                        // every choice shares the deadline: one error event
+                        // once they have all ended, counting all their tokens
+                        timed_out = true;
+                        timings[index] = Some(*t);
+                        left -= 1;
+                        if left == 0 {
+                            conn.write_chunk(format!("data: {}\n\n", self.timeout_error(completion_tokens)).as_bytes())?;
+                            let all: Vec<Timings> = timings.iter().flatten().cloned().collect();
+                            self.log_done(id, "timeout", prompt_tokens, &Timings::merged(&all));
+                            break;
+                        }
+                        continue;
                     }
                     // what the stop matcher still held back when it ended
                     let mut delta = serde_json::Map::new();
@@ -1437,7 +1498,7 @@ impl Api {
                         delta.insert("content".into(), json!(held_content));
                     }
                     if !delta.is_empty() {
-                        chunk(conn, Value::Object(delta), None, lp_json(&mut pending))?;
+                        chunk(conn, index, Value::Object(delta), None, lp_json(pending))?;
                     }
                     let mut finish_reason = finish.as_openai();
                     // Content after a `<tool_call>` was held back: it is either
@@ -1446,33 +1507,41 @@ impl Api {
                     if !tool_text.is_empty() {
                         let (_, _, calls) = self.parse_chat(token_ids, content, reasoning, None, req);
                         if calls.is_empty() {
-                            chunk(conn, json!({"content": tool_text}), None, lp_json(&mut pending))?;
+                            chunk(conn, index, json!({"content": tool_text}), None, lp_json(pending))?;
                         } else {
-                            chunk(conn, json!({"tool_calls": self.openai_calls(&calls)}), None, lp_json(&mut pending))?;
+                            chunk(conn, index, json!({"tool_calls": self.openai_calls(&calls)}), None, lp_json(pending))?;
                             finish_reason = "tool_calls";
                         }
                     }
-                    // llama.cpp's shape: the chunk with the finish reason
-                    // carries `usage` and `timings`, asked for or not
+                    timings[index] = Some(*t);
+                    finishes[index] = finish_reason;
+                    left -= 1;
                     let mut body = json!({
                         "id": id_str,
                         "object": "chat.completion.chunk",
                         "created": self.created,
                         "model": self.model_id,
                         "choices": [{
-                            "index": 0,
+                            "index": index,
                             "delta": {},
                             "finish_reason": finish_reason,
                         }],
-                        "usage": usage(prompt_tokens, n, cached_tokens),
-                        "timings": timings.to_json(),
                     });
-                    if let Some(lp) = lp_json(&mut pending) {
+                    if let Some(lp) = lp_json(pending) {
                         body["choices"][0]["logprobs"] = lp;
                     }
+                    if left == 0 {
+                        // llama.cpp's shape: the chunk with the (last) finish
+                        // reason carries `usage` and `timings`, asked for or not
+                        let all: Vec<Timings> = timings.iter().flatten().cloned().collect();
+                        let merged = Timings::merged(&all);
+                        body["usage"] = usage(prompt_tokens, completion_tokens, cached);
+                        body["timings"] = merged.to_json();
+                        conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
+                        self.log_done(id, &finishes.join(","), prompt_tokens, &merged);
+                        break;
+                    }
                     conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
-                    self.log_done(id, finish_reason, prompt_tokens, &timings);
-                    break;
                 }
                 GenEvent::Failed { message } => {
                     let body = json!({
@@ -1510,59 +1579,70 @@ impl Api {
         req: &CompletionRequest,
         prompts: &[Vec<u32>],
     ) -> io::Result<()> {
-        let mut choices = Vec::with_capacity(submitted.len());
+        let n = req.choices.max(1);
+        let mut choices = Vec::with_capacity(submitted.len() * n);
         let (mut completion_total, mut cached_total) = (0usize, 0usize);
         let mut last_timings = None;
         let ids: Vec<u64> = submitted.iter().map(|s| s.0).collect();
-        for (index, ((id, rx), prompt)) in submitted.into_iter().zip(prompts).enumerate() {
-            let (done, plp) = match self.collect(conn, id, rx) {
+        for (p, ((id, rx), prompt)) in submitted.into_iter().zip(prompts).enumerate() {
+            let (dones, plp) = match self.collect(conn, id, rx, n) {
                 Ok(v) => v,
                 Err(resp) => {
-                    for &other in &ids[index..] {
+                    for &other in &ids[p..] {
                         self.worker.cancel(other);
                     }
                     return conn.send(&resp);
                 }
             };
-            let GenEvent::Done { finish, content, completion_tokens, cached_tokens, timings, token_ids, logprobs, .. } = done else {
-                return conn.send(&error(500, "server_error", "the engine ended without a result"));
-            };
-            self.log_done(id, finish.as_openai(), prompt.len(), &timings);
-            completion_total += completion_tokens;
-            cached_total += cached_tokens;
-            let mut offsets = Offsets::default();
-            let (mut text, mut lp) = if req.lp.echo {
-                self.echo_prompt(prompt, plp.as_deref(), req, &mut offsets)
-            } else {
-                (String::new(), None)
-            };
-            text.push_str(&content);
-            if let Some(k) = req.lp.sampled {
-                let items: Vec<(u32, Option<&TokenLogprob>)> = token_ids.iter().zip(&logprobs).map(|(&t, l)| (t, Some(l))).collect();
-                let gen = self.legacy_logprobs(&items, k, &mut offsets);
-                lp = Some(match lp {
-                    Some(mut p) => {
-                        for key in ["tokens", "token_logprobs", "top_logprobs", "text_offset"] {
-                            if let (Some(a), Some(b)) = (p[key].as_array_mut(), gen[key].as_array()) {
-                                a.extend(b.iter().cloned());
+            let mut timings = Vec::with_capacity(n);
+            let mut finishes = Vec::with_capacity(n);
+            for done in dones {
+                let GenEvent::Done { index, finish, content, completion_tokens, cached_tokens, timings: t, token_ids, logprobs, .. } = done
+                else {
+                    return conn.send(&error(500, "server_error", "the engine ended without a result"));
+                };
+                completion_total += completion_tokens;
+                if index == 0 {
+                    cached_total += cached_tokens;
+                }
+                let mut offsets = Offsets::default();
+                let (mut text, mut lp) = if req.lp.echo {
+                    self.echo_prompt(prompt, plp.as_deref(), req, &mut offsets)
+                } else {
+                    (String::new(), None)
+                };
+                text.push_str(&content);
+                if let Some(k) = req.lp.sampled {
+                    let items: Vec<(u32, Option<&TokenLogprob>)> = token_ids.iter().zip(&logprobs).map(|(&t, l)| (t, Some(l))).collect();
+                    let gen = self.legacy_logprobs(&items, k, &mut offsets);
+                    lp = Some(match lp {
+                        Some(mut p) => {
+                            for key in ["tokens", "token_logprobs", "top_logprobs", "text_offset"] {
+                                if let (Some(a), Some(b)) = (p[key].as_array_mut(), gen[key].as_array()) {
+                                    a.extend(b.iter().cloned());
+                                }
                             }
+                            p
                         }
-                        p
-                    }
-                    None => gen,
+                        None => gen,
+                    });
+                }
+                let mut choice = json!({
+                    "index": p * n + index,
+                    "text": text,
+                    "logprobs": lp.unwrap_or(Value::Null),
+                    "finish_reason": finish.as_openai(),
                 });
+                if let (Some(k), Some(pl)) = (req.lp.prompt, plp.as_deref()) {
+                    choice["prompt_logprobs"] = self.vllm_prompt_logprobs(pl, k);
+                }
+                choices.push(choice);
+                timings.push(*t);
+                finishes.push(finish.as_openai());
             }
-            let mut choice = json!({
-                "index": index,
-                "text": text,
-                "logprobs": lp.unwrap_or(Value::Null),
-                "finish_reason": finish.as_openai(),
-            });
-            if let (Some(k), Some(p)) = (req.lp.prompt, plp.as_deref()) {
-                choice["prompt_logprobs"] = self.vllm_prompt_logprobs(p, k);
-            }
-            choices.push(choice);
-            last_timings = Some(timings);
+            let merged = Timings::merged(&timings);
+            self.log_done(id, &finishes.join(","), prompt.len(), &merged);
+            last_timings = Some(merged);
         }
         let body = json!({
             "id": self.next_id("cmpl"),
@@ -1585,6 +1665,7 @@ impl Api {
         prompt: &[u32],
     ) -> io::Result<()> {
         let id_str = self.next_id("cmpl");
+        let n = req.choices.max(1);
         conn.start_chunked(
             200,
             vec![
@@ -1597,9 +1678,9 @@ impl Api {
             .as_ref()
             .and_then(|o| o.include_usage)
             .unwrap_or(false);
-        let chunk = |conn: &mut Conn, text: &str, lp: Option<Value>, finish: Option<&str>, extra: Option<(&str, Value)>| -> io::Result<()> {
+        let chunk = |conn: &mut Conn, index: usize, text: &str, lp: Option<Value>, finish: Option<&str>, extra: Option<(&str, Value)>| -> io::Result<()> {
             let mut choice = json!({
-                "index": 0,
+                "index": index,
                 "text": text,
                 "logprobs": lp.unwrap_or(Value::Null),
                 "finish_reason": finish,
@@ -1616,17 +1697,25 @@ impl Api {
             });
             conn.write_chunk(format!("data: {body}\n\n").as_bytes())
         };
-        let mut offsets = Offsets::default();
+        let mut offsets: Vec<Offsets> = (0..n).map(|_| Offsets::default()).collect();
         // an echo with nothing to wait for goes out at once; one with
         // logprobs waits for the prompt's
         if req.lp.echo && req.lp.prompt_top().is_none() {
-            let (text, lp) = self.echo_prompt(prompt, None, req, &mut offsets);
-            chunk(conn, &text, lp, None, None)?;
+            for (index, off) in offsets.iter_mut().enumerate() {
+                let (text, lp) = self.echo_prompt(prompt, None, req, off);
+                chunk(conn, index, &text, lp, None, None)?;
+            }
         }
-        // logprobs received with `Token` events, and those not sent yet
-        let (mut received, mut pending): (usize, Vec<TokenLogprob>) = (0, Vec::new());
+        // per choice: logprobs received with `Token` events, and those not
+        // sent yet
+        let mut received = vec![0usize; n];
+        let mut pending: Vec<Vec<TokenLogprob>> = vec![Vec::new(); n];
         let mut completion_tokens = 0usize;
         let mut cached = 0usize;
+        let mut timings: Vec<Option<Timings>> = vec![None; n];
+        let mut finishes: Vec<&str> = vec![""; n];
+        let mut left = n;
+        let mut timed_out = false;
         loop {
             let ev = match self.next_event(conn, id, &rx) {
                 Next::Event(ev) => *ev,
@@ -1642,69 +1731,98 @@ impl Api {
             };
             match ev {
                 GenEvent::Prompt { logprobs } => {
-                    let extra = req.lp.prompt.map(|k| ("prompt_logprobs", self.vllm_prompt_logprobs(&logprobs, k)));
-                    let (text, lp) = if req.lp.echo {
-                        self.echo_prompt(prompt, Some(&logprobs), req, &mut offsets)
-                    } else {
-                        (String::new(), None)
-                    };
-                    chunk(conn, &text, lp, None, extra)?;
+                    // the prompt is every choice's
+                    for (index, off) in offsets.iter_mut().enumerate() {
+                        let extra = req.lp.prompt.map(|k| ("prompt_logprobs", self.vllm_prompt_logprobs(&logprobs, k)));
+                        let (text, lp) = if req.lp.echo {
+                            self.echo_prompt(prompt, Some(&logprobs), req, off)
+                        } else {
+                            (String::new(), None)
+                        };
+                        chunk(conn, index, &text, lp, None, extra)?;
+                    }
                 }
-                GenEvent::Token { content, logprobs, token, .. } => {
-                    received += logprobs.len();
-                    pending.extend(logprobs);
+                GenEvent::Token { index, content, logprobs, token, .. } => {
+                    if index >= n {
+                        continue;
+                    }
+                    received[index] += logprobs.len();
+                    pending[index].extend(logprobs);
                     if content.is_empty() {
                         continue;
                     }
+                    let off = &mut offsets[index];
                     let lp = req.lp.sampled.map(|k| {
-                        let items: Vec<(u32, Option<&TokenLogprob>)> = pending.iter().map(|l| (l.token, Some(l))).collect();
-                        self.legacy_logprobs(&items, k, &mut offsets)
+                        let items: Vec<(u32, Option<&TokenLogprob>)> = pending[index].iter().map(|l| (l.token, Some(l))).collect();
+                        self.legacy_logprobs(&items, k, off)
                     });
                     if lp.is_none() {
-                        offsets.push(&self.token_bytes(token));
+                        off.push(&self.token_bytes(token));
                     }
-                    pending.clear();
-                    chunk(conn, &content, lp, None, None)?;
+                    pending[index].clear();
+                    chunk(conn, index, &content, lp, None, None)?;
                 }
-                GenEvent::Done { finish, completion_tokens: n, cached_tokens, timings, logprobs, held_content, .. } => {
-                    completion_tokens = n;
-                    cached = cached_tokens;
-                    if finish == Finish::Timeout {
-                        conn.write_chunk(format!("data: {}\n\n", self.timeout_error(n)).as_bytes())?;
-                        self.log_done(id, "timeout", req.prompt_tokens, &timings);
-                        break;
+                GenEvent::Done { index, finish, completion_tokens: c, cached_tokens, timings: t, logprobs, held_content, .. } => {
+                    if index >= n || timings[index].is_some() {
+                        continue;
                     }
-                    pending.extend(logprobs.into_iter().skip(received));
+                    completion_tokens += c;
+                    if index == 0 {
+                        cached = cached_tokens;
+                    }
+                    if finish == Finish::Timeout || timed_out {
+                        // as in `stream_chat`
+                        timed_out = true;
+                        timings[index] = Some(*t);
+                        left -= 1;
+                        if left == 0 {
+                            conn.write_chunk(format!("data: {}\n\n", self.timeout_error(completion_tokens)).as_bytes())?;
+                            let all: Vec<Timings> = timings.iter().flatten().cloned().collect();
+                            self.log_done(id, "timeout", req.prompt_tokens, &Timings::merged(&all));
+                            break;
+                        }
+                        continue;
+                    }
+                    let (off, pending) = (&mut offsets[index], &mut pending[index]);
+                    pending.extend(logprobs.into_iter().skip(received[index]));
                     // what the stop matcher still held back when it ended
                     if !held_content.is_empty() {
                         let lp = req.lp.sampled.filter(|_| !pending.is_empty()).map(|k| {
                             let items: Vec<(u32, Option<&TokenLogprob>)> = pending.iter().map(|l| (l.token, Some(l))).collect();
-                            self.legacy_logprobs(&items, k, &mut offsets)
+                            self.legacy_logprobs(&items, k, off)
                         });
                         pending.clear();
-                        chunk(conn, &held_content, lp, None, None)?;
+                        chunk(conn, index, &held_content, lp, None, None)?;
                     }
                     let lp = req.lp.sampled.filter(|_| !pending.is_empty()).map(|k| {
                         let items: Vec<(u32, Option<&TokenLogprob>)> = pending.iter().map(|l| (l.token, Some(l))).collect();
-                        self.legacy_logprobs(&items, k, &mut offsets)
+                        self.legacy_logprobs(&items, k, off)
                     });
-                    let body = json!({
+                    timings[index] = Some(*t);
+                    finishes[index] = finish.as_openai();
+                    left -= 1;
+                    let mut body = json!({
                         "id": id_str,
                         "object": "text_completion",
                         "created": self.created,
                         "model": self.model_id,
                         "choices": [{
-                            "index": 0,
+                            "index": index,
                             "text": "",
                             "logprobs": lp.unwrap_or(Value::Null),
                             "finish_reason": finish.as_openai(),
                         }],
-                        "usage": usage(req.prompt_tokens, n, cached_tokens),
-                        "timings": timings.to_json(),
                     });
+                    if left == 0 {
+                        let all: Vec<Timings> = timings.iter().flatten().cloned().collect();
+                        let merged = Timings::merged(&all);
+                        body["usage"] = usage(req.prompt_tokens, completion_tokens, cached);
+                        body["timings"] = merged.to_json();
+                        conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
+                        self.log_done(id, &finishes.join(","), req.prompt_tokens, &merged);
+                        break;
+                    }
                     conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
-                    self.log_done(id, finish.as_openai(), req.prompt_tokens, &timings);
-                    break;
                 }
                 GenEvent::Failed { message } => {
                     let body = json!({
@@ -1752,39 +1870,56 @@ impl Api {
         }
     }
 
-    /// Drain a non-streaming request, cancelling it if the client leaves.
-    /// Returns its `Done` and, when it asked for them, the prompt's logprobs.
+    /// Drain a non-streaming request of `n` choices, cancelling it if the
+    /// client leaves.  Returns each choice's `Done`, in index order, and,
+    /// when it asked for them, the prompt's logprobs.  A choice that timed
+    /// out or was shut down answers for the request (every choice shares its
+    /// deadline and its shutdown).
     #[allow(clippy::type_complexity)]
     fn collect(
         &self,
         conn: &mut Conn,
         id: u64,
         rx: Receiver<GenEvent>,
-    ) -> Result<(GenEvent, Option<Vec<Option<TokenLogprob>>>), Response> {
+        n: usize,
+    ) -> Result<(Vec<GenEvent>, Option<Vec<Option<TokenLogprob>>>), Response> {
         let mut prompt = None;
+        let mut done: Vec<Option<GenEvent>> = (0..n).map(|_| None).collect();
+        let mut left = n;
+        // every choice shares the deadline: a 504 once they have all ended,
+        // counting all their tokens
+        let mut timed_out = false;
         loop {
             match self.next_event(conn, id, &rx) {
-                Next::Event(ev) if matches!(*ev, GenEvent::Prompt { .. }) => {
-                    if let GenEvent::Prompt { logprobs } = *ev {
-                        prompt = Some(logprobs);
+                Next::Event(ev) => match *ev {
+                    GenEvent::Prompt { logprobs } => prompt = Some(logprobs),
+                    GenEvent::Token { .. } => {}
+                    GenEvent::Done { finish: Finish::Shutdown, .. } => return Err(self.shutting_down()),
+                    ev @ GenEvent::Done { .. } => {
+                        let GenEvent::Done { index, finish, .. } = ev else { unreachable!() };
+                        if let Some(slot @ None) = done.get_mut(index) {
+                            timed_out |= finish == Finish::Timeout;
+                            *slot = Some(ev);
+                            left -= 1;
+                        }
+                        if left == 0 {
+                            let done: Vec<GenEvent> = done.into_iter().flatten().collect();
+                            if timed_out {
+                                let generated = done
+                                    .iter()
+                                    .map(|d| match d {
+                                        GenEvent::Done { completion_tokens, .. } => *completion_tokens,
+                                        _ => 0,
+                                    })
+                                    .sum();
+                                eprintln!("[tenyak] request {id}: {}", self.timeout_message(generated));
+                                return Err(Response::json(504, &self.timeout_error(generated)));
+                            }
+                            return Ok((done, prompt));
+                        }
                     }
-                }
-                Next::Event(ev) if ev.is_terminal() => {
-                    let ev = *ev;
-                    return match ev {
-                        GenEvent::Done { finish: Finish::Timeout, completion_tokens, .. } => {
-                            eprintln!("[tenyak] request {id}: {}", self.timeout_message(completion_tokens));
-                            Err(Response::json(504, &self.timeout_error(completion_tokens)))
-                        }
-                        GenEvent::Done { finish: Finish::Shutdown, .. } => Err(self.shutting_down()),
-                        GenEvent::Done { .. } => Ok((ev, prompt)),
-                        GenEvent::Failed { message } => {
-                            Err(error(500, "server_error", &message))
-                        }
-                        _ => unreachable!("only terminal events reach here"),
-                    };
-                }
-                Next::Event(_) => continue,
+                    GenEvent::Failed { message } => return Err(error(500, "server_error", &message)),
+                },
                 Next::Gone => {
                     return Err(error(499, "client_closed_request", "the client went away"))
                 }
@@ -2174,6 +2309,12 @@ pub struct ChatRequest {
     pub sampling: SamplingFields,
     #[serde(default)]
     pub n: Option<u32>,
+    /// vLLM's (deprecated) extension; only `best_of == n` is accepted.
+    #[serde(default)]
+    pub best_of: Option<u32>,
+    /// Filled in by the server: the number of choices.
+    #[serde(skip)]
+    pub choices: usize,
     #[serde(default)]
     pub max_tokens: Option<usize>,
     #[serde(default)]
@@ -2268,6 +2409,13 @@ pub struct CompletionRequest {
     pub sampling: SamplingFields,
     #[serde(default)]
     pub n: Option<u32>,
+    /// Only `best_of == n` is accepted (OpenAI's server-side ranking of
+    /// more candidates than are returned is not implemented).
+    #[serde(default)]
+    pub best_of: Option<u32>,
+    /// Filled in by the server: the number of choices per prompt.
+    #[serde(skip)]
+    pub choices: usize,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
@@ -2302,15 +2450,21 @@ fn is_noop(v: &Option<Value>) -> bool {
     }
 }
 
-fn refuse_unsupported(n: Option<u32>) -> Result<(), String> {
-    if let Some(n) = n {
-        if n != 1 {
+/// The number of choices `n` asks for (`1..=MAX_N`), with `best_of`.
+fn choice_count(n: Option<u32>, best_of: Option<u32>) -> Result<usize, String> {
+    let n = n.unwrap_or(1) as usize;
+    if n == 0 || n > MAX_N {
+        return Err(format!("n must be in 1..={MAX_N}, got {n}"));
+    }
+    if let Some(b) = best_of {
+        if b as usize != n {
             return Err(format!(
-                "n = {n} is not supported: this server generates one sequence per request"
+                "best_of = {b} is not supported: only best_of = n ({n}), which returns every candidate; \
+                 ranking more candidates than are returned is not implemented"
             ));
         }
     }
-    Ok(())
+    Ok(n)
 }
 
 /// A count of alternatives (`top_logprobs`, completions' `logprobs`,
@@ -2483,7 +2637,7 @@ impl ChatRequest {
         if self.messages.is_empty() {
             return Err("`messages` must not be empty".into());
         }
-        refuse_unsupported(self.n)?;
+        choice_count(self.n, self.best_of)?;
         response_schema(&self.response_format)?;
         parse_tool_choice(&self.tool_choice)?;
         self.logprob_ask()?;
@@ -2598,7 +2752,7 @@ impl ChatRequest {
 
 impl CompletionRequest {
     fn validate(&self) -> Result<(), String> {
-        refuse_unsupported(self.n)?;
+        choice_count(self.n, self.best_of)?;
         self.logprob_ask()?;
         if !is_noop(&self.suffix) && self.suffix != Some(Value::String(String::new())) {
             return Err("suffix is not implemented".into());
@@ -2746,7 +2900,13 @@ mod tests {
         assert!(chat(json!({"messages": [1], "tool_choice": {"type": "function", "function": {"name": "f"}}}))
             .validate()
             .is_ok());
-        assert!(chat(json!({"messages": [1], "n": 2})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "n": 2})).validate().is_ok());
+        assert!(chat(json!({"messages": [1], "n": MAX_N})).validate().is_ok());
+        assert!(chat(json!({"messages": [1], "n": MAX_N + 1})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "n": 0})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "n": 3, "best_of": 3})).validate().is_ok());
+        assert!(chat(json!({"messages": [1], "n": 2, "best_of": 4})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "best_of": 2})).validate().is_err());
         assert!(chat(json!({"messages": [1], "ignore_eos": true})).validate().is_err());
         assert!(chat(json!({"messages": [1], "ignore_eos": false})).validate().is_ok());
     }

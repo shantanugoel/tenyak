@@ -27,6 +27,38 @@
 //! * the prompt's message boundaries, which the prefix cache may end a
 //!   prefill call at and snapshot (see [`crate::prefix`]).
 //!
+//! [`Scheduler::submit_n`] queues one prompt with `n` choices: the first
+//! prefills it, and the others start from copies of its state at the end of
+//! the prompt (see "Forking" below).
+//!
+//! ## Forking (`n > 1`)
+//!
+//! The first choice (the *parent*) is an ordinary request.  When its last
+//! prefill call has run, the logits row of the prompt's last position is kept
+//! and each other choice that finds a free slot gets a copy of the parent's
+//! state there ([`Engine::fork_sequence`]: the KV rows and pooled indexer
+//! keys of the trunk and the MTP head, the recurrent state, the DFlash2
+//! ring) and samples its first token from that row with its own hooks; the
+//! MTP head fill the call owed runs for every copy with its own token.  The
+//! choices then decode as independent sequences.
+//!
+//! Choices that find no free slot wait.  Their state is the parent's at the
+//! end of the prompt, which no slot keeps (every choice moves on), so the
+//! running part of it is saved once, after the head fill, into a buffer of
+//! the group's own (not the prefix cache's pool, so nothing evicts it), and
+//! the logits row is kept on the host.  A waiting choice goes before any
+//! queued request when a slot frees: its positional rows `[0, prompt_len)`
+//! are in every slot a choice of the same request ran in (a finished one's
+//! slot keeps them until another request claims it, which it cannot while
+//! choices wait), so it resumes in such a slot in place, or copies the rows
+//! from one, and restores the saved state over them.  The buffer is freed
+//! when the last choice has started.  So `n` may exceed the slot count.
+//!
+//! A forked choice computes exactly what a single request for the same
+//! prompt computes when its prefill calls end where the parent's did
+//! (`forkcheck`).  A prompt with images is not forked (their rotary rows
+//! live in a per-slot pool): each choice is then queued as its own request.
+//!
 //! Images are the one place where the batching has to give way: the engine
 //! matches an image to the `image_token_id` rows of a *whole call*, in order, so
 //! a chunk that carries placeholders cannot share a call with a sequence that
@@ -82,6 +114,90 @@ struct Live {
     calls: Vec<usize>,
     /// The hooks want the logits of the prompt rows.
     prompt_logits: bool,
+    /// Prompt tokens reused from the prefix cache at admission.
+    cached: usize,
+}
+
+/// A choice of an `n > 1` request that has not started yet (see the module
+/// docs, "Forking").
+struct ForkChild {
+    id: u64,
+    max_new_tokens: usize,
+    hooks: Option<Box<dyn RequestHooks>>,
+}
+
+/// The choices after the first of one `n > 1` request.
+struct ForkGroup {
+    /// The first choice, which prefills the prompt.
+    parent: u64,
+    /// Choices not started yet, in order.
+    waiting: VecDeque<ForkChild>,
+    /// Set once the parent's prompt has been consumed.
+    point: Option<ForkPoint>,
+    /// The prompt and its message boundaries, for a choice that has to
+    /// prefill it after all (no saved state: see [`Scheduler::fork_fallback`]).
+    tokens: Vec<u32>,
+    cache_points: Vec<usize>,
+}
+
+/// The parent's state at the end of its prompt.
+struct ForkPoint {
+    /// The prompt's length.
+    pos: usize,
+    /// The logits row of the prompt's last position, as the forward made it.
+    row: Vec<f32>,
+    parent_slot: usize,
+    /// The parent's bookkeeping there, which every choice starts from.
+    hi_share: f32,
+    via_cache: bool,
+    fed: Vec<u32>,
+    calls: Vec<usize>,
+    cached: usize,
+    ngram_ctx: Vec<u64>,
+    /// Slots whose positional rows `[0, pos)` are this prompt's: the
+    /// parent's, and every slot a choice was started in, until another
+    /// request claims it.
+    row_slots: Vec<usize>,
+    /// The running state at `pos` is to be saved at the next head fill.
+    snap_due: bool,
+    /// The saved running state (only while choices wait for a slot).
+    snap: Option<ForkSnap>,
+}
+
+struct ForkSnap {
+    buf: tenyak_cuda::DeviceBuf,
+    /// The MTP head's row count when it was taken (`pos` when the head is in
+    /// step).
+    mtp_rows: usize,
+}
+
+/// Deliberately wrong forks, for `forkcheck`'s negative controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkFault {
+    None,
+    /// A choice forked at once gets the parent's KV rows but not its running
+    /// state (it keeps what its slot held).
+    SkipRunning,
+    /// A choice that waited for a slot gets the rows but not the saved
+    /// running state.
+    SkipRestore,
+}
+
+/// How one choice of an `n > 1` request was started (see
+/// [`Scheduler::set_fork_record`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkInfo {
+    pub id: u64,
+    /// The first choice's request id.
+    pub parent: u64,
+    pub slot: usize,
+    /// The slot its positional rows came from (`slot` itself when they were
+    /// already there).
+    pub from: usize,
+    /// It waited for a slot and was restored from the saved state.
+    pub deferred: bool,
+    /// The prompt length it was forked at.
+    pub pos: usize,
 }
 
 /// A draft over the first `DRAFT_PREFIX` token ids reads a quarter of the
@@ -408,6 +524,14 @@ pub struct Scheduler {
     /// Verification only: let requests that want prompt logits resume from
     /// the prefix cache (the bug the refusal prevents).
     prompt_logits_hits: bool,
+    /// The choices after the first of `n > 1` requests that have not all
+    /// started (see the module docs, "Forking").
+    groups: Vec<ForkGroup>,
+    fork_fault: ForkFault,
+    /// Verification: see [`Scheduler::set_fork_copy`].
+    fork_copy: bool,
+    /// Forks, kept for checks ([`Scheduler::set_fork_record`]).
+    fork_log: Option<Vec<ForkInfo>>,
 }
 
 fn tenyak_engine_draft_env() -> Option<usize> {
@@ -475,6 +599,10 @@ impl Scheduler {
             admissions: Vec::new(),
             prompt_rows: Vec::new(),
             prompt_logits_hits: false,
+            groups: Vec::new(),
+            fork_fault: ForkFault::None,
+            fork_copy: false,
+            fork_log: None,
         })
         .map(|mut sc| {
             sc.set_speculative(default_spec_k());
@@ -557,6 +685,26 @@ impl Scheduler {
     /// for the refusal; see `logprobcheck`).
     pub fn set_prompt_logits_hits(&mut self, allow: bool) {
         self.prompt_logits_hits = allow;
+    }
+
+    /// Verification only: fork wrongly on purpose (see [`ForkFault`]).
+    pub fn set_fork_fault(&mut self, f: ForkFault) {
+        self.fork_fault = f;
+    }
+    /// Verification: a choice that waited for a slot copies its rows from
+    /// another slot of its request even when the slot it gets still holds
+    /// them (the path a slot freed by another request takes).
+    pub fn set_fork_copy(&mut self, on: bool) {
+        self.fork_copy = on;
+    }
+    /// Verification: keep how every choice of an `n > 1` request after the
+    /// first was started ([`Scheduler::take_forks`]).
+    pub fn set_fork_record(&mut self, on: bool) {
+        self.fork_log = on.then(Vec::new);
+    }
+    /// The forks since the last call, with [`Scheduler::set_fork_record`].
+    pub fn take_forks(&mut self) -> Vec<ForkInfo> {
+        self.fork_log.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Plan and run batches without sampling; see [`Scheduler::dry_run`].
@@ -673,6 +821,50 @@ impl Scheduler {
         Ok(id)
     }
 
+    /// Queue a prompt with `hooks.len()` choices (`n`), each with its own
+    /// hooks and its own request id, returned in order.  The first choice
+    /// prefills the prompt; every other one starts from a copy of its state
+    /// at the end of the prompt and samples its first token from the same
+    /// logits row (see the module docs, "Forking").  Each choice ends on its
+    /// own and is cancelled on its own.  A prompt with images is queued as
+    /// `n` independent requests instead.  The prompt logits, if the first
+    /// choice's hooks want them, are computed once, for it.
+    pub fn submit_n(
+        &mut self,
+        tokens: Vec<u32>,
+        max_new_tokens: usize,
+        images: Vec<ImageInput>,
+        image_token_id: Option<u64>,
+        cache_points: Vec<usize>,
+        hooks: Vec<Option<Box<dyn RequestHooks>>>,
+    ) -> Result<Vec<u64>, String> {
+        let n = hooks.len();
+        if n == 0 {
+            return Err("submit_n: no choices".into());
+        }
+        let mut hooks = hooks.into_iter();
+        if n == 1 || !images.is_empty() {
+            // (every choice validates alike: the first error queues nothing)
+            let mut ids = Vec::with_capacity(n);
+            for h in hooks {
+                ids.push(self.submit_with(tokens.clone(), max_new_tokens, images.clone(), image_token_id, cache_points.clone(), h)?);
+            }
+            return Ok(ids);
+        }
+        let first = hooks.next().expect("n >= 1");
+        let parent = self.submit_with(tokens.clone(), max_new_tokens, Vec::new(), None, cache_points.clone(), first)?;
+        let mut ids = vec![parent];
+        let mut waiting = VecDeque::with_capacity(n - 1);
+        for h in hooks {
+            let id = self.next_id;
+            self.next_id += 1;
+            ids.push(id);
+            waiting.push_back(ForkChild { id, max_new_tokens, hooks: h });
+        }
+        self.groups.push(ForkGroup { parent, waiting, point: None, tokens, cache_points });
+        Ok(ids)
+    }
+
     /// Verification: queue a prompt whose prefill calls end at each of
     /// `splits` (on top of the usual chunking), and which never resumes from
     /// the prefix cache (its slot is cleared completely).  This is the cold
@@ -701,6 +893,16 @@ impl Scheduler {
     /// and its slot is freed by the next [`Scheduler::step`], which also calls
     /// [`RequestHooks::on_finish`] with [`FinishReason::Cancelled`].
     pub fn cancel(&mut self, id: u64) -> bool {
+        // a choice of an `n > 1` request that has not started: like a queued
+        // request (its hooks are dropped).  Cancelling the first choice
+        // before its prompt is consumed ends the others at the next step.
+        for g in &mut self.groups {
+            if let Some(k) = g.waiting.iter().position(|c| c.id == id) {
+                g.waiting.remove(k);
+                self.finished.push((id, Vec::new()));
+                return true;
+            }
+        }
         if let Some(pos) = self.pending.iter().position(|p| p.id == id) {
             self.pending.remove(pos);
             self.finished.push((id, Vec::new()));
@@ -715,7 +917,7 @@ impl Scheduler {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.pending.is_empty() && self.live.is_empty()
+        self.pending.is_empty() && self.live.is_empty() && self.groups.iter().all(|g| g.waiting.is_empty())
     }
 
     /// Tokens generated so far for `id`, if it is live.
@@ -725,20 +927,30 @@ impl Scheduler {
 
     /// Whether `id` is still queued or running.
     pub fn is_active(&self, id: u64) -> bool {
-        self.pending.iter().any(|p| p.id == id) || self.live.iter().any(|l| l.id == id)
+        self.pending.iter().any(|p| p.id == id)
+            || self.live.iter().any(|l| l.id == id)
+            || self.groups.iter().any(|g| g.waiting.iter().any(|c| c.id == id))
     }
 
-    /// How many requests are queued or running.
+    /// How many requests (choices) are queued or running.
     pub fn active(&self) -> usize {
-        self.pending.len() + self.live.len()
+        self.pending.len() + self.live.len() + self.groups.iter().map(|g| g.waiting.len()).sum::<usize>()
     }
 
-    /// How many requests are queued, waiting for a slot.
+    /// How many requests are queued, waiting for a slot.  An `n > 1`
+    /// request counts once: the choices after the first that wait for their
+    /// fork (before or after the prompt is consumed) are not counted.
     pub fn waiting(&self) -> usize {
         self.pending.len()
     }
 
-    /// How many requests hold a slot (prefilling or decoding).
+    /// Choices of `n > 1` requests that have not started yet (not in
+    /// [`Scheduler::waiting`]).
+    pub fn waiting_choices(&self) -> usize {
+        self.groups.iter().map(|g| g.waiting.len()).sum()
+    }
+
+    /// How many requests (choices) hold a slot (prefilling or decoding).
     pub fn running(&self) -> usize {
         self.live.len()
     }
@@ -765,6 +977,11 @@ impl Scheduler {
     fn step_inner(&mut self) -> Result<StepReport, String> {
         let mut report = StepReport::default();
         self.flush_sync();
+        if !self.groups.is_empty() {
+            self.end_orphans(&mut report);
+            // choices waiting for their fork go before any queued request
+            self.admit_forks(&mut report)?;
+        }
         if self.pending.is_empty() && self.live.is_empty() {
             return Ok(report);
         }
@@ -836,6 +1053,7 @@ impl Scheduler {
                 }
                 None => (self.engine.new_sequence()?, 0),
             };
+            self.slot_taken(slot, None);
             cuts.retain(|&(c, _)| c > cached && c < cached + tokens.len() + 1);
             cuts.sort_by_key(|c| c.0);
             cuts.dedup_by_key(|c| c.0);
@@ -862,6 +1080,7 @@ impl Scheduler {
                 cuts,
                 calls,
                 prompt_logits: p.prompt_logits,
+                cached,
             });
             if let Some(l) = self.live.last_mut() {
                 if cached > 0 {
@@ -1114,7 +1333,14 @@ impl Scheduler {
             }
             off += rows;
         }
+        // `n > 1`: the parents whose prompt ends with this call fork once it
+        // has run; their row is kept before their own sampler touches it
+        let fork_due: Vec<u64> = self.groups.iter().filter(|g| g.point.is_none()).map(|g| g.parent).collect();
+        let mut forks: Vec<(usize, Vec<f32>, f32, usize, usize)> = Vec::new();
+        let mut call_off = 0usize;
         for (k, &(i, rows, sample)) in plan.iter().enumerate() {
+            let off_k = call_off;
+            call_off += rows;
             if rows == 1 {
                 report.decoding += 1;
             } else {
@@ -1131,6 +1357,9 @@ impl Scheduler {
             }
             let row = &mut logits[k * vocab..(k + 1) * vocab];
             let seq = &mut self.live[i];
+            if seq.generated.is_empty() && fork_due.contains(&seq.id) {
+                forks.push((i, row.to_vec(), seq.hi_share, off_k, rows));
+            }
             let (tok, _) = seq.commit(row, eos);
             report.emitted.push((seq.id, tok));
         }
@@ -1167,12 +1396,317 @@ impl Scheduler {
                         None
                     };
                     let calls = if pc.recording() { seq.calls.clone() } else { Vec::new() };
-                    pc.owe(Owed { slot: seq.slot, id: seq.id, pos, kind, head_next, tokens: seq.fed.clone(), calls });
+                    pc.owe(Owed { slot: seq.slot, id: seq.id, pos, kind, head_next, tokens: seq.fed.clone(), calls, also: Vec::new() });
                 }
                 seq.cuts.retain(|c| c.0 > pos);
             }
         }
+        for (i, row, hi_share, off, rows) in forks {
+            self.fork_now(i, row, hi_share, &tokens[off..off + rows], report)?;
+        }
         Ok(())
+    }
+
+    // ---- forking (`n > 1`, see the module docs) ---------------------------
+
+    /// `live[i]`, a parent, has just consumed its prompt in a call whose
+    /// rows for it were `call` and whose last logits row was `row`: start
+    /// every waiting choice that finds a free slot as a copy of it, and have
+    /// the state saved for the rest.
+    fn fork_now(&mut self, i: usize, row: Vec<f32>, hi_share: f32, call: &[u32], report: &mut StepReport) -> Result<(), String> {
+        let (pid, pslot, head_synced, via_cache, cached) = {
+            let p = &self.live[i];
+            (p.id, p.slot, p.head_synced, p.via_cache, p.cached)
+        };
+        let Some(gi) = self.groups.iter().position(|g| g.parent == pid) else {
+            return Ok(());
+        };
+        let pos = self.engine.state.seq_len[pslot];
+        let p = &self.live[i];
+        self.groups[gi].point = Some(ForkPoint {
+            pos,
+            row,
+            parent_slot: pslot,
+            hi_share,
+            via_cache,
+            fed: if via_cache { p.fed.clone() } else { Vec::new() },
+            calls: p.calls.clone(),
+            cached,
+            ngram_ctx: self.engine.state.ngram_ctx[pslot].clone(),
+            row_slots: vec![pslot],
+            snap_due: false,
+            snap: None,
+        });
+        while !self.groups[gi].waiting.is_empty() {
+            let Some(dst) = self.fork_slot(&[]) else { break };
+            let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
+            if self.fork_fault == ForkFault::SkipRunning {
+                self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
+                let head = self.engine.mtp.as_ref().map_or(0, |m| m.rows[pslot].min(pos));
+                self.engine.copy_prefix(pslot, dst, pos, head)?;
+                let e = &mut self.engine;
+                e.state.seq_len[dst] = pos;
+                e.state.ngram_ctx[dst] = e.state.ngram_ctx[pslot].clone();
+                if let Some(m) = e.mtp.as_mut() {
+                    m.rows[dst] = m.rows[pslot];
+                }
+                e.last_rows[dst] = e.last_rows[pslot];
+                e.last_off[dst] = e.last_off[pslot];
+            } else {
+                self.engine.fork_sequence(pslot, dst)?;
+            }
+            self.started(gi, child, dst, pslot, false, Some(call), head_synced, report);
+        }
+        if !self.groups[gi].waiting.is_empty() {
+            // saved once the head fill this call owes has run (the next
+            // flush), so a waiting choice starts with the head in step
+            if let Some(pt) = self.groups[gi].point.as_mut() {
+                pt.snap_due = true;
+            }
+        } else {
+            self.groups.remove(gi);
+        }
+        Ok(())
+    }
+
+    /// A free slot for a choice: one of `prefer` (its rows are already
+    /// there), else an empty one, else the least recently used.
+    fn fork_slot(&self, prefer: &[usize]) -> Option<usize> {
+        let free: Vec<usize> = (0..self.engine.state.slots).filter(|&s| !self.engine.state.in_use[s]).collect();
+        if let Some(&s) = free.iter().find(|s| prefer.contains(s)) {
+            return Some(s);
+        }
+        match self.prefix.as_ref() {
+            Some(pc) => pc.victim(&free),
+            None => free.first().copied(),
+        }
+    }
+
+    /// `slot` was claimed for a request (by group `by`, if it is a choice):
+    /// any other group's rows there are gone.
+    fn slot_taken(&mut self, slot: usize, by: Option<usize>) {
+        for (k, g) in self.groups.iter_mut().enumerate() {
+            if let Some(pt) = g.point.as_mut() {
+                if by == Some(k) {
+                    if !pt.row_slots.contains(&slot) {
+                        pt.row_slots.push(slot);
+                    }
+                } else {
+                    pt.row_slots.retain(|&s| s != slot);
+                }
+            }
+        }
+    }
+
+    /// Choice `child` of group `gi` now holds the fork point's state in
+    /// `slot` (rows from `from`): make it a live sequence and sample its
+    /// first token from the kept row.  `call`: the parent's rows of the call
+    /// that ended the prompt, whose head fill the choice owes too (a choice
+    /// forked at once); `None` for one restored later, whose head is in step
+    /// as the snapshot left it.
+    #[allow(clippy::too_many_arguments)]
+    fn started(
+        &mut self,
+        gi: usize,
+        child: ForkChild,
+        slot: usize,
+        from: usize,
+        deferred: bool,
+        call: Option<&[u32]>,
+        head_synced: bool,
+        report: &mut StepReport,
+    ) {
+        self.slot_taken(slot, Some(gi));
+        let eos = self.engine.eos() as u32;
+        let g = &self.groups[gi];
+        let pt = g.point.as_ref().expect("a fork point");
+        if let Some(pc) = self.prefix.as_mut().filter(|_| pt.via_cache) {
+            pc.fork((from != slot).then_some(from), slot, child.id, &pt.fed, pt.pos, &pt.calls);
+        }
+        if let Some(log) = self.fork_log.as_mut() {
+            log.push(ForkInfo { id: child.id, parent: g.parent, slot, from, deferred, pos: pt.pos });
+        }
+        let mut l = Live {
+            id: child.id,
+            slot,
+            remaining: Vec::new(),
+            generated: Vec::new(),
+            max_new_tokens: child.max_new_tokens,
+            finished: false,
+            finish: None,
+            hooks: child.hooks,
+            images: VecDeque::new(),
+            runs: VecDeque::new(),
+            prompt_len: pt.pos,
+            head_synced,
+            hi_share: pt.hi_share,
+            via_cache: pt.via_cache,
+            fed: pt.fed.clone(),
+            cuts: Vec::new(),
+            calls: pt.calls.clone(),
+            prompt_logits: false,
+            cached: pt.cached,
+        };
+        if let Some(h) = l.hooks.as_mut() {
+            h.on_admit(pt.cached);
+        }
+        let mut row = pt.row.clone();
+        let (tok, done) = l.commit(&mut row, eos);
+        report.emitted.push((l.id, tok));
+        if let Some(call) = call {
+            if l.head_synced && (!done || l.via_cache) {
+                self.pending_sync.push((l.id, slot, call.to_vec(), tok));
+            }
+        }
+        self.live.push(l);
+    }
+
+    /// Start the choices that wait for a slot, from the saved state.
+    fn admit_forks(&mut self, report: &mut StepReport) -> Result<(), String> {
+        let mut gi = 0;
+        while gi < self.groups.len() {
+            let ready = self.groups[gi].point.as_ref().is_some_and(|p| !p.snap_due);
+            if !ready {
+                gi += 1;
+                continue;
+            }
+            while !self.groups[gi].waiting.is_empty() {
+                let pt = self.groups[gi].point.as_ref().expect("ready");
+                if pt.snap.is_none() || pt.row_slots.is_empty() {
+                    let why = if pt.snap.is_none() { "the state at the end of the prompt could not be saved" } else { "no slot holds the prompt's rows" };
+                    self.fork_fallback(gi, why);
+                    break;
+                }
+                let prefer = pt.row_slots.clone();
+                let Some(dst) = self.fork_slot(&prefer) else { break };
+                let other = prefer.iter().copied().find(|&s| s != dst);
+                let src = match other {
+                    Some(o) if self.fork_copy || !prefer.contains(&dst) => o,
+                    _ => dst,
+                };
+                let (pos, mtp_rows) = (pt.pos, pt.snap.as_ref().map_or(0, |s| s.mtp_rows));
+                self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
+                let r = self.restore_fork(gi, src, dst);
+                if let Err(e) = r {
+                    self.engine.free_sequence(dst);
+                    return Err(e);
+                }
+                let head = self.spec_k > 0 && self.engine.dflash.is_none() && self.engine.mtp.is_some() && mtp_rows == pos;
+                let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
+                self.started(gi, child, dst, src, true, None, head, report);
+            }
+            if self.groups[gi].waiting.is_empty() {
+                // the saved state is freed with the group
+                self.groups.remove(gi);
+            } else {
+                gi += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the claimed slot `dst` group `gi`'s state at its fork point:
+    /// the positional rows from `src` (unless `src == dst`), the saved
+    /// running state, and the host bookkeeping.
+    fn restore_fork(&mut self, gi: usize, src: usize, dst: usize) -> Result<(), String> {
+        let pt = self.groups[gi].point.as_ref().expect("a fork point");
+        let snap = pt.snap.as_ref().expect("a saved state");
+        let pos = pt.pos;
+        if src != dst {
+            self.engine.copy_prefix(src, dst, pos, snap.mtp_rows.min(pos))?;
+        }
+        if self.fork_fault != ForkFault::SkipRestore {
+            self.engine.prefix_restore(dst, &snap.buf, 0, 0)?;
+        }
+        let e = &mut self.engine;
+        e.state.seq_len[dst] = pos;
+        e.state.ngram_ctx[dst] = pt.ngram_ctx.clone();
+        if let Some(m) = e.mtp.as_mut() {
+            m.rows[dst] = snap.mtp_rows;
+        }
+        e.prefix_cut(dst, pos);
+        Ok(())
+    }
+
+    /// The waiting choices of group `gi` cannot be restored: queue them as
+    /// requests of their own, ahead of the queue (each prefills the prompt,
+    /// or resumes it from the prefix cache).  Never expected; logged.
+    fn fork_fallback(&mut self, gi: usize, why: &str) {
+        let g = &mut self.groups[gi];
+        eprintln!("[tenyak] n > 1: {} choices of request {} prefill the prompt themselves ({why})", g.waiting.len(), g.parent);
+        for c in g.waiting.drain(..).rev() {
+            self.pending.push_front(Pending {
+                id: c.id,
+                tokens: g.tokens.clone(),
+                max_new_tokens: c.max_new_tokens,
+                images: Vec::new(),
+                runs: VecDeque::new(),
+                hooks: c.hooks,
+                splits: Vec::new(),
+                cold: false,
+                cache_points: g.cache_points.clone(),
+                waited: false,
+                prompt_logits: false,
+            });
+        }
+    }
+
+    /// Save the running state of the groups whose choices wait for a slot
+    /// (after the head fill of the call that ended their prompt).
+    fn save_fork_points(&mut self) {
+        for g in &mut self.groups {
+            let Some(pt) = g.point.as_mut() else { continue };
+            if !pt.snap_due {
+                continue;
+            }
+            pt.snap_due = false;
+            if g.waiting.is_empty() {
+                continue;
+            }
+            let bytes = self.engine.prefix_snapshot_bytes();
+            let saved = tenyak_cuda::DeviceBuf::new(bytes)
+                .map_err(|e| format!("{bytes} bytes: cuda {e}"))
+                .and_then(|buf| self.engine.prefix_save(pt.parent_slot, &buf, 0).map(|_| buf));
+            match saved {
+                Ok(buf) => {
+                    let mtp_rows = self.engine.mtp.as_ref().map_or(0, |m| m.rows[pt.parent_slot]);
+                    pt.snap = Some(ForkSnap { buf, mtp_rows });
+                }
+                Err(e) => eprintln!("[tenyak] n > 1: saving the state at the end of request {}'s prompt failed ({e})", g.parent),
+            }
+        }
+    }
+
+    /// The choices whose first choice ended before its prompt was consumed
+    /// (cancelled, `max_new_tokens` 0, a dry run) end with it: `reason`,
+    /// no tokens.  `parent` gone with no reason given: cancelled while
+    /// queued.
+    fn end_children(&mut self, parent: u64, reason: FinishReason, report: &mut StepReport) {
+        let Some(gi) = self.groups.iter().position(|g| g.parent == parent && g.point.is_none()) else {
+            return;
+        };
+        let g = self.groups.remove(gi);
+        for mut c in g.waiting {
+            report.finished.push(c.id);
+            if let Some(h) = c.hooks.as_mut() {
+                h.on_finish(&[], reason);
+            }
+            self.finished.push((c.id, Vec::new()));
+        }
+    }
+
+    /// Groups whose first choice is gone without having forked.
+    fn end_orphans(&mut self, report: &mut StepReport) {
+        let orphans: Vec<u64> = self
+            .groups
+            .iter()
+            .filter(|g| g.point.is_none())
+            .map(|g| g.parent)
+            .filter(|&p| !self.pending.iter().any(|q| q.id == p) && !self.live.iter().any(|l| l.id == p))
+            .collect();
+        for p in orphans {
+            self.end_children(p, FinishReason::Cancelled, report);
+        }
     }
 
     /// Run the head fill the last call left owed (see `pending_sync`).  Must
@@ -1208,6 +1742,9 @@ impl Scheduler {
         }
         if let Some(pc) = self.prefix.as_mut() {
             pc.take_owed(&self.engine);
+        }
+        if !self.groups.is_empty() {
+            self.save_fork_points();
         }
     }
 
@@ -1444,10 +1981,14 @@ impl Scheduler {
                     None => self.engine.free_sequence(seq.slot),
                 }
                 report.finished.push(seq.id);
+                let reason = seq.finish.unwrap_or(FinishReason::Length);
                 if let Some(h) = seq.hooks.as_mut() {
-                    h.on_finish(&seq.generated, seq.finish.unwrap_or(FinishReason::Length));
+                    h.on_finish(&seq.generated, reason);
                 }
                 self.finished.push((seq.id, seq.generated));
+                if !self.groups.is_empty() {
+                    self.end_children(seq.id, reason, report);
+                }
             } else {
                 i += 1;
             }

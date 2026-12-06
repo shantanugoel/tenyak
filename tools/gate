@@ -8,7 +8,7 @@
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
 
 Stages
-  fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck; forwardcheck on both the
+  fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
            the bf16 ones on dequantised weights), unit tests, logprobcheck (prompt
@@ -28,7 +28,10 @@ Stages
            logit drift bound; logprobs under MTP / DFlash2 bit-identical to
            plain), prefixcheck (prefix-cache
            hits bit-identical to cold runs split alike, speculation after
-           hits == plain, MTP and DFlash2), visioncheck, visionfwd,
+           hits == plain, MTP and DFlash2), forkcheck (n > 1: every forked
+           choice bit-identical to its own request split alike, waiting
+           choices restored, MTP / DFlash2 == plain, two negative controls),
+           visioncheck, visionfwd,
            mmcheck against HF bf16 (image prompt; logit drift bounded) and
            mmcheck --spec (speculation after images, MTP and DFlash2), and the same
            for a video prompt (rotary rows exact, logit drift under the image
@@ -172,6 +175,8 @@ class Gate:
         self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
         self.expect("fast", "prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
                     detail_re=r"^(\d+ hits checked against cold references)$")
+        self.expect("fast", "forkcheck tiny", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
+                    detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
         self.expect("fast", "logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", "refdata/tiny-tokenizer",
                     "--golden", "tools/oracle/goldens/tiny-bf16"], r"logprobcheck: PASS",
                     detail_re=r"^ok   (MTP k=3: .*)$")
@@ -224,6 +229,8 @@ class Gate:
                         real=True, detail_re=r"^ok   (forward_seq301: vs HF log_softmax: within .*?,.*?\d+ positions|.*bit-identical to plain decoding: identical.*)")
         self.expect("correct", "prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
                     env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
+        self.expect("correct", "forkcheck", [f"{T}/forkcheck", M], r"forkcheck: PASS",
+                    env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(DFlash2: .*)$")
         self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
                                                "--capture-blocks", "0,6,13,20,26", "--neg-control"], r"^PASS$", real=True,
                     detail_re=r"rejected \(ok\)")

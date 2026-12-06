@@ -28,6 +28,7 @@ Qwen4-35B-A3B, BF16, DGX Spark. Decode is one stream unless it says otherwise:
 | prefill, 8k / 32k / 64k / 128k context | **5,404 / 5,543 / 5,347 / 4,981 tok/s** |
 | next chat turn, prefix cache (server default), 8k / 32k / 64k history | **0.30 / 0.33 / 0.30 s** to first token (1.6 / 6.0 / 13.1 s without) |
 | a new conversation sharing a 4k / 16k / 64k system prompt with another slot's | **0.32 s** to first token (0.93 / 3.3 / 13.3 s without) |
+| `n: 4` on a 16k prompt (one prefill, forked) | **2.92 s** to all four first tokens (n=1: 2.89 s; four requests: 11.6 s) |
 | cold start to all 67.7 GiB of weights resident | **9.7 s** (first reply to a short prompt: 3.7 s) |
 | warm start with `tenyak-hold` running | **1.6 s** |
 

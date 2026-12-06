@@ -331,6 +331,7 @@ re-runs it must copy `q` first.
 | `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
 | `TENYAK_DFLASH=models/dflash2 schedcheck <real> --spec-only` | PASS: MTP k=1/3/7 and DFlash2, greedy and sampled, identical to plain decoding |
 | `prefixcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: prefix-cache hits (in place and copied between slots) bit-identical to cold runs split alike, copies from decoding slots change nothing, negative controls caught, speculation after hits == plain |
+| `forkcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: every choice of `n = 4` / `n = 6` on 4 slots bit-identical to its own request split alike, negative controls caught, MTP and DFlash2 == plain |
 | `forwardcheck` tiny, un-injected | 68/68 |
 | `forwardcheck` real 40-layer, un-injected | 653/653 |
 | `mtpcheck` tiny / real | 23/23 each |

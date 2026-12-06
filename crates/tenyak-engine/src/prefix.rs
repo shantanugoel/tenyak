@@ -319,6 +319,10 @@ pub(crate) struct Owed {
     pub tokens: Vec<u32>,
     /// The call ends so far (with `record_calls`).
     pub calls: Vec<usize>,
+    /// `(slot, request)` of the sequences forked from `slot` at or after
+    /// `pos` before the snapshot was taken (`n > 1`): their rows `[0, pos)`
+    /// are `slot`'s, so they hold it too.
+    pub also: Vec<(usize, u64)>,
 }
 
 /// What a slot holds, for checks.
@@ -580,6 +584,12 @@ impl PrefixCache {
         self.snaps[i].holders.iter().enumerate().any(|(s, &h)| h && !engine.state.in_use[s])
     }
 
+    /// The free slot (of `free`) a new sequence that reuses nothing should
+    /// take: an empty one, else the least recently used (a miss's rule).
+    pub(crate) fn victim(&self, free: &[usize]) -> Option<usize> {
+        free.iter().copied().min_by_key(|&s| (self.entries[s].valid, self.entries[s].last_used))
+    }
+
     /// The resume point `prompt` would get if it were admitted now.
     pub(crate) fn peek(&self, engine: &Engine, prompt: &[u32]) -> usize {
         let limit = resume_limit(engine, prompt);
@@ -820,6 +830,12 @@ impl PrefixCache {
         let head_next = o.head_next.filter(|_| engine.mtp.is_some() && mtp_rows == o.pos);
         let mut holders = vec![false; self.entries.len()];
         holders[o.slot] = true;
+        for &(c, id) in &o.also {
+            let e = &self.entries[c];
+            if e.owner == id && !e.tainted && engine.state.seq_len[c] >= o.pos {
+                holders[c] = true;
+            }
+        }
         self.snaps.push(Snap {
             uid: self.clock,
             pos: o.pos,
@@ -872,6 +888,37 @@ impl PrefixCache {
         e.tainted = false;
         if record {
             e.calls = calls;
+        }
+    }
+
+    /// Request `id` starts in `dst` as a fork of the sequence `src` ran at
+    /// `pos` (`n > 1`, see [`crate::Scheduler::submit_n`]): `dst`'s rows
+    /// `[0, pos)` were just copied from `src` (`Some`), or are already the
+    /// same ones (`None`: `dst` held another sequence of the same fork).  The
+    /// slot then holds the snapshots at or before `pos` its rows were taken
+    /// against, including any `src` still owes; nothing is counted as a
+    /// hit or a miss (the request was admitted once).
+    pub(crate) fn fork(&mut self, src: Option<usize>, dst: usize, id: u64, prompt: &[u32], pos: usize, calls: &[usize]) {
+        self.clock += 1;
+        if let Some(src) = src {
+            self.unhold(dst, 0);
+            for s in self.snaps.iter_mut() {
+                if s.holders[src] && s.pos <= pos {
+                    s.holders[dst] = true;
+                }
+            }
+            for o in self.owed.iter_mut() {
+                if o.slot == src && o.pos <= pos {
+                    o.also.push((dst, id));
+                }
+            }
+        }
+        self.begin(dst, id, pos);
+        let record = self.record_calls;
+        let e = &mut self.entries[dst];
+        e.tokens = prompt[..pos].to_vec();
+        if record {
+            e.calls = calls.iter().copied().filter(|&c| c <= pos).collect();
         }
     }
 
@@ -1077,7 +1124,9 @@ impl Engine {
         if r.is_err() {
             self.free_sequence(dst);
         }
+        // a head fill `src` owes reads the last forward's rows of `src`
         self.last_rows[dst] = self.last_rows[src];
+        self.last_off[dst] = self.last_off[src];
         r
     }
 

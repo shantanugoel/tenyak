@@ -82,9 +82,11 @@ weights are mapped; the first token also pays the cold weight stream.
 ### Endpoints
 
 * `GET /health` — `{status, model, max_queue, active_requests,
-  running_requests, waiting_requests, steps, rows, failed_requests,
+  running_requests, waiting_requests, waiting_choices, steps, rows, failed_requests,
   prefix_cache: {enabled, hits, misses, cached_tokens, prompt_tokens, copies,
-  copied_tokens, waits}}` (`active` = running + waiting; `copies`: hits whose
+  copied_tokens, waits}}` (`active` = running + waiting; `waiting_choices`:
+  choices of `n > 1` requests waiting for a slot, not in `waiting_requests`;
+  `copies`: hits whose
   state was copied from another slot, included in `hits`; `waits`: requests
   that waited for a running prefill to reach a cache point they share).
   `status` is `ok` (200), or `draining` with a 503 once a shutdown has begun
@@ -112,7 +114,8 @@ ends where it starts, streamed or not), `stop_token_ids`, `include_stop_str_in_o
 `tool_choice` (`none`, `auto`, `required`, a named function),
 `parallel_tool_calls`, `response_format` (`text`, `json_object`,
 `json_schema`; see "Structured outputs"), `logprobs`, `top_logprobs`,
-`prompt_logprobs`, `echo`, `logit_bias` (see "Logprobs"), `model`.  Filters apply in vLLM's order: penalties, temperature, then
+`prompt_logprobs`, `echo`, `logit_bias` (see "Logprobs"), `n` (see
+"Several choices"), `model`.  Filters apply in vLLM's order: penalties, temperature, then
 `min_p` and `top_k`, then `top_p` over what is left.
 
 Thinking: `reasoning_effort` (`xhigh`, `high`, `low`, `off`; `none`,
@@ -137,7 +140,7 @@ carries `prompt_tokens_details.cached_tokens`: the prompt tokens the prefix
 cache reused.  Every response also carries llama.cpp's `timings` (below).
 
 Refused with a 400 rather than silently ignored, because they change the
-output: `n != 1`, more than 20 logprobs, `top_logprobs` without `logprobs:
+output: `n` outside 1..16, `best_of` other than `n`, more than 20 logprobs, `top_logprobs` without `logprobs:
 true`, a `logit_bias` id outside the vocabulary or bias outside [-100, 100],
 `max_tokens: 0` without `echo` or `prompt_logprobs`, a
 `response_format` type other than `text` / `json_object` / `json_schema`, a
@@ -334,6 +337,52 @@ open, since a tokenize request can make the server fetch and decode media.)
   `Vary: Origin`, or `*`) and `Access-Control-Expose-Headers: Retry-After`.
   Without the flag no CORS header is sent and `OPTIONS` is not answered.
 
+### Several choices (`n`)
+
+`n` (1 to 16) on `/v1/chat/completions` and `/v1/completions` prefills the
+prompt once and copies the result into `n - 1` more slots: the KV rows, the
+pooled indexer keys, the recurrent state, the MTP head's rows and the DFlash2
+ring.  Each copy then decodes on its own, with its own sampler, stop
+strings, grammar (`response_format`, strict tools), tool-call parsing,
+logprobs and `finish_reason`.  With a `seed`, choice `i` samples with
+`seed + i`, so it is the response an `n: 1` request with `seed + i` gets
+(the same tokens: `forkcheck` holds every logits row to that, bit for bit,
+when the prompt is split alike); without one each choice draws its own
+random seed.  Greedy choices are identical.  `best_of` is accepted only
+equal to `n`: ranking choices is not implemented.
+
+* **Fewer free slots than `n`.** The choices that do not fit wait and start
+  from the state at the end of the prompt, saved when it was prefilled, as
+  slots free up (in a slot that still holds the prompt's rows, or with the
+  rows copied from one that does); they go before other queued requests.
+  `n` larger than `--slots` works.  The saved state is held by the request,
+  not the prefix cache, so nothing evicts it.
+* **Response.** `choices[0..n]`, each with its `index`.  A stream sends a
+  role chunk per index, then each choice's deltas as they come, interleaved
+  by `index`, and a finish chunk per choice; the last finish chunk carries
+  `usage` and `timings`.  `/v1/completions` with a list of prompts gives
+  `prompts × n` choices, choice `i` of prompt `p` at index `p * n + i`.
+  `echo` and `prompt_logprobs` go on every choice, computed once.
+* **Usage and timings.** `usage.prompt_tokens` counts the prompt once,
+  `completion_tokens` sums the choices.  In `timings` the prompt fields are
+  the prefill's, `predicted_n` and the draft counts are summed, and
+  `predicted_ms` runs from the first choice's first token to the last
+  token of any choice.
+* **`/metrics`.** Each choice is a finished request: it counts in
+  `vllm:request_success_total` (with its own `finished_reason`) and in the
+  latency and `request_generation_tokens` histograms.  The prompt counts
+  once: in `vllm:prompt_tokens_total`, `vllm:request_prompt_tokens` and the
+  prefix-cache counters.  `vllm:num_requests_running` counts slots in use.
+* **Queue, timeout, hang-up, shutdown.** `--max-queue` and
+  `waiting_requests` / `vllm:num_requests_waiting` count the request once;
+  its choices waiting for a slot are in `/health`'s `waiting_choices`.  The
+  deadline, a client hang-up and a shutdown end every choice: a stream gets
+  one timeout error event once all have ended (counting all their tokens),
+  or an `abort` finish chunk per choice on shutdown.
+* **Not forked.** A prompt with images or video is prefilled once per
+  choice (the copy does not carry the image rows' positions).  The Anthropic
+  and OpenAI Responses APIs have no `n`.
+
 ### Logprobs
 
 * **Chat**: `logprobs: true` and `top_logprobs` (0..20).  The choice carries
@@ -528,7 +577,7 @@ built for vLLM work unchanged; every sample has a `model_name` label (the
 
 | metric | type | meaning |
 |---|---|---|
-| `vllm:num_requests_running`, `vllm:num_requests_waiting` | gauge | requests holding a slot; queued for one |
+| `vllm:num_requests_running`, `vllm:num_requests_waiting` | gauge | requests holding a slot (each choice of an `n > 1` request in its own); queued for one (an `n > 1` request once) |
 | `vllm:kv_cache_usage_perc` | gauge | positions held by running requests over `slots × max_len` (0..1, as vLLM); an idle slot kept for the prefix cache counts as free |
 | `tenyak:prefix_cache_snapshot_usage_perc` | gauge | prefix-cache snapshots held over `slots × --prefix-checkpoints` (0..1) |
 | `tenyak:prefix_cache_copies_total` | counter | prefix-cache hits whose state was copied from another slot (requests; their tokens are in `vllm:prefix_cache_hits_total`) |
@@ -586,7 +635,11 @@ inside the embedding table, and the control-token paths are covered instead by
 runs it under the GPU lease) drives the whole surface over HTTP on
 `tools/oracle/tiny-model-mtp`: every endpoint and the ways each must fail,
 streaming, keep-alive, a client hanging up mid-stream (the engine stops
-stepping), timings and `/metrics`, structured outputs and logprobs, then
+stepping), timings and `/metrics`, structured outputs and logprobs, `n > 1`
+(each choice equal to the `n: 1` request with `seed + i`, one more choice
+than slots, streams by index, usage and `/metrics` counting the prompt once,
+a grammar per choice; on a server of its own a hang-up, the deadline and
+`SIGTERM` ending every choice), then
 servers of their own for `/tokenize` (counts equal to the chat and
 completions endpoints' `prompt_tokens` under tools and thinking options),
 `--max-queue` (a 429 while `/health` and `/metrics` show the queue full;
@@ -692,7 +745,7 @@ mis-splicing.
 ## What is not here
 
 * GIF and WebP images are refused.
-* No `n > 1`; structured output on chat completions, `/v1/messages` and
+* No `best_of` ranking (`best_of` must equal `n`); structured output on chat completions, `/v1/messages` and
   `/v1/responses` only (not `/v1/completions`), and no regex / Lark grammars or
   structural tags in requests.
 * No chunked *request* bodies, no TLS, no HTTP/2 — this is a local server.

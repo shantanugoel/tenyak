@@ -128,6 +128,9 @@ def main():
             run_stream_tail(base)
             run_messages_tiny(base)
             run_responses_tiny(base)
+            run_n_tiny(base)
+        else:
+            run_n(base)
     finally:
         srv.terminate()
         code = srv.wait(30)
@@ -1298,7 +1301,9 @@ def run_basics_tiny(base):
     check("basics: completions, text prompt", s == 200 and r["usage"]["prompt_tokens"] == 5, str(s))
     png = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
     for name, want, path, body in [
-        ("n=2", 400, "/v1/chat/completions", {"messages": hi, "n": 2}),
+        ("n=17 (above the cap of 16)", 400, "/v1/chat/completions", {"messages": hi, "n": 17}),
+        ("n=0", 400, "/v1/chat/completions", {"messages": hi, "n": 0}),
+        ("best_of other than n", 400, "/v1/completions", {"prompt": "hi", "n": 2, "best_of": 3}),
         ("top_logprobs without logprobs", 400, "/v1/chat/completions", {"messages": hi, "top_logprobs": 2}),
         ("an image without a vision tower", 501, "/v1/chat/completions", {"messages": user("what is this", png)}),
         ("a remote image without a vision tower (nothing fetched)", 501, "/v1/chat/completions",
@@ -1608,6 +1613,161 @@ def run_tokenize(base, max_len):
         check(f"{path} needs the API key when one is set", s == 401, str(s))
 
 
+# ---- n > 1 -----------------------------------------------------------------------
+
+def choice_tokens(c):
+    return [e["token"] for e in (c.get("logprobs") or {}).get("content") or []]
+
+
+def by_index(chunks):
+    """A chat stream's chunks per choice index: {index: [choice, ...]}"""
+    out = {}
+    for c in chunks:
+        for ch in c.get("choices") or []:
+            out.setdefault(ch["index"], []).append(ch)
+    return out
+
+
+def run_n_tiny(base):
+    """n > 1 on the tiny server (2 slots, so a third choice waits): one
+    prefill, n choices, each the same as an n=1 request with seed + i."""
+    q = user("tell me something")
+    body = {"messages": q, "max_tokens": 12, "temperature": 1.0, "top_k": -1, "top_p": 1.0, "logprobs": True}
+    m0 = parse_metrics(scrape(base)[2])
+    s, r = call(base, "/v1/chat/completions", {**body, "n": 3, "seed": 40})
+    m1 = parse_metrics(scrape(base)[2])
+    ch = r.get("choices", []) if s == 200 else []
+    toks = [choice_tokens(c) for c in ch]
+    u = r.get("usage", {}) if s == 200 else {}
+    check("n=3: three choices, indices 0..2, each with its own finish_reason and logprobs",
+          [c["index"] for c in ch] == [0, 1, 2] and all(c["finish_reason"] == "length" and len(t) == 12 for c, t in zip(ch, toks)),
+          json.dumps(r)[:300])
+    check("n=3: usage counts the prompt once and sums the completions",
+          u.get("completion_tokens") == sum(map(len, toks)) and u.get("total_tokens") == u.get("prompt_tokens", 0) + 36,
+          json.dumps(u))
+    t = r.get("timings", {})
+    check("n=3: timings: one prompt, predicted_n summed",
+          t.get("prompt_n", -1) + t.get("cache_n", 0) == u.get("prompt_tokens") and t.get("predicted_n") == 36
+          and t.get("predicted_ms", 0) > 0, json.dumps(t))
+    d = lambda name, **kw: val(m1, name, **kw) - val(m0, name, **kw)
+    check("n=3: /metrics: 3 finished requests, 3 TTFTs, the prompt counted once, 36 generated tokens",
+          d("vllm:request_success_total", finished_reason="length") == 3
+          and d("vllm:time_to_first_token_seconds_count") == 3 and d("vllm:e2e_request_latency_seconds_count") == 3
+          and d("vllm:request_generation_tokens_count") == 3 and d("vllm:request_prompt_tokens_count") == 1
+          and d("vllm:prompt_tokens_total") == u.get("prompt_tokens") and d("vllm:generation_tokens_total") == 36,
+          f"success +{d('vllm:request_success_total'):g}, ttft +{d('vllm:time_to_first_token_seconds_count'):g}, "
+          f"prompt tokens +{d('vllm:prompt_tokens_total'):g}, request_prompt_tokens +{d('vllm:request_prompt_tokens_count'):g}, "
+          f"generated +{d('vllm:generation_tokens_total'):g}")
+    check("n=3: the choices differ (seeds 40, 41, 42)", len({tuple(x) for x in toks}) == 3, str(toks)[:300])
+    refs = []
+    for i in range(3):
+        s2, r2 = call(base, "/v1/chat/completions", {**body, "seed": 40 + i})
+        refs.append(choice_tokens(r2["choices"][0]) if s2 == 200 else None)
+    check("n=3: choice i is token for token the n=1 request with seed 40 + i (choice 2 waited for a slot)",
+          toks == refs, f"{toks} vs {refs}"[:400])
+    s, r2 = call(base, "/v1/chat/completions", {**body, "n": 3, "seed": 40})
+    check("n=3 with a seed is reproducible", s == 200 and [choice_tokens(c) for c in r2["choices"]] == toks)
+    s, r2 = call(base, "/v1/chat/completions", {**body, "n": 3})
+    un = [choice_tokens(c) for c in r2.get("choices", [])] if s == 200 else []
+    check("n=3 without a seed: three different choices", len(un) == 3 and len({tuple(x) for x in un}) == 3, str(un)[:200])
+    s, r2 = call(base, "/v1/chat/completions", {**body, "n": 2, "temperature": 0})
+    g = [choice_tokens(c) for c in r2.get("choices", [])] if s == 200 else []
+    check("greedy n=2: two identical choices", len(g) == 2 and g[0] == g[1] and len(g[0]) == 12, str(g)[:200])
+
+    # ---- streamed ----
+    s, chunks = call(base, "/v1/chat/completions", {**body, "n": 3, "seed": 40, "stream": True,
+                                                    "stream_options": {"include_usage": True}}, stream=True)
+    per = by_index(chunks) if s == 200 else {}
+    fins = finish_chunks(chunks) if s == 200 else []
+    streamed = [[e["token"] for x in per.get(i, []) for e in ((x.get("logprobs") or {}).get("content") or [])] for i in range(3)]
+    check("n=3 streamed: a role chunk per index, interleaved deltas, a finish chunk per index, the same tokens",
+          sorted(per) == [0, 1, 2] and all(per[i][0]["delta"].get("role") == "assistant" for i in range(3))
+          and sorted(f["choices"][0]["index"] for f in fins) == [0, 1, 2] and streamed == toks,
+          f"{s} indices {sorted(per)}, finishes {[f['choices'][0]['index'] for f in fins]}")
+    check("n=3 streamed: usage and timings only on the last finish chunk, then the usage chunk",
+          len(fins) == 3 and "usage" in fins[-1] and all("usage" not in f for f in fins[:-1])
+          and fins[-1]["usage"]["completion_tokens"] == 36 and chunks[-1]["choices"] == []
+          and chunks[-1]["usage"]["completion_tokens"] == 36,
+          json.dumps([f.get("usage") for f in fins]))
+
+    # ---- completions ----
+    s, r = call(base, "/v1/completions", {"prompt": [[5, 6], [7, 8, 9]], "n": 2, "max_tokens": 5, "seed": 3,
+                                          "logprobs": 0})
+    ch = r.get("choices", []) if s == 200 else []
+    check("completions, two prompts x n=2: four choices indexed prompt * n + i, prompts counted once each",
+          [c["index"] for c in ch] == [0, 1, 2, 3] and r["usage"]["completion_tokens"] == 20
+          and r["usage"]["prompt_tokens"] == 2 + 3 and ch[0]["text"] != ch[1]["text"], json.dumps(r.get("usage")))
+    s, r1 = call(base, "/v1/completions", {"prompt": [7, 8, 9], "max_tokens": 5, "seed": 4, "logprobs": 0})
+    check("completions: choice 3 (prompt 1, i 1) is the n=1 request with seed 3 + 1",
+          s == 200 and r1["choices"][0]["logprobs"]["tokens"] == ch[3]["logprobs"]["tokens"],
+          f"{r1['choices'][0]['logprobs']['tokens']} vs {ch[3]['logprobs']['tokens']}" if s == 200 and ch else str(s))
+    s, r = call(base, "/v1/completions", {"prompt": "one two", "n": 2, "max_tokens": 5, "seed": 3, "echo": True})
+    want = [c["text"] for c in r.get("choices", [])] if s == 200 else []
+    s, chunks = call(base, "/v1/completions", {"prompt": "one two", "n": 2, "max_tokens": 5, "seed": 3, "echo": True,
+                                               "stream": True}, stream=True)
+    texts = {}
+    for c in chunks if s == 200 else []:
+        for x in c.get("choices") or []:
+            texts[x["index"]] = texts.get(x["index"], "") + x["text"]
+    check("completions n=2 streamed with echo: each index starts with the prompt and matches the non-streamed text",
+          sorted(texts) == [0, 1] and [texts[0], texts[1]] == want and texts[0].startswith("one two") and want[0] != want[1],
+          f"{texts} vs {want}")
+    s, r = call(base, "/v1/completions", {"prompt": "one two", "n": 2, "max_tokens": 0, "echo": True, "logprobs": 1,
+                                          "prompt_logprobs": 1})
+    ch = r.get("choices", []) if s == 200 else []
+    check("completions n=2, max_tokens 0, echo and prompt_logprobs: both choices carry the same prompt logprobs",
+          len(ch) == 2 and ch[0]["logprobs"] == ch[1]["logprobs"] and ch[0].get("prompt_logprobs") == ch[1].get("prompt_logprobs")
+          and ch[0].get("prompt_logprobs") and r["usage"]["completion_tokens"] == 0, json.dumps(r)[:300])
+
+    # ---- more choices than slots, and a grammar per choice ----
+    s, r = call(base, "/v1/chat/completions", {**body, "n": 5, "seed": 7})
+    toks5 = [choice_tokens(c) for c in r.get("choices", [])] if s == 200 else []
+    ref4 = call(base, "/v1/chat/completions", {**body, "seed": 11})[1]
+    check("n=5 on 2 slots: all five complete; choice 4 is the n=1 request with seed 11",
+          len(toks5) == 5 and all(len(x) == 12 for x in toks5) and toks5[4] == choice_tokens(ref4["choices"][0]),
+          f"{s} {len(toks5)} choices")
+    schema = {"type": "object", "x-guidance": {"whitespace_flexible": False},
+              "properties": {"a": {"enum": ["x", "yy"]}, "c": {"type": "integer", "minimum": 0, "maximum": 9}},
+              "required": ["a", "c"], "additionalProperties": False}
+    plain = {k: v for k, v in schema.items() if k != "x-guidance"}
+    s, r = call(base, "/v1/chat/completions", {"messages": user("JSON please"), "max_tokens": 64, "temperature": 1.0,
+                                               "top_k": -1, "n": 3, "seed": 5, "response_format": json_schema_format("t", schema)})
+    outs = [c["message"]["content"] for c in r.get("choices", [])] if s == 200 else []
+    errs = [parses_and_validates(o, plain) for o in outs]
+    check("json_schema n=3: each choice has its own grammar state; all three validate",
+          len(outs) == 3 and errs == [None] * 3 and all(c["finish_reason"] == "stop" for c in r["choices"]), str(outs))
+
+
+def run_n(base):
+    """n > 1 on the real model."""
+    q = user("Write one sentence about the sea.")
+    body = {"messages": q, "max_tokens": 40, "chat_template_kwargs": {"enable_thinking": False}}
+    s, r = call(base, "/v1/chat/completions", {**body, "n": 4, "seed": 21})
+    a = [c["message"]["content"] for c in r.get("choices", [])] if s == 200 else []
+    s, r2 = call(base, "/v1/chat/completions", {**body, "n": 4, "seed": 21})
+    b = [c["message"]["content"] for c in r2.get("choices", [])] if s == 200 else []
+    check("n=4 with a seed: four choices, reproducible, not all the same",
+          len(a) == 4 and a == b and len(set(a)) > 1, f"{len(set(a))} distinct: {a}"[:400])
+    u, t = r.get("usage", {}), r.get("timings", {})
+    check("n=4: usage counts the prompt once; timings agree",
+          u.get("completion_tokens") == t.get("predicted_n") and t.get("prompt_n", -1) + t.get("cache_n", 0) == u.get("prompt_tokens")
+          and u.get("total_tokens") == u.get("prompt_tokens", 0) + u.get("completion_tokens", 0), json.dumps({"usage": u, "timings": t}))
+    s, ch = call(base, "/v1/chat/completions", {**body, "n": 4, "seed": 21, "stream": True}, stream=True)
+    per = by_index(ch) if s == 200 else {}
+    st = ["".join(x["delta"].get("content") or "" for x in per.get(i, [])) for i in range(4)]
+    check("n=4 streamed: the same four texts, by index", st == a, str(st)[:300])
+    s, r = call(base, "/v1/chat/completions", {**body, "n": 2, "temperature": 0})
+    g = [c["message"]["content"] for c in r.get("choices", [])] if s == 200 else []
+    check("greedy n=2: two identical choices", len(g) == 2 and g[0] == g[1] and g[0], str(g)[:200])
+    schema = SCHEMAS["enums"]
+    s, r = call(base, "/v1/chat/completions", {"messages": user(PROMPTS["enums"]), "max_tokens": 200, "n": 3, "seed": 2,
+                                               "chat_template_kwargs": {"enable_thinking": False},
+                                               "response_format": json_schema_format("enums", schema)})
+    outs = [c["message"]["content"] for c in r.get("choices", [])] if s == 200 else []
+    check("json_schema n=3: every choice validates", len(outs) == 3 and all(parses_and_validates(o, schema) is None for o in outs),
+          str(outs)[:300])
+
+
 # ---------------------------------------------------------------- robustness
 
 LONG = {"prompt": "hi", "max_tokens": 30000, "min_tokens": 30000}  # ~20 s on the tiny model
@@ -1644,7 +1804,7 @@ def kill_server(proc):
 def run_robustness(args):
     for label, fn in [("queue", run_queue), ("queue-control", run_queue_control), ("timeout", run_timeout),
                       ("timeout-queued", run_timeout_queued), ("shutdown", run_shutdown),
-                      ("shutdown-twice", run_shutdown_twice), ("cors-any", run_cors_any)]:
+                      ("shutdown-twice", run_shutdown_twice), ("cors-any", run_cors_any), ("n", run_n_robust)]:
         extra = {"queue": ["--slots", "1", "--max-queue", "1",
                            "--cors-origin", "http://ok.example,http://two.example", "--cors-origin", "http://three.example"],
                  "queue-control": ["--slots", "1"],
@@ -1652,7 +1812,8 @@ def run_robustness(args):
                  "timeout-queued": ["--slots", "1", "--request-timeout", "0.000001"],
                  "shutdown": ["--slots", "5", "--shutdown-grace", "5"],
                  "shutdown-twice": ["--slots", "1", "--shutdown-grace", "30"],
-                 "cors-any": ["--slots", "1", "--cors-origin", "*"]}[label]
+                 "cors-any": ["--slots", "1", "--cors-origin", "*"],
+                 "n": ["--slots", "2", "--request-timeout", "4", "--shutdown-grace", "1"]}[label]
         proc, base = start_server(args, extra, label)
         if base is None:
             kill_server(proc)
@@ -1666,9 +1827,11 @@ def run_robustness(args):
 
 
 def run_queue(base, proc):
-    """--slots 1 --max-queue 1: one running, one waiting, the third is a 429."""
+    """--slots 1 --max-queue 1: one running, one waiting, the third is a 429.
+    A asks for n=2: its second choice waits for the slot too, but the queue
+    counts requests, not choices."""
     ok_origin = {"Origin": "http://ok.example"}
-    a = Stream(base, "/v1/completions", LONG, headers=ok_origin)
+    a = Stream(base, "/v1/completions", {**LONG, "n": 2}, headers=ok_origin)
     check("queue: A streams (holds the only slot)", a.status == 200 and running(base, 1), str(a.status))
     check("CORS: an SSE response carries Access-Control-Allow-Origin",
           a.headers.get("access-control-allow-origin") == "http://ok.example" and a.headers.get("vary") == "Origin",
@@ -1688,8 +1851,8 @@ def run_queue(base, proc):
           s == 429 and "text/event-stream" not in hd.get("content-type", ""), str(s))
     h = health(base)[1]
     m = parse_metrics(scrape(base)[2])
-    check("queue: /health and /metrics agree: 1 running, 1 waiting, 2 rejected",
-          h["running_requests"] == 1 and h["waiting_requests"] == 1 and h["max_queue"] == 1
+    check("queue: /health and /metrics agree: 1 running, 1 waiting (and A's second choice), 2 rejected",
+          h["running_requests"] == 1 and h["waiting_requests"] == 1 and h["waiting_choices"] == 1 and h["max_queue"] == 1
           and val(m, "vllm:num_requests_waiting") == 1 and val(m, "vllm:num_requests_running") == 1
           and val(m, "tenyak:request_rejected_total", reason="queue_full") == 2,
           f"health {h['running_requests']}/{h['waiting_requests']}, metrics {val(m, 'vllm:num_requests_running'):g}/"
@@ -1914,6 +2077,51 @@ def run_cors_any(base, proc):
     s, hd, _ = raw(base, "POST", "/v1/completions", "{not json", headers={"Origin": "http://any.example"})
     check("CORS *: an error carries it too", s == 400 and hd.get("access-control-allow-origin") == "*", str(s))
     run_tokenize(base, 32768)
+
+
+def run_n_robust(base, proc):
+    """--slots 2 --request-timeout 4 --shutdown-grace 1, with n=3 (one choice
+    waits for a slot): a hang-up ends all three, the deadline ends all three,
+    shutdown ends both choices of an n=2 stream cleanly."""
+    s = Stream(base, "/v1/completions", {**LONG, "n": 3})
+    started = running(base, 2) and wait_until(lambda: health(base)[1].get("waiting_choices") == 1, 5)
+    h = health(base)[1]
+    check("n: n=3 on 2 slots: 2 running, the third choice waiting (waiting_requests 0)",
+          s.status == 200 and started and h["waiting_requests"] == 0, json.dumps(h)[:300])
+    before = metric(base, "vllm:request_success_total", finished_reason="abort")
+    s.close()
+    idle = wait_until(lambda: health(base)[1].get("active_requests") == 0, 10)
+    steps = health(base)[1]["steps"]
+    time.sleep(1.0)
+    ab = metric(base, "vllm:request_success_total", finished_reason="abort") - before
+    check("n: a hang-up ends all three choices (abort +3, the waiting one included); the engine stops stepping",
+          idle and ab == 3 and health(base)[1]["steps"] == steps and health(base)[1]["waiting_choices"] == 0,
+          f"abort +{ab:g}, steps {steps} -> {health(base)[1]['steps']}")
+    s = Stream(base, "/v1/completions", {**LONG, "n": 3})
+    s.ended.wait(15)
+    took = (s.end_time or time.time()) - s.t0
+    errs = s.errors()
+    idle = wait_until(lambda: health(base)[1].get("active_requests") == 0, 5)
+    to = metric(base, "vllm:request_success_total", finished_reason="timeout")
+    check("n: the deadline ends all three choices: one error event (request_timeout), [DONE], timeout +3",
+          len(errs) == 1 and errs[0].get("code") == "request_timeout" and generated(errs[0]) > 100 and s.done
+          and 4.0 <= took < 6.0 and idle and to == 3,
+          f"errors {errs}, done {s.done}, {took:.2f} s, timeout {to:g}")
+    st = Stream(base, "/v1/chat/completions", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000, "n": 2})
+    running(base, 2)
+    t_sig = time.time()
+    proc.send_signal(signal.SIGTERM)
+    st.ended.wait(10)
+    fin = finish_chunks(st.events)
+    check("n: shutdown: both choices of an n=2 stream end with finish_reason abort, then usage and [DONE]",
+          sorted((f["choices"][0]["index"], f["choices"][0]["finish_reason"]) for f in fin) == [(0, "abort"), (1, "abort")]
+          and "usage" in fin[-1] and st.done and not st.errors(),
+          f"{[(f['choices'][0]['index'], f['choices'][0]['finish_reason']) for f in fin]} done {st.done}")
+    try:
+        code = proc.wait(10)
+    except subprocess.TimeoutExpired:
+        code = None
+    check("n: shutdown: the process exits 0", code == 0, f"exit {code}, {time.time() - t_sig:.2f} s after SIGTERM")
 
 
 if __name__ == "__main__":

@@ -109,6 +109,9 @@ pub struct WorkerStats {
     /// Of `active`: holding a slot, and queued for one.
     pub running: AtomicUsize,
     pub waiting: AtomicUsize,
+    /// Choices of `n > 1` requests not started yet (not in `waiting`: a
+    /// request counts once there).
+    pub waiting_choices: AtomicUsize,
     pub failed: AtomicU64,
     /// Prefix cache: admissions that reused state, that did not, prompt
     /// tokens reused and prompt tokens admitted.
@@ -133,6 +136,7 @@ impl WorkerStats {
             active: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
+            waiting_choices: AtomicUsize::new(0),
             failed: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
             prefix_misses: AtomicU64::new(0),
@@ -146,8 +150,14 @@ impl WorkerStats {
     }
 }
 
-/// What the engine thread keeps for each request it was handed.
+/// What the engine thread keeps for each request it was handed: one per
+/// choice (an `n > 1` request has `n`, sharing their events channel).
 struct Active {
+    /// The request it is a choice of: its first choice's id, which the
+    /// HTTP layer knows the request by.
+    request: u64,
+    /// Which choice (`0..n`).
+    index: usize,
     events: Sender<GenEvent>,
     /// Tells the request's hooks why the server ended it.
     ended: Arc<EndedBy>,
@@ -168,9 +178,12 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// Hand a request to the engine thread and wait for its id.
+    /// Hand a request to the engine thread and wait for its id (with
+    /// `n > 1` choices, its first choice's: [`WorkerHandle::cancel`] with
+    /// it cancels them all).
     ///
-    /// The request's `events` sender is where tokens come back.
+    /// The request's `events` sender is where tokens come back, every
+    /// choice's (each event says which).
     pub fn submit(&self, req: GenerateRequest) -> Result<u64, SubmitError> {
         let (reply_tx, reply_rx) = channel();
         self.cmd
@@ -190,8 +203,8 @@ impl WorkerHandle {
         let _ = self.cmd.send(Command::AbortAll);
     }
 
-    /// Ask the engine to drop a request.  Returns immediately; the request's
-    /// hooks still send a terminal event.
+    /// Ask the engine to drop a request, every choice of it.  Returns
+    /// immediately; each choice still sends a terminal event.
     pub fn cancel(&self, id: u64) {
         let _ = self.cmd.send(Command::Cancel(id));
     }
@@ -432,22 +445,29 @@ impl Worker {
                     }
                 }
                 let events = req.events.clone();
+                // one for every choice: the worker ends them together
                 let ended = Arc::new(EndedBy::default());
-                let grammar = req.grammar.take();
+                let mut grammar = req.grammar.take();
                 let deadline = self.timeout.map(|t| req.arrived + t);
-                let hooks = ServeHooks::new(self.tok.clone(), &req, stats.clone(), ended.clone()).with_grammar(grammar);
-                let outcome = sched.submit_with(
-                    req.tokens,
-                    req.max_new_tokens,
-                    req.images,
-                    req.image_token_id,
-                    req.cache_points.clone(),
-                    Some(Box::new(hooks)),
-                );
+                let n = req.n.max(1);
+                let mut hooks: Vec<Option<Box<dyn tenyak_engine::scheduler::RequestHooks>>> = Vec::with_capacity(n);
+                for i in 0..n {
+                    // each choice walks the grammar on its own
+                    let g = if i + 1 < n { grammar.as_ref().map(|m| m.deep_clone()) } else { grammar.take() };
+                    let h = ServeHooks::choice(self.tok.clone(), &req, stats.clone(), ended.clone(), i).with_grammar(g);
+                    hooks.push(Some(Box::new(h)));
+                }
+                let outcome =
+                    sched.submit_n(req.tokens, req.max_new_tokens, req.images, req.image_token_id, req.cache_points.clone(), hooks);
                 match outcome {
-                    Ok(id) => {
-                        self.active.insert(id, Active { events, ended, last_emit: None, submitted: Instant::now(), deadline });
-                        let _ = reply.send(Ok(id));
+                    Ok(ids) => {
+                        let request = ids[0];
+                        let now = Instant::now();
+                        for (index, id) in ids.into_iter().enumerate() {
+                            let a = Active { request, index, events: events.clone(), ended: ended.clone(), last_emit: None, submitted: now, deadline };
+                            self.active.insert(id, a);
+                        }
+                        let _ = reply.send(Ok(request));
                     }
                     Err(e) => {
                         stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -459,18 +479,20 @@ impl Worker {
                 }
                 true
             }
-            Command::Cancel(id) => {
-                let was_active = sched.cancel(id);
-                // A request cancelled while it was still queued never reached a
-                // slot, so its hooks were dropped with the queue entry and nothing
-                // will send a terminal event.  Say so here, or the HTTP thread
-                // waits for a token that will never come.
-                if was_active && !sched.is_active(id) {
-                    if let Some(a) = self.active.remove(&id) {
-                        stats.metrics.finished(Outcome::Abort);
-                        let _ = a.events.send(GenEvent::Failed {
-                            message: "the request was cancelled before it reached the engine".into(),
-                        });
+            Command::Cancel(request) => {
+                for id in self.choices(request) {
+                    let was_active = sched.cancel(id);
+                    // A request cancelled while it was still queued never reached a
+                    // slot, so its hooks were dropped with the queue entry and nothing
+                    // will send a terminal event.  Say so here, or the HTTP thread
+                    // waits for a token that will never come.
+                    if was_active && !sched.is_active(id) {
+                        if let Some(a) = self.active.remove(&id) {
+                            stats.metrics.finished(Outcome::Abort);
+                            let _ = a.events.send(GenEvent::Failed {
+                                message: "the request was cancelled before it reached the engine".into(),
+                            });
+                        }
                     }
                 }
                 true
@@ -485,6 +507,13 @@ impl Worker {
             }
             Command::Shutdown => false,
         }
+    }
+
+    /// The scheduler ids of every choice of `request` still active.
+    fn choices(&self, request: u64) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.active.iter().filter(|(_, a)| a.request == request).map(|(&id, _)| id).collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// End the requests whose `--request-timeout` has run out.
@@ -520,7 +549,7 @@ impl Worker {
             let a = self.active.remove(&id).expect("present");
             self.stats.metrics.finished(outcome);
             let queue_ms = a.submitted.elapsed().as_secs_f64() * 1e3;
-            let _ = a.events.send(GenEvent::ended_in_queue(finish, queue_ms));
+            let _ = a.events.send(GenEvent::ended_in_queue(a.index, finish, queue_ms));
         }
     }
 }
@@ -531,6 +560,7 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
     let (running, waiting) = (sched.running(), sched.waiting());
     stats.running.store(running, Ordering::Relaxed);
     stats.waiting.store(waiting, Ordering::Relaxed);
+    stats.waiting_choices.store(sched.waiting_choices(), Ordering::Relaxed);
     m.running.set(running as f64);
     m.waiting.set(waiting as f64);
     let st = &sched.engine().state;

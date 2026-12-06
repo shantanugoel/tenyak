@@ -594,6 +594,42 @@ matcher over the committed token.
   process exits 0. A second signal `_exit`s: an `exit` would run the CUDA
   runtime's `atexit` teardown under a stepping engine thread.
 
+### 5.5 `n > 1`: one prefill, forked (`scheduler.rs`, `prefix.rs`)
+
+* **Fork.** `Scheduler::submit_n` queues the first choice as an ordinary
+  request and the others in a group behind it. The call that ends its
+  prompt keeps the last logits row; right after it, each other choice that
+  finds a free slot gets `Engine::fork_sequence` (the KV rows and pooled
+  indexer keys `[0, len)`, the MTP head's rows, and the running state: the
+  DeltaNet and conv states, PLE conv, indexer tails, the head's bookkeeping,
+  the DFlash2 ring, the n-gram context) and samples its first token from a
+  copy of that row with its own hooks. No forward runs for it. Each copy
+  owes its own MTP head fill (the head reads the call's hidden rows with
+  the copy's first token), queued like the first choice's.
+* **Waiting choices.** If slots run out, the running state at the end of the
+  prompt is saved (after that call's head fill) into a buffer the group
+  owns (61.6 MiB, 10.3 MiB more with DFlash2), not the prefix cache's pool,
+  so it cannot be evicted; it is freed when the last waiting choice starts. The prompt's
+  rows stay in the slots the group's choices hold. A waiting choice goes
+  before queued requests: it takes one of those slots when it frees (or
+  another, with the rows copied from one of them), the saved state is
+  restored, and it samples from the kept row. Should no slot still hold the
+  rows (not expected: the group's own slots are the ones it waits for), the
+  waiting choices fall back to prefilling the prompt themselves, logged.
+* **Exactness.** A choice computes what a request of its own with the same
+  seed computes when its prefill calls end where the first choice's did
+  (`forkcheck`: every sampled logits row bit-identical, at once and after
+  waiting, the rows in place or copied from a slot that is decoding, MTP and
+  DFlash2 == plain; controls: a fork without the running state, a waiting
+  choice without the restore). Decoding them side by side is exact because
+  a decode call of up to 16 rows computes each row as a one-row call does.
+* **Prefix cache.** The copies become holders of the first choice's
+  snapshots up to the prompt end and owe nothing new; no lookups or hits
+  are counted for them, so the cache's counters see the prompt once.
+* **Images.** `fork_sequence` refuses a slot with image rows (their rotary
+  positions live in the slot's spans), so a prompt with images or video is
+  submitted as `n` requests.
+
 ## 6. Correctness oracle
 
 The upstream `transformers` implementation *is* the spec, so:

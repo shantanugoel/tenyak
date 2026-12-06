@@ -369,6 +369,24 @@ The 4-row tail split is cheaper on short prompts (4 rows touch at most 32
 of the 256 experts per layer, but the head fill still moves) and is skipped when a
 boundary that is a cache point lies within 2,048 tokens of the end.
 
+### `n > 1`: one prefill, forked
+
+| prompt | n=1 | n=4: first choice / all 4 | 4 requests of n=1 at once: first / all 4 |
+|---|---|---|---|
+| 4,096 | 901 ms | 871 / 873 ms | 2,719 / 2,719 ms |
+| 16,384 | 2,894 ms | 2,913 / 2,916 ms | 2,906 / 11,624 ms |
+
+(`forkcheck models/qwen4-35b-a3b --bench 4096,16384`, best of 3 after a
+warm-up, time from submit to first token; tenyak-serve's defaults: row
+budget 16384, prefill chunk 1024, MTP k=1, 4 slots; prefix cache off; BF16,
+`tools/gpu --exclusive`. The prompt is `longdoc.ids` cycled.) `n: 4` costs
+one prefill: the three copies (KV rows, pooled keys, head rows, running
+state) and their first tokens, sampled from the prompt's last logits row,
+add ~2 ms after the first choice's token, within the run-to-run spread of
+the prefill itself. Four separate requests prefill four times: at 4,096 the
+four prompts fit one step's row budget and finish together at 3× the time;
+at 16,384 they prefill one after another.
+
 ### Structured outputs: decode under a grammar
 
 | drafter | streams | no grammar | any text (`start: /(?s:.*)/`) | JSON schema |

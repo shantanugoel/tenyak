@@ -242,6 +242,7 @@ fn main() {
                 images: Vec::new(),
                 image_token_id: None,
                 max_new_tokens: c.max_new,
+                n: 1,
                 min_tokens: 0,
                 sampling: c.sampling,
                 seed: c.seed,
