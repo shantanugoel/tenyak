@@ -33,6 +33,7 @@ Qwen4-35B-A3B on a DGX Spark, one stream unless it says otherwise
 | new conversation sharing a 16k / 64k system prompt | **0.32 s** to first token (3.3 / 13.3 s without) |
 | `n: 4` on a 16k prompt | **2.92 s** to all four first tokens (four requests: 11.6 s) |
 | 32 concurrent 4k chats, `--kv-cache-gb 8` | **122 tok/s** total, 6.7 GiB of state at peak (4 slots × 128k reserve 11.6 GiB) |
+| decode alongside a 31k prefill (`TENYAK_DECODE_STEPS=2`, the default) | **8.4 tok/s** (2.5 tok/s in v0.4.0) |
 
 Speculative decoding (MTP, DFlash2) is exact: output is token-for-token
 identical to plain decoding, for any number of concurrent requests. The FP8
@@ -81,7 +82,9 @@ afterwards maps them in about a second.
 - **Outputs:** streaming, tool calls, thinking controls, structured outputs
   (`response_format` JSON schema, enforced `tool_choice`), `logprobs` and
   prompt logprobs (lm-eval-harness works), `logit_bias`, `n > 1`, and
-  llama.cpp-style per-request `timings`.
+  llama.cpp-style per-request `timings` (plus `draft_rounds`, `intake_ms`,
+  `queue_ms` and `ttft_ms`), with the reasoning tokens in
+  `usage.completion_tokens_details.reasoning_tokens`.
 - **Memory:** prefix caching across turns, conversations and slots; an
   optional shared KV budget for many concurrent requests; fp8 / nvfp4 KV cache.
 - **Operations:** API key, CORS, bounded queue, request timeouts, graceful
