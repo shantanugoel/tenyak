@@ -83,6 +83,9 @@ pub struct EngineConfig {
     /// `tenyak_engine::prefix::PrefixConfig`.
     pub prefix_min_split: usize,
     pub prefix_min_spacing: usize,
+    /// `--prefix-cache-gb`: the prefix store's bytes (cached prefixes kept
+    /// beyond the slots); `None`: no store.
+    pub prefix_store: Option<usize>,
     /// At most this many requests wait for a slot; more are refused
     /// (`SubmitError::QueueFull`).  `None`: no bound.
     pub max_queue: Option<usize>,
@@ -104,6 +107,10 @@ pub struct EngineInfo {
     /// Device bytes of one prefix-cache snapshot and of the whole pool.
     pub prefix_snapshot_bytes: usize,
     pub prefix_pool_bytes: usize,
+    /// The prefix store's arena, in bytes (0: none).
+    pub prefix_store_bytes: usize,
+    /// Bytes of one token's KV rows and pooled keys (trunk and MTP head).
+    pub kv_token_bytes: usize,
     /// The pooled KV cache's budget (`None`: dense), and the device bytes
     /// of the per-slot state allocated up front (all of it when dense; the
     /// recurrent state and indexer tails when pooled).
@@ -139,6 +146,18 @@ pub struct WorkerStats {
     pub prefix_copies: AtomicU64,
     pub prefix_copied_tokens: AtomicU64,
     pub prefix_waits: AtomicU64,
+    /// The prefix store: hits and the tokens they reused (in the counts
+    /// above too), slots stored, entries evicted, dropped as superseded and
+    /// not stored for lack of room; bytes, entries and resume points held.
+    pub store_hits: AtomicU64,
+    pub store_tokens: AtomicU64,
+    pub store_saves: AtomicU64,
+    pub store_evictions: AtomicU64,
+    pub store_superseded: AtomicU64,
+    pub store_skipped: AtomicU64,
+    pub store_used: AtomicU64,
+    pub store_entries: AtomicU64,
+    pub store_points: AtomicU64,
     /// Pooled KV cache: bytes backed in all, and for running requests;
     /// preemptions, idle slots evicted, requests ended for lack of room.
     pub kv_used: AtomicUsize,
@@ -167,6 +186,15 @@ impl WorkerStats {
             prefix_copies: AtomicU64::new(0),
             prefix_copied_tokens: AtomicU64::new(0),
             prefix_waits: AtomicU64::new(0),
+            store_hits: AtomicU64::new(0),
+            store_tokens: AtomicU64::new(0),
+            store_saves: AtomicU64::new(0),
+            store_evictions: AtomicU64::new(0),
+            store_superseded: AtomicU64::new(0),
+            store_skipped: AtomicU64::new(0),
+            store_used: AtomicU64::new(0),
+            store_entries: AtomicU64::new(0),
+            store_points: AtomicU64::new(0),
             kv_used: AtomicUsize::new(0),
             kv_running: AtomicUsize::new(0),
             kv_preemptions: AtomicU64::new(0),
@@ -330,6 +358,8 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         prefix_checkpoints: cfg.prefix_checkpoints,
         prefix_snapshot_bytes: 0,
         prefix_pool_bytes: 0,
+        prefix_store_bytes: 0,
+        kv_token_bytes: engine.kv_token_bytes(),
         kv_budget: engine.kv_budget(),
         kv_dtype: engine.kv_dtype(),
         state_bytes: engine.state.device_bytes() + engine.mtp.as_ref().map_or(0, |m| m.state.device_bytes()),
@@ -341,12 +371,14 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
             checkpoints: n,
             min_split: cfg.prefix_min_split,
             min_spacing: cfg.prefix_min_spacing,
+            store_bytes: cfg.prefix_store.unwrap_or(0),
             ..PrefixConfig::default()
         })?;
         let pc = sched.prefix_cache_mut().expect("just enabled");
         pc.set_log(true);
         info.prefix_snapshot_bytes = pc.snapshot_bytes();
         info.prefix_pool_bytes = pc.device_bytes();
+        info.prefix_store_bytes = pc.store_stats().map_or(0, |s| s.budget_bytes as usize);
     }
     Ok((sched, info))
 }
@@ -632,5 +664,22 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
         m.prefix_hits.store(p.cached_tokens, Ordering::Relaxed);
         let (held, cap) = pc.snapshots_held();
         m.snapshot_usage.set(if cap > 0 { held as f64 / cap as f64 } else { 0.0 });
+        stats.store_hits.store(p.store_hits, Ordering::Relaxed);
+        stats.store_tokens.store(p.store_tokens, Ordering::Relaxed);
+        m.store_hits.store(p.store_hits, Ordering::Relaxed);
+        m.store_tokens.store(p.store_tokens, Ordering::Relaxed);
+        if let Some(s) = pc.store_stats() {
+            stats.store_saves.store(s.saves, Ordering::Relaxed);
+            stats.store_evictions.store(s.evictions, Ordering::Relaxed);
+            stats.store_superseded.store(s.superseded, Ordering::Relaxed);
+            stats.store_skipped.store(s.skipped, Ordering::Relaxed);
+            stats.store_used.store(s.used_bytes, Ordering::Relaxed);
+            stats.store_entries.store(s.entries, Ordering::Relaxed);
+            stats.store_points.store(s.points, Ordering::Relaxed);
+            m.store_saves.store(s.saves, Ordering::Relaxed);
+            m.store_evictions.store(s.evictions, Ordering::Relaxed);
+            m.store_usage.set(s.used_bytes as f64 / s.budget_bytes.max(1) as f64);
+            m.store_entries.set(s.entries as f64);
+        }
     }
 }

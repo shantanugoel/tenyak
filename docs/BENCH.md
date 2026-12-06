@@ -444,6 +444,56 @@ The 4-row tail split is cheaper on short prompts (4 rows touch at most 32
 of the 256 experts per layer, but the head fill still moves) and is skipped when a
 boundary that is a cache point lies within 2,048 tokens of the end.
 
+### Prefix store: 8 conversations on 4 slots
+
+Engine level (`prefixbench --interleave 8 --slots S [--store-gb G] --history
+4096`, under `tools/gpu --exclusive` with the weight holder, BF16, MTP k=1,
+row budget 16384, prefill chunk 1024): 8 conversations take turns round
+robin, turn 1 is 4,096 tokens of each one's own text, every later turn the
+previous prompt, its reply (up to 64 tokens) and 256 new tokens. TTFT mean
+(min-max) over the 8, and the prompt tokens reused:
+
+| config | turn 1 | turn 2 (cached of prompt) | turn 3 (cached of prompt) | memory beyond the weights |
+|---|---|---|---|---|
+| `--slots 4` | 965 ms | 1,067 ms (0 of 35,228) | 1,140 ms (0 of 37,753) | state 700 MiB + snapshot pool 985 MiB |
+| `--slots 4`, store 4 GiB | 994 ms | **298 ms** (276-334; 33,172 of 35,228, 8 of 8 from the store) | **293 ms** (35,713 of 37,769) | + store 4 GiB (2,316 MiB held: 8 entries, 24 points) |
+| `--slots 4`, store 2 GiB | 963 ms | **295 ms** (8 of 8 from the store) | **290 ms** (8 of 8) | + store 2 GiB (13 entries evicted, none needed again) |
+| `--slots 8` (dense) | 962 ms | 290 ms (272-328) | 284 ms | state 1,400 MiB + pool 1,970 MiB |
+| `--slots 8`, `TENYAK_KV_CACHE_GB=8` | 978 ms | 291 ms | 286 ms | state 558 MiB + pool 1,970 MiB + KV peak 1,232 MiB |
+
+At 32k (`--history 32768 --turns 2 --store-gb 8`): turn 1 6,371 ms, turn 2
+**349 ms** (329-400; 262,431 of 264,487 tokens cached, 8 of 8 from the
+store). Without the store turn 2 re-prefills
+(~6.5 s). The cached count is each conversation's history up to its live end
+(prompt + reply - 1); "dense" here means `max_len` 5k, where 8 dense slots
+are cheap; at 128k each dense slot reserves 2.9 GiB.
+
+What a store hit costs over a hit in the conversation's own slot: ~8 ms at
+4k (298 vs 290 ms), copying the slot it lands in out (rows ~92 MB and three
+61.6 MiB state copies) and the conversation in. Turn 1 pays the copy out
+only (stores the slot it takes).
+
+Over HTTP (`tools/gpu --exclusive tools/serve_e2e.py --store-bench`, holder
+running, `--max-len 16384`): 8 chats, each turn 1 a ~3.2k-token document and
+a question, later turns the chat so far (replies as returned) and a short
+follow-up, `max_tokens` 64, thinking off; TTFT is the server's `queue_ms +
+prompt_ms`:
+
+| config | turn 1 | turn 2 (cached of prompt) | turn 3 (cached of prompt) |
+|---|---|---|---|
+| `--slots 4 --prefix-cache-gb 4` | 865 ms | **171 ms** (26,055 of 26,234) | **157 ms** (26,636 of 26,806) |
+| `--slots 4` | 827 ms | 893 ms (0 of 26,234) | 896 ms (0 of 26,814) |
+| `--slots 8` | 823 ms | 163 ms (26,055 of 26,234) | 151 ms (26,636 of 26,806) |
+
+Every later turn reported `cached_tokens` at least its previous prompt
+(here its whole history but the reply's last token: the replies
+re-tokenised as sampled). The store's turn 1 was 976 ms in a first run and
+865 ms in a second (min 819 ms both times; the first server after the
+holder came up is the slowest, whichever it is): the copy out of the slot a
+new conversation takes is a few ms. `/health` after the run: 16 store hits
+with 52,691 tokens, 21 saves, 12 entries superseded by their next turn, 9
+entries / 26 points holding 2.37 of 4 GiB.
+
 ### `n > 1`: one prefill, forked
 
 | prompt | n=1 | n=4: first choice / all 4 | 4 requests of n=1 at once: first / all 4 |

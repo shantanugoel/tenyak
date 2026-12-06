@@ -66,6 +66,7 @@ cargo test  --release -p tenyak-serve
 | `--prefix-checkpoints N` | 4 | recurrent-state snapshots in the pool per slot (one pool of N × `--slots`), 61.6 MiB each; 0 keeps only each slot's live end |
 | `--prefix-min-split N` | 2048 | a chat message boundary is snapshotted only N+ tokens past the previous cache point (each costs a miss ~0.25 s of TTFT) |
 | `--prefix-min-spacing N` | 8192 | message boundaries between the first and the last: only N+ tokens apart |
+| `--prefix-cache-gb G` | off | a prefix store of G GiB, allocated at startup: an idle slot about to lose its cached state is copied there at its actual length, and prompts resume from it too, so more conversations stay warm than there are slots (see "Prefix store") |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `generation_config.json` | sampling defaults for requests that omit them |
 | `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
 | `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
@@ -87,7 +88,10 @@ weights are mapped; the first token also pays the cold weight stream.
   running_requests, waiting_requests, waiting_choices, steps, rows, failed_requests,
   kv_cache: {pooled, dtype, budget_bytes, used_bytes, running_bytes, preemptions,
   evictions, unfit}, prefix_cache: {enabled, hits, misses, cached_tokens,
-  prompt_tokens, copies, copied_tokens, waits}}` (`kv_cache` counts only with
+  prompt_tokens, copies, copied_tokens, waits, store: {enabled, budget_bytes,
+  used_bytes, entries, points, hits, hit_tokens, saves, evictions, superseded,
+  skipped}}}` (`store`: the prefix store, `--prefix-cache-gb`; its hits and
+  tokens are included in `hits` / `cached_tokens`) (`kv_cache` counts only with
   `--kv-cache-gb`: bytes backed, of which by running requests;
   `unfit`: requests ended `length` because the budget cannot hold them) (`active` = running + waiting; `waiting_choices`:
   choices of `n > 1` requests waiting for a slot, not in `waiting_requests`;
@@ -546,6 +550,44 @@ prompt in other chunks (the same class of difference as `--prefill-chunk`):
 with a fixed `seed`, a prompt that resumes from a cached conversation can
 sample differently than on a fresh server.
 
+### Prefix store
+
+The prefix cache keeps a conversation warm only while its slot is not taken,
+so at most `--slots` conversations stay warm.  `--prefix-cache-gb G` adds a
+store of G GiB (allocated at startup, one budget with everything else on this
+box's unified memory): an idle slot about to lose its cached state (another
+conversation takes it, a hit is copied into it, an `n > 1` choice starts in
+it, or `--kv-cache-gb` evicts it) is first copied there, at its actual
+length: its KV rows (in the cache's dtype), pooled indexer keys and MTP head
+rows, plus a 61.6 MiB copy of the running state for its live end and for
+each snapshot it holds (at most `--prefix-checkpoints`; +10.3 MiB each with
+DFlash2).  A prompt matches
+the store like a slot, and a hit copies the rows and the state back into a
+free slot (a few ms for a few hundred MB), with the same exactness as a copy
+between slots.  Entries are evicted least recently used first (one
+restored at its live end, whose slot now carries it on, before any other).
+
+```bash
+tenyak-serve --model models/qwen4-35b-a3b --slots 4 --prefix-cache-gb 4
+```
+
+keeps 8 chats of ~4k tokens warm on 4 slots, each later turn reporting its
+history as `cached_tokens` (`docs/BENCH.md`).  A stored 4k-token chat turn
+takes ~280 MiB (rows ~92 MiB and three state copies: live end, prompt end,
+prompt tail), a 32k one ~910 MiB; the startup log and `memplan
+--prefix-cache-gb G` print the estimate.  A stored turn's older entry gives
+up its points to it (message boundaries move over, an earlier turn's ends
+are let go).  Raising `--slots` (with `--kv-cache-gb`, so slots are cheap) also
+keeps more conversations warm, but each slot also takes its 61.6 MiB of
+state and `--prefix-checkpoints` snapshots for good, and admits that many
+requests at once; the store decouples the two (`docs/DESIGN.md` §5.8).
+The store is not persisted across restarts.  Each slot stored logs a line:
+
+```text
+[tenyak] prefix store: slot 2 stored (4214 tokens, 3 resume points); 5 entries, 1104 of 4096 MiB
+[tenyak] prefix: request 41 -> slot 2, prompt 4520 tokens, reused 4214 (live end, from the prefix store)
+```
+
 ### Pooled KV cache
 
 By default each slot reserves its KV for `--max-len` tokens up front (2.9 GiB
@@ -637,6 +679,9 @@ built for vLLM work unchanged; every sample has a `model_name` label (the
 | `vllm:num_preemptions_total`, `tenyak:kv_cache_evictions_total` | counter | with `--kv-cache-gb`: running requests preempted (queued again, KV recomputed); idle slots whose pages were released |
 | `tenyak:prefix_cache_snapshot_usage_perc` | gauge | prefix-cache snapshots held over `slots × --prefix-checkpoints` (0..1) |
 | `tenyak:prefix_cache_copies_total` | counter | prefix-cache hits whose state was copied from another slot (requests; their tokens are in `vllm:prefix_cache_hits_total`) |
+| `tenyak:prefix_store_hits_total`, `tenyak:prefix_store_hit_tokens_total` | counter | with `--prefix-cache-gb`: hits resumed from the prefix store (requests), and their tokens (included in `vllm:prefix_cache_hits_total`) |
+| `tenyak:prefix_store_saves_total`, `tenyak:prefix_store_evictions_total` | counter | slots copied into the prefix store; entries evicted to make room |
+| `tenyak:prefix_store_usage_perc`, `tenyak:prefix_store_entries` | gauge | the store's bytes held over its size (0..1); prefixes held |
 | `vllm:prompt_tokens_total` | counter | prompt tokens, cached ones included, counted when a request's prefill is done |
 | `vllm:generation_tokens_total` | counter | generated tokens |
 | `vllm:request_success_total{finished_reason}` | counter | finished requests: `stop`, `length`, `abort` (client went away, or cancelled by a shutdown), `error` (a step failed), `timeout` (`--request-timeout`) |

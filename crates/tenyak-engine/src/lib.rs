@@ -6,6 +6,7 @@ pub mod forward;
 pub mod mtp;
 pub mod pick;
 pub mod prefix;
+pub mod prefixstore;
 pub mod golden;
 pub mod hc;
 pub mod imageproc;

@@ -7,7 +7,7 @@
 //! Run with:
 //!   ./target/release/memplan models/qwen4-35b-a3b [--slots 8] [--len 32768] [--tokens 2048]
 //!       [--prefix-checkpoints 4] [--dflash] [--kv-cache-gb G] [--seq N]
-//!       [--kv-cache-dtype bf16|fp8|nvfp4]
+//!       [--kv-cache-dtype bf16|fp8|nvfp4] [--prefix-cache-gb G]
 //!
 //! `--kv-cache-gb G` plans a pooled KV cache (`tenyak-serve --kv-cache-gb`):
 //! the per-slot fixed state for every slot plus one KV budget of G GiB, and
@@ -15,6 +15,9 @@
 //! `--kv-cache-dtype` plans the KV rows in that format; the dense plan also
 //! prints every format's bytes per token, tokens per GiB and streams at
 //! 128k / 512k / 1M side by side.
+//! `--prefix-cache-gb G` adds the prefix store (`tenyak-serve
+//! --prefix-cache-gb`): G GiB allocated at startup, and how many stored
+//! conversations of `--seq` tokens it holds.
 
 use std::path::Path;
 
@@ -39,6 +42,7 @@ fn main() {
     let mut kv_gb: Option<f64> = None;
     let mut seq = 4096usize;
     let mut dtype = KvDtype::Bf16;
+    let mut store_gb = 0.0f64;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -54,6 +58,7 @@ fn main() {
             "--kv-cache-gb" => kv_gb = Some(args[i + 1].parse().unwrap()),
             "--seq" => seq = args[i + 1].parse().unwrap(),
             "--kv-cache-dtype" => dtype = KvDtype::parse(&args[i + 1]).unwrap(),
+            "--prefix-cache-gb" => store_gb = args[i + 1].parse().unwrap(),
             _ => {}
         }
         i += 2;
@@ -96,6 +101,29 @@ fn main() {
 
     let _s = Stream::new().expect("stream");
     let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0;
+    // the prefix store: a conversation of `seq` tokens is stored with its
+    // rows (KV, pooled keys, the head's) and three running-state copies (its
+    // live end, prompt end and prompt tail), each rounded up to the store's
+    // blocks
+    let store = tenyak_engine::kvpool::gib_bytes(store_gb).unwrap_or(0) as u64;
+    let print_store = |pool: &StatePool| {
+        if store == 0 {
+            return;
+        }
+        let per_token = pool.per_slot_bytes().1;
+        let per_token = per_token + if mtp { per_token / pool.n_full.max(1) } else { 0 };
+        let blk = tenyak_engine::prefixstore::BLOCK as u64;
+        let snap = tenyak_engine::prefix::snapshot_bytes(pool, tc, mtp, false) as u64;
+        let conv = |n: usize| (per_token as u64 * n as u64).next_multiple_of(blk) + 3 * snap.next_multiple_of(blk);
+        println!(
+            "prefix store: {:.2} GiB allocated; a stored {seq}-token conversation takes {:.1} MiB ({} fit), a 32k one {:.1} MiB ({} fit)",
+            gib(store),
+            conv(seq) as f64 / 1048576.0,
+            store / conv(seq),
+            conv(32768) as f64 / 1048576.0,
+            store / conv(32768)
+        );
+    };
     if let Some(gb) = kv_gb {
         // pooled: reserve the address space only; nothing per-token is backed
         let pool = StatePool::new_paged(tc, slots, max_len, dtype).expect("paged state pool");
@@ -127,6 +155,7 @@ fn main() {
             gib(dense_slot * slots as u64),
             gib(dense_slot * 4)
         );
+        print_store(&pool);
         return;
     }
     let state = StatePool::new(tc, slots, max_len, dtype).expect("state pool");
@@ -159,8 +188,9 @@ fn main() {
         gib(prefix_bytes)
     );
 
+    print_store(&state);
     let total_mem = info.total_mem as u64;
-    let used = weight_bytes + state.device_bytes() as u64 + ws.device_bytes() as u64 + prefix_bytes;
+    let used = weight_bytes + state.device_bytes() as u64 + ws.device_bytes() as u64 + prefix_bytes + store;
     let headroom = total_mem.saturating_sub(used);
     println!(
         "total {:.1} GiB, planned {:.1} GiB, headroom {:.1} GiB",

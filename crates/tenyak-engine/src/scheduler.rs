@@ -1471,6 +1471,8 @@ impl Scheduler {
     /// Release idle `slot`'s pages and everything that relied on its rows.
     fn kv_evict(&mut self, slot: usize) -> Result<(), String> {
         if let Some(pc) = self.prefix.as_mut() {
+            // with a prefix store, its state is copied there first
+            pc.spill(&self.engine, slot, None);
             pc.forget(slot);
         }
         self.slot_taken(slot, None);
@@ -1781,6 +1783,9 @@ impl Scheduler {
                 break;
             }
             let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
+            if let Some(pc) = self.prefix.as_mut() {
+                pc.spill(&self.engine, dst, None);
+            }
             if self.fork_fault == ForkFault::SkipRunning {
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
                 let head = self.engine.mtp.as_ref().map_or(0, |m| m.rows[pslot].min(pos));
@@ -1937,6 +1942,11 @@ impl Scheduler {
                     protect.push(dst);
                     if !self.kv_room(need, &protect)? {
                         break;
+                    }
+                }
+                if src != dst {
+                    if let Some(pc) = self.prefix.as_mut() {
+                        pc.spill(&self.engine, dst, None);
                     }
                 }
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;

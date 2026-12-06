@@ -399,6 +399,19 @@ impl Api {
                 "copies": s.prefix_copies.load(Ordering::Relaxed),
                 "copied_tokens": s.prefix_copied_tokens.load(Ordering::Relaxed),
                 "waits": s.prefix_waits.load(Ordering::Relaxed),
+                "store": {
+                    "enabled": self.worker.info().prefix_store_bytes > 0,
+                    "budget_bytes": self.worker.info().prefix_store_bytes,
+                    "used_bytes": s.store_used.load(Ordering::Relaxed),
+                    "entries": s.store_entries.load(Ordering::Relaxed),
+                    "points": s.store_points.load(Ordering::Relaxed),
+                    "hits": s.store_hits.load(Ordering::Relaxed),
+                    "hit_tokens": s.store_tokens.load(Ordering::Relaxed),
+                    "saves": s.store_saves.load(Ordering::Relaxed),
+                    "evictions": s.store_evictions.load(Ordering::Relaxed),
+                    "superseded": s.store_superseded.load(Ordering::Relaxed),
+                    "skipped": s.store_skipped.load(Ordering::Relaxed),
+                },
             },
         });
         // 503 while draining, so a load balancer stops sending work here

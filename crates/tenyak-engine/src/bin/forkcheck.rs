@@ -322,7 +322,7 @@ fn main() {
     let tiny = vocab < 1024;
     let (budget, chunk, max_len, m) = if tiny { (32, 16, 1024, 12) } else { (1024, 512, 8192, 24) };
     let pcfg = if tiny {
-        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16 }
+        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0 }
     } else {
         PrefixConfig::default()
     };

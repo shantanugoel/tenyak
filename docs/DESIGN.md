@@ -391,7 +391,8 @@ starts with tokens some slot was fed resumes from that state instead of
 prefilling them again: in that slot, or in another one the state is copied
 to (`tenyak-serve` default; `--no-prefix-cache` turns it off; the
 scheduler's library default is off, so benches and gate references are
-unchanged).
+unchanged).  Slots that lose their state can first be copied to a prefix
+store (`--prefix-cache-gb`, §5.8).
 
 The hybrid makes this more than "keep the KV":
 
@@ -719,7 +720,7 @@ Policy (the scheduler; module docs "The pooled KV cache"):
 * **The prefix cache lives in the free pages.**  An idle slot keeps its pages
   as cached state (`--kv-cache-gb` counts them) until admission or growth
   needs them; evicting a slot drops its live end and the snapshots no other
-  slot holds.  Choices of an `n > 1` request still waiting for their fork
+  slot holds (with a prefix store, §5.8, it is stored first).  Choices of an `n > 1` request still waiting for their fork
   keep the rows of the slots they need until last.
 * **Visible.**  The startup log prints the budget and how many full-length
   slots it would hold; `/health` has `kv_cache` (budget, used, running,
@@ -805,6 +806,96 @@ rows quantised; bf16 stays the default and its path is the old code.
   caught.  The tiny-model scheduler, prefix, fork and pool checks run under
   each format (`fast`); on the real checkpoint `nllcheck` against bf16 KV
   next to bf16's chunk-size floor and speculation == plain (`correct`).
+
+### 5.8 Prefix store (`prefixstore.rs`, `prefix.rs`)
+
+Phase 3 of the prefix cache (issue #12): `--prefix-cache-gb G` keeps cached
+prefixes beyond the slots, so more conversations stay warm than there are
+slots.  Off by default; without it nothing changes.
+
+**Why still, after the pooled KV cache.**  With `--kv-cache-gb` a slot is
+cheap, so raising `--slots` also keeps more conversations warm: 8
+conversations on 8 slots (pooled, 8 GiB) all resume from their slot, with
+the same TTFT as the store gives on 4 (`docs/BENCH.md`, "Prefix store"; ~290
+vs ~295 ms a turn at 4k).  For the issue's literal case, `--slots 4`, it
+does nothing, and it ties two things the store keeps apart:
+
+* `--slots` is also the concurrency: 8 slots admit 8 requests at once,
+  which a latency-minded deployment may not want, and every slot keeps its
+  61.6 MiB of running state and `--prefix-checkpoints` snapshots (308 MiB at
+  the default 4) whether or not it is warm;
+* the default (dense) layout reserves `--max-len` of KV per slot (2.9 GiB at
+  128k), so more slots are not cheap there; the store holds a conversation
+  at its actual length (~92 MiB of rows at 4k, ~730 MiB at 32k, plus the
+  state copies);
+* under `--kv-cache-gb`, idle slots' pages are the first thing released when
+  running requests need room; the store is its own budget, so warm
+  conversations survive a burst of load (and an evicted idle slot is stored
+  on the way out).
+
+So both are supported: many slots with a pooled cache when concurrency is
+wanted anyway, the store when it is not.  A stored conversation costs more
+than its KV pages in a slot (the state copies), and a store hit pays a copy
+in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
+
+* **What is stored.**  When an idle slot is about to lose everything it
+  holds (a request that reuses none of it takes it from position 0, a hit
+  is copied into it, an `n > 1` choice starts in it, or the pooled KV cache
+  evicts it), and only then: its positional rows `[0, len)` (the QSA KV
+  rows in the cache's dtype with their scales, the pooled indexer keys of
+  the complete groups, the MTP head's rows and keys; `Engine::store_ranges`,
+  the same ranges a copy between slots moves) and its resume points, each a
+  copy of the running state (the snapshot pieces): the live end, and the
+  pool snapshots the slot holds, at most `--prefix-checkpoints` of them, the
+  most recently used.  A slot cut back in place (a regenerate, a next turn
+  that re-tokenised differently) is not stored: the conversation goes on in
+  that slot, and the abandoned branch is what the client let go.
+* **Matching.**  The store's entries are matched like slots (`r` = the
+  deepest point at or below the common prefix, the first image row and
+  `prompt_len - 1`); a slot wins a tie.  A hit goes to an empty free slot,
+  else the least recently used (stored first), and copies the rows `[0, r)`
+  and the point's running state in: `Admission::store`, counted in the
+  prefix cache's hits and `cached_tokens` as any hit.  With a store on, a
+  copied snapshot hit also takes the least recently used non-holder rather
+  than the one holding the fewest tokens (nothing is lost by taking it).
+* **Superseding.**  A slot restored from entry E at `r` remembers it
+  (`origin`, capped as the slot is cut back or overwritten).  When that slot
+  is stored, its rows `[0, r)` are E's bit for bit, so E's points up to `r`
+  are taken out of E: its message boundaries move into the new entry
+  without a copy, its earlier live end, prompt end and tail are let go, and
+  E is dropped once empty.  A conversation's turns then replace each other
+  instead of piling up.  An entry restored at its live end is evicted
+  before any other (its slot carries all of it on); otherwise least
+  recently used (saved or hit) first.
+* **Memory.**  One `cudaMalloc` of G at startup (it is one budget with
+  everything else on the unified memory: the startup log and `memplan
+  --prefix-cache-gb` print it with an estimate of conversations held),
+  cut into 2 MiB blocks; an entry's rows and each point take a run of
+  blocks, contiguous when the arena allows, else scattered (more copies,
+  nothing else).  A save evicts entries until it fits, then drops its
+  oldest points, then gives up (`skipped`).  All copies go on the engine
+  stream, so a block freed and reused is ordered with every read of it.
+  Copies run at device bandwidth: a 4k conversation (rows + three state
+  copies, ~280 MB) is a few ms each way.
+* **Exactness.**  A store hit is the same copy as a hit copied from another
+  slot, so the same rule holds: bit-identical to a cold run split where the
+  history's calls ended.  `prefixcheck` runs 8 conversations on 4 slots
+  (every second turn resumes from the store at its live end, every third
+  at the stored prompt end of a diverging reply), compares the logits rows
+  and the slot's whole state at the end with the cold run's, with MTP
+  drafting; then a budget that holds six of the eight (entries evicted,
+  every later turn still a store hit), the pooled KV cache evicting idle
+  slots into the store, and four negative controls (a resume without the
+  point's running state, without the KV rows, the pooled keys or the head's
+  rows) caught.
+* **Visible.**  `/health` `prefix_cache.store` (budget, used, entries,
+  points, hits, hit tokens, saves, evictions, superseded, skipped);
+  `/metrics` `tenyak:prefix_store_{hits,hit_tokens,saves,evictions}_total`,
+  `tenyak:prefix_store_usage_perc`, `tenyak:prefix_store_entries`.
+* **Not done.**  Persistence across restarts (llama.cpp's slot save /
+  restore): it would need a format keyed by model, dtype and engine version
+  and a disk budget, and a restart is rare next to the conversations a
+  store already keeps; the arena could be written out as it stands.
 
 ## 6. Correctness oracle
 

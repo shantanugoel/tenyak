@@ -160,9 +160,12 @@ struct Ctx {
 
 impl Ctx {
     fn sched(&mut self, spec: usize, fault: Fault) -> Scheduler {
+        self.sched_cfg(spec, fault, self.pcfg)
+    }
+    fn sched_cfg(&mut self, spec: usize, fault: Fault, pcfg: PrefixConfig) -> Scheduler {
         let mut sc = Scheduler::new(self.eng.take().expect("engine"), self.budget, self.chunk).expect("scheduler");
         sc.set_speculative(spec);
-        sc.enable_prefix_cache(self.pcfg).expect("prefix cache");
+        sc.enable_prefix_cache(pcfg).expect("prefix cache");
         let pc = sc.prefix_cache_mut().unwrap();
         pc.set_record(true);
         pc.set_fault(fault);
@@ -374,6 +377,61 @@ fn busy_copy_check(ctx: &mut Ctx, sh: &Shared, spec: usize, name: &str, fail: &m
     }
 }
 
+/// More conversations than slots, with the prefix store: `n` conversations
+/// take a first turn each (the engine has 4 slots, so the earliest ones are
+/// stored when later ones take their slots), then `second` of them a second
+/// turn (their prompt, reply and a new message), then `third` of them a
+/// third turn that diverges in the middle of the second reply.  Returns
+/// every step, and each step's slot state at its end.
+#[allow(clippy::too_many_arguments)]
+fn store_scenario(
+    ctx: &mut Ctx,
+    convs: &[Vec<u32>],
+    msgs: &[Vec<u32>],
+    second: usize,
+    third: usize,
+    spec: usize,
+    fault: Fault,
+    store_bytes: usize,
+    m: usize,
+) -> (Vec<Step>, Vec<Vec<(&'static str, u64)>>, tenyak_engine::prefixstore::StoreStats, u64) {
+    let cfg = PrefixConfig { store_bytes, ..ctx.pcfg };
+    let mut sc = ctx.sched_cfg(spec, fault, cfg);
+    let mut steps = Vec::new();
+    let mut digests = Vec::new();
+    let mut run = |ctx: &Ctx, sc: &mut Scheduler, name: &'static str, r: Req| {
+        let st = ctx.run(sc, name, &r);
+        digests.push(sc.engine().slot_digest(st.adm.slot).expect("digest"));
+        st
+    };
+    let mut t1 = Vec::new();
+    for c in convs {
+        t1.push(run(ctx, &mut sc, "store: turn 1", req(c.clone(), m)));
+    }
+    let mut t2 = Vec::new();
+    for (i, c) in convs.iter().enumerate().take(second) {
+        let mut p = c.clone();
+        p.extend(&t1[i].out.tokens);
+        p.extend(&msgs[i]);
+        t2.push(run(ctx, &mut sc, "store: turn 2", req(p, m)));
+    }
+    let mut t3 = Vec::new();
+    for i in 0..third {
+        let mut p = t2[i].req.tokens.clone();
+        let r2 = &t2[i].out.tokens;
+        p.extend(&r2[..(r2.len() / 2).max(1)]);
+        p.extend(&msgs[(i + 3) % msgs.len()]);
+        t3.push(run(ctx, &mut sc, "store: turn 3, diverging mid-reply", req(p, m)));
+    }
+    let stats = sc.prefix_cache().unwrap().store_stats().unwrap_or_default();
+    let evicted = sc.kv_counts().evictions;
+    ctx.put(sc);
+    steps.extend(t1);
+    steps.extend(t2);
+    steps.extend(t3);
+    (steps, digests, stats, evicted)
+}
+
 fn clone_step(st: &Step) -> Step {
     Step { name: st.name, req: st.req.clone(), out: st.out.clone(), adm: st.adm.clone(), splits: st.splits.clone() }
 }
@@ -394,13 +452,14 @@ fn main() {
     let tiny = vocab < 1024;
     let has_vision = cfg.vision_config.is_some() && cfg.image_token_id.is_some();
     let image_token = cfg.image_token_id;
+    let video_token = cfg.video_token_id;
 
     // Sizes: the tiny model gets a low tail threshold so its short prompts
     // exercise the tail snapshot; the real one runs the serving defaults on
     // ~2.6k-token prompts in 1024-row steps.
     let (budget, chunk, max_len, m) = if tiny { (32, 16, 1024, 12) } else { (1024, 512, 8192, 24) };
     let pcfg = if tiny {
-        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16 }
+        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0 }
     } else {
         PrefixConfig::default()
     };
@@ -744,6 +803,161 @@ fn main() {
     busy_copy_check(&mut ctx, &sh, 0, "plain", &mut fail);
     if has_head {
         busy_copy_check(&mut ctx, &sh, 1, "MTP k=1", &mut fail);
+    }
+
+    // ---- the prefix store: 8 conversations on 4 slots ------------------------
+    {
+        let n = 8;
+        let convs: Vec<Vec<u32>> = (0..n).map(|i| if tiny { text(40 + i, 50 + 3 * i) } else { text(40 + i, 700 + 40 * i) }).collect();
+        let msgs: Vec<Vec<u32>> = (0..n).map(|i| if tiny { text(60 + i, 12) } else { text(60 + i, 120) }).collect();
+        let store_bytes = if tiny { 96 << 20 } else { 3 << 30 };
+        let (steps, digests, stats, _) = store_scenario(&mut ctx, &convs, &msgs, n, 2, k_head, Fault::None, store_bytes, m);
+        // every second and third turn resumes from the store: the second at
+        // its live end, the third at the second turn's prompt end
+        let mut store_hits = 0usize;
+        let mut checked = 0usize;
+        for (i, st) in steps.iter().enumerate() {
+            let a = &st.adm;
+            let turn = if i < n { 1 } else if i < 2 * n { 2 } else { 3 };
+            let want_src = match turn {
+                1 => None,
+                2 => Some(CachePoint::LiveEnd),
+                _ => Some(CachePoint::PromptEnd),
+            };
+            let want_cached = match turn {
+                1 => 0,
+                2 => steps[i - n].req.tokens.len() + steps[i - n].out.tokens.len() - 1,
+                _ => steps[i - n].req.tokens.len(),
+            };
+            // (the random tiny model may emit a vision placeholder id, which
+            // ends any match: the deepest point before it then)
+            let ph = st.req.tokens[..want_cached].iter().position(|&t| Some(t as u64) == image_token || Some(t as u64) == video_token);
+            let ok = match ph {
+                None => a.source == want_src && a.cached == want_cached,
+                Some(p) => a.source.is_some() && a.cached <= p,
+            } && a.store == (turn > 1)
+                && st.out.cached == a.cached;
+            if !ok {
+                fail(format!(
+                    "store, conversation {} turn {turn}: resumed at {} from {:?} (store {}), expected {want_cached} from {want_src:?}",
+                    i % n,
+                    a.cached,
+                    a.source,
+                    a.store
+                ));
+            }
+            if turn == 1 {
+                continue;
+            }
+            store_hits += 1;
+            // the real checkpoint: three cold references are enough
+            if !tiny && !matches!(i, 8 | 13 | 16) {
+                continue;
+            }
+            checked += 1;
+            let (cold, dc) = ctx.cold_spec(st, k_head);
+            let same = cold.hashes == st.out.hashes && cold.tokens == st.out.tokens;
+            let diff: Vec<&str> = digests[i].iter().zip(&dc).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+            println!(
+                "store, conversation {} turn {turn}: slot {}, resumed at {} of {} ({}, from the store{}), {} logits rows {} the cold run split alike, state at the end {}",
+                i % n,
+                a.slot,
+                a.cached,
+                a.prompt_len,
+                a.source.map_or("miss", |s| s.as_str()),
+                if has_head { format!(", MTP k={k_head}, head in step: {}", a.head) } else { String::new() },
+                st.out.hashes.len(),
+                if same { "bit-identical to" } else { "DIFFER from" },
+                if diff.is_empty() { "identical (every part)".to_string() } else { format!("DIFFERS in {diff:?}") }
+            );
+            if !same || !diff.is_empty() || st.out.hashes.is_empty() || (has_head && !a.head) {
+                fail(format!("store, conversation {} turn {turn}: differs from its cold run (or lost the head)", i % n));
+            }
+        }
+        println!(
+            "store: {store_hits} of {} later turns resumed from the store ({checked} checked against cold runs); {} saves, {} points, {} superseded, {} evicted, {} entries holding {:.1} of {:.1} MiB at the end",
+            steps.len() - n,
+            stats.saves,
+            stats.saved_points,
+            stats.superseded,
+            stats.evictions,
+            stats.entries,
+            stats.used_bytes as f64 / 1048576.0,
+            stats.budget_bytes as f64 / 1048576.0
+        );
+        hits += checked;
+        if stats.used_bytes > stats.budget_bytes || stats.saves == 0 {
+            fail("store: over its budget, or nothing stored".into());
+        }
+        // a budget that holds about six of the eight: entries are evicted
+        // (least recently used first), and every later turn still resumes
+        // from the store, since only four conversations (and the one being
+        // stored) are out of a slot at a time, a stored turn supersedes the
+        // one it continued, and an entry restored at its live end goes first
+        {
+            let tight = (stats.used_bytes as usize * 6 / 8).next_multiple_of(2 << 20);
+            let (steps, _, st, _) = store_scenario(&mut ctx, &convs, &msgs, n, 2, 0, Fault::None, tight, m);
+            let later = &steps[n..];
+            let hit = later.iter().filter(|s| s.adm.store && s.adm.cached > 0).count();
+            println!(
+                "store at {:.0} MiB: {hit} of {} later turns resumed from the store; {} evicted, {} superseded, {} skipped, {:.1} MiB held at the end",
+                tight as f64 / 1048576.0,
+                later.len(),
+                st.evictions,
+                st.superseded,
+                st.skipped,
+                st.used_bytes as f64 / 1048576.0
+            );
+            if hit != later.len() || st.evictions == 0 || st.used_bytes > st.budget_bytes {
+                fail("store: a tight budget lost a conversation, or evicted nothing".into());
+            }
+        }
+        // the pooled KV cache with room for about two of the conversations:
+        // idle slots are evicted to admit the next one, and stored first, so
+        // every later turn still resumes from the store, bit-identical
+        if let Some(kv) = ctx.eng.as_ref().unwrap().kv_budget() {
+            let e = ctx.eng.as_mut().unwrap();
+            let longest = convs.iter().map(|c| c.len()).max().unwrap_or(0) + 3 * (m + msgs[0].len()) + 64;
+            e.set_kv_budget(2 * e.kv_fresh(longest) + e.kv_fresh(longest) / 2).expect("budget");
+            let (steps, digests, st, evicted) = store_scenario(&mut ctx, &convs, &msgs, n, 1, k_head, Fault::None, store_bytes, m);
+            ctx.eng.as_mut().unwrap().set_kv_budget(kv).expect("budget");
+            let later = &steps[n..];
+            let hit = later.iter().filter(|s| s.adm.store && s.adm.cached > 0).count();
+            let probe = n + 1;
+            let (cold, dc) = ctx.cold_spec(&steps[probe], k_head);
+            let same = cold.hashes == steps[probe].out.hashes && digests[probe].iter().zip(&dc).all(|(a, b)| a.1 == b.1);
+            println!(
+                "store with the pooled KV cache evicting idle slots ({evicted} evictions, {} saves): {hit} of {} later turns resumed from the store; conversation 1 turn 2 {}",
+                st.saves,
+                later.len(),
+                if same { "bit-identical to its cold run (rows and state)" } else { "DIFFERS from its cold run" }
+            );
+            if hit != later.len() || evicted == 0 || !same {
+                fail("store: idle slots evicted by the pooled KV cache were not stored and resumed exactly".into());
+            }
+        }
+        // negative controls: a store resume without the running state, or
+        // leaving out the KV rows, the pooled indexer keys or the head's rows
+        let mut faults = vec![Fault::SkipStoreState, Fault::SkipKvRows, Fault::SkipIndexerKeys];
+        if has_head {
+            faults.push(Fault::SkipHeadRows);
+        }
+        for fault in faults {
+            let (steps, digests, _, _) = store_scenario(&mut ctx, &convs[..5], &msgs, 1, 0, k_head, fault, store_bytes, m);
+            let st = &steps[5];
+            let (cold, dc) = ctx.cold_spec(st, k_head);
+            let diff: Vec<&str> = digests[5].iter().zip(&dc).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+            let rows = cold.hashes != st.out.hashes;
+            let ok = st.adm.store && (rows || !diff.is_empty());
+            println!(
+                "NEGATIVE CONTROL {fault:?} (store): {}state at the end differs in {diff:?}{}",
+                if rows { "logits rows differ; " } else { "logits rows identical; " },
+                if ok { " (ok)" } else { "" }
+            );
+            if !ok {
+                fail(format!("negative control {fault:?} on a store resume was not caught"));
+            }
+        }
     }
 
     // ---- speculation after hits == plain ---------------------------------

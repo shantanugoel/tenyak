@@ -4,7 +4,9 @@
     tools/gpu tools/serve_e2e.py [--model models/qwen4-35b-a3b] [--port 8098]
     tools/gpu tools/serve_e2e.py --tiny     # timings, /metrics, a shared system prompt, grammar masks, logprobs,
                                             # the basic surface, /tokenize, --max-queue, --request-timeout,
-                                            # graceful shutdown, CORS; tiny MTP model
+                                            # graceful shutdown, CORS, the prefix store; tiny MTP model
+    tools/gpu --exclusive tools/serve_e2e.py --store-bench   # 8 chats round robin on 4 slots: the prefix
+                                            # store against no store and against 8 slots (TTFT, cached tokens)
 
 Starts `tenyak-serve` (API key, local media under refdata/video), then drives
 it the way local-model clients do and asserts on every answer.  Each feature
@@ -87,7 +89,12 @@ def main():
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--server", default="./target/release/tenyak-serve")
     ap.add_argument("--tiny", action="store_true", help="against tools/oracle/tiny-model-mtp: timings, /metrics, the grammar mask")
+    ap.add_argument("--store-bench", action="store_true",
+                    help="real checkpoint: 8 chats round robin, --slots 4 with and without --prefix-cache-gb, and --slots 8")
+    ap.add_argument("--store-gb", default="4")
     args = ap.parse_args()
+    if args.store_bench:
+        return store_bench(args)
     port = args.port or (free_port() if args.tiny else 8098)
     base = f"http://127.0.0.1:{port}"
     os.makedirs("tmp/logs", exist_ok=True)
@@ -1804,7 +1811,8 @@ def kill_server(proc):
 def run_robustness(args):
     for label, fn in [("queue", run_queue), ("queue-control", run_queue_control), ("timeout", run_timeout),
                       ("timeout-queued", run_timeout_queued), ("shutdown", run_shutdown),
-                      ("shutdown-twice", run_shutdown_twice), ("cors-any", run_cors_any), ("n", run_n_robust)]:
+                      ("shutdown-twice", run_shutdown_twice), ("cors-any", run_cors_any), ("n", run_n_robust),
+                      ("store", run_store), ("store-off", run_store_off)]:
         extra = {"queue": ["--slots", "1", "--max-queue", "1",
                            "--cors-origin", "http://ok.example,http://two.example", "--cors-origin", "http://three.example"],
                  "queue-control": ["--slots", "1"],
@@ -1813,7 +1821,9 @@ def run_robustness(args):
                  "shutdown": ["--slots", "5", "--shutdown-grace", "5"],
                  "shutdown-twice": ["--slots", "1", "--shutdown-grace", "30"],
                  "cors-any": ["--slots", "1", "--cors-origin", "*"],
-                 "n": ["--slots", "2", "--request-timeout", "4", "--shutdown-grace", "1"]}[label]
+                 "n": ["--slots", "2", "--request-timeout", "4", "--shutdown-grace", "1"],
+                 "store": ["--slots", "2", "--prefix-cache-gb", "0.25"],
+                 "store-off": ["--slots", "2"]}[label]
         proc, base = start_server(args, extra, label)
         if base is None:
             kill_server(proc)
@@ -1824,6 +1834,132 @@ def run_robustness(args):
             check(f"{label}: ran to the end", False, repr(e))
         finally:
             kill_server(proc)
+
+
+# ---- the prefix store (--prefix-cache-gb): more chats than slots ----------------
+
+def store_round_robin(base, docs, turns, body, follow):
+    """len(docs) chats taking turns round robin, `turns` turns each: turn 1 is
+    the doc, every later turn the conversation so far (each reply sent back
+    as the client got it) and a follow-up.  Returns, per turn, one
+    (cached_tokens, prompt_tokens, the previous turn's prompt_tokens,
+    TTFT ms = timings.queue_ms + prompt_ms) per chat."""
+    convs = [[{"role": "user", "content": d}] for d in docs]
+    prev = [0] * len(docs)
+    out = []
+    for t in range(turns):
+        row = []
+        for i, msgs in enumerate(convs):
+            s, r = call(base, "/v1/chat/completions", {"messages": msgs, **body})
+            if s != 200:
+                row.append((-1, 0, prev[i], 0.0))
+                continue
+            u, tm = r.get("usage", {}), r.get("timings", {})
+            c = u.get("prompt_tokens_details", {}).get("cached_tokens", -1)
+            row.append((c, u.get("prompt_tokens", 0), prev[i], tm.get("queue_ms", 0.0) + tm.get("prompt_ms", 0.0)))
+            prev[i] = u.get("prompt_tokens", 0)
+            m = r["choices"][0]["message"]
+            msgs.append({"role": "assistant", "content": m.get("content"), "reasoning_content": m.get("reasoning_content")})
+            msgs.append({"role": "user", "content": follow[(t + i) % len(follow)]})
+        out.append(row)
+    return out
+
+
+def store_tiny_docs():
+    return [f"Chat {i}: " + "".join(chr(97 + (i * 7 + k * k) % 26) for k in range(160)) for i in range(4)]
+
+
+def run_store(base, proc):
+    """--slots 2 --prefix-cache-gb 0.25: 4 chats round robin, 3 turns.  Each
+    chat's slot is taken by another before its next turn, so every later turn
+    resumes from the store, at least at the end of its previous prompt."""
+    s, h0 = health(base)
+    st0 = h0.get("prefix_cache", {}).get("store", {})
+    m0 = parse_metrics(scrape(base)[2])
+    res = store_round_robin(base, store_tiny_docs(), 3, {"max_tokens": 8, "temperature": 0},
+                            ["Go on.", "And then?", "Why?"])
+    later = [x for row in res[1:] for x in row]
+    ok = all(p0 <= c < p for c, p, p0, _ in later)
+    check("prefix store: 4 chats on 2 slots, round robin: every later turn resumes at least at its previous prompt's end",
+          ok, f"(cached, prompt, previous prompt): {[x[:3] for x in later]}")
+    s, h1 = health(base)
+    st = h1.get("prefix_cache", {}).get("store", {})
+    hits = st.get("hits", 0) - st0.get("hits", 0)
+    check("prefix store: /health counts a store hit for each later turn, saves, bytes within its size",
+          st.get("enabled") is True and hits == len(later) and st.get("saves", 0) >= len(later)
+          and 0 < st.get("used_bytes", 0) <= st.get("budget_bytes", 0) == 1 << 28, json.dumps(st))
+    m1 = parse_metrics(scrape(base)[2])
+    d = lambda n: val(m1, n) - val(m0, n)  # noqa: E731
+    cached = sum(x[0] for row in res for x in row)
+    check("prefix store: /metrics store hits and tokens equal /health's, prefix-cache hit tokens equal the responses' sum",
+          d("tenyak:prefix_store_hits_total") == hits and d("tenyak:prefix_store_hit_tokens_total") == st.get("hit_tokens", -1)
+          - st0.get("hit_tokens", 0) and d("vllm:prefix_cache_hits_total") == cached
+          and d("tenyak:prefix_store_saves_total") == st.get("saves", 0) - st0.get("saves", 0)
+          and 0 < val(m1, "tenyak:prefix_store_usage_perc") <= 1,
+          f"store hits {d('tenyak:prefix_store_hits_total')}, tokens {d('tenyak:prefix_store_hit_tokens_total')}, "
+          f"prefix hits {d('vllm:prefix_cache_hits_total')} vs {cached}")
+
+
+def run_store_off(base, proc):
+    """The control: the same chats without the store reuse nothing after their
+    first turn (each one's slot went to another chat)."""
+    res = store_round_robin(base, store_tiny_docs(), 3, {"max_tokens": 8, "temperature": 0},
+                            ["Go on.", "And then?", "Why?"])
+    later = [x[0] for row in res[1:] for x in row]
+    s, h = health(base)
+    st = h.get("prefix_cache", {}).get("store", {})
+    check("prefix store control: without it, the same chats on 2 slots reuse nothing after their first turn",
+          later and all(c == 0 for c in later) and st.get("enabled") is False, f"cached {later}; store {json.dumps(st)}")
+
+
+def store_bench(args):
+    """8 chats on the real checkpoint, round robin, 3 turns, each turn 1 a
+    ~3.5k-token document: --slots 4 with the prefix store, without it, and
+    --slots 8 without it.  Prints each turn's TTFT and cached tokens."""
+    essay = open(os.path.join(ROOT, "refdata/prompts/essay.txt")).read()
+    docs = []
+    for i in range(8):
+        off = i * 3700
+        rot = essay[off:] + "\n\n" + essay[:off]
+        docs.append(f"Document {i + 1}.\n\n" + rot[:14000] + "\n\nWhat is this document about, in two sentences?")
+    follow = ["Which claim in it is the weakest, and why?", "Summarise your previous answer in one line.",
+              "Name one example it gives."]
+    body = {"max_tokens": 64, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    configs = [(f"--slots 4 --prefix-cache-gb {args.store_gb}", ["--slots", "4", "--prefix-cache-gb", args.store_gb]),
+               ("--slots 4", ["--slots", "4"]),
+               ("--slots 8", ["--slots", "8"])]
+    for label, extra in configs:
+        port = free_port()
+        base = f"http://127.0.0.1:{port}"
+        logf = f"tmp/logs/serve-store-bench-{len(extra)}-{extra[1]}.log"
+        cmd = [args.server, "--model", args.model or "models/qwen4-35b-a3b", "--listen", f"127.0.0.1:{port}",
+               "--max-len", "16384", "--api-key", KEY] + extra
+        proc = subprocess.Popen(cmd, stdout=open(logf, "w"), stderr=subprocess.STDOUT)
+        try:
+            if not wait_until(lambda: proc.poll() is not None or _up(base), 900, 1.0) or proc.poll() is not None:
+                check(f"store bench {label}: the server came up", False, logf)
+                continue
+            # warm-up: the first prefill pays the weight promotion
+            call(base, "/v1/completions", {"prompt": essay[:8000], "max_tokens": 2, "temperature": 0})
+            res = store_round_robin(base, docs, 3, body, follow)
+            s, h = health(base)
+            print(f"\n{label}")
+            print("turn  TTFT mean   min     max     cached of prompt   resumed at >= the previous prompt's end")
+            for t, row in enumerate(res):
+                tt = [x[3] for x in row]
+                good = sum(1 for c, p, p0, _ in row if t > 0 and c >= p0)
+                print(f"{t + 1:>4}  {sum(tt) / len(tt):>7.0f} ms {min(tt):>5.0f}  {max(tt):>6.0f}  "
+                      f"{sum(x[0] for x in row):>7} of {sum(x[1] for x in row):>6}   {good if t else '-'} of {len(row)}")
+            print("prefix cache:", json.dumps(h.get("prefix_cache", {})))
+            if "--prefix-cache-gb" in extra:
+                later = [x for row in res[1:] for x in row]
+                check(f"store bench {label}: every later turn resumes at least at its previous prompt's end",
+                      all(p0 <= c < p for c, p, p0, _ in later), f"{[x[:3] for x in later]}")
+        finally:
+            proc.terminate()
+            proc.wait(60)
+    print(f"serve_e2e: {'PASS' if not FAILS else 'FAIL: ' + ', '.join(FAILS)}")
+    return 1 if FAILS else 0
 
 
 def run_queue(base, proc):

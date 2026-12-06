@@ -18,10 +18,19 @@
 //! prompt of S tokens (two slots): the second one's TTFT with the cache off,
 //! and on, where its system prompt is copied from the first one's slot.
 //!
+//! `--interleave N` runs N conversations on `--slots S` slots (default 4),
+//! round robin for `--turns T` turns (default 3): turn 1 of each is
+//! `--history` tokens of its own text, every later turn the previous prompt,
+//! its reply and `--new` tokens; `--store-gb G` gives the prefix cache a
+//! prefix store of G GiB (`tenyak-serve --prefix-cache-gb`).  It prints each
+//! turn's TTFT and cached tokens per conversation, and the memory the prefix
+//! cache holds (`TENYAK_KV_CACHE_GB` pools the KV cache, as elsewhere).
+//!
 //! ```text
 //! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536
 //! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --splitcost 1536,3072,8192,16384,32768
 //! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --shared 4096,16384,65536
+//! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --interleave 8 --slots 4 --store-gb 4 --history 4096
 //! ```
 
 use std::path::Path;
@@ -69,6 +78,7 @@ fn main() {
     let mut splitcost: Vec<usize> = Vec::new();
     let mut shared: Vec<usize> = Vec::new();
     let (mut reply, mut new, mut reps) = (64usize, 256usize, 2usize);
+    let (mut interleave, mut nslots, mut turns, mut store_gb) = (0usize, 4usize, 3usize, 0.0f64);
     let mut i = 2;
     while i + 1 < args.len() {
         let v = &args[i + 1];
@@ -79,6 +89,10 @@ fn main() {
             "--reps" => reps = v.parse().expect("--reps"),
             "--splitcost" => splitcost = v.split(',').map(|x| x.parse().expect("--splitcost")).collect(),
             "--shared" => shared = v.split(',').map(|x| x.parse().expect("--shared")).collect(),
+            "--interleave" => interleave = v.parse().expect("--interleave"),
+            "--slots" => nslots = v.parse().expect("--slots"),
+            "--turns" => turns = v.parse().expect("--turns"),
+            "--store-gb" => store_gb = v.parse().expect("--store-gb"),
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -92,15 +106,29 @@ fn main() {
     if !shared.is_empty() {
         hist = shared.clone();
     }
-    let need = hist.iter().max().copied().unwrap_or(0) + 4 * new;
+    let need = if interleave > 0 {
+        interleave * (hist[0] + turns * new) + 4096
+    } else {
+        hist.iter().max().copied().unwrap_or(0) + 4 * new
+    };
     while text.len() < need {
         for s in sources {
             text.extend(read_ids(s));
         }
     }
-    let max_len = hist.iter().max().unwrap() + reply + 2 * new + 64;
+    let max_len = if interleave > 0 {
+        hist[0] + turns * (reply + new) + 64
+    } else {
+        hist.iter().max().unwrap() + reply + 2 * new + 64
+    };
     let budget = 16384;
-    let slots = if shared.is_empty() { 1 } else { 2 };
+    let slots = if interleave > 0 {
+        nslots
+    } else if shared.is_empty() {
+        1
+    } else {
+        2
+    };
     let engine = Engine::new(dir, budget, slots, max_len, SPEC_MAX_K.max(SPEC_MAX_ROWS) + 1).expect("engine");
     let mut eng = Some(engine);
     // warm-up: the first prefill of a process pays the weight promotion
@@ -108,6 +136,84 @@ fn main() {
         let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
         turn(&mut sc, &text[..4096], 4, Vec::new());
         eng = Some(sc.into_engine());
+    }
+    if interleave > 0 {
+        let h = hist[0];
+        let store = tenyak_engine::kvpool::gib_bytes(store_gb).unwrap_or(0);
+        let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
+        sc.enable_prefix_cache(PrefixConfig { store_bytes: store, ..PrefixConfig::default() }).expect("prefix cache");
+        sc.prefix_cache_mut().unwrap().set_record(true);
+        let pc = sc.prefix_cache().unwrap();
+        let e = sc.engine();
+        let state = e.state.device_bytes() + e.mtp.as_ref().map_or(0, |m| m.state.device_bytes());
+        let mib = |b: usize| b as f64 / 1048576.0;
+        println!(
+            "{interleave} conversations on {slots} slots, {turns} turns: turn 1 {h} tokens, then +reply (up to {reply}) +{new}; \
+             per-slot state {:.0} MiB{}, snapshot pool {:.0} MiB, prefix store {:.0} MiB",
+            mib(state),
+            if e.kv_budget().is_some() { " (KV pooled)" } else { " (KV dense)" },
+            mib(pc.device_bytes()),
+            mib(store)
+        );
+        // each conversation's own text, one after another
+        let mut prompts: Vec<Vec<u32>> = (0..interleave).map(|c| text[c * (h + turns * new)..c * (h + turns * new) + h].to_vec()).collect();
+        let mut kv_peak = 0usize;
+        println!("turn  TTFT mean (min-max)          cached of prompt (sum)   from the store");
+        for t in 0..turns {
+            let mut ttft = Vec::new();
+            let (mut cached, mut total) = (0usize, 0usize);
+            let s0 = sc.prefix_cache().unwrap().stats().store_hits;
+            let mut short = Vec::new();
+            for (c, p) in prompts.iter_mut().enumerate() {
+                let (tt, out, got) = turn(&mut sc, p, reply, Vec::new());
+                ttft.push(tt);
+                if t > 0 && got + new + 1 < p.len() {
+                    short.push(c);
+                }
+                cached += got;
+                total += p.len();
+                kv_peak = kv_peak.max(sc.engine().kv_used());
+                let off = c * (h + turns * new) + h + t * new;
+                p.extend(&out);
+                p.extend(&text[off..off + new]);
+            }
+            let s1 = sc.prefix_cache().unwrap().stats().store_hits;
+            let mean = ttft.iter().sum::<f64>() / ttft.len() as f64;
+            let (lo, hi) = ttft.iter().fold((f64::INFINITY, 0f64), |a, &x| (a.0.min(x), a.1.max(x)));
+            println!(
+                "{:>4}  {:>7.0} ms ({:>5.0}-{:>5.0} ms)  {:>8} of {:>8}        {} of {}{}",
+                t + 1,
+                mean * 1e3,
+                lo * 1e3,
+                hi * 1e3,
+                cached,
+                total,
+                s1 - s0,
+                interleave,
+                if short.is_empty() { String::new() } else { format!("  (conversations {short:?} resumed short of their history)") }
+            );
+        }
+        let pc = sc.prefix_cache().unwrap();
+        let p = pc.stats();
+        print!("prefix cache: {} hits, {} misses, {} from the store", p.hits, p.misses, p.store_hits);
+        if let Some(s) = pc.store_stats() {
+            print!(
+                "; store: {} saves, {} evicted, {} superseded, {} skipped, {} entries / {} points holding {:.0} of {:.0} MiB",
+                s.saves,
+                s.evictions,
+                s.superseded,
+                s.skipped,
+                s.entries,
+                s.points,
+                mib(s.used_bytes as usize),
+                mib(s.budget_bytes as usize)
+            );
+        }
+        println!();
+        if sc.engine().kv_budget().is_some() {
+            println!("pooled KV: peak {:.0} MiB backed", mib(kv_peak));
+        }
+        return;
     }
     if !shared.is_empty() {
         // two conversations with one system prompt of S tokens and different

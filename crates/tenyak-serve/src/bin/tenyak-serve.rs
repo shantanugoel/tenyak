@@ -60,6 +60,7 @@ struct Args {
     prefix_checkpoints: usize,
     prefix_min_split: usize,
     prefix_min_spacing: usize,
+    prefix_cache_gb: Option<f64>,
     logprobs_mode: tenyak_serve::logprobs::LogprobsMode,
     max_queue: Option<usize>,
     request_timeout: Option<f64>,
@@ -125,6 +126,12 @@ fn usage() -> ! {
                             miss (default 2048)
   --prefix-min-spacing N    boundaries in between: only N+ tokens apart
                             (default 8192)
+  --prefix-cache-gb G       a prefix store of G GiB, allocated at startup: an
+                            idle slot about to lose its cached state (another
+                            conversation takes it, or --kv-cache-gb evicts it)
+                            is copied there at its actual length, and prompts
+                            resume from it too, so more conversations stay
+                            warm than there are slots (default: none)
 
  completion length
   --default-max-tokens N    when a request does not say (default: the rest of
@@ -204,6 +211,7 @@ fn parse() -> Args {
         prefix_checkpoints: tenyak_engine::prefix::DEFAULT_CHECKPOINTS,
         prefix_min_split: tenyak_engine::prefix::MIN_SPLIT,
         prefix_min_spacing: tenyak_engine::prefix::MIN_SPACING,
+        prefix_cache_gb: None,
     };
     fn num<T: std::str::FromStr>(flag: &str, v: String) -> T {
         v.parse().unwrap_or_else(|_| {
@@ -287,6 +295,7 @@ fn parse() -> Args {
             "--prefix-checkpoints" => a.prefix_checkpoints = num(flag, value(&mut i)),
             "--prefix-min-split" => a.prefix_min_split = num(flag, value(&mut i)),
             "--prefix-min-spacing" => a.prefix_min_spacing = num(flag, value(&mut i)),
+            "--prefix-cache-gb" => a.prefix_cache_gb = Some(num(flag, value(&mut i))),
             "-h" | "--help" => usage(),
             other => {
                 eprintln!("unknown argument {other}");
@@ -378,6 +387,7 @@ fn main() {
             prefix_checkpoints: a.prefix_cache.then_some(a.prefix_checkpoints),
             prefix_min_split: a.prefix_min_split,
             prefix_min_spacing: a.prefix_min_spacing,
+            prefix_store: if a.prefix_cache { a.prefix_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes) } else { None },
             max_queue: a.max_queue,
             request_timeout: a.request_timeout.map(std::time::Duration::from_secs_f64),
         },
@@ -427,6 +437,21 @@ fn main() {
             a.prefix_min_split
         ),
         None => eprintln!("prefix cache off"),
+    }
+    if info.prefix_store_bytes > 0 {
+        // a conversation stored with its live end, prompt end and prompt
+        // tail: its rows plus three running-state copies
+        let conv = |tokens: usize| info.kv_token_bytes * tokens + 3 * info.prefix_snapshot_bytes.next_multiple_of(2 << 20);
+        eprintln!(
+            "prefix store: {:.2} GiB allocated, cached prefixes beyond the {} slots at their actual length \
+             (about {} conversations of 4k tokens, {} of 32k)",
+            info.prefix_store_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            info.slots,
+            info.prefix_store_bytes / conv(4096).max(1),
+            info.prefix_store_bytes / conv(32768).max(1)
+        );
+    } else if a.prefix_cache_gb.is_some_and(|g| g > 0.0) {
+        eprintln!("prefix store off (the prefix cache is off)");
     }
 
     let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {

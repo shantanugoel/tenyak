@@ -169,6 +169,15 @@ pub struct Metrics {
     pub prefix_hits: AtomicU64,
     /// Prefix-cache hits whose state was copied from another slot.
     pub prefix_copies: AtomicU64,
+    /// The prefix store (`--prefix-cache-gb`): hits (requests) and the
+    /// tokens they reused, slots stored, entries evicted; bytes held over
+    /// its size, entries held.
+    pub store_hits: AtomicU64,
+    pub store_tokens: AtomicU64,
+    pub store_saves: AtomicU64,
+    pub store_evictions: AtomicU64,
+    pub store_usage: Gauge,
+    pub store_entries: Gauge,
     // ---- histograms -------------------------------------------------------
     pub ttft: Histogram,
     pub itl: Histogram,
@@ -201,6 +210,12 @@ impl Metrics {
             prefix_queries: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
             prefix_copies: AtomicU64::new(0),
+            store_hits: AtomicU64::new(0),
+            store_tokens: AtomicU64::new(0),
+            store_saves: AtomicU64::new(0),
+            store_evictions: AtomicU64::new(0),
+            store_usage: Gauge::default(),
+            store_entries: Gauge::default(),
             ttft: Histogram::new(TTFT_BUCKETS.to_vec()),
             itl: Histogram::new(ITL_BUCKETS.to_vec()),
             e2e: Histogram::new(REQUEST_BUCKETS.to_vec()),
@@ -307,6 +322,42 @@ impl Metrics {
             &label,
             ld(&self.prefix_copies),
         );
+        counter(
+            &mut out,
+            "tenyak:prefix_store_hits_total",
+            "Prefix-cache hits resumed from the prefix store (--prefix-cache-gb), requests.",
+            &label,
+            ld(&self.store_hits),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_store_hit_tokens_total",
+            "Prompt tokens reused from the prefix store (included in vllm:prefix_cache_hits_total).",
+            &label,
+            ld(&self.store_tokens),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_store_saves_total",
+            "Idle slots copied into the prefix store before losing their cached state.",
+            &label,
+            ld(&self.store_saves),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_store_evictions_total",
+            "Prefix-store entries evicted to make room.",
+            &label,
+            ld(&self.store_evictions),
+        );
+        gauge(
+            &mut out,
+            "tenyak:prefix_store_usage_perc",
+            "Prefix-store bytes held over its size (--prefix-cache-gb). 1 means 100 percent.",
+            &label,
+            self.store_usage.get(),
+        );
+        gauge(&mut out, "tenyak:prefix_store_entries", "Prefixes held in the prefix store.", &label, self.store_entries.get());
 
         histogram(&mut out, "vllm:time_to_first_token_seconds", "Time from arrival to the first token.", &label, &self.ttft);
         histogram(&mut out, "vllm:inter_token_latency_seconds", "Time between a request's successive steps that emitted tokens.", &label, &self.itl);

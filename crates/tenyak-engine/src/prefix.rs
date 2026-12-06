@@ -85,6 +85,9 @@
 //! least recently used).  So the next turn of a conversation stays in place,
 //! and a new conversation that shares only the system prompt with an idle
 //! one is copied to an empty slot rather than overwriting that conversation.
+//! With a prefix store ([`crate::prefixstore`]) a slot that is not a holder
+//! loses nothing (it is stored first), so among those an empty one, then the
+//! least recently used, is taken; a hit from the store goes to that slot too.
 //!
 //! # Exactness
 //!
@@ -106,6 +109,7 @@ use std::os::raw::c_void;
 use tenyak_cuda::DeviceBuf;
 
 use crate::forward::{Engine, SlotReset};
+use crate::prefixstore::{NewPoint, Part, PointSource, Store, StoreStats};
 use crate::state::copy_device_to_device;
 
 /// Snapshots in the pool per slot when the caller does not say (~0.25 GiB
@@ -140,6 +144,10 @@ pub struct PrefixConfig {
     /// A message boundary is a cache point only at least this far past the
     /// previous cache point (or the resume point).
     pub min_split: usize,
+    /// Bytes of the prefix store (`--prefix-cache-gb`): idle slots about to
+    /// lose their cached state are copied there first, and admission resumes
+    /// from it too ([`crate::prefixstore`]).  0: no store.
+    pub store_bytes: usize,
 }
 
 impl Default for PrefixConfig {
@@ -150,6 +158,7 @@ impl Default for PrefixConfig {
             tail: TAIL,
             min_spacing: MIN_SPACING,
             min_split: MIN_SPLIT,
+            store_bytes: 0,
         }
     }
 }
@@ -196,6 +205,10 @@ pub enum Fault {
     SkipIndexerKeys,
     /// A copy that leaves out the MTP head's KV rows (NaN-filled).
     SkipHeadRows,
+    /// A resume from the prefix store that copies the rows but not the
+    /// point's running state (the slot keeps what it had).  The three
+    /// faults above apply to store resumes too.
+    SkipStoreState,
 }
 
 impl Fault {
@@ -235,6 +248,8 @@ pub struct Admission {
     pub copied: bool,
     /// That slot was busy (prefilling or decoding) at the time.
     pub from_busy: bool,
+    /// The state came from the prefix store (`from` is then `slot`).
+    pub store: bool,
     /// Whether the MTP head is in step with the trunk at the resume point.
     pub head: bool,
     /// The head's row `cached - 1` was computed from another token than the
@@ -264,6 +279,10 @@ pub struct PrefixStats {
     /// Requests that waited for a running prefill to reach a cache point
     /// they share, rather than prefilling it themselves.
     pub waits: u64,
+    /// Hits resumed from the prefix store, and the tokens they reused
+    /// (included in `hits` / `cached_tokens`).
+    pub store_hits: u64,
+    pub store_tokens: u64,
 }
 
 /// One saved state.
@@ -306,6 +325,9 @@ struct Entry {
     /// Where the prefill calls that built `tokens` ended (only with
     /// `record_calls`).
     calls: Vec<usize>,
+    /// `(entry, r)`: the rows `[0, r)` were restored from that prefix-store
+    /// entry and not overwritten since.
+    origin: Option<(u64, usize)>,
 }
 
 /// A snapshot a call made due, taken once the head has been synced.
@@ -344,6 +366,8 @@ enum Point {
     Live(usize),
     /// A snapshot (index into the pool's list).
     Snap(usize),
+    /// A prefix-store entry's point (indices into the store's lists).
+    Store(usize, usize),
 }
 
 pub struct PrefixCache {
@@ -363,6 +387,8 @@ pub struct PrefixCache {
     record_calls: bool,
     log: bool,
     prefer_busy: bool,
+    /// The prefix store, with `cfg.store_bytes`.
+    store: Option<Store>,
 }
 
 /// The best resume point in one slot holding `tokens`, with snapshots at
@@ -463,6 +489,7 @@ impl PrefixCache {
             let b = DeviceBuf::new(seg).map_err(|e| format!("prefix cache: snapshot {i} of {n} ({seg} bytes): cuda {e}"))?;
             bufs.push(b);
         }
+        let store = if cfg.store_bytes > 0 { Some(Store::new(cfg.store_bytes)?) } else { None };
         Ok(Self {
             cfg,
             seg,
@@ -477,6 +504,7 @@ impl PrefixCache {
             record_calls: false,
             log: false,
             prefer_busy: false,
+            store,
         })
     }
 
@@ -490,6 +518,24 @@ impl PrefixCache {
     /// Device bytes of the snapshot pool.
     pub fn device_bytes(&self) -> usize {
         self.bufs.iter().map(|b| b.bytes()).sum()
+    }
+    /// The prefix store's counters and occupancy, when it is on.
+    pub fn store_stats(&self) -> Option<StoreStats> {
+        self.store.as_ref().map(|s| s.stats())
+    }
+    /// What the prefix store holds: `(tokens, (position, kind) of each
+    /// point)` per entry, most recently used first (for checks and logs).
+    pub fn store_entries(&self) -> Vec<(Vec<u32>, Vec<(usize, CachePoint)>)> {
+        let Some(st) = self.store.as_ref() else { return Vec::new() };
+        let mut v: Vec<&crate::prefixstore::StoreEntry> = st.entries.iter().collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.stamp));
+        v.iter()
+            .map(|e| {
+                let mut p: Vec<(usize, CachePoint)> = e.points.iter().map(|p| (p.pos, p.kind)).collect();
+                p.sort_by_key(|x| x.0);
+                (e.tokens.clone(), p)
+            })
+            .collect()
     }
     pub fn stats(&self) -> PrefixStats {
         self.stats
@@ -570,11 +616,26 @@ impl PrefixCache {
                                 // the same position from two lineages: one a
                                 // free slot holds can resume in place
                                 (Point::Snap(a), Point::Snap(b)) => !self.free_holder(engine, a) && self.free_holder(engine, b),
+                                // (store points are compared after the slots)
+                                (Point::Store(..), _) | (_, Point::Store(..)) => false,
                             })
                 }
             };
             if better {
                 best = Some((r, p));
+            }
+        }
+        // the prefix store: only a deeper point than any slot offers
+        if let Some(st) = self.store.as_ref() {
+            for (ei, e) in st.entries.iter().enumerate() {
+                let pos: Vec<usize> = e.points.iter().map(|p| p.pos).collect();
+                let (lcp, point) = best_resume(&e.tokens, &pos, prompt, limit, false);
+                best_lcp = best_lcp.max(lcp);
+                if let Some((r, Some(k))) = point {
+                    if best.is_none_or(|(br, _)| r > br) {
+                        best = Some((r, Point::Store(ei, k)));
+                    }
+                }
             }
         }
         (best_lcp, best)
@@ -618,9 +679,11 @@ impl PrefixCache {
             return Err("no free sequence slot".into());
         }
         let held_len = |e: &Entry| if e.valid { e.tokens.len() } else { 0 };
+        let store_on = self.store.is_some();
         let Some((r, point)) = best else {
             // a miss: an empty slot, else the least recently used
             let slot = *free.iter().min_by_key(|&&s| (self.entries[s].valid, self.entries[s].last_used)).expect("a free slot");
+            self.spill(engine, slot, None);
             let reset = if clear { SlotReset::All } else { SlotReset::State };
             engine.claim_sequence(slot, reset)?;
             self.unhold(slot, 0);
@@ -636,6 +699,7 @@ impl PrefixCache {
                 from: slot,
                 copied: false,
                 from_busy: false,
+                store: false,
                 head: false,
                 head_stale: false,
                 splits: Vec::new(),
@@ -656,8 +720,16 @@ impl PrefixCache {
                     .iter()
                     .min_by_key(|&&x| {
                         let e = &self.entries[x];
-                        let lost = if holders[x] { held_len(e).saturating_sub(r) } else { held_len(e) };
-                        (lost, !holders[x], e.last_used)
+                        // (with a store, another slot's state is stored, not
+                        // lost: the least recently used one then)
+                        let lost = if holders[x] {
+                            held_len(e).saturating_sub(r)
+                        } else if store_on {
+                            0
+                        } else {
+                            held_len(e)
+                        };
+                        (lost, !holders[x], store_on && e.valid, e.last_used)
                     })
                     .expect("a free slot");
                 // copy from a holder: an idle one unless told otherwise (all
@@ -671,12 +743,17 @@ impl PrefixCache {
                         .min_by_key(|&s| (engine.state.in_use[s] != busy, s))
                         .expect("a snapshot has a holder")
                 };
+                if from != slot {
+                    self.spill(engine, slot, None);
+                }
                 engine.claim_sequence(slot, SlotReset::Keep)?;
                 if from != slot {
                     engine.copy_prefix_parts(from, slot, r, head_rows, self.fault.copy())?;
                     // the slot now holds `from`'s rows [0, r), and with them
-                    // the snapshots taken against them
+                    // the snapshots taken against them (and where those rows
+                    // came from in the prefix store)
                     self.unhold(slot, 0);
+                    self.entries[slot].origin = self.entries[from].origin.map(|(u, o)| (u, o.min(r)));
                     for s in self.snaps.iter_mut() {
                         if s.holders[from] && s.pos <= r {
                             s.holders[slot] = true;
@@ -696,7 +773,44 @@ impl PrefixCache {
                 let s = &self.snaps[i];
                 (slot, from, s.kind, s.head_next)
             }
+            Point::Store(ei, k) => {
+                // a free slot: an empty one, else the least recently used
+                // (it is stored itself first)
+                let (uid, pos) = {
+                    let e = &self.store.as_ref().expect("a store").entries[ei];
+                    (e.uid, e.points[k].pos)
+                };
+                let slot = *free.iter().min_by_key(|&&x| (self.entries[x].valid, self.entries[x].last_used)).expect("a free slot");
+                self.spill(engine, slot, Some(uid));
+                engine.claim_sequence(slot, SlotReset::Keep)?;
+                let fault = self.fault;
+                let what = fault.copy();
+                let skip = move |p: Part| match p {
+                    Part::Kv => !what.kv,
+                    Part::Idx => !what.idx,
+                    Part::Head => !what.head,
+                };
+                let clock = self.clock;
+                let st = self.store.as_mut().expect("a store");
+                let got = st.restore(engine, slot, uid, pos, clock, &skip, fault == Fault::SkipStoreState);
+                let got = match got {
+                    Ok(g) => g,
+                    Err(e) => {
+                        engine.free_sequence(slot);
+                        return Err(e);
+                    }
+                };
+                self.unhold(slot, 0);
+                let e = &mut self.entries[slot];
+                e.tokens = prompt[..r].to_vec();
+                e.calls = got.calls;
+                e.origin = Some((uid, r));
+                self.stats.store_hits += 1;
+                self.stats.store_tokens += r as u64;
+                (slot, slot, got.kind, got.head_next)
+            }
         };
+        let store = matches!(point, Point::Store(..));
         let from_busy = from != slot && engine.state.in_use[from] && self.entries[from].busy;
         let head_rows = engine.mtp.as_ref().map(|m| m.rows[slot]);
         let head = head_next.is_some() && head_rows == Some(r);
@@ -718,6 +832,7 @@ impl PrefixCache {
             from,
             copied: from != slot,
             from_busy,
+            store,
             head,
             head_stale,
             splits,
@@ -727,6 +842,8 @@ impl PrefixCache {
     /// `slot` no longer holds the rows of its snapshots past `p`: drop it
     /// from their holders, and free the snapshots nobody holds any more.
     fn unhold(&mut self, slot: usize, p: usize) {
+        let o = &mut self.entries[slot].origin;
+        *o = o.filter(|_| p > 0).map(|(u, r)| (u, r.min(p)));
         for s in self.snaps.iter_mut() {
             if s.pos > p {
                 s.holders[slot] = false;
@@ -740,6 +857,96 @@ impl PrefixCache {
             }
             keep
         });
+    }
+
+    /// `slot` is about to lose everything it holds (another request takes
+    /// it from position 0, or the pooled KV cache releases its pages): copy
+    /// its rows, its live end and the snapshots it holds into the prefix
+    /// store first ([`crate::prefixstore`]).  `protect`: an entry that must
+    /// survive (the one a hit is about to restore from).  Does nothing
+    /// without a store, or when the slot holds no idle, valid state.
+    pub(crate) fn spill(&mut self, engine: &Engine, slot: usize, protect: Option<u64>) {
+        if self.store.is_none() {
+            return;
+        }
+        let e = &self.entries[slot];
+        let len = e.tokens.len();
+        if !e.valid || e.busy || e.tainted || len == 0 || engine.state.in_use[slot] || engine.state.seq_len[slot] != len {
+            return;
+        }
+        if engine.state.paged && engine.kv_rows(slot) < len {
+            return;
+        }
+        let (tokens, calls, head_next, origin) = (e.tokens.clone(), e.calls.clone(), e.head_next, e.origin);
+        let mtp_rows = engine.mtp.as_ref().map_or(0, |m| m.rows[slot]);
+        let head_rows = mtp_rows.min(len);
+        self.clock += 1;
+        let clock = self.clock;
+        let live = NewPoint {
+            pos: len,
+            kind: CachePoint::LiveEnd,
+            mtp_rows,
+            head_next,
+            ngram_ctx: engine.state.ngram_ctx[slot].clone(),
+            stamp: clock,
+            from: PointSource::Slot(slot),
+        };
+        let st = self.store.as_mut().expect("a store");
+        // the entry the rows came from: its points up to where they agree
+        // are taken over (it is dropped when none is left); its message
+        // boundaries are kept (a system prompt others share, an edit point),
+        // an earlier turn's live end, prompt end and tail are not
+        let mut others: Vec<NewPoint> = Vec::new();
+        if let Some((u, r)) = origin.filter(|o| Some(o.0) != protect) {
+            for p in st.take_points(u, r.min(len - 1), head_rows) {
+                if p.kind == CachePoint::Message {
+                    others.push(Store::moved(p));
+                } else {
+                    st.discard(Store::moved(p));
+                }
+            }
+        }
+        for sn in self.snaps.iter().filter(|s| s.holders[slot] && s.pos < len && s.mtp_rows.min(s.pos) <= head_rows) {
+            if !others.iter().any(|o| o.pos == sn.pos) {
+                others.push(NewPoint {
+                    pos: sn.pos,
+                    kind: sn.kind,
+                    mtp_rows: sn.mtp_rows,
+                    head_next: sn.head_next,
+                    ngram_ctx: sn.ngram_ctx.clone(),
+                    stamp: sn.stamp,
+                    from: PointSource::Pool(self.bufs[sn.seg].as_ptr()),
+                });
+            }
+        }
+        // the live end and the most recently used `checkpoints` others
+        others.sort_by_key(|p| std::cmp::Reverse(p.stamp));
+        for p in others.drain(self.cfg.checkpoints.min(others.len())..) {
+            st.discard(p);
+        }
+        let n = others.len() + 1;
+        let mut points = vec![live];
+        points.extend(others);
+        let calls = if self.record_calls { calls } else { Vec::new() };
+        match st.save(engine, slot, clock, tokens, calls, head_rows, points, protect, clock) {
+            Ok(true) => {
+                if self.log {
+                    let s = st.stats();
+                    eprintln!(
+                        "[tenyak] prefix store: slot {slot} stored ({len} tokens, {n} resume points); {} entries, {:.0} of {:.0} MiB",
+                        s.entries,
+                        s.used_bytes as f64 / 1048576.0,
+                        s.budget_bytes as f64 / 1048576.0
+                    );
+                }
+            }
+            Ok(false) => {
+                if self.log {
+                    eprintln!("[tenyak] prefix store: slot {slot} ({len} tokens) does not fit the store; not stored");
+                }
+            }
+            Err(err) => eprintln!("[tenyak] prefix store: storing slot {slot} failed ({err})"),
+        }
     }
 
     /// Mark `slot` busy for request `id`, resumed at `r`: its tokens and
@@ -964,6 +1171,7 @@ impl PrefixCache {
             None => Vec::new(),
             Some((_, Point::Live(s))) => vec![s],
             Some((_, Point::Snap(i))) => (0..engine.state.slots).filter(|&s| self.snaps[i].holders[s]).collect(),
+            Some((_, Point::Store(..))) => Vec::new(),
         }
     }
 
@@ -986,6 +1194,9 @@ impl PrefixCache {
         for s in self.snaps.drain(..) {
             self.free.push(s.seg);
         }
+        if let Some(st) = self.store.as_mut() {
+            st.clear();
+        }
     }
 
     /// One line describing an admission, for the log.
@@ -996,11 +1207,12 @@ impl PrefixCache {
                 a.slot, a.prompt_len, a.lcp
             ),
             Some(src) => format!(
-                "[tenyak] prefix: request {id} -> slot {}, prompt {} tokens, reused {} ({}{}{}{})",
+                "[tenyak] prefix: request {id} -> slot {}, prompt {} tokens, reused {} ({}{}{}{}{})",
                 a.slot,
                 a.prompt_len,
                 a.cached,
                 src.as_str(),
+                if a.store { ", from the prefix store" } else { "" },
                 if a.copied { format!(", copied from {} slot {}", if a.from_busy { "busy" } else { "idle" }, a.from) } else { String::new() },
                 if a.lcp > a.cached { format!(", match {}", a.lcp) } else { String::new() },
                 if a.head_stale { ", head row stale" } else { "" }
@@ -1013,7 +1225,7 @@ impl Engine {
     /// The device pieces a prefix-cache snapshot holds for `slot`, in order:
     /// the trunk's running state (DeltaNet recurrences first), the MTP head's,
     /// and the DFlash2 context ring.
-    fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+    pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         let mut v = self.state.pieces(slot);
         if let Some(m) = self.mtp.as_ref() {
             v.extend(m.prefix_pieces(slot));
@@ -1268,7 +1480,7 @@ mod tests {
 
     #[test]
     fn message_boundaries_are_kept_few() {
-        let cfg = PrefixConfig { checkpoints: 4, tail_min_prompt: 2048, tail: 4, min_spacing: 8192, min_split: 2048 };
+        let cfg = PrefixConfig { checkpoints: 4, tail_min_prompt: 2048, tail: 4, min_spacing: 8192, min_split: 2048, store_bytes: 0 };
         let pts = |n, cached, msg: &[usize]| plan_cache_points(&cfg, n, cached, n, msg);
         use CachePoint::*;
         // a 5k system prompt and a short last message: the system end, the

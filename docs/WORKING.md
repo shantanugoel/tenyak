@@ -332,7 +332,7 @@ re-runs it must copy `q` first.
 | `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
 | `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
 | `TENYAK_DFLASH=models/dflash2 schedcheck <real> --spec-only` | PASS: MTP k=1/3/7 and DFlash2, greedy and sampled, identical to plain decoding |
-| `prefixcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: prefix-cache hits (in place and copied between slots) bit-identical to cold runs split alike, copies from decoding slots change nothing, negative controls caught, speculation after hits == plain |
+| `prefixcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: prefix-cache hits (in place, copied between slots, and from the prefix store: 8 conversations on 4 slots) bit-identical to cold runs split alike, copies from decoding slots change nothing, negative controls caught, speculation after hits == plain |
 | `kvpoolcheck` tiny-model-mtp / real | PASS: a pooled KV cache grown page by page bit-identical to the dense one (engine, and scheduler with MTP), every page past a free slot's first released, a zeroed page caught, a budget too small for all four preempts and completes them |
 | `forkcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: every choice of `n = 4` / `n = 6` on 4 slots bit-identical to its own request split alike, negative controls caught, MTP and DFlash2 == plain |
 | `kvqcheck`; `TENYAK_KV_DTYPE=fp8` / `nvfp4` on the tiny scheduler, prefix, fork and pool checks and real `schedcheck --spec-only`, `prefixcheck`, `forkcheck`, `kvpoolcheck` | PASS: quantised KV rows bit-exact and attention on them bit-identical to bf16 kernels on the dequantised cache (12 controls caught); every check above passes under each format |

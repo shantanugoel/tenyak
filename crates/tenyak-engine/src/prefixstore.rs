@@ -1,0 +1,506 @@
+//! The prefix store (`--prefix-cache-gb`): cached prefixes kept beyond the
+//! slots, so more conversations stay warm than there are slots.
+//!
+//! With the prefix cache alone a cached prefix lives in a slot, and a slot
+//! that another conversation takes loses it.  With the store, an idle slot
+//! about to lose everything it holds (taken by a request that reuses none of
+//! it, a hit copied in from elsewhere, an `n > 1` choice, or the pooled KV
+//! cache evicting it) is first copied here, at its actual length:
+//!
+//! * the positional rows `[0, len)`: every QSA layer's KV rows (in the
+//!   cache's dtype, scales inside each row), the pooled indexer keys of the
+//!   complete groups, and the MTP head's rows and keys;
+//! * its resume points, each a copy of the running state (the same pieces
+//!   as a prefix-cache snapshot): the live end, and the snapshots the slot
+//!   holds in the pool, at most [`crate::prefix::PrefixConfig::checkpoints`]
+//!   of them, the most recently used.
+//!
+//! A prompt is matched against the store's entries as against the slots
+//! (deepest resume point wins; a slot wins a tie), and a hit copies the rows
+//! `[0, r)` and the running state at `r` into a free slot: the same bits a
+//! copy between slots gives, so the same exactness ([`crate::prefix`]).
+//!
+//! When a slot that was restored from an entry is stored again, it carries
+//! that entry's rows `[0, r)` bit for bit, so the old entry's points up to
+//! `r` are taken out of it, and an entry left with no points is dropped: a
+//! conversation's next turns supersede its earlier ones instead of piling
+//! up.  The message boundaries among them move into the new entry (no
+//! copy); an earlier turn's live end, prompt end and tail are let go.
+//!
+//! Memory is one arena of the configured size, allocated up front and cut
+//! into 2 MiB blocks; an entry's rows and each of its points take a run of
+//! blocks (scattered runs when the arena is fragmented, at the cost of more
+//! copies).  Entries are evicted least recently used (saved or hit) first,
+//! except that an entry restored at its live end goes before any other: a
+//! slot then holds all its rows and carries on from there.
+//! Every copy goes on the engine's stream, so it is ordered with every
+//! forward and with reuse of the blocks.
+
+use std::collections::BTreeSet;
+use std::os::raw::c_void;
+
+use tenyak_cuda::{DeviceBuf, Stream};
+
+use crate::forward::Engine;
+use crate::prefix::CachePoint;
+use crate::state::copy_device_to_device;
+
+/// The arena's allocation unit.
+pub const BLOCK: usize = 2 << 20;
+
+/// What the store has done, for `/health`, `/metrics` and checks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StoreStats {
+    /// Slots copied in, and the resume points they brought (moved ones
+    /// included).
+    pub saves: u64,
+    pub saved_points: u64,
+    /// Entries evicted to make room.
+    pub evictions: u64,
+    /// Entries dropped because a newer one took over all their points.
+    pub superseded: u64,
+    /// Slots not stored: even the live end and its rows did not fit.
+    pub skipped: u64,
+    /// Bytes held (blocks in use) and the arena's size.
+    pub used_bytes: u64,
+    pub budget_bytes: u64,
+    /// Entries and resume points held.
+    pub entries: u64,
+    pub points: u64,
+}
+
+/// A run of blocks: `(byte offset in the arena, bytes)` extents, in order.
+#[derive(Default)]
+pub(crate) struct Blob {
+    ext: Vec<(usize, usize)>,
+}
+
+/// One resume point of an entry.
+pub(crate) struct StorePoint {
+    pub pos: usize,
+    pub kind: CachePoint,
+    pub mtp_rows: usize,
+    pub head_next: Option<u32>,
+    pub ngram_ctx: Vec<u64>,
+    /// Last saved or restored.
+    pub stamp: u64,
+    state: Blob,
+}
+
+/// One stored prefix.
+pub(crate) struct StoreEntry {
+    pub uid: u64,
+    /// The tokens of the rows `[0, len)`.
+    pub tokens: Vec<u32>,
+    /// Ends of the prefill calls that built them (recording only).
+    pub calls: Vec<usize>,
+    /// The MTP head's rows held (`<= len`).
+    pub head_rows: usize,
+    /// Bytes of each positional range, in [`Engine::store_ranges`] order, at
+    /// `(len, head_rows)`.
+    sizes: Vec<usize>,
+    rows: Blob,
+    pub points: Vec<StorePoint>,
+    /// Last saved or hit, for eviction.
+    pub stamp: u64,
+    /// Restored at its live end: a slot holds all of its rows and goes on
+    /// from there (when that slot is stored, this entry's points move to
+    /// the new one), so it is evicted before any other.
+    pub in_slot: bool,
+}
+
+/// What a resume point needs restored, for [`Store::restore`].
+pub(crate) struct Restored {
+    pub kind: CachePoint,
+    pub head_next: Option<u32>,
+    pub calls: Vec<usize>,
+}
+
+/// Which part of the positional rows a range is (for the negative controls).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Kv,
+    Idx,
+    Head,
+}
+
+/// A point offered to [`Store::save`].
+pub(crate) struct NewPoint {
+    pub pos: usize,
+    pub kind: CachePoint,
+    pub mtp_rows: usize,
+    pub head_next: Option<u32>,
+    pub ngram_ctx: Vec<u64>,
+    pub stamp: u64,
+    pub from: PointSource,
+}
+
+/// Where a new point's running state is copied from.
+pub(crate) enum PointSource {
+    /// The slot's own state (its live end).
+    Slot(usize),
+    /// A pool snapshot: the device address of its segment.
+    Pool(*mut c_void),
+    /// An older entry's point, moved over (no copy).
+    Moved(Blob),
+}
+
+pub(crate) struct Store {
+    arena: DeviceBuf,
+    free: BTreeSet<usize>,
+    nblocks: usize,
+    pub entries: Vec<StoreEntry>,
+    stats: StoreStats,
+}
+
+impl Store {
+    /// An arena of `bytes` (rounded down to whole blocks), allocated now.
+    pub fn new(bytes: usize) -> Result<Self, String> {
+        let nblocks = bytes / BLOCK;
+        if nblocks == 0 {
+            return Err(format!("prefix store: {bytes} bytes is less than one {BLOCK}-byte block"));
+        }
+        let arena = DeviceBuf::new(nblocks * BLOCK).map_err(|e| format!("prefix store: {} bytes: cuda {e}", nblocks * BLOCK))?;
+        Ok(Self { arena, free: (0..nblocks).collect(), nblocks, entries: Vec::new(), stats: StoreStats::default() })
+    }
+
+    pub fn stats(&self) -> StoreStats {
+        let mut s = self.stats;
+        s.used_bytes = ((self.nblocks - self.free.len()) * BLOCK) as u64;
+        s.budget_bytes = self.arena.bytes() as u64;
+        s.entries = self.entries.len() as u64;
+        s.points = self.entries.iter().map(|e| e.points.len() as u64).sum();
+        s
+    }
+
+    fn blocks_for(bytes: usize) -> usize {
+        bytes.div_ceil(BLOCK)
+    }
+
+    /// `n` blocks: the first run of `n` free consecutive ones, else the
+    /// lowest `n` free ones.  `None` when fewer are free.
+    fn alloc(&mut self, n: usize) -> Option<Blob> {
+        if n == 0 {
+            return Some(Blob::default());
+        }
+        if self.free.len() < n {
+            return None;
+        }
+        let mut pick: Vec<usize> = Vec::with_capacity(n);
+        let (mut start, mut len, mut prev) = (0usize, 0usize, usize::MAX);
+        for &b in &self.free {
+            if prev != usize::MAX && b == prev + 1 {
+                len += 1;
+            } else {
+                start = b;
+                len = 1;
+            }
+            prev = b;
+            if len == n {
+                pick.extend(start..start + n);
+                break;
+            }
+        }
+        if pick.is_empty() {
+            pick.extend(self.free.iter().take(n).copied());
+        }
+        let mut ext: Vec<(usize, usize)> = Vec::new();
+        for &b in &pick {
+            self.free.remove(&b);
+            match ext.last_mut() {
+                Some(e) if e.0 + e.1 == b * BLOCK => e.1 += BLOCK,
+                _ => ext.push((b * BLOCK, BLOCK)),
+            }
+        }
+        Some(Blob { ext })
+    }
+
+    fn release(&mut self, b: Blob) {
+        for (off, n) in b.ext {
+            self.free.extend(off / BLOCK..(off + n) / BLOCK);
+        }
+    }
+
+    fn drop_entry(&mut self, i: usize) {
+        let e = self.entries.swap_remove(i);
+        self.release(e.rows);
+        for p in e.points {
+            self.release(p.state);
+        }
+    }
+
+    /// Forget everything (a step failed).
+    pub fn clear(&mut self) {
+        while !self.entries.is_empty() {
+            self.drop_entry(0);
+        }
+    }
+
+    /// Copy between the device range `ptr..ptr+n` and bytes `at..at+n` of
+    /// `blob` (`to_blob`: into the blob).
+    fn copy(&self, stream: &Stream, blob: &Blob, mut at: usize, mut ptr: *mut c_void, mut n: usize, to_blob: bool) -> Result<(), String> {
+        let base = self.arena.as_ptr() as *mut u8;
+        let mut start = 0usize;
+        for &(off, len) in &blob.ext {
+            if n == 0 {
+                break;
+            }
+            if at >= start + len {
+                start += len;
+                continue;
+            }
+            let k = (start + len - at).min(n);
+            let b = unsafe { base.add(off + at - start) } as *mut c_void;
+            if to_blob {
+                copy_device_to_device(stream, b, ptr, k)?;
+            } else {
+                copy_device_to_device(stream, ptr, b, k)?;
+            }
+            ptr = unsafe { (ptr as *mut u8).add(k) } as *mut c_void;
+            at += k;
+            n -= k;
+            start += len;
+        }
+        if n > 0 {
+            return Err(format!("prefix store: {n} bytes past the end of a blob"));
+        }
+        Ok(())
+    }
+
+    /// Store `slot`'s rows `[0, len)` (the head's `[0, head_rows)`) with
+    /// `points` (the first is its live end), as a new entry `uid`, evicting
+    /// least recently used entries other than `protect` to make room.
+    /// Points the room cannot hold are dropped, the oldest first (never the
+    /// first); when even it does not fit nothing is stored.  Returns
+    /// whether the entry was stored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save(
+        &mut self,
+        engine: &Engine,
+        slot: usize,
+        uid: u64,
+        tokens: Vec<u32>,
+        calls: Vec<usize>,
+        head_rows: usize,
+        mut points: Vec<NewPoint>,
+        protect: Option<u64>,
+        stamp: u64,
+    ) -> Result<bool, String> {
+        let len = tokens.len();
+        let ranges = engine.store_ranges(slot, len, head_rows);
+        let sizes: Vec<usize> = ranges.iter().map(|r| r.1).collect();
+        let snap = engine.prefix_snapshot_bytes();
+        let cost = |p: &NewPoint| if matches!(p.from, PointSource::Moved(_)) { 0 } else { Self::blocks_for(snap) };
+        let rows_blocks = Self::blocks_for(sizes.iter().sum());
+        // the room: free blocks, then the least recently used entries
+        loop {
+            let need = rows_blocks + points.iter().map(cost).sum::<usize>();
+            if self.free.len() >= need {
+                break;
+            }
+            let victim = (0..self.entries.len())
+                .filter(|&i| Some(self.entries[i].uid) != protect)
+                .min_by_key(|&i| (!self.entries[i].in_slot, self.entries[i].stamp));
+            if let Some(i) = victim {
+                self.drop_entry(i);
+                self.stats.evictions += 1;
+                continue;
+            }
+            // nothing left to evict: drop the oldest point but the live end
+            let oldest = (1..points.len()).min_by_key(|&i| points[i].stamp);
+            match oldest {
+                Some(i) => {
+                    if let PointSource::Moved(b) = points.remove(i).from {
+                        self.release(b);
+                    }
+                }
+                None => {
+                    for p in points {
+                        if let PointSource::Moved(b) = p.from {
+                            self.release(b);
+                        }
+                    }
+                    self.stats.skipped += 1;
+                    return Ok(false);
+                }
+            }
+        }
+        let rows = self.alloc(rows_blocks).ok_or("prefix store: no room after eviction")?;
+        let stream = &engine.stream;
+        let mut at = 0usize;
+        for &(ptr, n, _) in &ranges {
+            self.copy(stream, &rows, at, ptr, n, true)?;
+            at += n;
+        }
+        let mut stored = Vec::with_capacity(points.len());
+        for p in points {
+            let state = match p.from {
+                PointSource::Moved(b) => b,
+                PointSource::Slot(s) => {
+                    let b = self.alloc(Self::blocks_for(snap)).ok_or("prefix store: no room for a point")?;
+                    let mut at = 0usize;
+                    for (ptr, n) in engine.prefix_pieces(s) {
+                        self.copy(stream, &b, at, ptr, n, true)?;
+                        at += n;
+                    }
+                    b
+                }
+                PointSource::Pool(src) => {
+                    let b = self.alloc(Self::blocks_for(snap)).ok_or("prefix store: no room for a point")?;
+                    self.copy(stream, &b, 0, src, snap, true)?;
+                    b
+                }
+            };
+            stored.push(StorePoint {
+                pos: p.pos,
+                kind: p.kind,
+                mtp_rows: p.mtp_rows,
+                head_next: p.head_next,
+                ngram_ctx: p.ngram_ctx,
+                stamp: p.stamp,
+                state,
+            });
+        }
+        self.stats.saves += 1;
+        self.stats.saved_points += stored.len() as u64;
+        self.entries.push(StoreEntry { uid, tokens, calls, head_rows, sizes, rows, points: stored, stamp, in_slot: false });
+        Ok(true)
+    }
+
+    /// Take entry `uid`'s points at or before `upto` whose head rows lie
+    /// within `head_rows` out of it (their state blobs move with them); an
+    /// entry left with none is dropped.
+    pub fn take_points(&mut self, uid: u64, upto: usize, head_rows: usize) -> Vec<StorePoint> {
+        let Some(i) = self.entries.iter().position(|e| e.uid == uid) else { return Vec::new() };
+        let e = &mut self.entries[i];
+        let mut taken = Vec::new();
+        let mut k = 0;
+        while k < e.points.len() {
+            let p = &e.points[k];
+            if p.pos <= upto && p.mtp_rows.min(p.pos) <= head_rows {
+                taken.push(e.points.remove(k));
+            } else {
+                k += 1;
+            }
+        }
+        if e.points.is_empty() {
+            self.drop_entry(i);
+            self.stats.superseded += 1;
+        }
+        taken
+    }
+
+    /// A point not offered after all: a moved one's blocks are freed.
+    pub fn discard(&mut self, p: NewPoint) {
+        if let PointSource::Moved(b) = p.from {
+            self.release(b);
+        }
+    }
+
+    /// A point taken out of an entry, offered to [`Store::save`] again.
+    pub fn moved(p: StorePoint) -> NewPoint {
+        NewPoint {
+            pos: p.pos,
+            kind: p.kind,
+            mtp_rows: p.mtp_rows,
+            head_next: p.head_next,
+            ngram_ctx: p.ngram_ctx,
+            stamp: p.stamp,
+            from: PointSource::Moved(p.state),
+        }
+    }
+
+    /// Give `slot` entry `uid`'s state at its point at `pos`: the rows
+    /// `[0, pos)` (the head's `[0, min(mtp_rows, pos))`) and the running
+    /// state, and the host bookkeeping.  `skip` leaves out parts of the rows
+    /// (NaN-filled in the slot) and `skip_state` the running state:
+    /// negative controls.
+    pub fn restore(
+        &mut self,
+        engine: &mut Engine,
+        slot: usize,
+        uid: u64,
+        pos: usize,
+        stamp: u64,
+        skip: &dyn Fn(Part) -> bool,
+        skip_state: bool,
+    ) -> Result<Restored, String> {
+        let i = self.entries.iter().position(|e| e.uid == uid).ok_or("prefix store: the entry is gone")?;
+        let k = self.entries[i].points.iter().position(|p| p.pos == pos).ok_or("prefix store: the point is gone")?;
+        let (mtp_rows, head_next, kind, ngram_ctx) = {
+            let p = &self.entries[i].points[k];
+            (p.mtp_rows, p.head_next, p.kind, p.ngram_ctx.clone())
+        };
+        let head = mtp_rows.min(pos);
+        if engine.state.paged {
+            engine.kv_ensure(slot, pos)?;
+        }
+        let ranges = engine.store_ranges(slot, pos, head);
+        let e = &self.entries[i];
+        if ranges.len() != e.sizes.len() || head > e.head_rows || pos > e.tokens.len() {
+            return Err("prefix store: an entry that does not fit the slot".into());
+        }
+        let mut at = 0usize;
+        for (&(ptr, n, part), &size) in ranges.iter().zip(&e.sizes) {
+            if n > 0 {
+                if skip(part) {
+                    engine.stream.sync().map_err(|e| format!("prefix store: sync: cuda {e}"))?;
+                    tenyak_cuda::memset(ptr, 0xFF, n).map_err(|e| format!("prefix store: poison: cuda {e}"))?;
+                    tenyak_cuda::device_sync().map_err(|e| format!("prefix store: sync: cuda {e}"))?;
+                } else {
+                    self.copy(&engine.stream, &e.rows, at, ptr, n, false)?;
+                }
+            }
+            at += size;
+        }
+        if !skip_state {
+            let state = &e.points[k].state;
+            let mut at = 0usize;
+            for (ptr, n) in engine.prefix_pieces(slot) {
+                self.copy(&engine.stream, state, at, ptr, n, false)?;
+                at += n;
+            }
+        }
+        let calls: Vec<usize> = e.calls.iter().copied().filter(|&c| c <= pos).collect();
+        let e = &mut self.entries[i];
+        e.stamp = stamp;
+        e.points[k].stamp = stamp;
+        e.in_slot |= pos == e.tokens.len();
+        engine.state.seq_len[slot] = pos;
+        engine.state.ngram_ctx[slot] = ngram_ctx;
+        if let Some(m) = engine.mtp.as_mut() {
+            m.rows[slot] = mtp_rows;
+        }
+        engine.prefix_cut(slot, pos);
+        engine.mrope_spans[slot].clear();
+        Ok(Restored { kind, head_next, calls })
+    }
+}
+
+impl Engine {
+    /// The positional ranges of `slot` a store entry holds, in order: the KV
+    /// rows `[0, r)` of every QSA layer (k, then v), the pooled indexer keys
+    /// of the `r / ratio` complete groups per layer, and the MTP head's KV
+    /// rows and pooled keys for its first `head_rows` rows.  The count does
+    /// not depend on `r`, and each range at a smaller `r` is a prefix of the
+    /// same range at a larger one.
+    pub(crate) fn store_ranges(&self, slot: usize, r: usize, head_rows: usize) -> Vec<(*mut c_void, usize, Part)> {
+        let mut v: Vec<(*mut c_void, usize, Part)> = Vec::new();
+        v.extend(self.state.positional(slot, r, false).into_iter().map(|(p, n)| (p, n, Part::Kv)));
+        v.extend(self.state.pooled_keys(slot, r).into_iter().map(|(p, n)| (p, n, Part::Idx)));
+        if let Some(m) = self.mtp.as_ref() {
+            v.extend(m.state.positional(slot, head_rows, true, true).into_iter().map(|(p, n)| (p, n, Part::Head)));
+        }
+        v
+    }
+}
+
+impl Engine {
+    /// Bytes one token's positional state takes in the prefix store (and in
+    /// a copy between slots): its KV rows in every QSA layer, its share of
+    /// the pooled indexer keys, and the MTP head's.
+    pub fn kv_token_bytes(&self) -> usize {
+        let n = 1usize << 16;
+        self.store_ranges(0, n, n).iter().map(|r| r.1).sum::<usize>() / n
+    }
+}
