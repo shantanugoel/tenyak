@@ -27,6 +27,7 @@ pub mod generate;
 pub mod grammar;
 pub mod http;
 pub mod images;
+pub mod logprobs;
 pub mod media;
 pub mod metrics;
 pub mod proc;

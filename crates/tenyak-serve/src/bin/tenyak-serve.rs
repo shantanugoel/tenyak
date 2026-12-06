@@ -56,6 +56,7 @@ struct Args {
     prefix_checkpoints: usize,
     prefix_min_split: usize,
     prefix_min_spacing: usize,
+    logprobs_mode: tenyak_serve::logprobs::LogprobsMode,
 }
 
 fn usage() -> ! {
@@ -95,6 +96,11 @@ fn usage() -> ! {
   --default-max-tokens N    when a request does not say (default: the rest of
                             the context, as vLLM does)
   --max-max-tokens N        upper bound on max_tokens (default: none)
+  --logprobs-mode M         raw (default): logprobs of the model's own
+                            distribution, before logit_bias, penalties, the
+                            grammar mask and temperature (vLLM's raw_logprobs);
+                            processed: after all of those, before top-k/top-p/
+                            min-p (prompt logprobs are always raw)
 
  sampling defaults: a request's own values win, then these flags, then
  the checkpoint's generation_config.json
@@ -135,6 +141,7 @@ fn parse() -> Args {
         vision_max_patches: 4096,
         default_max_tokens: None,
         max_max_tokens: None,
+        logprobs_mode: Default::default(),
         max_conns: 64,
         temperature: None,
         top_p: None,
@@ -189,6 +196,12 @@ fn parse() -> Args {
             }
             "--default-max-tokens" => a.default_max_tokens = Some(num(flag, value(&mut i))),
             "--max-max-tokens" => a.max_max_tokens = Some(num(flag, value(&mut i))),
+            "--logprobs-mode" => {
+                a.logprobs_mode = tenyak_serve::logprobs::LogprobsMode::parse(&value(&mut i)).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2)
+                })
+            }
             "--temperature" => a.temperature = Some(num(flag, value(&mut i))),
             "--top-p" => a.top_p = Some(num(flag, value(&mut i))),
             "--top-k" => {
@@ -381,6 +394,7 @@ fn main() {
     api.defaults = d;
     api.default_max_tokens = a.default_max_tokens;
     api.max_max_tokens = a.max_max_tokens;
+    api.logprobs_mode = a.logprobs_mode;
     eprintln!(
         "sampling defaults (generation_config.json, then flags): temperature {}, top_p {}, \
          top_k {}, min_p {}, presence {}, frequency {}, repetition {}; reasoning effort {}",

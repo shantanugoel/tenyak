@@ -87,8 +87,8 @@ req() { # req NAME EXPECTED_STATUS METHOD PATH [BODY]
   # ---- negative controls: each of these must NOT be a 200 ----
   req "NEGATIVE: n=2 must be refused" 400 POST /v1/chat/completions \
     '{"messages":[{"role":"user","content":"hi"}],"n":2}'
-  req "NEGATIVE: logprobs must be refused" 400 POST /v1/chat/completions \
-    '{"messages":[{"role":"user","content":"hi"}],"logprobs":true}'
+  req "NEGATIVE: top_logprobs without logprobs must be refused" 400 POST /v1/chat/completions \
+    '{"messages":[{"role":"user","content":"hi"}],"top_logprobs":2}'
   req "NEGATIVE: an image without a processor must be 501" 501 POST /v1/chat/completions \
     '{"messages":[{"role":"user","content":[{"type":"text","text":"what is this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}]}'
   # refused before anything is fetched: no network access is attempted

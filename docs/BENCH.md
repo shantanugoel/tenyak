@@ -393,6 +393,24 @@ later rows of a verify computing their own. A first version that handed
 every mask across threads spent 55-100 ms per request waiting on wake-ups
 (MTP schema: 42.0 tok/s at 1 stream, 85.0 at 4).
 
+### Logprobs: what asking for them costs
+
+| | plain | with logprobs | extra |
+|---|---|---|---|
+| prefill 2048 tokens, `prompt_logprobs` 1 / 20 | 535 ms | 746 / 746 ms | +211 ms, 103 µs a prompt token (+39%) |
+| prefill 8192 tokens, `prompt_logprobs` 1 / 20 | 2242 ms | 3072 / 3074 ms | +829 ms, 101 µs a prompt token (+37%) |
+| decode, `logprobs` with `top_logprobs` 0 / 20 | 22.06 ms/token | 22.31 / 22.40 ms/token | +1.1% / +1.5% |
+
+(`logprobcheck models/qwen4-35b-a3b --bench 2048,8192`, best of 2, BF16,
+`tools/gpu --exclusive`. Prefill: one request, 2048-row calls, prefix cache
+off. Decode: a 512-token prompt then 256 greedy tokens, default MTP
+speculation.) Prompt logprobs are an lm_head GEMM per 256 prompt rows (1
+GFLOP a row), a 0.5 MB bf16 row copied to the host, and a log-softmax over
+248k entries on 16 host threads, none of it overlapped with the forward; the
+top-k size hardly matters. Sampled-token logprobs are one more pass over the
+row the sampler already has. Requests that ask for neither pay nothing: the
+default path is unchanged.
+
 ### Boot
 
 | | engine load | first forward | process wall |

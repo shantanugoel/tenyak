@@ -2,9 +2,15 @@
 //! streaming and non-streaming response shapes.
 //!
 //! Deliberately permissive about fields it does not know (OpenAI clients send
-//! plenty) and strict about the ones it cannot honour: `n > 1`, `logprobs` and
-//! `logit_bias` change the *output*, so they are refused with a 400 rather than
-//! silently ignored.  Their no-op values (`n: 1`, `logprobs: false`) are fine.
+//! plenty) and strict about the ones it cannot honour: `n > 1` changes the
+//! *output*, so it is refused with a 400 rather than silently ignored.  Its
+//! no-op value (`n: 1`) is fine.
+//!
+//! Logprobs (see [`crate::logprobs`]): chat `logprobs` / `top_logprobs`,
+//! completions `logprobs` (0..20) and `echo` (the prompt's logprobs, with
+//! `max_tokens: 0` allowed), vLLM's `prompt_logprobs` on both, and
+//! `logit_bias` (`-100` bans a token).  A completions `prompt` may be a list
+//! of prompts (strings or token-id lists), answered as one choice each.
 //!
 //! Structured outputs (chat only, see [`crate::grammar`]): `response_format`
 //! `json_object` / `json_schema`, `tool_choice` `required` or a named
@@ -41,6 +47,7 @@ use tenyak_engine::videoproc::ProcessedVideo;
 use tenyak_tokenizer::{ChatEncoder, ChatOptions, Message, ReasoningEffort, Tokenizer};
 
 use crate::generate::{GenEvent, GenerateRequest, Timings};
+use crate::logprobs::{json_logprob, token_text, LogprobsMode, Offsets, TokenLogprob, MAX_TOP};
 use crate::grammar::{build_lark, is_string_schema, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
 use crate::http::{Conn, Handler, Request, Response};
 use crate::images::{placeholders_for, ImageError, ImageProcessor, ImageRequest};
@@ -91,6 +98,8 @@ pub struct Api {
     pub max_max_tokens: Option<usize>,
     /// When set, requests must carry `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
+    /// Which distribution `logprobs` describe (`--logprobs-mode`).
+    pub logprobs_mode: LogprobsMode,
     /// The grammar compiler, built on the first constrained request.
     grammars: std::sync::OnceLock<Grammars>,
     counter: AtomicU64,
@@ -246,6 +255,7 @@ impl Api {
             default_max_tokens: None,
             max_max_tokens: None,
             api_key: None,
+            logprobs_mode: LogprobsMode::Raw,
             grammars: std::sync::OnceLock::new(),
             counter: AtomicU64::new(0),
             created: now(),
@@ -464,7 +474,16 @@ impl Api {
             }
         };
 
-        let max_new = match self.max_new_tokens(parsed.max_completion_tokens.or(parsed.max_tokens), tokens.len()) {
+        let lp = match parsed.logprob_ask() {
+            Ok(v) => v,
+            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
+        };
+        let logit_bias = match parse_logit_bias(&parsed.logit_bias, self.vocab) {
+            Ok(v) => v,
+            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
+        };
+        let asked = parsed.max_completion_tokens.or(parsed.max_tokens);
+        let max_new = match self.max_new_tokens(asked, tokens.len(), lp.prompt.is_some()) {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
@@ -474,6 +493,7 @@ impl Api {
         };
         parsed.prompt_tokens = tokens.len();
         parsed.thinking_opened = thinking_opened;
+        parsed.lp = lp;
 
         let stop_tokens = self.stop_tokens(&parsed.stop_token_ids());
         let (tx, rx) = channel();
@@ -496,6 +516,10 @@ impl Api {
             grammar,
             events: tx,
             arrived,
+            logprobs: lp.sampled,
+            prompt_logprobs: lp.prompt_top(),
+            logprobs_mode: self.logprobs_mode,
+            logit_bias,
         };
         let id = match self.worker.submit(gen) {
             Ok(id) => id,
@@ -630,7 +654,7 @@ impl Api {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let parsed: CompletionRequest = match serde_json::from_value(body) {
+        let mut parsed: CompletionRequest = match serde_json::from_value(body) {
             Ok(v) => v,
             Err(e) => {
                 return conn.send(&error(
@@ -651,51 +675,178 @@ impl Api {
             Ok(s) => s,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let tokens = match self.prompt_tokens(&parsed.prompt) {
+        let lp = match parsed.logprob_ask() {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let max_new = match self.max_new_tokens(parsed.max_tokens, tokens.len()) {
+        let logit_bias = match parse_logit_bias(&parsed.logit_bias, self.vocab) {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let min_tokens = match parsed.sampling.min_tokens(max_new) {
+        let prompts = match self.prompt_list(&parsed.prompt) {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let mut parsed = parsed;
-        parsed.prompt_tokens = tokens.len();
-        let stop_tokens = self.stop_tokens(&parsed.stop_token_ids());
-        let (tx, rx) = channel();
-        let gen = GenerateRequest {
-            prompt_tokens: tokens.len(),
-            tokens,
-            cache_points: Vec::new(),
-            images: Vec::new(),
-            image_token_id: None,
-            max_new_tokens: max_new,
-            min_tokens,
-            sampling,
-            seed: parsed.sampling.seed.map(|s| s as u64),
-            stops,
-            stop_tokens,
-            think_open: None,
-            think_close: None,
-            starts_in_reasoning: false,
-            tool_call_open: None,
-            grammar: None,
-            events: tx,
-            arrived,
-        };
-        let id = match self.worker.submit(gen) {
-            Ok(id) => id,
-            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
-        };
-        if parsed.stream.unwrap_or(false) {
-            self.stream_completion(conn, id, rx, &parsed)
-        } else {
-            self.complete_completion(conn, id, rx, &parsed)
+        let stream = parsed.stream.unwrap_or(false);
+        if stream && prompts.len() > 1 {
+            return conn.send(&error(400, "invalid_request_error", "a streamed completion takes one prompt"));
         }
+        let allow_zero = lp.echo || lp.prompt.is_some();
+        let mut budgets = Vec::with_capacity(prompts.len());
+        for tokens in &prompts {
+            let max_new = match self.max_new_tokens(parsed.max_tokens, tokens.len(), allow_zero) {
+                Ok(v) => v,
+                Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
+            };
+            let min_tokens = match parsed.sampling.min_tokens(max_new) {
+                Ok(v) => v,
+                Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
+            };
+            budgets.push((max_new, min_tokens));
+        }
+        parsed.prompt_tokens = prompts.iter().map(Vec::len).sum();
+        parsed.lp = lp;
+        let stop_tokens = self.stop_tokens(&parsed.stop_token_ids());
+        let mut submitted: Vec<(u64, Receiver<GenEvent>)> = Vec::with_capacity(prompts.len());
+        for (tokens, &(max_new, min_tokens)) in prompts.iter().zip(&budgets) {
+            let (tx, rx) = channel();
+            let gen = GenerateRequest {
+                prompt_tokens: tokens.len(),
+                tokens: tokens.clone(),
+                cache_points: Vec::new(),
+                images: Vec::new(),
+                image_token_id: None,
+                max_new_tokens: max_new,
+                min_tokens,
+                sampling,
+                seed: parsed.sampling.seed.map(|s| s as u64),
+                stops: stops.clone(),
+                stop_tokens: stop_tokens.clone(),
+                think_open: None,
+                think_close: None,
+                starts_in_reasoning: false,
+                tool_call_open: None,
+                grammar: None,
+                events: tx,
+                arrived,
+                logprobs: lp.sampled,
+                prompt_logprobs: lp.prompt_top(),
+                logprobs_mode: self.logprobs_mode,
+                logit_bias: logit_bias.clone(),
+            };
+            match self.worker.submit(gen) {
+                Ok(id) => submitted.push((id, rx)),
+                Err(e) => {
+                    for (id, _) in &submitted {
+                        self.worker.cancel(*id);
+                    }
+                    return conn.send(&error(400, "invalid_request_error", &e));
+                }
+            }
+        }
+        if stream {
+            let (id, rx) = submitted.pop().expect("one prompt");
+            self.stream_completion(conn, id, rx, &parsed, &prompts[0])
+        } else {
+            self.complete_completion(conn, submitted, &parsed, &prompts)
+        }
+    }
+
+    // ------------------------------------------------------------ logprobs
+
+    fn token_bytes(&self, id: u32) -> Vec<u8> {
+        self.tok.decode_bytes(&[id])
+    }
+
+    /// Chat's `logprobs.content` entries, with `k` alternatives each.
+    fn chat_logprobs(&self, lps: &[TokenLogprob], k: usize) -> Vec<Value> {
+        let entry = |id: u32, x: f32| {
+            let b = self.token_bytes(id);
+            json!({"token": token_text(&b), "logprob": json_logprob(x), "bytes": b})
+        };
+        lps.iter()
+            .map(|lp| {
+                let mut e = entry(lp.token, lp.logprob);
+                e["top_logprobs"] = Value::Array(lp.top.iter().take(k).map(|&(t, x)| entry(t, x)).collect());
+                e
+            })
+            .collect()
+    }
+
+    /// Completions' `logprobs` object for `items` (`(token, logprobs)`, the
+    /// first prompt token without any): `tokens`, `token_logprobs`,
+    /// `top_logprobs` (the `k` most likely and the token itself, so up to
+    /// `k + 1` entries, as OpenAI documents) and `text_offset`.
+    fn legacy_logprobs(&self, items: &[(u32, Option<&TokenLogprob>)], k: usize, offsets: &mut Offsets) -> Value {
+        let mut tokens = Vec::with_capacity(items.len());
+        let mut token_logprobs = Vec::with_capacity(items.len());
+        let mut top_logprobs = Vec::with_capacity(items.len());
+        let mut text_offset = Vec::with_capacity(items.len());
+        for &(id, lp) in items {
+            let b = self.token_bytes(id);
+            let text = token_text(&b);
+            text_offset.push(json!(offsets.push(&b)));
+            match lp {
+                None => {
+                    token_logprobs.push(Value::Null);
+                    top_logprobs.push(Value::Null);
+                }
+                Some(lp) => {
+                    token_logprobs.push(json!(json_logprob(lp.logprob)));
+                    let mut top = Map::new();
+                    for &(t, x) in lp.top.iter().take(k) {
+                        top.entry(token_text(&self.token_bytes(t))).or_insert(json!(json_logprob(x)));
+                    }
+                    top.entry(text.clone()).or_insert(json!(json_logprob(lp.logprob)));
+                    top_logprobs.push(Value::Object(top));
+                }
+            }
+            tokens.push(json!(text));
+        }
+        json!({
+            "tokens": tokens,
+            "token_logprobs": token_logprobs,
+            "top_logprobs": top_logprobs,
+            "text_offset": text_offset,
+        })
+    }
+
+    /// vLLM's `prompt_logprobs`: `null` for the first token, then per token
+    /// `{"<id>": {"logprob", "rank", "decoded_token"}}` for the token itself
+    /// and its `k` most likely alternatives.
+    fn vllm_prompt_logprobs(&self, lps: &[Option<TokenLogprob>], k: usize) -> Value {
+        let entry = |id: u32, x: f32, rank: usize| {
+            json!({"logprob": json_logprob(x), "rank": rank, "decoded_token": token_text(&self.token_bytes(id))})
+        };
+        Value::Array(
+            lps.iter()
+                .map(|lp| match lp {
+                    None => Value::Null,
+                    Some(lp) => {
+                        let mut m = Map::new();
+                        m.insert(lp.token.to_string(), entry(lp.token, lp.logprob, lp.rank));
+                        for (r, &(t, x)) in lp.top.iter().take(k).enumerate() {
+                            m.entry(t.to_string()).or_insert(entry(t, x, r + 1));
+                        }
+                        Value::Object(m)
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// The text and `logprobs` of an echoed prompt (completions).
+    fn echo_prompt(&self, prompt: &[u32], plp: Option<&[Option<TokenLogprob>]>, req: &CompletionRequest, offsets: &mut Offsets) -> (String, Option<Value>) {
+        let text = self.tok.decode(prompt);
+        let lp = req.lp.sampled.map(|k| {
+            let items: Vec<(u32, Option<&TokenLogprob>)> = prompt
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| (t, plp.and_then(|p| p.get(i)).and_then(Option::as_ref)))
+                .collect();
+            self.legacy_logprobs(&items, k, offsets)
+        });
+        (text, lp)
     }
 
     // ------------------------------------------------------------ responses
@@ -754,7 +905,7 @@ impl Api {
         req: &ChatRequest,
     ) -> io::Result<()> {
         let prompt_tokens = req.prompt_tokens;
-        let events = match self.collect(conn, id, rx) {
+        let (events, plp) = match self.collect(conn, id, rx) {
             Ok(v) => v,
             Err(resp) => return conn.send(&resp),
         };
@@ -766,6 +917,7 @@ impl Api {
             token_ids,
             cached_tokens,
             timings,
+            logprobs,
             ..
         } = events
         else {
@@ -787,7 +939,8 @@ impl Api {
         if !tool_calls.is_empty() {
             message["tool_calls"] = Value::Array(tool_calls);
         }
-        let body = json!({
+        let lp = req.lp.sampled.map_or(Value::Null, |k| json!({"content": self.chat_logprobs(&logprobs, k), "refusal": Value::Null}));
+        let mut body = json!({
             "id": self.next_id("chatcmpl"),
             "object": "chat.completion",
             "created": self.created,
@@ -795,11 +948,15 @@ impl Api {
             "choices": [{
                 "index": 0,
                 "message": message,
+                "logprobs": lp,
                 "finish_reason": finish_reason,
             }],
             "usage": usage(prompt_tokens, completion_tokens, cached_tokens),
             "timings": timings.to_json(),
         });
+        if let (Some(k), Some(p)) = (req.lp.prompt, plp.as_deref()) {
+            body["prompt_logprobs"] = self.vllm_prompt_logprobs(p, k);
+        }
         self.log_done(id, finish_reason, prompt_tokens, &timings);
         conn.send(&Response::json(200, &body))
     }
@@ -820,21 +977,34 @@ impl Api {
                 ("X-Accel-Buffering".into(), "no".into()),
             ],
         )?;
-        let chunk = |conn: &mut Conn, delta: Value, finish: Option<&str>| -> io::Result<()> {
+        let chunk = |conn: &mut Conn, delta: Value, finish: Option<&str>, lp: Option<Value>| -> io::Result<()> {
+            let mut choice = json!({
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish,
+            });
+            if let Some(lp) = lp {
+                choice["logprobs"] = lp;
+            }
             let body = json!({
                 "id": id_str,
                 "object": "chat.completion.chunk",
                 "created": self.created,
                 "model": self.model_id,
-                "choices": [{
-                    "index": 0,
-                    "delta": delta,
-                    "finish_reason": finish,
-                }],
+                "choices": [choice],
             });
             conn.write_chunk(format!("data: {body}\n\n").as_bytes())
         };
-        chunk(conn, json!({"role": "assistant"}), None)?;
+        chunk(conn, json!({"role": "assistant"}), None, None)?;
+        // logprobs received with `Token` events, and those not sent yet
+        let (mut received, mut pending): (usize, Vec<TokenLogprob>) = (0, Vec::new());
+        let lp_json = |pending: &mut Vec<TokenLogprob>| {
+            req.lp.sampled.filter(|_| !pending.is_empty()).map(|k| {
+                let v = json!({"content": self.chat_logprobs(pending, k), "refusal": Value::Null});
+                pending.clear();
+                v
+            })
+        };
         let prompt_tokens = req.prompt_tokens;
 
         let include_usage = req
@@ -846,7 +1016,7 @@ impl Api {
         let mut cached = 0usize;
         loop {
             let ev = match self.next_event(conn, id, &rx) {
-                Next::Event(ev) => ev,
+                Next::Event(ev) => *ev,
                 Next::Gone => {
                     self.worker.cancel(id);
                     let _ = conn.finish_chunked();
@@ -858,9 +1028,25 @@ impl Api {
                 }
             };
             match ev {
+                GenEvent::Prompt { logprobs } => {
+                    if let Some(k) = req.lp.prompt {
+                        // vLLM's shape: top level, in the first chunk after the role
+                        let body = json!({
+                            "id": id_str,
+                            "object": "chat.completion.chunk",
+                            "created": self.created,
+                            "model": self.model_id,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": Value::Null}],
+                            "prompt_logprobs": self.vllm_prompt_logprobs(&logprobs, k),
+                        });
+                        conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
+                    }
+                }
                 GenEvent::Token {
-                    content, reasoning, ..
+                    content, reasoning, logprobs, ..
                 } => {
+                    received += logprobs.len();
+                    pending.extend(logprobs);
                     let mut delta = serde_json::Map::new();
                     if !content.is_empty() {
                         delta.insert("content".into(), json!(content));
@@ -869,7 +1055,7 @@ impl Api {
                         delta.insert("reasoning_content".into(), json!(reasoning));
                     }
                     if !delta.is_empty() {
-                        chunk(conn, Value::Object(delta), None)?;
+                        chunk(conn, Value::Object(delta), None, lp_json(&mut pending))?;
                     }
                 }
                 GenEvent::Done {
@@ -881,7 +1067,9 @@ impl Api {
                     reasoning,
                     cached_tokens,
                     timings,
+                    logprobs,
                 } => {
+                    pending.extend(logprobs.into_iter().skip(received));
                     completion_tokens = n;
                     cached = cached_tokens;
                     let mut finish_reason = finish.as_openai();
@@ -891,15 +1079,15 @@ impl Api {
                     if !tool_text.is_empty() {
                         let (_, _, calls) = self.parse_chat(token_ids, content, reasoning, req);
                         if calls.is_empty() {
-                            chunk(conn, json!({"content": tool_text}), None)?;
+                            chunk(conn, json!({"content": tool_text}), None, lp_json(&mut pending))?;
                         } else {
-                            chunk(conn, json!({"tool_calls": calls}), None)?;
+                            chunk(conn, json!({"tool_calls": calls}), None, lp_json(&mut pending))?;
                             finish_reason = "tool_calls";
                         }
                     }
                     // llama.cpp's shape: the chunk with the finish reason
                     // carries `usage` and `timings`, asked for or not
-                    let body = json!({
+                    let mut body = json!({
                         "id": id_str,
                         "object": "chat.completion.chunk",
                         "created": self.created,
@@ -912,6 +1100,9 @@ impl Api {
                         "usage": usage(prompt_tokens, n, cached_tokens),
                         "timings": timings.to_json(),
                     });
+                    if let Some(lp) = lp_json(&mut pending) {
+                        body["choices"][0]["logprobs"] = lp;
+                    }
                     conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
                     self.log_done(id, finish_reason, prompt_tokens, &timings);
                     break;
@@ -948,40 +1139,72 @@ impl Api {
     fn complete_completion(
         &self,
         conn: &mut Conn,
-        id: u64,
-        rx: Receiver<GenEvent>,
+        submitted: Vec<(u64, Receiver<GenEvent>)>,
         req: &CompletionRequest,
+        prompts: &[Vec<u32>],
     ) -> io::Result<()> {
-        let prompt_tokens = req.prompt_tokens;
-        let events = match self.collect(conn, id, rx) {
-            Ok(v) => v,
-            Err(resp) => return conn.send(&resp),
-        };
-        let GenEvent::Done {
-            finish,
-            content,
-            completion_tokens,
-            cached_tokens,
-            timings,
-            ..
-        } = events
-        else {
-            return conn.send(&error(500, "server_error", "the engine ended without a result"));
-        };
-        self.log_done(id, finish.as_openai(), prompt_tokens, &timings);
+        let mut choices = Vec::with_capacity(submitted.len());
+        let (mut completion_total, mut cached_total) = (0usize, 0usize);
+        let mut last_timings = None;
+        let ids: Vec<u64> = submitted.iter().map(|s| s.0).collect();
+        for (index, ((id, rx), prompt)) in submitted.into_iter().zip(prompts).enumerate() {
+            let (done, plp) = match self.collect(conn, id, rx) {
+                Ok(v) => v,
+                Err(resp) => {
+                    for &other in &ids[index..] {
+                        self.worker.cancel(other);
+                    }
+                    return conn.send(&resp);
+                }
+            };
+            let GenEvent::Done { finish, content, completion_tokens, cached_tokens, timings, token_ids, logprobs, .. } = done else {
+                return conn.send(&error(500, "server_error", "the engine ended without a result"));
+            };
+            self.log_done(id, finish.as_openai(), prompt.len(), &timings);
+            completion_total += completion_tokens;
+            cached_total += cached_tokens;
+            let mut offsets = Offsets::default();
+            let (mut text, mut lp) = if req.lp.echo {
+                self.echo_prompt(prompt, plp.as_deref(), req, &mut offsets)
+            } else {
+                (String::new(), None)
+            };
+            text.push_str(&content);
+            if let Some(k) = req.lp.sampled {
+                let items: Vec<(u32, Option<&TokenLogprob>)> = token_ids.iter().zip(&logprobs).map(|(&t, l)| (t, Some(l))).collect();
+                let gen = self.legacy_logprobs(&items, k, &mut offsets);
+                lp = Some(match lp {
+                    Some(mut p) => {
+                        for key in ["tokens", "token_logprobs", "top_logprobs", "text_offset"] {
+                            if let (Some(a), Some(b)) = (p[key].as_array_mut(), gen[key].as_array()) {
+                                a.extend(b.iter().cloned());
+                            }
+                        }
+                        p
+                    }
+                    None => gen,
+                });
+            }
+            let mut choice = json!({
+                "index": index,
+                "text": text,
+                "logprobs": lp.unwrap_or(Value::Null),
+                "finish_reason": finish.as_openai(),
+            });
+            if let (Some(k), Some(p)) = (req.lp.prompt, plp.as_deref()) {
+                choice["prompt_logprobs"] = self.vllm_prompt_logprobs(p, k);
+            }
+            choices.push(choice);
+            last_timings = Some(timings);
+        }
         let body = json!({
             "id": self.next_id("cmpl"),
             "object": "text_completion",
             "created": self.created,
             "model": self.model_id,
-            "choices": [{
-                "index": 0,
-                "text": content,
-                "logprobs": Value::Null,
-                "finish_reason": finish.as_openai(),
-            }],
-            "usage": usage(prompt_tokens, completion_tokens, cached_tokens),
-            "timings": timings.to_json(),
+            "choices": choices,
+            "usage": usage(req.prompt_tokens, completion_total, cached_total),
+            "timings": last_timings.unwrap_or_default().to_json(),
         });
         conn.send(&Response::json(200, &body))
     }
@@ -992,6 +1215,7 @@ impl Api {
         id: u64,
         rx: Receiver<GenEvent>,
         req: &CompletionRequest,
+        prompt: &[u32],
     ) -> io::Result<()> {
         let id_str = self.next_id("cmpl");
         conn.start_chunked(
@@ -1006,11 +1230,39 @@ impl Api {
             .as_ref()
             .and_then(|o| o.include_usage)
             .unwrap_or(false);
+        let chunk = |conn: &mut Conn, text: &str, lp: Option<Value>, finish: Option<&str>, extra: Option<(&str, Value)>| -> io::Result<()> {
+            let mut choice = json!({
+                "index": 0,
+                "text": text,
+                "logprobs": lp.unwrap_or(Value::Null),
+                "finish_reason": finish,
+            });
+            if let Some((k, v)) = extra {
+                choice[k] = v;
+            }
+            let body = json!({
+                "id": id_str,
+                "object": "text_completion",
+                "created": self.created,
+                "model": self.model_id,
+                "choices": [choice],
+            });
+            conn.write_chunk(format!("data: {body}\n\n").as_bytes())
+        };
+        let mut offsets = Offsets::default();
+        // an echo with nothing to wait for goes out at once; one with
+        // logprobs waits for the prompt's
+        if req.lp.echo && req.lp.prompt_top().is_none() {
+            let (text, lp) = self.echo_prompt(prompt, None, req, &mut offsets);
+            chunk(conn, &text, lp, None, None)?;
+        }
+        // logprobs received with `Token` events, and those not sent yet
+        let (mut received, mut pending): (usize, Vec<TokenLogprob>) = (0, Vec::new());
         let mut completion_tokens = 0usize;
         let mut cached = 0usize;
         loop {
             let ev = match self.next_event(conn, id, &rx) {
-                Next::Event(ev) => ev,
+                Next::Event(ev) => *ev,
                 Next::Gone => {
                     self.worker.cancel(id);
                     let _ = conn.finish_chunked();
@@ -1022,25 +1274,39 @@ impl Api {
                 }
             };
             match ev {
-                GenEvent::Token { content, .. } if !content.is_empty() => {
-                    let body = json!({
-                        "id": id_str,
-                        "object": "text_completion",
-                        "created": self.created,
-                        "model": self.model_id,
-                        "choices": [{
-                            "index": 0,
-                            "text": content,
-                            "logprobs": Value::Null,
-                            "finish_reason": Value::Null,
-                        }],
-                    });
-                    conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
+                GenEvent::Prompt { logprobs } => {
+                    let extra = req.lp.prompt.map(|k| ("prompt_logprobs", self.vllm_prompt_logprobs(&logprobs, k)));
+                    let (text, lp) = if req.lp.echo {
+                        self.echo_prompt(prompt, Some(&logprobs), req, &mut offsets)
+                    } else {
+                        (String::new(), None)
+                    };
+                    chunk(conn, &text, lp, None, extra)?;
                 }
-                GenEvent::Token { .. } => {}
-                GenEvent::Done { finish, completion_tokens: n, cached_tokens, timings, .. } => {
+                GenEvent::Token { content, logprobs, token, .. } => {
+                    received += logprobs.len();
+                    pending.extend(logprobs);
+                    if content.is_empty() {
+                        continue;
+                    }
+                    let lp = req.lp.sampled.map(|k| {
+                        let items: Vec<(u32, Option<&TokenLogprob>)> = pending.iter().map(|l| (l.token, Some(l))).collect();
+                        self.legacy_logprobs(&items, k, &mut offsets)
+                    });
+                    if lp.is_none() {
+                        offsets.push(&self.token_bytes(token));
+                    }
+                    pending.clear();
+                    chunk(conn, &content, lp, None, None)?;
+                }
+                GenEvent::Done { finish, completion_tokens: n, cached_tokens, timings, logprobs, .. } => {
                     completion_tokens = n;
                     cached = cached_tokens;
+                    pending.extend(logprobs.into_iter().skip(received));
+                    let lp = req.lp.sampled.filter(|_| !pending.is_empty()).map(|k| {
+                        let items: Vec<(u32, Option<&TokenLogprob>)> = pending.iter().map(|l| (l.token, Some(l))).collect();
+                        self.legacy_logprobs(&items, k, &mut offsets)
+                    });
                     let body = json!({
                         "id": id_str,
                         "object": "text_completion",
@@ -1049,7 +1315,7 @@ impl Api {
                         "choices": [{
                             "index": 0,
                             "text": "",
-                            "logprobs": Value::Null,
+                            "logprobs": lp.unwrap_or(Value::Null),
                             "finish_reason": finish.as_openai(),
                         }],
                         "usage": usage(req.prompt_tokens, n, cached_tokens),
@@ -1087,14 +1353,13 @@ impl Api {
         conn.write_chunk(b"data: [DONE]\n\n")?;
         conn.finish_chunked()
     }
-
     // ------------------------------------------------------------ plumbing
 
     /// Wait for the next event, noticing a client that went away meanwhile.
     fn next_event(&self, conn: &mut Conn, id: u64, rx: &Receiver<GenEvent>) -> Next {
         loop {
             match rx.recv_timeout(POLL) {
-                Ok(ev) => return Next::Event(ev),
+                Ok(ev) => return Next::Event(Box::new(ev)),
                 Err(RecvTimeoutError::Timeout) => {
                     if conn.peer_gone() {
                         self.worker.cancel(id);
@@ -1107,17 +1372,26 @@ impl Api {
     }
 
     /// Drain a non-streaming request, cancelling it if the client leaves.
+    /// Returns its `Done` and, when it asked for them, the prompt's logprobs.
+    #[allow(clippy::type_complexity)]
     fn collect(
         &self,
         conn: &mut Conn,
         id: u64,
         rx: Receiver<GenEvent>,
-    ) -> Result<GenEvent, Response> {
+    ) -> Result<(GenEvent, Option<Vec<Option<TokenLogprob>>>), Response> {
+        let mut prompt = None;
         loop {
             match self.next_event(conn, id, &rx) {
+                Next::Event(ev) if matches!(*ev, GenEvent::Prompt { .. }) => {
+                    if let GenEvent::Prompt { logprobs } = *ev {
+                        prompt = Some(logprobs);
+                    }
+                }
                 Next::Event(ev) if ev.is_terminal() => {
+                    let ev = *ev;
                     return match ev {
-                        GenEvent::Done { .. } => Ok(ev),
+                        GenEvent::Done { .. } => Ok((ev, prompt)),
                         GenEvent::Failed { message } => {
                             Err(error(500, "server_error", &message))
                         }
@@ -1162,7 +1436,10 @@ impl Api {
     /// context or the server's limit is refused rather than silently clamped:
     /// a client that asked for 4096 and got 64 without being told has a bug it
     /// cannot see.
-    fn max_new_tokens(&self, asked: Option<usize>, prompt: usize) -> Result<usize, String> {
+    ///
+    /// `max_tokens: 0` is allowed only for a request that wants the prompt's
+    /// logprobs (`allow_zero`): lm-eval-harness's loglikelihood pattern.
+    fn max_new_tokens(&self, asked: Option<usize>, prompt: usize, allow_zero: bool) -> Result<usize, String> {
         let room = self.max_len.saturating_sub(prompt);
         if room == 0 {
             return Err(format!(
@@ -1175,8 +1452,8 @@ impl Api {
             Some(n) => n,
             None => self.default_max_tokens.map_or(room, |d| d.min(room)),
         };
-        if n == 0 {
-            return Err("max_tokens must be at least 1".into());
+        if n == 0 && !allow_zero {
+            return Err("max_tokens must be at least 1 (0 only with echo or prompt_logprobs)".into());
         }
         if let Some(limit) = self.max_max_tokens {
             if n > limit {
@@ -1191,6 +1468,21 @@ impl Api {
             ));
         }
         Ok(n)
+    }
+
+    /// A completions `prompt`: one prompt, or a list of them (strings or
+    /// token-id lists), each answered as its own choice.
+    fn prompt_list(&self, prompt: &Value) -> Result<Vec<Vec<u32>>, String> {
+        match prompt {
+            Value::Array(items) if items.len() > 1 && items.iter().all(|v| v.is_string() || v.is_array()) => {
+                if items.len() > 256 {
+                    return Err(format!("{} prompts in one request; at most 256", items.len()));
+                }
+                items.iter().map(|v| self.prompt_tokens(v)).collect()
+            }
+            Value::Array(items) if items.len() == 1 && items[0].is_array() => Ok(vec![self.prompt_tokens(&items[0])?]),
+            other => Ok(vec![self.prompt_tokens(other)?]),
+        }
     }
 
     fn prompt_tokens(&self, prompt: &Value) -> Result<Vec<u32>, String> {
@@ -1214,11 +1506,7 @@ impl Api {
                     }
                     Ok(out)
                 } else {
-                    Err(
-                        "only a string prompt or an array of token ids is supported here; \
-                         several prompts need n > 1, which this server does not implement"
-                            .into(),
-                    )
+                    Err("a prompt is a string, an array of token ids, or a list of either".into())
                 }
             }
             Value::Null => Err("prompt is required".into()),
@@ -1298,7 +1586,7 @@ fn part_video_options(obj: &Map<String, Value>, base: VideoOptions) -> Result<Vi
 }
 
 enum Next {
-    Event(GenEvent),
+    Event(Box<GenEvent>),
     /// The client went away; the request has been cancelled.
     Gone,
     /// The event channel closed without a terminal event.
@@ -1399,6 +1687,9 @@ pub struct ChatRequest {
     /// with their `parameters` schemas.
     #[serde(skip)]
     pub constrained_tools: Vec<(String, Value)>,
+    /// Filled in by the server: the parsed logprobs fields.
+    #[serde(skip)]
+    pub lp: LogprobAsk,
     #[serde(flatten)]
     pub sampling: SamplingFields,
     #[serde(default)]
@@ -1445,6 +1736,9 @@ pub struct ChatRequest {
     pub logprobs: Option<Value>,
     #[serde(default)]
     pub top_logprobs: Option<Value>,
+    /// vLLM's extension: logprobs of the prompt's tokens.
+    #[serde(default)]
+    pub prompt_logprobs: Option<Value>,
     #[serde(default)]
     pub logit_bias: Option<Value>,
     #[serde(default)]
@@ -1466,6 +1760,9 @@ pub struct CompletionRequest {
     /// Filled in by the server, not by the client.
     #[serde(skip)]
     pub prompt_tokens: usize,
+    /// Filled in by the server: the parsed logprobs fields.
+    #[serde(skip)]
+    pub lp: LogprobAsk,
     #[serde(default)]
     pub max_tokens: Option<usize>,
     #[serde(flatten)]
@@ -1484,6 +1781,9 @@ pub struct CompletionRequest {
     pub stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub logprobs: Option<Value>,
+    /// vLLM's extension: logprobs of the prompt's tokens.
+    #[serde(default)]
+    pub prompt_logprobs: Option<Value>,
     #[serde(default)]
     pub logit_bias: Option<Value>,
     #[serde(default)]
@@ -1503,12 +1803,7 @@ fn is_noop(v: &Option<Value>) -> bool {
     }
 }
 
-fn refuse_unsupported(
-    n: Option<u32>,
-    logprobs: &Option<Value>,
-    logit_bias: &Option<Value>,
-    echo: Option<bool>,
-) -> Result<(), String> {
+fn refuse_unsupported(n: Option<u32>) -> Result<(), String> {
     if let Some(n) = n {
         if n != 1 {
             return Err(format!(
@@ -1516,16 +1811,68 @@ fn refuse_unsupported(
             ));
         }
     }
-    if !is_noop(logprobs) {
-        return Err("logprobs is not implemented".into());
-    }
-    if !is_noop(logit_bias) {
-        return Err("logit_bias is not implemented".into());
-    }
-    if echo == Some(true) {
-        return Err("echo is not implemented".into());
-    }
     Ok(())
+}
+
+/// A count of alternatives (`top_logprobs`, completions' `logprobs`,
+/// `prompt_logprobs`): absent or `null` is `None`, else an integer in
+/// `0..=MAX_TOP`.
+fn logprob_count(v: &Option<Value>, name: &str) -> Result<Option<usize>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(k) if k as usize <= MAX_TOP => Ok(Some(k as usize)),
+            _ => Err(format!("{name} must be an integer in 0..={MAX_TOP}, got {n}")),
+        },
+        Some(other) => Err(format!("{name} must be an integer in 0..={MAX_TOP}, got {other}")),
+    }
+}
+
+/// What a request asks for in logprobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LogprobAsk {
+    /// Alternatives per emitted token, when the emitted tokens' logprobs are
+    /// asked for.
+    pub sampled: Option<usize>,
+    /// Completions' `echo`: the prompt is part of the returned text, and of
+    /// its `logprobs` when `sampled` is set.
+    pub echo: bool,
+    /// vLLM's `prompt_logprobs`.
+    pub prompt: Option<usize>,
+}
+
+impl LogprobAsk {
+    /// Alternatives per prompt position to compute, when any are needed.
+    fn prompt_top(&self) -> Option<usize> {
+        let echo = if self.echo { self.sampled } else { None };
+        match (echo, self.prompt) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// `logit_bias`: `{"<token id>": bias}` with every id in the vocabulary and
+/// every bias in `[-100, 100]`.
+fn parse_logit_bias(v: &Option<Value>, vocab: usize) -> Result<Vec<(u32, f32)>, String> {
+    let obj = match v {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(o)) => o,
+        Some(other) => return Err(format!("logit_bias must be an object of token id -> bias, got {other}")),
+    };
+    let mut out = Vec::with_capacity(obj.len());
+    for (k, b) in obj {
+        let id: u32 = k.trim().parse().map_err(|_| format!("logit_bias: {k:?} is not a token id"))?;
+        if id as usize >= vocab {
+            return Err(format!("logit_bias: token {id} is outside this model's vocabulary of {vocab}"));
+        }
+        let b = b.as_f64().filter(|b| b.is_finite() && (-100.0..=100.0).contains(b));
+        let Some(b) = b else {
+            return Err(format!("logit_bias: the bias for token {id} must be a number in [-100, 100]"));
+        };
+        out.push((id, b as f32));
+    }
+    Ok(out)
 }
 
 /// The JSON schema `response_format` asks for: `None` for text, any object
@@ -1637,17 +1984,34 @@ impl ChatRequest {
         if self.messages.is_empty() {
             return Err("`messages` must not be empty".into());
         }
-        refuse_unsupported(self.n, &self.logprobs, &self.logit_bias, None)?;
+        refuse_unsupported(self.n)?;
         response_schema(&self.response_format)?;
         parse_tool_choice(&self.tool_choice)?;
-        if !is_noop(&self.top_logprobs) {
-            return Err("top_logprobs is not implemented".into());
-        }
+        self.logprob_ask()?;
         if self.model.as_deref().is_some_and(|m| m.is_empty()) {
             return Err("`model` must not be empty".into());
         }
         self.sampling.validate()?;
         Ok(())
+    }
+
+    /// `logprobs` (a boolean), `top_logprobs` (only with `logprobs: true`,
+    /// as OpenAI requires), `prompt_logprobs`.
+    pub fn logprob_ask(&self) -> Result<LogprobAsk, String> {
+        let on = match &self.logprobs {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => return Err(format!("logprobs must be a boolean on chat completions, got {other}")),
+        };
+        let top = logprob_count(&self.top_logprobs, "top_logprobs")?;
+        if top.is_some_and(|k| k > 0) && !on {
+            return Err("top_logprobs requires logprobs: true".into());
+        }
+        Ok(LogprobAsk {
+            sampled: on.then(|| top.unwrap_or(0)),
+            echo: false,
+            prompt: logprob_count(&self.prompt_logprobs, "prompt_logprobs")?,
+        })
     }
 
     /// `tool_choice: "none"` means the model must not see the tools.
@@ -1735,7 +2099,8 @@ impl ChatRequest {
 
 impl CompletionRequest {
     fn validate(&self) -> Result<(), String> {
-        refuse_unsupported(self.n, &self.logprobs, &self.logit_bias, self.echo)?;
+        refuse_unsupported(self.n)?;
+        self.logprob_ask()?;
         if !is_noop(&self.suffix) && self.suffix != Some(Value::String(String::new())) {
             return Err("suffix is not implemented".into());
         }
@@ -1753,6 +2118,20 @@ impl CompletionRequest {
 
     fn stop_token_ids(&self) -> Vec<u32> {
         self.stop_token_ids.clone().unwrap_or_default()
+    }
+
+    /// `logprobs` (an integer; `true` is read as 0, as some clients send
+    /// it), `echo`, `prompt_logprobs`.
+    pub fn logprob_ask(&self) -> Result<LogprobAsk, String> {
+        let sampled = match &self.logprobs {
+            Some(Value::Bool(b)) => b.then_some(0),
+            v => logprob_count(v, "logprobs")?,
+        };
+        Ok(LogprobAsk {
+            sampled,
+            echo: self.echo.unwrap_or(false),
+            prompt: logprob_count(&self.prompt_logprobs, "prompt_logprobs")?,
+        })
     }
 }
 
@@ -1857,7 +2236,10 @@ mod tests {
                             "response_format": {"type": "text"}, "logit_bias": {}}))
             .validate()
             .is_ok());
-        assert!(chat(json!({"messages": [1], "logprobs": true})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "logprobs": true, "top_logprobs": 20})).validate().is_ok());
+        assert!(chat(json!({"messages": [1], "top_logprobs": 2})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "logprobs": true, "top_logprobs": 21})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "logprobs": 3})).validate().is_err());
         assert!(chat(json!({"messages": [1], "response_format": {"type": "json_object"}})).validate().is_ok());
         assert!(chat(json!({"messages": [1], "response_format": {"type": "regex"}})).validate().is_err());
         assert!(chat(json!({"messages": [1], "response_format": {"type": "json_schema"}})).validate().is_err());
@@ -1868,6 +2250,22 @@ mod tests {
         assert!(chat(json!({"messages": [1], "n": 2})).validate().is_err());
         assert!(chat(json!({"messages": [1], "ignore_eos": true})).validate().is_err());
         assert!(chat(json!({"messages": [1], "ignore_eos": false})).validate().is_ok());
+    }
+
+    #[test]
+    fn logit_bias_ids_and_ranges() {
+        let p = |v: Value| parse_logit_bias(&Some(v), 1000);
+        assert_eq!(p(json!({"5": -100, "999": 100, " 7": 0.5})).map(|mut v| {
+            v.sort_by_key(|x| x.0);
+            v
+        }), Ok(vec![(5, -100.0), (7, 0.5), (999, 100.0)]));
+        assert_eq!(parse_logit_bias(&None, 1000), Ok(vec![]));
+        assert!(p(json!({"1000": 1})).is_err());
+        assert!(p(json!({"-1": 1})).is_err());
+        assert!(p(json!({"abc": 1})).is_err());
+        assert!(p(json!({"5": 100.5})).is_err());
+        assert!(p(json!({"5": "1"})).is_err());
+        assert!(p(json!([1, 2])).is_err());
     }
 
     #[test]

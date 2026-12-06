@@ -533,6 +533,43 @@ matcher over the committed token.
   walking all 248k tokens (~2 ms a mask, still the cost on the token right
   after a newline inside such a value).
 
+### 5.3 Logprobs and `logit_bias` (`crates/tenyak-serve/src/logprobs.rs`)
+
+* **Sampled tokens.** `RequestHooks::sample` already sees each committed
+  token's logits row in f32 on the host, one row at a time even inside a
+  verify, so a token's logprob is computed there: log-softmax of the row
+  (max, `exp` summed per 64-element block in f32 and across blocks in f64,
+  as the sampler does), its rank, and a bounded top-k (ties to the lower id).
+  A verify row is the same row plain decoding sees, so speculation changes
+  neither tokens nor logprobs (`logprobcheck`, bitwise). Raw mode (default)
+  copies the row before the grammar mask, `logit_bias`, the `min_tokens` ban
+  and penalties touch it; processed mode reads the modified row, scaled by
+  1/T.
+* **`logit_bias`** is added to the row before the sampler, which applies
+  penalties after it (vLLM's order). A bias of -100 or less sets the token to
+  `-inf` and is a ban: if the sampler still picked it (every token banned or
+  masked), the hook falls back to the argmax of what is allowed.
+* **Prompt logprobs.** The engine keeps only the rows sampling needs
+  (`logits_rows`), so `Engine::logits_of_rows` gathers chosen rows of the last
+  forward's final hidden states (`ws.mixed`, still on the device until the
+  next forward) and runs the lm_head over them, 256 rows at a time, into a
+  separate bf16 buffer allocated on first use (~127 MB). The scheduler calls
+  it after every prefill call of a request that asked
+  (`RequestHooks::wants_prompt_logits`), before sampling, and hands the rows
+  to `on_prompt_logits`; the log-softmax runs on up to 16 host threads.
+  Those rows are bf16 (the head's output type), as the sampled rows are.
+  Requests that do not ask pay nothing.
+* **Prefix cache.** Rows reused from the cache were never computed, so a
+  request asking for prompt logprobs is admitted as a miss (and does not
+  wait for a shared prefill); its own prompt is still cached for later
+  requests. `logprobcheck` holds the miss bit-identical to a cold run, with
+  a control that lets it hit and finds positions missing.
+* **Precision.** The engine's logits differ from HF bf16's by up to ~7 on
+  the real model where MoE routing flips (`forwardcheck`'s drift and flip
+  terms); log-softmax is 2-Lipschitz in the max norm, so `logprobcheck`
+  bounds |Δ logprob| per position by 2·max|Δ logit| of that row, and the
+  largest by twice `forwardcheck`'s drift bound without its flip term.
+
 ## 6. Correctness oracle
 
 The upstream `transformers` implementation *is* the spec, so:

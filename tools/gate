@@ -11,8 +11,10 @@ Stages
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
-           the bf16 ones on dequantised weights), unit tests, and tenyak-serve's
-           timings and /metrics over HTTP (serve_e2e.py --tiny)
+           the bf16 ones on dequantised weights), unit tests, logprobcheck (prompt
+           logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
+           and tenyak-serve over HTTP (serve_e2e.py --tiny: timings, /metrics,
+           grammar masks, logprobs, logit_bias)
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid
@@ -20,7 +22,9 @@ Stages
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
            constrained requests under MTP / DFlash2 == plain, with a stale-mask
-           control), prefixcheck (prefix-cache
+           control), logprobcheck (prompt logprobs vs HF log_softmax within the
+           logit drift bound; logprobs under MTP / DFlash2 bit-identical to
+           plain), prefixcheck (prefix-cache
            hits bit-identical to cold runs split alike, speculation after
            hits == plain, MTP and DFlash2), visioncheck, visionfwd,
            mmcheck against HF bf16 (image prompt; logit drift bounded) and
@@ -166,6 +170,9 @@ class Gate:
         self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
         self.expect("fast", "prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
                     detail_re=r"^(\d+ hits checked against cold references)$")
+        self.expect("fast", "logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", "refdata/tiny-tokenizer",
+                    "--golden", "tools/oracle/goldens/tiny-bf16"], r"logprobcheck: PASS",
+                    detail_re=r"^ok   (MTP k=3: .*)$")
         self.expect("fast", "serve_e2e tiny", ["python3", "tools/serve_e2e.py", "--tiny", "--server", f"{T}/tenyak-serve"],
                     r"^serve_e2e: PASS$", detail_re=r"^ok   (promtool check metrics|/metrics parses strictly)")
         self.expect("fast", "nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
@@ -210,6 +217,9 @@ class Gate:
                         env=env, real=True)
             self.expect("correct", f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env, real=True,
                         detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
+            lp_args = ["--golden", "refdata/oracle/real-bf16"] if d == "MTP" else ["--spec-only"]
+            self.expect("correct", f"logprobcheck {d}", [f"{T}/logprobcheck", M] + lp_args, r"logprobcheck: PASS", env=env,
+                        real=True, detail_re=r"^ok   (forward_seq301: vs HF log_softmax: within .*?,.*?\d+ positions|.*bit-identical to plain decoding: identical.*)")
         self.expect("correct", "prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
                     env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",

@@ -57,3 +57,7 @@ path = "src/bin/structcheck.rs"
 [[bin]]
 name = "structbench"
 path = "src/bin/structbench.rs"
+
+[[bin]]
+name = "logprobcheck"
+path = "src/bin/logprobcheck.rs"

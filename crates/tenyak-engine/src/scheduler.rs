@@ -80,6 +80,8 @@ struct Live {
     /// built the state it resumed, then its own (with
     /// `PrefixCache::set_record`).
     calls: Vec<usize>,
+    /// The hooks want the logits of the prompt rows.
+    prompt_logits: bool,
 }
 
 /// A draft over the first `DRAFT_PREFIX` token ids reads a quarter of the
@@ -294,6 +296,21 @@ pub trait RequestHooks {
     /// request and accepted the first `accepted` of them.  Called after the
     /// step's tokens went through [`RequestHooks::on_token`].
     fn on_spec(&mut self, _drafted: usize, _accepted: usize) {}
+
+    /// Whether the request wants the logits of its prompt rows (prompt
+    /// logprobs).  Asked once, at submit.  Such a request never resumes from
+    /// the prefix cache: every prompt row is computed, so every one has
+    /// logits.
+    fn wants_prompt_logits(&self) -> bool {
+        false
+    }
+
+    /// Logits of prompt positions `first .. first + n` as bf16 bits,
+    /// `[n, vocab]` row-major: row `i` is the distribution of the token at
+    /// position `first + i + 1`.  Called after each prefill call, in order,
+    /// for every prompt position but the last (whose row is the one sampled),
+    /// and only when [`RequestHooks::wants_prompt_logits`] said so.
+    fn on_prompt_logits(&mut self, _first: usize, _rows: &[u16], _vocab: usize) {}
 }
 
 /// Speculative-decoding totals over every request (see
@@ -341,6 +358,8 @@ struct Pending {
     cache_points: Vec<usize>,
     /// Already counted as waiting for a running prefill.
     waited: bool,
+    /// The hooks want prompt logits: no prefix-cache hit.
+    prompt_logits: bool,
 }
 
 pub struct Scheduler {
@@ -384,6 +403,11 @@ pub struct Scheduler {
     prefix: Option<PrefixCache>,
     /// Admissions, kept for checks (`PrefixCache::set_record`).
     admissions: Vec<(u64, Admission)>,
+    /// Host buffer for prompt logits (see [`RequestHooks::on_prompt_logits`]).
+    prompt_rows: Vec<u16>,
+    /// Verification only: let requests that want prompt logits resume from
+    /// the prefix cache (the bug the refusal prevents).
+    prompt_logits_hits: bool,
 }
 
 fn tenyak_engine_draft_env() -> Option<usize> {
@@ -449,6 +473,8 @@ impl Scheduler {
             spec_counts: SpecCounts::default(),
             prefix: None,
             admissions: Vec::new(),
+            prompt_rows: Vec::new(),
+            prompt_logits_hits: false,
         })
         .map(|mut sc| {
             sc.set_speculative(default_spec_k());
@@ -524,6 +550,13 @@ impl Scheduler {
     /// The admissions since the last call, with `PrefixCache::set_record`.
     pub fn take_admissions(&mut self) -> Vec<(u64, Admission)> {
         std::mem::take(&mut self.admissions)
+    }
+
+    /// Verification only: let a request that wants prompt logits take a
+    /// prefix-cache hit, so the rows it skipped get none (a negative control
+    /// for the refusal; see `logprobcheck`).
+    pub fn set_prompt_logits_hits(&mut self, allow: bool) {
+        self.prompt_logits_hits = allow;
     }
 
     /// Plan and run batches without sampling; see [`Scheduler::dry_run`].
@@ -623,6 +656,7 @@ impl Scheduler {
             }
         }
         self.next_id += 1;
+        let prompt_logits = hooks.as_ref().is_some_and(|h| h.wants_prompt_logits());
         self.pending.push_back(Pending {
             id,
             tokens,
@@ -634,6 +668,7 @@ impl Scheduler {
             cold: false,
             cache_points,
             waited: false,
+            prompt_logits,
         });
         Ok(id)
     }
@@ -780,7 +815,8 @@ impl Scheduler {
             let via_cache = self.prefix.is_some() && !self.dry_run;
             let (slot, cached) = match self.prefix.as_mut().filter(|_| via_cache) {
                 Some(pc) => {
-                    let a = pc.admit(&mut self.engine, p.id, &tokens, !p.cold)?;
+                    let hit = !p.cold && (!p.prompt_logits || self.prompt_logits_hits);
+                    let a = pc.admit(&mut self.engine, p.id, &tokens, hit, p.cold)?;
                     if pc.logging() {
                         eprintln!("{}", PrefixCache::describe(&a, p.id));
                     }
@@ -825,6 +861,7 @@ impl Scheduler {
                 fed,
                 cuts,
                 calls,
+                prompt_logits: p.prompt_logits,
             });
             if let Some(l) = self.live.last_mut() {
                 if cached > 0 {
@@ -994,7 +1031,7 @@ impl Scheduler {
             return false;
         };
         let p = &self.pending[i];
-        if self.dry_run || p.cold || p.tokens.is_empty() {
+        if self.dry_run || p.cold || p.tokens.is_empty() || (p.prompt_logits && !self.prompt_logits_hits) {
             return false;
         }
         let limit = crate::prefix::resume_limit(&self.engine, &p.tokens);
@@ -1058,6 +1095,25 @@ impl Scheduler {
 
         let vocab = self.engine.cfg.vocab_size;
         let eos = self.engine.eos() as u32;
+        // Prompt logits for the requests that want them: every row of this
+        // call that predicts a prompt token, before anything else runs.
+        let mut off = 0usize;
+        for &(i, rows, _) in plan {
+            let seq = &mut self.live[i];
+            if let Some(h) = seq.hooks.as_mut().filter(|_| seq.prompt_logits) {
+                let start = self.engine.state.seq_len[seq.slot] - rows;
+                let end = (start + rows).min(seq.prompt_len.saturating_sub(1));
+                let mut p = start;
+                while p < end {
+                    let n = (end - p).min(crate::forward::EXTRA_LOGITS_ROWS);
+                    let idx: Vec<usize> = (off + p - start..off + p - start + n).collect();
+                    self.engine.logits_of_rows(&idx, &mut self.prompt_rows)?;
+                    h.on_prompt_logits(p, &self.prompt_rows, vocab);
+                    p += n;
+                }
+            }
+            off += rows;
+        }
         for (k, &(i, rows, sample)) in plan.iter().enumerate() {
             if rows == 1 {
                 report.decoding += 1;

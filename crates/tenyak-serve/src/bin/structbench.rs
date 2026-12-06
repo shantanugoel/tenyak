@@ -127,6 +127,10 @@ fn main() {
                         grammar: None,
                         events: tx,
                         arrived: Instant::now(),
+                        logprobs: None,
+                        prompt_logprobs: None,
+                        logprobs_mode: Default::default(),
+                        logit_bias: Vec::new(),
                     };
                     let m = lark.map(|l| grammars.compile(l).expect("compile"));
                     let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), Arc::new(AtomicBool::new(false)))

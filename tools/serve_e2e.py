@@ -2,7 +2,7 @@
 """The OpenAI surface end to end, against the real checkpoint.
 
     tools/gpu tools/serve_e2e.py [--model models/qwen4-35b-a3b] [--port 8098]
-    tools/gpu tools/serve_e2e.py --tiny     # timings, /metrics, a shared system prompt, grammar masks; tiny MTP model
+    tools/gpu tools/serve_e2e.py --tiny     # timings, /metrics, a shared system prompt, grammar masks, logprobs; tiny MTP model
 
 Starts `tenyak-serve` (API key, local media under refdata/video), then drives
 it the way local-model clients do and asserts on every answer.  Each feature
@@ -117,6 +117,7 @@ def main():
         run_shared_system(base, args.tiny)
         # after the metrics checks, which want histograms with empty buckets
         run_structured(base, args.tiny)
+        run_logprobs(base, args.tiny)
     finally:
         srv.terminate()
         srv.wait(30)
@@ -188,7 +189,7 @@ def run(base):
     for name, body in [("min_p out of range", {"min_p": 2}), ("top_k -2", {"top_k": -2}),
                        ("unknown reasoning effort", {"reasoning_effort": "extreme"}),
                        ("enable_thinking false + effort high", {"enable_thinking": False, "reasoning_effort": "high"}),
-                       ("logprobs true", {"logprobs": True}), ("ignore_eos", {"ignore_eos": True}),
+                       ("top_logprobs without logprobs", {"top_logprobs": 2}), ("ignore_eos", {"ignore_eos": True}),
                        ("min_tokens > max_tokens", {"min_tokens": 50, "max_tokens": 10})]:
         s, _ = call(base, "/v1/chat/completions", {"messages": poem, **body})
         check(f"refused: {name}", s == 400, str(s))
@@ -606,6 +607,200 @@ def run_structured_tiny(base):
         bad += s == 200 and parses_and_validates(r["choices"][0]["message"]["content"], plain) is not None
     check("CONTROL: without response_format the same requests are not valid JSON", bad == 6, f"{bad} of 6 invalid")
     refuse_structured(base, tiny=True)
+
+
+# ---- logprobs, prompt logprobs, logit_bias --------------------------------------------
+def chat_lp(r):
+    return (r["choices"][0].get("logprobs") or {}).get("content") or []
+
+
+def stream_chat_lp(chunks):
+    return [e for c in chunks if c.get("choices") for e in ((c["choices"][0].get("logprobs") or {}).get("content") or [])]
+
+
+def stream_legacy_lp(chunks):
+    out = {"tokens": [], "token_logprobs": [], "top_logprobs": [], "text_offset": []}
+    for c in chunks:
+        lp = c["choices"][0].get("logprobs") if c.get("choices") else None
+        for k in out:
+            out[k] += (lp or {}).get(k) or []
+    return out
+
+
+def legacy_ok(lp, n, k):
+    """completions' logprobs object: n entries, each top dict <= k + 1 and holding the token"""
+    keys = ("tokens", "token_logprobs", "top_logprobs", "text_offset")
+    if not lp or any(len(lp.get(x) or []) != n for x in keys):
+        return False
+    offs = lp["text_offset"]
+    for t, x, top in zip(lp["tokens"], lp["token_logprobs"], lp["top_logprobs"]):
+        if x is None:
+            continue
+        if not (x <= 0 and isinstance(top, dict) and len(top) <= k + 1 and t in top and abs(top[t] - x) < 1e-6
+                and max(top.values()) >= x):
+            return False
+    return all(a <= b for a, b in zip(offs, offs[1:]))
+
+
+def lmeval_loglikelihood(choice, ctxlen):
+    """lm-eval-harness's parse_logprobs for one choice (local-completions, max_tokens 1)"""
+    lps = choice["logprobs"]["token_logprobs"][ctxlen:-1]
+    tops = choice["logprobs"]["top_logprobs"][ctxlen:-1]
+    return sum(lps), all(x == max(t.values()) for x, t in zip(lps, tops))
+
+
+def run_logprobs(base, tiny):
+    no_think = {} if tiny else {"chat_template_kwargs": {"enable_thinking": False}}
+    n = 16 if tiny else 32
+    q = user("Name three colours and three animals.")
+    # ---- chat ------------------------------------------------------------------------
+    body = {"messages": q, "max_tokens": n, "temperature": 0, "logprobs": True, "top_logprobs": 3, **no_think}
+    s, r = call(base, "/v1/chat/completions", body)
+    lp = chat_lp(r) if s == 200 else []
+    ntok = r["usage"]["completion_tokens"] if s == 200 else -1
+    shape = (len(lp) == ntok > 0 and all(
+        set(e) == {"token", "logprob", "bytes", "top_logprobs"} and len(e["top_logprobs"]) == 3 and e["logprob"] <= 0
+        and all(set(t) == {"token", "logprob", "bytes"} for t in e["top_logprobs"])
+        and [t["logprob"] for t in e["top_logprobs"]] == sorted((t["logprob"] for t in e["top_logprobs"]), reverse=True)
+        for e in lp))
+    greedy = all(e["token"] == e["top_logprobs"][0]["token"] and e["logprob"] == e["top_logprobs"][0]["logprob"] for e in lp)
+    check("chat logprobs + top_logprobs 3: one entry per token, OpenAI's shape, greedy picks the top-1",
+          s == 200 and shape and greedy, f"{len(lp)} entries for {ntok} tokens: {json.dumps(lp[:1])[:200]}")
+    s2, ch = call(base, "/v1/chat/completions", {**body, "stream": True}, stream=True)
+    slp = stream_chat_lp(ch) if s2 == 200 else None
+    check("chat logprobs streamed: the chunks' entries are the non-streamed ones", slp == lp, f"{len(slp or [])} entries")
+    s3, r3 = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 4, "temperature": 0, **no_think})
+    check("without logprobs a chat choice says logprobs: null", s3 == 200 and r3["choices"][0].get("logprobs", 1) is None)
+
+    # ---- completions -------------------------------------------------------------------
+    prompt = "The quick brown fox jumps over the lazy dog. The quick brown"
+    cb = {"prompt": prompt, "max_tokens": n, "temperature": 0, "logprobs": 2}
+    s, r = call(base, "/v1/completions", cb)
+    clp = r["choices"][0]["logprobs"] if s == 200 else None
+    ntok = r["usage"]["completion_tokens"] if s == 200 else -1
+    check("completions logprobs 2: tokens, token_logprobs, top_logprobs (<= 3, with the token), text_offset",
+          s == 200 and legacy_ok(clp, ntok, 2) and clp["text_offset"][0] == 0, json.dumps(clp)[:200])
+    s2, ch = call(base, "/v1/completions", {**cb, "stream": True}, stream=True)
+    check("completions logprobs streamed: the chunks' entries are the non-streamed ones",
+          s2 == 200 and stream_legacy_lp(ch) == clp, json.dumps(stream_legacy_lp(ch) if s2 == 200 else ch)[:200])
+
+    # ---- echo, prompt logprobs, max_tokens 0 -------------------------------------------------
+    s, ids = 0, None
+    s, r = call(base, "/v1/completions", {"prompt": prompt, "max_tokens": 0, "echo": True, "logprobs": 1,
+                                          "prompt_logprobs": 2})
+    if s == 200:
+        c = r["choices"][0]
+        lp, plp = c["logprobs"], c.get("prompt_logprobs")
+        npr = r["usage"]["prompt_tokens"]
+        same = plp is not None and len(plp) == npr and plp[0] is None and all(
+            x is not None and 1 <= len(x) <= 3 and all(e["rank"] >= 1 for e in x.values()) for x in plp[1:])
+        agree = plp is not None and all(
+            any(abs(e["logprob"] - lp["token_logprobs"][i]) == 0 and e["decoded_token"] == lp["tokens"][i] for e in plp[i].values())
+            for i in range(1, npr))
+        check("echo + logprobs 1 + max_tokens 0: the prompt's text and logprobs, no token, finish length",
+              c["text"] == prompt and r["usage"]["completion_tokens"] == 0 and c["finish_reason"] == "length"
+              and legacy_ok(lp, npr, 1) and lp["token_logprobs"][0] is None and lp["top_logprobs"][0] is None,
+              json.dumps(lp)[:200])
+        check("prompt_logprobs (vLLM's shape): null first, then the token and its rank; equal to echo's token_logprobs",
+              same and agree, json.dumps(plp[:3] if plp else r)[:200])
+    else:
+        check("echo + logprobs + max_tokens 0", False, str(r)[:200])
+    s, r = call(base, "/v1/completions", {"prompt": prompt, "max_tokens": 0})
+    check("max_tokens 0 without echo or prompt_logprobs is refused", s == 400, str(r)[:150])
+    s, r = call(base, "/v1/completions", {"prompt": prompt, "max_tokens": 3, "echo": True, "temperature": 0})
+    s2, r2 = call(base, "/v1/completions", {"prompt": prompt, "max_tokens": 3, "temperature": 0})
+    check("echo without logprobs: the prompt, then the completion",
+          s == 200 and s2 == 200 and r["choices"][0]["text"] == prompt + r2["choices"][0]["text"])
+
+    # ---- lm-eval-harness's loglikelihood request (local-completions, tokenized) --------------
+    # payload exactly as lm_eval/models/openai_completions.py sends it; the
+    # context is the prompt's tokens, the continuation a few more
+    # token ids: the prompt's own, read back from prompt_logprobs (the first
+    # key of each entry is the token itself; the first token has no entry)
+    s0, r0 = call(base, "/v1/completions", {"prompt": prompt, "max_tokens": 0, "prompt_logprobs": 0})
+    ctx_ids = [int(next(iter(x))) for x in r0["choices"][0]["prompt_logprobs"][1:]] if s0 == 200 else []
+    if len(ctx_ids) > 6:
+        ctxlen = len(ctx_ids) - 4
+
+        def payload(toks):
+            return {"model": "m", "prompt": toks, "temperature": 0, "max_tokens": 1, "logprobs": 1, "seed": 1234,
+                    "echo": True}
+        s, one = call(base, "/v1/completions", payload([ctx_ids]))
+        s2, two = call(base, "/v1/completions", payload([ctx_ids, ctx_ids[:ctxlen + 2]]))
+        s3, zero = call(base, "/v1/completions", {"prompt": ctx_ids, "max_tokens": 0, "echo": True, "logprobs": 1})
+        ok = s == s2 == s3 == 200 and len(one["choices"]) == 1 and len(two["choices"]) == 2
+        ll = greedy = ll0 = None
+        if ok:
+            c = one["choices"][0]
+            ll, greedy = lmeval_loglikelihood(c, ctxlen)
+            ll0 = sum(zero["choices"][0]["logprobs"]["token_logprobs"][ctxlen:])
+            ok = (len(c["logprobs"]["token_logprobs"]) == len(ctx_ids) + 1 and ll < 0 and ll == ll0
+                  and [x["index"] for x in two["choices"]] == [0, 1]
+                  and len(two["choices"][1]["logprobs"]["token_logprobs"]) == ctxlen + 3
+                  and two["usage"]["prompt_tokens"] == 2 * ctxlen + 6)
+        check("lm-eval-harness loglikelihood payload ([[ids]], echo, logprobs 1, max_tokens 1; a batch of 2; "
+              "the same sum with max_tokens 0)", ok,
+              f"loglikelihood {ll} (max_tokens 0: {ll0}), is_greedy {greedy}" if ok else str(one)[:200])
+    else:
+        check("lm-eval-harness loglikelihood payload", False, str(r0)[:200])
+
+    # ---- prompt logprobs never reuse the prefix cache ---------------------------------------
+    long = ("Prompt logprobs must see every row of the prompt. " * (6 if tiny else 40)).strip()
+    call(base, "/v1/completions", {"prompt": long, "max_tokens": 2, "temperature": 0})
+    s, warm = call(base, "/v1/completions", {"prompt": long + " More.", "max_tokens": 0, "echo": True, "logprobs": 1})
+    s2, again = call(base, "/v1/completions", {"prompt": long + " More.", "max_tokens": 0, "echo": True, "logprobs": 1})
+    # the slot it leaves is reusable: a prompt that extends it resumes there
+    s3, plain = call(base, "/v1/completions", {"prompt": long + " More. Again.", "max_tokens": 2, "temperature": 0})
+    cached = lambda r: r["usage"]["prompt_tokens_details"]["cached_tokens"]
+    check("prompt logprobs after a request whose prompt they extend: no prefix-cache hit, every position scored, "
+          "and the same request again gives the same logprobs",
+          s == s2 == s3 == 200 and cached(warm) == 0 and cached(again) == 0
+          and all(x is not None for x in warm["choices"][0]["logprobs"]["token_logprobs"][1:])
+          and warm["choices"][0]["logprobs"] == again["choices"][0]["logprobs"] and cached(plain) > 0,
+          f"cached_tokens {cached(warm) if s == 200 else '?'}, {cached(again) if s2 == 200 else '?'}; "
+          f"a request extending it without logprobs then: {cached(plain) if s3 == 200 else '?'}")
+
+    # ---- logit_bias ------------------------------------------------------------------------
+    gb = {"prompt": prompt, "max_tokens": n, "temperature": 0, "logprobs": 0}
+    s, r = call(base, "/v1/completions", gb)
+    toks = r["choices"][0]["logprobs"]["tokens"] if s == 200 else []
+    # a token of the greedy output that reads as text, and its id (the
+    # prompt_logprobs key when it is appended to the prompt)
+    top_tok = tid = None
+    for t in [t for t in toks if t.isprintable() and t.strip() and not t.startswith("bytes:")][:6]:
+        s0, r0 = call(base, "/v1/completions", {"prompt": prompt + t, "max_tokens": 0, "prompt_logprobs": 0})
+        last = r0["choices"][0]["prompt_logprobs"][-1] if s0 == 200 else {}
+        k = next(iter(last), None)
+        if k is not None and last[k]["decoded_token"] == t:
+            top_tok, tid = t, k
+            break
+    if tid is not None:
+        s1, r1 = call(base, "/v1/completions", {**gb, "logit_bias": {tid: -100}})
+        t1 = r1["choices"][0]["logprobs"]["tokens"] if s1 == 200 else None
+        check("logit_bias -100 on a token of the greedy output: it never appears, and the output changes",
+              t1 is not None and top_tok not in t1 and t1 != toks, f"{top_tok!r} x{toks.count(top_tok)} before; after: {''.join(t1 or [])!r}"[:200])
+        s2, r2 = call(base, "/v1/completions", {**gb, "logit_bias": {tid: 100}})
+        t2 = r2["choices"][0]["logprobs"]["tokens"] if s2 == 200 else None
+        check("logit_bias +100: the token is chosen every time", t2 is not None and set(t2) == {top_tok}, f"{t2}"[:150])
+        s3, r3 = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": n, "temperature": 1.0, "seed": 5,
+                                                     "logit_bias": {tid: -100}, "logprobs": True, **no_think})
+        t3 = [e["token"] for e in chat_lp(r3)] if s3 == 200 else None
+        check("logit_bias -100 on chat, sampled: never emitted", t3 is not None and top_tok not in t3, f"{len(t3 or [])} tokens")
+    else:
+        check("logit_bias", False, str(r)[:200])
+
+    # ---- refusals --------------------------------------------------------------------------
+    for what, ep, b in [
+        ("logit_bias id outside the vocabulary", "/v1/completions", {"prompt": prompt, "logit_bias": {"99999999": 1}}),
+        ("logit_bias above 100", "/v1/completions", {"prompt": prompt, "logit_bias": {"5": 101}}),
+        ("logit_bias key not an id", "/v1/completions", {"prompt": prompt, "logit_bias": {"abc": 1}}),
+        ("completions logprobs 21", "/v1/completions", {"prompt": prompt, "logprobs": 21}),
+        ("a streamed completion of two prompts", "/v1/completions", {"prompt": ["a", "b"], "stream": True}),
+        ("top_logprobs 21", "/v1/chat/completions", {"messages": q, "logprobs": True, "top_logprobs": 21}),
+        ("top_logprobs without logprobs", "/v1/chat/completions", {"messages": q, "top_logprobs": 2}),
+    ]:
+        s, r = call(base, ep, {"max_tokens": 2, **b})
+        check(f"refused with a 400: {what}", s == 400, str(r)[:120])
 
 
 # ---- conversations sharing a system prompt -------------------------------------

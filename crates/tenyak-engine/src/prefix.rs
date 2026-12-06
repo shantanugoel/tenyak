@@ -595,9 +595,9 @@ impl PrefixCache {
     /// Admit a request: choose a free slot of `engine`, bind it, and bring
     /// its state to the resume point (see the module docs).
     ///
-    /// Without `allow_hit` the request is admitted as a miss whose slot is
-    /// cleared completely (a cold reference run, for checks).
-    pub(crate) fn admit(&mut self, engine: &mut Engine, id: u64, prompt: &[u32], allow_hit: bool) -> Result<Admission, String> {
+    /// Without `allow_hit` the request is admitted as a miss; with `clear`
+    /// its slot is cleared completely (a cold reference run, for checks).
+    pub(crate) fn admit(&mut self, engine: &mut Engine, id: u64, prompt: &[u32], allow_hit: bool, clear: bool) -> Result<Admission, String> {
         let limit = resume_limit(engine, prompt);
         let (lcp, best) = if allow_hit { self.best_point(engine, prompt, limit) } else { (0, None) };
         self.clock += 1;
@@ -611,7 +611,7 @@ impl PrefixCache {
         let Some((r, point)) = best else {
             // a miss: an empty slot, else the least recently used
             let slot = *free.iter().min_by_key(|&&s| (self.entries[s].valid, self.entries[s].last_used)).expect("a free slot");
-            let reset = if allow_hit { SlotReset::State } else { SlotReset::All };
+            let reset = if clear { SlotReset::All } else { SlotReset::State };
             engine.claim_sequence(slot, reset)?;
             self.unhold(slot, 0);
             self.entries[slot].calls.clear();

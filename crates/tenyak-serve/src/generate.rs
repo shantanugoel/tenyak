@@ -6,6 +6,7 @@
 //! stream, so all of that lives outside the engine crate and the scheduler stays
 //! a planner.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use tenyak_engine::scheduler::{FinishReason, RequestHooks};
 use tenyak_tokenizer::Tokenizer;
 
 use crate::grammar::{apply_mask, Constraint};
+use crate::logprobs::{row_logprobs, rows_logprobs_bf16, LogprobsMode, Scratch as LogprobScratch, TokenLogprob};
 use crate::metrics::{Metrics, Outcome};
 use crate::sampler::{Sampler, SamplingParams, TokenHistory};
 use crate::stop::{StopSpec, StreamDecoder};
@@ -103,6 +105,15 @@ pub enum GenEvent {
         token: u32,
         content: String,
         reasoning: String,
+        /// With `logprobs`: the logprobs of the tokens emitted since the last
+        /// `Token` event, this one included (a token that sends no text sends
+        /// no event, so its entry rides on the next one, or on `Done`).
+        logprobs: Vec<TokenLogprob>,
+    },
+    /// With `prompt_logprobs`: one entry per prompt token, the first `None`
+    /// (nothing precedes it).  Sent once, before the first `Token`.
+    Prompt {
+        logprobs: Vec<Option<TokenLogprob>>,
     },
     /// The request is over.  Sent exactly once.
     Done {
@@ -119,6 +130,8 @@ pub enum GenEvent {
         /// Prompt tokens reused from the prefix cache.
         cached_tokens: usize,
         timings: Timings,
+        /// With `logprobs`: one entry per token of `token_ids`.
+        logprobs: Vec<TokenLogprob>,
     },
     /// The engine refused or failed the request.  Terminal, like `Done`.
     Failed {
@@ -169,6 +182,47 @@ pub struct GenerateRequest {
     /// When the HTTP layer received the request (time to first token and
     /// end-to-end latency count from here).
     pub arrived: Instant,
+    /// Logprobs of the emitted tokens, with this many alternatives each.
+    pub logprobs: Option<usize>,
+    /// Logprobs of the prompt's tokens, with this many alternatives each
+    /// (always of the raw distribution).  The request then never resumes
+    /// from the prefix cache.
+    pub prompt_logprobs: Option<usize>,
+    /// Which distribution `logprobs` describes.
+    pub logprobs_mode: LogprobsMode,
+    /// Added to the logits before the penalties; `-100` bans the token.
+    pub logit_bias: Vec<(u32, f32)>,
+}
+
+impl GenerateRequest {
+    /// A request with every option at its default: `tokens` as the prompt,
+    /// the given sampling, no stops, images, grammar or logprobs.
+    pub fn basic(tokens: Vec<u32>, max_new_tokens: usize, sampling: SamplingParams, events: Sender<GenEvent>) -> Self {
+        GenerateRequest {
+            prompt_tokens: tokens.len(),
+            tokens,
+            cache_points: Vec::new(),
+            images: Vec::new(),
+            image_token_id: None,
+            max_new_tokens,
+            min_tokens: 0,
+            sampling,
+            seed: None,
+            stops: StopSpec::default(),
+            stop_tokens: Vec::new(),
+            think_open: None,
+            think_close: None,
+            starts_in_reasoning: false,
+            tool_call_open: None,
+            grammar: None,
+            events,
+            arrived: Instant::now(),
+            logprobs: None,
+            prompt_logprobs: None,
+            logprobs_mode: LogprobsMode::Raw,
+            logit_bias: Vec::new(),
+        }
+    }
 }
 
 /// The per-request hooks the scheduler calls.
@@ -208,6 +262,25 @@ pub struct ServeHooks {
     draft_n_accepted: usize,
     /// Metrics recorded (exactly once per request).
     accounted: bool,
+    // ---- logprobs and logit_bias ----
+    lp_top: Option<usize>,
+    lp_mode: LogprobsMode,
+    lp_scratch: LogprobScratch,
+    /// The raw row, kept while the sampler modifies its own copy.
+    lp_raw: Vec<f32>,
+    /// Sampled, not yet through `on_token`.
+    lp_queue: VecDeque<TokenLogprob>,
+    /// Through `on_token`, not yet sent with a `Token` event.
+    lp_pending: Vec<TokenLogprob>,
+    lp_all: Vec<TokenLogprob>,
+    /// Finite biases, and the tokens a `-100` bias bans.
+    bias: Vec<(u32, f32)>,
+    banned: Vec<u32>,
+    prompt_top: Option<usize>,
+    prompt: Vec<u32>,
+    prompt_lp: Vec<Option<TokenLogprob>>,
+    prompt_filled: usize,
+    prompt_sent: bool,
 }
 
 impl ServeHooks {
@@ -251,7 +324,30 @@ impl ServeHooks {
             draft_n: 0,
             draft_n_accepted: 0,
             accounted: false,
+            lp_top: req.logprobs,
+            lp_mode: req.logprobs_mode,
+            lp_scratch: LogprobScratch::default(),
+            lp_raw: Vec::new(),
+            lp_queue: VecDeque::new(),
+            lp_pending: Vec::new(),
+            lp_all: Vec::new(),
+            bias: req.logit_bias.iter().copied().filter(|&(_, b)| b > -100.0 && b != 0.0).collect(),
+            banned: req.logit_bias.iter().filter(|&&(_, b)| b <= -100.0).map(|&(t, _)| t).collect(),
+            prompt_top: req.prompt_logprobs,
+            prompt: if req.prompt_logprobs.is_some() { req.tokens.clone() } else { Vec::new() },
+            prompt_lp: if req.prompt_logprobs.is_some() { vec![None; req.tokens.len()] } else { Vec::new() },
+            prompt_filled: 0,
+            prompt_sent: false,
         }
+    }
+
+    /// Send the prompt's logprobs, once (whatever is filled in by then).
+    fn send_prompt(&mut self) {
+        if self.prompt_top.is_none() || self.prompt_sent {
+            return;
+        }
+        self.prompt_sent = true;
+        let _ = self.events.send(GenEvent::Prompt { logprobs: std::mem::take(&mut self.prompt_lp) });
     }
 
     /// Constrain the response to a grammar (taken out of the request, since
@@ -343,6 +439,7 @@ impl ServeHooks {
                 self.content.push_str(&tail);
             }
         }
+        self.send_prompt();
         let finish = self.finish.unwrap_or(Finish::Length);
         let now = Instant::now();
         self.account(now);
@@ -356,12 +453,18 @@ impl ServeHooks {
             tool_text: std::mem::take(&mut self.tool_text),
             cached_tokens: self.cached_tokens,
             timings,
+            logprobs: std::mem::take(&mut self.lp_all),
         });
     }
 }
 
 impl RequestHooks for ServeHooks {
     fn sample(&mut self, row: &mut [f32]) -> u32 {
+        let raw_lp = self.lp_top.is_some() && self.lp_mode == LogprobsMode::Raw;
+        if raw_lp {
+            self.lp_raw.clear();
+            self.lp_raw.extend_from_slice(row);
+        }
         let constrained = self.constrained();
         let mask = match self.constraint.as_mut().filter(|_| constrained).map(|c| c.mask()) {
             Some(Ok(m)) => {
@@ -382,14 +485,39 @@ impl RequestHooks for ServeHooks {
                 }
             }
         }
-        let tok = self.sampler.sample(row, &self.history);
-        match mask {
-            // The sampler gives a `-inf` logit a weight of exp(-87) rather
-            // than zero (see `exp_f32`), so a disallowed token is possible in
-            // principle, if never seen; it is never let through.
-            Some(m) if !m.is_allowed(tok) => crate::sampler::argmax(row),
-            _ => tok,
+        // logit_bias before the penalties (vLLM's order); -100 bans
+        for &(t, b) in &self.bias {
+            if let Some(x) = row.get_mut(t as usize) {
+                *x += b;
+            }
         }
+        for &t in &self.banned {
+            if let Some(x) = row.get_mut(t as usize) {
+                *x = f32::NEG_INFINITY;
+            }
+        }
+        let tok = self.sampler.sample(row, &self.history);
+        let tok = match mask {
+            // The sampler gives a `-inf` logit a weight of exp(-87) rather
+            // than zero (see `exp_f32`), so a disallowed (or banned) token is
+            // possible in principle, if never seen; it is never let through.
+            Some(m) if !m.is_allowed(tok) => crate::sampler::argmax(row),
+            _ if self.banned.contains(&tok) => crate::sampler::argmax(row),
+            _ => tok,
+        };
+        if let Some(k) = self.lp_top {
+            let lp = if raw_lp {
+                row_logprobs(&self.lp_raw, 1.0, tok, k, &mut self.lp_scratch)
+            } else {
+                // the row now carries the bias, mask, bans and penalties;
+                // temperature is the last step before the truncations
+                let t = self.sampler.params().temperature;
+                let scale = if t > 0.0 { 1.0 / t } else { 1.0 };
+                row_logprobs(row, scale, tok, k, &mut self.lp_scratch)
+            };
+            self.lp_queue.push_back(lp);
+        }
+        tok
     }
 
     fn on_token(&mut self, token: u32) -> bool {
@@ -404,6 +532,13 @@ impl RequestHooks for ServeHooks {
         self.completion_tokens += 1;
         self.token_ids.push(token);
         self.history.push(token);
+        if self.lp_top.is_some() {
+            if let Some(lp) = self.lp_queue.pop_front() {
+                debug_assert_eq!(lp.token, token, "logprobs out of step with the tokens");
+                self.lp_all.push(lp.clone());
+                self.lp_pending.push(lp);
+            }
+        }
 
         if self.constrained() && !self.stop_tokens.contains(&token) {
             let c = self.constraint.as_mut().expect("constrained");
@@ -453,6 +588,7 @@ impl RequestHooks for ServeHooks {
                     token,
                     content,
                     reasoning,
+                    logprobs: std::mem::take(&mut self.lp_pending),
                 })
                 .is_err()
             {
@@ -471,6 +607,10 @@ impl RequestHooks for ServeHooks {
     }
 
     fn on_admit(&mut self, cached_tokens: usize) {
+        if self.prompt.len() <= 1 {
+            // no position has a predecessor: nothing to compute
+            self.send_prompt();
+        }
         self.cached_tokens = cached_tokens;
         let now = Instant::now();
         self.admitted = Some(now);
@@ -480,6 +620,26 @@ impl RequestHooks for ServeHooks {
     fn on_spec(&mut self, drafted: usize, accepted: usize) {
         self.draft_n += drafted;
         self.draft_n_accepted += accepted;
+    }
+
+    fn wants_prompt_logits(&self) -> bool {
+        self.prompt_top.is_some()
+    }
+
+    fn on_prompt_logits(&mut self, first: usize, rows: &[u16], vocab: usize) {
+        let (Some(k), Some(n)) = (self.prompt_top, rows.len().checked_div(vocab)) else {
+            return;
+        };
+        let Some(targets) = self.prompt.get(first + 1..first + 1 + n) else {
+            return;
+        };
+        for (i, lp) in rows_logprobs_bf16(rows, vocab, targets, k).into_iter().enumerate() {
+            self.prompt_lp[first + 1 + i] = Some(lp);
+        }
+        self.prompt_filled += n;
+        if self.prompt_filled + 1 >= self.prompt.len() {
+            self.send_prompt();
+        }
     }
 
     fn on_finish(&mut self, _tokens: &[u32], reason: FinishReason) {

@@ -5,6 +5,7 @@ Sampler, generate loop and an OpenAI-compatible HTTP server for `tenyak-engine`.
 ```text
 crates/tenyak-serve
 ├── src/sampler.rs    one logits row in, one token id out
+├── src/logprobs.rs   log-softmax, rank and top-k of a row; token text and offsets
 ├── src/images.rs     the seam an image processor drops into
 ├── src/video.rs      ffprobe/ffmpeg decoding + the checkpoint's video processor
 ├── src/media.rs      where media bytes come from (data URL, http(s), local file)
@@ -15,7 +16,8 @@ crates/tenyak-serve
 ├── src/metrics.rs    what GET /metrics exports (Prometheus text)
 ├── src/http.rs       a hand-rolled HTTP/1.1 server
 ├── src/api.rs        the OpenAI request/response shapes
-└── src/bin/          tenyak-serve, samplerbench, mktinytok, servecheck, videoproccheck
+└── src/bin/          tenyak-serve, samplerbench, mktinytok, servecheck, videoproccheck,
+                      logprobcheck
 ```
 
 ## Build
@@ -62,6 +64,7 @@ cargo test  --release -p tenyak-serve
 | `--no-remote-media` | | do not fetch `http(s)` media URLs |
 | `--allowed-local-media-path DIR` | none | serve `file://` URLs and absolute paths under `DIR` |
 | `--media-max-mb N` | 1024 | largest media file accepted |
+| `--logprobs-mode M` | `raw` | `raw` or `processed`: which distribution sampled-token logprobs describe (see "Logprobs") |
 
 The engine is built **on its own thread**, so the process comes up only once the
 weights are mapped; the first token also pays the cold weight stream.
@@ -81,7 +84,8 @@ weights are mapped; the first token also pays the cold weight stream.
   video content parts (`image_url` / `video_url`, or HF's `image` / `video`)
   as base64 data URLs, `http(s)` URLs (fetched with `curl`) or allowed local
   files
-* `POST /v1/completions` — a string prompt or an array of token ids
+* `POST /v1/completions` — a string prompt, an array of token ids, or a list
+  of either (one choice per prompt, `index` in order; not with `stream`)
 
 Honoured: `temperature`, `top_p`, `top_k` (`-1` or `0` = off), `min_p`,
 `max_tokens` / `max_completion_tokens`, `min_tokens`, `stop` (string or
@@ -90,7 +94,8 @@ array), `stop_token_ids`, `include_stop_str_in_output`, `seed`,
 `repeat_penalty`), `stream`, `stream_options.include_usage`, `tools`,
 `tool_choice` (`none`, `auto`, `required`, a named function),
 `parallel_tool_calls`, `response_format` (`text`, `json_object`,
-`json_schema`; see "Structured outputs"), `model`.  Filters apply in vLLM's order: penalties, temperature, then
+`json_schema`; see "Structured outputs"), `logprobs`, `top_logprobs`,
+`prompt_logprobs`, `echo`, `logit_bias` (see "Logprobs"), `model`.  Filters apply in vLLM's order: penalties, temperature, then
 `min_p` and `top_k`, then `top_p` over what is left.
 
 Thinking: `reasoning_effort` (`xhigh`, `high`, `low`, `off`; `none`,
@@ -115,11 +120,59 @@ carries `prompt_tokens_details.cached_tokens`: the prompt tokens the prefix
 cache reused.  Every response also carries llama.cpp's `timings` (below).
 
 Refused with a 400 rather than silently ignored, because they change the
-output: `n != 1`, `logprobs: true`, `top_logprobs > 0`, `logit_bias`, a
+output: `n != 1`, more than 20 logprobs, `top_logprobs` without `logprobs:
+true`, a `logit_bias` id outside the vocabulary or bias outside [-100, 100],
+`max_tokens: 0` without `echo` or `prompt_logprobs`, a
 `response_format` type other than `text` / `json_object` / `json_schema`, a
-schema the grammar compiler cannot handle, `echo`, `suffix`, `ignore_eos:
+schema the grammar compiler cannot handle, `suffix`, `ignore_eos:
 true`, `mm_processor_kwargs.do_sample_frames: false`, and a `max_tokens` above
 the server's limit or the context.  Their no-op values are accepted.
+
+### Logprobs
+
+* **Chat**: `logprobs: true` and `top_logprobs` (0..20).  The choice carries
+  `logprobs: {"content": [{token, logprob, bytes, top_logprobs: [{token,
+  logprob, bytes}]}], "refusal": null}`, one entry per generated token
+  (reasoning, tool-call and stop tokens included); without the field it is
+  `logprobs: null`.  Streamed, each chunk carries the entries of its tokens.
+* **Completions**: `logprobs: N` (0..20) gives the legacy shape: `tokens`,
+  `token_logprobs`, `top_logprobs` (a `{token: logprob}` dict per position
+  holding the `N` most likely and the sampled token, so up to `N + 1`) and
+  `text_offset` (characters).  `echo: true` puts the prompt in front of the
+  text and, with `logprobs`, its positions in front of the entries (the first
+  is `null`).  `max_tokens: 0` is allowed with `echo` or `prompt_logprobs` and
+  scores the prompt only (`finish_reason: "length"`).
+* **`prompt_logprobs: N`** (vLLM's, chat and completions): `[null, {"<id>":
+  {logprob, rank, decoded_token}, ...}, ...]`, the prompt's own token first,
+  then the `N` most likely.  Top level on chat, per choice on completions; a
+  stream sends it in one chunk once the prompt is scored.
+* A token that is not valid UTF-8 on its own is written `bytes:\xNN...`;
+  `-inf` (a masked or banned token in processed mode) is written `-9999.0`.
+
+Which distribution: `--logprobs-mode raw` (default, vLLM's `raw_logprobs`)
+reports `log_softmax` of the model's logits, before `logit_bias`, penalties,
+the grammar mask, the `min_tokens` ban and temperature.  `processed` reports
+the distribution after all of those but before `top_k` / `top_p` / `min_p`
+truncation.  Prompt logprobs are always raw.  With speculative decoding on,
+tokens and logprobs are bit-identical to plain decoding (`logprobcheck`).
+
+`logit_bias: {"<id>": bias}`, bias in [-100, 100], is added to the logits
+before the penalties (vLLM's order).  -100 bans the token: it is never
+emitted.  An id outside the vocabulary is a 400.
+
+Prompt logprobs run the lm_head over every prompt row, 256 rows per GEMM,
+only for requests that ask, and such a request never takes a prefix-cache
+hit (the cached rows were never scored); its prompt is still cached for
+others.  Cost on the real model: ~100 µs a prompt token, +37-39%
+of prefill (`docs/BENCH.md`).  Sampled-token logprobs cost 1-1.5% of decode.
+
+For lm-eval-harness, `local-completions` with `tokenized_requests=True` works
+as is (it sends `{"prompt": [[ids]], "max_tokens": 1, "echo": true,
+"logprobs": 1}`); a `prompt` may be a list of prompts (non-streamed), one
+choice each.  Measured: `lm_eval --model local-completions --model_args
+model=qwen4,base_url=http://127.0.0.1:8097/v1/completions,tokenizer=models/qwen4-35b-a3b,tokenized_requests=True,num_concurrent=4
+--tasks arc_easy --limit 200` gives acc 0.815 ± 0.028 (acc_norm 0.795), 799
+requests in 105 s.
 
 ### Structured outputs
 
@@ -412,7 +465,7 @@ mis-splicing.
 
 * No video, and images only as base64 data URLs (no `http(s)` fetching); GIF and
   WebP are refused.
-* No `n > 1`, no logprobs, no logit bias; structured output on chat
+* No `n > 1`; structured output on chat
   completions only (not `/v1/completions`), and no regex / Lark grammars or
   structural tags in requests.
 * No chunked *request* bodies, no TLS, no HTTP/2 — this is a local server.

@@ -254,6 +254,10 @@ fn main() {
                 grammar: None,
                 events: tx,
                 arrived: Instant::now(),
+                logprobs: None,
+                prompt_logprobs: None,
+                logprobs_mode: Default::default(),
+                logit_bias: Vec::new(),
             };
             let m = grammars.compile(lark).expect("compile");
             let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), Arc::new(AtomicBool::new(false)))
@@ -279,7 +283,7 @@ fn main() {
                         break Out { tokens: token_ids, content, reasoning };
                     }
                     GenEvent::Failed { message } => panic!("request failed: {message}"),
-                    GenEvent::Token { .. } => {}
+                    GenEvent::Token { .. } | GenEvent::Prompt { .. } => {}
                 }
             })
             .collect();

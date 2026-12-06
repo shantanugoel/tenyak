@@ -242,6 +242,25 @@ pub struct Engine {
     /// state after exactly the fed tokens (the prefix cache resumes from it).
     /// Off: the state is left as the verify left it, the slot being freed.
     pub spec_settle: bool,
+    /// Buffers of [`Engine::logits_of_rows`] (prompt logprobs), allocated on
+    /// its first use: requests that never ask cost nothing.
+    extra_logits: Option<ExtraLogits>,
+}
+
+/// Rows of logits per `lm_head` GEMM in [`Engine::logits_of_rows`].
+///
+/// Each GEMM reads the whole 1 GB head, so the chunk is large enough that the
+/// read is amortised (256 rows: ~4 ms of the head per 256 rows) and small
+/// enough to keep the buffers modest (124 MB of bf16 logits).
+pub const EXTRA_LOGITS_ROWS: usize = 256;
+
+struct ExtraLogits {
+    /// bf16 `[EXTRA_LOGITS_ROWS, hidden]`, the gathered rows.
+    input: DeviceBuf,
+    /// i32 `[EXTRA_LOGITS_ROWS]`.
+    idx: DeviceBuf,
+    /// bf16 `[EXTRA_LOGITS_ROWS, vocab]`.
+    out: DeviceBuf,
 }
 
 impl Drop for Engine {
@@ -517,6 +536,7 @@ impl Engine {
             dflash: None,
             recording: false,
             spec_settle: false,
+            extra_logits: None,
         })
     }
 
@@ -1550,6 +1570,52 @@ impl Engine {
             .map_err(|e| format!("lm_head: {e}"))?;
         self.gmark(Stage::LmHead);
         Ok(false)
+    }
+
+    /// The logits of `rows` of the last forward call (row indices into that
+    /// call's tokens), as bf16 bits `[rows.len(), vocab]` — the same values
+    /// the call's own logits rows have, for any row.
+    ///
+    /// The head is applied to the final hidden states the last forward left
+    /// in the workspace, at most [`EXTRA_LOGITS_ROWS`] rows per GEMM, so this
+    /// must run before the next forward.  The scheduler uses it for prompt
+    /// logprobs: only the requests that ask pay for it.
+    pub fn logits_of_rows(&mut self, rows: &[usize], out: &mut Vec<u16>) -> Result<(), String> {
+        let h = self.cfg.hidden_size;
+        let vocab = self.cfg.vocab_size;
+        out.clear();
+        out.resize(rows.len() * vocab, 0);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if let Some(bad) = rows.iter().find(|&&r| r >= self.ws.max_tokens) {
+            return Err(format!("logits row {bad} out of range"));
+        }
+        if self.extra_logits.is_none() {
+            let n = EXTRA_LOGITS_ROWS;
+            let b = |bytes: usize, what: &str| DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"));
+            self.extra_logits = Some(ExtraLogits {
+                input: b(n * h * 2, "prompt logits input")?,
+                idx: b(n * 4, "prompt logits rows")?,
+                out: b(n * vocab * 2, "prompt logits")?,
+            });
+        }
+        let x = self.extra_logits.as_ref().expect("allocated above");
+        let head = self.store.device_ptr(self.w.lm_head)?;
+        for (c, chunk) in rows.chunks(EXTRA_LOGITS_ROWS).enumerate() {
+            let n = chunk.len();
+            let idx: Vec<i32> = chunk.iter().map(|&r| r as i32).collect();
+            x.idx.copy_from_host(&idx).map_err(|e| format!("prompt logits rows: {e}"))?;
+            ops::gather_rows(&self.stream, self.ws.mixed.as_ptr() as *const c_void, x.idx.as_ptr() as *const c_void, x.input.as_ptr(), n, h)
+                .map_err(|e| format!("prompt logits gather: {e}"))?;
+            self.lt
+                .gemm_bf16_raw(&self.stream, x.input.as_ptr() as *const c_void, head as *const c_void, x.out.as_ptr(), n, vocab, h)
+                .map_err(|e| format!("prompt lm_head: {e}"))?;
+            self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            let base = c * EXTRA_LOGITS_ROWS * vocab;
+            x.out.copy_to_host(&mut out[base..base + n * vocab]).map_err(|e| format!("prompt logits d2h: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Greedy next token.
