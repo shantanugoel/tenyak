@@ -331,6 +331,46 @@ def run(base):
           pc.get("enabled") is True and pc.get("hits", 0) >= 1 and pc.get("misses", 0) >= 1
           and pc.get("cached_tokens", 0) >= cached, json.dumps(pc))
 
+    # ---- reasoning tokens ---------------------------------------------------------
+    # what llama-swap's readOpenAIUsage reads: completion_tokens_details.reasoning_tokens
+    # (issue 18: it was missing, so every row of its Activity store said -1)
+    s, r = call(base, "/v1/chat/completions", {"messages": user("What is 17 times 23? Think it through, then answer."),
+                                               "max_tokens": 256, "temperature": 0})
+    u = r.get("usage", {}) if s == 200 else {}
+    rt = u.get("completion_tokens_details", {}).get("reasoning_tokens", -1)
+    check("usage.completion_tokens_details.reasoning_tokens is reported",
+          s == 200 and isinstance(rt, int) and 0 <= rt <= u.get("completion_tokens", -1), json.dumps(u))
+    if not tiny:
+        check("... and counts the thinking block when thinking is on", rt > 0, json.dumps(u))
+    s, r = call(base, "/v1/chat/completions", {"messages": user("What is 17 times 23?"), "max_tokens": 32, "temperature": 0,
+                                               "chat_template_kwargs": {"enable_thinking": False}})
+    u = r.get("usage", {}) if s == 200 else {}
+    check("... and is 0 when thinking is off",
+          s == 200 and u.get("completion_tokens_details", {}).get("reasoning_tokens", -1) == 0, json.dumps(u))
+    s, r = call(base, "/v1/completions", {"prompt": "2 + 2 =", "max_tokens": 8, "temperature": 0})
+    u = r.get("usage", {}) if s == 200 else {}
+    check("... and is 0 for a raw completion (present, not absent)",
+          s == 200 and u.get("completion_tokens_details", {}).get("reasoning_tokens", -1) == 0, json.dumps(u))
+    # n > 1: the choices' reasoning tokens add up
+    s, r = call(base, "/v1/chat/completions", {"messages": user("Say one word."), "max_tokens": 24, "temperature": 0, "n": 2})
+    u = r.get("usage", {}) if s == 200 else {}
+    check("n=2: reasoning_tokens is at most the completion tokens of both choices",
+          s == 200 and isinstance(u.get("completion_tokens_details", {}).get("reasoning_tokens"), int)
+          and 0 <= u["completion_tokens_details"]["reasoning_tokens"] <= u.get("completion_tokens", -1),
+          json.dumps(u))
+
+    # the prefix cache reports what a slot lost when another request took it
+    # (issue 14); with no store on this run, a next turn that is not in the
+    # slot any more shows up here
+    s, h = call(base, "/health", key=None)
+    pc = h.get("prefix_cache", {}) if s == 200 else {}
+    check("/health counts prefix-cache discards and the tokens lost",
+          isinstance(pc.get("discards"), int) and isinstance(pc.get("lost_tokens"), int)
+          and pc["lost_tokens"] >= 0 and (pc["discards"] == 0 or pc["lost_tokens"] > 0),
+          json.dumps({k: pc.get(k) for k in ("discards", "lost_tokens", "hits", "misses")}))
+    check("/health reports the longest wait for a slot",
+          isinstance(h.get("max_queue_ms"), (int, float)) and h["max_queue_ms"] >= 0, json.dumps(h)[:200])
+
     s, h = call(base, "/health", key=None)
     check("health after everything", s == 200 and h.get("failed_requests") == 0, json.dumps(h))
 
@@ -982,9 +1022,19 @@ def check_timings(what, usage, t):
           and abs(t.get("predicted_per_second", 0) - (t["predicted_n"] * 1e3 / t["predicted_ms"] if t.get("predicted_ms") else 0))
           <= 1e-9 * max(1.0, t.get("predicted_per_second", 0))
           and 0 <= t.get("draft_n_accepted", -1) <= t.get("draft_n", -1)
-          and t.get("queue_ms", -1) >= 0 and t.get("ttft_ms", 0) >= t.get("prompt_ms", 0))
+          # every round verifies at least one draft, and a request that
+          # verified any has had at least one round
+          and 0 <= t.get("draft_rounds", -1) <= t.get("draft_n", -1)
+          and (t.get("draft_n", 0) == 0 or t.get("draft_rounds", 0) >= 1)
+          # the four phases: intake (arrival to the engine thread), queue (to a
+          # slot), prompt (to the first token), predicted (to the last)
+          and t.get("intake_ms", -1) >= 0 and t.get("queue_ms", -1) >= 0
+          and t.get("ttft_ms", 0) >= t.get("prompt_ms", 0) + t.get("queue_ms", 0) + t.get("intake_ms", 0) - 1e-6)
     # what llama-swap's applyTimings reads: input = prompt_n + cache_n, output
-    # = predicted_n, the two rates
+    # = predicted_n, the two rates; and its readOpenAIUsage:
+    # completion_tokens_details.reasoning_tokens
+    rt = usage.get("completion_tokens_details", {}).get("reasoning_tokens", -1) if isinstance(usage, dict) else -1
+    ok = ok and isinstance(rt, int) and 0 <= rt <= usage.get("completion_tokens", -1)
     check(f"timings: {what}", ok, json.dumps({"usage": usage, "timings": t})[:400])
     return t if ok else {}
 
@@ -1074,7 +1124,8 @@ def run_metrics(base, tiny):
     fin = finish_chunks(ch) if s == 200 else []
     last = ch[-1] if s == 200 and ch else {}
     check("stream with include_usage: the finish chunk has usage and timings, then OpenAI's empty-choices usage chunk",
-          len(fin) == 1 and "timings" in fin[0] and last.get("choices") == [] and last.get("usage") == fin[0].get("usage"),
+          len(fin) == 1 and "timings" in fin[0] and last.get("choices") == [] and last.get("usage") == fin[0].get("usage")
+          and last.get("timings") == fin[0].get("timings"),
           json.dumps(last)[:200])
     if fin and fin[0].get("usage"):
         got.append((fin[0]["usage"], check_timings("chat, streamed with include_usage", fin[0]["usage"], fin[0].get("timings"))))
@@ -2105,6 +2156,14 @@ def run_timeout(base, proc):
     st, _, r = anth(base, "/v1/messages", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000})
     check("timeout: a non-streamed /v1/messages request is a 504 timeout_error", st == 504 and anth_error(r, "timeout_error"),
           f"{st} {r}")
+    # a stream that asked for include_usage gets no usage chunk after its
+    # error event: the usage and timings of a failed stream mean nothing
+    st, ch = call(base, "/v1/chat/completions", {"messages": user("hi"), "max_tokens": 30000, "min_tokens": 30000,
+                                                 "stream": True, "stream_options": {"include_usage": True}}, stream=True)
+    err_at = next((i for i, c in enumerate(ch) if isinstance(c, dict) and "error" in c), None)
+    usage_after = [c for c in ch[err_at + 1:] if isinstance(c, dict) and c.get("usage")] if err_at is not None else []
+    check("timeout: no usage chunk after the error event of a stream that asked for include_usage",
+          st == 200 and err_at is not None and not usage_after, f"{len(ch)} chunks, error at {err_at}")
 
 
 def run_timeout_queued(base, proc):

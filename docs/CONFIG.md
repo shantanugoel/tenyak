@@ -65,6 +65,16 @@ history: 0.3 s instead of 13 s).
 | `--prefix-min-spacing N` | 8192 | minimum spacing of boundaries in between |
 | `--prefix-cache-gb G` | none | a store of G GiB for prefixes evicted from slots, so more conversations stay warm than there are slots |
 
+A slot is the only place a conversation's cached state lives. When another
+request takes the slot, it keeps only what that request reuses, so with more
+conversations in flight than slots the reuse depth collapses to whatever
+every request shares (the end of the system and tools block) and a
+conversation with a different system block is cold on every turn. `/health`
+`prefix_cache.discards` and `lost_tokens` (and `tenyak:prefix_cache_discards_total`
+in `/metrics`) count what is thrown away that way; `--prefix-cache-gb` keeps
+it (8 GiB holds 3-9 conversations of 30k-98k tokens; `memplan --prefix-cache-gb`
+prints the plan).
+
 ## Requests and limits
 
 | option | default | what it does |
@@ -77,6 +87,16 @@ history: 0.3 s instead of 13 s).
 | `--shutdown-grace S` | 30 | on SIGTERM/SIGINT, let running requests finish for S s, then cancel |
 | `--responses-store N` | 64 | `/v1/responses` kept in memory for `previous_response_id` |
 | `--logprobs-mode M` | `raw` | `raw`: the model's distribution; `processed`: after bias, penalties, grammar and temperature |
+
+The queue is unbounded and untimed by default: a request that finds every
+slot taken waits as long as it takes. Every response says where its time
+went, in `timings`: `intake_ms` (arrival to the engine thread), `queue_ms`
+(to a slot), `prompt_ms` (to the first token) and `predicted_ms` (to the
+last); `/health` has the queue depth and `max_queue_ms`, the longest wait
+since start. A proxy that records only token counts and rates (llama-swap's
+Activity store) shows the wait as unattributed time; bound it with
+`--max-queue` / `--request-timeout`, and shorten it with more `--slots` or
+with faster decode under load (`TENYAK_DECODE_STEPS`).
 
 ## Sampling and thinking defaults
 
@@ -110,6 +130,7 @@ Video needs `ffmpeg` on `PATH`.
 | `TENYAK_DFLASH=DIR` | off | use the [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter instead of the MTP head (faster, still exact) |
 | `TENYAK_SPEC_K=N` | 1 | MTP draft length; `0` turns speculation off |
 | `TENYAK_SPEC_MULTI=0` | on | speculate only when one request is decoding |
+| `TENYAK_DECODE_STEPS=N` | 2 | steps of the decoding requests alone between steps that carry prefill rows, while both kinds are live; `0` puts the decoders back into the prefill steps (one token per ~0.4 s step). Higher favours decode over time to first token |
 | `TENYAK_HOLD=0` | on | ignore a running `tenyak-hold` |
 
 The engine's tuning and debugging variables are listed in

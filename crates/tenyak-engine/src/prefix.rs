@@ -255,6 +255,9 @@ pub struct Admission {
     /// The head's row `cached - 1` was computed from another token than the
     /// prompt's (see the module docs).
     pub head_stale: bool,
+    /// Cached tokens the slot this request took held past the resume point
+    /// (all of them on a miss) and lost: not kept by the prefix store.
+    pub lost: usize,
     /// Ends of the prefill calls that built the reused state, up to
     /// `cached` (only with [`PrefixCache::set_record`]): the splits of the
     /// cold run that computes exactly the same.
@@ -279,6 +282,13 @@ pub struct PrefixStats {
     /// Requests that waited for a running prefill to reach a cache point
     /// they share, rather than prefilling it themselves.
     pub waits: u64,
+    /// Admissions (and pooled-KV evictions) that discarded cached state a
+    /// slot held past the resume point, or all of it on a miss, without the
+    /// prefix store keeping it, and the tokens that went with them.  A
+    /// conversation whose slot another one takes loses its deep reuse
+    /// points this way; with a prefix store that keeps them it stays 0.
+    pub discards: u64,
+    pub lost_tokens: u64,
     /// Hits resumed from the prefix store, and the tokens they reused
     /// (included in `hits` / `cached_tokens`).
     pub store_hits: u64,
@@ -683,7 +693,9 @@ impl PrefixCache {
         let Some((r, point)) = best else {
             // a miss: an empty slot, else the least recently used
             let slot = *free.iter().min_by_key(|&&s| (self.entries[s].valid, self.entries[s].last_used)).expect("a free slot");
-            self.spill(engine, slot, None);
+            let lost = held_len(&self.entries[slot]);
+            let stored = self.spill(engine, slot, None);
+            let lost = self.note_lost(lost, stored);
             let reset = if clear { SlotReset::All } else { SlotReset::State };
             engine.claim_sequence(slot, reset)?;
             self.unhold(slot, 0);
@@ -703,8 +715,11 @@ impl PrefixCache {
                 head: false,
                 head_stale: false,
                 splits: Vec::new(),
+                lost,
             });
         };
+        // cached tokens the slot this request takes loses (see `note_lost`)
+        let mut lost_tokens = 0usize;
         let (slot, from, source, head_next) = match point {
             Point::Live(s) => {
                 engine.claim_sequence(s, SlotReset::Keep)?;
@@ -743,9 +758,15 @@ impl PrefixCache {
                         .min_by_key(|&s| (engine.state.in_use[s] != busy, s))
                         .expect("a snapshot has a holder")
                 };
-                if from != slot {
-                    self.spill(engine, slot, None);
-                }
+                // What the slot held past `r` is about to go, whether the
+                // resume is in place or a copy comes in: the store takes it
+                // first.  (It used to be spilled only for a copy, so a
+                // conversation's deeper state was lost even with a store
+                // when the slot itself held the snapshot.)
+                let held = held_len(&self.entries[slot]);
+                let lost = if from == slot { held.saturating_sub(r) } else { held };
+                let stored = if lost > 0 || from != slot { self.spill(engine, slot, None) } else { true };
+                lost_tokens = self.note_lost(lost, stored);
                 engine.claim_sequence(slot, SlotReset::Keep)?;
                 if from != slot {
                     engine.copy_prefix_parts(from, slot, r, head_rows, self.fault.copy())?;
@@ -781,7 +802,9 @@ impl PrefixCache {
                     (e.uid, e.points[k].pos)
                 };
                 let slot = *free.iter().min_by_key(|&&x| (self.entries[x].valid, self.entries[x].last_used)).expect("a free slot");
-                self.spill(engine, slot, Some(uid));
+                let lost = held_len(&self.entries[slot]);
+                let stored = self.spill(engine, slot, Some(uid));
+                lost_tokens = self.note_lost(lost, stored);
                 engine.claim_sequence(slot, SlotReset::Keep)?;
                 let fault = self.fault;
                 let what = fault.copy();
@@ -836,7 +859,30 @@ impl PrefixCache {
             head,
             head_stale,
             splits,
+            lost: lost_tokens,
         })
+    }
+
+    /// `lost` cached tokens of a slot are gone unless the store kept them
+    /// (`stored`): count what was not kept, for `/health`, `/metrics` and
+    /// the log, and return it (`Admission::lost`).
+    fn note_lost(&mut self, lost: usize, stored: bool) -> usize {
+        let lost = if stored { 0 } else { lost };
+        if lost > 0 {
+            self.stats.discards += 1;
+            self.stats.lost_tokens += lost as u64;
+        }
+        lost
+    }
+
+    /// The pooled KV cache is about to evict idle `slot`: store what it
+    /// holds first, then forget it ([`PrefixCache::forget`]), counting what
+    /// the store did not keep.
+    pub(crate) fn evict(&mut self, engine: &Engine, slot: usize) {
+        let lost = if self.entries[slot].valid { self.entries[slot].tokens.len() } else { 0 };
+        let stored = self.spill(engine, slot, None);
+        self.note_lost(lost, stored);
+        self.forget(slot);
     }
 
     /// `slot` no longer holds the rows of its snapshots past `p`: drop it
@@ -865,17 +911,18 @@ impl PrefixCache {
     /// store first ([`crate::prefixstore`]).  `protect`: an entry that must
     /// survive (the one a hit is about to restore from).  Does nothing
     /// without a store, or when the slot holds no idle, valid state.
-    pub(crate) fn spill(&mut self, engine: &Engine, slot: usize, protect: Option<u64>) {
+    /// Returns whether the state was stored.
+    pub(crate) fn spill(&mut self, engine: &Engine, slot: usize, protect: Option<u64>) -> bool {
         if self.store.is_none() {
-            return;
+            return false;
         }
         let e = &self.entries[slot];
         let len = e.tokens.len();
         if !e.valid || e.busy || e.tainted || len == 0 || engine.state.in_use[slot] || engine.state.seq_len[slot] != len {
-            return;
+            return false;
         }
         if engine.state.paged && engine.kv_rows(slot) < len {
-            return;
+            return false;
         }
         let (tokens, calls, head_next, origin) = (e.tokens.clone(), e.calls.clone(), e.head_next, e.origin);
         let mtp_rows = engine.mtp.as_ref().map_or(0, |m| m.rows[slot]);
@@ -939,13 +986,18 @@ impl PrefixCache {
                         s.budget_bytes as f64 / 1048576.0
                     );
                 }
+                true
             }
             Ok(false) => {
                 if self.log {
                     eprintln!("[tenyak] prefix store: slot {slot} ({len} tokens) does not fit the store; not stored");
                 }
+                false
             }
-            Err(err) => eprintln!("[tenyak] prefix store: storing slot {slot} failed ({err})"),
+            Err(err) => {
+                eprintln!("[tenyak] prefix store: storing slot {slot} failed ({err})");
+                false
+            }
         }
     }
 
@@ -1201,7 +1253,7 @@ impl PrefixCache {
 
     /// One line describing an admission, for the log.
     pub fn describe(a: &Admission, id: u64) -> String {
-        match a.source {
+        let mut line = match a.source {
             None => format!(
                 "[tenyak] prefix: request {id} -> slot {}, prompt {} tokens, miss (longest match {})",
                 a.slot, a.prompt_len, a.lcp
@@ -1217,7 +1269,14 @@ impl PrefixCache {
                 if a.lcp > a.cached { format!(", match {}", a.lcp) } else { String::new() },
                 if a.head_stale { ", head row stale" } else { "" }
             ),
+        };
+        if a.lost > 0 {
+            line.push_str(&format!(
+                "; the slot's {} other cached tokens are gone (--prefix-cache-gb keeps them)",
+                a.lost
+            ));
         }
+        line
     }
 }
 

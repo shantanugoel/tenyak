@@ -655,8 +655,23 @@ object, which llama-swap's Activity view reads (input tokens =
 | `predicted_n` | generated tokens (= `usage.completion_tokens`) |
 | `predicted_ms`, `predicted_per_token_ms`, `predicted_per_second` | from the first token to the last, and `predicted_n` over it (llama.cpp's definition: the first token is counted, its time is in `prompt_ms`) |
 | `draft_n`, `draft_n_accepted` | draft tokens verified and accepted by speculative steps (MTP or DFlash2) |
-| `queue_ms` | waiting for a slot (tenyak's addition) |
-| `ttft_ms` | from the server receiving the request to the first token, tokenising and media decoding included (tenyak's addition) |
+| `draft_rounds` | speculative steps that verified at least one draft: `draft_n / draft_rounds` is what was verified per step, which is what makes `draft_n_accepted / draft_n` comparable between requests (tenyak's addition) |
+| `queue_ms` | from the engine thread to a slot (tenyak's addition) |
+| `intake_ms` | from the server receiving the request to the engine thread: tokenising, media decoding and waiting for the step in flight (tenyak's addition) |
+| `ttft_ms` | from the server receiving the request to the first token (`intake_ms + queue_ms + prompt_ms`) |
+
+`intake_ms + queue_ms + prompt_ms + predicted_ms` is the request's wall time
+less the tail after its last token, so a proxy that records only token counts
+and rates (llama-swap's Activity store reads `prompt_n`, `cache_n`,
+`predicted_n`, the two rates, `prompt_ms + predicted_ms`, `draft_n`,
+`draft_n_accepted` and `usage.completion_tokens_details.reasoning_tokens`)
+shows the wait for a slot as unattributed time; `/health` has the queue depth
+and `max_queue_ms`, the longest wait since start.
+
+`usage` also carries `completion_tokens_details.reasoning_tokens`: the tokens
+of the response inside its `<think>` block (`0` when it had none; present on
+the non-streamed response, the finish chunk and the `include_usage` chunk, for
+chat completions and completions alike).
 
 The clock is read on the engine thread where it already waits for the GPU (a
 token is sampled on the host from logits it copied back), so timing adds no
@@ -679,6 +694,7 @@ built for vLLM work unchanged; every sample has a `model_name` label (the
 | `vllm:num_preemptions_total`, `tenyak:kv_cache_evictions_total` | counter | with `--kv-cache-gb`: running requests preempted (queued again, KV recomputed); idle slots whose pages were released |
 | `tenyak:prefix_cache_snapshot_usage_perc` | gauge | prefix-cache snapshots held over `slots × --prefix-checkpoints` (0..1) |
 | `tenyak:prefix_cache_copies_total` | counter | prefix-cache hits whose state was copied from another slot (requests; their tokens are in `vllm:prefix_cache_hits_total`) |
+| `tenyak:prefix_cache_discards_total`, `tenyak:prefix_cache_lost_tokens_total` | counter | admissions (and pooled-KV evictions) that discarded cached state a slot held for a shallower resume or a miss, which no prefix store kept, and the tokens that went with them |
 | `tenyak:prefix_store_hits_total`, `tenyak:prefix_store_hit_tokens_total` | counter | with `--prefix-cache-gb`: hits resumed from the prefix store (requests), and their tokens (included in `vllm:prefix_cache_hits_total`) |
 | `tenyak:prefix_store_saves_total`, `tenyak:prefix_store_evictions_total` | counter | slots copied into the prefix store; entries evicted to make room |
 | `tenyak:prefix_store_usage_perc`, `tenyak:prefix_store_entries` | gauge | the store's bytes held over its size (0..1); prefixes held |

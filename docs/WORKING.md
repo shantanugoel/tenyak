@@ -249,6 +249,7 @@ accept lengths came out ~1 token/step too high.
 | `TENYAK_DFLASH=<dir>` | off | load the DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`); speculative steps then draft with it instead of the MTP head |
 | `TENYAK_DFLASH_BLOCK` | 8 | DFlash2 block length (drafts up to block − 1 tokens), 2..8 |
 | `TENYAK_DF_TAU` | 0.3 | verify a DFlash2 draft only while the product of its tokens' confidences stays ≥ this; 0 verifies the whole block |
+| `TENYAK_DECODE_STEPS` | 1 | decode-only steps run between steps that carry prefill rows, while both kinds of sequence are live (0: off; a step with prefill rows costs every decoder in it one token per ~0.3-0.4 s, a step of decoders alone ~0.06-0.13 s for ~2 tokens each). The choice of step does not depend on speculation, so plain and speculative runs batch alike |
 | `TENYAK_SPEC_REPLAY` | replay | `forward` undoes a rejected draft with a full trunk forward (slow; control) |
 | `TENYAK_PDL` | on | `0` launches without programmatic dependent launch |
 | `TENYAK_GRAPH_MAX_T` | 64 | largest row count replayed as a CUDA graph |

@@ -582,6 +582,11 @@ pub struct Scheduler {
     fork_copy: bool,
     /// Forks, kept for checks ([`Scheduler::set_fork_record`]).
     fork_log: Option<Vec<ForkInfo>>,
+    /// Decode-only steps run between steps that carry prefill rows, while
+    /// both kinds of sequence are live (`TENYAK_DECODE_STEPS`; 0: off), and
+    /// how many have run since the last prefill step.
+    decode_steps: usize,
+    decode_streak: usize,
     /// The pooled KV cache: what made room (see [`KvCounts`]).
     kv_counts: KvCounts,
 }
@@ -617,6 +622,20 @@ pub fn default_spec_k() -> usize {
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
         .min(SPEC_MAX_K)
+}
+
+/// Decode-only steps between steps that carry prefill rows, while both kinds
+/// of sequence are live: `TENYAK_DECODE_STEPS` (default 2, 0 turns it off).
+/// A step with prefill rows costs ~0.3-0.4 s whatever it verifies (it reads
+/// every expert), a step of decoders alone ~0.06-0.13 s for ~2 tokens each.
+/// Raise it (with `--prefill-chunk`) to favour decode over time to first
+/// token; see `docs/BENCH.md`.
+pub fn default_decode_steps() -> usize {
+    std::env::var("TENYAK_DECODE_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2)
+        .min(64)
 }
 
 impl Scheduler {
@@ -674,6 +693,8 @@ impl Scheduler {
             fork_fault: ForkFault::None,
             fork_copy: false,
             fork_log: None,
+            decode_steps: default_decode_steps(),
+            decode_streak: 0,
             kv_counts: KvCounts::default(),
         })
         .map(|mut sc| {
@@ -1244,17 +1265,10 @@ impl Scheduler {
         }
 
         // ---- speculative step: one sequence, decoding, nothing queued -----
-        if self.spec_k > 0 && !self.dry_run && self.pending.is_empty() && self.live.len() == 1 {
-            let seq = &self.live[0];
-            let left = seq.max_new_tokens.saturating_sub(seq.generated.len());
-            let room = self.engine.state.max_len - self.engine.state.seq_len[seq.slot];
-            let ready = seq.head_synced || self.dflash();
-            if !seq.finished && !seq.is_prefilling() && ready && left >= 2 && room > self.spec_k + 1
-            {
-                self.spec_step(&mut report)?;
-                self.reap(&mut report);
-                return Ok(report);
-            }
+        if self.spec_k > 0 && !self.dry_run && self.pending.is_empty() && self.live.len() == 1 && self.can_spec(0) {
+            self.spec_step(0, &mut report)?;
+            self.reap(&mut report);
+            return Ok(report);
         }
 
         // ---- speculative step over several decoding sequences -----------
@@ -1269,9 +1283,63 @@ impl Scheduler {
             && (self.pending.is_empty() || self.live.len() == self.engine.state.slots)
             && self.live.iter().all(|s| !s.finished && !s.is_prefilling())
         {
-            self.multi_spec_step(&mut report)?;
+            let all: Vec<usize> = (0..self.live.len()).collect();
+            self.multi_spec_step(&all, &mut report)?;
             self.reap(&mut report);
             return Ok(report);
+        }
+
+        // ---- decode-only steps while a prefill is in flight ---------------
+        // A step that carries prefill rows costs ~0.3-0.4 s whatever it
+        // verifies (it reads every expert), so a decoder in it advances one
+        // token; a step of decoders alone costs ~0.06-0.13 s and, with
+        // speculation, commits ~2 tokens each.  So while both kinds are live,
+        // `decode_steps` steps of the decoders alone run between steps that
+        // carry prefill (`TENYAK_DECODE_STEPS`, default 2, 0 turns it off),
+        // and those prefill steps carry no decoder rows at all: every token a
+        // decoder commits is then computed in a call of at most 16 rows (up
+        // to 16 decoders), the row-invariant range, whether or not
+        // speculation is on, so a plain and a speculative run commit the same
+        // tokens for every decoder.  A prefilling request's own tokens may
+        // still differ between the two: its chunks are capped while a decoder
+        // is live, and a decoder that finishes sooner under speculation
+        // raises that cap at another offset (the dependence on arrival timing
+        // a plain run already has).
+        let mut prefill_only = false;
+        if self.decode_steps > 0 {
+            let (mut dec, mut pre) = (0usize, 0usize);
+            for s in &self.live {
+                if s.finished {
+                    continue;
+                }
+                if s.is_prefilling() {
+                    pre += 1;
+                } else {
+                    dec += 1;
+                }
+            }
+            if dec > 0 && pre > 0 {
+                if self.decode_streak < self.decode_steps {
+                    self.decode_streak += 1;
+                    let idx: Vec<usize> = (0..self.live.len()).filter(|&i| !self.live[i].finished && !self.live[i].is_prefilling()).collect();
+                    let speculative = self.spec_k > 0 && !self.dry_run && if idx.len() == 1 {
+                        self.can_spec(idx[0])
+                    } else {
+                        idx.len() < spec_multi_rows().min(self.engine.ws.logits_rows) && spec_multi_on()
+                    };
+                    if speculative && idx.len() == 1 {
+                        self.spec_step(idx[0], &mut report)?;
+                    } else if speculative {
+                        self.multi_spec_step(&idx, &mut report)?;
+                    } else {
+                        self.decode_batch(&mut report)?;
+                    }
+                    self.reap(&mut report);
+                    return Ok(report);
+                }
+                self.decode_streak = 0;
+                prefill_only = true;
+            }
         }
 
         // ---- build the batch -------------------------------------------
@@ -1288,9 +1356,11 @@ impl Scheduler {
         let mut img_images: Vec<ImageInput> = Vec::new();
 
         let mut budget = self.row_budget;
-        let mut decoders = 0usize;
+        // A prefill chunk is capped while any sequence is decoding, whether
+        // or not this step carries its row (a decode-only step does not).
+        let live_decoders = self.live.iter().filter(|s| !s.finished && !s.is_prefilling()).count();
         for (i, seq) in self.live.iter_mut().enumerate() {
-            if seq.finished || seq.is_prefilling() {
+            if prefill_only || seq.finished || seq.is_prefilling() {
                 continue;
             }
             // a decoding sequence: its next input is the token it just produced
@@ -1305,9 +1375,8 @@ impl Scheduler {
             text_slots.push(seq.slot);
             text_plan.push((i, 1, true));
             budget -= 1;
-            decoders += 1;
         }
-        let chunk_cap = if decoders > 0 { self.prefill_chunk } else { self.row_budget };
+        let chunk_cap = if live_decoders > 0 { self.prefill_chunk } else { self.row_budget };
 
         for (i, seq) in self.live.iter_mut().enumerate() {
             if seq.finished || !seq.is_prefilling() {
@@ -1472,8 +1541,7 @@ impl Scheduler {
     fn kv_evict(&mut self, slot: usize) -> Result<(), String> {
         if let Some(pc) = self.prefix.as_mut() {
             // with a prefix store, its state is copied there first
-            pc.spill(&self.engine, slot, None);
-            pc.forget(slot);
+            pc.evict(&self.engine, slot);
         }
         self.slot_taken(slot, None);
         self.engine.kv_release(slot, None)?;
@@ -1784,7 +1852,7 @@ impl Scheduler {
             }
             let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
             if let Some(pc) = self.prefix.as_mut() {
-                pc.spill(&self.engine, dst, None);
+                pc.evict(&self.engine, dst);
             }
             if self.fork_fault == ForkFault::SkipRunning {
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
@@ -1946,7 +2014,7 @@ impl Scheduler {
                 }
                 if src != dst {
                     if let Some(pc) = self.prefix.as_mut() {
-                        pc.spill(&self.engine, dst, None);
+                        pc.evict(&self.engine, dst);
                     }
                 }
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
@@ -2113,17 +2181,56 @@ impl Scheduler {
         }
     }
 
+    /// Whether `live[i]` may take a speculative step now: it is decoding, its
+    /// head (or the drafter) is in step, and it has room for a draft and the
+    /// token after it.
+    fn can_spec(&self, i: usize) -> bool {
+        let seq = &self.live[i];
+        let left = seq.max_new_tokens.saturating_sub(seq.generated.len());
+        let room = self.engine.state.max_len - self.engine.state.seq_len[seq.slot];
+        let ready = seq.head_synced || self.dflash();
+        !seq.finished && !seq.is_prefilling() && ready && left >= 2 && room > self.spec_k + 1
+    }
+
+    /// A step of the decoding sequences alone: one row each, no prefill rows.
+    fn decode_batch(&mut self, report: &mut StepReport) -> Result<(), String> {
+        let mut tokens: Vec<u32> = Vec::new();
+        let mut slots: Vec<usize> = Vec::new();
+        let mut plan: Vec<(usize, usize, bool)> = Vec::new();
+        for (i, seq) in self.live.iter_mut().enumerate() {
+            if seq.finished || seq.is_prefilling() {
+                continue;
+            }
+            let next = *seq.generated.last().expect("decoder has a token");
+            if seq.via_cache {
+                seq.fed.push(next);
+                if self.prefix.as_ref().is_some_and(|p| p.recording()) {
+                    seq.calls.push(seq.fed.len());
+                }
+            }
+            tokens.push(next);
+            slots.push(seq.slot);
+            plan.push((i, 1, true));
+        }
+        if plan.is_empty() {
+            return Ok(());
+        }
+        self.run_call(&tokens, &slots, &plan, &[], report)?;
+        report.rows += tokens.len();
+        Ok(())
+    }
+
     /// One speculative step for `live[0]` (see [`Scheduler::set_speculative`]).
-    fn spec_step(&mut self, report: &mut StepReport) -> Result<(), String> {
+    fn spec_step(&mut self, i: usize, report: &mut StepReport) -> Result<(), String> {
         let eos = self.engine.eos() as u32;
         let left = {
-            let seq = &self.live[0];
+            let seq = &self.live[i];
             seq.max_new_tokens - seq.generated.len()
         };
         let k = self.spec_k.min(left - 1);
         let vocab = self.engine.cfg.vocab_size;
-        let cols = self.live[0].draft_cols(vocab, false);
-        let seq = &mut self.live[0];
+        let cols = self.live[i].draft_cols(vocab, false);
+        let seq = &mut self.live[i];
         let token = *seq.generated.last().expect("decoder has a token");
         let slot = seq.slot;
         let mut emitted: Vec<u32> = Vec::with_capacity(k + 1);
@@ -2145,15 +2252,15 @@ impl Scheduler {
             self.spec_counts.drafts += 1;
             self.spec_counts.draft_tokens += drafted as u64;
             self.spec_counts.accepted += step.accepted as u64;
-            if let Some(h) = self.live[0].hooks.as_mut() {
+            if let Some(h) = self.live[i].hooks.as_mut() {
                 h.on_spec(drafted, step.accepted);
             }
         }
         report.decoding += 1;
         report.rows += step.verified_rows;
-        if self.live[0].via_cache {
+        if self.live[i].via_cache {
             // fed: the step's token and the accepted drafts (the settled state)
-            let seq = &mut self.live[0];
+            let seq = &mut self.live[i];
             let l0 = seq.fed.len();
             seq.fed.push(token);
             seq.fed.extend_from_slice(&emitted[..emitted.len().saturating_sub(1)]);
@@ -2162,29 +2269,29 @@ impl Scheduler {
                 seq.calls.extend(l0 + 1..=seq.fed.len());
             }
         }
-        let id = self.live[0].id;
+        let id = self.live[i].id;
         for t in emitted {
             report.emitted.push((id, t));
         }
         Ok(())
     }
 
-    /// One speculative step over every live sequence (all decoding): draft
+    /// One speculative step over the sequences `idx` (all decoding): draft
     /// for each, let [`plan_rows`] decide how many draft rows each verifies,
     /// and verify them all in one batched forward
     /// ([`Engine::spec_verify_multi`]).
-    fn multi_spec_step(&mut self, report: &mut StepReport) -> Result<(), String> {
+    fn multi_spec_step(&mut self, idx: &[usize], report: &mut StepReport) -> Result<(), String> {
         let eos = self.engine.eos() as u32;
         let vocab = self.engine.cfg.vocab_size;
         let dflash = self.dflash();
-        let n = self.live.len();
+        let n = idx.len();
         let cap = spec_multi_rows().min(self.engine.ws.logits_rows).max(n);
         // the longest draft each sequence may verify
         let kcap = if dflash { self.spec_k } else { spec_mtp_multi_k(n) };
-        let kmax: Vec<usize> = self
-            .live
+        let kmax: Vec<usize> = idx
             .iter()
-            .map(|seq| {
+            .map(|&i| {
+                let seq = &self.live[i];
                 let left = seq.max_new_tokens.saturating_sub(seq.generated.len());
                 let room = self.engine.state.max_len - self.engine.state.seq_len[seq.slot];
                 let ready = dflash || seq.head_synced;
@@ -2202,60 +2309,60 @@ impl Scheduler {
         let mut chains: Vec<Vec<f64>> = vec![Vec::new(); n];
         if dflash {
             // every ready sequence's block in one drafter forward
-            let idx: Vec<usize> = (0..n).filter(|&i| kmax[i] > 0).collect();
-            if !idx.is_empty() {
-                let q: Vec<(usize, u32)> = idx
+            let ready: Vec<usize> = (0..n).filter(|&j| kmax[j] > 0).collect();
+            if !ready.is_empty() {
+                let q: Vec<(usize, u32)> = ready
                     .iter()
-                    .map(|&i| (self.live[i].slot, *self.live[i].generated.last().expect("decoder has a token")))
+                    .map(|&j| (self.live[idx[j]].slot, *self.live[idx[j]].generated.last().expect("decoder has a token")))
                     .collect();
-                let cols = idx.iter().map(|&i| self.live[i].draft_cols(vocab, true)).max().unwrap_or(vocab);
+                let cols = ready.iter().map(|&j| self.live[idx[j]].draft_cols(vocab, true)).max().unwrap_or(vocab);
                 let t_draft = std::time::Instant::now();
                 let out = self.engine.dflash_draft_multi(&q, cols)?;
                 self.engine.note_draft_time(t_draft.elapsed().as_secs_f64());
-                for (&i, (mut d, conf)) in idx.iter().zip(out) {
-                    d.truncate(kmax[i]);
+                for (&j, (mut d, conf)) in ready.iter().zip(out) {
+                    d.truncate(kmax[j]);
                     let mut c = 1.0f64;
-                    chains[i] = conf[..d.len()]
+                    chains[j] = conf[..d.len()]
                         .iter()
                         .map(|&p| {
                             c *= (p as f64 * calib).min(1.0);
                             c
                         })
                         .collect();
-                    drafts[i] = d;
+                    drafts[j] = d;
                 }
             }
         } else {
             // the head's first draft for every ready sequence, in one GEMM
-            let idx: Vec<usize> = (0..n).filter(|&i| kmax[i] > 0).collect();
-            if !idx.is_empty() {
-                let slots: Vec<usize> = idx.iter().map(|&i| self.live[i].slot).collect();
-                let cols = idx.iter().map(|&i| self.live[i].draft_cols(vocab, true)).max().unwrap_or(vocab);
+            let ready: Vec<usize> = (0..n).filter(|&j| kmax[j] > 0).collect();
+            if !ready.is_empty() {
+                let slots: Vec<usize> = ready.iter().map(|&j| self.live[idx[j]].slot).collect();
+                let cols = ready.iter().map(|&j| self.live[idx[j]].draft_cols(vocab, true)).max().unwrap_or(vocab);
                 let t_draft = std::time::Instant::now();
                 let d1 = self.engine.mtp_draft1_multi(&slots, cols)?;
-                for (&i, (tok, p)) in idx.iter().zip(d1) {
-                    drafts[i] = vec![tok];
-                    chains[i] = vec![(p as f64 * calib).min(1.0)];
+                for (&j, (tok, p)) in ready.iter().zip(d1) {
+                    drafts[j] = vec![tok];
+                    chains[j] = vec![(p as f64 * calib).min(1.0)];
                 }
                 // Deeper drafts chain through the head one row per slot at a
                 // time, all slots in one layer call, while some sequence's
                 // next draft could still make the plan.
                 for depth in 1..kcap {
                     let rows_now: usize = n + chains.iter().map(|c| c.len()).sum::<usize>();
-                    let next: Vec<usize> = idx
+                    let next: Vec<usize> = ready
                         .iter()
                         .copied()
-                        .filter(|&i| kmax[i] > depth && chains[i].len() == depth && chains[i][depth - 1] >= MTP_CHAIN_MIN)
+                        .filter(|&j| kmax[j] > depth && chains[j].len() == depth && chains[j][depth - 1] >= MTP_CHAIN_MIN)
                         .collect();
                     if next.is_empty() || rows_now >= cap {
                         break;
                     }
-                    let q: Vec<(usize, u32)> = next.iter().map(|&i| (self.live[i].slot, drafts[i][depth - 1])).collect();
+                    let q: Vec<(usize, u32)> = next.iter().map(|&j| (self.live[idx[j]].slot, drafts[j][depth - 1])).collect();
                     let dn = self.engine.mtp_draft_next_multi(&q, cols)?;
-                    for (&i, (tok, p)) in next.iter().zip(dn) {
-                        let prev = chains[i][depth - 1];
-                        drafts[i].push(tok);
-                        chains[i].push(prev * (p as f64 * calib).min(1.0));
+                    for (&j, (tok, p)) in next.iter().zip(dn) {
+                        let prev = chains[j][depth - 1];
+                        drafts[j].push(tok);
+                        chains[j].push(prev * (p as f64 * calib).min(1.0));
                     }
                 }
                 self.engine.note_draft_time(t_draft.elapsed().as_secs_f64());
@@ -2264,13 +2371,13 @@ impl Scheduler {
 
         // ---- plan and verify -----------------------------------------------
         let ks = plan_rows(&chains, cap);
-        let seqs: Vec<crate::mtp::SpecSeq> = self
-            .live
+        let seqs: Vec<crate::mtp::SpecSeq> = idx
             .iter()
             .enumerate()
-            .map(|(i, seq)| {
-                let mut d = std::mem::take(&mut drafts[i]);
-                d.truncate(ks[i]);
+            .map(|(j, &i)| {
+                let seq = &self.live[i];
+                let mut d = std::mem::take(&mut drafts[j]);
+                d.truncate(ks[j]);
                 crate::mtp::SpecSeq {
                     slot: seq.slot,
                     token: *seq.generated.last().expect("decoder has a token"),
@@ -2282,7 +2389,7 @@ impl Scheduler {
         let live = &mut self.live;
         let mut emitted: Vec<Vec<u32>> = vec![Vec::new(); n];
         let steps = self.engine.spec_verify_multi(&seqs, |j, row| {
-            let (tok, done) = live[j].commit(row, eos);
+            let (tok, done) = live[idx[j]].commit(row, eos);
             emitted[j].push(tok);
             (tok, done)
         })?;
@@ -2299,20 +2406,21 @@ impl Scheduler {
         self.spec_rows += drafted as u64;
         report.decoding += n;
         report.rows += n + drafted;
-        for (i, toks) in emitted.into_iter().enumerate() {
+        for (j, toks) in emitted.into_iter().enumerate() {
+            let i = idx[j];
             let seq = &mut self.live[i];
-            let drafted = seqs[i].drafts.len();
+            let drafted = seqs[j].drafts.len();
             if drafted > 0 {
                 self.spec_counts.drafts += 1;
                 self.spec_counts.draft_tokens += drafted as u64;
-                self.spec_counts.accepted += steps[i].accepted as u64;
+                self.spec_counts.accepted += steps[j].accepted as u64;
                 if let Some(h) = seq.hooks.as_mut() {
-                    h.on_spec(drafted, steps[i].accepted);
+                    h.on_spec(drafted, steps[j].accepted);
                 }
             }
             if seq.via_cache {
                 let l0 = seq.fed.len();
-                seq.fed.push(seqs[i].token);
+                seq.fed.push(seqs[j].token);
                 seq.fed.extend_from_slice(&toks[..toks.len().saturating_sub(1)]);
                 if self.prefix.as_ref().is_some_and(|p| p.recording()) {
                     seq.calls.extend(l0 + 1..=seq.fed.len());

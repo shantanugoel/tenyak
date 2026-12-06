@@ -123,9 +123,49 @@ Integrated and exact: 18.9 ms/token mean over 7 chat prompts (1.67× plain,
   still depends on arrival timing whenever a prefill shares a call with
   decode rows (plain batching too) — separating those calls would make
   concurrent output schedule-independent, at some prefill/decode overlap.
+* **Speculate inside the call that carries prefill rows** (issue 16, the
+  rest of it). A step with prefill rows costs ~0.3-0.4 s whatever it verifies,
+  because it reads every expert, and a row is ~0.165 ms once they are read:
+  verifying a decoder's whole draft block there would give it ~3 tokens a
+  step instead of 1, with no prefill cost. `TENYAK_DECODE_STEPS` (decode-only
+  steps between prefill steps) is the cheap half: it needs a mixed verify
+  (snapshot, one forward with prefill groups and verify groups, rollback) and
+  the rollback's replay must use the chunk DeltaNet kernel to stay
+  bit-identical to plain decoding in such a call (`replay_multi` replays with
+  the recurrent one, and a mixed call runs `gdn_chunk`); it also needs
+  `logits_rows` above 16 for 4 decoders x 8 rows. Until then a step with
+  prefill rows verifies nothing.
+* **The draft vocabulary excludes the control tokens.** `DRAFT_PREFIX` (65536)
+  keeps a draft off the special tokens (`</think>`, `<tool_call>`,
+  `<|im_end|>`, all past 248044), and `Live::note_tokens` does not count them
+  toward the share that widens it: every transition into or out of thinking or
+  a tool call is a draft that cannot be accepted, which is most of a short
+  agent turn. Adding them means a second, tiny `lm_head` GEMM over those
+  columns and a merge into the top-16 candidates (device side, before
+  `dk::select`).
+
+### 0.3a Prefix cache under load (issue 14)
+
+The mechanism is slot reuse: a conversation's deep state lives only in its
+slot, and a slot another request takes keeps only what that request reuses
+(`docs/DESIGN.md` 5.1). It is now reported (`/health` `prefix_cache.discards`
+and `lost_tokens`, `tenyak:prefix_cache_discards_total`, the prefix log line)
+and `--prefix-cache-gb` keeps it, including for an in-place resume at a
+shallower point. Left:
+
+* **The snapshot pool is one global LRU** of `checkpoints x slots` (16 by
+  default). One 90k prompt takes ~10-12 snapshots (a message boundary every
+  8k, the tail, the end), which evicts other slots' deeper checkpoints while
+  the shared system boundary stays hot. Fairness per slot (or a floor per
+  lineage) would keep a long prompt from wiping the pool; so would a pool
+  sized by prompt length.
+* **A busy slot offers only its snapshots**, not its live end, so a next turn
+  that arrives while the previous one still generates can resume at the
+  previous prompt's end but not at its live end. A copy of the live end into
+  the pool at every `k` generated tokens would fix that at the cost of
+  pool pressure.
 
 ### 0.4 Boot
-
 Cold boot is now disk-bound for anything beyond a short prompt, and warm boot
 is the holder. Remaining: a cold 2048-token first forward is 7.8 s against a
 6.3 s read floor (overlap engine construction with the first reads), and the
