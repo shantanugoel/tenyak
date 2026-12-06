@@ -1,0 +1,116 @@
+# Configuring tenyak-serve
+
+Every option, grouped by what you want to change. Defaults suit one user on
+a DGX Spark with up to four concurrent requests; most people only need
+`--model` and `--listen`. `tenyak-serve --help` prints the same list, and
+[`crates/tenyak-serve/README.md`](../crates/tenyak-serve/README.md) explains
+each feature in depth.
+
+## Recipes
+
+```bash
+# Many short chats at once: 32 slots sharing one 8 GiB KV budget
+tenyak-serve --model M --slots 32 --kv-cache-gb 8
+
+# Long contexts: fp8 KV holds 1.89x the tokens per GiB (within bf16's own noise)
+tenyak-serve --model M --slots 4 --max-len 524288 --kv-cache-dtype fp8
+
+# Coding agents (Claude Code, Codex): more conversations stay warm than there are slots
+tenyak-serve --model M --max-len 131072 --prefix-cache-gb 8 --api-key KEY
+
+# Behind a load balancer or a browser UI
+tenyak-serve --model M --max-queue 16 --request-timeout 600 --cors-origin https://ui.example
+
+# Non-thinking defaults (the model card's)
+tenyak-serve --model M --reasoning-effort off --temperature 0.7 --top-p 0.8 --presence-penalty 1.5
+```
+
+## Model and network
+
+| option | default | what it does |
+|---|---|---|
+| `--model DIR` | required | checkpoint directory (BF16 or FP8; the format is read from it) |
+| `--tokenizer DIR` | `--model` | tokenizer directory |
+| `--model-id NAME` | directory name | the id `/v1/models` reports; any name is accepted in requests |
+| `--listen ADDR` | `127.0.0.1:8080` | address to serve on |
+| `--api-key KEY` | none | require `Authorization: Bearer KEY` or `x-api-key` (also `TENYAK_API_KEY`) |
+| `--cors-origin ORIGIN` | none | allow browser calls from `ORIGIN` or `*`; repeatable |
+
+## Memory and concurrency
+
+| option | default | what it does |
+|---|---|---|
+| `--slots N` | 4 | concurrent sequences; each costs 61.6 MiB of recurrent state |
+| `--max-len N` | 131072 | context per sequence |
+| `--kv-cache-gb G` | off | one shared KV budget, backed on demand, instead of `slots × max-len` reserved up front; prompts wait until they fit, a request that cannot grow is preempted |
+| `--kv-cache-dtype T` | `bf16` | `fp8` (1.89× tokens per GiB, quality within bf16's noise) or `nvfp4` (3.14×, experimental: ~2 points lower argmax agreement) |
+| `--row-budget N` | 16384 | rows one scheduler step may feed |
+| `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while others decode |
+
+With the defaults, KV costs 20.6 KiB per token per slot (2.6 GiB at 128k).
+`./target/release/memplan M --slots N --len L [--kv-cache-gb G] [--kv-cache-dtype T]`
+prints the memory plan for any combination (built with `cargo build --release --workspace`).
+
+## Prefix cache
+
+On by default: a prompt that starts with what some slot already holds resumes
+from that state instead of prefilling it again (the next chat turn at 64k
+history: 0.3 s instead of 13 s).
+
+| option | default | what it does |
+|---|---|---|
+| `--no-prefix-cache` | | prefill every prompt from scratch |
+| `--prefix-checkpoints N` | 4 | recurrent-state snapshots per slot (~62 MiB each) |
+| `--prefix-min-split N` | 2048 | snapshot a message boundary only N+ tokens past the previous one |
+| `--prefix-min-spacing N` | 8192 | minimum spacing of boundaries in between |
+| `--prefix-cache-gb G` | none | a store of G GiB for prefixes evicted from slots, so more conversations stay warm than there are slots |
+
+## Requests and limits
+
+| option | default | what it does |
+|---|---|---|
+| `--default-max-tokens N` | rest of the context | `max_tokens` when a request omits it |
+| `--max-max-tokens N` | none | upper bound on `max_tokens` |
+| `--max-conns N` | 64 | concurrent connections |
+| `--max-queue N` | unbounded | requests allowed to wait for a slot; more get 429 + `Retry-After` |
+| `--request-timeout S` | none | end a request S s after it arrived (stream: error event; otherwise 504) |
+| `--shutdown-grace S` | 30 | on SIGTERM/SIGINT, let running requests finish for S s, then cancel |
+| `--responses-store N` | 64 | `/v1/responses` kept in memory for `previous_response_id` |
+| `--logprobs-mode M` | `raw` | `raw`: the model's distribution; `processed`: after bias, penalties, grammar and temperature |
+
+## Sampling and thinking defaults
+
+A request's own values win, then these flags, then the checkpoint's
+`generation_config.json` (temperature 1.0, top_p 0.95, top_k 20).
+
+`--temperature X`, `--top-p X`, `--top-k N`, `--min-p X`,
+`--presence-penalty X`, `--frequency-penalty X`, `--repetition-penalty X`,
+`--reasoning-effort xhigh|high|low|off` (default `high`),
+`--no-preserve-thinking` (drop earlier turns' reasoning from the prompt).
+
+## Images and video
+
+| option | default | what it does |
+|---|---|---|
+| `--no-vision` | | skip the vision tower (saves ~1 GB); media parts are refused |
+| `--vision-max-patches N` | 4096 | larger images and frames are scaled down to fit |
+| `--no-video` | | refuse video parts |
+| `--video-fps X` / `--video-max-frames N` | 2 / 768 | frame sampling |
+| `--video-frame-tokens N` | 768 | tokens per frame pair, at most |
+| `--no-remote-media` | | do not fetch `http(s)` media URLs |
+| `--allowed-local-media-path DIR` | none | serve `file://` and absolute-path media under DIR |
+| `--media-max-mb N` | 1024 | largest media file accepted |
+
+Video needs `ffmpeg` on `PATH`.
+
+## Environment
+
+| variable | default | what it does |
+|---|---|---|
+| `TENYAK_DFLASH=DIR` | off | use the [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter instead of the MTP head (faster, still exact) |
+| `TENYAK_SPEC_K=N` | 1 | MTP draft length; `0` turns speculation off |
+| `TENYAK_SPEC_MULTI=0` | on | speculate only when one request is decoding |
+| `TENYAK_HOLD=0` | on | ignore a running `tenyak-hold` |
+
+The engine's tuning and debugging variables are listed in
+[`docs/WORKING.md`](WORKING.md#knobs).
