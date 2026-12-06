@@ -380,6 +380,15 @@ impl Api {
             "steps": s.steps.load(Ordering::Relaxed),
             "rows": s.rows.load(Ordering::Relaxed),
             "failed_requests": s.failed.load(Ordering::Relaxed),
+            "kv_cache": {
+                "pooled": self.worker.info().kv_budget.is_some(),
+                "budget_bytes": self.worker.info().kv_budget,
+                "used_bytes": s.kv_used.load(Ordering::Relaxed),
+                "running_bytes": s.kv_running.load(Ordering::Relaxed),
+                "preemptions": s.kv_preemptions.load(Ordering::Relaxed),
+                "evictions": s.kv_evictions.load(Ordering::Relaxed),
+                "unfit": s.kv_unfit.load(Ordering::Relaxed),
+            },
             "prefix_cache": {
                 "enabled": self.worker.info().prefix_checkpoints.is_some(),
                 "hits": s.prefix_hits.load(Ordering::Relaxed),

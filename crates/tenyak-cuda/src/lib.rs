@@ -314,6 +314,25 @@ impl VmmRange {
         self.maps.lock().unwrap_or_else(|e| e.into_inner()).push((off, len, h));
         Ok(())
     }
+    /// Release the mapping made by `map(off, len)` (the same two values: a
+    /// mapping is released whole).  Nothing may still be reading or writing
+    /// the range: the caller synchronises first.
+    pub fn unmap(&self, off: usize, len: usize) -> CudaResult<()> {
+        let mut maps = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(k) = maps.iter().rposition(|&(o, l, _)| o == off && l == len) else {
+            return Err(-1);
+        };
+        let (_, _, h) = maps.swap_remove(k);
+        let rc = unsafe { ty_vmm_unmap((self.va as *mut u8).add(off) as *mut c_void, len, h) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+    /// Bytes currently backed by physical memory.
+    pub fn mapped_bytes(&self) -> usize {
+        self.maps.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.1).sum()
+    }
 }
 
 impl Drop for VmmRange {
@@ -425,6 +444,17 @@ impl Drop for Stream {
 // operations submitted to it. We only ever submit, never destroy concurrently.
 unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
+
+/// Wait for the legacy default stream: the plain `cudaMemcpy` / `cudaMemset`
+/// calls (`memset`, `memcpy_*`) go there, and a blocking stream's `sync`
+/// does not wait for what was queued on it afterwards.
+pub fn legacy_sync() -> CudaResult<()> {
+    let rc = unsafe { ty_stream_sync(std::ptr::null_mut()) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
 
 pub fn device_sync() -> CudaResult<()> {
     let rc = unsafe { ty_device_sync() };

@@ -87,19 +87,25 @@ pub struct MtpState {
     row: usize,
     group: usize,
     ratio: usize,
+    /// The trunk pool's per-slot strides.
+    max_len: usize,
+    max_groups: usize,
 }
 
 impl MtpState {
-    pub fn new(cfg: &TextConfig, slots: usize, max_len: usize) -> Result<Self, String> {
+    /// `max_len` and `max_groups` are the trunk's (the kernels take the
+    /// trunk pool's strides for the head's layer too); `paged`: the KV rows
+    /// and pooled keys are backed on demand, as the trunk's are.
+    pub fn new(cfg: &TextConfig, slots: usize, max_len: usize, max_groups: usize, paged: bool) -> Result<Self, String> {
         let nkv = cfg.num_key_value_heads;
         let hd = cfg.head_dim();
         let ratio = cfg.indexer_compress_ratio;
-        let max_groups = max_len.div_ceil(ratio) + 1;
         let idx_dim = cfg.indexer_head_dim;
+        let positional = if paged { Layered::new_paged } else { Layered::new };
         Ok(Self {
-            kv_k: Layered::new(1, slots, max_len * nkv * hd * 2, "mtp kv_k")?,
-            kv_v: Layered::new(1, slots, max_len * nkv * hd * 2, "mtp kv_v")?,
-            idx_k: Layered::new(1, slots, max_groups * idx_dim * 2, "mtp idx_k")?,
+            kv_k: positional(1, slots, max_len * nkv * hd * 2, "mtp kv_k")?,
+            kv_v: positional(1, slots, max_len * nkv * hd * 2, "mtp kv_v")?,
+            idx_k: positional(1, slots, max_groups * idx_dim * 2, "mtp idx_k")?,
             idx_tail: Layered::new(1, slots, ratio * idx_dim * 2, "mtp idx_tail")?,
             idx_tail_pos: Layered::new(1, slots, ratio * 4, "mtp idx_tail_pos")?,
             idx_tail_len: Layered::new(1, slots, 4, "mtp idx_tail_len")?,
@@ -108,7 +114,54 @@ impl MtpState {
             row: nkv * hd * 2,
             group: idx_dim * 2,
             ratio,
+            max_len,
+            max_groups,
         })
+    }
+
+    /// Per-layer bytes `(KV rows, pooled keys)` for rows below `end` plus
+    /// [`crate::state::KV_PAD`] (the trunk's rule, see `StatePool::kv_want`).
+    fn kv_want(&self, end: usize) -> (usize, usize) {
+        let rows = (end + crate::state::KV_PAD).min(self.max_len);
+        (rows * self.row, (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * self.group)
+    }
+    /// See [`crate::state::StatePool::kv_need`].
+    pub fn kv_need(&self, slot: usize, end: usize) -> usize {
+        let (kv, idx) = self.kv_want(end);
+        self.kv_k.need(slot, kv) + self.kv_v.need(slot, kv) + self.idx_k.need(slot, idx)
+    }
+    /// See [`crate::state::StatePool::kv_commit`].
+    pub fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> {
+        let (kv, idx) = self.kv_want(end);
+        Ok(self.kv_k.commit(slot, kv)? + self.kv_v.commit(slot, kv)? + self.idx_k.commit(slot, idx)?)
+    }
+    /// See [`crate::state::StatePool::kv_trim`].
+    pub fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
+        let (kv, idx) = keep.map_or((0, 0), |e| self.kv_want(e));
+        Ok(self.kv_k.trim(slot, kv)? + self.kv_v.trim(slot, kv)? + self.idx_k.trim(slot, idx)?)
+    }
+    /// See [`crate::state::StatePool::kv_committed`].
+    pub fn kv_committed(&self, slot: usize) -> usize {
+        self.kv_k.committed(slot) + self.kv_v.committed(slot) + self.idx_k.committed(slot)
+    }
+    /// See [`crate::state::StatePool::kv_rows`].
+    pub fn kv_rows(&self, slot: usize) -> usize {
+        if !self.kv_k.is_paged() {
+            return self.max_len;
+        }
+        let kv = self.kv_k.committed_per_layer(slot).min(self.kv_v.committed_per_layer(slot)) / self.row;
+        let groups = self.idx_k.committed_per_layer(slot) / self.group;
+        kv.min(groups.saturating_sub(1) * self.ratio)
+    }
+    /// See [`crate::state::StatePool::kv_fresh`].
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.kv_k.is_paged() {
+            return 0;
+        }
+        let (kv, idx) = self.kv_want(end);
+        let g = tenyak_cuda::VmmRange::granularity().max(1);
+        let r = |b: usize, per: usize| b.next_multiple_of(g).min(per);
+        2 * r(kv, self.kv_k.per) + r(idx, self.idx_k.per)
     }
 
     /// The head's KV rows `[0, r)` (k, then v) and the pooled indexer keys of
@@ -165,7 +218,8 @@ impl MtpState {
             (&self.kv_len, false),
         ] {
             let value = if crate::state::reset_poison(positional) { 0xFF } else { 0 };
-            tenyak_cuda::memset(l.at(0, slot), value, l.per).map_err(|e| format!("mtp reset: {e}"))?;
+            // (a paged buffer: the pages it has)
+            tenyak_cuda::memset(l.at(0, slot), value, l.committed_per_layer(slot)).map_err(|e| format!("mtp reset: {e}"))?;
         }
         Ok(())
     }
@@ -220,6 +274,8 @@ impl MtpHead {
         cfg: &TextConfig,
         slots: usize,
         max_len: usize,
+        max_groups: usize,
+        paged: bool,
         max_rows: usize,
         snap_rows: usize,
     ) -> Result<Self, String> {
@@ -227,7 +283,7 @@ impl MtpHead {
         // checks take a chunk's worth), so the buffer is not sized by
         // max_rows: at 2048 rows it would be 1 GB
         let ws = Workspace::new(cfg, max_rows, max_rows.min(256))?;
-        let state = MtpState::new(cfg, slots, max_len)?;
+        let state = MtpState::new(cfg, slots, max_len, max_groups, paged)?;
         let h = cfg.hidden_size;
         let hdim = cfg.hc_count * h;
         let last_multi =
@@ -522,6 +578,14 @@ impl Engine {
                 "the MTP head's workspace holds {} rows, but {t} were requested",
                 mtp.ws.max_tokens
             ));
+        }
+        // A pooled KV cache: the trunk's forward backed these rows (the head
+        // writes at most the draft length past the trunk, inside the slack);
+        // refuse rather than let a kernel touch an unmapped page.
+        if self.state.paged {
+            if let Some((&p, &s)) = positions.iter().zip(slots).find(|&(&p, &s)| p >= mtp.state.kv_rows(s)) {
+                return Err(format!("MTP head: row {p} of slot {s} is not backed ({} rows are)", mtp.state.kv_rows(s)));
+            }
         }
         let cfg = &self.cfg;
         let h = cfg.hidden_size;

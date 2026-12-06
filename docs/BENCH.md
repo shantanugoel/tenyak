@@ -429,6 +429,74 @@ top-k size hardly matters. Sampled-token logprobs are one more pass over the
 row the sampler already has. Requests that ask for neither pay nothing: the
 default path is unchanged.
 
+### Pooled KV cache (`--kv-cache-gb`): 32 × 4k chats in the memory of 4 × 128k
+
+| | dense, 4 slots × 131,072 | pooled, 32 slots × 131,072, `--kv-cache-gb 8` |
+|---|---|---|
+| state allocated (KV + recurrent, MTP head included) | 11.58 GiB | 1.92 GiB per-slot state + an 8.00 GiB budget = 9.92 GiB |
+| backed at the peak, 32 × 4,096-token prompts + 256 tokens each | 11.58 GiB | **6.74 GiB** (4.81 GiB of KV pages + 1.92) |
+| sequences decoding at once | 4 | **32** |
+| decode, all 32 requests (pass 2) | 64.5 tok/s (8 waves of 4) | **121.9 tok/s** |
+
+(`multibench models/qwen4-35b-a3b --synth 32:4096:refdata/prompts/prompt-16k.txt
+--decode 256 --budget 4096`, with `--slots 4 --max-len 131072` and with
+`--slots 32 --max-len 131072 --kv-cache-gb 8`; MTP k=1, BF16,
+`tools/gpu --exclusive`; `memplan --slots 32 --len 131072 --kv-cache-gb 8 --seq 4352`
+plans the same: 154.0 MiB of pages a sequence, 53 such at once.) A
+4352-token sequence holds 154 MiB of 2 MiB pages against the 96 MiB its rows
+take: the 10 layers' pooled indexer keys take a page each, and every buffer
+keeps 128 rows of slack. No request waited for memory, none was preempted;
+the pool made 47 growth steps in pass 1 (617 ms of mapping for 139,264 rows).
+At 16+ sequences the multi-sequence speculative step is off (see
+`docs/DESIGN.md` §5.6), so the 32 decode as plain batched steps.
+
+**Through HTTP** (`tenyak-serve --slots 32 --max-len 131072 --kv-cache-gb 8
+--prefix-checkpoints 1 --row-budget 4096`; a Python client sends 32
+concurrent chat requests of ~3,800 prompt tokens, 256 tokens each, greedy,
+thinking off): 32/32 done in 85.0 s, all 32 running at once, 4.81 GiB of the
+budget backed at the peak, no preemption; afterwards `/health` shows the 32
+idle slots' cached prefixes holding 4.81 GiB (`tenyak:kv_cache_cached_perc`
+0.60, `vllm:kv_cache_usage_perc` 0). The snapshot pool is outside the
+budget: 32 × 61.6 MiB at `--prefix-checkpoints 1`.
+
+**Speed against the pre-change build** (pass 2; two rounds in opposite
+order, base → this build dense → this build pooled, then reversed; `pool`
+is `TENYAK_KV_CACHE_GB=4`; BF16, `tools/gpu --exclusive`):
+
+| | pre-change | this build, dense | this build, pooled |
+|---|---|---|---|
+| ctxbench 8k: prefill tok/s (4 rounds) | 5384 / 5387 / 5386 / 5373 | 5389 / 5378 / 5359 / 5367 | 5355 / 5213 / 5375 / 5375 |
+| ctxbench 8k: decode ms/token | 32.26 / 32.18 / 32.18 / 32.19 | 32.17 / 32.18 / 32.18 / 32.21 | 32.15 / 32.29 / 32.07 / 32.12 |
+| ctxbench 64k (16k chunks): prefill tok/s | 5312 / 5311 | 5308 / 5308 | 5298 / 5300 |
+| ctxbench 64k: decode ms/token | 33.04 / 33.07 | 33.13 / 33.07 | 33.08 / 33.16 |
+| multibench 1 stream, plain: prefill + first ms | 166.6 / 166.7 | 167.7 / 166.5 | 169.1 / 169.8 |
+| multibench 1 stream, plain: decode tok/s | 31.62 / 31.61 | 31.56 / 31.64 | 31.67 / 31.71 |
+| multibench 4 streams, plain: prefill + first ms | 1386 / 1401 | 1388 / 1397 | 1397 / 1396 |
+| multibench 4 streams, plain: decode tok/s | 68.10 / 68.07 | 68.07 / 68.09 | 68.08 / 68.08 |
+| multibench 4 streams, MTP: prefill + first ms (4 rounds) | 1399 / 1394 / 1392 / 1390 | 1394 / 1397 / 1394 / 1400 | 1443 / 1400 / 1399 / 1395 |
+| multibench 4 streams, MTP: decode tok/s | 77.34 / 77.20 / 77.39 / 77.42 | 77.49 / 77.27 / 77.36 / 77.25 | 75.82 / 77.00 / 77.11 / 77.33 |
+
+(`ctxbench --len N --decode 256 --repeat 2 --wait-resident`, chunk 8192 /
+16384, `TENYAK_SPEC_K=0`; `multibench --decode 256` on `write.ids` and on
+`analyze, zh, longdoc, write`.) The dense layout runs at the pre-change
+build's speed (its code path only gains an `if`), and its output is
+unchanged (`tools/gate correct exact`). Pooled decode and prefill are
+within the spread of the others, each column having one outlier round
+(pooled 8k round 2, pooled 4-stream MTP round 1; dense 4-stream MTP once
+at 75.9 tok/s in an earlier run), except one stream's first token on a
+51-token prompt: +2-3 ms (1.5%) in both rounds, not traced (that pass maps
+nothing). The cost to hide is the mapping: ~45 µs a MiB (`cuMemCreate`
+~33 µs/MiB, `cuMemSetAccess` 7-20 µs/MiB, `cuMemMap` ~1 µs a call; GB10,
+a standalone probe), ~1 µs a token of context. The first pooled build paid all of it: 64k prefill -0.8%,
+8k -0.6%, 1 stream's first token +7-10 ms, 4 streams' +15-20 ms. Two changes
+took it off the critical path: a prefill call maps the next call's pages
+while its kernels run (mapping does not wait for the GPU: 33 × 16 MiB
+mapped in 23 ms beside a running kernel, which kept running), and a free
+slot keeps its first page of each buffer for the next request (a short
+prompt then maps nothing). What is left is the first call of a prompt longer
+than a page, mapped before it runs: at most ~1 µs a token of that call
+(8k in one call: under 1%, inside the spread above).
+
 ### Boot
 
 | | engine load | first forward | process wall |

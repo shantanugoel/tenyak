@@ -9,6 +9,7 @@ pub mod prefix;
 pub mod golden;
 pub mod hc;
 pub mod imageproc;
+pub mod kvpool;
 pub mod videoproc;
 pub mod jpeg;
 pub mod profile;

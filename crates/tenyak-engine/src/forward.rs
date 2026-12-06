@@ -245,6 +245,13 @@ pub struct Engine {
     /// Buffers of [`Engine::logits_of_rows`] (prompt logprobs), allocated on
     /// its first use: requests that never ask cost nothing.
     extra_logits: Option<ExtraLogits>,
+    /// The pooled KV cache's budget in bytes (`None`: the dense layout, all
+    /// of `slots x max_len` allocated up front); see [`crate::kvpool`].
+    pub(crate) kv_budget: Option<usize>,
+    pub(crate) kv_stats: crate::kvpool::KvStats,
+    /// Per slot: how far a call may back pages ahead of what it writes,
+    /// while its kernels run (see [`Engine::set_kv_ahead`]).
+    pub(crate) kv_ahead: Vec<usize>,
 }
 
 /// Rows of logits per `lm_head` GEMM in [`Engine::logits_of_rows`].
@@ -289,12 +296,32 @@ fn cap_wanted(name: &str) -> bool {
 }
 
 impl Engine {
+    /// An engine with `slots` sequences of up to `max_len` tokens.  The KV
+    /// cache is allocated for all of them up front, unless
+    /// `TENYAK_KV_CACHE_GB` asks for a pooled one ([`Engine::with_kv_cache`]).
     pub fn new(
         model_dir: &Path,
         max_tokens: usize,
         slots: usize,
         max_len: usize,
         logits_rows: usize,
+    ) -> Result<Self, String> {
+        let kv = crate::kvpool::kv_cache_env()?;
+        Self::with_kv_cache(model_dir, max_tokens, slots, max_len, logits_rows, kv)
+    }
+
+    /// [`Engine::new`] with the KV cache's layout given: `Some(bytes)` pools
+    /// the KV rows and pooled indexer keys of every slot (trunk and MTP head)
+    /// in one budget of that many bytes, backed on demand (see
+    /// [`crate::kvpool`]); `None` allocates `slots x max_len` up front.  With
+    /// a pool, `max_len` is rounded up to whole 2 MiB pages of rows.
+    pub fn with_kv_cache(
+        model_dir: &Path,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+        kv_cache: Option<usize>,
     ) -> Result<Self, String> {
         let full_cfg = Config::load(model_dir)?;
         let image_token_id = full_cfg.image_token_id;
@@ -347,9 +374,13 @@ impl Engine {
         let w = Weights::resolve(store.clone(), &cfg)?;
         let stream = Stream::new().map_err(|e| format!("stream: {e}"))?;
         let lt = Lt::new(64).ok_or("cuBLASLt init failed")?;
+        let max_len = if kv_cache.is_some() { StatePool::paged_layout(&cfg, max_len).0 } else { max_len };
         let rope = RopeTable::new(&cfg, &stream, max_len)?;
         let ws = Workspace::new(&cfg, max_tokens, logits_rows)?;
-        let state = StatePool::new(&cfg, slots, max_len)?;
+        let state = match kv_cache {
+            Some(_) => StatePool::new_paged(&cfg, slots, max_len)?,
+            None => StatePool::new(&cfg, slots, max_len)?,
+        };
 
         // Cap the background warmer so it cannot spend memory the state pool
         // and workspace already claimed.
@@ -367,7 +398,8 @@ impl Engine {
         // a reservation.
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
-            let claimed = state.device_bytes() + ws.device_bytes() + margin;
+            // (a pooled KV cache: its whole budget, though it fills on demand)
+            let claimed = state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + margin;
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);
             if budget < store.warmable_bytes() {
@@ -469,7 +501,9 @@ impl Engine {
                     *mw,
                     &cfg,
                     slots,
-                    max_len,
+                    state.max_len,
+                    state.max_groups,
+                    state.paged,
                     max_rows,
                     snap_rows,
                 )?)
@@ -537,6 +571,9 @@ impl Engine {
             recording: false,
             spec_settle: false,
             extra_logits: None,
+            kv_budget: kv_cache,
+            kv_stats: Default::default(),
+            kv_ahead: vec![usize::MAX; slots],
         })
     }
 
@@ -983,6 +1020,10 @@ impl Engine {
             .state
             .alloc_slot(self.eos())
             .ok_or("no free sequence slot")?;
+        // a pooled KV cache: a new sequence starts with at most the first
+        // page of each buffer and layer (what a free slot keeps, see
+        // `kvpool`); the forward maps the rest as it writes
+        self.kv_release(slot, Some(0))?;
         self.state.reset_slot(slot)?;
         // The MTP head keeps its own rows, indexer groups and row counter, so
         // it has to be cleared with the trunk's state or a reused slot would
@@ -1216,6 +1257,14 @@ impl Engine {
                 ));
             }
         }
+        // A pooled KV cache: back the rows this call writes (and the slack
+        // the speculative steps' extra rows use) before anything is queued,
+        // so a graph replay only ever sees mapped pages.
+        if self.state.paged {
+            for g in &groups {
+                self.kv_ensure(g.slot, self.state.seq_len[g.slot] + g.len)?;
+            }
+        }
         if rows.is_empty() {
             return Err("no logits rows requested".into());
         }
@@ -1335,6 +1384,18 @@ impl Engine {
         }
         if !done && self.device_pass(tokens, images, &groups, t, nrows)? {
             return Ok(Vec::new());
+        }
+        // A pooled KV cache: back the next call's rows while this one runs
+        // (mapping does not wait for the GPU), so a chunked prefill does not
+        // pay for its pages on the critical path.  Only after an eager pass
+        // (every prefill chunk past `graph_max_t`), never beside a graph
+        // replay, and only pages no queued kernel addresses.
+        if self.state.paged && !done {
+            let ends: Vec<(usize, usize)> = groups.iter().map(|g| (g.slot, self.state.seq_len[g.slot] + g.len)).collect();
+            for (slot, end) in ends {
+                let len = end - self.state.seq_len[slot];
+                self.kv_map_ahead(slot, end, len)?;
+            }
         }
         self.stream.sync().map_err(|e| format!("sync: {e}"))?;
         // the first pass has its experts: background promotion may take the rest
@@ -2080,7 +2141,8 @@ impl Engine {
 
         // Captures report the first group's cache (verification runs one slot);
         // `st` points at slot 0 of this layer and the slots are contiguous.
-        let per_slot = self.state.max_len * nkv * hd;
+        // (a pooled cache: only the rows that are backed)
+        let per_slot = self.state.kv_rows(self.cap_slot).min(self.state.max_len) * nkv * hd;
         let slot_off = |p: *mut c_void| unsafe { (p as *mut u8).add(self.cap_slot * per_slot * 2) as *mut c_void };
         self.cap(&format!("qsa.{tag}.keys"), slot_off(st.kv_k), per_slot);
         self.cap(&format!("qsa.{tag}.values"), slot_off(st.kv_v), per_slot);

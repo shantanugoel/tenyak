@@ -22,12 +22,12 @@
 
 use std::os::raw::c_void;
 
-use tenyak_cuda::{memset, DeviceBuf, Stream};
+use tenyak_cuda::{memset, DeviceBuf, Stream, VmmRange};
 use tenyak_model::TextConfig;
 
 /// A `[n_layer, slots, ...]` buffer plus the size of one `(layer, slot)` slice.
 pub struct Layered {
-    buf: DeviceBuf,
+    buf: Backing,
     /// Bytes of one `(layer, slot)` slice.
     pub per: usize,
     /// Number of layers in this buffer.
@@ -36,24 +36,197 @@ pub struct Layered {
     slots: usize,
 }
 
+/// Where a [`Layered`] buffer's bytes live.
+enum Backing {
+    /// One `cudaMalloc`, all of it committed (the default).
+    Dense(DeviceBuf),
+    /// A reserved address range whose `(layer, slot)` slices are backed by
+    /// physical memory on demand (the pooled KV cache, `--kv-cache-gb`).
+    Paged(Paged),
+}
+
+/// The pages of a [`Backing::Paged`] buffer.
+struct Paged {
+    range: VmmRange,
+    /// Per `(layer, slot)` slice: its mappings as `(start, len)` within the
+    /// slice, from offset 0 upwards with no gaps, in the order made.
+    maps: std::cell::RefCell<Vec<Vec<(usize, usize)>>>,
+}
+
 impl Layered {
     pub fn new(layers: usize, slots: usize, per: usize, what: &str) -> Result<Self, String> {
         let bytes = layers * slots * per;
         let b = DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))?;
         b.zero().map_err(|e| format!("zero {what}: {e}"))?;
-        Ok(Self { buf: b, per, layers, slots })
+        Ok(Self { buf: Backing::Dense(b), per, layers, slots })
+    }
+
+    /// A buffer with the same layout whose slices take physical memory only
+    /// as [`Layered::commit`] maps it.  `per` must be a multiple of the VMM
+    /// granularity, so each slice starts on a page.
+    pub fn new_paged(layers: usize, slots: usize, per: usize, what: &str) -> Result<Self, String> {
+        let g = VmmRange::granularity();
+        if g == 0 {
+            return Err(format!("{what}: the CUDA virtual memory API is not available"));
+        }
+        if !per.is_multiple_of(g) {
+            return Err(format!("{what}: slice of {per} bytes is not a multiple of the {g}-byte page"));
+        }
+        let bytes = layers * slots * per;
+        let range = VmmRange::reserve(bytes.max(g)).map_err(|e| format!("reserve {what} ({bytes} bytes): cuda {e}"))?;
+        let maps = std::cell::RefCell::new(vec![Vec::new(); layers * slots]);
+        Ok(Self { buf: Backing::Paged(Paged { range, maps }), per, layers, slots })
+    }
+
+    fn base(&self) -> *mut c_void {
+        match &self.buf {
+            Backing::Dense(b) => b.as_ptr(),
+            Backing::Paged(p) => p.range.as_ptr(),
+        }
     }
 
     /// Pointer to `(layer, slot)`'s slice: `base(layer) + slot * per`.
     pub fn at(&self, layer: usize, slot: usize) -> *mut c_void {
         assert!(layer < self.layers, "layer {layer} out of range {}", self.layers);
         assert!(slot < self.slots, "slot {slot} out of range {}", self.slots);
-        unsafe { (self.buf.as_ptr() as *mut u8).add((layer * self.slots + slot) * self.per) as *mut c_void }
+        unsafe { (self.base() as *mut u8).add((layer * self.slots + slot) * self.per) as *mut c_void }
     }
 
+    /// Device bytes held: the whole buffer, or what is mapped of a paged one.
     pub fn bytes(&self) -> usize {
-        self.buf.bytes()
+        match &self.buf {
+            Backing::Dense(b) => b.bytes(),
+            Backing::Paged(p) => p.range.mapped_bytes(),
+        }
     }
+
+    pub fn is_paged(&self) -> bool {
+        matches!(self.buf, Backing::Paged(_))
+    }
+
+    /// Bytes of `slot`'s slices that are backed, summed over layers (a
+    /// dense buffer: all of them).
+    pub fn committed(&self, slot: usize) -> usize {
+        match &self.buf {
+            Backing::Dense(_) => self.layers * self.per,
+            Backing::Paged(p) => {
+                let maps = p.maps.borrow();
+                (0..self.layers).map(|l| top(&maps[l * self.slots + slot])).sum()
+            }
+        }
+    }
+
+    /// The bytes of every layer's slice of `slot` that are backed (the
+    /// smallest over layers; they agree unless a mapping failed half-way).
+    pub fn committed_per_layer(&self, slot: usize) -> usize {
+        match &self.buf {
+            Backing::Dense(_) => self.per,
+            Backing::Paged(p) => {
+                let maps = p.maps.borrow();
+                (0..self.layers).map(|l| top(&maps[l * self.slots + slot])).min().unwrap_or(0)
+            }
+        }
+    }
+
+    /// `want` bytes per layer, rounded up to a page and capped at the slice.
+    fn page_round(&self, want: usize) -> usize {
+        want.next_multiple_of(VmmRange::granularity().max(1)).min(self.per)
+    }
+
+    /// New bytes [`Layered::commit`] of `want` per layer would map for `slot`.
+    pub fn need(&self, slot: usize, want: usize) -> usize {
+        match &self.buf {
+            Backing::Dense(_) => 0,
+            Backing::Paged(p) => {
+                let want = self.page_round(want);
+                let maps = p.maps.borrow();
+                (0..self.layers).map(|l| want.saturating_sub(top(&maps[l * self.slots + slot]))).sum()
+            }
+        }
+    }
+
+    /// Back the first `want` bytes (rounded up to a page) of every layer's
+    /// slice of `slot`; each layer's growth is one new mapping (two for the
+    /// first: the first page alone, then the rest).  Returns the
+    /// bytes mapped.  A dense buffer has nothing to do.
+    pub fn commit(&self, slot: usize, want: usize) -> Result<usize, String> {
+        let Backing::Paged(p) = &self.buf else { return Ok(0) };
+        let want = self.page_round(want);
+        let mut maps = p.maps.borrow_mut();
+        let mut added = 0usize;
+        for l in 0..self.layers {
+            let m = &mut maps[l * self.slots + slot];
+            let mut have = top(m);
+            if have >= want {
+                continue;
+            }
+            let off = (l * self.slots + slot) * self.per;
+            // the first page is a mapping of its own, so that releasing a
+            // finished sequence down to it (a free slot keeps it) can unmap
+            // the rest: a mapping is only ever released whole
+            let g = VmmRange::granularity().max(1);
+            if have == 0 && want > g {
+                p.range.map(off, g).map_err(|e| format!("map {g} bytes: cuda {e}"))?;
+                m.push((0, g));
+                added += g;
+                have = g;
+            }
+            p.range.map(off + have, want - have).map_err(|e| format!("map {} bytes: cuda {e}", want - have))?;
+            m.push((have, want - have));
+            added += want - have;
+        }
+        Ok(added)
+    }
+
+    /// Release `slot`'s mappings that lie wholly at or past `keep` bytes
+    /// (rounded up to a page) in every layer; 0 releases all of them.
+    /// Returns the bytes released.  Nothing may be using them: the caller
+    /// has synchronised the stream.
+    pub fn trim(&self, slot: usize, keep: usize) -> Result<usize, String> {
+        let Backing::Paged(p) = &self.buf else { return Ok(0) };
+        let keep = keep.next_multiple_of(VmmRange::granularity().max(1));
+        let mut maps = p.maps.borrow_mut();
+        let mut freed = 0usize;
+        for l in 0..self.layers {
+            let off = (l * self.slots + slot) * self.per;
+            let m = &mut maps[l * self.slots + slot];
+            while let Some(&(s, n)) = m.last() {
+                if s < keep {
+                    break;
+                }
+                p.range.unmap(off + s, n).map_err(|e| format!("unmap {n} bytes: cuda {e}"))?;
+                m.pop();
+                freed += n;
+            }
+        }
+        Ok(freed)
+    }
+
+    /// Verification only (`kvpoolcheck`'s negative control): replace the
+    /// physical page under byte `at` of layer `layer`'s slice of `slot` with
+    /// a fresh, zeroed one, as a growth step that remapped a live page
+    /// would.  The mapping that covers `at` is released and mapped again.
+    pub fn remap_for_test(&self, layer: usize, slot: usize, at: usize) -> Result<(), String> {
+        let Backing::Paged(p) = &self.buf else { return Err("not a paged buffer".into()) };
+        let maps = p.maps.borrow();
+        let off = (layer * self.slots + slot) * self.per;
+        let &(s, n) = maps[layer * self.slots + slot]
+            .iter()
+            .find(|&&(s, n)| s <= at && at < s + n)
+            .ok_or("no mapping covers that byte")?;
+        p.range.unmap(off + s, n).map_err(|e| format!("unmap: cuda {e}"))?;
+        p.range.map(off + s, n).map_err(|e| format!("map: cuda {e}"))?;
+        // a fresh page's contents are undefined (it may even be the old
+        // physical page); zero it so the control is deterministic
+        let at = unsafe { (p.range.as_ptr() as *mut u8).add(off + s) } as *mut c_void;
+        memset(at, 0, n).map_err(|e| format!("zero: cuda {e}"))?;
+        Ok(())
+    }
+}
+
+/// End of the last mapping of one slice (they are contiguous from 0).
+fn top(m: &[(usize, usize)]) -> usize {
+    m.last().map_or(0, |&(s, n)| s + n)
 }
 
 /// The per-layer state the QSA kernels read and write.
@@ -119,11 +292,49 @@ pub struct StatePool {
     pub max_groups: usize,
     /// `indexer_compress_ratio`: tokens per pooled indexer key.
     pub ratio: usize,
+    /// The KV rows and pooled indexer keys are paged (`--kv-cache-gb`):
+    /// backed on demand, see [`StatePool::new_paged`].
+    pub paged: bool,
 }
+
+/// Rows a paged slot is committed past the end of the rows it is about to
+/// write: the speculative steps' draft and verify rows (at most
+/// `SPEC_MAX_K + 1`) and the MTP head's draft rows fall inside it, so one
+/// growth check per step covers everything the step writes.
+pub const KV_PAD: usize = 128;
 
 
 impl StatePool {
     pub fn new(cfg: &TextConfig, slots: usize, max_len: usize) -> Result<Self, String> {
+        let max_groups = max_len.div_ceil(cfg.indexer_compress_ratio) + 1;
+        Self::build(cfg, slots, max_len, max_groups, false)
+    }
+
+    /// The layout of a paged pool for `max_len`: `max_len` and `max_groups`
+    /// rounded up so that one slot's KV rows and its pooled keys are whole
+    /// pages (2 MiB on GB10: 2048 rows, 8192 groups), which is what lets each
+    /// slice be mapped on its own.  The kernels take both as the per-slot
+    /// stride, so nothing else changes.
+    pub fn paged_layout(cfg: &TextConfig, max_len: usize) -> (usize, usize) {
+        let g = VmmRange::granularity().max(1);
+        let row = cfg.num_key_value_heads * cfg.head_dim() * 2;
+        let group = cfg.indexer_head_dim * 2;
+        let unit = |b: usize| g / gcd(g, b.max(1));
+        let len = max_len.next_multiple_of(unit(row));
+        let groups = (len.div_ceil(cfg.indexer_compress_ratio) + 1).next_multiple_of(unit(group));
+        (len, groups)
+    }
+
+    /// A pool whose KV rows and pooled indexer keys (the per-token part) are
+    /// reserved address space, backed page by page as [`StatePool::kv_commit`]
+    /// asks, at [`StatePool::paged_layout`]'s `max_len`.  Everything else is
+    /// allocated for every slot as in [`StatePool::new`].
+    pub fn new_paged(cfg: &TextConfig, slots: usize, max_len: usize) -> Result<Self, String> {
+        let (len, groups) = Self::paged_layout(cfg, max_len);
+        Self::build(cfg, slots, len, groups, true)
+    }
+
+    fn build(cfg: &TextConfig, slots: usize, max_len: usize, max_groups: usize, paged: bool) -> Result<Self, String> {
         let n_linear = (0..cfg.num_hidden_layers).filter(|&l| !cfg.is_full_attention(l)).count();
         let n_full = cfg.num_hidden_layers - n_linear;
         let n_ple = cfg.ple_layer_ids.len();
@@ -135,8 +346,8 @@ impl StatePool {
         let nkv = cfg.num_key_value_heads;
         let hd = cfg.head_dim();
         let ratio = cfg.indexer_compress_ratio;
-        let max_groups = max_len.div_ceil(ratio) + 1;
         let idx_dim = cfg.indexer_head_dim;
+        let positional = if paged { Layered::new_paged } else { Layered::new };
 
         let hdim = cfg.hc_count * cfg.hidden_size;
         let ple_state = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
@@ -153,9 +364,9 @@ impl StatePool {
                 conv_dim * (cfg.linear_conv_kernel_dim - 1) * 2,
                 "gdn_conv",
             )?,
-            kv_k: Layered::new(n_full, slots, max_len * nkv * hd * 2, "kv_k")?,
-            kv_v: Layered::new(n_full, slots, max_len * nkv * hd * 2, "kv_v")?,
-            idx_k: Layered::new(n_full, slots, max_groups * idx_dim * 2, "idx_k")?,
+            kv_k: positional(n_full, slots, max_len * nkv * hd * 2, "kv_k")?,
+            kv_v: positional(n_full, slots, max_len * nkv * hd * 2, "kv_v")?,
+            idx_k: positional(n_full, slots, max_groups * idx_dim * 2, "idx_k")?,
             idx_tail: Layered::new(n_full, slots, ratio * idx_dim * 2, "idx_tail")?,
             idx_tail_pos: Layered::new(n_full, slots, ratio * 4, "idx_tail_pos")?,
             idx_tail_len: Layered::new(n_full, slots, 4, "idx_tail_len")?,
@@ -170,7 +381,77 @@ impl StatePool {
             n_ple,
             max_groups,
             ratio,
+            paged,
         })
+    }
+
+    // ---- the paged KV cache ---------------------------------------------
+
+    /// Per-layer bytes `slot` must have backed to write rows below `end`:
+    /// `(KV rows, pooled keys)`, with [`KV_PAD`] rows of slack.
+    fn kv_want(&self, end: usize) -> (usize, usize) {
+        let rows = (end + KV_PAD).min(self.max_len);
+        let row = self.kv_k.per / self.max_len.max(1);
+        let group = self.idx_k.per / self.max_groups.max(1);
+        (rows * row, (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * group)
+    }
+
+    /// Bytes [`StatePool::kv_commit`] of `end` would map for `slot` (0 when
+    /// not paged).
+    pub fn kv_need(&self, slot: usize, end: usize) -> usize {
+        let (kv, idx) = self.kv_want(end);
+        self.kv_k.need(slot, kv) + self.kv_v.need(slot, kv) + self.idx_k.need(slot, idx)
+    }
+
+    /// Back `slot`'s KV rows and pooled keys for rows below `end` (plus the
+    /// slack), in every layer.  Returns the bytes mapped.
+    pub fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> {
+        let (kv, idx) = self.kv_want(end);
+        Ok(self.kv_k.commit(slot, kv)? + self.kv_v.commit(slot, kv)? + self.idx_k.commit(slot, idx)?)
+    }
+
+    /// Release `slot`'s pages past those rows below `keep` need (`None`:
+    /// all of them).  The stream must be idle.  Returns the bytes released.
+    pub fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
+        let (kv, idx) = keep.map_or((0, 0), |e| self.kv_want(e));
+        Ok(self.kv_k.trim(slot, kv)? + self.kv_v.trim(slot, kv)? + self.idx_k.trim(slot, idx)?)
+    }
+
+    /// Bytes of `slot`'s KV rows and pooled keys that are backed.
+    pub fn kv_committed(&self, slot: usize) -> usize {
+        self.kv_k.committed(slot) + self.kv_v.committed(slot) + self.idx_k.committed(slot)
+    }
+
+    /// Rows of `slot` that may be written and read (everything when not
+    /// paged).
+    pub fn kv_rows(&self, slot: usize) -> usize {
+        if !self.paged {
+            return self.max_len;
+        }
+        let row = self.kv_k.per / self.max_len.max(1);
+        let group = self.idx_k.per / self.max_groups.max(1);
+        let kv = self.kv_k.committed_per_layer(slot).min(self.kv_v.committed_per_layer(slot)) / row.max(1);
+        let groups = self.idx_k.committed_per_layer(slot) / group.max(1);
+        kv.min(groups.saturating_sub(1) * self.ratio)
+    }
+
+    /// Bytes [`StatePool::kv_commit`] would map for a slot that has nothing
+    /// backed, to write rows below `end`.
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.paged {
+            return 0;
+        }
+        let (kv, idx) = self.kv_want(end);
+        let g = VmmRange::granularity().max(1);
+        let r = |b: usize, per: usize| b.next_multiple_of(g).min(per);
+        self.n_full * (2 * r(kv, self.kv_k.per) + r(idx, self.idx_k.per))
+    }
+
+    /// Verification only: see [`Layered::remap_for_test`] (KV keys of
+    /// sparse-attention layer `qi`, the page under row `row`).
+    pub fn kv_remap_for_test(&self, qi: usize, slot: usize, row: usize) -> Result<(), String> {
+        let rb = self.kv_k.per / self.max_len.max(1);
+        self.kv_k.remap_for_test(qi, slot, row * rb)
     }
 
     // ---- per-(layer, slot) pointers ------------------------------------
@@ -287,7 +568,7 @@ impl StatePool {
 
     /// Device bytes held by the pool.
     pub fn device_bytes(&self) -> usize {
-        self.layered().iter().map(|l| l.buf.bytes()).sum::<usize>() + self.kv_len.buf.bytes()
+        self.layered().iter().map(|l| l.bytes()).sum::<usize>() + self.kv_len.bytes()
     }
 
     /// Bytes one sequence costs, split into the fixed part and the per-token part.
@@ -354,9 +635,11 @@ impl StatePool {
                 continue;
             }
             let value = if reset_poison(POSITIONAL.contains(&i)) { 0xFF } else { 0 };
+            // (a paged buffer: the pages it has)
+            let n = l.committed_per_layer(slot);
             for layer in 0..l.layers {
                 let p = l.at(layer, slot);
-                memset(p, value, l.per).map_err(|e| format!("reset slot {slot}: {e}"))?;
+                memset(p, value, n).map_err(|e| format!("reset slot {slot}: {e}"))?;
             }
         }
         for layer in 0..self.kv_len.layers {
@@ -599,4 +882,8 @@ impl StateSnapshot {
         }
         Ok(())
     }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
 }

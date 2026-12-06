@@ -69,6 +69,9 @@ pub struct EngineConfig {
     pub slots: usize,
     pub max_len: usize,
     pub prefill_chunk: usize,
+    /// `--kv-cache-gb`: one KV budget of this many bytes shared by the slots,
+    /// backed on demand; `None`: `slots x max_len` allocated up front.
+    pub kv_cache: Option<usize>,
     /// Build the vision tower, for this many patches at most.
     pub vision_max_patches: Option<usize>,
     /// The prefix cache with this many snapshots per slot; `None`: off.
@@ -99,6 +102,14 @@ pub struct EngineInfo {
     /// Device bytes of one prefix-cache snapshot and of the whole pool.
     pub prefix_snapshot_bytes: usize,
     pub prefix_pool_bytes: usize,
+    /// The pooled KV cache's budget (`None`: dense), and the device bytes
+    /// of the per-slot state allocated up front (all of it when dense; the
+    /// recurrent state and indexer tails when pooled).
+    pub kv_budget: Option<usize>,
+    pub state_bytes: usize,
+    /// Bytes one slot's KV and pooled keys (trunk and MTP head) take at
+    /// `max_len`.
+    pub kv_slot_max_bytes: usize,
 }
 
 /// Counters the HTTP layer reads without locking anything.
@@ -124,6 +135,13 @@ pub struct WorkerStats {
     pub prefix_copies: AtomicU64,
     pub prefix_copied_tokens: AtomicU64,
     pub prefix_waits: AtomicU64,
+    /// Pooled KV cache: bytes backed in all, and for running requests;
+    /// preemptions, idle slots evicted, requests ended for lack of room.
+    pub kv_used: AtomicUsize,
+    pub kv_running: AtomicUsize,
+    pub kv_preemptions: AtomicU64,
+    pub kv_evictions: AtomicU64,
+    pub kv_unfit: AtomicU64,
     /// What `/metrics` exports.
     pub metrics: Metrics,
 }
@@ -145,6 +163,11 @@ impl WorkerStats {
             prefix_copies: AtomicU64::new(0),
             prefix_copied_tokens: AtomicU64::new(0),
             prefix_waits: AtomicU64::new(0),
+            kv_used: AtomicUsize::new(0),
+            kv_running: AtomicUsize::new(0),
+            kv_preemptions: AtomicU64::new(0),
+            kv_evictions: AtomicU64::new(0),
+            kv_unfit: AtomicU64::new(0),
             metrics: Metrics::new(max_len),
         }
     }
@@ -277,7 +300,7 @@ pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, Str
 }
 
 fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
-    let mut engine = Engine::new(
+    let mut engine = Engine::with_kv_cache(
         &cfg.model_dir,
         cfg.row_budget,
         cfg.slots,
@@ -285,6 +308,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         // a speculative step verifies up to SPEC_MAX_K + 1 rows of one slot,
         // or SPEC_MAX_ROWS over several
         cfg.slots.max(tenyak_engine::scheduler::SPEC_MAX_K + 1).max(tenyak_engine::scheduler::SPEC_MAX_ROWS),
+        cfg.kv_cache,
     )?;
     if let Some(patches) = cfg.vision_max_patches {
         engine.enable_vision(patches)?;
@@ -301,6 +325,9 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         prefix_checkpoints: cfg.prefix_checkpoints,
         prefix_snapshot_bytes: 0,
         prefix_pool_bytes: 0,
+        kv_budget: engine.kv_budget(),
+        state_bytes: engine.state.device_bytes() + engine.mtp.as_ref().map_or(0, |m| m.state.device_bytes()),
+        kv_slot_max_bytes: engine.kv_fresh(engine.state.max_len),
     };
     let mut sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
     if let Some(n) = cfg.prefix_checkpoints {
@@ -564,7 +591,23 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
     m.running.set(running as f64);
     m.waiting.set(waiting as f64);
     let st = &sched.engine().state;
-    m.kv_usage.set(sched.kv_tokens() as f64 / (st.slots * st.max_len).max(1) as f64);
+    match sched.engine().kv_budget() {
+        Some(budget) => {
+            let (used, running) = (sched.engine().kv_used(), sched.kv_running_bytes());
+            let b = budget.max(1) as f64;
+            m.kv_usage.set(running as f64 / b);
+            m.kv_cached.set(used.saturating_sub(running) as f64 / b);
+            stats.kv_used.store(used, Ordering::Relaxed);
+            stats.kv_running.store(running, Ordering::Relaxed);
+            let k = sched.kv_counts();
+            stats.kv_preemptions.store(k.preemptions, Ordering::Relaxed);
+            stats.kv_evictions.store(k.evictions, Ordering::Relaxed);
+            stats.kv_unfit.store(k.unfit, Ordering::Relaxed);
+            m.preemptions.store(k.preemptions, Ordering::Relaxed);
+            m.kv_evictions.store(k.evictions, Ordering::Relaxed);
+        }
+        None => m.kv_usage.set(sched.kv_tokens() as f64 / (st.slots * st.max_len).max(1) as f64),
+    }
     let spec = sched.spec_counts();
     m.spec_drafts.store(spec.drafts, Ordering::Relaxed);
     m.spec_draft_tokens.store(spec.draft_tokens, Ordering::Relaxed);

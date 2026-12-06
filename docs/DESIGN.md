@@ -630,6 +630,126 @@ matcher over the committed token.
   positions live in the slot's spans), so a prompt with images or video is
   submitted as `n` requests.
 
+### 5.6 Pooled KV cache (`kvpool.rs`, `state.rs`, `scheduler.rs`)
+
+`--kv-cache-gb G` (`Engine::with_kv_cache`; `TENYAK_KV_CACHE_GB` for
+benches and checks) replaces the `slots x max_len` reservation with one
+budget of G GiB for the trunk's QSA KV rows and pooled indexer keys and the
+MTP head's, backed as the slots use it.  Without it nothing changes: the
+same `cudaMalloc` layout, allocated up front.
+
+* **Layout: virtual, not paged.**  vLLM and SGLang page the KV and give the
+  kernels a block table.  Here each `(buffer, layer, slot)` slice keeps its
+  place in one reserved address range (`cuMemAddressReserve`), at the dense
+  layout's offsets (`base(layer) + slot * per`), and only its first rows are
+  backed by physical memory (`cuMemCreate` + `cuMemMap`, the entry points
+  the expert store already looks up by version).  So `k_qsa_attn`, the
+  indexer scorer and top-k, the KV and pooled-key writes, the MTP head and
+  every captured CUDA graph address exactly the pointers they did; the
+  kernels are untouched.  The only layout change: `max_len` is rounded up to
+  whole 2 MiB pages of KV rows (2048 rows) and `max_groups` (the pooled keys'
+  per-slot stride and the indexer scores' row width) to whole pages of keys
+  (8192 groups), so each slice starts on a page.  At 128k that is
+  32769 -> 40960 groups: the indexer's score workspace grows by 64 MiB at a
+  2048-row budget.
+* **Growth.**  Before a forward is queued (`forward_impl_inner`, on the
+  host, outside any capture or replay) each slot in the call is backed up to
+  the rows the call writes plus `KV_PAD` (128) rows, rounded up to a page:
+  one new mapping per buffer and layer (33 for trunk + head), only when the
+  slot crosses a page.  The slack covers everything a step writes past its
+  rows: a verify's `k + 1` rows and the MTP head's draft rows (the head's
+  layer refuses a row that is not backed rather than fault).  Graph replays
+  stay valid because the addresses never move; a page mapped later under a
+  captured pointer is simply there when the replay reads it.  Copies between
+  slots (prefix-cache hits, `n > 1` forks) back the destination first.
+* **Mapping ahead.**  Mapping costs ~45 µs per MiB on the host
+  (`cuMemCreate` ~33, `cuMemSetAccess` 7-20; measured on GB10), ~1 µs per
+  token of context, which on a prefill is 0.5-1% (64k: -0.8% in a first
+  A/B).  It does not wait for the GPU, so after an eager pass (every
+  prefill chunk; never beside a graph replay) the call maps the pages of a
+  next call of its own size while its kernels run, within what the slot
+  may take (`Engine::set_kv_ahead`: the scheduler allows a prefill its
+  reserved prompt, a decoder nothing).  Only the first chunk's pages are
+  mapped on the critical path.
+* **Release.**  A mapping is released whole (`cuMemUnmap` cannot split
+  one), and only after the engine's stream and the legacy default stream
+  (where slot resets' `cudaMemset` run) are idle: nothing queued may touch
+  the page.  A slot's first page in each buffer and layer is a mapping of
+  its own, the rest one mapping per growth step.  A slot's pages go when
+  its request ends without the prefix cache (all but that first page,
+  which the free slot keeps for its next request until the room is needed:
+  a short request then maps nothing), when an idle slot is evicted, when a
+  request is preempted, and, at admission, the mappings wholly past what the
+  new prompt needs.
+* **Cost.**  See `docs/BENCH.md` "Pooled KV cache" for the A/B.  Pages are 2 MiB
+  per buffer and layer, so the smallest sequence holds 33 pages (66 MiB: the
+  10 layers' pooled keys alone take a page each for the first 32k tokens);
+  a 4k-token chat with 256 generated tokens holds 3 KV pages per buffer
+  and layer, 154 MiB against the 96 MiB its rows take.
+* **What stays per slot.**  The DeltaNet recurrence and conv states, PLE
+  conv, indexer tails and counters, the head's bookkeeping (61.6 MiB a slot)
+  are allocated for every slot, so slots are cheap but not free: 32 slots
+  are 1.9 GiB.
+
+Policy (the scheduler; module docs "The pooled KV cache"):
+
+* **Admission by budget.**  A request is admitted when its whole prompt
+  and its first decode step fit, counting what earlier prefills reserved
+  and have not mapped yet, after releasing idle slots' cached state (least
+  recently used first, the slots its own prompt could resume from last);
+  otherwise it waits at the head of the queue.  Without the first step a
+  resumed request was admitted only to be preempted again at its next step
+  (18 preemptions instead of 3 in `kvpoolcheck`'s budget phase).  A prompt larger than the whole budget is refused
+  at submit (a 400 from `tenyak-serve`).
+* **Growth before admission.**  Every step first backs what the decoding
+  sequences may write in it (their next `SPEC_MAX_K + 1` rows), keeping the
+  prefills' reservations.  When that does not fit after evicting idle
+  slots, the youngest running request is **preempted** and queued again at
+  the head of the queue: its pages are released and, when it fits again, it
+  prefills its prompt plus the tokens it had generated (vLLM's recompute
+  preemption) and decodes on from its last token, its hooks (sampler,
+  grammar, stream) none the wiser.  Recompute was chosen over saving a
+  snapshot and the KV: the snapshot would be another 61.6 MiB to keep, and
+  the KV rows are the memory being reclaimed.  The cost is that output after
+  a resume is computed from prefilled rows and is not bit-identical to an
+  uninterrupted run (the `--prefill-chunk` class of difference).  A request
+  with images is never preempted (its embeddings are not kept), and a lone
+  request that cannot grow ends with `length`.
+* **The prefix cache lives in the free pages.**  An idle slot keeps its pages
+  as cached state (`--kv-cache-gb` counts them) until admission or growth
+  needs them; evicting a slot drops its live end and the snapshots no other
+  slot holds.  Choices of an `n > 1` request still waiting for their fork
+  keep the rows of the slots they need until last.
+* **Visible.**  The startup log prints the budget and how many full-length
+  slots it would hold; `/health` has `kv_cache` (budget, used, running,
+  preemptions, evictions, unfit); `vllm:kv_cache_usage_perc` is the budget's
+  share held by running requests, `tenyak:kv_cache_cached_perc` the share
+  held by idle cached slots, and `vllm:num_preemptions_total` and
+  `tenyak:kv_cache_evictions_total` count; `memplan --kv-cache-gb G` plans it.
+
+**Not the default.**  The speed is the same within noise (`docs/BENCH.md`;
+one stream's first token on a short prompt +2-3 ms), but the behaviour is
+not: a
+request can wait for memory with slots free, can be preempted, `max_len` is
+rounded to a page, and the budget is a decision only the operator can make
+(how much of the box KV gets versus slots).  Without the flag the reservation
+keeps its old guarantee: every admitted request can reach `max_len`.
+
+**Exactness.**  `kvpoolcheck` holds a sequence grown page by page (one
+growth step per page, prefill in 512-row chunks then decode) bit-identical,
+every call's logits, to the same sequence on the dense layout, with a
+control that swaps a live page for a zeroed one; then two requests through
+the scheduler with MTP speculation, every sampled row; then a budget that
+forces preemption and eviction.  The scheduler checks
+(`prefixcheck`, `forkcheck`, `schedcheck`) also pass with
+`TENYAK_KV_CACHE_GB` set.
+
+Also changed with this: a multi-sequence speculative step runs only while
+there are fewer sequences than its row cap (16).  At 16+ every row went to
+the sequences' own tokens, so the step drafted nothing yet still snapshotted
+every sequence (61.6 MiB each in `snap_buf`, 2 GiB at 32); those steps are
+now plain decode steps, which compute the same rows.
+
 ## 6. Correctness oracle
 
 The upstream `transformers` implementation *is* the spec, so:

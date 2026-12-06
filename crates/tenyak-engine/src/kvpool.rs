@@ -1,0 +1,220 @@
+//! The pooled KV cache (`--kv-cache-gb`): one physical budget shared by every
+//! slot's KV rows and pooled indexer keys (the trunk's and the MTP head's),
+//! committed on demand instead of `slots x max_len` up front.
+//!
+//! Each slot keeps its KV contiguous in *virtual* address space, at the same
+//! offsets as the dense layout (`base(layer) + slot * per`), so the kernels,
+//! the MTP head and the captured CUDA graphs address exactly the pointers they
+//! always did.  What changes is that the address range is reserved
+//! (`cuMemAddressReserve`) and each `(layer, slot)` slice is backed by
+//! physical pages (`cuMemCreate` + `cuMemMap`) only up to the rows the slot
+//! has used, plus [`crate::state::KV_PAD`] rows of slack, rounded up to the
+//! 2 MiB page: one mapping per buffer and layer each time a slot grows.  A
+//! graph replay never maps anything; the mapping happens on the host before
+//! the forward is queued, and the pointers a graph baked in never move.
+//!
+//! After an eager pass (a prefill chunk) the call also maps the pages a next
+//! call of its size will need while its kernels run (within
+//! [`Engine::set_kv_ahead`]), so only a sequence's first call maps on the
+//! critical path; and a sequence started in a free slot keeps the first page
+//! of each buffer and layer the slot already had.
+//!
+//! The engine only maps what a call needs (and refuses with an error past
+//! the budget); deciding what to give up when the budget is short (an idle
+//! slot's cached state, or a running sequence) is the scheduler's job (see
+//! [`crate::scheduler`], "The pooled KV cache").  The recurrent state stays
+//! allocated per slot.  See `docs/DESIGN.md` §5.6.
+
+use crate::forward::Engine;
+
+/// `TENYAK_KV_CACHE_GB`: the pooled KV cache's budget for an engine built with
+/// [`Engine::new`] (benches and checks); `None` when unset or 0.
+pub fn kv_cache_env() -> Result<Option<usize>, String> {
+    match std::env::var("TENYAK_KV_CACHE_GB") {
+        Err(_) => Ok(None),
+        Ok(v) => {
+            let gb: f64 = v.trim().parse().map_err(|_| format!("TENYAK_KV_CACHE_GB: not a number: {v:?}"))?;
+            Ok(gib_bytes(gb))
+        }
+    }
+}
+
+/// `gb` GiB in bytes; `None` for 0 (the dense layout).
+pub fn gib_bytes(gb: f64) -> Option<usize> {
+    (gb > 0.0 && gb.is_finite()).then_some((gb * (1u64 << 30) as f64) as usize)
+}
+
+/// What the pool has done, for logs and checks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvStats {
+    /// Growth steps (one per slot per call that needed pages) and the
+    /// mappings they made.
+    pub grows: u64,
+    pub mapped_bytes: u64,
+    /// Host time spent mapping.
+    pub map_ns: u64,
+    /// Releases (a slot freed, trimmed or evicted) and bytes released.
+    pub releases: u64,
+    pub released_bytes: u64,
+}
+
+impl Engine {
+    /// The pooled KV cache's budget in bytes, `None` for the dense layout.
+    pub fn kv_budget(&self) -> Option<usize> {
+        self.kv_budget
+    }
+
+    /// Change a pooled KV cache's budget (checks: a budget sized from
+    /// [`Engine::kv_fresh`] once the engine exists).  It does not release
+    /// anything: a budget below [`Engine::kv_used`] only stops growth.
+    pub fn set_kv_budget(&mut self, bytes: usize) -> Result<(), String> {
+        if !self.state.paged {
+            return Err("the KV cache is not pooled".into());
+        }
+        self.kv_budget = Some(bytes);
+        Ok(())
+    }
+
+    /// Bytes of KV rows and pooled keys backed for `slot` (trunk and head).
+    pub fn kv_slot_bytes(&self, slot: usize) -> usize {
+        if !self.state.paged {
+            return 0;
+        }
+        self.state.kv_committed(slot) + self.mtp.as_ref().map_or(0, |m| m.state.kv_committed(slot))
+    }
+
+    /// Bytes backed over every slot (0 for the dense layout).
+    pub fn kv_used(&self) -> usize {
+        (0..self.state.slots).map(|s| self.kv_slot_bytes(s)).sum()
+    }
+
+    /// Budget left (0 for the dense layout).
+    pub fn kv_free(&self) -> usize {
+        self.kv_budget.map_or(0, |b| b.saturating_sub(self.kv_used()))
+    }
+
+    /// Bytes [`Engine::kv_ensure`] of `end` would map for `slot`.
+    pub fn kv_need(&self, slot: usize, end: usize) -> usize {
+        if !self.state.paged {
+            return 0;
+        }
+        self.state.kv_need(slot, end) + self.mtp.as_ref().map_or(0, |m| m.state.kv_need(slot, end))
+    }
+
+    /// Bytes a slot with nothing backed needs to write rows below `end`.
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.state.paged {
+            return 0;
+        }
+        let end = end.min(self.state.max_len);
+        self.state.kv_fresh(end) + self.mtp.as_ref().map_or(0, |m| m.state.kv_fresh(end))
+    }
+
+    /// Rows of `slot` that are backed in the trunk and the head alike.
+    pub fn kv_rows(&self, slot: usize) -> usize {
+        let t = self.state.kv_rows(slot);
+        self.mtp.as_ref().map_or(t, |m| t.min(m.state.kv_rows(slot)))
+    }
+
+    /// Back `slot`'s KV rows and pooled keys (trunk and MTP head) for every
+    /// row below `end`, plus the slack.  Fails, mapping nothing, when the
+    /// budget does not cover it.  A no-op for the dense layout and when the
+    /// pages are already there (the common case: one comparison per layer).
+    pub fn kv_ensure(&mut self, slot: usize, end: usize) -> Result<(), String> {
+        let Some(budget) = self.kv_budget else { return Ok(()) };
+        let need = self.kv_need(slot, end);
+        if need == 0 {
+            return Ok(());
+        }
+        let used = self.kv_used();
+        if used + need > budget {
+            return Err(format!(
+                "KV cache budget exhausted: slot {slot} needs {:.1} MiB more for {end} rows, {:.1} of {:.1} MiB are in use",
+                need as f64 / 1048576.0,
+                used as f64 / 1048576.0,
+                budget as f64 / 1048576.0
+            ));
+        }
+        let t0 = std::time::Instant::now();
+        let mut added = self.state.kv_commit(slot, end)?;
+        if let Some(m) = self.mtp.as_ref() {
+            added += m.state.kv_commit(slot, end)?;
+        }
+        let s = &mut self.kv_stats;
+        s.grows += 1;
+        s.mapped_bytes += added as u64;
+        s.map_ns += t0.elapsed().as_nanos() as u64;
+        Ok(())
+    }
+
+    /// Release `slot`'s pages beyond what rows below `keep` need (`None`:
+    /// all of them).  Waits for the stream first: a page may not be unmapped
+    /// while a queued kernel or copy can still touch it.  Returns the bytes
+    /// released.
+    pub fn kv_release(&mut self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
+        if !self.state.paged {
+            return Ok(0);
+        }
+        // nothing past what `keep` needs (or nothing at all): no sync
+        let held = self.kv_slot_bytes(slot);
+        if held == 0 || keep.is_some_and(|e| held <= self.kv_fresh(e)) {
+            return Ok(0);
+        }
+        self.kv_quiesce()?;
+        let mut freed = self.state.kv_trim(slot, keep)?;
+        if let Some(m) = self.mtp.as_ref() {
+            freed += m.state.kv_trim(slot, keep)?;
+        }
+        if freed > 0 {
+            self.kv_stats.releases += 1;
+            self.kv_stats.released_bytes += freed as u64;
+        }
+        Ok(freed)
+    }
+
+    /// Wait until nothing queued can touch a page: the engine's stream, and
+    /// the legacy default stream that slot resets (`cudaMemset`) and host
+    /// copies use, which a blocking stream's sync does not cover.
+    fn kv_quiesce(&self) -> Result<(), String> {
+        self.stream.sync().map_err(|e| format!("kv release: sync: cuda {e}"))?;
+        tenyak_cuda::legacy_sync().map_err(|e| format!("kv release: sync: cuda {e}"))
+    }
+
+    /// Let calls on `slot` back pages ahead of the rows they write, up to
+    /// row `rows` (default: unbounded, i.e. `max_len` and the free budget):
+    /// each call then maps the pages of a next call of its size while its
+    /// kernels run.  The scheduler bounds it by what it has reserved for the
+    /// slot (a prefill's prompt; nothing past a decoder's next step), so
+    /// mapping ahead never takes budget it promised elsewhere.
+    pub fn set_kv_ahead(&mut self, slot: usize, rows: usize) {
+        if let Some(a) = self.kv_ahead.get_mut(slot) {
+            *a = rows;
+        }
+    }
+
+    /// Back `slot` for rows below `end + len` (capped by
+    /// [`Engine::set_kv_ahead`]) if the budget has room, else nothing.
+    pub(crate) fn kv_map_ahead(&mut self, slot: usize, end: usize, len: usize) -> Result<(), String> {
+        let want = end.saturating_add(len).min(self.kv_ahead[slot]).min(self.state.max_len);
+        if want <= end {
+            return Ok(());
+        }
+        let need = self.kv_need(slot, want);
+        if need == 0 || need > self.kv_free() {
+            return Ok(());
+        }
+        self.kv_ensure(slot, want)
+    }
+
+    pub fn kv_stats(&self) -> KvStats {
+        self.kv_stats
+    }
+
+    /// Verification only (`kvpoolcheck`): swap the physical page under row
+    /// `row` of `slot`'s keys in the first sparse-attention layer for a fresh
+    /// one, as a growth step that remapped a live page would.
+    pub fn kv_remap_for_test(&mut self, slot: usize, row: usize) -> Result<(), String> {
+        self.kv_quiesce()?;
+        self.state.kv_remap_for_test(0, slot, row)
+    }
+}

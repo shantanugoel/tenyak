@@ -12,6 +12,19 @@
 //! each request's output to `DIR/<n>.out`; `--cmp DIR` reports, per request,
 //! whether it is identical to the saved one.  The batch runs `--repeat` times
 //! (default 2) on one engine; pass 1 warms the weights from disk.
+//!
+//! Many sequences in a pooled KV cache (`--kv-cache-gb`):
+//!
+//! ```text
+//! ./target/release/multibench M --synth 32:4096:refdata/prompts/prompt-16k.txt --decode 256 \
+//!     --slots 32 --max-len 131072 --kv-cache-gb 8 --budget 4096
+//! ```
+//!
+//! `--synth N:LEN:FILE` makes N prompts of LEN tokens from windows of FILE
+//! at evenly spaced offsets; `--slots` (default: one per prompt) and
+//! `--max-len` (default: the longest prompt plus `--decode`) size the
+//! engine; `--kv-cache-gb G` pools the KV cache in G GiB.  The report then
+//! adds the memory the state took and what the pool did.
 
 use std::path::Path;
 use std::time::Instant;
@@ -38,8 +51,22 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let files: Vec<String> = arg(&args, "--prompts").expect("--prompts").split(',').map(|s| s.to_string()).collect();
-    let mut prompts: Vec<Vec<u32>> = files.iter().map(|f| read_ids(f)).collect();
+    let (files, mut prompts): (Vec<String>, Vec<Vec<u32>>) = match arg(&args, "--synth") {
+        Some(spec) => {
+            let parts: Vec<&str> = spec.splitn(3, ':').collect();
+            let (n, len): (usize, usize) = (parts[0].parse().expect("--synth N"), parts[1].parse().expect("--synth LEN"));
+            let src = read_ids(parts[2]);
+            assert!(src.len() >= len, "--synth: {} has {} ids, fewer than {len}", parts[2], src.len());
+            let stride = (src.len() - len) / n.max(1);
+            let ps = (0..n).map(|k| src[k * stride..k * stride + len].to_vec()).collect();
+            ((0..n).map(|k| format!("{}@{}", parts[2], k * stride)).collect(), ps)
+        }
+        None => {
+            let files: Vec<String> = arg(&args, "--prompts").expect("--prompts").split(',').map(|s| s.to_string()).collect();
+            let prompts = files.iter().map(|f| read_ids(f)).collect();
+            (files, prompts)
+        }
+    };
     if let Some(n) = arg(&args, "--len").and_then(|v| v.parse::<usize>().ok()) {
         for p in &mut prompts {
             p.truncate(n);
@@ -52,9 +79,15 @@ fn main() {
     let budget: usize = arg(&args, "--budget")
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| prompts.iter().map(|p| p.len()).sum::<usize>().max(SPEC_MAX_ROWS).max(n));
-    let max_len = longest + decode + 16;
+    let max_len = arg(&args, "--max-len").and_then(|v| v.parse().ok()).unwrap_or(longest + decode + 16);
+    let slots: usize = arg(&args, "--slots").and_then(|v| v.parse().ok()).unwrap_or(n);
+    let kv = match arg(&args, "--kv-cache-gb") {
+        Some(g) => tenyak_engine::kvpool::gib_bytes(g.parse().expect("--kv-cache-gb")),
+        None => tenyak_engine::kvpool::kv_cache_env().expect("TENYAK_KV_CACHE_GB"),
+    };
 
-    let mut engine = Engine::new(dir, budget, n, max_len, n.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
+    let mut engine = Engine::with_kv_cache(dir, budget, slots, max_len, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS), kv).expect("engine");
+    let state_bytes = engine.state.device_bytes() + engine.mtp.as_ref().map_or(0, |m| m.state.device_bytes());
     engine.enable_dflash_from_env().expect("dflash");
     let mut sched = Scheduler::new(engine, budget, budget).expect("scheduler");
     println!(
@@ -74,8 +107,12 @@ fn main() {
         let mut emitted = 0usize;
         let mut steps = 0usize;
         let mut started = 0usize;
+        let mut kv_peak = 0usize;
+        let mut live_peak = 0usize;
         while !sched.is_idle() {
             let r = sched.step().expect("step");
+            kv_peak = kv_peak.max(sched.engine().kv_used());
+            live_peak = live_peak.max(sched.running());
             if t_dec.is_some() {
                 emitted += r.emitted.len();
                 steps += 1;
@@ -104,6 +141,27 @@ fn main() {
             r1 - r0,
             a1 - a0,
         );
+        if let Some(b) = sched.engine().kv_budget() {
+            let g = |x: usize| x as f64 / (1u64 << 30) as f64;
+            let k = sched.kv_counts();
+            let st = sched.engine().kv_stats();
+            println!(
+                "  pooled KV: peak {:.2} of {:.2} GiB, {live_peak} sequences at once; per-slot state {:.2} GiB; peak total {:.2} GiB; \
+                 {} growth steps ({:.1} ms mapping), {} releases, {} preemptions, {} evictions, {} unfit",
+                g(kv_peak),
+                g(b),
+                g(state_bytes),
+                g(state_bytes + kv_peak),
+                st.grows,
+                st.map_ns as f64 / 1e6,
+                st.releases,
+                k.preemptions,
+                k.evictions,
+                k.unfit
+            );
+        } else {
+            println!("  dense KV: state {:.2} GiB allocated ({slots} slots x {max_len}), {live_peak} sequences at once", state_bytes as f64 / (1u64 << 30) as f64);
+        }
         if let Some(t) = sched.engine().spec_timing() {
             if t.steps > 0 {
                 let m = |x: f64| x * 1e3 / t.steps as f64;

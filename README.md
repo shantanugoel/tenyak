@@ -148,7 +148,9 @@ flags set any of these as the default, e.g.
 
 Useful flags: `--slots N` (concurrent requests, default 4), `--max-len N`
 (context per request, default 131072; 2.6 GiB of state per slot at that
-length), `--api-key KEY` (or `TENYAK_API_KEY`). Without `max_tokens` a
+length; `--kv-cache-gb G` shares one G GiB KV budget between the slots
+instead, e.g. 32 slots of 4k chats in 8 GiB), `--api-key KEY` (or
+`TENYAK_API_KEY`). Without `max_tokens` a
 response may run to the end of the context. `tenyak-serve --help` lists the
 rest.
 

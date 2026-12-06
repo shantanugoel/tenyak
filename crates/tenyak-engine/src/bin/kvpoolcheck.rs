@@ -1,0 +1,302 @@
+//! Pooled KV cache check (`--kv-cache-gb`, `tenyak_engine::kvpool`).
+//!
+//! 1. **Growth is exact.**  Request A (a prompt crossing four page
+//!    boundaries, fed in 512-row chunks, then greedy decoding across
+//!    another) runs on the engine directly, once on an engine whose KV cache
+//!    is allocated up front and once on one whose pages are mapped call by
+//!    call as the sequence grows: every logits row of every call must be
+//!    identical bit for bit, and the pooled run must have grown its slot at
+//!    least once per page.  **Negative control:** the same pooled run with
+//!    the pages under A's first and last prompt rows swapped for fresh zeroed
+//!    ones after the prefill (what a growth step that remapped a live page
+//!    would do) must differ from the decode on.
+//! 2. **Through the scheduler.**  A and a shorter B side by side, with
+//!    speculative decoding as configured (MTP k = 1 by default): every logits
+//!    row sampled and every token must equal the dense engine's, and every
+//!    page but the free slots' first must be released once the requests end.
+//! 3. **A budget too small for everyone.**  Four requests whose prompts fit
+//!    together but whose decoding needs one more page per slot than the
+//!    budget has: the youngest are preempted and resumed (re-prefilled), all
+//!    four end as the unconstrained run did, the tokens each produced
+//!    before the first preemption equal an unconstrained run's, and nothing
+//!    but the free slots' first pages is left backed.  Run again with the
+//!    prefix cache on: the idle slots' cached pages are evicted to admit the
+//!    preempted requests.
+//!
+//! ```text
+//! tools/gpu ./target/release/kvpoolcheck tools/oracle/tiny-model-mtp
+//! tools/gpu ./target/release/kvpoolcheck models/qwen4-35b-a3b
+//! ```
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
+use tenyak_engine::prefix::PrefixConfig;
+use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_engine::state::KV_PAD;
+use tenyak_engine::{Engine, Scheduler};
+use tenyak_model::Config;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Out {
+    tokens: Vec<u32>,
+    /// FNV-1a of the bits of every logits row sampled from.
+    hashes: Vec<u64>,
+    finished: Option<FinishReason>,
+}
+
+struct Rec(Rc<RefCell<Out>>);
+
+fn fnv(row: &[f32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for x in row {
+        for b in x.to_bits().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+impl RequestHooks for Rec {
+    fn sample(&mut self, row: &mut [f32]) -> u32 {
+        self.0.borrow_mut().hashes.push(fnv(row));
+        tenyak_engine::pick::argmax(row)
+    }
+    fn on_token(&mut self, t: u32) -> bool {
+        self.0.borrow_mut().tokens.push(t);
+        false
+    }
+    fn on_finish(&mut self, _tokens: &[u32], reason: FinishReason) {
+        self.0.borrow_mut().finished = Some(reason);
+    }
+}
+
+const SLOTS: usize = 4;
+const CHUNK: usize = 512;
+
+fn submit(sched: &mut Scheduler, prompt: &[u32], decode: usize) -> (u64, Rc<RefCell<Out>>) {
+    let out = Rc::new(RefCell::new(Out::default()));
+    let id = sched
+        .submit_with(prompt.to_vec(), decode, Vec::new(), None, Vec::new(), Some(Box::new(Rec(out.clone()))))
+        .expect("submit");
+    (id, out)
+}
+
+fn take(o: &Rc<RefCell<Out>>) -> Out {
+    o.borrow().clone()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: kvpoolcheck <model-dir>");
+        std::process::exit(2);
+    }
+    let dir = Path::new(&args[1]);
+    let cfg = Config::load(dir).expect("config").text_config;
+    let row = cfg.num_key_value_heads * cfg.head_dim() * 2;
+    let page = tenyak_cuda::VmmRange::granularity();
+    assert!(page > 0, "the CUDA virtual memory API is not available");
+    // rows per page of KV
+    let r = page / row;
+    // request A crosses four page boundaries in prefill and one more while
+    // decoding (a slot is backed KV_PAD + SPEC_MAX_K + 1 rows ahead)
+    let ahead = KV_PAD + SPEC_MAX_K + 1;
+    let n_a = 5 * r - ahead - 40;
+    let n_b = n_a * 3 / 5;
+    let decode = 96;
+    // phase 3: prompts that fit one page with the slack, decoding across it
+    let p3 = r - ahead - 64;
+    let d3 = 128;
+    let max_len = n_a + decode + 2 * ahead;
+
+    let vocab = cfg.vocab_size as u32;
+    let ids: Vec<u32> = {
+        let text = std::fs::read_to_string("refdata/prompts/prompt-16k.txt").expect("refdata/prompts/prompt-16k.txt");
+        let v: Vec<u32> = text.split_whitespace().map(|x| x.parse::<u32>().expect("id") % vocab).collect();
+        v.iter().cycle().take(n_a + 4 * p3 + 64).copied().collect()
+    };
+    let prompt_a = &ids[..n_a];
+    let prompt_b = &ids[17..17 + n_b];
+    let p3s: Vec<&[u32]> = (0..4).map(|k| &ids[n_a + k * p3..n_a + (k + 1) * p3]).collect();
+
+    let mut fails = 0usize;
+    let mut check = |ok: bool, what: &str, detail: String| {
+        println!("{} {what}: {detail}", if ok { "PASS" } else { "FAIL" });
+        if !ok {
+            fails += 1;
+        }
+    };
+    println!(
+        "page {} KiB = {r} KV rows; A {n_a} tokens, B {n_b}, decode {decode}; phase 3: 4 x {p3} tokens, decode {d3}; spec k {}",
+        page / 1024,
+        tenyak_engine::scheduler::default_spec_k()
+    );
+
+    // ---- dense reference --------------------------------------------------
+    let run_ab = |sched: &mut Scheduler| -> (Out, Out) {
+        let (_, a) = submit(sched, prompt_a, decode);
+        let (_, b) = submit(sched, prompt_b, decode);
+        sched.run_to_idle().expect("run");
+        (take(&a), take(&b))
+    };
+    // request A on the engine directly: the hash of every call's logits, and
+    // the index of the first call after the prefill
+    let direct = |eng: &mut Engine, remap: bool| -> (Vec<u64>, usize) {
+        let slot = eng.new_sequence().expect("slot");
+        let mut hashes = Vec::new();
+        let mut last = Vec::new();
+        for c in prompt_a.chunks(CHUNK) {
+            last = eng.forward(slot, c).expect("prefill");
+            hashes.push(fnv(&last));
+        }
+        let n0 = hashes.len();
+        if remap {
+            let len = eng.state.seq_len[slot];
+            eng.kv_remap_for_test(slot, 0).expect("remap");
+            if (len - 1) / r != 0 {
+                eng.kv_remap_for_test(slot, len - 1).expect("remap");
+            }
+        }
+        let vocab = cfg.vocab_size;
+        for _ in 0..decode {
+            let t = tenyak_engine::pick::argmax(&last[last.len() - vocab..]);
+            last = eng.forward(slot, &[t]).expect("decode");
+            hashes.push(fnv(&last));
+        }
+        eng.free_sequence(slot);
+        eng.kv_release(slot, None).expect("release");
+        (hashes, n0)
+    };
+    let logits = SLOTS.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS);
+    let mut dense = Engine::with_kv_cache(dir, CHUNK, SLOTS, max_len, logits, None).expect("dense engine");
+    let (ref_direct, n0) = direct(&mut dense, false);
+    let mut sched = Scheduler::new(dense, CHUNK, CHUNK).expect("scheduler");
+    let (ref_a, ref_b) = run_ab(&mut sched);
+    // phase 3's unconstrained reference (same schedule up to a preemption)
+    let refs3: Vec<Out> = {
+        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3).1).collect();
+        sched.run_to_idle().expect("run");
+        outs.iter().map(take).collect()
+    };
+    drop(sched);
+
+    // ---- 1. growth on the engine, and the negative control -----------------
+    let mut eng = Engine::with_kv_cache(dir, CHUNK, SLOTS, max_len, logits, Some(64 << 30)).expect("pooled engine");
+    let budget = SLOTS * eng.kv_fresh(max_len);
+    eng.set_kv_budget(budget).expect("budget");
+    let (got, _) = direct(&mut eng, false);
+    let st = eng.kv_stats();
+    let first = got.iter().zip(&ref_direct).position(|(p, q)| p != q);
+    check(
+        got == ref_direct,
+        "growth: request A on the engine, pooled == dense (every call's logits, bitwise)",
+        format!("{} calls{}", got.len(), first.map_or(String::new(), |k| format!("; first differing call {k}"))),
+    );
+    // pages request A's KV rows (with the slack) span; each one must have
+    // been mapped by its own growth step
+    let pages = (n_a + decode + KV_PAD).div_ceil(r);
+    check(
+        st.grows as usize >= pages,
+        "growth: the slot grew step by step",
+        format!("{} growth steps for {pages} pages of KV, {:.1} MiB mapped in {:.2} ms", st.grows, st.mapped_bytes as f64 / 1048576.0, st.map_ns as f64 / 1e6),
+    );
+    check(eng.kv_used() == 0, "growth: every page released", format!("{} bytes backed", eng.kv_used()));
+    let (ctl, _) = direct(&mut eng, true);
+    let differ = ctl[n0..].iter().zip(&ref_direct[n0..]).position(|(p, q)| p != q);
+    check(
+        ctl[..n0] == ref_direct[..n0] && differ.is_some(),
+        "control: a remapped zeroed page is caught",
+        match differ {
+            Some(k) => format!("logits differ from decode step {k} on"),
+            None => "no call differs: the comparison would not see a lost page".into(),
+        },
+    );
+
+    // ---- 2. through the scheduler, with speculative decoding ---------------
+    let mut sched = Scheduler::new(eng, CHUNK, CHUNK).expect("scheduler");
+    let (a, b) = run_ab(&mut sched);
+    let same = |x: &Out, y: &Out| {
+        let first = x.hashes.iter().zip(&y.hashes).position(|(p, q)| p != q);
+        (x == y, format!("{} rows, {} tokens{}", x.hashes.len(), x.tokens.len(), first.map_or(String::new(), |k| format!("; first differing row {k}"))))
+    };
+    let (ok, d) = same(&a, &ref_a);
+    check(ok, "scheduler: request A, pooled == dense (logits rows bitwise, tokens)", d);
+    let (ok, d) = same(&b, &ref_b);
+    check(ok, "scheduler: request B, pooled == dense", d);
+    // a free slot keeps the first page of each buffer and layer
+    let floor = SLOTS * sched.engine().kv_fresh(0);
+    check(
+        sched.engine().kv_used() <= floor,
+        "scheduler: every page past the free slots' first released when the requests ended",
+        format!("{} bytes backed, at most {floor}", sched.engine().kv_used()),
+    );
+
+    // ---- 3. a budget too small for all four to grow -----------------------
+    for prefix in [false, true] {
+        let mut eng = sched.into_engine();
+        // the four prompts, plus room for one slot's growth past its page
+        let fit = eng.kv_fresh(p3);
+        let grown = eng.kv_fresh(p3 + d3);
+        eng.set_kv_budget(SLOTS * fit + (grown - fit)).expect("budget");
+        sched = Scheduler::new(eng, CHUNK, CHUNK).expect("scheduler");
+        if prefix {
+            sched.enable_prefix_cache(PrefixConfig { checkpoints: 1, ..PrefixConfig::default() }).expect("prefix cache");
+        }
+        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3).1).collect();
+        // tokens each had when the first preemption happened
+        let mut at_preempt: Option<Vec<usize>> = None;
+        while !sched.is_idle() {
+            let before: Vec<usize> = outs.iter().map(|o| o.borrow().tokens.len()).collect();
+            sched.step().expect("step");
+            if at_preempt.is_none() && sched.kv_counts().preemptions > 0 {
+                at_preempt = Some(before);
+            }
+        }
+        let k = sched.kv_counts();
+        let got: Vec<Out> = outs.iter().map(take).collect();
+        let tag = if prefix { "budget (prefix cache on)" } else { "budget" };
+        // as the unconstrained run ended (a tiny model may stop at EOS)
+        let complete = got.iter().zip(&refs3).all(|(o, r)| o.tokens.len() == r.tokens.len() && o.finished == r.finished && o.finished.is_some());
+        check(
+            complete && k.preemptions >= 1 && k.unfit == 0,
+            &format!("{tag}: all four end as unconstrained although the budget holds the growth of one"),
+            format!(
+                "{} preemptions, {} evictions, {} unfit; tokens {:?}",
+                k.preemptions,
+                k.evictions,
+                k.unfit,
+                got.iter().map(|o| o.tokens.len()).collect::<Vec<_>>()
+            ),
+        );
+        let upto = at_preempt.unwrap_or_default();
+        let agree = got.iter().zip(&refs3).zip(&upto).all(|((g, r), &n)| g.tokens[..n.min(g.tokens.len())] == r.tokens[..n.min(r.tokens.len())]);
+        let after: Vec<usize> = got
+            .iter()
+            .zip(&refs3)
+            .map(|(g, r)| g.tokens.iter().zip(&r.tokens).take_while(|(a, b)| a == b).count())
+            .collect();
+        check(
+            agree && !upto.is_empty(),
+            &format!("{tag}: before the first preemption every request matches the unconstrained run"),
+            format!("tokens before it {upto:?}; identical prefix over the whole run {after:?} of {d3}"),
+        );
+        if prefix {
+            check(k.evictions >= 1, &format!("{tag}: idle slots' cached pages were evicted to admit"), format!("{} evictions", k.evictions));
+            // what the cache still holds may stay; it must fit the budget
+            let e = sched.engine();
+            check(e.kv_used() <= e.kv_budget().unwrap_or(0), &format!("{tag}: within the budget"), format!("{} of {} bytes", e.kv_used(), e.kv_budget().unwrap_or(0)));
+        } else {
+            let e = sched.engine();
+            check(e.kv_used() <= floor, &format!("{tag}: every page past the free slots' first released"), format!("{} bytes backed, at most {floor}", e.kv_used()));
+        }
+    }
+
+    if fails > 0 {
+        println!("kvpoolcheck: {fails} FAILED");
+        std::process::exit(1);
+    }
+    println!("kvpoolcheck: all passed");
+}

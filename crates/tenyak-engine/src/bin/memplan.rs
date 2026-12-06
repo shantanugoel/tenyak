@@ -6,7 +6,11 @@
 //!
 //! Run with:
 //!   ./target/release/memplan models/qwen4-35b-a3b [--slots 8] [--len 32768] [--tokens 2048]
-//!       [--prefix-checkpoints 4] [--dflash]
+//!       [--prefix-checkpoints 4] [--dflash] [--kv-cache-gb G] [--seq N]
+//!
+//! `--kv-cache-gb G` plans a pooled KV cache (`tenyak-serve --kv-cache-gb`):
+//! the per-slot fixed state for every slot plus one KV budget of G GiB, and
+//! how many sequences of `--seq` tokens (default 4096) it holds.
 
 use std::path::Path;
 
@@ -27,6 +31,8 @@ fn main() {
     let mut max_tokens = 2048usize;
     let mut checkpoints = tenyak_engine::prefix::DEFAULT_CHECKPOINTS;
     let mut dflash = false;
+    let mut kv_gb: Option<f64> = None;
+    let mut seq = 4096usize;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -39,6 +45,8 @@ fn main() {
             "--len" => max_len = args[i + 1].parse().unwrap(),
             "--tokens" => max_tokens = args[i + 1].parse().unwrap(),
             "--prefix-checkpoints" => checkpoints = args[i + 1].parse().unwrap(),
+            "--kv-cache-gb" => kv_gb = Some(args[i + 1].parse().unwrap()),
+            "--seq" => seq = args[i + 1].parse().unwrap(),
             _ => {}
         }
         i += 2;
@@ -80,6 +88,39 @@ fn main() {
     }
 
     let _s = Stream::new().expect("stream");
+    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0;
+    if let Some(gb) = kv_gb {
+        // pooled: reserve the address space only; nothing per-token is backed
+        let pool = StatePool::new_paged(tc, slots, max_len).expect("paged state pool");
+        let budget = tenyak_engine::kvpool::gib_bytes(gb).unwrap_or(0) as u64;
+        let head = |b: usize| if mtp { b / pool.n_full.max(1) } else { 0 };
+        let at = |n: usize| pool.kv_fresh(n) + head(pool.kv_fresh(n));
+        let fixed = pool.device_bytes() as u64;
+        // the same slots x max_len, dense, as today (trunk + MTP head)
+        let dense = StatePool::new(tc, 1, max_len).expect("state pool");
+        let (f1, t1) = dense.per_slot_bytes();
+        let dense_slot = (f1 + t1 * max_len) as u64 + if mtp { (t1 * max_len / dense.n_full.max(1)) as u64 } else { 0 };
+        println!(
+            "pooled KV cache: {slots} slots, max_len {}: per-slot state {:.2} GiB allocated + a {:.2} GiB KV budget = {:.2} GiB",
+            pool.max_len,
+            gib(fixed),
+            gib(budget),
+            gib(fixed + budget)
+        );
+        println!(
+            "  a {seq}-token sequence takes {:.1} MiB of the budget ({} fit at once), one at max_len {:.2} GiB ({} fit)",
+            at(seq) as f64 / 1048576.0,
+            budget / at(seq).max(1) as u64,
+            gib(at(pool.max_len) as u64),
+            budget / at(pool.max_len).max(1) as u64
+        );
+        println!(
+            "  dense, for comparison: {slots} x {max_len} = {:.2} GiB; 4 x {max_len} = {:.2} GiB",
+            gib(dense_slot * slots as u64),
+            gib(dense_slot * 4)
+        );
+        return;
+    }
     let state = StatePool::new(tc, slots, max_len).expect("state pool");
     let ws = Workspace::new(tc, max_tokens, 1).expect("workspace");
     let (fixed, per_token) = state.per_slot_bytes();
@@ -99,7 +140,6 @@ fn main() {
 
     // the prefix cache's snapshot pool, shared by all slots (tenyak-serve:
     // --prefix-checkpoints per slot, off with --no-prefix-cache)
-    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0;
     let snap = tenyak_engine::prefix::snapshot_bytes(&state, tc, mtp, dflash).next_multiple_of(256);
     let prefix_bytes = (slots * checkpoints * snap) as u64;
     println!(

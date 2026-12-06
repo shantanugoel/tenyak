@@ -936,6 +936,42 @@ impl PrefixCache {
         e.owner == id && !e.busy
     }
 
+    /// `slot`'s KV pages are gone (the pooled KV cache evicted an idle slot
+    /// or preempted the request in it): forget what it held, its live end
+    /// and its holding of snapshots (a snapshot nobody else holds is
+    /// freed), and any snapshot still owed for it.
+    pub(crate) fn forget(&mut self, slot: usize) {
+        self.owed.retain(|o| o.slot != slot);
+        for o in self.owed.iter_mut() {
+            o.also.retain(|&(s, _)| s != slot);
+        }
+        self.unhold(slot, 0);
+        let e = &mut self.entries[slot];
+        e.tokens.clear();
+        e.calls.clear();
+        e.valid = false;
+        e.busy = false;
+        e.owner = u64::MAX;
+        e.head_next = None;
+    }
+
+    /// The slots whose rows `prompt`'s best resume point needs (the slot of
+    /// a live end, or the holders of a snapshot): the pooled KV cache evicts
+    /// them last when it makes room for that prompt.
+    pub(crate) fn sources(&self, engine: &Engine, prompt: &[u32]) -> Vec<usize> {
+        let limit = resume_limit(engine, prompt);
+        match self.best_point(engine, prompt, limit).1 {
+            None => Vec::new(),
+            Some((_, Point::Live(s))) => vec![s],
+            Some((_, Point::Snap(i))) => (0..engine.state.slots).filter(|&s| self.snaps[i].holders[s]).collect(),
+        }
+    }
+
+    /// When `slot` was last used (the clock of its last admission or release).
+    pub(crate) fn last_used(&self, slot: usize) -> u64 {
+        self.entries[slot].last_used
+    }
+
     /// A step failed: nothing in any slot can be trusted any more.
     pub(crate) fn invalidate_all(&mut self) {
         self.owed.clear();
@@ -1055,6 +1091,13 @@ impl Engine {
         }
         if r > self.state.max_len || head_rows > r {
             return Err(format!("copy_prefix: {r} rows ({head_rows} head rows) of max_len {}", self.state.max_len));
+        }
+        // a pooled KV cache: the rows must be backed on both sides
+        if self.state.paged {
+            if self.kv_rows(src) < r {
+                return Err(format!("copy_prefix: slot {src} has only {} of {r} rows backed", self.kv_rows(src)));
+            }
+            self.kv_ensure(dst, r)?;
         }
         let mut ranges: Vec<(*mut c_void, *mut c_void, usize, bool)> = Vec::new();
         let kv = self.state.positional(src, r, false).into_iter().zip(self.state.positional(dst, r, false));

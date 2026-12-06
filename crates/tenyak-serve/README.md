@@ -50,6 +50,7 @@ cargo test  --release -p tenyak-serve
 | `--api-key KEY` | `$TENYAK_API_KEY`, else none | require `Authorization: Bearer KEY` (or `x-api-key`); `/health` and `/metrics` stay open |
 | `--slots N` | 4 | concurrent sequences |
 | `--max-len N` | 131072 | context per sequence (61.6 MiB + 20.6 KiB per token per slot) |
+| `--kv-cache-gb G` | off | one KV-cache budget of G GiB shared by the slots and backed on demand, instead of `slots × max-len` reserved up front (see "Pooled KV cache") |
 | `--row-budget N` | 16384 | rows one scheduler step may feed |
 | `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while other sequences are decoding; with none decoding a prompt gets the whole row budget (every call reads all experts, so bigger prefill calls amortise that) |
 | `--default-max-tokens N` | the rest of the context | when a request does not say |
@@ -83,8 +84,11 @@ weights are mapped; the first token also pays the cold weight stream.
 
 * `GET /health` — `{status, model, max_queue, active_requests,
   running_requests, waiting_requests, waiting_choices, steps, rows, failed_requests,
-  prefix_cache: {enabled, hits, misses, cached_tokens, prompt_tokens, copies,
-  copied_tokens, waits}}` (`active` = running + waiting; `waiting_choices`:
+  kv_cache: {pooled, budget_bytes, used_bytes, running_bytes, preemptions,
+  evictions, unfit}, prefix_cache: {enabled, hits, misses, cached_tokens,
+  prompt_tokens, copies, copied_tokens, waits}}` (`kv_cache` counts only with
+  `--kv-cache-gb`: bytes backed, of which by running requests;
+  `unfit`: requests ended `length` because the budget cannot hold them) (`active` = running + waiting; `waiting_choices`:
   choices of `n > 1` requests waiting for a slot, not in `waiting_requests`;
   `copies`: hits whose
   state was copied from another slot, included in `hits`; `waits`: requests
@@ -541,6 +545,39 @@ prompt in other chunks (the same class of difference as `--prefill-chunk`):
 with a fixed `seed`, a prompt that resumes from a cached conversation can
 sample differently than on a fresh server.
 
+### Pooled KV cache
+
+By default each slot reserves its KV for `--max-len` tokens up front (2.9 GiB
+a slot at 128k, MTP head included).  `--kv-cache-gb G` instead gives all
+slots one budget of G GiB, backed in 2 MiB pages as each sequence grows (the
+kernels and CUDA graphs see the same addresses; `docs/DESIGN.md` §5.6).  A
+slot then costs its 61.6 MiB of recurrent state plus the KV it uses, so
+`--slots` can be far more than `slots × max-len` would fit:
+
+```bash
+tenyak-serve --model models/qwen4-35b-a3b --slots 32 --max-len 131072 --kv-cache-gb 8 --prefix-checkpoints 1
+```
+
+serves 32 concurrent 4k-token chats in less memory than 4 × 128k takes
+dense (`docs/BENCH.md`).  What changes:
+
+* a request is admitted when its prompt (and its first decode step) fits
+  in the budget, counting what running prefills have reserved (idle slots'
+  cached prefixes are released for it, least recently used first); until
+  then it waits in the queue, slots free or not.  A prompt larger than the
+  whole budget is refused (400);
+* when running requests cannot all grow, the youngest is preempted: it goes
+  back to the head of the queue, and when there is room it re-prefills its
+  prompt and what it had generated and carries on (the stream just pauses;
+  tokens after the resume are not bit-identical to an uninterrupted run).
+  A request that cannot grow even alone ends with `length`;
+* `max_len` is rounded up to a multiple of 2048;
+* the prefix-cache snapshot pool is still `--prefix-checkpoints` × `--slots`
+  × 61.6 MiB, outside the budget: lower it with many slots.
+
+The startup log prints the budget and how many full-length sequences it
+would hold; `/health`'s `kv_cache` and the metrics below show it in use.
+
 ### Timings and metrics
 
 **Per request.** Non-streamed responses carry `usage` and `timings`.  A
@@ -578,7 +615,9 @@ built for vLLM work unchanged; every sample has a `model_name` label (the
 | metric | type | meaning |
 |---|---|---|
 | `vllm:num_requests_running`, `vllm:num_requests_waiting` | gauge | requests holding a slot (each choice of an `n > 1` request in its own); queued for one (an `n > 1` request once) |
-| `vllm:kv_cache_usage_perc` | gauge | positions held by running requests over `slots × max_len` (0..1, as vLLM); an idle slot kept for the prefix cache counts as free |
+| `vllm:kv_cache_usage_perc` | gauge | positions held by running requests over `slots × max_len` (0..1, as vLLM); with `--kv-cache-gb`, the budget's bytes held by running requests; an idle slot kept for the prefix cache counts as free |
+| `tenyak:kv_cache_cached_perc` | gauge | with `--kv-cache-gb`: the budget's bytes held by idle slots' prefix-cache state, released when room is needed |
+| `vllm:num_preemptions_total`, `tenyak:kv_cache_evictions_total` | counter | with `--kv-cache-gb`: running requests preempted (queued again, KV recomputed); idle slots whose pages were released |
 | `tenyak:prefix_cache_snapshot_usage_perc` | gauge | prefix-cache snapshots held over `slots × --prefix-checkpoints` (0..1) |
 | `tenyak:prefix_cache_copies_total` | counter | prefix-cache hits whose state was copied from another slot (requests; their tokens are in `vllm:prefix_cache_hits_total`) |
 | `vllm:prompt_tokens_total` | counter | prompt tokens, cached ones included, counted when a request's prefill is done |

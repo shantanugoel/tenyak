@@ -27,6 +27,7 @@ struct Args {
     listen: String,
     slots: usize,
     max_len: usize,
+    kv_cache_gb: Option<f64>,
     row_budget: usize,
     prefill_chunk: usize,
     model_id: String,
@@ -81,6 +82,13 @@ fn usage() -> ! {
                             decoding a prompt gets the whole row budget
   --max-len N               context length per sequence (default 131072);
                             memory is 61.6 MiB + 20.6 KiB per token per slot
+  --kv-cache-gb G           share one KV-cache budget of G GiB between the
+                            slots, backed on demand, instead of reserving
+                            slots x max-len up front: each slot then costs
+                            61.6 MiB + the KV it uses (2 MiB pages), so
+                            --slots may exceed what slots x max-len would
+                            fit; a prompt waits until it fits, and a request
+                            that cannot grow is preempted (default: off)
   --api-key KEY             require `Authorization: Bearer KEY` (default: none;
                             also read from TENYAK_API_KEY)
   --max-conns N             concurrent connections (default 64)
@@ -153,6 +161,7 @@ fn parse() -> Args {
         listen: "127.0.0.1:8080".into(),
         slots: 4,
         max_len: 131072,
+        kv_cache_gb: None,
         row_budget: 16384,
         prefill_chunk: 1024,
         model_id: String::new(),
@@ -211,6 +220,7 @@ fn parse() -> Args {
             "--model-id" => a.model_id = value(&mut i),
             "--slots" => a.slots = value(&mut i).parse().expect("slots"),
             "--max-len" => a.max_len = value(&mut i).parse().expect("max-len"),
+            "--kv-cache-gb" => a.kv_cache_gb = Some(num(flag, value(&mut i))),
             "--row-budget" => a.row_budget = value(&mut i).parse().expect("row-budget"),
             "--prefill-chunk" => a.prefill_chunk = value(&mut i).parse().expect("prefill-chunk"),
             "--vision" => a.vision = Some(true),
@@ -345,6 +355,7 @@ fn main() {
             slots: a.slots,
             max_len: a.max_len,
             prefill_chunk: a.prefill_chunk,
+            kv_cache: a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes),
             vision_max_patches: a
                 .vision
                 .unwrap_or(cfg.vision_config.is_some())
@@ -372,6 +383,23 @@ fn main() {
         info.slots,
         info.has_vision
     );
+    let gib = |b: usize| b as f64 / (1024.0 * 1024.0 * 1024.0);
+    match info.kv_budget {
+        Some(b) => eprintln!(
+            "KV cache: pooled, {:.2} GiB shared by {} slots, backed on demand in 2 MiB pages ({:.2} GiB per slot at max_len; {:.0} slots at max_len would fit); per-slot state {:.2} GiB allocated",
+            gib(b),
+            info.slots,
+            gib(info.kv_slot_max_bytes),
+            b as f64 / info.kv_slot_max_bytes.max(1) as f64,
+            gib(info.state_bytes)
+        ),
+        None => eprintln!(
+            "KV cache: {} slots x {} tokens, {:.2} GiB allocated up front (with MTP head and recurrent state); --kv-cache-gb pools it",
+            info.slots,
+            info.max_len,
+            gib(info.state_bytes)
+        ),
+    }
     match info.prefix_checkpoints {
         Some(n) => eprintln!(
             "prefix cache on: a pool of {} snapshots ({n} per slot) of {:.1} MiB, {:.2} GiB in all; \

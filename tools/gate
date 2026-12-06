@@ -8,7 +8,8 @@
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
 
 Stages
-  fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck; forwardcheck on both the
+  fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck, both also with a
+           pooled KV cache, kvpoolcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
            the bf16 ones on dequantised weights), unit tests, logprobcheck (prompt
@@ -31,7 +32,9 @@ Stages
            hits == plain, MTP and DFlash2), forkcheck (n > 1: every forked
            choice bit-identical to its own request split alike, waiting
            choices restored, MTP / DFlash2 == plain, two negative controls),
-           visioncheck, visionfwd,
+           kvpoolcheck (a pooled KV cache grown page by page bit-identical to
+           the dense layout; a zeroed page caught; preemption under a tight
+           budget completes every request), visioncheck, visionfwd,
            mmcheck against HF bf16 (image prompt; logit drift bounded) and
            mmcheck --spec (speculation after images, MTP and DFlash2), and the same
            for a video prompt (rotary rows exact, logit drift under the image
@@ -96,9 +99,9 @@ MM_DLOGIT_MAX = 0.55
 # data every stage needs, and where it comes from
 NEEDS = {
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
-             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer"],
+             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer", "refdata/prompts/prompt-16k.txt"],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
-    "correct": [MODEL, DFLASH, "refdata/prompts/longdoc.ids", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
+    "correct": [MODEL, DFLASH, "refdata/prompts/longdoc.ids", "refdata/prompts/prompt-16k.txt", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
                 "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache"],
@@ -177,6 +180,12 @@ class Gate:
                     detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("fast", "forkcheck tiny", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
                     detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+        self.expect("fast", "kvpoolcheck tiny", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed",
+                    detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
+        self.expect("fast", "prefixcheck tiny pooled KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+                    env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
+        self.expect("fast", "forkcheck tiny pooled KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
+                    env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
         self.expect("fast", "logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", "refdata/tiny-tokenizer",
                     "--golden", "tools/oracle/goldens/tiny-bf16"], r"logprobcheck: PASS",
                     detail_re=r"^ok   (MTP k=3: .*)$")
@@ -231,6 +240,8 @@ class Gate:
                     env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("correct", "forkcheck", [f"{T}/forkcheck", M], r"forkcheck: PASS",
                     env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(DFlash2: .*)$")
+        self.expect("correct", "kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed", real=True,
+                    detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
         self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
                                                "--capture-blocks", "0,6,13,20,26", "--neg-control"], r"^PASS$", real=True,
                     detail_re=r"rejected \(ok\)")

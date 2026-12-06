@@ -59,6 +59,42 @@
 //! (`forkcheck`).  A prompt with images is not forked (their rotary rows
 //! live in a per-slot pool): each choice is then queued as its own request.
 //!
+//! ## The pooled KV cache
+//!
+//! With [`Engine::with_kv_cache`] (`--kv-cache-gb`) the slots' KV pages come
+//! out of one budget (see [`crate::kvpool`]), so a free slot is not enough to
+//! start a request:
+//!
+//! * **Growth first.**  Each step first backs the rows every decoding
+//!   sequence may write in it (its next `SPEC_MAX_K + 1`), keeping the
+//!   budget reserved for prefills, releasing idle slots' pages if it must.
+//!   A prefill's prompt is reserved whole at admission but mapped call by
+//!   call: each prefill call maps the next call's pages while its kernels
+//!   run, so the mapping is off the critical path.
+//! * **Admission.**  A queued request is admitted only when its whole prompt
+//!   and its first decode step fit (so a resumed request is not admitted
+//!   just to be preempted again), after releasing idle slots' pages, least recently used first and
+//!   the slots its prompt could resume from last; otherwise it waits at the
+//!   head of the queue.  A prompt larger than the whole budget is refused at
+//!   submit.
+//! * **Preemption.**  When the running sequences cannot all grow, the
+//!   youngest (highest request id; never one with images, or one still
+//!   prefilling whose hooks want prompt logits) is queued again at the head
+//!   of the queue and its pages released.  It is admitted again when it fits,
+//!   prefills its prompt and the tokens it had generated but the last (vLLM's
+//!   recompute preemption), and decodes on from its last token with the same
+//!   hooks, which see nothing of it.  Output after the resume is computed
+//!   from prefilled rather than decoded rows, so it is not bit-identical to an
+//!   uninterrupted run.  A sequence that cannot grow even alone ends with
+//!   `Length`.
+//! * **Release.**  A finished request's pages are released at once without
+//!   the prefix cache (unless waiting `n > 1` choices need its rows), but
+//!   for the first page of each buffer and layer, which the free slot keeps
+//!   for its next request (a fresh sequence's pages cost ~45 µs a MiB to
+//!   map, on the critical path) until the room is needed; with the prefix
+//!   cache, the slot keeps them all as cached state until the room is
+//!   needed, and releasing them drops the slot's prefix-cache entry.
+//!
 //! Images are the one place where the batching has to give way: the engine
 //! matches an image to the `image_token_id` rows of a *whole call*, in order, so
 //! a chunk that carries placeholders cannot share a call with a sequence that
@@ -116,6 +152,17 @@ struct Live {
     prompt_logits: bool,
     /// Prompt tokens reused from the prefix cache at admission.
     cached: usize,
+    /// Pooled KV cache only (else empty): the prompt as submitted and its
+    /// message boundaries, to queue the request again if it is preempted.
+    prompt: Vec<u32>,
+    cache_points: Vec<usize>,
+    /// The prompt carried images: never preempted (their embeddings are
+    /// not kept).
+    has_images: bool,
+    /// Admitted again after a preemption: the prompt was the original one
+    /// plus the tokens generated before it but the last, which is the next
+    /// input, so the prompt's end is not sampled.
+    resumed: bool,
 }
 
 /// A choice of an `n > 1` request that has not started yet (see the module
@@ -476,6 +523,9 @@ struct Pending {
     waited: bool,
     /// The hooks want prompt logits: no prefix-cache hit.
     prompt_logits: bool,
+    /// A preempted request queued again: the tokens it had generated
+    /// (`tokens` is its prompt plus all of them but the last).
+    resume: Option<Vec<u32>>,
 }
 
 pub struct Scheduler {
@@ -532,6 +582,22 @@ pub struct Scheduler {
     fork_copy: bool,
     /// Forks, kept for checks ([`Scheduler::set_fork_record`]).
     fork_log: Option<Vec<ForkInfo>>,
+    /// The pooled KV cache: what made room (see [`KvCounts`]).
+    kv_counts: KvCounts,
+}
+
+/// What the scheduler did to fit the pooled KV cache's budget (see the
+/// module docs, "The pooled KV cache").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvCounts {
+    /// Idle slots whose pages (and prefix-cache state) were released to
+    /// make room.
+    pub evictions: u64,
+    /// Running requests queued again to make room for others to grow.
+    pub preemptions: u64,
+    /// Requests ended (`Length`) because the budget cannot hold them even
+    /// alone.
+    pub unfit: u64,
 }
 
 fn tenyak_engine_draft_env() -> Option<usize> {
@@ -556,8 +622,13 @@ pub fn default_spec_k() -> usize {
 impl Scheduler {
     /// `row_budget` is how many rows one step may use; `prefill_chunk` caps how
     /// much of a single prompt is consumed per step.
-    pub fn new(engine: Engine, row_budget: usize, prefill_chunk: usize) -> Result<Self, String> {
+    pub fn new(mut engine: Engine, row_budget: usize, prefill_chunk: usize) -> Result<Self, String> {
         let max_tokens = engine.ws.max_tokens;
+        // the pooled KV cache: a slot maps ahead only within what admission
+        // reserved for it (see `kv_grow`)
+        for s in 0..engine.state.slots {
+            engine.set_kv_ahead(s, 0);
+        }
         let slots = engine.state.slots;
         if row_budget > max_tokens {
             return Err(format!(
@@ -603,6 +674,7 @@ impl Scheduler {
             fork_fault: ForkFault::None,
             fork_copy: false,
             fork_log: None,
+            kv_counts: KvCounts::default(),
         })
         .map(|mut sc| {
             sc.set_speculative(default_spec_k());
@@ -803,6 +875,17 @@ impl Scheduler {
                 }
             }
         }
+        if let Some(budget) = self.engine.kv_budget() {
+            let need = self.engine.kv_fresh(tokens.len());
+            if need > budget {
+                return Err(format!(
+                    "a prompt of {} tokens needs {:.1} MiB of KV cache; the whole budget is {:.1} MiB (--kv-cache-gb)",
+                    tokens.len(),
+                    need as f64 / 1048576.0,
+                    budget as f64 / 1048576.0
+                ));
+            }
+        }
         self.next_id += 1;
         let prompt_logits = hooks.as_ref().is_some_and(|h| h.wants_prompt_logits());
         self.pending.push_back(Pending {
@@ -817,6 +900,7 @@ impl Scheduler {
             cache_points,
             waited: false,
             prompt_logits,
+            resume: None,
         });
         Ok(id)
     }
@@ -955,6 +1039,18 @@ impl Scheduler {
         self.live.len()
     }
 
+    /// What the scheduler did to fit the pooled KV cache's budget.
+    pub fn kv_counts(&self) -> KvCounts {
+        self.kv_counts
+    }
+
+    /// Pooled KV cache: bytes backed for the slots of running requests (the
+    /// rest of [`Engine::kv_used`] is idle slots' cached state, which is
+    /// released when the room is needed).
+    pub fn kv_running_bytes(&self) -> usize {
+        self.live.iter().map(|l| self.engine.kv_slot_bytes(l.slot)).sum()
+    }
+
     /// Positions in use by the running requests' sequences: the KV rows they
     /// hold, out of `slots * max_len`.
     pub fn kv_tokens(&self) -> usize {
@@ -984,6 +1080,11 @@ impl Scheduler {
         }
         if self.pending.is_empty() && self.live.is_empty() {
             return Ok(report);
+        }
+        // the pooled KV cache: running requests grow first, then admission
+        // takes what is left
+        if self.engine.kv_budget().is_some() {
+            self.kv_grow()?;
         }
 
         // ---- admit: fill free slots from the queue ----------------------
@@ -1024,6 +1125,27 @@ impl Scheduler {
                     self.engine.state.max_len
                 ));
             }
+            // The pooled KV cache: admit only a prompt that fits with its
+            // first decode step (otherwise a resumed request would be admitted
+            // only to be preempted again at its next step), making room from
+            // idle slots' cached state (the slots this prompt could resume
+            // from last); otherwise it waits at the head of the queue.
+            if let Some(budget) = self.engine.kv_budget() {
+                if self.engine.kv_fresh(p.tokens.len()) > budget {
+                    // a preempted request that has outgrown the whole budget
+                    self.kv_unfit_pending(p, &mut report);
+                    continue;
+                }
+                let need = self.engine.kv_fresh(p.tokens.len() + SPEC_MAX_K + 1).min(budget);
+                let protect = match self.prefix.as_ref() {
+                    Some(pc) if !self.dry_run && !p.cold => pc.sources(&self.engine, &p.tokens),
+                    _ => Vec::new(),
+                };
+                if !self.kv_room(need, &protect)? && !self.kv_room(need, &[])? {
+                    self.pending.insert(next, p);
+                    break;
+                }
+            }
             let mut head_synced = self.spec_k > 0 && !self.engine.dflash.is_some();
             let mut tokens = p.tokens;
             let mut fed = Vec::new();
@@ -1054,19 +1176,42 @@ impl Scheduler {
                 None => (self.engine.new_sequence()?, 0),
             };
             self.slot_taken(slot, None);
+            if self.engine.kv_budget().is_some() {
+                // keep only the pages this prompt needs; the rest of it is
+                // reserved (`kv_reserved`) and backed call by call, each
+                // call mapping the next one's pages while it runs
+                let end = cached + tokens.len();
+                self.engine.kv_release(slot, Some(end))?;
+                self.engine.set_kv_ahead(slot, end);
+            }
             cuts.retain(|&(c, _)| c > cached && c < cached + tokens.len() + 1);
             cuts.sort_by_key(|c| c.0);
             cuts.dedup_by_key(|c| c.0);
             let mut hooks = p.hooks;
-            if let Some(h) = hooks.as_mut() {
-                h.on_admit(cached);
+            if p.resume.is_none() {
+                if let Some(h) = hooks.as_mut() {
+                    h.on_admit(cached);
+                }
             }
+            let pooled = self.engine.kv_budget().is_some();
+            let resumed = p.resume.as_ref().is_some_and(|g| !g.is_empty());
+            let has_images = !p.runs.is_empty();
+            let generated = p.resume.unwrap_or_default();
+            let (prompt, cache_points) = if pooled {
+                let n = cached + tokens.len() + 1 - generated.len().max(1);
+                let mut full = fed.clone();
+                full.extend_from_slice(&tokens);
+                full.truncate(n);
+                (full, p.cache_points)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             self.live.push(Live {
                 id: p.id,
                 slot,
                 prompt_len: cached + tokens.len(),
                 remaining: tokens,
-                generated: Vec::new(),
+                generated,
                 max_new_tokens: p.max_new_tokens,
                 finished: false,
                 finish: None,
@@ -1081,6 +1226,10 @@ impl Scheduler {
                 calls,
                 prompt_logits: p.prompt_logits,
                 cached,
+                prompt,
+                cache_points,
+                has_images,
+                resumed,
             });
             if let Some(l) = self.live.last_mut() {
                 if cached > 0 {
@@ -1115,6 +1264,7 @@ impl Scheduler {
         if self.spec_k > 0
             && !self.dry_run
             && self.live.len() >= 2
+            && self.live.len() < spec_multi_rows().min(self.engine.ws.logits_rows)
             && spec_multi_on()
             && (self.pending.is_empty() || self.live.len() == self.engine.state.slots)
             && self.live.iter().all(|s| !s.finished && !s.is_prefilling())
@@ -1206,8 +1356,9 @@ impl Scheduler {
                 }
             }
             // Sample only once the whole prompt has been consumed, and only if
-            // the request asked for any tokens at all.
-            let last = seq.remaining.is_empty() && seq.max_new_tokens > 0;
+            // the request asked for any tokens at all (and was not preempted:
+            // its next input is then the last token it generated).
+            let last = seq.remaining.is_empty() && seq.max_new_tokens > 0 && !seq.resumed;
             if chunk_images.is_empty() {
                 text_tokens.extend_from_slice(&chunk);
                 text_slots.extend(std::iter::repeat_n(seq.slot, take));
@@ -1269,6 +1420,191 @@ impl Scheduler {
             }
         }
         deepest > 0 && deepest > pc.peek(&self.engine, &p.tokens)
+    }
+
+    // ---- the pooled KV cache (see the module docs) -------------------------
+
+    /// Make `need` bytes of the KV budget free, releasing idle slots' pages
+    /// (their prefix-cache state goes with them): least recently used first,
+    /// slots whose rows waiting `n > 1` choices need last, never `protect`.
+    /// Releases nothing and returns `false` when even all of them would not
+    /// make enough room.
+    fn kv_room(&mut self, need: usize, protect: &[usize]) -> Result<bool, String> {
+        // what prefilling sequences were promised but have not mapped yet
+        let need = need + self.kv_reserved();
+        let free = self.engine.kv_free();
+        if free >= need {
+            return Ok(true);
+        }
+        let st = &self.engine.state;
+        let mut idle: Vec<usize> = (0..st.slots)
+            .filter(|&s| !st.in_use[s] && !protect.contains(&s) && self.engine.kv_slot_bytes(s) > 0)
+            .collect();
+        let avail = free + idle.iter().map(|&s| self.engine.kv_slot_bytes(s)).sum::<usize>();
+        if avail < need {
+            return Ok(false);
+        }
+        idle.sort_by_key(|&s| {
+            let rows_wanted = self.groups.iter().any(|g| g.point.as_ref().is_some_and(|p| p.row_slots.contains(&s)));
+            (rows_wanted, self.prefix.as_ref().map_or(0, |pc| pc.last_used(s)))
+        });
+        for s in idle {
+            if self.engine.kv_free() >= need {
+                break;
+            }
+            self.kv_evict(s)?;
+        }
+        Ok(self.engine.kv_free() >= need)
+    }
+
+    /// Budget promised to prefilling sequences and not yet backed: a prompt
+    /// is reserved whole at admission and mapped call by call.
+    fn kv_reserved(&self) -> usize {
+        let max_len = self.engine.state.max_len;
+        self.live
+            .iter()
+            .filter(|l| !l.finished && l.is_prefilling())
+            .map(|l| self.engine.kv_need(l.slot, l.prompt_len.min(max_len)))
+            .sum()
+    }
+
+    /// Release idle `slot`'s pages and everything that relied on its rows.
+    fn kv_evict(&mut self, slot: usize) -> Result<(), String> {
+        if let Some(pc) = self.prefix.as_mut() {
+            pc.forget(slot);
+        }
+        self.slot_taken(slot, None);
+        self.engine.kv_release(slot, None)?;
+        self.kv_counts.evictions += 1;
+        Ok(())
+    }
+
+    /// Back the rows every decoding sequence may write in this step (its
+    /// next `SPEC_MAX_K + 1`, a verify's, plus the slack) while keeping what
+    /// prefilling sequences have reserved ([`Scheduler::kv_reserved`]: their
+    /// whole prompt, mapped by the calls themselves, each call the next
+    /// one's pages while it runs).  When the budget is short after releasing
+    /// idle slots, the youngest running request is preempted (queued again
+    /// at the head of the queue, its pages and reservation released), until
+    /// the rest fit; a request alone that cannot grow ends with `Length`.
+    fn kv_grow(&mut self) -> Result<(), String> {
+        let max_len = self.engine.state.max_len;
+        for l in &self.live {
+            let ahead = if !l.finished && l.is_prefilling() { l.prompt_len.min(max_len) } else { 0 };
+            self.engine.set_kv_ahead(l.slot, ahead);
+        }
+        loop {
+            let wants: Vec<(usize, usize)> = self
+                .live
+                .iter()
+                .filter(|l| !l.finished && !l.is_prefilling())
+                .map(|l| (l.slot, (self.engine.state.seq_len[l.slot] + SPEC_MAX_K + 1).min(max_len)))
+                .collect();
+            let need: usize = wants.iter().map(|&(s, e)| self.engine.kv_need(s, e)).sum();
+            if self.kv_room(need, &[])? {
+                for (s, e) in wants {
+                    self.engine.kv_ensure(s, e)?;
+                }
+                return Ok(());
+            }
+            let alive = self.live.iter().filter(|l| !l.finished).count();
+            let victim = (0..self.live.len())
+                .filter(|&i| {
+                    let l = &self.live[i];
+                    !l.finished && !l.has_images && !(l.prompt_logits && l.is_prefilling())
+                })
+                .max_by_key(|&i| self.live[i].id);
+            match victim {
+                Some(i) if alive >= 2 => self.preempt(i)?,
+                _ => {
+                    // nothing left to give up: whoever cannot grow ends here
+                    // (a prefill's reservation was checked at admission)
+                    let mut ended = 0;
+                    for l in self.live.iter_mut().filter(|l| !l.finished && !l.is_prefilling()) {
+                        let end = (self.engine.state.seq_len[l.slot] + SPEC_MAX_K + 1).min(max_len);
+                        if self.engine.kv_need(l.slot, end) > 0 {
+                            eprintln!(
+                                "[tenyak] KV cache: request {} cannot grow past {} tokens within the budget; it ends here (length)",
+                                l.id, self.engine.state.seq_len[l.slot]
+                            );
+                            l.finished = true;
+                            l.finish = Some(FinishReason::Length);
+                            self.kv_counts.unfit += 1;
+                            ended += 1;
+                        }
+                    }
+                    if ended == 0 {
+                        // only reservations are short (a budget lowered under
+                        // a running prefill): the forward reports it
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queue `live[i]` again at the head of the queue and release its slot
+    /// and pages: it is admitted again when there is room, prefills its
+    /// prompt and the tokens it had generated (recomputing their KV), and
+    /// carries on decoding from its last token with the same hooks.  The
+    /// tokens it already emitted stand; the rest is not bit-identical to an
+    /// uninterrupted run (prefill rounds differently from decode).
+    fn preempt(&mut self, i: usize) -> Result<(), String> {
+        let seq = self.live.remove(i);
+        let slot = seq.slot;
+        if let Some(pc) = self.prefix.as_mut() {
+            pc.forget(slot);
+        }
+        self.engine.free_sequence(slot);
+        self.slot_taken(slot, None);
+        self.engine.kv_release(slot, None)?;
+        self.pending_sync.retain(|p| p.0 != seq.id);
+        let n = seq.generated.len();
+        let mut tokens = seq.prompt;
+        if n > 1 {
+            tokens.extend_from_slice(&seq.generated[..n - 1]);
+        }
+        self.kv_counts.preemptions += 1;
+        eprintln!(
+            "[tenyak] KV cache: request {} preempted at {} tokens ({n} generated); it resumes when there is room",
+            seq.id,
+            tokens.len() + usize::from(n > 0)
+        );
+        self.pending.push_front(Pending {
+            id: seq.id,
+            tokens,
+            max_new_tokens: seq.max_new_tokens,
+            images: Vec::new(),
+            runs: VecDeque::new(),
+            hooks: seq.hooks,
+            splits: Vec::new(),
+            cold: false,
+            cache_points: seq.cache_points,
+            waited: false,
+            prompt_logits: false,
+            resume: Some(seq.generated),
+        });
+        Ok(())
+    }
+
+    /// A queued request the whole budget cannot hold (a preempted one that
+    /// grew past it) ends with `Length` and what it had generated.
+    fn kv_unfit_pending(&mut self, p: Pending, report: &mut StepReport) {
+        self.kv_counts.unfit += 1;
+        let generated = p.resume.unwrap_or_default();
+        eprintln!(
+            "[tenyak] KV cache: request {} ({} tokens) no longer fits the budget; it ends here (length)",
+            p.id,
+            p.tokens.len()
+        );
+        report.finished.push(p.id);
+        if let Some(mut h) = p.hooks {
+            h.on_finish(&generated, FinishReason::Length);
+        }
+        self.finished.push((p.id, generated));
+        if !self.groups.is_empty() {
+            self.end_children(p.id, FinishReason::Length, report);
+        }
     }
 
     /// One forward call and the sampling that follows it.
@@ -1439,6 +1775,11 @@ impl Scheduler {
         });
         while !self.groups[gi].waiting.is_empty() {
             let Some(dst) = self.fork_slot(&[]) else { break };
+            // the pooled KV cache: a choice that does not fit waits
+            let need = self.engine.kv_need(dst, pos);
+            if need > 0 && !self.kv_room(need, &[pslot, dst])? {
+                break;
+            }
             let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
             if self.fork_fault == ForkFault::SkipRunning {
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
@@ -1546,6 +1887,10 @@ impl Scheduler {
             calls: pt.calls.clone(),
             prompt_logits: false,
             cached: pt.cached,
+            prompt: if self.engine.kv_budget().is_some() { g.tokens.clone() } else { Vec::new() },
+            cache_points: if self.engine.kv_budget().is_some() { g.cache_points.clone() } else { Vec::new() },
+            has_images: false,
+            resumed: false,
         };
         if let Some(h) = l.hooks.as_mut() {
             h.on_admit(pt.cached);
@@ -1585,6 +1930,15 @@ impl Scheduler {
                     _ => dst,
                 };
                 let (pos, mtp_rows) = (pt.pos, pt.snap.as_ref().map_or(0, |s| s.mtp_rows));
+                // the pooled KV cache: wait until the copy fits
+                let need = self.engine.kv_need(dst, pos);
+                if need > 0 {
+                    let mut protect = prefer.clone();
+                    protect.push(dst);
+                    if !self.kv_room(need, &protect)? {
+                        break;
+                    }
+                }
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
                 let r = self.restore_fork(gi, src, dst);
                 if let Err(e) = r {
@@ -1647,6 +2001,7 @@ impl Scheduler {
                 cache_points: g.cache_points.clone(),
                 waited: false,
                 prompt_logits: false,
+                resume: None,
             });
         }
     }
@@ -1978,7 +2333,19 @@ impl Scheduler {
                         pc.release(&self.engine, seq.slot, seq.id, fed, head_next, calls);
                         self.engine.release_sequence(seq.slot);
                     }
-                    None => self.engine.free_sequence(seq.slot),
+                    None => {
+                        self.engine.free_sequence(seq.slot);
+                        // the pooled KV cache: nothing will resume from the
+                        // slot, unless choices of an `n > 1` request wait
+                        // for its rows; it keeps its first pages for the
+                        // next request (released when the room is needed)
+                        let rows_wanted = self.groups.iter().any(|g| g.point.as_ref().is_some_and(|p| p.row_slots.contains(&seq.slot)));
+                        if !rows_wanted {
+                            if let Err(e) = self.engine.kv_release(seq.slot, Some(0)) {
+                                eprintln!("[tenyak] KV cache: releasing slot {}: {e}", seq.slot);
+                            }
+                        }
+                    }
                 }
                 report.finished.push(seq.id);
                 let reason = seq.finish.unwrap_or(FinishReason::Length);

@@ -141,8 +141,15 @@ pub struct Metrics {
     // ---- gauges (set by the worker after every step and command) ----------
     pub running: Gauge,
     pub waiting: Gauge,
-    /// Sequence positions in use over `slots * max_len`.
+    /// Sequence positions in use over `slots * max_len`; with a pooled KV
+    /// cache, the pool's bytes held by running requests over its budget.
     pub kv_usage: Gauge,
+    /// Pooled KV cache: bytes held by idle slots' cached state (released
+    /// when room is needed) over the budget.
+    pub kv_cached: Gauge,
+    /// Pooled KV cache: running requests preempted, idle slots evicted.
+    pub preemptions: AtomicU64,
+    pub kv_evictions: AtomicU64,
     /// Prefix-cache snapshots held over the pool's capacity.
     pub snapshot_usage: Gauge,
     // ---- counters ---------------------------------------------------------
@@ -180,6 +187,9 @@ impl Metrics {
             running: Gauge::default(),
             waiting: Gauge::default(),
             kv_usage: Gauge::default(),
+            kv_cached: Gauge::default(),
+            preemptions: AtomicU64::new(0),
+            kv_evictions: AtomicU64::new(0),
             snapshot_usage: Gauge::default(),
             prompt_tokens: AtomicU64::new(0),
             generation_tokens: AtomicU64::new(0),
@@ -225,9 +235,30 @@ impl Metrics {
         gauge(
             &mut out,
             "vllm:kv_cache_usage_perc",
-            "KV-cache usage: sequence positions held by running requests over slots x max_len. 1 means 100 percent.",
+            "KV-cache usage: with --kv-cache-gb, the pool's bytes held by running requests over its budget; otherwise sequence positions held by running requests over slots x max_len. 1 means 100 percent.",
             &label,
             self.kv_usage.get(),
+        );
+        gauge(
+            &mut out,
+            "tenyak:kv_cache_cached_perc",
+            "With --kv-cache-gb: the pool's bytes held by idle slots' prefix-cache state (released when room is needed) over its budget. 1 means 100 percent.",
+            &label,
+            self.kv_cached.get(),
+        );
+        counter(
+            &mut out,
+            "vllm:num_preemptions_total",
+            "Running requests preempted to let others grow within the --kv-cache-gb budget (queued again, their KV recomputed).",
+            &label,
+            ld(&self.preemptions),
+        );
+        counter(
+            &mut out,
+            "tenyak:kv_cache_evictions_total",
+            "Idle slots whose KV pages (and prefix-cache state) were released to make room in the --kv-cache-gb budget.",
+            &label,
+            ld(&self.kv_evictions),
         );
         gauge(
             &mut out,
