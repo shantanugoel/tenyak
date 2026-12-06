@@ -31,6 +31,199 @@ Measurement tooling, all of which exists to keep a number honest:
 
 ---
 
+## Roadmap batch 0 measurements (2026-12-06, branch `roadmap/batch0-measure`)
+
+Three measurements taken to settle open questions before kernel work. Issues
+#37 and #42.
+
+### FP8 decode GEMV bandwidth — `docs/BACKLOG.md`'s "160-200 GB/s" is not reproducible
+
+`docs/BACKLOG.md` ("FP8 follow-ups") states `k_moed_up_fp8` / `k_moed_down_fp8`
+*"reach ~160-200 GB/s standalone"*, which would make widening their 8-byte
+`uint2` loads (#22) worth ~1.5-2 ms/token. `moefp8check` says otherwise.
+
+`moefp8check` now reports achieved GB/s alongside the times. The read set is the
+number of **distinct** experts in the first T rows of `idx_all`, counted
+directly — `idx_all` comes from `Rng(5)` so it is deterministic, and the
+expectation `E*(1-(1-k/E)^T)` would overstate the real read set by 1.8% at T=4
+and 3.0% at T=16. Three runs, `tools/gpu`, exclusive:
+
+| T | distinct experts | BF16 ms | BF16 GB/s | FP8 ms | FP8 GB/s |
+|---|---|---|---|---|---|
+| 1 | 8 | 0.242-0.254 | 223.4-234.2 | 0.143-0.152 | 206.8-220.8 |
+| **4** | 30 | 0.836-0.857 | 227.7-233.3 | 0.450-0.469 | **214.5-223.8** |
+| **16** | 99 | 2.746-2.759 | 228.0-229.1 | 1.425-1.448 | **219.4-222.9** |
+
+`moefp8check` prints the distinct-expert count next to each row, so the column is
+reproducible from the tool's own output.
+
+**FP8 runs at 207-224 GB/s against BF16's 223-234 GB/s — a 3-6% gap, not
+20-30%.** Read T=4 and T=16, not T=1: at T=1 the shared expert is 20% of FP8
+bytes and this harness cannot observe whether it is DRAM- or L2-served. If it
+is L2-served, T=1 FP8 routed-only is 25.166 MB / (0.143..0.152 ms) =
+**165.6-176.0 GB/s**, which *is* inside BACKLOG's band.
+
+These timings need no effort to make them cold: at T=1 the read set is 31.5 MB
+(FP8) / 56.6 MB (BF16), both over the 24 MiB L2, and every weight load is
+`__ldcs` (evict-first) — `ld_stream16` for bf16
+(`kernels/tenyak_moe.cu:1299`) and `ld_stream8` for fp8 (`:1515`).
+
+**#22's payoff:** the FP8 expert traffic is 1.0066 GB/token. At T=16's 220 GB/s
+that is 4.58 ms against 4.32 ms at 233 GB/s — **0.26 ms/token**. At T=1's low
+end (206.8 GB/s) it is 4.87 ms, so the gap is **up to 0.55 ms/token**. Either way
+it is 0.8-1.7% of a 32 ms step, not the 1.5-2 ms the issue assumed. Note the
+0.26 ms figure assumes widening the loads would bring FP8 to **parity** with
+BF16's 233 GB/s; that is an assumption, not a measurement.
+
+Two caveats on what this refutes. `docs/BACKLOG.md` says "**standalone**" and
+`moefp8check` times the up/down **pair** fused, so this refutes the figure for
+the pair, not per kernel; a 2/3-1/3 up/down split at 200/280 GB/s still averages
+221. And `moedcheck` has no per-kernel timing, so the 160-200 figure has no
+reproducible origin anywhere in the repo.
+
+### Decode stage profiles at B=1 / 4 / 32 on real text
+
+`TENYAK_PROFILE=1 TENYAK_GPUPROF=1 tools/gpu --exclusive ./target/release/ctxbench
+models/qwen4-35b-a3b --slots N --len 4096 --chunk 4096 --decode 64 --repeat 2
+--prompt refdata/prompts/prompt-16k.txt`, pass 2, **BF16 checkpoint**
+(`models/qwen4-35b-a3b` has no `quantization_config` and `experts.gate_up_proj`
+is `[256,1024,2048]` BF16), dense KV.
+
+**`--prompt` is not optional.** Without it `ctxbench.rs:64-81` prefills every
+slot with a synthetic id stream `((slot*7919 + step*31 + 5) % (vocab-1))`, whose
+routing is not representative — an earlier run without it under-measured MoE by
+14% (86.4 vs 100.9 ms/call at B=32).
+
+`ms/call` is the profiler's label (`crates/tenyak-engine/src/profile.rs:171`) and
+means **one decode step with all 40 layers summed**, not one kernel call.
+
+| stage | B=1 | B=4 | B=32 |
+|---|---|---|---|
+| **moe** | **10.758 (32.1%)** | **29.387 (51.5%)** | **100.871 (57.9%)** |
+| deltanet | 9.716 (29.0%) | 11.993 (21.0%) | 32.967 (18.9%) |
+| hyper-conn | 3.698 (11.0%) | 4.970 (8.7%) | 7.233 (4.2%) |
+| lm_head | 4.308 (12.9%) | 4.245 (7.4%) | 4.596 (2.6%) |
+| other | 3.052 (9.1%) | 3.330 (5.8%) | 17.831 (10.2%) |
+| qsa attention | 0.545 (1.6%) | 1.515 (2.7%) | 6.720 (3.9%) |
+| qsa indexer | 0.543 (1.6%) | 0.695 (1.2%) | 2.735 (1.6%) |
+| hc-post | 0.648 (1.9%) | 0.659 (1.2%) | 0.873 (0.5%) |
+| ngram upload | 0.218 (0.7%) | 0.245 (0.4%) | 0.371 (0.2%) |
+| unattributed | 0.000 | 0.000 | 0.000 |
+| **WALL** | **33.486** | **57.039** | **174.196** |
+
+Aggregate: B=1 29.6 tok/s, B=4 68.7 tok/s, B=32 174.1 tok/s. Those imply
+33.78 / 58.22 / 183.8 ms steps against WALL 33.486 / 57.039 / 174.196 — a
+constant **~0.30 ms/slot of unprofiled overhead** outside the stage profile
+(host argmax over `slots x 248,320` f32 logits, `ctxbench.rs:173-186`). Do not
+read 32 / 174.196 = 183.7 tok/s as a contradiction.
+
+`other` is `Stage::Other` (`profile.rs:94`) — the QSA dense projections
+(`q/k/v/index_qk`, `o_proj`), `final_hc`, `embed`, `ple_host`, and the logits
+D2H + `bf16_to_f32`. `unattributed` is a *separate* bucket and is 0.000 here.
+
+**MoE grows from 32% of a 1-stream step to 58% at B=32** — that is the target for
+#31's narrow tile at T=17..255.
+
+**Open discrepancy, unresolved — and there are two candidate explanations.** A
+uniform router at T=32 touches `256*(1-(248/256)^32)` = **163.31** distinct
+experts (note `k=8`, so the base is `248/256`, not `255/256`): 41.10 GB routed
++ 0.25 GB shared = 41.35 GB = **177.5 ms** at 233 GB/s. Measured is 100.871 ms,
+i.e. **409.9 GB/s — 1.74x the 235 GB/s read roof.** So the real read set is
+substantially smaller than uniform predicts: 23.50 GB, or **~93 distinct
+experts/layer**.
+
+* **Router skew.** `docs/BENCH.md`'s 4-stream row is the supporting evidence: a
+  4-stream step *"reads ~2x the expert bytes"* of a 1-stream step, where uniform
+  predicts 3.82x.
+* **Harness artifact.** `ctxbench.rs:78` feeds `ids[(slot*7919+step) % len]` —
+  32 windows of the **same** 16k prompt, with **~23% mean pairwise token
+  overlap**. That depresses cross-slot expert diversity on its own, and it means
+  the 57.9% MoE share may be optimistic for 32 genuinely independent streams.
+
+**Do not size #31's win from this until it is measured directly** — a capture of
+`router.<tag>.topk_indices` (`forward.rs:2335`) on 32 independent sequences would
+settle it. `moefp8check` draws indices uniformly, so it *over*-states expert
+traffic relative to real routing.
+
+This profile is **not** evidence about #22's kernels: at `--slots 32` the MoE
+stage runs the **grouped** kernel, while `k_moed_up_fp8`/`k_moed_down_fp8` are
+the T<=16 decode path (`forward.rs:51-53`, `docs/DESIGN.md` §2.2).
+
+### n-gram page-cache residency (#42)
+
+`tmp/incore_ngram.py`: `mmap` + `mincore` over the 128 n-gram shard tensors.
+Reads no data, touches no GPU. The table is 160,003,584 rows x 256 B = 38.15 GiB
+= 10,000,224 pages. A token reads 16 rows; each head owns a disjoint ~10M-row
+range (`ngram.rs:68-84`), so a token touches **16.0 disjoint shards**, not 15.1.
+And 0 of 128 shard tensors have 256-byte-aligned file offsets, so 1/16 of rows
+straddle a page boundary — **~1.0625 pages/row, ~17.0 pages/token**.
+
+Each point below was taken from a **cold** cache (`tools/coldcache`, which evicts
+the n-gram shards too) with a freshly started engine, so they are independent:
+
+| workload | tokens | measured | model (straddle-corrected) |
+|---|---|---|---|
+| 4 x 21.6k **synthetic** distinct prompts | 86,722 | **4.62 GiB** | 5.23 GiB (88.4%) |
+| 4 x 3.4k **real prose** distinct prompts | 13,879 | **0.39 GiB** | 0.89 GiB (43.8%) |
+
+**Model:** occupancy- and straddle-corrected,
+`pages = 10,000,224 * (1 - exp(-16N*1.0625/10,000,224))`.
+
+The synthetic corpus (`tmp/mkcorpus.py`, uniform over 1,436 words) has 98.1%
+unique word bigrams; `essay.txt` has 83.9%. Since 8 of the 16 hash heads are
+2-grams (`ple.rs:138-146`), real Zipfian text has a smaller working set than the
+synthetic probe — 43.8% of the model, against 88.4% for synthetic. **Treat the
+synthetic number as a per-token upper bound**; both saturate at the table size by
+~437k tokens, so it is not an upper bound on the *saturated* working set.
+
+**The real-prose shortfall is only partly explained — do not close #42 on this.**
+The hash is over **token ids**, not words: `essay.ids` is 74.0% unique token
+bigrams and 94.4% unique trigrams, so repetition accounts for only
+`8*0.26 + 8*0.056` = ~2.5 of the 9.4-page shortfall (~27%). Measured is
+0.39 GiB / 13,879 tokens = **7.6 pages/token against the model's 17.0**. A ~1.9x
+gap remains unexplained and needs its own investigation.
+
+**Crossover** (occupancy- and straddle-corrected, in GiB throughout):
+
+| free page cache | crossover at |
+|---|---|
+| 24.6 GiB (this config) | ~609k distinct tokens |
+| 20.0 GiB | ~437k distinct tokens |
+| 18.6 GiB | ~393k distinct tokens |
+| 11.8 GiB | ~218k distinct tokens |
+| 5.0 GiB | ~83k distinct tokens |
+
+At the shipped config the cache is **not binding below ~609k distinct tokens and
+is binding at the configured maximum**: 4 streams at `--max-len 172032` = 688,128
+tokens, which the model puts at **26.3 GiB of the 38.15 GiB table (69%)**.
+Residency cannot exceed the table's own size, so it saturates rather than
+exhausting it — but the working set is 1.07x the free cache, and the margin is
+thin. The cost is bounded: LRU evicts random pages, so it asymptotes at the cold
+3.93 ms/token rather than growing. Note 3.93 ms/token is the right figure for
+1-4 stream plain decode because `store.rs:1861` sets
+`threads = (rows/64).max(1)` — one thread at T<=4; prefill and speculative
+verify run multi-threaded and see 0.71 ms/token.
+
+This is the gate for #40, #43 and #41. The observed ~110 GB is now itemised from
+the server's own startup log, **in GiB throughout**:
+
+| item | GiB |
+|---|---|
+| weights | 67.69 |
+| state (KV + MTP head + recurrent) | 15.13 |
+| prefix store | 8.00 |
+| workspace | 3.50 |
+| snapshot pool (16 x 71.9 MiB) | 1.12 |
+| vision tower | 0.83 |
+| DFlash2 drafter | 0.74 |
+| **total** | **97.01** (= 104.2 GB) |
+| **free of 121.6 GiB** | **24.59** |
+
+The observed ~110 GB leaves **~6 GB unaccounted** (CUDA context, allocator
+fragmentation, cuBLASLt workspace). **For #38 this has to become one number** —
+`memplan` must itemise the same set and report free memory in the same unit the
+crossover table uses.
+
 ## FP8 checkpoint
 
 `Qwen/Qwen4-35B-A3B-FP8` (2026-12-06, on top of 3112042). Measured by
