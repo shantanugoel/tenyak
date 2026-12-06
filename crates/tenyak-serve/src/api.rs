@@ -377,6 +377,10 @@ impl Api {
             "running_requests": s.running.load(Ordering::Relaxed),
             "waiting_requests": s.waiting.load(Ordering::Relaxed),
             "waiting_choices": s.waiting_choices.load(Ordering::Relaxed),
+            // the longest any request has waited for a slot since start, in
+            // milliseconds (0: none has had to wait); it never decays, so a
+            // rising value says the queue, not the model, is the slow part
+            "max_queue_ms": s.max_queue_us.load(Ordering::Relaxed) as f64 / 1000.0,
             "steps": s.steps.load(Ordering::Relaxed),
             "rows": s.rows.load(Ordering::Relaxed),
             "failed_requests": s.failed.load(Ordering::Relaxed),
@@ -399,6 +403,10 @@ impl Api {
                 "copies": s.prefix_copies.load(Ordering::Relaxed),
                 "copied_tokens": s.prefix_copied_tokens.load(Ordering::Relaxed),
                 "waits": s.prefix_waits.load(Ordering::Relaxed),
+                // cached tokens a slot held that were discarded for a
+                // shallower resume (or a miss) and not kept by the store
+                "discards": s.prefix_discards.load(Ordering::Relaxed),
+                "lost_tokens": s.prefix_lost_tokens.load(Ordering::Relaxed),
                 "store": {
                     "enabled": self.worker.info().prefix_store_bytes > 0,
                     "budget_bytes": self.worker.info().prefix_store_bytes,
@@ -1302,7 +1310,7 @@ impl Api {
         let mut choices = Vec::with_capacity(events.len());
         let mut timings = Vec::with_capacity(events.len());
         let mut finishes = Vec::with_capacity(events.len());
-        let (mut completion_total, mut cached) = (0usize, 0usize);
+        let (mut completion_total, mut cached, mut reasoning_total) = (0usize, 0usize, 0usize);
         for ev in events {
             let GenEvent::Done {
                 index,
@@ -1320,6 +1328,7 @@ impl Api {
             else {
                 return conn.send(&error(500, "server_error", "the engine ended without a result"));
             };
+            let reasoning_n = self.reasoning_tokens(&token_ids, req.thinking_opened);
             let (content, reasoning, tool_calls) = self.parse_chat(token_ids, content, reasoning, stop.as_deref(), req);
             let mut message = json!({
                 "role": "assistant",
@@ -1347,6 +1356,7 @@ impl Api {
                 cached = cached_tokens;
             }
             completion_total += completion_tokens;
+            reasoning_total += reasoning_n;
             timings.push(*t);
             finishes.push(finish_reason);
         }
@@ -1357,7 +1367,7 @@ impl Api {
             "created": self.created,
             "model": self.model_id,
             "choices": choices,
-            "usage": usage(prompt_tokens, completion_total, cached),
+            "usage": usage(prompt_tokens, completion_total, cached, reasoning_total),
             "timings": timings.to_json(),
         });
         if let (Some(k), Some(p)) = (req.lp.prompt, plp.as_deref()) {
@@ -1425,10 +1435,13 @@ impl Api {
             .unwrap_or(false);
         let mut completion_tokens = 0usize;
         let mut cached = 0usize;
+        let mut reasoning_tokens = 0usize;
         let mut timings: Vec<Option<Timings>> = vec![None; n];
         let mut finishes: Vec<&str> = vec![""; n];
         let mut left = n;
         let mut timed_out = false;
+        // set when the stream ended in an error event: no usage chunk then
+        let mut failed = false;
         loop {
             let ev = match self.next_event(conn, id, &rx) {
                 Next::Event(ev) => *ev,
@@ -1495,6 +1508,7 @@ impl Api {
                     let pending = &mut pending[index];
                     pending.extend(logprobs.into_iter().skip(received[index]));
                     completion_tokens += c;
+                    reasoning_tokens += self.reasoning_tokens(&token_ids, req.thinking_opened);
                     if index == 0 {
                         cached = cached_tokens;
                     }
@@ -1502,6 +1516,7 @@ impl Api {
                         // every choice shares the deadline: one error event
                         // once they have all ended, counting all their tokens
                         timed_out = true;
+                        failed = true;
                         timings[index] = Some(*t);
                         left -= 1;
                         if left == 0 {
@@ -1558,7 +1573,7 @@ impl Api {
                         // reason carries `usage` and `timings`, asked for or not
                         let all: Vec<Timings> = timings.iter().flatten().cloned().collect();
                         let merged = Timings::merged(&all);
-                        body["usage"] = usage(prompt_tokens, completion_tokens, cached);
+                        body["usage"] = usage(prompt_tokens, completion_tokens, cached, reasoning_tokens);
                         body["timings"] = merged.to_json();
                         conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
                         self.log_done(id, &finishes.join(","), prompt_tokens, &merged);
@@ -1576,18 +1591,22 @@ impl Api {
                         }
                     });
                     conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
+                    failed = true;
                     break;
                 }
             }
         }
-        if include_usage {
+        if include_usage && !failed {
+            // the same `usage` and `timings` the finish chunk carried
+            let all: Vec<Timings> = timings.iter().flatten().cloned().collect();
             let body = json!({
                 "id": id_str,
                 "object": "chat.completion.chunk",
                 "created": self.created,
                 "model": self.model_id,
                 "choices": [],
-                "usage": usage(prompt_tokens, completion_tokens, cached),
+                "usage": usage(prompt_tokens, completion_tokens, cached, reasoning_tokens),
+                "timings": Timings::merged(&all).to_json(),
             });
             conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
         }
@@ -1606,6 +1625,7 @@ impl Api {
         let mut choices = Vec::with_capacity(submitted.len() * n);
         let (mut completion_total, mut cached_total) = (0usize, 0usize);
         let mut last_timings = None;
+        let mut reasoning_total = 0usize;
         let ids: Vec<u64> = submitted.iter().map(|s| s.0).collect();
         for (p, ((id, rx), prompt)) in submitted.into_iter().zip(prompts).enumerate() {
             let (dones, plp) = match self.collect(conn, id, rx, n) {
@@ -1625,6 +1645,7 @@ impl Api {
                     return conn.send(&error(500, "server_error", "the engine ended without a result"));
                 };
                 completion_total += completion_tokens;
+                reasoning_total += self.reasoning_tokens(&token_ids, false);
                 if index == 0 {
                     cached_total += cached_tokens;
                 }
@@ -1673,7 +1694,7 @@ impl Api {
             "created": self.created,
             "model": self.model_id,
             "choices": choices,
-            "usage": usage(req.prompt_tokens, completion_total, cached_total),
+            "usage": usage(req.prompt_tokens, completion_total, cached_total, reasoning_total),
             "timings": last_timings.unwrap_or_default().to_json(),
         });
         conn.send(&Response::json(200, &body))
@@ -1735,10 +1756,13 @@ impl Api {
         let mut pending: Vec<Vec<TokenLogprob>> = vec![Vec::new(); n];
         let mut completion_tokens = 0usize;
         let mut cached = 0usize;
+        let mut reasoning_tokens = 0usize;
         let mut timings: Vec<Option<Timings>> = vec![None; n];
         let mut finishes: Vec<&str> = vec![""; n];
         let mut left = n;
         let mut timed_out = false;
+        // set when the stream ended in an error event: no usage chunk then
+        let mut failed = false;
         loop {
             let ev = match self.next_event(conn, id, &rx) {
                 Next::Event(ev) => *ev,
@@ -1785,17 +1809,19 @@ impl Api {
                     pending[index].clear();
                     chunk(conn, index, &content, lp, None, None)?;
                 }
-                GenEvent::Done { index, finish, completion_tokens: c, cached_tokens, timings: t, logprobs, held_content, .. } => {
+                GenEvent::Done { index, finish, completion_tokens: c, cached_tokens, timings: t, token_ids, logprobs, held_content, .. } => {
                     if index >= n || timings[index].is_some() {
                         continue;
                     }
                     completion_tokens += c;
+                    reasoning_tokens += self.reasoning_tokens(&token_ids, false);
                     if index == 0 {
                         cached = cached_tokens;
                     }
                     if finish == Finish::Timeout || timed_out {
                         // as in `stream_chat`
                         timed_out = true;
+                        failed = true;
                         timings[index] = Some(*t);
                         left -= 1;
                         if left == 0 {
@@ -1839,7 +1865,7 @@ impl Api {
                     if left == 0 {
                         let all: Vec<Timings> = timings.iter().flatten().cloned().collect();
                         let merged = Timings::merged(&all);
-                        body["usage"] = usage(req.prompt_tokens, completion_tokens, cached);
+                        body["usage"] = usage(req.prompt_tokens, completion_tokens, cached, reasoning_tokens);
                         body["timings"] = merged.to_json();
                         conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
                         self.log_done(id, &finishes.join(","), req.prompt_tokens, &merged);
@@ -1857,18 +1883,22 @@ impl Api {
                         }
                     });
                     conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
+                    failed = true;
                     break;
                 }
             }
         }
-        if include_usage {
+        if include_usage && !failed {
+            // the same `usage` and `timings` the finish chunk carried
+            let all: Vec<Timings> = timings.iter().flatten().cloned().collect();
             let body = json!({
                 "id": id_str,
                 "object": "text_completion",
                 "created": self.created,
                 "model": self.model_id,
                 "choices": [],
-                "usage": usage(req.prompt_tokens, completion_tokens, cached),
+                "usage": usage(req.prompt_tokens, completion_tokens, cached, reasoning_tokens),
+                "timings": Timings::merged(&all).to_json(),
             });
             conn.write_chunk(format!("data: {body}\n\n").as_bytes())?;
         }
@@ -2814,13 +2844,16 @@ impl CompletionRequest {
 // ---------------------------------------------------------------- helpers
 
 /// The `usage` object: OpenAI's, with the prompt tokens the prefix cache
-/// reused in `prompt_tokens_details.cached_tokens`.
-fn usage(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize) -> Value {
+/// reused in `prompt_tokens_details.cached_tokens` and the response's
+/// reasoning tokens in `completion_tokens_details.reasoning_tokens` (what
+/// llama-swap and other proxies read; `0` when the response had none).
+fn usage(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize, reasoning_tokens: usize) -> Value {
     json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "prompt_tokens_details": { "cached_tokens": cached_tokens },
+        "completion_tokens_details": { "reasoning_tokens": reasoning_tokens },
     })
 }
 

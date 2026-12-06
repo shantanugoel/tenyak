@@ -178,13 +178,21 @@ fn main() {
     let (ref_direct, n0) = direct(&mut dense, false);
     let mut sched = Scheduler::new(dense, CHUNK, CHUNK).expect("scheduler");
     let (ref_a, ref_b) = run_ab(&mut sched);
-    // phase 3's unconstrained reference (same schedule up to a preemption)
+    // phase 3's unconstrained reference (same schedule up to a preemption),
+    // and phase 3 itself, run with the decode-only interleave off: the
+    // scenario is about preemption, and with the interleave on the steps of
+    // decoders alone make room from idle slots often enough that this budget
+    // forces none.  The interleave gets its own run below.
+    std::env::set_var("TENYAK_DECODE_STEPS", "0");
+    let mut sched3 = Scheduler::new(sched.into_engine(), CHUNK, CHUNK).expect("scheduler");
+    std::env::remove_var("TENYAK_DECODE_STEPS");
     let refs3: Vec<Out> = {
-        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3).1).collect();
-        sched.run_to_idle().expect("run");
+        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched3, p, d3).1).collect();
+        sched3.run_to_idle().expect("run");
         outs.iter().map(take).collect()
     };
-    drop(sched);
+
+    drop(sched3);
 
     // ---- 1. growth on the engine, and the negative control -----------------
     let mut eng = Engine::with_kv_cache(dir, CHUNK, SLOTS, max_len, logits, Some(64 << 30)).expect("pooled engine");
@@ -238,13 +246,20 @@ fn main() {
     );
 
     // ---- 3. a budget too small for all four to grow -----------------------
+    // The scenario is about preemption, so it runs with the decode-only
+    // interleave off (`TENYAK_DECODE_STEPS=0`), the schedule it was written
+    // for: with the interleave on, the steps of decoders alone make room
+    // from idle slots more often and this budget no longer forces a
+    // preemption.  The interleave gets its own run below.
     for prefix in [false, true] {
         let mut eng = sched.into_engine();
         // the four prompts, plus room for one slot's growth past its page
         let fit = eng.kv_fresh(p3);
         let grown = eng.kv_fresh(p3 + d3);
         eng.set_kv_budget(SLOTS * fit + (grown - fit)).expect("budget");
+        std::env::set_var("TENYAK_DECODE_STEPS", "0");
         sched = Scheduler::new(eng, CHUNK, CHUNK).expect("scheduler");
+        std::env::remove_var("TENYAK_DECODE_STEPS");
         if prefix {
             // no tail cache point: with quantised KV rows the prompts pass
             // `tail_min_prompt`, and a split prefill is not bit-identical to
@@ -299,6 +314,52 @@ fn main() {
             let e = sched.engine();
             check(e.kv_used() <= floor, &format!("{tag}: every page past the free slots' first released"), format!("{} bytes backed, at most {floor}", e.kv_used()));
         }
+    }
+
+    // ---- 4. the same budget with the decode-only interleave on ------------
+    // (its default): the four requests must still end as the unconstrained
+    // run did, inside the budget, with room made by preempting or by
+    // evicting idle slots.
+    {
+        let mut eng = sched.into_engine();
+        let fit = eng.kv_fresh(p3);
+        let grown = eng.kv_fresh(p3 + d3);
+        eng.set_kv_budget(SLOTS * fit + (grown - fit)).expect("budget");
+        std::env::set_var("TENYAK_DECODE_STEPS", "2");
+        let mut sched = Scheduler::new(eng, CHUNK, CHUNK).expect("scheduler");
+        std::env::remove_var("TENYAK_DECODE_STEPS");
+        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3).1).collect();
+        // steps of decoders alone, and steps that carry both kinds of row
+        let (mut decode_only, mut mixed) = (0usize, 0usize);
+        while !sched.is_idle() {
+            let r = sched.step().expect("step");
+            if r.decoding > 0 && r.prefilling == 0 {
+                decode_only += 1;
+            }
+            if r.decoding > 0 && r.prefilling > 0 {
+                mixed += 1;
+            }
+        }
+        let k = sched.kv_counts();
+        let got: Vec<Out> = outs.iter().map(take).collect();
+        let complete = got.iter().zip(&refs3).all(|(o, r)| o.tokens.len() == r.tokens.len() && o.finished == r.finished && o.finished.is_some());
+        let e = sched.engine();
+        check(
+            complete && k.unfit == 0 && k.preemptions + k.evictions >= 1 && e.kv_used() <= e.kv_budget().unwrap_or(0)
+                && decode_only > 0 && mixed == 0,
+            "budget, decode-only steps interleaved: all four end as unconstrained, within the budget",
+            format!(
+                "{} preemptions, {} evictions, {} unfit; {} of {} bytes; {} decode-only steps, {} mixed; tokens {:?}",
+                k.preemptions,
+                k.evictions,
+                k.unfit,
+                e.kv_used(),
+                e.kv_budget().unwrap_or(0),
+                decode_only,
+                mixed,
+                got.iter().map(|o| o.tokens.len()).collect::<Vec<_>>()
+            ),
+        );
     }
 
     if fails > 0 {

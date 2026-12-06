@@ -113,8 +113,18 @@ pub struct Timings {
     /// Draft tokens verified, and accepted, by speculative steps.
     pub draft_n: usize,
     pub draft_n_accepted: usize,
+    /// Speculative steps that verified at least one draft token: with
+    /// `draft_n` it gives the drafts verified per step, which is what makes
+    /// `draft_n_accepted / draft_n` comparable between requests (a lone
+    /// stream verifies a whole block, several streams only the rows the
+    /// planner admits, and a step that carries prefill rows verifies none).
+    pub draft_rounds: usize,
     /// From reaching the engine thread to getting a slot.
     pub queue_ms: f64,
+    /// From arrival at the HTTP layer to the engine thread: tokenising the
+    /// prompt and waiting for the step in flight.  With `queue_ms`,
+    /// `prompt_ms` and `predicted_ms` it accounts for the whole request.
+    pub intake_ms: f64,
     /// From arrival at the HTTP layer to the first token.
     pub ttft_ms: f64,
 }
@@ -141,12 +151,16 @@ impl Timings {
             predicted_ms: if started.is_empty() { 0.0 } else { (t1 - t0).max(0.0) },
             draft_n: choices.iter().map(|t| t.draft_n).sum(),
             draft_n_accepted: choices.iter().map(|t| t.draft_n_accepted).sum(),
+            draft_rounds: choices.iter().map(|t| t.draft_rounds).sum(),
             ..first.clone()
         }
     }
 
     /// The `timings` object of a response, as llama.cpp's server writes it,
-    /// plus `queue_ms` and `ttft_ms`.
+    /// plus `draft_rounds`, `queue_ms`, `intake_ms` and `ttft_ms`.  The four
+    /// phases add up to the request's wall time (less the tail after its last
+    /// token): `intake_ms` (arrival to the engine thread) + `queue_ms` (to a
+    /// slot) + `prompt_ms` (to the first token) + `predicted_ms` (to the last).
     pub fn to_json(&self) -> serde_json::Value {
         let per = |n: usize, ms: f64| if ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 };
         let per_tok = |n: usize, ms: f64| if n > 0 { ms / n as f64 } else { 0.0 };
@@ -162,7 +176,9 @@ impl Timings {
             "predicted_per_second": per(self.predicted_n, self.predicted_ms),
             "draft_n": self.draft_n,
             "draft_n_accepted": self.draft_n_accepted,
+            "draft_rounds": self.draft_rounds,
             "queue_ms": self.queue_ms,
+            "intake_ms": self.intake_ms,
             "ttft_ms": self.ttft_ms,
         })
     }
@@ -378,6 +394,7 @@ pub struct ServeHooks {
     last_token: Option<Instant>,
     draft_n: usize,
     draft_n_accepted: usize,
+    draft_rounds: usize,
     /// Metrics recorded (exactly once per request).
     accounted: bool,
     // ---- logprobs and logit_bias ----
@@ -451,6 +468,7 @@ impl ServeHooks {
             last_token: None,
             draft_n: 0,
             draft_n_accepted: 0,
+            draft_rounds: 0,
             accounted: false,
             lp_top: req.logprobs,
             lp_mode: req.logprobs_mode,
@@ -512,7 +530,9 @@ impl ServeHooks {
             },
             draft_n: self.draft_n,
             draft_n_accepted: self.draft_n_accepted,
+            draft_rounds: self.draft_rounds,
             queue_ms: ms(self.submitted, admitted),
+            intake_ms: ms(self.arrived, self.submitted),
             ttft_ms: first.map_or(0.0, |f| ms(self.arrived, f)),
         }
     }
@@ -752,12 +772,20 @@ impl RequestHooks for ServeHooks {
         self.cached_tokens = cached_tokens;
         let now = Instant::now();
         self.admitted = Some(now);
-        self.metrics().queue.observe(now.saturating_duration_since(self.submitted).as_secs_f64());
+        // only choice 0 waited for a slot; a later choice starts when the
+        // first one's prompt is consumed (`Scheduler::submit_n`)
+        if self.index == 0 {
+            let waited = now.saturating_duration_since(self.submitted);
+            self.metrics().queue.observe(waited.as_secs_f64());
+            // the longest wait for a slot since the server started, for /health
+            self.stats.max_queue_us.fetch_max(waited.as_micros() as u64, Ordering::Relaxed);
+        }
     }
 
     fn on_spec(&mut self, drafted: usize, accepted: usize) {
         self.draft_n += drafted;
         self.draft_n_accepted += accepted;
+        self.draft_rounds += 1;
     }
 
     fn wants_prompt_logits(&self) -> bool {

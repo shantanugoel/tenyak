@@ -418,6 +418,25 @@ below its committed length do not change while it decodes (rollback only
 rewinds rows past it), so they are copied between two of its steps. Image
 and video placeholders end the match (different images share one id).
 
+**What a slot loses when another request takes it.**  A slot is the only
+place a conversation's state lives (without a store, §5.8), and a slot that
+is taken keeps only what the new request reuses: an in-place resume at `r`
+drops the snapshots past `r` and truncates the slot's tokens to `r`, and a
+copy into the slot drops all of them.  So with more conversations in flight
+than slots, the reuse depth collapses to whatever every request shares (the
+end of the system and tools block, typically), and a conversation whose
+system block is not shared is cold on every turn: measured with 6
+conversations on 4 slots and a 12k-token system block, every turn resumed at
+exactly the boundary and the sixth conversation reused nothing, although
+each turn's prompt extended its own previous turn.  The engine reports what
+goes: `Admission::lost` on the per-request prefix log line, and
+`prefix_cache.discards` / `lost_tokens` in `/health` and
+`tenyak:prefix_cache_discards_total` / `tenyak:prefix_cache_lost_tokens_total`
+in `/metrics`.  `--prefix-cache-gb` is what keeps it (the same run then
+resumes at the previous turn's prompt end, TTFT 9-13 s -> 1-2.5 s); an
+in-place resume at a shallower point stores what the slot held past `r`
+first, as a copy into it always did.
+
 **Cache points.**
 
 * the live end, free: the next turn of a chat (with `preserve_thinking`, the
@@ -838,10 +857,11 @@ wanted anyway, the store when it is not.  A stored conversation costs more
 than its KV pages in a slot (the state copies), and a store hit pays a copy
 in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
 
-* **What is stored.**  When an idle slot is about to lose everything it
-  holds (a request that reuses none of it takes it from position 0, a hit
-  is copied into it, an `n > 1` choice starts in it, or the pooled KV cache
-  evicts it), and only then: its positional rows `[0, len)` (the QSA KV
+* **What is stored.**  When an idle slot is about to lose what it holds (a
+  request that reuses none of it takes it from position 0, a hit is copied
+  into it, an in-place resume at a shallower point cuts it back, an `n > 1`
+  choice starts in it, or the pooled KV cache evicts it), and only then: its
+  positional rows `[0, len)` (the QSA KV
   rows in the cache's dtype with their scales, the pooled indexer keys of
   the complete groups, the MTP head's rows and keys; `Engine::store_ranges`,
   the same ranges a copy between slots moves) and its resume points, each a

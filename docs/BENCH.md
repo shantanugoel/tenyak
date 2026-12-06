@@ -327,6 +327,62 @@ recomputed, no shared copy of the rows — at T ≥ 4 that 64 KB copy had cut it
 to one block per SM): T=8 0.097 → 0.051 ms, T=1 0.022 → 0.018 ms
 (`hccheck --t N --bench 50`), and plain decoding is bit-identical to before.
 
+### Serving under load: decode next to a prefill, reuse depth, acceptance (issues 14-17)
+
+Measured 2026-12-06 on the BF16 checkpoint with DFlash2, `--slots 4
+--max-len 131072` and the serving defaults, through `tenyak-serve` (two
+clients: A, a 600-token decode; B, a 31k-token prompt submitted 3 s later).
+
+**Decode next to a prefill.**  A step that carries prefill rows costs ~0.3-0.4 s
+whatever it verifies (the call reads every expert), so a decoder in it
+advances one token. `TENYAK_DECODE_STEPS=N` runs N steps of the decoders alone
+between steps that carry prefill, and those prefill steps carry no decoder
+rows: a decode-only step costs ~0.06-0.13 s and, with speculation, commits ~2
+tokens each, and every token a decoder commits is then computed in a call of
+at most 16 rows, the row-invariant range, whether or not speculation is on
+(`schedcheck`, "speculation alongside a prefill"). A prefilling request's own
+tokens can still differ between a plain and a speculative run: its chunks are
+capped while a decoder is live, and a decoder that finishes sooner under
+speculation raises that cap at another offset, which is the dependence on
+arrival timing plain batching already has.
+
+| `TENYAK_DECODE_STEPS` | A alone | A while B prefills | B's prefill |
+|---|---|---|---|
+| 0 (before) | 30.8 tok/s | **2.5 tok/s** (34 tokens in 13.8 s) | 2,262 tok/s |
+| **2 (default)** | 29.7 tok/s | **8.4 tok/s** (137 tokens in 16.3 s) | 1,927 tok/s |
+| 3 | 31.6 tok/s | **9.9 tok/s** (177 tokens in 17.9 s) | 1,746 tok/s |
+
+The rest of the gap is in `docs/BACKLOG.md` 0.3: verifying a decoder's draft
+inside the call that carries the prefill rows.
+
+**Prefix reuse depth under load.**  6 conversations on 4 slots, 3 turns each,
+a 12k-token system block shared by 5 of them: every turn resumed at exactly
+the system-block boundary (12,360) and the sixth conversation reused nothing,
+although each turn's prompt extends its own previous turn. A slot another
+request takes keeps only what that request reuses (`docs/DESIGN.md` 5.1);
+`/health` `prefix_cache.discards` / `lost_tokens` count it. With
+`--prefix-cache-gb 4` the same run resumes at the previous turn's prompt end
+every time and TTFT of later turns falls from 9-13 s to 1-2.5 s.
+
+**Draft acceptance is per verified row.**  `draft_n_accepted / draft_n` is not
+comparable between requests: a lone stream verifies the block its own
+confidence allows (`TENYAK_DF_TAU`), several streams verify only the rows
+`plan_rows` admits, and a step that carries prefill rows verifies none. Same
+prompt, 400 tokens out, DFlash2:
+
+| | acceptance | drafts / step |
+|---|---|---|
+| one stream | 52.9% | 2.09 |
+| 2 streams | 64-70% | 1.2-1.4 |
+| 4 streams | 69-74% | 1.1-1.4 |
+| 2 streams + a 30k prefill in flight | 67-73% | 1.1-1.2 |
+
+and by text, one stream, greedy: math 78.6%, code 72.3%, explain 67.0%, write
+66.9%, analyze 57.4%, Chinese 57.0%. Context length does not matter: 50.2 /
+59.8 / 60.3 / 56.8% at 4k / 30k / 60k / 95k. `timings.draft_rounds` (steps
+that verified at least one draft) is what makes the ratio readable per
+request.
+
 ### Prefill
 
 | context | chunk | tok/s | per chunk |

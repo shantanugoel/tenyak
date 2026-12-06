@@ -146,6 +146,13 @@ pub struct WorkerStats {
     pub prefix_copies: AtomicU64,
     pub prefix_copied_tokens: AtomicU64,
     pub prefix_waits: AtomicU64,
+    /// Admissions that discarded cached state a slot held (a shallower
+    /// resume, a miss, an eviction) without the prefix store keeping it,
+    /// and the tokens that went with them.
+    pub prefix_discards: AtomicU64,
+    pub prefix_lost_tokens: AtomicU64,
+    /// The longest any request waited for a slot, in microseconds.
+    pub max_queue_us: AtomicU64,
     /// The prefix store: hits and the tokens they reused (in the counts
     /// above too), slots stored, entries evicted, dropped as superseded and
     /// not stored for lack of room; bytes, entries and resume points held.
@@ -186,6 +193,9 @@ impl WorkerStats {
             prefix_copies: AtomicU64::new(0),
             prefix_copied_tokens: AtomicU64::new(0),
             prefix_waits: AtomicU64::new(0),
+            prefix_discards: AtomicU64::new(0),
+            prefix_lost_tokens: AtomicU64::new(0),
+            max_queue_us: AtomicU64::new(0),
             store_hits: AtomicU64::new(0),
             store_tokens: AtomicU64::new(0),
             store_saves: AtomicU64::new(0),
@@ -614,6 +624,9 @@ impl Worker {
             let a = self.active.remove(&id).expect("present");
             self.stats.metrics.finished(outcome);
             let queue_ms = a.submitted.elapsed().as_secs_f64() * 1e3;
+            if a.index == 0 {
+                self.stats.max_queue_us.fetch_max((queue_ms * 1e3) as u64, Ordering::Relaxed);
+            }
             let _ = a.events.send(GenEvent::ended_in_queue(a.index, finish, queue_ms));
         }
     }
@@ -659,7 +672,11 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
         stats.prefix_copies.store(p.copies, Ordering::Relaxed);
         stats.prefix_copied_tokens.store(p.copied_tokens, Ordering::Relaxed);
         stats.prefix_waits.store(p.waits, Ordering::Relaxed);
+        stats.prefix_discards.store(p.discards, Ordering::Relaxed);
+        stats.prefix_lost_tokens.store(p.lost_tokens, Ordering::Relaxed);
         m.prefix_copies.store(p.copies, Ordering::Relaxed);
+        m.prefix_discards.store(p.discards, Ordering::Relaxed);
+        m.prefix_lost_tokens.store(p.lost_tokens, Ordering::Relaxed);
         m.prefix_queries.store(p.prompt_tokens, Ordering::Relaxed);
         m.prefix_hits.store(p.cached_tokens, Ordering::Relaxed);
         let (held, cap) = pc.snapshots_held();

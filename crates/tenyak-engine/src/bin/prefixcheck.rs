@@ -377,6 +377,69 @@ fn busy_copy_check(ctx: &mut Ctx, sh: &Shared, spec: usize, name: &str, fail: &m
     }
 }
 
+/// Issue 14: a slot holding one conversation's deep state is taken, in
+/// place, by a request that can only resume at the boundary they share.
+/// Without a store the deeper state is discarded (and counted); with one it
+/// is stored first and the conversation's next turn resumes from the store
+/// at its live end.  Returns the admission that took the slot, the prefix
+/// cache's totals, and the next turn's admission.
+fn shallow_resume(ctx: &mut Ctx, sh: &Shared, store_bytes: usize, new_msg: &[u32], busy_users: &[Vec<u32>]) -> (Admission, tenyak_engine::prefix::PrefixStats, Admission, Admission) {
+    let pcfg = PrefixConfig { store_bytes, ..ctx.pcfg };
+    let mut sc = ctx.sched_cfg(0, Fault::None, pcfg);
+    // conversation X leaves its live end in a slot
+    let x = ctx.run(&mut sc, "holder", &sh.conv(0));
+    // three more requests keep every other slot busy, so the next admission
+    // has only X's slot to take
+    let mut busy = Vec::new();
+    for u in busy_users {
+        let out = Rc::new(RefCell::new(Out::default()));
+        let mut t = sh.sys.clone();
+        t.push(sh.mk);
+        t.extend(u);
+        busy.push((ctx.submit(&mut sc, &req(t, 8 * sh.m), &out), out));
+    }
+    for _ in 0..100_000 {
+        sc.step().expect("step");
+        if busy.iter().all(|(id, _)| sc.output(*id).is_some_and(|o| !o.is_empty())) {
+            break;
+        }
+    }
+    // Y shares only the system prompt with X
+    let out_y = Rc::new(RefCell::new(Out::default()));
+    let y = ctx.submit(&mut sc, &sh.conv(1), &out_y);
+    let mut adm_y = None;
+    for _ in 0..100_000 {
+        sc.step().expect("step");
+        if let Some(a) = sc.take_admissions().into_iter().find(|(id, _)| *id == y).map(|(_, a)| a) {
+            adm_y = Some(a);
+            break;
+        }
+        if !sc.is_active(y) {
+            break;
+        }
+    }
+    let adm_y = adm_y.expect("Y is admitted");
+    while !sc.is_idle() {
+        sc.step().expect("step");
+    }
+    let stats = sc.prefix_cache().expect("prefix cache").stats();
+    // Y's next turn, while its slot is still its own: a live-end hit, which
+    // discards nothing (the previous admission's `lost` must not leak into it)
+    let mut next_y = sh.conv(1).tokens;
+    next_y.extend(out_y.borrow().tokens.iter().copied());
+    next_y.extend_from_slice(new_msg);
+    let r = ctx.run(&mut sc, "taker, next turn", &req(next_y, sh.m));
+    let adm_y2 = r.adm;
+    // X's next turn: its prompt, its reply, a new message
+    let mut next = sh.conv(0).tokens;
+    next.extend(x.out.tokens.iter().copied());
+    next.extend_from_slice(new_msg);
+    let r = ctx.run(&mut sc, "holder, next turn", &req(next, sh.m));
+    let adm_x2 = r.adm;
+    ctx.put(sc);
+    (adm_y, stats, adm_x2, adm_y2)
+}
+
 /// More conversations than slots, with the prefix store: `n` conversations
 /// take a first turn each (the engine has 4 slots, so the earliest ones are
 /// stored when later ones take their slots), then `second` of them a second
@@ -1030,6 +1093,38 @@ fn main() {
     }
 
     println!("{hits} hits checked against cold references");
+    // ---- a slot taken for a shallower resume: what is discarded, and kept ---
+    {
+        let new_msg = if tiny { text(70, 12) } else { text(70, 120) };
+        let busy_users: Vec<Vec<u32>> = (0..3).map(|i| if tiny { text(80 + i, 20) } else { text(80 + i, 300) }).collect();
+        let (a, stats, x2, y2) = shallow_resume(&mut ctx, &sh, 0, &new_msg, &busy_users);
+        let ok = a.cached == sh.sys.len() && !a.copied && a.lost > 0 && stats.discards >= 1 && stats.lost_tokens >= a.lost as u64
+            && x2.cached <= sh.sys.len() && y2.lost == 0 && y2.cached > sh.sys.len();
+        println!(
+            "no store: the slot's {} tokens past the boundary are discarded ({} discards, {} tokens lost in all); the holder's next turn resumes at {}",
+            a.lost, stats.discards, stats.lost_tokens, x2.cached
+        );
+        if !ok {
+            fail(format!(
+                "shallow resume without a store: cached {}, copied {}, lost {}, discards {}, lost tokens {}, holder's next turn {}, taker's next turn {} (lost {}, {:?})",
+                a.cached, a.copied, a.lost, stats.discards, stats.lost_tokens, x2.cached, y2.cached, y2.lost, y2.source
+            ));
+        }
+        let store_bytes = if tiny { 96 << 20 } else { 3 << 30 };
+        let (a, stats, x2, y2) = shallow_resume(&mut ctx, &sh, store_bytes, &new_msg, &busy_users);
+        let ok = a.cached == sh.sys.len() && !a.copied && a.lost == 0 && stats.discards == 0 && stats.lost_tokens == 0
+            && x2.store && x2.cached > sh.sys.len() && y2.lost == 0;
+        println!(
+            "with a store: nothing discarded ({} discards), and the holder's next turn resumes from the store at {}",
+            stats.discards, x2.cached
+        );
+        if !ok {
+            fail(format!(
+                "shallow resume with a store: cached {}, lost {}, discards {}, lost tokens {}, next turn store {} at {}",
+                a.cached, a.lost, stats.discards, stats.lost_tokens, x2.store, x2.cached
+            ));
+        }
+    }
     if fails == 0 {
         println!("prefixcheck: PASS");
     } else {

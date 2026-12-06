@@ -376,6 +376,118 @@ fn main() {
         }
     }
 
+    // ---- speculative decoding alongside a prefill ------------------------
+    // While one request prefills, the others decode: `TENYAK_DECODE_STEPS`
+    // steps of the decoders alone run between the steps that carry prefill
+    // rows, and speculation is used in those (a step with prefill rows is too
+    // expensive to give a decoder more than one token).  Plain and
+    // speculative runs of the same requests must commit the same tokens, with
+    // the interleave on and off: whether a step is decode-only does not
+    // depend on speculation.  Controls: decode-only steps ran only with the
+    // interleave on, and speculative steps ran.  (The interleave changes
+    // which rows share a call, so on the real checkpoint its output may
+    // differ from the non-interleaved one in a near tie; that is reported,
+    // not failed.)
+    if !dry {
+        let dflash = std::env::var("TENYAK_DFLASH").ok();
+        let mut drafters: Vec<Option<String>> = vec![None];
+        if dflash.is_some() {
+            drafters.push(dflash.clone());
+        }
+        for drafter in drafters {
+            let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
+            if e.mtp.is_none() && drafter.is_none() {
+                println!("speculation alongside a prefill: the checkpoint has no MTP head, skipped");
+                continue;
+            }
+            if let Some(dir) = &drafter {
+                e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+            }
+            let name = if drafter.is_some() { "dflash" } else { "mtp" };
+            let mut eng = Some(e);
+            let mut run = |ps: &[Vec<u32>], ns: &[usize], spec: bool, sampled: bool, interleave: bool| -> (Vec<Vec<u32>>, u64, u64, u64, u64) {
+                std::env::set_var("TENYAK_DECODE_STEPS", if interleave { "1" } else { "0" });
+                let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
+                sc.set_speculative(spec as usize);
+                let ids: Vec<u64> = ps
+                    .iter()
+                    .zip(ns)
+                    .enumerate()
+                    .map(|(i, (p, n))| {
+                        let hooks: Option<Box<dyn RequestHooks>> = if sampled {
+                            Some(Box::new(Seeded { state: 0x9E3779B97F4A7C15 ^ (i as u64 + 1), temp: 1.5 }))
+                        } else {
+                            None
+                        };
+                        sc.submit_with(p.clone(), *n, Vec::new(), None, Vec::new(), hooks).expect("submit")
+                    })
+                    .collect();
+                // decode-only steps taken while the long prompt is still
+                // being prefilled (before it emits its first token)
+                let (mut decode_only, mut mixed, mut spec_while_prefilling) = (0u64, 0u64, 0u64);
+                let mut prefilling = true;
+                while !sc.is_idle() {
+                    let before = sc.spec_stats().0;
+                    let r = sc.step().expect("step");
+                    if r.decoding > 0 && r.prefilling == 0 && prefilling {
+                        decode_only += 1;
+                        spec_while_prefilling += sc.spec_stats().0 - before;
+                    }
+                    if r.decoding > 0 && r.prefilling > 0 {
+                        mixed += 1;
+                    }
+                    if prefilling && r.emitted.iter().any(|(id, _)| *id == ids[1]) {
+                        prefilling = false;
+                    }
+                }
+                let done = sc.take_finished();
+                let outs = ids.iter().map(|id| done.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap()).collect();
+                let st = sc.spec_stats();
+                eng = Some(sc.into_engine());
+                (outs, spec_while_prefilling, decode_only, mixed, st.0)
+            };
+            let ps = vec![prompt(30, 5, vocab), prompt(31, 31, vocab), prompt(32, 9, vocab)];
+            let ns = vec![40usize, 6, 24];
+            let (mut steps, mut only_on, mut only_off, mut mixed) = (0u64, 0u64, 0u64, 0u64);
+            for sampled in [false, true] {
+                for interleave in [false, true] {
+                    let (want, _, _, m0, _) = run(&ps, &ns, false, sampled, interleave);
+                    let (got, s, d1, m1, all) = run(&ps, &ns, true, sampled, interleave);
+                    steps += s;
+                    mixed += m0.max(m1);
+                    if all == 0 {
+                        ok = false;
+                        println!("FAIL alongside a prefill ({name}) sampled={sampled} interleave={interleave}: no speculative step ran");
+                    }
+                    if interleave {
+                        only_on += d1;
+                    } else {
+                        only_off += d1;
+                    }
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        if g != w {
+                            ok = false;
+                            println!(
+                                "FAIL alongside a prefill ({name}) sampled={sampled} interleave={interleave} request {i}: tokens differ\n  spec  {g:?}\n  plain {w:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            std::env::remove_var("TENYAK_DECODE_STEPS");
+            if steps == 0 || only_on == 0 || only_off != 0 || mixed == 0 {
+                ok = false;
+                println!(
+                    "FAIL alongside a prefill ({name}): {steps} speculative steps, {only_on} decode-only steps interleaved against {only_off} without, {mixed} mixed"
+                );
+            } else {
+                println!(
+                    "speculation alongside a prefill ({name}): greedy and sampled, identical to plain decoding with the interleave on and off ({steps} speculative steps taken while the long prompt prefilled; {only_on} decode-only steps interleaved against {only_off} without; {mixed} mixed)"
+                );
+            }
+        }
+    }
+
     // ---- error paths ---------------------------------------------------
     let engine = Engine::new(model_dir, row_budget, slots, max_len, slots).expect("engine");
     if Scheduler::new(engine, row_budget + 1, prefill_chunk).is_ok() {

@@ -169,6 +169,11 @@ pub struct Metrics {
     pub prefix_hits: AtomicU64,
     /// Prefix-cache hits whose state was copied from another slot.
     pub prefix_copies: AtomicU64,
+    /// Admissions that discarded cached state a slot held (a shallower
+    /// resume, a miss, an eviction) without the prefix store keeping it,
+    /// and the tokens that went with them.
+    pub prefix_discards: AtomicU64,
+    pub prefix_lost_tokens: AtomicU64,
     /// The prefix store (`--prefix-cache-gb`): hits (requests) and the
     /// tokens they reused, slots stored, entries evicted; bytes held over
     /// its size, entries held.
@@ -210,6 +215,8 @@ impl Metrics {
             prefix_queries: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
             prefix_copies: AtomicU64::new(0),
+            prefix_discards: AtomicU64::new(0),
+            prefix_lost_tokens: AtomicU64::new(0),
             store_hits: AtomicU64::new(0),
             store_tokens: AtomicU64::new(0),
             store_saves: AtomicU64::new(0),
@@ -321,6 +328,20 @@ impl Metrics {
             "Prefix-cache hits whose state was copied from another slot (requests).",
             &label,
             ld(&self.prefix_copies),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_cache_discards_total",
+            "Admissions that discarded cached state a slot held (a shallower resume, a miss, an eviction) that no prefix store kept.",
+            &label,
+            ld(&self.prefix_discards),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_cache_lost_tokens_total",
+            "Cached prompt tokens discarded with those states.",
+            &label,
+            ld(&self.prefix_lost_tokens),
         );
         counter(
             &mut out,
