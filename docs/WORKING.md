@@ -269,6 +269,7 @@ accept lengths came out ~1 token/step too high.
 | `TENYAK_QSA_TC_SELFCHECK=N` | off | TC attention, compacted vs uncompacted |
 | `TENYAK_QSA_ATTN_SELFCHECK=N` | off | TC attention vs the FMA `k_qsa_attn` |
 | `TENYAK_GDN_CHUNK2` | on | `0` uses the older GDN chunk kernel |
+| `TENYAK_GRAMMAR_TRACE` | off | `1`: `tenyak-serve` logs each constrained request's mask count (and how many the helper had ready), compute time, and the time sampling spent getting masks |
 | `TENYAK_RESET_POISON` | off | verification: a slot reset fills the KV rows and pooled indexer keys with NaN (`1`), or every state buffer (`all`, the control); output must not change with `1` |
 
 The QSA attention writes its output over `q` (in place); any self-check that
@@ -341,6 +342,8 @@ re-runs it must copy `q` first.
 | `moefp8check` | PASS: FP8 expert kernels bitwise equal to the BF16 ones on dequantised weights, T = 1..4096; 4 negative controls detected |
 | `storecheck` FP8 / BF16 | PASS (fused tensors, FP8 n-gram rows) |
 | `tools/gate fp8` | NLL vs BF16 inside the noise-floor bound; MTP/DFlash2 == plain; plain == `bench/ref/fp8_multi-*` |
+| `grammarcheck` (CPU, real tokenizer) | PASS: every structured-output grammar accepts a valid response and rejects a corrupted one where it diverges; bad schemas refused |
+| `structcheck` real (+ `TENYAK_DFLASH`) | PASS: grammar-constrained requests under MTP / DFlash2 token-identical to plain; stale-mask control caught |
 
 `cargo build --release --workspace --all-targets` and `cargo clippy --release
 --workspace --all-targets` are both warning-free; keep them that way. The

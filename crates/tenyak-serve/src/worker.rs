@@ -357,10 +357,11 @@ fn handle(
     stats: &Arc<WorkerStats>,
 ) -> bool {
     match cmd {
-        Command::Submit { req, reply } => {
+        Command::Submit { mut req, reply } => {
             let events = req.events.clone();
             let failed = Arc::new(AtomicBool::new(false));
-            let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), failed.clone());
+            let grammar = req.grammar.take();
+            let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), failed.clone()).with_grammar(grammar);
             let outcome = sched.submit_with(
                 req.tokens,
                 req.max_new_tokens,

@@ -88,8 +88,9 @@ Honoured: `temperature`, `top_p`, `top_k` (`-1` or `0` = off), `min_p`,
 array), `stop_token_ids`, `include_stop_str_in_output`, `seed`,
 `presence_penalty`, `frequency_penalty`, `repetition_penalty` (or
 `repeat_penalty`), `stream`, `stream_options.include_usage`, `tools`,
-`tool_choice: "none"` (other values are accepted, and the model decides),
-`model`.  Filters apply in vLLM's order: penalties, temperature, then
+`tool_choice` (`none`, `auto`, `required`, a named function),
+`parallel_tool_calls`, `response_format` (`text`, `json_object`,
+`json_schema`; see "Structured outputs"), `model`.  Filters apply in vLLM's order: penalties, temperature, then
 `min_p` and `top_k`, then `top_p` over what is left.
 
 Thinking: `reasoning_effort` (`xhigh`, `high`, `low`, `off`; `none`,
@@ -115,9 +116,76 @@ cache reused.  Every response also carries llama.cpp's `timings` (below).
 
 Refused with a 400 rather than silently ignored, because they change the
 output: `n != 1`, `logprobs: true`, `top_logprobs > 0`, `logit_bias`, a
-`response_format` other than `text`, `echo`, `suffix`, `ignore_eos: true`,
-`mm_processor_kwargs.do_sample_frames: false`, and a `max_tokens` above the
-server's limit or the context.  Their no-op values are accepted.
+`response_format` type other than `text` / `json_object` / `json_schema`, a
+schema the grammar compiler cannot handle, `echo`, `suffix`, `ignore_eos:
+true`, `mm_processor_kwargs.do_sample_frames: false`, and a `max_tokens` above
+the server's limit or the context.  Their no-op values are accepted.
+
+### Structured outputs
+
+Chat requests only.  A request that asks for one of these gets a grammar, and
+every token it samples outside the reasoning block is masked to what the
+grammar allows ([llguidance](https://github.com/guidance-ai/llguidance), with
+its token tables built from this tokenizer, `src/grammar.rs`):
+
+| request | what the output is held to |
+|---|---|
+| `response_format: {"type": "json_object"}` | a JSON object |
+| `response_format: {"type": "json_schema", "json_schema": {"schema": S}}` | JSON valid against `S` (`strict` is accepted; the schema is enforced either way) |
+| `tool_choice: "required"` | one or more tool calls (one with `parallel_tool_calls: false`), each to an offered tool, with arguments following its `parameters` schema |
+| `tool_choice: {"type": "function", "function": {"name": N}}` | exactly one call to `N` |
+| tools with `"strict": true`, `tool_choice` `auto` | free text and/or calls; a call to a strict tool follows its schema |
+| `response_format` together with tools under `auto` | either the JSON content or tool calls |
+
+* **Thinking.** With thinking on, the reasoning block is not constrained; the
+  grammar starts after `</think>`.  With it off (the template has already
+  written `<think></think>`) it applies from the first token.  A reasoning
+  block that runs into `max_tokens` leaves no room for the answer
+  (`finish_reason: "length"`), as it would without a grammar.
+* **Tool calls** are the chat template's own format (`<tool_call>` /
+  `<function=…>` / `<parameter=…>`), which the response parser reads back into
+  `tool_calls`.  Parameters come in the schema's order, required ones always,
+  optional ones possibly, no others.  A plain string parameter is raw text up
+  to the template's `\n</parameter>` (an `enum`/`const` of strings: one of
+  those strings); any other parameter, and a string with `pattern`, `format`
+  or a length bound, is JSON under its own schema (`$defs` / `definitions` of
+  the parameters schema travel with it).  The `parameters` schema itself must
+  be an object schema (`anyOf` or `$ref` at its top is refused).  A string
+  parameter of a constrained call is returned as the text written, so `42`
+  stays `"42"`.
+* **JSON schema support** is llguidance's: `type`, `properties`, `required`,
+  `additionalProperties`, `enum`, `const`, `anyOf`, `allOf`, `oneOf` (when
+  its branches are verifiably disjoint; otherwise a 400),
+  in-document `$ref`, `items` / `prefixItems` / `minItems` / `maxItems`,
+  numeric bounds, string `pattern` / `format` / length.  An invalid, dangling
+  or unsatisfiable schema is a 400 when the request is submitted, never a
+  failure mid-generation.  Whitespace between JSON tokens is the model's
+  choice; `"x-guidance": {"whitespace_flexible": false}` in the schema forces
+  compact JSON.
+* **Speculative decoding** stays exact: the verify offers its rows to the
+  sampler in order, and row `i` is only sampled once rows `0..i` committed
+  their drafts, so each row is masked with the grammar state after the tokens
+  actually committed before it (a draft the grammar forbids is simply
+  rejected).  `structcheck` holds MTP and DFlash2 output under a grammar to
+  plain decoding under the same grammar.
+* **Cost.** The token tables (248k tokens) are built on the first constrained
+  request (~0.6 s, once).  Compiling a grammar takes 1-4 ms at submit time.
+  Each request with a grammar gets a helper thread that computes the next mask
+  while the next forward runs; the rows after the first of a speculative
+  verify compute theirs on the spot.  Masks take ~5-50 µs in JSON and ~2 ms
+  on a token after a newline inside a raw-text tool parameter.  Decode
+  throughput under a JSON schema is within ~2% of unconstrained at 1 and 4
+  streams with MTP (`docs/BENCH.md`).  Requests without a grammar do not touch
+  any of it.
+  `TENYAK_GRAMMAR_TRACE=1` logs each constrained request's mask times.
+
+`grammarcheck` (CPU only) feeds valid and corrupted responses through every
+kind of grammar on the real tokenizer and checks they are accepted and
+rejected where they go wrong.  `tools/serve_e2e.py` runs a schema suite
+(nested objects, enums, arrays, `$ref`, `anyOf`; thinking off and on) and the
+`tool_choice` forms through the real model and validates every output with
+`jsonschema`; `serve_e2e.py --tiny` checks over HTTP that a random 256-token
+model's outputs all validate with the mask and none do without it.
 
 ### Prefix cache
 
@@ -344,5 +412,7 @@ mis-splicing.
 
 * No video, and images only as base64 data URLs (no `http(s)` fetching); GIF and
   WebP are refused.
-* No `n > 1`, no logprobs, no logit bias, no structured output.
+* No `n > 1`, no logprobs, no logit bias; structured output on chat
+  completions only (not `/v1/completions`), and no regex / Lark grammars or
+  structural tags in requests.
 * No chunked *request* bodies, no TLS, no HTTP/2 — this is a local server.

@@ -14,6 +14,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Only for `poll(2)` on a connection socket, to notice a client that went away
 # while the engine was still generating.  No HTTP library: see `src/http.rs`.
 libc = "0.2"
+# Constrained decoding (`response_format`, enforced `tool_choice`): token masks
+# from JSON schemas and Lark grammars.  See `src/grammar.rs`.
+llguidance = { version = "1.9", default-features = false, features = ["lark"] }
+toktrie = "1.9"
 
 [lib]
 name = "tenyak_serve"
@@ -41,3 +45,15 @@ path = "src/bin/videoproccheck.rs"
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "grammarcheck"
+path = "src/bin/grammarcheck.rs"
+
+[[bin]]
+name = "structcheck"
+path = "src/bin/structcheck.rs"
+
+[[bin]]
+name = "structbench"
+path = "src/bin/structbench.rs"

@@ -14,9 +14,13 @@ Stages
            the bf16 ones on dequantised weights), unit tests, and tenyak-serve's
            timings and /metrics over HTTP (serve_e2e.py --tiny)
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
-           the video pipeline against the checkpoint's processor (videoproccheck)
+           the video pipeline against the checkpoint's processor (videoproccheck);
+           grammarcheck (structured-output grammars on the real tokenizer: valid
+           responses accepted, corrupted ones rejected where they go wrong)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
-           schedcheck --spec-only (MTP and DFlash2), prefixcheck (prefix-cache
+           schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
+           constrained requests under MTP / DFlash2 == plain, with a stale-mask
+           control), prefixcheck (prefix-cache
            hits bit-identical to cold runs split alike, speculation after
            hits == plain, MTP and DFlash2), visioncheck, visionfwd,
            mmcheck against HF bf16 (image prompt; logit drift bounded) and
@@ -192,6 +196,8 @@ class Gate:
                     r"fuzz: .* 0 panics")
         self.expect("cpu", "videoproccheck", [f"{T}/videoproccheck", MODEL, "refdata/video"], r"videoproccheck: PASS",
                     detail_re=r"videoproccheck: \d+ cases.*")
+        self.expect("cpu", "grammarcheck", [f"{T}/grammarcheck", MODEL], r"grammarcheck: PASS",
+                    detail_re=r"^(all cases: .*?);")
 
     def stage_correct(self):
         M = MODEL
@@ -202,6 +208,8 @@ class Gate:
         for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
             self.expect("correct", f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS",
                         env=env, real=True)
+            self.expect("correct", f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env, real=True,
+                        detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
         self.expect("correct", "prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
                     env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",

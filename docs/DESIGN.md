@@ -492,6 +492,47 @@ cost draft acceptance, never output (at a message boundary both have
 `<|im_start|>`). The DFlash2 ring is part of a snapshot, so drafts after a
 cut-back or a copy read the right context.
 
+### 5.2 Structured outputs (`crates/tenyak-serve/src/grammar.rs`)
+
+`response_format` (`json_object`, `json_schema`), `tool_choice` `required` /
+a named function and `strict` tools become a Lark grammar (JSON schemas as
+`%json`, tool calls in the chat template's `<tool_call>` / `<function=…>` /
+`<parameter=…>` format) compiled by llguidance at submit time, against token
+tables built from tenyak's own tokenizer (mergeable tokens' bytes; control
+tokens as `0xFF` + name, so a grammar can produce one only by naming it).
+The engine is untouched: sampling already happens per row on the host, in
+the request's `RequestHooks::sample`, which sets every token the grammar does
+not allow to `-inf` before the sampler runs, and `on_token` advances the
+matcher over the committed token.
+
+* **Thinking.** The mask applies only outside the reasoning block: with
+  thinking on, the template ends in `<think>` and the grammar starts after
+  `</think>`; with it off the template ends in `<think></think>` and the
+  grammar applies from the first token.
+* **Speculation.** A verify offers its rows to `pick` in order and row `i`
+  only after rows `0..i` committed their drafts (`Engine::spec_verify`,
+  `spec_verify_multi`), so the mask for row `i` is the matcher after the
+  tokens committed before it: speculative output under a grammar is plain
+  output under that grammar, and a rejected draft never reaches the matcher
+  (nothing to roll back). A draft the grammar forbids is rejected like any
+  other mismatch. `structcheck` holds this, with a control in which every row
+  of a verify is masked from the step's starting state.
+* **Overlap.** Each constrained request's matcher sits behind a lock shared
+  with a helper thread. `on_token` queues the committed token and wakes the
+  helper; whichever thread takes the lock first consumes the queue and
+  computes the mask. Between steps the helper has the whole forward, so row
+  0's mask is ready; the later rows of a verify are sampled right after their
+  predecessor's commit, and `sample` computes their masks itself (a
+  cross-thread hand-off there cost ~200 µs a token in wake-ups, against
+  ~10-30 µs of work). Masks along a draft path are not precomputed: at ~5-50
+  µs a mask in JSON it would save well under 1% of a step.
+* **Raw-text tool parameters** ("anything up to `\n</parameter>`") are
+  written as a plain regular expression for "does not contain
+  `\n</parameter>`" rather than a lazy or `& ~` terminal, which llguidance
+  cannot match against its precomputed token classes and would answer by
+  walking all 248k tokens (~2 ms a mask, still the cost on the token right
+  after a newline inside such a value).
+
 ## 6. Correctness oracle
 
 The upstream `transformers` implementation *is* the spec, so:

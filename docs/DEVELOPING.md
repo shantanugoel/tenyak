@@ -27,9 +27,9 @@ tools/gate correct exact      # any subset of: fast cpu correct exact perf
 
 | stage | what must hold |
 |---|---|
-| `fast` | the tiny-model suite below (including `forwardcheck` on the per-expert `tools/oracle/tiny-model` and `prefixcheck` on `tiny-model-mtp`), `decodecheck` with exactly its 3 known failures, `moefp8check` (FP8 expert kernels bitwise equal to the BF16 kernels on dequantised weights), unit tests, `serve_e2e.py --tiny` (response `timings` and `/metrics` over HTTP on `tiny-model-mtp`: strict format check, `promtool` when present, metric deltas equal the responses' sums; 4 chats sharing a system prompt sent at once, each after the first reporting it as cached) |
-| `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), a decoder fuzz under an 8 GB cap, `videoproccheck` (bit-identical to the checkpoint's video processor) |
-| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `prefixcheck` (prefix-cache hits, in place and copied from another slot, bit-identical to cold runs split alike; copying from a decoding slot changes nothing; MTP and DFlash2 after hits == plain), `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2 |
+| `fast` | the tiny-model suite below (including `forwardcheck` on the per-expert `tools/oracle/tiny-model` and `prefixcheck` on `tiny-model-mtp`), `decodecheck` with exactly its 3 known failures, `moefp8check` (FP8 expert kernels bitwise equal to the BF16 kernels on dequantised weights), unit tests, `serve_e2e.py --tiny` (response `timings` and `/metrics` over HTTP on `tiny-model-mtp`: strict format check, `promtool` when present, metric deltas equal the responses' sums; 4 chats sharing a system prompt sent at once, each after the first reporting it as cached; `json_schema` outputs of the random tiny model all validate, and without the mask none do; bad schemas refused) |
+| `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), a decoder fuzz under an 8 GB cap, `videoproccheck` (bit-identical to the checkpoint's video processor), `grammarcheck` (structured-output grammars on the real tokenizer: valid responses accepted, corrupted ones rejected at the token where they go wrong, invalid schemas refused) |
+| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `structcheck` with MTP and DFlash2 (requests under a grammar: speculative output == plain output, every output valid; control: verify rows masked from the step's starting state differ), `prefixcheck` (prefix-cache hits, in place and copied from another slot, bit-identical to cold runs split alike; copying from a decoding slot changes nothing; MTP and DFlash2 after hits == plain), `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2 |
 | `exact` | `multibench` at 4, 2 and 1 streams: MTP and DFlash2 output identical to plain output of the same build, and plain output identical to the saved reference |
 | `fp8` | the FP8 checkpoint `models/qwen4-35b-a3b-fp8` (in the default run when present, else skipped with a note): `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor (argmax agreement at most 3 points below the floor's, mean-NLL shift at most twice the floor's or 0.01), `multibench` speculation == plain and plain == `bench/ref/fp8_multi-*` |
 | `perf` | 8k and 64k prefill tok/s and decode ms/token, multibench tok/s, cold first token, cold fully resident, warm (holder) first token, against `bench/baseline.json`; with the `fp8` stage also the `fp8_*` metrics (8k, multibench, cold, warm) |
@@ -100,12 +100,14 @@ The bar that must not regress:
 | `videoproccheck` | 11 cases (H.264, HEVC, VP9, MPEG-4; 4:2:0 and 4:4:4; 64×48 to 1080p; odd frame counts; a start offset): decoded frames, indices, `pixel_values_videos`, prompt text and ids bit-identical to transformers + the checkpoint's processor; 4/4 negative controls caught |
 | `mmcheck` real, video prompt vs HF bf16 | 1100 video rows + 91 text rows: rotary rows equal HF's `position_ids`; mean \|Δlogit\| 0.46; greedy identical for 28/48 tokens, then a flip at a 0.5-logit gap; teacher-forced on HF's tokens, 18/19 later steps agree (the miss at a 0.25 gap). Control `TENYAK_MROPE=0`: 1099 rows off, \|Δlogit\| 0.64, diverges at token 0 |
 | `mmcheck --spec 96` real, video (+ `TENYAK_DFLASH`) | speculative output identical to plain, drafts accepted |
-| `tools/serve_e2e.py` real | the OpenAI surface: auth, thinking on/off (streamed and not), sampling parameters and seeds, `min_tokens`, refusals, tool calls (streamed and not), video by path / data URL / frame options, prefix-cache reuse (next turn; 4 chats sharing a system prompt at once), per-request `timings` and `/metrics` (deltas equal the responses' sums, a request in flight and abandoned) |
+| `tools/serve_e2e.py` real | the OpenAI surface: auth, thinking on/off (streamed and not), sampling parameters and seeds, `min_tokens`, refusals, tool calls (streamed and not), structured outputs (a `json_schema` suite of nested objects, enums, arrays, `$ref`, `anyOf`, thinking off and on, validated with `jsonschema`; `tool_choice` required / named / strict tools; bad schemas refused at submit), video by path / data URL / frame options, prefix-cache reuse (next turn; 4 chats sharing a system prompt at once), per-request `timings` and `/metrics` (deltas equal the responses' sums, a request in flight and abandoned) |
 | `nvfp4test` | 82 checks |
 | `moefp8check` | PASS: decode (T 1..16) and grouped (T 17..4096) FP8 expert kernels bitwise equal to the BF16 kernels on `fp8_dequant` weights, `fp8_dequant` equal to a host `bf16(e4m3(q)·s)`, deterministic, 4 negative controls (one block scale ×1.01) detected |
 | `storecheck models/qwen4-35b-a3b-fp8` | PASS: fused expert tensors and scales byte-equal to their pieces, 2-expert slices, FP8 n-gram rows equal `bf16(e4m3(q)·scale)` |
 | `decodecheck` | 414 checks, **3 known failures** |
 | `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
+| `grammarcheck` | 8 grammars (JSON schemas, `json_object`, forced / named / strict tool calls) accept a valid response and reject a corrupted one where it diverges; 3 bad schemas refused |
+| `structcheck` real (+ `TENYAK_DFLASH`) | 4 grammar-constrained requests (4 slots, started together): MTP default and k=3 / DFlash2 token-identical to plain, outputs valid; stale-mask control differs |
 
 `decodecheck`'s three failures are tiny-magnitude DeltaNet tensors at decode
 steps, and it has no two-run flip treatment, so it cannot distinguish a real
@@ -150,7 +152,10 @@ decoding.
 
 OpenAI-compatible: `/v1/chat/completions` (SSE streaming and non-streaming),
 `/v1/completions`, `/v1/models`, `/health`, and `/metrics` (Prometheus, vLLM's
-metric names); responses carry llama.cpp's `timings`. The prefix cache is on
+metric names); responses carry llama.cpp's `timings`.  Chat completions
+enforce `response_format` (`json_object`, `json_schema`), `tool_choice`
+`required` / a named function and `strict` tools with a token mask
+(llguidance; `crates/tenyak-serve/src/grammar.rs`). The prefix cache is on
 (`--no-prefix-cache`, `--prefix-checkpoints N`, `--prefix-min-split N`; `docs/DESIGN.md` §5.1). A request that omits a sampling
 parameter gets the checkpoint's own `generation_config.json` defaults
 (`temperature 1.0, top_k 20, top_p 0.95`), not OpenAI's — pure ancestral
@@ -216,9 +221,14 @@ tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --shared
 # what one cache-point split costs a cold prompt
 tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --splitcost 1536,3072,8192,16384,32768
 
-# The server end to end on the real checkpoint (API key, thinking, sampling, tools, video, timings, /metrics)
+# The server end to end on the real checkpoint (API key, thinking, sampling, tools, structured outputs, video, timings, /metrics)
 tools/gpu tools/serve_e2e.py
-tools/gpu tools/serve_e2e.py --tiny   # timings and /metrics only, tiny MTP model (part of `gate fast`)
+tools/gpu tools/serve_e2e.py --tiny   # timings, /metrics, grammar masks; tiny MTP model (part of `gate fast`)
+
+# Structured outputs: grammars on the real tokenizer (CPU), speculation under a grammar == plain, decode tok/s with one
+./target/release/grammarcheck models/qwen4-35b-a3b
+tools/gpu ./target/release/structcheck models/qwen4-35b-a3b                 # TENYAK_DFLASH=models/dflash2 for DFlash2
+tools/gpu --exclusive ./target/release/structbench models/qwen4-35b-a3b --streams 1,4 --decode 256
 
 # JPEG decoder vs Pillow: build a corpus (PIL + ImageMagick variants, --extra photos)
 refdata/venv-oracle/bin/python -m tools.oracle.imageproc.jpeg_corpus --out refdata/jpeg --extra ~/Pictures/*.jpg

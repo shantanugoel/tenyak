@@ -15,6 +15,7 @@ use tenyak_engine::forward::ImageInput;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks};
 use tenyak_tokenizer::Tokenizer;
 
+use crate::grammar::{apply_mask, Constraint};
 use crate::metrics::{Metrics, Outcome};
 use crate::sampler::{Sampler, SamplingParams, TokenHistory};
 use crate::stop::{StopSpec, StreamDecoder};
@@ -159,6 +160,10 @@ pub struct GenerateRequest {
     /// `<tool_call>`, when the request offered tools: content from it on is
     /// held back from the stream and parsed as tool calls at the end.
     pub tool_call_open: Option<u32>,
+    /// The grammar the response must follow (`response_format`, enforced
+    /// `tool_choice`, strict tools), compiled and at its start.  It applies
+    /// from the first token outside the reasoning block.
+    pub grammar: Option<llguidance::Matcher>,
     /// Where the events go.
     pub events: Sender<GenEvent>,
     /// When the HTTP layer received the request (time to first token and
@@ -178,6 +183,8 @@ pub struct ServeHooks {
     tool_call_open: Option<u32>,
     in_tool_call: bool,
     tool_text: String,
+    /// The request's grammar, when it has one (see [`crate::grammar`]).
+    constraint: Option<Constraint>,
     min_tokens: usize,
     content: String,
     reasoning: String,
@@ -223,6 +230,7 @@ impl ServeHooks {
             tool_call_open: req.tool_call_open,
             in_tool_call: false,
             tool_text: String::new(),
+            constraint: None,
             min_tokens: req.min_tokens,
             content: String::new(),
             reasoning: String::new(),
@@ -244,6 +252,20 @@ impl ServeHooks {
             draft_n_accepted: 0,
             accounted: false,
         }
+    }
+
+    /// Constrain the response to a grammar (taken out of the request, since
+    /// a matcher is not `Clone`).  Starts the helper thread that computes
+    /// its masks.
+    pub fn with_grammar(mut self, grammar: Option<llguidance::Matcher>) -> Self {
+        self.constraint = grammar.map(Constraint::new);
+        self
+    }
+
+    /// Whether the grammar applies to the next token: there is one, and the
+    /// response is past its reasoning.
+    fn constrained(&self) -> bool {
+        self.constraint.is_some() && !self.in_reasoning
     }
 
     fn metrics(&self) -> &Metrics {
@@ -340,14 +362,34 @@ impl ServeHooks {
 
 impl RequestHooks for ServeHooks {
     fn sample(&mut self, row: &mut [f32]) -> u32 {
+        let constrained = self.constrained();
+        let mask = match self.constraint.as_mut().filter(|_| constrained).map(|c| c.mask()) {
+            Some(Ok(m)) => {
+                apply_mask(m, row);
+                Some(m)
+            }
+            // a matcher error ends the request in `on_token`
+            Some(Err(_)) | None => None,
+        };
         if self.completion_tokens < self.min_tokens {
-            for &t in &self.stop_tokens {
-                if let Some(x) = row.get_mut(t as usize) {
-                    *x = f32::NEG_INFINITY;
+            // a grammar that only allows the end keeps it
+            let more = mask.is_none_or(|m| m.num_set() > self.stop_tokens.iter().filter(|&&t| m.is_allowed(t)).count());
+            if more {
+                for &t in &self.stop_tokens {
+                    if let Some(x) = row.get_mut(t as usize) {
+                        *x = f32::NEG_INFINITY;
+                    }
                 }
             }
         }
-        self.sampler.sample(row, &self.history)
+        let tok = self.sampler.sample(row, &self.history);
+        match mask {
+            // The sampler gives a `-inf` logit a weight of exp(-87) rather
+            // than zero (see `exp_f32`), so a disallowed token is possible in
+            // principle, if never seen; it is never let through.
+            Some(m) if !m.is_allowed(tok) => crate::sampler::argmax(row),
+            _ => tok,
+        }
     }
 
     fn on_token(&mut self, token: u32) -> bool {
@@ -362,6 +404,16 @@ impl RequestHooks for ServeHooks {
         self.completion_tokens += 1;
         self.token_ids.push(token);
         self.history.push(token);
+
+        if self.constrained() && !self.stop_tokens.contains(&token) {
+            let c = self.constraint.as_mut().expect("constrained");
+            if let Err(e) = c.mask() {
+                eprintln!("[tenyak] grammar failed, the request ends here: {e}");
+                self.finish = Some(Finish::Stop);
+                return true;
+            }
+            c.commit(token);
+        }
 
         // A stop only records the reason: the scheduler reaps the request at
         // the end of this step and `on_finish` sends `Done` then, after a
@@ -431,6 +483,18 @@ impl RequestHooks for ServeHooks {
     }
 
     fn on_finish(&mut self, _tokens: &[u32], reason: FinishReason) {
+        if let Some(c) = &self.constraint {
+            if grammar_trace() {
+                let t = c.time();
+                eprintln!(
+                    "[grammar] {} masks ({} ready when sampled): computing {:.2} ms in all, sampling spent {:.2} ms",
+                    t.masks,
+                    t.ready,
+                    t.compute_s * 1e3,
+                    t.wait_s * 1e3
+                );
+            }
+        }
         if self.finish.is_none() {
             self.finish = Some(match reason {
                 FinishReason::Eos | FinishReason::Stopped => Finish::Stop,
@@ -440,4 +504,10 @@ impl RequestHooks for ServeHooks {
         }
         self.send_done();
     }
+}
+
+/// `TENYAK_GRAMMAR_TRACE=1`: log each constrained request's mask times.
+fn grammar_trace() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("TENYAK_GRAMMAR_TRACE").as_deref() == Ok("1"))
 }

@@ -2,15 +2,16 @@
 """The OpenAI surface end to end, against the real checkpoint.
 
     tools/gpu tools/serve_e2e.py [--model models/qwen4-35b-a3b] [--port 8098]
-    tools/gpu tools/serve_e2e.py --tiny     # timings, /metrics, a shared system prompt; tiny MTP model, seconds
+    tools/gpu tools/serve_e2e.py --tiny     # timings, /metrics, a shared system prompt, grammar masks; tiny MTP model
 
 Starts `tenyak-serve` (API key, local media under refdata/video), then drives
 it the way local-model clients do and asserts on every answer.  Each feature
 is checked both ways where it can be: the thing working, and the
 neighbouring request that must come out differently (or be refused).
 `/metrics` is checked with `promtool check metrics` when it is on PATH or in
-tmp/promtool/, and always with the strict reader below.
-Standard library only.
+tmp/promtool/, and always with the strict reader below.  Structured outputs
+are validated with the `jsonschema` package when it is importable, else with
+the small validator below.  Otherwise standard library only.
 """
 
 import argparse
@@ -81,7 +82,7 @@ def main():
     ap.add_argument("--model", default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--server", default="./target/release/tenyak-serve")
-    ap.add_argument("--tiny", action="store_true", help="only timings and /metrics, against tools/oracle/tiny-model-mtp")
+    ap.add_argument("--tiny", action="store_true", help="against tools/oracle/tiny-model-mtp: timings, /metrics, the grammar mask")
     args = ap.parse_args()
     port = args.port or (free_port() if args.tiny else 8098)
     base = f"http://127.0.0.1:{port}"
@@ -114,6 +115,8 @@ def main():
             run(base)
         run_metrics(base, args.tiny)
         run_shared_system(base, args.tiny)
+        # after the metrics checks, which want histograms with empty buckets
+        run_structured(base, args.tiny)
     finally:
         srv.terminate()
         srv.wait(30)
@@ -185,7 +188,6 @@ def run(base):
     for name, body in [("min_p out of range", {"min_p": 2}), ("top_k -2", {"top_k": -2}),
                        ("unknown reasoning effort", {"reasoning_effort": "extreme"}),
                        ("enable_thinking false + effort high", {"enable_thinking": False, "reasoning_effort": "high"}),
-                       ("response_format json_object", {"response_format": {"type": "json_object"}}),
                        ("logprobs true", {"logprobs": True}), ("ignore_eos", {"ignore_eos": True}),
                        ("min_tokens > max_tokens", {"min_tokens": 50, "max_tokens": 10})]:
         s, _ = call(base, "/v1/chat/completions", {"messages": poem, **body})
@@ -292,6 +294,318 @@ def run(base):
 
     s, h = call(base, "/health", key=None)
     check("health after everything", s == 200 and h.get("failed_requests") == 0, json.dumps(h))
+
+
+# ---- structured outputs -----------------------------------------------------------
+try:
+    import jsonschema as _jsonschema
+except ImportError:
+    _jsonschema = None
+
+
+def mini_validate(v, s, root):
+    """The subset of JSON Schema the suite uses; returns an error string or None."""
+    if "$ref" in s:
+        node = root
+        for part in s["$ref"].lstrip("#/").split("/"):
+            node = node[part]
+        return mini_validate(v, node, root)
+    if "anyOf" in s:
+        return None if any(mini_validate(v, a, root) is None for a in s["anyOf"]) else f"{v!r} matches no anyOf branch"
+    if "enum" in s and v not in s["enum"]:
+        return f"{v!r} not in {s['enum']}"
+    t = s.get("type")
+    types = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None)}
+    if t == "integer" and not (isinstance(v, int) and not isinstance(v, bool)):
+        return f"{v!r} is not an integer"
+    if t == "number" and not (isinstance(v, (int, float)) and not isinstance(v, bool)):
+        return f"{v!r} is not a number"
+    if t in types and not isinstance(v, types[t]):
+        return f"{v!r} is not {t}"
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if "minimum" in s and v < s["minimum"] or "maximum" in s and v > s["maximum"]:
+            return f"{v} out of range"
+    if isinstance(v, str) and "pattern" in s and not re.search(s["pattern"], v):
+        return f"{v!r} does not match {s['pattern']}"
+    if isinstance(v, list):
+        if len(v) < s.get("minItems", 0) or len(v) > s.get("maxItems", 1 << 30):
+            return f"{len(v)} items"
+        for x in v:
+            e = mini_validate(x, s.get("items", {}), root)
+            if e:
+                return e
+    if isinstance(v, dict):
+        for k in s.get("required", []):
+            if k not in v:
+                return f"missing {k}"
+        props = s.get("properties", {})
+        for k, x in v.items():
+            if k in props:
+                e = mini_validate(x, props[k], root)
+                if e:
+                    return e
+            elif s.get("additionalProperties") is False:
+                return f"unexpected key {k}"
+    return None
+
+
+def validate(value, schema):
+    if _jsonschema is not None:
+        try:
+            _jsonschema.validate(value, schema)
+            return None
+        except _jsonschema.ValidationError as e:
+            return e.message
+    return mini_validate(value, schema, schema)
+
+
+def parses_and_validates(text, schema):
+    try:
+        v = json.loads(text)
+    except (json.JSONDecodeError, TypeError) as e:
+        return f"not JSON: {e}"
+    return validate(v, schema)
+
+
+SCHEMAS = {
+    "nested objects": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "author": {"type": "object", "properties": {
+                "name": {"type": "string"},
+                "born": {"type": "object", "properties": {"year": {"type": "integer"}, "city": {"type": "string"}},
+                         "required": ["year", "city"], "additionalProperties": False}},
+                "required": ["name", "born"], "additionalProperties": False}},
+        "required": ["title", "author"], "additionalProperties": False},
+    "enums": {
+        "type": "object",
+        "properties": {"sentiment": {"type": "string", "enum": ["positive", "negative", "neutral"]},
+                       "confidence": {"enum": ["low", "medium", "high"]},
+                       "score": {"type": "integer", "minimum": 1, "maximum": 5}},
+        "required": ["sentiment", "confidence", "score"], "additionalProperties": False},
+    "arrays": {
+        "type": "object",
+        "properties": {"steps": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 5},
+                       "matrix": {"type": "array", "items": {"type": "array", "items": {"type": "integer"},
+                                                             "minItems": 2, "maxItems": 2}, "minItems": 2, "maxItems": 2}},
+        "required": ["steps", "matrix"], "additionalProperties": False},
+    "$ref": {
+        "type": "object",
+        "$defs": {"point": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}},
+                            "required": ["x", "y"], "additionalProperties": False}},
+        "properties": {"start": {"$ref": "#/$defs/point"}, "end": {"$ref": "#/$defs/point"},
+                       "waypoints": {"type": "array", "items": {"$ref": "#/$defs/point"}, "maxItems": 3}},
+        "required": ["start", "end", "waypoints"], "additionalProperties": False},
+    "anyOf": {
+        "type": "object",
+        "properties": {"result": {"anyOf": [
+            {"type": "object", "properties": {"ok": {"const": True}, "value": {"type": "integer"}},
+             "required": ["ok", "value"], "additionalProperties": False},
+            {"type": "object", "properties": {"ok": {"const": False}, "error": {"type": "string"}},
+             "required": ["ok", "error"], "additionalProperties": False}]},
+            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+        "required": ["result", "note"], "additionalProperties": False},
+}
+PROMPTS = {
+    "nested objects": "Describe the novel Moby-Dick: its title and its author (name, birth year and birth city).",
+    "enums": "Classify the sentiment of this review: 'The battery died after two days and support never replied.'",
+    "arrays": "Give the steps to boil an egg, and the 2x2 identity matrix.",
+    "$ref": "Plan a short walk on a grid from (0, 0) to (3, 4) with one or two waypoints.",
+    "anyOf": "Compute 6 * 7 and report the result; add a short note or null.",
+}
+
+
+def json_schema_format(name, schema):
+    return {"type": "json_schema", "json_schema": {"name": name.replace(" ", "_").replace("$", "ref"),
+                                                   "schema": schema, "strict": True}}
+
+
+def run_structured(base, tiny):
+    if tiny:
+        return run_structured_tiny(base)
+    print(f"structured outputs: validating with {'jsonschema' if _jsonschema else 'the built-in validator'}")
+    # ---- the schema suite, thinking off and on ----------------------------------
+    for name, schema in SCHEMAS.items():
+        for think in (False, True):
+            extra = {"reasoning_effort": "low"} if think else {"chat_template_kwargs": {"enable_thinking": False}}
+            s, r = call(base, "/v1/chat/completions", {
+                "messages": user(PROMPTS[name] + " Answer in JSON."), "temperature": 0, "max_tokens": 4096,
+                "response_format": json_schema_format(name, schema), **extra})
+            m = r["choices"][0]["message"] if s == 200 else {}
+            err = parses_and_validates(m.get("content"), schema) if s == 200 else str(r)[:200]
+            reasoned = bool(m.get("reasoning_content"))
+            check(f"json_schema {name}, thinking {'on' if think else 'off'}: the output parses and validates"
+                  + (", after a reasoning block" if think else ""),
+                  s == 200 and err is None and reasoned == think and r["choices"][0]["finish_reason"] == "stop",
+                  f"{err or ''} {(m.get('content') or '')[:160]!r} reasoning {len(m.get('reasoning_content') or '')} chars")
+
+    schema = SCHEMAS["enums"]
+    s, ch = call(base, "/v1/chat/completions", {
+        "messages": user(PROMPTS["enums"]), "temperature": 0.7, "seed": 3, "max_tokens": 2048, "stream": True,
+        "response_format": json_schema_format("enums", schema)}, stream=True)
+    text = joined(ch, "content") if s == 200 else ""
+    err = parses_and_validates(text, schema) if s == 200 else str(ch)[:200]
+    check("json_schema, streamed and sampled: the concatenated deltas validate", s == 200 and err is None,
+          f"{err or ''} {text[:160]!r}")
+
+    # the mask does the work: prose asked for, JSON delivered; control: without
+    # response_format the same request is prose
+    haiku = user("Write a haiku about autumn leaves.")
+    no_think = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "max_tokens": 400}
+    s, r = call(base, "/v1/chat/completions", {"messages": haiku, "response_format": {"type": "json_object"}, **no_think})
+    c = r["choices"][0]["message"]["content"] if s == 200 else ""
+    err = parses_and_validates(c, {"type": "object"})
+    check("json_object on a prose request: a JSON object anyway", s == 200 and err is None, f"{err or ''} {c[:160]!r}")
+    s, r = call(base, "/v1/chat/completions", {"messages": haiku, **no_think})
+    c = r["choices"][0]["message"]["content"] if s == 200 else ""
+    check("CONTROL: the same request without response_format is not JSON",
+          s == 200 and parses_and_validates(c, {"type": "object"}) is not None, repr(c[:120]))
+
+    # ---- tool_choice -------------------------------------------------------------
+    weather = {"type": "function", "function": {
+        "name": "get_weather", "description": "Current weather for a city", "strict": True,
+        "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+            "days": {"type": "integer", "minimum": 1, "maximum": 7}},
+            "required": ["city", "unit", "days"], "additionalProperties": False}}}
+    clock = {"type": "function", "function": {
+        "name": "get_time", "description": "Local time in a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+                                                        "zone": {"$ref": "#/$defs/zone"}},
+                       "$defs": {"zone": {"type": "object", "properties": {"utc_offset": {"type": "integer"}},
+                                          "required": ["utc_offset"], "additionalProperties": False}},
+                       "required": ["city"], "additionalProperties": False}}}
+    params = {"get_weather": weather["function"]["parameters"], "get_time": clock["function"]["parameters"]}
+
+    def calls_of(s, r, stream):
+        if s != 200:
+            return None, None
+        if stream:
+            calls = [tc for c in r if c.get("choices") for tc in c["choices"][0]["delta"].get("tool_calls") or []]
+            fin = [c["choices"][0]["finish_reason"] for c in r if c.get("choices") and c["choices"][0]["finish_reason"]]
+            return calls, fin[-1] if fin else None
+        return r["choices"][0]["message"].get("tool_calls") or [], r["choices"][0]["finish_reason"]
+
+    def calls_ok(calls, names):
+        if not calls:
+            return "no tool calls"
+        for c in calls:
+            n = c["function"]["name"]
+            if n not in names:
+                return f"called {n}"
+            try:
+                args = json.loads(c["function"]["arguments"])
+            except json.JSONDecodeError as e:
+                return f"arguments not JSON: {e}"
+            e = validate(args, params[n])
+            if e:
+                return f"{n}: {e}"
+        return None
+
+    hello = user("Hi! How are you today?")
+    for think in (False, True):
+        extra = {"reasoning_effort": "low"} if think else {"chat_template_kwargs": {"enable_thinking": False}}
+        for stream in (False, True):
+            s, r = call(base, "/v1/chat/completions", {"messages": hello, "tools": [weather, clock], "tool_choice": "required",
+                                                       "temperature": 0, "max_tokens": 4096, "stream": stream, **extra},
+                        stream=stream)
+            calls, fin = calls_of(s, r, stream)
+            err = calls_ok(calls, params) if calls is not None else str(r)[:200]
+            check(f"tool_choice required on a greeting, thinking {'on' if think else 'off'}"
+                  f"{', streamed' if stream else ''}: a valid call anyway",
+                  err is None and fin == "tool_calls", f"{err or ''} {json.dumps(calls)[:200]} finish={fin}")
+    s, r = call(base, "/v1/chat/completions", {"messages": hello, "tools": [weather, clock], "temperature": 0,
+                                               "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}})
+    check("CONTROL: the same greeting with tool_choice auto calls nothing",
+          s == 200 and not r["choices"][0]["message"].get("tool_calls"), str(r)[:160])
+
+    tq = user("What's the weather in Paris for the next three days?")
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": tq, "tools": [weather, clock], "temperature": 0, "max_tokens": 2048,
+        "tool_choice": {"type": "function", "function": {"name": "get_time"}},
+        "chat_template_kwargs": {"enable_thinking": False}})
+    calls, fin = calls_of(s, r, False)
+    err = calls_ok(calls, ["get_time"]) if calls is not None else str(r)[:200]
+    check("tool_choice naming get_time on a weather question: exactly one get_time call",
+          err is None and len(calls) == 1 and fin == "tool_calls", f"{err or ''} {json.dumps(calls)[:200]}")
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": user("What's the weather in Paris and in Oslo for the next two days, in fahrenheit?"),
+        "tools": [weather, clock], "temperature": 0, "max_tokens": 4096})
+    calls, fin = calls_of(s, r, False)
+    err = calls_ok(calls, ["get_weather"]) if calls is not None else str(r)[:200]
+    check("a strict tool under tool_choice auto: its calls validate",
+          err is None and fin == "tool_calls", f"{err or ''} {json.dumps(calls)[:240]}")
+    s, r = call(base, "/v1/chat/completions", {
+        "messages": user("Weather in Paris and in Oslo, one day, celsius."), "tools": [weather, clock],
+        "tool_choice": "required", "parallel_tool_calls": False, "temperature": 0, "max_tokens": 2048,
+        "chat_template_kwargs": {"enable_thinking": False}})
+    calls, fin = calls_of(s, r, False)
+    check("parallel_tool_calls false: one call", s == 200 and calls is not None and len(calls) == 1,
+          json.dumps(calls)[:200])
+
+    # ---- refused at submit time ----------------------------------------------------
+    refuse_structured(base)
+
+
+def refuse_structured(base, tiny=False):
+    q = user("Hello")
+    # (what, request fields, a phrase the error message must contain)
+    bad = [("an invalid schema", {"response_format": json_schema_format("x", {"type": "objekt"})}, "objekt"),
+           ("a dangling $ref", {"response_format": json_schema_format("x", {"$ref": "#/$defs/missing"})}, "missing"),
+           ("an unsatisfiable schema", {"response_format": json_schema_format(
+               "x", {"type": "integer", "minimum": 5, "maximum": 1})}, "nsatisfiable"),
+           ("response_format regex", {"response_format": {"type": "regex", "regex": "a+"}}, "regex"),
+           ("json_schema without json_schema", {"response_format": {"type": "json_schema"}}, "json_schema"),
+           ("tool_choice required without tools", {"tool_choice": "required"}, "requires tools"),
+           ("tool_choice naming an unknown tool", {"tools": [{"type": "function", "function": {"name": "f"}}],
+                                                   "tool_choice": {"type": "function", "function": {"name": "g"}}},
+            "not among the tools"),
+           ("tool_choice always", {"tool_choice": "always"}, "always")]
+    if tiny:
+        bad.append(("a forced tool call without <tool_call> control tokens",
+                    {"tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "required"},
+                    "control tokens"))
+    for what, body, phrase in bad:
+        s, r = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 8, **body})
+        msg = r.get("error", {}).get("message", "") if isinstance(r, dict) else str(r)
+        check(f"refused at submit: {what}", s == 400 and phrase in msg, f"{s} {msg[:160]}")
+
+
+def run_structured_tiny(base):
+    # A random 256-token model writes valid JSON only if the mask makes it.
+    # Compact JSON (llguidance's `x-guidance`) keeps the output inside the
+    # tiny server's 64-token limit.
+    schema = {"type": "object", "x-guidance": {"whitespace_flexible": False},
+              "properties": {"a": {"enum": ["x", "yy"]}, "b": {"type": "boolean"},
+                             "c": {"type": "integer", "minimum": 0, "maximum": 9},
+                             "d": {"type": "array", "items": {"enum": [1, 2]}, "minItems": 1, "maxItems": 2}},
+              "required": ["a", "b", "c", "d"], "additionalProperties": False}
+    plain = {k: v for k, v in schema.items() if k != "x-guidance"}
+    rf = json_schema_format("t", schema)
+    q = user("JSON please")
+    good, outs = 0, []
+    for seed in range(6):
+        s, r = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 64, "temperature": 1.0, "top_k": -1,
+                                                   "top_p": 1.0, "seed": seed, "response_format": rf})
+        c = r["choices"][0]["message"]["content"] if s == 200 else str(r)
+        err = parses_and_validates(c, plain) if s == 200 else c
+        good += err is None and r["choices"][0]["finish_reason"] == "stop"
+        outs.append(c)
+    check("tiny model, json_schema, 6 seeds: every output parses, validates and ends", good == 6, " | ".join(outs)[:300])
+    check("... and the seeds give different outputs", len(set(outs)) > 1, f"{len(set(outs))} distinct")
+    s, ch = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 64, "temperature": 1.0, "seed": 11,
+                                                "stream": True, "response_format": rf}, stream=True)
+    text = joined(ch, "content") if s == 200 else ""
+    err = parses_and_validates(text, plain)
+    check("tiny model, json_schema streamed: the deltas validate", s == 200 and err is None, f"{err or ''} {text!r}")
+    bad = 0
+    for seed in range(6):
+        s, r = call(base, "/v1/chat/completions", {"messages": q, "max_tokens": 64, "temperature": 1.0, "top_k": -1,
+                                                   "top_p": 1.0, "seed": seed})
+        bad += s == 200 and parses_and_validates(r["choices"][0]["message"]["content"], plain) is not None
+    check("CONTROL: without response_format the same requests are not valid JSON", bad == 6, f"{bad} of 6 invalid")
+    refuse_structured(base, tiny=True)
 
 
 # ---- conversations sharing a system prompt -------------------------------------

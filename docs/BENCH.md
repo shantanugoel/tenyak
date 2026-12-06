@@ -369,6 +369,30 @@ The 4-row tail split is cheaper on short prompts (4 rows touch at most 32
 of the 256 experts per layer, but the head fill still moves) and is skipped when a
 boundary that is a cache point lies within 2,048 tokens of the end.
 
+### Structured outputs: decode under a grammar
+
+| drafter | streams | no grammar | any text (`start: /(?s:.*)/`) | JSON schema |
+|---|---|---|---|---|
+| MTP | 1 | 43.6 tok/s (80% accepted) | 43.6 (identical tokens) | 42.7 (75%) |
+| MTP | 4 | 89.2 (92%) | 89.0 (identical tokens) | 87.3 (90%) |
+| DFlash2 | 1 | 47.0 (64%) | 47.0 (identical tokens) | 45.9 (64%) |
+| DFlash2 | 4 | 97.5 (86%) | 96.9 (identical tokens) | 90.3 (78%) |
+
+(`structbench --streams 1,4 --decode 256 --repeat 2`, second run, thinking
+off, greedy, every request decoding exactly 256 tokens (`min_tokens`), decode
+tok/s summed over the streams after the last prefill; BF16, under
+`tools/gpu --exclusive`. The schema is an object holding a list of at least
+40 `{name, description}` objects.) The any-text grammar writes the same
+tokens as no grammar, so its column is the machinery alone: the helper
+thread, a mask per token, applying it to the logits row: within 1%. The
+schema column writes different (JSON) text, and part of its gap is the lower
+draft acceptance on that text. Masks for this schema average 20-45 µs (5-11 ms
+per 256-token request), almost all computed by the helper during the
+forward; sampling spent 0.4-2.5 ms per request getting masks, mostly the
+later rows of a verify computing their own. A first version that handed
+every mask across threads spent 55-100 ms per request waiting on wake-ups
+(MTP schema: 42.0 tok/s at 1 stream, 85.0 at 4).
+
 ### Boot
 
 | | engine load | first forward | process wall |

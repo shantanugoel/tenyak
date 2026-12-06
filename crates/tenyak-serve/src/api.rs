@@ -2,10 +2,14 @@
 //! streaming and non-streaming response shapes.
 //!
 //! Deliberately permissive about fields it does not know (OpenAI clients send
-//! plenty) and strict about the ones it cannot honour: `n > 1`, `logprobs`,
-//! `logit_bias` and a structured `response_format` change the *output*, so they
-//! are refused with a 400 rather than silently ignored.  Their no-op values
-//! (`n: 1`, `logprobs: false`, `response_format: {"type": "text"}`) are fine.
+//! plenty) and strict about the ones it cannot honour: `n > 1`, `logprobs` and
+//! `logit_bias` change the *output*, so they are refused with a 400 rather than
+//! silently ignored.  Their no-op values (`n: 1`, `logprobs: false`) are fine.
+//!
+//! Structured outputs (chat only, see [`crate::grammar`]): `response_format`
+//! `json_object` / `json_schema`, `tool_choice` `required` or a named
+//! function, and tools with `strict: true` are enforced with a token mask; a
+//! schema the grammar compiler cannot handle is a 400 at submit time.
 //!
 //! Sampling: `temperature`, `top_p`, `top_k` (`-1` = off, vLLM's convention),
 //! `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`
@@ -37,6 +41,7 @@ use tenyak_engine::videoproc::ProcessedVideo;
 use tenyak_tokenizer::{ChatEncoder, ChatOptions, Message, ReasoningEffort, Tokenizer};
 
 use crate::generate::{GenEvent, GenerateRequest, Timings};
+use crate::grammar::{build_lark, is_string_schema, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
 use crate::http::{Conn, Handler, Request, Response};
 use crate::images::{placeholders_for, ImageError, ImageProcessor, ImageRequest};
 use crate::media::MediaPolicy;
@@ -86,6 +91,8 @@ pub struct Api {
     pub max_max_tokens: Option<usize>,
     /// When set, requests must carry `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
+    /// The grammar compiler, built on the first constrained request.
+    grammars: std::sync::OnceLock<Grammars>,
     counter: AtomicU64,
     created: u64,
 }
@@ -239,9 +246,60 @@ impl Api {
             default_max_tokens: None,
             max_max_tokens: None,
             api_key: None,
+            grammars: std::sync::OnceLock::new(),
             counter: AtomicU64::new(0),
             created: now(),
         }
+    }
+
+    /// The grammar compiler, for this tokenizer and the engine's
+    /// vocabulary.  A constrained response ends with `<|im_end|>` (the
+    /// engine's EOS when the tokenizer has no such token).
+    fn grammars(&self) -> &Grammars {
+        self.grammars.get_or_init(|| {
+            let eos = self.tok.special_token_id("<|im_end|>").unwrap_or(self.engine_eos);
+            Grammars::new(self.tok.clone(), self.vocab.max(self.tok.vocab_size()), eos)
+        })
+    }
+
+    /// The grammar a chat request asks for (`response_format`, `tool_choice`,
+    /// strict tools), compiled, or `None` when it asks for none.  Also
+    /// records in `req.constrained_tools` the tools whose calls it
+    /// constrains, for reading their arguments back.
+    fn chat_grammar(&self, req: &mut ChatRequest) -> Result<Option<llguidance::Matcher>, String> {
+        let json = response_schema(&req.response_format)?;
+        let choice = parse_tool_choice(&req.tool_choice)?;
+        let tools = match (&choice, req.tools.as_deref()) {
+            (None, _) => &[][..],
+            (_, Some(t)) => t,
+            (_, None) => &[][..],
+        };
+        let choice = choice.unwrap_or(ToolChoice::Auto);
+        let strict = tools.iter().any(|t| t.get("function").unwrap_or(t).get("strict") == Some(&Value::Bool(true)));
+        if json.is_none() && choice == ToolChoice::Auto && !strict {
+            return Ok(None);
+        }
+        let tools = tools.iter().map(ToolDef::from_value).collect::<Result<Vec<_>, _>>()?;
+        let spec = Spec { json, tools, choice, parallel: req.parallel_tool_calls.unwrap_or(true) };
+        let toks = match (self.tok.special_token_id("<tool_call>"), self.tok.special_token_id("</tool_call>")) {
+            (Some(open), Some(close)) => Some(ToolTokens { open, close }),
+            _ => None,
+        };
+        let Some(lark) = build_lark(&spec, toks)? else {
+            return Ok(None);
+        };
+        let m = self.grammars().compile(&lark).map_err(|e| format!("cannot constrain the output to this schema: {e}"))?;
+        req.constrained_tools = spec
+            .tools
+            .into_iter()
+            .filter(|t| match &spec.choice {
+                ToolChoice::Auto => t.strict,
+                ToolChoice::Required => true,
+                ToolChoice::Named(n) => &t.name == n,
+            })
+            .map(|t| (t.name, t.parameters.unwrap_or(Value::Null)))
+            .collect();
+        Ok(Some(m))
     }
 
     fn next_id(&self, prefix: &str) -> String {
@@ -322,7 +380,7 @@ impl Api {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let parsed: ChatRequest = match serde_json::from_value(body) {
+        let mut parsed: ChatRequest = match serde_json::from_value(body) {
             Ok(v) => v,
             Err(e) => {
                 return conn.send(&error(
@@ -345,6 +403,12 @@ impl Api {
         };
         let thinking = match parsed.thinking(&self.chat_defaults) {
             Ok(t) => t,
+            Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
+        };
+        // a schema or tool_choice the grammar cannot express is refused
+        // before the prompt is built
+        let grammar = match self.chat_grammar(&mut parsed) {
+            Ok(g) => g,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
 
@@ -408,7 +472,6 @@ impl Api {
             Ok(v) => v,
             Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
         };
-        let mut parsed = parsed;
         parsed.prompt_tokens = tokens.len();
         parsed.thinking_opened = thinking_opened;
 
@@ -430,6 +493,7 @@ impl Api {
             think_close: self.tok.special_token_id("</think>"),
             starts_in_reasoning: thinking_opened,
             tool_call_open: if parsed.tools.is_some() { self.tok.special_token_id("<tool_call>") } else { None },
+            grammar,
             events: tx,
             arrived,
         };
@@ -619,6 +683,7 @@ impl Api {
             think_close: None,
             starts_in_reasoning: false,
             tool_call_open: None,
+            grammar: None,
             events: tx,
             arrived,
         };
@@ -639,9 +704,9 @@ impl Api {
     /// with the tokenizer's own protocol parser.  It wants the reasoning
     /// block closed, and the template opened it, so the opening control token
     /// is put back in front.
-    fn parse_chat(&self, token_ids: Vec<u32>, content: String, reasoning: String, opened: bool) -> (String, String, Vec<Value>) {
+    fn parse_chat(&self, token_ids: Vec<u32>, content: String, reasoning: String, req: &ChatRequest) -> (String, String, Vec<Value>) {
         let mut ids = token_ids;
-        if opened {
+        if req.thinking_opened {
             if let Some(t) = self.tok.special_token_id("<think>") {
                 ids.insert(0, t);
             }
@@ -653,13 +718,24 @@ impl Api {
                     .iter()
                     .enumerate()
                     .map(|(i, tc)| {
+                        let mut arguments = tc.arguments.clone();
+                        // A constrained call's string parameters were written as
+                        // raw text: `42` is the string "42" there, not a number.
+                        if let Some((_, params)) = req.constrained_tools.iter().find(|(n, _)| n == &tc.name) {
+                            for (k, raw) in &tc.raw_arguments {
+                                let schema = params.get("properties").and_then(|p| p.get(k));
+                                if is_string_schema(schema) && !arguments.get(k).is_some_and(Value::is_string) {
+                                    arguments.insert(k.clone(), Value::String(raw.clone()));
+                                }
+                            }
+                        }
                         json!({
                             "index": i,
                             "id": format!("call_{}_{}", self.counter.fetch_add(1, Ordering::Relaxed), i),
                             "type": "function",
                             "function": {
                                 "name": tc.name,
-                                "arguments": serde_json::to_string(&tc.arguments).unwrap_or_default(),
+                                "arguments": serde_json::to_string(&arguments).unwrap_or_default(),
                             },
                         })
                     })
@@ -695,7 +771,7 @@ impl Api {
         else {
             return conn.send(&error(500, "server_error", "the engine ended without a result"));
         };
-        let (content, reasoning, tool_calls) = self.parse_chat(token_ids, content, reasoning, req.thinking_opened);
+        let (content, reasoning, tool_calls) = self.parse_chat(token_ids, content, reasoning, req);
         let mut message = json!({
             "role": "assistant",
             "content": if tool_calls.is_empty() || !content.is_empty() { json!(content) } else { Value::Null },
@@ -813,7 +889,7 @@ impl Api {
                     // tool calls, sent now as one delta, or (if it does not
                     // parse) plain text after all.
                     if !tool_text.is_empty() {
-                        let (_, _, calls) = self.parse_chat(token_ids, content, reasoning, req.thinking_opened);
+                        let (_, _, calls) = self.parse_chat(token_ids, content, reasoning, req);
                         if calls.is_empty() {
                             chunk(conn, json!({"content": tool_text}), None)?;
                         } else {
@@ -1319,6 +1395,10 @@ pub struct ChatRequest {
     /// Filled in by the server: whether the template opened a reasoning block.
     #[serde(skip)]
     pub thinking_opened: bool,
+    /// Filled in by the server: the tools whose calls the grammar constrains,
+    /// with their `parameters` schemas.
+    #[serde(skip)]
+    pub constrained_tools: Vec<(String, Value)>,
     #[serde(flatten)]
     pub sampling: SamplingFields,
     #[serde(default)]
@@ -1338,6 +1418,9 @@ pub struct ChatRequest {
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
     pub tool_choice: Option<Value>,
+    /// `false`: at most one tool call (only enforced with a grammar).
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// `{"effort": ...}`, as some clients send it.
@@ -1424,7 +1507,6 @@ fn refuse_unsupported(
     n: Option<u32>,
     logprobs: &Option<Value>,
     logit_bias: &Option<Value>,
-    response_format: &Option<Value>,
     echo: Option<bool>,
 ) -> Result<(), String> {
     if let Some(n) = n {
@@ -1440,20 +1522,64 @@ fn refuse_unsupported(
     if !is_noop(logit_bias) {
         return Err("logit_bias is not implemented".into());
     }
-    if let Some(rf) = response_format {
-        let kind = rf.get("type").and_then(Value::as_str);
-        if !(rf.is_null() || kind == Some("text")) {
-            return Err(format!(
-                "response_format {} is not implemented (no constrained decoding); \
-                 only {{\"type\": \"text\"}} is accepted",
-                kind.unwrap_or("?")
-            ));
-        }
-    }
     if echo == Some(true) {
         return Err("echo is not implemented".into());
     }
     Ok(())
+}
+
+/// The JSON schema `response_format` asks for: `None` for text, any object
+/// for `json_object`, the given schema for `json_schema`.
+fn response_schema(rf: &Option<Value>) -> Result<Option<Value>, String> {
+    let Some(rf) = rf.as_ref().filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    match rf.get("type").and_then(Value::as_str) {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(json!({"type": "object"}))),
+        Some("json_schema") => {
+            let js = rf
+                .get("json_schema")
+                .and_then(Value::as_object)
+                .ok_or("response_format json_schema needs a \"json_schema\" object")?;
+            match js.get("schema") {
+                None | Some(Value::Null) => Ok(Some(json!({"type": "object"}))),
+                Some(s @ Value::Object(_)) => Ok(Some(s.clone())),
+                Some(Value::Bool(true)) => Ok(Some(json!({}))),
+                Some(other) => Err(format!("response_format json_schema.schema must be a JSON schema object, got {other}")),
+            }
+        }
+        other => Err(format!(
+            "response_format type {} is not supported; use text, json_object or json_schema",
+            other.map(|t| format!("{t:?}")).unwrap_or_else(|| "(missing)".into())
+        )),
+    }
+}
+
+/// `tool_choice`: `None` for `"none"` (the tools are not shown), else what
+/// the grammar enforces.  An absent value is `auto`.
+fn parse_tool_choice(tc: &Option<Value>) -> Result<Option<ToolChoice>, String> {
+    match tc {
+        None | Some(Value::Null) => Ok(Some(ToolChoice::Auto)),
+        Some(Value::String(s)) => match s.as_str() {
+            "auto" => Ok(Some(ToolChoice::Auto)),
+            "none" => Ok(None),
+            "required" => Ok(Some(ToolChoice::Required)),
+            other => Err(format!("tool_choice {other:?} is not one of none, auto, required")),
+        },
+        Some(Value::Object(o)) => {
+            // `{"type": "function", "function": {"name": ..}}`, or the
+            // Responses API's `{"type": "function", "name": ..}`
+            let name = o
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| o.get("name"))
+                .and_then(Value::as_str)
+                .ok_or("tool_choice as an object must name a function")?;
+            Ok(Some(ToolChoice::Named(name.to_string())))
+        }
+        Some(other) => Err(format!("tool_choice must be a string or an object, got {other}")),
+    }
 }
 
 fn parse_stops(
@@ -1511,13 +1637,9 @@ impl ChatRequest {
         if self.messages.is_empty() {
             return Err("`messages` must not be empty".into());
         }
-        refuse_unsupported(
-            self.n,
-            &self.logprobs,
-            &self.logit_bias,
-            &self.response_format,
-            None,
-        )?;
+        refuse_unsupported(self.n, &self.logprobs, &self.logit_bias, None)?;
+        response_schema(&self.response_format)?;
+        parse_tool_choice(&self.tool_choice)?;
         if !is_noop(&self.top_logprobs) {
             return Err("top_logprobs is not implemented".into());
         }
@@ -1528,9 +1650,8 @@ impl ChatRequest {
         Ok(())
     }
 
-    /// `tool_choice: "none"` means the model must not see the tools.  Other
-    /// values (`auto`, `required`, a named function) are not enforced: the
-    /// model decides, as with `auto`.
+    /// `tool_choice: "none"` means the model must not see the tools.
+    /// `required` and a named function are enforced by a grammar.
     fn tool_choice_is_none(&self) -> bool {
         matches!(&self.tool_choice, Some(Value::String(s)) if s == "none")
     }
@@ -1614,13 +1735,7 @@ impl ChatRequest {
 
 impl CompletionRequest {
     fn validate(&self) -> Result<(), String> {
-        refuse_unsupported(
-            self.n,
-            &self.logprobs,
-            &self.logit_bias,
-            &None,
-            self.echo,
-        )?;
+        refuse_unsupported(self.n, &self.logprobs, &self.logit_bias, self.echo)?;
         if !is_noop(&self.suffix) && self.suffix != Some(Value::String(String::new())) {
             return Err("suffix is not implemented".into());
         }
@@ -1743,7 +1858,13 @@ mod tests {
             .validate()
             .is_ok());
         assert!(chat(json!({"messages": [1], "logprobs": true})).validate().is_err());
-        assert!(chat(json!({"messages": [1], "response_format": {"type": "json_object"}})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "response_format": {"type": "json_object"}})).validate().is_ok());
+        assert!(chat(json!({"messages": [1], "response_format": {"type": "regex"}})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "response_format": {"type": "json_schema"}})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "tool_choice": "always"})).validate().is_err());
+        assert!(chat(json!({"messages": [1], "tool_choice": {"type": "function", "function": {"name": "f"}}}))
+            .validate()
+            .is_ok());
         assert!(chat(json!({"messages": [1], "n": 2})).validate().is_err());
         assert!(chat(json!({"messages": [1], "ignore_eos": true})).validate().is_err());
         assert!(chat(json!({"messages": [1], "ignore_eos": false})).validate().is_ok());

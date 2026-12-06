@@ -24,6 +24,7 @@
 
 pub mod api;
 pub mod generate;
+pub mod grammar;
 pub mod http;
 pub mod images;
 pub mod media;

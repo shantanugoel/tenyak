@@ -161,6 +161,11 @@ impl ChatOptions {
 pub struct ParsedToolCall {
     pub name: String,
     pub arguments: Map<String, Value>,
+    /// Each parameter's text as written, before the JSON-or-string reading
+    /// of `arguments` (which turns a string parameter written `42` into a
+    /// number); a caller that knows the schema can read it as a string.
+    #[serde(skip)]
+    pub raw_arguments: Vec<(String, String)>,
 }
 
 /// The result of parsing a generated assistant response.
@@ -953,9 +958,11 @@ pub fn parse_assistant_response_ids(
             .map(|m| m.as_str().to_string())
             .unwrap_or_default();
         let body = caps.name("body").map(|m| m.as_str()).unwrap_or("");
+        let raw_arguments = parameters_raw(body);
         result.tool_calls.push(ParsedToolCall {
             name,
-            arguments: parse_parameters(body),
+            arguments: parse_parameters(&raw_arguments),
+            raw_arguments,
         });
         pos = ids[close + 1..]
             .iter()
@@ -987,20 +994,30 @@ fn require_special(tok: &CoreBpe, content: &str) -> Result<u32> {
         .ok_or_else(|| TokenizerError::Chat(format!("{content:?} is not a control token")))
 }
 
-/// Parse the `<parameter=...>` blocks of a tool-call body.
-fn parse_parameters(body: &str) -> Map<String, Value> {
-    let mut args = Map::new();
+/// The `<parameter=...>` blocks of a tool-call body, as `(key, text)`.
+fn parameters_raw(body: &str) -> Vec<(String, String)> {
     let re = match Regex::new(
         r"(?s)(?:^|\r?\n)<parameter=(?P<key>.*?)>\r?\n(?P<value>.*?)\r?\n</parameter>",
     ) {
         Ok(re) => re,
-        Err(_) => return args,
+        Err(_) => return Vec::new(),
     };
-    for caps in re.captures_iter(body).filter_map(|m| m.ok()) {
-        let key = caps.name("key").map(|m| m.as_str()).unwrap_or("");
-        let value = caps.name("value").map(|m| m.as_str()).unwrap_or("");
-        let parsed = serde_json::from_str::<Value>(value).unwrap_or_else(|_| Value::String(value.to_string()));
-        args.insert(key.to_string(), parsed);
+    re.captures_iter(body)
+        .filter_map(|m| m.ok())
+        .map(|caps| {
+            let key = caps.name("key").map(|m| m.as_str()).unwrap_or("");
+            let value = caps.name("value").map(|m| m.as_str()).unwrap_or("");
+            (key.to_string(), value.to_string())
+        })
+        .collect()
+}
+
+/// Read each parameter as JSON, or as a string when it is not JSON.
+fn parse_parameters(raw: &[(String, String)]) -> Map<String, Value> {
+    let mut args = Map::new();
+    for (key, value) in raw {
+        let parsed = serde_json::from_str::<Value>(value).unwrap_or_else(|_| Value::String(value.clone()));
+        args.insert(key.clone(), parsed);
     }
     args
 }

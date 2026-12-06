@@ -1,0 +1,179 @@
+//! Decode throughput with and without a grammar, through the server's hooks.
+//!
+//! ```text
+//! tools/gpu --exclusive ./target/release/structbench models/qwen4-35b-a3b [--streams 1,4] [--decode 256] [--repeat 2]
+//! ```
+//!
+//! For each stream count, the same chat requests (thinking off, greedy, the
+//! scheduler's default speculation) run three ways:
+//!
+//! * `none` — no grammar: the default path;
+//! * `any` — a grammar that allows any text (`start: /(?s:.*)/`): the output is
+//!   token-for-token the `none` output, so the difference is the grammar
+//!   machinery alone (helper thread, mask, mask application);
+//! * `schema` — a `json_schema` the requests are asked for (a long list of
+//!   objects), so the output is JSON and differs from `none`.
+//!
+//! Every request decodes exactly `--decode` tokens (`min_tokens`); decode
+//! tok/s counts the tokens generated after the last prompt is prefilled, over
+//! the wall time from then to idle.  Also reports the draft acceptance.  With
+//! `TENYAK_GRAMMAR_TRACE=1` each constrained request logs how long sampling
+//! spent getting its masks.
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::json;
+use tenyak_engine::scheduler::{RequestHooks, Scheduler, SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_engine::Engine;
+use tenyak_serve::generate::{GenEvent, GenerateRequest, ServeHooks};
+use tenyak_serve::grammar::{build_lark, Grammars, Spec, ToolChoice};
+use tenyak_serve::sampler::SamplingParams;
+use tenyak_serve::stop::StopSpec;
+use tenyak_serve::worker::WorkerStats;
+use tenyak_tokenizer::{ChatOptions, Message, Tokenizer};
+
+const MAX_LEN: usize = 4096;
+const ROW_BUDGET: usize = 2048;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let dir = Path::new(args.get(1).map(String::as_str).unwrap_or("models/qwen4-35b-a3b"));
+    let mut streams = vec![1usize, 4];
+    let mut decode = 256usize;
+    let mut repeat = 2usize;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--streams" => streams = args[i + 1].split(',').map(|x| x.parse().expect("--streams")).collect(),
+            "--decode" => decode = args[i + 1].parse().expect("--decode"),
+            "--repeat" => repeat = args[i + 1].parse().expect("--repeat"),
+            a => panic!("unknown argument {a}"),
+        }
+        i += 2;
+    }
+    let slots = *streams.iter().max().unwrap();
+    let tok = Arc::new(Tokenizer::load(dir).expect("tokenizer"));
+    let mut engine =
+        Engine::new(dir, ROW_BUDGET, slots, MAX_LEN, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
+    let dflash = engine.enable_dflash_from_env().expect("dflash");
+    let vocab = engine.cfg.vocab_size;
+    let im_end = tok.special_token_id("<|im_end|>").expect("<|im_end|>");
+    let mut stop_tokens = vec![engine.eos() as u32, im_end];
+    stop_tokens.extend(tok.special_token_id("<|endoftext|>"));
+    let grammars = Grammars::new(tok.clone(), vocab, im_end);
+    let _ = grammars.compile("start: \"x\"").expect("tables");
+
+    let topics = ["birds of Europe", "programming languages", "chemical elements", "world capitals"];
+    let prompt = |k: usize| -> Vec<u32> {
+        let text = format!(
+            "List forty {} with a one-sentence description of each, as JSON: {{\"items\": [{{\"name\": ..., \"description\": ...}}, ...]}}.",
+            topics[k % topics.len()]
+        );
+        let m = Message::from_value(&json!({"role": "user", "content": text})).expect("message");
+        let mut o = ChatOptions::new();
+        o.add_generation_prompt = true;
+        o.enable_thinking = Some(false);
+        tok.apply_chat_template(&[m], &o).expect("template")
+    };
+    let schema = json!({
+        "type": "object",
+        "properties": {"items": {"type": "array", "minItems": 40, "items": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "description": {"type": "string"}},
+            "required": ["name", "description"], "additionalProperties": false}}},
+        "required": ["items"], "additionalProperties": false
+    });
+    let any = "start: /(?s:.*)/\n".to_string();
+    let json_lark = build_lark(
+        &Spec { json: Some(schema), tools: Vec::new(), choice: ToolChoice::Auto, parallel: true },
+        None,
+    )
+    .expect("grammar")
+    .expect("a grammar");
+
+    let stats = Arc::new(WorkerStats::new(MAX_LEN));
+    let mut eng = Some(engine);
+    println!("{} ({}), {decode} tokens a stream", dir.display(), if dflash { "DFlash2" } else { "MTP" });
+    println!("{:>7} {:>7} {:>10} {:>9} {:>10}", "streams", "grammar", "decode t/s", "accepted", "identical");
+    for &n in &streams {
+        let mut ref_tokens: Option<Vec<Vec<u32>>> = None;
+        for rep in 0..repeat {
+            for (name, lark) in [("none", None), ("any", Some(&any)), ("schema", Some(&json_lark))] {
+                let mut sc = Scheduler::new(eng.take().unwrap(), ROW_BUDGET, ROW_BUDGET).expect("scheduler");
+                let mut rxs: Vec<Receiver<GenEvent>> = Vec::new();
+                for k in 0..n {
+                    let (tx, rx) = channel();
+                    let p = prompt(k);
+                    let req = GenerateRequest {
+                        tokens: p.clone(),
+                        cache_points: Vec::new(),
+                        prompt_tokens: p.len(),
+                        images: Vec::new(),
+                        image_token_id: None,
+                        max_new_tokens: decode,
+                        min_tokens: decode,
+                        sampling: SamplingParams::greedy(),
+                        seed: None,
+                        stops: StopSpec::default(),
+                        stop_tokens: stop_tokens.clone(),
+                        think_open: tok.special_token_id("<think>"),
+                        think_close: tok.special_token_id("</think>"),
+                        starts_in_reasoning: false,
+                        tool_call_open: None,
+                        grammar: None,
+                        events: tx,
+                        arrived: Instant::now(),
+                    };
+                    let m = lark.map(|l| grammars.compile(l).expect("compile"));
+                    let hooks = ServeHooks::new(tok.clone(), &req, stats.clone(), Arc::new(AtomicBool::new(false)))
+                        .with_grammar(m);
+                    let hooks: Box<dyn RequestHooks> = Box::new(hooks);
+                    sc.submit_with(p, decode, Vec::new(), None, Vec::new(), Some(hooks)).expect("submit");
+                    rxs.push(rx);
+                }
+                // prefill everything, then time the decode
+                let mut t0 = None;
+                let mut gen0 = 0usize;
+                let mut gen = 0usize;
+                while !sc.is_idle() {
+                    let r = sc.step().expect("step");
+                    gen += r.emitted.len();
+                    if t0.is_none() && r.prefilling == 0 && r.decoding == n {
+                        t0 = Some(Instant::now());
+                        gen0 = gen;
+                    }
+                }
+                let secs = t0.map(|t| t.elapsed().as_secs_f64()).unwrap_or(f64::NAN);
+                let counts = sc.spec_counts();
+                eng = Some(sc.into_engine());
+                let outs: Vec<Vec<u32>> = rxs
+                    .iter()
+                    .map(|rx| loop {
+                        if let GenEvent::Done { token_ids, .. } = rx.recv().expect("events") {
+                            break token_ids;
+                        }
+                    })
+                    .collect();
+                let identical = match (name, &ref_tokens) {
+                    ("none", _) => {
+                        ref_tokens = Some(outs.clone());
+                        "-".to_string()
+                    }
+                    ("any", Some(r)) => (r == &outs).to_string(),
+                    _ => "-".to_string(),
+                };
+                let tps = (gen - gen0) as f64 / secs;
+                let acc = if counts.draft_tokens > 0 { counts.accepted as f64 / counts.draft_tokens as f64 } else { 0.0 };
+                println!(
+                    "{n:>7} {name:>7} {tps:>10.1} {:>8.0}% {identical:>10}{}",
+                    acc * 100.0,
+                    if rep + 1 < repeat { "  (warm-up)" } else { "" }
+                );
+            }
+        }
+    }
+}
