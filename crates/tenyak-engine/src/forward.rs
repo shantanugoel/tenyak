@@ -1465,13 +1465,14 @@ impl Engine {
         // Widening is pure arithmetic on disjoint slices, so it parallelises
         // exactly.  16 threads: the box has 20 cores and the engine thread is
         // otherwise idle here.
-        // `TENYAK_LOGITS_THREADS` A/Bs the widening fan-out.  Spawning threads
-        // per call has its own cost, so the default is measured, not assumed:
-        // at B=32, 1 thread gives 170.9 tok/s, 4 gives 191.2, 16 gives 189.4.
+        // `TENYAK_LOGITS_THREADS` A/Bs the widening fan-out.  Default 1: at
+        // B=32 three runs each gave 194.4 tok/s with 1 thread and 194.9 with 4,
+        // so the fan-out is inside run-to-run noise and not worth spawning
+        // threads per call.  The pinned staging below is the part that pays.
         let threads = std::env::var("TENYAK_LOGITS_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4)
+            .unwrap_or(1)
             .min(need / 65536)
             .max(1);
         if threads <= 1 {
