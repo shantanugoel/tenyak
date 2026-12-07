@@ -149,6 +149,26 @@ This profile is **not** evidence about #22's kernels: at `--slots 32` the MoE
 stage runs the **grouped** kernel, while `k_moed_up_fp8`/`k_moed_down_fp8` are
 the T<=16 decode path (`forward.rs:51-53`, `docs/DESIGN.md` §2.2).
 
+### `cudaMalloc` allocation granularity (issue #43's second half)
+
+Issue #43 proposed slab-allocating the 847 warmable tensors that are <= 2 MiB
+(0.3397 GiB of real bytes, of 1338 warmable tensors totalling 67.694 GiB). The
+estimate was "0.8-1.6 GiB", which assumed 2 MiB rounding; `cudaMalloc`'s actual
+granularity decides it, so `crates/tenyak-cuda/src/bin/allocgran.rs` measures it
+(`/proc/meminfo` MemAvailable — GB10 has one unified pool and tenyak-cuda has no
+`cudaMemGetInfo` binding):
+
+| allocations | ideal | device memory | waste | per allocation |
+|---|---|---|---|---|
+| 847 x 512 KiB | 423.5 MiB | 697.9 MiB | 274.4 MiB (1.65x) | **331.8 KiB** |
+| 847 x 64 KiB | 52.9 MiB | 317.2 MiB | 264.3 MiB (5.99x) | **319.5 KiB** |
+
+**`cudaMalloc` costs ~320 KiB per allocation on this box** — neither 512 B nor
+2 MiB. So slabling the 847 small tensors saves **~265 MiB (0.26 GiB)**, not the
+0.8-1.6 GiB the issue assumed. That is real but small, and it would touch the
+weight-promotion path every tensor goes through, so it is left for later rather
+than done here.
+
 ### n-gram page-cache residency (#42)
 
 `tmp/incore_ngram.py`: `mmap` + `mincore` over the 128 n-gram shard tensors.
