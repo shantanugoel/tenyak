@@ -205,6 +205,34 @@ nothing assumes the tiles match.
 Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
 large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
 
+### KLD in `nllcheck` (#20)
+
+Argmax agreement plus a mean-NLL shift is coarse enough that known-bad builds
+pass it (half-range-clipped FP8 and block-scaleless NVFP4 both do), so anything
+lossy needs a distribution-level metric. `nllcheck` now has
+`--kld-save F` / `--kld-cmp F`.
+
+Exact KLD needs both runs' full 248320-wide rows, so the reference file stores
+the top-`--kld-k` (default 256) log-probabilities and the log-sum-exp of every
+`--kld-stride`-th (default 8) position, and the comparison run evaluates **its
+own** logits at the reference's saved indices. The candidate side is therefore
+exact over that set; the truncation is only on the reference's tail, and the
+captured mass is printed so it is visible rather than implied.
+
+On `refdata/prompts/essay.ids`, 6144 positions, 768 sampled:
+
+| comparison | mean KLD | p99 KLD |
+|---|---|---|
+| noise floor (same build, chunk 1024 vs 2048) | **2.75e-2** | **2.40e-1** |
+| fast paths off vs on (a real path difference) | 2.86e-2 | 3.64e-1 |
+
+Mean captured mass 0.987367 — **~1.3% of the probability mass lies outside the
+top-256**, so the metric is a slight underestimate. Raise `--kld-k` for a tighter
+bound at the cost of a larger reference file.
+
+**The floor is ~2.8e-2 mean / 2.4e-1 p99.** A lossy format must sit inside that
+to be accepted.
+
 ### Large-T fast paths sit inside the engine's own noise floor (#21)
 
 `forwardcheck` on the real checkpoint opens only the 48-row golden, so the
