@@ -205,6 +205,31 @@ nothing assumes the tiles match.
 Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
 large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
 
+### Draft-token n-gram prefetch: a net loss at this granularity
+
+Every verify row's n-gram rows are known before the forward starts, so
+`Engine::prefetch_ngram` (which exists and is used for prefill chunks) could ask
+for those pages while the trunk computes, turning the gather's page faults into
+waits on I/O already in flight.
+
+Measured at a cold table, `schedbench --prompt write.ids --len 4096
+--decode 128`, DFlash2, three runs each after `tools/coldcache`:
+
+| | ms/token | mean |
+|---|---|---|
+| no prefetch | 20.41 / 19.66 / 19.70 | **19.92** |
+| draft prefetch | 20.62 / 20.66 / 20.69 | **20.66** |
+
+**3.7% worse.** `prefault_ngram_rows` spawns a `thread::scope` and allocates a
+128-entry `shard_base` Vec per call, then issues one `madvise` per row. For a
+speculative step that is ~144 syscalls to hide a **0.154 ms** gather — the
+overhead is larger than the thing it hides.
+
+Reverted. The idea is sound but needs a cheaper prefetch path (no spawn, no
+allocation, one batched `madvise` over the page ranges) before it can pay. Note
+the gather is already only 0.154 ms after #34's fan-out fix, so the headroom it
+is competing for is small.
+
 ### CPU affinity and the CUDA sync policy (#39)
 
 The engine thread sits at 100% of one core while the other 19 idle, which looks
