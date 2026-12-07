@@ -1201,13 +1201,20 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     const char *pm = getenv("TENYAK_MOE_PIPE_MIN_T");
     const int pipe_min_t = pm ? atoi(pm) : 256;
     const bool pipe = pipe_env && T >= pipe_min_t && (H % TP_BK) == 0 && (I % TP_BK) == 0;
+    // `TENYAK_MOE_PIPE_BM` A/Bs the pipelined tile height (issue #29).  At
+    // T=16384 each expert holds ~512 routed pairs, so a 128-row tile is 4 full
+    // tiles and the Poisson spread in the counts leaves ~12.5% padded rows; a
+    // 64-row tile halves the padding but doubles the tiles.  Which wins is a
+    // measurement, so the default stays at 128.
+    const char *pb = getenv("TENYAK_MOE_PIPE_BM");
+    const int pipe_bm = (pb && atoi(pb) == 64) ? 64 : TP_BM;
     // The narrow tile exists for decode-sized calls, where a 64-row tile is
     // almost entirely padding (at T=32 each expert holds ~1 routed pair).  It
     // used to be capped at T <= 8, which left 9..255 rows on the 64-row tile.
     // `TENYAK_MOE_NARROW_MAX_T` A/Bs it against the old cap of 8.
     const char *nm = getenv("TENYAK_MOE_NARROW_MAX_T");
     const int narrow_max_t = nm ? atoi(nm) : TY_BM_NARROW_MAX_T;
-    const int BM = pipe ? TP_BM : (T <= narrow_max_t) ? TY_BM_NARROW : TY_BM;
+    const int BM = pipe ? pipe_bm : (T <= narrow_max_t) ? TY_BM_NARROW : TY_BM;
     size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);

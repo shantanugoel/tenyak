@@ -242,6 +242,24 @@ is correct and a future box with a different memory hierarchy might behave
 differently — but on GB10 it is a clean negative, and the hot-row cache in front
 of it would not change the conclusion, since there is no memory to win back.
 
+### Prefill MoE tile height: 128 is right (#29)
+
+#29's re-scoped MoE item proposed that at T=16384 each expert holds ~512 routed
+pairs, so a 128-row tile is 4 full tiles and the Poisson spread in the counts
+leaves ~12.5% padded rows; a 64-row tile halves the padding but doubles the
+tiles. `TENYAK_MOE_PIPE_BM` A/Bs it.
+
+`ctxbench --slots 1 --len 32768 --chunk 16384 --decode 8 --repeat 2`, pass 2:
+
+| pipe tile | prefill |
+|---|---|
+| **BM=128 (default)** | **5,469 tok/s** |
+| BM=64 | 4,788 tok/s |
+
+**BM=64 is 12.4% slower.** The padding it removes costs less than the extra
+tiles cost: the pipelined kernel's cost is dominated by weight traffic, which
+does not shrink with a narrower tile. The default stays at 128.
+
 ### The low-memory regime: the page cache still wins
 
 The measurement above was at 82 GiB used with 39 GiB free, where the page cache
