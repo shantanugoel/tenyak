@@ -1889,7 +1889,25 @@ impl ModelStore {
 
         // Threads to use: enough to saturate the NVMe queue, but not so many
         // that they fight the GPU's own threads for the 20 cores.
-        let threads = ngram_gather_threads().min(rows.len() / 64).max(1);
+        //
+        // The divisor used to be 64, which made a decode token (16 rows) gather
+        // on **one** thread.  Measured with `gathertiming` (fresh random rows
+        // each iteration, so the cold case is real -- `ctxbench` cannot show it,
+        // because pass 1 re-warms every row pass 2 reads):
+        //
+        //   16 rows, cold    3.976 -> 0.154 ms/call   (25.8x)
+        //   16 rows, warm    1.213 -> 0.082 ms/call   (14.8x)
+        //   512 rows, cold  22.994 -> 0.612 ms/call   (37.6x)
+        //
+        // 8 is the best of the divisors tried (1/2/4/8/64): below it the
+        // `thread::scope` spawn starts to cost more than the extra parallelism
+        // buys.  `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it.
+        let per_thread = std::env::var("TENYAK_NGRAM_MIN_ROWS_PER_THREAD")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8)
+            .max(1);
+        let threads = ngram_gather_threads().min(rows.len() / per_thread).max(1);
         if threads <= 1 {
             for (i, &r) in rows.iter().enumerate() {
                 self.gather_ngram_row(r as usize, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;

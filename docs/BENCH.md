@@ -205,6 +205,29 @@ nothing assumes the tiles match.
 Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
 large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
 
+### n-gram gather fan-out: 25.8x on a cold table (#34)
+
+`gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
+so a decode token (16 rows) gathered on **one** thread. `docs/DESIGN.md` §3.0
+measured 3.93 ms/token there against 0.71 ms on eight.
+
+**`ctxbench` cannot show this**: pass 1 re-warms every row pass 2 reads, so the
+cold cost is invisible by construction. `crates/tenyak-model/src/bin/gathertiming.rs`
+picks fresh random rows each iteration instead.
+
+| case | divisor 64 (old) | divisor 8 (new) | |
+|---|---|---|---|
+| 16 rows, cold | 3.976 ms/call | **0.154** | **25.8x** |
+| 16 rows, warm | 1.213 ms/call | **0.082** | 14.8x |
+| 512 rows, cold | 22.994 ms/call | **0.612** | 37.6x |
+
+8 is the best of 1/2/4/8/64: below it the `thread::scope` spawn starts to cost
+more than the extra parallelism buys. `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it.
+
+This needs no persistent pool — the spawn cost is already absorbed at divisor 8.
+It is a pure copy, so output is unchanged (`detcheck --t 200 --cmp` reports
+`cross-process: identical`).
+
 ### KLD in `nllcheck` (#20)
 
 Argmax agreement plus a mean-NLL shift is coarse enough that known-bad builds
