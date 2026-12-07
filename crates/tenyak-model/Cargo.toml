@@ -18,6 +18,10 @@ name = "tenyak_model"
 path = "src/lib.rs"
 
 [[bin]]
+name = "memhog"
+path = "src/bin/memhog.rs"
+
+[[bin]]
 name = "ngdirect"
 path = "src/bin/ngdirect.rs"
 

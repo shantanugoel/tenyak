@@ -242,6 +242,37 @@ is correct and a future box with a different memory hierarchy might behave
 differently — but on GB10 it is a clean negative, and the hot-row cache in front
 of it would not change the conclusion, since there is no memory to win back.
 
+### The low-memory regime: the page cache still wins
+
+The measurement above was at 82 GiB used with 39 GiB free, where the page cache
+costs nothing because it sits in idle memory. The interesting regime is when KV
++ weights + workspace leave almost nothing. Constructed with a real KV pool
+rather than a synthetic hog:
+
+**8 slots x 128k** — KV 22.7 GiB + weights 67.7 + workspace 3.5 + prefix pool
+1.1 + drafter 1.2 = 96.2 GiB, and the n-gram working set is **64 GiB** against
+**14.4 GiB** available. The cache cannot hold a fifth of what is being read.
+
+| | peak used | min available | decode |
+|---|---|---|---|
+| page cache (default) | 107.3 GiB | 14.4 GiB | **84.6 tok/s** |
+| `TENYAK_NGRAM_DIRECT=1` | 107.4 GiB | 14.3 GiB | 81.9 tok/s |
+
+**The unbounded page cache still wins, by 3.3%, with peak used identical.**
+
+That is the whole answer. The kernel page cache *is* an adaptive hot-row cache:
+it keeps whatever fits, LRU-evicts under pressure, and gets a partial hit rate
+(here ~22%) for free. `O_DIRECT` gets 0% hits — every read is a full NVMe round
+trip — so it is strictly worse unless the page cache is actively harmful. It is
+not, on a single-process unified-memory box: peak used is identical because
+`free(1)`'s "available" counts `buff/cache` as reclaimable and the kernel hands
+it back on demand.
+
+A **bounded user-space hot cache** would land between the two — the same ~22%
+hit rate as the kernel's, but with a fixed budget. It would not beat the kernel
+page cache here; it would only match it while adding a metadata structure and a
+tuning knob.
+
 ### Draft-token n-gram prefetch: a net loss at this granularity
 
 Every verify row's n-gram rows are known before the forward starts, so
