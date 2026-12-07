@@ -13,6 +13,7 @@ extern "C" {
     fn ty_df_attn(qkv: *const c_void, ld: c_int, cache_l: *const c_void, ring: c_int, a: c_int, rows: c_int, window: c_int, nsplit: c_int, scratch_ml: *mut c_void, scratch_acc: *mut c_void, out: *mut c_void, s: *mut c_void) -> c_int;
     fn ty_df_topk16(x: *const c_void, rows: c_int, cols: c_int, ld: c_int, scratch_v: *mut c_void, scratch_i: *mut c_void, out_v: *mut f32, out_i: *mut c_int, s: *mut c_void) -> c_int;
     fn ty_df_select(cand: *const c_int, unary: *const f32, hp: *const c_void, p: *const c_void, sc: *const c_void, rank: c_int, n: c_int, anchor: *const c_int, out: *mut c_int, s: *mut c_void) -> c_int;
+    fn ty_df_merge16(va: *const c_void, ia: *const c_void, vb: *const c_void, ib: *const c_void, out_v: *mut c_void, out_i: *mut c_void, rows: c_int, s: *mut c_void) -> c_int;
 }
 
 fn check(rc: c_int) -> CudaResult<()> {
@@ -50,6 +51,12 @@ pub fn topk16(s: &Stream, x: *const c_void, rows: usize, cols: usize, ld: usize,
 }
 
 /// Greedy walk of the candidate selector's lattice.
+/// Merge two top-16 sets per row into the row's top-16 (descending).
+pub fn merge16(s: &Stream, va: *const c_void, ia: *const c_void, vb: *const c_void, ib: *const c_void,
+               out_v: *mut f32, out_i: *mut c_int, rows: usize) -> CudaResult<()> {
+    check(unsafe { ty_df_merge16(va, ia, vb, ib, out_v as *mut c_void, out_i as *mut c_void, rows as c_int, s.as_ptr()) })
+}
+
 pub fn select(s: &Stream, cand: *const c_int, unary: *const f32, hp: *const c_void, p: *const c_void, sc: *const c_void, rank: usize, n: usize, anchor: *const c_int, out: *mut c_int) -> CudaResult<()> {
     check(unsafe { ty_df_select(cand, unary, hp, p, sc, rank as c_int, n as c_int, anchor, out, s.as_ptr()) })
 }

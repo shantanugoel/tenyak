@@ -25,6 +25,10 @@ use tenyak_model::safetensors::ShardHeader;
 use crate::Engine;
 
 const H: usize = 2048;
+/// The Qwen4 tokenizer's special tokens start here (`scheduler.rs` calls it
+/// `SPECIAL_FIRST`).  They sit past `DRAFT_PREFIX`, so the draft vocabulary
+/// could never propose them until #25.
+const CTRL_FIRST: u32 = 248044;
 const NL: usize = 5;
 const QKV: usize = 2560; // 16*128 q + 2*128 k + 2*128 v
 const FF: usize = 6144;
@@ -104,6 +108,10 @@ pub struct DflashDraft {
     tk_i: DeviceBuf,
     cand_v: DeviceBuf,
     cand_i: DeviceBuf,
+    /// Second top-16 set: the control-token slice of `lm_head`, so a draft can
+    /// propose `</think>` / `<tool_call>` / `<|im_end|>` (issue #25).
+    ctrl_v: DeviceBuf,
+    ctrl_i: DeviceBuf,
     hp: DeviceBuf,
     out: DeviceBuf,
     ml: DeviceBuf,
@@ -228,6 +236,8 @@ impl DflashDraft {
             tk_i: dbuf(tki, "tk_i")?,
             cand_v: dbuf(b * 16 * 4, "cand_v")?,
             cand_i: dbuf(b * 16 * 4, "cand_i")?,
+            ctrl_v: dbuf(b * 16 * 4, "ctrl_v")?,
+            ctrl_i: dbuf(b * 16 * 4, "ctrl_i")?,
             hp: dbuf(b * RANK * 2, "hp")?,
             out: dbuf(b * 4, "out")?,
             ml: dbuf(MAX_BLOCK * 16 * NSPLIT * 2 * 4, "ml")?,
@@ -411,6 +421,33 @@ impl Engine {
         gemm(src, head, df.logits.as_ptr(), nr, cols, H, "lm_head")?;
         dk::topk16(s, df.logits.as_ptr(), nr, cols, cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.cand_v.as_ptr() as *mut f32, df.cand_i.as_ptr() as *mut i32)
             .map_err(e("topk"))?;
+        // The control-token slice: `DRAFT_PREFIX` covers columns [0, cols) and
+        // the special tokens live at [CTRL_FIRST, vocab), so a draft could never
+        // propose `</think>` or `<tool_call>` -- every transition into or out of
+        // thinking or a tool call was a guaranteed miss.  A second tiny GEMM
+        // over those columns (276 of them, 1.13 MB) plus a top-16 merge fixes
+        // that.  The merge is exact on the candidate side: the two sets hold
+        // disjoint column indices, so `df_better` is a strict total order and
+        // the scatter needs no atomics.
+        let ctrl_cols = (df.vocab as u32).saturating_sub(CTRL_FIRST) as usize;
+        if ctrl_cols > 0 && cols < df.vocab {
+            let head_ctrl = unsafe { (head as *const u8).add(CTRL_FIRST as usize * H * 2) } as *const c_void;
+            // reuse `df.logits` for the control rows: it is [b, vocab] and the
+            // control slice is narrower, so the first `nr * ctrl_cols` of it is free
+            gemm(src, head_ctrl, df.logits.as_ptr(), nr, ctrl_cols, H, "lm_head ctrl")?;
+            dk::topk16(s, df.logits.as_ptr(), nr, ctrl_cols, ctrl_cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.ctrl_v.as_ptr() as *mut f32, df.ctrl_i.as_ptr() as *mut i32)
+                .map_err(e("topk ctrl"))?;
+            // merge into a scratch, then back into cand_v/cand_i
+            dk::merge16(s, df.cand_v.as_ptr(), df.cand_i.as_ptr(), df.ctrl_v.as_ptr(), df.ctrl_i.as_ptr(),
+                        df.ctrl_v.as_ptr() as *mut f32, df.ctrl_i.as_ptr() as *mut i32, nr)
+                .map_err(e("merge16"))?;
+            // the merge wrote into `ctrl_*` (it cannot alias its own inputs);
+            // copy the result back over the candidate set the selector reads.
+            crate::state::copy_device_to_device(
+                s, df.cand_v.as_ptr(), df.ctrl_v.as_ptr(), nr * 16 * 4).map_err(|c| format!("dflash draft copy ctrl_v: {c}"))?;
+            crate::state::copy_device_to_device(
+                s, df.cand_i.as_ptr(), df.ctrl_i.as_ptr(), nr * 16 * 4).map_err(|c| format!("dflash draft copy ctrl_i: {c}"))?;
+        }
         gemm(src, df.wp(df.hproj), df.hp.as_ptr(), nr, RANK, H, "hproj")?;
         for j in 0..m {
             // this block's first proposal row within the `nr` rows above
