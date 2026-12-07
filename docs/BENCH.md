@@ -128,22 +128,16 @@ D2H + `bf16_to_f32`. `unattributed` is a *separate* bucket and is 0.000 here.
 uniform router at T=32 touches `256*(1-(248/256)^32)` = **163.31** distinct
 experts (note `k=8`, so the base is `248/256`, not `255/256`): 41.10 GB routed
 + 0.25 GB shared = 41.35 GB = **177.5 ms** at 233 GB/s. Measured is 100.871 ms,
-i.e. **409.9 GB/s — 1.74x the 235 GB/s read roof.** So the real read set is
-substantially smaller than uniform predicts: 23.50 GB, or **~93 distinct
-experts/layer**.
+i.e. **409.9 GB/s — 1.74x the 235 GB/s read roof**, so the real read set must be
+smaller than uniform predicts.
 
-* **Router skew.** `docs/BENCH.md`'s 4-stream row is the supporting evidence: a
-  4-stream step *"reads ~2x the expert bytes"* of a 1-stream step, where uniform
-  predicts 3.82x.
-* **Harness artifact.** `ctxbench.rs:78` feeds `ids[(slot*7919+step) % len]` —
-  32 windows of the **same** 16k prompt, with **~23% mean pairwise token
-  overlap**. That depresses cross-slot expert diversity on its own, and it means
-  the 57.9% MoE share may be optimistic for 32 genuinely independent streams.
-
-**Do not size #31's win from this until it is measured directly** — a capture of
-`router.<tag>.topk_indices` (`forward.rs:2335`) on 32 independent sequences would
-settle it. `moefp8check` draws indices uniformly, so it *over*-states expert
-traffic relative to real routing.
+**Resolved by #44** (`routercount`, below): the router touches **56.1 distinct
+experts/layer** on `ctxbench`'s windows of one prompt and **64.0** on independent
+prompts, not 163. That puts the stage at 14.1 GB / 100.871 ms = **140 GB/s, 60%
+of the roof** — a legitimate inefficiency, not an impossibility. It is mostly
+real router skew; the windows-of-one-prompt artifact accounts for ~14% of the
+gap. `moefp8check` draws indices uniformly, so it *over*-states expert traffic
+relative to real routing.
 
 This profile is **not** evidence about #22's kernels: at `--slots 32` the MoE
 stage runs the **grouped** kernel, while `k_moed_up_fp8`/`k_moed_down_fp8` are
