@@ -149,6 +149,35 @@ This profile is **not** evidence about #22's kernels: at `--slots 32` the MoE
 stage runs the **grouped** kernel, while `k_moed_up_fp8`/`k_moed_down_fp8` are
 the T<=16 decode path (`forward.rs:51-53`, `docs/DESIGN.md` §2.2).
 
+### Narrow MoE tile for T=17..255 (issue #31)
+
+The fused `moe_decode` path covers T <= 16 and the pipelined 128-row kernel
+starts at T >= 256, so every call in 17..255 ran on the 64-row tile. At those
+sizes each expert holds well under one routed pair, so the tile is almost
+entirely padding. `TY_BM_NARROW_MAX_T` was 8, leaving 9..255 on the wide tile;
+it is now 255, and `TENYAK_MOE_NARROW_MAX_T` A/Bs it.
+
+`ctxbench --prompt refdata/prompts/prompt-16k.txt --len 4096 --decode 32
+--repeat 2`, `TENYAK_PROFILE=1 TENYAK_GPUPROF=1`, pass 2:
+
+| streams | BM=64 (old default) | BM=16 (new default) | |
+|---|---|---|---|
+| 32 | 177.7 tok/s | **191.1** | **+7.5%** |
+| 64 | 249.7 tok/s | **252.1** | +1.0% |
+| 128 | 273.9 tok/s | **326.6** | **+19.2%** |
+
+MoE stage at B=32: 97.998 -> 95.835 ms/call; WALL 170.504 -> 157.864.
+
+The unpipelined narrow kernel (BM=16, the smallest height `mma.m16n8k16`
+accepts) wins because the padding it removes costs more than the pipelining it
+gives up. **Bit-identical**: the accumulation order over K is independent of
+BM/BN and `k_moe_combine` sums pairs in fixed `j` order — verified against a
+reference dump from the BM=64 build, `detcheck --t 400 --cmp` reports
+"cross-process: identical".
+
+Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
+large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
+
 ### ISO gating experiment — co-residency buys ~5%, not 10-20% (issue #32)
 
 `docs/RESEARCH-2.md` §2.3 designs two-stream intra-sequence overlap for prefill
