@@ -104,6 +104,11 @@ pub struct DflashDraft {
     u: DeviceBuf,
     act: DeviceBuf,
     logits: DeviceBuf,
+    /// E4M3 copy of the GEMM weights (`TENYAK_DFLASH_FP8=1`), same row-major
+    /// layout at half the element size, plus a per-tensor scale.  Issue #36.
+    wq: Option<DeviceBuf>,
+    /// `(bf16 byte offset, scale)` for every quantised tensor.
+    wq_scale: Vec<(usize, f32)>,
     tk_v: DeviceBuf,
     tk_i: DeviceBuf,
     cand_v: DeviceBuf,
@@ -121,6 +126,45 @@ pub struct DflashDraft {
     /// probability over that row's top 16 logits (an over-estimate of the
     /// full-vocab probability, used only to decide how much to verify).
     pub conf: Vec<f32>,
+}
+
+/// Round to nearest E4M3, saturating (the conversion `k_skinny_fp8` inverts).
+fn e4m3_rn(x: f32) -> u8 {
+    if !x.is_finite() {
+        return 0x7f;
+    }
+    let sign = if x < 0.0 { 0x80u8 } else { 0 };
+    let a = x.abs();
+    if a < 0.001953125 {
+        return sign; // below the smallest subnormal
+    }
+    let e = a.log2().floor() as i32 + 7;
+    if e > 15 {
+        return sign | 0x7e; // saturate
+    }
+    let e = e.max(0) as u32;
+    let m = ((a / 2f32.powi(e as i32 - 7) - 1.0) * 8.0).round() as u32 & 0x7;
+    sign | ((e as u8) << 3) | (m as u8)
+}
+
+/// The byte offsets of the drafter's GEMM weights.
+fn quant_offsets(lo: &[LayerOff; NL], fc: usize, hproj: usize, kv_all: usize) -> Vec<usize> {
+    let mut v = vec![fc, hproj, kv_all];
+    for o in lo {
+        v.extend_from_slice(&[o.qkv, o.o, o.gate, o.up, o.down, o.att_proj, o.mlp_proj]);
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Bytes of the tensor at `off` (it runs to the next pushed offset, or the end).
+fn quant_len(off: usize, host: &[u8], lo: &[LayerOff; NL], fc: usize, hproj: usize, kv_all: usize) -> usize {
+    let mut all = quant_offsets(lo, fc, hproj, kv_all);
+    all.push(host.len());
+    all.sort_unstable();
+    let i = all.iter().position(|&x| x == off).unwrap_or(0);
+    all.get(i + 1).copied().unwrap_or(host.len()) - off
 }
 
 fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
@@ -193,6 +237,37 @@ impl DflashDraft {
         let knorm_all = push(&mut host, &kn_parts);
         let w = dbuf(host.len(), "weights")?;
         w.copy_from_host(&host).map_err(|e| format!("dflash upload: {e}"))?;
+
+        // Issue #36: an E4M3 copy of the GEMM weights.  The drafter runs at
+        // M <= 8, where `k_skinny` is weight-bandwidth bound, so halving the
+        // weight bytes is the whole win (measured 1.88-1.93x).  Only the big
+        // projections are quantised: the norms, the conv base kernels and the
+        // 242 MiB of selector codebooks are read once or are not GEMMs.
+        let fp8 = std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false);
+        let (wq, wq_scale) = if fp8 {
+            let mut q = vec![0u8; host.len() / 2];
+            let mut scales = Vec::new();
+            for off in quant_offsets(&lo, fc, hproj, kv_all) {
+                let n = quant_len(off, &host, &lo, fc, hproj, kv_all);
+                let src = &host[off..off + n];
+                let mut amax = 0f32;
+                for c in src.as_chunks::<2>().0 {
+                    let x = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16).abs();
+                    amax = amax.max(x);
+                }
+                let scale = if amax > 0.0 { amax / 448.0 } else { 1.0 };
+                for (i, c) in src.as_chunks::<2>().0.iter().enumerate() {
+                    let x = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16) / scale;
+                    q[off / 2 + i] = e4m3_rn(x);
+                }
+                scales.push((off, scale));
+            }
+            let d = dbuf(q.len(), "weights fp8")?;
+            d.copy_from_host(&q).map_err(|e| format!("dflash fp8 upload: {e}"))?;
+            (Some(d), scales)
+        } else {
+            (None, Vec::new())
+        };
         drop(host);
 
         let cache = dbuf(slots * NL * RING * KVROW * 2, "cache")?;
@@ -202,6 +277,8 @@ impl DflashDraft {
         let b = MAX_BLOCK * slots.max(1);
         let (tkv, tki) = dk::topk_scratch_bytes(b);
         Ok(Self {
+            wq,
+            wq_scale,
             w,
             lo,
             fc,
@@ -249,6 +326,15 @@ impl DflashDraft {
 
     fn wp(&self, off: usize) -> *const c_void {
         unsafe { (self.w.as_ptr() as *const u8).add(off) as *const c_void }
+    }
+
+    /// The E4M3 copy of the tensor at `off`, with its scale, when
+    /// `TENYAK_DFLASH_FP8=1` quantised it.
+    fn wpq(&self, off: usize) -> Option<(*const c_void, f32)> {
+        let wq = self.wq.as_ref()?;
+        let &(_, scale) = self.wq_scale.iter().find(|e| e.0 == off)?;
+        // the quantised buffer holds the same rows at half the element size
+        Some((unsafe { (wq.as_ptr() as *const u8).add(off / 2) } as *const c_void, scale))
     }
 
     fn cache_layer(&self, slot: usize, l: usize) -> *const c_void {
@@ -369,8 +455,21 @@ impl Engine {
         df.anchor.copy_from_host(&anchors).map_err(e("anchor"))?;
         let emb = self.store.device_ptr(self.w.embed_tokens)?;
         ops::gather_rows(s, emb as *const c_void, df.ids.as_ptr(), df.x.as_ptr(), rows, H).map_err(e("embed"))?;
+        // The drafter's projections are weight-bandwidth bound at M <= 8, so
+        // when `TENYAK_DFLASH_FP8=1` quantised them at load they go through
+        // `skinny_gemm_fp8`, which reads half the bytes and runs the same fmaf
+        // chain (measured 1.88-1.93x).  `head` is the trunk's `lm_head`, which
+        // is not the drafter's, so it always stays bf16.
         let gemm = |a_: *const c_void, w_: *const c_void, c_: *mut c_void, mm: usize, n: usize, k: usize, what: &'static str| {
             self.lt.gemm_bf16_raw(s, a_, w_, c_, mm, n, k).map_err(e(what))
+        };
+        let gemm_off = |a_: *const c_void, off: usize, c_: *mut c_void, mm: usize, n: usize, k: usize, what: &'static str| {
+            match df.wpq(off) {
+                Some((wq, scale)) if mm <= 16 && (k & 7) == 0 => {
+                    tenyak_cuda::kernels::skinny_gemm_fp8(s, a_, wq, scale, c_, mm, n, k).map_err(e(what))
+                }
+                _ => self.lt.gemm_bf16_raw(s, a_, df.wp(off), c_, mm, n, k).map_err(e(what)),
+            }
         };
         let at = |buf: &DeviceBuf, elems: usize| unsafe { (buf.as_ptr() as *mut u8).add(elems * 2) as *mut c_void };
         let hb = rows * H;
@@ -385,9 +484,9 @@ impl Engine {
             }
             ops::rmsnorm(s, df.r.as_ptr(), df.wp(o.in_ln), df.n.as_ptr(), rows, H, EPS, false).map_err(e("in_ln"))?;
             // attention, wrapped in the grouped conv (which stays within each block)
-            gemm(df.n.as_ptr(), df.wp(o.att_proj), df.cproj.as_ptr(), rows, 512, H, "att proj")?;
+            gemm_off(df.n.as_ptr(), o.att_proj, df.cproj.as_ptr(), rows, 512, H, "att proj")?;
             dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 0, df.wp(o.att_base), df.n2.as_ptr(), rows, b, H, GROUP).map_err(e("conv"))?;
-            gemm(df.n2.as_ptr(), df.wp(o.qkv), df.qkv.as_ptr(), rows, QKV, H, "qkv")?;
+            gemm_off(df.n2.as_ptr(), o.qkv, df.qkv.as_ptr(), rows, QKV, H, "qkv")?;
             for (j, &(slot, _)) in seqs.iter().enumerate() {
                 let a = self.state.seq_len[slot];
                 let qkv = at(&df.qkv, j * b * QKV);
@@ -395,18 +494,18 @@ impl Engine {
                 dk::attn(s, qkv, QKV, df.cache_layer(slot, l), RING, a, b, WINDOW, NSPLIT, df.ml.as_ptr(), df.acc.as_ptr(), at(&df.att, j * b * H))
                     .map_err(e("attn"))?;
             }
-            gemm(df.att.as_ptr(), df.wp(o.o), df.n2.as_ptr(), rows, H, H, "o")?;
+            gemm_off(df.att.as_ptr(), o.o, df.n2.as_ptr(), rows, H, H, "o")?;
             let att_out_base = unsafe { (df.wp(o.att_base) as *const u8).add(2 * H * 2) } as *const c_void;
             dk::conv(s, df.n2.as_ptr(), df.cproj.as_ptr(), 1, att_out_base, df.x.as_ptr(), rows, b, H, GROUP).map_err(e("conv"))?;
             ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
             ops::rmsnorm(s, df.r.as_ptr(), df.wp(o.post_ln), df.n.as_ptr(), rows, H, EPS, false).map_err(e("post_ln"))?;
             // MLP, wrapped in the grouped conv
-            gemm(df.n.as_ptr(), df.wp(o.mlp_proj), df.cproj.as_ptr(), rows, 512, H, "mlp proj")?;
+            gemm_off(df.n.as_ptr(), o.mlp_proj, df.cproj.as_ptr(), rows, 512, H, "mlp proj")?;
             dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 0, df.wp(o.mlp_base), df.n2.as_ptr(), rows, b, H, GROUP).map_err(e("conv"))?;
-            gemm(df.n2.as_ptr(), df.wp(o.gate), df.g.as_ptr(), rows, FF, H, "gate")?;
-            gemm(df.n2.as_ptr(), df.wp(o.up), df.u.as_ptr(), rows, FF, H, "up")?;
+            gemm_off(df.n2.as_ptr(), o.gate, df.g.as_ptr(), rows, FF, H, "gate")?;
+            gemm_off(df.n2.as_ptr(), o.up, df.u.as_ptr(), rows, FF, H, "up")?;
             ops::silu_mul(s, df.g.as_ptr(), df.u.as_ptr(), df.act.as_ptr(), rows * FF).map_err(e("silu"))?;
-            gemm(df.act.as_ptr(), df.wp(o.down), df.n.as_ptr(), rows, H, FF, "down")?;
+            gemm_off(df.act.as_ptr(), o.down, df.n.as_ptr(), rows, H, FF, "down")?;
             let mlp_out_base = unsafe { (df.wp(o.mlp_base) as *const u8).add(2 * H * 2) } as *const c_void;
             dk::conv(s, df.n.as_ptr(), df.cproj.as_ptr(), 1, mlp_out_base, df.x.as_ptr(), rows, b, H, GROUP).map_err(e("conv"))?;
         }
@@ -448,7 +547,7 @@ impl Engine {
             crate::state::copy_device_to_device(
                 s, df.cand_i.as_ptr(), df.ctrl_i.as_ptr(), nr * 16 * 4).map_err(|c| format!("dflash draft copy ctrl_i: {c}"))?;
         }
-        gemm(src, df.wp(df.hproj), df.hp.as_ptr(), nr, RANK, H, "hproj")?;
+        gemm_off(src, df.hproj, df.hp.as_ptr(), nr, RANK, H, "hproj")?;
         for j in 0..m {
             // this block's first proposal row within the `nr` rows above
             let q = j * b + 1 - r0;

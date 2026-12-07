@@ -236,6 +236,33 @@ is correct and a future box with a different memory hierarchy might behave
 differently — but on GB10 it is a clean negative, and the hot-row cache in front
 of it would not change the conclusion, since there is no memory to win back.
 
+### FP8 drafter wired: 3.1% faster, no acceptance loss
+
+`TENYAK_DFLASH_FP8=1` quantises the drafter's GEMM projections to E4M3 at load
+(one per-tensor scale each) and routes them through `skinny_gemm_fp8`. The norms,
+the conv base kernels and the 242 MiB of selector codebooks stay bf16 — they are
+read once or are not GEMMs.
+
+`schedbench --prompt write.ids --len 4096 --decode 128`, DFlash2, three runs:
+
+| | ms/token | accepted |
+|---|---|---|
+| bf16 drafter | 19.69 / 20.67 / 20.68 (mean 20.35) | 78 (1.625/step) |
+| **FP8 drafter** | 19.74 / 19.73 / 19.68 (mean **19.72**) | **80 (1.739/step)** |
+
+**3.1% faster with no acceptance loss** — acceptance actually moved up slightly,
+which is draft-sampling noise rather than a real improvement, but it rules out
+the failure mode that mattered. Token-identity holds: `schedbench --cmp` reports
+`identical to tmp/d40_plain.txt over 64 tokens`, because the verify always
+scores the full vocabulary with the target's own logits and a draft can only
+lose acceptance, never change what is committed.
+
+The 3.1% is well short of the ~13% the kernel microbenchmark predicted, because
+the 64k `lm_head` draft slice (0.268 GB of the 3.82 ms draft) is the **trunk's**
+`lm_head`, not the drafter's, and is still read in bf16. Quantising that slice
+too is the remaining piece: `n=65536, k=2048` measured 1.1427 -> 0.6090 ms, so
+0.53 ms more.
+
 ### FP8 skinny GEMM: 1.88-1.93x at the drafter's shapes (#36)
 
 The DFlash2 drafter runs at M <= 8, where its GEMMs go through `k_skinny` (not
