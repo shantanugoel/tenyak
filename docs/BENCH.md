@@ -149,6 +149,32 @@ This profile is **not** evidence about #22's kernels: at `--slots 32` the MoE
 stage runs the **grouped** kernel, while `k_moed_up_fp8`/`k_moed_down_fp8` are
 the T<=16 decode path (`forward.rs:51-53`, `docs/DESIGN.md` §2.2).
 
+### ISO gating experiment — co-residency buys ~5%, not 10-20% (issue #32)
+
+`docs/RESEARCH-2.md` §2.3 designs two-stream intra-sequence overlap for prefill
+and specifies a 30-minute gating experiment that had never been run: launch the
+MoE grouped GEMM and the GDN chunk kernel on two streams with independent inputs
+and time the pair. Its stated prerequisite, `TENYAK_GDN_CHUNK=32` (49 KiB of
+shared memory, so GDN can co-reside), has landed, so the question is live.
+`crates/tenyak-cuda/src/bin/isogate.rs` runs it at the model's shapes (256
+experts top-8, hidden 2048, intermediate 512; GDN 16/32 heads, 128/128 dims).
+
+| T | chunk | MoE alone | GDN alone | both | sum | overlap |
+|---|---|---|---|---|---|---|
+| 16384 | **32** | 19.283 | 11.287 | 28.952 | 30.570 | **5.3%** |
+| 16384 | 64 | 19.315 | 18.633 | 36.093 | 37.949 | 4.9% |
+| 8192 | 32 | 12.324 | 5.778 | 17.189 | 18.102 | 5.0% |
+| 32768 | 32 | 35.180 | 22.815 | 55.407 | 57.994 | 4.5% |
+
+**Co-residency works, but only marginally: 4.5-5.3% across four configurations,
+not the 10-20% the design assumed.** The prerequisite did matter — GDN at chunk
+32 is 11.3 ms against 18.6 ms at chunk 64 — but the SM scheduler is not
+interleaving the two kernels enough to pay for splitting a sequence along the
+token dimension, which would also complicate chunk boundaries and the prefix
+cache's cache points.
+
+Recorded as a clean negative: ISO is not worth building at this overlap.
+
 ### `cudaMalloc` allocation granularity (issue #43's second half)
 
 Issue #43 proposed slab-allocating the 847 warmable tensors that are <= 2 MiB
