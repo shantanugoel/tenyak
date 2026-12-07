@@ -547,6 +547,31 @@ This needs no persistent pool — the spawn cost is already absorbed at divisor 
 It is a pure copy, so output is unchanged (`detcheck --t 200 --cmp` reports
 `cross-process: identical`).
 
+### Real prose touches 13.47 distinct n-gram rows per token, not 16 (#42)
+
+`rowcount` runs the checkpoint's own `NgramHasher` over a real token stream and
+counts the distinct row ids:
+
+| text | tokens | row accesses | distinct rows | rows/token |
+|---|---|---|---|---|
+| `essay.ids` | 7,000 | 112,000 | 94,267 | **13.47** |
+| `longdoc.ids` | 7,047 | 112,752 | 94,954 | **13.47** |
+
+**16 rows/token is wrong by 1.19x** — real prose repeats n-grams, so ~16% of a
+token's row accesses hit a row an earlier token already touched. That is the
+token-level repetition the working-set model omitted.
+
+It does not close the whole gap. The measured real-prose page footprint was 0.39
+GiB for 13,879 tokens (102,236 pages), where 13.47 rows/token predicts
+186,935 pages = 0.71 GiB — still **1.8x** off. So the occupancy model in
+`docs/BENCH.md` over-predicts real-prose residency by ~1.8x even after
+accounting for repetition, and the remainder is unexplained.
+
+Practical consequence: the crossover table's "not binding below ~495k distinct
+tokens" is **conservative** — real prose reaches the same footprint at a lower
+token count than the model says, so the n-gram table is less of a constraint
+than the table suggests.
+
 ### #41's gating measurement passes: a concurrent O_DIRECT read costs nothing
 
 The disk-backed prefix store's first question was whether a restore's NVMe reads
