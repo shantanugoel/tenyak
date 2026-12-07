@@ -269,6 +269,25 @@ Quantising the **trunk's** 64k `lm_head` draft slice as well (0.268 GB of the
 Token-identity holds: `schedbench --cmp` reports `identical to
 tmp/d40_plain.txt over 64 tokens`.
 
+### FP8 at 128k (#24)
+
+`ctxbench --slots 1 --len 131072 --chunk 16384 --decode 8 --repeat 2
+--prompt refdata/prompts/prompt-16k.txt`, pass 2:
+
+| | prefill | decode |
+|---|---|---|
+| BF16 | 26.79 s (4,893 tok/s) | 35.28 ms/token |
+| **FP8** | 26.94 s (4,865 tok/s) | **33.16 ms/token** |
+
+**Decode is 6.0% faster; prefill is unchanged.** The prefill result looks wrong
+next to the stage profile — FP8's MoE is **2.1x faster** (1010.4 ms/call against
+BF16's 2156.3) — but the MoE is only 30.6% of a 3300 ms FP8 prefill chunk, and
+the rest (dense GEMMs, GDN, QSA attention, hyper-connections) is BF16 in both
+checkpoints. So halving the expert bytes does not move prefill at 128k; it moves
+decode, where the expert traffic is a larger share.
+
+The indexer is unchanged at 250.1 ms/call (it reads bf16 pooled keys in both).
+
 ### FP8 skinny GEMM: 1.88-1.93x at the drafter's shapes (#36)
 
 The DFlash2 drafter runs at M <= 8, where its GEMMs go through `k_skinny` (not
