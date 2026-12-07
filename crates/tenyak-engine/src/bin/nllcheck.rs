@@ -96,7 +96,7 @@ fn main() {
             let next = ids[out.len() + 1] as usize;
             out.push((am as u32, lse - row[next] as f64));
             let pos = out.len() - 1;
-            if kld_save.is_some() && pos % kld_stride == 0 {
+            if kld_save.is_some() && pos.is_multiple_of(kld_stride) {
                 let mut idx: Vec<(f32, u32)> =
                     row.iter().enumerate().map(|(j, &x)| (x, j as u32)).collect();
                 let keep = kld_k.min(idx.len());
