@@ -547,6 +547,33 @@ This needs no persistent pool — the spawn cost is already absorbed at divisor 
 It is a pure copy, so output is unchanged (`detcheck --t 200 --cmp` reports
 `cross-process: identical`).
 
+### KLD's negative controls: catches a gross fault, misses subtle ones (#20)
+
+`nllcheck` gained `--kld-save` / `--kld-cmp`. The negative controls are
+deliberately-broken KV quantisers, injected at compile time with
+`TENYAK_NVCC_FLAGS=-DTENYAK_KVQ_FAULT=n` (`kernels/tenyak_kvq.cuh`):
+
+| build | mean KLD | p99 KLD |
+|---|---|---|
+| **floor** (clean fp8 KV) | **2.97e-2** | 2.96e-1 |
+| fault 1: fp8 clipped at half range | 3.11e-2 | 3.29e-1 |
+| fault 2: row scale stored 1.1x too large | 3.02e-2 | 2.95e-1 |
+| fault 3: nvfp4 without block scales | **1.32e0** | **6.13e0** |
+
+**KLD catches fault 3 decisively — 44x the floor — and misses faults 1 and 2.**
+The half-range clip is only +5% over the floor and the 1.1x scale is inside
+noise.
+
+So KLD is a real improvement on argmax agreement plus a mean-NLL shift, but it
+is **not** a substitute for `kvqcheck`'s bit-exact reference on a host
+evaluation. Those two catch faults 1 and 2 exactly; KLD catches the class of
+error that changes the output distribution grossly, which is what a lossy
+*format* would do, not what a mis-scaled quantiser would.
+
+That is the honest boundary: **KLD gates a format change, `kvqcheck` gates a
+quantiser bug.** A W8A8 expert GEMM (#23) is a format change, so KLD is the right
+gate for it; a scale bug in an existing format is `kvqcheck`'s job.
+
 ### KLD in `nllcheck` (#20)
 
 Argmax agreement plus a mean-NLL shift is coarse enough that known-bad builds
