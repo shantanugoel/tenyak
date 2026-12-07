@@ -34,9 +34,30 @@
 
 // ---------------------------------------------------------------- device info
 
+// The default `cudaDeviceScheduleAuto` spins on a many-core host, so the engine
+// thread sits at 100% of one core while the other 19 idle (issue #39).  That is
+// the *right* default: measured at B=32 over three runs each, blocking sync
+// costs ~2% (189.8 tok/s against 193.6).  So the policy is left alone unless
+// `TENYAK_CUDA_BLOCK=1` asks for the power saving.
+//
+// It must be set before the context exists, which is why it rides on the first
+// device query -- every entry point calls this early, and it is idempotent.
+static void ty_set_sync_policy(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    const char *e = getenv("TENYAK_CUDA_BLOCK");
+    if (!e || atoi(e) == 0) return;
+    // Best-effort: on a context that already exists this returns
+    // cudaErrorSetOnActiveProcess, which is harmless -- the policy simply
+    // stays at the default.
+    (void)cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+}
+
 extern "C" int ty_device_info(char *name, int name_len, int *cc_major,
                               int *cc_minor, size_t *total_mem,
                               int *sm_count) {
+    ty_set_sync_policy();
     int dev = 0;
     TY_CHECK(cudaGetDevice(&dev));
     cudaDeviceProp prop;
