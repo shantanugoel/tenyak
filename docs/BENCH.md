@@ -205,6 +205,34 @@ nothing assumes the tiles match.
 Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
 large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
 
+### CPU affinity and the CUDA sync policy (#39)
+
+The engine thread sits at 100% of one core while the other 19 idle, which looks
+like a bug. It is not: `cudaSetDeviceFlags` is never called, so the default
+`cudaDeviceScheduleAuto` **spins**, and the thread is spinning on
+`cudaStreamSynchronize` (`forward.rs:1422`). That is what keeps the launch queue
+full.
+
+**Blocking sync costs ~2%.** B=32, three runs each, no GPUPROF:
+
+| policy | tok/s | mean |
+|---|---|---|
+| blocking sync | 190.2 / 191.2 / 188.0 | **189.8** |
+| spin (default) | 193.1 / 193.8 / 193.8 | **193.6** |
+
+So the policy is left alone; `TENYAK_CUDA_BLOCK=1` opts into the power saving.
+
+**Affinity makes no difference.** The host is 10x Cortex-X925 (3.9 GHz, CPUs
+5-9 and 15-19) + 10x Cortex-A725, and nothing in the repo sets `sched_setaffinity`.
+Pinning the engine to the fast cores:
+
+| affinity | tok/s |
+|---|---|
+| none | 193.8 / 193.3 |
+| `taskset -c 5-9,15-19` | 193.9 / 193.8 |
+
+The scheduler already places the thread well. Nothing to do.
+
 ### n-gram gather fan-out: 25.8x on a cold table (#34)
 
 `gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
