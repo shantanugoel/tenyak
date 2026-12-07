@@ -97,11 +97,16 @@ SETS = {
     "1x": [f"{CHAT}/write.ids"],
 }
 DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "mtp": {}, "dflash": {"TENYAK_DFLASH": DFLASH}}
-# The DFlash2 variants set TENYAK_MTP=1 so the MTP head is still built and the checks'
-# MTP blocks still run.  Engine::new skips the head when TENYAK_DFLASH is set (it is
-# dead weight under the drafter), which would otherwise make schedcheck / forkcheck /
-# prefixcheck / mmcheck silently skip their MTP coverage and still print PASS.
-DFLASH_ENV = {"TENYAK_DFLASH": DFLASH, "TENYAK_MTP": "1"}
+# Engine::new skips the MTP head when TENYAK_DFLASH is set (it is dead weight under
+# the drafter).  Two different things follow, and the gate has to cover both:
+#
+#   DFLASH_ENV      -- the SHIPPED configuration: drafter on, head off.  Used where
+#                      a paired MTP variant already covers the head.
+#   DFLASH_MTP_ENV  -- drafter on AND head on, for the two checks that run unpaired
+#                      (prefixcheck, forkcheck) and would otherwise silently skip
+#                      their MTP blocks while still printing PASS.
+DFLASH_ENV = {"TENYAK_DFLASH": DFLASH}
+DFLASH_MTP_ENV = {"TENYAK_DFLASH": DFLASH, "TENYAK_MTP": "1"}
 # quantised KV cache formats (--kv-cache-dtype; TENYAK_KV_DTYPE for the check binaries)
 KV_DTYPES = ["fp8", "nvfp4"]
 # mean |dlogit| of the image prompt's last 40 rows against HF bf16: 0.50 when
@@ -262,9 +267,14 @@ class Gate:
             self.expect("correct", f"logprobcheck {d}", [f"{T}/logprobcheck", M] + lp_args, r"logprobcheck: PASS", env=env,
                         real=True, detail_re=r"^ok   (forward_seq301: vs HF log_softmax: within .*?,.*?\d+ positions|.*bit-identical to plain decoding: identical.*)")
         self.expect("correct", "prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
-                    env=DFLASH_ENV, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
+                    env=DFLASH_MTP_ENV, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("correct", "forkcheck", [f"{T}/forkcheck", M], r"forkcheck: PASS",
-                    env=DFLASH_ENV, real=True, detail_re=r"^(DFlash2: .*)$")
+                    env=DFLASH_MTP_ENV, real=True, detail_re=r"^(DFlash2: .*)$")
+        # The shipped configuration (head off) must also be exercised: an earlier
+        # version of the all_resident() fix left it silently unable to capture CUDA
+        # graphs, and nothing in stage_correct ran under TENYAK_DFLASH alone.
+        self.expect("correct", "graphcheck DFlash2 (head off)", [f"{T}/graphcheck", M], r"graphcheck: PASS",
+                    env=DFLASH_ENV, real=True)
         self.expect("correct", "kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed", real=True,
                     detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
         self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",

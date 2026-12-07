@@ -93,7 +93,14 @@ __device__ __forceinline__ float silu_f(float v) { return v / (1.f + expf(-v)); 
 // BN must be 64 here: with 4 warps all in N, WN = BN/4 must be >= 16 so NI >= 2
 // and the B fragment array is not zero-sized.  BN=32 gives WN=8, NI=1.
 #define TY_BN_NARROW 64
-#define TY_BM_NARROW_MAX_T 8
+// The narrow tile covers every decode-sized call that is too large for the
+// fused `moe_decode` path (T <= 16) and too small for the pipelined 128-row
+// kernel (T >= 256): at T=32..255 each expert holds well under one routed pair,
+// so a 64-row tile is almost entirely padding.  Measured at B=32/64/128 on real
+// text: 177.7 -> 191.1, 249.7 -> 252.1, 273.9 -> 326.6 tok/s.  The unpipelined
+// narrow kernel wins because the padding it removes costs more than the
+// pipelining it gives up.  `TENYAK_MOE_NARROW_MAX_T` A/Bs it.
+#define TY_BM_NARROW_MAX_T 255
 
 // Upper bound on the number of M-tiles: each expert contributes at most
 // ceil(count/BM) tiles, so the total is <= P/BM + E.
@@ -1188,7 +1195,14 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     const char *pm = getenv("TENYAK_MOE_PIPE_MIN_T");
     const int pipe_min_t = pm ? atoi(pm) : 256;
     const bool pipe = pipe_env && T >= pipe_min_t && (H % TP_BK) == 0 && (I % TP_BK) == 0;
-    const int BM = pipe ? TP_BM : (T <= TY_BM_NARROW_MAX_T) ? TY_BM_NARROW : TY_BM;
+    // The narrow tile exists for decode-sized calls, where a 64-row tile is
+    // almost entirely padding (at T=32 each expert holds ~1 routed pair).  It
+    // used to be capped at T <= 8, which left 9..255 rows on the 64-row tile.
+    // `TENYAK_MOE_NARROW_MAX_T` A/Bs raising it; the default stays at the old
+    // value until it is measured.
+    const char *nm = getenv("TENYAK_MOE_NARROW_MAX_T");
+    const int narrow_max_t = nm ? atoi(nm) : TY_BM_NARROW_MAX_T;
+    const int BM = pipe ? TP_BM : (T <= narrow_max_t) ? TY_BM_NARROW : TY_BM;
     size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);

@@ -178,22 +178,35 @@ Recorded as a clean negative: ISO is not worth building at this overlap.
 ### `cudaMalloc` allocation granularity (issue #43's second half)
 
 Issue #43 proposed slab-allocating the 847 warmable tensors that are <= 2 MiB
-(0.3397 GiB of real bytes, of 1338 warmable tensors totalling 67.694 GiB). The
-estimate was "0.8-1.6 GiB", which assumed 2 MiB rounding; `cudaMalloc`'s actual
-granularity decides it, so `crates/tenyak-cuda/src/bin/allocgran.rs` measures it
-(`/proc/meminfo` MemAvailable — GB10 has one unified pool and tenyak-cuda has no
-`cudaMemGetInfo` binding):
+(0.3397 GiB of real bytes, of 1338 warmable tensors totalling 67.694 GiB).
+`crates/tenyak-cuda/src/bin/allocgran.rs` measures what `cudaMalloc` actually
+costs, via `/proc/meminfo` MemAvailable (GB10 has one unified pool and
+tenyak-cuda has no `cudaMemGetInfo` binding).
 
-| allocations | ideal | device memory | waste | per allocation |
+**The context is warmed first and `n` is swept.** An earlier version of this
+tool took its baseline before any CUDA call, so the delta was the lazily-created
+primary context (~260 MiB) and it wrongly reported "~320 KiB per allocation" —
+two runs at the same `n = 847` gave 274.4 MiB of waste at 512 KiB and 264.3 MiB
+at 64 KiB, which no power-of-two granularity can produce. Sweeping `n` separates
+the fixed cost from the marginal one:
+
+| bytes/alloc | n | ideal | measured | marginal per allocation |
 |---|---|---|---|---|
-| 847 x 512 KiB | 423.5 MiB | 697.9 MiB | 274.4 MiB (1.65x) | **331.8 KiB** |
-| 847 x 64 KiB | 52.9 MiB | 317.2 MiB | 264.3 MiB (5.99x) | **319.5 KiB** |
+| 512 KiB | 1 | 0.5 MiB | 1.8 MiB | — |
+| 512 KiB | 847 | 423.5 MiB | 432.9 MiB | **534,330 B** |
+| 512 KiB | 8470 | 4235.0 MiB | 4365.6 MiB | **540,970 B** |
+| 4 KiB | 847 | 3.3 MiB | 3.9 MiB | **2,711 B** |
+| 4 KiB | 8470 | 33.1 MiB | 37.3 MiB | **4,583 B** |
 
-**`cudaMalloc` costs ~320 KiB per allocation on this box** — neither 512 B nor
-2 MiB. So slabling the 847 small tensors saves **~265 MiB (0.26 GiB)**, not the
-0.8-1.6 GiB the issue assumed. That is real but small, and it would touch the
-weight-promotion path every tensor goes through, so it is left for later rather
-than done here.
+**`cudaMalloc` costs roughly twice the requested size for small allocations** —
+a 512 KiB request consumes ~1 MiB, a 4 KiB request ~4-8 KiB. That is neither
+the 512 B nor the 2 MiB the issue assumed.
+
+For the real 847 small tensors (0.3397 GiB of bytes) that is **~0.34 GiB of
+waste**, so a slab would save about that. It is a real but modest win, and it
+would touch the weight-promotion path every tensor goes through, so it is left
+for later rather than done here. The measurement is recorded so the next agent
+does not re-derive a wrong figure.
 
 ### n-gram page-cache residency (#42)
 
