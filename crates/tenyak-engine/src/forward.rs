@@ -504,8 +504,15 @@ impl Engine {
         // activations of the head's own layer; `max_rows` is how many rows it
         // may process in one call (the draft steps are one row each, the
         // context fill after a prefill is chunked).
+        //
+        // With the DFlash2 drafter the head is never read, so it is not built:
+        // that is 1.35 GiB of KV rows, a 0.56 GiB workspace and a 363 MiB
+        // `reset_slot` memset per new sequence, all for nothing.
+        // `tenyak_model::mtp_head_wanted()` is the gate; `TENYAK_MTP=1` forces
+        // it back on.
         let mtp = match &w.mtp {
             None => None,
+            Some(_) if !tenyak_model::mtp_head_wanted() => None,
             Some(mw) => {
                 // The context fill after a prefill runs the head over every
                 // prompt row in chunks of `max_rows`, and each chunk reads the

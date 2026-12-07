@@ -97,6 +97,11 @@ SETS = {
     "1x": [f"{CHAT}/write.ids"],
 }
 DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "mtp": {}, "dflash": {"TENYAK_DFLASH": DFLASH}}
+# The DFlash2 variants set TENYAK_MTP=1 so the MTP head is still built and the checks'
+# MTP blocks still run.  Engine::new skips the head when TENYAK_DFLASH is set (it is
+# dead weight under the drafter), which would otherwise make schedcheck / forkcheck /
+# prefixcheck / mmcheck silently skip their MTP coverage and still print PASS.
+DFLASH_ENV = {"TENYAK_DFLASH": DFLASH, "TENYAK_MTP": "1"}
 # quantised KV cache formats (--kv-cache-dtype; TENYAK_KV_DTYPE for the check binaries)
 KV_DTYPES = ["fp8", "nvfp4"]
 # mean |dlogit| of the image prompt's last 40 rows against HF bf16: 0.50 when
@@ -248,7 +253,7 @@ class Gate:
         self.expect("correct", "mtpcheck", [f"{T}/mtpcheck", M, "refdata/oracle/real-mtp"], r"^\d+ checks, all passed", real=True)
         self.expect("correct", "graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", real=True)
         self.expect("correct", "servecheck", [f"{T}/servecheck", M], r"servecheck: PASS", real=True)
-        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+        for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
             self.expect("correct", f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS",
                         env=env, real=True)
             self.expect("correct", f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env, real=True,
@@ -257,9 +262,9 @@ class Gate:
             self.expect("correct", f"logprobcheck {d}", [f"{T}/logprobcheck", M] + lp_args, r"logprobcheck: PASS", env=env,
                         real=True, detail_re=r"^ok   (forward_seq301: vs HF log_softmax: within .*?,.*?\d+ positions|.*bit-identical to plain decoding: identical.*)")
         self.expect("correct", "prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
-                    env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
+                    env=DFLASH_ENV, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("correct", "forkcheck", [f"{T}/forkcheck", M], r"forkcheck: PASS",
-                    env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(DFlash2: .*)$")
+                    env=DFLASH_ENV, real=True, detail_re=r"^(DFlash2: .*)$")
         self.expect("correct", "kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed", real=True,
                     detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
         self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
@@ -272,7 +277,7 @@ class Gate:
         m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
         d = float(m.group(1)) if m else float("inf")
         self.check("correct", "mmcheck logit drift", d <= MM_DLOGIT_MAX, f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX})")
-        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+        for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
             self.expect("correct", f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/ref", "--spec", "96"],
                         r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
                         detail_re=r"(\d+ drafts accepted)")
@@ -289,7 +294,7 @@ class Gate:
         self.check("correct", "mmcheck video logit drift", d <= MM_DLOGIT_MAX,
                    f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX}); {g.group(1) if g else '?'}"
                    + (f"; forced: {t.group(1)}" if t else ""))
-        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+        for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
             self.expect("correct", f"mmcheck video --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/video-ref", "--spec", "96"],
                         r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
                         detail_re=r"(\d+ drafts accepted)")

@@ -965,6 +965,9 @@ impl Engine {
         if l == 0 {
             return Err("cannot draft before the trunk has seen a token".into());
         }
+        if self.mtp.is_none() {
+            return Err("this checkpoint has no MTP head".into());
+        }
         let hdim = self.cfg.hc_count * self.cfg.hidden_size;
         let mut drafts = Vec::with_capacity(k);
         let mut cur = token;
@@ -1497,7 +1500,8 @@ impl Engine {
         let hdim = self.cfg.hc_count * self.cfg.hidden_size;
         let h = self.cfg.hidden_size;
         let cols = cols.clamp(1, self.cfg.vocab_size);
-        let positions: Vec<usize> = seqs.iter().map(|&(slot, _)| self.mtp.as_ref().unwrap().rows[slot]).collect();
+        let mtp = self.mtp.as_ref().ok_or("this checkpoint has no MTP head")?;
+        let positions: Vec<usize> = seqs.iter().map(|&(slot, _)| mtp.rows[slot]).collect();
         for (&(slot, _), &p) in seqs.iter().zip(&positions) {
             if p < self.state.seq_len[slot] {
                 return Err(format!("slot {slot}: the MTP head is behind its trunk"));

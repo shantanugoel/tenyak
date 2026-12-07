@@ -43,6 +43,7 @@ use std::sync::{Arc, OnceLock};
 use memmap2::{Mmap, MmapOptions};
 use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_HOST_TO_DEVICE};
 
+use crate::mtp_head_wanted;
 use crate::safetensors::{Dtype, ShardHeader};
 
 /// A byte range of one shard file.
@@ -660,7 +661,17 @@ impl ModelStore {
         // tensors go first; the small ones are packed after them.
         const BIG: usize = 2 << 20;
         const SMALL_ALIGN: usize = 4096;
-        let mut ids: Vec<usize> = self.warm_order();
+        // Every warmable tensor, head included: the holder is shared and the
+        // *client's* environment decides whether it reads the MTP head, so
+        // filtering here would make a holder started with `TENYAK_DFLASH` set
+        // unusable by a client with `TENYAK_MTP=1` (the import hard-errors on a
+        // missing tensor).  Holding 1.60 GiB more is the cheap side of that.
+        let mut ids: Vec<usize> = self
+            .infos
+            .iter()
+            .filter(|i| !i.is_ngram())
+            .map(|i| i.id)
+            .collect();
         ids.sort_by_key(|&id| self.infos[id].nbytes < BIG);
         let mut offs = vec![0usize; self.infos.len()];
         let mut total = 0usize;
@@ -905,16 +916,24 @@ impl ModelStore {
         }
     }
 
-    /// Whether every weight except the n-gram table is fully resident (so a
-    /// forward pass will not have to stop for a promotion).
+    /// Whether every weight the engine will actually read is fully resident
+    /// (so a forward pass will not have to stop for a promotion).
+    ///
+    /// This must use the same predicate as [`ModelStore::warm_order`]: when the
+    /// MTP head is skipped (`mtp_head_wanted`), its tensors are never promoted
+    /// *and* never read, so counting them here would leave `all_resident` false
+    /// forever -- which silently disables CUDA graph capture (`forward.rs:1385`)
+    /// and spins `ctxbench`/`dflashbench` in their wait loop.
     pub fn all_resident(&self) -> bool {
         if self.all_resident.load(Ordering::Acquire) {
             return true;
         }
+        let want_mtp = mtp_head_wanted();
         let all = self
             .infos
             .iter()
             .filter(|i| !i.is_ngram())
+            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
             .all(|i| self.is_resident(i.id));
         if all {
             self.all_resident.store(true, Ordering::Release);
@@ -1409,11 +1428,18 @@ impl ModelStore {
     /// Ids in the order the warmer should promote them: dense weights first
     /// (they are needed by every token), then experts, file-sequentially within
     /// each class. The n-gram table is excluded — it is never copied.
+    ///
+    /// The MTP head's weights are excluded too when the DFlash2 drafter is in
+    /// use: nothing reads them (every scheduler path gates on
+    /// `!dflash.is_some()`), so promoting them costs 1.60 GiB of resident
+    /// memory for nothing.
     pub fn warm_order(&self) -> Vec<usize> {
+        let want_mtp = mtp_head_wanted();
         let mut ids: Vec<usize> = self
             .infos
             .iter()
             .filter(|i| !i.is_ngram())
+            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
             .map(|i| i.id)
             .collect();
         // FP8 block scales are named like experts but are small and needed by
@@ -1425,10 +1451,15 @@ impl ModelStore {
         ids
     }
 
+    /// Bytes the warmer will promote: everything except the n-gram table, and
+    /// except the MTP head's weights when the DFlash2 drafter makes them dead
+    /// (`mtp_head_wanted`).  Kept in step with [`ModelStore::warm_order`].
     pub fn warmable_bytes(&self) -> u64 {
+        let want_mtp = mtp_head_wanted();
         self.infos
             .iter()
             .filter(|i| !i.is_ngram())
+            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
             .map(|i| i.nbytes as u64)
             .sum()
     }

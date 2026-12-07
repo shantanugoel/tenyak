@@ -165,7 +165,11 @@ fn main() {
     }
 
     let _s = Stream::new().expect("stream");
-    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0;
+    // `Engine::new` skips the MTP head when the DFlash2 drafter is in use
+    // (`tenyak_model::mtp_head_wanted`), so the plan must skip it too --
+    // otherwise it counts 1.35 GiB of KV and a 0.56 GiB workspace that will
+    // never be allocated.
+    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0 && tenyak_model::mtp_head_wanted();
     // the prefix store: a conversation of `seq` tokens is stored with its
     // rows (KV, pooled keys, the head's) and three running-state copies (its
     // live end, prompt end and prompt tail), each rounded up to the store's
