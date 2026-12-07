@@ -133,22 +133,47 @@ pub struct DflashDraft {
     pub conf: Vec<f32>,
 }
 
-/// Round to nearest E4M3, saturating (the conversion `k_skinny_fp8` inverts).
+/// Round to nearest E4M3 (OCP `E4M3FN`), saturating.  This is the inverse of
+/// what `k_skinny_fp8` decodes, so it has to cover the subnormal range exactly:
+///
+///   e == 0        subnormal: value = m * 2^-9
+///   1 <= e <= 15  normal:    value = 2^(e-7) * (1 + m/8)
+///   0x7f          NaN, 0x7e  the largest finite value (448)
+///
+/// An earlier version returned 0 below 2^-9 and then computed a negative
+/// mantissa for the rest of the subnormal range, so every subnormal decoded to
+/// twice its value and the smallest normals collapsed to zero.  The drafter's
+/// weights are normalised by a per-tensor scale, so those magnitudes are real.
 fn e4m3_rn(x: f32) -> u8 {
     if !x.is_finite() {
         return 0x7f;
     }
     let sign = if x < 0.0 { 0x80u8 } else { 0 };
     let a = x.abs();
-    if a < 0.001953125 {
-        return sign; // below the smallest subnormal
+    if a == 0.0 {
+        return sign;
+    }
+    // Subnormal: value = m * 2^-9, so m = round(a * 2^9).
+    if a < 2f32.powi(-6) {
+        let m = (a * 2f32.powi(9)).round() as u32;
+        return sign | (m.min(7) as u8);
     }
     let e = a.log2().floor() as i32 + 7;
     if e > 15 {
-        return sign | 0x7e; // saturate
+        return sign | 0x7e; // saturate to 448
     }
-    let e = e.max(0) as u32;
-    let m = ((a / 2f32.powi(e as i32 - 7) - 1.0) * 8.0).round() as u32 & 0x7;
+    // Mantissa from the residual after the leading power of two; `round` here is
+    // round-half-away, which differs from round-half-even only on exact ties and
+    // only by one ulp of a 3-bit mantissa.
+    let m = (((a / 2f32.powi(e - 7)) - 1.0) * 8.0).round() as u32;
+    if m > 7 {
+        // rounding carried into the next binade
+        let e = e + 1;
+        if e > 15 {
+            return sign | 0x7e;
+        }
+        return sign | ((e as u8) << 3);
+    }
     sign | ((e as u8) << 3) | (m as u8)
 }
 
