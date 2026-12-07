@@ -547,6 +547,25 @@ This needs no persistent pool — the spawn cost is already absorbed at divisor 
 It is a pure copy, so output is unchanged (`detcheck --t 200 --cmp` reports
 `cross-process: identical`).
 
+### W8A8 FP8-MMA would raise a ceiling the MoE prefill is not touching (#23)
+
+`TENYAK_PROFILE=1 TENYAK_GPUPROF=1 ctxbench --len 32768 --chunk 16384`, pass 2,
+MoE stage per call:
+
+| checkpoint | ms/call | TFLOP/s (peak 103) | GB/s (roof 235) |
+|---|---|---|---|
+| BF16 | 11.070 | 15.3 | 29.9 |
+| FP8 (W8A16, dequantise to bf16 smem) | 6.903 | 32.7 | 31.9 |
+
+**Neither compute- nor bandwidth-bound in either case** — the stage is
+pipeline/latency bound. W8A8 would double the mma ceiling to ~206 TFLOP/s, and
+the kernel runs at 15-33, so there is no ceiling to raise.
+
+The FP8 checkpoint already delivers the win W8A8 was meant to: **1.6x on the MoE
+stage** (11.070 -> 6.903 ms), from halving the expert bytes alone, with the mma
+still bf16. W8A8 would add activation quantisation — the only accuracy cost on
+the roadmap — for a ceiling that is not binding.
+
 ### KLD's negative controls: catches a gross fault, misses subtle ones (#20)
 
 `nllcheck` gained `--kld-save` / `--kld-cmp`. The negative controls are
