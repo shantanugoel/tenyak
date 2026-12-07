@@ -45,12 +45,36 @@ __device__ __forceinline__ uint2 ld_stream8(const uint8_t *p) {
     return __ldcs(reinterpret_cast<const uint2 *>(p));
 }
 
-// `dot8` with the weights from fp8: the same fmaf chain as the bf16 `dot8`.
+// `dot8` with the weights from fp8.
+//
+// The two translation units use DIFFERENT accumulator conventions, and an FP8
+// path has to match whichever BF16 kernel it shadows:
+//
+//   tenyak_moe.cu     `dot8(a, b)`      starts at 0, call site `acc += dot8(...)`
+//   tenyak_skinny.cu  `dot8(acc, a, b)` chains,    call site `acc = dot8(acc, ...)`
+//
+// `dot8_fp8` follows the MoE convention; `dot8_fp8_acc` follows the skinny one.
+// Mixing them changes the rounding and breaks bit-identity -- using the chained
+// form in the MoE kernels made `moefp8check` fail 7 checks.
 __device__ __forceinline__ float dot8_fp8(uint2 q, float s, uint4 b) {
     float w[8];
     fp8_deq8(q, s, w);
     const __nv_bfloat162 *y = reinterpret_cast<const __nv_bfloat162 *>(&b);
     float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 fy = __bfloat1622float2(y[i]);
+        acc = fmaf(w[2 * i], fy.x, acc);
+        acc = fmaf(w[2 * i + 1], fy.y, acc);
+    }
+    return acc;
+}
+
+/// The chained form, matching `tenyak_skinny.cu`'s `dot8(acc, w, x)`.
+__device__ __forceinline__ float dot8_fp8_acc(float acc, uint2 q, float s, uint4 b) {
+    float w[8];
+    fp8_deq8(q, s, w);
+    const __nv_bfloat162 *y = reinterpret_cast<const __nv_bfloat162 *>(&b);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const float2 fy = __bfloat1622float2(y[i]);

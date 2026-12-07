@@ -225,7 +225,7 @@ k_skinny_fp8(const __nv_bfloat16 *__restrict__ x, const uint8_t *__restrict__ w,
                         uint4 xv = __ldg(xr + (size_t)m * chunks + c + 32 * u);
 #pragma unroll
                         for (int r = 0; r < R; ++r)
-                            acc[r][m] += dot8_fp8(wv[u][r], scale, xv);
+                            acc[r][m] = dot8_fp8_acc(acc[r][m], wv[u][r], scale, xv);
                     }
                 }
             }

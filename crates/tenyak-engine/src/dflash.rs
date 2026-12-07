@@ -145,27 +145,35 @@ pub struct DflashDraft {
 /// twice its value and the smallest normals collapsed to zero.  The drafter's
 /// weights are normalised by a per-tensor scale, so those magnitudes are real.
 fn e4m3_rn(x: f32) -> u8 {
-    if !x.is_finite() {
+    if x.is_nan() {
         return 0x7f;
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { 0xfe } else { 0x7e };
     }
     let sign = if x < 0.0 { 0x80u8 } else { 0 };
     let a = x.abs();
     if a == 0.0 {
         return sign;
     }
-    // Subnormal: value = m * 2^-9, so m = round(a * 2^9).
+    // Subnormal: value = m * 2^-9, so m = round(a * 2^9).  Rounding up past 7
+    // carries into the smallest normal (0x08 = 2^-6); clamping to 7 instead
+    // left a in [0.014648, 0.015625) decoding to 0.01367, a 7.6% error.
     if a < 2f32.powi(-6) {
         let m = (a * 2f32.powi(9)).round() as u32;
-        return sign | (m.min(7) as u8);
+        return sign | (m.min(8) as u8);
     }
     let e = a.log2().floor() as i32 + 7;
     if e > 15 {
         return sign | 0x7e; // saturate to 448
     }
-    // Mantissa from the residual after the leading power of two; `round` here is
-    // round-half-away, which differs from round-half-even only on exact ties and
-    // only by one ulp of a 3-bit mantissa.
-    let m = (((a / 2f32.powi(e - 7)) - 1.0) * 8.0).round() as u32;
+    // Mantissa from the residual after the leading power of two, round-half-even.
+    let frac = ((a / 2f32.powi(e - 7)) - 1.0) * 8.0;
+    let mut m = frac.floor() as u32;
+    let rem = frac - m as f32;
+    if rem > 0.5 || (rem == 0.5 && m % 2 == 1) {
+        m += 1;
+    }
     if m > 7 {
         // rounding carried into the next binade
         let e = e + 1;
@@ -177,24 +185,31 @@ fn e4m3_rn(x: f32) -> u8 {
     sign | ((e as u8) << 3) | (m as u8)
 }
 
-/// The byte offsets of the drafter's GEMM weights.
-fn quant_offsets(lo: &[LayerOff; NL], fc: usize, hproj: usize, kv_all: usize) -> Vec<usize> {
-    let mut v = vec![fc, hproj, kv_all];
+/// `(offset, own byte length)` of the drafter's GEMM weights, from their
+/// shapes.  The length must be the tensor's own, not the distance to the next
+/// pushed offset: `push` interleaves norms, conv base kernels and the 242 MiB
+/// of selector codebooks between them, and taking the amax over that span
+/// inflates the scale.
+fn quant_spans(lo: &[LayerOff; NL], fc: usize, hproj: usize, kv_all: usize) -> Vec<(usize, usize)> {
+    let mut v = vec![
+        (fc, H * NTAP * H * 2),
+        (hproj, RANK * H * 2),
+        (kv_all, NL * 2 * 256 * H * 2),
+    ];
     for o in lo {
-        v.extend_from_slice(&[o.qkv, o.o, o.gate, o.up, o.down, o.att_proj, o.mlp_proj]);
+        v.extend_from_slice(&[
+            (o.qkv, (H * H + 2 * 256 * H) * 2),
+            (o.o, H * H * 2),
+            (o.gate, FF * H * 2),
+            (o.up, FF * H * 2),
+            (o.down, H * FF * 2),
+            (o.att_proj, 512 * H * 2),
+            (o.mlp_proj, 512 * H * 2),
+        ]);
     }
     v.sort_unstable();
-    v.dedup();
+    v.dedup_by_key(|e| e.0);
     v
-}
-
-/// Bytes of the tensor at `off` (it runs to the next pushed offset, or the end).
-fn quant_len(off: usize, host: &[u8], lo: &[LayerOff; NL], fc: usize, hproj: usize, kv_all: usize) -> usize {
-    let mut all = quant_offsets(lo, fc, hproj, kv_all);
-    all.push(host.len());
-    all.sort_unstable();
-    let i = all.iter().position(|&x| x == off).unwrap_or(0);
-    all.get(i + 1).copied().unwrap_or(host.len()) - off
 }
 
 fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
@@ -277,8 +292,13 @@ impl DflashDraft {
         let (wq, wq_scale) = if fp8 {
             let mut q = vec![0u8; host.len() / 2];
             let mut scales = Vec::new();
-            for off in quant_offsets(&lo, fc, hproj, kv_all) {
-                let n = quant_len(off, &host, &lo, fc, hproj, kv_all);
+            // Each tensor's OWN byte length, from its shape.  Inferring it from
+            // the next quantised offset spans the norms, conv base kernels and
+            // codebooks pushed in between, and the amax over that polluted span
+            // made 11 of 38 scales 1.75-3x too coarse -- `fc`'s own amax is
+            // 2.359 against a span amax of 7.094, costing ~1.6 mantissa bits on
+            // the largest GEMM.
+            for (off, n) in quant_spans(&lo, fc, hproj, kv_all) {
                 let src = &host[off..off + n];
                 let mut amax = 0f32;
                 for c in src.as_chunks::<2>().0 {
@@ -526,9 +546,15 @@ impl Engine {
             self.lt.gemm_bf16_raw(s, a_, w_, c_, mm, n, k).map_err(e(what))
         };
         let gemm_off = |a_: *const c_void, off: usize, c_: *mut c_void, mm: usize, n: usize, k: usize, what: &'static str| {
+            // `skinny_gemm_fp8` handles M <= 8; `ty_skinny_gemm` handles M <= 16.
+            // A 2-slot batch is 16 rows, so it must fall through to bf16 rather
+            // than error -- an earlier version hard-errored there.
             match df.wpq(off) {
-                Some((wq, scale)) if mm <= 16 && (k & 7) == 0 => {
-                    tenyak_cuda::kernels::skinny_gemm_fp8(s, a_, wq, scale, c_, mm, n, k).map_err(e(what))
+                Some((wq, scale)) if mm <= 8 && (k & 7) == 0 => {
+                    match tenyak_cuda::kernels::skinny_gemm_fp8(s, a_, wq, scale, c_, mm, n, k) {
+                        Ok(()) => Ok(()),
+                        Err(_) => self.lt.gemm_bf16_raw(s, a_, df.wp(off), c_, mm, n, k).map_err(e(what)),
+                    }
                 }
                 _ => self.lt.gemm_bf16_raw(s, a_, df.wp(off), c_, mm, n, k).map_err(e(what)),
             }

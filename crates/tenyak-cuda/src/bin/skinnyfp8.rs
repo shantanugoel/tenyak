@@ -22,19 +22,48 @@ fn arg(args: &[String], name: &str, d: usize) -> usize {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|v| v.parse().unwrap()).unwrap_or(d)
 }
 
-/// Round to nearest E4M3, via the fp8 conversion the kernel uses.
+/// Round to nearest even E4M3 (OCP `E4M3FN`), saturating -- the same conversion
+/// the engine's drafter quantiser uses, and the inverse of what `k_skinny_fp8`
+/// decodes.
+///
+/// An earlier version added `0x10_0000` to a 23-bit mantissa, which always
+/// increments (so `1.0` became `0x39` = 1.125, not RNE) and mapped 448 to `0x7f`
+/// = NaN.  Since `scale = amax / 448`, the largest weight hit exactly 448, so
+/// every row contained a NaN and the "0 outputs differ" check was comparing NaN
+/// to NaN -- vacuous.
 fn to_e4m3(x: f32) -> u8 {
-    // E4M3 has 3 mantissa bits; round-to-nearest-even on the fp32 value.
-    let bits = x.to_bits();
-    let sign = ((bits >> 31) as u8) << 7;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let mant = bits & 0x7f_ffff;
-    if x == 0.0 {
+    if !x.is_finite() {
+        return 0x7f;
+    }
+    let sign = if x < 0.0 { 0x80u8 } else { 0 };
+    let a = x.abs();
+    if a == 0.0 {
         return sign;
     }
-    let e = (exp + 7).clamp(0, 15) as u8;
-    let m = ((mant + 0x10_0000) >> 20) as u8 & 0x7;
-    sign | (e << 3) | m
+    // subnormal: value = m * 2^-9
+    if a < 2f32.powi(-6) {
+        let m = (a * 2f32.powi(9)).round() as u32;
+        return sign | (m.min(7) as u8);
+    }
+    let e = a.log2().floor() as i32 + 7;
+    if e > 15 {
+        return sign | 0x7e;
+    }
+    // round-half-even on the 3-bit mantissa
+    let frac = (a / 2f32.powi(e - 7) - 1.0) * 8.0;
+    let mut m = frac.floor() as u32;
+    let rem = frac - m as f32;
+    if rem > 0.5 || (rem == 0.5 && m % 2 == 1) {
+        m += 1;
+    }
+    if m > 7 {
+        let e = e + 1;
+        if e > 15 {
+            return sign | 0x7e;
+        }
+        return sign | ((e as u8) << 3);
+    }
+    sign | ((e as u8) << 3) | (m as u8)
 }
 
 fn main() {
@@ -51,6 +80,8 @@ fn main() {
     let scale = amax / 448.0;
     let wb: Vec<u16> = wv.iter().map(|&x| f32_to_bf16(x)).collect();
     let wq: Vec<u8> = wv.iter().map(|&x| to_e4m3(x / scale)).collect();
+    let nan = wq.iter().filter(|&&q| q == 0x7f || q == 0xff).count();
+    assert_eq!(nan, 0, "{nan} quantised weights are NaN -- the bit-identity check would compare NaN to NaN");
 
     let xb: Vec<u16> = (0..m * k).map(|i| f32_to_bf16(((i % 53) as f32 - 26.0) * 0.02)).collect();
 

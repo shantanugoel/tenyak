@@ -262,12 +262,15 @@ Quantising the **trunk's** 64k `lm_head` draft slice as well (0.268 GB of the
 
 | | ms/token | accepted |
 |---|---|---|
-| bf16 drafter | 20.61 / 20.71 / 20.68 (mean 20.67) | 78 (1.625/step) |
-| **FP8 drafter + head slice** | 18.50 / 18.51 / 18.55 (mean **18.52**) | **80 (1.739/step)** |
+| bf16 drafter | 20.66 / 20.71 / 20.73 (mean 20.70) | 78 (1.625/step) |
+| **FP8 drafter + head slice** | 19.08 / 19.03 / 19.06 (mean **19.06**) | **78 (1.625/step)** |
 
-**10.4% faster**, close to the ~13% the kernel microbenchmark predicted.
-Token-identity holds: `schedbench --cmp` reports `identical to
-tmp/d40_plain.txt over 64 tokens`.
+**8.0% faster with acceptance identical**, which is what a correct quantiser
+should give. An earlier version reported 10.4% and acceptance *rising* to 80 —
+that was an artifact of a broken `e4m3_rn` (subnormals decoded 2x high, the
+smallest normals collapsed to zero), so the drafter was proposing different
+tokens and the comparison was confounded. Token-identity holds either way:
+`schedbench --cmp` reports `identical to tmp/d40_plain.txt over 64 tokens`.
 
 ### FP8 at 128k (#24)
 
