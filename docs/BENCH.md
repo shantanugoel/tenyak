@@ -205,6 +205,35 @@ nothing assumes the tiles match.
 Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
 large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
 
+### Large-T fast paths sit inside the engine's own noise floor (#21)
+
+`forwardcheck` on the real checkpoint opens only the 48-row golden, so the
+large-T fast paths -- tensor-core QSA (T>=64), pipelined MoE grouped GEMM
+(T>=256), fused hyper-connections (T>=512) and `TENYAK_GDN_CHUNK2` -- had no
+measured agreement against anything. `docs/WORKING.md` records 84-91% argmax
+agreement against HF on `essay.ids` against a 92.4% chunk-size floor, which
+could not separate a real kernel bug from benign bf16 + router-tie noise.
+
+The issue's original plan was an HF-vs-HF control, but its two proposed knobs do
+not exist: the manifest pins `attn_implementation=sdpa` and
+`experts_implementation=eager`, and HF does not chunk. The control that actually
+isolates a large-T kernel is **tenyak-vs-tenyak with the fast paths off**, which
+`nllcheck` already supports. All four at 6144 positions on
+`refdata/prompts/essay.ids`:
+
+| comparison | argmax agree | mean NLL shift | mean \|dNLL\| |
+|---|---|---|---|
+| fast paths ON vs all four OFF (chunk 2048) | 5672/6144 = **92.32%** | +3.93e-3 | 1.485e-1 |
+| noise floor: same build, chunk 1024 vs 2048 | 5661/6144 = **92.14%** | -1.25e-3 | 1.494e-1 |
+
+Reference (all four off): mean NLL 2.081954 (ppl 8.0201).
+
+**The large-T fast paths are indistinguishable from the engine's own
+chunk-size noise floor** -- 92.32% against 92.14%, and mean |dNLL| 1.485e-1
+against 1.494e-1. No large-T discrepancy is hiding in a kernel.
+
+This is what unblocks batch 3 (#29, #33), which change exactly those paths.
+
 ### ISO gating experiment — co-residency buys ~5%, not 10-20% (issue #32)
 
 `docs/RESEARCH-2.md` §2.3 designs two-stream intra-sequence overlap for prefill
