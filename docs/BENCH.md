@@ -236,6 +236,40 @@ is correct and a future box with a different memory hierarchy might behave
 differently — but on GB10 it is a clean negative, and the hot-row cache in front
 of it would not change the conclusion, since there is no memory to win back.
 
+### FP8 skinny GEMM: 1.88-1.93x at the drafter's shapes (#36)
+
+The DFlash2 drafter runs at M <= 8, where its GEMMs go through `k_skinny` (not
+cuBLASLt) and are weight-bandwidth bound: `docs/BACKLOG.md` §0.3 measures the
+draft at 3.82 ms for 0.79 GB, i.e. 228 GB/s, the DRAM roof. So halving the
+weight bytes is the whole win, and the activation side can stay bf16 because it
+is tiny at M <= 8.
+
+`k_skinny_fp8` reads E4M3 weights (8 B/lane) with a per-tensor scale instead of
+bf16 (16 B/lane) and runs the same fmaf chain. The FP8 helpers moved to
+`kernels/tenyak_fp8.cuh` so the MoE and skinny paths share one definition, and
+the dequantisation rounds to bf16 first — `bf16(f32(q) * s)`, exactly what
+transformers' `Fp8Dequantize` produces — which is what makes the path
+bit-identical to the BF16 kernel on the dequantised weights.
+
+`skinnyfp8` measures it (L2 is 24 MiB, so the large shapes are DRAM-bound):
+
+| n x k | bf16 bytes | bf16 | fp8 | speedup |
+|---|---|---|---|---|
+| 6144 x 2048 | 24.0 MiB (L2-resident) | 0.0527 ms @ 478 GB/s | 0.0267 ms @ 471 GB/s | 1.97x |
+| 24576 x 2048 | 96.0 MiB | 0.4285 ms @ **234.9** GB/s | 0.2222 ms @ 226.5 GB/s | **1.93x** |
+| 65536 x 2048 | 256.0 MiB | 1.1427 ms @ **234.9** GB/s | 0.6090 ms @ 220.4 GB/s | **1.88x** |
+
+Both hit the DRAM roof at the large shapes and the speedup is exactly the byte
+ratio. **Bit-identical: 0 of 49152 outputs differ** against the BF16 kernel run
+on the dequantised weights.
+
+`n=65536, k=2048` is precisely the 64k `lm_head` draft slice, so quantising it
+alone saves **0.53 ms** of the 3.82 ms draft. The drafter's five layers add
+~0.49 GiB of GEMM weights, another ~1.0 ms. Together that is ~1.5 ms of an
+11.78 ms DFlash2 step, **~13%**.
+
+Not yet wired: the drafter still runs its GEMMs in bf16.
+
 ### Prefill MoE tile height: 128 is right (#29)
 
 #29's re-scoped MoE item proposed that at T=16384 each expert holds ~512 routed
