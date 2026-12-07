@@ -168,12 +168,39 @@ it is now 255, and `TENYAK_MOE_NARROW_MAX_T` A/Bs it.
 
 MoE stage at B=32: 97.998 -> 95.835 ms/call; WALL 170.504 -> 157.864.
 
+**The +7.5% is not attributable to the MoE stage alone.** MoE improved 2.2%
+while WALL improved 7.4% — 10.5 of the 12.6 ms is outside the MoE stage, which
+`profile.rs:34-35` defines as the router plus both grouped GEMMs. Treat the
+headline as an end-to-end measurement of the tile change, not as a MoE-stage
+figure.
+
 The unpipelined narrow kernel (BM=16, the smallest height `mma.m16n8k16`
 accepts) wins because the padding it removes costs more than the pipelining it
-gives up. **Bit-identical**: the accumulation order over K is independent of
-BM/BN and `k_moe_combine` sums pairs in fixed `j` order — verified against a
-reference dump from the BM=64 build, `detcheck --t 400 --cmp` reports
-"cross-process: identical".
+gives up.
+
+**Bit-identical, and verified on the path that changed.** The accumulation order
+over K is independent of BM/BN (all three kernels walk K ascending in 16-wide
+steps inside BK=64 tiles with one fp32 accumulator per output and no split-K)
+and `k_moe_combine` sums pairs in fixed `j` order. An earlier version of this
+note cited `detcheck --t 400`, which is **vacuous**: at T=400 `pipe` is true
+(`pipe_min_t` = 256) so both builds take the 128-row pipelined kernel. The real
+checks are at the sizes that reach the narrow tile:
+
+* `detcheck --t 200 --cmp` against a `TENYAK_MOE_NARROW_MAX_T=8` reference:
+  `cross-process: identical`
+* `detcheck --t 32 --cmp` (the B=32 case): `cross-process: identical`
+* `moecheck --t 200`: PASS
+
+**A latent bug this exposed:** `ty_moe_workspace_bytes` sized tiles with
+`ty_moe_max_tiles` = `ceil(P/64)+E`, but a BM=16 call needs `ceil(P/16)+E`. For
+E=256, K=8, T=129..255 that is one extra 256-byte slot per tile array (768 B),
+so an exactly-sized workspace made `ty_moe_experts_ex` return -1 —
+`moecheck --t 200` panicked. Fixed by sizing for the larger of the two.
+
+**FP8 does not benefit.** `ty_moe_experts_fp8` hard-codes `BM = TP_BM` (128), so
+the FP8 checkpoint keeps 128-row padding at T=17..255. That is a performance
+asymmetry only — all paths are bit-identical on the dequantised weights and
+nothing assumes the tiles match.
 
 Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
 large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
@@ -195,47 +222,58 @@ experts top-8, hidden 2048, intermediate 512; GDN 16/32 heads, 128/128 dims).
 | 8192 | 32 | 12.324 | 5.778 | 17.189 | 18.102 | 5.0% |
 | 32768 | 32 | 35.180 | 22.815 | 55.407 | 57.994 | 4.5% |
 
-**Co-residency works, but only marginally: 4.5-5.3% across four configurations,
-not the 10-20% the design assumed.** The prerequisite did matter — GDN at chunk
-32 is 11.3 ms against 18.6 ms at chunk 64 — but the SM scheduler is not
-interleaving the two kernels enough to pay for splitting a sequence along the
-token dimension, which would also complicate chunk boundaries and the prefix
-cache's cache points.
+**4.5-5.3% across four configurations, not the 10-20% the design assumed.** The
+prerequisite did matter — GDN at chunk 32 is 11.3 ms against 18.6 ms at chunk 64.
 
-Recorded as a clean negative: ISO is not worth building at this overlap.
+**But the diagnosis in the first write-up was wrong.** It said "the SM scheduler
+is not interleaving the two kernels". In fact the two kernels **cannot co-reside
+on one SM at all**: the pipelined MoE launch requests `tp_smem_bytes(128)` =
+99,328 B of shared memory, GDN at C=32 takes 49 KiB, and the SM has 100 KiB —
+146 KiB cannot fit. `docs/RESEARCH-2.md`'s prerequisite ("GDN < ~63 KiB or the
+kernels cannot co-reside") was written against the old ~36 KiB grouped kernel
+and is **not met** by today's pipelined one. So the 5% is inter-SM partitioning,
+not scheduler interleaving.
+
+That makes the negative *safer* (the measured overlap is an upper bound — the
+harness allows cross-iteration overlap and syncs only outside the timed region)
+but it means the experiment did not test what it was meant to. Dropping the MoE
+kernel to 2 stages would cut its shared memory enough to make co-residency
+possible, and would be the cheap way to re-test.
+
+Recorded as a clean negative: ISO is not worth building at this overlap, and the
+reason is shared-memory capacity, not scheduling.
 
 ### `cudaMalloc` allocation granularity (issue #43's second half)
 
 Issue #43 proposed slab-allocating the 847 warmable tensors that are <= 2 MiB
 (0.3397 GiB of real bytes, of 1338 warmable tensors totalling 67.694 GiB).
-`crates/tenyak-cuda/src/bin/allocgran.rs` measures what `cudaMalloc` actually
-costs, via `/proc/meminfo` MemAvailable (GB10 has one unified pool and
-tenyak-cuda has no `cudaMemGetInfo` binding).
+`crates/tenyak-cuda/src/bin/allocgran.rs` measures what `cudaMalloc` costs, via
+`/proc/meminfo` MemAvailable (GB10 has one unified pool and tenyak-cuda has no
+`cudaMemGetInfo` binding). It warms the CUDA context first and sweeps `n`, so
+the fixed cost is separable from the marginal one.
 
-**The context is warmed first and `n` is swept.** An earlier version of this
-tool took its baseline before any CUDA call, so the delta was the lazily-created
-primary context (~260 MiB) and it wrongly reported "~320 KiB per allocation" —
-two runs at the same `n = 847` gave 274.4 MiB of waste at 512 KiB and 264.3 MiB
-at 64 KiB, which no power-of-two granularity can produce. Sweeping `n` separates
-the fixed cost from the marginal one:
+**Read the "waste" column, not the "marginal" one.** The marginal figure is the
+total cost of the extra allocations *including the bytes requested*, so reading
+it as overhead is wrong — that mistake produced two opposite wrong answers in
+a row ("~320 KiB/alloc" from an unwarmed context, then "roughly twice the
+request" from the marginal column).
 
-| bytes/alloc | n | ideal | measured | marginal per allocation |
-|---|---|---|---|---|
-| 512 KiB | 1 | 0.5 MiB | 1.8 MiB | — |
-| 512 KiB | 847 | 423.5 MiB | 432.9 MiB | **534,330 B** |
-| 512 KiB | 8470 | 4235.0 MiB | 4365.6 MiB | **540,970 B** |
-| 4 KiB | 847 | 3.3 MiB | 3.9 MiB | **2,711 B** |
-| 4 KiB | 8470 | 33.1 MiB | 37.3 MiB | **4,583 B** |
+| bytes/alloc | n | ideal | measured | **waste** | per-alloc overhead |
+|---|---|---|---|---|---|
+| 512 KiB | 847 | 423.5 MiB | 432.9 MiB | **9.4 MiB** | **~11.6 KB** |
+| 512 KiB | 8470 | 4235.0 MiB | 4365.6 MiB | 130.6 MiB | ~16.2 KB |
+| 4 KiB | 847 | 3.3 MiB | 3.9 MiB | **0.6 MiB** | ~0.8 KB |
+| 4 KiB | 8470 | 33.1 MiB | 37.3 MiB | 4.2 MiB | ~0.5 KB |
 
-**`cudaMalloc` costs roughly twice the requested size for small allocations** —
-a 512 KiB request consumes ~1 MiB, a 4 KiB request ~4-8 KiB. That is neither
-the 512 B nor the 2 MiB the issue assumed.
+**The real per-allocation overhead is ~0.5-16 KB, so a slab would save ~9-13 MiB
+— not 0.26 GiB, not 0.34 GiB, and not 1.3 GiB.** #43's slab half is not worth
+its risk: it would touch the weight-promotion path every tensor goes through for
+~13 MiB. Recorded so the next agent does not re-derive a wrong figure a third
+time.
 
-For the real 847 small tensors (0.3397 GiB of bytes) that is **~0.34 GiB of
-waste**, so a slab would save about that. It is a real but modest win, and it
-would touch the weight-promotion path every tensor goes through, so it is left
-for later rather than done here. The measurement is recorded so the next agent
-does not re-derive a wrong figure.
+Caveat on the method: a 4 KiB marginal of 2,711 B is *below* the request, which
+is impossible for a real allocator, so the fixed term varies with `n` and the
+sweep does not separate fixed from marginal as cleanly as it should.
 
 ### n-gram page-cache residency (#42)
 

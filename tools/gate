@@ -270,10 +270,13 @@ class Gate:
                     env=DFLASH_MTP_ENV, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("correct", "forkcheck", [f"{T}/forkcheck", M], r"forkcheck: PASS",
                     env=DFLASH_MTP_ENV, real=True, detail_re=r"^(DFlash2: .*)$")
-        # The shipped configuration (head off) must also be exercised: an earlier
-        # version of the all_resident() fix left it silently unable to capture CUDA
-        # graphs, and nothing in stage_correct ran under TENYAK_DFLASH alone.
-        self.expect("correct", "graphcheck DFlash2 (head off)", [f"{T}/graphcheck", M], r"graphcheck: PASS",
+        # A head-off graph-capture check.  An earlier version of the all_resident()
+        # fix left an engine with the MTP head skipped unable to capture CUDA
+        # graphs at all, and nothing in stage_correct ran with TENYAK_DFLASH set.
+        # Note this is *not* the full shipped configuration: graphcheck never calls
+        # enable_dflash_from_env(), so the drafter is off here too.  What it covers
+        # is the head-off all_resident() path, which is the bug class.
+        self.expect("correct", "graphcheck head off", [f"{T}/graphcheck", M], r"graphcheck: PASS",
                     env=DFLASH_ENV, real=True)
         self.expect("correct", "kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed", real=True,
                     detail_re=r"^PASS (growth: the slot grew step by step: .*)$")

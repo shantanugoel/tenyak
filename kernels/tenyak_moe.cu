@@ -492,7 +492,13 @@ static inline void moe_ws_layout(MoeWs &w, size_t P, int E, size_t max_tiles,
 extern "C" size_t ty_moe_workspace_bytes(int T, int E, int K, int H, int I) {
     if (T <= 0 || E <= 0 || K <= 0) return 0;
     size_t P = (size_t)T * K;
-    size_t max_tiles = ty_moe_max_tiles(P, E);
+    // Size for the *largest* tile count any dispatch can ask for, not just the
+    // 64-row tile: a BM=16 call needs ceil(P/16)+E tiles, and for E=256, K=8,
+    // T=129..255 that is more than ceil(P/64)+E by one 256-byte alignment slot
+    // per tile array (768 B), which made an exactly-sized workspace fail.
+    size_t narrow_tiles = (P + TY_BM_NARROW - 1) / TY_BM_NARROW + (size_t)E;
+    size_t wide_tiles = ty_moe_max_tiles(P, E);
+    size_t max_tiles = narrow_tiles > wide_tiles ? narrow_tiles : wide_tiles;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
     return w.acc + ty_align256((size_t)T * H * sizeof(float));
@@ -1198,8 +1204,7 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     // The narrow tile exists for decode-sized calls, where a 64-row tile is
     // almost entirely padding (at T=32 each expert holds ~1 routed pair).  It
     // used to be capped at T <= 8, which left 9..255 rows on the 64-row tile.
-    // `TENYAK_MOE_NARROW_MAX_T` A/Bs raising it; the default stays at the old
-    // value until it is measured.
+    // `TENYAK_MOE_NARROW_MAX_T` A/Bs it against the old cap of 8.
     const char *nm = getenv("TENYAK_MOE_NARROW_MAX_T");
     const int narrow_max_t = nm ? atoi(nm) : TY_BM_NARROW_MAX_T;
     const int BM = pipe ? TP_BM : (T <= narrow_max_t) ? TY_BM_NARROW : TY_BM;
