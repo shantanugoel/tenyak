@@ -25,6 +25,7 @@
 
 #define PDL_GROUP 128
 #include "tenyak_pdl.cuh"
+#include "tenyak_fp8.cuh"
 
 #ifndef SK_UNROLL
 #define SK_UNROLL 8  // chunks in flight per lane x R, for M <= 2
@@ -172,6 +173,108 @@ k_skinny(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ 
     }
 }
 
+// The FP8 twin of `k_skinny` (issue #36): the weights are E4M3 with a per-tensor
+// scale, so a lane loads 8 bytes instead of 16 and dequantises with the scale
+// before the same fmaf chain.  The drafter runs at M <= 8, where the GEMM is
+// weight-bandwidth bound, so halving the weight bytes is the whole win; the
+// activation side stays bf16, which costs nothing because it is tiny at M <= 8.
+template <int M, int R, int KS, int SK_WARPS>
+__global__ void __launch_bounds__(SK_WARPS * 32)
+k_skinny_fp8(const __nv_bfloat16 *__restrict__ x, const uint8_t *__restrict__ w,
+             float scale, __nv_bfloat16 *__restrict__ y, int n, int k) {
+    constexpr int U = (M <= 2 ? SK_UNROLL : 8) / R;
+    constexpr int GROUPS = SK_WARPS / KS;
+    __shared__ float part[KS > 1 ? SK_WARPS : 1][R * M];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int grp = warp / KS, ks = warp % KS;
+    const int row0 = (blockIdx.x * GROUPS + grp) * R;
+    const int chunks = k >> 3;
+    const int per = (chunks + KS - 1) / KS;
+    const int c0 = ks * per, c1 = min(chunks, c0 + per);
+
+    float acc[R][M];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc[r][m] = 0.f;
+
+    pdl_trigger();
+    if (row0 >= n) pdl_wait_launder(x, y);
+    if (row0 < n) {
+        const uint8_t *wr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            int row = min(row0 + r, n - 1);
+            wr[r] = w + (size_t)row * k;
+        }
+        uint2 wv0[U][R];
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                wv0[u][r] = ld_stream8(wr[r] + 8 * min(c0 + lane + 32 * u, c1 - 1));
+        pdl_wait_launder(x, y);
+        const uint4 *xr = reinterpret_cast<const uint4 *>(x);
+        auto body = [&](const uint2 (&wv)[U][R], int c) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (c + 32 * u < c1) {
+#pragma unroll
+                    for (int m = 0; m < M; ++m) {
+                        uint4 xv = __ldg(xr + (size_t)m * chunks + c + 32 * u);
+#pragma unroll
+                        for (int r = 0; r < R; ++r)
+                            acc[r][m] += dot8_fp8(wv[u][r], scale, xv);
+                    }
+                }
+            }
+        };
+        body(wv0, c0 + lane);
+        for (int c = c0 + lane + 32 * U; c < c1; c += 32 * U) {
+            uint2 wv[U][R];
+#pragma unroll
+            for (int u = 0; u < U; ++u)
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (c + 32 * u < c1) wv[u][r] = ld_stream8(wr[r] + 8 * (c + 32 * u));
+            body(wv, c);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float v = acc[r][m];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            acc[r][m] = v;
+        }
+    if constexpr (KS == 1) {
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int m = 0; m < M; ++m)
+                if (lane == r * M + m && row0 + r < n)
+                    y[(size_t)m * n + row0 + r] = __float2bfloat16_rn(acc[r][m]);
+    } else {
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int m = 0; m < M; ++m)
+                if (lane == r * M + m) part[warp][r * M + m] = acc[r][m];
+        __syncthreads();
+        if (ks == 0 && lane < R * M) {
+            int r = lane / M, m = lane % M;
+            float v = part[warp][lane];
+#pragma unroll
+            for (int j = 1; j < KS; ++j) v += part[warp + j][lane];
+            if (row0 + r < n) y[(size_t)m * n + row0 + r] = __float2bfloat16_rn(v);
+        }
+    }
+}
+
 template <int M, int R, int KS, int W>
 cudaError_t launch(const void *x, const void *w, void *y, int n, int k, cudaStream_t s) {
     int rows_per_block = (W / KS) * R;
@@ -209,6 +312,47 @@ cudaError_t launch_m(const void *x, const void *w, void *y, int n, int k, cudaSt
 
 // Returns 0 on success, 1 when the shape is not handled here (the caller
 // falls back), or a negative CUDA error.
+// The FP8 twin of `ty_skinny_gemm`: E4M3 weights plus one fp32 per-tensor
+// scale.  Same shape rules as the bf16 entry (M <= 16, K % 8 == 0) and the same
+// tile choice, so the two are drop-in alternatives.
+template <int M, int R, int KS, int W>
+static cudaError_t launch_fp8(const void *x, const void *w, float scale, void *y,
+                              int n, int k, cudaStream_t s) {
+    int rows_per_block = (W / KS) * R;
+    int blocks = (n + rows_per_block - 1) / rows_per_block;
+    return launch_pdl(k_skinny_fp8<M, R, KS, W>, dim3(blocks), dim3(W * 32), 0, s,
+                      (const __nv_bfloat16 *)x, (const uint8_t *)w, scale,
+                      (__nv_bfloat16 *)y, n, k);
+}
+
+template <int M>
+static cudaError_t launch_fp8_m(const void *x, const void *w, float scale, void *y,
+                                int n, int k, cudaStream_t s) {
+    constexpr int RB = M > 8 ? 2 : 4;
+    if (n >= 3072) return launch_fp8<M, RB, 1, 4>(x, w, scale, y, n, k, s);
+    if (n >= 192 * 4 || k < 1024) return launch_fp8<M, 2, 2, 4>(x, w, scale, y, n, k, s);
+    return launch_fp8<M, 1, 4, 4>(x, w, scale, y, n, k, s);
+}
+
+extern "C" int ty_skinny_gemm_fp8(const void *x, const void *w, float scale, void *y,
+                                  int m, int n, int k, void *stream) {
+    if (m < 1 || m > 16 || n < 1 || k < 8 || (k & 7) != 0) return 1;
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaError_t e;
+    switch (m) {
+        case 1: e = launch_fp8_m<1>(x, w, scale, y, n, k, s); break;
+        case 2: e = launch_fp8_m<2>(x, w, scale, y, n, k, s); break;
+        case 3: e = launch_fp8_m<3>(x, w, scale, y, n, k, s); break;
+        case 4: e = launch_fp8_m<4>(x, w, scale, y, n, k, s); break;
+        case 5: e = launch_fp8_m<5>(x, w, scale, y, n, k, s); break;
+        case 6: e = launch_fp8_m<6>(x, w, scale, y, n, k, s); break;
+        case 7: e = launch_fp8_m<7>(x, w, scale, y, n, k, s); break;
+        case 8: e = launch_fp8_m<8>(x, w, scale, y, n, k, s); break;
+        default: return 1;
+    }
+    return e == cudaSuccess ? 0 : -(int)e;
+}
+
 extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int n, int k,
                               void *stream) {
     if (m < 1 || m > 16 || n < 1 || k < 8 || (k & 7) != 0) return 1;
