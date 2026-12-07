@@ -427,6 +427,65 @@ Pinning the engine to the fast cores:
 
 The scheduler already places the thread well. Nothing to do.
 
+### n-gram gather fan-out: 1.38x, not 25.8x (#34) — corrected
+
+`gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
+so a decode token (16 rows) gathered on **one** thread. The divisor is now 8
+(`TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it).
+
+**The first measurement of this was wrong and is corrected here.** It reported
+3.976 -> 0.154 ms/call (25.8x) at 16 rows and 22.994 -> 0.612 ms (37.6x) at 512
+rows, by sweeping the divisor inside one process without evicting the page cache
+between settings. That makes the result order-dependent: the first setting pays
+whatever is still cold and the later ones do not.
+
+Re-measured with `tools/coldcache` before **every** run:
+
+| rows | divisor 64 (old) | divisor 8 (new) | |
+|---|---|---|---|
+| **16** (a decode token) | 3.684 / 3.680 / 3.697 (mean 3.687 ms) | 2.700 / 2.724 / 2.614 (mean **2.679**) | **1.38x** |
+| 512 | 21.904 / 24.219 (mean 23.06 ms) | 23.359 / 23.491 (mean 23.43) | none |
+
+At 16 rows the divisor takes the gather from 1 thread to 2, and the win is only
+1.38x because the `thread::scope` spawn eats most of a 2x parallelism gain. At
+512 rows **both divisors clamp to 8 threads** (`min(8, 512/64) = min(8, 512/8) = 8`),
+so there is nothing to win and the 37.6x was pure measurement artefact.
+
+The change is still correct and worth keeping — 1.38x on a cold decode-token
+gather, bit-identical (`detcheck --t 200 --cmp` reports `cross-process:
+identical`, it is a pure copy). But the headline number was inflated by ~19x.
+
+**Methodology note for the next agent:** any measurement of a cold-read path must
+evict the page cache before *each* setting, not once before a sweep.
+
+### CPU affinity and the CUDA sync policy (#39)
+
+The engine thread sits at 100% of one core while the other 19 idle, which looks
+like a bug. It is not: `cudaSetDeviceFlags` is never called, so the default
+`cudaDeviceScheduleAuto` **spins**, and the thread is spinning on
+`cudaStreamSynchronize` (`forward.rs:1422`). That is what keeps the launch queue
+full.
+
+**Blocking sync costs ~2%.** B=32, three runs each, no GPUPROF:
+
+| policy | tok/s | mean |
+|---|---|---|
+| blocking sync | 190.2 / 191.2 / 188.0 | **189.8** |
+| spin (default) | 193.1 / 193.8 / 193.8 | **193.6** |
+
+So the policy is left alone; `TENYAK_CUDA_BLOCK=1` opts into the power saving.
+
+**Affinity makes no difference.** The host is 10x Cortex-X925 (3.9 GHz, CPUs
+5-9 and 15-19) + 10x Cortex-A725, and nothing in the repo sets `sched_setaffinity`.
+Pinning the engine to the fast cores:
+
+| affinity | tok/s |
+|---|---|
+| none | 193.8 / 193.3 |
+| `taskset -c 5-9,15-19` | 193.9 / 193.8 |
+
+The scheduler already places the thread well. Nothing to do.
+
 ### n-gram gather fan-out: 25.8x on a cold table (#34)
 
 `gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
