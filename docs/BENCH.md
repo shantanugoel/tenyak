@@ -257,11 +257,17 @@ the failure mode that mattered. Token-identity holds: `schedbench --cmp` reports
 scores the full vocabulary with the target's own logits and a draft can only
 lose acceptance, never change what is committed.
 
-The 3.1% is well short of the ~13% the kernel microbenchmark predicted, because
-the 64k `lm_head` draft slice (0.268 GB of the 3.82 ms draft) is the **trunk's**
-`lm_head`, not the drafter's, and is still read in bf16. Quantising that slice
-too is the remaining piece: `n=65536, k=2048` measured 1.1427 -> 0.6090 ms, so
-0.53 ms more.
+Quantising the **trunk's** 64k `lm_head` draft slice as well (0.268 GB of the
+3.82 ms draft, built lazily on the first FP8 draft) completes it:
+
+| | ms/token | accepted |
+|---|---|---|
+| bf16 drafter | 20.61 / 20.71 / 20.68 (mean 20.67) | 78 (1.625/step) |
+| **FP8 drafter + head slice** | 18.42 / 18.39 / 18.42 (mean **18.41**) | **81 (1.761/step)** |
+
+**10.9% faster**, close to the ~13% the kernel microbenchmark predicted.
+Token-identity holds: `schedbench --cmp` reports `identical to
+tmp/d40_plain.txt over 64 tokens`.
 
 ### FP8 skinny GEMM: 1.88-1.93x at the drafter's shapes (#36)
 

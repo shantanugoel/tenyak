@@ -109,6 +109,11 @@ pub struct DflashDraft {
     wq: Option<DeviceBuf>,
     /// `(bf16 byte offset, scale)` for every quantised tensor.
     wq_scale: Vec<(usize, f32)>,
+    /// E4M3 copy of the trunk `lm_head`'s first `DRAFT_PREFIX` columns, built
+    /// lazily on the first FP8 draft (issue #36's remaining half).  The slice
+    /// is 0.268 GB in bf16 and the draft reads it every step.
+    head_q: Option<(DeviceBuf, f32)>,
+    head_q_cols: usize,
     tk_v: DeviceBuf,
     tk_i: DeviceBuf,
     cand_v: DeviceBuf,
@@ -279,6 +284,8 @@ impl DflashDraft {
         Ok(Self {
             wq,
             wq_scale,
+            head_q: None,
+            head_q_cols: 0,
             w,
             lo,
             fc,
@@ -432,6 +439,36 @@ impl Engine {
     /// drafter's and the lm_head's weights are read once for all of them.
     /// Returns `(drafts, confidences)` per `(slot, anchor)`.
     pub fn dflash_draft_multi(&mut self, seqs: &[(usize, u32)], cols: usize) -> Result<Vec<(Vec<u32>, Vec<f32>)>, String> {
+        // The draft reads the trunk `lm_head`'s first `cols` columns every step
+        // (0.268 GB at the 64k prefix).  Under FP8, quantise that slice once and
+        // read half the bytes: measured 1.1427 -> 0.6090 ms at n=65536, k=2048.
+        // Built here, before `df` is borrowed immutably for the closures below.
+        {
+            let want = cols.clamp(16, self.cfg.vocab_size);
+            let have = self.dflash.as_ref().map(|d| d.head_q_cols).unwrap_or(0);
+            let fp8 = self.dflash.as_ref().map(|d| d.wq.is_some()).unwrap_or(false);
+            if fp8 && want <= 65536 && have < want {
+                let need = want * H;
+                let head = self.store.device_ptr(self.w.lm_head)? as *const c_void;
+                let mut h = vec![0u16; need];
+                let rc = unsafe { tenyak_cuda::device_to_host(h.as_mut_ptr() as *mut c_void, head, need * 2) };
+                if rc != 0 {
+                    return Err(format!("dflash head read: cuda {rc}"));
+                }
+                let mut amax = 0f32;
+                for &b in &h {
+                    amax = amax.max(f32::from_bits((b as u32) << 16).abs());
+                }
+                let scale = if amax > 0.0 { amax / 448.0 } else { 1.0 };
+                let q: Vec<u8> = h.iter().map(|&b| e4m3_rn(f32::from_bits((b as u32) << 16) / scale)).collect();
+                let d = dbuf(q.len(), "head fp8")?;
+                d.copy_from_host(&q).map_err(|e| format!("dflash head fp8: {e}"))?;
+                if let Some(dfm) = self.dflash.as_mut() {
+                    dfm.head_q = Some((d, scale));
+                    dfm.head_q_cols = want;
+                }
+            }
+        }
         let df = self.dflash.as_ref().ok_or("dflash is not enabled")?;
         let m = seqs.len();
         if m == 0 {
@@ -517,7 +554,13 @@ impl Engine {
         let head = self.store.device_ptr(self.w.lm_head)? as *const c_void;
         let (r0, nr) = if m == 1 { (1, np) } else { (0, rows) };
         let src = at(&df.n, r0 * H) as *const c_void;
-        gemm(src, head, df.logits.as_ptr(), nr, cols, H, "lm_head")?;
+        match &df.head_q {
+            Some((hq, hs)) if df.head_q_cols >= cols => {
+                tenyak_cuda::kernels::skinny_gemm_fp8(s, src, hq.as_ptr(), *hs, df.logits.as_ptr(), nr, cols, H)
+                    .map_err(e("lm_head fp8"))?;
+            }
+            _ => gemm(src, head, df.logits.as_ptr(), nr, cols, H, "lm_head")?,
+        }
         dk::topk16(s, df.logits.as_ptr(), nr, cols, cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.cand_v.as_ptr() as *mut f32, df.cand_i.as_ptr() as *mut i32)
             .map_err(e("topk"))?;
         // The control-token slice: `DRAFT_PREFIX` covers columns [0, cols) and
