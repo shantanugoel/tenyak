@@ -205,6 +205,43 @@ nothing assumes the tiles match.
 Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
 large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
 
+### O_DIRECT for the n-gram table: frees nothing, costs 6.5% (#42 follow-up)
+
+The premise: the 38.15 GiB table is `mmap`'d and the page cache holds whatever
+rows were touched, so it looks like the box spends ~20 GiB caching rows it may
+never read again. `TENYAK_NGRAM_DIRECT=1` reads the rows with `O_DIRECT` instead,
+which populates no page cache at all. The read path is implemented and
+**byte-identical** (0 mismatches over 2000 rows against the `mmap` path).
+
+`O_DIRECT` needs a 512-byte aligned offset and length, and a 256-byte row can
+start up to 511 bytes into a block, so each read takes two blocks. `ngdirect`
+measures the floor with `io_uring` (the whole batch in flight, no thread spawn):
+
+| | ms/call at 16 rows |
+|---|---|
+| `pread` + page cache, cold | 0.154 |
+| `pread` + page cache, warm | 0.014 |
+| `O_DIRECT` + `io_uring` qd=16 | **0.123** |
+
+So `io_uring` is genuinely better than the thread fan-out on the cold path. But
+end to end it does not matter, and the memory premise is wrong:
+
+| | peak **used** | peak buff/cache | decode, 4 x 32k |
+|---|---|---|---|
+| page cache (default) | 82.2 GiB | 16.6 GiB | **65.2 tok/s** |
+| `TENYAK_NGRAM_DIRECT=1` | **82.2 GiB** | 16.1 GiB | 60.95 tok/s |
+
+**Peak used memory is identical.** `free(1)`'s "available" counts `buff/cache`
+as reclaimable, so the page cache never takes memory anything else needs — the
+kernel gives it back on demand. The n-gram table's page cache is therefore *not*
+costing RAM in the sense that matters, and `O_DIRECT` frees nothing while
+costing 6.5% of decode throughput.
+
+The mechanism is kept behind `TENYAK_NGRAM_DIRECT=1` (off by default) because it
+is correct and a future box with a different memory hierarchy might behave
+differently — but on GB10 it is a clean negative, and the hot-row cache in front
+of it would not change the conclusion, since there is no memory to win back.
+
 ### Draft-token n-gram prefetch: a net loss at this granularity
 
 Every verify row's n-gram rows are known before the forward starts, so
