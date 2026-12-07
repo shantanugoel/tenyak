@@ -187,42 +187,54 @@ gap remains unexplained and needs its own investigation.
 
 | free page cache | crossover at |
 |---|---|
-| 24.6 GiB (this config) | ~609k distinct tokens |
+| **21.7 GiB (this config)** | **~495k distinct tokens** |
 | 20.0 GiB | ~437k distinct tokens |
-| 18.6 GiB | ~393k distinct tokens |
 | 11.8 GiB | ~218k distinct tokens |
 | 5.0 GiB | ~83k distinct tokens |
 
-At the shipped config the cache is **not binding below ~609k distinct tokens and
+At the shipped config the cache is **not binding below ~495k distinct tokens and
 is binding at the configured maximum**: 4 streams at `--max-len 172032` = 688,128
 tokens, which the model puts at **26.3 GiB of the 38.15 GiB table (69%)**.
 Residency cannot exceed the table's own size, so it saturates rather than
-exhausting it — but the working set is 1.07x the free cache, and the margin is
+exhausting it — but the working set is 1.21x the free cache, and the margin is
 thin. The cost is bounded: LRU evicts random pages, so it asymptotes at the cold
 3.93 ms/token rather than growing. Note 3.93 ms/token is the right figure for
 1-4 stream plain decode because `store.rs:1861` sets
 `threads = (rows/64).max(1)` — one thread at T<=4; prefill and speculative
 verify run multi-threaded and see 0.71 ms/token.
 
-This is the gate for #40, #43 and #41. The observed ~110 GB is now itemised from
-the server's own startup log, **in GiB throughout**:
+This is the gate for #40, #43 and #41. **#38 is fixed** (commit on this branch):
+`memplan` now itemises everything `forward.rs` allocates outside `Workspace`,
+and its numbers reproduce the server's own startup log. In GiB throughout:
 
 | item | GiB |
 |---|---|
-| weights | 67.69 |
-| state (KV + MTP head + recurrent) | 15.13 |
+| weights (incl. vision 0.83 and the MTP head 1.60) | 67.69 |
+| state (trunk KV + pooled indexer keys + recurrent) | 13.78 |
+| **MTP head KV rows** (was omitted) | **1.35** |
 | prefix store | 8.00 |
-| workspace | 3.50 |
-| snapshot pool (16 x 71.9 MiB) | 1.12 |
-| vision tower | 0.83 |
-| DFlash2 drafter | 0.74 |
-| **total** | **97.01** (= 104.2 GB) |
-| **free of 121.6 GiB** | **24.59** |
+| workspace | 3.54 |
+| **QSA indexer score workspace** (was omitted) | **2.64** |
+| **MoE grouped-GEMM scratch** (was omitted) | **0.75** |
+| **GDN chunk pre-pass** (was omitted) | **0.27** |
+| **n-gram pinned staging** (was omitted) | **0.06** |
+| prefix snapshot pool (16 x 71.9 MiB) | 1.12 |
+| **DFlash2 drafter** (was omitted) | **0.74** |
+| **total** | **100.0** |
+| **free of 121.7 GiB** | **21.7** |
 
-The observed ~110 GB leaves **~6 GB unaccounted** (CUDA context, allocator
-fragmentation, cuBLASLt workspace). **For #38 this has to become one number** —
-`memplan` must itemise the same set and report free memory in the same unit the
-crossover table uses.
+`13.78 + 1.35 = 15.13 GiB` of state, which is exactly what the server reports.
+Before the fix `memplan` planned **94.1 GiB** and claimed **27.6 GiB** of
+headroom; the true figures are 100.0 and 21.7.
+
+`memplan --slots 4 --len 524288` now reports **127.8 GiB planned, 0.0 headroom**
+(it used to report 111.0 / 10.7 under different flags). `--slots 2 --len 1048576`
+reports 136.7 GiB, over by 15.1. Both now print `*** DOES NOT FIT ***` rather
+than clamping to `headroom 0.0`. `4 x 262144` plans 102.4 GiB with 19.3 GiB free.
+
+The remaining gap to a measured process total is the CUDA context, allocator
+fragmentation and the cuBLASLt workspace — `memplan` now says so explicitly
+rather than implying its total is the process total.
 
 ## FP8 checkpoint
 
@@ -277,11 +289,11 @@ Decode is where the halved expert bytes show (−4.5 ms/token, 40 layers).
 
 **Memory** (`memplan --slots 4 --len 524288 --tokens 8192 --kv-cache-dtype T`;
 per token: the 10 QSA layers' K and V rows, the MTP head's, and 640 B of bf16
-pooled indexer keys; 52.2 GiB for state after weights and workspace):
+pooled indexer keys; 35.7 GiB for state after weights, workspaces and the prefix pool):
 
 | | row (2 heads × 256) | KiB/token (trunk / + MTP head) | tokens/GiB | × bf16 | streams at 128k / 512k / 1M | 4 × 512k planned (of 121.7 GiB) |
 |---|---|---|---|---|---|---|
-| bf16 | 1024 B | 20.62 / 22.69 | 46,218 | 1.00× | 18 / 4 / 2 | 111.9 GiB, 9.8 headroom |
+| bf16 | 1024 B | 20.62 / 22.69 | 46,218 | 1.00× | 12 / 3 / 1 | **129.2 GiB, over by 7.5** |
 | fp8 | 528 B | 10.94 / 12.03 | 87,154 | **1.89×** | 33 / 8 / 4 | 92.5 GiB, 29.1 headroom |
 | nvfp4 | 304 B | 6.56 / 7.22 | 145,257 | **3.14×** | 54 / 14 / 7 | 83.8 GiB, 37.9 headroom |
 
@@ -1170,7 +1182,7 @@ PREFILL (per 6144-row call, 6156 ms)     DECODE (per step, 92.7 ms)
       ngram upload     477.5 ms   7.8%
 ```
 
-**4 streams at 512k has not been run successfully.** `memplan` plans it at 111.0
+**4 streams at 512k has not been run successfully.** `memplan` (fixed, #38) plans it at 129.2 GiB, **over budget by 7.5 GiB** — the old figure was 111.0
 of 121.7 GiB, and an earlier attempt allocated its 41.49 GiB state pool and then
 died with `cudaMalloc: out of memory` in the *background warmer*, which tried to
 make all 67.7 GiB of weights resident with only ~10 GiB of slack. That is now
@@ -1213,7 +1225,7 @@ Weights resident 67.7 GiB. Verified by `memplan`, which really allocates:
 | 131,072 | 2.64 GiB | 20 |
 | 32,768 | 0.70 GiB | 75 |
 
-`memplan --slots 4 --len 524288 --tokens 8192` reports **111.0 GiB planned of
+`memplan --slots 4 --len 524288` reports **129.2 GiB planned, over budget by 7.5 GiB** (it used to report 111.0 GiB planned of
 121.7 GiB, 10.7 GiB headroom**. So 4 × 512k *fits*, but it leaves only ~10 GiB
 of page cache for a 38 GiB n-gram table that a 2M-token prefill touches
 essentially in full. That is the pressure the `MADV_RANDOM` fix above was
@@ -1398,7 +1410,7 @@ caveats.
 
 ## Not yet measured
 
-- **4 concurrent streams at 512k.** The memory plan says it fits at 111.0 of
+- **4 concurrent streams at 512k.** The corrected memory plan (#38) says it does **not** fit: 129.2 of
   121.7 GiB; `tools/longruns 4x512k` runs it. It is the tightest memory case in
   the project: 41.49 GiB of state plus 67.7 GiB of weights plus 1.83 GiB of
   workspace leaves ~12 GiB of page cache for a 38 GiB n-gram table that a
