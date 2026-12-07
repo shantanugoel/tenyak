@@ -547,6 +547,31 @@ This needs no persistent pool — the spawn cost is already absorbed at divisor 
 It is a pure copy, so output is unchanged (`detcheck --t 200 --cmp` reports
 `cross-process: identical`).
 
+### #41's gating measurement passes: a concurrent O_DIRECT read costs nothing
+
+The disk-backed prefix store's first question was whether a restore's NVMe reads
+would degrade the streams decoding beside it. The bar the design set was "if
+decode degrades more than ~2%, rate-limit the reader".
+
+4 streams x 32k decoding, with a concurrent 2 GiB `O_DIRECT` read of a file in
+`tmp/` on N threads:
+
+| concurrent read | tok/s aggregate (3 runs) | mean | vs baseline |
+|---|---|---|---|
+| none | 65.9 / 65.8 / 65.8 | 65.83 | — |
+| 2 threads | 65.9 / 65.9 / 65.7 | 65.83 | **0.0%** |
+| 3 threads | 66.1 / 65.8 / 65.7 | 65.87 | **0.0%** |
+| 8 threads | 65.7 / 65.7 / 65.8 | 65.73 | **-0.2%** |
+
+**No degradation at any thread count**, so the reader does not need rate-limiting
+and the "or the whole idea is capped at short conversations" escape hatch does
+not apply.
+
+The reason is that the two paths do not contend: the GPU reads weights and KV
+from the unified LPDDR5x, while an `O_DIRECT` read goes NVMe -> memory. The
+n-gram table's page cache and the resident weights are already there, so a
+restore's disk traffic runs beside the decode rather than through it.
+
 ### W8A8 FP8-MMA would raise a ceiling the MoE prefill is not touching (#23)
 
 `TENYAK_PROFILE=1 TENYAK_GPUPROF=1 ctxbench --len 32768 --chunk 16384`, pass 2,
