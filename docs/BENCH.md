@@ -220,16 +220,26 @@ measures the floor with `io_uring` (the whole batch in flight, no thread spawn):
 So `io_uring` is genuinely better than the thread fan-out on the cold path. But
 end to end it does not matter, and the memory premise is wrong:
 
-| | peak **used** | peak buff/cache | decode, 4 x 32k |
-|---|---|---|---|
-| page cache (default) | 82.2 GiB | 16.6 GiB | **65.2 tok/s** |
-| `TENYAK_NGRAM_DIRECT=1` | **82.2 GiB** | 16.1 GiB | 60.95 tok/s |
+| | peak `Cached` | decode, 4 x 32k |
+|---|---|---|
+| page cache (default) | 18.7 GiB | **65.2 tok/s** |
+| `TENYAK_NGRAM_DIRECT=1` | **18.5 GiB** | 61.1 tok/s |
 
-**Peak used memory is identical.** `free(1)`'s "available" counts `buff/cache`
-as reclaimable, so the page cache never takes memory anything else needs — the
-kernel gives it back on demand. The n-gram table's page cache is therefore *not*
-costing RAM in the sense that matters, and `O_DIRECT` frees nothing while
-costing 6.5% of decode throughput.
+**Peak page cache is essentially identical, and the reason is specific:** the
+gather is not the only thing populating it. Prefill calls
+`prefault_ngram_rows` (`MADV_WILLNEED`, `store.rs:1985`), which pulls the rows
+into the page cache regardless of how the gather later reads them. So
+`O_DIRECT` on the gather alone frees nothing.
+
+An earlier version of this note tested `free(1)`'s **used**, which excludes
+`buff/cache` by construction and therefore cannot distinguish "the kernel
+reclaimed" from "the cache was never large" — a tautology. `/proc/meminfo`
+`Cached` is the metric that answers the question, and it says the same thing for
+a concrete reason rather than a definitional one.
+
+The page cache is also reclaimable: `free(1)`'s "available" counts it, so it
+never takes memory anything else needs. `O_DIRECT` costs **6.5%** of decode
+throughput and buys nothing.
 
 The mechanism is kept behind `TENYAK_NGRAM_DIRECT=1` (off by default) because it
 is correct and a future box with a different memory hierarchy might behave
