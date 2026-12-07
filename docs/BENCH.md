@@ -246,6 +246,34 @@ is correct and a future box with a different memory hierarchy might behave
 differently — but on GB10 it is a clean negative, and the hot-row cache in front
 of it would not change the conclusion, since there is no memory to win back.
 
+### The FP8 drafter only pays at 1-2 streams
+
+At 4 streams the draft is `m * b` = 4 x 8 = **32 rows**, past `skinny_gemm_fp8`'s
+M <= 8, so it falls back to bf16 — and at M=32 the GEMM is no longer
+weight-bandwidth bound anyway, because the weights amortise over more rows.
+
+`multibench` on 4 prompts (write/code/explain/math), `--decode 128`, pass 2:
+
+| | tok/s total | draft ms |
+|---|---|---|
+| bf16 drafter | 95.46 / 95.70 (mean 95.58) | — |
+| FP8 drafter | 95.34 / 95.37 (mean 95.36) | 4.44 |
+
+**No benefit at 4 streams** — the 8.0% at 1 stream is the whole win. A wider FP8
+GEMM (M <= 32) would be needed to carry it to 4 streams, and the arithmetic says
+there is little to carry: at M=32 the drafter's 0.49 GiB of weights amortise to
+~15 MB/row, so it is no longer bandwidth-bound.
+
+### The 16-row verify cap does not bind at 4 slots (#26)
+
+Same run: 57 steps, 363 drafts, 332 accepted. That is 332/57/4 = **1.46 accepted
+per stream per step**, so rows = 4 x 2.46 = **9.8 against a cap of 16**.
+
+#26's `k_skinny` redesign (`R*M` must fit in a warp, so M=32 at `RB=2` is 64 > 32
+lanes) would therefore buy nothing at the shipped 4-slot configuration. It only
+matters at 17-31 live sequences, where multi-sequence speculation is switched off
+entirely.
+
 ### FP8 drafter wired: 3.1% faster, no acceptance loss
 
 `TENYAK_DFLASH_FP8=1` quantises the drafter's GEMM projections to E4M3 at load

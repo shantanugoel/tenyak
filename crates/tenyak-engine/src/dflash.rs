@@ -605,10 +605,15 @@ impl Engine {
         let head = self.store.device_ptr(self.w.lm_head)? as *const c_void;
         let (r0, nr) = if m == 1 { (1, np) } else { (0, rows) };
         let src = at(&df.n, r0 * H) as *const c_void;
+        // `skinny_gemm_fp8` handles M <= 8 only; a multi-sequence draft is
+        // `m * b` rows (4 streams x block 8 = 32), so it must fall through to
+        // bf16.  An earlier version hard-errored here at 4 streams.
         match &df.head_q {
-            Some((hq, hs)) if df.head_q_cols >= cols => {
-                tenyak_cuda::kernels::skinny_gemm_fp8(s, src, hq.as_ptr(), *hs, df.logits.as_ptr(), nr, cols, H)
-                    .map_err(e("lm_head fp8"))?;
+            Some((hq, hs)) if df.head_q_cols >= cols && nr <= 8 && (H & 7) == 0 => {
+                match tenyak_cuda::kernels::skinny_gemm_fp8(s, src, hq.as_ptr(), *hs, df.logits.as_ptr(), nr, cols, H) {
+                    Ok(()) => {}
+                    Err(_) => gemm(src, head, df.logits.as_ptr(), nr, cols, H, "lm_head")?,
+                }
             }
             _ => gemm(src, head, df.logits.as_ptr(), nr, cols, H, "lm_head")?,
         }
