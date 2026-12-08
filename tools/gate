@@ -332,6 +332,33 @@ class Gate:
                         detail_re=r"(\d+ drafts accepted)")
         self.kv_dtypes()
 
+    def kld(self, model, chunk, tag, extra, env=None):
+        """`nllcheck --kld-cmp` against a saved reference: (mean, p99, captured mass).
+
+        Truncated KL(p_ref || p_cand) over the reference's top-256 log-probabilities,
+        every 8th position, with the candidate evaluated at the reference's own
+        indices.  The captured mass is reported so the truncation is visible."""
+        rc, out = self.run(f"nllcheck kld {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
+                                                   "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True)
+        m = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
+        return rc, (float(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
+
+    def kld_bound(self, stage, name, floor, q):
+        """The KLD bar for a quantised checkpoint: the distribution shift may be at most
+        2x bf16's own chunk-size noise floor, and the reference's captured mass must stay
+        above 0.95 so the truncation cannot hide a large divergence.
+
+        Measured when this was set up (essay, 6144 positions): floor 2.7508e-2 mean /
+        2.4000e-1 p99, FP8 3.3854e-2 / 2.9528e-1 -- i.e. 1.23x the floor.
+
+        This is the metric that catches what argmax+NLL does not: #20 found
+        half-range-clipped FP8 and block-scaleless NVFP4 both passing argmax agreement
+        plus a mean-NLL shift."""
+        ok = q[0] <= 2.0 * floor[0] and q[2] >= 0.95
+        self.check(stage, name, ok,
+                   f"mean KLD {q[0]:.4e} (floor {floor[0]:.4e}, {q[0] / floor[0]:.2f}x), "
+                   f"p99 {q[1]:.4e} (floor {floor[1]:.4e}), captured mass {q[2]:.6f}")
+
     def nll_bound(self, stage, name, floor, q):
         """The quantisation bar (the FP8 checkpoint's): bf16's own noise floor -- the same text
         prefilled in 1024- instead of 2048-token chunks -- and at most 3 points of argmax
@@ -438,6 +465,18 @@ class Gate:
             self.check("fp8", "NLL vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")
         else:
             self.nll_bound("fp8", "NLL vs bf16", floor, q)
+
+        # The distribution-level bar (#20).  Argmax agreement plus a mean-NLL shift is
+        # coarse enough that known-bad builds pass it -- half-range-clipped FP8 and
+        # block-scaleless NVFP4 both do -- so KLD is the sharper gate for anything lossy.
+        kref = os.path.join(self.dir, "kld-bf16-2048.txt")
+        rk0, _ = self.kld(MODEL, 2048, "bf16 2048 ref", ["--kld-save", kref])
+        rk1, kfloor = self.kld(MODEL, 1024, "bf16 1024 (floor)", ["--kld-cmp", kref])
+        rk2, kq = self.kld(FP8_MODEL, 2048, "fp8 2048", ["--kld-cmp", kref])
+        if rk0 or rk1 or rk2 or not kfloor or not kq:
+            self.check("fp8", "KLD vs bf16", False, f"rc={rk0}/{rk1}/{rk2}")
+        else:
+            self.kld_bound("fp8", "KLD vs bf16", kfloor, kq)
         self.stage_exact("fp8", FP8_MODEL, "fp8_")
 
     # ---- perf -----------------------------------------------------------
