@@ -120,9 +120,13 @@ fn main() {
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
+            // `--dflash DIR` takes an argument.  Treating it as a bare flag made
+            // the loop's `i += 2` eat the NEXT flag pair, so
+            // `--dflash models/dflash2 --prefix-cache-gb 8` silently dropped the
+            // prefix store and under-reported the plan by its whole size.
             "--dflash" => {
                 dflash = true;
-                i += 1;
+                i += 2;
                 continue;
             }
             "--slots" => slots = args[i + 1].parse().unwrap(),
