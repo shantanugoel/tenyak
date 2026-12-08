@@ -1481,7 +1481,6 @@ impl Engine {
             }
         } else {
             let per = need.div_ceil(threads);
-            let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             std::thread::scope(|scope| {
                 let mut rest_out = &mut out[..];
                 let mut rest_bits = &bits[..];
@@ -1491,12 +1490,10 @@ impl Engine {
                     let (b_head, b_tail) = rest_bits.split_at(n);
                     rest_out = o_tail;
                     rest_bits = b_tail;
-                    let err_ref = &err;
                     scope.spawn(move || {
                         for (o, b) in o_head.iter_mut().zip(b_head.iter()) {
                             *o = bf16_to_f32(*b);
                         }
-                        let _ = err_ref;
                     });
                 }
             });
