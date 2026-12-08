@@ -631,12 +631,27 @@ heads x 128 dims x 2 is 5.5e11 FLOP per layer per chunk, which at 100 TFLOP/s is
 workspace traffic predicts the measurement to within 4%.
 
 So the fix is exactly what #33 said: stop materialising and re-reading
-`scores[T][max_groups]`. Slab-streaming (score a slab, fold it into a running
-per-query top-512, never write the full matrix) removes the 8.00 GiB/layer
-workspace and its 3-4 re-reads. At 512k that is ~1.1 s of the 1.42 s per chunk,
-so **~78% of the indexer and ~23% of prefill**.
+`scores[T][max_groups]`. The select reads the row in **3 histogram passes plus a
+collect** (`QSA_HIST_PASSES 3`, `tenyak_qsa.cu:1160`, and the collect at the end
+of `k_qsa_select`), so the current traffic is 1 write + 4 reads = 43.0 GB per
+layer per chunk at 512k.
 
-So #33 is reopened, and it is now the highest-value item on the roadmap.
+Slab-streaming (score a slab, fold it into a running per-query top-512, never
+write the full matrix) makes each slab written once and read once by the merge,
+plus a read+write of the running top-512 per slab:
+
+| slab size | slabs | slab traffic | merge traffic | total | reduction |
+|---|---|---|---|---|---|
+| 2,048 | 65 | 17.2 GB | 8.7 GB | 25.9 GB | 39.7% |
+| **4,096** | 33 | 17.2 GB | 4.4 GB | 21.6 GB | **49.7%** |
+| 16,384 | 9 | 17.2 GB | 1.2 GB | 18.4 GB | 57.2% |
+
+So slab-streaming removes **~50% of the indexer traffic, not the ~78% an earlier
+draft of this note claimed** — the merge's own top-512 traffic is not free. At
+512k that is the indexer 1423.9 -> ~710 ms and prefill 4751 -> ~4040 ms, so
+**~15% of prefill**, and it removes the 8.00 GiB/layer workspace entirely.
+
+#33 is reopened and is the highest-value item on the roadmap.
 
 ### #41's gating measurement passes: a concurrent O_DIRECT read costs nothing
 
