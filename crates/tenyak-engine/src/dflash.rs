@@ -122,6 +122,12 @@ pub struct DflashDraft {
     /// propose `</think>` / `<tool_call>` / `<|im_end|>` (issue #25).
     ctrl_v: DeviceBuf,
     ctrl_i: DeviceBuf,
+    /// Merge output.  `k_df_merge16` declares every pointer `__restrict__`, so
+    /// its output must not alias an input -- writing the merge back into
+    /// `ctrl_*` was undefined behaviour, benign only because a warp reads
+    /// before it writes.
+    mrg_v: DeviceBuf,
+    mrg_i: DeviceBuf,
     hp: DeviceBuf,
     out: DeviceBuf,
     ml: DeviceBuf,
@@ -367,6 +373,8 @@ impl DflashDraft {
             cand_i: dbuf(b * 16 * 4, "cand_i")?,
             ctrl_v: dbuf(b * 16 * 4, "ctrl_v")?,
             ctrl_i: dbuf(b * 16 * 4, "ctrl_i")?,
+            mrg_v: dbuf(b * 16 * 4, "mrg_v")?,
+            mrg_i: dbuf(b * 16 * 4, "mrg_i")?,
             hp: dbuf(b * RANK * 2, "hp")?,
             out: dbuf(b * 4, "out")?,
             ml: dbuf(MAX_BLOCK * 16 * NSPLIT * 2 * 4, "ml")?,
@@ -636,15 +644,18 @@ impl Engine {
             dk::topk16(s, df.logits.as_ptr(), nr, ctrl_cols, ctrl_cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.ctrl_v.as_ptr() as *mut f32, df.ctrl_i.as_ptr() as *mut i32)
                 .map_err(e("topk ctrl"))?;
             // merge into a scratch, then back into cand_v/cand_i
+            // `k_df_merge16` declares all six pointers `__restrict__`, so the
+            // output goes to `mrg_*`, never back into `ctrl_*` -- writing the
+            // merge into its own input was undefined behaviour.
             dk::merge16(s, df.cand_v.as_ptr(), df.cand_i.as_ptr(), df.ctrl_v.as_ptr(), df.ctrl_i.as_ptr(),
-                        df.ctrl_v.as_ptr() as *mut f32, df.ctrl_i.as_ptr() as *mut i32, nr)
+                        df.mrg_v.as_ptr() as *mut f32, df.mrg_i.as_ptr() as *mut i32, nr)
                 .map_err(e("merge16"))?;
             // the merge wrote into `ctrl_*` (it cannot alias its own inputs);
             // copy the result back over the candidate set the selector reads.
             crate::state::copy_device_to_device(
-                s, df.cand_v.as_ptr(), df.ctrl_v.as_ptr(), nr * 16 * 4).map_err(|c| format!("dflash draft copy ctrl_v: {c}"))?;
+                s, df.cand_v.as_ptr(), df.mrg_v.as_ptr(), nr * 16 * 4).map_err(|c| format!("dflash draft copy mrg_v: {c}"))?;
             crate::state::copy_device_to_device(
-                s, df.cand_i.as_ptr(), df.ctrl_i.as_ptr(), nr * 16 * 4).map_err(|c| format!("dflash draft copy ctrl_i: {c}"))?;
+                s, df.cand_i.as_ptr(), df.mrg_i.as_ptr(), nr * 16 * 4).map_err(|c| format!("dflash draft copy mrg_i: {c}"))?;
         }
         gemm_off(src, df.hproj, df.hp.as_ptr(), nr, RANK, H, "hproj")?;
         for j in 0..m {

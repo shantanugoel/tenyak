@@ -257,10 +257,27 @@ class Gate:
         self.expect("correct", "forwardcheck", [f"{T}/forwardcheck", M, "refdata/oracle/real-bf16"], r"^\d+ checks, all passed", real=True)
         self.expect("correct", "mtpcheck", [f"{T}/mtpcheck", M, "refdata/oracle/real-mtp"], r"^\d+ checks, all passed", real=True)
         self.expect("correct", "graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", real=True)
+        # The narrow MoE tile (TY_BM_NARROW_MAX_T, default 255) is the path
+        # every B=32..128 decode takes, and nothing above reaches it: SETS is
+        # 1x/2x/4x (T <= 4 -> the fused moe_decode), stage_fp8's nllcheck runs at
+        # --chunk 2048/1024 (T >= 256 -> the pipelined kernel), and moefp8check's
+        # grouped section forces TENYAK_MOE_PIPE_MIN_T=1 (BM = pipe_bm = 128).
+        # So moecheck at T=32 and T=128 is the only thing that executes it.
+        for t in (32, 128):
+            self.expect("correct", f"moecheck T={t} (narrow MoE tile)", [f"{T}/moecheck", M, "--t", str(t), "--bench", "1"],
+                        r"moecheck: PASS", real=True)
+        self.expect("correct", "detcheck T=200 (narrow MoE tile)", [f"{T}/detcheck", M, "--t", "200", "--runs", "1", "--nocap"],
+                    r"detcheck: DETERMINISTIC", real=True)
         self.expect("correct", "servecheck", [f"{T}/servecheck", M], r"servecheck: PASS", real=True)
         for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
             self.expect("correct", f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS",
                         env=env, real=True)
+            # TENYAK_DFLASH_FP8=1 quantises the drafter and the 64k lm_head slice
+            # and routes them through k_skinny_fp8.  It shipped a 4-stream crash
+            # that only ad-hoc measurement caught, so it gets its own row.
+            if d == "DFlash2":
+                self.expect("correct", "schedcheck spec DFlash2 FP8 drafter", [f"{T}/schedcheck", M, "--spec-only"],
+                            r"schedcheck: PASS", env={**env, "TENYAK_DFLASH_FP8": "1"}, real=True)
             self.expect("correct", f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env, real=True,
                         detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
             lp_args = ["--golden", "refdata/oracle/real-bf16"] if d == "MTP" else ["--spec-only"]
