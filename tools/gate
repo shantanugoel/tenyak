@@ -266,7 +266,9 @@ class Gate:
         for t in (32, 128):
             self.expect("correct", f"moecheck T={t} (narrow MoE tile)", [f"{T}/moecheck", M, "--t", str(t), "--bench", "1"],
                         r"moecheck: PASS", real=True)
-        self.expect("correct", "detcheck T=200 (narrow MoE tile)", [f"{T}/detcheck", M, "--t", "200", "--runs", "1", "--nocap"],
+        # --runs 1 only initialises `base`: the comparison branch never runs and
+        # `bad == 0` prints DETERMINISTIC unconditionally.  Two runs required.
+        self.expect("correct", "detcheck T=200 (narrow MoE tile)", [f"{T}/detcheck", M, "--t", "200", "--runs", "2", "--nocap"],
                     r"detcheck: DETERMINISTIC", real=True)
         self.expect("correct", "servecheck", [f"{T}/servecheck", M], r"servecheck: PASS", real=True)
         for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:

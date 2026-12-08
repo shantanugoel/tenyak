@@ -437,10 +437,14 @@ __global__ void k_df_topk_final(const float *__restrict__ pv, const int *__restr
 // needs no atomics.
 __global__ void k_df_merge16(const float *__restrict__ va, const int *__restrict__ ia,
                              const float *__restrict__ vb, const int *__restrict__ ib,
-                             float *__restrict__ ov, int *__restrict__ oi) {
+                             float *__restrict__ ov, int *__restrict__ oi, int rows) {
     int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int t = threadIdx.x & 31;
-    if (r >= gridDim.x * (blockDim.x / 32)) return;
+    // `rows` must be passed: the old guard compared r against
+    // gridDim.x * (blockDim.x / 32), which is exactly the number of warps
+    // launched, so it was never true and a 1-stream draft (rows = 7) ran an
+    // extra out-of-bounds warp.
+    if (r >= rows) return;
     const float *A = va + (size_t)r * DF_TOPK;
     const int *IA = ia + (size_t)r * DF_TOPK;
     const float *B = vb + (size_t)r * DF_TOPK;
@@ -460,13 +464,31 @@ __global__ void k_df_merge16(const float *__restrict__ va, const int *__restrict
     }
 }
 
+// `k_df_topk16` reports column indices relative to the slice it was given, so
+// the control-token topk returns 0..275, not real token ids.  Merging those
+// against cand_i (0..vocab) made `<|im_end|>` arrive as id 2 with its own
+// logit, and made the two id sets overlap, breaking df_better's strict total
+// order.  Rebase them to [CTRL_FIRST, vocab) before the merge.
+__global__ void k_df_add_offset(int *ix, int n, int off) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) ix[i] += off;
+}
+
+extern "C" int ty_df_add_offset(void *ix, int n, int off, void *stream) {
+    if (n <= 0) return 0;
+    int th = 128, bl = (n + th - 1) / th;
+    k_df_add_offset<<<bl, th, 0, (cudaStream_t)stream>>>((int *)ix, n, off);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
 extern "C" int ty_df_merge16(const void *va, const void *ia, const void *vb, const void *ib,
                              void *out_v, void *out_i, int rows, void *stream) {
     int warps_per_block = 8;
     int blocks = (rows + warps_per_block - 1) / warps_per_block;
     k_df_merge16<<<blocks, warps_per_block * 32, 0, (cudaStream_t)stream>>>(
         (const float *)va, (const int *)ia, (const float *)vb, (const int *)ib,
-        (float *)out_v, (int *)out_i);
+        (float *)out_v, (int *)out_i, rows);
     TY_CHECK(cudaGetLastError());
     return 0;
 }

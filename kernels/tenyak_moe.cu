@@ -1206,8 +1206,13 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     // tiles and the Poisson spread in the counts leaves ~12.5% padded rows; a
     // 64-row tile halves the padding but doubles the tiles.  Which wins is a
     // measurement, so the default stays at 128.
-    const char *pb = getenv("TENYAK_MOE_PIPE_BM");
-    const int pipe_bm = (pb && atoi(pb) == 64) ? 64 : TP_BM;
+    // `k_moe_gemm_pipe` hardcodes `#define TP_BM 128`, so a smaller tile here
+    // only changed the sort and the tile count while the kernel still walked
+    // 128-row blocks -- half-padded, twice as many.  There is no way to honour
+    // a smaller tile without templating the kernel, so the knob is gone rather
+    // than left as a footgun.  This also invalidates #29's "BM=64 is 12.4%
+    // slower": that A/B ran through this path.
+    const int pipe_bm = TP_BM;
     // The narrow tile exists for decode-sized calls, where a 64-row tile is
     // almost entirely padding (at T=32 each expert holds ~1 routed pair).  It
     // used to be capped at T <= 8, which left 9..255 rows on the 64-row tile.

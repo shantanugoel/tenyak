@@ -188,7 +188,14 @@ fn e4m3_rn(x: f32) -> u8 {
         }
         return sign | ((e as u8) << 3);
     }
-    sign | ((e as u8) << 3) | (m as u8)
+    let code = sign | ((e as u8) << 3) | (m as u8);
+    // E4M3FN reserves 0x7f/0xff (e=15, m=7) for NaN.  a in [480, 496) gives
+    // e=15, m=7 exactly and fell through both guards above, so a value that
+    // is perfectly finite round-tripped to NaN.  Saturate to 448 instead.
+    if (code & 0x7f) == 0x7f {
+        return sign | 0x7e;
+    }
+    code
 }
 
 /// `(offset, own byte length)` of the drafter's GEMM weights, from their
@@ -643,6 +650,12 @@ impl Engine {
             gemm(src, head_ctrl, df.logits.as_ptr(), nr, ctrl_cols, H, "lm_head ctrl")?;
             dk::topk16(s, df.logits.as_ptr(), nr, ctrl_cols, ctrl_cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.ctrl_v.as_ptr() as *mut f32, df.ctrl_i.as_ptr() as *mut i32)
                 .map_err(e("topk ctrl"))?;
+            // `topk16` reports slice-relative columns (0..275).  Rebase them to
+            // real token ids before the merge: otherwise `<|im_end|>` arrives as
+            // id 2 with its own logit, and the two id sets overlap, so
+            // `df_better` is not a strict total order.
+            dk::add_offset(s, df.ctrl_i.as_ptr() as *mut i32, nr * 16, CTRL_FIRST as i32)
+                .map_err(e("topk ctrl rebase"))?;
             // merge into a scratch, then back into cand_v/cand_i
             // `k_df_merge16` declares all six pointers `__restrict__`, so the
             // output goes to `mrg_*`, never back into `ctrl_*` -- writing the
@@ -650,8 +663,7 @@ impl Engine {
             dk::merge16(s, df.cand_v.as_ptr(), df.cand_i.as_ptr(), df.ctrl_v.as_ptr(), df.ctrl_i.as_ptr(),
                         df.mrg_v.as_ptr() as *mut f32, df.mrg_i.as_ptr() as *mut i32, nr)
                 .map_err(e("merge16"))?;
-            // the merge wrote into `ctrl_*` (it cannot alias its own inputs);
-            // copy the result back over the candidate set the selector reads.
+            // copy the merged result over the candidate set the selector reads.
             crate::state::copy_device_to_device(
                 s, df.cand_v.as_ptr(), df.mrg_v.as_ptr(), nr * 16 * 4).map_err(|c| format!("dflash draft copy mrg_v: {c}"))?;
             crate::state::copy_device_to_device(
