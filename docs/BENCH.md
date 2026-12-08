@@ -641,9 +641,12 @@ right, and my 128k measurement was simply the wrong context to judge it at.
 
 The 1M run confirms it from the outside: FP8 at 1M prefills 1,048,576 tokens in
 395.3 s (2,652.6 tok/s), and **the chunk time grows 3032 -> 9117 ms, 3.01x over
-the context**. If every chunk cost the first chunk's 3032 ms the prefill would be
-194 s; the measured 395 s means **~51% of the 1M prefill is context-dependent
-growth**, which is the indexer's O(chunk x context) term.
+the context**. The 1M stage profile measures the cause directly rather than
+inferring it: **the indexer is 47.6% of prefill at 1M** (2951.1 ms/call),
+against 30.0% at 512k and 9.5% at 128k. The cross-check: 1M mean chunk
+395.3/64 = 6176.6 ms minus 2 x 1423.9 (avg visible groups double) = 3328.8 ms
+non-indexer, against 512k's 4751 - 1423.9 = 3327.1 ms — a 0.05% match from
+independent runs.
 
 ### The corrected attribution (6 passes, average visible groups)
 
