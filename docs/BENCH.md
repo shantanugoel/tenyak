@@ -758,31 +758,47 @@ With the corrected model (6 passes + pooled keys, avg_cg):
 **42%, not the ~78% or ~50% earlier drafts claimed.** The pooled-key scan is
 untouched, and the merge's own traffic is not free.
 
-### The tie-break decides a selection for **every** query (#33)
+### The tie-break decides a selection for **0.01-0.02%** of rows, not every one (#33)
 
-`k_qsa_select`'s tie-break is traversal-order (`(warp, lane, iteration)`,
-`:1249-1262`), not lowest-index. Whether that matters depends on how often a tie
-sits exactly at the k boundary, which `tiecount` measures
-(`TENYAK_QSA_TIE_COUNT=1`, counters in the collect phase):
+`k_qsa_select`'s tie-break is traversal-order (`(warp, lane, iteration)`), not
+lowest-index. Whether that matters depends on how often more groups tie at the
+threshold than the tie-break takes.
 
-| context | queries | ties reach k | ties selected |
-|---|---|---|---|
-| 65,536 | 655,330 | **655,330 (100.0000%)** | 655,495 (1.00 per query) |
-| 8,192 | — | 100% | 1.00 per query |
+**The first measurement of this was wrong.** It counted `need > 0`, which is a
+tautology: the radix search maintains `above < k_sel`, so `need = k_sel - above >= 1`
+for every row with `k_sel > 0`, by construction. The counter therefore reported
+100% for a quantity that cannot be anything else. The real metric is
+`n_eq > need`, where `n_eq` is the block sum of the per-lane tie counts — more
+groups sit at the threshold than the rule takes, so the rule decides which one
+survives.
 
-**Every query has a tie at the k boundary, and exactly one tied group is
-selected.** The 512th and 513th largest keys are equal for every query, so the
-tie-break is not a rare corner case — it decides one of the 512 selected groups
-every single time.
+Measured with the corrected counter (`TENYAK_QSA_TIE_COUNT=1`):
 
-That makes #33's constraint hard: a slab-streaming merge that used lowest-index
-would pick a **different group** for every query, and the selected groups are
-which 2048 positions attention sees, so the output would change. The merge must
-reproduce the existing traversal order exactly, or it is not a lossless change.
+| context | rows | `n_eq > need` | mean `n_eq` | mean `need` |
+|---|---|---|---|---|
+| 8,192 | 81,890 | **8 (0.0098%)** | 1.0002 | 1.0001 |
+| 65,536 | 655,330 | **153 (0.0233%)** | 1.0005 | 1.0003 |
 
-It also means the "exact bucket pruning" idea is constrained the same way: any
-pruning that changes which tied group survives changes the output, even when
-the pruned scores are numerically identical.
+**Almost every row has exactly one group at the threshold and takes exactly
+one** — the rule has nothing to decide. Only 0.01-0.02% of rows have a genuine
+contest.
+
+## So a lowest-index merge is *nearly* free, and exactly free with a fallback
+
+`TENYAK_QSA_TIE_LOWEST=1` switches the collect phase to ascending group order.
+`detcheck --t 200` under it is **cross-process identical** to the default — the
+affected rows are too rare to show up at T=200, which is consistent with 0.01%.
+
+The exact construction, which needs no re-baselining:
+
+1. Merge per-slab top-512s (the merged 512th key *is* the global threshold) and
+   accumulate `n_eq`.
+2. For the ~0.02% of rows where `n_eq > need`, re-run today's traversal-order
+   select for that row only.
+
+That is **exact by construction** — the merge never decides a tie, and the rows
+where a tie is decided get the existing rule. And it keeps the modelled traffic,
+because the fallback runs on a handful of rows.
 
 ### And a constraint the earlier note got wrong: the tie-break is column-major
 

@@ -33,10 +33,12 @@ fn main() {
     }
     let mut st = [0u64; 4];
     kernels::qsa_tie_stats(&mut st).expect("tie stats");
-    let (q, tk, ts) = (st[0], st[1], st[2]);
-    println!("queries            {q}");
-    println!("ties reach k       {tk}  ({:.4}%)", 100.0 * tk as f64 / q.max(1) as f64);
-    println!("ties selected      {ts}  ({:.2} per query)", ts as f64 / q.max(1) as f64);
+    // [queries, queries where n_eq > need, sum n_eq, sum need]
+    let (q, tk, neq, need) = (st[0], st[1], st[2], st[3]);
+    println!("queries                     {q}");
+    println!("rows where n_eq > need      {tk}  ({:.6}%)", 100.0 * tk as f64 / q.max(1) as f64);
+    println!("mean n_eq (groups at v)     {:.4}", neq as f64 / q.max(1) as f64);
+    println!("mean need (ties taken)      {:.4}", need as f64 / q.max(1) as f64);
     if tk == 0 {
         println!("\nNo query has a tie at the threshold, so the tie-break never decides a");
         println!("selection and a lowest-index merge would be bit-identical.");

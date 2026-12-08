@@ -1162,6 +1162,7 @@ __device__ __forceinline__ int block_max_int(int v, int *sw, int nwarps, int tid
 // Verification-only counters for #33's tie-break question (TENYAK_QSA_TIE_COUNT=1).
 __device__ unsigned long long g_qsa_tie_stats[4];
 __device__ int g_qsa_tie_on = 0;
+__device__ int g_qsa_tie_lowest = 0;
 static int qsa_tie_count = -1;
 
 __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict__ pos,
@@ -1255,28 +1256,64 @@ __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict
         // traversal-order, not lowest-index, so a slab merge that used
         // lowest-index would pick a different set -- this counts how often that
         // would matter.
-        if (g_qsa_tie_on && tid == 0) {
-            atomicAdd(&g_qsa_tie_stats[0], 1ull);
-            if (need > 0) atomicAdd(&g_qsa_tie_stats[1], 1ull);
-            atomicAdd(&g_qsa_tie_stats[2], (unsigned long long)need);
-        }
         int tie_local = 0;
         for (int g = lo + lane; g < hi; g += 32) tie_local += (fkey(srow[g]) == v) ? 1 : 0;
         const int tie_base = block_excl_scan(tie_local, scan, tid, nthreads);
+        // `need > 0` is a tautology -- the radix search maintains `above < k_sel`,
+        // so `need >= 1` for every row with `k_sel > 0`.  The quantity that
+        // answers the question is `n_eq > need`: more groups tie at the
+        // threshold than the tie-break takes, so the rule decides which one
+        // survives.  `block_sum_int` contains `__syncthreads()`, so it must run
+        // on every thread -- calling it under `tid == 0` is a divergent barrier
+        // and deadlocks.
+        const int n_eq = block_sum_int(tie_local, sw, nwarps, tid, lane, warp);
+        if (g_qsa_tie_on && tid == 0) {
+            atomicAdd(&g_qsa_tie_stats[0], 1ull);
+            if (n_eq > need) atomicAdd(&g_qsa_tie_stats[1], 1ull);
+            atomicAdd(&g_qsa_tie_stats[2], (unsigned long long)n_eq);
+            atomicAdd(&g_qsa_tie_stats[3], (unsigned long long)need);
+        }
+
 
         if (tid == 0) *cnt = 0;
         __syncthreads();
 
         int written = 0;
-        for (int g = lo + lane; g < hi; g += 32) {
-            const unsigned key = fkey(srow[g]);
-            if (key > v) {
-                const int q = atomicAdd(cnt, 1);
-                pairs[q] = ((unsigned long long)(~key) << 32) | (unsigned)g;
-            } else if (key == v && tie_base + written < need) {
-                pairs[c_gt + tie_base + written] =
-                    ((unsigned long long)(~key) << 32) | (unsigned)g;
-                ++written;
+        if (g_qsa_tie_lowest) {
+            // Verification variant (TENYAK_QSA_TIE_LOWEST=1): take the `need`
+            // ties in **ascending group order** instead of the default
+            // (warp, lane, iteration) order.  Same scores, same threshold --
+            // only which tied group survives changes.  Comparing outputs under
+            // the two rules is what decides whether a slab merge may use
+            // lowest-index.
+            for (int g = lo; g < hi; ++g) {
+                if (written >= need) break;
+                const unsigned key = fkey(srow[g]);
+                if (key == v) {
+                    pairs[c_gt + written] =
+                        ((unsigned long long)(~key) << 32) | (unsigned)g;
+                    ++written;
+                }
+            }
+            // the strictly-greater entries are unchanged
+            for (int g = lo + lane; g < hi; g += 32) {
+                const unsigned key = fkey(srow[g]);
+                if (key > v) {
+                    const int q = atomicAdd(cnt, 1);
+                    pairs[q] = ((unsigned long long)(~key) << 32) | (unsigned)g;
+                }
+            }
+        } else {
+            for (int g = lo + lane; g < hi; g += 32) {
+                const unsigned key = fkey(srow[g]);
+                if (key > v) {
+                    const int q = atomicAdd(cnt, 1);
+                    pairs[q] = ((unsigned long long)(~key) << 32) | (unsigned)g;
+                } else if (key == v && tie_base + written < need) {
+                    pairs[c_gt + tie_base + written] =
+                        ((unsigned long long)(~key) << 32) | (unsigned)g;
+                    ++written;
+                }
             }
         }
         __syncthreads();
@@ -1493,6 +1530,9 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
                                int rotary_dim, int budget, int compress_ratio, float eps,
                                void *stream) {
     if (qsa_tie_count < 0) {
+        const char *el = getenv("TENYAK_QSA_TIE_LOWEST");
+        int lowest = (el && atoi(el) != 0) ? 1 : 0;
+        TY_CHECK(cudaMemcpyToSymbol(g_qsa_tie_lowest, &lowest, sizeof(lowest)));
         const char *e2 = getenv("TENYAK_QSA_TIE_COUNT");
         qsa_tie_count = (e2 && atoi(e2) != 0) ? 1 : 0;
         if (qsa_tie_count) {
