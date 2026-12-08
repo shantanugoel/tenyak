@@ -572,6 +572,33 @@ tokens" is **conservative** — real prose reaches the same footprint at a lower
 token count than the model says, so the n-gram table is less of a constraint
 than the table suggests.
 
+### The QSA indexer is 30% of prefill at 512k — #33 was closed on the wrong context
+
+FP8 at 512k, `TENYAK_GPUPROF=1`, 32 chunks of 16384:
+
+| stage | ms/call | share |
+|---|---|---|
+| **qsa indexer** | **1423.9** | **30.0%** |
+| moe | 1200.5 | 25.3% |
+| deltanet | 896.5 | 18.9% |
+| qsa attention | 440.8 | 9.3% |
+| hyper-conn | 317.1 | 6.7% |
+| hc-post | 219.9 | 4.6% |
+| other | 203.5 | 4.3% |
+
+**The indexer is the single largest prefill stage at 512k.** At 128k it was 9.5%,
+which is what #33 was closed on — the 3.9 s/chunk figure the issue quoted was
+right, and my 128k measurement was simply the wrong context to judge it at.
+
+The 1M run confirms it from the outside: FP8 at 1M prefills 1,048,576 tokens in
+395.3 s (2,652.6 tok/s), and **the chunk time grows 3032 -> 9117 ms, 3.01x over
+the context**. If every chunk cost the first chunk's 3032 ms the prefill would be
+194 s; the measured 395 s means **~51% of the 1M prefill is context-dependent
+growth**, which is the indexer's O(chunk x context) term.
+
+So #33 is reopened: at 1M it is worth roughly half the prefill, not the 1.4%
+measured at 128k.
+
 ### #41's gating measurement passes: a concurrent O_DIRECT read costs nothing
 
 The disk-backed prefix store's first question was whether a restore's NVMe reads
