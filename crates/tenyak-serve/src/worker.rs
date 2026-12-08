@@ -786,7 +786,10 @@ mod tests {
         // `stats.waiting` -- `/health`'s `waiting_requests` -- and
         // `sched.waiting_choices()` to `stats.waiting_choices`; with
         // `sched.running()` in `stats.running` they obey
-        // waiting + waiting_choices + running == active.
+        // waiting + waiting_choices + running == active.  (`stats.active` is
+        // not written by `publish()`: the worker maintains it from its own
+        // `active.len()`, so storing it here only pins the identity, it does
+        // not exercise the publish path.)
         let (slots, running, health_waiting, waiting_choices, limit) = (4usize, 2usize, 4usize, 3usize, 2usize);
         let stats = WorkerStats::new(256);
         stats.running.store(running, Ordering::Relaxed);

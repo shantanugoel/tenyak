@@ -571,7 +571,10 @@ impl Smoke {
             self.step(label);
             n += 1;
         }
-        self.check(label);
+        // `step` already checked; only check again when nothing was stepped
+        if n == 0 {
+            self.check(label);
+        }
     }
 }
 
@@ -600,7 +603,7 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
 
     // token ids below 4 are BOS (0), EOS (1), image (2) and video (3)
     let smoke_prompt = |seed: usize, len: usize| -> Vec<u32> {
-        let span = (vocab - 4).max(1);
+        let span = vocab.saturating_sub(4).max(1);
         (0..len).map(|i| (4 + (seed * 37 + i * 13) % span) as u32).collect()
     };
     let join = |a: Vec<u32>, b: Vec<u32>| -> Vec<u32> {
