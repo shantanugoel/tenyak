@@ -6,7 +6,7 @@
 //!
 //! Run with:
 //!   ./target/release/memplan models/qwen4-35b-a3b [--slots 8] [--len 32768] [--tokens 2048]
-//!       [--prefix-checkpoints 4] [--dflash] [--kv-cache-gb G] [--seq N]
+//!       [--prefix-checkpoints 4] [--dflash [DIR]] [--kv-cache-gb G] [--seq N]
 //!       [--kv-cache-dtype bf16|fp8|nvfp4] [--prefix-cache-gb G]
 //!
 //! `--kv-cache-gb G` plans a pooled KV cache (`tenyak-serve --kv-cache-gb`):
@@ -60,16 +60,17 @@ fn forward_workspaces(tc: &tenyak_model::TextConfig, max_tokens: usize, slots: u
 /// `load` uploads a *repacked* buffer (the file plus a duplicate `kv_all`), so
 /// the file size alone under-counts by ~0.5 GiB.  The engine reads the drafter
 /// directory from `TENYAK_DFLASH`; fall back to a sibling `dflash2`.
-fn dflash_bytes(model_dir: &Path, max_rows: usize, slots: usize) -> u64 {
+fn dflash_bytes(dflash_dir: &Path, max_rows: usize, slots: usize) -> u64 {
     const NL: u64 = 5;
     const NTAP: u64 = 5;
     const WINDOW: u64 = 2048;
     const RING: u64 = WINDOW + 64;
     const KVROW: u64 = 512;
     const H: u64 = 2048;
-    let dir = std::env::var("TENYAK_DFLASH")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| model_dir.parent().map(|p| p.join("dflash2")).unwrap_or_default());
+    // The caller resolves the directory: `--dflash DIR` when given, else
+    // `TENYAK_DFLASH`, else `<model_dir>/../dflash2`.  Resolving it here from
+    // the environment alone silently ignored the flag's argument.
+    let dir = dflash_dir.to_path_buf();
     let mut file = 0u64;
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
@@ -117,30 +118,76 @@ fn main() {
     let mut seq = 4096usize;
     let mut dtype = KvDtype::Bf16;
     let mut store_gb = 0.0f64;
+    // Every flag below takes exactly one value.  The old loop did `i += 2`
+    // unconditionally and `_ => {}` for anything unrecognised, so a typo or a
+    // flag with a different arity silently swallowed the next flag *and* its
+    // value -- `--dflash DIR --prefix-cache-gb 8` planned without the prefix
+    // store.  Parse explicitly, bounds-check, and reject anything unknown.
+    let mut dflash_dir: Option<std::path::PathBuf> = None;
     let mut i = 2;
     while i < args.len() {
-        match args[i].as_str() {
-            // `--dflash DIR` takes an argument.  Treating it as a bare flag made
-            // the loop's `i += 2` eat the NEXT flag pair, so
-            // `--dflash models/dflash2 --prefix-cache-gb 8` silently dropped the
-            // prefix store and under-reported the plan by its whole size.
-            "--dflash" => {
-                dflash = true;
+        let flag = args[i].as_str();
+        // `--dflash` accepts an optional directory.  A following token that
+        // starts with `--` is the next flag, so treat that form as bare.
+        if flag == "--dflash" {
+            dflash = true;
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                dflash_dir = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 2;
-                continue;
+            } else {
+                i += 1;
             }
-            "--slots" => slots = args[i + 1].parse().unwrap(),
-            "--len" => max_len = args[i + 1].parse().unwrap(),
-            "--tokens" => max_tokens = args[i + 1].parse().unwrap(),
-            "--prefix-checkpoints" => checkpoints = args[i + 1].parse().unwrap(),
-            "--kv-cache-gb" => kv_gb = Some(args[i + 1].parse().unwrap()),
-            "--seq" => seq = args[i + 1].parse().unwrap(),
-            "--kv-cache-dtype" => dtype = KvDtype::parse(&args[i + 1]).unwrap(),
-            "--prefix-cache-gb" => store_gb = args[i + 1].parse().unwrap(),
-            _ => {}
+            continue;
+        }
+        let value = args.get(i + 1).unwrap_or_else(|| {
+            eprintln!("memplan: {flag} needs a value");
+            std::process::exit(2);
+        });
+        match flag {
+            "--slots" => slots = value.parse().unwrap(),
+            "--len" => max_len = value.parse().unwrap(),
+            "--tokens" | "--row-budget" => max_tokens = value.parse().unwrap(),
+            "--prefix-checkpoints" => checkpoints = value.parse().unwrap(),
+            "--kv-cache-gb" => kv_gb = Some(value.parse().unwrap()),
+            "--seq" => seq = value.parse().unwrap(),
+            "--kv-cache-dtype" => dtype = KvDtype::parse(value).unwrap(),
+            "--prefix-cache-gb" => store_gb = value.parse().unwrap(),
+            other => {
+                eprintln!("memplan: unknown argument {other}");
+                std::process::exit(2);
+            }
         }
         i += 2;
     }
+    // The drafter's directory: the flag's argument if given, else the
+    // environment, else the sibling `dflash2` of the checkpoint.  Resolving it
+    // from the environment alone silently ignored the flag's argument.
+    let dflash_path = dflash_dir
+        .or_else(|| std::env::var("TENYAK_DFLASH").ok().map(std::path::PathBuf::from))
+        .unwrap_or_else(|| {
+            model_dir
+                .parent()
+                .map(|p| p.join("dflash2"))
+                .unwrap_or_default()
+        });
+
+    // One MTP decision, used for the KV rows, the workspace AND the weights.
+    // `mtp_head_wanted()` in tenyak-model reads the environment only, so it
+    // cannot see `--dflash`, and `warmable_bytes()` calls it internally -- which
+    // is why an earlier version dropped head_kv/mtp_ws but still counted the
+    // head's weights.
+    // `tenyak-serve` has no `--dflash` flag; it reads `TENYAK_DFLASH` from the
+    // environment (worker.rs).  So a plan must treat the env var as enabling the
+    // drafter exactly as the flag does -- otherwise `TENYAK_DFLASH=... memplan M`
+    // omits the drafter's 1.24 GiB and its ring-sized prefix snapshots.
+    if std::env::var("TENYAK_DFLASH").is_ok() {
+        dflash = true;
+    }
+    let mtp_wanted = match std::env::var("TENYAK_MTP") {
+        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => !dflash,
+    };
 
     let cfg = Config::load(model_dir).expect("config");
     let tc = &cfg.text_config;
@@ -164,7 +211,19 @@ fn main() {
     let (weight_bytes, ngram_bytes, ngram_row_bytes) = match ModelStore::open(model_dir) {
         Ok(s) => {
             let row = s.ngram.as_ref().map(|t| t.row_bytes as u64);
-            (s.warmable_bytes(), s.ngram_bytes(), row)
+            // `warmable_bytes()` decides MTP from the environment alone, so it
+            // would count the head's weights even on a `--dflash` plan.  Filter
+            // with the decision above instead.
+            (
+                s.infos()
+                    .iter()
+                    .filter(|i| !i.is_ngram())
+                    .filter(|i| mtp_wanted || !i.name.starts_with("mtp."))
+                    .map(|i| i.nbytes as u64)
+                    .sum::<u64>(),
+                s.ngram_bytes(),
+                row,
+            )
         }
         Err(e) => {
             println!("(weights not fully present: {e})");
@@ -191,12 +250,12 @@ fn main() {
     // even for a `--dflash` run where the engine skips it: 4.12 GiB of KV plus
     // a 0.53 GiB workspace at 4 x 524288.  Decide from the flag, and still let
     // an explicit TENYAK_MTP override win.
-    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0
-        && match std::env::var("TENYAK_MTP") {
-            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
-            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-            _ => !dflash,
-        };
+    // One decision, used for the KV rows, the workspace AND the weights.
+    // `mtp_head_wanted()` in tenyak-model reads the environment only, so it
+    // cannot see `--dflash`, and `warmable_bytes()` calls it internally -- which
+    // is why an earlier version dropped head_kv/mtp_ws but still counted the
+    // MTP weights.
+    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0 && mtp_wanted;
     // the prefix store: a conversation of `seq` tokens is stored with its
     // rows (KV, pooled keys, the head's) and three running-state copies (its
     // live end, prompt end and prompt tail), each rounded up to the store's
@@ -324,7 +383,7 @@ fn main() {
     let rope = (2 * max_len * 64 * 4) as u64;
     // The speculative rollback snapshot buffer: one segment per slot's state.
     let snap_buf = state.snapshot_bytes(0).max(4).next_multiple_of(256) as u64;
-    let drafter = if dflash { dflash_bytes(model_dir, max_tokens, slots) } else { 0 };
+    let drafter = if dflash { dflash_bytes(&dflash_path, max_tokens, slots) } else { 0 };
     let used = weight_bytes
         + state.device_bytes() as u64
         + head_kv
