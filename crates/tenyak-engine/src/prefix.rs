@@ -801,31 +801,15 @@ impl PrefixCache {
                 let stored = if lost > 0 || from != slot { self.spill(engine, slot, None) } else { true };
                 lost_tokens = self.note_lost(lost, stored);
                 engine.claim_sequence(slot, SlotReset::Keep)?;
-                if from != slot {
-                    engine.copy_prefix_parts(from, slot, r, head_rows, self.fault.copy())?;
-                    // the slot now holds `from`'s rows [0, r), and with them
-                    // the snapshots taken against them (and where those rows
-                    // came from in the prefix store)
-                    self.unhold(slot, 0);
-                    self.entries[slot].origin = self.entries[from].origin.map(|(u, o)| (u, o.min(r)));
-                    for s in self.snaps.iter_mut() {
-                        if s.holders[from] && s.pos <= r {
-                            s.holders[slot] = true;
-                        }
+                let (kind, head_next) = match self.resume_snap(engine, slot, from, r, head_rows, uid, prompt) {
+                    Ok(got) => got,
+                    Err(e) => {
+                        self.forget(slot);
+                        engine.free_sequence(slot);
+                        return Err(e);
                     }
-                    // (the prompt agrees with every holder's tokens up to r)
-                    let tokens = prompt[..r].to_vec();
-                    let calls: Vec<usize> = self.entries[from].calls.iter().copied().filter(|&c| c <= r).collect();
-                    let e = &mut self.entries[slot];
-                    e.tokens = tokens;
-                    e.calls = calls;
-                    self.stats.copies += 1;
-                    self.stats.copied_tokens += r as u64;
-                }
-                let i = self.snaps.iter().position(|s| s.uid == uid).expect("the snapshot a hit restores is held");
-                self.restore(engine, slot, i)?;
-                let s = &self.snaps[i];
-                (slot, from, s.kind, s.head_next)
+                };
+                (slot, from, kind, head_next)
             }
             Point::Store(ei, k) => {
                 // a free slot: an empty one, else the least recently used
@@ -896,6 +880,49 @@ impl PrefixCache {
         })
     }
 
+    /// Copy positional rows (when `from != slot`) and restore snapshot `uid`
+    /// into already-claimed `slot`.  Caller must call [`Self::forget`] and
+    /// [`Engine::free_sequence`] on error.
+    #[allow(clippy::too_many_arguments)]
+    fn resume_snap(
+        &mut self,
+        engine: &mut Engine,
+        slot: usize,
+        from: usize,
+        r: usize,
+        head_rows: usize,
+        uid: u64,
+        prompt: &[u32],
+    ) -> Result<(CachePoint, Option<u32>), String> {
+        if from != slot {
+            engine.copy_prefix_parts(from, slot, r, head_rows, self.fault.copy())?;
+            // the slot now holds `from`'s rows [0, r), and with them
+            // the snapshots taken against them (and where those rows
+            // came from in the prefix store)
+            self.unhold(slot, 0);
+            self.entries[slot].origin = self.entries[from].origin.map(|(u, o)| (u, o.min(r)));
+            for s in self.snaps.iter_mut() {
+                if s.holders[from] && s.pos <= r {
+                    s.holders[slot] = true;
+                }
+            }
+            // (the prompt agrees with every holder's tokens up to r)
+            let tokens = prompt[..r].to_vec();
+            let calls: Vec<usize> = self.entries[from].calls.iter().copied().filter(|&c| c <= r).collect();
+            let e = &mut self.entries[slot];
+            e.tokens = tokens;
+            e.calls = calls;
+        }
+        let i = self.snaps.iter().position(|s| s.uid == uid).expect("the snapshot a hit restores is held");
+        self.restore(engine, slot, i)?;
+        if from != slot {
+            self.stats.copies += 1;
+            self.stats.copied_tokens += r as u64;
+        }
+        let s = &self.snaps[i];
+        Ok((s.kind, s.head_next))
+    }
+
     /// `lost` cached tokens of a slot are gone unless the store kept them
     /// (`stored`): count what was not kept, for `/health`, `/metrics` and
     /// the log, and return it (`Admission::lost`).
@@ -957,9 +984,21 @@ impl PrefixCache {
         if engine.state.paged && engine.kv_rows(slot) < len {
             return false;
         }
-        let (tokens, calls, head_next, origin) = (e.tokens.clone(), e.calls.clone(), e.head_next, e.origin);
         let mtp_rows = engine.mtp.as_ref().map_or(0, |m| m.rows[slot]);
         let head_rows = mtp_rows.min(len);
+        // the live end and its rows must fit without evicting `protect`:
+        // checked before anything is taken out of the entry it came from, so
+        // a save that could only fail leaves that entry and every other one
+        // exactly as they were
+        if !self.store.as_ref().expect("a store").can_save(engine, len, head_rows, protect) {
+            self.store.as_mut().expect("a store").note_skipped();
+            if self.log {
+                eprintln!("[tenyak] prefix store: slot {slot} ({len} tokens) does not fit the store; not stored");
+            }
+            return false;
+        }
+        let e = &self.entries[slot];
+        let (tokens, calls, head_next, origin) = (e.tokens.clone(), e.calls.clone(), e.head_next, e.origin);
         self.clock += 1;
         let clock = self.clock;
         let live = NewPoint {

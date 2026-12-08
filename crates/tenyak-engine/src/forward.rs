@@ -1073,13 +1073,21 @@ impl Engine {
         // a pooled KV cache: a new sequence starts with at most the first
         // page of each buffer and layer (what a free slot keeps, see
         // `kvpool`); the forward maps the rest as it writes
-        self.kv_release(slot, Some(0))?;
-        self.state.reset_slot(slot)?;
-        // The MTP head keeps its own rows, indexer groups and row counter, so
-        // it has to be cleared with the trunk's state or a reused slot would
-        // inherit the previous sequence's draft rows.
-        if let Some(mtp) = self.mtp.as_mut() {
-            mtp.reset_slot(slot)?;
+        let res: Result<(), String> = (|| {
+            self.kv_release(slot, Some(0))?;
+            self.state.reset_slot(slot)?;
+            // The MTP head keeps its own rows, indexer groups and row counter, so
+            // it has to be cleared with the trunk's state or a reused slot would
+            // inherit the previous sequence's draft rows.
+            if let Some(mtp) = self.mtp.as_mut() {
+                mtp.reset_slot(slot)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            // the slot was taken: give it back, or it is never reusable
+            self.state.free_slot(slot);
+            return Err(e);
         }
         self.last_rows[slot] = 0;
         Ok(slot)
@@ -1098,20 +1106,27 @@ impl Engine {
             return Err(format!("slot {slot} out of range {}", self.state.slots));
         }
         self.state.claim_slot(slot, self.eos(), reset == SlotReset::Keep)?;
-        match reset {
-            SlotReset::All => {
+        let res: Result<(), String> = match reset {
+            SlotReset::All => (|| {
                 self.state.reset_slot(slot)?;
                 if let Some(mtp) = self.mtp.as_mut() {
                     mtp.reset_slot(slot)?;
                 }
-            }
-            SlotReset::State => {
+                Ok(())
+            })(),
+            SlotReset::State => (|| {
                 self.state.reset_slot_state(slot)?;
                 if let Some(mtp) = self.mtp.as_mut() {
                     mtp.reset_slot_state(slot)?;
                 }
-            }
+                Ok(())
+            })(),
             SlotReset::Keep => return Ok(()),
+        };
+        if let Err(e) = res {
+            // the slot was taken: give it back, or it is never reusable
+            self.state.free_slot(slot);
+            return Err(e);
         }
         self.mrope_spans[slot].clear();
         self.last_rows[slot] = 0;

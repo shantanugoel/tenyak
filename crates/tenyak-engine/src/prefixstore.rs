@@ -81,6 +81,16 @@ fn blob_bytes(b: &Blob) -> usize {
     b.ext.iter().map(|&(_, len)| len).sum()
 }
 
+/// Blocks a blob holds (`Blob::ext` is `(offset, bytes)`, always whole blocks).
+fn blob_blocks(b: &Blob) -> usize {
+    b.ext.iter().map(|&(_, len)| len / BLOCK).sum()
+}
+
+/// Blocks an entry holds (its rows blob plus every resume point's state blob).
+fn entry_blocks(e: &StoreEntry) -> usize {
+    blob_blocks(&e.rows) + e.points.iter().map(|p| blob_blocks(&p.state)).sum::<usize>()
+}
+
 /// One resume point of an entry.
 pub(crate) struct StorePoint {
     pub pos: usize,
@@ -342,6 +352,32 @@ impl Store {
         Ok(())
     }
 
+    /// Blocks that could be freed by evicting every entry except `protect`.
+    fn evictable_blocks(&self, protect: Option<u64>) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| Some(e.uid) != protect)
+            .map(entry_blocks)
+            .sum()
+    }
+
+    /// Would [`Store::save`] store an entry of `len` tokens (`head_rows` head
+    /// rows) right now, evicting every entry except `protect` and dropping
+    /// every point except the live end if it had to?
+    /// Exact when called before `take_points` (no moved points in flight yet).
+    pub(crate) fn can_save(&self, engine: &Engine, len: usize, head_rows: usize, protect: Option<u64>) -> bool {
+        let sizes: usize = engine.store_ranges(0, len, head_rows).iter().map(|r| r.1).sum();
+        let rows_blocks = Self::blocks_for(sizes);
+        let snap_blocks = Self::blocks_for(engine.prefix_snapshot_bytes());
+        rows_blocks + snap_blocks <= self.free.len() + self.evictable_blocks(protect)
+    }
+
+    /// Count a slot that [`PrefixCache::spill`] did not store because
+    /// [`Store::can_save`] returned `false` (keeps `/metrics` `skipped` accurate).
+    pub(crate) fn note_skipped(&mut self) {
+        self.stats.skipped += 1;
+    }
+
     /// Store `slot`'s rows `[0, len)` (the head's `[0, head_rows)`) with
     /// `points` (the first is its live end), as a new entry `uid`, evicting
     /// least recently used entries other than `protect` to make room.
@@ -367,6 +403,26 @@ impl Store {
         let snap = engine.prefix_snapshot_bytes();
         let cost = |p: &NewPoint| if matches!(p.from, PointSource::Moved(_)) { 0 } else { Self::blocks_for(snap) };
         let rows_blocks = Self::blocks_for(sizes.iter().sum());
+        // the live end and its rows must fit without evicting `protect`: every
+        // other point can be dropped, a moved one frees its own blocks
+        let min_need = rows_blocks + points.first().map_or(0, cost);
+        let droppable_moved: usize = points
+            .iter()
+            .skip(1)
+            .map(|p| match &p.from {
+                PointSource::Moved(b) => blob_blocks(b),
+                _ => 0,
+            })
+            .sum();
+        if min_need > self.free.len() + self.evictable_blocks(protect) + droppable_moved {
+            for p in points {
+                if let PointSource::Moved(b) = p.from {
+                    self.release(b);
+                }
+            }
+            self.stats.skipped += 1;
+            return Ok(false);
+        }
         // the room: free blocks, then the least recently used entries
         loop {
             let need = rows_blocks + points.iter().map(cost).sum::<usize>();
@@ -390,6 +446,7 @@ impl Store {
                     }
                 }
                 None => {
+                    debug_assert!(false, "Store::save pre-check guaranteed the live end fits");
                     for p in points {
                         if let PointSource::Moved(b) = p.from {
                             self.release(b);
@@ -400,42 +457,71 @@ impl Store {
                 }
             }
         }
-        let rows = self.alloc(rows_blocks).ok_or("prefix store: no room after eviction")?;
-        let stream = &engine.stream;
-        let mut at = 0usize;
-        for &(ptr, n, _) in &ranges {
-            self.copy(stream, &rows, at, ptr, n, true)?;
-            at += n;
-        }
-        let mut stored = Vec::with_capacity(points.len());
-        for p in points {
-            let state = match p.from {
-                PointSource::Moved(b) => b,
-                PointSource::Slot(s) => {
-                    let b = self.alloc(Self::blocks_for(snap)).ok_or("prefix store: no room for a point")?;
-                    let mut at = 0usize;
-                    for (ptr, n) in engine.prefix_pieces(s) {
-                        self.copy(stream, &b, at, ptr, n, true)?;
-                        at += n;
+        // Scoped rollback: any allocation or copy failure releases `rows`,
+        // the current in-flight point blob, every already-built `StorePoint`,
+        // and every remaining `PointSource::Moved` blob in `points`.
+        let mut rows: Option<Blob> = None;
+        let mut stored: Vec<StorePoint> = Vec::with_capacity(points.len());
+        let mut in_flight: Option<Blob> = None;
+        let mut iter = points.into_iter();
+        let copy_res: Result<(), String> = (|| {
+            let r = self.alloc(rows_blocks).ok_or("prefix store: no room after eviction")?;
+            let r = rows.insert(r);
+            let mut at = 0usize;
+            for &(ptr, n, _) in &ranges {
+                self.copy(&engine.stream, r, at, ptr, n, true)?;
+                at += n;
+            }
+            for p in &mut iter {
+                let state = match p.from {
+                    PointSource::Moved(b) => b,
+                    PointSource::Slot(s) => {
+                        let b = self.alloc(Self::blocks_for(snap)).ok_or("prefix store: no room for a point")?;
+                        let b = in_flight.insert(b);
+                        let mut at = 0usize;
+                        for (ptr, n) in engine.prefix_pieces(s) {
+                            self.copy(&engine.stream, b, at, ptr, n, true)?;
+                            at += n;
+                        }
+                        in_flight.take().expect("in-flight point blob")
                     }
-                    b
+                    PointSource::Pool(src) => {
+                        let b = self.alloc(Self::blocks_for(snap)).ok_or("prefix store: no room for a point")?;
+                        let b = in_flight.insert(b);
+                        self.copy(&engine.stream, b, 0, src, snap, true)?;
+                        in_flight.take().expect("in-flight point blob")
+                    }
+                };
+                stored.push(StorePoint {
+                    pos: p.pos,
+                    kind: p.kind,
+                    mtp_rows: p.mtp_rows,
+                    head_next: p.head_next,
+                    ngram_ctx: p.ngram_ctx,
+                    stamp: p.stamp,
+                    state,
+                });
+            }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            if let Some(b) = in_flight {
+                self.release(b);
+            }
+            if let Some(r) = rows {
+                self.release(r);
+            }
+            for sp in stored {
+                self.release(sp.state);
+            }
+            for p in iter {
+                if let PointSource::Moved(b) = p.from {
+                    self.release(b);
                 }
-                PointSource::Pool(src) => {
-                    let b = self.alloc(Self::blocks_for(snap)).ok_or("prefix store: no room for a point")?;
-                    self.copy(stream, &b, 0, src, snap, true)?;
-                    b
-                }
-            };
-            stored.push(StorePoint {
-                pos: p.pos,
-                kind: p.kind,
-                mtp_rows: p.mtp_rows,
-                head_next: p.head_next,
-                ngram_ctx: p.ngram_ctx,
-                stamp: p.stamp,
-                state,
-            });
+            }
+            return Err(e);
         }
+        let rows = rows.expect("rows allocated on Ok");
         self.stats.saves += 1;
         self.stats.saved_points += stored.len() as u64;
         self.entries.push(StoreEntry { uid, tokens, calls, head_rows, sizes, rows, points: stored, stamp, in_slot: false });

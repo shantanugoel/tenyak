@@ -239,6 +239,8 @@ class Gate:
         self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
         self.expect("fast", "prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
                     detail_re=r"^(\d+ hits checked against cold references)$")
+        self.expect("fast", "prefixcheck tiny faults", [f"{T}/prefixcheck", mtp, "--faults"],
+                    r"^prefixcheck: PASS$", detail_re=r"^(faults: .*)$")
         self.expect("fast", "forkcheck tiny", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
                     detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
         self.expect("fast", "kvpoolcheck tiny", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed",

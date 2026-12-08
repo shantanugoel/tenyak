@@ -1223,7 +1223,14 @@ impl Scheduler {
                 // reserved (`kv_reserved`) and backed call by call, each
                 // call mapping the next one's pages while it runs
                 let end = cached + tokens.len();
-                self.engine.kv_release(slot, Some(end))?;
+                if let Err(e) = self.engine.kv_release(slot, Some(end)) {
+                    // the slot was claimed and bound: give both back
+                    if let Some(pc) = self.prefix.as_mut().filter(|_| via_cache) {
+                        pc.forget(slot);
+                    }
+                    self.engine.free_sequence(slot);
+                    return Err(e);
+                }
                 self.engine.set_kv_ahead(slot, end);
             }
             cuts.retain(|&(c, _)| c > cached && c < cached + tokens.len() + 1);
