@@ -183,9 +183,20 @@ fn main() {
     let _s = Stream::new().expect("stream");
     // `Engine::new` skips the MTP head when the DFlash2 drafter is in use
     // (`tenyak_model::mtp_head_wanted`), so the plan must skip it too --
-    // otherwise it counts 1.35 GiB of KV and a 0.56 GiB workspace that will
-    // never be allocated.
-    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0 && tenyak_model::mtp_head_wanted();
+    // otherwise it counts KV and a workspace that will never be allocated.
+    //
+    // `mtp_head_wanted()` decides by reading `TENYAK_DFLASH` from the
+    // *environment*, but memplan's `--dflash DIR` is a command-line flag that
+    // never sets it.  Calling it here therefore always planned the head in,
+    // even for a `--dflash` run where the engine skips it: 4.12 GiB of KV plus
+    // a 0.53 GiB workspace at 4 x 524288.  Decide from the flag, and still let
+    // an explicit TENYAK_MTP override win.
+    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0
+        && match std::env::var("TENYAK_MTP") {
+            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+            _ => !dflash,
+        };
     // the prefix store: a conversation of `seq` tokens is stored with its
     // rows (KV, pooled keys, the head's) and three running-state copies (its
     // live end, prompt end and prompt tail), each rounded up to the store's
