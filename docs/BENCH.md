@@ -574,6 +574,140 @@ than the table suggests.
 
 ### FP8 at 1M (#24)
 
+`TENYAK_PROFILE=1 TENYAK_GPUPROF=1`, 64 chunks of 16384, prefill stage profile:
+
+| stage | s | share | ms/call |
+|---|---|---|---|
+| **qsa indexer** | **188.871** | **47.6%** | **2951.1** |
+| moe | 70.139 | 17.7% | 1095.9 |
+| deltanet | 57.075 | 14.4% | 891.8 |
+| qsa attention | 30.720 | 7.7% | 480.0 |
+| hyper-conn | 20.058 | 5.1% | 313.4 |
+| hc-post | 13.934 | 3.5% | 217.7 |
+| other | 12.677 | 3.2% | 198.1 |
+| ngram upload | 2.823 | 0.7% | 44.1 |
+| **WALL** | **396.605** | 100% | 6197.0 |
+
+**The indexer is 47.6% of prefill at 1M** — nearly half. At 512k it was 30.0%,
+at 128k 9.5%. The cross-check: 1M mean chunk 395.3/64 = 6176.6 ms minus
+2 x 1423.9 (avg visible groups double) = 3328.8 ms non-indexer, against 512k's
+4751 - 1423.9 = 3327.1 ms — a 0.05% match from independent runs. (The first
+chunk's non-indexer is 3032 - 44.5 = 2987 ms, so the non-indexer stages do drift
+~11% with context; "the indexer is 51% of the context-dependent growth" is
+accurate to about +-10%.)
+
+
+`ctxbench --slots 1 --len 1048576 --chunk 16384 --decode 32 --repeat 2`, pass 2:
+
+| | |
+|---|---|
+| prefill | 395.3 s (2,652.6 tok/s, 0.377 ms/token) |
+| decode | **43.86 ms/token** (22.8 tok/s) |
+| chunk growth | 3032 -> 9117 ms, **3.01x** over the context |
+| memory | planned 82.7 GiB of 121.7, 39.0 GiB headroom |
+
+Decode at 1M is 43.86 ms/token against 32.07 at 8k. **The cause is not
+bandwidth.** `max_groups` at 1M is 262,145, so the indexer's key set is
+67.1 MB/layer = 671 MB per decode step = **2.9 ms** at 233 GB/s — the doc
+already records that as "~5x of headroom", i.e. not bandwidth-bound. The
+structural cause is that `k_qsa_select` launches `dim3(T)` (`tenyak_qsa.cu:1742`),
+so at decode that is **one block** for a 1.05 MB working set: a single SM doing
+the work of 48.
+
+The QSA attention itself is *not* context-dependent — `idx_width = 2048 + 3` is
+fixed (`workspace.rs:114`), so the attention budget does not grow.
+
+The memory plan leaves 39.0 GiB of headroom against a 19.07 GiB n-gram table, so
+the table fits in page cache at 1M on the FP8 checkpoint — which the BF16
+checkpoint cannot do (67.7 GiB of weights against a 38.15 GiB table).
+
+### The QSA indexer is 30% of prefill at 512k — #33 was closed on the wrong context
+
+FP8 at 512k, `TENYAK_GPUPROF=1`, 32 chunks of 16384:
+
+| stage | ms/call | share |
+|---|---|---|
+| **qsa indexer** | **1423.9** | **30.0%** |
+| moe | 1200.5 | 25.3% |
+| deltanet | 896.5 | 18.9% |
+| qsa attention | 440.8 | 9.3% |
+| hyper-conn | 317.1 | 6.7% |
+| hc-post | 219.9 | 4.6% |
+| other | 203.5 | 4.3% |
+
+**The indexer is the single largest prefill stage at 512k.** At 128k it was 9.5%,
+which is what #33 was closed on — the 3.9 s/chunk figure the issue quoted was
+right, and my 128k measurement was simply the wrong context to judge it at.
+
+The 1M run confirms it from the outside: FP8 at 1M prefills 1,048,576 tokens in
+395.3 s (2,652.6 tok/s), and **the chunk time grows 3032 -> 9117 ms, 3.01x over
+the context**. If every chunk cost the first chunk's 3032 ms the prefill would be
+194 s; the measured 395 s means **~51% of the 1M prefill is context-dependent
+growth**, which is the indexer's O(chunk x context) term.
+
+### The corrected attribution (6 passes, average visible groups)
+
+The first version of this model was wrong in three ways, and the errors partly
+cancelled: it used `max_groups` where the kernels only touch
+`cg = (pos + 1) / compress_ratio` (`tenyak_qsa.cu:1184-1185` for the select,
+`:1116` for the scorer's `g < c0`), it counted 4 passes where there are **6**
+(1 write at `:1116`, 3 histogram passes at `:1199`, a tie-count read at `:1249`
+and a collect read at `:1256`), and it mixed GiB with GB.
+
+Corrected, at 512k over a 32-chunk run (mean visible groups 65,536, half of
+131,073):
+
+| term | GB/chunk |
+|---|---|
+| scores, 6 passes x avg_cg | 257.7 |
+| pooled-key scan `(T/64 blocks) x cg x 256 B` = `T*cg*4` (`:916`, `:998`) | 42.9 |
+| **total** | **300.6** |
+
+That predicts 1,279 ms against a measured 1,423.9 ms. The **conclusion survives**
+— the indexer is traffic-bound, not FLOP-bound — but "predicts the measurement to
+within 4%" did not, and neither did the "explains it at both contexts" heading
+(0.73 at 128k is a 37% over-prediction). With two data points and three free
+parameters the original fit was unfalsifiable.
+
+**The model's slope is also wrong.** It scales 4.00x from 128k to 512k where the
+measurement scales **5.66x** (251.4 -> 1423.9 ms). The likeliest source of the
+superlinearity is the pooled-key scan: at 128k the 8.4 MB key set fits the
+24 MiB L2, at 512k's 33.5 MB it does not. That term is context-dependent and is
+**not** removed by slab-streaming.
+
+### The FLOP count was wrong by 4x
+
+`16384 x 131073 x 4 x 128 x 2` is **2.199e12**, not 5.5e11 — so 21.3 ms at
+103 TFLOP/s, i.e. the scorer runs at 15.4 TFLOP/s, **6.7x off peak** (13x at
+avg_cg), not 26x. And 142 ms is the *whole* indexer, not the scorer's share, so
+even that is an unfair denominator.
+
+### What slab-streaming actually removes: ~42%
+
+With the corrected model (6 passes + pooled keys, avg_cg):
+
+| term | GB/chunk |
+|---|---|
+| current | 30.06 |
+| slab-4096: scores written once + read once | 8.59 |
+| + merge (running top-512 read+write per slab) | 4.43 |
+| + pooled keys (unchanged) | 4.29 |
+| **total** | **17.31** |
+
+**42%, not the ~78% or ~50% earlier drafts claimed.** The pooled-key scan is
+untouched, and the merge's own traffic is not free.
+
+### And a constraint the earlier note got wrong: the tie-break is column-major
+
+The tie set in `k_qsa_select` is chosen in `(warp, lane, iteration)` order
+(`:1249-1262`), which is **column-major, not lowest-index** — with `need = 1`,
+ties at `lo+1` and `lo+32` select `lo+32`. Scores are ReLU'd (`:1112`), so exact
+`0.0` ties are common and a slab merge that assumed lowest-index would select a
+**different set**, changing which 2048 positions attention sees. Any slab merge
+must reproduce the existing traversal order exactly.
+
+### FP8 at 1M (#24)
+
 `ctxbench --slots 1 --len 1048576 --chunk 16384 --decode 32 --repeat 2`, pass 2:
 
 | | |
