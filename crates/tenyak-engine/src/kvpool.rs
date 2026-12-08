@@ -69,6 +69,12 @@ impl Engine {
         self.kv_budget
     }
 
+    /// Whether [`Engine::set_kv_budget`] has ever lowered the budget below
+    /// [`Engine::kv_used`] or while a slot was in use.
+    pub fn kv_budget_shrunk(&self) -> bool {
+        self.kv_budget_shrunk
+    }
+
     /// Change a pooled KV cache's budget (checks: a budget sized from
     /// [`Engine::kv_fresh`] once the engine exists).  It does not release
     /// anything: a budget below [`Engine::kv_used`] only stops growth.
@@ -76,6 +82,9 @@ impl Engine {
         if !self.state.paged {
             return Err("the KV cache is not pooled".into());
         }
+        self.kv_budget_shrunk |= bytes < self.kv_used()
+            || (self.kv_budget.is_some_and(|old| bytes < old)
+                && self.state.in_use.iter().any(|&u| u));
         self.kv_budget = Some(bytes);
         Ok(())
     }
@@ -221,5 +230,76 @@ impl Engine {
     pub fn kv_remap_for_test(&mut self, slot: usize, row: usize) -> Result<(), String> {
         self.kv_quiesce()?;
         self.state.kv_remap_for_test(0, slot, row)
+    }
+
+    /// Check the pooled KV cache and slot-vector invariants at a quiescent point.
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let slots = self.state.slots;
+
+        // 1. paged-matches-budget
+        if self.kv_budget.is_some() != self.state.paged {
+            return Err(format!(
+                "kvpool/paged-matches-budget: a pooled KV cache has budget {:?} but paged = {}",
+                self.kv_budget, self.state.paged
+            ));
+        }
+
+        // 2. kv-ahead-slots
+        if self.kv_ahead.len() != slots {
+            return Err(format!(
+                "kvpool/kv-ahead-slots: kv_ahead has {} entries for {slots} slots",
+                self.kv_ahead.len()
+            ));
+        }
+
+        // 3. slot-vectors (checked before indexing seq_len / in_use below)
+        if self.state.in_use.len() != slots
+            || self.state.seq_len.len() != slots
+            || self.state.ngram_ctx.len() != slots
+        {
+            return Err(format!(
+                "kvpool/slot-vectors: state vectors disagree with slots = {slots}"
+            ));
+        }
+
+        // 4. kv-accounting
+        let used = self.kv_used();
+        let diff = self.kv_stats.mapped_bytes as i128 - self.kv_stats.released_bytes as i128;
+        if diff != used as i128 {
+            return Err(format!(
+                "kvpool/kv-accounting: kv stats say {} mapped - {} released = {diff} bytes, the pool holds {used}",
+                self.kv_stats.mapped_bytes, self.kv_stats.released_bytes
+            ));
+        }
+
+        // 5. kv-within-budget
+        if let Some(b) = self.kv_budget {
+            if !self.kv_budget_shrunk && used > b {
+                return Err(format!(
+                    "kvpool/kv-within-budget: KV budget {b} is below the {used} bytes already mapped"
+                ));
+            }
+        }
+
+        // 6. kv-rows-in-range (do NOT check kv_rows(s) <= max_len: quantised paged caches exceed max_len)
+        for s in 0..slots {
+            let len = self.state.seq_len[s];
+            if len > self.state.max_len {
+                return Err(format!(
+                    "kvpool/kv-rows-in-range: slot {s} has {len} positions, max_len is {}",
+                    self.state.max_len
+                ));
+            }
+            if self.state.paged && self.state.in_use[s] {
+                let rows = self.kv_rows(s);
+                if len > rows {
+                    return Err(format!(
+                        "kvpool/kv-rows-in-range: slot {s} is in use with {len} positions but only {rows} rows are backed"
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 }

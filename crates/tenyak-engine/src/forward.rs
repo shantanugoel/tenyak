@@ -252,6 +252,11 @@ pub struct Engine {
     /// The pooled KV cache's budget in bytes (`None`: the dense layout, all
     /// of `slots x max_len` allocated up front); see [`crate::kvpool`].
     pub(crate) kv_budget: Option<usize>,
+    /// Set by [`Engine::set_kv_budget`] when the new budget is below what is
+    /// already mapped, or below the previous budget while a sequence holds a
+    /// slot (so `kv_used() + kv_reserved()` may exceed it): the budget
+    /// invariants are then not assertable.
+    pub(crate) kv_budget_shrunk: bool,
     pub(crate) kv_stats: crate::kvpool::KvStats,
     /// Per slot: how far a call may back pages ahead of what it writes,
     /// while its kernels run (see [`Engine::set_kv_ahead`]).
@@ -606,6 +611,7 @@ impl Engine {
             spec_settle: false,
             extra_logits: None,
             kv_budget: kv_cache,
+            kv_budget_shrunk: false,
             kv_stats: Default::default(),
             kv_ahead: vec![usize::MAX; slots],
         })

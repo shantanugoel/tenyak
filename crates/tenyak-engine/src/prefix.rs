@@ -1191,8 +1191,7 @@ impl PrefixCache {
 
     /// Whether `slot` was released by request `id` and not taken since.
     pub(crate) fn released_by(&self, slot: usize, id: u64) -> bool {
-        let e = &self.entries[slot];
-        e.owner == id && !e.busy
+        self.entries.get(slot).is_some_and(|e| e.owner == id && !e.busy)
     }
 
     /// `slot`'s KV pages are gone (the pooled KV cache evicted an idle slot
@@ -1249,6 +1248,169 @@ impl PrefixCache {
         if let Some(st) = self.store.as_mut() {
             st.clear();
         }
+    }
+
+    /// Check the prefix cache (and, if enabled, prefix store) invariants at a quiescent point.
+    pub fn check_invariants(&self, engine: &Engine) -> Result<(), String> {
+        let slots = self.entries.len();
+
+        // 1. entries-per-slot
+        if slots != engine.state.slots {
+            return Err(format!(
+                "prefix/entries-per-slot: {slots} entries for {} slots",
+                engine.state.slots
+            ));
+        }
+
+        // 2. snap-pool-conserved
+        let cap = self.bufs.len();
+        if self.snaps.len() + self.free.len() != cap {
+            return Err(format!(
+                "prefix/snap-pool-conserved: pool: {} snapshots + {} free != {cap} segments",
+                self.snaps.len(), self.free.len()
+            ));
+        }
+        let mut seen = vec![false; cap];
+        for s in &self.snaps {
+            if s.seg >= cap {
+                return Err(format!(
+                    "prefix/snap-pool-conserved: snapshot at {} names segment {} out of range ({cap} segments)",
+                    s.pos, s.seg
+                ));
+            }
+            if seen[s.seg] {
+                return Err(format!("prefix/snap-pool-conserved: segment {} is used twice", s.seg));
+            }
+            seen[s.seg] = true;
+        }
+        for &seg in &self.free {
+            if seg >= cap {
+                return Err(format!(
+                    "prefix/snap-pool-conserved: free list names segment {seg} out of range ({cap} segments)"
+                ));
+            }
+            if seen[seg] {
+                return Err(format!("prefix/snap-pool-conserved: segment {seg} is used twice"));
+            }
+            seen[seg] = true;
+        }
+
+        // 3. snap-has-holder
+        for s in &self.snaps {
+            if !s.holders.iter().any(|&h| h) {
+                return Err(format!(
+                    "prefix/snap-has-holder: snapshot at {} (segment {}) has no holder",
+                    s.pos, s.seg
+                ));
+            }
+        }
+
+        // 4. snap-holders-sized (checked before indexing entries[x] in snap-within-tokens)
+        for s in &self.snaps {
+            if s.holders.len() != slots {
+                return Err(format!(
+                    "prefix/snap-holders-sized: snapshot at {} has {} holder flags for {slots} slots",
+                    s.pos, s.holders.len()
+                ));
+            }
+        }
+
+        // 5. snap-within-tokens (verify-then-keep: report, never weaken)
+        for s in &self.snaps {
+            for (x, &held) in s.holders.iter().enumerate() {
+                if held && s.pos > self.entries[x].tokens.len() {
+                    return Err(format!(
+                        "prefix/snap-within-tokens: slot {x} holds a snapshot at {} but its entry has {} tokens",
+                        s.pos, self.entries[x].tokens.len()
+                    ));
+                }
+            }
+        }
+
+        // 6. entry-flags (deliberately excludes `e.calls`)
+        for (s, e) in self.entries.iter().enumerate() {
+            let ok = !(e.valid && e.busy)
+                && (!e.valid || !e.tainted)
+                && (!e.busy || e.owner != u64::MAX)
+                && (e.valid || e.busy || e.tokens.is_empty());
+            if !ok {
+                return Err(format!(
+                    "prefix/entry-flags: slot {s}: valid {} busy {} tainted {} owner {} tokens {}",
+                    e.valid, e.busy, e.tainted, e.owner, e.tokens.len()
+                ));
+            }
+        }
+
+        // 7. busy-is-in-use
+        for (s, e) in self.entries.iter().enumerate() {
+            if e.busy && engine.state.in_use.get(s).copied() != Some(true) {
+                return Err(format!(
+                    "prefix/busy-is-in-use: slot {s} is marked busy for request {} but the engine slot is free",
+                    e.owner
+                ));
+            }
+        }
+
+        // 8. valid-is-idle
+        for (s, e) in self.entries.iter().enumerate() {
+            if e.valid && engine.state.in_use.get(s).copied() != Some(false) {
+                return Err(format!(
+                    "prefix/valid-is-idle: slot {s} is marked valid (idle, cached) but the engine slot is in use"
+                ));
+            }
+        }
+
+        // 9. valid-length
+        for (s, e) in self.entries.iter().enumerate() {
+            if e.valid {
+                match engine.state.seq_len.get(s).copied() {
+                    Some(len) if len == e.tokens.len() => {}
+                    Some(len) => {
+                        return Err(format!(
+                            "prefix/valid-length: slot {s} is valid with {} tokens but seq_len {len}",
+                            e.tokens.len()
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "prefix/valid-length: slot {s} is valid with {} tokens but engine has no seq_len entry",
+                            e.tokens.len()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 10. owed-well-formed (verify-then-keep: report, never weaken)
+        for o in &self.owed {
+            if o.slot >= slots {
+                return Err(format!(
+                    "prefix/owed-well-formed: owed snapshot for slot {} is out of range ({slots} slots)",
+                    o.slot
+                ));
+            }
+            for &(s, _) in &o.also {
+                if s >= slots {
+                    return Err(format!(
+                        "prefix/owed-well-formed: owed snapshot for slot {} names fork slot {s} out of range ({slots} slots)",
+                        o.slot
+                    ));
+                }
+            }
+            if o.tokens.len() != o.pos {
+                return Err(format!(
+                    "prefix/owed-well-formed: owed snapshot for slot {} at {} carries {} tokens",
+                    o.slot, o.pos, o.tokens.len()
+                ));
+            }
+        }
+
+        // Delegate to Store
+        if let Some(st) = self.store.as_ref() {
+            st.check_invariants(engine)?;
+        }
+
+        Ok(())
     }
 
     /// One line describing an admission, for the log.

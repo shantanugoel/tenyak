@@ -101,7 +101,7 @@
 //! carries none.  A step therefore runs at most two calls — a text call and an
 //! image call — and a placeholder run is never split across two calls.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::forward::{Engine, ImageInput};
 use crate::prefix::{Admission, CachePoint, Owed, PrefixCache, PrefixConfig};
@@ -185,6 +185,9 @@ struct ForkGroup {
     /// prefill it after all (no saved state: see [`Scheduler::fork_fallback`]).
     tokens: Vec<u32>,
     cache_points: Vec<usize>,
+    /// Choices of this group that have already been started (a choice leaves
+    /// `waiting` and enters `live` in `Scheduler::started`).
+    started: Vec<u64>,
 }
 
 /// The parent's state at the end of its prompt.
@@ -966,7 +969,7 @@ impl Scheduler {
             ids.push(id);
             waiting.push_back(ForkChild { id, max_new_tokens, hooks: h });
         }
-        self.groups.push(ForkGroup { parent, waiting, point: None, tokens, cache_points });
+        self.groups.push(ForkGroup { parent, waiting, point: None, tokens, cache_points, started: Vec::new() });
         Ok(ids)
     }
 
@@ -1994,6 +1997,7 @@ impl Scheduler {
                 self.pending_sync.push((l.id, slot, call.to_vec(), tok));
             }
         }
+        self.groups[gi].started.push(l.id);
         self.live.push(l);
     }
 
@@ -2521,6 +2525,253 @@ impl Scheduler {
         done
     }
 
+    /// Check the engine, scheduler, prefix cache, and prefix store invariants
+    /// at a quiescent point (between `step()` calls, never mid-operation).
+    /// Returns the first violation as `"<owner>/<invariant-id>: <detail>"`.
+    pub fn check_invariants(&self) -> Result<(), String> {
+        self.engine.check_invariants()?;
+
+        let slots = self.engine.state.slots;
+
+        // 1. in-use-has-live
+        for l in &self.live {
+            if l.slot >= slots {
+                return Err(format!(
+                    "scheduler/in-use-has-live: slot {} is held by request {} but is out of range ({slots} slots)",
+                    l.slot, l.id
+                ));
+            }
+            if !self.engine.state.in_use[l.slot] {
+                return Err(format!(
+                    "scheduler/in-use-has-live: slot {} is held by request {} but in_use is false",
+                    l.slot, l.id
+                ));
+            }
+        }
+        for s in 0..slots {
+            if self.engine.state.in_use[s] && !self.live.iter().any(|l| l.slot == s) {
+                return Err(format!(
+                    "scheduler/in-use-has-live: slot {s} is in use but no live request holds it"
+                ));
+            }
+        }
+
+        // 2. live-slots-unique
+        let mut slot_owner: Vec<Option<u64>> = vec![None; slots];
+        for l in &self.live {
+            if let Some(prev) = slot_owner[l.slot] {
+                return Err(format!(
+                    "scheduler/live-slots-unique: slot {} is held by requests {prev} and {}",
+                    l.slot, l.id
+                ));
+            }
+            slot_owner[l.slot] = Some(l.id);
+        }
+
+        // 3. ids-unique (pending ∪ live; waiting choices are covered by group-children-distinct)
+        let mut pending_ids: BTreeSet<u64> = BTreeSet::new();
+        for p in &self.pending {
+            if !pending_ids.insert(p.id) {
+                return Err(format!("scheduler/ids-unique: request id {} is queued twice", p.id));
+            }
+        }
+        let mut live_ids: BTreeSet<u64> = BTreeSet::new();
+        for l in &self.live {
+            if pending_ids.contains(&l.id) {
+                return Err(format!("scheduler/ids-unique: request id {} is queued and live", l.id));
+            }
+            if !live_ids.insert(l.id) {
+                return Err(format!("scheduler/ids-unique: request id {} is live twice", l.id));
+            }
+        }
+
+        // 4. ids-issued
+        for p in &self.pending {
+            if p.id >= self.next_id {
+                return Err(format!(
+                    "scheduler/ids-issued: request id {} was never issued (next_id {})",
+                    p.id, self.next_id
+                ));
+            }
+        }
+        for l in &self.live {
+            if l.id >= self.next_id {
+                return Err(format!(
+                    "scheduler/ids-issued: request id {} was never issued (next_id {})",
+                    l.id, self.next_id
+                ));
+            }
+        }
+        for g in &self.groups {
+            if g.parent >= self.next_id {
+                return Err(format!(
+                    "scheduler/ids-issued: request id {} was never issued (next_id {})",
+                    g.parent, self.next_id
+                ));
+            }
+            for c in &g.waiting {
+                if c.id >= self.next_id {
+                    return Err(format!(
+                        "scheduler/ids-issued: request id {} was never issued (next_id {})",
+                        c.id, self.next_id
+                    ));
+                }
+            }
+            for &id in &g.started {
+                if id >= self.next_id {
+                    return Err(format!(
+                        "scheduler/ids-issued: request id {id} was never issued (next_id {})",
+                        self.next_id
+                    ));
+                }
+            }
+        }
+
+        // 5. group-snap-owned (MUST precede group-non-empty)
+        for g in &self.groups {
+            if let Some(p) = g.point.as_ref() {
+                if let Some(snap) = p.snap.as_ref() {
+                    if g.waiting.is_empty() {
+                        return Err(format!(
+                            "scheduler/group-snap-owned: group of request {} holds a saved state ({} bytes) with no waiting choice",
+                            g.parent,
+                            snap.buf.bytes()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 6. group-snap-due-owned (MUST precede group-non-empty)
+        for g in &self.groups {
+            if let Some(p) = g.point.as_ref() {
+                if p.snap_due && g.waiting.is_empty() {
+                    return Err(format!(
+                        "scheduler/group-snap-due-owned: group of request {} owes a save with no waiting choice",
+                        g.parent
+                    ));
+                }
+            }
+        }
+
+        // 7. group-non-empty
+        for g in &self.groups {
+            if g.waiting.is_empty() {
+                return Err(format!(
+                    "scheduler/group-non-empty: group of request {} has no waiting choice",
+                    g.parent
+                ));
+            }
+        }
+
+        // 8. group-children-distinct
+        let mut child_group: BTreeMap<u64, u64> = BTreeMap::new();
+        for g in &self.groups {
+            for c in &g.waiting {
+                if c.id == g.parent {
+                    return Err(format!(
+                        "scheduler/group-children-distinct: choice {} of request {} is also its own parent",
+                        c.id, g.parent
+                    ));
+                }
+                if pending_ids.contains(&c.id) {
+                    return Err(format!(
+                        "scheduler/group-children-distinct: choice {} of request {} is also queued",
+                        c.id, g.parent
+                    ));
+                }
+                if live_ids.contains(&c.id) {
+                    return Err(format!(
+                        "scheduler/group-children-distinct: choice {} of request {} is also live",
+                        c.id, g.parent
+                    ));
+                }
+                if let Some(&other) = child_group.get(&c.id) {
+                    return Err(format!(
+                        "scheduler/group-children-distinct: choice {} of request {} is also in group of request {other}",
+                        c.id, g.parent
+                    ));
+                }
+                child_group.insert(c.id, g.parent);
+            }
+        }
+
+        // 9. group-rows-not-stolen
+        let mut row_slot_group: Vec<Option<u64>> = vec![None; slots];
+        for g in &self.groups {
+            let Some(p) = g.point.as_ref() else { continue };
+            let mut seen_in_group: BTreeSet<usize> = BTreeSet::new();
+            for &s in &p.row_slots {
+                if s >= slots {
+                    return Err(format!(
+                        "scheduler/group-rows-not-stolen: slot {s} is listed as holding request {}'s rows but is out of range ({slots} slots)",
+                        g.parent
+                    ));
+                }
+                if !seen_in_group.insert(s) {
+                    return Err(format!(
+                        "scheduler/group-rows-not-stolen: slot {s} is listed twice in request {}'s row_slots",
+                        g.parent
+                    ));
+                }
+                if let Some(p1) = row_slot_group[s] {
+                    return Err(format!(
+                        "scheduler/group-rows-not-stolen: slot {s} is listed as holding the rows of requests {p1} and {}",
+                        g.parent
+                    ));
+                }
+                row_slot_group[s] = Some(g.parent);
+                if let Some(l) = self.live.iter().find(|l| l.slot == s) {
+                    if l.id != g.parent && !g.started.contains(&l.id) {
+                        return Err(format!(
+                            "scheduler/group-rows-not-stolen: slot {s} holds request {}, which is neither request {} nor one of its started choices, but is still listed as holding its rows",
+                            l.id, g.parent
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 10. pending-sync-owned
+        for (id, slot, _, _) in &self.pending_sync {
+            let (id, slot) = (*id, *slot);
+            let live_ok = self.live.iter().any(|l| l.id == id && l.slot == slot);
+            let rel_ok = slot < slots && self.prefix.as_ref().is_some_and(|pc| pc.released_by(slot, id));
+            if !live_ok && !rel_ok {
+                return Err(format!(
+                    "scheduler/pending-sync-owned: pending head fill for request {id} names slot {slot}, which is neither live in that slot nor released by it"
+                ));
+            }
+        }
+
+        // 11. kv-budget
+        if let Some(b) = self.engine.kv_budget() {
+            if !self.engine.kv_budget_shrunk() {
+                let used = self.engine.kv_used();
+                let reserved = self.kv_reserved();
+                if used.saturating_add(reserved) > b {
+                    return Err(format!(
+                        "scheduler/kv-budget: KV budget {b} is below {used} mapped + {reserved} reserved"
+                    ));
+                }
+            }
+        }
+
+        // 12. waiting-accounting
+        let (w, c, r, a) = (self.waiting(), self.waiting_choices(), self.running(), self.active());
+        if w + c + r != a {
+            return Err(format!(
+                "scheduler/waiting-accounting: waiting {w} + waiting_choices {c} + running {r} != active {a}"
+            ));
+        }
+
+        // Delegate to PrefixCache (which delegates to Store)
+        if let Some(pc) = self.prefix.as_ref() {
+            pc.check_invariants(&self.engine)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// `TENYAK_SPEC_TRACE=1`: log every multi-sequence speculative step.

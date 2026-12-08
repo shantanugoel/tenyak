@@ -19,6 +19,7 @@
 
 use std::path::Path;
 
+use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
 
@@ -69,6 +70,15 @@ fn main() {
     let model_dir = Path::new(&args[1]);
     let cfg = Config::load(model_dir).expect("config");
     let vocab = cfg.text_config.vocab_size;
+
+    // `--invariants-smoke`: drive the scheduler through the prefix cache, the
+    // store, `n > 1` forks, cancels and a shrunk pooled KV budget, checking
+    // `Scheduler::check_invariants` after every mutating call and every step.
+    // Not part of the gate: it reports, it does not pass or fail.
+    if args.iter().any(|a| a == "--invariants-smoke") {
+        run_invariants_smoke(model_dir, vocab);
+        return;
+    }
 
     // More requests than slots, so admission has to wait for slots to free up;
     // prompt lengths straddle the prefill chunk size.
@@ -527,4 +537,154 @@ fn main() {
         println!("schedcheck: FAIL");
         std::process::exit(1);
     }
+}
+
+/// The `--invariants-smoke` driver: a scheduler whose invariants are checked
+/// after every mutating call and every step.
+struct Smoke {
+    sc: Scheduler,
+    steps: usize,
+    checks: usize,
+    violations: usize,
+}
+
+impl Smoke {
+    fn check(&mut self, label: &str) {
+        self.checks += 1;
+        if let Err(err) = self.sc.check_invariants() {
+            self.violations += 1;
+            println!("violation step={} ({label}): {err}", self.steps);
+        }
+    }
+
+    fn step(&mut self, label: &str) {
+        self.steps += 1;
+        if let Err(e) = self.sc.step() {
+            println!("step error step={} ({label}): {e}", self.steps);
+        }
+        self.check(label);
+    }
+
+    fn drain(&mut self, label: &str, max: usize) {
+        let mut n = 0usize;
+        while !self.sc.is_idle() && n < max {
+            self.step(label);
+            n += 1;
+        }
+        self.check(label);
+    }
+}
+
+/// Drive a small scheduler through the prefix cache, the prefix store,
+/// `n > 1` forks, cancels and a lowered pooled-KV budget, checking
+/// `Scheduler::check_invariants` at every quiescent point.  Prints every
+/// violation it finds and a summary line; never decides a pass or a fail.
+fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
+    let mut engine = Engine::with_kv_cache(model_dir, 32, 3, 256, SPEC_MAX_ROWS, Some(64 << 20)).expect("engine");
+    let unit = engine.kv_fresh(1);
+    if unit > 0 {
+        // nothing is mapped and no slot is in use, so the budget invariants
+        // stay assertable
+        engine.set_kv_budget(3 * unit).expect("budget");
+    }
+    let mut sc = Scheduler::new(engine, 16, 8).expect("scheduler");
+    sc.enable_prefix_cache(PrefixConfig {
+        checkpoints: 2,
+        tail_min_prompt: 16,
+        tail: 4,
+        min_spacing: 16,
+        min_split: 8,
+        store_bytes: 16 << 20,
+    })
+    .expect("prefix cache");
+
+    // token ids below 4 are BOS (0), EOS (1), image (2) and video (3)
+    let smoke_prompt = |seed: usize, len: usize| -> Vec<u32> {
+        let span = (vocab - 4).max(1);
+        (0..len).map(|i| (4 + (seed * 37 + i * 13) % span) as u32).collect()
+    };
+    let join = |a: Vec<u32>, b: Vec<u32>| -> Vec<u32> {
+        let mut v = a;
+        v.extend_from_slice(&b);
+        v
+    };
+
+    let mut smoke = Smoke { sc, steps: 0, checks: 0, violations: 0 };
+
+    // ---- phase 0: a fresh scheduler -----------------------------------
+    smoke.check("init");
+
+    // ---- phase 1: shared prefixes, misses, a store spill and a restore --
+    let shared = smoke_prompt(1, 16);
+    let p_a = join(shared.clone(), smoke_prompt(2, 8));
+    let p_b = join(shared.clone(), smoke_prompt(3, 8));
+    let p_m1 = smoke_prompt(10, 20);
+    smoke.sc.submit_with(p_a, 4, Vec::new(), None, vec![16], None).expect("submit");
+    smoke.check("phase1 submit a");
+    smoke.sc.submit_with(p_b, 4, Vec::new(), None, vec![16], None).expect("submit");
+    smoke.check("phase1 submit b");
+    smoke.sc.submit_with(p_m1, 4, Vec::new(), None, Vec::new(), None).expect("submit");
+    smoke.check("phase1 submit miss");
+    smoke.drain("phase1", 64);
+
+    for seed in [11usize, 12] {
+        smoke
+            .sc
+            .submit_with(smoke_prompt(seed, 20), 3, Vec::new(), None, Vec::new(), None)
+            .expect("submit");
+        smoke.check("phase1 disjoint miss");
+    }
+    smoke.drain("phase1 spill", 64);
+
+    let p_c = join(shared.clone(), smoke_prompt(4, 8));
+    smoke.sc.submit_with(p_c, 3, Vec::new(), None, vec![16], None).expect("submit");
+    smoke.check("phase1 restore");
+    smoke.drain("phase1 restore", 64);
+
+    // ---- phase 2: `n > 1` with more choices than slots ------------------
+    let hooks: Vec<Option<Box<dyn RequestHooks>>> = (0..5).map(|_| None).collect();
+    let p_n = join(shared, smoke_prompt(5, 8));
+    smoke.sc.submit_n(p_n, 4, Vec::new(), None, vec![16], hooks).expect("submit_n");
+    smoke.check("phase2 submit_n");
+    smoke.drain("phase2", 64);
+
+    // ---- phase 3: cancels, a queued one and a live one ------------------
+    let mut ids = Vec::new();
+    for seed in 20..24usize {
+        ids.push(
+            smoke
+                .sc
+                .submit_with(smoke_prompt(seed, 20), 5, Vec::new(), None, Vec::new(), None)
+                .expect("submit"),
+        );
+        smoke.check("phase3 submit");
+    }
+    smoke.step("phase3 step");
+    smoke.sc.cancel(ids[3]);
+    smoke.check("phase3 cancel queued");
+    smoke.sc.cancel(ids[0]);
+    smoke.check("phase3 cancel live");
+    smoke.drain("phase3", 64);
+
+    // ---- phase 4: a KV budget lowered under running sequences -----------
+    for seed in 30..33usize {
+        smoke
+            .sc
+            .submit_with(smoke_prompt(seed, 24), 6, Vec::new(), None, Vec::new(), None)
+            .expect("submit");
+        smoke.check("phase4 submit");
+    }
+    smoke.step("phase4 step");
+    let shrunk_before = smoke.sc.engine().kv_budget_shrunk();
+    if unit > 0 {
+        smoke.sc.engine_mut().set_kv_budget(unit).expect("budget");
+        smoke.check("phase4 shrink");
+    }
+    let shrunk_after = smoke.sc.engine().kv_budget_shrunk();
+    smoke.drain("phase4", 96);
+
+    println!(
+        "invariants-smoke: {} steps, {} checks, {} violations (kv_budget_shrunk: {shrunk_before} -> {shrunk_after})",
+        smoke.steps, smoke.checks, smoke.violations
+    );
 }

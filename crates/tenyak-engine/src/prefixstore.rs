@@ -75,6 +75,11 @@ pub(crate) struct Blob {
     ext: Vec<(usize, usize)>,
 }
 
+/// Total bytes covered by a blob's extents.
+fn blob_bytes(b: &Blob) -> usize {
+    b.ext.iter().map(|&(_, len)| len).sum()
+}
+
 /// One resume point of an entry.
 pub(crate) struct StorePoint {
     pub pos: usize,
@@ -474,6 +479,160 @@ impl Store {
         engine.prefix_cut(slot, pos);
         engine.mrope_spans[slot].clear();
         Ok(Restored { kind, head_next, calls })
+    }
+
+    /// Check the prefix store's arena and entry invariants at a quiescent point.
+    pub(crate) fn check_invariants(&self, engine: &Engine) -> Result<(), String> {
+        let arena_bytes = self.arena.bytes();
+
+        // 1. blocks-in-range (all blob extents and free-set entries)
+        for &b in &self.free {
+            if b >= self.nblocks {
+                return Err(format!(
+                    "store/blocks-in-range: free block {b} is out of range ({} blocks)",
+                    self.nblocks
+                ));
+            }
+        }
+        for e in &self.entries {
+            let blobs = std::iter::once(&e.rows).chain(e.points.iter().map(|p| &p.state));
+            for blob in blobs {
+                for &(off, len) in &blob.ext {
+                    let end = off.checked_add(len);
+                    let ok = off % BLOCK == 0
+                        && len % BLOCK == 0
+                        && len > 0
+                        && end.is_some_and(|hi| hi <= arena_bytes && hi / BLOCK <= self.nblocks);
+                    if !ok {
+                        return Err(format!(
+                            "store/blocks-in-range: entry {}: extent ({off}, {len}) is not a whole-block run inside the arena",
+                            e.uid
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. blocks-disjoint (pairwise across all blobs and disjoint from self.free)
+        let mut owner: Vec<Option<u64>> = vec![None; self.nblocks];
+        let mut held = 0usize;
+        for e in &self.entries {
+            let blobs = std::iter::once(&e.rows).chain(e.points.iter().map(|p| &p.state));
+            for blob in blobs {
+                for &(off, len) in &blob.ext {
+                    for b in (off / BLOCK)..((off + len) / BLOCK) {
+                        if let Some(prev) = owner[b] {
+                            return Err(format!(
+                                "store/blocks-disjoint: block {b} is held by entry {prev} and by entry {}",
+                                e.uid
+                            ));
+                        }
+                        if self.free.contains(&b) {
+                            return Err(format!(
+                                "store/blocks-disjoint: block {b} is both free and held by entry {}",
+                                e.uid
+                            ));
+                        }
+                        owner[b] = Some(e.uid);
+                        held += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. blocks-conserved
+        if self.free.len() + held != self.nblocks {
+            return Err(format!(
+                "store/blocks-conserved: {} free + {held} held != {} blocks",
+                self.free.len(),
+                self.nblocks
+            ));
+        }
+
+        // 4. entries-have-points
+        for e in &self.entries {
+            if e.points.is_empty() {
+                return Err(format!(
+                    "store/entries-have-points: entry {} has no resume point",
+                    e.uid
+                ));
+            }
+        }
+
+        // 5. uids-unique
+        let mut seen_uids: BTreeSet<u64> = BTreeSet::new();
+        for e in &self.entries {
+            if !seen_uids.insert(e.uid) {
+                return Err(format!(
+                    "store/uids-unique: store uid {} appears twice",
+                    e.uid
+                ));
+            }
+        }
+
+        // Guard against engine.state.slots == 0 before calling slot-0 range/piece helpers
+        if !self.entries.is_empty() && engine.state.slots == 0 {
+            return Err("store/sizes-match: engine has 0 slots".into());
+        }
+
+        // 6. sizes-match
+        for e in &self.entries {
+            if e.head_rows > e.tokens.len() {
+                return Err(format!(
+                    "store/sizes-match: entry {}: head_rows {} exceeds {} tokens",
+                    e.uid, e.head_rows, e.tokens.len()
+                ));
+            }
+            let expected = engine.store_ranges(0, e.tokens.len(), e.head_rows).len();
+            if e.sizes.len() != expected {
+                return Err(format!(
+                    "store/sizes-match: entry {}: {} recorded sizes, the engine has {expected} ranges",
+                    e.uid, e.sizes.len()
+                ));
+            }
+        }
+
+        // 7. rows-fit
+        for e in &self.entries {
+            let need: usize = e.sizes.iter().sum();
+            let have = blob_bytes(&e.rows);
+            if have < need || have != Self::blocks_for(need) * BLOCK {
+                return Err(format!(
+                    "store/rows-fit: entry {}: rows blob holds {have} bytes for {need} bytes of ranges",
+                    e.uid
+                ));
+            }
+        }
+
+        // 8. point-fits
+        for e in &self.entries {
+            for p in &e.points {
+                if p.pos > e.tokens.len() || p.mtp_rows.min(p.pos) > e.head_rows {
+                    return Err(format!(
+                        "store/point-fits: entry {}: point at {} ({} head rows) does not fit {} tokens / {} head rows",
+                        e.uid, p.pos, p.mtp_rows, e.tokens.len(), e.head_rows
+                    ));
+                }
+            }
+        }
+
+        // 9. point-state-size
+        if !self.entries.is_empty() {
+            let snap_bytes = Self::blocks_for(engine.prefix_snapshot_bytes()) * BLOCK;
+            for e in &self.entries {
+                for p in &e.points {
+                    let have = blob_bytes(&p.state);
+                    if have != snap_bytes {
+                        return Err(format!(
+                            "store/point-state-size: entry {}: point at {} holds {have} bytes of state, a snapshot is {snap_bytes}",
+                            e.uid, p.pos
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 

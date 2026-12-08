@@ -274,7 +274,7 @@ class Gate:
         self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
                    else f"rc={rc}, {warns} warnings/errors")
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model"]
-        self.cargo_test("fast", "unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=94)
+        self.cargo_test("fast", "unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=98)
         self.cargo_test("fast", "sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
         # --nocapture ensures crosscheck's `skipping: no vocabulary` eprintln is never hidden by libtest
         self.cargo_test("fast", "tokenizer crosscheck",

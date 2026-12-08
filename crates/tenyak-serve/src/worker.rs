@@ -511,11 +511,10 @@ impl Worker {
                 if let Some(limit) = self.max_queue {
                     // Requests that will have to wait for a slot, this one
                     // included: the queued ones beyond the free slots.
-                    let free = sched.engine().state.slots.saturating_sub(sched.running());
-                    let waiting = sched.waiting();
-                    if waiting + 1 > limit + free {
+                    let slots = sched.engine().state.slots;
+                    if let Some(waiting) = queue_full(sched.waiting(), sched.running(), slots, limit) {
                         stats.metrics.rejected(Rejection::QueueFull);
-                        let _ = reply.send(Err(SubmitError::QueueFull { waiting: waiting.saturating_sub(free), limit }));
+                        let _ = reply.send(Err(SubmitError::QueueFull { waiting, limit }));
                         return true;
                     }
                 }
@@ -632,6 +631,16 @@ impl Worker {
     }
 }
 
+/// Whether a new request must be refused with `QueueFull`, and the number of
+/// requests that will have to wait for a slot (the queued ones beyond the
+/// free slots) — the `waiting` field of `SubmitError::QueueFull`.
+/// `/health`'s `waiting_requests` is `Scheduler::waiting()` (every queued
+/// request); this is that minus the requests the free slots will take.
+pub(crate) fn queue_full(waiting: usize, running: usize, slots: usize, limit: usize) -> Option<usize> {
+    let free = slots.saturating_sub(running);
+    (waiting + 1 > limit + free).then(|| waiting.saturating_sub(free))
+}
+
 /// Copy the scheduler's gauges and totals into the shared stats.
 fn publish(sched: &Scheduler, stats: &WorkerStats) {
     let m = &stats.metrics;
@@ -698,5 +707,109 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
             m.store_usage.set(s.used_bytes as f64 / s.budget_bytes.max(1) as f64);
             m.store_entries.set(s.entries as f64);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_full_reports_the_requests_beyond_the_free_slots() {
+        // (waiting, running, slots, limit) -> refused with `waiting` reported
+        let table: [(usize, usize, usize, usize, Option<usize>); 7] = [
+            (0, 4, 4, 0, Some(0)),
+            (2, 4, 4, 2, Some(2)),
+            (3, 2, 4, 1, Some(1)),
+            (5, 1, 4, 2, Some(2)),
+            (1, 4, 4, 2, None),
+            (3, 1, 4, 1, None),
+            (4, 1, 4, 1, Some(1)),
+        ];
+        for (waiting, running, slots, limit, want) in table {
+            let got = queue_full(waiting, running, slots, limit);
+            assert_eq!(got, want, "queue_full({waiting}, {running}, {slots}, {limit})");
+            // what is reported is always the queue minus what the free slots take
+            if let Some(reported) = got {
+                assert_eq!(reported, waiting.saturating_sub(slots.saturating_sub(running)));
+            }
+        }
+    }
+
+    #[test]
+    fn queue_full_never_underflows() {
+        let table: [(usize, usize, usize, usize, Option<usize>); 7] = [
+            (0, 0, 4, 0, None),
+            (2, 1, 4, 0, None),
+            (1, 0, 4, 1, None),
+            (4, 0, 4, 0, Some(0)),
+            (2, 2, 4, 0, Some(0)),
+            // defensive: more running than slots (never reachable through the
+            // scheduler, but the arithmetic must still not wrap)
+            (0, 6, 4, 0, Some(0)),
+            (3, 6, 4, 2, Some(3)),
+        ];
+        for (waiting, running, slots, limit, want) in table {
+            assert_eq!(queue_full(waiting, running, slots, limit), want, "queue_full({waiting}, {running}, {slots}, {limit})");
+        }
+    }
+
+    #[test]
+    fn queue_full_boundary() {
+        for slots in [1usize, 4, 8] {
+            for running in 0..=slots {
+                let free = slots - running;
+                for limit in [0usize, 1, 3] {
+                    // one fewer queued than the limit plus the free slots: taken
+                    if limit + free >= 1 {
+                        assert_eq!(
+                            queue_full(limit + free - 1, running, slots, limit),
+                            None,
+                            "slots {slots} running {running} limit {limit}"
+                        );
+                    }
+                    // exactly the limit plus the free slots: refused, and all
+                    // `limit` of the queued requests are beyond the free slots
+                    assert_eq!(
+                        queue_full(limit + free, running, slots, limit),
+                        Some(limit),
+                        "slots {slots} running {running} limit {limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn health_waiting_is_the_scheduler_queue_length() {
+        // `publish()` copies `sched.waiting()` (every queued request) to
+        // `stats.waiting` -- `/health`'s `waiting_requests` -- and
+        // `sched.waiting_choices()` to `stats.waiting_choices`; with
+        // `sched.running()` in `stats.running` they obey
+        // waiting + waiting_choices + running == active.
+        let (slots, running, health_waiting, waiting_choices, limit) = (4usize, 2usize, 4usize, 3usize, 2usize);
+        let stats = WorkerStats::new(256);
+        stats.running.store(running, Ordering::Relaxed);
+        stats.waiting.store(health_waiting, Ordering::Relaxed);
+        stats.waiting_choices.store(waiting_choices, Ordering::Relaxed);
+        stats.active.store(health_waiting + waiting_choices + running, Ordering::Relaxed);
+        let (w, c, r, a) = (
+            stats.waiting.load(Ordering::Relaxed),
+            stats.waiting_choices.load(Ordering::Relaxed),
+            stats.running.load(Ordering::Relaxed),
+            stats.active.load(Ordering::Relaxed),
+        );
+        assert_eq!(a, 9);
+        assert_eq!(w + c + r, a, "waiting {w} + waiting_choices {c} + running {r} != active {a}");
+
+        // The refusal's `waiting` is the queue minus what the free slots take,
+        // so it is strictly less than `waiting_requests` here and does not
+        // depend on the waiting `n > 1` choices at all.
+        let reported = queue_full(health_waiting, running, slots, limit);
+        assert_eq!(reported, Some(2));
+        assert!(reported.unwrap() < health_waiting);
+
+        let msg = SubmitError::QueueFull { waiting: 2, limit }.to_string();
+        assert!(msg.contains("(2 waiting, --max-queue 2)"), "{msg}");
     }
 }
