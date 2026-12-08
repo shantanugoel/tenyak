@@ -10,11 +10,24 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 memmap2 = "0.9"
 libc = "0.2"
+io-uring = "0.7"
 tenyak-cuda = { path = "../tenyak-cuda" }
 
 [lib]
 name = "tenyak_model"
 path = "src/lib.rs"
+
+[[bin]]
+name = "rowcount"
+path = "src/bin/rowcount.rs"
+
+[[bin]]
+name = "memhog"
+path = "src/bin/memhog.rs"
+
+[[bin]]
+name = "ngdirect"
+path = "src/bin/ngdirect.rs"
 
 [[bin]]
 name = "inspect"

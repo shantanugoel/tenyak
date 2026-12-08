@@ -297,6 +297,30 @@ fn main() {
     // ---- timings
     if bench > 0 {
         println!("\n== kernel time (ms, mean of {bench}) ==");
+        // Bytes one decode call reads.  At T > 1 the routed experts overlap
+        // across rows, so the read set is the number of *distinct* experts in
+        // the first T rows of `idx_all`.  That is deterministic (Rng(5)), so
+        // count it rather than using E*(1-(1-k/E)^T), which is only exact in
+        // expectation and overstates the real read set by 1.8% at T=4 and 3.0%
+        // at T=16.
+        let per_expert = (2 * i * h + h * i) as f64;
+        let shared = (3 * is * h + h) as f64;
+        let distinct = |t: usize| -> f64 {
+            let mut seen = vec![false; e];
+            for r in 0..t {
+                for j in 0..k {
+                    seen[idx_all[r * k + j] as usize] = true;
+                }
+            }
+            seen.iter().filter(|&&s| s).count() as f64
+        };
+        let bytes_bf16 = |t: usize| distinct(t) * per_expert * 2.0 + shared * 2.0;
+        let bytes_fp8 = |t: usize| distinct(t) * per_expert + shared * 2.0;
+        // Every weight load is `__ldcs` (evict-first): `ld_stream16` for bf16
+        // (kernels/tenyak_moe.cu:1299) and `ld_stream8` for fp8 (:1515).  At
+        // T=1 the read set is 31.5 MB (FP8) / 56.6 MB (BF16), both over the
+        // 24 MiB L2, so these timings are DRAM-bound without any extra effort
+        // to make them cold.
         let time = |f: &dyn Fn()| -> f64 {
             f();
             s.sync().unwrap();
@@ -310,7 +334,13 @@ fn main() {
         for t in [1usize, 4, 16] {
             let a = time(&|| dec_bf16(t, &out_a, null, null));
             let b = time(&|| dec_fp8(t, sc, &out_b, null, null));
-            println!("  decode T={t:<5} bf16 {a:7.3}  fp8 {b:7.3}  ({:.2}x)", a / b);
+            println!(
+                "  decode T={t:<5} ({:3.0} distinct experts)  bf16 {a:7.3} ({:6.1} GB/s)  fp8 {b:7.3} ({:6.1} GB/s)  ({:.2}x)",
+                distinct(t),
+                bytes_bf16(t) / (a * 1e-3) / 1e9,
+                bytes_fp8(t) / (b * 1e-3) / 1e9,
+                a / b
+            );
         }
         for t in [64usize, 512, 4096] {
             let a = time(&|| grp_bf16(t, &out_a, null));

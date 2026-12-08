@@ -1168,6 +1168,24 @@ impl Scheduler {
                 }
             }
             let mut head_synced = self.spec_k > 0 && !self.engine.dflash.is_some();
+            // `Engine::new` skips the MTP head when `TENYAK_DFLASH` is set
+            // (`tenyak_model::mtp_head_wanted`).  `set_speculative` already
+            // forces `spec_k = 0` when there is neither a head nor a drafter,
+            // so `head_synced` cannot be true with the head absent and this
+            // guard never fires.  The real consequence of `TENYAK_DFLASH` being
+            // set without a drafter actually enabled is that speculation is
+            // silently lost, not that anything panics -- so a caller that sets
+            // the variable and never calls `enable_dflash_from_env` gets plain
+            // decoding and no diagnostic.  Kept as a belt-and-braces check in
+            // case that coupling in `set_speculative` ever changes.
+            if head_synced && self.engine.mtp.is_none() {
+                return Err(
+                    "MTP speculation requested but the head was not built: TENYAK_DFLASH is set, \
+                     so Engine::new skipped it, yet no drafter is enabled. Call \
+                     Engine::enable_dflash_from_env(), or set TENYAK_MTP=1 to build the head anyway."
+                        .to_string(),
+                );
+            }
             let mut tokens = p.tokens;
             let mut fed = Vec::new();
             let mut calls = Vec::new();

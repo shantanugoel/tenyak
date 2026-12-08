@@ -1159,6 +1159,11 @@ __device__ __forceinline__ int block_max_int(int v, int *sw, int nwarps, int tid
 #define QSA_HIST_BINS (1 << QSA_HIST_BITS)
 #define QSA_HIST_PASSES 3
 
+// Verification-only counters for #33's tie-break question (TENYAK_QSA_TIE_COUNT=1).
+__device__ unsigned long long g_qsa_tie_stats[4];
+__device__ int g_qsa_tie_on = 0;
+static int qsa_tie_count = -1;
+
 __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict__ pos,
                              float *__restrict__ scores, int *__restrict__ out_idx, int T,
                              int compress_ratio, int budget, int group_budget, int max_groups,
@@ -1245,9 +1250,29 @@ __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict
         // ---- collect: everything above v, then the first `need` ties ----
         const int c_gt = above;
         const int need = k_sel - c_gt;
+        // `need > 0` means ties at the threshold reach the k boundary, so the
+        // tie-break decides which groups are selected.  The current rule is
+        // traversal-order, not lowest-index, so a slab merge that used
+        // lowest-index would pick a different set -- this counts how often that
+        // would matter.
         int tie_local = 0;
         for (int g = lo + lane; g < hi; g += 32) tie_local += (fkey(srow[g]) == v) ? 1 : 0;
         const int tie_base = block_excl_scan(tie_local, scan, tid, nthreads);
+        // `need > 0` is a tautology -- the radix search maintains `above < k_sel`,
+        // so `need >= 1` for every row with `k_sel > 0`.  The quantity that
+        // answers the question is `n_eq > need`: more groups tie at the
+        // threshold than the tie-break takes, so the rule decides which one
+        // survives.  `block_sum_int` contains `__syncthreads()`, so it must run
+        // on every thread -- calling it under `tid == 0` is a divergent barrier
+        // and deadlocks.
+        const int n_eq = block_sum_int(tie_local, sw, nwarps, tid, lane, warp);
+        if (g_qsa_tie_on && tid == 0) {
+            atomicAdd(&g_qsa_tie_stats[0], 1ull);
+            if (n_eq > need) atomicAdd(&g_qsa_tie_stats[1], 1ull);
+            atomicAdd(&g_qsa_tie_stats[2], (unsigned long long)n_eq);
+            atomicAdd(&g_qsa_tie_stats[3], (unsigned long long)need);
+        }
+
 
         if (tid == 0) *cnt = 0;
         __syncthreads();
@@ -1457,6 +1482,10 @@ static inline size_t ty_qsa_indexer_workspace_bytes(int T, int S, int max_groups
     return ty_qsa_qprep_offset(T, S, max_groups) + (size_t)T * QSM_HQ * QSM_D * sizeof(bf16);
 }
 
+extern "C" int ty_qsa_tie_stats(unsigned long long *out4) {
+    return (int)cudaMemcpyFromSymbol(out4, g_qsa_tie_stats, 4 * sizeof(unsigned long long));
+}
+
 extern "C" int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *bytes) {
     if (!bytes) return -1;
     *bytes = ty_qsa_indexer_workspace_bytes(T, S, max_groups);
@@ -1473,6 +1502,16 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
                                int max_groups, int Hq_idx, int Hkv_idx, int D_idx,
                                int rotary_dim, int budget, int compress_ratio, float eps,
                                void *stream) {
+    if (qsa_tie_count < 0) {
+        const char *e2 = getenv("TENYAK_QSA_TIE_COUNT");
+        qsa_tie_count = (e2 && atoi(e2) != 0) ? 1 : 0;
+        if (qsa_tie_count) {
+            unsigned long long z[4] = {0, 0, 0, 0};
+            TY_CHECK(cudaMemcpyToSymbol(g_qsa_tie_stats, z, sizeof(z)));
+            int on = 1;
+            TY_CHECK(cudaMemcpyToSymbol(g_qsa_tie_on, &on, sizeof(on)));
+        }
+    }
     if (T <= 0) return 0;
     if (Hkv_idx != 1) return -1; // upstream squeezes the single indexer kv head
     // rotary rows: the positions, unless the caller has M-RoPE rows

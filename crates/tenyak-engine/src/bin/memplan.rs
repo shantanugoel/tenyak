@@ -21,7 +21,7 @@
 
 use std::path::Path;
 
-use tenyak_cuda::{device_info, Stream};
+use tenyak_cuda::{device_info, kernels, Stream};
 use tenyak_engine::state::StatePool;
 use tenyak_engine::KvDtype;
 use tenyak_engine::workspace::Workspace;
@@ -31,12 +31,86 @@ fn gib(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
+/// The per-forward workspaces `forward.rs` allocates *outside* `Workspace`:
+/// the MoE grouped-GEMM scratch, the GDN chunk pre-pass and the QSA indexer's
+/// score buffer.  `memplan` used to omit all of them, which is most of why its
+/// total read ~6 GiB low.  The pinned n-gram staging is added by the caller,
+/// which has the store and so knows the real row size.
+fn forward_workspaces(tc: &tenyak_model::TextConfig, max_tokens: usize, slots: usize, max_groups: usize) -> (u64, u64, u64) {
+    let moe = kernels::moe_workspace_bytes(
+        max_tokens,
+        tc.num_experts,
+        tc.num_experts_per_tok,
+        tc.hidden_size,
+        tc.moe_intermediate_size,
+    ) as u64;
+    let gdn = kernels::gdn_chunk_workspace_bytes_ex(
+        max_tokens + 64 * slots,
+        tc.linear_num_value_heads,
+        64,
+    ) as u64;
+    let qsa = kernels::qsa_indexer_workspace_bytes(max_tokens, slots, max_groups) as u64;
+    (moe.max(256), gdn.max(256), qsa.max(256))
+}
+
+/// The DFlash2 drafter's resident footprint, when `--dflash` is passed.
+///
+/// `DflashDraft::device_bytes()` (`dflash.rs:255`) is
+/// `w.bytes() + slots*NL*RING*KVROW*2 + max_rows*(NTAP*H + H + NL*512)*2`, and
+/// `load` uploads a *repacked* buffer (the file plus a duplicate `kv_all`), so
+/// the file size alone under-counts by ~0.5 GiB.  The engine reads the drafter
+/// directory from `TENYAK_DFLASH`; fall back to a sibling `dflash2`.
+fn dflash_bytes(model_dir: &Path, max_rows: usize, slots: usize) -> u64 {
+    const NL: u64 = 5;
+    const NTAP: u64 = 5;
+    const WINDOW: u64 = 2048;
+    const RING: u64 = WINDOW + 64;
+    const KVROW: u64 = 512;
+    const H: u64 = 2048;
+    let dir = std::env::var("TENYAK_DFLASH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| model_dir.parent().map(|p| p.join("dflash2")).unwrap_or_default());
+    let mut file = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.path().extension().and_then(|s| s.to_str()) == Some("safetensors") {
+                file += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    if file == 0 {
+        eprintln!("(--dflash: no drafter found at {}; its weights are not in the plan)", dir.display());
+        return 0;
+    }
+    // `load` repacks the file's K/V into one contiguous `kv_all`, so the
+    // resident weights are the file plus that duplicate.
+    let weights = file + 10 * 1024 * 1024;
+    let ring = slots as u64 * NL * RING * KVROW * 2;
+    let taps = max_rows as u64 * (NTAP * H + H + NL * 512) * 2;
+    weights + ring + taps
+}
+
+/// MemAvailable from /proc/meminfo, in bytes.  None where /proc is absent.
+fn read_mem_available() -> Option<u64> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let model_dir = Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b"));
     let mut slots = 8usize;
     let mut max_len = 32768usize;
-    let mut max_tokens = 2048usize;
+    // `tenyak-serve`'s `--row-budget` default.  This used to default to 2048,
+    // which planned qsa_ws at 0.33 GiB instead of 2.64 and the trunk workspace
+    // at 0.44 instead of 3.54 -- ~5.8 GiB under the shipped configuration.
+    let mut max_tokens = 16384usize;
     let mut checkpoints = tenyak_engine::prefix::DEFAULT_CHECKPOINTS;
     let mut dflash = false;
     let mut kv_gb: Option<f64> = None;
@@ -83,11 +157,14 @@ fn main() {
     );
 
     // weights, if the store can be opened (all shards present)
-    let (weight_bytes, ngram_bytes) = match ModelStore::open(model_dir) {
-        Ok(s) => (s.warmable_bytes(), s.ngram_bytes()),
+    let (weight_bytes, ngram_bytes, ngram_row_bytes) = match ModelStore::open(model_dir) {
+        Ok(s) => {
+            let row = s.ngram.as_ref().map(|t| t.row_bytes as u64);
+            (s.warmable_bytes(), s.ngram_bytes(), row)
+        }
         Err(e) => {
             println!("(weights not fully present: {e})");
-            (0, 0)
+            (0, 0, None)
         }
     };
     if weight_bytes > 0 {
@@ -100,7 +177,11 @@ fn main() {
     }
 
     let _s = Stream::new().expect("stream");
-    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0;
+    // `Engine::new` skips the MTP head when the DFlash2 drafter is in use
+    // (`tenyak_model::mtp_head_wanted`), so the plan must skip it too --
+    // otherwise it counts 1.35 GiB of KV and a 0.56 GiB workspace that will
+    // never be allocated.
+    let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0 && tenyak_model::mtp_head_wanted();
     // the prefix store: a conversation of `seq` tokens is stored with its
     // rows (KV, pooled keys, the head's) and three running-state copies (its
     // live end, prompt end and prompt tail), each rounded up to the store's
@@ -159,7 +240,13 @@ fn main() {
         return;
     }
     let state = StatePool::new(tc, slots, max_len, dtype).expect("state pool");
-    let ws = Workspace::new(tc, max_tokens, 1).expect("workspace");
+    // `tenyak-serve` builds the trunk workspace with
+    // `slots.max(SPEC_MAX_K+1).max(SPEC_MAX_ROWS)` logits rows (`worker.rs:350`),
+    // not 1.
+    let logits_rows = slots
+        .max(tenyak_engine::scheduler::SPEC_MAX_K + 1)
+        .max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
+    let ws = Workspace::new(tc, max_tokens, logits_rows).expect("workspace");
     let (fixed, per_token) = state.per_slot_bytes();
     println!(
         "state ({} KV rows): {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
@@ -190,16 +277,117 @@ fn main() {
 
     print_store(&state);
     let total_mem = info.total_mem as u64;
-    let used = weight_bytes + state.device_bytes() as u64 + ws.device_bytes() as u64 + prefix_bytes + store;
-    let headroom = total_mem.saturating_sub(used);
+    // The MTP head's KV rows.  `StatePool::device_bytes()` covers the trunk's
+    // QSA rows, the pooled indexer keys and the recurrent state, but *not* the
+    // head's own layer -- the engine allocates that separately, which is why
+    // memplan reported 13.78 GiB of state where the server allocates 15.13.
+    let head_kv = if mtp {
+        (state.per_slot_bytes().1 * max_len / state.n_full.max(1)) as u64 * slots as u64
+    } else {
+        0
+    };
+    let (moe_ws, gdn_ws, qsa_ws) = forward_workspaces(tc, max_tokens, slots, state.max_groups);
+    // Pinned n-gram staging: `max_tokens x ngram_heads() x row_bytes x layers`.
+    // The row size comes from the store when it opened (128 dims x 2 B); the
+    // engine falls back to 0 (-> the 4096 floor) when there is no table.
+    let ngram_row_bytes = ngram_row_bytes.unwrap_or(0);
+    let pinned = ((max_tokens as u64)
+        * (tc.ngram_heads() as u64)
+        * ngram_row_bytes
+        * (tc.ple_layer_ids.len().max(1) as u64))
+        .max(4096);
+    // The MTP head's own `Workspace` (`mtp.rs:299`): `max_rows` is
+    // `max_tokens.clamp(8, 2048)` (`forward.rs:515`), with `max_rows.min(256)`
+    // logits rows.
+    let mtp_rows = max_tokens.clamp(8, 2048);
+    let mtp_ws = if mtp {
+        Workspace::new(tc, mtp_rows, mtp_rows.min(256)).map(|w| w.device_bytes() as u64).unwrap_or(0)
+    } else {
+        0
+    };
+    // The rotary table: two `max_len x 64` fp32 tables (`forward.rs` rope pool).
+    let rope = (2 * max_len * 64 * 4) as u64;
+    // The speculative rollback snapshot buffer: one segment per slot's state.
+    let snap_buf = state.snapshot_bytes(0).max(4).next_multiple_of(256) as u64;
+    let drafter = if dflash { dflash_bytes(model_dir, max_tokens, slots) } else { 0 };
+    let used = weight_bytes
+        + state.device_bytes() as u64
+        + head_kv
+        + ws.device_bytes() as u64
+        + moe_ws
+        + gdn_ws
+        + qsa_ws
+        + pinned
+        + mtp_ws
+        + rope
+        + snap_buf
+        + prefix_bytes
+        + store
+        + drafter;
+    // `saturating_sub` here used to clamp an over-budget plan to "headroom
+    // 0.0 GiB", which is indistinguishable from exactly fitting.  Report the
+    // overage instead: a planner reading this must be able to see that a
+    // configuration does not fit.
+    let headroom = total_mem as i128 - used as i128;
+    println!("--- what the engine allocates that memplan used to omit ---");
+    if mtp {
+        println!("MTP head KV rows ({slots} x {max_len} x one layer): {:.2} GiB", gib(head_kv));
+        println!("MTP head workspace ({mtp_rows} rows): {:.2} GiB", gib(mtp_ws));
+    }
+    println!("QSA indexer score workspace (qsa_ws, {max_tokens} x {} groups): {:.2} GiB", state.max_groups, gib(qsa_ws));
+    println!("MoE grouped-GEMM scratch: {:.2} GiB", gib(moe_ws));
+    println!("GDN chunk pre-pass: {:.2} GiB", gib(gdn_ws));
+    println!("n-gram pinned staging: {:.2} GiB", gib(pinned));
+    println!("rotary table: {:.2} GiB", gib(rope));
+    println!("speculative rollback snapshot buffer: {:.2} GiB", gib(snap_buf));
+    if dflash {
+        println!("DFlash2 drafter (weights + ring + tap buffers): {:.2} GiB", gib(drafter));
+    }
+    // `total_mem` is what the device reports, but the OS is already using some
+    // of it.  /proc/meminfo's MemAvailable is the number a run can actually
+    // claim, so print both and judge the plan against the smaller.
+    let mem_available = read_mem_available();
     println!(
         "total {:.1} GiB, planned {:.1} GiB, headroom {:.1} GiB",
         gib(total_mem),
         gib(used),
-        gib(headroom)
+        headroom as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    if let Some(avail) = mem_available {
+        let hard = avail as i128 - used as i128;
+        // The n-gram table is mmap'd page cache, so it is reclaimable: under
+        // pressure the kernel drops the pages and re-reads them from NVMe.  It
+        // is therefore not a hard requirement, but a run that evicts it pays
+        // disk reads on the gather.  Report both bounds rather than picking one
+        // -- this is exactly the gap that made 4x512k look like it fit (98.2
+        // GiB) when the run actually wanted 118 GiB.
+        let soft = hard - ngram_bytes as i128;
+        println!(
+            "MemAvailable {:.1} GiB: headroom {:.1} GiB with the n-gram table resident, {:.1} GiB with it evicted{}",
+            gib(avail),
+            soft as f64 / (1024.0 * 1024.0 * 1024.0),
+            hard as f64 / (1024.0 * 1024.0 * 1024.0),
+            if soft < 0 && hard < 0 {
+                "  *** DOES NOT FIT ***"
+            } else if soft < 0 {
+                "  (fits only by evicting the n-gram table -- expect gather I/O)"
+            } else {
+                ""
+            }
+        );
+    }
+    if headroom < 0 {
+        println!(
+            "*** DOES NOT FIT: over budget by {:.1} GiB ***",
+            -(headroom as f64) / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
+    println!(
+        "(still not counted: the MTP head's bookkeeping buffers, the DFlash2 SpecRecord, the lazily-allocated 127 MB prompt-logits buffer, and the CUDA context / allocator fragmentation / cuBLASLt workspace)"
     );
     if per_token > 0 && weight_bytes > 0 {
-        let extra_seqs = headroom as usize / (fixed + per_token * max_len);
+        let head_kv_per_seq = if mtp { per_token * max_len / state.n_full.max(1) } else { 0 };
+        let extra_seqs = (headroom.max(0) as u64 / (fixed + per_token * max_len + head_kv_per_seq) as u64) as usize;
         println!(
             "with this plan, {} more full-context ({}-token) sequences fit",
             extra_seqs, max_len
@@ -208,7 +396,21 @@ fn main() {
         // Every KV format side by side (the trunk's QSA layers and the MTP
         // head's; the pooled indexer keys stay bf16 in all of them).  The
         // state budget is what the weights and the workspace leave.
-        let state_budget = total_mem.saturating_sub(weight_bytes + ws.device_bytes() as u64);
+        // The state budget is what the weights, the workspaces and the
+        // prefix pool leave -- not just weights and the trunk workspace, which
+        // over-stated it by ~42%.
+        let fixed_overhead = ws.device_bytes() as u64
+            + moe_ws
+            + gdn_ws
+            + qsa_ws
+            + pinned
+            + mtp_ws
+            + rope
+            + snap_buf
+            + prefix_bytes
+            + store
+            + drafter;
+        let state_budget = total_mem.saturating_sub(weight_bytes + fixed_overhead);
         let idx_per_token = state.n_full * tc.indexer_head_dim * 2 / tc.indexer_compress_ratio.max(1);
         let layers = state.n_full + usize::from(mtp);
         println!(

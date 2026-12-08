@@ -97,6 +97,16 @@ SETS = {
     "1x": [f"{CHAT}/write.ids"],
 }
 DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "mtp": {}, "dflash": {"TENYAK_DFLASH": DFLASH}}
+# Engine::new skips the MTP head when TENYAK_DFLASH is set (it is dead weight under
+# the drafter).  Two different things follow, and the gate has to cover both:
+#
+#   DFLASH_ENV      -- the SHIPPED configuration: drafter on, head off.  Used where
+#                      a paired MTP variant already covers the head.
+#   DFLASH_MTP_ENV  -- drafter on AND head on, for the two checks that run unpaired
+#                      (prefixcheck, forkcheck) and would otherwise silently skip
+#                      their MTP blocks while still printing PASS.
+DFLASH_ENV = {"TENYAK_DFLASH": DFLASH}
+DFLASH_MTP_ENV = {"TENYAK_DFLASH": DFLASH, "TENYAK_MTP": "1"}
 # quantised KV cache formats (--kv-cache-dtype; TENYAK_KV_DTYPE for the check binaries)
 KV_DTYPES = ["fp8", "nvfp4"]
 # mean |dlogit| of the image prompt's last 40 rows against HF bf16: 0.50 when
@@ -247,19 +257,46 @@ class Gate:
         self.expect("correct", "forwardcheck", [f"{T}/forwardcheck", M, "refdata/oracle/real-bf16"], r"^\d+ checks, all passed", real=True)
         self.expect("correct", "mtpcheck", [f"{T}/mtpcheck", M, "refdata/oracle/real-mtp"], r"^\d+ checks, all passed", real=True)
         self.expect("correct", "graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", real=True)
+        # The narrow MoE tile (TY_BM_NARROW_MAX_T, default 255) is the path
+        # every B=32..128 decode takes, and nothing above reaches it: SETS is
+        # 1x/2x/4x (T <= 4 -> the fused moe_decode), stage_fp8's nllcheck runs at
+        # --chunk 2048/1024 (T >= 256 -> the pipelined kernel), and moefp8check's
+        # grouped section forces TENYAK_MOE_PIPE_MIN_T=1 (BM = pipe_bm = 128).
+        # So moecheck at T=32 and T=128 is the only thing that executes it.
+        for t in (32, 128):
+            self.expect("correct", f"moecheck T={t} (narrow MoE tile)", [f"{T}/moecheck", M, "--t", str(t), "--bench", "1"],
+                        r"moecheck: PASS", real=True)
+        # --runs 1 only initialises `base`: the comparison branch never runs and
+        # `bad == 0` prints DETERMINISTIC unconditionally.  Two runs required.
+        self.expect("correct", "detcheck T=200 (narrow MoE tile)", [f"{T}/detcheck", M, "--t", "200", "--runs", "2", "--nocap"],
+                    r"detcheck: DETERMINISTIC", real=True)
         self.expect("correct", "servecheck", [f"{T}/servecheck", M], r"servecheck: PASS", real=True)
-        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+        for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
             self.expect("correct", f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS",
                         env=env, real=True)
+            # TENYAK_DFLASH_FP8=1 quantises the drafter and the 64k lm_head slice
+            # and routes them through k_skinny_fp8.  It shipped a 4-stream crash
+            # that only ad-hoc measurement caught, so it gets its own row.
+            if d == "DFlash2":
+                self.expect("correct", "schedcheck spec DFlash2 FP8 drafter", [f"{T}/schedcheck", M, "--spec-only"],
+                            r"schedcheck: PASS", env={**env, "TENYAK_DFLASH_FP8": "1"}, real=True)
             self.expect("correct", f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env, real=True,
                         detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
             lp_args = ["--golden", "refdata/oracle/real-bf16"] if d == "MTP" else ["--spec-only"]
             self.expect("correct", f"logprobcheck {d}", [f"{T}/logprobcheck", M] + lp_args, r"logprobcheck: PASS", env=env,
                         real=True, detail_re=r"^ok   (forward_seq301: vs HF log_softmax: within .*?,.*?\d+ positions|.*bit-identical to plain decoding: identical.*)")
         self.expect("correct", "prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
-                    env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
+                    env=DFLASH_MTP_ENV, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("correct", "forkcheck", [f"{T}/forkcheck", M], r"forkcheck: PASS",
-                    env={"TENYAK_DFLASH": DFLASH}, real=True, detail_re=r"^(DFlash2: .*)$")
+                    env=DFLASH_MTP_ENV, real=True, detail_re=r"^(DFlash2: .*)$")
+        # A head-off graph-capture check.  An earlier version of the all_resident()
+        # fix left an engine with the MTP head skipped unable to capture CUDA
+        # graphs at all, and nothing in stage_correct ran with TENYAK_DFLASH set.
+        # Note this is *not* the full shipped configuration: graphcheck never calls
+        # enable_dflash_from_env(), so the drafter is off here too.  What it covers
+        # is the head-off all_resident() path, which is the bug class.
+        self.expect("correct", "graphcheck head off", [f"{T}/graphcheck", M], r"graphcheck: PASS",
+                    env=DFLASH_ENV, real=True)
         self.expect("correct", "kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed", real=True,
                     detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
         self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
@@ -272,7 +309,7 @@ class Gate:
         m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
         d = float(m.group(1)) if m else float("inf")
         self.check("correct", "mmcheck logit drift", d <= MM_DLOGIT_MAX, f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX})")
-        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+        for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
             self.expect("correct", f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/ref", "--spec", "96"],
                         r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
                         detail_re=r"(\d+ drafts accepted)")
@@ -289,11 +326,43 @@ class Gate:
         self.check("correct", "mmcheck video logit drift", d <= MM_DLOGIT_MAX,
                    f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX}); {g.group(1) if g else '?'}"
                    + (f"; forced: {t.group(1)}" if t else ""))
-        for d, env in [("MTP", {}), ("DFlash2", {"TENYAK_DFLASH": DFLASH})]:
+        for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
             self.expect("correct", f"mmcheck video --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/video-ref", "--spec", "96"],
                         r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
                         detail_re=r"(\d+ drafts accepted)")
         self.kv_dtypes()
+
+    def kld(self, model, chunk, tag, extra, env=None):
+        """`nllcheck --kld-cmp` against a saved reference: (mean, p99, captured mass).
+
+        Truncated KL(p_ref || p_cand) over the reference's top-256 log-probabilities,
+        every 8th position, with the candidate evaluated at the reference's own
+        indices.  The captured mass is reported so the truncation is visible."""
+        rc, out = self.run(f"nllcheck kld {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
+                                                   "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True)
+        m = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
+        return rc, (float(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
+
+    def kld_bound(self, stage, name, floor, q):
+        """The KLD bar for a quantised checkpoint: the distribution shift may be at most
+        2x bf16's own chunk-size noise floor, and the reference's captured mass must stay
+        above 0.95 so the truncation cannot hide a large divergence.
+
+        Measured when this was set up (essay, 6144 positions): floor 2.7508e-2 mean /
+        2.4000e-1 p99, FP8 3.3854e-2 / 2.9528e-1 -- i.e. 1.23x the floor.
+
+        This is a sharper instrument than argmax+NLL, which half-range-clipped FP8
+        and block-scaleless NVFP4 both pass.  It is not a substitute for kvqcheck's
+        bit-exact reference: measured on three injected faults it catches
+        block-scaleless NVFP4 decisively (44x the floor) but MISSES the half-range
+        clip (+5% over the floor) and a 1.1x row scale (inside noise).
+
+        p99 is reported for visibility but not gated -- the mean plus the captured
+        mass bound is the bar."""
+        ok = q[0] <= 2.0 * floor[0] and q[2] >= 0.95
+        self.check(stage, name, ok,
+                   f"mean KLD {q[0]:.4e} (floor {floor[0]:.4e}, {q[0] / floor[0]:.2f}x), "
+                   f"p99 {q[1]:.4e} (floor {floor[1]:.4e}), captured mass {q[2]:.6f}")
 
     def nll_bound(self, stage, name, floor, q):
         """The quantisation bar (the FP8 checkpoint's): bf16's own noise floor -- the same text
@@ -401,6 +470,18 @@ class Gate:
             self.check("fp8", "NLL vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")
         else:
             self.nll_bound("fp8", "NLL vs bf16", floor, q)
+
+        # The distribution-level bar (#20).  Argmax agreement plus a mean-NLL shift is
+        # coarse enough that known-bad builds pass it -- half-range-clipped FP8 and
+        # block-scaleless NVFP4 both do -- so KLD is the sharper gate for anything lossy.
+        kref = os.path.join(self.dir, "kld-bf16-2048.txt")
+        rk0, _ = self.kld(MODEL, 2048, "bf16 2048 ref", ["--kld-save", kref])
+        rk1, kfloor = self.kld(MODEL, 1024, "bf16 1024 (floor)", ["--kld-cmp", kref])
+        rk2, kq = self.kld(FP8_MODEL, 2048, "fp8 2048", ["--kld-cmp", kref])
+        if rk0 or rk1 or rk2 or not kfloor or not kq:
+            self.check("fp8", "KLD vs bf16", False, f"rc={rk0}/{rk1}/{rk2}")
+        else:
+            self.kld_bound("fp8", "KLD vs bf16", kfloor, kq)
         self.stage_exact("fp8", FP8_MODEL, "fp8_")
 
     # ---- perf -----------------------------------------------------------

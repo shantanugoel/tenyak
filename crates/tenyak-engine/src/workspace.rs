@@ -115,8 +115,26 @@ impl Workspace {
 
         let bf = |rows: usize, cols: usize| rows * cols * 2;
 
+        // `ple_conv_out` aliases `ple_key`.  Their liveness is disjoint inside
+        // a forward: `ple_key` is written at forward.rs:1808, re-normed in
+        // place at :1813 and last read by the signed-sqrt gate at :1819;
+        // `ple_conv_out` is written by the dilated conv at :1838 and read by
+        // the add at :1843.  `replay_multi` (:2620) also writes `ple_conv_out`
+        // and never touches `ple_key`, and every PLE execution rewrites
+        // `ple_key` from scratch, so nothing survives across calls.
+        //
+        // Do NOT alias `ple_gated_n` here instead: `k_causal_conv1d_dilated_slots`
+        // reads rows `t-9..t` in the same thread loop that writes row `t`, so an
+        // in-place alias would corrupt the result.
+        let ple_key = b(bf(t, hdim), "ple_key")?;
+        // SAFETY: the view is the same size as `ple_key` and does not outlive
+        // it -- both are fields of this struct, and `ple_key` owns the bytes.
+        let ple_conv_out = unsafe { DeviceBuf::borrowed(ple_key.as_ptr(), bf(t, hdim)) };
+
         Ok(Self {
             max_tokens: t,
+            ple_key,
+            ple_conv_out,
             hidden: b(bf(t, hdim), "hidden")?,
             normed: b(bf(t, hdim), "normed")?,
             mix_w: b(bf(t, hdim), "mix_w")?,
@@ -154,11 +172,10 @@ impl Workspace {
             sh_gate_sig: b(bf(t, 1), "sh_gate_sig")?,
 
             ple_emb: b(bf(t, pe), "ple_emb")?,
-            ple_key: b(bf(t, hdim), "ple_key")?,
+
             ple_val: b(bf(t, h), "ple_val")?,
             ple_gated: b(bf(t, hdim), "ple_gated")?,
             ple_gated_n: b(bf(t, hdim), "ple_gated_n")?,
-            ple_conv_out: b(bf(t, hdim), "ple_conv_out")?,
 
             token_ids: b(t * 4, "token_ids")?,
             positions: b(t * 4, "positions")?,
@@ -201,6 +218,9 @@ impl Workspace {
             &self.logits, &self.argmax_idx, &self.logits_in, &self.row_idx,
         ]
         .iter()
+        // Skip aliased views: `ple_conv_out` is a non-owning view of `ple_key`,
+        // so counting it would double-count 0.25 GiB at T=16384.
+        .filter(|b| b.is_owned())
         .map(|b| b.bytes())
         .sum()
     }

@@ -68,6 +68,13 @@ fn main() {
     if (!plain && mtp_k == 0) || std::env::var("DF_HOOKS").is_ok() {
         e.enable_dflash(Path::new(&ddir), block).expect("dflash");
     }
+    if mtp_k > 0 && e.mtp.is_none() {
+        eprintln!(
+            "--mtp {mtp_k} needs the MTP head, but it was not built: TENYAK_DFLASH is set, so \
+             Engine::new skipped it. Set TENYAK_MTP=1 to build it for this A/B."
+        );
+        std::process::exit(2);
+    }
     let slot = e.new_sequence().unwrap();
     let mut logits = Vec::new();
     let t0 = std::time::Instant::now();

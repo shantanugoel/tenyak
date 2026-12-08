@@ -198,7 +198,8 @@ tokens and did not reproduce — if it is seen again, profile it.
 Measured performance: see Tier 0 and `docs/BENCH.md` "Current numbers".
 Vision tower 640×480 **27.2 ms/image**. State: 61.6 MiB fixed per sequence +
 20.62 KiB/token → 2 streams @1M, 5 @512k, 10 @256k, 20 @128k, 75 @32k.
-`memplan --slots 4 --len 524288 --tokens 8192` plans **111.0 of 121.7 GiB**.
+`memplan --slots 4 --len 524288` plans **129.2 of 121.7 GiB — over budget by 7.5 GiB**
+(the old plan said 111.0; #38 fixed the accounting).
 
 ---
 
@@ -296,7 +297,7 @@ router's top-8 selection).
 
 **Done when:** `tools/coldboot 8 "1"` reports ~3 s, warm steady-state decode is
 unchanged within noise (50.8 ms/token at 64k), and `memplan` still reports
-111.0 of 121.7 GiB.
+129.2 of 121.7 GiB — over budget by 7.5 GiB (was 111.0 before #38).
 
 **Risk:** `device_ptr` is called from the forward thread and from 12 warmer
 threads; a slice bitmap needs its own synchronisation. And `drop_source_pages`
@@ -320,7 +321,8 @@ queries flattened the slope: 1,949 → 1,257 ms/chunk at 16k, 3,110 → 1,535 at
 
 **Done when:** warm prefill tok/s and decode ms/token are reported at 1M for
 1 stream and at 512k for 4 streams, and the 4 × 512k run's memory behaviour is
-stated (it plans 111.0 of 121.7 GiB, leaving ~10 GiB of page cache for a 38 GiB
+stated (it plans 129.2 of 121.7 GiB — **over budget by 7.5 GiB**, not 111.0; the
+accounting was fixed in #38. A 38 GiB
 n-gram table that a 2M-token prefill touches essentially in full).
 
 ### 3. Usable: DONE

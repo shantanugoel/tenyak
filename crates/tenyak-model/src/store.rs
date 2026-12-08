@@ -43,6 +43,7 @@ use std::sync::{Arc, OnceLock};
 use memmap2::{Mmap, MmapOptions};
 use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_HOST_TO_DEVICE};
 
+use crate::mtp_head_wanted;
 use crate::safetensors::{Dtype, ShardHeader};
 
 /// A byte range of one shard file.
@@ -386,6 +387,39 @@ fn page_size() -> usize {
 /// Overridable with `TENYAK_NGRAM_THREADS`; the default of 8 is the point where
 /// `docs/DESIGN.md` §3.0 measured the gather stop improving (3.93 ms/token on
 /// one thread, 0.71 ms/token on eight).
+/// Whether the n-gram rows are read with `O_DIRECT` (no page cache).
+/// `TENYAK_NGRAM_DIRECT=1` opts in; see [`ModelStore::gather_ngram_row`].
+pub fn ngram_direct() -> bool {
+    std::env::var("TENYAK_NGRAM_DIRECT").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+}
+
+/// A 512-byte aligned heap buffer, as `O_DIRECT` requires.
+struct AlignedBuf {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+}
+
+impl AlignedBuf {
+    fn new(bytes: usize) -> Self {
+        let layout = std::alloc::Layout::from_size_align(bytes, 512).expect("layout");
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "aligned alloc");
+        Self { ptr, layout }
+    }
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) }
+    }
+}
+
 pub fn ngram_gather_threads() -> usize {
     std::env::var("TENYAK_NGRAM_THREADS")
         .ok()
@@ -660,7 +694,17 @@ impl ModelStore {
         // tensors go first; the small ones are packed after them.
         const BIG: usize = 2 << 20;
         const SMALL_ALIGN: usize = 4096;
-        let mut ids: Vec<usize> = self.warm_order();
+        // Every warmable tensor, head included: the holder is shared and the
+        // *client's* environment decides whether it reads the MTP head, so
+        // filtering here would make a holder started with `TENYAK_DFLASH` set
+        // unusable by a client with `TENYAK_MTP=1` (the import hard-errors on a
+        // missing tensor).  Holding 1.60 GiB more is the cheap side of that.
+        let mut ids: Vec<usize> = self
+            .infos
+            .iter()
+            .filter(|i| !i.is_ngram())
+            .map(|i| i.id)
+            .collect();
         ids.sort_by_key(|&id| self.infos[id].nbytes < BIG);
         let mut offs = vec![0usize; self.infos.len()];
         let mut total = 0usize;
@@ -905,16 +949,24 @@ impl ModelStore {
         }
     }
 
-    /// Whether every weight except the n-gram table is fully resident (so a
-    /// forward pass will not have to stop for a promotion).
+    /// Whether every weight the engine will actually read is fully resident
+    /// (so a forward pass will not have to stop for a promotion).
+    ///
+    /// This must use the same predicate as [`ModelStore::warm_order`]: when the
+    /// MTP head is skipped (`mtp_head_wanted`), its tensors are never promoted
+    /// *and* never read, so counting them here would leave `all_resident` false
+    /// forever -- which silently disables CUDA graph capture (`forward.rs:1385`)
+    /// and spins `ctxbench`/`dflashbench` in their wait loop.
     pub fn all_resident(&self) -> bool {
         if self.all_resident.load(Ordering::Acquire) {
             return true;
         }
+        let want_mtp = mtp_head_wanted();
         let all = self
             .infos
             .iter()
             .filter(|i| !i.is_ngram())
+            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
             .all(|i| self.is_resident(i.id));
         if all {
             self.all_resident.store(true, Ordering::Release);
@@ -1409,11 +1461,18 @@ impl ModelStore {
     /// Ids in the order the warmer should promote them: dense weights first
     /// (they are needed by every token), then experts, file-sequentially within
     /// each class. The n-gram table is excluded — it is never copied.
+    ///
+    /// The MTP head's weights are excluded too when the DFlash2 drafter is in
+    /// use: nothing reads them (every scheduler path gates on
+    /// `!dflash.is_some()`), so promoting them costs 1.60 GiB of resident
+    /// memory for nothing.
     pub fn warm_order(&self) -> Vec<usize> {
+        let want_mtp = mtp_head_wanted();
         let mut ids: Vec<usize> = self
             .infos
             .iter()
             .filter(|i| !i.is_ngram())
+            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
             .map(|i| i.id)
             .collect();
         // FP8 block scales are named like experts but are small and needed by
@@ -1425,10 +1484,27 @@ impl ModelStore {
         ids
     }
 
+    /// Bytes the warmer will promote: everything except the n-gram table, and
+    /// except the MTP head's weights when the DFlash2 drafter makes them dead
+    /// (`mtp_head_wanted`).  Kept in step with [`ModelStore::warm_order`].
+    /// The tensor index, for tools that need a tensor's shard and offset
+    /// (the n-gram table's `O_DIRECT` probe, `ngdirect`, uses it).
+    pub fn infos(&self) -> &[TensorInfo] {
+        &self.infos
+    }
+
+    /// The shards, each of which already holds an `O_DIRECT` descriptor in
+    /// `dfd` (-1 when opening one failed).
+    pub fn shards(&self) -> &[Shard] {
+        &self.shards
+    }
+
     pub fn warmable_bytes(&self) -> u64 {
+        let want_mtp = mtp_head_wanted();
         self.infos
             .iter()
             .filter(|i| !i.is_ngram())
+            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
             .map(|i| i.nbytes as u64)
             .sum()
     }
@@ -1801,8 +1877,19 @@ impl ModelStore {
             .collect()
     }
 
-    /// Copy one n-gram row out of the page cache into `dst`.
-    /// `dst` must be `row_bytes` long. Touching a cold row faults it in.
+    /// Copy one n-gram row into `dst`.  `dst` must be `row_bytes` long.
+    ///
+    /// By default the row comes out of the page cache (the `mmap`), so a cold
+    /// row faults a 4 KiB page in and the box spends whatever the kernel
+    /// decides on caching rows it may never read again.
+    ///
+    /// `TENYAK_NGRAM_DIRECT=1` reads with `O_DIRECT` instead, which populates no
+    /// page cache at all.  Measured with `ngdirect` (`O_DIRECT` + `io_uring`,
+    /// the whole batch in flight): 0.156-0.177 ms/call at 16 rows against the
+    /// `pread` path's 0.154 ms cold and 0.014 ms warm.  So the latency cost is
+    /// ~0.14 ms/token (0.4% of a 32 ms step) and the win is that the table stops
+    /// competing for the 121.6 GiB pool -- at 4 x 172032 the working set is
+    /// ~26.3 GiB against ~21.7 GiB free, so this is what frees it.
     pub fn gather_ngram_row(&self, row: usize, dst: &mut [u8]) -> Result<(), String> {
         let t = self
             .ngram
@@ -1812,8 +1899,63 @@ impl ModelStore {
             return Err(format!("n-gram row {row} out of range {}", t.total_rows));
         }
         let (tid, off) = t.locate(row);
+        if ngram_direct() {
+            return self.gather_ngram_row_direct(tid, off, t.src_row_bytes, &t.decode, dst);
+        }
         let src = &self.host_bytes(tid)[off..off + t.src_row_bytes];
         match &t.decode {
+            None => dst.copy_from_slice(src),
+            Some(lut) => {
+                for (d, &q) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    *d = lut[q as usize].to_le_bytes();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `gather_ngram_row` with `O_DIRECT`: read the row off NVMe without
+    /// touching the page cache.  `O_DIRECT` needs a 512-byte aligned offset and
+    /// length, so the row (256 B) is read as 512 B into an aligned staging
+    /// buffer and the row's bytes copied out of it.
+    fn gather_ngram_row_direct(
+        &self,
+        tid: usize,
+        off: usize,
+        src_row_bytes: usize,
+        decode: &Option<Arc<[u16; 256]>>,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        // `O_DIRECT` needs a 512-byte aligned offset and length.  A row is 256 B
+        // and the shard tensors are not 256-byte aligned, so a row can start up
+        // to 511 bytes into a block and straddle it -- read two blocks and take
+        // the row out of the middle.
+        const ALIGN: usize = 512;
+        const READ: usize = 2 * ALIGN;
+        let info = &self.infos[tid];
+        let fd = self.shards[info.shard].dfd;
+        if fd < 0 {
+            return Err(format!("shard {} has no O_DIRECT descriptor", info.shard));
+        }
+        let abs = info.offset as u64 + off as u64;
+        let lo = (abs / ALIGN as u64) * ALIGN as u64;
+        let skip = (abs - lo) as usize;
+        debug_assert!(skip + src_row_bytes <= READ, "row {skip}+{src_row_bytes} exceeds the {READ}-byte read");
+        let mut buf = AlignedBuf::new(READ);
+        let n = unsafe {
+            libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, READ, lo as libc::off_t)
+        };
+        // A read at the end of a shard returns short; that is fine as long as it
+        // covered the row.
+        if n < (skip + src_row_bytes) as isize {
+            return Err(format!(
+                "n-gram O_DIRECT read at {lo}: {n} bytes, need {} ({})",
+                skip + src_row_bytes,
+                std::io::Error::last_os_error()
+            ));
+        }
+        let src = &buf.as_slice()[skip..skip + src_row_bytes];
+        match decode {
             None => dst.copy_from_slice(src),
             Some(lut) => {
                 for (d, &q) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
@@ -1858,7 +2000,26 @@ impl ModelStore {
 
         // Threads to use: enough to saturate the NVMe queue, but not so many
         // that they fight the GPU's own threads for the 20 cores.
-        let threads = ngram_gather_threads().min(rows.len() / 64).max(1);
+        //
+        // The divisor stays at 64: a decode token's 16 rows then gather on one
+        // thread.  Fanning out is only worth it when the rows are cold, and the
+        // table is warm in normal operation -- measured at 1 stream, divisor 8
+        // costs **2.5% of decode** (33.5 vs 32.5 ms/token) because spawning a
+        // `thread::scope` for 16 rows costs more than the reads.  A cold table is
+        // 1.38x faster with divisor 8, but a per-call coldness probe measured
+        // worse than either (34.7 ms/token), so the simple rule wins.
+        //
+        // (An earlier comment here quoted 25.8x / 14.8x / 37.6x speedups from
+        // `gathertiming`.  Those are retracted -- see docs/BENCH.md #34.)
+        //
+        // `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it; set it to 8 for a workload
+        // whose table genuinely does not fit in page cache.
+        let per_thread = std::env::var("TENYAK_NGRAM_MIN_ROWS_PER_THREAD")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64)
+            .max(1);
+        let threads = ngram_gather_threads().min(rows.len() / per_thread).max(1);
         if threads <= 1 {
             for (i, &r) in rows.iter().enumerate() {
                 self.gather_ngram_row(r as usize, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;

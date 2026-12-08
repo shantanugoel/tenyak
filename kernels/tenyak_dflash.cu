@@ -430,6 +430,69 @@ __global__ void k_df_topk_final(const float *__restrict__ pv, const int *__restr
     }
 }
 
+// Merge two top-16 sets per row into the row's top-16 (descending).  One warp
+// per row, one candidate per lane; a lane's rank is how many of the 32 beat it
+// under `df_better`, which is a strict total order because the two sets hold
+// disjoint column indices, so every rank below 16 is unique and the scatter
+// needs no atomics.
+__global__ void k_df_merge16(const float *__restrict__ va, const int *__restrict__ ia,
+                             const float *__restrict__ vb, const int *__restrict__ ib,
+                             float *__restrict__ ov, int *__restrict__ oi, int rows) {
+    int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int t = threadIdx.x & 31;
+    // `rows` must be passed: the old guard compared r against
+    // gridDim.x * (blockDim.x / 32), which is exactly the number of warps
+    // launched, so it was never true and a 1-stream draft (rows = 7) ran an
+    // extra out-of-bounds warp.
+    if (r >= rows) return;
+    const float *A = va + (size_t)r * DF_TOPK;
+    const int *IA = ia + (size_t)r * DF_TOPK;
+    const float *B = vb + (size_t)r * DF_TOPK;
+    const int *IB = ib + (size_t)r * DF_TOPK;
+    float v = t < DF_TOPK ? A[t] : B[t - DF_TOPK];
+    int i = t < DF_TOPK ? IA[t] : IB[t - DF_TOPK];
+    int rank = 0;
+#pragma unroll
+    for (int j = 0; j < 2 * DF_TOPK; ++j) {
+        float w = j < DF_TOPK ? A[j] : B[j - DF_TOPK];
+        int k = j < DF_TOPK ? IA[j] : IB[j - DF_TOPK];
+        if (df_better(w, k, v, i)) ++rank;
+    }
+    if (rank < DF_TOPK) {
+        ov[(size_t)r * DF_TOPK + rank] = v;
+        oi[(size_t)r * DF_TOPK + rank] = i;
+    }
+}
+
+// `k_df_topk16` reports column indices relative to the slice it was given, so
+// the control-token topk returns 0..275, not real token ids.  Merging those
+// against cand_i (0..vocab) made `<|im_end|>` arrive as id 2 with its own
+// logit, and made the two id sets overlap, breaking df_better's strict total
+// order.  Rebase them to [CTRL_FIRST, vocab) before the merge.
+__global__ void k_df_add_offset(int *ix, int n, int off) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) ix[i] += off;
+}
+
+extern "C" int ty_df_add_offset(void *ix, int n, int off, void *stream) {
+    if (n <= 0) return 0;
+    int th = 128, bl = (n + th - 1) / th;
+    k_df_add_offset<<<bl, th, 0, (cudaStream_t)stream>>>((int *)ix, n, off);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int ty_df_merge16(const void *va, const void *ia, const void *vb, const void *ib,
+                             void *out_v, void *out_i, int rows, void *stream) {
+    int warps_per_block = 8;
+    int blocks = (rows + warps_per_block - 1) / warps_per_block;
+    k_df_merge16<<<blocks, warps_per_block * 32, 0, (cudaStream_t)stream>>>(
+        (const float *)va, (const int *)ia, (const float *)vb, (const int *)ib,
+        (float *)out_v, (int *)out_i, rows);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
 extern "C" int ty_df_topk16(const void *x, int rows, int cols, int ld, void *scratch_v,
                             void *scratch_i, float *out_v, int *out_i, void *stream) {
     dim3 g(rows, DF_TK_CH);

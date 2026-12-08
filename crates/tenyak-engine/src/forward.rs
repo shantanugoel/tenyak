@@ -195,6 +195,9 @@ pub struct Engine {
     cap_slot: usize,
     /// The MTP head, when the checkpoint has one.
     pub mtp: Option<crate::mtp::MtpHead>,
+    /// Pinned host staging for the logits D2H, grown on demand and reused
+    /// across calls (issue #35).  Sized for `nrows * vocab` bf16 values.
+    pub(crate) logits_stage: tenyak_cuda::PinnedBuf,
     /// The DFlash2 drafter, if enabled ([`Engine::enable_dflash`]).
     pub dflash: Option<crate::dflash::DflashDraft>,
     /// Per slot: how many rows the last forward covered.
@@ -504,8 +507,15 @@ impl Engine {
         // activations of the head's own layer; `max_rows` is how many rows it
         // may process in one call (the draft steps are one row each, the
         // context fill after a prefill is chunked).
+        //
+        // With the DFlash2 drafter the head is never read, so it is not built:
+        // that is 1.35 GiB of KV rows, a 0.56 GiB workspace and a 363 MiB
+        // `reset_slot` memset per new sequence, all for nothing.
+        // `tenyak_model::mtp_head_wanted()` is the gate; `TENYAK_MTP=1` forces
+        // it back on.
         let mtp = match &w.mtp {
             None => None,
+            Some(_) if !tenyak_model::mtp_head_wanted() => None,
             Some(mw) => {
                 // The context fill after a prefill runs the head over every
                 // prompt row in chunks of `max_rows`, and each chunk reads the
@@ -535,6 +545,8 @@ impl Engine {
         let snap_buf = DeviceBuf::new(snap_seg)
             .map_err(|e| format!("snapshot buffer: {e}"))?;
         Ok(Self {
+            logits_stage: tenyak_cuda::PinnedBuf::new(4096)
+                .map_err(|e| format!("logits staging: {e}"))?,
             cfg,
             store,
             w,
@@ -1429,12 +1441,64 @@ impl Engine {
             self.state.seq_len[g.slot] += g.len;
         }
 
-        let mut bits = vec![0u16; nrows * vocab];
+        // The logits D2H used to allocate a fresh zeroed `vec![0u16; nrows *
+        // vocab]` (15.9 MB at 32 rows) and copy into it through pageable
+        // memory, then widen it into a second 31.8 MB `Vec`.  Both the
+        // allocation and the pageable copy are avoidable: keep one pinned
+        // staging buffer on the engine and reuse it, and widen in parallel --
+        // this is the bulk of the `other` stage, which is 17.8 ms of a 170 ms
+        // B=32 step.
+        let need = nrows * vocab;
+        if self.logits_stage.bytes() < need * 2 {
+            self.logits_stage = tenyak_cuda::PinnedBuf::new(need * 2)
+                .map_err(|e| format!("logits staging: {e}"))?;
+        }
+        // SAFETY: `host_slice_mut` is given a length that fits the buffer, which
+        // was just grown to at least `need * 2` bytes.
+        let bits = unsafe { self.logits_stage.host_slice_mut::<u16>(need) };
         self.ws
             .logits
-            .copy_to_host(&mut bits)
+            .copy_to_host(bits)
             .map_err(|e| format!("logits d2h: {e}"))?;
-        Ok(bits.into_iter().map(bf16_to_f32).collect())
+
+        let mut out = vec![0f32; need];
+        // Widening is pure arithmetic on disjoint slices, so it parallelises
+        // exactly.  16 threads: the box has 20 cores and the engine thread is
+        // otherwise idle here.
+        // `TENYAK_LOGITS_THREADS` A/Bs the widening fan-out.  Default 1: at
+        // B=32 three runs each gave 194.4 tok/s with 1 thread and 194.9 with 4,
+        // so the fan-out is inside run-to-run noise and not worth spawning
+        // threads per call.  The pinned staging below is the part that pays.
+        let threads = std::env::var("TENYAK_LOGITS_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .min(need / 65536)
+            .max(1);
+        if threads <= 1 {
+            for (o, b) in out.iter_mut().zip(bits.iter()) {
+                *o = bf16_to_f32(*b);
+            }
+        } else {
+            let per = need.div_ceil(threads);
+            std::thread::scope(|scope| {
+                let mut rest_out = &mut out[..];
+                let mut rest_bits = &bits[..];
+                while !rest_out.is_empty() {
+                    let n = per.min(rest_out.len());
+                    let (o_head, o_tail) = rest_out.split_at_mut(n);
+                    let (b_head, b_tail) = rest_bits.split_at(n);
+                    rest_out = o_tail;
+                    rest_bits = b_tail;
+                    scope.spawn(move || {
+                        for (o, b) in o_head.iter_mut().zip(b_head.iter()) {
+                            *o = bf16_to_f32(*b);
+                        }
+                    });
+                }
+            });
+        }
+        Ok(out)
     }
 
     /// Everything a forward call queues on the stream, from the embedding

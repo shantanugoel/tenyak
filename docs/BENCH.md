@@ -31,6 +31,968 @@ Measurement tooling, all of which exists to keep a number honest:
 
 ---
 
+## Roadmap batch 0 measurements (2026-12-06, branch `roadmap/batch0-measure`)
+
+Three measurements taken to settle open questions before kernel work. Issues
+#37 and #42.
+
+### FP8 decode GEMV bandwidth — `docs/BACKLOG.md`'s "160-200 GB/s" is not reproducible
+
+`docs/BACKLOG.md` ("FP8 follow-ups") states `k_moed_up_fp8` / `k_moed_down_fp8`
+*"reach ~160-200 GB/s standalone"*, which would make widening their 8-byte
+`uint2` loads (#22) worth ~1.5-2 ms/token. `moefp8check` says otherwise.
+
+`moefp8check` now reports achieved GB/s alongside the times. The read set is the
+number of **distinct** experts in the first T rows of `idx_all`, counted
+directly — `idx_all` comes from `Rng(5)` so it is deterministic, and the
+expectation `E*(1-(1-k/E)^T)` would overstate the real read set by 1.8% at T=4
+and 3.0% at T=16. Three runs, `tools/gpu`, exclusive:
+
+| T | distinct experts | BF16 ms | BF16 GB/s | FP8 ms | FP8 GB/s |
+|---|---|---|---|---|---|
+| 1 | 8 | 0.242-0.254 | 223.4-234.2 | 0.143-0.152 | 206.8-220.8 |
+| **4** | 30 | 0.836-0.857 | 227.7-233.3 | 0.450-0.469 | **214.5-223.8** |
+| **16** | 99 | 2.746-2.759 | 228.0-229.1 | 1.425-1.448 | **219.4-222.9** |
+
+`moefp8check` prints the distinct-expert count next to each row, so the column is
+reproducible from the tool's own output.
+
+**FP8 runs at 207-224 GB/s against BF16's 223-234 GB/s — a 3-6% gap, not
+20-30%.** Read T=4 and T=16, not T=1: at T=1 the shared expert is 20% of FP8
+bytes and this harness cannot observe whether it is DRAM- or L2-served. If it
+is L2-served, T=1 FP8 routed-only is 25.166 MB / (0.143..0.152 ms) =
+**165.6-176.0 GB/s**, which *is* inside BACKLOG's band.
+
+These timings need no effort to make them cold: at T=1 the read set is 31.5 MB
+(FP8) / 56.6 MB (BF16), both over the 24 MiB L2, and every weight load is
+`__ldcs` (evict-first) — `ld_stream16` for bf16
+(`kernels/tenyak_moe.cu:1299`) and `ld_stream8` for fp8 (`:1515`).
+
+**#22's payoff:** the FP8 expert traffic is 1.0066 GB/token. At T=16's 220 GB/s
+that is 4.58 ms against 4.32 ms at 233 GB/s — **0.26 ms/token**. At T=1's low
+end (206.8 GB/s) it is 4.87 ms, so the gap is **up to 0.55 ms/token**. Either way
+it is 0.8-1.7% of a 32 ms step, not the 1.5-2 ms the issue assumed. Note the
+0.26 ms figure assumes widening the loads would bring FP8 to **parity** with
+BF16's 233 GB/s; that is an assumption, not a measurement.
+
+Two caveats on what this refutes. `docs/BACKLOG.md` says "**standalone**" and
+`moefp8check` times the up/down **pair** fused, so this refutes the figure for
+the pair, not per kernel; a 2/3-1/3 up/down split at 200/280 GB/s still averages
+221. And `moedcheck` has no per-kernel timing, so the 160-200 figure has no
+reproducible origin anywhere in the repo.
+
+### Decode stage profiles at B=1 / 4 / 32 on real text
+
+`TENYAK_PROFILE=1 TENYAK_GPUPROF=1 tools/gpu --exclusive ./target/release/ctxbench
+models/qwen4-35b-a3b --slots N --len 4096 --chunk 4096 --decode 64 --repeat 2
+--prompt refdata/prompts/prompt-16k.txt`, pass 2, **BF16 checkpoint**
+(`models/qwen4-35b-a3b` has no `quantization_config` and `experts.gate_up_proj`
+is `[256,1024,2048]` BF16), dense KV.
+
+**`--prompt` is not optional.** Without it `ctxbench.rs:64-81` prefills every
+slot with a synthetic id stream `((slot*7919 + step*31 + 5) % (vocab-1))`, whose
+routing is not representative — an earlier run without it under-measured MoE by
+14% (86.4 vs 100.9 ms/call at B=32).
+
+`ms/call` is the profiler's label (`crates/tenyak-engine/src/profile.rs:171`) and
+means **one decode step with all 40 layers summed**, not one kernel call.
+
+| stage | B=1 | B=4 | B=32 |
+|---|---|---|---|
+| **moe** | **10.758 (32.1%)** | **29.387 (51.5%)** | **100.871 (57.9%)** |
+| deltanet | 9.716 (29.0%) | 11.993 (21.0%) | 32.967 (18.9%) |
+| hyper-conn | 3.698 (11.0%) | 4.970 (8.7%) | 7.233 (4.2%) |
+| lm_head | 4.308 (12.9%) | 4.245 (7.4%) | 4.596 (2.6%) |
+| other | 3.052 (9.1%) | 3.330 (5.8%) | 17.831 (10.2%) |
+| qsa attention | 0.545 (1.6%) | 1.515 (2.7%) | 6.720 (3.9%) |
+| qsa indexer | 0.543 (1.6%) | 0.695 (1.2%) | 2.735 (1.6%) |
+| hc-post | 0.648 (1.9%) | 0.659 (1.2%) | 0.873 (0.5%) |
+| ngram upload | 0.218 (0.7%) | 0.245 (0.4%) | 0.371 (0.2%) |
+| unattributed | 0.000 | 0.000 | 0.000 |
+| **WALL** | **33.486** | **57.039** | **174.196** |
+
+Aggregate: B=1 29.6 tok/s, B=4 68.7 tok/s, B=32 174.1 tok/s. Those imply
+33.78 / 58.22 / 183.8 ms steps against WALL 33.486 / 57.039 / 174.196 — a
+constant **~0.30 ms/slot of unprofiled overhead** outside the stage profile
+(host argmax over `slots x 248,320` f32 logits, `ctxbench.rs:173-186`). Do not
+read 32 / 174.196 = 183.7 tok/s as a contradiction.
+
+`other` is `Stage::Other` (`profile.rs:94`) — the QSA dense projections
+(`q/k/v/index_qk`, `o_proj`), `final_hc`, `embed`, `ple_host`, and the logits
+D2H + `bf16_to_f32`. `unattributed` is a *separate* bucket and is 0.000 here.
+
+**MoE grows from 32% of a 1-stream step to 58% at B=32** — that is the target for
+#31's narrow tile at T=17..255.
+
+**Open discrepancy, unresolved — and there are two candidate explanations.** A
+uniform router at T=32 touches `256*(1-(248/256)^32)` = **163.31** distinct
+experts (note `k=8`, so the base is `248/256`, not `255/256`): 41.10 GB routed
++ 0.25 GB shared = 41.35 GB = **177.5 ms** at 233 GB/s. Measured is 100.871 ms,
+i.e. **409.9 GB/s — 1.74x the 235 GB/s read roof**, so the real read set must be
+smaller than uniform predicts.
+
+**Resolved by #44** (`routercount`, below): the router touches **56.1 distinct
+experts/layer** on `ctxbench`'s windows of one prompt and **64.0** on independent
+prompts, not 163. That puts the stage at 14.1 GB / 100.871 ms = **140 GB/s, 60%
+of the roof** — a legitimate inefficiency, not an impossibility. It is mostly
+real router skew; the windows-of-one-prompt artifact accounts for ~14% of the
+gap. `moefp8check` draws indices uniformly, so it *over*-states expert traffic
+relative to real routing.
+
+This profile is **not** evidence about #22's kernels: at `--slots 32` the MoE
+stage runs the **grouped** kernel, while `k_moed_up_fp8`/`k_moed_down_fp8` are
+the T<=16 decode path (`forward.rs:51-53`, `docs/DESIGN.md` §2.2).
+
+### Narrow MoE tile for T=17..255 (issue #31)
+
+The fused `moe_decode` path covers T <= 16 and the pipelined 128-row kernel
+starts at T >= 256, so every call in 17..255 ran on the 64-row tile. At those
+sizes each expert holds well under one routed pair, so the tile is almost
+entirely padding. `TY_BM_NARROW_MAX_T` was 8, leaving 9..255 on the wide tile;
+it is now 255, and `TENYAK_MOE_NARROW_MAX_T` A/Bs it.
+
+`ctxbench --prompt refdata/prompts/prompt-16k.txt --len 4096 --decode 32
+--repeat 2`, `TENYAK_PROFILE=1 TENYAK_GPUPROF=1`, pass 2:
+
+| streams | BM=64 (old default) | BM=16 (new default) | |
+|---|---|---|---|
+| 32 | 177.7 tok/s | 191.1 | +7.5% |
+| 64 | 249.7 tok/s | 252.1 | +1.0% |
+| 128 | 273.9 tok/s | 326.6 | +19.2% |
+
+MoE stage at B=32: 97.998 -> 95.835 ms/call; WALL 170.504 -> 157.864.
+
+**That table does not reproduce, and is retracted.** The original caveat already
+flagged the tell: MoE improved 2.2% while WALL improved 7.4%, so 10.5 of the
+12.6 ms was outside the MoE stage — a confounded measurement (`--decode 32` plus
+`TENYAK_GPUPROF=1`, which perturbs timing).
+
+A clean A/B of the same knob, no profiler, 2 runs each, pass 2 of `--repeat 2`,
+`multibench --synth 32:4096:refdata/prompts/prompt-16k.txt --decode 128`:
+
+| `TENYAK_MOE_NARROW_MAX_T` | r1 | r2 | median |
+|---|---|---|---|
+| 255 (narrow tile on, default) | 172.93 | 173.26 | **173.10** |
+| 8 (narrow tile off) | 170.34 | 171.10 | **170.72** |
+
+**The real B=32 effect is +1.4%, not +7.5%.** The tile change is still a win and
+still bit-identical, but the headline overstated it by ~5x. The B=128 row was not
+re-measured: 128 slots at 4096 tokens OOMs this box.
+
+The unpipelined narrow kernel (BM=16, the smallest height `mma.m16n8k16`
+accepts) wins because the padding it removes costs more than the pipelining it
+gives up.
+
+**Bit-identical, and verified on the path that changed.** The accumulation order
+over K is independent of BM/BN (all three kernels walk K ascending in 16-wide
+steps inside BK=64 tiles with one fp32 accumulator per output and no split-K)
+and `k_moe_combine` sums pairs in fixed `j` order. An earlier version of this
+note cited `detcheck --t 400`, which is **vacuous**: at T=400 `pipe` is true
+(`pipe_min_t` = 256) so both builds take the 128-row pipelined kernel. The real
+checks are at the sizes that reach the narrow tile:
+
+* `detcheck --t 200 --cmp` against a `TENYAK_MOE_NARROW_MAX_T=8` reference:
+  `cross-process: identical`
+* `detcheck --t 32 --cmp` (the B=32 case): `cross-process: identical`
+* `moecheck --t 200`: PASS
+
+**A latent bug this exposed:** `ty_moe_workspace_bytes` sized tiles with
+`ty_moe_max_tiles` = `ceil(P/64)+E`, but a BM=16 call needs `ceil(P/16)+E`. For
+E=256, K=8, T=129..255 that is one extra 256-byte slot per tile array (768 B),
+so an exactly-sized workspace made `ty_moe_experts_ex` return -1 —
+`moecheck --t 200` panicked. Fixed by sizing for the larger of the two.
+
+**FP8 does not benefit.** `ty_moe_experts_fp8` hard-codes `BM = TP_BM` (128), so
+the FP8 checkpoint keeps 128-row padding at T=17..255. That is a performance
+asymmetry only — all paths are bit-identical on the dequantised weights and
+nothing assumes the tiles match.
+
+Note `ctxbench` sizes the workspace at `slots x chunk` (`ctxbench.rs:55`), so a
+large `--slots` needs a small `--chunk` or the workspace alone OOMs the box.
+
+### O_DIRECT for the n-gram table: frees nothing, costs 6.5% (#42 follow-up)
+
+The premise: the 38.15 GiB table is `mmap`'d and the page cache holds whatever
+rows were touched, so it looks like the box spends ~20 GiB caching rows it may
+never read again. `TENYAK_NGRAM_DIRECT=1` reads the rows with `O_DIRECT` instead,
+which populates no page cache at all. The read path is implemented and
+**byte-identical** (0 mismatches over 2000 rows against the `mmap` path).
+
+`O_DIRECT` needs a 512-byte aligned offset and length, and a 256-byte row can
+start up to 511 bytes into a block, so each read takes two blocks. `ngdirect`
+measures the floor with `io_uring` (the whole batch in flight, no thread spawn):
+
+| | ms/call at 16 rows |
+|---|---|
+| `pread` + page cache, cold | 0.154 |
+| `pread` + page cache, warm | 0.014 |
+| `O_DIRECT` + `io_uring` qd=16 | **0.123** |
+
+So `io_uring` is genuinely better than the thread fan-out on the cold path. But
+end to end it does not matter, and the memory premise is wrong:
+
+| | peak `Cached` | decode, 4 x 32k |
+|---|---|---|
+| page cache (default) | 18.7 GiB | **65.2 tok/s** |
+| `TENYAK_NGRAM_DIRECT=1` | **18.5 GiB** | 61.1 tok/s |
+
+**Peak page cache is essentially identical, and the reason is specific:** the
+gather is not the only thing populating it. Prefill calls
+`prefault_ngram_rows` (`MADV_WILLNEED`, `store.rs:1985`), which pulls the rows
+into the page cache regardless of how the gather later reads them. So
+`O_DIRECT` on the gather alone frees nothing.
+
+An earlier version of this note tested `free(1)`'s **used**, which excludes
+`buff/cache` by construction and therefore cannot distinguish "the kernel
+reclaimed" from "the cache was never large" — a tautology. `/proc/meminfo`
+`Cached` is the metric that answers the question, and it says the same thing for
+a concrete reason rather than a definitional one.
+
+The page cache is also reclaimable: `free(1)`'s "available" counts it, so it
+never takes memory anything else needs. `O_DIRECT` costs **6.5%** of decode
+throughput and buys nothing.
+
+The mechanism is kept behind `TENYAK_NGRAM_DIRECT=1` (off by default) because it
+is correct and a future box with a different memory hierarchy might behave
+differently — but on GB10 it is a clean negative, and the hot-row cache in front
+of it would not change the conclusion, since there is no memory to win back.
+
+### The FP8 drafter only pays at 1-2 streams
+
+At 4 streams the draft is `m * b` = 4 x 8 = **32 rows**, past `skinny_gemm_fp8`'s
+M <= 8, so it falls back to bf16 — and at M=32 the GEMM is no longer
+weight-bandwidth bound anyway, because the weights amortise over more rows.
+
+`multibench` on 4 prompts (write/code/explain/math), `--decode 128`, pass 2:
+
+| | tok/s total | draft ms |
+|---|---|---|
+| bf16 drafter | 95.46 / 95.70 (mean 95.58) | — |
+| FP8 drafter | 95.34 / 95.37 (mean 95.36) | 4.44 |
+
+**No benefit at 4 streams** — the 8.0% at 1 stream is the whole win. A wider FP8
+GEMM (M <= 32) would be needed to carry it to 4 streams, and the arithmetic says
+there is little to carry: at M=32 the drafter's 0.49 GiB of weights amortise to
+~15 MB/row, so it is no longer bandwidth-bound.
+
+### The 16-row verify cap does not bind at 4 slots (#26)
+
+Same run: 57 steps, 363 drafts, 332 accepted. That is 332/57/4 = **1.46 accepted
+per stream per step**, so rows = 4 x 2.46 = **9.8 against a cap of 16**.
+
+#26's `k_skinny` redesign (`R*M` must fit in a warp, so M=32 at `RB=2` is 64 > 32
+lanes) would therefore buy nothing at the shipped 4-slot configuration. It only
+matters at 17-31 live sequences, where multi-sequence speculation is switched off
+entirely.
+
+### FP8 drafter wired: 3.1% faster, no acceptance loss
+
+`TENYAK_DFLASH_FP8=1` quantises the drafter's GEMM projections to E4M3 at load
+(one per-tensor scale each) and routes them through `skinny_gemm_fp8`. The norms,
+the conv base kernels and the 242 MiB of selector codebooks stay bf16 — they are
+read once or are not GEMMs.
+
+`schedbench --prompt write.ids --len 4096 --decode 128`, DFlash2, three runs:
+
+| | ms/token | accepted |
+|---|---|---|
+| bf16 drafter | 19.69 / 20.67 / 20.68 (mean 20.35) | 78 (1.625/step) |
+| **FP8 drafter** | 19.74 / 19.73 / 19.68 (mean **19.72**) | **80 (1.739/step)** |
+
+**3.1% faster with no acceptance loss** — acceptance actually moved up slightly,
+which is draft-sampling noise rather than a real improvement, but it rules out
+the failure mode that mattered. Token-identity holds: `schedbench --cmp` reports
+`identical to tmp/d40_plain.txt over 64 tokens`, because the verify always
+scores the full vocabulary with the target's own logits and a draft can only
+lose acceptance, never change what is committed.
+
+Quantising the **trunk's** 64k `lm_head` draft slice as well (0.268 GB of the
+3.82 ms draft, built lazily on the first FP8 draft) completes it:
+
+| | ms/token | accepted |
+|---|---|---|
+| bf16 drafter | 20.66 / 20.71 / 20.73 (mean 20.70) | 78 (1.625/step) |
+| **FP8 drafter + head slice** | 19.08 / 19.03 / 19.06 (mean **19.06**) | **78 (1.625/step)** |
+
+**8.0% faster with acceptance identical**, which is what a correct quantiser
+should give. An earlier version reported 10.4% and acceptance *rising* to 80 —
+that was an artifact of a broken `e4m3_rn` (subnormals decoded 2x high, the
+smallest normals collapsed to zero), so the drafter was proposing different
+tokens and the comparison was confounded. Token-identity holds either way:
+`schedbench --cmp` reports `identical to tmp/d40_plain.txt over 64 tokens`.
+
+### FP8 at 128k (#24)
+
+`ctxbench --slots 1 --len 131072 --chunk 16384 --decode 8 --repeat 2
+--prompt refdata/prompts/prompt-16k.txt`, pass 2:
+
+| | prefill | decode |
+|---|---|---|
+| BF16 | 26.79 s (4,893 tok/s) | 35.28 ms/token |
+| **FP8** | 26.94 s (4,865 tok/s) | **33.16 ms/token** |
+
+**Decode is 6.0% faster; prefill is unchanged.** The prefill result looks wrong
+next to the stage profile — FP8's MoE is **2.1x faster** (1010.4 ms/call against
+BF16's 2156.3) — but the MoE is only 30.6% of a 3300 ms FP8 prefill chunk, and
+the rest (dense GEMMs, GDN, QSA attention, hyper-connections) is BF16 in both
+checkpoints. So halving the expert bytes does not move prefill at 128k; it moves
+decode, where the expert traffic is a larger share.
+
+The indexer is unchanged at 250.1 ms/call (it reads bf16 pooled keys in both).
+
+### FP8 skinny GEMM: 1.88-1.93x at the drafter's shapes (#36)
+
+The DFlash2 drafter runs at M <= 8, where its GEMMs go through `k_skinny` (not
+cuBLASLt) and are weight-bandwidth bound: `docs/BACKLOG.md` §0.3 measures the
+draft at 3.82 ms for 0.79 GB, i.e. 228 GB/s, the DRAM roof. So halving the
+weight bytes is the whole win, and the activation side can stay bf16 because it
+is tiny at M <= 8.
+
+`k_skinny_fp8` reads E4M3 weights (8 B/lane) with a per-tensor scale instead of
+bf16 (16 B/lane) and runs the same fmaf chain. The FP8 helpers moved to
+`kernels/tenyak_fp8.cuh` so the MoE and skinny paths share one definition, and
+the dequantisation rounds to bf16 first — `bf16(f32(q) * s)`, exactly what
+transformers' `Fp8Dequantize` produces — which is what makes the path
+bit-identical to the BF16 kernel on the dequantised weights.
+
+`skinnyfp8` measures it (L2 is 24 MiB, so the large shapes are DRAM-bound):
+
+| n x k | bf16 bytes | bf16 | fp8 | speedup |
+|---|---|---|---|---|
+| 6144 x 2048 | 24.0 MiB (L2-resident) | 0.0527 ms @ 478 GB/s | 0.0267 ms @ 471 GB/s | 1.97x |
+| 24576 x 2048 | 96.0 MiB | 0.4285 ms @ **234.9** GB/s | 0.2222 ms @ 226.5 GB/s | **1.93x** |
+| 65536 x 2048 | 256.0 MiB | 1.1427 ms @ **234.9** GB/s | 0.6090 ms @ 220.4 GB/s | **1.88x** |
+
+Both hit the DRAM roof at the large shapes and the speedup is exactly the byte
+ratio. **Bit-identical: 0 of 49152 outputs differ** against the BF16 kernel run
+on the dequantised weights.
+
+`n=65536, k=2048` is precisely the 64k `lm_head` draft slice, so quantising it
+alone saves **0.53 ms** of the 3.82 ms draft. The drafter's five layers add
+~0.49 GiB of GEMM weights, another ~1.0 ms. Together that is ~1.5 ms of an
+11.78 ms DFlash2 step, **~13%**.
+
+Wired: `TENYAK_DFLASH_FP8=1` routes the drafter's GEMMs through `k_skinny_fp8`.
+
+### Prefill MoE tile height: BM=64 was never actually tested (#29) — retracted
+
+#29 proposed that a 64-row prefill tile beats 128. The A/B that "confirmed" it
+ran through `TENYAK_MOE_PIPE_BM=64`, and **that knob could not work**:
+`k_moe_gemm_pipe` hardcodes `#define TP_BM 128`, so the env var only changed the
+sort and the tile count while the kernel still walked 128-row blocks —
+half-padded, twice as many. The reported "BM=64 is 12.4% slower" (5,469 vs
+4,788 tok/s) is therefore void: it measured a broken configuration, not a
+narrower tile.
+
+The knob was removed in `4861c73`. **No valid A/B of prefill tile height exists.**
+Testing it properly needs `TP_BM` templated in `k_moe_gemm_pipe`; until then the
+default stays at 128 and the question is open, not answered.
+
+### The low-memory regime: the page cache still wins
+
+The measurement above was at 82 GiB used with 39 GiB free, where the page cache
+costs nothing because it sits in idle memory. The interesting regime is when KV
++ weights + workspace leave almost nothing. Constructed with a real KV pool
+rather than a synthetic hog:
+
+**8 slots x 128k** — KV 22.7 GiB + weights 67.7 + workspace 3.5 + prefix pool
+1.1 + drafter 1.2 = 96.2 GiB, and the n-gram working set is **64 GiB** against
+**14.4 GiB** available. The cache cannot hold a fifth of what is being read.
+
+| | peak used | min available | decode |
+|---|---|---|---|
+| page cache (default) | 107.3 GiB | 14.4 GiB | **84.6 tok/s** |
+| `TENYAK_NGRAM_DIRECT=1` | 107.4 GiB | 14.3 GiB | 81.9 tok/s |
+
+**The unbounded page cache still wins, by 3.3%, with peak used identical.**
+
+That is the whole answer. The kernel page cache *is* an adaptive hot-row cache:
+it keeps whatever fits, LRU-evicts under pressure, and gets a partial hit rate
+(here ~22%) for free. `O_DIRECT` gets 0% hits — every read is a full NVMe round
+trip — so it is strictly worse unless the page cache is actively harmful. It is
+not, on a single-process unified-memory box: peak used is identical because
+`free(1)`'s "available" counts `buff/cache` as reclaimable and the kernel hands
+it back on demand.
+
+A **bounded user-space hot cache** would land between the two — the same ~22%
+hit rate as the kernel's, but with a fixed budget. It would not beat the kernel
+page cache here; it would only match it while adding a metadata structure and a
+tuning knob.
+
+### Draft-token n-gram prefetch: a net loss at this granularity
+
+Every verify row's n-gram rows are known before the forward starts, so
+`Engine::prefetch_ngram` (which exists and is used for prefill chunks) could ask
+for those pages while the trunk computes, turning the gather's page faults into
+waits on I/O already in flight.
+
+Measured at a cold table, `schedbench --prompt write.ids --len 4096
+--decode 128`, DFlash2, three runs each after `tools/coldcache`:
+
+| | ms/token | mean |
+|---|---|---|
+| no prefetch | 20.41 / 19.66 / 19.70 | **19.92** |
+| draft prefetch | 20.62 / 20.66 / 20.69 | **20.66** |
+
+**3.7% worse.** `prefault_ngram_rows` spawns a `thread::scope` and allocates a
+128-entry `shard_base` Vec per call, then issues one `madvise` per row. For a
+speculative step that is ~144 syscalls to hide a **0.154 ms** gather — the
+overhead is larger than the thing it hides.
+
+Reverted. The idea is sound but needs a cheaper prefetch path (no spawn, no
+allocation, one batched `madvise` over the page ranges) before it can pay. Note
+the gather is already only 0.154 ms after #34's fan-out fix, so the headroom it
+is competing for is small.
+
+### CPU affinity and the CUDA sync policy (#39)
+
+The engine thread sits at 100% of one core while the other 19 idle, which looks
+like a bug. It is not: `cudaSetDeviceFlags` is never called, so the default
+`cudaDeviceScheduleAuto` **spins**, and the thread is spinning on
+`cudaStreamSynchronize` (`forward.rs:1422`). That is what keeps the launch queue
+full.
+
+**Blocking sync costs ~2%.** B=32, three runs each, no GPUPROF:
+
+| policy | tok/s | mean |
+|---|---|---|
+| blocking sync | 190.2 / 191.2 / 188.0 | **189.8** |
+| spin (default) | 193.1 / 193.8 / 193.8 | **193.6** |
+
+So the policy is left alone; `TENYAK_CUDA_BLOCK=1` opts into the power saving.
+
+**Affinity makes no difference.** The host is 10x Cortex-X925 (3.9 GHz, CPUs
+5-9 and 15-19) + 10x Cortex-A725, and nothing in the repo sets `sched_setaffinity`.
+Pinning the engine to the fast cores:
+
+| affinity | tok/s |
+|---|---|
+| none | 193.8 / 193.3 |
+| `taskset -c 5-9,15-19` | 193.9 / 193.8 |
+
+The scheduler already places the thread well. Nothing to do.
+
+### n-gram gather fan-out: a net loss when the table is warm (#34)
+
+`gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
+so a decode token (16 rows) gathers on **one** thread.
+
+**Three measurements, and the last one wins:**
+
+1. The first report said 3.976 -> 0.154 ms/call (25.8x). That was an
+   order-dependent artefact: the divisor was swept inside one process without
+   evicting the page cache between settings, so the first setting paid whatever
+   was still cold and the later ones did not.
+2. Re-measured with `tools/coldcache` before **every** run, divisor 8 is 1.38x
+   faster cold (3.687 -> 2.679 ms/call at 16 rows) and identical at 512 rows
+   (both divisors clamp to 8 threads).
+3. **But the table is warm in normal operation**, and there the fan-out is a
+   net loss: at 1 stream, divisor 8 costs **2.5% of decode** (33.53 vs 32.65
+   ms/token at 8k, 34.09 vs 33.19 at 64k), because spawning a `thread::scope`
+   for 16 rows costs more than the reads.
+
+A per-call coldness probe (time one row, fan out if it faulted) measured worse
+than either fixed rule — 34.7 ms/token — so the simple rule wins.
+
+**The divisor stays at 64.** `TENYAK_NGRAM_MIN_ROWS_PER_THREAD=8` is there for a
+workload whose table genuinely does not fit in page cache; at 4 x 172032 the
+working set is ~26.3 GiB against ~24.3 GiB of headroom, so that case is real,
+but it is not the common one.
+
+**Methodology note:** any cold-read measurement must evict the page cache before
+*each* setting, not once before a sweep.
+
+### Real prose touches 13.47 distinct n-gram rows per token, not 16 (#42)
+
+`rowcount` runs the checkpoint's own `NgramHasher` over a real token stream and
+counts the distinct row ids:
+
+| text | tokens | row accesses | distinct rows | rows/token |
+|---|---|---|---|---|
+| `essay.ids` | 7,000 | 112,000 | 94,267 | **13.47** |
+| `longdoc.ids` | 7,047 | 112,752 | 94,954 | **13.47** |
+
+**16 rows/token is wrong by 1.19x** — real prose repeats n-grams, so ~16% of a
+token's row accesses hit a row an earlier token already touched. That is the
+token-level repetition the working-set model omitted.
+
+It does not close the whole gap. The measured real-prose page footprint was 0.39
+GiB for 13,879 tokens (102,236 pages), where 13.47 rows/token predicts
+186,935 pages = 0.71 GiB — still **1.8x** off. So the occupancy model in
+`docs/BENCH.md` over-predicts real-prose residency by ~1.8x even after
+accounting for repetition, and the remainder is unexplained.
+
+Practical consequence: the crossover table's "not binding below ~495k distinct
+tokens" is **conservative** — real prose reaches the same footprint at a lower
+token count than the model says, so the n-gram table is less of a constraint
+than the table suggests.
+
+### FP8 at 1M (#24)
+
+`TENYAK_PROFILE=1 TENYAK_GPUPROF=1`, 64 chunks of 16384, prefill stage profile:
+
+| stage | s | share | ms/call |
+|---|---|---|---|
+| **qsa indexer** | **188.871** | **47.6%** | **2951.1** |
+| moe | 70.139 | 17.7% | 1095.9 |
+| deltanet | 57.075 | 14.4% | 891.8 |
+| qsa attention | 30.720 | 7.7% | 480.0 |
+| hyper-conn | 20.058 | 5.1% | 313.4 |
+| hc-post | 13.934 | 3.5% | 217.7 |
+| other | 12.677 | 3.2% | 198.1 |
+| ngram upload | 2.823 | 0.7% | 44.1 |
+| **WALL** | **396.605** | 100% | 6197.0 |
+
+**The indexer is 47.6% of prefill at 1M** — nearly half. At 512k it was 30.0%,
+at 128k 9.5%. The cross-check: 1M mean chunk 395.3/64 = 6176.6 ms minus
+2 x 1423.9 (avg visible groups double) = 3328.8 ms non-indexer, against 512k's
+4751 - 1423.9 = 3327.1 ms — a 0.05% match from independent runs. (The first
+chunk's non-indexer is 3032 - 44.5 = 2987 ms, so the non-indexer stages do drift
+~11% with context; "the indexer is 51% of the context-dependent growth" is
+accurate to about +-10%.)
+
+
+`ctxbench --slots 1 --len 1048576 --chunk 16384 --decode 32 --repeat 2`, pass 2:
+
+| | |
+|---|---|
+| prefill | 395.3 s (2,652.6 tok/s, 0.377 ms/token) |
+| decode | **43.86 ms/token** (22.8 tok/s) |
+| chunk growth | 3032 -> 9117 ms, **3.01x** over the context |
+| memory | planned 82.7 GiB of 121.7, 39.0 GiB headroom |
+
+Decode at 1M is 43.86 ms/token against 32.07 at 8k. **The cause is not
+bandwidth.** `max_groups` at 1M is 262,145, so the indexer's key set is
+67.1 MB/layer = 671 MB per decode step = **2.9 ms** at 233 GB/s — the doc
+already records that as "~5x of headroom", i.e. not bandwidth-bound. The
+structural cause is that `k_qsa_select` launches `dim3(T)` (`tenyak_qsa.cu:1742`),
+so at decode that is **one block** for a 1.05 MB working set: a single SM doing
+the work of 48.
+
+The QSA attention itself is *not* context-dependent — `idx_width = 2048 + 3` is
+fixed (`workspace.rs:114`), so the attention budget does not grow.
+
+The memory plan leaves 39.0 GiB of headroom against a 19.07 GiB n-gram table, so
+the table fits in page cache at 1M on the FP8 checkpoint — which the BF16
+checkpoint cannot do (67.7 GiB of weights against a 38.15 GiB table).
+
+### The QSA indexer is 30% of prefill at 512k — #33 was closed on the wrong context
+
+FP8 at 512k, `TENYAK_GPUPROF=1`, 32 chunks of 16384:
+
+| stage | ms/call | share |
+|---|---|---|
+| **qsa indexer** | **1423.9** | **30.0%** |
+| moe | 1200.5 | 25.3% |
+| deltanet | 896.5 | 18.9% |
+| qsa attention | 440.8 | 9.3% |
+| hyper-conn | 317.1 | 6.7% |
+| hc-post | 219.9 | 4.6% |
+| other | 203.5 | 4.3% |
+
+**The indexer is the single largest prefill stage at 512k.** At 128k it was 9.5%,
+which is what #33 was closed on — the 3.9 s/chunk figure the issue quoted was
+right, and my 128k measurement was simply the wrong context to judge it at.
+
+The 1M run confirms it from the outside: FP8 at 1M prefills 1,048,576 tokens in
+395.3 s (2,652.6 tok/s), and **the chunk time grows 3032 -> 9117 ms, 3.01x over
+the context**. The 1M stage profile measures the cause directly rather than
+inferring it: **the indexer is 47.6% of prefill at 1M** (2951.1 ms/call),
+against 30.0% at 512k and 9.5% at 128k. The cross-check: 1M mean chunk
+395.3/64 = 6176.6 ms minus 2 x 1423.9 (avg visible groups double) = 3328.8 ms
+non-indexer, against 512k's 4751 - 1423.9 = 3327.1 ms — a 0.05% match from
+independent runs.
+
+### The corrected attribution (6 passes, average visible groups)
+
+The first version of this model was wrong in three ways, and the errors partly
+cancelled: it used `max_groups` where the kernels only touch
+`cg = (pos + 1) / compress_ratio` (`tenyak_qsa.cu:1184-1185` for the select,
+`:1116` for the scorer's `g < c0`), it counted 4 passes where there are **6**
+(1 write at `:1116`, 3 histogram passes at `:1199`, a tie-count read at `:1249`
+and a collect read at `:1256`), and it mixed GiB with GB.
+
+Corrected, at 512k over a 32-chunk run (mean visible groups 65,536, half of
+131,073):
+
+| term | GB/chunk |
+|---|---|
+| scores, 6 passes x avg_cg | 257.7 |
+| pooled-key scan `(T/64 blocks) x cg x 256 B` = `T*cg*4` (`:916`, `:998`) | 42.9 |
+| **total** | **300.6** |
+
+That predicts 1,279 ms against a measured 1,423.9 ms. The **conclusion survives**
+— the indexer is traffic-bound, not FLOP-bound — but "predicts the measurement to
+within 4%" did not, and neither did the "explains it at both contexts" heading
+(0.73 at 128k is a 37% over-prediction). With two data points and three free
+parameters the original fit was unfalsifiable.
+
+**The model's slope is also wrong.** It scales 4.00x from 128k to 512k where the
+measurement scales **5.66x** (251.4 -> 1423.9 ms). The likeliest source of the
+superlinearity is the pooled-key scan: at 128k the 8.4 MB key set fits the
+24 MiB L2, at 512k's 33.5 MB it does not. That term is context-dependent and is
+**not** removed by slab-streaming.
+
+### The FLOP count was wrong by 4x
+
+`16384 x 131073 x 4 x 128 x 2` is **2.199e12**, not 5.5e11 — so 21.3 ms at
+103 TFLOP/s, i.e. the scorer runs at 15.4 TFLOP/s, **6.7x off peak** (13x at
+avg_cg), not 26x. And 142 ms is the *whole* indexer, not the scorer's share, so
+even that is an unfair denominator.
+
+### What slab-streaming actually removes: ~42%
+
+With the corrected model (6 passes + pooled keys, avg_cg):
+
+| term | GB/chunk |
+|---|---|
+| current | 30.06 |
+| slab-4096: scores written once + read once | 8.59 |
+| + merge (running top-512 read+write per slab) | 4.43 |
+| + pooled keys (unchanged) | 4.29 |
+| **total** | **17.31** |
+
+**42%, not the ~78% or ~50% earlier drafts claimed.** The pooled-key scan is
+untouched, and the merge's own traffic is not free.
+
+### The tie-break decides a selection for **0.01-0.02%** of rows, not every one (#33)
+
+`k_qsa_select`'s tie-break is traversal-order (`(warp, lane, iteration)`), not
+lowest-index. Whether that matters depends on how often more groups tie at the
+threshold than the tie-break takes.
+
+**The first measurement of this was wrong.** It counted `need > 0`, which is a
+tautology: the radix search maintains `above < k_sel`, so `need = k_sel - above >= 1`
+for every row with `k_sel > 0`, by construction. The counter therefore reported
+100% for a quantity that cannot be anything else. The real metric is
+`n_eq > need`, where `n_eq` is the block sum of the per-lane tie counts — more
+groups sit at the threshold than the rule takes, so the rule decides which one
+survives.
+
+Measured with the corrected counter (`TENYAK_QSA_TIE_COUNT=1`):
+
+| context | rows | `n_eq > need` | mean `n_eq` | mean `need` |
+|---|---|---|---|---|
+| 8,192 | 81,890 | **8 (0.0098%)** | 1.0002 | 1.0001 |
+| 65,536 | 655,330 | **153 (0.0233%)** | 1.0005 | 1.0003 |
+
+**Almost every row has exactly one group at the threshold and takes exactly
+one** — the rule has nothing to decide. Only 0.01-0.02% of rows have a genuine
+contest.
+
+## So a lowest-index merge is *nearly* free, and exactly free with a fallback
+
+
+The exact construction, which needs no re-baselining:
+
+1. Merge per-slab top-512s (the merged 512th key *is* the global threshold) and
+   accumulate `n_eq`.
+2. For the ~0.02% of rows where `n_eq > need`, re-run today's traversal-order
+   select for that row only.
+
+That is **exact by construction** — the merge never decides a tie, and the rows
+where a tie is decided get the existing rule. And it keeps the modelled traffic,
+because the fallback runs on a handful of rows.
+
+### And a constraint the earlier note got wrong: the tie-break is column-major
+
+The tie set in `k_qsa_select` is chosen in `(warp, lane, iteration)` order
+(`:1249-1262`), which is **column-major, not lowest-index** — with `need = 1`,
+ties at `lo+1` and `lo+32` select `lo+32`. Scores are ReLU'd (`:1112`), so exact
+`0.0` ties are common and a slab merge that assumed lowest-index would select a
+**different set**, changing which 2048 positions attention sees. Any slab merge
+must reproduce the existing traversal order exactly.
+
+### #41's gating measurement passes: a concurrent O_DIRECT read costs nothing
+
+The disk-backed prefix store's first question was whether a restore's NVMe reads
+would degrade the streams decoding beside it. The bar the design set was "if
+decode degrades more than ~2%, rate-limit the reader".
+
+4 streams x 32k decoding, with a concurrent 2 GiB `O_DIRECT` read of a file in
+`tmp/` on N threads:
+
+| concurrent read | tok/s aggregate (3 runs) | mean | vs baseline |
+|---|---|---|---|
+| none | 65.9 / 65.8 / 65.8 | 65.83 | — |
+| 2 threads | 65.9 / 65.9 / 65.7 | 65.83 | **0.0%** |
+| 3 threads | 66.1 / 65.8 / 65.7 | 65.87 | **0.0%** |
+| 8 threads | 65.7 / 65.7 / 65.8 | 65.73 | **-0.2%** |
+
+**No degradation at any thread count**, so the reader does not need rate-limiting
+and the "or the whole idea is capped at short conversations" escape hatch does
+not apply.
+
+The reason is that the two paths do not contend: the GPU reads weights and KV
+from the unified LPDDR5x, while an `O_DIRECT` read goes NVMe -> memory. The
+n-gram table's page cache and the resident weights are already there, so a
+restore's disk traffic runs beside the decode rather than through it.
+
+### W8A8 FP8-MMA would raise a ceiling the MoE prefill is not touching (#23)
+
+`TENYAK_PROFILE=1 TENYAK_GPUPROF=1 ctxbench --len 32768 --chunk 16384`, pass 2,
+MoE stage per call:
+
+| checkpoint | ms/call | TFLOP/s (peak 103) | GB/s (roof 235) |
+|---|---|---|---|
+| BF16 | 11.070 | 15.3 | 29.9 |
+| FP8 (W8A16, dequantise to bf16 smem) | 6.903 | 32.7 | 31.9 |
+
+**Neither compute- nor bandwidth-bound in either case** — the stage is
+pipeline/latency bound. W8A8 would double the mma ceiling to ~206 TFLOP/s, and
+the kernel runs at 15-33, so there is no ceiling to raise.
+
+The FP8 checkpoint already delivers the win W8A8 was meant to: **1.6x on the MoE
+stage** (11.070 -> 6.903 ms), from halving the expert bytes alone, with the mma
+still bf16. W8A8 would add activation quantisation — the only accuracy cost on
+the roadmap — for a ceiling that is not binding.
+
+### KLD's negative controls: catches a gross fault, misses subtle ones (#20)
+
+`nllcheck` gained `--kld-save` / `--kld-cmp`. The negative controls are
+deliberately-broken KV quantisers, injected at compile time with
+`TENYAK_NVCC_FLAGS=-DTENYAK_KVQ_FAULT=n` (`kernels/tenyak_kvq.cuh`):
+
+| build | mean KLD | p99 KLD |
+|---|---|---|
+| **floor** (clean fp8 KV) | **2.97e-2** | 2.96e-1 |
+| fault 1: fp8 clipped at half range | 3.11e-2 | 3.29e-1 |
+| fault 2: row scale stored 1.1x too large | 3.02e-2 | 2.95e-1 |
+| fault 3: nvfp4 without block scales | **1.32e0** | **6.13e0** |
+
+**KLD catches fault 3 decisively — 44x the floor — and misses faults 1 and 2.**
+The half-range clip is only +5% over the floor and the 1.1x scale is inside
+noise.
+
+So KLD is a real improvement on argmax agreement plus a mean-NLL shift, but it
+is **not** a substitute for `kvqcheck`'s bit-exact reference on a host
+evaluation. Those two catch faults 1 and 2 exactly; KLD catches the class of
+error that changes the output distribution grossly, which is what a lossy
+*format* would do, not what a mis-scaled quantiser would.
+
+That is the honest boundary: **KLD gates a format change, `kvqcheck` gates a
+quantiser bug.** A W8A8 expert GEMM (#23) is a format change, so KLD is the right
+gate for it; a scale bug in an existing format is `kvqcheck`'s job.
+
+### KLD in `nllcheck` (#20)
+
+Argmax agreement plus a mean-NLL shift is coarse enough that known-bad builds
+pass it (half-range-clipped FP8 and block-scaleless NVFP4 both do), so anything
+lossy needs a distribution-level metric. `nllcheck` now has
+`--kld-save F` / `--kld-cmp F`.
+
+Exact KLD needs both runs' full 248320-wide rows, so the reference file stores
+the top-`--kld-k` (default 256) log-probabilities and the log-sum-exp of every
+`--kld-stride`-th (default 8) position, and the comparison run evaluates **its
+own** logits at the reference's saved indices. The candidate side is therefore
+exact over that set; the truncation is only on the reference's tail, and the
+captured mass is printed so it is visible rather than implied.
+
+On `refdata/prompts/essay.ids`, 6144 positions, 768 sampled:
+
+| comparison | mean KLD | p99 KLD |
+|---|---|---|
+| noise floor (same build, chunk 1024 vs 2048) | **2.75e-2** | **2.40e-1** |
+| fast paths off vs on (a real path difference) | 2.86e-2 | 3.64e-1 |
+
+Mean captured mass 0.987367 — **~1.3% of the probability mass lies outside the
+top-256**, so the metric is a slight underestimate. Raise `--kld-k` for a tighter
+bound at the cost of a larger reference file.
+
+**The floor is ~2.8e-2 mean / 2.4e-1 p99.** A lossy format must sit inside that
+to be accepted.
+
+### Large-T fast paths sit inside the engine's own noise floor (#21)
+
+`forwardcheck` on the real checkpoint opens only the 48-row golden, so the
+large-T fast paths -- tensor-core QSA (T>=64), pipelined MoE grouped GEMM
+(T>=256), fused hyper-connections (T>=512) and `TENYAK_GDN_CHUNK2` -- had no
+measured agreement against anything. `docs/WORKING.md` records 84-91% argmax
+agreement against HF on `essay.ids` against a 92.4% chunk-size floor, which
+could not separate a real kernel bug from benign bf16 + router-tie noise.
+
+The issue's original plan was an HF-vs-HF control, but its two proposed knobs do
+not exist: the manifest pins `attn_implementation=sdpa` and
+`experts_implementation=eager`, and HF does not chunk. The control that actually
+isolates a large-T kernel is **tenyak-vs-tenyak with the fast paths off**, which
+`nllcheck` already supports. All four at 6144 positions on
+`refdata/prompts/essay.ids`:
+
+| comparison | argmax agree | mean NLL shift | mean \|dNLL\| |
+|---|---|---|---|
+| fast paths ON vs all four OFF (chunk 2048) | 5672/6144 = **92.32%** | +3.93e-3 | 1.485e-1 |
+| noise floor: same build, chunk 1024 vs 2048 | 5661/6144 = **92.14%** | -1.25e-3 | 1.494e-1 |
+
+Reference (all four off): mean NLL 2.081954 (ppl 8.0201).
+
+**The large-T fast paths are indistinguishable from the engine's own
+chunk-size noise floor** -- 92.32% against 92.14%, and mean |dNLL| 1.485e-1
+against 1.494e-1. No large-T discrepancy is hiding in a kernel.
+
+This is what unblocks batch 3 (#29, #33), which change exactly those paths.
+
+### ISO gating experiment — co-residency buys ~5%, not 10-20% (issue #32)
+
+`docs/RESEARCH-2.md` §2.3 designs two-stream intra-sequence overlap for prefill
+and specifies a 30-minute gating experiment that had never been run: launch the
+MoE grouped GEMM and the GDN chunk kernel on two streams with independent inputs
+and time the pair. Its stated prerequisite, `TENYAK_GDN_CHUNK=32` (49 KiB of
+shared memory, so GDN can co-reside), has landed, so the question is live.
+`crates/tenyak-cuda/src/bin/isogate.rs` runs it at the model's shapes (256
+experts top-8, hidden 2048, intermediate 512; GDN 16/32 heads, 128/128 dims).
+
+| T | chunk | MoE alone | GDN alone | both | sum | overlap |
+|---|---|---|---|---|---|---|
+| 16384 | **32** | 19.283 | 11.287 | 28.952 | 30.570 | **5.3%** |
+| 16384 | 64 | 19.315 | 18.633 | 36.093 | 37.949 | 4.9% |
+| 8192 | 32 | 12.324 | 5.778 | 17.189 | 18.102 | 5.0% |
+| 32768 | 32 | 35.180 | 22.815 | 55.407 | 57.994 | 4.5% |
+
+**4.5-5.3% across four configurations, not the 10-20% the design assumed.** The
+prerequisite did matter — GDN at chunk 32 is 11.3 ms against 18.6 ms at chunk 64.
+
+**But the diagnosis in the first write-up was wrong.** It said "the SM scheduler
+is not interleaving the two kernels". In fact the two kernels **cannot co-reside
+on one SM at all**: the pipelined MoE launch requests `tp_smem_bytes(128)` =
+99,328 B of shared memory, GDN at C=32 takes 49 KiB, and the SM has 100 KiB —
+146 KiB cannot fit. `docs/RESEARCH-2.md`'s prerequisite ("GDN < ~63 KiB or the
+kernels cannot co-reside") was written against the old ~36 KiB grouped kernel
+and is **not met** by today's pipelined one. So the 5% is inter-SM partitioning,
+not scheduler interleaving.
+
+That makes the negative *safer* (the measured overlap is an upper bound — the
+harness allows cross-iteration overlap and syncs only outside the timed region)
+but it means the experiment did not test what it was meant to. Dropping the MoE
+kernel to 2 stages would cut its shared memory enough to make co-residency
+possible, and would be the cheap way to re-test.
+
+Recorded as a clean negative: ISO is not worth building at this overlap, and the
+reason is shared-memory capacity, not scheduling.
+
+### `cudaMalloc` allocation granularity (issue #43's second half)
+
+Issue #43 proposed slab-allocating the 847 warmable tensors that are <= 2 MiB
+(0.3397 GiB of real bytes, of 1338 warmable tensors totalling 67.694 GiB).
+`crates/tenyak-cuda/src/bin/allocgran.rs` measures what `cudaMalloc` costs, via
+`/proc/meminfo` MemAvailable (GB10 has one unified pool and tenyak-cuda has no
+`cudaMemGetInfo` binding). It warms the CUDA context first and sweeps `n`, so
+the fixed cost is separable from the marginal one.
+
+**Read the "waste" column, not the "marginal" one.** The marginal figure is the
+total cost of the extra allocations *including the bytes requested*, so reading
+it as overhead is wrong — that mistake produced two opposite wrong answers in
+a row ("~320 KiB/alloc" from an unwarmed context, then "roughly twice the
+request" from the marginal column).
+
+| bytes/alloc | n | ideal | measured | **waste** | per-alloc overhead |
+|---|---|---|---|---|---|
+| 512 KiB | 847 | 423.5 MiB | 432.9 MiB | **9.4 MiB** | **~11.6 KB** |
+| 512 KiB | 8470 | 4235.0 MiB | 4365.6 MiB | 130.6 MiB | ~16.2 KB |
+| 4 KiB | 847 | 3.3 MiB | 3.9 MiB | **0.6 MiB** | ~0.8 KB |
+| 4 KiB | 8470 | 33.1 MiB | 37.3 MiB | 4.2 MiB | ~0.5 KB |
+
+**The real per-allocation overhead is ~0.5-16 KB, so a slab would save ~9-13 MiB
+— not 0.26 GiB, not 0.34 GiB, and not 1.3 GiB.** #43's slab half is not worth
+its risk: it would touch the weight-promotion path every tensor goes through for
+~13 MiB. Recorded so the next agent does not re-derive a wrong figure a third
+time.
+
+Caveat on the method: a 4 KiB marginal of 2,711 B is *below* the request, which
+is impossible for a real allocator, so the fixed term varies with `n` and the
+sweep does not separate fixed from marginal as cleanly as it should.
+
+### n-gram page-cache residency (#42)
+
+`tmp/incore_ngram.py`: `mmap` + `mincore` over the 128 n-gram shard tensors.
+Reads no data, touches no GPU. The table is 160,003,584 rows x 256 B = 38.15 GiB
+= 10,000,224 pages. A token reads 16 rows; each head owns a disjoint ~10M-row
+range (`ngram.rs:68-84`), so a token touches **16.0 disjoint shards**, not 15.1.
+And 0 of 128 shard tensors have 256-byte-aligned file offsets, so 1/16 of rows
+straddle a page boundary — **~1.0625 pages/row, ~17.0 pages/token**.
+
+Each point below was taken from a **cold** cache (`tools/coldcache`, which evicts
+the n-gram shards too) with a freshly started engine, so they are independent:
+
+| workload | tokens | measured | model (straddle-corrected) |
+|---|---|---|---|
+| 4 x 21.6k **synthetic** distinct prompts | 86,722 | **4.62 GiB** | 5.23 GiB (88.4%) |
+| 4 x 3.4k **real prose** distinct prompts | 13,879 | **0.39 GiB** | 0.89 GiB (43.8%) |
+
+**Model:** occupancy- and straddle-corrected,
+`pages = 10,000,224 * (1 - exp(-16N*1.0625/10,000,224))`.
+
+The synthetic corpus (`tmp/mkcorpus.py`, uniform over 1,436 words) has 98.1%
+unique word bigrams; `essay.txt` has 83.9%. Since 8 of the 16 hash heads are
+2-grams (`ple.rs:138-146`), real Zipfian text has a smaller working set than the
+synthetic probe — 43.8% of the model, against 88.4% for synthetic. **Treat the
+synthetic number as a per-token upper bound**; both saturate at the table size by
+~437k tokens, so it is not an upper bound on the *saturated* working set.
+
+**The real-prose shortfall is only partly explained — do not close #42 on this.**
+The hash is over **token ids**, not words: `essay.ids` is 74.0% unique token
+bigrams and 94.4% unique trigrams, so repetition accounts for only
+`8*0.26 + 8*0.056` = ~2.5 of the 9.4-page shortfall (~27%). Measured is
+0.39 GiB / 13,879 tokens = **7.6 pages/token against the model's 17.0**. A ~1.9x
+gap remains unexplained and needs its own investigation.
+
+**Crossover** (occupancy- and straddle-corrected, in GiB throughout):
+
+| free page cache | crossover at |
+|---|---|
+| **21.7 GiB (this config)** | **~495k distinct tokens** |
+| 20.0 GiB | ~437k distinct tokens |
+| 11.8 GiB | ~218k distinct tokens |
+| 5.0 GiB | ~83k distinct tokens |
+
+At the shipped config the cache is **not binding below ~495k distinct tokens and
+is binding at the configured maximum**: 4 streams at `--max-len 172032` = 688,128
+tokens, which the model puts at **26.3 GiB of the 38.15 GiB table (69%)**.
+Residency cannot exceed the table's own size, so it saturates rather than
+exhausting it — but the working set is 1.21x the free cache, and the margin is
+thin. The cost is bounded: LRU evicts random pages, so it asymptotes at the cold
+3.93 ms/token rather than growing. Note 3.93 ms/token is the right figure for
+1-4 stream plain decode because `store.rs:1861` sets
+`threads = (rows/64).max(1)` — one thread at T<=4; prefill and speculative
+verify run multi-threaded and see 0.71 ms/token.
+
+This is the gate for #40, #43 and #41. **#38 is fixed** (commit on this branch):
+`memplan` now itemises everything `forward.rs` allocates outside `Workspace`,
+and its numbers reproduce the server's own startup log. In GiB throughout:
+
+| item | GiB |
+|---|---|
+| weights (incl. vision 0.83 and the MTP head 1.60) | 67.69 |
+| state (trunk KV + pooled indexer keys + recurrent) | 13.78 |
+| **MTP head KV rows** (was omitted) | **1.35** |
+| prefix store | 8.00 |
+| workspace | 3.54 |
+| **QSA indexer score workspace** (was omitted) | **2.64** |
+| **MoE grouped-GEMM scratch** (was omitted) | **0.75** |
+| **GDN chunk pre-pass** (was omitted) | **0.27** |
+| **n-gram pinned staging** (was omitted) | **0.06** |
+| prefix snapshot pool (16 x 71.9 MiB) | 1.12 |
+| **DFlash2 drafter** (was omitted) | **0.74** |
+| **total** | **100.0** |
+| **free of 121.7 GiB** | **21.7** |
+
+`13.78 + 1.35 = 15.13 GiB` of state, which is exactly what the server reports.
+Before the fix `memplan` planned **94.1 GiB** and claimed **27.6 GiB** of
+headroom; the true figures are 100.0 and 21.7.
+
+`memplan --slots 4 --len 524288` reports **129.2 GiB planned, over budget by
+7.5 GiB** (it used to report 111.0 / 10.7 under different flags). `--slots 2
+--len 1048576` reports 136.7 GiB, over by 15.1. Both now print `*** DOES NOT
+FIT ***` rather than clamping to `headroom 0.0`.
+
+Since `e3c229b` the planner also counts the **19.07 GiB n-gram table** and
+compares against `/proc/meminfo`'s `MemAvailable` instead of `total_mem`, and
+reports two bounds -- table resident and table evicted -- because the table is
+reclaimable page cache. See the #24 section for the measured 4x262144 run.
+
+The remaining gap to a measured process total is the CUDA context, allocator
+fragmentation and the cuBLASLt workspace — `memplan` now says so explicitly
+rather than implying its total is the process total.
+
 ## FP8 checkpoint
 
 `Qwen/Qwen4-35B-A3B-FP8` (2026-12-06, on top of 3112042). Measured by
@@ -84,11 +1046,11 @@ Decode is where the halved expert bytes show (−4.5 ms/token, 40 layers).
 
 **Memory** (`memplan --slots 4 --len 524288 --tokens 8192 --kv-cache-dtype T`;
 per token: the 10 QSA layers' K and V rows, the MTP head's, and 640 B of bf16
-pooled indexer keys; 52.2 GiB for state after weights and workspace):
+pooled indexer keys; 35.7 GiB for state after weights, workspaces and the prefix pool):
 
 | | row (2 heads × 256) | KiB/token (trunk / + MTP head) | tokens/GiB | × bf16 | streams at 128k / 512k / 1M | 4 × 512k planned (of 121.7 GiB) |
 |---|---|---|---|---|---|---|
-| bf16 | 1024 B | 20.62 / 22.69 | 46,218 | 1.00× | 18 / 4 / 2 | 111.9 GiB, 9.8 headroom |
+| bf16 | 1024 B | 20.62 / 22.69 | 46,218 | 1.00× | 12 / 3 / 1 | **129.2 GiB, over by 7.5** |
 | fp8 | 528 B | 10.94 / 12.03 | 87,154 | **1.89×** | 33 / 8 / 4 | 92.5 GiB, 29.1 headroom |
 | nvfp4 | 304 B | 6.56 / 7.22 | 145,257 | **3.14×** | 54 / 14 / 7 | 83.8 GiB, 37.9 headroom |
 
@@ -785,6 +1747,11 @@ the 8-token prompt), because the first forward then promotes serially.
 | 131,072 | 1.53 s / chunk | — |
 | **1,048,576** | **1796.6 s total (29.9 min), 583.6 tok/s overall** | **69.86 ms/token (14.3 tok/s)** |
 
+> **Superseded.** That 1M row is a BF16, single cold pass at a 2048-row chunk.
+> The current measurement is FP8, warm, 16384-row chunks: **395.3 s prefill,
+> 43.86 ms/token decode** (see "FP8 at 1M" above), with the indexer at 47.6% of
+> prefill.
+
 **1M context runs end to end.** The 1M row is a single cold pass, so it includes
 a 61.4 s cold weight load; excluding that the prefill is 1735 s, or 604 tok/s.
 Per-chunk cost grows from 1.21 s at 16k to 4.16 s at 1M, which is the indexer's
@@ -977,7 +1944,7 @@ PREFILL (per 6144-row call, 6156 ms)     DECODE (per step, 92.7 ms)
       ngram upload     477.5 ms   7.8%
 ```
 
-**4 streams at 512k has not been run successfully.** `memplan` plans it at 111.0
+**4 streams at 512k has not been run successfully.** `memplan` (fixed, #38) plans it at 129.2 GiB, **over budget by 7.5 GiB** — the old figure was 111.0
 of 121.7 GiB, and an earlier attempt allocated its 41.49 GiB state pool and then
 died with `cudaMalloc: out of memory` in the *background warmer*, which tried to
 make all 67.7 GiB of weights resident with only ~10 GiB of slack. That is now
@@ -1020,12 +1987,17 @@ Weights resident 67.7 GiB. Verified by `memplan`, which really allocates:
 | 131,072 | 2.64 GiB | 20 |
 | 32,768 | 0.70 GiB | 75 |
 
-`memplan --slots 4 --len 524288 --tokens 8192` reports **111.0 GiB planned of
-121.7 GiB, 10.7 GiB headroom**. So 4 × 512k *fits*, but it leaves only ~10 GiB
-of page cache for a 38 GiB n-gram table that a 2M-token prefill touches
-essentially in full. That is the pressure the `MADV_RANDOM` fix above was
-measured under, and it is why the long-context prefill numbers matter more than
-the allocation succeeding.
+`memplan --slots 4 --len 524288` reports **129.2 GiB planned, over budget by
+7.5 GiB** against the 121.7 GiB the device reports. So 4 × 512k does **not**
+fit. The old planner said 111.0 GiB / 10.7 GiB headroom because it omitted the
+19.07 GiB n-gram table and compared against `total_mem` rather than
+`MemAvailable`; since `e3c229b` it prints both bounds (table resident and table
+evicted) and the #24 section records the measured 4×262144 run.
+
+The n-gram table is mmap'd page cache, so it is reclaimable: a run that evicts
+it still works but pays NVMe reads on the gather. That is the pressure the
+`MADV_RANDOM` fix above was measured under, and it is why the long-context
+prefill numbers matter more than the allocation succeeding.
 
 ### NVFP4 KV cache — measured, phase 1 only
 
@@ -1205,7 +2177,7 @@ caveats.
 
 ## Not yet measured
 
-- **4 concurrent streams at 512k.** The memory plan says it fits at 111.0 of
+- **4 concurrent streams at 512k.** The corrected memory plan (#38) says it does **not** fit: 129.2 of
   121.7 GiB; `tools/longruns 4x512k` runs it. It is the tightest memory case in
   the project: 41.49 GiB of state plus 67.7 GiB of weights plus 1.83 GiB of
   workspace leaves ~12 GiB of page cache for a 38 GiB n-gram table that a
@@ -1218,5 +2190,37 @@ caveats.
   verified stage by stage, its embeddings splice correctly (`visionfwd`, 300/300
   rows bit-identical), and the processor is bit-exact, but no VQA prompt has
   been decoded end to end.
-- **Warm (second-pass) numbers at 1M.** The 1M row above is a single cold pass;
-  a `--repeat 2` run at 1M would take an hour and has not been done.
+- ~~**Warm (second-pass) numbers at 1M.**~~ **Done since**: FP8 at 1M with
+  `--repeat 2` gives 395.3 s prefill and 43.86 ms/token decode, 39.0 GiB of
+  headroom. See "FP8 at 1M" above.
+
+### FP8 4×262144 — the largest 4-slot config that fits (#24)
+
+`ctxbench --slots 4 --len 262144 --chunk 2048 --decode 16 --repeat 2`, FP8 weights,
+DFlash2, KV bf16:
+
+| stage | result |
+|---|---|
+| prefill 4 × 262144 | 251.18 s (4174.6 tok/s overall, 0.240 ms/token) |
+| chunk growth | first 1535.2 ms → last 2352.1 ms (1.53×) |
+| decode, 4 streams | 817.35 ms for 16 steps, 51.08 ms/step, **78.3 tok/s aggregate, 12.771 ms/token** |
+
+**4×512k does not fit on this box, and the old `memplan` said it did.** The plan
+reported 98.2 GiB / 23.5 GiB headroom, but the run needed 118 GiB against 116 GiB
+`MemAvailable`. The planner omitted the 19.07 GiB n-gram table and compared
+against `total_mem` rather than `MemAvailable`. `memplan` now prints both bounds:
+
+| 4 × len | table resident | table evicted | verdict |
+|---|---|---|---|
+| 524288 | −46.9 GiB | −27.8 GiB | does not fit |
+| 393216 | −23.0 GiB | −4.0 GiB | does not fit |
+| 327680 | −11.0 GiB | +8.1 GiB | fits only by evicting the table |
+| **262144** | **+0.9 GiB** | **+20.0 GiB** | **fits** |
+
+The n-gram table is mmap'd page cache, so it is *reclaimable*: a run that evicts
+it still works but pays NVMe reads on the gather. Both bounds are reported rather
+than picking one, because that gap is exactly what made 512k look feasible.
+
+So the deliverable for #24 is 4×**262144**, not 4×512k, with the reason recorded.
+Reaching 4×512k needs ~20 GiB more, which is what #33's slab-streaming would free
+(`qsa_ws` 8.00 GiB → 0.35 GiB) plus a smaller chunk.

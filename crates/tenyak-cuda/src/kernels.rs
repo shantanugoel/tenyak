@@ -9,6 +9,19 @@ use std::os::raw::{c_int, c_void};
 use crate::{CudaResult, Stream};
 
 extern "C" {
+    // ---- FP8 skinny GEMM (issue #36) -----------------------------------
+    fn ty_skinny_gemm(x: *const c_void, w: *const c_void, y: *mut c_void, m: c_int, n: c_int, k: c_int, stream: *mut c_void) -> c_int;
+    fn ty_skinny_gemm_fp8(
+        x: *const c_void,
+        w: *const c_void,
+        scale: f32,
+        y: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     // ---- GDN -----------------------------------------------------------
     fn ty_gdn_chunk_workspace_bytes(t: c_int) -> usize;
     fn ty_gdn_chunk_workspace_bytes_ex(t: c_int, hv: c_int, chunk_size: c_int) -> usize;
@@ -187,6 +200,7 @@ extern "C" {
         rotary_dim: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_qsa_tie_stats(out: *mut u64) -> c_int;
     fn ty_qsa_indexer_workspace(t: c_int, s: c_int, max_groups: c_int, bytes: *mut usize) -> c_int;
     fn ty_qsa_indexer(
         qk_raw: *const c_void,
@@ -981,4 +995,42 @@ pub fn moe_experts(
             t as c_int, e as c_int, k as c_int, h as c_int, i as c_int, s.as_ptr(),
         )
     })
+}
+
+/// The FP8 twin of [`skinny_gemm`]: E4M3 weights with one fp32 per-tensor
+/// scale (issue #36).  Halves the weight bytes on a bandwidth-bound GEMM.
+pub fn skinny_gemm_fp8(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    scale: f32,
+    y: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe {
+        ty_skinny_gemm_fp8(x, w, scale, y, m as c_int, n as c_int, k as c_int, s.as_ptr())
+    };
+    if rc == 0 { Ok(()) } else if rc > 0 { Err(-1) } else { Err(-rc) }
+}
+
+/// The bf16 skinny GEMM, the reference the FP8 twin is checked against.
+pub fn skinny_gemm(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    y: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> CudaResult<()> {
+    let rc = unsafe { ty_skinny_gemm(x, w, y, m as c_int, n as c_int, k as c_int, s.as_ptr()) };
+    if rc == 0 { Ok(()) } else if rc > 0 { Err(-1) } else { Err(-rc) }
+}
+
+/// Verification-only: `[queries, queries where ties reach k, ties selected, 0]`.
+pub fn qsa_tie_stats(out: &mut [u64; 4]) -> CudaResult<()> {
+    let rc = unsafe { ty_qsa_tie_stats(out.as_mut_ptr()) };
+    if rc == 0 { Ok(()) } else { Err(rc) }
 }

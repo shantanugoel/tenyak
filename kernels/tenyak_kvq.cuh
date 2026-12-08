@@ -192,7 +192,19 @@ __device__ __forceinline__ void kvq_store_head(const __nv_bfloat16 *__restrict__
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     float *rsp = reinterpret_cast<float *>(row + kvq_rs_off(FMT, Hkv, D) + h * 4);
     if (FMT == KVQ_FP8) {
-        const float rs = __fdiv_rn(amax, 448.f);
+        // Verification-only fault injection (issue #20): a deliberately broken
+        // quantiser, to prove that `nllcheck`'s KLD catches a quality
+        // regression that argmax agreement plus a mean-NLL shift lets through.
+        // `kvqcheck` already catches these bit-exactly; the point is the
+        // end-to-end quality gate.  Build with -DTENYAK_KVQ_FAULT=n.
+        //   1  fp8 clipped at half its range (amax/224)
+        //   2  the row scale stored 1.1x too large
+        //   3  nvfp4 without its block scales
+#ifndef TENYAK_KVQ_FAULT
+#define TENYAK_KVQ_FAULT 0
+#endif
+        const float rs = __fdiv_rn(amax, TENYAK_KVQ_FAULT == 1 ? 224.f : 448.f)
+                         * (TENYAK_KVQ_FAULT == 2 ? 1.1f : 1.f);
         uint8_t *p = row + h * D + d0;
 #pragma unroll
         for (int j = 0; j < EPL; ++j) p[j] = amax > 0.f ? kvq_to_e4m3(__fdiv_rn(v[j], rs)) : (uint8_t)0;
@@ -211,6 +223,7 @@ __device__ __forceinline__ void kvq_store_head(const __nv_bfloat16 *__restrict__
             if (sb == 0) sb = 1;
             se = __fmul_rn(kvq_e4m3(sb), rs);
         }
+        if (TENYAK_KVQ_FAULT == 3) { sb = 1; se = rs; }
         uint8_t *p = row + h * (D / 2) + d0 / 2;
         if (EPL == 1) {
             // two lanes share a byte: lane pairs combine through a shuffle

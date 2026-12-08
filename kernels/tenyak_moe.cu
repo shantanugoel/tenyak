@@ -93,7 +93,14 @@ __device__ __forceinline__ float silu_f(float v) { return v / (1.f + expf(-v)); 
 // BN must be 64 here: with 4 warps all in N, WN = BN/4 must be >= 16 so NI >= 2
 // and the B fragment array is not zero-sized.  BN=32 gives WN=8, NI=1.
 #define TY_BN_NARROW 64
-#define TY_BM_NARROW_MAX_T 8
+// The narrow tile covers every decode-sized call that is too large for the
+// fused `moe_decode` path (T <= 16) and too small for the pipelined 128-row
+// kernel (T >= 256): at T=32..255 each expert holds well under one routed pair,
+// so a 64-row tile is almost entirely padding.  Measured at B=32/64/128 on real
+// text: 177.7 -> 191.1, 249.7 -> 252.1, 273.9 -> 326.6 tok/s.  The unpipelined
+// narrow kernel wins because the padding it removes costs more than the
+// pipelining it gives up.  `TENYAK_MOE_NARROW_MAX_T` A/Bs it.
+#define TY_BM_NARROW_MAX_T 255
 
 // Upper bound on the number of M-tiles: each expert contributes at most
 // ceil(count/BM) tiles, so the total is <= P/BM + E.
@@ -485,7 +492,13 @@ static inline void moe_ws_layout(MoeWs &w, size_t P, int E, size_t max_tiles,
 extern "C" size_t ty_moe_workspace_bytes(int T, int E, int K, int H, int I) {
     if (T <= 0 || E <= 0 || K <= 0) return 0;
     size_t P = (size_t)T * K;
-    size_t max_tiles = ty_moe_max_tiles(P, E);
+    // Size for the *largest* tile count any dispatch can ask for, not just the
+    // 64-row tile: a BM=16 call needs ceil(P/16)+E tiles, and for E=256, K=8,
+    // T=129..255 that is more than ceil(P/64)+E by one 256-byte alignment slot
+    // per tile array (768 B), which made an exactly-sized workspace fail.
+    size_t narrow_tiles = (P + TY_BM_NARROW - 1) / TY_BM_NARROW + (size_t)E;
+    size_t wide_tiles = ty_moe_max_tiles(P, E);
+    size_t max_tiles = narrow_tiles > wide_tiles ? narrow_tiles : wide_tiles;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
     return w.acc + ty_align256((size_t)T * H * sizeof(float));
@@ -1188,7 +1201,25 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     const char *pm = getenv("TENYAK_MOE_PIPE_MIN_T");
     const int pipe_min_t = pm ? atoi(pm) : 256;
     const bool pipe = pipe_env && T >= pipe_min_t && (H % TP_BK) == 0 && (I % TP_BK) == 0;
-    const int BM = pipe ? TP_BM : (T <= TY_BM_NARROW_MAX_T) ? TY_BM_NARROW : TY_BM;
+    // `TENYAK_MOE_PIPE_BM` A/Bs the pipelined tile height (issue #29).  At
+    // T=16384 each expert holds ~512 routed pairs, so a 128-row tile is 4 full
+    // tiles and the Poisson spread in the counts leaves ~12.5% padded rows; a
+    // 64-row tile halves the padding but doubles the tiles.  Which wins is a
+    // measurement, so the default stays at 128.
+    // `k_moe_gemm_pipe` hardcodes `#define TP_BM 128`, so a smaller tile here
+    // only changed the sort and the tile count while the kernel still walked
+    // 128-row blocks -- half-padded, twice as many.  There is no way to honour
+    // a smaller tile without templating the kernel, so the knob is gone rather
+    // than left as a footgun.  This also invalidates #29's "BM=64 is 12.4%
+    // slower": that A/B ran through this path.
+    const int pipe_bm = TP_BM;
+    // The narrow tile exists for decode-sized calls, where a 64-row tile is
+    // almost entirely padding (at T=32 each expert holds ~1 routed pair).  It
+    // used to be capped at T <= 8, which left 9..255 rows on the 64-row tile.
+    // `TENYAK_MOE_NARROW_MAX_T` A/Bs it against the old cap of 8.
+    const char *nm = getenv("TENYAK_MOE_NARROW_MAX_T");
+    const int narrow_max_t = nm ? atoi(nm) : TY_BM_NARROW_MAX_T;
+    const int BM = pipe ? pipe_bm : (T <= narrow_max_t) ? TY_BM_NARROW : TY_BM;
     size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
     moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
@@ -1486,49 +1517,8 @@ extern "C" int ty_moe_decode(const void *x, const int *idx, const void *wts, con
 
 #define FP8_BLK 128
 
-// 8 E4M3 weights -> f32 values of bf16(f32(q) * s)
-__device__ __forceinline__ void fp8_deq8(uint2 q, float s, float w[8]) {
-    const __nv_fp8x2_storage_t *p = reinterpret_cast<const __nv_fp8x2_storage_t *>(&q);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(p[i], __NV_E4M3);
-        const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&hr));
-        const float2 r = __bfloat1622float2(__floats2bfloat162_rn(f.x * s, f.y * s));
-        w[2 * i] = r.x;
-        w[2 * i + 1] = r.y;
-    }
-}
-// the same 8 values as packed bf16 (one 16-byte smem chunk)
-__device__ __forceinline__ uint4 fp8_deq8_bf16(uint2 q, float s) {
-    const __nv_fp8x2_storage_t *p = reinterpret_cast<const __nv_fp8x2_storage_t *>(&q);
-    uint4 o;
-    uint32_t *ov = reinterpret_cast<uint32_t *>(&o);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(p[i], __NV_E4M3);
-        const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&hr));
-        const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * s, f.y * s);
-        ov[i] = *reinterpret_cast<const uint32_t *>(&b);
-    }
-    return o;
-}
-__device__ __forceinline__ uint2 ld_stream8(const uint8_t *p) {
-    return __ldcs(reinterpret_cast<const uint2 *>(p));
-}
-// dot8 with the weights from fp8: the same fmaf chain as dot8(w, x)
-__device__ __forceinline__ float dot8_fp8(uint2 q, float s, uint4 b) {
-    float w[8];
-    fp8_deq8(q, s, w);
-    const __nv_bfloat162 *y = reinterpret_cast<const __nv_bfloat162 *>(&b);
-    float acc = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 fy = __bfloat1622float2(y[i]);
-        acc = fmaf(w[2 * i], fy.x, acc);
-        acc = fmaf(w[2 * i + 1], fy.y, acc);
-    }
-    return acc;
-}
+#include "tenyak_fp8.cuh"
+
 
 // ------------------------------------------------------------ decode path
 //

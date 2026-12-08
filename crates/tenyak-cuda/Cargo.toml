@@ -14,6 +14,10 @@ name = "tenyak_cuda"
 path = "src/lib.rs"
 
 [[bin]]
+name = "skinnyfp8"
+path = "src/bin/skinnyfp8.rs"
+
+[[bin]]
 name = "smoke"
 path = "src/bin/smoke.rs"
 

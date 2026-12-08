@@ -16,6 +16,14 @@ name = "tenyak_engine"
 path = "src/lib.rs"
 
 [[bin]]
+name = "tiecount"
+path = "src/bin/tiecount.rs"
+
+[[bin]]
+name = "routercount"
+path = "src/bin/routercount.rs"
+
+[[bin]]
 name = "enginecheck"
 path = "src/bin/enginecheck.rs"
 

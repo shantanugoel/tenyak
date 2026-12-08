@@ -6,7 +6,17 @@
 //! nllcheck <model> --ids FILE [--chunk 2048] [--n 6144] [--decode N] [--save F] [--cmp F]
 //! ```
 //! `--save` writes `argmax nll` per position; `--cmp` reports argmax agreement
-//! and the NLL differences against such a file.  `--decode N` feeds the last
+//! and the NLL differences against such a file.
+//!
+//! `--kld-save F` / `--kld-cmp F` add a distribution-level metric (issue #20).
+//! Argmax agreement plus a mean-NLL shift is coarse enough that known-bad
+//! builds pass it (half-range-clipped FP8 and block-scaleless NVFP4 both do),
+//! so KLD is the sharper gate for anything lossy.  Exact KLD needs both runs'
+//! full 248320-wide rows, so the reference file stores the top-`--kld-k`
+//! (default 256) log-probabilities and the log-sum-exp of every
+//! `--kld-stride`-th position; the comparison recomputes its own
+//! log-probabilities at those same indices.  The captured probability mass is
+//! reported alongside the KLD so the truncation is visible rather than implied.  `--decode N` feeds the last
 //! N positions one token per call (the decode kernels instead of the prefill
 //! ones) and reports them separately too.  `TENYAK_KV_DTYPE` selects the KV
 //! cache format, as for every engine built with `Engine::new`.
@@ -34,6 +44,42 @@ fn main() {
     let slot = e.new_sequence().unwrap();
     let decode: usize = arg(&args, "--decode").map(|v| v.parse().unwrap()).unwrap_or(0).min(n);
     let mut out: Vec<(u32, f64)> = Vec::with_capacity(n);
+    // ---- KLD (issue #20).  Exact KLD needs both runs' full 248320-wide rows,
+    // so the reference file stores the top-`--kld-k` log-probabilities and the
+    // log-sum-exp of every `--kld-stride`-th position.  The comparison run
+    // evaluates *its own* logits at the reference's saved indices, so the
+    // candidate side is exact over that set and the truncation is only on the
+    // reference's tail -- which the reported captured mass makes visible.
+    let kld_save = arg(&args, "--kld-save");
+    let kld_cmp = arg(&args, "--kld-cmp");
+    let kld_k: usize = arg(&args, "--kld-k").and_then(|v| v.parse().ok()).unwrap_or(256);
+    let kld_stride: usize = arg(&args, "--kld-stride").and_then(|v| v.parse().ok()).unwrap_or(8).max(1);
+    // (position, lse, captured mass, [(index, log-prob)] descending)
+    let mut kld_ref: Vec<(usize, f64, f64, Vec<(u32, f64)>)> = Vec::new();
+    // reference loaded from a --kld-save file: position -> [(index, log-prob)], lse
+    let kld_file: Vec<(usize, f64, Vec<(u32, f64)>)> = kld_cmp
+        .as_ref()
+        .map(|f| {
+            std::fs::read_to_string(f)
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let mut p = l.split(' ');
+                    let pos: usize = p.next().unwrap().parse().unwrap();
+                    let lse: f64 = p.next().unwrap().parse().unwrap();
+                    let _mass: f64 = p.next().unwrap().parse().unwrap();
+                    let mut v = Vec::new();
+                    while let Some(i) = p.next() {
+                        let Some(x) = p.next() else { break };
+                        v.push((i.parse().unwrap(), x.parse().unwrap()));
+                    }
+                    (pos, lse, v)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut kld_vals: Vec<(f64, f64)> = Vec::new(); // (kld, captured mass)
+
     let calls = ids[..n - decode].chunks(chunk).chain(ids[n - decode..n].chunks(1));
     for c in calls {
         let l = e.forward(slot, c).unwrap();
@@ -49,6 +95,31 @@ fn main() {
             let lse = mx as f64 + row.iter().map(|&x| ((x - mx) as f64).exp()).sum::<f64>().ln();
             let next = ids[out.len() + 1] as usize;
             out.push((am as u32, lse - row[next] as f64));
+            let pos = out.len() - 1;
+            if kld_save.is_some() && pos.is_multiple_of(kld_stride) {
+                let mut idx: Vec<(f32, u32)> =
+                    row.iter().enumerate().map(|(j, &x)| (x, j as u32)).collect();
+                let keep = kld_k.min(idx.len());
+                idx.select_nth_unstable_by(keep - 1, |a, b| b.0.total_cmp(&a.0));
+                idx.truncate(keep);
+                idx.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                let top: Vec<(u32, f64)> = idx.iter().map(|&(x, j)| (j, x as f64 - lse)).collect();
+                let mass: f64 = top.iter().map(|&(_, lp)| lp.exp()).sum();
+                kld_ref.push((pos, lse, mass, top));
+            }
+            if let Some((_, _lse_r, top_r)) = kld_file.iter().find(|r| r.0 == pos) {
+                // p_ref over its own top-K, evaluated against THIS run's logits
+                // at the same indices -- exact on the candidate side.
+                let mut acc = 0f64;
+                let mut mass = 0f64;
+                for &(j, lp_r) in top_r {
+                    let p_r = lp_r.exp();
+                    mass += p_r;
+                    let lp_c = row[j as usize] as f64 - lse;
+                    acc += p_r * (lp_r - lp_c);
+                }
+                kld_vals.push((acc, mass));
+            }
         }
     }
     let mean = out.iter().map(|o| o.1).sum::<f64>() / out.len() as f64;
@@ -61,6 +132,36 @@ fn main() {
     if let Some(f) = arg(&args, "--save") {
         let s: String = out.iter().map(|(a, l)| format!("{a} {l:.9}\n")).collect();
         std::fs::write(f, s).unwrap();
+    }
+    if let Some(f) = &kld_save {
+        let mut t = String::new();
+        for (pos, lse, mass, top) in &kld_ref {
+            t.push_str(&format!("{pos} {lse:.9} {mass:.9}"));
+            for (j, lp) in top {
+                t.push_str(&format!(" {j} {lp:.9}"));
+            }
+            t.push('\n');
+        }
+        std::fs::write(f, t).unwrap();
+        println!(
+            "kld reference: {} positions (stride {kld_stride}), top-{kld_k}, mean captured mass {:.6}",
+            kld_ref.len(),
+            kld_ref.iter().map(|r| r.2).sum::<f64>() / kld_ref.len().max(1) as f64
+        );
+    }
+    if !kld_vals.is_empty() {
+        let mut k: Vec<f64> = kld_vals.iter().map(|v| v.0).collect();
+        k.sort_by(|a, b| a.total_cmp(b));
+        let mean = k.iter().sum::<f64>() / k.len() as f64;
+        let p99 = k[((k.len() as f64 * 0.99) as usize).min(k.len() - 1)];
+        let mass = kld_vals.iter().map(|v| v.1).sum::<f64>() / kld_vals.len() as f64;
+        println!(
+            "kld: {} positions, mean {:.4e}, p99 {:.4e}  (over the reference's top-{kld_k}; mean captured mass {:.6})",
+            k.len(),
+            mean,
+            p99,
+            mass
+        );
     }
     if let Some(f) = arg(&args, "--cmp") {
         let r: Vec<(u32, f64)> = std::fs::read_to_string(f)

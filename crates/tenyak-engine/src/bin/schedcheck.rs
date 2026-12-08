@@ -198,7 +198,18 @@ fn main() {
         let has_head = probe.mtp.is_some();
         drop(probe);
         if !has_head {
-            println!("speculative: the checkpoint has no MTP head, skipped");
+            // Distinguish "this checkpoint has no head" from "the head was
+            // skipped because TENYAK_DFLASH is set" -- the latter is a
+            // configuration choice, and silently skipping MTP coverage under
+            // it would let a gate stay green while testing less.
+            if tenyak_model::mtp_head_wanted() {
+                println!("speculative: the checkpoint has no MTP head, skipped");
+            } else {
+                println!(
+                    "speculative: MTP head NOT built (TENYAK_DFLASH is set, so Engine::new skipped it); \
+                     MTP coverage SKIPPED -- set TENYAK_MTP=1 to keep it"
+                );
+            }
         } else {
             // one engine for every run (the real model fits only once)
             let mut eng = Some(Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine"));

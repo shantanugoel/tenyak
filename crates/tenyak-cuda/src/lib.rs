@@ -165,6 +165,12 @@ impl DeviceBuf {
     pub unsafe fn borrowed(ptr: *mut c_void, bytes: usize) -> Self {
         Self { ptr, bytes, owned: false }
     }
+    /// Whether dropping this buffer frees device memory.  A view made with
+    /// [`DeviceBuf::borrowed`] does not own its bytes, so a sum of sizes must
+    /// skip it or it double-counts memory another buffer already accounts for.
+    pub fn is_owned(&self) -> bool {
+        self.owned
+    }
     /// The 64-byte CUDA IPC handle of this allocation (it must be a whole
     /// `cudaMalloc` allocation).
     pub fn ipc_handle(&self) -> CudaResult<[u8; 64]> {
