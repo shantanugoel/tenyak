@@ -36,6 +36,7 @@
 //! Every copy goes on the engine's stream, so it is ordered with every
 //! forward and with reuse of the blocks.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::os::raw::c_void;
 
@@ -156,6 +157,22 @@ pub(crate) struct Store {
     nblocks: usize,
     pub entries: Vec<StoreEntry>,
     stats: StoreStats,
+    /// Verification only: an injected failure in [`Store::copy`].
+    fault: Cell<StoreFault>,
+    /// Calls to [`Store::copy`] since the knob was armed.
+    fault_calls: Cell<u32>,
+}
+
+/// Verification only: inject a failure into the prefix store's device copies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoreFault {
+    #[default]
+    None,
+    /// The `call`-th `Store::copy` call after arming (1-based) fails, `after`
+    /// bytes into it; the knob then disarms itself.  `call == 0` never fires.
+    Nth { call: u32, after: usize },
+    /// Every `Store::copy` call fails `after` bytes into it, until re-armed.
+    Always { after: usize },
 }
 
 impl Store {
@@ -166,7 +183,44 @@ impl Store {
             return Err(format!("prefix store: {bytes} bytes is less than one {BLOCK}-byte block"));
         }
         let arena = DeviceBuf::new(nblocks * BLOCK).map_err(|e| format!("prefix store: {} bytes: cuda {e}", nblocks * BLOCK))?;
-        Ok(Self { arena, free: (0..nblocks).collect(), nblocks, entries: Vec::new(), stats: StoreStats::default() })
+        Ok(Self {
+            arena,
+            free: (0..nblocks).collect(),
+            nblocks,
+            entries: Vec::new(),
+            stats: StoreStats::default(),
+            fault: Cell::new(StoreFault::None),
+            fault_calls: Cell::new(0),
+        })
+    }
+
+    /// Verification only: inject a failure into [`Store::copy`].  Resets the
+    /// call counter; `Nth { call: 0, .. }` never fires and is mapped to `None`.
+    #[doc(hidden)]
+    pub(crate) fn set_fault(&self, f: StoreFault) {
+        let f = match f {
+            StoreFault::Nth { call: 0, .. } => StoreFault::None,
+            other => other,
+        };
+        self.fault.set(f);
+        self.fault_calls.set(0);
+    }
+
+    fn check_fault(&self) -> Option<usize> {
+        match self.fault.get() {
+            StoreFault::None => None,
+            StoreFault::Always { after } => Some(after),
+            StoreFault::Nth { call, after } => {
+                let n = self.fault_calls.get().saturating_add(1);
+                self.fault_calls.set(n);
+                if n == call {
+                    self.fault.set(StoreFault::None);
+                    Some(after)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn stats(&self) -> StoreStats {
@@ -244,6 +298,12 @@ impl Store {
     /// Copy between the device range `ptr..ptr+n` and bytes `at..at+n` of
     /// `blob` (`to_blob`: into the blob).
     fn copy(&self, stream: &Stream, blob: &Blob, mut at: usize, mut ptr: *mut c_void, mut n: usize, to_blob: bool) -> Result<(), String> {
+        let total = n;
+        let armed = self.check_fault();
+        if armed == Some(0) {
+            return Err(format!("prefix store: injected copy failure after 0 of {total} bytes"));
+        }
+        let mut copied = 0usize;
         let base = self.arena.as_ptr() as *mut u8;
         let mut start = 0usize;
         for &(off, len) in &blob.ext {
@@ -254,12 +314,19 @@ impl Store {
                 start += len;
                 continue;
             }
-            let k = (start + len - at).min(n);
+            let mut k = (start + len - at).min(n);
+            if let Some(after) = armed {
+                k = k.min(after.saturating_sub(copied));
+            }
             let b = unsafe { base.add(off + at - start) } as *mut c_void;
             if to_blob {
                 copy_device_to_device(stream, b, ptr, k)?;
             } else {
                 copy_device_to_device(stream, ptr, b, k)?;
+            }
+            copied += k;
+            if armed.is_some_and(|after| copied >= after) {
+                return Err(format!("prefix store: injected copy failure after {copied} of {total} bytes"));
             }
             ptr = unsafe { (ptr as *mut u8).add(k) } as *mut c_void;
             at += k;
@@ -268,6 +335,9 @@ impl Store {
         }
         if n > 0 {
             return Err(format!("prefix store: {n} bytes past the end of a blob"));
+        }
+        if armed.is_some() {
+            return Err(format!("prefix store: injected copy failure after {copied} of {total} bytes"));
         }
         Ok(())
     }
@@ -651,6 +721,22 @@ impl Engine {
             v.extend(m.state.positional(slot, head_rows, true, true).into_iter().map(|(p, n)| (p, n, Part::Head)));
         }
         v
+    }
+
+    /// Verification only: number of positional ranges [`Engine::store_ranges`]
+    /// returns.  Every per-layer range is one entry whatever `r`, `head_rows`
+    /// and the slot (only the byte counts change), so this equals the number
+    /// of ranges any `store_ranges` call returns.
+    #[doc(hidden)]
+    pub fn store_range_count(&self) -> usize {
+        self.store_ranges(0, 0, 0).len()
+    }
+
+    /// Verification only: bytes the positional ranges of an entry of `len`
+    /// tokens (`head_rows` head rows) take in the prefix store.
+    #[doc(hidden)]
+    pub fn store_row_bytes(&self, len: usize, head_rows: usize) -> usize {
+        self.store_ranges(0, len, head_rows).iter().map(|r| r.1).sum()
     }
 }
 

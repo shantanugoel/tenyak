@@ -221,6 +221,31 @@ impl Fault {
     }
 }
 
+/// Verification only: inject a failure into [`Engine::copy_prefix`] /
+/// `copy_prefix_parts`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyFault {
+    #[default]
+    None,
+    /// The `call`-th call after arming (1-based) fails, `after` ranges into
+    /// it; the knob then disarms itself.  `call == 0` never fires.
+    Nth { call: u32, after: usize },
+    /// Every call fails `after` ranges into it, until the knob is set again.
+    Always { after: usize },
+}
+
+/// Verification only: inject a failure into [`Engine::prefix_restore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestoreFault {
+    #[default]
+    None,
+    /// The `call`-th call after arming (1-based) fails, `after` pieces into
+    /// it; the knob then disarms itself.  `call == 0` never fires.
+    Nth { call: u32, after: usize },
+    /// Every call fails `after` pieces into it, until the knob is set again.
+    Always { after: usize },
+}
+
 /// Which positional ranges [`Engine::copy_prefix_parts`] copies; the ones
 /// left out are filled with NaN in the target (negative controls).
 #[derive(Clone, Copy, Debug)]
@@ -557,6 +582,14 @@ impl PrefixCache {
     /// Verification only: resume wrongly on purpose (see [`Fault`]).
     pub fn set_fault(&mut self, f: Fault) {
         self.fault = f;
+    }
+    /// Verification only: inject a failure into the prefix store's copies
+    /// (see [`crate::prefixstore::StoreFault`]).  No-op when the store is off.
+    #[doc(hidden)]
+    pub fn set_store_fault(&mut self, f: crate::prefixstore::StoreFault) {
+        if let Some(st) = self.store.as_ref() {
+            st.set_fault(f);
+        }
     }
     /// Verification: copy a snapshot hit from a busy holder when there is
     /// one (by default an idle holder is preferred; either gives the same
@@ -1480,14 +1513,96 @@ impl Engine {
     /// Copy a snapshot from `buf` at `off` back over `slot`, except its first
     /// `skip` pieces (a negative control).
     pub(crate) fn prefix_restore(&self, slot: usize, buf: &DeviceBuf, off: usize, skip: usize) -> Result<(), String> {
+        let armed = self.check_restore_fault();
+        let pieces = self.prefix_pieces(slot);
+        let total = pieces.len().saturating_sub(skip);
+        if armed == Some(0) {
+            return Err(format!("prefix restore: injected failure after 0 of {total} pieces"));
+        }
         let mut at = off;
-        for (i, (dst, n)) in self.prefix_pieces(slot).into_iter().enumerate() {
+        let mut k = 0usize;
+        for (i, (dst, n)) in pieces.into_iter().enumerate() {
             if i >= skip {
                 copy_device_to_device(&self.stream, dst, unsafe { buf.as_ptr().add(at) }, n)?;
+                k += 1;
+                if armed.is_some_and(|after| k >= after) {
+                    return Err(format!("prefix restore: injected failure after {k} of {total} pieces"));
+                }
             }
             at += n;
         }
+        if armed.is_some() {
+            return Err(format!("prefix restore: injected failure after {k} of {total} pieces"));
+        }
         Ok(())
+    }
+
+    /// Verification only: inject a failure into [`Engine::copy_prefix`] /
+    /// `copy_prefix_parts`.  Resets the call counter; `Nth { call: 0, .. }`
+    /// never fires and is mapped to `None`.
+    #[doc(hidden)]
+    pub fn set_copy_fault(&self, f: CopyFault) {
+        let f = match f {
+            CopyFault::Nth { call: 0, .. } => CopyFault::None,
+            other => other,
+        };
+        self.copy_fault.set(f);
+        self.copy_fault_calls.set(0);
+    }
+
+    /// Verification only: inject a failure into [`Engine::prefix_restore`].
+    /// Resets the call counter; `Nth { call: 0, .. }` never fires and is
+    /// mapped to `None`.
+    #[doc(hidden)]
+    pub fn set_restore_fault(&self, f: RestoreFault) {
+        let f = match f {
+            RestoreFault::Nth { call: 0, .. } => RestoreFault::None,
+            other => other,
+        };
+        self.restore_fault.set(f);
+        self.restore_fault_calls.set(0);
+    }
+
+    /// Verification only: number of snapshot pieces [`Engine::prefix_pieces`]
+    /// returns.  The count depends on the engine's layers and the MTP head,
+    /// never on the slot (every per-slot piece is one range).
+    #[doc(hidden)]
+    pub fn prefix_piece_count(&self) -> usize {
+        self.prefix_pieces(0).len()
+    }
+
+    fn check_copy_fault(&self) -> Option<usize> {
+        match self.copy_fault.get() {
+            CopyFault::None => None,
+            CopyFault::Always { after } => Some(after),
+            CopyFault::Nth { call, after } => {
+                let n = self.copy_fault_calls.get().saturating_add(1);
+                self.copy_fault_calls.set(n);
+                if n == call {
+                    self.copy_fault.set(CopyFault::None);
+                    Some(after)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn check_restore_fault(&self) -> Option<usize> {
+        match self.restore_fault.get() {
+            RestoreFault::None => None,
+            RestoreFault::Always { after } => Some(after),
+            RestoreFault::Nth { call, after } => {
+                let n = self.restore_fault_calls.get().saturating_add(1);
+                self.restore_fault_calls.set(n);
+                if n == call {
+                    self.restore_fault.set(RestoreFault::None);
+                    Some(after)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     /// The host-side bookkeeping of cutting `slot` back to `pos`.
@@ -1541,6 +1656,12 @@ impl Engine {
             let h = m.state.positional(src, head_rows, true, true).into_iter().zip(m.state.positional(dst, head_rows, true, true));
             ranges.extend(h.map(|(s, d)| (d.0, s.0, s.1, what.head)));
         }
+        let armed = self.check_copy_fault();
+        let total = ranges.iter().filter(|r| r.2 > 0).count();
+        if armed == Some(0) {
+            return Err(format!("copy_prefix: injected failure after 0 of {total} ranges"));
+        }
+        let mut k = 0usize;
         for (d, s, n, copy) in ranges {
             if n == 0 {
                 continue;
@@ -1552,6 +1673,13 @@ impl Engine {
                 tenyak_cuda::memset(d, 0xFF, n).map_err(|e| format!("copy_prefix: poison: cuda {e}"))?;
                 tenyak_cuda::device_sync().map_err(|e| format!("copy_prefix: sync: cuda {e}"))?;
             }
+            k += 1;
+            if armed.is_some_and(|after| k >= after) {
+                return Err(format!("copy_prefix: injected failure after {k} of {total} ranges"));
+            }
+        }
+        if armed.is_some() {
+            return Err(format!("copy_prefix: injected failure after {k} of {total} ranges"));
         }
         self.mrope_spans[dst].clear();
         self.last_rows[dst] = 0;

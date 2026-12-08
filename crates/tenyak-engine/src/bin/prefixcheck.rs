@@ -58,7 +58,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use tenyak_engine::forward::ImageInput;
-use tenyak_engine::prefix::{Admission, CachePoint, Fault, PrefixConfig};
+use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, Fault, PrefixConfig, RestoreFault};
+use tenyak_engine::prefixstore::{StoreFault, BLOCK};
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
 use tenyak_model::Config;
@@ -506,12 +507,16 @@ fn r_tokens(st: &Step) -> Vec<u32> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: prefixcheck <model-dir>");
+        eprintln!("usage: prefixcheck <model-dir> [--faults]");
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
     let cfg = Config::load(dir).expect("config");
     let vocab = cfg.text_config.vocab_size;
+    if args.iter().skip(2).any(|a| a == "--faults") {
+        run_faults(dir, vocab);
+        return;
+    }
     let tiny = vocab < 1024;
     let has_vision = cfg.vision_config.is_some() && cfg.image_token_id.is_some();
     let image_token = cfg.image_token_id;
@@ -1126,6 +1131,460 @@ fn main() {
         }
     }
     if fails == 0 {
+        println!("prefixcheck: PASS");
+    } else {
+        println!("prefixcheck: FAIL ({fails})");
+        std::process::exit(1);
+    }
+}
+
+
+/// Submit one conversation and run the scheduler to idle.  `max_new = 1`
+/// finishes right after the prefill, so a slot's tokens equal the prompt.
+fn run_to_idle(sc: &mut Scheduler, tokens: Vec<u32>, max_new: usize, points: Vec<usize>) -> Result<Option<Admission>, String> {
+    sc.submit_with(tokens, max_new, Vec::new(), None, points, None)?;
+    while !sc.is_idle() {
+        sc.step()?;
+    }
+    Ok(sc.take_admissions().pop().map(|(_, a)| a))
+}
+
+/// `--faults`: injected failures in the prefix cache and the prefix store,
+/// and what each one must leave behind (issue #45).
+fn run_faults(dir: &Path, vocab: usize) {
+    let text = |seed: usize, len: usize| -> Vec<u32> {
+        let span = vocab.saturating_sub(9).max(1);
+        (0..len).map(|i| (8 + (seed * 977 + i * 13 + i * i * 7) % span) as u32).collect()
+    };
+    let mut fails = 0usize;
+    let mut fail = |msg: String| {
+        println!("FAIL {msg}");
+        fails += 1;
+    };
+
+    // ---- section 1: a store copy failure leaks no blocks -----------------
+    // (one 2-slot engine, handed from scheduler to scheduler)
+    let pcfg1 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 32 << 20 };
+    let mut eng = Engine::new(dir, 32, 2, 1024, SPEC_MAX_ROWS).expect("engine");
+    let n_ranges = eng.store_range_count();
+    let n_pieces = eng.prefix_piece_count();
+    let per_tok = eng.kv_token_bytes();
+    let snap_bytes = eng.prefix_snapshot_bytes();
+    if !(n_ranges > 0 && n_pieces > 0 && snap_bytes <= BLOCK) {
+        fail(format!("section 1: unusable engine: {n_ranges} ranges, {n_pieces} pieces, {snap_bytes} snapshot bytes"));
+    }
+    let mut s1_ok = 0usize;
+    let mut s1_total = 0usize;
+    let cases: [(&str, u32); 3] = [
+        ("rows", 1),
+        ("points[0] Slot", n_ranges as u32 + 1),
+        ("points[1] Pool", (n_ranges + n_pieces) as u32 + 1),
+    ];
+    for (name, call) in cases {
+        s1_total += 1;
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(pcfg1).expect("prefix cache");
+        sc.prefix_cache_mut().expect("a cache").set_record(true);
+        let mut bad: Vec<String> = Vec::new();
+        // A: a message boundary at 32 leaves a snapshot below its end, so a
+        // stored A offers a `PointSource::Pool` point after its live end
+        match run_to_idle(&mut sc, text(1, 60), 1, vec![32]) {
+            Ok(Some(a)) => {
+                let held = sc.prefix_cache().expect("a cache").entry(a.slot).expect("an entry");
+                if !held.snapshots.iter().any(|&(p, _)| p < 60) {
+                    bad.push(format!("A left no snapshot below 60 in slot {} (snapshots {:?})", a.slot, held.snapshots));
+                }
+            }
+            Ok(None) => bad.push("A was not admitted".into()),
+            Err(e) => bad.push(format!("A: {e}")),
+        }
+        // B takes the other slot: nothing is stored yet
+        match run_to_idle(&mut sc, text(2, 60), 1, Vec::new()) {
+            Ok(_) => {
+                let used = sc.prefix_cache().expect("a cache").store_stats().expect("a store").used_bytes;
+                if used != 0 {
+                    bad.push(format!("B stored {used} bytes"));
+                }
+            }
+            Err(e) => bad.push(format!("B: {e}")),
+        }
+        sc.prefix_cache_mut().expect("a cache").set_store_fault(StoreFault::Nth { call, after: 0 });
+        // C is a miss that takes A's slot and spills A; `Store::save` fails
+        // at `call` and `spill` swallows it
+        if let Err(e) = run_to_idle(&mut sc, text(3, 60), 1, Vec::new()) {
+            bad.push(format!("C: {e}"));
+        }
+        let used = sc.prefix_cache().expect("a cache").store_stats().expect("a store").used_bytes;
+        if used != 0 {
+            bad.push(format!("{used} bytes held after a failed save"));
+        }
+        if let Err(e) = sc.check_invariants() {
+            bad.push(e);
+        }
+        if bad.is_empty() {
+            s1_ok += 1;
+        } else {
+            for b in bad {
+                fail(format!("section 1, {name}: {b}"));
+            }
+        }
+        eng = sc.into_engine();
+    }
+    // 1d: a `PointSource::Moved` blob in flight when the rows copy fails
+    // part-way into its first extent
+    {
+        s1_total += 1;
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(pcfg1).expect("prefix cache");
+        sc.prefix_cache_mut().expect("a cache").set_record(true);
+        let mut bad: Vec<String> = Vec::new();
+        // A -> slot 0, B -> slot 1
+        for (name, tokens, points) in [("A", text(1, 60), vec![32]), ("B", text(2, 60), Vec::new())] {
+            if let Err(e) = run_to_idle(&mut sc, tokens, 1, points) {
+                bad.push(format!("{name}: {e}"));
+            }
+        }
+        // C takes A's slot: A is spilled into the store
+        if let Err(e) = run_to_idle(&mut sc, text(3, 60), 1, Vec::new()) {
+            bad.push(format!("C: {e}"));
+        }
+        // A's next turn is a store hit: it takes the least recently used slot
+        // and restores A there, so that slot's `origin` is A's store entry
+        let mut a2 = text(1, 60);
+        a2.extend(text(4, 16));
+        match run_to_idle(&mut sc, a2, 1, Vec::new()) {
+            Ok(Some(a)) if a.store && a.cached == 60 => {}
+            other => bad.push(format!("A turn 2 did not resume from the store at 60: {other:?}")),
+        }
+        // D takes the other slot, so A turn 2's slot is the least recently
+        // used one and the next miss spills it
+        if let Err(e) = run_to_idle(&mut sc, text(5, 60), 1, Vec::new()) {
+            bad.push(format!("D: {e}"));
+        }
+        // the entry the next spill moves a point out of must hold a message
+        // boundary (the only kind `spill` moves rather than discards)
+        let a_entry = sc.prefix_cache().expect("a cache").store_entries().into_iter().find(|(t, _)| *t == text(1, 60));
+        match a_entry {
+            Some((_, pts)) if pts.contains(&(32, CachePoint::Message)) => {}
+            other => bad.push(format!("A's store entry holds no message point at 32: {other:?}")),
+        }
+        let before = sc.prefix_cache().expect("a cache").store_stats().expect("a store");
+        sc.prefix_cache_mut().expect("a cache").set_store_fault(StoreFault::Nth { call: 1, after: 64 });
+        // E is a miss that takes A turn 2's slot: `spill` moves A's message
+        // point out of its entry (dropping A) and `Store::save` then fails 64
+        // bytes into the first extent of `rows`
+        if let Err(e) = run_to_idle(&mut sc, text(6, 60), 1, Vec::new()) {
+            bad.push(format!("E: {e}"));
+        }
+        let pc = sc.prefix_cache().expect("a cache");
+        let stats = pc.store_stats().expect("a store");
+        if stats.superseded != before.superseded + 1 {
+            bad.push(format!("E's spill took no point out of A's entry (superseded {} -> {})", before.superseded, stats.superseded));
+        }
+        let snap_blocks = snap_bytes.div_ceil(BLOCK) as u64;
+        let mut want = 0u64;
+        for (toks, pts) in pc.store_entries() {
+            let lo = sc.engine().store_row_bytes(toks.len(), 0);
+            let hi = sc.engine().store_row_bytes(toks.len(), toks.len());
+            let (bl, bh) = (lo.div_ceil(BLOCK), hi.div_ceil(BLOCK));
+            if bl != bh {
+                bad.push(format!("an entry of {} tokens needs {bl}..{bh} blocks: its head rows are not derivable", toks.len()));
+            }
+            want += bl.max(bh) as u64 + pts.len() as u64 * snap_blocks;
+        }
+        if stats.used_bytes != want * BLOCK as u64 {
+            bad.push(format!(
+                "the store holds {} bytes, its {} entries need {}",
+                stats.used_bytes,
+                stats.entries,
+                want * BLOCK as u64
+            ));
+        }
+        if let Err(e) = sc.check_invariants() {
+            bad.push(e);
+        }
+        if bad.is_empty() {
+            s1_ok += 1;
+        } else {
+            for b in bad {
+                fail(format!("section 1, moved point + byte split: {b}"));
+            }
+        }
+        eng = sc.into_engine();
+    }
+    drop(eng);
+    println!("faults: store copy failure leaks no blocks: {s1_ok}/{s1_total} cases ok (n_ranges={n_ranges}, n_pieces={n_pieces})");
+
+    // ---- section 2: a save that does not fit evicts nothing --------------
+    let short_len = 64usize;
+    let long_len = BLOCK / per_tok + 64;
+    let faults_max_len = (long_len + 512).max(2560);
+    let pcfg2 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 4 * BLOCK };
+    let eng2 = Engine::new(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS).expect("engine");
+    let mut sc = Scheduler::new(eng2, 256, 256).expect("scheduler");
+    if sc.engine().mtp.is_some() {
+        sc.set_speculative(1);
+    }
+    sc.enable_prefix_cache(pcfg2).expect("prefix cache");
+    sc.prefix_cache_mut().expect("a cache").set_record(true);
+    let mut bad: Vec<String> = Vec::new();
+    for (name, seed, len) in [("A", 10, short_len), ("B", 11, short_len), ("C", 12, long_len), ("D", 13, short_len)] {
+        if let Err(e) = run_to_idle(&mut sc, text(seed, len), 1, Vec::new()) {
+            bad.push(format!("{name}: {e}"));
+        }
+    }
+    // E and F are misses that spill the two least recently used slots (A, B)
+    for (name, seed) in [("E", 14), ("F", 15)] {
+        if let Err(e) = run_to_idle(&mut sc, text(seed, short_len), 1, Vec::new()) {
+            bad.push(format!("{name}: {e}"));
+        }
+    }
+    {
+        let pc = sc.prefix_cache().expect("a cache");
+        let st = pc.store_stats().expect("a store");
+        let n = pc.store_entries().len();
+        if n != 2 || st.used_bytes != 4 * BLOCK as u64 || st.evictions != 0 || st.skipped != 0 {
+            bad.push(format!(
+                "precondition: {n} entries, {} bytes, {} evictions, {} skipped",
+                st.used_bytes, st.evictions, st.skipped
+            ));
+        }
+    }
+    // A's next turn hits A in the store and has to spill the slot it takes
+    let mut a2 = text(10, short_len);
+    a2.extend(text(16, 16));
+    match run_to_idle(&mut sc, a2, 1, Vec::new()) {
+        Ok(Some(a)) if a.store && a.cached == short_len => {}
+        other => bad.push(format!("A turn 2 did not resume from the store at {short_len}: {other:?}")),
+    }
+    let (s2_entries, s2_evictions, s2_skipped) = {
+        let pc = sc.prefix_cache().expect("a cache");
+        let st = pc.store_stats().expect("a store");
+        (pc.store_entries().len(), st.evictions, st.skipped)
+    };
+    if s2_entries != 2 {
+        bad.push(format!("{s2_entries} entries left, expected 2"));
+    }
+    if s2_evictions != 0 {
+        bad.push(format!("{s2_evictions} evictions, expected 0"));
+    }
+    if s2_skipped != 1 {
+        bad.push(format!("{s2_skipped} skips, expected 1"));
+    }
+    if let Err(e) = sc.check_invariants() {
+        bad.push(e);
+    }
+    let s2_ok = bad.is_empty();
+    for b in bad {
+        fail(format!("section 2: {b}"));
+    }
+    println!(
+        "faults: a save that does not fit evicts nothing: entries {s2_entries}, evictions {s2_evictions}, skipped {s2_skipped} ({})",
+        if s2_ok { "ok" } else { "FAILED" }
+    );
+    drop(sc);
+
+    // ---- section 3: a spill that does not fit keeps the superseded entry --
+    let pcfg3 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 2 * BLOCK };
+    let eng3 = Engine::new(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS).expect("engine");
+    let mut sc = Scheduler::new(eng3, 256, 256).expect("scheduler");
+    if sc.engine().mtp.is_some() {
+        sc.set_speculative(1);
+    }
+    sc.enable_prefix_cache(pcfg3).expect("prefix cache");
+    sc.prefix_cache_mut().expect("a cache").set_record(true);
+    let mut bad: Vec<String> = Vec::new();
+    // T1 -> slot 0; X1 is a miss that spills T1 into the two-block store
+    if let Err(e) = run_to_idle(&mut sc, text(20, short_len), 1, Vec::new()) {
+        bad.push(format!("T1: {e}"));
+    }
+    if let Err(e) = run_to_idle(&mut sc, text(21, short_len), 1, Vec::new()) {
+        bad.push(format!("X1: {e}"));
+    }
+    // T2 hits T1 in the store: slot 0 then holds T2 with `origin` = T1's entry
+    let mut t2 = text(20, short_len);
+    t2.extend(text(22, long_len - short_len));
+    match run_to_idle(&mut sc, t2, 1, Vec::new()) {
+        Ok(Some(a)) if a.store && a.cached == short_len => {}
+        other => bad.push(format!("T2 did not resume from the store at {short_len}: {other:?}")),
+    }
+    let (entries_before, stats_before) = {
+        let pc = sc.prefix_cache().expect("a cache");
+        (pc.store_entries(), pc.store_stats().expect("a store"))
+    };
+    if entries_before.len() != 1 || entries_before[0].1.len() != 1 || stats_before.evictions != 0 || stats_before.superseded != 0 {
+        bad.push(format!(
+            "precondition: {} entries, {:?} points, {} evictions, {} superseded",
+            entries_before.len(),
+            entries_before.first().map(|e| e.1.len()),
+            stats_before.evictions,
+            stats_before.superseded
+        ));
+    }
+    // M1 is a miss that takes slot 0 and spills T2, which does not fit
+    if let Err(e) = run_to_idle(&mut sc, text(23, short_len), 1, Vec::new()) {
+        bad.push(format!("M1: {e}"));
+    }
+    let (entries_after, stats_after) = {
+        let pc = sc.prefix_cache().expect("a cache");
+        (pc.store_entries(), pc.store_stats().expect("a store"))
+    };
+    if entries_after != entries_before {
+        bad.push(format!("the store holds {} entries, {} before", entries_after.len(), entries_before.len()));
+    }
+    if stats_after.evictions != 0 {
+        bad.push(format!("{} evictions, expected 0", stats_after.evictions));
+    }
+    if stats_after.superseded != 0 {
+        bad.push(format!("{} superseded, expected 0", stats_after.superseded));
+    }
+    if stats_after.skipped != stats_before.skipped + 1 {
+        bad.push(format!("{} skips, expected {}", stats_after.skipped, stats_before.skipped + 1));
+    }
+    if let Err(e) = sc.check_invariants() {
+        bad.push(e);
+    }
+    let s3_ok = bad.is_empty();
+    let s3_points = entries_after.first().map_or(0, |e| e.1.len());
+    for b in bad {
+        fail(format!("section 3: {b}"));
+    }
+    println!(
+        "faults: a spill that does not fit keeps the superseded entry: {} entry ({} point) kept, evictions {}, superseded {} ({})",
+        entries_after.len(),
+        s3_points,
+        stats_after.evictions,
+        stats_after.superseded,
+        if s3_ok { "ok" } else { "FAILED" }
+    );
+    drop(sc);
+
+    // ---- section 4: a failed resume frees its slot -----------------------
+    let pcfg4 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0 };
+    let sys = text(30, 40);
+    let u1 = text(31, 20);
+    let u2 = text(32, 20);
+    let mut s4_ok = 0usize;
+    for (name, arm_copy) in [("CopyFault", true), ("RestoreFault", false)] {
+        let eng4 = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let mut sc = Scheduler::new(eng4, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(pcfg4).expect("prefix cache");
+        sc.prefix_cache_mut().expect("a cache").set_record(true);
+        let mut bad: Vec<String> = Vec::new();
+        let mut c1 = sys.clone();
+        c1.extend(&u1);
+        match run_to_idle(&mut sc, c1, 1, vec![40]) {
+            Ok(Some(a)) => {
+                let held = sc.prefix_cache().expect("a cache").entry(a.slot).expect("an entry");
+                if !held.snapshots.contains(&(40, CachePoint::Message)) {
+                    bad.push(format!("conv 1 left no message snapshot at 40 in slot {} ({:?})", a.slot, held.snapshots));
+                }
+            }
+            Ok(None) => bad.push("conv 1 was not admitted".into()),
+            Err(e) => bad.push(format!("conv 1: {e}")),
+        }
+        if arm_copy {
+            sc.engine().set_copy_fault(CopyFault::Nth { call: 1, after: 1 });
+        } else {
+            sc.engine().set_restore_fault(RestoreFault::Nth { call: 1, after: 1 });
+        }
+        let mut c2 = sys.clone();
+        c2.extend(&u2);
+        if let Err(e) = sc.submit_with(c2, 1, Vec::new(), None, vec![40], None) {
+            bad.push(format!("conv 2: {e}"));
+        }
+        let want = if arm_copy { "copy_prefix: injected failure after 1 of" } else { "prefix restore: injected failure after 1 of" };
+        match sc.step() {
+            Err(e) if e.contains(want) => {}
+            other => bad.push(format!("the step returned {other:?}, expected an error containing {want:?}")),
+        }
+        let in_use = (0..2).filter(|&s| sc.engine().state.in_use[s]).count();
+        if in_use != 0 {
+            bad.push(format!("{in_use} of 2 slots are still in use"));
+        }
+        if let Err(e) = sc.check_invariants() {
+            bad.push(e);
+        }
+        if bad.is_empty() {
+            s4_ok += 1;
+        } else {
+            for b in bad {
+                fail(format!("section 4, {name}: {b}"));
+            }
+        }
+        drop(sc);
+    }
+    println!(
+        "faults: a failed resume frees its slot: CopyFault and RestoreFault freed slot 1 ({})",
+        if s4_ok == 2 { "ok" } else { "FAILED" }
+    );
+
+    // ---- section 5: a failed store resume still frees its slot -----------
+    let pcfg5 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 16 << 20 };
+    let mut eng5 = Engine::with_kv_cache(dir, 32, 2, 256, SPEC_MAX_ROWS, Some(64 << 20)).expect("engine");
+    let unit = eng5.kv_fresh(255);
+    eng5.set_kv_budget(unit).expect("budget");
+    let mut sc = Scheduler::new(eng5, 32, 16).expect("scheduler");
+    sc.enable_prefix_cache(pcfg5).expect("prefix cache");
+    let mut bad: Vec<String> = Vec::new();
+    // A -> slot 0; the budget is one slot's worth, so B has to give A's idle
+    // slot up: A is spilled into the store and its slot forgotten
+    if let Err(e) = run_to_idle(&mut sc, text(40, 40), 1, Vec::new()) {
+        bad.push(format!("A: {e}"));
+    }
+    if let Err(e) = run_to_idle(&mut sc, text(41, 40), 1, Vec::new()) {
+        bad.push(format!("B: {e}"));
+    }
+    // exactly one slot is left holding nothing (the other holds B), and A is
+    // the store's only entry: the next store hit takes that slot, with nothing
+    // to spill
+    let untouched = {
+        let pc = sc.prefix_cache().expect("a cache");
+        let n = pc.store_entries().len();
+        let empty: Vec<usize> = (0..2).filter(|&s| !pc.entry(s).expect("an entry").valid).collect();
+        if n != 1 || empty.len() != 1 {
+            bad.push(format!("precondition: {n} store entries, slots holding nothing: {empty:?}"));
+        }
+        empty.first().copied().unwrap_or(usize::MAX)
+    };
+    if let Err(e) = sc.engine_mut().set_kv_budget(2 * unit) {
+        bad.push(format!("budget: {e}"));
+    }
+    if sc.engine().kv_budget_shrunk() {
+        bad.push("the KV budget was marked shrunk".into());
+    }
+    sc.prefix_cache_mut().expect("a cache").set_store_fault(StoreFault::Always { after: 0 });
+    // A's next turn is a store hit that takes the untouched slot 1: nothing
+    // to spill, and the store's restore fails on its first copy
+    let mut a2 = text(40, 40);
+    a2.extend(text(42, 16));
+    if let Err(e) = sc.submit_with(a2, 1, Vec::new(), None, Vec::new(), None) {
+        bad.push(format!("A turn 2: {e}"));
+    }
+    let want = "prefix store: injected copy failure after 0 of";
+    match sc.step() {
+        Err(e) if e.contains(want) => {}
+        other => bad.push(format!("the step returned {other:?}, expected an error containing {want:?}")),
+    }
+    let in_use = (0..2).filter(|&s| sc.engine().state.in_use[s]).count();
+    if in_use != 0 {
+        bad.push(format!("{in_use} of 2 slots are still in use"));
+    }
+    if let Err(e) = sc.check_invariants() {
+        bad.push(e);
+    }
+    let s5_ok = bad.is_empty();
+    for b in bad {
+        fail(format!("section 5: {b}"));
+    }
+    println!(
+        "faults: a failed store resume still frees its slot: StoreFault freed slot {untouched} ({})",
+        if s5_ok { "ok" } else { "FAILED" }
+    );
+    drop(sc);
+
+    if fails == 0 {
+        println!("faults: all 5 sections passed");
         println!("prefixcheck: PASS");
     } else {
         println!("prefixcheck: FAIL ({fails})");

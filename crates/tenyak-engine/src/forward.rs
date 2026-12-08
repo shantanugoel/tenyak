@@ -20,7 +20,7 @@
 //! and after the last layer `logits = lm_head(hyper_connection_mixer(hidden))`
 //! — there is no final norm.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
 use std::path::Path;
@@ -261,6 +261,12 @@ pub struct Engine {
     /// Per slot: how far a call may back pages ahead of what it writes,
     /// while its kernels run (see [`Engine::set_kv_ahead`]).
     pub(crate) kv_ahead: Vec<usize>,
+    /// Verification only: an injected failure in [`Engine::copy_prefix_parts`].
+    pub(crate) copy_fault: Cell<crate::prefix::CopyFault>,
+    pub(crate) copy_fault_calls: Cell<u32>,
+    /// Verification only: an injected failure in [`Engine::prefix_restore`].
+    pub(crate) restore_fault: Cell<crate::prefix::RestoreFault>,
+    pub(crate) restore_fault_calls: Cell<u32>,
 }
 
 /// Rows of logits per `lm_head` GEMM in [`Engine::logits_of_rows`].
@@ -614,6 +620,10 @@ impl Engine {
             kv_budget_shrunk: false,
             kv_stats: Default::default(),
             kv_ahead: vec![usize::MAX; slots],
+            copy_fault: Cell::new(crate::prefix::CopyFault::None),
+            copy_fault_calls: Cell::new(0),
+            restore_fault: Cell::new(crate::prefix::RestoreFault::None),
+            restore_fault_calls: Cell::new(0),
         })
     }
 
