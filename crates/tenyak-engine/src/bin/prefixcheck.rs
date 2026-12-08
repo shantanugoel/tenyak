@@ -1281,6 +1281,11 @@ fn run_faults(dir: &Path, vocab: usize) {
         if stats.superseded != before.superseded + 1 {
             bad.push(format!("E's spill took no point out of A's entry (superseded {} -> {})", before.superseded, stats.superseded));
         }
+        // the fault must have aborted the save: otherwise `want` (summed over
+        // the surviving entries) would match a store that simply saved E
+        if stats.saves != before.saves {
+            bad.push(format!("E's save was not aborted by StoreFault (saves {} -> {})", before.saves, stats.saves));
+        }
         let snap_blocks = snap_bytes.div_ceil(BLOCK) as u64;
         let mut want = 0u64;
         for (toks, pts) in pc.store_entries() {
@@ -1554,7 +1559,7 @@ fn run_faults(dir: &Path, vocab: usize) {
         bad.push("the KV budget was marked shrunk".into());
     }
     sc.prefix_cache_mut().expect("a cache").set_store_fault(StoreFault::Always { after: 0 });
-    // A's next turn is a store hit that takes the untouched slot 1: nothing
+    // A's next turn is a store hit that takes the untouched slot: nothing
     // to spill, and the store's restore fails on its first copy
     let mut a2 = text(40, 40);
     a2.extend(text(42, 16));

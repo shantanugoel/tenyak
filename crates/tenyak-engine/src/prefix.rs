@@ -1696,7 +1696,8 @@ impl Engine {
             ranges.extend(h.map(|(s, d)| (d.0, s.0, s.1, what.head)));
         }
         let armed = self.check_copy_fault();
-        let total = ranges.iter().filter(|r| r.2 > 0).count();
+        // only the injected path needs the count: an unset knob costs one `Cell` read
+        let total = if armed.is_some() { ranges.iter().filter(|r| r.2 > 0).count() } else { 0 };
         if armed == Some(0) {
             return Err(format!("copy_prefix: injected failure after 0 of {total} ranges"));
         }
