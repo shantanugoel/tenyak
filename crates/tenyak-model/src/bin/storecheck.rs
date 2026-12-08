@@ -17,11 +17,18 @@
 //! ```
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use tenyak_model::store::PromoteFault;
 use tenyak_model::ModelStore;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--slice-fault") {
+        run_slice_fault();
+        return;
+    }
     let store = ModelStore::open(Path::new(&args[1])).expect("store");
     let n: usize = args
         .iter()
@@ -229,6 +236,180 @@ fn main() {
         && (!has_fused || fused > 0);
     println!("storecheck: {}", if ok { "PASS" } else { "FAIL" });
     if !ok {
+        std::process::exit(1);
+    }
+}
+
+/// Run `f` on a helper thread and require its result within 2 s.
+/// `rx.recv_timeout` yields `Result<Result<(), String>, RecvTimeoutError>`, so
+/// a failed promotion is `Ok(Err(e))`.
+fn within_2s<F>(what: &str, f: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(r) => {
+            let _ = h.join();
+            r
+        }
+        Err(_) => {
+            // Exit immediately without unwinding: the spinning thread is not in
+            // WARM_THREADS, so the atexit handler will not wait for it and CUDA
+            // must not be torn down under it.
+            println!("slice fault: FAIL ({what}: ensure_slices did not return within 2 s)");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `--slice-fault`: what a sliced expert promotion does when its mapping or
+/// its copy fails.  Two scenarios, each on a fresh store over the same
+/// fixture: the failure must come back to every later caller and must leave
+/// no mapping behind.
+fn run_slice_fault() {
+    let dir = std::path::PathBuf::from("tmp/storecheck-slice-fixture");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // One stacked expert tensor: two experts of 1024 x 1024 bf16 = 2 MiB
+    // each, one mapping granule apiece.
+    let header = r#"{"model.layers.0.mlp.experts.gate_up_proj.weight":{"dtype":"BF16","shape":[2,1024,1024],"data_offsets":[0,4194304]}}"#;
+    let nbytes: usize = 2 * 1024 * 1024 * 2;
+    let mut buf = Vec::with_capacity(8 + header.len() + nbytes);
+    buf.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend((0..nbytes).map(|i| (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8));
+    std::fs::create_dir_all(&dir).expect("create fixture dir");
+    std::fs::write(dir.join("model.safetensors"), &buf).expect("write fixture");
+
+    // Open the store first, so CUDA is initialised before the granularity is
+    // read.
+    let open_fixture = || -> (Arc<ModelStore>, usize) {
+        let store = Arc::new(ModelStore::open(&dir).expect("fixture store"));
+        let gran = tenyak_cuda::VmmRange::granularity();
+        let id = store.infos.iter().position(|i| i.name.contains(".experts.")).expect("the expert tensor");
+        let info = &store.infos[id];
+        let n = info.shape.first().copied().unwrap_or(0);
+        let per_expert = info.nbytes.checked_div(n).unwrap_or(0);
+        if gran == 0 || per_expert == 0 || !per_expert.is_multiple_of(gran) || !store.is_sliced(id) {
+            println!(
+                "slice fault: SKIP/FAIL (preconditions unmet: gran={gran}, per_expert={per_expert}, is_sliced={}; ensure TENYAK_SLICED=1 and TENYAK_STAGED!=0)",
+                store.is_sliced(id)
+            );
+            store.stop_warmers();
+            let _ = std::fs::remove_dir_all(&dir);
+            std::process::exit(1);
+        }
+        assert!(store.is_sliced(id), "the fixture tensor is not promoted per expert");
+        (store, id)
+    };
+
+    let mut fails = 0usize;
+    let mut fail = |msg: String| {
+        println!("FAIL {msg}");
+        fails += 1;
+    };
+
+    // ---- scenario A: the mapping fails ----------------------------------
+    let map_ms;
+    {
+        let (store, id) = open_fixture();
+        let name = store.infos[id].name.clone();
+        store.set_promote_fault_for_test(PromoteFault::MapNth(1));
+        let s1 = Arc::clone(&store);
+        let t0 = Instant::now();
+        let r1 = within_2s("map failure, first call", move || s1.ensure_slices(id, &[0]));
+        map_ms = t0.elapsed().as_secs_f64() * 1e3;
+        match &r1 {
+            Ok(()) => fail("map failure, first call: ensure_slices returned Ok(())".to_string()),
+            Err(e) => {
+                let names = e.matches(name.as_str()).count();
+                if !e.contains("injected map failure") {
+                    fail(format!("map failure, first call: {e}"));
+                } else if names != 1 {
+                    fail(format!("map failure, first call: the tensor name appears {names} times: {e}"));
+                }
+            }
+        }
+        let s2 = Arc::clone(&store);
+        let r2 = within_2s("map failure, second call", move || s2.ensure_slices(id, &[0]));
+        match &r2 {
+            Ok(()) => fail("map failure, second call: ensure_slices returned Ok(())".to_string()),
+            Err(e) => {
+                let names = e.matches(name.as_str()).count();
+                if !e.contains("injected map failure") {
+                    fail(format!("map failure, second call: {e}"));
+                } else if names != 1 {
+                    fail(format!("map failure, second call: the tensor name appears {names} times: {e}"));
+                }
+            }
+        }
+        let mapped = store.sliced_mapped_bytes(id);
+        if mapped != 0 {
+            fail(format!("map failure: {mapped} bytes stay mapped after both calls"));
+        }
+        store.stop_warmers();
+        drop(store);
+    }
+
+    // ---- scenario B: the copy fails ------------------------------------
+    let copy_ms;
+    {
+        let (store, id) = open_fixture();
+        let name = store.infos[id].name.clone();
+        store.set_promote_fault_for_test(PromoteFault::CopyNth(1));
+        let s1 = Arc::clone(&store);
+        let t0 = Instant::now();
+        let r1 = within_2s("copy failure, first call", move || s1.ensure_slices(id, &[0]));
+        copy_ms = t0.elapsed().as_secs_f64() * 1e3;
+        match &r1 {
+            Ok(()) => fail("copy failure, first call: ensure_slices returned Ok(())".to_string()),
+            Err(e) => {
+                let names = e.matches(name.as_str()).count();
+                if !e.contains("injected copy failure") {
+                    fail(format!("copy failure, first call: {e}"));
+                } else if names != 1 {
+                    fail(format!("copy failure, first call: the tensor name appears {names} times: {e}"));
+                }
+            }
+        }
+        let mapped = store.sliced_mapped_bytes(id);
+        if mapped != 0 {
+            fail(format!("copy failure: {mapped} bytes stay mapped after the first call"));
+        }
+        let s2 = Arc::clone(&store);
+        let r2 = within_2s("copy failure, second call", move || s2.ensure_slices(id, &[0]));
+        match &r2 {
+            Ok(()) => fail("copy failure, second call: ensure_slices returned Ok(())".to_string()),
+            Err(e) => {
+                let names = e.matches(name.as_str()).count();
+                if !e.contains("injected copy failure") {
+                    fail(format!("copy failure, second call: {e}"));
+                } else if names != 1 {
+                    fail(format!("copy failure, second call: the tensor name appears {names} times: {e}"));
+                }
+            }
+        }
+        let mapped = store.sliced_mapped_bytes(id);
+        if mapped != 0 {
+            fail(format!("copy failure: {mapped} bytes stay mapped after both calls"));
+        }
+        store.stop_warmers();
+        drop(store);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(fail);
+    if fails == 0 {
+        println!("slice fault: map failure -> Err in {map_ms:.1} ms, 0 bytes mapped, second call Err (ok)");
+        println!("slice fault: copy failure -> Err in {copy_ms:.1} ms, 0 bytes mapped, second call Err (ok)");
+        println!("slice fault: 2/2 scenarios passed (map {map_ms:.1} ms, copy {copy_ms:.1} ms, 0 bytes mapped)");
+        println!("storecheck: PASS");
+    } else {
+        println!("storecheck: FAIL ({fails})");
         std::process::exit(1);
     }
 }

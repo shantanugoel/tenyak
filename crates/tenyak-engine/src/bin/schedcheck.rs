@@ -19,9 +19,10 @@
 
 use std::path::Path;
 
-use tenyak_engine::prefix::PrefixConfig;
-use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
-use tenyak_engine::{Engine, Scheduler};
+use tenyak_engine::prefix::{CopyFault, PrefixConfig};
+use tenyak_engine::scheduler::{FinishReason, ForkFault, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_engine::state::{StatePool, KV_PAD};
+use tenyak_engine::{Engine, KvDtype, Scheduler};
 
 /// Temperature sampling with a seeded generator, so two runs that sample the
 /// same rows in the same order produce the same tokens.
@@ -64,7 +65,7 @@ fn prompt(seed: usize, len: usize, vocab: usize) -> Vec<u32> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: schedcheck <model-dir>");
+        eprintln!("usage: schedcheck <model-dir> [--spec-only | --invariants | --invariants-smoke]");
         std::process::exit(2);
     }
     let model_dir = Path::new(&args[1]);
@@ -77,6 +78,13 @@ fn main() {
     // Not part of the gate: it reports, it does not pass or fail.
     if args.iter().any(|a| a == "--invariants-smoke") {
         run_invariants_smoke(model_dir, vocab);
+        return;
+    }
+
+    // `--invariants`: the red tests for the cancel / fork-slot / fork-KV-sizing
+    // defects.  Passes only when every section holds.
+    if args.iter().any(|a| a == "--invariants") {
+        run_invariants(model_dir, &cfg);
         return;
     }
 
@@ -690,4 +698,274 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
         "invariants-smoke: {} steps, {} checks, {} violations (kv_budget_shrunk: {shrunk_before} -> {shrunk_after})",
         smoke.steps, smoke.checks, smoke.violations
     );
+}
+
+/// `--invariants`: the red tests behind the cancel, fork-slot and fork-KV-sizing
+/// defects.  Every section asserts; a violation prints a `FAIL` line and the
+/// run ends `schedcheck: FAIL`.
+fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
+    let vocab = cfg.text_config.vocab_size;
+
+    /// Deterministic hook that always picks a fixed non-EOS token (avoiding 0..=5)
+    /// so `max_new` controls exact step counts without random early EOS stops.
+    struct NoEos(u32);
+    impl RequestHooks for NoEos {
+        fn sample(&mut self, _row: &mut [f32]) -> u32 {
+            self.0
+        }
+        fn on_token(&mut self, _token: u32) -> bool {
+            false
+        }
+        fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
+    }
+    let no_eos_hooks = |n: usize| -> Vec<Option<Box<dyn RequestHooks>>> {
+        (0..n)
+            .map(|i| Some(Box::new(NoEos((8 + (i % (vocab.saturating_sub(9).max(1)))) as u32)) as Box<dyn RequestHooks>))
+            .collect()
+    };
+    let inv_prompt = |seed: usize, len: usize| -> Vec<u32> {
+        let span = vocab.saturating_sub(9).max(1);
+        (0..len).map(|i| (8 + (seed * 977 + i * 13 + i * i * 7) % span) as u32).collect()
+    };
+
+    let mut fails = 0usize;
+    macro_rules! fail {
+        ($($arg:tt)*) => {{
+            println!("FAIL {}", format!($($arg)*));
+            fails += 1;
+        }};
+    }
+    // `TENYAK_INV_TRACE`: print the scheduler's shape after every step.
+    let trace = std::env::var_os("TENYAK_INV_TRACE").is_some();
+    let geom = |sc: &Scheduler, label: &str| {
+        if trace {
+            println!(
+                "trace {label}: running={} waiting={} waiting_choices={} is_idle={} in_use={:?}",
+                sc.running(),
+                sc.waiting(),
+                sc.waiting_choices(),
+                sc.is_idle(),
+                sc.engine().state.in_use,
+            );
+        }
+    };
+
+    // ---- section 1: a cancelled waiting choice frees its group ----------
+    // One 2-slot dense engine, reused across 1a/1b/1c.
+    let mut sec_fails = fails;
+    let p = inv_prompt(1, 12);
+    let mut eng = Engine::new(model_dir, 16, 2, 256, SPEC_MAX_ROWS).expect("section 1 engine");
+
+    // 1a: a saved `ForkSnap` is held and nothing is live.
+    {
+        let mut sc = Scheduler::new(eng, 16, 8).expect("scheduler");
+        let ids = sc.submit_n(p.clone(), 2, Vec::new(), None, Vec::new(), no_eos_hooks(4)).expect("submit_n");
+        sc.step().expect("1a step 1");
+        geom(&sc, "1a after step 1");
+        sc.step().expect("1a step 2");
+        geom(&sc, "1a after step 2");
+        if !(sc.running() == 0 && sc.waiting() == 0 && sc.waiting_choices() == 2) {
+            fail!(
+                "1a: the geometry is not the intended one (running={}, waiting={}, waiting_choices={})",
+                sc.running(),
+                sc.waiting(),
+                sc.waiting_choices()
+            );
+        } else {
+            sc.cancel(ids[2]);
+            sc.cancel(ids[3]);
+            if let Err(e) = sc.check_invariants() {
+                fail!("1a: {e}");
+            }
+            if !sc.is_idle() {
+                fail!("1a: the scheduler is not idle after cancelling every waiting choice");
+            }
+        }
+        eng = sc.into_engine();
+    }
+
+    // 1b: `snap_due` is set and nothing has been saved yet.
+    {
+        let mut sc = Scheduler::new(eng, 16, 8).expect("scheduler");
+        let ids = sc.submit_n(p.clone(), 2, Vec::new(), None, Vec::new(), no_eos_hooks(4)).expect("submit_n");
+        sc.step().expect("1b step 1");
+        geom(&sc, "1b after step 1");
+        if sc.waiting_choices() != 2 {
+            fail!("1b: the geometry is not the intended one (waiting_choices={})", sc.waiting_choices());
+        } else {
+            sc.cancel(ids[2]);
+            sc.cancel(ids[3]);
+            if let Err(e) = sc.check_invariants() {
+                fail!("1b: {e}");
+            }
+            sc.step().expect("1b step 2");
+            geom(&sc, "1b after step 2");
+            if !sc.is_idle() {
+                fail!("1b: the scheduler is not idle after the next step");
+            }
+            if let Err(e) = sc.check_invariants() {
+                fail!("1b, after the next step: {e}");
+            }
+        }
+        eng = sc.into_engine();
+    }
+
+    // 1c: the group has no fork point yet (nothing has stepped).
+    {
+        let mut sc = Scheduler::new(eng, 16, 8).expect("scheduler");
+        let ids = sc.submit_n(p.clone(), 2, Vec::new(), None, Vec::new(), no_eos_hooks(4)).expect("submit_n");
+        sc.cancel(ids[1]);
+        sc.cancel(ids[2]);
+        sc.cancel(ids[3]);
+        if let Err(e) = sc.check_invariants() {
+            fail!("1c: {e}");
+        }
+        sc.cancel(ids[0]);
+        if !sc.is_idle() {
+            fail!("1c: the scheduler is not idle after cancelling every choice");
+        }
+        if let Err(e) = sc.check_invariants() {
+            fail!("1c, after cancelling the queued parent: {e}");
+        }
+        eng = sc.into_engine();
+    }
+    if fails == sec_fails {
+        println!("invariants: a cancelled waiting choice frees its group: snap, snap_due, and pre-fork cases ok");
+    }
+    drop(eng);
+
+    // ---- section 2: a forked choice is not preempted at its first step --
+    let page = tenyak_cuda::VmmRange::granularity();
+    assert!(page > 0, "the CUDA virtual memory API is not available");
+    let row = StatePool::kv_row_bytes(&cfg.text_config, KvDtype::Bf16).expect("kv row");
+    let rows_per_page = page / row;
+    let pos = rows_per_page - KV_PAD - 4;
+    let max_len = (2 * rows_per_page).max(16384);
+    let mut engine =
+        Engine::with_kv_options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16).expect("fork-sizing engine");
+    let fit = engine.kv_fresh(pos);
+    let grown = engine.kv_fresh(pos + SPEC_MAX_K + 1);
+    assert!(fit > 0 && grown > fit, "pos={pos} must straddle a KV page boundary (fit={fit}, grown={grown})");
+    let budget = 2 * fit;
+    assert!(
+        budget >= grown && budget < fit + grown,
+        "budget={budget} must lie in [max(2*fit, grown), fit+grown) (fit={fit}, grown={grown})"
+    );
+    engine.set_kv_budget(budget).expect("budget");
+    assert!(!engine.kv_budget_shrunk(), "setting budget with no slots in use must not mark kv_budget_shrunk");
+    let mut sc = Scheduler::new(engine, 2048, 2048).expect("scheduler");
+    let ids = sc
+        .submit_n(inv_prompt(2, pos), 3, Vec::new(), None, Vec::new(), no_eos_hooks(2))
+        .expect("submit_n");
+    let mut steps = 0usize;
+    let mut violations: Vec<String> = Vec::new();
+    while !sc.is_idle() && steps < 64 {
+        sc.step().expect("section 2 step");
+        steps += 1;
+        geom(&sc, &format!("section 2 after step {steps}"));
+        if let Err(e) = sc.check_invariants() {
+            violations.push(format!("step {steps}: {e}"));
+        }
+    }
+    let done = sc.take_finished();
+    let mut bad = Vec::new();
+    if !sc.is_idle() {
+        bad.push(format!("the scheduler is not idle after {steps} steps"));
+    }
+    if sc.engine().kv_budget_shrunk() {
+        bad.push("kv_budget_shrunk is set".to_string());
+    }
+    let counts = sc.kv_counts();
+    if counts.preemptions != 0 {
+        bad.push(format!("preemptions == {}", counts.preemptions));
+    }
+    if counts.unfit != 0 {
+        bad.push(format!("unfit == {}", counts.unfit));
+    }
+    for &id in &ids {
+        match done.iter().find(|(i, _)| *i == id) {
+            Some((_, t)) if t.len() == 3 => {}
+            Some((_, t)) => bad.push(format!("request {id} finished with {} tokens, not 3", t.len())),
+            None => bad.push(format!("request {id} never finished")),
+        }
+    }
+    if let Err(e) = sc.check_invariants() {
+        bad.push(format!("final check_invariants: {e}"));
+    }
+    for v in &violations {
+        bad.push(format!("invariant during the run: {v}"));
+    }
+    for b in &bad {
+        fail!("section 2: {b}");
+    }
+    if bad.is_empty() {
+        println!(
+            "invariants: a forked choice is not preempted at its first step: pos={pos}, budget={:.1} MiB, 0 preemptions (ok)",
+            budget as f64 / 1048576.0
+        );
+    }
+    drop(sc);
+
+    // ---- section 3: a failed fork frees its slot ------------------------
+    sec_fails = fails;
+    // A fresh 2-slot engine per sub-case: 3a's whole point is that a failed
+    // fork leaks its slot, so 3b cannot start from the engine 3a leaves.
+    let p3 = inv_prompt(3, 8);
+    for (label, fault) in [("3a", ForkFault::SkipRunning), ("3b", ForkFault::None)] {
+        let engine = Engine::new(model_dir, 16, 2, 256, SPEC_MAX_ROWS).expect("section 3 engine");
+        let mut sc = Scheduler::new(engine, 16, 8).expect("scheduler");
+        sc.set_fork_fault(fault);
+        sc.engine().set_copy_fault(CopyFault::Nth { call: 1, after: 0 });
+        let ids = sc.submit_n(p3.clone(), 2, Vec::new(), None, Vec::new(), no_eos_hooks(2)).expect("submit_n");
+        let r = sc.step();
+        geom(&sc, &format!("{label} after the failing step"));
+        match &r {
+            Err(e) if e.contains("copy_prefix: injected failure after 0 of") => {}
+            Err(e) => fail!("{label}: the step failed with an unexpected error: {e}"),
+            Ok(_) => fail!("{label}: the step succeeded; the injected copy fault did not fire"),
+        }
+        if sc.engine().state.in_use[1] {
+            fail!("{label}: slot 1 is still in use after the failed fork");
+        }
+        if !sc.is_active(ids[1]) {
+            fail!("{label}: choice {} is no longer active after the failed fork", ids[1]);
+        }
+        if let Err(e) = sc.check_invariants() {
+            fail!("{label}: {e}");
+        }
+        let mut n = 0usize;
+        let mut violations: Vec<String> = Vec::new();
+        while !sc.is_idle() && n < 32 {
+            if let Err(e) = sc.step() {
+                violations.push(format!("step {}: {e}", n + 1));
+            }
+            n += 1;
+            if let Err(e) = sc.check_invariants() {
+                violations.push(format!("step {n}: {e}"));
+            }
+        }
+        let done = sc.take_finished();
+        if !sc.is_idle() {
+            fail!("{label}: the scheduler is not idle after {n} steps");
+        }
+        for &id in &ids {
+            if !done.iter().any(|(i, _)| *i == id) {
+                fail!("{label}: request {id} never finished");
+            }
+        }
+        for v in &violations {
+            fail!("{label}: {v}");
+        }
+    }
+    if fails == sec_fails {
+        println!("invariants: a failed fork frees its slot: SkipRunning and fork_sequence freed slot 1 and kept choice 1 (ok)");
+    }
+
+    if fails == 0 {
+        println!("invariants: all 3 sections passed");
+        println!("schedcheck: PASS");
+    } else {
+        println!("schedcheck: FAIL");
+        std::process::exit(1);
+    }
 }

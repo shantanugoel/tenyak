@@ -37,7 +37,7 @@ use std::fs::File;
 use std::os::unix::io::IntoRawFd;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
@@ -168,6 +168,24 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
 /// whole number of mapping granules (BF16: 4 MiB gate_up, 2 MiB down), and
 /// `per` consecutive experts when an expert is smaller than a granule (FP8
 /// down_proj is 1 MiB, so a slice is two experts).
+/// Verification only: inject a failure into sliced expert promotion
+/// (`ModelStore::promote_run`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromoteFault {
+    #[default]
+    None,
+    /// The n-th `promote_run` map after arming (1-based) fails; disarms itself.
+    /// `MapNth(0)` never fires and is mapped to `None`.
+    MapNth(u32),
+    /// Every `promote_run` fails at its `VmmRange::map`, until re-armed.
+    MapAlways,
+    /// The n-th `promote_run` copy after arming (1-based) fails; disarms itself.
+    /// `CopyNth(0)` never fires and is mapped to `None`.
+    CopyNth(u32),
+    /// Every `promote_run` fails at its `staged_copy_range`, until re-armed.
+    CopyAlways,
+}
+
 struct Sliced {
     range: VmmRange,
     slice_bytes: usize,
@@ -276,6 +294,12 @@ pub struct ModelStore {
     promote_malloc_ns: AtomicU64,
     promote_copy_ns: AtomicU64,
     promote_drop_ns: AtomicU64,
+    /// Verification only: the armed [`PromoteFault`] as a tag
+    /// (`0` unset, `1` `MapNth`, `2` `MapAlways`, `3` `CopyNth`, `4`
+    /// `CopyAlways`); see [`ModelStore::set_promote_fault_for_test`].
+    promote_fault: AtomicU8,
+    /// Verification only: how many more times the armed `Nth` fault fires.
+    promote_fault_left: AtomicU32,
     /// Gate the warmer waits on before it starts promoting.
     ///
     /// Warming competes with the first forward for the same CUDA allocator and
@@ -572,6 +596,8 @@ impl ModelStore {
             promote_malloc_ns: AtomicU64::new(0),
             promote_copy_ns: AtomicU64::new(0),
             promote_drop_ns: AtomicU64::new(0),
+            promote_fault: AtomicU8::new(0),
+            promote_fault_left: AtomicU32::new(0),
             warm_gate: Arc::new(AtomicBool::new(false)),
             warm_running: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
@@ -1074,6 +1100,64 @@ impl ModelStore {
             .pop_front()
     }
 
+    /// Verification only: inject a failure into sliced expert promotion
+    /// ([`PromoteFault`]).  `MapNth(0)` and `CopyNth(0)` never fire and are
+    /// mapped to `None`.
+    #[doc(hidden)]
+    pub fn set_promote_fault_for_test(&self, f: PromoteFault) {
+        let (tag, left) = match f {
+            PromoteFault::None => (0u8, 0u32),
+            PromoteFault::MapNth(n) if n >= 1 => (1, n),
+            PromoteFault::MapAlways => (2, 0),
+            PromoteFault::CopyNth(n) if n >= 1 => (3, n),
+            PromoteFault::CopyAlways => (4, 0),
+            // `Nth(0)` would fire on the first call: treat it as unset
+            PromoteFault::MapNth(_) | PromoteFault::CopyNth(_) => (0, 0),
+        };
+        // Store `left` first with Release, then `tag` with Release: the fire
+        // check's Acquire load on `tag` synchronises with both stores.
+        self.promote_fault_left.store(left, Ordering::Release);
+        self.promote_fault.store(tag, Ordering::Release);
+    }
+
+    /// Verification only (`storecheck --slice-fault`): bytes of a sliced
+    /// tensor's range currently backed by physical memory.
+    #[doc(hidden)]
+    pub fn sliced_mapped_bytes(&self, id: usize) -> usize {
+        self.sliced[id].as_ref().map_or(0, |sl| sl.range.mapped_bytes())
+    }
+
+    /// Does the armed [`PromoteFault`] fire at this site?  `map` selects the
+    /// `VmmRange::map` site; `!map` selects `staged_copy_range`.
+    fn promote_fault_fires(&self, map: bool) -> bool {
+        // Fast path: unset costs one Relaxed load and a predicted not-taken branch.
+        if self.promote_fault.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let (nth, always) = if map { (1u8, 2u8) } else { (3u8, 4u8) };
+        let tag = self.promote_fault.load(Ordering::Acquire);
+        if tag == always {
+            return true;
+        }
+        if tag != nth {
+            return false;
+        }
+        if self.promote_fault_left.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        // `checked_sub` cannot wrap on underflow; `Ok(1)` is the n-th call.
+        match self
+            .promote_fault_left
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
+        {
+            Ok(1) => {
+                self.promote_fault.store(0, Ordering::Release);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Back expert `e` of sliced tensor `id` with device memory and copy it in.
     /// The caller has moved the slice's state from 0 to 1.
     fn promote_slice(&self, id: usize, e: usize) -> Result<(), String> {
@@ -1090,19 +1174,29 @@ impl ModelStore {
         let off = e0 * sl.slice_bytes;
         let len = (e1 - e0) * sl.slice_bytes;
         let t0 = std::time::Instant::now();
-        if let Err(rc) = sl.range.map(off, len) {
+        let mapped: Result<(), String> = if self.promote_fault_fires(true) {
+            Err("injected map failure".to_string())
+        } else {
+            sl.range.map(off, len).map_err(|rc| format!("cuda error {rc}"))
+        };
+        if let Err(msg) = mapped {
             for e in e0..e1 {
                 sl.state[e].store(0, Ordering::Release);
             }
             return Err(format!(
-                "map {} experts {e0}..{e1}: cuda error {rc}",
+                "map {} experts {e0}..{e1}: {msg}",
                 info.name
             ));
         }
         let t_malloc = t0.elapsed();
         let t1 = std::time::Instant::now();
         let dst = unsafe { (sl.range.as_ptr() as *mut u8).add(off) } as *mut c_void;
-        self.staged_copy_range(id, off, len, dst)?;
+        let copied = if self.promote_fault_fires(false) {
+            Err("injected copy failure".to_string())
+        } else {
+            self.staged_copy_range(id, off, len, dst)
+        };
+        copied?;
         let t_copy = t1.elapsed();
         let t2 = std::time::Instant::now();
         self.drop_source_range(id, off, len);
