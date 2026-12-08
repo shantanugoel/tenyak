@@ -572,6 +572,26 @@ tokens" is **conservative** — real prose reaches the same footprint at a lower
 token count than the model says, so the n-gram table is less of a constraint
 than the table suggests.
 
+### FP8 at 1M (#24)
+
+`ctxbench --slots 1 --len 1048576 --chunk 16384 --decode 32 --repeat 2`, pass 2:
+
+| | |
+|---|---|
+| prefill | 395.3 s (2,652.6 tok/s, 0.377 ms/token) |
+| decode | **43.86 ms/token** (22.8 tok/s) |
+| chunk growth | 3032 -> 9117 ms, **3.01x** over the context |
+| memory | planned 82.7 GiB of 121.7, 39.0 GiB headroom |
+
+Decode at 1M is 43.86 ms/token against 32.07 at 8k — the growth is the QSA
+attention over a 2048-token budget plus the indexer's pooled-key scan, both
+context-dependent. The chunk growth is the indexer's O(chunk x context) scoring
+term; see the #33 note above.
+
+The memory plan leaves 39.0 GiB of headroom against a 19.07 GiB n-gram table, so
+the table fits in page cache at 1M on the FP8 checkpoint — which the BF16
+checkpoint cannot do (67.7 GiB of weights against a 38.15 GiB table).
+
 ### The QSA indexer is 30% of prefill at 512k — #33 was closed on the wrong context
 
 FP8 at 512k, `TENYAK_GPUPROF=1`, 32 chunks of 16384:
