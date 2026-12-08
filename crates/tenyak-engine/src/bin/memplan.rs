@@ -90,6 +90,18 @@ fn dflash_bytes(model_dir: &Path, max_rows: usize, slots: usize) -> u64 {
     weights + ring + taps
 }
 
+/// MemAvailable from /proc/meminfo, in bytes.  None where /proc is absent.
+fn read_mem_available() -> Option<u64> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.trim().split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let model_dir = Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b"));
@@ -331,12 +343,39 @@ fn main() {
     if dflash {
         println!("DFlash2 drafter (weights + ring + tap buffers): {:.2} GiB", gib(drafter));
     }
+    // `total_mem` is what the device reports, but the OS is already using some
+    // of it.  /proc/meminfo's MemAvailable is the number a run can actually
+    // claim, so print both and judge the plan against the smaller.
+    let mem_available = read_mem_available();
     println!(
         "total {:.1} GiB, planned {:.1} GiB, headroom {:.1} GiB",
         gib(total_mem),
         gib(used),
         headroom as f64 / (1024.0 * 1024.0 * 1024.0)
     );
+    if let Some(avail) = mem_available {
+        let hard = avail as i128 - used as i128;
+        // The n-gram table is mmap'd page cache, so it is reclaimable: under
+        // pressure the kernel drops the pages and re-reads them from NVMe.  It
+        // is therefore not a hard requirement, but a run that evicts it pays
+        // disk reads on the gather.  Report both bounds rather than picking one
+        // -- this is exactly the gap that made 4x512k look like it fit (98.2
+        // GiB) when the run actually wanted 118 GiB.
+        let soft = hard - ngram_bytes as i128;
+        println!(
+            "MemAvailable {:.1} GiB: headroom {:.1} GiB with the n-gram table resident, {:.1} GiB with it evicted{}",
+            gib(avail),
+            soft as f64 / (1024.0 * 1024.0 * 1024.0),
+            hard as f64 / (1024.0 * 1024.0 * 1024.0),
+            if soft < 0 && hard < 0 {
+                "  *** DOES NOT FIT ***"
+            } else if soft < 0 {
+                "  (fits only by evicting the n-gram table -- expect gather I/O)"
+            } else {
+                ""
+            }
+        );
+    }
     if headroom < 0 {
         println!(
             "*** DOES NOT FIT: over budget by {:.1} GiB ***",

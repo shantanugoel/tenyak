@@ -2288,3 +2288,34 @@ caveats.
 - ~~**Warm (second-pass) numbers at 1M.**~~ **Done since**: FP8 at 1M with
   `--repeat 2` gives 395.3 s prefill and 43.86 ms/token decode, 39.0 GiB of
   headroom. See "FP8 at 1M" above.
+
+### FP8 4×262144 — the largest 4-slot config that fits (#24)
+
+`ctxbench --slots 4 --len 262144 --chunk 2048 --decode 16 --repeat 2`, FP8 weights,
+DFlash2, KV bf16:
+
+| stage | result |
+|---|---|
+| prefill 4 × 262144 | 251.18 s (4174.6 tok/s overall, 0.240 ms/token) |
+| chunk growth | first 1535.2 ms → last 2352.1 ms (1.53×) |
+| decode, 4 streams | 817.35 ms for 16 steps, 51.08 ms/step, **78.3 tok/s aggregate, 12.771 ms/token** |
+
+**4×512k does not fit on this box, and the old `memplan` said it did.** The plan
+reported 98.2 GiB / 23.5 GiB headroom, but the run needed 118 GiB against 116 GiB
+`MemAvailable`. The planner omitted the 19.07 GiB n-gram table and compared
+against `total_mem` rather than `MemAvailable`. `memplan` now prints both bounds:
+
+| 4 × len | table resident | table evicted | verdict |
+|---|---|---|---|
+| 524288 | −46.9 GiB | −27.8 GiB | does not fit |
+| 393216 | −23.0 GiB | −4.0 GiB | does not fit |
+| 327680 | −11.0 GiB | +8.1 GiB | fits only by evicting the table |
+| **262144** | **+0.9 GiB** | **+20.0 GiB** | **fits** |
+
+The n-gram table is mmap'd page cache, so it is *reclaimable*: a run that evicts
+it still works but pays NVMe reads on the gather. Both bounds are reported rather
+than picking one, because that gap is exactly what made 512k look feasible.
+
+So the deliverable for #24 is 4×**262144**, not 4×512k, with the reason recorded.
+Reaching 4×512k needs ~20 GiB more, which is what #33's slab-streaming would free
+(`qsa_ws` 8.00 GiB → 0.35 GiB) plus a smaller chunk.
