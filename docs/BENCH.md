@@ -616,8 +616,27 @@ the context**. If every chunk cost the first chunk's 3032 ms the prefill would b
 194 s; the measured 395 s means **~51% of the 1M prefill is context-dependent
 growth**, which is the indexer's O(chunk x context) term.
 
-So #33 is reopened: at 1M it is worth roughly half the prefill, not the 1.4%
-measured at 128k.
+### And the scores workspace traffic explains it at both contexts
+
+| context | groups | scores/layer | x4 traffic x10 layers | predicted | measured | ratio |
+|---|---|---|---|---|---|---|
+| 131,072 | 32,769 | 2.00 GiB | 80.0 GB | 343 ms | 251 ms | 0.73 |
+| 524,288 | 131,073 | 8.00 GiB | 320.0 GB | 1,373 ms | 1,424 ms | **1.04** |
+
+**The issue's original premise was right and my close was wrong on attribution as
+well as context.** I had argued the indexer's cost was "dominated by the
+scoring, not the workspace traffic" — but 16384 queries x 131073 groups x 4
+heads x 128 dims x 2 is 5.5e11 FLOP per layer per chunk, which at 100 TFLOP/s is
+5.5 ms against a measured 142 ms. The scoring is 26x off peak; the scores
+workspace traffic predicts the measurement to within 4%.
+
+So the fix is exactly what #33 said: stop materialising and re-reading
+`scores[T][max_groups]`. Slab-streaming (score a slab, fold it into a running
+per-query top-512, never write the full matrix) removes the 8.00 GiB/layer
+workspace and its 3-4 re-reads. At 512k that is ~1.1 s of the 1.42 s per chunk,
+so **~78% of the indexer and ~23% of prefill**.
+
+So #33 is reopened, and it is now the highest-value item on the roadmap.
 
 ### #41's gating measurement passes: a concurrent O_DIRECT read costs nothing
 
