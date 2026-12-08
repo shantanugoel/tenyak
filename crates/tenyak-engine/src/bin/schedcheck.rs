@@ -832,7 +832,6 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
     if fails == sec_fails {
         println!("invariants: a cancelled waiting choice frees its group: snap, snap_due, and pre-fork cases ok");
     }
-    drop(eng);
 
     // ---- section 2: a forked choice is not preempted at its first step --
     let page = tenyak_cuda::VmmRange::granularity();
@@ -908,11 +907,17 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
 
     // ---- section 3: a failed fork frees its slot ------------------------
     sec_fails = fails;
-    // A fresh 2-slot engine per sub-case: 3a's whole point is that a failed
-    // fork leaks its slot, so 3b cannot start from the engine 3a leaves.
+    // 3a starts from section 1's engine (nothing is in use and no prefix
+    // cache exists, so it is the same fresh 2-slot dense engine); 3b gets one
+    // of its own: 3a's whole point is that a failed fork leaks its slot, so
+    // 3b must not start from the engine 3a leaves behind.
     let p3 = inv_prompt(3, 8);
+    let mut spare = Some(eng);
     for (label, fault) in [("3a", ForkFault::SkipRunning), ("3b", ForkFault::None)] {
-        let engine = Engine::new(model_dir, 16, 2, 256, SPEC_MAX_ROWS).expect("section 3 engine");
+        let engine = match spare.take() {
+            Some(e) => e,
+            None => Engine::new(model_dir, 16, 2, 256, SPEC_MAX_ROWS).expect("section 3 engine"),
+        };
         let mut sc = Scheduler::new(engine, 16, 8).expect("scheduler");
         sc.set_fork_fault(fault);
         sc.engine().set_copy_fault(CopyFault::Nth { call: 1, after: 0 });

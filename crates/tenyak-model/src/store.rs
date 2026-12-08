@@ -191,9 +191,12 @@ struct Sliced {
     slice_bytes: usize,
     /// experts per slice
     per: usize,
-    /// per slice: 0 absent, 1 being promoted, 2 resident
+    /// per slice: 0 absent, 1 being promoted, 2 resident, 3 terminal failure
     state: Vec<AtomicU8>,
     nres: AtomicUsize,
+    /// The first promotion failure of this tensor, returned verbatim to
+    /// every waiter observing state 3.
+    error: std::sync::Mutex<Option<String>>,
 }
 
 /// Whether `ModelStore::open` looks for a weight holder (`TENYAK_HOLD=0`
@@ -566,6 +569,7 @@ impl ModelStore {
                     per,
                     state: (0..n / per).map(|_| AtomicU8::new(0)).collect(),
                     nres: AtomicUsize::new(0),
+                    error: std::sync::Mutex::new(None),
                 })
             } else {
                 None
@@ -1043,6 +1047,13 @@ impl ModelStore {
         if sl.nres.load(Ordering::Acquire) == sl.state.len() {
             return Ok(());
         }
+        // Fail fast on any terminally failed slice BEFORE bumping
+        // `urgent_waiters`, claiming other slices, or draining `urgent`.
+        for &e in which {
+            if sl.state[e].load(Ordering::Acquire) == 3 {
+                return Err(self.slice_error(sl, id));
+            }
+        }
         let t0 = std::time::Instant::now();
         struct Waiting<'a>(&'a AtomicUsize);
         impl Drop for Waiting<'_> {
@@ -1066,16 +1077,25 @@ impl ModelStore {
             q.extend(claimed.iter().map(|&e| (id, e)));
         }
         // work the queue (ours and anyone else's) until it is empty, then wait
-        // for slices other threads still have in flight
+        // for slices other threads still have in flight.  Slices this call
+        // claimed and pushed are deliberately left at state 1 on an early
+        // return: resetting them to 0 would race a thread that already popped
+        // them, and the next `ensure_units` or warmer drains `self.urgent`.
         while let Some((qid, e)) = self.pop_urgent() {
             self.promote_slice(qid, e)?;
         }
         for &e in which {
-            while sl.state[e].load(Ordering::Acquire) != 2 {
-                if let Some((qid, qe)) = self.pop_urgent() {
-                    self.promote_slice(qid, qe)?;
-                } else {
-                    std::thread::sleep(std::time::Duration::from_micros(20));
+            loop {
+                match sl.state[e].load(Ordering::Acquire) {
+                    2 => break,
+                    3 => return Err(self.slice_error(sl, id)),
+                    _ => {
+                        if let Some((qid, qe)) = self.pop_urgent() {
+                            self.promote_slice(qid, qe)?;
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_micros(20));
+                        }
+                    }
                 }
             }
         }
@@ -1164,6 +1184,34 @@ impl ModelStore {
         self.promote_run(id, e, e + 1)
     }
 
+    /// Publish a terminal failure for slices `e0..e1` of `sl`.  Stores the
+    /// first error message before publishing state `3` (`Ordering::Release`)
+    /// so every waiter that Acquire-loads `3` observes the error.  Returns
+    /// the formatted message verbatim (one tensor-name prefix, never two).
+    fn fail_slices(&self, sl: &Sliced, op: &str, name: &str, e0: usize, e1: usize, detail: &str) -> String {
+        let msg = format!("{op} {name} experts {e0}..{e1}: {detail}");
+        {
+            let mut err = sl.error.lock().unwrap_or_else(|e| e.into_inner());
+            if err.is_none() {
+                *err = Some(msg.clone());
+            }
+        }
+        for e in e0..e1 {
+            sl.state[e].store(3, Ordering::Release);
+        }
+        msg
+    }
+
+    /// Return the stored terminal error message for `sl` verbatim (without
+    /// re-prefixing the tensor name).
+    fn slice_error(&self, sl: &Sliced, id: usize) -> String {
+        sl.error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| format!("{}: promotion failed", self.infos[id].name))
+    }
+
     /// [`ModelStore::promote_slice`] for experts `e0..e1` at once: one mapping
     /// and one staged copy.  The VMM calls cost ~110 us per mapping and
     /// serialise across threads, so the background order maps runs; a forward
@@ -1180,13 +1228,8 @@ impl ModelStore {
             sl.range.map(off, len).map_err(|rc| format!("cuda error {rc}"))
         };
         if let Err(msg) = mapped {
-            for e in e0..e1 {
-                sl.state[e].store(0, Ordering::Release);
-            }
-            return Err(format!(
-                "map {} experts {e0}..{e1}: {msg}",
-                info.name
-            ));
+            // Nothing was mapped: no unmap, but the slices are terminally failed.
+            return Err(self.fail_slices(sl, "map", &info.name, e0, e1, &msg));
         }
         let t_malloc = t0.elapsed();
         let t1 = std::time::Instant::now();
@@ -1196,7 +1239,15 @@ impl ModelStore {
         } else {
             self.staged_copy_range(id, off, len, dst)
         };
-        copied?;
+        if let Err(e) = copied {
+            // `staged_copy_range` synced both staging streams before returning
+            // Err, so no DMA can still be writing to `[off, off + len)`.
+            let msg = match sl.range.unmap(off, len) {
+                Ok(()) => e,
+                Err(rc) => format!("{e}; and unmapping the range failed: cuda error {rc}"),
+            };
+            return Err(self.fail_slices(sl, "copy", &info.name, e0, e1, &msg));
+        }
         let t_copy = t1.elapsed();
         let t2 = std::time::Instant::now();
         self.drop_source_range(id, off, len);
@@ -1373,50 +1424,66 @@ impl ModelStore {
                 });
             }
             let stage = st.as_ref().unwrap();
-            let mut k = 0usize;
-            // small pieces being packed: (buffer, bytes filled, rel of the first)
-            let mut pack: Option<(usize, usize, usize)> = None;
-            let flush = |pack: &mut Option<(usize, usize, usize)>| -> Result<(), String> {
-                if let Some((b, fill, rel)) = pack.take() {
-                    let d = unsafe { (dst as *mut u8).add(rel) } as *mut c_void;
-                    memcpy_async(
-                        d,
-                        stage.buf[b].host_ptr() as *const c_void,
-                        fill,
-                        MEMCPY_HOST_TO_DEVICE,
-                        &stage.streams[b],
-                    )
-                    .map_err(|e| format!("H2D {}: {e}", info.name))?;
+            let r = (|| -> Result<(), String> {
+                let mut k = 0usize;
+                // small pieces being packed: (buffer, bytes filled, rel of the first)
+                let mut pack: Option<(usize, usize, usize)> = None;
+                let flush = |pack: &mut Option<(usize, usize, usize)>| -> Result<(), String> {
+                    if let Some((b, fill, rel)) = pack.take() {
+                        let d = unsafe { (dst as *mut u8).add(rel) } as *mut c_void;
+                        memcpy_async(
+                            d,
+                            stage.buf[b].host_ptr() as *const c_void,
+                            fill,
+                            MEMCPY_HOST_TO_DEVICE,
+                            &stage.streams[b],
+                        )
+                        .map_err(|e| format!("H2D {}: {e}", info.name))?;
+                    }
+                    Ok(())
+                };
+                for seg in &segs {
+                    if info.is_contiguous() || seg.len >= PACK_MAX {
+                        flush(&mut pack)?;
+                        self.stage_segment(stage, &mut k, seg, dst, &info.name)?;
+                        continue;
+                    }
+                    if matches!(pack, Some((_, fill, _)) if fill + seg.len > STAGE_BYTES) {
+                        flush(&mut pack)?;
+                    }
+                    if pack.is_none() {
+                        let b = k & 1;
+                        k += 1;
+                        stage.streams[b]
+                            .sync()
+                            .map_err(|e| format!("staging sync: {e}"))?;
+                        pack = Some((b, 0, seg.rel));
+                    }
+                    let (b, fill, _) = pack.as_mut().unwrap();
+                    let host = unsafe { (stage.buf[*b].host_ptr() as *mut u8).add(*fill) };
+                    pread_exact(self.shards[seg.shard].fd, host, seg.len, seg.file_off, &info.name)?;
+                    *fill += seg.len;
+                }
+                flush(&mut pack)?;
+                for s in &stage.streams {
+                    s.sync().map_err(|e| format!("staging sync: {e}"))?;
                 }
                 Ok(())
-            };
-            for seg in &segs {
-                if info.is_contiguous() || seg.len >= PACK_MAX {
-                    flush(&mut pack)?;
-                    self.stage_segment(stage, &mut k, seg, dst, &info.name)?;
-                    continue;
+            })();
+            if r.is_err() {
+                // A failed copy must leave no DMA in flight: the caller may
+                // unmap the destination range.  A sync failure is logged, never
+                // returned, so the original copy error survives.
+                for s in &stage.streams {
+                    if let Err(e) = s.sync() {
+                        eprintln!(
+                            "[tenyak] staging sync after a failed copy of {}: {e}",
+                            info.name
+                        );
+                    }
                 }
-                if matches!(pack, Some((_, fill, _)) if fill + seg.len > STAGE_BYTES) {
-                    flush(&mut pack)?;
-                }
-                if pack.is_none() {
-                    let b = k & 1;
-                    k += 1;
-                    stage.streams[b]
-                        .sync()
-                        .map_err(|e| format!("staging sync: {e}"))?;
-                    pack = Some((b, 0, seg.rel));
-                }
-                let (b, fill, _) = pack.as_mut().unwrap();
-                let host = unsafe { (stage.buf[*b].host_ptr() as *mut u8).add(*fill) };
-                pread_exact(self.shards[seg.shard].fd, host, seg.len, seg.file_off, &info.name)?;
-                *fill += seg.len;
             }
-            flush(&mut pack)?;
-            for s in &stage.streams {
-                s.sync().map_err(|e| format!("staging sync: {e}"))?;
-            }
-            Ok(())
+            r
         })
     }
 

@@ -1004,9 +1004,14 @@ impl Scheduler {
         // a choice of an `n > 1` request that has not started: like a queued
         // request (its hooks are dropped).  Cancelling the first choice
         // before its prompt is consumed ends the others at the next step.
-        for g in &mut self.groups {
-            if let Some(k) = g.waiting.iter().position(|c| c.id == id) {
-                g.waiting.remove(k);
+        for gi in 0..self.groups.len() {
+            if let Some(k) = self.groups[gi].waiting.iter().position(|c| c.id == id) {
+                self.groups[gi].waiting.remove(k);
+                if self.groups[gi].waiting.is_empty() {
+                    // Drop the group (and any saved `ForkSnap` buffer) at once,
+                    // rather than holding 61.6+ MiB until the next step.
+                    self.groups.remove(gi);
+                }
                 self.finished.push((id, Vec::new()));
                 return true;
             }
@@ -1025,7 +1030,7 @@ impl Scheduler {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.pending.is_empty() && self.live.is_empty() && self.groups.iter().all(|g| g.waiting.is_empty())
+        self.pending.is_empty() && self.live.is_empty() && self.groups.is_empty()
     }
 
     /// Tokens generated so far for `id`, if it is live.
@@ -1873,19 +1878,22 @@ impl Scheduler {
         });
         while !self.groups[gi].waiting.is_empty() {
             let Some(dst) = self.fork_slot(&[]) else { break };
-            // the pooled KV cache: a choice that does not fit waits
-            let need = self.engine.kv_need(dst, pos);
+            // the pooled KV cache: a choice that does not fit with its first
+            // decode step waits (matching ordinary admission and `kv_grow`)
+            let need = self.engine.kv_need(dst, (pos + SPEC_MAX_K + 1).min(self.engine.state.max_len));
             if need > 0 && !self.kv_room(need, &[pslot, dst])? {
                 break;
             }
-            let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
             if let Some(pc) = self.prefix.as_mut() {
                 pc.evict(&self.engine, dst);
             }
             if self.fork_fault == ForkFault::SkipRunning {
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
                 let head = self.engine.mtp.as_ref().map_or(0, |m| m.rows[pslot].min(pos));
-                self.engine.copy_prefix(pslot, dst, pos, head)?;
+                if let Err(e) = self.engine.copy_prefix(pslot, dst, pos, head) {
+                    self.engine.free_sequence(dst);
+                    return Err(e);
+                }
                 let e = &mut self.engine;
                 e.state.seq_len[dst] = pos;
                 e.state.ngram_ctx[dst] = e.state.ngram_ctx[pslot].clone();
@@ -1897,6 +1905,9 @@ impl Scheduler {
             } else {
                 self.engine.fork_sequence(pslot, dst)?;
             }
+            // Pop only after the fallible fork work has succeeded, so an error
+            // neither drops `child` nor leaves `self.groups[gi]` empty.
+            let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
             self.started(gi, child, dst, pslot, false, Some(call), head_synced, report);
         }
         if !self.groups[gi].waiting.is_empty() {
@@ -2032,8 +2043,9 @@ impl Scheduler {
                     _ => dst,
                 };
                 let (pos, mtp_rows) = (pt.pos, pt.snap.as_ref().map_or(0, |s| s.mtp_rows));
-                // the pooled KV cache: wait until the copy fits
-                let need = self.engine.kv_need(dst, pos);
+                // the pooled KV cache: wait until the copy fits with the
+                // choice's first decode step
+                let need = self.engine.kv_need(dst, (pos + SPEC_MAX_K + 1).min(self.engine.state.max_len));
                 if need > 0 {
                     let mut protect = prefer.clone();
                     protect.push(dst);
