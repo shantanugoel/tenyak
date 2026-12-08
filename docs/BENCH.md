@@ -495,34 +495,6 @@ but it is not the common one.
 **Methodology note:** any cold-read measurement must evict the page cache before
 *each* setting, not once before a sweep.
 
-### CPU affinity and the CUDA sync policy (#39)
-
-The engine thread sits at 100% of one core while the other 19 idle, which looks
-like a bug. It is not: `cudaSetDeviceFlags` is never called, so the default
-`cudaDeviceScheduleAuto` **spins**, and the thread is spinning on
-`cudaStreamSynchronize` (`forward.rs:1422`). That is what keeps the launch queue
-full.
-
-**Blocking sync costs ~2%.** B=32, three runs each, no GPUPROF:
-
-| policy | tok/s | mean |
-|---|---|---|
-| blocking sync | 190.2 / 191.2 / 188.0 | **189.8** |
-| spin (default) | 193.1 / 193.8 / 193.8 | **193.6** |
-
-So the policy is left alone; `TENYAK_CUDA_BLOCK=1` opts into the power saving.
-
-**Affinity makes no difference.** The host is 10x Cortex-X925 (3.9 GHz, CPUs
-5-9 and 15-19) + 10x Cortex-A725, and nothing in the repo sets `sched_setaffinity`.
-Pinning the engine to the fast cores:
-
-| affinity | tok/s |
-|---|---|
-| none | 193.8 / 193.3 |
-| `taskset -c 5-9,15-19` | 193.9 / 193.8 |
-
-The scheduler already places the thread well. Nothing to do.
-
 ### n-gram gather fan-out: 1.38x, not 25.8x (#34) — corrected
 
 `gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
@@ -553,57 +525,6 @@ identical`, it is a pure copy). But the headline number was inflated by ~19x.
 
 **Methodology note for the next agent:** any measurement of a cold-read path must
 evict the page cache before *each* setting, not once before a sweep.
-
-### CPU affinity and the CUDA sync policy (#39)
-
-The engine thread sits at 100% of one core while the other 19 idle, which looks
-like a bug. It is not: `cudaSetDeviceFlags` is never called, so the default
-`cudaDeviceScheduleAuto` **spins**, and the thread is spinning on
-`cudaStreamSynchronize` (`forward.rs:1422`). That is what keeps the launch queue
-full.
-
-**Blocking sync costs ~2%.** B=32, three runs each, no GPUPROF:
-
-| policy | tok/s | mean |
-|---|---|---|
-| blocking sync | 190.2 / 191.2 / 188.0 | **189.8** |
-| spin (default) | 193.1 / 193.8 / 193.8 | **193.6** |
-
-So the policy is left alone; `TENYAK_CUDA_BLOCK=1` opts into the power saving.
-
-**Affinity makes no difference.** The host is 10x Cortex-X925 (3.9 GHz, CPUs
-5-9 and 15-19) + 10x Cortex-A725, and nothing in the repo sets `sched_setaffinity`.
-Pinning the engine to the fast cores:
-
-| affinity | tok/s |
-|---|---|
-| none | 193.8 / 193.3 |
-| `taskset -c 5-9,15-19` | 193.9 / 193.8 |
-
-The scheduler already places the thread well. Nothing to do.
-
-### n-gram gather fan-out: 25.8x on a cold table (#34)
-
-`gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
-so a decode token (16 rows) gathered on **one** thread. `docs/DESIGN.md` §3.0
-measured 3.93 ms/token there against 0.71 ms on eight.
-
-**`ctxbench` cannot show this**: pass 1 re-warms every row pass 2 reads, so the
-cold cost is invisible by construction. `crates/tenyak-model/src/bin/gathertiming.rs`
-picks fresh random rows each iteration instead.
-
-| case | divisor 64 (old) | divisor 8 (new) | |
-|---|---|---|---|
-| 16 rows, cold | 3.976 ms/call | **0.154** | **25.8x** |
-| 16 rows, warm | 1.213 ms/call | **0.082** | 14.8x |
-| 512 rows, cold | 22.994 ms/call | **0.612** | 37.6x |
-
-8 is the best of 1/2/4/8/64: below it the `thread::scope` spawn starts to cost
-more than the extra parallelism buys. `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it.
-
-This needs no persistent pool — the spawn cost is already absorbed at divisor 8.
-It is a pure copy, so output is unchanged (`detcheck --t 200 --cmp` reports
-`cross-process: identical`).
 
 ### Real prose touches 13.47 distinct n-gram rows per token, not 16 (#42)
 
@@ -785,9 +706,6 @@ contest.
 
 ## So a lowest-index merge is *nearly* free, and exactly free with a fallback
 
-`TENYAK_QSA_TIE_LOWEST=1` switches the collect phase to ascending group order.
-`detcheck --t 200` under it is **cross-process identical** to the default — the
-affected rows are too rare to show up at T=200, which is consistent with 0.01%.
 
 The exact construction, which needs no re-baselining:
 

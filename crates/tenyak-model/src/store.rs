@@ -2001,18 +2001,6 @@ impl ModelStore {
         // Threads to use: enough to saturate the NVMe queue, but not so many
         // that they fight the GPU's own threads for the 20 cores.
         //
-        // The divisor used to be 64, which made a decode token (16 rows) gather
-        // on **one** thread.  Measured with `gathertiming` (fresh random rows
-        // each iteration, so the cold case is real -- `ctxbench` cannot show it,
-        // because pass 1 re-warms every row pass 2 reads):
-        //
-        //   16 rows, cold    3.976 -> 0.154 ms/call   (25.8x)
-        //   16 rows, warm    1.213 -> 0.082 ms/call   (14.8x)
-        //   512 rows, cold  22.994 -> 0.612 ms/call   (37.6x)
-        //
-        // 8 is the best of the divisors tried (1/2/4/8/64): below it the
-        // `thread::scope` spawn starts to cost more than the extra parallelism
-        // buys.  `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it.
         // The divisor stays at 64: a decode token's 16 rows then gather on one
         // thread.  Fanning out is only worth it when the rows are cold, and the
         // table is warm in normal operation -- measured at 1 stream, divisor 8
@@ -2020,6 +2008,9 @@ impl ModelStore {
         // `thread::scope` for 16 rows costs more than the reads.  A cold table is
         // 1.38x faster with divisor 8, but a per-call coldness probe measured
         // worse than either (34.7 ms/token), so the simple rule wins.
+        //
+        // (An earlier comment here quoted 25.8x / 14.8x / 37.6x speedups from
+        // `gathertiming`.  Those are retracted -- see docs/BENCH.md #34.)
         //
         // `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it; set it to 8 for a workload
         // whose table genuinely does not fit in page cache.
