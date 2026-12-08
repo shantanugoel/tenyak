@@ -758,6 +758,32 @@ With the corrected model (6 passes + pooled keys, avg_cg):
 **42%, not the ~78% or ~50% earlier drafts claimed.** The pooled-key scan is
 untouched, and the merge's own traffic is not free.
 
+### The tie-break decides a selection for **every** query (#33)
+
+`k_qsa_select`'s tie-break is traversal-order (`(warp, lane, iteration)`,
+`:1249-1262`), not lowest-index. Whether that matters depends on how often a tie
+sits exactly at the k boundary, which `tiecount` measures
+(`TENYAK_QSA_TIE_COUNT=1`, counters in the collect phase):
+
+| context | queries | ties reach k | ties selected |
+|---|---|---|---|
+| 65,536 | 655,330 | **655,330 (100.0000%)** | 655,495 (1.00 per query) |
+| 8,192 | — | 100% | 1.00 per query |
+
+**Every query has a tie at the k boundary, and exactly one tied group is
+selected.** The 512th and 513th largest keys are equal for every query, so the
+tie-break is not a rare corner case — it decides one of the 512 selected groups
+every single time.
+
+That makes #33's constraint hard: a slab-streaming merge that used lowest-index
+would pick a **different group** for every query, and the selected groups are
+which 2048 positions attention sees, so the output would change. The merge must
+reproduce the existing traversal order exactly, or it is not a lossless change.
+
+It also means the "exact bucket pruning" idea is constrained the same way: any
+pruning that changes which tied group survives changes the output, even when
+the pruned scores are numerically identical.
+
 ### And a constraint the earlier note got wrong: the tie-break is column-major
 
 The tie set in `k_qsa_select` is chosen in `(warp, lane, iteration)` order
