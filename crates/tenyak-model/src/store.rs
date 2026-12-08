@@ -2013,10 +2013,20 @@ impl ModelStore {
         // 8 is the best of the divisors tried (1/2/4/8/64): below it the
         // `thread::scope` spawn starts to cost more than the extra parallelism
         // buys.  `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it.
+        // The divisor stays at 64: a decode token's 16 rows then gather on one
+        // thread.  Fanning out is only worth it when the rows are cold, and the
+        // table is warm in normal operation -- measured at 1 stream, divisor 8
+        // costs **2.5% of decode** (33.5 vs 32.5 ms/token) because spawning a
+        // `thread::scope` for 16 rows costs more than the reads.  A cold table is
+        // 1.38x faster with divisor 8, but a per-call coldness probe measured
+        // worse than either (34.7 ms/token), so the simple rule wins.
+        //
+        // `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it; set it to 8 for a workload
+        // whose table genuinely does not fit in page cache.
         let per_thread = std::env::var("TENYAK_NGRAM_MIN_ROWS_PER_THREAD")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(8)
+            .unwrap_or(64)
             .max(1);
         let threads = ngram_gather_threads().min(rows.len() / per_thread).max(1);
         if threads <= 1 {
