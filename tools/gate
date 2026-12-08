@@ -89,6 +89,8 @@ GATE_REF = "bench/ref"
 STAGES = ["fast", "cpu", "correct", "exact", "fp8", "perf"]
 # stages the default run may skip: fp8 needs the optional FP8 checkpoint
 OPTIONAL = {"fp8": FP8_MODEL}
+# stages that never touch the GPU (need no tools/gpu --exclusive lease)
+CPU_ONLY_STAGES = {"cpu"}
 CHAT = "bench/prompts"
 # multibench prompt sets: name -> prompt files
 SETS = {
@@ -117,7 +119,8 @@ MM_DLOGIT_MAX = 0.55
 # data every stage needs, and where it comes from
 NEEDS = {
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
-             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer", "refdata/prompts/prompt-16k.txt"],
+             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer", "refdata/prompts/prompt-16k.txt",
+             "refdata/tokenizer-ref/tiktoken.model"],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, "refdata/prompts/longdoc.ids", "refdata/prompts/prompt-16k.txt", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
                 "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
@@ -176,6 +179,32 @@ class Gate:
         self.check(stage, name, ok, detail.strip()[:110])
         return ok, out
 
+    def cargo_test(self, stage, name, cmd, min_passed, forbid=None):
+        """Run a `cargo test` command; require rc==0, zero failures/ignores,
+        at least `min_passed` passed, and absence of any `forbid` marker."""
+        rc, out = self.run(name, cmd)
+        passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", out))
+        ignored = sum(int(n) for n in re.findall(r"test result: (?:ok|FAILED)\. \d+ passed; \d+ failed; (\d+) ignored", out))
+        failed = re.findall(r"test result: FAILED.*", out)
+        forbidden = forbid is not None and forbid in out
+        ok = rc == 0 and not failed and ignored == 0 and passed >= min_passed and not forbidden
+        if ok:
+            detail = f"{passed} passed"
+        else:
+            parts = []
+            if rc != 0:
+                parts.append(f"rc={rc}")
+            if forbidden:
+                parts.append(f"forbidden output {forbid!r}")
+            if failed:
+                parts.append(failed[0])
+            if ignored:
+                parts.append(f"{ignored} ignored")
+            if passed < min_passed:
+                parts.append(f"{passed} passed < min {min_passed}")
+            detail = "; ".join(parts) or f"rc={rc}"
+        self.check(stage, name, ok, detail[:110])
+
     # ---- stages ---------------------------------------------------------
     def stage_fast(self):
         tiny, mtp = "tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp"
@@ -230,11 +259,15 @@ class Gate:
         warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
         self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
                    else f"rc={rc}, {warns} warnings/errors")
-        rc, out = self.run("unit tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer",
-                                          "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "--lib"])
-        passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", out))
-        failed = re.findall(r"test result: FAILED.*", out)
-        self.check("fast", "unit tests", rc == 0 and not failed, f"{passed} passed" if rc == 0 else f"rc={rc} {failed[:1]}")
+        test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model"]
+        self.cargo_test("fast", "unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=94)
+        self.cargo_test("fast", "sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
+        # --nocapture ensures crosscheck's `skipping: no vocabulary` eprintln is never hidden by libtest
+        self.cargo_test("fast", "tokenizer crosscheck",
+                        ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer", "--test", "crosscheck", "--", "--nocapture"],
+                        min_passed=7, forbid="skipping: no vocabulary")
+        # both current doc examples are `no_run` compile-checks, reported as `passed` by rustdoc
+        self.cargo_test("fast", "doc tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--doc"], min_passed=2)
 
     def stage_cpu(self):
         w = "refdata/imgproc-work"
@@ -727,9 +760,10 @@ def main():
     bad = [s for s in args.stages if s not in STAGES]
     if bad:
         ap.error(f"unknown stage {bad}; stages are {' '.join(STAGES)}")
+    needs_gpu = not (args.stages and set(args.stages) <= CPU_ONLY_STAGES)
     # one exclusive lease for the whole gate: nothing interleaves with a timing,
-    # and the cold-start eviction happens while we hold it
-    if os.environ.get("TENYAK_GATE_INNER") != "1":
+    # and the cold-start eviction happens while we hold it (CPU-only stages need none)
+    if needs_gpu and os.environ.get("TENYAK_GATE_INNER") != "1":
         os.environ["TENYAK_GATE_INNER"] = "1"
         os.execvp(os.path.join(ROOT, "tools/gpu"), [os.path.join(ROOT, "tools/gpu"), "--exclusive", sys.executable,
                                                     os.path.abspath(__file__)] + sys.argv[1:])
