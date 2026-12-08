@@ -156,17 +156,28 @@ it is now 255, and `TENYAK_MOE_NARROW_MAX_T` A/Bs it.
 
 | streams | BM=64 (old default) | BM=16 (new default) | |
 |---|---|---|---|
-| 32 | 177.7 tok/s | **191.1** | **+7.5%** |
-| 64 | 249.7 tok/s | **252.1** | +1.0% |
-| 128 | 273.9 tok/s | **326.6** | **+19.2%** |
+| 32 | 177.7 tok/s | 191.1 | +7.5% |
+| 64 | 249.7 tok/s | 252.1 | +1.0% |
+| 128 | 273.9 tok/s | 326.6 | +19.2% |
 
 MoE stage at B=32: 97.998 -> 95.835 ms/call; WALL 170.504 -> 157.864.
 
-**The +7.5% is not attributable to the MoE stage alone.** MoE improved 2.2%
-while WALL improved 7.4% — 10.5 of the 12.6 ms is outside the MoE stage, which
-`profile.rs:34-35` defines as the router plus both grouped GEMMs. Treat the
-headline as an end-to-end measurement of the tile change, not as a MoE-stage
-figure.
+**That table does not reproduce, and is retracted.** The original caveat already
+flagged the tell: MoE improved 2.2% while WALL improved 7.4%, so 10.5 of the
+12.6 ms was outside the MoE stage — a confounded measurement (`--decode 32` plus
+`TENYAK_GPUPROF=1`, which perturbs timing).
+
+A clean A/B of the same knob, no profiler, 2 runs each, pass 2 of `--repeat 2`,
+`multibench --synth 32:4096 --decode 128`:
+
+| `TENYAK_MOE_NARROW_MAX_T` | r1 | r2 | median |
+|---|---|---|---|
+| 255 (narrow tile on, default) | 172.93 | 173.26 | **173.10** |
+| 8 (narrow tile off) | 170.34 | 171.10 | **170.72** |
+
+**The real B=32 effect is +1.4%, not +7.5%.** The tile change is still a win and
+still bit-identical, but the headline overstated it by ~5x. The B=128 row was not
+re-measured: 128 slots at 4096 tokens OOMs this box.
 
 The unpipelined narrow kernel (BM=16, the smallest height `mma.m16n8k16`
 accepts) wins because the padding it removes costs more than the pipelining it
@@ -361,25 +372,21 @@ alone saves **0.53 ms** of the 3.82 ms draft. The drafter's five layers add
 ~0.49 GiB of GEMM weights, another ~1.0 ms. Together that is ~1.5 ms of an
 11.78 ms DFlash2 step, **~13%**.
 
-Not yet wired: the drafter still runs its GEMMs in bf16.
+Wired: `TENYAK_DFLASH_FP8=1` routes the drafter's GEMMs through `k_skinny_fp8`.
 
-### Prefill MoE tile height: 128 is right (#29)
+### Prefill MoE tile height: BM=64 was never actually tested (#29) — retracted
 
-#29's re-scoped MoE item proposed that at T=16384 each expert holds ~512 routed
-pairs, so a 128-row tile is 4 full tiles and the Poisson spread in the counts
-leaves ~12.5% padded rows; a 64-row tile halves the padding but doubles the
-tiles. `TENYAK_MOE_PIPE_BM` A/Bs it.
+#29 proposed that a 64-row prefill tile beats 128. The A/B that "confirmed" it
+ran through `TENYAK_MOE_PIPE_BM=64`, and **that knob could not work**:
+`k_moe_gemm_pipe` hardcodes `#define TP_BM 128`, so the env var only changed the
+sort and the tile count while the kernel still walked 128-row blocks —
+half-padded, twice as many. The reported "BM=64 is 12.4% slower" (5,469 vs
+4,788 tok/s) is therefore void: it measured a broken configuration, not a
+narrower tile.
 
-`ctxbench --slots 1 --len 32768 --chunk 16384 --decode 8 --repeat 2`, pass 2:
-
-| pipe tile | prefill |
-|---|---|
-| **BM=128 (default)** | **5,469 tok/s** |
-| BM=64 | 4,788 tok/s |
-
-**BM=64 is 12.4% slower.** The padding it removes costs less than the extra
-tiles cost: the pipelined kernel's cost is dominated by weight traffic, which
-does not shrink with a narrower tile. The default stays at 128.
+The knob was removed in `4861c73`. **No valid A/B of prefill tile height exists.**
+Testing it properly needs `TP_BM` templated in `k_moe_gemm_pipe`; until then the
+default stays at 128 and the question is open, not answered.
 
 ### The low-memory regime: the page cache still wins
 
@@ -498,7 +505,8 @@ but it is not the common one.
 ### n-gram gather fan-out: 1.38x, not 25.8x (#34) — corrected
 
 `gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
-so a decode token (16 rows) gathered on **one** thread. The divisor is now 8
+so a decode token (16 rows) gathered on **one** thread. A divisor of 8 was tried
+and **reverted** in `abd67f8`; the default is back at 64
 (`TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it).
 
 **The first measurement of this was wrong and is corrected here.** It reported
@@ -726,50 +734,6 @@ ties at `lo+1` and `lo+32` select `lo+32`. Scores are ReLU'd (`:1112`), so exact
 `0.0` ties are common and a slab merge that assumed lowest-index would select a
 **different set**, changing which 2048 positions attention sees. Any slab merge
 must reproduce the existing traversal order exactly.
-
-### FP8 at 1M (#24)
-
-`ctxbench --slots 1 --len 1048576 --chunk 16384 --decode 32 --repeat 2`, pass 2:
-
-| | |
-|---|---|
-| prefill | 395.3 s (2,652.6 tok/s, 0.377 ms/token) |
-| decode | **43.86 ms/token** (22.8 tok/s) |
-| chunk growth | 3032 -> 9117 ms, **3.01x** over the context |
-| memory | planned 82.7 GiB of 121.7, 39.0 GiB headroom |
-
-Decode at 1M is 43.86 ms/token against 32.07 at 8k — the growth is the QSA
-attention over a 2048-token budget plus the indexer's pooled-key scan, both
-context-dependent. The chunk growth is the indexer's O(chunk x context) scoring
-term; see the #33 note above.
-
-The memory plan leaves 39.0 GiB of headroom against a 19.07 GiB n-gram table, so
-the table fits in page cache at 1M on the FP8 checkpoint — which the BF16
-checkpoint cannot do (67.7 GiB of weights against a 38.15 GiB table).
-
-### The QSA indexer is 30% of prefill at 512k — #33 was closed on the wrong context
-
-FP8 at 512k, `TENYAK_GPUPROF=1`, 32 chunks of 16384:
-
-| stage | ms/call | share |
-|---|---|---|
-| **qsa indexer** | **1423.9** | **30.0%** |
-| moe | 1200.5 | 25.3% |
-| deltanet | 896.5 | 18.9% |
-| qsa attention | 440.8 | 9.3% |
-| hyper-conn | 317.1 | 6.7% |
-| hc-post | 219.9 | 4.6% |
-| other | 203.5 | 4.3% |
-
-**The indexer is the single largest prefill stage at 512k.** At 128k it was 9.5%,
-which is what #33 was closed on — the 3.9 s/chunk figure the issue quoted was
-right, and my 128k measurement was simply the wrong context to judge it at.
-
-The 1M run confirms it from the outside: FP8 at 1M prefills 1,048,576 tokens in
-395.3 s (2,652.6 tok/s), and **the chunk time grows 3032 -> 9117 ms, 3.01x over
-the context**. If every chunk cost the first chunk's 3032 ms the prefill would be
-194 s; the measured 395 s means **~51% of the 1M prefill is context-dependent
-growth**, which is the indexer's O(chunk x context) term.
 
 ### And the scores workspace traffic explains it at both contexts
 
@@ -1084,10 +1048,15 @@ and its numbers reproduce the server's own startup log. In GiB throughout:
 Before the fix `memplan` planned **94.1 GiB** and claimed **27.6 GiB** of
 headroom; the true figures are 100.0 and 21.7.
 
-`memplan --slots 4 --len 524288` now reports **127.8 GiB planned, 0.0 headroom**
-(it used to report 111.0 / 10.7 under different flags). `--slots 2 --len 1048576`
-reports 136.7 GiB, over by 15.1. Both now print `*** DOES NOT FIT ***` rather
-than clamping to `headroom 0.0`. `4 x 262144` plans 102.4 GiB with 19.3 GiB free.
+`memplan --slots 4 --len 524288` reports **129.2 GiB planned, over budget by
+7.5 GiB** (it used to report 111.0 / 10.7 under different flags). `--slots 2
+--len 1048576` reports 136.7 GiB, over by 15.1. Both now print `*** DOES NOT
+FIT ***` rather than clamping to `headroom 0.0`.
+
+Since `e3c229b` the planner also counts the **19.07 GiB n-gram table** and
+compares against `/proc/meminfo`'s `MemAvailable` instead of `total_mem`, and
+reports two bounds -- table resident and table evicted -- because the table is
+reclaimable page cache. See the #24 section for the measured 4x262144 run.
 
 The remaining gap to a measured process total is the CUDA context, allocator
 fragmentation and the cuBLASLt workspace — `memplan` now says so explicitly
@@ -2088,7 +2057,7 @@ Weights resident 67.7 GiB. Verified by `memplan`, which really allocates:
 | 32,768 | 0.70 GiB | 75 |
 
 `memplan --slots 4 --len 524288` reports **129.2 GiB planned, over budget by 7.5 GiB** (it used to report 111.0 GiB planned of
-121.7 GiB, 10.7 GiB headroom**. So 4 × 512k *fits*, but it leaves only ~10 GiB
+121.7 GiB, over budget by 7.5 GiB**. So 4 × 512k does **not** fit; it leaves ~10 GiB
 of page cache for a 38 GiB n-gram table that a 2M-token prefill touches
 essentially in full. That is the pressure the `MADV_RANDOM` fix above was
 measured under, and it is why the long-context prefill numbers matter more than
