@@ -168,7 +168,7 @@ flagged the tell: MoE improved 2.2% while WALL improved 7.4%, so 10.5 of the
 `TENYAK_GPUPROF=1`, which perturbs timing).
 
 A clean A/B of the same knob, no profiler, 2 runs each, pass 2 of `--repeat 2`,
-`multibench --synth 32:4096 --decode 128`:
+`multibench --synth 32:4096:refdata/prompts/prompt-16k.txt --decode 128`:
 
 | `TENYAK_MOE_NARROW_MAX_T` | r1 | r2 | median |
 |---|---|---|---|
@@ -502,38 +502,6 @@ but it is not the common one.
 **Methodology note:** any cold-read measurement must evict the page cache before
 *each* setting, not once before a sweep.
 
-### n-gram gather fan-out: 1.38x, not 25.8x (#34) — corrected
-
-`gather_ngram_rows` fanned out with `ngram_gather_threads().min(rows.len() / 64).max(1)`,
-so a decode token (16 rows) gathered on **one** thread. A divisor of 8 was tried
-and **reverted** in `abd67f8`; the default is back at 64
-(`TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it).
-
-**The first measurement of this was wrong and is corrected here.** It reported
-3.976 -> 0.154 ms/call (25.8x) at 16 rows and 22.994 -> 0.612 ms (37.6x) at 512
-rows, by sweeping the divisor inside one process without evicting the page cache
-between settings. That makes the result order-dependent: the first setting pays
-whatever is still cold and the later ones do not.
-
-Re-measured with `tools/coldcache` before **every** run:
-
-| rows | divisor 64 (old) | divisor 8 (new) | |
-|---|---|---|---|
-| **16** (a decode token) | 3.684 / 3.680 / 3.697 (mean 3.687 ms) | 2.700 / 2.724 / 2.614 (mean **2.679**) | **1.38x** |
-| 512 | 21.904 / 24.219 (mean 23.06 ms) | 23.359 / 23.491 (mean 23.43) | none |
-
-At 16 rows the divisor takes the gather from 1 thread to 2, and the win is only
-1.38x because the `thread::scope` spawn eats most of a 2x parallelism gain. At
-512 rows **both divisors clamp to 8 threads** (`min(8, 512/64) = min(8, 512/8) = 8`),
-so there is nothing to win and the 37.6x was pure measurement artefact.
-
-The change is still correct and worth keeping — 1.38x on a cold decode-token
-gather, bit-identical (`detcheck --t 200 --cmp` reports `cross-process:
-identical`, it is a pure copy). But the headline number was inflated by ~19x.
-
-**Methodology note for the next agent:** any measurement of a cold-read path must
-evict the page cache before *each* setting, not once before a sweep.
-
 ### Real prose touches 13.47 distinct n-gram rows per token, not 16 (#42)
 
 `rowcount` runs the checkpoint's own `NgramHasher` over a real token stream and
@@ -734,43 +702,6 @@ ties at `lo+1` and `lo+32` select `lo+32`. Scores are ReLU'd (`:1112`), so exact
 `0.0` ties are common and a slab merge that assumed lowest-index would select a
 **different set**, changing which 2048 positions attention sees. Any slab merge
 must reproduce the existing traversal order exactly.
-
-### And the scores workspace traffic explains it at both contexts
-
-| context | groups | scores/layer | x4 traffic x10 layers | predicted | measured | ratio |
-|---|---|---|---|---|---|---|
-| 131,072 | 32,769 | 2.00 GiB | 80.0 GB | 343 ms | 251 ms | 0.73 |
-| 524,288 | 131,073 | 8.00 GiB | 320.0 GB | 1,373 ms | 1,424 ms | **1.04** |
-
-**The issue's original premise was right and my close was wrong on attribution as
-well as context.** I had argued the indexer's cost was "dominated by the
-scoring, not the workspace traffic" — but 16384 queries x 131073 groups x 4
-heads x 128 dims x 2 is 5.5e11 FLOP per layer per chunk, which at 100 TFLOP/s is
-5.5 ms against a measured 142 ms. The scoring is 26x off peak; the scores
-workspace traffic predicts the measurement to within 4%.
-
-So the fix is exactly what #33 said: stop materialising and re-reading
-`scores[T][max_groups]`. The select reads the row in **3 histogram passes plus a
-collect** (`QSA_HIST_PASSES 3`, `tenyak_qsa.cu:1160`, and the collect at the end
-of `k_qsa_select`), so the current traffic is 1 write + 4 reads = 43.0 GB per
-layer per chunk at 512k.
-
-Slab-streaming (score a slab, fold it into a running per-query top-512, never
-write the full matrix) makes each slab written once and read once by the merge,
-plus a read+write of the running top-512 per slab:
-
-| slab size | slabs | slab traffic | merge traffic | total | reduction |
-|---|---|---|---|---|---|
-| 2,048 | 65 | 17.2 GB | 8.7 GB | 25.9 GB | 39.7% |
-| **4,096** | 33 | 17.2 GB | 4.4 GB | 21.6 GB | **49.7%** |
-| 16,384 | 9 | 17.2 GB | 1.2 GB | 18.4 GB | 57.2% |
-
-So slab-streaming removes **~50% of the indexer traffic, not the ~78% an earlier
-draft of this note claimed** — the merge's own top-512 traffic is not free. At
-512k that is the indexer 1423.9 -> ~710 ms and prefill 4751 -> ~4040 ms, so
-**~15% of prefill**, and it removes the 8.00 GiB/layer workspace entirely.
-
-#33 is reopened and is the highest-value item on the roadmap.
 
 ### #41's gating measurement passes: a concurrent O_DIRECT read costs nothing
 
@@ -2056,12 +1987,17 @@ Weights resident 67.7 GiB. Verified by `memplan`, which really allocates:
 | 131,072 | 2.64 GiB | 20 |
 | 32,768 | 0.70 GiB | 75 |
 
-`memplan --slots 4 --len 524288` reports **129.2 GiB planned, over budget by 7.5 GiB** (it used to report 111.0 GiB planned of
-121.7 GiB, over budget by 7.5 GiB**. So 4 × 512k does **not** fit; it leaves ~10 GiB
-of page cache for a 38 GiB n-gram table that a 2M-token prefill touches
-essentially in full. That is the pressure the `MADV_RANDOM` fix above was
-measured under, and it is why the long-context prefill numbers matter more than
-the allocation succeeding.
+`memplan --slots 4 --len 524288` reports **129.2 GiB planned, over budget by
+7.5 GiB** against the 121.7 GiB the device reports. So 4 × 512k does **not**
+fit. The old planner said 111.0 GiB / 10.7 GiB headroom because it omitted the
+19.07 GiB n-gram table and compared against `total_mem` rather than
+`MemAvailable`; since `e3c229b` it prints both bounds (table resident and table
+evicted) and the #24 section records the measured 4×262144 run.
+
+The n-gram table is mmap'd page cache, so it is reclaimable: a run that evicts
+it still works but pays NVMe reads on the gather. That is the pressure the
+`MADV_RANDOM` fix above was measured under, and it is why the long-context
+prefill numbers matter more than the allocation succeeding.
 
 ### NVFP4 KV cache — measured, phase 1 only
 

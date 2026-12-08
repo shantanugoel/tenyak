@@ -351,9 +351,14 @@ class Gate:
         Measured when this was set up (essay, 6144 positions): floor 2.7508e-2 mean /
         2.4000e-1 p99, FP8 3.3854e-2 / 2.9528e-1 -- i.e. 1.23x the floor.
 
-        This is the metric that catches what argmax+NLL does not: #20 found
-        half-range-clipped FP8 and block-scaleless NVFP4 both passing argmax agreement
-        plus a mean-NLL shift."""
+        This is a sharper instrument than argmax+NLL, which half-range-clipped FP8
+        and block-scaleless NVFP4 both pass.  It is not a substitute for kvqcheck's
+        bit-exact reference: measured on three injected faults it catches
+        block-scaleless NVFP4 decisively (44x the floor) but MISSES the half-range
+        clip (+5% over the floor) and a 1.1x row scale (inside noise).
+
+        p99 is reported for visibility but not gated -- the mean plus the captured
+        mass bound is the bar."""
         ok = q[0] <= 2.0 * floor[0] and q[2] >= 0.95
         self.check(stage, name, ok,
                    f"mean KLD {q[0]:.4e} (floor {floor[0]:.4e}, {q[0] / floor[0]:.2f}x), "
