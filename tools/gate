@@ -15,7 +15,8 @@ Stages
            the bf16 ones on dequantised weights), kvqcheck (fp8 / nvfp4 KV rows
            bit-exact, attention on them bitwise equal to bf16 on the dequantised
            cache) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
-           TENYAK_KV_DTYPE fp8 and nvfp4, unit tests, logprobcheck (prompt
+           TENYAK_KV_DTYPE fp8 and nvfp4, unit, integration and doc tests,
+           logprobcheck (prompt
            logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
            and tenyak-serve over HTTP (serve_e2e.py --tiny: timings, /metrics,
            grammar masks, logprobs, logit_bias, /tokenize, --max-queue,
@@ -62,7 +63,8 @@ Stages
            alternating runs, before it is called a regression.
 
 Everything runs inside one `tools/gpu --exclusive` lease, one model at a time,
-real-model runs under `tools/memwatch`.  Logs and a report land in
+real-model runs under `tools/memwatch` (the CPU-only `cpu` stage takes no lease,
+so it can run beside a busy GPU).  Logs and a report land in
 tmp/gate/runs/<time>/; on a clean tree the report is also attached to HEAD as a
 git note (`git notes --ref=gate show HEAD`).  Exit status 0 means every stage
 passed.
@@ -183,11 +185,16 @@ class Gate:
         """Run a `cargo test` command; require rc==0, zero failures/ignores,
         at least `min_passed` passed, and absence of any `forbid` marker."""
         rc, out = self.run(name, cmd)
-        passed = sum(int(n) for n in re.findall(r"test result: ok\. (\d+) passed", out))
-        ignored = sum(int(n) for n in re.findall(r"test result: (?:ok|FAILED)\. \d+ passed; \d+ failed; (\d+) ignored", out))
-        failed = re.findall(r"test result: FAILED.*", out)
+        # One anchored parse of libtest's summary line, so a test's own output
+        # (crosscheck runs with --nocapture) cannot be mistaken for a summary.
+        rows = re.findall(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+                          r"\d+ measured; (\d+) filtered out", out, re.M)
+        passed = sum(int(p) for st, p, _, _, _ in rows if st == "ok")
+        ignored = sum(int(i) for _, _, _, i, _ in rows)
+        filtered = sum(int(f) for _, _, _, _, f in rows)
+        failed = re.findall(r"^test result: FAILED.*", out, re.M)
         forbidden = forbid is not None and forbid in out
-        ok = rc == 0 and not failed and ignored == 0 and passed >= min_passed and not forbidden
+        ok = rc == 0 and not failed and ignored == 0 and filtered == 0 and passed >= min_passed and not forbidden
         if ok:
             detail = f"{passed} passed"
         else:
@@ -200,8 +207,15 @@ class Gate:
                 parts.append(failed[0])
             if ignored:
                 parts.append(f"{ignored} ignored")
+            if filtered:
+                parts.append(f"{filtered} filtered out")
             if passed < min_passed:
                 parts.append(f"{passed} passed < min {min_passed}")
+            if rc != 0 and not rows:
+                # a compile failure has no summary line: show the compiler's
+                tail = [l for l in out.strip().splitlines() if l and not l.startswith("[")]
+                if tail:
+                    parts.append(tail[-1].strip())
             detail = "; ".join(parts) or f"rc={rc}"
         self.check(stage, name, ok, detail[:110])
 
