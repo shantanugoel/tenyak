@@ -1826,6 +1826,11 @@ the 8-token prompt), because the first forward then promotes serially.
 | 131,072 | 1.53 s / chunk | — |
 | **1,048,576** | **1796.6 s total (29.9 min), 583.6 tok/s overall** | **69.86 ms/token (14.3 tok/s)** |
 
+> **Superseded.** That 1M row is a BF16, single cold pass at a 2048-row chunk.
+> The current measurement is FP8, warm, 16384-row chunks: **395.3 s prefill,
+> 43.86 ms/token decode** (see "FP8 at 1M" above), with the indexer at 47.6% of
+> prefill.
+
 **1M context runs end to end.** The 1M row is a single cold pass, so it includes
 a 61.4 s cold weight load; excluding that the prefill is 1735 s, or 604 tok/s.
 Per-chunk cost grows from 1.21 s at 16k to 4.16 s at 1M, which is the indexer's
@@ -2259,5 +2264,6 @@ caveats.
   verified stage by stage, its embeddings splice correctly (`visionfwd`, 300/300
   rows bit-identical), and the processor is bit-exact, but no VQA prompt has
   been decoded end to end.
-- **Warm (second-pass) numbers at 1M.** The 1M row above is a single cold pass;
-  a `--repeat 2` run at 1M would take an hour and has not been done.
+- ~~**Warm (second-pass) numbers at 1M.**~~ **Done since**: FP8 at 1M with
+  `--repeat 2` gives 395.3 s prefill and 43.86 ms/token decode, 39.0 GiB of
+  headroom. See "FP8 at 1M" above.
