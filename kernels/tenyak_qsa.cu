@@ -796,6 +796,7 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
     int trow[QP], cgq[QP], srow[QP];
     bool tiled[QP];
     int cgmax = 0;
+    int cgmax_blk = 0;
 
     const int s_blk = slot[min(tbase, T - 1)];
     for (int i = 0; i < QP; ++i) {
@@ -812,6 +813,7 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
         if (c > cgmax) cgmax = c;
         srow[i] = slot[t];
         tiled[i] = (srow[i] == s_blk);
+        if (tiled[i] && c > cgmax_blk) cgmax_blk = c;
         qsa_prepare_query_warp(qk_raw, q_norm_w, cos_tab, sin_tab, q_sh_w, t, rpos[t], HQ, D_idx,
                                rotary_dim, eps, lane);
 #pragma unroll
@@ -820,18 +822,33 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
     }
 
     // block-wide max of the visible group count: rows of one slot are ordered
-    // by position, but a block can straddle a slot boundary, so reduce.
-    for (int off = 16; off > 0; off >>= 1)
+    // by position, but a block can straddle a slot boundary, so reduce both
+    // overall cgmax and s_blk's own cgmax_blk (so pooled idx_k_cache for s_blk
+    // is never staged past s_blk's backed pages).
+    for (int off = 16; off > 0; off >>= 1) {
         cgmax = max(cgmax, __shfl_xor_sync(0xffffffffu, cgmax, off));
-    if (lane == 0) red[warp] = cgmax;
+        cgmax_blk = max(cgmax_blk, __shfl_xor_sync(0xffffffffu, cgmax_blk, off));
+    }
+    if (lane == 0) {
+        red[warp] = cgmax;
+        red[NW + warp] = cgmax_blk;
+    }
     __syncthreads();
     if (warp == 0) {
         int v = (lane < NW) ? red[lane] : 0;
-        for (int off = 16; off > 0; off >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, off));
-        if (lane == 0) red[0] = v;
+        int vb = (lane < NW) ? red[NW + lane] : 0;
+        for (int off = 16; off > 0; off >>= 1) {
+            v = max(v, __shfl_xor_sync(0xffffffffu, v, off));
+            vb = max(vb, __shfl_xor_sync(0xffffffffu, vb, off));
+        }
+        if (lane == 0) {
+            red[0] = v;
+            red[1] = vb;
+        }
     }
     __syncthreads();
     cgmax = red[0];
+    cgmax_blk = red[1];
     __syncthreads();
     if (cgmax <= 0) return;
 
@@ -845,8 +862,9 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
 
     for (int gt = g0; gt < g1; gt += SG) {
         const int nt = min(SG, g1 - gt);
-        // stage the tile: warp 0 always owns s_blk, so the tile is never dead
-        for (int e = tid; e < nt * dvec; e += NT) {
+        // stage only groups visible to s_blk: rows of other slots read their own slot directly
+        const int nt_blk = max(0, min(nt, cgmax_blk - gt));
+        for (int e = tid; e < nt_blk * dvec; e += NT) {
             const int gg = e / dvec;
             const int dv = e - gg * dvec;
             *(uint4 *)(ktile + (size_t)gg * D_idx + (size_t)dv * 8) =

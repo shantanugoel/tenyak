@@ -727,10 +727,10 @@ __global__ void k_norm_gated(const bf16 *__restrict__ x, const bf16 *__restrict_
     for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
     __syncthreads();
-    if (threadIdx.x < 32) {
+    if (threadIdx.x == 0) {
         float v = 0.f;
         for (int i = 0; i < (blockDim.x + 31) / 32; ++i) v += red[i];
-        if (threadIdx.x == 0) red[0] = v;
+        red[0] = v;
     }
     __syncthreads();
     const float inv = rsqrtf(red[0] / (float)dim + eps);
@@ -785,7 +785,7 @@ __device__ __forceinline__ int ty_find_group(const int *__restrict__ gs, int n, 
 }
 
 __global__ void k_conv1d_split3(const bf16 *__restrict__ x, const bf16 *__restrict__ w,
-                                const bf16 *__restrict__ state_base,
+                                bf16 *__restrict__ state_base,
                                 const int *__restrict__ group_start,
                                 const int *__restrict__ group_slot,
                                 bf16 *__restrict__ oa, bf16 *__restrict__ ob,
@@ -859,11 +859,10 @@ __global__ void k_conv1d_split3(const bf16 *__restrict__ x, const bf16 *__restri
     // One row block covers every row (T <= TY_CONV_TT), so this thread has done
     // all the reads of its two channels' old state and can advance it itself
     // (k_conv1d_state_update, inlined).
-    bf16 *stw = const_cast<bf16 *>(state_base);
     for (int gg = 0; gg < n_groups; ++gg) {
         const int s0 = group_start[gg];
         const int s1 = (gg + 1 < n_groups) ? group_start[gg + 1] : T;
-        bf16 *st = stw + (size_t)group_slot[gg] * C * (K - 1);
+        bf16 *st = state_base + (size_t)group_slot[gg] * C * (K - 1);
         bf16 n0[8], n1[8];
         for (int j = 0; j < K - 1; ++j) {
             const int r = s1 - (K - 1) + j;
@@ -1010,7 +1009,7 @@ extern "C" int ty_conv1d_split3(const void *x, const void *w, void *state_base,
         TY_CHECK(cudaGetLastError());
         return 0;
     }
-    launch_pdl(k_conv1d_split3, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (const bf16 *)state_base, group_start, group_slot,
+    launch_pdl(k_conv1d_split3, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (const bf16 *)w, (bf16 *)state_base, group_start, group_slot,
         (bf16 *)a, (bf16 *)b, (bf16 *)c, T, d0, d1, d2, K, silu, n_groups, fuse);
     TY_CHECK(cudaGetLastError());
     if (fuse) return 0;

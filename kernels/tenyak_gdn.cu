@@ -1268,12 +1268,10 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
             int sl, r0, nr;
             find_seg(seg, sl, r0, nr);
             const float *src = state + ((size_t)sl * Hv + hv) * Dk * Dv + dv0;
-            float *sv = snap ? snap + (size_t)seg * snap_stride + (size_t)hv * Dk * Dv + dv0 : nullptr;
             for (int idx = tid; idx < Dk * DV_BLK; idx += GDN_BLK) {
                 const int dk = idx / DV_BLK, ee = idx - dk * DV_BLK;
                 const float v = (dv0 + ee < Dv) ? __ldcs(src + (size_t)dk * Dv + ee) : 0.f;
                 ((float *)smem_raw)[idx] = v;
-                if (sv && dv0 + ee < Dv) sv[(size_t)dk * Dv + ee] = v;
             }
             preloaded = true;
         }
@@ -1303,7 +1301,16 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
         // `snap + seg * snap_stride`: the snapshot a rejected draft restores,
         // without a separate copy.
         if (preloaded && wi == (int)blockIdx.x) {
-            // loaded before the wait
+            // state tile was loaded into sST before the PDL wait; write any
+            // global snapshot here, after pdl_wait_launder, to honour the PDL
+            // contract (no global writes before pdl_wait).
+            if (snap) {
+                float *sv = snap + (size_t)seg * snap_stride + (size_t)hv * Dk * Dv + dv0;
+                for (int idx = tid; idx < Dk * DV_BLK; idx += GDN_BLK) {
+                    const int dk = idx / DV_BLK, ee = idx - dk * DV_BLK;
+                    if (dv0 + ee < Dv) sv[(size_t)dk * Dv + ee] = sST[idx];
+                }
+            }
         } else {
             const float *src = state + ((size_t)slotid * Hv + hv) * Dk * Dv + dv0;
             float *sv = snap ? snap + (size_t)seg * snap_stride + (size_t)hv * Dk * Dv + dv0 : nullptr;
@@ -1381,7 +1388,8 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
         __syncthreads();
         float kvsum = 0.f;
         for (int g = 0; g < NGROUPS; ++g) kvsum += sPart[(size_t)g * DV_BLK + e];
-        const float delta = (to_f(vp[e]) - kvsum) * beta;
+        const float vv = (dv0 + e < Dv) ? to_f(vp[e]) : 0.f;
+        const float delta = (vv - kvsum) * beta;
 
         // state update + output read (output uses the post-update state)
         float oacc = 0.f;
