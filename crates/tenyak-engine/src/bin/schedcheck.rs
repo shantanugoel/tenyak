@@ -1053,10 +1053,13 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
 
     // ---- 4b: the budget was lowered under the group, so the prompt itself no
     // longer fits: `admit_forks` must fall back instead of waiting forever ----
-    // `Scheduler::set_kv_budget` below drops the budget strictly under
-    // `kv_fresh(pos)`, the only quantity Trap 2 compares it with, so the
-    // waiting choice can never be forked.  Without `fork_fallback` the group
-    // would keep its `point` forever and `is_idle()` would never become true.
+    // `Engine::set_kv_budget` (through `sc4b.engine_mut()`) drops the budget
+    // strictly under `kv_fresh(pos)`, the only quantity Trap 2 compares it
+    // with, so the waiting choice can never be forked.  Without `fork_fallback`
+    // the outcome depends on `dst`: slot 0 already holds `pos` mapped here, so
+    // `kv_need(0, pos) == 0`, admission walks past the `need > 0` guard and
+    // admits the choice in place past the lowered budget (`unfit == 0`, one
+    // token instead of none); with an unmapped `dst` it would wait forever.
     let mut engine4b = Engine::with_kv_options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16)
         .expect("4b engine");
     let fit4b = engine4b.kv_fresh(pos4);
@@ -1111,7 +1114,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
         bad4b.push(format!("still not idle after {steps4b} steps (admit_forks livelock)"));
     }
     if !sc4b.engine().kv_budget_shrunk() {
-        bad4b.push("kv_budget_shrunk is not set after lowering the budget under a live slot".to_string());
+        bad4b.push("kv_budget_shrunk is not set after lowering the budget below kv_used".to_string());
     }
     let counts4b = sc4b.kv_counts();
     if counts4b.unfit != 1 {
@@ -1172,78 +1175,86 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
     let mut violations4c: Vec<String> = Vec::new();
     let mut bad4c: Vec<String> = Vec::new();
     // the prompt is consumed, choice 1 forks at once onto slot 1, choice 2 waits
-    for _ in 0..4 {
+    // (how many steps that takes depends on the VMM granularity, so drive it by
+    // the geometry rather than a fixed count)
+    let geometry4c = |sc: &Scheduler| sc.running() == 2 && sc.waiting_choices() == 1;
+    let mut setup4c = 0usize;
+    while !geometry4c(&sc4c) && setup4c < 64 {
         sc4c.step().expect("4c setup step");
+        setup4c += 1;
         steps4c += 1;
         geom(&sc4c, &format!("4c after setup step {steps4c}"));
         if let Err(e) = sc4c.check_invariants() {
             violations4c.push(format!("setup step {steps4c}: {e}"));
         }
     }
-    if !(sc4c.running() == 2 && sc4c.waiting_choices() == 1) {
+    let reached4c = geometry4c(&sc4c);
+    if !reached4c {
         bad4c.push(format!(
-            "the geometry is not the intended one (running={}, waiting_choices={})",
+            "the geometry is not the intended one after {setup4c} setup steps (running={}, waiting_choices={})",
             sc4c.running(),
             sc4c.waiting_choices()
         ));
     }
-    // the parent ends without growing slot 0, so slot 0 keeps exactly `fit`
-    sc4c.cancel(ids4c[0]);
-    sc4c.step().expect("4c reap step");
-    steps4c += 1;
-    geom(&sc4c, "4c after the reap step");
-    if let Err(e) = sc4c.check_invariants() {
-        violations4c.push(format!("reap step: {e}"));
-    }
-    let mut run4c = 0usize;
-    while !sc4c.is_idle() && run4c < 64 {
-        sc4c.step().expect("4c step");
-        run4c += 1;
+    if reached4c {
+        // the parent ends without growing slot 0, so slot 0 keeps exactly `fit`
+        sc4c.cancel(ids4c[0]);
+        sc4c.step().expect("4c reap step");
         steps4c += 1;
-        geom(&sc4c, &format!("4c after step {run4c}"));
+        geom(&sc4c, "4c after the reap step");
         if let Err(e) = sc4c.check_invariants() {
-            violations4c.push(format!("step {run4c}: {e}"));
+            violations4c.push(format!("reap step: {e}"));
         }
-    }
-    let done4c = sc4c.take_finished();
-    if !sc4c.is_idle() {
-        bad4c.push(format!("still not idle after {run4c} steps (admit_forks livelock)"));
-    }
-    if sc4c.engine().kv_budget_shrunk() {
-        bad4c.push("kv_budget_shrunk is set".to_string());
-    }
-    let counts4c = sc4c.kv_counts();
-    if counts4c.evictions < 1 {
-        bad4c.push(format!("evictions == {}, not >= 1", counts4c.evictions));
-    }
-    if counts4c.preemptions != 0 {
-        bad4c.push(format!("preemptions == {}", counts4c.preemptions));
-    }
-    if counts4c.unfit != 0 {
-        bad4c.push(format!("unfit == {}", counts4c.unfit));
-    }
-    for &id in &ids4c[1..] {
-        match done4c.iter().find(|(i, _)| *i == id) {
-            Some((_, t)) if t.len() == 2 => {}
-            Some((_, t)) => bad4c.push(format!("request {id} finished with {} tokens, not 2", t.len())),
-            None => bad4c.push(format!("request {id} never finished")),
+        let mut run4c = 0usize;
+        while !sc4c.is_idle() && run4c < 64 {
+            sc4c.step().expect("4c step");
+            run4c += 1;
+            steps4c += 1;
+            geom(&sc4c, &format!("4c after step {run4c}"));
+            if let Err(e) = sc4c.check_invariants() {
+                violations4c.push(format!("step {run4c}: {e}"));
+            }
         }
-    }
-    if let Err(e) = sc4c.check_invariants() {
-        bad4c.push(format!("final check_invariants: {e}"));
-    }
-    for v in &violations4c {
-        bad4c.push(format!("invariant during the run: {v}"));
+        let done4c = sc4c.take_finished();
+        if !sc4c.is_idle() {
+            bad4c.push(format!("still not idle after {run4c} steps (admit_forks livelock)"));
+        }
+        if sc4c.engine().kv_budget_shrunk() {
+            bad4c.push("kv_budget_shrunk is set".to_string());
+        }
+        let counts4c = sc4c.kv_counts();
+        if counts4c.evictions < 1 {
+            bad4c.push(format!("evictions == {}, not >= 1", counts4c.evictions));
+        }
+        if counts4c.preemptions != 0 {
+            bad4c.push(format!("preemptions == {}", counts4c.preemptions));
+        }
+        if counts4c.unfit != 0 {
+            bad4c.push(format!("unfit == {}", counts4c.unfit));
+        }
+        for &id in &ids4c[1..] {
+            match done4c.iter().find(|(i, _)| *i == id) {
+                Some((_, t)) if t.len() == 2 => {}
+                Some((_, t)) => bad4c.push(format!("request {id} finished with {} tokens, not 2", t.len())),
+                None => bad4c.push(format!("request {id} never finished")),
+            }
+        }
+        if let Err(e) = sc4c.check_invariants() {
+            bad4c.push(format!("final check_invariants: {e}"));
+        }
+        for v in &violations4c {
+            bad4c.push(format!("invariant during the run: {v}"));
+        }
+        if bad4c.is_empty() {
+            println!(
+                "invariants: a sibling idle slot is evicted to start a waiting choice: pos={pos4}, budget={:.1} MiB, idle in {steps4c} steps, {} evictions, 0 preemptions (ok)",
+                budget4c as f64 / 1048576.0,
+                counts4c.evictions
+            );
+        }
     }
     for b in &bad4c {
         fail!("4c: {b}");
-    }
-    if bad4c.is_empty() {
-        println!(
-            "invariants: a sibling idle slot is evicted to start a waiting choice: pos={pos4}, budget={:.1} MiB, idle in {steps4c} steps, {} evictions, 0 preemptions (ok)",
-            budget4c as f64 / 1048576.0,
-            counts4c.evictions
-        );
     }
     drop(sc4c);
 
