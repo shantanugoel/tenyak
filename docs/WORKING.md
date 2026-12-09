@@ -245,7 +245,7 @@ accept lengths came out ~1 token/step too high.
 
 | variable | default | effect |
 |---|---|---|
-| `TENYAK_SPEC_K` | 1 | MTP draft length in the scheduler; 0 = speculation off (MTP or DFlash2), max 7 |
+| `TENYAK_SPEC_K` | 2 | single-stream MTP draft length in the scheduler (`1207` MTP head); 0 = speculation off (MTP or DFlash2), max 7 |
 | `TENYAK_DFLASH_FP8` | off | `1` quantises the DFlash2 drafter and its 64k `lm_head` draft slice to FP8 and routes them through `k_skinny_fp8`. Measured 20.70 → 19.06 ms/token (8.0%) at 1 stream, acceptance unchanged, **token-identical** — only proposal quality changes, target verification stays exact. Requires `TENYAK_DFLASH` |
 | `TENYAK_MTP` | auto | force the MTP head on (`1`/`true`) or off (`0`/`false`). Unset, the head loads unless `TENYAK_DFLASH` is set, in which case it is skipped (3.5 GiB saved). Set it for A/B measurement |
 | `TENYAK_CUDA_BLOCK` | off | `1` uses blocking stream sync instead of the default spin-wait. Measured ~2% slower, so the spin default stands |

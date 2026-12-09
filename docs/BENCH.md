@@ -1528,10 +1528,34 @@ in every row):
 
 | history | avg entry on disk | turn 1 cold TTFT | RAM store turn 2 TTFT | `O_DIRECT` disk-only turn 2 TTFT (0 GiB RAM) | disk vs RAM delta | vs cold | `mincore` cached pages |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4k (`4096`) | 278 MiB | 1,020 ms | 304 ms (8 GiB RAM) | **360 ms** (338–393) | +56 ms | 2.8× | 0 / 570,080 |
-| 8k (`8192`) | 369 MiB | 1,773 ms | 332 ms (8 GiB RAM) | **396 ms** (382–406) | +64 ms | 4.5× | 0 / 756,029 |
-| 32k (`32768`) | 882 MiB | 6,547 ms | 355 ms (8 GiB RAM) | **515 ms** (488–559) | +160 ms | 12.7× | 0 / 1,807,033 |
-| 64k (`65536`) | 1,624 MiB | 13,387 ms | 364 ms (12 GiB RAM) | **689 ms** (675–703) | +325 ms | 19.4× | 0 / 3,326,571 |
+| **BF16** 4k (`4096`) | 278 MiB | 1,020 ms | 304 ms (8 GiB RAM) | **360 ms** (338–393) | +56 ms | 2.8× | 0 / 570,080 |
+| **BF16** 8k (`8192`) | 369 MiB | 1,773 ms | 332 ms (8 GiB RAM) | **396 ms** (382–406) | +64 ms | 4.5× | 0 / 756,029 |
+| **BF16** 32k (`32768`) | 882 MiB | 6,547 ms | 355 ms (8 GiB RAM) | **515 ms** (488–559) | +160 ms | 12.7× | 0 / 1,807,033 |
+| **BF16** 64k (`65536`) | 1,624 MiB | 13,387 ms | 364 ms (12 GiB RAM) | **689 ms** (675–703) | +325 ms | 19.4× | 0 / 3,326,571 |
+| **FP8** 4k (`4096`) | 271 MiB | 936 ms | 224 ms (8 GiB RAM) | **278 ms** (251–305) | +54 ms | 3.4× | 0 / 554,293 |
+| **FP8** 8k (`8192`) | 369 MiB | 1,671 ms | 231 ms (8 GiB RAM) | **306 ms** (296–319) | +75 ms | 5.5× | 0 / 756,062 |
+| **FP8** 32k (`32768`) | 875 MiB | 6,516 ms | 257 ms (8 GiB RAM) | **415 ms** (404–430) | +158 ms | 15.7× | 0 / 1,791,059 |
+| **FP8** 64k (`65536`) | 1,624 MiB | 13,339 ms | 270 ms (12 GiB RAM) | **591 ms** (575–608) | +321 ms | 22.6× | 0 / 3,326,230 |
+
+### `v0.7.0` BF16 vs FP8 full sweep (2026-12-09, `tools/gpu --exclusive`)
+
+Fresh apples-to-apples sweep across both checkpoints on `v0.7.0` (`4c6784c`),
+summarised in `README.md`:
+
+| metric | BF16 | FP8 |
+|---|---:|---:|
+| `multibench` 1x plain / MTP (`1207` k=2) / DFlash2 / DFlash2-FP8 (tok/s) | 31.92 / 43.68 / 47.22 / 48.52 | **36.75 / 56.66 / 64.38 / 67.27** |
+| `multibench` 1x code plain / MTP `k=1 / 2 / 3 / 4` (tok/s, `1207` head) | 30.78 / 45.29 / 50.72 / **55.81** / 54.54 | 36.77 / 54.67 / 67.88 / 71.07 / **72.28** |
+| `multibench` 1x code DFlash2 / DFlash2-FP8 (tok/s) | 64.36 / **66.20** | 86.82 / **90.66** |
+| `multibench` 4x plain / MTP (`1207` k=1) / DFlash2 (tok/s total) | 68.40 / 76.39 / 82.39 | **92.62 / 101.92 / 105.61** |
+| `ctxbench` 1x plain decode 8k / 64k / 128k / 256k (ms/tok) | 31.97 / 32.99 / 34.22 / 35.91 | **27.66 / 28.58 / 29.80 / 31.42** |
+| `ctxbench` 1x plain decode 8k / 64k / 128k / 256k (tok/s) | 31.3 / 30.3 / 29.2 / 27.9 | **36.2 / 35.0 / 33.6 / 31.8** |
+| `ctxbench` prefill 8k / 64k (tok/s, pass 2) | 5,335 / 5,265 | **5,419** / 5,201 |
+| `multibench` 32x 4k pooled KV `--kv-cache-gb 8` (tok/s, 6.74 GiB peak) | 108.10 | **133.93** |
+| `prefixbench` in-slot turn-2 TTFT 8k / 32k / 64k (ms) | 300 / 335 / 302 | **213 / 231 / 213** |
+| `prefixbench` shared system prompt 16k / 64k (ms) | 331 / 323 | **235 / 236** |
+| `forkcheck --bench` `n=4` all-4 TTFT 4k / 16k (ms) | 896 / 2,959 | **817** / 2,988 |
+| boot cold first-tok / fully resident / warm `tenyak-hold` first-tok (s) | 2.48 / 8.19 / 0.84 | **2.45 / 5.26 / 0.67** |
 
 Disk-only turn-2 TTFT includes both the 256-token new-message prefill (~290 ms)
 and restoring only the matched point's running state (61.6 MiB) plus KV rows up

@@ -10,35 +10,51 @@ to run models the way I want on my own machine.*
 | model | weights | notes |
 |---|---|---|
 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | BF16, no quantisation | text, images, video; built-in MTP head; optional [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter |
-| [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | FP8 E4M3 routed experts and n-gram table (128×128 block scales), the rest BF16 | everything the BF16 model has; 37 GiB resident instead of 67.7, decode ~15% faster |
+| [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | FP8 E4M3 routed experts and n-gram table (128×128 block scales), the rest BF16 | everything the BF16 model has; 37.0 GiB resident instead of 67.7, decode 15–37% faster depending on drafter and concurrency |
 
 More models will follow.
 
 ## Performance
 
-Qwen4-35B-A3B on a DGX Spark, one stream unless it says otherwise
-([`docs/BENCH.md`](docs/BENCH.md) has every number and how it was taken):
+Qwen4-35B-A3B on a DGX Spark (GB10), measured on `v0.7.0` under `tools/gpu --exclusive`
+([`docs/BENCH.md`](docs/BENCH.md) has every command, spread, and long-context profile):
 
-| | BF16 | FP8 |
+### Core throughput & footprint
+
+| metric (config) | BF16 | FP8 |
 |---|---|---|
-| decode, plain → MTP → DFlash2 (chat) | 31.6 → 42.7 → 46.7 tok/s | **36.8 → 51.9 → 64.0 tok/s** |
-| 4 concurrent chat streams, plain → MTP → DFlash2 | 68.2 → 77.4 → 81.2 tok/s total | **92.7 → 103.4 → 103.5 tok/s** total |
-| prefill, 8k context | 5,385 tok/s | 5,512 tok/s |
-| resident weights | 67.7 GiB | **37.0 GiB** |
-| cold start to fully resident / warm start (`tenyak-hold`) | 8.1 / 1.5 s | **5.1 / 1.1 s** |
+| **1-stream decode** (prose, `plain → MTP k=2 → DFlash2`) | 31.9 → 43.7 → 47.2 tok/s *(48.5 w/ FP8 drafter)* | **36.8 → 56.7 → 64.4 tok/s** *(**67.3** w/ FP8 drafter)* |
+| **1-stream code, built-in MTP** (`1207` head, `k=2` / best `k`) | 50.7 / **55.8** tok/s (`k=3`) | **67.9 / 72.3** tok/s (`k=4`) |
+| **4-stream decode** (chat, `plain → MTP → DFlash2`) | 68.4 → 76.4 → 82.4 tok/s total | **92.6 → 101.9 → 105.6 tok/s** total |
+| **Long-context 1-stream decode** (plain, `8k → 64k → 128k → 256k`) | 31.3 → 30.3 → 29.2 → 27.9 tok/s | **36.2 → 35.0 → 33.6 → 31.8 tok/s** |
+| **32-stream pooled KV** (`--kv-cache-gb 8`, 4k chats, 6.74 GiB peak) | 108.1 tok/s total | **133.9 tok/s** total |
+| **Prefill** (`8k / 64k` context) | 5,335 / 5,265 tok/s | **5,419** / 5,201 tok/s |
+| **Resident weights** (+ page-cache n-gram table) | 67.7 GiB (+ 38.2 GiB) | **37.0 GiB** (+ 19.1 GiB) |
+| **Boot** (cold fully resident / warm `tenyak-hold` first token) | 8.19 s / 0.84 s | **5.26 s / 0.67 s** |
 
-| serving | |
-|---|---|
-| next chat turn (prefix cache), 8k / 32k / 64k of history | **0.30 / 0.33 / 0.30 s** to first token (1.6 / 6.0 / 13.1 s without) |
-| new conversation sharing a 16k / 64k system prompt | **0.32 s** to first token (3.3 / 13.3 s without) |
-| `n: 4` on a 16k prompt | **2.92 s** to all four first tokens (four requests: 11.6 s) |
-| 32 concurrent 4k chats, `--kv-cache-gb 8` | **122 tok/s** total, 6.7 GiB of state at peak (4 slots × 128k reserve 11.6 GiB) |
-| decode alongside a 31k prefill (`TENYAK_DECODE_STEPS=2`, the default) | **8.4 tok/s** (2.5 tok/s in v0.4.0) |
+### Real-world serving (prefix cache, `O_DIRECT` NVMe disk store & fork)
+
+| serving scenario (TTFT incl. +256 new tokens on turn 2) | BF16 | FP8 | cold (no cache) |
+|---|---|---|---|
+| **Next chat turn, in-slot** (`8k / 32k / 64k`) | 0.30 / 0.34 / 0.30 s | **0.21 / 0.23 / 0.21 s** | 1.6 / 6.6 / 13.4 s |
+| **Next turn, RAM prefix store** (`4k / 8k / 32k / 64k`, 6 convs / 4 slots) | 0.30 / 0.33 / 0.36 / 0.36 s | **0.22 / 0.23 / 0.26 / 0.27 s** | 0.9 / 1.7 / 6.5 / 13.3 s |
+| **Next turn, `O_DIRECT` NVMe disk store** (0 GiB RAM, `4k / 8k / 32k / 64k`) | 0.36 / 0.40 / 0.52 / 0.69 s | **0.28 / 0.31 / 0.42 / 0.59 s** | 0.9 / 1.7 / 6.5 / 13.3 s (**22.6×** at 64k) |
+| **Shared system prompt** (`16k / 64k`, copied across slots) | 0.33 / 0.32 s | **0.24 / 0.24 s** | 3.3 / 13.4 s |
+| **`n: 4` fork** (`4k / 16k` prompt, all 4 first tokens) | 0.90 / 2.96 s | **0.82** / 2.99 s | 2.8 / 11.9 s (4 separate reqs) |
+| **Decode alongside a 31k prefill** (`TENYAK_DECODE_STEPS=2`, default) | 8.4 tok/s *(2.5 in v0.4)* | — | — |
+
+### Recommended presets
+
+- **Solo interactive fastest (~67 tok/s prose, ~72 tok/s code):** FP8 checkpoint + `TENYAK_DFLASH=models/dflash2 TENYAK_DFLASH_FP8=1` (or built-in `1207` MTP head with `TENYAK_SPEC_K=4` for code, zero extra drafter).
+- **Daily multi-agent / coding server (~106 tok/s @ 4 slots, 512k ctx on FP8, survives restarts):** FP8 checkpoint + `TENYAK_DFLASH=models/dflash2` + `--slots 4 --max-len 524288 --prefix-store-dir ~/.cache/tenyak/prefix-store --prefix-store-gb 128` (0 GiB RAM store arena; `mincore` 0 page-cache pages). *(BF16 fits 4×128k with BF16 KV, or 4×512k with `--kv-cache-dtype fp8`.)*
+- **High-concurrency shared server (~134 tok/s @ 32 slots):** FP8 checkpoint + `--slots 32 --max-len 131072 --kv-cache-gb 8 --prefix-checkpoints 1`.
+- **Unquantised reference:** BF16 checkpoint (`models/qwen4-35b-a3b`).
 
 Speculative decoding (MTP, DFlash2) is exact: output is token-for-token
 identical to plain decoding, for any number of concurrent requests. The FP8
 checkpoint's expert kernels are bit-identical to the BF16 ones run on the
-dequantised weights.
+dequantised weights (and measure 1.23× BF16's own chunk-size noise floor on the
+KLD gate).
 
 ## Run it
 
@@ -85,8 +101,11 @@ afterwards maps them in about a second.
   llama.cpp-style per-request `timings` (plus `draft_rounds`, `intake_ms`,
   `queue_ms` and `ttft_ms`), with the reasoning tokens in
   `usage.completion_tokens_details.reasoning_tokens`.
-- **Memory:** prefix caching across turns, conversations and slots; an
-  optional shared KV budget for many concurrent requests; fp8 / nvfp4 KV cache.
+- **Memory:** prefix caching across turns, conversations and slots, with an
+  optional RAM store (`--prefix-cache-gb`) and strict `O_DIRECT` NVMe disk
+  spill tier (`--prefix-store-dir`, zero page-cache footprint, survives
+  restarts); shared KV budget (`--kv-cache-gb`) for many concurrent requests;
+  fp8 / nvfp4 KV cache.
 - **Operations:** API key, CORS, bounded queue, request timeouts, graceful
   shutdown.
 

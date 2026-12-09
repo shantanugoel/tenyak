@@ -619,13 +619,14 @@ fn tenyak_engine_draft_env() -> Option<usize> {
 pub const SPEC_MAX_K: usize = 7;
 
 /// The default draft length: `TENYAK_SPEC_K` (0 turns speculative decoding
-/// off), else 1 — at k = 1 the head's draft is accepted ~75-80% of the time on
-/// prose and a two-row verify costs ~1.3 one-row steps.
+/// off), else 2 — tuned for the Dec 7 (`1207`) Qwen4-35B-A3B MTP head, where
+/// `k = 2` beats `k = 1` on both prose (+2% BF16, +11% FP8) and code (+12%
+/// BF16, +24% FP8) while multi-sequence steps still use `spec_mtp_multi_k(n)`.
 pub fn default_spec_k() -> usize {
     std::env::var("TENYAK_SPEC_K")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1)
+        .unwrap_or(2)
         .min(SPEC_MAX_K)
 }
 

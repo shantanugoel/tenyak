@@ -135,7 +135,7 @@ Video needs `ffmpeg` on `PATH`.
 | variable | default | what it does |
 |---|---|---|
 | `TENYAK_DFLASH=DIR` | off | use the [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter instead of the MTP head (faster, still exact) |
-| `TENYAK_SPEC_K=N` | 1 | MTP draft length; `0` turns speculation off |
+| `TENYAK_SPEC_K=N` | 2 | single-stream MTP draft length (`1207` MTP head); `0` turns speculation off |
 | `TENYAK_SPEC_MULTI=0` | on | speculate only when one request is decoding |
 | `TENYAK_DECODE_STEPS=N` | 2 | steps of the decoding requests alone between steps that carry prefill rows, while both kinds are live; `0` puts the decoders back into the prefill steps (one token per ~0.4 s step). Higher favours decode over time to first token |
 | `TENYAK_HOLD=0` | on | ignore a running `tenyak-hold` |
