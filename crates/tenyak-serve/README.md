@@ -154,8 +154,11 @@ true`, a `logit_bias` id outside the vocabulary or bias outside [-100, 100],
 `max_tokens: 0` without `echo` or `prompt_logprobs`, a
 `response_format` type other than `text` / `json_object` / `json_schema`, a
 schema the grammar compiler cannot handle, `suffix`, `ignore_eos:
-true`, `mm_processor_kwargs.do_sample_frames: false`, and a `max_tokens` above
-the server's limit or the context.  Their no-op values are accepted.
+true`, `mm_processor_kwargs.do_sample_frames: false`, a `max_tokens` above
+`--max-max-tokens`, and a prompt that fills `--max-len` or leaves fewer than
+64 tokens of room for an over-budget `max_tokens` (`context_length_exceeded`;
+when at least 64 tokens remain, `max_tokens` is clamped to the remaining room
+and finishes with `finish_reason: "length"`).  Their no-op values are accepted.
 
 ### Anthropic Messages and OpenAI Responses
 

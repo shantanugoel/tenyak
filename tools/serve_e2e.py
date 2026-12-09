@@ -1872,7 +1872,7 @@ def run_robustness(args):
     for label, fn in [("queue", run_queue), ("queue-control", run_queue_control), ("timeout", run_timeout),
                       ("timeout-queued", run_timeout_queued), ("shutdown", run_shutdown),
                       ("shutdown-twice", run_shutdown_twice), ("cors-any", run_cors_any), ("n", run_n_robust),
-                      ("store", run_store), ("store-off", run_store_off)]:
+                      ("clamp", run_clamp), ("store", run_store), ("store-off", run_store_off)]:
         extra = {"queue": ["--slots", "1", "--max-queue", "1",
                            "--cors-origin", "http://ok.example,http://two.example", "--cors-origin", "http://three.example"],
                  "queue-control": ["--slots", "1"],
@@ -1882,6 +1882,7 @@ def run_robustness(args):
                  "shutdown-twice": ["--slots", "1", "--shutdown-grace", "30"],
                  "cors-any": ["--slots", "1", "--cors-origin", "*"],
                  "n": ["--slots", "2", "--request-timeout", "4", "--shutdown-grace", "1"],
+                 "clamp": ["--slots", "1", "--max-len", "512"],
                  "store": ["--slots", "2", "--prefix-cache-gb", "0.25"],
                  "store-off": ["--slots", "2"]}[label]
         proc, base = start_server(args, extra, label)
@@ -2326,6 +2327,47 @@ def run_n_robust(base, proc):
     except subprocess.TimeoutExpired:
         code = None
     check("n: shutdown: the process exits 0", code == 0, f"exit {code}, {time.time() - t_sig:.2f} s after SIGTERM")
+
+
+def run_clamp(base, _proc):
+    """Issue #46: prompt + max_tokens > --max-len clamps when room >= 64,
+    refuses with context_length_exceeded when room < 64 or prompt fills context."""
+    _, tok = call(base, "/tokenize", {"prompt": "a"})
+    max_len = tok["max_model_len"]
+    # 1. room >= 64: clamp to room, return 200 with finish_reason "length"
+    room = 72
+    s, r = call(base, "/v1/completions", {"prompt": [65] * (max_len - room), "max_tokens": 200, **FORCE_A})
+    check("clamp: completions with prompt + max_tokens > max_len and room >= 64 returns 200, room tokens, finish length",
+          s == 200 and r["usage"]["completion_tokens"] == room and r["choices"][0]["finish_reason"] == "length",
+          f"{s} {r if s != 200 else (r['usage'], r['choices'][0]['finish_reason'])}")
+    # Same on /v1/chat/completions (byte-level tiny tokenizer: 1 ASCII byte = 1 token)
+    _, base_chat = call(base, "/tokenize", {"messages": user("")})
+    pad = max_len - room - base_chat["count"]
+    s, r = call(base, "/v1/chat/completions", {"messages": user("a" * pad), "max_tokens": 200, **FORCE_A})
+    check("clamp: chat with prompt + max_tokens > max_len and room >= 64 returns 200, room tokens, finish length",
+          s == 200 and r["usage"]["completion_tokens"] == room and r["choices"][0]["finish_reason"] == "length",
+          f"{s} {r if s != 200 else (r['usage'], r['choices'][0]['finish_reason'])}")
+    # 2. room < 64 and over-budget: 400 with context_length_exceeded
+    s, _, r = raw(base, "POST", "/v1/completions", {"prompt": [65] * (max_len - 32), "max_tokens": 200})
+    check("clamp: room < 64 with over-budget max_tokens returns 400 context_length_exceeded",
+          s == 400 and isinstance(r, dict) and r["error"]["code"] == "context_length_exceeded"
+          and "exceeds the context window" in r["error"]["message"], f"{s} {r}")
+    # Anthropic /v1/messages strips code; message itself must remain classifiable
+    pad_small = max_len - 32 - base_chat["count"]
+    s, _, r = anth(base, "/v1/messages", {"messages": user("a" * pad_small), "max_tokens": 200})
+    check("clamp: /v1/messages refusal carries an overflow phrase in error.message",
+          s == 400 and anth_error(r, "invalid_request_error")
+          and "exceeds the context window" in r["error"]["message"], f"{s} {r}")
+    # 3. room < 64 but asked <= room: fits, returns 200
+    s, r = call(base, "/v1/completions", {"prompt": [65] * (max_len - 32), "max_tokens": 4, **FORCE_A})
+    check("clamp: room < 64 with max_tokens <= room still succeeds",
+          s == 200 and r["usage"]["completion_tokens"] == 4, f"{s} {r}")
+    # 4. prompt fills context: 400 with existing message + context_length_exceeded
+    s, _, r = raw(base, "POST", "/v1/completions", {"prompt": [65] * max_len, "max_tokens": 1})
+    check("clamp: prompt filling context returns 400 with context_length_exceeded and overflow phrase",
+          s == 400 and isinstance(r, dict) and r["error"]["code"] == "context_length_exceeded"
+          and "fills this server's context" in r["error"]["message"]
+          and "exceeds the context window" in r["error"]["message"], f"{s} {r}")
 
 
 if __name__ == "__main__":

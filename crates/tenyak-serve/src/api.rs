@@ -574,7 +574,7 @@ impl Api {
         let lp = parsed.logprob_ask().map_err(bad)?;
         let logit_bias = parse_logit_bias(&parsed.logit_bias, self.vocab).map_err(bad)?;
         let asked = parsed.max_completion_tokens.or(parsed.max_tokens);
-        let max_new = self.max_new_tokens(asked, tokens.len(), lp.prompt.is_some()).map_err(bad)?;
+        let max_new = self.max_new_tokens(asked, tokens.len(), lp.prompt.is_some())?;
         let min_tokens = parsed.sampling.min_tokens(max_new).map_err(bad)?;
         parsed.prompt_tokens = tokens.len();
         parsed.thinking_opened = thinking_opened;
@@ -811,7 +811,7 @@ impl Api {
         for tokens in &prompts {
             let max_new = match self.max_new_tokens(parsed.max_tokens, tokens.len(), allow_zero) {
                 Ok(v) => v,
-                Err(e) => return conn.send(&error(400, "invalid_request_error", &e)),
+                Err(r) => return conn.send(&r),
             };
             let min_tokens = match parsed.sampling.min_tokens(max_new) {
                 Ok(v) => v,
@@ -2006,42 +2006,19 @@ impl Api {
     /// The completion budget for a request of `prompt` tokens.
     ///
     /// Without `max_tokens` a request may fill the context (or the server's
-    /// `--default-max-tokens`, if set).  A request that asks for more than the
-    /// context or the server's limit is refused rather than silently clamped:
-    /// a client that asked for 4096 and got 64 without being told has a bug it
-    /// cannot see.
+    /// `--default-max-tokens`, if set).  When `prompt + max_tokens` exceeds
+    /// `--max-len`, `max_tokens` is treated as an output upper bound and
+    /// clamped to the remaining context room (finishing with
+    /// `finish_reason: "length"`), as long as at least `MIN_CLAMP_ROOM`
+    /// tokens remain.  When the prompt fills the context or leaves fewer than
+    /// `MIN_CLAMP_ROOM` tokens for an over-budget request, it is refused with
+    /// `context_length_exceeded`.  `--max-max-tokens`, when set, still refuses
+    /// any larger `max_tokens` before clamping.
     ///
     /// `max_tokens: 0` is allowed only for a request that wants the prompt's
     /// logprobs (`allow_zero`): lm-eval-harness's loglikelihood pattern.
-    fn max_new_tokens(&self, asked: Option<usize>, prompt: usize, allow_zero: bool) -> Result<usize, String> {
-        let room = self.max_len.saturating_sub(prompt);
-        if room == 0 {
-            return Err(format!(
-                "the prompt is {prompt} tokens, which fills this server's context of {} \
-                 (raise --max-len)",
-                self.max_len
-            ));
-        }
-        let n = match asked {
-            Some(n) => n,
-            None => self.default_max_tokens.map_or(room, |d| d.min(room)),
-        };
-        if n == 0 && !allow_zero {
-            return Err("max_tokens must be at least 1 (0 only with echo or prompt_logprobs)".into());
-        }
-        if let Some(limit) = self.max_max_tokens {
-            if n > limit {
-                return Err(format!("max_tokens {n} is above this server's limit of {limit}"));
-            }
-        }
-        if n > room {
-            return Err(format!(
-                "the prompt is {prompt} tokens and {n} more were asked for, which does not fit \
-                 in this server's context of {} (ask for at most {room}, or raise --max-len)",
-                self.max_len
-            ));
-        }
-        Ok(n)
+    fn max_new_tokens(&self, asked: Option<usize>, prompt: usize, allow_zero: bool) -> Result<usize, Response> {
+        resolve_max_new_tokens(self.max_len, self.default_max_tokens, self.max_max_tokens, asked, prompt, allow_zero)
     }
 
     /// A completions `prompt`: one prompt, or a list of them (strings or
@@ -2857,7 +2834,78 @@ fn usage(prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize, r
     })
 }
 
+/// Minimum remaining context room required to clamp an over-budget
+/// `max_tokens`.  Below this floor, clamping would silently produce a tiny
+/// stub completion, so the request is refused with `context_length_exceeded`.
+const MIN_CLAMP_ROOM: usize = 64;
+
+fn resolve_max_new_tokens(
+    max_len: usize,
+    default_max_tokens: Option<usize>,
+    max_max_tokens: Option<usize>,
+    asked: Option<usize>,
+    prompt: usize,
+    allow_zero: bool,
+) -> Result<usize, Response> {
+    let room = max_len.saturating_sub(prompt);
+    if room == 0 {
+        return Err(error_with_code(
+            400,
+            "invalid_request_error",
+            "context_length_exceeded",
+            &format!(
+                "the prompt is {prompt} tokens, which fills this server's context of {max_len} \
+                 (exceeds the context window; raise --max-len)"
+            ),
+        ));
+    }
+    let n = match asked {
+        Some(n) => n,
+        None => default_max_tokens.map_or(room, |d| d.min(room)),
+    };
+    if n == 0 && !allow_zero {
+        return Err(error(
+            400,
+            "invalid_request_error",
+            "max_tokens must be at least 1 (0 only with echo or prompt_logprobs)",
+        ));
+    }
+    if let Some(limit) = max_max_tokens {
+        if n > limit {
+            return Err(error(
+                400,
+                "invalid_request_error",
+                &format!("max_tokens {n} is above this server's limit of {limit}"),
+            ));
+        }
+    }
+    if n > room {
+        if room < MIN_CLAMP_ROOM {
+            return Err(error_with_code(
+                400,
+                "invalid_request_error",
+                "context_length_exceeded",
+                &format!(
+                    "the prompt is {prompt} tokens and {n} more were asked for, which exceeds \
+                     the context window of {max_len} (only {room} tokens of room left, below the \
+                     {MIN_CLAMP_ROOM}-token floor; ask for at most {room}, or raise --max-len)"
+                ),
+            ));
+        }
+        return Ok(room);
+    }
+    Ok(n)
+}
+
 pub fn error(status: u16, kind: &str, message: &str) -> Response {
+    error_json(status, kind, Value::Null, message)
+}
+
+pub fn error_with_code(status: u16, kind: &str, code: &str, message: &str) -> Response {
+    error_json(status, kind, Value::String(code.into()), message)
+}
+
+fn error_json(status: u16, kind: &str, code: Value, message: &str) -> Response {
     Response::json(
         status,
         &json!({
@@ -2865,7 +2913,7 @@ pub fn error(status: u16, kind: &str, message: &str) -> Response {
                 "message": message,
                 "type": kind,
                 "param": Value::Null,
-                "code": Value::Null,
+                "code": code,
             }
         }),
     )
@@ -3006,5 +3054,61 @@ mod tests {
         assert_eq!(parse_effort("XHIGH").unwrap(), ReasoningEffort::XHigh);
         assert_eq!(parse_effort("none").unwrap(), ReasoningEffort::Off);
         assert!(parse_effort("").is_err());
+    }
+
+    #[test]
+    fn max_new_tokens_clamp_and_refusals() {
+        let err_json = |r: Response| -> (u16, Value) {
+            (r.status, serde_json::from_slice(&r.body).unwrap())
+        };
+
+        // Clamps when prompt + asked > max_len and room >= MIN_CLAMP_ROOM.
+        assert_eq!(resolve_max_new_tokens(1024, None, None, Some(512), 900, false).unwrap(), 124);
+        assert_eq!(resolve_max_new_tokens(1024, None, None, Some(512), 1024 - MIN_CLAMP_ROOM, false).unwrap(), MIN_CLAMP_ROOM);
+        // Even asked > max_len clamps when --max-max-tokens is unset and room >= floor.
+        assert_eq!(resolve_max_new_tokens(1024, None, None, Some(4096), 200, false).unwrap(), 824);
+
+        // Refuses when prompt + asked > max_len and room < MIN_CLAMP_ROOM.
+        let (st, v) = err_json(resolve_max_new_tokens(1024, None, None, Some(512), 1024 - MIN_CLAMP_ROOM + 1, false).unwrap_err());
+        assert_eq!(st, 400);
+        assert_eq!(v["error"]["code"], "context_length_exceeded");
+        assert!(v["error"]["message"].as_str().unwrap().contains("exceeds the context window"));
+
+        // Fits without clamping even when room < MIN_CLAMP_ROOM.
+        assert_eq!(resolve_max_new_tokens(1024, None, None, Some(16), 992, false).unwrap(), 16);
+
+        // Prompt alone fills or exceeds context: 400 with context_length_exceeded.
+        for prompt in [1024, 1500] {
+            let (st, v) = err_json(resolve_max_new_tokens(1024, None, None, Some(1), prompt, false).unwrap_err());
+            assert_eq!(st, 400);
+            assert_eq!(v["error"]["code"], "context_length_exceeded");
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains("fills this server's context"));
+            assert!(msg.contains("exceeds the context window"));
+        }
+
+        // --max-max-tokens still overrides clamping.
+        let (st, v) = err_json(resolve_max_new_tokens(1024, None, Some(256), Some(512), 100, false).unwrap_err());
+        assert_eq!(st, 400);
+        assert_eq!(v["error"]["code"], Value::Null);
+        assert!(v["error"]["message"].as_str().unwrap().contains("above this server's limit"));
+
+        // Under --max-max-tokens, clamping still works when asked <= limit and room >= floor.
+        assert_eq!(resolve_max_new_tokens(1024, None, Some(256), Some(200), 900, false).unwrap(), 124);
+
+        // max_tokens: 0 requires allow_zero, and room == 0 is still refused even with allow_zero.
+        assert_eq!(resolve_max_new_tokens(1024, None, None, Some(0), 100, false).unwrap_err().status, 400);
+        assert_eq!(resolve_max_new_tokens(1024, None, None, Some(0), 100, true).unwrap(), 0);
+        assert_eq!(resolve_max_new_tokens(1024, None, None, Some(0), 1024, true).unwrap_err().status, 400);
+
+        // Omitted max_tokens uses room or default_max_tokens.min(room) (including room < floor).
+        assert_eq!(resolve_max_new_tokens(1024, None, None, None, 900, false).unwrap(), 124);
+        assert_eq!(resolve_max_new_tokens(1024, None, None, None, 992, false).unwrap(), 32);
+        assert_eq!(resolve_max_new_tokens(1024, Some(200), None, None, 900, false).unwrap(), 124);
+        assert_eq!(resolve_max_new_tokens(1024, Some(50), None, None, 900, false).unwrap(), 50);
+
+        // Small max_len (< MIN_CLAMP_ROOM): fitting requests succeed, over-budget refuses cleanly.
+        assert_eq!(resolve_max_new_tokens(32, None, None, Some(10), 20, false).unwrap(), 10);
+        assert_eq!(resolve_max_new_tokens(32, None, None, Some(20), 20, false).unwrap_err().status, 400);
     }
 }
