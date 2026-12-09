@@ -311,7 +311,6 @@ dependencies = [
  "libc",
  "tenyak-cuda",
  "tenyak-model",
- "tenyak-tokenizer",
 ]
 
 [[package]]

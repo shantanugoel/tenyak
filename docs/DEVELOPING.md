@@ -69,14 +69,6 @@ cannot find before starting (see "Where data lives" below).
 outputs from another torch/transformers build will not match bit for bit.
 Back it up rather than rebuild it.
 
-The older per-suite runner still works:
-
-```bash
-tools/baseline fast     # tiny-model checks, ~1 min
-tools/baseline real     # needs the 67.7 GiB checkpoint, ~3 min
-tools/baseline all
-```
-
 The bar that must not regress:
 
 | check | result |
@@ -84,7 +76,7 @@ The bar that must not regress:
 | `opstest` | 20 checks, 0 failed |
 | `pletest` | all PLE checks passed |
 | `stagecheck` | passed |
-| `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
+| `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1862 tensors, 3 error paths rejected |
 | `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
 | `forwardcheck` tiny, un-injected | 68/68 |
 | `forwardcheck` real 40-layer, un-injected | 653/653 |
@@ -109,7 +101,7 @@ The bar that must not regress:
 | `moefp8check` | PASS: decode (T 1..16) and grouped (T 17..4096) FP8 expert kernels bitwise equal to the BF16 kernels on `fp8_dequant` weights, `fp8_dequant` equal to a host `bf16(e4m3(q)·s)`, deterministic, 4 negative controls (one block scale ×1.01) detected |
 | `storecheck models/qwen4-35b-a3b-fp8` | PASS: fused expert tensors and scales byte-equal to their pieces, 2-expert slices, FP8 n-gram rows equal `bf16(e4m3(q)·scale)` |
 | `decodecheck` | 414 checks, **3 known failures** |
-| `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
+| `cargo test -p tenyak-tokenizer` | 13 unit + 7 crosscheck + 1 doc-test |
 | `grammarcheck` | 8 grammars (JSON schemas, `json_object`, forced / named / strict tool calls) accept a valid response and reject a corrupted one where it diverges; 3 bad schemas refused |
 | `structcheck` real (+ `TENYAK_DFLASH`) | 4 grammar-constrained requests (4 slots, started together): MTP default and k=3 / DFlash2 token-identical to plain, outputs valid; stale-mask control differs |
 | `logprobcheck` tiny / real (+ `TENYAK_DFLASH --spec-only`) | prompt logprobs through the scheduler equal an f64 log-softmax of the engine's own logits (max \|Δ\| 1.1e-6, ranks and top-5 identical; one-row-off control fails) and HF's within 2·max\|Δlogit\| (real seq48 / seq301: max \|Δlogprob\| 2.41 / 1.81, mean 0.45 / 0.35); a prompt-logprobs request after a cached prefix misses and equals its cold run, `max_tokens` 0 too (control: allowed to hit, it skips rows); 4 requests (greedy, sampled, penalties + `logit_bias`) with MTP default / k=3 and DFlash2: tokens and logprobs bit-identical to plain; a -100 bias never emitted; processed mode differs (control) |

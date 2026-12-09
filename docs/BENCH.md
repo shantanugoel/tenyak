@@ -27,7 +27,6 @@ Measurement tooling, all of which exists to keep a number honest:
   the stream at each stage boundary, so it reports real GPU time. Without it a
   profile only sees host launch time, and the host returns from a forward long
   before the GPU has finished — which is how a 73 s prefill looked like 4 s.
-* `tools/baseline [fast|real|all]` — the correctness suite, under the lease.
 
 ---
 
@@ -131,7 +130,7 @@ experts (note `k=8`, so the base is `248/256`, not `255/256`): 41.10 GB routed
 i.e. **409.9 GB/s — 1.74x the 235 GB/s read roof**, so the real read set must be
 smaller than uniform predicts.
 
-**Resolved by #44** (`routercount`, below): the router touches **56.1 distinct
+**Resolved by #44** (the measurement below): the router touches **56.1 distinct
 experts/layer** on `ctxbench`'s windows of one prompt and **64.0** on independent
 prompts, not 163. That puts the stage at 14.1 GB / 100.871 ms = **140 GB/s, 60%
 of the roof** — a legitimate inefficiency, not an impossibility. It is mostly
@@ -504,8 +503,8 @@ but it is not the common one.
 
 ### Real prose touches 13.47 distinct n-gram rows per token, not 16 (#42)
 
-`rowcount` runs the checkpoint's own `NgramHasher` over a real token stream and
-counts the distinct row ids:
+The count below runs the checkpoint's own `NgramHasher` over a real token
+stream and counts the distinct row ids:
 
 | text | tokens | row accesses | distinct rows | rows/token |
 |---|---|---|---|---|

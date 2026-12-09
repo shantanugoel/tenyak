@@ -108,7 +108,7 @@ ln -sfn <main checkout>/tmp tmp
   parent checkout. Add explicit paths.
 * **Never edit a running bash script.** Bash reads a script incrementally by
   byte offset, so rewriting one that is executing makes it run garbage from the
-  new text. This silently corrupted a `tools/baseline` run. Write a new file, or
+  new text. This silently corrupted a `tools/gate` run. Write a new file, or
   wait for the run to finish.
 * **Do not install `torchvision` into `refdata/venv-oracle`.** The checkpoint's
   `preprocessor_config.json` names `Qwen2VLImageProcessorFast`, but the oracle
@@ -334,31 +334,7 @@ re-runs it must copy `q` first.
 
 ## Baseline that must not regress
 
-| check | result |
-|---|---|
-| `opstest` | 20 checks, 0 failed |
-| `pletest` | all PLE checks passed |
-| `stagecheck` | passed |
-| `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
-| `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
-| `TENYAK_DFLASH=models/dflash2 schedcheck <real> --spec-only` | PASS: MTP k=1/3/7 and DFlash2, greedy and sampled, identical to plain decoding |
-| `prefixcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: prefix-cache hits (in place, copied between slots, and from the prefix store: 8 conversations on 4 slots) bit-identical to cold runs split alike, copies from decoding slots change nothing, negative controls caught, speculation after hits == plain |
-| `kvpoolcheck` tiny-model-mtp / real | PASS: a pooled KV cache grown page by page bit-identical to the dense one (engine, and scheduler with MTP), every page past a free slot's first released, a zeroed page caught, a budget too small for all four preempts and completes them |
-| `forkcheck` tiny-model-mtp / real (+ `TENYAK_DFLASH`) | PASS: every choice of `n = 4` / `n = 6` on 4 slots bit-identical to its own request split alike, negative controls caught, MTP and DFlash2 == plain |
-| `kvqcheck`; `TENYAK_KV_DTYPE=fp8` / `nvfp4` on the tiny scheduler, prefix, fork and pool checks and real `schedcheck --spec-only`, `prefixcheck`, `forkcheck`, `kvpoolcheck` | PASS: quantised KV rows bit-exact and attention on them bit-identical to bf16 kernels on the dequantised cache (12 controls caught); every check above passes under each format |
-| `forwardcheck` tiny, un-injected | 68/68 |
-| `forwardcheck` real 40-layer, un-injected | 653/653 |
-| `mtpcheck` tiny / real | 23/23 each |
-| `visioncheck` real 640×480 | 92 stages, 0 skipped, 7 negative controls rejected |
-| `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
-| `decodecheck` | 414 checks, **3 known failures** (`step.7.deltanet.2.{core,norm_out,out}`) |
-| `cargo test -p tenyak-tokenizer` | 13 unit + 7 crosscheck (against `refdata/tokenizer-ref`) + 1 doc-test |
-| `forwardcheck` tiny per-expert (`tools/oracle/tiny-model`) | 68/68 |
-| `moefp8check` | PASS: FP8 expert kernels bitwise equal to the BF16 ones on dequantised weights, T = 1..4096; 4 negative controls detected |
-| `storecheck` FP8 / BF16 | PASS (fused tensors, FP8 n-gram rows) |
-| `tools/gate fp8` | NLL vs BF16 inside the noise-floor bound; MTP/DFlash2 == plain; plain == `bench/ref/fp8_multi-*` |
-| `grammarcheck` (CPU, real tokenizer) | PASS: every structured-output grammar accepts a valid response and rejects a corrupted one where it diverges; bad schemas refused |
-| `structcheck` real (+ `TENYAK_DFLASH`) | PASS: grammar-constrained requests under MTP / DFlash2 token-identical to plain; stale-mask control caught |
+The bar is `tools/gate`; the recorded result of the last full run is `git notes --ref=gate show HEAD`.
 
 `cargo build --release --workspace --all-targets` and `cargo clippy --release
 --workspace --all-targets` are both warning-free; keep them that way. The
@@ -369,7 +345,7 @@ workspace `Cargo.toml`.
 image decoders; run at least that before you claim a change is safe. A branch
 is merged to `main` only after a full `tools/gate` passes (correctness,
 exactness of speculation, and performance against `bench/baseline.json`; see
-`docs/DEVELOPING.md`). `tools/baseline [fast|real|all]` is the older runner.
+`docs/DEVELOPING.md`).
 
 ## Reporting
 

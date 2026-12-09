@@ -18,10 +18,6 @@ name = "skinnyfp8"
 path = "src/bin/skinnyfp8.rs"
 
 [[bin]]
-name = "smoke"
-path = "src/bin/smoke.rs"
-
-[[bin]]
 name = "zerocopy"
 path = "src/bin/zerocopy.rs"
 

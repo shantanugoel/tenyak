@@ -176,24 +176,7 @@ tokens and did not reproduce — if it is seen again, profile it.
 
 ## 1. Verified state (the bar to keep)
 
-| check | result |
-|---|---|
-| `opstest` | 20 checks, 0 failed |
-| `pletest` | all PLE checks passed |
-| `stagecheck` | passed |
-| `batchcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 1664 tensors, 3 error paths rejected |
-| `schedcheck` (`TENYAK_MAX_LAYERS=3`) | PASS, 7/7 requests |
-| `forwardcheck` tiny, un-injected | **68/68** |
-| `forwardcheck` real 40-layer, un-injected | **653/653** |
-| `mtpcheck` tiny / real | **23/23** each |
-| `visioncheck` real 640×480 | **92 stages, 0 skipped**, 7 negative controls rejected |
-| `visionfwd` real | 300/300 image rows bit-identical, 0 text rows touched |
-| `imgproccheck` | 169 checks, 0 failures, 41 negative controls rejected |
-| `nvfp4test` | 82 checks |
-| `decodecheck` | 414 checks, **3 known failures** (§9) |
-| `cargo test -p tenyak-tokenizer` | 6/6 + 1 doc-test |
-
-`tools/baseline [fast|real|all]` runs this under the GPU lease.
+The bar is `tools/gate`; the recorded result of the last full run is `git notes --ref=gate show HEAD`.
 
 Measured performance: see Tier 0 and `docs/BENCH.md` "Current numbers".
 Vision tower 640×480 **27.2 ms/image**. State: 61.6 MiB fixed per sequence +
@@ -251,7 +234,7 @@ export PATH=/usr/local/cuda-13.0/bin:$PATH
 export TENYAK_KERNEL_DIR=$PWD/kernels
 export TENYAK_KERNEL_FILES=tenyak_shim.cu,tenyak_ops.cu,tenyak_ple.cu,tenyak_gdn.cu,tenyak_qsa.cu,tenyak_qsa_tc.cu,tenyak_hc.cu,tenyak_moe.cu,tenyak_vision.cu,tenyak_nvfp4.cu
 cargo build --release --workspace
-tools/baseline fast
+tools/gate fast
 ```
 
 **Measuring.** `TENYAK_PROFILE=1 TENYAK_GPUPROF=1` gives a per-stage profile with

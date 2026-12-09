@@ -18,10 +18,6 @@ name = "tenyak_model"
 path = "src/lib.rs"
 
 [[bin]]
-name = "rowcount"
-path = "src/bin/rowcount.rs"
-
-[[bin]]
 name = "memhog"
 path = "src/bin/memhog.rs"
 
