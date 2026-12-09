@@ -184,6 +184,12 @@ pub enum PromoteFault {
     CopyNth(u32),
     /// Every `promote_run` fails at its `staged_copy_range`, until re-armed.
     CopyAlways,
+    /// Every `staged_copy_range` fails *after* it has queued its real H2D
+    /// DMAs on the staging streams and *before* its trailing sync, until
+    /// re-armed.  `CopyNth`/`CopyAlways` short-circuit before
+    /// `staged_copy_range` runs at all, so they never exercise the
+    /// sync-on-error loop that makes the caller's `VmmRange::unmap` safe.
+    CopyAfterQueue,
 }
 
 struct Sliced {
@@ -299,7 +305,8 @@ pub struct ModelStore {
     promote_drop_ns: AtomicU64,
     /// Verification only: the armed [`PromoteFault`] as a tag
     /// (`0` unset, `1` `MapNth`, `2` `MapAlways`, `3` `CopyNth`, `4`
-    /// `CopyAlways`); see [`ModelStore::set_promote_fault_for_test`].
+    /// `CopyAlways`, `5` `CopyAfterQueue`); see
+    /// [`ModelStore::set_promote_fault_for_test`].
     promote_fault: AtomicU8,
     /// Verification only: how many more times the armed `Nth` fault fires.
     promote_fault_left: AtomicU32,
@@ -1131,6 +1138,7 @@ impl ModelStore {
             PromoteFault::MapAlways => (2, 0),
             PromoteFault::CopyNth(n) if n >= 1 => (3, n),
             PromoteFault::CopyAlways => (4, 0),
+            PromoteFault::CopyAfterQueue => (5, 0),
             // `Nth(0)` would fire on the first call: treat it as unset
             PromoteFault::MapNth(_) | PromoteFault::CopyNth(_) => (0, 0),
         };
@@ -1178,6 +1186,13 @@ impl ModelStore {
         }
     }
 
+    /// Does the armed [`PromoteFault::CopyAfterQueue`] fire here?  This site
+    /// lives *inside* `staged_copy_range`, after the real `memcpy_async` has
+    /// been queued on a staging stream and before its trailing sync.
+    fn promote_fault_fires_after_queue(&self) -> bool {
+        self.promote_fault.load(Ordering::Acquire) == 5
+    }
+
     /// Back expert `e` of sliced tensor `id` with device memory and copy it in.
     /// The caller has moved the slice's state from 0 to 1.
     fn promote_slice(&self, id: usize, e: usize) -> Result<(), String> {
@@ -1188,8 +1203,19 @@ impl ModelStore {
     /// first error message before publishing state `3` (`Ordering::Release`)
     /// so every waiter that Acquire-loads `3` observes the error.  Returns
     /// the formatted message verbatim (one tensor-name prefix, never two).
+    ///
+    /// The tensor is named exactly once: `detail` is prefixed with
+    /// `"{op} {name} experts {e0}..{e1}: "` only when it does not already
+    /// mention `name`.  A real `staged_copy_range` error is already
+    /// `"H2D {name}: ..."` or `"read {name}: ..."`, so prefixing it again
+    /// would print the name twice; an injected fault (`"injected map
+    /// failure"`, ...) names nothing and is prefixed as before.
     fn fail_slices(&self, sl: &Sliced, op: &str, name: &str, e0: usize, e1: usize, detail: &str) -> String {
-        let msg = format!("{op} {name} experts {e0}..{e1}: {detail}");
+        let msg = if detail.contains(name) {
+            format!("{op} experts {e0}..{e1}: {detail}")
+        } else {
+            format!("{op} {name} experts {e0}..{e1}: {detail}")
+        };
         {
             let mut err = sl.error.lock().unwrap_or_else(|e| e.into_inner());
             if err.is_none() {
@@ -1465,6 +1491,14 @@ impl ModelStore {
                     *fill += seg.len;
                 }
                 flush(&mut pack)?;
+                // Verification only (`PromoteFault::CopyAfterQueue`): fail with
+                // the real H2D DMAs queued on the staging streams and before
+                // the trailing sync below, so the sync-on-error loop under
+                // `r.is_err()` -- the one that makes the caller's
+                // `VmmRange::unmap` safe -- actually runs.
+                if self.promote_fault_fires_after_queue() {
+                    return Err("injected failure after queueing the copy".to_string());
+                }
                 for s in &stage.streams {
                     s.sync().map_err(|e| format!("staging sync: {e}"))?;
                 }

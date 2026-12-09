@@ -2043,13 +2043,38 @@ impl Scheduler {
                     _ => dst,
                 };
                 let (pos, mtp_rows) = (pt.pos, pt.snap.as_ref().map_or(0, |s| s.mtp_rows));
-                // the pooled KV cache: wait until the copy fits with the
-                // choice's first decode step
-                let need = self.engine.kv_need(dst, (pos + SPEC_MAX_K + 1).min(self.engine.state.max_len));
+                let end = (pos + SPEC_MAX_K + 1).min(self.engine.state.max_len);
+                // The pooled KV cache.  A prompt the whole budget can no
+                // longer hold (`set_kv_budget` lowered under the group) can
+                // never be forked: queue the choices as requests of their
+                // own, so ordinary admission ends them through
+                // `kv_unfit_pending` instead of waiting here forever.
+                if let Some(budget) = self.engine.kv_budget() {
+                    if self.engine.kv_fresh(pos) > budget {
+                        self.fork_fallback(gi, "the prompt no longer fits the KV budget");
+                        break;
+                    }
+                }
+                // Ordinary admission caps its headroom check with
+                // `.min(budget)`, so it admits a prompt whose `pos` fits while
+                // `pos + SPEC_MAX_K + 1` does not.  Asking for the unclamped
+                // need here would then never be satisfiable: with `pending`
+                // and `live` both empty, `kv_room` breaks and `is_idle()`
+                // never becomes true.  So require only what the choice needs
+                // to *start* in that case; `kv_grow` still decides whether it
+                // can go on to decode.
+                let target = match self.engine.kv_budget() {
+                    Some(b) if self.engine.kv_fresh(end) > b => pos,
+                    _ => end,
+                };
+                let need = self.engine.kv_need(dst, target);
                 if need > 0 {
+                    // every slot holding this prompt's rows is worth keeping,
+                    // but only `src` (the rows the copy reads) and `dst` must
+                    // survive: a third idle slot of the group can be evicted.
                     let mut protect = prefer.clone();
                     protect.push(dst);
-                    if !self.kv_room(need, &protect)? {
+                    if !self.kv_room(need, &protect)? && !self.kv_room(need, &[src, dst])? {
                         break;
                     }
                 }

@@ -966,8 +966,85 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
         println!("invariants: a failed fork frees its slot: SkipRunning and fork_sequence freed slot 1 and kept choice 1 (ok)");
     }
 
+    // ---- section 4: a deferred choice does not livelock on an empty engine ----
+    // Section 2's budget (`2 * fit`) covers `grown`, so a deferred choice's
+    // `kv_need(dst, pos + SPEC_MAX_K + 1)` always fits.  Ordinary admission
+    // clamps its headroom check with `.min(budget)`, so with a budget in
+    // `[fit, grown)` it still admits a prompt of `pos` tokens -- and a
+    // deferred choice then asks for the *unclamped* need, which the budget can
+    // never hold.  Once the parent is gone `pending` and `live` are both
+    // empty, slot 0 keeps its pages for the waiting choice's rows, `kv_room`
+    // can never succeed and `admit_forks` breaks: `is_idle()` would never
+    // become true.  Hard-capped at 64 steps, every one of them an empty step,
+    // so this can never hang under the GPU lease.
+    let pos4 = rows_per_page - KV_PAD - 4;
+    let max_len4 = (2 * rows_per_page).max(16384);
+    let mut engine4 =
+        Engine::with_kv_options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16).expect("livelock engine");
+    let fit4 = engine4.kv_fresh(pos4);
+    let grown4 = engine4.kv_fresh(pos4 + SPEC_MAX_K + 1);
+    assert!(fit4 > 0 && grown4 > fit4, "pos={pos4} must straddle a KV page boundary (fit={fit4}, grown={grown4})");
+    let budget4 = fit4 + (grown4 - fit4) / 2;
+    assert!(
+        budget4 >= fit4 && budget4 < grown4,
+        "budget={budget4} must lie in [fit, grown) (fit={fit4}, grown={grown4})"
+    );
+    engine4.set_kv_budget(budget4).expect("budget");
+    assert!(!engine4.kv_budget_shrunk(), "setting budget with no slots in use must not mark kv_budget_shrunk");
+    let mut sc4 = Scheduler::new(engine4, 2048, 2048).expect("scheduler");
+    // `max_new_tokens` 1: the parent ends with the call that consumed its
+    // prompt, so nothing is live when the deferred choice is considered.
+    let ids4 = sc4
+        .submit_n(inv_prompt(4, pos4), 1, Vec::new(), None, Vec::new(), no_eos_hooks(2))
+        .expect("submit_n");
+    let mut steps4 = 0usize;
+    let mut violations4: Vec<String> = Vec::new();
+    while !sc4.is_idle() && steps4 < 64 {
+        sc4.step().expect("section 4 step");
+        steps4 += 1;
+        geom(&sc4, &format!("section 4 after step {steps4}"));
+        if let Err(e) = sc4.check_invariants() {
+            violations4.push(format!("step {steps4}: {e}"));
+        }
+    }
+    let done4 = sc4.take_finished();
+    let mut bad4 = Vec::new();
+    if !sc4.is_idle() {
+        bad4.push(format!("still not idle after {steps4} steps (admit_forks livelock)"));
+    }
+    if sc4.engine().kv_budget_shrunk() {
+        bad4.push("kv_budget_shrunk is set".to_string());
+    }
+    let counts4 = sc4.kv_counts();
+    if counts4.preemptions != 0 {
+        bad4.push(format!("preemptions == {}", counts4.preemptions));
+    }
+    for &id in &ids4 {
+        match done4.iter().find(|(i, _)| *i == id) {
+            Some((_, t)) if t.len() == 1 => {}
+            Some((_, t)) => bad4.push(format!("request {id} finished with {} tokens, not 1", t.len())),
+            None => bad4.push(format!("request {id} never finished")),
+        }
+    }
+    if let Err(e) = sc4.check_invariants() {
+        bad4.push(format!("final check_invariants: {e}"));
+    }
+    for v in &violations4 {
+        bad4.push(format!("invariant during the run: {v}"));
+    }
+    for b in &bad4 {
+        fail!("section 4: {b}");
+    }
+    if bad4.is_empty() {
+        println!(
+            "invariants: a deferred choice does not livelock on an empty engine: pos={pos4}, budget={:.1} MiB, idle in {steps4} steps, 0 preemptions (ok)",
+            budget4 as f64 / 1048576.0
+        );
+    }
+    drop(sc4);
+
     if fails == 0 {
-        println!("invariants: all 3 sections passed");
+        println!("invariants: all 4 sections passed");
         println!("schedcheck: PASS");
     } else {
         println!("schedcheck: FAIL");

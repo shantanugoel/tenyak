@@ -401,12 +401,82 @@ fn run_slice_fault() {
         drop(store);
     }
 
+    // ---- scenario C: the copy fails with a DMA still queued --------------
+    // `CopyNth` short-circuits *before* `staged_copy_range` runs, so the
+    // sync-on-error loop that makes the caller's `VmmRange::unmap` safe (no
+    // H2D DMA may still be writing into the range) is never exercised.  This
+    // fault fires inside `staged_copy_range`, after the real `memcpy_async`
+    // has been queued on the staging streams and before the trailing sync.
+    let queue_ms;
+    {
+        let (store, id) = open_fixture();
+        let name = store.infos[id].name.clone();
+        store.set_promote_fault_for_test(PromoteFault::CopyAfterQueue);
+        let s1 = Arc::clone(&store);
+        let t0 = Instant::now();
+        let r1 = within_2s("copy-after-queue failure, first call", move || s1.ensure_slices(id, &[0]));
+        queue_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let want = match &r1 {
+            Ok(()) => {
+                fail("copy-after-queue failure, first call: ensure_slices returned Ok(())".to_string());
+                None
+            }
+            Err(e) => {
+                let names = e.matches(name.as_str()).count();
+                if !e.contains("injected failure after queueing the copy") {
+                    fail(format!("copy-after-queue failure, first call: {e}"));
+                    None
+                } else if names != 1 {
+                    fail(format!("copy-after-queue failure, first call: the tensor name appears {names} times: {e}"));
+                    None
+                } else {
+                    Some(e.clone())
+                }
+            }
+        };
+        let mapped = store.sliced_mapped_bytes(id);
+        if mapped != 0 {
+            fail(format!("copy-after-queue failure: {mapped} bytes stay mapped after the first call"));
+        }
+        let s2 = Arc::clone(&store);
+        let t1 = Instant::now();
+        let r2 = within_2s("copy-after-queue failure, second call", move || s2.ensure_slices(id, &[0]));
+        let second_ms = t1.elapsed().as_secs_f64() * 1e3;
+        match (&r2, &want) {
+            (Ok(()), _) => fail("copy-after-queue failure, second call: ensure_slices returned Ok(())".to_string()),
+            (Err(e), Some(w)) => {
+                // fail fast with the *stored* error: verbatim, and no spin
+                if e != w {
+                    fail(format!("copy-after-queue failure, second call: {e} is not the stored error {w}"));
+                }
+                if second_ms > 1000.0 {
+                    fail(format!("copy-after-queue failure, second call: took {second_ms:.1} ms, it must fail fast"));
+                }
+            }
+            (Err(e), None) => {
+                let names = e.matches(name.as_str()).count();
+                if names != 1 {
+                    fail(format!("copy-after-queue failure, second call: the tensor name appears {names} times: {e}"));
+                }
+            }
+        }
+        let mapped = store.sliced_mapped_bytes(id);
+        if mapped != 0 {
+            fail(format!("copy-after-queue failure: {mapped} bytes stay mapped after both calls"));
+        }
+        store.stop_warmers();
+        drop(store);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
     drop(fail);
     if fails == 0 {
         println!("slice fault: map failure -> Err in {map_ms:.1} ms, 0 bytes mapped, second call Err (ok)");
         println!("slice fault: copy failure -> Err in {copy_ms:.1} ms, 0 bytes mapped, second call Err (ok)");
-        println!("slice fault: 2/2 scenarios passed (map {map_ms:.1} ms, copy {copy_ms:.1} ms, 0 bytes mapped)");
+        println!("slice fault: copy-after-queue failure -> Err in {queue_ms:.1} ms, 0 bytes mapped, second call Err (ok)");
+        println!(
+            "slice fault: 3/3 scenarios passed (map {map_ms:.1} ms, copy {copy_ms:.1} ms, copy-after-queue {queue_ms:.1} ms, 0 bytes mapped)"
+        );
         println!("storecheck: PASS");
     } else {
         println!("storecheck: FAIL ({fails})");
