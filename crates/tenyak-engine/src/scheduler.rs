@@ -1621,8 +1621,8 @@ impl Scheduler {
             match victim {
                 Some(i) if alive >= 2 => self.preempt(i)?,
                 _ => {
-                    // nothing left to give up: whoever cannot grow ends here
-                    // (a prefill's reservation was checked at admission)
+                    // nothing left to give up: whoever cannot grow (or finish mapping its
+                    // prompt after a budget shrink) ends here
                     let mut ended = 0;
                     for l in self.live.iter_mut().filter(|l| !l.finished && !l.is_prefilling()) {
                         let end = (self.engine.state.seq_len[l.slot] + SPEC_MAX_K + 1).min(max_len);

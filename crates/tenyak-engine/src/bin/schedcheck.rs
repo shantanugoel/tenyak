@@ -18,6 +18,7 @@
 //! budget).
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use tenyak_engine::kvpool::KvPoolCorrupt;
 use tenyak_engine::prefix::{CopyFault, PrefixConfig, PrefixCorrupt};
@@ -1293,6 +1294,204 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     }
     drop(sc4c);
 
+    // ---- section 5: a running prefill whose reservation no longer fits ----
+    // `kv_grow` builds `wants` from decoders alone and then asks
+    // `kv_room(0, &[])`, whose need is `kv_reserved()`: the pages a prefilling
+    // sequence was promised at admission and has not mapped yet.  A budget
+    // lowered under a *running* prefill therefore leaves `kv_room` failing with
+    // nothing for the decoder arm to end (`ended == 0`); before G6c the
+    // fallback returned `Ok(())` there and the prefill went on to the
+    // forward's `kv_ensure`, which failed the whole step.  This is the
+    // deterministic geometry for that arm: one request, alone (`alive == 1`, so
+    // `kv_grow` cannot preempt its way out), whose multi-chunk prefill spans a
+    // second KV page, lowered between two of its prefill calls.  The gated
+    // default seed of the randomized driver does not reach it.
+    let len5 = rows_per_page - KV_PAD + 1;
+    let max_len5 = (2 * rows_per_page).max(16384);
+    let mut engine5 = Engine::with_kv_options(model_dir, 4096, 2, max_len5, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16)
+        .expect("5 engine");
+    // `len5 + KV_PAD` is one row past a page boundary, so the prompt needs a
+    // second page that the first prefill call cannot have mapped
+    let fit5 = engine5.kv_fresh(len5);
+    let below5 = engine5.kv_fresh(len5 - 1);
+    let mut bad5: Vec<String> = Vec::new();
+    let mut violations5: Vec<String> = Vec::new();
+    if !(fit5 > 0 && fit5 > below5) {
+        bad5.push(format!(
+            "len={len5} must straddle a KV page boundary (kv_fresh={fit5}, one row shorter={below5})"
+        ));
+    }
+    let budget5 = 2 * fit5;
+    engine5.set_kv_budget(budget5).expect("5 budget");
+    assert!(!engine5.kv_budget_shrunk(), "setting budget with no slots in use must not mark kv_budget_shrunk");
+    let mut sc5 = Scheduler::new(engine5, 2048, 2048).expect("5 scheduler");
+    let reason5: Arc<Mutex<Option<FinishReason>>> = Arc::new(Mutex::new(None));
+    let id5 = sc5
+        .submit_with(
+            inv_prompt(5, len5),
+            4,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Some(Box::new(ReasonRecorder(Arc::clone(&reason5))) as Box<dyn RequestHooks>),
+        )
+        .expect("5 submit");
+    // One prefill call: with no decoder live the chunk is `row_budget` rows,
+    // so the prompt is far from consumed, and the call maps the next call's
+    // pages while it runs (`kv_map_ahead`) -- what is left is reserved only.
+    match sc5.step() {
+        Ok(_) => {}
+        Err(e) => bad5.push(format!("setup step: {e}")),
+    }
+    geom(&sc5, "5 after the setup step");
+    if let Err(e) = sc5.check_invariants() {
+        violations5.push(format!("setup step: {e}"));
+    }
+
+    // ---- the precondition, asserted before the budget is lowered ---------
+    let in_use5: Vec<usize> = (0..sc5.engine().state.slots).filter(|&s| sc5.engine().state.in_use[s]).collect();
+    let mut pre5: Vec<String> = Vec::new();
+    if sc5.running() != 1 {
+        pre5.push(format!("running == {}, not 1", sc5.running()));
+    }
+    if sc5.waiting() != 0 || sc5.waiting_choices() != 0 {
+        pre5.push(format!(
+            "waiting == {} and waiting_choices == {}, not 0 and 0",
+            sc5.waiting(),
+            sc5.waiting_choices()
+        ));
+    }
+    if sc5.is_idle() {
+        pre5.push("the scheduler is idle".to_string());
+    }
+    let slot5 = match in_use5.as_slice() {
+        [slot] => Some(*slot),
+        _ => {
+            pre5.push(format!("the in-use slots are {in_use5:?}, not exactly one"));
+            None
+        }
+    };
+    // `Scheduler::kv_reserved` is private; it is the sum over live prefilling
+    // sequences of `engine.kv_need(slot, prompt_len.min(max_len))`, so with
+    // this one prefilling sequence the term below *is* the whole reservation.
+    let reserved5 = slot5.map_or(0, |s| sc5.engine().kv_need(s, len5.min(max_len5)));
+    if let Some(s) = slot5 {
+        let fed5 = sc5.engine().state.seq_len[s];
+        if fed5 >= len5 {
+            pre5.push(format!("slot {s} has fed {fed5} rows, so the {len5} token prompt is already consumed"));
+        }
+        // the first token is sampled only by the call that consumes the whole
+        // prompt, so an empty output means the sequence is still prefilling
+        match sc5.output(id5) {
+            Some([]) => {}
+            Some(t) => pre5.push(format!("request {id5} already generated {} tokens", t.len())),
+            None => pre5.push(format!("request {id5} is not live")),
+        }
+        if reserved5 == 0 {
+            pre5.push(format!("kv_need(slot {s}, {len5}) == 0: the whole reservation is already mapped"));
+        }
+        for o in 0..sc5.engine().state.slots {
+            let held = sc5.engine().kv_slot_bytes(o);
+            if o != s && held > 0 {
+                pre5.push(format!("idle slot {o} holds {held} bytes, so kv_room could evict its way out"));
+            }
+        }
+    }
+    let reached5 = pre5.is_empty();
+    for p in &pre5 {
+        bad5.push(format!("the precondition was never reached: {p}"));
+    }
+
+    if reached5 {
+        let used5 = sc5.engine().kv_used();
+        // short of `kv_used() + kv_reserved()`: `kv_room(0, &[])` cannot make
+        // room (no idle slot holds a page), so `kv_grow` reaches the
+        // `ended == 0` arm with a lone prefilling sequence
+        let lowered5 = used5 + reserved5 / 2;
+        assert!(
+            lowered5 < used5 + reserved5,
+            "the lowered budget {lowered5} must be short of {used5} mapped + {reserved5} reserved"
+        );
+        assert!(lowered5 < budget5, "the lowered budget {lowered5} must be below the budget {budget5}");
+        sc5.engine_mut().set_kv_budget(lowered5).expect("5 lowered budget");
+        if !sc5.engine().kv_budget_shrunk() {
+            bad5.push("kv_budget_shrunk is not set after lowering the budget under a running prefill".to_string());
+        }
+        let unfit_before5 = sc5.kv_counts().unfit;
+        let mut step_err5: Option<String> = None;
+        let mut run5 = 0usize;
+        while !sc5.is_idle() && run5 < 64 {
+            match sc5.step() {
+                Ok(_) => {}
+                Err(e) => {
+                    step_err5 = Some(format!("step {}: {e}", run5 + 1));
+                    break;
+                }
+            }
+            run5 += 1;
+            geom(&sc5, &format!("5 after step {run5}"));
+            if let Err(e) = sc5.check_invariants() {
+                violations5.push(format!("step {run5}: {e}"));
+            }
+        }
+        if let Some(e) = &step_err5 {
+            bad5.push(format!("the step failed: {e}"));
+        }
+        if run5 >= 64 {
+            bad5.push(format!("hit the hard cap of 64 steps (idle={})", sc5.is_idle()));
+        }
+        if !sc5.is_idle() {
+            bad5.push(format!("still not idle after {run5} steps"));
+        }
+        let done5 = sc5.take_finished();
+        let counts5 = sc5.kv_counts();
+        if counts5.unfit != unfit_before5 + 1 {
+            bad5.push(format!("unfit == {}, not {}", counts5.unfit, unfit_before5 + 1));
+        }
+        if counts5.preemptions != 0 {
+            bad5.push(format!("preemptions == {}", counts5.preemptions));
+        }
+        if counts5.evictions != 0 {
+            bad5.push(format!("evictions == {}", counts5.evictions));
+        }
+        match done5.iter().find(|(i, _)| *i == id5) {
+            Some((_, t)) if t.is_empty() => {}
+            Some((_, t)) => bad5.push(format!("request {id5} finished with {} tokens, not 0", t.len())),
+            None => bad5.push(format!("request {id5} never finished")),
+        }
+        if done5.len() != 1 {
+            bad5.push(format!("{} requests finished, not 1", done5.len()));
+        }
+        let ended5 = *reason5.lock().expect("reason recorder lock");
+        match ended5 {
+            Some(FinishReason::Length) => {}
+            Some(r) => bad5.push(format!("request {id5} ended with {r:?}, not Length")),
+            None => bad5.push(format!("request {id5} never fired on_finish")),
+        }
+        if sc5.engine().state.in_use.iter().any(|&u| u) {
+            bad5.push(format!("a slot is still in use after the request ended: {:?}", sc5.engine().state.in_use));
+        }
+        if let Err(e) = sc5.check_invariants() {
+            bad5.push(format!("final check_invariants: {e}"));
+        }
+        if bad5.is_empty() {
+            println!(
+                "invariants: a running prefill whose reservation no longer fits ends instead of failing the step: len={len5}, budget {:.1} -> {:.1} MiB, {:.1} MiB mapped + {:.1} MiB reserved, idle in {run5} steps, unfit=1, 0 preemptions (ok)",
+                budget5 as f64 / 1048576.0,
+                lowered5 as f64 / 1048576.0,
+                used5 as f64 / 1048576.0,
+                reserved5 as f64 / 1048576.0
+            );
+        }
+    }
+    for v in &violations5 {
+        bad5.push(format!("invariant during the run: {v}"));
+    }
+    for b in &bad5 {
+        fail!("5: {b}");
+    }
+    drop(sc5);
+
     // ---- section 7: the negative controls -----------------------------
     // Every corruptor breaks one invariant on one pooled 3-slot engine and
     // undoes itself, so the next control starts from a clean state.
@@ -1306,7 +1505,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     fails += neg_fails + drv_fails;
 
     if fails == 0 {
-        println!("invariants: all 8 sections passed");
+        println!("invariants: all 9 sections passed");
     }
     println!("{final_line}");
     if fails == 0 {
@@ -1328,6 +1527,26 @@ impl RequestHooks for NoEos {
         false
     }
     fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
+}
+
+/// A deterministic hook that records why its request ended, so a section can
+/// assert the scheduler's [`FinishReason`] itself and not just the token count
+/// (`Scheduler::take_finished` hands back ids and tokens only).
+struct ReasonRecorder(Arc<Mutex<Option<FinishReason>>>);
+
+impl RequestHooks for ReasonRecorder {
+    fn sample(&mut self, _row: &mut [f32]) -> u32 {
+        // never sampled by the section this hook serves (the request ends
+        // while it is still prefilling); a fixed non-EOS id keeps it
+        // deterministic if that ever changes
+        8
+    }
+    fn on_token(&mut self, _token: u32) -> bool {
+        false
+    }
+    fn on_finish(&mut self, _tokens: &[u32], reason: FinishReason) {
+        *self.0.lock().expect("reason recorder lock") = Some(reason);
+    }
 }
 
 fn no_eos_hooks_for(vocab: usize, n: usize) -> Vec<Option<Box<dyn RequestHooks>>> {
