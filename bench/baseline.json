@@ -1,156 +1,156 @@
 {
-  "commit": "e3c229bddf34adaf93334978f1dff63a647e0c3f",
+  "commit": "b8d6bc99202b8f0d20eb83d1448dc3727fec91b6",
   "dirty": false,
-  "recorded": "2026-12-08T19:46:19",
+  "recorded": "2026-12-10T03:30:32",
   "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8), DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline`.",
   "metrics": {
     "cold_first_s": {
-      "value": 2.4603,
+      "value": 2.4004,
       "higher_is_better": false,
       "tol_pct": 12.0
     },
     "cold_resident_s": {
-      "value": 8.19,
+      "value": 8.05,
       "higher_is_better": false,
       "tol_pct": 12.0
     },
     "decode_64k_ms": {
-      "value": 33.109,
+      "value": 33.126,
       "higher_is_better": false,
       "tol_pct": 2.0
     },
     "decode_8k_ms": {
-      "value": 32.201,
+      "value": 32.119,
       "higher_is_better": false,
       "tol_pct": 2.0
     },
     "fp8_cold_first_s": {
-      "value": 2.3198,
+      "value": 2.3005,
       "higher_is_better": false,
       "tol_pct": 12.0
     },
     "fp8_cold_resident_s": {
-      "value": 5.15,
+      "value": 5.13,
       "higher_is_better": false,
       "tol_pct": 12.0
     },
     "fp8_decode_8k_ms": {
-      "value": 27.786,
+      "value": 27.717,
       "higher_is_better": false,
       "tol_pct": 2.0
     },
     "fp8_multi_1x_dflash_tps": {
-      "value": 63.9,
+      "value": 64.28,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_multi_1x_mtp_tps": {
-      "value": 51.87,
+      "value": 56.84,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_multi_1x_plain_tps": {
-      "value": 36.8,
+      "value": 36.81,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_multi_2x_dflash_tps": {
-      "value": 91.61,
+      "value": 92.07,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_multi_2x_mtp_tps": {
-      "value": 82.02,
+      "value": 88.18,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_multi_2x_plain_tps": {
-      "value": 60.78,
+      "value": 61.04,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_multi_4x_dflash_tps": {
-      "value": 104.9,
+      "value": 105.86,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_multi_4x_mtp_tps": {
-      "value": 103.37,
+      "value": 102.45,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_multi_4x_plain_tps": {
-      "value": 92.46,
+      "value": 92.89,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "fp8_prefill_8k_tps": {
-      "value": 5406.4,
+      "value": 5479.4,
       "higher_is_better": true,
       "tol_pct": 2.5
     },
     "fp8_warm_first_s": {
-      "value": 1.1739,
+      "value": 1.1732,
       "higher_is_better": false,
       "tol_pct": 15.0
     },
     "multi_1x_dflash_tps": {
-      "value": 46.61,
+      "value": 46.94,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "multi_1x_mtp_tps": {
-      "value": 43.03,
+      "value": 43.5,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "multi_1x_plain_tps": {
-      "value": 31.67,
+      "value": 31.72,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "multi_2x_dflash_tps": {
-      "value": 75.01,
+      "value": 75.62,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "multi_2x_mtp_tps": {
-      "value": 64.48,
+      "value": 67.91,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "multi_2x_plain_tps": {
-      "value": 48.45,
+      "value": 48.58,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "multi_4x_dflash_tps": {
-      "value": 81.65,
+      "value": 82.13,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "multi_4x_mtp_tps": {
-      "value": 77.43,
+      "value": 76.39,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "multi_4x_plain_tps": {
-      "value": 68.14,
+      "value": 68.33,
       "higher_is_better": true,
       "tol_pct": 3.0
     },
     "prefill_64k_tps": {
-      "value": 5245.6,
+      "value": 5302.1,
       "higher_is_better": true,
       "tol_pct": 2.5
     },
     "prefill_8k_tps": {
-      "value": 5303.5,
+      "value": 5406.3,
       "higher_is_better": true,
       "tol_pct": 2.5
     },
     "warm_first_s": {
-      "value": 1.4747,
+      "value": 1.5062,
       "higher_is_better": false,
       "tol_pct": 15.0
     }
