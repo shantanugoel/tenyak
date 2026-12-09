@@ -426,6 +426,57 @@ pub struct PrefixCache {
     store: Option<Store>,
 }
 
+/// Verification only (`schedcheck --invariants`): break exactly one
+/// prefix-cache invariant on purpose, so the checker has something to catch.
+/// Every variant mutates host-side metadata alone -- never a `DeviceBuf`, never
+/// a raw pointer, never a CUDA call -- and [`PrefixCache::restore_for_test`]
+/// puts the exact prior value back.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixCorrupt {
+    /// `prefix/entries-per-slot`: one entry too few.
+    EntriesPerSlot,
+    /// `prefix/snap-pool-conserved`: a pool segment that is neither held nor free.
+    SnapPoolConserved,
+    /// `prefix/snap-has-holder`: a snapshot no slot holds.
+    SnapHasHolder,
+    /// `prefix/snap-holders-sized`: a snapshot with one holder flag too many.
+    SnapHoldersSized,
+    /// `prefix/snap-within-tokens`: a snapshot past the tokens of a slot that
+    /// holds it.
+    SnapWithinTokens,
+    /// `prefix/entry-flags`: a valid slot marked tainted.
+    EntryFlags,
+    /// `prefix/busy-is-in-use`: an idle slot marked busy.
+    BusyIsInUse,
+    /// `prefix/valid-is-idle`: a slot in use marked valid and idle.
+    ValidIsIdle,
+    /// `prefix/valid-length`: a valid slot whose tokens disagree with `seq_len`.
+    ValidLength,
+    /// `prefix/owed-well-formed`: an owed snapshot that carries the wrong
+    /// number of tokens.
+    OwedWellFormed,
+}
+
+/// What [`PrefixCache::corrupt_for_test`] replaced, for
+/// [`PrefixCache::restore_for_test`].  Dropping it leaves the corruption in
+/// place.
+#[doc(hidden)]
+#[must_use = "hand this to PrefixCache::restore_for_test, or the corruption stays"]
+pub struct PrefixUndo(PrefixUndoInner);
+
+enum PrefixUndoInner {
+    EntriesPopped(Entry),
+    FreePopped(usize),
+    Holders(usize, Vec<bool>),
+    SnapPos(usize, usize),
+    Tainted(usize, bool),
+    BusyOwner(usize, bool, u64),
+    ValidBusyTainted(usize, bool, bool, bool),
+    TokensPopped(usize),
+    OwedPopped,
+}
+
 /// The best resume point in one slot holding `tokens`, with snapshots at
 /// `snaps` (positions), for `prompt` with resume points capped at `limit`;
 /// the live end counts only with `live`.  Returns the common prefix length
@@ -1483,6 +1534,185 @@ impl PrefixCache {
         }
 
         Ok(())
+    }
+
+    /// Verification only: break one prefix-cache invariant (see
+    /// [`PrefixCorrupt`]) and hand back the token that undoes it.  Fails
+    /// without touching anything when the state it needs is not there.
+    #[doc(hidden)]
+    pub fn corrupt_for_test(&mut self, engine: &Engine, c: PrefixCorrupt) -> Result<PrefixUndo, String> {
+        let slots = self.entries.len();
+        match c {
+            PrefixCorrupt::EntriesPerSlot => match self.entries.pop() {
+                Some(e) => Ok(PrefixUndo(PrefixUndoInner::EntriesPopped(e))),
+                None => Err("prefix/entries-per-slot: there are no entries".into()),
+            },
+            PrefixCorrupt::SnapPoolConserved => match self.free.pop() {
+                Some(seg) => Ok(PrefixUndo(PrefixUndoInner::FreePopped(seg))),
+                None => Err("prefix/snap-pool-conserved: the free list is empty".into()),
+            },
+            PrefixCorrupt::SnapHasHolder => {
+                let Some(s) = self.snaps.first() else {
+                    return Err("prefix/snap-has-holder: no snapshot is held".into());
+                };
+                let old = s.holders.clone();
+                for h in self.snaps[0].holders.iter_mut() {
+                    *h = false;
+                }
+                Ok(PrefixUndo(PrefixUndoInner::Holders(0, old)))
+            }
+            PrefixCorrupt::SnapHoldersSized => {
+                let Some(s) = self.snaps.first() else {
+                    return Err("prefix/snap-holders-sized: no snapshot is held".into());
+                };
+                if !s.holders.iter().any(|&h| h) {
+                    return Err("prefix/snap-holders-sized: the snapshot has no holder, so snap-has-holder would fire first".into());
+                }
+                let old = s.holders.clone();
+                self.snaps[0].holders.push(false);
+                Ok(PrefixUndo(PrefixUndoInner::Holders(0, old)))
+            }
+            PrefixCorrupt::SnapWithinTokens => {
+                let mut found: Option<(usize, usize)> = None;
+                'scan: for (i, s) in self.snaps.iter().enumerate() {
+                    for (x, &held) in s.holders.iter().enumerate() {
+                        if held && x < self.entries.len() {
+                            found = Some((i, x));
+                            break 'scan;
+                        }
+                    }
+                }
+                let Some((i, x)) = found else {
+                    return Err("prefix/snap-within-tokens: no snapshot has a holder".into());
+                };
+                let old = self.snaps[i].pos;
+                self.snaps[i].pos = self.entries[x].tokens.len() + 1;
+                Ok(PrefixUndo(PrefixUndoInner::SnapPos(i, old)))
+            }
+            PrefixCorrupt::EntryFlags => {
+                let s = (0..slots)
+                    .find(|&s| self.entries[s].valid && !self.entries[s].tainted)
+                    .ok_or("prefix/entry-flags: no valid, untainted slot")?;
+                let old = std::mem::replace(&mut self.entries[s].tainted, true);
+                Ok(PrefixUndo(PrefixUndoInner::Tainted(s, old)))
+            }
+            PrefixCorrupt::BusyIsInUse => {
+                let s = (0..slots)
+                    .find(|&s| {
+                        let e = &self.entries[s];
+                        !e.valid && !e.busy && engine.state.in_use.get(s).copied() == Some(false)
+                    })
+                    .ok_or("prefix/busy-is-in-use: no idle slot with a free entry")?;
+                let e = &mut self.entries[s];
+                let old = (e.busy, e.owner);
+                e.busy = true;
+                e.owner = 0;
+                Ok(PrefixUndo(PrefixUndoInner::BusyOwner(s, old.0, old.1)))
+            }
+            PrefixCorrupt::ValidIsIdle => {
+                let s = (0..slots)
+                    .find(|&s| {
+                        let e = &self.entries[s];
+                        e.busy && engine.state.in_use.get(s).copied() == Some(true)
+                    })
+                    .ok_or("prefix/valid-is-idle: no slot is busy and in use")?;
+                let e = &mut self.entries[s];
+                let old = (e.valid, e.busy, e.tainted);
+                e.valid = true;
+                e.busy = false;
+                e.tainted = false;
+                Ok(PrefixUndo(PrefixUndoInner::ValidBusyTainted(s, old.0, old.1, old.2)))
+            }
+            PrefixCorrupt::ValidLength => {
+                let s = (0..slots)
+                    .find(|&s| {
+                        let e = &self.entries[s];
+                        e.valid && engine.state.in_use.get(s).copied() == Some(false)
+                    })
+                    .ok_or("prefix/valid-length: no valid idle slot")?;
+                // one token more than the slot was fed, so valid-length fires
+                // while every snapshot it holds stays within its tokens
+                self.entries[s].tokens.push(99);
+                Ok(PrefixUndo(PrefixUndoInner::TokensPopped(s)))
+            }
+            PrefixCorrupt::OwedWellFormed => {
+                self.owed.push(Owed {
+                    slot: 0,
+                    id: u64::MAX,
+                    pos: 5,
+                    kind: CachePoint::LiveEnd,
+                    head_next: None,
+                    tokens: Vec::new(),
+                    calls: Vec::new(),
+                    also: Vec::new(),
+                });
+                Ok(PrefixUndo(PrefixUndoInner::OwedPopped))
+            }
+        }
+    }
+
+    /// Verification only: undo [`PrefixCache::corrupt_for_test`], putting back
+    /// the exact value it replaced.
+    #[doc(hidden)]
+    pub fn restore_for_test(&mut self, undo: PrefixUndo) {
+        match undo.0 {
+            PrefixUndoInner::EntriesPopped(e) => self.entries.push(e),
+            PrefixUndoInner::FreePopped(seg) => self.free.push(seg),
+            PrefixUndoInner::Holders(i, v) => {
+                if let Some(s) = self.snaps.get_mut(i) {
+                    s.holders = v;
+                }
+            }
+            PrefixUndoInner::SnapPos(i, v) => {
+                if let Some(s) = self.snaps.get_mut(i) {
+                    s.pos = v;
+                }
+            }
+            PrefixUndoInner::Tainted(s, v) => {
+                if let Some(e) = self.entries.get_mut(s) {
+                    e.tainted = v;
+                }
+            }
+            PrefixUndoInner::BusyOwner(s, busy, owner) => {
+                if let Some(e) = self.entries.get_mut(s) {
+                    e.busy = busy;
+                    e.owner = owner;
+                }
+            }
+            PrefixUndoInner::ValidBusyTainted(s, valid, busy, tainted) => {
+                if let Some(e) = self.entries.get_mut(s) {
+                    e.valid = valid;
+                    e.busy = busy;
+                    e.tainted = tainted;
+                }
+            }
+            PrefixUndoInner::TokensPopped(s) => {
+                if let Some(e) = self.entries.get_mut(s) {
+                    e.tokens.pop();
+                }
+            }
+            PrefixUndoInner::OwedPopped => {
+                self.owed.pop();
+            }
+        }
+    }
+
+    /// Verification only: break one prefix-store invariant (see
+    /// [`crate::prefixstore::StoreCorrupt`]) on this cache's store.
+    #[doc(hidden)]
+    pub fn store_corrupt_for_test(&mut self, c: crate::prefixstore::StoreCorrupt) -> Result<crate::prefixstore::StoreUndo, String> {
+        match self.store.as_mut() {
+            Some(st) => st.corrupt_for_test(c),
+            None => Err("no prefix store is enabled".into()),
+        }
+    }
+
+    /// Verification only: undo [`PrefixCache::store_corrupt_for_test`].
+    #[doc(hidden)]
+    pub fn store_restore_for_test(&mut self, undo: crate::prefixstore::StoreUndo) {
+        if let Some(st) = self.store.as_mut() {
+            st.restore_for_test(undo);
+        }
     }
 
     /// One line describing an admission, for the log.

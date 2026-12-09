@@ -27,6 +27,41 @@
 
 use crate::forward::Engine;
 
+/// Verification only (`schedcheck --invariants`): break exactly one pooled-KV
+/// invariant on purpose, so the checker has something to catch.  Every variant
+/// mutates host-side metadata alone -- never a `DeviceBuf`, never a raw
+/// pointer, never a CUDA call -- and [`Engine::restore_for_test`] puts the
+/// exact prior value back.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvPoolCorrupt {
+    /// `kvpool/paged-matches-budget`: a pooled pool with no budget.
+    PagedMatchesBudget,
+    /// `kvpool/kv-ahead-slots`: one `kv_ahead` entry too few.
+    KvAheadSlots,
+    /// `kvpool/slot-vectors`: one `state.seq_len` entry too few.
+    SlotVectors,
+    /// `kvpool/kv-accounting`: bytes mapped that the pool does not hold.
+    KvAccounting,
+    /// `kvpool/kv-within-budget`: a budget below what is already mapped,
+    /// set directly so `kv_budget_shrunk` stays false.
+    KvWithinBudget,
+    /// `kvpool/kv-rows-in-range`: a slot past `max_len`.
+    KvRowsInRange,
+}
+
+/// What [`Engine::corrupt_for_test`] replaced, for [`Engine::restore_for_test`].
+/// Dropping it leaves the corruption in place.
+#[doc(hidden)]
+#[must_use = "hand this to Engine::restore_for_test, or the corruption stays"]
+pub enum KvPoolUndo {
+    Budget(Option<usize>),
+    Ahead(Option<usize>),
+    SeqLen(Option<usize>),
+    MappedBytes(u64),
+    SeqLenAt(usize, usize),
+}
+
 /// `TENYAK_KV_CACHE_GB`: the pooled KV cache's budget for an engine built with
 /// [`Engine::new`] (benches and checks); `None` when unset or 0.
 pub fn kv_cache_env() -> Result<Option<usize>, String> {
@@ -230,6 +265,80 @@ impl Engine {
     pub fn kv_remap_for_test(&mut self, slot: usize, row: usize) -> Result<(), String> {
         self.kv_quiesce()?;
         self.state.kv_remap_for_test(0, slot, row)
+    }
+
+    /// Verification only: break one pooled-KV invariant (see [`KvPoolCorrupt`])
+    /// and hand back the token that undoes it.  Fails without touching
+    /// anything when the state it needs is not there.
+    #[doc(hidden)]
+    pub fn corrupt_for_test(&mut self, c: KvPoolCorrupt) -> Result<KvPoolUndo, String> {
+        match c {
+            KvPoolCorrupt::PagedMatchesBudget => {
+                if !self.state.paged || self.kv_budget.is_none() {
+                    return Err("kvpool/paged-matches-budget: needs a pooled pool that has a budget".into());
+                }
+                Ok(KvPoolUndo::Budget(self.kv_budget.take()))
+            }
+            KvPoolCorrupt::KvAheadSlots => match self.kv_ahead.pop() {
+                Some(v) => Ok(KvPoolUndo::Ahead(Some(v))),
+                None => Err("kvpool/kv-ahead-slots: kv_ahead is already empty".into()),
+            },
+            KvPoolCorrupt::SlotVectors => match self.state.seq_len.pop() {
+                Some(v) => Ok(KvPoolUndo::SeqLen(Some(v))),
+                None => Err("kvpool/slot-vectors: state.seq_len is already empty".into()),
+            },
+            KvPoolCorrupt::KvAccounting => {
+                let old = self.kv_stats.mapped_bytes;
+                self.kv_stats.mapped_bytes = old.wrapping_add(4096);
+                Ok(KvPoolUndo::MappedBytes(old))
+            }
+            KvPoolCorrupt::KvWithinBudget => {
+                let used = self.kv_used();
+                if !self.state.paged || self.kv_budget.is_none() {
+                    return Err("kvpool/kv-within-budget: needs a pooled pool that has a budget".into());
+                }
+                if self.kv_budget_shrunk {
+                    return Err("kvpool/kv-within-budget: kv_budget_shrunk is already set, so the check is off".into());
+                }
+                if used == 0 {
+                    return Err("kvpool/kv-within-budget: nothing is mapped, so no budget is below it".into());
+                }
+                Ok(KvPoolUndo::Budget(self.kv_budget.replace(used - 1)))
+            }
+            KvPoolCorrupt::KvRowsInRange => {
+                if self.state.seq_len.is_empty() {
+                    return Err("kvpool/kv-rows-in-range: state.seq_len is empty".into());
+                }
+                let old = self.state.seq_len[0];
+                self.state.seq_len[0] = self.state.max_len + 1;
+                Ok(KvPoolUndo::SeqLenAt(0, old))
+            }
+        }
+    }
+
+    /// Verification only: undo [`Engine::corrupt_for_test`], putting back the
+    /// exact value it replaced.
+    #[doc(hidden)]
+    pub fn restore_for_test(&mut self, undo: KvPoolUndo) {
+        match undo {
+            KvPoolUndo::Budget(v) => self.kv_budget = v,
+            KvPoolUndo::Ahead(v) => {
+                if let Some(v) = v {
+                    self.kv_ahead.push(v);
+                }
+            }
+            KvPoolUndo::SeqLen(v) => {
+                if let Some(v) = v {
+                    self.state.seq_len.push(v);
+                }
+            }
+            KvPoolUndo::MappedBytes(v) => self.kv_stats.mapped_bytes = v,
+            KvPoolUndo::SeqLenAt(i, v) => {
+                if let Some(slot) = self.state.seq_len.get_mut(i) {
+                    *slot = v;
+                }
+            }
+        }
     }
 
     /// Check the pooled KV cache and slot-vector invariants at a quiescent point.

@@ -238,7 +238,8 @@ class Gate:
         self.expect("fast", "mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp"], r"^\d+ checks, all passed")
         self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
         self.expect("fast", "schedcheck tiny invariants", [f"{T}/schedcheck", mtp, "--invariants"],
-                    r"^schedcheck: PASS$", detail_re=r"^(invariants: .*)$")
+                    r"^invariants: seed 0x[0-9a-f]+, [1-9]\d* events, [1-9]\d* steps, [1-9]\d* invariant checks, 0 violations\nschedcheck: PASS$",
+                    detail_re=r"^(invariants: seed .*, 0 violations)$")
         self.expect("fast", "prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
                     detail_re=r"^(\d+ hits checked against cold references)$")
         self.expect("fast", "prefixcheck tiny faults", [f"{T}/prefixcheck", mtp, "--faults"],

@@ -185,6 +185,51 @@ pub enum StoreFault {
     Always { after: usize },
 }
 
+/// Verification only (`schedcheck --invariants`): break exactly one prefix-store
+/// invariant on purpose, so the checker has something to catch.  Every variant
+/// mutates host-side metadata alone -- never a `DeviceBuf`, never a raw
+/// pointer, never a CUDA call -- and [`Store::restore_for_test`] puts the exact
+/// prior value back.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreCorrupt {
+    /// `store/blocks-in-range`: a free block past the arena.
+    BlocksInRange,
+    /// `store/blocks-disjoint`: a free block an entry holds.
+    BlocksDisjoint,
+    /// `store/blocks-conserved`: a block that is neither free nor held.
+    BlocksConserved,
+    /// `store/entries-have-points`: an entry with no resume point.
+    EntriesHavePoints,
+    /// `store/uids-unique`: two entries with one uid.
+    UidsUnique,
+    /// `store/sizes-match`: an entry with one recorded size too many.
+    SizesMatch,
+    /// `store/rows-fit`: an entry whose rows blob is one byte short.
+    RowsFit,
+    /// `store/point-fits`: a resume point past the entry's tokens.
+    PointFits,
+    /// `store/point-state-size`: a resume point holding too much state.
+    PointStateSize,
+}
+
+/// What [`Store::corrupt_for_test`] replaced, for [`Store::restore_for_test`].
+/// Dropping it leaves the corruption in place.
+#[doc(hidden)]
+#[must_use = "hand this to Store::restore_for_test, or the corruption stays"]
+pub struct StoreUndo(StoreUndoInner);
+
+enum StoreUndoInner {
+    FreeRemoved(usize),
+    FreeInserted(usize),
+    Points(usize, Vec<StorePoint>),
+    Uid(usize, u64),
+    SizesPopped(usize),
+    SizeAt(usize, usize, usize),
+    PointPos(usize, usize, usize),
+    StateExt(usize, usize, usize, usize),
+}
+
 impl Store {
     /// An arena of `bytes` (rounded down to whole blocks), allocated now.
     pub fn new(bytes: usize) -> Result<Self, String> {
@@ -635,6 +680,145 @@ impl Store {
         engine.prefix_cut(slot, pos);
         engine.mrope_spans[slot].clear();
         Ok(Restored { kind, head_next, calls })
+    }
+
+    /// Verification only: break one prefix-store invariant (see
+    /// [`StoreCorrupt`]) and hand back the token that undoes it.  Fails
+    /// without touching anything when the state it needs is not there.
+    #[doc(hidden)]
+    pub(crate) fn corrupt_for_test(&mut self, c: StoreCorrupt) -> Result<StoreUndo, String> {
+        match c {
+            StoreCorrupt::BlocksInRange => {
+                let b = self.nblocks;
+                self.free.insert(b);
+                Ok(StoreUndo(StoreUndoInner::FreeRemoved(b)))
+            }
+            StoreCorrupt::BlocksDisjoint => {
+                let e = self.entries.first().ok_or("store/blocks-disjoint: the store holds no entry")?;
+                let (off, _) = *e.rows.ext.first().ok_or("store/blocks-disjoint: entry 0 holds no rows")?;
+                let b = off / BLOCK;
+                if self.free.contains(&b) {
+                    return Err(format!("store/blocks-disjoint: block {b} is already free"));
+                }
+                self.free.insert(b);
+                Ok(StoreUndo(StoreUndoInner::FreeRemoved(b)))
+            }
+            StoreCorrupt::BlocksConserved => match self.free.pop_first() {
+                Some(b) => Ok(StoreUndo(StoreUndoInner::FreeInserted(b))),
+                None => Err("store/blocks-conserved: no block is free".into()),
+            },
+            StoreCorrupt::EntriesHavePoints => {
+                let e = self.entries.first().ok_or("store/entries-have-points: the store holds no entry")?;
+                if e.points.is_empty() {
+                    return Err("store/entries-have-points: entry 0 already has no resume point".into());
+                }
+                let pts = std::mem::take(&mut self.entries[0].points);
+                // hand the state blocks back, so blocks-conserved still holds
+                for p in &pts {
+                    for &(off, len) in &p.state.ext {
+                        self.free.extend(off / BLOCK..(off + len) / BLOCK);
+                    }
+                }
+                Ok(StoreUndo(StoreUndoInner::Points(0, pts)))
+            }
+            StoreCorrupt::UidsUnique => {
+                if self.entries.len() < 2 {
+                    return Err(format!("store/uids-unique: needs 2 entries, the store holds {}", self.entries.len()));
+                }
+                let old = self.entries[1].uid;
+                self.entries[1].uid = self.entries[0].uid;
+                Ok(StoreUndo(StoreUndoInner::Uid(1, old)))
+            }
+            StoreCorrupt::SizesMatch => {
+                if self.entries.is_empty() {
+                    return Err("store/sizes-match: the store holds no entry".into());
+                }
+                self.entries[0].sizes.push(0);
+                Ok(StoreUndo(StoreUndoInner::SizesPopped(0)))
+            }
+            StoreCorrupt::RowsFit => {
+                let e = self.entries.first().ok_or("store/rows-fit: the store holds no entry")?;
+                if e.sizes.is_empty() {
+                    return Err("store/rows-fit: entry 0 records no sizes".into());
+                }
+                let old = e.sizes[0];
+                let have = blob_bytes(&e.rows);
+                self.entries[0].sizes[0] = have + 1;
+                Ok(StoreUndo(StoreUndoInner::SizeAt(0, 0, old)))
+            }
+            StoreCorrupt::PointFits => {
+                let e = self.entries.first().ok_or("store/point-fits: the store holds no entry")?;
+                if e.points.is_empty() {
+                    return Err("store/point-fits: entry 0 has no resume point".into());
+                }
+                let old = e.points[0].pos;
+                let len = e.tokens.len();
+                self.entries[0].points[0].pos = len + 1;
+                Ok(StoreUndo(StoreUndoInner::PointPos(0, 0, old)))
+            }
+            StoreCorrupt::PointStateSize => {
+                let e = self.entries.first().ok_or("store/point-state-size: the store holds no entry")?;
+                if e.points.is_empty() {
+                    return Err("store/point-state-size: entry 0 has no resume point".into());
+                }
+                let b = self.free.pop_first().ok_or("store/point-state-size: no block is free")?;
+                let ext_len = self.entries[0].points[0].state.ext.len();
+                self.entries[0].points[0].state.ext.push((b * BLOCK, BLOCK));
+                Ok(StoreUndo(StoreUndoInner::StateExt(0, 0, ext_len, b)))
+            }
+        }
+    }
+
+    /// Verification only: undo [`Store::corrupt_for_test`], putting back the
+    /// exact value it replaced.
+    #[doc(hidden)]
+    pub(crate) fn restore_for_test(&mut self, undo: StoreUndo) {
+        match undo.0 {
+            StoreUndoInner::FreeRemoved(b) => {
+                self.free.remove(&b);
+            }
+            StoreUndoInner::FreeInserted(b) => {
+                self.free.insert(b);
+            }
+            StoreUndoInner::Points(i, pts) => {
+                for p in &pts {
+                    for &(off, len) in &p.state.ext {
+                        for b in off / BLOCK..(off + len) / BLOCK {
+                            self.free.remove(&b);
+                        }
+                    }
+                }
+                if let Some(e) = self.entries.get_mut(i) {
+                    e.points = pts;
+                }
+            }
+            StoreUndoInner::Uid(i, v) => {
+                if let Some(e) = self.entries.get_mut(i) {
+                    e.uid = v;
+                }
+            }
+            StoreUndoInner::SizesPopped(i) => {
+                if let Some(e) = self.entries.get_mut(i) {
+                    e.sizes.pop();
+                }
+            }
+            StoreUndoInner::SizeAt(i, k, v) => {
+                if let Some(s) = self.entries.get_mut(i).and_then(|e| e.sizes.get_mut(k)) {
+                    *s = v;
+                }
+            }
+            StoreUndoInner::PointPos(i, k, v) => {
+                if let Some(p) = self.entries.get_mut(i).and_then(|e| e.points.get_mut(k)) {
+                    p.pos = v;
+                }
+            }
+            StoreUndoInner::StateExt(i, k, ext_len, b) => {
+                if let Some(p) = self.entries.get_mut(i).and_then(|e| e.points.get_mut(k)) {
+                    p.state.ext.truncate(ext_len);
+                }
+                self.free.insert(b);
+            }
+        }
     }
 
     /// Check the prefix store's arena and entry invariants at a quiescent point.
