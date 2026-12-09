@@ -17,6 +17,7 @@ pub mod jpeg;
 pub mod profile;
 pub mod rope;
 pub mod scheduler;
+pub mod spec;
 pub mod state;
 pub mod vision;
 pub mod weights;
@@ -29,3 +30,13 @@ pub use rope::RopeTable;
 pub use scheduler::{Scheduler, StepReport};
 pub use vision::{Grid, VisionOutput, VisionTower};
 pub use weights::Weights;
+
+/// Whether the MTP head should be built and its weights promoted from the
+/// environment (`TENYAK_MTP` overrides; otherwise off when `TENYAK_DFLASH` is set).
+pub fn mtp_head_wanted() -> bool {
+    match std::env::var("TENYAK_MTP") {
+        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => std::env::var("TENYAK_DFLASH").is_err(),
+    }
+}

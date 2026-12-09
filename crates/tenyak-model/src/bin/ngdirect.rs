@@ -102,9 +102,9 @@ fn main() {
             let mut a = vec![0u8; t.row_bytes];
             let mut b = vec![0u8; t.row_bytes];
             store.gather_ngram_row(r, &mut a).expect("mmap row");
-            std::env::set_var("TENYAK_NGRAM_DIRECT", "1");
+            store.set_ngram_direct(true);
             store.gather_ngram_row(r, &mut b).expect("direct row");
-            std::env::set_var("TENYAK_NGRAM_DIRECT", "0");
+            store.set_ngram_direct(false);
             if a != b { bad += 1; }
         }
         println!("byte-equality mmap vs O_DIRECT over 2000 rows: {} mismatches", bad);

@@ -338,7 +338,7 @@ fn main() {
         doc[1031..1031 + 2600].to_vec()
     };
     let eng = Engine::new(dir, budget, 4, max_len, SPEC_MAX_ROWS).expect("engine");
-    let has_head = eng.mtp.is_some();
+    let has_head = eng.mtp().is_some();
     let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg, m };
     let mut fails = 0usize;
     let mut fail = |msg: String| {

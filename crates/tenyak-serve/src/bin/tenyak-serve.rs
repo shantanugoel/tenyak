@@ -600,6 +600,7 @@ fn main() {
     let cfg_eos = ModelDefaults::eos_ids(&a.model);
     if !cfg_eos.is_empty() {
         eprintln!("generation_config eos_token_id: {cfg_eos:?}");
+        api.config_eos = cfg_eos;
     }
 
     let server = Server::bind(&a.listen, a.max_conns)

@@ -49,7 +49,16 @@ fn forward_workspaces(tc: &tenyak_model::TextConfig, max_tokens: usize, slots: u
         tc.linear_num_value_heads,
         64,
     ) as u64;
-    let qsa = kernels::qsa_indexer_workspace_bytes(max_tokens, slots, max_groups) as u64;
+    let qsa_idx = kernels::qsa_indexer_workspace_bytes(max_tokens, slots, max_groups) as u64;
+    let qsa_attn = kernels::qsa_attention_workspace_bytes(
+        max_tokens,
+        slots,
+        tc.num_attention_heads,
+        tc.num_key_value_heads,
+        tc.head_dim(),
+        tc.indexer_budget + tc.indexer_compress_ratio - 1,
+    ) as u64;
+    let qsa = qsa_idx.max(qsa_attn);
     (moe.max(256), gdn.max(256), qsa.max(256))
 }
 
@@ -208,28 +217,17 @@ fn main() {
     );
 
     // weights, if the store can be opened (all shards present)
-    let (weight_bytes, ngram_bytes, ngram_row_bytes) = match ModelStore::open(model_dir) {
-        Ok(s) => {
-            let row = s.ngram.as_ref().map(|t| t.row_bytes as u64);
-            // `warmable_bytes()` decides MTP from the environment alone, so it
-            // would count the head's weights even on a `--dflash` plan.  Filter
-            // with the decision above instead.
-            (
-                s.infos()
-                    .iter()
-                    .filter(|i| !i.is_ngram())
-                    .filter(|i| mtp_wanted || !i.name.starts_with("mtp."))
-                    .map(|i| i.nbytes as u64)
-                    .sum::<u64>(),
-                s.ngram_bytes(),
-                row,
-            )
-        }
-        Err(e) => {
-            println!("(weights not fully present: {e})");
-            (0, 0, None)
-        }
-    };
+    let (weight_bytes, ngram_bytes, ngram_row_bytes) =
+        match ModelStore::open_with_options(model_dir, tenyak_model::StoreOptions { include_mtp: mtp_wanted }) {
+            Ok(s) => {
+                let row = s.ngram.as_ref().map(|t| t.row_bytes as u64);
+                (s.warmable_bytes(), s.ngram_bytes(), row)
+            }
+            Err(e) => {
+                println!("(weights not fully present: {e})");
+                (0, 0, None)
+            }
+        };
     if weight_bytes > 0 {
         println!(
             "weights: {:.1} GiB resident (experts + dense), n-gram table {:.1} GiB streamed, total params {:.2}B",
@@ -241,7 +239,7 @@ fn main() {
 
     let _s = Stream::new().expect("stream");
     // `Engine::new` skips the MTP head when the DFlash2 drafter is in use
-    // (`tenyak_model::mtp_head_wanted`), so the plan must skip it too --
+    // (`tenyak_engine::mtp_head_wanted`), so the plan must skip it too --
     // otherwise it counts KV and a workspace that will never be allocated.
     //
     // `mtp_head_wanted()` decides by reading `TENYAK_DFLASH` from the

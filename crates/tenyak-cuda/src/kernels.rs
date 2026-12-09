@@ -23,7 +23,6 @@ extern "C" {
     ) -> c_int;
 
     // ---- GDN -----------------------------------------------------------
-    fn ty_gdn_chunk_workspace_bytes(t: c_int) -> usize;
     fn ty_gdn_chunk_workspace_bytes_ex(t: c_int, hv: c_int, chunk_size: c_int) -> usize;
     fn ty_gdn_chunk(
         q_raw: *const c_void,
@@ -88,16 +87,6 @@ extern "C" {
         dv: c_int,
         stream: *mut c_void,
     ) -> c_int;
-    fn ty_gdn_norm_gated(
-        x: *const c_void,
-        w: *const c_void,
-        gate: *const c_void,
-        out: *mut c_void,
-        rows: c_int,
-        dim: c_int,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> c_int;
 
     // ---- QSA -----------------------------------------------------------
     fn ty_qsa_q_prep(
@@ -131,6 +120,14 @@ extern "C" {
         slot_bytes: i64,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_qsa_attention_workspace_bytes(
+        max_t: c_int,
+        s: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        w: c_int,
+    ) -> usize;
     fn ty_qsa_attention_gated_kv(
         q: *const c_void,
         k: *const c_void,
@@ -153,28 +150,8 @@ extern "C" {
         gate_ld: c_int,
         kv_fmt: c_int,
         slot_bytes: i64,
-        stream: *mut c_void,
-    ) -> c_int;
-    fn ty_qsa_attention_gated(
-        q: *const c_void,
-        k: *const c_void,
-        v: *const c_void,
-        out_idx: *const c_int,
-        k_cache: *mut c_void,
-        v_cache: *mut c_void,
-        slot: *const c_int,
-        pos: *const c_int,
-        kv_len: *mut c_int,
-        out: *mut c_void,
-        t: c_int,
-        s: c_int,
-        max_len: c_int,
-        hq: c_int,
-        hkv: c_int,
-        d: c_int,
-        w: c_int,
-        gate: *const c_void,
-        gate_ld: c_int,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
         stream: *mut c_void,
     ) -> c_int;
     fn ty_qsa_norm_heads(
@@ -248,6 +225,8 @@ extern "C" {
         hkv: c_int,
         d: c_int,
         w: c_int,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
         stream: *mut c_void,
     ) -> c_int;
 
@@ -503,10 +482,6 @@ fn check(rc: c_int) -> CudaResult<()> {
 
 // ---------------------------------------------------------------- GDN
 
-pub fn gdn_chunk_workspace_bytes(t: usize) -> usize {
-    unsafe { ty_gdn_chunk_workspace_bytes(t as c_int) }
-}
-
 /// Workspace for the chunk path including the pre-pass outputs, which are sized
 /// by (chunks, value heads, chunk size) rather than by `t` alone.
 pub fn gdn_chunk_workspace_bytes_ex(t: usize, hv: usize, chunk_size: usize) -> usize {
@@ -603,22 +578,6 @@ pub fn gdn_recurrent_snap(
             workspace_bytes, t as c_int, hk as c_int, hv as c_int, dk as c_int, dv as c_int,
             s.as_ptr(),
         )
-    })
-}
-
-/// `out = x * rsqrt(mean(x^2)+eps) * w * silu(gate)`, with `w` used directly.
-pub fn gdn_norm_gated(
-    s: &Stream,
-    x: *const c_void,
-    w: *const c_void,
-    gate: *const c_void,
-    out: *mut c_void,
-    rows: usize,
-    dim: usize,
-    eps: f32,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_gdn_norm_gated(x, w, gate, out, rows as c_int, dim as c_int, eps, s.as_ptr())
     })
 }
 
@@ -738,8 +697,32 @@ pub fn qsa_kv_write(
     })
 }
 
-/// [`qsa_attention_gated`] over a KV cache of format `dtype` whose per-slot
-/// stride is `slot_bytes` (ignored for bf16, whose stride is `max_len` rows).
+/// Workspace bytes needed by [`qsa_attention_gated_kv`] / [`qsa_attention`] for
+/// call lengths up to `max_t` (split-K flash-decoding partials and tensor-core
+/// tile-union scratch).
+pub fn qsa_attention_workspace_bytes(
+    max_t: usize,
+    slots: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+) -> usize {
+    unsafe {
+        ty_qsa_attention_workspace_bytes(
+            max_t as c_int,
+            slots as c_int,
+            hq as c_int,
+            hkv as c_int,
+            d as c_int,
+            w as c_int,
+        )
+    }
+}
+
+/// [`qsa_attention`] over a KV cache of format `dtype` whose per-slot stride is
+/// `slot_bytes` (ignored for bf16, whose stride is `max_len` rows), with optional
+/// output gating (`out *= bf16(sigmoid(gate))`).
 pub fn qsa_attention_gated_kv(
     s: &Stream,
     q: *const c_void,
@@ -763,45 +746,15 @@ pub fn qsa_attention_gated_kv(
     gate_ld: usize,
     dtype: KvDtype,
     slot_bytes: usize,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
 ) -> CudaResult<()> {
     check(unsafe {
         ty_qsa_attention_gated_kv(
             q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
             slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
-            gate, gate_ld as c_int, dtype.code(), slot_bytes as i64, s.as_ptr(),
-        )
-    })
-}
-
-/// [`qsa_attention`] followed by `out *= bf16(sigmoid(gate))`, the gate of row
-/// (t, h) at `gate + (t * hq + h) * gate_ld` (fused into the tensor-core path).
-pub fn qsa_attention_gated(
-    s: &Stream,
-    q: *const c_void,
-    k: *const c_void,
-    v: *const c_void,
-    out_idx: *const i32,
-    k_cache: *mut c_void,
-    v_cache: *mut c_void,
-    slot: *const i32,
-    pos: *const i32,
-    kv_len: *mut i32,
-    out: *mut c_void,
-    t: usize,
-    slots: usize,
-    max_len: usize,
-    hq: usize,
-    hkv: usize,
-    d: usize,
-    w: usize,
-    gate: *const c_void,
-    gate_ld: usize,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_qsa_attention_gated(
-            q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
-            slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
-            gate, gate_ld as c_int, s.as_ptr(),
+            gate, gate_ld as c_int, dtype.code(), slot_bytes as i64, workspace, workspace_bytes,
+            s.as_ptr(),
         )
     })
 }
@@ -906,12 +859,14 @@ pub fn qsa_attention(
     hkv: usize,
     d: usize,
     w: usize,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
 ) -> CudaResult<()> {
     check(unsafe {
         ty_qsa_attention(
             q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
             slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
-            s.as_ptr(),
+            workspace, workspace_bytes, s.as_ptr(),
         )
     })
 }

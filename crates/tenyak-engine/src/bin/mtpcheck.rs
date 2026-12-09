@@ -142,7 +142,7 @@ fn main() {
     assert_eq!(trunk_hidden.len(), t * hdim);
 
     let mut engine = Engine::new(model_dir, t.max(8), 2, 512, t).expect("engine");
-    if engine.mtp.is_none() {
+    if engine.mtp().is_none() {
         eprintln!("this checkpoint has no MTP head");
         std::process::exit(1);
     }

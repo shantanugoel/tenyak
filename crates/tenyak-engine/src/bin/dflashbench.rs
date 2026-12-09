@@ -65,10 +65,10 @@ fn main() {
     let chunk = 8192;
     let mut e = Engine::new(model, chunk, 1, prompt.len() + gen + 16, 8).expect("engine");
     let cols: usize = arg(&args, "--cols").map(|v| v.parse().unwrap()).unwrap_or(e.cfg.vocab_size);
-    if (!plain && mtp_k == 0) || std::env::var("DF_HOOKS").is_ok() {
+    if mtp_k == 0 && (!plain || std::env::var("DF_HOOKS").is_ok()) {
         e.enable_dflash(Path::new(&ddir), block).expect("dflash");
     }
-    if mtp_k > 0 && e.mtp.is_none() {
+    if mtp_k > 0 && e.mtp().is_none() {
         eprintln!(
             "--mtp {mtp_k} needs the MTP head, but it was not built: TENYAK_DFLASH is set, so \
              Engine::new skipped it. Set TENYAK_MTP=1 to build it for this A/B."

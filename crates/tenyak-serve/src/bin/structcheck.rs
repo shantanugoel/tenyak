@@ -143,7 +143,7 @@ fn main() {
         .expect("engine");
     let dflash = engine.enable_dflash_from_env().expect("dflash");
     let drafter = if dflash { "DFlash2" } else { "MTP" };
-    if !dflash && engine.mtp.is_none() {
+    if !dflash && engine.mtp().is_none() {
         println!("structcheck: the checkpoint has no MTP head and TENYAK_DFLASH is not set; nothing to check");
         std::process::exit(1);
     }

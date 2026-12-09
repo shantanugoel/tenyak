@@ -252,6 +252,239 @@ pub struct QsaState {
     pub kv_slot: usize,
 }
 
+/// Shared QSA KV-cache + sparse-indexer bank used by both the trunk's
+/// `n_full` attention layers and the 1-layer MTP head.
+pub struct QsaBank {
+    /// `[layers, slots, max_len, kv_row]` in `kv_dtype`.
+    kv_k: Layered,
+    kv_v: Layered,
+    /// bf16 `[layers, slots, max_groups, indexer_head_dim]` — pooled indexer keys.
+    idx_k: Layered,
+    /// bf16 `[layers, slots, ratio, indexer_head_dim]` — incomplete group tail keys.
+    idx_tail: Layered,
+    /// i32 `[layers, slots, ratio]` — positions of the tail tokens.
+    idx_tail_pos: Layered,
+    /// i32 `[layers, slots]`
+    idx_tail_len: Layered,
+    /// i32 `[layers, slots]` — completed groups so far.
+    idx_ngroups: Layered,
+    /// i32 `[layers, slots]` — KV length per layer per slot.
+    kv_len: Layered,
+
+    pub layers: usize,
+    pub max_len: usize,
+    pub max_groups: usize,
+    pub kv_row: usize,
+    pub group: usize,
+    pub ratio: usize,
+    pub paged: bool,
+    pub kv_dtype: KvDtype,
+}
+
+impl QsaBank {
+    pub fn new(
+        cfg: &TextConfig,
+        layers: usize,
+        slots: usize,
+        max_len: usize,
+        max_groups: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        let ratio = cfg.indexer_compress_ratio;
+        let idx_dim = cfg.indexer_head_dim;
+        let positional = if paged { Layered::new_paged } else { Layered::new };
+        let kv_row = StatePool::kv_row_bytes(cfg, kv_dtype)?;
+        let kv_per = kv_slice_bytes(max_len, kv_row, paged);
+        let lbl = |name: &str| {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix} {name}")
+            }
+        };
+        Ok(Self {
+            kv_k: positional(layers, slots, kv_per, &lbl("kv_k"))?,
+            kv_v: positional(layers, slots, kv_per, &lbl("kv_v"))?,
+            idx_k: positional(layers, slots, max_groups * idx_dim * 2, &lbl("idx_k"))?,
+            idx_tail: Layered::new(layers, slots, ratio * idx_dim * 2, &lbl("idx_tail"))?,
+            idx_tail_pos: Layered::new(layers, slots, ratio * 4, &lbl("idx_tail_pos"))?,
+            idx_tail_len: Layered::new(layers, slots, 4, &lbl("idx_tail_len"))?,
+            idx_ngroups: Layered::new(layers, slots, 4, &lbl("idx_ngroups"))?,
+            kv_len: Layered::new(layers, slots, 4, &lbl("kv_len"))?,
+            layers,
+            max_len,
+            max_groups,
+            kv_row,
+            group: idx_dim * 2,
+            ratio,
+            paged,
+            kv_dtype,
+        })
+    }
+
+    fn kv_want(&self, end: usize) -> (usize, usize) {
+        let rows = (end + KV_PAD).min(self.max_len);
+        (rows * self.kv_row, (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * self.group)
+    }
+
+    pub fn kv_need(&self, slot: usize, end: usize) -> usize {
+        let (kv, idx) = self.kv_want(end);
+        self.kv_k.need(slot, kv) + self.kv_v.need(slot, kv) + self.idx_k.need(slot, idx)
+    }
+
+    pub fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> {
+        let (kv, idx) = self.kv_want(end);
+        Ok(self.kv_k.commit(slot, kv)? + self.kv_v.commit(slot, kv)? + self.idx_k.commit(slot, idx)?)
+    }
+
+    pub fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
+        let (kv, idx) = keep.map_or((0, 0), |e| self.kv_want(e));
+        Ok(self.kv_k.trim(slot, kv)? + self.kv_v.trim(slot, kv)? + self.idx_k.trim(slot, idx)?)
+    }
+
+    pub fn kv_committed(&self, slot: usize) -> usize {
+        self.kv_k.committed(slot) + self.kv_v.committed(slot) + self.idx_k.committed(slot)
+    }
+
+    pub fn kv_rows(&self, slot: usize) -> usize {
+        if !self.paged {
+            return self.max_len;
+        }
+        let kv = self.kv_k.committed_per_layer(slot).min(self.kv_v.committed_per_layer(slot))
+            / self.kv_row.max(1);
+        let groups = self.idx_k.committed_per_layer(slot) / self.group.max(1);
+        kv.min(groups.saturating_sub(1) * self.ratio)
+    }
+
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.paged {
+            return 0;
+        }
+        let (kv, idx) = self.kv_want(end);
+        let g = VmmRange::granularity().max(1);
+        let r = |b: usize, per: usize| b.next_multiple_of(g).min(per);
+        self.layers * (2 * r(kv, self.kv_k.per) + r(idx, self.idx_k.per))
+    }
+
+    pub fn kv_remap_for_test(&self, qi: usize, slot: usize, row: usize) -> Result<(), String> {
+        self.kv_k.remap_for_test(qi, slot, row * self.kv_row)
+    }
+
+    /// Layer-base pointers (slot 0) that batched QSA kernels index by slot.
+    pub fn qsa_state(&self, qi: usize) -> QsaState {
+        self.qsa_state_slot(qi, 0)
+    }
+
+    /// QSA pointers for a specific `(layer, slot)`.
+    pub fn qsa_state_slot(&self, qi: usize, slot: usize) -> QsaState {
+        QsaState {
+            kv_k: self.kv_k.at(qi, slot),
+            kv_v: self.kv_v.at(qi, slot),
+            idx_k: self.idx_k.at(qi, slot),
+            idx_tail: self.idx_tail.at(qi, slot),
+            idx_tail_pos: self.idx_tail_pos.at(qi, slot) as *mut i32,
+            idx_tail_len: self.idx_tail_len.at(qi, slot) as *mut i32,
+            idx_ngroups: self.idx_ngroups.at(qi, slot) as *mut i32,
+            kv_len: self.kv_len.at(qi, slot) as *mut i32,
+            kv_dtype: self.kv_dtype,
+            kv_slot: self.kv_k.per,
+        }
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.kv_k.bytes()
+            + self.kv_v.bytes()
+            + self.idx_k.bytes()
+            + self.idx_tail.bytes()
+            + self.idx_tail_pos.bytes()
+            + self.idx_tail_len.bytes()
+            + self.idx_ngroups.bytes()
+            + self.kv_len.bytes()
+    }
+
+    /// Fixed (non-positional) per-slot bytes across all layers of this bank.
+    pub fn fixed_per_slot_bytes(&self) -> usize {
+        [&self.idx_tail, &self.idx_tail_pos, &self.idx_tail_len, &self.idx_ngroups]
+            .iter()
+            .map(|l| l.layers * l.per)
+            .sum()
+    }
+
+    /// Positional bytes per token across all layers of this bank.
+    pub fn per_token_bytes(&self) -> usize {
+        self.layers * (2 * self.kv_row + self.idx_k.per / self.max_len.max(1))
+    }
+
+    pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
+        for (l, positional, zero_only) in [
+            (&self.kv_k, true, false),
+            (&self.kv_v, true, false),
+            (&self.idx_k, true, false),
+            (&self.idx_tail, false, false),
+            (&self.idx_tail_pos, false, false),
+            (&self.idx_tail_len, false, false),
+            (&self.idx_ngroups, false, false),
+            (&self.kv_len, false, true),
+        ] {
+            if l.per == 0 || l.layers == 0 {
+                continue;
+            }
+            let value = if !zero_only && reset_poison(positional) { 0xFF } else { 0 };
+            let n = l.committed_per_layer(slot);
+            for layer in 0..l.layers {
+                memset(l.at(layer, slot), value, n)
+                    .map_err(|e| format!("reset qsa slot {slot}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
+        for l in [&self.idx_tail, &self.idx_tail_pos, &self.idx_tail_len, &self.idx_ngroups, &self.kv_len] {
+            if l.per == 0 || l.layers == 0 {
+                continue;
+            }
+            for layer in 0..l.layers {
+                memset(l.at(layer, slot), 0, l.per)
+                    .map_err(|e| format!("reset qsa slot {slot}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append_running_pieces(&self, slot: usize, out: &mut Vec<(*mut c_void, usize)>) {
+        for l in 0..self.idx_tail.layers {
+            out.push((self.idx_tail.at(l, slot), self.idx_tail.per));
+            out.push((self.idx_tail_pos.at(l, slot), self.idx_tail_pos.per));
+            out.push((self.idx_tail_len.at(l, slot), self.idx_tail_len.per));
+            out.push((self.idx_ngroups.at(l, slot), self.idx_ngroups.per));
+            out.push((self.kv_len.at(l, slot), self.kv_len.per));
+        }
+    }
+
+    pub(crate) fn positional(&self, slot: usize, r: usize, kv: bool, idx: bool) -> Vec<(*mut c_void, usize)> {
+        let mut v = Vec::new();
+        for l in 0..self.kv_k.layers {
+            if kv {
+                v.push((self.kv_k.at(l, slot), r * self.kv_row));
+                v.push((self.kv_v.at(l, slot), r * self.kv_row));
+            }
+            if idx {
+                v.push((self.idx_k.at(l, slot), (r / self.ratio) * self.group));
+            }
+        }
+        v
+    }
+
+    pub(crate) fn pooled_keys(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
+        (0..self.idx_k.layers)
+            .map(|l| (self.idx_k.at(l, slot), (r / self.ratio) * self.group))
+            .collect()
+    }
+}
+
 pub struct StatePool {
     pub slots: usize,
     pub max_len: usize,
@@ -261,26 +494,8 @@ pub struct StatePool {
     /// bf16 `[n_linear, slots, conv_dim, K-1]` — DeltaNet conv history.
     gdn_conv: Layered,
 
-    /// `[n_full, slots, max_len, row]`: one token's row is `kv_row` bytes,
-    /// bf16 `[nkv, head_dim]` or a quantised row (`kernels/tenyak_kvq.cuh`).
-    /// A paged pool rounds each slot's slice up to whole pages.
-    kv_k: Layered,
-    /// The same for V.
-    kv_v: Layered,
-    /// bf16 `[n_full, slots, max_groups, indexer_head_dim]` — pooled indexer keys.
-    idx_k: Layered,
-    /// bf16 `[n_full, slots, ratio, indexer_head_dim]` — the raw indexer keys
-    /// of the tokens that do not yet fill a complete group.
-    idx_tail: Layered,
-    /// i32 `[n_full, slots, ratio]` — positions of the tail tokens.
-    idx_tail_pos: Layered,
-    /// i32 `[n_full, slots]`
-    idx_tail_len: Layered,
-    /// i32 `[n_full, slots]` — completed groups so far.
-    idx_ngroups: Layered,
-    /// i32 `[n_full, slots]` — KV length per layer per slot, maintained by the
-    /// attention kernel (atomicMax of pos+1).
-    kv_len: Layered,
+    /// Trunk QSA KV-cache and sparse-indexer bank (`n_full` layers).
+    pub qsa: QsaBank,
 
     /// bf16 `[n_ple, slots, hc_count*hidden, (k-1)*dilation]` — PLE conv state.
     ple_conv: Layered,
@@ -377,10 +592,8 @@ impl StatePool {
         let dv = cfg.linear_value_head_dim;
         let conv_dim = dk * cfg.linear_num_key_heads * 2 + dv * hv;
         let ratio = cfg.indexer_compress_ratio;
-        let idx_dim = cfg.indexer_head_dim;
-        let positional = if paged { Layered::new_paged } else { Layered::new };
-        let kv_row = Self::kv_row_bytes(cfg, kv_dtype)?;
-        let kv_per = kv_slice_bytes(max_len, kv_row, paged);
+        let qsa = QsaBank::new(cfg, n_full, slots, max_len, max_groups, paged, kv_dtype, "")?;
+        let kv_row = qsa.kv_row;
 
         let hdim = cfg.hc_count * cfg.hidden_size;
         let ple_state = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
@@ -397,14 +610,7 @@ impl StatePool {
                 conv_dim * (cfg.linear_conv_kernel_dim - 1) * 2,
                 "gdn_conv",
             )?,
-            kv_k: positional(n_full, slots, kv_per, "kv_k")?,
-            kv_v: positional(n_full, slots, kv_per, "kv_v")?,
-            idx_k: positional(n_full, slots, max_groups * idx_dim * 2, "idx_k")?,
-            idx_tail: Layered::new(n_full, slots, ratio * idx_dim * 2, "idx_tail")?,
-            idx_tail_pos: Layered::new(n_full, slots, ratio * 4, "idx_tail_pos")?,
-            idx_tail_len: Layered::new(n_full, slots, 4, "idx_tail_len")?,
-            idx_ngroups: Layered::new(n_full, slots, 4, "idx_ngroups")?,
-            kv_len: Layered::new(n_full, slots, 4, "kv_len")?,
+            qsa,
             ple_conv: Layered::new(n_ple, slots, hdim * ple_state * 2, "ple_conv")?,
             ngram_ctx,
             seq_len: vec![0; slots],
@@ -422,68 +628,45 @@ impl StatePool {
 
     // ---- the paged KV cache ---------------------------------------------
 
-    /// Per-layer bytes `slot` must have backed to write rows below `end`:
-    /// `(KV rows, pooled keys)`, with [`KV_PAD`] rows of slack.
-    fn kv_want(&self, end: usize) -> (usize, usize) {
-        let rows = (end + KV_PAD).min(self.max_len);
-        let group = self.idx_k.per / self.max_groups.max(1);
-        (rows * self.kv_row, (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * group)
-    }
-
     /// Bytes [`StatePool::kv_commit`] of `end` would map for `slot` (0 when
     /// not paged).
     pub fn kv_need(&self, slot: usize, end: usize) -> usize {
-        let (kv, idx) = self.kv_want(end);
-        self.kv_k.need(slot, kv) + self.kv_v.need(slot, kv) + self.idx_k.need(slot, idx)
+        self.qsa.kv_need(slot, end)
     }
 
     /// Back `slot`'s KV rows and pooled keys for rows below `end` (plus the
     /// slack), in every layer.  Returns the bytes mapped.
     pub fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> {
-        let (kv, idx) = self.kv_want(end);
-        Ok(self.kv_k.commit(slot, kv)? + self.kv_v.commit(slot, kv)? + self.idx_k.commit(slot, idx)?)
+        self.qsa.kv_commit(slot, end)
     }
 
     /// Release `slot`'s pages past those rows below `keep` need (`None`:
     /// all of them).  The stream must be idle.  Returns the bytes released.
     pub fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
-        let (kv, idx) = keep.map_or((0, 0), |e| self.kv_want(e));
-        Ok(self.kv_k.trim(slot, kv)? + self.kv_v.trim(slot, kv)? + self.idx_k.trim(slot, idx)?)
+        self.qsa.kv_trim(slot, keep)
     }
 
     /// Bytes of `slot`'s KV rows and pooled keys that are backed.
     pub fn kv_committed(&self, slot: usize) -> usize {
-        self.kv_k.committed(slot) + self.kv_v.committed(slot) + self.idx_k.committed(slot)
+        self.qsa.kv_committed(slot)
     }
 
     /// Rows of `slot` that may be written and read (everything when not
     /// paged).
     pub fn kv_rows(&self, slot: usize) -> usize {
-        if !self.paged {
-            return self.max_len;
-        }
-        let group = self.idx_k.per / self.max_groups.max(1);
-        let kv = self.kv_k.committed_per_layer(slot).min(self.kv_v.committed_per_layer(slot)) / self.kv_row.max(1);
-        let groups = self.idx_k.committed_per_layer(slot) / group.max(1);
-        kv.min(groups.saturating_sub(1) * self.ratio)
+        self.qsa.kv_rows(slot)
     }
 
     /// Bytes [`StatePool::kv_commit`] would map for a slot that has nothing
     /// backed, to write rows below `end`.
     pub fn kv_fresh(&self, end: usize) -> usize {
-        if !self.paged {
-            return 0;
-        }
-        let (kv, idx) = self.kv_want(end);
-        let g = VmmRange::granularity().max(1);
-        let r = |b: usize, per: usize| b.next_multiple_of(g).min(per);
-        self.n_full * (2 * r(kv, self.kv_k.per) + r(idx, self.idx_k.per))
+        self.qsa.kv_fresh(end)
     }
 
     /// Verification only: see [`Layered::remap_for_test`] (KV keys of
     /// sparse-attention layer `qi`, the page under row `row`).
     pub fn kv_remap_for_test(&self, qi: usize, slot: usize, row: usize) -> Result<(), String> {
-        self.kv_k.remap_for_test(qi, slot, row * self.kv_row)
+        self.qsa.kv_remap_for_test(qi, slot, row)
     }
 
     // ---- per-(layer, slot) pointers ------------------------------------
@@ -496,55 +679,13 @@ impl StatePool {
     pub fn gdn_conv(&self, gi: usize, slot: usize) -> *mut c_void {
         self.gdn_conv.at(gi, slot)
     }
-    pub fn kv_k(&self, qi: usize, slot: usize) -> *mut c_void {
-        self.kv_k.at(qi, slot)
-    }
-    pub fn kv_v(&self, qi: usize, slot: usize) -> *mut c_void {
-        self.kv_v.at(qi, slot)
-    }
-    pub fn idx_k(&self, qi: usize, slot: usize) -> *mut c_void {
-        self.idx_k.at(qi, slot)
-    }
-    pub fn idx_tail(&self, qi: usize, slot: usize) -> *mut c_void {
-        self.idx_tail.at(qi, slot)
-    }
-    pub fn idx_tail_pos(&self, qi: usize, slot: usize) -> *mut i32 {
-        self.idx_tail_pos.at(qi, slot) as *mut i32
-    }
-    pub fn idx_tail_len(&self, qi: usize, slot: usize) -> *mut i32 {
-        self.idx_tail_len.at(qi, slot) as *mut i32
-    }
-    pub fn idx_ngroups(&self, qi: usize, slot: usize) -> *mut i32 {
-        self.idx_ngroups.at(qi, slot) as *mut i32
-    }
-    pub fn kv_len(&self, qi: usize, slot: usize) -> *mut i32 {
-        self.kv_len.at(qi, slot) as *mut i32
-    }
-    pub fn ple_conv(&self, pi: usize, slot: usize) -> *mut c_void {
-        self.ple_conv.at(pi, slot)
-    }
 
     /// The QSA state of sparse-attention layer `qi`.
     pub fn qsa_state(&self, qi: usize) -> QsaState {
-        QsaState {
-            kv_k: self.kv_k.at(qi, 0),
-            kv_v: self.kv_v.at(qi, 0),
-            idx_k: self.idx_k.at(qi, 0),
-            idx_tail: self.idx_tail.at(qi, 0),
-            idx_tail_pos: self.idx_tail_pos.at(qi, 0) as *mut i32,
-            idx_tail_len: self.idx_tail_len.at(qi, 0) as *mut i32,
-            idx_ngroups: self.idx_ngroups.at(qi, 0) as *mut i32,
-            kv_len: self.kv_len.at(qi, 0) as *mut i32,
-            kv_dtype: self.kv_dtype,
-            kv_slot: self.kv_k.per,
-        }
+        self.qsa.qsa_state(qi)
     }
 
     // ---- per-layer bases ------------------------------------------------
-    //
-    // The batched kernels take one layer's whole `[slots, ...]` array and index
-    // it with a per-token slot id, so a call that mixes streams passes the layer
-    // base instead of a single slot's slice.  `at(layer, 0)` *is* that base.
 
     /// fp32 `[slots, Hv, Dk, Dv]` for DeltaNet layer `gi`.
     pub fn gdn_state_layer(&self, gi: usize) -> *mut f32 {
@@ -554,30 +695,6 @@ impl StatePool {
     pub fn gdn_conv_layer(&self, gi: usize) -> *mut c_void {
         self.gdn_conv.at(gi, 0)
     }
-    pub fn kv_k_layer(&self, qi: usize) -> *mut c_void {
-        self.kv_k.at(qi, 0)
-    }
-    pub fn kv_v_layer(&self, qi: usize) -> *mut c_void {
-        self.kv_v.at(qi, 0)
-    }
-    pub fn idx_k_layer(&self, qi: usize) -> *mut c_void {
-        self.idx_k.at(qi, 0)
-    }
-    pub fn idx_tail_layer(&self, qi: usize) -> *mut c_void {
-        self.idx_tail.at(qi, 0)
-    }
-    pub fn idx_tail_pos_layer(&self, qi: usize) -> *mut i32 {
-        self.idx_tail_pos.at(qi, 0) as *mut i32
-    }
-    pub fn idx_tail_len_layer(&self, qi: usize) -> *mut i32 {
-        self.idx_tail_len.at(qi, 0) as *mut i32
-    }
-    pub fn idx_ngroups_layer(&self, qi: usize) -> *mut i32 {
-        self.idx_ngroups.at(qi, 0) as *mut i32
-    }
-    pub fn kv_len_layer(&self, qi: usize) -> *mut i32 {
-        self.kv_len.at(qi, 0) as *mut i32
-    }
     /// bf16 `[slots, hc_count*hidden, (k-1)*dilation]` for PLE layer `pi`.
     pub fn ple_conv_layer(&self, pi: usize) -> *mut c_void {
         self.ple_conv.at(pi, 0)
@@ -585,38 +702,18 @@ impl StatePool {
 
     // ---- accounting -----------------------------------------------------
 
-    fn layered(&self) -> [&Layered; 10] {
-        [
-            &self.gdn_state,
-            &self.gdn_conv,
-            &self.kv_k,
-            &self.kv_v,
-            &self.idx_k,
-            &self.idx_tail,
-            &self.idx_tail_pos,
-            &self.idx_tail_len,
-            &self.idx_ngroups,
-            &self.ple_conv,
-        ]
-    }
-
     /// Device bytes held by the pool.
     pub fn device_bytes(&self) -> usize {
-        self.layered().iter().map(|l| l.bytes()).sum::<usize>() + self.kv_len.bytes()
+        self.gdn_state.bytes() + self.gdn_conv.bytes() + self.ple_conv.bytes() + self.qsa.device_bytes()
     }
 
     /// Bytes one sequence costs, split into the fixed part and the per-token part.
     pub fn per_slot_bytes(&self) -> (usize, usize) {
-        let fixed: usize = [0usize, 1, 5, 6, 7, 8, 9]
-            .iter()
-            .map(|&i| {
-                let l = self.layered()[i];
-                l.layers * l.per
-            })
-            .sum();
-        // (a paged slice is rounded up to a page: count the rows themselves)
-        let per_token = self.n_full * (2 * self.kv_row + self.idx_k.per / self.max_len.max(1));
-        (fixed, per_token)
+        let fixed = self.gdn_state.layers * self.gdn_state.per
+            + self.gdn_conv.layers * self.gdn_conv.per
+            + self.ple_conv.layers * self.ple_conv.per
+            + self.qsa.fixed_per_slot_bytes();
+        (fixed, self.qsa.per_token_bytes())
     }
 
     pub fn alloc_slot(&mut self, eos: u64) -> Option<usize> {
@@ -658,54 +755,36 @@ impl StatePool {
     /// shown to be enough.  `TENYAK_RESET_POISON=all` poisons every buffer,
     /// the control that shows the poison does reach the logits when read.
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
-        for (i, l) in self.layered().iter().enumerate() {
+        let value = if reset_poison(false) { 0xFF } else { 0 };
+        for l in [&self.gdn_state, &self.gdn_conv, &self.ple_conv] {
             if l.per == 0 || l.layers == 0 {
                 continue;
             }
-            let value = if reset_poison(POSITIONAL.contains(&i)) { 0xFF } else { 0 };
-            // (a paged buffer: the pages it has)
-            let n = l.committed_per_layer(slot);
             for layer in 0..l.layers {
-                let p = l.at(layer, slot);
-                memset(p, value, n).map_err(|e| format!("reset slot {slot}: {e}"))?;
+                memset(l.at(layer, slot), value, l.per)
+                    .map_err(|e| format!("reset slot {slot}: {e}"))?;
             }
         }
-        for layer in 0..self.kv_len.layers {
-            let p = self.kv_len.at(layer, slot);
-            memset(p, 0, 4).map_err(|e| format!("reset kv_len: {e}"))?;
-        }
-        Ok(())
+        self.qsa.reset_slot(slot)
     }
 
     /// Zero only the parts of one slot's state that are not addressed by
     /// position: the DeltaNet recurrence and conv history, the PLE conv, the
-    /// indexer tail and group counters, and `kv_len`.  The KV rows and the
-    /// pooled indexer keys are left as they are: every kernel reads them only
-    /// below `kv_len` / `ngroups` (checked with `TENYAK_RESET_POISON`), and a
-    /// new sequence overwrites each row before it reads it.  At 128k this
-    /// skips a 2.6 GiB memset per slot.
+    /// indexer tail and group counters, and `kv_len`.
     pub fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
-        for (i, l) in self.layered().iter().enumerate() {
-            if l.per == 0 || l.layers == 0 || POSITIONAL.contains(&i) {
+        for l in [&self.gdn_state, &self.gdn_conv, &self.ple_conv] {
+            if l.per == 0 || l.layers == 0 {
                 continue;
             }
             for layer in 0..l.layers {
-                memset(l.at(layer, slot), 0, l.per).map_err(|e| format!("reset slot {slot}: {e}"))?;
+                memset(l.at(layer, slot), 0, l.per)
+                    .map_err(|e| format!("reset slot {slot}: {e}"))?;
             }
         }
-        for layer in 0..self.kv_len.layers {
-            memset(self.kv_len.at(layer, slot), 0, 4).map_err(|e| format!("reset kv_len: {e}"))?;
-        }
-        Ok(())
+        self.qsa.reset_slot_state(slot)
     }
 
     /// The device pieces of one slot's recurrent state, in a fixed order.
-    ///
-    /// These are the parts a forward pass *changes irreversibly*: the
-    /// DeltaNet recurrence, the two conv histories, and the indexer's
-    /// compression-group bookkeeping.  The KV cache is not among them — its
-    /// rows are addressed by position, so a rejected row is simply
-    /// overwritten by the next write.
     pub(crate) fn pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         let mut v: Vec<(*mut c_void, usize)> = Vec::new();
         for l in 0..self.gdn_state.layers {
@@ -717,40 +796,18 @@ impl StatePool {
         for l in 0..self.ple_conv.layers {
             v.push((self.ple_conv.at(l, slot), self.ple_conv.per));
         }
-        for l in 0..self.idx_tail.layers {
-            v.push((self.idx_tail.at(l, slot), self.idx_tail.per));
-            v.push((self.idx_tail_pos.at(l, slot), self.idx_tail_pos.per));
-            v.push((self.idx_tail_len.at(l, slot), self.idx_tail_len.per));
-            v.push((self.idx_ngroups.at(l, slot), self.idx_ngroups.per));
-            v.push((self.kv_len.at(l, slot), self.kv_len.per));
-        }
+        self.qsa.append_running_pieces(slot, &mut v);
         v
     }
 
-    /// The device ranges of one slot that hold its first `r` positions: the
-    /// KV rows `[0, r)` of every QSA layer (k, then v) and the pooled indexer
-    /// keys of the `r / ratio` complete groups, per layer.  Copying them and a
-    /// snapshot taken at `r` from one slot to another gives the second slot
-    /// the first one's state at `r` (the per-slot layout is contiguous, so
-    /// each range is one copy).  `idx`: include the pooled keys.
+    /// The device ranges of one slot that hold its first `r` positions.
     pub(crate) fn positional(&self, slot: usize, r: usize, idx: bool) -> Vec<(*mut c_void, usize)> {
-        let row = self.kv_row;
-        let group = self.idx_k.per / self.max_groups.max(1);
-        let mut v = Vec::new();
-        for l in 0..self.kv_k.layers {
-            v.push((self.kv_k.at(l, slot), r * row));
-            v.push((self.kv_v.at(l, slot), r * row));
-            if idx {
-                v.push((self.idx_k.at(l, slot), (r / self.ratio) * group));
-            }
-        }
-        v
+        self.qsa.positional(slot, r, true, idx)
     }
 
     /// [`StatePool::positional`]'s pooled-key ranges alone.
     pub(crate) fn pooled_keys(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
-        let group = self.idx_k.per / self.max_groups.max(1);
-        (0..self.idx_k.layers).map(|l| (self.idx_k.at(l, slot), (r / self.ratio) * group)).collect()
+        self.qsa.pooled_keys(slot, r)
     }
 
     /// How many bytes one slot's snapshot needs.
@@ -834,10 +891,6 @@ impl StatePool {
     }
 }
 
-/// Indices into [`StatePool::layered`] of the buffers addressed by position
-/// (KV rows, pooled indexer keys): a cut-back leaves them as they are.
-const POSITIONAL: [usize; 3] = [2, 3, 4];
-
 /// `TENYAK_RESET_POISON`: see [`StatePool::reset_slot`].  `1` poisons the
 /// positional buffers, `all` (the control) every buffer.
 pub(crate) fn reset_poison(positional: bool) -> bool {
@@ -850,21 +903,18 @@ pub(crate) fn reset_poison(positional: bool) -> bool {
     level == 2 || (level == 1 && positional)
 }
 
-/// `cudaMemcpyDeviceToDevice`.
-const MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
-
 /// Copy `bytes` from one device range to another.
 pub(crate) fn copy_device_to_device(
     stream: &Stream,
     dst: *mut c_void,
-    src: *mut c_void,
+    src: *const c_void,
     bytes: usize,
 ) -> Result<(), String> {
     tenyak_cuda::memcpy_async(
         dst,
-        src as *const c_void,
+        src,
         bytes,
-        MEMCPY_DEVICE_TO_DEVICE,
+        tenyak_cuda::MEMCPY_DEVICE_TO_DEVICE,
         stream,
     )
     .map_err(|e| format!("device copy: {e}"))

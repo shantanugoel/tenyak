@@ -7,27 +7,7 @@ use std::os::raw::{c_int, c_void};
 
 use crate::{CudaResult, Stream};
 
-/// A private cuBLASLt handle with a per-shape plan cache and a bias epilogue.
-#[repr(C)]
-pub struct VisionLt {
-    _private: [u8; 0],
-}
-
 extern "C" {
-    fn ty_vision_lt_create(workspace_mb: usize) -> *mut VisionLt;
-    fn ty_vision_lt_destroy(lt: *mut VisionLt);
-    fn ty_vision_lt_linear(
-        lt: *mut VisionLt,
-        stream: *mut c_void,
-        a: *const c_void,
-        w: *const c_void,
-        bias: *const c_void,
-        c: *mut c_void,
-        m: c_int,
-        n: c_int,
-        k: c_int,
-    ) -> c_int;
-
     fn ty_vision_layernorm(
         x: *const c_void,
         w: *const c_void,
@@ -113,58 +93,6 @@ fn check(rc: c_int) -> CudaResult<()> {
         return Err(rc);
     }
     Ok(())
-}
-
-/// cuBLASLt handle for the vision tower's GEMMs.
-pub struct Lt {
-    handle: *mut VisionLt,
-}
-
-impl Lt {
-    pub fn new(workspace_mb: usize) -> Option<Self> {
-        let handle = unsafe { ty_vision_lt_create(workspace_mb) };
-        if handle.is_null() {
-            return None;
-        }
-        Some(Self { handle })
-    }
-
-    /// `C[m, n] = A[m, k] * W[n, k]^T + bias[n]`, all row-major bf16.
-    ///
-    /// The bias is applied by the GEMM's epilogue, i.e. added to the fp32
-    /// accumulator before the single rounding to bf16 — what upstream's
-    /// `F.linear` does.
-    pub fn linear(
-        &self,
-        stream: &Stream,
-        a: *const c_void,
-        w: *const c_void,
-        bias: *const c_void,
-        c: *mut c_void,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> CudaResult<()> {
-        check(unsafe {
-            ty_vision_lt_linear(
-                self.handle,
-                stream.as_ptr(),
-                a,
-                w,
-                bias,
-                c,
-                m as c_int,
-                n as c_int,
-                k as c_int,
-            )
-        })
-    }
-}
-
-impl Drop for Lt {
-    fn drop(&mut self) {
-        unsafe { ty_vision_lt_destroy(self.handle) };
-    }
 }
 
 /// `out = (x - mean) * rsqrt(var + eps) * w + b` over `[rows, dim]`, fp32

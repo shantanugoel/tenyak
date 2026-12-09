@@ -110,6 +110,8 @@ pub struct Api {
     pub vocab: usize,
     /// The engine's own end-of-sequence token.
     pub engine_eos: u32,
+    /// Additional EOS token ids from `generation_config.json`.
+    pub config_eos: Vec<u32>,
     /// Sampling defaults: the checkpoint's `generation_config.json`, then the
     /// server's flags.
     ///
@@ -291,6 +293,7 @@ impl Api {
             max_len: 4096,
             vocab: 0,
             engine_eos: 0,
+            config_eos: Vec::new(),
             defaults: ModelDefaults::default(),
             chat_defaults: ChatDefaults::default(),
             default_max_tokens: None,
@@ -368,6 +371,7 @@ impl Api {
 
     fn health(&self, conn: &mut Conn) -> io::Result<()> {
         let s = self.worker.stats();
+        let m = &s.metrics;
         let draining = self.draining.load(Ordering::SeqCst);
         let disk = json!({
             "enabled": self.worker.info().prefix_store_disk_bytes > 0,
@@ -375,12 +379,12 @@ impl Api {
             "used_bytes": s.store_disk_used.load(Ordering::Relaxed),
             "entries": s.store_disk_entries.load(Ordering::Relaxed),
             "points": s.store_disk_points.load(Ordering::Relaxed),
-            "writes": s.store_disk_writes.load(Ordering::Relaxed),
-            "hits": s.store_disk_hits.load(Ordering::Relaxed),
-            "hit_tokens": s.store_disk_tokens.load(Ordering::Relaxed),
-            "evictions": s.store_disk_evictions.load(Ordering::Relaxed),
+            "writes": m.store_disk_writes.load(Ordering::Relaxed),
+            "hits": m.store_disk_hits.load(Ordering::Relaxed),
+            "hit_tokens": m.store_disk_tokens.load(Ordering::Relaxed),
+            "evictions": m.store_disk_evictions.load(Ordering::Relaxed),
             "expired": s.store_disk_expired.load(Ordering::Relaxed),
-            "corrupt": s.store_disk_corrupt.load(Ordering::Relaxed),
+            "corrupt": m.store_disk_corrupt.load(Ordering::Relaxed),
             "skipped": s.store_disk_skipped.load(Ordering::Relaxed),
         });
         let store = json!({
@@ -389,10 +393,10 @@ impl Api {
             "used_bytes": s.store_used.load(Ordering::Relaxed),
             "entries": s.store_entries.load(Ordering::Relaxed),
             "points": s.store_points.load(Ordering::Relaxed),
-            "hits": s.store_hits.load(Ordering::Relaxed),
-            "hit_tokens": s.store_tokens.load(Ordering::Relaxed),
-            "saves": s.store_saves.load(Ordering::Relaxed),
-            "evictions": s.store_evictions.load(Ordering::Relaxed),
+            "hits": m.store_hits.load(Ordering::Relaxed),
+            "hit_tokens": m.store_tokens.load(Ordering::Relaxed),
+            "saves": m.store_saves.load(Ordering::Relaxed),
+            "evictions": m.store_evictions.load(Ordering::Relaxed),
             "superseded": s.store_superseded.load(Ordering::Relaxed),
             "skipped": s.store_skipped.load(Ordering::Relaxed),
             "disk": disk,
@@ -418,23 +422,23 @@ impl Api {
                 "budget_bytes": self.worker.info().kv_budget,
                 "used_bytes": s.kv_used.load(Ordering::Relaxed),
                 "running_bytes": s.kv_running.load(Ordering::Relaxed),
-                "preemptions": s.kv_preemptions.load(Ordering::Relaxed),
-                "evictions": s.kv_evictions.load(Ordering::Relaxed),
+                "preemptions": m.preemptions.load(Ordering::Relaxed),
+                "evictions": m.kv_evictions.load(Ordering::Relaxed),
                 "unfit": s.kv_unfit.load(Ordering::Relaxed),
             },
             "prefix_cache": {
                 "enabled": self.worker.info().prefix_checkpoints.is_some(),
                 "hits": s.prefix_hits.load(Ordering::Relaxed),
                 "misses": s.prefix_misses.load(Ordering::Relaxed),
-                "cached_tokens": s.prefix_cached_tokens.load(Ordering::Relaxed),
-                "prompt_tokens": s.prefix_prompt_tokens.load(Ordering::Relaxed),
-                "copies": s.prefix_copies.load(Ordering::Relaxed),
+                "cached_tokens": m.prefix_hits.load(Ordering::Relaxed),
+                "prompt_tokens": m.prefix_queries.load(Ordering::Relaxed),
+                "copies": m.prefix_copies.load(Ordering::Relaxed),
                 "copied_tokens": s.prefix_copied_tokens.load(Ordering::Relaxed),
                 "waits": s.prefix_waits.load(Ordering::Relaxed),
                 // cached tokens a slot held that were discarded for a
                 // shallower resume (or a miss) and not kept by the store
-                "discards": s.prefix_discards.load(Ordering::Relaxed),
-                "lost_tokens": s.prefix_lost_tokens.load(Ordering::Relaxed),
+                "discards": m.prefix_discards.load(Ordering::Relaxed),
+                "lost_tokens": m.prefix_lost_tokens.load(Ordering::Relaxed),
                 "store": store,
             },
         });
@@ -2005,6 +2009,7 @@ impl Api {
 
     fn stop_tokens(&self, extra: &[u32]) -> Vec<u32> {
         let mut v: Vec<u32> = vec![self.engine_eos];
+        v.extend_from_slice(&self.config_eos);
         for name in ["<|im_end|>", "<|endoftext|>"] {
             if let Some(id) = self.tok.special_token_id(name) {
                 v.push(id);

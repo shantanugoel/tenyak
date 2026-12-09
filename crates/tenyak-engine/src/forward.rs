@@ -24,9 +24,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use tenyak_cuda::{bf16_to_f32, kernels, ops, DeviceBuf, GraphExec, Lt, PinnedBuf, Stream, MEMCPY_HOST_TO_DEVICE};
+use tenyak_cuda::{
+    bf16_to_f32, kernels, ops, DeviceBuf, GraphExec, Lt, PinnedBuf, Stream,
+    MEMCPY_DEVICE_TO_DEVICE, MEMCPY_HOST_TO_DEVICE,
+};
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_model::{Config, ModelStore, NgramHasher, TextConfig};
 
@@ -44,25 +48,53 @@ use crate::workspace::Workspace;
 /// smaller fraction of the work and the chunked path's parallelism wins.  An MTP
 /// verify (k+1 rows of one slot) and a plain decode step are both well under it.
 const GDN_RECURRENT_MAX_ROWS: usize = 16;
-/// `cudaMemcpyDeviceToDevice`.
-const MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
 /// Largest row count that takes the fused small-T MoE path (`moe_decode`).
 fn moe_decode_max_t() -> usize {
-    std::env::var("TENYAK_MOE_DECODE_MAX_T").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("TENYAK_MOE_DECODE_MAX_T")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16)
+    })
 }
 
-/// Rows per DeltaNet chunk.  The model's `chunk_size` is 64, but the chunked
-/// form is exact for any chunk length (only fp32 summation order changes), and
-/// at C=32 the chunk kernel (49 KiB of smem) fits two blocks per SM where C=64
-/// (~91 KiB) fits one: 2.70 vs 4.36 ms per layer at T=4096, C=16 2.80 ms
-/// (`gdncheck --chunk`).  `TENYAK_GDN_CHUNK=64` restores the model's value.
+/// Rows per DeltaNet chunk (`TENYAK_GDN_CHUNK`, default 32).
 fn gdn_chunk_rows() -> i32 {
-    std::env::var("TENYAK_GDN_CHUNK")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&c| c > 0 && c % 4 == 0 && c <= 64)
-        .unwrap_or(32)
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("TENYAK_GDN_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&c| c > 0 && c % 4 == 0 && c <= 64)
+            .unwrap_or(32)
+    })
+}
+
+fn moe_zero_force() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TENYAK_MOE_ZERO").as_deref() == Ok("force"))
+}
+
+fn mrope_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TENYAK_MROPE").as_deref() != Ok("0"))
+}
+
+fn mrope_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("TENYAK_MROPE_TRACE").is_some())
+}
+
+fn logits_threads() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("TENYAK_LOGITS_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+    })
 }
 
 /// One sequence's run of rows inside a batched call.
@@ -135,7 +167,7 @@ pub struct Engine {
     pub store: Arc<ModelStore>,
     pub w: Weights,
     pub stream: Stream,
-    pub lt: Lt,
+    pub lt: Rc<Lt>,
     pub rope: RopeTable,
     pub ws: Workspace,
     pub state: StatePool,
@@ -193,13 +225,11 @@ pub struct Engine {
     /// The slot the current call's captures report on (verification runs one
     /// slot at a time).
     cap_slot: usize,
-    /// The MTP head, when the checkpoint has one.
-    pub mtp: Option<crate::mtp::MtpHead>,
+    /// Active speculative drafter (`None`, MTP head, or DFlash2).
+    pub drafter: crate::spec::Drafter,
     /// Pinned host staging for the logits D2H, grown on demand and reused
     /// across calls (issue #35).  Sized for `nrows * vocab` bf16 values.
     pub(crate) logits_stage: tenyak_cuda::PinnedBuf,
-    /// The DFlash2 drafter, if enabled ([`Engine::enable_dflash`]).
-    pub dflash: Option<crate::dflash::DflashDraft>,
     /// Per slot: how many rows the last forward covered.
     pub last_rows: Vec<usize>,
     /// Per slot: the row of the last forward's output where its rows start
@@ -363,7 +393,11 @@ impl Engine {
         let video_token_id = full_cfg.video_token_id;
         let vision_config = full_cfg.vision_config;
         let cfg = full_cfg.text_config;
-        let store = Arc::new(ModelStore::open(model_dir)?);
+        let include_mtp = crate::mtp_head_wanted();
+        let store = Arc::new(ModelStore::open_with_options(
+            model_dir,
+            tenyak_model::StoreOptions { include_mtp },
+        )?);
         // Cold start: warm the weights in the background with a *bounded*
         // read-ahead.  `TENYAK_WARM` selects the mode:
         //   0     no background warming at all (promote strictly on demand)
@@ -408,7 +442,7 @@ impl Engine {
         store.release_warmer();
         let w = Weights::resolve(store.clone(), &cfg)?;
         let stream = Stream::new().map_err(|e| format!("stream: {e}"))?;
-        let lt = Lt::new(64).ok_or("cuBLASLt init failed")?;
+        let lt = Rc::new(Lt::new(64).ok_or("cuBLASLt init failed")?);
         let max_len = if kv_cache.is_some() { StatePool::paged_layout(&cfg, max_len).0 } else { max_len };
         let rope = RopeTable::new(&cfg, &stream, max_len)?;
         let ws = Workspace::new(&cfg, max_tokens, logits_rows)?;
@@ -503,7 +537,16 @@ impl Engine {
             cfg.linear_num_value_heads,
             64,
         );
-        let qsa_bytes = kernels::qsa_indexer_workspace_bytes(max_tokens, slots, state.max_groups);
+        let qsa_idx_bytes = kernels::qsa_indexer_workspace_bytes(max_tokens, slots, state.max_groups);
+        let qsa_attn_bytes = kernels::qsa_attention_workspace_bytes(
+            max_tokens,
+            slots,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim(),
+            cfg.indexer_budget + cfg.indexer_compress_ratio - 1,
+        );
+        let qsa_bytes = qsa_idx_bytes.max(qsa_attn_bytes);
         let moe_ws = DeviceBuf::new(moe_bytes.max(256)).map_err(|e| format!("moe ws: {e}"))?;
         let gdn_ws = DeviceBuf::new(gdn_bytes.max(256)).map_err(|e| format!("gdn ws: {e}"))?;
         let qsa_ws = DeviceBuf::new(qsa_bytes.max(256)).map_err(|e| format!("qsa ws: {e}"))?;
@@ -522,11 +565,11 @@ impl Engine {
         // With the DFlash2 drafter the head is never read, so it is not built:
         // that is 1.35 GiB of KV rows, a 0.56 GiB workspace and a 363 MiB
         // `reset_slot` memset per new sequence, all for nothing.
-        // `tenyak_model::mtp_head_wanted()` is the gate; `TENYAK_MTP=1` forces
+        // `crate::mtp_head_wanted()` is the gate; `TENYAK_MTP=1` forces
         // it back on.
-        let mtp = match &w.mtp {
-            None => None,
-            Some(_) if !tenyak_model::mtp_head_wanted() => None,
+        let drafter = match &w.mtp {
+            None => crate::spec::Drafter::None,
+            Some(_) if !include_mtp => crate::spec::Drafter::None,
             Some(mw) => {
                 // The context fill after a prefill runs the head over every
                 // prompt row in chunks of `max_rows`, and each chunk reads the
@@ -539,7 +582,7 @@ impl Engine {
                 // the rewind may target any of them — plus one, or a row
                 // would overwrite the snapshot of a row still needed.
                 let snap_rows = max_rows;
-                Some(crate::mtp::MtpHead::new(
+                crate::spec::Drafter::Mtp(Box::new(crate::mtp::MtpHead::new(
                     *mw,
                     &cfg,
                     slots,
@@ -549,7 +592,7 @@ impl Engine {
                     state.kv_dtype,
                     max_rows,
                     snap_rows,
-                )?)
+                )?))
             }
         };
         let snap_seg = state.snapshot_bytes(0).max(4).next_multiple_of(256);
@@ -597,7 +640,7 @@ impl Engine {
             inject_router_dir: std::env::var("TENYAK_ROUTER_DIR").ok(),
             inject_mtp_dir: None,
             cap_slot: 0,
-            mtp,
+            drafter,
             last_rows: vec![0; slots],
             last_off: vec![0; slots],
             mrope_spans: vec![Vec::new(); slots],
@@ -612,7 +655,6 @@ impl Engine {
             vision_out: None,
             spec_timing: None,
             spec_rec: None,
-            dflash: None,
             recording: false,
             spec_settle: false,
             extra_logits: None,
@@ -643,7 +685,7 @@ impl Engine {
                 vcfg.out_hidden_size, self.cfg.hidden_size
             ));
         }
-        let tower = VisionTower::new(&self.store, &vcfg, max_patches)?;
+        let tower = VisionTower::new_with_lt(&self.store, &vcfg, max_patches, self.lt.clone())?;
         self.vision = Some(tower);
         // image tokens get their own rotary rows, from a pool shared by the
         // slots: room for one largest image per slot to start with, doubled
@@ -720,11 +762,11 @@ impl Engine {
             self.rope = self.rope.grown(&self.stream, cap)?;
             self.img_rope_cap = cap;
             self.graphs.clear();
-            if std::env::var_os("TENYAK_MROPE_TRACE").is_some() {
+            if mrope_trace() {
                 eprintln!("[mrope] image pool grown to {cap} rows");
             }
         }
-        if std::env::var_os("TENYAK_MROPE_TRACE").is_some() {
+        if mrope_trace() {
             eprintln!("[mrope] {n} image rows at pool row {at} of {}", self.img_rope_cap);
         }
         Ok(at)
@@ -1076,12 +1118,9 @@ impl Engine {
         let res: Result<(), String> = (|| {
             self.kv_release(slot, Some(0))?;
             self.state.reset_slot(slot)?;
-            // The MTP head keeps its own rows, indexer groups and row counter, so
-            // it has to be cleared with the trunk's state or a reused slot would
-            // inherit the previous sequence's draft rows.
-            if let Some(mtp) = self.mtp.as_mut() {
-                mtp.reset_slot(slot)?;
-            }
+            // The active drafter may keep its own per-slot rows/counters (e.g.
+            // MTP), so clear it with the trunk's state.
+            self.drafter.reset_slot(slot, true)?;
             Ok(())
         })();
         if let Err(e) = res {
@@ -1109,16 +1148,12 @@ impl Engine {
         let res: Result<(), String> = match reset {
             SlotReset::All => (|| {
                 self.state.reset_slot(slot)?;
-                if let Some(mtp) = self.mtp.as_mut() {
-                    mtp.reset_slot(slot)?;
-                }
+                self.drafter.reset_slot(slot, true)?;
                 Ok(())
             })(),
             SlotReset::State => (|| {
                 self.state.reset_slot_state(slot)?;
-                if let Some(mtp) = self.mtp.as_mut() {
-                    mtp.reset_slot_state(slot)?;
-                }
+                self.drafter.reset_slot(slot, false)?;
                 Ok(())
             })(),
             SlotReset::Keep => return Ok(()),
@@ -1372,7 +1407,7 @@ impl Engine {
         }
         // TENYAK_MROPE=0: plain positions for image tokens too (the old,
         // non-upstream behaviour; for A/B checks only)
-        if !images.is_empty() && std::env::var("TENYAK_MROPE").as_deref() != Ok("0") {
+        if !images.is_empty() && mrope_enabled() {
             self.plan_image_rope(tokens, &groups, images)?;
         }
         {
@@ -1409,7 +1444,7 @@ impl Engine {
             && self.inject_qsa_dir.is_none()
             && self.inject_qsa_file.is_none()
             && self.inject_router_dir.is_none()
-            && std::env::var("TENYAK_MOE_ZERO").as_deref() != Ok("force");
+            && !moe_zero_force();
         let mut done = false;
         if graphable {
             if let Some(g) = self.graphs.get(&key) {
@@ -1479,33 +1514,35 @@ impl Engine {
         // staging buffer on the engine and reuse it, and widen in parallel --
         // this is the bulk of the `other` stage, which is 17.8 ms of a 170 ms
         // B=32 step.
-        let need = nrows * vocab;
+        let logits_ptr = self.ws.logits.as_ptr() as *const c_void;
+        self.download_bf16_logits_ptr(logits_ptr, nrows * vocab, "logits d2h")
+    }
+
+    /// Copy `need` bf16 values from device pointer `src` through the reusable
+    /// pinned host staging buffer and widen them to `Vec<f32>`.
+    pub(crate) fn download_bf16_logits_ptr(
+        &mut self,
+        src: *const c_void,
+        need: usize,
+        label: &'static str,
+    ) -> Result<Vec<f32>, String> {
         if self.logits_stage.bytes() < need * 2 {
             self.logits_stage = tenyak_cuda::PinnedBuf::new(need * 2)
                 .map_err(|e| format!("logits staging: {e}"))?;
         }
         // SAFETY: `host_slice_mut` is given a length that fits the buffer, which
-        // was just grown to at least `need * 2` bytes.
+        // was just grown to at least `need * 2` bytes; `src` points to at least
+        // `need * 2` bytes of device memory.
         let bits = unsafe { self.logits_stage.host_slice_mut::<u16>(need) };
-        self.ws
-            .logits
-            .copy_to_host(bits)
-            .map_err(|e| format!("logits d2h: {e}"))?;
+        let rc = unsafe { tenyak_cuda::device_to_host(bits.as_mut_ptr() as *mut c_void, src, need * 2) };
+        if rc != 0 {
+            return Err(format!("{label}: cuda {rc}"));
+        }
 
         let mut out = vec![0f32; need];
         // Widening is pure arithmetic on disjoint slices, so it parallelises
-        // exactly.  16 threads: the box has 20 cores and the engine thread is
-        // otherwise idle here.
-        // `TENYAK_LOGITS_THREADS` A/Bs the widening fan-out.  Default 1: at
-        // B=32 three runs each gave 194.4 tok/s with 1 thread and 194.9 with 4,
-        // so the fan-out is inside run-to-run noise and not worth spawning
-        // threads per call.  The pinned staging below is the part that pays.
-        let threads = std::env::var("TENYAK_LOGITS_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1)
-            .min(need / 65536)
-            .max(1);
+        // exactly.  `TENYAK_LOGITS_THREADS` A/Bs the widening fan-out (default 1).
+        let threads = logits_threads().min(need / 65536).max(1);
         if threads <= 1 {
             for (o, b) in out.iter_mut().zip(bits.iter()) {
                 *o = bf16_to_f32(*b);
@@ -1615,7 +1652,7 @@ impl Engine {
             // live here — the next hyper-connection call is the MLP one — so
             // capture them to bisect a mismatch against upstream stage by stage.
             self.cap(&format!("hc.{l}.attn_mixed"), self.ws.mixed.as_ptr(), t * h);
-            if self.dflash.is_some() {
+            if self.drafter.is_dflash() {
                 self.dflash_tap(l, dflash_r0, t)?;
             }
             self.cap(&format!("hc.{l}.attn_low"), self.ws.lowrank.as_ptr(), t * low);
@@ -1708,7 +1745,7 @@ impl Engine {
             }
         }
 
-        if self.dflash.is_some() {
+        if self.drafter.is_dflash() {
             self.dflash_ctx(dflash_r0, t)?;
         }
 
@@ -2249,6 +2286,7 @@ impl Engine {
             t, slots, self.state.max_len, nh, nkv, hd, width,
             gate, 2 * hd,
             st.kv_dtype, st.kv_slot,
+            self.qsa_ws.as_ptr(), self.qsa_ws.bytes(),
         )
         .map_err(|e| format!("attention: {e}"))?;
         if !self.gpuprof {
@@ -2438,7 +2476,7 @@ impl Engine {
         // the reference magnitude.  The kernel no longer depends on it, so the
         // memset is off; `TENYAK_MOE_ZERO=force` reinstates it to reproduce the
         // old behaviour.
-        if std::env::var("TENYAK_MOE_ZERO").as_deref() == Ok("force") {
+        if moe_zero_force() {
             tenyak_cuda::memset(self.moe_ws.as_ptr(), 0, self.moe_ws.bytes())
                 .map_err(|e| format!("zero moe_ws: {e}"))?;
         }

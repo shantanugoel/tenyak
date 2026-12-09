@@ -42,31 +42,22 @@
 //   * upstream's `silu(gate) * up` rounds silu(gate) to bf16 before the
 //     multiply; so do we.
 
-#include <cuda_runtime.h>
 #define PDL_GROUP 8
 #include "tenyak_pdl.cuh"
-#include <cuda_bf16.h>
+#include "ty_common.cuh"
+#include "ty_mma.cuh"
+#include <cuda_fp8.h>
+#include "tenyak_fp8.cuh"
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 
-#define TY_CHECK(expr)                                                       \
-    do {                                                                     \
-        cudaError_t _e = (expr);                                             \
-        if (_e != cudaSuccess) {                                             \
-            fprintf(stderr, "[tenyak] CUDA error %s at %s:%d: %s\n",         \
-                    #expr, __FILE__, __LINE__, cudaGetErrorString(_e));      \
-            return (int)_e;                                                  \
-        }                                                                    \
-    } while (0)
+#define FP8_BLK 128
 
-typedef __nv_bfloat16 bf16;
-
-__device__ __forceinline__ float to_f(bf16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ bf16 to_b(float v) { return __float2bfloat16(v); }
+__device__ __forceinline__ float to_f(bf16 v) { return ty_to_f(v); }
+__device__ __forceinline__ bf16 to_b(float v) { return ty_to_b(v); }
 
 // silu exactly as the upstream bf16 tensor op does it: the input is already
 // bf16, the sigmoid is evaluated in fp32 and the result is rounded back to
@@ -464,14 +455,14 @@ struct MoeWs {
     size_t tile_count;    // int32 [max_tiles]
     size_t h;             // bf16  [P, I]
     size_t pair_slot;     // int32 [P]     sorted slot of original pair p
-    size_t y;             // bf16  [P, H]  per-pair down output (pipelined path)
-    size_t acc;           // fp32  [T, H]
+    size_t y;             // bf16  [P, H]  per-pair down output
+    size_t total;
 };
 
 static inline size_t ty_align256(size_t x) { return (x + 255) & ~(size_t)255; }
 
 static inline void moe_ws_layout(MoeWs &w, size_t P, int E, size_t max_tiles,
-                                 size_t T, size_t H, size_t I) {
+                                 size_t H, size_t I) {
     size_t o = 0;
     w.pair_token = o;    o += ty_align256(P * sizeof(int));
     w.pair_weight = o;   o += ty_align256(P * sizeof(bf16));
@@ -484,24 +475,19 @@ static inline void moe_ws_layout(MoeWs &w, size_t P, int E, size_t max_tiles,
                                                               // the sorter lays out with H=I=0
     w.h = o;             o += ty_align256(P * I * sizeof(bf16));
     w.y = o;             o += ty_align256(P * H * sizeof(bf16));
-    w.acc = o;           o += ty_align256(T * H * sizeof(float));
-    o = ty_align256(o);
+    w.total = ty_align256(o);
 }
 
 // Workspace needed by ty_moe_experts (and ty_moe_sort_pairs).
 extern "C" size_t ty_moe_workspace_bytes(int T, int E, int K, int H, int I) {
     if (T <= 0 || E <= 0 || K <= 0) return 0;
     size_t P = (size_t)T * K;
-    // Size for the *largest* tile count any dispatch can ask for, not just the
-    // 64-row tile: a BM=16 call needs ceil(P/16)+E tiles, and for E=256, K=8,
-    // T=129..255 that is more than ceil(P/64)+E by one 256-byte alignment slot
-    // per tile array (768 B), which made an exactly-sized workspace fail.
     size_t narrow_tiles = (P + TY_BM_NARROW - 1) / TY_BM_NARROW + (size_t)E;
     size_t wide_tiles = ty_moe_max_tiles(P, E);
     size_t max_tiles = narrow_tiles > wide_tiles ? narrow_tiles : wide_tiles;
     MoeWs w;
-    moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
-    return w.acc + ty_align256((size_t)T * H * sizeof(float));
+    moe_ws_layout(w, P, E, max_tiles, (size_t)H, (size_t)I);
+    return w.total;
 }
 
 // ------------------------------------------------------------------ sorting
@@ -535,7 +521,7 @@ extern "C" int ty_moe_sort_pairs(const void *indices, const void *weights_bf16,
     size_t P = (size_t)T * K;
     size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
-    moe_ws_layout(w, P, E, max_tiles, (size_t)T, 0, 0);  // H/I irrelevant here
+    moe_ws_layout(w, P, E, max_tiles, 0, 0);  // H/I irrelevant here
     if (workspace_bytes < w.pair_slot + P * sizeof(int)) return -1;
 
     char *ws = (char *)workspace;
@@ -561,18 +547,11 @@ extern "C" int ty_moe_sort_pairs(const void *indices, const void *weights_bf16,
 
 __device__ __forceinline__ void mma_m16n8k16(float *d, const uint32_t *a,
                                               const uint32_t *b) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    ty_mma_m16n8k16_bf16(d, a, b[0], b[1]);
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t *r, const void *addr) {
-    uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(addr));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(s));
+    ty_ldmatrix_x4(r[0], r[1], r[2], r[3], addr);
 }
 
 __device__ __forceinline__ void ldg16(const bf16 *p, uint32_t out[4]) {
@@ -602,7 +581,7 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_gate_up(
     const bf16 *__restrict__ x, const bf16 *__restrict__ Wg,
     const int *__restrict__ tile_expert, const int *__restrict__ tile_start,
     const int *__restrict__ tile_count, const int *__restrict__ pair_token,
-    bf16 *__restrict__ hout, float *__restrict__ acc, size_t acc_n, int H, int I) {
+    bf16 *__restrict__ hout, int H, int I) {
     constexpr int PAD = TY_PAD;
     constexpr int LD = BK + PAD;
     constexpr int WM = BM / NWM, WN = BN / NWN;
@@ -620,12 +599,6 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_gate_up(
     const int wm = warp / NWN, wn = warp % NWN;
     const int tile = blockIdx.y;
     const int n0 = blockIdx.x * BN;
-
-    // zero the fp32 accumulator used by the down GEMM (saves a separate
-    // memset launch; GEMM1 always runs before GEMM2 on the stream)
-    for (size_t i = (size_t)(blockIdx.y * gridDim.x + blockIdx.x) * NTHREADS + tid;
-         i < acc_n; i += (size_t)gridDim.x * gridDim.y * NTHREADS)
-        acc[i] = 0.f;
 
     const int cnt = tile_count[tile];
     if (cnt <= 0) return;
@@ -907,14 +880,10 @@ __global__ __launch_bounds__(NTHREADS) void k_moe_gemm_down(
 #define TP_NT 256
 
 __device__ __forceinline__ void tp_cp16(void *dst, const void *src, bool valid) {
-    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src),
-                 "r"(valid ? 16 : 0));
+    ty_cp_async_16(dst, src, valid);
 }
-__device__ __forceinline__ void tp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void tp_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
-}
+__device__ __forceinline__ void tp_commit() { ty_cp_async_commit(); }
+template <int N> __device__ __forceinline__ void tp_wait() { ty_cp_async_wait<N>(); }
 // [rows][BK=64] bf16 tile, 8 chunks of 16 B per row, chunk ^= row & 7
 __device__ __forceinline__ int tp_off(int row, int chunk) {
     return row * TP_BK + ((chunk ^ (row & 7)) << 3);
@@ -929,8 +898,7 @@ __global__ __launch_bounds__(TP_NT) void k_moe_gemm_pipe(
     const bf16 *__restrict__ A, const bf16 *__restrict__ W,
     const int *__restrict__ tile_expert, const int *__restrict__ tile_start,
     const int *__restrict__ tile_count, const int *__restrict__ pair_token,
-    const bf16 *__restrict__ pair_weight, bf16 *__restrict__ hout, float *__restrict__ acc,
-    size_t acc_n, int H, int I) {
+    bf16 *__restrict__ hout, int H, int I) {
     constexpr int BROWS = (MODE == 0) ? 2 * BN : BN;
     constexpr int WM = TP_BM / NWM, WN = BN / NWN;
     constexpr int MI = WM / 16, NI = WN / 8;
@@ -940,25 +908,18 @@ __global__ __launch_bounds__(TP_NT) void k_moe_gemm_pipe(
     bf16 *sA = (bf16 *)tp_smem;                          // [S][BM][BK]
     bf16 *sB = sA + TP_STAGES * TP_BM * TP_BK;           // [S][BROWS][BK]
     int *sTok = (int *)(sB + TP_STAGES * BROWS * TP_BK); // [BM]
-    float *sW = (float *)(sTok + TP_BM);                 // [BM]
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp / NWN, wn = warp % NWN;
     const int tile = blockIdx.y;
     const int n0 = blockIdx.x * BN;
 
-    if (MODE == 0) {
-        for (size_t i = (size_t)(blockIdx.y * gridDim.x + blockIdx.x) * TP_NT + tid; i < acc_n;
-             i += (size_t)gridDim.x * gridDim.y * TP_NT)
-            acc[i] = 0.f;
-    }
     const int cnt = tile_count[tile];
     if (cnt <= 0) return;
     const int e = tile_expert[tile];
     const int p0 = tile_start[tile];
     for (int m = tid; m < TP_BM; m += TP_NT) {
         sTok[m] = (m < cnt) ? pair_token[p0 + m] : -1;
-        if (MODE == 1) sW[m] = (m < cnt) ? to_f(pair_weight[p0 + m]) : 0.f;
     }
     __syncthreads();
 
@@ -1136,7 +1097,7 @@ __global__ void k_moe_combine(const bf16 *__restrict__ y, const int *__restrict_
 }
 
 static inline size_t tp_smem_bytes(int brows) {
-    return (size_t)TP_STAGES * (TP_BM + brows) * TP_BK * sizeof(bf16) + TP_BM * 8;
+    return (size_t)TP_STAGES * (TP_BM + brows) * TP_BK * sizeof(bf16) + TP_BM * sizeof(int);
 }
 
 // ------------------------------------------------------------------ epilogue
@@ -1217,14 +1178,16 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     // almost entirely padding (at T=32 each expert holds ~1 routed pair).  It
     // used to be capped at T <= 8, which left 9..255 rows on the 64-row tile.
     // `TENYAK_MOE_NARROW_MAX_T` A/Bs it against the old cap of 8.
-    const char *nm = getenv("TENYAK_MOE_NARROW_MAX_T");
-    const int narrow_max_t = nm ? atoi(nm) : TY_BM_NARROW_MAX_T;
+    static int narrow_max_t = -1;
+    if (narrow_max_t < 0) {
+        const char *nm = getenv("TENYAK_MOE_NARROW_MAX_T");
+        narrow_max_t = nm ? atoi(nm) : TY_BM_NARROW_MAX_T;
+    }
     const int BM = pipe ? pipe_bm : (T <= narrow_max_t) ? TY_BM_NARROW : TY_BM;
     size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
-    moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
-    size_t need = w.acc + ty_align256((size_t)T * H * sizeof(float));
-    if (workspace_bytes < need) return -1;
+    moe_ws_layout(w, P, E, max_tiles, (size_t)H, (size_t)I);
+    if (workspace_bytes < w.total) return -1;
 
     int rc = ty_moe_sort_pairs(indices, weights_bf16, workspace, workspace_bytes,
                                T, E, K, BM, stream);
@@ -1235,9 +1198,7 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     const int *ts = (const int *)(ws + w.tile_start);
     const int *tc = (const int *)(ws + w.tile_count);
     const int *pt = (const int *)(ws + w.pair_token);
-    const bf16 *pw = (const bf16 *)(ws + w.pair_weight);
     bf16 *hbuf = (bf16 *)(ws + w.h);
-    float *acc = (float *)(ws + w.acc);
     bf16 *outb = (bf16 *)out;
 
     cudaStream_t st = (cudaStream_t)stream;
@@ -1264,11 +1225,10 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
         bf16 *ybuf = (bf16 *)(ws + w.y);
         const int *ps = (const int *)(ws + w.pair_slot);
         k_moe_gemm_pipe<0, BN1, 2, 4><<<p1, TP_NT, sm1, st>>>(
-            (const bf16 *)x, (const bf16 *)gate_up_proj, te, ts, tc, pt, pw, hbuf, acc, 0, H,
-            I);
+            (const bf16 *)x, (const bf16 *)gate_up_proj, te, ts, tc, pt, hbuf, H, I);
         TY_CHECK(cudaGetLastError());
         k_moe_gemm_pipe<1, BN2, 2, 4><<<p2, TP_NT, sm2, st>>>(
-            hbuf, (const bf16 *)down_proj, te, ts, tc, pt, pw, ybuf, acc, 0, H, I);
+            hbuf, (const bf16 *)down_proj, te, ts, tc, pt, ybuf, H, I);
         TY_CHECK(cudaGetLastError());
         dim3 cg((unsigned)T, (unsigned)((H / 8 + 127) / 128));
         k_moe_combine<<<cg, 128, 0, st>>>(ybuf, ps, (const bf16 *)weights_bf16, outb, T, K, H,
@@ -1283,7 +1243,7 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     if (BM == TY_BM_NARROW) {
         k_moe_gemm_gate_up<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
             <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
-                                         tc, pt, hbuf, acc, 0, H, I);
+                                         tc, pt, hbuf, H, I);
         TY_CHECK(cudaGetLastError());
         k_moe_gemm_down<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
             <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, te, ts, tc, ybuf, H, I);
@@ -1291,7 +1251,7 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     } else {
         k_moe_gemm_gate_up<TY_BM, TY_BN, TY_BK, TY_NTHREADS, 2, 2>
             <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
-                                         tc, pt, hbuf, acc, 0, H, I);
+                                         tc, pt, hbuf, H, I);
         TY_CHECK(cudaGetLastError());
         k_moe_gemm_down<TY_BM, TY_BN, TY_BK, TY_NTHREADS, 2, 2>
             <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, te, ts, tc, ybuf, H, I);
@@ -1347,16 +1307,20 @@ __device__ __forceinline__ float dot8(uint4 a, uint4 b) {
 #define MD_WARPS 8
 
 // grid: (T * (K + 1), ceil(max(I, Is) / (MD_WARPS * MD_NPW))), block 256.
-// The pair is the fast grid dimension, so every pair's blocks for one row
-// tile run together: an expert that two tokens route to (and the shared
-// expert, which every token uses) has its rows read from DRAM once and hit
-// in L2 for the other tokens.
+// Unified BF16 / block-FP8 routed-expert decode up-projection (the shared
+// expert stays BF16).  Exact same grid, lane assignment and fmaf order.
+template <bool IsFp8>
 __global__ __launch_bounds__(256) void k_moed_up(
-    const bf16 *__restrict__ x, const int *__restrict__ idx, const bf16 *__restrict__ Wgu,
-    const bf16 *__restrict__ Wsg, const bf16 *__restrict__ Wsu, const bf16 *__restrict__ Wse,
-    bf16 *__restrict__ hbuf, bf16 *__restrict__ sgate, int K, int H, int I, int Is, int Imax) {
+    const bf16 *__restrict__ x, const int *__restrict__ idx, const void *__restrict__ Wgu_raw,
+    const float *__restrict__ Sgu, const bf16 *__restrict__ Wsg, const bf16 *__restrict__ Wsu,
+    const bf16 *__restrict__ Wse, bf16 *__restrict__ hbuf, bf16 *__restrict__ sgate, int K, int H,
+    int I, int Is, int Imax) {
     pdl_trigger();
-    pdl_wait_launder(x, idx, Wgu, Wsg, Wsu, Wse, hbuf, sgate);  // idx and x come from the previous kernels
+    if constexpr (IsFp8) {
+        pdl_wait_launder(x, idx, Wgu_raw, Sgu, Wsg, Wsu, Wse, hbuf, sgate);
+    } else {
+        pdl_wait_launder(x, idx, Wgu_raw, Wsg, Wsu, Wse, hbuf, sgate);
+    }
     const int pair = blockIdx.x;
     const int t = pair / (K + 1), j = pair % (K + 1);
     const bool shared = (j == K);
@@ -1366,186 +1330,33 @@ __global__ __launch_bounds__(256) void k_moed_up(
     // the shared expert gate's single row rides along in one warp
     const bool with_sg = shared && blockIdx.y == 0 && warp == 0;
     if (n0 >= nI && !with_sg) return;
-    const bf16 *G, *U;
-    if (shared) {
-        G = Wsg;
-        U = Wsu;
-    } else {
-        const int e = idx[t * K + j];
-        G = Wgu + (size_t)e * 2 * I * H;
-        U = G + (size_t)I * H;
-    }
     const bf16 *xr = x + (size_t)t * H;
     float g[MD_NPW], u[MD_NPW], s = 0.f;
 #pragma unroll
     for (int q = 0; q < MD_NPW; ++q) g[q] = u[q] = 0.f;
+    if constexpr (!IsFp8) {
+        const bf16 *G, *U;
+        if (shared) {
+            G = Wsg;
+            U = Wsu;
+        } else {
+            const int e = idx[t * K + j];
+            G = static_cast<const bf16 *>(Wgu_raw) + (size_t)e * 2 * I * H;
+            U = G + (size_t)I * H;
+        }
 #pragma unroll 4
-    for (int c = lane * 8; c < H; c += 256) {
-        const uint4 xv = *reinterpret_cast<const uint4 *>(xr + c);
+        for (int c = lane * 8; c < H; c += 256) {
+            const uint4 xv = *reinterpret_cast<const uint4 *>(xr + c);
 #pragma unroll
-        for (int q = 0; q < MD_NPW; ++q) {
-            if (n0 + q < nI) {
-                g[q] += dot8(ld_stream16(G + (size_t)(n0 + q) * H + c), xv);
-                u[q] += dot8(ld_stream16(U + (size_t)(n0 + q) * H + c), xv);
+            for (int q = 0; q < MD_NPW; ++q) {
+                if (n0 + q < nI) {
+                    g[q] += dot8(ld_stream16(G + (size_t)(n0 + q) * H + c), xv);
+                    u[q] += dot8(ld_stream16(U + (size_t)(n0 + q) * H + c), xv);
+                }
             }
+            if (with_sg) s += dot8(ld_stream16(Wse + c), xv);
         }
-        if (with_sg) s += dot8(ld_stream16(Wse + c), xv);
-    }
-#pragma unroll
-    for (int q = 0; q < MD_NPW; ++q) {
-        const float gs = warp_sum(g[q]);
-        const float us = warp_sum(u[q]);
-        if (lane == q && n0 + q < nI) {
-            const bf16 gb = to_b(gs);
-            const bf16 sb = to_b(silu_f(to_f(gb)));
-            hbuf[(size_t)pair * Imax + n0 + q] = to_b(to_f(sb) * to_f(to_b(us)));
-        }
-    }
-    if (with_sg) {
-        s = warp_sum(s);
-        if (lane == 0) sgate[t] = to_b(1.f / (1.f + expf(-to_f(to_b(s)))));
-    }
-}
-
-// grid: (T, ceil(H / MD_WARPS)), block 256: one warp per output row.  The
-// token is the fast grid dimension, so the tokens' blocks for one row tile
-// run together and an expert row two tokens share is read from DRAM once.
-template <int KK>
-__global__ __launch_bounds__(256) void k_moed_down(
-    const bf16 *__restrict__ hbuf, const int *__restrict__ idx, const bf16 *__restrict__ wts,
-    const bf16 *__restrict__ Wd, const bf16 *__restrict__ Wsd, const bf16 *__restrict__ sgate,
-    bf16 *__restrict__ out, bf16 *__restrict__ dbg_experts, bf16 *__restrict__ dbg_shared, int H,
-    int I, int Is, int Imax) {
-    pdl_trigger();
-    pdl_wait_launder(hbuf, idx, wts, Wd, Wsd, sgate, out, dbg_experts, dbg_shared);
-    const int t = blockIdx.x;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int n = blockIdx.y * MD_WARPS + warp;
-    if (n >= H) return;
-    const bf16 *hp = hbuf + (size_t)t * (KK + 1) * Imax;
-    float d[KK + 1];
-    const bf16 *W[KK];
-#pragma unroll
-    for (int j = 0; j < KK; ++j) {
-        d[j] = 0.f;
-        W[j] = Wd + ((size_t)idx[t * KK + j] * H + n) * I;
-    }
-    d[KK] = 0.f;
-#pragma unroll 2
-    for (int c = lane * 8; c < I; c += 256) {
-#pragma unroll
-        for (int j = 0; j < KK; ++j)
-            d[j] += dot8(ld_stream16(W[j] + c), *reinterpret_cast<const uint4 *>(hp + (size_t)j * Imax + c));
-    }
-    for (int c = lane * 8; c < Is; c += 256)
-        d[KK] += dot8(ld_stream16(Wsd + (size_t)n * Is + c),
-                      *reinterpret_cast<const uint4 *>(hp + (size_t)KK * Imax + c));
-#pragma unroll
-    for (int j = 0; j <= KK; ++j) d[j] = warp_sum(d[j]);
-    if (lane == 0) {
-        float a = 0.f;
-#pragma unroll
-        for (int j = 0; j < KK; ++j) a += to_f(to_b(d[j])) * to_f(wts[t * KK + j]);
-        const bf16 eo = to_b(a);
-        const bf16 so = to_b(d[KK]);
-        const bf16 sh = to_b(to_f(so) * to_f(sgate[t]));
-        out[(size_t)t * H + n] = to_b(to_f(eo) + to_f(sh));
-        if (dbg_experts) dbg_experts[(size_t)t * H + n] = eo;
-        if (dbg_shared) dbg_shared[(size_t)t * H + n] = so;
-    }
-}
-
-// Whether the decode path handles this shape.
-extern "C" int ty_moe_decode_ok(int T, int K, int H, int I, int Is) {
-    return T >= 1 && T <= 64 && K == 8 && H % 8 == 0 && I % 8 == 0 && Is % 8 == 0;
-}
-
-extern "C" size_t ty_moe_decode_workspace_bytes(int T, int K, int I, int Is) {
-    const int Imax = I > Is ? I : Is;
-    return ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)) + ty_align256((size_t)T * sizeof(bf16));
-}
-
-// Routed + shared MLP for a small T.
-//   x [T,H]; idx [T,K] int32; wts [T,K] bf16 routing weights
-//   Wgu [E,2I,H]; Wd [E,H,I]; Wsg, Wsu [Is,H]; Wsd [H,Is]; Wse [1,H]
-//   out [T,H] = experts + sigmoid(shared_gate) * shared
-//   dbg_experts / dbg_shared [T,H] (optional): the routed sum and the ungated
-//   shared expert output, for captures.
-extern "C" int ty_moe_decode(const void *x, const int *idx, const void *wts, const void *Wgu,
-                             const void *Wd, const void *Wsg, const void *Wsu, const void *Wsd,
-                             const void *Wse, void *out, void *dbg_experts, void *dbg_shared,
-                             void *workspace, size_t workspace_bytes, int T, int K, int H, int I,
-                             int Is, void *stream) {
-    if (!ty_moe_decode_ok(T, K, H, I, Is)) return -1;
-    if (workspace_bytes < ty_moe_decode_workspace_bytes(T, K, I, Is)) return -1;
-    const int Imax = I > Is ? I : Is;
-    bf16 *hbuf = (bf16 *)workspace;
-    bf16 *sg = (bf16 *)((char *)workspace + ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)));
-    cudaStream_t st = (cudaStream_t)stream;
-    dim3 g1((unsigned)(T * (K + 1)), (unsigned)((Imax + MD_WARPS * MD_NPW - 1) / (MD_WARPS * MD_NPW)));
-    TY_CHECK(launch_pdl(k_moed_up, g1, dim3(256), 0, st, (const bf16 *)x, idx, (const bf16 *)Wgu,
-                        (const bf16 *)Wsg, (const bf16 *)Wsu, (const bf16 *)Wse, hbuf, sg, K, H, I,
-                        Is, Imax));
-    dim3 g2((unsigned)T, (unsigned)((H + MD_WARPS - 1) / MD_WARPS));
-    TY_CHECK(launch_pdl(k_moed_down<8>, g2, dim3(256), 0, st, (const bf16 *)hbuf, idx,
-                        (const bf16 *)wts, (const bf16 *)Wd, (const bf16 *)Wsd, (const bf16 *)sg,
-                        (bf16 *)out, (bf16 *)dbg_experts, (bf16 *)dbg_shared, H, I, Is, Imax));
-    return 0;
-}
-
-// ================================================================ FP8 experts
-//
-// Routed experts stored as OCP E4M3 with an fp32 `weight_scale_inv` per
-// 128x128 block (Qwen/Qwen4-35B-A3B-FP8; DeepSeek-V3-style block FP8):
-//
-//   Wgu  u8  [E, 2I, H]          Sgu  f32 [E, 2*ceil(I/128), ceil(H/128)]
-//   Wd   u8  [E, H, I]           Sd   f32 [E, ceil(H/128), ceil(I/128)]
-//
-// gate row n of expert e uses scale row n/128, up row n uses ceil(I/128) +
-// n/128 (the store concatenates each expert's gate then up blocks).
-//
-// Numerics: a weight is used as bf16(f32(q) * s) -- exactly the value
-// transformers' Fp8Dequantize gives it -- and everything after that is the
-// bf16 kernels' arithmetic, element for element and in the same order.  So
-// these kernels are bit-identical to the bf16 kernels run on the dequantised
-// weights (`moefp8check` holds them to that), and every property the bf16
-// path has (row invariance for speculative verification, determinism) carries
-// over.  Activations stay bf16: upstream's dynamic FP8 activation
-// quantisation is a speed device of its FP8 GEMMs and is not reproduced.
-
-#include <cuda_fp8.h>
-
-#define FP8_BLK 128
-
-#include "tenyak_fp8.cuh"
-
-
-// ------------------------------------------------------------ decode path
-//
-// k_moed_up / k_moed_down with FP8 routed experts (the shared expert stays
-// bf16).  Same grids, same lane-to-element assignment (8 elements per lane,
-// 256 per warp step), same fmaf order.
-
-__global__ __launch_bounds__(256) void k_moed_up_fp8(
-    const bf16 *__restrict__ x, const int *__restrict__ idx, const uint8_t *__restrict__ Wgu,
-    const float *__restrict__ Sgu, const bf16 *__restrict__ Wsg, const bf16 *__restrict__ Wsu,
-    const bf16 *__restrict__ Wse, bf16 *__restrict__ hbuf, bf16 *__restrict__ sgate, int K, int H,
-    int I, int Is, int Imax) {
-    pdl_trigger();
-    pdl_wait_launder(x, idx, Wgu, Sgu, Wsg, Wsu, Wse, hbuf, sgate);
-    const int pair = blockIdx.x;
-    const int t = pair / (K + 1), j = pair % (K + 1);
-    const bool shared = (j == K);
-    const int nI = shared ? Is : I;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.y * MD_WARPS + warp) * MD_NPW;
-    const bool with_sg = shared && blockIdx.y == 0 && warp == 0;
-    if (n0 >= nI && !with_sg) return;
-    const bf16 *xr = x + (size_t)t * H;
-    float g[MD_NPW], u[MD_NPW], s = 0.f;
-#pragma unroll
-    for (int q = 0; q < MD_NPW; ++q) g[q] = u[q] = 0.f;
-    if (shared) {
+    } else if (shared) {
 #pragma unroll 4
         for (int c = lane * 8; c < H; c += 256) {
             const uint4 xv = *reinterpret_cast<const uint4 *>(xr + c);
@@ -1560,7 +1371,7 @@ __global__ __launch_bounds__(256) void k_moed_up_fp8(
         }
     } else {
         const int e = idx[t * K + j];
-        const uint8_t *G = Wgu + (size_t)e * 2 * I * H;
+        const uint8_t *G = static_cast<const uint8_t *>(Wgu_raw) + (size_t)e * 2 * I * H;
         const uint8_t *U = G + (size_t)I * H;
         const int bi = (I + FP8_BLK - 1) / FP8_BLK, bh = (H + FP8_BLK - 1) / FP8_BLK;
         const float *S = Sgu + (size_t)e * 2 * bi * bh;
@@ -1596,38 +1407,57 @@ __global__ __launch_bounds__(256) void k_moed_up_fp8(
     }
 }
 
-template <int KK>
-__global__ __launch_bounds__(256) void k_moed_down_fp8(
+// grid: (T, ceil(H / MD_WARPS)), block 256: one warp per output row.
+template <bool IsFp8, int KK>
+__global__ __launch_bounds__(256) void k_moed_down(
     const bf16 *__restrict__ hbuf, const int *__restrict__ idx, const bf16 *__restrict__ wts,
-    const uint8_t *__restrict__ Wd, const float *__restrict__ Sd, const bf16 *__restrict__ Wsd,
+    const void *__restrict__ Wd_raw, const float *__restrict__ Sd, const bf16 *__restrict__ Wsd,
     const bf16 *__restrict__ sgate, bf16 *__restrict__ out, bf16 *__restrict__ dbg_experts,
     bf16 *__restrict__ dbg_shared, int H, int I, int Is, int Imax) {
     pdl_trigger();
-    pdl_wait_launder(hbuf, idx, wts, Wd, Sd, Wsd, sgate, out, dbg_experts, dbg_shared);
+    if constexpr (IsFp8) {
+        pdl_wait_launder(hbuf, idx, wts, Wd_raw, Sd, Wsd, sgate, out, dbg_experts, dbg_shared);
+    } else {
+        pdl_wait_launder(hbuf, idx, wts, Wd_raw, Wsd, sgate, out, dbg_experts, dbg_shared);
+    }
     const int t = blockIdx.x;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int n = blockIdx.y * MD_WARPS + warp;
     if (n >= H) return;
-    const int bi = (I + FP8_BLK - 1) / FP8_BLK, bh = (H + FP8_BLK - 1) / FP8_BLK;
     const bf16 *hp = hbuf + (size_t)t * (KK + 1) * Imax;
     float d[KK + 1];
-    const uint8_t *W[KK];
-    const float *S[KK];
 #pragma unroll
-    for (int j = 0; j < KK; ++j) {
-        d[j] = 0.f;
-        const int e = idx[t * KK + j];
-        W[j] = Wd + ((size_t)e * H + n) * I;
-        S[j] = Sd + ((size_t)e * bh + n / FP8_BLK) * bi;
-    }
-    d[KK] = 0.f;
-#pragma unroll 2
-    for (int c = lane * 8; c < I; c += 256) {
-        const int kb = c / FP8_BLK;
+    for (int j = 0; j <= KK; ++j) d[j] = 0.f;
+    if constexpr (!IsFp8) {
+        const bf16 *W[KK];
 #pragma unroll
         for (int j = 0; j < KK; ++j)
-            d[j] += dot8_fp8(ld_stream8(W[j] + c), S[j][kb],
+            W[j] = static_cast<const bf16 *>(Wd_raw) + ((size_t)idx[t * KK + j] * H + n) * I;
+#pragma unroll 2
+        for (int c = lane * 8; c < I; c += 256) {
+#pragma unroll
+            for (int j = 0; j < KK; ++j)
+                d[j] += dot8(ld_stream16(W[j] + c),
                              *reinterpret_cast<const uint4 *>(hp + (size_t)j * Imax + c));
+        }
+    } else {
+        const int bi = (I + FP8_BLK - 1) / FP8_BLK, bh = (H + FP8_BLK - 1) / FP8_BLK;
+        const uint8_t *W[KK];
+        const float *S[KK];
+#pragma unroll
+        for (int j = 0; j < KK; ++j) {
+            const int e = idx[t * KK + j];
+            W[j] = static_cast<const uint8_t *>(Wd_raw) + ((size_t)e * H + n) * I;
+            S[j] = Sd + ((size_t)e * bh + n / FP8_BLK) * bi;
+        }
+#pragma unroll 2
+        for (int c = lane * 8; c < I; c += 256) {
+            const int kb = c / FP8_BLK;
+#pragma unroll
+            for (int j = 0; j < KK; ++j)
+                d[j] += dot8_fp8(ld_stream8(W[j] + c), S[j][kb],
+                                 *reinterpret_cast<const uint4 *>(hp + (size_t)j * Imax + c));
+        }
     }
     for (int c = lane * 8; c < Is; c += 256)
         d[KK] += dot8(ld_stream16(Wsd + (size_t)n * Is + c),
@@ -1647,13 +1477,23 @@ __global__ __launch_bounds__(256) void k_moed_down_fp8(
     }
 }
 
-// ty_moe_decode with FP8 routed experts; the same contract otherwise.
-extern "C" int ty_moe_decode_fp8(const void *x, const int *idx, const void *wts, const void *Wgu,
-                                 const float *Sgu, const void *Wd, const float *Sd,
-                                 const void *Wsg, const void *Wsu, const void *Wsd,
-                                 const void *Wse, void *out, void *dbg_experts, void *dbg_shared,
-                                 void *workspace, size_t workspace_bytes, int T, int K, int H,
-                                 int I, int Is, void *stream) {
+// Whether the decode path handles this shape.
+extern "C" int ty_moe_decode_ok(int T, int K, int H, int I, int Is) {
+    return T >= 1 && T <= 64 && K == 8 && H % 8 == 0 && I % 8 == 0 && Is % 8 == 0;
+}
+
+extern "C" size_t ty_moe_decode_workspace_bytes(int T, int K, int I, int Is) {
+    const int Imax = I > Is ? I : Is;
+    return ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)) + ty_align256((size_t)T * sizeof(bf16));
+}
+
+template <bool IsFp8>
+static int moe_decode_impl(const void *x, const int *idx, const void *wts, const void *Wgu,
+                           const float *Sgu, const void *Wd, const float *Sd, const void *Wsg,
+                           const void *Wsu, const void *Wsd, const void *Wse, void *out,
+                           void *dbg_experts, void *dbg_shared, void *workspace,
+                           size_t workspace_bytes, int T, int K, int H, int I, int Is,
+                           void *stream) {
     if (!ty_moe_decode_ok(T, K, H, I, Is)) return -1;
     if (workspace_bytes < ty_moe_decode_workspace_bytes(T, K, I, Is)) return -1;
     const int Imax = I > Is ? I : Is;
@@ -1661,15 +1501,35 @@ extern "C" int ty_moe_decode_fp8(const void *x, const int *idx, const void *wts,
     bf16 *sg = (bf16 *)((char *)workspace + ty_align256((size_t)T * (K + 1) * Imax * sizeof(bf16)));
     cudaStream_t st = (cudaStream_t)stream;
     dim3 g1((unsigned)(T * (K + 1)), (unsigned)((Imax + MD_WARPS * MD_NPW - 1) / (MD_WARPS * MD_NPW)));
-    TY_CHECK(launch_pdl(k_moed_up_fp8, g1, dim3(256), 0, st, (const bf16 *)x, idx,
-                        (const uint8_t *)Wgu, Sgu, (const bf16 *)Wsg, (const bf16 *)Wsu,
-                        (const bf16 *)Wse, hbuf, sg, K, H, I, Is, Imax));
+    TY_CHECK(launch_pdl(k_moed_up<IsFp8>, g1, dim3(256), 0, st, (const bf16 *)x, idx, Wgu, Sgu,
+                        (const bf16 *)Wsg, (const bf16 *)Wsu, (const bf16 *)Wse, hbuf, sg, K, H, I,
+                        Is, Imax));
     dim3 g2((unsigned)T, (unsigned)((H + MD_WARPS - 1) / MD_WARPS));
-    TY_CHECK(launch_pdl(k_moed_down_fp8<8>, g2, dim3(256), 0, st, (const bf16 *)hbuf, idx,
-                        (const bf16 *)wts, (const uint8_t *)Wd, Sd, (const bf16 *)Wsd,
-                        (const bf16 *)sg, (bf16 *)out, (bf16 *)dbg_experts, (bf16 *)dbg_shared,
-                        H, I, Is, Imax));
+    TY_CHECK(launch_pdl(k_moed_down<IsFp8, 8>, g2, dim3(256), 0, st, (const bf16 *)hbuf, idx,
+                        (const bf16 *)wts, Wd, Sd, (const bf16 *)Wsd, (const bf16 *)sg, (bf16 *)out,
+                        (bf16 *)dbg_experts, (bf16 *)dbg_shared, H, I, Is, Imax));
     return 0;
+}
+
+extern "C" int ty_moe_decode(const void *x, const int *idx, const void *wts, const void *Wgu,
+                             const void *Wd, const void *Wsg, const void *Wsu, const void *Wsd,
+                             const void *Wse, void *out, void *dbg_experts, void *dbg_shared,
+                             void *workspace, size_t workspace_bytes, int T, int K, int H, int I,
+                             int Is, void *stream) {
+    return moe_decode_impl<false>(x, idx, wts, Wgu, nullptr, Wd, nullptr, Wsg, Wsu, Wsd, Wse, out,
+                                  dbg_experts, dbg_shared, workspace, workspace_bytes, T, K, H, I,
+                                  Is, stream);
+}
+
+extern "C" int ty_moe_decode_fp8(const void *x, const int *idx, const void *wts, const void *Wgu,
+                                 const float *Sgu, const void *Wd, const float *Sd,
+                                 const void *Wsg, const void *Wsu, const void *Wsd,
+                                 const void *Wse, void *out, void *dbg_experts, void *dbg_shared,
+                                 void *workspace, size_t workspace_bytes, int T, int K, int H,
+                                 int I, int Is, void *stream) {
+    return moe_decode_impl<true>(x, idx, wts, Wgu, Sgu, Wd, Sd, Wsg, Wsu, Wsd, Wse, out,
+                                 dbg_experts, dbg_shared, workspace, workspace_bytes, T, K, H, I,
+                                 Is, stream);
 }
 
 // ------------------------------------------------------ pipelined grouped GEMM
@@ -1883,8 +1743,8 @@ extern "C" int ty_moe_experts_fp8(const void *x, const void *weights_bf16, const
     const int BM = TP_BM;
     const size_t max_tiles = (P + BM - 1) / BM + (size_t)E;
     MoeWs w;
-    moe_ws_layout(w, P, E, max_tiles, (size_t)T, (size_t)H, (size_t)I);
-    if (workspace_bytes < w.acc) return -1;
+    moe_ws_layout(w, P, E, max_tiles, (size_t)H, (size_t)I);
+    if (workspace_bytes < w.total) return -1;
     int rc = ty_moe_sort_pairs(indices, weights_bf16, workspace, workspace_bytes, T, E, K, BM,
                                stream);
     if (rc) return rc;

@@ -475,15 +475,15 @@ pub(crate) fn compute_fingerprint(engine: &Engine) -> [u8; 32] {
         }
     }
 
-    // 5. MTP head (presence + weight format) and DFlash2 drafter checkpoint identity.
-    match engine.mtp.as_ref() {
+    // 5. Active drafter identity (MTP head weight format or DFlash2 checkpoint identity).
+    match engine.mtp() {
         Some(m) => {
             h.update_u64(1);
             h.update_u64(matches!(m.w.moe.format, ExpertFormat::Fp8Block { .. }) as u64);
         }
         None => h.update_u64(0),
     }
-    match engine.dflash.as_ref() {
+    match engine.dflash() {
         Some(df) => {
             let (file_len, hdr_hash, block, fp8) = df.fingerprint();
             h.update_u64(1);
@@ -2348,9 +2348,7 @@ impl DiskTier {
 
         engine.state.seq_len[slot] = pos;
         engine.state.ngram_ctx[slot] = ngram_ctx;
-        if let Some(m) = engine.mtp.as_mut() {
-            m.rows[slot] = mtp_rows;
-        }
+        engine.drafter.set_head_rows(slot, mtp_rows);
         engine.prefix_cut(slot, pos);
         engine.mrope_spans[slot].clear();
 

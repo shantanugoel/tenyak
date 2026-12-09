@@ -82,8 +82,3 @@ pub fn head_vocab_sizes_and_offsets(
     }
     (sizes, offsets)
 }
-
-/// Row index in the combined table for one head, given the mixed hash.
-pub fn row_for_head(mixed: u64, head_size: u64, head_offset: u64) -> u64 {
-    mixed % head_size + head_offset
-}

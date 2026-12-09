@@ -145,20 +145,6 @@ extern "C" {
         silu: c_int,
         stream: *mut c_void,
     ) -> c_int;
-    fn ty_causal_conv1d_slots(
-        x: *const c_void,
-        w: *const c_void,
-        state_base: *mut c_void,
-        group_start: *const c_int,
-        group_slot: *const c_int,
-        out: *mut c_void,
-        t: c_int,
-        c: c_int,
-        k: c_int,
-        silu: c_int,
-        n_groups: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
     fn ty_silu_mul(
         a: *const c_void,
         b: *const c_void,
@@ -244,27 +230,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_split_cols3(
-        x: *const c_void,
-        a: *mut c_void,
-        b: *mut c_void,
-        c: *mut c_void,
-        rows: c_int,
-        d0: c_int,
-        d1: c_int,
-        d2: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
-
-    fn ty_split_halves(
-        x: *const c_void,
-        a: *mut c_void,
-        b: *mut c_void,
-        rows: c_int,
-        heads: c_int,
-        dim: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
     fn ty_mul_row_scalar(
         a: *const c_void,
         b: *const c_void,
@@ -513,46 +478,7 @@ pub fn causal_conv1d(
     })
 }
 
-/// Batched [`causal_conv1d`]: the `t` rows belong to `n_groups` sequences whose
-/// rows are contiguous.  `group_start[g]` is the first row of group `g` and
-/// `group_slot[g]` its slot; `state_base` is one layer's `[slots, C, K-1]` state
-/// array, indexed by slot.
-///
-/// This is what lets a multi-stream decode step run one conv launch per layer
-/// instead of one per stream.
-pub fn causal_conv1d_slots(
-    s: &Stream,
-    x: *const c_void,
-    w: *const c_void,
-    state_base: *mut c_void,
-    group_start: *const i32,
-    group_slot: *const i32,
-    out: *mut c_void,
-    t: usize,
-    c: usize,
-    k: usize,
-    silu: bool,
-    n_groups: usize,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_causal_conv1d_slots(
-            x,
-            w,
-            state_base,
-            group_start,
-            group_slot,
-            out,
-            t as c_int,
-            c as c_int,
-            k as c_int,
-            silu as c_int,
-            n_groups as c_int,
-            s.as_ptr(),
-        )
-    })
-}
-
-/// [`causal_conv1d_slots`] fused with [`split_cols3`]: the conv output goes
+/// Batched [`causal_conv1d`] fused with a 3-way column split: the conv output goes
 /// straight into the three column blocks `a | b | c` (widths `d0, d1, d2`),
 /// `x` is left untouched, and the slot conv states are advanced.  Time-tiled,
 /// so a long prefill segment runs in parallel; bit-identical to the
@@ -683,8 +609,8 @@ pub fn causal_conv1d_dilated(
 }
 
 /// Batched [`causal_conv1d_dilated`]; `state_base` is one layer's
-/// `[slots, C, (K-1)*D]` state array, indexed by slot.  See
-/// [`causal_conv1d_slots`] for the grouping contract.
+/// `[slots, C, (K-1)*D]` state array, indexed by slot.  `group_start` /
+/// `group_slot` follow the same grouping contract as [`conv1d_split3`].
 pub fn causal_conv1d_dilated_slots(
     s: &Stream,
     x: *const c_void,
@@ -752,30 +678,6 @@ pub fn rope_partial(
     })
 }
 
-/// Split `[rows, heads, 2*dim]` into the first and second `dim` of every head.
-/// `q_proj` uses this to separate the query from the sigmoid gate.
-pub fn split_halves(
-    s: &Stream,
-    x: *const c_void,
-    a: *mut c_void,
-    b: *mut c_void,
-    rows: usize,
-    heads: usize,
-    dim: usize,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_split_halves(
-            x,
-            a,
-            b,
-            rows as c_int,
-            heads as c_int,
-            dim as c_int,
-            s.as_ptr(),
-        )
-    })
-}
-
 /// `out[r, c] = a[r, c] * b[r]`, with `b` broadcast across the row. Used for
 /// the shared expert's sigmoid gate, which is one scalar per token.
 pub fn mul_row_scalar(
@@ -788,25 +690,6 @@ pub fn mul_row_scalar(
 ) -> CudaResult<()> {
     check(unsafe {
         ty_mul_row_scalar(a, b, out, rows as c_int, cols as c_int, s.as_ptr())
-    })
-}
-
-/// Copy three column ranges out of `[rows, d0+d1+d2]`.
-pub fn split_cols3(
-    s: &Stream,
-    x: *const c_void,
-    a: *mut c_void,
-    b: *mut c_void,
-    c: *mut c_void,
-    rows: usize,
-    d0: usize,
-    d1: usize,
-    d2: usize,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_split_cols3(
-            x, a, b, c, rows as c_int, d0 as c_int, d1 as c_int, d2 as c_int, s.as_ptr(),
-        )
     })
 }
 

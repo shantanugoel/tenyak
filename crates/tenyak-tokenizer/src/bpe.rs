@@ -33,8 +33,6 @@ pub struct CoreBpe {
     /// special tokens grouped by their second character, so that scanning a
     /// text for control tokens is linear instead of `O(#specials * len)`.
     specials_by_second: HashMap<char, Vec<usize>>,
-    /// id -> content, for the special tokens only
-    special_ids: HashMap<u32, String>,
     regex: Regex,
 }
 
@@ -109,7 +107,6 @@ impl CoreBpe {
             specials: special_map,
             special_list,
             specials_by_second,
-            special_ids,
             regex,
         })
     }
@@ -140,13 +137,10 @@ impl CoreBpe {
 
     /// All special tokens as `(content, id)` pairs, sorted by id.
     pub fn special_tokens(&self) -> Vec<(&str, u32)> {
-        let mut out: Vec<(&str, u32)> = self
-            .special_ids
+        self.special_list
             .iter()
-            .map(|(id, s)| (s.as_str(), *id))
-            .collect();
-        out.sort_by_key(|(_, id)| *id);
-        out
+            .map(|(s, id)| (s.as_str(), *id))
+            .collect()
     }
 
     /// Encode text without recognising special tokens.
@@ -209,6 +203,8 @@ impl CoreBpe {
                 }
                 if let Some((end, id)) = best {
                     matches.push((start, end, id));
+                    pos = end;
+                    continue;
                 }
             }
             pos = start + 1;

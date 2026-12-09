@@ -168,7 +168,7 @@ impl Tokenizer {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Result<Vec<Segment>> {
-        ChatEncoder::new(&self.bpe).encode(messages, opts)
+        ChatEncoder::new().encode(messages, opts)
     }
 
     /// Render the conversation as a single string (debugging aid).

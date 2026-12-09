@@ -15,22 +15,10 @@
 #include <cstring>
 #include <cctype>
 #include <sys/stat.h>
-#include <cuda_runtime.h>
 #include <cublasLt.h>
-#include <cuda_bf16.h>
-#include <cstdio>
 #include <cstdlib>
-#include <cstring>
 
-#define TY_CHECK(expr)                                                       \
-    do {                                                                     \
-        cudaError_t _e = (expr);                                             \
-        if (_e != cudaSuccess) {                                             \
-            fprintf(stderr, "[tenyak] CUDA error %s at %s:%d: %s\n",         \
-                    #expr, __FILE__, __LINE__, cudaGetErrorString(_e));      \
-            return (int)_e;                                                  \
-        }                                                                    \
-    } while (0)
+#include "ty_common.cuh"
 
 // ---------------------------------------------------------------- device info
 
@@ -356,7 +344,16 @@ struct LtPlan {
     bool valid;
 };
 
+struct LtBiasPlan {
+    int m, n, k;
+    bool valid;
+    cublasLtMatmulDesc_t op;
+    cublasLtMatrixLayout_t la, lb, lc;
+    cublasLtMatmulAlgo_t algo;
+};
+
 static constexpr int LT_PLAN_SLOTS = 512;
+static constexpr int LT_BIAS_SLOTS = 16;
 
 // ---- persisted autotune choices
 //
@@ -431,6 +428,8 @@ struct TyLt {
     size_t workspace_bytes;
     LtPlan plans[LT_PLAN_SLOTS];
     int plan_count;
+    LtBiasPlan bias_plans[LT_BIAS_SLOTS];
+    int bias_next;
 };
 
 extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
@@ -442,6 +441,11 @@ extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
     lt->workspace_bytes = workspace_mb * 1024ull * 1024ull;
     lt->plan_count = 0;
     for (int i = 0; i < LT_PLAN_SLOTS; ++i) lt->plans[i].valid = false;
+    lt->bias_next = 0;
+    for (int i = 0; i < LT_BIAS_SLOTS; ++i) {
+        lt->bias_plans[i].valid = false;
+        lt->bias_plans[i].m = lt->bias_plans[i].n = lt->bias_plans[i].k = -1;
+    }
     if (cudaMalloc(&lt->workspace, lt->workspace_bytes) != cudaSuccess) {
         cublasLtDestroy(lt->handle);
         delete lt;
@@ -454,6 +458,15 @@ extern "C" void ty_lt_destroy(TyLt *lt) {
     if (!lt) return;
     for (int i = 0; i < lt->plan_count; ++i) {
         LtPlan *p = &lt->plans[i];
+        if (p->valid) {
+            if (p->lc) cublasLtMatrixLayoutDestroy(p->lc);
+            if (p->lb) cublasLtMatrixLayoutDestroy(p->lb);
+            if (p->la) cublasLtMatrixLayoutDestroy(p->la);
+            if (p->op) cublasLtMatmulDescDestroy(p->op);
+        }
+    }
+    for (int i = 0; i < LT_BIAS_SLOTS; ++i) {
+        LtBiasPlan *p = &lt->bias_plans[i];
         if (p->valid) {
             if (p->lc) cublasLtMatrixLayoutDestroy(p->lc);
             if (p->lb) cublasLtMatrixLayoutDestroy(p->lb);
@@ -641,6 +654,111 @@ cleanup:
     if (la) cublasLtMatrixLayoutDestroy(la);
     if (op) cublasLtMatmulDescDestroy(op);
     return status;
+}
+
+static void lt_bias_free(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la,
+                         cublasLtMatrixLayout_t lb, cublasLtMatrixLayout_t lc) {
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (op) cublasLtMatmulDescDestroy(op);
+}
+
+static int lt_bias_plan(TyLt *lt, int m, int n, int k, cublasLtMatmulDesc_t *op_out,
+                        cublasLtMatrixLayout_t *la_out, cublasLtMatrixLayout_t *lb_out,
+                        cublasLtMatrixLayout_t *lc_out, cublasLtMatmulAlgo_t *algo_out) {
+    for (int i = 0; i < LT_BIAS_SLOTS; ++i) {
+        LtBiasPlan &e = lt->bias_plans[i];
+        if (e.valid && e.m == m && e.n == n && e.k == k) {
+            *op_out = e.op;
+            *la_out = e.la;
+            *lb_out = e.lb;
+            *lc_out = e.lc;
+            *algo_out = e.algo;
+            return 0;
+        }
+    }
+
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
+        return -1;
+    cublasOperation_t transa = CUBLAS_OP_T, transb = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa));
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb));
+    cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
+    cudaDataType_t bias_type = CUDA_R_16BF;
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type,
+                                   sizeof(bias_type));
+
+    cublasStatus_t st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, k, n, k);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, k, m, k);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, n, m, n);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        lt_bias_free(op, la, lb, lc);
+        return -1;
+    }
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        lt_bias_free(op, la, lb, lc);
+        return -1;
+    }
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                         &lt->workspace_bytes, sizeof(lt->workspace_bytes));
+    cublasLtMatmulHeuristicResult_t heur[1];
+    int returned = 0;
+    cublasStatus_t hs =
+        cublasLtMatmulAlgoGetHeuristic(lt->handle, op, la, lb, lc, lc, pref, 1, heur, &returned);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+        fprintf(stderr, "[tenyak] bias Lt heuristic failed: status %d, algos %d (m %d n %d k %d)\n",
+                (int)hs, returned, m, n, k);
+        lt_bias_free(op, la, lb, lc);
+        return -1;
+    }
+
+    LtBiasPlan &e = lt->bias_plans[lt->bias_next];
+    if (e.valid) lt_bias_free(e.op, e.la, e.lb, e.lc);
+    e.m = m;
+    e.n = n;
+    e.k = k;
+    e.valid = true;
+    e.op = op;
+    e.la = la;
+    e.lb = lb;
+    e.lc = lc;
+    e.algo = heur[0].algo;
+    lt->bias_next = (lt->bias_next + 1) % LT_BIAS_SLOTS;
+
+    *op_out = op;
+    *la_out = la;
+    *lb_out = lb;
+    *lc_out = lc;
+    *algo_out = heur[0].algo;
+    return 0;
+}
+
+// C[m, n] = A[m, k] * W[n, k]^T + bias[n], all row-major bf16, fp32 accumulate,
+// single rounding via cuBLASLt bias epilogue (reusing the shared TyLt handle/workspace).
+extern "C" int ty_lt_gemm_bf16_bias(TyLt *lt, void *stream, const void *A, const void *W,
+                                    const void *bias, void *C, int m, int n, int k) {
+    if (!bias) return ty_lt_gemm_bf16(lt, stream, A, W, C, m, n, k);
+    cublasLtMatmulDesc_t op;
+    cublasLtMatrixLayout_t la, lb, lc;
+    cublasLtMatmulAlgo_t algo;
+    if (lt_bias_plan(lt, m, n, k, &op, &la, &lb, &lc, &algo) != 0) return -1;
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t ms =
+        cublasLtMatmul(lt->handle, op, &alpha, W, la, A, lb, &beta, C, lc, C, lc, &algo,
+                       lt->workspace, lt->workspace_bytes, (cudaStream_t)stream);
+    if (ms != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "[tenyak] bias cublasLtMatmul failed: %d\n", (int)ms);
+        return -1;
+    }
+    return 0;
 }
 
 // ---- CUDA graphs -----------------------------------------------------------

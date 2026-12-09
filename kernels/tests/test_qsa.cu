@@ -41,10 +41,10 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w, const vo
 extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v, const int *out_idx,
                                 void *k_cache, void *v_cache, const int *slot, const int *pos,
                                 int *kv_len, void *out, int T, int S, int max_len, int Hq, int Hkv,
-                                int D, int W, void *stream);
-extern "C" int ty_qsa_gate_mul(const void *attn, const void *gate, void *out, int T, int H, int D,
-                               void *stream);
+                                int D, int W, void *workspace, size_t workspace_bytes,
+                                void *stream);
 extern "C" int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *bytes);
+extern "C" size_t ty_qsa_attention_workspace_bytes(int T, int S, int Hq, int Hkv, int D, int W);
 
 typedef __nv_bfloat16 bf16;
 
@@ -501,6 +501,8 @@ struct DevLayer {
         max_len = max_len_;
         idx_width = budget + cr - 1;
         ty_qsa_indexer_workspace(T, S, max_groups, &ws_bytes);
+        size_t attn_ws_bytes = ty_qsa_attention_workspace_bytes(T, S, Hq, Hkv, D, idx_width);
+        if (attn_ws_bytes > ws_bytes) ws_bytes = attn_ws_bytes;
         qk_raw = (bf16 *)dev_alloc((size_t)T * (Hq_idx + Hkv_idx) * D_idx * sizeof(bf16));
         q_norm_w = (bf16 *)dev_alloc((size_t)D_idx * sizeof(bf16));
         k_norm_w = (bf16 *)dev_alloc((size_t)D_idx * sizeof(bf16));
@@ -619,7 +621,7 @@ static void test_basic() {
             "ty_qsa_rope_qk failed");
     REQUIRE(ty_qsa_attention(L.q, L.k, L.v, L.out_idx, L.k_cache, L.v_cache, L.slot, L.pos,
                              L.kv_len, L.attn, T, L.S, L.max_len, L.Hq, L.Hkv, L.D, L.idx_width,
-                             nullptr) == 0,
+                             L.ws, L.ws_bytes, nullptr) == 0,
             "ty_qsa_attention failed");
     CUDA_OK(cudaDeviceSynchronize());
 
@@ -797,8 +799,9 @@ static void test_chunked_prefill() {
             REQUIRE(ty_qsa_rope_qk(L.q, L.k, L.cos_tab, L.sin_tab, L.pos, len, L.Hq, L.Hkv, L.D,
                                    L.rotary_dim, nullptr) == 0, "rope");
             REQUIRE(ty_qsa_attention(L.q, L.k, L.v, L.out_idx, L.k_cache, L.v_cache, L.slot,
-                                     L.pos, L.kv_len, L.attn, len, L.S, L.max_len, L.Hq, L.Hkv, L.D,
-                                     L.idx_width, nullptr) == 0, "attention");
+                                     L.pos, L.kv_len, L.attn, len, L.S, L.max_len, L.Hq, L.Hkv,
+                                     L.D, L.idx_width, L.ws, L.ws_bytes, nullptr) == 0,
+                    "attention");
             CUDA_OK(cudaDeviceSynchronize());
 
             std::vector<int> idx((size_t)len * L.idx_width);
@@ -880,7 +883,7 @@ static void test_incremental_decode() {
                             L.rotary_dim, nullptr) == 0, "rope");
     REQUIRE(ty_qsa_attention(L.q, L.k, L.v, L.out_idx, L.k_cache, L.v_cache, L.slot, L.pos,
                              L.kv_len, L.attn, T, L.S, L.max_len, L.Hq, L.Hkv, L.D, L.idx_width,
-                             nullptr) == 0, "attention");
+                             L.ws, L.ws_bytes, nullptr) == 0, "attention");
     CUDA_OK(cudaDeviceSynchronize());
     std::vector<bf16> prefill_attn((size_t)T * L.Hq * L.D);
     CUDA_OK(cudaMemcpy(prefill_attn.data(), L.attn, prefill_attn.size() * sizeof(bf16),
@@ -901,7 +904,7 @@ static void test_incremental_decode() {
                             L.rotary_dim, nullptr) == 0, "rope");
     REQUIRE(ty_qsa_attention(L.q, L.k, L.v, L.out_idx, L.k_cache, L.v_cache, L.slot, L.pos,
                              L.kv_len, L.attn, P, L.S, L.max_len, L.Hq, L.Hkv, L.D, L.idx_width,
-                             nullptr) == 0, "attention");
+                             L.ws, L.ws_bytes, nullptr) == 0, "attention");
     CUDA_OK(cudaDeviceSynchronize());
 
     std::vector<bf16> dec_attn((size_t)N * L.Hq * L.D);
@@ -924,7 +927,7 @@ static void test_incremental_decode() {
                                L.rotary_dim, nullptr) == 0, "rope");
         REQUIRE(ty_qsa_attention(L.q, L.k, L.v, L.out_idx, L.k_cache, L.v_cache, L.slot, L.pos,
                                  L.kv_len, L.attn, 1, L.S, L.max_len, L.Hq, L.Hkv, L.D,
-                                 L.idx_width, nullptr) == 0, "attention");
+                                 L.idx_width, L.ws, L.ws_bytes, nullptr) == 0, "attention");
         CUDA_OK(cudaDeviceSynchronize());
         CUDA_OK(cudaMemcpy(&dec_attn[(size_t)i * L.Hq * L.D], L.attn,
                            (size_t)L.Hq * L.D * sizeof(bf16), cudaMemcpyDeviceToHost));
@@ -1079,7 +1082,8 @@ static void test_timings() {
             CUDA_OK(cudaEventRecord(e0));
             REQUIRE(ty_qsa_attention(L.q, L.k, L.v, L.out_idx, L.k_cache, L.v_cache, L.slot, L.pos,
                                      L.kv_len, L.attn, T, L.S, L.max_len, L.Hq, L.Hkv, L.D,
-                                     L.idx_width, nullptr) == 0, "attention failed");
+                                     L.idx_width, L.ws, L.ws_bytes, nullptr) == 0,
+                    "attention failed");
             CUDA_OK(cudaEventRecord(e1));
             CUDA_OK(cudaEventSynchronize(e1));
             attn_ms += time_ms(e0, e1);
@@ -1155,7 +1159,8 @@ static void test_timings() {
             CUDA_OK(cudaEventRecord(e0));
             REQUIRE(ty_qsa_attention(L.q, L.k, L.v, L.out_idx, L.k_cache, L.v_cache, L.slot, L.pos,
                                      L.kv_len, L.attn, batch, L.S, L.max_len, L.Hq, L.Hkv, L.D,
-                                     L.idx_width, nullptr) == 0, "attention failed");
+                                     L.idx_width, L.ws, L.ws_bytes, nullptr) == 0,
+                    "attention failed");
             CUDA_OK(cudaEventRecord(e1));
             CUDA_OK(cudaEventSynchronize(e1));
             attn_ms += time_ms(e0, e1);
@@ -1236,7 +1241,8 @@ static void test_tiny_dims(int rotary_dim) {
                             nullptr) == 0,
             "ty_qsa_rope_qk failed");
     REQUIRE(ty_qsa_attention(L.q, L.k, L.v, L.out_idx, L.k_cache, L.v_cache, L.slot, L.pos,
-                             L.kv_len, L.attn, T, S, max_len, Hq, Hkv, D, L.idx_width, nullptr) == 0,
+                             L.kv_len, L.attn, T, S, max_len, Hq, Hkv, D, L.idx_width, L.ws,
+                             L.ws_bytes, nullptr) == 0,
             "ty_qsa_attention failed");
     CUDA_OK(cudaDeviceSynchronize());
 
