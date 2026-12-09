@@ -20,8 +20,8 @@ that omits a file another one calls fails at link time.
 **Before merging to `main`, run the gate** and merge only on `gate PASS`:
 
 ```bash
-tools/gate                    # everything, ~30 min, exit 0 = pass
-tools/gate fast cpu           # ~2 min while iterating
+tools/gate                    # everything, ~42 min, exit 0 = pass
+tools/gate fast cpu           # ~3 min while iterating
 tools/gate correct exact      # any subset of: fast cpu correct exact perf
 ```
 

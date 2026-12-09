@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The pre-merge gate: correctness, exactness and performance, pass/fail.
 
-    tools/gate                 # everything (~30 min); run before merging to main
-    tools/gate fast            # tiny-model suite + CPU checks (~2 min)
+    tools/gate                 # everything (~42 min); run before merging to main
+    tools/gate fast            # tiny-model suite + CPU checks (~3 min)
     tools/gate correct exact   # pick stages: fast cpu correct exact fp8 perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only

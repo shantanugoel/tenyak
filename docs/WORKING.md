@@ -342,7 +342,7 @@ The bar is `tools/gate`; the recorded result of the last full run is `git notes 
 lint policy (four numeric-code lints allowed, with the reasons) is in the
 workspace `Cargo.toml`.
 
-`tools/gate fast cpu` (~2 min) runs the tiny suite, clippy, unit tests and the
+`tools/gate fast cpu` (~3 min) runs the tiny suite, clippy, unit tests and the
 image decoders; run at least that before you claim a change is safe. A branch
 is merged to `main` only after a full `tools/gate` passes (correctness,
 exactness of speculation, and performance against `bench/baseline.json`; see
