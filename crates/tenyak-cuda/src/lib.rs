@@ -67,6 +67,17 @@ extern "C" {
         n: c_int,
         k: c_int,
     ) -> c_int;
+    fn ty_lt_gemm_bf16_bias(
+        lt: *mut LtHandle,
+        stream: *mut c_void,
+        a: *const c_void,
+        w: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+    ) -> c_int;
 
     fn ty_vmm_granularity() -> usize;
     fn ty_vmm_reserve(va: *mut *mut c_void, bytes: usize) -> c_int;
@@ -538,6 +549,38 @@ impl Lt {
             return None;
         }
         Some(Self { handle })
+    }
+
+    /// `C[m,n] = A[m,k] * W[n,k]^T + bias[n]`, all row-major bf16, fp32
+    /// accumulate, single rounding via the cuBLASLt bias epilogue.
+    pub fn linear_bias(
+        &self,
+        stream: &Stream,
+        a: *const c_void,
+        w: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> CudaResult<()> {
+        let rc = unsafe {
+            ty_lt_gemm_bf16_bias(
+                self.handle,
+                stream.as_ptr(),
+                a,
+                w,
+                bias,
+                c,
+                m as c_int,
+                n as c_int,
+                k as c_int,
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
     }
 
     /// `C[m,n] = A[m,k] * W[n,k]^T`, all row-major bf16, fp32 accumulate.

@@ -147,7 +147,7 @@ fn main() {
         engine.state.device_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
         engine.ws.device_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
     );
-    if engine.mtp.is_none() {
+    if engine.mtp().is_none() {
         eprintln!("this checkpoint has no MTP head");
         std::process::exit(1);
     }

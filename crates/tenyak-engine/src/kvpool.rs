@@ -128,12 +128,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Bytes of KV rows and pooled keys backed for `slot` (trunk and head).
+    /// All paged KV banks managed by this pool: the trunk's QSA bank, plus the
+    /// active drafter's bank when it owns one (e.g. the MTP head).
+    fn kv_banks(&self) -> [Option<&crate::state::QsaBank>; 2] {
+        [Some(&self.state.qsa), self.drafter.qsa_bank()]
+    }
+
+    /// Bytes of KV rows and pooled keys backed for `slot` (trunk and drafter).
     pub fn kv_slot_bytes(&self, slot: usize) -> usize {
         if !self.state.paged {
             return 0;
         }
-        self.state.kv_committed(slot) + self.mtp.as_ref().map_or(0, |m| m.state.kv_committed(slot))
+        self.kv_banks().into_iter().flatten().map(|b| b.kv_committed(slot)).sum()
     }
 
     /// Bytes backed over every slot (0 for the dense layout).
@@ -151,7 +157,7 @@ impl Engine {
         if !self.state.paged {
             return 0;
         }
-        self.state.kv_need(slot, end) + self.mtp.as_ref().map_or(0, |m| m.state.kv_need(slot, end))
+        self.kv_banks().into_iter().flatten().map(|b| b.kv_need(slot, end)).sum()
     }
 
     /// Bytes a slot with nothing backed needs to write rows below `end`.
@@ -160,16 +166,15 @@ impl Engine {
             return 0;
         }
         let end = end.min(self.state.max_len);
-        self.state.kv_fresh(end) + self.mtp.as_ref().map_or(0, |m| m.state.kv_fresh(end))
+        self.kv_banks().into_iter().flatten().map(|b| b.kv_fresh(end)).sum()
     }
 
-    /// Rows of `slot` that are backed in the trunk and the head alike.
+    /// Rows of `slot` that are backed in the trunk and the drafter alike.
     pub fn kv_rows(&self, slot: usize) -> usize {
-        let t = self.state.kv_rows(slot);
-        self.mtp.as_ref().map_or(t, |m| t.min(m.state.kv_rows(slot)))
+        self.kv_banks().into_iter().flatten().map(|b| b.kv_rows(slot)).min().unwrap_or(self.state.max_len)
     }
 
-    /// Back `slot`'s KV rows and pooled keys (trunk and MTP head) for every
+    /// Back `slot`'s KV rows and pooled keys (trunk and drafter) for every
     /// row below `end`, plus the slack.  Fails, mapping nothing, when the
     /// budget does not cover it.  A no-op for the dense layout and when the
     /// pages are already there (the common case: one comparison per layer).
@@ -189,9 +194,9 @@ impl Engine {
             ));
         }
         let t0 = std::time::Instant::now();
-        let mut added = self.state.kv_commit(slot, end)?;
-        if let Some(m) = self.mtp.as_ref() {
-            added += m.state.kv_commit(slot, end)?;
+        let mut added = 0usize;
+        for bank in self.kv_banks().into_iter().flatten() {
+            added += bank.kv_commit(slot, end)?;
         }
         let s = &mut self.kv_stats;
         s.grows += 1;
@@ -214,9 +219,9 @@ impl Engine {
             return Ok(0);
         }
         self.kv_quiesce()?;
-        let mut freed = self.state.kv_trim(slot, keep)?;
-        if let Some(m) = self.mtp.as_ref() {
-            freed += m.state.kv_trim(slot, keep)?;
+        let mut freed = 0usize;
+        for bank in self.kv_banks().into_iter().flatten() {
+            freed += bank.kv_trim(slot, keep)?;
         }
         if freed > 0 {
             self.kv_stats.releases += 1;
@@ -228,7 +233,7 @@ impl Engine {
     /// Wait until nothing queued can touch a page: the engine's stream, and
     /// the legacy default stream that slot resets (`cudaMemset`) and host
     /// copies use, which a blocking stream's sync does not cover.
-    fn kv_quiesce(&self) -> Result<(), String> {
+    pub(crate) fn kv_quiesce(&self) -> Result<(), String> {
         self.stream.sync().map_err(|e| format!("kv release: sync: cuda {e}"))?;
         tenyak_cuda::legacy_sync().map_err(|e| format!("kv release: sync: cuda {e}"))
     }

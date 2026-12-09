@@ -476,14 +476,32 @@ impl Engine {
 
     pub fn enable_dflash(&mut self, dir: &Path, block: usize) -> Result<(), String> {
         let d = DflashDraft::load(dir, self.state.slots, self.ws.max_tokens, self.cfg.vocab_size, block)?;
-        self.dflash = Some(d);
+        if self.drafter.is_active() {
+            // Wait until no queued work on either stream touches the previous
+            // drafter's device/VMM allocations before dropping them, and release
+            // its paged KV pages so `kv_stats` stays consistent.
+            self.kv_quiesce()?;
+            if self.state.paged {
+                if let Some(bank) = self.drafter.qsa_bank() {
+                    let mut freed = 0usize;
+                    for slot in 0..self.state.slots {
+                        freed += bank.kv_trim(slot, None)?;
+                    }
+                    if freed > 0 {
+                        self.kv_stats.releases += 1;
+                        self.kv_stats.released_bytes += freed as u64;
+                    }
+                }
+            }
+        }
+        self.drafter = crate::spec::Drafter::Dflash(Box::new(d));
         self.drop_graphs();
         Ok(())
     }
 
     /// Copy layer `l`'s attention input rows `[r0, t)` into the tap buffer.
     pub(crate) fn dflash_tap(&self, l: usize, r0: usize, t: usize) -> Result<(), String> {
-        let (Some(df), Some(j)) = (self.dflash.as_ref(), DflashDraft::tap_index(l)) else {
+        let (Some(df), Some(j)) = (self.dflash(), DflashDraft::tap_index(l)) else {
             return Ok(());
         };
         let src = unsafe { (self.ws.mixed.as_ptr() as *const u8).add(r0 * H * 2) } as *const c_void;
@@ -493,7 +511,7 @@ impl Engine {
     /// Project the tapped rows `[r0, t)` and write their context K/V into the
     /// rings of their slots, at their positions.
     pub(crate) fn dflash_ctx(&self, r0: usize, t: usize) -> Result<(), String> {
-        let Some(df) = self.dflash.as_ref() else { return Ok(()) };
+        let Some(df) = self.dflash() else { return Ok(()) };
         let n = t - r0;
         if n == 0 {
             return Ok(());
@@ -521,7 +539,7 @@ impl Engine {
     pub fn dflash_draft(&mut self, slot: usize, anchor: u32, cols: usize) -> Result<Vec<u32>, String> {
         let mut r = self.dflash_draft_multi(&[(slot, anchor)], cols)?;
         let (d, c) = r.pop().ok_or("dflash: no draft")?;
-        self.dflash.as_mut().unwrap().conf = c;
+        self.dflash_mut().unwrap().conf = c;
         Ok(d)
     }
 
@@ -536,8 +554,8 @@ impl Engine {
         // Built here, before `df` is borrowed immutably for the closures below.
         {
             let want = cols.clamp(16, self.cfg.vocab_size);
-            let have = self.dflash.as_ref().map(|d| d.head_q_cols).unwrap_or(0);
-            let fp8 = self.dflash.as_ref().map(|d| d.wq.is_some()).unwrap_or(false);
+            let have = self.dflash().map(|d| d.head_q_cols).unwrap_or(0);
+            let fp8 = self.dflash().map(|d| d.wq.is_some()).unwrap_or(false);
             if fp8 && want <= 65536 && have < want {
                 let need = want * H;
                 let head = self.store.device_ptr(self.w.lm_head)? as *const c_void;
@@ -554,13 +572,13 @@ impl Engine {
                 let q: Vec<u8> = h.iter().map(|&b| e4m3_rn(f32::from_bits((b as u32) << 16) / scale)).collect();
                 let d = dbuf(q.len(), "head fp8")?;
                 d.copy_from_host(&q).map_err(|e| format!("dflash head fp8: {e}"))?;
-                if let Some(dfm) = self.dflash.as_mut() {
+                if let Some(dfm) = self.dflash_mut() {
                     dfm.head_q = Some((d, scale));
                     dfm.head_q_cols = want;
                 }
             }
         }
-        let df = self.dflash.as_ref().ok_or("dflash is not enabled")?;
+        let df = self.dflash().ok_or("dflash is not enabled")?;
         let m = seqs.len();
         if m == 0 {
             return Ok(Vec::new());

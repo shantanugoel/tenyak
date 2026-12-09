@@ -8,6 +8,7 @@
 //! literal `<think>` in a user message from becoming the control token.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use fancy_regex::Regex;
 use serde::Serialize;
@@ -180,12 +181,12 @@ pub struct ParsedResponse {
 }
 
 /// Protocol control tokens.
-pub struct Controls {
-    pub think_o: u32,
-    pub think_c: u32,
-    pub tool_call_o: u32,
-    pub tool_call_c: u32,
-    pub im_end: u32,
+struct Controls {
+    think_o: u32,
+    think_c: u32,
+    tool_call_o: u32,
+    tool_call_c: u32,
+    im_end: u32,
 }
 
 /// CPython's `str.strip()` whitespace set: Unicode `White_Space` plus the
@@ -225,14 +226,13 @@ fn value_to_key(value: &Value) -> String {
     }
 }
 
-/// The chat encoder. Holds no state beyond the tokenizer it borrows.
-pub struct ChatEncoder<'a> {
-    tok: &'a CoreBpe,
-}
+/// The chat encoder.
+#[derive(Default)]
+pub struct ChatEncoder;
 
-impl<'a> ChatEncoder<'a> {
-    pub fn new(tok: &'a CoreBpe) -> Self {
-        ChatEncoder { tok }
+impl ChatEncoder {
+    pub fn new() -> Self {
+        ChatEncoder
     }
 
     /// Validate and normalise the thinking controls.
@@ -262,15 +262,6 @@ impl<'a> ChatEncoder<'a> {
     /// The instruction injected as a leading system turn.
     pub fn reasoning_instruction(effort: ReasoningEffort) -> String {
         format!("Reasoning effort is set to {}.", effort.as_str())
-    }
-
-    /// Tokenize a list of segments (mirrors `Qwen4ChatEncoder.to_tokens`).
-    pub fn to_tokens(&self, segments: &[Segment]) -> Vec<u32> {
-        let mut ids = Vec::new();
-        for segment in segments {
-            ids.extend(self.tok.tokenize_segment(&segment.text, segment.allow_special));
-        }
-        ids
     }
 
     /// Render a conversation into segments.
@@ -314,13 +305,13 @@ impl<'a> ChatEncoder<'a> {
                     } else {
                         None
                     };
-                    self.render_system(&mut segs, m, tools);
+                    self.render_system(&mut segs, m, tools)?;
                 }
-                "user" => self.render_user(&mut segs, m),
+                "user" => self.render_user(&mut segs, m)?,
                 "assistant" => {
                     self.render_assistant(&mut segs, m, reasoning_effort == ReasoningEffort::Off)?
                 }
-                "tool" => self.render_tool(&mut segs, m),
+                "tool" => self.render_tool(&mut segs, m)?,
                 other => {
                     return chat_err(format!(
                         "unsupported message role: {other:?}, expected {SUPPORTED_ROLES:?}"
@@ -478,10 +469,15 @@ impl<'a> ChatEncoder<'a> {
 
     // ---- rendering -----------------------------------------------------
 
-    fn render_system(&self, segs: &mut Vec<Segment>, m: &Message, tools: Option<&[Value]>) {
+    fn render_system(
+        &self,
+        segs: &mut Vec<Segment>,
+        m: &Message,
+        tools: Option<&[Value]>,
+    ) -> Result<()> {
         sp(segs, &format!("{IM_START}system\n"), "sys/role", false);
         let mut content_segs: Vec<Segment> = Vec::new();
-        let _ = self.render_content(&mut content_segs, m.content.as_ref(), "sys/content", false);
+        self.render_content(&mut content_segs, m.content.as_ref(), "sys/content", false)?;
         let has_text = content_segs.iter().any(|s| !s.text.is_empty());
         segs.extend(content_segs);
         if let Some(tools) = tools {
@@ -491,18 +487,21 @@ impl<'a> ChatEncoder<'a> {
             self.render_tools_block(segs, tools);
         }
         sp(segs, &format!("{IM_END}\n"), "sys/role", false);
+        Ok(())
     }
 
-    fn render_user(&self, segs: &mut Vec<Segment>, m: &Message) {
+    fn render_user(&self, segs: &mut Vec<Segment>, m: &Message) -> Result<()> {
         sp(segs, &format!("{IM_START}user\n"), "user/role", false);
-        let _ = self.render_content(segs, m.content.as_ref(), "user/content", false);
+        self.render_content(segs, m.content.as_ref(), "user/content", false)?;
         sp(segs, &format!("{IM_END}\n"), "user/role", false);
+        Ok(())
     }
 
-    fn render_tool(&self, segs: &mut Vec<Segment>, m: &Message) {
+    fn render_tool(&self, segs: &mut Vec<Segment>, m: &Message) -> Result<()> {
         sp(segs, &format!("{IM_START}tool\n"), "tool/role", false);
-        let _ = self.render_content(segs, m.content.as_ref(), "tool/content", false);
+        self.render_content(segs, m.content.as_ref(), "tool/content", false)?;
         sp(segs, &format!("\n{IM_END}\n"), "tool/role", false);
+        Ok(())
     }
 
     fn render_assistant(
@@ -933,12 +932,15 @@ pub fn parse_assistant_response_ids(
         return Ok(result);
     }
 
-    let toolcall_re = Regex::new(&format!(
-        r"\A(?s:{}\r?\n<function=(?P<name>.*?)>\r?\n(?P<body>.*?)</function>\r?\n{})\z",
-        regex_escape(TOOL_CALL_O),
-        regex_escape(TOOL_CALL_C),
-    ))
-    .map_err(|e| TokenizerError::Chat(format!("invalid tool-call regex: {e}")))?;
+    static TOOLCALL_RE: OnceLock<Regex> = OnceLock::new();
+    let toolcall_re = TOOLCALL_RE.get_or_init(|| {
+        Regex::new(&format!(
+            r"\A(?s:{}\r?\n<function=(?P<name>.*?)>\r?\n(?P<body>.*?)</function>\r?\n{})\z",
+            regex_escape(TOOL_CALL_O),
+            regex_escape(TOOL_CALL_C),
+        ))
+        .expect("valid tool-call regex")
+    });
 
     let mut pos = first;
     while pos < ids.len() {
@@ -996,12 +998,11 @@ fn require_special(tok: &CoreBpe, content: &str) -> Result<u32> {
 
 /// The `<parameter=...>` blocks of a tool-call body, as `(key, text)`.
 fn parameters_raw(body: &str) -> Vec<(String, String)> {
-    let re = match Regex::new(
-        r"(?s)(?:^|\r?\n)<parameter=(?P<key>.*?)>\r?\n(?P<value>.*?)\r?\n</parameter>",
-    ) {
-        Ok(re) => re,
-        Err(_) => return Vec::new(),
-    };
+    static PARAM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PARAM_RE.get_or_init(|| {
+        Regex::new(r"(?s)(?:^|\r?\n)<parameter=(?P<key>.*?)>\r?\n(?P<value>.*?)\r?\n</parameter>")
+            .expect("valid parameter regex")
+    });
     re.captures_iter(body)
         .filter_map(|m| m.ok())
         .map(|caps| {

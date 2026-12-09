@@ -97,10 +97,13 @@
 
 use std::cell::RefCell;
 use std::os::raw::c_void;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use tenyak_cuda::{bf16_to_f32, f32_to_bf16, ops, vision as vk, DeviceBuf, Stream};
-use tenyak_model::{ModelStore, VisionConfig};
+use tenyak_cuda::{
+    bf16_to_f32, f32_to_bf16, ops, vision as vk, DeviceBuf, Lt, Stream, MEMCPY_DEVICE_TO_DEVICE,
+};
+use tenyak_model::{Dtype, ModelStore, VisionConfig};
 
 /// One image's grid in patch units: `(t, h, w)`.
 ///
@@ -231,6 +234,12 @@ impl VisionWeights {
 
         let shaped = |name: &str, want: &[usize]| -> Result<usize, String> {
             let t = store.require(name)?;
+            if t.dtype != Dtype::BF16 {
+                return Err(format!(
+                    "{name}: dtype {:?} is not supported (expected BF16)",
+                    t.dtype
+                ));
+            }
             if t.shape != want {
                 return Err(format!(
                     "{name}: shape {:?} does not match the expected {:?}",
@@ -521,11 +530,17 @@ impl VisionWorkspace {
             iw: buf(p * 4 * 4, "vision iw")?,
             cu: buf(1024 * 4, "vision cu")?,
             mfc1: buf(
-                bf(p / cfg.spatial_merge_size.max(1), h * cfg.spatial_merge_size * cfg.spatial_merge_size),
+                bf(
+                    p.div_ceil(cfg.spatial_merge_size.max(1) * cfg.spatial_merge_size.max(1)).max(1),
+                    h * cfg.spatial_merge_size * cfg.spatial_merge_size,
+                ),
                 "vision mfc1",
             )?,
             mout: buf(
-                bf(p / cfg.spatial_merge_size.max(1), cfg.out_hidden_size),
+                bf(
+                    p.div_ceil(cfg.spatial_merge_size.max(1) * cfg.spatial_merge_size.max(1)).max(1),
+                    cfg.out_hidden_size,
+                ),
                 "vision mout",
             )?,
         })
@@ -606,7 +621,7 @@ pub fn splice_image_embeddings_device(
         }
         let src = unsafe { at(embeds.as_ptr(), i * hidden * 2) };
         let out = unsafe { at(dst.as_ptr(), off) };
-        tenyak_cuda::memcpy_async(out, src, hidden * 2, 3, stream)
+        tenyak_cuda::memcpy_async(out, src, hidden * 2, MEMCPY_DEVICE_TO_DEVICE, stream)
             .map_err(|e| format!("splice row {i}: {e}"))?;
     }
     Ok(())
@@ -618,7 +633,7 @@ pub struct VisionTower {
     pub cfg: TowerConfig,
     pub weights: VisionWeights,
     pub store: Arc<ModelStore>,
-    lt: vk::Lt,
+    lt: Rc<Lt>,
     ws: VisionWorkspace,
     /// Verification only: download named intermediates.
     capture: bool,
@@ -657,9 +672,20 @@ impl VisionTower {
         cfg: &VisionConfig,
         max_patches: usize,
     ) -> Result<Self, String> {
+        let lt = Rc::new(Lt::new(64).ok_or("vision cuBLASLt init failed")?);
+        Self::new_with_lt(store, cfg, max_patches, lt)
+    }
+
+    /// Like [`VisionTower::new`], sharing an existing cuBLASLt handle/workspace
+    /// (e.g. `Engine.lt`) instead of allocating a second 64 MiB workspace.
+    pub fn new_with_lt(
+        store: &Arc<ModelStore>,
+        cfg: &VisionConfig,
+        max_patches: usize,
+        lt: Rc<Lt>,
+    ) -> Result<Self, String> {
         let tc = TowerConfig::from_config(cfg)?;
         let weights = VisionWeights::resolve(store, &tc)?;
-        let lt = vk::Lt::new(64).ok_or("vision cuBLASLt init failed")?;
         let ws = VisionWorkspace::new(&tc, max_patches)?;
         Ok(Self {
             cfg: tc,
@@ -868,7 +894,7 @@ impl VisionTower {
             ));
         }
         // cudaMemcpyDeviceToDevice
-        tenyak_cuda::memcpy_async(out.as_ptr(), self.ws.mout.as_ptr(), bytes, 3, stream)
+        tenyak_cuda::memcpy_async(out.as_ptr(), self.ws.mout.as_ptr(), bytes, MEMCPY_DEVICE_TO_DEVICE, stream)
             .map_err(|e| format!("merger out D2D: {e}"))?;
         stream.sync().map_err(|e| format!("vision sync: {e}"))?;
         Ok(rows)
@@ -920,6 +946,10 @@ impl VisionTower {
         self.ws.pixel.copy_from_host(&pixels).map_err(|e| format!("pixel H2D: {e}"))?;
         self.ws.idx.copy_from_host(&geo.interp_idx).map_err(|e| format!("idx H2D: {e}"))?;
         self.ws.iw.copy_from_host(&geo.interp_w).map_err(|e| format!("iw H2D: {e}"))?;
+        let cu_bytes = geo.cu_seqlens.len() * 4;
+        if cu_bytes > self.ws.cu.bytes() {
+            self.ws.cu = buf(cu_bytes, "vision cu")?;
+        }
         self.ws.cu.copy_from_host(&geo.cu_seqlens).map_err(|e| format!("cu H2D: {e}"))?;
         let (cos, sin) = rope_tables(&self.cfg, &geo.positions);
         self.ws.cos.copy_from_host(&cos).map_err(|e| format!("cos H2D: {e}"))?;
@@ -934,7 +964,7 @@ impl VisionTower {
         let patch_b = self.weights.patch_b;
         let pw = self.store.device_ptr(patch_w)?;
         let pb = self.store.device_ptr(patch_b)?;
-        self.lt.linear(
+        self.lt.linear_bias(
             stream,
             self.ws.pixel.as_ptr(),
             pw,
@@ -1032,7 +1062,7 @@ impl VisionTower {
             // qkv
             let w = self.block_ptr(l, "qkv_w", bw.qkv_w)?;
             let b = self.block_ptr(l, "qkv_b", bw.qkv_b)?;
-            self.lt.linear(
+            self.lt.linear_bias(
                 stream,
                 self.ws.normed.as_ptr(),
                 w,
@@ -1137,7 +1167,7 @@ impl VisionTower {
             // attention projection + residual
             let w = self.block_ptr(l, "proj_w", bw.proj_w)?;
             let b = self.block_ptr(l, "proj_b", bw.proj_b)?;
-            self.lt.linear(
+            self.lt.linear_bias(
                 stream,
                 self.ws.attn.as_ptr(),
                 w,
@@ -1183,7 +1213,7 @@ impl VisionTower {
 
             let w = self.block_ptr(l, "fc1_w", bw.fc1_w)?;
             let b = self.block_ptr(l, "fc1_b", bw.fc1_b)?;
-            self.lt.linear(
+            self.lt.linear_bias(
                 stream,
                 self.ws.normed.as_ptr(),
                 w,
@@ -1207,7 +1237,7 @@ impl VisionTower {
 
             let w = self.block_ptr(l, "fc2_w", bw.fc2_w)?;
             let b = self.block_ptr(l, "fc2_b", bw.fc2_b)?;
-            self.lt.linear(
+            self.lt.linear_bias(
                 stream,
                 self.ws.fc1.as_ptr(),
                 w,
@@ -1261,7 +1291,7 @@ impl VisionTower {
         let m = geo.merged;
         let w = self.store.device_ptr(self.weights.merger_fc1_w)?;
         let b = self.store.device_ptr(self.weights.merger_fc1_b)?;
-        self.lt.linear(
+        self.lt.linear_bias(
             stream,
             self.ws.normed.as_ptr(),
             w,
@@ -1278,7 +1308,7 @@ impl VisionTower {
 
         let w = self.store.device_ptr(self.weights.merger_fc2_w)?;
         let b = self.store.device_ptr(self.weights.merger_fc2_b)?;
-        self.lt.linear(
+        self.lt.linear_bias(
             stream,
             self.ws.mfc1.as_ptr(),
             w,

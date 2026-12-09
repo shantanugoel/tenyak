@@ -87,14 +87,14 @@ fn main() {
     };
 
     let mut engine = Engine::with_kv_cache(dir, budget, slots, max_len, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS), kv).expect("engine");
-    let state_bytes = engine.state.device_bytes() + engine.mtp.as_ref().map_or(0, |m| m.state.device_bytes());
+    let state_bytes = engine.state_device_bytes();
     engine.enable_dflash_from_env().expect("dflash");
     let mut sched = Scheduler::new(engine, budget, budget).expect("scheduler");
     println!(
         "{n} prompts ({} tokens), decode {decode} each, speculative k={}{}",
         prompts.iter().map(|p| p.len().to_string()).collect::<Vec<_>>().join("/"),
         sched.speculative(),
-        if sched.engine().dflash.is_some() { " (DFlash2)" } else { "" }
+        if sched.engine().drafter.is_dflash() { " (DFlash2)" } else { "" }
     );
     let mut first: Option<Vec<Vec<u32>>> = None;
     for pass in 1..=repeat {

@@ -555,7 +555,7 @@ fn main() {
     let mut eng = Engine::new(dir, budget, 4, max_len, SPEC_MAX_ROWS).expect("engine");
     // (the tiny model's vision config is not one the engine's tower supports)
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
-    let has_head = eng.mtp.is_some();
+    let has_head = eng.mtp().is_some();
     let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false };
     let mut fails = 0usize;
     let mut fail = |msg: String| {
@@ -1456,7 +1456,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     let pcfg2 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 4 * BLOCK, ..PrefixConfig::default() };
     let eng2 = Engine::new(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS).expect("engine");
     let mut sc = Scheduler::new(eng2, 256, 256).expect("scheduler");
-    if sc.engine().mtp.is_some() {
+    if sc.engine().mtp().is_some() {
         sc.set_speculative(1);
     }
     sc.enable_prefix_cache(pcfg2).expect("prefix cache");
@@ -1522,7 +1522,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     let pcfg3 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 2 * BLOCK, ..PrefixConfig::default() };
     let eng3 = Engine::new(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS).expect("engine");
     let mut sc = Scheduler::new(eng3, 256, 256).expect("scheduler");
-    if sc.engine().mtp.is_some() {
+    if sc.engine().mtp().is_some() {
         sc.set_speculative(1);
     }
     sc.enable_prefix_cache(pcfg3).expect("prefix cache");

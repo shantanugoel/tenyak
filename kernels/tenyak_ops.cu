@@ -417,57 +417,6 @@ extern "C" int ty_causal_conv1d(const void *x, const void *w, void *state,
 // `state_base`, which is indexed as `state_base + slot * C * (K-1)`.
 //
 // One launch covers any mix of prefill chunks and single-token decode steps, so
-// a 256-stream decode step costs one conv launch per layer instead of 256.
-//
-// The math per group is exactly `k_causal_conv1d` restricted to that group's
-// rows: the sliding window starts from the group's own state and walks only its
-// own rows.
-__global__ void k_causal_conv1d_slots(const bf16 *__restrict__ x,
-                                      const bf16 *__restrict__ w,
-                                      bf16 *__restrict__ state_base,
-                                      const int *__restrict__ group_start,
-                                      const int *__restrict__ group_slot,
-                                      bf16 *__restrict__ out, int T, int C, int K,
-                                      int silu, int n_groups) {
-    int g = blockIdx.y;
-    if (g >= n_groups) return;
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-
-    const int t0 = group_start[g];
-    const int t1 = (g + 1 < n_groups) ? group_start[g + 1] : T;
-    const bf16 *xw = w + (size_t)c * K;
-    bf16 *state = state_base + (size_t)group_slot[g] * C * (K - 1) + (size_t)c * (K - 1);
-
-    float buf[8]; // K <= 8
-    for (int k = 0; k < K - 1; ++k) buf[k] = to_f(state[K - 2 - k]);
-
-    for (int t = t0; t < t1; ++t) {
-        for (int k = K - 1; k > 0; --k) buf[k] = buf[k - 1];
-        buf[0] = to_f(x[(size_t)t * C + c]);
-        float acc = 0.f;
-        for (int k = 0; k < K; ++k) acc += to_f(xw[k]) * buf[K - 1 - k];
-        if (silu) acc = acc / (1.f + expf(-acc));
-        out[(size_t)t * C + c] = to_b(acc);
-    }
-    for (int k = 0; k < K - 1; ++k) state[k] = to_b(buf[K - 2 - k]);
-}
-
-extern "C" int ty_causal_conv1d_slots(const void *x, const void *w, void *state_base,
-                                      const int *group_start, const int *group_slot,
-                                      void *out, int T, int C, int K, int silu,
-                                      int n_groups, void *stream) {
-    if (K > 8) return -1;
-    if (n_groups <= 0) return 0;
-    int threads = 128;
-    dim3 grid((C + threads - 1) / threads, n_groups);
-    k_causal_conv1d_slots<<<grid, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, (bf16 *)state_base, group_start, group_slot,
-        (bf16 *)out, T, C, K, silu, n_groups);
-    TY_CHECK(cudaGetLastError());
-    return 0;
-}
-
 // --------------------------------------------------------------- RoPE
 
 // Partial RoPE with the `rotate_half` convention, applied per head:
@@ -516,62 +465,6 @@ extern "C" int ty_rope_partial(const void *x, const float *cos_tab,
 }
 
 // --------------------------------------------------------------- extras
-
-// Copy three column ranges out of a row-major [rows, d0+d1+d2] tensor.
-// The DeltaNet conv runs over the concatenated q|k|v channels, but the delta
-// rule wants three contiguous tensors.
-__global__ void k_split_cols3(const bf16 *__restrict__ x, bf16 *__restrict__ a,
-                              bf16 *__restrict__ b, bf16 *__restrict__ c, int rows,
-                              int d0, int d1, int d2) {
-    int r = blockIdx.x;
-    if (r >= rows) return;
-    const bf16 *src = x + (size_t)r * (d0 + d1 + d2);
-    bf16 *da = a + (size_t)r * d0;
-    bf16 *db = b + (size_t)r * d1;
-    bf16 *dc = c + (size_t)r * d2;
-    for (int i = threadIdx.x; i < d0; i += blockDim.x) da[i] = src[i];
-    for (int i = threadIdx.x; i < d1; i += blockDim.x) db[i] = src[d0 + i];
-    for (int i = threadIdx.x; i < d2; i += blockDim.x) dc[i] = src[d0 + d1 + i];
-}
-
-extern "C" int ty_split_cols3(const void *x, void *a, void *b, void *c, int rows,
-                              int d0, int d1, int d2, void *stream) {
-    int threads = 256;
-    k_split_cols3<<<rows, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (bf16 *)a, (bf16 *)b, (bf16 *)c, rows, d0, d1, d2);
-    TY_CHECK(cudaGetLastError());
-    return 0;
-}
-
-
-// out_a[r, h, :] = x[r, h, :dim], out_b[r, h, :] = x[r, h, dim:]
-// `q_proj` emits [rows, heads, 2*dim]; upstream chunks the last axis, so the
-// query is the first half of every head and the sigmoid gate the second.
-__global__ void k_split_halves(const bf16 *__restrict__ x, bf16 *__restrict__ a,
-                               bf16 *__restrict__ b, int rows, int heads, int dim) {
-    pdl_trigger();
-    pdl_wait_launder(x, a, b);
-    int r = blockIdx.x;
-    int h = blockIdx.y;
-    if (r >= rows || h >= heads) return;
-    const bf16 *src = x + ((size_t)r * heads + h) * 2 * dim;
-    bf16 *da = a + ((size_t)r * heads + h) * dim;
-    bf16 *db = b + ((size_t)r * heads + h) * dim;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        da[i] = src[i];
-        db[i] = src[dim + i];
-    }
-}
-
-extern "C" int ty_split_halves(const void *x, void *a, void *b, int rows, int heads,
-                               int dim, void *stream) {
-    int threads = dim < 1024 ? ((dim + 31) / 32) * 32 : 1024;
-    if (threads < 32) threads = 32;
-    dim3 grid(rows, heads);
-    launch_pdl(k_split_halves, dim3(grid), dim3(threads), 0, (cudaStream_t)((cudaStream_t)stream), (const bf16 *)x, (bf16 *)a, (bf16 *)b, rows, heads, dim);
-    TY_CHECK(cudaGetLastError());
-    return 0;
-}
 
 // out[r, c] = a[r, c] * b[r]   (b broadcast across the row)
 __global__ void k_mul_row_scalar(const bf16 *__restrict__ a, const bf16 *__restrict__ b,

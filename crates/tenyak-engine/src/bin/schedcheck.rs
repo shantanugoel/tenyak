@@ -258,14 +258,14 @@ fn main() {
     // The positive control is that speculative steps ran.
     if !dry {
         let probe = Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
-        let has_head = probe.mtp.is_some();
+        let has_head = probe.mtp().is_some();
         drop(probe);
         if !has_head {
             // Distinguish "this checkpoint has no head" from "the head was
             // skipped because TENYAK_DFLASH is set" -- the latter is a
             // configuration choice, and silently skipping MTP coverage under
             // it would let a gate stay green while testing less.
-            if tenyak_model::mtp_head_wanted() {
+            if tenyak_engine::mtp_head_wanted() {
                 println!("speculative: the checkpoint has no MTP head, skipped");
             } else {
                 println!(
@@ -388,7 +388,7 @@ fn main() {
         }
         for drafter in drafters {
             let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
-            if e.mtp.is_none() && drafter.is_none() {
+            if e.mtp().is_none() && drafter.is_none() {
                 println!("multi-sequence speculative: the checkpoint has no MTP head, skipped");
                 continue;
             }
@@ -470,7 +470,7 @@ fn main() {
         }
         for drafter in drafters {
             let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
-            if e.mtp.is_none() && drafter.is_none() {
+            if e.mtp().is_none() && drafter.is_none() {
                 println!("speculation alongside a prefill: the checkpoint has no MTP head, skipped");
                 continue;
             }

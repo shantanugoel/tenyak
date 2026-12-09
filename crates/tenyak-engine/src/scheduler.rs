@@ -346,7 +346,7 @@ fn spec_multi_rows() -> usize {
 /// `TENYAK_SPEC_MULTI=0` keeps speculation to the one-stream case.
 fn spec_multi_on() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *R.get_or_init(|| std::env::var("TENYAK_SPEC_MULTI").as_deref() != Ok("0") && crate::mtp::spec_replay())
+    *R.get_or_init(|| std::env::var("TENYAK_SPEC_MULTI").as_deref() != Ok("0") && crate::spec::spec_replay())
 }
 
 /// The decode cost model the multi-sequence planner uses, in ms:
@@ -367,21 +367,6 @@ fn step_cost(t: usize) -> f64 {
     });
     a + b * 256.0 * (1.0 - (31.0f64 / 32.0).powi(t as i32))
 }
-
-/// The most drafts per sequence the MTP head makes in a multi-sequence step
-/// of `n` sequences (`TENYAK_SPEC_MTP_K`; default 2 for two sequences, else
-/// 1).  A second draft is one more head layer call (~3 ms for all of them):
-/// with two sequences it pays (63.8 -> 64.8 tok/s), with four it does not
-/// (81.5 -> 80.7), the verify being full already.
-fn spec_mtp_multi_k(n: usize) -> usize {
-    static K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let k = *K.get_or_init(|| std::env::var("TENYAK_SPEC_MTP_K").ok().and_then(|v| v.parse().ok()));
-    k.unwrap_or(if n <= 2 { 2 } else { 1 }).clamp(1, SPEC_MAX_K)
-}
-
-/// A sequence's head drafts deeper only while its chain so far is at least
-/// this likely to be accepted.
-const MTP_CHAIN_MIN: f64 = 0.3;
 
 /// `TENYAK_SPEC_CALIB` (default 1): scales a draft's predicted acceptance
 /// before the planner weighs it.
@@ -725,17 +710,21 @@ impl Scheduler {
     /// drafts with it instead, up to its block length (any `k > 0` turns it
     /// on), and the MTP head is not kept in sync at all.
     pub fn set_speculative(&mut self, k: usize) {
-        if let Some(df) = self.engine.dflash.as_ref() {
-            let b = df.block.min(self.engine.ws.logits_rows);
-            self.spec_k = if k > 0 && b >= 2 { b - 1 } else { 0 };
+        let caps = self.engine.drafter_caps();
+        if caps.max_k == 0 || k == 0 {
+            self.spec_k = 0;
             return;
         }
-        let ok = self.engine.mtp.is_some() && self.engine.ws.logits_rows > k;
-        self.spec_k = if ok { k.min(SPEC_MAX_K) } else { 0 };
+        if !caps.needs_post_sync {
+            self.spec_k = caps.max_k;
+        } else {
+            let ok = self.engine.ws.logits_rows > k;
+            self.spec_k = if ok { k.min(caps.max_k) } else { 0 };
+        }
     }
-    /// Whether speculative steps draft with DFlash2 (else the MTP head).
-    fn dflash(&self) -> bool {
-        self.engine.dflash.is_some()
+    /// Whether the active drafter requires per-step post-forward sync (e.g. MTP).
+    fn needs_head_sync(&self) -> bool {
+        self.engine.drafter_caps().needs_post_sync
     }
     pub fn speculative(&self) -> usize {
         self.spec_k
@@ -1191,25 +1180,7 @@ impl Scheduler {
                     break;
                 }
             }
-            let mut head_synced = self.spec_k > 0 && !self.engine.dflash.is_some();
-            // `Engine::new` skips the MTP head when `TENYAK_DFLASH` is set
-            // (`tenyak_model::mtp_head_wanted`).  `set_speculative` already
-            // forces `spec_k = 0` when there is neither a head nor a drafter,
-            // so `head_synced` cannot be true with the head absent and this
-            // guard never fires.  The real consequence of `TENYAK_DFLASH` being
-            // set without a drafter actually enabled is that speculation is
-            // silently lost, not that anything panics -- so a caller that sets
-            // the variable and never calls `enable_dflash_from_env` gets plain
-            // decoding and no diagnostic.  Kept as a belt-and-braces check in
-            // case that coupling in `set_speculative` ever changes.
-            if head_synced && self.engine.mtp.is_none() {
-                return Err(
-                    "MTP speculation requested but the head was not built: TENYAK_DFLASH is set, \
-                     so Engine::new skipped it, yet no drafter is enabled. Call \
-                     Engine::enable_dflash_from_env(), or set TENYAK_MTP=1 to build the head anyway."
-                        .to_string(),
-                );
-            }
+            let mut head_synced = self.spec_k > 0 && self.needs_head_sync();
             let mut tokens = p.tokens;
             let mut fed = Vec::new();
             let mut calls = Vec::new();
@@ -1932,7 +1903,7 @@ impl Scheduler {
             }
             if self.fork_fault == ForkFault::SkipRunning {
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
-                let head = self.engine.mtp.as_ref().map_or(0, |m| m.rows[pslot].min(pos));
+                let head = self.engine.drafter.head_rows(pslot).min(pos);
                 if let Err(e) = self.engine.copy_prefix(pslot, dst, pos, head) {
                     self.engine.free_sequence(dst);
                     return Err(e);
@@ -1940,9 +1911,7 @@ impl Scheduler {
                 let e = &mut self.engine;
                 e.state.seq_len[dst] = pos;
                 e.state.ngram_ctx[dst] = e.state.ngram_ctx[pslot].clone();
-                if let Some(m) = e.mtp.as_mut() {
-                    m.rows[dst] = m.rows[pslot];
-                }
+                e.drafter.copy_slot_meta(pslot, dst);
                 e.last_rows[dst] = e.last_rows[pslot];
                 e.last_off[dst] = e.last_off[pslot];
             } else {
@@ -2132,7 +2101,7 @@ impl Scheduler {
                     self.engine.free_sequence(dst);
                     return Err(e);
                 }
-                let head = self.spec_k > 0 && self.engine.dflash.is_none() && self.engine.mtp.is_some() && mtp_rows == pos;
+                let head = self.spec_k > 0 && self.needs_head_sync() && mtp_rows == pos;
                 let child = self.groups[gi].waiting.pop_front().expect("a waiting choice");
                 self.started(gi, child, dst, src, true, None, head, report);
             }
@@ -2162,9 +2131,7 @@ impl Scheduler {
         let e = &mut self.engine;
         e.state.seq_len[dst] = pos;
         e.state.ngram_ctx[dst] = pt.ngram_ctx.clone();
-        if let Some(m) = e.mtp.as_mut() {
-            m.rows[dst] = snap.mtp_rows;
-        }
+        e.drafter.set_head_rows(dst, snap.mtp_rows);
         e.prefix_cut(dst, pos);
         Ok(())
     }
@@ -2211,7 +2178,7 @@ impl Scheduler {
                 .and_then(|buf| self.engine.prefix_save(pt.parent_slot, &buf, 0).map(|_| buf));
             match saved {
                 Ok(buf) => {
-                    let mtp_rows = self.engine.mtp.as_ref().map_or(0, |m| m.rows[pt.parent_slot]);
+                    let mtp_rows = self.engine.drafter.head_rows(pt.parent_slot);
                     pt.snap = Some(ForkSnap { buf, mtp_rows });
                 }
                 Err(e) => eprintln!("[tenyak] n > 1: saving the state at the end of request {}'s prompt failed ({e})", g.parent),
@@ -2269,7 +2236,7 @@ impl Scheduler {
             }
         }
         if !items.is_empty() {
-            if let Err(e) = self.engine.mtp_sync_multi(&items) {
+            if let Err(e) = self.engine.drafter_sync_multi(&items) {
                 let list: Vec<u64> = ids.iter().map(|x| x.0).collect();
                 eprintln!("[tenyak] MTP head sync failed ({e}); speculative decoding off for requests {list:?}");
                 for seq in self.live.iter_mut().filter(|l| list.contains(&l.id)) {
@@ -2297,7 +2264,7 @@ impl Scheduler {
         let seq = &self.live[i];
         let left = seq.max_new_tokens.saturating_sub(seq.generated.len());
         let room = self.engine.state.max_len - self.engine.state.seq_len[seq.slot];
-        let ready = seq.head_synced || self.dflash();
+        let ready = seq.head_synced || !self.needs_head_sync();
         !seq.finished && !seq.is_prefilling() && ready && left >= 2 && room > self.spec_k + 1
     }
 
@@ -2343,17 +2310,12 @@ impl Scheduler {
         let token = *seq.generated.last().expect("decoder has a token");
         let slot = seq.slot;
         let mut emitted: Vec<u32> = Vec::with_capacity(k + 1);
-        let dflash = self.engine.dflash.is_some();
         let pick = |_: usize, row: &mut [f32]| {
             let (tok, done) = seq.commit(row, eos);
             emitted.push(tok);
             (tok, done)
         };
-        let step = if dflash {
-            self.engine.dflash_step_with(slot, token, k, cols, pick)?
-        } else {
-            self.engine.speculative_step_with(slot, token, k, cols, pick)?
-        };
+        let step = self.engine.drafter_step_with(slot, token, k, cols, pick)?;
         self.spec_steps += 1;
         self.spec_accepted += step.accepted as u64;
         let drafted = step.verified_rows - 1;
@@ -2392,18 +2354,18 @@ impl Scheduler {
     fn multi_spec_step(&mut self, idx: &[usize], report: &mut StepReport) -> Result<(), String> {
         let eos = self.engine.eos() as u32;
         let vocab = self.engine.cfg.vocab_size;
-        let dflash = self.dflash();
+        let needs_sync = self.needs_head_sync();
         let n = idx.len();
         let cap = spec_multi_rows().min(self.engine.ws.logits_rows).max(n);
         // the longest draft each sequence may verify
-        let kcap = if dflash { self.spec_k } else { spec_mtp_multi_k(n) };
+        let kcap = self.engine.drafter.multi_k_cap(n, self.spec_k);
         let kmax: Vec<usize> = idx
             .iter()
             .map(|&i| {
                 let seq = &self.live[i];
                 let left = seq.max_new_tokens.saturating_sub(seq.generated.len());
                 let room = self.engine.state.max_len - self.engine.state.seq_len[seq.slot];
-                let ready = dflash || seq.head_synced;
+                let ready = !needs_sync || seq.head_synced;
                 if !ready || left < 2 || room < 3 {
                     0
                 } else {
@@ -2414,84 +2376,33 @@ impl Scheduler {
 
         // ---- draft ---------------------------------------------------------
         let calib = spec_calib();
-        let mut drafts: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut chains: Vec<Vec<f64>> = vec![Vec::new(); n];
-        if dflash {
-            // every ready sequence's block in one drafter forward
-            let ready: Vec<usize> = (0..n).filter(|&j| kmax[j] > 0).collect();
-            if !ready.is_empty() {
-                let q: Vec<(usize, u32)> = ready
-                    .iter()
-                    .map(|&j| (self.live[idx[j]].slot, *self.live[idx[j]].generated.last().expect("decoder has a token")))
-                    .collect();
-                let cols = ready.iter().map(|&j| self.live[idx[j]].draft_cols(vocab, true)).max().unwrap_or(vocab);
-                let t_draft = std::time::Instant::now();
-                let out = self.engine.dflash_draft_multi(&q, cols)?;
-                self.engine.note_draft_time(t_draft.elapsed().as_secs_f64());
-                for (&j, (mut d, conf)) in ready.iter().zip(out) {
-                    d.truncate(kmax[j]);
-                    let mut c = 1.0f64;
-                    chains[j] = conf[..d.len()]
-                        .iter()
-                        .map(|&p| {
-                            c *= (p as f64 * calib).min(1.0);
-                            c
-                        })
-                        .collect();
-                    drafts[j] = d;
-                }
-            }
-        } else {
-            // the head's first draft for every ready sequence, in one GEMM
-            let ready: Vec<usize> = (0..n).filter(|&j| kmax[j] > 0).collect();
-            if !ready.is_empty() {
-                let slots: Vec<usize> = ready.iter().map(|&j| self.live[idx[j]].slot).collect();
-                let cols = ready.iter().map(|&j| self.live[idx[j]].draft_cols(vocab, true)).max().unwrap_or(vocab);
-                let t_draft = std::time::Instant::now();
-                let d1 = self.engine.mtp_draft1_multi(&slots, cols)?;
-                for (&j, (tok, p)) in ready.iter().zip(d1) {
-                    drafts[j] = vec![tok];
-                    chains[j] = vec![(p as f64 * calib).min(1.0)];
-                }
-                // Deeper drafts chain through the head one row per slot at a
-                // time, all slots in one layer call, while some sequence's
-                // next draft could still make the plan.
-                for depth in 1..kcap {
-                    let rows_now: usize = n + chains.iter().map(|c| c.len()).sum::<usize>();
-                    let next: Vec<usize> = ready
-                        .iter()
-                        .copied()
-                        .filter(|&j| kmax[j] > depth && chains[j].len() == depth && chains[j][depth - 1] >= MTP_CHAIN_MIN)
-                        .collect();
-                    if next.is_empty() || rows_now >= cap {
-                        break;
-                    }
-                    let q: Vec<(usize, u32)> = next.iter().map(|&j| (self.live[idx[j]].slot, drafts[j][depth - 1])).collect();
-                    let dn = self.engine.mtp_draft_next_multi(&q, cols)?;
-                    for (&j, (tok, p)) in next.iter().zip(dn) {
-                        let prev = chains[j][depth - 1];
-                        drafts[j].push(tok);
-                        chains[j].push(prev * (p as f64 * calib).min(1.0));
-                    }
-                }
-                self.engine.note_draft_time(t_draft.elapsed().as_secs_f64());
-            }
-        }
+        let seq_slots: Vec<usize> = idx.iter().map(|&i| self.live[i].slot).collect();
+        let seq_anchors: Vec<u32> = idx
+            .iter()
+            .map(|&i| *self.live[i].generated.last().expect("decoder has a token"))
+            .collect();
+        let cols = (0..n)
+            .filter(|&j| kmax[j] > 0)
+            .map(|j| self.live[idx[j]].draft_cols(vocab, true))
+            .max()
+            .unwrap_or(vocab);
+        let (mut drafts, chains) =
+            self.engine.drafter_draft_multi(&seq_slots, &seq_anchors, &kmax, kcap, cap, cols, calib)?;
 
         // ---- plan and verify -----------------------------------------------
         let ks = plan_rows(&chains, cap);
-        let seqs: Vec<crate::mtp::SpecSeq> = idx
+        let seqs: Vec<crate::spec::SpecSeq> = idx
             .iter()
             .enumerate()
             .map(|(j, &i)| {
                 let seq = &self.live[i];
                 let mut d = std::mem::take(&mut drafts[j]);
                 d.truncate(ks[j]);
-                crate::mtp::SpecSeq {
+                crate::spec::SpecSeq {
                     slot: seq.slot,
                     token: *seq.generated.last().expect("decoder has a token"),
                     drafts: d,
-                    sync_head: seq.head_synced && !dflash,
+                    sync_head: seq.head_synced && needs_sync,
                 }
             })
             .collect();

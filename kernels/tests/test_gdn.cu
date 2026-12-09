@@ -3,7 +3,6 @@
 //
 //   * ty_gdn_chunk     vs torch_chunk_gated_delta_rule
 //   * ty_gdn_recurrent vs torch_recurrent_gated_delta_rule
-//   * ty_gdn_norm_gated vs Qwen4MoeTextRMSNormGated
 //
 // Exits non-zero if any check fails.
 
@@ -27,8 +26,6 @@ extern "C" int ty_gdn_recurrent(const void *q_raw, const void *k_raw, const void
                                  const float *dt_bias, const int *slot, float *state, void *out,
                                  void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
                                  int Dk, int Dv, void *stream);
-extern "C" int ty_gdn_norm_gated(const void *x, const void *w, const void *gate, void *out,
-                                 int rows, int dim, float eps, void *stream);
 extern "C" size_t ty_gdn_chunk_workspace_bytes(int T);
 
 #define CUDA_CHECK(x)                                                          \
@@ -247,21 +244,6 @@ static void chunk_ref(const float *q, const float *k, const float *v, const floa
             }
             for (size_t i = 0; i < (size_t)Dk * Dv; ++i)
                 S[i] = S[i] * chunk_decay + upd[i];
-        }
-    }
-}
-
-// Qwen4MoeTextRMSNormGated:  out = x * rsqrt(mean(x^2)+eps) * w * silu(gate)
-static void norm_gated_ref(const float *x, const float *w, const float *gate, float *out,
-                           int rows, int dim, float eps) {
-    for (int r = 0; r < rows; ++r) {
-        double s = 0.0;
-        for (int i = 0; i < dim; ++i) s += (double)x[(size_t)r * dim + i] * (double)x[(size_t)r * dim + i];
-        const float inv = 1.0f / sqrtf((float)(s / dim) + eps);
-        for (int i = 0; i < dim; ++i) {
-            const float gv = gate[(size_t)r * dim + i];
-            const float gsilu = gv / (1.f + expf(-gv));
-            out[(size_t)r * dim + i] = x[(size_t)r * dim + i] * inv * w[i] * gsilu;
         }
     }
 }
@@ -673,36 +655,6 @@ static void test_multi_slot(int Hk, int Hv, int Dk, int Dv, int C, uint64_t seed
     }
 }
 
-static void test_norm(int rows, int dim, uint64_t seed) {
-    printf("[norm gated] rows=%d dim=%d\n", rows, dim);
-    std::vector<float> x((size_t)rows * dim), gate((size_t)rows * dim), w(dim);
-    std::vector<uint16_t> xb(x.size()), gb(gate.size()), wb(dim);
-    uint64_t st = seed;
-    for (size_t i = 0; i < x.size(); ++i) { x[i] = randn(st); xb[i] = f32_to_bf16_rne(x[i]); }
-    for (size_t i = 0; i < gate.size(); ++i) { gate[i] = randn(st); gb[i] = f32_to_bf16_rne(gate[i]); }
-    for (int i = 0; i < dim; ++i) { w[i] = randn(st); wb[i] = f32_to_bf16_rne(w[i]); }
-
-    std::vector<float> ref((size_t)rows * dim);
-    norm_gated_ref(x.data(), w.data(), gate.data(), ref.data(), rows, dim, 1e-6f);
-
-    DevBuf dx, dw, dg, dout;
-    dx.alloc(xb.size() * 2); dw.alloc(wb.size() * 2); dg.alloc(gb.size() * 2);
-    dout.alloc(xb.size() * 2);
-    CUDA_CHECK(cudaMemcpy(dx.p, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dw.p, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dg.p, gb.data(), gb.size() * 2, cudaMemcpyHostToDevice));
-    int rc = ty_gdn_norm_gated(dx.p, dw.p, dg.p, dout.p, rows, dim, 1e-6f, 0);
-    if (rc != 0) { printf("  ty_gdn_norm_gated returned %d\n", rc); ++g_failures; return; }
-    CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<uint16_t> out_h(xb.size());
-    std::vector<float> out_g(out_h.size());
-    CUDA_CHECK(cudaMemcpy(out_h.data(), dout.p, out_h.size() * 2, cudaMemcpyDeviceToHost));
-    for (size_t i = 0; i < out_g.size(); ++i) out_g[i] = bf16_to_f32(out_h[i]);
-    const double mag = max_abs(ref);
-    report("norm gated output vs cpu reference", max_abs_diff(out_g, ref),
-           2e-2 * std::max(1.0, mag), mag);
-}
-
 // ------------------------------------------------------------------- timing
 static void time_chunk(int T, int Hk, int Hv, int Dk, int Dv, int C, int iters) {
     const int S = 4;
@@ -826,10 +778,6 @@ int main() {
     // 4. multiple slots in one call
     test_multi_slot(4, 8, 128, 128, 64, 31);
     test_multi_slot(16, 32, 128, 128, 64, 32);
-
-    // 5. norm
-    test_norm(128, 128, 41);
-    test_norm(7, 128, 42);
 
     // timings
     printf("\n[timings]\n");

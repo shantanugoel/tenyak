@@ -43,8 +43,21 @@ use std::sync::{Arc, OnceLock};
 use memmap2::{Mmap, MmapOptions};
 use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_HOST_TO_DEVICE};
 
-use crate::mtp_head_wanted;
+use crate::ngram_table::{self, NgramTable};
 use crate::safetensors::{Dtype, ShardHeader};
+
+/// Options controlling which tensors [`ModelStore`] warms and counts as resident.
+#[derive(Debug, Clone, Copy)]
+pub struct StoreOptions {
+    /// Whether `mtp.*` tensors are warmed and counted toward [`ModelStore::all_resident`].
+    pub include_mtp: bool,
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self { include_mtp: true }
+    }
+}
 
 /// A byte range of one shard file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,43 +127,15 @@ pub struct Shard {
     pub dfd: std::os::unix::io::RawFd,
 }
 
-/// The sharded n-gram embedding table.
-#[derive(Debug, Clone)]
-pub struct NgramTable {
-    /// Tensor ids of `shard_0 .. shard_{N-1}`, in order.
-    pub tensor_ids: Vec<usize>,
-    pub rows_per_shard: usize,
-    pub total_rows: usize,
-    pub dim: usize,
-    /// Bytes of one *gathered* row, which is always bf16: what the engine
-    /// stages and uploads.
-    pub row_bytes: usize,
-    /// Bytes of one row as stored (`row_bytes` for a bf16 table, `dim` for
-    /// an FP8 one).
-    pub src_row_bytes: usize,
-    /// FP8 table: the bf16 value of every byte code, `bf16(f32(q) * scale)`
-    /// with the table's per-tensor `weight_scale` (upstream's
-    /// `FP8Embedding.forward`: `rows.to(scale.dtype) * scale`).
-    pub decode: Option<std::sync::Arc<[u16; 256]>>,
-}
-
-impl NgramTable {
-    /// (tensor id, byte offset inside that tensor) for a global row index.
-    pub fn locate(&self, row: usize) -> (usize, usize) {
-        let shard = row / self.rows_per_shard;
-        let within = row % self.rows_per_shard;
-        (self.tensor_ids[shard], within * self.src_row_bytes)
+impl Drop for Shard {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+        }
+        if self.dfd >= 0 {
+            unsafe { libc::close(self.dfd) };
+        }
     }
-}
-
-/// fp32 -> bf16 bits, round to nearest even (NaN stays NaN).
-pub fn f32_to_bf16_bits(x: f32) -> u16 {
-    let b = x.to_bits();
-    if x.is_nan() {
-        return ((b >> 16) | 0x40) as u16;
-    }
-    let round = 0x7fff + ((b >> 16) & 1);
-    (b.wrapping_add(round) >> 16) as u16
 }
 
 /// A stacked expert tensor made resident one expert at a time.
@@ -340,6 +325,10 @@ pub struct ModelStore {
     /// (see [`ModelStore::import_holder`]): every tensor is then resident from
     /// the start and nothing is read from disk but the n-gram table.
     imported: Option<tenyak_cuda::IpcImport>,
+    /// Whether `mtp.*` tensors are warmed and counted toward `all_resident`.
+    include_mtp: bool,
+    /// Whether `gather_ngram_row` bypasses the page cache with `O_DIRECT`.
+    ngram_direct: AtomicBool,
 }
 
 /// Per-thread staging for weight promotion: two pinned buffers, each with its
@@ -407,7 +396,7 @@ fn staged_promotion() -> bool {
     staging() != Staging::Off
 }
 
-fn page_size() -> usize {
+pub(crate) fn page_size() -> usize {
     let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if v <= 0 {
         4096
@@ -416,50 +405,9 @@ fn page_size() -> usize {
     }
 }
 
-/// How many threads a batched n-gram gather may use.
-///
-/// Overridable with `TENYAK_NGRAM_THREADS`; the default of 8 is the point where
-/// `docs/DESIGN.md` §3.0 measured the gather stop improving (3.93 ms/token on
-/// one thread, 0.71 ms/token on eight).
-/// Whether the n-gram rows are read with `O_DIRECT` (no page cache).
-/// `TENYAK_NGRAM_DIRECT=1` opts in; see [`ModelStore::gather_ngram_row`].
-pub fn ngram_direct() -> bool {
-    std::env::var("TENYAK_NGRAM_DIRECT").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
-}
-
-/// A 512-byte aligned heap buffer, as `O_DIRECT` requires.
-struct AlignedBuf {
-    ptr: *mut u8,
-    layout: std::alloc::Layout,
-}
-
-impl AlignedBuf {
-    fn new(bytes: usize) -> Self {
-        let layout = std::alloc::Layout::from_size_align(bytes, 512).expect("layout");
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!ptr.is_null(), "aligned alloc");
-        Self { ptr, layout }
-    }
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr
-    }
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
-    }
-}
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr, self.layout) }
-    }
-}
-
-pub fn ngram_gather_threads() -> usize {
-    std::env::var("TENYAK_NGRAM_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| n >= 1)
-        .unwrap_or(8)
+fn slice_log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TENYAK_SLICE_LOG").is_some())
 }
 
 impl ModelStore {
@@ -467,7 +415,12 @@ impl ModelStore {
     /// indexed.  Nothing is copied to the device until [`Self::device_ptr`]
     /// asks for a tensor.
     pub fn open(dir: &Path) -> Result<Self, String> {
-        Self::open_impl(dir, None)
+        Self::open_impl(dir, None, StoreOptions::default())
+    }
+
+    /// Open the whole checkpoint with explicit residency options.
+    pub fn open_with_options(dir: &Path, opts: StoreOptions) -> Result<Self, String> {
+        Self::open_impl(dir, None, opts)
     }
 
     /// Open only the tensors whose name starts with `prefix`.
@@ -477,10 +430,10 @@ impl ModelStore {
     /// 100 GiB.  Tensors outside the prefix are not indexed and
     /// [`Self::require`] will not find them.
     pub fn open_prefixed(dir: &Path, prefix: &str) -> Result<Self, String> {
-        Self::open_impl(dir, Some(prefix))
+        Self::open_impl(dir, Some(prefix), StoreOptions::default())
     }
 
-    fn open_impl(dir: &Path, prefix: Option<&str>) -> Result<Self, String> {
+    fn open_impl(dir: &Path, prefix: Option<&str>, opts: StoreOptions) -> Result<Self, String> {
         let files = Self::discover(dir, prefix)?;
         let mut shards = Vec::with_capacity(files.len());
         let mut infos = Vec::new();
@@ -585,7 +538,7 @@ impl ModelStore {
         let promoting = (0..infos.len())
             .map(|_| std::sync::Mutex::new(()))
             .collect();
-        let ngram = Self::find_ngram_table(&infos, &index, &shards)?;
+        let ngram = NgramTable::discover(&infos, &index, &shards)?;
 
         let store = Self {
             dir: dir.to_path_buf(),
@@ -615,8 +568,10 @@ impl ModelStore {
             warm_budget: AtomicU64::new(u64::MAX),
             warm_halted: AtomicBool::new(false),
             imported: None,
+            include_mtp: opts.include_mtp,
+            ngram_direct: AtomicBool::new(ngram_table::ngram_direct_env()),
         };
-        store.mark_ngram_random();
+        ngram_table::mark_ngram_random(&store.infos, &store.shards);
         let mut store = store;
         if holder_enabled() {
             match store.import_holder() {
@@ -799,40 +754,6 @@ impl ModelStore {
         Ok((arena, path))
     }
 
-    /// Mark every n-gram tensor's pages `MADV_RANDOM` so the kernel stops
-    /// reading a readahead window around each of the 16 random row gathers per
-    /// token.  See the module docs for the measured cost of not doing this.
-    ///
-    /// The other tensors in the same shards are left alone: they are promoted
-    /// to device memory in large sequential copies, where readahead helps.
-    fn mark_ngram_random(&self) {
-        let ps = page_size();
-        // Per shard, the page ranges the n-gram tensors cover, merged so that
-        // two tensors sharing a page do not produce overlapping advice calls.
-        let mut per_shard: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-        for i in self.infos.iter().filter(|i| i.is_ngram()) {
-            let base = self.shards[i.shard].mmap.as_ptr() as usize;
-            let start = (base + i.offset) & !(ps - 1);
-            let end = (base + i.offset + i.nbytes + ps - 1) & !(ps - 1);
-            per_shard.entry(i.shard).or_default().push((start, end));
-        }
-        for ranges in per_shard.values_mut() {
-            ranges.sort_unstable();
-            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-            for &(s, e) in ranges.iter() {
-                match merged.last_mut() {
-                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
-                    _ => merged.push((s, e)),
-                }
-            }
-            for (s, e) in merged {
-                unsafe {
-                    libc::madvise(s as *mut c_void, e - s, libc::MADV_RANDOM);
-                }
-            }
-        }
-    }
-
     fn discover(dir: &Path, prefix: Option<&str>) -> Result<Vec<PathBuf>, String> {
         let idx = dir.join("model.safetensors.index.json");
         if idx.exists() {
@@ -878,75 +799,6 @@ impl ModelStore {
         ))
     }
 
-    fn find_ngram_table(
-        infos: &[TensorInfo],
-        index: &HashMap<String, usize>,
-        shards: &[Shard],
-    ) -> Result<Option<NgramTable>, String> {
-        // shard_0 .. shard_{N-1} under one ngram_embedding module
-        let mut ids: Vec<(usize, usize)> = Vec::new();
-        for (name, &id) in index {
-            if let Some(rest) = name.split("ngram_embedding.shard_").nth(1) {
-                if let Some(num) = rest.split('.').next().and_then(|s| s.parse::<usize>().ok()) {
-                    ids.push((num, id));
-                }
-            }
-        }
-        if ids.is_empty() {
-            return Ok(None);
-        }
-        ids.sort();
-        let tensor_ids: Vec<usize> = ids.iter().map(|(_, id)| *id).collect();
-        let first = &infos[tensor_ids[0]];
-        let rows_per_shard = first.shape[0];
-        let dim = first.shape[1];
-        for &id in &tensor_ids {
-            let i = &infos[id];
-            if i.shape != first.shape || i.dtype != first.dtype {
-                return Err(format!(
-                    "{}: {:?} {:?} differs from {}'s {:?} {:?}",
-                    i.name, i.shape, i.dtype, first.name, first.shape, first.dtype
-                ));
-            }
-        }
-        let decode = match first.dtype {
-            Dtype::BF16 => None,
-            Dtype::F8E4M3 => {
-                // one per-tensor scale for every shard: `<module>.weight_scale`
-                let module = &first.name[..first.name.find("shard_").unwrap()];
-                let sname = format!("{module}weight_scale");
-                let si = index
-                    .get(&sname)
-                    .map(|&id| &infos[id])
-                    .ok_or_else(|| format!("FP8 n-gram table without {sname}"))?;
-                let b = &shards[si.shard].mmap[si.offset..si.offset + si.nbytes];
-                let scale = match (si.dtype, si.nbytes) {
-                    (Dtype::BF16, 2) => f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16),
-                    (Dtype::F32, 4) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                    _ => return Err(format!("{sname}: {:?} {:?}, expected one BF16 or F32", si.dtype, si.shape)),
-                };
-                if !scale.is_finite() || scale <= 0.0 {
-                    return Err(format!("{sname} = {scale}"));
-                }
-                let mut lut = [0u16; 256];
-                for (c, v) in lut.iter_mut().enumerate() {
-                    *v = f32_to_bf16_bits(tenyak_cuda::nvfp4::e4m3_to_f32(c as u8) * scale);
-                }
-                Some(Arc::new(lut))
-            }
-            d => return Err(format!("{}: n-gram table dtype {d:?} is not supported", first.name)),
-        };
-        Ok(Some(NgramTable {
-            total_rows: rows_per_shard * tensor_ids.len(),
-            tensor_ids,
-            rows_per_shard,
-            dim,
-            row_bytes: dim * 2,
-            src_row_bytes: dim * first.dtype.bytes(),
-            decode,
-        }))
-    }
-
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.index.get(name).map(|&id| &self.infos[id])
     }
@@ -986,24 +838,22 @@ impl ModelStore {
         }
     }
 
+    /// Whether `info` is promoted into device memory by the warmer and counted
+    /// toward [`ModelStore::all_resident`].
+    pub fn should_warm(&self, info: &TensorInfo) -> bool {
+        !info.is_ngram() && (self.include_mtp || !info.name.starts_with("mtp."))
+    }
+
     /// Whether every weight the engine will actually read is fully resident
     /// (so a forward pass will not have to stop for a promotion).
-    ///
-    /// This must use the same predicate as [`ModelStore::warm_order`]: when the
-    /// MTP head is skipped (`mtp_head_wanted`), its tensors are never promoted
-    /// *and* never read, so counting them here would leave `all_resident` false
-    /// forever -- which silently disables CUDA graph capture (`forward.rs:1385`)
-    /// and spins `ctxbench`/`dflashbench` in their wait loop.
     pub fn all_resident(&self) -> bool {
         if self.all_resident.load(Ordering::Acquire) {
             return true;
         }
-        let want_mtp = mtp_head_wanted();
         let all = self
             .infos
             .iter()
-            .filter(|i| !i.is_ngram())
-            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
+            .filter(|i| self.should_warm(i))
             .all(|i| self.is_resident(i.id));
         if all {
             self.all_resident.store(true, Ordering::Release);
@@ -1108,7 +958,7 @@ impl ModelStore {
         }
         self.promote_ns
             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if std::env::var_os("TENYAK_SLICE_LOG").is_some() {
+        if slice_log_enabled() {
             eprintln!(
                 "[slices] {} want {} claimed {} in {:.1} ms",
                 self.infos[id].name,
@@ -1662,12 +1512,10 @@ impl ModelStore {
     /// `!dflash.is_some()`), so promoting them costs 1.60 GiB of resident
     /// memory for nothing.
     pub fn warm_order(&self) -> Vec<usize> {
-        let want_mtp = mtp_head_wanted();
         let mut ids: Vec<usize> = self
             .infos
             .iter()
-            .filter(|i| !i.is_ngram())
-            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
+            .filter(|i| self.should_warm(i))
             .map(|i| i.id)
             .collect();
         // FP8 block scales are named like experts but are small and needed by
@@ -1679,9 +1527,6 @@ impl ModelStore {
         ids
     }
 
-    /// Bytes the warmer will promote: everything except the n-gram table, and
-    /// except the MTP head's weights when the DFlash2 drafter makes them dead
-    /// (`mtp_head_wanted`).  Kept in step with [`ModelStore::warm_order`].
     /// The tensor index, for tools that need a tensor's shard and offset
     /// (the n-gram table's `O_DIRECT` probe, `ngdirect`, uses it).
     pub fn infos(&self) -> &[TensorInfo] {
@@ -1694,12 +1539,11 @@ impl ModelStore {
         &self.shards
     }
 
+    /// Bytes the warmer will promote. Kept in step with [`ModelStore::warm_order`].
     pub fn warmable_bytes(&self) -> u64 {
-        let want_mtp = mtp_head_wanted();
         self.infos
             .iter()
-            .filter(|i| !i.is_ngram())
-            .filter(|i| want_mtp || !i.name.starts_with("mtp."))
+            .filter(|i| self.should_warm(i))
             .map(|i| i.nbytes as u64)
             .sum()
     }
@@ -2072,196 +1916,29 @@ impl ModelStore {
             .collect()
     }
 
-    /// Copy one n-gram row into `dst`.  `dst` must be `row_bytes` long.
-    ///
-    /// By default the row comes out of the page cache (the `mmap`), so a cold
-    /// row faults a 4 KiB page in and the box spends whatever the kernel
-    /// decides on caching rows it may never read again.
-    ///
-    /// `TENYAK_NGRAM_DIRECT=1` reads with `O_DIRECT` instead, which populates no
-    /// page cache at all.  Measured with `ngdirect` (`O_DIRECT` + `io_uring`,
-    /// the whole batch in flight): 0.156-0.177 ms/call at 16 rows against the
-    /// `pread` path's 0.154 ms cold and 0.014 ms warm.  So the latency cost is
-    /// ~0.14 ms/token (0.4% of a 32 ms step) and the win is that the table stops
-    /// competing for the 121.6 GiB pool -- at 4 x 172032 the working set is
-    /// ~26.3 GiB against ~21.7 GiB free, so this is what frees it.
-    pub fn gather_ngram_row(&self, row: usize, dst: &mut [u8]) -> Result<(), String> {
-        let t = self
-            .ngram
-            .as_ref()
-            .ok_or_else(|| "no n-gram table".to_string())?;
-        if row >= t.total_rows {
-            return Err(format!("n-gram row {row} out of range {}", t.total_rows));
-        }
-        let (tid, off) = t.locate(row);
-        if ngram_direct() {
-            return self.gather_ngram_row_direct(tid, off, t.src_row_bytes, &t.decode, dst);
-        }
-        let src = &self.host_bytes(tid)[off..off + t.src_row_bytes];
-        match &t.decode {
-            None => dst.copy_from_slice(src),
-            Some(lut) => {
-                for (d, &q) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-                    *d = lut[q as usize].to_le_bytes();
-                }
-            }
-        }
-        Ok(())
+    /// Whether `gather_ngram_row` uses `O_DIRECT`.
+    pub fn ngram_direct(&self) -> bool {
+        self.ngram_direct.load(Ordering::Relaxed)
     }
 
-    /// `gather_ngram_row` with `O_DIRECT`: read the row off NVMe without
-    /// touching the page cache.  `O_DIRECT` needs a 512-byte aligned offset and
-    /// length, so the row (256 B) is read as 512 B into an aligned staging
-    /// buffer and the row's bytes copied out of it.
-    fn gather_ngram_row_direct(
-        &self,
-        tid: usize,
-        off: usize,
-        src_row_bytes: usize,
-        decode: &Option<Arc<[u16; 256]>>,
-        dst: &mut [u8],
-    ) -> Result<(), String> {
-        // `O_DIRECT` needs a 512-byte aligned offset and length.  A row is 256 B
-        // and the shard tensors are not 256-byte aligned, so a row can start up
-        // to 511 bytes into a block and straddle it -- read two blocks and take
-        // the row out of the middle.
-        const ALIGN: usize = 512;
-        const READ: usize = 2 * ALIGN;
-        let info = &self.infos[tid];
-        let fd = self.shards[info.shard].dfd;
-        if fd < 0 {
-            return Err(format!("shard {} has no O_DIRECT descriptor", info.shard));
-        }
-        let abs = info.offset as u64 + off as u64;
-        let lo = (abs / ALIGN as u64) * ALIGN as u64;
-        let skip = (abs - lo) as usize;
-        debug_assert!(skip + src_row_bytes <= READ, "row {skip}+{src_row_bytes} exceeds the {READ}-byte read");
-        let mut buf = AlignedBuf::new(READ);
-        let n = unsafe {
-            libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, READ, lo as libc::off_t)
-        };
-        // A read at the end of a shard returns short; that is fine as long as it
-        // covered the row.
-        if n < (skip + src_row_bytes) as isize {
-            return Err(format!(
-                "n-gram O_DIRECT read at {lo}: {n} bytes, need {} ({})",
-                skip + src_row_bytes,
-                std::io::Error::last_os_error()
-            ));
-        }
-        let src = &buf.as_slice()[skip..skip + src_row_bytes];
-        match decode {
-            None => dst.copy_from_slice(src),
-            Some(lut) => {
-                for (d, &q) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-                    *d = lut[q as usize].to_le_bytes();
-                }
-            }
-        }
-        Ok(())
+    /// Toggle `O_DIRECT` n-gram reads (primarily for probes/tests).
+    pub fn set_ngram_direct(&self, on: bool) {
+        self.ngram_direct.store(on, Ordering::Relaxed);
+    }
+
+    /// Copy one n-gram row into `dst`.  `dst` must be `row_bytes` long.
+    pub fn gather_ngram_row(&self, row: usize, dst: &mut [u8]) -> Result<(), String> {
+        ngram_table::gather_row(self, row, dst)
     }
 
     /// Gather many n-gram rows into `dst`, which must be `rows.len() *
     /// row_bytes` long.
-    ///
-    /// Each row is a 256-byte read at a uniformly random offset in a 38 GiB
-    /// table, so a cold gather is a 4 KiB page fault per row and the cost is
-    /// read *latency*, not bandwidth: one thread can only keep one read in
-    /// flight.  Splitting the rows across threads therefore scales almost
-    /// linearly until the NVMe queue is saturated.  `docs/DESIGN.md` §3.0
-    /// measured 3.93 ms/token on one thread against 0.71 ms/token on eight.
-    ///
-    /// A small batch is gathered serially: spawning threads to read a handful
-    /// of rows costs more than the reads.
     pub fn gather_ngram_rows(&self, rows: &[u32], dst: &mut [u8]) -> Result<(), String> {
-        let t = self
-            .ngram
-            .as_ref()
-            .ok_or_else(|| "no n-gram table".to_string())?;
-        let row_bytes = t.row_bytes;
-        if dst.len() != rows.len() * row_bytes {
-            return Err(format!(
-                "gather_ngram_rows: {} rows need {} bytes, got {}",
-                rows.len(),
-                rows.len() * row_bytes,
-                dst.len()
-            ));
-        }
-        for &r in rows {
-            if r as usize >= t.total_rows {
-                return Err(format!("n-gram row {r} out of range {}", t.total_rows));
-            }
-        }
-
-        // Threads to use: enough to saturate the NVMe queue, but not so many
-        // that they fight the GPU's own threads for the 20 cores.
-        //
-        // The divisor stays at 64: a decode token's 16 rows then gather on one
-        // thread.  Fanning out is only worth it when the rows are cold, and the
-        // table is warm in normal operation -- measured at 1 stream, divisor 8
-        // costs **2.5% of decode** (33.5 vs 32.5 ms/token) because spawning a
-        // `thread::scope` for 16 rows costs more than the reads.  A cold table is
-        // 1.38x faster with divisor 8, but a per-call coldness probe measured
-        // worse than either (34.7 ms/token), so the simple rule wins.
-        //
-        // (An earlier comment here quoted 25.8x / 14.8x / 37.6x speedups from
-        // `gathertiming`.  Those are retracted -- see docs/BENCH.md #34.)
-        //
-        // `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` A/Bs it; set it to 8 for a workload
-        // whose table genuinely does not fit in page cache.
-        let per_thread = std::env::var("TENYAK_NGRAM_MIN_ROWS_PER_THREAD")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(64)
-            .max(1);
-        let threads = ngram_gather_threads().min(rows.len() / per_thread).max(1);
-        if threads <= 1 {
-            for (i, &r) in rows.iter().enumerate() {
-                self.gather_ngram_row(r as usize, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;
-            }
-            return Ok(());
-        }
-
-        let per = rows.len().div_ceil(threads);
-        let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-        std::thread::scope(|scope| {
-            let mut rest: &mut [u8] = dst;
-            for chunk in rows.chunks(per) {
-                let (head, tail) = rest.split_at_mut(chunk.len() * row_bytes);
-                rest = tail;
-                let err_ref = &err;
-                scope.spawn(move || {
-                    for (i, &r) in chunk.iter().enumerate() {
-                        if let Err(e) = self
-                            .gather_ngram_row(r as usize, &mut head[i * row_bytes..(i + 1) * row_bytes])
-                        {
-                            if let Ok(mut slot) = err_ref.lock() {
-                                if slot.is_none() {
-                                    *slot = Some(e);
-                                }
-                            }
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        match err.into_inner() {
-            Ok(Some(e)) => Err(e),
-            _ => Ok(()),
-        }
+        ngram_table::gather_rows(self, rows, dst)
     }
 
     /// Fault a tensor's pages into the page cache so a later copy to device
     /// memory reads from RAM instead of the disk.
-    ///
-    /// This deliberately *touches* one byte per page rather than issuing
-    /// `MADV_WILLNEED`.  Measured on a cold 67.7 GiB load, `MADV_WILLNEED` on
-    /// eight threads moved the first-chunk time only from 100.1 s to 89.0 s,
-    /// while the same disk reads 10.78 GB/s with sixteen threads doing real
-    /// reads.  `MADV_WILLNEED` queues readahead that the kernel then throttles;
-    /// a touch cannot be dropped, so it gets the disk's actual parallel
-    /// bandwidth.
     pub fn prefault(&self, id: usize) {
         let ps = page_size();
         for p in &self.infos[id].pieces {
@@ -2280,49 +1957,8 @@ impl ModelStore {
     }
 
     /// Queue readahead for the pages holding `rows`.
-    ///
-    /// This is what lets a long prefill overlap its n-gram disk reads with its
-    /// GPU compute: the caller issues this for chunk *i+1* while chunk *i* is
-    /// still running, so by the time the gather happens the pages are already
-    /// in the page cache and the faults are minor instead of major.
-    ///
-    /// The rows are `MADV_RANDOM` (see the module docs), which suppresses the
-    /// kernel's own speculative readahead but not an explicit `MADV_WILLNEED`,
-    /// so this asks for exactly the pages that will be needed and nothing else.
     pub fn prefault_ngram_rows(&self, rows: &[u32]) {
-        let Some(t) = self.ngram.as_ref() else { return };
-        let ps = page_size();
-        let threads = ngram_gather_threads().min(rows.len() / 256).max(1);
-        let per = rows.len().div_ceil(threads);
-        // Absolute address of each n-gram shard's first byte, indexed by the
-        // shard number `NgramTable::locate` returns.
-        let shard_base: Vec<usize> = t
-            .tensor_ids
-            .iter()
-            .map(|&tid| {
-                let i = &self.infos[tid];
-                self.shards[i.shard].mmap.as_ptr() as usize + i.offset
-            })
-            .collect();
-        std::thread::scope(|scope| {
-            for chunk in rows.chunks(per) {
-                let shard_base = &shard_base;
-                scope.spawn(move || {
-                    for &r in chunk {
-                        let row = r as usize;
-                        if row >= t.total_rows {
-                            continue;
-                        }
-                        let at = shard_base[row / t.rows_per_shard]
-                            + (row % t.rows_per_shard) * t.src_row_bytes;
-                        let start = at & !(ps - 1);
-                        unsafe {
-                            libc::madvise(start as *mut c_void, ps, libc::MADV_WILLNEED);
-                        }
-                    }
-                });
-            }
-        });
+        ngram_table::prefault_rows(self, rows)
     }
 
     pub fn total_bytes(&self) -> u64 {

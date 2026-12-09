@@ -20,231 +20,12 @@
 //   * attention:    q/k/v are [tokens, heads, head_dim] bf16 (head-major
 //     inside a token), the output is [tokens, heads * head_dim] bf16.
 
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
-#include <cublasLt.h>
 #include <cmath>
-#include <cstdio>
+#include "ty_common.cuh"
+#include "ty_mma.cuh"
 
-#define TY_CHECK(expr)                                                       \
-    do {                                                                     \
-        cudaError_t _e = (expr);                                             \
-        if (_e != cudaSuccess) {                                             \
-            fprintf(stderr, "[tenyak] CUDA error %s at %s:%d: %s\n",         \
-                    #expr, __FILE__, __LINE__, cudaGetErrorString(_e));      \
-            return (int)_e;                                                  \
-        }                                                                    \
-    } while (0)
-
-typedef __nv_bfloat16 bf16;
-
-__device__ __forceinline__ float to_f(bf16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ bf16 to_b(float v) { return __float2bfloat16(v); }
-
-// ---------------------------------------------------------------- cuBLASLt
-//
-// A private handle with a small per-shape cache: the tower issues the same
-// handful of GEMM shapes for all 27 blocks, and re-running the cuBLASLt
-// heuristic for every one of them costs more CPU time than the GPU work of a
-// whole block.
-
-struct TyVisionLt {
-    cublasLtHandle_t handle;
-    void *workspace;
-    size_t workspace_bytes;
-
-    struct Entry {
-        int m, n, k;
-        bool valid;
-        cublasLtMatmulDesc_t op;
-        cublasLtMatrixLayout_t la, lb, lc, lbias;
-        cublasLtMatmulAlgo_t algo;
-    };
-    static const int CACHE = 16;
-    Entry cache[CACHE];
-    int next;
-};
-
-extern "C" TyVisionLt *ty_vision_lt_create(size_t workspace_mb) {
-    TyVisionLt *lt = new TyVisionLt();
-    if (cublasLtCreate(&lt->handle) != CUBLAS_STATUS_SUCCESS) {
-        delete lt;
-        return nullptr;
-    }
-    lt->workspace_bytes = workspace_mb * 1024ull * 1024ull;
-    if (cudaMalloc(&lt->workspace, lt->workspace_bytes) != cudaSuccess) {
-        cublasLtDestroy(lt->handle);
-        delete lt;
-        return nullptr;
-    }
-    for (int i = 0; i < TyVisionLt::CACHE; ++i) {
-        lt->cache[i].valid = false;
-        lt->cache[i].m = lt->cache[i].n = lt->cache[i].k = -1;
-    }
-    lt->next = 0;
-    return lt;
-}
-
-extern "C" void ty_vision_lt_destroy(TyVisionLt *lt) {
-    if (!lt) return;
-    for (int i = 0; i < TyVisionLt::CACHE; ++i) {
-        if (!lt->cache[i].valid) continue;
-        cublasLtMatrixLayoutDestroy(lt->cache[i].lbias);
-        cublasLtMatrixLayoutDestroy(lt->cache[i].lc);
-        cublasLtMatrixLayoutDestroy(lt->cache[i].lb);
-        cublasLtMatrixLayoutDestroy(lt->cache[i].la);
-        cublasLtMatmulDescDestroy(lt->cache[i].op);
-    }
-    cudaFree(lt->workspace);
-    cublasLtDestroy(lt->handle);
-    delete lt;
-}
-
-// Build (or look up) the matmul plan for one (m, n, k) shape.
-static void ty_vision_lt_free(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la,
-                               cublasLtMatrixLayout_t lb, cublasLtMatrixLayout_t lc,
-                               cublasLtMatrixLayout_t lbias) {
-    if (lbias) cublasLtMatrixLayoutDestroy(lbias);
-    if (lc) cublasLtMatrixLayoutDestroy(lc);
-    if (lb) cublasLtMatrixLayoutDestroy(lb);
-    if (la) cublasLtMatrixLayoutDestroy(la);
-    if (op) cublasLtMatmulDescDestroy(op);
-}
-
-static int ty_vision_lt_plan(TyVisionLt *lt, int m, int n, int k,
-                              cublasLtMatmulDesc_t *op_out,
-                              cublasLtMatrixLayout_t *la_out,
-                              cublasLtMatrixLayout_t *lb_out,
-                              cublasLtMatrixLayout_t *lc_out,
-                              cublasLtMatrixLayout_t *lbias_out,
-                              cublasLtMatmulAlgo_t *algo_out) {
-    for (int i = 0; i < TyVisionLt::CACHE; ++i) {
-        TyVisionLt::Entry &e = lt->cache[i];
-        if (e.valid && e.m == m && e.n == n && e.k == k) {
-            *op_out = e.op;
-            *la_out = e.la;
-            *lb_out = e.lb;
-            *lc_out = e.lc;
-            *lbias_out = e.lbias;
-            *algo_out = e.algo;
-            return 0;
-        }
-    }
-
-    cublasLtMatmulDesc_t op = nullptr;
-    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr, lbias = nullptr;
-    cublasStatus_t st;
-
-    st = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (st != CUBLAS_STATUS_SUCCESS) return -1;
-
-    cublasOperation_t transa = CUBLAS_OP_T, transb = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &transa,
-                                   sizeof(transa));
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &transb,
-                                   sizeof(transb));
-    cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep,
-                                   sizeof(ep));
-    // With a 32F compute type the default bias type would be fp32; the
-    // checkpoint's biases are bf16, so say so explicitly.
-    cudaDataType_t bias_type = CUDA_R_16BF;
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
-                                   &bias_type, sizeof(bias_type));
-
-    // Column-major views of the row-major tensors.  The descriptor's first
-    // operand is W (transposed) and the second is A, so the layouts are:
-    //   la = W_cm  k x n (ld k)
-    //   lb = A_cm  k x m (ld k)
-    //   lc = C_cm  n x m (ld n)
-    st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, k, n, k);
-    if (st == CUBLAS_STATUS_SUCCESS)
-        st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, k, m, k);
-    if (st == CUBLAS_STATUS_SUCCESS)
-        st = cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, n, m, n);
-    if (st == CUBLAS_STATUS_SUCCESS)
-        st = cublasLtMatrixLayoutCreate(&lbias, CUDA_R_16BF, n, 1, n);
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        ty_vision_lt_free(op, la, lb, lc, lbias);
-        return -1;
-    }
-
-    cublasLtMatmulPreference_t pref = nullptr;
-    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
-        ty_vision_lt_free(op, la, lb, lc, lbias);
-        return -1;
-    }
-    cublasLtMatmulPreferenceSetAttribute(
-        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt->workspace_bytes,
-        sizeof(lt->workspace_bytes));
-    cublasLtMatmulHeuristicResult_t heur[1];
-    int returned = 0;
-    cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
-        lt->handle, op, la, lb, lc, lc, pref, 1, heur, &returned);
-    cublasLtMatmulPreferenceDestroy(pref);
-    if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
-        fprintf(stderr,
-                "[tenyak] vision Lt heuristic failed: status %d, algos %d "
-                "(m %d n %d k %d)\n",
-                (int)hs, returned, m, n, k);
-        ty_vision_lt_free(op, la, lb, lc, lbias);
-        return -1;
-    }
-
-    // Cache it (round robin; the tower has ~7 distinct shapes).
-    TyVisionLt::Entry &e = lt->cache[lt->next];
-    if (e.valid) {
-        cublasLtMatrixLayoutDestroy(e.lbias);
-        cublasLtMatrixLayoutDestroy(e.lc);
-        cublasLtMatrixLayoutDestroy(e.lb);
-        cublasLtMatrixLayoutDestroy(e.la);
-        cublasLtMatmulDescDestroy(e.op);
-    }
-    e.m = m;
-    e.n = n;
-    e.k = k;
-    e.valid = true;
-    e.op = op;
-    e.la = la;
-    e.lb = lb;
-    e.lc = lc;
-    e.lbias = lbias;
-    e.algo = heur[0].algo;
-    lt->next = (lt->next + 1) % TyVisionLt::CACHE;
-
-    *op_out = op;
-    *la_out = la;
-    *lb_out = lb;
-    *lc_out = lc;
-    *lbias_out = lbias;
-    *algo_out = heur[0].algo;
-    return 0;
-}
-
-// C[m, n] = A[m, k] * W[n, k]^T + bias[n], all row-major bf16, fp32 accumulate.
-extern "C" int ty_vision_lt_linear(TyVisionLt *lt, void *stream, const void *A,
-                                   const void *W, const void *bias, void *C,
-                                   int m, int n, int k) {
-    cublasLtMatmulDesc_t op;
-    cublasLtMatrixLayout_t la, lb, lc, lbias;
-    cublasLtMatmulAlgo_t algo;
-    if (ty_vision_lt_plan(lt, m, n, k, &op, &la, &lb, &lc, &lbias, &algo) != 0)
-        return -1;
-
-    if (bias) {
-        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                                       &bias, sizeof(bias));
-    }
-    const float alpha = 1.0f, beta = 0.0f;
-    cublasStatus_t ms = cublasLtMatmul(
-        lt->handle, op, &alpha, W, la, A, lb, &beta, C, lc, C, lc, &algo,
-        lt->workspace, lt->workspace_bytes, (cudaStream_t)stream);
-    if (ms != CUBLAS_STATUS_SUCCESS) {
-        fprintf(stderr, "[tenyak] vision cublasLtMatmul failed: %d\n", (int)ms);
-        return -1;
-    }
-    return 0;
-}
+static __device__ __forceinline__ float to_f(bf16 v) { return ty_to_f(v); }
+static __device__ __forceinline__ bf16 to_b(float v) { return ty_to_b(v); }
 
 // ---------------------------------------------------------------- LayerNorm
 //
@@ -777,10 +558,7 @@ __device__ __forceinline__ uint32_t ty_smem_addr(const void *p) {
 }
 
 __device__ __forceinline__ void ty_ldm4(uint32_t (&r)[4], const bf16 *p) {
-    uint32_t a = ty_smem_addr(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(a));
+    ty_ldmatrix_x4(r[0], r[1], r[2], r[3], p);
 }
 
 __device__ __forceinline__ void ty_ldm2(uint32_t (&r)[2], const bf16 *p) {
@@ -791,10 +569,7 @@ __device__ __forceinline__ void ty_ldm2(uint32_t (&r)[2], const bf16 *p) {
 }
 
 __device__ __forceinline__ void ty_ldm4t(uint32_t (&r)[4], const bf16 *p) {
-    uint32_t a = ty_smem_addr(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(a));
+    ty_ldmatrix_x4_trans(r[0], r[1], r[2], r[3], p);
 }
 
 __device__ __forceinline__ void ty_ldm2t(uint32_t (&r)[2], const bf16 *p) {
@@ -806,11 +581,7 @@ __device__ __forceinline__ void ty_ldm2t(uint32_t (&r)[2], const bf16 *p) {
 
 __device__ __forceinline__ void ty_mma16816(float (&d)[4], const uint32_t (&a)[4],
                                              const uint32_t (&b)[2]) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    ty_mma_m16n8k16_bf16(d, a, b[0], b[1]);
 }
 
 /// Two fp32 values as one bf16x2 register, `lo` in the low half.

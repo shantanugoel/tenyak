@@ -998,7 +998,7 @@ impl PrefixCache {
         };
         let store = matches!(point, Point::Store { .. });
         let from_busy = from != slot && engine.state.in_use[from] && self.entries[from].busy;
-        let head_rows = engine.mtp.as_ref().map(|m| m.rows[slot]);
+        let head_rows = engine.mtp().map(|m| m.rows[slot]);
         let head = head_next.is_some() && head_rows == Some(r);
         let head_stale = head && head_next != prompt.get(r).copied();
         let splits = if self.record_calls {
@@ -1131,7 +1131,7 @@ impl PrefixCache {
         if engine.state.paged && engine.kv_rows(slot) < len {
             return false;
         }
-        let mtp_rows = engine.mtp.as_ref().map_or(0, |m| m.rows[slot]);
+        let mtp_rows = engine.drafter.head_rows(slot);
         let head_rows = mtp_rows.min(len);
         // the live end and its rows must fit without evicting `protect`:
         // checked before anything is taken out of the entry it came from, so
@@ -1256,9 +1256,7 @@ impl PrefixCache {
         let s = &self.snaps[i];
         engine.state.seq_len[slot] = pos;
         engine.state.ngram_ctx[slot] = s.ngram_ctx.clone();
-        if let Some(m) = engine.mtp.as_mut() {
-            m.rows[slot] = s.mtp_rows;
-        }
+        engine.drafter.set_head_rows(slot, s.mtp_rows);
         engine.prefix_cut(slot, pos);
         Ok(())
     }
@@ -1305,8 +1303,8 @@ impl PrefixCache {
             self.free.push(seg);
             return Err(e);
         }
-        let mtp_rows = engine.mtp.as_ref().map_or(0, |m| m.rows[o.slot]);
-        let head_next = o.head_next.filter(|_| engine.mtp.is_some() && mtp_rows == o.pos);
+        let mtp_rows = engine.drafter.head_rows(o.slot);
+        let head_next = o.head_next.filter(|_| engine.drafter.is_mtp() && mtp_rows == o.pos);
         let mut holders = vec![false; self.entries.len()];
         holders[o.slot] = true;
         for &(c, id) in &o.also {
@@ -1937,12 +1935,7 @@ impl Engine {
     /// and the DFlash2 context ring.
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         let mut v = self.state.pieces(slot);
-        if let Some(m) = self.mtp.as_ref() {
-            v.extend(m.prefix_pieces(slot));
-        }
-        if let Some(d) = self.dflash.as_ref() {
-            v.push(d.ring(slot));
-        }
+        v.extend(self.drafter.prefix_pieces(slot));
         v
     }
 
@@ -2108,8 +2101,8 @@ impl Engine {
         ranges.extend(kv.map(|(s, d)| (d.0, s.0, s.1, what.kv)));
         let idx = self.state.pooled_keys(src, r).into_iter().zip(self.state.pooled_keys(dst, r));
         ranges.extend(idx.map(|(s, d)| (d.0, s.0, s.1, what.idx)));
-        if let Some(m) = self.mtp.as_ref() {
-            let h = m.state.positional(src, head_rows, true, true).into_iter().zip(m.state.positional(dst, head_rows, true, true));
+        if let Some(bank) = self.drafter.qsa_bank() {
+            let h = bank.positional(src, head_rows, true, true).into_iter().zip(bank.positional(dst, head_rows, true, true));
             ranges.extend(h.map(|(s, d)| (d.0, s.0, s.1, what.head)));
         }
         let armed = self.check_copy_fault();
@@ -2159,9 +2152,7 @@ impl Engine {
         }
         self.state.seq_len[dst] = self.state.seq_len[src];
         self.state.ngram_ctx[dst] = self.state.ngram_ctx[src].clone();
-        if let Some(m) = self.mtp.as_mut() {
-            m.rows[dst] = m.rows[src];
-        }
+        self.drafter.copy_slot_meta(src, dst);
         Ok(())
     }
 
@@ -2180,7 +2171,7 @@ impl Engine {
         }
         self.claim_sequence(dst, SlotReset::Keep)?;
         let len = self.state.seq_len[src];
-        let head = self.mtp.as_ref().map_or(0, |m| m.rows[src].min(len));
+        let head = self.drafter.head_rows(src).min(len);
         let r = self.copy_prefix(src, dst, len, head).and_then(|_| self.copy_running(src, dst));
         if r.is_err() {
             self.free_sequence(dst);
@@ -2201,10 +2192,10 @@ impl Engine {
             ("trunk kv", self.state.positional(slot, len, false)),
             ("trunk pooled keys", self.state.pooled_keys(slot, len)),
         ];
-        if let Some(m) = self.mtp.as_ref() {
-            let h = m.rows[slot].min(len);
-            parts.push(("head kv", m.state.positional(slot, h, true, false)));
-            parts.push(("head pooled keys", m.state.positional(slot, h, false, true)));
+        if let Some(bank) = self.drafter.qsa_bank() {
+            let h = self.drafter.head_rows(slot).min(len);
+            parts.push(("head kv", bank.positional(slot, h, true, false)));
+            parts.push(("head pooled keys", bank.positional(slot, h, false, true)));
         }
         parts.push(("running", self.prefix_pieces(slot)));
         self.stream.sync().map_err(|e| format!("slot_digest: sync: cuda {e}"))?;

@@ -25,28 +25,15 @@
 //                      positions + per-entry R-bit query mask
 //   k_qsa_tc_attn   -- per (tile, kv head): the flash attention above
 
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
+#include "ty_common.cuh"
+#include "ty_mma.cuh"
 #include "tenyak_kvq.cuh"
-
-typedef __nv_bfloat16 bf16;
-
-#define TY_CHECK(expr)                                                       \
-    do {                                                                     \
-        cudaError_t _e = (expr);                                             \
-        if (_e != cudaSuccess) {                                             \
-            fprintf(stderr, "[tenyak] CUDA error %s at %s:%d: %s\n",         \
-                    #expr, __FILE__, __LINE__, cudaGetErrorString(_e));      \
-            return (int)_e;                                                  \
-        }                                                                    \
-    } while (0)
 
 #define QTC_D 256
 #define QTC_NREP 8
@@ -176,39 +163,23 @@ __global__ void __launch_bounds__(256) k_qsa_tc_union(
 // ---------------------------------------------------------------- attention
 
 __device__ __forceinline__ void qtc_cp16(void *dst, const void *src, bool valid) {
-    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
-    const int sz = valid ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(sz));
+    ty_cp_async_16(dst, src, valid);
 }
 __device__ __forceinline__ void qtc_cp4(void *dst, const void *src, bool valid) {
-    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(d), "l"(src),
-                 "r"(valid ? 4 : 0));
+    ty_cp_async_4(dst, src, valid);
 }
-__device__ __forceinline__ void qtc_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void qtc_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
-}
+__device__ __forceinline__ void qtc_commit() { ty_cp_async_commit(); }
+template <int N> __device__ __forceinline__ void qtc_wait() { ty_cp_async_wait<N>(); }
 __device__ __forceinline__ void qtc_ldsm4(unsigned &r0, unsigned &r1, unsigned &r2, unsigned &r3,
                                           const void *p) {
-    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"(a));
+    ty_ldmatrix_x4(r0, r1, r2, r3, p);
 }
 __device__ __forceinline__ void qtc_ldsm4t(unsigned &r0, unsigned &r1, unsigned &r2, unsigned &r3,
                                            const void *p) {
-    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"(a));
+    ty_ldmatrix_x4_trans(r0, r1, r2, r3, p);
 }
 __device__ __forceinline__ void qtc_mma(float *c, const unsigned *a, unsigned b0, unsigned b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
-        "{%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ty_mma_m16n8k16_bf16(c, a, b0, b1);
 }
 __device__ __forceinline__ unsigned qtc_pack(float lo, float hi) {
     __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
@@ -557,9 +528,6 @@ __global__ void __launch_bounds__(R * 16) k_qsa_tc_attn(
 
 // ---------------------------------------------------------------- launch
 
-static void *g_qtc_ws = nullptr;
-static size_t g_qtc_ws_bytes = 0;
-
 static int qtc_r() {
     static int r = -1;
     if (r < 0) {
@@ -570,6 +538,16 @@ static int qtc_r() {
         if (r != 8 && r != 16) r = 16;
     }
     return r;
+}
+
+extern "C" size_t ty_qsa_tc_workspace_bytes(int T, int S, int W) {
+    if (T < 64 || T > 65536 || S <= 0 || W <= 0) return 0;
+    const int R = qtc_r();
+    const int maxt = T / R + 2 * S + 2;
+    const size_t tiles_b = ((size_t)maxt * 2 + 4) * 4;
+    const size_t cnt_b = (size_t)maxt * 4;
+    const size_t ent = (size_t)maxt * R * W;
+    return tiles_b + cnt_b + ent * 8 + 256;
 }
 
 // Returns 1 if the tensor-core path ran, 0 if the caller must use the FMA path.
@@ -598,23 +576,8 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
                                       const void *v_cache, const int *slot, const int *pos,
                                       void *out, int T, int S, int max_len, int Hq, int Hkv,
                                       int D, int W, const void *gate, int gate_ld, int kv_fmt,
-                                      long long slot_bytes, void *stream, int *ran);
-
-extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void *k_cache,
-                                   const void *v_cache, const int *slot, const int *pos,
-                                   void *out, int T, int S, int max_len, int Hq, int Hkv, int D,
-                                   int W, const void *gate, int gate_ld, void *stream, int *ran) {
-    return ty_qsa_attention_tc_kv(q, out_idx, k_cache, v_cache, slot, pos, out, T, S, max_len, Hq,
-                                  Hkv, D, W, gate, gate_ld, KVQ_BF16, 0, stream, ran);
-}
-
-// `kv_fmt` / `slot_bytes`: the cache format and per-slot stride
-// (tenyak_kvq.cuh; bf16 ignores slot_bytes).
-extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const void *k_cache,
-                                      const void *v_cache, const int *slot, const int *pos,
-                                      void *out, int T, int S, int max_len, int Hq, int Hkv,
-                                      int D, int W, const void *gate, int gate_ld, int kv_fmt,
-                                      long long slot_bytes, void *stream, int *ran) {
+                                      long long slot_bytes, void *workspace, size_t workspace_bytes,
+                                      void *stream, int *ran) {
     *ran = 0;
     if (D != QTC_D || Hq != Hkv * QTC_NREP || T <= 0 || T > 65536) return 0;
     if (kv_fmt != KVQ_BF16 && kv_fmt != KVQ_FP8 && kv_fmt != KVQ_NVFP4) return 0;
@@ -628,14 +591,8 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
     const size_t cnt_b = (size_t)maxt * 4;
     const size_t ent = (size_t)maxt * R * W;
     const size_t need = tiles_b + cnt_b + ent * 8 + 256;
-    if (need > g_qtc_ws_bytes) {
-        if (g_qtc_ws) cudaFree(g_qtc_ws);
-        g_qtc_ws = nullptr;
-        g_qtc_ws_bytes = 0;
-        if (cudaMalloc(&g_qtc_ws, need) != cudaSuccess) return 0;
-        g_qtc_ws_bytes = need;
-    }
-    char *w = (char *)g_qtc_ws;
+    if (!workspace || workspace_bytes < need) return 0;
+    char *w = (char *)workspace;
     int *tiles = (int *)w;
     int *ntiles = tiles + 2 * maxt;
     int *ucount = (int *)(w + tiles_b);
@@ -655,7 +612,9 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
                                              R, nw_max);
     TY_CHECK(cudaGetLastError());
 
-    if (getenv("TENYAK_QSA_TC_STATS")) {
+    static int tc_stats = -1;
+    if (tc_stats < 0) tc_stats = getenv("TENYAK_QSA_TC_STATS") != nullptr ? 1 : 0;
+    if (tc_stats) {
         int nt = 0;
         cudaStreamSynchronize(st);
         cudaMemcpy(&nt, ntiles, 4, cudaMemcpyDeviceToHost);

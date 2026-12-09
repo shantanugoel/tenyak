@@ -22,7 +22,6 @@
 // the negative codes below):
 //   ty_gdn_chunk(...)        chunked prefill path, see below.
 //   ty_gdn_recurrent(...)    sequential (decode) path.
-//   ty_gdn_norm_gated(...)   the output RMSNormGated.
 //   ty_gdn_workspace_bytes(T)  workspace size (bytes) needed by both paths.
 //
 // Workspace (passed in by the host, device memory):
@@ -44,29 +43,15 @@
 //     v_new = A^-1 (beta*v - decayed_k_beta @ S) instead of materialising
 //     k_cumdecay = A^-1 decayed_k_beta (identical result, one matmul less).
 
-#include <cuda_runtime.h>
 #define PDL_GROUP 4
 #include "tenyak_pdl.cuh"
-#include <cuda_bf16.h>
+#include "ty_common.cuh"
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 
-#define TY_CHECK(expr)                                                       \
-    do {                                                                     \
-        cudaError_t _e = (expr);                                             \
-        if (_e != cudaSuccess) {                                             \
-            fprintf(stderr, "[tenyak] CUDA error %s at %s:%d: %s\n",         \
-                    #expr, __FILE__, __LINE__, cudaGetErrorString(_e));      \
-            return (int)_e;                                                  \
-        }                                                                    \
-    } while (0)
-
-typedef __nv_bfloat16 bf16;
-
-__device__ __forceinline__ float to_f(bf16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ bf16 to_b(float v) { return __float2bfloat16(v); }
+__device__ __forceinline__ float to_f(bf16 v) { return ty_to_f(v); }
+__device__ __forceinline__ bf16 to_b(float v) { return ty_to_b(v); }
 
 // sigmoid / softplus exactly as torch does (softplus threshold = 20).
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.f / (1.f + expf(-x)); }
@@ -91,51 +76,6 @@ __device__ __forceinline__ float softplus_f(float x) {
 //   gemm_nn_f32  : C[m][n] += sum_k A[m][k]*B[k][n]
 //   gemm_nt_bf16 : C[m][n] += sum_k A[k][m]*scale[k]*B[k][n]
 // ---------------------------------------------------------------------------
-
-// C[m][n] = sum_k A[m][k] * B[n][k];  A,B bf16 (row strides la, lb), C fp32.
-__device__ __forceinline__ void gemm_tn_bf16(const bf16 *__restrict__ A, int la,
-                                             const bf16 *__restrict__ B, int lb,
-                                             float *__restrict__ C, int lc, int M, int N,
-                                             int K) {
-    const int mt = M >> 2, nt = N >> 2;
-    for (int tile = threadIdx.x; tile < mt * nt; tile += blockDim.x) {
-        const int ti = tile / nt, tj = tile - ti * nt;
-        const int m0 = ti << 2, n0 = tj << 2;
-        float acc[4][4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) acc[i][j] = 0.f;
-
-        for (int k0 = 0; k0 < K; k0 += 4) {
-            float a[4][4], b[4][4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                uint2 raw = *(const uint2 *)(A + (size_t)(m0 + i) * la + k0);
-                const bf16 *h = (const bf16 *)&raw;
-                a[i][0] = to_f(h[0]); a[i][1] = to_f(h[1]);
-                a[i][2] = to_f(h[2]); a[i][3] = to_f(h[3]);
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint2 raw = *(const uint2 *)(B + (size_t)(n0 + j) * lb + k0);
-                const bf16 *h = (const bf16 *)&raw;
-                b[j][0] = to_f(h[0]); b[j][1] = to_f(h[1]);
-                b[j][2] = to_f(h[2]); b[j][3] = to_f(h[3]);
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    acc[i][j] += a[i][0] * b[j][0] + a[i][1] * b[j][1] +
-                                 a[i][2] * b[j][2] + a[i][3] * b[j][3];
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            *(float4 *)(C + (size_t)(m0 + i) * lc + n0) =
-                make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-    }
-}
 
 // C[m][n] = sum_k A[m][k]*scale[m]*B[k][n]; A bf16 (row stride la), B fp32.
 template <int MT>
@@ -720,15 +660,6 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                         const bool ok = (t < cn) && (dv0 + e < Dv);
                         sV[(size_t)t * DV_BLK + e] = ok ? vp[(size_t)t * v_stride + e] : to_b(0.f);
                     }
-                }
-                const bf16 *ap = a_in + (size_t)(row0 + c0) * Hv + hv;
-                const bf16 *bp = b_in + (size_t)(row0 + c0) * Hv + hv;
-                for (int t = tid; t < C; t += GDN_BLK) {
-                    const bool ok = (t < cn);
-                    const float bv = ok ? to_f(bp[(size_t)t * Hv]) : 0.f;
-                    const float av = ok ? to_f(ap[(size_t)t * Hv]) : 0.f;
-                    sAux[2 * C + t] = ok ? sigmoid_f(bv) : 0.f;
-                    sAux[3 * C + t] = ok ? negAlog * softplus_f(av + dtb) : 0.f;
                 }
             }
             gdn_cp_async_wait();
@@ -1426,46 +1357,6 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_recurrent(
 }
 
 // ---------------------------------------------------------------------------
-// output RMSNormGated:  out = x * rsqrt(mean(x^2)+eps) * w * silu(gate)
-// NOTE: the weight is used directly (no "1 + w"), unlike Qwen4MoeTextRMSNorm.
-// ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(256) k_gdn_norm_gated(const bf16 *__restrict__ x,
-                                                         const bf16 *__restrict__ w,
-                                                         const bf16 *__restrict__ gate,
-                                                         bf16 *__restrict__ out, int rows,
-                                                         int dim, float eps) {
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    const bf16 *xr = x + (size_t)r * dim;
-    const bf16 *gr = gate + (size_t)r * dim;
-    bf16 *orow = out + (size_t)r * dim;
-
-    float sum = 0.f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        const float v = to_f(xr[i]);
-        sum += v * v;
-    }
-    __shared__ float red[32];
-    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffff, sum, off);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float v = 0.f;
-        for (int i = 0; i < (blockDim.x + 31) / 32; ++i) v += red[i];
-        if (threadIdx.x == 0) red[0] = v;
-    }
-    __syncthreads();
-    const float inv = rsqrtf(red[0] / (float)dim + eps);
-
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        const float v = to_f(xr[i]) * inv;
-        const float gv = to_f(gr[i]);
-        const float gsilu = gv / (1.f + expf(-gv));
-        orow[i] = to_b(v * to_f(w[i]) * gsilu);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // entry points
 // ---------------------------------------------------------------------------
 
@@ -1523,11 +1414,11 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
                         (size_t)10 * C * sizeof(float) +
                         (C >= GDN_GROUPS ? 0 : (size_t)GDN_GROUPS * DV_BLK * sizeof(float));
 
-    static bool attr_set = false;
-    if (!attr_set) {
+    static size_t attr_smem = 0;
+    if (smem > attr_smem) {
         TY_CHECK(cudaFuncSetAttribute((const void *)k_gdn_chunk<GDN_DV_BLK>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-        attr_set = true;
+        attr_smem = smem;
     }
 
     launch_pdl(k_gdn_scan_slots, dim3(1), dim3(1024), 0, (cudaStream_t)((cudaStream_t)stream), slot, T, nseg, seg_slot, seg_start,
@@ -1553,12 +1444,12 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
                             (size_t)2 * C * (Dk + 8) * sizeof(bf16) +
                             (size_t)2 * C * C * sizeof(float);
     {
-        static bool pre_attr = false;
-        if (!pre_attr) {
+        static size_t pre_attr_smem = 0;
+        if (pre_smem > pre_attr_smem) {
             TY_CHECK(cudaFuncSetAttribute((const void *)k_gdn_prepass,
                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
                                           (int)pre_smem));
-            pre_attr = true;
+            pre_attr_smem = pre_smem;
         }
     }
     // TENYAK_GDN_INV=0 keeps the in-loop forward substitution
@@ -1584,9 +1475,14 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
         const size_t smem2 = (size_t)C * DKP * 2 * sizeof(bf16) + (size_t)C * C * sizeof(float) +
                              (size_t)Dk * 32 * sizeof(float) + (size_t)2 * C * 32 * sizeof(float) +
                              (size_t)C * 32 * sizeof(bf16) + (size_t)2 * GDN2_NAUX * C * sizeof(float);
-        auto launch2 = [&](auto kern) -> int {
-            TY_CHECK(cudaFuncSetAttribute((const void *)kern,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2));
+        static size_t max_smem2[3] = {0, 0, 0};
+        auto launch2 = [&](auto kern, int cap_idx) -> int {
+            if (smem2 > max_smem2[cap_idx]) {
+                TY_CHECK(cudaFuncSetAttribute((const void *)kern,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              (int)smem2));
+                max_smem2[cap_idx] = smem2;
+            }
             kern<<<grid, GDN_BLK, smem2, (cudaStream_t)stream>>>(
                 (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, A_log, nseg,
                 seg_slot, seg_start, seg_count, (float *)state, (bf16 *)out, Hk, Hv, Dk, Dv,
@@ -1594,9 +1490,9 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
             TY_CHECK(cudaGetLastError());
             return 0;
         };
-        if (C == 16) return launch2(k_gdn_chunk2<16, 32>);
-        if (C == 32) return launch2(k_gdn_chunk2<32, 32>);
-        return launch2(k_gdn_chunk2<64, 32>);
+        if (C == 16) return launch2(k_gdn_chunk2<16, 32>, 0);
+        if (C == 32) return launch2(k_gdn_chunk2<32, 32>, 1);
+        return launch2(k_gdn_chunk2<64, 32>, 2);
     }
     k_gdn_chunk<GDN_DV_BLK><<<grid, GDN_BLK, smem, (cudaStream_t)stream>>>(
         (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, (const bf16 *)a,
@@ -1663,15 +1559,4 @@ extern "C" int ty_gdn_recurrent(const void *q_raw, const void *k_raw, const void
                                  int Dk, int Dv, void *stream) {
     return ty_gdn_recurrent_snap(q_raw, k_raw, v_raw, a, b, A_log, dt_bias, slot, state, out,
                                  nullptr, 0, workspace, workspace_bytes, T, Hk, Hv, Dk, Dv, stream);
-}
-
-extern "C" int ty_gdn_norm_gated(const void *x, const void *w, const void *gate, void *out,
-                                 int rows, int dim, float eps, void *stream) {
-    if (rows <= 0) return 0;
-    int threads = dim < 256 ? ((dim + 31) / 32) * 32 : 256;
-    if (threads < 32) threads = 32;
-    k_gdn_norm_gated<<<rows, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)x, (const bf16 *)w, (const bf16 *)gate, (bf16 *)out, rows, dim, eps);
-    TY_CHECK(cudaGetLastError());
-    return 0;
 }

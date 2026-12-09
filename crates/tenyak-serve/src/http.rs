@@ -183,6 +183,8 @@ pub fn status_text(status: u16) -> &'static str {
         201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -196,6 +198,7 @@ pub fn status_text(status: u16) -> &'static str {
         501 => "Not Implemented",
         499 => "Client Closed Request",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Unknown",
     }
 }

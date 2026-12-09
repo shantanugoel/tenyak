@@ -326,8 +326,6 @@ pub fn decode_jpeg_raw(bytes: &[u8]) -> Result<Decoded, String> {
     let mut orientation = 1u16;
     let mut eoi = false;
     let mut pos = 2usize;
-    // progressive bookkeeping: is any coefficient still missing bits?
-    let mut coef_bits: Vec<[i32; 64]> = Vec::new();
 
     while pos < bytes.len() {
         // find the next marker (skipping fill bytes and stray data)
@@ -469,7 +467,6 @@ pub fn decode_jpeg_raw(bytes: &[u8]) -> Result<Decoded, String> {
                     c.bh = mcuy * c.v;
                     c.coefs = vec![0i16; c.bw * c.bh * 64];
                 }
-                coef_bits = vec![[-1i32; 64]; nc];
                 frame = Some(Frame { width, height, progressive: m == 0xC2, comps, hmax, vmax, mcux, mcuy });
             }
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
@@ -496,16 +493,14 @@ pub fn decode_jpeg_raw(bytes: &[u8]) -> Result<Decoded, String> {
                     ah: (seg[o + 2] >> 4) as u32,
                     al: (seg[o + 2] & 15) as u32,
                 };
-                if !f.progressive && (scan.ss != 0 || scan.se != 63 || scan.ah != 0 || scan.al != 0) {
-                    // libjpeg ignores these for sequential JPEGs
-                }
+                // libjpeg ignores ss/se/ah/al for sequential JPEGs
                 for &(ci, _, _) in &scan.comps {
                     let c = &mut f.comps[ci];
                     if c.qt.is_none() {
                         c.qt = Some(qts[c.tq].ok_or("missing quantisation table")?);
                     }
                 }
-                let end = decode_scan(f, &scan, bytes, after, restart, &dcs, &acs, &mut coef_bits)?;
+                let end = decode_scan(f, &scan, bytes, after, restart, &dcs, &acs)?;
                 pos = end;
                 continue;
             }
@@ -540,19 +535,13 @@ fn decode_scan(
     restart: usize,
     dcs: &[Option<Huff>; 4],
     acs: &[Option<Huff>; 4],
-    coef_bits: &mut [[i32; 64]],
 ) -> Result<usize, String> {
     let progressive = f.progressive;
     let (ss, se, ah, al) = if progressive { (scan.ss, scan.se, scan.ah, scan.al) } else { (0, 63, 0, 0) };
-    if progressive {
-        if ss > se || se > 63 || (ss == 0 && se != 0) || (ss > 0 && scan.comps.len() != 1) || al > 13 {
-            return Err("bad progressive scan parameters".into());
-        }
-        for &(ci, _, _) in &scan.comps {
-            for k in ss..=se {
-                coef_bits[ci][k] = al as i32;
-            }
-        }
+    if progressive
+        && (ss > se || se > 63 || (ss == 0 && se != 0) || (ss > 0 && scan.comps.len() != 1) || al > 13)
+    {
+        return Err("bad progressive scan parameters".into());
     }
     let dc_needed = !progressive || (ss == 0 && ah == 0);
     let ac_needed = !progressive || ss > 0;

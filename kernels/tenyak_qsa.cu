@@ -62,35 +62,22 @@
 //     identical to `pos`.
 //   * `compress_ratio` is even and `rotary_dim` is even.
 
-#include <cuda_runtime.h>
 #define PDL_GROUP 16
 #include "tenyak_pdl.cuh"
+#include "ty_common.cuh"
+#include "ty_mma.cuh"
 #include "tenyak_kvq.cuh"
-#include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
 #include <climits>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <iterator>
 #include <vector>
 
-#define TY_CHECK(expr)                                                       \
-    do {                                                                     \
-        cudaError_t _e = (expr);                                             \
-        if (_e != cudaSuccess) {                                             \
-            fprintf(stderr, "[tenyak] CUDA error %s at %s:%d: %s\n",         \
-                    #expr, __FILE__, __LINE__, cudaGetErrorString(_e));      \
-            return (int)_e;                                                  \
-        }                                                                    \
-    } while (0)
-
-typedef __nv_bfloat16 bf16;
-
-__device__ __forceinline__ float to_f(bf16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ bf16 to_b(float v) { return __float2bfloat16(v); }
+__device__ __forceinline__ float to_f(bf16 v) { return ty_to_f(v); }
+__device__ __forceinline__ bf16 to_b(float v) { return ty_to_b(v); }
 
 // Explicit round-to-nearest fp64 ops: they keep the kernel bit-identical to
 // the host reference, whose compiler cannot contract `a*b + c` into an FMA.
@@ -939,21 +926,13 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
 #define QSM_KS (QSM_D + 8)           // key row stride (bf16), 16 B pad
 
 __device__ __forceinline__ void qsm_ldsm_x4(uint32_t r[4], const bf16 *p) {
-    const unsigned a = (unsigned)__cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(a));
+    ty_ldmatrix_x4(r[0], r[1], r[2], r[3], p);
 }
 __device__ __forceinline__ void qsm_mma(float c[4], const uint32_t a[4], const uint32_t b[2]) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    ty_mma_m16n8k16_bf16(c, a, b[0], b[1]);
 }
 __device__ __forceinline__ void qsm_cp16(void *dst, const void *src, bool valid) {
-    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src),
-                 "r"(valid ? 16 : 0));
+    ty_cp_async_16(dst, src, valid);
 }
 
 // qprep[t, h, :] = the bf16 query k_qsa_score_tiled prepares in shared memory
@@ -2611,20 +2590,13 @@ __global__ void k_qsa_attn_legacy(const bf16 *__restrict__ q, const bf16 *__rest
 // 4c. launch
 // ---------------------------------------------------------------------------
 
-// A fixed 8 MiB device scratch for the split-K partials.  It is allocated on
-// first use and never freed: at most ~400 blocks' worth of partials is ever
-// needed (see `ty_qsa_attention`), so it cannot grow, and the pointer is
-// stable for the lifetime of the process.
-static void *g_qsa_part = nullptr;
-
-static void *qsa_part_workspace(size_t bytes) {
-    if (bytes > QSA_PART_BYTES) return nullptr;
-    if (!g_qsa_part) {
-        void *p = nullptr;
-        if (cudaMalloc(&p, QSA_PART_BYTES) != cudaSuccess) return nullptr;
-        g_qsa_part = p;
+static int qsa_nwb_override() {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TENYAK_QSA_NWB");
+        v = e ? atoi(e) : 0;
     }
-    return g_qsa_part;
+    return v;
 }
 
 static int qsa_attn_legacy_mode() {
@@ -2692,15 +2664,56 @@ static int qsa_attn_legacy_mode() {
             QSA_LAUNCH(kernel, qd, nwb, grid, threads, smem, st, __VA_ARGS__);                    \
     } while (0)
 
-extern "C" int ty_qsa_attention_tc(const void *q, const int *out_idx, const void *k_cache,
-                                   const void *v_cache, const int *slot, const int *pos,
-                                   void *out, int T, int S, int max_len, int Hq, int Hkv, int D,
-                                   int W, const void *gate, int gate_ld, void *stream, int *ran);
+extern "C" size_t ty_qsa_tc_workspace_bytes(int T, int S, int W);
 extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const void *k_cache,
                                       const void *v_cache, const int *slot, const int *pos,
                                       void *out, int T, int S, int max_len, int Hq, int Hkv,
                                       int D, int W, const void *gate, int gate_ld, int kv_fmt,
-                                      long long slot_bytes, void *stream, int *ran);
+                                      long long slot_bytes, void *workspace, size_t workspace_bytes,
+                                      void *stream, int *ran);
+
+static size_t qsa_part_need_for(int T, int Hq, int Hkv, int D, int W, bool allow_nwb_override) {
+    if (T <= 0 || Hq <= 0 || Hkv <= 0 || D <= 0 || D % 32 != 0 || Hq % Hkv != 0) return 0;
+    const int n_rep = Hq / Hkv;
+    const int qd = D / 32;
+    int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
+    if (allow_nwb_override) {
+        const int ov = qsa_nwb_override();
+        if (ov >= 1 && ov <= qd && (qd % ov) == 0) nwb = ov;
+    }
+    const int want_blocks = 192;
+    if ((long long)T * Hkv >= want_blocks || W <= nwb) return 0;
+    const long long rows = T <= 16 ? 1 : (long long)T;
+    int nchunks = (int)(((long long)want_blocks + rows * Hkv - 1) / (rows * Hkv));
+    int per = (W + nchunks - 1) / nchunks;
+    per = ((per + nwb - 1) / nwb) * nwb;
+    if (per < nwb) per = nwb;
+    nchunks = (W + per - 1) / per;
+    if (nchunks <= 1) return 0;
+    const size_t need = (size_t)T * Hkv * nchunks * n_rep * (D + 2) * sizeof(float);
+    return need <= QSA_PART_BYTES ? need : 0;
+}
+
+// Workspace bytes needed by `ty_qsa_attention_gated_kv` / `ty_qsa_attention`
+// across all call lengths 1..=max_T (covers both flash-decoding split-K partials
+// and the tensor-core tile-union path).
+extern "C" size_t ty_qsa_attention_workspace_bytes(int max_T, int S, int Hq, int Hkv, int D,
+                                                   int W) {
+    if (max_T <= 0 || S <= 0 || Hq <= 0 || Hkv <= 0 || D <= 0 || W <= 0) return 0;
+    // Split-K only activates when T * Hkv < 192, so scanning t in 1..=min(max_T, 191)
+    // finds the exact peak across both default and TENYAK_QSA_NWB paths.
+    size_t part = 0;
+    const int t_lim = max_T < 192 ? max_T : 191;
+    for (int t = 1; t <= t_lim; ++t) {
+        const size_t p0 = qsa_part_need_for(t, Hq, Hkv, D, W, false);
+        const size_t p1 = qsa_part_need_for(t, Hq, Hkv, D, W, true);
+        if (p0 > part) part = p0;
+        if (p1 > part) part = p1;
+    }
+    const int tc_t = max_T > 65536 ? 65536 : max_T;
+    const size_t tc = (D == 256 && Hq == Hkv * 8) ? ty_qsa_tc_workspace_bytes(tc_t, S, W) : 0;
+    return part > tc ? part : tc;
+}
 
 // Read every call (one getenv per layer is free) so a check can A/B both paths
 // in one process.
@@ -2719,7 +2732,8 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
                               const int *slot, const int *pos, int *kv_len, void *out,
                               int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                               const void *gate, int gate_ld, int *fused, int kv_fmt,
-                              long long slot_bytes, void *stream);
+                              long long slot_bytes, void *workspace, size_t workspace_bytes,
+                              void *stream);
 
 extern "C" int ty_kv_row_bytes(int kv_fmt, int Hkv, int D) {
     if (kv_fmt != KVQ_BF16) {
@@ -2770,28 +2784,12 @@ extern "C" int ty_qsa_attention_gated_kv(const void *q, const void *k, const voi
                                          const int *slot, const int *pos, int *kv_len, void *out,
                                          int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                                          const void *gate, int gate_ld, int kv_fmt,
-                                         long long slot_bytes, void *stream) {
+                                         long long slot_bytes, void *workspace,
+                                         size_t workspace_bytes, void *stream) {
     int fused = 0;
     const int rc = qsa_attention_core(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out,
                                       T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, &fused, kv_fmt,
-                                      slot_bytes, stream);
-    if (rc != 0 || !gate || fused || T <= 0) return rc;
-    const size_t n = (size_t)T * Hq * D;
-    launch_pdl(k_qsa_gate_strided, dim3((unsigned)((n + 255) / 256)), dim3(256), 0,
-               (cudaStream_t)stream, (bf16 *)out, (const bf16 *)gate, T * Hq, D, gate_ld);
-    TY_CHECK(cudaGetLastError());
-    return 0;
-}
-
-extern "C" int ty_qsa_attention_gated(const void *q, const void *k, const void *v,
-                                      const int *out_idx, void *k_cache, void *v_cache,
-                                      const int *slot, const int *pos, int *kv_len, void *out,
-                                      int T, int S, int max_len, int Hq, int Hkv, int D, int W,
-                                      const void *gate, int gate_ld, void *stream) {
-    int fused = 0;
-    const int rc = qsa_attention_core(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out,
-                                      T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, &fused, KVQ_BF16,
-                                      0, stream);
+                                      slot_bytes, workspace, workspace_bytes, stream);
     if (rc != 0 || !gate || fused || T <= 0) return rc;
     const size_t n = (size_t)T * Hq * D;
     launch_pdl(k_qsa_gate_strided, dim3((unsigned)((n + 255) / 256)), dim3(256), 0,
@@ -2804,9 +2802,10 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
                                 const int *out_idx, void *k_cache, void *v_cache,
                                 const int *slot, const int *pos, int *kv_len, void *out,
                                 int T, int S, int max_len, int Hq, int Hkv, int D, int W,
-                                void *stream) {
-    return ty_qsa_attention_gated(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, T,
-                                  S, max_len, Hq, Hkv, D, W, nullptr, 0, stream);
+                                void *workspace, size_t workspace_bytes, void *stream) {
+    return ty_qsa_attention_gated_kv(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, T,
+                                     S, max_len, Hq, Hkv, D, W, nullptr, 0, KVQ_BF16, 0, workspace,
+                                     workspace_bytes, stream);
 }
 
 static int qsa_attention_core(const void *q, const void *k, const void *v,
@@ -2814,7 +2813,8 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
                               const int *slot, const int *pos, int *kv_len, void *out,
                               int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                               const void *gate, int gate_ld, int *fused, int kv_fmt,
-                              long long slot_bytes, void *stream) {
+                              long long slot_bytes, void *workspace, size_t workspace_bytes,
+                              void *stream) {
     *fused = 0;
     if (T <= 0) return 0;
     if (D > 256 || D % 32 != 0) return -1;
@@ -2858,7 +2858,7 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
         const void *tc_gate = qcopy ? nullptr : gate;
         const int rc = ty_qsa_attention_tc_kv(q, out_idx, k_cache, v_cache, slot, pos, out, T, S,
                                               max_len, Hq, Hkv, D, W, tc_gate, gate_ld, kv_fmt,
-                                              slot_bytes, stream, &ran);
+                                              slot_bytes, workspace, workspace_bytes, stream, &ran);
         if (rc != 0) return rc;
         if (ran && tc_gate) *fused = 1;
         if (qcopy) {
@@ -2924,8 +2924,8 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
     // wide.  Measured on D=256: 8 warps 404 ms, 4 warps 254 ms, 2 warps 309 ms
     // per 2048-token chunk.
     int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
-    if (const char *e = kv_fmt == KVQ_BF16 ? getenv("TENYAK_QSA_NWB") : nullptr) {
-        const int v = atoi(e);
+    if (kv_fmt == KVQ_BF16) {
+        const int v = qsa_nwb_override();
         if (v >= 1 && v <= qd && (qd % v) == 0) nwb = v;
     }
     const int threads = nwb * 32;
@@ -2959,8 +2959,9 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
     const size_t need = (size_t)T * Hkv * nchunks * stride * sizeof(float);
     float *ws = nullptr;
     if (nchunks > 1) {
-        ws = (float *)qsa_part_workspace(need);
-        if (!ws) { // scratch unavailable: fall back to one block per (query, kv head)
+        if (workspace && workspace_bytes >= need && need <= QSA_PART_BYTES) {
+            ws = (float *)workspace;
+        } else { // scratch unavailable: fall back to one block per (query, kv head)
             nchunks = 1;
             kpc = W;
         }
@@ -2995,31 +2996,6 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
         dim3 cgrid(T, Hkv * n_rep);
         launch_pdl(k_qsa_attn_comb2, dim3(cgrid), dim3(cthreads), 2 * nchunks * sizeof(float), (cudaStream_t)(st), ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
     }
-    TY_CHECK(cudaGetLastError());
-    return 0;
-}
-// ===========================================================================
-// 5. gate
-// ===========================================================================
-//
-//   out[t,h,d] = attn[t,h,d] * sigmoid(gate[t,h])
-
-__global__ void k_qsa_gate_mul(const bf16 *__restrict__ attn, const bf16 *__restrict__ gate,
-                                bf16 *__restrict__ out, int rows, int D) {
-    const int row = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int nthreads = blockDim.x;
-    const float g = 1.0f / (1.0f + expf(-to_f(gate[row])));
-    const bf16 *arow = attn + (size_t)row * D;
-    bf16 *orow = out + (size_t)row * D;
-    for (int d = tid; d < D; d += nthreads) orow[d] = to_b(to_f(arow[d]) * g);
-}
-
-extern "C" int ty_qsa_gate_mul(const void *attn, const void *gate, void *out, int T, int H,
-                               int D, void *stream) {
-    if (T <= 0 || H <= 0) return 0;
-    k_qsa_gate_mul<<<T * H, 256, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)attn, (const bf16 *)gate, (bf16 *)out, T * H, D);
     TY_CHECK(cudaGetLastError());
     return 0;
 }

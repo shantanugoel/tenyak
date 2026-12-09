@@ -135,6 +135,9 @@ pub struct EngineInfo {
 }
 
 /// Counters the HTTP layer reads without locking anything.
+/// Counters already exported on [`Metrics`] live there alone so `publish()`
+/// writes each counter once; fields here are `/health`-only counters and
+/// exact integer gauges.
 pub struct WorkerStats {
     pub steps: AtomicU64,
     pub rows: AtomicU64,
@@ -146,55 +149,30 @@ pub struct WorkerStats {
     /// request counts once there).
     pub waiting_choices: AtomicUsize,
     pub failed: AtomicU64,
-    /// Prefix cache: admissions that reused state, that did not, prompt
-    /// tokens reused and prompt tokens admitted.
+    /// Prefix cache `/health`-only counters (admissions, copied tokens, waits).
     pub prefix_hits: AtomicU64,
     pub prefix_misses: AtomicU64,
-    pub prefix_cached_tokens: AtomicU64,
-    pub prefix_prompt_tokens: AtomicU64,
-    /// Hits copied from another slot, the tokens they reused, and requests
-    /// that waited for a running prefill's cache point.
-    pub prefix_copies: AtomicU64,
     pub prefix_copied_tokens: AtomicU64,
     pub prefix_waits: AtomicU64,
-    /// Admissions that discarded cached state a slot held (a shallower
-    /// resume, a miss, an eviction) without the prefix store keeping it,
-    /// and the tokens that went with them.
-    pub prefix_discards: AtomicU64,
-    pub prefix_lost_tokens: AtomicU64,
     /// The longest any request waited for a slot, in microseconds.
     pub max_queue_us: AtomicU64,
-    /// The prefix store: hits and the tokens they reused (in the counts
-    /// above too), slots stored, entries evicted, dropped as superseded and
-    /// not stored for lack of room; bytes, entries and resume points held.
-    pub store_hits: AtomicU64,
-    pub store_tokens: AtomicU64,
-    pub store_saves: AtomicU64,
-    pub store_evictions: AtomicU64,
+    /// Prefix store `/health`-only counters and exact integer occupancy.
     pub store_superseded: AtomicU64,
     pub store_skipped: AtomicU64,
     pub store_used: AtomicU64,
     pub store_entries: AtomicU64,
     pub store_points: AtomicU64,
-    /// O_DIRECT disk spill tier counters and occupancy.
+    /// O_DIRECT disk spill `/health`-only counters and exact integer occupancy.
     pub store_disk_used: AtomicU64,
     pub store_disk_entries: AtomicU64,
     pub store_disk_points: AtomicU64,
-    pub store_disk_writes: AtomicU64,
-    pub store_disk_hits: AtomicU64,
-    pub store_disk_tokens: AtomicU64,
-    pub store_disk_evictions: AtomicU64,
     pub store_disk_expired: AtomicU64,
-    pub store_disk_corrupt: AtomicU64,
     pub store_disk_skipped: AtomicU64,
-    /// Pooled KV cache: bytes backed in all, and for running requests;
-    /// preemptions, idle slots evicted, requests ended for lack of room.
+    /// Pooled KV cache `/health`-only gauges and unfit count.
     pub kv_used: AtomicUsize,
     pub kv_running: AtomicUsize,
-    pub kv_preemptions: AtomicU64,
-    pub kv_evictions: AtomicU64,
     pub kv_unfit: AtomicU64,
-    /// What `/metrics` exports.
+    /// What `/metrics` exports (and what `/health` reads for shared counters).
     pub metrics: Metrics,
 }
 
@@ -210,18 +188,9 @@ impl WorkerStats {
             failed: AtomicU64::new(0),
             prefix_hits: AtomicU64::new(0),
             prefix_misses: AtomicU64::new(0),
-            prefix_cached_tokens: AtomicU64::new(0),
-            prefix_prompt_tokens: AtomicU64::new(0),
-            prefix_copies: AtomicU64::new(0),
             prefix_copied_tokens: AtomicU64::new(0),
             prefix_waits: AtomicU64::new(0),
-            prefix_discards: AtomicU64::new(0),
-            prefix_lost_tokens: AtomicU64::new(0),
             max_queue_us: AtomicU64::new(0),
-            store_hits: AtomicU64::new(0),
-            store_tokens: AtomicU64::new(0),
-            store_saves: AtomicU64::new(0),
-            store_evictions: AtomicU64::new(0),
             store_superseded: AtomicU64::new(0),
             store_skipped: AtomicU64::new(0),
             store_used: AtomicU64::new(0),
@@ -230,17 +199,10 @@ impl WorkerStats {
             store_disk_used: AtomicU64::new(0),
             store_disk_entries: AtomicU64::new(0),
             store_disk_points: AtomicU64::new(0),
-            store_disk_writes: AtomicU64::new(0),
-            store_disk_hits: AtomicU64::new(0),
-            store_disk_tokens: AtomicU64::new(0),
-            store_disk_evictions: AtomicU64::new(0),
             store_disk_expired: AtomicU64::new(0),
-            store_disk_corrupt: AtomicU64::new(0),
             store_disk_skipped: AtomicU64::new(0),
             kv_used: AtomicUsize::new(0),
             kv_running: AtomicUsize::new(0),
-            kv_preemptions: AtomicU64::new(0),
-            kv_evictions: AtomicU64::new(0),
             kv_unfit: AtomicU64::new(0),
             metrics: Metrics::new(max_len),
         }
@@ -392,7 +354,8 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         engine.enable_vision(patches)?;
     }
     if engine.enable_dflash_from_env()? {
-        eprintln!("[tenyak] DFlash2 drafter on (block {})", engine.dflash.as_ref().map_or(0, |d| d.block));
+        let caps = engine.drafter_caps();
+        eprintln!("[tenyak] {} drafter on (block {})", caps.name, caps.max_k + 1);
     }
     let mut info = EngineInfo {
         vocab: engine.cfg.vocab_size,
@@ -409,7 +372,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         kv_token_bytes: engine.kv_token_bytes(),
         kv_budget: engine.kv_budget(),
         kv_dtype: engine.kv_dtype(),
-        state_bytes: engine.state.device_bytes() + engine.mtp.as_ref().map_or(0, |m| m.state.device_bytes()),
+        state_bytes: engine.state_device_bytes(),
         kv_slot_max_bytes: engine.kv_fresh(engine.state.max_len),
     };
     let mut sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
@@ -731,8 +694,6 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
             stats.kv_used.store(used, Ordering::Relaxed);
             stats.kv_running.store(running, Ordering::Relaxed);
             let k = sched.kv_counts();
-            stats.kv_preemptions.store(k.preemptions, Ordering::Relaxed);
-            stats.kv_evictions.store(k.evictions, Ordering::Relaxed);
             stats.kv_unfit.store(k.unfit, Ordering::Relaxed);
             m.preemptions.store(k.preemptions, Ordering::Relaxed);
             m.kv_evictions.store(k.evictions, Ordering::Relaxed);
@@ -747,13 +708,8 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
         let p = pc.stats();
         stats.prefix_hits.store(p.hits, Ordering::Relaxed);
         stats.prefix_misses.store(p.misses, Ordering::Relaxed);
-        stats.prefix_cached_tokens.store(p.cached_tokens, Ordering::Relaxed);
-        stats.prefix_prompt_tokens.store(p.prompt_tokens, Ordering::Relaxed);
-        stats.prefix_copies.store(p.copies, Ordering::Relaxed);
         stats.prefix_copied_tokens.store(p.copied_tokens, Ordering::Relaxed);
         stats.prefix_waits.store(p.waits, Ordering::Relaxed);
-        stats.prefix_discards.store(p.discards, Ordering::Relaxed);
-        stats.prefix_lost_tokens.store(p.lost_tokens, Ordering::Relaxed);
         m.prefix_copies.store(p.copies, Ordering::Relaxed);
         m.prefix_discards.store(p.discards, Ordering::Relaxed);
         m.prefix_lost_tokens.store(p.lost_tokens, Ordering::Relaxed);
@@ -761,13 +717,9 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
         m.prefix_hits.store(p.cached_tokens, Ordering::Relaxed);
         let (held, cap) = pc.snapshots_held();
         m.snapshot_usage.set(if cap > 0 { held as f64 / cap as f64 } else { 0.0 });
-        stats.store_hits.store(p.store_hits, Ordering::Relaxed);
-        stats.store_tokens.store(p.store_tokens, Ordering::Relaxed);
         m.store_hits.store(p.store_hits, Ordering::Relaxed);
         m.store_tokens.store(p.store_tokens, Ordering::Relaxed);
         if let Some(s) = pc.store_stats() {
-            stats.store_saves.store(s.saves, Ordering::Relaxed);
-            stats.store_evictions.store(s.evictions, Ordering::Relaxed);
             stats.store_superseded.store(s.superseded, Ordering::Relaxed);
             stats.store_skipped.store(s.skipped, Ordering::Relaxed);
             stats.store_used.store(s.used_bytes, Ordering::Relaxed);
@@ -780,12 +732,7 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
             stats.store_disk_used.store(s.disk_used_bytes, Ordering::Relaxed);
             stats.store_disk_entries.store(s.disk_entries, Ordering::Relaxed);
             stats.store_disk_points.store(s.disk_points, Ordering::Relaxed);
-            stats.store_disk_writes.store(s.disk_writes, Ordering::Relaxed);
-            stats.store_disk_hits.store(s.disk_hits, Ordering::Relaxed);
-            stats.store_disk_tokens.store(s.disk_hit_tokens, Ordering::Relaxed);
-            stats.store_disk_evictions.store(s.disk_evictions, Ordering::Relaxed);
             stats.store_disk_expired.store(s.disk_expired, Ordering::Relaxed);
-            stats.store_disk_corrupt.store(s.disk_corrupt, Ordering::Relaxed);
             stats.store_disk_skipped.store(s.disk_skipped, Ordering::Relaxed);
             m.store_disk_hits.store(s.disk_hits, Ordering::Relaxed);
             m.store_disk_tokens.store(s.disk_hit_tokens, Ordering::Relaxed);

@@ -118,6 +118,9 @@ fn main() {
     let pos = up_i(&(0..t).map(|r| (p0 + r) as i32).collect::<Vec<_>>());
     let kvlen = up_i(&[p0 as i32]);
 
+    let ws_bytes = kernels::qsa_attention_workspace_bytes(t, 1, hq, hkv, d, w);
+    let attn_ws = DeviceBuf::new(ws_bytes.max(256)).unwrap();
+
     let run = |sel: &DeviceBuf, mode: &str, iters: usize| -> (Vec<f32>, f64) {
         std::env::set_var("TENYAK_QSA_ATTN", mode);
         let out = DeviceBuf::new(t * hq * d * 2).unwrap();
@@ -130,6 +133,7 @@ fn main() {
                 vr.as_ptr() as *const c_void, sel.as_ptr() as *const i32, kcd.as_ptr(),
                 vcd.as_ptr(), slot.as_ptr() as *const i32, pos.as_ptr() as *const i32,
                 kvlen.as_ptr() as *mut i32, out.as_ptr(), t, 1, max_len, hq, hkv, d, w,
+                attn_ws.as_ptr(), ws_bytes,
             )
             .unwrap();
             s.sync().unwrap();

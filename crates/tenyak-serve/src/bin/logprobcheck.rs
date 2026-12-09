@@ -433,7 +433,7 @@ fn main() {
     }
 
     // ---- speculation: logprobs bit-identical to plain decoding ------------------
-    let can_spec = dflash || engine.mtp.is_some();
+    let can_spec = dflash || engine.mtp().is_some();
     if !can_spec {
         println!("(no MTP head and no TENYAK_DFLASH: speculation not checked)");
     } else {

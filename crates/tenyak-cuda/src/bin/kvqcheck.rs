@@ -334,10 +334,13 @@ fn main() {
                     1 => (kbf.as_ptr(), vbf.as_ptr(), KvDtype::Bf16, 0),
                     _ => (korig.as_ptr(), vorig.as_ptr(), KvDtype::Bf16, 0),
                 };
+                let ws_bytes = kernels::qsa_attention_workspace_bytes(t, 2, hq, hkv, d, w);
+                let ws = DeviceBuf::new(ws_bytes.max(256)).unwrap();
                 kernels::qsa_attention_gated_kv(
                     &s, qrows, kr as *const c_void, vr as *const c_void, sel, kcache, vcache,
                     slot.as_ptr() as *const i32, pos.as_ptr() as *const i32, kl.as_ptr() as *mut i32,
                     out.as_ptr(), t, 2, max_len, hq, hkv, d, w, std::ptr::null(), 0, dt, sb,
+                    ws.as_ptr(), ws_bytes,
                 )
                 .unwrap();
                 s.sync().unwrap();

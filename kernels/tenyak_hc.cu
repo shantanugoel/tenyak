@@ -26,54 +26,30 @@
 // Every bf16 rounding point of the unfused path is kept; only fp32 summation
 // orders differ (mma vs cuBLAS, and the RMS reduction).
 
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 
 #define PDL_GROUP 64
 #include "tenyak_pdl.cuh"
-
-typedef __nv_bfloat16 bf16;
-
-#define TY_CHECK(expr)                                                       \
-    do {                                                                     \
-        cudaError_t _e = (expr);                                             \
-        if (_e != cudaSuccess) {                                             \
-            fprintf(stderr, "[tenyak] CUDA error %s at %s:%d: %s\n",         \
-                    #expr, __FILE__, __LINE__, cudaGetErrorString(_e));      \
-            return (int)_e;                                                  \
-        }                                                                    \
-    } while (0)
+#include "ty_common.cuh"
+#include "ty_mma.cuh"
 
 namespace {
 
-__device__ __forceinline__ float to_f(bf16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ bf16 to_b(float v) { return __float2bfloat16(v); }
+__device__ __forceinline__ float to_f(bf16 v) { return ty_to_f(v); }
+__device__ __forceinline__ bf16 to_b(float v) { return ty_to_b(v); }
 
 __device__ __forceinline__ void mma16816(float *d, const uint32_t *a, const uint32_t *b) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    ty_mma_m16n8k16_bf16(d, a, b[0], b[1]);
 }
 __device__ __forceinline__ void ldsm_x4(uint32_t *r, const void *addr) {
-    uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(addr));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(s));
+    ty_ldmatrix_x4(r[0], r[1], r[2], r[3], addr);
 }
 __device__ __forceinline__ void cp16(void *dst, const void *src, bool valid) {
-    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src),
-                 "r"(valid ? 16 : 0));
+    ty_cp_async_16(dst, src, valid);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
-}
+__device__ __forceinline__ void cp_commit() { ty_cp_async_commit(); }
+template <int N> __device__ __forceinline__ void cp_wait() { ty_cp_async_wait<N>(); }
 // [rows][64] bf16 tile: 8 chunks of 16 B per row, chunk ^= row & 7
 __device__ __forceinline__ int sw(int row, int chunk) {
     return row * 64 + ((chunk ^ (row & 7)) << 3);
@@ -883,9 +859,12 @@ extern "C" int ty_hc_fused(const void *x, const float *inv, const void *w_norm,
     TY_CHECK(cudaGetLastError());
     // N tiles per block (TENYAK_HC_NTB): more than one never measured faster
     const int ntiles = h / HU_BN, mtiles = (T + HU_BM - 1) / HU_BM;
-    int ntb = 1;
-    if (const char *e = getenv("TENYAK_HC_NTB")) ntb = atoi(e);
-    if (ntb < 1 || ntiles % ntb) ntb = 1;
+    static int ntb_cfg = -1;
+    if (ntb_cfg < 0) {
+        const char *e = getenv("TENYAK_HC_NTB");
+        ntb_cfg = e ? atoi(e) : 1;
+    }
+    int ntb = (ntb_cfg >= 1 && ntiles % ntb_cfg == 0) ? ntb_cfg : 1;
     dim3 g2(ntiles / ntb, mtiles);
     k_hc_up_mix<<<g2, HC_NT, HU_SMEM, st>>>((const bf16 *)low, (const bf16 *)w_up,
                                             (const bf16 *)x, inv, (const bf16 *)w_norm,

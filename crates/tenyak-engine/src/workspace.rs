@@ -79,7 +79,6 @@ pub struct Workspace {
 
     // output
     pub logits: DeviceBuf,
-    pub argmax_idx: DeviceBuf,
     /// bf16 `[logits_rows, hidden]` — the rows the head is applied to, gathered
     /// out of `mixed` by `row_idx`.
     pub logits_in: DeviceBuf,
@@ -187,7 +186,6 @@ impl Workspace {
             group_slot: b(t * 4, "group_slot")?,
 
             logits: b(bf(logits_rows, cfg.vocab_size), "logits")?,
-            argmax_idx: b(logits_rows * 4, "argmax_idx")?,
             logits_in: b(bf(logits_rows, h), "logits_in")?,
             row_idx: b(logits_rows * 4, "row_idx")?,
             logits_rows,
@@ -215,7 +213,7 @@ impl Workspace {
             &self.ple_key, &self.ple_val, &self.ple_gated, &self.ple_gated_n,
             &self.ple_conv_out, &self.token_ids, &self.positions, &self.rope_pos, &self.slots,
             &self.group_start, &self.group_slot,
-            &self.logits, &self.argmax_idx, &self.logits_in, &self.row_idx,
+            &self.logits, &self.logits_in, &self.row_idx,
         ]
         .iter()
         // Skip aliased views: `ple_conv_out` is a non-owning view of `ple_key`,

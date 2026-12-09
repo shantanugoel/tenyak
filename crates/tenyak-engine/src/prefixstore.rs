@@ -977,9 +977,7 @@ impl Store {
         e.in_slot |= pos == e.tokens.len();
         engine.state.seq_len[slot] = pos;
         engine.state.ngram_ctx[slot] = ngram_ctx;
-        if let Some(m) = engine.mtp.as_mut() {
-            m.rows[slot] = mtp_rows;
-        }
+        engine.drafter.set_head_rows(slot, mtp_rows);
         engine.prefix_cut(slot, pos);
         engine.mrope_spans[slot].clear();
         Ok(Restored { kind, head_next, calls, from_disk: false })
@@ -1397,8 +1395,8 @@ impl Engine {
         let mut v: Vec<(*mut c_void, usize, Part)> = Vec::new();
         v.extend(self.state.positional(slot, r, false).into_iter().map(|(p, n)| (p, n, Part::Kv)));
         v.extend(self.state.pooled_keys(slot, r).into_iter().map(|(p, n)| (p, n, Part::Idx)));
-        if let Some(m) = self.mtp.as_ref() {
-            v.extend(m.state.positional(slot, head_rows, true, true).into_iter().map(|(p, n)| (p, n, Part::Head)));
+        if let Some(bank) = self.drafter.qsa_bank() {
+            v.extend(bank.positional(slot, head_rows, true, true).into_iter().map(|(p, n)| (p, n, Part::Head)));
         }
         v
     }

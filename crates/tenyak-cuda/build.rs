@@ -57,20 +57,38 @@ fn main() {
     });
     println!("cargo:rerun-if-env-changed=TENYAK_KERNEL_FILES");
 
-    let mut objects = Vec::new();
-    let mut sources: Vec<PathBuf> = std::fs::read_dir(&kernel_dir)
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut headers: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&kernel_dir)
         .expect("kernels dir missing")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().map(|e| e == "cu").unwrap_or(false))
-        .filter(|p| match &pinned {
-            Some(list) => p
-                .file_name()
-                .map(|n| list.iter().any(|w| n == w.as_str()))
-                .unwrap_or(false),
-            None => true,
-        })
-        .collect();
+        .filter_map(|e| e.ok())
+    {
+        let p = entry.path();
+        match p.extension().and_then(|e| e.to_str()) {
+            Some("cu") => {
+                let keep = match &pinned {
+                    Some(list) => p
+                        .file_name()
+                        .map(|n| list.iter().any(|w| n == w.as_str()))
+                        .unwrap_or(false),
+                    None => true,
+                };
+                if keep {
+                    sources.push(p);
+                }
+            }
+            Some("cuh") | Some("h") | Some("hpp") => headers.push(p),
+            _ => {}
+        }
+    }
     sources.sort();
+    headers.sort();
+    for hdr in &headers {
+        println!("cargo:rerun-if-changed={}", hdr.display());
+    }
+    for src in &sources {
+        println!("cargo:rerun-if-changed={}", src.display());
+    }
 
     // TENYAK_NVCC_FLAGS: extra nvcc arguments (space separated), e.g.
     // "-DHS_RPB_DEF=3" for a tuning sweep without editing a kernel.
@@ -79,32 +97,54 @@ fn main() {
         .map(|v| v.split_whitespace().map(|s| s.to_string()).collect())
         .unwrap_or_default();
 
-    for src in &sources {
-        println!("cargo:rerun-if-changed={}", src.display());
-        let stem = src.file_stem().unwrap().to_string_lossy().to_string();
-        let obj = out_dir.join(format!("{stem}.o"));
-        let status = Command::new(nvcc())
-            .args([
-                "-std=c++17",
-                "-O3",
-                "--generate-line-info",
-                "-gencode",
-                "arch=compute_121,code=sm_121",
-                "-Xcompiler",
-                "-fPIC",
-                "-I",
-                cuda.join("include").to_str().unwrap(),
-                "-c",
-                src.to_str().unwrap(),
-                "-o",
-                obj.to_str().unwrap(),
-            ])
-            .args(&extra)
-            .status()
-            .expect("failed to launch nvcc");
-        assert!(status.success(), "nvcc failed on {}", src.display());
-        objects.push(obj);
-    }
+    let objects: Vec<PathBuf> = sources
+        .iter()
+        .map(|src| {
+            let stem = src.file_stem().unwrap().to_string_lossy();
+            out_dir.join(format!("{stem}.o"))
+        })
+        .collect();
+
+    let nvcc_bin = nvcc();
+    let cuda_inc = cuda.join("include");
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let jobs = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(sources.len().max(1));
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= sources.len() {
+                    break;
+                }
+                let src = &sources[idx];
+                let obj = &objects[idx];
+                let status = Command::new(&nvcc_bin)
+                    .args([
+                        "-std=c++17",
+                        "-O3",
+                        "--generate-line-info",
+                        "-gencode",
+                        "arch=compute_121,code=sm_121",
+                        "-Xcompiler",
+                        "-fPIC",
+                        "-I",
+                        cuda_inc.to_str().unwrap(),
+                        "-c",
+                        src.to_str().unwrap(),
+                        "-o",
+                        obj.to_str().unwrap(),
+                    ])
+                    .args(&extra)
+                    .status()
+                    .expect("failed to launch nvcc");
+                assert!(status.success(), "nvcc failed on {}", src.display());
+            });
+        }
+    });
 
     let archive = out_dir.join("libtenyak_kernels.a");
     let _ = std::fs::remove_file(&archive);

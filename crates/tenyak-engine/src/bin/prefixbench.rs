@@ -159,7 +159,7 @@ fn main() {
         sc.prefix_cache_mut().unwrap().set_record(true);
         let pc = sc.prefix_cache().unwrap();
         let e = sc.engine();
-        let state = e.state.device_bytes() + e.mtp.as_ref().map_or(0, |m| m.state.device_bytes());
+        let state = e.state_device_bytes();
         let mib = |b: usize| b as f64 / 1048576.0;
         println!(
             "{interleave} conversations on {slots} slots, {turns} turns: turn 1 {h} tokens, then +reply (up to {reply}) +{new}; \
