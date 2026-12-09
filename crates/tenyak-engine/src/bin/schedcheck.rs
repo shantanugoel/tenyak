@@ -967,6 +967,11 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
     }
 
     // ---- section 4: a deferred choice does not livelock on an empty engine ----
+    // 4a is the original case; 4b and 4c cover the two other ways `admit_forks`
+    // can be left with a choice it can never start (the `fork_fallback` on a
+    // budget lowered under the group, and the `[src, dst]` retry that evicts a
+    // sibling idle slot of the group).  Every loop below is hard-capped.
+    //
     // Section 2's budget (`2 * fit`) covers `grown`, so a deferred choice's
     // `kv_need(dst, pos + SPEC_MAX_K + 1)` always fits.  Ordinary admission
     // clamps its headroom check with `.min(budget)`, so with a budget in
@@ -1019,6 +1024,9 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
     if counts4.preemptions != 0 {
         bad4.push(format!("preemptions == {}", counts4.preemptions));
     }
+    if counts4.unfit != 0 {
+        bad4.push(format!("unfit == {}", counts4.unfit));
+    }
     for &id in &ids4 {
         match done4.iter().find(|(i, _)| *i == id) {
             Some((_, t)) if t.len() == 1 => {}
@@ -1043,8 +1051,204 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config) {
     }
     drop(sc4);
 
+    // ---- 4b: the budget was lowered under the group, so the prompt itself no
+    // longer fits: `admit_forks` must fall back instead of waiting forever ----
+    // `Scheduler::set_kv_budget` below drops the budget strictly under
+    // `kv_fresh(pos)`, the only quantity Trap 2 compares it with, so the
+    // waiting choice can never be forked.  Without `fork_fallback` the group
+    // would keep its `point` forever and `is_idle()` would never become true.
+    let mut engine4b = Engine::with_kv_options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16)
+        .expect("4b engine");
+    let fit4b = engine4b.kv_fresh(pos4);
+    assert!(fit4b > 0, "pos={pos4} must need a KV page (fit={fit4b})");
+    let budget4b = 2 * fit4b;
+    engine4b.set_kv_budget(budget4b).expect("4b budget");
+    assert!(!engine4b.kv_budget_shrunk(), "setting budget with no slots in use must not mark kv_budget_shrunk");
+    let mut sc4b = Scheduler::new(engine4b, 2048, 2048).expect("4b scheduler");
+    // `max_new_tokens` 1: the parent ends with the call that consumed its
+    // prompt, so nothing is live when the deferred choice is considered.
+    let ids4b = sc4b
+        .submit_n(inv_prompt(41, pos4), 1, Vec::new(), None, Vec::new(), no_eos_hooks(2))
+        .expect("4b submit_n");
+    let geometry4b = |sc: &Scheduler| sc.running() == 0 && sc.waiting() == 0 && sc.waiting_choices() == 1;
+    let mut setup4b = 0usize;
+    let mut steps4b = 0usize;
+    let mut violations4b: Vec<String> = Vec::new();
+    while !geometry4b(&sc4b) && setup4b < 64 {
+        sc4b.step().expect("4b setup step");
+        setup4b += 1;
+        geom(&sc4b, &format!("4b after setup step {setup4b}"));
+        if let Err(e) = sc4b.check_invariants() {
+            violations4b.push(format!("setup step {setup4b}: {e}"));
+        }
+    }
+    let mut bad4b: Vec<String> = Vec::new();
+    let reached4b = geometry4b(&sc4b);
+    if !reached4b {
+        bad4b.push(format!(
+            "the parent was never reaped with choice 1 still waiting after {setup4b} steps (running={}, waiting={}, waiting_choices={})",
+            sc4b.running(),
+            sc4b.waiting(),
+            sc4b.waiting_choices()
+        ));
+    }
+    // strictly below `kv_fresh(pos)`: Trap 2's comparison, and nothing else
+    if reached4b {
+        let lowered = fit4b / 2;
+        assert!(lowered > 0 && lowered < fit4b, "the lowered budget {lowered} must lie in (0, fit={fit4b})");
+        sc4b.engine_mut().set_kv_budget(lowered).expect("4b lowered budget");
+        while !sc4b.is_idle() && steps4b < 64 {
+            sc4b.step().expect("4b step");
+            steps4b += 1;
+            geom(&sc4b, &format!("4b after step {steps4b}"));
+            if let Err(e) = sc4b.check_invariants() {
+                violations4b.push(format!("step {steps4b}: {e}"));
+            }
+        }
+    }
+    let done4b = sc4b.take_finished();
+    if !sc4b.is_idle() {
+        bad4b.push(format!("still not idle after {steps4b} steps (admit_forks livelock)"));
+    }
+    if !sc4b.engine().kv_budget_shrunk() {
+        bad4b.push("kv_budget_shrunk is not set after lowering the budget under a live slot".to_string());
+    }
+    let counts4b = sc4b.kv_counts();
+    if counts4b.unfit != 1 {
+        bad4b.push(format!("unfit == {}, not 1", counts4b.unfit));
+    }
+    match done4b.iter().find(|(i, _)| *i == ids4b[0]) {
+        Some((_, t)) if t.len() == 1 => {}
+        Some((_, t)) => bad4b.push(format!("request {} finished with {} tokens, not 1", ids4b[0], t.len())),
+        None => bad4b.push(format!("request {} never finished", ids4b[0])),
+    }
+    match done4b.iter().find(|(i, _)| *i == ids4b[1]) {
+        Some((_, t)) if t.is_empty() => {}
+        Some((_, t)) => bad4b.push(format!("request {} finished with {} tokens, not 0", ids4b[1], t.len())),
+        None => bad4b.push(format!("request {} never finished", ids4b[1])),
+    }
+    if let Err(e) = sc4b.check_invariants() {
+        bad4b.push(format!("final check_invariants: {e}"));
+    }
+    for v in &violations4b {
+        bad4b.push(format!("invariant during the run: {v}"));
+    }
+    for b in &bad4b {
+        fail!("4b: {b}");
+    }
+    if bad4b.is_empty() {
+        println!(
+            "invariants: a lowered KV budget falls back instead of waiting forever: pos={pos4}, budget {:.1} -> {:.1} MiB, idle in {steps4b} steps, unfit=1 (ok)",
+            budget4b as f64 / 1048576.0,
+            (fit4b / 2) as f64 / 1048576.0
+        );
+    }
+    drop(sc4b);
+
+    // ---- 4c: both slots are free again but still hold the group's rows, so
+    // `kv_room` must evict the sibling idle slot (`[src, dst]`) to start ------
+    // No shrink here: the budget is exactly `fit + grown`, so the whole budget
+    // is mapped once the parent and choice 1 are reaped and `kv_free == 0`.
+    // `kv_room(need, &protect)` protects every slot of the group and can never
+    // succeed; only the `[src, dst]` retry (which may evict slot 1, whose rows
+    // choice 2 does not need) makes room.
+    let mut engine4c = Engine::with_kv_options(model_dir, 4096, 2, max_len4, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16)
+        .expect("4c engine");
+    let fit4c = engine4c.kv_fresh(pos4);
+    let grown4c = engine4c.kv_fresh(pos4 + SPEC_MAX_K + 1);
+    assert!(fit4c > 0 && grown4c > fit4c, "pos={pos4} must straddle a KV page boundary (fit={fit4c}, grown={grown4c})");
+    let budget4c = fit4c + grown4c;
+    assert!(
+        engine4c.kv_fresh(pos4 + SPEC_MAX_K + 1) <= budget4c,
+        "budget={budget4c} must cover the unclamped need so target == end (grown={grown4c})"
+    );
+    engine4c.set_kv_budget(budget4c).expect("4c budget");
+    assert!(!engine4c.kv_budget_shrunk(), "setting budget with no slots in use must not mark kv_budget_shrunk");
+    let mut sc4c = Scheduler::new(engine4c, 2048, 2048).expect("4c scheduler");
+    let ids4c = sc4c
+        .submit_n(inv_prompt(42, pos4), 2, Vec::new(), None, Vec::new(), no_eos_hooks(3))
+        .expect("4c submit_n");
+    let mut steps4c = 0usize;
+    let mut violations4c: Vec<String> = Vec::new();
+    let mut bad4c: Vec<String> = Vec::new();
+    // the prompt is consumed, choice 1 forks at once onto slot 1, choice 2 waits
+    for _ in 0..4 {
+        sc4c.step().expect("4c setup step");
+        steps4c += 1;
+        geom(&sc4c, &format!("4c after setup step {steps4c}"));
+        if let Err(e) = sc4c.check_invariants() {
+            violations4c.push(format!("setup step {steps4c}: {e}"));
+        }
+    }
+    if !(sc4c.running() == 2 && sc4c.waiting_choices() == 1) {
+        bad4c.push(format!(
+            "the geometry is not the intended one (running={}, waiting_choices={})",
+            sc4c.running(),
+            sc4c.waiting_choices()
+        ));
+    }
+    // the parent ends without growing slot 0, so slot 0 keeps exactly `fit`
+    sc4c.cancel(ids4c[0]);
+    sc4c.step().expect("4c reap step");
+    steps4c += 1;
+    geom(&sc4c, "4c after the reap step");
+    if let Err(e) = sc4c.check_invariants() {
+        violations4c.push(format!("reap step: {e}"));
+    }
+    let mut run4c = 0usize;
+    while !sc4c.is_idle() && run4c < 64 {
+        sc4c.step().expect("4c step");
+        run4c += 1;
+        steps4c += 1;
+        geom(&sc4c, &format!("4c after step {run4c}"));
+        if let Err(e) = sc4c.check_invariants() {
+            violations4c.push(format!("step {run4c}: {e}"));
+        }
+    }
+    let done4c = sc4c.take_finished();
+    if !sc4c.is_idle() {
+        bad4c.push(format!("still not idle after {run4c} steps (admit_forks livelock)"));
+    }
+    if sc4c.engine().kv_budget_shrunk() {
+        bad4c.push("kv_budget_shrunk is set".to_string());
+    }
+    let counts4c = sc4c.kv_counts();
+    if counts4c.evictions < 1 {
+        bad4c.push(format!("evictions == {}, not >= 1", counts4c.evictions));
+    }
+    if counts4c.preemptions != 0 {
+        bad4c.push(format!("preemptions == {}", counts4c.preemptions));
+    }
+    if counts4c.unfit != 0 {
+        bad4c.push(format!("unfit == {}", counts4c.unfit));
+    }
+    for &id in &ids4c[1..] {
+        match done4c.iter().find(|(i, _)| *i == id) {
+            Some((_, t)) if t.len() == 2 => {}
+            Some((_, t)) => bad4c.push(format!("request {id} finished with {} tokens, not 2", t.len())),
+            None => bad4c.push(format!("request {id} never finished")),
+        }
+    }
+    if let Err(e) = sc4c.check_invariants() {
+        bad4c.push(format!("final check_invariants: {e}"));
+    }
+    for v in &violations4c {
+        bad4c.push(format!("invariant during the run: {v}"));
+    }
+    for b in &bad4c {
+        fail!("4c: {b}");
+    }
+    if bad4c.is_empty() {
+        println!(
+            "invariants: a sibling idle slot is evicted to start a waiting choice: pos={pos4}, budget={:.1} MiB, idle in {steps4c} steps, {} evictions, 0 preemptions (ok)",
+            budget4c as f64 / 1048576.0,
+            counts4c.evictions
+        );
+    }
+    drop(sc4c);
+
     if fails == 0 {
-        println!("invariants: all 4 sections passed");
+        println!("invariants: all 6 sections passed");
         println!("schedcheck: PASS");
     } else {
         println!("schedcheck: FAIL");

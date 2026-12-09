@@ -267,7 +267,7 @@ where
 }
 
 /// `--slice-fault`: what a sliced expert promotion does when its mapping or
-/// its copy fails.  Two scenarios, each on a fresh store over the same
+/// its copy fails.  Three scenarios, each on a fresh store over the same
 /// fixture: the failure must come back to every later caller and must leave
 /// no mapping behind.
 fn run_slice_fault() {
@@ -438,6 +438,12 @@ fn run_slice_fault() {
         if mapped != 0 {
             fail(format!("copy-after-queue failure: {mapped} bytes stay mapped after the first call"));
         }
+        // `CopyAfterQueue` never disarms itself, so without this the second
+        // call would re-enter `promote_run` and fail identically even if a bug
+        // had reset the slice's state instead of marking it terminally failed.
+        // With the fault disarmed, a fast verbatim error can only come from the
+        // stored one.
+        store.set_promote_fault_for_test(PromoteFault::None);
         let s2 = Arc::clone(&store);
         let t1 = Instant::now();
         let r2 = within_2s("copy-after-queue failure, second call", move || s2.ensure_slices(id, &[0]));
