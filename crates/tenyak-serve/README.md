@@ -58,7 +58,7 @@ cargo test  --release -p tenyak-serve
 | `--max-max-tokens N` | none | above this a request is refused, not clamped |
 | `--max-conns N` | 64 | concurrent connections |
 | `--max-queue N` | none | at most N requests wait for a slot; more get 429 with `Retry-After: 1` (see "Queue, timeouts, shutdown") |
-| `--request-timeout S` | none | end a request S seconds after it arrived (queue + generation): a stream gets an error event, a non-streamed request a 504 |
+| `--request-timeout S` | none | end a request S seconds after slot admission (prefill + decode, excluding queue wait): a stream gets an error event, a non-streamed request a 504 |
 | `--shutdown-grace S` | 30 | on SIGTERM/SIGINT, running requests get up to S seconds to finish before they are cancelled |
 | `--cors-origin ORIGIN` | none | allow browser calls from `scheme://host[:port]`, or `*`; repeatable or comma-separated |
 | `--responses-store N` | 64 | `/v1/responses` keeps the last N responses in memory for `previous_response_id`; 0 keeps none |
@@ -316,16 +316,25 @@ open, since a tokenize request can make the server fetch and decode media.)
   having their media fetched are not counted.  Refusals are counted in
   `tenyak:request_rejected_total{reason="queue_full"}`; they never reached
   the engine, so they are not in `vllm:request_success_total`.
-* **`--request-timeout S`** (fractions allowed) counts from the moment the
-  HTTP layer received the request, so queueing, media fetching, prefill and
-  decoding all count.  The engine thread checks deadlines once per step,
-  cancels the request and frees its slot.  A stream then ends with
+* **`--request-timeout S`** (fractions allowed) starts when the request is
+  admitted to a slot, so prefill and decoding count against it while queue wait
+  and media fetching (`--media-timeout`) do not.  A request that waits `W`
+  seconds for a slot still gets the full `S` seconds of generation once
+  admitted; admission wait is bounded by `--max-queue` (429) and reported via
+  `timings.queue_ms` and `/health`'s `max_queue_ms`.  Note that a wall-clock
+  timeout bounds a load-dependent number of tokens (fewer tokens per second
+  when all slots are busy), whereas `max_tokens` is the load-independent token
+  bound; size `--request-timeout` as a generous safety ceiling above
+  legitimate multi-stream generations, and set any reverse proxy in front to
+  `proxy_buffering off` with a read timeout above it (e.g. nginx's 60 s
+  default kills long prefills).  The engine thread checks deadlines once per
+  step, cancels the request and frees its slot.  A stream then ends with
   `data: {"error": {"type": "timeout_error", "code": "request_timeout",
-  "message": "... (N tokens generated)"}}` and `data: [DONE]` (the usage
-  chunk in between with `stream_options.include_usage`); a non-streamed
-  request gets a `504` with the same error.  `/metrics` counts it as
-  `vllm:request_success_total{finished_reason="timeout"}`, its own label
-  (vLLM has no request timeout; dashboards that sum the counter count it).
+  "message": "... (N tokens generated)"}}` and `data: [DONE]` (no trailing
+  usage chunk); a non-streamed request gets a `504` with the same error.
+  `/metrics` counts it as `vllm:request_success_total{finished_reason="timeout"}`,
+  its own label (vLLM has no request timeout; dashboards that sum the counter
+  count it).
 * **Graceful shutdown.** On the first `SIGTERM` or `SIGINT` the server stops
   taking generation requests (they get `503` with `Retry-After: 5`, counted
   as `tenyak:request_rejected_total{reason="draining"}`), `/health` answers
@@ -765,7 +774,8 @@ completions endpoints' `prompt_tokens` under tools and thinking options),
 `--max-queue` (a 429 while `/health` and `/metrics` show the queue full;
 control: without it the same requests queue), `--request-timeout` (a stream
 ends with the error event, a non-streamed request with a 504, the slot comes
-back; a request past its deadline in the queue never takes one; control:
+back; a request queued longer than `--request-timeout` is not timed out in the
+queue and gets its full generation budget once admitted; control:
 without it the request runs on), `SIGTERM` with three requests in flight (one
 finishes, a stream ends with `finish_reason: "abort"` and `[DONE]` at the
 grace, a non-streamed one gets 503, new ones 503, `/health` draining, exit 0;

@@ -102,9 +102,10 @@ fn usage() -> ! {
   --max-conns N             concurrent connections (default 64)
   --max-queue N             at most N requests wait for a slot; more get 429
                             with Retry-After (default: no bound)
-  --request-timeout S       end a request S seconds after it arrived (queue +
-                            generation): a stream ends with an error event, a
-                            non-streamed request gets 504 (default: none)
+  --request-timeout S       end a request S seconds after it takes a slot
+                            (prefill + decode, excluding queue wait): a stream
+                            ends with an error event, a non-streamed request
+                            gets 504 (default: none)
   --shutdown-grace S        on SIGTERM/SIGINT, let running requests finish for
                             up to S seconds, then cancel them (default 30); a
                             second signal exits at once

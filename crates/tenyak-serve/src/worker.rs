@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -89,8 +89,9 @@ pub struct EngineConfig {
     /// At most this many requests wait for a slot; more are refused
     /// (`SubmitError::QueueFull`).  `None`: no bound.
     pub max_queue: Option<usize>,
-    /// A request still unfinished this long after it arrived (queue plus
-    /// generation) is cancelled and ends with `Finish::Timeout`.
+    /// A request still unfinished this long after it is admitted to a slot
+    /// (prefill plus decode, excluding queue wait) is cancelled and ends with
+    /// `Finish::Timeout`.
     pub request_timeout: Option<Duration>,
 }
 
@@ -228,10 +229,13 @@ struct Active {
     ended: Arc<EndedBy>,
     /// When its last token-emitting step ended (inter-token latency).
     last_emit: Option<Instant>,
-    /// When it reached the engine thread, and when `--request-timeout`
-    /// ends it.
+    /// When it reached the engine thread, when it first took a slot (shared
+    /// across all choices of `n > 1` so `--request-timeout` starts at
+    /// admission and applies to every choice together), and whether the server
+    /// has already triggered an end for it.
     submitted: Instant,
-    deadline: Option<Instant>,
+    admitted: Arc<OnceLock<Instant>>,
+    ended_by_server: bool,
 }
 
 /// A handle to the engine thread.  Dropping it stops the thread.
@@ -519,16 +523,19 @@ impl Worker {
                     }
                 }
                 let events = req.events.clone();
-                // one for every choice: the worker ends them together
+                // one for every choice: the worker ends them together and
+                // shares one admission timestamp for `--request-timeout`
                 let ended = Arc::new(EndedBy::default());
+                let admitted = Arc::new(OnceLock::new());
                 let mut grammar = req.grammar.take();
-                let deadline = self.timeout.map(|t| req.arrived + t);
                 let n = req.n.max(1);
                 let mut hooks: Vec<Option<Box<dyn tenyak_engine::scheduler::RequestHooks>>> = Vec::with_capacity(n);
                 for i in 0..n {
                     // each choice walks the grammar on its own
                     let g = if i + 1 < n { grammar.as_ref().map(|m| m.deep_clone()) } else { grammar.take() };
-                    let h = ServeHooks::choice(self.tok.clone(), &req, stats.clone(), ended.clone(), i).with_grammar(g);
+                    let h = ServeHooks::choice(self.tok.clone(), &req, stats.clone(), ended.clone(), i)
+                        .with_grammar(g)
+                        .with_admitted(admitted.clone());
                     hooks.push(Some(Box::new(h)));
                 }
                 let outcome =
@@ -538,7 +545,16 @@ impl Worker {
                         let request = ids[0];
                         let now = Instant::now();
                         for (index, id) in ids.into_iter().enumerate() {
-                            let a = Active { request, index, events: events.clone(), ended: ended.clone(), last_emit: None, submitted: now, deadline };
+                            let a = Active {
+                                request,
+                                index,
+                                events: events.clone(),
+                                ended: ended.clone(),
+                                last_emit: None,
+                                submitted: now,
+                                admitted: admitted.clone(),
+                                ended_by_server: false,
+                            };
                             self.active.insert(id, a);
                         }
                         let _ = reply.send(Ok(request));
@@ -590,13 +606,16 @@ impl Worker {
         ids
     }
 
-    /// End the requests whose `--request-timeout` has run out.
+    /// End the requests whose `--request-timeout` has run out since admission.
     fn expire(&mut self, sched: &mut Scheduler) {
+        let Some(timeout) = self.timeout else {
+            return;
+        };
         let now = Instant::now();
         let due: Vec<u64> = self
             .active
             .iter()
-            .filter(|(_, a)| a.deadline.is_some_and(|d| now >= d))
+            .filter(|(_, a)| is_timed_out(a.admitted.get().copied(), now, timeout, a.ended_by_server))
             .map(|(&id, _)| id)
             .collect();
         for id in due {
@@ -611,8 +630,11 @@ impl Worker {
         let Some(a) = self.active.get_mut(&id) else {
             return;
         };
+        if a.ended_by_server {
+            return;
+        }
         // once is enough: the scheduler reaps it at the next step
-        a.deadline = None;
+        a.ended_by_server = true;
         a.ended.set(why);
         let (finish, outcome) = match why {
             ServerEnd::Timeout => (Finish::Timeout, Outcome::Timeout),
@@ -629,6 +651,14 @@ impl Worker {
             let _ = a.events.send(GenEvent::ended_in_queue(a.index, finish, queue_ms));
         }
     }
+}
+
+/// Whether an active request has exceeded `--request-timeout`.
+///
+/// The clock starts at slot admission (`admitted = Some(t)`), so time spent
+/// waiting in the queue never consumes the generation budget.
+pub(crate) fn is_timed_out(admitted: Option<Instant>, now: Instant, timeout: Duration, already_ended: bool) -> bool {
+    !already_ended && admitted.is_some_and(|t| now.saturating_duration_since(t) >= timeout)
 }
 
 /// Whether a new request must be refused with `QueueFull`, and the number of
@@ -814,5 +844,20 @@ mod tests {
 
         let msg = SubmitError::QueueFull { waiting: 2, limit }.to_string();
         assert!(msg.contains("(2 waiting, --max-queue 2)"), "{msg}");
+    }
+
+    #[test]
+    fn request_timeout_starts_at_admission() {
+        let t0 = Instant::now();
+        let timeout = Duration::from_secs(2);
+        // Queued (not yet admitted): never expires regardless of wait duration.
+        assert!(!is_timed_out(None, t0 + Duration::from_secs(100), timeout, false));
+        // Admitted after waiting W = 5 s: gets the full 2 s budget from t0 + 5 s.
+        let admitted = Some(t0 + Duration::from_secs(5));
+        assert!(!is_timed_out(admitted, t0 + Duration::from_secs(5), timeout, false));
+        assert!(!is_timed_out(admitted, t0 + Duration::from_secs(6) + Duration::from_millis(999), timeout, false));
+        assert!(is_timed_out(admitted, t0 + Duration::from_secs(7), timeout, false));
+        // Already ended by server: does not re-trigger while awaiting reap.
+        assert!(!is_timed_out(admitted, t0 + Duration::from_secs(10), timeout, true));
     }
 }

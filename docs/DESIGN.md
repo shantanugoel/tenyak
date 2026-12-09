@@ -598,11 +598,13 @@ matcher over the committed token.
   cancel between steps. A submit is refused (429) when the requests queued
   for a slot, this one included, would exceed the free slots plus the limit;
   the count is `Scheduler::waiting()`, the same number `/health` and
-  `vllm:num_requests_waiting` show. Deadlines (arrival at the HTTP layer +
-  the timeout) are checked once per scheduler step; an expired request is
-  cancelled, its hooks see the reason (`EndedBy`) when it is reaped and end
-  it with `Finish::Timeout`, and one still queued is answered on the spot.
-  Neither costs anything when its flag is unset.
+  `vllm:num_requests_waiting` show. Deadlines (slot admission + the timeout,
+  stamped once in `ServeHooks::on_admit` and shared across all `n` choices so
+  queue wait does not consume the generation budget) are checked once per
+  scheduler step; an expired request is cancelled, its hooks see the reason
+  (`EndedBy`) when it is reaped and end it with `Finish::Timeout`, and any
+  still-queued choice (or any queued request ended by shutdown) is answered on
+  the spot.  Neither costs anything when its flag is unset.
 * **Signals.** `main` blocks SIGTERM and SIGINT before any thread exists, so
   every thread inherits the mask, and one thread takes them with `sigwait`:
   no async-signal-safety constraints, and the shutdown is ordinary code.

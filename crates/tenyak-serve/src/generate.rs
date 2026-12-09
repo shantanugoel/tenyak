@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use tenyak_engine::forward::ImageInput;
@@ -387,6 +387,10 @@ pub struct ServeHooks {
     /// Set by the worker when it ends this request (a failed step, a
     /// timeout, a shutdown).
     ended: Arc<EndedBy>,
+    /// Shared across all choices of a request; stamped once when the request
+    /// is first admitted to a slot so `--request-timeout` counts generation
+    /// (prefill + decode) rather than queue wait.
+    admitted_at: Option<Arc<OnceLock<Instant>>>,
     arrived: Instant,
     submitted: Instant,
     admitted: Option<Instant>,
@@ -461,6 +465,7 @@ impl ServeHooks {
             index,
             stats,
             ended,
+            admitted_at: None,
             arrived: req.arrived,
             submitted: Instant::now(),
             admitted: None,
@@ -501,6 +506,13 @@ impl ServeHooks {
     /// its masks.
     pub fn with_grammar(mut self, grammar: Option<llguidance::Matcher>) -> Self {
         self.constraint = grammar.map(Constraint::new);
+        self
+    }
+
+    /// Record the first admission instant in `admitted`, shared across all
+    /// choices of a request so `--request-timeout` starts at dequeue.
+    pub fn with_admitted(mut self, admitted: Arc<OnceLock<Instant>>) -> Self {
+        self.admitted_at = Some(admitted);
         self
     }
 
@@ -772,6 +784,9 @@ impl RequestHooks for ServeHooks {
         self.cached_tokens = cached_tokens;
         let now = Instant::now();
         self.admitted = Some(now);
+        if let Some(slot) = &self.admitted_at {
+            let _ = slot.set(now);
+        }
         // only choice 0 waited for a slot; a later choice starts when the
         // first one's prompt is consumed (`Scheduler::submit_n`)
         if self.index == 0 {

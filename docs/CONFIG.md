@@ -83,7 +83,7 @@ prints the plan).
 | `--max-max-tokens N` | none | upper bound on `max_tokens` |
 | `--max-conns N` | 64 | concurrent connections |
 | `--max-queue N` | unbounded | requests allowed to wait for a slot; more get 429 + `Retry-After` |
-| `--request-timeout S` | none | end a request S s after it arrived (stream: error event; otherwise 504) |
+| `--request-timeout S` | none | end a request S s after slot admission, excluding queue wait (stream: error event; otherwise 504) |
 | `--shutdown-grace S` | 30 | on SIGTERM/SIGINT, let running requests finish for S s, then cancel |
 | `--responses-store N` | 64 | `/v1/responses` kept in memory for `previous_response_id` |
 | `--logprobs-mode M` | `raw` | `raw`: the model's distribution; `processed`: after bias, penalties, grammar and temperature |
@@ -94,9 +94,11 @@ went, in `timings`: `intake_ms` (arrival to the engine thread), `queue_ms`
 (to a slot), `prompt_ms` (to the first token) and `predicted_ms` (to the
 last); `/health` has the queue depth and `max_queue_ms`, the longest wait
 since start. A proxy that records only token counts and rates (llama-swap's
-Activity store) shows the wait as unattributed time; bound it with
-`--max-queue` / `--request-timeout`, and shorten it with more `--slots` or
-with faster decode under load (`TENYAK_DECODE_STEPS`).
+Activity store) shows the wait as unattributed time; bound queue depth with
+`--max-queue` (429) and per-slot generation time with `--request-timeout`
+(which starts at slot admission, not arrival, and acts as a wall-clock ceiling
+on a load-dependent token budget alongside `max_tokens`), and shorten waits
+with more `--slots` or with faster decode under load (`TENYAK_DECODE_STEPS`).
 
 ## Sampling and thinking defaults
 

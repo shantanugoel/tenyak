@@ -1870,14 +1870,14 @@ def kill_server(proc):
 
 def run_robustness(args):
     for label, fn in [("queue", run_queue), ("queue-control", run_queue_control), ("timeout", run_timeout),
-                      ("timeout-queued", run_timeout_queued), ("shutdown", run_shutdown),
+                      ("timeout-queue-wait", run_timeout_queue_wait), ("shutdown", run_shutdown),
                       ("shutdown-twice", run_shutdown_twice), ("cors-any", run_cors_any), ("n", run_n_robust),
                       ("clamp", run_clamp), ("store", run_store), ("store-off", run_store_off)]:
         extra = {"queue": ["--slots", "1", "--max-queue", "1",
                            "--cors-origin", "http://ok.example,http://two.example", "--cors-origin", "http://three.example"],
                  "queue-control": ["--slots", "1"],
                  "timeout": ["--slots", "1", "--request-timeout", "2"],
-                 "timeout-queued": ["--slots", "1", "--request-timeout", "0.000001"],
+                 "timeout-queue-wait": ["--slots", "1", "--request-timeout", "2"],
                  "shutdown": ["--slots", "5", "--shutdown-grace", "5"],
                  "shutdown-twice": ["--slots", "1", "--shutdown-grace", "30"],
                  "cors-any": ["--slots", "1", "--cors-origin", "*"],
@@ -2176,21 +2176,45 @@ def run_timeout(base, proc):
           st == 200 and err_at is not None and not usage_after, f"{len(ch)} chunks, error at {err_at}")
 
 
-def run_timeout_queued(base, proc):
-    """--request-timeout 1 µs: every request is past its deadline when it
-    reaches the engine thread, so it ends while still queued (the path a slow
-    media fetch takes) without ever taking a slot."""
-    s = Stream(base, "/v1/completions", {"prompt": "hi", "max_tokens": 4})
-    s.ended.wait(10)
-    errs = s.errors()
-    check("timeout in the queue: a stream gets only the error event (0 tokens) and [DONE]",
-          s.status == 200 and len(errs) == 1 and errs[0].get("code") == "request_timeout" and "(0 tokens" in errs[0]["message"]
-          and s.done and not any(e.get("choices") for e in s.events), json.dumps(s.events)[:300])
-    st, _, r = raw(base, "POST", "/v1/completions", {"prompt": "hi", "max_tokens": 4})
-    h = health(base)[1]
-    check("timeout in the queue: 504, and the engine never stepped",
-          st == 504 and h["steps"] == 0 and h["active_requests"] == 0
-          and metric(base, "vllm:request_success_total", finished_reason="timeout") == 2, f"{st} steps {h['steps']}")
+def run_timeout_queue_wait(base, proc):
+    """Issue #47: --request-timeout 2 starts at slot admission, not arrival.
+    Two 2 s blockers keep the single slot busy for ~4 s (> timeout): a short
+    request queued behind them still finishes 200, and a long stream queued
+    behind them still gets the full 2 s generation budget once admitted."""
+    a1 = Stream(base, "/v1/completions", LONG)
+    check("timeout queue-wait: first blocker holds the slot", a1.status == 200 and running(base, 1), str(a1.status))
+    a2 = Stream(base, "/v1/completions", LONG)
+    wait_until(lambda: health(base)[1].get("waiting_requests") == 1, 10)
+    short_res = {}
+    t_short = time.time()
+    t = threading.Thread(target=lambda: short_res.update(
+        r=call(base, "/v1/completions", {"prompt": "hi", "max_tokens": 4, **FORCE_A}),
+        done=time.time(),
+    ))
+    t.start()
+    wait_until(lambda: health(base)[1].get("waiting_requests") == 2, 10)
+    long_q = Stream(base, "/v1/completions", LONG)
+    wait_until(lambda: health(base)[1].get("waiting_requests") == 3, 10)
+    t.join(20)
+    a1.ended.wait(10)
+    a2.ended.wait(10)
+    long_q.ended.wait(15)
+    st_s, r_s = short_res.get("r", (0, {}))
+    short_done = short_res.get("done", t_short)
+    short_wall = short_done - t_short
+    short_q_ms = r_s.get("timings", {}).get("queue_ms", 0.0) if isinstance(r_s, dict) else 0.0
+    check("timeout queue-wait: a request queued longer than --request-timeout still succeeds once admitted",
+          st_s == 200 and r_s["usage"]["completion_tokens"] == 4 and short_q_ms >= 3000.0 and short_wall >= 3.0,
+          f"status {st_s}, queue_ms {short_q_ms:.0f}, wall {short_wall:.2f} s")
+    long_end = long_q.end_time or time.time()
+    long_wall = long_end - long_q.t0
+    long_post_admit = long_end - short_done
+    long_errs = long_q.errors()
+    # long_q waited ~4 s behind a1+a2+short, then got its full 2 s generation budget (~6 s total)
+    check("timeout queue-wait: a long stream queued behind blockers gets the full 2 s generation budget",
+          long_q.status == 200 and len(long_errs) == 1 and long_errs[0].get("code") == "request_timeout"
+          and generated(long_errs[0]) > 100 and long_q.done and long_wall >= 5.0 and long_post_admit >= 1.8,
+          f"errors {long_errs}, done {long_q.done}, wall {long_wall:.2f} s, post_admit {long_post_admit:.2f} s")
 
 
 def run_shutdown(base, proc):
