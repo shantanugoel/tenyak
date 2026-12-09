@@ -2,8 +2,9 @@
 
 Read this before touching anything. It is the shared context for every agent
 working in this repo, including delegated ones. `docs/BACKLOG.md` has the
-item list and the verified baseline; `docs/BENCH.md` has measured numbers;
-`docs/DESIGN.md` has the model architecture.
+item list; `docs/DEVELOPING.md` has the gate and the verified bar;
+`docs/BENCH.md` has measured numbers; `docs/DESIGN.md` has the model
+architecture.
 
 ## What this is
 
@@ -108,7 +109,7 @@ ln -sfn <main checkout>/tmp tmp
   parent checkout. Add explicit paths.
 * **Never edit a running bash script.** Bash reads a script incrementally by
   byte offset, so rewriting one that is executing makes it run garbage from the
-  new text. This silently corrupted a `tools/gate` run. Write a new file, or
+  new text. This silently corrupted an earlier bash runner. Write a new file, or
   wait for the run to finish.
 * **Do not install `torchvision` into `refdata/venv-oracle`.** The checkpoint's
   `preprocessor_config.json` names `Qwen2VLImageProcessorFast`, but the oracle

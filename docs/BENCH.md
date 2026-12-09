@@ -130,7 +130,7 @@ experts (note `k=8`, so the base is `248/256`, not `255/256`): 41.10 GB routed
 i.e. **409.9 GB/s — 1.74x the 235 GB/s read roof**, so the real read set must be
 smaller than uniform predicts.
 
-**Resolved by #44** (the measurement below): the router touches **56.1 distinct
+**Resolved by #44**: the router touches **56.1 distinct
 experts/layer** on `ctxbench`'s windows of one prompt and **64.0** on independent
 prompts, not 163. That puts the stage at 14.1 GB / 100.871 ms = **140 GB/s, 60%
 of the roof** — a legitimate inefficiency, not an impossibility. It is mostly
