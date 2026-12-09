@@ -253,7 +253,6 @@ accept lengths came out ~1 token/step too high.
 | `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` | 64 | rows per thread before the n-gram gather fans out. 64 means a decode token's 16 rows gather on one thread; set 8 for a workload whose table genuinely does not fit in page cache |
 | `TENYAK_MOE_NARROW_MAX_T` | 255 | largest T on the narrow (BM=16) MoE tile. Set 8 to restore the old behaviour for A/B. Measured **+1.4%** at B=32 |
 | `TENYAK_LOGITS_THREADS` | 1 | threads used to widen the pinned bf16 logits staging to f32. Widening in parallel measured as noise, so 1 is the default |
-| `TENYAK_QSA_TIE_COUNT` | off | `1` counts rows where more groups tie at the indexer threshold than the tie-break takes (`n_eq > need`). Diagnostic for #33; ~0.01–0.02% of rows |
 | `TENYAK_KV_DTYPE` | bf16 | KV cache format for benches and checks: `bf16`, `fp8` or `nvfp4`. The server's equivalent is `--kv-cache-dtype` |
 | `TENYAK_MTP_DRAFT_VOCAB` | per-request | force the draft `lm_head` column count |
 | `TENYAK_DFLASH=<dir>` | off | load the DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`); speculative steps then draft with it instead of the MTP head |

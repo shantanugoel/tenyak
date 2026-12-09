@@ -200,7 +200,6 @@ extern "C" {
         rotary_dim: c_int,
         stream: *mut c_void,
     ) -> c_int;
-    fn ty_qsa_tie_stats(out: *mut u64) -> c_int;
     fn ty_qsa_indexer_workspace(t: c_int, s: c_int, max_groups: c_int, bytes: *mut usize) -> c_int;
     fn ty_qsa_indexer(
         qk_raw: *const c_void,
@@ -1027,10 +1026,4 @@ pub fn skinny_gemm(
 ) -> CudaResult<()> {
     let rc = unsafe { ty_skinny_gemm(x, w, y, m as c_int, n as c_int, k as c_int, s.as_ptr()) };
     if rc == 0 { Ok(()) } else if rc > 0 { Err(-1) } else { Err(-rc) }
-}
-
-/// Verification-only: `[queries, queries where ties reach k, ties selected, 0]`.
-pub fn qsa_tie_stats(out: &mut [u64; 4]) -> CudaResult<()> {
-    let rc = unsafe { ty_qsa_tie_stats(out.as_mut_ptr()) };
-    if rc == 0 { Ok(()) } else { Err(rc) }
 }

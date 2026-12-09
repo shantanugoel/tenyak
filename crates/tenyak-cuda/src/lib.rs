@@ -49,14 +49,6 @@ extern "C" {
     fn ty_stream_sync(s: *mut c_void) -> c_int;
     fn ty_device_sync() -> c_int;
 
-    fn ty_add_f32(
-        a: *const f32,
-        b: *const f32,
-        c: *mut f32,
-        n: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
-
     fn ty_lt_create(workspace_mb: usize) -> *mut LtHandle;
     fn ty_lt_destroy(lt: *mut LtHandle);
     fn ty_lt_gemm_bf16(
@@ -464,22 +456,6 @@ pub fn legacy_sync() -> CudaResult<()> {
 
 pub fn device_sync() -> CudaResult<()> {
     let rc = unsafe { ty_device_sync() };
-    if rc != 0 {
-        return Err(rc);
-    }
-    Ok(())
-}
-
-pub fn add_f32(a: &DeviceBuf, b: &DeviceBuf, c: &DeviceBuf, n: usize, s: &Stream) -> CudaResult<()> {
-    let rc = unsafe {
-        ty_add_f32(
-            a.as_ptr() as *const f32,
-            b.as_ptr() as *const f32,
-            c.as_ptr() as *mut f32,
-            n as c_int,
-            s.as_ptr(),
-        )
-    };
     if rc != 0 {
         return Err(rc);
     }

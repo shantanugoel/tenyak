@@ -312,20 +312,6 @@ extern "C" int ty_sum_f32(const float *x, float *out, size_t n, void *stream) {
     return 0;
 }
 
-__global__ void k_add_f32(const float *a, const float *b, float *c, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) c[i] = a[i] + b[i];
-}
-
-extern "C" int ty_add_f32(const float *a, const float *b, float *c, int n,
-                          void *stream) {
-    int threads = 256;
-    int blocks = (n + threads - 1) / threads;
-    k_add_f32<<<blocks, threads, 0, (cudaStream_t)stream>>>(a, b, c, n);
-    TY_CHECK(cudaGetLastError());
-    return 0;
-}
-
 // ------------------------------------------------------------------ cuBLASLt
 
 // A resolved plan for one GEMM shape.  Kept inside TyLt rather than in a
