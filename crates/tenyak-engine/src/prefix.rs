@@ -1539,19 +1539,44 @@ impl PrefixCache {
     /// Verification only: break one prefix-cache invariant (see
     /// [`PrefixCorrupt`]) and hand back the token that undoes it.  Fails
     /// without touching anything when the state it needs is not there.
+    ///
+    /// Every arm first refuses unless the invariant it is about to break
+    /// currently holds, so a second call made without the first undo returns
+    /// `Err` instead of capturing an already-corrupted value in its token.
     #[doc(hidden)]
     pub fn corrupt_for_test(&mut self, engine: &Engine, c: PrefixCorrupt) -> Result<PrefixUndo, String> {
         let slots = self.entries.len();
         match c {
-            PrefixCorrupt::EntriesPerSlot => match self.entries.pop() {
-                Some(e) => Ok(PrefixUndo(PrefixUndoInner::EntriesPopped(e))),
-                None => Err("prefix/entries-per-slot: there are no entries".into()),
-            },
-            PrefixCorrupt::SnapPoolConserved => match self.free.pop() {
-                Some(seg) => Ok(PrefixUndo(PrefixUndoInner::FreePopped(seg))),
-                None => Err("prefix/snap-pool-conserved: the free list is empty".into()),
-            },
+            PrefixCorrupt::EntriesPerSlot => {
+                // the invariant itself: one entry per engine slot
+                if slots != engine.state.slots {
+                    return Err(format!("prefix/entries-per-slot: {slots} entries for {} slots", engine.state.slots));
+                }
+                match self.entries.pop() {
+                    Some(e) => Ok(PrefixUndo(PrefixUndoInner::EntriesPopped(e))),
+                    None => Err("prefix/entries-per-slot: there are no entries".into()),
+                }
+            }
+            PrefixCorrupt::SnapPoolConserved => {
+                // the invariant itself: every pool segment is held or free
+                if self.snaps.len() + self.free.len() != self.bufs.len() {
+                    return Err(format!(
+                        "prefix/snap-pool-conserved: the pool already holds {} snapshots + {} free for {} segments",
+                        self.snaps.len(),
+                        self.free.len(),
+                        self.bufs.len()
+                    ));
+                }
+                match self.free.pop() {
+                    Some(seg) => Ok(PrefixUndo(PrefixUndoInner::FreePopped(seg))),
+                    None => Err("prefix/snap-pool-conserved: the free list is empty".into()),
+                }
+            }
             PrefixCorrupt::SnapHasHolder => {
+                // the invariant itself: every snapshot has a holder
+                if self.snaps.iter().any(|s| !s.holders.iter().any(|&h| h)) {
+                    return Err("prefix/snap-has-holder: a snapshot already has no holder".into());
+                }
                 let Some(s) = self.snaps.first() else {
                     return Err("prefix/snap-has-holder: no snapshot is held".into());
                 };
@@ -1562,6 +1587,10 @@ impl PrefixCache {
                 Ok(PrefixUndo(PrefixUndoInner::Holders(0, old)))
             }
             PrefixCorrupt::SnapHoldersSized => {
+                // the invariant itself: every snapshot has one flag per slot
+                if self.snaps.iter().any(|s| s.holders.len() != slots) {
+                    return Err(format!("prefix/snap-holders-sized: a snapshot already has a holder count other than {slots}"));
+                }
                 let Some(s) = self.snaps.first() else {
                     return Err("prefix/snap-holders-sized: no snapshot is held".into());
                 };
@@ -1573,6 +1602,18 @@ impl PrefixCache {
                 Ok(PrefixUndo(PrefixUndoInner::Holders(0, old)))
             }
             PrefixCorrupt::SnapWithinTokens => {
+                // the invariant itself: a slot's snapshot is within its tokens
+                for s in &self.snaps {
+                    for (x, &held) in s.holders.iter().enumerate() {
+                        if held && x < self.entries.len() && s.pos > self.entries[x].tokens.len() {
+                            return Err(format!(
+                                "prefix/snap-within-tokens: slot {x} already holds a snapshot at {} with {} tokens",
+                                s.pos,
+                                self.entries[x].tokens.len()
+                            ));
+                        }
+                    }
+                }
                 let mut found: Option<(usize, usize)> = None;
                 'scan: for (i, s) in self.snaps.iter().enumerate() {
                     for (x, &held) in s.holders.iter().enumerate() {
@@ -1590,6 +1631,19 @@ impl PrefixCache {
                 Ok(PrefixUndo(PrefixUndoInner::SnapPos(i, old)))
             }
             PrefixCorrupt::EntryFlags => {
+                // the invariant itself (the same predicate the checker uses)
+                for (s, e) in self.entries.iter().enumerate() {
+                    let ok = !(e.valid && e.busy)
+                        && (!e.valid || !e.tainted)
+                        && (!e.busy || e.owner != u64::MAX)
+                        && (e.valid || e.busy || e.tokens.is_empty());
+                    if !ok {
+                        return Err(format!(
+                            "prefix/entry-flags: slot {s} is already misflagged (valid {} busy {} tainted {})",
+                            e.valid, e.busy, e.tainted
+                        ));
+                    }
+                }
                 let s = (0..slots)
                     .find(|&s| self.entries[s].valid && !self.entries[s].tainted)
                     .ok_or("prefix/entry-flags: no valid, untainted slot")?;
@@ -1597,6 +1651,12 @@ impl PrefixCache {
                 Ok(PrefixUndo(PrefixUndoInner::Tainted(s, old)))
             }
             PrefixCorrupt::BusyIsInUse => {
+                // the invariant itself: a busy entry's engine slot is in use
+                for (s, e) in self.entries.iter().enumerate() {
+                    if e.busy && engine.state.in_use.get(s).copied() != Some(true) {
+                        return Err(format!("prefix/busy-is-in-use: slot {s} is already busy with a free engine slot"));
+                    }
+                }
                 let s = (0..slots)
                     .find(|&s| {
                         let e = &self.entries[s];
@@ -1610,6 +1670,12 @@ impl PrefixCache {
                 Ok(PrefixUndo(PrefixUndoInner::BusyOwner(s, old.0, old.1)))
             }
             PrefixCorrupt::ValidIsIdle => {
+                // the invariant itself: a valid entry's engine slot is idle
+                for (s, e) in self.entries.iter().enumerate() {
+                    if e.valid && engine.state.in_use.get(s).copied() != Some(false) {
+                        return Err(format!("prefix/valid-is-idle: slot {s} is already valid with the engine slot in use"));
+                    }
+                }
                 let s = (0..slots)
                     .find(|&s| {
                         let e = &self.entries[s];
@@ -1624,6 +1690,15 @@ impl PrefixCache {
                 Ok(PrefixUndo(PrefixUndoInner::ValidBusyTainted(s, old.0, old.1, old.2)))
             }
             PrefixCorrupt::ValidLength => {
+                // the invariant itself: a valid entry's tokens are the slot's seq_len
+                for (s, e) in self.entries.iter().enumerate() {
+                    if e.valid && engine.state.seq_len.get(s).copied() != Some(e.tokens.len()) {
+                        return Err(format!(
+                            "prefix/valid-length: slot {s} is already valid with {} tokens",
+                            e.tokens.len()
+                        ));
+                    }
+                }
                 let s = (0..slots)
                     .find(|&s| {
                         let e = &self.entries[s];
@@ -1636,6 +1711,15 @@ impl PrefixCache {
                 Ok(PrefixUndo(PrefixUndoInner::TokensPopped(s)))
             }
             PrefixCorrupt::OwedWellFormed => {
+                // the invariant itself: every owed snapshot is well formed
+                for o in &self.owed {
+                    let ok = o.slot < slots
+                        && o.also.iter().all(|&(s, _)| s < slots)
+                        && o.tokens.len() == o.pos;
+                    if !ok {
+                        return Err(format!("prefix/owed-well-formed: the owed snapshot for slot {} is already malformed", o.slot));
+                    }
+                }
                 self.owed.push(Owed {
                     slot: 0,
                     id: u64::MAX,
@@ -1700,9 +1784,9 @@ impl PrefixCache {
     /// Verification only: break one prefix-store invariant (see
     /// [`crate::prefixstore::StoreCorrupt`]) on this cache's store.
     #[doc(hidden)]
-    pub fn store_corrupt_for_test(&mut self, c: crate::prefixstore::StoreCorrupt) -> Result<crate::prefixstore::StoreUndo, String> {
+    pub fn store_corrupt_for_test(&mut self, engine: &Engine, c: crate::prefixstore::StoreCorrupt) -> Result<crate::prefixstore::StoreUndo, String> {
         match self.store.as_mut() {
-            Some(st) => st.corrupt_for_test(c),
+            Some(st) => st.corrupt_for_test(engine, c),
             None => Err("no prefix store is enabled".into()),
         }
     }

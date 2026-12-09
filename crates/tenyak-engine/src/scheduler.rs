@@ -2876,12 +2876,26 @@ impl Scheduler {
     /// Verification only: break one scheduler invariant (see
     /// [`SchedulerCorrupt`]) and hand back the token that undoes it.  Fails
     /// without touching anything when the state it needs is not there.
+    ///
+    /// Every arm first refuses unless the invariant it is about to break
+    /// currently holds, so a second call made without the first undo returns
+    /// `Err` instead of capturing an already-corrupted value in its token.
     #[doc(hidden)]
     pub fn corrupt_for_test(&mut self, c: SchedulerCorrupt) -> Result<SchedulerUndo, String> {
+        // the ids already queued and already live: a waiting choice may be
+        // neither (group-children-distinct), and no id may be queued twice
+        let queued: BTreeSet<u64> = self.pending.iter().map(|p| p.id).collect();
+        let live: BTreeSet<u64> = self.live.iter().map(|l| l.id).collect();
         match c {
             SchedulerCorrupt::InUseHasLive => {
-                // an idle slot whose seq_len keeps kvpool/kv-rows-in-range passing
                 let slots = self.engine.state.slots;
+                // the invariant itself: every slot in use is held by a live request
+                if (0..slots).any(|s| {
+                    self.engine.state.in_use.get(s).copied() == Some(true) && !self.live.iter().any(|l| l.slot == s)
+                }) {
+                    return Err("scheduler/in-use-has-live: a slot is already in use with no live request".into());
+                }
+                // an idle slot whose seq_len keeps kvpool/kv-rows-in-range passing
                 let pick = (0..slots).find(|&s| {
                     !self.engine.state.in_use[s]
                         && !self.live.iter().any(|l| l.slot == s)
@@ -2912,6 +2926,10 @@ impl Scheduler {
                 if self.pending.len() < 2 {
                     return Err(format!("scheduler/ids-unique: needs 2 queued requests, there are {}", self.pending.len()));
                 }
+                // the invariant itself: no id is queued twice or both queued and live
+                if queued.len() != self.pending.len() || self.pending.iter().any(|p| live.contains(&p.id)) {
+                    return Err("scheduler/ids-unique: an id is already queued twice or queued and live".into());
+                }
                 let old = self.pending[1].id;
                 self.pending[1].id = self.pending[0].id;
                 Ok(SchedulerUndo(SchedulerUndoInner::PendingId(1, old)))
@@ -2920,37 +2938,76 @@ impl Scheduler {
                 let Some(p) = self.pending.front_mut() else {
                     return Err("scheduler/ids-issued: nothing is queued".into());
                 };
+                if p.id >= self.next_id {
+                    return Err(format!(
+                        "scheduler/ids-issued: request id {} was already never issued (next_id {})",
+                        p.id, self.next_id
+                    ));
+                }
                 let old = std::mem::replace(&mut p.id, self.next_id);
                 Ok(SchedulerUndo(SchedulerUndoInner::PendingId(0, old)))
             }
             SchedulerCorrupt::GroupSnapOwned => {
+                // the invariant itself: a group holding a saved state has a waiting choice
+                if self
+                    .groups
+                    .iter()
+                    .any(|g| g.point.as_ref().is_some_and(|p| p.snap.is_some()) && g.waiting.is_empty())
+                {
+                    return Err("scheduler/group-snap-owned: a group already holds a saved state with no waiting choice".into());
+                }
                 let gi = self
                     .groups
                     .iter()
-                    .position(|g| g.point.as_ref().is_some_and(|p| p.snap.is_some()))
-                    .ok_or("scheduler/group-snap-owned: no group holds a saved state")?;
+                    .position(|g| g.point.as_ref().is_some_and(|p| p.snap.is_some()) && !g.waiting.is_empty())
+                    .ok_or("scheduler/group-snap-owned: no group holds a saved state with a waiting choice")?;
                 let taken = std::mem::take(&mut self.groups[gi].waiting);
                 Ok(SchedulerUndo(SchedulerUndoInner::GroupWaiting(gi, taken)))
             }
             SchedulerCorrupt::GroupSnapDueOwned => {
+                // the invariant itself: a group owing a save has a waiting choice
+                if self
+                    .groups
+                    .iter()
+                    .any(|g| g.point.as_ref().is_some_and(|p| p.snap_due && p.snap.is_none()) && g.waiting.is_empty())
+                {
+                    return Err("scheduler/group-snap-due-owned: a group already owes a save with no waiting choice".into());
+                }
                 let gi = self
                     .groups
                     .iter()
-                    .position(|g| g.point.as_ref().is_some_and(|p| p.snap_due && p.snap.is_none()))
-                    .ok_or("scheduler/group-snap-due-owned: no group owes a save it has not made")?;
+                    .position(|g| {
+                        g.point.as_ref().is_some_and(|p| p.snap_due && p.snap.is_none()) && !g.waiting.is_empty()
+                    })
+                    .ok_or("scheduler/group-snap-due-owned: no group owes a save it has not made with a waiting choice")?;
                 let taken = std::mem::take(&mut self.groups[gi].waiting);
                 Ok(SchedulerUndo(SchedulerUndoInner::GroupWaiting(gi, taken)))
             }
             SchedulerCorrupt::GroupNonEmpty => {
+                // the invariant itself: every group has a waiting choice
+                if self.groups.iter().any(|g| g.waiting.is_empty()) {
+                    return Err("scheduler/group-non-empty: a group already has no waiting choice".into());
+                }
                 let gi = self
                     .groups
                     .iter()
-                    .position(|g| g.point.is_none())
-                    .ok_or("scheduler/group-non-empty: no group without a fork point")?;
+                    .position(|g| g.point.is_none() && !g.waiting.is_empty())
+                    .ok_or("scheduler/group-non-empty: no group without a fork point has a waiting choice")?;
                 let taken = std::mem::take(&mut self.groups[gi].waiting);
                 Ok(SchedulerUndo(SchedulerUndoInner::GroupWaiting(gi, taken)))
             }
             SchedulerCorrupt::GroupChildrenDistinct => {
+                // the invariant itself: no choice is its own parent, queued, live
+                // or in another group
+                let mut seen: BTreeMap<u64, u64> = BTreeMap::new();
+                for g in &self.groups {
+                    for c in &g.waiting {
+                        if c.id == g.parent || queued.contains(&c.id) || live.contains(&c.id) || seen.insert(c.id, g.parent).is_some()
+                        {
+                            return Err("scheduler/group-children-distinct: a choice is already its own parent, queued, live or in another group".into());
+                        }
+                    }
+                }
                 let gi = self
                     .groups
                     .iter()
@@ -2962,6 +3019,21 @@ impl Scheduler {
                 Ok(SchedulerUndo(SchedulerUndoInner::ChildId(gi, 0, old)))
             }
             SchedulerCorrupt::GroupRowsNotStolen => {
+                // the invariant itself: a request holding one of a group's row
+                // slots is its parent or one of its started choices
+                for g in &self.groups {
+                    let Some(p) = g.point.as_ref() else { continue };
+                    for &s in &p.row_slots {
+                        if let Some(l) = self.live.iter().find(|l| l.slot == s) {
+                            if l.id != g.parent && !g.started.contains(&l.id) {
+                                return Err(format!(
+                                    "scheduler/group-rows-not-stolen: slot {s} already holds request {}, which request {} no longer lists as started",
+                                    l.id, g.parent
+                                ));
+                            }
+                        }
+                    }
+                }
                 let mut found: Option<(usize, u64)> = None;
                 'scan: for (gi, g) in self.groups.iter().enumerate() {
                     let Some(p) = g.point.as_ref() else { continue };
@@ -2983,6 +3055,17 @@ impl Scheduler {
             }
             SchedulerCorrupt::PendingSyncOwned => {
                 let slots = self.engine.state.slots;
+                // the invariant itself: every owed head fill names a slot that
+                // is live in it or was released by it
+                for &(id, slot, _, _) in &self.pending_sync {
+                    let live_ok = self.live.iter().any(|l| l.id == id && l.slot == slot);
+                    let rel_ok = slot < slots && self.prefix.as_ref().is_some_and(|pc| pc.released_by(slot, id));
+                    if !live_ok && !rel_ok {
+                        return Err(format!(
+                            "scheduler/pending-sync-owned: request {id} is already owed a head fill in slot {slot}, which neither holds it nor released it"
+                        ));
+                    }
+                }
                 // a request id that can never have been issued, in a slot that
                 // never released it
                 let pick = (0..slots).find(|&s| !self.prefix.as_ref().is_some_and(|pc| pc.released_by(s, u64::MAX)));
@@ -3004,6 +3087,13 @@ impl Scheduler {
                     return Err("scheduler/kv-budget: nothing is reserved, so no budget is below mapped + reserved".into());
                 }
                 let used = self.engine.kv_used();
+                // the invariant itself: the budget covers what is mapped plus reserved
+                if !self.engine.kv_budget().is_some_and(|b| used.saturating_add(reserved) <= b) {
+                    return Err(format!(
+                        "scheduler/kv-budget: the budget {:?} is already below {used} mapped + {reserved} reserved",
+                        self.engine.kv_budget()
+                    ));
+                }
                 let old = self.engine.kv_budget.replace(used);
                 Ok(SchedulerUndo(SchedulerUndoInner::Budget(old)))
             }
@@ -3078,8 +3168,9 @@ impl Scheduler {
     /// [`crate::prefixstore::StoreCorrupt`]) on this scheduler's prefix store.
     #[doc(hidden)]
     pub fn store_corrupt_for_test(&mut self, c: crate::prefixstore::StoreCorrupt) -> Result<crate::prefixstore::StoreUndo, String> {
+        let engine = &self.engine;
         match self.prefix.as_mut() {
-            Some(pc) => pc.store_corrupt_for_test(c),
+            Some(pc) => pc.store_corrupt_for_test(engine, c),
             None => Err("no prefix cache is enabled".into()),
         }
     }

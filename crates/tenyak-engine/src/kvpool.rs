@@ -51,13 +51,17 @@ pub enum KvPoolCorrupt {
 }
 
 /// What [`Engine::corrupt_for_test`] replaced, for [`Engine::restore_for_test`].
-/// Dropping it leaves the corruption in place.
+/// Dropping it leaves the corruption in place.  Opaque on purpose: only
+/// [`Engine::corrupt_for_test`] may build one, so a token can never be forged
+/// out of a value that is already corrupted.
 #[doc(hidden)]
 #[must_use = "hand this to Engine::restore_for_test, or the corruption stays"]
-pub enum KvPoolUndo {
+pub struct KvPoolUndo(KvPoolUndoInner);
+
+enum KvPoolUndoInner {
     Budget(Option<usize>),
-    Ahead(Option<usize>),
-    SeqLen(Option<usize>),
+    Ahead(usize),
+    SeqLen(usize),
     MappedBytes(u64),
     SeqLenAt(usize, usize),
 }
@@ -270,27 +274,57 @@ impl Engine {
     /// Verification only: break one pooled-KV invariant (see [`KvPoolCorrupt`])
     /// and hand back the token that undoes it.  Fails without touching
     /// anything when the state it needs is not there.
+    ///
+    /// Every arm first refuses unless the invariant it is about to break
+    /// currently holds, so a second call made without the first undo returns
+    /// `Err` instead of capturing an already-corrupted value in its token.
     #[doc(hidden)]
     pub fn corrupt_for_test(&mut self, c: KvPoolCorrupt) -> Result<KvPoolUndo, String> {
         match c {
             KvPoolCorrupt::PagedMatchesBudget => {
+                // the invariant itself: a pooled pool has a budget
                 if !self.state.paged || self.kv_budget.is_none() {
                     return Err("kvpool/paged-matches-budget: needs a pooled pool that has a budget".into());
                 }
-                Ok(KvPoolUndo::Budget(self.kv_budget.take()))
+                Ok(KvPoolUndo(KvPoolUndoInner::Budget(self.kv_budget.take())))
             }
-            KvPoolCorrupt::KvAheadSlots => match self.kv_ahead.pop() {
-                Some(v) => Ok(KvPoolUndo::Ahead(Some(v))),
-                None => Err("kvpool/kv-ahead-slots: kv_ahead is already empty".into()),
-            },
-            KvPoolCorrupt::SlotVectors => match self.state.seq_len.pop() {
-                Some(v) => Ok(KvPoolUndo::SeqLen(Some(v))),
-                None => Err("kvpool/slot-vectors: state.seq_len is already empty".into()),
-            },
+            KvPoolCorrupt::KvAheadSlots => {
+                if self.kv_ahead.len() != self.state.slots {
+                    return Err(format!(
+                        "kvpool/kv-ahead-slots: kv_ahead already has {} entries for {} slots",
+                        self.kv_ahead.len(),
+                        self.state.slots
+                    ));
+                }
+                match self.kv_ahead.pop() {
+                    Some(v) => Ok(KvPoolUndo(KvPoolUndoInner::Ahead(v))),
+                    None => Err("kvpool/kv-ahead-slots: kv_ahead is already empty".into()),
+                }
+            }
+            KvPoolCorrupt::SlotVectors => {
+                if self.state.seq_len.len() != self.state.slots {
+                    return Err(format!(
+                        "kvpool/slot-vectors: state.seq_len already has {} entries for {} slots",
+                        self.state.seq_len.len(),
+                        self.state.slots
+                    ));
+                }
+                match self.state.seq_len.pop() {
+                    Some(v) => Ok(KvPoolUndo(KvPoolUndoInner::SeqLen(v))),
+                    None => Err("kvpool/slot-vectors: state.seq_len is already empty".into()),
+                }
+            }
             KvPoolCorrupt::KvAccounting => {
+                let used = self.kv_used() as i128;
+                let diff = self.kv_stats.mapped_bytes as i128 - self.kv_stats.released_bytes as i128;
+                if diff != used {
+                    return Err(format!(
+                        "kvpool/kv-accounting: the stats already say {diff} bytes, the pool holds {used}"
+                    ));
+                }
                 let old = self.kv_stats.mapped_bytes;
                 self.kv_stats.mapped_bytes = old.wrapping_add(4096);
-                Ok(KvPoolUndo::MappedBytes(old))
+                Ok(KvPoolUndo(KvPoolUndoInner::MappedBytes(old)))
             }
             KvPoolCorrupt::KvWithinBudget => {
                 let used = self.kv_used();
@@ -303,15 +337,27 @@ impl Engine {
                 if used == 0 {
                     return Err("kvpool/kv-within-budget: nothing is mapped, so no budget is below it".into());
                 }
-                Ok(KvPoolUndo::Budget(self.kv_budget.replace(used - 1)))
+                if !self.kv_budget.is_some_and(|b| used <= b) {
+                    return Err(format!(
+                        "kvpool/kv-within-budget: the budget {:?} is already below the {used} bytes mapped",
+                        self.kv_budget
+                    ));
+                }
+                Ok(KvPoolUndo(KvPoolUndoInner::Budget(self.kv_budget.replace(used - 1))))
             }
             KvPoolCorrupt::KvRowsInRange => {
                 if self.state.seq_len.is_empty() {
                     return Err("kvpool/kv-rows-in-range: state.seq_len is empty".into());
                 }
+                if self.state.seq_len[0] > self.state.max_len {
+                    return Err(format!(
+                        "kvpool/kv-rows-in-range: slot 0 already has {} positions, max_len is {}",
+                        self.state.seq_len[0], self.state.max_len
+                    ));
+                }
                 let old = self.state.seq_len[0];
                 self.state.seq_len[0] = self.state.max_len + 1;
-                Ok(KvPoolUndo::SeqLenAt(0, old))
+                Ok(KvPoolUndo(KvPoolUndoInner::SeqLenAt(0, old)))
             }
         }
     }
@@ -320,20 +366,12 @@ impl Engine {
     /// exact value it replaced.
     #[doc(hidden)]
     pub fn restore_for_test(&mut self, undo: KvPoolUndo) {
-        match undo {
-            KvPoolUndo::Budget(v) => self.kv_budget = v,
-            KvPoolUndo::Ahead(v) => {
-                if let Some(v) = v {
-                    self.kv_ahead.push(v);
-                }
-            }
-            KvPoolUndo::SeqLen(v) => {
-                if let Some(v) = v {
-                    self.state.seq_len.push(v);
-                }
-            }
-            KvPoolUndo::MappedBytes(v) => self.kv_stats.mapped_bytes = v,
-            KvPoolUndo::SeqLenAt(i, v) => {
+        match undo.0 {
+            KvPoolUndoInner::Budget(v) => self.kv_budget = v,
+            KvPoolUndoInner::Ahead(v) => self.kv_ahead.push(v),
+            KvPoolUndoInner::SeqLen(v) => self.state.seq_len.push(v),
+            KvPoolUndoInner::MappedBytes(v) => self.kv_stats.mapped_bytes = v,
+            KvPoolUndoInner::SeqLenAt(i, v) => {
                 if let Some(slot) = self.state.seq_len.get_mut(i) {
                     *slot = v;
                 }

@@ -1301,7 +1301,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     // ---- section 8: the seeded randomized driver ----------------------
     // Runs on the engine the negative controls handed back: every slot
     // released, nothing mapped, kv_budget_shrunk still false.
-    let (drv_fails, final_line) = run_randomized_driver(engine7, vocab, seed);
+    let (drv_fails, final_line) = run_randomized_driver(engine7, vocab, seed, rows_per_page);
 
     fails += neg_fails + drv_fails;
 
@@ -1419,6 +1419,9 @@ struct Driver {
     step_errors: usize,
     tight_events: usize,
     reported_shrink: bool,
+    /// A prompt length that lands just under a KV page boundary, so a decode
+    /// can cross it and `kv_grow` has to map a second page.
+    long_len: usize,
 }
 
 impl Driver {
@@ -1428,7 +1431,7 @@ impl Driver {
             self.violations += 1;
             println!(
                 "INVARIANT VIOLATION seed=0x{:x} event={} ({label}) step={}\n  {err}",
-                self.seed, self.events, self.loop_steps
+                self.seed, self.events, self.steps
             );
             if err.starts_with("scheduler/kv-budget:") {
                 println!(
@@ -1570,11 +1573,27 @@ impl Driver {
         self.check(&label);
     }
 
+    /// A prompt length: usually a short one (1..=24 tokens, so `kv_fresh` is
+    /// one page and decode never grows), and now and then one a couple of
+    /// tokens either side of a KV page boundary, so a decode crosses it and
+    /// `kv_grow` has to map a second page (preempting, or ending the request
+    /// with `Length`, when the budget is short).
+    fn draw_len(&mut self) -> usize {
+        if self.rng.range(0, 7) == 0 {
+            self.rng.range(self.long_len - 2, self.long_len + 2)
+        } else {
+            self.rng.range(1, 24)
+        }
+    }
+
     /// Pick the next event.  `allow_tight` is false in the fixed-budget phase,
     /// so the only budget changes happen after `kv_budget_shrunk` may already
     /// be set (it is a latch with no reset).
     fn draw_event(&mut self, allow_tight: bool, unit: usize) -> DriverEvent {
-        let budgets = [unit, unit + unit / 2, 2 * unit, 3 * unit];
+        // `unit / 2` is below what any prompt needs, so a draw of it refuses
+        // every `submit_with` and ends every queued request as unfit until
+        // the next TightBudget draw; the loops above stay hard-capped.
+        let budgets = [unit / 2, unit, unit + unit / 2, 2 * unit, 3 * unit];
         let roll = self.rng.range(0, 99);
         let step_cut = if allow_tight { 53 } else { 54 };
         if roll <= step_cut && !self.sc.is_idle() {
@@ -1587,7 +1606,7 @@ impl Driver {
         }
         let sampled = self.rng.range(0, 1) == 1;
         if pick <= 63 {
-            DriverEvent::Submit { len: self.rng.range(1, 24), max_new: self.rng.range(1, 6), sampled }
+            DriverEvent::Submit { len: self.draw_len(), max_new: self.rng.range(1, 6), sampled }
         } else if pick <= 75 {
             DriverEvent::SubmitShared {
                 prefix_idx: self.rng.range(0, self.shared_prefixes.len() - 1),
@@ -1596,7 +1615,7 @@ impl Driver {
                 sampled,
             }
         } else if pick <= 83 {
-            DriverEvent::SubmitMiss { len: self.rng.range(1, 24), max_new: self.rng.range(1, 6), sampled }
+            DriverEvent::SubmitMiss { len: self.draw_len(), max_new: self.rng.range(1, 6), sampled }
         } else if pick <= 89 {
             DriverEvent::SubmitN {
                 n: self.rng.range(2, 5),
@@ -1611,20 +1630,33 @@ impl Driver {
 }
 
 /// Drive the randomized invariant checker over one pooled 3-slot engine.
+/// `rows_per_page` is the engine's KV page in rows, derived from the CUDA
+/// granularity and the model's KV row exactly as sections 2 and 4 derive it.
 /// Returns `(failures, the final invariants line)`.
-fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64) -> (usize, String) {
+fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64, rows_per_page: usize) -> (usize, String) {
     const MAX_EVENTS: usize = 1000;
     const MAX_STEPS: usize = 300;
     const PHASE1_STEPS: usize = 150;
     const PHASE1_EVENTS: usize = 500;
     const SETTLE_MAX_STEPS: usize = 1024;
+    // A prompt this long needs one page for its rows and a second one for the
+    // first decode step (`kv_fresh(pos + SPEC_MAX_K + 1) > kv_fresh(pos)`), so
+    // a sequence that has finished prefilling it grows in `kv_grow`.
+    let long_pos = rows_per_page - KV_PAD - 4;
 
     let unit = engine.kv_fresh(1);
     assert!(unit > 0, "the randomized driver needs a pooled KV cache");
     engine.set_kv_budget(2 * unit).expect("phase 1 budget");
     assert!(!engine.kv_budget_shrunk(), "setting the phase 1 budget with nothing mapped must not mark kv_budget_shrunk");
+    assert!(
+        engine.kv_fresh(long_pos + SPEC_MAX_K + 1) > engine.kv_fresh(long_pos),
+        "long_pos={long_pos} must straddle a KV page boundary"
+    );
 
-    let mut sc = Scheduler::new(engine, 16, 8).expect("driver scheduler");
+    // The row budget and the prefill chunk are one KV page's worth of rows, so
+    // a long prompt is prefilled in a handful of calls instead of 1000 (the
+    // driver's own step caps are unchanged).
+    let mut sc = Scheduler::new(engine, 2048, 2048).expect("driver scheduler");
     sc.enable_prefix_cache(PrefixConfig {
         checkpoints: 2,
         tail_min_prompt: 16,
@@ -1644,7 +1676,7 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64) -> (usize,
     }
 
     println!(
-        "invariants: driver start seed=0x{seed:x} (unit={:.1} MiB, phase1_budget={:.1} MiB, max_events={MAX_EVENTS}, max_steps={MAX_STEPS})",
+        "invariants: driver start seed=0x{seed:x} (unit={:.1} MiB, phase1_budget={:.1} MiB, max_events={MAX_EVENTS}, max_steps={MAX_STEPS}, rows_per_page={rows_per_page}, long_pos={long_pos})",
         unit as f64 / 1048576.0,
         (2 * unit) as f64 / 1048576.0
     );
@@ -1666,6 +1698,7 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64) -> (usize,
         step_errors: 0,
         tight_events: 0,
         reported_shrink: false,
+        long_len: long_pos,
     };
     drv.check("init");
 
@@ -1729,6 +1762,7 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64) -> (usize,
     assert!(drv.checks > 0, "the driver ran no invariant checks");
 
     let counts = drv.sc.kv_counts();
+    let kv_grows = drv.sc.engine().kv_stats().grows;
     let (prefix_hits, store_saves, store_evictions) = match drv.sc.prefix_cache() {
         Some(pc) => {
             let st = pc.store_stats();
@@ -1737,10 +1771,11 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64) -> (usize,
         None => (0, 0, 0),
     };
     println!(
-        "invariants: driver stats phase1={phase1_steps} steps (shrunk={phase1_shrunk}), phase2={phase2_steps} steps (shrunk={phase2_shrunk}), settle={settle_steps}, refused={}, preemptions={}, kv_evictions={}, prefix_hits={prefix_hits}, store_saves={store_saves}, store_evictions={store_evictions}, spec_steps={}",
+        "invariants: driver stats phase1={phase1_steps} steps (shrunk={phase1_shrunk}), phase2={phase2_steps} steps (shrunk={phase2_shrunk}), settle={settle_steps}, refused={}, preemptions={}, kv_evictions={}, unfit={}, kv_grows={kv_grows}, prefix_hits={prefix_hits}, store_saves={store_saves}, store_evictions={store_evictions}, spec_steps={}",
         drv.refused,
         counts.preemptions,
         counts.evictions,
+        counts.unfit,
         drv.sc.spec_stats().0
     );
 
@@ -1755,7 +1790,9 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64) -> (usize,
 /// The closure that undoes one corruption.
 type Restore = Box<dyn FnOnce(&mut Scheduler)>;
 /// The closure that breaks one invariant and hands back its undo token.
-type Corrupt = Box<dyn FnOnce(&mut Scheduler) -> Result<Restore, String>>;
+/// `Fn`, not `FnOnce`: every control corrupts twice, to prove that the second
+/// call is refused while the first corruption is still in place.
+type Corrupt = Box<dyn Fn(&mut Scheduler) -> Result<Restore, String>>;
 
 fn kv_ctl(c: KvPoolCorrupt) -> Corrupt {
     Box::new(move |sc: &mut Scheduler| {
@@ -1797,6 +1834,14 @@ fn control(sc: &mut Scheduler, fails: &mut usize, tally: &mut (usize, usize), wh
             return;
         }
     };
+    // A second corruption, with the first one still in place, must be refused:
+    // an arm that accepted it would capture the already-corrupted value in its
+    // undo token, so "restoring" it would leave the state broken.
+    if let Ok(second) = corrupt(sc) {
+        second(sc);
+        *fails += 1;
+        println!("FAIL negative control {what}: a second corruption without the first undo was accepted");
+    }
     let got = sc.check_invariants();
     restore(sc);
     let want = format!("{what}:");
@@ -1822,14 +1867,22 @@ fn no_eos_hook(vocab: usize, i: usize) -> Option<Box<dyn RequestHooks>> {
 }
 
 /// Step until the scheduler is idle, hard-capped.  Returns the steps taken.
-fn drain_to_idle(sc: &mut Scheduler, label: &str, max: usize) -> usize {
+/// A step error or a run that is still not idle when the cap is reached is a
+/// failure: the caller used to see only the steps, so a swallowed error and a
+/// capped drain looked exactly like a clean one.
+fn drain_to_idle(sc: &mut Scheduler, label: &str, max: usize, fails: &mut usize) -> usize {
     let mut n = 0usize;
     while !sc.is_idle() && n < max {
         if let Err(e) = sc.step() {
             println!("FAIL {label}: step {} failed: {e}", n + 1);
+            *fails += 1;
             return n;
         }
         n += 1;
+    }
+    if !sc.is_idle() {
+        println!("FAIL {label}: still not idle after {n} steps (the cap is {max})");
+        *fails += 1;
     }
     n
 }
@@ -1851,7 +1904,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     let long_pos = rows_per_page - KV_PAD + 4;
 
     let mut engine =
-        Engine::with_kv_cache(model_dir, 32, 3, max_len, SPEC_MAX_ROWS, Some(64 << 20)).expect("negative-control engine");
+        Engine::with_kv_cache(model_dir, 2048, 3, max_len, SPEC_MAX_ROWS, Some(64 << 20)).expect("negative-control engine");
     let unit = engine.kv_fresh(1);
     if unit == 0 {
         println!("FAIL negative controls: the KV cache is not pooled");
@@ -1908,7 +1961,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     for &id in gids.iter().skip(1) {
         sc.cancel(id);
     }
-    drain_to_idle(&mut sc, "stage A group drain", 32);
+    drain_to_idle(&mut sc, "stage A group drain", 32, &mut fails);
     if !sc.is_idle() {
         println!(
             "FAIL negative controls: the scheduler is not idle after the group stage (running={}, waiting={}, waiting_choices={})",
@@ -1934,7 +1987,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     sc.step().expect("stage A long step");
     control(&mut sc, &mut fails, &mut tally, "scheduler/kv-budget", sched_ctl(SchedulerCorrupt::KvBudget));
     sc.cancel(long_id);
-    drain_to_idle(&mut sc, "stage A long drain", 32);
+    drain_to_idle(&mut sc, "stage A long drain", 32, &mut fails);
     if !sc.is_idle() {
         println!("FAIL negative controls: the scheduler is not idle after the long-prompt stage");
         fails += 1;
@@ -1960,7 +2013,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     // a prompt with a cache point, drained so its slot is idle and valid
     sc.submit_with(inv_prompt_for(vocab, 110, 20), 1, Vec::new(), None, vec![16], no_eos_hook(vocab, 0))
         .expect("stage B submit 110");
-    drain_to_idle(&mut sc, "stage B 110", 64);
+    drain_to_idle(&mut sc, "stage B 110", 64, &mut fails);
     if let Some(pc) = sc.prefix_cache() {
         if pc.snapshots_held().0 == 0 {
             println!("FAIL negative controls: no snapshot was taken for the prefix-cache controls");
@@ -1982,7 +2035,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
         .expect("stage B submit 111");
     sc.step().expect("stage B 111 step");
     control(&mut sc, &mut fails, &mut tally, "prefix/valid-is-idle", prefix_ctl(PrefixCorrupt::ValidIsIdle));
-    drain_to_idle(&mut sc, "stage B 111", 64);
+    drain_to_idle(&mut sc, "stage B 111", 64, &mut fails);
 
     // disjoint prompts, so admissions spill slots into the prefix store
     let mut seed = 112usize;
@@ -1994,7 +2047,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
                 .expect("stage B store submit");
             seed += 1;
         }
-        drain_to_idle(&mut sc, "stage B store", 64);
+        drain_to_idle(&mut sc, "stage B store", 64, &mut fails);
         store_entries = sc.prefix_cache().map_or(0, |pc| pc.store_entries().len());
         rounds += 1;
     }

@@ -685,11 +685,22 @@ impl Store {
     /// Verification only: break one prefix-store invariant (see
     /// [`StoreCorrupt`]) and hand back the token that undoes it.  Fails
     /// without touching anything when the state it needs is not there.
+    ///
+    /// Every arm first refuses unless the invariant it is about to break
+    /// currently holds, so a second call made without the first undo returns
+    /// `Err` instead of capturing an already-corrupted value in its token.
     #[doc(hidden)]
-    pub(crate) fn corrupt_for_test(&mut self, c: StoreCorrupt) -> Result<StoreUndo, String> {
+    pub(crate) fn corrupt_for_test(&mut self, engine: &Engine, c: StoreCorrupt) -> Result<StoreUndo, String> {
         match c {
             StoreCorrupt::BlocksInRange => {
                 let b = self.nblocks;
+                // the invariant itself: the free set names no block past the arena
+                if self.free.iter().any(|&f| f >= self.nblocks) {
+                    return Err("store/blocks-in-range: the free set already names a block past the arena".into());
+                }
+                if self.free.contains(&b) {
+                    return Err(format!("store/blocks-in-range: block {b} is already free"));
+                }
                 self.free.insert(b);
                 Ok(StoreUndo(StoreUndoInner::FreeRemoved(b)))
             }
@@ -703,10 +714,29 @@ impl Store {
                 self.free.insert(b);
                 Ok(StoreUndo(StoreUndoInner::FreeRemoved(b)))
             }
-            StoreCorrupt::BlocksConserved => match self.free.pop_first() {
-                Some(b) => Ok(StoreUndo(StoreUndoInner::FreeInserted(b))),
-                None => Err("store/blocks-conserved: no block is free".into()),
-            },
+            StoreCorrupt::BlocksConserved => {
+                // the invariant itself: every block is free or held by a blob
+                let mut held = 0usize;
+                for e in &self.entries {
+                    let blobs = std::iter::once(&e.rows).chain(e.points.iter().map(|p| &p.state));
+                    for blob in blobs {
+                        for &(off, len) in &blob.ext {
+                            held += (off / BLOCK..(off + len) / BLOCK).count();
+                        }
+                    }
+                }
+                if self.free.len() + held != self.nblocks {
+                    return Err(format!(
+                        "store/blocks-conserved: {} free + {held} held is already not {} blocks",
+                        self.free.len(),
+                        self.nblocks
+                    ));
+                }
+                match self.free.pop_first() {
+                    Some(b) => Ok(StoreUndo(StoreUndoInner::FreeInserted(b))),
+                    None => Err("store/blocks-conserved: no block is free".into()),
+                }
+            }
             StoreCorrupt::EntriesHavePoints => {
                 let e = self.entries.first().ok_or("store/entries-have-points: the store holds no entry")?;
                 if e.points.is_empty() {
@@ -725,6 +755,11 @@ impl Store {
                 if self.entries.len() < 2 {
                     return Err(format!("store/uids-unique: needs 2 entries, the store holds {}", self.entries.len()));
                 }
+                // the invariant itself: no uid appears twice
+                let mut seen: BTreeSet<u64> = BTreeSet::new();
+                if self.entries.iter().any(|e| !seen.insert(e.uid)) {
+                    return Err("store/uids-unique: a uid already appears twice".into());
+                }
                 let old = self.entries[1].uid;
                 self.entries[1].uid = self.entries[0].uid;
                 Ok(StoreUndo(StoreUndoInner::Uid(1, old)))
@@ -733,6 +768,17 @@ impl Store {
                 if self.entries.is_empty() {
                     return Err("store/sizes-match: the store holds no entry".into());
                 }
+                // the invariant itself: every entry records one size per range
+                for e in &self.entries {
+                    let expected = engine.store_ranges(0, e.tokens.len(), e.head_rows).len();
+                    if e.sizes.len() != expected || e.head_rows > e.tokens.len() {
+                        return Err(format!(
+                            "store/sizes-match: entry {} already records {} sizes for {expected} ranges",
+                            e.uid,
+                            e.sizes.len()
+                        ));
+                    }
+                }
                 self.entries[0].sizes.push(0);
                 Ok(StoreUndo(StoreUndoInner::SizesPopped(0)))
             }
@@ -740,6 +786,17 @@ impl Store {
                 let e = self.entries.first().ok_or("store/rows-fit: the store holds no entry")?;
                 if e.sizes.is_empty() {
                     return Err("store/rows-fit: entry 0 records no sizes".into());
+                }
+                // the invariant itself: the rows blob holds exactly the sizes
+                for e in &self.entries {
+                    let need: usize = e.sizes.iter().sum();
+                    let have = blob_bytes(&e.rows);
+                    if have < need || have != Self::blocks_for(need) * BLOCK {
+                        return Err(format!(
+                            "store/rows-fit: entry {} already has {have} bytes of rows for {need} bytes of ranges",
+                            e.uid
+                        ));
+                    }
                 }
                 let old = e.sizes[0];
                 let have = blob_bytes(&e.rows);
@@ -751,6 +808,17 @@ impl Store {
                 if e.points.is_empty() {
                     return Err("store/point-fits: entry 0 has no resume point".into());
                 }
+                // the invariant itself: every point fits its entry
+                for e in &self.entries {
+                    for p in &e.points {
+                        if p.pos > e.tokens.len() || p.mtp_rows.min(p.pos) > e.head_rows {
+                            return Err(format!(
+                                "store/point-fits: entry {} already has a point at {} that does not fit {} tokens",
+                                e.uid, p.pos, e.tokens.len()
+                            ));
+                        }
+                    }
+                }
                 let old = e.points[0].pos;
                 let len = e.tokens.len();
                 self.entries[0].points[0].pos = len + 1;
@@ -760,6 +828,21 @@ impl Store {
                 let e = self.entries.first().ok_or("store/point-state-size: the store holds no entry")?;
                 if e.points.is_empty() {
                     return Err("store/point-state-size: entry 0 has no resume point".into());
+                }
+                // the invariant itself: every point holds exactly a snapshot
+                if !self.entries.is_empty() {
+                    let snap_bytes = Self::blocks_for(engine.prefix_snapshot_bytes()) * BLOCK;
+                    for e in &self.entries {
+                        for p in &e.points {
+                            let have = blob_bytes(&p.state);
+                            if have != snap_bytes {
+                                return Err(format!(
+                                    "store/point-state-size: entry {} already has a point at {} with {have} bytes of state, a snapshot is {snap_bytes}",
+                                    e.uid, p.pos
+                                ));
+                            }
+                        }
+                    }
                 }
                 let b = self.free.pop_first().ok_or("store/point-state-size: no block is free")?;
                 let ext_len = self.entries[0].points[0].state.ext.len();
