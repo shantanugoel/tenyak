@@ -1589,7 +1589,8 @@ impl Scheduler {
     /// one's pages while it runs).  When the budget is short after releasing
     /// idle slots, the youngest running request is preempted (queued again
     /// at the head of the queue, its pages and reservation released), until
-    /// the rest fit; a request alone that cannot grow ends with `Length`.
+    /// the rest fit; a request alone that cannot grow ends with `Length`, and
+    /// so does a running prefill whose reservation can no longer be backed.
     fn kv_grow(&mut self) -> Result<(), String> {
         let max_len = self.engine.state.max_len;
         for l in &self.live {
@@ -1637,9 +1638,35 @@ impl Scheduler {
                         }
                     }
                     if ended == 0 {
-                        // only reservations are short (a budget lowered under
-                        // a running prefill): the forward reports it
-                        return Ok(());
+                        // Only reservations are short: every decoder already
+                        // has its rows, so `need` is 0 and `kv_room` failed
+                        // on `kv_reserved()` alone -- a budget lowered under a
+                        // running prefill, whose prompt is mapped call by call
+                        // and was never `kv_ensure`d.  Left alone it reaches
+                        // the forward's `kv_ensure` and fails the whole step
+                        // (after `step_inner` has already drained a chunk of
+                        // `remaining`), so end it here with `Length`, the way
+                        // `admit_forks` -> `kv_unfit_pending` ends a queued
+                        // one and the arm above ends a decoder: `step_inner`
+                        // then skips it without draining anything and `reap`
+                        // frees its slot and fires `on_finish`.
+                        for l in self.live.iter_mut().filter(|l| !l.finished && l.is_prefilling()) {
+                            let end = l.prompt_len.min(max_len);
+                            if self.engine.kv_need(l.slot, end) > 0 {
+                                eprintln!(
+                                    "[tenyak] KV cache: request {} cannot map the rest of its {} token prompt within the budget; it ends here (length)",
+                                    l.id, l.prompt_len
+                                );
+                                l.finished = true;
+                                l.finish = Some(FinishReason::Length);
+                                self.kv_counts.unfit += 1;
+                                ended += 1;
+                            }
+                        }
+                        if ended == 0 {
+                            // nothing at all has anything left to map
+                            return Ok(());
+                        }
                     }
                 }
             }

@@ -830,17 +830,15 @@ impl Store {
                     return Err("store/point-state-size: entry 0 has no resume point".into());
                 }
                 // the invariant itself: every point holds exactly a snapshot
-                if !self.entries.is_empty() {
-                    let snap_bytes = Self::blocks_for(engine.prefix_snapshot_bytes()) * BLOCK;
-                    for e in &self.entries {
-                        for p in &e.points {
-                            let have = blob_bytes(&p.state);
-                            if have != snap_bytes {
-                                return Err(format!(
-                                    "store/point-state-size: entry {} already has a point at {} with {have} bytes of state, a snapshot is {snap_bytes}",
-                                    e.uid, p.pos
-                                ));
-                            }
+                let snap_bytes = Self::blocks_for(engine.prefix_snapshot_bytes()) * BLOCK;
+                for e in &self.entries {
+                    for p in &e.points {
+                        let have = blob_bytes(&p.state);
+                        if have != snap_bytes {
+                            return Err(format!(
+                                "store/point-state-size: entry {} already has a point at {} with {have} bytes of state, a snapshot is {snap_bytes}",
+                                e.uid, p.pos
+                            ));
                         }
                     }
                 }

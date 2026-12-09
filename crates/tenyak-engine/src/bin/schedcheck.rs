@@ -1574,9 +1574,10 @@ impl Driver {
     }
 
     /// A prompt length: usually a short one (1..=24 tokens, so `kv_fresh` is
-    /// one page and decode never grows), and now and then one a couple of
-    /// tokens either side of a KV page boundary, so a decode crosses it and
-    /// `kv_grow` has to map a second page (preempting, or ending the request
+    /// one page and decode never grows), and now and then one 2-6 tokens
+    /// under a KV page boundary (`long_len` is 4 under it), so its prefill
+    /// still fits in one page while its first decode step crosses into a
+    /// second and `kv_grow` has to map it (preempting, or ending the request
     /// with `Length`, when the budget is short).
     fn draw_len(&mut self) -> usize {
         if self.rng.range(0, 7) == 0 {
@@ -1963,13 +1964,14 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     }
     drain_to_idle(&mut sc, "stage A group drain", 32, &mut fails);
     if !sc.is_idle() {
+        // `drain_to_idle` already counted the capped drain; this is the
+        // geometry of what was left, for the log
         println!(
-            "FAIL negative controls: the scheduler is not idle after the group stage (running={}, waiting={}, waiting_choices={})",
+            "negative controls: after the group stage running={}, waiting={}, waiting_choices={}",
             sc.running(),
             sc.waiting(),
             sc.waiting_choices()
         );
-        fails += 1;
     }
 
     // `scheduler/kv-budget`: one prompt long enough to need a second KV page,
@@ -1988,10 +1990,6 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     control(&mut sc, &mut fails, &mut tally, "scheduler/kv-budget", sched_ctl(SchedulerCorrupt::KvBudget));
     sc.cancel(long_id);
     drain_to_idle(&mut sc, "stage A long drain", 32, &mut fails);
-    if !sc.is_idle() {
-        println!("FAIL negative controls: the scheduler is not idle after the long-prompt stage");
-        fails += 1;
-    }
 
     let mut engine = sc.into_engine();
     for s in 0..engine.state.slots {
