@@ -61,6 +61,9 @@ struct Args {
     prefix_min_split: usize,
     prefix_min_spacing: usize,
     prefix_cache_gb: Option<f64>,
+    prefix_store_dir: Option<PathBuf>,
+    prefix_store_gb: Option<f64>,
+    prefix_store_ttl: u64,
     logprobs_mode: tenyak_serve::logprobs::LogprobsMode,
     max_queue: Option<usize>,
     request_timeout: Option<f64>,
@@ -133,6 +136,14 @@ fn usage() -> ! {
                             is copied there at its actual length, and prompts
                             resume from it too, so more conversations stay
                             warm than there are slots (default: none)
+  --prefix-store-dir DIR    O_DIRECT disk spill tier for the prefix store (must
+                            live on an O_DIRECT-capable filesystem, e.g. NVMe):
+                            keeps warm entries on disk without touching the OS
+                            page cache (default: off)
+  --prefix-store-gb G       byte budget in GiB for --prefix-store-dir
+                            (default: 64 when --prefix-store-dir is set)
+  --prefix-store-ttl S      TTL in seconds for disk entries (default: 604800 =
+                            7 days; 0 disables expiry)
 
  completion length
   --default-max-tokens N    when a request does not say (default: the rest of
@@ -213,6 +224,9 @@ fn parse() -> Args {
         prefix_min_split: tenyak_engine::prefix::MIN_SPLIT,
         prefix_min_spacing: tenyak_engine::prefix::MIN_SPACING,
         prefix_cache_gb: None,
+        prefix_store_dir: None,
+        prefix_store_gb: None,
+        prefix_store_ttl: tenyak_engine::prefixdisk::DEFAULT_TTL_SECS,
     };
     fn num<T: std::str::FromStr>(flag: &str, v: String) -> T {
         v.parse().unwrap_or_else(|_| {
@@ -297,6 +311,9 @@ fn parse() -> Args {
             "--prefix-min-split" => a.prefix_min_split = num(flag, value(&mut i)),
             "--prefix-min-spacing" => a.prefix_min_spacing = num(flag, value(&mut i)),
             "--prefix-cache-gb" => a.prefix_cache_gb = Some(num(flag, value(&mut i))),
+            "--prefix-store-dir" => a.prefix_store_dir = Some(PathBuf::from(value(&mut i))),
+            "--prefix-store-gb" => a.prefix_store_gb = Some(num(flag, value(&mut i))),
+            "--prefix-store-ttl" => a.prefix_store_ttl = num(flag, value(&mut i)),
             "-h" | "--help" => usage(),
             other => {
                 eprintln!("unknown argument {other}");
@@ -389,6 +406,22 @@ fn main() {
             prefix_min_split: a.prefix_min_split,
             prefix_min_spacing: a.prefix_min_spacing,
             prefix_store: if a.prefix_cache { a.prefix_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes) } else { None },
+            prefix_store_dir: if a.prefix_cache { a.prefix_store_dir.clone() } else { None },
+            prefix_store_disk_bytes: if a.prefix_cache && a.prefix_store_dir.is_some() {
+                match a.prefix_store_gb {
+                    Some(gb) => match tenyak_engine::kvpool::gib_bytes(gb) {
+                        Some(b) => b as u64,
+                        None => {
+                            eprintln!("--prefix-store-gb must be a positive finite number (got {gb})");
+                            std::process::exit(1);
+                        }
+                    },
+                    None => tenyak_engine::prefixdisk::DEFAULT_DISK_BYTES,
+                }
+            } else {
+                0
+            },
+            prefix_store_ttl_secs: a.prefix_store_ttl,
             max_queue: a.max_queue,
             request_timeout: a.request_timeout.map(std::time::Duration::from_secs_f64),
         },
@@ -453,6 +486,17 @@ fn main() {
         );
     } else if a.prefix_cache_gb.is_some_and(|g| g > 0.0) {
         eprintln!("prefix store off (the prefix cache is off)");
+    }
+    if info.prefix_store_disk_bytes > 0 {
+        eprintln!(
+            "prefix store disk tier (O_DIRECT): {} ({:.2} GiB budget, ttl {} s, {} entries recovered on boot)",
+            a.prefix_store_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            info.prefix_store_disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            a.prefix_store_ttl,
+            info.prefix_store_disk_recovered,
+        );
+    } else if a.prefix_store_dir.is_some() && !a.prefix_cache {
+        eprintln!("prefix store disk tier off (the prefix cache is off)");
     }
 
     let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {

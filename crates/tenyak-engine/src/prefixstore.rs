@@ -39,11 +39,16 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::os::raw::c_void;
+use std::path::PathBuf;
 
-use tenyak_cuda::{DeviceBuf, Stream};
+use tenyak_cuda::{DeviceBuf, Event, Stream};
 
 use crate::forward::Engine;
 use crate::prefix::CachePoint;
+use crate::prefixdisk::{
+    align_up_u64, DevSlice, DirectPointDesc, DiskEntry, DiskTier, ExtentsSpillJob, RestoreError,
+    SpillPointDesc, DIRECT_ALIGN,
+};
 use crate::state::copy_device_to_device;
 
 /// The arena's allocation unit.
@@ -68,6 +73,20 @@ pub struct StoreStats {
     /// Entries and resume points held.
     pub entries: u64,
     pub points: u64,
+    /// O_DIRECT disk spill tier counters and occupancy (issue #41).
+    pub disk_enabled: bool,
+    pub disk_used_bytes: u64,
+    pub disk_budget_bytes: u64,
+    pub disk_entries: u64,
+    pub disk_points: u64,
+    pub disk_writes: u64,
+    pub disk_hits: u64,
+    pub disk_hit_tokens: u64,
+    pub disk_evictions: u64,
+    pub disk_expired: u64,
+    pub disk_corrupt: u64,
+    pub disk_skipped: u64,
+    pub disk_fingerprint_mismatches: u64,
 }
 
 /// A run of blocks: `(byte offset in the arena, bytes)` extents, in order.
@@ -123,6 +142,14 @@ pub(crate) struct StoreEntry {
     /// from there (when that slot is stored, this entry's points move to
     /// the new one), so it is evicted before any other.
     pub in_slot: bool,
+    /// True while the background O_DIRECT writer thread is reading this
+    /// entry's L1 arena blocks (blocks are pinned until the spill finishes).
+    spilling: bool,
+    /// True once a valid copy of this entry has been fsync'd to L2 disk.
+    on_disk: bool,
+    /// True after a disk spill attempt failed (e.g. ENOSPC or exceeds disk
+    /// budget) so we do not retry-storm or keep L1 blocks pinned.
+    disk_failed: bool,
 }
 
 /// What a resume point needs restored, for [`Store::restore`].
@@ -130,6 +157,7 @@ pub(crate) struct Restored {
     pub kind: CachePoint,
     pub head_next: Option<u32>,
     pub calls: Vec<usize>,
+    pub from_disk: bool,
 }
 
 /// Which part of the positional rows a range is (for the negative controls).
@@ -162,7 +190,10 @@ pub(crate) enum PointSource {
 }
 
 pub(crate) struct Store {
-    arena: DeviceBuf,
+    /// L2 O_DIRECT disk spill tier.  Declared BEFORE `arena` so `DiskTier::drop`
+    /// flushes and joins the async writer thread before `cudaFree(arena)`.
+    disk: Option<DiskTier>,
+    arena: Option<DeviceBuf>,
     free: BTreeSet<usize>,
     nblocks: usize,
     pub entries: Vec<StoreEntry>,
@@ -231,14 +262,36 @@ enum StoreUndoInner {
 }
 
 impl Store {
-    /// An arena of `bytes` (rounded down to whole blocks), allocated now.
-    pub fn new(bytes: usize) -> Result<Self, String> {
+    /// An arena of `bytes` (rounded down to whole blocks; 0 allowed when a disk
+    /// tier is configured), plus an optional O_DIRECT disk spill tier.
+    pub fn new(
+        bytes: usize,
+        disk_dir: Option<PathBuf>,
+        disk_bytes: u64,
+        disk_ttl_secs: u64,
+        engine: &Engine,
+    ) -> Result<Self, String> {
         let nblocks = bytes / BLOCK;
-        if nblocks == 0 {
+        if bytes > 0 && nblocks == 0 {
             return Err(format!("prefix store: {bytes} bytes is less than one {BLOCK}-byte block"));
         }
-        let arena = DeviceBuf::new(nblocks * BLOCK).map_err(|e| format!("prefix store: {} bytes: cuda {e}", nblocks * BLOCK))?;
+        if nblocks == 0 && disk_dir.is_none() {
+            return Err(format!("prefix store: {bytes} bytes is less than one {BLOCK}-byte block"));
+        }
+        let arena = if nblocks > 0 {
+            Some(
+                DeviceBuf::new(nblocks * BLOCK)
+                    .map_err(|e| format!("prefix store: {} bytes: cuda {e}", nblocks * BLOCK))?,
+            )
+        } else {
+            None
+        };
+        let disk = match disk_dir {
+            Some(dir) => Some(DiskTier::new(dir, disk_bytes, disk_ttl_secs, engine)?),
+            None => None,
+        };
         Ok(Self {
+            disk,
             arena,
             free: (0..nblocks).collect(),
             nblocks,
@@ -247,6 +300,147 @@ impl Store {
             fault: Cell::new(StoreFault::None),
             fault_calls: Cell::new(0),
         })
+    }
+
+    pub fn disk_entries(&self) -> &[DiskEntry] {
+        self.disk.as_ref().map_or(&[], DiskTier::entries)
+    }
+
+    pub fn max_disk_uid(&self) -> u64 {
+        self.disk.as_ref().map_or(0, DiskTier::max_uid)
+    }
+
+    pub fn disk_fingerprint(&self) -> Option<[u8; 32]> {
+        self.disk.as_ref().map(DiskTier::fingerprint)
+    }
+
+    /// Drain completed async disk spills, unpinning their L1 blocks and
+    /// clearing `on_disk` for any L1 entry whose disk copy was evicted/expired.
+    /// Does NOT start any new spill (safe between `can_save` and `save`).
+    pub fn drain_disk(&mut self, protect: Option<u64>) {
+        let Some(disk) = self.disk.as_mut() else {
+            return;
+        };
+        let (finished, evicted) = disk.poll(protect);
+        self.apply_disk_events(finished, evicted);
+    }
+
+    fn apply_disk_events(&mut self, finished: Vec<crate::prefixdisk::SpillFinished>, evicted: Vec<u64>) {
+        for uid in evicted {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.uid == uid) {
+                e.on_disk = false;
+            }
+        }
+        for fin in finished {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.uid == fin.uid) {
+                e.spilling = false;
+                if fin.result.is_ok() {
+                    e.on_disk = true;
+                } else {
+                    e.disk_failed = true;
+                }
+            }
+            if let Err(err) = fin.result {
+                eprintln!("[tenyak] prefix disk: async spill of entry {} failed ({err})", fin.uid);
+            }
+        }
+    }
+
+    /// Drain completed async disk spills, unpinning their L1 blocks, and
+    /// kick off the next unspilled L1 entry if the writer is idle.
+    pub fn poll_disk(&mut self, engine: &Engine, protect: Option<u64>) {
+        self.drain_disk(protect);
+        self.maybe_start_disk_spill(engine, None);
+    }
+
+    /// Block until all in-flight async disk spills finish and unpin L1 blocks.
+    pub fn flush_disk(&mut self) {
+        let Some(disk) = self.disk.as_mut() else {
+            return;
+        };
+        let (finished, evicted) = disk.flush();
+        self.apply_disk_events(finished, evicted);
+    }
+
+    /// If the background writer is idle, start spilling the oldest unspilled
+    /// L1 entry (or `prefer_uid`) asynchronously to disk.
+    fn maybe_start_disk_spill(&mut self, engine: &Engine, prefer_uid: Option<u64>) {
+        if self.nblocks == 0 {
+            return;
+        }
+        let Some(disk) = self.disk.as_ref() else {
+            return;
+        };
+        if disk.is_writer_busy() {
+            return;
+        }
+        let pick = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.on_disk && !e.spilling && !e.disk_failed && !e.in_slot)
+            .min_by_key(|(_, e)| (Some(e.uid) != prefer_uid, e.stamp))
+            .map(|(i, _)| i);
+        let Some(i) = pick else {
+            return;
+        };
+        let Some(arena) = self.arena.as_ref() else {
+            return;
+        };
+        let base = arena.as_ptr() as usize;
+        let snap_bytes = engine.prefix_snapshot_bytes();
+        let ev = match Event::new().and_then(|ev| ev.record(&engine.stream).map(|()| ev)) {
+            Ok(ev) => ev,
+            Err(e) => {
+                eprintln!("[tenyak] prefix disk: event record failed (cuda {e})");
+                return;
+            }
+        };
+        let e = &self.entries[i];
+        // Slice `e.rows` extents per range in `e.sizes` order.
+        let mut ranges = Vec::with_capacity(e.sizes.len());
+        let mut at = 0usize;
+        for &sz in &e.sizes {
+            ranges.push(blob_slices(&e.rows, base, at, sz));
+            at += sz;
+        }
+        let points: Vec<SpillPointDesc> = e
+            .points
+            .iter()
+            .map(|p| SpillPointDesc {
+                pos: p.pos,
+                kind: p.kind,
+                mtp_rows: p.mtp_rows,
+                head_next: p.head_next,
+                ngram_ctx: p.ngram_ctx.clone(),
+                stamp: p.stamp,
+                extents: blob_slices(&p.state, base, 0, snap_bytes),
+            })
+            .collect();
+        let job = ExtentsSpillJob {
+            uid: e.uid,
+            tokens: e.tokens.clone(),
+            calls: e.calls.clone(),
+            head_rows: e.head_rows,
+            snap_bytes,
+            sizes: e.sizes.clone(),
+            stamp: e.stamp,
+            ranges,
+            points,
+            ready_event: ev,
+        };
+        if let Some(disk) = self.disk.as_mut() {
+            match disk.start_spill_from_extents(job) {
+                Ok(true) => {
+                    self.entries[i].spilling = true;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.entries[i].disk_failed = true;
+                    eprintln!("[tenyak] prefix disk: start spill failed ({err})");
+                }
+            }
+        }
     }
 
     /// Verification only: inject a failure into [`Store::copy`].  Resets the
@@ -281,9 +475,24 @@ impl Store {
     pub fn stats(&self) -> StoreStats {
         let mut s = self.stats;
         s.used_bytes = ((self.nblocks - self.free.len()) * BLOCK) as u64;
-        s.budget_bytes = self.arena.bytes() as u64;
+        s.budget_bytes = self.arena.as_ref().map_or(0, |a| a.bytes() as u64);
         s.entries = self.entries.len() as u64;
         s.points = self.entries.iter().map(|e| e.points.len() as u64).sum();
+        if let Some(d) = self.disk.as_ref().map(DiskTier::stats) {
+            s.disk_enabled = d.enabled;
+            s.disk_used_bytes = d.used_bytes;
+            s.disk_budget_bytes = d.budget_bytes;
+            s.disk_entries = d.entries;
+            s.disk_points = d.points;
+            s.disk_writes = d.writes;
+            s.disk_hits = d.hits;
+            s.disk_hit_tokens = d.hit_tokens;
+            s.disk_evictions = d.evictions;
+            s.disk_expired = d.expired;
+            s.disk_corrupt = d.corrupt;
+            s.disk_skipped = d.skipped;
+            s.disk_fingerprint_mismatches = d.fingerprint_mismatches;
+        }
         s
     }
 
@@ -343,8 +552,10 @@ impl Store {
         }
     }
 
-    /// Forget everything (a step failed).
+    /// Forget everything in L1 (a step failed).  Waits for any in-flight
+    /// async disk spill before releasing L1 arena blocks.
     pub fn clear(&mut self) {
+        self.flush_disk();
         while !self.entries.is_empty() {
             self.drop_entry(0);
         }
@@ -359,7 +570,7 @@ impl Store {
             return Err(format!("prefix store: injected copy failure after 0 of {total} bytes"));
         }
         let mut copied = 0usize;
-        let base = self.arena.as_ptr() as *mut u8;
+        let base = self.arena.as_ref().ok_or("prefix store: no L1 arena")?.as_ptr() as *mut u8;
         let mut start = 0usize;
         for &(off, len) in &blob.ext {
             if n == 0 {
@@ -397,11 +608,12 @@ impl Store {
         Ok(())
     }
 
-    /// Blocks that could be freed by evicting every entry except `protect`.
+    /// Blocks that could be freed by evicting every entry except `protect`
+    /// and entries whose blocks are currently pinned by an in-flight disk spill.
     fn evictable_blocks(&self, protect: Option<u64>) -> usize {
         self.entries
             .iter()
-            .filter(|e| Some(e.uid) != protect)
+            .filter(|e| Some(e.uid) != protect && !e.spilling)
             .map(entry_blocks)
             .sum()
     }
@@ -411,6 +623,19 @@ impl Store {
     /// every point except the live end if it had to?
     /// Exact when called before `take_points` (no moved points in flight yet).
     pub(crate) fn can_save(&self, engine: &Engine, len: usize, head_rows: usize, protect: Option<u64>) -> bool {
+        if self.nblocks == 0 {
+            let Some(disk) = self.disk.as_ref() else {
+                return false;
+            };
+            let ranges_padded: u64 = engine
+                .store_ranges(0, len, head_rows)
+                .iter()
+                .map(|r| align_up_u64(r.1 as u64, DIRECT_ALIGN as u64))
+                .sum();
+            let snap_padded = align_up_u64(engine.prefix_snapshot_bytes() as u64, DIRECT_ALIGN as u64);
+            let min_bytes = DIRECT_ALIGN as u64 + ranges_padded + snap_padded;
+            return min_bytes <= disk.stats().budget_bytes;
+        }
         let sizes: usize = engine.store_ranges(0, len, head_rows).iter().map(|r| r.1).sum();
         let rows_blocks = Self::blocks_for(sizes);
         let snap_blocks = Self::blocks_for(engine.prefix_snapshot_bytes());
@@ -442,6 +667,46 @@ impl Store {
         protect: Option<u64>,
         stamp: u64,
     ) -> Result<bool, String> {
+        // Drain completed spills only (never start a new spill here, which could
+        // pin an L1 entry and shrink evictable_blocks after `can_save` succeeded).
+        self.drain_disk(protect);
+        if self.nblocks == 0 {
+            let snap = engine.prefix_snapshot_bytes();
+            let mut dpts = Vec::with_capacity(points.len());
+            for p in points {
+                let pieces = match p.from {
+                    PointSource::Slot(s) => engine
+                        .prefix_pieces(s)
+                        .into_iter()
+                        .map(|(ptr, len)| DevSlice { ptr: ptr as usize, len })
+                        .collect(),
+                    PointSource::Pool(ptr) => vec![DevSlice { ptr: ptr as usize, len: snap }],
+                    PointSource::Moved(_) => continue,
+                };
+                dpts.push(DirectPointDesc {
+                    pos: p.pos,
+                    kind: p.kind,
+                    mtp_rows: p.mtp_rows,
+                    head_next: p.head_next,
+                    ngram_ctx: p.ngram_ctx,
+                    stamp: p.stamp,
+                    pieces,
+                });
+            }
+            let n_pts = dpts.len() as u64;
+            let Some(disk) = self.disk.as_mut() else {
+                self.stats.skipped += 1;
+                return Ok(false);
+            };
+            let ok = disk.spill_direct_from_slot(engine, slot, uid, tokens, calls, head_rows, dpts, protect, stamp)?;
+            if ok {
+                self.stats.saves += 1;
+                self.stats.saved_points += n_pts;
+            } else {
+                self.stats.skipped += 1;
+            }
+            return Ok(ok);
+        }
         let len = tokens.len();
         let ranges = engine.store_ranges(slot, len, head_rows);
         let sizes: Vec<usize> = ranges.iter().map(|r| r.1).collect();
@@ -475,8 +740,8 @@ impl Store {
                 break;
             }
             let victim = (0..self.entries.len())
-                .filter(|&i| Some(self.entries[i].uid) != protect)
-                .min_by_key(|&i| (!self.entries[i].in_slot, self.entries[i].stamp));
+                .filter(|&i| Some(self.entries[i].uid) != protect && !self.entries[i].spilling)
+                .min_by_key(|&i| (!self.entries[i].in_slot, !self.entries[i].on_disk, self.entries[i].stamp));
             if let Some(i) = victim {
                 self.drop_entry(i);
                 self.stats.evictions += 1;
@@ -569,15 +834,33 @@ impl Store {
         let rows = rows.expect("rows allocated on Ok");
         self.stats.saves += 1;
         self.stats.saved_points += stored.len() as u64;
-        self.entries.push(StoreEntry { uid, tokens, calls, head_rows, sizes, rows, points: stored, stamp, in_slot: false });
+        self.entries.push(StoreEntry {
+            uid,
+            tokens,
+            calls,
+            head_rows,
+            sizes,
+            rows,
+            points: stored,
+            stamp,
+            in_slot: false,
+            spilling: false,
+            on_disk: false,
+            disk_failed: false,
+        });
+        self.maybe_start_disk_spill(engine, Some(uid));
         Ok(true)
     }
 
     /// Take entry `uid`'s points at or before `upto` whose head rows lie
     /// within `head_rows` out of it (their state blobs move with them); an
-    /// entry left with none is dropped.
+    /// entry left with none is dropped.  Disk-only entries and entries
+    /// currently spilling to disk stay out of `take_points` bookkeeping.
     pub fn take_points(&mut self, uid: u64, upto: usize, head_rows: usize) -> Vec<StorePoint> {
         let Some(i) = self.entries.iter().position(|e| e.uid == uid) else { return Vec::new() };
+        if self.entries[i].spilling {
+            return Vec::new();
+        }
         let e = &mut self.entries[i];
         let mut taken = Vec::new();
         let mut k = 0;
@@ -627,34 +910,53 @@ impl Store {
         slot: usize,
         uid: u64,
         pos: usize,
+        prefer_disk: bool,
         stamp: u64,
         skip: &dyn Fn(Part) -> bool,
         skip_state: bool,
-    ) -> Result<Restored, String> {
-        let i = self.entries.iter().position(|e| e.uid == uid).ok_or("prefix store: the entry is gone")?;
-        let k = self.entries[i].points.iter().position(|p| p.pos == pos).ok_or("prefix store: the point is gone")?;
+    ) -> Result<Restored, RestoreError> {
+        self.drain_disk(Some(uid));
+        // Only restore from L1 if L1 actually holds both `uid` AND the point at `pos`
+        // (L1 `take_points` may have moved `pos` out of L1 while L2 still holds it).
+        let ram_hit = if prefer_disk {
+            None
+        } else {
+            self.entries
+                .iter()
+                .enumerate()
+                .find_map(|(i, e)| (e.uid == uid).then(|| e.points.iter().position(|p| p.pos == pos).map(|k| (i, k))).flatten())
+        };
+        let Some((i, k)) = ram_hit else {
+            if let Some(disk) = self.disk.as_mut() {
+                return disk.restore(engine, slot, uid, pos, stamp, skip, skip_state);
+            }
+            return Err(RestoreError::Fatal("prefix store: the entry is gone".into()));
+        };
         let (mtp_rows, head_next, kind, ngram_ctx) = {
             let p = &self.entries[i].points[k];
             (p.mtp_rows, p.head_next, p.kind, p.ngram_ctx.clone())
         };
         let head = mtp_rows.min(pos);
         if engine.state.paged {
-            engine.kv_ensure(slot, pos)?;
+            engine.kv_ensure(slot, pos).map_err(RestoreError::Fatal)?;
         }
         let ranges = engine.store_ranges(slot, pos, head);
         let e = &self.entries[i];
         if ranges.len() != e.sizes.len() || head > e.head_rows || pos > e.tokens.len() {
-            return Err("prefix store: an entry that does not fit the slot".into());
+            return Err(RestoreError::Fatal("prefix store: an entry that does not fit the slot".into()));
         }
         let mut at = 0usize;
         for (&(ptr, n, part), &size) in ranges.iter().zip(&e.sizes) {
             if n > 0 {
                 if skip(part) {
-                    engine.stream.sync().map_err(|e| format!("prefix store: sync: cuda {e}"))?;
-                    tenyak_cuda::memset(ptr, 0xFF, n).map_err(|e| format!("prefix store: poison: cuda {e}"))?;
-                    tenyak_cuda::device_sync().map_err(|e| format!("prefix store: sync: cuda {e}"))?;
+                    engine.stream.sync().map_err(|e| RestoreError::Fatal(format!("prefix store: sync: cuda {e}")))?;
+                    tenyak_cuda::memset(ptr, 0xFF, n)
+                        .map_err(|e| RestoreError::Fatal(format!("prefix store: poison: cuda {e}")))?;
+                    tenyak_cuda::device_sync()
+                        .map_err(|e| RestoreError::Fatal(format!("prefix store: sync: cuda {e}")))?;
                 } else {
-                    self.copy(&engine.stream, &e.rows, at, ptr, n, false)?;
+                    self.copy(&engine.stream, &e.rows, at, ptr, n, false)
+                        .map_err(RestoreError::Fatal)?;
                 }
             }
             at += size;
@@ -663,7 +965,8 @@ impl Store {
             let state = &e.points[k].state;
             let mut at = 0usize;
             for (ptr, n) in engine.prefix_pieces(slot) {
-                self.copy(&engine.stream, state, at, ptr, n, false)?;
+                self.copy(&engine.stream, state, at, ptr, n, false)
+                    .map_err(RestoreError::Fatal)?;
                 at += n;
             }
         }
@@ -679,7 +982,7 @@ impl Store {
         }
         engine.prefix_cut(slot, pos);
         engine.mrope_spans[slot].clear();
-        Ok(Restored { kind, head_next, calls })
+        Ok(Restored { kind, head_next, calls, from_disk: false })
     }
 
     /// Verification only: break one prefix-store invariant (see
@@ -902,9 +1205,9 @@ impl Store {
         }
     }
 
-    /// Check the prefix store's arena and entry invariants at a quiescent point.
+    /// Check the prefix store's arena, entry, and disk-tier invariants at a quiescent point.
     pub(crate) fn check_invariants(&self, engine: &Engine) -> Result<(), String> {
-        let arena_bytes = self.arena.bytes();
+        let arena_bytes = self.arena.as_ref().map_or(0, DeviceBuf::bytes);
 
         // 1. blocks-in-range (all blob extents and free-set entries)
         for &b in &self.free {
@@ -1053,8 +1356,34 @@ impl Store {
             }
         }
 
+        if let Some(disk) = self.disk.as_ref() {
+            disk.check_invariants(engine)?;
+        }
+
         Ok(())
     }
+}
+
+/// Extract device slices `(arena_base + off, len)` covering bytes `[at .. at + n)` of `blob`.
+fn blob_slices(blob: &Blob, base: usize, mut at: usize, mut n: usize) -> Vec<DevSlice> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for &(off, len) in &blob.ext {
+        if n == 0 {
+            break;
+        }
+        if at >= start + len {
+            start += len;
+            continue;
+        }
+        let k = (start + len - at).min(n);
+        out.push(DevSlice { ptr: base + off + (at - start), len: k });
+        at += k;
+        n -= k;
+        start += len;
+    }
+    debug_assert_eq!(n, 0, "blob_slices ran past end of blob");
+    out
 }
 
 impl Engine {

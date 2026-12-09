@@ -63,7 +63,10 @@ history: 0.3 s instead of 13 s).
 | `--prefix-checkpoints N` | 4 | recurrent-state snapshots per slot (~62 MiB each) |
 | `--prefix-min-split N` | 2048 | snapshot a message boundary only N+ tokens past the previous one |
 | `--prefix-min-spacing N` | 8192 | minimum spacing of boundaries in between |
-| `--prefix-cache-gb G` | none | a store of G GiB for prefixes evicted from slots, so more conversations stay warm than there are slots |
+| `--prefix-cache-gb G` | none | a RAM store of G GiB for prefixes evicted from slots, so more conversations stay warm than there are slots |
+| `--prefix-store-dir DIR` | none | `O_DIRECT` disk spill tier for the prefix store (must be on an `O_DIRECT`-capable filesystem, not `tmpfs`); works with `--prefix-cache-gb G` (L2 write-behind) or `--prefix-cache-gb 0` (disk-only) |
+| `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` |
+| `--prefix-store-ttl S` | 604800 | TTL in seconds for disk prefix entries (7 days; 0 disables expiry) |
 
 A slot is the only place a conversation's cached state lives. When another
 request takes the slot, it keeps only what that request reuses, so with more
@@ -72,8 +75,10 @@ every request shares (the end of the system and tools block) and a
 conversation with a different system block is cold on every turn. `/health`
 `prefix_cache.discards` and `lost_tokens` (and `tenyak:prefix_cache_discards_total`
 in `/metrics`) count what is thrown away that way; `--prefix-cache-gb` keeps
-it (8 GiB holds 3-9 conversations of 30k-98k tokens; `memplan --prefix-cache-gb`
-prints the plan).
+it in RAM (8 GiB holds 3-9 conversations of 30k-98k tokens; `memplan --prefix-cache-gb`
+prints the plan), and `--prefix-store-dir` spills to NVMe via strict `O_DIRECT`
+(0 page-cache footprint, survives restarts when the checkpoint/KV/drafter
+fingerprint matches).
 
 ## Requests and limits
 

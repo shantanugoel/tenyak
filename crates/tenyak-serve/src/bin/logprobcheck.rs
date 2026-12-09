@@ -388,7 +388,7 @@ fn main() {
 
         let fresh = |engine: Engine, allow: bool| {
             let mut sc = Scheduler::new(engine, ROW_BUDGET, CHUNK).expect("scheduler");
-            sc.enable_prefix_cache(cfg).expect("prefix cache");
+            sc.enable_prefix_cache(cfg.clone()).expect("prefix cache");
             if let Some(pc) = sc.prefix_cache_mut() {
                 pc.set_log(std::env::var("LOGPROBCHECK_LOG").is_ok());
             }

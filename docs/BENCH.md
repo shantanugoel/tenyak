@@ -1511,6 +1511,49 @@ new conversation takes is a few ms. `/health` after the run: 16 store hits
 with 52,691 tokens, 21 saves, 12 entries superseded by their next turn, 9
 entries / 26 points holding 2.37 of 4 GiB.
 
+### Prefix store disk tier (`O_DIRECT`, #41)
+
+`--prefix-store-dir` adds an `O_DIRECT` NVMe spill tier behind the prefix store
+(either as L2 write-behind under `--prefix-cache-gb G` or standalone with
+`--prefix-cache-gb 0`), using a 4 × 64 MiB pinned staging ring, a single
+background writer thread (4 KiB-aligned `pwrite` + 4-lane FNV-1a per-256 KiB
+chunk checksums + header written and `fsync`ed last), and up to 3 parallel
+`O_DIRECT` reader threads (16 MiB chunks, checksum verified on host before
+H2D). See also the gating concurrent-read measurement above.
+
+Interleaved multi-turn TTFT (`prefixbench models/qwen4-35b-a3b --interleave 6
+--slots 4 --turns 2 --history H`, BF16, `tools/gpu --exclusive`, reply up to
+64 tokens + 256 new prompt tokens on turn 2; 6 of 6 turn-2 hits from the store
+in every row):
+
+| history | avg entry on disk | turn 1 cold TTFT | RAM store turn 2 TTFT | `O_DIRECT` disk-only turn 2 TTFT (0 GiB RAM) | disk vs RAM delta | vs cold | `mincore` cached pages |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4k (`4096`) | 278 MiB | 1,020 ms | 304 ms (8 GiB RAM) | **360 ms** (338–393) | +56 ms | 2.8× | 0 / 570,080 |
+| 8k (`8192`) | 369 MiB | 1,773 ms | 332 ms (8 GiB RAM) | **396 ms** (382–406) | +64 ms | 4.5× | 0 / 756,029 |
+| 32k (`32768`) | 882 MiB | 6,547 ms | 355 ms (8 GiB RAM) | **515 ms** (488–559) | +160 ms | 12.7× | 0 / 1,807,033 |
+| 64k (`65536`) | 1,624 MiB | 13,387 ms | 364 ms (12 GiB RAM) | **689 ms** (675–703) | +325 ms | 19.4× | 0 / 3,326,571 |
+
+Disk-only turn-2 TTFT includes both the 256-token new-message prefill (~290 ms)
+and restoring only the matched point's running state (61.6 MiB) plus KV rows up
+to the resume position, so cold NVMe restore overhead over the RAM arena is
++56 ms at 4k through +325 ms at 64k while freeing the entire RAM arena and
+keeping `mincore` at 0 resident pages across 12.99 GiB of disk files.
+
+4-stream concurrent decode A/B under active spill/restore churning
+(`tenyak-serve --model models/qwen4-35b-a3b --no-vision --slots 4 --max-len
+8192`, `tools/gpu --exclusive`, two alternating 4-conversation batches of
+~3.2k-token prompts decoding 256 tokens across 4 concurrent streams while
+evicted slots spill to disk and previous turns restore):
+
+| config | aggregate 4-stream decode (3 rounds) | mean | vs baseline | `mincore` cached pages | `/proc/meminfo` `Cached` delta |
+|---|---|---:|---:|---:|---:|
+| `--prefix-cache-gb 8` (RAM baseline) | 89.61 / 80.42 / 94.97 | 88.34 tok/s | — | — | -479.7 MiB |
+| `--prefix-cache-gb 0.5 --prefix-store-dir ...` (two-tier) | 93.39 / 91.70 / 92.41 | **92.50 tok/s** | **+4.7%** | 0 / 584,314 | -500.0 MiB |
+| `--prefix-cache-gb 0 --prefix-store-dir ...` (disk-only) | 90.79 / 86.57 / 95.43 | **90.93 tok/s** | **+2.9%** | 0 / 566,313 | -498.8 MiB |
+
+No decode regression (releasing the 8 GiB RAM arena leaves more unified memory
+for the n-gram page cache), zero corruption, and zero page-cache residency.
+
 ### `n > 1`: one prefill, forked
 
 | prompt | n=1 | n=4: first choice / all 4 | 4 requests of n=1 at once: first / all 4 |

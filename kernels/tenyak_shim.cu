@@ -149,6 +149,36 @@ extern "C" int ty_device_sync(void) {
     return 0;
 }
 
+extern "C" int ty_event_create(void **ev) {
+    TY_CHECK(cudaEventCreateWithFlags((cudaEvent_t *)ev, cudaEventDisableTiming));
+    return 0;
+}
+extern "C" int ty_event_destroy(void *ev) {
+    TY_CHECK(cudaEventDestroy((cudaEvent_t)ev));
+    return 0;
+}
+extern "C" int ty_event_record(void *ev, void *stream) {
+    TY_CHECK(cudaEventRecord((cudaEvent_t)ev, (cudaStream_t)stream));
+    return 0;
+}
+extern "C" int ty_stream_wait_event(void *stream, void *ev) {
+    TY_CHECK(cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)ev, 0));
+    return 0;
+}
+extern "C" int ty_event_sync(void *ev) {
+    TY_CHECK(cudaEventSynchronize((cudaEvent_t)ev));
+    return 0;
+}
+// Returns 0 if ready, 1 if cudaErrorNotReady, or negative CUDA error code.
+extern "C" int ty_event_query(void *ev) {
+    cudaError_t e = cudaEventQuery((cudaEvent_t)ev);
+    if (e == cudaSuccess) return 0;
+    if (e == cudaErrorNotReady) return 1;
+    fprintf(stderr, "[tenyak] CUDA error cudaEventQuery at %s:%d: %s\n",
+            __FILE__, __LINE__, cudaGetErrorString(e));
+    return -(int)e;
+}
+
 // ------------------------------------------------- zero-copy host mappings
 
 // Page-lock an existing host range (e.g. an mmap'd safetensors shard) and make

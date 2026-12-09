@@ -369,6 +369,34 @@ impl Api {
     fn health(&self, conn: &mut Conn) -> io::Result<()> {
         let s = self.worker.stats();
         let draining = self.draining.load(Ordering::SeqCst);
+        let disk = json!({
+            "enabled": self.worker.info().prefix_store_disk_bytes > 0,
+            "budget_bytes": self.worker.info().prefix_store_disk_bytes,
+            "used_bytes": s.store_disk_used.load(Ordering::Relaxed),
+            "entries": s.store_disk_entries.load(Ordering::Relaxed),
+            "points": s.store_disk_points.load(Ordering::Relaxed),
+            "writes": s.store_disk_writes.load(Ordering::Relaxed),
+            "hits": s.store_disk_hits.load(Ordering::Relaxed),
+            "hit_tokens": s.store_disk_tokens.load(Ordering::Relaxed),
+            "evictions": s.store_disk_evictions.load(Ordering::Relaxed),
+            "expired": s.store_disk_expired.load(Ordering::Relaxed),
+            "corrupt": s.store_disk_corrupt.load(Ordering::Relaxed),
+            "skipped": s.store_disk_skipped.load(Ordering::Relaxed),
+        });
+        let store = json!({
+            "enabled": self.worker.info().prefix_store_bytes > 0 || self.worker.info().prefix_store_disk_bytes > 0,
+            "budget_bytes": self.worker.info().prefix_store_bytes,
+            "used_bytes": s.store_used.load(Ordering::Relaxed),
+            "entries": s.store_entries.load(Ordering::Relaxed),
+            "points": s.store_points.load(Ordering::Relaxed),
+            "hits": s.store_hits.load(Ordering::Relaxed),
+            "hit_tokens": s.store_tokens.load(Ordering::Relaxed),
+            "saves": s.store_saves.load(Ordering::Relaxed),
+            "evictions": s.store_evictions.load(Ordering::Relaxed),
+            "superseded": s.store_superseded.load(Ordering::Relaxed),
+            "skipped": s.store_skipped.load(Ordering::Relaxed),
+            "disk": disk,
+        });
         let body = json!({
             "status": if draining { "draining" } else { "ok" },
             "model": self.model_id,
@@ -407,19 +435,7 @@ impl Api {
                 // shallower resume (or a miss) and not kept by the store
                 "discards": s.prefix_discards.load(Ordering::Relaxed),
                 "lost_tokens": s.prefix_lost_tokens.load(Ordering::Relaxed),
-                "store": {
-                    "enabled": self.worker.info().prefix_store_bytes > 0,
-                    "budget_bytes": self.worker.info().prefix_store_bytes,
-                    "used_bytes": s.store_used.load(Ordering::Relaxed),
-                    "entries": s.store_entries.load(Ordering::Relaxed),
-                    "points": s.store_points.load(Ordering::Relaxed),
-                    "hits": s.store_hits.load(Ordering::Relaxed),
-                    "hit_tokens": s.store_tokens.load(Ordering::Relaxed),
-                    "saves": s.store_saves.load(Ordering::Relaxed),
-                    "evictions": s.store_evictions.load(Ordering::Relaxed),
-                    "superseded": s.store_superseded.load(Ordering::Relaxed),
-                    "skipped": s.store_skipped.load(Ordering::Relaxed),
-                },
+                "store": store,
             },
         });
         // 503 while draining, so a load balancer stops sending work here

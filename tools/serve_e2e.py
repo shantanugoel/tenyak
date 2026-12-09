@@ -1869,10 +1869,12 @@ def kill_server(proc):
 
 
 def run_robustness(args):
+    disk_dir = os.path.join(ROOT, f"tmp/serve-e2e-disk-{os.getpid()}")
+    shutil.rmtree(disk_dir, ignore_errors=True)
     for label, fn in [("queue", run_queue), ("queue-control", run_queue_control), ("timeout", run_timeout),
                       ("timeout-queue-wait", run_timeout_queue_wait), ("shutdown", run_shutdown),
                       ("shutdown-twice", run_shutdown_twice), ("cors-any", run_cors_any), ("n", run_n_robust),
-                      ("clamp", run_clamp), ("store", run_store), ("store-off", run_store_off)]:
+                      ("clamp", run_clamp), ("store", run_store), ("store-disk", run_store_disk), ("store-off", run_store_off)]:
         extra = {"queue": ["--slots", "1", "--max-queue", "1",
                            "--cors-origin", "http://ok.example,http://two.example", "--cors-origin", "http://three.example"],
                  "queue-control": ["--slots", "1"],
@@ -1884,6 +1886,7 @@ def run_robustness(args):
                  "n": ["--slots", "2", "--request-timeout", "4", "--shutdown-grace", "1"],
                  "clamp": ["--slots", "1", "--max-len", "512"],
                  "store": ["--slots", "2", "--prefix-cache-gb", "0.25"],
+                 "store-disk": ["--slots", "2", "--prefix-store-dir", disk_dir, "--prefix-store-gb", "0.25"],
                  "store-off": ["--slots", "2"]}[label]
         proc, base = start_server(args, extra, label)
         if base is None:
@@ -1895,6 +1898,7 @@ def run_robustness(args):
             check(f"{label}: ran to the end", False, repr(e))
         finally:
             kill_server(proc)
+    shutil.rmtree(disk_dir, ignore_errors=True)
 
 
 # ---- the prefix store (--prefix-cache-gb): more chats than slots ----------------
@@ -1959,6 +1963,33 @@ def run_store(base, proc):
           and 0 < val(m1, "tenyak:prefix_store_usage_perc") <= 1,
           f"store hits {d('tenyak:prefix_store_hits_total')}, tokens {d('tenyak:prefix_store_hit_tokens_total')}, "
           f"prefix hits {d('vllm:prefix_cache_hits_total')} vs {cached}")
+
+
+def run_store_disk(base, proc):
+    """--slots 2 --prefix-store-dir ... --prefix-store-gb 0.25 (0 RAM arena):
+    4 chats round robin, 3 turns — spills directly to O_DIRECT disk and
+    restores from disk on later turns."""
+    s, h0 = health(base)
+    m0 = parse_metrics(scrape(base)[2])
+    res = store_round_robin(base, store_tiny_docs(), 3, {"max_tokens": 8, "temperature": 0},
+                            ["Go on.", "And then?", "Why?"])
+    later = [x for row in res[1:] for x in row]
+    ok = all(p0 <= c < p for c, p, p0, _ in later)
+    check("prefix store disk: 4 chats on 2 slots (0 RAM arena): every later turn resumes at least at its previous prompt's end",
+          ok, f"(cached, prompt, previous prompt): {[x[:3] for x in later]}")
+    wait_until(lambda: health(base)[1].get("prefix_cache", {}).get("store", {}).get("disk", {}).get("writes", 0) >= len(later), 5)
+    s, h1 = health(base)
+    st = h1.get("prefix_cache", {}).get("store", {})
+    dk = st.get("disk", {})
+    m1 = parse_metrics(scrape(base)[2])
+    d = lambda n: val(m1, n) - val(m0, n)  # noqa: E731
+    check("prefix store disk: /health and /metrics report O_DIRECT disk writes, hits, zero corruptions",
+          st.get("enabled") is True and st.get("budget_bytes") == 0 and dk.get("enabled") is True
+          and dk.get("hits", 0) == len(later) and dk.get("writes", 0) >= len(later)
+          and dk.get("corrupt", 1) == 0 and 0 < dk.get("used_bytes", 0) <= dk.get("budget_bytes", 0)
+          and d("tenyak:prefix_store_disk_hits_total") == dk.get("hits", -1)
+          and d("tenyak:prefix_store_disk_writes_total") == dk.get("writes", -1),
+          f"health {json.dumps(dk)}, metrics hits={d('tenyak:prefix_store_disk_hits_total')}, writes={d('tenyak:prefix_store_disk_writes_total')}")
 
 
 def run_store_off(base, proc):

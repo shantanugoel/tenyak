@@ -83,9 +83,15 @@ pub struct EngineConfig {
     /// `tenyak_engine::prefix::PrefixConfig`.
     pub prefix_min_split: usize,
     pub prefix_min_spacing: usize,
-    /// `--prefix-cache-gb`: the prefix store's bytes (cached prefixes kept
-    /// beyond the slots); `None`: no store.
+    /// `--prefix-cache-gb`: the prefix store's RAM arena bytes (cached
+    /// prefixes kept beyond the slots); `None`: no RAM arena.
     pub prefix_store: Option<usize>,
+    /// `--prefix-store-dir`: directory for the O_DIRECT disk spill tier.
+    pub prefix_store_dir: Option<PathBuf>,
+    /// `--prefix-store-gb`: byte budget for the disk spill tier.
+    pub prefix_store_disk_bytes: u64,
+    /// `--prefix-store-ttl`: entry TTL in seconds (0 disables expiry).
+    pub prefix_store_ttl_secs: u64,
     /// At most this many requests wait for a slot; more are refused
     /// (`SubmitError::QueueFull`).  `None`: no bound.
     pub max_queue: Option<usize>,
@@ -108,8 +114,12 @@ pub struct EngineInfo {
     /// Device bytes of one prefix-cache snapshot and of the whole pool.
     pub prefix_snapshot_bytes: usize,
     pub prefix_pool_bytes: usize,
-    /// The prefix store's arena, in bytes (0: none).
+    /// The prefix store's RAM arena, in bytes (0: none).
     pub prefix_store_bytes: usize,
+    /// The prefix store's O_DIRECT disk spill tier budget (0: off) and
+    /// entries recovered from disk on startup.
+    pub prefix_store_disk_bytes: u64,
+    pub prefix_store_disk_recovered: u64,
     /// Bytes of one token's KV rows and pooled keys (trunk and MTP head).
     pub kv_token_bytes: usize,
     /// The pooled KV cache's budget (`None`: dense), and the device bytes
@@ -166,6 +176,17 @@ pub struct WorkerStats {
     pub store_used: AtomicU64,
     pub store_entries: AtomicU64,
     pub store_points: AtomicU64,
+    /// O_DIRECT disk spill tier counters and occupancy.
+    pub store_disk_used: AtomicU64,
+    pub store_disk_entries: AtomicU64,
+    pub store_disk_points: AtomicU64,
+    pub store_disk_writes: AtomicU64,
+    pub store_disk_hits: AtomicU64,
+    pub store_disk_tokens: AtomicU64,
+    pub store_disk_evictions: AtomicU64,
+    pub store_disk_expired: AtomicU64,
+    pub store_disk_corrupt: AtomicU64,
+    pub store_disk_skipped: AtomicU64,
     /// Pooled KV cache: bytes backed in all, and for running requests;
     /// preemptions, idle slots evicted, requests ended for lack of room.
     pub kv_used: AtomicUsize,
@@ -206,6 +227,16 @@ impl WorkerStats {
             store_used: AtomicU64::new(0),
             store_entries: AtomicU64::new(0),
             store_points: AtomicU64::new(0),
+            store_disk_used: AtomicU64::new(0),
+            store_disk_entries: AtomicU64::new(0),
+            store_disk_points: AtomicU64::new(0),
+            store_disk_writes: AtomicU64::new(0),
+            store_disk_hits: AtomicU64::new(0),
+            store_disk_tokens: AtomicU64::new(0),
+            store_disk_evictions: AtomicU64::new(0),
+            store_disk_expired: AtomicU64::new(0),
+            store_disk_corrupt: AtomicU64::new(0),
+            store_disk_skipped: AtomicU64::new(0),
             kv_used: AtomicUsize::new(0),
             kv_running: AtomicUsize::new(0),
             kv_preemptions: AtomicU64::new(0),
@@ -373,6 +404,8 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         prefix_snapshot_bytes: 0,
         prefix_pool_bytes: 0,
         prefix_store_bytes: 0,
+        prefix_store_disk_bytes: 0,
+        prefix_store_disk_recovered: 0,
         kv_token_bytes: engine.kv_token_bytes(),
         kv_budget: engine.kv_budget(),
         kv_dtype: engine.kv_dtype(),
@@ -386,13 +419,20 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
             min_split: cfg.prefix_min_split,
             min_spacing: cfg.prefix_min_spacing,
             store_bytes: cfg.prefix_store.unwrap_or(0),
+            store_dir: cfg.prefix_store_dir.clone(),
+            store_disk_bytes: cfg.prefix_store_disk_bytes,
+            store_ttl_secs: cfg.prefix_store_ttl_secs,
             ..PrefixConfig::default()
         })?;
         let pc = sched.prefix_cache_mut().expect("just enabled");
         pc.set_log(true);
         info.prefix_snapshot_bytes = pc.snapshot_bytes();
         info.prefix_pool_bytes = pc.device_bytes();
-        info.prefix_store_bytes = pc.store_stats().map_or(0, |s| s.budget_bytes as usize);
+        if let Some(s) = pc.store_stats() {
+            info.prefix_store_bytes = s.budget_bytes as usize;
+            info.prefix_store_disk_bytes = s.disk_budget_bytes;
+            info.prefix_store_disk_recovered = s.disk_entries;
+        }
     }
     Ok((sched, info))
 }
@@ -426,6 +466,7 @@ impl Worker {
             if self.timeout.is_some() {
                 self.expire(sched);
             }
+            sched.poll_prefix_disk();
             stats.active.store(self.active.len(), Ordering::Relaxed);
             publish(sched, &stats);
 
@@ -734,8 +775,29 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
             stats.store_points.store(s.points, Ordering::Relaxed);
             m.store_saves.store(s.saves, Ordering::Relaxed);
             m.store_evictions.store(s.evictions, Ordering::Relaxed);
-            m.store_usage.set(s.used_bytes as f64 / s.budget_bytes.max(1) as f64);
+            m.store_usage.set(if s.budget_bytes > 0 { s.used_bytes as f64 / s.budget_bytes as f64 } else { 0.0 });
             m.store_entries.set(s.entries as f64);
+            stats.store_disk_used.store(s.disk_used_bytes, Ordering::Relaxed);
+            stats.store_disk_entries.store(s.disk_entries, Ordering::Relaxed);
+            stats.store_disk_points.store(s.disk_points, Ordering::Relaxed);
+            stats.store_disk_writes.store(s.disk_writes, Ordering::Relaxed);
+            stats.store_disk_hits.store(s.disk_hits, Ordering::Relaxed);
+            stats.store_disk_tokens.store(s.disk_hit_tokens, Ordering::Relaxed);
+            stats.store_disk_evictions.store(s.disk_evictions, Ordering::Relaxed);
+            stats.store_disk_expired.store(s.disk_expired, Ordering::Relaxed);
+            stats.store_disk_corrupt.store(s.disk_corrupt, Ordering::Relaxed);
+            stats.store_disk_skipped.store(s.disk_skipped, Ordering::Relaxed);
+            m.store_disk_hits.store(s.disk_hits, Ordering::Relaxed);
+            m.store_disk_tokens.store(s.disk_hit_tokens, Ordering::Relaxed);
+            m.store_disk_writes.store(s.disk_writes, Ordering::Relaxed);
+            m.store_disk_evictions.store(s.disk_evictions, Ordering::Relaxed);
+            m.store_disk_corrupt.store(s.disk_corrupt, Ordering::Relaxed);
+            m.store_disk_usage.set(if s.disk_budget_bytes > 0 {
+                s.disk_used_bytes as f64 / s.disk_budget_bytes as f64
+            } else {
+                0.0
+            });
+            m.store_disk_entries.set(s.disk_entries as f64);
         }
     }
 }

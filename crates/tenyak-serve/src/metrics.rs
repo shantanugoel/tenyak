@@ -183,6 +183,14 @@ pub struct Metrics {
     pub store_evictions: AtomicU64,
     pub store_usage: Gauge,
     pub store_entries: Gauge,
+    /// The O_DIRECT disk spill tier (`--prefix-store-dir`, issue #41).
+    pub store_disk_hits: AtomicU64,
+    pub store_disk_tokens: AtomicU64,
+    pub store_disk_writes: AtomicU64,
+    pub store_disk_evictions: AtomicU64,
+    pub store_disk_corrupt: AtomicU64,
+    pub store_disk_usage: Gauge,
+    pub store_disk_entries: Gauge,
     // ---- histograms -------------------------------------------------------
     pub ttft: Histogram,
     pub itl: Histogram,
@@ -223,6 +231,13 @@ impl Metrics {
             store_evictions: AtomicU64::new(0),
             store_usage: Gauge::default(),
             store_entries: Gauge::default(),
+            store_disk_hits: AtomicU64::new(0),
+            store_disk_tokens: AtomicU64::new(0),
+            store_disk_writes: AtomicU64::new(0),
+            store_disk_evictions: AtomicU64::new(0),
+            store_disk_corrupt: AtomicU64::new(0),
+            store_disk_usage: Gauge::default(),
+            store_disk_entries: Gauge::default(),
             ttft: Histogram::new(TTFT_BUCKETS.to_vec()),
             itl: Histogram::new(ITL_BUCKETS.to_vec()),
             e2e: Histogram::new(REQUEST_BUCKETS.to_vec()),
@@ -379,6 +394,55 @@ impl Metrics {
             self.store_usage.get(),
         );
         gauge(&mut out, "tenyak:prefix_store_entries", "Prefixes held in the prefix store.", &label, self.store_entries.get());
+        counter(
+            &mut out,
+            "tenyak:prefix_store_disk_hits_total",
+            "Prefix-cache hits restored from the O_DIRECT disk spill tier (--prefix-store-dir).",
+            &label,
+            ld(&self.store_disk_hits),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_store_disk_hit_tokens_total",
+            "Prompt tokens restored from the O_DIRECT disk spill tier.",
+            &label,
+            ld(&self.store_disk_tokens),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_store_disk_writes_total",
+            "Prefix entries written to the O_DIRECT disk spill tier.",
+            &label,
+            ld(&self.store_disk_writes),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_store_disk_evictions_total",
+            "Disk spill tier entries evicted to stay within --prefix-store-gb.",
+            &label,
+            ld(&self.store_disk_evictions),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_store_disk_corrupt_total",
+            "Torn or checksum-failed disk spill tier entries dropped.",
+            &label,
+            ld(&self.store_disk_corrupt),
+        );
+        gauge(
+            &mut out,
+            "tenyak:prefix_store_disk_usage_perc",
+            "Disk spill tier bytes held over --prefix-store-gb. 1 means 100 percent.",
+            &label,
+            self.store_disk_usage.get(),
+        );
+        gauge(
+            &mut out,
+            "tenyak:prefix_store_disk_entries",
+            "Prefixes held in the O_DIRECT disk spill tier.",
+            &label,
+            self.store_disk_entries.get(),
+        );
 
         histogram(&mut out, "vllm:time_to_first_token_seconds", "Time from arrival to the first token.", &label, &self.ttft);
         histogram(&mut out, "vllm:inter_token_latency_seconds", "Time between a request's successive steps that emitted tokens.", &label, &self.itl);

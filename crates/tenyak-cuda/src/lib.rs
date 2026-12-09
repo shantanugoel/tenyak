@@ -48,6 +48,12 @@ extern "C" {
     fn ty_stream_destroy(s: *mut c_void) -> c_int;
     fn ty_stream_sync(s: *mut c_void) -> c_int;
     fn ty_device_sync() -> c_int;
+    fn ty_event_create(ev: *mut *mut c_void) -> c_int;
+    fn ty_event_destroy(ev: *mut c_void) -> c_int;
+    fn ty_event_record(ev: *mut c_void, stream: *mut c_void) -> c_int;
+    fn ty_stream_wait_event(stream: *mut c_void, ev: *mut c_void) -> c_int;
+    fn ty_event_sync(ev: *mut c_void) -> c_int;
+    fn ty_event_query(ev: *mut c_void) -> c_int;
 
     fn ty_lt_create(workspace_mb: usize) -> *mut LtHandle;
     fn ty_lt_destroy(lt: *mut LtHandle);
@@ -381,7 +387,65 @@ impl Stream {
         }
         Ok(())
     }
+    /// Order all subsequent work on this stream after `ev` completes.
+    pub fn wait_event(&self, ev: &Event) -> CudaResult<()> {
+        let rc = unsafe { ty_stream_wait_event(self.ptr, ev.ptr) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
 }
+
+/// A lightweight CUDA event (`cudaEventDisableTiming`) for cross-stream and
+/// host-thread synchronisation without stalling the engine stream.
+pub struct Event {
+    ptr: *mut c_void,
+}
+
+impl Event {
+    pub fn new() -> CudaResult<Self> {
+        let mut ptr = std::ptr::null_mut();
+        let rc = unsafe { ty_event_create(&mut ptr) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self { ptr })
+    }
+    pub fn record(&self, s: &Stream) -> CudaResult<()> {
+        let rc = unsafe { ty_event_record(self.ptr, s.as_ptr()) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+    pub fn sync(&self) -> CudaResult<()> {
+        let rc = unsafe { ty_event_sync(self.ptr) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    }
+    pub fn is_ready(&self) -> CudaResult<bool> {
+        let rc = unsafe { ty_event_query(self.ptr) };
+        match rc {
+            0 => Ok(true),
+            1 => Ok(false),
+            neg => Err(-neg),
+        }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { ty_event_destroy(self.ptr) };
+    }
+}
+
+// SAFETY: a CUDA event handle is process-wide; recording on one thread and
+// waiting/querying on another is explicitly supported by the CUDA runtime.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
 
 impl Stream {
     /// Start recording this stream's work into a graph instead of running it

@@ -161,7 +161,8 @@ struct Ctx {
 
 impl Ctx {
     fn sched(&mut self, spec: usize, fault: Fault) -> Scheduler {
-        self.sched_cfg(spec, fault, self.pcfg)
+        let cfg = self.pcfg.clone();
+        self.sched_cfg(spec, fault, cfg)
     }
     fn sched_cfg(&mut self, spec: usize, fault: Fault, pcfg: PrefixConfig) -> Scheduler {
         let mut sc = Scheduler::new(self.eng.take().expect("engine"), self.budget, self.chunk).expect("scheduler");
@@ -385,7 +386,7 @@ fn busy_copy_check(ctx: &mut Ctx, sh: &Shared, spec: usize, name: &str, fail: &m
 /// at its live end.  Returns the admission that took the slot, the prefix
 /// cache's totals, and the next turn's admission.
 fn shallow_resume(ctx: &mut Ctx, sh: &Shared, store_bytes: usize, new_msg: &[u32], busy_users: &[Vec<u32>]) -> (Admission, tenyak_engine::prefix::PrefixStats, Admission, Admission) {
-    let pcfg = PrefixConfig { store_bytes, ..ctx.pcfg };
+    let pcfg = PrefixConfig { store_bytes, ..ctx.pcfg.clone() };
     let mut sc = ctx.sched_cfg(0, Fault::None, pcfg);
     // conversation X leaves its live end in a slot
     let x = ctx.run(&mut sc, "holder", &sh.conv(0));
@@ -459,7 +460,7 @@ fn store_scenario(
     store_bytes: usize,
     m: usize,
 ) -> (Vec<Step>, Vec<Vec<(&'static str, u64)>>, tenyak_engine::prefixstore::StoreStats, u64) {
-    let cfg = PrefixConfig { store_bytes, ..ctx.pcfg };
+    let cfg = PrefixConfig { store_bytes, ..ctx.pcfg.clone() };
     let mut sc = ctx.sched_cfg(spec, fault, cfg);
     let mut steps = Vec::new();
     let mut digests = Vec::new();
@@ -527,7 +528,7 @@ fn main() {
     // ~2.6k-token prompts in 1024-row steps.
     let (budget, chunk, max_len, m) = if tiny { (32, 16, 1024, 12) } else { (1024, 512, 8192, 24) };
     let pcfg = if tiny {
-        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0 }
+        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0, ..PrefixConfig::default() }
     } else {
         PrefixConfig::default()
     };
@@ -555,7 +556,7 @@ fn main() {
     // (the tiny model's vision config is not one the engine's tower supports)
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
     let has_head = eng.mtp.is_some();
-    let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg, image_token, sampled: false };
+    let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false };
     let mut fails = 0usize;
     let mut fail = |msg: String| {
         println!("FAIL {msg}");
@@ -1026,6 +1027,134 @@ fn main() {
                 fail(format!("negative control {fault:?} on a store resume was not caught"));
             }
         }
+        // ---- O_DIRECT disk spill tier (#41): evict -> restore + disk-only + restart + mincore
+        {
+            let disk_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-disk-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            let small_l1 = if tiny { 16 << 20 } else { 512 << 20 };
+            let disk_budget: u64 = if tiny { 128 << 20 } else { 8u64 << 30 };
+            let dcfg = PrefixConfig {
+                store_bytes: small_l1,
+                store_dir: Some(disk_dir.clone()),
+                store_disk_bytes: disk_budget,
+                ..ctx.pcfg.clone()
+            };
+            // A. Two-tier: small L1 forces evictions while write-behind persists entries to disk.
+            let mut sc = ctx.sched_cfg(k_head, Fault::None, dcfg.clone());
+            let mut prompts: Vec<Vec<u32>> = convs.clone();
+            let mut turn1_out: Vec<Vec<u32>> = Vec::new();
+            for p in &prompts {
+                let s = ctx.run(&mut sc, "disk tier: turn 1", &req(p.clone(), m));
+                sc.flush_prefix_disk();
+                turn1_out.push(s.out.tokens);
+            }
+            for (p, r) in prompts.iter_mut().zip(&turn1_out) {
+                p.extend(r);
+                p.extend(&msgs[0]);
+            }
+            let st_mid = sc.prefix_cache().unwrap().store_stats().expect("store stats");
+            let mut disk_hits = 0usize;
+            let mut disk_steps: Vec<(Step, Vec<(&'static str, u64)>)> = Vec::new();
+            for p in &prompts {
+                let s = ctx.run(&mut sc, "disk tier: turn 2", &req(p.clone(), m));
+                let dg = sc.engine().slot_digest(s.adm.slot).expect("digest");
+                if s.adm.from_disk {
+                    disk_hits += 1;
+                    disk_steps.push((s, dg));
+                }
+                sc.flush_prefix_disk();
+            }
+            let st_end = sc.prefix_cache().unwrap().store_stats().expect("store stats");
+            let disk_paths = sc.prefix_cache().unwrap().disk_entry_paths();
+            if let Err(e) = sc.check_invariants() {
+                fail(format!("disk tier (two-tier) invariants failed: {e}"));
+            }
+            ctx.put(sc);
+            let mut exact_ok = 0usize;
+            for (s, dg) in &disk_steps {
+                let (cold, dc) = ctx.cold_spec(s, k_head);
+                if cold.hashes == s.out.hashes && dg.iter().zip(&dc).all(|(a, b)| a.1 == b.1) {
+                    exact_ok += 1;
+                }
+            }
+            let mut total_resident = 0usize;
+            let mut total_pages = 0usize;
+            for (_, p) in &disk_paths {
+                let (res, np) = tenyak_engine::prefixdisk::file_resident_pages(p).expect("mincore");
+                total_resident += res;
+                total_pages += np;
+            }
+            println!(
+                "disk tier (two-tier): {disk_hits} disk hits ({exact_ok}/{} bit-identical rows+state), {} L1 evictions, {} disk writes, mincore {total_resident}/{total_pages} pages cached",
+                disk_steps.len(),
+                st_mid.evictions,
+                st_end.disk_writes
+            );
+            if disk_hits == 0 || exact_ok != disk_steps.len() || st_mid.evictions == 0 || st_end.disk_writes == 0 || total_resident != 0 {
+                fail(format!(
+                    "disk tier two-tier failed: disk_hits={disk_hits}, exact={exact_ok}/{}, evictions={}, writes={}, resident={total_resident}",
+                    disk_steps.len(),
+                    st_mid.evictions,
+                    st_end.disk_writes
+                ));
+            }
+
+            // B. Disk-only mode (0 GiB RAM arena) + restart recovery.
+            let disk_only_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-diskonly-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&disk_only_dir);
+            let docfg = PrefixConfig {
+                store_bytes: 0,
+                store_dir: Some(disk_only_dir.clone()),
+                store_disk_bytes: disk_budget,
+                ..ctx.pcfg.clone()
+            };
+            let mut sc = ctx.sched_cfg(k_head, Fault::None, docfg.clone());
+            let mut replies = Vec::new();
+            for p in &convs[..5] {
+                let s = ctx.run(&mut sc, "disk-only: turn 1", &req(p.clone(), m));
+                sc.flush_prefix_disk();
+                replies.push(s.out.tokens);
+            }
+            let st_do = sc.prefix_cache().unwrap().store_stats().expect("store stats");
+            ctx.put(sc);
+            // Fresh scheduler pointing at the same directory: recovers index from disk!
+            let mut sc = ctx.sched_cfg(k_head, Fault::None, docfg);
+            let st_rec = sc.prefix_cache().unwrap().store_stats().expect("store stats");
+            let mut p0_t2 = convs[0].clone();
+            p0_t2.extend(&replies[0]);
+            p0_t2.extend(&msgs[0]);
+            let s_rec = ctx.run(&mut sc, "disk-only: restart turn 2", &req(p0_t2, m));
+            let dg_rec = sc.engine().slot_digest(s_rec.adm.slot).expect("digest");
+            let rec_paths = sc.prefix_cache().unwrap().disk_entry_paths();
+            if let Err(e) = sc.check_invariants() {
+                fail(format!("disk-only invariants failed: {e}"));
+            }
+            ctx.put(sc);
+            let (cold_rec, dc_rec) = ctx.cold_spec(&s_rec, k_head);
+            let rec_same = cold_rec.hashes == s_rec.out.hashes && dg_rec.iter().zip(&dc_rec).all(|(a, b)| a.1 == b.1);
+            let mut rec_resident = 0usize;
+            for (_, p) in &rec_paths {
+                rec_resident += tenyak_engine::prefixdisk::file_resident_pages(p).expect("mincore").0;
+            }
+            println!(
+                "disk tier (0-RAM + restart): saved {} entries, recovered {}, restored {} tokens (from_disk={}), bit-identical={rec_same}, mincore {rec_resident} pages",
+                st_do.disk_entries, st_rec.disk_entries, s_rec.adm.cached, s_rec.adm.from_disk
+            );
+            if st_do.budget_bytes != 0
+                || st_rec.disk_entries == 0
+                || !s_rec.adm.from_disk
+                || s_rec.adm.cached == 0
+                || !rec_same
+                || rec_resident != 0
+            {
+                fail(format!(
+                    "disk-only + restart failed: budget={}, rec={}, from_disk={}, cached={}, same={rec_same}, resident={rec_resident}",
+                    st_do.budget_bytes, st_rec.disk_entries, s_rec.adm.from_disk, s_rec.adm.cached
+                ));
+            }
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            let _ = std::fs::remove_dir_all(&disk_only_dir);
+        }
     }
 
     // ---- speculation after hits == plain ---------------------------------
@@ -1164,7 +1293,7 @@ fn run_faults(dir: &Path, vocab: usize) {
 
     // ---- section 1: a store copy failure leaks no blocks -----------------
     // (one 2-slot engine, handed from scheduler to scheduler)
-    let pcfg1 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 32 << 20 };
+    let pcfg1 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 32 << 20, ..PrefixConfig::default() };
     let mut eng = Engine::new(dir, 32, 2, 1024, SPEC_MAX_ROWS).expect("engine");
     let n_ranges = eng.store_range_count();
     let n_pieces = eng.prefix_piece_count();
@@ -1183,7 +1312,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     for (name, call) in cases {
         s1_total += 1;
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
-        sc.enable_prefix_cache(pcfg1).expect("prefix cache");
+        sc.enable_prefix_cache(pcfg1.clone()).expect("prefix cache");
         sc.prefix_cache_mut().expect("a cache").set_record(true);
         let mut bad: Vec<String> = Vec::new();
         // A: a message boundary at 32 leaves a snapshot below its end, so a
@@ -1235,7 +1364,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     {
         s1_total += 1;
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
-        sc.enable_prefix_cache(pcfg1).expect("prefix cache");
+        sc.enable_prefix_cache(pcfg1.clone()).expect("prefix cache");
         sc.prefix_cache_mut().expect("a cache").set_record(true);
         let mut bad: Vec<String> = Vec::new();
         // A -> slot 0, B -> slot 1
@@ -1324,7 +1453,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     let short_len = 64usize;
     let long_len = BLOCK / per_tok + 64;
     let faults_max_len = (long_len + 512).max(2560);
-    let pcfg2 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 4 * BLOCK };
+    let pcfg2 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 4 * BLOCK, ..PrefixConfig::default() };
     let eng2 = Engine::new(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS).expect("engine");
     let mut sc = Scheduler::new(eng2, 256, 256).expect("scheduler");
     if sc.engine().mtp.is_some() {
@@ -1390,7 +1519,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     drop(sc);
 
     // ---- section 3: a spill that does not fit keeps the superseded entry --
-    let pcfg3 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 2 * BLOCK };
+    let pcfg3 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 2 * BLOCK, ..PrefixConfig::default() };
     let eng3 = Engine::new(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS).expect("engine");
     let mut sc = Scheduler::new(eng3, 256, 256).expect("scheduler");
     if sc.engine().mtp.is_some() {
@@ -1465,7 +1594,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     drop(sc);
 
     // ---- section 4: a failed resume frees its slot -----------------------
-    let pcfg4 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0 };
+    let pcfg4 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0, ..PrefixConfig::default() };
     let sys = text(30, 40);
     let u1 = text(31, 20);
     let u2 = text(32, 20);
@@ -1473,7 +1602,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     for (name, arm_copy) in [("CopyFault", true), ("RestoreFault", false)] {
         let eng4 = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
         let mut sc = Scheduler::new(eng4, 32, 16).expect("scheduler");
-        sc.enable_prefix_cache(pcfg4).expect("prefix cache");
+        sc.enable_prefix_cache(pcfg4.clone()).expect("prefix cache");
         sc.prefix_cache_mut().expect("a cache").set_record(true);
         let mut bad: Vec<String> = Vec::new();
         let mut c1 = sys.clone();
@@ -1525,7 +1654,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     );
 
     // ---- section 5: a failed store resume still frees its slot -----------
-    let pcfg5 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 16 << 20 };
+    let pcfg5 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 16 << 20, ..PrefixConfig::default() };
     let mut eng5 = Engine::with_kv_cache(dir, 32, 2, 256, SPEC_MAX_ROWS, Some(64 << 20)).expect("engine");
     let unit = eng5.kv_fresh(255);
     eng5.set_kv_budget(unit).expect("budget");
@@ -1588,8 +1717,180 @@ fn run_faults(dir: &Path, vocab: usize) {
     );
     drop(sc);
 
+    // ---- section 6: O_DIRECT disk tier negative controls (#41) -----------
+    // Torn header, truncated payload, single-bit flip (header + payload),
+    // fingerprint mismatch (bf16 vs fp8 KV), and disk-budget eviction.
+    let mut bad: Vec<String> = Vec::new();
+    let fault_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-faults-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&fault_dir);
+    let make_disk_entry = |dir_p: &std::path::Path, seed_id: usize| -> (Vec<u32>, Vec<u32>, std::path::PathBuf) {
+        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(PrefixConfig {
+            checkpoints: 0,
+            tail_min_prompt: 4096,
+            tail: 4,
+            min_spacing: 4096,
+            min_split: 4096,
+            store_bytes: 0,
+            store_dir: Some(dir_p.to_path_buf()),
+            store_disk_bytes: 128 << 20,
+            ..PrefixConfig::default()
+        })
+        .expect("prefix cache");
+        sc.prefix_cache_mut().unwrap().set_record(true);
+        let p1 = text(seed_id, 64);
+        let id1 = sc.submit(p1.clone(), 4);
+        while !sc.is_idle() {
+            sc.step().expect("p1 step");
+        }
+        let p1_reply = sc.take_finished().into_iter().find(|(i, _)| *i == id1).unwrap().1;
+        // Occupy slot 1, then evict slot 0 by running a 3rd conversation so p1 spills to disk.
+        let _ = run_to_idle(&mut sc, text(seed_id + 1, 64), 2, Vec::new()).expect("p2");
+        let _ = run_to_idle(&mut sc, text(seed_id + 2, 64), 2, Vec::new()).expect("p3");
+        sc.flush_prefix_disk();
+        let paths = sc.prefix_cache().unwrap().disk_entry_paths();
+        let entry_path = paths.first().expect("spilled disk entry").1.clone();
+        // Cold reference for p1 + p1_reply + follow-up on a fresh engine.
+        let mut p1_t2 = p1.clone();
+        p1_t2.extend(&p1_reply);
+        p1_t2.extend(text(seed_id + 9, 12));
+        drop(sc);
+        let eng_cold = Engine::new(dir, 32, 1, 256, SPEC_MAX_ROWS).expect("engine cold");
+        let mut sc_cold = Scheduler::new(eng_cold, 32, 16).expect("sched cold");
+        let id = sc_cold.submit(p1_t2.clone(), 4);
+        while !sc_cold.is_idle() {
+            sc_cold.step().expect("cold step");
+        }
+        let cold_toks = sc_cold.take_finished().into_iter().find(|(i, _)| *i == id).unwrap().1;
+        (p1_t2, cold_toks, entry_path)
+    };
+
+    // 6a. Torn header (truncated mid-header to 2048 bytes): dropped on startup scan.
+    {
+        let d = fault_dir.join("torn-hdr");
+        let (_, _, fpath) = make_disk_entry(&d, 60);
+        let f = std::fs::OpenOptions::new().write(true).open(&fpath).expect("open");
+        f.set_len(2048).expect("truncate");
+        drop(f);
+        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(PrefixConfig {
+            store_bytes: 0,
+            store_dir: Some(d.clone()),
+            store_disk_bytes: 128 << 20,
+            ..PrefixConfig::default()
+        })
+        .expect("prefix cache");
+        let st = sc.prefix_cache().unwrap().store_stats().unwrap();
+        if st.disk_corrupt != 1 || st.disk_entries != 0 || fpath.exists() {
+            bad.push(format!("torn header not caught: corrupt={}, entries={}, exists={}", st.disk_corrupt, st.disk_entries, fpath.exists()));
+        }
+        if let Err(e) = sc.check_invariants() {
+            bad.push(format!("torn header invariants: {e}"));
+        }
+    }
+
+    // 6b. Single-bit flip in header: caught on restore/scan, dropped cleanly.
+    {
+        let d = fault_dir.join("flip-hdr");
+        let (_, _, fpath) = make_disk_entry(&d, 70);
+        let mut bytes = std::fs::read(&fpath).expect("read");
+        bytes[32] ^= 0x01;
+        std::fs::write(&fpath, &bytes).expect("write");
+        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(PrefixConfig {
+            store_bytes: 0,
+            store_dir: Some(d.clone()),
+            store_disk_bytes: 128 << 20,
+            ..PrefixConfig::default()
+        })
+        .expect("prefix cache");
+        let st = sc.prefix_cache().unwrap().store_stats().unwrap();
+        if st.disk_corrupt != 1 || st.disk_entries != 0 || fpath.exists() {
+            bad.push(format!("header bit-flip not caught: corrupt={}, entries={}, exists={}", st.disk_corrupt, st.disk_entries, fpath.exists()));
+        }
+    }
+
+    // 6c. Single-bit flip in payload (KV/state bytes): header passes startup scan,
+    //     payload checksum catches it during restore, unlinks file, falls back to cold prefill!
+    {
+        let d = fault_dir.join("flip-payload");
+        let (p_t2, cold_toks, fpath) = make_disk_entry(&d, 80);
+        let mut bytes = std::fs::read(&fpath).expect("read");
+        let flip_off = bytes.len() - 4096;
+        bytes[flip_off] ^= 0x80;
+        std::fs::write(&fpath, &bytes).expect("write");
+        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(PrefixConfig {
+            store_bytes: 0,
+            store_dir: Some(d.clone()),
+            store_disk_bytes: 128 << 20,
+            ..PrefixConfig::default()
+        })
+        .expect("prefix cache");
+        sc.prefix_cache_mut().unwrap().set_record(true);
+        let st0 = sc.prefix_cache().unwrap().store_stats().unwrap();
+        let id = sc.submit(p_t2, 4);
+        while !sc.is_idle() {
+            sc.step().expect("fallback step");
+        }
+        let got_toks = sc.take_finished().into_iter().find(|(i, _)| *i == id).unwrap().1;
+        let adm = sc.take_admissions().pop().expect("admission").1;
+        let st1 = sc.prefix_cache().unwrap().store_stats().unwrap();
+        if st0.disk_entries != 1 || st1.disk_corrupt != 1 || adm.from_disk || adm.cached != 0 || fpath.exists() || got_toks != cold_toks {
+            bad.push(format!(
+                "payload bit-flip not caught cleanly: pre_entries={}, corrupt={}, from_disk={}, cached={}, exists={}, toks_match={}",
+                st0.disk_entries, st1.disk_corrupt, adm.from_disk, adm.cached, fpath.exists(), got_toks == cold_toks
+            ));
+        }
+        if let Err(e) = sc.check_invariants() {
+            bad.push(format!("payload bit-flip invariants: {e}"));
+        }
+    }
+
+    // 6d. Fingerprint mismatch: entry saved under current KvDtype is rejected by another KvDtype.
+    {
+        let d = fault_dir.join("fp-mismatch");
+        let (_, _, fpath) = make_disk_entry(&d, 90);
+        let cur_dt = Engine::new(dir, 32, 1, 256, SPEC_MAX_ROWS).expect("eng").kv_dtype();
+        let other_dt = if cur_dt == tenyak_engine::KvDtype::Fp8 {
+            tenyak_engine::KvDtype::Bf16
+        } else {
+            tenyak_engine::KvDtype::Fp8
+        };
+        let eng_other = Engine::with_kv_options(dir, 32, 2, 256, SPEC_MAX_ROWS, None, other_dt).expect("other engine");
+        let mut sc = Scheduler::new(eng_other, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(PrefixConfig {
+            store_bytes: 0,
+            store_dir: Some(d.clone()),
+            store_disk_bytes: 128 << 20,
+            ..PrefixConfig::default()
+        })
+        .expect("prefix cache");
+        let st = sc.prefix_cache().unwrap().store_stats().unwrap();
+        if st.disk_fingerprint_mismatches != 1 || st.disk_entries != 0 || !fpath.exists() {
+            bad.push(format!(
+                "fingerprint mismatch not rejected cleanly: mismatches={}, entries={}, file_preserved={}",
+                st.disk_fingerprint_mismatches, st.disk_entries, fpath.exists()
+            ));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&fault_dir);
+    let s6_ok = bad.is_empty();
+    for b in bad {
+        fail(format!("section 6: {b}"));
+    }
+    println!(
+        "faults: disk tier controls (torn header, header+payload bit-flip, fingerprint mismatch): {}",
+        if s6_ok { "ok" } else { "FAILED" }
+    );
+
     if fails == 0 {
-        println!("faults: all 5 sections passed");
+        println!("faults: all 6 sections passed");
         println!("prefixcheck: PASS");
     } else {
         println!("prefixcheck: FAIL ({fails})");

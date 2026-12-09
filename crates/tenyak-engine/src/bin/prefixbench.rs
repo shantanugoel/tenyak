@@ -79,6 +79,8 @@ fn main() {
     let mut shared: Vec<usize> = Vec::new();
     let (mut reply, mut new, mut reps) = (64usize, 256usize, 2usize);
     let (mut interleave, mut nslots, mut turns, mut store_gb) = (0usize, 4usize, 3usize, 0.0f64);
+    let mut store_dir: Option<std::path::PathBuf> = None;
+    let mut store_disk_gb: f64 = 64.0;
     let mut i = 2;
     while i + 1 < args.len() {
         let v = &args[i + 1];
@@ -93,6 +95,8 @@ fn main() {
             "--slots" => nslots = v.parse().expect("--slots"),
             "--turns" => turns = v.parse().expect("--turns"),
             "--store-gb" => store_gb = v.parse().expect("--store-gb"),
+            "--store-dir" => store_dir = Some(std::path::PathBuf::from(v)),
+            "--store-disk-gb" => store_disk_gb = v.parse().expect("--store-disk-gb"),
             other => panic!("unknown argument {other}"),
         }
         i += 2;
@@ -140,8 +144,18 @@ fn main() {
     if interleave > 0 {
         let h = hist[0];
         let store = tenyak_engine::kvpool::gib_bytes(store_gb).unwrap_or(0);
+        let disk_bytes = store_dir
+            .as_ref()
+            .and_then(|_| tenyak_engine::kvpool::gib_bytes(store_disk_gb))
+            .map_or(0, |b| b as u64);
         let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
-        sc.enable_prefix_cache(PrefixConfig { store_bytes: store, ..PrefixConfig::default() }).expect("prefix cache");
+        sc.enable_prefix_cache(PrefixConfig {
+            store_bytes: store,
+            store_dir: store_dir.clone(),
+            store_disk_bytes: disk_bytes,
+            ..PrefixConfig::default()
+        })
+        .expect("prefix cache");
         sc.prefix_cache_mut().unwrap().set_record(true);
         let pc = sc.prefix_cache().unwrap();
         let e = sc.engine();
@@ -166,6 +180,9 @@ fn main() {
             let mut short = Vec::new();
             for (c, p) in prompts.iter_mut().enumerate() {
                 let (tt, out, got) = turn(&mut sc, p, reply, Vec::new());
+                if store_dir.is_some() {
+                    sc.flush_prefix_disk();
+                }
                 ttft.push(tt);
                 if t > 0 && got + new + 1 < p.len() {
                     short.push(c);
@@ -208,6 +225,28 @@ fn main() {
                 mib(s.used_bytes as usize),
                 mib(s.budget_bytes as usize)
             );
+            if s.disk_enabled {
+                let mut res_pages = 0usize;
+                let mut tot_pages = 0usize;
+                for (_, p) in pc.disk_entry_paths() {
+                    if let Ok((r, t)) = tenyak_engine::prefixdisk::file_resident_pages(&p) {
+                        res_pages += r;
+                        tot_pages += t;
+                    }
+                }
+                print!(
+                    "; disk: {} writes, {} hits ({} tok), {} evicted, {} corrupt, {} entries / {} points holding {:.0} of {:.0} MiB, mincore {res_pages}/{tot_pages} pages",
+                    s.disk_writes,
+                    s.disk_hits,
+                    s.disk_hit_tokens,
+                    s.disk_evictions,
+                    s.disk_corrupt,
+                    s.disk_entries,
+                    s.disk_points,
+                    mib(s.disk_used_bytes as usize),
+                    mib(s.disk_budget_bytes as usize),
+                );
+            }
         }
         println!();
         if sc.engine().kv_budget().is_some() {

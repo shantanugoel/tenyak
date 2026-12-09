@@ -651,6 +651,7 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
         min_spacing: 16,
         min_split: 8,
         store_bytes: 16 << 20,
+        ..PrefixConfig::default()
     })
     .expect("prefix cache");
 
@@ -1884,6 +1885,7 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64, rows_per_p
         min_spacing: 16,
         min_split: 8,
         store_bytes: 16 << 20,
+        ..PrefixConfig::default()
     })
     .expect("driver prefix cache");
 
@@ -2224,6 +2226,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
         min_spacing: 16,
         min_split: 8,
         store_bytes: 16 << 20,
+        ..PrefixConfig::default()
     })
     .expect("stage B prefix cache");
 

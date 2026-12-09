@@ -532,6 +532,10 @@ struct Pending {
 }
 
 pub struct Scheduler {
+    /// The prefix cache, when enabled ([`Scheduler::enable_prefix_cache`]).
+    /// Declared BEFORE `engine` so `PrefixCache` (and its `DiskTier` writer
+    /// thread) flushes and joins before `Engine` frees device buffers/stream.
+    prefix: Option<PrefixCache>,
     engine: Engine,
     /// Maximum rows one step may feed.  Must not exceed the engine's
     /// `max_tokens`, and must leave room for one row per live slot.
@@ -568,8 +572,6 @@ pub struct Scheduler {
     spec_rows: u64,
     /// Per-sequence draft totals (see [`SpecCounts`]).
     spec_counts: SpecCounts,
-    /// The prefix cache, when enabled ([`Scheduler::enable_prefix_cache`]).
-    prefix: Option<PrefixCache>,
     /// Admissions, kept for checks (`PrefixCache::set_record`).
     admissions: Vec<(u64, Admission)>,
     /// Host buffer for prompt logits (see [`RequestHooks::on_prompt_logits`]).
@@ -770,6 +772,19 @@ impl Scheduler {
     }
     pub fn prefix_cache_mut(&mut self) -> Option<&mut PrefixCache> {
         self.prefix.as_mut()
+    }
+    /// Drain completed asynchronous disk spills in the prefix store (if on)
+    /// and start any pending L1->L2 spill.
+    pub fn poll_prefix_disk(&mut self) {
+        if let Some(pc) = self.prefix.as_mut() {
+            pc.poll_disk(&self.engine);
+        }
+    }
+    /// Block until all in-flight asynchronous disk spills finish.
+    pub fn flush_prefix_disk(&mut self) {
+        if let Some(pc) = self.prefix.as_mut() {
+            pc.flush_disk();
+        }
     }
     /// The admissions since the last call, with `PrefixCache::set_record`.
     pub fn take_admissions(&mut self) -> Vec<(u64, Admission)> {

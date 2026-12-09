@@ -67,6 +67,9 @@ cargo test  --release -p tenyak-serve
 | `--prefix-min-split N` | 2048 | a chat message boundary is snapshotted only N+ tokens past the previous cache point (each costs a miss ~0.25 s of TTFT) |
 | `--prefix-min-spacing N` | 8192 | message boundaries between the first and the last: only N+ tokens apart |
 | `--prefix-cache-gb G` | off | a prefix store of G GiB, allocated at startup: an idle slot about to lose its cached state is copied there at its actual length, and prompts resume from it too, so more conversations stay warm than there are slots (see "Prefix store") |
+| `--prefix-store-dir DIR` | off | `O_DIRECT` disk spill tier for the prefix store (must live on an `O_DIRECT`-capable filesystem, e.g. NVMe): spills evicted/idle prefixes to disk with zero OS page-cache footprint, survives restarts when model/KV/drafter fingerprint matches (see "Prefix store") |
+| `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` |
+| `--prefix-store-ttl S` | 604800 | TTL in seconds for disk prefix entries (7 days; 0 disables expiry) |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `generation_config.json` | sampling defaults for requests that omit them |
 | `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
 | `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
@@ -90,8 +93,11 @@ weights are mapped; the first token also pays the cold weight stream.
   evictions, unfit}, prefix_cache: {enabled, hits, misses, cached_tokens,
   prompt_tokens, copies, copied_tokens, waits, store: {enabled, budget_bytes,
   used_bytes, entries, points, hits, hit_tokens, saves, evictions, superseded,
-  skipped}}}` (`store`: the prefix store, `--prefix-cache-gb`; its hits and
-  tokens are included in `hits` / `cached_tokens`) (`kv_cache` counts only with
+  skipped, disk: {enabled, budget_bytes, used_bytes, entries, points, writes,
+  hits, hit_tokens, evictions, expired, corrupt, skipped}}}}` (`store`: the
+  prefix store, `--prefix-cache-gb` / `--prefix-store-dir`; its hits and
+  tokens are included in `hits` / `cached_tokens`, and `disk` tracks the
+  `O_DIRECT` spill tier) (`kv_cache` counts only with
   `--kv-cache-gb`: bytes backed, of which by running requests;
   `unfit`: requests ended `length` because the budget cannot hold them) (`active` = running + waiting; `waiting_choices`:
   choices of `n > 1` requests waiting for a slot, not in `waiting_requests`;
@@ -593,7 +599,16 @@ are let go).  Raising `--slots` (with `--kv-cache-gb`, so slots are cheap) also
 keeps more conversations warm, but each slot also takes its 61.6 MiB of
 state and `--prefix-checkpoints` snapshots for good, and admits that many
 requests at once; the store decouples the two (`docs/DESIGN.md` §5.8).
-The store is not persisted across restarts.  Each slot stored logs a line:
+The RAM arena is not persisted across restarts. Adding `--prefix-store-dir DIR`
+(with `--prefix-store-gb G`, default 64 GiB, and `--prefix-store-ttl S`, default
+7 days) enables an `O_DIRECT` NVMe spill tier behind it — either as write-behind
+L2 under `--prefix-cache-gb G` or standalone with `--prefix-cache-gb 0`.
+Files (`entry-<uid>.tpx`) are written and read strictly with `O_DIRECT` (probed
+at startup; `tmpfs` is refused so the n-gram page cache is never evicted),
+per-256 KiB chunk checksummed, and tagged with a SHA-256 fingerprint of the
+checkpoint weights, `config.json`, KV dtype, and MTP/DFlash2 configuration; on
+restart, matching entries are recovered automatically while torn, corrupt, or
+expired files are dropped cleanly. Each slot stored logs a line:
 
 ```text
 [tenyak] prefix store: slot 2 stored (4214 tokens, 3 resume points); 5 entries, 1104 of 4096 MiB
@@ -707,9 +722,12 @@ built for vLLM work unchanged; every sample has a `model_name` label (the
 | `tenyak:prefix_cache_snapshot_usage_perc` | gauge | prefix-cache snapshots held over `slots × --prefix-checkpoints` (0..1) |
 | `tenyak:prefix_cache_copies_total` | counter | prefix-cache hits whose state was copied from another slot (requests; their tokens are in `vllm:prefix_cache_hits_total`) |
 | `tenyak:prefix_cache_discards_total`, `tenyak:prefix_cache_lost_tokens_total` | counter | admissions (and pooled-KV evictions) that discarded cached state a slot held for a shallower resume or a miss, which no prefix store kept, and the tokens that went with them |
-| `tenyak:prefix_store_hits_total`, `tenyak:prefix_store_hit_tokens_total` | counter | with `--prefix-cache-gb`: hits resumed from the prefix store (requests), and their tokens (included in `vllm:prefix_cache_hits_total`) |
-| `tenyak:prefix_store_saves_total`, `tenyak:prefix_store_evictions_total` | counter | slots copied into the prefix store; entries evicted to make room |
-| `tenyak:prefix_store_usage_perc`, `tenyak:prefix_store_entries` | gauge | the store's bytes held over its size (0..1); prefixes held |
+| `tenyak:prefix_store_hits_total`, `tenyak:prefix_store_hit_tokens_total` | counter | with `--prefix-cache-gb` / `--prefix-store-dir`: hits resumed from the prefix store (RAM + disk, requests), and their tokens (included in `vllm:prefix_cache_hits_total`) |
+| `tenyak:prefix_store_saves_total`, `tenyak:prefix_store_evictions_total` | counter | slots copied into the prefix store; RAM arena entries evicted to make room |
+| `tenyak:prefix_store_usage_perc`, `tenyak:prefix_store_entries` | gauge | the RAM arena's bytes held over its size (0..1); RAM prefixes held |
+| `tenyak:prefix_store_disk_hits_total`, `tenyak:prefix_store_disk_hit_tokens_total` | counter | with `--prefix-store-dir`: hits restored from the `O_DIRECT` disk tier (requests), and their tokens (included in `tenyak:prefix_store_hits_total`) |
+| `tenyak:prefix_store_disk_writes_total`, `tenyak:prefix_store_disk_evictions_total`, `tenyak:prefix_store_disk_corrupt_total` | counter | entries written to the disk tier; evicted by `--prefix-store-gb`; dropped due to torn/corrupt checksum |
+| `tenyak:prefix_store_disk_usage_perc`, `tenyak:prefix_store_disk_entries` | gauge | disk tier bytes held over `--prefix-store-gb` (0..1); entries on disk |
 | `vllm:prompt_tokens_total` | counter | prompt tokens, cached ones included, counted when a request's prefill is done |
 | `vllm:generation_tokens_total` | counter | generated tokens |
 | `vllm:request_success_total{finished_reason}` | counter | finished requests: `stop`, `length`, `abort` (client went away, or cancelled by a shutdown), `error` (a step failed), `timeout` (`--request-timeout`) |

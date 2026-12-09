@@ -137,6 +137,10 @@ pub struct DflashDraft {
     /// probability over that row's top 16 logits (an over-estimate of the
     /// full-vocab probability, used only to decide how much to verify).
     pub conf: Vec<f32>,
+    /// Fingerprint of the drafter checkpoint (file length + header hash +
+    /// block + FP8 flag) so the disk prefix store rejects snapshots from a
+    /// different drafter.
+    fingerprint: (u64, u64, usize, bool),
 }
 
 /// Round to nearest E4M3 (OCP `E4M3FN`), saturating.  This is the inverse of
@@ -237,6 +241,26 @@ impl DflashDraft {
         let path = dir.join("model.safetensors");
         let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let hdr = ShardHeader::parse(&file)?;
+        let mut hdr_hash: u64 = 0xcbf29ce484222325;
+        for &b in &file[..hdr.data_start] {
+            hdr_hash ^= b as u64;
+            hdr_hash = hdr_hash.wrapping_mul(0x100000001b3);
+        }
+        // Also sample payload bytes (first + last 4 KiB) so two DFlash2
+        // checkpoints of identical architecture/shapes produce distinct hashes.
+        let payload = &file[hdr.data_start..];
+        let head = payload.len().min(4096);
+        for &b in &payload[..head] {
+            hdr_hash ^= b as u64;
+            hdr_hash = hdr_hash.wrapping_mul(0x100000001b3);
+        }
+        if payload.len() > 4096 {
+            for &b in &payload[payload.len() - 4096..] {
+                hdr_hash ^= b as u64;
+                hdr_hash = hdr_hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        let file_len = file.len() as u64;
         let get = |name: &str, numel: usize| -> Result<&[u8], String> {
             let m = hdr.tensors.get(name).ok_or_else(|| format!("dflash: missing tensor {name}"))?;
             let b = &file[hdr.data_start + m.start..hdr.data_start + m.end];
@@ -339,6 +363,7 @@ impl DflashDraft {
         // drafts every slot in one forward
         let b = MAX_BLOCK * slots.max(1);
         let (tkv, tki) = dk::topk_scratch_bytes(b);
+        let wq_is_some = wq.is_some();
         Ok(Self {
             wq,
             wq_scale,
@@ -388,7 +413,13 @@ impl DflashDraft {
             acc: dbuf(MAX_BLOCK * 16 * NSPLIT * 128 * 4, "acc")?,
             vocab,
             conf: Vec::new(),
+            fingerprint: (file_len, hdr_hash, block, wq_is_some),
         })
+    }
+
+    /// Checkpoint/mode identity for the disk prefix store's fingerprint.
+    pub(crate) fn fingerprint(&self) -> (u64, u64, usize, bool) {
+        self.fingerprint
     }
 
     fn wp(&self, off: usize) -> *const c_void {

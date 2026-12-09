@@ -143,7 +143,7 @@ impl Ctx {
         sc.set_speculative(spec);
         assert_eq!(sc.speculative() > 0, spec > 0, "speculation {spec} was not enabled");
         if cache {
-            sc.enable_prefix_cache(self.pcfg).expect("prefix cache");
+            sc.enable_prefix_cache(self.pcfg.clone()).expect("prefix cache");
             sc.prefix_cache_mut().unwrap().set_record(true);
         }
         sc
@@ -322,7 +322,7 @@ fn main() {
     let tiny = vocab < 1024;
     let (budget, chunk, max_len, m) = if tiny { (32, 16, 1024, 12) } else { (1024, 512, 8192, 24) };
     let pcfg = if tiny {
-        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0 }
+        PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 0, ..PrefixConfig::default() }
     } else {
         PrefixConfig::default()
     };
