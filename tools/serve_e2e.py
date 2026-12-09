@@ -54,7 +54,16 @@ def call(base, path, body=None, key=KEY, stream=False, timeout=900):
     except urllib.error.HTTPError as e:
         raw, status = e.read().decode(), e.code
     if stream and status == 200:
-        chunks = [json.loads(l[6:]) for l in raw.splitlines() if l.startswith("data: ") and l != "data: [DONE]"]
+        # Split SSE frames on "\n" only.  `str.splitlines()` also breaks on the
+        # Unicode line separators U+0085 (NEL), U+2028 and U+2029, which a
+        # token stream may legitimately contain inside a `delta.content`
+        # string: that cut a `data: {...}` frame in half and raised
+        # `JSONDecodeError: Unterminated string starting at ... column 151`
+        # (tools/serve_e2e.py, the `timeout` scenario, 2026-12-08 and
+        # 2026-12-09).  `Stream._read` below reads with `readline()`, which
+        # only splits on "\n", as the SSE spec requires.
+        lines = raw.replace("\r\n", "\n").split("\n")
+        chunks = [json.loads(l[6:]) for l in lines if l.startswith("data: ") and l != "data: [DONE]"]
         assert raw.rstrip().endswith("data: [DONE]"), "stream did not end with [DONE]"
         return status, chunks
     try:
