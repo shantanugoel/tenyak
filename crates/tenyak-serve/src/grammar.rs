@@ -22,21 +22,13 @@
 //! ([`GrammarEnv`]): the bytes of every mergeable token, each named control
 //! token as `0xFF` + its name (llguidance's convention, so grammars can only
 //! produce one when they name it), and a placeholder for the rest of the
-//! logits row.  The end of a constrained response is `<|im_end|>` (the model's
-//! own end-of-turn), or the engine's EOS when the tokenizer has no such token.
+//! logits row.  The end of a constrained response is the chat format's
+//! end-of-turn token (`<|im_end|>` for Qwen4, `<|content_model_end_sampling|>`
+//! for Inkling2), or the engine's EOS when the tokenizer has no such token.
 //!
 //! Grammars are Lark text ([`build_lark`]): a JSON schema becomes `%json {..}`;
-//! a tool call is the chat template's format,
-//!
-//! ```text
-//! <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>
-//! ```
-//!
-//! with the parameters in the schema's order (required ones mandatory, the
-//! others optional), a string parameter's value as raw text (an `enum` /
-//! `const` of strings as literal alternatives; a string with `pattern`,
-//! `format` or a length bound as a JSON string, which llguidance can check),
-//! and every other value as JSON under the parameter's own schema.
+//! a tool call uses the chat template's format (XML parameter blocks inside
+//! `<tool_call>...</tool_call>` for Qwen4; `<|message_model|>NAME<|content_invoke_tool_json|>{"name":...,"args":...}<|end_message|>` for Inkling2).
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
@@ -47,7 +39,11 @@ use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::{SimpleVob, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use llguidance::{Matcher, ParserFactory};
 use serde_json::{json, Map, Value};
-use tenyak_tokenizer::Tokenizer;
+use tenyak_tokenizer::vocab::{
+    CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT, CONTENT_TEXT, CONTENT_THINKING,
+    CONTENT_TOOL_ERROR, END_MESSAGE, MESSAGE_MODEL,
+};
+use tenyak_tokenizer::{ChatFormat, Tokenizer};
 
 /// tenyak's tokenizer as llguidance's `TokenizerEnv`.
 pub struct GrammarEnv {
@@ -115,6 +111,11 @@ impl Grammars {
     /// The token that ends a constrained response.
     pub fn eos(&self) -> u32 {
         self.eos
+    }
+
+    /// The chat format of the underlying tokenizer.
+    pub fn format(&self) -> ChatFormat {
+        self.tok.chat_format()
     }
 
     fn factory(&self) -> Result<&ParserFactory, String> {
@@ -205,9 +206,13 @@ pub struct ToolTokens {
     pub close: u32,
 }
 
-/// The Lark grammar for `spec`, or `None` when nothing is constrained (no
-/// `response_format`, no strict tool, `tool_choice` `auto`).
-pub fn build_lark(spec: &Spec, toks: Option<ToolTokens>) -> Result<Option<String>, String> {
+/// The Lark grammar for `spec` in `format`, or `None` when nothing is
+/// constrained (no `response_format`, no strict tool, `tool_choice` `auto`).
+pub fn build_lark(
+    format: ChatFormat,
+    spec: &Spec,
+    toks: Option<ToolTokens>,
+) -> Result<Option<String>, String> {
     let forced = spec.choice != ToolChoice::Auto;
     if forced && spec.tools.is_empty() {
         return Err("tool_choice requires tools".into());
@@ -221,6 +226,19 @@ pub fn build_lark(spec: &Spec, toks: Option<ToolTokens>) -> Result<Option<String
     if !forced && spec.json.is_none() && !any_strict {
         return Ok(None);
     }
+    let g = match format {
+        ChatFormat::Qwen4 => build_lark_qwen4(spec, toks, forced, any_strict)?,
+        ChatFormat::Inkling2 => build_lark_inkling2(spec, forced, any_strict)?,
+    };
+    Ok(Some(g))
+}
+
+fn build_lark_qwen4(
+    spec: &Spec,
+    toks: Option<ToolTokens>,
+    forced: bool,
+    any_strict: bool,
+) -> Result<String, String> {
     let mut g = String::new();
     let content = spec.json.as_ref().map(|s| format!("%json {}", json_text(s)));
 
@@ -260,7 +278,113 @@ pub fn build_lark(spec: &Spec, toks: Option<ToolTokens>) -> Result<Option<String
         let c = content.expect("a content schema");
         g.push_str(&format!("start: {c}\n"));
     }
-    Ok(Some(g))
+    Ok(g)
+}
+
+fn build_lark_inkling2(
+    spec: &Spec,
+    forced: bool,
+    any_strict: bool,
+) -> Result<String, String> {
+    let mut g = format!(
+        "FREE: /(?s:.*)/\n\
+         think_msg: {MESSAGE_MODEL} {CONTENT_THINKING} FREE {END_MESSAGE}\n"
+    );
+    let content = spec.json.as_ref().map(|s| format!("%json {}", json_text(s)));
+
+    if forced || !spec.tools.is_empty() && (any_strict || content.is_some()) {
+        let mut alts = Vec::new();
+        match &spec.choice {
+            ToolChoice::Named(name) => {
+                let (i, t) = spec
+                    .tools
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| &t.name == name)
+                    .expect("checked above");
+                inkling2_tool_rules(&mut g, i, t, true)?;
+                alts.push(format!("call{i}"));
+            }
+            _ => {
+                for (i, t) in spec.tools.iter().enumerate() {
+                    inkling2_tool_rules(&mut g, i, t, forced || t.strict)?;
+                    alts.push(format!("call{i}"));
+                }
+            }
+        }
+        g.push_str(&format!("call: {}\n", alts.join(" | ")));
+        let many = spec.parallel && !matches!(spec.choice, ToolChoice::Named(_));
+        g.push_str(if many { "calls: call+\n" } else { "calls: call\n" });
+        if forced {
+            g.push_str("start: think_msg* calls\n");
+        } else if let Some(c) = content {
+            g.push_str(&format!(
+                "content_body: {c}\n\
+                 text_msg: {MESSAGE_MODEL} {CONTENT_TEXT} content_body {END_MESSAGE}\n\
+                 start: think_msg* (text_msg | calls)\n"
+            ));
+        } else {
+            g.push_str(&format!(
+                "text_msg: {MESSAGE_MODEL} ({CONTENT_TEXT} | {CONTENT_TOOL_ERROR} | {CONTENT_INVOKE_TOOL_TEXT}) FREE {END_MESSAGE}\n\
+                 start: think_msg* (text_msg+ calls? | calls)\n"
+            ));
+        }
+    } else {
+        let c = content.expect("a content schema");
+        g.push_str(&format!(
+            "content_body: {c}\n\
+             text_msg: {MESSAGE_MODEL} {CONTENT_TEXT} content_body {END_MESSAGE}\n\
+             start: think_msg* text_msg\n"
+        ));
+    }
+    Ok(g)
+}
+
+fn inkling2_tool_rules(
+    g: &mut String,
+    i: usize,
+    t: &ToolDef,
+    constrained: bool,
+) -> Result<(), String> {
+    let args_schema = if !constrained {
+        json!({"type": "object"})
+    } else {
+        match &t.parameters {
+            None | Some(Value::Bool(true)) => json!({"type": "object"}),
+            Some(p @ Value::Object(obj)) => {
+                if let Some(ty) = obj.get("type") {
+                    if ty != "object" {
+                        return Err(format!(
+                            "tool {:?}: parameters must be a schema of \"type\": \"object\"",
+                            t.name
+                        ));
+                    }
+                    p.clone()
+                } else {
+                    let mut m = obj.clone();
+                    m.insert("type".to_string(), Value::String("object".to_string()));
+                    Value::Object(m)
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "tool {:?}: parameters must be a JSON schema object",
+                    t.name
+                ))
+            }
+        }
+    };
+    let name_lit = lit(&t.name);
+    let prefix_lit = lit(&format!(
+        "{{\"name\":{},\"args\":",
+        json_text(&Value::String(t.name.clone()))
+    ));
+    g.push_str(&format!(
+        "args{i}: %json {}\n\
+         call{i}: {MESSAGE_MODEL} {name_lit} {CONTENT_INVOKE_TOOL_JSON} {prefix_lit} args{i} \"}}\" {END_MESSAGE}\n",
+        json_text(&args_schema)
+    ));
+    Ok(())
 }
 
 /// A JSON value as one line of Lark source.
@@ -637,7 +761,8 @@ mod tests {
             choice: ToolChoice::Auto,
             parallel: true,
         };
-        assert!(build_lark(&spec, None).unwrap().is_none());
+        assert!(build_lark(ChatFormat::Qwen4, &spec, None).unwrap().is_none());
+        assert!(build_lark(ChatFormat::Inkling2, &spec, None).unwrap().is_none());
     }
 
     #[test]
@@ -648,12 +773,16 @@ mod tests {
             choice: ToolChoice::Required,
             parallel: true,
         };
-        assert!(build_lark(&spec, None).is_err());
+        assert!(build_lark(ChatFormat::Qwen4, &spec, None).is_err());
         let toks = Some(ToolTokens { open: 10, close: 11 });
-        let g = build_lark(&spec, toks).unwrap().unwrap();
+        let g = build_lark(ChatFormat::Qwen4, &spec, toks).unwrap().unwrap();
         assert!(g.contains("start: calls"), "{g}");
+        let gi = build_lark(ChatFormat::Inkling2, &spec, None).unwrap().unwrap();
+        assert!(gi.contains("start: think_msg* calls"), "{gi}");
+        assert!(gi.contains("<|content_invoke_tool_json|>"), "{gi}");
         spec.choice = ToolChoice::Named("g".into());
-        assert!(build_lark(&spec, toks).is_err());
+        assert!(build_lark(ChatFormat::Qwen4, &spec, toks).is_err());
+        assert!(build_lark(ChatFormat::Inkling2, &spec, None).is_err());
     }
 
     #[test]
@@ -694,7 +823,7 @@ mod tests {
         let g = Grammars::new(tok.clone(), 248_320, tok.special_token_id("<|im_end|>").unwrap());
         let s = json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"],
                        "additionalProperties": false, "x-guidance": {"whitespace_flexible": false}});
-        let lark = build_lark(&schema_spec(s), None).unwrap().unwrap();
+        let lark = build_lark(ChatFormat::Qwen4, &schema_spec(s), None).unwrap().unwrap();
         let accepts = |text: &str| {
             let mut m = g.compile(&lark).unwrap();
             let ids = tok.encode_ordinary(text);
@@ -702,6 +831,93 @@ mod tests {
         };
         assert!(accepts("{\"a\":1}"));
         assert!(!accepts("{ \"a\": 1}"));
+    }
+
+    fn real_inkling2() -> Option<Arc<Tokenizer>> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/inkling-2-mini");
+        dir.join("tokenizer.json").exists().then(|| Arc::new(Tokenizer::load(&dir).expect("inkling2 tokenizer")))
+    }
+
+    #[test]
+    fn inkling2_grammar_allows_optional_thinking_and_enforces_schema_and_tools() {
+        let Some(tok) = real_inkling2() else { return };
+        let eos = tok.special_token_id(ChatFormat::Inkling2.end_of_turn_token()).unwrap();
+        let g = Grammars::new(tok.clone(), 201_024, eos);
+
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+            "additionalProperties": false
+        });
+        let lark = build_lark(ChatFormat::Inkling2, &schema_spec(schema), None).unwrap().unwrap();
+        let accepts = |lark: &str, text: &str| {
+            let mut m = g.compile(lark).unwrap();
+            let ids = tok.encode(text);
+            m.try_consume_tokens(&ids).unwrap() == ids.len()
+                && m.is_accepting().unwrap()
+                && m.compute_mask_or_eos().unwrap().is_allowed(eos)
+        };
+        assert!(accepts(&lark, "<|message_model|><|content_text|>{\"a\": 1}<|end_message|>"));
+        assert!(accepts(
+            &lark,
+            "<|message_model|><|content_thinking|>let me think<|end_message|><|message_model|><|content_text|>{\"a\": 1}<|end_message|>"
+        ));
+        assert!(!accepts(&lark, "<|message_model|><|content_text|>{\"a\": 1}"));
+        assert!(!accepts(&lark, "<|message_model|><|content_text|>{\"a\": \"bad\"}<|end_message|>"));
+        assert!(!accepts(&lark, "{\"a\": 1}"));
+
+        let spec = Spec {
+            json: None,
+            tools: vec![
+                tool("get_weather", json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                }), true),
+            ],
+            choice: ToolChoice::Auto,
+            parallel: false,
+        };
+        let tool_lark = build_lark(ChatFormat::Inkling2, &spec, None).unwrap().unwrap();
+        assert!(accepts(
+            &tool_lark,
+            "<|message_model|><|content_text|>Sunny today.<|end_message|>"
+        ));
+        assert!(accepts(
+            &tool_lark,
+            "<|message_model|><|content_thinking|>check<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"
+        ));
+        assert!(!accepts(
+            &tool_lark,
+            "<|message_model|>other_tool<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"
+        ));
+        assert!(accepts(
+            &tool_lark,
+            "<|message_model|><|content_text|>part 1<|end_message|><|message_model|><|content_text|>part 2<|end_message|>"
+        ));
+        assert!(accepts(
+            &tool_lark,
+            "<|message_model|><|content_tool_error|>warn<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"
+        ));
+
+        // Parameters object omitting "type" gets "type": "object" injected.
+        let untyped_spec = Spec {
+            json: None,
+            tools: vec![tool("ping", json!({"properties": {"x": {"type": "integer"}}}), true)],
+            choice: ToolChoice::Required,
+            parallel: false,
+        };
+        let untyped_lark = build_lark(ChatFormat::Inkling2, &untyped_spec, None).unwrap().unwrap();
+        assert!(accepts(
+            &untyped_lark,
+            "<|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{\"x\":1}}<|end_message|>"
+        ));
+        assert!(!accepts(
+            &untyped_lark,
+            "<|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":123}<|end_message|>"
+        ));
     }
 
     fn schema_spec(s: Value) -> Spec {

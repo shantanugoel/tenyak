@@ -21,6 +21,7 @@
 //     inside a token), the output is [tokens, heads * head_dim] bf16.
 
 #include <cmath>
+#include <cstdint>
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
 
@@ -247,6 +248,197 @@ extern "C" int ty_vision_rope_axial(const void *src, void *dst, const void *cos,
     return 0;
 }
 
+// ------------------------------------------------------------ pairwise RoPE
+//
+// Inkling2's 2D axial pairwise RoPE: pairs (2k, 2k+1) rotate together in
+// fp32 and round back to bf16:
+//
+//   y[2k]   = x[2k]   * cos[2k]   - x[2k+1] * sin[2k]
+//   y[2k+1] = x[2k+1] * cos[2k+1] + x[2k]   * sin[2k+1]
+
+__global__ void k_vision_rope_pairwise(const bf16 *__restrict__ src,
+                                       bf16 *__restrict__ dst,
+                                       const float *__restrict__ cos,
+                                       const float *__restrict__ sin,
+                                       int heads, int dim, int src_col,
+                                       int src_row, int dst_col, int dst_row,
+                                       size_t total) {
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += stride) {
+        int d = (int)(i % (size_t)dim);
+        size_t th = i / (size_t)dim;
+        size_t t = th / (size_t)heads;
+        size_t h = th - t * (size_t)heads;
+        float c = cos[t * (size_t)dim + d];
+        float s = sin[t * (size_t)dim + d];
+        size_t so = t * (size_t)src_row + (size_t)src_col + h * (size_t)dim + d;
+        float xh = to_f(src[so]);
+        int partner = d ^ 1;
+        float xp = to_f(src[so - (size_t)d + (size_t)partner]);
+        float rot = ((d & 1) == 0) ? -xp : xp;
+        size_t dof = t * (size_t)dst_row + (size_t)dst_col + h * (size_t)dim + d;
+        dst[dof] = to_b(xh * c + rot * s);
+    }
+}
+
+extern "C" int ty_vision_rope_pairwise(const void *src, void *dst,
+                                        const void *cos, const void *sin,
+                                        int tokens, int heads, int dim,
+                                        int src_col, int src_row, int dst_col,
+                                        int dst_row, void *stream) {
+    size_t total = (size_t)tokens * (size_t)heads * (size_t)dim;
+    if (total == 0) return 0;
+    int threads = 256;
+    int blocks = (int)((total + threads - 1) / threads);
+    if (blocks > 4096) blocks = 4096;
+    k_vision_rope_pairwise<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)src, (bf16 *)dst, (const float *)cos, (const float *)sin,
+        heads, dim, src_col, src_row, dst_col, dst_row, total);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ------------------------------------------------------ Inkling2 vision ops
+
+// resid = bf16(f32(resid) + f32(bf16(f32(gamma) * f32(x))))
+__global__ void k_vision_layerscale_add(const bf16 *__restrict__ x,
+                                        const bf16 *__restrict__ gamma,
+                                        bf16 *__restrict__ resid, int dim,
+                                        size_t total) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        int col = (int)(i % (size_t)dim);
+        bf16 scaled = to_b(to_f(gamma[col]) * to_f(x[i]));
+        resid[i] = to_b(to_f(resid[i]) + to_f(scaled));
+    }
+}
+
+extern "C" int ty_vision_layerscale_add(const void *x, const void *gamma,
+                                        void *resid, int rows, int dim,
+                                        void *stream) {
+    size_t total = (size_t)rows * (size_t)dim;
+    if (total == 0) return 0;
+    int threads = 256;
+    int blocks = (int)((total + threads - 1) / threads);
+    k_vision_layerscale_add<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)x, (const bf16 *)gamma, (bf16 *)resid, dim, total);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// FP32 [n_tokens, merge, patch, merge, patch, channels] ->
+// BF16 [n_tokens * merge * merge, patch * patch * channels] (transpose dims 2, 3)
+__global__ void k_vision_unmerge_patches(const float *__restrict__ src,
+                                         bf16 *__restrict__ dst, int merge,
+                                         int patch, int channels,
+                                         size_t total) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int patch_c = patch * channels;
+    int patch_elems = patch * patch_c;
+    size_t row = i / (size_t)patch_elems;
+    int col = (int)(i - row * (size_t)patch_elems);
+    int mm = merge * merge;
+    size_t tok = row / (size_t)mm;
+    int m = (int)(row - tok * (size_t)mm);
+    int my = m / merge;
+    int mx = m - my * merge;
+    int py = col / patch_c;
+    int rem = col - py * patch_c;
+    size_t src_idx =
+        ((((tok * (size_t)merge + (size_t)my) * (size_t)patch + (size_t)py) *
+              (size_t)merge +
+          (size_t)mx) *
+             (size_t)patch_c) +
+        (size_t)rem;
+    dst[i] = to_b(src[src_idx]);
+}
+
+extern "C" int ty_vision_unmerge_patches(const void *pixel_values, void *out,
+                                         int n_tokens, int merge, int patch,
+                                         int channels, void *stream) {
+    if (n_tokens <= 0) return 0;
+    if (merge <= 0 || patch <= 0 || channels <= 0) return -1;
+    size_t total = (size_t)n_tokens * (size_t)merge * (size_t)merge *
+                   (size_t)patch * (size_t)patch * (size_t)channels;
+    int threads = 256;
+    int blocks = (int)((total + threads - 1) / threads);
+    k_vision_unmerge_patches<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        (const float *)pixel_values, (bf16 *)out, merge, patch, channels, total);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Place cls_emb = bf16(f32(class_emb) + f32(cls_pos_emb)) at cu_seqlens[img]
+// and patch_emb[p] + pos_emb[p] at patch_index[p].
+__global__ void k_vision_scatter_cls_and_patches(
+    const bf16 *__restrict__ class_emb, const bf16 *__restrict__ cls_pos_emb,
+    const bf16 *__restrict__ patch_emb, const bf16 *__restrict__ pos_emb,
+    const int *__restrict__ cu_seqlens, const int *__restrict__ patch_index,
+    bf16 *__restrict__ out, int num_images, int dim) {
+    int r = blockIdx.x;
+    if (r < num_images) {
+        int dst_row = cu_seqlens[r];
+        bf16 *orow = out + (size_t)dst_row * dim;
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            orow[d] = to_b(to_f(class_emb[d]) + to_f(cls_pos_emb[d]));
+        }
+    } else {
+        int p = r - num_images;
+        int dst_row = patch_index[p];
+        const bf16 *pe = patch_emb + (size_t)p * dim;
+        const bf16 *pos = pos_emb + (size_t)p * dim;
+        bf16 *orow = out + (size_t)dst_row * dim;
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            orow[d] = to_b(to_f(pe[d]) + to_f(pos[d]));
+        }
+    }
+}
+
+extern "C" int ty_vision_scatter_cls_and_patches(
+    const void *class_emb, const void *cls_pos_emb, const void *patch_emb,
+    const void *pos_emb, const void *cu_seqlens, const void *patch_index,
+    void *out, int num_images, int num_patches, int dim, void *stream) {
+    int total_rows = num_images + num_patches;
+    if (total_rows <= 0 || dim <= 0) return 0;
+    int threads = dim < 1024 ? dim : 1024;
+    if (threads < 32) threads = 32;
+    k_vision_scatter_cls_and_patches<<<total_rows, threads, 0,
+                                       (cudaStream_t)stream>>>(
+        (const bf16 *)class_emb, (const bf16 *)cls_pos_emb,
+        (const bf16 *)patch_emb, (const bf16 *)pos_emb,
+        (const int *)cu_seqlens, (const int *)patch_index, (bf16 *)out,
+        num_images, dim);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+__global__ void k_vision_gather_patches(const bf16 *__restrict__ src,
+                                        const int *__restrict__ patch_index,
+                                        bf16 *__restrict__ out, int dim) {
+    int p = blockIdx.x;
+    int s = patch_index[p];
+    const bf16 *srow = src + (size_t)s * dim;
+    bf16 *orow = out + (size_t)p * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        orow[d] = srow[d];
+    }
+}
+
+extern "C" int ty_vision_gather_patches(const void *src,
+                                        const void *patch_index, void *out,
+                                        int num_patches, int dim,
+                                        void *stream) {
+    if (num_patches <= 0 || dim <= 0) return 0;
+    int threads = dim < 1024 ? dim : 1024;
+    if (threads < 32) threads = 32;
+    k_vision_gather_patches<<<num_patches, threads, 0, (cudaStream_t)stream>>>(
+        (const bf16 *)src, (const int *)patch_index, (bf16 *)out, dim);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
 // ------------------------------------------------------------- attention
 //
 // Non-causal, full attention **within one temporal frame** (upstream's
@@ -267,19 +459,18 @@ extern "C" int ty_vision_rope_axial(const void *src, void *dst, const void *cos,
 // Both are flash-attention style: one block per (segment, head, query tile), an
 // online softmax over the key tiles, so the memory is O(tile) and not O(len^2).
 //
-// The head dim is 72 for this model (1152 / 16 heads) and is a compile-time
-// constant here, which keeps the register allocation static.
+// The head dim is a compile-time template parameter (`HD`: 72 for Qwen4,
+// 64 for Inkling-2-Mini, 32 for tiny Inkling-2), keeping the register
+// allocation static.
 
-#define VHEAD_DIM 72
-#define VLD 76        // padded shared-tile row stride (FMA kernel)
 #define VBM 64      // queries per block
 #define VBN 64      // keys per tile
 #define VTHREADS 128
 #define VROWS 4     // rows per thread in the score phase
 #define VCOLS 8     // columns per thread in the score phase
 #define VPROWS 4    // rows per thread in the P.V phase
-#define VPDIMS 9    // dims per thread in the P.V phase
 
+template <int HD>
 __global__ void k_vision_attn(const bf16 *__restrict__ q,
                                const bf16 *__restrict__ k,
                                const bf16 *__restrict__ v,
@@ -287,9 +478,12 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
                                bf16 *__restrict__ out, int heads, int q_col,
                                int q_row, int k_col, int k_row, int v_col,
                                int v_row, float scale) {
+    static_assert(HD % 8 == 0, "HD must be a multiple of 8");
+    constexpr int VLD = HD + 4;      // padded shared-tile row stride (FMA)
+    constexpr int VPDIMS = HD / 8;   // dims per thread in the P.V phase
+
     // The shared tiles are padded to VLD columns: the row stride then has a
-    // different residue modulo 32 banks, which removes the 4-way conflict the
-    // 72-column stride would have.
+    // different residue modulo 32 banks, which removes the bank conflict.
     __shared__ bf16 Qs[VBM][VLD];
     __shared__ bf16 Ks[VBN][VLD];
     __shared__ bf16 Vs[VBN][VLD];
@@ -308,13 +502,13 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
     if (q0 >= seg_end) return;
     const int nq = min(VBM, seg_end - q0);
     const int seg_len = seg_end - seg_start;
-    const size_t hd = (size_t)heads * VHEAD_DIM;  // the output's row stride
+    const size_t hd = (size_t)heads * HD;  // the output's row stride
 
     const int tid = threadIdx.x;
 
     // ---- P.V phase mapping: thread owns VPROWS rows x VPDIMS dims ----
     const int pd_row0 = (tid / 8) * VPROWS;   // 16 row groups
-    const int pd_dim0 = (tid % 8) * VPDIMS;   // 8 dim groups (8 * 9 = 72)
+    const int pd_dim0 = (tid % 8) * VPDIMS;   // 8 dim groups
 
     // ---- score phase mapping: thread owns VROWS rows x VCOLS cols ----
     const int sc_row0 = (tid / 8) * VROWS;    // 16 row groups
@@ -333,11 +527,11 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
     __syncthreads();
 
     // ---- load the query tile (rows past the segment are zeroed) ----
-    for (int i = tid; i < VBM * VHEAD_DIM; i += VTHREADS) {
-        int r = i / VHEAD_DIM, d = i - r * VHEAD_DIM;
+    for (int i = tid; i < VBM * HD; i += VTHREADS) {
+        int r = i / HD, d = i - r * HD;
         Qs[r][d] = (r < nq)
                        ? q[(size_t)(q0 + r) * q_row + q_col +
-                          (size_t)head * VHEAD_DIM + d]
+                          (size_t)head * HD + d]
                        : (bf16)0;
     }
     __syncthreads();
@@ -346,13 +540,13 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
         const int kc = min(VBN, seg_len - kt);
 
         // ---- load the key / value tile ----
-        for (int i = tid; i < VBN * VHEAD_DIM; i += VTHREADS) {
-            int c = i / VHEAD_DIM, d = i - c * VHEAD_DIM;
+        for (int i = tid; i < VBN * HD; i += VTHREADS) {
+            int c = i / HD, d = i - c * HD;
             bf16 kv = (c < kc) ? k[(size_t)(seg_start + kt + c) * k_row + k_col +
-                                 (size_t)head * VHEAD_DIM + d]
+                                 (size_t)head * HD + d]
                                : (bf16)0;
             bf16 vv = (c < kc) ? v[(size_t)(seg_start + kt + c) * v_row + v_col +
-                                 (size_t)head * VHEAD_DIM + d]
+                                 (size_t)head * HD + d]
                                : (bf16)0;
             Ks[c][d] = kv;
             Vs[c][d] = vv;
@@ -368,7 +562,7 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
 
         // Two dims per shared load: the tiles are bf16, so a 4-byte load
         // brings in a pair.  VLD is even, so every row stays 4-byte aligned.
-        for (int d2 = 0; d2 < VHEAD_DIM / 2; ++d2) {
+        for (int d2 = 0; d2 < HD / 2; ++d2) {
             float2 qv[VROWS];
             float2 kv[VCOLS];
 #pragma unroll
@@ -489,7 +683,7 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
         int r = pd_row0 + i;
         if (r >= nq) continue;
         float inv = 1.f / row_l[r];
-        bf16 *orow = out + (size_t)(q0 + r) * hd + (size_t)head * VHEAD_DIM;
+        bf16 *orow = out + (size_t)(q0 + r) * hd + (size_t)head * HD;
 #pragma unroll
         for (int j = 0; j < VPDIMS; ++j) orow[pd_dim0 + j] = to_b(acc[i][j] * inv);
     }
@@ -545,12 +739,7 @@ __global__ void k_vision_attn(const bf16 *__restrict__ q,
 // folded into the score scale; that is exact up to fp32 rounding and turns
 // each one into a single MUFU.EX2, worth 1.27x.
 
-#define MMA_LD 88      // shared row stride in halves: 176 B rows, 16-B aligned
-                       // and 44 words, so ldmatrix's 8 rows land on 8 distinct
-                       // bank groups (12*r mod 32 for r = 0..7)
-#define MMA_KT 5       // k16 tiles over the head dim padded 72 -> 80
 #define MMA_NT 4       // n8 tiles over the MMA_BN keys of one tile
-#define MMA_OT 9       // n8 tiles over the 72 output dims
 #define MMA_BN 32      // keys per tile
 
 __device__ __forceinline__ uint32_t ty_smem_addr(const void *p) {
@@ -590,16 +779,17 @@ __device__ __forceinline__ uint32_t ty_pack2(float lo, float hi) {
     return *reinterpret_cast<uint32_t *>(&v);
 }
 
-/// Copy a `rows x 72` bf16 tile out of a strided global matrix into shared.
+/// Copy a `rows x HD` bf16 tile out of a strided global matrix into shared.
 ///
 /// Rows past `rows` are zeroed: a masked key must contribute *exactly* zero to
 /// P.V, and 0 * NaN from uninitialised shared memory would not.
-__device__ __forceinline__ void ty_load_tile(bf16 (*dst)[MMA_LD],
+template <int HD, int LD>
+__device__ __forceinline__ void ty_load_tile(bf16 (*dst)[LD],
                                               const bf16 *__restrict__ src,
                                               int base, int rows, int col,
                                               int row_stride, int head_off,
                                               int tile_rows, int tid) {
-    const int per_row = VHEAD_DIM / 8;   // 9 x 16 B per row
+    const int per_row = HD / 8;   // 16 B chunks per row (9, 8, or 4)
     const int total = tile_rows * per_row;
     for (int i = tid; i < total; i += VTHREADS) {
         int r = i / per_row;
@@ -614,11 +804,19 @@ __device__ __forceinline__ void ty_load_tile(bf16 (*dst)[MMA_LD],
     }
 }
 
+template <int HD>
 __global__ __launch_bounds__(VTHREADS, 4) void k_vision_attn_mma(
     const bf16 *__restrict__ q, const bf16 *__restrict__ k,
     const bf16 *__restrict__ v, const int *__restrict__ cu_seqlens,
     bf16 *__restrict__ out, int heads, int q_col, int q_row, int k_col,
     int k_row, int v_col, int v_row, float scale) {
+    static_assert(HD % 8 == 0, "HD must be a multiple of 8");
+    constexpr int MMA_KT = (HD + 15) / 16;    // 5 (72->80), 4 (64), 2 (32)
+    constexpr int MMA_OT = HD / 8;            // 9 (72), 8 (64), 4 (32)
+    constexpr int MMA_LD = MMA_KT * 16 + 8;   // 88 (72), 72 (64), 40 (32):
+                                              // 16-B aligned and MMA_LD % 16 == 8
+                                              // so ldmatrix has 0 bank conflicts
+
     __shared__ __align__(16) bf16 Qs[VBM][MMA_LD];
     __shared__ __align__(16) bf16 Ks[MMA_BN][MMA_LD];
     __shared__ __align__(16) bf16 Vs[MMA_BN][MMA_LD];
@@ -633,7 +831,7 @@ __global__ __launch_bounds__(VTHREADS, 4) void k_vision_attn_mma(
     if (q0 >= seg_end) return;
     const int nq = min(VBM, seg_end - q0);
     const int seg_len = seg_end - seg_start;
-    const int head_off = head * VHEAD_DIM;   // this block's slice of a row
+    const int head_off = head * HD;   // this block's slice of a row
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -660,15 +858,17 @@ __global__ __launch_bounds__(VTHREADS, 4) void k_vision_attn_mma(
     const int b_col = ld_col;
 
     // ---- the MMA pad columns: zero once, the tile loads never touch them ----
-    for (int i = tid; i < VBM; i += VTHREADS) {
-        *reinterpret_cast<uint4 *>(&Qs[i][VHEAD_DIM]) = make_uint4(0, 0, 0, 0);
-        if (i < MMA_BN) {
-            *reinterpret_cast<uint4 *>(&Ks[i][VHEAD_DIM]) = make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4 *>(&Vs[i][VHEAD_DIM]) = make_uint4(0, 0, 0, 0);
+    if constexpr (HD % 16 != 0) {
+        for (int i = tid; i < VBM; i += VTHREADS) {
+            *reinterpret_cast<uint4 *>(&Qs[i][HD]) = make_uint4(0, 0, 0, 0);
+            if (i < MMA_BN) {
+                *reinterpret_cast<uint4 *>(&Ks[i][HD]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4 *>(&Vs[i][HD]) = make_uint4(0, 0, 0, 0);
+            }
         }
     }
 
-    ty_load_tile(Qs, q, q0, nq, q_col, q_row, head_off, VBM, tid);
+    ty_load_tile<HD, MMA_LD>(Qs, q, q0, nq, q_col, q_row, head_off, VBM, tid);
     __syncthreads();
 
     // ---- the Q fragments stay in registers for the whole segment ----
@@ -696,8 +896,10 @@ __global__ __launch_bounds__(VTHREADS, 4) void k_vision_attn_mma(
     for (int kt = 0; kt < seg_len; kt += MMA_BN) {
         const int kc = min(MMA_BN, seg_len - kt);
 
-        ty_load_tile(Ks, k, seg_start + kt, kc, k_col, k_row, head_off, MMA_BN, tid);
-        ty_load_tile(Vs, v, seg_start + kt, kc, v_col, v_row, head_off, MMA_BN, tid);
+        ty_load_tile<HD, MMA_LD>(Ks, k, seg_start + kt, kc, k_col, k_row,
+                                 head_off, MMA_BN, tid);
+        ty_load_tile<HD, MMA_LD>(Vs, v, seg_start + kt, kc, v_col, v_row,
+                                 head_off, MMA_BN, tid);
         __syncthreads();
 
         // ---- scores: S[16 x 64] = scale * Q K^T ----
@@ -794,7 +996,7 @@ __global__ __launch_bounds__(VTHREADS, 4) void k_vision_attn_mma(
 
             const int vrow = 16 * m + b_row;
 #pragma unroll
-            for (int d2 = 0; d2 < 4; ++d2) {
+            for (int d2 = 0; d2 < MMA_OT / 2; ++d2) {
                 uint32_t vf[4];
                 ty_ldm4t(vf, &Vs[vrow][16 * d2 + b_col]);
                 uint32_t vb0[2] = {vf[0], vf[1]};   // dims 16*d2 .. +7
@@ -802,17 +1004,17 @@ __global__ __launch_bounds__(VTHREADS, 4) void k_vision_attn_mma(
                 ty_mma16816(acc[2 * d2], pf, vb0);
                 ty_mma16816(acc[2 * d2 + 1], pf, vb1);
             }
-            {
+            if constexpr (MMA_OT % 2 == 1) {
                 uint32_t vf[2];
-                ty_ldm2t(vf, &Vs[vrow][64]);
-                ty_mma16816(acc[8], pf, vf);   // dims 64..71
+                ty_ldm2t(vf, &Vs[vrow][(MMA_OT - 1) * 8]);
+                ty_mma16816(acc[MMA_OT - 1], pf, vf);   // trailing 8 dims
             }
         }
         __syncthreads();
     }
 
     // ---- normalise and write ----
-    const size_t hd = (size_t)heads * VHEAD_DIM;
+    const size_t hd = (size_t)heads * HD;
     const float inv0 = 1.f / l_i[0];
     const float inv1 = 1.f / l_i[1];
     const int row0 = R + (lane >> 2);
@@ -822,15 +1024,35 @@ __global__ __launch_bounds__(VTHREADS, 4) void k_vision_attn_mma(
     for (int i = 0; i < MMA_OT; ++i) {
         int c = 8 * i + col0;
         if (row0 < nq) {
-            bf16 *o = out + (size_t)(q0 + row0) * hd + (size_t)head * VHEAD_DIM + c;
+            bf16 *o = out + (size_t)(q0 + row0) * hd + (size_t)head * HD + c;
             o[0] = to_b(acc[i][0] * inv0);
             o[1] = to_b(acc[i][1] * inv0);
         }
         if (row1 < nq) {
-            bf16 *o = out + (size_t)(q0 + row1) * hd + (size_t)head * VHEAD_DIM + c;
+            bf16 *o = out + (size_t)(q0 + row1) * hd + (size_t)head * HD + c;
             o[0] = to_b(acc[i][2] * inv1);
             o[1] = to_b(acc[i][3] * inv1);
         }
+    }
+}
+
+template <int HD>
+static void launch_vision_attn(bool mma_ok, dim3 grid, const void *q,
+                               const void *k, const void *v,
+                               const void *cu_seqlens, void *out, int heads,
+                               int q_col, int q_row, int k_col, int k_row,
+                               int v_col, int v_row, float scale,
+                               void *stream) {
+    if (mma_ok) {
+        k_vision_attn_mma<HD><<<grid, VTHREADS, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)q, (const bf16 *)k, (const bf16 *)v,
+            (const int *)cu_seqlens, (bf16 *)out, heads, q_col, q_row, k_col,
+            k_row, v_col, v_row, scale);
+    } else {
+        k_vision_attn<HD><<<grid, VTHREADS, 0, (cudaStream_t)stream>>>(
+            (const bf16 *)q, (const bf16 *)k, (const bf16 *)v,
+            (const int *)cu_seqlens, (bf16 *)out, heads, q_col, q_row, k_col,
+            k_row, v_col, v_row, scale);
     }
 }
 
@@ -841,9 +1063,10 @@ extern "C" int ty_vision_attn(const void *q, const void *k, const void *v,
                                int max_seg_len, int q_col, int q_row,
                                int k_col, int k_row, int v_col, int v_row,
                                float scale, int variant, void *stream) {
-    if (dim != VHEAD_DIM) {
-        fprintf(stderr, "[tenyak] vision attn: head_dim %d != %d\n", dim,
-                VHEAD_DIM);
+    if (dim != 72 && dim != 64 && dim != 32) {
+        fprintf(stderr,
+                "[tenyak] vision attn: head_dim %d unsupported (expected 72, 64, or 32)\n",
+                dim);
         return -1;
     }
     if (num_segments <= 0 || tokens <= 0) return 0;
@@ -855,33 +1078,40 @@ extern "C" int ty_vision_attn(const void *q, const void *k, const void *v,
 
     // The tensor-core path loads its tiles with 16-byte vector loads, so every
     // base offset and row stride has to be a multiple of 8 halves.  That holds
-    // for this model (hidden 1152, head_dim 72), but fall back rather than
-    // fault if a caller ever passes a narrower one.
+    // for these models (hidden 1152/1024/128, head_dim 72/64/32), but fall back
+    // rather than fault if a caller ever passes a narrower one.
     bool mma_ok = variant == 1;
     if (mma_ok) {
-        if (((q_col | q_row | k_col | k_row | v_col | v_row) & 7) != 0) {
+        uintptr_t ptr_align = ((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15;
+        if (ptr_align != 0 || ((q_col | q_row | k_col | k_row | v_col | v_row) & 7) != 0) {
             static bool warned = false;
             if (!warned) {
                 fprintf(stderr,
-                        "[tenyak] vision attn: unaligned strides (q %d/%d k %d/%d "
+                        "[tenyak] vision attn: unaligned ptrs/strides (align %llu, q %d/%d k %d/%d "
                         "v %d/%d), using the FMA kernel\n",
-                        q_col, q_row, k_col, k_row, v_col, v_row);
+                        (unsigned long long)ptr_align, q_col, q_row, k_col, k_row, v_col, v_row);
                 warned = true;
             }
             mma_ok = false;
         }
     }
 
-    if (mma_ok) {
-        k_vision_attn_mma<<<grid, VTHREADS, 0, (cudaStream_t)stream>>>(
-            (const bf16 *)q, (const bf16 *)k, (const bf16 *)v,
-            (const int *)cu_seqlens, (bf16 *)out, heads, q_col, q_row, k_col,
-            k_row, v_col, v_row, scale);
-    } else {
-        k_vision_attn<<<grid, VTHREADS, 0, (cudaStream_t)stream>>>(
-            (const bf16 *)q, (const bf16 *)k, (const bf16 *)v,
-            (const int *)cu_seqlens, (bf16 *)out, heads, q_col, q_row, k_col,
-            k_row, v_col, v_row, scale);
+    switch (dim) {
+        case 72:
+            launch_vision_attn<72>(mma_ok, grid, q, k, v, cu_seqlens, out, heads,
+                                   q_col, q_row, k_col, k_row, v_col, v_row,
+                                   scale, stream);
+            break;
+        case 64:
+            launch_vision_attn<64>(mma_ok, grid, q, k, v, cu_seqlens, out, heads,
+                                   q_col, q_row, k_col, k_row, v_col, v_row,
+                                   scale, stream);
+            break;
+        case 32:
+            launch_vision_attn<32>(mma_ok, grid, q, k, v, cu_seqlens, out, heads,
+                                   q_col, q_row, k_col, k_row, v_col, v_row,
+                                   scale, stream);
+            break;
     }
     TY_CHECK(cudaGetLastError());
     return 0;

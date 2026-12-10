@@ -50,7 +50,7 @@ use std::time::Instant;
 use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::{FinishReason, ForkFault, ForkInfo, RequestHooks, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
-use tenyak_model::Config;
+use tenyak_model::ModelConfig;
 
 /// What one choice produced.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -263,9 +263,13 @@ fn bench(dir: &Path, lens: &[usize]) {
         .split_whitespace()
         .map(|t| t.parse().unwrap())
         .collect();
-    // (on the tiny model: folded into its vocabulary, past its image markers)
-    let vocab = Config::load(dir).expect("config").text_config.vocab_size;
-    let doc: Vec<u32> = if vocab < 1024 { doc.iter().map(|&t| 8 + t % (vocab as u32 - 9)).collect() } else { doc };
+    // (on models with smaller vocab: fold OOB ids into the model's vocabulary)
+    let vocab = ModelConfig::from_dir(dir).expect("config").common.unpadded_vocab_size;
+    let doc: Vec<u32> = if vocab < 1024 {
+        doc.iter().map(|&t| 8 + t % (vocab as u32 - 9)).collect()
+    } else {
+        doc.iter().map(|&t| if (t as usize) < vocab { t } else { 8 + t % (vocab as u32 - 9) }).collect()
+    };
     let max = lens.iter().copied().max().unwrap_or(0);
     let mut eng = Some(Engine::new(dir, 16384, 4, max + 64, SPEC_MAX_ROWS).expect("engine"));
     println!("| prompt | n=1 | n=4: first choice / all 4 | 4 requests of n=1: first / all 4 |");
@@ -317,8 +321,8 @@ fn main() {
         bench(dir, &lens);
         return;
     }
-    let cfg = Config::load(dir).expect("config");
-    let vocab = cfg.text_config.vocab_size;
+    let cfg = ModelConfig::from_dir(dir).expect("config");
+    let vocab = cfg.common.unpadded_vocab_size;
     let tiny = vocab < 1024;
     let (budget, chunk, max_len, m) = if tiny { (32, 16, 1024, 12) } else { (1024, 512, 8192, 24) };
     let pcfg = if tiny {
@@ -333,12 +337,16 @@ fn main() {
         let doc: Vec<u32> = std::fs::read_to_string("refdata/prompts/longdoc.ids")
             .expect("refdata/prompts/longdoc.ids")
             .split_whitespace()
-            .map(|t| t.parse().unwrap())
+            .map(|t| {
+                let t: u32 = t.parse().unwrap();
+                if (t as usize) < vocab { t } else { 8 + t % (vocab as u32 - 9) }
+            })
             .collect();
         doc[1031..1031 + 2600].to_vec()
     };
     let eng = Engine::new(dir, budget, 4, max_len, SPEC_MAX_ROWS).expect("engine");
     let has_head = eng.mtp().is_some();
+    let has_dspark = eng.drafter_caps().name == "dspark";
     let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg, m };
     let mut fails = 0usize;
     let mut fail = |msg: String| {
@@ -504,6 +512,9 @@ fn main() {
     if has_head {
         runs.push(("MTP k=1".into(), 1));
         runs.push(("MTP k=3".into(), 3));
+    }
+    if has_dspark {
+        runs.push(("DSpark".into(), 1));
     }
     let check_spec = |name: &str, ctx: &mut Ctx, k: usize, fail: &mut dyn FnMut(String)| {
         let s4 = ctx.group(&prompt, 4, m, true, k, true, none, &[]);

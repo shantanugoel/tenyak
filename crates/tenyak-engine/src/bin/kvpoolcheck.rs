@@ -36,7 +36,7 @@ use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::state::KV_PAD;
 use tenyak_engine::{Engine, Scheduler};
-use tenyak_model::Config;
+use tenyak_model::ModelConfig;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Out {
@@ -95,10 +95,10 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let cfg = Config::load(dir).expect("config").text_config;
+    let cfg = ModelConfig::from_dir(dir).expect("config");
     // (TENYAK_KV_DTYPE: the KV rows' format, as the engines below take it)
     let dtype = tenyak_engine::KvDtype::from_env().expect("TENYAK_KV_DTYPE");
-    let row = tenyak_engine::state::StatePool::kv_row_bytes(&cfg, dtype).expect("kv row");
+    let row = tenyak_engine::state::StatePool::kv_row_bytes_for_model(&cfg, dtype).expect("kv row");
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");
     // whole rows per page of KV (a quantised row need not divide the page)
@@ -114,7 +114,7 @@ fn main() {
     let d3 = 128;
     let max_len = n_a + decode + 2 * ahead;
 
-    let vocab = cfg.vocab_size as u32;
+    let vocab = cfg.common.unpadded_vocab_size as u32;
     let ids: Vec<u32> = {
         let text = std::fs::read_to_string("refdata/prompts/prompt-16k.txt").expect("refdata/prompts/prompt-16k.txt");
         let v: Vec<u32> = text.split_whitespace().map(|x| x.parse::<u32>().expect("id") % vocab).collect();
@@ -157,13 +157,13 @@ fn main() {
         }
         let n0 = hashes.len();
         if remap {
-            let len = eng.state.seq_len[slot];
+            let len = eng.seq_len(slot);
             eng.kv_remap_for_test(slot, 0).expect("remap");
             if (len - 1) * row / page != 0 {
                 eng.kv_remap_for_test(slot, len - 1).expect("remap");
             }
         }
-        let vocab = cfg.vocab_size;
+        let vocab = cfg.common.unpadded_vocab_size;
         for _ in 0..decode {
             let t = tenyak_engine::pick::argmax(&last[last.len() - vocab..]);
             last = eng.forward(slot, &[t]).expect("decode");

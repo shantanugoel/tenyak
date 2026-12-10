@@ -100,7 +100,10 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let vocab = tenyak_model::Config::load(dir).expect("config").text_config.vocab_size;
+    let vocab = tenyak_model::ModelConfig::from_dir(dir)
+        .expect("config")
+        .common
+        .unpadded_vocab_size;
     let mut failures = 0usize;
     let mut check = |name: &str, ok: bool, detail: String| {
         if ok {
@@ -325,9 +328,9 @@ fn main() {
     sched.step().expect("step");
     sched.cancel(id);
     sched.step().expect("step after cancel");
-    let slots_free = (0..SLOTS).all(|s| !sched.engine().state.in_use[s]);
+    let slots_free = (0..SLOTS).all(|s| !sched.engine().is_slot_in_use(s));
     let held: Vec<(usize, Vec<u32>, bool)> = (0..SLOTS)
-        .filter_map(|s| sched.prefix_cache().unwrap().entry(s).map(|e| (sched.engine().state.seq_len[s], e.tokens, e.valid)))
+        .filter_map(|s| sched.prefix_cache().unwrap().entry(s).map(|e| (sched.engine().seq_len(s), e.tokens, e.valid)))
         .filter(|e| !e.1.is_empty())
         .collect();
     let fed_ok = held.len() == 1 && held[0].2 && held[0].0 == held[0].1.len() && held[0].1[..] == long[..held[0].0]
@@ -353,7 +356,7 @@ fn main() {
     check(
         "prefix cache: the same prompt resumes where the cancelled one stopped, and every slot is reused",
         cached.is_some() && cached == want && stats.hits >= 1 && stats.misses >= 1
-            && (0..SLOTS).all(|s| !sched.engine().state.in_use[s]),
+            && (0..SLOTS).all(|s| !sched.engine().is_slot_in_use(s)),
         format!("cached {cached:?} (fed {want:?}), {} hits, {} misses", stats.hits, stats.misses),
     );
 

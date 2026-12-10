@@ -43,7 +43,7 @@ use tenyak_engine::forward::ImageInput;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
-use tenyak_model::Config;
+use tenyak_model::{Config, ModelArch, ModelConfig};
 
 fn argmax(v: &[f32]) -> usize {
     let mut b = 0;
@@ -58,11 +58,18 @@ fn argmax(v: &[f32]) -> usize {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: mmcheck <model-dir> <ref-dir> [--image PNG]");
+        eprintln!("usage: mmcheck <model-dir> <ref-dir> [--image PNG] [--spec N]");
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let g = Golden::open(&Path::new(&args[2]).join("mm.safetensors")).expect("mm.safetensors");
+    let ref_dir = Path::new(&args[2]);
+    let mcfg = ModelConfig::from_dir(dir).expect("model config");
+    if mcfg.common.arch == ModelArch::Inkling2Loop {
+        run_inkling2(dir, ref_dir, &mcfg, &args);
+        return;
+    }
+
+    let g = Golden::open(&ref_dir.join("mm.safetensors")).expect("mm.safetensors");
     let ids: Vec<u32> = g.ints("input_ids").expect("input_ids").iter().map(|&x| x as u32).collect();
     let pixel_values = g.f32s("pixel_values").expect("pixel_values");
     let gr = g.ints("grid_thw").expect("grid_thw");
@@ -98,7 +105,8 @@ fn main() {
     let max_patches = inputs.iter().map(|x| (x.grid[0] * x.grid[1] * x.grid[2]) as usize).max().unwrap_or(0);
 
     if let Some(i) = args.iter().position(|a| a == "--image") {
-        let png = std::fs::read(&args[i + 1]).expect("image");
+        let img_path = args.get(i + 1).expect("--image requires a path");
+        let png = std::fs::read(img_path).expect("image");
         let (ours, og) = tenyak_engine::imageproc::process_image(&png).expect("process");
         let same = og == grid && ours.len() == pixel_values.len()
             && ours.iter().zip(&pixel_values).all(|(a, b)| a.to_bits() == b.to_bits());
@@ -123,7 +131,8 @@ fn main() {
         // --inject-vision DIR: replay upstream's stream into the merger (the
         // vision golden of this image), isolating the tower's bf16 drift
         if let Some(i) = args.iter().position(|a| a == "--inject-vision") {
-            let vg = Golden::open(&Path::new(&args[i + 1]).join("vision_sdpa.safetensors")).expect("vision golden");
+            let vdir = args.get(i + 1).expect("--inject-vision requires a dir");
+            let vg = Golden::open(&Path::new(vdir).join("vision_sdpa.safetensors")).expect("vision golden");
             let last = (0..64).rev().find(|l| vg.has(&format!("block.{l}.hidden_out"))).expect("blocks");
             let m = vg.f32s(&format!("block.{last}.hidden_out")).expect("merger input");
             e.vision_mut().unwrap().set_injection(None, Some(m));
@@ -138,18 +147,18 @@ fn main() {
 
     // ---- rotary rows -------------------------------------------------------
     let image_token = placeholder as u32;
-    let rd = e.rope.rotary_dim;
-    let mut cos = vec![0f32; e.rope.cos.bytes() / 4];
-    let mut sin = vec![0f32; e.rope.sin.bytes() / 4];
-    e.rope.cos.copy_to_host(&mut cos).expect("cos");
-    e.rope.sin.copy_to_host(&mut sin).expect("sin");
+    let rd = e.as_qwen4().rope.rotary_dim;
+    let mut cos = vec![0f32; e.as_qwen4().rope.cos.bytes() / 4];
+    let mut sin = vec![0f32; e.as_qwen4().rope.sin.bytes() / 4];
+    e.as_qwen4().rope.cos.copy_to_host(&mut cos).expect("cos");
+    e.as_qwen4().rope.sin.copy_to_host(&mut sin).expect("sin");
     let (mut text_bad, mut img_bad, mut n_img) = (0usize, 0usize, 0usize);
     for (r, &tok) in ids.iter().enumerate() {
         let p = [pos[r], pos[t + r], pos[2 * t + r]];
         let row = e.rope_row(0, r) as usize;
         if tok == image_token {
             n_img += 1;
-            let (wc, ws) = tenyak_engine::rope::mrope_rows(&e.cfg, &[p]);
+            let (wc, ws) = tenyak_engine::rope::mrope_rows(&e.as_qwen4().cfg, &[p]);
             if cos[row * rd..(row + 1) * rd] != wc[..] || sin[row * rd..(row + 1) * rd] != ws[..] {
                 img_bad += 1;
             }
@@ -330,6 +339,278 @@ fn spec_check(dir: &Path, ids: &[u32], images: Vec<ImageInput>, image_token: u64
         }
         if stats.1 == 0 {
             println!("  no draft was accepted: speculation did not run after the image");
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn run_inkling2(dir: &Path, ref_dir: &Path, mcfg: &ModelConfig, args: &[String]) {
+    let fg = Golden::open(&ref_dir.join("forward.safetensors")).expect("forward.safetensors");
+    let ids: Vec<u32> = fg
+        .ints("input_ids")
+        .expect("input_ids")
+        .iter()
+        .map(|&x| x as u32)
+        .collect();
+    let pixel_values = fg.f32s("pixel_values").expect("pixel_values");
+    let gr = fg.ints("image_grid_thw").expect("image_grid_thw");
+    let grid = [gr[0] as u32, gr[1] as u32, gr[2] as u32];
+    let oracle_logits = fg.f32s("logits").expect("logits");
+
+    let vocab = mcfg.common.unpadded_vocab_size;
+    let t = ids.len();
+    let placeholder = mcfg.image_token_id.expect("image_token_id");
+    let inputs = vec![ImageInput {
+        pixel_values: pixel_values.clone(),
+        grid,
+    }];
+    let n_tokens = (grid[0] * grid[1] * grid[2]) as usize;
+    let merge = match &mcfg.vision {
+        Some(tenyak_model::VisionArchConfig::Inkling2(v)) => v.adapter_merge_size.max(1),
+        _ => 1,
+    };
+    let max_patches = n_tokens * merge * merge;
+    let mut bad = false;
+
+    if let Some(i) = args.iter().position(|a| a == "--image") {
+        let img_path = args.get(i + 1).expect("--image requires a path");
+        let png = std::fs::read(img_path).expect("image");
+        let (ours, og) = tenyak_engine::imageproc_inkling2::process_image(&png).expect("process");
+        let same = og == grid
+            && ours.len() == pixel_values.len()
+            && ours
+                .iter()
+                .zip(&pixel_values)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        println!(
+            "pixel_values (inkling2): ours {:?} {} values, HF {:?} {} values: {}",
+            og,
+            ours.len(),
+            grid,
+            pixel_values.len(),
+            if same { "bit-identical" } else { "DIFFER" }
+        );
+        bad |= !same;
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--spec") {
+        let n: usize = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(64);
+        let ok = spec_check_inkling2(dir, &ids, inputs, placeholder, merge, n);
+        std::process::exit(if ok && !bad { 0 } else { 1 });
+    }
+
+    let dg = Golden::open(&ref_dir.join("decode.safetensors")).expect("decode.safetensors");
+    let dec_ids: Vec<u32> = dg
+        .ints("decode.input_ids")
+        .expect("decode.input_ids")
+        .iter()
+        .map(|&x| x as u32)
+        .collect();
+    let n_steps = dec_ids.len();
+    let max_len = t + n_steps + 16;
+
+    let mut e = Engine::new(dir, t, 1, max_len, t).expect("engine");
+    e.enable_vision(max_patches).expect("enable_vision");
+
+    let rows: Vec<usize> = (0..t).collect();
+    let t0 = std::time::Instant::now();
+    let logits = e
+        .forward_rows_with_images(&ids, &vec![0; t], &rows, &inputs)
+        .expect("prefill");
+    println!(
+        "prefill of {t} tokens ({} image, {} tokens) in {:.1} ms",
+        inputs.len(),
+        n_tokens,
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+
+    let image_token = placeholder as u32;
+    let mut n_img = 0usize;
+    let mut agree = 0usize;
+    let mut agree_txt = 0usize;
+    for r in 0..t {
+        let ours_am = argmax(&logits[r * vocab..(r + 1) * vocab]);
+        let want_am = argmax(&oracle_logits[r * vocab..(r + 1) * vocab]);
+        if ids[r] == image_token {
+            n_img += 1;
+        } else if ours_am == want_am {
+            agree_txt += 1;
+        }
+        if ours_am == want_am {
+            agree += 1;
+        }
+    }
+    println!(
+        "prompt argmax vs oracle: {agree}/{t} rows agree ({agree_txt}/{} text rows)",
+        t - n_img
+    );
+
+    let last_ours = &logits[(t - 1) * vocab..t * vocab];
+    let last_want = &oracle_logits[(t - 1) * vocab..t * vocab];
+    let last_maxd = last_ours
+        .iter()
+        .zip(last_want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    let last_mean = last_ours
+        .iter()
+        .zip(last_want)
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f32>()
+        / vocab as f32;
+    let last_am_ours = argmax(last_ours) as u32;
+    let last_am_want = argmax(last_want) as u32;
+    println!(
+        "prefill last row: mean |dlogit| {last_mean:.4}, max |dlogit| {last_maxd:.3}, argmax ours {last_am_ours} oracle {last_am_want}"
+    );
+    if last_am_ours != last_am_want {
+        println!("FAIL: prefill last row argmax differs ({last_am_ours} vs {last_am_want})");
+        bad = true;
+    }
+
+    for (s, &feed) in dec_ids.iter().enumerate() {
+        let step_logits = e.forward(0, &[feed]).expect("decode step");
+        let ours_s = &step_logits[..vocab];
+        let want_s = dg
+            .f32s(&format!("step.{s}.logits"))
+            .expect("step.s.logits");
+        let maxd = ours_s
+            .iter()
+            .zip(&want_s)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        let mean = ours_s
+            .iter()
+            .zip(&want_s)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / vocab as f32;
+        let am_ours = argmax(ours_s) as u32;
+        let am_want = argmax(&want_s) as u32;
+        println!(
+            "decode step {s} (in={feed}): mean |dlogit| {mean:.4}, max |dlogit| {maxd:.3}, argmax ours {am_ours} oracle {am_want}"
+        );
+        if am_ours != am_want {
+            println!("FAIL: decode step {s} argmax differs ({am_ours} vs {am_want})");
+            bad = true;
+        }
+    }
+
+    std::process::exit(if bad { 1 } else { 0 });
+}
+
+fn spec_check_inkling2(
+    dir: &Path,
+    ids: &[u32],
+    images: Vec<ImageInput>,
+    image_token: u64,
+    merge: usize,
+    n: usize,
+) -> bool {
+    let first = ids
+        .iter()
+        .position(|&x| x as u64 == image_token)
+        .expect("an image");
+    let last = ids
+        .iter()
+        .rposition(|&x| x as u64 == image_token)
+        .unwrap();
+    let mut text: Vec<u32> = ids[..first].to_vec();
+    text.extend_from_slice(&ids[last + 1..]);
+
+    let slots = 3;
+    let budget = 2 * ids.len() + text.len() + SPEC_MAX_ROWS;
+    let mut e = Engine::new(
+        dir,
+        budget,
+        slots,
+        ids.len() + n + 32,
+        slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS),
+    )
+    .expect("engine");
+    let n_tokens = images
+        .iter()
+        .map(|x| (x.grid[0] * x.grid[1] * x.grid[2]) as usize)
+        .max()
+        .expect("an image");
+    let max_patches = n_tokens * merge * merge;
+    e.enable_vision(max_patches).expect("vision");
+    let caps = e.drafter_caps();
+    if caps.max_k == 0 {
+        println!("speculation is off (no DSpark drafter loaded)");
+        return false;
+    }
+    let mut sched = Scheduler::new(e, budget, budget).expect("scheduler");
+    let mut ok = true;
+    for (label, reqs) in [
+        ("1 image request", vec![true]),
+        ("2 image requests + 1 text request", vec![true, false, true]),
+    ] {
+        let mut outs: Vec<Vec<Vec<u32>>> = Vec::new();
+        let mut stats = (0u64, 0u64);
+        let mut ms = [0f64; 2];
+        for (pass, k) in [0usize, 1usize].into_iter().enumerate() {
+            sched.set_speculative(k);
+            let (s0, a0) = sched.spec_stats();
+            let mut idv = Vec::new();
+            for &img in &reqs {
+                let id = if img {
+                    sched
+                        .submit_with(
+                            ids.to_vec(),
+                            n,
+                            images.clone(),
+                            Some(image_token),
+                            Vec::new(),
+                            None,
+                        )
+                        .expect("submit")
+                } else {
+                    sched.submit(text.clone(), n)
+                };
+                idv.push(id);
+            }
+            let t0 = std::time::Instant::now();
+            while !sched.is_idle() {
+                sched.step().expect("step");
+            }
+            ms[pass] = t0.elapsed().as_secs_f64() * 1e3;
+            let done = sched.take_finished();
+            outs.push(
+                idv.iter()
+                    .map(|id| done.iter().find(|(i, _)| i == id).unwrap().1.clone())
+                    .collect(),
+            );
+            let (s1, a1) = sched.spec_stats();
+            stats = (s1 - s0, a1 - a0);
+        }
+        let same = outs[0] == outs[1];
+        ok &= same;
+        let toks: usize = outs[1].iter().map(|o| o.len()).sum();
+        println!(
+            "{label}: {} k={} output {} plain ({toks} tokens); {} speculative steps, {} drafts accepted; \
+             {:.0} ms plain, {:.0} ms speculative (prefill included)",
+            caps.name,
+            caps.max_k,
+            if same { "identical to" } else { "DIFFERS from" },
+            stats.0,
+            stats.1,
+            ms[0],
+            ms[1]
+        );
+        if !same {
+            for (j, (a, b)) in outs[0].iter().zip(&outs[1]).enumerate() {
+                if let Some(p) = a.iter().zip(b).position(|(x, y)| x != y) {
+                    println!(
+                        "  request {j}: first difference at token {p}: plain {} speculative {}",
+                        a[p], b[p]
+                    );
+                }
+            }
+        }
+        if stats.1 == 0 {
+            println!("  no draft was accepted: DSpark speculation did not accept after the image");
             ok = false;
         }
     }

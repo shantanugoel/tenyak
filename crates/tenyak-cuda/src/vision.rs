@@ -44,6 +44,58 @@ extern "C" {
         dst_row: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_vision_rope_pairwise(
+        src: *const c_void,
+        dst: *mut c_void,
+        cos: *const c_void,
+        sin: *const c_void,
+        tokens: c_int,
+        heads: c_int,
+        dim: c_int,
+        src_col: c_int,
+        src_row: c_int,
+        dst_col: c_int,
+        dst_row: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_vision_layerscale_add(
+        x: *const c_void,
+        gamma: *const c_void,
+        resid: *mut c_void,
+        rows: c_int,
+        dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_vision_unmerge_patches(
+        pixel_values: *const c_void,
+        out: *mut c_void,
+        n_tokens: c_int,
+        merge: c_int,
+        patch: c_int,
+        channels: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_vision_scatter_cls_and_patches(
+        class_emb: *const c_void,
+        cls_pos_emb: *const c_void,
+        patch_emb: *const c_void,
+        pos_emb: *const c_void,
+        cu_seqlens: *const c_void,
+        patch_index: *const c_void,
+        out: *mut c_void,
+        num_images: c_int,
+        num_patches: c_int,
+        dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_vision_gather_patches(
+        src: *const c_void,
+        patch_index: *const c_void,
+        out: *mut c_void,
+        num_patches: c_int,
+        dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_vision_attn(
         q: *const c_void,
         k: *const c_void,
@@ -190,6 +242,138 @@ pub fn rope_axial(
             src_row as c_int,
             dst_col as c_int,
             dst_row as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+/// Pairwise 2-D axial RoPE (`(2k, 2k+1)` pairs), fp32 internally, out of place.
+pub fn rope_pairwise(
+    stream: &Stream,
+    src: *const c_void,
+    dst: *mut c_void,
+    cos: *const c_void,
+    sin: *const c_void,
+    tokens: usize,
+    heads: usize,
+    dim: usize,
+    src_col: usize,
+    src_row: usize,
+    dst_col: usize,
+    dst_row: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_vision_rope_pairwise(
+            src,
+            dst,
+            cos,
+            sin,
+            tokens as c_int,
+            heads as c_int,
+            dim as c_int,
+            src_col as c_int,
+            src_row as c_int,
+            dst_col as c_int,
+            dst_row as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+/// Exact BF16 LayerScale residual add:
+/// `resid = bf16(f32(resid) + f32(bf16(f32(gamma) * f32(x))))`.
+pub fn layerscale_add(
+    stream: &Stream,
+    x: *const c_void,
+    gamma: *const c_void,
+    resid: *mut c_void,
+    rows: usize,
+    dim: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_vision_layerscale_add(
+            x,
+            gamma,
+            resid,
+            rows as c_int,
+            dim as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+/// Unmerge FP32 `pixel_values` `[n_tokens, merge, patch, merge, patch, channels]`
+/// into BF16 `[n_tokens * merge * merge, patch * patch * channels]`.
+pub fn unmerge_patches(
+    stream: &Stream,
+    pixel_values: *const c_void,
+    out: *mut c_void,
+    n_tokens: usize,
+    merge: usize,
+    patch: usize,
+    channels: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_vision_unmerge_patches(
+            pixel_values,
+            out,
+            n_tokens as c_int,
+            merge as c_int,
+            patch as c_int,
+            channels as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+/// Scatter `bf16(f32(class_emb) + f32(cls_pos_emb))` to `cu_seqlens[img]`
+/// and `bf16(f32(patch_emb[p]) + f32(pos_emb[p]))` to `patch_index[p]`.
+pub fn scatter_cls_and_patches(
+    stream: &Stream,
+    class_emb: *const c_void,
+    cls_pos_emb: *const c_void,
+    patch_emb: *const c_void,
+    pos_emb: *const c_void,
+    cu_seqlens: *const c_void,
+    patch_index: *const c_void,
+    out: *mut c_void,
+    num_images: usize,
+    num_patches: usize,
+    dim: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_vision_scatter_cls_and_patches(
+            class_emb,
+            cls_pos_emb,
+            patch_emb,
+            pos_emb,
+            cu_seqlens,
+            patch_index,
+            out,
+            num_images as c_int,
+            num_patches as c_int,
+            dim as c_int,
+            stream.as_ptr(),
+        )
+    })
+}
+
+/// Gather `[num_patches, dim]` BF16 rows from `src` at `patch_index`.
+pub fn gather_patches(
+    stream: &Stream,
+    src: *const c_void,
+    patch_index: *const c_void,
+    out: *mut c_void,
+    num_patches: usize,
+    dim: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_vision_gather_patches(
+            src,
+            patch_index,
+            out,
+            num_patches as c_int,
+            dim as c_int,
             stream.as_ptr(),
         )
     })

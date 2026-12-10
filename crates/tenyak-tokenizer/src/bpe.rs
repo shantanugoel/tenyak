@@ -19,6 +19,9 @@ use fancy_regex::Regex;
 /// reference tokenizer passes to `tiktoken.Encoding`).
 pub const PAT_STR: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// The pre-tokenizer regex used by o200k / Inkling-2-Mini.
+pub const O200K_PAT_STR: &str = r#"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#;
+
 /// A mergeable BPE vocabulary plus the reserved special tokens.
 pub struct CoreBpe {
     /// mergeable token bytes -> rank
@@ -30,15 +33,28 @@ pub struct CoreBpe {
     specials: HashMap<String, u32>,
     /// special tokens in id order
     special_list: Vec<(String, u32)>,
-    /// special tokens grouped by their second character, so that scanning a
-    /// text for control tokens is linear instead of `O(#specials * len)`.
-    specials_by_second: HashMap<char, Vec<usize>>,
+    /// Fast mask of leading bytes of all special tokens.
+    special_first_bytes: [bool; 256],
+    /// Special tokens grouped by their first byte, so scanning text for
+    /// control tokens is linear instead of `O(#specials * len)`.
+    specials_by_first: HashMap<u8, Vec<usize>>,
     regex: Regex,
 }
 
 impl CoreBpe {
-    /// Build a `CoreBpe` from mergeable ranks (index == id) and special tokens.
+    /// Build a `CoreBpe` from mergeable ranks (index == id) and special tokens
+    /// using the default [`PAT_STR`] pre-tokenizer regex.
     pub fn new(mergeable: Vec<Vec<u8>>, specials: Vec<(String, u32)>) -> Result<Self, String> {
+        Self::with_pattern(mergeable, specials, PAT_STR)
+    }
+
+    /// Build a `CoreBpe` from mergeable ranks (index == id), special tokens,
+    /// and an explicit pre-tokenizer regex pattern.
+    pub fn with_pattern(
+        mergeable: Vec<Vec<u8>>,
+        specials: Vec<(String, u32)>,
+        pattern: &str,
+    ) -> Result<Self, String> {
         if mergeable.is_empty() {
             return Err("empty vocabulary".to_string());
         }
@@ -68,6 +84,9 @@ impl CoreBpe {
         let mut special_ids: HashMap<u32, String> = HashMap::with_capacity(specials.len());
         let mut special_list: Vec<(String, u32)> = Vec::with_capacity(specials.len());
         for (content, id) in specials {
+            if content.is_empty() {
+                return Err("empty special token".to_string());
+            }
             if special_map.insert(content.clone(), id).is_some() {
                 return Err(format!("duplicate special token {content:?}"));
             }
@@ -76,13 +95,15 @@ impl CoreBpe {
         }
         special_list.sort_by_key(|(_, id)| *id);
 
-        // Index the special tokens by their second character (every control
-        // token starts with '<').
-        let mut specials_by_second: HashMap<char, Vec<usize>> = HashMap::new();
+        // Index the special tokens by their first byte. Because a valid UTF-8
+        // leading byte never appears as a continuation byte, matching on raw
+        // bytes always lands on a valid UTF-8 char boundary in the input.
+        let mut special_first_bytes = [false; 256];
+        let mut specials_by_first: HashMap<u8, Vec<usize>> = HashMap::new();
         for (idx, (content, _)) in special_list.iter().enumerate() {
-            if let Some(second) = content.chars().nth(1) {
-                specials_by_second.entry(second).or_default().push(idx);
-            }
+            let first = content.as_bytes()[0];
+            special_first_bytes[first as usize] = true;
+            specials_by_first.entry(first).or_default().push(idx);
         }
 
         // Extend the decoder to cover the special ids.
@@ -98,7 +119,7 @@ impl CoreBpe {
             offsets.push(data.len() as u32);
         }
 
-        let regex = Regex::new(PAT_STR).map_err(|e| format!("invalid pre-tokenizer regex: {e}"))?;
+        let regex = Regex::new(pattern).map_err(|e| format!("invalid pre-tokenizer regex: {e}"))?;
 
         Ok(CoreBpe {
             encoder,
@@ -106,7 +127,8 @@ impl CoreBpe {
             offsets,
             specials: special_map,
             special_list,
-            specials_by_second,
+            special_first_bytes,
+            specials_by_first,
             regex,
         })
     }
@@ -176,21 +198,26 @@ impl CoreBpe {
     /// The text is scanned once for control tokens; the pieces in between are
     /// encoded independently, exactly like tiktoken does.
     pub fn encode_with_specials(&self, text: &str) -> Vec<u32> {
-        // Every special token starts with '<'; skip the scan entirely otherwise.
-        if !text.contains('<') {
+        let bytes = text.as_bytes();
+        // Fast path: skip the scan entirely when no special token's first byte appears.
+        if !bytes.iter().any(|&b| self.special_first_bytes[b as usize]) {
             return self.encode_ordinary(text);
         }
 
         // Single pass: collect every control token occurrence.
         let mut matches: Vec<(usize, usize, u32)> = Vec::new();
         let mut pos = 0usize;
-        while let Some(rel) = text[pos..].find('<') {
-            let start = pos + rel;
-            let Some(second) = text[start + 1..].chars().next() else {
+        while pos < bytes.len() {
+            let Some(rel) = bytes[pos..]
+                .iter()
+                .position(|&b| self.special_first_bytes[b as usize])
+            else {
                 break;
             };
-            if let Some(candidates) = self.specials_by_second.get(&second) {
-                // tiktoken picks the control token that ends first.
+            let start = pos + rel;
+            let first = bytes[start];
+            if let Some(candidates) = self.specials_by_first.get(&first) {
+                // tiktoken picks the control token that ends first (leftmost-shortest).
                 let mut best: Option<(usize, u32)> = None;
                 for &idx in candidates {
                     let (content, id) = &self.special_list[idx];
@@ -349,5 +376,35 @@ mod tests {
         // requires all 256 bytes), so only the regex is exercised here.
         let re = Regex::new(PAT_STR).unwrap();
         assert!(re.is_match("hello").unwrap());
+        let o200k = Regex::new(O200K_PAT_STR).unwrap();
+        assert!(o200k.is_match("can't").unwrap());
+    }
+
+    #[test]
+    fn generalized_special_tokens_and_tiebreak() {
+        let base: Vec<Vec<u8>> = (0u16..=255).map(|b| vec![b as u8]).collect();
+        let specials = vec![
+            ("<|end|>".to_string(), 256),
+            ("[BOS]".to_string(), 257),
+            ("§sep§".to_string(), 258),
+            ("[B".to_string(), 259),
+        ];
+        let bpe = CoreBpe::with_pattern(base, specials, O200K_PAT_STR).unwrap();
+        assert_eq!(bpe.vocab_size(), 260);
+        assert_eq!(bpe.num_base_tokens(), 256);
+
+        // No special first bytes: fast path matches ordinary.
+        assert_eq!(bpe.encode_with_specials("hello world"), bpe.encode_ordinary("hello world"));
+
+        // Non-'<' special tokens and UTF-8 multi-byte first bytes work.
+        let ids = bpe.encode_with_specials("a§sep§b<|end|>");
+        assert_eq!(ids, vec![b'a' as u32, 258, b'b' as u32, 256]);
+
+        // Leftmost-shortest tie-break: "[B" ends before "[BOS]".
+        let tie = bpe.encode_with_specials("[BOS]");
+        assert_eq!(tie, vec![259, b'O' as u32, b'S' as u32, b']' as u32]);
+
+        // Ordinary mode ignores all special tokens.
+        assert_eq!(bpe.encode_ordinary("<|end|>"), b"<|end|>".iter().map(|&b| b as u32).collect::<Vec<_>>());
     }
 }

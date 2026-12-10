@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tenyak_model::ngram;
-use tenyak_model::{Config, Dtype, ModelStore};
+use tenyak_model::{ArchConfig, Dtype, ModelConfig, ModelStore, VisionArchConfig};
 
 fn read_i64(store: &ModelStore, name: &str) -> Option<Vec<i64>> {
     let info = store.tensor(name)?;
@@ -32,7 +32,7 @@ fn main() {
     let do_warm = args.iter().any(|a| a == "--warm");
 
     let t0 = Instant::now();
-    let cfg = match Config::load(std::path::Path::new(&dir)) {
+    let model_cfg = match ModelConfig::from_dir(std::path::Path::new(&dir)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("config: {e}");
@@ -51,7 +51,6 @@ fn main() {
     };
     let t_open = t1.elapsed();
 
-    let tc = &cfg.text_config;
     println!("== {} ==", dir);
     println!(
         "config parsed in {:?}, store opened in {:?} ({} shards, {} tensors)",
@@ -70,6 +69,83 @@ fn main() {
         store.warmable_bytes() as f64 / 1e9,
         store.ngram_bytes() as f64 / 1e9
     );
+
+    if let ArchConfig::Inkling2Loop(tc) = &model_cfg.arch {
+        let visits = tc.effective_visits();
+        let glob_visits = visits.iter().filter(|&&(_, p, _)| tc.is_global_layer(p)).count();
+        let swa_visits = visits.len() - glob_visits;
+        println!("\n== architecture (Inkling2Loop, {}) ==", model_cfg.weight_format());
+        println!(
+            "layers {} ({} visits: {} SWA, {} global)  loop [{}..{}) x{} (gate_rank {})  hidden {}",
+            tc.num_hidden_layers,
+            visits.len(),
+            swa_visits,
+            glob_visits,
+            tc.loop_config.core_start,
+            tc.loop_config.core_end,
+            tc.loop_config.num_passes,
+            tc.loop_config.gate_rank,
+            tc.hidden_size
+        );
+        println!(
+            "Global attn: {} q / {} kv heads, head_dim {}, rel_extent {}, d_rel {}",
+            tc.num_attention_heads, tc.num_key_value_heads, tc.head_dim, tc.rel_extent, tc.d_rel
+        );
+        println!(
+            "SWA attn: {} q / {} kv heads, head_dim {}, window {}",
+            tc.swa_num_attention_heads, tc.swa_num_key_value_heads, tc.swa_head_dim, tc.sliding_window_size
+        );
+        println!(
+            "MoE: {} experts, top-{}, intermediate {}, route_scale {}, vocab {} (unpadded {})",
+            tc.n_routed_experts,
+            tc.num_experts_per_tok,
+            tc.intermediate_size,
+            tc.route_scale,
+            tc.vocab_size,
+            tc.unpadded_vocab_size()
+        );
+        if let Some(VisionArchConfig::Inkling2(v)) = &model_cfg.vision {
+            println!(
+                "vision: depth {} hidden {} patch {} merge {}",
+                v.num_hidden_layers, v.hidden_size, v.native_patch_size, v.adapter_merge_size
+            );
+        }
+        let kv = tc.kv_bytes_per_token();
+        let st = tc.state_bytes_per_seq();
+        println!("\n== cache cost ==");
+        println!(
+            "KV {:.2} KiB/token   fixed state {:.1} MiB/sequence",
+            kv as f64 / 1024.0,
+            st as f64 / (1024.0 * 1024.0)
+        );
+        for ctx in [32_768usize, 262_144, 1_048_576] {
+            println!(
+                "  ctx {:>9}: {:6.2} GB per sequence",
+                ctx,
+                (kv * ctx + st) as f64 / 1e9
+            );
+        }
+        if do_warm {
+            let store = Arc::new(store);
+            let total = store.warmable_bytes();
+            println!("\n== warming {:.2} GB into device memory ==", total as f64 / 1e9);
+            let t = Instant::now();
+            let h = store.spawn_warmer();
+            h.join().unwrap();
+            let dt = t.elapsed();
+            println!(
+                "warmed {} tensors, {:.2} GB in {:?} ({:.2} GB/s)",
+                store.warmed_tensors.load(std::sync::atomic::Ordering::Relaxed),
+                store.resident_bytes() as f64 / 1e9,
+                dt,
+                (total as f64 / 1e9) / dt.as_secs_f64()
+            );
+        }
+        println!("\nOK");
+        return;
+    }
+
+    let tc = model_cfg.as_qwen4().expect("qwen4 text config");
 
     // ---- architecture summary ------------------------------------------
     let full = (0..tc.num_hidden_layers)
@@ -131,7 +207,7 @@ fn main() {
         tc.rms_norm_eps,
         tc.vocab_size
     );
-    if let Some(v) = &cfg.vision_config {
+    if let Some(VisionArchConfig::Qwen4(v)) = &model_cfg.vision {
         println!(
             "vision: depth {} hidden {} patch {} merge {}",
             v.depth, v.hidden_size, v.patch_size, v.spatial_merge_size

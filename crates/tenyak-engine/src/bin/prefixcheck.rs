@@ -62,7 +62,7 @@ use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, Fault, PrefixConfi
 use tenyak_engine::prefixstore::{StoreFault, BLOCK};
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
-use tenyak_model::Config;
+use tenyak_model::{ArchConfig, ModelConfig};
 
 /// What one request produced.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -273,7 +273,7 @@ fn conversation(ctx: &mut Ctx, spec: usize, fault: Fault, p: &Prompts, cancel_ch
         sc.step().expect("step");
     }
     let e = sc.prefix_cache().unwrap().entry(adm.slot).unwrap();
-    let held = sc.engine().state.seq_len[adm.slot];
+    let held = sc.engine().seq_len(adm.slot);
     let fed_ok = e.valid && e.tokens.len() == held && e.tokens[..] == p4[..held] && held > adm.cached && held < p4.len();
     cancel_check.push(format!(
         "cancelled mid-prefill after {held} of {} tokens (resumed at {}): slot holds {} tokens, {}",
@@ -512,16 +512,18 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let cfg = Config::load(dir).expect("config");
-    let vocab = cfg.text_config.vocab_size;
+    let cfg = ModelConfig::from_dir(dir).expect("config");
+    let vocab = cfg.common.unpadded_vocab_size;
     if args.iter().skip(2).any(|a| a == "--faults") {
         run_faults(dir, vocab);
         return;
     }
     let tiny = vocab < 1024;
-    let has_vision = cfg.vision_config.is_some() && cfg.image_token_id.is_some();
+    let has_indexer = matches!(cfg.arch, ArchConfig::Qwen4Moe(_));
+    let has_vision = cfg.vision.is_some() && cfg.image_token_id.is_some();
     let image_token = cfg.image_token_id;
     let video_token = cfg.video_token_id;
+    let eos_tokens = &cfg.common.eos_token_ids;
 
     // Sizes: the tiny model gets a low tail threshold so its short prompts
     // exercise the tail snapshot; the real one runs the serving defaults on
@@ -532,15 +534,42 @@ fn main() {
     } else {
         PrefixConfig::default()
     };
-    // text: the tiny model's ids 2..=5 are its image/video/vision markers
+    // text: avoid image/video/eos special markers in synthetic tiny-model text
     let text = |seed: usize, len: usize| -> Vec<u32> {
         if tiny {
-            (0..len).map(|i| (8 + (seed * 977 + i * 13 + i * i * 7) % (vocab - 9)) as u32).collect()
+            let mut out = Vec::with_capacity(len);
+            let mut i = 0usize;
+            while out.len() < len {
+                let tok = (8 + (seed * 977 + i * 13 + i * i * 7) % (vocab - 9)) as u32;
+                i += 1;
+                if image_token == Some(tok as u64)
+                    || video_token == Some(tok as u64)
+                    || eos_tokens.contains(&tok)
+                {
+                    continue;
+                }
+                out.push(tok);
+            }
+            out
         } else {
             let doc: Vec<u32> = std::fs::read_to_string("refdata/prompts/longdoc.ids")
                 .expect("refdata/prompts/longdoc.ids")
                 .split_whitespace()
-                .map(|t| t.parse().unwrap())
+                .map(|t| {
+                    let t: u32 = t.parse().unwrap();
+                    if (t as usize) < vocab {
+                        t
+                    } else {
+                        let mut v = 8 + (t as usize) % (vocab - 9);
+                        while image_token == Some(v as u64)
+                            || video_token == Some(v as u64)
+                            || eos_tokens.contains(&(v as u32))
+                        {
+                            v = 8 + (v + 1 - 8) % (vocab - 9);
+                        }
+                        v as u32
+                    }
+                })
                 .collect();
             let off = (seed * 1031) % (doc.len() - len);
             doc[off..off + len].to_vec()
@@ -556,6 +585,8 @@ fn main() {
     // (the tiny model's vision config is not one the engine's tower supports)
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
     let has_head = eng.mtp().is_some();
+    let has_dspark = eng.drafter_caps().name == "dspark";
+    let has_spec = has_head || has_dspark;
     let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false };
     let mut fails = 0usize;
     let mut fail = |msg: String| {
@@ -700,11 +731,22 @@ fn main() {
     if has_vision {
         let mut sc = ctx.sched(0, Fault::None);
         let tok = image_token.unwrap() as u32;
-        let grid = [1u32, 8, 8];
-        let n_img = (grid[1] * grid[2] / 4) as usize;
+        let (grid, n_img, pv_elems) = match &cfg.vision {
+            Some(tenyak_model::VisionArchConfig::Inkling2(v)) => {
+                let g = [1u32, 4, 4];
+                let n = (g[0] * g[1] * g[2]) as usize;
+                let eff = v.native_patch_size * v.adapter_merge_size;
+                (g, n, n * eff * eff * v.num_channels)
+            }
+            _ => {
+                let g = [1u32, 8, 8];
+                let n = (g[1] * g[2] / 4) as usize;
+                (g, n, (g[1] * g[2]) as usize * 1536)
+            }
+        };
         let image = |seed: u64| -> ImageInput {
             let mut s = seed;
-            let pv = (0..(grid[1] * grid[2]) as usize * 1536)
+            let pv = (0..pv_elems)
                 .map(|_| {
                     s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                     ((s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
@@ -758,7 +800,7 @@ fn main() {
         users: (0..4).map(|i| if tiny { text(20 + i, 20) } else { text(20 + i, 300) }).collect(),
         m,
     };
-    let k_head = if has_head { 1 } else { 0 };
+    let k_head = if has_spec { 1 } else { 0 };
     {
         let (r1, r2, d2) = shared_system(&mut ctx, &sh, k_head, Fault::None);
         let a = &r2.adm;
@@ -790,7 +832,10 @@ fn main() {
         hits += 1;
     }
     // negative controls: a copy that leaves a part out
-    let mut copy_faults = vec![Fault::SkipKvRows, Fault::SkipIndexerKeys];
+    let mut copy_faults = vec![Fault::SkipKvRows];
+    if has_indexer {
+        copy_faults.push(Fault::SkipIndexerKeys);
+    }
     if has_head {
         copy_faults.push(Fault::SkipHeadRows);
     }
@@ -1007,7 +1052,10 @@ fn main() {
         }
         // negative controls: a store resume without the running state, or
         // leaving out the KV rows, the pooled indexer keys or the head's rows
-        let mut faults = vec![Fault::SkipStoreState, Fault::SkipKvRows, Fault::SkipIndexerKeys];
+        let mut faults = vec![Fault::SkipStoreState, Fault::SkipKvRows];
+        if has_indexer {
+            faults.push(Fault::SkipIndexerKeys);
+        }
         if has_head {
             faults.push(Fault::SkipHeadRows);
         }
@@ -1183,7 +1231,7 @@ fn main() {
         let hits: Vec<&Step> = steps.iter().filter(|s| s.adm.source.is_some()).collect();
         let lost = hits.iter().filter(|s| !s.adm.head).count();
         let stale = hits.iter().filter(|s| s.adm.head_stale).count();
-        if !name.starts_with("DFlash") {
+        if !name.starts_with("DFlash") && !name.starts_with("DSpark") {
             println!("{name}: {} hits, MTP head in step after {} ({stale} with a stale row)", hits.len(), hits.len() - lost);
             if lost > 0 {
                 fail(format!("{name}: {lost} hits lost the MTP head"));
@@ -1207,6 +1255,11 @@ fn main() {
     };
     for (name, k, sampled) in &spec_runs {
         check_spec(name, &mut ctx, *k, *sampled, &mut fail);
+    }
+    if has_dspark {
+        check_spec("DSpark", &mut ctx, 1, false, &mut fail);
+        busy_copy_check(&mut ctx, &sh, 1, "DSpark", &mut fail);
+        check_spec("DSpark sampled", &mut ctx, 1, true, &mut fail);
     }
     if let Ok(df) = std::env::var("TENYAK_DFLASH") {
         let mut e = ctx.eng.take().unwrap();
@@ -1456,7 +1509,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     let pcfg2 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 4 * BLOCK, ..PrefixConfig::default() };
     let eng2 = Engine::new(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS).expect("engine");
     let mut sc = Scheduler::new(eng2, 256, 256).expect("scheduler");
-    if sc.engine().mtp().is_some() {
+    if sc.engine().drafter_caps().max_k > 0 {
         sc.set_speculative(1);
     }
     sc.enable_prefix_cache(pcfg2).expect("prefix cache");
@@ -1522,7 +1575,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     let pcfg3 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 2 * BLOCK, ..PrefixConfig::default() };
     let eng3 = Engine::new(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS).expect("engine");
     let mut sc = Scheduler::new(eng3, 256, 256).expect("scheduler");
-    if sc.engine().mtp().is_some() {
+    if sc.engine().drafter_caps().max_k > 0 {
         sc.set_speculative(1);
     }
     sc.enable_prefix_cache(pcfg3).expect("prefix cache");
@@ -1632,7 +1685,7 @@ fn run_faults(dir: &Path, vocab: usize) {
             Err(e) if e.contains(want) => {}
             other => bad.push(format!("the step returned {other:?}, expected an error containing {want:?}")),
         }
-        let in_use = (0..2).filter(|&s| sc.engine().state.in_use[s]).count();
+        let in_use = (0..2).filter(|&s| sc.engine().is_slot_in_use(s)).count();
         if in_use != 0 {
             bad.push(format!("{in_use} of 2 slots are still in use"));
         }
@@ -1700,7 +1753,7 @@ fn run_faults(dir: &Path, vocab: usize) {
         Err(e) if e.contains(want) => {}
         other => bad.push(format!("the step returned {other:?}, expected an error containing {want:?}")),
     }
-    let in_use = (0..2).filter(|&s| sc.engine().state.in_use[s]).count();
+    let in_use = (0..2).filter(|&s| sc.engine().is_slot_in_use(s)).count();
     if in_use != 0 {
         bad.push(format!("{in_use} of 2 slots are still in use"));
     }

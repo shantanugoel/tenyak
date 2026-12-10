@@ -1042,15 +1042,20 @@ pub(crate) fn exif_orientation(t: &[u8]) -> Option<u16> {
     None
 }
 
-/// `ImageOps.exif_transpose` for orientations 2..8.
-pub fn apply_orientation(img: RgbImage, o: u16) -> RgbImage {
+/// `ImageOps.exif_transpose` for orientations 2..8 on a packed `C`-channel image.
+pub(crate) fn apply_orientation_bytes<const C: usize>(
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+    o: u16,
+) -> (u32, u32, Vec<u8>) {
     if !(2..=8).contains(&o) {
-        return img;
+        return (width, height, data);
     }
-    let (w, h) = (img.width as usize, img.height as usize);
+    let (w, h) = (width as usize, height as usize);
     // orientations 5..8 swap the axes
     let (ow, oh) = if o >= 5 { (h, w) } else { (w, h) };
-    let mut data = vec![0u8; w * h * 3];
+    let mut out = vec![0u8; w * h * C];
     for y in 0..oh {
         for x in 0..ow {
             // the source pixel shown at (x, y)
@@ -1063,10 +1068,16 @@ pub fn apply_orientation(img: RgbImage, o: u16) -> RgbImage {
                 7 => (w - 1 - y, h - 1 - x),
                 _ => (w - 1 - y, x),
             };
-            let s = (sy * w + sx) * 3;
-            let d = (y * ow + x) * 3;
-            data[d..d + 3].copy_from_slice(&img.data[s..s + 3]);
+            let s = (sy * w + sx) * C;
+            let d = (y * ow + x) * C;
+            out[d..d + C].copy_from_slice(&data[s..s + C]);
         }
     }
-    RgbImage::new(ow as u32, oh as u32, data).expect("same size")
+    (ow as u32, oh as u32, out)
+}
+
+/// `ImageOps.exif_transpose` for orientations 2..8.
+pub fn apply_orientation(img: RgbImage, o: u16) -> RgbImage {
+    let (ow, oh, data) = apply_orientation_bytes::<3>(img.width, img.height, img.data, o);
+    RgbImage::new(ow, oh, data).expect("same size")
 }

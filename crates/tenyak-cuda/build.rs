@@ -122,13 +122,19 @@ fn main() {
                 }
                 let src = &sources[idx];
                 let obj = &objects[idx];
+                let gencode =
+                    if src.file_name().and_then(|n| n.to_str()) == Some("tenyak_inkling2_mma.cu") {
+                        "arch=compute_121a,code=sm_121a"
+                    } else {
+                        "arch=compute_121,code=sm_121"
+                    };
                 let status = Command::new(&nvcc_bin)
                     .args([
                         "-std=c++17",
                         "-O3",
                         "--generate-line-info",
                         "-gencode",
-                        "arch=compute_121,code=sm_121",
+                        gencode,
                         "-Xcompiler",
                         "-fPIC",
                         "-I",

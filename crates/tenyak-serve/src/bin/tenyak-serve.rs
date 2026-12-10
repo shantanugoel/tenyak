@@ -11,14 +11,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use tenyak_engine::imageproc_inkling2::ImageProcessor as ArchImageProcessor;
+use tenyak_model::{ModelArch, ModelConfig};
 use tenyak_serve::api::{parse_effort, Api, ChatDefaults, ModelDefaults};
 use tenyak_serve::http::{Cors, Server};
-use tenyak_serve::images::{ImageProcessor, NoImageProcessor, QwenImageProcessor};
+use tenyak_serve::images::{
+    ImageProcessor, InklingImageProcessor, NoImageProcessor, QwenImageProcessor,
+};
 use tenyak_serve::media::MediaPolicy;
 use tenyak_serve::signals;
 use tenyak_serve::video::{FfmpegVideoProcessor, NoVideoProcessor, VideoProcessor};
 use tenyak_serve::worker::{self, EngineConfig};
-use tenyak_model::Config;
 use tenyak_tokenizer::Tokenizer;
 
 struct Args {
@@ -379,7 +382,7 @@ fn main() {
             signals::exit_now(128 + second);
         })
         .expect("spawn the signal thread");
-    let cfg = Config::load(&a.model).unwrap_or_else(|e| {
+    let model_cfg = ModelConfig::from_dir(&a.model).unwrap_or_else(|e| {
         eprintln!("could not read {}: {e}", a.model.display());
         std::process::exit(1);
     });
@@ -400,7 +403,7 @@ fn main() {
             kv_dtype: a.kv_dtype,
             vision_max_patches: a
                 .vision
-                .unwrap_or(cfg.vision_config.is_some())
+                .unwrap_or(model_cfg.vision.is_some())
                 .then_some(a.vision_max_patches),
             prefix_checkpoints: a.prefix_cache.then_some(a.prefix_checkpoints),
             prefix_min_split: a.prefix_min_split,
@@ -435,7 +438,7 @@ fn main() {
     eprintln!(
         "engine ready in {:.2}s: weights {}, vocab {}, eos {}, max_len {}, slots {}, vision {}",
         t0.elapsed().as_secs_f64(),
-        cfg.weight_format(),
+        model_cfg.weight_format(),
         info.vocab,
         info.eos,
         info.max_len,
@@ -500,19 +503,40 @@ fn main() {
     }
 
     let (processor, proc_desc): (Arc<dyn ImageProcessor>, String) = if info.has_vision {
-        let p = QwenImageProcessor::from_model_dir(&a.model, a.vision_max_patches).unwrap_or_else(|e| {
-            eprintln!("image processor: {e}");
-            std::process::exit(1);
-        });
-        let d = format!(
-            "PNG/JPEG, {}..{} pixels, patch {}",
-            p.cfg.min_pixels, p.cfg.max_pixels, p.cfg.patch_size
-        );
-        (Arc::new(p), d)
+        let (proc, desc) = match model_cfg.common.arch {
+            ModelArch::Qwen4Moe => {
+                let p = QwenImageProcessor::from_model_dir(&a.model, a.vision_max_patches)
+                    .unwrap_or_else(|e| {
+                        eprintln!("image processor: {e}");
+                        std::process::exit(1);
+                    });
+                let d = format!(
+                    "PNG/JPEG, {}..{} pixels, patch {}",
+                    p.cfg.min_pixels, p.cfg.max_pixels, p.cfg.patch_size
+                );
+                (ArchImageProcessor::Qwen4(p.cfg), d)
+            }
+            ModelArch::Inkling2Loop => {
+                let p = InklingImageProcessor::from_model_dir(&a.model, a.vision_max_patches)
+                    .unwrap_or_else(|e| {
+                        eprintln!("image processor: {e}");
+                        std::process::exit(1);
+                    });
+                let d = format!(
+                    "PNG/JPEG, patch {}x{} ({} merged)",
+                    p.cfg.native_patch_size,
+                    p.cfg.adapter_merge_size,
+                    p.cfg.patch_size()
+                );
+                (ArchImageProcessor::Inkling2(p.cfg), d)
+            }
+        };
+        (Arc::new(proc), desc)
     } else {
         (Arc::new(NoImageProcessor), "none".to_string())
     };
-    let (video, video_desc): (Arc<dyn VideoProcessor>, String) = if info.has_vision && a.video {
+    let (video, video_desc): (Arc<dyn VideoProcessor>, String) =
+        if info.has_vision && a.video && model_cfg.common.arch == ModelArch::Qwen4Moe {
         let mut p = FfmpegVideoProcessor::from_model_dir(&a.model, a.vision_max_patches)
             .unwrap_or_else(|e| {
                 eprintln!("video processor: {e}");
@@ -553,12 +577,12 @@ fn main() {
     };
     api.api_key = a.api_key.clone();
     api.chat_defaults = a.chat;
-    api.image_token_id = cfg.image_token_id.map(|t| t as u32);
-    api.video_token_id = cfg.video_token_id.map(|t| t as u32);
-    api.spatial_merge = cfg
-        .vision_config
+    api.image_token_id = model_cfg.image_token_id.map(|t| t as u32);
+    api.video_token_id = model_cfg.video_token_id.map(|t| t as u32);
+    api.spatial_merge = model_cfg
+        .vision
         .as_ref()
-        .map(|v| v.spatial_merge_size)
+        .map(|v| v.spatial_merge_size())
         .unwrap_or(2);
     api.max_len = info.max_len;
     api.vocab = info.vocab;

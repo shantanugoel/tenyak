@@ -240,6 +240,34 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    #[cfg(test)]
+    pub(crate) fn dummy() -> Self {
+        let (cmd, _rx) = channel();
+        WorkerHandle {
+            cmd,
+            stats: Arc::new(WorkerStats::new(1024)),
+            info: EngineInfo {
+                vocab: 0,
+                eos: 0,
+                max_len: 1024,
+                slots: 1,
+                has_vision: false,
+                prefix_checkpoints: None,
+                prefix_snapshot_bytes: 0,
+                prefix_pool_bytes: 0,
+                prefix_store_bytes: 0,
+                prefix_store_disk_bytes: 0,
+                prefix_store_disk_recovered: 0,
+                kv_token_bytes: 0,
+                kv_budget: None,
+                state_bytes: 0,
+                kv_dtype: tenyak_engine::KvDtype::Bf16,
+                kv_slot_max_bytes: 0,
+            },
+            thread: None,
+        }
+    }
+
     /// Hand a request to the engine thread and wait for its id (with
     /// `n > 1` choices, its first choice's: [`WorkerHandle::cancel`] with
     /// it cancels them all).
@@ -358,11 +386,11 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         eprintln!("[tenyak] {} drafter on (block {})", caps.name, caps.max_k + 1);
     }
     let mut info = EngineInfo {
-        vocab: engine.cfg.vocab_size,
-        eos: engine.eos() as u32,
-        max_len: engine.state.max_len,
-        slots: engine.state.slots,
-        has_vision: engine.vision().is_some(),
+        vocab: engine.unpadded_vocab_size(),
+        eos: engine.eos(),
+        max_len: engine.max_len(),
+        slots: engine.slots(),
+        has_vision: engine.has_vision(),
         prefix_checkpoints: cfg.prefix_checkpoints,
         prefix_snapshot_bytes: 0,
         prefix_pool_bytes: 0,
@@ -373,7 +401,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         kv_budget: engine.kv_budget(),
         kv_dtype: engine.kv_dtype(),
         state_bytes: engine.state_device_bytes(),
-        kv_slot_max_bytes: engine.kv_fresh(engine.state.max_len),
+        kv_slot_max_bytes: engine.kv_fresh(engine.max_len()),
     };
     let mut sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
     if let Some(n) = cfg.prefix_checkpoints {
@@ -519,7 +547,7 @@ impl Worker {
                 if let Some(limit) = self.max_queue {
                     // Requests that will have to wait for a slot, this one
                     // included: the queued ones beyond the free slots.
-                    let slots = sched.engine().state.slots;
+                    let slots = sched.engine().slots();
                     if let Some(waiting) = queue_full(sched.waiting(), sched.running(), slots, limit) {
                         stats.metrics.rejected(Rejection::QueueFull);
                         let _ = reply.send(Err(SubmitError::QueueFull { waiting, limit }));
@@ -684,7 +712,7 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
     stats.waiting_choices.store(sched.waiting_choices(), Ordering::Relaxed);
     m.running.set(running as f64);
     m.waiting.set(waiting as f64);
-    let st = &sched.engine().state;
+    let (slots, max_len) = (sched.engine().slots(), sched.engine().max_len());
     match sched.engine().kv_budget() {
         Some(budget) => {
             let (used, running) = (sched.engine().kv_used(), sched.kv_running_bytes());
@@ -698,7 +726,7 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
             m.preemptions.store(k.preemptions, Ordering::Relaxed);
             m.kv_evictions.store(k.evictions, Ordering::Relaxed);
         }
-        None => m.kv_usage.set(sched.kv_tokens() as f64 / (st.slots * st.max_len).max(1) as f64),
+        None => m.kv_usage.set(sched.kv_tokens() as f64 / (slots * max_len).max(1) as f64),
     }
     let spec = sched.spec_counts();
     m.spec_drafts.store(spec.drafts, Ordering::Relaxed);

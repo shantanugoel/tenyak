@@ -1,0 +1,1992 @@
+//! Inkling-2-Mini DSpark MTP drafter (`Inkling2ForConditionalGenerationMTP`).
+//!
+//! A multi-layer non-causal block-diffusion drafter with hybrid SWA + full
+//! attention and a recurrent Markov head (`rnn_hidden`), sharing the target's
+//! `embed`, `embed_norm`, and `unembed` (LM head).
+//!
+//! At each trunk forward / verify commit, target hidden taps at
+//! `mtp_cfg.target_layer_ids` (`[5, 23, 41, 48]` real, `[1, 5, 7, 10]` tiny)
+//! are copied into `taps`, mixed per draft layer via `softmax(fuse_weight)` +
+//! `dflare_norm`, and written into each layer's context KV cache (SWA layers in
+//! a contiguous per-slot ring, full layers in a [`KvBank`]).  The last tap row
+//! of each sequence also updates the per-slot `f_rnn` state using the last row
+//! of `alpha`.
+//!
+//! A draft step builds `[embed_norm(embed[anchor]), mask_embed, ...]` (`block_size`
+//! rows), runs `num_hidden_layers` non-causal attention+SwiGLU layers over
+//! `[lo, anchor_pos - 1]` context plus all `block_size` block rows, projects the
+//! `gamma = block_size - 1` proposal rows through `unembed` to obtain
+//! `base_logits`, and steps the Markov RNN (`s = 0..k`) using pre-folded FP64
+//! `fold_w` / `fold_b` weights.
+//!
+//! Reference oracle: `tools/oracle/dspark_ref.py`.
+
+use std::os::raw::{c_int, c_void};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use tenyak_cuda::kernels::KvDtype;
+use tenyak_cuda::{
+    bf16_to_f32, dflash as dk, f32_to_bf16, memcpy_async, memset, ops, DeviceBuf, Event, Lt,
+    PinnedBuf, Stream, MEMCPY_DEVICE_TO_DEVICE, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE,
+};
+use tenyak_model::safetensors::Dtype;
+use tenyak_model::{Inkling2MtpConfig, Inkling2TextConfig, ModelStore, TensorId};
+
+use crate::state::KvBank;
+
+const NSPLIT: usize = 8;
+pub(crate) const SWA_RING_SLACK: usize = 32;
+const SPECIAL_FIRST: usize = 199_998;
+
+fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
+    DeviceBuf::new(bytes.max(16)).map_err(|e| format!("dspark {what}: cuda {e}"))
+}
+
+fn pbuf(bytes: usize, what: &str) -> Result<PinnedBuf, String> {
+    PinnedBuf::new(bytes.max(16)).map_err(|e| format!("dspark {what}: cuda {e}"))
+}
+
+fn req_mtp_tensor(
+    store: &ModelStore,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<TensorId, String> {
+    let info = store.require(name)?;
+    if info.dtype != Dtype::BF16 {
+        return Err(format!(
+            "dspark {name}: expected BF16, got {:?}",
+            info.dtype
+        ));
+    }
+    if info.shape != expected_shape {
+        return Err(format!(
+            "dspark {name}: expected shape {expected_shape:?}, got {:?}",
+            info.shape
+        ));
+    }
+    Ok(info.id)
+}
+
+struct DsparkLayerWeights {
+    dflare_norm: *const c_void,
+    input_layernorm: *const c_void,
+    post_attention_layernorm: *const c_void,
+    qkv_proj: DeviceBuf,
+    o_proj: *const c_void,
+    kv_proj_ctx: DeviceBuf,
+    q_norm: *const c_void,
+    k_norm: *const c_void,
+    k_norm_ctx: *const c_void,
+    gate_up_proj: DeviceBuf,
+    down_proj: *const c_void,
+    /// `(is_swa, cache_layer_idx)` into either `swa_ring` (`true`) or `full_kv` (`false`).
+    cache_target: (bool, usize),
+}
+
+struct DsparkWeights {
+    _store: Arc<ModelStore>,
+    alpha_f32: DeviceBuf,
+    mask_embed: *const c_void,
+    norm: *const c_void,
+    layers: Vec<DsparkLayerWeights>,
+    markov_dflare_norm: *const c_void,
+    markov_w1: *const c_void,
+    rnn_proj_w: *const c_void,
+    rnn_proj_b: *const c_void,
+    fold_w: DeviceBuf,
+    fold_b: DeviceBuf,
+    embed: TensorId,
+    embed_norm: TensorId,
+    unembed: TensorId,
+}
+
+// SAFETY: device pointers inside `DsparkWeights` point into `DeviceBuf`s owned by
+// `_store` or `DsparkWeights` itself, all of which stay immutable and alive for
+// `DsparkWeights`'s lifetime.
+unsafe impl Send for DsparkWeights {}
+unsafe impl Sync for DsparkWeights {}
+
+/// Per-slot recurrent and KV state owned by [`DsparkDrafter`].
+pub struct DsparkState {
+    pub full_kv: Option<KvBank>,
+    swa_ring: Option<DeviceBuf>,
+    f_rnn: DeviceBuf,
+    slots: usize,
+    h: usize,
+    num_swa: usize,
+    ring_cap: usize,
+    swa_slot_elems: usize,
+    swa_slot_bytes: usize,
+}
+
+impl DsparkState {
+    /// Device memory slices for `slot` that belong to a prefix snapshot
+    /// (`swa_ring` slice if present, plus `f_rnn` slice). Full-attention KV is
+    /// stored in `full_kv` (`KvBank`) and snapshotted through [`Self::full_kv`].
+    pub fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        assert!(
+            slot < self.slots,
+            "dspark slot {slot} out of range {}",
+            self.slots
+        );
+        let mut out = Vec::with_capacity(2);
+        if let Some(ref ring) = self.swa_ring {
+            let ptr = unsafe {
+                (ring.as_ptr() as *mut u8).add(slot * self.swa_slot_bytes) as *mut c_void
+            };
+            out.push((ptr, self.swa_slot_bytes));
+        }
+        let f_ptr =
+            unsafe { (self.f_rnn.as_ptr() as *mut u8).add(slot * self.h * 2) as *mut c_void };
+        out.push((f_ptr, self.h * 2));
+        out
+    }
+
+    pub fn full_kv(&self) -> Option<&KvBank> {
+        self.full_kv.as_ref()
+    }
+
+    /// Reset slot state. `swa_ring` is always zeroed (even when
+    /// `include_positional == false`) to match `Inkling2StatePool::reset_slot_state`
+    /// and keep `prefix_pieces` deterministic across short prompts.
+    pub fn reset_slot(&mut self, slot: usize, include_positional: bool) -> Result<(), String> {
+        if slot >= self.slots {
+            return Err(format!("dspark: slot {slot} out of range {}", self.slots));
+        }
+        let f_ptr =
+            unsafe { (self.f_rnn.as_ptr() as *mut u8).add(slot * self.h * 2) as *mut c_void };
+        memset(f_ptr, 0, self.h * 2)
+            .map_err(|e| format!("dspark reset f_rnn slot {slot}: cuda {e}"))?;
+        if let Some(ref ring) = self.swa_ring {
+            let r_ptr = unsafe {
+                (ring.as_ptr() as *mut u8).add(slot * self.swa_slot_bytes) as *mut c_void
+            };
+            memset(r_ptr, 0, self.swa_slot_bytes)
+                .map_err(|e| format!("dspark reset swa slot {slot}: cuda {e}"))?;
+        }
+        if let Some(ref bank) = self.full_kv {
+            if include_positional {
+                bank.reset_slot(slot)?;
+            } else {
+                bank.reset_slot_state(slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.full_kv.as_ref().map_or(0, KvBank::device_bytes)
+            + self.swa_ring.as_ref().map_or(0, DeviceBuf::bytes)
+            + self.f_rnn.bytes()
+    }
+
+    pub fn per_slot_bytes(&self) -> (usize, usize) {
+        let fixed = self.swa_ring.as_ref().map_or(0, |_| self.swa_slot_bytes)
+            + self.h * 2
+            + self
+                .full_kv
+                .as_ref()
+                .map_or(0, KvBank::fixed_per_slot_bytes);
+        let per_tok = self.full_kv.as_ref().map_or(0, KvBank::per_token_bytes);
+        (fixed, per_tok)
+    }
+}
+
+struct DsparkWorkspace {
+    taps: DeviceBuf,
+    ctx_mix: DeviceBuf,
+    ctx_kv: DeviceBuf,
+
+    ingest_cap: usize,
+    ingest_seq_cap: usize,
+    ingest_meta: DeviceBuf,
+    ingest_stage: PinnedBuf,
+    ingest_event: Event,
+
+    anchor_ids: DeviceBuf,
+    anchor_stage: PinnedBuf,
+    draft_event: Event,
+    anchor_emb: DeviceBuf,
+    x: DeviceBuf,
+    n: DeviceBuf,
+    n2: DeviceBuf,
+    qkv: DeviceBuf,
+    att: DeviceBuf,
+    gu: DeviceBuf,
+    act: DeviceBuf,
+    ml: DeviceBuf,
+    acc: DeviceBuf,
+
+    draft_hidden: DeviceBuf,
+    base_logits: DeviceBuf,
+    step_logits_f32: Option<DeviceBuf>,
+    f_rnn_batch: DeviceBuf,
+    rnn_state_a: DeviceBuf,
+    rnn_state_b: DeviceBuf,
+    latent: DeviceBuf,
+    rnn_in: DeviceBuf,
+    rnn_proj_out: DeviceBuf,
+    prev_tok: DeviceBuf,
+    out_toks: DeviceBuf,
+    out_probs: DeviceBuf,
+    out_tok_stage: PinnedBuf,
+    out_prob_stage: PinnedBuf,
+    fold_val: DeviceBuf,
+    fold_idx: DeviceBuf,
+}
+
+impl DsparkWorkspace {
+    fn device_bytes(&self) -> usize {
+        self.taps.bytes()
+            + self.ctx_mix.bytes()
+            + self.ctx_kv.bytes()
+            + self.ingest_meta.bytes()
+            + self.anchor_ids.bytes()
+            + self.anchor_emb.bytes()
+            + self.x.bytes()
+            + self.n.bytes()
+            + self.n2.bytes()
+            + self.qkv.bytes()
+            + self.att.bytes()
+            + self.gu.bytes()
+            + self.act.bytes()
+            + self.ml.bytes()
+            + self.acc.bytes()
+            + self.draft_hidden.bytes()
+            + self.base_logits.bytes()
+            + self.step_logits_f32.as_ref().map_or(0, DeviceBuf::bytes)
+            + self.f_rnn_batch.bytes()
+            + self.rnn_state_a.bytes()
+            + self.rnn_state_b.bytes()
+            + self.latent.bytes()
+            + self.rnn_in.bytes()
+            + self.rnn_proj_out.bytes()
+            + self.prev_tok.bytes()
+            + self.out_toks.bytes()
+            + self.out_probs.bytes()
+            + self.fold_val.bytes()
+            + self.fold_idx.bytes()
+    }
+}
+
+/// Inkling-2-Mini DSpark speculative drafter.
+pub struct DsparkDrafter {
+    w: DsparkWeights,
+    state: DsparkState,
+    ws: DsparkWorkspace,
+    lt: Rc<Lt>,
+    target_layer_ids: Vec<usize>,
+    block_size: usize,
+    gamma: usize,
+    h: usize,
+    nq: usize,
+    nkv: usize,
+    hd: usize,
+    inter: usize,
+    rank: usize,
+    ntaps: usize,
+    vocab_padded: usize,
+    vocab_unpadded: usize,
+    draft_vocab_limit: Option<usize>,
+    window: usize,
+    eps: f32,
+    theta: f32,
+    softcap: f32,
+    slots: usize,
+    max_tokens: usize,
+}
+
+impl DsparkDrafter {
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        store: Arc<ModelStore>,
+        text_cfg: &Inkling2TextConfig,
+        mtp_cfg: &Inkling2MtpConfig,
+        slots: usize,
+        max_len: usize,
+        max_tokens: usize,
+        paged: bool,
+        stream: &Stream,
+    ) -> Result<Self, String> {
+        let lt = Rc::new(Lt::new(32).ok_or("dspark: cuBLASLt init failed")?);
+        Self::load_with_lt(
+            store, text_cfg, mtp_cfg, slots, max_len, max_tokens, paged, stream, lt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_lt(
+        store: Arc<ModelStore>,
+        text_cfg: &Inkling2TextConfig,
+        mtp_cfg: &Inkling2MtpConfig,
+        slots: usize,
+        max_len: usize,
+        max_tokens: usize,
+        paged: bool,
+        stream: &Stream,
+        lt: Rc<Lt>,
+    ) -> Result<Self, String> {
+        if mtp_cfg.hidden_size != text_cfg.hidden_size {
+            return Err(format!(
+                "dspark: mtp hidden_size {} != text hidden_size {}",
+                mtp_cfg.hidden_size, text_cfg.hidden_size
+            ));
+        }
+        if !mtp_cfg.hidden_size.is_multiple_of(8) {
+            return Err(format!(
+                "dspark: hidden_size {} must be divisible by 8",
+                mtp_cfg.hidden_size
+            ));
+        }
+        if !mtp_cfg.local_layer_ids.is_empty() && mtp_cfg.sliding_window_size == 0 {
+            return Err(
+                "dspark: sliding_window_size must be > 0 when local_layer_ids is non-empty".into(),
+            );
+        }
+        if mtp_cfg.q_bias || mtp_cfg.o_bias {
+            return Err("dspark: q_bias / o_bias are not supported".into());
+        }
+        if mtp_cfg.block_size < 2 {
+            return Err(format!(
+                "dspark: block_size {} must be >= 2",
+                mtp_cfg.block_size
+            ));
+        }
+        if mtp_cfg.num_hidden_layers == 0 || mtp_cfg.markov_rank == 0 {
+            return Err("dspark: num_hidden_layers and markov_rank must be > 0".into());
+        }
+        if mtp_cfg.num_key_value_heads == 0
+            || !mtp_cfg
+                .num_attention_heads
+                .is_multiple_of(mtp_cfg.num_key_value_heads)
+        {
+            return Err(
+                "dspark: num_attention_heads must be divisible by num_key_value_heads".into(),
+            );
+        }
+        if mtp_cfg.head_dim != 64 && mtp_cfg.head_dim != 128 {
+            return Err(format!(
+                "dspark: unsupported head_dim {} (expected 64 or 128)",
+                mtp_cfg.head_dim
+            ));
+        }
+        if mtp_cfg.target_layer_ids.len() < 2 {
+            return Err("dspark: target_layer_ids must have >= 2 entries".into());
+        }
+
+        let h = mtp_cfg.hidden_size;
+        let nl = mtp_cfg.num_hidden_layers;
+        let nq = mtp_cfg.num_attention_heads;
+        let nkv = mtp_cfg.num_key_value_heads;
+        let hd = mtp_cfg.head_dim;
+        let inter = mtp_cfg.intermediate_size;
+        let rank = mtp_cfg.markov_rank;
+        let ntaps = mtp_cfg.target_layer_ids.len();
+        let block_size = mtp_cfg.block_size;
+        let gamma = block_size - 1;
+        let vocab_padded = text_cfg.vocab_size;
+        let vocab_unpadded = text_cfg.unpadded_vocab_size();
+        let q_dim = nq * hd;
+        let kv_dim = nkv * hd;
+        let qkv_dim = q_dim + 2 * kv_dim;
+
+        let embed = req_mtp_tensor(&store, "model.llm.embed.weight", &[vocab_padded, h])?;
+        let embed_norm = req_mtp_tensor(&store, "model.llm.embed_norm.weight", &[h])?;
+        let unembed = req_mtp_tensor(&store, "model.llm.unembed.weight", &[vocab_padded, h])?;
+
+        // fuse_weight -> alpha = softmax(fuse_weight.float(), dim=-1) rounded to BF16 -> FP32
+        let fuse_id = req_mtp_tensor(&store, "mtp.fuse_weight", &[nl + 1, ntaps])?;
+        let fuse_raw = store.host_copy(fuse_id);
+        let mut alpha_host = Vec::with_capacity((nl + 1) * ntaps);
+        for row in 0..=nl {
+            let mut vals = Vec::with_capacity(ntaps);
+            let mut max_v = f32::NEG_INFINITY;
+            for t in 0..ntaps {
+                let off = (row * ntaps + t) * 2;
+                let bits = u16::from_le_bytes([fuse_raw[off], fuse_raw[off + 1]]);
+                let v = bf16_to_f32(bits);
+                max_v = max_v.max(v);
+                vals.push(v);
+            }
+            let exps: Vec<f32> = vals.into_iter().map(|v| (v - max_v).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for e in exps {
+                alpha_host.push(bf16_to_f32(f32_to_bf16(e / sum)));
+            }
+        }
+        let alpha_f32 = dbuf(alpha_host.len() * 4, "alpha_f32")?;
+        alpha_f32
+            .copy_from_host(&alpha_host)
+            .map_err(|e| format!("dspark alpha upload: {e}"))?;
+
+        let mask_embed_id = req_mtp_tensor(&store, "mtp.mask_embed", &[h])?;
+        let norm_id = req_mtp_tensor(&store, "mtp.norm.weight", &[h])?;
+        let mask_embed = store.device_ptr(mask_embed_id)? as *const c_void;
+        let norm = store.device_ptr(norm_id)? as *const c_void;
+
+        let mut layers = Vec::with_capacity(nl);
+        let mut num_swa = 0usize;
+        let mut num_full = 0usize;
+        for l in 0..nl {
+            let is_swa = mtp_cfg.local_layer_ids.contains(&l);
+            let cache_target = if is_swa {
+                let idx = num_swa;
+                num_swa += 1;
+                (true, idx)
+            } else {
+                let idx = num_full;
+                num_full += 1;
+                (false, idx)
+            };
+
+            let p = |s: &str| format!("mtp.layers.{l}.{s}");
+            let dflare_id = req_mtp_tensor(&store, &p("dflare_norm.weight"), &[h])?;
+            let in_ln_id = req_mtp_tensor(&store, &p("input_layernorm.weight"), &[h])?;
+            let post_ln_id = req_mtp_tensor(&store, &p("post_attention_layernorm.weight"), &[h])?;
+            let q_id = req_mtp_tensor(&store, &p("self_attn.q_proj.weight"), &[q_dim, h])?;
+            let k_id = req_mtp_tensor(&store, &p("self_attn.k_proj.weight"), &[kv_dim, h])?;
+            let v_id = req_mtp_tensor(&store, &p("self_attn.v_proj.weight"), &[kv_dim, h])?;
+            let o_id = req_mtp_tensor(&store, &p("self_attn.o_proj.weight"), &[h, q_dim])?;
+            let k_ctx_id = req_mtp_tensor(&store, &p("self_attn.k_proj_ctx.weight"), &[kv_dim, h])?;
+            let v_ctx_id = req_mtp_tensor(&store, &p("self_attn.v_proj_ctx.weight"), &[kv_dim, h])?;
+            let q_norm_id = req_mtp_tensor(&store, &p("self_attn.q_norm.weight"), &[hd])?;
+            let k_norm_id = req_mtp_tensor(&store, &p("self_attn.k_norm.weight"), &[hd])?;
+            let k_norm_ctx_id = req_mtp_tensor(&store, &p("self_attn.k_norm_ctx.weight"), &[hd])?;
+            let gate_id = req_mtp_tensor(&store, &p("mlp.gate_proj.weight"), &[inter, h])?;
+            let up_id = req_mtp_tensor(&store, &p("mlp.up_proj.weight"), &[inter, h])?;
+            let down_id = req_mtp_tensor(&store, &p("mlp.down_proj.weight"), &[h, inter])?;
+
+            // Fuse [q_proj; k_proj; v_proj] into one contiguous weight for single-GEMM QKV.
+            let mut qkv_host = Vec::with_capacity(qkv_dim * h * 2);
+            qkv_host.extend_from_slice(store.host_bytes(q_id));
+            qkv_host.extend_from_slice(store.host_bytes(k_id));
+            qkv_host.extend_from_slice(store.host_bytes(v_id));
+            let qkv_proj = dbuf(qkv_host.len(), "qkv_proj")?;
+            qkv_proj
+                .copy_from_host(&qkv_host)
+                .map_err(|e| format!("dspark qkv upload: {e}"))?;
+
+            // Fuse [k_proj_ctx; v_proj_ctx] into one contiguous weight for single-GEMM context KV.
+            let mut kv_ctx_host = Vec::with_capacity(2 * kv_dim * h * 2);
+            kv_ctx_host.extend_from_slice(store.host_bytes(k_ctx_id));
+            kv_ctx_host.extend_from_slice(store.host_bytes(v_ctx_id));
+            let kv_proj_ctx = dbuf(kv_ctx_host.len(), "kv_proj_ctx")?;
+            kv_proj_ctx
+                .copy_from_host(&kv_ctx_host)
+                .map_err(|e| format!("dspark kv_ctx upload: {e}"))?;
+
+            // Fuse [gate_proj; up_proj] into one contiguous weight for single-GEMM MLP.
+            let mut gu_host = Vec::with_capacity(2 * inter * h * 2);
+            gu_host.extend_from_slice(store.host_bytes(gate_id));
+            gu_host.extend_from_slice(store.host_bytes(up_id));
+            let gate_up_proj = dbuf(gu_host.len(), "gate_up_proj")?;
+            gate_up_proj
+                .copy_from_host(&gu_host)
+                .map_err(|e| format!("dspark gate_up upload: {e}"))?;
+
+            layers.push(DsparkLayerWeights {
+                dflare_norm: store.device_ptr(dflare_id)? as *const c_void,
+                input_layernorm: store.device_ptr(in_ln_id)? as *const c_void,
+                post_attention_layernorm: store.device_ptr(post_ln_id)? as *const c_void,
+                qkv_proj,
+                o_proj: store.device_ptr(o_id)? as *const c_void,
+                kv_proj_ctx,
+                q_norm: store.device_ptr(q_norm_id)? as *const c_void,
+                k_norm: store.device_ptr(k_norm_id)? as *const c_void,
+                k_norm_ctx: store.device_ptr(k_norm_ctx_id)? as *const c_void,
+                gate_up_proj,
+                down_proj: store.device_ptr(down_id)? as *const c_void,
+                cache_target,
+            });
+        }
+
+        let markov_dflare_id = req_mtp_tensor(&store, "mtp.markov_head.dflare_norm.weight", &[h])?;
+        let markov_w1_id = req_mtp_tensor(
+            &store,
+            "mtp.markov_head.markov_w1.weight",
+            &[vocab_padded, rank],
+        )?;
+        let rnn_proj_w_id = req_mtp_tensor(
+            &store,
+            "mtp.markov_head.rnn_proj.weight",
+            &[3 * rank, 2 * rank + 2 * h],
+        )?;
+        let rnn_proj_b_id = req_mtp_tensor(&store, "mtp.markov_head.rnn_proj.bias", &[3 * rank])?;
+        let hidden_out_w_id =
+            req_mtp_tensor(&store, "mtp.markov_head.hidden_out.weight", &[h, rank])?;
+        let hidden_out_b_id = req_mtp_tensor(&store, "mtp.markov_head.hidden_out.bias", &[h])?;
+
+        let unembed_ptr = store.device_ptr(unembed)? as *const c_void;
+        let hidden_out_w_ptr = store.device_ptr(hidden_out_w_id)? as *const c_void;
+        let hidden_out_b_ptr = store.device_ptr(hidden_out_b_id)? as *const c_void;
+
+        let fold_w = dbuf(vocab_unpadded * rank * 2, "fold_w")?;
+        let fold_b = dbuf(vocab_unpadded * 2, "fold_b")?;
+        dk::dspark_fold_fp64(
+            stream,
+            unembed_ptr,
+            hidden_out_w_ptr,
+            hidden_out_b_ptr,
+            fold_w.as_ptr(),
+            fold_b.as_ptr(),
+            vocab_unpadded,
+            h,
+            rank,
+        )
+        .map_err(|e| format!("dspark fold fp64: cuda {e}"))?;
+        stream
+            .sync()
+            .map_err(|e| format!("dspark fold fp64 sync: cuda {e}"))?;
+
+        let w = DsparkWeights {
+            alpha_f32,
+            mask_embed,
+            norm,
+            layers,
+            markov_dflare_norm: store.device_ptr(markov_dflare_id)? as *const c_void,
+            markov_w1: store.device_ptr(markov_w1_id)? as *const c_void,
+            rnn_proj_w: store.device_ptr(rnn_proj_w_id)? as *const c_void,
+            rnn_proj_b: store.device_ptr(rnn_proj_b_id)? as *const c_void,
+            fold_w,
+            fold_b,
+            embed,
+            embed_norm,
+            unembed,
+            _store: store,
+        };
+
+        let full_kv = if num_full > 0 {
+            Some(KvBank::new_dense(
+                slots,
+                max_len,
+                num_full,
+                nkv,
+                hd,
+                KvDtype::Bf16,
+                paged,
+            )?)
+        } else {
+            None
+        };
+        let ring_cap = mtp_cfg.sliding_window_size + SWA_RING_SLACK;
+        let swa_slot_elems = num_swa * ring_cap * 2 * kv_dim;
+        let swa_slot_bytes = swa_slot_elems * 2;
+        let swa_ring = if num_swa > 0 {
+            let b = dbuf(slots * swa_slot_bytes, "swa_ring")?;
+            b.zero()
+                .map_err(|e| format!("dspark swa_ring zero: cuda {e}"))?;
+            Some(b)
+        } else {
+            None
+        };
+        let f_rnn = dbuf(slots * h * 2, "f_rnn")?;
+        f_rnn
+            .zero()
+            .map_err(|e| format!("dspark f_rnn zero: cuda {e}"))?;
+        let state = DsparkState {
+            full_kv,
+            swa_ring,
+            f_rnn,
+            slots,
+            h,
+            num_swa,
+            ring_cap,
+            swa_slot_elems,
+            swa_slot_bytes,
+        };
+
+        let cap_tokens = max_tokens.max(1);
+        let max_batch = slots.max(1);
+        let max_rows = max_batch * block_size;
+        let ingest_cap = (max_batch * SWA_RING_SLACK).min(cap_tokens).max(64);
+        let ingest_seq_cap = max_batch;
+        let ingest_meta_bytes = (3 * ingest_cap + 2 * ingest_seq_cap) * 4;
+        let (fv, fi) = dk::dspark_fold_scratch_bytes(max_batch);
+        let ws = DsparkWorkspace {
+            taps: dbuf(cap_tokens * ntaps * h * 2, "taps")?,
+            ctx_mix: dbuf(cap_tokens * h * 2, "ctx_mix")?,
+            ctx_kv: dbuf(cap_tokens * 2 * kv_dim * 2, "ctx_kv")?,
+            ingest_cap,
+            ingest_seq_cap,
+            ingest_meta: dbuf(ingest_meta_bytes, "ingest_meta")?,
+            ingest_stage: pbuf(ingest_meta_bytes, "ingest_stage")?,
+            ingest_event: Event::new().map_err(|e| format!("dspark ingest_event: cuda {e}"))?,
+            anchor_ids: dbuf(max_batch * 4, "anchor_ids")?,
+            anchor_stage: pbuf(max_batch * 4, "anchor_stage")?,
+            draft_event: Event::new().map_err(|e| format!("dspark draft_event: cuda {e}"))?,
+            anchor_emb: dbuf(max_batch * h * 2, "anchor_emb")?,
+            x: dbuf(max_rows * h * 2, "x")?,
+            n: dbuf(max_rows * h * 2, "n")?,
+            n2: dbuf(max_rows * h * 2, "n2")?,
+            qkv: dbuf(max_rows * qkv_dim * 2, "qkv")?,
+            att: dbuf(max_rows * q_dim * 2, "att")?,
+            gu: dbuf(max_rows * 2 * inter * 2, "gu")?,
+            act: dbuf(max_rows * inter * 2, "act")?,
+            ml: dbuf(block_size * nq * NSPLIT * 2 * 4, "ml")?,
+            acc: dbuf(block_size * nq * NSPLIT * hd * 4, "acc")?,
+            draft_hidden: dbuf(max_batch * gamma * h * 2, "draft_hidden")?,
+            base_logits: dbuf(max_batch * gamma * vocab_unpadded * 2 + 32, "base_logits")?,
+            step_logits_f32: None,
+            f_rnn_batch: dbuf(max_batch * h * 2, "f_rnn_batch")?,
+            rnn_state_a: dbuf(max_batch * rank * 2, "rnn_state_a")?,
+            rnn_state_b: dbuf(max_batch * rank * 2, "rnn_state_b")?,
+            latent: dbuf(max_batch * rank * 2, "latent")?,
+            rnn_in: dbuf(max_batch * (2 * rank + 2 * h) * 2, "rnn_in")?,
+            rnn_proj_out: dbuf(max_batch * 3 * rank * 2, "rnn_proj_out")?,
+            prev_tok: dbuf(max_batch * 4, "prev_tok")?,
+            out_toks: dbuf(max_batch * gamma * 4, "out_toks")?,
+            out_probs: dbuf(max_batch * gamma * 4, "out_probs")?,
+            out_tok_stage: pbuf(max_batch * gamma * 4, "out_tok_stage")?,
+            out_prob_stage: pbuf(max_batch * gamma * 4, "out_prob_stage")?,
+            fold_val: dbuf(fv, "fold_val")?,
+            fold_idx: dbuf(fi, "fold_idx")?,
+        };
+
+        let draft_vocab_limit = std::env::var("TENYAK_DSPARK_VOCAB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v.clamp(1, vocab_unpadded));
+
+        Ok(Self {
+            w,
+            state,
+            ws,
+            lt,
+            target_layer_ids: mtp_cfg.target_layer_ids.clone(),
+            block_size,
+            gamma,
+            h,
+            nq,
+            nkv,
+            hd,
+            inter,
+            rank,
+            ntaps,
+            vocab_padded,
+            vocab_unpadded,
+            draft_vocab_limit,
+            window: mtp_cfg.sliding_window_size,
+            eps: mtp_cfg.rms_norm_eps,
+            theta: mtp_cfg.rope_theta as f32,
+            softcap: text_cfg.final_logit_softcapping,
+            slots,
+            max_tokens: cap_tokens,
+        })
+    }
+
+    pub fn target_layer_ids(&self) -> &[usize] {
+        &self.target_layer_ids
+    }
+
+    pub fn tap_index(&self, visit_idx: usize) -> Option<usize> {
+        self.target_layer_ids.iter().position(|&id| id == visit_idx)
+    }
+
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    pub fn gamma(&self) -> usize {
+        self.gamma
+    }
+
+    pub fn tap_buf(&self) -> *mut c_void {
+        self.ws.taps.as_ptr()
+    }
+
+    pub fn capture_tap(
+        &self,
+        stream: &Stream,
+        src_bf16: *const c_void,
+        rows: usize,
+        tap_idx: usize,
+    ) -> Result<(), String> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > self.max_tokens {
+            return Err(format!(
+                "dspark capture_tap: rows={rows} exceeds max_tokens={}",
+                self.max_tokens
+            ));
+        }
+        if tap_idx >= self.ntaps {
+            return Err(format!(
+                "dspark capture_tap: tap_idx={tap_idx} >= ntaps={}",
+                self.ntaps
+            ));
+        }
+        dk::tap_copy(
+            stream,
+            src_bf16,
+            self.ws.taps.as_ptr(),
+            rows,
+            self.h,
+            self.ntaps,
+            tap_idx,
+        )
+        .map_err(|e| format!("dspark tap_copy: cuda {e}"))
+    }
+
+    /// Ingest `rows` tapped rows into every draft layer's context KV cache and
+    /// update `f_rnn[slot]` from each sequence's last committed row.
+    ///
+    /// `last_row_per_seq` holds `(slot, row_idx)` pairs.
+    pub fn ingest_taps(
+        &mut self,
+        stream: &Stream,
+        rows: usize,
+        pos_dev: *const i32,
+        slot_dev: *const i32,
+        last_row_per_seq: &[(usize, usize)],
+    ) -> Result<(), String> {
+        self.ingest_taps_range(stream, 0, rows, pos_dev, slot_dev, last_row_per_seq)
+    }
+
+    /// Ingest `rows` tapped rows starting at `row_off` in `self.tap_buf()`
+    /// into every draft layer's context KV cache and update `f_rnn[slot]` from
+    /// each sequence's last committed row (`abs_row_in_tap_buf` in `row_off..row_off + rows`).
+    pub fn ingest_taps_range(
+        &mut self,
+        stream: &Stream,
+        row_off: usize,
+        rows: usize,
+        pos_dev: *const i32,
+        slot_dev: *const i32,
+        last_row_per_seq: &[(usize, usize)],
+    ) -> Result<(), String> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if row_off + rows > self.max_tokens {
+            return Err(format!(
+                "dspark ingest_taps_range: {}..{} exceeds max_tokens={}",
+                row_off,
+                row_off + rows,
+                self.max_tokens
+            ));
+        }
+        for &(slot, row_idx) in last_row_per_seq {
+            if slot >= self.slots {
+                return Err(format!(
+                    "dspark ingest: slot {slot} out of range {}",
+                    self.slots
+                ));
+            }
+            if row_idx < row_off || row_idx >= row_off + rows {
+                return Err(format!(
+                    "dspark ingest: row_idx {row_idx} out of range {row_off}..{}",
+                    row_off + rows
+                ));
+            }
+        }
+
+        let taps_ptr = unsafe {
+            (self.ws.taps.as_ptr() as *const u8).add(row_off * self.ntaps * self.h * 2)
+                as *const c_void
+        };
+        let mut frnn_row_dev = std::ptr::null();
+        let mut frnn_slot_dev = std::ptr::null();
+        let mut single_frnn = None;
+        if last_row_per_seq.len() == 1 {
+            single_frnn = Some(last_row_per_seq[0]);
+        } else if last_row_per_seq.len() > 1 {
+            let n_seq = last_row_per_seq.len();
+            self.ensure_ingest_cap(0, n_seq)?;
+            self.ws
+                .ingest_event
+                .sync()
+                .map_err(|c| format!("dspark ingest event_sync: cuda {c}"))?;
+            let staged = unsafe { self.ws.ingest_stage.host_slice_mut::<i32>(2 * n_seq) };
+            for (j, &(slot, row_idx)) in last_row_per_seq.iter().enumerate() {
+                staged[j] = (row_idx - row_off) as i32;
+                staged[n_seq + j] = slot as i32;
+            }
+            memcpy_async(
+                self.ws.ingest_meta.as_ptr(),
+                self.ws.ingest_stage.host_ptr(),
+                2 * n_seq * 4,
+                MEMCPY_HOST_TO_DEVICE,
+                stream,
+            )
+            .map_err(|c| format!("dspark ingest meta_h2d: cuda {c}"))?;
+            let meta_base = self.ws.ingest_meta.as_ptr() as *const i32;
+            frnn_row_dev = meta_base;
+            frnn_slot_dev = unsafe { meta_base.add(n_seq) };
+        }
+
+        self.ingest_layers_and_frnn(
+            stream,
+            taps_ptr,
+            rows,
+            std::ptr::null(),
+            pos_dev,
+            slot_dev,
+            last_row_per_seq.len(),
+            frnn_row_dev,
+            frnn_slot_dev,
+            single_frnn,
+        )?;
+        self.ws
+            .ingest_event
+            .record(stream)
+            .map_err(|c| format!("dspark ingest event_rec: cuda {c}"))?;
+        Ok(())
+    }
+
+    /// Pack and ingest multiple non-contiguous committed tap segments
+    /// `(slot, pos0, tap_row_off, count)` in a single pass across all draft layers
+    /// plus a single batched `f_rnn` update.
+    pub fn ingest_taps_packed(
+        &mut self,
+        stream: &Stream,
+        items: &[(usize, usize, usize, usize)],
+    ) -> Result<(), String> {
+        let total_rows: usize = items.iter().map(|&(_, _, _, count)| count).sum();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        if total_rows > self.max_tokens {
+            return Err(format!(
+                "dspark ingest_taps_packed: total_rows={total_rows} exceeds max_tokens={}",
+                self.max_tokens
+            ));
+        }
+        for &(slot, _, tap_row_off, count) in items {
+            if slot >= self.slots {
+                return Err(format!(
+                    "dspark ingest_taps_packed: slot {slot} out of range {}",
+                    self.slots
+                ));
+            }
+            if count == 0 {
+                return Err("dspark ingest_taps_packed: count must be > 0".into());
+            }
+            if tap_row_off + count > self.max_tokens {
+                return Err(format!(
+                    "dspark ingest_taps_packed: {}..{} exceeds max_tokens={}",
+                    tap_row_off,
+                    tap_row_off + count,
+                    self.max_tokens
+                ));
+            }
+        }
+
+        let n_seq = items.len();
+        self.ensure_ingest_cap(total_rows, n_seq)?;
+        self.ws
+            .ingest_event
+            .sync()
+            .map_err(|c| format!("dspark ingest event_sync: cuda {c}"))?;
+        let total_ints = 3 * total_rows + 2 * n_seq;
+        let staged = unsafe { self.ws.ingest_stage.host_slice_mut::<i32>(total_ints) };
+        let (pos_slice, rest) = staged.split_at_mut(total_rows);
+        let (slot_slice, rest) = rest.split_at_mut(total_rows);
+        let (row_slice, rest) = rest.split_at_mut(total_rows);
+        let (frnn_row_slice, frnn_slot_slice) = rest.split_at_mut(n_seq);
+
+        let mut cursor = 0usize;
+        for (j, &(slot, pos0, tap_row_off, count)) in items.iter().enumerate() {
+            for r in 0..count {
+                pos_slice[cursor] = (pos0 + r) as i32;
+                slot_slice[cursor] = slot as i32;
+                row_slice[cursor] = (tap_row_off + r) as i32;
+                cursor += 1;
+            }
+            frnn_row_slice[j] = (tap_row_off + count - 1) as i32;
+            frnn_slot_slice[j] = slot as i32;
+        }
+
+        memcpy_async(
+            self.ws.ingest_meta.as_ptr(),
+            self.ws.ingest_stage.host_ptr(),
+            total_ints * 4,
+            MEMCPY_HOST_TO_DEVICE,
+            stream,
+        )
+        .map_err(|c| format!("dspark ingest meta_h2d: cuda {c}"))?;
+
+        let meta_base = self.ws.ingest_meta.as_ptr() as *const i32;
+        let pos_dev = meta_base;
+        let slot_dev = unsafe { meta_base.add(total_rows) };
+        let row_idx_dev = unsafe { meta_base.add(2 * total_rows) };
+        let frnn_row_dev = unsafe { meta_base.add(3 * total_rows) };
+        let frnn_slot_dev = unsafe { meta_base.add(3 * total_rows + n_seq) };
+
+        self.ingest_layers_and_frnn(
+            stream,
+            self.ws.taps.as_ptr() as *const c_void,
+            total_rows,
+            row_idx_dev,
+            pos_dev,
+            slot_dev,
+            n_seq,
+            frnn_row_dev,
+            frnn_slot_dev,
+            None,
+        )?;
+        self.ws
+            .ingest_event
+            .record(stream)
+            .map_err(|c| format!("dspark ingest event_rec: cuda {c}"))?;
+        Ok(())
+    }
+
+    fn ensure_ingest_cap(&mut self, rows: usize, n_seq: usize) -> Result<(), String> {
+        if rows <= self.ws.ingest_cap && n_seq <= self.ws.ingest_seq_cap {
+            return Ok(());
+        }
+        self.ws
+            .ingest_event
+            .sync()
+            .map_err(|c| format!("dspark ingest resize sync: cuda {c}"))?;
+        let new_rows = rows.max(self.ws.ingest_cap);
+        let new_seqs = n_seq.max(self.ws.ingest_seq_cap);
+        let bytes = (3 * new_rows + 2 * new_seqs) * 4;
+        self.ws.ingest_meta = dbuf(bytes, "ingest_meta")?;
+        self.ws.ingest_stage = pbuf(bytes, "ingest_stage")?;
+        self.ws.ingest_cap = new_rows;
+        self.ws.ingest_seq_cap = new_seqs;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_layers_and_frnn(
+        &self,
+        stream: &Stream,
+        taps_ptr: *const c_void,
+        rows: usize,
+        row_idx_dev: *const c_int,
+        pos_dev: *const i32,
+        slot_dev: *const i32,
+        frnn_n: usize,
+        frnn_row_dev: *const c_int,
+        frnn_slot_dev: *const c_int,
+        single_frnn: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        let kv_dim = self.nkv * self.hd;
+        let e = |w: &'static str| move |c| format!("dspark ingest {w}: cuda {c}");
+
+        for (l, layer) in self.w.layers.iter().enumerate() {
+            let alpha_ptr =
+                unsafe { (self.w.alpha_f32.as_ptr() as *const f32).add(l * self.ntaps) };
+            dk::dspark_mix_rmsnorm_indexed(
+                stream,
+                taps_ptr,
+                alpha_ptr,
+                layer.dflare_norm,
+                self.ws.ctx_mix.as_ptr(),
+                rows,
+                self.ntaps,
+                self.h,
+                self.eps,
+                row_idx_dev,
+                std::ptr::null(),
+            )
+            .map_err(e("mix_rmsnorm"))?;
+            self.lt
+                .gemm_bf16_raw(
+                    stream,
+                    self.ws.ctx_mix.as_ptr(),
+                    layer.kv_proj_ctx.as_ptr(),
+                    self.ws.ctx_kv.as_ptr(),
+                    rows,
+                    2 * kv_dim,
+                    self.h,
+                )
+                .map_err(e("kv_proj_ctx"))?;
+
+            match layer.cache_target {
+                (true, swa_idx) => {
+                    let ring = self
+                        .state
+                        .swa_ring
+                        .as_ref()
+                        .ok_or("dspark: swa_ring missing")?;
+                    let cache_k = unsafe {
+                        (ring.as_ptr() as *mut u8)
+                            .add(swa_idx * self.state.ring_cap * 2 * kv_dim * 2)
+                            as *mut c_void
+                    };
+                    dk::ctx_write_ex(
+                        stream,
+                        self.ws.ctx_kv.as_ptr(),
+                        std::ptr::null(),
+                        rows,
+                        layer.k_norm_ctx,
+                        pos_dev,
+                        slot_dev,
+                        cache_k,
+                        std::ptr::null_mut(),
+                        true,
+                        self.state.swa_slot_elems,
+                        0,
+                        self.state.ring_cap,
+                        self.nkv,
+                        self.hd,
+                        2 * kv_dim,
+                        self.theta,
+                        self.eps,
+                    )
+                    .map_err(e("ctx_write_swa"))?;
+                }
+                (false, full_idx) => {
+                    let bank = self
+                        .state
+                        .full_kv
+                        .as_ref()
+                        .ok_or("dspark: full_kv missing")?;
+                    let slot_stride = bank.kv_slot_bytes() / 2;
+                    dk::ctx_write_ex(
+                        stream,
+                        self.ws.ctx_kv.as_ptr(),
+                        std::ptr::null(),
+                        rows,
+                        layer.k_norm_ctx,
+                        pos_dev,
+                        slot_dev,
+                        bank.kv_k_layer(full_idx),
+                        bank.kv_v_layer(full_idx),
+                        false,
+                        slot_stride,
+                        slot_stride,
+                        0,
+                        self.nkv,
+                        self.hd,
+                        2 * kv_dim,
+                        self.theta,
+                        self.eps,
+                    )
+                    .map_err(e("ctx_write_full"))?;
+                }
+            }
+        }
+
+        let nl = self.w.layers.len();
+        let alpha_rnn = unsafe { (self.w.alpha_f32.as_ptr() as *const f32).add(nl * self.ntaps) };
+        if let Some((slot, row_idx)) = single_frnn {
+            let taps_row = unsafe {
+                (self.ws.taps.as_ptr() as *const u8).add(row_idx * self.ntaps * self.h * 2)
+                    as *const c_void
+            };
+            let f_slot = unsafe {
+                (self.state.f_rnn.as_ptr() as *mut u8).add(slot * self.h * 2) as *mut c_void
+            };
+            dk::dspark_mix_rmsnorm(
+                stream,
+                taps_row,
+                alpha_rnn,
+                self.w.markov_dflare_norm,
+                f_slot,
+                1,
+                self.ntaps,
+                self.h,
+                self.eps,
+            )
+            .map_err(e("f_rnn"))?;
+        } else if frnn_n > 0 {
+            dk::dspark_mix_rmsnorm_indexed(
+                stream,
+                taps_ptr,
+                alpha_rnn,
+                self.w.markov_dflare_norm,
+                self.state.f_rnn.as_ptr(),
+                frnn_n,
+                self.ntaps,
+                self.h,
+                self.eps,
+                frnn_row_dev,
+                frnn_slot_dev,
+            )
+            .map_err(e("f_rnn_batch"))?;
+        }
+        Ok(())
+    }
+
+    pub fn draft(
+        &mut self,
+        stream: &Stream,
+        slot: usize,
+        anchor_token: u32,
+        anchor_pos: usize,
+        k: usize,
+    ) -> Result<Vec<u32>, String> {
+        let (mut toks, _, _) = self.draft_batch_inner(
+            stream,
+            &[(slot, anchor_token, anchor_pos)],
+            k,
+            self.vocab_unpadded,
+            false,
+            false,
+        )?;
+        Ok(toks.pop().unwrap_or_default())
+    }
+
+    pub fn draft_with_conf(
+        &mut self,
+        stream: &Stream,
+        slot: usize,
+        anchor_token: u32,
+        anchor_pos: usize,
+        k: usize,
+        draft_cols: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        let (mut toks, probs, _) = self.draft_batch_inner(
+            stream,
+            &[(slot, anchor_token, anchor_pos)],
+            k,
+            draft_cols,
+            false,
+            true,
+        )?;
+        Ok((
+            toks.pop().unwrap_or_default(),
+            probs.and_then(|mut p| p.pop()).unwrap_or_default(),
+        ))
+    }
+
+    pub fn draft_with_logits(
+        &mut self,
+        stream: &Stream,
+        slot: usize,
+        anchor_token: u32,
+        anchor_pos: usize,
+        k: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        let (mut toks, _, logits) = self.draft_batch_inner(
+            stream,
+            &[(slot, anchor_token, anchor_pos)],
+            k,
+            self.vocab_unpadded,
+            true,
+            false,
+        )?;
+        Ok((toks.pop().unwrap_or_default(), logits.unwrap_or_default()))
+    }
+
+    pub fn draft_batch(
+        &mut self,
+        stream: &Stream,
+        reqs: &[(usize, u32, usize)],
+        k: usize,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let (toks, _, _) =
+            self.draft_batch_inner(stream, reqs, k, self.vocab_unpadded, false, false)?;
+        Ok(toks)
+    }
+
+    pub fn draft_batch_with_conf(
+        &mut self,
+        stream: &Stream,
+        reqs: &[(usize, u32, usize)],
+        k: usize,
+        draft_cols: usize,
+    ) -> Result<Vec<(Vec<u32>, Vec<f32>)>, String> {
+        let (toks, probs, _) = self.draft_batch_inner(stream, reqs, k, draft_cols, false, true)?;
+        let probs = probs.unwrap_or_else(|| vec![Vec::new(); toks.len()]);
+        Ok(toks.into_iter().zip(probs).collect())
+    }
+
+    fn draft_batch_inner(
+        &mut self,
+        stream: &Stream,
+        reqs: &[(usize, u32, usize)],
+        k: usize,
+        draft_cols: usize,
+        return_logits: bool,
+        return_probs: bool,
+    ) -> Result<(Vec<Vec<u32>>, Option<Vec<Vec<f32>>>, Option<Vec<f32>>), String> {
+        let bs = reqs.len();
+        if bs == 0 {
+            return Ok((
+                Vec::new(),
+                return_probs.then(Vec::new),
+                return_logits.then(Vec::new),
+            ));
+        }
+        if k == 0 {
+            return Ok((
+                vec![Vec::new(); bs],
+                return_probs.then(|| vec![Vec::new(); bs]),
+                return_logits.then(Vec::new),
+            ));
+        }
+        if k > self.gamma {
+            return Err(format!("dspark draft: k={k} exceeds gamma={}", self.gamma));
+        }
+        if bs > self.slots.max(1) {
+            return Err(format!(
+                "dspark draft: batch {bs} exceeds slots {}",
+                self.slots
+            ));
+        }
+        if return_logits && bs != 1 {
+            return Err("dspark draft_with_logits requires bs == 1".into());
+        }
+        for &(slot, tok, _) in reqs {
+            if slot >= self.slots {
+                return Err(format!(
+                    "dspark draft: slot {slot} out of range {}",
+                    self.slots
+                ));
+            }
+            if (tok as usize) >= self.vocab_padded {
+                return Err(format!(
+                    "dspark draft: anchor_token {tok} >= vocab {}",
+                    self.vocab_padded
+                ));
+            }
+        }
+
+        let b = self.block_size;
+        let rows = bs * b;
+        let q_dim = self.nq * self.hd;
+        let kv_dim = self.nkv * self.hd;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let e = |w: &'static str| move |c| format!("dspark draft {w}: cuda {c}");
+
+        self.ws.draft_event.sync().map_err(e("draft_event_sync"))?;
+        let staged_anchors = unsafe { self.ws.anchor_stage.host_slice_mut::<i32>(bs) };
+        for (j, &(_, tok, _)) in reqs.iter().enumerate() {
+            staged_anchors[j] = tok as i32;
+        }
+        memcpy_async(
+            self.ws.anchor_ids.as_ptr(),
+            self.ws.anchor_stage.host_ptr(),
+            bs * 4,
+            MEMCPY_HOST_TO_DEVICE,
+            stream,
+        )
+        .map_err(e("anchor_ids"))?;
+        self.ws
+            .draft_event
+            .record(stream)
+            .map_err(e("draft_event_rec"))?;
+
+        let embed_ptr = self.w._store.device_ptr(self.w.embed)? as *const c_void;
+        let embed_norm_ptr = self.w._store.device_ptr(self.w.embed_norm)? as *const c_void;
+        let unembed_ptr = self.w._store.device_ptr(self.w.unembed)? as *const c_void;
+
+        ops::gather_rows(
+            stream,
+            embed_ptr,
+            self.ws.anchor_ids.as_ptr() as *const c_void,
+            self.ws.anchor_emb.as_ptr(),
+            bs,
+            self.h,
+        )
+        .map_err(e("gather_anchor"))?;
+
+        dk::dspark_build_block_embeds(
+            stream,
+            self.ws.anchor_emb.as_ptr(),
+            embed_norm_ptr,
+            self.w.mask_embed,
+            self.ws.x.as_ptr(),
+            bs,
+            b,
+            self.h,
+            self.eps,
+        )
+        .map_err(e("build_block_embeds"))?;
+
+        for layer in &self.w.layers {
+            ops::rmsnorm(
+                stream,
+                self.ws.x.as_ptr(),
+                layer.input_layernorm,
+                self.ws.n.as_ptr(),
+                rows,
+                self.h,
+                self.eps,
+                false,
+            )
+            .map_err(e("input_layernorm"))?;
+
+            self.lt
+                .gemm_bf16_raw(
+                    stream,
+                    self.ws.n.as_ptr(),
+                    layer.qkv_proj.as_ptr(),
+                    self.ws.qkv.as_ptr(),
+                    rows,
+                    qkv_dim,
+                    self.h,
+                )
+                .map_err(e("qkv_proj"))?;
+
+            for (j, &(slot, _, anchor_pos)) in reqs.iter().enumerate() {
+                let qkv_j = unsafe {
+                    (self.ws.qkv.as_ptr() as *mut u8).add(j * b * qkv_dim * 2) as *mut c_void
+                };
+                let att_j = unsafe {
+                    (self.ws.att.as_ptr() as *mut u8).add(j * b * q_dim * 2) as *mut c_void
+                };
+                dk::qk_norm_rope_ex(
+                    stream,
+                    qkv_j,
+                    b,
+                    qkv_dim,
+                    layer.q_norm,
+                    layer.k_norm,
+                    self.nq,
+                    self.nkv,
+                    self.hd,
+                    anchor_pos,
+                    self.theta,
+                    self.eps,
+                )
+                .map_err(e("qk_norm_rope"))?;
+
+                match layer.cache_target {
+                    (true, swa_idx) => {
+                        let ring = self
+                            .state
+                            .swa_ring
+                            .as_ref()
+                            .ok_or("dspark: swa_ring missing")?;
+                        let layer_off = (slot * self.state.num_swa + swa_idx)
+                            * self.state.ring_cap
+                            * 2
+                            * kv_dim
+                            * 2;
+                        let cache_k =
+                            unsafe { (ring.as_ptr() as *const u8).add(layer_off) as *const c_void };
+                        dk::attn_ex(
+                            stream,
+                            qkv_j as *const c_void,
+                            qkv_dim,
+                            cache_k,
+                            std::ptr::null(),
+                            true,
+                            self.state.ring_cap,
+                            anchor_pos,
+                            b,
+                            self.window,
+                            false,
+                            true,
+                            self.nq,
+                            self.nkv,
+                            self.hd,
+                            NSPLIT,
+                            self.ws.ml.as_ptr(),
+                            self.ws.acc.as_ptr(),
+                            att_j,
+                        )
+                        .map_err(e("attn_swa"))?;
+                    }
+                    (false, full_idx) => {
+                        let bank = self
+                            .state
+                            .full_kv
+                            .as_ref()
+                            .ok_or("dspark: full_kv missing")?;
+                        let slot_off = slot * bank.kv_slot_bytes();
+                        let cache_k = unsafe {
+                            (bank.kv_k_layer(full_idx) as *const u8).add(slot_off) as *const c_void
+                        };
+                        let cache_v = unsafe {
+                            (bank.kv_v_layer(full_idx) as *const u8).add(slot_off) as *const c_void
+                        };
+                        dk::attn_ex(
+                            stream,
+                            qkv_j as *const c_void,
+                            qkv_dim,
+                            cache_k,
+                            cache_v,
+                            false,
+                            0,
+                            anchor_pos,
+                            b,
+                            0,
+                            false,
+                            false,
+                            self.nq,
+                            self.nkv,
+                            self.hd,
+                            NSPLIT,
+                            self.ws.ml.as_ptr(),
+                            self.ws.acc.as_ptr(),
+                            att_j,
+                        )
+                        .map_err(e("attn_full"))?;
+                    }
+                }
+            }
+
+            self.lt
+                .gemm_bf16_raw(
+                    stream,
+                    self.ws.att.as_ptr(),
+                    layer.o_proj,
+                    self.ws.n2.as_ptr(),
+                    rows,
+                    self.h,
+                    q_dim,
+                )
+                .map_err(e("o_proj"))?;
+
+            ops::add(
+                stream,
+                self.ws.x.as_ptr(),
+                self.ws.n2.as_ptr(),
+                self.ws.x.as_ptr(),
+                rows * self.h,
+            )
+            .map_err(e("attn_res"))?;
+
+            ops::rmsnorm(
+                stream,
+                self.ws.x.as_ptr(),
+                layer.post_attention_layernorm,
+                self.ws.n.as_ptr(),
+                rows,
+                self.h,
+                self.eps,
+                false,
+            )
+            .map_err(e("post_attn_ln"))?;
+
+            self.lt
+                .gemm_bf16_raw(
+                    stream,
+                    self.ws.n.as_ptr(),
+                    layer.gate_up_proj.as_ptr(),
+                    self.ws.gu.as_ptr(),
+                    rows,
+                    2 * self.inter,
+                    self.h,
+                )
+                .map_err(e("gate_up_proj"))?;
+            dk::dspark_swiglu_concat(
+                stream,
+                self.ws.gu.as_ptr(),
+                self.ws.act.as_ptr(),
+                rows,
+                self.inter,
+            )
+            .map_err(e("swiglu_concat"))?;
+            self.lt
+                .gemm_bf16_raw(
+                    stream,
+                    self.ws.act.as_ptr(),
+                    layer.down_proj,
+                    self.ws.n2.as_ptr(),
+                    rows,
+                    self.h,
+                    self.inter,
+                )
+                .map_err(e("down_proj"))?;
+            ops::add(
+                stream,
+                self.ws.x.as_ptr(),
+                self.ws.n2.as_ptr(),
+                self.ws.x.as_ptr(),
+                rows * self.h,
+            )
+            .map_err(e("mlp_res"))?;
+        }
+
+        ops::rmsnorm(
+            stream,
+            self.ws.x.as_ptr(),
+            self.w.norm,
+            self.ws.n.as_ptr(),
+            rows,
+            self.h,
+            self.eps,
+            false,
+        )
+        .map_err(e("final_norm"))?;
+
+        // Drop anchor row 0 of each sequence's block: draft_hidden [bs, k, h].
+        let draft_hidden_ptr: *const c_void = if bs == 1 {
+            unsafe { (self.ws.n.as_ptr() as *const u8).add(self.h * 2) as *const c_void }
+        } else {
+            for j in 0..bs {
+                let src = unsafe {
+                    (self.ws.n.as_ptr() as *const u8).add((j * b + 1) * self.h * 2) as *const c_void
+                };
+                let dst = unsafe {
+                    (self.ws.draft_hidden.as_ptr() as *mut u8).add(j * k * self.h * 2)
+                        as *mut c_void
+                };
+                memcpy_async(dst, src, k * self.h * 2, MEMCPY_DEVICE_TO_DEVICE, stream)
+                    .map_err(e("copy_draft_hidden"))?;
+            }
+            self.ws.draft_hidden.as_ptr() as *const c_void
+        };
+
+        let (prefix_cols, tail_start, tail_len) = if return_logits {
+            (self.vocab_unpadded, 0usize, 0usize)
+        } else {
+            let req_cols = self
+                .draft_vocab_limit
+                .unwrap_or(draft_cols)
+                .clamp(1, self.vocab_unpadded);
+            if req_cols >= self.vocab_unpadded {
+                (self.vocab_unpadded, 0usize, 0usize)
+            } else if self.vocab_unpadded > SPECIAL_FIRST && req_cols < SPECIAL_FIRST {
+                (req_cols, SPECIAL_FIRST, self.vocab_unpadded - SPECIAL_FIRST)
+            } else if self.vocab_unpadded > SPECIAL_FIRST {
+                (req_cols, req_cols, self.vocab_unpadded - req_cols)
+            } else {
+                (req_cols, 0usize, 0usize)
+            }
+        };
+        self.lt
+            .gemm_bf16_raw(
+                stream,
+                draft_hidden_ptr,
+                unembed_ptr,
+                self.ws.base_logits.as_ptr(),
+                bs * k,
+                prefix_cols,
+                self.h,
+            )
+            .map_err(e("base_logits"))?;
+        let base_tail_ptr: *mut c_void = if tail_len > 0 {
+            let unembed_tail_ptr =
+                unsafe { (unembed_ptr as *const u8).add(tail_start * self.h * 2) as *const c_void };
+            let tail_off = (bs * k * prefix_cols * 2).next_multiple_of(16);
+            let dst =
+                unsafe { (self.ws.base_logits.as_ptr() as *mut u8).add(tail_off) as *mut c_void };
+            self.lt
+                .gemm_bf16_raw(
+                    stream,
+                    draft_hidden_ptr,
+                    unembed_tail_ptr,
+                    dst,
+                    bs * k,
+                    tail_len,
+                    self.h,
+                )
+                .map_err(e("base_logits_tail"))?;
+            dst
+        } else {
+            std::ptr::null_mut()
+        };
+
+        let f_rnn_batch_ptr: *const c_void = if bs == 1 {
+            let slot = reqs[0].0;
+            unsafe {
+                (self.state.f_rnn.as_ptr() as *const u8).add(slot * self.h * 2) as *const c_void
+            }
+        } else {
+            for (j, &(slot, _, _)) in reqs.iter().enumerate() {
+                let src = unsafe {
+                    (self.state.f_rnn.as_ptr() as *const u8).add(slot * self.h * 2) as *const c_void
+                };
+                let dst = unsafe {
+                    (self.ws.f_rnn_batch.as_ptr() as *mut u8).add(j * self.h * 2) as *mut c_void
+                };
+                memcpy_async(dst, src, self.h * 2, MEMCPY_DEVICE_TO_DEVICE, stream)
+                    .map_err(e("copy_f_rnn"))?;
+            }
+            self.ws.f_rnn_batch.as_ptr() as *const c_void
+        };
+
+        if return_logits && self.ws.step_logits_f32.is_none() {
+            self.ws.step_logits_f32 = Some(dbuf(
+                self.gamma * self.vocab_unpadded * 4,
+                "step_logits_f32",
+            )?);
+        }
+
+        let mut state_a_is_in = true;
+        for s in 0..k {
+            let (state_in_ptr, state_out_ptr) = if s == 0 {
+                (std::ptr::null(), self.ws.rnn_state_a.as_ptr())
+            } else if state_a_is_in {
+                (
+                    self.ws.rnn_state_a.as_ptr() as *const c_void,
+                    self.ws.rnn_state_b.as_ptr(),
+                )
+            } else {
+                (
+                    self.ws.rnn_state_b.as_ptr() as *const c_void,
+                    self.ws.rnn_state_a.as_ptr(),
+                )
+            };
+            if s > 0 {
+                state_a_is_in = !state_a_is_in;
+            }
+
+            let prev_tok_ptr = if s == 0 {
+                self.ws.anchor_ids.as_ptr() as *const c_int
+            } else {
+                self.ws.prev_tok.as_ptr() as *const c_int
+            };
+            let hidden_s_ptr =
+                unsafe { (draft_hidden_ptr as *const u8).add(s * self.h * 2) as *const c_void };
+            dk::dspark_rnn_inputs(
+                stream,
+                state_in_ptr,
+                prev_tok_ptr,
+                self.w.markov_w1,
+                hidden_s_ptr,
+                f_rnn_batch_ptr,
+                self.ws.rnn_in.as_ptr(),
+                bs,
+                self.rank,
+                self.h,
+                k * self.h,
+            )
+            .map_err(e("rnn_inputs"))?;
+
+            self.lt
+                .linear_bias(
+                    stream,
+                    self.ws.rnn_in.as_ptr(),
+                    self.w.rnn_proj_w,
+                    self.w.rnn_proj_b,
+                    self.ws.rnn_proj_out.as_ptr(),
+                    bs,
+                    3 * self.rank,
+                    2 * self.rank + 2 * self.h,
+                )
+                .map_err(e("rnn_proj"))?;
+
+            dk::dspark_rnn_gates(
+                stream,
+                self.ws.rnn_proj_out.as_ptr(),
+                state_in_ptr,
+                state_out_ptr,
+                self.ws.latent.as_ptr(),
+                bs,
+                self.rank,
+            )
+            .map_err(e("rnn_gates"))?;
+
+            let base_s_ptr = unsafe {
+                (self.ws.base_logits.as_ptr() as *const u8).add(s * prefix_cols * 2)
+                    as *const c_void
+            };
+            let base_tail_s_ptr = if tail_len > 0 {
+                unsafe { (base_tail_ptr as *const u8).add(s * tail_len * 2) as *const c_void }
+            } else {
+                std::ptr::null()
+            };
+            let out_prob_s = if return_probs {
+                unsafe { (self.ws.out_probs.as_ptr() as *mut f32).add(s * bs) }
+            } else {
+                std::ptr::null_mut()
+            };
+            let out_logits_s = if return_logits {
+                let buf = self.ws.step_logits_f32.as_ref().expect("allocated above");
+                unsafe { (buf.as_ptr() as *mut f32).add(s * prefix_cols) }
+            } else {
+                std::ptr::null_mut()
+            };
+            dk::dspark_fold_step_argmax_ex(
+                stream,
+                base_s_ptr,
+                false,
+                base_tail_s_ptr,
+                tail_start,
+                tail_len,
+                k * tail_len,
+                self.ws.latent.as_ptr(),
+                self.w.fold_w.as_ptr(),
+                self.w.fold_b.as_ptr(),
+                self.ws.prev_tok.as_ptr() as *mut c_int,
+                out_prob_s,
+                out_logits_s,
+                self.ws.fold_val.as_ptr(),
+                self.ws.fold_idx.as_ptr(),
+                bs,
+                prefix_cols,
+                k * prefix_cols,
+                self.rank,
+                self.softcap,
+            )
+            .map_err(e("fold_step_argmax"))?;
+
+            let out_s_ptr =
+                unsafe { (self.ws.out_toks.as_ptr() as *mut u8).add(s * bs * 4) as *mut c_void };
+            memcpy_async(
+                out_s_ptr,
+                self.ws.prev_tok.as_ptr(),
+                bs * 4,
+                MEMCPY_DEVICE_TO_DEVICE,
+                stream,
+            )
+            .map_err(e("copy_out_toks"))?;
+        }
+
+        memcpy_async(
+            self.ws.out_tok_stage.host_ptr(),
+            self.ws.out_toks.as_ptr(),
+            k * bs * 4,
+            MEMCPY_DEVICE_TO_HOST,
+            stream,
+        )
+        .map_err(e("d2h_toks_async"))?;
+        if return_probs {
+            memcpy_async(
+                self.ws.out_prob_stage.host_ptr(),
+                self.ws.out_probs.as_ptr(),
+                k * bs * 4,
+                MEMCPY_DEVICE_TO_HOST,
+                stream,
+            )
+            .map_err(e("d2h_probs_async"))?;
+        }
+        stream.sync().map_err(e("sync"))?;
+
+        let flat_toks = unsafe { self.ws.out_tok_stage.host_slice_mut::<i32>(k * bs) };
+        let mut per_seq = vec![Vec::with_capacity(k); bs];
+        for s in 0..k {
+            for j in 0..bs {
+                per_seq[j].push(flat_toks[s * bs + j] as u32);
+            }
+        }
+
+        let probs_out = if return_probs {
+            let flat_probs = unsafe { self.ws.out_prob_stage.host_slice_mut::<f32>(k * bs) };
+            let mut per_seq_probs = vec![Vec::with_capacity(k); bs];
+            for s in 0..k {
+                for j in 0..bs {
+                    per_seq_probs[j].push(flat_probs[s * bs + j]);
+                }
+            }
+            Some(per_seq_probs)
+        } else {
+            None
+        };
+
+        let logits_out = if return_logits {
+            let mut lvec = vec![0f32; k * prefix_cols];
+            self.ws
+                .step_logits_f32
+                .as_ref()
+                .expect("allocated above")
+                .copy_to_host(&mut lvec)
+                .map_err(e("d2h_logits"))?;
+            Some(lvec)
+        } else {
+            None
+        };
+
+        Ok((per_seq, probs_out, logits_out))
+    }
+
+    pub fn full_kv(&self) -> Option<&KvBank> {
+        self.state.full_kv()
+    }
+
+    pub fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
+        self.state.prefix_pieces(slot)
+    }
+
+    pub fn state_device_bytes(&self) -> usize {
+        self.state.device_bytes()
+    }
+
+    pub fn per_slot_bytes(&self) -> (usize, usize) {
+        self.state.per_slot_bytes()
+    }
+
+    pub fn ws_device_bytes(&self) -> usize {
+        self.ws.device_bytes()
+    }
+
+    pub fn weight_device_bytes(&self) -> usize {
+        let layer_bytes: usize = self
+            .w
+            .layers
+            .iter()
+            .map(|l| l.qkv_proj.bytes() + l.kv_proj_ctx.bytes() + l.gate_up_proj.bytes())
+            .sum();
+        self.w.fold_w.bytes() + self.w.fold_b.bytes() + layer_bytes + self.w.alpha_f32.bytes()
+    }
+
+    /// Reset slot state. `swa_ring` is always zeroed (even when
+    /// `include_positional == false`) to match `Inkling2StatePool::reset_slot_state`
+    /// and keep `prefix_pieces` deterministic across short prompts.
+    pub fn reset_slot(&mut self, slot: usize, include_positional: bool) -> Result<(), String> {
+        self.state.reset_slot(slot, include_positional)
+    }
+
+    pub fn set_draft_vocab_limit(&mut self, limit: Option<usize>) {
+        self.draft_vocab_limit = limit.map(|v| v.clamp(1, self.vocab_unpadded));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use tenyak_cuda::{memcpy_async, MEMCPY_HOST_TO_DEVICE};
+    use tenyak_model::{ModelConfig, StoreOptions, StorePolicy};
+
+    use crate::golden::Golden;
+
+    fn compare_metrics(got: &[f32], want: &[f32]) -> (f64, f64, f32) {
+        assert_eq!(got.len(), want.len());
+        let mut dot = 0.0f64;
+        let mut norm_g = 0.0f64;
+        let mut norm_w = 0.0f64;
+        let mut diff_sq = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for (&g, &w) in got.iter().zip(want.iter()) {
+            let gf = g as f64;
+            let wf = w as f64;
+            dot += gf * wf;
+            norm_g += gf * gf;
+            norm_w += wf * wf;
+            let d = gf - wf;
+            diff_sq += d * d;
+            max_abs = max_abs.max((g - w).abs());
+        }
+        let cos = dot / (norm_g.sqrt() * norm_w.sqrt());
+        let rel_l2 = diff_sq.sqrt() / norm_w.sqrt();
+        (cos, rel_l2, max_abs)
+    }
+
+    fn verify_dspark_case(model_dir: &Path, ref_path: &Path, label: &str) {
+        let mcfg = ModelConfig::from_dir(model_dir).expect("model config");
+        let text_cfg = mcfg.as_inkling2().expect("inkling2 text config");
+        let mtp_cfg = mcfg.mtp.as_ref().expect("inkling2 mtp config");
+
+        let policy = StorePolicy::from_config(&mcfg, true);
+        let store = Arc::new(
+            ModelStore::open_with_policy(model_dir, policy, StoreOptions { include_mtp: true })
+                .expect("open store with mtp"),
+        );
+
+        let g = Golden::open(ref_path).expect("open dspark_ref.safetensors");
+        let taps_f32 = g.f32s("taps").expect("taps");
+        let anchor_tok = g.ints("anchor_token").expect("anchor_token")[0] as u32;
+        let anchor_pos = g.ints("anchor_pos").expect("anchor_pos")[0] as usize;
+        let want_tokens: Vec<u32> = g
+            .ints("draft_tokens")
+            .expect("draft_tokens")
+            .into_iter()
+            .map(|x| x as u32)
+            .collect();
+        let want_logits = g.f32s("step_logits").expect("step_logits");
+
+        let ntaps = mtp_cfg.target_layer_ids.len();
+        let h = mtp_cfg.hidden_size;
+        let t_len = taps_f32.len() / (ntaps * h);
+        assert_eq!(taps_f32.len(), t_len * ntaps * h);
+
+        let stream = Stream::new().expect("stream");
+        let mut drafter = DsparkDrafter::load(
+            store,
+            text_cfg,
+            mtp_cfg,
+            1,
+            t_len + 64,
+            t_len.max(64),
+            false,
+            &stream,
+        )
+        .expect("load DsparkDrafter");
+
+        let taps_bf16: Vec<u16> = taps_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+        memcpy_async(
+            drafter.tap_buf(),
+            taps_bf16.as_ptr() as *const c_void,
+            taps_bf16.len() * 2,
+            MEMCPY_HOST_TO_DEVICE,
+            &stream,
+        )
+        .expect("upload taps");
+
+        let pos_host: Vec<i32> = (0..t_len as i32).collect();
+        let slot_host = vec![0i32; t_len];
+        let pos_dev = DeviceBuf::new(t_len * 4).expect("pos_dev");
+        let slot_dev = DeviceBuf::new(t_len * 4).expect("slot_dev");
+        pos_dev.copy_from_host(&pos_host).expect("pos h2d");
+        slot_dev.copy_from_host(&slot_host).expect("slot h2d");
+
+        drafter
+            .ingest_taps(
+                &stream,
+                t_len,
+                pos_dev.as_ptr() as *const i32,
+                slot_dev.as_ptr() as *const i32,
+                &[(0, t_len - 1)],
+            )
+            .expect("ingest_taps");
+        stream.sync().expect("sync ingest");
+
+        let gamma = drafter.gamma();
+        assert_eq!(want_tokens.len(), gamma);
+        let (got_tokens, got_logits) = drafter
+            .draft_with_logits(&stream, 0, anchor_tok, anchor_pos, gamma)
+            .expect("draft_with_logits");
+
+        let (cos, rel_l2, max_abs) = compare_metrics(&got_logits, &want_logits);
+        let want_frnn = g.f32s("f_rnn").expect("f_rnn");
+        let mut frnn_bits = vec![0u16; h];
+        drafter
+            .state
+            .f_rnn
+            .copy_to_host(&mut frnn_bits)
+            .expect("f_rnn d2h");
+        let got_frnn: Vec<f32> = frnn_bits.into_iter().map(bf16_to_f32).collect();
+        let (f_cos, f_rel, f_max) = compare_metrics(&got_frnn, &want_frnn);
+        eprintln!(
+            "[{label}] dspark vs oracle: tokens={got_tokens:?} (want={want_tokens:?}), step_logits cos={cos:.6}, rel_l2={rel_l2:.6}, max_abs={max_abs:.6} | f_rnn cos={f_cos:.6}, rel_l2={f_rel:.6}, max_abs={f_max:.6}"
+        );
+        assert_eq!(got_tokens, want_tokens, "[{label}] draft_tokens mismatch");
+        assert!(cos > 0.999, "[{label}] step_logits cos={cos}");
+        assert!(rel_l2 < 0.03, "[{label}] step_logits rel_l2={rel_l2}");
+
+        // Negative control 1: wrong anchor token must diverge.
+        let wrong_anchor = (anchor_tok + 1) % (text_cfg.unpadded_vocab_size() as u32);
+        let (bad_toks_anchor, bad_logits_anchor) = drafter
+            .draft_with_logits(&stream, 0, wrong_anchor, anchor_pos, gamma)
+            .expect("draft wrong anchor");
+        let (bad_cos_a, bad_rel_a, _) = compare_metrics(&bad_logits_anchor, &want_logits);
+        eprintln!(
+            "[{label}] neg control (wrong anchor {wrong_anchor}): tokens={bad_toks_anchor:?}, cos={bad_cos_a:.6}, rel_l2={bad_rel_a:.6}"
+        );
+        assert!(
+            bad_toks_anchor != want_tokens || bad_rel_a > 0.05,
+            "[{label}] wrong anchor negative control did not diverge"
+        );
+
+        // Negative control 2: corrupted f_rnn must diverge.
+        memset(drafter.state.f_rnn.as_ptr(), 0x42, h * 2).expect("corrupt f_rnn");
+        let (bad_toks_frnn, bad_logits_frnn) = drafter
+            .draft_with_logits(&stream, 0, anchor_tok, anchor_pos, gamma)
+            .expect("draft corrupt f_rnn");
+        let (bad_cos_f, bad_rel_f, _) = compare_metrics(&bad_logits_frnn, &want_logits);
+        eprintln!(
+            "[{label}] neg control (corrupt f_rnn): tokens={bad_toks_frnn:?}, cos={bad_cos_f:.6}, rel_l2={bad_rel_f:.6}"
+        );
+        assert!(
+            bad_toks_frnn != want_tokens || bad_rel_f > 0.05,
+            "[{label}] corrupt f_rnn negative control did not diverge"
+        );
+    }
+
+    #[test]
+    fn gpu_dspark_matches_oracle() {
+        let _gpu_guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tiny_model = root.join("tools/oracle/tiny-inkling2");
+        let tiny_ref = root.join("tmp/tiny-dspark-ref/dspark_ref.safetensors");
+        let real_model = root.join("models/inkling-2-mini");
+        let real_ref = root.join("refdata/oracle/inkling2/dspark-real/dspark_ref.safetensors");
+
+        if tiny_model.exists() && tiny_ref.exists() {
+            verify_dspark_case(&tiny_model, &tiny_ref, "tiny-inkling2");
+        } else {
+            eprintln!("skipping tiny-inkling2 dspark oracle test: missing fixture");
+        }
+        if real_model.exists() && real_ref.exists() {
+            verify_dspark_case(&real_model, &real_ref, "inkling-2-mini");
+        } else {
+            eprintln!("skipping inkling-2-mini dspark oracle test: missing fixture");
+        }
+    }
+}

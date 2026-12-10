@@ -1,7 +1,8 @@
-//! tenyak-engine: forward pass, decode loop and scheduler. The supported model
-//! is Qwen4-35B-A3B.
+//! tenyak-engine: forward pass, decode loop and scheduler across supported
+//! model architectures (Qwen4-35B-A3B, Inkling-2).
 
 pub mod dflash;
+pub mod dspark;
 pub mod forward;
 pub mod mtp;
 pub mod pick;
@@ -11,19 +12,23 @@ pub mod prefixstore;
 pub mod golden;
 pub mod hc;
 pub mod imageproc;
+pub mod imageproc_inkling2;
 pub mod kvpool;
 pub mod videoproc;
 pub mod jpeg;
 pub mod profile;
 pub mod rope;
+pub mod runner;
 pub mod scheduler;
 pub mod spec;
 pub mod state;
 pub mod vision;
+pub mod vision_inkling2;
 pub mod weights;
 pub mod workspace;
 
 pub use forward::Engine;
+pub use runner::{DraftVocabPolicy, Inkling2Runner, ModelRunner, Qwen4Runner, Runtime};
 pub use tenyak_cuda::kernels::KvDtype;
 pub use profile::{Profile, Stage};
 pub use rope::RopeTable;
@@ -40,3 +45,6 @@ pub fn mtp_head_wanted() -> bool {
         _ => std::env::var("TENYAK_DFLASH").is_err(),
     }
 }
+
+#[cfg(test)]
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

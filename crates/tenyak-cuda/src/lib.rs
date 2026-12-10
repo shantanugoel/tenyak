@@ -13,6 +13,8 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 
 pub mod dflash;
+pub mod inkling2;
+pub mod inkling2_mma;
 pub mod kernels;
 pub mod nvfp4;
 pub mod ops;
@@ -63,6 +65,16 @@ extern "C" {
         a: *const c_void,
         w: *const c_void,
         c: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+    ) -> c_int;
+    fn ty_lt_gemm_bf16_f32(
+        lt: *mut LtHandle,
+        stream: *mut c_void,
+        a: *const c_void,
+        w: *const c_void,
+        c: *mut f32,
         m: c_int,
         n: c_int,
         k: c_int,
@@ -627,6 +639,35 @@ impl Lt {
         k: usize,
     ) -> CudaResult<()> {
         self.gemm_bf16_raw(stream, a.as_ptr(), w.as_ptr(), c.as_ptr(), m, n, k)
+    }
+
+    /// `C_f32[m,n] = A_bf16[m,k] * W_bf16[n,k]^T`, row-major, fp32 compute & output.
+    pub fn gemm_bf16_f32(
+        &self,
+        stream: &Stream,
+        a: *const c_void,
+        w: *const c_void,
+        c: *mut f32,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> CudaResult<()> {
+        let rc = unsafe {
+            ty_lt_gemm_bf16_f32(
+                self.handle,
+                stream.as_ptr(),
+                a,
+                w,
+                c,
+                m as c_int,
+                n as c_int,
+                k as c_int,
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
     }
 }
 

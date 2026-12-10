@@ -31,18 +31,19 @@ pub mod vocab;
 
 use std::path::Path;
 
-pub use bpe::CoreBpe;
+pub use bpe::{CoreBpe, O200K_PAT_STR, PAT_STR};
 pub use chat::{
-    ChatEncoder, ChatOptions, Message, ParsedResponse, ParsedToolCall, ReasoningEffort, Segment,
-    IGNORE_INDEX,
+    ChatEncoder, ChatFormat, ChatOptions, Message, ParsedResponse, ParsedToolCall, ReasoningEffort,
+    Segment, IGNORE_INDEX,
 };
 pub use error::{Result, TokenizerError};
 
-use vocab::IM_END;
+use vocab::MESSAGE_MODEL;
 
-/// A loaded Qwen4 tokenizer.
+/// A loaded tokenizer (Qwen4 or Inkling-2-Mini).
 pub struct Tokenizer {
     bpe: CoreBpe,
+    chat_format: ChatFormat,
     bos_id: Option<u32>,
     eos_id: Option<u32>,
     pad_id: Option<u32>,
@@ -51,43 +52,33 @@ pub struct Tokenizer {
 impl Tokenizer {
     /// Load a tokenizer from a model directory.
     ///
-    /// Reads `tiktoken.model` (required) and `tokenizer_config.json`
-    /// (optional, but it carries the names of the reserved special tokens).
+    /// Supports Qwen4 `tiktoken.model`, Inkling-2-Mini `tiktoken/tokenizer.model`,
+    /// and HuggingFace `tokenizer.json` (ByteLevel BPE) layouts.
     pub fn load(dir: &Path) -> Result<Self> {
-        let mergeable = vocab::read_vocab_file(dir)?;
-        let n_base = mergeable.len();
-
-        let config_path = dir.join("tokenizer_config.json");
-        let (known, eos_tok, bos_tok, pad_tok) = if config_path.exists() {
-            let bytes = std::fs::read(&config_path)?;
-            let config: serde_json::Value = serde_json::from_slice(&bytes)?;
-            (
-                vocab::parse_added_tokens(&config)?,
-                vocab::config_token(&config, "eos_token"),
-                vocab::config_token(&config, "bos_token"),
-                vocab::config_token(&config, "pad_token"),
-            )
+        let loaded = vocab::load_vocab_and_config(dir)?;
+        let bpe = CoreBpe::with_pattern(loaded.mergeable, loaded.specials, &loaded.pattern)
+            .map_err(TokenizerError::Vocab)?;
+        let chat_format = if bpe.special_id(MESSAGE_MODEL).is_some() {
+            ChatFormat::Inkling2
         } else {
-            (
-                vocab::known_specials_fallback(),
-                Some(IM_END.to_string()),
-                None,
-                Some("<|endoftext|>".to_string()),
-            )
+            ChatFormat::Qwen4
         };
-
-        let specials = vocab::build_special_tokens(&known, n_base);
-        let bpe = CoreBpe::new(mergeable, specials).map_err(TokenizerError::Vocab)?;
 
         let lookup = |token: Option<String>| -> Option<u32> {
             token.and_then(|t| bpe.special_id(&t))
         };
         Ok(Tokenizer {
-            eos_id: lookup(eos_tok),
-            bos_id: lookup(bos_tok),
-            pad_id: lookup(pad_tok),
+            eos_id: lookup(loaded.eos_tok),
+            bos_id: lookup(loaded.bos_tok),
+            pad_id: lookup(loaded.pad_tok),
+            chat_format,
             bpe,
         })
+    }
+
+    /// The chat template / response parsing format detected for this tokenizer.
+    pub fn chat_format(&self) -> ChatFormat {
+        self.chat_format
     }
 
     /// Encode text, recognising control tokens (the reference `encode`
@@ -137,9 +128,8 @@ impl Tokenizer {
 
     /// [`Tokenizer::apply_chat_template`], plus the positions in the ids where
     /// a message starts that a prefix cache may snapshot at, in order: where
-    /// the leading system block (system messages and the tool definitions)
-    /// ends, then where each later user message starts.  Each one is the
-    /// position of a `<|im_start|>`.
+    /// the leading system block (system messages, tool definitions, and
+    /// reasoning instruction) ends, then where each later user message starts.
     pub fn apply_chat_template_with_boundaries(
         &self,
         messages: &[Message],
@@ -150,7 +140,15 @@ impl Tokenizer {
         let mut points = Vec::new();
         let mut in_system = true;
         for segment in &segments {
-            if segment.tag.ends_with("/role") && segment.text.starts_with(vocab::IM_START) {
+            let is_role_start = segment.tag.ends_with("/role")
+                && match self.chat_format {
+                    ChatFormat::Qwen4 => segment.text.starts_with(vocab::IM_START),
+                    ChatFormat::Inkling2 => {
+                        segment.text.starts_with("<|message_")
+                            || segment.text == vocab::CONTENT_MODEL_END_SAMPLING
+                    }
+                };
+            if is_role_start {
                 let role = segment.tag.split('/').next().unwrap_or("");
                 if role != "sys" && (in_system || role == "user") {
                     points.push(ids.len());
@@ -168,7 +166,7 @@ impl Tokenizer {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Result<Vec<Segment>> {
-        ChatEncoder::new().encode(messages, opts)
+        ChatEncoder::with_format(self.chat_format).encode(messages, opts)
     }
 
     /// Render the conversation as a single string (debugging aid).
@@ -214,7 +212,7 @@ impl Tokenizer {
 
     /// Split generated tokens into content, reasoning content and tool calls.
     pub fn parse_assistant_response_ids(&self, ids: &[u32]) -> Result<ParsedResponse> {
-        chat::parse_assistant_response_ids(&self.bpe, ids)
+        chat::parse_assistant_response_ids_with_format(&self.bpe, ids, self.chat_format)
     }
 
     /// The id of a special token, given its literal content.

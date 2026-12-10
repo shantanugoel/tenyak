@@ -30,6 +30,29 @@ use crate::store::{Piece, TensorInfo};
 
 const PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 
+/// Checkpoint layout transformation applied when opening a [`crate::ModelStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutAdapter {
+    /// Keep tensors in their exact checkpoint layout.
+    Identity,
+    /// Fuse per-expert `experts.{e}.{gate,up,down}_proj.weight[_scale_inv]`
+    /// into stacked `experts.{gate_up,down}_proj[_scale_inv]` logical tensors.
+    FusePerExpert,
+}
+
+impl LayoutAdapter {
+    pub fn apply(
+        self,
+        infos: &mut Vec<TensorInfo>,
+        index: &mut HashMap<String, usize>,
+    ) -> Result<usize, String> {
+        match self {
+            LayoutAdapter::Identity => Ok(0),
+            LayoutAdapter::FusePerExpert => fuse_per_expert(infos, index),
+        }
+    }
+}
+
 /// Coalesce byte ranges that follow each other in the same shard.
 pub fn coalesce(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
@@ -78,6 +101,9 @@ pub fn fuse_per_expert(
     infos: &mut Vec<TensorInfo>,
     index: &mut HashMap<String, usize>,
 ) -> Result<usize, String> {
+    if !infos.iter().any(|i| parse(&i.name).is_some()) {
+        return Ok(0);
+    }
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for i in infos.iter() {
         if let Some((prefix, e, proj, scale)) = parse(&i.name) {

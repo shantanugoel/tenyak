@@ -12,13 +12,13 @@
 //! mask application on a full-width logits row.  Nothing here touches the
 //! GPU.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use tenyak_serve::grammar::{apply_mask, build_lark, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
-use tenyak_tokenizer::Tokenizer;
+use tenyak_tokenizer::{ChatFormat, Tokenizer};
 
 struct Case {
     name: &'static str,
@@ -65,8 +65,8 @@ fn search() -> ToolDef {
     }
 }
 
-fn cases() -> Vec<Case> {
-    let nested = json!({
+fn nested_schema() -> Value {
+    json!({
         "type": "object",
         "properties": {
             "name": {"type": "string"},
@@ -88,8 +88,19 @@ fn cases() -> Vec<Case> {
             "required": ["city", "zip"],
             "additionalProperties": false
         }}
-    });
+    })
+}
+
+fn cases(fmt: ChatFormat) -> Vec<Case> {
+    let nested = nested_schema();
     let good = r#"{"name": "Ada", "age": 36, "role": "admin", "tags": ["math", "engines"], "address": {"city": "London", "zip": "12345"}, "contact": {"email": "ada@example.com"}}"#;
+    match fmt {
+        ChatFormat::Qwen4 => qwen4_cases(nested, good),
+        ChatFormat::Inkling2 => inkling2_cases(nested, good),
+    }
+}
+
+fn qwen4_cases(nested: Value, good: &str) -> Vec<Case> {
     let tc = |body: &str| format!("<tool_call>\n{body}</tool_call>");
     vec![
         Case {
@@ -147,6 +158,84 @@ fn cases() -> Vec<Case> {
     ]
 }
 
+fn inkling2_cases(nested: Value, good: &str) -> Vec<Case> {
+    let think = |body: &str| format!("<|message_model|><|content_thinking|>{body}<|end_message|>");
+    let txt = |body: &str| format!("<|message_model|><|content_text|>{body}<|end_message|>");
+    let tc = |name: &str, args: &str| {
+        format!("<|message_model|>{name}<|content_invoke_tool_json|>{{\"name\":\"{name}\",\"args\":{args}}}<|end_message|>")
+    };
+    vec![
+        Case {
+            name: "json_schema: nested object, enum, array, $ref, anyOf, pattern",
+            spec: schema_spec(nested.clone()),
+            good: txt(good),
+            bad: txt(&good.replace("\"admin\"", "\"root\"")),
+        },
+        Case {
+            name: "json_schema: optional thinking block before JSON",
+            spec: schema_spec(nested.clone()),
+            good: think("Let me construct the JSON.") + &txt(good),
+            bad: think("Let me construct the JSON.") + &txt(&good.replace("\"admin\"", "\"root\"")),
+        },
+        Case {
+            name: "json_schema: multiple thinking blocks + array bounds (maxItems 3)",
+            spec: schema_spec(nested.clone()),
+            good: think("step 1") + &think("step 2") + &txt(&good.replace(r#"["math", "engines"]"#, r#"["a", "b", "c"]"#)),
+            bad: think("step 1") + &txt(&good.replace(r#"["math", "engines"]"#, r#"["a", "b", "c", "d"]"#)),
+        },
+        Case {
+            name: "json_schema: the pattern of a $ref'd property",
+            spec: schema_spec(nested),
+            good: txt(good),
+            bad: txt(&good.replace("12345", "1234x")),
+        },
+        Case {
+            name: "json_object",
+            spec: schema_spec(json!({"type": "object"})),
+            good: txt("{\n  \"anything\": [1, 2.5, null, {\"x\": true}]\n}"),
+            bad: txt("[1, 2]"),
+        },
+        Case {
+            name: "tool_choice required: one call, string, enum, integer",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: false },
+            good: tc("get_weather", r#"{"city":"Paris, France","unit":"celsius","days":3}"#),
+            bad: tc("get_weather", r#"{"city":"Paris","unit":"kelvin"}"#),
+        },
+        Case {
+            name: "tool_choice required: thinking + parallel calls, $ref'd object parameter",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: true },
+            good: think("Calling search then weather.")
+                + &tc("search", r#"{"query":"rust llguidance","filters":{"site":"github.com"}}"#)
+                + &tc("get_weather", r#"{"city":"Oslo","days":1}"#),
+            bad: tc("search", r#"{"query":"x","filters":{"host":"github.com"}}"#),
+        },
+        Case {
+            name: "tool_choice named: only that function",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Named("search".into()), parallel: true },
+            good: tc("search", r#"{"query":"a\nmulti-line query"}"#),
+            bad: tc("get_weather", r#"{"city":"Paris","days":3}"#),
+        },
+        Case {
+            name: "tool_choice required: header name must match JSON name",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: false },
+            good: tc("get_weather", r#"{"city":"Rome","days":2}"#),
+            bad: "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"search\",\"args\":{\"query\":\"Rome\"}}<|end_message|>".into(),
+        },
+        Case {
+            name: "strict tool under auto: text, then a constrained call",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Auto, parallel: true },
+            good: txt("Let me look that up.") + &tc("get_weather", r#"{"city":"Rome","days":2}"#),
+            bad: txt("Let me look that up.") + &tc("get_weather", r#"{"city":"Rome","days":20}"#),
+        },
+        Case {
+            name: "strict tool under auto: text only",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Auto, parallel: true },
+            good: txt("It is sunny today."),
+            bad: tc("get_weather", r#"{"city":"Rome","days":20}"#),
+        },
+    ]
+}
+
 /// Tokenize a response the way the template renders one: control tokens as
 /// single ids, everything else as ordinary text.
 fn encode(tok: &Tokenizer, text: &str) -> Vec<u32> {
@@ -188,15 +277,25 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
+fn config_vocab_size(dir: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(dir.join("config.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("text_config")
+        .and_then(|tc| tc.get("vocab_size"))
+        .or_else(|| v.get("vocab_size"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+}
+
 fn main() {
     let mut dir = PathBuf::from("models/qwen4-35b-a3b");
-    let mut vocab = 248_320usize;
+    let mut vocab: Option<usize> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--vocab" => {
-                vocab = args[i + 1].parse().expect("--vocab N");
+                vocab = Some(args[i + 1].parse().expect("--vocab N"));
                 i += 2;
             }
             a => {
@@ -206,21 +305,31 @@ fn main() {
         }
     }
     let tok = Arc::new(Tokenizer::load(&dir).expect("load the tokenizer"));
-    let eos = tok.special_token_id("<|im_end|>").expect("<|im_end|>");
-    let tools = match (tok.special_token_id("<tool_call>"), tok.special_token_id("</tool_call>")) {
-        (Some(open), Some(close)) => Some(ToolTokens { open, close }),
-        _ => None,
+    let fmt = tok.chat_format();
+    let vocab = vocab.unwrap_or_else(|| config_vocab_size(&dir).unwrap_or_else(|| tok.vocab_size()));
+    let eos = tok
+        .special_token_id(fmt.end_of_turn_token())
+        .expect("end-of-turn special token");
+    let tools = match fmt {
+        ChatFormat::Qwen4 => {
+            let (open_name, close_name) = fmt.tool_delimiters();
+            match (tok.special_token_id(open_name), tok.special_token_id(close_name)) {
+                (Some(open), Some(close)) => Some(ToolTokens { open, close }),
+                _ => None,
+            }
+        }
+        ChatFormat::Inkling2 => None,
     };
     let t0 = Instant::now();
     let g = Grammars::new(tok.clone(), vocab, eos);
     let _ = g.compile("start: \"x\"").expect("a trivial grammar");
-    println!("grammar tables: {vocab} tokens, {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    println!("format: {fmt:?}, grammar tables: {vocab} tokens, {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
 
     let mut fails = 0;
     let mut all_mask = Vec::new();
     let mut all_apply = Vec::new();
-    for c in cases() {
-        let lark = match build_lark(&c.spec, tools) {
+    for c in cases(fmt) {
+        let lark = match build_lark(fmt, &c.spec, tools) {
             Ok(Some(l)) => l,
             Ok(None) => {
                 println!("FAIL {}: no grammar", c.name);
@@ -294,7 +403,7 @@ fn main() {
         ("a dangling $ref", json!({"$ref": "#/$defs/missing"})),
         ("an unsatisfiable schema", json!({"type": "integer", "minimum": 5, "maximum": 1})),
     ] {
-        let lark = build_lark(&schema_spec(s), tools).unwrap().unwrap();
+        let lark = build_lark(fmt, &schema_spec(s), tools).unwrap().unwrap();
         match g.compile(&lark) {
             Err(e) => println!("ok   refused: {name} ({})", e.lines().next().unwrap_or("")),
             Ok(_) => {

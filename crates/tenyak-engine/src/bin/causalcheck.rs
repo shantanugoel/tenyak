@@ -29,7 +29,7 @@ fn main() {
     let n2: usize = arg(&args, "--n2").map(|v| v.parse().unwrap()).unwrap_or(2048);
     let all = args.iter().any(|a| a == "--all");
     let mut e = Engine::new(model, n2, 2, n2 + 1, n2).expect("engine");
-    let v = e.cfg.vocab_size;
+    let v = e.unpadded_vocab_size();
     let a = e.new_sequence().unwrap();
     let b = e.new_sequence().unwrap();
     e.set_capture(true);

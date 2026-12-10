@@ -61,7 +61,7 @@ impl RequestHooks for Seeded {
     }
     fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
 }
-use tenyak_model::Config;
+use tenyak_model::ModelConfig;
 
 fn prompt(seed: usize, len: usize, vocab: usize) -> Vec<u32> {
     (0..len).map(|i| ((seed * 977 + i * 13 + 3) % (vocab - 1)) as u32).collect()
@@ -112,8 +112,8 @@ fn main() {
         std::process::exit(2);
     }
     let model_dir = Path::new(&args[1]);
-    let cfg = Config::load(model_dir).expect("config");
-    let vocab = cfg.text_config.vocab_size;
+    let cfg = ModelConfig::from_dir(model_dir).expect("config");
+    let vocab = cfg.common.unpadded_vocab_size;
 
     // `--invariants-smoke`: drive the scheduler through the prefix cache, the
     // store, `n > 1` forks, cancels and a shrunk pooled KV budget, checking
@@ -258,19 +258,63 @@ fn main() {
     // The positive control is that speculative steps ran.
     if !dry {
         let probe = Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
+        let caps = probe.drafter_caps();
         let has_head = probe.mtp().is_some();
         drop(probe);
-        if !has_head {
-            // Distinguish "this checkpoint has no head" from "the head was
-            // skipped because TENYAK_DFLASH is set" -- the latter is a
-            // configuration choice, and silently skipping MTP coverage under
-            // it would let a gate stay green while testing less.
+        if caps.max_k == 0 {
             if tenyak_engine::mtp_head_wanted() {
                 println!("speculative: the checkpoint has no MTP head, skipped");
             } else {
                 println!(
                     "speculative: MTP head NOT built (TENYAK_DFLASH is set, so Engine::new skipped it); \
                      MTP coverage SKIPPED -- set TENYAK_MTP=1 to keep it"
+                );
+            }
+        } else if !has_head {
+            let mut eng = Some(Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine"));
+            let mut run = |p: &[u32], n: usize, spec: bool, sampled: bool| -> (Vec<u32>, (u64, u64)) {
+                let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
+                sc.set_speculative(spec as usize);
+                assert_eq!(sc.speculative() > 0, spec, "{} speculation was not enabled", caps.name);
+                let hooks: Option<Box<dyn RequestHooks>> = if sampled {
+                    Some(Box::new(Seeded { state: 0x9E3779B97F4A7C15, temp: 1.5 }))
+                } else {
+                    None
+                };
+                let id = sc.submit_with(p.to_vec(), n, Vec::new(), None, Vec::new(), hooks).expect("submit");
+                while !sc.is_idle() {
+                    sc.step().expect("step");
+                }
+                let out = sc.take_finished().into_iter().find(|(i, _)| *i == id).map(|(_, v)| v).unwrap();
+                let st = sc.spec_stats();
+                eng = Some(sc.into_engine());
+                (out, st)
+            };
+            let (mut steps, mut acc) = (0u64, 0u64);
+            let pattern: Vec<u32> = (0..48).map(|i| (100 + (i % 12) * 7) as u32 % (vocab as u32 - 1)).collect();
+            for (seed, len) in [(10usize, 5usize), (11, 19), (12, 1), (0, 0)] {
+                let p = if len == 0 { pattern.clone() } else { prompt(seed, len, vocab) };
+                for sampled in [false, true] {
+                    let (want, _) = run(&p, 40, false, sampled);
+                    let (got, (s, a)) = run(&p, 40, true, sampled);
+                    steps += s;
+                    acc += a;
+                    if got != want {
+                        ok = false;
+                        println!(
+                            "FAIL {} sampled={sampled} prompt {seed}: tokens differ\n  spec  {got:?}\n  plain {want:?}",
+                            caps.name
+                        );
+                    }
+                }
+            }
+            if steps == 0 {
+                ok = false;
+                println!("FAIL {}: no speculative step ran", caps.name);
+            } else {
+                println!(
+                    "speculative ({}): k={}, greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)",
+                    caps.name, caps.max_k
                 );
             }
         } else {
@@ -388,14 +432,15 @@ fn main() {
         }
         for drafter in drafters {
             let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
-            if e.mtp().is_none() && drafter.is_none() {
+            let caps = e.drafter_caps();
+            if caps.max_k == 0 && drafter.is_none() {
                 println!("multi-sequence speculative: the checkpoint has no MTP head, skipped");
                 continue;
             }
             if let Some(dir) = &drafter {
                 e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
             }
-            let name = if drafter.is_some() { "dflash" } else { "mtp" };
+            let name = if drafter.is_some() { "dflash" } else { caps.name };
             let mut eng = Some(e);
             let mut run = |ps: &[Vec<u32>], n: usize, spec: bool, sampled: bool| -> (Vec<Vec<u32>>, (u64, u64)) {
                 let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
@@ -470,14 +515,15 @@ fn main() {
         }
         for drafter in drafters {
             let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
-            if e.mtp().is_none() && drafter.is_none() {
+            let caps = e.drafter_caps();
+            if caps.max_k == 0 && drafter.is_none() {
                 println!("speculation alongside a prefill: the checkpoint has no MTP head, skipped");
                 continue;
             }
             if let Some(dir) = &drafter {
                 e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
             }
-            let name = if drafter.is_some() { "dflash" } else { "mtp" };
+            let name = if drafter.is_some() { "dflash" } else { caps.name };
             let mut eng = Some(e);
             let mut run = |ps: &[Vec<u32>], ns: &[usize], spec: bool, sampled: bool, interleave: bool| -> (Vec<Vec<u32>>, u64, u64, u64, u64) {
                 std::env::set_var("TENYAK_DECODE_STEPS", if interleave { "1" } else { "0" });
@@ -749,8 +795,8 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
 /// `--invariants`: the red tests behind the cancel, fork-slot and fork-KV-sizing
 /// defects.  Every section asserts; a violation prints a `FAIL` line and the
 /// run ends `schedcheck: FAIL`.
-fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
-    let vocab = cfg.text_config.vocab_size;
+fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
+    let vocab = cfg.common.unpadded_vocab_size;
     // Every section below samples tokens, which a model stopped early cannot
     // produce.  Fail with a message instead of panicking deep in the scheduler.
     if std::env::var_os("TENYAK_MAX_LAYERS").is_some() {
@@ -776,13 +822,14 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     let trace = std::env::var_os("TENYAK_INV_TRACE").is_some();
     let geom = |sc: &Scheduler, label: &str| {
         if trace {
+            let in_use: Vec<bool> = (0..sc.engine().slots()).map(|s| sc.engine().is_slot_in_use(s)).collect();
             println!(
                 "trace {label}: running={} waiting={} waiting_choices={} is_idle={} in_use={:?}",
                 sc.running(),
                 sc.waiting(),
                 sc.waiting_choices(),
                 sc.is_idle(),
-                sc.engine().state.in_use,
+                in_use,
             );
         }
     };
@@ -873,7 +920,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     // ---- section 2: a forked choice is not preempted at its first step --
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");
-    let row = StatePool::kv_row_bytes(&cfg.text_config, KvDtype::Bf16).expect("kv row");
+    let row = StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
     let rows_per_page = page / row;
     let pos = rows_per_page - KV_PAD - 4;
     let max_len = (2 * rows_per_page).max(16384);
@@ -966,7 +1013,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
             Err(e) => fail!("{label}: the step failed with an unexpected error: {e}"),
             Ok(_) => fail!("{label}: the step succeeded; the injected copy fault did not fire"),
         }
-        if sc.engine().state.in_use[1] {
+        if sc.engine().is_slot_in_use(1) {
             fail!("{label}: slot 1 is still in use after the failed fork");
         }
         if !sc.is_active(ids[1]) {
@@ -1350,7 +1397,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     }
 
     // ---- the precondition, asserted before the budget is lowered ---------
-    let in_use5: Vec<usize> = (0..sc5.engine().state.slots).filter(|&s| sc5.engine().state.in_use[s]).collect();
+    let in_use5: Vec<usize> = (0..sc5.engine().slots()).filter(|&s| sc5.engine().is_slot_in_use(s)).collect();
     let mut pre5: Vec<String> = Vec::new();
     if sc5.running() != 1 {
         pre5.push(format!("running == {}, not 1", sc5.running()));
@@ -1377,7 +1424,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     // this one prefilling sequence the term below *is* the whole reservation.
     let reserved5 = slot5.map_or(0, |s| sc5.engine().kv_need(s, len5.min(max_len5)));
     if let Some(s) = slot5 {
-        let fed5 = sc5.engine().state.seq_len[s];
+        let fed5 = sc5.engine().seq_len(s);
         if fed5 >= len5 {
             pre5.push(format!("slot {s} has fed {fed5} rows, so the {len5} token prompt is already consumed"));
         }
@@ -1391,7 +1438,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
         if reserved5 == 0 {
             pre5.push(format!("kv_need(slot {s}, {len5}) == 0: the whole reservation is already mapped"));
         }
-        for o in 0..sc5.engine().state.slots {
+        for o in 0..sc5.engine().slots() {
             let held = sc5.engine().kv_slot_bytes(o);
             if o != s && held > 0 {
                 pre5.push(format!("idle slot {o} holds {held} bytes, so kv_room could evict its way out"));
@@ -1469,8 +1516,9 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
             Some(r) => bad5.push(format!("request {id5} ended with {r:?}, not Length")),
             None => bad5.push(format!("request {id5} never fired on_finish")),
         }
-        if sc5.engine().state.in_use.iter().any(|&u| u) {
-            bad5.push(format!("a slot is still in use after the request ended: {:?}", sc5.engine().state.in_use));
+        let still_in_use: Vec<bool> = (0..sc5.engine().slots()).map(|s| sc5.engine().is_slot_in_use(s)).collect();
+        if still_in_use.iter().any(|&u| u) {
+            bad5.push(format!("a slot is still in use after the request ended: {:?}", still_in_use));
         }
         if let Err(e) = sc5.check_invariants() {
             bad5.push(format!("final check_invariants: {e}"));
@@ -2113,14 +2161,14 @@ fn drain_to_idle(sc: &mut Scheduler, label: &str, max: usize, fails: &mut usize)
 /// restored, on one pooled 3-slot engine.  Hands the engine back clean (every
 /// slot released, nothing mapped, `kv_budget_shrunk` still false) for the
 /// randomized driver.
-fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: usize) -> (Engine, usize) {
+fn run_negative_controls(model_dir: &Path, cfg: &ModelConfig, vocab: usize) -> (Engine, usize) {
     let mut fails = 0usize;
     let mut tally = (0usize, 0usize);
 
     // A prompt must be able to straddle a KV page boundary, or `kv_reserved()`
     // is structurally 0 and `scheduler/kv-budget` cannot be controlled.
     let page = tenyak_cuda::VmmRange::granularity();
-    let row = StatePool::kv_row_bytes(&cfg.text_config, KvDtype::Bf16).expect("kv row");
+    let row = StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
     let rows_per_page = page / row;
     let max_len = (2 * rows_per_page).max(16384);
     let long_pos = rows_per_page - KV_PAD + 4;
@@ -2213,7 +2261,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     drain_to_idle(&mut sc, "stage A long drain", 32, &mut fails);
 
     let mut engine = sc.into_engine();
-    for s in 0..engine.state.slots {
+    for s in 0..engine.slots() {
         engine.kv_release(s, None).expect("stage A release");
     }
 
@@ -2286,7 +2334,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     control(&mut sc, &mut fails, &mut tally, "store/point-state-size", store_ctl(StoreCorrupt::PointStateSize));
 
     let mut engine = sc.into_engine();
-    for s in 0..engine.state.slots {
+    for s in 0..engine.slots() {
         engine.kv_release(s, None).expect("stage B release");
     }
     if engine.kv_used() != 0 || engine.kv_budget_shrunk() {

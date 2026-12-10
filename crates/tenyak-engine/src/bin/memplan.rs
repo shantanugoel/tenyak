@@ -22,10 +22,11 @@
 use std::path::Path;
 
 use tenyak_cuda::{device_info, kernels, Stream};
+use tenyak_engine::runner::inkling2::{Inkling2StatePool, Inkling2Workspace};
 use tenyak_engine::state::StatePool;
-use tenyak_engine::KvDtype;
 use tenyak_engine::workspace::Workspace;
-use tenyak_model::{Config, ModelStore};
+use tenyak_engine::KvDtype;
+use tenyak_model::{ArchConfig, ModelConfig, ModelStore};
 
 fn gib(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -198,10 +199,81 @@ fn main() {
         _ => !dflash,
     };
 
-    let cfg = Config::load(model_dir).expect("config");
-    let tc = &cfg.text_config;
+    let model_cfg = ModelConfig::from_dir(model_dir).expect("config");
     let info = device_info().expect("device");
     println!("device: {} ({} MiB), {} SMs", info.name, info.total_mem >> 20, info.sm_count);
+
+    let tc = match &model_cfg.arch {
+        ArchConfig::Qwen4Moe(tc) => tc.as_ref(),
+        ArchConfig::Inkling2Loop(tc) => {
+            let visits = tc.effective_visits();
+            let glob_visits = visits.iter().filter(|&&(_, p, _)| tc.is_global_layer(p)).count();
+            let swa_visits = visits.len() - glob_visits;
+            println!(
+                "config: Inkling2Loop {} physical layers ({} visits: {} SWA, {} global), hidden {}, vocab {} (unpadded {}), {} experts top-{}",
+                tc.num_hidden_layers,
+                visits.len(),
+                swa_visits,
+                glob_visits,
+                tc.hidden_size,
+                tc.vocab_size,
+                tc.unpadded_vocab_size(),
+                tc.n_routed_experts,
+                tc.num_experts_per_tok
+            );
+            let weight_bytes =
+                match ModelStore::open_with_options(model_dir, tenyak_model::StoreOptions { include_mtp: mtp_wanted }) {
+                    Ok(s) => s.warmable_bytes(),
+                    Err(e) => {
+                        println!("(weights not fully present: {e})");
+                        0
+                    }
+                };
+            if weight_bytes > 0 {
+                println!("weights: {:.1} GiB warmable", gib(weight_bytes));
+            }
+            let _s = Stream::new().expect("stream");
+            let paged = kv_gb.is_some();
+            let state = Inkling2StatePool::build(tc, slots, max_len, paged, dtype).expect("inkling2 state pool");
+            let logits_rows = slots
+                .max(tenyak_engine::scheduler::SPEC_MAX_K + 1)
+                .max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
+            let n_block = tc.n_layers_per_attn_res_block.max(1);
+            let num_pre_loop_blocks = (0..tc.loop_config.core_start)
+                .filter(|l| l.is_multiple_of(n_block))
+                .count();
+            let ws = Inkling2Workspace::new(tc, max_tokens, logits_rows, num_pre_loop_blocks)
+                .expect("inkling2 workspace");
+            let (fixed, per_token) = state.per_slot_bytes();
+            println!(
+                "state ({} KV rows): {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
+                dtype.name(),
+                slots,
+                state.max_len,
+                gib(state.device_bytes() as u64),
+                fixed as f64 / (1024.0 * 1024.0),
+                per_token as f64 / 1024.0
+            );
+            println!(
+                "workspace: {} tokens = {:.2} GiB",
+                max_tokens,
+                gib(ws.device_bytes() as u64)
+            );
+            let kv_budget = kv_gb
+                .and_then(tenyak_engine::kvpool::gib_bytes)
+                .unwrap_or(0) as u64;
+            let store = tenyak_engine::kvpool::gib_bytes(store_gb).unwrap_or(0) as u64;
+            let used = weight_bytes + state.device_bytes() as u64 + ws.device_bytes() as u64 + kv_budget + store;
+            let headroom = info.total_mem as i128 - used as i128;
+            println!(
+                "total {:.1} GiB, planned {:.1} GiB, headroom {:.1} GiB",
+                gib(info.total_mem as u64),
+                gib(used),
+                headroom as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            return;
+        }
+    };
 
     println!(
         "config: {} layers ({} DeltaNet, {} QSA), hidden {}, hc {}x{}, vocab {}, {} experts top-{}",

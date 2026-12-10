@@ -36,7 +36,7 @@ fn argmax(v: &[f32]) -> u32 {
 /// steps on A and B, then `steps` 3-row steps on A.  Returns every logits
 /// vector in order.  `flip`: replace the token of single step 2.
 fn run(e: &mut Engine, prompt: &[u32], steps: usize, flip: bool) -> Vec<Vec<f32>> {
-    let v = e.cfg.vocab_size;
+    let v = e.unpadded_vocab_size();
     let mut out = Vec::new();
     let a = e.new_sequence().unwrap();
     let b = e.new_sequence().unwrap();

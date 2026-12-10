@@ -64,7 +64,7 @@ fn main() {
 
     let chunk = 8192;
     let mut e = Engine::new(model, chunk, 1, prompt.len() + gen + 16, 8).expect("engine");
-    let cols: usize = arg(&args, "--cols").map(|v| v.parse().unwrap()).unwrap_or(e.cfg.vocab_size);
+    let cols: usize = arg(&args, "--cols").map(|v| v.parse().unwrap()).unwrap_or(e.unpadded_vocab_size());
     if mtp_k == 0 && (!plain || std::env::var("DF_HOOKS").is_ok()) {
         e.enable_dflash(Path::new(&ddir), block).expect("dflash");
     }
@@ -79,7 +79,7 @@ fn main() {
     let mut logits = Vec::new();
     let t0 = std::time::Instant::now();
     let chunks: Vec<&[u32]> = prompt.chunks(chunk).collect();
-    let v = e.cfg.vocab_size;
+    let v = e.unpadded_vocab_size();
     for (i, c) in chunks.iter().enumerate() {
         logits = e.forward(slot, c).unwrap();
         if mtp_k > 0 {
@@ -89,7 +89,7 @@ fn main() {
     }
     let mut tok = argmax(&logits[logits.len() - v..]);
     eprintln!("prefill {} in {:.2} s", prompt.len(), t0.elapsed().as_secs_f64());
-    while e.store.warming() || !e.store.all_resident() {
+    while e.store().warming() || !e.store().all_resident() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 

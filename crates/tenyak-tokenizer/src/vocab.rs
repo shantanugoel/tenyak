@@ -1,14 +1,12 @@
-//! Loading of the Qwen4 vocabulary: the tiktoken BPE ranks plus the reserved
-//! special-token slots.
-//!
-//! `tiktoken.model` is a text file with one `<base64 token> <rank>` pair per
-//! line (the token is the raw byte string, base64 encoded). The ranks are
-//! contiguous and start at 0, so token id == rank for the mergeable part of
-//! the vocabulary.
+//! Loading of BPE vocabularies: Qwen4 `tiktoken.model`, Inkling-2-Mini
+//! `tiktoken/tokenizer.model`, and HuggingFace ByteLevel BPE `tokenizer.json`.
 
 use std::collections::HashMap;
 use std::path::Path;
 
+use serde_json::Value;
+
+use crate::bpe::{O200K_PAT_STR, PAT_STR};
 use crate::error::{Result, TokenizerError};
 
 /// Number of reserved special-token slots appended after the mergeable ranks.
@@ -34,6 +32,22 @@ pub const VIDEO_PAD: &str = "<|video_pad|>";
 pub const AUDIO_START: &str = "<|audio_start|>";
 pub const AUDIO_END: &str = "<|audio_end|>";
 pub const AUDIO_PAD: &str = "<|audio_pad|>";
+
+/// Special tokens that the Inkling-2 chat protocol relies on.
+pub const MESSAGE_USER: &str = "<|message_user|>";
+pub const MESSAGE_MODEL: &str = "<|message_model|>";
+pub const MESSAGE_SYSTEM: &str = "<|message_system|>";
+pub const MESSAGE_TOOL: &str = "<|message_tool|>";
+pub const CONTENT_TEXT: &str = "<|content_text|>";
+pub const CONTENT_IMAGE: &str = "<|content_image|>";
+pub const CONTENT_MODEL_END_SAMPLING: &str = "<|content_model_end_sampling|>";
+pub const CONTENT_THINKING: &str = "<|content_thinking|>";
+pub const END_MESSAGE: &str = "<|end_message|>";
+pub const CONTENT_TOOL_ERROR: &str = "<|content_tool_error|>";
+pub const CONTENT_XML: &str = "<|content_xml|>";
+pub const CONTENT_INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
+pub const CONTENT_INVOKE_TOOL_TEXT: &str = "<|content_invoke_tool_text|>";
+pub const INKLING_IMAGE_TOKEN: &str = "<|unused_200054|>";
 
 /// The special tokens that `tokenizer_config.json` lists explicitly.
 ///
@@ -259,6 +273,340 @@ pub fn read_vocab_file(dir: &Path) -> Result<Vec<Vec<u8>>> {
     parse_tiktoken_bpe(&contents)
 }
 
+/// Everything loaded from a model directory needed to construct a `Tokenizer`.
+pub struct LoadedVocab {
+    pub mergeable: Vec<Vec<u8>>,
+    pub specials: Vec<(String, u32)>,
+    pub pattern: String,
+    pub eos_tok: Option<String>,
+    pub bos_tok: Option<String>,
+    pub pad_tok: Option<String>,
+}
+
+/// Load vocabulary, special tokens, pre-tokenizer pattern, and metadata from a
+/// model directory.
+///
+/// Supports:
+/// - `tiktoken.model` (Qwen4 root layout) or `tiktoken/tokenizer.model` (Inkling-2-Mini)
+/// - HuggingFace `tokenizer.json` (ByteLevel BPE) when no tiktoken file is present
+///
+/// Overlapping `added_tokens_decoder` / `added_tokens` IDs at the end of the
+/// mergeable ranks are split out of `mergeable` into `specials`. Qwen4's 276
+/// reserved special-token slots are only appended when loading Qwen4's root
+/// `tiktoken.model` layout without overlapping specials.
+pub fn load_vocab_and_config(dir: &Path) -> Result<LoadedVocab> {
+    let config_path = dir.join("tokenizer_config.json");
+    let config = if config_path.exists() {
+        let bytes = std::fs::read(&config_path)?;
+        Some(serde_json::from_slice::<Value>(&bytes)?)
+    } else {
+        None
+    };
+
+    let special_map_path = dir.join("special_tokens_map.json");
+    let special_map = if special_map_path.exists() {
+        let bytes = std::fs::read(&special_map_path)?;
+        Some(serde_json::from_slice::<Value>(&bytes)?)
+    } else {
+        None
+    };
+
+    let mut eos_tok = config.as_ref().and_then(|c| config_token(c, "eos_token"));
+    let mut bos_tok = config.as_ref().and_then(|c| config_token(c, "bos_token"));
+    let mut pad_tok = config.as_ref().and_then(|c| config_token(c, "pad_token"));
+    if let Some(sm) = &special_map {
+        eos_tok = eos_tok.or_else(|| config_token(sm, "eos_token"));
+        bos_tok = bos_tok.or_else(|| config_token(sm, "bos_token"));
+        pad_tok = pad_tok.or_else(|| config_token(sm, "pad_token"));
+    }
+
+    let mut known: HashMap<u32, String> = match &config {
+        Some(cfg) => parse_added_tokens(cfg)?,
+        None => HashMap::new(),
+    };
+
+    let tokenizer_json_path = dir.join("tokenizer.json");
+    let tj = if tokenizer_json_path.exists() {
+        let bytes = std::fs::read(&tokenizer_json_path)?;
+        Some(serde_json::from_slice::<Value>(&bytes)?)
+    } else {
+        None
+    };
+
+    let extracted_pattern = tj.as_ref().and_then(extract_pre_tokenizer_pattern);
+    if let Some(tj_val) = &tj {
+        for (id, content) in parse_hf_added_tokens(tj_val)? {
+            known.entry(id).or_insert(content);
+        }
+    }
+
+    let root_tiktoken = dir.join("tiktoken.model");
+    let sub_tiktoken = dir.join("tiktoken").join("tokenizer.model");
+    let tiktoken_path = if root_tiktoken.exists() {
+        Some((&root_tiktoken, true))
+    } else if sub_tiktoken.exists() {
+        Some((&sub_tiktoken, false))
+    } else {
+        None
+    };
+
+    let (mergeable, specials) = match tiktoken_path {
+        Some((path, at_root)) => {
+            let contents = std::fs::read(path)?;
+            let mut mergeable = parse_tiktoken_bpe(&contents)?;
+            let n_ranks = mergeable.len();
+
+            if config.is_none() && tj.is_none() && at_root {
+                known = known_specials_fallback();
+                eos_tok = eos_tok.or_else(|| Some(IM_END.to_string()));
+                pad_tok = pad_tok.or_else(|| Some("<|endoftext|>".to_string()));
+            }
+
+            if let Some(specials) = split_overlapping_specials(&mut mergeable, &known)? {
+                (mergeable, specials)
+            } else if at_root {
+                let specials = build_special_tokens(&known, n_ranks);
+                (mergeable, specials)
+            } else {
+                (mergeable, sorted_specials(&known))
+            }
+        }
+        None => {
+            let Some(tj_val) = &tj else {
+                // Trigger standard io::Error NotFound for missing vocabulary.
+                std::fs::read(&root_tiktoken)?;
+                unreachable!()
+            };
+            let mut mergeable = parse_hf_bpe_vocab(tj_val)?;
+            let specials = match split_overlapping_specials(&mut mergeable, &known)? {
+                Some(s) => s,
+                None => sorted_specials(&known),
+            };
+            (mergeable, specials)
+        }
+    };
+
+    let has_inkling = specials.iter().any(|(c, _)| c == MESSAGE_MODEL);
+    let pattern = extracted_pattern.unwrap_or_else(|| {
+        if has_inkling {
+            O200K_PAT_STR.to_string()
+        } else {
+            PAT_STR.to_string()
+        }
+    });
+
+    Ok(LoadedVocab {
+        mergeable,
+        specials,
+        pattern,
+        eos_tok,
+        bos_tok,
+        pad_tok,
+    })
+}
+
+fn sorted_specials(known: &HashMap<u32, String>) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = known.iter().map(|(&id, c)| (c.clone(), id)).collect();
+    out.sort_by_key(|(_, id)| *id);
+    out
+}
+
+/// If `known` contains IDs `< mergeable.len()`, verify they form a contiguous
+/// suffix `[split_at..mergeable.len())` and split them out of `mergeable` into
+/// `specials`.
+fn split_overlapping_specials(
+    mergeable: &mut Vec<Vec<u8>>,
+    known: &HashMap<u32, String>,
+) -> Result<Option<Vec<(String, u32)>>> {
+    let n_ranks = mergeable.len();
+    let Some(split_at) = known
+        .keys()
+        .copied()
+        .filter(|&id| (id as usize) < n_ranks)
+        .min()
+    else {
+        return Ok(None);
+    };
+    if (split_at as usize) < 256 {
+        return Err(TokenizerError::Vocab(format!(
+            "special token id {split_at} overlaps base byte ranks"
+        )));
+    }
+    for id in split_at..n_ranks as u32 {
+        if !known.contains_key(&id) {
+            return Err(TokenizerError::Vocab(format!(
+                "non-special rank {id} appears after special token {split_at}"
+            )));
+        }
+    }
+    mergeable.truncate(split_at as usize);
+    Ok(Some(sorted_specials(known)))
+}
+
+/// Read `added_tokens` array out of a HuggingFace `tokenizer.json` document.
+pub fn parse_hf_added_tokens(tj: &Value) -> Result<HashMap<u32, String>> {
+    let mut out = HashMap::new();
+    let Some(added) = tj.get("added_tokens") else {
+        return Ok(out);
+    };
+    let arr = added.as_array().ok_or_else(|| {
+        TokenizerError::Config("tokenizer.json added_tokens must be an array".to_string())
+    })?;
+    for entry in arr {
+        let obj = entry.as_object().ok_or_else(|| {
+            TokenizerError::Config("tokenizer.json added_tokens entry must be an object".to_string())
+        })?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                TokenizerError::Config("tokenizer.json added_token missing valid integer id".to_string())
+            })?;
+        let content = obj
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                TokenizerError::Config(format!("tokenizer.json added_token {id} missing content"))
+            })?;
+        out.insert(id, content.to_string());
+    }
+    Ok(out)
+}
+
+/// Extract the pre-tokenizer regex pattern from HuggingFace `tokenizer.json`.
+///
+/// Handles both a direct `Split` pre-tokenizer and a `Sequence` containing
+/// a `Split` pre-tokenizer (such as `[Split, ByteLevel]`).
+pub fn extract_pre_tokenizer_pattern(tj: &Value) -> Option<String> {
+    fn from_node(node: &Value) -> Option<String> {
+        let obj = node.as_object()?;
+        let kind = obj.get("type").and_then(Value::as_str)?;
+        match kind {
+            "Split" => obj
+                .get("pattern")
+                .and_then(|p| p.get("Regex"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            "Sequence" => obj
+                .get("pretokenizers")
+                .and_then(Value::as_array)?
+                .iter()
+                .find_map(from_node),
+            _ => None,
+        }
+    }
+    tj.get("pre_tokenizer").and_then(from_node)
+}
+
+/// Build the inverse GPT-2 ByteLevel mapping: unicode scalar -> raw byte.
+fn unicode_to_bytes_map() -> HashMap<char, u8> {
+    let mut bs: Vec<u8> = Vec::with_capacity(256);
+    bs.extend(b'!'..=b'~');
+    bs.extend(0xA1u8..=0xACu8);
+    bs.extend(0xAEu8..=0xFFu8);
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut extra = 0u32;
+    for b in 0u8..=255 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + extra);
+            extra += 1;
+        }
+    }
+    let mut u2b = HashMap::with_capacity(256);
+    for (b, c) in bs.into_iter().zip(cs) {
+        let ch = char::from_u32(c).expect("valid unicode scalar");
+        u2b.insert(ch, b);
+    }
+    u2b
+}
+
+/// Decode a GPT-2 ByteLevel-encoded token string back into raw bytes.
+pub fn decode_byte_level_token(s: &str, u2b: &HashMap<char, u8>) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let Some(&b) = u2b.get(&ch) else {
+            return Err(TokenizerError::Vocab(format!(
+                "invalid ByteLevel character {ch:?} in token {s:?}"
+            )));
+        };
+        out.push(b);
+    }
+    Ok(out)
+}
+
+/// Parse ByteLevel BPE `model.vocab` + validate `model.merges` from `tokenizer.json`.
+///
+/// Assumes tiktoken-compatible merge-by-rank ordering (such as Inkling-2-Mini's
+/// `tokenizer.json`, where `model.vocab` IDs are contiguous from `0` and
+/// directly match tiktoken BPE merge ranks).
+pub fn parse_hf_bpe_vocab(tj: &Value) -> Result<Vec<Vec<u8>>> {
+    let model = tj
+        .get("model")
+        .and_then(Value::as_object)
+        .ok_or_else(|| TokenizerError::Vocab("tokenizer.json missing model object".to_string()))?;
+    if let Some(kind) = model.get("type").and_then(Value::as_str) {
+        if kind != "BPE" {
+            return Err(TokenizerError::Vocab(format!(
+                "unsupported tokenizer.json model type {kind:?}, expected \"BPE\""
+            )));
+        }
+    }
+    let vocab_obj = model
+        .get("vocab")
+        .and_then(Value::as_object)
+        .ok_or_else(|| TokenizerError::Vocab("tokenizer.json missing model.vocab".to_string()))?;
+
+    let u2b = unicode_to_bytes_map();
+    let mut by_rank: HashMap<u32, Vec<u8>> = HashMap::with_capacity(vocab_obj.len());
+    for (tok_str, id_val) in vocab_obj {
+        let id = id_val
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                TokenizerError::Vocab(format!("bad vocab id {id_val} for token {tok_str:?}"))
+            })?;
+        let bytes = decode_byte_level_token(tok_str, &u2b)?;
+        if by_rank.insert(id, bytes).is_some() {
+            return Err(TokenizerError::Vocab(format!(
+                "duplicate vocab id {id} in tokenizer.json"
+            )));
+        }
+    }
+
+    if let Some(merges_val) = model.get("merges") {
+        let merges = merges_val.as_array().ok_or_else(|| {
+            TokenizerError::Vocab("tokenizer.json model.merges must be an array".to_string())
+        })?;
+        for (idx, entry) in merges.iter().enumerate() {
+            let valid = match entry {
+                Value::Array(pair) => {
+                    pair.len() == 2 && pair[0].is_string() && pair[1].is_string()
+                }
+                Value::String(s) => s.split_once(' ').is_some(),
+                _ => false,
+            };
+            if !valid {
+                return Err(TokenizerError::Vocab(format!(
+                    "invalid merge entry at index {idx} in tokenizer.json"
+                )));
+            }
+        }
+    }
+
+    let n = by_rank.len();
+    let mut out = Vec::with_capacity(n);
+    for rank in 0..n as u32 {
+        out.push(by_rank.remove(&rank).ok_or_else(|| {
+            TokenizerError::Vocab(format!(
+                "tokenizer.json model.vocab ranks are not contiguous: missing {rank}"
+            ))
+        })?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +637,56 @@ mod tests {
     fn rejects_non_contiguous_ranks() {
         let vocab = b"IQ== 0\nIw== 2\n";
         assert!(parse_tiktoken_bpe(vocab).is_err());
+    }
+
+    #[test]
+    fn byte_level_decoding_covers_all_256_bytes() {
+        let u2b = unicode_to_bytes_map();
+        assert_eq!(u2b.len(), 256);
+        assert_eq!(decode_byte_level_token("Ġworld", &u2b).unwrap(), b" world");
+        assert_eq!(decode_byte_level_token("Ċ", &u2b).unwrap(), b"\n");
+    }
+
+    #[test]
+    fn extracts_pre_tokenizer_from_split_and_sequence() {
+        let split = serde_json::json!({
+            "pre_tokenizer": {
+                "type": "Split",
+                "pattern": {"Regex": "abc"}
+            }
+        });
+        assert_eq!(extract_pre_tokenizer_pattern(&split).as_deref(), Some("abc"));
+
+        let seq = serde_json::json!({
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "xyz"}},
+                    {"type": "ByteLevel", "use_regex": false}
+                ]
+            }
+        });
+        assert_eq!(extract_pre_tokenizer_pattern(&seq).as_deref(), Some("xyz"));
+    }
+
+    #[test]
+    fn splits_overlapping_specials_from_mergeable() {
+        let mut mergeable: Vec<Vec<u8>> = (0u16..=255).map(|b| vec![b as u8]).collect();
+        mergeable.push(b"<|endoftext|>".to_vec());
+        mergeable.push(b"<|message_model|>".to_vec());
+        let mut known = HashMap::new();
+        known.insert(256, "<|endoftext|>".to_string());
+        known.insert(257, "<|message_model|>".to_string());
+        let specials = split_overlapping_specials(&mut mergeable, &known)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mergeable.len(), 256);
+        assert_eq!(
+            specials,
+            vec![
+                ("<|endoftext|>".to_string(), 256),
+                ("<|message_model|>".to_string(), 257),
+            ]
+        );
     }
 }

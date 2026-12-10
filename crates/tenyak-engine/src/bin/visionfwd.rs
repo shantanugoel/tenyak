@@ -128,7 +128,7 @@ fn main() {
 
     // ---- the tower's own output, for comparison --------------------------
     let stream = Stream::new().expect("stream");
-    let store = engine.store.clone();
+    let store = engine.store().clone();
     let mut tower = VisionTower::new(&store, &vcfg, 1200).expect("tower");
     let out = tower.encode(&stream, &pixel_values, &grid).expect("encode");
     assert_eq!(out.rows(), merged);

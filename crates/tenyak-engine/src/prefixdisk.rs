@@ -63,7 +63,6 @@ use tenyak_cuda::{memcpy_async, Event, PinnedBuf, Stream, MEMCPY_DEVICE_TO_HOST,
 use crate::forward::Engine;
 use crate::prefix::CachePoint;
 use crate::prefixstore::{Part, Restored};
-use crate::weights::ExpertFormat;
 
 /// Required alignment for `O_DIRECT` buffers, file offsets, and transfer sizes.
 pub const DIRECT_ALIGN: usize = 4096;
@@ -90,7 +89,7 @@ pub const DEFAULT_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const DEFAULT_DISK_BYTES: u64 = 64u64 << 30;
 
 const MAGIC: [u8; 8] = *b"TYPFX001";
-const FORMAT_VERSION: u32 = 1;
+pub(crate) const FORMAT_VERSION: u32 = 2;
 const FIXED_HEADER_LEN: usize = 120;
 const CHECKSUM_FIELD_OFF: usize = 112;
 
@@ -128,7 +127,7 @@ pub(crate) struct DiskPoint {
     pub kind: CachePoint,
     pub mtp_rows: usize,
     pub head_next: Option<u32>,
-    pub ngram_ctx: Vec<u64>,
+    pub point_meta: Vec<u8>,
     pub stamp: u64,
     pub state_offset: u64,
     pub state_len: u64,
@@ -178,7 +177,7 @@ pub(crate) struct SpillPointDesc {
     pub kind: CachePoint,
     pub mtp_rows: usize,
     pub head_next: Option<u32>,
-    pub ngram_ctx: Vec<u64>,
+    pub point_meta: Vec<u8>,
     pub stamp: u64,
     pub extents: Vec<DevSlice>,
 }
@@ -205,7 +204,7 @@ pub(crate) struct DirectPointDesc {
     pub kind: CachePoint,
     pub mtp_rows: usize,
     pub head_next: Option<u32>,
-    pub ngram_ctx: Vec<u64>,
+    pub point_meta: Vec<u8>,
     pub stamp: u64,
     pub pieces: Vec<DevSlice>,
 }
@@ -281,7 +280,7 @@ fn unix_now_secs() -> u64 {
 
 // ------------------------------------------------------------------ pure-Rust SHA-256
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -304,7 +303,7 @@ impl Sha256 {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { state: Self::INIT, buf: [0; 64], buf_len: 0, total_bits: 0 }
     }
 
@@ -340,7 +339,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -364,11 +363,11 @@ impl Sha256 {
         }
     }
 
-    fn update_u64(&mut self, v: u64) {
+    pub(crate) fn update_u64(&mut self, v: u64) {
         self.update(&v.to_le_bytes());
     }
 
-    fn finish(mut self) -> [u8; 32] {
+    pub(crate) fn finish(mut self) -> [u8; 32] {
         let bits = self.total_bits;
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -391,111 +390,9 @@ impl Sha256 {
 }
 
 /// Compute a 256-bit fingerprint identifying the exact model checkpoint,
-/// weight format, KV dtype/layout, MTP head, and DFlash2 drafter state.
-/// Any change in any of these produces a distinct fingerprint so stale disk
-/// entries are never restored across incompatible configurations.
+/// weight format, KV dtype/layout, and active drafter state.
 pub(crate) fn compute_fingerprint(engine: &Engine) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"tenyak-prefix-store-fingerprint-v1\0");
-    h.update_u64(FORMAT_VERSION as u64);
-
-    // 1. Checkpoint config.json raw bytes (if present) + core TextConfig fields.
-    let cfg_path = engine.store.dir.join("config.json");
-    if let Ok(bytes) = fs::read(&cfg_path) {
-        h.update_u64(bytes.len() as u64);
-        h.update(&bytes);
-    } else {
-        h.update_u64(0);
-    }
-    let c = &engine.cfg;
-    for v in [
-        c.hidden_size,
-        c.num_hidden_layers,
-        c.head_dim(),
-        c.num_attention_heads,
-        c.num_key_value_heads,
-        c.linear_num_key_heads,
-        c.linear_num_value_heads,
-        c.linear_key_head_dim,
-        c.linear_value_head_dim,
-        c.vocab_size,
-        c.hc_count,
-        c.hc_lowrank,
-        c.indexer_n_heads.unwrap_or(0),
-        c.indexer_kv_heads,
-        c.indexer_head_dim,
-        c.indexer_compress_ratio,
-        c.indexer_budget,
-        c.num_experts,
-        c.num_experts_per_tok,
-    ] {
-        h.update_u64(v as u64);
-    }
-
-    // 2. Weight shard manifest: basename, file size, raw safetensors header bytes,
-    //    plus first + last 4 KiB of each shard's tensor payload so fine-tunes /
-    //    different checkpoints of the same architecture produce distinct hashes.
-    h.update_u64(engine.store.shards.len() as u64);
-    for sh in &engine.store.shards {
-        let name = sh.path.file_name().map(|s| s.as_bytes()).unwrap_or(b"");
-        h.update_u64(name.len() as u64);
-        h.update(name);
-        h.update_u64(sh.mmap.len() as u64);
-        h.update_u64(sh.header.data_start as u64);
-        let hdr_end = sh.header.data_start.min(sh.mmap.len());
-        h.update(&sh.mmap[..hdr_end]);
-        let payload = &sh.mmap[hdr_end..];
-        let head = payload.len().min(4096);
-        h.update(&payload[..head]);
-        if payload.len() > 4096 {
-            h.update(&payload[payload.len() - 4096..]);
-        }
-    }
-
-    // 3. Weight format per layer (FP8 vs BF16) + n-gram FP8 decode flag.
-    h.update_u64(engine.w.layers.len() as u64);
-    for l in &engine.w.layers {
-        let is_fp8 = matches!(l.moe.format, ExpertFormat::Fp8Block { .. }) as u64;
-        h.update_u64(is_fp8);
-    }
-    let ngram_fp8 = engine.store.ngram.as_ref().is_some_and(|n| n.decode.is_some()) as u64;
-    h.update_u64(ngram_fp8);
-
-    // 4. KV cache format and exact range/snapshot geometry.
-    h.update_u64(engine.state.kv_dtype.code() as u64);
-    h.update_u64(engine.state.kv_row as u64);
-    h.update_u64(engine.store_range_count() as u64);
-    h.update_u64(engine.kv_token_bytes() as u64);
-    h.update_u64(engine.prefix_snapshot_bytes() as u64);
-    if engine.state.slots > 0 {
-        let pieces = engine.prefix_pieces(0);
-        h.update_u64(pieces.len() as u64);
-        for &(_, n) in &pieces {
-            h.update_u64(n as u64);
-        }
-    }
-
-    // 5. Active drafter identity (MTP head weight format or DFlash2 checkpoint identity).
-    match engine.mtp() {
-        Some(m) => {
-            h.update_u64(1);
-            h.update_u64(matches!(m.w.moe.format, ExpertFormat::Fp8Block { .. }) as u64);
-        }
-        None => h.update_u64(0),
-    }
-    match engine.dflash() {
-        Some(df) => {
-            let (file_len, hdr_hash, block, fp8) = df.fingerprint();
-            h.update_u64(1);
-            h.update_u64(file_len);
-            h.update_u64(hdr_hash);
-            h.update_u64(block as u64);
-            h.update_u64(fp8 as u64);
-        }
-        None => h.update_u64(0),
-    }
-
-    h.finish()
+    engine.prefix_fingerprint()
 }
 
 // ------------------------------------------------------------------ strict O_DIRECT I/O
@@ -755,7 +652,7 @@ fn compute_layout(
     calls_len: usize,
     sizes: &[usize],
     snap_bytes: usize,
-    points_meta: &[(usize, CachePoint, usize, Option<u32>, &[u64], u64)],
+    points_meta: &[(usize, CachePoint, usize, Option<u32>, &[u8], u64)],
 ) -> HeaderLayout {
     // Compute exact header byte size up front so payload offsets are fixed before writing.
     let mut hdr_len = FIXED_HEADER_LEN;
@@ -772,9 +669,9 @@ fn compute_layout(
     let state_padded = align_up(snap_bytes, DIRECT_ALIGN);
     let state_nchunks = state_padded.div_ceil(CHECKSUM_CHUNK);
     for p in points_meta {
-        // pos(8)+kind(1)+pad(3)+head_next(4)+mtp_rows(8)+stamp(8)+ngram_len(4)+ngram*8
+        // pos(8)+kind(1)+pad(3)+head_next(4)+mtp_rows(8)+stamp(8)+meta_len(4)+meta_bytes
         // +state_offset(8)+state_len(8)+state_padded(8)+n_chunks(4)+state_nchunks*8
-        hdr_len += 64 + p.4.len() * 8 + state_nchunks * 8;
+        hdr_len += 64 + p.4.len() + state_nchunks * 8;
     }
 
     let header_region_bytes = align_up_u64(hdr_len as u64, DIRECT_ALIGN as u64);
@@ -791,13 +688,13 @@ fn compute_layout(
         cur += padded;
     }
     let mut points = Vec::with_capacity(points_meta.len());
-    for &(pos, kind, mtp_rows, head_next, ngram_ctx, stamp) in points_meta {
+    for &(pos, kind, mtp_rows, head_next, point_meta, stamp) in points_meta {
         points.push(DiskPoint {
             pos,
             kind,
             mtp_rows,
             head_next,
-            ngram_ctx: ngram_ctx.to_vec(),
+            point_meta: point_meta.to_vec(),
             stamp,
             state_offset: cur,
             state_len: snap_bytes as u64,
@@ -870,10 +767,8 @@ fn encode_header(
         out.extend_from_slice(&p.head_next.unwrap_or(u32::MAX).to_le_bytes());
         out.extend_from_slice(&(p.mtp_rows as u64).to_le_bytes());
         out.extend_from_slice(&p.stamp.to_le_bytes());
-        out.extend_from_slice(&(p.ngram_ctx.len() as u32).to_le_bytes());
-        for &x in &p.ngram_ctx {
-            out.extend_from_slice(&x.to_le_bytes());
-        }
+        out.extend_from_slice(&(p.point_meta.len() as u32).to_le_bytes());
+        out.extend_from_slice(&p.point_meta);
         out.extend_from_slice(&p.state_offset.to_le_bytes());
         out.extend_from_slice(&p.state_len.to_le_bytes());
         out.extend_from_slice(&p.state_padded.to_le_bytes());
@@ -1011,11 +906,12 @@ fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<Deco
         let head_next = if hn_raw == u32::MAX { None } else { Some(hn_raw) };
         let mtp_rows = read_u64(hdr, &mut off)? as usize;
         let stamp = read_u64(hdr, &mut off)?;
-        let ngram_len = read_u32(hdr, &mut off)? as usize;
-        let mut ngram_ctx = Vec::with_capacity(ngram_len);
-        for _ in 0..ngram_len {
-            ngram_ctx.push(read_u64(hdr, &mut off)?);
+        let meta_len = read_u32(hdr, &mut off)? as usize;
+        if off + meta_len > hdr.len() {
+            return Err("prefix disk: truncated point metadata".into());
         }
+        let point_meta = hdr[off..off + meta_len].to_vec();
+        off += meta_len;
         let state_offset = read_u64(hdr, &mut off)?;
         let state_len = read_u64(hdr, &mut off)?;
         let state_padded = read_u64(hdr, &mut off)?;
@@ -1041,7 +937,7 @@ fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<Deco
             kind,
             mtp_rows,
             head_next,
-            ngram_ctx,
+            point_meta,
             stamp,
             state_offset,
             state_len,
@@ -1270,10 +1166,10 @@ fn run_extents_job(
 
     let path = entry_file_path(dir, job.uid);
     let created_unix = unix_now_secs();
-    let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u64], u64)> = job
+    let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u8], u64)> = job
         .points
         .iter()
-        .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.ngram_ctx.as_slice(), p.stamp))
+        .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.point_meta.as_slice(), p.stamp))
         .collect();
     let mut layout = compute_layout(
         job.tokens.len(),
@@ -1786,10 +1682,10 @@ impl DiskTier {
         }
         // Check upfront whether the full file fits in the disk budget so we don't
         // waste NVMe writes on an oversized entry.
-        let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u64], u64)> = job
+        let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u8], u64)> = job
             .points
             .iter()
-            .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.ngram_ctx.as_slice(), p.stamp))
+            .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.point_meta.as_slice(), p.stamp))
             .collect();
         let est = compute_layout(
             job.tokens.len(),
@@ -1847,9 +1743,9 @@ impl DiskTier {
         let ranges = engine.store_ranges(slot, len, head_rows);
         let sizes: Vec<usize> = ranges.iter().map(|r| r.1).collect();
         let snap_bytes = engine.prefix_snapshot_bytes();
-        let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u64], u64)> = points
+        let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u8], u64)> = points
             .iter()
-            .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.ngram_ctx.as_slice(), p.stamp))
+            .map(|p| (p.pos, p.kind, p.mtp_rows, p.head_next, p.point_meta.as_slice(), p.stamp))
             .collect();
         let layout = compute_layout(tokens.len(), calls.len(), &sizes, snap_bytes, &pts_meta);
         if layout.total_file_bytes > self.budget_bytes {
@@ -1922,7 +1818,7 @@ impl DiskTier {
                                 (s.ptr + s_off) as *const c_void,
                                 k,
                                 MEMCPY_DEVICE_TO_HOST,
-                                &engine.stream,
+                                &engine.rt.stream,
                             )
                             .map_err(|e| format!("prefix disk: direct D2H: cuda {e}"))?;
                             enqueued = true;
@@ -1935,7 +1831,7 @@ impl DiskTier {
                         }
                     }
                     let ev = Event::new().map_err(|e| format!("prefix disk: event: cuda {e}"))?;
-                    ev.record(&engine.stream)
+                    ev.record(&engine.rt.stream)
                         .map_err(|e| format!("prefix disk: event record: cuda {e}"))?;
                     Ok(ev)
                 })();
@@ -1943,7 +1839,7 @@ impl DiskTier {
                     Ok(ev) => ev,
                     Err(e) => {
                         if enqueued {
-                            let _ = engine.stream.sync();
+                            let _ = engine.rt.stream.sync();
                         }
                         drop(guard);
                         return Err(e);
@@ -1964,7 +1860,7 @@ impl DiskTier {
                     target,
                 }) {
                     if enqueued {
-                        let _ = engine.stream.sync();
+                        let _ = engine.rt.stream.sync();
                     }
                     drop(guard);
                     return Err("prefix disk: writer channel closed".to_string());
@@ -2080,16 +1976,16 @@ impl DiskTier {
             }
         };
         let pt = &disk_e.points[k];
-        let (mtp_rows, head_next, kind, ngram_ctx) = (pt.mtp_rows, pt.head_next, pt.kind, pt.ngram_ctx.clone());
+        let (mtp_rows, head_next, kind, point_meta) = (pt.mtp_rows, pt.head_next, pt.kind, pt.point_meta.clone());
         let head = mtp_rows.min(pos);
-        if pos > engine.state.max_len {
+        if pos > engine.max_len() {
             self.remove_corrupt(uid, &path, false);
             return Err(RestoreError::Corrupt(format!(
                 "prefix disk: entry {uid} pos {pos} exceeds engine max_len {}",
-                engine.state.max_len
+                engine.max_len()
             )));
         }
-        if engine.state.paged {
+        if engine.is_paged() {
             engine.kv_ensure(slot, pos).map_err(RestoreError::Fatal)?;
         }
         let ranges = engine.store_ranges(slot, pos, head);
@@ -2125,7 +2021,7 @@ impl DiskTier {
                 return Err(RestoreError::Corrupt("prefix disk: range length exceeds stored range".into()));
             }
             if skip(part) {
-                engine.stream.sync().map_err(|e| RestoreError::Fatal(format!("prefix disk: sync: cuda {e}")))?;
+                engine.rt.stream.sync().map_err(|e| RestoreError::Fatal(format!("prefix disk: sync: cuda {e}")))?;
                 tenyak_cuda::memset(ptr, 0xFF, n)
                     .map_err(|e| RestoreError::Fatal(format!("prefix disk: poison: cuda {e}")))?;
                 tenyak_cuda::device_sync()
@@ -2259,7 +2155,7 @@ impl DiskTier {
                         // free ring slots.
                         while let Some((g, ev)) = in_flight_h2d.pop_front() {
                             if let Err(e) = ev.sync() {
-                                let _ = engine.stream.sync();
+                                let _ = engine.rt.stream.sync();
                                 first_err = Some(RestoreError::Fatal(format!("prefix disk: H2D sync: cuda {e}")));
                             }
                             drop(g);
@@ -2277,7 +2173,7 @@ impl DiskTier {
                                 unsafe { host_base.add(buf_off) } as *const c_void,
                                 len,
                                 MEMCPY_HOST_TO_DEVICE,
-                                &engine.stream,
+                                &engine.rt.stream,
                             ) {
                                 h2d_err = Some(RestoreError::Fatal(format!("prefix disk: H2D async: cuda {e}")));
                                 break;
@@ -2286,18 +2182,18 @@ impl DiskTier {
                         }
                         if let Some(e) = h2d_err {
                             if h2d_enqueued {
-                                let _ = engine.stream.sync();
+                                let _ = engine.rt.stream.sync();
                             }
                             aborted.store(true, Ordering::Release);
                             first_err = Some(e);
                             drop(guard);
                             continue;
                         }
-                        match Event::new().and_then(|ev| ev.record(&engine.stream).map(|()| ev)) {
+                        match Event::new().and_then(|ev| ev.record(&engine.rt.stream).map(|()| ev)) {
                             Ok(ev) => in_flight_h2d.push_back((guard, ev)),
                             Err(e) => {
                                 if h2d_enqueued {
-                                    let _ = engine.stream.sync();
+                                    let _ = engine.rt.stream.sync();
                                 }
                                 aborted.store(true, Ordering::Release);
                                 first_err = Some(RestoreError::Fatal(format!("prefix disk: H2D event: cuda {e}")));
@@ -2317,7 +2213,7 @@ impl DiskTier {
             // Ensure all H2D copies complete before dropping their PinnedBuf guards.
             while let Some((guard, ev)) = in_flight_h2d.pop_front() {
                 if let Err(e) = ev.sync() {
-                    let _ = engine.stream.sync();
+                    let _ = engine.rt.stream.sync();
                     if first_err.is_none() {
                         first_err = Some(RestoreError::Fatal(format!("prefix disk: H2D final sync: cuda {e}")));
                     }
@@ -2330,7 +2226,7 @@ impl DiskTier {
         drop(fd);
         if let Some(err) = restore_err {
             if matches!(err, RestoreError::Corrupt(_)) {
-                let _ = engine.stream.sync();
+                let _ = engine.rt.stream.sync();
                 self.remove_corrupt(uid, &path, false);
             }
             return Err(err);
@@ -2346,11 +2242,11 @@ impl DiskTier {
         self.stats.hits += 1;
         self.stats.hit_tokens += pos as u64;
 
-        engine.state.seq_len[slot] = pos;
-        engine.state.ngram_ctx[slot] = ngram_ctx;
-        engine.drafter.set_head_rows(slot, mtp_rows);
+        engine.set_seq_len(slot, pos);
+        engine.restore_point_meta(slot, &point_meta);
+        engine.set_head_rows(slot, mtp_rows);
         engine.prefix_cut(slot, pos);
-        engine.mrope_spans[slot].clear();
+        engine.runner.clear_mrope(slot);
 
         Ok(Restored { kind, head_next, calls, from_disk: true })
     }
@@ -2464,8 +2360,8 @@ mod tests {
         let calls = vec![3, 5];
         let sizes = vec![1024usize, 5000, 0];
         let snap_bytes = 6000usize;
-        let ng: [u64; 2] = [111, 222];
-        let pts_meta = vec![(5usize, CachePoint::LiveEnd, 5usize, Some(99u32), ng.as_slice(), 42u64)];
+        let meta = crate::runner::encode_u32_slice(&[111, 222]);
+        let pts_meta = vec![(5usize, CachePoint::LiveEnd, 5usize, Some(99u32), meta.as_slice(), 42u64)];
         let mut layout = compute_layout(tokens.len(), calls.len(), &sizes, snap_bytes, &pts_meta);
         layout.ranges[0].chunk_checksums[0] = 0x1111;
         layout.ranges[1].chunk_checksums[0] = 0x2222;
@@ -2493,7 +2389,7 @@ mod tests {
         assert_eq!(dec.entry.ranges.iter().map(|r| r.exact_len as usize).collect::<Vec<_>>(), sizes);
         assert_eq!(dec.entry.points.len(), 1);
         assert_eq!(dec.entry.points[0].head_next, Some(99));
-        assert_eq!(dec.entry.points[0].ngram_ctx, vec![111, 222]);
+        assert_eq!(crate::runner::decode_u32_slice(&dec.entry.points[0].point_meta), vec![111, 222]);
 
         // Negative control 1: single-bit flip in header fails checksum.
         let mut flipped = encoded.clone();

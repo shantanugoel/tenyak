@@ -242,12 +242,13 @@ fn main() {
 
     let t0 = Instant::now();
     let mut engine = Engine::new(dir, ROW_BUDGET, SLOTS, MAX_LEN, CHUNK.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
-    let dflash = engine.enable_dflash_from_env().expect("dflash");
-    let drafter = if dflash { "DFlash2" } else { "MTP" };
-    let vocab = engine.cfg.vocab_size;
-    let n_layers = engine.cfg.num_hidden_layers;
-    let mut stop_tokens = vec![engine.eos() as u32];
-    stop_tokens.extend(tok.special_token_id("<|im_end|>"));
+    let _dflash = engine.enable_dflash_from_env().expect("dflash");
+    let caps = engine.drafter_caps();
+    let drafter = caps.name;
+    let vocab = engine.unpadded_vocab_size();
+    let n_layers = engine.common_cfg().num_hidden_layers;
+    let mut stop_tokens = vec![engine.eos()];
+    stop_tokens.extend(tok.special_token_id(tok.chat_format().end_of_turn_token()));
     stop_tokens.extend(tok.special_token_id("<|endoftext|>"));
     eprintln!("engine up in {:.1}s", t0.elapsed().as_secs_f64());
     let cx = Ctx { tok: tok.clone(), stats: Arc::new(WorkerStats::new(MAX_LEN)), stop_tokens };
@@ -433,9 +434,9 @@ fn main() {
     }
 
     // ---- speculation: logprobs bit-identical to plain decoding ------------------
-    let can_spec = dflash || engine.mtp().is_some();
+    let can_spec = caps.max_k > 0;
     if !can_spec {
-        println!("(no MTP head and no TENYAK_DFLASH: speculation not checked)");
+        println!("(no speculative drafter and no TENYAK_DFLASH: speculation not checked)");
     } else {
         // different lengths, so the last one also decodes alone (one-sequence
         // speculative steps; the tiny model's multi-sequence planner drafts
@@ -493,7 +494,7 @@ fn main() {
                 plain[2].tokens.iter().filter(|&&t| t == boosted).count()),
         );
         let mut modes: Vec<(String, usize)> = vec![(format!("{drafter} (default k)"), default_spec_k().max(1))];
-        if !dflash {
+        if caps.needs_post_sync {
             modes.push(("MTP k=3".into(), 3));
         }
         for (name, k) in &modes {
@@ -533,8 +534,8 @@ fn run_bench(dir: &Path, tok: Arc<Tokenizer>, lens: &[usize]) {
     let max = lens.iter().copied().max().unwrap_or(2048);
     let row_budget = 2048usize.min(max);
     let engine = Engine::new(dir, row_budget, 1, max + 256, SPEC_MAX_K + 1).expect("engine");
-    let mut stop_tokens = vec![engine.eos() as u32];
-    stop_tokens.extend(tok.special_token_id("<|im_end|>"));
+    let mut stop_tokens = vec![engine.eos()];
+    stop_tokens.extend(tok.special_token_id(tok.chat_format().end_of_turn_token()));
     let essay: Vec<u32> = std::fs::read_to_string("refdata/prompts/essay.ids")
         .map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect())
         .unwrap_or_default();

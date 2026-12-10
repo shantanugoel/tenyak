@@ -349,7 +349,7 @@ struct Snap {
     /// The token the MTP head's last row consumed, when the head was in step.
     head_next: Option<u32>,
     mtp_rows: usize,
-    ngram_ctx: Vec<u64>,
+    point_meta: Vec<u8>,
     /// Per slot: whether that slot's rows `[0, pos)` are the ones this
     /// snapshot was taken against.
     holders: Vec<bool>,
@@ -427,10 +427,10 @@ pub struct PrefixCache {
     /// Declared BEFORE `bufs` so `DiskTier::drop` flushes and joins the
     /// writer thread before the snapshot pool `bufs` are freed.
     store: Option<Store>,
-    /// Bytes of one snapshot segment (256-aligned).
+    /// Bytes of one snapshot segment (256-aligned; 0 when no recurrent snapshot state exists).
     seg: usize,
-    /// The pool: one buffer per segment.
-    bufs: Vec<DeviceBuf>,
+    /// The pool: one buffer per segment (`None` when `seg == 0`).
+    bufs: Vec<Option<DeviceBuf>>,
     /// Segments not in use.
     free: Vec<usize>,
     snaps: Vec<Snap>,
@@ -585,13 +585,19 @@ impl PrefixCache {
     /// (call after the DFlash2 drafter, if any, is enabled: its ring is part
     /// of a snapshot).
     pub fn new(engine: &Engine, cfg: PrefixConfig) -> Result<Self, String> {
-        let seg = engine.prefix_snapshot_bytes().next_multiple_of(256);
-        let slots = engine.state.slots;
+        let raw_snap = engine.prefix_snapshot_bytes();
+        let seg = if raw_snap == 0 { 0 } else { raw_snap.next_multiple_of(256) };
+        let slots = engine.slots();
         let n = cfg.checkpoints * slots;
         let mut bufs = Vec::with_capacity(n);
         for i in 0..n {
-            let b = DeviceBuf::new(seg).map_err(|e| format!("prefix cache: snapshot {i} of {n} ({seg} bytes): cuda {e}"))?;
-            bufs.push(b);
+            if seg == 0 {
+                bufs.push(None);
+            } else {
+                let b = DeviceBuf::new(seg)
+                    .map_err(|e| format!("prefix cache: snapshot {i} of {n} ({seg} bytes): cuda {e}"))?;
+                bufs.push(Some(b));
+            }
         }
         let store = if cfg.store_bytes > 0 || cfg.store_dir.is_some() {
             Some(Store::new(
@@ -655,7 +661,7 @@ impl PrefixCache {
     }
     /// Device bytes of the snapshot pool.
     pub fn device_bytes(&self) -> usize {
-        self.bufs.iter().map(|b| b.bytes()).sum()
+        self.bufs.iter().flatten().map(|b| b.bytes()).sum()
     }
     /// The prefix store's counters and occupancy, when it is on.
     pub fn store_stats(&self) -> Option<StoreStats> {
@@ -743,7 +749,7 @@ impl PrefixCache {
             }
             let held: Vec<usize> = (0..self.snaps.len()).filter(|&i| self.snaps[i].holders[s]).collect();
             let pos: Vec<usize> = held.iter().map(|&i| self.snaps[i].pos).collect();
-            let live = e.valid && !e.busy && !engine.state.in_use[s];
+            let live = e.valid && !e.busy && !engine.is_slot_in_use(s);
             let (lcp, point) = best_resume(&e.tokens, &pos, prompt, limit, live);
             best_lcp = best_lcp.max(lcp);
             let Some((r, which)) = point else { continue };
@@ -799,7 +805,11 @@ impl PrefixCache {
     }
 
     fn free_holder(&self, engine: &Engine, i: usize) -> bool {
-        self.snaps[i].holders.iter().enumerate().any(|(s, &h)| h && !engine.state.in_use[s])
+        self.snaps[i]
+            .holders
+            .iter()
+            .enumerate()
+            .any(|(s, &h)| h && !engine.is_slot_in_use(s))
     }
 
     /// The free slot (of `free`) a new sequence that reuses nothing should
@@ -833,8 +843,8 @@ impl PrefixCache {
         let (lcp, best) = if allow_hit { self.best_point(engine, prompt, limit) } else { (0, None) };
         self.clock += 1;
         self.stats.prompt_tokens += prompt.len() as u64;
-        let slots = engine.state.slots;
-        let free: Vec<usize> = (0..slots).filter(|&s| !engine.state.in_use[s]).collect();
+        let slots = engine.slots();
+        let free: Vec<usize> = (0..slots).filter(|&s| !engine.is_slot_in_use(s)).collect();
         if free.is_empty() {
             return Err("no free sequence slot".into());
         }
@@ -907,7 +917,7 @@ impl PrefixCache {
                     let busy = self.prefer_busy;
                     (0..slots)
                         .filter(|&s| holders[s])
-                        .min_by_key(|&s| (engine.state.in_use[s] != busy, s))
+                        .min_by_key(|&s| (engine.is_slot_in_use(s) != busy, s))
                         .expect("a snapshot has a holder")
                 };
                 // What the slot held past `r` is about to go, whether the
@@ -997,8 +1007,8 @@ impl PrefixCache {
             }
         };
         let store = matches!(point, Point::Store { .. });
-        let from_busy = from != slot && engine.state.in_use[from] && self.entries[from].busy;
-        let head_rows = engine.mtp().map(|m| m.rows[slot]);
+        let from_busy = from != slot && engine.is_slot_in_use(from) && self.entries[from].busy;
+        let head_rows = engine.drafter_caps().needs_post_sync.then(|| engine.head_rows(slot));
         let head = head_next.is_some() && head_rows == Some(r);
         let head_stale = head && head_next != prompt.get(r).copied();
         let splits = if self.record_calls {
@@ -1125,13 +1135,13 @@ impl PrefixCache {
         }
         let e = &self.entries[slot];
         let len = e.tokens.len();
-        if !e.valid || e.busy || e.tainted || len == 0 || engine.state.in_use[slot] || engine.state.seq_len[slot] != len {
+        if !e.valid || e.busy || e.tainted || len == 0 || engine.is_slot_in_use(slot) || engine.seq_len(slot) != len {
             return false;
         }
-        if engine.state.paged && engine.kv_rows(slot) < len {
+        if engine.is_paged() && engine.kv_rows(slot) < len {
             return false;
         }
-        let mtp_rows = engine.drafter.head_rows(slot);
+        let mtp_rows = engine.head_rows(slot);
         let head_rows = mtp_rows.min(len);
         // the live end and its rows must fit without evicting `protect`:
         // checked before anything is taken out of the entry it came from, so
@@ -1154,7 +1164,7 @@ impl PrefixCache {
             kind: CachePoint::LiveEnd,
             mtp_rows,
             head_next,
-            ngram_ctx: engine.state.ngram_ctx[slot].clone(),
+            point_meta: engine.capture_point_meta(slot),
             stamp: clock,
             from: PointSource::Slot(slot),
         };
@@ -1180,9 +1190,13 @@ impl PrefixCache {
                     kind: sn.kind,
                     mtp_rows: sn.mtp_rows,
                     head_next: sn.head_next,
-                    ngram_ctx: sn.ngram_ctx.clone(),
+                    point_meta: sn.point_meta.clone(),
                     stamp: sn.stamp,
-                    from: PointSource::Pool(self.bufs[sn.seg].as_ptr()),
+                    from: PointSource::Pool(
+                        self.bufs[sn.seg]
+                            .as_ref()
+                            .map_or(std::ptr::null_mut(), |b| b.as_ptr()),
+                    ),
                 });
             }
         }
@@ -1241,22 +1255,22 @@ impl PrefixCache {
     fn restore(&mut self, engine: &mut Engine, slot: usize, i: usize) -> Result<(), String> {
         self.snaps[i].stamp = self.clock;
         let (pos, seg) = (self.snaps[i].pos, self.snaps[i].seg);
-        let n_linear = engine.state.n_linear;
+        let skip_rec = engine.prefix_skip_recurrent_pieces();
         match self.fault {
             Fault::SkipRestore => {}
-            Fault::SkipRecurrent => engine.prefix_restore(slot, &self.bufs[seg], 0, n_linear)?,
+            Fault::SkipRecurrent => engine.prefix_restore_opt(slot, self.bufs[seg].as_ref(), 0, skip_rec)?,
             Fault::WrongSnapshot => {
                 let other = self.snaps.iter().find(|s| s.pos != pos && s.holders[slot]).or_else(|| self.snaps.iter().find(|s| s.pos != pos));
                 if let Some(o) = other {
-                    engine.prefix_restore(slot, &self.bufs[o.seg], 0, 0)?;
+                    engine.prefix_restore_opt(slot, self.bufs[o.seg].as_ref(), 0, 0)?;
                 }
             }
-            _ => engine.prefix_restore(slot, &self.bufs[seg], 0, 0)?,
+            _ => engine.prefix_restore_opt(slot, self.bufs[seg].as_ref(), 0, 0)?,
         }
         let s = &self.snaps[i];
-        engine.state.seq_len[slot] = pos;
-        engine.state.ngram_ctx[slot] = s.ngram_ctx.clone();
-        engine.drafter.set_head_rows(slot, s.mtp_rows);
+        engine.set_seq_len(slot, pos);
+        engine.restore_point_meta(slot, &s.point_meta);
+        engine.set_head_rows(slot, s.mtp_rows);
         engine.prefix_cut(slot, pos);
         Ok(())
     }
@@ -1273,7 +1287,7 @@ impl PrefixCache {
     pub(crate) fn take_owed(&mut self, engine: &Engine) {
         for o in std::mem::take(&mut self.owed) {
             let e = &self.entries[o.slot];
-            if e.owner != o.id || e.tainted || engine.state.seq_len[o.slot] != o.pos {
+            if e.owner != o.id || e.tainted || engine.seq_len(o.slot) != o.pos {
                 continue;
             }
             if let Err(err) = self.save(engine, o) {
@@ -1299,17 +1313,17 @@ impl PrefixCache {
                 self.snaps.swap_remove(i).seg
             }
         };
-        if let Err(e) = engine.prefix_save(o.slot, &self.bufs[seg], 0) {
+        if let Err(e) = engine.prefix_save_opt(o.slot, self.bufs[seg].as_ref(), 0) {
             self.free.push(seg);
             return Err(e);
         }
-        let mtp_rows = engine.drafter.head_rows(o.slot);
-        let head_next = o.head_next.filter(|_| engine.drafter.is_mtp() && mtp_rows == o.pos);
+        let mtp_rows = engine.head_rows(o.slot);
+        let head_next = o.head_next.filter(|_| engine.drafter_caps().needs_post_sync && mtp_rows == o.pos);
         let mut holders = vec![false; self.entries.len()];
         holders[o.slot] = true;
         for &(c, id) in &o.also {
             let e = &self.entries[c];
-            if e.owner == id && !e.tainted && engine.state.seq_len[c] >= o.pos {
+            if e.owner == id && !e.tainted && engine.seq_len(c) >= o.pos {
                 holders[c] = true;
             }
         }
@@ -1321,7 +1335,7 @@ impl PrefixCache {
             stamp: self.clock,
             head_next,
             mtp_rows,
-            ngram_ctx: engine.state.ngram_ctx[o.slot].clone(),
+            point_meta: engine.capture_point_meta(o.slot),
             holders,
         });
         let e = &mut self.entries[o.slot];
@@ -1344,12 +1358,12 @@ impl PrefixCache {
             return;
         }
         let tainted = self.entries[slot].tainted;
-        let ok = !tainted && fed.len() == engine.state.seq_len[slot];
+        let ok = !tainted && fed.len() == engine.seq_len(slot);
         if !ok && !tainted {
             eprintln!(
                 "[tenyak] prefix cache: slot {slot} was fed {} tokens but holds {}; not reused",
                 fed.len(),
-                engine.state.seq_len[slot]
+                engine.seq_len(slot)
             );
         }
         if !ok {
@@ -1439,7 +1453,7 @@ impl PrefixCache {
         match self.best_point(engine, prompt, limit).1 {
             None => Vec::new(),
             Some((_, Point::Live(s))) => vec![s],
-            Some((_, Point::Snap(i))) => (0..engine.state.slots).filter(|&s| self.snaps[i].holders[s]).collect(),
+            Some((_, Point::Snap(i))) => (0..engine.slots()).filter(|&s| self.snaps[i].holders[s]).collect(),
             Some((_, Point::Store { .. })) => Vec::new(),
         }
     }
@@ -1473,10 +1487,10 @@ impl PrefixCache {
         let slots = self.entries.len();
 
         // 1. entries-per-slot
-        if slots != engine.state.slots {
+        if slots != engine.slots() {
             return Err(format!(
                 "prefix/entries-per-slot: {slots} entries for {} slots",
-                engine.state.slots
+                engine.slots()
             ));
         }
 
@@ -1561,7 +1575,7 @@ impl PrefixCache {
 
         // 7. busy-is-in-use
         for (s, e) in self.entries.iter().enumerate() {
-            if e.busy && engine.state.in_use.get(s).copied() != Some(true) {
+            if e.busy && (s >= slots || !engine.is_slot_in_use(s)) {
                 return Err(format!(
                     "prefix/busy-is-in-use: slot {s} is marked busy for request {} but the engine slot is free",
                     e.owner
@@ -1571,7 +1585,7 @@ impl PrefixCache {
 
         // 8. valid-is-idle
         for (s, e) in self.entries.iter().enumerate() {
-            if e.valid && engine.state.in_use.get(s).copied() != Some(false) {
+            if e.valid && (s >= slots || engine.is_slot_in_use(s)) {
                 return Err(format!(
                     "prefix/valid-is-idle: slot {s} is marked valid (idle, cached) but the engine slot is in use"
                 ));
@@ -1581,20 +1595,19 @@ impl PrefixCache {
         // 9. valid-length
         for (s, e) in self.entries.iter().enumerate() {
             if e.valid {
-                match engine.state.seq_len.get(s).copied() {
-                    Some(len) if len == e.tokens.len() => {}
-                    Some(len) => {
+                if s < engine.slots() {
+                    let len = engine.seq_len(s);
+                    if len != e.tokens.len() {
                         return Err(format!(
                             "prefix/valid-length: slot {s} is valid with {} tokens but seq_len {len}",
                             e.tokens.len()
                         ));
                     }
-                    None => {
-                        return Err(format!(
-                            "prefix/valid-length: slot {s} is valid with {} tokens but engine has no seq_len entry",
-                            e.tokens.len()
-                        ));
-                    }
+                } else {
+                    return Err(format!(
+                        "prefix/valid-length: slot {s} is valid with {} tokens but engine has no seq_len entry",
+                        e.tokens.len()
+                    ));
                 }
             }
         }
@@ -1644,8 +1657,8 @@ impl PrefixCache {
         match c {
             PrefixCorrupt::EntriesPerSlot => {
                 // the invariant itself: one entry per engine slot
-                if slots != engine.state.slots {
-                    return Err(format!("prefix/entries-per-slot: {slots} entries for {} slots", engine.state.slots));
+                if slots != engine.slots() {
+                    return Err(format!("prefix/entries-per-slot: {slots} entries for {} slots", engine.slots()));
                 }
                 match self.entries.pop() {
                     Some(e) => Ok(PrefixUndo(PrefixUndoInner::EntriesPopped(e))),
@@ -1748,14 +1761,14 @@ impl PrefixCache {
             PrefixCorrupt::BusyIsInUse => {
                 // the invariant itself: a busy entry's engine slot is in use
                 for (s, e) in self.entries.iter().enumerate() {
-                    if e.busy && engine.state.in_use.get(s).copied() != Some(true) {
+                    if e.busy && (s >= engine.slots() || !engine.is_slot_in_use(s)) {
                         return Err(format!("prefix/busy-is-in-use: slot {s} is already busy with a free engine slot"));
                     }
                 }
                 let s = (0..slots)
                     .find(|&s| {
                         let e = &self.entries[s];
-                        !e.valid && !e.busy && engine.state.in_use.get(s).copied() == Some(false)
+                        !e.valid && !e.busy && s < engine.slots() && !engine.is_slot_in_use(s)
                     })
                     .ok_or("prefix/busy-is-in-use: no idle slot with a free entry")?;
                 let e = &mut self.entries[s];
@@ -1767,14 +1780,14 @@ impl PrefixCache {
             PrefixCorrupt::ValidIsIdle => {
                 // the invariant itself: a valid entry's engine slot is idle
                 for (s, e) in self.entries.iter().enumerate() {
-                    if e.valid && engine.state.in_use.get(s).copied() != Some(false) {
+                    if e.valid && (s >= engine.slots() || engine.is_slot_in_use(s)) {
                         return Err(format!("prefix/valid-is-idle: slot {s} is already valid with the engine slot in use"));
                     }
                 }
                 let s = (0..slots)
                     .find(|&s| {
                         let e = &self.entries[s];
-                        e.busy && engine.state.in_use.get(s).copied() == Some(true)
+                        e.busy && s < engine.slots() && engine.is_slot_in_use(s)
                     })
                     .ok_or("prefix/valid-is-idle: no slot is busy and in use")?;
                 let e = &mut self.entries[s];
@@ -1787,7 +1800,7 @@ impl PrefixCache {
             PrefixCorrupt::ValidLength => {
                 // the invariant itself: a valid entry's tokens are the slot's seq_len
                 for (s, e) in self.entries.iter().enumerate() {
-                    if e.valid && engine.state.seq_len.get(s).copied() != Some(e.tokens.len()) {
+                    if e.valid && (s >= engine.slots() || engine.seq_len(s) != e.tokens.len()) {
                         return Err(format!(
                             "prefix/valid-length: slot {s} is already valid with {} tokens",
                             e.tokens.len()
@@ -1797,7 +1810,7 @@ impl PrefixCache {
                 let s = (0..slots)
                     .find(|&s| {
                         let e = &self.entries[s];
-                        e.valid && engine.state.in_use.get(s).copied() == Some(false)
+                        e.valid && s < engine.slots() && !engine.is_slot_in_use(s)
                     })
                     .ok_or("prefix/valid-length: no valid idle slot")?;
                 // one token more than the slot was fed, so valid-length fires
@@ -1930,30 +1943,39 @@ impl PrefixCache {
 }
 
 impl Engine {
-    /// The device pieces a prefix-cache snapshot holds for `slot`, in order:
-    /// the trunk's running state (DeltaNet recurrences first), the MTP head's,
-    /// and the DFlash2 context ring.
+    /// The device pieces a prefix-cache snapshot holds for `slot`.
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
-        let mut v = self.state.pieces(slot);
-        v.extend(self.drafter.prefix_pieces(slot));
-        v
+        self.runner.prefix_pieces(slot)
     }
 
     /// Bytes of one prefix-cache snapshot.
     pub fn prefix_snapshot_bytes(&self) -> usize {
-        self.prefix_pieces(0).iter().map(|p| p.1).sum()
+        self.runner.prefix_snapshot_bytes()
+    }
+
+    /// Architecture-specific number of recurrent pieces to skip for `Fault::SkipRecurrent`.
+    pub fn prefix_skip_recurrent_pieces(&self) -> usize {
+        self.runner.prefix_skip_recurrent_pieces()
     }
 
     /// Copy `slot`'s snapshot pieces into `buf` at `off`.
     pub(crate) fn prefix_save(&self, slot: usize, buf: &DeviceBuf, off: usize) -> Result<(), String> {
+        self.prefix_save_opt(slot, Some(buf), off)
+    }
+
+    pub(crate) fn prefix_save_opt(&self, slot: usize, buf: Option<&DeviceBuf>, off: usize) -> Result<(), String> {
         let pieces = self.prefix_pieces(slot);
         let total: usize = pieces.iter().map(|p| p.1).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let buf = buf.ok_or("prefix_save: missing snapshot buffer")?;
         if buf.bytes() < off + total {
             return Err(format!("snapshot of {total} bytes at {off} does not fit {}", buf.bytes()));
         }
         let mut at = off;
         for (src, n) in pieces {
-            copy_device_to_device(&self.stream, unsafe { buf.as_ptr().add(at) }, src, n)?;
+            copy_device_to_device(&self.rt.stream, unsafe { buf.as_ptr().add(at) }, src, n)?;
             at += n;
         }
         Ok(())
@@ -1961,9 +1983,14 @@ impl Engine {
 
     /// Copy a snapshot from `buf` at `off` back over `slot`, except its first
     /// `skip` pieces (a negative control).
-    pub(crate) fn prefix_restore(&self, slot: usize, buf: &DeviceBuf, off: usize, skip: usize) -> Result<(), String> {
+    pub(crate) fn prefix_restore_opt(&self, slot: usize, buf: Option<&DeviceBuf>, off: usize, skip: usize) -> Result<(), String> {
         let armed = self.check_restore_fault();
         let pieces = self.prefix_pieces(slot);
+        let total_bytes: usize = pieces.iter().map(|p| p.1).sum();
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        let buf = buf.ok_or("prefix_restore: missing snapshot buffer")?;
         let total = pieces.len().saturating_sub(skip);
         if armed == Some(0) {
             return Err(format!("prefix restore: injected failure after 0 of {total} pieces"));
@@ -1972,7 +1999,7 @@ impl Engine {
         let mut k = 0usize;
         for (i, (dst, n)) in pieces.into_iter().enumerate() {
             if i >= skip {
-                copy_device_to_device(&self.stream, dst, unsafe { buf.as_ptr().add(at) }, n)?;
+                copy_device_to_device(&self.rt.stream, dst, unsafe { buf.as_ptr().add(at) }, n)?;
                 k += 1;
                 if armed.is_some_and(|after| k >= after) {
                     return Err(format!("prefix restore: injected failure after {k} of {total} pieces"));
@@ -1987,48 +2014,44 @@ impl Engine {
     }
 
     /// Verification only: inject a failure into [`Engine::copy_prefix`] /
-    /// `copy_prefix_parts`.  Resets the call counter; `Nth { call: 0, .. }`
-    /// never fires and is mapped to `None`.
+    /// `copy_prefix_parts`.
     #[doc(hidden)]
     pub fn set_copy_fault(&self, f: CopyFault) {
         let f = match f {
             CopyFault::Nth { call: 0, .. } => CopyFault::None,
             other => other,
         };
-        self.copy_fault.set(f);
-        self.copy_fault_calls.set(0);
+        self.rt.copy_fault.set(f);
+        self.rt.copy_fault_calls.set(0);
     }
 
     /// Verification only: inject a failure into [`Engine::prefix_restore`].
-    /// Resets the call counter; `Nth { call: 0, .. }` never fires and is
-    /// mapped to `None`.
     #[doc(hidden)]
     pub fn set_restore_fault(&self, f: RestoreFault) {
         let f = match f {
             RestoreFault::Nth { call: 0, .. } => RestoreFault::None,
             other => other,
         };
-        self.restore_fault.set(f);
-        self.restore_fault_calls.set(0);
+        self.rt.restore_fault.set(f);
+        self.rt.restore_fault_calls.set(0);
     }
 
     /// Verification only: number of snapshot pieces [`Engine::prefix_pieces`]
-    /// returns.  The count depends on the engine's layers and the MTP head,
-    /// never on the slot (every per-slot piece is one range).
+    /// returns.
     #[doc(hidden)]
     pub fn prefix_piece_count(&self) -> usize {
         self.prefix_pieces(0).len()
     }
 
     fn check_copy_fault(&self) -> Option<usize> {
-        match self.copy_fault.get() {
+        match self.rt.copy_fault.get() {
             CopyFault::None => None,
             CopyFault::Always { after } => Some(after),
             CopyFault::Nth { call, after } => {
-                let n = self.copy_fault_calls.get().saturating_add(1);
-                self.copy_fault_calls.set(n);
+                let n = self.rt.copy_fault_calls.get().saturating_add(1);
+                self.rt.copy_fault_calls.set(n);
                 if n == call {
-                    self.copy_fault.set(CopyFault::None);
+                    self.rt.copy_fault.set(CopyFault::None);
                     Some(after)
                 } else {
                     None
@@ -2038,14 +2061,14 @@ impl Engine {
     }
 
     fn check_restore_fault(&self) -> Option<usize> {
-        match self.restore_fault.get() {
+        match self.rt.restore_fault.get() {
             RestoreFault::None => None,
             RestoreFault::Always { after } => Some(after),
             RestoreFault::Nth { call, after } => {
-                let n = self.restore_fault_calls.get().saturating_add(1);
-                self.restore_fault_calls.set(n);
+                let n = self.rt.restore_fault_calls.get().saturating_add(1);
+                self.rt.restore_fault_calls.set(n);
                 if n == call {
-                    self.restore_fault.set(RestoreFault::None);
+                    self.rt.restore_fault.set(RestoreFault::None);
                     Some(after)
                 } else {
                     None
@@ -2056,57 +2079,33 @@ impl Engine {
 
     /// The host-side bookkeeping of cutting `slot` back to `pos`.
     pub(crate) fn prefix_cut(&mut self, slot: usize, pos: usize) {
-        self.mrope_spans[slot].retain(|sp| sp.end <= pos);
-        self.last_rows[slot] = 0;
+        self.runner.retain_mrope(slot, pos);
+        self.rt.last_rows[slot] = 0;
     }
 
-    /// Copy the positional state of `src`'s first `r` positions into `dst`:
-    /// the KV rows `[0, r)` of every QSA layer, the pooled indexer keys of the
-    /// `r / ratio` complete groups, and the MTP head's KV rows and pooled
-    /// keys for its first `head_rows` rows (`head_rows <= r`; the head's
-    /// count, see [`crate::mtp::MtpHead::rows`]).  With a snapshot taken in
-    /// `src` at `r` restored over `dst` (or [`Engine::copy_running`] when
-    /// `src` is at exactly `r`), `dst` then holds `src`'s state at `r` bit for
-    /// bit.  `src` may be busy: its rows below its committed length do not
-    /// change while it decodes.  The copies go on the engine's stream, so
-    /// they are ordered with every forward.  `dst` drops any image
-    /// positions (the caller resumes at or before the first image row).
-    ///
-    /// This and [`Engine::copy_running`] are what the prefix cache does on a
-    /// hit in another slot, and what forking a prefilled sequence into more
-    /// slots needs ([`Engine::fork_sequence`]).
     pub fn copy_prefix(&mut self, src: usize, dst: usize, r: usize, head_rows: usize) -> Result<(), String> {
         self.copy_prefix_parts(src, dst, r, head_rows, RowCopy { kv: true, idx: true, head: true })
     }
 
-    /// [`Engine::copy_prefix`] of only the parts `what` selects; the others
-    /// are filled with NaN in `dst` (negative controls).
     pub(crate) fn copy_prefix_parts(&mut self, src: usize, dst: usize, r: usize, head_rows: usize, what: RowCopy) -> Result<(), String> {
-        let slots = self.state.slots;
+        let slots = self.slots();
+        let max_len = self.max_len();
         if src >= slots || dst >= slots || src == dst {
             return Err(format!("copy_prefix: slots {src} -> {dst} of {slots}"));
         }
-        if r > self.state.max_len || head_rows > r {
-            return Err(format!("copy_prefix: {r} rows ({head_rows} head rows) of max_len {}", self.state.max_len));
+        if r > max_len || head_rows > r {
+            return Err(format!("copy_prefix: {r} rows ({head_rows} head rows) of max_len {max_len}"));
         }
-        // a pooled KV cache: the rows must be backed on both sides
-        if self.state.paged {
+        if self.is_paged() {
             if self.kv_rows(src) < r {
                 return Err(format!("copy_prefix: slot {src} has only {} of {r} rows backed", self.kv_rows(src)));
             }
             self.kv_ensure(dst, r)?;
         }
-        let mut ranges: Vec<(*mut c_void, *mut c_void, usize, bool)> = Vec::new();
-        let kv = self.state.positional(src, r, false).into_iter().zip(self.state.positional(dst, r, false));
-        ranges.extend(kv.map(|(s, d)| (d.0, s.0, s.1, what.kv)));
-        let idx = self.state.pooled_keys(src, r).into_iter().zip(self.state.pooled_keys(dst, r));
-        ranges.extend(idx.map(|(s, d)| (d.0, s.0, s.1, what.idx)));
-        if let Some(bank) = self.drafter.qsa_bank() {
-            let h = bank.positional(src, head_rows, true, true).into_iter().zip(bank.positional(dst, head_rows, true, true));
-            ranges.extend(h.map(|(s, d)| (d.0, s.0, s.1, what.head)));
-        }
+        let ranges = self
+            .runner
+            .prefix_copy_ranges(src, dst, r, head_rows, what.kv, what.idx, what.head);
         let armed = self.check_copy_fault();
-        // only the injected path needs the count: an unset knob costs one `Cell` read
         let total = if armed.is_some() { ranges.iter().filter(|r| r.2 > 0).count() } else { 0 };
         if armed == Some(0) {
             return Err(format!("copy_prefix: injected failure after 0 of {total} ranges"));
@@ -2117,9 +2116,9 @@ impl Engine {
                 continue;
             }
             if copy {
-                copy_device_to_device(&self.stream, d, s, n)?;
+                copy_device_to_device(&self.rt.stream, d, s, n)?;
             } else {
-                self.stream.sync().map_err(|e| format!("copy_prefix: sync: cuda {e}"))?;
+                self.rt.stream.sync().map_err(|e| format!("copy_prefix: sync: cuda {e}"))?;
                 tenyak_cuda::memset(d, 0xFF, n).map_err(|e| format!("copy_prefix: poison: cuda {e}"))?;
                 tenyak_cuda::device_sync().map_err(|e| format!("copy_prefix: sync: cuda {e}"))?;
             }
@@ -2131,74 +2130,52 @@ impl Engine {
         if armed.is_some() {
             return Err(format!("copy_prefix: injected failure after {k} of {total} ranges"));
         }
-        self.mrope_spans[dst].clear();
-        self.last_rows[dst] = 0;
+        self.runner.clear_mrope(dst);
+        self.rt.last_rows[dst] = 0;
         Ok(())
     }
 
-    /// Copy `src`'s running state (everything a prefix-cache snapshot holds:
-    /// the DeltaNet and conv states, PLE conv, indexer tails and counters,
-    /// the MTP head's bookkeeping, the DFlash2 ring) and its host-side length,
-    /// n-gram context and head row count into `dst`.  With
-    /// [`Engine::copy_prefix`] of `src`'s whole length, `dst` continues
-    /// exactly where `src` is.
     pub fn copy_running(&mut self, src: usize, dst: usize) -> Result<(), String> {
-        let slots = self.state.slots;
+        let slots = self.slots();
         if src >= slots || dst >= slots || src == dst {
             return Err(format!("copy_running: slots {src} -> {dst} of {slots}"));
         }
         for ((s, n), (d, _)) in self.prefix_pieces(src).into_iter().zip(self.prefix_pieces(dst)) {
-            copy_device_to_device(&self.stream, d, s, n)?;
+            if n > 0 {
+                copy_device_to_device(&self.rt.stream, d, s, n)?;
+            }
         }
-        self.state.seq_len[dst] = self.state.seq_len[src];
-        self.state.ngram_ctx[dst] = self.state.ngram_ctx[src].clone();
-        self.drafter.copy_slot_meta(src, dst);
+        let len = self.seq_len(src);
+        let meta = self.capture_point_meta(src);
+        self.set_seq_len(dst, len);
+        self.restore_point_meta(dst, &meta);
+        self.runner.copy_slot_meta(src, dst);
         Ok(())
     }
 
-    /// Start a sequence in the free slot `dst` that is a copy of the sequence
-    /// in `src` as it stands (between two steps): `n > 1` prefills a prompt
-    /// once and forks it.  The MTP head is in step in `dst` exactly when it is
-    /// in `src`; a head fill `src` still owes for its last call is owed by
-    /// `dst` too.  A sequence with images is refused (their rotary rows live
-    /// in a per-slot pool).
     pub fn fork_sequence(&mut self, src: usize, dst: usize) -> Result<(), String> {
-        if !self.state.in_use.get(src).copied().unwrap_or(false) {
+        if src >= self.slots() || !self.is_slot_in_use(src) {
             return Err(format!("fork_sequence: slot {src} holds no sequence"));
         }
-        if !self.mrope_spans[src].is_empty() {
+        if self.runner.has_mrope(src) {
             return Err("fork_sequence: the sequence has images".into());
         }
         self.claim_sequence(dst, SlotReset::Keep)?;
-        let len = self.state.seq_len[src];
-        let head = self.drafter.head_rows(src).min(len);
+        let len = self.seq_len(src);
+        let head = self.head_rows(src).min(len);
         let r = self.copy_prefix(src, dst, len, head).and_then(|_| self.copy_running(src, dst));
         if r.is_err() {
             self.free_sequence(dst);
         }
-        // a head fill `src` owes reads the last forward's rows of `src`
-        self.last_rows[dst] = self.last_rows[src];
-        self.last_off[dst] = self.last_off[src];
+        self.rt.last_rows[dst] = self.rt.last_rows[src];
+        self.rt.last_off[dst] = self.rt.last_off[src];
         r
     }
 
-    /// Verification: FNV-1a hashes of `slot`'s state, `(part, hash)`: the
-    /// trunk's KV rows and pooled keys below its length, the MTP head's
-    /// below its row count, and the running pieces.  Two slots that should
-    /// hold the same state must agree on every part.  Synchronises.
     pub fn slot_digest(&self, slot: usize) -> Result<Vec<(&'static str, u64)>, String> {
-        let len = self.state.seq_len[slot];
-        let mut parts: Vec<(&'static str, Vec<(*mut c_void, usize)>)> = vec![
-            ("trunk kv", self.state.positional(slot, len, false)),
-            ("trunk pooled keys", self.state.pooled_keys(slot, len)),
-        ];
-        if let Some(bank) = self.drafter.qsa_bank() {
-            let h = self.drafter.head_rows(slot).min(len);
-            parts.push(("head kv", bank.positional(slot, h, true, false)));
-            parts.push(("head pooled keys", bank.positional(slot, h, false, true)));
-        }
-        parts.push(("running", self.prefix_pieces(slot)));
-        self.stream.sync().map_err(|e| format!("slot_digest: sync: cuda {e}"))?;
+        let len = self.seq_len(slot);
+        let parts = self.runner.prefix_digest_parts(slot, len);
+        self.rt.stream.sync().map_err(|e| format!("slot_digest: sync: cuda {e}"))?;
         let mut out = Vec::new();
         let mut host: Vec<u8> = Vec::new();
         for (name, ranges) in parts {

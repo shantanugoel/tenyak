@@ -15,7 +15,11 @@ use std::time::Instant;
 
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks};
-use tenyak_tokenizer::Tokenizer;
+use tenyak_tokenizer::vocab::{
+    CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT, CONTENT_TEXT, CONTENT_THINKING,
+    CONTENT_TOOL_ERROR, END_MESSAGE, MESSAGE_MODEL, THINK_C, THINK_O, TOOL_CALL_O,
+};
+use tenyak_tokenizer::{ChatFormat, Tokenizer};
 
 use crate::grammar::{apply_mask, Constraint};
 use crate::logprobs::{row_logprobs, rows_logprobs_bf16, LogprobsMode, Scratch as LogprobScratch, TokenLogprob};
@@ -291,20 +295,21 @@ pub struct GenerateRequest {
     pub sampling: SamplingParams,
     pub seed: Option<u64>,
     pub stops: StopSpec,
-    /// Token ids that end the response (`<|im_end|>`, the config's EOS, …).
+    /// Token ids that end the response (`<|im_end|>`, `<|content_model_end_sampling|>`,
+    /// the config's EOS, …).
     pub stop_tokens: Vec<u32>,
-    /// `<think>` / `</think>`, when the tokenizer has them.
-    pub think_open: Option<u32>,
-    pub think_close: Option<u32>,
+    /// Enable chat-format token routing (`<think>`, `<|message_model|>`,
+    /// tool-call buffering) in [`ServeHooks`].  False for raw completions.
+    pub chat_stream: bool,
     /// The generation prompt left a `<think>` block open, so the response
-    /// starts in its reasoning.
+    /// starts in its reasoning (Qwen4 when thinking is enabled).
     pub starts_in_reasoning: bool,
-    /// `<tool_call>`, when the request offered tools: content from it on is
-    /// held back from the stream and parsed as tool calls at the end.
-    pub tool_call_open: Option<u32>,
+    /// Whether the request offered tools (for Qwen4 `<tool_call>` buffering).
+    pub parse_tools: bool,
     /// The grammar the response must follow (`response_format`, enforced
-    /// `tool_choice`, strict tools), compiled and at its start.  It applies
-    /// from the first token outside the reasoning block.
+    /// `tool_choice`, strict tools), compiled and at its start.  For Qwen4 it
+    /// applies from the first token outside the reasoning block; for Inkling2
+    /// it applies from token 0.
     pub grammar: Option<llguidance::Matcher>,
     /// Where the events go.
     pub events: Sender<GenEvent>,
@@ -340,10 +345,9 @@ impl GenerateRequest {
             seed: None,
             stops: StopSpec::default(),
             stop_tokens: Vec::new(),
-            think_open: None,
-            think_close: None,
+            chat_stream: false,
             starts_in_reasoning: false,
-            tool_call_open: None,
+            parse_tools: false,
             grammar: None,
             events,
             arrived: Instant::now(),
@@ -355,17 +359,135 @@ impl GenerateRequest {
     }
 }
 
+/// Message phase while streaming an Inkling2 assistant turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InklingPhase {
+    Idle,
+    InHeader,
+    InThinking,
+    InText,
+    InToolJson,
+}
+
+/// Per-format streaming state machine for assistant responses.
+enum ChatStreamState {
+    Plain,
+    Qwen4 {
+        think_open: Option<u32>,
+        think_close: Option<u32>,
+        tool_call_open: Option<u32>,
+        in_reasoning: bool,
+        in_tool_call: bool,
+    },
+    Inkling2 {
+        message_model: u32,
+        content_thinking: u32,
+        content_text: u32,
+        content_tool_error: u32,
+        content_invoke_tool_text: u32,
+        content_invoke_tool_json: u32,
+        end_message: u32,
+        parse_tools: bool,
+        phase: InklingPhase,
+    },
+}
+
+impl ChatStreamState {
+    fn new(tok: &Tokenizer, chat_stream: bool, starts_in_reasoning: bool, parse_tools: bool) -> Self {
+        if !chat_stream {
+            return ChatStreamState::Plain;
+        }
+        match tok.chat_format() {
+            ChatFormat::Qwen4 => {
+                let think_open = tok.special_token_id(THINK_O);
+                let think_close = tok.special_token_id(THINK_C);
+                let tool_call_open = if parse_tools {
+                    tok.special_token_id(TOOL_CALL_O)
+                } else {
+                    None
+                };
+                ChatStreamState::Qwen4 {
+                    think_open,
+                    think_close,
+                    tool_call_open,
+                    // The chat template opens the reasoning block itself when thinking
+                    // is on, so generation starts inside it; with thinking off it
+                    // writes an empty, closed block and generation starts in content.
+                    in_reasoning: starts_in_reasoning && think_close.is_some(),
+                    in_tool_call: false,
+                }
+            }
+            ChatFormat::Inkling2 => {
+                let sp = |name: &str| tok.special_token_id(name);
+                match (
+                    sp(MESSAGE_MODEL),
+                    sp(CONTENT_THINKING),
+                    sp(CONTENT_TEXT),
+                    sp(CONTENT_TOOL_ERROR),
+                    sp(CONTENT_INVOKE_TOOL_TEXT),
+                    sp(CONTENT_INVOKE_TOOL_JSON),
+                    sp(END_MESSAGE),
+                ) {
+                    (
+                        Some(message_model),
+                        Some(content_thinking),
+                        Some(content_text),
+                        Some(content_tool_error),
+                        Some(content_invoke_tool_text),
+                        Some(content_invoke_tool_json),
+                        Some(end_message),
+                    ) => ChatStreamState::Inkling2 {
+                        message_model,
+                        content_thinking,
+                        content_text,
+                        content_tool_error,
+                        content_invoke_tool_text,
+                        content_invoke_tool_json,
+                        end_message,
+                        parse_tools,
+                        phase: InklingPhase::Idle,
+                    },
+                    _ => ChatStreamState::Plain,
+                }
+            }
+        }
+    }
+
+    fn in_reasoning(&self) -> bool {
+        match self {
+            ChatStreamState::Plain => false,
+            ChatStreamState::Qwen4 { in_reasoning, .. } => *in_reasoning,
+            ChatStreamState::Inkling2 { phase, .. } => *phase == InklingPhase::InThinking,
+        }
+    }
+
+    fn in_tool_call(&self) -> bool {
+        match self {
+            ChatStreamState::Plain => false,
+            ChatStreamState::Qwen4 { in_tool_call, .. } => *in_tool_call,
+            ChatStreamState::Inkling2 { phase, .. } => *phase == InklingPhase::InToolJson,
+        }
+    }
+
+    /// Whether the grammar mask applies to the next token.
+    ///
+    /// Qwen4's grammar starts after `</think>`; Inkling2's grammar includes
+    /// the optional thinking blocks and stays active from token 0.
+    fn grammar_active(&self) -> bool {
+        match self {
+            ChatStreamState::Qwen4 { in_reasoning, .. } => !*in_reasoning,
+            ChatStreamState::Plain | ChatStreamState::Inkling2 { .. } => true,
+        }
+    }
+}
+
 /// The per-request hooks the scheduler calls.
 pub struct ServeHooks {
     sampler: Sampler,
     history: TokenHistory,
     decoder: StreamDecoder,
     stop_tokens: Vec<u32>,
-    think_open: Option<u32>,
-    think_close: Option<u32>,
-    in_reasoning: bool,
-    tool_call_open: Option<u32>,
-    in_tool_call: bool,
+    stream_state: ChatStreamState,
     tool_text: String,
     /// The request's grammar, when it has one (see [`crate::grammar`]).
     constraint: Option<Constraint>,
@@ -437,19 +559,18 @@ impl ServeHooks {
         // A prompt's own tokens are penalised too, which is what the OpenAI
         // presence and frequency penalties mean.
         let history = TokenHistory::with_tokens(&req.tokens);
+        let stream_state = ChatStreamState::new(
+            &tok,
+            req.chat_stream,
+            req.starts_in_reasoning,
+            req.parse_tools,
+        );
         ServeHooks {
             sampler: Sampler::new(req.sampling, req.seed.map(|s| s.wrapping_add(index as u64))),
             history,
             decoder: StreamDecoder::new(tok, req.stops.clone()),
             stop_tokens: req.stop_tokens.clone(),
-            think_open: req.think_open,
-            think_close: req.think_close,
-            // The chat template opens the reasoning block itself when thinking
-            // is on, so generation starts inside it; with thinking off it
-            // writes an empty, closed block and generation starts in content.
-            in_reasoning: req.starts_in_reasoning && req.think_close.is_some(),
-            tool_call_open: req.tool_call_open,
-            in_tool_call: false,
+            stream_state,
             tool_text: String::new(),
             constraint: None,
             min_tokens: req.min_tokens,
@@ -516,10 +637,47 @@ impl ServeHooks {
         self
     }
 
-    /// Whether the grammar applies to the next token: there is one, and the
-    /// response is past its reasoning.
+    /// Whether the grammar applies to the next token.
     fn constrained(&self) -> bool {
-        self.constraint.is_some() && !self.in_reasoning
+        self.constraint.is_some() && self.stream_state.grammar_active()
+    }
+
+    /// Record and emit a text/reasoning/tool delta according to the current stream phase.
+    /// Returns `true` if the event receiver hung up (request cancelled).
+    fn emit_delta(&mut self, delta: String, token: u32) -> bool {
+        if delta.is_empty() {
+            return false;
+        }
+        if self.stream_state.in_tool_call() {
+            self.content.push_str(&delta);
+            self.tool_text.push_str(&delta);
+            return false;
+        }
+        let (content, reasoning) = if self.stream_state.in_reasoning() {
+            self.reasoning.push_str(&delta);
+            (String::new(), delta)
+        } else {
+            self.content.push_str(&delta);
+            (delta, String::new())
+        };
+        if self
+            .events
+            .send(GenEvent::Token {
+                index: self.index,
+                token,
+                content,
+                reasoning,
+                logprobs: std::mem::take(&mut self.lp_pending),
+            })
+            .is_err()
+        {
+            // The client is gone: stop burning GPU on it.
+            self.finish = Some(Finish::Cancelled);
+            self.done_sent = true;
+            self.account(Instant::now());
+            return true;
+        }
+        false
     }
 
     fn metrics(&self) -> &Metrics {
@@ -590,11 +748,11 @@ impl ServeHooks {
         let tail = self.decoder.take_tail();
         let (mut held_content, mut held_reasoning) = (String::new(), String::new());
         if !tail.is_empty() {
-            if self.in_reasoning {
+            if self.stream_state.in_reasoning() {
                 self.reasoning.push_str(&tail);
                 held_reasoning = tail;
             } else {
-                if self.in_tool_call {
+                if self.stream_state.in_tool_call() {
                     self.tool_text.push_str(&tail);
                 } else {
                     held_content.push_str(&tail);
@@ -726,48 +884,84 @@ impl RequestHooks for ServeHooks {
             self.finish = Some(Finish::Stop);
             return true;
         }
-        if Some(token) == self.think_close {
-            self.in_reasoning = false;
-            return false;
-        }
-        if Some(token) == self.think_open {
-            self.in_reasoning = true;
-            return false;
-        }
-        if !self.in_reasoning && Some(token) == self.tool_call_open {
-            self.in_tool_call = true;
+        match &mut self.stream_state {
+            ChatStreamState::Plain => {}
+            ChatStreamState::Qwen4 {
+                think_open,
+                think_close,
+                tool_call_open,
+                in_reasoning,
+                in_tool_call,
+            } => {
+                if Some(token) == *think_close {
+                    *in_reasoning = false;
+                    return false;
+                }
+                if Some(token) == *think_open {
+                    *in_reasoning = true;
+                    return false;
+                }
+                if !*in_reasoning && Some(token) == *tool_call_open {
+                    *in_tool_call = true;
+                }
+            }
+            ChatStreamState::Inkling2 {
+                message_model,
+                content_thinking,
+                content_text,
+                content_tool_error,
+                content_invoke_tool_text,
+                content_invoke_tool_json,
+                end_message,
+                parse_tools,
+                phase,
+            } => {
+                let (mm, ct, cx, ce, ctt, ctj, em, pt) = (
+                    *message_model,
+                    *content_thinking,
+                    *content_text,
+                    *content_tool_error,
+                    *content_invoke_tool_text,
+                    *content_invoke_tool_json,
+                    *end_message,
+                    *parse_tools,
+                );
+                let next_phase = if token == mm {
+                    Some(InklingPhase::InHeader)
+                } else if token == ct {
+                    Some(InklingPhase::InThinking)
+                } else if token == cx || token == ce || token == ctt {
+                    Some(InklingPhase::InText)
+                } else if token == ctj {
+                    Some(if pt {
+                        InklingPhase::InToolJson
+                    } else {
+                        InklingPhase::InText
+                    })
+                } else if token == em {
+                    Some(InklingPhase::Idle)
+                } else {
+                    None
+                };
+                if let Some(next) = next_phase {
+                    let tail = self.decoder.flush_segment();
+                    if self.emit_delta(tail, token) {
+                        return true;
+                    }
+                    if let ChatStreamState::Inkling2 { phase, .. } = &mut self.stream_state {
+                        *phase = next;
+                    }
+                    return false;
+                }
+                if matches!(phase, InklingPhase::Idle | InklingPhase::InHeader) {
+                    return false;
+                }
+            }
         }
 
         let (delta, hit) = self.decoder.push(token);
-        if !delta.is_empty() {
-            let (content, reasoning) = if self.in_reasoning {
-                self.reasoning.push_str(&delta);
-                (String::new(), delta)
-            } else if self.in_tool_call {
-                self.content.push_str(&delta);
-                self.tool_text.push_str(&delta);
-                (String::new(), String::new())
-            } else {
-                self.content.push_str(&delta);
-                (delta, String::new())
-            };
-            if self
-                .events
-                .send(GenEvent::Token {
-                    index: self.index,
-                    token,
-                    content,
-                    reasoning,
-                    logprobs: std::mem::take(&mut self.lp_pending),
-                })
-                .is_err()
-            {
-                // The client is gone: stop burning GPU on it.
-                self.finish = Some(Finish::Cancelled);
-                self.done_sent = true;
-                self.account(Instant::now());
-                return true;
-            }
+        if self.emit_delta(delta, token) {
+            return true;
         }
         if hit.is_some() {
             self.finish = Some(Finish::Stop);
@@ -855,4 +1049,283 @@ impl RequestHooks for ServeHooks {
 fn grammar_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *T.get_or_init(|| std::env::var("TENYAK_GRAMMAR_TRACE").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::grammar::{build_lark, Grammars, Spec, ToolChoice, ToolTokens};
+    use crate::sampler::SamplingParams;
+
+    fn load_tok(rel: &str, check: &str) -> Option<Arc<Tokenizer>> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        dir.join(check).exists().then(|| Arc::new(Tokenizer::load(&dir).expect("tokenizer")))
+    }
+
+    fn drive(
+        tok: Arc<Tokenizer>,
+        tokens: &[u32],
+        chat_stream: bool,
+        starts_in_reasoning: bool,
+        parse_tools: bool,
+        stop_tokens: Vec<u32>,
+        grammar: Option<llguidance::Matcher>,
+    ) -> (Vec<(String, String)>, GenEvent) {
+        let (tx, rx) = channel();
+        let mut req = GenerateRequest::basic(vec![1, 2], 128, SamplingParams::greedy(), tx);
+        req.chat_stream = chat_stream;
+        req.starts_in_reasoning = starts_in_reasoning;
+        req.parse_tools = parse_tools;
+        req.stop_tokens = stop_tokens;
+        let mut hooks = ServeHooks::new(tok, &req, Arc::new(WorkerStats::new(128)), Arc::default())
+            .with_grammar(grammar);
+        let mut deltas = Vec::new();
+        for &t in tokens {
+            let stop = hooks.on_token(t);
+            while let Ok(ev) = rx.try_recv() {
+                if let GenEvent::Token { content, reasoning, .. } = ev {
+                    deltas.push((content, reasoning));
+                }
+            }
+            if stop {
+                break;
+            }
+        }
+        hooks.on_finish(tokens, FinishReason::Eos);
+        let done = loop {
+            match rx.recv().expect("GenEvent::Done") {
+                ev @ GenEvent::Done { .. } => break ev,
+                GenEvent::Token { content, reasoning, .. } => deltas.push((content, reasoning)),
+                GenEvent::Prompt { .. } => {}
+                GenEvent::Failed { message } => panic!("unexpected failure: {message}"),
+            }
+        };
+        (deltas, done)
+    }
+
+    #[test]
+    fn inkling2_streaming_routes_thinking_text_tool_calls_and_keeps_grammar_synced() {
+        let Some(tok) = load_tok("../../models/inkling-2-mini", "tokenizer.json") else {
+            return;
+        };
+        let eos = tok.special_token_id(ChatFormat::Inkling2.end_of_turn_token()).unwrap();
+
+        // 1. Multiple thinking blocks + text + end_sampling.
+        let seq = tok.encode(
+            "<|message_model|><|content_thinking|>step 1<|end_message|>\
+             <|message_model|><|content_thinking|>step 2<|end_message|>\
+             <|message_model|><|content_text|>Hello world!<|end_message|>\
+             <|content_model_end_sampling|>",
+        );
+        let (deltas, done) = drive(tok.clone(), &seq, true, false, false, vec![eos], None);
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(streamed_reasoning, "step 1step 2");
+        assert_eq!(streamed_content, "Hello world!");
+        assert!(deltas.iter().all(|(c, r)| c.is_empty() || r.is_empty()));
+        let GenEvent::Done { finish, content, reasoning, tool_text, .. } = done else {
+            panic!("expected Done");
+        };
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(content, "Hello world!");
+        assert_eq!(reasoning, "step 1step 2");
+        assert!(tool_text.is_empty());
+
+        // 2. Thinking + tool call: header name ignored, JSON buffered in tool_text.
+        let tc_seq = tok.encode(
+            "<|message_model|><|content_thinking|>check weather<|end_message|>\
+             <|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>\
+             <|content_model_end_sampling|>",
+        );
+        let (deltas, done) = drive(tok.clone(), &tc_seq, true, false, true, vec![eos], None);
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(streamed_reasoning, "check weather");
+        assert!(streamed_content.is_empty(), "tool JSON must not leak into streamed content: {streamed_content:?}");
+        let GenEvent::Done { finish, reasoning, tool_text, .. } = done else {
+            panic!("expected Done");
+        };
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(reasoning, "check weather");
+        assert_eq!(tool_text, "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}");
+
+        // 3. Grammar mask stays active from token 0 across thinking + JSON + EOS.
+        let grammars = Grammars::new(tok.clone(), 201_024, eos);
+        let schema = json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": false});
+        let lark = build_lark(
+            ChatFormat::Inkling2,
+            &Spec { json: Some(schema), tools: Vec::new(), choice: ToolChoice::Auto, parallel: true },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let matcher = grammars.compile(&lark).unwrap();
+        let g_seq = tok.encode(
+            "<|message_model|><|content_thinking|>hmm<|end_message|>\
+             <|message_model|><|content_text|>{\"a\":1}<|end_message|>\
+             <|content_model_end_sampling|>",
+        );
+        let (tx, rx) = channel();
+        let mut req = GenerateRequest::basic(vec![1, 2], 128, SamplingParams::greedy(), tx);
+        req.chat_stream = true;
+        req.stop_tokens = vec![eos];
+        let mut hooks = ServeHooks::new(tok.clone(), &req, Arc::new(WorkerStats::new(128)), Arc::default())
+            .with_grammar(Some(matcher));
+        let mut row = vec![0.0f32; 201_024];
+        for &t in &g_seq {
+            row.fill(0.0);
+            let _ = hooks.sample(&mut row);
+            assert!(row[t as usize].is_finite(), "token {t} ({:?}) was masked out", tok.decode(&[t]));
+            let stop = hooks.on_token(t);
+            if t == eos {
+                assert!(stop);
+            } else {
+                assert!(!stop);
+            }
+        }
+        hooks.on_finish(&g_seq, FinishReason::Eos);
+        let mut got_done = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let GenEvent::Done { content, reasoning, finish, .. } = ev {
+                assert_eq!(finish, Finish::Stop);
+                assert_eq!(reasoning, "hmm");
+                assert_eq!(content, "{\"a\":1}");
+                got_done = true;
+            }
+        }
+        assert!(got_done);
+    }
+
+    #[test]
+    fn inkling2_toolless_request_and_phase_transition_flushing() {
+        let Some(tok) = load_tok("../../models/inkling-2-mini", "tokenizer.json") else {
+            return;
+        };
+        let eos = tok.special_token_id(ChatFormat::Inkling2.end_of_turn_token()).unwrap();
+
+        // 1. With parse_tools=false, <|content_invoke_tool_json|> streams as ordinary text, not tool_text.
+        let tc_seq = tok.encode(
+            "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{}}<|end_message|>\
+             <|content_model_end_sampling|>",
+        );
+        let (deltas, done) = drive(tok.clone(), &tc_seq, true, false, false, vec![eos], None);
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(streamed_content, "{\"name\":\"get_weather\",\"args\":{}}");
+        let GenEvent::Done { finish, content, tool_text, .. } = done else {
+            panic!("expected Done");
+        };
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(content, "{\"name\":\"get_weather\",\"args\":{}}");
+        assert!(tool_text.is_empty());
+
+        // 2. With parse_tools=true, tool-call tokens do not emit empty GenEvent::Token events.
+        let (tc_deltas, _) = drive(tok.clone(), &tc_seq, true, false, true, vec![eos], None);
+        assert!(tc_deltas.is_empty(), "expected no Token events for tool call, got {tc_deltas:?}");
+
+        // 3. Content-open transition without <|end_message|> flushes held stop-prefix under previous phase.
+        let split_seq = tok.encode(
+            "<|message_model|><|content_thinking|>ST\
+             <|content_text|>OP<|end_message|><|content_model_end_sampling|>",
+        );
+        let (tx, rx) = channel();
+        let mut req = GenerateRequest::basic(vec![1, 2], 128, SamplingParams::greedy(), tx);
+        req.chat_stream = true;
+        req.stop_tokens = vec![eos];
+        req.stops = StopSpec {
+            texts: vec!["STOP".into()],
+            ..StopSpec::default()
+        };
+        let mut hooks = ServeHooks::new(tok.clone(), &req, Arc::new(WorkerStats::new(128)), Arc::default());
+        let mut deltas = Vec::new();
+        for &t in &split_seq {
+            let stop = hooks.on_token(t);
+            while let Ok(GenEvent::Token { content, reasoning, .. }) = rx.try_recv() {
+                deltas.push((content, reasoning));
+            }
+            if stop {
+                break;
+            }
+        }
+        hooks.on_finish(&split_seq, FinishReason::Eos);
+        let done = loop {
+            match rx.recv().expect("Done") {
+                ev @ GenEvent::Done { .. } => break ev,
+                GenEvent::Token { content, reasoning, .. } => deltas.push((content, reasoning)),
+                GenEvent::Prompt { .. } => {}
+                GenEvent::Failed { message } => panic!("unexpected failure: {message}"),
+            }
+        };
+        let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(streamed_reasoning, "ST");
+        assert_eq!(streamed_content, "OP");
+        let GenEvent::Done { finish, content, reasoning, stop, .. } = done else {
+            panic!("expected Done");
+        };
+        assert_eq!(finish, Finish::Stop);
+        assert!(stop.is_none(), "stop string must not match across segment boundaries");
+        assert_eq!(reasoning, "ST");
+        assert_eq!(content, "OP");
+    }
+
+    #[test]
+    fn qwen4_streaming_preserves_think_and_tool_call_behavior() {
+        let Some(tok) = load_tok("../../models/qwen4-35b-a3b", "tiktoken.model") else {
+            return;
+        };
+        let eos = tok.special_token_id(ChatFormat::Qwen4.end_of_turn_token()).unwrap();
+        let seq = tok.encode(
+            "thought</think>Hi! \
+             <tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>",
+        );
+        let (deltas, done) = drive(tok.clone(), &seq, true, true, true, vec![eos], None);
+        let streamed_content: String = deltas.iter().map(|(c, _)| c.as_str()).collect();
+        let streamed_reasoning: String = deltas.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(streamed_reasoning, "thought");
+        assert_eq!(streamed_content, "Hi! ");
+        let GenEvent::Done { finish, content, reasoning, tool_text, .. } = done else {
+            panic!("expected Done");
+        };
+        assert_eq!(finish, Finish::Stop);
+        assert_eq!(reasoning, "thought");
+        assert_eq!(content, "Hi! <tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>");
+        assert_eq!(tool_text, "<tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>");
+
+        // Verify Qwen4 grammar activates only after </think> when starts_in_reasoning=true.
+        let grammars = Grammars::new(tok.clone(), 248_320, eos);
+        let toks = ToolTokens {
+            open: tok.special_token_id("<tool_call>").unwrap(),
+            close: tok.special_token_id("</tool_call>").unwrap(),
+        };
+        let schema = json!({"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"], "additionalProperties": false});
+        let lark = build_lark(
+            ChatFormat::Qwen4,
+            &Spec { json: Some(schema), tools: Vec::new(), choice: ToolChoice::Auto, parallel: true },
+            Some(toks),
+        )
+        .unwrap()
+        .unwrap();
+        let matcher = grammars.compile(&lark).unwrap();
+        let g_seq = tok.encode("free text reasoning</think>{\"x\":42}<|im_end|>");
+        let (tx, _rx) = channel();
+        let mut req = GenerateRequest::basic(vec![1, 2], 128, SamplingParams::greedy(), tx);
+        req.chat_stream = true;
+        req.starts_in_reasoning = true;
+        req.stop_tokens = vec![eos];
+        let mut hooks = ServeHooks::new(tok.clone(), &req, Arc::new(WorkerStats::new(128)), Arc::default())
+            .with_grammar(Some(matcher));
+        let mut row = vec![0.0f32; 248_320];
+        for &t in &g_seq {
+            row.fill(0.0);
+            let _ = hooks.sample(&mut row);
+            assert!(row[t as usize].is_finite(), "token {t} ({:?}) was masked out", tok.decode(&[t]));
+            if hooks.on_token(t) {
+                break;
+            }
+        }
+    }
 }
