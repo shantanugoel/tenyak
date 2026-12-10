@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::videoproc::ProcessedVideo;
-use tenyak_tokenizer::{ChatEncoder, ChatOptions, Message, ReasoningEffort};
+use tenyak_tokenizer::{ChatEncoder, ChatFormat, ChatOptions, Message, ReasoningEffort};
 
 use crate::generate::{Finish, GenEvent, GenerateRequest, Timings};
 use crate::grammar::{build_lark, is_string_schema, Grammars, Spec, ToolChoice, ToolDef, ToolTokens};
@@ -31,12 +31,23 @@ use super::{
 
 impl Api {
     /// The grammar compiler, for this tokenizer and the engine's
-    /// vocabulary.  A constrained response ends with `<|im_end|>` (the
-    /// engine's EOS when the tokenizer has no such token).
+    /// vocabulary.  A constrained response ends with the format's
+    /// end-of-turn token (the engine's EOS when the tokenizer has no such token).
     fn grammars(&self) -> &Grammars {
         self.grammars.get_or_init(|| {
-            let eos = self.tok.special_token_id("<|im_end|>").unwrap_or(self.engine_eos);
+            let eot = self.tok.chat_format().end_of_turn_token();
+            let eos = self.tok.special_token_id(eot).unwrap_or(self.engine_eos);
             Grammars::new(self.tok.clone(), self.vocab.max(self.tok.vocab_size()), eos)
+        })
+    }
+
+    /// The image placeholder token id for this checkpoint/format.
+    fn effective_image_token_id(&self) -> Option<u32> {
+        self.image_token_id.or_else(|| {
+            self.tok
+                .chat_format()
+                .image_token_name()
+                .and_then(|name| self.tok.special_token_id(name))
         })
     }
 
@@ -59,11 +70,18 @@ impl Api {
         }
         let tools = tools.iter().map(ToolDef::from_value).collect::<Result<Vec<_>, _>>()?;
         let spec = Spec { json, tools, choice, parallel: req.parallel_tool_calls.unwrap_or(true) };
-        let toks = match (self.tok.special_token_id("<tool_call>"), self.tok.special_token_id("</tool_call>")) {
-            (Some(open), Some(close)) => Some(ToolTokens { open, close }),
-            _ => None,
+        let fmt = self.tok.chat_format();
+        let toks = match fmt {
+            ChatFormat::Qwen4 => {
+                let (open_name, close_name) = fmt.tool_delimiters();
+                match (self.tok.special_token_id(open_name), self.tok.special_token_id(close_name)) {
+                    (Some(open), Some(close)) => Some(ToolTokens { open, close }),
+                    _ => None,
+                }
+            }
+            ChatFormat::Inkling2 => None,
         };
-        let Some(lark) = build_lark(&spec, toks)? else {
+        let Some(lark) = build_lark(fmt, &spec, toks)? else {
             return Ok(None);
         };
         let m = self.grammars().compile(&lark).map_err(|e| format!("cannot constrain the output to this schema: {e}"))?;
@@ -125,7 +143,8 @@ impl Api {
         let grammar = self.chat_grammar(parsed).map_err(bad)?;
 
         // ---- messages, media, prompt ----------------------------------
-        let thinking_opened = thinking.opened();
+        let thinking_opened =
+            thinking.opened() && self.tok.chat_format().opens_thinking_in_prompt();
         let ChatPrompt { tokens, cache_points, media } = self.chat_prompt(parsed, &thinking, true)?;
 
         let lp = parsed.logprob_ask().map_err(bad)?;
@@ -144,7 +163,11 @@ impl Api {
             prompt_tokens: tokens.len(),
             tokens,
             cache_points,
-            image_token_id: if media.is_empty() { None } else { self.image_token_id.map(|t| t as u64) },
+            image_token_id: if media.is_empty() {
+                None
+            } else {
+                self.effective_image_token_id().map(|t| t as u64)
+            },
             images: media,
             max_new_tokens: max_new,
             n: parsed.choices,
@@ -153,10 +176,9 @@ impl Api {
             seed: parsed.sampling.seed.map(|s| s as u64),
             stops,
             stop_tokens,
-            think_open: self.tok.special_token_id("<think>"),
-            think_close: self.tok.special_token_id("</think>"),
+            chat_stream: true,
             starts_in_reasoning: thinking_opened,
-            tool_call_open: if parsed.tools.is_some() { self.tok.special_token_id("<tool_call>") } else { None },
+            parse_tools: parsed.tools.is_some(),
             grammar,
             events: tx,
             arrived,
@@ -192,9 +214,10 @@ impl Api {
         })?;
         // expanding media moves every position past the first placeholder;
         // the cache never resumes past one anyway
+        let image_tok = self.effective_image_token_id();
         let first_media = tokens
             .iter()
-            .position(|&t| Some(t) == self.image_token_id || Some(t) == self.video_token_id)
+            .position(|&t| Some(t) == image_tok || Some(t) == self.video_token_id)
             .unwrap_or(tokens.len());
         cache_points.retain(|&p| p <= first_media);
         let (tokens, media) = if images.is_empty() && videos.is_empty() {
@@ -222,7 +245,7 @@ impl Api {
                 };
                 let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
-                    "image_url" | "image" => {
+                    "image_url" | "image" | "input_image" => {
                         let url = media_url(obj, kind, "image")
                             .ok_or_else(|| error(400, "invalid_request_error", "an image part without a URL"))?;
                         if !self.processor.enabled() {
@@ -255,9 +278,9 @@ impl Api {
         Ok((images, videos))
     }
 
-    /// Expand the template's single `<|image_pad|>` / `<|video_pad|>` per part
-    /// into the real placeholder runs, and list the vision inputs in prompt
-    /// order (a video contributes one input per frame pair).
+    /// Expand each image/video placeholder run in the template into the real
+    /// placeholder count, and list the vision inputs in prompt order (a video
+    /// contributes one input per frame pair).
     fn expand_media(
         &self,
         tokens: &[u32],
@@ -265,7 +288,7 @@ impl Api {
         videos: Vec<ProcessedVideo>,
     ) -> Result<(Vec<u32>, Vec<ImageInput>), Response> {
         let not_impl = |what: &str| error(501, "not_implemented", &format!("this checkpoint has no {what}, so it cannot be served"));
-        let image_token = self.image_token_id;
+        let image_token = self.effective_image_token_id();
         let video_token = self.video_token_id;
         if !images.is_empty() && image_token.is_none() {
             return Err(not_impl("image_token_id"));
@@ -290,7 +313,11 @@ impl Api {
                     error(400, "invalid_request_error", "the prompt has more image placeholders than images")
                 })?;
                 n_img += 1;
-                out.extend(std::iter::repeat_n(t, placeholders_for(img.grid, self.spatial_merge)));
+                let count = match self.tok.chat_format() {
+                    ChatFormat::Qwen4 => placeholders_for(img.grid, self.spatial_merge),
+                    ChatFormat::Inkling2 => img.grid[1] as usize * img.grid[2] as usize,
+                };
+                out.extend(std::iter::repeat_n(t, count));
                 media.push(img);
                 continue;
             }
@@ -300,7 +327,12 @@ impl Api {
                     error(400, "invalid_request_error", "the prompt has more video placeholders than videos")
                 })?;
                 n_vid += 1;
-                let vend = self.tok.special_token_id("<|vision_end|>").ok_or_else(|| not_impl("<|vision_end|> token"))?;
+                let vend = self
+                    .tok
+                    .chat_format()
+                    .vision_end_token()
+                    .and_then(|name| self.tok.special_token_id(name))
+                    .ok_or_else(|| not_impl("vision_end token"))?;
                 out.extend(placeholder_ids(&self.tok, &v, t, vend, self.spatial_merge));
                 for (pv, grid) in v.pairs {
                     media.push(ImageInput { pixel_values: pv, grid });
@@ -336,9 +368,9 @@ impl Api {
     }
 
     /// Split a finished chat response into content, reasoning and tool calls
-    /// with the tokenizer's own protocol parser.  It wants the reasoning
-    /// block closed, and the template opened it, so the opening control token
-    /// is put back in front.
+    /// with the tokenizer's own protocol parser.  For Qwen4, when the template
+    /// opened the reasoning block, its opening control token is put back in
+    /// front; for Inkling2, the tokens are parsed directly.
     ///
     /// `stop`: the stop string that ended it.  The parse reads whole tokens,
     /// so a stop string that fired inside one is still in its text; it is cut
@@ -352,8 +384,10 @@ impl Api {
         req: &ChatRequest,
     ) -> (String, String, Vec<Call>) {
         let mut ids = token_ids;
-        if req.thinking_opened {
-            if let Some(t) = self.tok.special_token_id("<think>") {
+        let fmt = self.tok.chat_format();
+        if req.thinking_opened && fmt.opens_thinking_in_prompt() {
+            let (open, _) = fmt.reasoning_delimiters();
+            if let Some(t) = self.tok.special_token_id(open) {
                 ids.insert(0, t);
             }
         }
@@ -411,15 +445,21 @@ impl Api {
             .collect()
     }
 
-    /// How many of `ids` (a response's tokens) are reasoning: from the start
-    /// when the template opened the block, or from a `<think>`, through the
-    /// `</think>` that closes it.
+    /// How many of `ids` (a response's tokens) are inside reasoning blocks:
+    /// from the start (when the template opened the block) or from `open`
+    /// through `close` (`<think>...</think>` for Qwen4,
+    /// `<|content_thinking|>...<|end_message|>` for Inkling2).
     pub(crate) fn reasoning_tokens(&self, ids: &[u32], opened: bool) -> usize {
-        let (open, close) = (self.tok.special_token_id("<think>"), self.tok.special_token_id("</think>"));
+        let fmt = self.tok.chat_format();
+        let (open_name, close_name) = fmt.reasoning_delimiters();
+        let (open, close) = (
+            self.tok.special_token_id(open_name),
+            self.tok.special_token_id(close_name),
+        );
         if close.is_none() {
             return 0;
         }
-        let (mut n, mut inside) = (0usize, opened);
+        let (mut n, mut inside) = (0usize, opened && fmt.opens_thinking_in_prompt());
         for &t in ids {
             if inside {
                 n += 1;
@@ -1252,11 +1292,11 @@ mod tests {
         // enable_thinking false is effort off
         let t = chat(json!({"messages": [], "chat_template_kwargs": {"enable_thinking": false}})).thinking(&none).unwrap();
         assert!(!t.opened());
-        // OpenAI's names map to the nearest level; reasoning.effort works too
+        // medium and minimal map to their own ReasoningEffort variants (mapped in qwen4::encode)
         let t = chat(json!({"messages": [], "reasoning_effort": "medium"})).thinking(&none).unwrap();
-        assert_eq!(t.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(t.reasoning_effort, Some(ReasoningEffort::Medium));
         let t = chat(json!({"messages": [], "reasoning": {"effort": "minimal"}})).thinking(&none).unwrap();
-        assert_eq!(t.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(t.reasoning_effort, Some(ReasoningEffort::Minimal));
         // a conflict is an error, as in the reference encoder
         assert!(chat(json!({"messages": [], "enable_thinking": false, "reasoning_effort": "high"})).thinking(&none).is_err());
         assert!(chat(json!({"messages": [], "reasoning_effort": "extreme"})).thinking(&none).is_err());
@@ -1312,5 +1352,86 @@ mod tests {
         let f = o(json!({"type": "video_url", "video_url": {"url": "u", "num_frames": 8}}));
         assert_eq!(part_video_options(&f, VideoOptions { fps: Some(3.0), num_frames: None }).unwrap(),
                    VideoOptions { fps: None, num_frames: Some(8) });
+    }
+
+    fn test_api(tok: std::sync::Arc<tenyak_tokenizer::Tokenizer>) -> Api {
+        use std::sync::Arc;
+        use crate::images::NoImageProcessor;
+        use crate::worker::WorkerHandle;
+        Api::new(WorkerHandle::dummy(), tok, "test-model".into(), Arc::new(NoImageProcessor))
+    }
+
+    #[test]
+    fn inkling2_parse_chat_reasoning_tokens_stops_and_expand_media() {
+        use std::sync::Arc;
+        use tenyak_tokenizer::Tokenizer;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/inkling-2-mini");
+        if !dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let tok = Arc::new(Tokenizer::load(&dir).expect("inkling2 tokenizer"));
+        let api = test_api(tok.clone());
+
+        // stop_tokens uses <|content_model_end_sampling|> and <|endoftext|> (not <|im_end|>).
+        let stops = api.stop_tokens(&[]);
+        assert!(stops.contains(&tok.special_token_id("<|content_model_end_sampling|>").unwrap()));
+        assert!(stops.contains(&tok.special_token_id("<|endoftext|>").unwrap()));
+
+        // parse_chat and reasoning_tokens on multiple thinking blocks + tool call.
+        let ids = tok.encode(
+            "<|message_model|><|content_thinking|>alpha<|end_message|>\
+             <|message_model|><|content_thinking|>beta<|end_message|>\
+             <|message_model|><|content_text|>ok<|end_message|>\
+             <|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>\
+             <|content_model_end_sampling|>",
+        );
+        let req = ChatRequest { thinking_opened: false, ..Default::default() };
+        let (content, reasoning, calls) = api.parse_chat(ids.clone(), String::new(), String::new(), None, &req);
+        assert_eq!(reasoning, "alphabeta");
+        assert_eq!(content, "ok");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments["city"], "Paris");
+
+        let expected_rt = tok.encode("<|content_thinking|>alpha<|end_message|>").len()
+            + tok.encode("<|content_thinking|>beta<|end_message|>").len();
+        assert_eq!(api.reasoning_tokens(&ids, false), expected_rt);
+        assert_eq!(api.reasoning_tokens(&ids, true), expected_rt);
+
+        // expand_media expands <|unused_200054|> to rows * cols copies without <|vision_end|>.
+        let img_tok = tok.special_token_id("<|unused_200054|>").unwrap();
+        let prompt = tok.encode("<|message_user|><|content_image|><|unused_200054|><|end_message|>");
+        let img = ImageInput { pixel_values: vec![0.0; 12], grid: [1, 3, 4] };
+        let (expanded, media) = api.expand_media(&prompt, vec![img], Vec::new()).unwrap();
+        assert_eq!(media.len(), 1);
+        assert_eq!(expanded.iter().filter(|&&t| t == img_tok).count(), 12);
+    }
+
+    #[test]
+    fn qwen4_parse_chat_and_reasoning_tokens() {
+        use std::sync::Arc;
+        use tenyak_tokenizer::Tokenizer;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen4-35b-a3b");
+        if !dir.join("tiktoken.model").exists() {
+            return;
+        }
+        let tok = Arc::new(Tokenizer::load(&dir).expect("qwen4 tokenizer"));
+        let api = test_api(tok.clone());
+
+        let stops = api.stop_tokens(&[]);
+        assert!(stops.contains(&tok.special_token_id("<|im_end|>").unwrap()));
+        assert!(stops.contains(&tok.special_token_id("<|endoftext|>").unwrap()));
+
+        let ids = tok.encode("hmm</think>hello<|im_end|>");
+        let req = ChatRequest { thinking_opened: true, ..Default::default() };
+        let (content, reasoning, calls) = api.parse_chat(ids.clone(), String::new(), String::new(), None, &req);
+        assert_eq!(reasoning, "hmm");
+        assert_eq!(content, "hello");
+        assert!(calls.is_empty());
+
+        let expected_rt = tok.encode("hmm</think>").len();
+        assert_eq!(api.reasoning_tokens(&ids, true), expected_rt);
     }
 }

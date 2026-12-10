@@ -247,7 +247,7 @@ fn main() {
     let vocab = engine.cfg.vocab_size;
     let n_layers = engine.cfg.num_hidden_layers;
     let mut stop_tokens = vec![engine.eos() as u32];
-    stop_tokens.extend(tok.special_token_id("<|im_end|>"));
+    stop_tokens.extend(tok.special_token_id(tok.chat_format().end_of_turn_token()));
     stop_tokens.extend(tok.special_token_id("<|endoftext|>"));
     eprintln!("engine up in {:.1}s", t0.elapsed().as_secs_f64());
     let cx = Ctx { tok: tok.clone(), stats: Arc::new(WorkerStats::new(MAX_LEN)), stop_tokens };
@@ -534,7 +534,7 @@ fn run_bench(dir: &Path, tok: Arc<Tokenizer>, lens: &[usize]) {
     let row_budget = 2048usize.min(max);
     let engine = Engine::new(dir, row_budget, 1, max + 256, SPEC_MAX_K + 1).expect("engine");
     let mut stop_tokens = vec![engine.eos() as u32];
-    stop_tokens.extend(tok.special_token_id("<|im_end|>"));
+    stop_tokens.extend(tok.special_token_id(tok.chat_format().end_of_turn_token()));
     let essay: Vec<u32> = std::fs::read_to_string("refdata/prompts/essay.ids")
         .map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect())
         .unwrap_or_default();

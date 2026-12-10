@@ -1,0 +1,752 @@
+//! Chat encoding protocols for Qwen4 and Inkling-2-Mini.
+//!
+//! Each protocol renders a conversation into a list of [`Segment`]s; every
+//! segment carries an `allow_special` flag that decides whether control
+//! tokens inside it are recognised. Protocol scaffolding is `allow_special =
+//! true`, user/model data is `allow_special = false` — that keeps literal
+//! control-token strings in user text from becoming special token IDs.
+
+mod inkling2;
+mod qwen4;
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::bpe::CoreBpe;
+use crate::error::{chat_err, Result, TokenizerError};
+use crate::json::py_dumps;
+use crate::vocab::MESSAGE_MODEL;
+
+/// Label for a non-trainable (masked) token, matching the reference.
+pub const IGNORE_INDEX: i64 = -100;
+
+pub(crate) const SUPPORTED_ROLES: [&str; 4] = ["system", "user", "assistant", "tool"];
+
+/// The chat template / response parsing format used by a loaded model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatFormat {
+    Qwen4,
+    Inkling2,
+}
+
+impl ChatFormat {
+    /// End-of-turn special token name (`<|im_end|>` for Qwen4,
+    /// `<|content_model_end_sampling|>` for Inkling2).
+    pub fn end_of_turn_token(self) -> &'static str {
+        match self {
+            ChatFormat::Qwen4 => crate::vocab::IM_END,
+            ChatFormat::Inkling2 => crate::vocab::CONTENT_MODEL_END_SAMPLING,
+        }
+    }
+
+    /// Control token names that terminate generation for this format.
+    pub fn stop_token_names(self) -> &'static [&'static str] {
+        match self {
+            ChatFormat::Qwen4 => &[crate::vocab::IM_END, "<|endoftext|>"],
+            ChatFormat::Inkling2 => &[
+                crate::vocab::CONTENT_MODEL_END_SAMPLING,
+                "<|endoftext|>",
+            ],
+        }
+    }
+
+    /// Reasoning delimiter token names `(open, close)`.
+    pub fn reasoning_delimiters(self) -> (&'static str, &'static str) {
+        match self {
+            ChatFormat::Qwen4 => (crate::vocab::THINK_O, crate::vocab::THINK_C),
+            ChatFormat::Inkling2 => (crate::vocab::CONTENT_THINKING, crate::vocab::END_MESSAGE),
+        }
+    }
+
+    /// Whether `apply_chat_template` opens the reasoning block inside the prompt
+    /// when thinking is enabled (`true` for Qwen4, `false` for Inkling2).
+    pub fn opens_thinking_in_prompt(self) -> bool {
+        match self {
+            ChatFormat::Qwen4 => true,
+            ChatFormat::Inkling2 => false,
+        }
+    }
+
+    /// Tool-call delimiter token names `(open, close)`.
+    pub fn tool_delimiters(self) -> (&'static str, &'static str) {
+        match self {
+            ChatFormat::Qwen4 => (crate::vocab::TOOL_CALL_O, crate::vocab::TOOL_CALL_C),
+            ChatFormat::Inkling2 => (
+                crate::vocab::CONTENT_INVOKE_TOOL_JSON,
+                crate::vocab::END_MESSAGE,
+            ),
+        }
+    }
+
+    /// Format-specific image placeholder special token name when `config.json`
+    /// omits `image_token_id` (`<|unused_200054|>` for Inkling2).
+    pub fn image_token_name(self) -> Option<&'static str> {
+        match self {
+            ChatFormat::Qwen4 => None,
+            ChatFormat::Inkling2 => Some(crate::vocab::INKLING_IMAGE_TOKEN),
+        }
+    }
+
+    /// Video end marker token name, if this format uses one (`<|vision_end|>`
+    /// for Qwen4).
+    pub fn vision_end_token(self) -> Option<&'static str> {
+        match self {
+            ChatFormat::Qwen4 => Some(crate::vocab::VISION_END),
+            ChatFormat::Inkling2 => None,
+        }
+    }
+}
+
+/// The reasoning effort levels understood by the chat protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    XHigh,
+    High,
+    Medium,
+    Low,
+    Minimal,
+    Off,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReasoningEffort::XHigh => "xhigh",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Minimal => "minimal",
+            ReasoningEffort::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = TokenizerError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "xhigh" | "max" => Ok(ReasoningEffort::XHigh),
+            "high" => Ok(ReasoningEffort::High),
+            "medium" => Ok(ReasoningEffort::Medium),
+            "low" => Ok(ReasoningEffort::Low),
+            "minimal" => Ok(ReasoningEffort::Minimal),
+            "off" | "none" => Ok(ReasoningEffort::Off),
+            other => Err(TokenizerError::Chat(format!(
+                "unsupported reasoning_effort value: {other:?}, expected one of xhigh, max, high, medium, low, minimal, off, none"
+            ))),
+        }
+    }
+}
+
+/// One contiguous chunk of a rendered conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    /// The raw text.
+    pub text: String,
+    /// Whether control tokens in this chunk are recognised.
+    pub allow_special: bool,
+    /// Whether these tokens contribute to the training loss.
+    pub trainable: bool,
+    /// Provenance label, for debugging.
+    pub tag: String,
+}
+
+/// A chat message. Mirrors the OpenAI-compatible dicts the reference accepts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Message {
+    pub role: String,
+    pub content: Option<Value>,
+    /// Reasoning / thinking content of an assistant turn.
+    pub reasoning_content: Option<Value>,
+    /// Alias for `reasoning_content`, as accepted by the reference.
+    pub reasoning: Option<Value>,
+    pub tool_calls: Option<Vec<Value>>,
+    pub tool_call_id: Option<Value>,
+    pub id: Option<Value>,
+    pub name: Option<Value>,
+}
+
+impl Message {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Message {
+            role: role.into(),
+            content: Some(Value::String(content.into())),
+            ..Default::default()
+        }
+    }
+
+    /// Build a message from a JSON object (extra keys are ignored).
+    pub fn from_value(value: &Value) -> Result<Self> {
+        let obj = value.as_object().ok_or_else(|| {
+            TokenizerError::Chat(format!("message must be an object, got {value}"))
+        })?;
+        let get = |key: &str| obj.get(key).cloned();
+        Ok(Message {
+            role: obj
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            content: get("content"),
+            reasoning_content: get("reasoning_content"),
+            reasoning: get("reasoning"),
+            tool_calls: match get("tool_calls") {
+                Some(Value::Array(items)) => Some(items),
+                Some(Value::Null) | None => None,
+                Some(other) => {
+                    return chat_err(format!("tool_calls must be an array, got {other}"));
+                }
+            },
+            tool_call_id: get("tool_call_id"),
+            id: get("id"),
+            name: get("name"),
+        })
+    }
+}
+
+/// Options for [`crate::Tokenizer::apply_chat_template`].
+#[derive(Clone, Debug, Default)]
+pub struct ChatOptions {
+    /// Tool definitions (OpenAI "function" schema style).
+    pub tools: Option<Vec<Value>>,
+    /// Append the assistant generation prefix.
+    pub add_generation_prompt: bool,
+    /// Legacy switch; conflicts with an explicit `reasoning_effort`.
+    pub enable_thinking: Option<bool>,
+    /// The reasoning effort level.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Keep the reasoning of historical assistant turns.
+    pub preserve_thinking: Option<bool>,
+}
+
+impl ChatOptions {
+    /// Options equivalent to `apply_chat_template(messages, tools=[])`.
+    pub fn new() -> Self {
+        ChatOptions {
+            tools: None,
+            add_generation_prompt: true,
+            enable_thinking: None,
+            reasoning_effort: None,
+            preserve_thinking: Some(true),
+        }
+    }
+}
+
+/// A tool call parsed out of a generated response.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ParsedToolCall {
+    pub name: String,
+    pub arguments: Map<String, Value>,
+    /// Each parameter's text as written, before the JSON-or-string reading
+    /// of `arguments` (which turns a string parameter written `42` into a
+    /// number); a caller that knows the schema can read it as a string.
+    #[serde(skip)]
+    pub raw_arguments: Vec<(String, String)>,
+}
+
+/// The result of parsing a generated assistant response.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ParsedResponse {
+    /// The thinking block, if the response had one.
+    pub reasoning_content: Option<String>,
+    /// The visible content.
+    pub content: Option<String>,
+    /// Tool calls, in order.
+    pub tool_calls: Vec<ParsedToolCall>,
+}
+
+/// The chat encoder.
+pub struct ChatEncoder {
+    format: ChatFormat,
+}
+
+impl Default for ChatEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChatEncoder {
+    /// Construct a Qwen4 chat encoder (default for backwards compatibility).
+    pub fn new() -> Self {
+        ChatEncoder {
+            format: ChatFormat::Qwen4,
+        }
+    }
+
+    /// Construct a chat encoder for the given [`ChatFormat`].
+    pub fn with_format(format: ChatFormat) -> Self {
+        ChatEncoder { format }
+    }
+
+    /// The chat format this encoder targets.
+    pub fn format(&self) -> ChatFormat {
+        self.format
+    }
+
+    /// Validate and normalise the thinking controls.
+    ///
+    /// Mirrors `Qwen4ChatEncoder.normalize_thinking_controls`.
+    pub fn normalize_thinking_controls(
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Result<ReasoningEffort> {
+        match (enable_thinking, reasoning_effort) {
+            (None, None) => Ok(ReasoningEffort::High),
+            (None, Some(e)) => Ok(e),
+            (Some(false), None) => Ok(ReasoningEffort::Off),
+            (Some(false), Some(ReasoningEffort::Off)) => Ok(ReasoningEffort::Off),
+            (Some(false), Some(_)) => chat_err(format!(
+                "conflict thinking settings: enable_thinking=Some(false) reasoning_effort={:?}",
+                reasoning_effort
+            )),
+            (Some(true), None) => Ok(ReasoningEffort::High),
+            (Some(true), Some(ReasoningEffort::Off)) => chat_err(
+                "conflict thinking settings: enable_thinking=Some(true) reasoning_effort=Some(Off)",
+            ),
+            (Some(true), Some(e)) => Ok(e),
+        }
+    }
+
+    /// The instruction injected as a leading system turn (Qwen4 format).
+    pub fn reasoning_instruction(effort: ReasoningEffort) -> String {
+        format!("Reasoning effort is set to {}.", effort.as_str())
+    }
+
+    /// Render a conversation into segments.
+    pub fn encode(&self, messages: &[Message], opts: &ChatOptions) -> Result<Vec<Segment>> {
+        match self.format {
+            ChatFormat::Qwen4 => qwen4::encode(messages, opts),
+            ChatFormat::Inkling2 => inkling2::encode(messages, opts),
+        }
+    }
+
+    /// Normalise roles, reasoning aliases and `preserve_thinking` without
+    /// reordering tool results.
+    pub(crate) fn normalize_messages_basic(
+        messages: &[Message],
+        preserve_thinking: bool,
+    ) -> Result<Vec<Message>> {
+        let mut msgs: Vec<Message> = messages.to_vec();
+        for m in msgs.iter_mut() {
+            if m.role == "developer" {
+                m.role = "system".to_string();
+            }
+            if !SUPPORTED_ROLES.contains(&m.role.as_str()) {
+                return chat_err(format!(
+                    "unsupported message role: {:?}, expected {SUPPORTED_ROLES:?}",
+                    m.role
+                ));
+            }
+            if m.reasoning_content.is_none() {
+                if let Some(r) = m.reasoning.take() {
+                    m.reasoning_content = Some(r);
+                }
+            }
+        }
+
+        if !preserve_thinking {
+            // A tool or system message does not begin a new user task; with no
+            // user turn at all we keep every reasoning block.
+            let last_user = msgs
+                .iter()
+                .rposition(|m| m.role == "user")
+                .map(|i| i as i64)
+                .unwrap_or(-1);
+            for (i, m) in msgs.iter_mut().enumerate() {
+                if (i as i64) < last_user && m.role == "assistant" {
+                    m.reasoning_content = Some(Value::Array(Vec::new()));
+                }
+            }
+        }
+
+        Ok(msgs)
+    }
+
+    /// Normalise roles, reasoning aliases and tool-result ordering.
+    pub fn normalize_messages(
+        messages: &[Message],
+        preserve_thinking: bool,
+    ) -> Result<Vec<Message>> {
+        let msgs = Self::normalize_messages_basic(messages, preserve_thinking)?;
+        Ok(Self::reorder_tool_results(msgs))
+    }
+
+    /// Map tool-call ids to their rendered position and function name.
+    fn tool_call_id_index(tool_calls: Option<&[Value]>) -> HashMap<String, (usize, Option<String>)> {
+        let mut index = HashMap::new();
+        let Some(tool_calls) = tool_calls else {
+            return index;
+        };
+        for (position, tool_call) in tool_calls.iter().enumerate() {
+            let start = position + 1;
+            let Some(obj) = tool_call.as_object() else {
+                continue;
+            };
+            let Some(call_id) = obj.get("id") else {
+                continue;
+            };
+            if call_id.is_null() {
+                continue;
+            }
+            let key = value_to_key(call_id);
+            if index.contains_key(&key) {
+                continue;
+            }
+            let name = match obj.get("function") {
+                Some(Value::Object(f)) => f.get("name").and_then(Value::as_str).map(str::to_string),
+                _ => obj.get("name").and_then(Value::as_str).map(str::to_string),
+            };
+            index.insert(key, (start, name));
+        }
+        index
+    }
+
+    /// Reorder each run of consecutive tool messages to match the preceding
+    /// assistant's tool-call order. Runs that cannot be fully matched are left
+    /// untouched.
+    fn reorder_tool_results(messages: Vec<Message>) -> Vec<Message> {
+        let mut out: Vec<Message> = Vec::with_capacity(messages.len());
+        let mut id_index: HashMap<String, (usize, Option<String>)> = HashMap::new();
+        let mut i = 0usize;
+        let n = messages.len();
+        while i < n {
+            let m = &messages[i];
+            if m.role == "assistant" {
+                id_index = Self::tool_call_id_index(m.tool_calls.as_deref());
+                out.push(m.clone());
+                i += 1;
+                continue;
+            }
+            if m.role != "tool" {
+                out.push(m.clone());
+                i += 1;
+                continue;
+            }
+            let mut run: Vec<(Option<usize>, usize, Message, Option<String>)> = Vec::new();
+            let mut off = 0usize;
+            let mut unresolved = false;
+            while i < n && messages[i].role == "tool" {
+                let tm = messages[i].clone();
+                // Python's `tm.get("tool_call_id", tm.get("id"))`: the fallback is
+                // only used when "tool_call_id" is absent, not when it is null.
+                let cid = match &tm.tool_call_id {
+                    Some(v) => Some(v.clone()),
+                    None => tm.id.clone(),
+                };
+                let matched = cid
+                    .as_ref()
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| id_index.get(&value_to_key(v)));
+                match matched {
+                    None => {
+                        unresolved = true;
+                        run.push((None, off, tm, None));
+                    }
+                    Some((pos, name)) => {
+                        run.push((Some(*pos), off, tm, name.clone()));
+                    }
+                }
+                off += 1;
+                i += 1;
+            }
+            if unresolved {
+                for (_, _, tm, _) in run {
+                    out.push(tm);
+                }
+            } else {
+                run.sort_by_key(|(pos, off, _, _)| (pos.unwrap_or(usize::MAX), *off));
+                for (_, _, mut tm, name) in run {
+                    if tm.name.as_ref().and_then(Value::as_str).is_none_or(str::is_empty) {
+                        if let Some(name) = name {
+                            tm.name = Some(Value::String(name));
+                        }
+                    }
+                    out.push(tm);
+                }
+            }
+        }
+        out
+    }
+
+    /// Normalise tool specs into the `{"type": "function", "function": {...}}`
+    /// shape the Qwen4 protocol renders.
+    pub fn normalize_tools(tools: Option<&[Value]>) -> Result<Vec<Value>> {
+        let Some(tools) = tools else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(tools.len());
+        for t in tools {
+            let Some(obj) = t.as_object() else {
+                return chat_err(format!("unsupported tool spec: {t}"));
+            };
+            let is_function = obj.get("type").and_then(Value::as_str) == Some("function");
+            if is_function && obj.contains_key("function") {
+                out.push(t.clone());
+            } else if obj.contains_key("function") {
+                let mut map = Map::new();
+                map.insert("type".to_string(), Value::String("function".to_string()));
+                map.insert("function".to_string(), obj["function"].clone());
+                out.push(Value::Object(map));
+            } else {
+                let mut map = Map::new();
+                map.insert("type".to_string(), Value::String("function".to_string()));
+                map.insert("function".to_string(), t.clone());
+                out.push(Value::Object(map));
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn tc_fields(tc: &Value) -> (String, Option<&Value>) {
+        let Some(obj) = tc.as_object() else {
+            return (String::new(), None);
+        };
+        if let Some(Value::Object(function)) = obj.get("function") {
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            return (name, function.get("arguments"));
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        (name, obj.get("arguments"))
+    }
+
+    /// Normalise tool arguments into an ordered list of `(key, text)` pairs.
+    #[cfg(test)]
+    pub(crate) fn normalize_arguments(arguments: Option<&Value>) -> Result<Vec<(String, String)>> {
+        qwen4::normalize_arguments(arguments)
+    }
+}
+
+/// Split a generated assistant response into content, reasoning and tool calls.
+///
+/// Auto-detects Inkling2 vs Qwen4 from the presence of `<|message_model|>`.
+pub fn parse_assistant_response_ids(tok: &CoreBpe, ids: &[u32]) -> Result<ParsedResponse> {
+    let format = if tok.special_id(MESSAGE_MODEL).is_some() {
+        ChatFormat::Inkling2
+    } else {
+        ChatFormat::Qwen4
+    };
+    parse_assistant_response_ids_with_format(tok, ids, format)
+}
+
+/// Split a generated assistant response using an explicit [`ChatFormat`].
+pub fn parse_assistant_response_ids_with_format(
+    tok: &CoreBpe,
+    ids: &[u32],
+    format: ChatFormat,
+) -> Result<ParsedResponse> {
+    match format {
+        ChatFormat::Qwen4 => qwen4::parse_response_ids(tok, ids),
+        ChatFormat::Inkling2 => inkling2::parse_response_ids(tok, ids),
+    }
+}
+
+// ---- shared helpers ---------------------------------------------------
+
+/// Render text as data (control tokens are *not* recognised).
+pub(crate) fn dt(segs: &mut Vec<Segment>, text: &str, tag: &str, trainable: bool) {
+    if text.is_empty() {
+        return;
+    }
+    segs.push(Segment {
+        text: text.to_string(),
+        allow_special: false,
+        trainable,
+        tag: tag.to_string(),
+    });
+}
+
+/// Render text as scaffolding (control tokens *are* recognised).
+pub(crate) fn sp(segs: &mut Vec<Segment>, text: &str, tag: &str, trainable: bool) {
+    if text.is_empty() {
+        return;
+    }
+    segs.push(Segment {
+        text: text.to_string(),
+        allow_special: true,
+        trainable,
+        tag: tag.to_string(),
+    });
+}
+
+/// CPython's `str.strip()` whitespace set: Unicode `White_Space` plus the
+/// four C0 separators U+001C..U+001F.
+fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}')
+}
+
+pub(crate) fn py_strip_start(s: &str) -> &str {
+    s.trim_start_matches(is_py_space)
+}
+
+pub(crate) fn py_strip_end(s: &str) -> &str {
+    s.trim_end_matches(is_py_space)
+}
+
+pub(crate) fn py_strip(s: &str) -> &str {
+    py_strip_end(py_strip_start(s))
+}
+
+/// `str(value)` for the id-ish values the protocol compares as strings.
+pub(crate) fn value_to_key(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Null => "None".to_string(),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(u) = n.as_u64() {
+                u.to_string()
+            } else {
+                n.to_string()
+            }
+        }
+        other => py_dumps(other),
+    }
+}
+
+/// The protocol's `_as_text`: strings verbatim, everything else as JSON.
+pub(crate) fn as_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => py_dumps(other),
+    }
+}
+
+/// The protocol's `_reasoning_to_text`.
+pub(crate) fn reasoning_to_text(reasoning: Option<&Value>) -> String {
+    match reasoning {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    Value::String(s) => out.push_str(s),
+                    Value::Object(obj)
+                        if matches!(obj.get("type"), None | Some(Value::Null))
+                            || obj.get("type").and_then(Value::as_str) == Some("text") =>
+                    {
+                        out.push_str(obj.get("text").and_then(Value::as_str).unwrap_or_default());
+                    }
+                    other => out.push_str(&as_text(other)),
+                }
+            }
+            out
+        }
+        Some(other) => as_text(other),
+    }
+}
+
+pub(crate) fn find_from(ids: &[u32], needle: u32, from: usize) -> Option<usize> {
+    ids[from..].iter().position(|&x| x == needle).map(|p| p + from)
+}
+
+pub(crate) fn require_special(tok: &CoreBpe, content: &str) -> Result<u32> {
+    tok.special_id(content)
+        .ok_or_else(|| TokenizerError::Chat(format!("{content:?} is not a control token")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reference `THINKING_MAPPING` table.
+    #[test]
+    fn thinking_controls_mapping() {
+        use ReasoningEffort::*;
+        let cases: &[(Option<bool>, Option<ReasoningEffort>, Option<ReasoningEffort>)] = &[
+            (None, None, Some(High)),
+            (None, Some(Off), Some(Off)),
+            (None, Some(Minimal), Some(Minimal)),
+            (None, Some(Low), Some(Low)),
+            (None, Some(Medium), Some(Medium)),
+            (None, Some(High), Some(High)),
+            (None, Some(XHigh), Some(XHigh)),
+            (Some(false), None, Some(Off)),
+            (Some(false), Some(Off), Some(Off)),
+            (Some(false), Some(Low), None),
+            (Some(false), Some(High), None),
+            (Some(false), Some(XHigh), None),
+            (Some(true), None, Some(High)),
+            (Some(true), Some(Off), None),
+            (Some(true), Some(Low), Some(Low)),
+            (Some(true), Some(High), Some(High)),
+            (Some(true), Some(XHigh), Some(XHigh)),
+        ];
+        for (enable, effort, expected) in cases {
+            let got = ChatEncoder::normalize_thinking_controls(*enable, *effort);
+            match expected {
+                Some(e) => assert_eq!(got.unwrap(), *e, "enable={enable:?} effort={effort:?}"),
+                None => assert!(got.is_err(), "enable={enable:?} effort={effort:?} must conflict"),
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_instruction_text() {
+        assert_eq!(
+            ChatEncoder::reasoning_instruction(ReasoningEffort::High),
+            "Reasoning effort is set to high."
+        );
+        assert_eq!(
+            ChatEncoder::reasoning_instruction(ReasoningEffort::XHigh),
+            "Reasoning effort is set to xhigh."
+        );
+    }
+
+    #[test]
+    fn python_strip_semantics() {
+        assert_eq!(py_strip("  hi  "), "hi");
+        assert_eq!(py_strip("\u{1c}x\u{1f}"), "x");
+        assert_eq!(py_strip_start("  hi  "), "hi  ");
+        assert_eq!(py_strip_end("  hi  "), "  hi");
+        assert_eq!(py_strip("   "), "");
+    }
+
+    #[test]
+    fn tool_spec_normalisation() {
+        let bare = serde_json::json!({"name": "f", "parameters": {"type": "object"}});
+        let normalized = ChatEncoder::normalize_tools(Some(std::slice::from_ref(&bare))).unwrap();
+        assert_eq!(normalized[0]["type"], "function");
+        assert_eq!(normalized[0]["function"]["name"], "f");
+
+        let wrapped = serde_json::json!({"type": "function", "function": {"name": "f"}});
+        let normalized = ChatEncoder::normalize_tools(Some(std::slice::from_ref(&wrapped))).unwrap();
+        assert_eq!(normalized[0], wrapped);
+    }
+
+    #[test]
+    fn arguments_normalisation() {
+        let from_string = serde_json::json!({"a": 1, "b": "x"});
+        let pairs =
+            ChatEncoder::normalize_arguments(Some(&serde_json::json!("{\"a\": 1, \"b\": \"x\"}")))
+                .unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0], ("a".to_string(), "1".to_string()));
+
+        let from_dict = serde_json::json!({"a": 1});
+        let pairs = ChatEncoder::normalize_arguments(Some(&from_dict)).unwrap();
+        assert_eq!(pairs, vec![("a".to_string(), "1".to_string())]);
+
+        // strict: unparseable JSON is an error
+        assert!(ChatEncoder::normalize_arguments(Some(&serde_json::json!("not json"))).is_err());
+        // strict: a JSON scalar is not a valid argument container
+        assert!(
+            ChatEncoder::normalize_arguments(Some(&serde_json::json!("\"scalar\""))).is_err()
+        );
+        assert_eq!(from_string["a"], 1);
+    }
+}

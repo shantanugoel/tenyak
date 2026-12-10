@@ -41,7 +41,7 @@ use tenyak_serve::grammar::{build_lark, Grammars, Spec, ToolChoice, ToolDef, Too
 use tenyak_serve::sampler::SamplingParams;
 use tenyak_serve::stop::StopSpec;
 use tenyak_serve::worker::WorkerStats;
-use tenyak_tokenizer::{ChatOptions, Message, ReasoningEffort, Tokenizer};
+use tenyak_tokenizer::{ChatFormat, ChatOptions, Message, ReasoningEffort, Tokenizer};
 
 const SLOTS: usize = 4;
 const MAX_LEN: usize = 4096;
@@ -148,7 +148,10 @@ fn main() {
         std::process::exit(1);
     }
     let vocab = engine.cfg.vocab_size;
-    let im_end = tok.special_token_id("<|im_end|>").expect("<|im_end|>");
+    let fmt = tok.chat_format();
+    let im_end = tok
+        .special_token_id(fmt.end_of_turn_token())
+        .expect("end-of-turn special token");
     let mut stop_tokens = vec![engine.eos() as u32, im_end];
     stop_tokens.extend(tok.special_token_id("<|endoftext|>"));
     eprintln!("engine up in {:.1}s ({drafter})", t0.elapsed().as_secs_f64());
@@ -218,12 +221,20 @@ fn main() {
     ];
 
     let grammars = Grammars::new(tok.clone(), vocab, im_end);
-    let tool_tokens = ToolTokens {
-        open: tok.special_token_id("<tool_call>").expect("<tool_call>"),
-        close: tok.special_token_id("</tool_call>").expect("</tool_call>"),
+    let tool_tokens = match fmt {
+        ChatFormat::Qwen4 => {
+            let (open_name, close_name) = fmt.tool_delimiters();
+            Some(ToolTokens {
+                open: tok.special_token_id(open_name).expect("tool open"),
+                close: tok.special_token_id(close_name).expect("tool close"),
+            })
+        }
+        ChatFormat::Inkling2 => None,
     };
-    let larks: Vec<String> =
-        cases.iter().map(|c| build_lark(&c.spec, Some(tool_tokens)).expect("grammar").expect("a grammar")).collect();
+    let larks: Vec<String> = cases
+        .iter()
+        .map(|c| build_lark(fmt, &c.spec, tool_tokens).expect("grammar").expect("a grammar"))
+        .collect();
 
     // ---- one run of all four ------------------------------------------------
     let stats = Arc::new(WorkerStats::new(MAX_LEN));
@@ -248,10 +259,9 @@ fn main() {
                 seed: c.seed,
                 stops: StopSpec::default(),
                 stop_tokens: stop_tokens.clone(),
-                think_open: tok.special_token_id("<think>"),
-                think_close: tok.special_token_id("</think>"),
-                starts_in_reasoning: c.thinking,
-                tool_call_open: Some(tool_tokens.open),
+                chat_stream: true,
+                starts_in_reasoning: c.thinking && fmt.opens_thinking_in_prompt(),
+                parse_tools: true,
                 grammar: None,
                 events: tx,
                 arrived: Instant::now(),
@@ -306,8 +316,13 @@ fn main() {
         let valid = if c.spec.json.is_some() {
             serde_json::from_str::<Value>(o.content.trim()).map(|v| v.is_object()).unwrap_or(false)
         } else {
-            // the template wrote `<think></think>`; the parser wants it back
-            let mut ids = vec![tok.special_token_id("<think>").unwrap(), tok.special_token_id("</think>").unwrap()];
+            // When the template opened/closed `<think></think>`, the parser wants it back.
+            let mut ids = Vec::new();
+            if fmt.opens_thinking_in_prompt() {
+                let (open, close) = fmt.reasoning_delimiters();
+                ids.push(tok.special_token_id(open).expect("reasoning open"));
+                ids.push(tok.special_token_id(close).expect("reasoning close"));
+            }
             ids.extend(&o.tokens);
             match tok.parse_assistant_response_ids(&ids) {
                 Ok(p) => !p.tool_calls.is_empty()
@@ -317,7 +332,7 @@ fn main() {
         };
         let ended = o.tokens.last() == Some(&im_end);
         check(
-            &format!("plain, {}: output valid and ended by <|im_end|>", c.name),
+            &format!("plain, {}: output valid and ended by {}", c.name, fmt.end_of_turn_token()),
             valid && ended,
             format!(
                 "{} tokens{}: {:?}",

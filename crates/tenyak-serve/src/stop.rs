@@ -145,6 +145,18 @@ impl StreamDecoder {
         s
     }
 
+    /// Flush any held-back tail and reset buffered bytes/tokens for the next
+    /// message segment (so stop strings do not match across segment boundaries).
+    pub fn flush_segment(&mut self) -> String {
+        let tail = self.take_tail();
+        if self.hit.is_none() {
+            self.tokens.clear();
+            self.bytes.clear();
+            self.emitted = 0;
+        }
+        tail
+    }
+
     fn text_end(&self) -> usize {
         match self.hit {
             Some(hit) if !self.stops.include_stop => self.bytes.len() - hit.bytes,

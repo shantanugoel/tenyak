@@ -10,11 +10,20 @@ use serde_json::Value;
 /// Serialize like `json.dumps(value, ensure_ascii=False)`.
 pub fn py_dumps(value: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, value);
+    write_value(&mut out, value, false, false);
     out
 }
 
-fn write_value(out: &mut String, value: &Value) {
+/// Serialize like `json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys)`.
+pub fn py_dumps_compact(value: &Value, sort_keys: bool) -> String {
+    let mut out = String::new();
+    write_value(&mut out, value, true, sort_keys);
+    out
+}
+
+fn write_value(out: &mut String, value: &Value, compact: bool, sort_keys: bool) {
+    let item_sep = if compact { "," } else { ", " };
+    let kv_sep = if compact { ":" } else { ": " };
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -34,21 +43,34 @@ fn write_value(out: &mut String, value: &Value) {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(item_sep);
                 }
-                write_value(out, item);
+                write_value(out, item, compact, sort_keys);
             }
             out.push(']');
         }
         Value::Object(map) => {
             out.push('{');
-            for (i, (key, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
+            if sort_keys {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by_key(|(a, _)| *a);
+                for (i, (key, item)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(item_sep);
+                    }
+                    write_string(out, key);
+                    out.push_str(kv_sep);
+                    write_value(out, item, compact, sort_keys);
                 }
-                write_string(out, key);
-                out.push_str(": ");
-                write_value(out, item);
+            } else {
+                for (i, (key, item)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(item_sep);
+                    }
+                    write_string(out, key);
+                    out.push_str(kv_sep);
+                    write_value(out, item, compact, sort_keys);
+                }
             }
             out.push('}');
         }
@@ -147,8 +169,16 @@ mod tests {
 
     #[test]
     fn separators_match_cpython() {
-        let v = json!({"a": 1, "b": [1, 2]});
-        assert_eq!(py_dumps(&v), r#"{"a": 1, "b": [1, 2]}"#);
+        let v = json!({"b": [1, 2], "a": {"z": 1, "m": 2}});
+        assert_eq!(py_dumps(&v), r#"{"b": [1, 2], "a": {"z": 1, "m": 2}}"#);
+        assert_eq!(
+            py_dumps_compact(&v, false),
+            r#"{"b":[1,2],"a":{"z":1,"m":2}}"#
+        );
+        assert_eq!(
+            py_dumps_compact(&v, true),
+            r#"{"a":{"m":2,"z":1},"b":[1,2]}"#
+        );
     }
 
     #[test]

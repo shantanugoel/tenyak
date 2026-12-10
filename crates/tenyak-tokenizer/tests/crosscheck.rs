@@ -10,8 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
-use tenyak_tokenizer::{ChatOptions, Message, ReasoningEffort, Tokenizer};
+use serde_json::{json, Value};
+use tenyak_tokenizer::{ChatFormat, ChatOptions, Message, ReasoningEffort, Tokenizer};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -253,4 +253,152 @@ fn message_boundaries_are_message_starts() {
     let (ids2, points2) = tok.apply_chat_template_with_boundaries(&messages[1..], &opts).expect("template");
     assert_eq!(points2.len(), 2);
     assert!(points2[0] < points[0] && ids2[points2[0]] == im_start);
+}
+
+fn inkling_model_dir() -> PathBuf {
+    repo_root().join("models").join("inkling-2-mini")
+}
+
+fn load_inkling_tokenizer() -> Option<Tokenizer> {
+    let dir = inkling_model_dir();
+    if !dir.join("tiktoken").join("tokenizer.model").exists() {
+        eprintln!("skipping: no vocabulary at {}", dir.display());
+        return None;
+    }
+    Some(Tokenizer::load(&dir).expect("inkling2 tokenizer loads"))
+}
+
+#[test]
+fn inkling2_metadata_and_ordinary_special_split() {
+    let Some(tok) = load_inkling_tokenizer() else { return };
+    assert_eq!(tok.chat_format(), ChatFormat::Inkling2);
+    assert_eq!(tok.vocab_size(), 200_058);
+    assert_eq!(tok.num_base_tokens(), 199_998);
+    assert_eq!(tok.eos_id(), Some(200_006));
+    assert_eq!(tok.bos_id(), None);
+    assert_eq!(tok.pad_id(), Some(199_999));
+    assert_eq!(tok.special_token_id("<|message_model|>"), Some(200_001));
+
+    let literal = "<|endoftext|><|end_message|>";
+    assert_eq!(tok.encode(literal), vec![199_999, 200_010]);
+    let ordinary = tok.encode_ordinary(literal);
+    assert!(ordinary.iter().all(|&id| id < 199_998));
+    assert_eq!(tok.decode(&ordinary), literal);
+}
+
+#[test]
+fn inkling2_chat_template_boundaries_and_parsing() {
+    let Some(tok) = load_inkling_tokenizer() else { return };
+    let messages = vec![
+        Message::new("system", "You are concise."),
+        Message::new("user", "First question? <|end_message|>"),
+        Message::from_value(&json!({
+            "role": "assistant",
+            "reasoning_content": "Thinking...",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "arguments": {"z": 2, "a": {"k2": 1, "k1": 2}}
+                }
+            }]
+        }))
+        .unwrap(),
+        Message::from_value(&json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "{\"temp\": 21}"
+        }))
+        .unwrap(),
+        Message::from_value(&json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "And look:"},
+                {"type": "image"}
+            ]
+        }))
+        .unwrap(),
+    ];
+    let opts = ChatOptions {
+        tools: Some(vec![json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Weather lookup",
+                "parameters": {"type": "object", "properties": {"z": {"type": "integer"}}, "required": ["z"]}
+            }
+        })]),
+        add_generation_prompt: true,
+        enable_thinking: None,
+        reasoning_effort: None,
+        preserve_thinking: Some(true),
+    };
+
+    let rendered = tok.render_chat_string(&messages, &opts).unwrap();
+    assert!(rendered.starts_with("<|message_system|>tool_declare<|content_xml|>"));
+    assert!(rendered.contains("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"));
+    assert!(rendered.contains(r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"a":{"k2":1,"k1":2},"z":2}}<|end_message|><|content_model_end_sampling|>"#));
+    assert!(rendered.contains("<|message_tool|>get_weather<|content_text|>{\"temp\": 21}<|end_message|>"));
+    assert!(rendered.ends_with("<|message_user|><|content_image|><|unused_200054|><|end_message|>"));
+
+    let (ids, points) = tok.apply_chat_template_with_boundaries(&messages, &opts).unwrap();
+    assert_eq!(ids, tok.apply_chat_template(&messages, &opts).unwrap());
+    let msg_user = tok.special_token_id("<|message_user|>").unwrap();
+    assert_eq!(points.len(), 2, "{points:?}");
+    for &p in &points {
+        assert_eq!(ids[p], msg_user);
+    }
+    // Literal <|end_message|> in first user message stayed ordinary text:
+    // only the 4 scaffolding <|end_message|> tokens (user, thinking, tool_call, tool) appear.
+    let end_msg = tok.special_token_id("<|end_message|>").unwrap();
+    let user1_slice = &ids[points[0]..points[1]];
+    assert_eq!(user1_slice.iter().filter(|&&t| t == end_msg).count(), 4);
+
+    // Response parsing
+    let resp_str = concat!(
+        "<|message_model|><|content_thinking|>step 1<|end_message|>",
+        "<|message_model|><|content_thinking|> step 2<|end_message|>",
+        "<|message_model|><|content_text|>Hello<|end_message|>",
+        "<|message_model|><|content_tool_error|>!warn<|end_message|>",
+        "<|message_model|>fn_a<|content_invoke_tool_json|>{\"name\":\"fn_a\",\"args\":{\"x\":1}}<|end_message|>",
+        "<|content_model_end_sampling|>"
+    );
+    let resp_ids = tok.encode(resp_str);
+    let parsed = tok.parse_assistant_response_ids(&resp_ids).unwrap();
+    assert_eq!(parsed.reasoning_content.as_deref(), Some("step 1 step 2"));
+    assert_eq!(parsed.content.as_deref(), Some("Hello!warn"));
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "fn_a");
+    assert_eq!(parsed.tool_calls[0].arguments["x"], 1);
+}
+
+#[test]
+fn inkling2_loads_from_tokenizer_json_without_tiktoken() {
+    let Some(tk_tok) = load_inkling_tokenizer() else { return };
+    let src = inkling_model_dir();
+    if !src.join("tokenizer.json").exists() {
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("tenyak_tok_json_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src.join("tokenizer.json"), tmp_dir.join("tokenizer.json")).unwrap();
+    std::fs::copy(src.join("tokenizer_config.json"), tmp_dir.join("tokenizer_config.json")).unwrap();
+
+    let hf_tok = Tokenizer::load(&tmp_dir).expect("loads from tokenizer.json only");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert_eq!(hf_tok.chat_format(), ChatFormat::Inkling2);
+    assert_eq!(hf_tok.vocab_size(), tk_tok.vocab_size());
+    assert_eq!(hf_tok.num_base_tokens(), tk_tok.num_base_tokens());
+    assert_eq!(hf_tok.eos_id(), tk_tok.eos_id());
+    assert_eq!(hf_tok.pad_id(), tk_tok.pad_id());
+
+    let sample = "Hello can't won't <|endoftext|> 你好🚀 12345";
+    assert_eq!(hf_tok.encode(sample), tk_tok.encode(sample));
+    assert_eq!(hf_tok.encode_ordinary(sample), tk_tok.encode_ordinary(sample));
 }

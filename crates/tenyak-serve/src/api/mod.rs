@@ -262,17 +262,19 @@ pub struct ChatDefaults {
     pub preserve_thinking: Option<bool>,
 }
 
-/// `reasoning_effort` as clients send it: the model's four levels, plus
-/// OpenAI's names for the nearest ones.
+/// `reasoning_effort` as clients send it: supports all levels across Qwen4
+/// (`xhigh`, `high`, `low`, `off`) and Inkling2 (`xhigh`, `high`, `medium`,
+/// `low`, `minimal`, `off`), plus OpenAI aliases (`max`, `none`).
 pub fn parse_effort(s: &str) -> Result<ReasoningEffort, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "xhigh" | "max" => Ok(ReasoningEffort::XHigh),
-        "high" | "medium" => Ok(ReasoningEffort::High),
-        "low" | "minimal" => Ok(ReasoningEffort::Low),
+        "high" => Ok(ReasoningEffort::High),
+        "medium" => Ok(ReasoningEffort::Medium),
+        "low" => Ok(ReasoningEffort::Low),
+        "minimal" => Ok(ReasoningEffort::Minimal),
         "off" | "none" => Ok(ReasoningEffort::Off),
         other => Err(format!(
-            "unsupported reasoning_effort {other:?}: this model takes xhigh, high, low or off \
-             (medium is high, minimal is low, none is off)"
+            "unsupported reasoning_effort {other:?}: expected one of xhigh, max, high, medium, low, minimal, off, none"
         )),
     }
 }
@@ -692,7 +694,7 @@ impl Api {
     pub(super) fn stop_tokens(&self, extra: &[u32]) -> Vec<u32> {
         let mut v: Vec<u32> = vec![self.engine_eos];
         v.extend_from_slice(&self.config_eos);
-        for name in ["<|im_end|>", "<|endoftext|>"] {
+        for &name in self.tok.chat_format().stop_token_names() {
             if let Some(id) = self.tok.special_token_id(name) {
                 v.push(id);
             }
@@ -1159,6 +1161,12 @@ mod tests {
     #[test]
     fn effort_names() {
         assert_eq!(parse_effort("XHIGH").unwrap(), ReasoningEffort::XHigh);
+        assert_eq!(parse_effort("max").unwrap(), ReasoningEffort::XHigh);
+        assert_eq!(parse_effort("high").unwrap(), ReasoningEffort::High);
+        assert_eq!(parse_effort("medium").unwrap(), ReasoningEffort::Medium);
+        assert_eq!(parse_effort("low").unwrap(), ReasoningEffort::Low);
+        assert_eq!(parse_effort("minimal").unwrap(), ReasoningEffort::Minimal);
+        assert_eq!(parse_effort("off").unwrap(), ReasoningEffort::Off);
         assert_eq!(parse_effort("none").unwrap(), ReasoningEffort::Off);
         assert!(parse_effort("").is_err());
     }

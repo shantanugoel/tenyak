@@ -33,7 +33,11 @@ use tenyak_serve::grammar::{build_lark, Grammars, Spec, ToolChoice};
 use tenyak_serve::sampler::SamplingParams;
 use tenyak_serve::stop::StopSpec;
 use tenyak_serve::worker::WorkerStats;
-use tenyak_tokenizer::{ChatOptions, Message, Tokenizer};
+use tenyak_tokenizer::vocab::{
+    CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_TEXT, CONTENT_TEXT, CONTENT_THINKING,
+    CONTENT_TOOL_ERROR, END_MESSAGE, MESSAGE_MODEL,
+};
+use tenyak_tokenizer::{ChatFormat, ChatOptions, Message, Tokenizer};
 
 const MAX_LEN: usize = 4096;
 const ROW_BUDGET: usize = 2048;
@@ -60,7 +64,10 @@ fn main() {
         Engine::new(dir, ROW_BUDGET, slots, MAX_LEN, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
     let dflash = engine.enable_dflash_from_env().expect("dflash");
     let vocab = engine.cfg.vocab_size;
-    let im_end = tok.special_token_id("<|im_end|>").expect("<|im_end|>");
+    let fmt = tok.chat_format();
+    let im_end = tok
+        .special_token_id(fmt.end_of_turn_token())
+        .expect("end-of-turn special token");
     let mut stop_tokens = vec![engine.eos() as u32, im_end];
     stop_tokens.extend(tok.special_token_id("<|endoftext|>"));
     let grammars = Grammars::new(tok.clone(), vocab, im_end);
@@ -86,8 +93,16 @@ fn main() {
             "required": ["name", "description"], "additionalProperties": false}}},
         "required": ["items"], "additionalProperties": false
     });
-    let any = "start: /(?s:.*)/\n".to_string();
+    let any = match fmt {
+        ChatFormat::Qwen4 => "start: /(?s:.*)/\n".to_string(),
+        ChatFormat::Inkling2 => format!(
+            "FREE: /(?s:.*)/\n\
+             block: {MESSAGE_MODEL} FREE? ({CONTENT_THINKING} | {CONTENT_TEXT} | {CONTENT_TOOL_ERROR} | {CONTENT_INVOKE_TOOL_TEXT} | {CONTENT_INVOKE_TOOL_JSON}) FREE {END_MESSAGE}\n\
+             start: block*\n"
+        ),
+    };
     let json_lark = build_lark(
+        fmt,
         &Spec { json: Some(schema), tools: Vec::new(), choice: ToolChoice::Auto, parallel: true },
         None,
     )
@@ -120,10 +135,9 @@ fn main() {
                         seed: None,
                         stops: StopSpec::default(),
                         stop_tokens: stop_tokens.clone(),
-                        think_open: tok.special_token_id("<think>"),
-                        think_close: tok.special_token_id("</think>"),
+                        chat_stream: true,
                         starts_in_reasoning: false,
-                        tool_call_open: None,
+                        parse_tools: false,
                         grammar: None,
                         events: tx,
                         arrived: Instant::now(),

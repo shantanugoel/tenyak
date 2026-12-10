@@ -183,6 +183,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
+                    "chat_format": format!("{:?}", tokenizer.chat_format()),
                     "vocab_size": tokenizer.vocab_size(),
                     "num_base_tokens": tokenizer.num_base_tokens(),
                     "eos_id": tokenizer.eos_id(),

@@ -217,7 +217,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, String> {
 
 /// The EXIF orientation of a PNG's `eXIf` chunk (the last one, as Pillow keeps
 /// the last), wherever it sits relative to `IDAT`.
-fn png_exif_orientation(bytes: &[u8]) -> Option<u16> {
+pub(crate) fn png_exif_orientation(bytes: &[u8]) -> Option<u16> {
     let mut pos = 8usize;
     let mut exif: Option<&[u8]> = None;
     while pos + 8 <= bytes.len() {
@@ -657,6 +657,14 @@ impl RgbImage {
 // PNG
 // ---------------------------------------------------------------------------
 
+/// Raw decoded PNG before alpha compositing.
+pub(crate) enum DecodedPng {
+    /// Opaque RGB image (`has_transparency_data == false`).
+    Rgb(RgbImage),
+    /// RGBA image (`has_transparency_data == true`), row-major `(height, width, 4)`.
+    Rgba { width: u32, height: u32, data: Vec<u8> },
+}
+
 /// Decode a PNG to 8-bit RGB, matching Pillow 10.2.0's
 /// `Image.open(p).convert("RGB")` (with `alpha_composite` onto opaque white when
 /// the image carries alpha or `tRNS`).
@@ -668,6 +676,26 @@ impl RgbImage {
 /// [`decode_image`] dispatches between this and the JPEG decoder; everything
 /// downstream of [`process_rgb`] only needs an [`RgbImage`].
 pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
+    match decode_png_raw(bytes)? {
+        DecodedPng::Rgb(img) => Ok(img),
+        DecodedPng::Rgba { width, height, data } => {
+            let npix = width as usize * height as usize;
+            let mut out = vec![0u8; npix * CHANNELS];
+            for i in 0..npix {
+                let p = &data[i * 4..i * 4 + 4];
+                let rgb = alpha_over_white([p[0], p[1], p[2]], p[3]);
+                out[i * CHANNELS] = rgb[0];
+                out[i * CHANNELS + 1] = rgb[1];
+                out[i * CHANNELS + 2] = rgb[2];
+            }
+            Ok(RgbImage { width, height, data: out })
+        }
+    }
+}
+
+/// Decode a PNG to either opaque 8-bit RGB or 8-bit RGBA (when the PNG has an
+/// alpha channel or a `tRNS` chunk).
+pub(crate) fn decode_png_raw(bytes: &[u8]) -> Result<DecodedPng, String> {
     if bytes.len() < 8 || bytes[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
             return Err("this is a JPEG: decode it with decode_image or jpeg::decode_jpeg".to_string());
@@ -838,8 +866,9 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
 
     let has_alpha = matches!(color_type, 4 | 6) || trns.is_some();
 
-    // ---- to RGB ----------------------------------------------------------
-    let mut out = vec![0u8; npix * CHANNELS];
+    // ---- to RGB / RGBA ---------------------------------------------------
+    let stride_px = if has_alpha { 4 } else { CHANNELS };
+    let mut out = vec![0u8; npix * stride_px];
     for i in 0..npix {
         let px = &samples[i * spp..(i + 1) * spp];
         let (rgb, a): ([u8; 3], u8) = match color_type {
@@ -924,17 +953,19 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, String> {
             _ => unreachable!(),
         };
 
-        let rgb = if has_alpha {
-            alpha_over_white(rgb, a)
-        } else {
-            rgb
-        };
-        out[i * CHANNELS] = rgb[0];
-        out[i * CHANNELS + 1] = rgb[1];
-        out[i * CHANNELS + 2] = rgb[2];
+        out[i * stride_px] = rgb[0];
+        out[i * stride_px + 1] = rgb[1];
+        out[i * stride_px + 2] = rgb[2];
+        if has_alpha {
+            out[i * stride_px + 3] = a;
+        }
     }
 
-    Ok(RgbImage { width, height, data: out })
+    if has_alpha {
+        Ok(DecodedPng::Rgba { width, height, data: out })
+    } else {
+        Ok(DecodedPng::Rgb(RgbImage { width, height, data: out }))
+    }
 }
 
 /// `_simple_palette` from `PngImagePlugin`: `^\xff*\x00\xff*$`.

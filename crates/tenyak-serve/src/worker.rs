@@ -240,6 +240,34 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    #[cfg(test)]
+    pub(crate) fn dummy() -> Self {
+        let (cmd, _rx) = channel();
+        WorkerHandle {
+            cmd,
+            stats: Arc::new(WorkerStats::new(1024)),
+            info: EngineInfo {
+                vocab: 0,
+                eos: 0,
+                max_len: 1024,
+                slots: 1,
+                has_vision: false,
+                prefix_checkpoints: None,
+                prefix_snapshot_bytes: 0,
+                prefix_pool_bytes: 0,
+                prefix_store_bytes: 0,
+                prefix_store_disk_bytes: 0,
+                prefix_store_disk_recovered: 0,
+                kv_token_bytes: 0,
+                kv_budget: None,
+                state_bytes: 0,
+                kv_dtype: tenyak_engine::KvDtype::Bf16,
+                kv_slot_max_bytes: 0,
+            },
+            thread: None,
+        }
+    }
+
     /// Hand a request to the engine thread and wait for its id (with
     /// `n > 1` choices, its first choice's: [`WorkerHandle::cancel`] with
     /// it cancels them all).
