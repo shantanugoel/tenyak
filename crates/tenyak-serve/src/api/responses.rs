@@ -204,7 +204,7 @@ impl Api {
         s.send(conn, "response.in_progress", json!({"response": skeleton}))?;
         let (mut reasoning, mut content) = (String::new(), String::new());
         self.drive_chat(conn, id, rx, chat, KEEPALIVE, |conn, piece| match piece {
-            Piece::Idle => conn.write_chunk(b": keep-alive\n\n"),
+            Piece::Idle => super::sse::send_keepalive(conn),
             Piece::Reasoning(t) => {
                 reasoning.push_str(&t);
                 s.delta(conn, Kind::Reasoning, t)
@@ -275,7 +275,7 @@ impl Events<'_> {
         v["type"] = json!(kind);
         v["sequence_number"] = json!(self.seq);
         self.seq += 1;
-        conn.write_chunk(format!("event: {kind}\ndata: {v}\n\n").as_bytes())
+        super::sse::send_event(conn, kind, &v)
     }
 
     fn delta(&mut self, conn: &mut Conn, kind: Kind, text: String) -> io::Result<()> {

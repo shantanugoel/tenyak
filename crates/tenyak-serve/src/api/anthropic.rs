@@ -214,8 +214,8 @@ impl Api {
 
 /// One SSE event, named after its `type`.
 fn send(conn: &mut Conn, v: Value) -> io::Result<()> {
-    let kind = v["type"].as_str().unwrap_or("error").to_string();
-    conn.write_chunk(format!("event: {kind}\ndata: {v}\n\n").as_bytes())
+    let kind = v["type"].as_str().unwrap_or("error");
+    super::sse::send_event(conn, kind, &v)
 }
 
 /// A streamed message's content blocks: the open text or thinking block,
