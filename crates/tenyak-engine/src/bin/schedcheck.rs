@@ -776,13 +776,14 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     let trace = std::env::var_os("TENYAK_INV_TRACE").is_some();
     let geom = |sc: &Scheduler, label: &str| {
         if trace {
+            let in_use: Vec<bool> = (0..sc.engine().slots()).map(|s| sc.engine().is_slot_in_use(s)).collect();
             println!(
                 "trace {label}: running={} waiting={} waiting_choices={} is_idle={} in_use={:?}",
                 sc.running(),
                 sc.waiting(),
                 sc.waiting_choices(),
                 sc.is_idle(),
-                sc.engine().state.in_use,
+                in_use,
             );
         }
     };
@@ -966,7 +967,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
             Err(e) => fail!("{label}: the step failed with an unexpected error: {e}"),
             Ok(_) => fail!("{label}: the step succeeded; the injected copy fault did not fire"),
         }
-        if sc.engine().state.in_use[1] {
+        if sc.engine().is_slot_in_use(1) {
             fail!("{label}: slot 1 is still in use after the failed fork");
         }
         if !sc.is_active(ids[1]) {
@@ -1350,7 +1351,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     }
 
     // ---- the precondition, asserted before the budget is lowered ---------
-    let in_use5: Vec<usize> = (0..sc5.engine().state.slots).filter(|&s| sc5.engine().state.in_use[s]).collect();
+    let in_use5: Vec<usize> = (0..sc5.engine().slots()).filter(|&s| sc5.engine().is_slot_in_use(s)).collect();
     let mut pre5: Vec<String> = Vec::new();
     if sc5.running() != 1 {
         pre5.push(format!("running == {}, not 1", sc5.running()));
@@ -1377,7 +1378,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     // this one prefilling sequence the term below *is* the whole reservation.
     let reserved5 = slot5.map_or(0, |s| sc5.engine().kv_need(s, len5.min(max_len5)));
     if let Some(s) = slot5 {
-        let fed5 = sc5.engine().state.seq_len[s];
+        let fed5 = sc5.engine().seq_len(s);
         if fed5 >= len5 {
             pre5.push(format!("slot {s} has fed {fed5} rows, so the {len5} token prompt is already consumed"));
         }
@@ -1391,7 +1392,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
         if reserved5 == 0 {
             pre5.push(format!("kv_need(slot {s}, {len5}) == 0: the whole reservation is already mapped"));
         }
-        for o in 0..sc5.engine().state.slots {
+        for o in 0..sc5.engine().slots() {
             let held = sc5.engine().kv_slot_bytes(o);
             if o != s && held > 0 {
                 pre5.push(format!("idle slot {o} holds {held} bytes, so kv_room could evict its way out"));
@@ -1469,8 +1470,9 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
             Some(r) => bad5.push(format!("request {id5} ended with {r:?}, not Length")),
             None => bad5.push(format!("request {id5} never fired on_finish")),
         }
-        if sc5.engine().state.in_use.iter().any(|&u| u) {
-            bad5.push(format!("a slot is still in use after the request ended: {:?}", sc5.engine().state.in_use));
+        let still_in_use: Vec<bool> = (0..sc5.engine().slots()).map(|s| sc5.engine().is_slot_in_use(s)).collect();
+        if still_in_use.iter().any(|&u| u) {
+            bad5.push(format!("a slot is still in use after the request ended: {:?}", still_in_use));
         }
         if let Err(e) = sc5.check_invariants() {
             bad5.push(format!("final check_invariants: {e}"));
@@ -2213,7 +2215,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     drain_to_idle(&mut sc, "stage A long drain", 32, &mut fails);
 
     let mut engine = sc.into_engine();
-    for s in 0..engine.state.slots {
+    for s in 0..engine.slots() {
         engine.kv_release(s, None).expect("stage A release");
     }
 
@@ -2286,7 +2288,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: us
     control(&mut sc, &mut fails, &mut tally, "store/point-state-size", store_ctl(StoreCorrupt::PointStateSize));
 
     let mut engine = sc.into_engine();
-    for s in 0..engine.state.slots {
+    for s in 0..engine.slots() {
         engine.kv_release(s, None).expect("stage B release");
     }
     if engine.kv_used() != 0 || engine.kv_budget_shrunk() {

@@ -43,8 +43,11 @@ use std::sync::{Arc, OnceLock};
 use memmap2::{Mmap, MmapOptions};
 use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_HOST_TO_DEVICE};
 
+use crate::config::{ModelArch, ModelConfig};
+use crate::layout::LayoutAdapter;
 use crate::ngram_table::{self, NgramTable};
 use crate::safetensors::{Dtype, ShardHeader};
+use crate::weight::{QuantFormat, WeightMatrix};
 
 /// Options controlling which tensors [`ModelStore`] warms and counts as resident.
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +60,84 @@ impl Default for StoreOptions {
     fn default() -> Self {
         Self { include_mtp: true }
     }
+}
+
+/// Architecture-derived policy controlling host streaming, sliced promotion,
+/// layout adaptation, and external safetensors files.
+#[derive(Debug, Clone)]
+pub struct StorePolicy {
+    /// Tensor name prefixes/markers that stay host-resident and are streamed
+    /// from the page cache rather than promoted to device memory.
+    pub host_stream_prefixes: Vec<&'static str>,
+    /// Tensor name markers eligible for per-expert VMM sliced promotion.
+    pub sliceable_markers: Vec<&'static str>,
+    /// Whether to run [`crate::layout::fuse_per_expert`] on per-expert tensors.
+    pub fuse_per_expert: bool,
+    /// Additional safetensors files in the checkpoint directory to mmap and
+    /// expose as `(filename, tensor_name_prefix)`.
+    pub extra_files: Vec<(String, String)>,
+}
+
+impl StorePolicy {
+    /// Default policy matching Qwen4-35B-A3B checkpoints.
+    pub fn qwen4_default() -> Self {
+        Self {
+            host_stream_prefixes: vec!["ngram_embedding"],
+            sliceable_markers: vec![".experts."],
+            fuse_per_expert: true,
+            extra_files: Vec::new(),
+        }
+    }
+
+    /// Derive a [`StorePolicy`] from a parsed [`ModelConfig`].
+    pub fn from_config(cfg: &ModelConfig, include_mtp: bool) -> Self {
+        match cfg.common.arch {
+            ModelArch::Qwen4Moe => Self::qwen4_default(),
+            ModelArch::Inkling2Loop => Self {
+                host_stream_prefixes: Vec::new(),
+                sliceable_markers: vec![".experts."],
+                fuse_per_expert: false,
+                extra_files: if include_mtp {
+                    vec![("mtp.safetensors".to_string(), "mtp.".to_string())]
+                } else {
+                    Vec::new()
+                },
+            },
+        }
+    }
+
+    pub fn layout_adapter(&self) -> LayoutAdapter {
+        if self.fuse_per_expert {
+            LayoutAdapter::FusePerExpert
+        } else {
+            LayoutAdapter::Identity
+        }
+    }
+
+    pub fn is_host_stream(&self, name: &str) -> bool {
+        self.host_stream_prefixes
+            .iter()
+            .any(|p| name.contains(p))
+    }
+
+    pub fn is_sliceable(&self, name: &str) -> bool {
+        self.sliceable_markers.iter().any(|m| name.contains(m))
+    }
+}
+
+const COMPANION_SUFFIXES: [&str; 4] = [
+    "_scale",
+    "_amax",
+    "_outer_scale_denominator",
+    "_scale_inv",
+];
+
+fn is_companion_name(name: &str) -> bool {
+    COMPANION_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+fn prefixes_overlap(a: &str, b: &str) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 /// A byte range of one shard file.
@@ -259,10 +340,18 @@ pub struct ModelStore {
     pub infos: Vec<TensorInfo>,
     pub index: HashMap<String, usize>,
     pub ngram: Option<NgramTable>,
+    policy: StorePolicy,
+    /// Per-tensor quantization companion ids `[scale, amax, denom]` promoted
+    /// alongside the primary weight tensor.
+    companions: Vec<[Option<usize>; 3]>,
+    /// True for tensors that are companions of another weight tensor.
+    is_companion: Vec<bool>,
     resident: Vec<OnceLock<DeviceBuf>>,
     /// Stacked expert tensors (`[E, ...]`) whose experts become resident one
-    /// at a time; `None` for everything else.  See [`Sliced`].
-    sliced: Vec<Option<Sliced>>,
+    /// at a time; `None` for everything else.  Lazily initialized on first
+    /// device/slicing access so CPU inspection never touches CUDA.  See [`Sliced`].
+    sliced: OnceLock<Vec<Option<Sliced>>>,
+    sliced_init: std::sync::Mutex<()>,
     /// Expert slices a forward pass is waiting for.  Promoter threads take
     /// these before their own background order, and the waiting thread works
     /// the queue too.
@@ -278,7 +367,8 @@ pub struct ModelStore {
     /// Held while a tensor is being promoted, so a second thread asking for it
     /// waits for the first copy instead of reading the tensor again.
     promoting: Vec<std::sync::Mutex<()>>,
-    stream: Stream,
+    stream: OnceLock<Stream>,
+    stream_init: std::sync::Mutex<()>,
     pub warmed_bytes: AtomicU64,
     pub warmed_tensors: AtomicU64,
     /// Nanoseconds spent blocked in first-touch promotion.  A cold call spends
@@ -415,12 +505,21 @@ impl ModelStore {
     /// indexed.  Nothing is copied to the device until [`Self::device_ptr`]
     /// asks for a tensor.
     pub fn open(dir: &Path) -> Result<Self, String> {
-        Self::open_impl(dir, None, StoreOptions::default())
+        Self::open_with_policy(dir, StorePolicy::qwen4_default(), StoreOptions::default())
     }
 
     /// Open the whole checkpoint with explicit residency options.
     pub fn open_with_options(dir: &Path, opts: StoreOptions) -> Result<Self, String> {
-        Self::open_impl(dir, None, opts)
+        Self::open_with_policy(dir, StorePolicy::qwen4_default(), opts)
+    }
+
+    /// Open the whole checkpoint with an explicit [`StorePolicy`] and [`StoreOptions`].
+    pub fn open_with_policy(
+        dir: &Path,
+        policy: StorePolicy,
+        opts: StoreOptions,
+    ) -> Result<Self, String> {
+        Self::open_impl(dir, None, policy, opts)
     }
 
     /// Open only the tensors whose name starts with `prefix`.
@@ -430,115 +529,186 @@ impl ModelStore {
     /// 100 GiB.  Tensors outside the prefix are not indexed and
     /// [`Self::require`] will not find them.
     pub fn open_prefixed(dir: &Path, prefix: &str) -> Result<Self, String> {
-        Self::open_impl(dir, Some(prefix), StoreOptions::default())
+        Self::open_impl(
+            dir,
+            Some(prefix),
+            StorePolicy::qwen4_default(),
+            StoreOptions::default(),
+        )
     }
 
-    fn open_impl(dir: &Path, prefix: Option<&str>, opts: StoreOptions) -> Result<Self, String> {
-        let files = Self::discover(dir, prefix)?;
-        let mut shards = Vec::with_capacity(files.len());
+    /// Open only tensors matching `prefix` with an explicit [`StorePolicy`].
+    pub fn open_prefixed_with_policy(
+        dir: &Path,
+        prefix: &str,
+        policy: StorePolicy,
+        opts: StoreOptions,
+    ) -> Result<Self, String> {
+        Self::open_impl(dir, Some(prefix), policy, opts)
+    }
+
+    fn open_shard(path: &Path) -> Result<Shard, String> {
+        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let header = ShardHeader::parse(&mmap).map_err(|e| format!("{}: {e}", path.display()))?;
+        // A second descriptor for the same file: `posix_fadvise` works on
+        // an fd, and the one `mmap` borrowed is owned by `Mmap`.
+        let fd = std::fs::File::open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .into_raw_fd();
+        let dfd = {
+            use std::os::unix::ffi::OsStrExt;
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECT) }
+        };
+        Ok(Shard {
+            path: path.to_path_buf(),
+            mmap,
+            header,
+            fd,
+            dfd,
+        })
+    }
+
+    fn index_shard(
+        shard_idx: usize,
+        shard: &Shard,
+        name_prefix: &str,
+        filter_prefix: Option<&str>,
+        infos: &mut Vec<TensorInfo>,
+        index: &mut HashMap<String, usize>,
+    ) -> Result<(), String> {
+        let mut names: Vec<&String> = shard.header.tensors.keys().collect();
+        names.sort();
+        for raw_name in names {
+            let full_name = if name_prefix.is_empty() || raw_name.starts_with(name_prefix) {
+                raw_name.clone()
+            } else {
+                format!("{name_prefix}{raw_name}")
+            };
+            if let Some(p) = filter_prefix {
+                if !full_name.starts_with(p) {
+                    continue;
+                }
+            }
+            if index.contains_key(&full_name) {
+                return Err(format!(
+                    "duplicate tensor {full_name} in {}",
+                    shard.path.display()
+                ));
+            }
+            let m = &shard.header.tensors[raw_name];
+            let id = infos.len();
+            let offset = shard.header.data_start + m.start;
+            let nbytes = m.end - m.start;
+            infos.push(TensorInfo {
+                id,
+                name: full_name.clone(),
+                shard: shard_idx,
+                offset,
+                nbytes,
+                shape: m.shape.clone(),
+                dtype: m.dtype,
+                pieces: vec![Piece {
+                    shard: shard_idx,
+                    offset,
+                    nbytes,
+                }],
+            });
+            index.insert(full_name, id);
+        }
+        Ok(())
+    }
+
+    fn discover_companions(
+        infos: &[TensorInfo],
+        index: &HashMap<String, usize>,
+        policy: &StorePolicy,
+    ) -> (Vec<[Option<usize>; 3]>, Vec<bool>) {
+        let mut companions = vec![[None; 3]; infos.len()];
+        let mut is_companion = vec![false; infos.len()];
+        for i in infos {
+            if policy.is_host_stream(&i.name) || is_companion_name(&i.name) {
+                continue;
+            }
+            let scale = index
+                .get(&format!("{}_scale", i.name))
+                .or_else(|| index.get(&format!("{}_scale_inv", i.name)))
+                .copied();
+            let amax = index.get(&format!("{}_amax", i.name)).copied();
+            let denom = index
+                .get(&format!("{}_outer_scale_denominator", i.name))
+                .copied();
+            let entry = [scale, amax, denom];
+            for cid in entry.into_iter().flatten() {
+                is_companion[cid] = true;
+            }
+            companions[i.id] = entry;
+        }
+        (companions, is_companion)
+    }
+
+    fn open_impl(
+        dir: &Path,
+        prefix: Option<&str>,
+        policy: StorePolicy,
+        opts: StoreOptions,
+    ) -> Result<Self, String> {
+        let files = Self::discover(dir, prefix, &policy.extra_files)?;
+        let mut shards = Vec::with_capacity(files.len() + policy.extra_files.len());
         let mut infos = Vec::new();
         let mut index = HashMap::new();
 
-        for (si, path) in files.iter().enumerate() {
-            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let mmap = unsafe { MmapOptions::new().map(&file) }
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let header = ShardHeader::parse(&mmap).map_err(|e| format!("{}: {e}", path.display()))?;
-            let mut names: Vec<&String> = header.tensors.keys().collect();
-            names.sort();
-            for name in names {
-                if let Some(p) = prefix {
-                    if !name.starts_with(p) {
-                        continue;
-                    }
-                }
-                let m = &header.tensors[name];
-                let id = infos.len();
-                infos.push(TensorInfo {
-                    id,
-                    name: name.clone(),
-                    shard: si,
-                    offset: header.data_start + m.start,
-                    nbytes: m.end - m.start,
-                    shape: m.shape.clone(),
-                    dtype: m.dtype,
-                    pieces: vec![Piece {
-                        shard: si,
-                        offset: header.data_start + m.start,
-                        nbytes: m.end - m.start,
-                    }],
-                });
-                index.insert(name.clone(), id);
-            }
-            // A second descriptor for the same file: `posix_fadvise` works on
-            // an fd, and the one `mmap` borrowed is owned by `Mmap`.
-            let fd = std::fs::File::open(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .into_raw_fd();
-            let dfd = {
-                use std::os::unix::ffi::OsStrExt;
-                let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-                unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECT) }
-            };
-            shards.push(Shard {
-                path: path.clone(),
-                mmap,
-                header,
-                fd,
-                dfd,
-            });
+        for path in &files {
+            let shard = Self::open_shard(path)?;
+            let si = shards.len();
+            Self::index_shard(si, &shard, "", prefix, &mut infos, &mut index)?;
+            shards.push(shard);
         }
 
-        // per-expert checkpoints (e.g. the FP8 release) -> the stacked layout
-        crate::layout::fuse_per_expert(&mut infos, &mut index)
+        for (filename, name_prefix) in &policy.extra_files {
+            if let Some(p) = prefix {
+                if !prefixes_overlap(name_prefix, p) {
+                    continue;
+                }
+            }
+            let path = dir.join(filename);
+            if !path.exists() {
+                continue;
+            }
+            let shard = Self::open_shard(&path)?;
+            let si = shards.len();
+            Self::index_shard(si, &shard, name_prefix, prefix, &mut infos, &mut index)?;
+            shards.push(shard);
+        }
+
+        if let Some(p) = prefix {
+            if infos.is_empty() {
+                return Err(format!(
+                    "no tensor in {} matches prefix {:?}",
+                    dir.display(),
+                    p
+                ));
+            }
+        }
+
+        policy
+            .layout_adapter()
+            .apply(&mut infos, &mut index)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
 
+        let (companions, is_companion) = Self::discover_companions(&infos, &index, &policy);
         let resident = (0..infos.len()).map(|_| OnceLock::new()).collect();
-        // the CUDA context must exist before address space can be reserved
-        let stream = Stream::new().map_err(|e| format!("cuda stream: {e}"))?;
         register_exit_stop();
-        let gran = VmmRange::granularity();
-        let mut sliced = Vec::with_capacity(infos.len());
-        for i in &infos {
-            let n = i.shape.first().copied().unwrap_or(0);
-            let per_expert = i.nbytes.checked_div(n).unwrap_or(0);
-            // experts per slice: 1 if an expert is whole granules, else the
-            // number of experts that make one granule
-            let per = if gran == 0 || per_expert == 0 {
-                0
-            } else if per_expert % gran == 0 {
-                1
-            } else if gran.is_multiple_of(per_expert) && n.is_multiple_of(gran / per_expert) {
-                gran / per_expert
-            } else {
-                0
-            };
-            let ok = sliced_promotion()
-                && i.is_expert()
-                && i.shape.len() >= 2
-                && n > 1
-                && i.nbytes % n == 0
-                && per > 0
-                && n / per > 1;
-            sliced.push(if ok {
-                let range = VmmRange::reserve(i.nbytes)
-                    .map_err(|e| format!("reserve {}: cuda error {e}", i.name))?;
-                Some(Sliced {
-                    range,
-                    slice_bytes: per_expert * per,
-                    per,
-                    state: (0..n / per).map(|_| AtomicU8::new(0)).collect(),
-                    nres: AtomicUsize::new(0),
-                    error: std::sync::Mutex::new(None),
-                })
-            } else {
-                None
-            });
-        }
         let promoting = (0..infos.len())
             .map(|_| std::sync::Mutex::new(()))
             .collect();
-        let ngram = NgramTable::discover(&infos, &index, &shards)?;
+        let ngram = if policy.host_stream_prefixes.is_empty() {
+            None
+        } else {
+            NgramTable::discover(&infos, &index, &shards)?
+        };
 
         let store = Self {
             dir: dir.to_path_buf(),
@@ -546,14 +716,19 @@ impl ModelStore {
             infos,
             index,
             ngram,
+            policy,
+            companions,
+            is_companion,
             resident,
-            sliced,
+            sliced: OnceLock::new(),
+            sliced_init: std::sync::Mutex::new(()),
             urgent: std::sync::Mutex::new(std::collections::VecDeque::new()),
             all_resident: AtomicBool::new(false),
-            expert_gate: AtomicBool::new(!sliced_promotion()),
+            expert_gate: AtomicBool::new(true),
             urgent_waiters: AtomicUsize::new(0),
             promoting,
-            stream,
+            stream: OnceLock::new(),
+            stream_init: std::sync::Mutex::new(()),
             warmed_bytes: AtomicU64::new(0),
             warmed_tensors: AtomicU64::new(0),
             promote_ns: AtomicU64::new(0),
@@ -571,7 +746,9 @@ impl ModelStore {
             include_mtp: opts.include_mtp,
             ngram_direct: AtomicBool::new(ngram_table::ngram_direct_env()),
         };
-        ngram_table::mark_ngram_random(&store.infos, &store.shards);
+        if store.ngram.is_some() {
+            ngram_table::mark_ngram_random(&store.infos, &store.shards);
+        }
         let mut store = store;
         if holder_enabled() {
             match store.import_holder() {
@@ -581,6 +758,137 @@ impl ModelStore {
             }
         }
         Ok(store)
+    }
+
+    pub fn policy(&self) -> &StorePolicy {
+        &self.policy
+    }
+
+    /// Companion tensor ids (`[scale, amax, denom]`) registered for `id`.
+    pub fn companions(&self, id: usize) -> [Option<usize>; 3] {
+        self.companions[id]
+    }
+
+    /// Whether `id` is a quantization companion tensor (`_scale`, `_amax`,
+    /// `_outer_scale_denominator`, or `_scale_inv`).
+    pub fn is_companion(&self, id: usize) -> bool {
+        self.is_companion[id]
+    }
+
+    /// Build a [`WeightMatrix`] handle from a named tensor and its registered companions.
+    pub fn weight_matrix(&self, name: &str) -> Result<WeightMatrix, String> {
+        let info = self.require(name)?;
+        let format = match info.dtype {
+            Dtype::BF16 => QuantFormat::Bf16,
+            Dtype::F32 => QuantFormat::F32,
+            Dtype::F8E4M3 => {
+                if let Some(scale) = self.tensor(&format!("{name}_scale_inv")).map(|t| t.id) {
+                    QuantFormat::Fp8Block128 { scale }
+                } else if let Some(scale) = self.tensor(&format!("{name}_scale")).map(|t| t.id) {
+                    QuantFormat::Mxfp8 { scale }
+                } else {
+                    return Err(format!("{name}: F8E4M3 tensor missing _scale or _scale_inv"));
+                }
+            }
+            Dtype::U8 => {
+                let [Some(scale), Some(amax), Some(denom)] = self.companions[info.id] else {
+                    return Err(format!(
+                        "{name}: U8 NVFP4 tensor missing companion (_scale/_amax/_outer_scale_denominator)"
+                    ));
+                };
+                QuantFormat::Nvfp4 { scale, amax, denom }
+            }
+            d => return Err(format!("{name}: unsupported weight dtype {d:?}")),
+        };
+        Ok(WeightMatrix::new(info.id, format))
+    }
+
+    /// Promote a [`WeightMatrix`] and all of its companion tensors to device memory.
+    pub fn ensure_weight_matrix(&self, wm: WeightMatrix) -> Result<(), String> {
+        self.device_ptr(wm.data_id())?;
+        for c in wm.companion_ids().into_iter().flatten() {
+            self.device_ptr(c)?;
+        }
+        Ok(())
+    }
+
+    fn stream(&self) -> Result<&Stream, String> {
+        if let Some(s) = self.stream.get() {
+            return Ok(s);
+        }
+        let _g = self.stream_init.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = self.stream.get() {
+            return Ok(s);
+        }
+        let s = Stream::new().map_err(|e| format!("cuda stream: {e}"))?;
+        let _ = self.stream.set(s);
+        Ok(self.stream.get().expect("just set"))
+    }
+
+    fn sliced(&self) -> Result<&Vec<Option<Sliced>>, String> {
+        if let Some(v) = self.sliced.get() {
+            return Ok(v);
+        }
+        let _g = self.sliced_init.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = self.sliced.get() {
+            return Ok(v);
+        }
+        let mut v = Vec::with_capacity(self.infos.len());
+        if self.is_imported() {
+            v.resize_with(self.infos.len(), || None);
+        } else {
+            // The CUDA context must exist before address space can be reserved.
+            let _ = self.stream()?;
+            let gran = VmmRange::granularity();
+            let do_slice = sliced_promotion();
+            for i in &self.infos {
+                let n = i.shape.first().copied().unwrap_or(0);
+                let per_expert = i.nbytes.checked_div(n).unwrap_or(0);
+                // experts per slice: 1 if an expert is whole granules, else the
+                // number of experts that make one granule
+                let per = if gran == 0 || per_expert == 0 {
+                    0
+                } else if per_expert % gran == 0 {
+                    1
+                } else if gran.is_multiple_of(per_expert) && n.is_multiple_of(gran / per_expert) {
+                    gran / per_expert
+                } else {
+                    0
+                };
+                let ok = do_slice
+                    && self.policy.is_sliceable(&i.name)
+                    && !self.is_companion[i.id]
+                    && i.shape.len() >= 2
+                    && n > 1
+                    && i.nbytes % n == 0
+                    && per > 0
+                    && n / per > 1;
+                v.push(if ok {
+                    let range = VmmRange::reserve(i.nbytes)
+                        .map_err(|e| format!("reserve {}: cuda error {e}", i.name))?;
+                    Some(Sliced {
+                        range,
+                        slice_bytes: per_expert * per,
+                        per,
+                        state: (0..n / per).map(|_| AtomicU8::new(0)).collect(),
+                        nres: AtomicUsize::new(0),
+                        error: std::sync::Mutex::new(None),
+                    })
+                } else {
+                    None
+                });
+            }
+            self.expert_gate.store(!do_slice, Ordering::Release);
+        }
+        let _ = self.sliced.set(v);
+        Ok(self.sliced.get().expect("just set"))
+    }
+
+    fn promote_companions(&self, id: usize) -> Result<(), String> {
+        for c in self.companions[id].into_iter().flatten() {
+            self.device_ptr(c)?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ holder
@@ -650,7 +958,11 @@ impl ModelStore {
             return Ok(false);
         }
         let mut place = Vec::new();
-        for i in self.infos.iter().filter(|i| !i.is_ngram()) {
+        for i in self
+            .infos
+            .iter()
+            .filter(|i| !self.policy.is_host_stream(&i.name))
+        {
             match table.get(i.name.as_str()) {
                 Some(&(off, n)) if n == i.nbytes && off + n <= bytes => place.push((i.id, off)),
                 _ => return Err(format!("the holder has no matching {}", i.name)),
@@ -663,11 +975,12 @@ impl ModelStore {
             let n = self.infos[id].nbytes;
             let view = unsafe { DeviceBuf::borrowed(base.add(off) as *mut c_void, n) };
             let _ = self.resident[id].set(view);
-            // the reserved expert range is not needed: the arena holds them
-            self.sliced[id] = None;
             self.warmed_bytes.fetch_add(n as u64, Ordering::Relaxed);
             self.warmed_tensors.fetch_add(1, Ordering::Relaxed);
         }
+        let _ = self
+            .sliced
+            .set((0..self.infos.len()).map(|_| None).collect());
         self.all_resident.store(true, Ordering::Release);
         self.expert_gate.store(true, Ordering::Release);
         self.imported = Some(arena);
@@ -694,7 +1007,7 @@ impl ModelStore {
         let mut ids: Vec<usize> = self
             .infos
             .iter()
-            .filter(|i| !i.is_ngram())
+            .filter(|i| !self.policy.is_host_stream(&i.name))
             .map(|i| i.id)
             .collect();
         ids.sort_by_key(|&id| self.infos[id].nbytes < BIG);
@@ -754,7 +1067,17 @@ impl ModelStore {
         Ok((arena, path))
     }
 
-    fn discover(dir: &Path, prefix: Option<&str>) -> Result<Vec<PathBuf>, String> {
+    fn discover(
+        dir: &Path,
+        prefix: Option<&str>,
+        extra_files: &[(String, String)],
+    ) -> Result<Vec<PathBuf>, String> {
+        let has_matching_extra = |p: Option<&str>| {
+            extra_files.iter().any(|(filename, name_prefix)| {
+                p.is_none_or(|pref| prefixes_overlap(name_prefix, pref))
+                    && dir.join(filename).exists()
+            })
+        };
         let idx = dir.join("model.safetensors.index.json");
         if idx.exists() {
             let s = std::fs::read_to_string(&idx).map_err(|e| format!("{}: {e}", idx.display()))?;
@@ -780,7 +1103,7 @@ impl ModelStore {
                 }
                 out.push(p);
             }
-            if out.is_empty() {
+            if out.is_empty() && !has_matching_extra(prefix) {
                 return Err(format!(
                     "no shard in {} holds a tensor with prefix {:?}",
                     dir.display(),
@@ -792,6 +1115,9 @@ impl ModelStore {
         let single = dir.join("model.safetensors");
         if single.exists() {
             return Ok(vec![single]);
+        }
+        if has_matching_extra(prefix) {
+            return Ok(Vec::new());
         }
         Err(format!(
             "no model.safetensors[.index.json] in {}",
@@ -832,7 +1158,7 @@ impl ModelStore {
     }
 
     pub fn is_resident(&self, id: usize) -> bool {
-        match &self.sliced[id] {
+        match self.sliced.get().and_then(|v| v[id].as_ref()) {
             Some(sl) => sl.nres.load(Ordering::Acquire) == sl.state.len(),
             None => self.resident[id].get().is_some(),
         }
@@ -841,7 +1167,8 @@ impl ModelStore {
     /// Whether `info` is promoted into device memory by the warmer and counted
     /// toward [`ModelStore::all_resident`].
     pub fn should_warm(&self, info: &TensorInfo) -> bool {
-        !info.is_ngram() && (self.include_mtp || !info.name.starts_with("mtp."))
+        !self.policy.is_host_stream(&info.name)
+            && (self.include_mtp || !info.name.starts_with("mtp."))
     }
 
     /// Whether every weight the engine will actually read is fully resident
@@ -863,7 +1190,7 @@ impl ModelStore {
 
     /// Whether tensor `id` is promoted one expert at a time.
     pub fn is_sliced(&self, id: usize) -> bool {
-        self.sliced[id].is_some()
+        self.sliced().map(|v| v[id].is_some()).unwrap_or(false)
     }
 
     /// Device address of tensor `id` without promoting it: for a sliced tensor
@@ -871,7 +1198,7 @@ impl ModelStore {
     /// [`ModelStore::ensure_slices`]); anything else is promoted as by
     /// [`ModelStore::device_ptr`].
     pub fn base_ptr(&self, id: usize) -> Result<*mut c_void, String> {
-        match &self.sliced[id] {
+        match &self.sliced()?[id] {
             Some(sl) => Ok(sl.range.as_ptr()),
             None => self.device_ptr(id),
         }
@@ -879,25 +1206,28 @@ impl ModelStore {
 
     /// Make experts `which` of sliced tensor `id` resident, promoting the
     /// absent ones (with the promoter threads' help) and waiting for any that
-    /// another thread is already promoting.
+    /// another thread is already promoting, along with any companion tensors.
     pub fn ensure_slices(&self, id: usize, which: &[usize]) -> Result<(), String> {
-        let Some(sl) = &self.sliced[id] else {
+        let Some(sl) = &self.sliced()?[id] else {
             self.device_ptr(id)?;
             return Ok(());
         };
         if sl.per == 1 {
-            return self.ensure_units(id, which);
+            self.ensure_units(id, which)?;
+        } else {
+            let mut units: Vec<usize> = which.iter().map(|&e| e / sl.per).collect();
+            units.dedup();
+            units.sort_unstable();
+            units.dedup();
+            self.ensure_units(id, &units)?;
         }
-        let mut units: Vec<usize> = which.iter().map(|&e| e / sl.per).collect();
-        units.dedup();
-        units.sort_unstable();
-        units.dedup();
-        self.ensure_units(id, &units)
+        self.promote_companions(id)?;
+        Ok(())
     }
 
     /// [`ModelStore::ensure_slices`] in slice indices.
     fn ensure_units(&self, id: usize, which: &[usize]) -> Result<(), String> {
-        let Some(sl) = &self.sliced[id] else {
+        let Some(sl) = &self.sliced()?[id] else {
             self.device_ptr(id)?;
             return Ok(());
         };
@@ -1002,7 +1332,10 @@ impl ModelStore {
     /// tensor's range currently backed by physical memory.
     #[doc(hidden)]
     pub fn sliced_mapped_bytes(&self, id: usize) -> usize {
-        self.sliced[id].as_ref().map_or(0, |sl| sl.range.mapped_bytes())
+        self.sliced
+            .get()
+            .and_then(|v| v[id].as_ref())
+            .map_or(0, |sl| sl.range.mapped_bytes())
     }
 
     /// Does the armed [`PromoteFault`] fire at this site?  `map` selects the
@@ -1093,7 +1426,11 @@ impl ModelStore {
     /// serialise across threads, so the background order maps runs; a forward
     /// pass's scattered experts go one at a time.
     fn promote_run(&self, id: usize, e0: usize, e1: usize) -> Result<(), String> {
-        let sl = self.sliced[id].as_ref().expect("sliced tensor");
+        let sl = self
+            .sliced
+            .get()
+            .and_then(|v| v[id].as_ref())
+            .expect("sliced tensor");
         let info = &self.infos[id];
         let off = e0 * sl.slice_bytes;
         let len = (e1 - e0) * sl.slice_bytes;
@@ -1158,25 +1495,30 @@ impl ModelStore {
         self.warmed_bytes.load(Ordering::Relaxed)
     }
 
-    /// Device pointer for a tensor, copying it into device memory on first use.
+    /// Device pointer for a tensor, copying it (and any registered companion
+    /// tensors) into device memory on first use.
     pub fn device_ptr(&self, id: usize) -> Result<*mut c_void, String> {
-        if let Some(sl) = &self.sliced[id] {
+        if let Some(sl) = &self.sliced()?[id] {
             if sl.nres.load(Ordering::Acquire) != sl.state.len() {
                 let all: Vec<usize> = (0..sl.state.len()).collect();
                 self.ensure_units(id, &all)?;
             }
+            self.promote_companions(id)?;
             return Ok(sl.range.as_ptr());
         }
         if let Some(b) = self.resident[id].get() {
+            self.promote_companions(id)?;
             return Ok(b.as_ptr());
         }
-        let _busy = self.promoting[id].lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = self.resident[id].get() {
-            return Ok(b.as_ptr());
+        {
+            let _busy = self.promoting[id].lock().unwrap_or_else(|e| e.into_inner());
+            if self.resident[id].get().is_none() {
+                let buf = self.copy_to_device(id)?;
+                // If another thread won the race, `set` returns our buffer and drops it.
+                let _ = self.resident[id].set(buf);
+            }
         }
-        let buf = self.copy_to_device(id)?;
-        // If another thread won the race, `set` returns our buffer and drops it.
-        let _ = self.resident[id].set(buf);
+        self.promote_companions(id)?;
         Ok(self.resident[id].get().expect("just set").as_ptr())
     }
 
@@ -1195,7 +1537,7 @@ impl ModelStore {
                 buf.copy_from_host(&self.host_copy(id))
             };
             r.map_err(|e| format!("H2D {}: {e}", info.name))?;
-            self.stream
+            self.stream()?
                 .sync()
                 .map_err(|e| format!("stream sync: {e}"))?;
         }
@@ -1518,11 +1860,17 @@ impl ModelStore {
             .filter(|i| self.should_warm(i))
             .map(|i| i.id)
             .collect();
-        // FP8 block scales are named like experts but are small and needed by
-        // every expert call, so they go with the dense weights
+        // Companion scales/amax/denom are named like experts but are small and
+        // needed by every expert call, so they go with the dense weights.
         ids.sort_by_key(|&id| {
             let i = &self.infos[id];
-            ((i.is_expert() && i.nbytes >= 64 << 20) as u8, i.shard, i.offset)
+            (
+                (self.policy.is_sliceable(&i.name)
+                    && !self.is_companion[id]
+                    && i.nbytes >= 64 << 20) as u8,
+                i.shard,
+                i.offset,
+            )
         });
         ids
     }
@@ -1551,9 +1899,23 @@ impl ModelStore {
     pub fn ngram_bytes(&self) -> u64 {
         self.infos
             .iter()
-            .filter(|i| i.is_ngram())
+            .filter(|i| self.policy.is_host_stream(&i.name))
             .map(|i| i.nbytes as u64)
             .sum()
+    }
+
+    fn warm_bytes_needed(&self, id: usize) -> usize {
+        let mut total = if self.is_resident(id) {
+            0
+        } else {
+            self.infos[id].nbytes
+        };
+        for c in self.companions[id].into_iter().flatten() {
+            if !self.is_resident(c) {
+                total += self.infos[c].nbytes;
+            }
+        }
+        total
     }
 
     /// Cap the bytes the background warmer may make resident.
@@ -1643,7 +2005,7 @@ impl ModelStore {
                 if store.is_resident(id) {
                     continue;
                 }
-                if !store.warm_fits(store.infos[id].nbytes) {
+                if !store.warm_fits(store.warm_bytes_needed(id)) {
                     return;
                 }
                 if let Err(e) = store.device_ptr(id) {
@@ -1695,7 +2057,9 @@ impl ModelStore {
         // one promoter: H2D copy 84.99 s, cudaMalloc 19.47 s, MADV_DONTNEED
         // 0.39 s.
         let mut handles = Vec::new();
-        if sliced_promotion() {
+        let sliced_ok = self.sliced().is_ok() && sliced_promotion();
+        if sliced_ok {
+            let sliced = self.sliced().expect("just initialized");
             // One shared work list: whole dense tensors, then sliced tensors
             // one expert at a time (in file order, so layer by layer).  A
             // worker takes the next item off a shared cursor, and before each
@@ -1703,7 +2067,7 @@ impl ModelStore {
             const RUN: usize = 4; // experts per background mapping
             let mut items: Vec<(usize, usize)> = Vec::new(); // (id, first expert or usize::MAX)
             for &id in &order {
-                match &self.sliced[id] {
+                match &sliced[id] {
                     Some(sl) => items.extend((0..sl.state.len()).step_by(RUN).map(|e| (id, e))),
                     None => items.push((id, usize::MAX)),
                 }
@@ -1766,14 +2130,18 @@ impl ModelStore {
                             if store.is_resident(id) {
                                 continue;
                             }
-                            if !store.warm_fits(store.infos[id].nbytes) {
+                            if !store.warm_fits(store.warm_bytes_needed(id)) {
                                 return;
                             }
                             if let Err(err) = store.device_ptr(id) {
                                 eprintln!("[warmer] tensor {} failed: {err}", store.infos[id].name);
                             }
                         } else {
-                            let sl = store.sliced[id].as_ref().expect("sliced");
+                            let sl = store
+                                .sliced
+                                .get()
+                                .and_then(|v| v[id].as_ref())
+                                .expect("sliced");
                             let end = (e + RUN).min(sl.state.len());
                             if !store.warm_fits((end - e) * sl.slice_bytes) {
                                 return;
@@ -1834,7 +2202,7 @@ impl ModelStore {
                     if store.is_resident(id) {
                         continue;
                     }
-                    if !store.warm_fits(store.infos[id].nbytes) {
+                    if !store.warm_fits(store.warm_bytes_needed(id)) {
                         return;
                     }
                     if let Err(e) = store.device_ptr(id) {
@@ -1967,5 +2335,270 @@ impl ModelStore {
 
     pub fn total_params(&self) -> u64 {
         self.infos.iter().map(|i| i.elems() as u64).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "tenyak-model-store-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
+        let mut offset = 0usize;
+        let mut header_map = serde_json::Map::new();
+        let mut data = Vec::new();
+        for &(name, dtype, shape, bytes) in tensors {
+            let start = offset;
+            let end = offset + bytes.len();
+            offset = end;
+            data.extend_from_slice(bytes);
+            header_map.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map)).unwrap();
+        let mut file = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        file.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file.extend_from_slice(&header_bytes);
+        file.extend_from_slice(&data);
+        std::fs::write(path, file).unwrap();
+    }
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn open_with_policy_tiny_inkling2_indexes_main_mtp_and_companions() {
+        let dir = repo_root().join("tools/oracle/tiny-inkling2");
+        let cfg = ModelConfig::from_dir(&dir).expect("config");
+
+        let policy_with_mtp = StorePolicy::from_config(&cfg, true);
+        let store = ModelStore::open_with_policy(
+            &dir,
+            policy_with_mtp,
+            StoreOptions { include_mtp: true },
+        )
+        .expect("open tiny-inkling2");
+
+        // 246 main tensors + 39 mtp.* tensors
+        assert_eq!(store.infos.len(), 246 + 39);
+        assert!(store.ngram.is_none());
+
+        // Verify external mtp.safetensors tensors under "mtp." prefix
+        let fuse = store.require("mtp.fuse_weight").expect("mtp.fuse_weight");
+        assert_eq!(fuse.dtype, Dtype::BF16);
+        assert_eq!(fuse.shape, vec![3, 4]);
+        let q = store
+            .require("mtp.layers.0.self_attn.q_proj.weight")
+            .expect("mtp q_proj");
+        assert_eq!(q.dtype, Dtype::BF16);
+        assert_eq!(q.shape, vec![256, 256]);
+        let mw1 = store
+            .require("mtp.markov_head.markov_w1.weight")
+            .expect("mtp markov_w1");
+        assert_eq!(mw1.dtype, Dtype::BF16);
+        assert_eq!(mw1.shape, vec![384, 32]);
+
+        // Verify NVFP4 companion registration on layer 0
+        let w13_nvfp4 = store
+            .require("model.llm.layers.0.mlp.experts.w13_weight")
+            .expect("l0 w13");
+        assert_eq!(w13_nvfp4.dtype, Dtype::U8);
+        assert_eq!(w13_nvfp4.shape, vec![8, 256, 128]);
+        let s0 = store
+            .require("model.llm.layers.0.mlp.experts.w13_weight_scale")
+            .unwrap();
+        let a0 = store
+            .require("model.llm.layers.0.mlp.experts.w13_weight_amax")
+            .unwrap();
+        let d0 = store
+            .require("model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator")
+            .unwrap();
+        assert_eq!(
+            store.companions(w13_nvfp4.id),
+            [Some(s0.id), Some(a0.id), Some(d0.id)]
+        );
+        assert!(store.is_companion(s0.id));
+        assert!(store.is_companion(a0.id));
+        assert!(store.is_companion(d0.id));
+        let wm_nvfp4 = store
+            .weight_matrix("model.llm.layers.0.mlp.experts.w13_weight")
+            .unwrap();
+        assert_eq!(
+            wm_nvfp4.format,
+            QuantFormat::Nvfp4 {
+                scale: s0.id,
+                amax: a0.id,
+                denom: d0.id
+            }
+        );
+
+        // Verify MXFP8 companion registration on layer 4
+        let w2_mxfp8 = store
+            .require("model.llm.layers.4.mlp.experts.w2_weight")
+            .expect("l4 w2");
+        assert_eq!(w2_mxfp8.dtype, Dtype::F8E4M3);
+        assert_eq!(w2_mxfp8.shape, vec![8, 256, 128]);
+        let s4 = store
+            .require("model.llm.layers.4.mlp.experts.w2_weight_scale")
+            .unwrap();
+        assert_eq!(s4.dtype, Dtype::U8);
+        assert_eq!(s4.shape, vec![8, 256, 4]);
+        assert_eq!(store.companions(w2_mxfp8.id), [Some(s4.id), None, None]);
+        assert!(store.is_companion(s4.id));
+        let wm_mxfp8 = store
+            .weight_matrix("model.llm.layers.4.mlp.experts.w2_weight")
+            .unwrap();
+        assert_eq!(wm_mxfp8.format, QuantFormat::Mxfp8 { scale: s4.id });
+
+        // Standalone .scale parameters are NOT registered as companions
+        let qclip = store.require("model.llm.layers.0.attn.q_l2_clip.scale").unwrap();
+        assert!(!store.is_companion(qclip.id));
+
+        // warm_order places companions before large expert matrices
+        let order = store.warm_order();
+        assert_eq!(order.len(), store.infos.len());
+
+        // include_mtp = false omits mtp.safetensors
+        let store_no_mtp = ModelStore::open_with_policy(
+            &dir,
+            StorePolicy::from_config(&cfg, false),
+            StoreOptions { include_mtp: false },
+        )
+        .expect("open tiny-inkling2 without mtp");
+        assert_eq!(store_no_mtp.infos.len(), 246);
+        assert!(store_no_mtp.tensor("mtp.fuse_weight").is_none());
+
+        // open_prefixed_with_policy("mtp.") opens only mtp.safetensors
+        let store_mtp_only = ModelStore::open_prefixed_with_policy(
+            &dir,
+            "mtp.",
+            StorePolicy::from_config(&cfg, true),
+            StoreOptions { include_mtp: true },
+        )
+        .expect("open mtp-only");
+        assert_eq!(store_mtp_only.infos.len(), 39);
+        assert_eq!(store_mtp_only.shards.len(), 1);
+    }
+
+    #[test]
+    fn open_with_policy_real_inkling2_mini_if_present() {
+        let dir = repo_root().join("models/inkling-2-mini");
+        if !dir.join("config.json").exists() || !dir.join("model-00001-of-00001.safetensors").exists()
+        {
+            return;
+        }
+        let cfg = ModelConfig::from_dir(&dir).expect("config");
+        let policy = StorePolicy::from_config(&cfg, true);
+        let store =
+            ModelStore::open_with_policy(&dir, policy, StoreOptions { include_mtp: true })
+                .expect("open models/inkling-2-mini");
+
+        // 1244 main tensors + 54 mtp.* tensors
+        assert_eq!(store.infos.len(), 1244 + 54);
+        assert!(store.ngram.is_none());
+        assert_eq!(
+            store.infos.iter().filter(|i| store.is_companion(i.id)).count(),
+            128
+        );
+
+        let embed = store.require("model.llm.embed.weight").unwrap();
+        assert_eq!(embed.dtype, Dtype::BF16);
+        assert_eq!(embed.shape, vec![201_024, 2304]);
+
+        let l0_w13 = store
+            .require("model.llm.layers.0.mlp.experts.w13_weight")
+            .unwrap();
+        assert_eq!(l0_w13.dtype, Dtype::U8);
+        assert_eq!(l0_w13.shape, vec![128, 2304, 1152]);
+        assert!(store.companions(l0_w13.id).iter().all(Option::is_some));
+
+        let l20_w13 = store
+            .require("model.llm.layers.20.mlp.experts.w13_weight")
+            .unwrap();
+        assert_eq!(l20_w13.dtype, Dtype::F8E4M3);
+        assert_eq!(l20_w13.shape, vec![128, 2304, 2304]);
+        let l20_s = store
+            .require("model.llm.layers.20.mlp.experts.w13_weight_scale")
+            .unwrap();
+        assert_eq!(l20_s.dtype, Dtype::U8);
+        assert_eq!(l20_s.shape, vec![128, 2304, 72]);
+        assert_eq!(store.companions(l20_w13.id), [Some(l20_s.id), None, None]);
+
+        let mtp_fuse = store.require("mtp.fuse_weight").unwrap();
+        assert_eq!(mtp_fuse.dtype, Dtype::BF16);
+        let mtp_markov = store.require("mtp.markov_head.markov_w1.weight").unwrap();
+        assert_eq!(mtp_markov.dtype, Dtype::BF16);
+        assert_eq!(mtp_markov.shape, vec![201_024, 256]);
+    }
+
+    #[test]
+    fn open_with_policy_qwen4_checkpoints_and_synthetic_companions() {
+        // Tiny stacked Qwen4 checkpoint
+        let qwen_dir = repo_root().join("tools/oracle/tiny-model-stacked");
+        let cfg = ModelConfig::from_dir(&qwen_dir).expect("tiny qwen4 config");
+        let store = ModelStore::open_with_policy(
+            &qwen_dir,
+            StorePolicy::from_config(&cfg, true),
+            StoreOptions { include_mtp: true },
+        )
+        .expect("open tiny-model-stacked");
+        assert!(store.ngram.is_some());
+        assert!(store.ngram_bytes() > 0);
+
+        // Synthetic per-expert FP8 checkpoint: LayoutAdapter::FusePerExpert fuses
+        // gate/up/down + scales and registers _scale_inv companions.
+        let tmp = TempDir::new("fp8-fuse");
+        let w = [1u8; 8];
+        let s = [0u8; 4]; // 1 f32
+        write_safetensors(
+            &tmp.0.join("model.safetensors"),
+            &[
+                ("m.experts.0.gate_proj.weight", "F8_E4M3", &[2, 4], &w),
+                ("m.experts.0.gate_proj.weight_scale_inv", "F32", &[1, 1], &s),
+                ("m.experts.0.up_proj.weight", "F8_E4M3", &[2, 4], &w),
+                ("m.experts.0.up_proj.weight_scale_inv", "F32", &[1, 1], &s),
+                ("m.experts.0.down_proj.weight", "F8_E4M3", &[4, 2], &w),
+                ("m.experts.0.down_proj.weight_scale_inv", "F32", &[1, 1], &s),
+            ],
+        );
+        let s_fp8 = ModelStore::open_with_policy(
+            &tmp.0,
+            StorePolicy::qwen4_default(),
+            StoreOptions::default(),
+        )
+        .expect("open synthetic fp8");
+        let gu = s_fp8.require("m.experts.gate_up_proj").unwrap();
+        let gu_s = s_fp8.require("m.experts.gate_up_proj_scale_inv").unwrap();
+        assert_eq!(s_fp8.companions(gu.id), [Some(gu_s.id), None, None]);
+        assert_eq!(
+            s_fp8.weight_matrix("m.experts.gate_up_proj").unwrap().format,
+            QuantFormat::Fp8Block128 { scale: gu_s.id }
+        );
     }
 }

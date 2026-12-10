@@ -189,13 +189,18 @@ impl Live {
     /// Choose this sequence's next token from `row`, record it, and finish
     /// the sequence if it ends here.  Returns the token and whether the
     /// sequence is now finished.
-    pub(super) fn commit(&mut self, row: &mut [f32], eos: u32) -> (u32, bool) {
+    pub(super) fn commit(
+        &mut self,
+        row: &mut [f32],
+        eos: u32,
+        policy: &crate::DraftVocabPolicy,
+    ) -> (u32, bool) {
         let tok = match self.hooks.as_mut() {
             Some(h) => h.sample(row),
             None => greedy_row(row),
         };
         self.generated.push(tok);
-        self.note_tokens(&[tok]);
+        self.note_tokens(&[tok], policy);
         let mut reason = None;
         if let Some(h) = self.hooks.as_mut() {
             if h.on_token(tok) {
@@ -399,13 +404,14 @@ impl Scheduler {
     /// `row_budget` is how many rows one step may use; `prefill_chunk` caps how
     /// much of a single prompt is consumed per step.
     pub fn new(mut engine: Engine, row_budget: usize, prefill_chunk: usize) -> Result<Self, String> {
-        let max_tokens = engine.ws.max_tokens;
+        let max_tokens = engine.max_tokens();
+        let slots = engine.slots();
+        let logits_rows = engine.logits_rows();
         // the pooled KV cache: a slot maps ahead only within what admission
         // reserved for it (see `kv_grow`)
-        for s in 0..engine.state.slots {
+        for s in 0..slots {
             engine.set_kv_ahead(s, 0);
         }
-        let slots = engine.state.slots;
         if row_budget > max_tokens {
             return Err(format!(
                 "row_budget {row_budget} exceeds the engine's max_tokens {max_tokens}"
@@ -421,10 +427,9 @@ impl Scheduler {
                 "prefill_chunk {prefill_chunk} must be in 1..={row_budget}"
             ));
         }
-        if engine.ws.logits_rows < slots {
+        if logits_rows < slots {
             return Err(format!(
-                "engine keeps {} logits rows but there are {slots} slots",
-                engine.ws.logits_rows
+                "engine keeps {logits_rows} logits rows but there are {slots} slots"
             ));
         }
         Ok(Self {
@@ -471,7 +476,7 @@ impl Scheduler {
             return Err("enable the prefix cache before submitting requests".into());
         }
         self.prefix = Some(PrefixCache::new(&self.engine, cfg)?);
-        self.engine.spec_settle = true;
+        self.engine.set_spec_settle(true);
         Ok(())
     }
     pub fn prefix_cache(&self) -> Option<&PrefixCache> {
@@ -755,8 +760,10 @@ impl Scheduler {
         // is about to reach waits for it (and then copies the state) rather
         // than prefilling the same tokens alongside it.
         let mut next = 0usize;
-        while self.live.len() < self.engine.state.slots && next < self.pending.len() {
-            if next < 4 * self.engine.state.slots && self.should_wait(next) {
+        let slots = self.engine.slots();
+        let max_len = self.engine.max_len();
+        while self.live.len() < slots && next < self.pending.len() {
+            if next < 4 * slots && self.should_wait(next) {
                 if let Some(p) = self.pending.get_mut(next) {
                     if !p.waited {
                         p.waited = true;
@@ -780,12 +787,11 @@ impl Scheduler {
                 }
                 continue;
             }
-            if p.tokens.len() >= self.engine.state.max_len {
+            if p.tokens.len() >= max_len {
                 return Err(format!(
-                    "request {}: prompt of {} tokens does not leave room in max_len {}",
+                    "request {}: prompt of {} tokens does not leave room in max_len {max_len}",
                     p.id,
                     p.tokens.len(),
-                    self.engine.state.max_len
                 ));
             }
             // The pooled KV cache: admit only a prompt that fits with its
@@ -901,14 +907,15 @@ impl Scheduler {
                 has_images,
                 resumed,
             });
+            let policy = self.engine.draft_vocab_policy();
             if let Some(l) = self.live.last_mut() {
                 if cached > 0 {
                     let prompt = std::mem::take(&mut l.fed);
-                    l.note_tokens(&prompt);
+                    l.note_tokens(&prompt, &policy);
                     l.fed = prompt;
                 }
                 let prompt = std::mem::take(&mut l.remaining);
-                l.note_tokens(&prompt);
+                l.note_tokens(&prompt, &policy);
                 l.remaining = prompt;
             }
         }
@@ -927,9 +934,9 @@ impl Scheduler {
         if self.spec_k > 0
             && !self.dry_run
             && self.live.len() >= 2
-            && self.live.len() < spec_multi_rows().min(self.engine.ws.logits_rows)
+            && self.live.len() < spec_multi_rows().min(self.engine.logits_rows())
             && spec_multi_on()
-            && (self.pending.is_empty() || self.live.len() == self.engine.state.slots)
+            && (self.pending.is_empty() || self.live.len() == self.engine.slots())
             && self.live.iter().all(|s| !s.finished && !s.is_prefilling())
         {
             let all: Vec<usize> = (0..self.live.len()).collect();
@@ -974,7 +981,7 @@ impl Scheduler {
                     let speculative = self.spec_k > 0 && !self.dry_run && if idx.len() == 1 {
                         self.can_spec(idx[0])
                     } else {
-                        idx.len() < spec_multi_rows().min(self.engine.ws.logits_rows) && spec_multi_on()
+                        idx.len() < spec_multi_rows().min(self.engine.logits_rows()) && spec_multi_on()
                     };
                     if speculative && idx.len() == 1 {
                         self.spec_step(idx[0], &mut report)?;
@@ -1181,15 +1188,16 @@ impl Scheduler {
             );
         }
 
-        let vocab = self.engine.cfg.vocab_size;
-        let eos = self.engine.eos() as u32;
+        let vocab = self.engine.unpadded_vocab_size();
+        let eos = self.engine.eos();
+        let policy = self.engine.draft_vocab_policy();
         // Prompt logits for the requests that want them: every row of this
         // call that predicts a prompt token, before anything else runs.
         let mut off = 0usize;
         for &(i, rows, _) in plan {
             let seq = &mut self.live[i];
             if let Some(h) = seq.hooks.as_mut().filter(|_| seq.prompt_logits) {
-                let start = self.engine.state.seq_len[seq.slot] - rows;
+                let start = self.engine.seq_len(seq.slot) - rows;
                 let end = (start + rows).min(seq.prompt_len.saturating_sub(1));
                 let mut p = start;
                 while p < end {
@@ -1229,7 +1237,7 @@ impl Scheduler {
             if seq.generated.is_empty() && fork_due.contains(&seq.id) {
                 forks.push((i, row.to_vec(), seq.hi_share, off_k, rows));
             }
-            let (tok, _) = seq.commit(row, eos);
+            let (tok, _) = seq.commit(row, eos, &policy);
             report.emitted.push((seq.id, tok));
         }
         for (i, off, rows) in sync_after {
@@ -1257,7 +1265,7 @@ impl Scheduler {
                 if !seq.via_cache {
                     continue;
                 }
-                let pos = self.engine.state.seq_len[seq.slot];
+                let pos = self.engine.seq_len(seq.slot);
                 if let Some(&(_, Some(kind))) = seq.cuts.iter().find(|c| c.0 == pos) {
                     let head_next = if seq.head_synced {
                         seq.remaining.first().or(seq.generated.last()).copied()

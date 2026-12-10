@@ -273,7 +273,7 @@ fn conversation(ctx: &mut Ctx, spec: usize, fault: Fault, p: &Prompts, cancel_ch
         sc.step().expect("step");
     }
     let e = sc.prefix_cache().unwrap().entry(adm.slot).unwrap();
-    let held = sc.engine().state.seq_len[adm.slot];
+    let held = sc.engine().seq_len(adm.slot);
     let fed_ok = e.valid && e.tokens.len() == held && e.tokens[..] == p4[..held] && held > adm.cached && held < p4.len();
     cancel_check.push(format!(
         "cancelled mid-prefill after {held} of {} tokens (resumed at {}): slot holds {} tokens, {}",
@@ -1632,7 +1632,7 @@ fn run_faults(dir: &Path, vocab: usize) {
             Err(e) if e.contains(want) => {}
             other => bad.push(format!("the step returned {other:?}, expected an error containing {want:?}")),
         }
-        let in_use = (0..2).filter(|&s| sc.engine().state.in_use[s]).count();
+        let in_use = (0..2).filter(|&s| sc.engine().is_slot_in_use(s)).count();
         if in_use != 0 {
             bad.push(format!("{in_use} of 2 slots are still in use"));
         }
@@ -1700,7 +1700,7 @@ fn run_faults(dir: &Path, vocab: usize) {
         Err(e) if e.contains(want) => {}
         other => bad.push(format!("the step returned {other:?}, expected an error containing {want:?}")),
     }
-    let in_use = (0..2).filter(|&s| sc.engine().state.in_use[s]).count();
+    let in_use = (0..2).filter(|&s| sc.engine().is_slot_in_use(s)).count();
     if in_use != 0 {
         bad.push(format!("{in_use} of 2 slots are still in use"));
     }

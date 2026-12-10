@@ -33,7 +33,7 @@ impl Scheduler {
     /// Positions in use by the running requests' sequences: the KV rows they
     /// hold, out of `slots * max_len`.
     pub fn kv_tokens(&self) -> usize {
-        self.live.iter().map(|l| self.engine.state.seq_len[l.slot]).sum()
+        self.live.iter().map(|l| self.engine.seq_len(l.slot)).sum()
     }
 
     // ---- the pooled KV cache (see the module docs) -------------------------
@@ -50,9 +50,9 @@ impl Scheduler {
         if free >= need {
             return Ok(true);
         }
-        let st = &self.engine.state;
-        let mut idle: Vec<usize> = (0..st.slots)
-            .filter(|&s| !st.in_use[s] && !protect.contains(&s) && self.engine.kv_slot_bytes(s) > 0)
+        let slots = self.engine.slots();
+        let mut idle: Vec<usize> = (0..slots)
+            .filter(|&s| !self.engine.is_slot_in_use(s) && !protect.contains(&s) && self.engine.kv_slot_bytes(s) > 0)
             .collect();
         let avail = free + idle.iter().map(|&s| self.engine.kv_slot_bytes(s)).sum::<usize>();
         if avail < need {
@@ -74,7 +74,7 @@ impl Scheduler {
     /// Budget promised to prefilling sequences and not yet backed: a prompt
     /// is reserved whole at admission and mapped call by call.
     pub(super) fn kv_reserved(&self) -> usize {
-        let max_len = self.engine.state.max_len;
+        let max_len = self.engine.max_len();
         self.live
             .iter()
             .filter(|l| !l.finished && l.is_prefilling())
@@ -104,7 +104,7 @@ impl Scheduler {
     /// the rest fit; a request alone that cannot grow ends with `Length`, and
     /// so does a running prefill whose reservation can no longer be backed.
     pub(super) fn kv_grow(&mut self) -> Result<(), String> {
-        let max_len = self.engine.state.max_len;
+        let max_len = self.engine.max_len();
         for l in &self.live {
             let ahead = if !l.finished && l.is_prefilling() { l.prompt_len.min(max_len) } else { 0 };
             self.engine.set_kv_ahead(l.slot, ahead);
@@ -114,7 +114,7 @@ impl Scheduler {
                 .live
                 .iter()
                 .filter(|l| !l.finished && !l.is_prefilling())
-                .map(|l| (l.slot, (self.engine.state.seq_len[l.slot] + SPEC_MAX_K + 1).min(max_len)))
+                .map(|l| (l.slot, (self.engine.seq_len(l.slot) + SPEC_MAX_K + 1).min(max_len)))
                 .collect();
             let need: usize = wants.iter().map(|&(s, e)| self.engine.kv_need(s, e)).sum();
             if self.kv_room(need, &[])? {
@@ -137,11 +137,12 @@ impl Scheduler {
                     // prompt after a budget shrink) ends here
                     let mut ended = 0;
                     for l in self.live.iter_mut().filter(|l| !l.finished && !l.is_prefilling()) {
-                        let end = (self.engine.state.seq_len[l.slot] + SPEC_MAX_K + 1).min(max_len);
+                        let seq_len = self.engine.seq_len(l.slot);
+                        let end = (seq_len + SPEC_MAX_K + 1).min(max_len);
                         if self.engine.kv_need(l.slot, end) > 0 {
                             eprintln!(
-                                "[tenyak] KV cache: request {} cannot grow past {} tokens within the budget; it ends here (length)",
-                                l.id, self.engine.state.seq_len[l.slot]
+                                "[tenyak] KV cache: request {} cannot grow past {seq_len} tokens within the budget; it ends here (length)",
+                                l.id
                             );
                             l.finished = true;
                             l.finish = Some(FinishReason::Length);

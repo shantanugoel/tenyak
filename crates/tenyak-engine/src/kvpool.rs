@@ -97,94 +97,33 @@ pub struct KvStats {
     pub released_bytes: u64,
 }
 
-impl Engine {
-    /// The KV rows' format (`--kv-cache-dtype`).
-    pub fn kv_dtype(&self) -> crate::KvDtype {
-        self.state.kv_dtype
+impl crate::runner::Runtime {
+    pub(crate) fn kv_quiesce(&self) -> Result<(), String> {
+        self.stream
+            .sync()
+            .map_err(|e| format!("kv release: sync: cuda {e}"))?;
+        tenyak_cuda::legacy_sync().map_err(|e| format!("kv release: sync: cuda {e}"))
     }
 
-    /// The pooled KV cache's budget in bytes, `None` for the dense layout.
-    pub fn kv_budget(&self) -> Option<usize> {
-        self.kv_budget
-    }
-
-    /// Whether [`Engine::set_kv_budget`] has ever lowered the budget below
-    /// [`Engine::kv_used`] or while a slot was in use.
-    pub fn kv_budget_shrunk(&self) -> bool {
-        self.kv_budget_shrunk
-    }
-
-    /// Change a pooled KV cache's budget (checks: a budget sized from
-    /// [`Engine::kv_fresh`] once the engine exists).  It does not release
-    /// anything: a budget below [`Engine::kv_used`] only stops growth.
-    pub fn set_kv_budget(&mut self, bytes: usize) -> Result<(), String> {
-        if !self.state.paged {
-            return Err("the KV cache is not pooled".into());
-        }
-        self.kv_budget_shrunk |= bytes < self.kv_used()
-            || (self.kv_budget.is_some_and(|old| bytes < old)
-                && self.state.in_use.iter().any(|&u| u));
-        self.kv_budget = Some(bytes);
-        Ok(())
-    }
-
-    /// All paged KV banks managed by this pool: the trunk's QSA bank, plus the
-    /// active drafter's bank when it owns one (e.g. the MTP head).
-    fn kv_banks(&self) -> [Option<&crate::state::QsaBank>; 2] {
-        [Some(&self.state.qsa), self.drafter.qsa_bank()]
-    }
-
-    /// Bytes of KV rows and pooled keys backed for `slot` (trunk and drafter).
-    pub fn kv_slot_bytes(&self, slot: usize) -> usize {
-        if !self.state.paged {
-            return 0;
-        }
-        self.kv_banks().into_iter().flatten().map(|b| b.kv_committed(slot)).sum()
-    }
-
-    /// Bytes backed over every slot (0 for the dense layout).
-    pub fn kv_used(&self) -> usize {
-        (0..self.state.slots).map(|s| self.kv_slot_bytes(s)).sum()
-    }
-
-    /// Budget left (0 for the dense layout).
-    pub fn kv_free(&self) -> usize {
-        self.kv_budget.map_or(0, |b| b.saturating_sub(self.kv_used()))
-    }
-
-    /// Bytes [`Engine::kv_ensure`] of `end` would map for `slot`.
-    pub fn kv_need(&self, slot: usize, end: usize) -> usize {
-        if !self.state.paged {
-            return 0;
-        }
-        self.kv_banks().into_iter().flatten().map(|b| b.kv_need(slot, end)).sum()
-    }
-
-    /// Bytes a slot with nothing backed needs to write rows below `end`.
-    pub fn kv_fresh(&self, end: usize) -> usize {
-        if !self.state.paged {
-            return 0;
-        }
-        let end = end.min(self.state.max_len);
-        self.kv_banks().into_iter().flatten().map(|b| b.kv_fresh(end)).sum()
-    }
-
-    /// Rows of `slot` that are backed in the trunk and the drafter alike.
-    pub fn kv_rows(&self, slot: usize) -> usize {
-        self.kv_banks().into_iter().flatten().map(|b| b.kv_rows(slot)).min().unwrap_or(self.state.max_len)
-    }
-
-    /// Back `slot`'s KV rows and pooled keys (trunk and drafter) for every
-    /// row below `end`, plus the slack.  Fails, mapping nothing, when the
-    /// budget does not cover it.  A no-op for the dense layout and when the
-    /// pages are already there (the common case: one comparison per layer).
-    pub fn kv_ensure(&mut self, slot: usize, end: usize) -> Result<(), String> {
+    pub(crate) fn kv_ensure_banks(
+        &mut self,
+        banks: &[&crate::state::KvBank],
+        slots: usize,
+        paged: bool,
+        slot: usize,
+        end: usize,
+    ) -> Result<(), String> {
         let Some(budget) = self.kv_budget else { return Ok(()) };
-        let need = self.kv_need(slot, end);
+        if !paged {
+            return Ok(());
+        }
+        let need: usize = banks.iter().map(|b| b.kv_need(slot, end)).sum();
         if need == 0 {
             return Ok(());
         }
-        let used = self.kv_used();
+        let used: usize = (0..slots)
+            .map(|s| banks.iter().map(|b| b.kv_committed(s)).sum::<usize>())
+            .sum();
         if used + need > budget {
             return Err(format!(
                 "KV cache budget exhausted: slot {slot} needs {:.1} MiB more for {end} rows, {:.1} of {:.1} MiB are in use",
@@ -195,7 +134,7 @@ impl Engine {
         }
         let t0 = std::time::Instant::now();
         let mut added = 0usize;
-        for bank in self.kv_banks().into_iter().flatten() {
+        for bank in banks {
             added += bank.kv_commit(slot, end)?;
         }
         let s = &mut self.kv_stats;
@@ -205,12 +144,144 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn kv_map_ahead_banks(
+        &mut self,
+        banks: &[&crate::state::KvBank],
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        slot: usize,
+        end: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        let want = end
+            .saturating_add(len)
+            .min(self.kv_ahead[slot])
+            .min(max_len);
+        if want <= end || !paged {
+            return Ok(());
+        }
+        let need: usize = banks.iter().map(|b| b.kv_need(slot, want)).sum();
+        let used: usize = (0..slots)
+            .map(|s| banks.iter().map(|b| b.kv_committed(s)).sum::<usize>())
+            .sum();
+        let free = self.kv_budget.map_or(0, |b| b.saturating_sub(used));
+        if need == 0 || need > free {
+            return Ok(());
+        }
+        self.kv_ensure_banks(banks, slots, paged, slot, want)
+    }
+}
+
+impl Engine {
+    /// The KV rows' format (`--kv-cache-dtype`).
+    pub fn kv_dtype(&self) -> crate::KvDtype {
+        self.rt.kv_dtype
+    }
+
+    /// The pooled KV cache's budget in bytes, `None` for the dense layout.
+    pub fn kv_budget(&self) -> Option<usize> {
+        self.rt.kv_budget
+    }
+
+    /// Whether [`Engine::set_kv_budget`] has ever lowered the budget below
+    /// [`Engine::kv_used`] or while a slot was in use.
+    pub fn kv_budget_shrunk(&self) -> bool {
+        self.rt.kv_budget_shrunk
+    }
+
+    /// Change a pooled KV cache's budget (checks: a budget sized from
+    /// [`Engine::kv_fresh`] once the engine exists).  It does not release
+    /// anything: a budget below [`Engine::kv_used`] only stops growth.
+    pub fn set_kv_budget(&mut self, bytes: usize) -> Result<(), String> {
+        if !self.is_paged() {
+            return Err("the KV cache is not pooled".into());
+        }
+        let any_in_use = (0..self.slots()).any(|s| self.is_slot_in_use(s));
+        let used = self.kv_used();
+        self.rt.kv_budget_shrunk |=
+            bytes < used || (self.rt.kv_budget.is_some_and(|old| bytes < old) && any_in_use);
+        self.rt.kv_budget = Some(bytes);
+        Ok(())
+    }
+
+    fn kv_banks_with<R>(&self, f: impl FnOnce(&[&crate::state::KvBank]) -> R) -> R {
+        self.runner.kv_banks_with(f)
+    }
+
+    /// Bytes of KV rows and pooled keys backed for `slot` (trunk and drafter).
+    pub fn kv_slot_bytes(&self, slot: usize) -> usize {
+        if !self.is_paged() {
+            return 0;
+        }
+        self.kv_banks_with(|banks| banks.iter().map(|b| b.kv_committed(slot)).sum())
+    }
+
+    /// Bytes backed over every slot (0 for the dense layout).
+    pub fn kv_used(&self) -> usize {
+        if !self.is_paged() {
+            return 0;
+        }
+        let slots = self.slots();
+        self.kv_banks_with(|banks| {
+            (0..slots)
+                .map(|s| banks.iter().map(|b| b.kv_committed(s)).sum::<usize>())
+                .sum()
+        })
+    }
+
+    /// Budget left (0 for the dense layout).
+    pub fn kv_free(&self) -> usize {
+        self.rt.kv_budget.map_or(0, |b| b.saturating_sub(self.kv_used()))
+    }
+
+    /// Bytes [`Engine::kv_ensure`] of `end` would map for `slot`.
+    pub fn kv_need(&self, slot: usize, end: usize) -> usize {
+        if !self.is_paged() {
+            return 0;
+        }
+        self.kv_banks_with(|banks| banks.iter().map(|b| b.kv_need(slot, end)).sum())
+    }
+
+    /// Bytes a slot with nothing backed needs to write rows below `end`.
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.is_paged() {
+            return 0;
+        }
+        let end = end.min(self.max_len());
+        self.kv_banks_with(|banks| banks.iter().map(|b| b.kv_fresh(end)).sum())
+    }
+
+    /// Rows of `slot` that are backed in the trunk and the drafter alike.
+    pub fn kv_rows(&self, slot: usize) -> usize {
+        let max_len = self.max_len();
+        self.kv_banks_with(|banks| {
+            banks
+                .iter()
+                .map(|b| b.kv_rows(slot))
+                .min()
+                .unwrap_or(max_len)
+        })
+    }
+
+    /// Back `slot`'s KV rows and pooled keys (trunk and drafter) for every
+    /// row below `end`, plus the slack.  Fails, mapping nothing, when the
+    /// budget does not cover it.  A no-op for the dense layout and when the
+    /// pages are already there (the common case: one comparison per layer).
+    pub fn kv_ensure(&mut self, slot: usize, end: usize) -> Result<(), String> {
+        let slots = self.runner.slots();
+        let paged = self.runner.is_paged();
+        let rt = &mut self.rt;
+        self.runner
+            .kv_banks_with(|banks| rt.kv_ensure_banks(banks, slots, paged, slot, end))
+    }
+
     /// Release `slot`'s pages beyond what rows below `keep` need (`None`:
     /// all of them).  Waits for the stream first: a page may not be unmapped
     /// while a queued kernel or copy can still touch it.  Returns the bytes
     /// released.
     pub fn kv_release(&mut self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
-        if !self.state.paged {
+        if !self.is_paged() {
             return Ok(0);
         }
         // nothing past what `keep` needs (or nothing at all): no sync
@@ -218,14 +289,17 @@ impl Engine {
         if held == 0 || keep.is_some_and(|e| held <= self.kv_fresh(e)) {
             return Ok(0);
         }
-        self.kv_quiesce()?;
+        self.rt.kv_quiesce()?;
         let mut freed = 0usize;
-        for bank in self.kv_banks().into_iter().flatten() {
-            freed += bank.kv_trim(slot, keep)?;
-        }
+        self.runner.kv_banks_with(|banks| {
+            for bank in banks {
+                freed += bank.kv_trim(slot, keep)?;
+            }
+            Ok::<_, String>(())
+        })?;
         if freed > 0 {
-            self.kv_stats.releases += 1;
-            self.kv_stats.released_bytes += freed as u64;
+            self.rt.kv_stats.releases += 1;
+            self.rt.kv_stats.released_bytes += freed as u64;
         }
         Ok(freed)
     }
@@ -234,8 +308,7 @@ impl Engine {
     /// the legacy default stream that slot resets (`cudaMemset`) and host
     /// copies use, which a blocking stream's sync does not cover.
     pub(crate) fn kv_quiesce(&self) -> Result<(), String> {
-        self.stream.sync().map_err(|e| format!("kv release: sync: cuda {e}"))?;
-        tenyak_cuda::legacy_sync().map_err(|e| format!("kv release: sync: cuda {e}"))
+        self.rt.kv_quiesce()
     }
 
     /// Let calls on `slot` back pages ahead of the rows they write, up to
@@ -245,27 +318,13 @@ impl Engine {
     /// slot (a prefill's prompt; nothing past a decoder's next step), so
     /// mapping ahead never takes budget it promised elsewhere.
     pub fn set_kv_ahead(&mut self, slot: usize, rows: usize) {
-        if let Some(a) = self.kv_ahead.get_mut(slot) {
+        if let Some(a) = self.rt.kv_ahead.get_mut(slot) {
             *a = rows;
         }
     }
 
-    /// Back `slot` for rows below `end + len` (capped by
-    /// [`Engine::set_kv_ahead`]) if the budget has room, else nothing.
-    pub(crate) fn kv_map_ahead(&mut self, slot: usize, end: usize, len: usize) -> Result<(), String> {
-        let want = end.saturating_add(len).min(self.kv_ahead[slot]).min(self.state.max_len);
-        if want <= end {
-            return Ok(());
-        }
-        let need = self.kv_need(slot, want);
-        if need == 0 || need > self.kv_free() {
-            return Ok(());
-        }
-        self.kv_ensure(slot, want)
-    }
-
     pub fn kv_stats(&self) -> KvStats {
-        self.kv_stats
+        self.rt.kv_stats
     }
 
     /// Verification only (`kvpoolcheck`): swap the physical page under row
@@ -273,7 +332,7 @@ impl Engine {
     /// one, as a growth step that remapped a live page would.
     pub fn kv_remap_for_test(&mut self, slot: usize, row: usize) -> Result<(), String> {
         self.kv_quiesce()?;
-        self.state.kv_remap_for_test(0, slot, row)
+        self.runner.kv_remap_for_test(0, slot, row)
     }
 
     /// Verification only: break one pooled-KV invariant (see [`KvPoolCorrupt`])
@@ -285,83 +344,91 @@ impl Engine {
     /// `Err` instead of capturing an already-corrupted value in its token.
     #[doc(hidden)]
     pub fn corrupt_for_test(&mut self, c: KvPoolCorrupt) -> Result<KvPoolUndo, String> {
+        let slots = self.slots();
+        let max_len = self.max_len();
+        let paged = self.is_paged();
         match c {
             KvPoolCorrupt::PagedMatchesBudget => {
                 // the invariant itself: a pooled pool has a budget
-                if !self.state.paged || self.kv_budget.is_none() {
+                if !paged || self.rt.kv_budget.is_none() {
                     return Err("kvpool/paged-matches-budget: needs a pooled pool that has a budget".into());
                 }
-                Ok(KvPoolUndo(KvPoolUndoInner::Budget(self.kv_budget.take())))
+                Ok(KvPoolUndo(KvPoolUndoInner::Budget(self.rt.kv_budget.take())))
             }
             KvPoolCorrupt::KvAheadSlots => {
-                if self.kv_ahead.len() != self.state.slots {
+                if self.rt.kv_ahead.len() != slots {
                     return Err(format!(
                         "kvpool/kv-ahead-slots: kv_ahead already has {} entries for {} slots",
-                        self.kv_ahead.len(),
-                        self.state.slots
+                        self.rt.kv_ahead.len(),
+                        slots
                     ));
                 }
-                match self.kv_ahead.pop() {
+                match self.rt.kv_ahead.pop() {
                     Some(v) => Ok(KvPoolUndo(KvPoolUndoInner::Ahead(v))),
                     None => Err("kvpool/kv-ahead-slots: kv_ahead is already empty".into()),
                 }
             }
             KvPoolCorrupt::SlotVectors => {
-                if self.state.seq_len.len() != self.state.slots {
+                let seq_len = self.runner.seq_len_mut();
+                if seq_len.len() != slots {
                     return Err(format!(
                         "kvpool/slot-vectors: state.seq_len already has {} entries for {} slots",
-                        self.state.seq_len.len(),
-                        self.state.slots
+                        seq_len.len(),
+                        slots
                     ));
                 }
-                match self.state.seq_len.pop() {
+                match seq_len.pop() {
                     Some(v) => Ok(KvPoolUndo(KvPoolUndoInner::SeqLen(v))),
                     None => Err("kvpool/slot-vectors: state.seq_len is already empty".into()),
                 }
             }
             KvPoolCorrupt::KvAccounting => {
                 let used = self.kv_used() as i128;
-                let diff = self.kv_stats.mapped_bytes as i128 - self.kv_stats.released_bytes as i128;
+                let diff =
+                    self.rt.kv_stats.mapped_bytes as i128 - self.rt.kv_stats.released_bytes as i128;
                 if diff != used {
                     return Err(format!(
                         "kvpool/kv-accounting: the stats already say {diff} bytes, the pool holds {used}"
                     ));
                 }
-                let old = self.kv_stats.mapped_bytes;
-                self.kv_stats.mapped_bytes = old.wrapping_add(4096);
+                let old = self.rt.kv_stats.mapped_bytes;
+                self.rt.kv_stats.mapped_bytes = old.wrapping_add(4096);
                 Ok(KvPoolUndo(KvPoolUndoInner::MappedBytes(old)))
             }
             KvPoolCorrupt::KvWithinBudget => {
                 let used = self.kv_used();
-                if !self.state.paged || self.kv_budget.is_none() {
+                if !paged || self.rt.kv_budget.is_none() {
                     return Err("kvpool/kv-within-budget: needs a pooled pool that has a budget".into());
                 }
-                if self.kv_budget_shrunk {
+                if self.rt.kv_budget_shrunk {
                     return Err("kvpool/kv-within-budget: kv_budget_shrunk is already set, so the check is off".into());
                 }
                 if used == 0 {
                     return Err("kvpool/kv-within-budget: nothing is mapped, so no budget is below it".into());
                 }
-                if !self.kv_budget.is_some_and(|b| used <= b) {
+                if !self.rt.kv_budget.is_some_and(|b| used <= b) {
                     return Err(format!(
                         "kvpool/kv-within-budget: the budget {:?} is already below the {used} bytes mapped",
-                        self.kv_budget
+                        self.rt.kv_budget
                     ));
                 }
-                Ok(KvPoolUndo(KvPoolUndoInner::Budget(self.kv_budget.replace(used - 1))))
+                Ok(KvPoolUndo(KvPoolUndoInner::Budget(
+                    self.rt.kv_budget.replace(used - 1),
+                )))
             }
             KvPoolCorrupt::KvRowsInRange => {
-                if self.state.seq_len.is_empty() {
+                let seq_len = self.runner.seq_len_mut();
+                if seq_len.is_empty() {
                     return Err("kvpool/kv-rows-in-range: state.seq_len is empty".into());
                 }
-                if self.state.seq_len[0] > self.state.max_len {
+                if seq_len[0] > max_len {
                     return Err(format!(
                         "kvpool/kv-rows-in-range: slot 0 already has {} positions, max_len is {}",
-                        self.state.seq_len[0], self.state.max_len
+                        seq_len[0], max_len
                     ));
                 }
-                let old = self.state.seq_len[0];
-                self.state.seq_len[0] = self.state.max_len + 1;
+                let old = seq_len[0];
+                seq_len[0] = max_len + 1;
                 Ok(KvPoolUndo(KvPoolUndoInner::SeqLenAt(0, old)))
             }
         }
@@ -372,12 +439,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn restore_for_test(&mut self, undo: KvPoolUndo) {
         match undo.0 {
-            KvPoolUndoInner::Budget(v) => self.kv_budget = v,
-            KvPoolUndoInner::Ahead(v) => self.kv_ahead.push(v),
-            KvPoolUndoInner::SeqLen(v) => self.state.seq_len.push(v),
-            KvPoolUndoInner::MappedBytes(v) => self.kv_stats.mapped_bytes = v,
+            KvPoolUndoInner::Budget(v) => self.rt.kv_budget = v,
+            KvPoolUndoInner::Ahead(v) => self.rt.kv_ahead.push(v),
+            KvPoolUndoInner::SeqLen(v) => self.runner.seq_len_mut().push(v),
+            KvPoolUndoInner::MappedBytes(v) => self.rt.kv_stats.mapped_bytes = v,
             KvPoolUndoInner::SeqLenAt(i, v) => {
-                if let Some(slot) = self.state.seq_len.get_mut(i) {
+                if let Some(slot) = self.runner.seq_len_mut().get_mut(i) {
                     *slot = v;
                 }
             }
@@ -386,47 +453,42 @@ impl Engine {
 
     /// Check the pooled KV cache and slot-vector invariants at a quiescent point.
     pub fn check_invariants(&self) -> Result<(), String> {
-        let slots = self.state.slots;
+        let slots = self.slots();
+        let max_len = self.max_len();
+        let paged = self.is_paged();
 
         // 1. paged-matches-budget
-        if self.kv_budget.is_some() != self.state.paged {
+        if self.rt.kv_budget.is_some() != paged {
             return Err(format!(
                 "kvpool/paged-matches-budget: a pooled KV cache has budget {:?} but paged = {}",
-                self.kv_budget, self.state.paged
+                self.rt.kv_budget, paged
             ));
         }
 
         // 2. kv-ahead-slots
-        if self.kv_ahead.len() != slots {
+        if self.rt.kv_ahead.len() != slots {
             return Err(format!(
                 "kvpool/kv-ahead-slots: kv_ahead has {} entries for {slots} slots",
-                self.kv_ahead.len()
+                self.rt.kv_ahead.len()
             ));
         }
 
         // 3. slot-vectors (checked before indexing seq_len / in_use below)
-        if self.state.in_use.len() != slots
-            || self.state.seq_len.len() != slots
-            || self.state.ngram_ctx.len() != slots
-        {
-            return Err(format!(
-                "kvpool/slot-vectors: state vectors disagree with slots = {slots}"
-            ));
-        }
+        self.runner.check_state_lengths()?;
 
         // 4. kv-accounting
         let used = self.kv_used();
-        let diff = self.kv_stats.mapped_bytes as i128 - self.kv_stats.released_bytes as i128;
+        let diff = self.rt.kv_stats.mapped_bytes as i128 - self.rt.kv_stats.released_bytes as i128;
         if diff != used as i128 {
             return Err(format!(
                 "kvpool/kv-accounting: kv stats say {} mapped - {} released = {diff} bytes, the pool holds {used}",
-                self.kv_stats.mapped_bytes, self.kv_stats.released_bytes
+                self.rt.kv_stats.mapped_bytes, self.rt.kv_stats.released_bytes
             ));
         }
 
         // 5. kv-within-budget
-        if let Some(b) = self.kv_budget {
-            if !self.kv_budget_shrunk && used > b {
+        if let Some(b) = self.rt.kv_budget {
+            if !self.rt.kv_budget_shrunk && used > b {
                 return Err(format!(
                     "kvpool/kv-within-budget: KV budget {b} is below the {used} bytes already mapped"
                 ));
@@ -435,14 +497,14 @@ impl Engine {
 
         // 6. kv-rows-in-range (do NOT check kv_rows(s) <= max_len: quantised paged caches exceed max_len)
         for s in 0..slots {
-            let len = self.state.seq_len[s];
-            if len > self.state.max_len {
+            let len = self.seq_len(s);
+            if len > max_len {
                 return Err(format!(
                     "kvpool/kv-rows-in-range: slot {s} has {len} positions, max_len is {}",
-                    self.state.max_len
+                    max_len
                 ));
             }
-            if self.state.paged && self.state.in_use[s] {
+            if paged && self.is_slot_in_use(s) {
                 let rows = self.kv_rows(s);
                 if len > rows {
                     return Err(format!(

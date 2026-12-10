@@ -40,7 +40,7 @@ fn main() {
     let chunk: usize = arg(&args, "--chunk").map(|v| v.parse().unwrap()).unwrap_or(2048);
     let n: usize = arg(&args, "--n").map(|v| v.parse().unwrap()).unwrap_or(ids.len() - 1).min(ids.len() - 1);
     let mut e = Engine::new(model, chunk, 1, n + 1, chunk).expect("engine");
-    let v = e.cfg.vocab_size;
+    let v = e.unpadded_vocab_size();
     let slot = e.new_sequence().unwrap();
     let decode: usize = arg(&args, "--decode").map(|v| v.parse().unwrap()).unwrap_or(0).min(n);
     let mut out: Vec<(u32, f64)> = Vec::with_capacity(n);

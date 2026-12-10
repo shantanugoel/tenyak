@@ -147,12 +147,12 @@ fn main() {
         println!("structcheck: the checkpoint has no MTP head and TENYAK_DFLASH is not set; nothing to check");
         std::process::exit(1);
     }
-    let vocab = engine.cfg.vocab_size;
+    let vocab = engine.unpadded_vocab_size();
     let fmt = tok.chat_format();
     let im_end = tok
         .special_token_id(fmt.end_of_turn_token())
         .expect("end-of-turn special token");
-    let mut stop_tokens = vec![engine.eos() as u32, im_end];
+    let mut stop_tokens = vec![engine.eos(), im_end];
     stop_tokens.extend(tok.special_token_id("<|endoftext|>"));
     eprintln!("engine up in {:.1}s ({drafter})", t0.elapsed().as_secs_f64());
 

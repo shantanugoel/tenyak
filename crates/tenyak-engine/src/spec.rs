@@ -322,38 +322,38 @@ impl SpecRecord {
 impl Engine {
     /// Active MTP head, if MTP is the active drafter.
     pub fn mtp(&self) -> Option<&MtpHead> {
-        self.drafter.mtp()
+        self.as_qwen4().drafter.mtp()
     }
 
     /// Mutable access to the active MTP head, if MTP is the active drafter.
     pub fn mtp_mut(&mut self) -> Option<&mut MtpHead> {
-        self.drafter.mtp_mut()
+        self.as_qwen4_mut().drafter.mtp_mut()
     }
 
     /// Active DFlash2 drafter, if enabled.
     pub fn dflash(&self) -> Option<&DflashDraft> {
-        self.drafter.dflash()
+        self.as_qwen4().drafter.dflash()
     }
 
     /// Mutable access to the active DFlash2 drafter, if enabled.
     pub fn dflash_mut(&mut self) -> Option<&mut DflashDraft> {
-        self.drafter.dflash_mut()
+        self.as_qwen4_mut().drafter.dflash_mut()
     }
 
     /// Capabilities of the active drafter.
     pub fn drafter_caps(&self) -> DrafterCaps {
-        self.drafter.caps(self.ws.logits_rows)
+        self.runner.drafter_caps()
     }
 
     /// Resident device bytes of all per-slot state (trunk + drafter KV bank, if any).
     pub fn state_device_bytes(&self) -> usize {
-        self.state.device_bytes() + self.drafter.state_device_bytes()
+        self.runner.state_device_bytes() + self.runner.drafter_state_device_bytes()
     }
 
     /// Sync the active drafter after a trunk forward, if it requires post-sync
     /// (currently MTP; a no-op for DFlash2 and `None`).
     pub fn drafter_sync_multi(&mut self, items: &[(usize, &[u32], u32)]) -> Result<(), String> {
-        if self.drafter.is_mtp() {
+        if self.as_qwen4().drafter.is_mtp() {
             self.mtp_sync_multi(items)
         } else {
             Ok(())
@@ -369,7 +369,7 @@ impl Engine {
         draft_cols: usize,
         pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
-        match &self.drafter {
+        match &self.as_qwen4().drafter {
             Drafter::Dflash(_) => self.dflash_step_with(slot, token, max_k, draft_cols, pick),
             Drafter::Mtp(_) => self.speculative_step_with(slot, token, max_k, draft_cols, pick),
             Drafter::None => Err("no speculative drafter is enabled".into()),
@@ -396,7 +396,7 @@ impl Engine {
         if ready.is_empty() {
             return Ok((drafts, chains));
         }
-        match &self.drafter {
+        match &self.as_qwen4().drafter {
             Drafter::Dflash(_) => {
                 let q: Vec<(usize, u32)> = ready.iter().map(|&j| (slots[j], anchors[j])).collect();
                 let t_draft = std::time::Instant::now();
@@ -423,9 +423,6 @@ impl Engine {
                     drafts[j] = vec![tok];
                     chains[j] = vec![(p as f64 * calib).min(1.0)];
                 }
-                // Deeper drafts chain through the head one row per slot at a
-                // time, all slots in one layer call, while some sequence's
-                // next draft could still make the plan.
                 for depth in 1..kcap {
                     let rows_now: usize = n + chains.iter().map(|c| c.len()).sum::<usize>();
                     let next: Vec<usize> = ready
@@ -458,27 +455,10 @@ impl Engine {
         token: u32,
         k: usize,
     ) -> Result<SpecStep, String> {
-        let cols = draft_vocab(self.cfg.vocab_size);
+        let cols = draft_vocab(self.unpadded_vocab_size());
         self.speculative_step_with(slot, token, k, cols, |_, row| (argmax(row), false))
     }
 
-    /// [`Engine::speculative_step`] with the caller choosing the tokens.
-    ///
-    /// `pick(i, row)` is called for the verify's logits rows in order and
-    /// returns the token committed at that position and whether the sequence
-    /// stops there.  Row `i + 1` is only offered when row `i`'s token equals
-    /// draft `i`: the row was computed from that draft, so it is the true
-    /// next-token distribution only then.  Sampling each row and accepting a
-    /// draft iff the sample equals it commits exactly the sequence that
-    /// sampling one token at a time would — for a deterministic draft this is
-    /// the same law as speculative rejection sampling — so `pick` may be any
-    /// sampler, not only argmax.
-    ///
-    /// When `pick` stops the sequence, the state is left as the verify left it
-    /// (the slot is about to be freed) and the head is not synced.
-    ///
-    /// The head drafts over the first `draft_cols` token ids (see
-    /// [`Engine::mtp_draft_cols`]); the verify always scores all of them.
     pub fn speculative_step_with(
         &mut self,
         slot: usize,
@@ -495,18 +475,13 @@ impl Engine {
             ));
         }
 
-        // ---- draft -------------------------------------------------------
         let t_draft = std::time::Instant::now();
         let drafts = self.mtp_draft_cols(slot, token, k, draft_cols)?;
-        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        self.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
         let draft_s = t_draft.elapsed().as_secs_f64();
         self.spec_verify(slot, token, drafts, draft_s, true, pick)
     }
 
-    /// A speculative step drafted by the DFlash2 drafter (see
-    /// [`Engine::enable_dflash`]): `block - 1` tokens in one draft forward,
-    /// verified, accepted and rolled back exactly like
-    /// [`Engine::speculative_step_with`].
     pub fn dflash_step_with(
         &mut self,
         slot: usize,
@@ -518,8 +493,6 @@ impl Engine {
         let t_draft = std::time::Instant::now();
         let mut drafts = self.dflash_draft(slot, token, draft_cols)?;
         drafts.truncate(max_k.max(1));
-        // verify only the prefix the drafter is confident in: every extra
-        // verify row costs most of a MoE layer's expert reads
         let tau = dflash_tau();
         if tau > 0.0 {
             let conf = &self.dflash().unwrap().conf;
@@ -538,7 +511,6 @@ impl Engine {
         self.spec_verify(slot, token, drafts, draft_s, false, pick)
     }
 
-    /// Verify `drafts` after `token` for a single sequence.
     fn spec_verify(
         &mut self,
         slot: usize,
@@ -556,19 +528,6 @@ impl Engine {
         Ok(steps.pop().expect("single-sequence verify returns one step"))
     }
 
-    /// One speculative verify over several sequences at once.
-    ///
-    /// Each sequence contributes `token` and its drafts as one contiguous
-    /// group of a single batched forward; then, per sequence, the longest
-    /// prefix the trunk agrees with is committed (`pick(i, row)` is called
-    /// for sequence `i`'s rows in order, exactly as in
-    /// [`Engine::speculative_step_with`]), and the sequences that rejected a
-    /// draft are rolled back together: their snapshots are restored and the
-    /// stateful ops replayed over their accepted rows in one batch.  A
-    /// sequence with no drafts is a plain decode row.
-    ///
-    /// With `sync_head` set on a sequence, its MTP head is kept in step with
-    /// the trunk (all such sequences' rows go through the head together).
     pub fn spec_verify_multi(
         &mut self,
         seqs: &[SpecSeq],
@@ -580,7 +539,6 @@ impl Engine {
         self.spec_verify_impl(seqs, 0.0, |j, _, row| pick(j, row))
     }
 
-    /// Unified single- and multi-sequence verify, accept, rollback, and head-sync.
     fn spec_verify_impl(
         &mut self,
         seqs: &[SpecSeq],
@@ -596,44 +554,48 @@ impl Engine {
             return Err("a multi-sequence verify needs the stateful replay (TENYAK_SPEC_REPLAY)".into());
         }
         let t: usize = seqs.iter().map(|q| q.drafts.len() + 1).sum();
-        if t > self.ws.logits_rows {
+        let lr = self.logits_rows();
+        if t > lr {
             return Err(format!(
-                "a verify of {t} rows, but the engine keeps {} logits rows",
-                self.ws.logits_rows
+                "a verify of {t} rows, but the engine keeps {lr} logits rows"
             ));
         }
-        let v = self.cfg.vocab_size;
+        let v = self.unpadded_vocab_size();
         let mut toks: Vec<u32> = Vec::with_capacity(t);
         let mut slots: Vec<usize> = Vec::with_capacity(t);
         let mut offs: Vec<usize> = Vec::with_capacity(n);
         let mut lens: Vec<usize> = Vec::with_capacity(n);
         for q in seqs {
             offs.push(toks.len());
-            lens.push(self.state.seq_len[q.slot]);
+            lens.push(self.seq_len(q.slot));
             toks.push(q.token);
             toks.extend_from_slice(&q.drafts);
             slots.extend(std::iter::repeat_n(q.slot, q.drafts.len() + 1));
         }
 
-        // ---- verify ------------------------------------------------------
         self.ensure_snap_segments(n)?;
-        for (j, q) in seqs.iter().enumerate() {
-            // A recording verify saves the DeltaNet states itself (see `gdn_block`).
-            self.state.snapshot_at(q.slot, &self.stream, &self.snap_buf, j * self.snap_seg, !replay)?;
-        }
-        let ctxs: Vec<Vec<u64>> = seqs.iter().map(|q| self.state.ngram_ctx[q.slot].clone()).collect();
+        let ctxs: Vec<Vec<u64>> = {
+            let (rt, q) = self.split_qwen4();
+            if let Some(snap_buf) = rt.snap_buf.as_ref() {
+                for (j, seq) in seqs.iter().enumerate() {
+                    q.state
+                        .snapshot_at(seq.slot, &rt.stream, snap_buf, j * rt.snap_seg, !replay)?;
+                }
+            }
+            seqs.iter().map(|seq| q.state.ngram_ctx[seq.slot].clone()).collect()
+        };
         if replay {
-            self.ensure_spec_record(t)?;
+            let (rt, q) = self.split_qwen4_mut();
+            q.ensure_spec_record(rt, t)?;
         }
         let t_verify = std::time::Instant::now();
-        self.recording = replay;
+        self.rt.recording = replay;
         let rows: Vec<usize> = (0..t).collect();
         let r = self.forward_rows(&toks, &slots, &rows);
-        self.recording = false;
+        self.rt.recording = false;
         let mut logits = r?;
         let verify_s = t_verify.elapsed().as_secs_f64();
 
-        // ---- accept the longest matching prefix --------------------------
         let mut steps: Vec<SpecStep> = Vec::with_capacity(n);
         let mut stopped: Vec<bool> = Vec::with_capacity(n);
         for (j, q) in seqs.iter().enumerate() {
@@ -656,11 +618,10 @@ impl Engine {
             stopped.push(stop);
         }
 
-        // with `spec_settle`, a stopped sequence is settled like the others
-        let settle = self.spec_settle;
+        let settle = self.rt.spec_settle;
         let stopped: Vec<bool> = stopped.into_iter().map(|s| s && !settle).collect();
         if stopped.iter().all(|&s| s) {
-            if let Some(tm) = self.spec_timing.as_mut() {
+            if let Some(tm) = self.rt.spec_timing.as_mut() {
                 tm.draft_s += draft_s;
                 tm.verify_s += verify_s;
                 tm.steps += 1;
@@ -668,62 +629,90 @@ impl Engine {
             return Ok(steps);
         }
 
-        // ---- roll back ---------------------------------------------------
         let t_roll = std::time::Instant::now();
         let mut rollbacks = 0usize;
         if replay {
             let mut segs: Vec<crate::forward::ReplaySeg> = Vec::new();
-            for (j, q) in seqs.iter().enumerate() {
-                let acc = steps[j].accepted;
-                if stopped[j] || acc == q.drafts.len() {
-                    continue;
+            {
+                let (rt, q) = self.split_qwen4();
+                for (j, seq) in seqs.iter().enumerate() {
+                    let acc = steps[j].accepted;
+                    if stopped[j] || acc == seq.drafts.len() {
+                        continue;
+                    }
+                    if let Some(snap_buf) = rt.snap_buf.as_ref() {
+                        crate::state::StateSnapshot::restore_at(
+                            &q.state,
+                            seq.slot,
+                            &rt.stream,
+                            snap_buf,
+                            j * rt.snap_seg,
+                        )?;
+                    }
+                    segs.push(crate::forward::ReplaySeg {
+                        slot: seq.slot,
+                        pos0: lens[j],
+                        r0: offs[j],
+                        n: acc + 1,
+                    });
                 }
-                crate::state::StateSnapshot::restore_at(&self.state, q.slot, &self.stream, &self.snap_buf, j * self.snap_seg)?;
-                segs.push(crate::forward::ReplaySeg { slot: q.slot, pos0: lens[j], r0: offs[j], n: acc + 1 });
             }
             rollbacks = segs.len();
-            self.replay_multi(&segs)?;
-            for (j, q) in seqs.iter().enumerate() {
+            {
+                let (rt, q) = self.split_qwen4_mut();
+                q.replay_multi(rt, &segs)?;
+            }
+            for (j, seq) in seqs.iter().enumerate() {
                 let acc = steps[j].accepted;
-                if stopped[j] || acc == q.drafts.len() {
+                if stopped[j] || acc == seq.drafts.len() {
                     continue;
                 }
                 let kept = &toks[offs[j]..offs[j] + acc + 1];
-                self.state.ngram_ctx[q.slot] = self.ngram_ctx_after(&ctxs[j], kept);
-                self.state.seq_len[q.slot] = lens[j] + acc + 1;
-                self.last_rows[q.slot] = acc + 1;
+                let (rt, q) = self.split_qwen4_mut();
+                q.state.ngram_ctx[seq.slot] = q.ngram_ctx_after(&ctxs[j], kept);
+                q.state.seq_len[seq.slot] = lens[j] + acc + 1;
+                rt.last_rows[seq.slot] = acc + 1;
             }
         } else {
-            // `TENYAK_SPEC_REPLAY=forward` fallback (single sequence only)
-            let q = &seqs[0];
+            let seq = &seqs[0];
             let acc = steps[0].accepted;
-            if !stopped[0] && acc < q.drafts.len() {
+            if !stopped[0] && acc < seq.drafts.len() {
                 rollbacks = 1;
-                crate::state::StateSnapshot::restore_at(&self.state, q.slot, &self.stream, &self.snap_buf, 0)?;
-                self.state.ngram_ctx[q.slot] = ctxs[0].clone();
-                self.state.seq_len[q.slot] = lens[0];
+                {
+                    let (rt, q) = self.split_qwen4_mut();
+                    if let Some(snap_buf) = rt.snap_buf.as_ref() {
+                        crate::state::StateSnapshot::restore_at(
+                            &q.state,
+                            seq.slot,
+                            &rt.stream,
+                            snap_buf,
+                            0,
+                        )?;
+                    }
+                    q.state.ngram_ctx[seq.slot] = ctxs[0].clone();
+                    q.state.seq_len[seq.slot] = lens[0];
+                }
                 let kept = &toks[..=acc];
-                self.forward(q.slot, kept)?;
+                self.forward(seq.slot, kept)?;
             }
         }
-        for (j, q) in seqs.iter().enumerate() {
-            let acc = steps[j].accepted;
-            if !q.sync_head || stopped[j] {
-                continue;
-            }
-            // Head rows past the accepted length were drafted from tokens the
-            // trunk did not commit (or did not verify): rewind its bookkeeping
-            // to the last good row.
-            let head = self.drafter.mtp_mut().ok_or("no MTP head")?;
-            if head.rows[q.slot] > lens[j] + acc {
-                let st = head.slot_state(q.slot);
-                head.load_snapshot(q.slot, lens[j] + acc - 1, &st, &self.stream)?;
-                head.rows[q.slot] = lens[j] + acc;
+        {
+            let (rt, q) = self.split_qwen4_mut();
+            for (j, seq) in seqs.iter().enumerate() {
+                let acc = steps[j].accepted;
+                if !seq.sync_head || stopped[j] {
+                    continue;
+                }
+                let head = q.drafter.mtp_mut().ok_or("no MTP head")?;
+                if head.rows[seq.slot] > lens[j] + acc {
+                    let st = head.slot_state(seq.slot);
+                    head.load_snapshot(seq.slot, lens[j] + acc - 1, &st, &rt.stream)?;
+                    head.rows[seq.slot] = lens[j] + acc;
+                }
             }
         }
         let rollback_s = t_roll.elapsed().as_secs_f64();
 
-        // ---- fill the heads' rows ----------------------------------------
         let t_sync = std::time::Instant::now();
         let items: Vec<(usize, &[u32], u32)> = seqs
             .iter()
@@ -737,9 +726,9 @@ impl Engine {
         if !items.is_empty() {
             self.mtp_sync_multi(&items)?;
         }
-        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        self.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
         let sync_s = t_sync.elapsed().as_secs_f64();
-        if let Some(tm) = self.spec_timing.as_mut() {
+        if let Some(tm) = self.rt.spec_timing.as_mut() {
             tm.draft_s += draft_s;
             tm.verify_s += verify_s;
             tm.rollback_s += rollback_s;
@@ -750,97 +739,100 @@ impl Engine {
         Ok(steps)
     }
 
-    /// Add a draft's wall clock to the speculative-step timing, if kept.
     pub fn note_draft_time(&mut self, secs: f64) {
-        if let Some(t) = self.spec_timing.as_mut() {
+        if let Some(t) = self.rt.spec_timing.as_mut() {
             t.draft_s += secs;
         }
     }
 
-    /// Start (or restart) the speculative-step timing accumulator.
     pub fn reset_spec_timing(&mut self) {
-        self.spec_timing = Some(SpecTiming::default());
+        self.rt.spec_timing = Some(SpecTiming::default());
     }
 
-    /// The accumulated speculative-step timing, if `reset_spec_timing` was
-    /// called.
     pub fn spec_timing(&self) -> Option<SpecTiming> {
-        self.spec_timing
+        self.rt.spec_timing
     }
 
-    /// An exact test of the stateful replay.
-    ///
-    /// Runs a recorded forward over `tokens` and keeps the state it ends in
-    /// (`F`).  Then, from the snapshot taken before it:
-    ///
-    /// 1. replaying all rows must give `F` bit for bit;
-    /// 2. replaying all rows but the last must *not* give `F` (the negative
-    ///    control: the comparison can see a one-row difference);
-    /// 3. replaying the last row on top of (2) must give `F` bit for bit,
-    ///    which is what a rollback to an accepted prefix relies on.
-    ///
-    /// Leaves the slot at the end of `tokens`.  Returns the three outcomes.
     pub fn replay_selftest(&mut self, slot: usize, tokens: &[u32]) -> Result<(bool, bool, bool), String> {
         let n = tokens.len();
         if n < 2 {
             return Err("the replay self-test needs at least 2 tokens".into());
         }
-        let l = self.state.seq_len[slot];
-        let bytes = self.state.snapshot_bytes(slot);
+        let l = self.seq_len(slot);
+        let bytes = self.as_qwen4().state.snapshot_bytes(slot);
         let tmp = DeviceBuf::new(bytes).map_err(|e| format!("selftest buffer: {e}"))?;
         let download = |eng: &Self| -> Result<Vec<u8>, String> {
-            eng.state.snapshot_into(slot, &eng.stream, &tmp)?;
-            eng.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            let (rt, q) = eng.split_qwen4();
+            q.state.snapshot_into(slot, &rt.stream, &tmp)?;
+            rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
             let mut v = vec![0u8; bytes];
             tmp.copy_to_host(&mut v).map_err(|e| format!("d2h: {e}"))?;
             Ok(v)
         };
-        self.state.snapshot_into(slot, &self.stream, &self.snap_buf)?;
-        self.ensure_spec_record(n)?;
-        self.recording = true;
+        {
+            let (rt, q) = self.split_qwen4_mut();
+            let snap_buf = rt.snap_buf.as_ref().ok_or("no snapshot buffer")?;
+            q.state.snapshot_into(slot, &rt.stream, snap_buf)?;
+            q.ensure_spec_record(rt, n)?;
+        }
+        self.rt.recording = true;
         let r = self.forward(slot, tokens);
-        self.recording = false;
+        self.rt.recording = false;
         r?;
         let f = download(self)?;
 
-        crate::state::StateSnapshot::restore(&self.state, slot, &self.stream, &self.snap_buf)?;
-        self.replay_stateful(slot, l, 0, n)?;
+        {
+            let (rt, q) = self.split_qwen4_mut();
+            let snap_buf = rt.snap_buf.as_ref().ok_or("no snapshot buffer")?;
+            crate::state::StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
+            q.replay_stateful(rt, slot, l, 0, n)?;
+        }
         let full = download(self)? == f;
 
-        crate::state::StateSnapshot::restore(&self.state, slot, &self.stream, &self.snap_buf)?;
-        self.replay_stateful(slot, l, 0, n - 1)?;
+        {
+            let (rt, q) = self.split_qwen4_mut();
+            let snap_buf = rt.snap_buf.as_ref().ok_or("no snapshot buffer")?;
+            crate::state::StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
+            q.replay_stateful(rt, slot, l, 0, n - 1)?;
+        }
         let differs = download(self)? != f;
-        self.replay_stateful(slot, l, n - 1, 1)?;
+        {
+            let (rt, q) = self.split_qwen4_mut();
+            q.replay_stateful(rt, slot, l, n - 1, 1)?;
+        }
         let composed = download(self)? == f;
-        self.last_rows[slot] = n;
+        self.rt.last_rows[slot] = n;
         Ok((full, differs, composed))
     }
 
-    /// An exact test of the rollback machinery.
-    ///
-    /// Returns the largest elementwise difference between forwarding `tokens[0]`
-    /// directly vs forwarding `tokens[1..]`, restoring the snapshot, and
-    /// forwarding `tokens[0]` again (must be 0.0, bit-identical).
     pub fn rollback_selftest(&mut self, slot: usize, tokens: &[u32]) -> Result<f32, String> {
         if tokens.len() < 2 {
             return Err("the rollback self-test needs at least 2 tokens".into());
         }
-        let v = self.cfg.vocab_size;
-        let l = self.state.seq_len[slot];
+        let v = self.unpadded_vocab_size();
+        let l = self.seq_len(slot);
         let first = tokens[0];
 
-        self.state.snapshot_into(slot, &self.stream, &self.snap_buf)?;
-        let ngram_ctx = self.state.ngram_ctx[slot].clone();
+        let ngram_ctx = {
+            let (rt, q) = self.split_qwen4();
+            let snap_buf = rt.snap_buf.as_ref().ok_or("no snapshot buffer")?;
+            q.state.snapshot_into(slot, &rt.stream, snap_buf)?;
+            q.state.ngram_ctx[slot].clone()
+        };
 
         let a = self.forward(slot, &[first])?;
         let a = a[a.len() - v..].to_vec();
 
         let _ = self.forward(slot, &tokens[1..])?;
-        self.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        self.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
 
-        crate::state::StateSnapshot::restore(&self.state, slot, &self.stream, &self.snap_buf)?;
-        self.state.ngram_ctx[slot] = ngram_ctx;
-        self.state.seq_len[slot] = l;
+        {
+            let (rt, q) = self.split_qwen4_mut();
+            let snap_buf = rt.snap_buf.as_ref().ok_or("no snapshot buffer")?;
+            crate::state::StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
+            q.state.ngram_ctx[slot] = ngram_ctx;
+            q.state.seq_len[slot] = l;
+        }
         let b = self.forward(slot, &[first])?;
         let b = &b[b.len() - v..];
 

@@ -20,8 +20,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tenyak_model::store::PromoteFault;
-use tenyak_model::ModelStore;
+use tenyak_model::store::{PromoteFault, StoreOptions, StorePolicy};
+use tenyak_model::{ModelConfig, ModelStore};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -29,7 +29,14 @@ fn main() {
         run_slice_fault();
         return;
     }
-    let store = ModelStore::open(Path::new(&args[1])).expect("store");
+    let dir = Path::new(&args[1]);
+    let store = if dir.join("config.json").exists() {
+        let cfg = ModelConfig::from_dir(dir).expect("config");
+        let policy = StorePolicy::from_config(&cfg, true);
+        ModelStore::open_with_policy(dir, policy, StoreOptions { include_mtp: true }).expect("store")
+    } else {
+        ModelStore::open(dir).expect("store")
+    };
     let n: usize = args
         .iter()
         .position(|a| a == "--n")
@@ -289,21 +296,21 @@ fn run_slice_fault() {
     // read.
     let open_fixture = || -> (Arc<ModelStore>, usize) {
         let store = Arc::new(ModelStore::open(&dir).expect("fixture store"));
-        let gran = tenyak_cuda::VmmRange::granularity();
         let id = store.infos.iter().position(|i| i.name.contains(".experts.")).expect("the expert tensor");
+        let is_sl = store.is_sliced(id);
+        let gran = tenyak_cuda::VmmRange::granularity();
         let info = &store.infos[id];
         let n = info.shape.first().copied().unwrap_or(0);
         let per_expert = info.nbytes.checked_div(n).unwrap_or(0);
-        if gran == 0 || per_expert == 0 || !per_expert.is_multiple_of(gran) || !store.is_sliced(id) {
+        if gran == 0 || per_expert == 0 || !per_expert.is_multiple_of(gran) || !is_sl {
             println!(
-                "slice fault: SKIP/FAIL (preconditions unmet: gran={gran}, per_expert={per_expert}, is_sliced={}; ensure TENYAK_SLICED=1 and TENYAK_STAGED!=0)",
-                store.is_sliced(id)
+                "slice fault: SKIP/FAIL (preconditions unmet: gran={gran}, per_expert={per_expert}, is_sliced={is_sl}; ensure TENYAK_SLICED=1 and TENYAK_STAGED!=0)"
             );
             store.stop_warmers();
             let _ = std::fs::remove_dir_all(&dir);
             std::process::exit(1);
         }
-        assert!(store.is_sliced(id), "the fixture tensor is not promoted per expert");
+        assert!(is_sl, "the fixture tensor is not promoted per expert");
         (store, id)
     };
 

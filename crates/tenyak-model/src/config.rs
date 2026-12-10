@@ -1,10 +1,11 @@
-//! Qwen4 (qwen4_moe) config parsing.
+//! Multi-model config parsing (`qwen4_moe` and `inkling2_loop`) and
+//! quantization config validation (`config.json` / `hf_quant_config.json`).
 //!
-//! Field names and defaults follow `configuration_qwen4_moe.py` from
-//! transformers main. Defaults matter: this model's `config.json` omits
-//! several fields, e.g. `norm_topk_prob` (default **true**, so router weights
-//! are renormalised) and `seed` (default 1234, which seeds the n-gram hash
-//! multipliers).
+//! Field names and defaults follow `configuration_qwen4_moe.py` and
+//! `configuration_inkling2_loop.py` from transformers.
+
+use std::collections::HashSet;
+use std::path::Path;
 
 use serde::Deserialize;
 
@@ -58,6 +59,117 @@ fn d_gelu_tanh() -> String {
 }
 fn d_vision_theta() -> f64 {
     10_000.0
+}
+fn d_two() -> usize {
+    2
+}
+fn d_sigmoid() -> String {
+    "sigmoid".to_string()
+}
+fn d_gelu() -> String {
+    "gelu".to_string()
+}
+fn d_four_f64() -> f64 {
+    4.0
+}
+fn d_ink_hidden() -> usize {
+    2304
+}
+fn d_ink_layers() -> usize {
+    24
+}
+fn d_ink_vocab() -> usize {
+    201_024
+}
+fn d_ink_unpadded_vocab() -> usize {
+    200_058
+}
+fn d_ink_heads() -> usize {
+    24
+}
+fn d_ink_kv_heads() -> usize {
+    8
+}
+fn d_ink_head_dim() -> usize {
+    128
+}
+fn d_ink_d_rel() -> usize {
+    16
+}
+fn d_ink_rel_extent() -> usize {
+    1024
+}
+fn d_ink_log_floor() -> usize {
+    8192
+}
+fn d_ink_log_alpha() -> f64 {
+    0.1
+}
+fn d_ink_qk_clip() -> f64 {
+    22.627416997969522
+}
+fn d_ink_rel_clip() -> f64 {
+    8.0
+}
+fn d_ink_final_softcap() -> f32 {
+    30.0
+}
+fn d_ink_swa_window() -> usize {
+    1024
+}
+fn d_ink_res_block() -> usize {
+    6
+}
+fn d_ink_experts() -> usize {
+    128
+}
+fn d_ink_inter() -> usize {
+    1152
+}
+fn d_ink_gate_softcap() -> f32 {
+    4.0
+}
+fn d_ink_up_softcap() -> f32 {
+    25.0
+}
+fn d_ink_route_scale() -> f32 {
+    8.0
+}
+fn d_ink_core_start() -> usize {
+    6
+}
+fn d_ink_core_end() -> usize {
+    18
+}
+fn d_ink_num_passes() -> usize {
+    3
+}
+fn d_ink_gate_rank() -> usize {
+    64
+}
+fn d_ink_patch_size() -> usize {
+    20
+}
+fn d_ink_proj_hidden() -> usize {
+    4096
+}
+fn d_ink_posemb_grid() -> usize {
+    32
+}
+fn d_ink_vision_eps() -> f32 {
+    1e-5
+}
+fn d_ink_layer_scale() -> f64 {
+    0.1
+}
+fn d_ink_mtp_theta() -> f64 {
+    1_000_000.0
+}
+fn d_ink_markov_rank() -> usize {
+    256
+}
+fn d_ink_markov_type() -> String {
+    "rnn_hidden".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -418,6 +530,916 @@ impl Config {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Multi-model configuration (Qwen4Moe + Inkling2Loop)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelArch {
+    Qwen4Moe,
+    Inkling2Loop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Inkling2LoopConfig {
+    #[serde(default = "d_ink_core_start")]
+    pub core_start: usize,
+    #[serde(default = "d_ink_core_end")]
+    pub core_end: usize,
+    #[serde(default = "d_ink_num_passes")]
+    pub num_passes: usize,
+    #[serde(default = "d_ink_gate_rank")]
+    pub gate_rank: usize,
+    #[serde(default)]
+    pub is_varloop: bool,
+}
+
+impl Default for Inkling2LoopConfig {
+    fn default() -> Self {
+        Self {
+            core_start: d_ink_core_start(),
+            core_end: d_ink_core_end(),
+            num_passes: d_ink_num_passes(),
+            gate_rank: d_ink_gate_rank(),
+            is_varloop: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Inkling2TextConfig {
+    #[serde(default)]
+    pub model_type: Option<String>,
+    #[serde(default = "d_ink_hidden")]
+    pub hidden_size: usize,
+    #[serde(default = "d_ink_layers")]
+    pub num_hidden_layers: usize,
+    #[serde(default = "d_ink_vocab")]
+    pub vocab_size: usize,
+    #[serde(default)]
+    pub unpadded_vocab_size: Option<usize>,
+    #[serde(default = "d_ink_heads")]
+    pub num_attention_heads: usize,
+    #[serde(default = "d_ink_kv_heads")]
+    pub num_key_value_heads: usize,
+    #[serde(default = "d_ink_head_dim")]
+    pub head_dim: usize,
+    #[serde(default = "d_ink_d_rel")]
+    pub d_rel: usize,
+    #[serde(default = "d_ink_rel_extent")]
+    pub rel_extent: usize,
+    #[serde(default)]
+    pub q_bias: bool,
+    #[serde(default)]
+    pub o_bias: bool,
+    #[serde(default = "d_ink_log_floor")]
+    pub log_scaling_n_floor: usize,
+    #[serde(default = "d_ink_log_alpha")]
+    pub log_scaling_alpha: f64,
+    #[serde(default = "d_eps")]
+    pub rms_norm_eps: f32,
+    #[serde(default = "d_true")]
+    pub use_value_norm_no_gamma: bool,
+    #[serde(default = "d_ink_qk_clip")]
+    pub qk_l2_clip_threshold: f64,
+    #[serde(default = "d_ink_rel_clip")]
+    pub rel_l2_clip_threshold: f64,
+    #[serde(default)]
+    pub local_layer_ids: Vec<usize>,
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    #[serde(default = "d_four", alias = "conv_kernel_size")]
+    pub sconv_kernel_size: usize,
+    #[serde(default = "d_ink_final_softcap")]
+    pub final_logit_softcapping: f32,
+    #[serde(default = "d_ink_head_dim")]
+    pub swa_head_dim: usize,
+    #[serde(default = "d_ink_heads")]
+    pub swa_num_attention_heads: usize,
+    #[serde(default = "d_ink_kv_heads")]
+    pub swa_num_key_value_heads: usize,
+    #[serde(default = "d_ink_swa_window", alias = "sliding_window")]
+    pub sliding_window_size: usize,
+    #[serde(default = "d_ink_res_block")]
+    pub n_layers_per_attn_res_block: usize,
+    #[serde(default = "d_true")]
+    pub attn_res_normalize_values: bool,
+    #[serde(default = "d_ink_experts", alias = "num_local_experts")]
+    pub n_routed_experts: usize,
+    #[serde(default = "d_eight")]
+    pub num_experts_per_tok: usize,
+    #[serde(default)]
+    pub n_shared_experts: usize,
+    #[serde(default = "d_ink_inter", alias = "moe_intermediate_size")]
+    pub intermediate_size: usize,
+    #[serde(default = "d_ink_gate_softcap")]
+    pub mlp_gate_softcap: f32,
+    #[serde(default = "d_ink_up_softcap")]
+    pub mlp_up_softcap: f32,
+    #[serde(default = "d_ink_route_scale", alias = "routed_scaling_factor")]
+    pub route_scale: f32,
+    #[serde(default = "d_true")]
+    pub use_gate_bias: bool,
+    #[serde(default = "d_silu")]
+    pub hidden_act: String,
+    #[serde(default = "d_sigmoid")]
+    pub scoring_func: String,
+    #[serde(default = "d_four")]
+    pub number_of_conv_states: usize,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+    #[serde(default)]
+    pub model_max_length: Option<usize>,
+    #[serde(default)]
+    pub max_position_embeddings: Option<usize>,
+    #[serde(default)]
+    pub eos_token_id: Option<serde_json::Value>,
+    #[serde(default)]
+    pub bos_token_id: Option<serde_json::Value>,
+    #[serde(default)]
+    pub pad_token_id: Option<serde_json::Value>,
+    #[serde(default)]
+    pub loop_config: Inkling2LoopConfig,
+    #[serde(default)]
+    pub loop_layer_index_start: Option<usize>,
+    #[serde(default)]
+    pub loop_layer_index_end: Option<usize>,
+    #[serde(default)]
+    pub loop_num_passes: Option<usize>,
+    #[serde(default)]
+    pub loop_gate_rank: Option<usize>,
+}
+
+impl Inkling2TextConfig {
+    /// Effective unpadded vocabulary size, defaulting to `vocab_size` when omitted
+    /// (or `200_058` if `vocab_size` was also omitted and normalized).
+    pub fn unpadded_vocab_size(&self) -> usize {
+        self.unpadded_vocab_size.unwrap_or(self.vocab_size)
+    }
+
+    fn normalize_and_validate(
+        &mut self,
+        has_nested_loop_config: bool,
+        has_vocab_size: bool,
+    ) -> Result<(), String> {
+        if self.unpadded_vocab_size.is_none() {
+            self.unpadded_vocab_size = Some(if has_vocab_size {
+                self.vocab_size
+            } else {
+                d_ink_unpadded_vocab()
+            });
+        }
+        let unpadded = self.unpadded_vocab_size();
+        if self.vocab_size == 0 || unpadded == 0 || unpadded > self.vocab_size {
+            return Err(format!(
+                "inkling2 unpadded_vocab_size ({unpadded}) must satisfy 1 <= unpadded_vocab_size <= vocab_size ({})",
+                self.vocab_size
+            ));
+        }
+        if !has_nested_loop_config {
+            if let Some(s) = self.loop_layer_index_start {
+                self.loop_config.core_start = s;
+            }
+            if let Some(e) = self.loop_layer_index_end {
+                self.loop_config.core_end = e;
+            }
+            if let Some(p) = self.loop_num_passes {
+                self.loop_config.num_passes = p;
+            }
+            if let Some(r) = self.loop_gate_rank {
+                self.loop_config.gate_rank = r;
+            }
+        }
+        if self.max_position_embeddings.is_none() {
+            self.max_position_embeddings = self.model_max_length.or(Some(1_048_576));
+        }
+        if self.num_hidden_layers == 0 {
+            return Err("inkling2 num_hidden_layers must be > 0".into());
+        }
+        if self.loop_config.num_passes == 0 {
+            return Err("inkling2 loop_config.num_passes must be >= 1".into());
+        }
+        if self.loop_config.core_start > self.loop_config.core_end
+            || self.loop_config.core_end > self.num_hidden_layers
+        {
+            return Err(format!(
+                "inkling2 loop range [{}..{}) exceeds num_hidden_layers {}",
+                self.loop_config.core_start, self.loop_config.core_end, self.num_hidden_layers
+            ));
+        }
+        if !self.layer_types.is_empty() && self.layer_types.len() != self.num_hidden_layers {
+            return Err(format!(
+                "inkling2 layer_types length {} != num_hidden_layers {}",
+                self.layer_types.len(),
+                self.num_hidden_layers
+            ));
+        }
+        Ok(())
+    }
+
+    /// Total number of decoder layer visits in one forward pass, including
+    /// repeated passes over `[core_start..core_end)`.
+    pub fn total_num_hidden_layers(&self) -> usize {
+        let loop_layers = self.loop_config.core_end.saturating_sub(self.loop_config.core_start);
+        self.num_hidden_layers + self.loop_config.num_passes.saturating_sub(1) * loop_layers
+    }
+
+    /// Whether physical layer `phys_layer` uses global full attention (`hybrid`)
+    /// rather than sliding-window attention (`hybrid_sliding`).
+    pub fn is_global_layer(&self, phys_layer: usize) -> bool {
+        if !self.layer_types.is_empty() {
+            matches!(
+                self.layer_types.get(phys_layer).map(String::as_str),
+                Some("hybrid" | "full_attention")
+            )
+        } else if !self.local_layer_ids.is_empty() {
+            !self.local_layer_ids.contains(&phys_layer)
+        } else {
+            (phys_layer + 1).is_multiple_of(self.n_layers_per_attn_res_block.max(1))
+        }
+    }
+
+    /// Effective forward visit schedule: `(visit_idx, phys_layer, pass_idx)`.
+    pub fn effective_visits(&self) -> Vec<(usize, usize, usize)> {
+        let mut visits = Vec::with_capacity(self.total_num_hidden_layers());
+        let start = self.loop_config.core_start;
+        let end = self.loop_config.core_end;
+        let mut visit_idx = 0usize;
+        for phys in 0..start {
+            visits.push((visit_idx, phys, 0));
+            visit_idx += 1;
+        }
+        for pass_idx in 0..self.loop_config.num_passes {
+            for phys in start..end {
+                visits.push((visit_idx, phys, pass_idx));
+                visit_idx += 1;
+            }
+        }
+        for phys in end..self.num_hidden_layers {
+            visits.push((visit_idx, phys, 0));
+            visit_idx += 1;
+        }
+        visits
+    }
+
+    /// Bytes of paged global KV cache per token (bf16 K + V for global visits).
+    pub fn kv_bytes_per_token(&self) -> usize {
+        let global_visits = self
+            .effective_visits()
+            .into_iter()
+            .filter(|&(_, phys, _)| self.is_global_layer(phys))
+            .count();
+        global_visits * self.num_key_value_heads * self.head_dim * 2 * 2
+    }
+
+    /// Fixed per-sequence running state bytes: SWA ring buffers (`sliding_window_size + 32`
+    /// rows per local visit) plus 4 short-conv states per visit.
+    pub fn state_bytes_per_seq(&self) -> usize {
+        let swa_ring_rows = self.sliding_window_size + 32;
+        let swa_row_bytes = self.swa_num_key_value_heads * self.swa_head_dim * 2 * 2;
+        let conv_history = self.sconv_kernel_size.saturating_sub(1);
+        let mut total = 0usize;
+        for (_, phys, _) in self.effective_visits() {
+            let kv_dim = if self.is_global_layer(phys) {
+                self.num_key_value_heads * self.head_dim
+            } else {
+                total += swa_ring_rows * swa_row_bytes;
+                self.swa_num_key_value_heads * self.swa_head_dim
+            };
+            let conv_channels = 2 * kv_dim + 2 * self.hidden_size;
+            total += conv_channels * conv_history * 2;
+        }
+        total
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Inkling2VisionConfig {
+    #[serde(default)]
+    pub model_type: Option<String>,
+    pub text_hidden_size: usize,
+    #[serde(default = "d_two")]
+    pub temporal_patch_size: usize,
+    #[serde(default = "d_ink_patch_size", alias = "patch_size")]
+    pub native_patch_size: usize,
+    #[serde(default = "d_two", alias = "spatial_merge_size")]
+    pub adapter_merge_size: usize,
+    #[serde(default = "d_ink_proj_hidden")]
+    pub projection_hidden_dim: usize,
+    #[serde(default)]
+    pub projector_bias: bool,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    #[serde(default = "d_four_f64")]
+    pub mlp_ratio: f64,
+    #[serde(default)]
+    pub intermediate_size: Option<usize>,
+    #[serde(default = "d_ink_posemb_grid")]
+    pub posemb_grid_size: usize,
+    #[serde(default = "d_ink_vision_eps")]
+    pub layer_norm_eps: f32,
+    #[serde(default = "d_ink_layer_scale")]
+    pub layer_scale_init_value: f64,
+    #[serde(default = "d_three")]
+    pub num_channels: usize,
+    #[serde(default = "d_gelu")]
+    pub hidden_act: String,
+}
+
+impl Inkling2VisionConfig {
+    pub fn intermediate_size(&self) -> usize {
+        self.intermediate_size
+            .unwrap_or((self.hidden_size as f64 * self.mlp_ratio) as usize)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Inkling2MtpConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_size: usize,
+    #[serde(default)]
+    pub max_position_embeddings: Option<usize>,
+    #[serde(default)]
+    pub q_bias: bool,
+    #[serde(default)]
+    pub o_bias: bool,
+    #[serde(default = "d_eps")]
+    pub rms_norm_eps: f32,
+    #[serde(default = "d_ink_mtp_theta")]
+    pub rope_theta: f64,
+    #[serde(default)]
+    pub local_layer_ids: Vec<usize>,
+    #[serde(default = "d_ink_swa_window")]
+    pub sliding_window_size: usize,
+    #[serde(default = "d_eight")]
+    pub block_size: usize,
+    #[serde(default = "d_ink_markov_rank")]
+    pub markov_rank: usize,
+    #[serde(default = "d_ink_markov_type")]
+    pub markov_head_type: String,
+    #[serde(default)]
+    pub target_layer_ids: Vec<usize>,
+}
+
+/// Activation quantization specification inside `hf_quant_config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inkling2ActQuant {
+    pub format: String,
+    pub block_size: usize,
+    pub scale_dtype: String,
+    #[serde(default)]
+    pub rounding: Option<String>,
+    #[serde(default)]
+    pub amax_type: Option<String>,
+    #[serde(default)]
+    pub scale_selection_rule: Option<String>,
+}
+
+/// A parameter group in `hf_quant_config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inkling2ParameterGroup {
+    pub compute_dtype: String,
+    pub output_dtype: String,
+    #[serde(default)]
+    pub fwd_output_dtype: Option<String>,
+    #[serde(default)]
+    pub required_activation_quantization: Option<Inkling2ActQuant>,
+    pub tensors: Vec<String>,
+    #[serde(default)]
+    pub weight_block_shape: Vec<usize>,
+    #[serde(default)]
+    pub weight_scale_format: Option<String>,
+    #[serde(default)]
+    pub weight_transform: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inkling2QuantSection {
+    pub parameter_groups: Vec<Inkling2ParameterGroup>,
+}
+
+/// Inkling-2 mixed-precision quantization config parsed from `hf_quant_config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inkling2QuantConfig {
+    pub quant_method: String,
+    pub model: Inkling2QuantSection,
+    #[serde(default)]
+    pub mtp: Option<Inkling2QuantSection>,
+}
+
+impl Inkling2QuantConfig {
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let cfg: Self =
+            serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?;
+        cfg.validate().map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(cfg)
+    }
+
+    fn validate_group(group: &Inkling2ParameterGroup, mtp_only: bool) -> Result<(), String> {
+        if mtp_only && group.compute_dtype != "bfloat16" {
+            return Err(format!(
+                "mtp parameter group must be bfloat16, got {:?}",
+                group.compute_dtype
+            ));
+        }
+        match group.compute_dtype.as_str() {
+            "float32" => {
+                if group.output_dtype != "float32" {
+                    return Err(format!(
+                        "float32 group output_dtype must be float32, got {:?}",
+                        group.output_dtype
+                    ));
+                }
+                if !matches!(group.fwd_output_dtype.as_deref(), None | Some("float32")) {
+                    return Err(format!(
+                        "float32 group fwd_output_dtype {:?} is not supported",
+                        group.fwd_output_dtype
+                    ));
+                }
+                if !group.weight_block_shape.is_empty() {
+                    return Err(format!(
+                        "float32 group must have empty weight_block_shape, got {:?}",
+                        group.weight_block_shape
+                    ));
+                }
+                if group.weight_scale_format.is_some() {
+                    return Err(format!(
+                        "float32 group does not accept weight_scale_format {:?}",
+                        group.weight_scale_format
+                    ));
+                }
+                if !matches!(group.weight_transform.as_deref(), None | Some("cast")) {
+                    return Err(format!(
+                        "float32 group weight_transform {:?} is not supported",
+                        group.weight_transform
+                    ));
+                }
+                if group.required_activation_quantization.is_some() {
+                    return Err("float32 group must have required_activation_quantization: null".into());
+                }
+            }
+            "bfloat16" => {
+                if group.output_dtype != "bfloat16" {
+                    return Err(format!(
+                        "bfloat16 group output_dtype must be bfloat16, got {:?}",
+                        group.output_dtype
+                    ));
+                }
+                let allowed_fwd = if mtp_only {
+                    group.fwd_output_dtype.is_none()
+                } else {
+                    matches!(
+                        group.fwd_output_dtype.as_deref(),
+                        None | Some("bfloat16") | Some("float32")
+                    )
+                };
+                if !allowed_fwd {
+                    return Err(format!(
+                        "bfloat16 group fwd_output_dtype {:?} is not supported",
+                        group.fwd_output_dtype
+                    ));
+                }
+                if !group.weight_block_shape.is_empty() {
+                    return Err(format!(
+                        "bfloat16 group must have empty weight_block_shape, got {:?}",
+                        group.weight_block_shape
+                    ));
+                }
+                if group.weight_scale_format.is_some() {
+                    return Err(format!(
+                        "bfloat16 group does not accept weight_scale_format {:?}",
+                        group.weight_scale_format
+                    ));
+                }
+                if !matches!(group.weight_transform.as_deref(), None | Some("cast")) {
+                    return Err(format!(
+                        "bfloat16 group weight_transform {:?} is not supported",
+                        group.weight_transform
+                    ));
+                }
+                if group.required_activation_quantization.is_some() {
+                    return Err("bfloat16 group must have required_activation_quantization: null".into());
+                }
+            }
+            "nvfp4" => {
+                if group.output_dtype != "uint8" {
+                    return Err(format!(
+                        "nvfp4 group output_dtype must be uint8, got {:?}",
+                        group.output_dtype
+                    ));
+                }
+                if group.fwd_output_dtype.is_some() {
+                    return Err(format!(
+                        "nvfp4 group does not support fwd_output_dtype {:?}",
+                        group.fwd_output_dtype
+                    ));
+                }
+                if group.weight_block_shape != [1, 16] {
+                    return Err(format!(
+                        "nvfp4 weight_block_shape must be [1, 16], got {:?}",
+                        group.weight_block_shape
+                    ));
+                }
+                if group.weight_scale_format.as_deref() != Some("amax_denominator") {
+                    return Err(format!(
+                        "nvfp4 weight_scale_format must be \"amax_denominator\", got {:?}",
+                        group.weight_scale_format
+                    ));
+                }
+                if !matches!(group.weight_transform.as_deref(), None | Some("nvfp4_nearest")) {
+                    return Err(format!(
+                        "nvfp4 weight_transform {:?} is not supported",
+                        group.weight_transform
+                    ));
+                }
+                let act = group
+                    .required_activation_quantization
+                    .as_ref()
+                    .ok_or_else(|| "nvfp4 group requires activation quantization".to_string())?;
+                if act.format != "nvfp4_e2m1"
+                    || act.block_size != 16
+                    || act.scale_dtype != "float8_e4m3fn"
+                    || act.amax_type.as_deref() != Some("per_token")
+                    || act.scale_selection_rule.as_deref() != Some("fouroversix_mae")
+                    || !matches!(act.rounding.as_deref(), None | Some("nearest"))
+                {
+                    return Err(format!("nvfp4 activation quantization {act:?} is not supported"));
+                }
+            }
+            "mxfp8" => {
+                if group.output_dtype != "float8_e4m3fn" {
+                    return Err(format!(
+                        "mxfp8 group output_dtype must be float8_e4m3fn, got {:?}",
+                        group.output_dtype
+                    ));
+                }
+                if group.fwd_output_dtype.is_some() {
+                    return Err(format!(
+                        "mxfp8 group does not support fwd_output_dtype {:?}",
+                        group.fwd_output_dtype
+                    ));
+                }
+                if group.weight_block_shape != [1, 32] && group.weight_block_shape != [32, 32] {
+                    return Err(format!(
+                        "mxfp8 weight_block_shape must be [1, 32] or [32, 32], got {:?}",
+                        group.weight_block_shape
+                    ));
+                }
+                if group.weight_scale_format.is_some() {
+                    return Err(format!(
+                        "mxfp8 group does not accept weight_scale_format {:?}",
+                        group.weight_scale_format
+                    ));
+                }
+                if !matches!(group.weight_transform.as_deref(), None | Some("mxfp8_nearest")) {
+                    return Err(format!(
+                        "mxfp8 weight_transform {:?} is not supported",
+                        group.weight_transform
+                    ));
+                }
+                let act = group
+                    .required_activation_quantization
+                    .as_ref()
+                    .ok_or_else(|| "mxfp8 group requires activation quantization".to_string())?;
+                if act.format != "mxfp8_e4m3"
+                    || act.block_size != 32
+                    || act.scale_dtype != "ue8m0"
+                    || act.amax_type.is_some()
+                    || act.scale_selection_rule.is_some()
+                    || !matches!(act.rounding.as_deref(), None | Some("nearest"))
+                {
+                    return Err(format!("mxfp8 activation quantization {act:?} is not supported"));
+                }
+            }
+            other => {
+                return Err(format!("unknown compute_dtype {other:?} in hf_quant_config.json"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate against SGLang's exact Inkling-2 mixed-precision rules.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.quant_method != "inkling2" {
+            return Err(format!(
+                "quant_method {:?} is not supported (expected \"inkling2\")",
+                self.quant_method
+            ));
+        }
+        if self.model.parameter_groups.is_empty() {
+            return Err("hf_quant_config.json model.parameter_groups is empty".into());
+        }
+        let mut seen = HashSet::new();
+        for g in &self.model.parameter_groups {
+            Self::validate_group(g, false)?;
+            for t in &g.tensors {
+                if !seen.insert(t.as_str()) {
+                    return Err(format!("duplicate tensor {t:?} in model.parameter_groups"));
+                }
+            }
+        }
+        if let Some(mtp) = &self.mtp {
+            let mut mtp_seen = HashSet::new();
+            for g in &mtp.parameter_groups {
+                Self::validate_group(g, true)?;
+                for t in &g.tensors {
+                    if !mtp_seen.insert(t.as_str()) {
+                        return Err(format!("duplicate tensor {t:?} in mtp.parameter_groups"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn group_for_tensor(&self, name: &str) -> Option<&Inkling2ParameterGroup> {
+        self.model
+            .parameter_groups
+            .iter()
+            .find(|g| g.tensors.iter().any(|t| t == name))
+    }
+
+    pub fn mtp_group_for_tensor(&self, name: &str) -> Option<&Inkling2ParameterGroup> {
+        let bare = name.strip_prefix("mtp.").unwrap_or(name);
+        self.mtp.as_ref().and_then(|sec| {
+            sec.parameter_groups
+                .iter()
+                .find(|g| g.tensors.iter().any(|t| t == bare || t == name))
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuantScheme {
+    None,
+    Fp8Block128,
+    Inkling2Mixed(Inkling2QuantConfig),
+}
+
+#[derive(Debug, Clone)]
+pub struct CommonTextConfig {
+    pub arch: ModelArch,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub embed_vocab_size: usize,
+    pub unpadded_vocab_size: usize,
+    pub rms_norm_eps: f32,
+    pub max_position_embeddings: Option<usize>,
+    pub tie_word_embeddings: bool,
+    pub eos_token_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ArchConfig {
+    Qwen4Moe(Box<TextConfig>),
+    Inkling2Loop(Box<Inkling2TextConfig>),
+}
+
+#[derive(Debug, Clone)]
+pub enum VisionArchConfig {
+    Qwen4(VisionConfig),
+    Inkling2(Inkling2VisionConfig),
+}
+
+impl VisionArchConfig {
+    pub fn spatial_merge_size(&self) -> usize {
+        match self {
+            Self::Qwen4(v) => v.spatial_merge_size,
+            Self::Inkling2(v) => v.adapter_merge_size,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelConfig {
+    pub common: CommonTextConfig,
+    pub arch: ArchConfig,
+    pub vision: Option<VisionArchConfig>,
+    pub mtp: Option<Inkling2MtpConfig>,
+    pub quant: QuantScheme,
+    pub image_token_id: Option<u64>,
+    pub video_token_id: Option<u64>,
+}
+
+fn parse_eos_token_ids(v: Option<&serde_json::Value>) -> Vec<u32> {
+    match v {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .into_iter()
+            .collect(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_u64().and_then(|u| u32::try_from(u).ok()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn detect_arch(root: &serde_json::Value, text: &serde_json::Value) -> Result<ModelArch, String> {
+    let mt = root
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .or_else(|| text.get("model_type").and_then(|v| v.as_str()));
+    match mt {
+        Some("qwen4_moe" | "qwen4_moe_text") => return Ok(ModelArch::Qwen4Moe),
+        Some("inkling2_loop" | "inkling2_loop_text" | "inkling2" | "inkling2_text") => {
+            return Ok(ModelArch::Inkling2Loop);
+        }
+        _ => {}
+    }
+    if let Some(arches) = root.get("architectures").and_then(|v| v.as_array()) {
+        for a in arches.iter().filter_map(|v| v.as_str()) {
+            if a.starts_with("Qwen4") {
+                return Ok(ModelArch::Qwen4Moe);
+            }
+            if a.starts_with("Inkling2") {
+                return Ok(ModelArch::Inkling2Loop);
+            }
+        }
+    }
+    Err(format!("unsupported or missing model_type: {mt:?}"))
+}
+
+impl ModelConfig {
+    /// Load a checkpoint config directory, supporting both nested `text_config`
+    /// and flat text-only `config.json`, plus auto-loading `hf_quant_config.json`.
+    pub fn from_dir(dir: &Path) -> Result<Self, String> {
+        let p = dir.join("config.json");
+        let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let root: serde_json::Value =
+            serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+        let text_val = match root.get("text_config") {
+            Some(v) if !v.is_null() => v,
+            _ => &root,
+        };
+        let model_arch = detect_arch(&root, text_val)?;
+        let tie_top = root.get("tie_word_embeddings").and_then(|v| v.as_bool());
+
+        let (common, arch) = match model_arch {
+            ModelArch::Qwen4Moe => {
+                let mut tc: TextConfig = serde_json::from_value(text_val.clone())
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                let tie = text_val
+                    .get("tie_word_embeddings")
+                    .and_then(|v| v.as_bool())
+                    .or(tie_top)
+                    .unwrap_or(tc.tie_word_embeddings);
+                tc.tie_word_embeddings = tie;
+                let mut eos = parse_eos_token_ids(tc.eos_token_id.as_ref());
+                if eos.is_empty() {
+                    eos = parse_eos_token_ids(root.get("eos_token_id"));
+                }
+                let common = CommonTextConfig {
+                    arch: ModelArch::Qwen4Moe,
+                    hidden_size: tc.hidden_size,
+                    num_hidden_layers: tc.num_hidden_layers,
+                    embed_vocab_size: tc.vocab_size,
+                    unpadded_vocab_size: tc.vocab_size,
+                    rms_norm_eps: tc.rms_norm_eps,
+                    max_position_embeddings: tc.max_position_embeddings,
+                    tie_word_embeddings: tie,
+                    eos_token_ids: eos,
+                };
+                (common, ArchConfig::Qwen4Moe(Box::new(tc)))
+            }
+            ModelArch::Inkling2Loop => {
+                let mut tc: Inkling2TextConfig = serde_json::from_value(text_val.clone())
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                let has_nested_loop = text_val
+                    .get("loop_config")
+                    .is_some_and(|v| !v.is_null());
+                let has_vocab_size = text_val
+                    .get("vocab_size")
+                    .is_some_and(|v| !v.is_null());
+                tc.normalize_and_validate(has_nested_loop, has_vocab_size)
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                let tie = text_val
+                    .get("tie_word_embeddings")
+                    .and_then(|v| v.as_bool())
+                    .or(tie_top)
+                    .unwrap_or(tc.tie_word_embeddings);
+                tc.tie_word_embeddings = tie;
+                let mut eos = parse_eos_token_ids(tc.eos_token_id.as_ref());
+                if eos.is_empty() {
+                    eos = parse_eos_token_ids(root.get("eos_token_id"));
+                }
+                if eos.is_empty()
+                    && text_val.get("eos_token_id").is_none()
+                    && root.get("eos_token_id").is_none()
+                {
+                    eos.push(200_006);
+                }
+                let common = CommonTextConfig {
+                    arch: ModelArch::Inkling2Loop,
+                    hidden_size: tc.hidden_size,
+                    num_hidden_layers: tc.num_hidden_layers,
+                    embed_vocab_size: tc.vocab_size,
+                    unpadded_vocab_size: tc.unpadded_vocab_size(),
+                    rms_norm_eps: tc.rms_norm_eps,
+                    max_position_embeddings: tc.max_position_embeddings,
+                    tie_word_embeddings: tie,
+                    eos_token_ids: eos,
+                };
+                (common, ArchConfig::Inkling2Loop(Box::new(tc)))
+            }
+        };
+
+        let vision = match root.get("vision_config") {
+            Some(v) if !v.is_null() => Some(match model_arch {
+                ModelArch::Qwen4Moe => VisionArchConfig::Qwen4(
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| format!("{}: vision_config: {e}", p.display()))?,
+                ),
+                ModelArch::Inkling2Loop => VisionArchConfig::Inkling2(
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| format!("{}: vision_config: {e}", p.display()))?,
+                ),
+            }),
+            _ => None,
+        };
+
+        let mtp = match root.get("mtp_config") {
+            Some(v) if !v.is_null() => Some(
+                serde_json::from_value(v.clone())
+                    .map_err(|e| format!("{}: mtp_config: {e}", p.display()))?,
+            ),
+            _ => None,
+        };
+
+        let hf_quant_path = dir.join("hf_quant_config.json");
+        let quant = if hf_quant_path.exists() {
+            QuantScheme::Inkling2Mixed(Inkling2QuantConfig::from_file(&hf_quant_path)?)
+        } else if let Some(qv) = root.get("quantization_config").filter(|v| !v.is_null()) {
+            let qc: QuantConfig = serde_json::from_value(qv.clone())
+                .map_err(|e| format!("{}: quantization_config: {e}", p.display()))?;
+            qc.validate().map_err(|e| format!("{}: {e}", p.display()))?;
+            QuantScheme::Fp8Block128
+        } else {
+            QuantScheme::None
+        };
+
+        let image_token_id = root.get("image_token_id").and_then(|v| v.as_u64());
+        let video_token_id = root.get("video_token_id").and_then(|v| v.as_u64());
+
+        Ok(Self {
+            common,
+            arch,
+            vision,
+            mtp,
+            quant,
+            image_token_id,
+            video_token_id,
+        })
+    }
+
+    pub fn kv_bytes_per_token(&self) -> usize {
+        match &self.arch {
+            ArchConfig::Qwen4Moe(tc) => tc.kv_bytes_per_token(),
+            ArchConfig::Inkling2Loop(tc) => tc.kv_bytes_per_token(),
+        }
+    }
+
+    pub fn state_bytes_per_seq(&self) -> usize {
+        match &self.arch {
+            ArchConfig::Qwen4Moe(tc) => tc.state_bytes_per_seq(),
+            ArchConfig::Inkling2Loop(tc) => tc.state_bytes_per_seq(),
+        }
+    }
+
+    pub fn as_qwen4(&self) -> Option<&TextConfig> {
+        match &self.arch {
+            ArchConfig::Qwen4Moe(tc) => Some(tc),
+            ArchConfig::Inkling2Loop(_) => None,
+        }
+    }
+
+    pub fn as_inkling2(&self) -> Option<&Inkling2TextConfig> {
+        match &self.arch {
+            ArchConfig::Qwen4Moe(_) => None,
+            ArchConfig::Inkling2Loop(tc) => Some(tc),
+        }
+    }
+
+    pub fn weight_format(&self) -> &'static str {
+        match &self.quant {
+            QuantScheme::None => "bf16",
+            QuantScheme::Fp8Block128 => "fp8-e4m3-block128",
+            QuantScheme::Inkling2Mixed(_) => "inkling2-nvfp4-mxfp8",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,5 +1469,301 @@ mod tests {
         ] {
             assert!(q(bad).validate().is_err(), "{bad}");
         }
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "tenyak-model-cfg-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn repo_root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn loads_tiny_inkling2_config_and_visits() {
+        let dir = repo_root().join("tools/oracle/tiny-inkling2");
+        let cfg = ModelConfig::from_dir(&dir).expect("tiny-inkling2 ModelConfig");
+        assert_eq!(cfg.common.arch, ModelArch::Inkling2Loop);
+        assert_eq!(cfg.common.hidden_size, 256);
+        assert_eq!(cfg.common.num_hidden_layers, 6);
+        assert_eq!(cfg.common.embed_vocab_size, 384);
+        assert_eq!(cfg.common.unpadded_vocab_size, 320);
+        assert_eq!(cfg.common.eos_token_ids, vec![318]);
+        assert!(!cfg.common.tie_word_embeddings);
+        assert_eq!(cfg.weight_format(), "inkling2-nvfp4-mxfp8");
+
+        let tc = cfg.as_inkling2().expect("inkling2 text config");
+        assert!(cfg.as_qwen4().is_none());
+        assert_eq!(tc.total_num_hidden_layers(), 10);
+        assert_eq!(
+            tc.effective_visits(),
+            vec![
+                (0, 0, 0),
+                (1, 1, 0),
+                (2, 2, 0),
+                (3, 3, 0),
+                (4, 2, 1),
+                (5, 3, 1),
+                (6, 2, 2),
+                (7, 3, 2),
+                (8, 4, 0),
+                (9, 5, 0),
+            ]
+        );
+        assert!(!tc.is_global_layer(0));
+        assert!(tc.is_global_layer(1));
+        assert!(!tc.is_global_layer(2));
+        assert!(tc.is_global_layer(3));
+        assert!(!tc.is_global_layer(4));
+        assert!(tc.is_global_layer(5));
+
+        assert!(matches!(cfg.vision, Some(VisionArchConfig::Inkling2(_))));
+        let mtp = cfg.mtp.as_ref().expect("mtp_config");
+        assert_eq!(mtp.num_hidden_layers, 2);
+        assert_eq!(mtp.target_layer_ids, vec![1, 5, 7, 10]);
+        assert!(matches!(cfg.quant, QuantScheme::Inkling2Mixed(_)));
+    }
+
+    #[test]
+    fn loads_real_inkling2_mini_if_present() {
+        let dir = repo_root().join("models/inkling-2-mini");
+        if !dir.join("config.json").exists() {
+            return;
+        }
+        let cfg = ModelConfig::from_dir(&dir).expect("inkling-2-mini ModelConfig");
+        assert_eq!(cfg.common.arch, ModelArch::Inkling2Loop);
+        assert_eq!(cfg.common.hidden_size, 2304);
+        assert_eq!(cfg.common.num_hidden_layers, 24);
+        assert_eq!(cfg.common.embed_vocab_size, 201_024);
+        assert_eq!(cfg.common.unpadded_vocab_size, 200_058);
+        assert_eq!(cfg.common.eos_token_ids, vec![200_006]);
+
+        let tc = cfg.as_inkling2().expect("inkling2");
+        assert_eq!(tc.total_num_hidden_layers(), 48);
+        let visits = tc.effective_visits();
+        assert_eq!(visits.len(), 48);
+        let global_visits = visits.iter().filter(|&&(_, p, _)| tc.is_global_layer(p)).count();
+        let local_visits = visits.len() - global_visits;
+        assert_eq!(global_visits, 8);
+        assert_eq!(local_visits, 40);
+        // 8 global layers * 8 kv_heads * 128 * 2 (K,V) * 2 B = 32 KiB/token
+        assert_eq!(cfg.kv_bytes_per_token(), 32 * 1024);
+        // 40 SWA ring (1056 * 4 KiB) + 48 * 4 sconv states (2*1024 + 2*2304) * 3 * 2 B
+        let expected_state = 40 * 1056 * 4096 + 48 * (2 * 1024 + 2 * 2304) * 3 * 2;
+        assert_eq!(cfg.state_bytes_per_seq(), expected_state);
+    }
+
+    #[test]
+    fn loads_qwen4_checkpoints() {
+        let tiny = repo_root().join("tools/oracle/tiny-model-stacked");
+        let cfg = ModelConfig::from_dir(&tiny).expect("tiny-model-stacked ModelConfig");
+        assert_eq!(cfg.common.arch, ModelArch::Qwen4Moe);
+        assert_eq!(cfg.quant, QuantScheme::None);
+        assert!(cfg.as_qwen4().is_some());
+        assert!(cfg.as_inkling2().is_none());
+        assert!(matches!(cfg.vision, Some(VisionArchConfig::Qwen4(_))));
+        assert!(cfg.mtp.is_none());
+
+        for (rel, want_quant) in [
+            ("models/qwen4-35b-a3b", QuantScheme::None),
+            ("models/qwen4-35b-a3b-fp8", QuantScheme::Fp8Block128),
+        ] {
+            let dir = repo_root().join(rel);
+            if !dir.join("config.json").exists() {
+                continue;
+            }
+            let c = ModelConfig::from_dir(&dir).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            assert_eq!(c.common.arch, ModelArch::Qwen4Moe);
+            assert_eq!(c.quant, want_quant);
+            let tc = c.as_qwen4().unwrap();
+            assert_eq!(c.kv_bytes_per_token(), tc.kv_bytes_per_token());
+            assert_eq!(c.state_bytes_per_seq(), tc.state_bytes_per_seq());
+        }
+    }
+
+    #[test]
+    fn loads_flat_text_only_configs() {
+        // Flat Qwen4 text-only config (no text_config wrapper)
+        let qwen_tmp = TempDir::new("flat-qwen4");
+        std::fs::write(
+            qwen_tmp.0.join("config.json"),
+            r#"{
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 128,
+                "num_hidden_layers": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 16,
+                "linear_value_head_dim": 16,
+                "linear_conv_kernel_dim": 4,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32,
+                "vocab_size": 256,
+                "tie_word_embeddings": true,
+                "eos_token_id": [1, 2]
+            }"#,
+        )
+        .unwrap();
+        let qc = ModelConfig::from_dir(&qwen_tmp.0).expect("flat qwen4");
+        assert_eq!(qc.common.arch, ModelArch::Qwen4Moe);
+        assert!(qc.common.tie_word_embeddings);
+        assert_eq!(qc.common.eos_token_ids, vec![1, 2]);
+        assert!(qc.vision.is_none());
+        assert_eq!(qc.quant, QuantScheme::None);
+
+        // Flat Inkling2 text-only config with HF flat loop_* keys
+        let ink_tmp = TempDir::new("flat-ink2");
+        std::fs::write(
+            ink_tmp.0.join("config.json"),
+            r#"{
+                "model_type": "inkling2_loop_text",
+                "hidden_size": 256,
+                "num_hidden_layers": 6,
+                "vocab_size": 384,
+                "unpadded_vocab_size": 320,
+                "loop_layer_index_start": 2,
+                "loop_layer_index_end": 4,
+                "loop_num_passes": 2,
+                "loop_gate_rank": 32
+            }"#,
+        )
+        .unwrap();
+        let ic = ModelConfig::from_dir(&ink_tmp.0).expect("flat inkling2");
+        assert_eq!(ic.common.arch, ModelArch::Inkling2Loop);
+        assert_eq!(ic.common.eos_token_ids, vec![200_006]);
+        let itc = ic.as_inkling2().unwrap();
+        assert_eq!(itc.total_num_hidden_layers(), 8);
+        assert_eq!(itc.loop_config.core_start, 2);
+        assert_eq!(itc.loop_config.core_end, 4);
+        assert_eq!(itc.loop_config.num_passes, 2);
+        assert_eq!(itc.loop_config.gate_rank, 32);
+
+        // Small Inkling2 config without unpadded_vocab_size defaults to vocab_size
+        let small_ink = TempDir::new("small-ink2-no-unpadded");
+        std::fs::write(
+            small_ink.0.join("config.json"),
+            r#"{
+                "model_type": "inkling2_loop_text",
+                "hidden_size": 128,
+                "num_hidden_layers": 4,
+                "vocab_size": 256,
+                "loop_layer_index_start": 1,
+                "loop_layer_index_end": 3,
+                "loop_num_passes": 2
+            }"#,
+        )
+        .unwrap();
+        let sic = ModelConfig::from_dir(&small_ink.0).expect("small inkling2 without unpadded");
+        assert_eq!(sic.common.embed_vocab_size, 256);
+        assert_eq!(sic.common.unpadded_vocab_size, 256);
+        assert_eq!(sic.as_inkling2().unwrap().unpadded_vocab_size(), 256);
+
+        // Inkling2 config with unpadded_vocab_size > vocab_size is rejected
+        let bad_ink = TempDir::new("bad-ink2-unpadded");
+        std::fs::write(
+            bad_ink.0.join("config.json"),
+            r#"{
+                "model_type": "inkling2_loop_text",
+                "hidden_size": 128,
+                "num_hidden_layers": 4,
+                "vocab_size": 256,
+                "unpadded_vocab_size": 300,
+                "loop_layer_index_start": 1,
+                "loop_layer_index_end": 3,
+                "loop_num_passes": 2
+            }"#,
+        )
+        .unwrap();
+        assert!(ModelConfig::from_dir(&bad_ink.0).is_err());
+    }
+
+    #[test]
+    fn inkling2_quant_config_validation_and_negative_controls() {
+        // Accepts both [32, 32] and [1, 32] for mxfp8
+        let valid_1x32 = r#"{
+            "quant_method": "inkling2",
+            "model": {
+                "parameter_groups": [
+                    {
+                        "compute_dtype": "mxfp8",
+                        "output_dtype": "float8_e4m3fn",
+                        "required_activation_quantization": {
+                            "block_size": 32,
+                            "format": "mxfp8_e4m3",
+                            "rounding": "nearest",
+                            "scale_dtype": "ue8m0"
+                        },
+                        "tensors": ["model.llm.layers.4.mlp.experts.w13_weight"],
+                        "weight_block_shape": [1, 32],
+                        "weight_transform": "mxfp8_nearest"
+                    }
+                ]
+            }
+        }"#;
+        let parsed: Inkling2QuantConfig = serde_json::from_str(valid_1x32).unwrap();
+        assert!(parsed.validate().is_ok());
+
+        // Rejects unknown JSON fields and invalid quant formats/values
+        for bad in [
+            // Unknown top-level field
+            r#"{"quant_method":"inkling2","extra":1,"model":{"parameter_groups":[{"compute_dtype":"bfloat16","output_dtype":"bfloat16","tensors":[]}]}}"#,
+            // Unknown quant_method
+            r#"{"quant_method":"modelopt","model":{"parameter_groups":[{"compute_dtype":"bfloat16","output_dtype":"bfloat16","tensors":[]}]}}"#,
+            // Unknown compute_dtype
+            r#"{"quant_method":"inkling2","model":{"parameter_groups":[{"compute_dtype":"int4","output_dtype":"uint8","tensors":[]}]}}"#,
+            // Bad nvfp4 block shape
+            r#"{"quant_method":"inkling2","model":{"parameter_groups":[{"compute_dtype":"nvfp4","output_dtype":"uint8","weight_block_shape":[32,32],"weight_scale_format":"amax_denominator","required_activation_quantization":{"amax_type":"per_token","block_size":16,"format":"nvfp4_e2m1","scale_dtype":"float8_e4m3fn","scale_selection_rule":"fouroversix_mae"},"tensors":[]}]}}"#,
+            // Bad nvfp4 weight_scale_format
+            r#"{"quant_method":"inkling2","model":{"parameter_groups":[{"compute_dtype":"nvfp4","output_dtype":"uint8","weight_block_shape":[1,16],"weight_scale_format":"per_tensor","required_activation_quantization":{"amax_type":"per_token","block_size":16,"format":"nvfp4_e2m1","scale_dtype":"float8_e4m3fn","scale_selection_rule":"fouroversix_mae"},"tensors":[]}]}}"#,
+            // Bad nvfp4 activation scale_selection_rule
+            r#"{"quant_method":"inkling2","model":{"parameter_groups":[{"compute_dtype":"nvfp4","output_dtype":"uint8","weight_block_shape":[1,16],"weight_scale_format":"amax_denominator","required_activation_quantization":{"amax_type":"per_token","block_size":16,"format":"nvfp4_e2m1","scale_dtype":"float8_e4m3fn","scale_selection_rule":"absmax"},"tensors":[]}]}}"#,
+            // Bad mxfp8 block shape
+            r#"{"quant_method":"inkling2","model":{"parameter_groups":[{"compute_dtype":"mxfp8","output_dtype":"float8_e4m3fn","weight_block_shape":[1,16],"required_activation_quantization":{"block_size":32,"format":"mxfp8_e4m3","scale_dtype":"ue8m0"},"tensors":[]}]}}"#,
+            // Bad mxfp8 activation scale_dtype
+            r#"{"quant_method":"inkling2","model":{"parameter_groups":[{"compute_dtype":"mxfp8","output_dtype":"float8_e4m3fn","weight_block_shape":[32,32],"required_activation_quantization":{"block_size":32,"format":"mxfp8_e4m3","scale_dtype":"float8_e4m3fn"},"tensors":[]}]}}"#,
+            // Bad fwd_output_dtype
+            r#"{"quant_method":"inkling2","model":{"parameter_groups":[{"compute_dtype":"bfloat16","output_dtype":"bfloat16","fwd_output_dtype":"int8","tensors":["model.llm.unembed.weight"]}]}}"#,
+            // Non-BF16 MTP group
+            r#"{"quant_method":"inkling2","model":{"parameter_groups":[{"compute_dtype":"bfloat16","output_dtype":"bfloat16","tensors":[]}]},"mtp":{"parameter_groups":[{"compute_dtype":"float32","output_dtype":"float32","tensors":["fuse_weight"]}]}}"#,
+        ] {
+            let res: Result<Inkling2QuantConfig, _> = serde_json::from_str(bad);
+            if let Ok(cfg) = res {
+                assert!(cfg.validate().is_err(), "expected validation error for {bad}");
+            }
+        }
+
+        // Hub modelopt stub without hf_quant_config.json is rejected
+        let stub_tmp = TempDir::new("stub-only");
+        std::fs::write(
+            stub_tmp.0.join("config.json"),
+            r#"{
+                "model_type": "inkling2_loop_text",
+                "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+            }"#,
+        )
+        .unwrap();
+        assert!(ModelConfig::from_dir(&stub_tmp.0).is_err());
     }
 }

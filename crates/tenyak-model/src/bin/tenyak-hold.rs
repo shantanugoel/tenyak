@@ -21,7 +21,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use tenyak_model::store::ModelStore;
+use tenyak_model::store::{ModelStore, StoreOptions, StorePolicy};
+use tenyak_model::ModelConfig;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
@@ -53,7 +54,17 @@ fn main() {
         }
     }
     let t0 = Instant::now();
-    let store = ModelStore::open(dir).unwrap_or_else(|e| {
+    let store = if dir.join("config.json").exists() {
+        let cfg = ModelConfig::from_dir(dir).unwrap_or_else(|e| {
+            eprintln!("tenyak-hold: {e}");
+            std::process::exit(1);
+        });
+        let policy = StorePolicy::from_config(&cfg, true);
+        ModelStore::open_with_policy(dir, policy, StoreOptions { include_mtp: true })
+    } else {
+        ModelStore::open(dir)
+    }
+    .unwrap_or_else(|e| {
         eprintln!("tenyak-hold: {e}");
         std::process::exit(1);
     });

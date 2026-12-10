@@ -144,8 +144,8 @@ fn main() {
     println!(
         "engine load: {:?}  (state {:.2} GiB, workspace {:.2} GiB)",
         t_load.elapsed(),
-        engine.state.device_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
-        engine.ws.device_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
+        engine.state_device_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
+        engine.ws_device_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
     );
     if engine.mtp().is_none() {
         eprintln!("this checkpoint has no MTP head");
@@ -189,7 +189,7 @@ fn main() {
             len as f64 / t_pre.elapsed().as_secs_f64()
         );
 
-        let ctx_base = engine.state.seq_len[slot];
+        let ctx_base = engine.seq_len(slot);
         let mut token = sampled;
         let mut base_tokens: Vec<u32> = Vec::with_capacity(decode);
         // the top-2 gap of every baseline row, so a speculative mismatch can be
@@ -225,7 +225,7 @@ fn main() {
                 t_pre.elapsed()
             );
 
-            let ctx_spec = engine.state.seq_len[slot];
+            let ctx_spec = engine.seq_len(slot);
             let mut token = sampled;
             engine.reset_spec_timing();
             let t_spec = Instant::now();

@@ -10,7 +10,7 @@ impl Scheduler {
     pub fn check_invariants(&self) -> Result<(), String> {
         self.engine.check_invariants()?;
 
-        let slots = self.engine.state.slots;
+        let slots = self.engine.slots();
 
         // 1. in-use-has-live
         for l in &self.live {
@@ -20,7 +20,7 @@ impl Scheduler {
                     l.slot, l.id
                 ));
             }
-            if !self.engine.state.in_use[l.slot] {
+            if !self.engine.is_slot_in_use(l.slot) {
                 return Err(format!(
                     "scheduler/in-use-has-live: slot {} is held by request {} but in_use is false",
                     l.slot, l.id
@@ -28,7 +28,7 @@ impl Scheduler {
             }
         }
         for s in 0..slots {
-            if self.engine.state.in_use[s] && !self.live.iter().any(|l| l.slot == s) {
+            if self.engine.is_slot_in_use(s) && !self.live.iter().any(|l| l.slot == s) {
                 return Err(format!(
                     "scheduler/in-use-has-live: slot {s} is in use but no live request holds it"
                 ));
@@ -114,7 +114,7 @@ impl Scheduler {
                         return Err(format!(
                             "scheduler/group-snap-owned: group of request {} holds a saved state ({} bytes) with no waiting choice",
                             g.parent,
-                            snap.buf.bytes()
+                            snap.buf.as_ref().map_or(0, |b| b.bytes())
                         ));
                     }
                 }
@@ -323,23 +323,23 @@ impl Scheduler {
         let live: BTreeSet<u64> = self.live.iter().map(|l| l.id).collect();
         match c {
             SchedulerCorrupt::InUseHasLive => {
-                let slots = self.engine.state.slots;
+                let slots = self.engine.slots();
                 // the invariant itself: every slot in use is held by a live request
                 if (0..slots).any(|s| {
-                    self.engine.state.in_use.get(s).copied() == Some(true) && !self.live.iter().any(|l| l.slot == s)
+                    self.engine.is_slot_in_use(s) && !self.live.iter().any(|l| l.slot == s)
                 }) {
                     return Err("scheduler/in-use-has-live: a slot is already in use with no live request".into());
                 }
                 // an idle slot whose seq_len keeps kvpool/kv-rows-in-range passing
                 let pick = (0..slots).find(|&s| {
-                    !self.engine.state.in_use[s]
+                    !self.engine.is_slot_in_use(s)
                         && !self.live.iter().any(|l| l.slot == s)
-                        && self.engine.state.seq_len[s] <= self.engine.kv_rows(s)
+                        && self.engine.seq_len(s) <= self.engine.kv_rows(s)
                 });
                 let Some(s) = pick else {
                     return Err("scheduler/in-use-has-live: no idle slot with its rows backed".into());
                 };
-                let old = std::mem::replace(&mut self.engine.state.in_use[s], true);
+                let old = self.engine.set_slot_in_use_for_test(s, true).unwrap_or(false);
                 Ok(SchedulerUndo(SchedulerUndoInner::InUse(s, old)))
             }
             SchedulerCorrupt::LiveSlotsUnique => {
@@ -353,7 +353,7 @@ impl Scheduler {
                 if old_slot == self.live[0].slot {
                     return Err("scheduler/live-slots-unique: the two live requests already share a slot".into());
                 }
-                let old_in_use = std::mem::replace(&mut self.engine.state.in_use[old_slot], false);
+                let old_in_use = self.engine.set_slot_in_use_for_test(old_slot, false).unwrap_or(false);
                 self.live[1].slot = self.live[0].slot;
                 Ok(SchedulerUndo(SchedulerUndoInner::LiveSlot { index: 1, slot: old_slot, in_use: old_in_use }))
             }
@@ -489,7 +489,7 @@ impl Scheduler {
                 Ok(SchedulerUndo(SchedulerUndoInner::GroupStarted(gi, old)))
             }
             SchedulerCorrupt::PendingSyncOwned => {
-                let slots = self.engine.state.slots;
+                let slots = self.engine.slots();
                 // the invariant itself: every owed head fill names a slot that
                 // is live in it or was released by it
                 for &(id, slot, _, _) in &self.pending_sync {
@@ -529,7 +529,7 @@ impl Scheduler {
                         self.engine.kv_budget()
                     ));
                 }
-                let old = self.engine.kv_budget.replace(used);
+                let old = self.engine.set_kv_budget_for_test(Some(used));
                 Ok(SchedulerUndo(SchedulerUndoInner::Budget(old)))
             }
         }
@@ -541,17 +541,13 @@ impl Scheduler {
     pub fn restore_for_test(&mut self, undo: SchedulerUndo) {
         match undo.0 {
             SchedulerUndoInner::InUse(s, v) => {
-                if let Some(slot) = self.engine.state.in_use.get_mut(s) {
-                    *slot = v;
-                }
+                self.engine.set_slot_in_use_for_test(s, v);
             }
             SchedulerUndoInner::LiveSlot { index, slot, in_use } => {
                 if let Some(l) = self.live.get_mut(index) {
                     l.slot = slot;
                 }
-                if let Some(u) = self.engine.state.in_use.get_mut(slot) {
-                    *u = in_use;
-                }
+                self.engine.set_slot_in_use_for_test(slot, in_use);
             }
             SchedulerUndoInner::PendingId(i, v) => {
                 if let Some(p) = self.pending.get_mut(i) {
@@ -576,7 +572,9 @@ impl Scheduler {
             SchedulerUndoInner::PendingSyncPop => {
                 self.pending_sync.pop();
             }
-            SchedulerUndoInner::Budget(v) => self.engine.kv_budget = v,
+            SchedulerUndoInner::Budget(v) => {
+                self.engine.set_kv_budget_for_test(v);
+            }
         }
     }
 

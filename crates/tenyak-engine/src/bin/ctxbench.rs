@@ -57,8 +57,8 @@ fn main() {
     println!(
         "engine load: {:?}  (state {:.2} GiB, workspace {:.2} GiB, {slots} slots x {len} tokens)",
         load,
-        gib(engine.state.device_bytes()),
-        gib(engine.ws.device_bytes()),
+        gib(engine.state_device_bytes()),
+        gib(engine.ws_device_bytes()),
     );
 
     // `--prompt FILE` (one token id per line) feeds real text, cycled if
@@ -207,7 +207,7 @@ fn main() {
         // A cold load is almost entirely one of cudaMalloc, the H2D copy (which
         // is where a cold page-cache read happens) or MADV_DONTNEED.  Which one
         // decides the fix, so split them.
-        let (t_malloc, t_copy, t_drop, n) = engine.store.promote_breakdown();
+        let (t_malloc, t_copy, t_drop, n) = engine.store().promote_breakdown();
         if n > 0 {
             println!(
                 "\nweight promotion over {n} tensors: cudaMalloc {:.2}s, H2D copy {:.2}s, \
@@ -216,8 +216,8 @@ fn main() {
                 t_copy,
                 t_drop,
                 t_malloc + t_copy + t_drop,
-                engine.store.resident_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
-                engine.store.resident_bytes() as f64 / (t_malloc + t_copy + t_drop).max(1e-9) / 1e9
+                engine.store().resident_bytes() as f64 / 1024.0 / 1024.0 / 1024.0,
+                engine.store().resident_bytes() as f64 / (t_malloc + t_copy + t_drop).max(1e-9) / 1e9
             );
         }
 
@@ -229,12 +229,12 @@ fn main() {
     // device (the background warmer streams in what the prompt did not route
     // to), i.e. "cold process to fully loaded".
     if args.iter().any(|a| a == "--wait-resident") {
-        while engine.store.warming() || !engine.store.all_resident() {
+        while engine.store().warming() || !engine.store().all_resident() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         println!(
             "all weights resident ({:.1} GiB) {:.2} s after engine start",
-            engine.store.resident_bytes() as f64 / (1u64 << 30) as f64,
+            engine.store().resident_bytes() as f64 / (1u64 << 30) as f64,
             t_load.elapsed().as_secs_f64()
         );
     }

@@ -138,18 +138,18 @@ fn main() {
 
     // ---- rotary rows -------------------------------------------------------
     let image_token = placeholder as u32;
-    let rd = e.rope.rotary_dim;
-    let mut cos = vec![0f32; e.rope.cos.bytes() / 4];
-    let mut sin = vec![0f32; e.rope.sin.bytes() / 4];
-    e.rope.cos.copy_to_host(&mut cos).expect("cos");
-    e.rope.sin.copy_to_host(&mut sin).expect("sin");
+    let rd = e.as_qwen4().rope.rotary_dim;
+    let mut cos = vec![0f32; e.as_qwen4().rope.cos.bytes() / 4];
+    let mut sin = vec![0f32; e.as_qwen4().rope.sin.bytes() / 4];
+    e.as_qwen4().rope.cos.copy_to_host(&mut cos).expect("cos");
+    e.as_qwen4().rope.sin.copy_to_host(&mut sin).expect("sin");
     let (mut text_bad, mut img_bad, mut n_img) = (0usize, 0usize, 0usize);
     for (r, &tok) in ids.iter().enumerate() {
         let p = [pos[r], pos[t + r], pos[2 * t + r]];
         let row = e.rope_row(0, r) as usize;
         if tok == image_token {
             n_img += 1;
-            let (wc, ws) = tenyak_engine::rope::mrope_rows(&e.cfg, &[p]);
+            let (wc, ws) = tenyak_engine::rope::mrope_rows(&e.as_qwen4().cfg, &[p]);
             if cos[row * rd..(row + 1) * rd] != wc[..] || sin[row * rd..(row + 1) * rd] != ws[..] {
                 img_bad += 1;
             }

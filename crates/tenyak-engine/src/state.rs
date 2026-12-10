@@ -252,22 +252,23 @@ pub struct QsaState {
     pub kv_slot: usize,
 }
 
-/// Shared QSA KV-cache + sparse-indexer bank used by both the trunk's
-/// `n_full` attention layers and the 1-layer MTP head.
-pub struct QsaBank {
+/// Shared KV-cache bank, optionally carrying QSA sparse-indexer tables. Used
+/// by Qwen4's trunk (`n_full` layers) and 1-layer MTP head, as well as dense
+/// KV-only attention banks.
+pub struct KvBank {
     /// `[layers, slots, max_len, kv_row]` in `kv_dtype`.
     kv_k: Layered,
     kv_v: Layered,
-    /// bf16 `[layers, slots, max_groups, indexer_head_dim]` — pooled indexer keys.
-    idx_k: Layered,
-    /// bf16 `[layers, slots, ratio, indexer_head_dim]` — incomplete group tail keys.
-    idx_tail: Layered,
-    /// i32 `[layers, slots, ratio]` — positions of the tail tokens.
-    idx_tail_pos: Layered,
-    /// i32 `[layers, slots]`
-    idx_tail_len: Layered,
-    /// i32 `[layers, slots]` — completed groups so far.
-    idx_ngroups: Layered,
+    /// bf16 `[layers, slots, max_groups, indexer_head_dim]` — pooled indexer keys (`None` for dense KV).
+    pub idx_k: Option<Layered>,
+    /// bf16 `[layers, slots, ratio, indexer_head_dim]` — incomplete group tail keys (`None` for dense KV).
+    idx_tail: Option<Layered>,
+    /// i32 `[layers, slots, ratio]` — positions of the tail tokens (`None` for dense KV).
+    idx_tail_pos: Option<Layered>,
+    /// i32 `[layers, slots]` (`None` for dense KV).
+    idx_tail_len: Option<Layered>,
+    /// i32 `[layers, slots]` — completed groups so far (`None` for dense KV).
+    idx_ngroups: Option<Layered>,
     /// i32 `[layers, slots]` — KV length per layer per slot.
     kv_len: Layered,
 
@@ -281,8 +282,26 @@ pub struct QsaBank {
     pub kv_dtype: KvDtype,
 }
 
-impl QsaBank {
+/// Backward-compatible alias for [`KvBank`].
+pub type QsaBank = KvBank;
+
+impl KvBank {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        cfg: &TextConfig,
+        layers: usize,
+        slots: usize,
+        max_len: usize,
+        max_groups: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        Self::new_qsa(cfg, layers, slots, max_len, max_groups, paged, kv_dtype, prefix)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_qsa(
         cfg: &TextConfig,
         layers: usize,
         slots: usize,
@@ -307,11 +326,11 @@ impl QsaBank {
         Ok(Self {
             kv_k: positional(layers, slots, kv_per, &lbl("kv_k"))?,
             kv_v: positional(layers, slots, kv_per, &lbl("kv_v"))?,
-            idx_k: positional(layers, slots, max_groups * idx_dim * 2, &lbl("idx_k"))?,
-            idx_tail: Layered::new(layers, slots, ratio * idx_dim * 2, &lbl("idx_tail"))?,
-            idx_tail_pos: Layered::new(layers, slots, ratio * 4, &lbl("idx_tail_pos"))?,
-            idx_tail_len: Layered::new(layers, slots, 4, &lbl("idx_tail_len"))?,
-            idx_ngroups: Layered::new(layers, slots, 4, &lbl("idx_ngroups"))?,
+            idx_k: Some(positional(layers, slots, max_groups * idx_dim * 2, &lbl("idx_k"))?),
+            idx_tail: Some(Layered::new(layers, slots, ratio * idx_dim * 2, &lbl("idx_tail"))?),
+            idx_tail_pos: Some(Layered::new(layers, slots, ratio * 4, &lbl("idx_tail_pos"))?),
+            idx_tail_len: Some(Layered::new(layers, slots, 4, &lbl("idx_tail_len"))?),
+            idx_ngroups: Some(Layered::new(layers, slots, 4, &lbl("idx_ngroups"))?),
             kv_len: Layered::new(layers, slots, 4, &lbl("kv_len"))?,
             layers,
             max_len,
@@ -324,28 +343,111 @@ impl QsaBank {
         })
     }
 
+    /// `max_len` rounded up so one `(layer, slot)` slice of bf16 KV rows
+    /// (`nkv * hd * 2` bytes per row) is a whole multiple of the CUDA VMM
+    /// mapping granularity.
+    pub fn paged_max_len(nkv: usize, hd: usize, max_len: usize) -> usize {
+        let g = VmmRange::granularity().max(1);
+        let bf16_row = nkv * hd * 2;
+        let unit = g / gcd(g, bf16_row.max(1));
+        max_len.next_multiple_of(unit)
+    }
+
+    /// Create a dense KV-only bank with no sparse indexer tables.
+    pub fn new_dense(
+        slots: usize,
+        max_len: usize,
+        n_layers: usize,
+        nkv: usize,
+        hd: usize,
+        kv_dtype: KvDtype,
+        paged: bool,
+    ) -> Result<Self, String> {
+        let kv_row = kv_row_bytes(nkv, hd, kv_dtype)?;
+        let max_len = if paged {
+            Self::paged_max_len(nkv, hd, max_len)
+        } else {
+            max_len
+        };
+        let positional = if paged { Layered::new_paged } else { Layered::new };
+        let kv_per = kv_slice_bytes(max_len, kv_row, paged);
+        Ok(Self {
+            kv_k: positional(n_layers, slots, kv_per, "kv_k")?,
+            kv_v: positional(n_layers, slots, kv_per, "kv_v")?,
+            idx_k: None,
+            idx_tail: None,
+            idx_tail_pos: None,
+            idx_tail_len: None,
+            idx_ngroups: None,
+            kv_len: Layered::new(n_layers, slots, 4, "kv_len")?,
+            layers: n_layers,
+            max_len,
+            max_groups: 0,
+            kv_row,
+            group: 0,
+            ratio: 1,
+            paged,
+            kv_dtype,
+        })
+    }
+
+    pub fn has_idx(&self) -> bool {
+        self.idx_k.is_some()
+    }
+
+    /// Layer-base pointer to `[slots, max_len, kv_row]` K cache for `layer`.
+    pub fn kv_k_layer(&self, layer: usize) -> *mut c_void {
+        self.kv_k.at(layer, 0)
+    }
+
+    /// Layer-base pointer to `[slots, max_len, kv_row]` V cache for `layer`.
+    pub fn kv_v_layer(&self, layer: usize) -> *mut c_void {
+        self.kv_v.at(layer, 0)
+    }
+
+    /// Layer-base pointer to `[slots]` KV lengths for `layer`.
+    pub fn kv_len_layer(&self, layer: usize) -> *mut i32 {
+        self.kv_len.at(layer, 0) as *mut i32
+    }
+
+    /// Stride in bytes between two slots' rows in `kv_k` / `kv_v`.
+    pub fn kv_slot_bytes(&self) -> usize {
+        self.kv_k.per
+    }
+
     fn kv_want(&self, end: usize) -> (usize, usize) {
         let rows = (end + KV_PAD).min(self.max_len);
-        (rows * self.kv_row, (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * self.group)
+        let idx = if self.idx_k.is_some() {
+            (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * self.group
+        } else {
+            0
+        };
+        (rows * self.kv_row, idx)
     }
 
     pub fn kv_need(&self, slot: usize, end: usize) -> usize {
         let (kv, idx) = self.kv_want(end);
-        self.kv_k.need(slot, kv) + self.kv_v.need(slot, kv) + self.idx_k.need(slot, idx)
+        self.kv_k.need(slot, kv)
+            + self.kv_v.need(slot, kv)
+            + self.idx_k.as_ref().map_or(0, |k| k.need(slot, idx))
     }
 
     pub fn kv_commit(&self, slot: usize, end: usize) -> Result<usize, String> {
         let (kv, idx) = self.kv_want(end);
-        Ok(self.kv_k.commit(slot, kv)? + self.kv_v.commit(slot, kv)? + self.idx_k.commit(slot, idx)?)
+        let idx_added = self.idx_k.as_ref().map_or(Ok(0), |k| k.commit(slot, idx))?;
+        Ok(self.kv_k.commit(slot, kv)? + self.kv_v.commit(slot, kv)? + idx_added)
     }
 
     pub fn kv_trim(&self, slot: usize, keep: Option<usize>) -> Result<usize, String> {
         let (kv, idx) = keep.map_or((0, 0), |e| self.kv_want(e));
-        Ok(self.kv_k.trim(slot, kv)? + self.kv_v.trim(slot, kv)? + self.idx_k.trim(slot, idx)?)
+        let idx_freed = self.idx_k.as_ref().map_or(Ok(0), |k| k.trim(slot, idx))?;
+        Ok(self.kv_k.trim(slot, kv)? + self.kv_v.trim(slot, kv)? + idx_freed)
     }
 
     pub fn kv_committed(&self, slot: usize) -> usize {
-        self.kv_k.committed(slot) + self.kv_v.committed(slot) + self.idx_k.committed(slot)
+        self.kv_k.committed(slot)
+            + self.kv_v.committed(slot)
+            + self.idx_k.as_ref().map_or(0, |k| k.committed(slot))
     }
 
     pub fn kv_rows(&self, slot: usize) -> usize {
@@ -354,8 +456,12 @@ impl QsaBank {
         }
         let kv = self.kv_k.committed_per_layer(slot).min(self.kv_v.committed_per_layer(slot))
             / self.kv_row.max(1);
-        let groups = self.idx_k.committed_per_layer(slot) / self.group.max(1);
-        kv.min(groups.saturating_sub(1) * self.ratio)
+        if let Some(idx_k) = &self.idx_k {
+            let groups = idx_k.committed_per_layer(slot) / self.group.max(1);
+            kv.min(groups.saturating_sub(1) * self.ratio)
+        } else {
+            kv
+        }
     }
 
     pub fn kv_fresh(&self, end: usize) -> usize {
@@ -365,7 +471,8 @@ impl QsaBank {
         let (kv, idx) = self.kv_want(end);
         let g = VmmRange::granularity().max(1);
         let r = |b: usize, per: usize| b.next_multiple_of(g).min(per);
-        self.layers * (2 * r(kv, self.kv_k.per) + r(idx, self.idx_k.per))
+        let idx_bytes = self.idx_k.as_ref().map_or(0, |k| r(idx, k.per));
+        self.layers * (2 * r(kv, self.kv_k.per) + idx_bytes)
     }
 
     pub fn kv_remap_for_test(&self, qi: usize, slot: usize, row: usize) -> Result<(), String> {
@@ -382,11 +489,23 @@ impl QsaBank {
         QsaState {
             kv_k: self.kv_k.at(qi, slot),
             kv_v: self.kv_v.at(qi, slot),
-            idx_k: self.idx_k.at(qi, slot),
-            idx_tail: self.idx_tail.at(qi, slot),
-            idx_tail_pos: self.idx_tail_pos.at(qi, slot) as *mut i32,
-            idx_tail_len: self.idx_tail_len.at(qi, slot) as *mut i32,
-            idx_ngroups: self.idx_ngroups.at(qi, slot) as *mut i32,
+            idx_k: self.idx_k.as_ref().expect("idx_k absent on dense KvBank").at(qi, slot),
+            idx_tail: self.idx_tail.as_ref().expect("idx_tail absent on dense KvBank").at(qi, slot),
+            idx_tail_pos: self
+                .idx_tail_pos
+                .as_ref()
+                .expect("idx_tail_pos absent on dense KvBank")
+                .at(qi, slot) as *mut i32,
+            idx_tail_len: self
+                .idx_tail_len
+                .as_ref()
+                .expect("idx_tail_len absent on dense KvBank")
+                .at(qi, slot) as *mut i32,
+            idx_ngroups: self
+                .idx_ngroups
+                .as_ref()
+                .expect("idx_ngroups absent on dense KvBank")
+                .at(qi, slot) as *mut i32,
             kv_len: self.kv_len.at(qi, slot) as *mut i32,
             kv_dtype: self.kv_dtype,
             kv_slot: self.kv_k.per,
@@ -396,38 +515,46 @@ impl QsaBank {
     pub fn device_bytes(&self) -> usize {
         self.kv_k.bytes()
             + self.kv_v.bytes()
-            + self.idx_k.bytes()
-            + self.idx_tail.bytes()
-            + self.idx_tail_pos.bytes()
-            + self.idx_tail_len.bytes()
-            + self.idx_ngroups.bytes()
+            + self.idx_k.as_ref().map_or(0, Layered::bytes)
+            + self.idx_tail.as_ref().map_or(0, Layered::bytes)
+            + self.idx_tail_pos.as_ref().map_or(0, Layered::bytes)
+            + self.idx_tail_len.as_ref().map_or(0, Layered::bytes)
+            + self.idx_ngroups.as_ref().map_or(0, Layered::bytes)
             + self.kv_len.bytes()
     }
 
     /// Fixed (non-positional) per-slot bytes across all layers of this bank.
     pub fn fixed_per_slot_bytes(&self) -> usize {
         [&self.idx_tail, &self.idx_tail_pos, &self.idx_tail_len, &self.idx_ngroups]
-            .iter()
+            .into_iter()
+            .flatten()
             .map(|l| l.layers * l.per)
             .sum()
     }
 
     /// Positional bytes per token across all layers of this bank.
     pub fn per_token_bytes(&self) -> usize {
-        self.layers * (2 * self.kv_row + self.idx_k.per / self.max_len.max(1))
+        self.layers
+            * (2 * self.kv_row + self.idx_k.as_ref().map_or(0, |k| k.per / self.max_len.max(1)))
     }
 
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
+        let idx_k = self.idx_k.as_ref();
+        let idx_tail = self.idx_tail.as_ref();
+        let idx_tail_pos = self.idx_tail_pos.as_ref();
+        let idx_tail_len = self.idx_tail_len.as_ref();
+        let idx_ngroups = self.idx_ngroups.as_ref();
         for (l, positional, zero_only) in [
-            (&self.kv_k, true, false),
-            (&self.kv_v, true, false),
-            (&self.idx_k, true, false),
-            (&self.idx_tail, false, false),
-            (&self.idx_tail_pos, false, false),
-            (&self.idx_tail_len, false, false),
-            (&self.idx_ngroups, false, false),
-            (&self.kv_len, false, true),
+            (Some(&self.kv_k), true, false),
+            (Some(&self.kv_v), true, false),
+            (idx_k, true, false),
+            (idx_tail, false, false),
+            (idx_tail_pos, false, false),
+            (idx_tail_len, false, false),
+            (idx_ngroups, false, false),
+            (Some(&self.kv_len), false, true),
         ] {
+            let Some(l) = l else { continue };
             if l.per == 0 || l.layers == 0 {
                 continue;
             }
@@ -442,7 +569,16 @@ impl QsaBank {
     }
 
     pub fn reset_slot_state(&self, slot: usize) -> Result<(), String> {
-        for l in [&self.idx_tail, &self.idx_tail_pos, &self.idx_tail_len, &self.idx_ngroups, &self.kv_len] {
+        for l in [
+            self.idx_tail.as_ref(),
+            self.idx_tail_pos.as_ref(),
+            self.idx_tail_len.as_ref(),
+            self.idx_ngroups.as_ref(),
+            Some(&self.kv_len),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if l.per == 0 || l.layers == 0 {
                 continue;
             }
@@ -455,11 +591,15 @@ impl QsaBank {
     }
 
     pub(crate) fn append_running_pieces(&self, slot: usize, out: &mut Vec<(*mut c_void, usize)>) {
-        for l in 0..self.idx_tail.layers {
-            out.push((self.idx_tail.at(l, slot), self.idx_tail.per));
-            out.push((self.idx_tail_pos.at(l, slot), self.idx_tail_pos.per));
-            out.push((self.idx_tail_len.at(l, slot), self.idx_tail_len.per));
-            out.push((self.idx_ngroups.at(l, slot), self.idx_ngroups.per));
+        for l in 0..self.layers {
+            if let (Some(tail), Some(pos), Some(tlen), Some(ng)) =
+                (&self.idx_tail, &self.idx_tail_pos, &self.idx_tail_len, &self.idx_ngroups)
+            {
+                out.push((tail.at(l, slot), tail.per));
+                out.push((pos.at(l, slot), pos.per));
+                out.push((tlen.at(l, slot), tlen.per));
+                out.push((ng.at(l, slot), ng.per));
+            }
             out.push((self.kv_len.at(l, slot), self.kv_len.per));
         }
     }
@@ -472,17 +612,34 @@ impl QsaBank {
                 v.push((self.kv_v.at(l, slot), r * self.kv_row));
             }
             if idx {
-                v.push((self.idx_k.at(l, slot), (r / self.ratio) * self.group));
+                if let Some(idx_k) = &self.idx_k {
+                    v.push((idx_k.at(l, slot), (r / self.ratio) * self.group));
+                }
             }
         }
         v
     }
 
     pub(crate) fn pooled_keys(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
-        (0..self.idx_k.layers)
-            .map(|l| (self.idx_k.at(l, slot), (r / self.ratio) * self.group))
+        let Some(idx_k) = &self.idx_k else {
+            return Vec::new();
+        };
+        (0..idx_k.layers)
+            .map(|l| (idx_k.at(l, slot), (r / self.ratio) * self.group))
             .collect()
     }
+}
+
+/// Bytes of one token's row of the K (or V) cache in `kv_dtype`.
+pub fn kv_row_bytes(num_key_value_heads: usize, head_dim: usize, kv_dtype: KvDtype) -> Result<usize, String> {
+    kv_dtype.row_bytes(num_key_value_heads, head_dim).ok_or_else(|| {
+        format!(
+            "KV cache dtype {} does not support {} kv heads of head_dim {}",
+            kv_dtype.name(),
+            num_key_value_heads,
+            head_dim
+        )
+    })
 }
 
 pub struct StatePool {
@@ -495,7 +652,7 @@ pub struct StatePool {
     gdn_conv: Layered,
 
     /// Trunk QSA KV-cache and sparse-indexer bank (`n_full` layers).
-    pub qsa: QsaBank,
+    pub qsa: KvBank,
 
     /// bf16 `[n_ple, slots, hc_count*hidden, (k-1)*dilation]` — PLE conv state.
     ple_conv: Layered,
@@ -538,14 +695,7 @@ impl StatePool {
 
     /// Bytes of one token's row of the K (or V) cache in `kv_dtype`.
     pub fn kv_row_bytes(cfg: &TextConfig, kv_dtype: KvDtype) -> Result<usize, String> {
-        kv_dtype.row_bytes(cfg.num_key_value_heads, cfg.head_dim()).ok_or_else(|| {
-            format!(
-                "KV cache dtype {} does not support {} kv heads of head_dim {}",
-                kv_dtype.name(),
-                cfg.num_key_value_heads,
-                cfg.head_dim()
-            )
-        })
+        kv_row_bytes(cfg.num_key_value_heads, cfg.head_dim(), kv_dtype)
     }
 
     /// The layout of a paged pool for `max_len`: `max_len` and `max_groups`
@@ -558,11 +708,10 @@ impl StatePool {
     /// bytes.)
     pub fn paged_layout(cfg: &TextConfig, max_len: usize) -> (usize, usize) {
         let g = VmmRange::granularity().max(1);
-        let row = cfg.num_key_value_heads * cfg.head_dim() * 2;
         let group = cfg.indexer_head_dim * 2;
-        let unit = |b: usize| g / gcd(g, b.max(1));
-        let len = max_len.next_multiple_of(unit(row));
-        let groups = (len.div_ceil(cfg.indexer_compress_ratio) + 1).next_multiple_of(unit(group));
+        let unit = g / gcd(g, group.max(1));
+        let len = KvBank::paged_max_len(cfg.num_key_value_heads, cfg.head_dim(), max_len);
+        let groups = (len.div_ceil(cfg.indexer_compress_ratio) + 1).next_multiple_of(unit);
         (len, groups)
     }
 

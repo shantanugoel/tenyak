@@ -320,42 +320,37 @@ impl Engine {
         t: usize,
         emb_from: &[(usize, usize)],
     ) -> Result<(), String> {
-        let mtp = self.mtp().ok_or("this checkpoint has no MTP head")?;
+        let (rt, q) = self.split_qwen4();
+        let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
         if t > mtp.ws.max_tokens {
             return Err(format!(
                 "the MTP head's workspace holds {} rows, but {t} were requested",
                 mtp.ws.max_tokens
             ));
         }
-        // A pooled KV cache: the trunk's forward backed these rows (the head
-        // writes at most the draft length past the trunk, inside the slack);
-        // refuse rather than let a kernel touch an unmapped page.
-        if self.state.paged {
+        if q.state.paged {
             if let Some((&p, &s)) = positions.iter().zip(slots).find(|&(&p, &s)| p >= mtp.state.kv_rows(s)) {
                 return Err(format!("MTP head: row {p} of slot {s} is not backed ({} rows are)", mtp.state.kv_rows(s)));
             }
         }
-        let cfg = &self.cfg;
+        let cfg = &q.cfg;
         let h = cfg.hidden_size;
         let hc = cfg.hc_count;
         let hdim = hc * h;
         let eps = cfg.rms_norm_eps;
         let low = cfg.hc_lowrank;
-        let s = &self.stream;
+        let s = &rt.stream;
         let ws = &mtp.ws;
 
         let ids: Vec<i32> = tokens.iter().map(|x| *x as i32).collect();
         let pos: Vec<i32> = positions.iter().map(|x| *x as i32).collect();
-        // the head's attention rotates by the trunk's rotary rows (M-RoPE
-        // after an image), as vLLM's MTP does with the target's positions
-        self.set_rope_rows(ws, slots.iter().copied().zip(positions.iter().copied()))?;
+        q.set_rope_rows(ws, slots.iter().copied().zip(positions.iter().copied()))?;
         let slots: Vec<i32> = slots.iter().map(|x| *x as i32).collect();
         ws.token_ids.copy_from_host(&ids).map_err(|e| format!("mtp ids: {e}"))?;
         ws.positions.copy_from_host(&pos).map_err(|e| format!("mtp pos: {e}"))?;
         ws.slots.copy_from_host(&slots).map_err(|e| format!("mtp slots: {e}"))?;
 
-        // the token embedding
-        let emb = self.store.device_ptr(self.w.embed_tokens)?;
+        let emb = rt.store.device_ptr(q.w.embed_tokens)?;
         ops::gather_rows(
             s,
             emb as *const c_void,
@@ -365,7 +360,6 @@ impl Engine {
             h,
         )
         .map_err(|e| format!("mtp embed: {e}"))?;
-        // runs of rows whose embedding comes from the trunk
         let mut i = 0;
         while i < emb_from.len() {
             let mut e = i + 1;
@@ -373,32 +367,25 @@ impl Engine {
                 e += 1;
             }
             let (dst, src) = emb_from[i];
-            if dst + (e - i) > t || src + (e - i) > self.ws.max_tokens {
+            if dst + (e - i) > t || src + (e - i) > q.ws.max_tokens {
                 return Err("mtp: embedding rows out of range".into());
             }
             copy_d2d(
                 s,
                 unsafe { (ws.emb.as_ptr() as *mut u8).add(dst * h * 2) } as *mut c_void,
-                unsafe { (self.ws.emb.as_ptr() as *const u8).add(src * h * 2) } as *const c_void,
+                unsafe { (q.ws.emb.as_ptr() as *const u8).add(src * h * 2) } as *const c_void,
                 (e - i) * h * 2,
             )?;
             i = e;
         }
-        self.cap("mtp.emb_raw", ws.emb.as_ptr(), t * h);
+        rt.cap("mtp.emb_raw", ws.emb.as_ptr(), t * h);
 
-        // the two pre-FC norms: `1 + w`, the hidden one over all hc*hidden
-        // elements (one RMS, not one per stream)
-        let w_pe = self.store.device_ptr(mtp.w.pre_fc_norm_embedding)?;
-        self.cap("mtp.w_emb", w_pe as *mut c_void, h);
-        let w_ph = self.store.device_ptr(mtp.w.pre_fc_norm_hidden)?;
+        let w_pe = rt.store.device_ptr(mtp.w.pre_fc_norm_embedding)?;
+        rt.cap("mtp.w_emb", w_pe as *mut c_void, h);
+        let w_ph = rt.store.device_ptr(mtp.w.pre_fc_norm_hidden)?;
         ops::rmsnorm(s, ws.emb.as_ptr(), w_pe as *const c_void, ws.emb.as_ptr(), t, h, eps, true)
             .map_err(|e| format!("mtp norm emb: {e}"))?;
-        self.cap("mtp.normed_emb", ws.emb.as_ptr(), t * h);
-        // `docs/MTP.md` §9.1 leaves one real ambiguity: vLLM and SGLang take a
-        // single RMS over all `hc_count * hidden` elements, llama.cpp takes one
-        // per stream.  The checkpoint's `[hc_count * hidden]` gamma fits both,
-        // so the reading has to be settled by measurement — hence the switch.
-        // `TENYAK_MTP_HIDDEN_NORM=stream` selects llama.cpp's reading.
+        rt.cap("mtp.normed_emb", ws.emb.as_ptr(), t * h);
         let per_stream = mtp_hidden_norm_per_stream();
         if per_stream {
             ops::rmsnorm_grouped(
@@ -425,11 +412,10 @@ impl Engine {
             )
             .map_err(|e| format!("mtp norm hidden: {e}"))?;
         }
-        self.cap("mtp.normed_hidden", ws.normed.as_ptr(), t * hdim);
+        rt.cap("mtp.normed_hidden", ws.normed.as_ptr(), t * hdim);
 
-        // Z = fc_embedding(x~)
-        let w_fe = self.store.device_ptr(mtp.w.fc_embedding)?;
-        self.lt
+        let w_fe = rt.store.device_ptr(mtp.w.fc_embedding)?;
+        rt.lt
             .gemm_bf16_raw(
                 s,
                 ws.emb.as_ptr() as *const c_void,
@@ -440,12 +426,10 @@ impl Engine {
                 h,
             )
             .map_err(|e| format!("mtp fc_embedding: {e}"))?;
-        self.cap("mtp.z", mtp.z.as_ptr(), t * h);
+        rt.cap("mtp.z", mtp.z.as_ptr(), t * h);
 
-        // F = fc_hidden(S~), one row per (token, stream): the weight is shared
-        // by all hc_count streams
-        let w_fh = self.store.device_ptr(mtp.w.fc_hidden)?;
-        self.lt
+        let w_fh = rt.store.device_ptr(mtp.w.fc_hidden)?;
+        rt.lt
             .gemm_bf16_raw(
                 s,
                 ws.normed.as_ptr() as *const c_void,
@@ -456,9 +440,8 @@ impl Engine {
                 h,
             )
             .map_err(|e| format!("mtp fc_hidden: {e}"))?;
-        self.cap("mtp.f", mtp.f.as_ptr(), t * hdim);
+        rt.cap("mtp.f", mtp.f.as_ptr(), t * hdim);
 
-        // S' = F + Z, the embedding broadcast over the streams
         ops::repeat_streams(
             s,
             mtp.z.as_ptr() as *const c_void,
@@ -476,13 +459,12 @@ impl Engine {
             t * hdim,
         )
         .map_err(|e| format!("mtp fuse: {e}"))?;
-        self.cap("mtp.fused", ws.hidden.as_ptr(), t * hdim);
+        rt.cap("mtp.fused", ws.hidden.as_ptr(), t * hdim);
 
-        // ---- the MTP decoder layer ---------------------------------------
         hyper_connection(
-            &self.lt,
+            &rt.lt,
             s,
-            &self.store,
+            &rt.store,
             &mtp.w.attn_hc,
             ws.hidden.as_ptr() as *const c_void,
             ws.normed.as_ptr(),
@@ -499,21 +481,18 @@ impl Engine {
             ws.hc_inv.as_ptr() as *mut f32,
             false,
         )?;
-        self.cap("mtp.attn_mixed", ws.mixed.as_ptr(), t * h);
-        // The QSA kernels index the state by the per-token slot id in
-        // `ws.slots`, so they must be handed the **layer base** — handing them
-        // a slot's slice as well would offset twice and walk off the end of the
-        // allocation for any slot but 0.
-        self.qsa_block(
+        rt.cap("mtp.attn_mixed", ws.mixed.as_ptr(), t * h);
+        q.qsa_block(
+            rt,
             ws,
             &mtp.state.qsa_state(0),
             &mtp.w.qsa,
             "mtp",
-            self.inject_mtp_dir.as_deref(),
+            q.inject_mtp_dir.as_deref(),
             t,
             h,
         )?;
-        self.cap("mtp.attn_block", ws.block_out.as_ptr(), t * h);
+        rt.cap("mtp.attn_block", ws.block_out.as_ptr(), t * h);
         ops::hc_post(
             s,
             ws.hidden.as_ptr() as *const c_void,
@@ -525,14 +504,14 @@ impl Engine {
             hc,
         )
         .map_err(|e| format!("mtp attn post: {e}"))?;
-        self.cap("mtp.after_attn", ws.hidden.as_ptr(), t * hdim);
+        rt.cap("mtp.after_attn", ws.hidden.as_ptr(), t * hdim);
         let width = cfg.indexer_budget + cfg.indexer_compress_ratio - 1;
-        self.cap_i32("qsa.mtp.topk_indices", ws.idx_out.as_ptr(), t * width);
+        rt.cap_i32("qsa.mtp.topk_indices", ws.idx_out.as_ptr(), t * width);
 
         hyper_connection(
-            &self.lt,
+            &rt.lt,
             s,
-            &self.store,
+            &rt.store,
             &mtp.w.mlp_hc,
             ws.hidden.as_ptr() as *const c_void,
             ws.normed.as_ptr(),
@@ -549,9 +528,9 @@ impl Engine {
             ws.hc_inv.as_ptr() as *mut f32,
             false,
         )?;
-        self.cap("mtp.mlp_mixed", ws.mixed.as_ptr(), t * h);
-        self.moe_block(ws, &mtp.w.moe, "mtp", self.inject_mtp_dir.as_deref(), t, h)?;
-        self.cap("mtp.mlp_block", ws.block_out.as_ptr(), t * h);
+        rt.cap("mtp.mlp_mixed", ws.mixed.as_ptr(), t * h);
+        q.moe_block(rt, ws, &mtp.w.moe, "mtp", q.inject_mtp_dir.as_deref(), t, h)?;
+        rt.cap("mtp.mlp_block", ws.block_out.as_ptr(), t * h);
         ops::hc_post(
             s,
             ws.hidden.as_ptr() as *const c_void,
@@ -564,11 +543,10 @@ impl Engine {
         )
         .map_err(|e| format!("mtp mlp post: {e}"))?;
 
-        // the final mixer collapses the multi stream into the lm_head's input
         hyper_connection(
-            &self.lt,
+            &rt.lt,
             s,
-            &self.store,
+            &rt.store,
             &mtp.w.mixer,
             ws.hidden.as_ptr() as *const c_void,
             ws.normed.as_ptr(),
@@ -585,46 +563,42 @@ impl Engine {
             ws.hc_inv.as_ptr() as *mut f32,
             false,
         )?;
-        // the two outputs: the lm_head's input and the next draft step's input
-        self.cap("mtp.sample_hidden", ws.mixed.as_ptr(), t * h);
-        self.cap("mtp.multi_hidden", ws.hidden.as_ptr(), t * hdim);
+        rt.cap("mtp.sample_hidden", ws.mixed.as_ptr(), t * h);
+        rt.cap("mtp.multi_hidden", ws.hidden.as_ptr(), t * hdim);
         Ok(())
     }
 
-    /// The MTP head's logits for the rows the layer just produced.
-    ///
-    /// The head shares the trunk's `lm_head`, so this is one GEMM over the
-    /// `sample_hidden` the layer produced.
     pub fn mtp_logits(&mut self, rows: usize) -> Result<Vec<f32>, String> {
         let src = self.mtp().ok_or("this checkpoint has no MTP head")?.ws.mixed.as_ptr() as *const c_void;
         self.mtp_logits_from(src, rows)
     }
 
-    /// The MTP head's logits for a `sample_hidden` already held elsewhere.
     pub fn mtp_logits_from(&mut self, src: *const c_void, rows: usize) -> Result<Vec<f32>, String> {
-        self.mtp_logits_cols(src, rows, self.cfg.vocab_size)
+        let vocab = self.unpadded_vocab_size();
+        self.mtp_logits_cols(src, rows, vocab)
     }
 
-    /// The head's logits over the first `vocab` token ids only.
     fn mtp_logits_cols(&mut self, src: *const c_void, rows: usize, vocab: usize) -> Result<Vec<f32>, String> {
         let logits_ptr = {
-            let mtp = self.mtp().ok_or("this checkpoint has no MTP head")?;
+            let (rt, q) = self.split_qwen4();
+            let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
             if rows > mtp.ws.logits_rows {
                 return Err(format!("{rows} rows of head logits, the head keeps {}", mtp.ws.logits_rows));
             }
-            let h = self.cfg.hidden_size;
-            let head = self.store.device_ptr(self.w.lm_head)?;
+            let h = q.cfg.hidden_size;
+            let head = rt.store.device_ptr(q.w.lm_head)?;
             let dst = mtp.ws.logits.as_ptr();
-            self.lt.gemm_bf16_raw(
-                &self.stream,
-                src,
-                head as *const c_void,
-                dst,
-                rows,
-                vocab,
-                h,
-            )
-            .map_err(|e| format!("mtp lm_head: {e}"))?;
+            rt.lt
+                .gemm_bf16_raw(
+                    &rt.stream,
+                    src,
+                    head as *const c_void,
+                    dst,
+                    rows,
+                    vocab,
+                    h,
+                )
+                .map_err(|e| format!("mtp lm_head: {e}"))?;
             dst as *const c_void
         };
         self.download_bf16_logits_ptr(logits_ptr, rows * vocab, "mtp logits d2h")
@@ -632,12 +606,6 @@ impl Engine {
 }
 
 impl Engine {
-    /// The head's row `p`: the token at position `p + 1` and the trunk's
-    /// hidden state at position `p`.
-    ///
-    /// The row is written into the head's own KV cache and indexer tables,
-    /// and the head's `multi_hidden` (the next draft step's input) and
-    /// `sample_hidden` (the lm_head's input) are kept.
     fn mtp_write_row(
         &mut self,
         slot: usize,
@@ -645,70 +613,50 @@ impl Engine {
         token: u32,
         hidden: *const c_void,
     ) -> Result<(), String> {
-        let hdim = self.cfg.hc_count * self.cfg.hidden_size;
-        let h = self.cfg.hidden_size;
+        let hdim = self.as_qwen4().cfg.hc_count * self.as_qwen4().cfg.hidden_size;
+        let h = self.as_qwen4().cfg.hidden_size;
         self.mtp_layer(&[token], &[p], slot, hidden, 1)?;
-        // keep the row's outputs for the next draft step
-        {
-            let mtp = self.mtp().ok_or("no MTP head")?;
-            let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
-            let sample = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;
-            copy_d2d(&self.stream, multi, mtp.ws.hidden.as_ptr() as *const c_void, hdim * 2)?;
-            copy_d2d(&self.stream, sample, mtp.ws.mixed.as_ptr() as *const c_void, h * 2)?;
-        }
-        {
-            let mtp = self.mtp_mut().ok_or("no MTP head")?;
-            mtp.rows[slot] = p + 1;
-        }
-        let mtp = self.mtp().ok_or("no MTP head")?;
+        let (rt, q) = self.split_qwen4_mut();
+        let mtp = q.drafter.mtp_mut().ok_or("no MTP head")?;
+        let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
+        let sample = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;
+        copy_d2d(&rt.stream, multi, mtp.ws.hidden.as_ptr() as *const c_void, hdim * 2)?;
+        copy_d2d(&rt.stream, sample, mtp.ws.mixed.as_ptr() as *const c_void, h * 2)?;
+        mtp.rows[slot] = p + 1;
         let st = mtp.slot_state(slot);
-        mtp.save_snapshot(slot, p, &st, &self.stream)?;
+        mtp.save_snapshot(slot, p, &st, &rt.stream)?;
         Ok(())
     }
 
-    /// Draft `k` tokens with the MTP head over the first `cols` token ids.
-    ///
-    /// `token` is the token at position `l` (the trunk's next token); the
-    /// head's row `l - 1` fuses it with the trunk's hidden state at position
-    /// `l - 1`, and the recursion continues with the head's own
-    /// `multi_hidden`.
     pub fn mtp_draft_cols(&mut self, slot: usize, token: u32, k: usize, cols: usize) -> Result<Vec<u32>, String> {
-        let cols = cols.clamp(1, self.cfg.vocab_size);
-        let l = self.state.seq_len[slot];
+        let vocab = self.unpadded_vocab_size();
+        let cols = cols.clamp(1, vocab);
+        let l = self.seq_len(slot);
         if l == 0 {
             return Err("cannot draft before the trunk has seen a token".into());
         }
         if self.mtp().is_none() {
             return Err("this checkpoint has no MTP head".into());
         }
-        let hdim = self.cfg.hc_count * self.cfg.hidden_size;
+        let hdim = self.as_qwen4().cfg.hc_count * self.as_qwen4().cfg.hidden_size;
+        let h = self.as_qwen4().cfg.hidden_size;
         let mut drafts = Vec::with_capacity(k);
         let mut cur = token;
         for i in 0..k {
             let p = l - 1 + i;
             let written = self.mtp().unwrap().rows[slot];
             let logits = if written == p + 1 {
-                // The row is already in the head's cache (the context fill
-                // wrote it, and it is the head's last row for this slot): reuse
-                // its outputs.  `last_sample`/`last_multi` hold exactly that
-                // row, whereas the head's workspace may hold a longer chunk.
                 let mtp = self.mtp().unwrap();
-                let h = self.cfg.hidden_size;
                 let src = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *const c_void;
                 self.mtp_logits_cols(src, 1, cols)?
             } else if written == p {
-                // the row is the next one to write
                 let hidden: *const c_void = if i == 0 {
-                    // The trunk's pre-final-mixer state at position l - 1.
-                    // The last forward's output holds `last_rows` rows
-                    // starting at that forward's first position, and position
-                    // l - 1 is its last one.
-                    let rows = self.last_rows[slot];
+                    let rows = self.rt.last_rows[slot];
                     if rows == 0 {
                         return Err("the trunk has not run yet".into());
                     }
-                    let base = self.ws.hidden.as_ptr() as *mut u8;
-                    let row = self.last_off[slot] + rows - 1;
+                    let base = self.as_qwen4().ws.hidden.as_ptr() as *mut u8;
+                    let row = self.rt.last_off[slot] + rows - 1;
                     unsafe { base.add(row * hdim * 2) as *const c_void }
                 } else {
                     let mtp = self.mtp().unwrap();
@@ -722,7 +670,6 @@ impl Engine {
                     "the MTP head is at row {written} but the draft needs row {p}"
                 ));
             };
-            // the head's logits -> the drafted token
             let d = argmax(&logits);
             drafts.push(d);
             cur = d;
@@ -730,17 +677,10 @@ impl Engine {
         Ok(drafts)
     }
 
-    /// Fill the head's rows that the last forward made fillable.
-    ///
-    /// Thin wrapper over [`Engine::mtp_sync_multi`].
     pub fn mtp_sync(&mut self, slot: usize, tokens: &[u32], next_token: u32) -> Result<(), String> {
         self.mtp_sync_multi(&[(slot, tokens, next_token)])
     }
 
-    /// [`Engine::mtp_sync`] for several sequences of the last forward at
-    /// once: `(slot, tokens, next_token)` per sequence, with `tokens` that
-    /// sequence's rows of the forward.  The rows of all of them go through
-    /// the head's layer together, so its weights are read once.
     pub fn mtp_sync_multi(&mut self, items: &[(usize, &[u32], u32)]) -> Result<(), String> {
         if self.mtp().is_none() {
             return Ok(());
@@ -750,16 +690,15 @@ impl Engine {
             p: usize,
             tok: u32,
             src: usize,
-            /// The next token is a row of the same forward (not the sampled one).
             next_in_call: bool,
         }
         let mut rows: Vec<Row> = Vec::new();
         for &(slot, tokens, next) in items {
-            let n = self.last_rows[slot];
+            let n = self.rt.last_rows[slot];
             if n == 0 {
                 continue;
             }
-            let b = self.state.seq_len[slot];
+            let b = self.seq_len(slot);
             let a = b - n;
             let head = self.mtp().unwrap().rows[slot];
             if head + 1 > b {
@@ -773,7 +712,7 @@ impl Engine {
             if tokens.len() < b - a {
                 return Err(format!("slot {slot}: {} tokens for a forward of {} rows", tokens.len(), b - a));
             }
-            let off = self.last_off[slot];
+            let off = self.rt.last_off[slot];
             for q in head..b {
                 let tok = if q + 1 == b { next } else { tokens[q - a + 1] };
                 rows.push(Row { slot, p: q, tok, src: off + q - a, next_in_call: q + 1 < b });
@@ -782,8 +721,8 @@ impl Engine {
         if rows.is_empty() {
             return Ok(());
         }
-        let hdim = self.cfg.hc_count * self.cfg.hidden_size;
-        let h = self.cfg.hidden_size;
+        let hdim = self.as_qwen4().cfg.hc_count * self.as_qwen4().cfg.hidden_size;
+        let h = self.as_qwen4().cfg.hidden_size;
         let chunk = self.mtp().unwrap().ws.max_tokens;
         let mut i0 = 0;
         while i0 < rows.len() {
@@ -792,15 +731,13 @@ impl Engine {
             let toks: Vec<u32> = part.iter().map(|r| r.tok).collect();
             let positions: Vec<usize> = part.iter().map(|r| r.p).collect();
             let slots: Vec<usize> = part.iter().map(|r| r.slot).collect();
-            let base = self.ws.hidden.as_ptr() as *mut u8;
+            let base = self.as_qwen4().ws.hidden.as_ptr() as *mut u8;
             let contiguous = part.windows(2).all(|w| w[1].src == w[0].src + 1);
             let hidden: *const c_void = if contiguous {
                 unsafe { base.add(part[0].src * hdim * 2) as *const c_void }
             } else {
-                // gather the rows into the head's own hidden buffer: the
-                // layer reads its input (the pre-FC norm) before it writes
-                // that buffer
-                let mtp = self.mtp().unwrap();
+                let (rt, q) = self.split_qwen4();
+                let mtp = q.drafter.mtp().unwrap();
                 let dst = mtp.ws.hidden.as_ptr() as *mut u8;
                 let mut j = 0;
                 while j < n {
@@ -809,7 +746,7 @@ impl Engine {
                         e += 1;
                     }
                     copy_d2d(
-                        &self.stream,
+                        &rt.stream,
                         unsafe { dst.add(j * hdim * 2) } as *mut c_void,
                         unsafe { base.add(part[j].src * hdim * 2) } as *const c_void,
                         (e - j) * hdim * 2,
@@ -818,8 +755,6 @@ impl Engine {
                 }
                 dst as *const c_void
             };
-            // a row whose next token is an image placeholder inside this
-            // forward takes that row's spliced (vision) embedding
             let emb_from: Vec<(usize, usize)> = part
                 .iter()
                 .enumerate()
@@ -827,8 +762,8 @@ impl Engine {
                 .map(|(j, r)| (j, r.src + 1))
                 .collect();
             self.mtp_layer_rows_emb(&toks, &positions, &slots, hidden, n, &emb_from)?;
-            // per slot: keep its last row's outputs and bookkeeping
-            let mtp = self.drafter.mtp_mut().unwrap();
+            let (rt, q) = self.split_qwen4_mut();
+            let mtp = q.drafter.mtp_mut().unwrap();
             for (j, r) in part.iter().enumerate() {
                 if j + 1 < n && part[j + 1].slot == r.slot {
                     continue;
@@ -837,50 +772,46 @@ impl Engine {
                 let sample = unsafe { mtp.last_sample.as_ptr().add(r.slot * h * 2) } as *mut c_void;
                 let src_multi = unsafe { mtp.ws.hidden.as_ptr().add(j * hdim * 2) };
                 let src_sample = unsafe { mtp.ws.mixed.as_ptr().add(j * h * 2) };
-                copy_d2d(&self.stream, multi, src_multi as *const c_void, hdim * 2)?;
-                copy_d2d(&self.stream, sample, src_sample as *const c_void, h * 2)?;
+                copy_d2d(&rt.stream, multi, src_multi as *const c_void, hdim * 2)?;
+                copy_d2d(&rt.stream, sample, src_sample as *const c_void, h * 2)?;
                 mtp.rows[r.slot] = r.p + 1;
                 let st = mtp.slot_state(r.slot);
-                mtp.save_snapshot(r.slot, r.p, &st, &self.stream)?;
+                mtp.save_snapshot(r.slot, r.p, &st, &rt.stream)?;
             }
             i0 += n;
         }
         Ok(())
     }
 
-    /// The MTP head's first draft for each of `slots`, in one `lm_head` GEMM
-    /// over the first `cols` token ids: `(token, probability)` per slot, the
-    /// probability being the draft's softmax share over those columns.  Every
-    /// slot's head must be in step with its trunk (its last row written).
     pub fn mtp_draft1_multi(&mut self, slots: &[usize], cols: usize) -> Result<Vec<(u32, f32)>, String> {
         let n = slots.len();
         if n == 0 {
             return Ok(Vec::new());
         }
-        let h = self.cfg.hidden_size;
+        let h = self.as_qwen4().cfg.hidden_size;
+        let vocab = self.unpadded_vocab_size();
         let src = {
-            let mtp = self.mtp().ok_or("this checkpoint has no MTP head")?;
+            let (rt, q) = self.split_qwen4();
+            let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
             if n > mtp.ws.logits_rows {
                 return Err(format!("{n} rows of head logits, the head keeps {}", mtp.ws.logits_rows));
             }
             for &slot in slots {
-                if mtp.rows[slot] != self.state.seq_len[slot] || self.state.seq_len[slot] == 0 {
+                if mtp.rows[slot] != q.state.seq_len[slot] || q.state.seq_len[slot] == 0 {
                     return Err(format!(
                         "slot {slot}: the MTP head is at row {} but the trunk at {}",
-                        mtp.rows[slot], self.state.seq_len[slot]
+                        mtp.rows[slot], q.state.seq_len[slot]
                     ));
                 }
             }
             if slots.iter().enumerate().all(|(j, &s)| s == j) {
                 mtp.last_sample.as_ptr() as *const c_void
             } else {
-                // Gather only the active slots into `ws.mixed` so we never run
-                // `lm_head` or D2H over inactive slots.
                 let dst = mtp.ws.mixed.as_ptr() as *mut u8;
                 let src_base = mtp.last_sample.as_ptr() as *const u8;
                 for (j, &slot) in slots.iter().enumerate() {
                     copy_d2d(
-                        &self.stream,
+                        &rt.stream,
                         unsafe { dst.add(j * h * 2) } as *mut c_void,
                         unsafe { src_base.add(slot * h * 2) } as *const c_void,
                         h * 2,
@@ -889,7 +820,7 @@ impl Engine {
                 mtp.ws.mixed.as_ptr() as *const c_void
             }
         };
-        let cols = cols.clamp(1, self.cfg.vocab_size);
+        let cols = cols.clamp(1, vocab);
         let logits = self.mtp_logits_cols(src, n, cols)?;
         Ok((0..n)
             .map(|j| {
@@ -902,32 +833,27 @@ impl Engine {
             .collect())
     }
 
-    /// The head's next draft for each `(slot, token)`, `token` being the
-    /// slot's latest draft (the token at `seq_len + i`): one head row per
-    /// slot, all in one layer call, continuing each slot's recursion from its
-    /// `last_multi`, then one `lm_head` GEMM.  The rows written here are
-    /// rewound by [`Engine::spec_verify_multi`] if not accepted.
     pub fn mtp_draft_next_multi(&mut self, seqs: &[(usize, u32)], cols: usize) -> Result<Vec<(u32, f32)>, String> {
         let n = seqs.len();
         if n == 0 {
             return Ok(Vec::new());
         }
-        let hdim = self.cfg.hc_count * self.cfg.hidden_size;
-        let h = self.cfg.hidden_size;
-        let cols = cols.clamp(1, self.cfg.vocab_size);
+        let hdim = self.as_qwen4().cfg.hc_count * self.as_qwen4().cfg.hidden_size;
+        let h = self.as_qwen4().cfg.hidden_size;
+        let cols = cols.clamp(1, self.unpadded_vocab_size());
         let positions: Vec<usize> = {
-            let mtp = self.mtp().ok_or("this checkpoint has no MTP head")?;
+            let (rt, q) = self.split_qwen4();
+            let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
             let positions: Vec<usize> = seqs.iter().map(|&(slot, _)| mtp.rows[slot]).collect();
             for (&(slot, _), &p) in seqs.iter().zip(&positions) {
-                if p < self.state.seq_len[slot] {
+                if p < q.state.seq_len[slot] {
                     return Err(format!("slot {slot}: the MTP head is behind its trunk"));
                 }
             }
-            // the recursion's input rows, gathered from the per-slot last_multi
             let dst = mtp.ws.hidden.as_ptr() as *mut u8;
             for (j, &(slot, _)) in seqs.iter().enumerate() {
                 copy_d2d(
-                    &self.stream,
+                    &rt.stream,
                     unsafe { dst.add(j * hdim * 2) } as *mut c_void,
                     unsafe { (mtp.last_multi.as_ptr() as *const u8).add(slot * hdim * 2) } as *const c_void,
                     hdim * 2,
@@ -940,15 +866,16 @@ impl Engine {
         let hidden = self.mtp().unwrap().ws.hidden.as_ptr() as *const c_void;
         self.mtp_layer_rows(&toks, &positions, &slots, hidden, n)?;
         let src = {
-            let mtp = self.drafter.mtp_mut().unwrap();
+            let (rt, q) = self.split_qwen4_mut();
+            let mtp = q.drafter.mtp_mut().unwrap();
             for (j, &(slot, _)) in seqs.iter().enumerate() {
                 let multi = unsafe { mtp.last_multi.as_ptr().add(slot * hdim * 2) } as *mut c_void;
                 let sample = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *mut c_void;
-                copy_d2d(&self.stream, multi, unsafe { mtp.ws.hidden.as_ptr().add(j * hdim * 2) } as *const c_void, hdim * 2)?;
-                copy_d2d(&self.stream, sample, unsafe { mtp.ws.mixed.as_ptr().add(j * h * 2) } as *const c_void, h * 2)?;
+                copy_d2d(&rt.stream, multi, unsafe { mtp.ws.hidden.as_ptr().add(j * hdim * 2) } as *const c_void, hdim * 2)?;
+                copy_d2d(&rt.stream, sample, unsafe { mtp.ws.mixed.as_ptr().add(j * h * 2) } as *const c_void, h * 2)?;
                 mtp.rows[slot] = positions[j] + 1;
                 let st = mtp.slot_state(slot);
-                mtp.save_snapshot(slot, positions[j], &st, &self.stream)?;
+                mtp.save_snapshot(slot, positions[j], &st, &rt.stream)?;
             }
             mtp.ws.mixed.as_ptr() as *const c_void
         };

@@ -157,7 +157,7 @@ fn main() {
         }
         let n0 = hashes.len();
         if remap {
-            let len = eng.state.seq_len[slot];
+            let len = eng.seq_len(slot);
             eng.kv_remap_for_test(slot, 0).expect("remap");
             if (len - 1) * row / page != 0 {
                 eng.kv_remap_for_test(slot, len - 1).expect("remap");

@@ -94,7 +94,7 @@ fn main() {
         "{n} prompts ({} tokens), decode {decode} each, speculative k={}{}",
         prompts.iter().map(|p| p.len().to_string()).collect::<Vec<_>>().join("/"),
         sched.speculative(),
-        if sched.engine().drafter.is_dflash() { " (DFlash2)" } else { "" }
+        if sched.speculative() > 0 && !sched.engine().drafter_caps().needs_post_sync { " (DFlash2)" } else { "" }
     );
     let mut first: Option<Vec<Vec<u32>>> = None;
     for pass in 1..=repeat {

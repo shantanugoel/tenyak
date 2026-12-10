@@ -43,7 +43,7 @@ pub(super) struct ForkPoint {
     fed: Vec<u32>,
     calls: Vec<usize>,
     cached: usize,
-    ngram_ctx: Vec<u64>,
+    point_meta: Vec<u8>,
     /// Slots whose positional rows `[0, pos)` are this prompt's: the
     /// parent's, and every slot a choice was started in, until another
     /// request claims it.
@@ -55,7 +55,7 @@ pub(super) struct ForkPoint {
 }
 
 pub(super) struct ForkSnap {
-    pub(super) buf: tenyak_cuda::DeviceBuf,
+    pub(super) buf: Option<tenyak_cuda::DeviceBuf>,
     /// The MTP head's row count when it was taken (`pos` when the head is in
     /// step).
     mtp_rows: usize,
@@ -178,7 +178,7 @@ impl Scheduler {
         let Some(gi) = self.groups.iter().position(|g| g.parent == pid) else {
             return Ok(());
         };
-        let pos = self.engine.state.seq_len[pslot];
+        let pos = self.engine.seq_len(pslot);
         let p = &self.live[i];
         self.groups[gi].point = Some(ForkPoint {
             pos,
@@ -189,7 +189,7 @@ impl Scheduler {
             fed: if via_cache { p.fed.clone() } else { Vec::new() },
             calls: p.calls.clone(),
             cached,
-            ngram_ctx: self.engine.state.ngram_ctx[pslot].clone(),
+            point_meta: self.engine.capture_point_meta(pslot),
             row_slots: vec![pslot],
             snap_due: false,
             snap: None,
@@ -198,7 +198,7 @@ impl Scheduler {
             let Some(dst) = self.fork_slot(&[]) else { break };
             // the pooled KV cache: a choice that does not fit with its first
             // decode step waits (matching ordinary admission and `kv_grow`)
-            let need = self.engine.kv_need(dst, (pos + SPEC_MAX_K + 1).min(self.engine.state.max_len));
+            let need = self.engine.kv_need(dst, (pos + SPEC_MAX_K + 1).min(self.engine.max_len()));
             if need > 0 && !self.kv_room(need, &[pslot, dst])? {
                 break;
             }
@@ -207,17 +207,20 @@ impl Scheduler {
             }
             if self.fork_fault == ForkFault::SkipRunning {
                 self.engine.claim_sequence(dst, crate::forward::SlotReset::Keep)?;
-                let head = self.engine.drafter.head_rows(pslot).min(pos);
+                let head = self.engine.head_rows(pslot).min(pos);
                 if let Err(e) = self.engine.copy_prefix(pslot, dst, pos, head) {
                     self.engine.free_sequence(dst);
                     return Err(e);
                 }
                 let e = &mut self.engine;
-                e.state.seq_len[dst] = pos;
-                e.state.ngram_ctx[dst] = e.state.ngram_ctx[pslot].clone();
-                e.drafter.copy_slot_meta(pslot, dst);
-                e.last_rows[dst] = e.last_rows[pslot];
-                e.last_off[dst] = e.last_off[pslot];
+                let meta = e.capture_point_meta(pslot);
+                e.set_seq_len(dst, pos);
+                e.restore_point_meta(dst, &meta);
+                e.copy_slot_meta(pslot, dst);
+                let lr = e.last_rows(pslot);
+                let lo = e.last_off(pslot);
+                e.set_last_rows(dst, lr);
+                e.set_last_off(dst, lo);
             } else {
                 self.engine.fork_sequence(pslot, dst)?;
             }
@@ -241,7 +244,7 @@ impl Scheduler {
     /// A free slot for a choice: one of `prefer` (its rows are already
     /// there), else an empty one, else the least recently used.
     fn fork_slot(&self, prefer: &[usize]) -> Option<usize> {
-        let free: Vec<usize> = (0..self.engine.state.slots).filter(|&s| !self.engine.state.in_use[s]).collect();
+        let free: Vec<usize> = (0..self.engine.slots()).filter(|&s| !self.engine.is_slot_in_use(s)).collect();
         if let Some(&s) = free.iter().find(|s| prefer.contains(s)) {
             return Some(s);
         }
@@ -286,7 +289,8 @@ impl Scheduler {
         report: &mut StepReport,
     ) {
         self.slot_taken(slot, Some(gi));
-        let eos = self.engine.eos() as u32;
+        let eos = self.engine.eos();
+        let policy = self.engine.draft_vocab_policy();
         let g = &self.groups[gi];
         let pt = g.point.as_ref().expect("a fork point");
         if let Some(pc) = self.prefix.as_mut().filter(|_| pt.via_cache) {
@@ -324,7 +328,7 @@ impl Scheduler {
             h.on_admit(pt.cached);
         }
         let mut row = pt.row.clone();
-        let (tok, done) = l.commit(&mut row, eos);
+        let (tok, done) = l.commit(&mut row, eos, &policy);
         report.emitted.push((l.id, tok));
         if let Some(call) = call {
             if l.head_synced && (!done || l.via_cache) {
@@ -359,7 +363,7 @@ impl Scheduler {
                     _ => dst,
                 };
                 let (pos, mtp_rows) = (pt.pos, pt.snap.as_ref().map_or(0, |s| s.mtp_rows));
-                let end = (pos + SPEC_MAX_K + 1).min(self.engine.state.max_len);
+                let end = (pos + SPEC_MAX_K + 1).min(self.engine.max_len());
                 // The pooled KV cache.  A prompt the whole budget can no
                 // longer hold (`set_kv_budget` lowered under the group) can
                 // never be forked: queue the choices as requests of their
@@ -430,12 +434,12 @@ impl Scheduler {
             self.engine.copy_prefix(src, dst, pos, snap.mtp_rows.min(pos))?;
         }
         if self.fork_fault != ForkFault::SkipRestore {
-            self.engine.prefix_restore(dst, &snap.buf, 0, 0)?;
+            self.engine.prefix_restore_opt(dst, snap.buf.as_ref(), 0, 0)?;
         }
         let e = &mut self.engine;
-        e.state.seq_len[dst] = pos;
-        e.state.ngram_ctx[dst] = pt.ngram_ctx.clone();
-        e.drafter.set_head_rows(dst, snap.mtp_rows);
+        e.set_seq_len(dst, pos);
+        e.restore_point_meta(dst, &pt.point_meta);
+        e.set_head_rows(dst, snap.mtp_rows);
         e.prefix_cut(dst, pos);
         Ok(())
     }
@@ -477,12 +481,16 @@ impl Scheduler {
                 continue;
             }
             let bytes = self.engine.prefix_snapshot_bytes();
-            let saved = tenyak_cuda::DeviceBuf::new(bytes)
-                .map_err(|e| format!("{bytes} bytes: cuda {e}"))
-                .and_then(|buf| self.engine.prefix_save(pt.parent_slot, &buf, 0).map(|_| buf));
+            let saved = if bytes == 0 {
+                Ok(None)
+            } else {
+                tenyak_cuda::DeviceBuf::new(bytes)
+                    .map_err(|e| format!("{bytes} bytes: cuda {e}"))
+                    .and_then(|buf| self.engine.prefix_save(pt.parent_slot, &buf, 0).map(|_| Some(buf)))
+            };
             match saved {
                 Ok(buf) => {
-                    let mtp_rows = self.engine.drafter.head_rows(pt.parent_slot);
+                    let mtp_rows = self.engine.head_rows(pt.parent_slot);
                     pt.snap = Some(ForkSnap { buf, mtp_rows });
                 }
                 Err(e) => eprintln!("[tenyak] n > 1: saving the state at the end of request {}'s prompt failed ({e})", g.parent),

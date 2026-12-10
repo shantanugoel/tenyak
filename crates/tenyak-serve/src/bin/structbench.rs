@@ -63,12 +63,12 @@ fn main() {
     let mut engine =
         Engine::new(dir, ROW_BUDGET, slots, MAX_LEN, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
     let dflash = engine.enable_dflash_from_env().expect("dflash");
-    let vocab = engine.cfg.vocab_size;
+    let vocab = engine.unpadded_vocab_size();
     let fmt = tok.chat_format();
     let im_end = tok
         .special_token_id(fmt.end_of_turn_token())
         .expect("end-of-turn special token");
-    let mut stop_tokens = vec![engine.eos() as u32, im_end];
+    let mut stop_tokens = vec![engine.eos(), im_end];
     stop_tokens.extend(tok.special_token_id("<|endoftext|>"));
     let grammars = Grammars::new(tok.clone(), vocab, im_end);
     let _ = grammars.compile("start: \"x\"").expect("tables");

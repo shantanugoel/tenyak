@@ -48,12 +48,12 @@ fn main() {
     let mut single_logits = Vec::new();
     for &tok in &toks {
         let l = e.forward(a, &[tok]).unwrap();
-        single_logits.push(l[l.len() - e.cfg.vocab_size..].to_vec());
+        single_logits.push(l[l.len() - e.unpadded_vocab_size()..].to_vec());
         single.push(e.take_captures().0);
     }
     let lb = e.forward(b, &toks).unwrap();
     let (multi, _) = e.take_captures();
-    let v = e.cfg.vocab_size;
+    let v = e.unpadded_vocab_size();
     let mut shown = 0;
     let mut first: Option<String> = None;
     for (n, m) in &multi {

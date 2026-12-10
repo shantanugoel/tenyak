@@ -244,9 +244,9 @@ fn main() {
     let mut engine = Engine::new(dir, ROW_BUDGET, SLOTS, MAX_LEN, CHUNK.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
     let dflash = engine.enable_dflash_from_env().expect("dflash");
     let drafter = if dflash { "DFlash2" } else { "MTP" };
-    let vocab = engine.cfg.vocab_size;
-    let n_layers = engine.cfg.num_hidden_layers;
-    let mut stop_tokens = vec![engine.eos() as u32];
+    let vocab = engine.unpadded_vocab_size();
+    let n_layers = engine.common_cfg().num_hidden_layers;
+    let mut stop_tokens = vec![engine.eos()];
     stop_tokens.extend(tok.special_token_id(tok.chat_format().end_of_turn_token()));
     stop_tokens.extend(tok.special_token_id("<|endoftext|>"));
     eprintln!("engine up in {:.1}s", t0.elapsed().as_secs_f64());
@@ -533,7 +533,7 @@ fn run_bench(dir: &Path, tok: Arc<Tokenizer>, lens: &[usize]) {
     let max = lens.iter().copied().max().unwrap_or(2048);
     let row_budget = 2048usize.min(max);
     let engine = Engine::new(dir, row_budget, 1, max + 256, SPEC_MAX_K + 1).expect("engine");
-    let mut stop_tokens = vec![engine.eos() as u32];
+    let mut stop_tokens = vec![engine.eos()];
     stop_tokens.extend(tok.special_token_id(tok.chat_format().end_of_turn_token()));
     let essay: Vec<u32> = std::fs::read_to_string("refdata/prompts/essay.ids")
         .map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect())

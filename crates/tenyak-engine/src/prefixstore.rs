@@ -116,7 +116,7 @@ pub(crate) struct StorePoint {
     pub kind: CachePoint,
     pub mtp_rows: usize,
     pub head_next: Option<u32>,
-    pub ngram_ctx: Vec<u64>,
+    pub point_meta: Vec<u8>,
     /// Last saved or restored.
     pub stamp: u64,
     state: Blob,
@@ -174,7 +174,7 @@ pub(crate) struct NewPoint {
     pub kind: CachePoint,
     pub mtp_rows: usize,
     pub head_next: Option<u32>,
-    pub ngram_ctx: Vec<u64>,
+    pub point_meta: Vec<u8>,
     pub stamp: u64,
     pub from: PointSource,
 }
@@ -389,7 +389,7 @@ impl Store {
         };
         let base = arena.as_ptr() as usize;
         let snap_bytes = engine.prefix_snapshot_bytes();
-        let ev = match Event::new().and_then(|ev| ev.record(&engine.stream).map(|()| ev)) {
+        let ev = match Event::new().and_then(|ev| ev.record(&engine.rt.stream).map(|()| ev)) {
             Ok(ev) => ev,
             Err(e) => {
                 eprintln!("[tenyak] prefix disk: event record failed (cuda {e})");
@@ -412,7 +412,7 @@ impl Store {
                 kind: p.kind,
                 mtp_rows: p.mtp_rows,
                 head_next: p.head_next,
-                ngram_ctx: p.ngram_ctx.clone(),
+                point_meta: p.point_meta.clone(),
                 stamp: p.stamp,
                 extents: blob_slices(&p.state, base, 0, snap_bytes),
             })
@@ -680,7 +680,13 @@ impl Store {
                         .into_iter()
                         .map(|(ptr, len)| DevSlice { ptr: ptr as usize, len })
                         .collect(),
-                    PointSource::Pool(ptr) => vec![DevSlice { ptr: ptr as usize, len: snap }],
+                    PointSource::Pool(ptr) => {
+                        if snap == 0 || ptr.is_null() {
+                            Vec::new()
+                        } else {
+                            vec![DevSlice { ptr: ptr as usize, len: snap }]
+                        }
+                    }
                     PointSource::Moved(_) => continue,
                 };
                 dpts.push(DirectPointDesc {
@@ -688,7 +694,7 @@ impl Store {
                     kind: p.kind,
                     mtp_rows: p.mtp_rows,
                     head_next: p.head_next,
-                    ngram_ctx: p.ngram_ctx,
+                    point_meta: p.point_meta,
                     stamp: p.stamp,
                     pieces,
                 });
@@ -779,8 +785,10 @@ impl Store {
             let r = rows.insert(r);
             let mut at = 0usize;
             for &(ptr, n, _) in &ranges {
-                self.copy(&engine.stream, r, at, ptr, n, true)?;
-                at += n;
+                if n > 0 {
+                    self.copy(&engine.rt.stream, r, at, ptr, n, true)?;
+                    at += n;
+                }
             }
             for p in &mut iter {
                 let state = match p.from {
@@ -790,15 +798,19 @@ impl Store {
                         let b = in_flight.insert(b);
                         let mut at = 0usize;
                         for (ptr, n) in engine.prefix_pieces(s) {
-                            self.copy(&engine.stream, b, at, ptr, n, true)?;
-                            at += n;
+                            if n > 0 {
+                                self.copy(&engine.rt.stream, b, at, ptr, n, true)?;
+                                at += n;
+                            }
                         }
                         in_flight.take().expect("in-flight point blob")
                     }
                     PointSource::Pool(src) => {
                         let b = self.alloc(Self::blocks_for(snap)).ok_or("prefix store: no room for a point")?;
                         let b = in_flight.insert(b);
-                        self.copy(&engine.stream, b, 0, src, snap, true)?;
+                        if snap > 0 && !src.is_null() {
+                            self.copy(&engine.rt.stream, b, 0, src, snap, true)?;
+                        }
                         in_flight.take().expect("in-flight point blob")
                     }
                 };
@@ -807,7 +819,7 @@ impl Store {
                     kind: p.kind,
                     mtp_rows: p.mtp_rows,
                     head_next: p.head_next,
-                    ngram_ctx: p.ngram_ctx,
+                    point_meta: p.point_meta,
                     stamp: p.stamp,
                     state,
                 });
@@ -893,7 +905,7 @@ impl Store {
             kind: p.kind,
             mtp_rows: p.mtp_rows,
             head_next: p.head_next,
-            ngram_ctx: p.ngram_ctx,
+            point_meta: p.point_meta,
             stamp: p.stamp,
             from: PointSource::Moved(p.state),
         }
@@ -932,12 +944,12 @@ impl Store {
             }
             return Err(RestoreError::Fatal("prefix store: the entry is gone".into()));
         };
-        let (mtp_rows, head_next, kind, ngram_ctx) = {
+        let (mtp_rows, head_next, kind, point_meta) = {
             let p = &self.entries[i].points[k];
-            (p.mtp_rows, p.head_next, p.kind, p.ngram_ctx.clone())
+            (p.mtp_rows, p.head_next, p.kind, p.point_meta.clone())
         };
         let head = mtp_rows.min(pos);
-        if engine.state.paged {
+        if engine.is_paged() {
             engine.kv_ensure(slot, pos).map_err(RestoreError::Fatal)?;
         }
         let ranges = engine.store_ranges(slot, pos, head);
@@ -949,13 +961,13 @@ impl Store {
         for (&(ptr, n, part), &size) in ranges.iter().zip(&e.sizes) {
             if n > 0 {
                 if skip(part) {
-                    engine.stream.sync().map_err(|e| RestoreError::Fatal(format!("prefix store: sync: cuda {e}")))?;
+                    engine.rt.stream.sync().map_err(|e| RestoreError::Fatal(format!("prefix store: sync: cuda {e}")))?;
                     tenyak_cuda::memset(ptr, 0xFF, n)
                         .map_err(|e| RestoreError::Fatal(format!("prefix store: poison: cuda {e}")))?;
                     tenyak_cuda::device_sync()
                         .map_err(|e| RestoreError::Fatal(format!("prefix store: sync: cuda {e}")))?;
                 } else {
-                    self.copy(&engine.stream, &e.rows, at, ptr, n, false)
+                    self.copy(&engine.rt.stream, &e.rows, at, ptr, n, false)
                         .map_err(RestoreError::Fatal)?;
                 }
             }
@@ -965,9 +977,11 @@ impl Store {
             let state = &e.points[k].state;
             let mut at = 0usize;
             for (ptr, n) in engine.prefix_pieces(slot) {
-                self.copy(&engine.stream, state, at, ptr, n, false)
-                    .map_err(RestoreError::Fatal)?;
-                at += n;
+                if n > 0 {
+                    self.copy(&engine.rt.stream, state, at, ptr, n, false)
+                        .map_err(RestoreError::Fatal)?;
+                    at += n;
+                }
             }
         }
         let calls: Vec<usize> = e.calls.iter().copied().filter(|&c| c <= pos).collect();
@@ -975,11 +989,11 @@ impl Store {
         e.stamp = stamp;
         e.points[k].stamp = stamp;
         e.in_slot |= pos == e.tokens.len();
-        engine.state.seq_len[slot] = pos;
-        engine.state.ngram_ctx[slot] = ngram_ctx;
-        engine.drafter.set_head_rows(slot, mtp_rows);
+        engine.set_seq_len(slot, pos);
+        engine.restore_point_meta(slot, &point_meta);
+        engine.set_head_rows(slot, mtp_rows);
         engine.prefix_cut(slot, pos);
-        engine.mrope_spans[slot].clear();
+        engine.runner.clear_mrope(slot);
         Ok(Restored { kind, head_next, calls, from_disk: false })
     }
 
@@ -1292,8 +1306,8 @@ impl Store {
             }
         }
 
-        // Guard against engine.state.slots == 0 before calling slot-0 range/piece helpers
-        if !self.entries.is_empty() && engine.state.slots == 0 {
+        // Guard against engine.slots() == 0 before calling slot-0 range/piece helpers
+        if !self.entries.is_empty() && engine.slots() == 0 {
             return Err("store/sizes-match: engine has 0 slots".into());
         }
 
@@ -1392,13 +1406,7 @@ impl Engine {
     /// not depend on `r`, and each range at a smaller `r` is a prefix of the
     /// same range at a larger one.
     pub(crate) fn store_ranges(&self, slot: usize, r: usize, head_rows: usize) -> Vec<(*mut c_void, usize, Part)> {
-        let mut v: Vec<(*mut c_void, usize, Part)> = Vec::new();
-        v.extend(self.state.positional(slot, r, false).into_iter().map(|(p, n)| (p, n, Part::Kv)));
-        v.extend(self.state.pooled_keys(slot, r).into_iter().map(|(p, n)| (p, n, Part::Idx)));
-        if let Some(bank) = self.drafter.qsa_bank() {
-            v.extend(bank.positional(slot, head_rows, true, true).into_iter().map(|(p, n)| (p, n, Part::Head)));
-        }
-        v
+        self.runner.prefix_store_ranges(slot, r, head_rows)
     }
 
     /// Verification only: number of positional ranges [`Engine::store_ranges`]
