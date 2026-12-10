@@ -1389,7 +1389,13 @@ impl ModelConfig {
             QuantScheme::None
         };
 
-        let image_token_id = root.get("image_token_id").and_then(|v| v.as_u64());
+        let image_token_id = root.get("image_token_id").and_then(|v| v.as_u64()).or_else(|| {
+            if matches!(vision, Some(VisionArchConfig::Inkling2(_))) {
+                infer_inkling2_image_token_id(dir)
+            } else {
+                None
+            }
+        });
         let video_token_id = root.get("video_token_id").and_then(|v| v.as_u64());
 
         Ok(Self {
@@ -1438,6 +1444,46 @@ impl ModelConfig {
             QuantScheme::Inkling2Mixed(_) => "inkling2-nvfp4-mxfp8",
         }
     }
+}
+
+/// Resolve the Inkling2 image placeholder token id when `config.json` omits `image_token_id`.
+fn infer_inkling2_image_token_id(dir: &Path) -> Option<u64> {
+    let tok_name = std::fs::read_to_string(dir.join("processor_config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("image_token").and_then(|t| t.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "<|unused_200054|>".to_string());
+
+    if let Ok(s) = std::fs::read_to_string(dir.join("tokenizer_config.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+            if let Some(map) = v.get("added_tokens_decoder").and_then(|m| m.as_object()) {
+                for (id_str, info) in map {
+                    if info.get("content").and_then(|c| c.as_str()) == Some(tok_name.as_str()) {
+                        if let Ok(id) = id_str.parse::<u64>() {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(s) = std::fs::read_to_string(dir.join("tokenizer.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+            if let Some(arr) = v.get("added_tokens").and_then(|m| m.as_array()) {
+                for info in arr {
+                    if info.get("content").and_then(|c| c.as_str()) == Some(tok_name.as_str()) {
+                        if let Some(id) = info.get("id").and_then(|i| i.as_u64()) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tok_name
+        .strip_prefix("<|unused_")
+        .and_then(|s| s.strip_suffix("|>"))
+        .and_then(|s| s.parse::<u64>().ok())
 }
 
 #[cfg(test)]

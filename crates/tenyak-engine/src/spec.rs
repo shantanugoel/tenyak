@@ -380,11 +380,37 @@ impl Engine {
         draft_cols: usize,
         pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
-        match &self.as_qwen4().drafter {
-            Drafter::Dflash(_) => self.dflash_step_with(slot, token, max_k, draft_cols, pick),
-            Drafter::Mtp(_) => self.speculative_step_with(slot, token, max_k, draft_cols, pick),
-            Drafter::None => Err("no speculative drafter is enabled".into()),
+        match &self.runner {
+            crate::runner::ModelRunner::Qwen4(q) => match &q.drafter {
+                Drafter::Dflash(_) => self.dflash_step_with(slot, token, max_k, draft_cols, pick),
+                Drafter::Mtp(_) => self.speculative_step_with(slot, token, max_k, draft_cols, pick),
+                Drafter::None => Err("no speculative drafter is enabled".into()),
+            },
+            crate::runner::ModelRunner::Inkling2(_) => self.dspark_step_with(slot, token, max_k, pick),
         }
+    }
+
+    fn dspark_step_with(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_k: usize,
+        pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<SpecStep, String> {
+        let anchor_pos = self.seq_len(slot);
+        let t_draft = std::time::Instant::now();
+        let drafts = {
+            let (rt, i) = self.split_inkling2_mut();
+            let ds = i.dspark.as_mut().ok_or("no speculative drafter is enabled")?;
+            let k = max_k.min(ds.gamma());
+            if k == 0 {
+                Vec::new()
+            } else {
+                ds.draft(&rt.stream, slot, token, anchor_pos, k)?
+            }
+        };
+        let draft_s = t_draft.elapsed().as_secs_f64();
+        self.spec_verify(slot, token, drafts, draft_s, false, pick)
     }
 
     /// Draft tokens and cumulative acceptance chains for a batch of decoding
@@ -407,54 +433,86 @@ impl Engine {
         if ready.is_empty() {
             return Ok((drafts, chains));
         }
-        match &self.as_qwen4().drafter {
-            Drafter::Dflash(_) => {
-                let q: Vec<(usize, u32)> = ready.iter().map(|&j| (slots[j], anchors[j])).collect();
+        match &self.runner {
+            crate::runner::ModelRunner::Qwen4(q) => match &q.drafter {
+                Drafter::Dflash(_) => {
+                    let q: Vec<(usize, u32)> = ready.iter().map(|&j| (slots[j], anchors[j])).collect();
+                    let t_draft = std::time::Instant::now();
+                    let out = self.dflash_draft_multi(&q, cols)?;
+                    self.note_draft_time(t_draft.elapsed().as_secs_f64());
+                    for (&j, (mut d, conf)) in ready.iter().zip(out) {
+                        d.truncate(kmax[j]);
+                        let mut c = 1.0f64;
+                        chains[j] = conf[..d.len()]
+                            .iter()
+                            .map(|&p| {
+                                c *= (p as f64 * calib).min(1.0);
+                                c
+                            })
+                            .collect();
+                        drafts[j] = d;
+                    }
+                }
+                Drafter::Mtp(_) => {
+                    let ready_slots: Vec<usize> = ready.iter().map(|&j| slots[j]).collect();
+                    let t_draft = std::time::Instant::now();
+                    let d1 = self.mtp_draft1_multi(&ready_slots, cols)?;
+                    for (&j, (tok, p)) in ready.iter().zip(d1) {
+                        drafts[j] = vec![tok];
+                        chains[j] = vec![(p as f64 * calib).min(1.0)];
+                    }
+                    for depth in 1..kcap {
+                        let rows_now: usize = n + chains.iter().map(|c| c.len()).sum::<usize>();
+                        let next: Vec<usize> = ready
+                            .iter()
+                            .copied()
+                            .filter(|&j| kmax[j] > depth && chains[j].len() == depth && chains[j][depth - 1] >= MTP_CHAIN_MIN)
+                            .collect();
+                        if next.is_empty() || rows_now >= cap {
+                            break;
+                        }
+                        let q: Vec<(usize, u32)> = next.iter().map(|&j| (slots[j], drafts[j][depth - 1])).collect();
+                        let dn = self.mtp_draft_next_multi(&q, cols)?;
+                        for (&j, (tok, p)) in next.iter().zip(dn) {
+                            let prev = chains[j][depth - 1];
+                            drafts[j].push(tok);
+                            chains[j].push(prev * (p as f64 * calib).min(1.0));
+                        }
+                    }
+                    self.note_draft_time(t_draft.elapsed().as_secs_f64());
+                }
+                Drafter::None => {}
+            },
+            crate::runner::ModelRunner::Inkling2(_) => {
+                let reqs: Vec<(usize, u32, usize)> = ready
+                    .iter()
+                    .map(|&j| (slots[j], anchors[j], self.seq_len(slots[j])))
+                    .collect();
+                let k_req = ready.iter().map(|&j| kmax[j]).max().unwrap_or(0);
                 let t_draft = std::time::Instant::now();
-                let out = self.dflash_draft_multi(&q, cols)?;
+                let out = {
+                    let (rt, i) = self.split_inkling2_mut();
+                    let ds = i.dspark.as_mut().ok_or("no speculative drafter is enabled")?;
+                    let k = k_req.min(ds.gamma());
+                    if k == 0 {
+                        vec![Vec::new(); reqs.len()]
+                    } else {
+                        ds.draft_batch(&rt.stream, &reqs, k)?
+                    }
+                };
                 self.note_draft_time(t_draft.elapsed().as_secs_f64());
-                for (&j, (mut d, conf)) in ready.iter().zip(out) {
+                for (&j, mut d) in ready.iter().zip(out) {
                     d.truncate(kmax[j]);
                     let mut c = 1.0f64;
-                    chains[j] = conf[..d.len()]
-                        .iter()
-                        .map(|&p| {
-                            c *= (p as f64 * calib).min(1.0);
+                    chains[j] = (0..d.len())
+                        .map(|_| {
+                            c *= (0.85 * calib).min(1.0);
                             c
                         })
                         .collect();
                     drafts[j] = d;
                 }
             }
-            Drafter::Mtp(_) => {
-                let ready_slots: Vec<usize> = ready.iter().map(|&j| slots[j]).collect();
-                let t_draft = std::time::Instant::now();
-                let d1 = self.mtp_draft1_multi(&ready_slots, cols)?;
-                for (&j, (tok, p)) in ready.iter().zip(d1) {
-                    drafts[j] = vec![tok];
-                    chains[j] = vec![(p as f64 * calib).min(1.0)];
-                }
-                for depth in 1..kcap {
-                    let rows_now: usize = n + chains.iter().map(|c| c.len()).sum::<usize>();
-                    let next: Vec<usize> = ready
-                        .iter()
-                        .copied()
-                        .filter(|&j| kmax[j] > depth && chains[j].len() == depth && chains[j][depth - 1] >= MTP_CHAIN_MIN)
-                        .collect();
-                    if next.is_empty() || rows_now >= cap {
-                        break;
-                    }
-                    let q: Vec<(usize, u32)> = next.iter().map(|&j| (slots[j], drafts[j][depth - 1])).collect();
-                    let dn = self.mtp_draft_next_multi(&q, cols)?;
-                    for (&j, (tok, p)) in next.iter().zip(dn) {
-                        let prev = chains[j][depth - 1];
-                        drafts[j].push(tok);
-                        chains[j].push(prev * (p as f64 * calib).min(1.0));
-                    }
-                }
-                self.note_draft_time(t_draft.elapsed().as_secs_f64());
-            }
-            Drafter::None => {}
         }
         Ok((drafts, chains))
     }
@@ -554,6 +612,181 @@ impl Engine {
         &mut self,
         seqs: &[SpecSeq],
         draft_s: f64,
+        pick: impl FnMut(usize, usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<Vec<SpecStep>, String> {
+        match &self.runner {
+            crate::runner::ModelRunner::Qwen4(_) => self.spec_verify_qwen4(seqs, draft_s, pick),
+            crate::runner::ModelRunner::Inkling2(_) => self.spec_verify_inkling2(seqs, draft_s, pick),
+        }
+    }
+
+    fn spec_verify_inkling2(
+        &mut self,
+        seqs: &[SpecSeq],
+        draft_s: f64,
+        mut pick: impl FnMut(usize, usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<Vec<SpecStep>, String> {
+        let n = seqs.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        for q in seqs {
+            let m_j = q.drafts.len() + 1;
+            if m_j > crate::dspark::SWA_RING_SLACK {
+                return Err(format!(
+                    "inkling2 verify: sequence row count {m_j} exceeds SWA_RING_SLACK ({})",
+                    crate::dspark::SWA_RING_SLACK
+                ));
+            }
+        }
+        let t: usize = seqs.iter().map(|q| q.drafts.len() + 1).sum();
+        let lr = self.logits_rows();
+        if t > lr {
+            return Err(format!(
+                "a verify of {t} rows, but the engine keeps {lr} logits rows"
+            ));
+        }
+        let v = self.unpadded_vocab_size();
+        let mut toks: Vec<u32> = Vec::with_capacity(t);
+        let mut slots: Vec<usize> = Vec::with_capacity(t);
+        let mut offs: Vec<usize> = Vec::with_capacity(n);
+        let mut lens: Vec<usize> = Vec::with_capacity(n);
+        for q in seqs {
+            offs.push(toks.len());
+            lens.push(self.seq_len(q.slot));
+            toks.push(q.token);
+            toks.extend_from_slice(&q.drafts);
+            slots.extend(std::iter::repeat_n(q.slot, q.drafts.len() + 1));
+        }
+
+        {
+            let (rt, i) = self.split_inkling2_mut();
+            i.ensure_verify_sconv(rt, t, n)?;
+            let seg = i.sconv_snapshot_bytes();
+            let snap_buf = &i
+                .verify_sconv
+                .as_ref()
+                .ok_or("missing verify_sconv record")?
+                .snap_buf;
+            for (j, seq) in seqs.iter().enumerate() {
+                i.snapshot_sconv_at(seq.slot, &rt.stream, snap_buf, j * seg)?;
+            }
+        }
+
+        let t_verify = std::time::Instant::now();
+        self.rt.recording = true;
+        let rows: Vec<usize> = (0..t).collect();
+        let r = self.forward_rows(&toks, &slots, &rows);
+        self.rt.recording = false;
+        let mut logits = r?;
+        let verify_s = t_verify.elapsed().as_secs_f64();
+
+        let mut steps: Vec<SpecStep> = Vec::with_capacity(n);
+        let mut stopped: Vec<bool> = Vec::with_capacity(n);
+        for (j, q) in seqs.iter().enumerate() {
+            let k = q.drafts.len();
+            let mut out: Vec<u32> = Vec::with_capacity(k + 1);
+            let mut stop = false;
+            for i in 0..=k {
+                let r0 = (offs[j] + i) * v;
+                let (tok, s) = pick(j, i, &mut logits[r0..r0 + v]);
+                out.push(tok);
+                if s {
+                    stop = true;
+                    break;
+                }
+                if i == k || tok != q.drafts[i] {
+                    break;
+                }
+            }
+            steps.push(SpecStep { accepted: out.len() - 1, tokens: out, verified_rows: k + 1 });
+            stopped.push(stop);
+        }
+
+        let settle = self.rt.spec_settle;
+        let stopped: Vec<bool> = stopped.into_iter().map(|s| s && !settle).collect();
+        if stopped.iter().all(|&s| s) {
+            if let Some(tm) = self.rt.spec_timing.as_mut() {
+                tm.draft_s += draft_s;
+                tm.verify_s += verify_s;
+                tm.steps += 1;
+            }
+            return Ok(steps);
+        }
+
+        let t_roll = std::time::Instant::now();
+        let mut rollbacks = 0usize;
+        {
+            let (rt, i) = self.split_inkling2_mut();
+            let seg = i.sconv_snapshot_bytes();
+            let snap_buf = &i
+                .verify_sconv
+                .as_ref()
+                .ok_or("missing verify_sconv record")?
+                .snap_buf;
+            for (j, seq) in seqs.iter().enumerate() {
+                if stopped[j] {
+                    continue;
+                }
+                let m_j = seq.drafts.len() + 1;
+                let committed = steps[j].accepted + 1;
+                i.state.seq_len[seq.slot] = lens[j] + committed;
+                rt.last_rows[seq.slot] = committed;
+                if committed < m_j {
+                    rollbacks += 1;
+                    i.rollback_sconv(
+                        seq.slot,
+                        &rt.stream,
+                        snap_buf,
+                        j * seg,
+                        offs[j],
+                        committed,
+                    )?;
+                }
+            }
+        }
+        let rollback_s = t_roll.elapsed().as_secs_f64();
+
+        let t_sync = std::time::Instant::now();
+        {
+            let (rt, i) = self.split_inkling2_mut();
+            if let Some(ds) = i.dspark.as_mut() {
+                for (j, seq) in seqs.iter().enumerate() {
+                    if stopped[j] {
+                        continue;
+                    }
+                    let committed = steps[j].accepted + 1;
+                    let pos_dev = unsafe { (i.ws.positions.as_ptr() as *const i32).add(offs[j]) };
+                    let slot_dev = unsafe { (i.ws.slots.as_ptr() as *const i32).add(offs[j]) };
+                    ds.ingest_taps_range(
+                        &rt.stream,
+                        offs[j],
+                        committed,
+                        pos_dev,
+                        slot_dev,
+                        &[(seq.slot, offs[j] + committed - 1)],
+                    )?;
+                }
+            }
+            rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+        }
+        let sync_s = t_sync.elapsed().as_secs_f64();
+
+        if let Some(tm) = self.rt.spec_timing.as_mut() {
+            tm.draft_s += draft_s;
+            tm.verify_s += verify_s;
+            tm.rollback_s += rollback_s;
+            tm.sync_s += sync_s;
+            tm.rollbacks += rollbacks;
+            tm.steps += 1;
+        }
+        Ok(steps)
+    }
+
+    fn spec_verify_qwen4(
+        &mut self,
+        seqs: &[SpecSeq],
+        draft_s: f64,
         mut pick: impl FnMut(usize, usize, &mut [f32]) -> (u32, bool),
     ) -> Result<Vec<SpecStep>, String> {
         let n = seqs.len();
@@ -563,6 +796,15 @@ impl Engine {
         let replay = spec_replay();
         if !replay && n > 1 {
             return Err("a multi-sequence verify needs the stateful replay (TENYAK_SPEC_REPLAY)".into());
+        }
+        for q in seqs {
+            let m_j = q.drafts.len() + 1;
+            if m_j > crate::dspark::SWA_RING_SLACK {
+                return Err(format!(
+                    "inkling2 verify: sequence row count {m_j} exceeds SWA_RING_SLACK ({})",
+                    crate::dspark::SWA_RING_SLACK
+                ));
+            }
         }
         let t: usize = seqs.iter().map(|q| q.drafts.len() + 1).sum();
         let lr = self.logits_rows();

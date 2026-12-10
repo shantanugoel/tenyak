@@ -346,6 +346,7 @@ fn main() {
     };
     let eng = Engine::new(dir, budget, 4, max_len, SPEC_MAX_ROWS).expect("engine");
     let has_head = eng.mtp().is_some();
+    let has_dspark = eng.drafter_caps().name == "dspark";
     let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg, m };
     let mut fails = 0usize;
     let mut fail = |msg: String| {
@@ -511,6 +512,9 @@ fn main() {
     if has_head {
         runs.push(("MTP k=1".into(), 1));
         runs.push(("MTP k=3".into(), 3));
+    }
+    if has_dspark {
+        runs.push(("DSpark".into(), 1));
     }
     let check_spec = |name: &str, ctx: &mut Ctx, k: usize, fail: &mut dyn FnMut(String)| {
         let s4 = ctx.group(&prompt, 4, m, true, k, true, none, &[]);

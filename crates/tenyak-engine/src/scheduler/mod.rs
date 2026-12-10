@@ -571,7 +571,7 @@ impl Scheduler {
         let id = self.next_id;
         let mut runs: VecDeque<(usize, usize)> = VecDeque::new();
         if !images.is_empty() {
-            if self.engine.vision().is_none() {
+            if !self.engine.has_vision() {
                 return Err(
                     "a request carries images but the engine has no vision tower: \
                      call Engine::enable_vision before submitting"

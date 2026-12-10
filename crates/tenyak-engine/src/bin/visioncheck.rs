@@ -53,10 +53,14 @@
 use std::path::Path;
 use std::time::Instant;
 
-use tenyak_cuda::Stream;
+use tenyak_cuda::{bf16_to_f32, DeviceBuf, Stream};
+use tenyak_engine::forward::ImageInput;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::vision::{Grid, VisionTower};
-use tenyak_model::{Config, ModelStore};
+use tenyak_engine::vision_inkling2::Inkling2VisionTower;
+use tenyak_model::{
+    Config, ModelArch, ModelConfig, ModelStore, StoreOptions, StorePolicy, VisionArchConfig,
+};
 
 /// Largest elementwise disagreement between two equally shaped tensors.
 fn spread(a: &[f32], b: &[f32]) -> f32 {
@@ -197,8 +201,166 @@ impl Stage {
     }
 }
 
+fn read_f32_bin(path: &Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert_eq!(bytes.len() % 4, 0, "bad f32 len in {}", path.display());
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+fn read_i64_bin(path: &Path) -> Vec<i64> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert_eq!(bytes.len() % 8, 0, "bad i64 len in {}", path.display());
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_le_bytes(*c))
+        .collect()
+}
+
+fn compare_vision_metrics(got: &[f32], want: &[f32]) -> (f64, f64, f32) {
+    assert_eq!(got.len(), want.len());
+    let mut dot = 0.0f64;
+    let mut norm_g = 0.0f64;
+    let mut norm_w = 0.0f64;
+    let mut diff_sq = 0.0f64;
+    let mut max_abs = 0.0f32;
+    for (&g, &w) in got.iter().zip(want.iter()) {
+        let gf = g as f64;
+        let wf = w as f64;
+        dot += gf * wf;
+        norm_g += gf * gf;
+        norm_w += wf * wf;
+        let d = gf - wf;
+        diff_sq += d * d;
+        max_abs = max_abs.max((g - w).abs());
+    }
+    let cos = dot / (norm_g.sqrt() * norm_w.sqrt());
+    let rel_l2 = diff_sq.sqrt() / norm_w.sqrt();
+    (cos, rel_l2, max_abs)
+}
+
+fn run_inkling2_vision(model_cfg: &ModelConfig, args: &Args) {
+    let model_dir = Path::new(&args.model_dir);
+    let golden_dir = Path::new(&args.golden_dir);
+    let vcfg = match &model_cfg.vision {
+        Some(VisionArchConfig::Inkling2(v)) => v.clone(),
+        other => panic!("expected Inkling2 vision_config, got {other:?}"),
+    };
+
+    let t_store = Instant::now();
+    let policy = StorePolicy::from_config(model_cfg, false);
+    let store = std::sync::Arc::new(if args.full_store {
+        ModelStore::open_with_policy(model_dir, policy, StoreOptions { include_mtp: false })
+            .expect("store")
+    } else {
+        ModelStore::open_prefixed_with_policy(
+            model_dir,
+            "model.visual.",
+            policy,
+            StoreOptions { include_mtp: false },
+        )
+        .expect("store")
+    });
+    let t_store = t_store.elapsed();
+    let stream = Stream::new().expect("stream");
+    println!(
+        "store: {} shards mapped, {} tensors indexed, {:.2} GiB (store open {:.1} ms)",
+        store.shards.len(),
+        store.infos.len(),
+        store.total_bytes() as f64 / (1u64 << 30) as f64,
+        t_store.as_secs_f64() * 1e3
+    );
+
+    let pv_bin = golden_dir.join("pixel_values.bin");
+    let grid_bin = golden_dir.join("image_grid_thw.bin");
+    let out_bin = golden_dir.join("vision_out.bin");
+    let (pixel_values, grid_raw, want) = if pv_bin.exists() && grid_bin.exists() && out_bin.exists() {
+        (read_f32_bin(&pv_bin), read_i64_bin(&grid_bin), read_f32_bin(&out_bin))
+    } else {
+        let g = Golden::open(&golden_dir.join("forward.safetensors"))
+            .expect("open forward.safetensors or *.bin in golden_dir");
+        (
+            g.f32s("pixel_values").expect("pixel_values"),
+            g.ints("image_grid_thw").expect("image_grid_thw"),
+            g.f32s("vision_out").expect("vision_out"),
+        )
+    };
+    assert_eq!(grid_raw.len(), 3, "expected single image grid [1, rows, cols]");
+    let grid: Grid = [grid_raw[0] as u32, grid_raw[1] as u32, grid_raw[2] as u32];
+    let n_tokens = (grid[0] * grid[1] * grid[2]) as usize;
+
+    println!(
+        "inkling2 vision tower: {} blocks, hidden {}, heads {}, patch {}, merge {}, grid {:?} -> {} tokens",
+        vcfg.num_hidden_layers,
+        vcfg.hidden_size,
+        vcfg.num_attention_heads,
+        vcfg.native_patch_size,
+        vcfg.adapter_merge_size,
+        grid,
+        n_tokens
+    );
+
+    let t_load = Instant::now();
+    let mut tower = Inkling2VisionTower::load(store, &vcfg, n_tokens).expect("load inkling2 vision");
+    let images = vec![ImageInput { pixel_values, grid }];
+    let got = tower.encode(&stream, &images).expect("encode");
+    println!("encode complete in {:.1} ms", t_load.elapsed().as_secs_f64() * 1e3);
+
+    let (cos, rel_l2, max_abs) = compare_vision_metrics(&got, &want);
+    println!("vision_out vs oracle: cos={cos:.6}, rel_l2={rel_l2:.6}, max_abs_diff={max_abs:.6}");
+
+    let mut ok = cos > 0.999 && rel_l2 < 0.03;
+    if !ok {
+        println!("FAIL: vision_out outside bounds (cos > 0.999, rel_l2 < 0.03)");
+    }
+
+    let mut dev_out =
+        DeviceBuf::new(n_tokens * tower.text_hidden_size() * 2).expect("alloc dev_out");
+    let written = tower
+        .encode_into(&stream, &images, &mut dev_out)
+        .expect("encode_into");
+    assert_eq!(written, n_tokens);
+    let mut bits = vec![0u16; n_tokens * tower.text_hidden_size()];
+    dev_out.copy_to_host(&mut bits).expect("copy dev_out");
+    let got_into: Vec<f32> = bits.into_iter().map(bf16_to_f32).collect();
+    if got_into != got {
+        println!("FAIL: encode_into differs from encode");
+        ok = false;
+    }
+
+    if args.neg_control {
+        tower.set_wrong_act_for_test(true);
+        let bad = tower.encode(&stream, &images).expect("encode wrong act");
+        let (bad_cos, bad_rel_l2, bad_max_abs) = compare_vision_metrics(&bad, &want);
+        let caught = bad_rel_l2 > 0.1 || bad_cos < 0.99;
+        println!(
+            "NEGATIVE CONTROL (SiLU instead of GELU): cos={bad_cos:.6}, rel_l2={bad_rel_l2:.6}, max_abs_diff={bad_max_abs:.6} -> {}",
+            if caught { "CAUGHT (ok)" } else { "MISSED (FAIL)" }
+        );
+        ok &= caught;
+    }
+
+    if ok {
+        println!("visioncheck (inkling2): PASS");
+    } else {
+        println!("visioncheck (inkling2): FAIL");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let args = parse_args();
+    let mcfg = ModelConfig::from_dir(Path::new(&args.model_dir)).expect("model config");
+    if mcfg.common.arch == ModelArch::Inkling2Loop {
+        run_inkling2_vision(&mcfg, &args);
+        return;
+    }
 
     let t_cfg = Instant::now();
     let cfg = Config::load(Path::new(&args.model_dir)).expect("config");

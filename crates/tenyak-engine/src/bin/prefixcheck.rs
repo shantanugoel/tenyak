@@ -585,6 +585,8 @@ fn main() {
     // (the tiny model's vision config is not one the engine's tower supports)
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
     let has_head = eng.mtp().is_some();
+    let has_dspark = eng.drafter_caps().name == "dspark";
+    let has_spec = has_head || has_dspark;
     let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg: pcfg.clone(), image_token, sampled: false };
     let mut fails = 0usize;
     let mut fail = |msg: String| {
@@ -729,11 +731,22 @@ fn main() {
     if has_vision {
         let mut sc = ctx.sched(0, Fault::None);
         let tok = image_token.unwrap() as u32;
-        let grid = [1u32, 8, 8];
-        let n_img = (grid[1] * grid[2] / 4) as usize;
+        let (grid, n_img, pv_elems) = match &cfg.vision {
+            Some(tenyak_model::VisionArchConfig::Inkling2(v)) => {
+                let g = [1u32, 4, 4];
+                let n = (g[0] * g[1] * g[2]) as usize;
+                let eff = v.native_patch_size * v.adapter_merge_size;
+                (g, n, n * eff * eff * v.num_channels)
+            }
+            _ => {
+                let g = [1u32, 8, 8];
+                let n = (g[1] * g[2] / 4) as usize;
+                (g, n, (g[1] * g[2]) as usize * 1536)
+            }
+        };
         let image = |seed: u64| -> ImageInput {
             let mut s = seed;
-            let pv = (0..(grid[1] * grid[2]) as usize * 1536)
+            let pv = (0..pv_elems)
                 .map(|_| {
                     s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                     ((s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
@@ -787,7 +800,7 @@ fn main() {
         users: (0..4).map(|i| if tiny { text(20 + i, 20) } else { text(20 + i, 300) }).collect(),
         m,
     };
-    let k_head = if has_head { 1 } else { 0 };
+    let k_head = if has_spec { 1 } else { 0 };
     {
         let (r1, r2, d2) = shared_system(&mut ctx, &sh, k_head, Fault::None);
         let a = &r2.adm;
@@ -1218,7 +1231,7 @@ fn main() {
         let hits: Vec<&Step> = steps.iter().filter(|s| s.adm.source.is_some()).collect();
         let lost = hits.iter().filter(|s| !s.adm.head).count();
         let stale = hits.iter().filter(|s| s.adm.head_stale).count();
-        if !name.starts_with("DFlash") {
+        if !name.starts_with("DFlash") && !name.starts_with("DSpark") {
             println!("{name}: {} hits, MTP head in step after {} ({stale} with a stale row)", hits.len(), hits.len() - lost);
             if lost > 0 {
                 fail(format!("{name}: {lost} hits lost the MTP head"));
@@ -1242,6 +1255,11 @@ fn main() {
     };
     for (name, k, sampled) in &spec_runs {
         check_spec(name, &mut ctx, *k, *sampled, &mut fail);
+    }
+    if has_dspark {
+        check_spec("DSpark", &mut ctx, 1, false, &mut fail);
+        busy_copy_check(&mut ctx, &sh, 1, "DSpark", &mut fail);
+        check_spec("DSpark sampled", &mut ctx, 1, true, &mut fail);
     }
     if let Ok(df) = std::env::var("TENYAK_DFLASH") {
         let mut e = ctx.eng.take().unwrap();
@@ -1491,7 +1509,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     let pcfg2 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 4 * BLOCK, ..PrefixConfig::default() };
     let eng2 = Engine::new(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS).expect("engine");
     let mut sc = Scheduler::new(eng2, 256, 256).expect("scheduler");
-    if sc.engine().mtp().is_some() {
+    if sc.engine().drafter_caps().max_k > 0 {
         sc.set_speculative(1);
     }
     sc.enable_prefix_cache(pcfg2).expect("prefix cache");
@@ -1557,7 +1575,7 @@ fn run_faults(dir: &Path, vocab: usize) {
     let pcfg3 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 2 * BLOCK, ..PrefixConfig::default() };
     let eng3 = Engine::new(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS).expect("engine");
     let mut sc = Scheduler::new(eng3, 256, 256).expect("scheduler");
-    if sc.engine().mtp().is_some() {
+    if sc.engine().drafter_caps().max_k > 0 {
         sc.set_speculative(1);
     }
     sc.enable_prefix_cache(pcfg3).expect("prefix cache");

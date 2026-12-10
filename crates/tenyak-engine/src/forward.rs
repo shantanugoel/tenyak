@@ -226,12 +226,14 @@ impl Engine {
                 &model_cfg,
                 &store,
                 &stream,
+                lt.clone(),
                 max_tokens,
                 slots,
                 max_len,
                 logits_rows,
                 kv_cache,
                 kv_dtype,
+                include_mtp,
             )?)),
         };
 
@@ -476,11 +478,18 @@ impl Engine {
         }
     }
 
+    pub(crate) fn split_inkling2_mut(&mut self) -> (&mut Runtime, &mut Inkling2Runner) {
+        match &mut self.runner {
+            ModelRunner::Inkling2(i) => (&mut self.rt, i),
+            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
+        }
+    }
+
     /// Build the vision tower for this checkpoint.
     pub fn enable_vision(&mut self, max_patches: usize) -> Result<(), String> {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.enable_vision(&mut self.rt, max_patches),
-            ModelRunner::Inkling2(_) => Err("Inkling2 vision tower is not wired yet".into()),
+            ModelRunner::Inkling2(i) => i.enable_vision(&mut self.rt, max_patches),
         }
     }
 
@@ -609,6 +618,9 @@ impl Engine {
                 }
                 ModelRunner::Inkling2(i) => {
                     i.state.reset_slot(slot)?;
+                    if let Some(ds) = i.dspark.as_mut() {
+                        ds.reset_slot(slot, true)?;
+                    }
                 }
             }
             Ok(())
@@ -666,8 +678,20 @@ impl Engine {
             ModelRunner::Inkling2(i) => {
                 i.state.claim_slot(slot, reset == SlotReset::Keep)?;
                 let res: Result<(), String> = match reset {
-                    SlotReset::All => i.state.reset_slot(slot),
-                    SlotReset::State => i.state.reset_slot_state(slot),
+                    SlotReset::All => (|| {
+                        i.state.reset_slot(slot)?;
+                        if let Some(ds) = i.dspark.as_mut() {
+                            ds.reset_slot(slot, true)?;
+                        }
+                        Ok(())
+                    })(),
+                    SlotReset::State => (|| {
+                        i.state.reset_slot_state(slot)?;
+                        if let Some(ds) = i.dspark.as_mut() {
+                            ds.reset_slot(slot, false)?;
+                        }
+                        Ok(())
+                    })(),
                     SlotReset::Keep => return Ok(()),
                 };
                 if let Err(e) = res {

@@ -2,6 +2,7 @@
 //! model architectures (Qwen4-35B-A3B, Inkling-2).
 
 pub mod dflash;
+pub mod dspark;
 pub mod forward;
 pub mod mtp;
 pub mod pick;
@@ -22,6 +23,7 @@ pub mod scheduler;
 pub mod spec;
 pub mod state;
 pub mod vision;
+pub mod vision_inkling2;
 pub mod weights;
 pub mod workspace;
 

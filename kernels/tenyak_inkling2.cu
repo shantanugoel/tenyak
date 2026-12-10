@@ -1887,6 +1887,25 @@ __global__ void k_add_bf16_to_f32(const bf16 *__restrict__ src, float *__restric
     if (i < n) dst[i] += to_f(src[i]);
 }
 
+__global__ void k_sconv_rollback(const float *__restrict__ pre_state_f32,
+                                 const bf16 *__restrict__ hist_in_bf16,
+                                 float *__restrict__ state_out_f32, int C, int row_off,
+                                 int committed, int state_len) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    for (int j = 0; j < state_len; ++j) {
+        const int idx = committed + j;
+        float v;
+        if (idx < state_len) {
+            v = pre_state_f32[(size_t)idx * C + c];
+        } else {
+            const int src_row = row_off + idx - state_len;
+            v = to_f(hist_in_bf16[(size_t)src_row * C + c]);
+        }
+        state_out_f32[(size_t)j * C + c] = v;
+    }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2226,5 +2245,17 @@ extern "C" int ty_inkling_add_bf16_to_f32(const void *src, float *dst, size_t n,
     const int threads = 256;
     TY_CHECK(launch_pdl(k_add_bf16_to_f32, dim3((unsigned int)((n + threads - 1) / threads)),
                         dim3(threads), 0, (cudaStream_t)stream, (const bf16 *)src, dst, n));
+    return 0;
+}
+
+extern "C" int ty_inkling_sconv_rollback(const float *pre_state_f32, const void *hist_in_bf16,
+                                         float *state_out_f32, int c, int row_off, int committed,
+                                         int state_len, void *stream) {
+    if (c <= 0 || state_len <= 0 || row_off < 0 || committed < 0) return -1;
+    const int threads = 128;
+    const int blocks = (c + threads - 1) / threads;
+    k_sconv_rollback<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        pre_state_f32, (const bf16 *)hist_in_bf16, state_out_f32, c, row_off, committed, state_len);
+    TY_CHECK(cudaGetLastError());
     return 0;
 }

@@ -3,19 +3,22 @@
 
 use std::os::raw::c_void;
 use std::os::unix::ffi::OsStrExt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use tenyak_cuda::kernels::KvDtype;
-use tenyak_cuda::{f32_to_bf16, inkling2, inkling2_mma, ops, DeviceBuf, Stream};
+use tenyak_cuda::{f32_to_bf16, inkling2, inkling2_mma, ops, DeviceBuf, Lt, Stream};
 use tenyak_model::safetensors::Dtype;
 use tenyak_model::{
     Inkling2QuantConfig, Inkling2TextConfig, ModelArch, ModelConfig, ModelStore, QuantFormat,
-    QuantScheme, TensorId, WeightMatrix,
+    QuantScheme, TensorId, VisionArchConfig, WeightMatrix,
 };
 
+use crate::dspark::DsparkDrafter;
 use crate::prefixdisk::Sha256;
 use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, Runtime, EXTRA_LOGITS_ROWS};
 use crate::state::{copy_device_to_device, reset_poison, KvBank, Layered};
+use crate::vision_inkling2::Inkling2VisionTower;
 use crate::forward::Engine;
 
 const ATTN_DEC_MAX_SPLITS: usize = 8;
@@ -979,11 +982,79 @@ pub(crate) struct Inkling2ExtraLogits {
     pub host: Vec<f32>,
 }
 
+pub(crate) struct VerifySconvRec {
+    pub buf: DeviceBuf,
+    pub cap_rows: usize,
+    pub snap_buf: DeviceBuf,
+    pub snap_slots: usize,
+    pub k_off: Vec<usize>,
+    pub v_off: Vec<usize>,
+    pub attn_off: Vec<usize>,
+    pub mlp_off: Vec<usize>,
+}
+
+impl VerifySconvRec {
+    fn new(
+        cfg: &Inkling2TextConfig,
+        visits: &[(usize, usize, usize)],
+        cap_rows: usize,
+        snap_slots: usize,
+        sconv_snap_bytes: usize,
+    ) -> Result<Self, String> {
+        let cap = cap_rows.max(1);
+        let snap_slots = snap_slots.max(1);
+        let h = cfg.hidden_size;
+        let mut k_off = Vec::with_capacity(visits.len());
+        let mut v_off = Vec::with_capacity(visits.len());
+        let mut attn_off = Vec::with_capacity(visits.len());
+        let mut mlp_off = Vec::with_capacity(visits.len());
+        let mut off = 0usize;
+        for &(_, phys, _) in visits {
+            let kv_dim = if cfg.is_global_layer(phys) {
+                cfg.num_key_value_heads * cfg.head_dim
+            } else {
+                cfg.swa_num_key_value_heads * cfg.swa_head_dim
+            };
+            k_off.push(off);
+            off += cap * kv_dim * 2;
+            v_off.push(off);
+            off += cap * kv_dim * 2;
+            attn_off.push(off);
+            off += cap * h * 2;
+            mlp_off.push(off);
+            off += cap * h * 2;
+        }
+        let buf = DeviceBuf::new(off.max(256))
+            .map_err(|e| format!("inkling2 verify_sconv alloc ({off} bytes): {e}"))?;
+        let snap_bytes = (snap_slots * sconv_snap_bytes).max(256);
+        let snap_buf = DeviceBuf::new(snap_bytes)
+            .map_err(|e| format!("inkling2 verify_sconv snap alloc ({snap_bytes} bytes): {e}"))?;
+        Ok(Self {
+            buf,
+            cap_rows: cap,
+            snap_buf,
+            snap_slots,
+            k_off,
+            v_off,
+            attn_off,
+            mlp_off,
+        })
+    }
+
+    fn ptr(&self, off: usize) -> *mut c_void {
+        unsafe { (self.buf.as_ptr() as *mut u8).add(off) as *mut c_void }
+    }
+}
+
 pub struct Inkling2Runner {
     pub cfg: Inkling2TextConfig,
     pub w: Inkling2Weights,
     pub ws: Inkling2Workspace,
     pub state: Inkling2StatePool,
+    pub vision: Option<Inkling2VisionTower>,
+    vision_out: Option<DeviceBuf>,
+    pub dspark: Option<DsparkDrafter>,
+    pub(crate) verify_sconv: Option<VerifySconvRec>,
     pub(crate) visits: Vec<(usize, usize, usize)>,
     pub(crate) num_pre_loop_blocks: usize,
     pub(crate) image_token_id: Option<u64>,
@@ -998,12 +1069,14 @@ impl Inkling2Runner {
         model_cfg: &ModelConfig,
         store: &Arc<ModelStore>,
         stream: &Stream,
+        lt: Rc<Lt>,
         max_tokens: usize,
         slots: usize,
         max_len: usize,
         logits_rows: usize,
         kv_cache: Option<usize>,
         kv_dtype: KvDtype,
+        include_mtp: bool,
     ) -> Result<Self, String> {
         let cfg = model_cfg
             .as_inkling2()
@@ -1059,10 +1132,37 @@ impl Inkling2Runner {
         let paged = kv_cache.is_some();
         let state = Inkling2StatePool::build(&cfg, slots, max_len, paged, kv_dtype)?;
         let ws = Inkling2Workspace::new(&cfg, max_tokens, logits_rows, num_pre_loop_blocks)?;
+        let dspark = if include_mtp {
+            if let Some(mtp_cfg) = model_cfg.mtp.as_ref() {
+                if store.index.contains_key("mtp.fuse_weight") {
+                    Some(DsparkDrafter::load_with_lt(
+                        Arc::clone(store),
+                        &cfg,
+                        mtp_cfg,
+                        slots,
+                        state.max_len,
+                        max_tokens,
+                        paged,
+                        stream,
+                        lt,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
-            let claimed = state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + margin;
+            let ds_bytes = dspark.as_ref().map_or(0, |d| {
+                d.state_device_bytes() + d.ws_device_bytes() + d.weight_device_bytes()
+            });
+            let claimed =
+                state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + ds_bytes + margin;
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);
         }
@@ -1074,6 +1174,10 @@ impl Inkling2Runner {
             w,
             ws,
             state,
+            vision: None,
+            vision_out: None,
+            dspark,
+            verify_sconv: None,
             visits,
             num_pre_loop_blocks,
             image_token_id: model_cfg.image_token_id,
@@ -1084,6 +1188,37 @@ impl Inkling2Runner {
                 .unwrap_or(usize::MAX),
             extra_logits: None,
         })
+    }
+
+    pub fn enable_vision(&mut self, rt: &mut Runtime, max_patches: usize) -> Result<(), String> {
+        if max_patches == 0 {
+            return Err("enable_vision: max_patches must be > 0".into());
+        }
+        let vcfg = match &rt.model_cfg.vision {
+            Some(VisionArchConfig::Inkling2(v)) => v.clone(),
+            _ => return Err("the checkpoint has no Inkling2 vision_config".into()),
+        };
+        if vcfg.text_hidden_size != self.cfg.hidden_size {
+            return Err(format!(
+                "vision text_hidden_size {} != text hidden_size {}",
+                vcfg.text_hidden_size, self.cfg.hidden_size
+            ));
+        }
+        let merge = vcfg.adapter_merge_size.max(1);
+        let max_tokens = max_patches.div_ceil(merge * merge).max(1);
+        let tower = Inkling2VisionTower::load_with_lt(
+            Arc::clone(&rt.store),
+            &vcfg,
+            max_tokens,
+            rt.lt.clone(),
+        )?;
+        let out_bytes = max_tokens * self.cfg.hidden_size * 2;
+        let vision_out = DeviceBuf::new(out_bytes.max(256))
+            .map_err(|e| format!("inkling2 vision_out alloc: {e}"))?;
+        self.vision = Some(tower);
+        self.vision_out = Some(vision_out);
+        rt.graphs.clear();
+        Ok(())
     }
 
     /// Decode cost model in milliseconds for a `t`-row step, calibrated for
@@ -1212,15 +1347,41 @@ impl Inkling2Runner {
             }
         }
 
+        match (&self.dspark, rt.model_cfg.mtp.as_ref()) {
+            (Some(_), Some(mtp)) => {
+                h.update_u64(1);
+                h.update_u64(mtp.num_hidden_layers as u64);
+                h.update_u64(mtp.block_size as u64);
+                h.update_u64(mtp.markov_rank as u64);
+                h.update_u64(mtp.target_layer_ids.len() as u64);
+                for &id in &mtp.target_layer_ids {
+                    h.update_u64(id as u64);
+                }
+                h.update_u64(mtp.local_layer_ids.len() as u64);
+                for &id in &mtp.local_layer_ids {
+                    h.update_u64(id as u64);
+                }
+            }
+            _ => h.update_u64(0),
+        }
+
         h.finish()
     }
 
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
-        self.state.prefix_pieces(slot)
+        let mut v = self.state.prefix_pieces(slot);
+        if let Some(ds) = &self.dspark {
+            v.extend(ds.prefix_pieces(slot));
+        }
+        v
     }
 
     pub fn prefix_kv_token_bytes(&self) -> usize {
-        self.state.num_global_visits * 2 * self.state.global_kv.kv_row
+        let mut per = self.state.num_global_visits * 2 * self.state.global_kv.kv_row;
+        if let Some(fk) = self.dspark.as_ref().and_then(|d| d.full_kv()) {
+            per += fk.layers * 2 * fk.kv_row;
+        }
+        per
     }
 
     pub(crate) fn prefix_store_ranges(
@@ -1229,11 +1390,176 @@ impl Inkling2Runner {
         r: usize,
     ) -> Vec<(*mut c_void, usize, crate::prefixstore::Part)> {
         use crate::prefixstore::Part;
-        self.state
+        let mut v: Vec<(*mut c_void, usize, Part)> = self
+            .state
             .positional_ranges(slot, r)
             .into_iter()
             .map(|(p, n)| (p, n, Part::Kv))
-            .collect()
+            .collect();
+        if let Some(fk) = self.dspark.as_ref().and_then(|d| d.full_kv()) {
+            v.extend(
+                fk.positional(slot, r, true, false)
+                    .into_iter()
+                    .map(|(p, n)| (p, n, Part::Kv)),
+            );
+        }
+        v
+    }
+
+    pub(crate) fn ensure_verify_sconv(
+        &mut self,
+        rt: &mut Runtime,
+        rows: usize,
+        slots: usize,
+    ) -> Result<(), String> {
+        let sconv_snap_bytes = self.sconv_snapshot_bytes();
+        let need_slots = slots.max(1);
+        if self.verify_sconv.as_ref().is_none_or(|r| r.cap_rows < rows) {
+            let cap = rows.max(crate::scheduler::SPEC_MAX_ROWS);
+            let prev_slots = self.verify_sconv.as_ref().map_or(1, |r| r.snap_slots);
+            let snap_slots = need_slots.max(prev_slots);
+            rt.graphs.retain(|k, _| !k.rec);
+            rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            self.verify_sconv = Some(VerifySconvRec::new(
+                &self.cfg,
+                &self.visits,
+                cap,
+                snap_slots,
+                sconv_snap_bytes,
+            )?);
+        } else if let Some(rec) = self.verify_sconv.as_mut() {
+            if rec.snap_slots < need_slots {
+                rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+                let snap_bytes = (need_slots * sconv_snap_bytes).max(256);
+                rec.snap_buf = DeviceBuf::new(snap_bytes).map_err(|e| {
+                    format!("inkling2 verify_sconv snap alloc ({snap_bytes} bytes): {e}")
+                })?;
+                rec.snap_slots = need_slots;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sconv_snapshot_bytes(&self) -> usize {
+        self.state.global_k_sconv.layers * self.state.global_k_sconv.per
+            + self.state.global_v_sconv.layers * self.state.global_v_sconv.per
+            + self.state.swa_k_sconv.layers * self.state.swa_k_sconv.per
+            + self.state.swa_v_sconv.layers * self.state.swa_v_sconv.per
+            + self.state.attn_sconv.layers * self.state.attn_sconv.per
+            + self.state.mlp_sconv.layers * self.state.mlp_sconv.per
+    }
+
+    pub(crate) fn snapshot_sconv_at(
+        &self,
+        slot: usize,
+        stream: &Stream,
+        buf: &DeviceBuf,
+        off: usize,
+    ) -> Result<(), String> {
+        let need = self.sconv_snapshot_bytes();
+        if buf.bytes() < off + need {
+            return Err(format!(
+                "sconv snapshot of {need} bytes at {off} does not fit {}",
+                buf.bytes()
+            ));
+        }
+        let mut at = off;
+        for (v, _) in self.visits.iter().enumerate() {
+            let (ks, vs) = match self.state.visit_kv[v] {
+                VisitKv::Global(g_idx) => (
+                    (self.state.global_k_sconv.at(g_idx, slot), self.state.global_k_sconv.per),
+                    (self.state.global_v_sconv.at(g_idx, slot), self.state.global_v_sconv.per),
+                ),
+                VisitKv::Swa(s_idx) => (
+                    (self.state.swa_k_sconv.at(s_idx, slot), self.state.swa_k_sconv.per),
+                    (self.state.swa_v_sconv.at(s_idx, slot), self.state.swa_v_sconv.per),
+                ),
+            };
+            let attn = (self.state.attn_sconv.at(v, slot), self.state.attn_sconv.per);
+            let mlp = (self.state.mlp_sconv.at(v, slot), self.state.mlp_sconv.per);
+            for (src, n) in [ks, vs, attn, mlp] {
+                copy_device_to_device(stream, unsafe { buf.as_ptr().add(at) }, src, n)?;
+                at += n;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback_sconv(
+        &self,
+        slot: usize,
+        stream: &Stream,
+        pre_buf: &DeviceBuf,
+        pre_off: usize,
+        row_off: usize,
+        committed: usize,
+    ) -> Result<(), String> {
+        let rec = self
+            .verify_sconv
+            .as_ref()
+            .ok_or("rollback_sconv: missing verify_sconv record")?;
+        let need = self.sconv_snapshot_bytes();
+        if pre_buf.bytes() < pre_off + need {
+            return Err(format!(
+                "rollback_sconv: snapshot buffer {} too small for {pre_off} + {need}",
+                pre_buf.bytes()
+            ));
+        }
+        let state_len = self.cfg.sconv_kernel_size.saturating_sub(1);
+        let h = self.cfg.hidden_size;
+        let glob_c = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let swa_c = self.cfg.swa_num_key_value_heads * self.cfg.swa_head_dim;
+        let mut at = pre_off;
+        for (v, _) in self.visits.iter().enumerate() {
+            let (kc, ks, k_per, vs, v_per) = match self.state.visit_kv[v] {
+                VisitKv::Global(g_idx) => (
+                    glob_c,
+                    self.state.global_k_sconv.at(g_idx, slot),
+                    self.state.global_k_sconv.per,
+                    self.state.global_v_sconv.at(g_idx, slot),
+                    self.state.global_v_sconv.per,
+                ),
+                VisitKv::Swa(s_idx) => (
+                    swa_c,
+                    self.state.swa_k_sconv.at(s_idx, slot),
+                    self.state.swa_k_sconv.per,
+                    self.state.swa_v_sconv.at(s_idx, slot),
+                    self.state.swa_v_sconv.per,
+                ),
+            };
+            let steps = [
+                (ks, k_per, kc, rec.k_off[v]),
+                (vs, v_per, kc, rec.v_off[v]),
+                (
+                    self.state.attn_sconv.at(v, slot),
+                    self.state.attn_sconv.per,
+                    h,
+                    rec.attn_off[v],
+                ),
+                (
+                    self.state.mlp_sconv.at(v, slot),
+                    self.state.mlp_sconv.per,
+                    h,
+                    rec.mlp_off[v],
+                ),
+            ];
+            for (dst_state, per, c, hist_off) in steps {
+                let pre_ptr = unsafe { (pre_buf.as_ptr() as *const u8).add(at) } as *const f32;
+                inkling2::sconv_rollback(
+                    stream,
+                    pre_ptr,
+                    rec.ptr(hist_off) as *const c_void,
+                    dst_state as *mut f32,
+                    c,
+                    row_off,
+                    committed,
+                    state_len,
+                )
+                .map_err(|e| format!("v{v} sconv_rollback: cuda {e}"))?;
+                at += per;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn forward_impl_inner(
@@ -1244,9 +1570,62 @@ impl Inkling2Runner {
         rows: &[usize],
         images: &[ImageInput],
     ) -> Result<Vec<f32>, String> {
-        if !images.is_empty() {
-            return Err("Inkling2 vision input is not wired yet".into());
-        }
+        let img_positions: Vec<usize> = if !images.is_empty() {
+            if self.vision.is_none() {
+                return Err("forward called with images but enable_vision() was never called".into());
+            }
+            let image_token_id = self
+                .image_token_id
+                .ok_or("the checkpoint has no image_token_id")? as u32;
+            let positions: Vec<usize> = tokens
+                .iter()
+                .enumerate()
+                .filter(|&(_, &tok)| tok == image_token_id)
+                .map(|(i, _)| i)
+                .collect();
+            let total_img_tokens: usize = images
+                .iter()
+                .map(|img| img.grid[0] as usize * img.grid[1] as usize * img.grid[2] as usize)
+                .sum();
+            if positions.len() != total_img_tokens {
+                return Err(format!(
+                    "the prompt carries {} image placeholder tokens but the images produce {total_img_tokens} merged tokens",
+                    positions.len()
+                ));
+            }
+            let h = self.cfg.hidden_size;
+            let need = total_img_tokens.max(1) * h * 2;
+            if self.vision_out.as_ref().is_none_or(|b| b.bytes() < need) {
+                self.vision_out = Some(
+                    DeviceBuf::new(need.max(256))
+                        .map_err(|e| format!("inkling2 vision_out alloc: {e}"))?,
+                );
+            }
+            let vision = self.vision.as_mut().expect("checked above");
+            let vision_out = self.vision_out.as_mut().expect("allocated above");
+            if total_img_tokens <= vision.max_tokens() {
+                let written = vision.encode_into(&rt.stream, images, vision_out)?;
+                debug_assert_eq!(written, total_img_tokens);
+            } else {
+                let mut cursor = 0usize;
+                for img in images {
+                    let dst = unsafe { (vision_out.as_ptr() as *mut u8).add(cursor * h * 2) }
+                        as *mut c_void;
+                    let cap_tokens = total_img_tokens - cursor;
+                    let written = vision.encode_into_ptr(
+                        &rt.stream,
+                        std::slice::from_ref(img),
+                        dst,
+                        cap_tokens,
+                    )?;
+                    cursor += written;
+                }
+                debug_assert_eq!(cursor, total_img_tokens);
+            }
+            positions
+        } else {
+            Vec::new()
+        };
         let t = tokens.len();
         if t == 0 {
             return Err("empty token list".into());
@@ -1271,9 +1650,14 @@ impl Inkling2Runner {
             }
         }
         if self.state.paged {
+            let full_kv = self.dspark.as_ref().and_then(|d| d.full_kv());
+            let banks: Vec<&KvBank> = match full_kv {
+                Some(fk) => vec![&self.state.global_kv, fk],
+                None => vec![&self.state.global_kv],
+            };
             for g in &groups {
                 rt.kv_ensure_banks(
-                    &[&self.state.global_kv],
+                    &banks,
                     self.state.slots,
                     true,
                     g.slot,
@@ -1324,7 +1708,8 @@ impl Inkling2Runner {
             rec: rt.recording,
             mrope: false,
         };
-        let graphable = rt.graph_max_t > 0
+        let graphable = images.is_empty()
+            && rt.graph_max_t > 0
             && t <= rt.graph_max_t
             && !rt.capture
             && !rt.trace
@@ -1342,7 +1727,7 @@ impl Inkling2Runner {
                 && rt.store.all_resident()
             {
                 rt.stream.begin_capture().map_err(|e| format!("graph begin: {e}"))?;
-                let r = self.device_pass(rt, t, nrows);
+                let r = self.device_pass(rt, t, nrows, &img_positions);
                 match (r, rt.stream.end_capture()) {
                     (Ok(_), Ok(g)) => {
                         if rt.graphs.len() >= 64 {
@@ -1368,10 +1753,15 @@ impl Inkling2Runner {
                 *rt.graph_seen.entry(key.clone()).or_insert(0) += 1;
             }
         }
-        if !done && self.device_pass(rt, t, nrows)? {
+        if !done && self.device_pass(rt, t, nrows, &img_positions)? {
             return Ok(Vec::new());
         }
         if self.state.paged && !done {
+            let full_kv = self.dspark.as_ref().and_then(|d| d.full_kv());
+            let banks: Vec<&KvBank> = match full_kv {
+                Some(fk) => vec![&self.state.global_kv, fk],
+                None => vec![&self.state.global_kv],
+            };
             let ends: Vec<(usize, usize)> = groups
                 .iter()
                 .map(|g| (g.slot, self.state.seq_len[g.slot] + g.len))
@@ -1379,13 +1769,28 @@ impl Inkling2Runner {
             for (slot, end) in ends {
                 let len = end - self.state.seq_len[slot];
                 rt.kv_map_ahead_banks(
-                    &[&self.state.global_kv],
+                    &banks,
                     self.state.slots,
                     self.state.max_len,
                     true,
                     slot,
                     end,
                     len,
+                )?;
+            }
+        }
+        if !rt.recording {
+            if let Some(ds) = self.dspark.as_mut() {
+                let last_row_per_seq: Vec<(usize, usize)> = groups
+                    .iter()
+                    .map(|g| (g.slot, g.start + g.len - 1))
+                    .collect();
+                ds.ingest_taps(
+                    &rt.stream,
+                    t,
+                    self.ws.positions.as_ptr() as *const i32,
+                    self.ws.slots.as_ptr() as *const i32,
+                    &last_row_per_seq,
                 )?;
             }
         }
@@ -1547,7 +1952,13 @@ impl Inkling2Runner {
         Ok(())
     }
 
-    fn device_pass(&self, rt: &Runtime, t: usize, nrows: usize) -> Result<bool, String> {
+    fn device_pass(
+        &mut self,
+        rt: &Runtime,
+        t: usize,
+        nrows: usize,
+        img_positions: &[usize],
+    ) -> Result<bool, String> {
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let core_start = self.cfg.loop_config.core_start;
@@ -1578,6 +1989,19 @@ impl Inkling2Runner {
             false,
         )
         .map_err(|e| format!("embed_norm: {e}"))?;
+        if !img_positions.is_empty() {
+            let vision_out = self
+                .vision_out
+                .as_ref()
+                .ok_or("vision_out missing when images were provided")?;
+            crate::vision::splice_image_embeddings_device(
+                s,
+                vision_out,
+                img_positions,
+                &mut self.ws.partial,
+                h,
+            )?;
+        }
         rt.cap("embed_out", self.ws.partial.as_ptr(), t * h);
 
         let mut num_blocks = 0usize;
@@ -1672,6 +2096,12 @@ impl Inkling2Runner {
                 None
             };
 
+            if let Some(ds) = &self.dspark {
+                if let Some(tap_idx) = ds.tap_index(visit_idx) {
+                    ds.capture_tap(s, self.ws.partial.as_ptr() as *const c_void, t, tap_idx)?;
+                }
+            }
+
             self.run_visit(rt, visit_idx, phys, loop_layer_idx, &mut num_blocks, t)?;
 
             if visit_idx + 1 >= self.max_visits {
@@ -1700,6 +2130,12 @@ impl Inkling2Runner {
         )
         .map_err(|e| format!("final attn_res: {e}"))?;
         rt.cap("final_norm", self.ws.final_norm.as_ptr(), t * h);
+
+        if let Some(ds) = &self.dspark {
+            if let Some(tap_idx) = ds.tap_index(self.visits.len()) {
+                ds.capture_tap(s, self.ws.final_norm.as_ptr() as *const c_void, t, tap_idx)?;
+            }
+        }
 
         ops::gather_rows(
             s,
@@ -2003,6 +2439,24 @@ impl Inkling2Runner {
             .map_err(|e| format!("v{v} sink: {e}"))?;
 
         let kv_dim = nkv * hd;
+        if rt.recording {
+            let rec = self
+                .verify_sconv
+                .as_ref()
+                .ok_or("recording forward without verify_sconv")?;
+            copy_device_to_device(
+                s,
+                rec.ptr(rec.k_off[v]),
+                self.ws.k_raw.as_ptr() as *const c_void,
+                t * kv_dim * 2,
+            )?;
+            copy_device_to_device(
+                s,
+                rec.ptr(rec.v_off[v]),
+                self.ws.v_raw.as_ptr() as *const c_void,
+                t * kv_dim * 2,
+            )?;
+        }
         let visit_kv = self.state.visit_kv[v];
         match (&lw.sconv_and_norm, visit_kv) {
             (
@@ -2276,6 +2730,18 @@ impl Inkling2Runner {
 
         let attn_sconv_w = rt.store.device_ptr(lw.attn_sconv)?;
         let attn_sconv_state = self.state.attn_sconv.at(v, 0) as *mut f32;
+        if rt.recording {
+            let rec = self
+                .verify_sconv
+                .as_ref()
+                .ok_or("recording forward without verify_sconv")?;
+            copy_device_to_device(
+                s,
+                rec.ptr(rec.attn_off[v]),
+                self.ws.attn_proj.as_ptr() as *const c_void,
+                t * h * 2,
+            )?;
+        }
         if lw.is_boundary {
             inkling2::sconv_static(
                 s,
@@ -2827,6 +3293,18 @@ impl Inkling2Runner {
         rt.cap(&format!("v{v}.moe_out"), self.ws.moe_out.as_ptr(), t * h);
 
         // ---- 7. mlp_sconv + residual -> partial (BF16) ------------------
+        if rt.recording {
+            let rec = self
+                .verify_sconv
+                .as_ref()
+                .ok_or("recording forward without verify_sconv")?;
+            copy_device_to_device(
+                s,
+                rec.ptr(rec.mlp_off[v]),
+                self.ws.moe_out.as_ptr() as *const c_void,
+                t * h * 2,
+            )?;
+        }
         let mlp_sconv_w = rt.store.device_ptr(lw.mlp_sconv)?;
         inkling2::sconv_static(
             s,

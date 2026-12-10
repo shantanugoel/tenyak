@@ -265,6 +265,17 @@ extern "C" {
         n: usize,
         stream: *mut c_void,
     ) -> c_int;
+
+    fn ty_inkling_sconv_rollback(
+        pre_state_f32: *const f32,
+        hist_in_bf16: *const c_void,
+        state_out_f32: *mut f32,
+        c: c_int,
+        row_off: c_int,
+        committed: c_int,
+        state_len: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
 }
 
 fn check(rc: c_int) -> CudaResult<()> {
@@ -800,4 +811,91 @@ pub fn bf16_to_f32_dev(s: &Stream, src: *const c_void, dst: *mut f32, n: usize) 
 /// Accumulate `dst[i] += to_f(src[i])` across `n` elements.
 pub fn add_bf16_to_f32(s: &Stream, src: *const c_void, dst: *mut f32, n: usize) -> CudaResult<()> {
     check(unsafe { ty_inkling_add_bf16_to_f32(src, dst, n, s.as_ptr()) })
+}
+
+/// Zero-replay speculative rollback for `k = 4` short convolution state (`[state_len, C]` FP32).
+#[allow(clippy::too_many_arguments)]
+pub fn sconv_rollback(
+    s: &Stream,
+    pre_state_f32: *const f32,
+    hist_in_bf16: *const c_void,
+    state_out_f32: *mut f32,
+    c: usize,
+    row_off: usize,
+    committed: usize,
+    state_len: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_inkling_sconv_rollback(
+            pre_state_f32,
+            hist_in_bf16,
+            state_out_f32,
+            c as c_int,
+            row_off as c_int,
+            committed as c_int,
+            state_len as c_int,
+            s.as_ptr(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{bf16_to_f32, f32_to_bf16, DeviceBuf};
+
+    #[test]
+    #[ignore]
+    fn gpu_sconv_rollback_edge_cases() {
+        let stream = Stream::new().expect("stream");
+        let c = 16usize;
+        let state_len = 3usize;
+        let row_off = 2usize;
+        let t_verify = 7usize;
+
+        let pre_host: Vec<f32> = (0..state_len * c).map(|i| 100.0 + i as f32 * 0.25).collect();
+        let hist_f32: Vec<f32> = (0..t_verify * c)
+            .map(|i| bf16_to_f32(f32_to_bf16((i as f32) * 0.5 - 3.0)))
+            .collect();
+        let hist_bf16: Vec<u16> = hist_f32.iter().map(|&v| f32_to_bf16(v)).collect();
+
+        let pre_buf = DeviceBuf::new(pre_host.len() * 4).expect("pre");
+        pre_buf.copy_from_host(&pre_host).expect("pre h2d");
+        let hist_buf = DeviceBuf::new(hist_bf16.len() * 2).expect("hist");
+        hist_buf.copy_from_host(&hist_bf16).expect("hist h2d");
+        let out_buf = DeviceBuf::new(state_len * c * 4).expect("out");
+
+        for committed in [0usize, 1, 2, 3, 4] {
+            sconv_rollback(
+                &stream,
+                pre_buf.as_ptr() as *const f32,
+                hist_buf.as_ptr() as *const c_void,
+                out_buf.as_ptr() as *mut f32,
+                c,
+                row_off,
+                committed,
+                state_len,
+            )
+            .expect("sconv_rollback");
+            stream.sync().expect("sync");
+            let mut got = vec![0.0f32; state_len * c];
+            out_buf.copy_to_host(&mut got).expect("out d2h");
+
+            for j in 0..state_len {
+                for col in 0..c {
+                    let idx = committed + j;
+                    let want = if idx < state_len {
+                        pre_host[idx * c + col]
+                    } else {
+                        hist_f32[(row_off + idx - state_len) * c + col]
+                    };
+                    assert_eq!(
+                        got[j * c + col],
+                        want,
+                        "mismatch at committed={committed} j={j} col={col}"
+                    );
+                }
+            }
+        }
+    }
 }

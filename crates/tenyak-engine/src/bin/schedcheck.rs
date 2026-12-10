@@ -258,19 +258,63 @@ fn main() {
     // The positive control is that speculative steps ran.
     if !dry {
         let probe = Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
+        let caps = probe.drafter_caps();
         let has_head = probe.mtp().is_some();
         drop(probe);
-        if !has_head {
-            // Distinguish "this checkpoint has no head" from "the head was
-            // skipped because TENYAK_DFLASH is set" -- the latter is a
-            // configuration choice, and silently skipping MTP coverage under
-            // it would let a gate stay green while testing less.
+        if caps.max_k == 0 {
             if tenyak_engine::mtp_head_wanted() {
                 println!("speculative: the checkpoint has no MTP head, skipped");
             } else {
                 println!(
                     "speculative: MTP head NOT built (TENYAK_DFLASH is set, so Engine::new skipped it); \
                      MTP coverage SKIPPED -- set TENYAK_MTP=1 to keep it"
+                );
+            }
+        } else if !has_head {
+            let mut eng = Some(Engine::new(model_dir, row_budget, 1, max_len, SPEC_MAX_K + 1).expect("engine"));
+            let mut run = |p: &[u32], n: usize, spec: bool, sampled: bool| -> (Vec<u32>, (u64, u64)) {
+                let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
+                sc.set_speculative(spec as usize);
+                assert_eq!(sc.speculative() > 0, spec, "{} speculation was not enabled", caps.name);
+                let hooks: Option<Box<dyn RequestHooks>> = if sampled {
+                    Some(Box::new(Seeded { state: 0x9E3779B97F4A7C15, temp: 1.5 }))
+                } else {
+                    None
+                };
+                let id = sc.submit_with(p.to_vec(), n, Vec::new(), None, Vec::new(), hooks).expect("submit");
+                while !sc.is_idle() {
+                    sc.step().expect("step");
+                }
+                let out = sc.take_finished().into_iter().find(|(i, _)| *i == id).map(|(_, v)| v).unwrap();
+                let st = sc.spec_stats();
+                eng = Some(sc.into_engine());
+                (out, st)
+            };
+            let (mut steps, mut acc) = (0u64, 0u64);
+            let pattern: Vec<u32> = (0..48).map(|i| (100 + (i % 12) * 7) as u32 % (vocab as u32 - 1)).collect();
+            for (seed, len) in [(10usize, 5usize), (11, 19), (12, 1), (0, 0)] {
+                let p = if len == 0 { pattern.clone() } else { prompt(seed, len, vocab) };
+                for sampled in [false, true] {
+                    let (want, _) = run(&p, 40, false, sampled);
+                    let (got, (s, a)) = run(&p, 40, true, sampled);
+                    steps += s;
+                    acc += a;
+                    if got != want {
+                        ok = false;
+                        println!(
+                            "FAIL {} sampled={sampled} prompt {seed}: tokens differ\n  spec  {got:?}\n  plain {want:?}",
+                            caps.name
+                        );
+                    }
+                }
+            }
+            if steps == 0 {
+                ok = false;
+                println!("FAIL {}: no speculative step ran", caps.name);
+            } else {
+                println!(
+                    "speculative ({}): k={}, greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)",
+                    caps.name, caps.max_k
                 );
             }
         } else {
@@ -388,14 +432,15 @@ fn main() {
         }
         for drafter in drafters {
             let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
-            if e.mtp().is_none() && drafter.is_none() {
+            let caps = e.drafter_caps();
+            if caps.max_k == 0 && drafter.is_none() {
                 println!("multi-sequence speculative: the checkpoint has no MTP head, skipped");
                 continue;
             }
             if let Some(dir) = &drafter {
                 e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
             }
-            let name = if drafter.is_some() { "dflash" } else { "mtp" };
+            let name = if drafter.is_some() { "dflash" } else { caps.name };
             let mut eng = Some(e);
             let mut run = |ps: &[Vec<u32>], n: usize, spec: bool, sampled: bool| -> (Vec<Vec<u32>>, (u64, u64)) {
                 let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
@@ -470,14 +515,15 @@ fn main() {
         }
         for drafter in drafters {
             let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
-            if e.mtp().is_none() && drafter.is_none() {
+            let caps = e.drafter_caps();
+            if caps.max_k == 0 && drafter.is_none() {
                 println!("speculation alongside a prefill: the checkpoint has no MTP head, skipped");
                 continue;
             }
             if let Some(dir) = &drafter {
                 e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
             }
-            let name = if drafter.is_some() { "dflash" } else { "mtp" };
+            let name = if drafter.is_some() { "dflash" } else { caps.name };
             let mut eng = Some(e);
             let mut run = |ps: &[Vec<u32>], ns: &[usize], spec: bool, sampled: bool, interleave: bool| -> (Vec<Vec<u32>>, u64, u64, u64, u64) {
                 std::env::set_var("TENYAK_DECODE_STEPS", if interleave { "1" } else { "0" });
