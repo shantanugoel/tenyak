@@ -39,7 +39,7 @@ use tenyak_model::{
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::runner::{
-    GraphKey, MropeSpan, Qwen4Runner, Runtime,
+    GraphKey, Inkling2Runner, MropeSpan, Qwen4Runner, Runtime,
 };
 pub use crate::runner::{
     DraftVocabPolicy, Group, ImageInput, ModelRunner, SlotReset, EXTRA_LOGITS_ROWS,
@@ -156,7 +156,12 @@ impl Engine {
         match common_cfg.arch {
             ModelArch::Qwen4Moe => {}
             ModelArch::Inkling2Loop => {
-                return Err("Inkling2Loop runner is not implemented yet".into());
+                if kv_dtype != KvDtype::Bf16 {
+                    return Err(format!(
+                        "Inkling2 only supports bf16 KV cache in v1 (got {})",
+                        kv_dtype.name()
+                    ));
+                }
             }
         }
 
@@ -217,7 +222,17 @@ impl Engine {
                 kv_dtype,
                 include_mtp,
             )?)),
-            ModelArch::Inkling2Loop => unreachable!("validated before spawning warmers"),
+            ModelArch::Inkling2Loop => ModelRunner::Inkling2(Box::new(Inkling2Runner::build(
+                &model_cfg,
+                &store,
+                &stream,
+                max_tokens,
+                slots,
+                max_len,
+                logits_rows,
+                kv_cache,
+                kv_dtype,
+            )?)),
         };
 
         let raw_snap = runner.prefix_snapshot_bytes();
@@ -422,37 +437,60 @@ impl Engine {
     pub fn as_qwen4(&self) -> &Qwen4Runner {
         match &self.runner {
             ModelRunner::Qwen4(q) => q,
+            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
         }
     }
 
     pub fn as_qwen4_mut(&mut self) -> &mut Qwen4Runner {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q,
+            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
         }
     }
 
     pub(crate) fn split_qwen4(&self) -> (&Runtime, &Qwen4Runner) {
         match &self.runner {
             ModelRunner::Qwen4(q) => (&self.rt, q),
+            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
         }
     }
 
     pub(crate) fn split_qwen4_mut(&mut self) -> (&mut Runtime, &mut Qwen4Runner) {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => (&mut self.rt, q),
+            ModelRunner::Inkling2(_) => panic!("expected Qwen4 runner, found Inkling2"),
+        }
+    }
+
+    pub fn as_inkling2(&self) -> &Inkling2Runner {
+        match &self.runner {
+            ModelRunner::Inkling2(i) => i,
+            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
+        }
+    }
+
+    pub fn as_inkling2_mut(&mut self) -> &mut Inkling2Runner {
+        match &mut self.runner {
+            ModelRunner::Inkling2(i) => i,
+            ModelRunner::Qwen4(_) => panic!("expected Inkling2 runner, found Qwen4"),
         }
     }
 
     /// Build the vision tower for this checkpoint.
     pub fn enable_vision(&mut self, max_patches: usize) -> Result<(), String> {
-        let (rt, q) = self.split_qwen4_mut();
-        q.enable_vision(rt, max_patches)
+        match &mut self.runner {
+            ModelRunner::Qwen4(q) => q.enable_vision(&mut self.rt, max_patches),
+            ModelRunner::Inkling2(_) => Err("Inkling2 vision tower is not wired yet".into()),
+        }
     }
 
     /// The rotary-table row of `slot`'s row `row`: its own row for an image
     /// token, otherwise `row` shifted by the images before it.
     pub fn rope_row(&self, slot: usize, row: usize) -> i32 {
-        self.as_qwen4().rope_row(slot, row)
+        match &self.runner {
+            ModelRunner::Qwen4(q) => q.rope_row(slot, row),
+            ModelRunner::Inkling2(_) => row as i32,
+        }
     }
 
     /// Whether `tok` marks a row the vision tower fills: the checkpoint's
@@ -468,29 +506,41 @@ impl Engine {
 
     /// The vision tower, if [`Engine::enable_vision`] has been called.
     pub fn vision(&self) -> Option<&VisionTower> {
-        self.as_qwen4().vision.as_ref()
+        match &self.runner {
+            ModelRunner::Qwen4(q) => q.vision.as_ref(),
+            ModelRunner::Inkling2(_) => None,
+        }
     }
 
     /// The vision tower, mutable (verification: injections).
     pub fn vision_mut(&mut self) -> Option<&mut VisionTower> {
-        self.as_qwen4_mut().vision.as_mut()
+        match &mut self.runner {
+            ModelRunner::Qwen4(q) => q.vision.as_mut(),
+            ModelRunner::Inkling2(_) => None,
+        }
     }
 
     /// Verification only: replace the indexer's selection with a recording.
     pub fn set_indexer_injection(&mut self, dir: Option<String>, file: Option<String>) {
-        let q = self.as_qwen4_mut();
-        q.inject_qsa_dir = dir;
-        q.inject_qsa_file = file;
+        if let ModelRunner::Qwen4(q) = &mut self.runner {
+            q.inject_qsa_dir = dir;
+            q.inject_qsa_file = file;
+        }
     }
 
     /// Verification only: replace the router's decision with a recording.
     pub fn set_router_injection(&mut self, dir: Option<String>) {
-        self.as_qwen4_mut().inject_router_dir = dir;
+        match &mut self.runner {
+            ModelRunner::Qwen4(q) => q.inject_router_dir = dir,
+            ModelRunner::Inkling2(i) => i.inject_router_dir = dir,
+        }
     }
 
     /// Verification only: replace the MTP head's router and indexer decisions.
     pub fn set_mtp_injection(&mut self, dir: Option<String>) {
-        self.as_qwen4_mut().inject_mtp_dir = dir;
+        if let ModelRunner::Qwen4(q) = &mut self.runner {
+            q.inject_mtp_dir = dir;
+        }
     }
 
     /// Verification only: download named intermediates during `forward`.
@@ -545,6 +595,10 @@ impl Engine {
                 .state
                 .alloc_slot(eos as u64)
                 .ok_or("no free sequence slot")?,
+            ModelRunner::Inkling2(i) => i
+                .state
+                .alloc_slot()
+                .ok_or("no free sequence slot")?,
         };
         let res: Result<(), String> = (|| {
             self.kv_release(slot, Some(0))?;
@@ -553,12 +607,16 @@ impl Engine {
                     q.state.reset_slot(slot)?;
                     q.drafter.reset_slot(slot, true)?;
                 }
+                ModelRunner::Inkling2(i) => {
+                    i.state.reset_slot(slot)?;
+                }
             }
             Ok(())
         })();
         if let Err(e) = res {
             match &mut self.runner {
                 ModelRunner::Qwen4(q) => q.state.free_slot(slot),
+                ModelRunner::Inkling2(i) => i.state.free_slot(slot),
             }
             return Err(e);
         }
@@ -570,6 +628,7 @@ impl Engine {
     pub fn free_sequence(&mut self, slot: usize) {
         match &mut self.runner {
             ModelRunner::Qwen4(q) => q.state.free_slot(slot),
+            ModelRunner::Inkling2(i) => i.state.free_slot(slot),
         }
     }
 
@@ -581,27 +640,42 @@ impl Engine {
             return Err(format!("slot {slot} out of range {slots}"));
         }
         let eos = self.eos();
-        let ModelRunner::Qwen4(q) = &mut self.runner;
-        q.state
-            .claim_slot(slot, eos as u64, reset == SlotReset::Keep)?;
-        let res: Result<(), String> = match reset {
-            SlotReset::All => (|| {
-                q.state.reset_slot(slot)?;
-                q.drafter.reset_slot(slot, true)?;
-                Ok(())
-            })(),
-            SlotReset::State => (|| {
-                q.state.reset_slot_state(slot)?;
-                q.drafter.reset_slot(slot, false)?;
-                Ok(())
-            })(),
-            SlotReset::Keep => return Ok(()),
-        };
-        if let Err(e) = res {
-            q.state.free_slot(slot);
-            return Err(e);
+        match &mut self.runner {
+            ModelRunner::Qwen4(q) => {
+                q.state
+                    .claim_slot(slot, eos as u64, reset == SlotReset::Keep)?;
+                let res: Result<(), String> = match reset {
+                    SlotReset::All => (|| {
+                        q.state.reset_slot(slot)?;
+                        q.drafter.reset_slot(slot, true)?;
+                        Ok(())
+                    })(),
+                    SlotReset::State => (|| {
+                        q.state.reset_slot_state(slot)?;
+                        q.drafter.reset_slot(slot, false)?;
+                        Ok(())
+                    })(),
+                    SlotReset::Keep => return Ok(()),
+                };
+                if let Err(e) = res {
+                    q.state.free_slot(slot);
+                    return Err(e);
+                }
+                q.mrope_spans[slot].clear();
+            }
+            ModelRunner::Inkling2(i) => {
+                i.state.claim_slot(slot, reset == SlotReset::Keep)?;
+                let res: Result<(), String> = match reset {
+                    SlotReset::All => i.state.reset_slot(slot),
+                    SlotReset::State => i.state.reset_slot_state(slot),
+                    SlotReset::Keep => return Ok(()),
+                };
+                if let Err(e) = res {
+                    i.state.free_slot(slot);
+                    return Err(e);
+                }
+            }
         }
-        q.mrope_spans[slot].clear();
         self.rt.last_rows[slot] = 0;
         Ok(())
     }
@@ -609,8 +683,10 @@ impl Engine {
     /// Release a slot but keep its length and state, so the prefix cache can
     /// resume it ([`Engine::claim_sequence`] with [`SlotReset::Keep`]).
     pub fn release_sequence(&mut self, slot: usize) {
-        let ModelRunner::Qwen4(q) = &mut self.runner;
-        q.state.in_use[slot] = false;
+        match &mut self.runner {
+            ModelRunner::Qwen4(q) => q.state.in_use[slot] = false,
+            ModelRunner::Inkling2(i) => i.state.in_use[slot] = false,
+        }
     }
 
     /// Run `tokens` for the sequence in `slot` and return the logits of the
@@ -645,6 +721,7 @@ impl Engine {
     pub fn prefetch_ngram(&self, slot: usize, tokens: &[u32]) {
         match &self.runner {
             ModelRunner::Qwen4(q) => q.prefetch_ngram(&self.rt, slot, tokens),
+            ModelRunner::Inkling2(_) => {}
         }
     }
 
@@ -704,6 +781,7 @@ impl Engine {
         *self.rt.cursor.borrow_mut() = t_call;
         let result = match &mut self.runner {
             ModelRunner::Qwen4(q) => q.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
+            ModelRunner::Inkling2(i) => i.forward_impl_inner(&mut self.rt, tokens, slots, rows, images),
         };
         self.rt.prof(
             Stage::WeightPromote,
@@ -728,8 +806,10 @@ impl Engine {
 
     /// Logits of `rows` of the last forward call as bf16 bits `[rows.len(), vocab]`.
     pub fn logits_of_rows(&mut self, rows: &[usize], out: &mut Vec<u16>) -> Result<(), String> {
-        let (rt, q) = self.split_qwen4_mut();
-        q.logits_of_rows(rt, rows, out)
+        match &mut self.runner {
+            ModelRunner::Qwen4(q) => q.logits_of_rows(&mut self.rt, rows, out),
+            ModelRunner::Inkling2(i) => i.logits_of_rows(&mut self.rt, rows, out),
+        }
     }
 
     /// Greedy next token.

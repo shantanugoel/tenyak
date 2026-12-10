@@ -354,12 +354,13 @@ def _make_expert_weight_getter(
 
 
 @contextlib.contextmanager
-def apply_fp32_w4a4_patches(model, model_dir: str):
+def apply_fp32_w4a4_patches(model, model_dir: str, patch_attn_and_head: bool = True):
     """Apply FP32 attention, exact FP32 dequantized experts, SGLang activation fake-quant, and FP32 lm_head patches."""
     from transformers.models.inkling2_loop import modeling_inkling2_loop
 
     orig_eager_attn = modeling_inkling2_loop.eager_attention_forward
-    modeling_inkling2_loop.eager_attention_forward = _fp32_eager_attention_forward
+    if patch_attn_and_head:
+        modeling_inkling2_loop.eager_attention_forward = _fp32_eager_attention_forward
 
     layer_quant = _load_layer_quant_kinds(model_dir)
     reader = _CheckpointTensorReader(model_dir) if layer_quant else None
@@ -400,12 +401,12 @@ def apply_fp32_w4a4_patches(model, model_dir: str):
                             continue
                         top_k_pos, token_idx = torch.where(expert_mask[e_idx])
                         q_in = x_q[token_idx]
-                        gate_up = F.linear(q_in, w13_fn(e_idx))
-                        activated = exp_mod._apply_gate(gate_up)
-                        q_mid = qf(activated.float())
-                        current_hidden_states = F.linear(q_mid, w2_fn(e_idx))
-                        current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None].float()
-                        final_hidden_states.index_add_(0, token_idx, current_hidden_states)
+                        gate_up = F.linear(q_in, w13_fn(e_idx)).to(torch.bfloat16)
+                        activated = exp_mod._apply_gate(gate_up).to(torch.bfloat16)
+                        q_act = qf(activated.float())
+                        w2_out = F.linear(q_act, w2_fn(e_idx)).to(torch.bfloat16)
+                        w_e = top_k_weights[token_idx, top_k_pos, None].float()
+                        final_hidden_states.index_add_(0, token_idx, w2_out.float() * w_e)
 
                     return final_hidden_states.to(hidden_states.dtype)
 
@@ -423,7 +424,8 @@ def apply_fp32_w4a4_patches(model, model_dir: str):
         bias = lm_head.bias.float() if lm_head.bias is not None else None
         return F.linear(hidden_states.float(), lm_head.weight.float(), bias)
 
-    lm_head.forward = fp32_lm_head_forward
+    if patch_attn_and_head:
+        lm_head.forward = fp32_lm_head_forward
 
     try:
         yield
@@ -502,7 +504,8 @@ class Inkling2Probe:
                 self.visits[self._active_visit]["mlp_in"] = args[0].detach().clone()
 
             def gate_hook(_mod, _args, output):
-                _logits, weights, indices = output
+                logits, weights, indices = output
+                self.visits[self._active_visit]["router_logits"] = logits.detach().to(torch.float32).clone()
                 self.visits[self._active_visit]["router_indices"] = indices.detach().to(torch.int32).clone()
                 self.visits[self._active_visit]["router_weights"] = weights.detach().to(torch.float32).clone()
 
@@ -634,6 +637,7 @@ def _collect_visit_tensors(
         "attn_out": "Output of self_attn (after o_proj) [batch, seq_len, hidden_size]",
         "post_attn_sconv": "Output of post_attention_convolution [batch, seq_len, hidden_size]",
         "mlp_in": "Input hidden states to mlp (post_attention_layernorm) [batch, seq_len, hidden_size]",
+        "router_logits": "MoE router logits [tokens, num_experts] (float32)",
         "router_indices": "MoE router top-k expert indices [tokens, top_k] (int32)",
         "router_weights": "MoE router top-k normalized weights [tokens, top_k] (float32)",
         "moe_out": "MoE block output [batch, seq_len, hidden_size]",
@@ -675,7 +679,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ids", default=None, help="comma-separated token ids or path to ids file")
     parser.add_argument("--seq-len", type=int, default=48, help="synthetic sequence length when --ids is omitted")
     parser.add_argument("--seed", type=int, default=1234, help="RNG seed for synthetic --ids")
-    parser.add_argument("--mode", default="fp32-w4a4", choices=["fp32-w4a4", "hf-stock"], help="oracle reference mode")
+    parser.add_argument("--mode", default="fp32-w4a4", choices=["fp32-w4a4", "bf16-w4a4", "hf-stock"], help="oracle reference mode")
     parser.add_argument("--decode", type=int, default=0, help="optional autoregressive decode steps")
     parser.add_argument("--image", default=None, help="optional image path for vision + multimodal dump")
     parser.add_argument("--device", default=None, choices=["cpu", "cuda"], help="compute device (default: cpu for tiny, cuda for real)")
@@ -737,7 +741,12 @@ def main(argv: list[str] | None = None) -> int:
     grid_dev = image_grid_thw.to(run_dev) if image_grid_thw is not None else None
 
     probe = Inkling2Probe(model).install()
-    ctx = apply_fp32_w4a4_patches(model, args.model) if args.mode == "fp32-w4a4" else contextlib.nullcontext()
+    if args.mode == "fp32-w4a4":
+        ctx = apply_fp32_w4a4_patches(model, args.model, patch_attn_and_head=True)
+    elif args.mode == "bf16-w4a4":
+        ctx = apply_fp32_w4a4_patches(model, args.model, patch_attn_and_head=False)
+    else:
+        ctx = contextlib.nullcontext()
 
     tensors: dict[str, torch.Tensor] = {}
     desc: dict[str, str] = {}

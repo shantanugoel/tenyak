@@ -322,22 +322,34 @@ impl SpecRecord {
 impl Engine {
     /// Active MTP head, if MTP is the active drafter.
     pub fn mtp(&self) -> Option<&MtpHead> {
-        self.as_qwen4().drafter.mtp()
+        match &self.runner {
+            crate::runner::ModelRunner::Qwen4(q) => q.drafter.mtp(),
+            crate::runner::ModelRunner::Inkling2(_) => None,
+        }
     }
 
     /// Mutable access to the active MTP head, if MTP is the active drafter.
     pub fn mtp_mut(&mut self) -> Option<&mut MtpHead> {
-        self.as_qwen4_mut().drafter.mtp_mut()
+        match &mut self.runner {
+            crate::runner::ModelRunner::Qwen4(q) => q.drafter.mtp_mut(),
+            crate::runner::ModelRunner::Inkling2(_) => None,
+        }
     }
 
     /// Active DFlash2 drafter, if enabled.
     pub fn dflash(&self) -> Option<&DflashDraft> {
-        self.as_qwen4().drafter.dflash()
+        match &self.runner {
+            crate::runner::ModelRunner::Qwen4(q) => q.drafter.dflash(),
+            crate::runner::ModelRunner::Inkling2(_) => None,
+        }
     }
 
     /// Mutable access to the active DFlash2 drafter, if enabled.
     pub fn dflash_mut(&mut self) -> Option<&mut DflashDraft> {
-        self.as_qwen4_mut().drafter.dflash_mut()
+        match &mut self.runner {
+            crate::runner::ModelRunner::Qwen4(q) => q.drafter.dflash_mut(),
+            crate::runner::ModelRunner::Inkling2(_) => None,
+        }
     }
 
     /// Capabilities of the active drafter.
@@ -353,10 +365,9 @@ impl Engine {
     /// Sync the active drafter after a trunk forward, if it requires post-sync
     /// (currently MTP; a no-op for DFlash2 and `None`).
     pub fn drafter_sync_multi(&mut self, items: &[(usize, &[u32], u32)]) -> Result<(), String> {
-        if self.as_qwen4().drafter.is_mtp() {
-            self.mtp_sync_multi(items)
-        } else {
-            Ok(())
+        match &self.runner {
+            crate::runner::ModelRunner::Qwen4(q) if q.drafter.is_mtp() => self.mtp_sync_multi(items),
+            _ => Ok(()),
         }
     }
 

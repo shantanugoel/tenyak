@@ -62,7 +62,7 @@ use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, Fault, PrefixConfi
 use tenyak_engine::prefixstore::{StoreFault, BLOCK};
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
-use tenyak_model::Config;
+use tenyak_model::{ArchConfig, ModelConfig};
 
 /// What one request produced.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -512,16 +512,18 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let cfg = Config::load(dir).expect("config");
-    let vocab = cfg.text_config.vocab_size;
+    let cfg = ModelConfig::from_dir(dir).expect("config");
+    let vocab = cfg.common.unpadded_vocab_size;
     if args.iter().skip(2).any(|a| a == "--faults") {
         run_faults(dir, vocab);
         return;
     }
     let tiny = vocab < 1024;
-    let has_vision = cfg.vision_config.is_some() && cfg.image_token_id.is_some();
+    let has_indexer = matches!(cfg.arch, ArchConfig::Qwen4Moe(_));
+    let has_vision = cfg.vision.is_some() && cfg.image_token_id.is_some();
     let image_token = cfg.image_token_id;
     let video_token = cfg.video_token_id;
+    let eos_tokens = &cfg.common.eos_token_ids;
 
     // Sizes: the tiny model gets a low tail threshold so its short prompts
     // exercise the tail snapshot; the real one runs the serving defaults on
@@ -532,15 +534,42 @@ fn main() {
     } else {
         PrefixConfig::default()
     };
-    // text: the tiny model's ids 2..=5 are its image/video/vision markers
+    // text: avoid image/video/eos special markers in synthetic tiny-model text
     let text = |seed: usize, len: usize| -> Vec<u32> {
         if tiny {
-            (0..len).map(|i| (8 + (seed * 977 + i * 13 + i * i * 7) % (vocab - 9)) as u32).collect()
+            let mut out = Vec::with_capacity(len);
+            let mut i = 0usize;
+            while out.len() < len {
+                let tok = (8 + (seed * 977 + i * 13 + i * i * 7) % (vocab - 9)) as u32;
+                i += 1;
+                if image_token == Some(tok as u64)
+                    || video_token == Some(tok as u64)
+                    || eos_tokens.contains(&tok)
+                {
+                    continue;
+                }
+                out.push(tok);
+            }
+            out
         } else {
             let doc: Vec<u32> = std::fs::read_to_string("refdata/prompts/longdoc.ids")
                 .expect("refdata/prompts/longdoc.ids")
                 .split_whitespace()
-                .map(|t| t.parse().unwrap())
+                .map(|t| {
+                    let t: u32 = t.parse().unwrap();
+                    if (t as usize) < vocab {
+                        t
+                    } else {
+                        let mut v = 8 + (t as usize) % (vocab - 9);
+                        while image_token == Some(v as u64)
+                            || video_token == Some(v as u64)
+                            || eos_tokens.contains(&(v as u32))
+                        {
+                            v = 8 + (v + 1 - 8) % (vocab - 9);
+                        }
+                        v as u32
+                    }
+                })
                 .collect();
             let off = (seed * 1031) % (doc.len() - len);
             doc[off..off + len].to_vec()
@@ -790,7 +819,10 @@ fn main() {
         hits += 1;
     }
     // negative controls: a copy that leaves a part out
-    let mut copy_faults = vec![Fault::SkipKvRows, Fault::SkipIndexerKeys];
+    let mut copy_faults = vec![Fault::SkipKvRows];
+    if has_indexer {
+        copy_faults.push(Fault::SkipIndexerKeys);
+    }
     if has_head {
         copy_faults.push(Fault::SkipHeadRows);
     }
@@ -1007,7 +1039,10 @@ fn main() {
         }
         // negative controls: a store resume without the running state, or
         // leaving out the KV rows, the pooled indexer keys or the head's rows
-        let mut faults = vec![Fault::SkipStoreState, Fault::SkipKvRows, Fault::SkipIndexerKeys];
+        let mut faults = vec![Fault::SkipStoreState, Fault::SkipKvRows];
+        if has_indexer {
+            faults.push(Fault::SkipIndexerKeys);
+        }
         if has_head {
             faults.push(Fault::SkipHeadRows);
         }

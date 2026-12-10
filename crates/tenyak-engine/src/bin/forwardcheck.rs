@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use tenyak_engine::golden::Golden;
 use tenyak_engine::Engine;
-use tenyak_model::Config;
+use tenyak_model::{Config, ModelArch, ModelConfig, ModelStore};
 
 /// How many layers of accumulated rounding sit behind a captured tensor.
 ///
@@ -23,7 +23,6 @@ fn depth_of(name: &str, n_layers: usize) -> usize {
     if name.starts_with("final_hidden_state") || name == "logits" {
         return n_layers;
     }
-    // layer.N.*, deltanet.N.*, moe.N.*, router.N.*, qsa.N.*
     let mut parts = name.split('.');
     if let Some(second) = parts.nth(1) {
         if let Ok(l) = second.parse::<usize>() {
@@ -190,7 +189,7 @@ fn compare_terms(
             .iter()
             .zip(want)
             .enumerate()
-            .max_by(|a, b| a.1 .0.partial_cmp(b.1 .0).unwrap())
+            .max_by(|a, b| (a.1 .0 - a.1 .1).abs().partial_cmp(&(b.1 .0 - b.1 .1).abs()).unwrap())
             .map(|(i, _)| i)
             .unwrap();
         println!(
@@ -204,17 +203,606 @@ fn compare_terms(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: forwardcheck <model-dir> <oracle-dump-dir> [fp32-dump-dir]");
+        eprintln!("usage: forwardcheck <model-dir> <oracle-dump-dir> [fp32-dump-dir] [inject-dir]");
         std::process::exit(2);
     }
     let model_dir = Path::new(&args[1]);
     let dump_dir = Path::new(&args[2]);
-    // An fp32 dump of the same run turns the QSA indexer check from "did the
-    // engine pick the same indices" into "is the engine's selection within the
-    // reference's own bf16 sensitivity", which is the only meaningful question
-    // for a top-k over near-tied scores.
     let fp32_dir = args.get(3).map(|d| Path::new(d).to_path_buf());
+    let inject_dir = args
+        .get(4)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("tmp/forwardcheck-inject"));
 
+    let model_cfg = ModelConfig::from_dir(model_dir).expect("model config");
+    match model_cfg.common.arch {
+        ModelArch::Qwen4Moe => run_qwen4(model_dir, dump_dir, fp32_dir, inject_dir),
+        ModelArch::Inkling2Loop => run_inkling2(&model_cfg, model_dir, dump_dir, fp32_dir, inject_dir),
+    }
+}
+
+fn read_bin_f32(path: &Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!("{}: byte length {} not divisible by 4", path.display(), bytes.len()));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect())
+}
+
+fn write_inkling2_injections(g: &Golden, n_visits: usize, dir: &Path) {
+    std::fs::create_dir_all(dir).expect("injection dir");
+    for v in 0..n_visits {
+        let idx_name = format!("v{v}.router_indices");
+        let w_name = format!("v{v}.router_weights");
+        let idx_bytes: Vec<u8> = g
+            .ints(&idx_name)
+            .unwrap_or_else(|e| panic!("{idx_name}: {e}"))
+            .iter()
+            .flat_map(|x| (*x as i32).to_le_bytes())
+            .collect();
+        let w_bytes: Vec<u8> = g
+            .f32s(&w_name)
+            .unwrap_or_else(|e| panic!("{w_name}: {e}"))
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        std::fs::write(dir.join(format!("v{v}.router_indices.i32")), idx_bytes)
+            .expect("write router indices");
+        std::fs::write(dir.join(format!("v{v}.router_weights.f32")), w_bytes)
+            .expect("write router weights");
+    }
+}
+
+fn discover_inkling2_floor(dump_dir: &Path, fp32_dir: Option<&PathBuf>) -> Option<(PathBuf, Golden)> {
+    if let Some(d) = fp32_dir {
+        if let Ok(g) = Golden::open(&d.join("forward.safetensors")) {
+            return Some((d.clone(), g));
+        }
+    }
+    let s = dump_dir.to_string_lossy();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if s.contains("fp32-w4a4") {
+        candidates.push(PathBuf::from(s.replace("fp32-w4a4", "bf16-w4a4")));
+        candidates.push(PathBuf::from(s.replace("fp32-w4a4", "hf-stock")));
+    }
+    if let Some(stem) = s.strip_suffix("-check") {
+        candidates.push(PathBuf::from(format!("{stem}-bf16-w4a4")));
+        candidates.push(PathBuf::from(format!("{stem}-stock")));
+    }
+    candidates.push(PathBuf::from(format!("{s}-bf16-w4a4")));
+    candidates.push(PathBuf::from(format!("{s}-stock")));
+    for cand in candidates {
+        if cand != dump_dir {
+            if let Ok(g) = Golden::open(&cand.join("forward.safetensors")) {
+                return Some((cand, g));
+            }
+        }
+    }
+    None
+}
+
+fn load_inkling2_gate_biases(model_dir: &Path, tc: &tenyak_model::Inkling2TextConfig) -> Vec<Vec<f32>> {
+    let visits = tc.effective_visits();
+    let e = tc.n_routed_experts;
+    if !tc.use_gate_bias {
+        return vec![vec![0.0; e]; visits.len()];
+    }
+    let store = ModelStore::open(model_dir).expect("open model store for gate bias");
+    visits
+        .iter()
+        .map(|&(_, phys, _)| {
+            let name = format!("model.llm.layers.{phys}.mlp.gate.bias");
+            let info = store.require(&name).expect("gate bias");
+            let bytes = store.host_bytes(info.id);
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        })
+        .collect()
+}
+
+fn run_inkling2(
+    model_cfg: &ModelConfig,
+    model_dir: &Path,
+    dump_dir: &Path,
+    fp32_dir: Option<PathBuf>,
+    inject_dir: PathBuf,
+) {
+    let tc = model_cfg.as_inkling2().expect("inkling2 text config");
+    let n_visits = tc.total_num_hidden_layers();
+    let v_unpad = tc.unpadded_vocab_size();
+    let gate_biases = load_inkling2_gate_biases(model_dir, tc);
+
+    let manifest_path = dump_dir.join("manifest.json");
+    let manifest_txt = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
+    assert!(
+        manifest_txt.contains(&format!("\"visits\": {n_visits}")),
+        "{}: visits mismatch (expected {n_visits})",
+        manifest_path.display()
+    );
+
+    let g = Golden::open(&dump_dir.join("forward.safetensors")).expect("forward.safetensors");
+    let floor_info = discover_inkling2_floor(dump_dir, fp32_dir.as_ref());
+    if let Some((ref fdir, _)) = floor_info {
+        println!("empirical floor dump: {}", fdir.display());
+    } else {
+        println!("empirical floor dump: none (strict 2% single-stage bound)");
+    }
+    let floor_golden = floor_info.as_ref().map(|(_, g)| g);
+    let ids: Vec<u32> = g
+        .ints("input_ids")
+        .expect("input_ids")
+        .into_iter()
+        .map(|x| x as u32)
+        .collect();
+    let t = ids.len();
+    assert!(
+        manifest_txt.contains(&format!("\"seq_len\": {t}")),
+        "{}: seq_len mismatch (expected {t})",
+        manifest_path.display()
+    );
+
+    // Cross-check raw .bin oracle artifacts if present alongside forward.safetensors.
+    let logits_bin_path = dump_dir.join("logits.bin");
+    if logits_bin_path.exists() {
+        let bin_logits = read_bin_f32(&logits_bin_path).expect("logits.bin");
+        let sf_logits = g.f32s("logits").expect("logits");
+        assert_eq!(bin_logits, sf_logits, "logits.bin vs forward.safetensors mismatch");
+    }
+
+    let mut engine = Engine::new(model_dir, t, 4, t.max(512), t).expect("engine");
+    engine.set_capture(true);
+
+    write_inkling2_injections(&g, n_visits, &inject_dir);
+
+    engine.set_router_injection(Some(inject_dir.display().to_string()));
+    let slot_inj = engine.new_sequence().expect("slot_inj");
+    let logits_inj = engine.forward(slot_inj, &ids).expect("injected forward");
+    let (caps_inj, caps_i_inj) = engine.take_captures();
+
+    engine.set_router_injection(None);
+    let slot = engine.new_sequence().expect("slot");
+    let logits = engine.forward(slot, &ids).expect("forward");
+    let (caps, caps_i) = engine.take_captures();
+    let caps_inj_map: std::collections::HashMap<String, Vec<f32>> = caps_inj.into_iter().collect();
+    let caps_i_map: std::collections::HashMap<String, Vec<i64>> = caps_i.iter().cloned().collect();
+    let caps_i_inj_map: std::collections::HashMap<String, Vec<i64>> = caps_i_inj.into_iter().collect();
+
+    if let Ok(dir) = std::env::var("TENYAK_DUMP_DIR") {
+        let dir = Path::new(&dir);
+        std::fs::create_dir_all(dir).expect("dump dir");
+        for (name, got) in &caps {
+            let safe: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
+                .collect();
+            let bytes: Vec<u8> = got.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(dir.join(format!("{safe}.f32")), bytes).expect("write capture");
+        }
+        for (name, got) in &caps_inj_map {
+            let safe: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
+                .collect();
+            let bytes: Vec<u8> = got.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(dir.join(format!("{safe}.inj.f32")), bytes).expect("write capture");
+        }
+        for (name, got) in &caps_i {
+            let safe: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
+                .collect();
+            let bytes: Vec<u8> = got.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(dir.join(format!("{safe}.i64")), bytes).expect("write capture");
+        }
+    }
+
+    let mut ok = true;
+    let mut checked = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+    let top_k = tc.num_experts_per_tok;
+    let sort_router_weights = |idx: &[i64], w: &[f32]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(w.len());
+        for (ic, wc) in idx.chunks_exact(top_k).zip(w.chunks_exact(top_k)) {
+            let mut pairs: Vec<(i64, f32)> = ic.iter().copied().zip(wc.iter().copied()).collect();
+            pairs.sort_by_key(|p| p.0);
+            out.extend(pairs.into_iter().map(|p| p.1));
+        }
+        out
+    };
+    let mut v0_moe_drift = 0.0f32;
+
+    for (name, got) in &caps {
+        if !g.has(name) {
+            skipped.push(name.clone());
+            continue;
+        }
+        let want_raw = g.f32s(name).expect("golden f32");
+        if let Some(prefix) = name.strip_suffix(".router_weights") {
+            let iname = format!("{prefix}.router_indices");
+            let g_idx = caps_i_map.get(&iname).expect("router idx own");
+            let w_idx = g.ints(&iname).expect("golden router idx");
+            let b_raw = caps_inj_map.get(name);
+            let b_idx = caps_i_inj_map.get(&iname);
+
+            // Compare weights only for matching expert IDs per token (Fix Bug B).
+            let mut m_own = Vec::new();
+            let mut m_want = Vec::new();
+            let mut m_inj = Vec::new();
+            for tok in 0..t {
+                let gi = &g_idx[tok * top_k..(tok + 1) * top_k];
+                let gw = &got[tok * top_k..(tok + 1) * top_k];
+                let wi = &w_idx[tok * top_k..(tok + 1) * top_k];
+                let ww = &want_raw[tok * top_k..(tok + 1) * top_k];
+                for (pos_w, &exp_id) in wi.iter().enumerate() {
+                    if let Some(pos_g) = gi.iter().position(|&x| x == exp_id) {
+                        m_own.push(gw[pos_g]);
+                        m_want.push(ww[pos_w]);
+                        if let (Some(br), Some(bi)) = (b_raw, b_idx) {
+                            let bi_tok = &bi[tok * top_k..(tok + 1) * top_k];
+                            let bw_tok = &br[tok * top_k..(tok + 1) * top_k];
+                            let pos_b = bi_tok
+                                .iter()
+                                .position(|&x| x == exp_id)
+                                .expect("injected expert id matches golden");
+                            m_inj.push(bw_tok[pos_b]);
+                        }
+                    }
+                }
+            }
+
+            // Full-slice injected vs golden check (expert IDs are identical in injected run).
+            let w_sorted = sort_router_weights(&w_idx, &want_raw);
+            let inj_full = b_raw.zip(b_idx).map(|(b, bi)| {
+                let b_sorted = sort_router_weights(bi, b);
+                spread(&b_sorted, &w_sorted)
+            });
+
+            let scale = want_raw.iter().fold(0f32, |m, w| m.max(w.abs()));
+            let floor = floor_golden.and_then(|f| {
+                let fw = f.f32s(name).ok()?;
+                let fi = f.ints(&iname).ok()?;
+                let mut f_want = Vec::new();
+                let mut f_floor = Vec::new();
+                for tok in 0..t {
+                    let wi = &w_idx[tok * top_k..(tok + 1) * top_k];
+                    let ww = &want_raw[tok * top_k..(tok + 1) * top_k];
+                    let fi_tok = &fi[tok * top_k..(tok + 1) * top_k];
+                    let fw_tok = &fw[tok * top_k..(tok + 1) * top_k];
+                    for (pos_w, &exp_id) in wi.iter().enumerate() {
+                        if let Some(pos_f) = fi_tok.iter().position(|&x| x == exp_id) {
+                            f_want.push(ww[pos_w]);
+                            f_floor.push(fw_tok[pos_f]);
+                        }
+                    }
+                }
+                (!f_want.is_empty()).then(|| spread(&f_want, &f_floor))
+            });
+            let drift = match floor {
+                Some(fl) => 1.5 * fl + 0.02 * scale,
+                None => 0.02 * scale,
+            };
+            let own_s = if m_own.is_empty() {
+                f32::INFINITY
+            } else {
+                spread(&m_own, &m_want)
+            };
+            let flip_s = if m_own.is_empty() || m_inj.len() != m_own.len() {
+                0.0
+            } else {
+                spread(&m_own, &m_inj)
+            };
+            let inj_s = inj_full;
+            let bound = drift + flip_s;
+            let own_ok = own_s <= bound.max(1e-6);
+            let inj_ok = inj_s.is_none_or(|a| a <= drift.max(1e-6));
+            let pass = own_ok && inj_ok;
+            let strict = own_s <= (0.02 * scale).max(1e-6);
+            let verdict = match (own_ok, inj_ok, strict) {
+                (false, _, _) => "FAIL",
+                (_, false, _) => "FAIL (injected)",
+                (true, true, true) => "ok",
+                (true, true, false) if flip_s > 0.0 => "ok (selection flip)",
+                (true, true, false) => "ok (drift)",
+            };
+            println!(
+                "{:<40} own {:>9.3e} inj {:>9.3e} max|ref| {:>9.3e} {:<19} \
+                 [bound {:.3e} = drift {:.3e} + flip {:.3e}; matched {}/{}; strict 2%: {}{}]",
+                name,
+                own_s,
+                inj_s.unwrap_or(f32::NAN),
+                scale,
+                verdict,
+                bound,
+                drift,
+                flip_s,
+                m_own.len(),
+                want_raw.len(),
+                if strict { "ok" } else { "over" },
+                floor.map_or(String::new(), |f| format!("; oracle floor {f:.3e}"))
+            );
+            ok &= pass;
+            checked += 1;
+            continue;
+        }
+
+        let scale = want_raw.iter().fold(0f32, |m, w| m.max(w.abs()));
+        let (flip, inj) = match caps_inj_map.get(name) {
+            Some(b) if b.len() == want_raw.len() => (Some(spread(got, b)), Some(spread(b, &want_raw))),
+            _ => (None, None),
+        };
+        let floor = floor_golden.and_then(|f| {
+            let b32 = f.f32s(name).ok()?;
+            (b32.len() == want_raw.len()).then(|| spread(&want_raw, &b32))
+        });
+        let drift = match floor {
+            Some(fl) => 1.5 * fl + 0.02 * scale,
+            None => 0.02 * scale,
+        };
+        if name == "v0.moe_out" {
+            v0_moe_drift = drift;
+        }
+        let pass = compare_terms(name, got, &want_raw, drift, flip, inj, floor);
+        ok &= pass;
+        checked += 1;
+    }
+
+    for (name, got) in &caps_i {
+        if !g.has(name) {
+            skipped.push(name.clone());
+            continue;
+        }
+        let want = g.ints(name).expect("golden ints");
+        checked += 1;
+        let visit_idx = name
+            .strip_prefix('v')
+            .and_then(|r| r.split_once('.'))
+            .and_then(|(v_str, _)| v_str.parse::<usize>().ok());
+
+        // True unordered set difference per token.
+        let mut set_diffs = 0usize;
+        let mut tok_diffs = 0usize;
+        for (gc, wc) in got.chunks_exact(top_k).zip(want.chunks_exact(top_k)) {
+            let d = gc.iter().filter(|x| !wc.contains(x)).count();
+            set_diffs += d;
+            if d > 0 {
+                tok_diffs += 1;
+            }
+        }
+        if set_diffs == 0 {
+            println!("{:<40} ok (0 of {} entries differ)", name, want.len());
+            continue;
+        }
+        // v0 has identical inputs (exact embed_out & 1-ULP attn), so router indices must match exactly.
+        if visit_idx == Some(0) {
+            println!(
+                "{:<40} FAIL ({} of {} entries differ over {} tokens; v0 must match)",
+                name,
+                set_diffs,
+                want.len(),
+                tok_diffs
+            );
+            ok = false;
+            continue;
+        }
+
+        // Fix Bug A: never launder router_indices via downstream moe_out; verify own top-k
+        // optimality and ground any flips in router score error & empirical floor.
+        let Some(vi) = visit_idx else {
+            println!("{:<40} FAIL ({} of {} entries differ; ungrounded)", name, set_diffs, want.len());
+            ok = false;
+            continue;
+        };
+        let lg_name = format!("v{vi}.router_logits");
+        let (Some(mine_lg), Ok(gold_lg)) = (caps.iter().find(|(n, _)| *n == lg_name), g.f32s(&lg_name)) else {
+            println!(
+                "{:<40} FAIL ({} of {} entries differ; no router_logits to ground flips)",
+                name,
+                set_diffs,
+                want.len()
+            );
+            ok = false;
+            continue;
+        };
+        let e = tc.n_routed_experts;
+        let bias = &gate_biases[vi];
+        let sigmoid = |x: f32| 1.0f32 / (1.0f32 + (-x).exp());
+        let mut score_tol = 0.0f32;
+        let mut worst_deficit = 0.0f32;
+        let mut worst_own = f32::NEG_INFINITY;
+        let mut own_scores = vec![0.0f32; e];
+        let mut gold_scores = vec![0.0f32; e];
+        for tok in 0..t {
+            let my_row = &mine_lg.1[tok * e..(tok + 1) * e];
+            let g_row = &gold_lg[tok * e..(tok + 1) * e];
+            for j in 0..e {
+                own_scores[j] = sigmoid(my_row[j]) + bias[j];
+                gold_scores[j] = sigmoid(g_row[j]) + bias[j];
+                score_tol = score_tol.max((own_scores[j] - gold_scores[j]).abs());
+            }
+            let my_idx = &got[tok * top_k..(tok + 1) * top_k];
+            let g_idx = &want[tok * top_k..(tok + 1) * top_k];
+            let own_weak = my_idx.iter().map(|&i| own_scores[i as usize]).fold(f32::INFINITY, f32::min);
+            let best_unpicked = (0..e)
+                .filter(|j| !my_idx.contains(&(*j as i64)))
+                .map(|j| own_scores[j])
+                .fold(f32::NEG_INFINITY, f32::max);
+            worst_own = worst_own.max(best_unpicked - own_weak);
+
+            let gold_weak = g_idx.iter().map(|&i| gold_scores[i as usize]).fold(f32::INFINITY, f32::min);
+            for &i in my_idx {
+                if !g_idx.contains(&i) {
+                    worst_deficit = worst_deficit.max(gold_weak - gold_scores[i as usize]);
+                }
+            }
+        }
+        let floor_score_tol = floor_golden.and_then(|fg| {
+            let fl_lg = fg.f32s(&lg_name).ok()?;
+            let mut m = 0.0f32;
+            for tok in 0..t {
+                for j in 0..e {
+                    let gs = sigmoid(gold_lg[tok * e + j]) + bias[j];
+                    let fs = sigmoid(fl_lg[tok * e + j]) + bias[j];
+                    m = m.max((gs - fs).abs());
+                }
+            }
+            Some(m)
+        });
+        let tol = match floor_score_tol {
+            Some(ft) => 2.0 * score_tol.max(ft),
+            None => 2.0 * score_tol,
+        };
+        let optimal_ok = worst_own <= 1e-5;
+        let grounded_ok = floor_golden.is_some() && worst_deficit <= tol;
+        let pass = optimal_ok && grounded_ok;
+        println!(
+            "{:<40} {} ({} of {} entries differ over {} tokens; deficit {:.3e} <= tol {:.3e}; own top-k err {:.3e}; floor_score_tol {})",
+            name,
+            if pass {
+                "ok (within score/floor tol)"
+            } else if !optimal_ok {
+                "FAIL (suboptimal top-k)"
+            } else if floor_golden.is_none() {
+                "FAIL (ungrounded: no floor dump)"
+            } else {
+                "FAIL"
+            },
+            set_diffs,
+            want.len(),
+            tok_diffs,
+            worst_deficit,
+            tol,
+            worst_own,
+            floor_score_tol.map_or("none".into(), |v| format!("{v:.3e}"))
+        );
+        ok &= pass;
+    }
+
+    if logits.is_empty() {
+        println!("\n{checked} checks (early stop, logits not compared)");
+        if !ok {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let want_logits = g.f32s("logits").expect("golden logits");
+    let logit_scale = want_logits.iter().fold(0f32, |m, w| m.max(w.abs()));
+    let logit_floor = floor_golden
+        .and_then(|f| f.f32s("logits").ok())
+        .map(|b| spread(&want_logits, &b));
+    let logit_drift = match logit_floor {
+        Some(fl) => 1.5 * fl + 0.02 * logit_scale,
+        None => 0.02 * logit_scale,
+    };
+    let (logit_flip, logit_inj) = if logits_inj.len() == want_logits.len() {
+        (
+            Some(spread(&logits, &logits_inj)),
+            Some(spread(&logits_inj, &want_logits)),
+        )
+    } else {
+        (None, None)
+    };
+    ok &= compare_terms(
+        "logits",
+        &logits,
+        &want_logits,
+        logit_drift,
+        logit_flip,
+        logit_inj,
+        logit_floor,
+    );
+    checked += 1;
+
+    let last = &logits[(t - 1) * v_unpad..t * v_unpad];
+    let next = last
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .map(|(i, _)| i)
+        .unwrap();
+    let want_row = &want_logits[(t - 1) * v_unpad..t * v_unpad];
+    let mut best = (0usize, f32::NEG_INFINITY);
+    for (i, x) in want_row.iter().enumerate() {
+        if *x > best.1 {
+            best = (i, *x);
+        }
+    }
+    let mut sorted: Vec<f32> = want_row.to_vec();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    let margin = sorted[0] - sorted[1];
+    let same = next == best.0;
+    println!(
+        "{:<40} {} (engine {} vs oracle {}, top-1/top-2 margin {:.4})",
+        "greedy next token",
+        if same { "ok" } else if margin < 0.01 { "ok (inside the tie margin)" } else { "FAIL" },
+        next,
+        best.0,
+        margin
+    );
+    ok &= same || margin < 0.01;
+
+    // Negative control (Fix Bug C): corrupt v0.router_indices relative to golden ((gold_idx + 1) % E)
+    // and verify the comparator rejects it (at v0.moe_out and/or logits).
+    let neg_dir = inject_dir.join("neg-control");
+    write_inkling2_injections(&g, n_visits, &neg_dir);
+    let gold_v0_idx = g.ints("v0.router_indices").expect("v0.router_indices");
+    let bad_idx: Vec<u8> = gold_v0_idx
+        .iter()
+        .flat_map(|&x| (((x as i32) + 1) % (tc.n_routed_experts as i32)).to_le_bytes())
+        .collect();
+    std::fs::write(neg_dir.join("v0.router_indices.i32"), bad_idx).expect("write neg idx");
+    engine.set_capture(true);
+    engine.set_router_injection(Some(neg_dir.display().to_string()));
+    let slot_neg = engine.new_sequence().expect("slot_neg");
+    let logits_neg = engine.forward(slot_neg, &ids).expect("neg forward");
+    let (caps_neg, _) = engine.take_captures();
+    engine.set_router_injection(None);
+    engine.set_capture(false);
+    let neg_v0_moe = caps_neg
+        .iter()
+        .find(|(n, _)| n == "v0.moe_out")
+        .zip(g.f32s("v0.moe_out").ok())
+        .map(|((_, a), b)| spread(a, &b))
+        .unwrap_or(0.0);
+    let neg_spread = spread(&logits_neg, &want_logits);
+    let neg_rejected = neg_v0_moe > v0_moe_drift || neg_spread > logit_drift;
+    println!(
+        "{:<40} {} (corrupted v0.moe_out {:.3e} vs {:.3e}; logits {:.3e} vs {:.3e})",
+        "negative control",
+        if neg_rejected { "ok (rejected)" } else { "FAIL (not detected)" },
+        neg_v0_moe,
+        v0_moe_drift,
+        neg_spread,
+        logit_drift
+    );
+    ok &= neg_rejected;
+    checked += 1;
+
+    if !skipped.is_empty() {
+        println!("\nnot in the goldens (skipped): {}", skipped.join(", "));
+    }
+    println!("\n{checked} checks, {}", if ok { "all passed" } else { "SOME FAILED" });
+    if !ok {
+        std::process::exit(1);
+    }
+}
+
+fn run_qwen4(
+    model_dir: &Path,
+    dump_dir: &Path,
+    fp32_dir: Option<PathBuf>,
+    inject_dir: PathBuf,
+) {
     let cfg = Config::load(model_dir).expect("config");
     let tc = &cfg.text_config;
     let n_layers = tc.num_hidden_layers;
@@ -241,10 +829,6 @@ fn main() {
     // is a direct measurement of what a different-but-equally-valid selection
     // changes, which is the term the second run's bound needs -- no fp32 dump
     // and no fitted constant.
-    let inject_dir = args
-        .get(4)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("tmp/forwardcheck-inject"));
     write_injections(&g, &inject_dir);
 
     engine.set_indexer_injection(Some(inject_dir.display().to_string()), None);
@@ -346,7 +930,7 @@ fn main() {
                     .filter(|&r| a[r * width..(r + 1) * width] != b[r * width..(r + 1) * width])
                     .count()
             };
-            let n_entry = (got.iter().zip(&want).filter(|(a, b)| a != b).count()) as usize;
+            let n_entry = got.iter().zip(&want).filter(|(a, b)| a != b).count();
 
             // The selection's index space is token positions, so row `r` can
             // attend at most `0..=r`.  When the budget is large enough that

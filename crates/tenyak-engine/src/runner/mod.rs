@@ -19,7 +19,9 @@ use crate::spec::DrafterCaps;
 use crate::state::KvBank;
 use crate::vision::Grid;
 
+pub mod inkling2;
 pub mod qwen4;
+pub use inkling2::Inkling2Runner;
 pub use qwen4::Qwen4Runner;
 
 /// Rows of logits per `lm_head` GEMM in [`crate::Engine::logits_of_rows`].
@@ -346,6 +348,29 @@ impl Runtime {
         Ok(out)
     }
 
+    /// Copy `need` fp32 values from device pointer `src` through the reusable
+    /// pinned host staging buffer into `Vec<f32>`.
+    pub(crate) fn download_f32_logits_ptr(
+        &mut self,
+        src: *const c_void,
+        need: usize,
+        label: &'static str,
+    ) -> Result<Vec<f32>, String> {
+        let bytes = need * 4;
+        if self.logits_stage.bytes() < bytes {
+            self.logits_stage = tenyak_cuda::PinnedBuf::new(bytes)
+                .map_err(|e| format!("logits staging: {e}"))?;
+        }
+        let staged = unsafe { self.logits_stage.host_slice_mut::<f32>(need) };
+        let rc = unsafe {
+            tenyak_cuda::device_to_host(staged.as_mut_ptr() as *mut c_void, src, bytes)
+        };
+        if rc != 0 {
+            return Err(format!("{label}: cuda {rc}"));
+        }
+        Ok(staged.to_vec())
+    }
+
     pub(crate) fn drop_graphs(&mut self) {
         self.graphs.clear();
     }
@@ -385,66 +410,77 @@ impl Runtime {
 /// Architecture-specific model runner.
 pub enum ModelRunner {
     Qwen4(Box<Qwen4Runner>),
+    Inkling2(Box<Inkling2Runner>),
 }
 
 impl ModelRunner {
     pub fn arch(&self) -> ModelArch {
         match self {
             Self::Qwen4(_) => ModelArch::Qwen4Moe,
+            Self::Inkling2(_) => ModelArch::Inkling2Loop,
         }
     }
 
     pub fn slots(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.state.slots,
+            Self::Inkling2(i) => i.state.slots,
         }
     }
 
     pub fn max_len(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.state.max_len,
+            Self::Inkling2(i) => i.state.max_len,
         }
     }
 
     pub fn max_tokens(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.ws.max_tokens,
+            Self::Inkling2(i) => i.ws.max_tokens,
         }
     }
 
     pub fn logits_rows(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.ws.logits_rows,
+            Self::Inkling2(i) => i.ws.logits_rows,
         }
     }
 
     pub fn seq_len(&self, slot: usize) -> usize {
         match self {
             Self::Qwen4(q) => q.state.seq_len[slot],
+            Self::Inkling2(i) => i.state.seq_len[slot],
         }
     }
 
     pub fn set_seq_len(&mut self, slot: usize, len: usize) {
         match self {
             Self::Qwen4(q) => q.state.seq_len[slot] = len,
+            Self::Inkling2(i) => i.state.seq_len[slot] = len,
         }
     }
 
     pub fn is_slot_in_use(&self, slot: usize) -> bool {
         match self {
             Self::Qwen4(q) => q.state.in_use[slot],
+            Self::Inkling2(i) => i.state.in_use[slot],
         }
     }
 
     pub(crate) fn set_slot_in_use_for_test(&mut self, slot: usize, in_use: bool) -> Option<bool> {
         match self {
             Self::Qwen4(q) => q.state.in_use.get_mut(slot).map(|u| std::mem::replace(u, in_use)),
+            Self::Inkling2(i) => i.state.in_use.get_mut(slot).map(|u| std::mem::replace(u, in_use)),
         }
     }
 
     pub(crate) fn seq_len_mut(&mut self) -> &mut Vec<usize> {
         match self {
             Self::Qwen4(q) => &mut q.state.seq_len,
+            Self::Inkling2(i) => &mut i.state.seq_len,
         }
     }
 
@@ -465,12 +501,24 @@ impl ModelRunner {
                 }
                 Ok(())
             }
+            Self::Inkling2(i) => {
+                let slots = i.state.slots;
+                if i.state.in_use.len() != slots || i.state.seq_len.len() != slots {
+                    return Err(format!(
+                        "kvpool/slot-vectors: slot vectors have lengths ({}, {}), expected {slots}",
+                        i.state.in_use.len(),
+                        i.state.seq_len.len(),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
     pub fn is_paged(&self) -> bool {
         match self {
             Self::Qwen4(q) => q.state.paged,
+            Self::Inkling2(i) => i.state.paged,
         }
     }
 
@@ -480,6 +528,7 @@ impl ModelRunner {
                 Some(h) => f(&[&q.state.qsa, h]),
                 None => f(&[&q.state.qsa]),
             },
+            Self::Inkling2(i) => f(&[&i.state.global_kv]),
         }
     }
 
@@ -496,60 +545,70 @@ impl ModelRunner {
     pub fn kv_remap_for_test(&self, qi: usize, slot: usize, row: usize) -> Result<(), String> {
         match self {
             Self::Qwen4(q) => q.state.kv_remap_for_test(qi, slot, row),
+            Self::Inkling2(i) => i.state.global_kv.kv_remap_for_test(qi, slot, row),
         }
     }
 
     pub fn state_device_bytes(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.state.device_bytes(),
+            Self::Inkling2(i) => i.state.device_bytes(),
         }
     }
 
     pub fn ws_device_bytes(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.ws.device_bytes(),
+            Self::Inkling2(i) => i.ws.device_bytes(),
         }
     }
 
     pub fn per_slot_bytes(&self) -> (usize, usize) {
         match self {
             Self::Qwen4(q) => q.state.per_slot_bytes(),
+            Self::Inkling2(i) => i.state.per_slot_bytes(),
         }
     }
 
     pub fn step_cost(&self, rows: usize) -> f64 {
         match self {
             Self::Qwen4(q) => q.step_cost(rows),
+            Self::Inkling2(i) => i.step_cost(rows),
         }
     }
 
     pub fn draft_vocab_policy(&self) -> DraftVocabPolicy {
         match self {
             Self::Qwen4(q) => q.draft_vocab_policy(),
+            Self::Inkling2(i) => i.draft_vocab_policy(),
         }
     }
 
     pub fn drafter_caps(&self) -> DrafterCaps {
         match self {
             Self::Qwen4(q) => q.drafter.caps(q.ws.logits_rows),
+            Self::Inkling2(i) => crate::spec::Drafter::None.caps(i.ws.logits_rows),
         }
     }
 
     pub fn drafter_multi_k_cap(&self, n: usize, spec_k: usize) -> usize {
         match self {
             Self::Qwen4(q) => q.drafter.multi_k_cap(n, spec_k),
+            Self::Inkling2(_) => 0,
         }
     }
 
     pub fn drafter_state_device_bytes(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.drafter.state_device_bytes(),
+            Self::Inkling2(_) => 0,
         }
     }
 
     pub fn has_vision(&self) -> bool {
         match self {
             Self::Qwen4(q) => q.vision.is_some(),
+            Self::Inkling2(_) => false,
         }
     }
 
@@ -558,36 +617,42 @@ impl ModelRunner {
             Self::Qwen4(q) => {
                 q.image_token_id == Some(tok as u64) || q.video_token_id == Some(tok as u64)
             }
+            Self::Inkling2(i) => i.image_token_id == Some(tok as u64),
         }
     }
 
     pub fn video_token_id(&self) -> Option<u64> {
         match self {
             Self::Qwen4(q) => q.video_token_id,
+            Self::Inkling2(_) => None,
         }
     }
 
     pub fn image_token_id(&self) -> Option<u64> {
         match self {
             Self::Qwen4(q) => q.image_token_id,
+            Self::Inkling2(i) => i.image_token_id,
         }
     }
 
     pub fn prefix_fingerprint(&self, rt: &Runtime) -> [u8; 32] {
         match self {
             Self::Qwen4(q) => q.prefix_fingerprint(rt),
+            Self::Inkling2(i) => i.prefix_fingerprint(rt),
         }
     }
 
     pub fn capture_point_meta(&self, slot: usize) -> Vec<u8> {
         match self {
             Self::Qwen4(q) => q.capture_point_meta(slot),
+            Self::Inkling2(_) => Vec::new(),
         }
     }
 
     pub fn restore_point_meta(&mut self, slot: usize, meta: &[u8]) {
         match self {
             Self::Qwen4(q) => q.restore_point_meta(slot, meta),
+            Self::Inkling2(_) => {}
         }
     }
 
@@ -602,12 +667,14 @@ impl ModelRunner {
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         match self {
             Self::Qwen4(q) => q.prefix_pieces(slot),
+            Self::Inkling2(i) => i.prefix_pieces(slot),
         }
     }
 
     pub fn prefix_kv_token_bytes(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.prefix_kv_token_bytes(),
+            Self::Inkling2(i) => i.prefix_kv_token_bytes(),
         }
     }
 
@@ -619,30 +686,39 @@ impl ModelRunner {
     ) -> Vec<(*mut c_void, usize, Part)> {
         match self {
             Self::Qwen4(q) => q.prefix_store_ranges(slot, r, head_rows),
+            Self::Inkling2(i) => i.prefix_store_ranges(slot, r),
         }
     }
 
     pub fn has_mrope(&self, slot: usize) -> bool {
         match self {
             Self::Qwen4(q) => !q.mrope_spans[slot].is_empty(),
+            Self::Inkling2(_) => false,
         }
     }
 
     pub fn clear_mrope(&mut self, slot: usize) {
         match self {
             Self::Qwen4(q) => q.mrope_spans[slot].clear(),
+            Self::Inkling2(_) => {}
         }
     }
 
     pub fn retain_mrope(&mut self, slot: usize, pos: usize) {
         match self {
             Self::Qwen4(q) => q.mrope_spans[slot].retain(|sp| sp.end <= pos),
+            Self::Inkling2(_) => {}
         }
     }
 
     pub fn prefix_skip_recurrent_pieces(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.state.n_linear,
+            Self::Inkling2(i) => {
+                i.state.num_swa_visits * 4
+                    + i.state.num_global_visits * 2
+                    + i.state.num_visits * 2
+            }
         }
     }
 
@@ -680,6 +756,13 @@ impl ModelRunner {
                 }
                 ranges
             }
+            Self::Inkling2(i) => i
+                .state
+                .positional_ranges(src, r)
+                .into_iter()
+                .zip(i.state.positional_ranges(dst, r))
+                .map(|(s, d)| (d.0, s.0, s.1, kv_copy))
+                .collect(),
         }
     }
 
@@ -702,24 +785,31 @@ impl ModelRunner {
                 parts.push(("running", q.prefix_pieces(slot)));
                 parts
             }
+            Self::Inkling2(i) => vec![
+                ("trunk kv", i.state.positional_ranges(slot, len)),
+                ("running", i.prefix_pieces(slot)),
+            ],
         }
     }
 
     pub fn head_rows(&self, slot: usize) -> usize {
         match self {
             Self::Qwen4(q) => q.drafter.head_rows(slot),
+            Self::Inkling2(_) => 0,
         }
     }
 
     pub fn set_head_rows(&mut self, slot: usize, rows: usize) {
         match self {
             Self::Qwen4(q) => q.drafter.set_head_rows(slot, rows),
+            Self::Inkling2(_) => {}
         }
     }
 
     pub fn copy_slot_meta(&mut self, src: usize, dst: usize) {
         match self {
             Self::Qwen4(q) => q.drafter.copy_slot_meta(src, dst),
+            Self::Inkling2(_) => {}
         }
     }
 }

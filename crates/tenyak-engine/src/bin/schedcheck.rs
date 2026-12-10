@@ -61,7 +61,7 @@ impl RequestHooks for Seeded {
     }
     fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
 }
-use tenyak_model::Config;
+use tenyak_model::ModelConfig;
 
 fn prompt(seed: usize, len: usize, vocab: usize) -> Vec<u32> {
     (0..len).map(|i| ((seed * 977 + i * 13 + 3) % (vocab - 1)) as u32).collect()
@@ -112,8 +112,8 @@ fn main() {
         std::process::exit(2);
     }
     let model_dir = Path::new(&args[1]);
-    let cfg = Config::load(model_dir).expect("config");
-    let vocab = cfg.text_config.vocab_size;
+    let cfg = ModelConfig::from_dir(model_dir).expect("config");
+    let vocab = cfg.common.unpadded_vocab_size;
 
     // `--invariants-smoke`: drive the scheduler through the prefix cache, the
     // store, `n > 1` forks, cancels and a shrunk pooled KV budget, checking
@@ -749,8 +749,8 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
 /// `--invariants`: the red tests behind the cancel, fork-slot and fork-KV-sizing
 /// defects.  Every section asserts; a violation prints a `FAIL` line and the
 /// run ends `schedcheck: FAIL`.
-fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
-    let vocab = cfg.text_config.vocab_size;
+fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
+    let vocab = cfg.common.unpadded_vocab_size;
     // Every section below samples tokens, which a model stopped early cannot
     // produce.  Fail with a message instead of panicking deep in the scheduler.
     if std::env::var_os("TENYAK_MAX_LAYERS").is_some() {
@@ -874,7 +874,7 @@ fn run_invariants(model_dir: &Path, cfg: &tenyak_model::Config, seed: u64) {
     // ---- section 2: a forked choice is not preempted at its first step --
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");
-    let row = StatePool::kv_row_bytes(&cfg.text_config, KvDtype::Bf16).expect("kv row");
+    let row = StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
     let rows_per_page = page / row;
     let pos = rows_per_page - KV_PAD - 4;
     let max_len = (2 * rows_per_page).max(16384);
@@ -2115,14 +2115,14 @@ fn drain_to_idle(sc: &mut Scheduler, label: &str, max: usize, fails: &mut usize)
 /// restored, on one pooled 3-slot engine.  Hands the engine back clean (every
 /// slot released, nothing mapped, `kv_budget_shrunk` still false) for the
 /// randomized driver.
-fn run_negative_controls(model_dir: &Path, cfg: &tenyak_model::Config, vocab: usize) -> (Engine, usize) {
+fn run_negative_controls(model_dir: &Path, cfg: &ModelConfig, vocab: usize) -> (Engine, usize) {
     let mut fails = 0usize;
     let mut tally = (0usize, 0usize);
 
     // A prompt must be able to straddle a KV page boundary, or `kv_reserved()`
     // is structurally 0 and `scheduler/kv-budget` cannot be controlled.
     let page = tenyak_cuda::VmmRange::granularity();
-    let row = StatePool::kv_row_bytes(&cfg.text_config, KvDtype::Bf16).expect("kv row");
+    let row = StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
     let rows_per_page = page / row;
     let max_len = (2 * rows_per_page).max(16384);
     let long_pos = rows_per_page - KV_PAD + 4;

@@ -428,6 +428,8 @@ struct TyLt {
     size_t workspace_bytes;
     LtPlan plans[LT_PLAN_SLOTS];
     int plan_count;
+    LtPlan plans_f32[LT_PLAN_SLOTS];
+    int plan_f32_count;
     LtBiasPlan bias_plans[LT_BIAS_SLOTS];
     int bias_next;
 };
@@ -440,7 +442,11 @@ extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
     }
     lt->workspace_bytes = workspace_mb * 1024ull * 1024ull;
     lt->plan_count = 0;
-    for (int i = 0; i < LT_PLAN_SLOTS; ++i) lt->plans[i].valid = false;
+    lt->plan_f32_count = 0;
+    for (int i = 0; i < LT_PLAN_SLOTS; ++i) {
+        lt->plans[i].valid = false;
+        lt->plans_f32[i].valid = false;
+    }
     lt->bias_next = 0;
     for (int i = 0; i < LT_BIAS_SLOTS; ++i) {
         lt->bias_plans[i].valid = false;
@@ -456,15 +462,19 @@ extern "C" TyLt *ty_lt_create(size_t workspace_mb) {
 
 extern "C" void ty_lt_destroy(TyLt *lt) {
     if (!lt) return;
-    for (int i = 0; i < lt->plan_count; ++i) {
-        LtPlan *p = &lt->plans[i];
-        if (p->valid) {
-            if (p->lc) cublasLtMatrixLayoutDestroy(p->lc);
-            if (p->lb) cublasLtMatrixLayoutDestroy(p->lb);
-            if (p->la) cublasLtMatrixLayoutDestroy(p->la);
-            if (p->op) cublasLtMatmulDescDestroy(p->op);
+    auto destroy_plans = [](LtPlan *plans, int count) {
+        for (int i = 0; i < count; ++i) {
+            LtPlan *p = &plans[i];
+            if (p->valid) {
+                if (p->lc) cublasLtMatrixLayoutDestroy(p->lc);
+                if (p->lb) cublasLtMatrixLayoutDestroy(p->lb);
+                if (p->la) cublasLtMatrixLayoutDestroy(p->la);
+                if (p->op) cublasLtMatmulDescDestroy(p->op);
+            }
         }
-    }
+    };
+    destroy_plans(lt->plans, lt->plan_count);
+    destroy_plans(lt->plans_f32, lt->plan_f32_count);
     for (int i = 0; i < LT_BIAS_SLOTS; ++i) {
         LtBiasPlan *p = &lt->bias_plans[i];
         if (p->valid) {
@@ -759,6 +769,104 @@ extern "C" int ty_lt_gemm_bf16_bias(TyLt *lt, void *stream, const void *A, const
         return -1;
     }
     return 0;
+}
+
+// C_f32[m, n] = A_bf16[m, k] * W_bf16[n, k]^T, row-major, fp32 compute & output.
+extern "C" int ty_lt_gemm_bf16_f32(TyLt *lt, void *stream, const void *A,
+                                   const void *W, float *C, int m, int n, int k) {
+    const float alpha = 1.0f, beta = 0.0f;
+
+    for (int i = 0; i < lt->plan_f32_count; ++i) {
+        LtPlan *p = &lt->plans_f32[i];
+        if (p->valid && p->m == m && p->n == n && p->k == k) {
+            cublasStatus_t ms = cublasLtMatmul(
+                lt->handle, p->op, &alpha, W, p->la, A, p->lb, &beta, C, p->lc,
+                C, p->lc, &p->algo, lt->workspace, lt->workspace_bytes,
+                (cudaStream_t)stream);
+            if (ms != CUBLAS_STATUS_SUCCESS) {
+                fprintf(stderr, "[tenyak] cublasLtMatmul(f32) failed: %d\n", (int)ms);
+                return -5;
+            }
+            return 0;
+        }
+    }
+
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    int status = 0;
+
+    if (cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
+        CUBLAS_STATUS_SUCCESS)
+        return -1;
+    cublasOperation_t transa = CUBLAS_OP_T, transb = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa));
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb));
+
+    if (cublasLtMatrixLayoutCreate(&la, CUDA_R_16BF, k, n, k) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&lb, CUDA_R_16BF, k, m, k) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&lc, CUDA_R_32F, n, m, n) != CUBLAS_STATUS_SUCCESS) {
+        status = -2;
+        goto cleanup;
+    }
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        status = -3;
+        goto cleanup;
+    }
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &lt->workspace_bytes, sizeof(lt->workspace_bytes));
+    {
+        uint32_t mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
+    }
+
+    {
+        constexpr int MAX_CAND = 8;
+        cublasLtMatmulHeuristicResult_t heur[MAX_CAND];
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            lt->handle, op, la, lb, lc, lc, pref, MAX_CAND, heur, &returned);
+        if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+            status = -4;
+            goto cleanup;
+        }
+        int chosen = -1;
+        cublasStatus_t ms = CUBLAS_STATUS_NOT_SUPPORTED;
+        for (int c = 0; c < returned; ++c) {
+            ms = cublasLtMatmul(
+                lt->handle, op, &alpha, W, la, A, lb, &beta, C, lc, C, lc,
+                &heur[c].algo, lt->workspace, lt->workspace_bytes,
+                (cudaStream_t)stream);
+            if (ms == CUBLAS_STATUS_SUCCESS) {
+                chosen = c;
+                break;
+            }
+        }
+        if (chosen < 0) {
+            fprintf(stderr, "[tenyak] cublasLtMatmul(f32) failed: %d\n", (int)ms);
+            status = -5;
+            goto cleanup;
+        }
+        cublasLtMatmulPreferenceDestroy(pref);
+        pref = nullptr;
+        if (lt->plan_f32_count < LT_PLAN_SLOTS) {
+            LtPlan *p = &lt->plans_f32[lt->plan_f32_count++];
+            p->m = m; p->n = n; p->k = k;
+            p->op = op; p->la = la; p->lb = lb; p->lc = lc;
+            p->algo = heur[chosen].algo; p->valid = true;
+            return 0;
+        }
+    }
+
+cleanup:
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (lc) cublasLtMatrixLayoutDestroy(lc);
+    if (lb) cublasLtMatrixLayoutDestroy(lb);
+    if (la) cublasLtMatrixLayoutDestroy(la);
+    if (op) cublasLtMatmulDescDestroy(op);
+    return status;
 }
 
 // ---- CUDA graphs -----------------------------------------------------------

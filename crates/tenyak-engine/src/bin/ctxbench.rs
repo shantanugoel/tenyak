@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use tenyak_engine::Engine;
-use tenyak_model::Config;
+use tenyak_model::ModelConfig;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -44,9 +44,9 @@ fn main() {
     let decode: usize = arg(&args, "--decode").map(|v| v.parse().unwrap()).unwrap_or(8);
     let repeat: usize = arg(&args, "--repeat").map(|v| v.parse().unwrap()).unwrap_or(1);
 
-    let cfg = Config::load(model_dir).expect("config");
-    let vocab = cfg.text_config.vocab_size;
-    let eos = cfg.text_config.eos_token_id().unwrap_or(0);
+    let cfg = ModelConfig::from_dir(model_dir).expect("config");
+    let vocab = cfg.common.unpadded_vocab_size;
+    let eos = cfg.common.eos_token_ids.first().copied().unwrap_or(0);
 
     let t_load = Instant::now();
     // one batched call carries `slots * chunk` rows; the pool has to hold the

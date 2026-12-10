@@ -24,7 +24,7 @@ use std::os::raw::c_void;
 
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{memset, DeviceBuf, Stream, VmmRange};
-use tenyak_model::TextConfig;
+use tenyak_model::{ArchConfig, ModelConfig, TextConfig};
 
 /// A `[n_layer, slots, ...]` buffer plus the size of one `(layer, slot)` slice.
 pub struct Layered {
@@ -32,7 +32,7 @@ pub struct Layered {
     /// Bytes of one `(layer, slot)` slice.
     pub per: usize,
     /// Number of layers in this buffer.
-    layers: usize,
+    pub(crate) layers: usize,
     /// Number of slots in this buffer.
     slots: usize,
 }
@@ -696,6 +696,16 @@ impl StatePool {
     /// Bytes of one token's row of the K (or V) cache in `kv_dtype`.
     pub fn kv_row_bytes(cfg: &TextConfig, kv_dtype: KvDtype) -> Result<usize, String> {
         kv_row_bytes(cfg.num_key_value_heads, cfg.head_dim(), kv_dtype)
+    }
+
+    /// Bytes of one token's row of the K (or V) cache in `kv_dtype` for any model arch.
+    pub fn kv_row_bytes_for_model(cfg: &ModelConfig, kv_dtype: KvDtype) -> Result<usize, String> {
+        match &cfg.arch {
+            ArchConfig::Qwen4Moe(tc) => Self::kv_row_bytes(tc, kv_dtype),
+            ArchConfig::Inkling2Loop(tc) => {
+                kv_row_bytes(tc.num_key_value_heads, tc.head_dim, kv_dtype)
+            }
+        }
     }
 
     /// The layout of a paged pool for `max_len`: `max_len` and `max_groups`

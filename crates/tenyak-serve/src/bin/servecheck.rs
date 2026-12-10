@@ -100,7 +100,10 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
-    let vocab = tenyak_model::Config::load(dir).expect("config").text_config.vocab_size;
+    let vocab = tenyak_model::ModelConfig::from_dir(dir)
+        .expect("config")
+        .common
+        .unpadded_vocab_size;
     let mut failures = 0usize;
     let mut check = |name: &str, ok: bool, detail: String| {
         if ok {
