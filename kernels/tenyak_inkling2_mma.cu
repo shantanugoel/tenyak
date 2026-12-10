@@ -20,6 +20,7 @@
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cfloat>
 #include <cmath>
@@ -552,21 +553,41 @@ extern "C" int ty_inkling_swiglu_interleaved_bf16(const void *w13_out, void *out
 #define INK_MD_WARPS 8
 #define INK_MD_NPW 2
 
+__device__ __forceinline__ float dot8_nvfp4_u32(uint32_t x, uint32_t w) {
+    uint32_t xh0, xh1, xh2, xh3;
+    uint32_t wh0, wh1, wh2, wh3;
+    asm("{ .reg .b8 x0, x1, x2, x3;\n"
+        "  mov.b32 {x0, x1, x2, x3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, x0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, x1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, x2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, x3; }\n"
+        : "=r"(xh0), "=r"(xh1), "=r"(xh2), "=r"(xh3)
+        : "r"(x));
+    asm("{ .reg .b8 w0, w1, w2, w3;\n"
+        "  mov.b32 {w0, w1, w2, w3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, w0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, w1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, w2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, w3; }\n"
+        : "=r"(wh0), "=r"(wh1), "=r"(wh2), "=r"(wh3)
+        : "r"(w));
+    const __half2 p0 = __hmul2(*reinterpret_cast<const __half2 *>(&xh0),
+                               *reinterpret_cast<const __half2 *>(&wh0));
+    const __half2 p1 = __hmul2(*reinterpret_cast<const __half2 *>(&xh1),
+                               *reinterpret_cast<const __half2 *>(&wh1));
+    const __half2 p2 = __hmul2(*reinterpret_cast<const __half2 *>(&xh2),
+                               *reinterpret_cast<const __half2 *>(&wh2));
+    const __half2 p3 = __hmul2(*reinterpret_cast<const __half2 *>(&xh3),
+                               *reinterpret_cast<const __half2 *>(&wh3));
+    const __half2 s01 = __hadd2(p0, p1);
+    const __half2 s23 = __hadd2(p2, p3);
+    const float2 f = __half22float2(__hadd2(s01, s23));
+    return f.x + f.y;
+}
+
 __device__ __forceinline__ float dot16_nvfp4(uint2 xq, uint2 wq) {
-    const uint32_t x0 = xq.x, x1 = xq.y;
-    const uint32_t w0 = wq.x, w1 = wq.y;
-    float s = 0.f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int sh = i * 4;
-        s = fmaf(e2m1_value((x0 >> sh) & 0xfu), e2m1_value((w0 >> sh) & 0xfu), s);
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int sh = i * 4;
-        s = fmaf(e2m1_value((x1 >> sh) & 0xfu), e2m1_value((w1 >> sh) & 0xfu), s);
-    }
-    return s;
+    return dot8_nvfp4_u32(xq.x, wq.x) + dot8_nvfp4_u32(xq.y, wq.y);
 }
 
 __device__ __forceinline__ float dot16_mxfp8(uint4 xq, uint4 wq) {
@@ -1646,6 +1667,48 @@ __global__ __launch_bounds__(256) void k_inkling_f32_to_bf16(const float *__rest
     if (i < n) dst[i] = to_b(src[i]);
 }
 
+__global__ __launch_bounds__(256) void k_inkling_moe_combine_vec8(
+    const bf16 *__restrict__ y_sorted, const int *__restrict__ src2dst,
+    const float *__restrict__ router_w, bf16 *__restrict__ out, int T, int top_k, int H) {
+    pdl_trigger();
+    pdl_wait_launder(y_sorted, src2dst, router_w, out);
+
+    const int t = blockIdx.x;
+    const int c8 = blockIdx.y * blockDim.x + threadIdx.x;
+    const int vecs = H >> 3;
+    if (t >= T) return;
+
+    __shared__ int sh_slot[32];
+    __shared__ float sh_w[32];
+    const bool use_smem = (top_k <= 32);
+    if (use_smem) {
+        if (threadIdx.x < top_k) {
+            const int p = t * top_k + threadIdx.x;
+            sh_slot[threadIdx.x] = src2dst[p];
+            sh_w[threadIdx.x] = router_w[p];
+        }
+        __syncthreads();
+    }
+    if (c8 >= vecs) return;
+
+    const int c = c8 << 3;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < top_k; ++j) {
+        const int slot = use_smem ? sh_slot[j] : src2dst[t * top_k + j];
+        if (slot < 0) continue;
+        const float w = use_smem ? sh_w[j] : router_w[t * top_k + j];
+        const uint4 xv = *reinterpret_cast<const uint4 *>(y_sorted + (size_t)slot * H + c);
+        const bf16 *xb = reinterpret_cast<const bf16 *>(&xv);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) acc[q] = fmaf(w, to_f(xb[q]), acc[q]);
+    }
+    uint4 ov;
+    bf16 *ob = reinterpret_cast<bf16 *>(&ov);
+#pragma unroll
+    for (int q = 0; q < 8; ++q) ob[q] = to_b(acc[q]);
+    *reinterpret_cast<uint4 *>(out + (size_t)t * H + c) = ov;
+}
+
 __global__ __launch_bounds__(256) void k_inkling_moe_combine(
     const bf16 *__restrict__ y_sorted, const int *__restrict__ src2dst,
     const float *__restrict__ router_w, bf16 *__restrict__ out, int T, int top_k, int H) {
@@ -1687,6 +1750,14 @@ extern "C" int ty_inkling_moe_combine_sorted(const void *y_sorted, const int *sr
                                       void *stream) {
     if (T <= 0) return 0;
     if (top_k <= 0 || H <= 0) return -1;
+    const bool aligned16 = ((((uintptr_t)y_sorted) | ((uintptr_t)out)) & 15) == 0;
+    if ((H & 7) == 0 && aligned16) {
+        const int vecs = H >> 3;
+        dim3 g((unsigned)T, (unsigned)((vecs + 255) / 256));
+        TY_CHECK(launch_pdl(k_inkling_moe_combine_vec8, g, dim3(256), 0, (cudaStream_t)stream,
+                            (const bf16 *)y_sorted, src2dst, router_w, (bf16 *)out, T, top_k, H));
+        return 0;
+    }
     dim3 g((unsigned)T, (unsigned)((H + 255) / 256));
     TY_CHECK(launch_pdl(k_inkling_moe_combine, g, dim3(256), 0, (cudaStream_t)stream,
                         (const bf16 *)y_sorted, src2dst, router_w, (bf16 *)out, T, top_k, H));

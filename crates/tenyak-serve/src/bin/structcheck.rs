@@ -141,10 +141,11 @@ fn main() {
     let t0 = Instant::now();
     let mut engine = Engine::new(dir, ROW_BUDGET, SLOTS, MAX_LEN, SLOTS.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS))
         .expect("engine");
-    let dflash = engine.enable_dflash_from_env().expect("dflash");
-    let drafter = if dflash { "DFlash2" } else { "MTP" };
-    if !dflash && engine.mtp().is_none() {
-        println!("structcheck: the checkpoint has no MTP head and TENYAK_DFLASH is not set; nothing to check");
+    let _dflash = engine.enable_dflash_from_env().expect("dflash");
+    let caps = engine.drafter_caps();
+    let drafter = caps.name;
+    if caps.max_k == 0 {
+        println!("structcheck: the checkpoint has no speculative drafter and TENYAK_DFLASH is not set; nothing to check");
         std::process::exit(1);
     }
     let vocab = engine.unpadded_vocab_size();
@@ -344,7 +345,7 @@ fn main() {
     }
 
     let mut modes: Vec<(String, usize)> = vec![(format!("{drafter} (default k)"), default_spec_k().max(1))];
-    if !dflash {
+    if caps.needs_post_sync {
         modes.push(("MTP k=3".into(), 3));
     }
     for (name, k) in &modes {

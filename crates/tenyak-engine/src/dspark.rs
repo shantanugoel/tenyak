@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{
-    bf16_to_f32, dflash as dk, f32_to_bf16, legacy_sync, memcpy_async, memset, ops, DeviceBuf, Lt,
-    Stream, MEMCPY_DEVICE_TO_DEVICE,
+    bf16_to_f32, dflash as dk, f32_to_bf16, memcpy_async, memset, ops, DeviceBuf, Event, Lt,
+    PinnedBuf, Stream, MEMCPY_DEVICE_TO_DEVICE, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE,
 };
 use tenyak_model::safetensors::Dtype;
 use tenyak_model::{Inkling2MtpConfig, Inkling2TextConfig, ModelStore, TensorId};
@@ -37,9 +37,14 @@ use crate::state::KvBank;
 
 const NSPLIT: usize = 8;
 pub(crate) const SWA_RING_SLACK: usize = 32;
+const SPECIAL_FIRST: usize = 199_998;
 
 fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
     DeviceBuf::new(bytes.max(16)).map_err(|e| format!("dspark {what}: cuda {e}"))
+}
+
+fn pbuf(bytes: usize, what: &str) -> Result<PinnedBuf, String> {
+    PinnedBuf::new(bytes.max(16)).map_err(|e| format!("dspark {what}: cuda {e}"))
 }
 
 fn req_mtp_tensor(
@@ -69,13 +74,11 @@ struct DsparkLayerWeights {
     post_attention_layernorm: *const c_void,
     qkv_proj: DeviceBuf,
     o_proj: *const c_void,
-    k_proj_ctx: *const c_void,
-    v_proj_ctx: *const c_void,
+    kv_proj_ctx: DeviceBuf,
     q_norm: *const c_void,
     k_norm: *const c_void,
     k_norm_ctx: *const c_void,
-    gate_proj: *const c_void,
-    up_proj: *const c_void,
+    gate_up_proj: DeviceBuf,
     down_proj: *const c_void,
     /// `(is_swa, cache_layer_idx)` into either `swa_ring` (`true`) or `full_kv` (`false`).
     cache_target: (bool, usize),
@@ -181,7 +184,10 @@ impl DsparkState {
     pub fn per_slot_bytes(&self) -> (usize, usize) {
         let fixed = self.swa_ring.as_ref().map_or(0, |_| self.swa_slot_bytes)
             + self.h * 2
-            + self.full_kv.as_ref().map_or(0, KvBank::fixed_per_slot_bytes);
+            + self
+                .full_kv
+                .as_ref()
+                .map_or(0, KvBank::fixed_per_slot_bytes);
         let per_tok = self.full_kv.as_ref().map_or(0, KvBank::per_token_bytes);
         (fixed, per_tok)
     }
@@ -190,18 +196,24 @@ impl DsparkState {
 struct DsparkWorkspace {
     taps: DeviceBuf,
     ctx_mix: DeviceBuf,
-    ctx_k: DeviceBuf,
-    ctx_v: DeviceBuf,
+    ctx_kv: DeviceBuf,
+
+    ingest_cap: usize,
+    ingest_seq_cap: usize,
+    ingest_meta: DeviceBuf,
+    ingest_stage: PinnedBuf,
+    ingest_event: Event,
 
     anchor_ids: DeviceBuf,
+    anchor_stage: PinnedBuf,
+    draft_event: Event,
     anchor_emb: DeviceBuf,
     x: DeviceBuf,
     n: DeviceBuf,
     n2: DeviceBuf,
     qkv: DeviceBuf,
     att: DeviceBuf,
-    g: DeviceBuf,
-    u: DeviceBuf,
+    gu: DeviceBuf,
     act: DeviceBuf,
     ml: DeviceBuf,
     acc: DeviceBuf,
@@ -217,6 +229,9 @@ struct DsparkWorkspace {
     rnn_proj_out: DeviceBuf,
     prev_tok: DeviceBuf,
     out_toks: DeviceBuf,
+    out_probs: DeviceBuf,
+    out_tok_stage: PinnedBuf,
+    out_prob_stage: PinnedBuf,
     fold_val: DeviceBuf,
     fold_idx: DeviceBuf,
 }
@@ -225,8 +240,8 @@ impl DsparkWorkspace {
     fn device_bytes(&self) -> usize {
         self.taps.bytes()
             + self.ctx_mix.bytes()
-            + self.ctx_k.bytes()
-            + self.ctx_v.bytes()
+            + self.ctx_kv.bytes()
+            + self.ingest_meta.bytes()
             + self.anchor_ids.bytes()
             + self.anchor_emb.bytes()
             + self.x.bytes()
@@ -234,8 +249,7 @@ impl DsparkWorkspace {
             + self.n2.bytes()
             + self.qkv.bytes()
             + self.att.bytes()
-            + self.g.bytes()
-            + self.u.bytes()
+            + self.gu.bytes()
             + self.act.bytes()
             + self.ml.bytes()
             + self.acc.bytes()
@@ -250,6 +264,7 @@ impl DsparkWorkspace {
             + self.rnn_proj_out.bytes()
             + self.prev_tok.bytes()
             + self.out_toks.bytes()
+            + self.out_probs.bytes()
             + self.fold_val.bytes()
             + self.fold_idx.bytes()
     }
@@ -444,13 +459,31 @@ impl DsparkDrafter {
 
             // Fuse [q_proj; k_proj; v_proj] into one contiguous weight for single-GEMM QKV.
             let mut qkv_host = Vec::with_capacity(qkv_dim * h * 2);
-            qkv_host.extend_from_slice(&store.host_copy(q_id));
-            qkv_host.extend_from_slice(&store.host_copy(k_id));
-            qkv_host.extend_from_slice(&store.host_copy(v_id));
+            qkv_host.extend_from_slice(store.host_bytes(q_id));
+            qkv_host.extend_from_slice(store.host_bytes(k_id));
+            qkv_host.extend_from_slice(store.host_bytes(v_id));
             let qkv_proj = dbuf(qkv_host.len(), "qkv_proj")?;
             qkv_proj
                 .copy_from_host(&qkv_host)
                 .map_err(|e| format!("dspark qkv upload: {e}"))?;
+
+            // Fuse [k_proj_ctx; v_proj_ctx] into one contiguous weight for single-GEMM context KV.
+            let mut kv_ctx_host = Vec::with_capacity(2 * kv_dim * h * 2);
+            kv_ctx_host.extend_from_slice(store.host_bytes(k_ctx_id));
+            kv_ctx_host.extend_from_slice(store.host_bytes(v_ctx_id));
+            let kv_proj_ctx = dbuf(kv_ctx_host.len(), "kv_proj_ctx")?;
+            kv_proj_ctx
+                .copy_from_host(&kv_ctx_host)
+                .map_err(|e| format!("dspark kv_ctx upload: {e}"))?;
+
+            // Fuse [gate_proj; up_proj] into one contiguous weight for single-GEMM MLP.
+            let mut gu_host = Vec::with_capacity(2 * inter * h * 2);
+            gu_host.extend_from_slice(store.host_bytes(gate_id));
+            gu_host.extend_from_slice(store.host_bytes(up_id));
+            let gate_up_proj = dbuf(gu_host.len(), "gate_up_proj")?;
+            gate_up_proj
+                .copy_from_host(&gu_host)
+                .map_err(|e| format!("dspark gate_up upload: {e}"))?;
 
             layers.push(DsparkLayerWeights {
                 dflare_norm: store.device_ptr(dflare_id)? as *const c_void,
@@ -458,13 +491,11 @@ impl DsparkDrafter {
                 post_attention_layernorm: store.device_ptr(post_ln_id)? as *const c_void,
                 qkv_proj,
                 o_proj: store.device_ptr(o_id)? as *const c_void,
-                k_proj_ctx: store.device_ptr(k_ctx_id)? as *const c_void,
-                v_proj_ctx: store.device_ptr(v_ctx_id)? as *const c_void,
+                kv_proj_ctx,
                 q_norm: store.device_ptr(q_norm_id)? as *const c_void,
                 k_norm: store.device_ptr(k_norm_id)? as *const c_void,
                 k_norm_ctx: store.device_ptr(k_norm_ctx_id)? as *const c_void,
-                gate_proj: store.device_ptr(gate_id)? as *const c_void,
-                up_proj: store.device_ptr(up_id)? as *const c_void,
+                gate_up_proj,
                 down_proj: store.device_ptr(down_id)? as *const c_void,
                 cache_target,
             });
@@ -568,26 +599,34 @@ impl DsparkDrafter {
         let cap_tokens = max_tokens.max(1);
         let max_batch = slots.max(1);
         let max_rows = max_batch * block_size;
+        let ingest_cap = (max_batch * SWA_RING_SLACK).min(cap_tokens).max(64);
+        let ingest_seq_cap = max_batch;
+        let ingest_meta_bytes = (3 * ingest_cap + 2 * ingest_seq_cap) * 4;
         let (fv, fi) = dk::dspark_fold_scratch_bytes(max_batch);
         let ws = DsparkWorkspace {
             taps: dbuf(cap_tokens * ntaps * h * 2, "taps")?,
             ctx_mix: dbuf(cap_tokens * h * 2, "ctx_mix")?,
-            ctx_k: dbuf(cap_tokens * kv_dim * 2, "ctx_k")?,
-            ctx_v: dbuf(cap_tokens * kv_dim * 2, "ctx_v")?,
+            ctx_kv: dbuf(cap_tokens * 2 * kv_dim * 2, "ctx_kv")?,
+            ingest_cap,
+            ingest_seq_cap,
+            ingest_meta: dbuf(ingest_meta_bytes, "ingest_meta")?,
+            ingest_stage: pbuf(ingest_meta_bytes, "ingest_stage")?,
+            ingest_event: Event::new().map_err(|e| format!("dspark ingest_event: cuda {e}"))?,
             anchor_ids: dbuf(max_batch * 4, "anchor_ids")?,
+            anchor_stage: pbuf(max_batch * 4, "anchor_stage")?,
+            draft_event: Event::new().map_err(|e| format!("dspark draft_event: cuda {e}"))?,
             anchor_emb: dbuf(max_batch * h * 2, "anchor_emb")?,
             x: dbuf(max_rows * h * 2, "x")?,
             n: dbuf(max_rows * h * 2, "n")?,
             n2: dbuf(max_rows * h * 2, "n2")?,
             qkv: dbuf(max_rows * qkv_dim * 2, "qkv")?,
             att: dbuf(max_rows * q_dim * 2, "att")?,
-            g: dbuf(max_rows * inter * 2, "g")?,
-            u: dbuf(max_rows * inter * 2, "u")?,
+            gu: dbuf(max_rows * 2 * inter * 2, "gu")?,
             act: dbuf(max_rows * inter * 2, "act")?,
             ml: dbuf(block_size * nq * NSPLIT * 2 * 4, "ml")?,
             acc: dbuf(block_size * nq * NSPLIT * hd * 4, "acc")?,
             draft_hidden: dbuf(max_batch * gamma * h * 2, "draft_hidden")?,
-            base_logits: dbuf(max_batch * gamma * vocab_unpadded * 2, "base_logits")?,
+            base_logits: dbuf(max_batch * gamma * vocab_unpadded * 2 + 32, "base_logits")?,
             step_logits_f32: None,
             f_rnn_batch: dbuf(max_batch * h * 2, "f_rnn_batch")?,
             rnn_state_a: dbuf(max_batch * rank * 2, "rnn_state_a")?,
@@ -597,6 +636,9 @@ impl DsparkDrafter {
             rnn_proj_out: dbuf(max_batch * 3 * rank * 2, "rnn_proj_out")?,
             prev_tok: dbuf(max_batch * 4, "prev_tok")?,
             out_toks: dbuf(max_batch * gamma * 4, "out_toks")?,
+            out_probs: dbuf(max_batch * gamma * 4, "out_probs")?,
+            out_tok_stage: pbuf(max_batch * gamma * 4, "out_tok_stage")?,
+            out_prob_stage: pbuf(max_batch * gamma * 4, "out_prob_stage")?,
             fold_val: dbuf(fv, "fold_val")?,
             fold_idx: dbuf(fi, "fold_idx")?,
         };
@@ -726,17 +768,211 @@ impl DsparkDrafter {
                 self.max_tokens
             ));
         }
+        for &(slot, row_idx) in last_row_per_seq {
+            if slot >= self.slots {
+                return Err(format!(
+                    "dspark ingest: slot {slot} out of range {}",
+                    self.slots
+                ));
+            }
+            if row_idx < row_off || row_idx >= row_off + rows {
+                return Err(format!(
+                    "dspark ingest: row_idx {row_idx} out of range {row_off}..{}",
+                    row_off + rows
+                ));
+            }
+        }
+
         let taps_ptr = unsafe {
             (self.ws.taps.as_ptr() as *const u8).add(row_off * self.ntaps * self.h * 2)
                 as *const c_void
         };
+        let mut frnn_row_dev = std::ptr::null();
+        let mut frnn_slot_dev = std::ptr::null();
+        let mut single_frnn = None;
+        if last_row_per_seq.len() == 1 {
+            single_frnn = Some(last_row_per_seq[0]);
+        } else if last_row_per_seq.len() > 1 {
+            let n_seq = last_row_per_seq.len();
+            self.ensure_ingest_cap(0, n_seq)?;
+            self.ws
+                .ingest_event
+                .sync()
+                .map_err(|c| format!("dspark ingest event_sync: cuda {c}"))?;
+            let staged = unsafe { self.ws.ingest_stage.host_slice_mut::<i32>(2 * n_seq) };
+            for (j, &(slot, row_idx)) in last_row_per_seq.iter().enumerate() {
+                staged[j] = (row_idx - row_off) as i32;
+                staged[n_seq + j] = slot as i32;
+            }
+            memcpy_async(
+                self.ws.ingest_meta.as_ptr(),
+                self.ws.ingest_stage.host_ptr(),
+                2 * n_seq * 4,
+                MEMCPY_HOST_TO_DEVICE,
+                stream,
+            )
+            .map_err(|c| format!("dspark ingest meta_h2d: cuda {c}"))?;
+            let meta_base = self.ws.ingest_meta.as_ptr() as *const i32;
+            frnn_row_dev = meta_base;
+            frnn_slot_dev = unsafe { meta_base.add(n_seq) };
+        }
+
+        self.ingest_layers_and_frnn(
+            stream,
+            taps_ptr,
+            rows,
+            std::ptr::null(),
+            pos_dev,
+            slot_dev,
+            last_row_per_seq.len(),
+            frnn_row_dev,
+            frnn_slot_dev,
+            single_frnn,
+        )?;
+        self.ws
+            .ingest_event
+            .record(stream)
+            .map_err(|c| format!("dspark ingest event_rec: cuda {c}"))?;
+        Ok(())
+    }
+
+    /// Pack and ingest multiple non-contiguous committed tap segments
+    /// `(slot, pos0, tap_row_off, count)` in a single pass across all draft layers
+    /// plus a single batched `f_rnn` update.
+    pub fn ingest_taps_packed(
+        &mut self,
+        stream: &Stream,
+        items: &[(usize, usize, usize, usize)],
+    ) -> Result<(), String> {
+        let total_rows: usize = items.iter().map(|&(_, _, _, count)| count).sum();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        if total_rows > self.max_tokens {
+            return Err(format!(
+                "dspark ingest_taps_packed: total_rows={total_rows} exceeds max_tokens={}",
+                self.max_tokens
+            ));
+        }
+        for &(slot, _, tap_row_off, count) in items {
+            if slot >= self.slots {
+                return Err(format!(
+                    "dspark ingest_taps_packed: slot {slot} out of range {}",
+                    self.slots
+                ));
+            }
+            if count == 0 {
+                return Err("dspark ingest_taps_packed: count must be > 0".into());
+            }
+            if tap_row_off + count > self.max_tokens {
+                return Err(format!(
+                    "dspark ingest_taps_packed: {}..{} exceeds max_tokens={}",
+                    tap_row_off,
+                    tap_row_off + count,
+                    self.max_tokens
+                ));
+            }
+        }
+
+        let n_seq = items.len();
+        self.ensure_ingest_cap(total_rows, n_seq)?;
+        self.ws
+            .ingest_event
+            .sync()
+            .map_err(|c| format!("dspark ingest event_sync: cuda {c}"))?;
+        let total_ints = 3 * total_rows + 2 * n_seq;
+        let staged = unsafe { self.ws.ingest_stage.host_slice_mut::<i32>(total_ints) };
+        let (pos_slice, rest) = staged.split_at_mut(total_rows);
+        let (slot_slice, rest) = rest.split_at_mut(total_rows);
+        let (row_slice, rest) = rest.split_at_mut(total_rows);
+        let (frnn_row_slice, frnn_slot_slice) = rest.split_at_mut(n_seq);
+
+        let mut cursor = 0usize;
+        for (j, &(slot, pos0, tap_row_off, count)) in items.iter().enumerate() {
+            for r in 0..count {
+                pos_slice[cursor] = (pos0 + r) as i32;
+                slot_slice[cursor] = slot as i32;
+                row_slice[cursor] = (tap_row_off + r) as i32;
+                cursor += 1;
+            }
+            frnn_row_slice[j] = (tap_row_off + count - 1) as i32;
+            frnn_slot_slice[j] = slot as i32;
+        }
+
+        memcpy_async(
+            self.ws.ingest_meta.as_ptr(),
+            self.ws.ingest_stage.host_ptr(),
+            total_ints * 4,
+            MEMCPY_HOST_TO_DEVICE,
+            stream,
+        )
+        .map_err(|c| format!("dspark ingest meta_h2d: cuda {c}"))?;
+
+        let meta_base = self.ws.ingest_meta.as_ptr() as *const i32;
+        let pos_dev = meta_base;
+        let slot_dev = unsafe { meta_base.add(total_rows) };
+        let row_idx_dev = unsafe { meta_base.add(2 * total_rows) };
+        let frnn_row_dev = unsafe { meta_base.add(3 * total_rows) };
+        let frnn_slot_dev = unsafe { meta_base.add(3 * total_rows + n_seq) };
+
+        self.ingest_layers_and_frnn(
+            stream,
+            self.ws.taps.as_ptr() as *const c_void,
+            total_rows,
+            row_idx_dev,
+            pos_dev,
+            slot_dev,
+            n_seq,
+            frnn_row_dev,
+            frnn_slot_dev,
+            None,
+        )?;
+        self.ws
+            .ingest_event
+            .record(stream)
+            .map_err(|c| format!("dspark ingest event_rec: cuda {c}"))?;
+        Ok(())
+    }
+
+    fn ensure_ingest_cap(&mut self, rows: usize, n_seq: usize) -> Result<(), String> {
+        if rows <= self.ws.ingest_cap && n_seq <= self.ws.ingest_seq_cap {
+            return Ok(());
+        }
+        self.ws
+            .ingest_event
+            .sync()
+            .map_err(|c| format!("dspark ingest resize sync: cuda {c}"))?;
+        let new_rows = rows.max(self.ws.ingest_cap);
+        let new_seqs = n_seq.max(self.ws.ingest_seq_cap);
+        let bytes = (3 * new_rows + 2 * new_seqs) * 4;
+        self.ws.ingest_meta = dbuf(bytes, "ingest_meta")?;
+        self.ws.ingest_stage = pbuf(bytes, "ingest_stage")?;
+        self.ws.ingest_cap = new_rows;
+        self.ws.ingest_seq_cap = new_seqs;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_layers_and_frnn(
+        &self,
+        stream: &Stream,
+        taps_ptr: *const c_void,
+        rows: usize,
+        row_idx_dev: *const c_int,
+        pos_dev: *const i32,
+        slot_dev: *const i32,
+        frnn_n: usize,
+        frnn_row_dev: *const c_int,
+        frnn_slot_dev: *const c_int,
+        single_frnn: Option<(usize, usize)>,
+    ) -> Result<(), String> {
         let kv_dim = self.nkv * self.hd;
         let e = |w: &'static str| move |c| format!("dspark ingest {w}: cuda {c}");
 
         for (l, layer) in self.w.layers.iter().enumerate() {
             let alpha_ptr =
                 unsafe { (self.w.alpha_f32.as_ptr() as *const f32).add(l * self.ntaps) };
-            dk::dspark_mix_rmsnorm(
+            dk::dspark_mix_rmsnorm_indexed(
                 stream,
                 taps_ptr,
                 alpha_ptr,
@@ -746,30 +982,21 @@ impl DsparkDrafter {
                 self.ntaps,
                 self.h,
                 self.eps,
+                row_idx_dev,
+                std::ptr::null(),
             )
             .map_err(e("mix_rmsnorm"))?;
             self.lt
                 .gemm_bf16_raw(
                     stream,
                     self.ws.ctx_mix.as_ptr(),
-                    layer.k_proj_ctx,
-                    self.ws.ctx_k.as_ptr(),
+                    layer.kv_proj_ctx.as_ptr(),
+                    self.ws.ctx_kv.as_ptr(),
                     rows,
-                    kv_dim,
+                    2 * kv_dim,
                     self.h,
                 )
-                .map_err(e("k_proj_ctx"))?;
-            self.lt
-                .gemm_bf16_raw(
-                    stream,
-                    self.ws.ctx_mix.as_ptr(),
-                    layer.v_proj_ctx,
-                    self.ws.ctx_v.as_ptr(),
-                    rows,
-                    kv_dim,
-                    self.h,
-                )
-                .map_err(e("v_proj_ctx"))?;
+                .map_err(e("kv_proj_ctx"))?;
 
             match layer.cache_target {
                 (true, swa_idx) => {
@@ -785,8 +1012,8 @@ impl DsparkDrafter {
                     };
                     dk::ctx_write_ex(
                         stream,
-                        self.ws.ctx_k.as_ptr(),
-                        self.ws.ctx_v.as_ptr(),
+                        self.ws.ctx_kv.as_ptr(),
+                        std::ptr::null(),
                         rows,
                         layer.k_norm_ctx,
                         pos_dev,
@@ -799,6 +1026,7 @@ impl DsparkDrafter {
                         self.state.ring_cap,
                         self.nkv,
                         self.hd,
+                        2 * kv_dim,
                         self.theta,
                         self.eps,
                     )
@@ -813,8 +1041,8 @@ impl DsparkDrafter {
                     let slot_stride = bank.kv_slot_bytes() / 2;
                     dk::ctx_write_ex(
                         stream,
-                        self.ws.ctx_k.as_ptr(),
-                        self.ws.ctx_v.as_ptr(),
+                        self.ws.ctx_kv.as_ptr(),
+                        std::ptr::null(),
                         rows,
                         layer.k_norm_ctx,
                         pos_dev,
@@ -827,6 +1055,7 @@ impl DsparkDrafter {
                         0,
                         self.nkv,
                         self.hd,
+                        2 * kv_dim,
                         self.theta,
                         self.eps,
                     )
@@ -837,19 +1066,7 @@ impl DsparkDrafter {
 
         let nl = self.w.layers.len();
         let alpha_rnn = unsafe { (self.w.alpha_f32.as_ptr() as *const f32).add(nl * self.ntaps) };
-        for &(slot, row_idx) in last_row_per_seq {
-            if slot >= self.slots {
-                return Err(format!(
-                    "dspark ingest: slot {slot} out of range {}",
-                    self.slots
-                ));
-            }
-            if row_idx < row_off || row_idx >= row_off + rows {
-                return Err(format!(
-                    "dspark ingest: row_idx {row_idx} out of range {row_off}..{}",
-                    row_off + rows
-                ));
-            }
+        if let Some((slot, row_idx)) = single_frnn {
             let taps_row = unsafe {
                 (self.ws.taps.as_ptr() as *const u8).add(row_idx * self.ntaps * self.h * 2)
                     as *const c_void
@@ -869,6 +1086,21 @@ impl DsparkDrafter {
                 self.eps,
             )
             .map_err(e("f_rnn"))?;
+        } else if frnn_n > 0 {
+            dk::dspark_mix_rmsnorm_indexed(
+                stream,
+                taps_ptr,
+                alpha_rnn,
+                self.w.markov_dflare_norm,
+                self.state.f_rnn.as_ptr(),
+                frnn_n,
+                self.ntaps,
+                self.h,
+                self.eps,
+                frnn_row_dev,
+                frnn_slot_dev,
+            )
+            .map_err(e("f_rnn_batch"))?;
         }
         Ok(())
     }
@@ -881,9 +1113,38 @@ impl DsparkDrafter {
         anchor_pos: usize,
         k: usize,
     ) -> Result<Vec<u32>, String> {
-        let (mut toks, _) =
-            self.draft_batch_inner(stream, &[(slot, anchor_token, anchor_pos)], k, false)?;
+        let (mut toks, _, _) = self.draft_batch_inner(
+            stream,
+            &[(slot, anchor_token, anchor_pos)],
+            k,
+            self.vocab_unpadded,
+            false,
+            false,
+        )?;
         Ok(toks.pop().unwrap_or_default())
+    }
+
+    pub fn draft_with_conf(
+        &mut self,
+        stream: &Stream,
+        slot: usize,
+        anchor_token: u32,
+        anchor_pos: usize,
+        k: usize,
+        draft_cols: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        let (mut toks, probs, _) = self.draft_batch_inner(
+            stream,
+            &[(slot, anchor_token, anchor_pos)],
+            k,
+            draft_cols,
+            false,
+            true,
+        )?;
+        Ok((
+            toks.pop().unwrap_or_default(),
+            probs.and_then(|mut p| p.pop()).unwrap_or_default(),
+        ))
     }
 
     pub fn draft_with_logits(
@@ -894,8 +1155,14 @@ impl DsparkDrafter {
         anchor_pos: usize,
         k: usize,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
-        let (mut toks, logits) =
-            self.draft_batch_inner(stream, &[(slot, anchor_token, anchor_pos)], k, true)?;
+        let (mut toks, _, logits) = self.draft_batch_inner(
+            stream,
+            &[(slot, anchor_token, anchor_pos)],
+            k,
+            self.vocab_unpadded,
+            true,
+            false,
+        )?;
         Ok((toks.pop().unwrap_or_default(), logits.unwrap_or_default()))
     }
 
@@ -905,8 +1172,21 @@ impl DsparkDrafter {
         reqs: &[(usize, u32, usize)],
         k: usize,
     ) -> Result<Vec<Vec<u32>>, String> {
-        let (toks, _) = self.draft_batch_inner(stream, reqs, k, false)?;
+        let (toks, _, _) =
+            self.draft_batch_inner(stream, reqs, k, self.vocab_unpadded, false, false)?;
         Ok(toks)
+    }
+
+    pub fn draft_batch_with_conf(
+        &mut self,
+        stream: &Stream,
+        reqs: &[(usize, u32, usize)],
+        k: usize,
+        draft_cols: usize,
+    ) -> Result<Vec<(Vec<u32>, Vec<f32>)>, String> {
+        let (toks, probs, _) = self.draft_batch_inner(stream, reqs, k, draft_cols, false, true)?;
+        let probs = probs.unwrap_or_else(|| vec![Vec::new(); toks.len()]);
+        Ok(toks.into_iter().zip(probs).collect())
     }
 
     fn draft_batch_inner(
@@ -914,14 +1194,24 @@ impl DsparkDrafter {
         stream: &Stream,
         reqs: &[(usize, u32, usize)],
         k: usize,
+        draft_cols: usize,
         return_logits: bool,
-    ) -> Result<(Vec<Vec<u32>>, Option<Vec<f32>>), String> {
+        return_probs: bool,
+    ) -> Result<(Vec<Vec<u32>>, Option<Vec<Vec<f32>>>, Option<Vec<f32>>), String> {
         let bs = reqs.len();
         if bs == 0 {
-            return Ok((Vec::new(), return_logits.then(Vec::new)));
+            return Ok((
+                Vec::new(),
+                return_probs.then(Vec::new),
+                return_logits.then(Vec::new),
+            ));
         }
         if k == 0 {
-            return Ok((vec![Vec::new(); bs], return_logits.then(Vec::new)));
+            return Ok((
+                vec![Vec::new(); bs],
+                return_probs.then(|| vec![Vec::new(); bs]),
+                return_logits.then(Vec::new),
+            ));
         }
         if k > self.gamma {
             return Err(format!("dspark draft: k={k} exceeds gamma={}", self.gamma));
@@ -957,16 +1247,23 @@ impl DsparkDrafter {
         let qkv_dim = q_dim + 2 * kv_dim;
         let e = |w: &'static str| move |c| format!("dspark draft {w}: cuda {c}");
 
-        let anchors_i32: Vec<i32> = reqs.iter().map(|&(_, tok, _)| tok as i32).collect();
+        self.ws.draft_event.sync().map_err(e("draft_event_sync"))?;
+        let staged_anchors = unsafe { self.ws.anchor_stage.host_slice_mut::<i32>(bs) };
+        for (j, &(_, tok, _)) in reqs.iter().enumerate() {
+            staged_anchors[j] = tok as i32;
+        }
+        memcpy_async(
+            self.ws.anchor_ids.as_ptr(),
+            self.ws.anchor_stage.host_ptr(),
+            bs * 4,
+            MEMCPY_HOST_TO_DEVICE,
+            stream,
+        )
+        .map_err(e("anchor_ids"))?;
         self.ws
-            .anchor_ids
-            .copy_from_host(&anchors_i32)
-            .map_err(e("anchor_ids"))?;
-        self.ws
-            .prev_tok
-            .copy_from_host(&anchors_i32)
-            .map_err(e("prev_tok"))?;
-        legacy_sync().map_err(e("legacy_sync"))?;
+            .draft_event
+            .record(stream)
+            .map_err(e("draft_event_rec"))?;
 
         let embed_ptr = self.w._store.device_ptr(self.w.embed)? as *const c_void;
         let embed_norm_ptr = self.w._store.device_ptr(self.w.embed_norm)? as *const c_void;
@@ -1156,32 +1453,21 @@ impl DsparkDrafter {
                 .gemm_bf16_raw(
                     stream,
                     self.ws.n.as_ptr(),
-                    layer.gate_proj,
-                    self.ws.g.as_ptr(),
+                    layer.gate_up_proj.as_ptr(),
+                    self.ws.gu.as_ptr(),
                     rows,
-                    self.inter,
+                    2 * self.inter,
                     self.h,
                 )
-                .map_err(e("gate_proj"))?;
-            self.lt
-                .gemm_bf16_raw(
-                    stream,
-                    self.ws.n.as_ptr(),
-                    layer.up_proj,
-                    self.ws.u.as_ptr(),
-                    rows,
-                    self.inter,
-                    self.h,
-                )
-                .map_err(e("up_proj"))?;
-            ops::silu_mul(
+                .map_err(e("gate_up_proj"))?;
+            dk::dspark_swiglu_concat(
                 stream,
-                self.ws.g.as_ptr(),
-                self.ws.u.as_ptr(),
+                self.ws.gu.as_ptr(),
                 self.ws.act.as_ptr(),
-                rows * self.inter,
+                rows,
+                self.inter,
             )
-            .map_err(e("silu_mul"))?;
+            .map_err(e("swiglu_concat"))?;
             self.lt
                 .gemm_bf16_raw(
                     stream,
@@ -1233,10 +1519,23 @@ impl DsparkDrafter {
             self.ws.draft_hidden.as_ptr() as *const c_void
         };
 
-        let v_eval = self
-            .draft_vocab_limit
-            .unwrap_or(self.vocab_unpadded)
-            .min(self.vocab_unpadded);
+        let (prefix_cols, tail_start, tail_len) = if return_logits {
+            (self.vocab_unpadded, 0usize, 0usize)
+        } else {
+            let req_cols = self
+                .draft_vocab_limit
+                .unwrap_or(draft_cols)
+                .clamp(1, self.vocab_unpadded);
+            if req_cols >= self.vocab_unpadded {
+                (self.vocab_unpadded, 0usize, 0usize)
+            } else if self.vocab_unpadded > SPECIAL_FIRST && req_cols < SPECIAL_FIRST {
+                (req_cols, SPECIAL_FIRST, self.vocab_unpadded - SPECIAL_FIRST)
+            } else if self.vocab_unpadded > SPECIAL_FIRST {
+                (req_cols, req_cols, self.vocab_unpadded - req_cols)
+            } else {
+                (req_cols, 0usize, 0usize)
+            }
+        };
         self.lt
             .gemm_bf16_raw(
                 stream,
@@ -1244,10 +1543,31 @@ impl DsparkDrafter {
                 unembed_ptr,
                 self.ws.base_logits.as_ptr(),
                 bs * k,
-                v_eval,
+                prefix_cols,
                 self.h,
             )
             .map_err(e("base_logits"))?;
+        let base_tail_ptr: *mut c_void = if tail_len > 0 {
+            let unembed_tail_ptr =
+                unsafe { (unembed_ptr as *const u8).add(tail_start * self.h * 2) as *const c_void };
+            let tail_off = (bs * k * prefix_cols * 2).next_multiple_of(16);
+            let dst =
+                unsafe { (self.ws.base_logits.as_ptr() as *mut u8).add(tail_off) as *mut c_void };
+            self.lt
+                .gemm_bf16_raw(
+                    stream,
+                    draft_hidden_ptr,
+                    unembed_tail_ptr,
+                    dst,
+                    bs * k,
+                    tail_len,
+                    self.h,
+                )
+                .map_err(e("base_logits_tail"))?;
+            dst
+        } else {
+            std::ptr::null_mut()
+        };
 
         let f_rnn_batch_ptr: *const c_void = if bs == 1 {
             let slot = reqs[0].0;
@@ -1294,12 +1614,17 @@ impl DsparkDrafter {
                 state_a_is_in = !state_a_is_in;
             }
 
+            let prev_tok_ptr = if s == 0 {
+                self.ws.anchor_ids.as_ptr() as *const c_int
+            } else {
+                self.ws.prev_tok.as_ptr() as *const c_int
+            };
             let hidden_s_ptr =
                 unsafe { (draft_hidden_ptr as *const u8).add(s * self.h * 2) as *const c_void };
             dk::dspark_rnn_inputs(
                 stream,
                 state_in_ptr,
-                self.ws.prev_tok.as_ptr() as *const c_int,
+                prev_tok_ptr,
                 self.w.markov_w1,
                 hidden_s_ptr,
                 f_rnn_batch_ptr,
@@ -1336,28 +1661,44 @@ impl DsparkDrafter {
             .map_err(e("rnn_gates"))?;
 
             let base_s_ptr = unsafe {
-                (self.ws.base_logits.as_ptr() as *const u8).add(s * v_eval * 2) as *const c_void
+                (self.ws.base_logits.as_ptr() as *const u8).add(s * prefix_cols * 2)
+                    as *const c_void
             };
-            let out_logits_s = if return_logits {
-                let buf = self.ws.step_logits_f32.as_ref().expect("allocated above");
-                unsafe { (buf.as_ptr() as *mut f32).add(s * v_eval) }
+            let base_tail_s_ptr = if tail_len > 0 {
+                unsafe { (base_tail_ptr as *const u8).add(s * tail_len * 2) as *const c_void }
+            } else {
+                std::ptr::null()
+            };
+            let out_prob_s = if return_probs {
+                unsafe { (self.ws.out_probs.as_ptr() as *mut f32).add(s * bs) }
             } else {
                 std::ptr::null_mut()
             };
-            dk::dspark_fold_step_argmax(
+            let out_logits_s = if return_logits {
+                let buf = self.ws.step_logits_f32.as_ref().expect("allocated above");
+                unsafe { (buf.as_ptr() as *mut f32).add(s * prefix_cols) }
+            } else {
+                std::ptr::null_mut()
+            };
+            dk::dspark_fold_step_argmax_ex(
                 stream,
                 base_s_ptr,
                 false,
+                base_tail_s_ptr,
+                tail_start,
+                tail_len,
+                k * tail_len,
                 self.ws.latent.as_ptr(),
                 self.w.fold_w.as_ptr(),
                 self.w.fold_b.as_ptr(),
                 self.ws.prev_tok.as_ptr() as *mut c_int,
+                out_prob_s,
                 out_logits_s,
                 self.ws.fold_val.as_ptr(),
                 self.ws.fold_idx.as_ptr(),
                 bs,
-                v_eval,
-                k * v_eval,
+                prefix_cols,
+                k * prefix_cols,
                 self.rank,
                 self.softcap,
             )
@@ -1375,13 +1716,27 @@ impl DsparkDrafter {
             .map_err(e("copy_out_toks"))?;
         }
 
+        memcpy_async(
+            self.ws.out_tok_stage.host_ptr(),
+            self.ws.out_toks.as_ptr(),
+            k * bs * 4,
+            MEMCPY_DEVICE_TO_HOST,
+            stream,
+        )
+        .map_err(e("d2h_toks_async"))?;
+        if return_probs {
+            memcpy_async(
+                self.ws.out_prob_stage.host_ptr(),
+                self.ws.out_probs.as_ptr(),
+                k * bs * 4,
+                MEMCPY_DEVICE_TO_HOST,
+                stream,
+            )
+            .map_err(e("d2h_probs_async"))?;
+        }
         stream.sync().map_err(e("sync"))?;
-        let mut flat_toks = vec![0i32; k * bs];
-        self.ws
-            .out_toks
-            .copy_to_host(&mut flat_toks)
-            .map_err(e("d2h_toks"))?;
 
+        let flat_toks = unsafe { self.ws.out_tok_stage.host_slice_mut::<i32>(k * bs) };
         let mut per_seq = vec![Vec::with_capacity(k); bs];
         for s in 0..k {
             for j in 0..bs {
@@ -1389,8 +1744,21 @@ impl DsparkDrafter {
             }
         }
 
+        let probs_out = if return_probs {
+            let flat_probs = unsafe { self.ws.out_prob_stage.host_slice_mut::<f32>(k * bs) };
+            let mut per_seq_probs = vec![Vec::with_capacity(k); bs];
+            for s in 0..k {
+                for j in 0..bs {
+                    per_seq_probs[j].push(flat_probs[s * bs + j]);
+                }
+            }
+            Some(per_seq_probs)
+        } else {
+            None
+        };
+
         let logits_out = if return_logits {
-            let mut lvec = vec![0f32; k * v_eval];
+            let mut lvec = vec![0f32; k * prefix_cols];
             self.ws
                 .step_logits_f32
                 .as_ref()
@@ -1402,7 +1770,7 @@ impl DsparkDrafter {
             None
         };
 
-        Ok((per_seq, logits_out))
+        Ok((per_seq, probs_out, logits_out))
     }
 
     pub fn full_kv(&self) -> Option<&KvBank> {
@@ -1426,8 +1794,13 @@ impl DsparkDrafter {
     }
 
     pub fn weight_device_bytes(&self) -> usize {
-        let qkv_bytes: usize = self.w.layers.iter().map(|l| l.qkv_proj.bytes()).sum();
-        self.w.fold_w.bytes() + self.w.fold_b.bytes() + qkv_bytes + self.w.alpha_f32.bytes()
+        let layer_bytes: usize = self
+            .w
+            .layers
+            .iter()
+            .map(|l| l.qkv_proj.bytes() + l.kv_proj_ctx.bytes() + l.gate_up_proj.bytes())
+            .sum();
+        self.w.fold_w.bytes() + self.w.fold_b.bytes() + layer_bytes + self.w.alpha_f32.bytes()
     }
 
     /// Reset slot state. `swa_ring` is always zeroed (even when
@@ -1551,7 +1924,11 @@ mod tests {
         let (cos, rel_l2, max_abs) = compare_metrics(&got_logits, &want_logits);
         let want_frnn = g.f32s("f_rnn").expect("f_rnn");
         let mut frnn_bits = vec![0u16; h];
-        drafter.state.f_rnn.copy_to_host(&mut frnn_bits).expect("f_rnn d2h");
+        drafter
+            .state
+            .f_rnn
+            .copy_to_host(&mut frnn_bits)
+            .expect("f_rnn d2h");
         let got_frnn: Vec<f32> = frnn_bits.into_iter().map(bf16_to_f32).collect();
         let (f_cos, f_rel, f_max) = compare_metrics(&got_frnn, &want_frnn);
         eprintln!(
@@ -1591,18 +1968,25 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn gpu_dspark_matches_oracle() {
+        let _gpu_guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        verify_dspark_case(
-            &root.join("tools/oracle/tiny-inkling2"),
-            &root.join("tmp/tiny-dspark-ref/dspark_ref.safetensors"),
-            "tiny-inkling2",
-        );
-        verify_dspark_case(
-            &root.join("models/inkling-2-mini"),
-            &root.join("refdata/oracle/inkling2/dspark-real/dspark_ref.safetensors"),
-            "inkling-2-mini",
-        );
+        let tiny_model = root.join("tools/oracle/tiny-inkling2");
+        let tiny_ref = root.join("tmp/tiny-dspark-ref/dspark_ref.safetensors");
+        let real_model = root.join("models/inkling-2-mini");
+        let real_ref = root.join("refdata/oracle/inkling2/dspark-real/dspark_ref.safetensors");
+
+        if tiny_model.exists() && tiny_ref.exists() {
+            verify_dspark_case(&tiny_model, &tiny_ref, "tiny-inkling2");
+        } else {
+            eprintln!("skipping tiny-inkling2 dspark oracle test: missing fixture");
+        }
+        if real_model.exists() && real_ref.exists() {
+            verify_dspark_case(&real_model, &real_ref, "inkling-2-mini");
+        } else {
+            eprintln!("skipping inkling-2-mini dspark oracle test: missing fixture");
+        }
     }
 }

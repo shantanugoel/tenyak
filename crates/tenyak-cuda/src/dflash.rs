@@ -68,6 +68,7 @@ extern "C" {
         cap: c_int,
         nkv: c_int,
         hd: c_int,
+        kv_src_stride: usize,
         theta: f32,
         eps: f32,
         s: *mut c_void,
@@ -164,6 +165,26 @@ extern "C" {
         eps: f32,
         s: *mut c_void,
     ) -> c_int;
+    fn ty_dspark_mix_rmsnorm_indexed(
+        taps: *const c_void,
+        alpha_f32: *const f32,
+        norm_w: *const c_void,
+        out: *mut c_void,
+        rows: c_int,
+        ntaps: c_int,
+        h: c_int,
+        eps: f32,
+        src_row_idx_opt: *const c_int,
+        dst_row_idx_opt: *const c_int,
+        s: *mut c_void,
+    ) -> c_int;
+    fn ty_dspark_swiglu_concat(
+        gu: *const c_void,
+        out: *mut c_void,
+        rows: c_int,
+        inter: c_int,
+        s: *mut c_void,
+    ) -> c_int;
     fn ty_dspark_build_block_embeds(
         anchor_embed: *const c_void,
         embed_norm_w: *const c_void,
@@ -220,6 +241,28 @@ extern "C" {
         scratch_idx: *mut c_void,
         bs: c_int,
         vocab: c_int,
+        ld_base: c_int,
+        rank: c_int,
+        softcap: f32,
+        s: *mut c_void,
+    ) -> c_int;
+    fn ty_dspark_fold_step_argmax_ex(
+        base_logits: *const c_void,
+        base_is_f32: c_int,
+        base_tail_opt: *const c_void,
+        tail_start: c_int,
+        tail_len: c_int,
+        ld_tail: c_int,
+        latent: *const c_void,
+        fold_w: *const c_void,
+        fold_b: *const c_void,
+        out_tok: *mut c_int,
+        out_prob_opt: *mut f32,
+        out_logits_f32_opt: *mut f32,
+        scratch_val: *mut c_void,
+        scratch_idx: *mut c_void,
+        bs: c_int,
+        prefix_cols: c_int,
         ld_base: c_int,
         rank: c_int,
         softcap: f32,
@@ -505,7 +548,9 @@ pub fn qk_norm_rope_ex(
 }
 
 /// Generalized context K/V write supporting interleaved ring (`interleaved = true, cap > 0`)
-/// or separate K/V bank (`interleaved = false, cap = 0`). `slot_stride_k/v` are in bf16 elements.
+/// or separate K/V bank (`interleaved = false, cap = 0`). `slot_stride_k/v` and
+/// `kv_src_stride` are in bf16 elements (pass `0` for `kv_src_stride` to default to `nkv * hd`,
+/// or `2 * nkv * hd` with `v_src == null` when K and V are packed per row).
 #[allow(clippy::too_many_arguments)]
 pub fn ctx_write_ex(
     s: &Stream,
@@ -523,6 +568,7 @@ pub fn ctx_write_ex(
     cap: usize,
     nkv: usize,
     hd: usize,
+    kv_src_stride: usize,
     theta: f32,
     eps: f32,
 ) -> CudaResult<()> {
@@ -542,6 +588,7 @@ pub fn ctx_write_ex(
             cap as c_int,
             nkv as c_int,
             hd as c_int,
+            kv_src_stride,
             theta,
             eps,
             s.as_ptr(),
@@ -624,6 +671,50 @@ pub fn dspark_mix_rmsnorm(
             s.as_ptr(),
         )
     })
+}
+
+/// Mix indexed `[*, ntaps, h]` bf16 taps by `alpha_f32[ntaps]` and apply plain RMSNorm (`norm_w`),
+/// reading from `src_row_idx_opt[r]` (or `r` if null) and writing to `dst_row_idx_opt[r]` (or `r` if null).
+#[allow(clippy::too_many_arguments)]
+pub fn dspark_mix_rmsnorm_indexed(
+    s: &Stream,
+    taps: *const c_void,
+    alpha_f32: *const f32,
+    norm_w: *const c_void,
+    out: *mut c_void,
+    rows: usize,
+    ntaps: usize,
+    h: usize,
+    eps: f32,
+    src_row_idx_opt: *const c_int,
+    dst_row_idx_opt: *const c_int,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_dspark_mix_rmsnorm_indexed(
+            taps,
+            alpha_f32,
+            norm_w,
+            out,
+            rows as c_int,
+            ntaps as c_int,
+            h as c_int,
+            eps,
+            src_row_idx_opt,
+            dst_row_idx_opt,
+            s.as_ptr(),
+        )
+    })
+}
+
+/// Fused SwiGLU over packed `[rows, 2 * inter]` BF16 (`[gate | up]` per row) -> `[rows, inter]` BF16.
+pub fn dspark_swiglu_concat(
+    s: &Stream,
+    gu: *const c_void,
+    out: *mut c_void,
+    rows: usize,
+    inter: usize,
+) -> CudaResult<()> {
+    check(unsafe { ty_dspark_swiglu_concat(gu, out, rows as c_int, inter as c_int, s.as_ptr()) })
 }
 
 /// Build `[bs * block_size, h]` draft block embeddings (`embed_norm(anchor)` at row 0, `mask_embed` elsewhere).
@@ -779,7 +870,58 @@ pub fn dspark_fold_step_argmax(
     })
 }
 
-/// Scratch bytes `(values, indices)` required by [`dspark_fold_step_argmax`].
+/// Two-slice fused Markov fold step + argmax + optional softmax probability `p(tok)`.
+#[allow(clippy::too_many_arguments)]
+pub fn dspark_fold_step_argmax_ex(
+    s: &Stream,
+    base_logits: *const c_void,
+    base_is_f32: bool,
+    base_tail_opt: *const c_void,
+    tail_start: usize,
+    tail_len: usize,
+    ld_tail: usize,
+    latent: *const c_void,
+    fold_w: *const c_void,
+    fold_b: *const c_void,
+    out_tok: *mut c_int,
+    out_prob_opt: *mut f32,
+    out_logits_f32_opt: *mut f32,
+    scratch_val: *mut c_void,
+    scratch_idx: *mut c_void,
+    bs: usize,
+    prefix_cols: usize,
+    ld_base: usize,
+    rank: usize,
+    softcap: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_dspark_fold_step_argmax_ex(
+            base_logits,
+            base_is_f32 as c_int,
+            base_tail_opt,
+            tail_start as c_int,
+            tail_len as c_int,
+            ld_tail as c_int,
+            latent,
+            fold_w,
+            fold_b,
+            out_tok,
+            out_prob_opt,
+            out_logits_f32_opt,
+            scratch_val,
+            scratch_idx,
+            bs as c_int,
+            prefix_cols as c_int,
+            ld_base as c_int,
+            rank as c_int,
+            softcap,
+            s.as_ptr(),
+        )
+    })
+}
+
+/// Scratch bytes `(values, indices)` required by [`dspark_fold_step_argmax_ex`]
+/// (sized for value + online softmax `(max, sumexp)` per chunk).
 pub fn dspark_fold_scratch_bytes(bs: usize) -> (usize, usize) {
-    (bs * 256 * 4, bs * 256 * 4)
+    (bs * 256 * 3 * 4, bs * 256 * 4)
 }

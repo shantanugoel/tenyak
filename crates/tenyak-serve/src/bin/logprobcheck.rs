@@ -242,8 +242,9 @@ fn main() {
 
     let t0 = Instant::now();
     let mut engine = Engine::new(dir, ROW_BUDGET, SLOTS, MAX_LEN, CHUNK.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)).expect("engine");
-    let dflash = engine.enable_dflash_from_env().expect("dflash");
-    let drafter = if dflash { "DFlash2" } else { "MTP" };
+    let _dflash = engine.enable_dflash_from_env().expect("dflash");
+    let caps = engine.drafter_caps();
+    let drafter = caps.name;
     let vocab = engine.unpadded_vocab_size();
     let n_layers = engine.common_cfg().num_hidden_layers;
     let mut stop_tokens = vec![engine.eos()];
@@ -433,9 +434,9 @@ fn main() {
     }
 
     // ---- speculation: logprobs bit-identical to plain decoding ------------------
-    let can_spec = dflash || engine.mtp().is_some();
+    let can_spec = caps.max_k > 0;
     if !can_spec {
-        println!("(no MTP head and no TENYAK_DFLASH: speculation not checked)");
+        println!("(no speculative drafter and no TENYAK_DFLASH: speculation not checked)");
     } else {
         // different lengths, so the last one also decodes alone (one-sequence
         // speculative steps; the tiny model's multi-sequence planner drafts
@@ -493,7 +494,7 @@ fn main() {
                 plain[2].tokens.iter().filter(|&&t| t == boosted).count()),
         );
         let mut modes: Vec<(String, usize)> = vec![(format!("{drafter} (default k)"), default_spec_k().max(1))];
-        if !dflash {
+        if caps.needs_post_sync {
             modes.push(("MTP k=3".into(), 3));
         }
         for (name, k) in &modes {

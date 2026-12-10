@@ -23,8 +23,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tenyak_cuda::{
-    bf16_to_f32, memcpy_async, vision as vk, DeviceBuf, Lt, Stream, MEMCPY_DEVICE_TO_DEVICE,
-    MEMCPY_HOST_TO_DEVICE,
+    bf16_to_f32, memcpy_async, vision as vk, DeviceBuf, Event, Lt, Stream,
+    MEMCPY_DEVICE_TO_DEVICE, MEMCPY_HOST_TO_DEVICE,
 };
 use tenyak_model::{Dtype, Inkling2VisionConfig, ModelStore};
 
@@ -125,7 +125,6 @@ impl Inkling2TowerCfg {
 
 // ------------------------------------------------------------------ weights
 
-#[derive(Debug, Clone, Copy)]
 struct Inkling2LayerWeights {
     ln1_w: usize,
     ln1_b: usize,
@@ -133,12 +132,8 @@ struct Inkling2LayerWeights {
     ln2_b: usize,
     ls1_gamma: usize,
     ls2_gamma: usize,
-    q_w: usize,
-    q_b: usize,
-    k_w: usize,
-    k_b: usize,
-    v_w: usize,
-    v_b: usize,
+    qkv_w: DeviceBuf,
+    qkv_b: DeviceBuf,
     o_w: usize,
     o_b: usize,
     fc1_w: usize,
@@ -207,6 +202,31 @@ impl Inkling2VisionWeights {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let lp = format!("{vp}backbone.layers.{l}.");
+            let q_w = require_bf16(store, &format!("{lp}self_attn.q_proj.weight"), &[h, h])?;
+            let q_b = require_bf16(store, &format!("{lp}self_attn.q_proj.bias"), &[h])?;
+            let k_w = require_bf16(store, &format!("{lp}self_attn.k_proj.weight"), &[h, h])?;
+            let k_b = require_bf16(store, &format!("{lp}self_attn.k_proj.bias"), &[h])?;
+            let v_w = require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[h, h])?;
+            let v_b = require_bf16(store, &format!("{lp}self_attn.v_proj.bias"), &[h])?;
+
+            let mut qkv_w_host = Vec::with_capacity(3 * h * h * 2);
+            qkv_w_host.extend_from_slice(store.host_bytes(q_w));
+            qkv_w_host.extend_from_slice(store.host_bytes(k_w));
+            qkv_w_host.extend_from_slice(store.host_bytes(v_w));
+            let qkv_w = alloc_buf(qkv_w_host.len(), "inkling2 vision qkv_w")?;
+            qkv_w
+                .copy_from_host(&qkv_w_host)
+                .map_err(|e| format!("inkling2 vision qkv_w H2D: {e}"))?;
+
+            let mut qkv_b_host = Vec::with_capacity(3 * h * 2);
+            qkv_b_host.extend_from_slice(store.host_bytes(q_b));
+            qkv_b_host.extend_from_slice(store.host_bytes(k_b));
+            qkv_b_host.extend_from_slice(store.host_bytes(v_b));
+            let qkv_b = alloc_buf(qkv_b_host.len(), "inkling2 vision qkv_b")?;
+            qkv_b
+                .copy_from_host(&qkv_b_host)
+                .map_err(|e| format!("inkling2 vision qkv_b H2D: {e}"))?;
+
             layers.push(Inkling2LayerWeights {
                 ln1_w: require_bf16(store, &format!("{lp}ln_1.weight"), &[h])?,
                 ln1_b: require_bf16(store, &format!("{lp}ln_1.bias"), &[h])?,
@@ -214,12 +234,8 @@ impl Inkling2VisionWeights {
                 ln2_b: require_bf16(store, &format!("{lp}ln_2.bias"), &[h])?,
                 ls1_gamma: require_bf16(store, &format!("{lp}ls_1.gamma"), &[h])?,
                 ls2_gamma: require_bf16(store, &format!("{lp}ls_2.gamma"), &[h])?,
-                q_w: require_bf16(store, &format!("{lp}self_attn.q_proj.weight"), &[h, h])?,
-                q_b: require_bf16(store, &format!("{lp}self_attn.q_proj.bias"), &[h])?,
-                k_w: require_bf16(store, &format!("{lp}self_attn.k_proj.weight"), &[h, h])?,
-                k_b: require_bf16(store, &format!("{lp}self_attn.k_proj.bias"), &[h])?,
-                v_w: require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[h, h])?,
-                v_b: require_bf16(store, &format!("{lp}self_attn.v_proj.bias"), &[h])?,
+                qkv_w,
+                qkv_b,
                 o_w: require_bf16(store, &format!("{lp}self_attn.out_proj.weight"), &[h, h])?,
                 o_b: require_bf16(store, &format!("{lp}self_attn.out_proj.bias"), &[h])?,
                 fc1_w: require_bf16(store, &format!("{lp}mlp.c_fc.weight"), &[inter, h])?,
@@ -261,6 +277,13 @@ impl Inkling2VisionWeights {
             proj_out_w,
             proj_out_b,
         })
+    }
+
+    fn device_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| l.qkv_w.bytes() + l.qkv_b.bytes())
+            .sum()
     }
 }
 
@@ -461,12 +484,8 @@ struct Inkling2Workspace {
     hidden: DeviceBuf,
     /// `[cap_seq, hidden]` bf16
     normed: DeviceBuf,
-    /// `[cap_seq, hidden]` bf16
-    q: DeviceBuf,
-    /// `[cap_seq, hidden]` bf16
-    k: DeviceBuf,
-    /// `[cap_seq, hidden]` bf16
-    v: DeviceBuf,
+    /// `[cap_seq, 3 * hidden]` bf16
+    qkv: DeviceBuf,
     /// `[cap_seq, hidden]` bf16
     q_rot: DeviceBuf,
     /// `[cap_seq, hidden]` bf16
@@ -522,9 +541,7 @@ impl Inkling2Workspace {
             patch_states: alloc_buf(bf(max_patches, h), "inkling2 vision patch_states")?,
             hidden: alloc_buf(bf(cap_seq, h), "inkling2 vision hidden")?,
             normed: alloc_buf(bf(cap_seq, h), "inkling2 vision normed")?,
-            q: alloc_buf(bf(cap_seq, h), "inkling2 vision q")?,
-            k: alloc_buf(bf(cap_seq, h), "inkling2 vision k")?,
-            v: alloc_buf(bf(cap_seq, h), "inkling2 vision v")?,
+            qkv: alloc_buf(bf(cap_seq, 3 * h), "inkling2 vision qkv")?,
             q_rot: alloc_buf(bf(cap_seq, h), "inkling2 vision q_rot")?,
             k_rot: alloc_buf(bf(cap_seq, h), "inkling2 vision k_rot")?,
             attn: alloc_buf(bf(cap_seq, h), "inkling2 vision attn")?,
@@ -549,17 +566,19 @@ impl Inkling2Workspace {
         &mut self,
         cfg: &Inkling2TowerCfg,
         total_seq: usize,
+        stream: &Stream,
     ) -> Result<(), String> {
         if total_seq <= self.cap_seq {
             return Ok(());
         }
+        stream
+            .sync()
+            .map_err(|e| format!("inkling2 vision resize sync: {e}"))?;
         let h = cfg.hidden_size;
         let bf = |rows: usize, cols: usize| rows * cols * 2;
         self.hidden = alloc_buf(bf(total_seq, h), "inkling2 vision hidden")?;
         self.normed = alloc_buf(bf(total_seq, h), "inkling2 vision normed")?;
-        self.q = alloc_buf(bf(total_seq, h), "inkling2 vision q")?;
-        self.k = alloc_buf(bf(total_seq, h), "inkling2 vision k")?;
-        self.v = alloc_buf(bf(total_seq, h), "inkling2 vision v")?;
+        self.qkv = alloc_buf(bf(total_seq, 3 * h), "inkling2 vision qkv")?;
         self.q_rot = alloc_buf(bf(total_seq, h), "inkling2 vision q_rot")?;
         self.k_rot = alloc_buf(bf(total_seq, h), "inkling2 vision k_rot")?;
         self.attn = alloc_buf(bf(total_seq, h), "inkling2 vision attn")?;
@@ -581,9 +600,7 @@ impl Inkling2Workspace {
             &self.patch_states,
             &self.hidden,
             &self.normed,
-            &self.q,
-            &self.k,
-            &self.v,
+            &self.qkv,
             &self.q_rot,
             &self.k_rot,
             &self.attn,
@@ -615,6 +632,7 @@ pub struct Inkling2VisionTower {
     store: Arc<ModelStore>,
     lt: Rc<Lt>,
     ws: Inkling2Workspace,
+    h2d_event: Event,
     max_tokens: usize,
     wrong_act_for_test: bool,
 }
@@ -641,12 +659,15 @@ impl Inkling2VisionTower {
         let tc = Inkling2TowerCfg::from_config(cfg)?;
         let weights = Inkling2VisionWeights::resolve(&store, &tc)?;
         let ws = Inkling2Workspace::new(&tc, max_tokens)?;
+        let h2d_event =
+            Event::new().map_err(|e| format!("inkling2 vision h2d_event: cuda {e}"))?;
         Ok(Self {
             cfg: tc,
             weights,
             store,
             lt,
             ws,
+            h2d_event,
             max_tokens,
             wrong_act_for_test: false,
         })
@@ -662,9 +683,9 @@ impl Inkling2VisionTower {
         self.cfg.text_hidden_size
     }
 
-    /// Total bytes of device workspace buffers owned by this tower.
+    /// Total bytes of device buffers owned by this tower (workspace + fused QKV weights).
     pub fn device_bytes(&self) -> usize {
-        self.ws.device_bytes()
+        self.ws.device_bytes() + self.weights.device_bytes()
     }
 
     /// Negative control for verification: substitute SiLU for GELU in the
@@ -713,9 +734,6 @@ impl Inkling2VisionTower {
             stream,
         )
         .map_err(|e| format!("inkling2 vision out D2D: {e}"))?;
-        stream
-            .sync()
-            .map_err(|e| format!("inkling2 vision sync: {e}"))?;
         Ok(total_tokens)
     }
 
@@ -787,13 +805,16 @@ impl Inkling2VisionTower {
             ));
         }
 
-        self.ws.ensure_seq_capacity(&self.cfg, total_seq)?;
+        self.ws.ensure_seq_capacity(&self.cfg, total_seq, stream)?;
         let cu_bytes = geo.cu_seqlens.len() * 4;
         if cu_bytes > self.ws.cu.bytes() {
+            stream
+                .sync()
+                .map_err(|e| format!("inkling2 vision cu resize sync: {e}"))?;
             self.ws.cu = alloc_buf(cu_bytes, "inkling2 vision cu")?;
         }
 
-        // Upload FP32 pixel_values per image and geometry tables.
+        // Upload FP32 pixel_values per image and geometry tables asynchronously on `stream`.
         let mut pv_off = 0usize;
         for img in images {
             let bytes = img.pixel_values.len() * 4;
@@ -807,36 +828,61 @@ impl Inkling2VisionTower {
             .map_err(|e| format!("inkling2 pixel_f32 H2D: {e}"))?;
             pv_off += bytes;
         }
-        stream
-            .sync()
-            .map_err(|e| format!("inkling2 pixel upload sync: {e}"))?;
-
-        self.ws
-            .idx
-            .copy_from_host(&geo.interp_idx)
-            .map_err(|e| format!("inkling2 idx H2D: {e}"))?;
-        self.ws
-            .iw
-            .copy_from_host(&geo.interp_w)
-            .map_err(|e| format!("inkling2 iw H2D: {e}"))?;
-        self.ws
-            .cu
-            .copy_from_host(&geo.cu_seqlens)
-            .map_err(|e| format!("inkling2 cu H2D: {e}"))?;
-        self.ws
-            .patch_index
-            .copy_from_host(&geo.patch_index)
-            .map_err(|e| format!("inkling2 patch_index H2D: {e}"))?;
 
         let (cos, sin) = build_rope_cos_sin(self.cfg.head_dim, ROPE_THETA, &geo.positions);
-        self.ws
-            .cos
-            .copy_from_host(&cos)
-            .map_err(|e| format!("inkling2 cos H2D: {e}"))?;
-        self.ws
-            .sin
-            .copy_from_host(&sin)
-            .map_err(|e| format!("inkling2 sin H2D: {e}"))?;
+        for (dst, ptr, bytes, label) in [
+            (
+                self.ws.idx.as_ptr(),
+                geo.interp_idx.as_ptr() as *const c_void,
+                std::mem::size_of_val(&geo.interp_idx[..]),
+                "inkling2 idx H2D",
+            ),
+            (
+                self.ws.iw.as_ptr(),
+                geo.interp_w.as_ptr() as *const c_void,
+                std::mem::size_of_val(&geo.interp_w[..]),
+                "inkling2 iw H2D",
+            ),
+            (
+                self.ws.cu.as_ptr(),
+                geo.cu_seqlens.as_ptr() as *const c_void,
+                std::mem::size_of_val(&geo.cu_seqlens[..]),
+                "inkling2 cu H2D",
+            ),
+            (
+                self.ws.patch_index.as_ptr(),
+                geo.patch_index.as_ptr() as *const c_void,
+                std::mem::size_of_val(&geo.patch_index[..]),
+                "inkling2 patch_index H2D",
+            ),
+            (
+                self.ws.cos.as_ptr(),
+                cos.as_ptr() as *const c_void,
+                std::mem::size_of_val(&cos[..]),
+                "inkling2 cos H2D",
+            ),
+            (
+                self.ws.sin.as_ptr(),
+                sin.as_ptr() as *const c_void,
+                std::mem::size_of_val(&sin[..]),
+                "inkling2 sin H2D",
+            ),
+        ] {
+            if bytes > 0 {
+                memcpy_async(dst, ptr, bytes, MEMCPY_HOST_TO_DEVICE, stream)
+                    .map_err(|e| format!("{label}: {e}"))?;
+            }
+        }
+
+        // Wait for all host-to-device transfers (borrowed pixel_values slices and
+        // local geometry/RoPE Vecs) to complete before leaving `run()` or dropping them,
+        // while keeping the transformer layers and projector asynchronous on `stream`.
+        self.h2d_event
+            .record(stream)
+            .map_err(|e| format!("inkling2 vision h2d_event record: {e}"))?;
+        self.h2d_event
+            .sync()
+            .map_err(|e| format!("inkling2 vision h2d_event sync: {e}"))?;
 
         let h = self.cfg.hidden_size;
         let nh = self.cfg.num_heads;
@@ -944,56 +990,24 @@ impl Inkling2VisionTower {
             )
             .map_err(|e| format!("inkling2 layer {l} ln_1: {e}"))?;
 
-            // q_proj, k_proj, v_proj
-            let qw = self.store.device_ptr(lw.q_w)?;
-            let qb = self.store.device_ptr(lw.q_b)?;
+            // fused qkv_proj
             self.lt
                 .linear_bias(
                     stream,
                     self.ws.normed.as_ptr(),
-                    qw,
-                    qb,
-                    self.ws.q.as_ptr(),
+                    lw.qkv_w.as_ptr(),
+                    lw.qkv_b.as_ptr(),
+                    self.ws.qkv.as_ptr(),
                     total_seq,
-                    h,
+                    3 * h,
                     h,
                 )
-                .map_err(|e| format!("inkling2 layer {l} q_proj: {e}"))?;
+                .map_err(|e| format!("inkling2 layer {l} qkv_proj: {e}"))?;
 
-            let kw = self.store.device_ptr(lw.k_w)?;
-            let kb = self.store.device_ptr(lw.k_b)?;
-            self.lt
-                .linear_bias(
-                    stream,
-                    self.ws.normed.as_ptr(),
-                    kw,
-                    kb,
-                    self.ws.k.as_ptr(),
-                    total_seq,
-                    h,
-                    h,
-                )
-                .map_err(|e| format!("inkling2 layer {l} k_proj: {e}"))?;
-
-            let vw = self.store.device_ptr(lw.v_w)?;
-            let vb = self.store.device_ptr(lw.v_b)?;
-            self.lt
-                .linear_bias(
-                    stream,
-                    self.ws.normed.as_ptr(),
-                    vw,
-                    vb,
-                    self.ws.v.as_ptr(),
-                    total_seq,
-                    h,
-                    h,
-                )
-                .map_err(|e| format!("inkling2 layer {l} v_proj: {e}"))?;
-
-            // 2D axial pairwise RoPE on q and k
+            // 2D axial pairwise RoPE on q and k from strided qkv
             vk::rope_pairwise(
                 stream,
-                self.ws.q.as_ptr(),
+                self.ws.qkv.as_ptr(),
                 self.ws.q_rot.as_ptr(),
                 self.ws.cos.as_ptr(),
                 self.ws.sin.as_ptr(),
@@ -1001,7 +1015,7 @@ impl Inkling2VisionTower {
                 nh,
                 hd,
                 0,
-                h,
+                3 * h,
                 0,
                 h,
             )
@@ -1009,15 +1023,15 @@ impl Inkling2VisionTower {
 
             vk::rope_pairwise(
                 stream,
-                self.ws.k.as_ptr(),
+                self.ws.qkv.as_ptr(),
                 self.ws.k_rot.as_ptr(),
                 self.ws.cos.as_ptr(),
                 self.ws.sin.as_ptr(),
                 total_seq,
                 nh,
                 hd,
-                0,
                 h,
+                3 * h,
                 0,
                 h,
             )
@@ -1028,7 +1042,7 @@ impl Inkling2VisionTower {
                 stream,
                 self.ws.q_rot.as_ptr(),
                 self.ws.k_rot.as_ptr(),
-                self.ws.v.as_ptr(),
+                self.ws.qkv.as_ptr(),
                 self.ws.cu.as_ptr(),
                 self.ws.attn.as_ptr(),
                 total_seq,
@@ -1040,8 +1054,8 @@ impl Inkling2VisionTower {
                 h,
                 0,
                 h,
-                0,
-                h,
+                2 * h,
+                3 * h,
                 scale,
             )
             .map_err(|e| format!("inkling2 layer {l} attn: {e}"))?;
@@ -1354,11 +1368,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn gpu_inkling2_vision_matches_oracle() {
+        let _gpu_guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let model_dir = root.join("models/inkling-2-mini");
         let oracle_dir = root.join("refdata/oracle/inkling2/real-mm-fp32-w4a4");
+        if !model_dir.exists() || !oracle_dir.exists() {
+            eprintln!(
+                "skipping gpu_inkling2_vision_matches_oracle: missing {} or {}",
+                model_dir.display(),
+                oracle_dir.display()
+            );
+            return;
+        }
 
         let mcfg = ModelConfig::from_dir(&model_dir).expect("load model config");
         let vcfg = match &mcfg.vision {

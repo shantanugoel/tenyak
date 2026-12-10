@@ -33,7 +33,10 @@ use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
 }
 
 fn read_ids(p: &str) -> Vec<u32> {
@@ -54,15 +57,34 @@ fn main() {
     let (files, mut prompts): (Vec<String>, Vec<Vec<u32>>) = match arg(&args, "--synth") {
         Some(spec) => {
             let parts: Vec<&str> = spec.splitn(3, ':').collect();
-            let (n, len): (usize, usize) = (parts[0].parse().expect("--synth N"), parts[1].parse().expect("--synth LEN"));
+            let (n, len): (usize, usize) = (
+                parts[0].parse().expect("--synth N"),
+                parts[1].parse().expect("--synth LEN"),
+            );
             let src = read_ids(parts[2]);
-            assert!(src.len() >= len, "--synth: {} has {} ids, fewer than {len}", parts[2], src.len());
+            assert!(
+                src.len() >= len,
+                "--synth: {} has {} ids, fewer than {len}",
+                parts[2],
+                src.len()
+            );
             let stride = (src.len() - len) / n.max(1);
-            let ps = (0..n).map(|k| src[k * stride..k * stride + len].to_vec()).collect();
-            ((0..n).map(|k| format!("{}@{}", parts[2], k * stride)).collect(), ps)
+            let ps = (0..n)
+                .map(|k| src[k * stride..k * stride + len].to_vec())
+                .collect();
+            (
+                (0..n)
+                    .map(|k| format!("{}@{}", parts[2], k * stride))
+                    .collect(),
+                ps,
+            )
         }
         None => {
-            let files: Vec<String> = arg(&args, "--prompts").expect("--prompts").split(',').map(|s| s.to_string()).collect();
+            let files: Vec<String> = arg(&args, "--prompts")
+                .expect("--prompts")
+                .split(',')
+                .map(|s| s.to_string())
+                .collect();
             let prompts = files.iter().map(|f| read_ids(f)).collect();
             (files, prompts)
         }
@@ -72,29 +94,60 @@ fn main() {
             p.truncate(n);
         }
     }
-    let decode: usize = arg(&args, "--decode").and_then(|v| v.parse().ok()).unwrap_or(256);
-    let repeat: usize = arg(&args, "--repeat").and_then(|v| v.parse().ok()).unwrap_or(2);
+    let decode: usize = arg(&args, "--decode")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let repeat: usize = arg(&args, "--repeat")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
     let n = prompts.len();
     let longest = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
     let budget: usize = arg(&args, "--budget")
         .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| prompts.iter().map(|p| p.len()).sum::<usize>().max(SPEC_MAX_ROWS).max(n));
-    let max_len = arg(&args, "--max-len").and_then(|v| v.parse().ok()).unwrap_or(longest + decode + 16);
-    let slots: usize = arg(&args, "--slots").and_then(|v| v.parse().ok()).unwrap_or(n);
+        .unwrap_or_else(|| {
+            prompts
+                .iter()
+                .map(|p| p.len())
+                .sum::<usize>()
+                .max(SPEC_MAX_ROWS)
+                .max(n)
+        });
+    let max_len = arg(&args, "--max-len")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(longest + decode + 16);
+    let slots: usize = arg(&args, "--slots")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(n);
     let kv = match arg(&args, "--kv-cache-gb") {
         Some(g) => tenyak_engine::kvpool::gib_bytes(g.parse().expect("--kv-cache-gb")),
         None => tenyak_engine::kvpool::kv_cache_env().expect("TENYAK_KV_CACHE_GB"),
     };
 
-    let mut engine = Engine::with_kv_cache(dir, budget, slots, max_len, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS), kv).expect("engine");
+    let mut engine = Engine::with_kv_cache(
+        dir,
+        budget,
+        slots,
+        max_len,
+        slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS),
+        kv,
+    )
+    .expect("engine");
     let state_bytes = engine.state_device_bytes();
     engine.enable_dflash_from_env().expect("dflash");
     let mut sched = Scheduler::new(engine, budget, budget).expect("scheduler");
     println!(
         "{n} prompts ({} tokens), decode {decode} each, speculative k={}{}",
-        prompts.iter().map(|p| p.len().to_string()).collect::<Vec<_>>().join("/"),
+        prompts
+            .iter()
+            .map(|p| p.len().to_string())
+            .collect::<Vec<_>>()
+            .join("/"),
         sched.speculative(),
-        if sched.speculative() > 0 && !sched.engine().drafter_caps().needs_post_sync { " (DFlash2)" } else { "" }
+        if sched.speculative() > 0 && !sched.engine().drafter_caps().needs_post_sync {
+            format!(" ({})", sched.engine().drafter_caps().name)
+        } else {
+            String::new()
+        }
     );
     let mut first: Option<Vec<Vec<u32>>> = None;
     for pass in 1..=repeat {
@@ -102,7 +155,10 @@ fn main() {
         let r0 = sched.spec_rows();
         sched.engine_mut().reset_spec_timing();
         let t0 = Instant::now();
-        let ids: Vec<u64> = prompts.iter().map(|p| sched.submit(p.clone(), decode)).collect();
+        let ids: Vec<u64> = prompts
+            .iter()
+            .map(|p| sched.submit(p.clone(), decode))
+            .collect();
         let mut t_dec: Option<Instant> = None;
         let mut emitted = 0usize;
         let mut steps = 0usize;
@@ -126,8 +182,15 @@ fn main() {
         }
         let t_end = Instant::now();
         let done = sched.take_finished();
-        let outs: Vec<Vec<u32>> =
-            ids.iter().map(|id| done.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap()).collect();
+        let outs: Vec<Vec<u32>> = ids
+            .iter()
+            .map(|id| {
+                done.iter()
+                    .find(|(i, _)| i == id)
+                    .map(|(_, v)| v.clone())
+                    .unwrap()
+            })
+            .collect();
         let td = t_dec.unwrap_or(t_end);
         let dec = (t_end - td).as_secs_f64();
         let (s1, a1) = sched.spec_stats();
@@ -190,9 +253,19 @@ fn main() {
             let r = read_ids(&format!("{d}/{i}.out"));
             let m = r.len().min(o.len());
             match (0..m).find(|&j| r[j] != o[j]) {
-                None if r.len() == o.len() => println!("request {i} ({}): identical over {m} tokens", files[i]),
-                None => println!("request {i} ({}): identical over {m} tokens, lengths {} vs {}", files[i], o.len(), r.len()),
-                Some(j) => println!("request {i} ({}): DIFFERS at token {j} of {m}: {} vs {}", files[i], o[j], r[j]),
+                None if r.len() == o.len() => {
+                    println!("request {i} ({}): identical over {m} tokens", files[i])
+                }
+                None => println!(
+                    "request {i} ({}): identical over {m} tokens, lengths {} vs {}",
+                    files[i],
+                    o.len(),
+                    r.len()
+                ),
+                Some(j) => println!(
+                    "request {i} ({}): DIFFERS at token {j} of {m}: {} vs {}",
+                    files[i], o[j], r[j]
+                ),
             }
         }
     }

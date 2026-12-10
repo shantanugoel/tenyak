@@ -19,7 +19,11 @@ impl Live {
             if t >= policy.special_first {
                 continue;
             }
-            let hi = if (t as usize) >= policy.draft_prefix { 1.0 } else { 0.0 };
+            let hi = if (t as usize) >= policy.draft_prefix {
+                1.0
+            } else {
+                0.0
+            };
             self.hi_share += HI_SHARE_ALPHA * (hi - self.hi_share);
         }
     }
@@ -31,7 +35,11 @@ impl Live {
         if policy.draft_prefix == 0 {
             return tenyak_engine_draft_env().map_or(vocab, |n| n.min(vocab));
         }
-        let max_share = if multi { DRAFT_PREFIX_MAX_SHARE_MULTI } else { DRAFT_PREFIX_MAX_SHARE };
+        let max_share = if multi {
+            DRAFT_PREFIX_MAX_SHARE_MULTI
+        } else {
+            DRAFT_PREFIX_MAX_SHARE
+        };
         match tenyak_engine_draft_env() {
             Some(n) => n.min(vocab),
             None if self.hi_share < max_share => policy.draft_prefix.min(vocab),
@@ -67,21 +75,32 @@ pub fn default_spec_k() -> usize {
 pub(super) fn spec_multi_rows() -> usize {
     static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *R.get_or_init(|| {
-        std::env::var("TENYAK_SPEC_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(SPEC_MAX_ROWS).min(SPEC_MAX_ROWS)
+        std::env::var("TENYAK_SPEC_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(SPEC_MAX_ROWS)
+            .min(SPEC_MAX_ROWS)
     })
 }
 
 /// `TENYAK_SPEC_MULTI=0` keeps speculation to the one-stream case.
 pub(super) fn spec_multi_on() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *R.get_or_init(|| std::env::var("TENYAK_SPEC_MULTI").as_deref() != Ok("0") && crate::spec::spec_replay())
+    *R.get_or_init(|| {
+        std::env::var("TENYAK_SPEC_MULTI").as_deref() != Ok("0") && crate::spec::spec_replay()
+    })
 }
 
 /// `TENYAK_SPEC_CALIB` (default 1): scales a draft's predicted acceptance
 /// before the planner weighs it.
 fn spec_calib() -> f64 {
     static C: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var("TENYAK_SPEC_CALIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
+    *C.get_or_init(|| {
+        std::env::var("TENYAK_SPEC_CALIB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0)
+    })
 }
 
 /// Decide how many draft rows each of `n` sequences verifies.
@@ -155,7 +174,15 @@ impl Scheduler {
             return;
         }
         if !caps.needs_post_sync {
-            self.spec_k = caps.max_k;
+            if std::env::var("TENYAK_SPEC_K")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .is_some()
+            {
+                self.spec_k = k.min(caps.max_k);
+            } else {
+                self.spec_k = caps.max_k;
+            }
         } else {
             let ok = self.engine.logits_rows() > k;
             self.spec_k = if ok { k.min(caps.max_k) } else { 0 };
@@ -236,7 +263,8 @@ impl Scheduler {
             let seq = &mut self.live[i];
             let l0 = seq.fed.len();
             seq.fed.push(token);
-            seq.fed.extend_from_slice(&emitted[..emitted.len().saturating_sub(1)]);
+            seq.fed
+                .extend_from_slice(&emitted[..emitted.len().saturating_sub(1)]);
             if self.prefix.as_ref().is_some_and(|p| p.recording()) {
                 // a verify computes each row as a one-row call would
                 seq.calls.extend(l0 + 1..=seq.fed.len());
@@ -253,7 +281,11 @@ impl Scheduler {
     /// for each, let [`plan_rows`] decide how many draft rows each verifies,
     /// and verify them all in one batched forward
     /// ([`Engine::spec_verify_multi`]).
-    pub(super) fn multi_spec_step(&mut self, idx: &[usize], report: &mut StepReport) -> Result<(), String> {
+    pub(super) fn multi_spec_step(
+        &mut self,
+        idx: &[usize],
+        report: &mut StepReport,
+    ) -> Result<(), String> {
         let eos = self.engine.eos();
         let policy = self.engine.draft_vocab_policy();
         let vocab = policy.unpadded_vocab;
@@ -290,8 +322,15 @@ impl Scheduler {
             .map(|j| self.live[idx[j]].draft_cols(&policy, true))
             .max()
             .unwrap_or(vocab);
-        let (mut drafts, chains) =
-            self.engine.drafter_draft_multi(&seq_slots, &seq_anchors, &kmax, kcap, cap, cols, calib)?;
+        let (mut drafts, chains) = self.engine.drafter_draft_multi(
+            &seq_slots,
+            &seq_anchors,
+            &kmax,
+            kcap,
+            cap,
+            cols,
+            calib,
+        )?;
 
         // ---- plan and verify -----------------------------------------------
         let ks = {
@@ -325,8 +364,19 @@ impl Scheduler {
         if spec_trace() {
             let ks: Vec<usize> = seqs.iter().map(|q| q.drafts.len()).collect();
             let acc: Vec<usize> = steps.iter().map(|s| s.accepted).collect();
-            let p: Vec<String> = chains.iter().map(|c| c.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join("/")).collect();
-            eprintln!("[spec] rows {} drafts {ks:?} accepted {acc:?} p {p:?}", n + drafted);
+            let p: Vec<String> = chains
+                .iter()
+                .map(|c| {
+                    c.iter()
+                        .map(|x| format!("{x:.2}"))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .collect();
+            eprintln!(
+                "[spec] rows {} drafts {ks:?} accepted {acc:?} p {p:?}",
+                n + drafted
+            );
         }
         self.spec_steps += 1;
         self.spec_accepted += accepted as u64;
@@ -348,7 +398,8 @@ impl Scheduler {
             if seq.via_cache {
                 let l0 = seq.fed.len();
                 seq.fed.push(seqs[j].token);
-                seq.fed.extend_from_slice(&toks[..toks.len().saturating_sub(1)]);
+                seq.fed
+                    .extend_from_slice(&toks[..toks.len().saturating_sub(1)]);
                 if self.prefix.as_ref().is_some_and(|p| p.recording()) {
                     seq.calls.extend(l0 + 1..=seq.fed.len());
                 }
@@ -373,14 +424,30 @@ mod tests {
         // no drafts: every sequence verifies its own token only
         assert_eq!(plan_rows(&[vec![], vec![]], 16, test_cost), vec![0, 0]);
         // certain drafts fill the cap, best chains first
-        let ks = plan_rows(&[vec![1.0; 7], vec![1.0; 7], vec![0.99; 7], vec![0.98; 7]], 16, test_cost);
+        let ks = plan_rows(
+            &[vec![1.0; 7], vec![1.0; 7], vec![0.99; 7], vec![0.98; 7]],
+            16,
+            test_cost,
+        );
         assert_eq!(ks.iter().sum::<usize>() + 4, 16);
         // an unlikely draft is not worth a row
-        assert_eq!(plan_rows(&[vec![0.02], vec![0.01]], 16, test_cost), vec![0, 0]);
+        assert_eq!(
+            plan_rows(&[vec![0.02], vec![0.01]], 16, test_cost),
+            vec![0, 0]
+        );
         // a chain is taken in order, and the likelier stream gets more of it
-        let ks = plan_rows(&[vec![0.95, 0.9, 0.85, 0.2], vec![0.6, 0.3, 0.1]], 16, test_cost);
+        let ks = plan_rows(
+            &[vec![0.95, 0.9, 0.85, 0.2], vec![0.6, 0.3, 0.1]],
+            16,
+            test_cost,
+        );
         assert!(ks[0] >= 3 && ks[0] <= 4 && ks[1] <= 2, "{ks:?}");
         // the cap is honoured even when every row would pay
-        assert_eq!(plan_rows(&vec![vec![1.0; 7]; 4], 8, test_cost).iter().sum::<usize>(), 4);
+        assert_eq!(
+            plan_rows(&vec![vec![1.0; 7]; 4], 8, test_cost)
+                .iter()
+                .sum::<usize>(),
+            4
+        );
     }
 }

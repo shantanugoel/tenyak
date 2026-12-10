@@ -202,12 +202,12 @@ extern "C" int ty_df_ctx_write(const void *kv, int n, int nlayer, const void *kw
 }
 
 template <int HD>
-__global__ void k_df_ctx_write_ex(const bf16 *__restrict__ k_src, const bf16 *__restrict__ v_src,
-                                  int n, const bf16 *__restrict__ kw,
-                                  const int *__restrict__ pos, const int *__restrict__ slot,
-                                  bf16 *__restrict__ cache_k, bf16 *__restrict__ cache_v,
-                                  int interleaved, size_t slot_stride_k, size_t slot_stride_v,
-                                  int cap, int nkv, float theta, float eps) {
+__global__ void k_df_ctx_write_ex(const bf16 *k_src, const bf16 *v_src, int n,
+                                  const bf16 *__restrict__ kw, const int *__restrict__ pos,
+                                  const int *__restrict__ slot, bf16 *__restrict__ cache_k,
+                                  bf16 *__restrict__ cache_v, int interleaved, size_t slot_stride_k,
+                                  size_t slot_stride_v, int cap, int nkv, size_t kv_src_stride,
+                                  float theta, float eps) {
     constexpr int ELEMS = HD / 32;
     constexpr int HALF_E = ELEMS / 2;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -219,7 +219,9 @@ __global__ void k_df_ctx_write_ex(const bf16 *__restrict__ k_src, const bf16 *__
     int p = pos[r];
     int sl = slot[r];
     size_t row_idx = (cap > 0) ? (size_t)(p % cap) : (size_t)p;
-    const bf16 *src = (kind == 0 ? k_src : v_src) + (size_t)r * nkv * HD + (size_t)head * HD;
+    size_t src_ld = (kv_src_stride > 0) ? kv_src_stride : (size_t)nkv * HD;
+    const bf16 *base_src = (kind == 0) ? k_src : (v_src ? v_src : k_src + (size_t)nkv * HD);
+    const bf16 *src = base_src + (size_t)r * src_ld + (size_t)head * HD;
     bf16 *dst;
     if (interleaved) {
         size_t row_stride = (size_t)2 * nkv * HD;
@@ -257,19 +259,20 @@ __global__ void k_df_ctx_write_ex(const bf16 *__restrict__ k_src, const bf16 *__
 extern "C" int ty_df_ctx_write_ex(const void *k_src, const void *v_src, int n, const void *kw,
                                   const int *pos, const int *slot, void *cache_k, void *cache_v,
                                   int interleaved, size_t slot_stride_k, size_t slot_stride_v,
-                                  int cap, int nkv, int hd, float theta, float eps, void *stream) {
+                                  int cap, int nkv, int hd, size_t kv_src_stride, float theta,
+                                  float eps, void *stream) {
     if (n <= 0) return 0;
     dim3 grid(n, (2 * nkv + 7) / 8);
     if (hd == 128) {
         k_df_ctx_write_ex<128><<<grid, 256, 0, (cudaStream_t)stream>>>(
             (const bf16 *)k_src, (const bf16 *)v_src, n, (const bf16 *)kw, pos, slot,
             (bf16 *)cache_k, (bf16 *)cache_v, interleaved, slot_stride_k, slot_stride_v, cap, nkv,
-            theta, eps);
+            kv_src_stride, theta, eps);
     } else if (hd == 64) {
         k_df_ctx_write_ex<64><<<grid, 256, 0, (cudaStream_t)stream>>>(
             (const bf16 *)k_src, (const bf16 *)v_src, n, (const bf16 *)kw, pos, slot,
             (bf16 *)cache_k, (bf16 *)cache_v, interleaved, slot_stride_k, slot_stride_v, cap, nkv,
-            theta, eps);
+            kv_src_stride, theta, eps);
     } else {
         fprintf(stderr, "[tenyak] ty_df_ctx_write_ex: unsupported head_dim %d\n", hd);
         return -1;
@@ -871,14 +874,18 @@ extern "C" int ty_df_select(const int *cand, const float *unary, const void *hp,
 // ============================================================================
 
 // Mix `ntaps` target hidden tensors with `alpha_f32[ntaps]` and apply plain RMSNorm.
-// taps: [rows, ntaps, h] bf16, alpha_f32: [ntaps] f32, norm_w: [h] bf16, out: [rows, h] bf16.
+// taps: [*, ntaps, h] bf16, alpha_f32: [ntaps] f32, norm_w: [h] bf16, out: [*, h] bf16.
 __global__ void k_dspark_mix_rmsnorm(const bf16 *__restrict__ taps,
                                      const float *__restrict__ alpha_f32,
                                      const bf16 *__restrict__ norm_w, bf16 *__restrict__ out,
-                                     int rows, int ntaps, int h, float eps) {
+                                     int rows, int ntaps, int h, float eps,
+                                     const int *__restrict__ src_row_idx_opt,
+                                     const int *__restrict__ dst_row_idx_opt) {
     int r = blockIdx.x;
     if (r >= rows) return;
-    const bf16 *row_taps = taps + (size_t)r * ntaps * h;
+    int src_r = src_row_idx_opt ? src_row_idx_opt[r] : r;
+    int dst_r = dst_row_idx_opt ? dst_row_idx_opt[r] : r;
+    const bf16 *row_taps = taps + (size_t)src_r * ntaps * h;
 
     float reg_m[8];
     float ss = 0.f;
@@ -906,7 +913,7 @@ __global__ void k_dspark_mix_rmsnorm(const bf16 *__restrict__ taps,
     __syncthreads();
     float inv = rsqrtf(s[0] / (float)h + eps);
 
-    bf16 *orow = out + (size_t)r * h;
+    bf16 *orow = out + (size_t)dst_r * h;
     idx = 0;
     for (int c = threadIdx.x; c < h; c += blockDim.x) {
         float m;
@@ -923,13 +930,44 @@ __global__ void k_dspark_mix_rmsnorm(const bf16 *__restrict__ taps,
     }
 }
 
-extern "C" int ty_dspark_mix_rmsnorm(const void *taps, const float *alpha_f32, const void *norm_w,
-                                     void *out, int rows, int ntaps, int h, float eps,
-                                     void *stream) {
+extern "C" int ty_dspark_mix_rmsnorm_indexed(const void *taps, const float *alpha_f32,
+                                             const void *norm_w, void *out, int rows, int ntaps,
+                                             int h, float eps, const int *src_row_idx_opt,
+                                             const int *dst_row_idx_opt, void *stream) {
     if (rows <= 0) return 0;
     int threads = (h >= 1024) ? 512 : 256;
     k_dspark_mix_rmsnorm<<<rows, threads, 0, (cudaStream_t)stream>>>(
-        (const bf16 *)taps, alpha_f32, (const bf16 *)norm_w, (bf16 *)out, rows, ntaps, h, eps);
+        (const bf16 *)taps, alpha_f32, (const bf16 *)norm_w, (bf16 *)out, rows, ntaps, h, eps,
+        src_row_idx_opt, dst_row_idx_opt);
+    TY_CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int ty_dspark_mix_rmsnorm(const void *taps, const float *alpha_f32, const void *norm_w,
+                                     void *out, int rows, int ntaps, int h, float eps,
+                                     void *stream) {
+    return ty_dspark_mix_rmsnorm_indexed(taps, alpha_f32, norm_w, out, rows, ntaps, h, eps,
+                                         nullptr, nullptr, stream);
+}
+
+// SwiGLU over packed [rows, 2 * inter] BF16 ([gate | up] per row) -> [rows, inter] BF16.
+__global__ void k_dspark_swiglu_concat(const bf16 *__restrict__ gu, bf16 *__restrict__ out,
+                                       int inter) {
+    int r = blockIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= inter) return;
+    const bf16 *row = gu + (size_t)r * 2 * inter;
+    float g = df_f(row[c]);
+    float u = df_f(row[inter + c]);
+    out[(size_t)r * inter + c] = df_b(df_f(df_b(g / (1.0f + expf(-g)))) * u);
+}
+
+extern "C" int ty_dspark_swiglu_concat(const void *gu, void *out, int rows, int inter,
+                                       void *stream) {
+    if (rows <= 0 || inter <= 0) return 0;
+    dim3 grid((inter + 255) / 256, rows);
+    k_dspark_swiglu_concat<<<grid, 256, 0, (cudaStream_t)stream>>>((const bf16 *)gu, (bf16 *)out,
+                                                                   inter);
     TY_CHECK(cudaGetLastError());
     return 0;
 }
@@ -1122,90 +1160,244 @@ extern "C" int ty_dspark_fold_fp64(const void *unembed, const void *hidden_out_w
     return 0;
 }
 
-// Fused fold step + deterministic two-pass parallel argmax (ties to lowest id).
+// Fused fold step + deterministic two-pass parallel argmax (ties to lowest id),
+// with optional two-slice vocabulary [0..prefix_cols) U [tail_start..tail_start+tail_len)
+// and exact online softmax probability p(argmax) over the evaluated vocabulary.
 #define DF_FOLD_CH 256
+#define DF_FOLD_MAX_B 8
 __global__ void __launch_bounds__(256) k_dspark_fold_part(
-    const void *__restrict__ base_logits, int base_is_f32, const bf16 *__restrict__ latent,
-    const bf16 *__restrict__ fold_w, const bf16 *__restrict__ fold_b,
-    float *__restrict__ out_logits_f32_opt, float *__restrict__ scratch_val,
-    int *__restrict__ scratch_idx, int vocab, int ld_base, int rank, float softcap) {
-    int ch = blockIdx.x, b = blockIdx.y;
+    const void *__restrict__ base_logits, int base_is_f32,
+    const void *__restrict__ base_tail_opt, int tail_start, int tail_len, int ld_tail,
+    const bf16 *__restrict__ latent, const bf16 *__restrict__ fold_w,
+    const bf16 *__restrict__ fold_b, int track_prob, float *__restrict__ out_logits_f32_opt,
+    float *__restrict__ scratch_val, int *__restrict__ scratch_idx, int bs, int prefix_cols,
+    int ld_base, int rank, float softcap) {
+    int ch = blockIdx.x;
+    int b_base = blockIdx.y * DF_FOLD_MAX_B;
+    int b_cnt = min(DF_FOLD_MAX_B, bs - b_base);
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    int per = (vocab + DF_FOLD_CH - 1) / DF_FOLD_CH;
-    int v0 = ch * per, v1 = min(vocab, v0 + per);
+    int total_eval = prefix_cols + tail_len;
+    int per = (total_eval + DF_FOLD_CH - 1) / DF_FOLD_CH;
+    int e0 = ch * per, e1 = min(total_eval, e0 + per);
 
-    __shared__ float sh_lat[1024];
-    const bf16 *lat_b = latent + (size_t)b * rank;
-    if (rank <= 1024) {
-        for (int r = threadIdx.x; r < rank; r += blockDim.x) sh_lat[r] = df_f(lat_b[r]);
+    const bool vec_u4 =
+        ((rank & 7) == 0) && (((((uintptr_t)fold_w) | ((uintptr_t)latent)) & 15) == 0);
+
+    // sh_lat[bi][j][l] stores latent[b_base + bi, l * 8 + j] when rank <= 256 && vec_u4
+    // for zero-bank-conflict warp reads aligned with coalesced uint4 loads of fold_w.
+    __shared__ float sh_lat[DF_FOLD_MAX_B][8][32];
+    if (rank <= 256) {
+        if (vec_u4) {
+            for (int bi = 0; bi < b_cnt; ++bi) {
+                const bf16 *lat_b = latent + (size_t)(b_base + bi) * rank;
+                for (int r = threadIdx.x; r < rank; r += blockDim.x) {
+                    sh_lat[bi][r & 7][r >> 3] = df_f(lat_b[r]);
+                }
+            }
+        } else {
+            float (*sh_lat_flat)[256] = (float (*)[256])sh_lat;
+            for (int bi = 0; bi < b_cnt; ++bi) {
+                const bf16 *lat_b = latent + (size_t)(b_base + bi) * rank;
+                for (int r = threadIdx.x; r < rank; r += blockDim.x) {
+                    sh_lat_flat[bi][r] = df_f(lat_b[r]);
+                }
+            }
+        }
         __syncthreads();
     }
 
-    float best_v = -INFINITY;
-    int best_i = INT_MAX;
-    for (int v = v0 + warp; v < v1; v += 8) {
-        float dot = 0.f;
-        if ((rank & 1) == 0 && rank <= 1024) {
-            const __nv_bfloat162 *fw2 = (const __nv_bfloat162 *)(fold_w + (size_t)v * rank);
-            int r2_end = rank / 2;
-            for (int r2 = lane; r2 < r2_end; r2 += 32) {
-                __nv_bfloat162 wv = fw2[r2];
-                dot += sh_lat[2 * r2] * __low2float(wv) + sh_lat[2 * r2 + 1] * __high2float(wv);
+    float best_v[DF_FOLD_MAX_B];
+    int best_i[DF_FOLD_MAX_B];
+    float max_l[DF_FOLD_MAX_B];
+    float sum_exp[DF_FOLD_MAX_B];
+#pragma unroll
+    for (int bi = 0; bi < DF_FOLD_MAX_B; ++bi) {
+        best_v[bi] = -INFINITY;
+        best_i[bi] = INT_MAX;
+        max_l[bi] = -INFINITY;
+        sum_exp[bi] = 0.f;
+    }
+
+    for (int e = e0 + warp; e < e1; e += 8) {
+        int v = (e < prefix_cols) ? e : (tail_start + (e - prefix_cols));
+        float dot[DF_FOLD_MAX_B];
+#pragma unroll
+        for (int bi = 0; bi < DF_FOLD_MAX_B; ++bi) dot[bi] = 0.f;
+
+        if (vec_u4) {
+            const uint4 *fw_u4 = (const uint4 *)(fold_w + (size_t)v * rank);
+            if (rank <= 256) {
+                int k = lane * 8;
+                if (k < rank) {
+                    union {
+                        uint4 u;
+                        __nv_bfloat162 b[4];
+                    } raw;
+                    raw.u = fw_u4[lane];
+                    float wf[8];
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        float2 f2 = __bfloat1622float2(raw.b[p]);
+                        wf[2 * p] = f2.x;
+                        wf[2 * p + 1] = f2.y;
+                    }
+                    for (int bi = 0; bi < b_cnt; ++bi) {
+                        float acc = 0.f;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            acc += wf[j] * sh_lat[bi][j][lane];
+                        }
+                        dot[bi] += acc;
+                    }
+                }
+            } else {
+                for (int k = lane * 8; k < rank; k += 256) {
+                    union {
+                        uint4 u;
+                        __nv_bfloat162 b[4];
+                    } raw;
+                    raw.u = fw_u4[k >> 3];
+                    float wf[8];
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        float2 f2 = __bfloat1622float2(raw.b[p]);
+                        wf[2 * p] = f2.x;
+                        wf[2 * p + 1] = f2.y;
+                    }
+                    for (int bi = 0; bi < b_cnt; ++bi) {
+                        const uint4 *lat_u4 =
+                            (const uint4 *)(latent + (size_t)(b_base + bi) * rank);
+                        union {
+                            uint4 u;
+                            __nv_bfloat162 b[4];
+                        } lraw;
+                        lraw.u = lat_u4[k >> 3];
+                        float acc = 0.f;
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) {
+                            float2 lf2 = __bfloat1622float2(lraw.b[p]);
+                            acc += wf[2 * p] * lf2.x + wf[2 * p + 1] * lf2.y;
+                        }
+                        dot[bi] += acc;
+                    }
+                }
             }
         } else {
             const bf16 *fw = fold_w + (size_t)v * rank;
+            float (*sh_lat_flat)[256] = (float (*)[256])sh_lat;
             for (int r = lane; r < rank; r += 32) {
-                float lv = (rank <= 1024) ? sh_lat[r] : df_f(lat_b[r]);
-                dot += lv * df_f(fw[r]);
+                float wv = df_f(fw[r]);
+                for (int bi = 0; bi < b_cnt; ++bi) {
+                    float lv = (rank <= 256)
+                                   ? sh_lat_flat[bi][r]
+                                   : df_f(latent[(size_t)(b_base + bi) * rank + r]);
+                    dot[bi] += wv * lv;
+                }
             }
         }
+
+        for (int bi = 0; bi < b_cnt; ++bi) {
 #pragma unroll
-        for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
+            for (int o = 16; o; o >>= 1) dot[bi] += __shfl_xor_sync(0xffffffff, dot[bi], o);
+        }
+
         if (lane == 0) {
-            float bias = df_f(fold_b[v]) + dot;
-            float base = base_is_f32
-                             ? ((const float *)base_logits)[(size_t)b * ld_base + v]
-                             : df_f(((const bf16 *)base_logits)[(size_t)b * ld_base + v]);
-            float val = base + bias;
-            if (out_logits_f32_opt) {
-                out_logits_f32_opt[(size_t)b * vocab + v] =
-                    (softcap > 0.f) ? (softcap * tanhf(val / softcap)) : val;
-            }
-            if (df_better(val, v, best_v, best_i)) {
-                best_v = val;
-                best_i = v;
+            float fb = df_f(fold_b[v]);
+            for (int bi = 0; bi < b_cnt; ++bi) {
+                int b = b_base + bi;
+                float base;
+                if (e < prefix_cols) {
+                    base = base_is_f32
+                               ? ((const float *)base_logits)[(size_t)b * ld_base + e]
+                               : df_f(((const bf16 *)base_logits)[(size_t)b * ld_base + e]);
+                } else {
+                    int j = e - prefix_cols;
+                    base = base_is_f32
+                               ? ((const float *)base_tail_opt)[(size_t)b * ld_tail + j]
+                               : df_f(((const bf16 *)base_tail_opt)[(size_t)b * ld_tail + j]);
+                }
+                float val = base + (fb + dot[bi]);
+                if (out_logits_f32_opt || track_prob) {
+                    float logit = (softcap > 0.f) ? (softcap * tanhf(val / softcap)) : val;
+                    if (out_logits_f32_opt) {
+                        out_logits_f32_opt[(size_t)b * total_eval + e] = logit;
+                    }
+                    if (track_prob && !isnan(logit)) {
+                        if (logit > max_l[bi]) {
+                            sum_exp[bi] = (max_l[bi] == -INFINITY)
+                                              ? 1.f
+                                              : (sum_exp[bi] * __expf(max_l[bi] - logit) + 1.f);
+                            max_l[bi] = logit;
+                        } else if (logit == max_l[bi]) {
+                            if (logit > -INFINITY) sum_exp[bi] += 1.f;
+                        } else if (logit > -INFINITY) {
+                            sum_exp[bi] += __expf(logit - max_l[bi]);
+                        }
+                    }
+                }
+                if (df_better(val, v, best_v[bi], best_i[bi])) {
+                    best_v[bi] = val;
+                    best_i[bi] = v;
+                }
             }
         }
     }
 
-    __shared__ float sv[8];
-    __shared__ int si[8];
+    __shared__ float sv[DF_FOLD_MAX_B][8];
+    __shared__ int si[DF_FOLD_MAX_B][8];
+    __shared__ float sm[DF_FOLD_MAX_B][8];
+    __shared__ float sl[DF_FOLD_MAX_B][8];
     if (lane == 0) {
-        sv[warp] = best_v;
-        si[warp] = best_i;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float bv = sv[0];
-        int bi = si[0];
-        for (int w = 1; w < 8; ++w) {
-            if (df_better(sv[w], si[w], bv, bi)) {
-                bv = sv[w];
-                bi = si[w];
+        for (int bi = 0; bi < b_cnt; ++bi) {
+            sv[bi][warp] = best_v[bi];
+            si[bi][warp] = best_i[bi];
+            if (track_prob) {
+                sm[bi][warp] = max_l[bi];
+                sl[bi][warp] = sum_exp[bi];
             }
         }
-        scratch_val[(size_t)b * DF_FOLD_CH + ch] = bv;
-        scratch_idx[(size_t)b * DF_FOLD_CH + ch] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x < b_cnt) {
+        int bi = threadIdx.x;
+        int b = b_base + bi;
+        float bv = sv[bi][0];
+        int bi_idx = si[bi][0];
+        for (int w = 1; w < 8; ++w) {
+            if (df_better(sv[bi][w], si[bi][w], bv, bi_idx)) {
+                bv = sv[bi][w];
+                bi_idx = si[bi][w];
+            }
+        }
+        size_t val_stride = track_prob ? (size_t)(3 * DF_FOLD_CH) : (size_t)DF_FOLD_CH;
+        scratch_val[(size_t)b * val_stride + ch] = bv;
+        scratch_idx[(size_t)b * DF_FOLD_CH + ch] = bi_idx;
+        if (track_prob) {
+            float cm = sm[bi][0];
+            for (int w = 1; w < 8; ++w) cm = fmaxf(cm, sm[bi][w]);
+            float cs = 0.f;
+            if (cm > -INFINITY) {
+                for (int w = 0; w < 8; ++w) {
+                    if (sm[bi][w] > -INFINITY) {
+                        cs += (sm[bi][w] == cm) ? sl[bi][w] : (sl[bi][w] * __expf(sm[bi][w] - cm));
+                    }
+                }
+            }
+            scratch_val[(size_t)b * val_stride + DF_FOLD_CH + ch] = cm;
+            scratch_val[(size_t)b * val_stride + 2 * DF_FOLD_CH + ch] = cs;
+        }
     }
 }
 
-__global__ void __launch_bounds__(256) k_dspark_fold_final(const float *__restrict__ scratch_val,
-                                                            const int *__restrict__ scratch_idx,
-                                                            int *__restrict__ out_tok) {
+__global__ void __launch_bounds__(256) k_dspark_fold_final(
+    const float *__restrict__ scratch_val, const int *__restrict__ scratch_idx,
+    int *__restrict__ out_tok, float *__restrict__ out_prob_opt) {
     int b = blockIdx.x;
     int t = threadIdx.x;
     int warp = t / 32, lane = t % 32;
-    float bv = scratch_val[(size_t)b * DF_FOLD_CH + t];
+    int track_prob = (out_prob_opt != nullptr);
+    size_t val_stride = track_prob ? (size_t)(3 * DF_FOLD_CH) : (size_t)DF_FOLD_CH;
+    float bv = scratch_val[(size_t)b * val_stride + t];
     int bi = scratch_idx[(size_t)b * DF_FOLD_CH + t];
 #pragma unroll
     for (int o = 16; o; o >>= 1) {
@@ -1237,6 +1429,64 @@ __global__ void __launch_bounds__(256) k_dspark_fold_final(const float *__restri
         }
         if (lane == 0) out_tok[b] = (i == INT_MAX) ? 0 : i;
     }
+    if (!track_prob) return;
+
+    float cm = scratch_val[(size_t)b * val_stride + DF_FOLD_CH + t];
+    float cs = scratch_val[(size_t)b * val_stride + 2 * DF_FOLD_CH + t];
+    float wm = cm;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) wm = fmaxf(wm, __shfl_xor_sync(0xffffffff, wm, o));
+    __shared__ float sm[8];
+    __shared__ float sh_gmax;
+    if (lane == 0) sm[warp] = wm;
+    __syncthreads();
+    if (warp == 0) {
+        float gm = (lane < 8) ? sm[lane] : -INFINITY;
+#pragma unroll
+        for (int o = 4; o; o >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xffffffff, gm, o));
+        if (lane == 0) sh_gmax = gm;
+    }
+    __syncthreads();
+    float gm = sh_gmax;
+    float contrib =
+        (gm > -INFINITY && cm > -INFINITY) ? ((cm == gm) ? cs : (cs * __expf(cm - gm))) : 0.f;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) contrib += __shfl_xor_sync(0xffffffff, contrib, o);
+    if (lane == 0) sm[warp] = contrib;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? sm[lane] : 0.f;
+#pragma unroll
+        for (int o = 4; o; o >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, o);
+        if (lane == 0) {
+            out_prob_opt[b] = (tot > 0.f && isfinite(tot)) ? fminf(1.0f, 1.0f / tot) : 0.0f;
+        }
+    }
+}
+
+// Note: when tail_len > 0, `out_logits_f32_opt` (if non-null) is written in compact
+// `[bs, prefix_cols + tail_len]` layout rather than full `[bs, ld_base]` vocabulary stride.
+extern "C" int ty_dspark_fold_step_argmax_ex(const void *base_logits, int base_is_f32,
+                                             const void *base_tail_opt, int tail_start,
+                                             int tail_len, int ld_tail, const void *latent,
+                                             const void *fold_w, const void *fold_b, int *out_tok,
+                                             float *out_prob_opt, float *out_logits_f32_opt,
+                                             void *scratch_val, void *scratch_idx, int bs,
+                                             int prefix_cols, int ld_base, int rank, float softcap,
+                                             void *stream) {
+    if (bs <= 0 || (prefix_cols <= 0 && tail_len <= 0)) return 0;
+    int track_prob = (out_prob_opt != nullptr) ? 1 : 0;
+    dim3 grid(DF_FOLD_CH, (bs + DF_FOLD_MAX_B - 1) / DF_FOLD_MAX_B);
+    k_dspark_fold_part<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        base_logits, base_is_f32, base_tail_opt, tail_start, tail_len, ld_tail,
+        (const bf16 *)latent, (const bf16 *)fold_w, (const bf16 *)fold_b, track_prob,
+        out_logits_f32_opt, (float *)scratch_val, (int *)scratch_idx, bs, prefix_cols, ld_base,
+        rank, softcap);
+    TY_CHECK(cudaGetLastError());
+    k_dspark_fold_final<<<bs, 256, 0, (cudaStream_t)stream>>>(
+        (const float *)scratch_val, (const int *)scratch_idx, out_tok, out_prob_opt);
+    TY_CHECK(cudaGetLastError());
+    return 0;
 }
 
 extern "C" int ty_dspark_fold_step_argmax(const void *base_logits, int base_is_f32,
@@ -1245,15 +1495,8 @@ extern "C" int ty_dspark_fold_step_argmax(const void *base_logits, int base_is_f
                                           float *out_logits_f32_opt, void *scratch_val,
                                           void *scratch_idx, int bs, int vocab, int ld_base,
                                           int rank, float softcap, void *stream) {
-    if (bs <= 0 || vocab <= 0) return 0;
-    dim3 grid(DF_FOLD_CH, bs);
-    k_dspark_fold_part<<<grid, 256, 0, (cudaStream_t)stream>>>(
-        base_logits, base_is_f32, (const bf16 *)latent, (const bf16 *)fold_w, (const bf16 *)fold_b,
-        out_logits_f32_opt, (float *)scratch_val, (int *)scratch_idx, vocab, ld_base, rank,
-        softcap);
-    TY_CHECK(cudaGetLastError());
-    k_dspark_fold_final<<<bs, 256, 0, (cudaStream_t)stream>>>(
-        (const float *)scratch_val, (const int *)scratch_idx, out_tok);
-    TY_CHECK(cudaGetLastError());
-    return 0;
+    return ty_dspark_fold_step_argmax_ex(base_logits, base_is_f32, nullptr, 0, 0, 0, latent,
+                                         fold_w, fold_b, out_tok, nullptr, out_logits_f32_opt,
+                                         scratch_val, scratch_idx, bs, vocab, ld_base, rank,
+                                         softcap, stream);
 }

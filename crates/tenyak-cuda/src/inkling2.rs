@@ -18,6 +18,19 @@ pub mod sconv_out {
     pub const F32_ADD_RESIDUAL: i32 = 2;
     /// Write BF16 `residual + conv_out` to `out`.
     pub const BF16_ADD_RESIDUAL: i32 = 3;
+    /// Write FP32 `bf16_to_f32(residual) + conv_out` to `out`.
+    pub const F32_ADD_RESIDUAL_BF16: i32 = 4;
+}
+
+/// Device descriptor for batched sconv snapshot and rollback kernels.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SconvDesc {
+    pub state_base: *mut f32,
+    pub hist_base: *const c_void,
+    pub slot_stride_f32: u64,
+    pub snap_off_f32: u32,
+    pub c: i32,
 }
 
 extern "C" {
@@ -53,6 +66,20 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn ty_inkling_cross_pass_msgs_layer(
+        b_prev: *const c_void,
+        partial_prev: *const c_void,
+        q_mlp_queries: *const f32,
+        kv_queries: *const f32,
+        msg_out: *mut f32,
+        t: c_int,
+        h: c_int,
+        layer_idx: c_int,
+        partial_is_f32: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
     fn ty_inkling_msg_gate_prep(
         h_ptr: *const f32,
         m_ptr: *const f32,
@@ -77,10 +104,48 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn ty_inkling_msg_gate_up_apply(
+        h_ptr: *const f32,
+        m_ptr: *const f32,
+        msg_low: *const c_void,
+        forget_w: *const c_void,
+        gain_w: *const c_void,
+        norm_w: *const c_void,
+        out: *mut c_void,
+        tmp_f32: *mut f32,
+        t: c_int,
+        h: c_int,
+        gate_rank: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_inkling_split_qrg_sink(
+        src: *const c_void,
+        q: *mut c_void,
+        r: *mut c_void,
+        gate: *mut c_void,
+        sink: *mut c_void,
+        t: c_int,
+        q_dim: c_int,
+        r_dim: c_int,
+        nq: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_inkling_split_kv(
+        src: *const c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        t: c_int,
+        kv_dim: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     fn ty_inkling_sconv_static(
         x: *const c_void,
         w: *const c_void,
-        residual: *const f32,
+        residual: *const c_void,
         out: *mut c_void,
         conv_state: *mut f32,
         seq_ids: *const c_int,
@@ -95,7 +160,7 @@ extern "C" {
         x: *const c_void,
         static_w: *const c_void,
         dyn_w: *const c_void,
-        residual: *const f32,
+        residual: *const c_void,
         out: *mut c_void,
         conv_state: *mut f32,
         seq_ids: *const c_int,
@@ -203,6 +268,7 @@ extern "C" {
         window: c_int,
         ring_cap: c_int,
         kv_stride: i64,
+        rel_transposed: c_int,
         stream: *mut c_void,
     ) -> c_int;
 
@@ -252,6 +318,18 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn ty_inkling_rel_logits_pos(
+        r: *const c_void,
+        proj: *const c_void,
+        positions: *const c_int,
+        out: *mut f32,
+        t: c_int,
+        nq: c_int,
+        d_rel: c_int,
+        rel_extent: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     fn ty_inkling_bf16_to_f32(
         src: *const c_void,
         dst: *mut f32,
@@ -271,6 +349,28 @@ extern "C" {
         hist_in_bf16: *const c_void,
         state_out_f32: *mut f32,
         c: c_int,
+        row_off: c_int,
+        committed: c_int,
+        state_len: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_inkling_sconv_snapshot_batched(
+        descs: *const c_void,
+        n_convs: c_int,
+        slot: c_int,
+        snap_out: *mut c_void,
+        max_c: c_int,
+        state_len: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_inkling_sconv_rollback_batched(
+        descs: *const c_void,
+        n_convs: c_int,
+        slot: c_int,
+        pre_base: *const c_void,
+        max_c: c_int,
         row_off: c_int,
         committed: c_int,
         state_len: c_int,
@@ -363,6 +463,39 @@ pub fn cross_pass_msgs(
     })
 }
 
+/// Compute `[4, T, H]` FP32 cross-pass message vectors `(q, k, v, mlp)` for a single
+/// loop layer `layer_idx` from `b_prev` (nullable BF16 `[T, H]`) and `partial_prev` (`[T, H]`).
+#[allow(clippy::too_many_arguments)]
+pub fn cross_pass_msgs_layer(
+    s: &Stream,
+    b_prev: *const c_void,
+    partial_prev: *const c_void,
+    q_mlp_queries: *const f32,
+    kv_queries: *const f32,
+    msg_out: *mut f32,
+    t: usize,
+    h: usize,
+    layer_idx: usize,
+    partial_is_f32: bool,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_inkling_cross_pass_msgs_layer(
+            b_prev,
+            partial_prev,
+            q_mlp_queries,
+            kv_queries,
+            msg_out,
+            t as c_int,
+            h as c_int,
+            layer_idx as c_int,
+            partial_is_f32 as c_int,
+            eps,
+            s.as_ptr(),
+        )
+    })
+}
+
 /// Concatenate `[RMSNorm_unw(h) || RMSNorm_unw(m)]` into BF16 `[T, 2*H]`.
 pub fn msg_gate_prep(
     s: &Stream,
@@ -411,13 +544,95 @@ pub fn msg_gate_apply(
     })
 }
 
+/// Fused cross-pass message gate up-projections (`forget_w`, `gain_w` on `msg_low`) +
+/// `(1 - tanh(forget)) * h + tanh(gain) * m` + optional `Inkling2LoopRMSNorm(norm_w, eps)`.
+///
+/// For `t <= 16`, uses a 2-stage row-invariant tile split across SMs via `tmp_f32`
+/// (sized for at least `t * (h + 64)` floats); for `t > 16`, runs in 1 launch.
+#[allow(clippy::too_many_arguments)]
+pub fn msg_gate_up_apply(
+    s: &Stream,
+    h_ptr: *const f32,
+    m_ptr: *const f32,
+    msg_low: *const c_void,
+    forget_w: *const c_void,
+    gain_w: *const c_void,
+    norm_w: *const c_void,
+    out: *mut c_void,
+    tmp_f32: *mut f32,
+    t: usize,
+    h: usize,
+    gate_rank: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_inkling_msg_gate_up_apply(
+            h_ptr,
+            m_ptr,
+            msg_low,
+            forget_w,
+            gain_w,
+            norm_w,
+            out,
+            tmp_f32,
+            t as c_int,
+            h as c_int,
+            gate_rank as c_int,
+            eps,
+            s.as_ptr(),
+        )
+    })
+}
+
+/// Unpack `[T, 2*q_dim + r_dim + nq]` BF16 into `q`, `r`, `gate`, and `sink`.
+#[allow(clippy::too_many_arguments)]
+pub fn split_qrg_sink(
+    s: &Stream,
+    src: *const c_void,
+    q: *mut c_void,
+    r: *mut c_void,
+    gate: *mut c_void,
+    sink: *mut c_void,
+    t: usize,
+    q_dim: usize,
+    r_dim: usize,
+    nq: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_inkling_split_qrg_sink(
+            src,
+            q,
+            r,
+            gate,
+            sink,
+            t as c_int,
+            q_dim as c_int,
+            r_dim as c_int,
+            nq as c_int,
+            s.as_ptr(),
+        )
+    })
+}
+
+/// Unpack `[T, 2*kv_dim]` BF16 into `k` and `v`.
+pub fn split_kv(
+    s: &Stream,
+    src: *const c_void,
+    k: *mut c_void,
+    v: *mut c_void,
+    t: usize,
+    kv_dim: usize,
+) -> CudaResult<()> {
+    check(unsafe { ty_inkling_split_kv(src, k, v, t as c_int, kv_dim as c_int, s.as_ptr()) })
+}
+
 /// Static causal short convolution (`k = 4`): `w` is BF16 `[C, 4]` with `w[c, 3]` at `lag=0`.
 #[allow(clippy::too_many_arguments)]
 pub fn sconv_static(
     s: &Stream,
     x: *const c_void,
     w: *const c_void,
-    residual: *const f32,
+    residual: *const c_void,
     out: *mut c_void,
     conv_state: *mut f32,
     seq_ids: *const i32,
@@ -450,7 +665,7 @@ pub fn sconv_dynamic(
     x: *const c_void,
     static_w: *const c_void,
     dyn_w: *const c_void,
-    residual: *const f32,
+    residual: *const c_void,
     out: *mut c_void,
     conv_state: *mut f32,
     seq_ids: *const i32,
@@ -665,6 +880,7 @@ pub fn attn_prefill(
     window: usize,
     ring_cap: usize,
     kv_stride: i64,
+    rel_transposed: bool,
 ) -> CudaResult<()> {
     check(unsafe {
         ty_inkling_attn_prefill(
@@ -689,6 +905,7 @@ pub fn attn_prefill(
             window as c_int,
             ring_cap as c_int,
             kv_stride,
+            rel_transposed as c_int,
             s.as_ptr(),
         )
     })
@@ -803,6 +1020,35 @@ pub fn rel_logits(
     })
 }
 
+/// Compute `out[t, h, d] = sum_{j=0..d_rel-1} to_f(r[t, h, j]) * to_f(proj[j, d])`
+/// for `d <= min(positions[t], rel_extent - 1)` into FP32 `[T, nq, rel_extent]`.
+#[allow(clippy::too_many_arguments)]
+pub fn rel_logits_pos(
+    s: &Stream,
+    r: *const c_void,
+    proj: *const c_void,
+    positions: *const i32,
+    out: *mut f32,
+    t: usize,
+    nq: usize,
+    d_rel: usize,
+    rel_extent: usize,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_inkling_rel_logits_pos(
+            r,
+            proj,
+            positions as *const c_int,
+            out,
+            t as c_int,
+            nq as c_int,
+            d_rel as c_int,
+            rel_extent as c_int,
+            s.as_ptr(),
+        )
+    })
+}
+
 /// Convert `n` BF16 elements in `src` to FP32 in `dst`.
 pub fn bf16_to_f32_dev(s: &Stream, src: *const c_void, dst: *mut f32, n: usize) -> CudaResult<()> {
     check(unsafe { ty_inkling_bf16_to_f32(src, dst, n, s.as_ptr()) })
@@ -839,13 +1085,67 @@ pub fn sconv_rollback(
     })
 }
 
+/// Batched snapshot of all `n_convs` short-conv states for `slot` in 1 kernel launch.
+///
+/// # Safety
+/// `descs` must point to `n_convs` valid device [`SconvDesc`] entries and `snap_out`
+/// must hold the full snapshot segment.
+pub unsafe fn sconv_snapshot_batched(
+    s: &Stream,
+    descs: *const SconvDesc,
+    n_convs: usize,
+    slot: usize,
+    snap_out: *mut c_void,
+    max_c: usize,
+    state_len: usize,
+) -> CudaResult<()> {
+    check(ty_inkling_sconv_snapshot_batched(
+        descs as *const c_void,
+        n_convs as c_int,
+        slot as c_int,
+        snap_out,
+        max_c as c_int,
+        state_len as c_int,
+        s.as_ptr(),
+    ))
+}
+
+/// Batched speculative rollback of all `n_convs` short-conv states for `slot` in 1 kernel launch.
+///
+/// # Safety
+/// `descs` must point to `n_convs` valid device [`SconvDesc`] entries and `pre_base`
+/// must hold the full snapshot segment.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn sconv_rollback_batched(
+    s: &Stream,
+    descs: *const SconvDesc,
+    n_convs: usize,
+    slot: usize,
+    pre_base: *const c_void,
+    max_c: usize,
+    row_off: usize,
+    committed: usize,
+    state_len: usize,
+) -> CudaResult<()> {
+    check(ty_inkling_sconv_rollback_batched(
+        descs as *const c_void,
+        n_convs as c_int,
+        slot as c_int,
+        pre_base,
+        max_c as c_int,
+        row_off as c_int,
+        committed as c_int,
+        state_len as c_int,
+        s.as_ptr(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{bf16_to_f32, f32_to_bf16, DeviceBuf};
 
     #[test]
-    #[ignore]
     fn gpu_sconv_rollback_edge_cases() {
         let stream = Stream::new().expect("stream");
         let c = 16usize;
@@ -853,7 +1153,9 @@ mod tests {
         let row_off = 2usize;
         let t_verify = 7usize;
 
-        let pre_host: Vec<f32> = (0..state_len * c).map(|i| 100.0 + i as f32 * 0.25).collect();
+        let pre_host: Vec<f32> = (0..state_len * c)
+            .map(|i| 100.0 + i as f32 * 0.25)
+            .collect();
         let hist_f32: Vec<f32> = (0..t_verify * c)
             .map(|i| bf16_to_f32(f32_to_bf16((i as f32) * 0.5 - 3.0)))
             .collect();
