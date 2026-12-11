@@ -7,8 +7,8 @@ as shipped:
   use sliding-window attention (window 1,024) and 8 use global attention.
 - A built-in DSpark MTP drafter.
 
-Measured on `v0.8.0` (`86ee6ed`) under `tools/gpu --exclusive`. Method and
-hardware: [README](README.md).
+Measured on the v0.8.1 tree (`970ab12` and `ba8b1b0`, released as `eb494ed`)
+under `tools/gpu --exclusive`. Method and hardware: [README](README.md).
 
 ## Summary
 
@@ -180,3 +180,9 @@ MoE kernel changes. It is not worth it at a 2.9 s cold boot.
 - DSpark matches its oracle token for token. Speculative output equals plain
   output (`schedcheck`, `structcheck`, `mmcheck --spec`, `forkcheck`,
   `prefixcheck`).
+
+For v0.8.1 (`eb494ed`), `tools/gate fast cpu` passed, and so did
+`tools/gate inkling perf`: plain 1x and 4x equal the re-recorded references
+(the decode summation order changed with #52), DSpark equals plain, and all
+27 perf metrics are within tolerance. The `correct`, `exact` and `fp8` stages
+were not re-run for that cut.
