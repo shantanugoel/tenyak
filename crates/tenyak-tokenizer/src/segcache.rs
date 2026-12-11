@@ -71,7 +71,14 @@ impl SegmentCache {
             let mut maps = self.lock();
             segments
                 .iter()
-                .map(|s| maps.of(s.allow_special).get(s.text.as_str()).cloned())
+                .map(|s| {
+                    // short segments are never inserted: skip the probe
+                    if s.text.len() < MIN_LEN {
+                        None
+                    } else {
+                        maps.of(s.allow_special).get(s.text.as_str()).cloned()
+                    }
+                })
                 .collect()
         };
         let (mut hits, mut misses) = (0u64, 0u64);

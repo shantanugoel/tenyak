@@ -69,6 +69,9 @@ class Kernel:
         return "other"
 
 
+EAGER_TAIL = r"k_dspark|k_df_|k_skinny"
+
+
 def load(path):
     db = sqlite3.connect(path)
     return [Kernel(r) for r in db.execute(
@@ -82,9 +85,10 @@ def split_steps(kernels, marker, gap_us):
     """Steps ending at each marker, each with its tail: the eager kernels that
     follow a graphed marker without a host gap.  The kernels before the first
     marker and after the last are not steps."""
-    steps, cur, seen, tail_end = [], [], False, None
+    steps, cur, seen, tail_end, tail_named = [], [], False, None, False
     for k in kernels:
-        if tail_end is not None and not k.graph and k.start - tail_end <= gap_us * 1000:
+        if (tail_end is not None and not k.graph and k.start - tail_end <= gap_us * 1000
+                and (not tail_named or re.search(EAGER_TAIL, k.name))):
             k.tail = True
             k.name += " (after head)"   # its own row, apart from the same kernel in the graph
             if steps and not cur:
@@ -97,7 +101,9 @@ def split_steps(kernels, marker, gap_us):
             if seen:
                 steps.append(cur)
             cur, seen = [], True
-            tail_end = k.end if k.graph else None
+            # An eager marker (--allow-eager) takes only the drafter kernels
+            # that follow it, not the next step's own eager kernels.
+            tail_end, tail_named = k.end, not k.graph
     return steps
 
 
@@ -136,7 +142,7 @@ def analyse(path, args):
             starts.append(k.start)
         pe = max(pe, k.end)
     want = [s[0].start for s in chosen]
-    if starts[-len(want):] != want:
+    if starts != want:
         sys.exit(f"{path}: splitting at {args.gap_us} us gaps does not give the same step boundaries "
                  f"({len(starts)} gaps, {len(want)} steps); check --marker / --gap-us")
 

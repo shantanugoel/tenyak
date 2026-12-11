@@ -9,7 +9,7 @@
 # tmp/prof/decbreak/TAG.{log,nsys-rep,sqlite,csv,txt}.  Plain decoding
 # (TENYAK_SPEC_K=0).  `TENYAK_PDL=0` gives the view without programmatic
 # dependent launch.  nsys inflates ms/step: attribution only.
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")/../.."
 [[ $# -ge 2 ]] || { sed -n '2,12p' "$0" >&2; exit 2; }
 M=$1; LEN=$2; shift 2

@@ -165,7 +165,7 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", tokenizer.decode(&ids));
         }
         "chat" => {
-            let (messages, opts) = load_chat(&parsed.chat)?;
+            let (_, messages, opts) = load_chat(&parsed.chat)?;
             let ids = tokenizer
                 .apply_chat_template(&messages, &opts)
                 .map_err(|e| e.to_string())?;
@@ -173,7 +173,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "chat-bench" => chat_bench(&tokenizer, &parsed)?,
         "render" => {
-            let (messages, opts) = load_chat(&parsed.chat)?;
+            let (_, messages, opts) = load_chat(&parsed.chat)?;
             let text = tokenizer
                 .render_chat_string(&messages, &opts)
                 .map_err(|e| e.to_string())?;
@@ -265,8 +265,7 @@ fn turn_prefixes(messages: &[Message]) -> Vec<usize> {
 
 fn chat_bench(tokenizer: &Tokenizer, args: &Args) -> Result<(), String> {
     let path = args.chat.as_deref().ok_or("--chat FILE is required")?;
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let (messages, opts) = load_chat(&args.chat)?;
+    let (raw, messages, opts) = load_chat(&args.chat)?;
     let n = args.repeat;
     let segments = tokenizer
         .render_segments(&messages, &opts)
@@ -341,7 +340,7 @@ fn chat_bench(tokenizer: &Tokenizer, args: &Args) -> Result<(), String> {
 }
 
 /// Read the chat JSON: `{"messages": [...], "tools": [...], ...}`.
-fn load_chat(path: &Option<String>) -> Result<(Vec<Message>, ChatOptions), String> {
+fn load_chat(path: &Option<String>) -> Result<(String, Vec<Message>, ChatOptions), String> {
     let Some(path) = path else {
         return Err("--chat FILE is required".to_string());
     };
@@ -354,5 +353,7 @@ fn load_chat(path: &Option<String>) -> Result<(Vec<Message>, ChatOptions), Strin
         raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     }
     let value: Value = serde_json::from_str(&raw).map_err(|e| format!("{path}: {e}"))?;
-    tenyak_tokenizer::chat_request_from_json(&value).map_err(|e| format!("{path}: {e}"))
+    let (messages, opts) =
+        tenyak_tokenizer::chat_request_from_json(&value).map_err(|e| format!("{path}: {e}"))?;
+    Ok((raw, messages, opts))
 }

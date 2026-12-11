@@ -71,8 +71,12 @@ fn main() {
         // Experts otherwise wait for the first forward to return.
         store.release_expert_warmer();
         let t = Instant::now();
+        // not warming yet not resident: nothing will make it so (give a
+        // promoter finishing right now a moment to publish)
+        let mut stalled: Option<Instant> = None;
         while store.warming() || !store.all_resident() {
-            if t.elapsed().as_secs() > 300 {
+            stalled = if store.warming() { None } else { stalled.or(Some(Instant::now())) };
+            if t.elapsed().as_secs() > 300 || stalled.is_some_and(|s| s.elapsed().as_secs() >= 2) {
                 eprintln!("--warm-first: not resident after 300 s (TENYAK_WARM=0, or the warm budget halted?)");
                 std::process::exit(2);
             }

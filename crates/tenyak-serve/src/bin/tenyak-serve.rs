@@ -398,7 +398,7 @@ fn main() {
                 eprintln!("could not load the tokenizer from {}: {e}", a.tokenizer.display());
                 std::process::exit(1);
             })
-            .with_segment_cache(tok_cache_mb << 20),
+            .with_segment_cache(tok_cache_mb.saturating_mul(1 << 20)),
     );
 
     let t0 = std::time::Instant::now();
