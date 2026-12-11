@@ -289,6 +289,14 @@ fn sliced_promotion() -> bool {
     })
 }
 
+/// Decrements `prefetch_running` however an n-gram readahead thread exits.
+struct PrefetchGuard(Arc<AtomicUsize>);
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Decrements `warm_running` however a promoter thread exits.
 struct WarmGuard(Option<Arc<ModelStore>>);
 impl Drop for WarmGuard {
@@ -1974,7 +1982,7 @@ impl ModelStore {
     }
 
     /// Process exit, or the owner asked the promoters to stop.
-    fn stopping(&self) -> bool {
+    pub(crate) fn stopping(&self) -> bool {
         WARM_STOP.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire)
     }
 
@@ -2362,17 +2370,25 @@ impl ModelStore {
             self.prefetch_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // `stop_warmers` may have run between the check above and the count
+        if self.stopping() {
+            running.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
         let store = Arc::clone(self);
+        let guard_count = Arc::clone(&running);
         let spawned = std::thread::Builder::new()
             .name("tenyak-ngram".into())
             .spawn(move || {
+                // declared first, so dropped last: the store reference goes
+                // before the count `stop_warmers` waits on, even on a panic
+                let _guard = PrefetchGuard(guard_count);
+                let store = store;
                 ngram_table::advise_rows(&store, &rows);
-                drop(store);
-                running.fetch_sub(1, Ordering::AcqRel);
             });
         if spawned.is_err() {
-            // the closure, and with it the count's decrement, never ran
-            self.prefetch_running.fetch_sub(1, Ordering::AcqRel);
+            // the closure, and with it the guard, never ran
+            running.fetch_sub(1, Ordering::AcqRel);
         }
     }
 

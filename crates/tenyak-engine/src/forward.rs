@@ -908,6 +908,9 @@ impl Qwen4Runner {
     }
 
     fn prefetch_ngram_ahead(&self, rt: &Runtime, items: &[(usize, &[u32], &[u32])]) {
+        if items.is_empty() || rt.store.ngram.is_none() || rt.store.ngram_direct() {
+            return;
+        }
         let Some(layer) = (0..self.cfg.num_hidden_layers)
             .find(|&l| self.cfg.ple_index_for_layer(l).is_some())
         else {

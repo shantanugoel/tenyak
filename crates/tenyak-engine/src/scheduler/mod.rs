@@ -1138,6 +1138,9 @@ impl Scheduler {
                 let fed = &tokens[off..off + rows];
                 off += rows;
                 let seq = &self.live[i];
+                if seq.remaining.is_empty() {
+                    continue;
+                }
                 // the next chunk: up to the cap, ending at the next cut
                 let done = seq.prompt_len - seq.remaining.len();
                 let mut next = seq.remaining.len().min(chunk_cap);

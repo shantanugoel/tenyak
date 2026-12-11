@@ -395,6 +395,9 @@ pub(crate) fn advise_rows(store: &ModelStore, rows: &[u32]) {
         for chunk in ranges.chunks(ranges.len().div_ceil(threads)) {
             scope.spawn(move || {
                 for &(start, len) in chunk {
+                    if store.stopping() {
+                        break;
+                    }
                     // SAFETY: a hint on pages of a mapping `store` keeps alive.
                     unsafe {
                         libc::madvise(start as *mut c_void, len, libc::MADV_WILLNEED);
