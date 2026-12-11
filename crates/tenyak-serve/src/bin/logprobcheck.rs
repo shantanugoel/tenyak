@@ -236,7 +236,7 @@ fn main() {
     }
     let tok = Arc::new(Tokenizer::load(&tok_dir).expect("tokenizer"));
     if let Some(lens) = bench {
-        run_bench(dir, tok, &lens);
+        run_bench(dir, &tok_dir, tok, &lens);
         return;
     }
 
@@ -530,14 +530,16 @@ fn main() {
 
 /// What prompt logprobs cost a cold prefill (one request, prefix cache off,
 /// the server's default chunking), and sampled logprobs a decode step.
-fn run_bench(dir: &Path, tok: Arc<Tokenizer>, lens: &[usize]) {
+fn run_bench(dir: &Path, tok_dir: &Path, tok: Arc<Tokenizer>, lens: &[usize]) {
     let max = lens.iter().copied().max().unwrap_or(2048);
     let row_budget = 2048usize.min(max);
     let engine = Engine::new(dir, row_budget, 1, max + 256, SPEC_MAX_K + 1).expect("engine");
     let mut stop_tokens = vec![engine.eos()];
     stop_tokens.extend(tok.special_token_id(tok.chat_format().end_of_turn_token()));
-    let essay: Vec<u32> = std::fs::read_to_string("refdata/prompts/essay.ids")
-        .map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect())
+    // the essay in this model's ids (`essay.txt` re-tokenized for a
+    // non-Qwen4 tokenizer, #53)
+    let essay: Vec<u32> = tenyak_engine::benchprompt::PromptLoader::with_tokenizer(dir, tok_dir)
+        .and_then(|l| l.load("refdata/prompts/essay.ids"))
         .unwrap_or_default();
     let prompt = |n: usize| -> Vec<u32> {
         let src = if essay.is_empty() { (0..1000u32).collect() } else { essay.clone() };

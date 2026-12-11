@@ -255,3 +255,51 @@ impl Tokenizer {
         &self.bpe
     }
 }
+
+/// A chat request file (`{"messages": [...], "tools": [...],
+/// "add_generation_prompt": .., "enable_thinking": .., "reasoning_effort": ..,
+/// "preserve_thinking": ..}`, every key optional) as messages and options:
+/// what `tenyak-tokenize chat` and the benchmarks' `.json` prompts read.
+pub fn chat_request_from_json(
+    value: &serde_json::Value,
+) -> std::result::Result<(Vec<Message>, ChatOptions), String> {
+    use serde_json::Value;
+
+    let messages = match value.get("messages") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|m| Message::from_value(m).map_err(|e| e.to_string()))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        Some(_) => return Err("\"messages\" must be an array".to_string()),
+        None => Vec::new(),
+    };
+
+    let tools = match value.get("tools") {
+        Some(Value::Array(items)) => Some(items.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err("\"tools\" must be an array".to_string()),
+    };
+
+    let add_generation_prompt = value
+        .get("add_generation_prompt")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enable_thinking = value.get("enable_thinking").and_then(Value::as_bool);
+    let reasoning_effort = match value.get("reasoning_effort") {
+        Some(Value::String(s)) => Some(s.parse::<ReasoningEffort>().map_err(|e| e.to_string())?),
+        Some(Value::Null) | None => None,
+        Some(other) => return Err(format!("\"reasoning_effort\" must be a string, got {other}")),
+    };
+    let preserve_thinking = value.get("preserve_thinking").and_then(Value::as_bool);
+
+    Ok((
+        messages,
+        ChatOptions {
+            tools,
+            add_generation_prompt,
+            enable_thinking,
+            reasoning_effort,
+            preserve_thinking,
+        },
+    ))
+}

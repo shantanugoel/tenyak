@@ -32,11 +32,10 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let model = Path::new(&args[1]);
-    let ids: Vec<u32> = std::fs::read_to_string(arg(&args, "--ids").expect("--ids"))
-        .expect("ids")
-        .split_whitespace()
-        .map(|s| s.parse().unwrap())
-        .collect();
+    // in this model's ids (`tenyak_engine::benchprompt`, issue #53)
+    let ids: Vec<u32> = tenyak_engine::benchprompt::PromptLoader::new(model)
+        .expect("prompt loader")
+        .must(arg(&args, "--ids").expect("--ids"));
     let chunk: usize = arg(&args, "--chunk").map(|v| v.parse().unwrap()).unwrap_or(2048);
     let n: usize = arg(&args, "--n").map(|v| v.parse().unwrap()).unwrap_or(ids.len() - 1).min(ids.len() - 1);
     let mut e = Engine::new(model, chunk, 1, n + 1, chunk).expect("engine");

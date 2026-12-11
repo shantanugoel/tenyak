@@ -61,17 +61,14 @@ fn main() {
         gib(engine.ws_device_bytes()),
     );
 
-    // `--prompt FILE` (one token id per line) feeds real text, cycled if
+    // `--prompt FILE` (saved ids, a `.json` chat request or `.txt` text) feeds real text, cycled if
     // shorter than the context and offset per slot; otherwise a deterministic
     // synthetic stream, distinct per slot, never EOS during prefill.  The
     // synthetic stream is not text: attention and indexer selections on it do
     // not look like they do on a real prompt.
+    // (in this model's ids: `tenyak_engine::benchprompt`, issue #53)
     let prompt: Option<Vec<u32>> = arg(&args, "--prompt").map(|p| {
-        std::fs::read_to_string(&p)
-            .expect("prompt file")
-            .split_whitespace()
-            .map(|x| x.parse::<u32>().expect("token id"))
-            .collect()
+        tenyak_engine::benchprompt::PromptLoader::new(model_dir).expect("prompt loader").must(&p)
     });
     let stream = |slot: usize, step: usize| -> u32 {
         match &prompt {

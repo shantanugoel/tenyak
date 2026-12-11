@@ -258,11 +258,17 @@ impl RequestHooks for Clock {
 
 /// `--bench`: time to first token, n = 1 vs n = 4 vs four requests.
 fn bench(dir: &Path, lens: &[usize]) {
-    let doc: Vec<u32> = std::fs::read_to_string("refdata/prompts/longdoc.ids")
-        .expect("refdata/prompts/longdoc.ids")
-        .split_whitespace()
-        .map(|t| t.parse().unwrap())
-        .collect();
+    // the document in this model's ids (re-tokenized for a non-Qwen4
+    // tokenizer, #53); a checkpoint without a tokenizer gets the saved ids,
+    // folded into its vocabulary below
+    let doc: Vec<u32> = {
+        let loader = tenyak_engine::benchprompt::PromptLoader::new(dir).expect("prompt loader");
+        if loader.tokenizer().is_some() {
+            loader.must("refdata/prompts/longdoc.ids")
+        } else {
+            tenyak_engine::benchprompt::read_ids(Path::new("refdata/prompts/longdoc.ids")).expect("longdoc.ids")
+        }
+    };
     // (on models with smaller vocab: fold OOB ids into the model's vocabulary)
     let vocab = ModelConfig::from_dir(dir).expect("config").common.unpadded_vocab_size;
     let doc: Vec<u32> = if vocab < 1024 {

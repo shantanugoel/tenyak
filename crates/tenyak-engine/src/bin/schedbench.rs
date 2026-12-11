@@ -29,9 +29,8 @@ fn main() {
     }
     let dir = Path::new(&args[1]);
     let file = arg(&args, "--prompt").expect("--prompt FILE");
-    let text = std::fs::read_to_string(&file).expect("prompt file");
-    let mut prompt: Vec<u32> =
-        text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim().parse().expect("token id")).collect();
+    // in this model's ids (`tenyak_engine::benchprompt`, issue #53)
+    let mut prompt: Vec<u32> = tenyak_engine::benchprompt::PromptLoader::new(dir).expect("prompt loader").must(&file);
     if let Some(n) = arg(&args, "--len").and_then(|v| v.parse::<usize>().ok()) {
         prompt.truncate(n);
     }

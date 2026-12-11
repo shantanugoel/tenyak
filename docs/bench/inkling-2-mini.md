@@ -76,9 +76,28 @@ is the prompt, the reply, and about 310 new tokens. TTFT is the server's
 | 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |
 
 - The cache saves 12× at 10k and 63× at 69k.
-- `prefixcheck` covers the RAM store, the disk store and a 0-RAM restart for
-  Inkling. They are verified bit-identical, but not yet timed.
-- `prefixbench` does not run on Inkling yet: it feeds Qwen4 token ids.
+
+### `prefixbench`: in-slot reuse, the prefix store and shared system prompts
+
+`prefixbench` now tokenizes its text with the model's own tokenizer
+(`tenyak_engine::benchprompt`, issue #53). All runs use `tools/gpu --exclusive`
+and MTP (DSpark) on. Times are TTFT.
+
+| scenario | cold | cached |
+|---|---:|---:|
+| next turn, 1 slot, 8k / 32k / 64k history | 2.78 / 11.42 / 27.94 s | **0.32 / 0.33 / 0.39 s** |
+| regenerate (same prompt again), 8k / 32k / 64k | 2.66 / 11.18 / 27.91 s | **0.06 / 0.08 / 0.09 s** |
+| RAM prefix store (16 GiB), 6 convs on 4 slots, 4k / 8k / 32k / 64k | 1.38 / 2.62 / 11.44 / 27.56 s | **0.29 / 0.31 / 0.37 / 0.44 s** |
+| `O_DIRECT` NVMe store, 0 GiB RAM, 4k / 8k / 32k / 64k | 1.38 / 2.65 / 11.53 / 27.85 s | **0.41 / 0.45 / 0.70 / 1.00 s** |
+| shared system prompt copied across slots, 4k / 16k / 64k | 1.37 / 5.45 / 27.73 s | **0.28 / 0.31 / 0.41 s** |
+
+- The store runs use `prefixbench --interleave 6 --slots 4 --turns 2 --history H`
+  with `--store-gb 16`, or `--store-gb 0 --store-dir DIR`. Every turn-2
+  request resumed from the store (6 of 6).
+- The disk tier keeps 0 page-cache pages (`mincore`). At 64k a stored
+  conversation is about 2.8 GiB (32 KiB/token), so a restore reads about 1 s
+  from NVMe. The store is still 28× faster than a cold prefill.
+- The shared-prompt runs use `prefixbench --shared S --reps 2`.
 
 ## Memory
 

@@ -1,6 +1,7 @@
 //! tenyak-engine: forward pass, decode loop and scheduler across supported
 //! model architectures (Qwen4-35B-A3B, Inkling-2).
 
+pub mod benchprompt;
 pub mod dflash;
 pub mod dspark;
 pub mod forward;

@@ -40,11 +40,6 @@ use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
 
-fn read_ids(p: &str) -> Vec<u32> {
-    let text = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
-    text.split_whitespace().map(|t| t.parse().expect("token id")).collect()
-}
-
 /// Submit, step until the request emits, then run it to the end.  Returns
 /// (TTFT in seconds, generated tokens, cached prompt tokens).
 fn turn(sc: &mut Scheduler, prompt: &[u32], n: usize, splits: Vec<usize>) -> (f64, Vec<u32>, usize) {
@@ -101,9 +96,15 @@ fn main() {
         }
         i += 2;
     }
-    // real text, cycled to the longest history plus the new messages
+    // real text, cycled to the longest history plus the new messages, in this
+    // model's ids: the saved Qwen4 ids for Qwen4, `longdoc.json` and
+    // `essay.txt` tokenized with the model's own tokenizer otherwise (#53)
+    let loader = tenyak_engine::benchprompt::PromptLoader::new(dir).expect("prompt loader");
+    let sources: Vec<Vec<u32>> = ["refdata/prompts/longdoc.ids", "refdata/prompts/essay.ids"]
+        .iter()
+        .map(|p| loader.must(p))
+        .collect();
     let mut text: Vec<u32> = Vec::new();
-    let sources = ["refdata/prompts/longdoc.ids", "refdata/prompts/essay.ids"];
     if !splitcost.is_empty() {
         hist = splitcost.clone();
     }
@@ -116,8 +117,8 @@ fn main() {
         hist.iter().max().copied().unwrap_or(0) + 4 * new
     };
     while text.len() < need {
-        for s in sources {
-            text.extend(read_ids(s));
+        for s in &sources {
+            text.extend(s);
         }
     }
     let max_len = if interleave > 0 {

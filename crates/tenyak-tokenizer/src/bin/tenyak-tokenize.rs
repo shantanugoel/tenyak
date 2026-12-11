@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
-use tenyak_tokenizer::{ChatOptions, Message, ReasoningEffort, Tokenizer};
+use tenyak_tokenizer::{ChatOptions, Message, Tokenizer};
 
 const USAGE: &str = "\
 tenyak-tokenize - Qwen4 tokenizer CLI
@@ -235,42 +235,5 @@ fn load_chat(path: &Option<String>) -> Result<(Vec<Message>, ChatOptions), Strin
         raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     }
     let value: Value = serde_json::from_str(&raw).map_err(|e| format!("{path}: {e}"))?;
-
-    let messages = match value.get("messages") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|m| Message::from_value(m).map_err(|e| e.to_string()))
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err("\"messages\" must be an array".to_string()),
-        None => Vec::new(),
-    };
-
-    let tools = match value.get("tools") {
-        Some(Value::Array(items)) => Some(items.clone()),
-        Some(Value::Null) | None => None,
-        Some(_) => return Err("\"tools\" must be an array".to_string()),
-    };
-
-    let add_generation_prompt = value
-        .get("add_generation_prompt")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let enable_thinking = value.get("enable_thinking").and_then(Value::as_bool);
-    let reasoning_effort = match value.get("reasoning_effort") {
-        Some(Value::String(s)) => Some(s.parse::<ReasoningEffort>().map_err(|e| e.to_string())?),
-        Some(Value::Null) | None => None,
-        Some(other) => return Err(format!("\"reasoning_effort\" must be a string, got {other}")),
-    };
-    let preserve_thinking = value.get("preserve_thinking").and_then(Value::as_bool);
-
-    Ok((
-        messages,
-        ChatOptions {
-            tools,
-            add_generation_prompt,
-            enable_thinking,
-            reasoning_effort,
-            preserve_thinking,
-        },
-    ))
+    tenyak_tokenizer::chat_request_from_json(&value).map_err(|e| format!("{path}: {e}"))
 }

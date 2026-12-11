@@ -309,8 +309,10 @@ name = "tenyak-engine"
 version = "0.8.0"
 dependencies = [
  "libc",
+ "serde_json",
  "tenyak-cuda",
  "tenyak-model",
+ "tenyak-tokenizer",
 ]
 
 [[package]]

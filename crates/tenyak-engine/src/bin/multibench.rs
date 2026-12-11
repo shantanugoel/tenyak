@@ -4,6 +4,11 @@
 //!
 //! ```text
 //! ./target/release/multibench models/qwen4-35b-a3b --prompts bench/prompts/write.ids,bench/prompts/code.ids,... --decode 256
+//!
+//! A prompt is a `.ids` file, a `.json` chat request or a `.txt` text; for a
+//! model whose tokenizer is not Qwen4's, a `.ids` file is replaced by its
+//! `.json` / `.txt` source tokenized with the model's own tokenizer
+//! (`tenyak_engine::benchprompt`).
 //! TENYAK_SPEC_K=0 ./target/release/multibench ... --save tmp/multi/plain   # plain decoding, keep the outputs
 //! ./target/release/multibench ... --cmp tmp/multi/plain                    # speculative, compare
 //! ```
@@ -54,6 +59,9 @@ fn main() {
         std::process::exit(2);
     }
     let dir = Path::new(&args[1]);
+    // prompts in this model's ids: saved Qwen4 `.ids` as they are for Qwen4,
+    // their `.json` / `.txt` source re-tokenized for any other model (#53)
+    let loader = tenyak_engine::benchprompt::PromptLoader::new(dir).expect("prompt loader");
     let (files, mut prompts): (Vec<String>, Vec<Vec<u32>>) = match arg(&args, "--synth") {
         Some(spec) => {
             let parts: Vec<&str> = spec.splitn(3, ':').collect();
@@ -61,7 +69,7 @@ fn main() {
                 parts[0].parse().expect("--synth N"),
                 parts[1].parse().expect("--synth LEN"),
             );
-            let src = read_ids(parts[2]);
+            let src = loader.must(parts[2]);
             assert!(
                 src.len() >= len,
                 "--synth: {} has {} ids, fewer than {len}",
@@ -85,7 +93,7 @@ fn main() {
                 .split(',')
                 .map(|s| s.to_string())
                 .collect();
-            let prompts = files.iter().map(|f| read_ids(f)).collect();
+            let prompts = files.iter().map(|f| loader.must(f)).collect();
             (files, prompts)
         }
     };

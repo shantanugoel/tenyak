@@ -8,6 +8,8 @@ description = "tenyak inference engine for DGX Spark: forward pass, decode loop 
 [dependencies]
 tenyak-cuda = { path = "../tenyak-cuda" }
 tenyak-model = { path = "../tenyak-model" }
+tenyak-tokenizer = { path = "../tenyak-tokenizer" }
+serde_json = "1"
 libc = "0.2"
 
 [lib]
