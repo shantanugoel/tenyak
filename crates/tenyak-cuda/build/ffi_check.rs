@@ -117,9 +117,9 @@ fn tokenize(src: &str, rust: bool, skip_preproc: bool) -> Result<Vec<Token>, Str
             }
             continue;
         }
-        // raw string: r"..", r#".."#, br#".."#
-        if rust && (c == 'r' || (c == 'b' && b.get(i + 1) == Some(&'r'))) {
-            let mut j = i + if c == 'b' { 2 } else { 1 };
+        // raw string: r"..", r#".."#, br#".."#, cr#".."#
+        if rust && (c == 'r' || ((c == 'b' || c == 'c') && b.get(i + 1) == Some(&'r'))) {
+            let mut j = i + if c == 'r' { 1 } else { 2 };
             let mut hashes = 0;
             while b.get(j) == Some(&'#') {
                 hashes += 1;
@@ -186,7 +186,8 @@ fn tokenize(src: &str, rust: bool, skip_preproc: bool) -> Result<Vec<Token>, Str
         if c == '\'' {
             // char literal ('x', '\n', '{') or a lifetime ('a): skip it
             if b.get(i + 1) == Some(&'\\') {
-                let mut j = i + 2;
+                // the char after the backslash may itself be `'` ('\'')
+                let mut j = i + 3;
                 while j < b.len() && b[j] != '\'' {
                     j += 1;
                 }
@@ -307,8 +308,12 @@ fn parse_header(text: &str, name: &str) -> (BTreeMap<String, Decl>, Vec<String>)
             continue;
         }
         let first = ident(stmt.first());
-        if matches!(first, Some("typedef") | Some("struct") | Some("static_assert") | Some("enum"))
-        {
+        // a struct/enum definition has `{` (or no `(`); a prototype returning
+        // `struct T *` has a parameter list and is checked like any other
+        let is_type_def = matches!(first, Some("struct") | Some("enum"))
+            && (stmt.iter().any(|t| is_punct(Some(t), '{'))
+                || !stmt.iter().any(|t| is_punct(Some(t), '(')));
+        if is_type_def || matches!(first, Some("typedef") | Some("static_assert")) {
             continue;
         }
         match parse_proto(stmt, name) {
@@ -432,14 +437,24 @@ fn parse_rust(text: &str, file: &str) -> (Vec<(String, Decl)>, Vec<String>) {
     };
     let mut i = 0;
     while i < toks.len() {
-        let is_block = ident(toks.get(i)) == Some("extern")
-            && matches!(toks.get(i + 1), Some(Token { tok: Tok::Str(s), .. }) if s == "C")
-            && is_punct(toks.get(i + 2), '{');
-        if !is_block {
+        // `extern "C" {`, `extern "C-unwind" {` and a bare `extern {` (ABI "C")
+        let is_block = ident(toks.get(i)) == Some("extern");
+        let block_open = if !is_block {
+            None
+        } else if is_punct(toks.get(i + 1), '{') {
+            Some(i + 2)
+        } else if matches!(toks.get(i + 1), Some(Token { tok: Tok::Str(s), .. }) if s == "C" || s == "C-unwind")
+            && is_punct(toks.get(i + 2), '{')
+        {
+            Some(i + 3)
+        } else {
+            None
+        };
+        let Some(open) = block_open else {
             i += 1;
             continue;
-        }
-        i += 3;
+        };
+        i = open;
         // items until the matching `}`
         while i < toks.len() && !is_punct(toks.get(i), '}') {
             let line = toks[i].line;
@@ -540,7 +555,15 @@ fn parse_rust(text: &str, file: &str) -> (Vec<(String, Decl)>, Vec<String>) {
                         ret = t;
                         i = j;
                     }
-                    Err(e) => errs.push(at(&format!("return type: {e}"))),
+                    Err(e) => {
+                        // skip the rest of the item: no bogus `-> ()` decl, no cascade
+                        errs.push(at(&format!("return type: {e}")));
+                        while i < toks.len() && !is_punct(toks.get(i), ';') {
+                            i += 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
                 }
             }
             if is_punct(toks.get(i), ';') {

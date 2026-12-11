@@ -134,3 +134,34 @@ fn locations_are_reported() {
     let e = run(HDR, &RS.replace("n: c_int", "n: usize")).unwrap_err();
     assert!(e.contains("src/x.rs:") && e.contains("kernels/tenyak_api.h:"), "{e}");
 }
+
+#[test]
+fn lexer_edge_cases() {
+    // an escaped quote char literal and a C-string raw literal must not hide or
+    // invent a declaration
+    let rs = format!("{RS}\nconst Q: char = '\\'';\nconst R: &core::ffi::CStr = cr#\"extern \"C\" {{ fn ty_fake(x: c_int); }}\"#;\n");
+    run(HDR, &rs).unwrap();
+}
+
+#[test]
+fn extern_block_spellings() {
+    // a bare `extern {` and `extern "C-unwind" {` are checked like `extern "C" {`
+    must_fail(HDR, &RS.replace("extern \"C\" {\n    fn ty_a", "extern {\n    fn ty_a").replace("n: c_int", "n: usize"), "ty_a");
+    must_fail(HDR, &RS.replace("extern \"C\" {\n    fn ty_a", "extern \"C-unwind\" {\n    fn ty_a").replace("n: c_int", "n: usize"), "ty_a");
+}
+
+#[test]
+fn header_prototype_returning_a_struct_is_not_skipped() {
+    must_fail(
+        &HDR.replace("void ty_d(void);", "void ty_d(void);\nstruct TyLt *ty_s(int x);"),
+        &RS,
+        "ty_s",
+    );
+}
+
+#[test]
+fn bad_return_type_reports_once() {
+    let e = run(HDR, &RS.replace("fn ty_d();", "fn ty_d() -> Widget;")).unwrap_err();
+    assert!(e.contains("return type"), "{e}");
+    assert!(!e.contains("expected `;`") && !e.contains("declared differently"), "cascade:\n{e}");
+}
