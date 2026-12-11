@@ -154,7 +154,7 @@ fn extern_block_spellings() {
 fn header_prototype_returning_a_struct_is_not_skipped() {
     must_fail(
         &HDR.replace("void ty_d(void);", "void ty_d(void);\nstruct TyLt *ty_s(int x);"),
-        &RS,
+        RS,
         "ty_s",
     );
 }
