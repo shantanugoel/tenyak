@@ -769,17 +769,6 @@ class Gate:
         cold = ["forwardcheck", "mtpcheck", "graphcheck", "graphcheck head off", "visioncheck", "visionfwd"]
         self.run_items(items, order=sorted(range(len(items)), key=lambda i: items[i][1] not in cold))
 
-    def kld(self, model, chunk, tag, extra, env=None):
-        """`nllcheck --kld-cmp` against a saved reference: (mean, p99, captured mass).
-
-        Truncated KL(p_ref || p_cand) over the reference's top-256 log-probabilities,
-        every 8th position, with the candidate evaluated at the reference's own
-        indices.  The captured mass is reported so the truncation is visible."""
-        rc, out = self.run(f"nllcheck kld {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
-                                                   "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True)
-        m = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
-        return rc, (float(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
-
     def kld_bound(self, stage, name, floor, q):
         """The KLD bar for a quantised checkpoint: the distribution shift may be at most
         2x bf16's own chunk-size noise floor, and the reference's captured mass must stay
@@ -834,7 +823,8 @@ class Gate:
             plain_dir = os.path.join(self.dir, f"kv-{dt}-2x-plain")
             for name, env in DRAFTERS.items():
                 extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
-                rc, out, _ = self.multibench(f"kv {dt} 2x-{name}", SETS["2x"], {**env, **kv}, extra, hold=MODEL)
+                # one pass: exactness is judged on pass 1 and the tok/s is not used
+                rc, out, _ = self.multibench(f"kv {dt} 2x-{name}", SETS["2x"], {**env, **kv}, extra, hold=MODEL, repeat=1)
                 if name == "plain":
                     if rc != 0:
                         self.check("correct", f"{dt} KV: multibench 2x plain", False, fail_detail(rc, out)[:110])
@@ -845,8 +835,10 @@ class Gate:
                 self.check("correct", f"{dt} KV: {name} 2x == plain", rc == 0 and same,
                            spec_detail(rc, out, n, same))
 
-    def multibench(self, key, files, env, extra, model=MODEL, bin_dir=T, hold="default"):
+    def multibench(self, key, files, env, extra, model=MODEL, bin_dir=T, hold="default", repeat=None):
         """(rc, output, tok/s of the last pass: pass 2 of the default --repeat 2)"""
+        if repeat:
+            extra = extra + ["--repeat", str(repeat)]
         rc, out = self.run(f"multibench {key}", [f"{bin_dir}/multibench", model, "--prompts", ",".join(files), "--decode", "256"] + extra,
                            env=env, real=True, hold=hold)
         tps = re.findall(r"^pass \d+: .*= ([0-9.]+) tok/s total", out, re.M)
@@ -894,18 +886,38 @@ class Gate:
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
         return rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
 
+    def nll_kld(self, model, chunk, tag, extra, env=None, hold="default"):
+        """One nllcheck run read both ways: (rc, nll()'s tuple, (mean KLD, p99, captured mass)).
+
+        KLD is the truncated KL(p_ref || p_cand) over the reference's top-256
+        log-probabilities, every 8th position, with the candidate evaluated at the
+        reference's own indices; the captured mass is reported so the truncation
+        is visible."""
+        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
+                                               "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
+                           hold=hold)
+        m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
+        k = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
+        return (rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None,
+                (float(k.group(2)), float(k.group(3)), float(k.group(4))) if k else None)
+
     def stage_fp8(self):
-        self.expect("fp8", "storecheck", [f"{T}/storecheck", FP8_MODEL], r"storecheck: PASS",
-                    detail_re=r"^(FP8 n-gram rows: .*|storecheck: PASS)$", real=True)
+        # BF16's two runs first, under its holder: they emit no rows, so the rows
+        # keep their order (storecheck, NLL, KLD).  Each run serves both bars.
         # Quantisation moves the numerics, so the bar is bf16's own noise floor
         # (the same text prefilled in 1024- instead of 2048-token chunks): FP8
         # may lose at most 3 points of argmax agreement more than the floor,
         # and its mean-NLL shift may be at most twice the floor's (or 0.01).
         # Measured when this was set up: floor 92.7% / -0.0052, FP8 91.1% / -0.0066.
-        ref = os.path.join(self.dir, "nll-bf16-2048.txt")
-        rc0, _ = self.nll(MODEL, 2048, "bf16 2048", ["--save", ref])
-        rc1, floor = self.nll(MODEL, 1024, "bf16 1024 (floor)", ["--cmp", ref])
-        rc2, q = self.nll(FP8_MODEL, 2048, "fp8 2048", ["--cmp", ref])
+        ref, kref = os.path.join(self.dir, "nll-bf16-2048.txt"), os.path.join(self.dir, "kld-bf16-2048.txt")
+        rc0, _, _ = self.nll_kld(MODEL, 2048, "bf16 2048", ["--save", ref, "--kld-save", kref], hold=MODEL)
+        rc1, floor, kfloor = self.nll_kld(MODEL, 1024, "bf16 1024 (floor)", ["--cmp", ref, "--kld-cmp", kref], hold=MODEL)
+        # holder-free: its slice section is vacuous with every weight resident
+        self.expect("fp8", "storecheck", [f"{T}/storecheck", FP8_MODEL], r"storecheck: PASS",
+                    detail_re=r"^(FP8 n-gram rows: .*|storecheck: PASS)$", real=True)
+        # without a held `exact`, a holder would serve one nllcheck: not worth starting
+        held = FP8_MODEL if EXACT_HELD[FP8_MODEL] else None
+        rc2, q, kq = self.nll_kld(FP8_MODEL, 2048, "fp8 2048", ["--cmp", ref, "--kld-cmp", kref], hold=held)
         if rc0 or rc1 or rc2 or not floor or not q:
             self.check("fp8", "NLL vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")
         else:
@@ -914,15 +926,11 @@ class Gate:
         # The distribution-level bar (#20).  Argmax agreement plus a mean-NLL shift is
         # coarse enough that known-bad builds pass it -- half-range-clipped FP8 and
         # block-scaleless NVFP4 both do -- so KLD is the sharper gate for anything lossy.
-        kref = os.path.join(self.dir, "kld-bf16-2048.txt")
-        rk0, _ = self.kld(MODEL, 2048, "bf16 2048 ref", ["--kld-save", kref])
-        rk1, kfloor = self.kld(MODEL, 1024, "bf16 1024 (floor)", ["--kld-cmp", kref])
-        rk2, kq = self.kld(FP8_MODEL, 2048, "fp8 2048", ["--kld-cmp", kref])
-        if rk0 or rk1 or rk2 or not kfloor or not kq:
-            self.check("fp8", "KLD vs bf16", False, f"rc={rk0}/{rk1}/{rk2}")
+        if rc0 or rc1 or rc2 or not kfloor or not kq:
+            self.check("fp8", "KLD vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")
         else:
             self.kld_bound("fp8", "KLD vs bf16", kfloor, kq)
-        self.stage_exact("fp8", FP8_MODEL, "fp8_")
+        self.stage_exact("fp8", FP8_MODEL, "fp8_", hold=held)
 
     # ---- perf -----------------------------------------------------------
     def ctxbench(self, bin_dir, length, chunk, tag, model=MODEL):
