@@ -98,13 +98,13 @@
       "value": 2.8618,
       "higher_is_better": false,
       "tol_pct": 12.0,
-      "commit": "1994da3c2fc126633ce69bd575e6ac0137cda843"
+      "commit": "ba8b1b0de08e362ce9cd715de0f79bd6fb53fb10"
     },
     "inkling_cold_resident_s": {
       "value": 2.9,
       "higher_is_better": false,
       "tol_pct": 12.0,
-      "commit": "1994da3c2fc126633ce69bd575e6ac0137cda843"
+      "commit": "ba8b1b0de08e362ce9cd715de0f79bd6fb53fb10"
     },
     "inkling_decode_64k_ms": {
       "value": 54.45,
@@ -158,7 +158,7 @@
       "value": 0.9399,
       "higher_is_better": false,
       "tol_pct": 15.0,
-      "commit": "1994da3c2fc126633ce69bd575e6ac0137cda843"
+      "commit": "ba8b1b0de08e362ce9cd715de0f79bd6fb53fb10"
     },
     "multi_1x_dflash_tps": {
       "value": 46.94,
