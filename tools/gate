@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The pre-merge gate: correctness, exactness and performance, pass/fail.
 
-    tools/gate                 # everything (~42 min); run before merging to main
-    tools/gate fast            # tiny-model suite + CPU checks (~3 min)
+    tools/gate                 # everything (~40 min); run before merging to main
+    tools/gate fast cpu        # tiny-model suite + CPU checks (~2.5 min)
     tools/gate correct exact   # pick stages: fast cpu correct exact fp8 inkling perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
     tools/gate inkling perf --merge-baseline   # record only the metrics this run measured
@@ -69,23 +69,38 @@ Stages
            build (--base, default: the commit the baseline was recorded at),
            alternating runs, before it is called a regression.
 
-Everything runs inside one `tools/gpu --exclusive` lease, one model at a time,
-real-model runs under `tools/memwatch` (the CPU-only `cpu` stage takes no lease,
-so it can run beside a busy GPU).  Logs and a report land in
-tmp/gate/runs/<time>/; on a clean tree the report is also attached to HEAD as a
-git note (`git notes --ref=gate show HEAD`).  Exit status 0 means every stage
-passed.
+Everything runs inside one `tools/gpu --exclusive` lease, one real model at a
+time, real-model runs under `tools/memwatch` (the CPU-only `cpu` stage takes no
+lease, so it can run beside a busy GPU).  The tiny checks run in `--lanes`
+parallel lanes, with `cpu` in one more when it is the next stage.
+
+Weight holders (tenyak-hold): `correct` first runs the checks that must load the
+weights themselves (forwardcheck, mtpcheck, graphcheck, visioncheck, visionfwd),
+then every other real-model check maps one holder per checkpoint (BF16, then
+FP8).  Inkling, `perf` (bar its warm-boot timing's own short-lived holder), storecheck and BF16 `exact` never use one.  A held step
+whose engines did not all map the holder fails, so does a cold-load step in
+which one did; a holder that is already running makes the gate exit 2, and
+TENYAK_HOLD from the environment is ignored.
+
+Logs and a report (with the time of every step) land in tmp/gate/runs/<time>/;
+on a clean tree the report is also attached to HEAD as a git note (`git notes
+--ref=gate show HEAD`).  Exit status 0 means every stage passed.
 """
 
 import argparse
+import atexit
+import concurrent.futures
+import ctypes
 import datetime
 import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -131,6 +146,31 @@ KV_DTYPES = ["fp8", "nvfp4"]
 # this is an accuracy regression even if greedy tokens still agree
 MM_DLOGIT_MAX = 0.55
 
+# weight holders (tenyak-hold): which checkpoints the gate holds, and their size
+HOLDER_GIB = {MODEL: 68, FP8_MODEL: 37}
+HOLDER_TAG = {MODEL: "bf16", FP8_MODEL: "fp8"}
+ANY = "any"  # a step that neither needs nor forbids a holder: leave things as they are
+# `exact` records baselined tok/s, so it runs under a holder only where that does
+# not move them (measured held vs. free; BF16's 1x DFlash2 reads 1.8% faster held,
+# so BF16 stays free until its multibench metrics are re-recorded held)
+EXACT_HELD = {MODEL: False, FP8_MODEL: True}
+# stage boundaries a holder survives
+KEEP_HOLDER = {("correct", "exact"), ("correct", "fp8"), ("exact", "fp8")}
+REAL_STAGES = {"correct", "exact", "fp8", "inkling", "perf"}
+TINY_MODELS = ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp", "tools/oracle/tiny-model"]
+
+# with --lanes > 1 the tiny `fast` checks start longest first (seconds, measured);
+# the rest follow in report order
+FAST_PRIO = {"serve_e2e tiny": 51, "kvpoolcheck tiny, nvfp4 KV": 20, "nvfp4test": 11, "kvpoolcheck tiny, fp8 KV": 10,
+             "schedcheck tiny MTP": 7.5, "schedcheck tiny MTP, nvfp4 KV": 7.4, "schedcheck tiny MTP, fp8 KV": 7.1,
+             "prefixcheck tiny faults": 7.1, "kvpoolcheck tiny": 5.8, "schedcheck tiny invariants": 4.6,
+             "prefixcheck tiny pooled KV": 3.7, "prefixcheck tiny pooled, fp8 KV": 3.7,
+             "prefixcheck tiny pooled, nvfp4 KV": 3.7, "prefixcheck tiny": 3.2, "moefp8check": 2.8, "schedcheck tiny": 1.8}
+# serve_e2e asserts wall-clock limits (tokens within a 2 s deadline, a shutdown
+# grace) that fail when other processes share the GPU: it runs before the other
+# GPU lanes, beside only the CPU lane
+SERVE_E2E_SOLO = True
+
 # data every stage needs, and where it comes from
 NEEDS = {
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
@@ -147,6 +187,234 @@ NEEDS = {
 }
 
 
+def _killpg(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+_LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+_LIBC.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+
+
+def _pdeathsig(ppid):
+    """preexec_fn: SIGTERM the child when the gate dies (no dlopen after fork)."""
+    def f():
+        _LIBC.prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+        if os.getppid() != ppid:
+            os._exit(1)
+    return f
+
+
+def mem_avail_gib():
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1048576
+
+
+def manifest_path(model):
+    """Where tenyak-hold publishes `model` (FNV-1a 64 of its real path)."""
+    h = 0xcbf29ce484222325
+    for b in os.path.realpath(os.path.join(ROOT, model)).encode():
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return f"/dev/shm/tenyak-hold-{h:016x}"
+
+
+def manifest_pid(path):
+    try:
+        with open(path) as f:
+            m = re.search(r"^pid (\d+)$", f.read(), re.M)
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(m.group(1)) if m else None
+
+
+def holder_pid(model):
+    """The pid of a live holder of `model`, or None (a stale manifest is none)."""
+    pid = manifest_pid(manifest_path(model))
+    if not pid:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass  # another user's process
+    return pid
+
+
+def holder_problems(out):
+    """Why the output of a step that must run under a holder does not show that
+    it did.  Reads the TENYAK_LOAD_TRACE=1 lines: one `store open` per engine."""
+    probs = []
+    mapped = len(re.findall(r"^\[load\].*store open \(holder mapped\)\s*$", out, re.M))
+    cold = len(re.findall(r"^\[load\].*store open\s*$", out, re.M))
+    if "weight holder not used" in out:
+        probs.append("an engine could not use the weight holder")
+    if cold:
+        probs.append(f"{cold} engine(s) loaded the weights themselves")
+    if not mapped:
+        probs.append("no engine mapped the weight holder")
+    return probs
+
+
+def fail_detail(rc, out):
+    """The last line that says something: not a [tag] line, not memwatch's summary."""
+    tail = [l for l in out.strip().splitlines() if l and not l.startswith(("[", "min_avail="))]
+    return f"rc={rc}: " + (tail[-1].strip() if tail else "no output")
+
+
+def spec_detail(rc, out, n, same):
+    """A speculation == plain row: the failure first, then what differed."""
+    if rc != 0:
+        return fail_detail(rc, out)[:110]
+    if not same:
+        return "rc=0; " + "; ".join(re.findall(r"DIFFERS.*", out)[:2])
+    acc = re.findall(r"^pass \d+: .*accepted (\d+)", out, re.M)
+    return f"{n} streams identical, {acc[-1] if acc else '?'} drafts accepted"
+
+
+class Holders:
+    """The gate's weight holders: at most one, for one checkpoint at a time (a
+    holder pins 68 or 37 GiB).  A holder that fails or dies is not restarted:
+    its checkpoint's remaining held steps fail with the reason."""
+
+    def __init__(self, gate):
+        self.gate = gate
+        self.model = self.proc = None  # the live holder
+        self.log_path = None
+        self.mem_before = 0
+        self.nstart = {}  # tag -> starts
+        self.starts = []  # (tag, seconds to resident)
+        self.broken = {}  # model -> why
+        self.extra = set()  # boot()'s own holders, for cleanup only
+
+    def start(self, model):
+        """Start a holder of `model`; None, or why it could not be started."""
+        # PR_SET_PDEATHSIG fires when the forking *thread* exits
+        assert threading.current_thread() is threading.main_thread()
+        tag, need = HOLDER_TAG[model], HOLDER_GIB[model] + 30
+        avail = mem_avail_gib()
+        if avail < need:
+            return f"only {avail} GiB available, need {need}"
+        self.mem_before = avail
+        n = self.nstart[tag] = self.nstart.get(tag, 0) + 1
+        # a new file per start, so an earlier "resident in" is never read again
+        self.log_path = os.path.join(self.gate.dir, "logs", f"holder-phase-{tag}-{n}.log")
+        t0 = time.time()
+        self.model = model  # before the spawn: a signal between the two must find both set
+        try:
+            with open(self.log_path, "w") as log:
+                self.proc = subprocess.Popen([f"{T}/tenyak-hold", model], cwd=ROOT, env=self.gate.env, stdout=log,
+                                             stderr=subprocess.STDOUT, preexec_fn=_pdeathsig(os.getpid()))
+        except BaseException:
+            if self.proc is None:
+                self.model = None
+            raise
+        while True:
+            exited = self.proc.poll() is not None
+            with open(self.log_path, errors="replace") as f:
+                text = f.read()
+            if "resident in" in text or exited or time.time() - t0 > 300:
+                break
+            time.sleep(0.2)
+        path = manifest_path(model)
+        m = re.search(r"resident in .*, manifest (\S+)", text)
+        why = None
+        if not m:
+            why = ("no \"resident in\" after 300 s" if not exited else
+                   (text.strip().splitlines() or ["no output"])[-1])
+        elif self.proc.poll() is not None:
+            why = f"it exited with rc={self.proc.returncode} right after it was resident"
+        elif m.group(1) != path:
+            why = f"it published {m.group(1)}, the gate expects {path}"
+        elif manifest_pid(path) != self.proc.pid:
+            why = f"{path} does not name pid {self.proc.pid}"
+        if why:
+            self.stop(wait_mem=False)  # it never held (all of) its memory
+            return why
+        secs = time.time() - t0
+        self.starts.append((tag, secs))
+        self.gate.record(f"holder start {tag}", t0, secs, 0, hold=tag)
+        print(f"  ....  holder {tag}: {text.strip().splitlines()[-1].split(', manifest')[0].removeprefix('tenyak-hold: ')}"
+              f" (pid {self.proc.pid})", flush=True)
+        return None
+
+    def stop(self, wait_mem=True):
+        """Stop the live holder and, with `wait_mem`, wait for its memory."""
+        if self.proc is None:
+            return
+        tag, model, proc = HOLDER_TAG[self.model], self.model, self.proc
+        t0 = time.time()
+        mem_live = mem_avail_gib()
+        proc.terminate()  # by PID; it releases the weights on SIGTERM
+        try:
+            proc.wait(60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        path = manifest_path(model)
+        if manifest_pid(path) == proc.pid:  # a killed holder leaves its manifest
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        if wait_mem:
+            want = min(self.mem_before - 6, mem_live + int(0.85 * HOLDER_GIB[model]))
+            deadline = time.time() + 60
+            while mem_avail_gib() < want:
+                if time.time() > deadline:
+                    print(f"  ....  holder {tag}: stopped, but only {mem_avail_gib()} GiB available "
+                          f"after 60 s (expected {want})", flush=True)
+                    break
+                time.sleep(0.5)
+        self.gate.record(f"holder stop {tag}", t0, time.time() - t0, proc.returncode, hold=tag)
+        self.model = self.proc = None
+
+    def died(self, why):
+        model = self.model
+        self.stop()
+        self.broken[model] = why
+
+    def ensure(self, want):
+        """Make the holder state what a step needs: None (no holder), a model
+        (its holder) or ANY.  Returns None, or why the step must fail."""
+        if want == ANY:
+            return None
+        if self.proc is not None and self.proc.poll() is not None:
+            self.died(f"weight holder for {HOLDER_TAG[self.model]} (pid {self.proc.pid}) exited with "
+                      f"rc={self.proc.returncode} between steps")
+        if want != self.model:
+            self.stop()
+        if want is None:
+            return None
+        if want in self.broken:
+            return self.broken[want]
+        if self.model is None:
+            why = self.start(want)
+            if why:
+                self.broken[want] = f"weight holder for {HOLDER_TAG[want]} failed to start: {why}"
+                return self.broken[want]
+        return None
+
+    def stop_all(self):
+        """Last-resort cleanup (idempotent): running steps, then holders."""
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)  # cleanup is not re-entered or cut short
+        self.gate.abort()
+        self.stop(wait_mem=False)
+        for h in list(self.extra):
+            h.terminate()
+            try:
+                h.wait(60)
+            except subprocess.TimeoutExpired:
+                h.kill()
+                h.wait()
+            self.extra.discard(h)
+
+
 class Gate:
     def __init__(self, args):
         self.args = args
@@ -160,34 +428,176 @@ class Gate:
         self.env = dict(os.environ)
         self.env["PATH"] = "/usr/local/cuda-13.0/bin:" + self.env.get("PATH", "")
         self.env.setdefault("TENYAK_KERNEL_DIR", os.path.join(ROOT, "kernels"))
+        # the gate holds the exclusive lease: a script that calls tools/gpu must not wait for it
+        if os.environ.get("TENYAK_GATE_INNER") == "1":
+            self.env["TENYAK_GPU_LEASE"] = "0"
+        self.lock = threading.RLock()
+        self.steps = []  # one dict per step run, for the report's time table
+        self.stage_wall = {}  # stage label -> seconds
+        self.cur_stage = None
+        self.t0 = time.time()
+        self.live = set()  # pids (= process groups) of running children
+        self.aborting = False
+        self.stage_at = 0  # the index in self.stages of the running stage
+        self.cpu_done = False  # `cpu` already ran in a lane beside `fast`
+        self.tls = threading.local()  # .rows: a run_items buffer, or None
+        self.holder_failed = []  # (step, why)
+        self.holders = Holders(self)
+        if self.env.pop("TENYAK_HOLD", None) is not None:
+            print("gate: ignoring TENYAK_HOLD from the environment (the gate decides where weight holders are used)")
 
     # ---- running things -------------------------------------------------
-    def run(self, name, cmd, env=None, real=False, timeout=3600, cwd=ROOT):
-        """Run `cmd`, log it, return (rc, output)."""
+    def run(self, name, cmd, env=None, real=False, timeout=3600, cwd=ROOT, hold="default"):
+        """Run `cmd`, log it, return (rc, output).
+
+        `hold`: the checkpoint whose weight holder the step runs under (it fails
+        unless every engine mapped it), None (no holder: the step fails if an
+        engine mapped one) or ANY.  Default: None for a real-model step."""
+        assert "tools/gpu" not in cmd[:2], "the gate already holds the lease"
+        if hold == "default":
+            hold = None if real else ANY
         e = dict(self.env)
         e.update(env or {})
+        held = hold in HOLDER_TAG
+        # perf runs exactly as it is measured: no holder checks, no trace
+        traced = held or (hold is None and real and self.cur_stage != "perf")
+        if held:
+            e.pop("TENYAK_HOLD", None)
+        if traced:
+            e["TENYAK_LOAD_TRACE"] = "1"
         if real:
             cmd = ["tools/memwatch"] + cmd
-        log = os.path.join(self.dir, "logs", re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".log")
+        if hold != ANY:
+            assert threading.current_thread() is threading.main_thread(), "lanes never touch holders"
+        why = self.holders.ensure(hold)
         t0 = time.time()
+        if why:
+            out = f"holder check failed: {why}"
+            self.holder_failed.append((name, why))
+            self.log_step(name, cmd, out, 98, t0, hold)
+            return 98, out
+        if self.aborting:
+            return 130, "gate aborted"
+        # its own process group: memwatch and the binary under it die together
+        p = subprocess.Popen(cmd, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace", start_new_session=True)
         try:
-            p = subprocess.run(cmd, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, errors="replace", timeout=timeout)
-            out, rc = p.stdout, p.returncode
-        except subprocess.TimeoutExpired as x:
-            out, rc = (x.stdout or "") if isinstance(x.stdout, str) else "", -9
-            out += f"\n[gate] TIMEOUT after {timeout}s"
-        with open(log, "a") as f:
-            f.write(f"$ {' '.join(cmd)}\n{out}\n[gate] rc={rc} {time.time() - t0:.1f}s\n")
+            with self.lock:
+                self.live.add(p.pid)
+                if self.aborting:
+                    _killpg(p.pid)
+            out, _ = p.communicate(timeout=timeout)
+            rc = p.returncode
+        except subprocess.TimeoutExpired:
+            _killpg(p.pid)
+            out = (p.communicate()[0] or "") + f"\n[gate] TIMEOUT after {timeout}s"
+            rc = -9
+        except BaseException:
+            _killpg(p.pid)
+            p.wait()
+            raise
+        finally:
+            with self.lock:
+                self.live.discard(p.pid)
+        probs, died = [], False
+        if held:
+            probs = holder_problems(out)
+            died = self.holders.proc is None or self.holders.proc.poll() is not None
+            if died:
+                probs.append(f"weight holder for {HOLDER_TAG[hold]} died during this step")
+        elif traced:
+            n = len(re.findall(r"^\[load\].*\(holder mapped\)", out, re.M))
+            if n:
+                probs.append(f"{n} engine(s) mapped a weight holder in a step that must load cold")
+        if probs:
+            rc = rc or 98
+            # last, so a check row's detail shows it
+            out += "\nholder check failed: " + "; ".join(probs)
+            self.holder_failed.append((name, "; ".join(probs)))
+        self.log_step(name, cmd, out, rc, t0, hold)
+        if died:
+            self.holders.died(f"weight holder for {HOLDER_TAG[hold]} died during {name}")
         return rc, out
 
-    def check(self, stage, name, ok, detail):
-        self.checks.append((stage, name, bool(ok), detail))
-        print(f"  {'PASS' if ok else 'FAIL'}  {name:<34} {detail}", flush=True)
+    def abort(self):
+        """Kill every running step (each is a process group of its own)."""
+        with self.lock:
+            self.aborting = True
+            for pid in self.live:
+                _killpg(pid)
 
-    def expect(self, stage, name, cmd, pattern, env=None, real=False, detail_re=None):
+    def log_step(self, name, cmd, out, rc, t0, hold):
+        secs = time.time() - t0
+        log = os.path.join(self.dir, "logs", re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".log")
+        with open(log, "a") as f:
+            f.write(f"$ {' '.join(cmd)}\n{out}\n[gate] rc={rc} {secs:.1f}s\n")
+        m = re.search(r"^min_avail=(\d+)G", out, re.M)
+        self.record(name, t0, secs, rc, int(m.group(1)) if m else None, HOLDER_TAG.get(hold, "-"))
+
+    def record(self, name, t0, secs, rc, min_avail=None, hold="-"):
+        th = threading.current_thread()
+        with self.lock:
+            self.steps.append({"stage": getattr(self.tls, "stage", None) or self.cur_stage, "name": name, "start": t0 - self.t0, "secs": secs, "rc": rc,
+                               "lane": "main" if th is threading.main_thread() else th.name, "hold": hold,
+                               "min_avail": min_avail})
+
+    def check(self, stage, name, ok, detail):
+        with self.lock:
+            rows = getattr(self.tls, "rows", None)
+            (self.checks if rows is None else rows).append((stage, name, bool(ok), detail))
+            print(f"  {'PASS' if ok else 'FAIL'}  {name:<34} {detail}", flush=True)
+
+    def run_items(self, items, order=None, lanes=1, first=(), cpu=(), solo=None):
+        """Run `items`, (stage, label, fn) in the report's order, whose rows are
+        reported in that order however they were run.  An exception inside an
+        item is a FAIL row named `label`.
+
+        The indices in `first` run serially before anything else.  lanes == 1:
+        the rest run serially, in `order` (a permutation of the indices).
+        lanes > 1: on `lanes` workers, highest FAST_PRIO first, those in `cpu` on
+        one more worker, and `solo` before the others (beside `cpu` only)."""
+        buffers = {}
+
+        def item(i):
+            stage, label, fn = items[i]
+            self.tls.rows, self.tls.stage = [], stage
+            try:
+                fn()
+            except Exception as x:
+                self.check(stage, label, False, f"gate error: {x!r}"[:110])
+            finally:
+                buffers[i], self.tls.rows, self.tls.stage = self.tls.rows, None, None
+
+        for i in first:
+            item(i)
+        rest = [i for i in (range(len(items)) if order is None else order) if i not in first]
+        if lanes == 1:
+            for i in rest:
+                item(i)
+        else:
+            gpu = sorted((i for i in rest if i not in cpu), key=lambda i: -FAST_PRIO.get(items[i][1], 0))
+            pool = concurrent.futures.ThreadPoolExecutor
+            gpu_ex, cpu_ex = pool(lanes, thread_name_prefix="gpu"), pool(1, thread_name_prefix="cpu")
+            try:
+                futures = [cpu_ex.submit(item, i) for i in cpu]
+                if solo is not None:
+                    gpu_ex.submit(item, solo).result()
+                    gpu.remove(solo)
+                futures += [gpu_ex.submit(item, i) for i in gpu]
+                concurrent.futures.wait(futures)
+                for f in futures:
+                    f.result()  # an item's own errors are rows; this surfaces the gate's
+            except BaseException:
+                self.abort()
+                raise
+            finally:
+                for ex in (gpu_ex, cpu_ex):
+                    ex.shutdown(wait=True, cancel_futures=True)
+        self.checks.extend(row for i in range(len(items)) for row in buffers.get(i, []))
+
+    def expect(self, stage, name, cmd, pattern, env=None, real=False, detail_re=None, hold="default"):
         """A check that passes when it exits 0 and its output matches `pattern`."""
-        rc, out = self.run(name, cmd, env=env, real=real)
+        rc, out = self.run(name, cmd, env=env, real=real, hold=hold)
         ok = rc == 0 and re.search(pattern, out, re.M) is not None
         m = re.findall(detail_re or pattern, out, re.M)
         tail = [l for l in out.strip().splitlines() if l and not l.startswith("[")]
@@ -236,98 +646,160 @@ class Gate:
         self.check(stage, name, ok, detail[:110])
 
     # ---- stages ---------------------------------------------------------
-    def stage_fast(self):
+    def tiny_items(self):
+        """`fast`'s GPU checks on the tiny models, in report order."""
         tiny, mtp = "tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp"
+        goldens = ["tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"]
         L3 = {"TENYAK_MAX_LAYERS": "3"}
-        self.expect("fast", "opstest", [f"{T}/opstest"], r"^\d+ checks, 0 failed")
-        self.expect("fast", "pletest", [f"{T}/pletest"], r"all PLE checks passed")
-        self.expect("fast", "stagecheck", [f"{T}/stagecheck", tiny, "tools/oracle/goldens/tiny-bf16"], r"stage checks passed")
-        self.expect("fast", "batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
-        self.expect("fast", "schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
-        rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env=L3)
-        fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
-        known = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
-        self.check("fast", "decodecheck", fails == known,
-                   "exactly the 3 known failures" if fails == known else f"failures {fails}")
-        self.expect("fast", "forwardcheck tiny", [f"{T}/forwardcheck", tiny, "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"],
-                    r"^\d+ checks, all passed")
-        self.expect("fast", "mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp"], r"^\d+ checks, all passed")
-        self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
-        self.expect("fast", "schedcheck tiny invariants", [f"{T}/schedcheck", mtp, "--invariants"],
-                    r"^invariants: seed 0x[0-9a-f]+, [1-9]\d* events, [1-9]\d* steps, [1-9]\d* invariant checks, 0 violations\nschedcheck: PASS$",
-                    detail_re=r"^(invariants: seed .*, 0 violations)$")
-        self.expect("fast", "prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
-                    detail_re=r"^(\d+ hits checked against cold references)$")
-        self.expect("fast", "prefixcheck tiny faults", [f"{T}/prefixcheck", mtp, "--faults"],
-                    r"^prefixcheck: PASS$", detail_re=r"^(faults: .*)$")
-        self.expect("fast", "storecheck slice fault", [f"{T}/storecheck", "--slice-fault"],
-                    r"^storecheck: PASS$", env={"TENYAK_HOLD": "0", "TENYAK_SLICED": "1"},
-                    detail_re=r"^(slice fault: .*)$")
-        self.expect("fast", "forkcheck tiny", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
-                    detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
-        self.expect("fast", "kvpoolcheck tiny", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed",
-                    detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
-        self.expect("fast", "prefixcheck tiny pooled KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
-                    env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
-        self.expect("fast", "forkcheck tiny pooled KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
-                    env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
-        self.expect("fast", "logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", "refdata/tiny-tokenizer",
-                    "--golden", "tools/oracle/goldens/tiny-bf16"], r"logprobcheck: PASS",
-                    detail_re=r"^ok   (MTP k=3: .*)$")
-        self.expect("fast", "serve_e2e tiny", ["python3", "tools/serve_e2e.py", "--tiny", "--server", f"{T}/tenyak-serve"],
-                    r"^serve_e2e: PASS$", detail_re=r"^ok   (promtool check metrics|/metrics parses strictly)")
-        self.expect("fast", "nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
-        self.expect("fast", "forwardcheck tiny per-expert", [f"{T}/forwardcheck", "tools/oracle/tiny-model",
-                    "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"], r"^\d+ checks, all passed")
-        self.expect("fast", "moefp8check", [f"{T}/moefp8check", "--bench", "0"], r"moefp8check: PASS",
-                    detail_re=r"^moefp8check: PASS$")
+        items = []
+
+        def check(name, cmd, pattern, **kw):
+            items.append(("fast", name, lambda: self.expect("fast", name, cmd, pattern, **kw)))
+
+        check("opstest", [f"{T}/opstest"], r"^\d+ checks, 0 failed")
+        check("pletest", [f"{T}/pletest"], r"all PLE checks passed")
+        check("stagecheck", [f"{T}/stagecheck", tiny, "tools/oracle/goldens/tiny-bf16"], r"stage checks passed")
+        check("batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
+        check("schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
+
+        def decodecheck():
+            rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env=L3)
+            fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
+            known = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
+            self.check("fast", "decodecheck", fails == known,
+                       "exactly the 3 known failures" if fails == known else f"failures {fails}")
+
+        items.append(("fast", "decodecheck", decodecheck))
+        # forwardcheck / mtpcheck write and read back a scratch directory: one each,
+        # so two of them can run at once
+        check("forwardcheck tiny", [f"{T}/forwardcheck", tiny, *goldens,
+                                    os.path.join(self.dir, "forwardcheck-inject-tiny")], r"^\d+ checks, all passed")
+        check("mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp",
+                                os.path.join(self.dir, "mtpcheck-inject-tiny")], r"^\d+ checks, all passed")
+        check("schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
+        check("schedcheck tiny invariants", [f"{T}/schedcheck", mtp, "--invariants"],
+              r"^invariants: seed 0x[0-9a-f]+, [1-9]\d* events, [1-9]\d* steps, [1-9]\d* invariant checks, 0 violations\nschedcheck: PASS$",
+              detail_re=r"^(invariants: seed .*, 0 violations)$")
+        check("prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+              detail_re=r"^(\d+ hits checked against cold references)$")
+        check("prefixcheck tiny faults", [f"{T}/prefixcheck", mtp, "--faults"],
+              r"^prefixcheck: PASS$", detail_re=r"^(faults: .*)$")
+        check("storecheck slice fault", [f"{T}/storecheck", "--slice-fault"],
+              r"^storecheck: PASS$", env={"TENYAK_HOLD": "0", "TENYAK_SLICED": "1"},
+              detail_re=r"^(slice fault: .*)$")
+        check("forkcheck tiny", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
+              detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+        check("kvpoolcheck tiny", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed",
+              detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
+        check("prefixcheck tiny pooled KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+              env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
+        check("forkcheck tiny pooled KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
+              env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+        check("logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", "refdata/tiny-tokenizer",
+                                    "--golden", "tools/oracle/goldens/tiny-bf16"], r"logprobcheck: PASS",
+              detail_re=r"^ok   (MTP k=3: .*)$")
+        check("serve_e2e tiny", ["python3", "tools/serve_e2e.py", "--tiny", "--server", f"{T}/tenyak-serve"],
+              r"^serve_e2e: PASS$", detail_re=r"^ok   (promtool check metrics|/metrics parses strictly)")
+        check("nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
+        check("forwardcheck tiny per-expert", [f"{T}/forwardcheck", "tools/oracle/tiny-model", *goldens,
+                                               os.path.join(self.dir, "forwardcheck-inject-tiny-per-expert")],
+              r"^\d+ checks, all passed")
+        check("moefp8check", [f"{T}/moefp8check", "--bench", "0"], r"moefp8check: PASS",
+              detail_re=r"^moefp8check: PASS$")
         # quantised KV (--kv-cache-dtype): the kernels against a host transcription and a bf16
         # cache of the dequantised values; the tiny suite's state plumbing under each format
-        self.expect("fast", "kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
+        check("kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
         for dt in KV_DTYPES:
             kv = {"TENYAK_KV_DTYPE": dt}
-            self.expect("fast", f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
-            self.expect("fast", f"prefixcheck tiny pooled, {dt} KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
-                        env={**kv, "TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
-            self.expect("fast", f"forkcheck tiny, {dt} KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS", env=kv,
-                        detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
-            self.expect("fast", f"kvpoolcheck tiny, {dt} KV", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed", env=kv,
-                        detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
-        rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
-        warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
-        self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
-                   else f"rc={rc}, {warns} warnings/errors")
+            check(f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
+            check(f"prefixcheck tiny pooled, {dt} KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+                  env={**kv, "TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
+            check(f"forkcheck tiny, {dt} KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS", env=kv,
+                  detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+            check(f"kvpoolcheck tiny, {dt} KV", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed", env=kv,
+                  detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
+        return items
+
+    def cargo_items(self):
+        def clippy():
+            rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
+            warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
+            self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
+                       else f"rc={rc}, {warns} warnings/errors")
+
+        items = [("fast", "clippy warning-free", clippy)]
+
+        def test(name, cmd, **kw):
+            items.append(("fast", name, lambda: self.cargo_test("fast", name, cmd, **kw)))
+
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model"]
-        self.cargo_test("fast", "unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=98)
-        self.cargo_test("fast", "sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
+        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=98)
+        test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
         # --nocapture ensures crosscheck's `skipping: no vocabulary` eprintln is never hidden by libtest
-        self.cargo_test("fast", "tokenizer crosscheck",
-                        ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer", "--test", "crosscheck", "--", "--nocapture"],
-                        min_passed=7, forbid="skipping: no vocabulary")
+        test("tokenizer crosscheck",
+             ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer", "--test", "crosscheck", "--", "--nocapture"],
+             min_passed=7, forbid="skipping: no vocabulary")
         # both current doc examples are `no_run` compile-checks, reported as `passed` by rustdoc
-        self.cargo_test("fast", "doc tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--doc"], min_passed=2)
+        test("doc tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--doc"], min_passed=2)
+        return items
+
+    def cpu_items(self):
+        w = "refdata/imgproc-work"
+        items = []
+
+        def check(name, cmd, pattern, **kw):
+            items.append(("cpu", name, lambda: self.expect("cpu", name, cmd, pattern, **kw)))
+
+        check("imgproccheck", [f"{T}/imgproccheck", f"{w}/ref", "--oracle-golden", f"{w}/oracle_golden.pv.f32",
+                               "--oracle-grid", f"{w}/oracle_golden.grid.i64", "--oracle-manifest",
+                               "refdata/oracle/vision/manifest.json", "--neg-control"],
+              r"RESULT: PASS", detail_re=r"^(\d+ checks.*|RESULT: PASS)$")
+        check("jpegcheck", [f"{T}/jpegcheck", "refdata/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
+              detail_re=r"\d+ files: \d+ identical to PIL")
+        # capped: a runaway allocation fails the check instead of OOM-killing the box
+        check("decoder fuzz", ["bash", "-c", f"ulimit -v 8000000; exec {T}/jpegcheck refdata/jpeg --fuzz 200"],
+              r"fuzz: .* 0 panics")
+        check("videoproccheck", [f"{T}/videoproccheck", MODEL, "refdata/video"], r"videoproccheck: PASS",
+              detail_re=r"videoproccheck: \d+ cases.*")
+        check("grammarcheck", [f"{T}/grammarcheck", MODEL], r"grammarcheck: PASS",
+              detail_re=r"^(all cases: .*?);")
+        return items
+
+    def stage_fast(self):
+        gpu, cargo, lanes = self.tiny_items(), self.cargo_items(), self.args.lanes
+        items = gpu + cargo
+        if lanes == 1:
+            return self.run_items(items)
+        # `cpu` gets a lane of its own when it is the next stage
+        merge = self.stages[self.stage_at + 1:self.stage_at + 2] == ["cpu"]
+        if merge:
+            items += self.cpu_items()
+        print(f"== {'fast + cpu (parallel, ' if merge else 'fast ('}{lanes} GPU lanes)", flush=True)
+        solo = next(i for i, x in enumerate(items) if x[1] == "serve_e2e tiny") if SERVE_E2E_SOLO else None
+        # cargo first: a stale tree must not compile beside serve_e2e's timing asserts
+        self.run_items(items, lanes=lanes, first=range(len(gpu), len(gpu) + len(cargo)),
+                       cpu=range(len(gpu) + len(cargo), len(items)), solo=solo)
+        self.cpu_done = merge
 
     def stage_cpu(self):
-        w = "refdata/imgproc-work"
-        self.expect("cpu", "imgproccheck", [f"{T}/imgproccheck", f"{w}/ref", "--oracle-golden", f"{w}/oracle_golden.pv.f32",
-                                            "--oracle-grid", f"{w}/oracle_golden.grid.i64", "--oracle-manifest",
-                                            "refdata/oracle/vision/manifest.json", "--neg-control"],
-                    r"RESULT: PASS", detail_re=r"^(\d+ checks.*|RESULT: PASS)$")
-        self.expect("cpu", "jpegcheck", [f"{T}/jpegcheck", "refdata/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
-                    detail_re=r"\d+ files: \d+ identical to PIL")
-        # capped: a runaway allocation fails the check instead of OOM-killing the box
-        self.expect("cpu", "decoder fuzz", ["bash", "-c", f"ulimit -v 8000000; exec {T}/jpegcheck refdata/jpeg --fuzz 200"],
-                    r"fuzz: .* 0 panics")
-        self.expect("cpu", "videoproccheck", [f"{T}/videoproccheck", MODEL, "refdata/video"], r"videoproccheck: PASS",
-                    detail_re=r"videoproccheck: \d+ cases.*")
-        self.expect("cpu", "grammarcheck", [f"{T}/grammarcheck", MODEL], r"grammarcheck: PASS",
-                    detail_re=r"^(all cases: .*?);")
+        if not self.cpu_done:
+            self.run_items(self.cpu_items())
 
     def stage_correct(self):
         M = MODEL
-        self.expect("correct", "forwardcheck", [f"{T}/forwardcheck", M, "refdata/oracle/real-bf16"], r"^\d+ checks, all passed", real=True)
-        self.expect("correct", "mtpcheck", [f"{T}/mtpcheck", M, "refdata/oracle/real-mtp"], r"^\d+ checks, all passed", real=True)
-        self.expect("correct", "graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", real=True)
+        items = []
+
+        def item(label, fn):
+            items.append(("correct", label, fn))
+
+        def check(name, cmd, pattern, hold=M, **kw):
+            item(name, lambda: self.expect("correct", name, cmd, pattern, real=True, hold=hold, **kw))
+
+        # hold=None: these load the weights themselves, lazily streamed, which a
+        # holder would skip (all weights resident from the start).  They run first.
+        check("forwardcheck", [f"{T}/forwardcheck", M, "refdata/oracle/real-bf16"], r"^\d+ checks, all passed", hold=None)
+        check("mtpcheck", [f"{T}/mtpcheck", M, "refdata/oracle/real-mtp"], r"^\d+ checks, all passed", hold=None)
+        check("graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", hold=None)
         # The narrow MoE tile (TY_BM_NARROW_MAX_T, default 255) is the path
         # every B=32..128 decode takes, and nothing above reaches it: SETS is
         # 1x/2x/4x (T <= 4 -> the fused moe_decode), stage_fp8's nllcheck runs at
@@ -335,84 +807,89 @@ class Gate:
         # grouped section forces TENYAK_MOE_PIPE_MIN_T=1 (BM = pipe_bm = 128).
         # So moecheck at T=32 and T=128 is the only thing that executes it.
         for t in (32, 128):
-            self.expect("correct", f"moecheck T={t} (narrow MoE tile)", [f"{T}/moecheck", M, "--t", str(t), "--bench", "1"],
-                        r"moecheck: PASS", real=True)
+            check(f"moecheck T={t} (narrow MoE tile)", [f"{T}/moecheck", M, "--t", str(t), "--bench", "1"],
+                  r"moecheck: PASS", hold=ANY)
         # --runs 1 only initialises `base`: the comparison branch never runs and
         # `bad == 0` prints DETERMINISTIC unconditionally.  Two runs required.
-        self.expect("correct", "detcheck T=200 (narrow MoE tile)", [f"{T}/detcheck", M, "--t", "200", "--runs", "2", "--nocap"],
-                    r"detcheck: DETERMINISTIC", real=True)
-        self.expect("correct", "servecheck", [f"{T}/servecheck", M], r"servecheck: PASS", real=True)
+        check("detcheck T=200 (narrow MoE tile)", [f"{T}/detcheck", M, "--t", "200", "--runs", "2", "--nocap"],
+              r"detcheck: DETERMINISTIC")
+        check("servecheck", [f"{T}/servecheck", M], r"servecheck: PASS")
         for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
-            self.expect("correct", f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS",
-                        env=env, real=True)
+            check(f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS", env=env)
             # TENYAK_DFLASH_FP8=1 quantises the drafter and the 64k lm_head slice
             # and routes them through k_skinny_fp8.  It shipped a 4-stream crash
             # that only ad-hoc measurement caught, so it gets its own row.
             if d == "DFlash2":
-                self.expect("correct", "schedcheck spec DFlash2 FP8 drafter", [f"{T}/schedcheck", M, "--spec-only"],
-                            r"schedcheck: PASS", env={**env, "TENYAK_DFLASH_FP8": "1"}, real=True)
-            self.expect("correct", f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env, real=True,
-                        detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
+                check("schedcheck spec DFlash2 FP8 drafter", [f"{T}/schedcheck", M, "--spec-only"],
+                      r"schedcheck: PASS", env={**env, "TENYAK_DFLASH_FP8": "1"})
+            check(f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env,
+                  detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
             lp_args = ["--golden", "refdata/oracle/real-bf16"] if d == "MTP" else ["--spec-only"]
-            self.expect("correct", f"logprobcheck {d}", [f"{T}/logprobcheck", M] + lp_args, r"logprobcheck: PASS", env=env,
-                        real=True, detail_re=r"^ok   (forward_seq301: vs HF log_softmax: within .*?,.*?\d+ positions|.*bit-identical to plain decoding: identical.*)")
-        self.expect("correct", "prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
-                    env=DFLASH_MTP_ENV, real=True, detail_re=r"^(\d+ hits checked against cold references)$")
-        self.expect("correct", "forkcheck", [f"{T}/forkcheck", M], r"forkcheck: PASS",
-                    env=DFLASH_MTP_ENV, real=True, detail_re=r"^(DFlash2: .*)$")
+            check(f"logprobcheck {d}", [f"{T}/logprobcheck", M] + lp_args, r"logprobcheck: PASS", env=env,
+                  detail_re=r"^ok   (forward_seq301: vs HF log_softmax: within .*?,.*?\d+ positions|.*bit-identical to plain decoding: identical.*)")
+        check("prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
+              env=DFLASH_MTP_ENV, detail_re=r"^(\d+ hits checked against cold references)$")
+        check("forkcheck", [f"{T}/forkcheck", M], r"forkcheck: PASS",
+              env=DFLASH_MTP_ENV, detail_re=r"^(DFlash2: .*)$")
         # A head-off graph-capture check.  An earlier version of the all_resident()
         # fix left an engine with the MTP head skipped unable to capture CUDA
         # graphs at all, and nothing in stage_correct ran with TENYAK_DFLASH set.
         # Note this is *not* the full shipped configuration: graphcheck never calls
         # enable_dflash_from_env(), so the drafter is off here too.  What it covers
         # is the head-off all_resident() path, which is the bug class.
-        self.expect("correct", "graphcheck head off", [f"{T}/graphcheck", M], r"graphcheck: PASS",
-                    env=DFLASH_ENV, real=True)
-        self.expect("correct", "kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed", real=True,
-                    detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
-        self.expect("correct", "visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
-                                               "--capture-blocks", "0,6,13,20,26", "--neg-control"], r"^PASS$", real=True,
-                    detail_re=r"rejected \(ok\)")
-        self.expect("correct", "visionfwd", [f"{T}/visionfwd", M, "refdata/oracle/vision"], r"^PASS$", real=True,
-                    detail_re=r"image rows matching the tower's output bit for bit: (\d+ of \d+)")
-        ok, out = self.expect("correct", "mmcheck vs HF", [f"{T}/mmcheck", M, "refdata/mm/ref", "--image", "refdata/test-image.png"],
-                              r"greedy: \d+ tokens identical", real=True, detail_re=r"greedy: .*")
-        m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
-        d = float(m.group(1)) if m else float("inf")
-        self.check("correct", "mmcheck logit drift", d <= MM_DLOGIT_MAX, f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX})")
+        check("graphcheck head off", [f"{T}/graphcheck", M], r"graphcheck: PASS", env=DFLASH_ENV, hold=None)
+        check("kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed",
+              detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
+        check("visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
+                              "--capture-blocks", "0,6,13,20,26", "--neg-control"], r"^PASS$", hold=None,
+              detail_re=r"rejected \(ok\)")
+        check("visionfwd", [f"{T}/visionfwd", M, "refdata/oracle/vision"], r"^PASS$", hold=None,
+              detail_re=r"image rows matching the tower's output bit for bit: (\d+ of \d+)")
+
+        def mmcheck_image():
+            ok, out = self.expect("correct", "mmcheck vs HF",
+                                  [f"{T}/mmcheck", M, "refdata/mm/ref", "--image", "refdata/test-image.png"],
+                                  r"greedy: \d+ tokens identical", real=True, detail_re=r"greedy: .*", hold=M)
+            m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
+            d = float(m.group(1)) if m else float("inf")
+            self.check("correct", "mmcheck logit drift", d <= MM_DLOGIT_MAX, f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX})")
+
+        item("mmcheck vs HF", mmcheck_image)
         for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
-            self.expect("correct", f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/ref", "--spec", "96"],
-                        r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
-                        detail_re=r"(\d+ drafts accepted)")
+            check(f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/ref", "--spec", "96"],
+                  r"2 image requests \+ 1 text request: .* identical to plain", env=env,
+                  detail_re=r"(\d+ drafts accepted)")
 
         # video: frame pairs as (1, h, w) images behind <|video_pad|>, timestamps between
-        rc, out = self.run("mmcheck video", [f"{T}/mmcheck", M, "refdata/mm/video-ref"], real=True)
-        rot = re.search(r"rotary rows: \d+ text rows, (\d+) off upstream's position; (\d+) image rows, (\d+) whose", out)
-        self.check("correct", "mmcheck video rotary rows", rot is not None and rot.group(1) == "0" and rot.group(3) == "0"
-                   and int(rot.group(2)) > 0, rot.group(0) if rot else f"rc={rc}: no rotary line")
-        m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
-        d = float(m.group(1)) if m else float("inf")
-        g = re.search(r"^(greedy: .*?)( \(our logit.*)?$", out, re.M)
-        t = re.search(r"^teacher-forced.*?(\d+ of \d+ later steps agree)", out, re.M)
-        self.check("correct", "mmcheck video logit drift", d <= MM_DLOGIT_MAX,
-                   f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX}); {g.group(1) if g else '?'}"
-                   + (f"; forced: {t.group(1)}" if t else ""))
+        def mmcheck_video():
+            rc, out = self.run("mmcheck video", [f"{T}/mmcheck", M, "refdata/mm/video-ref"], real=True, hold=M)
+            # mmcheck exits 1 when a greedy token differs from HF, as one does here
+            # (a known tie), so rc alone cannot be required: the run must have
+            # reached its greedy verdict, and a held step must have used the holder
+            done = rc == 0 or (rc == 1 and re.search(r"^greedy: ", out, re.M) is not None
+                               and "\nholder check failed:" not in out)
+            failed = None if done else fail_detail(rc, out)[:110]
+            rot = re.search(r"rotary rows: \d+ text rows, (\d+) off upstream's position; (\d+) image rows, (\d+) whose", out)
+            self.check("correct", "mmcheck video rotary rows", done and rot is not None and rot.group(1) == "0"
+                       and rot.group(3) == "0" and int(rot.group(2)) > 0,
+                       failed or (rot.group(0) if rot else f"rc={rc}: no rotary line"))
+            m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
+            d = float(m.group(1)) if m else float("inf")
+            g = re.search(r"^(greedy: .*?)( \(our logit.*)?$", out, re.M)
+            t = re.search(r"^teacher-forced.*?(\d+ of \d+ later steps agree)", out, re.M)
+            self.check("correct", "mmcheck video logit drift", done and d <= MM_DLOGIT_MAX,
+                       failed or f"mean |dlogit| {d:.4f} (max {MM_DLOGIT_MAX}); {g.group(1) if g else '?'}"
+                       + (f"; forced: {t.group(1)}" if t else ""))
+
+        item("mmcheck video rotary rows", mmcheck_video)
         for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
-            self.expect("correct", f"mmcheck video --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/video-ref", "--spec", "96"],
-                        r"2 image requests \+ 1 text request: .* identical to plain", env=env, real=True,
-                        detail_re=r"(\d+ drafts accepted)")
-        self.kv_dtypes()
-
-    def kld(self, model, chunk, tag, extra, env=None):
-        """`nllcheck --kld-cmp` against a saved reference: (mean, p99, captured mass).
-
-        Truncated KL(p_ref || p_cand) over the reference's top-256 log-probabilities,
-        every 8th position, with the candidate evaluated at the reference's own
-        indices.  The captured mass is reported so the truncation is visible."""
-        rc, out = self.run(f"nllcheck kld {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
-                                                   "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True)
-        m = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
-        return rc, (float(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
+            check(f"mmcheck video --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/video-ref", "--spec", "96"],
+                  r"2 image requests \+ 1 text request: .* identical to plain", env=env,
+                  detail_re=r"(\d+ drafts accepted)")
+        item(f"{KV_DTYPES[0]} KV: NLL vs bf16 KV", self.kv_dtypes)
+        # the cold-load checks first, so one holder serves everything after them
+        cold = ["forwardcheck", "mtpcheck", "graphcheck", "graphcheck head off", "visioncheck", "visionfwd"]
+        self.run_items(items, order=sorted(range(len(items)), key=lambda i: items[i][1] not in cold))
 
     def kld_bound(self, stage, name, floor, q):
         """The KLD bar for a quantised checkpoint: the distribution shift may be at most
@@ -456,11 +933,11 @@ class Gate:
         is what catches those."""
         ref = os.path.join(self.dir, "nll-kv-bf16-2048.txt")
         tail = ["--decode", "256"]
-        rc0, _ = self.nll(MODEL, 2048, "kv bf16 2048", ["--save", ref] + tail)
-        rc1, floor = self.nll(MODEL, 1024, "kv bf16 1024 (floor)", ["--cmp", ref] + tail)
+        rc0, _ = self.nll(MODEL, 2048, "kv bf16 2048", ["--save", ref] + tail, hold=MODEL)
+        rc1, floor = self.nll(MODEL, 1024, "kv bf16 1024 (floor)", ["--cmp", ref] + tail, hold=MODEL)
         for dt in KV_DTYPES:
             kv = {"TENYAK_KV_DTYPE": dt}
-            rc2, q = self.nll(MODEL, 2048, f"kv {dt} 2048", ["--cmp", ref] + tail, env=kv)
+            rc2, q = self.nll(MODEL, 2048, f"kv {dt} 2048", ["--cmp", ref] + tail, env=kv, hold=MODEL)
             if rc0 or rc1 or rc2 or not floor or not q:
                 self.check("correct", f"{dt} KV: NLL vs bf16 KV", False, f"rc={rc0}/{rc1}/{rc2}")
             else:
@@ -468,38 +945,43 @@ class Gate:
             plain_dir = os.path.join(self.dir, f"kv-{dt}-2x-plain")
             for name, env in DRAFTERS.items():
                 extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
-                rc, out, _ = self.multibench(f"kv {dt} 2x-{name}", SETS["2x"], {**env, **kv}, extra)
+                # one pass: exactness is judged on pass 1 and the tok/s is not used
+                rc, out, _ = self.multibench(f"kv {dt} 2x-{name}", SETS["2x"], {**env, **kv}, extra, hold=MODEL, repeat=1)
                 if name == "plain":
                     if rc != 0:
-                        self.check("correct", f"{dt} KV: multibench 2x plain", False, f"rc={rc}")
+                        self.check("correct", f"{dt} KV: multibench 2x plain", False, fail_detail(rc, out)[:110])
                         break
                     continue
                 n = len(SETS["2x"])
                 same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
-                acc = re.search(r"pass 2: .*accepted (\d+)", out)
                 self.check("correct", f"{dt} KV: {name} 2x == plain", rc == 0 and same,
-                           f"{n} streams identical, {acc.group(1) if acc else '?'} drafts accepted" if same
-                           else f"rc={rc}; " + "; ".join(re.findall(r"DIFFERS.*", out)[:2]))
+                           spec_detail(rc, out, n, same))
 
-    def multibench(self, key, files, env, extra, model=MODEL, bin_dir=T):
+    def multibench(self, key, files, env, extra, model=MODEL, bin_dir=T, hold="default", repeat=None):
+        """(rc, output, tok/s of the last pass: pass 2 of the default --repeat 2, or
+        None when that pass did not finish: a cold pass 1 is not the metric)"""
+        if repeat:
+            extra = extra + ["--repeat", str(repeat)]
         rc, out = self.run(f"multibench {key}", [f"{bin_dir}/multibench", model, "--prompts", ",".join(files), "--decode", "256"] + extra,
-                           env=env, real=True)
-        m = re.search(r"pass 2: .*= ([0-9.]+) tok/s total", out)
-        return rc, out, (float(m.group(1)) if m else None)
+                           env=env, real=True, hold=hold)
+        m = re.search(rf"^pass {repeat or 2}: .*= ([0-9.]+) tok/s total", out, re.M)
+        return rc, out, (float(m.group(1)) if m and rc == 0 else None)
 
-    def stage_exact(self, stage="exact", model=MODEL, prefix=""):
+    def stage_exact(self, stage="exact", model=MODEL, prefix="", hold=MODEL if EXACT_HELD[MODEL] else None):
         run = os.path.join(self.dir, f"{prefix}multi")
         _, sets, drafters = MODELS[prefix]
         for s, files in sets.items():
             plain_dir, ref = f"{run}/{s}-plain", f"{GATE_REF}/{prefix}multi-{s}"
             for name, env in drafters.items():
                 extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
-                rc, out, tps = self.multibench(f"{prefix}{s}-{name}", files, env, extra, model=model)
-                if tps is not None:
-                    self.metrics[f"{prefix}multi_{s}_{name}_tps"] = tps
+                rc, out, tps = self.multibench(f"{prefix}{s}-{name}", files, env, extra, model=model, hold=hold)
+                # a failed run (a cold load beside a holder, say) records no number, not no key
+                self.metrics[f"{prefix}multi_{s}_{name}_tps"] = tps
                 if name == "plain":
                     if rc != 0 or tps is None:
-                        self.check(stage, f"multibench {s} plain", False, f"rc={rc}")
+                        self.check(stage, f"multibench {s} plain", False, fail_detail(rc, out)[:110])
+                        for d in drafters:  # the drafters not run are not measured either
+                            self.metrics.setdefault(f"{prefix}multi_{s}_{d}_tps", None)
                         break
                     if self.args.update_baseline or not os.path.isdir(ref):
                         self.check(stage, f"plain {s} vs reference", True, "reference (re)recorded")
@@ -514,34 +996,52 @@ class Gate:
                     continue
                 n = len(files)
                 same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
-                acc = re.search(r"pass 2: .*accepted (\d+)", out)
-                self.check(stage, f"{name} {s} == plain", rc == 0 and same,
-                           f"{n} streams identical, {acc.group(1) if acc else '?'} drafts accepted" if same
-                           else f"rc={rc}; " + "; ".join(re.findall(r"DIFFERS.*", out)[:2]))
+                self.check(stage, f"{name} {s} == plain", rc == 0 and same, spec_detail(rc, out, n, same))
 
     # ---- inkling --------------------------------------------------------
     def stage_inkling(self):
-        self.stage_exact("inkling", INK_MODEL, "inkling_")
+        self.stage_exact("inkling", INK_MODEL, "inkling_", hold=None)  # no Inkling holder
 
     # ---- fp8 ------------------------------------------------------------
-    def nll(self, model, chunk, tag, extra, env=None):
+    def nll(self, model, chunk, tag, extra, env=None, hold="default"):
         rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
-                                               "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True)
+                                               "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
+                           hold=hold)
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
         return rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
 
+    def nll_kld(self, model, chunk, tag, extra, env=None, hold="default"):
+        """One nllcheck run read both ways: (rc, nll()'s tuple, (mean KLD, p99, captured mass)).
+
+        KLD is the truncated KL(p_ref || p_cand) over the reference's top-256
+        log-probabilities, every 8th position, with the candidate evaluated at the
+        reference's own indices; the captured mass is reported so the truncation
+        is visible."""
+        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
+                                               "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
+                           hold=hold)
+        m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
+        k = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
+        return (rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None,
+                (float(k.group(2)), float(k.group(3)), float(k.group(4))) if k else None)
+
     def stage_fp8(self):
-        self.expect("fp8", "storecheck", [f"{T}/storecheck", FP8_MODEL], r"storecheck: PASS",
-                    detail_re=r"^(FP8 n-gram rows: .*|storecheck: PASS)$", real=True)
+        # BF16's two runs first, under its holder: they emit no rows, so the rows
+        # keep their order (storecheck, NLL, KLD).  Each run serves both bars.
         # Quantisation moves the numerics, so the bar is bf16's own noise floor
         # (the same text prefilled in 1024- instead of 2048-token chunks): FP8
         # may lose at most 3 points of argmax agreement more than the floor,
         # and its mean-NLL shift may be at most twice the floor's (or 0.01).
         # Measured when this was set up: floor 92.7% / -0.0052, FP8 91.1% / -0.0066.
-        ref = os.path.join(self.dir, "nll-bf16-2048.txt")
-        rc0, _ = self.nll(MODEL, 2048, "bf16 2048", ["--save", ref])
-        rc1, floor = self.nll(MODEL, 1024, "bf16 1024 (floor)", ["--cmp", ref])
-        rc2, q = self.nll(FP8_MODEL, 2048, "fp8 2048", ["--cmp", ref])
+        ref, kref = os.path.join(self.dir, "nll-bf16-2048.txt"), os.path.join(self.dir, "kld-bf16-2048.txt")
+        rc0, _, _ = self.nll_kld(MODEL, 2048, "bf16 2048", ["--save", ref, "--kld-save", kref], hold=MODEL)
+        rc1, floor, kfloor = self.nll_kld(MODEL, 1024, "bf16 1024 (floor)", ["--cmp", ref, "--kld-cmp", kref], hold=MODEL)
+        # holder-free: its slice section is vacuous with every weight resident
+        self.expect("fp8", "storecheck", [f"{T}/storecheck", FP8_MODEL], r"storecheck: PASS",
+                    detail_re=r"^(FP8 n-gram rows: .*|storecheck: PASS)$", real=True)
+        # without a held `exact`, a holder would serve one nllcheck: not worth starting
+        held = FP8_MODEL if EXACT_HELD[FP8_MODEL] else None
+        rc2, q, kq = self.nll_kld(FP8_MODEL, 2048, "fp8 2048", ["--cmp", ref, "--kld-cmp", kref], hold=held)
         if rc0 or rc1 or rc2 or not floor or not q:
             self.check("fp8", "NLL vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")
         else:
@@ -550,15 +1050,11 @@ class Gate:
         # The distribution-level bar (#20).  Argmax agreement plus a mean-NLL shift is
         # coarse enough that known-bad builds pass it -- half-range-clipped FP8 and
         # block-scaleless NVFP4 both do -- so KLD is the sharper gate for anything lossy.
-        kref = os.path.join(self.dir, "kld-bf16-2048.txt")
-        rk0, _ = self.kld(MODEL, 2048, "bf16 2048 ref", ["--kld-save", kref])
-        rk1, kfloor = self.kld(MODEL, 1024, "bf16 1024 (floor)", ["--kld-cmp", kref])
-        rk2, kq = self.kld(FP8_MODEL, 2048, "fp8 2048", ["--kld-cmp", kref])
-        if rk0 or rk1 or rk2 or not kfloor or not kq:
-            self.check("fp8", "KLD vs bf16", False, f"rc={rk0}/{rk1}/{rk2}")
+        if rc0 or rc1 or rc2 or not kfloor or not kq:
+            self.check("fp8", "KLD vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")
         else:
             self.kld_bound("fp8", "KLD vs bf16", kfloor, kq)
-        self.stage_exact("fp8", FP8_MODEL, "fp8_")
+        self.stage_exact("fp8", FP8_MODEL, "fp8_", hold=held)
 
     # ---- perf -----------------------------------------------------------
     def ctxbench(self, bin_dir, length, chunk, tag, model=MODEL):
@@ -587,7 +1083,9 @@ class Gate:
         res.append(float(rs.group(1)) if rs else None)
         # warm: the holder keeps the weights; a new engine maps them
         log = open(os.path.join(self.dir, "logs", f"holder-{tag}.log"), "w")
-        h = subprocess.Popen([f"{bin_dir}/tenyak-hold", model], cwd=ROOT, env=self.env, stdout=log, stderr=subprocess.STDOUT)
+        h = subprocess.Popen([f"{bin_dir}/tenyak-hold", model], cwd=ROOT, env=self.env, stdout=log, stderr=subprocess.STDOUT,
+                             preexec_fn=_pdeathsig(os.getpid()))
+        self.holders.extra.add(h)
         try:
             deadline = time.time() + 300
             while time.time() < deadline and h.poll() is None:
@@ -613,6 +1111,8 @@ class Gate:
                 h.wait(60)
             except subprocess.TimeoutExpired:
                 h.kill()
+                h.wait()
+            self.holders.extra.discard(h)
             log.close()
         return res
 
@@ -647,7 +1147,7 @@ class Gate:
             m = re.match(r"(fp8_|inkling_)?multi_(\w+?)_(\w+)_tps", k)
             model, sets, drafters = MODELS[m.group(1) or ""] if m else (None, {}, {})
             if m and m.group(2) in sets and m.group(3) in drafters:
-                _, _, got[k] = self.multibench(f"{m.group(1) or ''}{m.group(2)}-{m.group(3)} {tag}", sets[m.group(2)],
+                rc, _, got[k] = self.multibench(f"{m.group(1) or ''}{m.group(2)}-{m.group(3)} {tag}", sets[m.group(2)],
                                                drafters[m.group(3)], [], model=model, bin_dir=bin_dir)
         return {k: v for k, v in got.items() if which is None or k in which}
 
@@ -765,16 +1265,44 @@ class Gate:
             for p in sorted(set(missing)):
                 print("  ", p)
             sys.exit(2)
+        # A holder the gate did not start would turn its cold starts warm (and a
+        # second 68 GiB does not fit).  A cpu-only run touches no GPU: no check.
+        models = [MODEL, FP8_MODEL, INK_MODEL] if set(self.stages) & REAL_STAGES else []
+        models += TINY_MODELS if "fast" in self.stages else []
+        for m in models:
+            if pid := holder_pid(m):
+                print(f"gate: a weight holder (pid {pid}) is already running for {m} ({manifest_path(m)}); "
+                      "stop it first — the gate never reuses or kills a holder it did not start")
+                sys.exit(2)
         print(f"gate: {head[:9]}{' + uncommitted changes' if dirty else ''}, stages {' '.join(self.stages)}; logs {self.dir}")
         t0 = time.time()
+        # SIGINT already raises KeyboardInterrupt; these unwind the same way, so the
+        # running step is killed.  An ignored signal (nohup) stays ignored.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                signal.signal(sig, lambda s, f: sys.exit(128 + s))
         if not a.no_build:
+            self.cur_stage = "build"
             rc, out = self.run("build", ["cargo", "build", "--release", "--workspace"], timeout=3600)
             self.check("build", "cargo build --release", rc == 0, "ok" if rc == 0 else out.strip().splitlines()[-1][:110])
             if rc != 0:
                 return self.finish(head, dirty, t0)
-        for s in self.stages:
-            print(f"== {s}", flush=True)
-            getattr(self, f"stage_{s}")()
+        atexit.register(self.holders.stop_all)
+        try:
+            for i, s in enumerate(self.stages):
+                if s == "cpu" and self.cpu_done:
+                    continue
+                self.cur_stage, self.stage_at = s, i
+                if s != "fast" or a.lanes == 1:  # stage_fast names its lanes itself
+                    print(f"== {s}", flush=True)
+                t = time.time()
+                getattr(self, f"stage_{s}")()
+                if (s, (self.stages[i + 1:] or [None])[0]) not in KEEP_HOLDER:
+                    self.holders.stop()
+                label = "fast+cpu" if s == "fast" and self.cpu_done else s
+                self.stage_wall[label] = self.stage_wall.get(label, 0) + time.time() - t
+        finally:
+            self.holders.stop_all()
         if a.update_baseline or a.merge_baseline:
             self.write_baseline(head, dirty, merge=a.merge_baseline)
         return self.finish(head, dirty, t0)
@@ -810,8 +1338,25 @@ class Gate:
             f.write("\n")
         print(f"baseline written: {BASELINE} ({len(metrics)} metrics)")
 
+    def time_report(self, t0):
+        walls = ", ".join(f"{k} {v / 60:.1f} min" for k, v in self.stage_wall.items())
+        lines = ["", "## time", f"total {(time.time() - t0) / 60:.1f} min; per stage: {walls}"]
+        if self.holders.starts:
+            by_tag = {}
+            for tag, secs in self.holders.starts:
+                by_tag.setdefault(tag, []).append(f"{secs:.1f} s")
+            lines.append("holders: " + ", ".join(f"{t} started {len(v)}x ({', '.join(v)})" for t, v in by_tag.items()))
+        lines += ["",
+                 "| # | start | stage | step | lane | holder | s | rc | min avail |", "|---|---|---|---|---|---|---|---|---|"]
+        for i, x in enumerate(sorted(self.steps, key=lambda x: x["start"]), 1):
+            avail = "" if x["min_avail"] is None else f"{x['min_avail']} GiB"
+            lines.append(f"| {i} | {x['start']:.1f} | {x['stage']} | {x['name']} | {x['lane']} | {x['hold']} | "
+                         f"{x['secs']:.1f} | {x['rc']} | {avail} |")
+        return lines
+
     def finish(self, head, dirty, t0):
-        ok = all(c[2] for c in self.checks)
+        # a held step whose rows do not look at rc must still fail the run
+        ok = all(c[2] for c in self.checks) and not self.holder_failed
         lines = [f"# gate {'PASS' if ok else 'FAIL'}: {head[:9]}{' (dirty tree)' if dirty else ''}",
                  f"{datetime.datetime.now().isoformat(timespec='seconds')}, {(time.time() - t0) / 60:.1f} min, "
                  f"stages: {' '.join(self.stages)}", "", "| stage | check | result | detail |", "|---|---|---|---|"]
@@ -824,10 +1369,16 @@ class Gate:
                              f"{'' if tol is None else f'{tol}%'} | {st} | {note} |")
         elif self.metrics:
             lines += ["", "| metric | value |", "|---|---|"] + [f"| {k} | {v} |" for k, v in sorted(self.metrics.items())]
+        if self.holder_failed:
+            lines += ["", "## holder failures"] + [f"- {step}: {why}" for step, why in self.holder_failed]
+        lines += self.time_report(t0)
         report = "\n".join(lines) + "\n"
         open(os.path.join(self.dir, "report.md"), "w").write(report)
-        json.dump({"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics},
-                  open(os.path.join(self.dir, "report.json"), "w"), indent=1)
+        data = {"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics,
+                "steps": self.steps, "stage_wall": self.stage_wall}
+        if self.holder_failed:
+            data["holder_failed"] = self.holder_failed
+        json.dump(data, open(os.path.join(self.dir, "report.json"), "w"), indent=1)
         print("\n" + report)
         if not dirty and set(STAGES) - set(OPTIONAL) <= set(self.stages):
             subprocess.run(["git", "notes", "--ref=gate", "add", "-f", "-F", os.path.join(self.dir, "report.md"), head],
@@ -846,12 +1397,16 @@ def main():
     ap.add_argument("--allow-drift", action="store_true", help="plain output may differ from the saved reference")
     ap.add_argument("--base", help="commit to A/B a suspect metric against (default: the baseline's commit)")
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--lanes", type=int, default=3,
+                    help="parallel GPU lanes for the tiny `fast` checks (1: everything serial)")
     ap.add_argument("--metrics", help="perf: measure only these (comma-separated names from bench/baseline.json)")
     ap.add_argument("--baseline-file", help="compare against this file instead of bench/baseline.json")
     args = ap.parse_args()
     bad = [s for s in args.stages if s not in STAGES]
     if bad:
         ap.error(f"unknown stage {bad}; stages are {' '.join(STAGES)}")
+    if args.lanes < 1:
+        ap.error("--lanes must be at least 1")
     needs_gpu = not (args.stages and set(args.stages) <= CPU_ONLY_STAGES)
     # one exclusive lease for the whole gate: nothing interleaves with a timing,
     # and the cold-start eviction happens while we hold it (CPU-only stages need none)
