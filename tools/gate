@@ -79,6 +79,7 @@ passed.
 
 import argparse
 import atexit
+import concurrent.futures
 import ctypes
 import datetime
 import json
@@ -147,6 +148,16 @@ EXACT_HELD = {MODEL: False, FP8_MODEL: True}
 KEEP_HOLDER = {("correct", "exact"), ("correct", "fp8"), ("exact", "fp8")}
 REAL_STAGES = {"correct", "exact", "fp8", "inkling", "perf"}
 TINY_MODELS = ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp", "tools/oracle/tiny-model"]
+
+# with --lanes > 1 the tiny `fast` checks start longest first (seconds, measured);
+# the rest follow in report order
+FAST_PRIO = {"serve_e2e tiny": 51, "kvpoolcheck tiny, nvfp4 KV": 20, "nvfp4test": 11, "kvpoolcheck tiny, fp8 KV": 10,
+             "schedcheck tiny MTP": 7.5, "schedcheck tiny MTP, nvfp4 KV": 7.4, "schedcheck tiny MTP, fp8 KV": 7.1,
+             "prefixcheck tiny faults": 7.1, "kvpoolcheck tiny": 5.8, "schedcheck tiny invariants": 4.6,
+             "prefixcheck tiny pooled KV": 3.7, "prefixcheck tiny pooled, fp8 KV": 3.7,
+             "prefixcheck tiny pooled, nvfp4 KV": 3.7, "prefixcheck tiny": 3.2, "moefp8check": 2.8, "schedcheck tiny": 1.8}
+# serve_e2e asserts wall-clock limits: set this if they flake beside the other lanes
+SERVE_E2E_SOLO = False
 
 # data every stage needs, and where it comes from
 NEEDS = {
@@ -403,6 +414,7 @@ class Gate:
         self.t0 = time.time()
         self.live = set()  # pids (= process groups) of running children
         self.aborting = False
+        self.cpu_done = False  # `cpu` already ran in a lane beside `fast`
         self.tls = threading.local()  # .rows: a run_items buffer, or None
         self.holder_failed = []  # (step, why)
         self.holders = Holders(self)
@@ -510,10 +522,15 @@ class Gate:
             (self.checks if rows is None else rows).append((stage, name, bool(ok), detail))
             print(f"  {'PASS' if ok else 'FAIL'}  {name:<34} {detail}", flush=True)
 
-    def run_items(self, items, order=None):
-        """Run `items`, (stage, label, fn) in the report's order, in `order` (a
-        permutation of their indices); their rows are reported in the items'
-        order.  An exception inside an item is a FAIL row named `label`."""
+    def run_items(self, items, order=None, lanes=1, first=(), cpu=(), solo=None):
+        """Run `items`, (stage, label, fn) in the report's order, whose rows are
+        reported in that order however they were run.  An exception inside an
+        item is a FAIL row named `label`.
+
+        The indices in `first` run serially before anything else.  lanes == 1:
+        the rest run serially, in `order` (a permutation of the indices).
+        lanes > 1: on `lanes` workers, highest FAST_PRIO first, those in `cpu` on
+        one more worker, and `solo` before the others (beside `cpu` only)."""
         buffers = {}
 
         def item(i):
@@ -526,8 +543,31 @@ class Gate:
             finally:
                 buffers[i], self.tls.rows = self.tls.rows, None
 
-        for i in range(len(items)) if order is None else order:
+        for i in first:
             item(i)
+        rest = [i for i in (range(len(items)) if order is None else order) if i not in first]
+        if lanes == 1:
+            for i in rest:
+                item(i)
+        else:
+            gpu = sorted((i for i in rest if i not in cpu), key=lambda i: -FAST_PRIO.get(items[i][1], 0))
+            pool = concurrent.futures.ThreadPoolExecutor
+            gpu_ex, cpu_ex = pool(lanes, thread_name_prefix="gpu"), pool(1, thread_name_prefix="cpu")
+            try:
+                futures = [cpu_ex.submit(item, i) for i in cpu]
+                if solo is not None:
+                    gpu_ex.submit(item, solo).result()
+                    gpu.remove(solo)
+                futures += [gpu_ex.submit(item, i) for i in gpu]
+                concurrent.futures.wait(futures)
+                for f in futures:
+                    f.result()  # an item's own errors are rows; this surfaces the gate's
+            except BaseException:
+                self.abort()
+                raise
+            finally:
+                for ex in (gpu_ex, cpu_ex):
+                    ex.shutdown(wait=True, cancel_futures=True)
         self.checks.extend(row for i in range(len(items)) for row in buffers.get(i, []))
 
     def expect(self, stage, name, cmd, pattern, env=None, real=False, detail_re=None, hold="default"):
@@ -581,92 +621,145 @@ class Gate:
         self.check(stage, name, ok, detail[:110])
 
     # ---- stages ---------------------------------------------------------
-    def stage_fast(self):
+    def tiny_items(self):
+        """`fast`'s GPU checks on the tiny models, in report order."""
         tiny, mtp = "tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp"
+        goldens = ["tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"]
         L3 = {"TENYAK_MAX_LAYERS": "3"}
-        self.expect("fast", "opstest", [f"{T}/opstest"], r"^\d+ checks, 0 failed")
-        self.expect("fast", "pletest", [f"{T}/pletest"], r"all PLE checks passed")
-        self.expect("fast", "stagecheck", [f"{T}/stagecheck", tiny, "tools/oracle/goldens/tiny-bf16"], r"stage checks passed")
-        self.expect("fast", "batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
-        self.expect("fast", "schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
-        rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env=L3)
-        fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
-        known = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
-        self.check("fast", "decodecheck", fails == known,
-                   "exactly the 3 known failures" if fails == known else f"failures {fails}")
-        self.expect("fast", "forwardcheck tiny", [f"{T}/forwardcheck", tiny, "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"],
-                    r"^\d+ checks, all passed")
-        self.expect("fast", "mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp"], r"^\d+ checks, all passed")
-        self.expect("fast", "schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
-        self.expect("fast", "schedcheck tiny invariants", [f"{T}/schedcheck", mtp, "--invariants"],
-                    r"^invariants: seed 0x[0-9a-f]+, [1-9]\d* events, [1-9]\d* steps, [1-9]\d* invariant checks, 0 violations\nschedcheck: PASS$",
-                    detail_re=r"^(invariants: seed .*, 0 violations)$")
-        self.expect("fast", "prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
-                    detail_re=r"^(\d+ hits checked against cold references)$")
-        self.expect("fast", "prefixcheck tiny faults", [f"{T}/prefixcheck", mtp, "--faults"],
-                    r"^prefixcheck: PASS$", detail_re=r"^(faults: .*)$")
-        self.expect("fast", "storecheck slice fault", [f"{T}/storecheck", "--slice-fault"],
-                    r"^storecheck: PASS$", env={"TENYAK_HOLD": "0", "TENYAK_SLICED": "1"},
-                    detail_re=r"^(slice fault: .*)$")
-        self.expect("fast", "forkcheck tiny", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
-                    detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
-        self.expect("fast", "kvpoolcheck tiny", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed",
-                    detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
-        self.expect("fast", "prefixcheck tiny pooled KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
-                    env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
-        self.expect("fast", "forkcheck tiny pooled KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
-                    env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
-        self.expect("fast", "logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", "refdata/tiny-tokenizer",
-                    "--golden", "tools/oracle/goldens/tiny-bf16"], r"logprobcheck: PASS",
-                    detail_re=r"^ok   (MTP k=3: .*)$")
-        self.expect("fast", "serve_e2e tiny", ["python3", "tools/serve_e2e.py", "--tiny", "--server", f"{T}/tenyak-serve"],
-                    r"^serve_e2e: PASS$", detail_re=r"^ok   (promtool check metrics|/metrics parses strictly)")
-        self.expect("fast", "nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
-        self.expect("fast", "forwardcheck tiny per-expert", [f"{T}/forwardcheck", "tools/oracle/tiny-model",
-                    "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"], r"^\d+ checks, all passed")
-        self.expect("fast", "moefp8check", [f"{T}/moefp8check", "--bench", "0"], r"moefp8check: PASS",
-                    detail_re=r"^moefp8check: PASS$")
+        items = []
+
+        def check(name, cmd, pattern, **kw):
+            items.append(("fast", name, lambda: self.expect("fast", name, cmd, pattern, **kw)))
+
+        check("opstest", [f"{T}/opstest"], r"^\d+ checks, 0 failed")
+        check("pletest", [f"{T}/pletest"], r"all PLE checks passed")
+        check("stagecheck", [f"{T}/stagecheck", tiny, "tools/oracle/goldens/tiny-bf16"], r"stage checks passed")
+        check("batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
+        check("schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
+
+        def decodecheck():
+            rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env=L3)
+            fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
+            known = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
+            self.check("fast", "decodecheck", fails == known,
+                       "exactly the 3 known failures" if fails == known else f"failures {fails}")
+
+        items.append(("fast", "decodecheck", decodecheck))
+        # forwardcheck / mtpcheck write and read back a scratch directory: one each,
+        # so two of them can run at once
+        check("forwardcheck tiny", [f"{T}/forwardcheck", tiny, *goldens,
+                                    os.path.join(self.dir, "forwardcheck-inject-tiny")], r"^\d+ checks, all passed")
+        check("mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp",
+                                os.path.join(self.dir, "mtpcheck-inject-tiny")], r"^\d+ checks, all passed")
+        check("schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
+        check("schedcheck tiny invariants", [f"{T}/schedcheck", mtp, "--invariants"],
+              r"^invariants: seed 0x[0-9a-f]+, [1-9]\d* events, [1-9]\d* steps, [1-9]\d* invariant checks, 0 violations\nschedcheck: PASS$",
+              detail_re=r"^(invariants: seed .*, 0 violations)$")
+        check("prefixcheck tiny", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+              detail_re=r"^(\d+ hits checked against cold references)$")
+        check("prefixcheck tiny faults", [f"{T}/prefixcheck", mtp, "--faults"],
+              r"^prefixcheck: PASS$", detail_re=r"^(faults: .*)$")
+        check("storecheck slice fault", [f"{T}/storecheck", "--slice-fault"],
+              r"^storecheck: PASS$", env={"TENYAK_HOLD": "0", "TENYAK_SLICED": "1"},
+              detail_re=r"^(slice fault: .*)$")
+        check("forkcheck tiny", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
+              detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+        check("kvpoolcheck tiny", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed",
+              detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
+        check("prefixcheck tiny pooled KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+              env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
+        check("forkcheck tiny pooled KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
+              env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+        check("logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", "refdata/tiny-tokenizer",
+                                    "--golden", "tools/oracle/goldens/tiny-bf16"], r"logprobcheck: PASS",
+              detail_re=r"^ok   (MTP k=3: .*)$")
+        check("serve_e2e tiny", ["python3", "tools/serve_e2e.py", "--tiny", "--server", f"{T}/tenyak-serve"],
+              r"^serve_e2e: PASS$", detail_re=r"^ok   (promtool check metrics|/metrics parses strictly)")
+        check("nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
+        check("forwardcheck tiny per-expert", [f"{T}/forwardcheck", "tools/oracle/tiny-model", *goldens,
+                                               os.path.join(self.dir, "forwardcheck-inject-tiny-per-expert")],
+              r"^\d+ checks, all passed")
+        check("moefp8check", [f"{T}/moefp8check", "--bench", "0"], r"moefp8check: PASS",
+              detail_re=r"^moefp8check: PASS$")
         # quantised KV (--kv-cache-dtype): the kernels against a host transcription and a bf16
         # cache of the dequantised values; the tiny suite's state plumbing under each format
-        self.expect("fast", "kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
+        check("kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
         for dt in KV_DTYPES:
             kv = {"TENYAK_KV_DTYPE": dt}
-            self.expect("fast", f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
-            self.expect("fast", f"prefixcheck tiny pooled, {dt} KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
-                        env={**kv, "TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
-            self.expect("fast", f"forkcheck tiny, {dt} KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS", env=kv,
-                        detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
-            self.expect("fast", f"kvpoolcheck tiny, {dt} KV", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed", env=kv,
-                        detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
-        rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
-        warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
-        self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
-                   else f"rc={rc}, {warns} warnings/errors")
+            check(f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
+            check(f"prefixcheck tiny pooled, {dt} KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
+                  env={**kv, "TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
+            check(f"forkcheck tiny, {dt} KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS", env=kv,
+                  detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
+            check(f"kvpoolcheck tiny, {dt} KV", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed", env=kv,
+                  detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
+        return items
+
+    def cargo_items(self):
+        def clippy():
+            rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
+            warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
+            self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
+                       else f"rc={rc}, {warns} warnings/errors")
+
+        items = [("fast", "clippy warning-free", clippy)]
+
+        def test(name, cmd, **kw):
+            items.append(("fast", name, lambda: self.cargo_test("fast", name, cmd, **kw)))
+
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model"]
-        self.cargo_test("fast", "unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=98)
-        self.cargo_test("fast", "sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
+        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=98)
+        test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
         # --nocapture ensures crosscheck's `skipping: no vocabulary` eprintln is never hidden by libtest
-        self.cargo_test("fast", "tokenizer crosscheck",
-                        ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer", "--test", "crosscheck", "--", "--nocapture"],
-                        min_passed=7, forbid="skipping: no vocabulary")
+        test("tokenizer crosscheck",
+             ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer", "--test", "crosscheck", "--", "--nocapture"],
+             min_passed=7, forbid="skipping: no vocabulary")
         # both current doc examples are `no_run` compile-checks, reported as `passed` by rustdoc
-        self.cargo_test("fast", "doc tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--doc"], min_passed=2)
+        test("doc tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--doc"], min_passed=2)
+        return items
+
+    def cpu_items(self):
+        w = "refdata/imgproc-work"
+        items = []
+
+        def check(name, cmd, pattern, **kw):
+            items.append(("cpu", name, lambda: self.expect("cpu", name, cmd, pattern, **kw)))
+
+        check("imgproccheck", [f"{T}/imgproccheck", f"{w}/ref", "--oracle-golden", f"{w}/oracle_golden.pv.f32",
+                               "--oracle-grid", f"{w}/oracle_golden.grid.i64", "--oracle-manifest",
+                               "refdata/oracle/vision/manifest.json", "--neg-control"],
+              r"RESULT: PASS", detail_re=r"^(\d+ checks.*|RESULT: PASS)$")
+        check("jpegcheck", [f"{T}/jpegcheck", "refdata/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
+              detail_re=r"\d+ files: \d+ identical to PIL")
+        # capped: a runaway allocation fails the check instead of OOM-killing the box
+        check("decoder fuzz", ["bash", "-c", f"ulimit -v 8000000; exec {T}/jpegcheck refdata/jpeg --fuzz 200"],
+              r"fuzz: .* 0 panics")
+        check("videoproccheck", [f"{T}/videoproccheck", MODEL, "refdata/video"], r"videoproccheck: PASS",
+              detail_re=r"videoproccheck: \d+ cases.*")
+        check("grammarcheck", [f"{T}/grammarcheck", MODEL], r"grammarcheck: PASS",
+              detail_re=r"^(all cases: .*?);")
+        return items
+
+    def stage_fast(self):
+        gpu, cargo, lanes = self.tiny_items(), self.cargo_items(), self.args.lanes
+        items = gpu + cargo
+        if lanes == 1:
+            return self.run_items(items)
+        # `cpu` gets a lane of its own when it is the next stage
+        at = self.stages.index("fast")
+        merge = self.stages[at + 1:at + 2] == ["cpu"]
+        if merge:
+            items += self.cpu_items()
+        print(f"== {'fast + cpu (parallel, ' if merge else 'fast ('}{lanes} GPU lanes)", flush=True)
+        solo = next(i for i, x in enumerate(items) if x[1] == "serve_e2e tiny") if SERVE_E2E_SOLO else None
+        # cargo first: a stale tree must not compile beside serve_e2e's timing asserts
+        self.run_items(items, lanes=lanes, first=range(len(gpu), len(gpu) + len(cargo)),
+                       cpu=range(len(gpu) + len(cargo), len(items)), solo=solo)
+        self.cpu_done = merge
 
     def stage_cpu(self):
-        w = "refdata/imgproc-work"
-        self.expect("cpu", "imgproccheck", [f"{T}/imgproccheck", f"{w}/ref", "--oracle-golden", f"{w}/oracle_golden.pv.f32",
-                                            "--oracle-grid", f"{w}/oracle_golden.grid.i64", "--oracle-manifest",
-                                            "refdata/oracle/vision/manifest.json", "--neg-control"],
-                    r"RESULT: PASS", detail_re=r"^(\d+ checks.*|RESULT: PASS)$")
-        self.expect("cpu", "jpegcheck", [f"{T}/jpegcheck", "refdata/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
-                    detail_re=r"\d+ files: \d+ identical to PIL")
-        # capped: a runaway allocation fails the check instead of OOM-killing the box
-        self.expect("cpu", "decoder fuzz", ["bash", "-c", f"ulimit -v 8000000; exec {T}/jpegcheck refdata/jpeg --fuzz 200"],
-                    r"fuzz: .* 0 panics")
-        self.expect("cpu", "videoproccheck", [f"{T}/videoproccheck", MODEL, "refdata/video"], r"videoproccheck: PASS",
-                    detail_re=r"videoproccheck: \d+ cases.*")
-        self.expect("cpu", "grammarcheck", [f"{T}/grammarcheck", MODEL], r"grammarcheck: PASS",
-                    detail_re=r"^(all cases: .*?);")
+        if not self.cpu_done:
+            self.run_items(self.cpu_items())
 
     def stage_correct(self):
         M = MODEL
@@ -1165,13 +1258,17 @@ class Gate:
         atexit.register(self.holders.stop_all)
         try:
             for i, s in enumerate(self.stages):
+                if s == "cpu" and self.cpu_done:
+                    continue
                 self.cur_stage = s
-                print(f"== {s}", flush=True)
+                if s != "fast" or a.lanes == 1:  # stage_fast names its lanes itself
+                    print(f"== {s}", flush=True)
                 t = time.time()
                 getattr(self, f"stage_{s}")()
                 if (s, (self.stages[i + 1:] or [None])[0]) not in KEEP_HOLDER:
                     self.holders.stop()
-                self.stage_wall[s] = self.stage_wall.get(s, 0) + time.time() - t
+                label = "fast+cpu" if s == "fast" and self.cpu_done else s
+                self.stage_wall[label] = self.stage_wall.get(label, 0) + time.time() - t
         finally:
             self.holders.stop_all()
         if a.update_baseline or a.merge_baseline:
@@ -1268,12 +1365,16 @@ def main():
     ap.add_argument("--allow-drift", action="store_true", help="plain output may differ from the saved reference")
     ap.add_argument("--base", help="commit to A/B a suspect metric against (default: the baseline's commit)")
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--lanes", type=int, default=3,
+                    help="parallel GPU lanes for the tiny `fast` checks (1: everything serial)")
     ap.add_argument("--metrics", help="perf: measure only these (comma-separated names from bench/baseline.json)")
     ap.add_argument("--baseline-file", help="compare against this file instead of bench/baseline.json")
     args = ap.parse_args()
     bad = [s for s in args.stages if s not in STAGES]
     if bad:
         ap.error(f"unknown stage {bad}; stages are {' '.join(STAGES)}")
+    if args.lanes < 1:
+        ap.error("--lanes must be at least 1")
     needs_gpu = not (args.stages and set(args.stages) <= CPU_ONLY_STAGES)
     # one exclusive lease for the whole gate: nothing interleaves with a timing,
     # and the cold-start eviction happens while we hold it (CPU-only stages need none)
