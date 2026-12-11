@@ -36,6 +36,8 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Merge same-input GEMVs / fuse small kernels further | **rejected** (analysis): under PDL they are already hidden | — |
 | Rewrite GDN recurrent decode kernel (FLA-style) | **rejected** (analysis): ≤ 1.4 ms available; recurrence hidden under PDL | — |
 | Persistent decode megakernel | **open**: not pursued; decode is at 1.13× its floor | — |
+| Qwen4 FP8 decode growth with context: single-block `k_qsa_select`, indexer scoring | **open**: 8k → 512k adds 7.5 ms/token, 92% of it select (0.25 → 4.98 ms) and scoring (0.27 → 2.37) | #66, #33 |
+| Inkling decode at 1.44× its 23.6 ms floor | **open**: expert GEMVs at 70% of bandwidth (+3.4 ms), 96 single-block `k_attn_res` 3.2 ms, ~20 small kernels ~3 ms; KV is not the gap | #66 |
 | MTP head KV holds its own draft rows at depth ≥ 2 (vLLM rebuilds them) | **open**: negligible at measured scale; unmeasured since k=2 | — |
 | L2 prefetch / persistence of weights | **rejected**: slower in every form; `createpolicy` faults on sm_121 | b7e7e0d |
 | Exact `lm_head` pruning for the trunk | **rejected** (analysis): bounds looser than the logit margins | — |
@@ -51,6 +53,8 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | …the same under memory pressure (8 × 128k) | **rejected**: page cache still +3.3%: a free hot-row cache (~22% hits) | — |
 | Prefetch rows for draft tokens | **rejected**: −3.7% (~144 syscalls to hide a 0.154 ms gather) | f93ebc9 |
 | Wider gather fan-out (rows/8) | **rejected**: −2.5% decode when warm; default stays rows/64 | — |
+| Scheduler readahead of each prompt's next chunk | **adopted**: cold-table first token 28.0 → 17.3 s at 64k, 50.1 → 31.9 s at 128k (warm: 12.5, 26.3 s) | #67 |
+| Background prewarm of the whole table | **open**: readahead leaves 3.2 s at 8k, 4.8 s at 64k (first chunk), and decoding new text with the table cold costs +1.4 ms/token; the 20 GB FP8 table reads in 2.3 s on 16 threads | #67 |
 
 ## Prefill
 
@@ -75,6 +79,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | W8A8 FP8 MMA for MoE prefill | **rejected**: no ceiling to raise, the MoE runs at 15–33 of 103 TFLOP/s | #23 |
 | Widen FP8 decode GEMV loads | **rejected**: FP8 already 207–224 GB/s; ≤ 0.26–0.55 ms/token for losing bitwise identity | #22 |
 | Remaining prefill kernel headroom: MoE tile (true BM=64 needs a templated `TP_BM`), HC, combine, GDN prepass | **open**: ~1.45× above the GEMM roofs; estimated 15–70 ms per 8192-row chunk each | #29 |
+| Sector-aware expert staging (FP8 MoE; Inkling NVFP4/MXFP8 block scales) | **rejected** (measured): loads are sector-exact; DRAM traffic 1.00–1.05× the bytes needed (FP8 gate/up 1.16×, from re-read activations: ≤ 2.5% of prefill); memory throughput 30–50% | #67 |
 | Fused hyper-connection prefill (2 kernels per mix) | **adopted**: 218 → 91 ms per 4096-row call | 3d1cc96 |
 | `hc_post` fused into the next down projection | **rejected**: 4.44 vs 2.70 + 1.92 ms, no end-to-end gain | fccb1fe |
 | HC tile sweep (BMX, stages) | **rejected**: defaults best (3.81 ms vs 3.96–4.82) | — |
@@ -131,6 +136,12 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Quantised indexer pooled keys | **open**: 3% more tokens; changes selections | — |
 | GDN state in bf16 | **open**: halves 61.6 MiB/stream; a numerics change | — |
 | Prefix snapshot-pool fairness; live-end resume from a busy slot | **open** | #59 |
+
+## Serving
+
+| idea | outcome | pointer |
+|---|---|---|
+| Cache the token ids of chat segments | **adopted**: encoding a 64k-token history 20 ms → 0.75 ms on the next turn | #67 |
 | Overlap engine construction with first cold reads | **open**: cold 2k first forward 7.8 s vs 6.3 s read floor | — |
 
 ## Corrections to earlier claims
@@ -148,6 +159,9 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | "The 4th MTP draft is never accepted" | under-powered sample; the `1207` head gains to k=3–4 on code |
 | Decode floor ~33 ms at 1790 launches | measured 31.9 ms at 8k, ~1350 launches |
 | `refdata/prompts/prompt-16k.txt` is prose | it is 16,384 token ids, one per line |
+| FP8 halves the MoE prefill time | ncu at T = 4096: gate/up 5.84 → 3.81 ms, down 3.42 → 2.40 ms (about −33%, base clock) |
+| No `ncu`: perf counters need root | they work unprivileged (`RmProfilingAdminOnly: 0`); GB10 has no `dram__*` metrics |
+| Next-turn TTFT 0.21 s at 64k | engine only (`prefixbench` submits ids); a server also encodes the history: 20 ms before the segment cache |
 
 ## Quality gates and their limits
 

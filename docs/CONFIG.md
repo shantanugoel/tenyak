@@ -189,6 +189,9 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_QSA_SELFCHECK=N` | off | indexer selections vs the reference scorer (differing rows get an fp64 exact top-k) |
 | `TENYAK_QSA_TC_SELFCHECK=N` | off | TC attention, compacted vs uncompacted |
 | `TENYAK_QSA_ATTN_SELFCHECK=N` | off | TC attention vs the FMA `k_qsa_attn` |
+| `TENYAK_QSA_SELECT=bsearch` | radix | the 32-pass threshold search the radix top-k select replaced (same groups) |
+| `TENYAK_QSA_SCORE_GPB` | 64 | fewest groups per block in the tensor-core scorer |
+| `TENYAK_QSA_TIMING=1` | off | cudaEvent split of the indexer into pool, score and select; it synchronises, so at decode it needs `TENYAK_GRAPH_MAX_T=0` |
 | `TENYAK_MROPE=0` | on | plain positions for image rows (measures M-RoPE's effect) |
 | `TENYAK_MROPE_POOL=1`, `TENYAK_MROPE_TRACE=1` | off | start the image rotary pool at one row (exercises growth); log where image rows land |
 | `TENYAK_TOKCACHE_CHECK=1` | off | encode every chat segment again and compare with the token cache; a difference logs `token cache MISMATCH` and uses the fresh ids |
