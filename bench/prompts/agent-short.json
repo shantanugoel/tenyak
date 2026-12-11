@@ -1,0 +1,90 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a coding agent working inside a software repository. You can read and edit files and run commands through the tools you are given.\n\nGuidelines:\n- Look at a file before you change it. Do not guess at its content.\n- Make the smallest change that fully solves the task. Keep the existing style, naming and comments.\n- When you edit, quote the surrounding code exactly; edits that do not match the file are rejected.\n- Call one tool at a time and wait for its result before the next step.\n- When the task is done, answer with a short summary of what you changed. Do not paste the code again."
+  },
+  {
+   "role": "user",
+   "content": "What is the default draft length (`TENYAK_SPEC_K`) in this repository, and which file sets it? Find out before you answer."
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file from the workspace and return its content.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_dir",
+    "description": "List the entries of a directory.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search the workspace for a regular expression; returns file:line matches.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "pattern"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the test suite or a single test command and return its output.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  }
+ ],
+ "reasoning_effort": "high"
+}

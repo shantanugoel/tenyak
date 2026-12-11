@@ -58,3 +58,37 @@ tools/coldboot 2048 "0 1 2"
 ```
 
 [`docs/DEVELOPING.md`](../DEVELOPING.md) has more benchmark and check commands.
+
+## Agent-turn prompts
+
+`bench/prompts/agent-*.json` (+ `.ids`) are the history of a coding agent just
+before its next assistant turn, as `tenyak-tokenize chat` renders it for
+Qwen4: a system prompt, a tool list, an earlier `read_file` call with its
+result, and the user's request. They exist because the chat sets (`write`,
+`code`, ...) are prose: an agent turn is mostly a tool call that *quotes a
+file back*, wrapped in control tokens (`</think>`, `<tool_call>`,
+`</tool_call>`, `<|im_end|>`), which is what the drafters and prompt lookup
+([`research/README.md`](../research/README.md)) are measured on. The files
+come from this repo (`bench/prompts/agent/src/`), `bench/prompts/agent/mk.py`
+writes the `.json`, `bench/prompts/agent/ids.sh` tokenizes them.
+
+| prompt | tokens | what the model emits (plain greedy, BF16, `--decode 1024`) | used for |
+|---|---:|---|---|
+| `agent-plan` | 849 | a one-line thought, `</think>`, `read_file` call, `<|im_end|>` (38 tokens) | control slice |
+| `agent-short` | 532 | a one-line thought, `</think>`, a `grep` call (48) | control slice |
+| `agent-edit` | 2806 | ~400 tokens of thinking, `</think>`, two `str_replace` calls quoting `floor.py` (696) | slice, lookup (copy) |
+| `agent-edit-rs` | 2949 | thinking, then `str_replace` calls quoting `hc.rs` with Rust doc comments (684) | lookup (copy, Rust) |
+| `agent-write` | 1191 | a short thought, `write_file` with the whole rewritten script (957) | slice, lookup (copy) |
+| `agent-diff` | 2702 | a short thought, one `apply_patch` unified diff (`+`/`-`/space-prefixed lines, 402) | lookup (copy, prefixed) |
+| `agent-final` | 3260 | `</think>`, a short prose summary, `<|im_end|>` (91) | slice, lookup (control) |
+| `agent-fresh` | 1164 | a new module from a spec, ten tools in the list, nothing in context to copy (1023, cut at `--decode`) | lookup (greenfield control) |
+| `agent-edit-nothink` | 2761 | `enable_thinking: false`: the `str_replace` call at once (99) | the gate's `1a` set |
+
+Every prompt was validated by one plain greedy run: the thought (if any)
+closes with `</think>`, a `<tool_call>` closes, a turn ends with `<|im_end|>`
+(and the scheduler's stop on `<|endoftext|>`). `agent-fresh` is the exception:
+a whole module is longer than 1024 tokens. A model may think for a while or
+not at all (`agent-edit` thinks, `agent-plan`'s thought is one line), and
+`reasoning_effort` is part of each request, so regenerate the plain outputs
+when the template, the model or the prompts change. Do not judge acceptance on
+raw text (DEVELOPING): these are the prompts.

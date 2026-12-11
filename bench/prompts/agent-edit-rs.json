@@ -1,0 +1,157 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a coding agent working inside a software repository. You can read and edit files and run commands through the tools you are given.\n\nGuidelines:\n- Look at a file before you change it. Do not guess at its content.\n- Make the smallest change that fully solves the task. Keep the existing style, naming and comments.\n- When you edit, quote the surrounding code exactly; edits that do not match the file are rejected.\n- Call one tool at a time and wait for its result before the next step.\n- When the task is done, answer with a short summary of what you changed. Do not paste the code again."
+  },
+  {
+   "role": "user",
+   "content": "In crates/tenyak-engine/src/hc.rs rename `small` to `decode_sized` (it is used inside `post` and `hyper_connection`) and make the default of `TENYAK_HC_SMALL_MAX_T` 8 instead of 16, updating its doc comment. The other callers are already updated, so there is nothing to search for: make the edits now, with str_replace."
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": {
+       "path": "crates/tenyak-engine/src/hc.rs"
+      }
+     }
+    }
+   ],
+   "reasoning_content": "I should read the file first."
+  },
+  {
+   "role": "tool",
+   "content": "//! Hyper-connection mix, as in `Qwen4MoeTextGatedResidual`.\n//!\n//! ```text\n//! normed = grouped_rmsnorm(hyper, hc_norm)                  // per stream, 1 + w\n//! low    = silu(down(normed) / hc_count)                   // [T, hc_lowrank]\n//! mix_w  = sigmoid(up(low))                                 // [T, hc_count, hidden]\n//! mixed  = mean_c(mix_w * normed)                           // [T, hidden]\n//! inj    = 2 * sigmoid(inject(normed) / hc_count)           // [T, hc_count]\n//! ```\n//!\n//! `inj` is only produced for the per-block hyper-connections; the final\n//! `hyper_connection_mixer` has no `block_inject_weight`.\n//!\n//! For `T >= TENYAK_HC_FUSED_MIN_T` (default 512) the whole mix runs as two\n//! fused kernels (`kernels/tenyak_hc.cu`) that never materialise `normed` or\n//! `mix_w`; they take the per-stream inverse RMS of `hidden`, which\n//! [`post`] produces for free while it writes `hidden`.  `TENYAK_HC_FUSED=0`\n//! restores the unfused path (whose `normed` / `mix_w` captures are useful when\n//! bisecting against upstream).\n\nuse std::os::raw::c_void;\nuse std::sync::OnceLock;\n\nuse tenyak_cuda::{ops, Lt, Stream};\nuse tenyak_model::ModelStore;\n\nuse crate::weights::HcWeights;\n\n/// Whether a `t`-row call takes the fused kernels.\npub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {\n    static CFG: OnceLock<(bool, usize)> = OnceLock::new();\n    let (on, min_t) = *CFG.get_or_init(|| {\n        let on = std::env::var(\"TENYAK_HC_FUSED\").map(|v| v != \"0\").unwrap_or(true);\n        let min_t = std::env::var(\"TENYAK_HC_FUSED_MIN_T\").ok().and_then(|v| v.parse().ok()).unwrap_or(512);\n        (on, min_t)\n    });\n    on && t >= min_t && ops::hc_fused_ok(h, hc_count, low)\n}\n\n/// Whether a `t`-row call takes the decode-sized kernels: `t <=\n/// TENYAK_HC_SMALL_MAX_T` (default 16; 0 disables).  Every row of a call goes\n/// through the same arithmetic in these kernels whatever `t` is, so a\n/// speculative verify of up to 16 rows computes each row bit-identically to a\n/// one-row decode step; the unfused cuBLASLt path rounds differently, and a\n/// verify through it can flip a near-tie that plain decoding would not.\npub fn small(t: usize, h: usize, hc_count: usize, low: usize) -> bool {\n    static MAX_T: OnceLock<usize> = OnceLock::new();\n    let max_t = *MAX_T.get_or_init(|| {\n        std::env::var(\"TENYAK_HC_SMALL_MAX_T\").ok().and_then(|v| v.parse().ok()).unwrap_or(16)\n    });\n    t <= max_t && ops::hc_small_ok(t, h, hc_count, low)\n}\n\n/// `out = hidden + inj * block_out` per stream (`out` may alias `hidden`), and\n/// when the next hyper-connection is fused, its per-stream inverse RMS.\n/// Returns whether `inv` now holds the stats of `out`.\npub fn post(\n    s: &Stream,\n    hidden: *const c_void,\n    block_out: *const c_void,\n    inj: *const c_void,\n    out: *mut c_void,\n    inv: *mut f32,\n    t: usize,\n    h: usize,\n    hc_count: usize,\n    low: usize,\n    eps: f32,\n) -> Result<bool, String> {\n    let want = fused(t, h, hc_count, low) || small(t, h, hc_count, low);\n    ops::hc_post_stats(s, hidden, block_out, inj, out, if want { inv } else { std::ptr::null_mut() }, t, h, hc_count, eps)\n        .map_err(|e| format!(\"hc post: {e}\"))?;\n    Ok(want)\n}\n\n/// The hyper-connection mix.  `inv` is fp32 `[t, hc_count]` scratch; when\n/// `inv_ready` it already holds the stats of `hidden` (from [`post`]).\npub fn hyper_connection(\n    lt: &Lt,\n    s: &Stream,\n    store: &ModelStore,\n    hc: &HcWeights,\n    hidden: *const c_void,\n    normed: *mut c_void,\n    lowrank: *mut c_void,\n    mix_w: *mut c_void,\n    mixed: *mut c_void,\n    inj: *mut c_void,\n    t: usize,\n    hdim: usize,\n    h: usize,\n    hc_count: usize,\n    low: usize,\n    eps: f32,\n    inv: *mut f32,\n    inv_ready: bool,\n) -> Result<(), String> {\n    let w_norm = store.device_ptr(hc.norm)?;\n    let w_down = store.device_ptr(hc.down)?;\n    let w_up = store.device_ptr(hc.up)?;\n    if small(t, h, hc_count, low) {\n        let w_inj = match hc.inject {\n            Some(i) => store.device_ptr(i)? as *const c_void,\n            None => std::ptr::null(),\n        };\n        return ops::hc_fused_small(\n            s, hidden, w_norm as *const c_void, w_down as *const c_void, w_up as *const c_void,\n            w_inj, lowrank, mixed, inj, inv, inv_ready, t, h, hc_count, low, eps,\n        )\n        .map_err(|e| format!(\"hc small: {e}\"));\n    }\n    if fused(t, h, hc_count, low) {\n        if !inv_ready {\n            ops::hc_stats(s, hidden, inv, t, h, hc_count, eps).map_err(|e| format!(\"hc stats: {e}\"))?;\n        }\n        let w_inj = match hc.inject {\n            Some(i) => store.device_ptr(i)? as *const c_void,\n            None => std::ptr::null(),\n        };\n        return ops::hc_fused(\n            s, hidden, inv, w_norm as *const c_void, w_down as *const c_void, w_up as *const c_void,\n            w_inj, lowrank, mixed, inj, t, h, hc_count, low,\n        )\n        .map_err(|e| format!(\"hc fused: {e}\"));\n    }\n\n    ops::rmsnorm_grouped(s, hidden, w_norm as *const c_void, normed, t, hdim, h, eps)\n        .map_err(|e| format!(\"hc norm: {e}\"))?;\n    lt.gemm_bf16_raw(s, normed as *const c_void, w_down as *const c_void, lowrank, t, low, hdim)\n        .map_err(|e| format!(\"hc down: {e}\"))?;\n    ops::silu_scale(s, lowrank, t * low, 1.0 / hc_count as f32)\n        .map_err(|e| format!(\"hc silu: {e}\"))?;\n    lt.gemm_bf16_raw(s, lowrank as *const c_void, w_up as *const c_void, mix_w, t, hdim, low)\n        .map_err(|e| format!(\"hc up: {e}\"))?;\n    // Fused: the sigmoid and the stream reduction were two passes over\n    // [T, hc_count * hidden], which at 80 calls per forward was ~5.4 GB of pure\n    // elementwise traffic per 2048-token chunk -- about half the stage.\n    ops::hc_mix_reduce_sigmoid(s, mix_w as *const c_void, normed as *const c_void, mixed, t, h, hc_count)\n        .map_err(|e| format!(\"hc mix+sigmoid: {e}\"))?;\n    if let Some(inject) = hc.inject {\n        let w_inj = store.device_ptr(inject)?;\n        lt.gemm_bf16_raw(s, normed as *const c_void, w_inj as *const c_void, inj, t, hc_count, hdim)\n            .map_err(|e| format!(\"hc inject: {e}\"))?;\n        ops::scale(s, inj, t * hc_count, 1.0 / hc_count as f32)\n            .map_err(|e| format!(\"hc inject scale: {e}\"))?;\n        ops::sigmoid_scale(s, inj as *const c_void, inj, t * hc_count, 2.0)\n            .map_err(|e| format!(\"hc inject sigmoid: {e}\"))?;\n    }\n    Ok(())\n}\n"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file from the workspace and return its content.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_dir",
+    "description": "List the entries of a directory.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search the workspace for a regular expression; returns file:line matches.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "pattern"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Replace exactly one occurrence of old_str with new_str in a file. old_str must match the file byte for byte, including indentation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "old_str",
+      "new_str"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "description": "Write the whole content of a file, replacing it if it exists.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "content"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the test suite or a single test command and return its output.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  }
+ ]
+}

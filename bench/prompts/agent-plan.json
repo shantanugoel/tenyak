@@ -1,0 +1,138 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a coding agent working inside a software repository. You can read and edit files and run commands through the tools you are given.\n\nGuidelines:\n- Look at a file before you change it. Do not guess at its content.\n- Make the smallest change that fully solves the task. Keep the existing style, naming and comments.\n- When you edit, quote the surrounding code exactly; edits that do not match the file are rejected.\n- Call one tool at a time and wait for its result before the next step.\n- When the task is done, answer with a short summary of what you changed. Do not paste the code again."
+  },
+  {
+   "role": "user",
+   "content": "A colleague says `python3 tools/prof/floor.py models/qwen4-35b-a3b --ctx 131072 524288` prints a DRAM context floor for 524288 that is not much larger than the one for 131072, and that the 8-row speculative verify floor they computed by hand (weights once, KV and indexer reads per row) disagrees with what the script says for one row. I do not have the file in front of me. Think about what in a bytes-per-token floor could cause both symptoms (a clamp on the selected positions, a per-group term, rows sharing one weight read), say which you suspect most and why, and then read the file to check it."
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file from the workspace and return its content.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_dir",
+    "description": "List the entries of a directory.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search the workspace for a regular expression; returns file:line matches.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "pattern"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Replace exactly one occurrence of old_str with new_str in a file. old_str must match the file byte for byte, including indentation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "old_str",
+      "new_str"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "description": "Write the whole content of a file, replacing it if it exists.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "content"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the test suite or a single test command and return its output.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  }
+ ],
+ "reasoning_effort": "high"
+}

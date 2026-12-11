@@ -1,0 +1,158 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a coding agent working inside a software repository. You can read and edit files and run commands through the tools you are given.\n\nGuidelines:\n- Look at a file before you change it. Do not guess at its content.\n- Make the smallest change that fully solves the task. Keep the existing style, naming and comments.\n- When you edit, quote the surrounding code exactly; edits that do not match the file are rejected.\n- Call one tool at a time and wait for its result before the next step.\n- When the task is done, answer with a short summary of what you changed. Do not paste the code again."
+  },
+  {
+   "role": "user",
+   "content": "In tools/prof/floor.py, rename the helper `ms` to `to_ms` in its definition and in `line`. Use str_replace edits, one per call site."
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "arguments": {
+       "path": "tools/prof/floor.py"
+      }
+     }
+    }
+   ],
+   "reasoning_content": "I should read the file first."
+  },
+  {
+   "role": "tool",
+   "content": "#!/usr/bin/env python3\n\"\"\"Bytes read per plain decode token, and the memory floor they imply.\n\n    python3 tools/prof/floor.py MODEL [--ctx L ...] [--bw 235]\n\nReads only `config.json` and the safetensors JSON headers.  Units are decimal:\nms = bytes / 1e9 / bw_GB_per_s * 1e3; 235 GB/s is the measured read bandwidth\n(docs/bench/README.md).\n\nThe floor is weights read once per visit plus the context the attention must\nfetch from DRAM.  It leaves out writes, activations, recurrent state and\nanything resident in the L2, so a measured time above it is not all waste.\n\"\"\"\nimport argparse\nimport glob\nimport json\nimport os\nimport re\nimport struct\n\n\ndef headers(model):\n    tensors = {}\n    for path in sorted(glob.glob(os.path.join(model, \"*.safetensors\"))):\n        with open(path, \"rb\") as f:\n            n = struct.unpack(\"<Q\", f.read(8))[0]\n            header = json.loads(f.read(n))\n        for name, info in header.items():\n            if name != \"__metadata__\":\n                begin, end = info[\"data_offsets\"]\n                tensors[name] = (info[\"shape\"], end - begin)\n    return tensors\n\n\ndef ms(b, bw):\n    return b / 1e9 / bw * 1e3\n\n\ndef line(label, b, bw, note=\"\"):\n    print(f\"  {label:<46} {b / 1e6:10.1f} MB {ms(b, bw):8.2f} ms  {note}\")\n\n\ndef qwen4(tensors, cfg, ctxs, bw):\n    t = cfg[\"text_config\"]\n    layers, per_tok, experts = t[\"num_hidden_layers\"], t[\"num_experts_per_tok\"], t[\"num_experts\"]\n    lang = \"model.language_model.\"\n    expert = re.compile(re.escape(lang) + r\"layers\\.\\d+\\.mlp\\.experts\\.\")\n    trunk = sum(b for n, (_, b) in tensors.items()\n                if n.startswith(lang) and not expert.match(n)\n                and \"ngram_embedding\" not in n and \"embed_tokens\" not in n)\n    routed = sum(b for n, (_, b) in tensors.items() if expert.match(n)) * per_tok / experts\n    lm_head = tensors[\"lm_head.weight\"][1]\n    rows = [shape for n, (shape, _) in tensors.items() if re.search(r\"ngram_embedding\\.shard_0\\.weight\", n)]\n    ngram = 16 * rows[0][1] if rows else 0\n    weights = trunk + routed + lm_head + ngram\n    print(\"weights read per token (once each):\")\n    line(\"attention, GDN, HC, router, shared expert, norms\", trunk, bw)\n    line(f\"{per_tok} of {experts} routed experts x {layers} layers\", routed, bw)\n    line(\"lm_head\", lm_head, bw)\n    line(\"n-gram rows\", ngram, bw)\n    line(\"weights floor\", weights, bw)\n\n    qsa = sum(1 for k in t[\"layer_types\"] if k == \"full_attention\")\n    kv_pos = t[\"num_key_value_heads\"] * t[\"head_dim\"] * 2 * 2          # bf16 K and V\n    key = t[\"indexer_head_dim\"] * 2                                    # one pooled bf16 key\n    ratio, budget = t[\"indexer_compress_ratio\"], t[\"indexer_budget\"]\n    for ctx in ctxs:\n        selected = min(ctx, budget + ratio - 1)\n        groups = (ctx + 1) // ratio\n        kv = qsa * selected * kv_pos\n        idx = qsa * groups * key\n        score = qsa * groups * 4\n        print(f\"\\ncontext {ctx}: {qsa} QSA layers, bf16 KV\")\n        line(f\"KV of {selected} selected positions\", kv, bw)\n        line(f\"pooled indexer keys, {groups} groups\", idx, bw)\n        line(\"DRAM context floor\", kv + idx, bw)\n        line(\"weights + DRAM context floor\", weights + kv + idx, bw)\n        line(\"score row (L2-resident, not in the floor)\", score, bw,\n             f\"{4 * groups / 1024:.0f} KiB/layer; written by k_qsa_score, read 5x by k_qsa_select\")\n\n\ndef inkling(tensors, cfg, ctxs, bw):\n    t = cfg[\"text_config\"]\n    loop = t[\"loop_config\"]\n    start, end, passes = loop[\"core_start\"], loop[\"core_end\"], loop[\"num_passes\"]\n    layers, per_tok, experts = t[\"num_hidden_layers\"], t[\"num_experts_per_tok\"], t[\"n_routed_experts\"]\n    visits = {l: passes if start <= l < end else 1 for l in range(layers)}\n    dense, routed, ctrl = {}, {}, {}\n    for name, (_, b) in tensors.items():\n        m = re.match(r\"model\\.llm\\.layers\\.(\\d+)\\.(.*)\", name)\n        if not m:\n            continue\n        l, rest = int(m.group(1)), m.group(2)\n        if rest.startswith(\"mlp.experts.\"):\n            routed[l] = routed.get(l, 0) + b * per_tok / experts\n        elif rest.startswith(\"controllers.\"):\n            # read only on the passes that have a previous pass to read from\n            ctrl[l] = ctrl.get(l, 0) + b\n        else:\n            dense[l] = dense.get(l, 0) + b\n    n_visits = sum(visits.values())\n    d = sum(dense[l] * v for l, v in visits.items())\n    d += sum(ctrl[l] * max(0, visits[l] - 1) for l in ctrl)\n    e = sum(routed[l] * v for l, v in visits.items())\n    unembed_rows = tensors[\"model.llm.unembed.weight\"][0]\n    lm_head = t[\"unpadded_vocab_size\"] * unembed_rows[1] * 2\n    weights = d + e + lm_head\n    print(f\"weights read per token: {layers} layers, {n_visits} layer visits\")\n    line(f\"dense per layer visit x {n_visits} (mean {d / n_visits / 1e6:.1f} MB)\", d, bw)\n    line(f\"{per_tok} of {experts} experts per visit (NVFP4/MXFP8)\", e, bw)\n    line(f\"lm_head ({t['unpadded_vocab_size']} rows read)\", lm_head, bw)\n    line(\"weights floor\", weights, bw)\n\n    local = set(t[\"local_layer_ids\"])\n    glob_visits = sum(v for l, v in visits.items() if l not in local)\n    local_visits = n_visits - glob_visits\n    kv_pos = t[\"num_key_value_heads\"] * t[\"head_dim\"] * 2 * 2\n    window = t[\"sliding_window_size\"]\n    for ctx in ctxs:\n        swa = local_visits * min(ctx, window) * kv_pos\n        full = glob_visits * ctx * kv_pos\n        print(f\"\\ncontext {ctx}: bf16 KV, {kv_pos} B/position\")\n        line(f\"sliding window: {local_visits} visits x {min(ctx, window)} positions\", swa, bw)\n        line(f\"global: {glob_visits} visits x {ctx} positions\", full, bw)\n        line(\"DRAM context floor\", swa + full, bw)\n        line(\"weights + DRAM context floor\", weights + swa + full, bw)\n\n\ndef main():\n    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)\n    ap.add_argument(\"model\")\n    ap.add_argument(\"--ctx\", type=int, nargs=\"*\", default=[8192, 131072, 524288])\n    ap.add_argument(\"--bw\", type=float, default=235.0, help=\"GB/s (decimal)\")\n    args = ap.parse_args()\n    cfg = json.load(open(os.path.join(args.model, \"config.json\")))\n    tensors = headers(args.model)\n    print(f\"{args.model}: floor at {args.bw:.0f} GB/s\")\n    if cfg[\"model_type\"].startswith(\"inkling\"):\n        inkling(tensors, cfg, args.ctx, args.bw)\n    else:\n        qwen4(tensors, cfg, args.ctx, args.bw)\n\n\nif __name__ == \"__main__\":\n    main()\n"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file from the workspace and return its content.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_dir",
+    "description": "List the entries of a directory.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search the workspace for a regular expression; returns file:line matches.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "pattern"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Replace exactly one occurrence of old_str with new_str in a file. old_str must match the file byte for byte, including indentation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "old_str",
+      "new_str"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "description": "Write the whole content of a file, replacing it if it exists.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "content"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the test suite or a single test command and return its output.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  }
+ ],
+ "enable_thinking": false
+}
