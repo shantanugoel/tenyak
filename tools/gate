@@ -3,7 +3,7 @@
 
     tools/gate                 # everything (~40 min); run before merging to main
     tools/gate fast cpu        # tiny-model suite + CPU checks (~2.5 min)
-    tools/gate correct exact   # pick stages: fast cpu correct exact fp8 inkling perf
+    tools/gate correct exact   # pick stages: fast cpu sanitize correct exact fp8 inkling perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
     tools/gate inkling perf --merge-baseline   # record only the metrics this run measured
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
@@ -27,6 +27,13 @@ Stages
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid
            responses accepted, corrupted ones rejected where they go wrong)
+  sanitize compute-sanitizer over the tiny-model checks, one at a time (~6 min): memcheck
+           (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
+           forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV; racecheck (shared-memory
+           hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck, mtpcheck,
+           decodecheck, kvqcheck. Passes only with 0 unsuppressed errors, the check's own exit
+           status and verdict line (decodecheck: its 3 known failures)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
            constrained requests under MTP / DFlash2 == plain, with a stale-mask
@@ -111,7 +118,7 @@ DFLASH = "models/dflash2"
 T = "./target/release"
 BASELINE = "bench/baseline.json"
 GATE_REF = "bench/ref"
-STAGES = ["fast", "cpu", "correct", "exact", "fp8", "inkling", "perf"]
+STAGES = ["fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf"]
 # stages the default run may skip: each needs its optional checkpoint
 OPTIONAL = {"fp8": FP8_MODEL, "inkling": INK_MODEL}
 # stages that never touch the GPU (need no tools/gpu --exclusive lease)
@@ -185,6 +192,12 @@ NEEDS = {
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
     "inkling": [INK_MODEL] + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s}),
 }
+NEEDS["sanitize"] = NEEDS["fast"]
+# decodecheck exits non-zero by design: these three tiny-magnitude DeltaNet tensors are its known failures
+DECODECHECK_KNOWN = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
+# compute-sanitizer suppressions (see docs/DEVELOPING.md "Sanitizer"): passed only if the file exists
+SANITIZER_TIMEOUT = 600  # s; the slowest row takes ~75 s, so a stall fails here instead of hanging the gate
+SANITIZER_SUPP = "tools/sanitizer/suppressions.xml"
 
 
 def _killpg(pid):
@@ -652,8 +665,10 @@ class Gate:
         goldens = ["tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"]
         L3 = {"TENYAK_MAX_LAYERS": "3"}
         items = []
+        self.tiny_specs = {}  # name -> (cmd, env, pass regex): `sanitize` runs the same commands
 
         def check(name, cmd, pattern, **kw):
+            self.tiny_specs[name] = (cmd, kw.get("env"), pattern)
             items.append(("fast", name, lambda: self.expect("fast", name, cmd, pattern, **kw)))
 
         check("opstest", [f"{T}/opstest"], r"^\d+ checks, 0 failed")
@@ -662,12 +677,13 @@ class Gate:
         check("batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
         check("schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
 
+        self.tiny_specs["decodecheck"] = ([f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], L3, None)
+
         def decodecheck():
             rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env=L3)
             fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
-            known = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
-            self.check("fast", "decodecheck", fails == known,
-                       "exactly the 3 known failures" if fails == known else f"failures {fails}")
+            self.check("fast", "decodecheck", fails == DECODECHECK_KNOWN,
+                       "exactly the 3 known failures" if fails == DECODECHECK_KNOWN else f"failures {fails}")
 
         items.append(("fast", "decodecheck", decodecheck))
         # forwardcheck / mtpcheck write and read back a scratch directory: one each,
@@ -780,6 +796,63 @@ class Gate:
         self.run_items(items, lanes=lanes, first=range(len(gpu), len(gpu) + len(cargo)),
                        cpu=range(len(gpu) + len(cargo), len(items)), solo=solo)
         self.cpu_done = merge
+
+    # ---- sanitize ---------------------------------------------------------
+    def sanitize(self, tool, name, extra=()):
+        """One check under compute-sanitizer `tool`.  Passes only with a sanitizer
+        summary of 0 errors (racecheck: 0 errors *and* 0 warnings), the check's own
+        exit status 0 and its own pass line -- so a run that crashed or silently did
+        nothing cannot pass.  decodecheck exits non-zero by design: its verdict is
+        exactly the 3 known failures."""
+        cmd, env, pattern = self.tiny_specs[name]
+        if name in ("forwardcheck tiny", "mtpcheck tiny"):  # their scratch directory, apart from `fast`'s
+            cmd = cmd[:-1] + [cmd[-1] + "-san"]
+        label = f"{tool} {name}"
+        san = ["compute-sanitizer", "--tool", tool, "--error-exitcode", "99", "--print-limit", "100"]
+        if tool == "memcheck":
+            san += ["--padding", "4096"]  # a read just past a cudaMalloc lands in a guard
+        if os.path.exists(os.path.join(ROOT, SANITIZER_SUPP)):
+            san += ["--suppressions", SANITIZER_SUPP]
+        rc, out = self.run(label, san + list(extra) + cmd, env=env, timeout=SANITIZER_TIMEOUT)
+        if tool == "racecheck":
+            m = re.findall(r"^========= RACECHECK SUMMARY: \d+ hazards? displayed \((\d+) errors?, (\d+) warnings?\)", out, re.M)
+            n = sum(map(int, m[-1])) if m else None
+        else:
+            m = re.findall(r"^========= ERROR SUMMARY: (\d+) errors?", out, re.M)
+            n = int(m[-1]) if m else None
+        if name == "decodecheck":
+            fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
+            own, own_why = fails == DECODECHECK_KNOWN, f"failures {fails}"
+        else:
+            own = rc == 0 and re.search(pattern, out, re.M) is not None
+            tail = [l for l in out.strip().splitlines() if l and not l.startswith(("[", "="))]
+            own_why = f"rc={rc}: " + (tail[-1] if tail else "no output")
+        ok = n == 0 and rc != 99 and own
+        what = "errors+warnings" if tool == "racecheck" else "errors"
+        detail = (f"0 {what}" if ok else f"timeout after {SANITIZER_TIMEOUT} s" if rc == -9 else f"{n} {what}" if n else "no sanitizer summary" if n is None else own_why)
+        self.check("sanitize", label, ok, detail[:110])
+
+    def stage_sanitize(self):
+        """compute-sanitizer over the tiny-model checks, serially (concurrent
+        sanitizer processes contend in the driver and run slower than one after
+        the other).  What it does not cover, run by hand when touching that code:
+        kvpoolcheck (172 s under memcheck; host-side pool logic the other runs
+        already drive), schedcheck / prefixcheck at bf16 KV (the fp8 / nvfp4 runs
+        take the same paths plus the quantised kernels), serve_e2e (a multi-process
+        HTTP harness), storecheck --slice-fault (fault injection), and any
+        racecheck of moefp8check (> 8 min).
+            compute-sanitizer --tool memcheck --padding 4096 target/release/kvpoolcheck tools/oracle/tiny-model-mtp
+        memcheck sees out-of-bounds accesses only at cudaMalloc granularity: an
+        overrun inside one large arena or VMM pool is invisible to it."""
+        self.tiny_items()
+        memcheck = ["opstest", "pletest", "stagecheck", "batchcheck", "decodecheck", "forwardcheck tiny", "mtpcheck tiny",
+                    "kvqcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test", "schedcheck tiny MTP",
+                    "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV"]
+        # shared-memory hazards: the kernels with cp.async pipelines and block reductions
+        racecheck = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck"]
+        items = [("sanitize", f"memcheck {n}", lambda n=n: self.sanitize("memcheck", n)) for n in memcheck]
+        items += [("sanitize", f"racecheck {n}", lambda n=n: self.sanitize("racecheck", n)) for n in racecheck]
+        self.run_items(items)
 
     def stage_cpu(self):
         if not self.cpu_done:
@@ -1268,7 +1341,7 @@ class Gate:
         # A holder the gate did not start would turn its cold starts warm (and a
         # second 68 GiB does not fit).  A cpu-only run touches no GPU: no check.
         models = [MODEL, FP8_MODEL, INK_MODEL] if set(self.stages) & REAL_STAGES else []
-        models += TINY_MODELS if "fast" in self.stages else []
+        models += TINY_MODELS if {"fast", "sanitize"} & set(self.stages) else []
         for m in models:
             if pid := holder_pid(m):
                 print(f"gate: a weight holder (pid {pid}) is already running for {m} ({manifest_path(m)}); "
