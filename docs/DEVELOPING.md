@@ -128,8 +128,8 @@ tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
 ```
 
 After the cold-load checks, `correct` and `fp8` run each real-model check
-against a weight holder; a step that was meant to and did not map it fails, as
-does a cold-load step that did. Inkling, `perf` and BF16 `exact` never use one.
+(bar `storecheck`) against a weight holder; a step that was meant to and did not map it fails, as
+does a cold-load step that did. Inkling, `perf` (bar its warm-boot timing's own short-lived holder) and BF16 `exact` never use one.
 The report ends with the time of every step.
 
 | stage | what it runs |

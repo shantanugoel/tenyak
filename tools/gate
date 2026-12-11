@@ -77,7 +77,7 @@ parallel lanes, with `cpu` in one more when it is the next stage.
 Weight holders (tenyak-hold): `correct` first runs the checks that must load the
 weights themselves (forwardcheck, mtpcheck, graphcheck, visioncheck, visionfwd),
 then every other real-model check maps one holder per checkpoint (BF16, then
-FP8).  Inkling, `perf`, storecheck and BF16 `exact` never use one.  A held step
+FP8).  Inkling, `perf` (bar its warm-boot timing's own short-lived holder), storecheck and BF16 `exact` never use one.  A held step
 whose engines did not all map the holder fails, so does a cold-load step in
 which one did; a holder that is already running makes the gate exit 2, and
 TENYAK_HOLD from the environment is ignored.
@@ -304,10 +304,15 @@ class Holders:
         # a new file per start, so an earlier "resident in" is never read again
         self.log_path = os.path.join(self.gate.dir, "logs", f"holder-phase-{tag}-{n}.log")
         t0 = time.time()
-        with open(self.log_path, "w") as log:
-            self.proc = subprocess.Popen([f"{T}/tenyak-hold", model], cwd=ROOT, env=self.gate.env, stdout=log,
-                                         stderr=subprocess.STDOUT, preexec_fn=_pdeathsig(os.getpid()))
-        self.model = model
+        self.model = model  # before the spawn: a signal between the two must find both set
+        try:
+            with open(self.log_path, "w") as log:
+                self.proc = subprocess.Popen([f"{T}/tenyak-hold", model], cwd=ROOT, env=self.gate.env, stdout=log,
+                                             stderr=subprocess.STDOUT, preexec_fn=_pdeathsig(os.getpid()))
+        except BaseException:
+            if self.proc is None:
+                self.model = None
+            raise
         while True:
             exited = self.proc.poll() is not None
             with open(self.log_path, errors="replace") as f:
@@ -319,13 +324,16 @@ class Holders:
         m = re.search(r"resident in .*, manifest (\S+)", text)
         why = None
         if not m:
-            why = (text.strip().splitlines() or ["no output"])[-1]
+            why = ("no \"resident in\" after 300 s" if not exited else
+                   (text.strip().splitlines() or ["no output"])[-1])
+        elif self.proc.poll() is not None:
+            why = f"it exited with rc={self.proc.returncode} right after it was resident"
         elif m.group(1) != path:
             why = f"it published {m.group(1)}, the gate expects {path}"
         elif manifest_pid(path) != self.proc.pid:
             why = f"{path} does not name pid {self.proc.pid}"
         if why:
-            self.stop()
+            self.stop(wait_mem=False)  # it never held (all of) its memory
             return why
         secs = time.time() - t0
         self.starts.append((tag, secs))
@@ -349,7 +357,10 @@ class Holders:
             proc.wait()
         path = manifest_path(model)
         if manifest_pid(path) == proc.pid:  # a killed holder leaves its manifest
-            os.remove(path)
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
         if wait_mem:
             want = min(self.mem_before - 6, mem_live + int(0.85 * HOLDER_GIB[model]))
             deadline = time.time() + 60
@@ -400,6 +411,7 @@ class Holders:
                 h.wait(60)
             except subprocess.TimeoutExpired:
                 h.kill()
+                h.wait()
             self.extra.discard(h)
 
 
@@ -426,6 +438,7 @@ class Gate:
         self.t0 = time.time()
         self.live = set()  # pids (= process groups) of running children
         self.aborting = False
+        self.stage_at = 0  # the index in self.stages of the running stage
         self.cpu_done = False  # `cpu` already ran in a lane beside `fast`
         self.tls = threading.local()  # .rows: a run_items buffer, or None
         self.holder_failed = []  # (step, why)
@@ -524,7 +537,7 @@ class Gate:
     def record(self, name, t0, secs, rc, min_avail=None, hold="-"):
         th = threading.current_thread()
         with self.lock:
-            self.steps.append({"stage": self.cur_stage, "name": name, "start": t0 - self.t0, "secs": secs, "rc": rc,
+            self.steps.append({"stage": getattr(self.tls, "stage", None) or self.cur_stage, "name": name, "start": t0 - self.t0, "secs": secs, "rc": rc,
                                "lane": "main" if th is threading.main_thread() else th.name, "hold": hold,
                                "min_avail": min_avail})
 
@@ -547,13 +560,13 @@ class Gate:
 
         def item(i):
             stage, label, fn = items[i]
-            self.tls.rows = []
+            self.tls.rows, self.tls.stage = [], stage
             try:
                 fn()
             except Exception as x:
                 self.check(stage, label, False, f"gate error: {x!r}"[:110])
             finally:
-                buffers[i], self.tls.rows = self.tls.rows, None
+                buffers[i], self.tls.rows, self.tls.stage = self.tls.rows, None, None
 
         for i in first:
             item(i)
@@ -758,8 +771,7 @@ class Gate:
         if lanes == 1:
             return self.run_items(items)
         # `cpu` gets a lane of its own when it is the next stage
-        at = self.stages.index("fast")
-        merge = self.stages[at + 1:at + 2] == ["cpu"]
+        merge = self.stages[self.stage_at + 1:self.stage_at + 2] == ["cpu"]
         if merge:
             items += self.cpu_items()
         print(f"== {'fast + cpu (parallel, ' if merge else 'fast ('}{lanes} GPU lanes)", flush=True)
@@ -946,13 +958,14 @@ class Gate:
                            spec_detail(rc, out, n, same))
 
     def multibench(self, key, files, env, extra, model=MODEL, bin_dir=T, hold="default", repeat=None):
-        """(rc, output, tok/s of the last pass: pass 2 of the default --repeat 2)"""
+        """(rc, output, tok/s of the last pass: pass 2 of the default --repeat 2, or
+        None when that pass did not finish: a cold pass 1 is not the metric)"""
         if repeat:
             extra = extra + ["--repeat", str(repeat)]
         rc, out = self.run(f"multibench {key}", [f"{bin_dir}/multibench", model, "--prompts", ",".join(files), "--decode", "256"] + extra,
                            env=env, real=True, hold=hold)
-        tps = re.findall(r"^pass \d+: .*= ([0-9.]+) tok/s total", out, re.M)
-        return rc, out, (float(tps[-1]) if tps else None)
+        m = re.search(rf"^pass {repeat or 2}: .*= ([0-9.]+) tok/s total", out, re.M)
+        return rc, out, (float(m.group(1)) if m and rc == 0 else None)
 
     def stage_exact(self, stage="exact", model=MODEL, prefix="", hold=MODEL if EXACT_HELD[MODEL] else None):
         run = os.path.join(self.dir, f"{prefix}multi")
@@ -962,12 +975,13 @@ class Gate:
             for name, env in drafters.items():
                 extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
                 rc, out, tps = self.multibench(f"{prefix}{s}-{name}", files, env, extra, model=model, hold=hold)
-                if tps is not None:
-                    # a failed run (a cold load beside a holder, say) records no number
-                    self.metrics[f"{prefix}multi_{s}_{name}_tps"] = tps if rc == 0 else None
+                # a failed run (a cold load beside a holder, say) records no number, not no key
+                self.metrics[f"{prefix}multi_{s}_{name}_tps"] = tps
                 if name == "plain":
                     if rc != 0 or tps is None:
                         self.check(stage, f"multibench {s} plain", False, fail_detail(rc, out)[:110])
+                        for d in drafters:  # the drafters not run are not measured either
+                            self.metrics.setdefault(f"{prefix}multi_{s}_{d}_tps", None)
                         break
                     if self.args.update_baseline or not os.path.isdir(ref):
                         self.check(stage, f"plain {s} vs reference", True, "reference (re)recorded")
@@ -1097,6 +1111,7 @@ class Gate:
                 h.wait(60)
             except subprocess.TimeoutExpired:
                 h.kill()
+                h.wait()
             self.holders.extra.discard(h)
             log.close()
         return res
@@ -1132,7 +1147,7 @@ class Gate:
             m = re.match(r"(fp8_|inkling_)?multi_(\w+?)_(\w+)_tps", k)
             model, sets, drafters = MODELS[m.group(1) or ""] if m else (None, {}, {})
             if m and m.group(2) in sets and m.group(3) in drafters:
-                _, _, got[k] = self.multibench(f"{m.group(1) or ''}{m.group(2)}-{m.group(3)} {tag}", sets[m.group(2)],
+                rc, _, got[k] = self.multibench(f"{m.group(1) or ''}{m.group(2)}-{m.group(3)} {tag}", sets[m.group(2)],
                                                drafters[m.group(3)], [], model=model, bin_dir=bin_dir)
         return {k: v for k, v in got.items() if which is None or k in which}
 
@@ -1277,7 +1292,7 @@ class Gate:
             for i, s in enumerate(self.stages):
                 if s == "cpu" and self.cpu_done:
                     continue
-                self.cur_stage = s
+                self.cur_stage, self.stage_at = s, i
                 if s != "fast" or a.lanes == 1:  # stage_fast names its lanes itself
                     print(f"== {s}", flush=True)
                 t = time.time()
