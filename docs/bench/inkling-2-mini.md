@@ -17,8 +17,8 @@ hardware: [README](README.md).
 | resident weights | 18.8 GiB |
 | 1 stream, short prompt: plain / DSpark MTP | 31.5 / **42.0** tok/s (through `tenyak-serve`: 44.6–46.8) |
 | 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |
-| plain decode at 8k / 64k / 128k | 25.9 / 18.4 / 13.8 tok/s |
-| prefill at 8k / 64k / 128k | 3,238 / 2,396 / 1,755 tok/s |
+| plain decode at 8k / 64k / 128k | 27.8 / 22.3 / 18.3 tok/s (were 25.9 / 18.4 / 13.8) |
+| prefill at 8k / 64k / 128k | 3,203 / 2,597 / 2,100 tok/s (were 3,238 / 2,396 / 1,755) |
 | next-turn TTFT, cached, 10k / 38k / 69k history | **0.30 / 0.35 / 0.47 s** (cold: 3.6 / 14.0 / 29.6 s) |
 | boot: cold, every weight on the device / warm first token | 2.9 s / **0.94 s** (were 5.2–5.4 s / 2.3–3.3 s) |
 | daily server: 4 × 393,216 context | 54.7 GiB KV, ready in 7.4 s, about 30 GiB left free |
@@ -44,22 +44,36 @@ costs 0.00 ms: short-conv snapshots are batched, so nothing replays.
 
 | context | 8k | 64k | 128k |
 |---|---:|---:|---:|
-| ms/token | 38.6 | 54.3 | 72.7 |
-| tok/s | 25.9 | 18.4 | 13.8 |
+| ms/token | 36.0 | 44.8 | 54.6 |
+| tok/s | 27.8 | 22.3 | 18.3 |
+| ms/token before #52 | 38.6 | 54.3 | 72.7 |
 
 Unlike Qwen4, Inkling's decode slows as context grows. Its 8 global-attention
 visits read the full KV every token (32 KiB per token across them). Qwen4's QSA
-caps what attention reads.
+caps what attention reads. That cost is now close to the memory roof: from 8k to
+128k the step grows by 18.6 ms, and reading the extra 3.75 GiB of KV takes
+16.7 ms at 235 GB/s. Issue #52 replaced the decode attention kernel with a
+GQA-grouped split-K kernel: one block per (kv head, row, split), so each KV row
+is read once for its 3 q heads, with up to 48 splits of at least 128 keys and 8
+key rows in flight per warp (the old kernel had one). The summation order
+changed, so greedy output differs from the old build after a few tokens. On
+`essay.ids`, the 512 decoded positions match the old build's argmax 487 times,
+with mean dNLL −4e-4 and mean KLD 9e-4. Changing the old build's prefill chunk
+gives 478, +1.4e-2 and 1.0e-2, so the change is within the noise.
 
 ## Prefill
 
 | context (chunk) | 8k (8192) | 64k (16384) | 128k (16384) |
 |---|---:|---:|---:|
-| tok/s, overall | 3,238 | 2,396 | 1,755 |
-| last chunk | 2.5 s | 8.7 s | 13.6 s |
+| tok/s, overall | 3,203 | 2,597 | 2,100 |
+| last chunk | 2.6 s | 7.4 s | 10.4 s |
+| before #52: tok/s / last chunk | 3,238 / 2.5 s | 2,396 / 8.7 s | 1,755 / 13.6 s |
 
 The per-chunk time grows with context for the same reason: global attention is
-dense. At short context, the release gate measured 2,773 tok/s (len 1,024) and
+dense. Since #52 the MMA prefill attention loads each K/V tile with `cp.async`
+one tile ahead (double-buffered), where it used to stall on a synchronous load
+per 32-key tile. The global-attention part of a chunk is about 1.5× faster, and
+the output is bitwise unchanged. At short context, the release gate measured 2,773 tok/s (len 1,024) and
 2,925 tok/s (len 8,192, chunk 2,048).
 
 ## Serving: next-turn TTFT

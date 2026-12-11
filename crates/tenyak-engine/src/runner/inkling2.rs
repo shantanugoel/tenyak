@@ -21,7 +21,10 @@ use crate::runner::{DraftVocabPolicy, GraphKey, ImageInput, Runtime, EXTRA_LOGIT
 use crate::state::{copy_device_to_device, reset_poison, KvBank, Layered};
 use crate::vision_inkling2::Inkling2VisionTower;
 
-const ATTN_DEC_MAX_SPLITS: usize = 8;
+// Split-K partitions of a decode row's keys (at least 128 keys each; #52).
+// 32..128 measured the same at 8k and 64k; 48 fills the 48 SMs with the 8 kv
+// heads and keeps a 16-row workspace (9.6 MB) in L2.
+const ATTN_DEC_MAX_SPLITS: usize = 48;
 const SMALL_T_THRESHOLD: usize = 16;
 
 fn moed_max_t() -> usize {

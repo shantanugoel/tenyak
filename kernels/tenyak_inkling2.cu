@@ -13,6 +13,7 @@
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1356,6 +1357,7 @@ __global__ void k_swa_ring_commit(const bf16 *__restrict__ ws_k, const bf16 *__r
 constexpr int ATTN_DEC_WARPS = 4;
 constexpr int ATTN_DEC_THREADS = ATTN_DEC_WARPS * 32;
 constexpr int ATTN_DEC_SPLIT_KV = 256;
+constexpr int ATTN_DEC_MAX_SPLITS_GQA = 128;  // workspace splits the grouped path may use
 
 // Single-pass decode (used when max_splits <= 1 or workspace == nullptr), OR split-K part.
 template <bool SplitK, int HD_SPEC>
@@ -1584,6 +1586,263 @@ __global__ void k_attn_decode_comb(const float *__restrict__ ws, const bf16 *__r
     }
 }
 
+// GQA-grouped split-K decode for hd == 128 (issue #52).  One block per
+// (kv head, token row, split): each K/V row is read once for the NREP q heads
+// that share it (the per-q-head kernel above reads it NREP times).  The warp
+// is split into 4 groups of 8 lanes, one key per group, 16 dims per lane, so a
+// dot product needs 3 shuffles instead of 5 and a warp has 4 keys (and with
+// the 2-key unroll, 8 K and 8 V rows) in flight instead of one.  The 16
+// groups of a block keep separate online-softmax states, merged in fixed order
+// 0..15; the split count depends only on the row's kv_len and s_max, never on
+// T, so a row's result does not depend on what it is batched with.
+constexpr int ATTN_GQA_SPLIT_KV = 128;  // fewest keys per split
+constexpr int ATTN_GQA_GROUPS = ATTN_DEC_THREADS / 8;  // 16 key groups per block
+constexpr int ATTN_GQA_UNROLL = 2;
+
+__device__ __forceinline__ void load_bf16x16(const bf16 *p, float (&f)[16]) {
+    const uint4 a = __ldg(reinterpret_cast<const uint4 *>(p));
+    const uint4 b = __ldg(reinterpret_cast<const uint4 *>(p) + 1);
+    const __nv_bfloat162 *ab = reinterpret_cast<const __nv_bfloat162 *>(&a);
+    const __nv_bfloat162 *bb = reinterpret_cast<const __nv_bfloat162 *>(&b);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 x = __bfloat1622float2(ab[i]);
+        const float2 y = __bfloat1622float2(bb[i]);
+        f[2 * i] = x.x;
+        f[2 * i + 1] = x.y;
+        f[8 + 2 * i] = y.x;
+        f[8 + 2 * i + 1] = y.y;
+    }
+}
+
+// Sum over the 8 lanes of a key group.  The mask names only the group's own
+// lanes: groups of one warp leave the key loop at different iterations.
+__device__ __forceinline__ float group8_sum(float v) {
+    const unsigned mask = 0xffu << (threadIdx.x & 24);
+    v += __shfl_xor_sync(mask, v, 4);
+    v += __shfl_xor_sync(mask, v, 2);
+    v += __shfl_xor_sync(mask, v, 1);
+    return v;
+}
+
+template <int NREP>
+__global__ void __launch_bounds__(ATTN_DEC_THREADS)
+    k_attn_decode_gqa(const bf16 *__restrict__ q, const bf16 *__restrict__ kv_k,
+                      const bf16 *__restrict__ kv_v, const void *__restrict__ rel_logits,
+                      float *__restrict__ ws, const int *__restrict__ seq_ids,
+                      const int *__restrict__ positions, int T, int nq, int nkv,
+                      int rel_extent, int window, int ring_cap, int64_t kv_stride,
+                      int rel_is_f32, int s_max) {
+    constexpr int HD = 128;
+    static_assert(ATTN_DEC_THREADS == HD, "the merge gives thread tid dim tid");
+    pdl_trigger();
+    pdl_wait_launder(q, kv_k, kv_v, rel_logits, ws, seq_ids, positions);
+
+    const int kv_h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int sp = blockIdx.z;
+    if (kv_h >= nkv || t >= T) return;
+
+    const int p_q = positions[t];
+    const int k_start = (window > 0) ? max(0, p_q - window + 1) : 0;
+    const int kv_len = p_q - k_start + 1;
+    int splits_for_row = min(s_max, (kv_len + ATTN_GQA_SPLIT_KV - 1) / ATTN_GQA_SPLIT_KV);
+    if (splits_for_row < 1) splits_for_row = 1;
+    if (sp >= splits_for_row) return;
+    const int per = (kv_len + splits_for_row - 1) / splits_for_row;
+    const int k0 = k_start + sp * per;
+    const int k1 = min(p_q + 1, k0 + per);
+
+    const int tid = threadIdx.x;
+    const int g = tid >> 3;   // key group 0..15
+    const int sub = tid & 7;  // 16-dim slice of the head
+    const int slot = seq_ids[t];
+    const int64_t slot_stride = (ring_cap > 0) ? ((int64_t)ring_cap * nkv * HD) : kv_stride;
+    const int64_t row_stride = (int64_t)nkv * HD;
+    const float scale = rsqrtf((float)HD);
+    const bf16 *k_base = kv_k + (int64_t)slot * slot_stride + (int64_t)kv_h * HD + sub * 16;
+    const bf16 *v_base = kv_v + (int64_t)slot * slot_stride + (int64_t)kv_h * HD + sub * 16;
+
+    float qr[NREP][16];
+    float acc[NREP][16];
+    float m[NREP], l[NREP];
+#pragma unroll
+    for (int r = 0; r < NREP; ++r) {
+        load_bf16x16(q + ((size_t)t * nq + kv_h * NREP + r) * HD + sub * 16, qr[r]);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            qr[r][i] *= scale;
+            acc[r][i] = 0.0f;
+        }
+        m[r] = -INFINITY;
+        l[r] = 0.0f;
+    }
+    const size_t rel_row0 = ((size_t)t * nq + kv_h * NREP) * rel_extent;
+    // keys at distance >= rel_extent get no relative logit: most splits of a
+    // long global row have none at all
+    const bool has_rel = rel_logits != nullptr && rel_extent > 0 && p_q - (k1 - 1) < rel_extent;
+
+    for (int base = k0 + g; base < k1; base += ATTN_GQA_GROUPS * ATTN_GQA_UNROLL) {
+        float kf[ATTN_GQA_UNROLL][16], vf[ATTN_GQA_UNROLL][16];
+#pragma unroll
+        for (int u = 0; u < ATTN_GQA_UNROLL; ++u) {
+            const int p_k = base + u * ATTN_GQA_GROUPS;
+            if (p_k < k1) {
+                const int phys = (ring_cap > 0) ? (p_k % ring_cap) : p_k;
+                load_bf16x16(k_base + (int64_t)phys * row_stride, kf[u]);
+                load_bf16x16(v_base + (int64_t)phys * row_stride, vf[u]);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < ATTN_GQA_UNROLL; ++u) {
+            const int p_k = base + u * ATTN_GQA_GROUPS;
+            if (p_k >= k1) break;  // uniform across the group's 8 lanes
+            const int dist = p_q - p_k;
+#pragma unroll
+            for (int r = 0; r < NREP; ++r) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) dot = fmaf(qr[r][i], kf[u][i], dot);
+                float s = group8_sum(dot);
+                if (has_rel && dist < rel_extent) {
+                    const size_t ri = rel_row0 + (size_t)r * rel_extent + dist;
+                    s += rel_is_f32 ? static_cast<const float *>(rel_logits)[ri]
+                                    : to_f(static_cast<const bf16 *>(rel_logits)[ri]);
+                }
+                const float m_new = fmaxf(m[r], s);
+                const float alpha = (m[r] == -INFINITY) ? 0.0f : expf(m[r] - m_new);
+                const float p = (m_new == -INFINITY) ? 0.0f : expf(s - m_new);
+                l[r] = l[r] * alpha + p;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) acc[r][i] = fmaf(p, vf[u][i], acc[r][i] * alpha);
+                m[r] = m_new;
+            }
+        }
+    }
+
+    __shared__ float sh_m[ATTN_GQA_GROUPS][NREP];
+    __shared__ float sh_l[ATTN_GQA_GROUPS][NREP];
+    __shared__ float sh_acc[ATTN_GQA_GROUPS][NREP][HD];
+#pragma unroll
+    for (int r = 0; r < NREP; ++r) {
+        if (sub == 0) {
+            sh_m[g][r] = m[r];
+            sh_l[g][r] = l[r];
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) sh_acc[g][r][sub * 16 + i] = acc[r][i];
+    }
+    __syncthreads();
+
+    // merge the 16 groups in fixed order; thread tid owns dim tid of every head
+    const int part_stride = 2 + HD;
+    for (int r = 0; r < NREP; ++r) {
+        const int d = tid;
+        float mm = -INFINITY, ll = 0.0f, a = 0.0f;
+#pragma unroll 4
+        for (int w = 0; w < ATTN_GQA_GROUPS; ++w) {
+            const float mw = sh_m[w][r];
+            const float lw = sh_l[w][r];
+            if (lw == 0.0f && mw == -INFINITY) continue;
+            const float m_new = fmaxf(mm, mw);
+            const float alpha = (mm == -INFINITY) ? 0.0f : expf(mm - m_new);
+            const float beta = expf(mw - m_new);
+            a = a * alpha + sh_acc[w][r][d] * beta;
+            ll = ll * alpha + lw * beta;
+            mm = m_new;
+        }
+        const int h_q = kv_h * NREP + r;
+        float *dst = ws + (((size_t)t * nq + h_q) * s_max + sp) * part_stride;
+        if (d == 0) {
+            dst[0] = mm;
+            dst[1] = ll;
+        }
+        dst[2 + d] = a;
+    }
+}
+
+// Combine for k_attn_decode_gqa's partials: the weight of every split is
+// computed once (max by tree reduction, then exp), so the per-dim sum over
+// splits is a chain of independent loads, not of dependent exps.
+__global__ void __launch_bounds__(ATTN_DEC_THREADS)
+    k_attn_decode_gqa_comb(const float *__restrict__ ws, const bf16 *__restrict__ sink,
+                           const bf16 *__restrict__ gate_attn, bf16 *__restrict__ out,
+                           const int *__restrict__ positions, int T, int nq, int window,
+                           int s_max) {
+    constexpr int HD = 128;
+    pdl_trigger();
+    pdl_wait_launder(ws, sink, gate_attn, out, positions);
+
+    const int h_q = blockIdx.x;
+    const int t = blockIdx.y;
+    if (h_q >= nq || t >= T) return;
+
+    const int p_q = positions[t];
+    const int k_start = (window > 0) ? max(0, p_q - window + 1) : 0;
+    const int kv_len = p_q - k_start + 1;
+    int splits = min(s_max, (kv_len + ATTN_GQA_SPLIT_KV - 1) / ATTN_GQA_SPLIT_KV);
+    if (splits < 1) splits = 1;
+
+    const int part_stride = 2 + HD;
+    const float *base = ws + ((size_t)t * nq + h_q) * s_max * part_stride;
+    const float sink_val = (sink != nullptr) ? to_f(sink[(size_t)t * nq + h_q]) : -INFINITY;
+
+    __shared__ float sh_w[ATTN_DEC_MAX_SPLITS_GQA];  // the launcher caps s_max at this
+    __shared__ float sh_red[ATTN_DEC_THREADS / 32];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    // M = max(sink, m_sp)
+    float mx = sink_val;
+    for (int sp = tid; sp < splits; sp += blockDim.x) {
+        const float ms = base[(size_t)sp * part_stride];
+        const float ls = base[(size_t)sp * part_stride + 1];
+        if (!(ls == 0.0f && ms == -INFINITY)) mx = fmaxf(mx, ms);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) sh_red[warp] = mx;
+    __syncthreads();
+    float M = sh_red[0];
+#pragma unroll
+    for (int w = 1; w < ATTN_DEC_THREADS / 32; ++w) M = fmaxf(M, sh_red[w]);
+    __syncthreads();
+
+    // weights and L = exp(sink - M) + sum_sp l_sp * w_sp, summed in fixed order
+    float lsum = 0.0f;
+    for (int sp = tid; sp < splits; sp += blockDim.x) {
+        const float ms = base[(size_t)sp * part_stride];
+        const float ls = base[(size_t)sp * part_stride + 1];
+        const float w = (ls == 0.0f && ms == -INFINITY) ? 0.0f : expf(ms - M);
+        sh_w[sp] = w;
+        lsum += ls * w;
+    }
+    lsum = warp_sum(lsum);
+    if (lane == 0) sh_red[warp] = lsum;
+    __syncthreads();
+    float L = (sink != nullptr && M != -INFINITY) ? expf(sink_val - M) : 0.0f;
+#pragma unroll
+    for (int w = 0; w < ATTN_DEC_THREADS / 32; ++w) L += sh_red[w];
+
+    for (int d = tid; d < HD; d += blockDim.x) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int sp = 0;
+        for (; sp + 4 <= splits; sp += 4) {
+            a0 = fmaf(base[(size_t)(sp + 0) * part_stride + 2 + d], sh_w[sp + 0], a0);
+            a1 = fmaf(base[(size_t)(sp + 1) * part_stride + 2 + d], sh_w[sp + 1], a1);
+            a2 = fmaf(base[(size_t)(sp + 2) * part_stride + 2 + d], sh_w[sp + 2], a2);
+            a3 = fmaf(base[(size_t)(sp + 3) * part_stride + 2 + d], sh_w[sp + 3], a3);
+        }
+        for (; sp < splits; ++sp) a0 = fmaf(base[(size_t)sp * part_stride + 2 + d], sh_w[sp], a0);
+        const float a = (a0 + a1) + (a2 + a3);
+        const size_t oidx = ((size_t)t * nq + h_q) * HD + d;
+        const float gt = (gate_attn != nullptr) ? (1.0f / (1.0f + expf(-to_f(gate_attn[oidx])))) : 1.0f;
+        const float inv_l = (L > 0.0f) ? (1.0f / L) : 0.0f;
+        out[oidx] = to_b((a * inv_l) * gt);
+    }
+}
+
 // Prefill FlashAttention: MMA QK^T + MMA P@V (mma.m16n8k16) + on-the-fly d_rel bias + sinks + gate.
 constexpr int PF_BQ = 64;
 constexpr int PF_BK = 32;
@@ -1615,7 +1874,6 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
                    int nq, int nkv, int d_rel, int rel_extent, int window, int ring_cap,
                    int64_t kv_stride, int rel_transposed) {
     static_assert(HD % 16 == 0, "HD must be a multiple of 16");
-    static_assert(PF_BQ >= PF_BK, "PF_BQ must be >= PF_BK for Q/V smem reuse");
     pdl_trigger();
     pdl_wait_launder(q, r, rel_proj, sink, gate_attn, kv_k, kv_v, ws_k, ws_v, out, seq_ids,
                      positions);
@@ -1624,17 +1882,19 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
     constexpr int MMA_KT = HD / 16;
     constexpr int MMA_OT = HD / 8;
 
+    // Q is staged once and held in registers; its smem is then reused for the
+    // double-buffered K/V tiles, filled with cp.async one tile ahead (#52).
     __shared__ __align__(16) union {
         bf16 Qs[PF_BQ][MMA_LD];
-        bf16 Vs[PF_BK][MMA_LD];
+        struct {
+            bf16 K[2][PF_BK][MMA_LD];
+            bf16 V[2][PF_BK][MMA_LD];
+        } kv;
     } qv_smem;
-    __shared__ __align__(16) bf16 Ks[PF_BK][MMA_LD];
     __shared__ __align__(16) bf16 Rs[PF_BQ][32];
     __shared__ int sh_slot[PF_BQ];
     __shared__ int sh_pq[PF_BQ];
     __shared__ int sh_klo[PF_BQ];
-    __shared__ const bf16 *sh_k_src[PF_BK];
-    __shared__ const bf16 *sh_v_src[PF_BK];
 
     const int qt0 = blockIdx.x * PF_BQ;
     const int h_q = blockIdx.y;
@@ -1697,7 +1957,7 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
     for (int i = 0; i < MMA_KT; ++i) {
         ty_ldm4(qf[i], &qv_smem.Qs[R + ld_row][16 * i + ld_col]);
     }
-    __syncthreads();  // ensure all warps finish reading Qs before Vs overwrites qv_smem
+    __syncthreads();  // all warps hold Q in registers before the K/V buffers overwrite Qs
 
     const int row0 = R + (lane >> 2);
     const int row1 = row0 + 8;
@@ -1756,13 +2016,21 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
             wkmax = max(wkmax, sh_pq[rr]);
         }
 
-        for (int kb = run_kmin; kb <= run_kmax; kb += PF_BK) {
+        // queue the cp.async copies of the tile starting at key kb into buffer buf
+        auto issue = [&](int kb, int buf) {
             const int kc = min(PF_BK, run_kmax - kb + 1);
-            if (tid < PF_BK) {
-                const bf16 *ks = nullptr;
-                const bf16 *vs = nullptr;
-                if (tid < kc) {
-                    const int pk = kb + tid;
+            constexpr int PER_ROW = HD / 8;
+            constexpr int TOTAL = PF_BK * PER_ROW;
+            for (int i = tid; i < TOTAL; i += PF_THREADS) {
+                const int krow = i / PER_ROW;
+                const int g = i - krow * PER_ROW;
+                // zero-filled rows still need an aligned, mapped source address:
+                // ws_k / ws_v are checked non-null for SWA, kv_k / kv_v may not be
+                const bf16 *ks = (ring_cap > 0) ? ws_k : k_slot_base;
+                const bf16 *vs = (ring_cap > 0) ? ws_v : v_slot_base;
+                const bool valid = krow < kc;
+                if (valid) {
+                    const int pk = kb + krow;
                     if (ring_cap == 0) {
                         const int64_t off = (int64_t)pk * nkv * HD;
                         ks = k_slot_base + off;
@@ -1782,28 +2050,27 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
                         }
                     }
                 }
-                sh_k_src[tid] = ks;
-                sh_v_src[tid] = vs;
+                // invalid rows are zero-filled (src-size 0: nothing is read)
+                ty_cp_async_16(&qv_smem.kv.K[buf][krow][8 * g], ks + 8 * g, valid);
+                ty_cp_async_16(&qv_smem.kv.V[buf][krow][8 * g], vs + 8 * g, valid);
             }
-            __syncthreads();
+            ty_cp_async_commit();
+        };
 
-            {
-                constexpr int PER_ROW = HD / 8;
-                constexpr int TOTAL = PF_BK * PER_ROW;
-                for (int i = tid; i < TOTAL; i += PF_THREADS) {
-                    const int krow = i / PER_ROW;
-                    const int g = i - krow * PER_ROW;
-                    const bf16 *ks = sh_k_src[krow];
-                    const bf16 *vs = sh_v_src[krow];
-                    uint4 kv = (ks != nullptr) ? *reinterpret_cast<const uint4 *>(ks + 8 * g)
-                                               : make_uint4(0, 0, 0, 0);
-                    uint4 vv = (vs != nullptr) ? *reinterpret_cast<const uint4 *>(vs + 8 * g)
-                                               : make_uint4(0, 0, 0, 0);
-                    *reinterpret_cast<uint4 *>(&Ks[krow][8 * g]) = kv;
-                    *reinterpret_cast<uint4 *>(&qv_smem.Vs[krow][8 * g]) = vv;
-                }
+        // an empty key range (no valid position) queues nothing
+        if (run_kmin <= run_kmax) issue(run_kmin, 0);
+        int buf = 0;
+        for (int kb = run_kmin; kb <= run_kmax; kb += PF_BK, buf ^= 1) {
+            const int kc = min(PF_BK, run_kmax - kb + 1);
+            if (kb + PF_BK <= run_kmax) {
+                issue(kb + PF_BK, buf ^ 1);
+                ty_cp_async_wait<1>();  // tile kb landed, kb + PF_BK may still be in flight
+            } else {
+                ty_cp_async_wait<0>();  // last tile: nothing left in flight
             }
             __syncthreads();
+            auto &Ks = qv_smem.kv.K[buf];
+            auto &Vs = qv_smem.kv.V[buf];
 
             const bool warp_skip = (wkmax < kb) || (wkmin > kb + kc - 1);
             if (!warp_skip) {
@@ -1945,7 +2212,7 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
 #pragma unroll
                     for (int d2 = 0; d2 < MMA_OT / 2; ++d2) {
                         uint32_t vf[4];
-                        ty_ldm4t(vf, &qv_smem.Vs[vrow][16 * d2 + ld_col]);
+                        ty_ldm4t(vf, &Vs[vrow][16 * d2 + ld_col]);
                         uint32_t vb0[2] = {vf[0], vf[1]};
                         uint32_t vb1[2] = {vf[2], vf[3]};
                         ty_mma16816(acc[2 * d2], pf, vb0);
@@ -2791,7 +3058,39 @@ extern "C" int ty_inkling_attn_decode(const void *q, const void *kv_k, const voi
     if (T <= 0) return 0;
     if (nq <= 0 || nkv <= 0 || (nq % nkv) != 0 || hd <= 0 || hd > 256) return -1;
 
-    int s_max = max_splits;
+    // grouped path (#52): hd 128, 16-byte aligned rows, up to 4 q heads per kv head
+    const int nrep = nq / nkv;
+    const bool gqa =
+        (hd == 128) && nrep >= 1 && nrep <= 4 && (ring_cap > 0 || (kv_stride & 7) == 0) &&
+        (((((uintptr_t)q) | ((uintptr_t)kv_k) | ((uintptr_t)kv_v)) & 15) == 0);
+    int g_max = std::min(max_splits, ATTN_DEC_MAX_SPLITS_GQA);
+    if (window > 0) g_max = std::min(g_max, (window + ATTN_GQA_SPLIT_KV - 1) / ATTN_GQA_SPLIT_KV);
+    if (workspace != nullptr && gqa && g_max > 1) {
+        const int s_max = g_max;
+        size_t need = ty_inkling_attn_decode_workspace_bytes(T, nq, hd, s_max);
+        if (workspace_bytes < need) return -1;
+        auto launch = [&](auto kern) {
+            return launch_pdl(kern, dim3(nkv, T, s_max), dim3(ATTN_DEC_THREADS), 0,
+                              (cudaStream_t)stream, (const bf16 *)q, (const bf16 *)kv_k,
+                              (const bf16 *)kv_v, rel_logits, (float *)workspace, seq_ids,
+                              positions, T, nq, nkv, rel_extent, window, ring_cap, kv_stride,
+                              rel_is_f32, s_max);
+        };
+        switch (nrep) {
+            case 1: TY_CHECK(launch(k_attn_decode_gqa<1>)); break;
+            case 2: TY_CHECK(launch(k_attn_decode_gqa<2>)); break;
+            case 3: TY_CHECK(launch(k_attn_decode_gqa<3>)); break;
+            default: TY_CHECK(launch(k_attn_decode_gqa<4>)); break;
+        }
+        TY_CHECK(launch_pdl(k_attn_decode_gqa_comb, dim3(nq, T), dim3(ATTN_DEC_THREADS), 0,
+                            (cudaStream_t)stream, (const float *)workspace, (const bf16 *)sink,
+                            (const bf16 *)gate_attn, (bf16 *)out, positions, T, nq, window,
+                            s_max));
+        return 0;
+    }
+
+    // the per-q-head kernel keeps its old cap of 8 splits of >= 256 keys
+    int s_max = std::min(max_splits, 8);
     if (window > 0) {
         int win_splits = (window + ATTN_DEC_SPLIT_KV - 1) / ATTN_DEC_SPLIT_KV;
         if (win_splits < s_max) s_max = win_splits;
