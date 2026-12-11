@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "tenyak-cuda"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "memmap2",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "tenyak-engine"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "serde_json",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "tenyak-model"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "io-uring",
  "libc",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "tenyak-serve"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "llguidance",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "tenyak-tokenizer"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fancy-regex",
  "serde",
