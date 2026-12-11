@@ -11,6 +11,16 @@ debug = false
 [profile.dev]
 opt-level = 1
 
+# For the kernel edit-test loop only (`cargo build --profile dev-release`,
+# binaries in target/dev-release/): a kernel change re-links every bin, and
+# thin LTO with one codegen unit makes that ~31 s under `release`. Never use
+# it for perf numbers, the gate, or baselines.
+[profile.dev-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 # Project-wide lint policy (`cargo clippy --workspace --all-targets` is clean).
 # Allowed on purpose, for numeric/kernel-host code:
 # * neg_cmp_op_on_partial_ord: `!(x < y)` is how a check also rejects NaN.
