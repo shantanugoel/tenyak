@@ -195,16 +195,42 @@ NEEDS = {
 NEEDS["sanitize"] = NEEDS["fast"]
 # decodecheck exits non-zero by design: these three tiny-magnitude DeltaNet tensors are its known failures
 DECODECHECK_KNOWN = ["step.7.deltanet.2.core", "step.7.deltanet.2.norm_out", "step.7.deltanet.2.out"]
+
+
+def decodecheck_verdict(rc, out):
+    """(ok, why): decodecheck ran to its end (exit 1 and its summary line, so a
+    crash after the known failures cannot pass) with exactly the known failures."""
+    fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
+    done = rc == 1 and re.search(r"^\d+ checks over .* SOME FAILED$", out, re.M) is not None
+    if fails != DECODECHECK_KNOWN:
+        return False, f"failures {fails}"
+    if not done:
+        return False, f"known failures but did not complete (rc={rc}, no summary line)"
+    return True, "exactly the 3 known failures"
 # compute-sanitizer suppressions (see docs/DEVELOPING.md "Sanitizer"): passed only if the file exists
-SANITIZER_TIMEOUT = 600  # s; the slowest row takes ~75 s, so a stall fails here instead of hanging the gate
+SANITIZER_TIMEOUT = 240  # s; the slowest row takes ~75 s, so a stall fails here (and its process tree is killed) instead of hanging the gate
 SANITIZER_SUPP = "tools/sanitizer/suppressions.xml"
 
 
 def _killpg(pid):
+    """SIGKILL the step's process group, then any survivor of its session (a
+    descendant that called setsid).  `pid` is a step the gate started."""
     try:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    me = os.getpid()
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) == me:
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                stat = f.read()
+            # pid (comm) state ppid pgrp session ...: comm may hold spaces and parens
+            if int(stat.rsplit(")", 1)[1].split()[3]) == pid:
+                os.kill(int(d), signal.SIGKILL)
+        except (OSError, ValueError, IndexError):
+            pass
 
 
 _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -503,7 +529,11 @@ class Gate:
             rc = p.returncode
         except subprocess.TimeoutExpired:
             _killpg(p.pid)
-            out = (p.communicate()[0] or "") + f"\n[gate] TIMEOUT after {timeout}s"
+            try:
+                out = (p.communicate(timeout=30)[0] or "") + f"\n[gate] TIMEOUT after {timeout}s"
+            except subprocess.TimeoutExpired:  # something still holds the pipe open
+                p.kill()
+                out = f"[gate] TIMEOUT after {timeout}s (output pipe still held open after the kill)"
             rc = -9
         except BaseException:
             _killpg(p.pid)
@@ -681,9 +711,8 @@ class Gate:
 
         def decodecheck():
             rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env=L3)
-            fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
-            self.check("fast", "decodecheck", fails == DECODECHECK_KNOWN,
-                       "exactly the 3 known failures" if fails == DECODECHECK_KNOWN else f"failures {fails}")
+            ok, why = decodecheck_verdict(rc, out)
+            self.check("fast", "decodecheck", ok, why)
 
         items.append(("fast", "decodecheck", decodecheck))
         # forwardcheck / mtpcheck write and read back a scratch directory: one each,
@@ -750,6 +779,8 @@ class Gate:
 
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model"]
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=98)
+        # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
+        test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
         # --nocapture ensures crosscheck's `skipping: no vocabulary` eprintln is never hidden by libtest
         test("tokenizer crosscheck",
@@ -806,9 +837,12 @@ class Gate:
         exactly the 3 known failures."""
         cmd, env, pattern = self.tiny_specs[name]
         if name in ("forwardcheck tiny", "mtpcheck tiny"):  # their scratch directory, apart from `fast`'s
-            cmd = cmd[:-1] + [cmd[-1] + "-san"]
+            cmd = cmd[:-1] + [cmd[-1] + f"-{tool}"]
         label = f"{tool} {name}"
-        san = ["compute-sanitizer", "--tool", tool, "--error-exitcode", "99", "--print-limit", "100"]
+        # one tracked process (the checks are single-process); --kill: the target dies
+        # with a lost sanitizer connection instead of spinning on its own
+        san = ["compute-sanitizer", "--tool", tool, "--target-processes", "application-only", "--kill",
+               "--error-exitcode", "99", "--print-limit", "100"]
         if tool == "memcheck":
             san += ["--padding", "4096"]  # a read just past a cudaMalloc lands in a guard
         if os.path.exists(os.path.join(ROOT, SANITIZER_SUPP)):
@@ -821,8 +855,7 @@ class Gate:
             m = re.findall(r"^========= ERROR SUMMARY: (\d+) errors?", out, re.M)
             n = int(m[-1]) if m else None
         if name == "decodecheck":
-            fails = sorted(set(re.findall(r"^(step\S+)\s.*FAIL", out, re.M)))
-            own, own_why = fails == DECODECHECK_KNOWN, f"failures {fails}"
+            own, own_why = decodecheck_verdict(rc, out)
         else:
             own = rc == 0 and re.search(pattern, out, re.M) is not None
             tail = [l for l in out.strip().splitlines() if l and not l.startswith(("[", "="))]
@@ -837,7 +870,8 @@ class Gate:
         sanitizer processes contend in the driver and run slower than one after
         the other).  What it does not cover, run by hand when touching that code:
         kvpoolcheck (172 s under memcheck; host-side pool logic the other runs
-        already drive), schedcheck / prefixcheck at bf16 KV (the fp8 / nvfp4 runs
+        already drive), gdncheck under racecheck (the only run that reaches
+        k_gdn_chunk2; 1-3 min and flaky), schedcheck / prefixcheck at bf16 KV (the fp8 / nvfp4 runs
         take the same paths plus the quantised kernels), serve_e2e (a multi-process
         HTTP harness), storecheck --slice-fault (fault injection), and any
         racecheck of moefp8check (> 8 min).
