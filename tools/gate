@@ -84,8 +84,10 @@ import os
 import re
 import shutil
 import statistics
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -147,6 +149,13 @@ NEEDS = {
 }
 
 
+def _killpg(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 class Gate:
     def __init__(self, args):
         self.args = args
@@ -160,30 +169,78 @@ class Gate:
         self.env = dict(os.environ)
         self.env["PATH"] = "/usr/local/cuda-13.0/bin:" + self.env.get("PATH", "")
         self.env.setdefault("TENYAK_KERNEL_DIR", os.path.join(ROOT, "kernels"))
+        # the gate holds the exclusive lease: a script that calls tools/gpu must not wait for it
+        if os.environ.get("TENYAK_GATE_INNER") == "1":
+            self.env["TENYAK_GPU_LEASE"] = "0"
+        self.lock = threading.RLock()
+        self.steps = []  # one dict per step run, for the report's time table
+        self.stage_wall = {}  # stage label -> seconds
+        self.cur_stage = None
+        self.t0 = time.time()
+        self.live = set()  # pids (= process groups) of running children
+        self.aborting = False
 
     # ---- running things -------------------------------------------------
     def run(self, name, cmd, env=None, real=False, timeout=3600, cwd=ROOT):
         """Run `cmd`, log it, return (rc, output)."""
+        assert "tools/gpu" not in cmd[:2], "the gate already holds the lease"
         e = dict(self.env)
         e.update(env or {})
         if real:
             cmd = ["tools/memwatch"] + cmd
-        log = os.path.join(self.dir, "logs", re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".log")
         t0 = time.time()
+        if self.aborting:
+            return 130, "gate aborted"
+        # its own process group: memwatch and the binary under it die together
+        p = subprocess.Popen(cmd, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace", start_new_session=True)
         try:
-            p = subprocess.run(cmd, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, errors="replace", timeout=timeout)
-            out, rc = p.stdout, p.returncode
-        except subprocess.TimeoutExpired as x:
-            out, rc = (x.stdout or "") if isinstance(x.stdout, str) else "", -9
-            out += f"\n[gate] TIMEOUT after {timeout}s"
-        with open(log, "a") as f:
-            f.write(f"$ {' '.join(cmd)}\n{out}\n[gate] rc={rc} {time.time() - t0:.1f}s\n")
+            with self.lock:
+                self.live.add(p.pid)
+                if self.aborting:
+                    _killpg(p.pid)
+            out, _ = p.communicate(timeout=timeout)
+            rc = p.returncode
+        except subprocess.TimeoutExpired:
+            _killpg(p.pid)
+            out = (p.communicate()[0] or "") + f"\n[gate] TIMEOUT after {timeout}s"
+            rc = -9
+        except BaseException:
+            _killpg(p.pid)
+            p.wait()
+            raise
+        finally:
+            with self.lock:
+                self.live.discard(p.pid)
+        self.log_step(name, cmd, out, rc, t0)
         return rc, out
 
+    def abort(self):
+        """Kill every running step (each is a process group of its own)."""
+        with self.lock:
+            self.aborting = True
+            for pid in self.live:
+                _killpg(pid)
+
+    def log_step(self, name, cmd, out, rc, t0):
+        secs = time.time() - t0
+        log = os.path.join(self.dir, "logs", re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".log")
+        with open(log, "a") as f:
+            f.write(f"$ {' '.join(cmd)}\n{out}\n[gate] rc={rc} {secs:.1f}s\n")
+        m = re.search(r"^min_avail=(\d+)G", out, re.M)
+        self.record(name, t0, secs, rc, int(m.group(1)) if m else None)
+
+    def record(self, name, t0, secs, rc, min_avail=None, hold="-"):
+        th = threading.current_thread()
+        with self.lock:
+            self.steps.append({"stage": self.cur_stage, "name": name, "start": t0 - self.t0, "secs": secs, "rc": rc,
+                               "lane": "main" if th is threading.main_thread() else th.name, "hold": hold,
+                               "min_avail": min_avail})
+
     def check(self, stage, name, ok, detail):
-        self.checks.append((stage, name, bool(ok), detail))
-        print(f"  {'PASS' if ok else 'FAIL'}  {name:<34} {detail}", flush=True)
+        with self.lock:
+            self.checks.append((stage, name, bool(ok), detail))
+            print(f"  {'PASS' if ok else 'FAIL'}  {name:<34} {detail}", flush=True)
 
     def expect(self, stage, name, cmd, pattern, env=None, real=False, detail_re=None):
         """A check that passes when it exits 0 and its output matches `pattern`."""
@@ -767,14 +824,23 @@ class Gate:
             sys.exit(2)
         print(f"gate: {head[:9]}{' + uncommitted changes' if dirty else ''}, stages {' '.join(self.stages)}; logs {self.dir}")
         t0 = time.time()
+        # SIGINT already raises KeyboardInterrupt; these unwind the same way, so the
+        # running step is killed.  An ignored signal (nohup) stays ignored.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                signal.signal(sig, lambda s, f: sys.exit(128 + s))
         if not a.no_build:
+            self.cur_stage = "build"
             rc, out = self.run("build", ["cargo", "build", "--release", "--workspace"], timeout=3600)
             self.check("build", "cargo build --release", rc == 0, "ok" if rc == 0 else out.strip().splitlines()[-1][:110])
             if rc != 0:
                 return self.finish(head, dirty, t0)
         for s in self.stages:
+            self.cur_stage = s
             print(f"== {s}", flush=True)
+            t = time.time()
             getattr(self, f"stage_{s}")()
+            self.stage_wall[s] = self.stage_wall.get(s, 0) + time.time() - t
         if a.update_baseline or a.merge_baseline:
             self.write_baseline(head, dirty, merge=a.merge_baseline)
         return self.finish(head, dirty, t0)
@@ -810,6 +876,16 @@ class Gate:
             f.write("\n")
         print(f"baseline written: {BASELINE} ({len(metrics)} metrics)")
 
+    def time_report(self, t0):
+        walls = ", ".join(f"{k} {v / 60:.1f} min" for k, v in self.stage_wall.items())
+        lines = ["", "## time", f"total {(time.time() - t0) / 60:.1f} min; per stage: {walls}", "",
+                 "| # | start | stage | step | lane | holder | s | rc | min avail |", "|---|---|---|---|---|---|---|---|---|"]
+        for i, x in enumerate(sorted(self.steps, key=lambda x: x["start"]), 1):
+            avail = "" if x["min_avail"] is None else f"{x['min_avail']} GiB"
+            lines.append(f"| {i} | {x['start']:.1f} | {x['stage']} | {x['name']} | {x['lane']} | {x['hold']} | "
+                         f"{x['secs']:.1f} | {x['rc']} | {avail} |")
+        return lines
+
     def finish(self, head, dirty, t0):
         ok = all(c[2] for c in self.checks)
         lines = [f"# gate {'PASS' if ok else 'FAIL'}: {head[:9]}{' (dirty tree)' if dirty else ''}",
@@ -824,9 +900,11 @@ class Gate:
                              f"{'' if tol is None else f'{tol}%'} | {st} | {note} |")
         elif self.metrics:
             lines += ["", "| metric | value |", "|---|---|"] + [f"| {k} | {v} |" for k, v in sorted(self.metrics.items())]
+        lines += self.time_report(t0)
         report = "\n".join(lines) + "\n"
         open(os.path.join(self.dir, "report.md"), "w").write(report)
-        json.dump({"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics},
+        json.dump({"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics,
+                   "steps": self.steps, "stage_wall": self.stage_wall},
                   open(os.path.join(self.dir, "report.json"), "w"), indent=1)
         print("\n" + report)
         if not dirty and set(STAGES) - set(OPTIONAL) <= set(self.stages):
