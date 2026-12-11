@@ -54,10 +54,11 @@ tools/gpu ./target/release/opstest                   # short run: shared bench l
 tools/gpu --exclusive ./target/release/ctxbench ...  # benchmark: exclusive
 ```
 
-It takes two advisory flock leases in order: `tmp/gpu.bench.lock` (benchmarks
-exclusive, short runs shared — a benchmark drains running short runs and
-blocks new ones) and `tmp/gpu.lock` (exclusive for everyone). They only work
-because everyone uses them.
+It takes advisory flock leases in order: `tmp/gpu.mem.lock` (only with
+`--needs-gib N`, which also waits for that much `MemAvailable`),
+`tmp/gpu.bench.lock` (benchmarks exclusive, short runs shared — a benchmark
+drains running short runs and blocks new ones) and `tmp/gpu.lock` (exclusive
+for everyone). They only work because everyone uses them.
 
 **Do not run a long benchmark unless the task asks for one.** The parent
 thread owns the long-context runs (512k / 1M). Delegated tasks use short
@@ -75,6 +76,11 @@ kill <holder pid>                                                # by PID, never
 Its IPC handle is published in `/dev/shm/tenyak-hold-*`. While it runs 67.7 GiB is taken: an engine with `TENYAK_HOLD=0`, a second
 checkpoint or a PyTorch reference will not fit beside it. Stop it before a
 cold-boot measurement.
+
+`tools/gate` starts and stops holders of its own (BF16, then FP8): while it
+runs `/dev/shm/tenyak-hold-*` exists and up to ~68 GiB is held. A holder that
+is already running makes it exit 2, and it ignores `TENYAK_HOLD` from the
+environment.
 
 ## Traps that have already cost hours
 
@@ -115,10 +121,16 @@ cold-boot measurement.
 **Merge to `main` only on a full `tools/gate` PASS:**
 
 ```bash
-tools/gate                  # everything, ~42 min, exit 0 = pass
-tools/gate fast cpu         # ~3 min: run at least this before calling a change safe
+tools/gate                  # everything, ~40 min, exit 0 = pass
+tools/gate fast cpu         # ~2.5 min: run at least this before calling a change safe
 tools/gate correct exact    # any subset of: fast cpu correct exact fp8 inkling perf
+tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
 ```
+
+After the cold-load checks, `correct` and `fp8` run each real-model check
+against a weight holder; a step that was meant to and did not map it fails, as
+does a cold-load step that did. Inkling, `perf` and BF16 `exact` never use one.
+The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
