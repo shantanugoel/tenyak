@@ -65,16 +65,16 @@ gives 478, +1.4e-2 and 1.0e-2, so the change is within the noise.
 `tools/prof/floor.py` for bytes, `tools/prof/decbreak` for the trace, `ctxbench
 --decode 256 --repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`):
 
-A token reads 5.55 GB of weights (48 layer visits: 2.79 GB dense, 1.84 GB for 8
-of 128 experts per visit, 0.92 GB `lm_head`), 23.6 ms at 235 GB/s, plus the KV
+A token reads 5.49 GB of weights (48 layer visits: 2.73 GB dense, 1.84 GB for 8
+of 128 experts per visit, 0.92 GB `lm_head`), 23.4 ms at 235 GB/s, plus the KV
 it attends over: 6 MB at 32 tokens, 436 MB at 8k (167.8 MB sliding window,
 268.4 MB global).
 
 | context | 32 tokens | 8k |
 |---|---:|---:|
 | ms/token | 34.11 | 35.80 |
-| floor (weights + KV) | 23.64 | 25.47 |
-| ratio | 1.44× | 1.41× |
+| floor (weights + KV) | 23.40 | 25.23 |
+| ratio | 1.46× | 1.42× |
 
 | bucket, ms per token (nsys, PDL on, marginal) | 32 tokens | 8k |
 |---|---:|---:|
@@ -86,10 +86,10 @@ it attends over: 6 MB at 32 tokens, 436 MB at 8k (167.8 MB sliding window,
 | GPU span | 33.83 | 35.58 |
 | host gap between steps | 0.89 | 0.92 |
 
-- `lm_head` runs at the floor (922 MB in 3.9 ms, 235 GB/s). The 10 ms over it
+- `lm_head` runs at the floor (922 MB in 3.9 ms, 235 GB/s). The 10.5 ms over it
   is spread over fixed-cost kernels. MoE +4.6 ms: the NVFP4/MXFP8 expert GEMVs read
   their 1.84 GB at 164 GB/s (70%: 11.2 ms against 7.8) and the router, sort,
-  quantise, SwiGLU and combine kernels add 1.2. Dense + attention block +5.4 ms:
+  quantise, SwiGLU and combine kernels add 1.2. Dense + attention block +5.7 ms:
   96 single-block `k_attn_res` launches cost 3.2 ms, and short conv, message
   gate, cross-pass and decode attention are small kernels that PDL does not fully
   hide.
@@ -98,7 +98,7 @@ it attends over: 6 MB at 32 tokens, 436 MB at 8k (167.8 MB sliding window,
   take at most half of that: 0.9 ms at 8k. At 128k the KV floor is 19.0 ms of
   the 54.6 ms step, so it can pay there (up to ~9.5 ms).
 - Issue #66 estimated 22.6 ms; it left out the expert block scales and the
-  four MXFP8 layers (8-bit weights), which put the weight floor at 23.6 ms.
+  four MXFP8 layers (8-bit weights), which put the weight floor at 23.4 ms.
 
 ## Prefill
 

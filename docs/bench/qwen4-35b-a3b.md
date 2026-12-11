@@ -91,7 +91,7 @@ kernel is charged only the time it adds past the previous kernel's end):
   is unaffected.
 - With `TENYAK_PDL=0` the span is 28.2 / 30.1 / 35.8 ms: the small kernels
   stop hiding under the GEMV prefetch (dense +1.5 ms, GDN −0.4, HC +0.5), but
-  select and scoring do not move. Per-kernel rows, PDL-off traces and the 8k
+  select and scoring barely move (`k_qsa_select` 4.98 → 5.30 ms at 512k). Per-kernel rows, PDL-off traces and the 8k
   real-text run: `tools/prof/decbreak` (`kbreak.py --diff` compares two traces).
 
 **Speculative, one stream, by prompt** (BF16, `schedbench`, 256 tokens, ms/token):

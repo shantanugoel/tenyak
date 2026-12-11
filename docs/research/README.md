@@ -37,7 +37,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Rewrite GDN recurrent decode kernel (FLA-style) | **rejected** (analysis): ≤ 1.4 ms available; recurrence hidden under PDL | — |
 | Persistent decode megakernel | **open**: not pursued; decode is at 1.13× its floor | — |
 | Qwen4 FP8 decode growth with context: single-block `k_qsa_select`, indexer scoring | **open**: 8k → 512k adds 7.5 ms/token, 92% of it select (0.25 → 4.98 ms) and scoring (0.27 → 2.37) | #66, #33 |
-| Inkling decode at 1.44× its 23.6 ms floor | **open**: expert GEMVs at 70% of bandwidth (+3.4 ms), 96 single-block `k_attn_res` 3.2 ms, ~20 small kernels ~3 ms; KV is not the gap | #66 |
+| Inkling decode at 1.46× its 23.4 ms floor | **open**: expert GEMVs at 70% of bandwidth (+3.4 ms), 96 single-block `k_attn_res` 3.2 ms, ~20 small kernels ~3 ms; KV is not the gap | #66 |
 | MTP head KV holds its own draft rows at depth ≥ 2 (vLLM rebuilds them) | **open**: negligible at measured scale; unmeasured since k=2 | — |
 | L2 prefetch / persistence of weights | **rejected**: slower in every form; `createpolicy` faults on sm_121 | b7e7e0d |
 | Exact `lm_head` pruning for the trunk | **rejected** (analysis): bounds looser than the logit margins | — |
@@ -136,13 +136,13 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Quantised indexer pooled keys | **open**: 3% more tokens; changes selections | — |
 | GDN state in bf16 | **open**: halves 61.6 MiB/stream; a numerics change | — |
 | Prefix snapshot-pool fairness; live-end resume from a busy slot | **open** | #59 |
+| Overlap engine construction with first cold reads | **open**: cold 2k first forward 7.8 s vs 6.3 s read floor | — |
 
 ## Serving
 
 | idea | outcome | pointer |
 |---|---|---|
 | Cache the token ids of chat segments | **adopted**: encoding a 64k-token history 20 ms → 0.75 ms on the next turn | #67 |
-| Overlap engine construction with first cold reads | **open**: cold 2k first forward 7.8 s vs 6.3 s read floor | — |
 
 ## Corrections to earlier claims
 

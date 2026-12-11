@@ -85,7 +85,7 @@ def inkling(tensors, cfg, ctxs, bw):
     start, end, passes = loop["core_start"], loop["core_end"], loop["num_passes"]
     layers, per_tok, experts = t["num_hidden_layers"], t["num_experts_per_tok"], t["n_routed_experts"]
     visits = {l: passes if start <= l < end else 1 for l in range(layers)}
-    dense, routed = {}, {}
+    dense, routed, ctrl = {}, {}, {}
     for name, (_, b) in tensors.items():
         m = re.match(r"model\.llm\.layers\.(\d+)\.(.*)", name)
         if not m:
@@ -93,10 +93,14 @@ def inkling(tensors, cfg, ctxs, bw):
         l, rest = int(m.group(1)), m.group(2)
         if rest.startswith("mlp.experts."):
             routed[l] = routed.get(l, 0) + b * per_tok / experts
+        elif rest.startswith("controllers."):
+            # read only on the passes that have a previous pass to read from
+            ctrl[l] = ctrl.get(l, 0) + b
         else:
             dense[l] = dense.get(l, 0) + b
     n_visits = sum(visits.values())
     d = sum(dense[l] * v for l, v in visits.items())
+    d += sum(ctrl[l] * max(0, visits[l] - 1) for l in ctrl)
     e = sum(routed[l] * v for l, v in visits.items())
     unembed_rows = tensors["model.llm.unembed.weight"][0]
     lm_head = t["unpadded_vocab_size"] * unembed_rows[1] * 2
