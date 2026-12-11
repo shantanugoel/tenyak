@@ -4,7 +4,9 @@
     python3 tools/prof/kbreak.py TRACE.sqlite [--steps 32] [--csv OUT.csv] [--log CTXBENCH.log]
     python3 tools/prof/kbreak.py --diff A.sqlite B.sqlite [--steps 32]
 
-A step ends at the lm_head launch.  Only graph-replayed steps are accepted
+A step ends at the lm_head launch, plus whatever a graphed step then launches
+outside its graph without a host gap (Inkling's drafter appends its context
+there: bucket `after_head`).  Otherwise only graph-replayed steps are accepted
 (`--allow-eager` overrides): a decode traced while the weight warmer runs is
 eager and slower.  Each kernel is charged its *marginal* time (what it adds
 past the latest end before it, so PDL overlap is not counted twice); idle time
@@ -20,15 +22,16 @@ import sys
 
 # First match wins.  Matched against the kernel's short name (lm_head: below).
 BUCKETS = [
-    ("lm_head", r"k_lm_head|k_argmax|k_softcap|k_rel_logits"),
+    ("lm_head", r"k_argmax|k_softcap"),
     ("qsa_select", r"k_qsa_select"),
     ("qsa_index_score", r"k_qsa_(slot_map|pool|tail_update|score|score_tiled|prep_q|score_mma)"),
     ("qsa_attn", r"k_qsa_(attn|attn_part|attn_comb|attn_comb2|cache_write|cache_write_q|norm_heads|rope|q_prep|gate_strided|tc_)"),
-    ("moe", r"k_moe_|k_moed_|k_fp8_dequant|k_inkling_moe|k_router_topk|k_swiglu_"),
+    ("moe", r"k_moe_|k_moed_|k_fp8_dequant|k_inkling_moe|k_router_topk|k_swiglu_|k_lm_head|k_quant_"),
     ("gdn", r"gdn|k_conv1d|k_causal_conv1d|k_norm_gated"),
     ("hc", r"k_hc"),
-    ("inkling_attn", r"k_attn_decode|k_split_|k_qkvr|k_swa_ring|k_attn_res|k_sconv|k_msg_gate|k_cross_pass"),
+    ("inkling_attn", r"k_attn_decode|k_split_|k_qkvr|k_rel_logits|k_swa_ring|k_attn_res|k_sconv|k_msg_gate|k_cross_pass"),
     ("ple", r"k_ple|k_gather_rows"),
+    ("drafter", r"k_df_|k_dspark"),
     ("dense_gemm", r"k_skinny|gemv|gemm|xmma|nvjet|cutlass|[Kk]ernel"),
     ("norm_misc", r"k_rmsnorm|k_add|k_mul|k_silu|k_sigmoid|k_scale|k_rope|k_repeat_streams|bf16_to_f32|f32_to_bf16"),
 ]
@@ -41,19 +44,23 @@ def tidy(demangled):
 
 
 class Kernel:
-    __slots__ = ("start", "end", "short", "name", "gx", "gy", "graph")
+    __slots__ = ("start", "end", "short", "name", "gx", "gy", "graph", "tail")
 
     def __init__(self, row):
         self.start, self.end, self.short, demangled, self.gx, self.gy, node = row
         self.name = tidy(demangled)
         self.graph = node is not None
+        self.tail = False
 
     def is_head(self):
         # Qwen4's lm_head shares its instantiation with the wide dense
-        # projections; only the grid tells them apart (gridX 15520 vs <= 1024).
-        return self.short.startswith("k_lm_head") or (self.short == "k_skinny" and self.gx >= 8000)
+        # projections (gridX 15520 vs <= 1024), and Inkling's with its MoE
+        # router (12504 vs 32): only the grid tells them apart.
+        return (self.short.startswith("k_lm_head") or self.short == "k_skinny") and self.gx >= 8000
 
     def bucket(self):
+        if self.tail:
+            return "after_head"
         if self.is_head():
             return "lm_head"
         for bucket, pattern in BUCKETS:
@@ -71,28 +78,38 @@ def load(path):
         "order by k.start")]
 
 
-def split_steps(kernels, marker):
-    """Steps ending at each marker.  The kernels before the first marker and
-    after the last are not steps."""
-    steps, cur, seen = [], [], False
+def split_steps(kernels, marker, gap_us):
+    """Steps ending at each marker, each with its tail: the eager kernels that
+    follow a graphed marker without a host gap.  The kernels before the first
+    marker and after the last are not steps."""
+    steps, cur, seen, tail_end = [], [], False, None
     for k in kernels:
+        if tail_end is not None and not k.graph and k.start - tail_end <= gap_us * 1000:
+            k.tail = True
+            k.name += " (after head)"   # its own row, apart from the same kernel in the graph
+            if steps and not cur:
+                steps[-1].append(k)
+            tail_end = max(tail_end, k.end)
+            continue
+        tail_end = None
         cur.append(k)
         if k.is_head() if marker is None else re.search(marker, k.name):
             if seen:
                 steps.append(cur)
             cur, seen = [], True
+            tail_end = k.end if k.graph else None
     return steps
 
 
 def analyse(path, args):
     kernels = load(path)
-    steps = split_steps(kernels, args.marker)
+    steps = split_steps(kernels, args.marker, args.gap_us)
     if len(steps) < args.steps + 1:
         sys.exit(f"{path}: only {len(steps)} steps between markers, need {args.steps + 1}")
     chosen = steps[-args.steps:]
     prev = steps[-args.steps - 1:-1]
 
-    eager = sum(1 for s in chosen if not all(k.graph for k in s))
+    eager = sum(1 for s in chosen if not all(k.graph or k.tail for k in s))
     if eager:
         if not args.allow_eager:
             sys.exit(f"{path}: {eager} of the last {args.steps} steps hold eager (non-graph) kernels; "
