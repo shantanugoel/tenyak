@@ -48,6 +48,11 @@ def anon(s):
     return "".join(out)
 
 
+class SassError(Exception):
+    """usage / cuobjdump problem: reported on stderr, exit code 2"""
+
+
+ARCH_RE = re.compile(r"code for (sm_\w+)")
 ADDR_RE = re.compile(r"^\s*/\*[0-9a-f]{4,}\*/")  # 4+ digits: kernels past 64 KiB
 WORD_RE = re.compile(r"^\s*/\* 0x[0-9a-f]+ \*/\s*$")
 FUNC_RE = re.compile(r"Function : (\S+)")
@@ -61,27 +66,34 @@ def objects(paths):
                 os.path.join(p, f) for f in os.listdir(p) if f.endswith(".o")
             )
             if not found:
-                sys.exit(f"sasscmp: no .o files in {p}")
+                raise SassError(f"no .o files in {p}")
             out += found
         elif os.path.isfile(p):
             out.append(p)
         else:
-            sys.exit(f"sasscmp: {p}: no such file or directory")
+            raise SassError(f"{p}: no such file or directory")
     return out
 
 
 def one_object(o):
     """cuobjdump one object -> [(normalised name, instruction list)]."""
-    r = subprocess.run(["cuobjdump", "-sass", o], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["cuobjdump", "-sass", o], capture_output=True, text=True)
+    except OSError as e:
+        raise SassError(f"cannot run cuobjdump (is /usr/local/cuda-13.0/bin on PATH?): {e}")
     if r.returncode != 0:
-        sys.exit(f"sasscmp: cuobjdump failed on {o}: {r.stderr.strip()}")
-    found, cur = [], None
+        raise SassError(f"cuobjdump failed on {o}: {r.stderr.strip()}")
+    found, cur, arch = [], None, "?"
     for line in r.stdout.splitlines():
+        a = ARCH_RE.search(line)
+        if a:
+            arch = a.group(1)  # sm_121 vs sm_121a with identical text must differ
+            continue
         m = FUNC_RE.search(line)
         if m:
             if cur is not None:
                 found.append(cur)
-            cur = (anon(m.group(1)), [])
+            cur = (anon(m.group(1)), [f"// {arch}"])
             continue
         if cur is None:
             continue
@@ -114,6 +126,14 @@ def add(cur, text):
 
 
 def main():
+    try:
+        return run()
+    except SassError as e:
+        print(f"sasscmp: {e}", file=sys.stderr)
+        return 2
+
+
+def run():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("pos", nargs="*", help="OLD NEW (one dir or .o each)")
     ap.add_argument("--old", nargs="+", default=[], metavar="PATH")
@@ -129,7 +149,7 @@ def main():
     new, ntext = kernels(objects(a.new))
     total = sum(old.values())
     if not total or not sum(new.values()):
-        sys.exit("sasscmp: no kernels found (empty cuobjdump output)")
+        raise SassError("no kernels found (empty cuobjdump output)")
     only_old, only_new = old - new, new - old
     if not only_old and not only_new:
         print(f"sasscmp: IDENTICAL ({total} kernels)")
