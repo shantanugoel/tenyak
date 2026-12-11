@@ -4,6 +4,7 @@
 pub mod benchprompt;
 pub mod dflash;
 pub mod dspark;
+pub mod foldcache;
 pub mod forward;
 pub mod mtp;
 pub mod pick;

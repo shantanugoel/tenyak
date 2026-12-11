@@ -424,7 +424,8 @@ impl DsparkDrafter {
 
         // fuse_weight -> alpha = softmax(fuse_weight.float(), dim=-1) rounded to BF16 -> FP32
         let fuse_id = req_mtp_tensor(&store, "mtp.fuse_weight", &[nl + 1, ntaps])?;
-        let fuse_raw = store.host_copy(fuse_id);
+        // (from the resident copy: the mmap's pages may have been evicted; #54)
+        let fuse_raw = crate::weights::resident_bytes(&store, fuse_id, "mtp.fuse_weight")?;
         let mut alpha_host = Vec::with_capacity((nl + 1) * ntaps);
         for row in 0..=nl {
             let mut vals = Vec::with_capacity(ntaps);
@@ -485,32 +486,17 @@ impl DsparkDrafter {
             let down_id = req_mtp_tensor(&store, &p("mlp.down_proj.weight"), &[h, inter])?;
 
             // Fuse [q_proj; k_proj; v_proj] into one contiguous weight for single-GEMM QKV.
-            let mut qkv_host = Vec::with_capacity(qkv_dim * h * 2);
-            qkv_host.extend_from_slice(store.host_bytes(q_id));
-            qkv_host.extend_from_slice(store.host_bytes(k_id));
-            qkv_host.extend_from_slice(store.host_bytes(v_id));
-            let qkv_proj = dbuf(qkv_host.len(), "qkv_proj")?;
-            qkv_proj
-                .copy_from_host(&qkv_host)
-                .map_err(|e| format!("dspark qkv upload: {e}"))?;
+            // (packed on the device from the resident weights, not from the
+            // mmap, whose pages a holder or the warmer has evicted; #54)
+            let qkv_proj = crate::weights::concat_resident(&store, &[q_id, k_id, v_id], 16, "dspark qkv_proj")?;
 
             // Fuse [k_proj_ctx; v_proj_ctx] into one contiguous weight for single-GEMM context KV.
-            let mut kv_ctx_host = Vec::with_capacity(2 * kv_dim * h * 2);
-            kv_ctx_host.extend_from_slice(store.host_bytes(k_ctx_id));
-            kv_ctx_host.extend_from_slice(store.host_bytes(v_ctx_id));
-            let kv_proj_ctx = dbuf(kv_ctx_host.len(), "kv_proj_ctx")?;
-            kv_proj_ctx
-                .copy_from_host(&kv_ctx_host)
-                .map_err(|e| format!("dspark kv_ctx upload: {e}"))?;
+            let kv_proj_ctx =
+                crate::weights::concat_resident(&store, &[k_ctx_id, v_ctx_id], 16, "dspark kv_proj_ctx")?;
 
             // Fuse [gate_proj; up_proj] into one contiguous weight for single-GEMM MLP.
-            let mut gu_host = Vec::with_capacity(2 * inter * h * 2);
-            gu_host.extend_from_slice(store.host_bytes(gate_id));
-            gu_host.extend_from_slice(store.host_bytes(up_id));
-            let gate_up_proj = dbuf(gu_host.len(), "gate_up_proj")?;
-            gate_up_proj
-                .copy_from_host(&gu_host)
-                .map_err(|e| format!("dspark gate_up upload: {e}"))?;
+            let gate_up_proj =
+                crate::weights::concat_resident(&store, &[gate_id, up_id], 16, "dspark gate_up_proj")?;
 
             layers.push(DsparkLayerWeights {
                 dflare_norm: store.device_ptr(dflare_id)? as *const c_void,
@@ -550,21 +536,42 @@ impl DsparkDrafter {
 
         let fold_w = dbuf(vocab_unpadded * rank * 2, "fold_w")?;
         let fold_b = dbuf(vocab_unpadded * 2, "fold_b")?;
-        dk::dspark_fold_fp64(
-            stream,
-            unembed_ptr,
-            hidden_out_w_ptr,
-            hidden_out_b_ptr,
-            fold_w.as_ptr(),
-            fold_b.as_ptr(),
+        // The fold is ~118 G FP64 FMAs (1.3 s on GB10) and depends only on the
+        // checkpoint: take it from the on-disk cache when it is there (#54).
+        let (w_bytes, b_bytes) = (vocab_unpadded * rank * 2, vocab_unpadded * 2);
+        let fold_key = crate::foldcache::key(
+            &store,
+            &[unembed, hidden_out_w_id, hidden_out_b_id],
             vocab_unpadded,
             h,
             rank,
+            stream,
         )
-        .map_err(|e| format!("dspark fold fp64: cuda {e}"))?;
-        stream
-            .sync()
-            .map_err(|e| format!("dspark fold fp64 sync: cuda {e}"))?;
+        .ok();
+        let cached = fold_key.as_ref().is_some_and(|k| {
+            crate::foldcache::load(k, fold_w.as_ptr(), w_bytes, fold_b.as_ptr(), b_bytes, stream)
+        });
+        if !cached {
+            dk::dspark_fold_fp64(
+                stream,
+                unembed_ptr,
+                hidden_out_w_ptr,
+                hidden_out_b_ptr,
+                fold_w.as_ptr(),
+                fold_b.as_ptr(),
+                vocab_unpadded,
+                h,
+                rank,
+            )
+            .map_err(|e| format!("dspark fold fp64: cuda {e}"))?;
+            stream
+                .sync()
+                .map_err(|e| format!("dspark fold fp64 sync: cuda {e}"))?;
+            if let Some(k) = &fold_key {
+                crate::foldcache::store(k, fold_w.as_ptr(), w_bytes, fold_b.as_ptr(), b_bytes, stream);
+            }
+        }
+        crate::profile::load_mark(if cached { "dspark: fold (from cache)" } else { "dspark: fold (computed)" });
 
         let w = DsparkWeights {
             alpha_f32,

@@ -1,7 +1,7 @@
 {
   "commit": "b8d6bc99202b8f0d20eb83d1448dc3727fec91b6",
   "dirty": false,
-  "recorded": "2026-12-11T12:18:05",
+  "recorded": "2026-12-11T12:38:25",
   "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8) or inkling_ (models/inkling-2-mini), DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline` (a metric with its own commit: `--merge-baseline`).",
   "metrics": {
     "cold_first_s": {
@@ -95,16 +95,16 @@
       "tol_pct": 15.0
     },
     "inkling_cold_first_s": {
-      "value": 5.2463,
+      "value": 2.8618,
       "higher_is_better": false,
       "tol_pct": 12.0,
-      "commit": "9614d987bf9c1bcd9415f0102350b2d114ccf20b"
+      "commit": "1994da3c2fc126633ce69bd575e6ac0137cda843"
     },
     "inkling_cold_resident_s": {
-      "value": 5.28,
+      "value": 2.9,
       "higher_is_better": false,
       "tol_pct": 12.0,
-      "commit": "9614d987bf9c1bcd9415f0102350b2d114ccf20b"
+      "commit": "1994da3c2fc126633ce69bd575e6ac0137cda843"
     },
     "inkling_decode_64k_ms": {
       "value": 54.45,
@@ -155,10 +155,10 @@
       "commit": "9614d987bf9c1bcd9415f0102350b2d114ccf20b"
     },
     "inkling_warm_first_s": {
-      "value": 3.3324,
+      "value": 0.9399,
       "higher_is_better": false,
       "tol_pct": 15.0,
-      "commit": "9614d987bf9c1bcd9415f0102350b2d114ccf20b"
+      "commit": "1994da3c2fc126633ce69bd575e6ac0137cda843"
     },
     "multi_1x_dflash_tps": {
       "value": 46.94,

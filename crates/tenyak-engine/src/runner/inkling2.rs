@@ -311,26 +311,17 @@ impl Inkling2Weights {
                 Dtype::BF16,
             )?;
 
-            let mut qrg_host = Vec::with_capacity((2 * q_dim + nq * d_rel + nq) * h * 2);
-            qrg_host.extend_from_slice(store.host_bytes(wq_du));
-            qrg_host.extend_from_slice(store.host_bytes(wr_du));
-            qrg_host.extend_from_slice(store.host_bytes(gate_attn));
-            qrg_host.extend_from_slice(store.host_bytes(attn_sink_proj));
-            let qrg_sink_w = DeviceBuf::new(qrg_host.len().max(256))
-                .map_err(|e| format!("qrg_sink_w alloc: {e}"))?;
-            qrg_sink_w
-                .copy_from_host(&qrg_host)
-                .map_err(|e| format!("qrg_sink_w copy: {e}"))?;
+            // packed on the device from the resident weights, not from the
+            // mmap (whose pages a holder or the warmer has evicted; #54)
+            let qrg_sink_w = crate::weights::concat_resident(
+                store,
+                &[wq_du, wr_du, gate_attn, attn_sink_proj],
+                256,
+                "qrg_sink_w",
+            )?;
+            let kv_w = crate::weights::concat_resident(store, &[wk_dv, wv_dv], 256, "kv_w")?;
 
-            let mut kv_host = Vec::with_capacity(2 * kv_dim * h * 2);
-            kv_host.extend_from_slice(store.host_bytes(wk_dv));
-            kv_host.extend_from_slice(store.host_bytes(wv_dv));
-            let kv_w =
-                DeviceBuf::new(kv_host.len().max(256)).map_err(|e| format!("kv_w alloc: {e}"))?;
-            kv_w.copy_from_host(&kv_host)
-                .map_err(|e| format!("kv_w copy: {e}"))?;
-
-            let rel_src = store.host_bytes(rel_logits_proj);
+            let rel_src = &crate::weights::resident_bytes(store, rel_logits_proj, "rel_logits_proj")?;
             let mut rel_t_host = vec![0u8; rel_extent * d_rel * 2];
             for u in 0..d_rel {
                 for d in 0..rel_extent {
@@ -390,15 +381,12 @@ impl Inkling2Weights {
                     Dtype::BF16,
                 )?;
 
-                let mut packed_host = Vec::with_capacity(3 * h * 2);
-                packed_host.extend_from_slice(store.host_bytes(q_input_norm));
-                packed_host.extend_from_slice(store.host_bytes(k_input_norm));
-                packed_host.extend_from_slice(store.host_bytes(v_input_norm));
-                let packed_buf = DeviceBuf::new(packed_host.len())
-                    .map_err(|e| format!("qkv_input_norm alloc: {e}"))?;
-                packed_buf
-                    .copy_from_host(&packed_host)
-                    .map_err(|e| format!("qkv_input_norm copy: {e}"))?;
+                let packed_buf = crate::weights::concat_resident(
+                    store,
+                    &[q_input_norm, k_input_norm, v_input_norm],
+                    0,
+                    "qkv_input_norm",
+                )?;
                 let qkv_input_norm = qkv_norms_packed.len();
                 qkv_norms_packed.push(packed_buf);
 
@@ -1645,9 +1633,12 @@ impl Inkling2Runner {
         }
 
         let w = Inkling2Weights::resolve(store, &cfg, qcfg)?;
+        crate::profile::load_mark("inkling2: weights resolved + packed");
         let paged = kv_cache.is_some();
         let ws = Inkling2Workspace::new(&cfg, max_tokens, logits_rows, num_pre_loop_blocks)?;
+        crate::profile::load_mark("inkling2: workspace");
         let state = Inkling2StatePool::build(&cfg, slots, max_len, paged, kv_dtype)?;
+        crate::profile::load_mark("inkling2: state pool");
         let dspark = if include_mtp {
             if let Some(mtp_cfg) = model_cfg.mtp.as_ref() {
                 if store.index.contains_key("mtp.fuse_weight") {
@@ -1672,6 +1663,7 @@ impl Inkling2Runner {
             None
         };
 
+        crate::profile::load_mark("inkling2: DSpark drafter");
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
             let ds_bytes = dspark.as_ref().map_or(0, |d| {

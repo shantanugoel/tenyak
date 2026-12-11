@@ -1108,6 +1108,8 @@ extern "C" int ty_dspark_rnn_gates(const void *proj, const void *state, void *ne
 }
 
 // Pre-fold unembed[:vocab, h] with hidden_out_w[h, rank] and hidden_out_b[h] in FP64 -> BF16.
+// Its output is cached on disk (crates/tenyak-engine/src/foldcache.rs): if this
+// kernel's arithmetic changes, bump KERNEL_TAG there.
 __global__ void k_dspark_fold_fp64(const bf16 *__restrict__ unembed,
                                    const bf16 *__restrict__ hidden_out_w,
                                    const bf16 *__restrict__ hidden_out_b, bf16 *__restrict__ fold_w,

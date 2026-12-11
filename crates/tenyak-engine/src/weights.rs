@@ -5,9 +5,51 @@
 //! until the forward pass asks for a device pointer, so opening a model is
 //! just `mmap` plus this resolution pass.
 
+use std::os::raw::c_void;
 use std::sync::Arc;
 
+use tenyak_cuda::{memcpy_async, DeviceBuf, Stream, MEMCPY_DEVICE_TO_DEVICE, MEMCPY_DEVICE_TO_HOST};
 use tenyak_model::{Dtype, ModelStore, TextConfig, FP8_BLOCK};
+
+/// One device buffer of at least `min_bytes` holding the tensors `ids`
+/// back to back (a fused `[q; k; v]` or `[gate; up]` weight), copied on the
+/// device from their resident copies.
+///
+/// Packing on the host instead reads every source from the checkpoint's mmap,
+/// and a weight that is already resident -- mapped from a `tenyak-hold`
+/// holder, or promoted by the warmer -- has had its file pages evicted
+/// (`drop_source_range`), so the host read goes back to NVMe: about a second
+/// of an Inkling-2-Mini warm start (issue #54).  The sources are weights the
+/// warmer promotes anyway, so this costs no memory a cold boot does not
+/// already spend.
+pub fn concat_resident(store: &ModelStore, ids: &[usize], min_bytes: usize, what: &str) -> Result<DeviceBuf, String> {
+    let total: usize = ids.iter().map(|&id| store.infos()[id].nbytes).sum();
+    let buf = DeviceBuf::new(total.max(min_bytes)).map_err(|e| format!("{what} alloc: cuda {e}"))?;
+    let stream = Stream::new().map_err(|e| format!("{what} stream: cuda {e}"))?;
+    let mut off = 0usize;
+    for &id in ids {
+        let n = store.infos()[id].nbytes;
+        let src = store.device_ptr(id)?;
+        let dst = unsafe { (buf.as_ptr() as *mut u8).add(off) } as *mut c_void;
+        memcpy_async(dst, src, n, MEMCPY_DEVICE_TO_DEVICE, &stream).map_err(|e| format!("{what} copy: cuda {e}"))?;
+        off += n;
+    }
+    stream.sync().map_err(|e| format!("{what} sync: cuda {e}"))?;
+    Ok(buf)
+}
+
+/// A resident tensor's bytes, read back from the device (for a small
+/// host-side transform; see [`concat_resident`] for why not from the mmap).
+pub fn resident_bytes(store: &ModelStore, id: usize, what: &str) -> Result<Vec<u8>, String> {
+    let n = store.infos()[id].nbytes;
+    let mut out = vec![0u8; n];
+    let stream = Stream::new().map_err(|e| format!("{what} stream: cuda {e}"))?;
+    let src = store.device_ptr(id)?;
+    memcpy_async(out.as_mut_ptr() as *mut c_void, src, n, MEMCPY_DEVICE_TO_HOST, &stream)
+        .map_err(|e| format!("{what} read-back: cuda {e}"))?;
+    stream.sync().map_err(|e| format!("{what} sync: cuda {e}"))?;
+    Ok(out)
+}
 
 const PREFIX: &str = "model.language_model.";
 

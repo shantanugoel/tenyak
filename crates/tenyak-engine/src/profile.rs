@@ -213,3 +213,26 @@ impl Profile {
         out
     }
 }
+
+/// Engine-load trace: with `TENYAK_LOAD_TRACE=1`, print the time since the
+/// first mark and since the previous one at each stage of `Engine` startup
+/// (store open / holder import, weight resolution and repacks, workspace,
+/// state, drafter, ...).  Off, it costs one atomic load.
+pub fn load_mark(what: &str) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static ON: OnceLock<bool> = OnceLock::new();
+    static T: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var("TENYAK_LOAD_TRACE").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    let now = Instant::now();
+    let mut t = T.lock().unwrap_or_else(|e| e.into_inner());
+    let (t0, prev) = t.get_or_insert((now, now));
+    eprintln!(
+        "[load] {:>8.1} ms  (+{:>7.1} ms)  {what}",
+        now.duration_since(*t0).as_secs_f64() * 1e3,
+        now.duration_since(*prev).as_secs_f64() * 1e3
+    );
+    *prev = now;
+}

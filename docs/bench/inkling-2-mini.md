@@ -20,7 +20,7 @@ hardware: [README](README.md).
 | plain decode at 8k / 64k / 128k | 25.9 / 18.4 / 13.8 tok/s |
 | prefill at 8k / 64k / 128k | 3,238 / 2,396 / 1,755 tok/s |
 | next-turn TTFT, cached, 10k / 38k / 69k history | **0.30 / 0.35 / 0.47 s** (cold: 3.6 / 14.0 / 29.6 s) |
-| boot: cold, every weight on the device / warm first token | 5.2–5.4 s / 2.3–3.3 s |
+| boot: cold, every weight on the device / warm first token | 2.9 s / **0.94 s** (were 5.2–5.4 s / 2.3–3.3 s) |
 | daily server: 4 × 393,216 context | 54.7 GiB KV, ready in 7.4 s, about 30 GiB left free |
 
 ## Decode
@@ -121,18 +121,42 @@ at 4 × 512k when about 12 GiB was really free.
 
 ## Boot
 
-| | time |
-|---|---:|
-| cold, engine load (all weights, eager) | 5.05–5.25 s |
-| cold, first token (8-token prompt) | 5.17–5.37 s |
-| cold, every weight on the device | 5.21–5.40 s |
-| `tenyak-hold` load | 3.0 s (19.0 GiB) |
-| warm (holder running), process wall to first token | 2.3–3.3 s |
+| | now | `v0.8.0` |
+|---|---:|---:|
+| cold, first token (8-token prompt) | 2.86 s | 5.17–5.37 s |
+| cold, every weight on the device | 2.90 s | 5.21–5.40 s |
+| `tenyak-hold` load | 3.2 s (19.0 GiB) | 3.0 s |
+| warm (holder running), process wall to first token, median of 3 | **0.94 s** | 2.3–3.3 s |
 
 Commands: `tools/coldcache` then `ctxbench --len 8 --wait-resident`, run
-inside one exclusive lease. Inkling's runner promotes every weight up front,
-so the first token arrives only once all weights are loaded. The holder saves
-less here than on Qwen4.
+inside one exclusive lease. Warm is `ctxbench --len 8` with the holder up.
+These are the gate's `inkling_cold_*` and `inkling_warm_first_s` metrics.
+
+Where the time went (issue #54, `TENYAK_LOAD_TRACE=1` prints the engine-load
+stages):
+
+- **The DSpark fold, 1.34 s.** The drafter folds the 200,058 × 2,304
+  unembedding into its 2,304 × 256 hidden-out projection in FP64 on every
+  start: about 118 G FP64 FMAs, and GB10's FP64 is slow. The result depends
+  only on the checkpoint, so it is now cached on disk
+  (`~/.cache/tenyak/dspark-fold-<key>.bin`, 98 MiB; see `foldcache.rs`). A
+  cached load takes about 60 ms. The very first start computes and writes it,
+  which adds about 1.4 s once.
+- **Host-side repacks from an evicted mmap.** The fused weights (`qrg_sink_w`,
+  `kv_w`, the packed q/k/v norms, the drafter's `[q;k;v]`, `[k;v]` and
+  `[gate;up]`) were concatenated on the host from the checkpoint's mmap. Once a
+  holder or the warmer has promoted a weight, it drops the weight's file pages
+  (`POSIX_FADV_DONTNEED`), so the first warm start re-read about 1 GB from
+  NVMe. They are now packed with device-to-device copies from the resident
+  weights.
+- What remains of a warm start is about 0.3 s to open the store and map the
+  holder (CUDA context creation included), 0.07 s to build the runner, about
+  0.35 s of process start and CUDA initialisation, and the 0.13 s first chunk.
+
+The runner still promotes every weight before the first token. On-demand
+expert promotion, as Qwen4 does it, would need Inkling's expert slices
+(1.27 / 2.53 / 5.06 MiB) to be padded to the 2 MiB VMM granule, which means
+MoE kernel changes. It is not worth it at a 2.9 s cold boot.
 
 ## Correctness (the `v0.8.0` gate)
 

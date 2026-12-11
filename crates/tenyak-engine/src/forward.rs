@@ -151,6 +151,7 @@ impl Engine {
         kv_cache: Option<usize>,
         kv_dtype: KvDtype,
     ) -> Result<Self, String> {
+        crate::profile::load_mark("engine: start");
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let common_cfg = model_cfg.common.clone();
         match common_cfg.arch {
@@ -172,6 +173,7 @@ impl Engine {
             policy,
             StoreOptions { include_mtp },
         )?);
+        crate::profile::load_mark(if store.is_imported() { "store open (holder mapped)" } else { "store open" });
 
         struct WarmerGuard(Option<Arc<ModelStore>>);
         impl Drop for WarmerGuard {
@@ -222,8 +224,10 @@ impl Engine {
         }
         store.release_warmer();
 
+        crate::profile::load_mark("memory check, warmers started");
         let stream = Stream::new().map_err(|e| format!("stream: {e}"))?;
         let lt = Rc::new(Lt::new(64).ok_or("cuBLASLt init failed")?);
+        crate::profile::load_mark("stream + cuBLASLt");
 
         let runner = match common_cfg.arch {
             ModelArch::Qwen4Moe => ModelRunner::Qwen4(Box::new(Qwen4Runner::build(
@@ -253,6 +257,7 @@ impl Engine {
             )?)),
         };
 
+        crate::profile::load_mark("runner built");
         let raw_snap = runner.prefix_snapshot_bytes();
         let snap_seg = if raw_snap == 0 {
             0
@@ -267,6 +272,7 @@ impl Engine {
         let logits_stage = PinnedBuf::new(4096)
             .map_err(|e| format!("logits staging: {e}"))?;
 
+        crate::profile::load_mark("snapshot buffers");
         warmer_guard.0 = None;
         let rt = Runtime {
             common_cfg,
