@@ -3,6 +3,7 @@
 
 pub mod benchprompt;
 pub mod dflash;
+pub mod drafter;
 pub mod dspark;
 pub mod foldcache;
 pub mod forward;

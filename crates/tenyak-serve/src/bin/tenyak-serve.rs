@@ -73,6 +73,8 @@ struct Args {
     shutdown_grace: f64,
     cors: Vec<String>,
     responses_store: usize,
+    drafter: tenyak_engine::drafter::DrafterChoice,
+    drafter_dir: Option<PathBuf>,
 }
 
 fn usage() -> ! {
@@ -158,6 +160,16 @@ fn usage() -> ! {
                             processed: after all of those, before top-k/top-p/
                             min-p (prompt logprobs are always raw)
 
+ speculative decoding
+  --drafter D               auto (default), dflash2, mtp or off.  auto runs the
+                            DFlash2 drafter when its checkpoint is there
+                            (--drafter-dir, TENYAK_DFLASH, or a `dflash2`
+                            directory in or next to --model), else the model's
+                            MTP head; dflash2 insists on it; off turns
+                            speculation off.  Greedy output is the same either way
+  --drafter-dir DIR         the DFlash2 checkpoint (implies --drafter dflash2
+                            unless --drafter says otherwise)
+
  sampling defaults: a request's own values win, then these flags, then
  the checkpoint's generation_config.json
   --temperature X  --top-p X  --top-k N  --min-p X
@@ -230,6 +242,8 @@ fn parse() -> Args {
         prefix_store_dir: None,
         prefix_store_gb: None,
         prefix_store_ttl: tenyak_engine::prefixdisk::DEFAULT_TTL_SECS,
+        drafter: Default::default(),
+        drafter_dir: None,
     };
     fn num<T: std::str::FromStr>(flag: &str, v: String) -> T {
         v.parse().unwrap_or_else(|_| {
@@ -295,6 +309,13 @@ fn parse() -> Args {
                 }))
             }
             "--no-preserve-thinking" => a.chat.preserve_thinking = Some(false),
+            "--drafter" => {
+                a.drafter = value(&mut i).parse().unwrap_or_else(|e| {
+                    eprintln!("--drafter: {e}");
+                    usage()
+                })
+            }
+            "--drafter-dir" => a.drafter_dir = Some(PathBuf::from(value(&mut i))),
             "--no-remote-media" => a.no_remote_media = true,
             "--allowed-local-media-path" => a.local_media = Some(PathBuf::from(value(&mut i))),
             "--media-max-mb" => a.media_max_mb = num(flag, value(&mut i)),
@@ -401,6 +422,19 @@ fn main() {
             .with_segment_cache(tok_cache_mb.saturating_mul(1 << 20)),
     );
 
+    let drafter = tenyak_engine::drafter::resolve(
+        &a.model,
+        &model_cfg,
+        a.drafter,
+        a.drafter_dir.as_deref(),
+        std::env::var("TENYAK_DFLASH").ok().as_deref(),
+        std::env::var("TENYAK_MTP").ok().as_deref(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("--drafter: {e}");
+        std::process::exit(1);
+    });
+
     let t0 = std::time::Instant::now();
     let handle = worker::spawn(
         EngineConfig {
@@ -437,6 +471,7 @@ fn main() {
             prefix_store_ttl_secs: a.prefix_store_ttl,
             max_queue: a.max_queue,
             request_timeout: a.request_timeout.map(std::time::Duration::from_secs_f64),
+            drafter,
         },
         tok.clone(),
     )
@@ -467,7 +502,7 @@ fn main() {
             gib(info.state_bytes)
         ),
         None => eprintln!(
-            "KV cache: {} rows, {} slots x {} tokens, {:.2} GiB allocated up front (with MTP head and recurrent state); --kv-cache-gb pools it",
+            "KV cache: {} rows, {} slots x {} tokens, {:.2} GiB allocated up front (with the drafter's and the recurrent state); --kv-cache-gb pools it",
             info.kv_dtype.name(),
             info.slots,
             info.max_len,

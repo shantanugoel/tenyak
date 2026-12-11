@@ -101,7 +101,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Verify drafts inside prefill-carrying steps | **rejected** (analysis): breaks plain/spec schedule identity; ~8.4 → 15 tok/s trade, needs M=32 | #27 |
 | Lift the 16-row verify cap (row invariance at M=32) | **rejected**: cap does not bind at 4 slots (9.8 of 16 rows); only pays at 17–31 streams | #26 |
 | Better DFlash2 stopping rule / calibrated planner acceptance | **open**: top-16 confidence over-estimates, but scaling it down measured worse | — |
-| DFlash2 as the default drafter | **open** | #57 |
+| DFlash2 as the default drafter | **adopted**: `tenyak-serve --drafter auto` (default) picks `models/dflash2` when it sits next to the model, else the MTP head; `--drafter mtp\|off\|dflash2`, `--drafter-dir`. Greedy `/v1/chat/completions` identical under every choice (agent-edit, 611 tokens); plain 31.9 → 59.5 tok/s, MTP 56.0; at 1M context the plan drops the head (−2.9 GiB planned, weights 67.7 → 66.1 GiB). Multibench, agent prompts: DFlash2 vs MTP `write` 74.9 vs 57.2, `edit` 60.4 vs 55.4, `final` 52.8 vs 49.0, but `plan` 54.4 vs 56.4 and `short` 55.4 vs 57.5 (the MTP head with the control slice wins the shortest turns); `write.ids` 43.4 vs 42.3, `code.ids` 55.6 vs 48.8 | #57 |
 | Tree drafting (EAGLE-2 / SpecInfer) | **rejected** (analysis): a node costs ~8.4 ms; needs top-2 coverage ≥ 0.78 | — |
 | Published 2–3× MTP speedups on this model | **rejected** (analysis): tokens/step, random ids or a dense 27B; real wall-clock 1.05–1.35× | — |
 | An acceptance bug in our head | **rejected**: α₁ 0.68, flat over context, matches published real-text figures | 315a0ba |

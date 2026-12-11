@@ -99,6 +99,8 @@ pub struct EngineConfig {
     /// (prefill plus decode, excluding queue wait) is cancelled and ends with
     /// `Finish::Timeout`.
     pub request_timeout: Option<Duration>,
+    /// The speculative drafter ([`tenyak_engine::drafter::resolve`]).
+    pub drafter: tenyak_engine::drafter::Resolved,
 }
 
 /// What the engine thread reports back once it is up.
@@ -367,7 +369,8 @@ pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, Str
 }
 
 fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
-    let mut engine = Engine::with_kv_options(
+    use tenyak_engine::drafter::Kind;
+    let mut engine = Engine::with_kv_mtp_options(
         &cfg.model_dir,
         cfg.row_budget,
         cfg.slots,
@@ -377,14 +380,18 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         cfg.slots.max(tenyak_engine::scheduler::SPEC_MAX_K + 1).max(tenyak_engine::scheduler::SPEC_MAX_ROWS),
         cfg.kv_cache,
         cfg.kv_dtype,
+        cfg.drafter.include_mtp,
     )?;
     if let Some(patches) = cfg.vision_max_patches {
         engine.enable_vision(patches)?;
     }
-    if engine.enable_dflash_from_env()? {
-        let caps = engine.drafter_caps();
-        eprintln!("[tenyak] {} drafter on (block {})", caps.name, caps.max_k + 1);
+    let mut block = None;
+    if let Kind::Dflash2(dir) = &cfg.drafter.kind {
+        let b = tenyak_engine::dflash::dflash_block_from_env(engine.logits_rows())?;
+        engine.enable_dflash(dir, b)?;
+        block = Some(b);
     }
+    eprintln!("[tenyak] {}", cfg.drafter.describe(engine.drafter_caps().name, block));
     let mut info = EngineInfo {
         vocab: engine.unpadded_vocab_size(),
         eos: engine.eos(),
@@ -404,6 +411,9 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         kv_slot_max_bytes: engine.kv_fresh(engine.max_len()),
     };
     let mut sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
+    if cfg.drafter.kind == Kind::Off {
+        sched.set_speculative(0);
+    }
     if let Some(n) = cfg.prefix_checkpoints {
         sched.enable_prefix_cache(PrefixConfig {
             checkpoints: n,

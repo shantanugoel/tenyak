@@ -151,6 +151,25 @@ impl Engine {
         kv_cache: Option<usize>,
         kv_dtype: KvDtype,
     ) -> Result<Self, String> {
+        Self::with_kv_mtp_options(model_dir, max_tokens, slots, max_len, logits_rows, kv_cache, kv_dtype, None)
+    }
+
+    /// [`Engine::with_kv_options`] with the MTP head's presence given:
+    /// `Some(want)` builds it (and promotes its weights) or not;
+    /// `None` leaves it to [`crate::mtp_head_wanted`] (the environment).  A
+    /// server that has already chosen its drafter ([`crate::drafter`]) says
+    /// so here, before the weight store opens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_kv_mtp_options(
+        model_dir: &Path,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+        kv_cache: Option<usize>,
+        kv_dtype: KvDtype,
+        include_mtp: Option<bool>,
+    ) -> Result<Self, String> {
         crate::profile::load_mark("engine: start");
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let common_cfg = model_cfg.common.clone();
@@ -166,7 +185,7 @@ impl Engine {
             }
         }
 
-        let include_mtp = crate::mtp_head_wanted();
+        let include_mtp = include_mtp.unwrap_or_else(crate::mtp_head_wanted);
         let policy = StorePolicy::from_config(&model_cfg, include_mtp);
         let store = Arc::new(ModelStore::open_with_policy(
             model_dir,

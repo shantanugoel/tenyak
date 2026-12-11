@@ -6,8 +6,14 @@
 //!
 //! Run with:
 //!   ./target/release/memplan models/qwen4-35b-a3b [--slots 8] [--len 32768] [--tokens 2048]
-//!       [--prefix-checkpoints 4] [--dflash [DIR]] [--kv-cache-gb G] [--seq N]
+//!       [--prefix-checkpoints 4] [--drafter auto|dflash2|mtp|off] [--drafter-dir DIR]
+//!       [--kv-cache-gb G] [--seq N]
 //!       [--kv-cache-dtype bf16|fp8|nvfp4] [--prefix-cache-gb G]
+//!
+//! The drafter is resolved as `tenyak-serve` resolves it (`--drafter`, default
+//! `auto`: DFlash2 when its checkpoint is next to the model, else the MTP
+//! head), so `memplan M` plans what `tenyak-serve --model M` will run.
+//! `--dflash [DIR]` is `--drafter dflash2 [--drafter-dir DIR]`.
 //!
 //! `--kv-cache-gb G` plans a pooled KV cache (`tenyak-serve --kv-cache-gb`):
 //! the per-slot fixed state for every slot plus one KV budget of G GiB, and
@@ -63,14 +69,14 @@ fn forward_workspaces(tc: &tenyak_model::TextConfig, max_tokens: usize, slots: u
     (moe.max(256), gdn.max(256), qsa.max(256))
 }
 
-/// The DFlash2 drafter's resident footprint, when `--dflash` is passed.
+/// The DFlash2 drafter's resident footprint, when it is the drafter.
 ///
 /// `DflashDraft::device_bytes()` (`dflash.rs:255`) is
 /// `w.bytes() + slots*NL*RING*KVROW*2 + max_rows*(NTAP*H + H + NL*512)*2`, and
 /// `load` uploads a *repacked* buffer (the file plus a duplicate `kv_all`), so
 /// the file size alone under-counts by ~0.5 GiB.  The engine reads the drafter
-/// directory from `TENYAK_DFLASH`; fall back to a sibling `dflash2`.
-fn dflash_bytes(dflash_dir: &Path, max_rows: usize, slots: usize) -> u64 {
+/// directory by `drafter::resolve`.
+fn dflash_bytes(dflash_dir: &Path, max_rows: usize, slots: usize, vocab: usize) -> u64 {
     const NL: u64 = 5;
     const NTAP: u64 = 5;
     const WINDOW: u64 = 2048;
@@ -90,7 +96,7 @@ fn dflash_bytes(dflash_dir: &Path, max_rows: usize, slots: usize) -> u64 {
         }
     }
     if file == 0 {
-        eprintln!("(--dflash: no drafter found at {}; its weights are not in the plan)", dir.display());
+        eprintln!("(no DFlash2 drafter found at {}; its weights are not in the plan)", dir.display());
         return 0;
     }
     // `load` repacks the file's K/V into one contiguous `kv_all`, so the
@@ -98,7 +104,12 @@ fn dflash_bytes(dflash_dir: &Path, max_rows: usize, slots: usize) -> u64 {
     let weights = file + 10 * 1024 * 1024;
     let ring = slots as u64 * NL * RING * KVROW * 2;
     let taps = max_rows as u64 * (NTAP * H + H + NL * 512) * 2;
-    weights + ring + taps
+    // the draft step's own logits buffer (`MAX_BLOCK` rows per slot, bf16)
+    let logits = 8 * slots as u64 * vocab as u64 * 2;
+    // `TENYAK_DFLASH_FP8=1` adds an E4M3 copy of the GEMM weights (half the
+    // repacked file's bytes)
+    let fp8 = if std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false) { file / 2 } else { 0 };
+    weights + ring + taps + logits + fp8
 }
 
 /// MemAvailable from /proc/meminfo, in bytes.  None where /proc is absent.
@@ -123,7 +134,7 @@ fn main() {
     // at 0.44 instead of 3.54 -- ~5.8 GiB under the shipped configuration.
     let mut max_tokens = 16384usize;
     let mut checkpoints = tenyak_engine::prefix::DEFAULT_CHECKPOINTS;
-    let mut dflash = false;
+    let mut choice = tenyak_engine::drafter::DrafterChoice::Auto;
     let mut kv_gb: Option<f64> = None;
     let mut seq = 4096usize;
     let mut dtype = KvDtype::Bf16;
@@ -140,7 +151,7 @@ fn main() {
         // `--dflash` accepts an optional directory.  A following token that
         // starts with `--` is the next flag, so treat that form as bare.
         if flag == "--dflash" {
-            dflash = true;
+            choice = tenyak_engine::drafter::DrafterChoice::Dflash2;
             if i + 1 < args.len() && !args[i + 1].starts_with("--") {
                 dflash_dir = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -162,6 +173,13 @@ fn main() {
             "--seq" => seq = value.parse().unwrap(),
             "--kv-cache-dtype" => dtype = KvDtype::parse(value).unwrap(),
             "--prefix-cache-gb" => store_gb = value.parse().unwrap(),
+            "--drafter" => {
+                choice = value.parse().unwrap_or_else(|e| {
+                    eprintln!("memplan: --drafter: {e}");
+                    std::process::exit(2);
+                })
+            }
+            "--drafter-dir" => dflash_dir = Some(std::path::PathBuf::from(value)),
             other => {
                 eprintln!("memplan: unknown argument {other}");
                 std::process::exit(2);
@@ -169,37 +187,31 @@ fn main() {
         }
         i += 2;
     }
-    // The drafter's directory: the flag's argument if given, else the
-    // environment, else the sibling `dflash2` of the checkpoint.  Resolving it
-    // from the environment alone silently ignored the flag's argument.
-    let dflash_path = dflash_dir
-        .or_else(|| std::env::var("TENYAK_DFLASH").ok().map(std::path::PathBuf::from))
-        .unwrap_or_else(|| {
-            model_dir
-                .parent()
-                .map(|p| p.join("dflash2"))
-                .unwrap_or_default()
-        });
-
-    // One MTP decision, used for the KV rows, the workspace AND the weights.
-    // `mtp_head_wanted()` in tenyak-model reads the environment only, so it
-    // cannot see `--dflash`, and `warmable_bytes()` calls it internally -- which
-    // is why an earlier version dropped head_kv/mtp_ws but still counted the
-    // head's weights.
-    // `tenyak-serve` has no `--dflash` flag; it reads `TENYAK_DFLASH` from the
-    // environment (worker.rs).  So a plan must treat the env var as enabling the
-    // drafter exactly as the flag does -- otherwise `TENYAK_DFLASH=... memplan M`
-    // omits the drafter's 1.24 GiB and its ring-sized prefix snapshots.
-    if std::env::var("TENYAK_DFLASH").is_ok() {
-        dflash = true;
-    }
-    let mtp_wanted = match std::env::var("TENYAK_MTP") {
-        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
-        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
-        _ => !dflash,
-    };
-
     let model_cfg = ModelConfig::from_dir(model_dir).expect("config");
+    // One drafter decision (the one `tenyak-serve` makes), used for the KV
+    // rows, the workspace AND the weights: `warmable_bytes()` and the store
+    // take `include_mtp` explicitly, so they cannot disagree with it.
+    let resolved = tenyak_engine::drafter::resolve(
+        model_dir,
+        &model_cfg,
+        choice,
+        dflash_dir.as_deref(),
+        std::env::var("TENYAK_DFLASH").ok().as_deref(),
+        std::env::var("TENYAK_MTP").ok().as_deref(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("memplan: --drafter: {e}");
+        std::process::exit(2);
+    });
+    let (dflash, dflash_path) = match &resolved.kind {
+        tenyak_engine::drafter::Kind::Dflash2(d) => (true, d.clone()),
+        _ => (false, std::path::PathBuf::new()),
+    };
+    let mtp_wanted = match resolved.kind {
+        tenyak_engine::drafter::Kind::Off => false,
+        _ => resolved.include_mtp.unwrap_or_else(tenyak_engine::mtp_head_wanted),
+    };
+    println!("{}", resolved.describe(if dflash { "dflash2" } else if mtp_wanted { "mtp" } else { "none" }, None));
     let info = device_info().expect("device");
     println!("device: {} ({} MiB), {} SMs", info.name, info.total_mem >> 20, info.sm_count);
 
@@ -444,7 +456,7 @@ fn main() {
         let per_token = pool.per_slot_bytes().1;
         let per_token = per_token + if mtp { per_token / pool.n_full.max(1) } else { 0 };
         let blk = tenyak_engine::prefixstore::BLOCK as u64;
-        let snap = tenyak_engine::prefix::snapshot_bytes(pool, tc, mtp, false) as u64;
+        let snap = tenyak_engine::prefix::snapshot_bytes(pool, tc, mtp, dflash) as u64;
         let conv = |n: usize| (per_token as u64 * n as u64).next_multiple_of(blk) + 3 * snap.next_multiple_of(blk);
         println!(
             "prefix store: {:.2} GiB allocated; a stored {seq}-token conversation takes {:.1} MiB ({} fit), a 32k one {:.1} MiB ({} fit)",
@@ -559,7 +571,7 @@ fn main() {
     let rope = (2 * max_len * 64 * 4) as u64;
     // The speculative rollback snapshot buffer: one segment per slot's state.
     let snap_buf = state.snapshot_bytes(0).max(4).next_multiple_of(256) as u64;
-    let drafter = if dflash { dflash_bytes(&dflash_path, max_tokens, slots) } else { 0 };
+    let drafter = if dflash { dflash_bytes(&dflash_path, max_tokens, slots, tc.vocab_size) } else { 0 };
     let used = weight_bytes
         + state.device_bytes() as u64
         + head_kv

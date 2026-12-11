@@ -349,8 +349,8 @@ def run(base):
     rt = u.get("completion_tokens_details", {}).get("reasoning_tokens", -1)
     check("usage.completion_tokens_details.reasoning_tokens is reported",
           s == 200 and isinstance(rt, int) and 0 <= rt <= u.get("completion_tokens", -1), json.dumps(u))
-    if not tiny:
-        check("... and counts the thinking block when thinking is on", rt > 0, json.dumps(u))
+    # (`run` is the real-checkpoint path: `tiny` was a leftover name here that raised a NameError)
+    check("... and counts the thinking block when thinking is on", rt > 0, json.dumps(u))
     s, r = call(base, "/v1/chat/completions", {"messages": user("What is 17 times 23?"), "max_tokens": 32, "temperature": 0,
                                                "chat_template_kwargs": {"enable_thinking": False}})
     u = r.get("usage", {}) if s == 200 else {}
