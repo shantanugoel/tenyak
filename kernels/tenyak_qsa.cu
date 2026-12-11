@@ -830,14 +830,16 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
             v = max(v, __shfl_xor_sync(0xffffffffu, v, off));
             vb = max(vb, __shfl_xor_sync(0xffffffffu, vb, off));
         }
+        // lane 0 writes only the two slots it read itself (red[0], red[NW]); red[1] would
+        // overwrite what lane 1 just read, a cross-lane WAR that racecheck reports
         if (lane == 0) {
             red[0] = v;
-            red[1] = vb;
+            red[NW] = vb;
         }
     }
     __syncthreads();
     cgmax = red[0];
-    cgmax_blk = red[1];
+    cgmax_blk = red[NW];
     __syncthreads();
     if (cgmax <= 0) return;
 
