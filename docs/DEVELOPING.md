@@ -38,7 +38,7 @@ prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
 | `TENYAK_KERNEL_FILES=a.cu,b.cu` | pin a subset; an entry ending in `*` is a prefix (`tenyak_skinny*` = the dispatcher and its 8 shards; a list naming `tenyak_skinny.cu` alone fails at link time, as does one that omits a file another calls) |
 | `TENYAK_NVCC_FLAGS` | extra nvcc arguments, e.g. `-DSK_UNROLL=4` (part of the cache key) |
 | `TENYAK_NVCC_JOBS` | parallel nvcc runs (default: one per core) |
-| `TENYAK_NVCC_CACHE` | cache directory (default `target/tenyak-nvcc-cache`, shared by every profile of that target dir; `rm -rf` it to clear, a full kernel set is ~30 MB) |
+| `TENYAK_NVCC_CACHE` | cache directory (default `target/tenyak-nvcc-cache`, shared by every profile of that target dir; `rm -rf` it to clear, a full kernel set is ~12 MB: nvcc runs with `--compress-mode=size`, so the fatbins are ZSTD-compressed and a binary is ~13 MB, not ~73 MB — the default only compresses a cubin above ~8 MB, which none of the 8 skinny shards reaches) |
 
 `tenyak_skinny.cu` is the dispatcher; the kernels live in `tenyak_skinny.cuh` and
 are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
@@ -62,8 +62,9 @@ in `target/dev-release/`, no LTO, 16 codegen units, incremental: a one-line
 `kernels/tenyak_api.h` (in the section of the `.cu` that defines it, with
 parameter names; `TY_CUDA_ONLY` marks one with no Rust binding) and a `fn` in an
 `extern "C"` block of `crates/tenyak-cuda/src/*.rs`. Add both, then the
-definition. The two sides are held together at build time: every `.cu`
-includes the header first, so nvcc rejects a definition whose parameter types,
+definition. The two sides are held together at build time: every `.cu` that
+defines an `extern "C"` function (all but the 8 skinny shards, which define
+none) includes the header first, so nvcc rejects a definition whose parameter types,
 constness, arity or return type differ; `build.rs` compares the header with
 every Rust declaration (`crates/tenyak-cuda/build/ffi_check.rs`; fixtures in
 `cargo test -p tenyak-cuda --test ffi_check`) and fails the build naming both
@@ -185,7 +186,7 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `fast` | tiny-model suite (`forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, unit tests, and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
+| `fast` | tiny-model suite (`forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, unit tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
 | `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 15 of them, racecheck on 7 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` |
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format |
@@ -223,15 +224,19 @@ non-zero by design: exactly its 3 known failures) — a crash or a run that did
 nothing cannot pass. memcheck runs with `--padding 4096`, so a read just past a
 `cudaMalloc` lands in a guard; it sees overruns only at `cudaMalloc`
 granularity, not inside one arena or VMM pool, so "0 errors" is no more than that.
-A row that runs over 10 minutes (the slowest takes ~75 s) is killed and fails,
-so a stall costs 10 minutes instead of hanging the gate.
+`decodecheck` must also run to its end (exit status 1 and its `N checks over …,
+SOME FAILED` line), so a crash after the known failures cannot pass. Each row
+runs with `--target-processes application-only --kill`; one that runs over
+4 minutes (the slowest takes ~75 s) is killed, with every process of its session,
+and fails, so a stall costs 4 minutes of the gate's GPU lease instead of hanging
+it.
 
 Not in the stage, run by hand when touching that code (all 0 errors when this
 was set up):
 
 ```bash
-compute-sanitizer --tool memcheck --padding 4096 target/release/kvpoolcheck tools/oracle/tiny-model-mtp   # 172 s
-compute-sanitizer --tool racecheck target/release/gdncheck --t 320 --bench 0   # k_gdn_chunk2, the real model's GDN kernel (the tiny model's Dv = 16 never reaches it); ~30 s
+tools/gpu compute-sanitizer --tool memcheck --padding 4096 target/release/kvpoolcheck tools/oracle/tiny-model-mtp   # 172 s
+tools/gpu compute-sanitizer --tool racecheck target/release/gdncheck --t 320 --bench 0   # k_gdn_chunk2, the real model's GDN kernel (the tiny model's Dv = 16 never reaches it); ~30 s
 ```
 
 `schedcheck` / `prefixcheck` at bf16 KV (the fp8 / nvfp4 runs take the same paths

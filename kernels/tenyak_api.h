@@ -2,9 +2,10 @@
  * tenyak_api.h -- the C ABI between the CUDA kernels (kernels/*.cu) and Rust
  * (crates/tenyak-cuda/src/*.rs).
  *
- * Every .cu includes this header first, so nvcc itself rejects a definition
- * whose parameter types, constness, arity or return type differ from the
- * prototype here, and -Werror=missing-declarations (build.rs) rejects an
+ * Every .cu that defines an extern "C" function (all but the skinny shards
+ * tenyak_skinny_s*.cu, which define none) includes this header first, so nvcc
+ * itself rejects a definition whose parameter types, constness, arity or
+ * return type differ from the prototype here, and -Werror=missing-declarations (build.rs) rejects an
  * extern "C" definition that has no prototype. build.rs checks the Rust side:
  * every `extern "C"` declaration in crates/tenyak-cuda/src/*.rs must match the
  * prototype of the same name, and every prototype below must have a Rust
