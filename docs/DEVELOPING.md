@@ -44,18 +44,35 @@ prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
 are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
 a skinny file does not rebuild one 35 s unit. A kernel edit now costs the
 build script ≈ 2–5 s (≈ 5 s for a skinny shard, 23 s for `tenyak_qsa.cu`, the
-longest single file); under `release` the Rust bins then re-link for ~30 s
+longest single file); under `release` the Rust bins then re-link for ~35 s
 (thin LTO, one codegen unit) whatever the build script does.
 
 **Kernel edit loop:** `cargo build --profile dev-release --workspace` (binaries
-in `target/dev-release/`, no LTO, 16 codegen units, incremental: a re-link is
-~9 s) — or build only the bin you test, `cargo build --release -p tenyak-cuda
+in `target/dev-release/`, no LTO, 16 codegen units, incremental: a one-line
+`tenyak_ops.cu` edit is ~15 s end to end, 2.4 s of it nvcc, against ~40 s under
+`release`) — or build only the bin you test, `cargo build --release -p tenyak-cuda
 --bin opstest`. Never take perf numbers, baselines or a gate run from
 `dev-release`: the gate and every example in this file use `target/release`.
 
 `cargo build --all-targets` and `cargo clippy --release --workspace
 --all-targets` are warning-free; keep them that way (lint policy: workspace
 `Cargo.toml`).
+
+**The C header.** Every `extern "C"` kernel entry point has a prototype in
+`kernels/tenyak_api.h` (in the section of the `.cu` that defines it, with
+parameter names; `TY_CUDA_ONLY` marks one with no Rust binding) and a `fn` in an
+`extern "C"` block of `crates/tenyak-cuda/src/*.rs`. Add both, then the
+definition. The two sides are held together at build time: every `.cu`
+includes the header first, so nvcc rejects a definition whose parameter types,
+constness, arity or return type differ; `build.rs` compares the header with
+every Rust declaration (`crates/tenyak-cuda/build/ffi_check.rs`; fixtures in
+`cargo test -p tenyak-cuda --test ffi_check`) and fails the build naming both
+signatures. `-Xcompiler -Werror=missing-declarations` makes an `extern "C"`
+definition with no prototype an error, and with it any non-`static` host helper
+nothing declares first: make it `static`, put it in an anonymous namespace, or
+declare it. Device structs copied as raw bytes (`SconvDesc`) are not in the
+header; a `static_assert` in the `.cu` and a const assert in the `.rs` pin
+their layout. `kernels/tests/*.cu` are hand-built and outside all of this.
 
 **In a git worktree:** `export CARGO_TARGET_DIR=$PWD/target` (so agents do not
 share a cargo lock or clobber binaries), recreate the links it does not
@@ -157,7 +174,7 @@ environment.
 ```bash
 tools/gate                  # everything, ~40 min, exit 0 = pass
 tools/gate fast cpu         # ~2.5 min: run at least this before calling a change safe
-tools/gate correct exact    # any subset of: fast cpu correct exact fp8 inkling perf
+tools/gate correct exact    # any subset of: fast cpu sanitize correct exact fp8 inkling perf
 tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
 ```
 
@@ -169,6 +186,7 @@ The report ends with the time of every step.
 | stage | what it runs |
 |---|---|
 | `fast` | tiny-model suite (`forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, unit tests, and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
+| `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 15 of them, racecheck on 7 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` |
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format |
 | `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
@@ -193,6 +211,45 @@ recorded bar.
 has no two-run flip treatment, so it cannot tell a kernel error from a tie flip
 accumulated over steps. (Count with `grep -E '^step.*FAIL'`: `grep -c FAIL`
 also matches the summary line.)
+
+### Sanitizer
+
+`tools/gate sanitize` runs the tiny-model checks under `compute-sanitizer`, in
+the gate's single GPU lane (concurrent sanitizer processes contend in the
+driver: three at once took 427 s against 299 s serial). A row passes only with a
+sanitizer summary of **0 errors (racecheck: 0 errors and 0 warnings)**, the
+check's own exit status 0 and its own pass line (`decodecheck`, which exits
+non-zero by design: exactly its 3 known failures) — a crash or a run that did
+nothing cannot pass. memcheck runs with `--padding 4096`, so a read just past a
+`cudaMalloc` lands in a guard; it sees overruns only at `cudaMalloc`
+granularity, not inside one arena or VMM pool, so "0 errors" is no more than that.
+A row that runs over 10 minutes (the slowest takes ~75 s) is killed and fails,
+so a stall costs 10 minutes instead of hanging the gate.
+
+Not in the stage, run by hand when touching that code (all 0 errors when this
+was set up):
+
+```bash
+compute-sanitizer --tool memcheck --padding 4096 target/release/kvpoolcheck tools/oracle/tiny-model-mtp   # 172 s
+compute-sanitizer --tool racecheck target/release/gdncheck --t 320 --bench 0   # k_gdn_chunk2, the real model's GDN kernel (the tiny model's Dv = 16 never reaches it); ~30 s
+```
+
+`schedcheck` / `prefixcheck` at bf16 KV (the fp8 / nvfp4 runs take the same paths
+and the quantised kernels), `serve_e2e` (a multi-process HTTP harness),
+`storecheck --slice-fault` (fault injection) and racecheck of `moefp8check`
+(> 8 min) are left out.
+
+**A finding.** Re-run the one check with `--show-backtrace device
+--print-limit 0 --save tmp/x.san` and `TENYAK_PDL=0` to tell a PDL-overlap
+artefact from a real bug. A real out-of-bounds, misaligned or uninitialised read
+or shared-memory race is fixed in the kernel (one commit per fix, with the
+check that reaches it and `tools/gate fast`). Only a benign case (an idempotent
+racy write of identical values, a sanitizer limitation) is suppressed, and only
+in `tools/sanitizer/suppressions.xml` (the gate passes `--suppressions` when
+the file exists), as narrow as the format allows (kernel name and error kind),
+under an XML comment giving the justification and the run that showed it. A
+real bug that cannot be fixed on the spot gets an issue, a suppression that
+points to it, and a line in the PR — never a silent one. There are none now.
 
 ### Verification discipline — not optional
 
