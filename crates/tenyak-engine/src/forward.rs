@@ -771,6 +771,17 @@ impl Engine {
         }
     }
 
+    /// Queue readahead, without waiting for it, for the n-gram rows of tokens
+    /// that the call after the next one will feed.  Each item is `(slot, the
+    /// tokens the next forward feeds it, the tokens after those)`; call it
+    /// before that forward, which advances the slot's n-gram context.
+    pub fn prefetch_ngram_ahead(&self, items: &[(usize, &[u32], &[u32])]) {
+        match &self.runner {
+            ModelRunner::Qwen4(q) => q.prefetch_ngram_ahead(&self.rt, items),
+            ModelRunner::Inkling2(_) => {}
+        }
+    }
+
     /// `forward_batch`, with images.
     pub fn forward_batch_with_images(
         &mut self,
@@ -894,6 +905,23 @@ impl Qwen4Runner {
         let mut rows: Vec<u32> = Vec::with_capacity(tokens.len() * hasher.ngram_heads);
         hasher.rows(&ctx, &ids, &mut rows);
         rt.store.prefault_ngram_rows(&rows);
+    }
+
+    fn prefetch_ngram_ahead(&self, rt: &Runtime, items: &[(usize, &[u32], &[u32])]) {
+        let Some(layer) = (0..self.cfg.num_hidden_layers)
+            .find(|&l| self.cfg.ple_index_for_layer(l).is_some())
+        else {
+            return;
+        };
+        let Some(hasher) = self.hashers[layer].as_ref() else { return };
+        let wide = |ids: &[u32]| ids.iter().map(|&x| u64::from(x)).collect::<Vec<u64>>();
+        let mut rows: Vec<u32> =
+            Vec::with_capacity(items.iter().map(|i| i.2.len()).sum::<usize>() * hasher.ngram_heads);
+        for &(slot, fed, ahead) in items {
+            let ctx = hasher.next_context(&self.state.ngram_ctx[slot], &wide(fed));
+            hasher.rows(&ctx, &wide(ahead), &mut rows);
+        }
+        rt.store.prefault_ngram_rows_async(rows);
     }
 
     fn enable_vision(&mut self, rt: &mut Runtime, max_patches: usize) -> Result<(), String> {

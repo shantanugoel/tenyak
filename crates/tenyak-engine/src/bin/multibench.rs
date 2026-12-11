@@ -248,6 +248,10 @@ fn main() {
             _ => {}
         }
     }
+    let dropped = sched.engine().store().ngram_prefetch_dropped();
+    if dropped > 0 {
+        println!("n-gram readahead hints dropped: {dropped}");
+    }
     let first = first.unwrap();
     if let Some(d) = arg(&args, "--save") {
         std::fs::create_dir_all(&d).unwrap();

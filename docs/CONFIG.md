@@ -168,6 +168,7 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_STAGED` | `direct` | weight promotion: `direct` (O_DIRECT → pinned → DMA), `buffered`, `0` (plain memcpy) |
 | `TENYAK_SLICED` | on | `0` promotes stacked expert tensors whole instead of per expert |
 | `TENYAK_NGRAM_THREADS` | 8 | n-gram gather threads |
+| `TENYAK_NGRAM_PREFETCH` | 1 | the scheduler queues readahead for each prompt's next chunk of n-gram rows while the GPU works on this one; `0` turns it off |
 | `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` | 64 | rows per thread before the gather fans out (8 for a table that does not fit in page cache) |
 | `TENYAK_NGRAM_DIRECT=1` | off | O_DIRECT n-gram reads: frees no usable RAM, −6.5% |
 | `TENYAK_CUDA_BLOCK=1` | off | blocking stream sync instead of spin: ~2% slower |
