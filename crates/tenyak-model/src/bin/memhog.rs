@@ -11,7 +11,7 @@
 //!
 //! **Careful.** The engine needs ~75 GiB for weights, state and workspace, so a
 //! hog above ~35 GiB on a 121.6 GiB box OOMs it. This exists to reproduce the
-//! low-memory regime; the `docs/BENCH.md` measurement uses a real KV pool
+//! low-memory regime; the `docs/bench/qwen4-35b-a3b.md` measurement uses a real KV pool
 //! (`ctxbench --slots 8 --len 131072`) instead, which is the realistic way to
 //! get there and cannot overshoot the way a synthetic hog can.
 

@@ -3,7 +3,7 @@
 Read this before touching anything. It is the shared context for every agent
 working in this repo, including delegated ones. `docs/BACKLOG.md` has the
 item list; `docs/DEVELOPING.md` has the gate and the verified bar;
-`docs/BENCH.md` has measured numbers; `docs/DESIGN.md` has the model
+`docs/bench/qwen4-35b-a3b.md` has measured numbers; `docs/DESIGN.md` has the model
 architecture.
 
 ## What this is
@@ -118,7 +118,7 @@ ln -sfn <main checkout>/tmp tmp
   The torchvision bicubic is *not* Pillow's, so adding torchvision would
   silently move every vision golden.
 * **`refdata/prompts/prompt-16k.txt` is 16,384 token ids, one per line — not prose.**
-  `docs/BENCH.md` and `docs/MTP.md` both call it "a real-text prompt (Paul
+  `docs/bench/qwen4-35b-a3b.md` and `docs/MTP.md` both call it "a real-text prompt (Paul
   Graham essays)"; it is not. `tools/refbench/detok.py` turns it back into text.
 * **`text_config.eos_token_id` is 248044 (`<|endoftext|>`), not the chat
   terminator `<|im_end|>` (248046).** `generation_config.eos_token_id` is

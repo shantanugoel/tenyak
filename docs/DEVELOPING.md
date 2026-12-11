@@ -266,7 +266,7 @@ returns from a forward long before the GPU has finished.
 | `kernels/` | the CUDA kernels |
 | `tools/oracle/` | the Hugging Face correctness oracle and its golden dumpers |
 | `tools/refbench/` | llama.cpp reference harness |
-| `docs/` | `DESIGN.md` (architecture), `BENCH.md` (measurements), `WORKING.md` (working agreement), `MTP.md`, `BACKLOG.md` |
+| `docs/` | `DESIGN.md` (architecture), `bench/` (measurements per model), `WORKING.md` (working agreement), `MTP.md`, `BACKLOG.md` |
 
 `docs/WORKING.md` is the thing to read before touching anything: it has the
 build commands, the GPU lease rules, the environment traps that have already

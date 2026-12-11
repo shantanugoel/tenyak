@@ -1,0 +1,117 @@
+# Inkling-2-Mini
+
+[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini),
+as shipped:
+- NVFP4 and MXFP8 MoE weights (128 experts, top-8), 18.8 GiB resident.
+- A looped-core hybrid trunk: 24 physical layers visited 48 times. 40 visits
+  use sliding-window attention (window 1,024) and 8 use global attention.
+- A built-in DSpark MTP drafter.
+
+Measured on `v0.8.0` (`86ee6ed`) under `tools/gpu --exclusive`. Method and
+hardware: [README](README.md).
+
+## Summary
+
+| metric | value |
+|---|---:|
+| resident weights | 18.8 GiB |
+| 1 stream, short prompt: plain / DSpark MTP | 31.5 / **42.0** tok/s (through `tenyak-serve`: 44.6–46.8) |
+| 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |
+| plain decode at 8k / 64k / 128k | 25.9 / 18.4 / 13.8 tok/s |
+| prefill at 8k / 64k / 128k | 3,238 / 2,396 / 1,755 tok/s |
+| next-turn TTFT, cached, 10k / 38k / 69k history | **0.30 / 0.35 / 0.47 s** (cold: 3.6 / 14.0 / 29.6 s) |
+| boot: cold, every weight on the device / warm first token | 5.2–5.4 s / 2.3–3.3 s |
+| daily server: 4 × 393,216 context | 54.7 GiB KV, ready in 7.4 s, about 30 GiB left free |
+
+## Decode
+
+| | c=1 | c=4 |
+|---|---:|---:|
+| plain | 31.5 tok/s (31.8 ms/token) | 108.2 tok/s (37.0 ms/step) |
+| DSpark MTP | **42.0 tok/s** (23.8 ms/token) | **132.9 tok/s** (61.7 ms/step) |
+
+Measured with `multibench` on a 32-token prompt, decoding 128 tokens. At c=4,
+a DSpark step is verify 47.6 ms + draft 13.4 ms + head sync 0.24 ms. Rollback
+costs 0.00 ms: short-conv snapshots are batched, so nothing replays.
+
+- DSpark is a 2-layer, block-8 drafter. It cuts its draft by calibrated
+  confidence (`tau` 0.25).
+- Four streams batch much better than on Qwen4 (3.4× one stream, against 2.1×):
+  the experts are small, and decode is cheap per row.
+
+**Plain decode by context** (`ctxbench --slots 1 --len L --decode 128
+--repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`):
+
+| context | 8k | 64k | 128k |
+|---|---:|---:|---:|
+| ms/token | 38.6 | 54.3 | 72.7 |
+| tok/s | 25.9 | 18.4 | 13.8 |
+
+Unlike Qwen4, Inkling's decode slows as context grows. Its 8 global-attention
+visits read the full KV every token (32 KiB per token across them). Qwen4's QSA
+caps what attention reads.
+
+## Prefill
+
+| context (chunk) | 8k (8192) | 64k (16384) | 128k (16384) |
+|---|---:|---:|---:|
+| tok/s, overall | 3,238 | 2,396 | 1,755 |
+| last chunk | 2.5 s | 8.7 s | 13.6 s |
+
+The per-chunk time grows with context for the same reason: global attention is
+dense. At short context, the release gate measured 2,773 tok/s (len 1,024) and
+2,925 tok/s (len 8,192, chunk 2,048).
+
+## Serving: next-turn TTFT
+
+These runs go through `tenyak-serve --slots 1 --max-len 131072` over HTTP. Each
+pair sends a raw `/v1/completions` prompt with a 64-token reply. The next turn
+is the prompt, the reply, and about 310 new tokens. TTFT is the server's
+`timings.ttft_ms`.
+
+| history | turn 1 (cold) | turn 2 (cached of prompt) |
+|---|---:|---:|
+| 9,820 | 3.64 s | **0.30 s** (9,883 of 10,195) |
+| 38,339 | 13.99 s | **0.35 s** (38,402 of 38,714) |
+| 69,000 | 29.61 s | **0.47 s** (69,063 of 69,374) |
+
+- The cache saves 12× at 10k and 63× at 69k.
+- `prefixcheck` covers the RAM store, the disk store and a 0-RAM restart for
+  Inkling. They are verified bit-identical, but not yet timed.
+- `prefixbench` does not run on Inkling yet: it feeds Qwen4 token ids.
+
+## Memory
+
+| config | KV / state | notes |
+|---|---|---|
+| per sequence | 168.7 MiB fixed + 32.0 KiB/token | bf16 KV; only the 8 global visits grow |
+| 4 × 128k | 16.7 GiB | `memplan`: 39.4 GiB planned |
+| 4 × 393,216 | 54.7 GiB | the daily-server setting; about 30 GiB `MemAvailable` |
+| 4 × 512k | 64.7 GiB | `memplan`: 87.4 GiB planned, but a live server left only about 12 GiB free |
+
+Running `memplan` at 4 × 1M on Inkling allocates past the 121 GiB pool and gets
+the process killed for running out of memory. Don't run it.
+
+## Boot
+
+| | time |
+|---|---:|
+| cold, engine load (all weights, eager) | 5.05–5.25 s |
+| cold, first token (8-token prompt) | 5.17–5.37 s |
+| cold, every weight on the device | 5.21–5.40 s |
+| `tenyak-hold` load | 3.0 s (19.0 GiB) |
+| warm (holder running), process wall to first token | 2.3–3.3 s |
+
+Commands: `tools/coldcache` then `ctxbench --len 8 --wait-resident`, run
+inside one exclusive lease. Inkling's runner promotes every weight up front,
+so the first token arrives only once all weights are loaded. The holder saves
+less here than on Qwen4.
+
+## Correctness (the `v0.8.0` gate)
+
+- `forwardcheck` against the FP32+W4A4 oracle: 436/436 pass.
+- `rowinv --t 8`: 0 of 200,058 logits differ across 48 visits.
+- Image processor: 0 bit mismatches against HF. `visioncheck`: cos 0.99965.
+- DSpark matches its oracle token for token. Speculative output equals plain
+  output (`schedcheck`, `structcheck`, `mmcheck --spec`, `forkcheck`,
+  `prefixcheck`).

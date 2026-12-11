@@ -6,7 +6,7 @@ weights and checked against the upstream Hugging Face implementation, and its
 FP8 release (§2.2); the machine facts in section 1 apply to every model.
 
 Written before the implementation: the architecture analysis still holds, but
-the plans and estimates are history. `docs/BENCH.md` has what was built and
+the plans and estimates are history. `docs/bench/qwen4-35b-a3b.md` has what was built and
 measured.
 
 ---
@@ -453,7 +453,7 @@ first, as a copy into it always did.
   (shared by every conversation of an agent client) and where each user
   message starts (the last one is what a regenerated or edited message
   reuses). Each ends a prefill call, which costs a miss ~0.25 s of TTFT
-  (`docs/BENCH.md`: an extra read of every expert, and the head fill of the
+  (`docs/bench/qwen4-35b-a3b.md`: an extra read of every expert, and the head fill of the
   call before it moving ahead of the first token) unless it happens to fall
   on a chunk boundary. So the first and the last boundary are cache points
   only when at least `--prefix-min-split` (2048) tokens past the previous
@@ -704,7 +704,7 @@ same `cudaMalloc` layout, allocated up front.
   a short request then maps nothing), when an idle slot is evicted, when a
   request is preempted, and, at admission, the mappings wholly past what the
   new prompt needs.
-* **Cost.**  See `docs/BENCH.md` "Pooled KV cache" for the A/B.  Pages are 2 MiB
+* **Cost.**  See `docs/bench/qwen4-35b-a3b.md` "Pooled KV cache" for the A/B.  Pages are 2 MiB
   per buffer and layer, so the smallest sequence holds 33 pages (66 MiB: the
   10 layers' pooled keys alone take a page each for the first 32k tokens);
   a 4k-token chat with 256 generated tokens holds 3 KV pages per buffer
@@ -750,7 +750,7 @@ Policy (the scheduler; module docs "The pooled KV cache"):
   held by idle cached slots, and `vllm:num_preemptions_total` and
   `tenyak:kv_cache_evictions_total` count; `memplan --kv-cache-gb G` plans it.
 
-**Not the default.**  The speed is the same within noise (`docs/BENCH.md`;
+**Not the default.**  The speed is the same within noise (`docs/bench/qwen4-35b-a3b.md`;
 one stream's first token on a short prompt +2-3 ms), but the behaviour is
 not: a
 request can wait for memory with slots free, can be preempted, `max_len` is
@@ -794,7 +794,7 @@ rows quantised; bf16 stays the default and its path is the old code.
     invariance the prefix cache and speculation rely on).  It measures
     32.0 dB SQNR on real-shaped K/V (`kvqcheck`), 12 dB above nvfp4; per
     32-element blocks would cost 30 B more a row for a format already
-    within bf16's own noise (`docs/BENCH.md`).
+    within bf16's own noise (`docs/bench/qwen4-35b-a3b.md`).
   - nvfp4: E2M1 codes in 16-element blocks, an E4M3 block scale
     `amax_block/(6·s)` and an fp32 per-(position, head) scale
     `s = amax/(6·448)` (NVIDIA's two-level layout, the tensor scale made
@@ -809,7 +809,7 @@ rows quantised; bf16 stays the default and its path is the old code.
   1.89× (fp8) or 3.14× (nvfp4) the tokens.
 * **Kernels.**  Quantise on write: `k_qsa_cache_write_q`, one warp per
   (K or V, head) row, scales from warp shuffles.  Dequantise on read, on
-  CUDA cores (sm_121 has no usable FP4 MMA; `docs/BENCH.md`): the FMA
+  CUDA cores (sm_121 has no usable FP4 MMA; `docs/bench/qwen4-35b-a3b.md`): the FMA
   `k_qsa_attn` / `k_qsa_attn_part` (decode, verify, short prefill) load
   codes and scales in place of bf16 vectors; the tensor-core
   `k_qsa_tc_attn` copies raw rows into shared memory with `cp.async`
@@ -837,7 +837,7 @@ slots.  Off by default; without it nothing changes.
 **Why still, after the pooled KV cache.**  With `--kv-cache-gb` a slot is
 cheap, so raising `--slots` also keeps more conversations warm: 8
 conversations on 8 slots (pooled, 8 GiB) all resume from their slot, with
-the same TTFT as the store gives on 4 (`docs/BENCH.md`, "Prefix store"; ~290
+the same TTFT as the store gives on 4 (`docs/bench/qwen4-35b-a3b.md`, "Prefix store"; ~290
 vs ~295 ms a turn at 4k).  For the issue's literal case, `--slots 4`, it
 does nothing, and it ties two things the store keeps apart:
 

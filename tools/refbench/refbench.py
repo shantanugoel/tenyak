@@ -2,12 +2,12 @@
 """Reference-engine benchmark harness for tenyak-engine.
 
 Runs llama.cpp (the only reference inference engine that installs on this box —
-see README.md) on Qwen4-35B-A3B and reports the same quantities `docs/BENCH.md`
+see README.md) on Qwen4-35B-A3B and reports the same quantities `docs/bench/qwen4-35b-a3b.md`
 reports for the engine, so the two are directly comparable:
 
     TTFT, prefill tok/s, decode ms/token, peak GPU memory
 
-Method, matching `docs/BENCH.md`:
+Method, matching `docs/bench/qwen4-35b-a3b.md`:
 
 * fixed prompt of a fixed token length (built by mkprompt.py, counted by
   llama.cpp's own tokenizer),

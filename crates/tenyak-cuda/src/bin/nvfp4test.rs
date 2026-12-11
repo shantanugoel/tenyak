@@ -541,10 +541,10 @@ fn report_bytes() {
          (10 layers x 128 dims x 2 B / compress_ratio 4)"
     );
     println!("  \"vs bf16 all\" compares the whole per-token state (KV + indexer) against today's 21,120 B.");
-    // The projection in docs/BENCH.md is 5,760 B/token + 640 = 6.25 KiB.
+    // The projection in docs/bench/qwen4-35b-a3b.md is 5,760 B/token + 640 = 6.25 KiB.
     let chosen = kv_bytes_per_token(CHOSEN.0, CHOSEN.1, N_FULL, NKV, HEAD_DIM) + INDEXER_BYTES_PER_TOKEN;
     println!(
-        "  chosen {}: {} B/token = {:.3} KiB/token (docs/BENCH.md projects 6.25 KiB)",
+        "  chosen {}: {} B/token = {:.3} KiB/token (docs/bench/qwen4-35b-a3b.md projects 6.25 KiB)",
         variant_name(CHOSEN.0, CHOSEN.1),
         chosen,
         chosen as f64 / 1024.0

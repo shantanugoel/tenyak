@@ -58,7 +58,7 @@ for both files.
 
 `tmp/refbench/gguf/` is reproducible from `convert.sh` in ~5 minutes, so it is
 safe to delete once the measurements are done. (It, `tmp/venv-ref/` and the
-llama.cpp build were deleted after the comparison in `docs/BENCH.md`; rebuild
+llama.cpp build were deleted after the comparison in `docs/bench/qwen4-35b-a3b.md`; rebuild
 them with the steps above to measure again.)
 
 ## How to run it
@@ -99,7 +99,7 @@ matching `ctxbench --chunk 2048`; worth sweeping 512/1024/2048/4096 to give
 llama.cpp its best configuration), `--cpu-only` (sets `CUDA_VISIBLE_DEVICES=`
 so a smoke test never takes the GPU while another agent holds the lease).
 
-## Measurement method, and where it differs from `docs/BENCH.md`
+## Measurement method, and where it differs from `docs/bench/qwen4-35b-a3b.md`
 
 Matched:
 
@@ -163,7 +163,7 @@ under the lease.
 | wall | 54.9 s | **23.1 s** |
 
 A 12x difference in load time from the page cache alone. This is the concrete
-reason `docs/BENCH.md`'s "never compare a cold run against a warm one" rule
+reason `docs/bench/qwen4-35b-a3b.md`'s "never compare a cold run against a warm one" rule
 matters for the reference engine too.
 
 ## What was tried, in order
@@ -248,7 +248,7 @@ Partly, and with one structural caveat.
 **Possible.** llama.cpp is an independent implementation of this exact
 architecture, compiled natively for sm_121, and it fits the box once the PLE
 table is a shard. Prefill tok/s and decode ms/token at 16k on one stream are
-directly comparable to `docs/BENCH.md`'s 948–1146 tok/s and 79.3 ms/token, and
+directly comparable to `docs/bench/qwen4-35b-a3b.md`'s 948–1146 tok/s and 79.3 ms/token, and
 the memory footprint is comparable to the engine's 67.7 GiB resident.
 
 **The caveat is the memory budget at 512k / 1M.** The engine holds 67.7 GiB of

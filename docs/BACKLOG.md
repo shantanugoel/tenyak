@@ -6,14 +6,14 @@ not as a claim.
 
 Baseline this must not regress is in §0. Ground rules in §1 are not optional:
 several of them exist because ignoring them cost hours. `docs/WORKING.md` is the
-short version of §1 and is the thing to read first; `docs/BENCH.md` has every
+short version of §1 and is the thing to read first; `docs/bench/qwen4-35b-a3b.md` has every
 number quoted here.
 
 ---
 
 ## Tier 0 — performance: where each number stands against its floor (2026-12-05)
 
-`docs/BENCH.md` "Current numbers" has the measurements and methods. The
+`docs/bench/qwen4-35b-a3b.md` has the measurements and methods. The
 previous version of this tier (targets from 50.8 ms decode / 1465 tok/s
 prefill / 19.9 s cold boot) is in git history; every target in it was met or
 beaten.
@@ -91,7 +91,7 @@ serialising launches. The real decode lever is speculation (0.3).
 ### 0.3 Speculation: DFlash2 — done (opt-in), what is left
 
 Integrated and exact: 18.9 ms/token mean over 7 chat prompts (1.67× plain,
-1.24× MTP k=1); `docs/BENCH.md` has the table. Left, roughly in order of value:
+1.24× MTP k=1); `docs/bench/qwen4-35b-a3b.md` has the table. Left, roughly in order of value:
 
 * **Make it the default when the checkpoint is present.** It is opt-in only
   because it is a separate 0.74 GiB download; nothing measured argues for MTP
@@ -114,7 +114,7 @@ Integrated and exact: 18.9 ms/token mean over 7 chat prompts (1.67× plain,
   conservative). Rejection sampling against the drafter's distribution would
   accept more at temperature > 0.
 * **Several streams: done** (MTP and DFlash2, exact; 4 chat streams 67.9 →
-  81.5 / 87.8 tok/s, `docs/BENCH.md` "Speculative decoding with several
+  81.5 / 87.8 tok/s, `docs/bench/qwen4-35b-a3b.md` "Speculative decoding with several
   streams"). Left there: the 16-row verify cap binds for DFlash2 on easy text
   (row invariance past 16 needs the skinny GEMM and the decode HC kernels at
   M = 32); a second MTP draft per stream pays at 2 streams but not at 4; the
@@ -178,7 +178,7 @@ tokens and did not reproduce — if it is seen again, profile it.
 
 The bar is `tools/gate`; the recorded result of the last full run is `git notes --ref=gate show HEAD`.
 
-Measured performance: see Tier 0 and `docs/BENCH.md` "Current numbers".
+Measured performance: see Tier 0 and `docs/bench/qwen4-35b-a3b.md`.
 Vision tower 640×480 **27.2 ms/image**. State: 61.6 MiB fixed per sequence +
 20.62 KiB/token → 2 streams @1M, 5 @512k, 10 @256k, 20 @128k, 75 @32k.
 `memplan --slots 4 --len 524288` plans **129.2 of 121.7 GiB — over budget by 7.5 GiB**
@@ -410,7 +410,7 @@ separate question from speed.
 
 ### 6. Batched MTP: can speculation pay at many streams?
 
-*Update: done for up to 4 streams (the default slot count): one verify per step carries every stream's drafts, 1.13–1.33× (MTP) and 1.19–1.56× (DFlash2) over plain batching; see `docs/BENCH.md`. Not measured at 32 streams, where the verify cap (16 rows) leaves no room for drafts — the planner then verifies plain rows only. The table below is the old batch-1 measurement.*
+*Update: done for up to 4 streams (the default slot count): one verify per step carries every stream's drafts, 1.13–1.33× (MTP) and 1.19–1.56× (DFlash2) over plain batching; see `docs/bench/qwen4-35b-a3b.md`. Not measured at 32 streams, where the verify cap (16 rows) leaves no room for drafts — the planner then verifies plain rows only. The table below is the old batch-1 measurement.*
 
 **Why:** MTP is correct but loses at batch size 1, and the engine's purpose is
 many parallel streams. `speculative_step` takes a **single slot**, so the batch>1
@@ -443,7 +443,7 @@ deliverable.
 
 ### 7. Quantised KV cache: DONE (`--kv-cache-dtype fp8 | nvfp4`)
 
-Integrated 2026-12-06 (`docs/DESIGN.md` §5.7, numbers in `docs/BENCH.md`
+Integrated 2026-12-06 (`docs/DESIGN.md` §5.7, numbers in `docs/bench/qwen4-35b-a3b.md`
 "Quantised KV cache"). fp8 (E4M3, a scale per row and head) is within bf16's
 own chunk-size noise at 6k and 128k and holds 1.89× the tokens; nvfp4 (E2M1,
 16-element blocks, E4M3 block scales + a row scale) holds 3.14× and is

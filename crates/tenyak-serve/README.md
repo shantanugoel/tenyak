@@ -446,7 +446,7 @@ Prompt logprobs run the lm_head over every prompt row, 256 rows per GEMM,
 only for requests that ask, and such a request never takes a prefix-cache
 hit (the cached rows were never scored); its prompt is still cached for
 others.  Cost on the real model: ~100 µs a prompt token, +37-39%
-of prefill (`docs/BENCH.md`).  Sampled-token logprobs cost 1-1.5% of decode.
+of prefill (`docs/bench/qwen4-35b-a3b.md`).  Sampled-token logprobs cost 1-1.5% of decode.
 
 For lm-eval-harness, `local-completions` with `tokenized_requests=True` works
 as is (it sends `{"prompt": [[ids]], "max_tokens": 1, "echo": true,
@@ -510,7 +510,7 @@ its token tables built from this tokenizer, `src/grammar.rs`):
   verify compute theirs on the spot.  Masks take ~5-50 µs in JSON and ~2 ms
   on a token after a newline inside a raw-text tool parameter.  Decode
   throughput under a JSON schema is within ~2% of unconstrained at 1 and 4
-  streams with MTP (`docs/BENCH.md`).  Requests without a grammar do not touch
+  streams with MTP (`docs/bench/qwen4-35b-a3b.md`).  Requests without a grammar do not touch
   any of it.
   `TENYAK_GRAMMAR_TRACE=1` logs each constrained request's mask times.
 
@@ -590,7 +590,7 @@ tenyak-serve --model models/qwen4-35b-a3b --slots 4 --prefix-cache-gb 4
 ```
 
 keeps 8 chats of ~4k tokens warm on 4 slots, each later turn reporting its
-history as `cached_tokens` (`docs/BENCH.md`).  A stored 4k-token chat turn
+history as `cached_tokens` (`docs/bench/qwen4-35b-a3b.md`).  A stored 4k-token chat turn
 takes ~280 MiB (rows ~92 MiB and three state copies: live end, prompt end,
 prompt tail), a 32k one ~910 MiB; the startup log and `memplan
 --prefix-cache-gb G` print the estimate.  A stored turn's older entry gives
@@ -629,7 +629,7 @@ tenyak-serve --model models/qwen4-35b-a3b --slots 32 --max-len 131072 --kv-cache
 ```
 
 serves 32 concurrent 4k-token chats in less memory than 4 × 128k takes
-dense (`docs/BENCH.md`).  What changes:
+dense (`docs/bench/qwen4-35b-a3b.md`).  What changes:
 
 * a request is admitted when its prompt (and its first decode step) fits
   in the budget, counting what running prefills have reserved (idle slots'
@@ -657,7 +657,7 @@ head's) as E4M3 with one fp32 scale per row and head: 528 B per row of
 holds 1.89× the tokens.  `--kv-cache-dtype nvfp4` stores them as E2M1 in
 16-element blocks with an E4M3 block scale and an fp32 row scale (304 B a
 row, 6.6 KiB a token, 3.14×); it is marked experimental because it moves the output more than
-bf16's own noise (`docs/BENCH.md` "Quantised KV cache").  The indexer's
+bf16's own noise (`docs/bench/qwen4-35b-a3b.md` "Quantised KV cache").  The indexer's
 pooled keys stay bf16.  The values are rounded once, when written; prefix
 cache hits, `n > 1` forks, the pool and speculative decoding all work on
 the stored bytes, so speculation is token-identical to plain decoding under

@@ -101,7 +101,7 @@ fn usage() -> ! {
   --kv-cache-dtype T        the KV cache's format: bf16 (default), fp8 (E4M3,
                             a scale per token and head: 1.89x the tokens per
                             GiB) or nvfp4 (E2M1 + E4M3 block scales:
-                            3.14x; experimental, see docs/BENCH.md); the
+                            3.14x; experimental, see docs/bench/qwen4-35b-a3b.md); the
                             indexer keys stay bf16
   --api-key KEY             require `Authorization: Bearer KEY` (default: none;
                             also read from TENYAK_API_KEY)

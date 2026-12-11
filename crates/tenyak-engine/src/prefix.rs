@@ -54,7 +54,7 @@
 //!   [`PrefixConfig::min_spacing`] apart.  Each one ends a prefill call,
 //!   which costs ~0.25 s on a miss (an extra read of every expert, and the
 //!   MTP head fill of the call before it moving ahead of the first token;
-//!   `docs/BENCH.md`), so a boundary is a cache point only when it is at
+//!   `docs/bench/qwen4-35b-a3b.md`), so a boundary is a cache point only when it is at
 //!   least [`PrefixConfig::min_split`] tokens past the previous one or the
 //!   resume point: a hit there then saves more than the split cost;
 //! * `prompt_len - 4` for prompts of at least [`TAIL_MIN_PROMPT`] tokens: the
@@ -126,7 +126,7 @@ pub const TAIL: usize = 4;
 pub const MIN_SPACING: usize = 8192;
 /// A message boundary is a cache point only this far past the previous one:
 /// at ~6.5k tokens/s a hit then saves more than the ~0.25 s split costs a
-/// miss (`docs/BENCH.md`).
+/// miss (`docs/bench/qwen4-35b-a3b.md`).
 pub const MIN_SPLIT: usize = 2048;
 
 /// Prefix-cache settings.

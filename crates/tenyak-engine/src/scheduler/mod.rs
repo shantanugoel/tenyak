@@ -391,7 +391,7 @@ pub struct Scheduler {
 /// A step with prefill rows costs ~0.3-0.4 s whatever it verifies (it reads
 /// every expert), a step of decoders alone ~0.06-0.13 s for ~2 tokens each.
 /// Raise it (with `--prefill-chunk`) to favour decode over time to first
-/// token; see `docs/BENCH.md`.
+/// token; see `docs/bench/qwen4-35b-a3b.md`.
 pub fn default_decode_steps() -> usize {
     std::env::var("TENYAK_DECODE_STEPS")
         .ok()
