@@ -8,7 +8,7 @@
 // compiler versions are unchanged is a hard link, not an nvcc run.
 //
 //   cache dir   $TENYAK_NVCC_CACHE, else <target dir>/tenyak-nvcc-cache
-//               (`rm -rf` it to clear; each entry is 0.1-3 MB)
+//               (`rm -rf` it to clear; each entry is 0.1-3 MB, fatbins compressed)
 //   base key    CACHE_FORMAT, nvcc --version, host compiler --version,
 //               NVCC_PREPEND/APPEND_FLAGS, canonical kernel dir, the nvcc
 //               argv (source and output paths masked: gencode, -I,
@@ -43,7 +43,7 @@ use std::hash::Hasher;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -174,9 +174,11 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn argv(&self, src: &str, obj: &str, dep: Option<&str>) -> Vec<String> {
-        let name = Path::new(src).file_name().and_then(|n| n.to_str());
-        let gencode = if name == Some("tenyak_inkling2_mma.cu") {
+    /// The nvcc argument list. `name` is the source's file name, passed
+    /// separately because `src` is a placeholder when the cache key is built
+    /// (per-file arch choices must be in the key).
+    fn argv(&self, name: &str, src: &str, obj: &str, dep: Option<&str>) -> Vec<String> {
+        let gencode = if name == "tenyak_inkling2_mma.cu" {
             "arch=compute_121a,code=sm_121a"
         } else {
             "arch=compute_121,code=sm_121"
@@ -185,6 +187,12 @@ impl Ctx {
             "-std=c++17",
             "-O3",
             "--generate-line-info",
+            // ZSTD-compress the fatbin. The default only compresses a cubin
+            // above ~8 MB: after the skinny split every shard (6.4 MB) fell
+            // under it and the binaries grew 28 -> 72 MB. `speed` and
+            // `balance` apply the same threshold; `size` always compresses
+            // (a shard: 6.4 MB -> 0.66 MB).
+            "--compress-mode=size",
             "-gencode",
             gencode,
             "-Xcompiler",
@@ -210,10 +218,11 @@ impl Ctx {
         k.str(CACHE_FORMAT).str(&self.tool_key);
         k.str(self.kernel_dir.to_str().unwrap());
         // the argv minus the source/output paths, which differ per OUT_DIR
-        for a in self.argv("{SRC}", "{OBJ}", None) {
+        let name = src.file_name().unwrap().to_string_lossy().into_owned();
+        for a in self.argv(&name, "{SRC}", "{OBJ}", None) {
             k.str(&a);
         }
-        k.str(&src.file_name().unwrap().to_string_lossy());
+        k.str(&name);
         k.bytes(&fs::read(src).unwrap_or_else(|e| panic!("read {}: {e}", src.display())));
         k.finish()
     }
@@ -278,7 +287,8 @@ impl Ctx {
             src.file_stem().unwrap().to_string_lossy()
         )));
         let _ = fs::remove_file(&tobj);
-        let args = self.argv(src.to_str().unwrap(), tobj.to_str().unwrap(), tdep.to_str());
+        let name = src.file_name().unwrap().to_string_lossy().into_owned();
+        let args = self.argv(&name, src.to_str().unwrap(), tobj.to_str().unwrap(), tdep.to_str());
         let status = Command::new(&self.nvcc)
             .args(&args)
             .status()
@@ -467,6 +477,12 @@ fn main() {
     };
 
     let t0 = Instant::now();
+    // fingerprint the kernel dir's own headers now, before any nvcc reads them
+    // (the digest is memoized): an edit while nvcc runs cannot get the
+    // pre-edit object cached under the post-edit key
+    for h in &headers {
+        ctx.file_digest(h);
+    }
     let objs: Vec<PathBuf> = sources
         .iter()
         .map(|s| out_dir.join(format!("{}.o", s.file_stem().unwrap().to_string_lossy())))
@@ -501,10 +517,24 @@ fn main() {
         })
         .min(misses.len().max(1));
     let next = AtomicUsize::new(0);
+    // set when a worker panics (nvcc failed): the others stop taking new files
+    let failed = AtomicBool::new(false);
+    struct OnPanic<'a>(&'a AtomicBool);
+    impl Drop for OnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
     let results: Mutex<Vec<(usize, String, Vec<String>, f64)>> = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..jobs {
             s.spawn(|| loop {
+                let _guard = OnPanic(&failed);
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
                 let n = next.fetch_add(1, Ordering::Relaxed);
                 if n >= misses.len() {
                     break;
@@ -572,7 +602,7 @@ fn main() {
         fs::rename(&tk, &keys_file).expect("keys rename");
     }
 
-    // visible with `cargo build -vv` and in target/*/build/tenyak-cuda-*/output
+    // visible with `cargo build -vv` and in target/*/build/tenyak-cuda/*/output
     println!(
         "tenyak-cuda: {}/{} kernels from cache ({} compiled{}); lookup {:.2} s, {} jobs; cache {}; OUT_DIR {}",
         sources.len() - compiled.len(),
