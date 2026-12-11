@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "tenyak_api.h"
 #include "tenyak_skinny_launch.h"
 
 namespace {

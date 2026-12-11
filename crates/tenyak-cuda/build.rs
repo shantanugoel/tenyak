@@ -20,11 +20,21 @@
 //               is byte-identical, and a header that gains an #include
 //               changes its own bytes before the stale list can matter.
 //
+// Before any nvcc runs, the FFI check (build/ffi_check.rs) compares
+// kernels/tenyak_api.h with every `extern "C"` block in src/*.rs and fails the
+// build with both signatures on a mismatch; nvcc is passed
+// -Werror=missing-declarations so a definition without a prototype in the
+// header is an error too (every .cu includes tenyak_api.h first).
+//
 // Every file written into the cache or OUT_DIR gets a unique temp name and an
 // atomic rename, so concurrent cargo invocations (build + clippy) cannot
 // corrupt an entry. TENYAK_NVCC_JOBS caps the parallel nvcc runs (default: one
 // per core; the old single-TU skinny build peaked at 1.3 GB RSS, so 20 at once
 // is fine on the 121 GiB box).
+
+// kernels/tenyak_api.h against the Rust extern "C" blocks; also run by tests/ffi_check.rs
+#[path = "build/ffi_check.rs"]
+mod ffi_check;
 
 use std::collections::HashMap;
 use std::env;
@@ -179,6 +189,8 @@ impl Ctx {
             gencode,
             "-Xcompiler",
             "-fPIC",
+            "-Xcompiler",
+            "-Werror=missing-declarations",
             "-I",
             self.cuda_inc.to_str().unwrap(),
         ]
@@ -341,6 +353,22 @@ fn main() {
     let cuda = cuda_root();
 
     println!("cargo:rerun-if-changed={}", kernel_dir.display());
+    // the Rust declarations the FFI check reads: each file, not src/ (an edit to a
+    // bin must not re-run this script and rebuild everything that depends on it)
+    let src_dir = manifest.join("src");
+    let mut rust_files: Vec<PathBuf> = fs::read_dir(&src_dir)
+        .expect("src dir missing")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    rust_files.sort();
+    for f in &rust_files {
+        println!("cargo:rerun-if-changed={}", f.display());
+    }
+    println!("cargo:rerun-if-changed=build/ffi_check.rs");
+    if let Err(e) = ffi_check::check_tree(&kernel_dir.join("tenyak_api.h"), &src_dir) {
+        panic!("{e}");
+    }
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=TENYAK_KERNEL_DIR");
     for v in [

@@ -32,6 +32,15 @@ pub struct SconvDesc {
     pub snap_off_f32: u32,
     pub c: i32,
 }
+// the layout of `SconvDesc` in kernels/tenyak_inkling2.cu, which asserts the same
+const _: () = assert!(
+    std::mem::size_of::<SconvDesc>() == 32
+        && std::mem::offset_of!(SconvDesc, state_base) == 0
+        && std::mem::offset_of!(SconvDesc, hist_base) == 8
+        && std::mem::offset_of!(SconvDesc, slot_stride_f32) == 16
+        && std::mem::offset_of!(SconvDesc, snap_off_f32) == 24
+        && std::mem::offset_of!(SconvDesc, c) == 28
+);
 
 extern "C" {
     fn ty_inkling_attn_res(

@@ -44,6 +44,7 @@
 //     k_cumdecay = A^-1 decayed_k_beta (identical result, one matmul less).
 
 #define PDL_GROUP 4
+#include "tenyak_api.h"
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include <cmath>

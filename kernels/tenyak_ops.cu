@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 #define PDL_GROUP 2
+#include "tenyak_api.h"
 #include "tenyak_pdl.cuh"
 #include <cuda_bf16.h>
 #include <climits>
