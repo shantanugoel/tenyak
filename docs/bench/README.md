@@ -12,11 +12,11 @@
 |---|---:|---:|---:|
 | context per slot (4 slots) | 512k | 128k (512k with fp8 KV) | 384k |
 | resident weights | 37.0 GiB | 67.7 GiB | 18.8 GiB |
-| cold boot, every weight on the device | 5.3 s | 8.2 s | 5.4 s |
+| cold boot, every weight on the device | 5.3 s | 8.2 s | 2.9 s |
 | 1-stream decode, best drafter | 64.4 tok/s (DFlash2) | 47.2 tok/s (DFlash2) | 42.0 tok/s (DSpark) |
 | 4-stream decode, best drafter | 105.6 tok/s | 82.4 tok/s | 132.9 tok/s |
-| plain decode at 8k / 64k / 128k | 36.2 / 35.0 / 33.6 | 31.3 / 30.3 / 29.2 | 25.9 / 18.4 / 13.8 |
-| prefill at 8k / 64k | 5,419 / 5,201 tok/s | 5,335 / 5,265 tok/s | 3,238 / 2,396 tok/s |
+| plain decode at 8k / 64k / 128k | 36.2 / 35.0 / 33.6 | 31.3 / 30.3 / 29.2 | 27.8 / 22.3 / 18.3 |
+| prefill at 8k / 64k | 5,419 / 5,201 tok/s | 5,335 / 5,265 tok/s | 3,203 / 2,597 tok/s |
 | next-turn TTFT, cached, about 8k / 32k / 64k | 0.21 / 0.23 / 0.21 s | 0.30 / 0.34 / 0.30 s | 0.30 / 0.35 / 0.47 s |
 | same turn, cold | 1.7 / 6.5 / 13.3 s | 1.6 / 6.6 / 13.4 s | 3.6 / 14.0 / 29.6 s |
 

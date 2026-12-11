@@ -22,10 +22,10 @@ slots, with the prefix cache on. Every row was measured under
 | | Qwen4-35B-A3B FP8 | Qwen4-35B-A3B BF16 | Inkling-2-Mini |
 |---|---:|---:|---:|
 | context per slot (4 slots) | 512k | 128k (512k with fp8 KV) | 384k |
-| cold boot, every weight on the device | 5.3 s | 8.2 s | 5.4 s |
+| cold boot, every weight on the device | 5.3 s | 8.2 s | 2.9 s |
 | 1-stream decode, best drafter | **64.4 tok/s** | 47.2 tok/s | 42.0 tok/s |
 | 4-stream decode, total | 105.6 tok/s | 82.4 tok/s | **132.9 tok/s** |
-| prefill, 8k / 64k | 5,419 / 5,201 tok/s | 5,335 / 5,265 tok/s | 3,238 / 2,396 tok/s |
+| prefill, 8k / 64k | 5,419 / 5,201 tok/s | 5,335 / 5,265 tok/s | 3,203 / 2,597 tok/s |
 | next-turn TTFT, cached, about 64k history | **0.21 s** (cold: 13.3 s) | 0.30 s (cold: 13.4 s) | 0.47 s (cold: 29.6 s) |
 
 The best drafter is DFlash2 for Qwen4 and the built-in DSpark MTP head for
@@ -48,7 +48,8 @@ how each number was taken.
   checkpoint fits 4 × 128k, or 4 × 512k with `--kv-cache-dtype fp8`.
 - **Daily server, Inkling-2-Mini:** `--slots 4 --max-len 393216` with the same
   prefix-store flags. DSpark speculation is on by default. This leaves about
-  30 GiB free; 4 × 512k leaves only about 12 GiB.
+  30 GiB free; 4 × 512k leaves only about 13 GiB, and a configuration that does
+  not fit is refused at startup.
 - **Solo, fastest:** Qwen4 FP8 with `TENYAK_DFLASH=models/dflash2
   TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code.
 - **Many users:** Qwen4 FP8 with `--slots 32 --max-len 131072 --kv-cache-gb 8
