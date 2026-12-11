@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The pre-merge gate: correctness, exactness and performance, pass/fail.
 
-    tools/gate                 # everything (~42 min); run before merging to main
-    tools/gate fast            # tiny-model suite + CPU checks (~3 min)
+    tools/gate                 # everything (~40 min); run before merging to main
+    tools/gate fast cpu        # tiny-model suite + CPU checks (~2.5 min)
     tools/gate correct exact   # pick stages: fast cpu correct exact fp8 inkling perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
     tools/gate inkling perf --merge-baseline   # record only the metrics this run measured
@@ -69,12 +69,22 @@ Stages
            build (--base, default: the commit the baseline was recorded at),
            alternating runs, before it is called a regression.
 
-Everything runs inside one `tools/gpu --exclusive` lease, one model at a time,
-real-model runs under `tools/memwatch` (the CPU-only `cpu` stage takes no lease,
-so it can run beside a busy GPU).  Logs and a report land in
-tmp/gate/runs/<time>/; on a clean tree the report is also attached to HEAD as a
-git note (`git notes --ref=gate show HEAD`).  Exit status 0 means every stage
-passed.
+Everything runs inside one `tools/gpu --exclusive` lease, one real model at a
+time, real-model runs under `tools/memwatch` (the CPU-only `cpu` stage takes no
+lease, so it can run beside a busy GPU).  The tiny checks run in `--lanes`
+parallel lanes, with `cpu` in one more when it is the next stage.
+
+Weight holders (tenyak-hold): `correct` first runs the checks that must load the
+weights themselves (forwardcheck, mtpcheck, graphcheck, visioncheck, visionfwd),
+then every other real-model check maps one holder per checkpoint (BF16, then
+FP8).  Inkling, `perf`, storecheck and BF16 `exact` never use one.  A held step
+whose engines did not all map the holder fails, so does a cold-load step in
+which one did; a holder that is already running makes the gate exit 2, and
+TENYAK_HOLD from the environment is ignored.
+
+Logs and a report (with the time of every step) land in tmp/gate/runs/<time>/;
+on a clean tree the report is also attached to HEAD as a git note (`git notes
+--ref=gate show HEAD`).  Exit status 0 means every stage passed.
 """
 
 import argparse
@@ -86,8 +96,8 @@ import json
 import os
 import re
 import shutil
-import statistics
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -156,8 +166,10 @@ FAST_PRIO = {"serve_e2e tiny": 51, "kvpoolcheck tiny, nvfp4 KV": 20, "nvfp4test"
              "prefixcheck tiny faults": 7.1, "kvpoolcheck tiny": 5.8, "schedcheck tiny invariants": 4.6,
              "prefixcheck tiny pooled KV": 3.7, "prefixcheck tiny pooled, fp8 KV": 3.7,
              "prefixcheck tiny pooled, nvfp4 KV": 3.7, "prefixcheck tiny": 3.2, "moefp8check": 2.8, "schedcheck tiny": 1.8}
-# serve_e2e asserts wall-clock limits: set this if they flake beside the other lanes
-SERVE_E2E_SOLO = False
+# serve_e2e asserts wall-clock limits (tokens within a 2 s deadline, a shutdown
+# grace) that fail when other processes share the GPU: it runs before the other
+# GPU lanes, beside only the CPU lane
+SERVE_E2E_SOLO = True
 
 # data every stage needs, and where it comes from
 NEEDS = {
