@@ -39,6 +39,6 @@ LEASE=(tools/gpu --exclusive)
 env TENYAK_SPEC_K=0 "${ENVS[@]}" "${LEASE[@]}" nsys profile --trace=cuda --cuda-graph-trace=node \
   --sample=none --cpuctxsw=none --force-overwrite=true -o $OUT/$TAG "${BENCH[@]}" > $OUT/$TAG.log 2>&1 \
   || { tail -20 $OUT/$TAG.log >&2; exit 1; }
-nsys export --type sqlite --force-overwrite=true -o $OUT/$TAG.sqlite $OUT/$TAG.nsys-rep > /dev/null
+nsys export --type sqlite --force-overwrite=true -o $OUT/$TAG.sqlite $OUT/$TAG.nsys-rep > $OUT/$TAG.export.log 2>&1 || { tail -5 $OUT/$TAG.export.log >&2; exit 1; }
 python3 tools/prof/kbreak.py $OUT/$TAG.sqlite --steps 32 --csv $OUT/$TAG.csv --log $OUT/$TAG.log | tee $OUT/$TAG.txt
 echo "decbreak: $OUT/$TAG.{log,nsys-rep,sqlite,csv,txt}"
