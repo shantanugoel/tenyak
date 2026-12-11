@@ -139,6 +139,7 @@ Video needs `ffmpeg` on `PATH`.
 | `TENYAK_SPEC_MULTI=0` | on | speculate only when one request is decoding |
 | `TENYAK_DECODE_STEPS=N` | 2 | steps of the decoding requests alone between steps that carry prefill rows, while both kinds are live; `0` puts the decoders back into the prefill steps (one token per ~0.4 s step). Higher favours decode over time to first token |
 | `TENYAK_HOLD=0` | on | ignore a running `tenyak-hold` |
+| `TENYAK_SKIP_MEMGUARD=1` | off | skip the startup check that refuses an Inkling configuration (or a prefix cache) that does not fit `MemAvailable` |
 
 The engine's tuning and debugging variables are listed in
 [`docs/WORKING.md`](WORKING.md#knobs).

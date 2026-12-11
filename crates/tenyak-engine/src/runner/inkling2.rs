@@ -654,8 +654,35 @@ pub struct Inkling2StatePool {
     pub in_use: Vec<bool>,
 }
 
-impl Inkling2StatePool {
-    pub fn build(
+/// The sizes [`Inkling2StatePool::build`] allocates, computed without
+/// allocating anything.  `build` derives every buffer from this, so a plan and
+/// the pool it describes cannot drift apart; `memplan` and the startup memory
+/// guard use it to refuse a configuration before it is allocated (a dense
+/// 4 x 1M pool is ~128 GiB and is zeroed on allocation, which got the process
+/// OOM-killed before it could report anything; issue #55).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inkling2StatePlan {
+    pub slots: usize,
+    /// `max_len` after the paged layout's rounding.
+    pub max_len: usize,
+    pub paged: bool,
+    pub num_global_visits: usize,
+    pub num_swa_visits: usize,
+    pub num_visits: usize,
+    pub ring_cap: usize,
+    /// Bytes of one global visit's K (or V) cache row.
+    pub kv_row: usize,
+    /// Bytes of one `(visit, slot)` slice of the global K (or V) cache.
+    pub kv_slice: usize,
+    /// Per-slot slice sizes of the fixed-size buffers.
+    pub swa_kv_slice: usize,
+    pub global_sconv_slice: usize,
+    pub swa_sconv_slice: usize,
+    pub hidden_sconv_slice: usize,
+}
+
+impl Inkling2StatePlan {
+    pub fn new(
         cfg: &Inkling2TextConfig,
         slots: usize,
         max_len: usize,
@@ -668,6 +695,81 @@ impl Inkling2StatePool {
                 kv_dtype.name()
             ));
         }
+        let visits = cfg.effective_visits();
+        let num_global_visits = visits.iter().filter(|&&(_, p, _)| cfg.is_global_layer(p)).count();
+        let num_swa_visits = visits.len() - num_global_visits;
+        let glob_nkv = cfg.num_key_value_heads;
+        let glob_hd = cfg.head_dim;
+        let swa_kv_dim = cfg.swa_num_key_value_heads * cfg.swa_head_dim;
+        let kv_row = crate::state::kv_row_bytes(glob_nkv, glob_hd, kv_dtype)?;
+        let max_len = if paged { KvBank::paged_max_len(glob_nkv, glob_hd, max_len) } else { max_len };
+        let ring_cap = cfg.sliding_window_size + 32;
+        let conv_hist = cfg.sconv_kernel_size.saturating_sub(1);
+        Ok(Self {
+            slots,
+            max_len,
+            paged,
+            num_global_visits,
+            num_swa_visits,
+            num_visits: visits.len(),
+            ring_cap,
+            kv_row,
+            kv_slice: crate::state::kv_slice_bytes(max_len, kv_row, paged),
+            swa_kv_slice: ring_cap * swa_kv_dim * 2,
+            global_sconv_slice: conv_hist * glob_nkv * glob_hd * 4,
+            swa_sconv_slice: conv_hist * swa_kv_dim * 4,
+            hidden_sconv_slice: conv_hist * cfg.hidden_size * 4,
+        })
+    }
+
+    /// Per-slot bytes that do not grow with the context: the SWA rings, every
+    /// sconv history and the global bank's `kv_len`.
+    pub fn fixed_per_slot(&self) -> usize {
+        2 * self.num_swa_visits * (self.swa_kv_slice + self.swa_sconv_slice)
+            + 2 * self.num_global_visits * self.global_sconv_slice
+            + 2 * self.num_visits * self.hidden_sconv_slice
+    }
+
+    /// Bytes per token of context, over every global visit (K and V).
+    pub fn per_token(&self) -> usize {
+        self.num_global_visits * 2 * self.kv_row
+    }
+
+    /// Bytes of the global K/V rows at `max_len` for every slot.
+    pub fn kv_bytes(&self) -> usize {
+        2 * self.num_global_visits * self.slots * self.kv_slice
+    }
+
+    /// Bytes `build` commits up front: everything, except that a paged pool
+    /// backs its KV rows only as they are used (they come out of the
+    /// `--kv-cache-gb` budget instead).
+    pub fn device_bytes(&self) -> usize {
+        let kv_len = self.num_global_visits * self.slots * 4;
+        let fixed = self.slots * self.fixed_per_slot() + kv_len;
+        if self.paged { fixed } else { fixed + self.kv_bytes() }
+    }
+}
+
+impl Inkling2StatePool {
+    /// The sizes `build` would allocate, without allocating.
+    pub fn plan(
+        cfg: &Inkling2TextConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<Inkling2StatePlan, String> {
+        Inkling2StatePlan::new(cfg, slots, max_len, paged, kv_dtype)
+    }
+
+    pub fn build(
+        cfg: &Inkling2TextConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<Self, String> {
+        let plan = Inkling2StatePlan::new(cfg, slots, max_len, paged, kv_dtype)?;
         let visits = cfg.effective_visits();
         let mut visit_kv = Vec::with_capacity(visits.len());
         let mut num_global_visits = 0usize;
@@ -682,68 +784,30 @@ impl Inkling2StatePool {
             }
         }
 
-        let glob_nkv = cfg.num_key_value_heads;
-        let glob_hd = cfg.head_dim;
-        let glob_kv_dim = glob_nkv * glob_hd;
-
-        let swa_nkv = cfg.swa_num_key_value_heads;
-        let swa_hd = cfg.swa_head_dim;
-        let swa_kv_dim = swa_nkv * swa_hd;
-
-        let ring_cap = cfg.sliding_window_size + 32;
+        let ring_cap = plan.ring_cap;
         let global_kv = KvBank::new_dense(
             slots,
             max_len,
             num_global_visits,
-            glob_nkv,
-            glob_hd,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
             kv_dtype,
             paged,
         )?;
         let actual_max_len = global_kv.max_len;
 
-        let swa_k = Layered::new(num_swa_visits, slots, ring_cap * swa_kv_dim * 2, "swa_k")?;
-        let swa_v = Layered::new(num_swa_visits, slots, ring_cap * swa_kv_dim * 2, "swa_v")?;
+        let swa_k = Layered::new(num_swa_visits, slots, plan.swa_kv_slice, "swa_k")?;
+        let swa_v = Layered::new(num_swa_visits, slots, plan.swa_kv_slice, "swa_v")?;
+        let global_k_sconv =
+            Layered::new(num_global_visits, slots, plan.global_sconv_slice, "global_k_sconv")?;
+        let global_v_sconv =
+            Layered::new(num_global_visits, slots, plan.global_sconv_slice, "global_v_sconv")?;
+        let swa_k_sconv = Layered::new(num_swa_visits, slots, plan.swa_sconv_slice, "swa_k_sconv")?;
+        let swa_v_sconv = Layered::new(num_swa_visits, slots, plan.swa_sconv_slice, "swa_v_sconv")?;
+        let attn_sconv = Layered::new(visits.len(), slots, plan.hidden_sconv_slice, "attn_sconv")?;
+        let mlp_sconv = Layered::new(visits.len(), slots, plan.hidden_sconv_slice, "mlp_sconv")?;
 
-        let conv_hist = cfg.sconv_kernel_size.saturating_sub(1);
-        let global_k_sconv = Layered::new(
-            num_global_visits,
-            slots,
-            conv_hist * glob_kv_dim * 4,
-            "global_k_sconv",
-        )?;
-        let global_v_sconv = Layered::new(
-            num_global_visits,
-            slots,
-            conv_hist * glob_kv_dim * 4,
-            "global_v_sconv",
-        )?;
-        let swa_k_sconv = Layered::new(
-            num_swa_visits,
-            slots,
-            conv_hist * swa_kv_dim * 4,
-            "swa_k_sconv",
-        )?;
-        let swa_v_sconv = Layered::new(
-            num_swa_visits,
-            slots,
-            conv_hist * swa_kv_dim * 4,
-            "swa_v_sconv",
-        )?;
-        let attn_sconv = Layered::new(
-            visits.len(),
-            slots,
-            conv_hist * cfg.hidden_size * 4,
-            "attn_sconv",
-        )?;
-        let mlp_sconv = Layered::new(
-            visits.len(),
-            slots,
-            conv_hist * cfg.hidden_size * 4,
-            "mlp_sconv",
-        )?;
-
-        Ok(Self {
+        let pool = Self {
             slots,
             max_len: actual_max_len,
             ring_cap,
@@ -764,7 +828,25 @@ impl Inkling2StatePool {
             num_visits: visits.len(),
             seq_len: vec![0; slots],
             in_use: vec![false; slots],
-        })
+        };
+        // The plan is what memplan and the startup guard trust; it must be
+        // exactly what was allocated.
+        if pool.max_len != plan.max_len
+            || pool.device_bytes() != plan.device_bytes()
+            || pool.per_slot_bytes() != (plan.fixed_per_slot(), plan.per_token())
+        {
+            return Err(format!(
+                "inkling2 state plan drifted from the pool: plan {} B / max_len {} / ({}, {}), pool {} B / max_len {} / {:?}",
+                plan.device_bytes(),
+                plan.max_len,
+                plan.fixed_per_slot(),
+                plan.per_token(),
+                pool.device_bytes(),
+                pool.max_len,
+                pool.per_slot_bytes()
+            ));
+        }
+        Ok(pool)
     }
 
     pub fn alloc_slot(&mut self) -> Option<usize> {
@@ -1006,7 +1088,7 @@ impl Inkling2Workspace {
 
         let has_loop = cfg.loop_config.num_passes > 1 && l_core > 0;
 
-        Ok(Self {
+        let ws = Self {
             max_tokens: t,
             logits_rows,
             max_tiles_cap,
@@ -1095,7 +1177,116 @@ impl Inkling2Workspace {
             final_norm: alloc(t * h * 2, "final_norm")?,
             logits_in: alloc(logits_rows * h * 2, "logits_in")?,
             logits_f32: alloc(logits_rows * v_unpad * 4, "logits_f32")?,
-        })
+        };
+        let planned = Self::plan_bytes(cfg, max_tokens, logits_rows, num_pre_loop_blocks);
+        if ws.device_bytes() != planned {
+            return Err(format!(
+                "inkling2 workspace plan drifted: planned {planned} B, allocated {} B",
+                ws.device_bytes()
+            ));
+        }
+        Ok(ws)
+    }
+
+    /// The bytes [`Self::new`] allocates, computed without allocating
+    /// (`memplan` and the startup memory guard; issue #55).  `new` checks its
+    /// own total against this, so the two cannot drift apart unnoticed.
+    pub fn plan_bytes(
+        cfg: &Inkling2TextConfig,
+        max_tokens: usize,
+        logits_rows: usize,
+        num_pre_loop_blocks: usize,
+    ) -> usize {
+        let t = max_tokens;
+        let h = cfg.hidden_size;
+        let e = cfg.n_routed_experts;
+        let top_k = cfg.num_experts_per_tok;
+        let i_dim = cfg.intermediate_size;
+        let v_unpad = cfg.unpadded_vocab_size();
+        let l_core = cfg
+            .loop_config
+            .core_end
+            .saturating_sub(cfg.loop_config.core_start);
+        let gate_rank = cfg.loop_config.gate_rank;
+
+        let max_nq = cfg.num_attention_heads.max(cfg.swa_num_attention_heads);
+        let max_nkv = cfg.num_key_value_heads.max(cfg.swa_num_key_value_heads);
+        let max_hd = cfg.head_dim.max(cfg.swa_head_dim);
+        let max_rel_ext = cfg.rel_extent.max(cfg.sliding_window_size);
+        let max_q_dim = max_nq * max_hd;
+        let max_kv_dim = max_nkv * max_hd;
+        let max_qrg_dim = 2 * max_q_dim + max_nq * cfg.d_rel + max_nq;
+        let small_t = t.min(SMALL_T_THRESHOLD);
+        let moed_t = t.min(moed_max_t());
+
+        let max_tiles_cap = inkling2_mma::moe_max_tiles(t.min(255), e, top_k, 16).max(
+            inkling2_mma::moe_max_tiles(t, e, top_k, inkling2_mma::moe_tile_bm(t)),
+        );
+        let attn_dec_bytes =
+            inkling2::attn_decode_workspace_bytes(small_t, max_nq, max_hd, ATTN_DEC_MAX_SPLITS);
+
+        let has_loop = cfg.loop_config.num_passes > 1 && l_core > 0;
+        let a = |b: usize| b.max(256);
+        let mut sum = num_pre_loop_blocks * a(t * h * 2);
+        sum += a(t * 4);
+        sum += a(t * 4);
+        sum += a(t * 4);
+        sum += a(logits_rows * 4);
+        sum += a(t * h * 2);
+        sum += a(t * h * 2);
+        sum += a(t * h * 2);
+        sum += a(t * h * 2);
+        sum += a(t * h * 2);
+        sum += a(t * h * 2);
+        sum += a(t * h * 4);
+        sum += a(if has_loop { t * h * 2 } else { 0 });
+        sum += a(if has_loop { t * h * 2 } else { 0 });
+        sum += a(if has_loop { 4 * t * h * 4 } else { 0 });
+        sum += a(3 * t * h * 4);
+        sum += a(t * h * 4);
+        sum += a(t * 2 * h * 2);
+        sum += a(t * gate_rank * 2);
+        sum += a(if has_loop { small_t * (h + 64) * 4 } else { 0 });
+        sum += a(3 * t * h * 2);
+        sum += a(t * max_qrg_dim * 2);
+        sum += a(t * 2 * max_kv_dim * 2);
+        sum += a(t * max_q_dim * 2);
+        sum += a(t * max_kv_dim * 2);
+        sum += a(t * max_kv_dim * 2);
+        sum += a(t * max_kv_dim * 2);
+        sum += a(t * max_kv_dim * 2);
+        sum += a(t * max_nkv * 4 * 2);
+        sum += a(t * max_nq * cfg.d_rel * 2);
+        sum += a(t * max_q_dim * 2);
+        sum += a(t * max_nq * 2);
+        sum += a(small_t * max_nq * max_rel_ext * 4);
+        sum += a(attn_dec_bytes);
+        sum += a(t * max_q_dim * 2);
+        sum += a(t * h * 2);
+        sum += a(t * h * 2);
+        sum += a(t * e * 4);
+        sum += a(t * top_k * 4);
+        sum += a(t * top_k * 4);
+        sum += a(t * h);
+        sum += a(t * (h / 16));
+        sum += a(t * 4);
+        sum += a(moed_t * top_k * i_dim * 2);
+        sum += a(t * top_k * i_dim);
+        sum += a(t * top_k * (i_dim / 16));
+        sum += a(t * top_k * 4);
+        sum += a(t * top_k * 4);
+        sum += a(t * top_k * 4);
+        sum += a(t * top_k * 4);
+        sum += a(max_tiles_cap * 4);
+        sum += a(max_tiles_cap * 4);
+        sum += a(max_tiles_cap * 4);
+        sum += a(if t > moed_max_t() { t * top_k * 2 * i_dim * 2 } else { 0 });
+        sum += a(if t > moed_max_t() { t * top_k * h * 2 } else { 0 });
+        sum += a(t * h * 2);
+        sum += a(t * h * 2);
+        sum += a(logits_rows * h * 2);
+        sum += a(logits_rows * v_unpad * 4);
+        sum
     }
 
     pub fn device_bytes(&self) -> usize {
@@ -1331,6 +1522,56 @@ pub struct Inkling2Runner {
 }
 
 impl Inkling2Runner {
+    /// Refuse a configuration whose state, workspace, drafter state, KV
+    /// budget and not-yet-resident weights do not fit `MemAvailable`, before
+    /// any of it is allocated (issue #55).  `Engine` calls this before it
+    /// starts the weight warmers, so nothing is in flight; weights already
+    /// mapped from a `tenyak-hold` holder count as resident.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_memory(
+        model_cfg: &ModelConfig,
+        store: &ModelStore,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+        kv_cache: Option<usize>,
+        kv_dtype: KvDtype,
+        include_mtp: bool,
+    ) -> Result<(), String> {
+        let cfg = model_cfg
+            .as_inkling2()
+            .ok_or("Inkling2Runner requires an Inkling2Loop ModelConfig")?;
+        let paged = kv_cache.is_some();
+        let n_block = cfg.n_layers_per_attn_res_block.max(1);
+        let num_pre_loop_blocks = (0..cfg.loop_config.core_start)
+            .filter(|l| l.is_multiple_of(n_block))
+            .count();
+        let state_plan = Inkling2StatePool::plan(cfg, slots, max_len, paged, kv_dtype)?;
+        let state = state_plan.device_bytes();
+        let ws = Inkling2Workspace::plan_bytes(cfg, max_tokens, logits_rows, num_pre_loop_blocks);
+        let drafter = match (include_mtp, model_cfg.mtp.as_ref()) {
+            (true, Some(m)) if store.index.contains_key("mtp.fuse_weight") => {
+                crate::dspark::plan_state_bytes(m, slots, state_plan.max_len, paged).0
+            }
+            _ => 0,
+        };
+        let kv = kv_cache.unwrap_or(0);
+        let weights = store.warmable_bytes().saturating_sub(store.resident_bytes());
+        let g = |b: usize| crate::memguard::gib(b as u64);
+        crate::memguard::check_fits(
+            (state + ws + drafter + kv) as u64 + weights,
+            &format!(
+                "{slots} slots x {max_len} tokens (state {:.1} GiB, drafter state {:.1} GiB, workspace {:.1} GiB, KV budget {:.1} GiB, weights still to load {:.1} GiB)",
+                g(state),
+                g(drafter),
+                g(ws),
+                g(kv),
+                crate::memguard::gib(weights)
+            ),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         model_cfg: &ModelConfig,
@@ -1405,8 +1646,8 @@ impl Inkling2Runner {
 
         let w = Inkling2Weights::resolve(store, &cfg, qcfg)?;
         let paged = kv_cache.is_some();
-        let state = Inkling2StatePool::build(&cfg, slots, max_len, paged, kv_dtype)?;
         let ws = Inkling2Workspace::new(&cfg, max_tokens, logits_rows, num_pre_loop_blocks)?;
+        let state = Inkling2StatePool::build(&cfg, slots, max_len, paged, kv_dtype)?;
         let dspark = if include_mtp {
             if let Some(mtp_cfg) = model_cfg.mtp.as_ref() {
                 if store.index.contains_key("mtp.fuse_weight") {

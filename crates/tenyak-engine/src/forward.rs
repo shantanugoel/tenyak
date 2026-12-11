@@ -183,6 +183,22 @@ impl Engine {
         }
         let mut warmer_guard = WarmerGuard(Some(Arc::clone(&store)));
 
+        // Refuse a configuration that cannot fit before the warmers start
+        // promoting weights and before anything is allocated: a dense state
+        // pool that does not fit is an OOM kill, not an error (issue #55).
+        if common_cfg.arch == ModelArch::Inkling2Loop {
+            Inkling2Runner::check_memory(
+                &model_cfg,
+                &store,
+                max_tokens,
+                slots,
+                max_len,
+                logits_rows,
+                kv_cache,
+                kv_dtype,
+                include_mtp,
+            )?;
+        }
         let warm_mode = std::env::var("TENYAK_WARM")
             .ok()
             .and_then(|v| v.parse().ok())

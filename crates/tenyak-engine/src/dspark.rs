@@ -297,6 +297,33 @@ pub struct DsparkDrafter {
     max_tokens: usize,
 }
 
+/// The drafter's per-sequence state as `load_with_lt` allocates it, computed
+/// without allocating: `(committed, kv)`, where `committed` is what `load`
+/// backs up front and `kv` the bytes of its full-attention layers' K/V rows at
+/// `max_len` for every slot (in `committed` unless `paged`).  At 4 x 512k the
+/// rows alone are 8 GiB, which `memplan` used to leave out (issue #55).
+pub fn plan_state_bytes(mtp_cfg: &Inkling2MtpConfig, slots: usize, max_len: usize, paged: bool) -> (usize, usize) {
+    let nl = mtp_cfg.num_hidden_layers;
+    let num_swa = (0..nl).filter(|l| mtp_cfg.local_layer_ids.contains(l)).count();
+    let num_full = nl - num_swa;
+    let nkv = mtp_cfg.num_key_value_heads;
+    let hd = mtp_cfg.head_dim;
+    let kv_dim = nkv * hd;
+    let (kv, kv_len) = if num_full > 0 {
+        let row = nkv * hd * 2;
+        let len = if paged { KvBank::paged_max_len(nkv, hd, max_len) } else { max_len };
+        let slice = crate::state::kv_slice_bytes(len, row, paged);
+        (2 * num_full * slots * slice, num_full * slots * 4)
+    } else {
+        (0, 0)
+    };
+    let ring = mtp_cfg.sliding_window_size + SWA_RING_SLACK;
+    let swa = if num_swa > 0 { (slots * num_swa * ring * 2 * kv_dim * 2).max(16) } else { 0 };
+    let f_rnn = (slots * mtp_cfg.hidden_size * 2).max(16);
+    let committed = kv_len + swa + f_rnn + if paged { 0 } else { kv };
+    (committed, kv)
+}
+
 impl DsparkDrafter {
     #[allow(clippy::too_many_arguments)]
     pub fn load(
@@ -595,6 +622,13 @@ impl DsparkDrafter {
             swa_slot_elems,
             swa_slot_bytes,
         };
+        let planned = plan_state_bytes(mtp_cfg, slots, max_len, paged).0;
+        if state.device_bytes() != planned {
+            return Err(format!(
+                "dspark state plan drifted: planned {planned} B, allocated {} B",
+                state.device_bytes()
+            ));
+        }
 
         let cap_tokens = max_tokens.max(1);
         let max_batch = slots.max(1);

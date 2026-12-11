@@ -1929,6 +1929,16 @@ impl ModelStore {
         self.warm_budget.store(bytes, Ordering::Relaxed);
     }
 
+    /// Bytes the warmers will still promote before they finish or reach
+    /// the warm budget: device memory a later allocation must leave room for
+    /// on a cold boot (issue #55).
+    pub fn pending_warm_bytes(&self) -> u64 {
+        let budget = self.warm_budget.load(Ordering::Relaxed);
+        self.warmable_bytes()
+            .min(budget)
+            .saturating_sub(self.warmed_bytes.load(Ordering::Relaxed))
+    }
+
     /// Whether the warmer may promote `nbytes` more.
     fn warm_fits(&self, nbytes: usize) -> bool {
         let budget = self.warm_budget.load(Ordering::Relaxed);

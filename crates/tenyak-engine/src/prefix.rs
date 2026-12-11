@@ -589,6 +589,25 @@ impl PrefixCache {
         let seg = if raw_snap == 0 { 0 } else { raw_snap.next_multiple_of(256) };
         let slots = engine.slots();
         let n = cfg.checkpoints * slots;
+        // the snapshot pool and the RAM store are allocated in full here;
+        // refuse them rather than be OOM-killed part-way (issue #55).  On a
+        // cold boot the weight warmers are still promoting, so what they have
+        // left to promote is spoken for too.  The engine is up, so the small
+        // margin, not the startup one.
+        let own = (n * seg + cfg.store_bytes) as u64;
+        if own > 0 {
+            let pending = engine.store().pending_warm_bytes();
+            crate::memguard::check_fits_margin(
+                own + pending,
+                crate::memguard::LATE_MARGIN,
+                &format!(
+                    "the prefix cache ({n} snapshots of {:.1} MiB + a {:.1} GiB store; {:.1} GiB of weights still loading)",
+                    seg as f64 / 1048576.0,
+                    crate::memguard::gib(cfg.store_bytes as u64),
+                    crate::memguard::gib(pending)
+                ),
+            )?;
+        }
         let mut bufs = Vec::with_capacity(n);
         for i in 0..n {
             if seg == 0 {

@@ -221,20 +221,49 @@ fn main() {
                 tc.n_routed_experts,
                 tc.num_experts_per_tok
             );
-            let weight_bytes =
-                match ModelStore::open_with_options(model_dir, tenyak_model::StoreOptions { include_mtp: mtp_wanted }) {
-                    Ok(s) => s.warmable_bytes(),
-                    Err(e) => {
-                        println!("(weights not fully present: {e})");
-                        0
-                    }
-                };
-            if weight_bytes > 0 {
-                println!("weights: {:.1} GiB warmable", gib(weight_bytes));
+            // The engine opens an Inkling checkpoint with its own policy (the
+            // DSpark drafter's `mtp.safetensors` included when wanted), not
+            // Qwen4's.
+            let mtp_wanted = mtp_wanted && model_cfg.mtp.is_some();
+            let policy = tenyak_model::StorePolicy::from_config(&model_cfg, mtp_wanted);
+            // Opening the store maps a running `tenyak-hold`'s weights; those
+            // are already out of MemAvailable, so only the rest count against it.
+            let (weight_bytes, held_bytes, has_drafter) = match ModelStore::open_with_policy(
+                model_dir,
+                policy,
+                tenyak_model::StoreOptions { include_mtp: mtp_wanted },
+            ) {
+                Ok(s) => (
+                    s.warmable_bytes(),
+                    if s.is_imported() { s.resident_bytes().min(s.warmable_bytes()) } else { 0 },
+                    mtp_wanted && s.index.contains_key("mtp.fuse_weight"),
+                ),
+                Err(e) => {
+                    println!("(weights not fully present: {e})");
+                    (0, 0, false)
+                }
+            };
+            if held_bytes > 0 {
+                println!("(a tenyak-hold holder is running: {:.1} GiB of the weights are already resident)", gib(held_bytes));
             }
-            let _s = Stream::new().expect("stream");
+            if weight_bytes > 0 {
+                println!(
+                    "weights: {:.1} GiB warmable{}",
+                    gib(weight_bytes),
+                    if has_drafter { " (DSpark drafter included)" } else { "" }
+                );
+            }
             let paged = kv_gb.is_some();
-            let state = Inkling2StatePool::build(tc, slots, max_len, paged, dtype).expect("inkling2 state pool");
+            // Plan the state arithmetically: building it really allocates and
+            // zeroes it, and an oversized plan (4 x 1M is ~128 GiB) got memplan
+            // OOM-killed before it printed anything (issue #55).
+            let plan = match Inkling2StatePool::plan(tc, slots, max_len, paged, dtype) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("cannot plan: {e}");
+                    std::process::exit(1);
+                }
+            };
             let logits_rows = slots
                 .max(tenyak_engine::scheduler::SPEC_MAX_K + 1)
                 .max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
@@ -242,34 +271,111 @@ fn main() {
             let num_pre_loop_blocks = (0..tc.loop_config.core_start)
                 .filter(|l| l.is_multiple_of(n_block))
                 .count();
-            let ws = Inkling2Workspace::new(tc, max_tokens, logits_rows, num_pre_loop_blocks)
-                .expect("inkling2 workspace");
-            let (fixed, per_token) = state.per_slot_bytes();
+            // memplan allocates nothing for Inkling: the workspace is planned
+            // arithmetically too (`Inkling2Workspace::new` checks itself
+            // against the same function).
+            let ws_bytes = Inkling2Workspace::plan_bytes(tc, max_tokens, logits_rows, num_pre_loop_blocks) as u64;
+            let state_bytes = plan.device_bytes() as u64;
             println!(
-                "state ({} KV rows): {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
+                "state ({} KV rows): {} slots x {} tokens = {:.2} GiB{}  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
                 dtype.name(),
                 slots,
-                state.max_len,
-                gib(state.device_bytes() as u64),
-                fixed as f64 / (1024.0 * 1024.0),
-                per_token as f64 / 1024.0
+                plan.max_len,
+                gib(state_bytes),
+                if paged { " allocated (KV rows from the budget)" } else { "" },
+                plan.fixed_per_slot() as f64 / (1024.0 * 1024.0),
+                plan.per_token() as f64 / 1024.0
             );
+            let (drafter_state, drafter_kv) = match (has_drafter, model_cfg.mtp.as_ref()) {
+                (true, Some(m)) => tenyak_engine::dspark::plan_state_bytes(m, slots, plan.max_len, paged),
+                _ => (0, 0),
+            };
+            if has_drafter {
+                println!(
+                    "DSpark drafter state: {:.2} GiB{} ({:.2} KiB/token of full-attention KV)",
+                    gib(drafter_state as u64),
+                    if paged { " allocated" } else { "" },
+                    drafter_kv as f64 / (slots * plan.max_len).max(1) as f64 / 1024.0
+                );
+            }
             println!(
                 "workspace: {} tokens = {:.2} GiB",
                 max_tokens,
-                gib(ws.device_bytes() as u64)
+                gib(ws_bytes)
+            );
+            // The prefix cache's snapshot pool (`--prefix-checkpoints` per
+            // slot, default on in tenyak-serve): a snapshot is a slot's
+            // fixed-size state (SWA rings, sconv histories, kv_len) plus the
+            // drafter's ring and recurrent row.  Plus the engine's one
+            // speculative rollback snapshot.
+            let drafter_fixed = if slots > 0 && has_drafter {
+                (drafter_state - if paged { 0 } else { drafter_kv }) / slots
+            } else {
+                0
+            };
+            let snap = (plan.fixed_per_slot() + 4 * plan.num_global_visits + drafter_fixed).next_multiple_of(256) as u64;
+            let prefix_bytes = (slots * checkpoints) as u64 * snap;
+            println!(
+                "prefix cache: {} snapshots ({checkpoints} per slot) x {:.1} MiB = {:.2} GiB, + a {:.1} MiB rollback snapshot",
+                slots * checkpoints,
+                snap as f64 / 1048576.0,
+                gib(prefix_bytes),
+                snap as f64 / 1048576.0
             );
             let kv_budget = kv_gb
                 .and_then(tenyak_engine::kvpool::gib_bytes)
                 .unwrap_or(0) as u64;
             let store = tenyak_engine::kvpool::gib_bytes(store_gb).unwrap_or(0) as u64;
-            let used = weight_bytes + state.device_bytes() as u64 + ws.device_bytes() as u64 + kv_budget + store;
+            let used = weight_bytes
+                + state_bytes
+                + drafter_state as u64
+                + ws_bytes
+                + prefix_bytes
+                + snap
+                + kv_budget
+                + store;
             let headroom = info.total_mem as i128 - used as i128;
             println!(
                 "total {:.1} GiB, planned {:.1} GiB, headroom {:.1} GiB",
                 gib(info.total_mem as u64),
                 gib(used),
                 headroom as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            // As for Qwen4: the device total is not what a run can claim, the
+            // OS already holds some of it.  Judge against MemAvailable too,
+            // less the guard's margin for the CUDA context and the buffers no
+            // plan itemises (the startup guard in the runner uses the same).
+            let margin = tenyak_engine::memguard::MARGIN;
+            let mem_available = read_mem_available();
+            let avail_headroom =
+                mem_available.map(|a| a as i128 - (used - held_bytes) as i128 - margin as i128);
+            if let Some(h) = avail_headroom {
+                println!(
+                    "MemAvailable {:.1} GiB: headroom {:.1} GiB after a {:.0} GiB margin",
+                    gib(mem_available.unwrap_or(0)),
+                    h as f64 / (1024.0 * 1024.0 * 1024.0),
+                    gib(margin)
+                );
+            }
+            if headroom < 0 || avail_headroom.is_some_and(|h| h < 0) {
+                let over = -(headroom.min(avail_headroom.unwrap_or(headroom)));
+                println!(
+                    "*** DOES NOT FIT: over budget by {:.1} GiB ***",
+                    over as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+            } else if !paged {
+                let per_seq = plan.fixed_per_slot() as u64
+                    + (plan.per_token() * plan.max_len) as u64
+                    + if slots > 0 { drafter_state as u64 / slots as u64 } else { 0 };
+                let free = headroom.min(avail_headroom.unwrap_or(headroom)).max(0) as u64;
+                println!(
+                    "with this plan, {} more full-context ({}-token) sequences fit",
+                    free / per_seq.max(1),
+                    plan.max_len
+                );
+            }
+            println!(
+                "(not counted: the vision tower's weights and workspace when images are on, the DSpark drafter's workspace, derived/repacked weight copies, CUDA graphs)"
             );
             return;
         }

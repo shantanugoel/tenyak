@@ -85,12 +85,20 @@ is the prompt, the reply, and about 310 new tokens. TTFT is the server's
 | config | KV / state | notes |
 |---|---|---|
 | per sequence | 168.7 MiB fixed + 32.0 KiB/token | bf16 KV; only the 8 global visits grow |
-| 4 × 128k | 16.7 GiB | `memplan`: 39.4 GiB planned |
-| 4 × 393,216 | 54.7 GiB | the daily-server setting; about 30 GiB `MemAvailable` |
-| 4 × 512k | 64.7 GiB | `memplan`: 87.4 GiB planned, but a live server left only about 12 GiB free |
+| 4 × 393,216 | 48.7 GiB + 6.0 GiB drafter | the daily-server setting; `memplan`: 81.0 GiB planned, 31.3 GiB `MemAvailable` headroom |
+| 4 × 512k | 64.7 GiB + 8.0 GiB drafter | `memplan`: 99.0 GiB planned, about 13 GiB headroom; a live server left 13.7 GiB `MemAvailable` |
+| 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |
 
-Running `memplan` at 4 × 1M on Inkling allocates past the 121 GiB pool and gets
-the process killed for running out of memory. Don't run it.
+`memplan` plans Inkling arithmetically and allocates nothing. It counts the
+DSpark drafter's state (one full-attention layer, 4 KiB/token), the workspace
+and the prefix-cache snapshot pool, and it judges the plan against
+`MemAvailable` less a 4 GiB margin as well as against the device total.
+`tenyak-serve` (`Engine`) runs the same check before it allocates anything or
+starts promoting weights. A configuration that does not fit fails at startup
+with a message naming the parts, instead of being OOM-killed
+(`TENYAK_SKIP_MEMGUARD=1` skips the check). Up to v0.8.0, `memplan` left out the
+drafter's 8 GiB and the snapshot pool. That is why it showed 34 GiB of headroom
+at 4 × 512k when about 12 GiB was really free.
 
 ## Boot
 

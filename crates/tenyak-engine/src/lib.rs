@@ -14,6 +14,7 @@ pub mod hc;
 pub mod imageproc;
 pub mod imageproc_inkling2;
 pub mod kvpool;
+pub mod memguard;
 pub mod videoproc;
 pub mod jpeg;
 pub mod profile;
