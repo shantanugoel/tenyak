@@ -386,10 +386,20 @@ fn main() {
         eprintln!("could not read {}: {e}", a.model.display());
         std::process::exit(1);
     });
-    let tok = Arc::new(Tokenizer::load(&a.tokenizer).unwrap_or_else(|e| {
-        eprintln!("could not load the tokenizer from {}: {e}", a.tokenizer.display());
-        std::process::exit(1);
-    }));
+    // A client resends the whole conversation each turn: keep the ids of the
+    // segments already encoded.
+    let tok_cache_mb = std::env::var("TENYAK_TOKCACHE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(64);
+    let tok = Arc::new(
+        Tokenizer::load(&a.tokenizer)
+            .unwrap_or_else(|e| {
+                eprintln!("could not load the tokenizer from {}: {e}", a.tokenizer.display());
+                std::process::exit(1);
+            })
+            .with_segment_cache(tok_cache_mb << 20),
+    );
 
     let t0 = std::time::Instant::now();
     let handle = worker::spawn(
