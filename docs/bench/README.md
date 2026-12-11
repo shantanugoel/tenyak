@@ -84,6 +84,26 @@ writes the `.json`, `bench/prompts/agent/ids.sh` tokenizes them.
 | `agent-fresh` | 1164 | a new module from a spec, ten tools in the list, nothing in context to copy (1023, cut at `--decode`) | lookup (greenfield control) |
 | `agent-edit-nothink` | 2761 | `enable_thinking: false`: the `str_replace` call at once (99) | the gate's `1a` set |
 
+### Control-token slice (#58)
+
+Greedy, `--decode 1024`, passes 2–4 of `multibench --repeat 4`, weight holder, tokens
+identical to plain (`--cmp`).  `spec_steps` are exact, tok/s spread was ≤ 0.1.
+`on` / `off` is `TENYAK_DFLASH_CTRL` (DFlash2) or `TENYAK_MTP_CTRL` (MTP head).
+
+| prompt | DFlash2 steps on/off | DFlash2 tok/s gain | MTP steps on/off | MTP tok/s gain |
+|---|---:|---:|---:|---:|
+| `agent-plan` (38 tok) | 13 / 14 | +3.7% | 13 / 16 | +18.9% |
+| `agent-short` (48) | 16 / 19 | +13.3% | 17 / 19 | +12.7% |
+| `agent-edit` (696) | 203 / 204 | +0.3% | 260 / 262 | +0.6% |
+| `agent-write` (957) | 208 / 211 | +0.8% | 350 / 352 | +0.6% |
+| `agent-final` (91) | 31 / 32 | +1.9% | 38 / 38 | −0.2% |
+| agent-set geomean | | **+3.9%** | | **+6.3%** |
+| control `write.ids` | 510 / 509 | −0.5% | 516 / 514 | −0.5% |
+| control `code.ids` | 367 / 367 | −0.1% | 443 / 443 | 0.0% |
+
+The geomean is carried by the short turns, where a control token is a large
+share of the output; on the 400–1000-token turns the slice is worth under 1%.
+
 Every prompt was validated by one plain greedy run: the thought (if any)
 closes with `</think>`, a `<tool_call>` closes, a turn ends with `<|im_end|>`
 (and the scheduler's stop on `<|endoftext|>`). `agent-fresh` is the exception:

@@ -109,7 +109,8 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Second MTP draft per stream in multi-stream steps | **adopted** at ≤ 2 streams: 63.8 → 64.8 tok/s; at 4, 81.5 → 80.7 | `TENYAK_SPEC_MTP_K` |
 | Draft over a per-request 64k-id prefix | **adopted**: reads a quarter of `lm_head`; widens for e.g. Chinese | 12008dd |
 | Static 32k draft vocabulary | **rejected**: 20.38 vs 20.53 ms/token; acceptance loss offsets the read | fccb1fe |
-| DFlash2 drafter over the control-token slice | **adopted** (fixed in 4861c73); gain unmeasured, MTP lacks it | 18af23b, #58 |
+| DFlash2 drafter over the control-token slice | **adopted** (fixed in 4861c73); measured on the agent prompts: +3.9% geomean, but +0.3–0.8% on the long `edit`/`write` turns and +13% on the 48-token `short` turn (`spec_steps` 19 → 16); chat prompts −0.5…−0.1% | 18af23b, #58 |
+| MTP head over the control-token slice (`TENYAK_MTP_CTRL=0` turns it off) | **adopted**: +6.3% geomean on the agent prompts (`plan` 16 → 13 steps, `short` 19 → 17), +0.6% on `edit`/`write`, −0.2% `final`; `write.ids` −0.49% (516 vs 514 steps), `code.ids` 0.0%; one more 276-column GEMM per draft | #58 |
 | HC small kernels up to 16 rows (row invariance) | **adopted**: required for exactness — 3+ row verifies had flipped near-ties | ec0b033, 405e9f8 |
 | DFlash2 block-diffusion drafter | **adopted** (opt-in): 18.9 ms/token over 7 chat prompts, 1.67× plain, 1.24× MTP | 115e232 |
 | DFlash2 tap = `hc.{L+1}.attn_mixed` | **adopted**: the only one of 7 candidates with sane acceptance | `dflash.rs` |
