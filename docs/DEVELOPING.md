@@ -25,8 +25,34 @@ export TENYAK_KERNEL_DIR=$PWD/kernels
 cargo build --release --workspace
 ```
 
-`build.rs` compiles every `.cu` in `kernels/`; `TENYAK_KERNEL_FILES=a.cu,b.cu`
-pins a subset (a list that omits a file another one calls fails at link time).
+`build.rs` compiles every `.cu` in `kernels/` through a **content-addressed
+object cache**, one nvcc per file, all cores at once. A file is recompiled only
+if its bytes, any header it includes (`nvcc -MD` lists them, system headers
+too), the nvcc arguments, or the nvcc / gcc versions changed; everything else is
+a hard link. `cargo build -vv` (or `target/release/build/tenyak-cuda/*/output`)
+prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
+
+| env | effect |
+|---|---|
+| `TENYAK_KERNEL_DIR` | read the kernels from another directory (a frozen snapshot) |
+| `TENYAK_KERNEL_FILES=a.cu,b.cu` | pin a subset; an entry ending in `*` is a prefix (`tenyak_skinny*` = the dispatcher and its 8 shards; a list naming `tenyak_skinny.cu` alone fails at link time, as does one that omits a file another calls) |
+| `TENYAK_NVCC_FLAGS` | extra nvcc arguments, e.g. `-DSK_UNROLL=4` (part of the cache key) |
+| `TENYAK_NVCC_JOBS` | parallel nvcc runs (default: one per core) |
+| `TENYAK_NVCC_CACHE` | cache directory (default `target/tenyak-nvcc-cache`, shared by every profile of that target dir; `rm -rf` it to clear, a full kernel set is ~30 MB) |
+
+`tenyak_skinny.cu` is the dispatcher; the kernels live in `tenyak_skinny.cuh` and
+are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
+a skinny file does not rebuild one 35 s unit. A kernel edit now costs the
+build script ≈ 2–5 s (≈ 5 s for a skinny shard, 23 s for `tenyak_qsa.cu`, the
+longest single file); under `release` the Rust bins then re-link for ~30 s
+(thin LTO, one codegen unit) whatever the build script does.
+
+**Kernel edit loop:** `cargo build --profile dev-release --workspace` (binaries
+in `target/dev-release/`, no LTO, 16 codegen units, incremental: a re-link is
+~9 s) — or build only the bin you test, `cargo build --release -p tenyak-cuda
+--bin opstest`. Never take perf numbers, baselines or a gate run from
+`dev-release`: the gate and every example in this file use `target/release`.
+
 `cargo build --all-targets` and `cargo clippy --release --workspace
 --all-targets` are warning-free; keep them that way (lint policy: workspace
 `Cargo.toml`).
@@ -190,12 +216,25 @@ also matches the summary line.)
 
 ### "Should be identical" changes
 
+For a refactor of kernel *files* (moving code between `.cu`s, a header change, a
+flag that should not matter) the first proof is machine code, not behaviour:
+`tools/sasscmp OLD NEW` compares `cuobjdump -sass` of two object sets (a
+directory of `.o` or `--old A.o B.o --new C.o`; exit 0 = identical). Save the
+objects before the change (`cp target/release/build/tenyak-cuda/<hash>/out/*.o
+tmp/old-obj/`; pick the `out` whose `libtenyak_kernels.a` is newest) and
+compare after. It ignores nothing but addresses and the anonymous-namespace
+tag, so a moved kernel is still identical and a changed register is not. Then
+the end-to-end check:
+
 ```bash
 git stash; cargo build --release ...
-tools/gpu ./target/release/detcheck M --t 400 --runs 1 --nocap --dump tmp/det_400.bin
+tools/gpu ./target/release/detcheck M --t 400 --runs 2 --nocap --dump tmp/det_400.bin
 git stash pop; cargo build --release ...
-tools/gpu ./target/release/detcheck M --t 400 --runs 1 --nocap --cmp tmp/det_400.bin
+tools/gpu ./target/release/detcheck M --t 400 --runs 2 --nocap --cmp tmp/det_400.bin
 ```
+
+The evidence is the `cross-process: identical to …` line (`--runs 1` makes the
+in-process verdict vacuous; `detcheck` always exits 0).
 
 Use T = 1 (decode split), 20 (mid path) and 400 (pipelined MoE ≥ 256,
 tensor-core QSA ≥ 64); `--t` ≤ 512. `forwardcheck` does not reach the
