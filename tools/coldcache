@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Force a genuinely cold weight cache, without root.
 
-`docs/BACKLOG.md` asks for cold-boot numbers "on a cold process (drop the page
+The cold-boot brief asked for numbers "on a cold process (drop the page
 cache or use a fresh boot; state the method)".  Dropping the whole page cache
 needs root and this box has no passwordless sudo, but `posix_fadvise` with
 `POSIX_FADV_DONTNEED` evicts a file's clean pages from the page cache without

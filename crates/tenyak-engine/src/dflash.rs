@@ -5,7 +5,7 @@
 //! the hyper-connection pre-mixed **attention input** of layers 20, 24, 28,
 //! 32 and 36 (`target_layer_ids` 19/23/27/31/35 + 1 — SGLang's "capture the
 //! input of layer id+1" convention, measured: every other candidate tensor
-//! collapses the accept length, `docs/RESEARCH-DFLASH2.md`).
+//! collapses the accept length, `docs/research/README.md`).
 //!
 //! Every trunk forward copies those five `[rows, 2048]` tensors into a tap
 //! buffer, projects them (`hidden_norm(fc(concat))`) and writes each layer's

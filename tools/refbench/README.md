@@ -1,6 +1,6 @@
 # tools/refbench — an external performance bar for tenyak-engine
 
-`docs/BACKLOG.md` item 4: compare against vLLM / SGLang / TokenSpeed, or write
+The original brief: compare against vLLM / SGLang / TokenSpeed, or write
 down exactly why it cannot be done.
 
 **Short answer: llama.cpp runs this model on this box, and it is the only one of
@@ -58,7 +58,7 @@ for both files.
 
 `tmp/refbench/gguf/` is reproducible from `convert.sh` in ~5 minutes, so it is
 safe to delete once the measurements are done. (It, `tmp/venv-ref/` and the
-llama.cpp build were deleted after the comparison in `docs/bench/qwen4-35b-a3b.md`; rebuild
+llama.cpp build were deleted in a `tmp/` cleanup; the GPU comparison was never run. Rebuild
 them with the steps above to measure again.)
 
 ## How to run it
@@ -163,7 +163,7 @@ under the lease.
 | wall | 54.9 s | **23.1 s** |
 
 A 12x difference in load time from the page cache alone. This is the concrete
-reason `docs/bench/qwen4-35b-a3b.md`'s "never compare a cold run against a warm one" rule
+reason `docs/bench/README.md`'s "never compare a cold run against a warm one" rule
 matters for the reference engine too.
 
 ## What was tried, in order
@@ -248,7 +248,7 @@ Partly, and with one structural caveat.
 **Possible.** llama.cpp is an independent implementation of this exact
 architecture, compiled natively for sm_121, and it fits the box once the PLE
 table is a shard. Prefill tok/s and decode ms/token at 16k on one stream are
-directly comparable to `docs/bench/qwen4-35b-a3b.md`'s 948–1146 tok/s and 79.3 ms/token, and
+directly comparable to the engine's numbers of the time (948–1146 tok/s and 79.3 ms/token, `git show v0.8.0:docs/BENCH.md`), and
 the memory footprint is comparable to the engine's 67.7 GiB resident.
 
 **The caveat is the memory budget at 512k / 1M.** The engine holds 67.7 GiB of
@@ -270,6 +270,6 @@ conclusion, and should report llama.cpp's best configuration, not its default.
 **Second, stronger deliverable available.** Because llama.cpp is an independent
 implementation of the same architecture, it can serve as a *correctness*
 cross-check, not just a speed bar: run both on the same 16,384-token prompt with
-greedy decoding and compare the generated token ids. `docs/DESIGN.md` §6 already
-lists this as the intended third cross-check. That needs the GPU, so it is the
+greedy decoding and compare the generated token ids. `docs/DEVELOPING.md`
+("Verification discipline") lists llama.cpp as the independent second check. That needs the GPU, so it is the
 parent's to run — `refbench.py` logs the generated text for exactly this.

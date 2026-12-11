@@ -7,7 +7,7 @@
 #   torch==2.14.1+cu130   (CUDA 13 aarch64 wheel; installed at ~/.local/lib/python3.12/site-packages/torch)
 # Pillow 10.2.0 links libjpeg-turbo 2.1.5; the image goldens and jpegcheck's
 # references are bit-exact against that pairing. Never install torchvision here
-# (docs/WORKING.md): it switches AutoImageProcessor to a different resize.
+# (docs/DEVELOPING.md): it switches AutoImageProcessor to a different resize.
 anyio==4.16.0
 click==8.5.1
 h11==0.16.0

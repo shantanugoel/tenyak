@@ -276,8 +276,8 @@ __global__ void __launch_bounds__(1024) k_gdn_scan_slots(const int *__restrict__
 // 16-byte global->shared copy that bypasses registers, so the gather can be in
 // flight while the previous chunk's math runs.  A source size of 0 zero-fills
 // the destination, which is how an out-of-range row is padded without a
-// separate store.  docs/RESEARCH.md records cp.async vectorisation at 2.82x on
-// sm_120 for this shape, against 1.37x for tiling alone.
+// separate store.  cp.async vectorisation was measured at 2.82x on sm_120 for
+// this shape, against 1.37x for tiling alone (git show v0.8.1:docs/RESEARCH.md).
 __device__ __forceinline__ void gdn_cp_async16(void *smem_dst, const void *gmem_src,
                                                int src_bytes) {
     unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
@@ -331,7 +331,7 @@ __device__ __forceinline__ void gdn_inverse_cols(const float *__restrict__ Lt,
 //
 // This computes it once per (chunk, head) into a workspace, which is the split
 // upstream's own `chunk_gated_delta_rule` uses: a parallel phase over chunks,
-// then the sequential state scan.  docs/ADVICE.md §2.2 has the estimate.
+// then the sequential state scan (docs/research/README.md, Prefill).
 __global__ void __launch_bounds__(GDN_BLK) k_gdn_prepass(
     const bf16 *__restrict__ q_raw, const bf16 *__restrict__ k_raw,
     const bf16 *__restrict__ a_in, const bf16 *__restrict__ b_in,

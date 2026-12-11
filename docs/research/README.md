@@ -1,0 +1,158 @@
+# Research log
+
+What was tried or analysed, what came of it, and the number that decided it.
+Read this before starting an optimisation: a **rejected** row is not retried
+without a new idea that answers its reason.
+
+**Keep it this way.** One row per idea, one line per cell: the idea in ≤ 10
+words, the outcome with its deciding number, a pointer (commit, release,
+bench section). No essays here — a long write-up goes in the commit message
+or PR, and this file links to it. When an **open** row is settled, edit the
+row; do not add a second one. Current numbers live in [`bench/`](../bench/README.md),
+open work in [GitHub issues](https://github.com/shantanugoel/tenyak/issues).
+An **open** row with no issue is a parked idea: not planned, but not ruled out.
+
+Outcomes: **adopted** (in the engine), **rejected** (measured, or *analysis*
+when not worth building), **superseded** (overtaken by something else),
+**open** (not yet settled).
+
+The original long reports (`RESEARCH.md`, `RESEARCH-2.md`, `ADVICE.md`,
+`MTP.md`, `RESEARCH-MTP.md`, `RESEARCH-MTP-CLAIMS.md`, `RESEARCH-DFLASH2.md`)
+and the pre-split `BENCH.md` with full methods and profiles are in git:
+`git show v0.8.1:docs/RESEARCH.md`, `git show v0.8.0:docs/BENCH.md`.
+
+## Decode
+
+| idea | outcome | pointer |
+|---|---|---|
+| QSA flash-decoding attention + query-tiled indexer scoring | **adopted**: decode at 64k 76.7 → 50.8 ms; attention 37×, indexer 3.3× faster | e79af84, cd25381 |
+| Narrow (16-row) MoE decode tile instead of BM=64 | **adopted**: MoE 15.4 → 13.96 ms/token | 4f5b04e |
+| Fused small-T MoE GEMV, shared expert folded in | **adopted**: 15 → 4 launches/layer, 39.2 → 36.3 ms at 8k | caa918c |
+| Narrow MoE tile up to T=255 | **adopted**: +1.4% at 32 streams, bit-identical (the first +7.5% was a profiler artefact) | `TENYAK_MOE_NARROW_MAX_T` |
+| Skinny GEMM for small M (grid under-fill) | **adopted**: dense projections 17.3 → 16.3 ms | 244b653 |
+| CUDA graph replay for decode | **adopted**: kernel gap 2.2 → 0.9 µs (an analysis had predicted ~0) | bc48edc |
+| Programmatic dependent launch | **adopted**: 33.90 → 32.97 ms at 8k; small kernels now hide under GEMV prefetch | b7e7e0d, 4d2db4b |
+| Fused hyper-connection kernels for small T | **adopted**: 41.9 → 38.7 ms with graphs | bc48edc |
+| Merge same-input GEMVs / fuse small kernels further | **rejected** (analysis): under PDL they are already hidden | — |
+| Rewrite GDN recurrent decode kernel (FLA-style) | **rejected** (analysis): ≤ 1.4 ms available; recurrence hidden under PDL | — |
+| Persistent decode megakernel | **open**: not pursued; decode is at 1.13× its floor | — |
+| MTP head KV holds its own draft rows at depth ≥ 2 (vLLM rebuilds them) | **open**: negligible at measured scale; unmeasured since k=2 | — |
+| L2 prefetch / persistence of weights | **rejected**: slower in every form; `createpolicy` faults on sm_121 | b7e7e0d |
+| Exact `lm_head` pruning for the trunk | **rejected** (analysis): bounds looser than the logit margins | — |
+| Blocking CUDA sync; pinning to the fast cores | **rejected**: blocking −2%; affinity no change | `TENYAK_CUDA_BLOCK` |
+
+## n-gram table
+
+| idea | outcome | pointer |
+|---|---|---|
+| `MADV_RANDOM`, 8-thread gather, next-chunk `WILLNEED` | **adopted**: prefill per 2k chunk at 64k 6.3 → 2.06 s (readahead read 200× the bytes) | 7106c9d |
+| Overlap the gather with the previous step; mapped pinned rows | **adopted** | bc48edc, 827b8be |
+| `O_DIRECT` / `io_uring` reads | **rejected**: −6.5% decode, frees no page cache (prefill's `WILLNEED` fills it anyway) | 03099ca |
+| …the same under memory pressure (8 × 128k) | **rejected**: page cache still +3.3%: a free hot-row cache (~22% hits) | — |
+| Prefetch rows for draft tokens | **rejected**: −3.7% (~144 syscalls to hide a 0.154 ms gather) | f93ebc9 |
+| Wider gather fan-out (rows/8) | **rejected**: −2.5% decode when warm; default stays rows/64 | — |
+
+## Prefill
+
+| idea | outcome | pointer |
+|---|---|---|
+| Tile-union tensor-core QSA attention, 16-row logical tile | **adopted**: 506 → 160 ms per 4096-row call; R=16 beats R=8 (9.45 vs 14.8 ms/layer) | ed8961e, 0e31e63 |
+| Tensor-core indexer scoring | **adopted**: 8.08 → 0.82 ms/layer at 8192 rows | c47f5c5 |
+| Indexer workspace slab-streaming | **open**: first attempt reverted as incorrect; ~42% of indexer traffic, `qsa_ws` 8 → 0.35 GiB | #33 |
+| Exact bucket-bound pruning in the indexer | **open**: never built; survival rate unmeasured | — |
+| GDN chunk 64 → 32 | **adopted**: smem ~90 → ~50 KiB, 2 blocks/SM | 9fb886f |
+| GDN two-phase (parallel prepass + sequential scan, as upstream) | **adopted**: 566 → 523 ms/call | 032e3f0 |
+| Time-parallel conv fused with the q/k/v split | **adopted**: 523 → 453 ms/call, bit-identical | 739fdd9 |
+| GDN chunk math on tensor cores (bf16 / TF32 / 3xTF32) | **rejected**: bf16/TF32 change results; 3xTF32 no faster; 3 blocks/SM slower | — |
+| Port FLA's chunk kernel (materialises h per chunk) | **rejected** (analysis): h would be 17 GB/layer at 1M | — |
+| cp.async vectorised GDN gather | **adopted**: 604 → 564 ms per 4096-row call | 35b50d4 |
+| Two-stream intra-sequence overlap (ISO), GDN ‖ MoE | **rejected**: 4.5–5.3%, not 10–20% — the kernels cannot share an SM (smem) | 929306b, `isogate` |
+| Prefill chunk 2048 → 16384 | **adopted**: +6.6% at 32k over 8192; 32768 slower | c3324a7, fdf5d43 |
+| Smaller chunk to touch fewer experts | **rejected**: 512 → 1447 vs 4096 → 1843 tok/s; 128 rows already hit ~98% of experts | fdf5d43 |
+| MoE BM=128 + 3-stage cp.async + swizzle | **adopted**: 465 → 419 ms per 4096-row call (BM=128 alone was slower) | 9821aca |
+| Deterministic per-pair MoE combine (no atomics) | **adopted** | 9821aca |
+| MoE down-weight L2 prefetch | **rejected**: every variant | — |
+| W8A8 FP8 MMA for MoE prefill | **rejected**: no ceiling to raise, the MoE runs at 15–33 of 103 TFLOP/s | #23 |
+| Widen FP8 decode GEMV loads | **rejected**: FP8 already 207–224 GB/s; ≤ 0.26–0.55 ms/token for losing bitwise identity | #22 |
+| Remaining prefill kernel headroom: MoE tile (true BM=64 needs a templated `TP_BM`), HC, combine, GDN prepass | **open**: ~1.45× above the GEMM roofs; estimated 15–70 ms per 8192-row chunk each | #29 |
+| Fused hyper-connection prefill (2 kernels per mix) | **adopted**: 218 → 91 ms per 4096-row call | 3d1cc96 |
+| `hc_post` fused into the next down projection | **rejected**: 4.44 vs 2.70 + 1.92 ms, no end-to-end gain | fccb1fe |
+| HC tile sweep (BMX, stages) | **rejected**: defaults best (3.81 ms vs 3.96–4.82) | — |
+| QSA TC attention: 3-stage K/V pipeline; 64-group scorer tiles | **rejected**: no gain; does not fit 99 KB smem | — |
+
+## Speculative decoding
+
+| idea | outcome | pointer |
+|---|---|---|
+| MTP head, k=1, whole-forward rollback | **rejected**: 0.92× on real text; random-id prompts faked 1.64× | b729ba6 |
+| On rejection, replay only the stateful ops | **adopted**: rollback 6.0 → 0.87 ms/step, bit-exact | 9e37917 |
+| DeltaNet snapshot inside the kernel | **adopted**: prose k=1 26.58 → 23.48 ms/token | 827b8be |
+| Per-row DeltaNet states (vLLM) / inverting the delta rule | **superseded** by stateful replay (inversion is unstable as β → 1) | — |
+| Recurrent GDN for short verify segments | **adopted**: verify 58.22 → 54.56 ms/step | fb023fd |
+| Global `pre_fc_norm_hidden` RMS (vLLM) vs per-stream (llama.cpp) | **adopted** global: k=3 accept 1.254 vs 0.816; k=1 inside noise | DESIGN §2.3 |
+| MTP k=2 default with the `1207` head | **adopted**: prose 31.9 → 43.7 tok/s BF16, 36.8 → 56.7 FP8 | f66f768 |
+| Accept a draft iff the request's sampler picks it | **adopted**: exact for greedy and sampled (greedy match under T=1 had been a bug) | a30aa25 |
+| True rejection sampling against the draft distribution | **rejected** (analysis): breaks token-exactness; zero gain for argmax MTP; DFlash2 has no `q` | #28 |
+| Verify drafts inside prefill-carrying steps | **rejected** (analysis): breaks plain/spec schedule identity; ~8.4 → 15 tok/s trade, needs M=32 | #27 |
+| Lift the 16-row verify cap (row invariance at M=32) | **rejected**: cap does not bind at 4 slots (9.8 of 16 rows); only pays at 17–31 streams | #26 |
+| Better DFlash2 stopping rule / calibrated planner acceptance | **open**: top-16 confidence over-estimates, but scaling it down measured worse | — |
+| DFlash2 as the default drafter | **open** | #57 |
+| Tree drafting (EAGLE-2 / SpecInfer) | **rejected** (analysis): a node costs ~8.4 ms; needs top-2 coverage ≥ 0.78 | — |
+| Published 2–3× MTP speedups on this model | **rejected** (analysis): tokens/step, random ids or a dense 27B; real wall-clock 1.05–1.35× | — |
+| An acceptance bug in our head | **rejected**: α₁ 0.68, flat over context, matches published real-text figures | 315a0ba |
+| Batched speculation, one verify for all streams | **adopted**: 4 chat streams 67.9 → 81.5 (MTP) / 87.8 (DFlash2) tok/s | 405e9f8 |
+| Second MTP draft per stream in multi-stream steps | **adopted** at ≤ 2 streams: 63.8 → 64.8 tok/s; at 4, 81.5 → 80.7 | `TENYAK_SPEC_MTP_K` |
+| Draft over a per-request 64k-id prefix | **adopted**: reads a quarter of `lm_head`; widens for e.g. Chinese | 12008dd |
+| Static 32k draft vocabulary | **rejected**: 20.38 vs 20.53 ms/token; acceptance loss offsets the read | fccb1fe |
+| DFlash2 drafter over the control-token slice | **adopted** (fixed in 4861c73); gain unmeasured, MTP lacks it | 18af23b, #58 |
+| HC small kernels up to 16 rows (row invariance) | **adopted**: required for exactness — 3+ row verifies had flipped near-ties | ec0b033, 405e9f8 |
+| DFlash2 block-diffusion drafter | **adopted** (opt-in): 18.9 ms/token over 7 chat prompts, 1.67× plain, 1.24× MTP | 115e232 |
+| DFlash2 tap = `hc.{L+1}.attn_mixed` | **adopted**: the only one of 7 candidates with sane acceptance | `dflash.rs` |
+| DFlash2 card's 4.35 accept length | **rejected** (analysis): pooled math/code tokens/step; our chat prose 2.2–2.6 | — |
+| Cut the DFlash2 draft at confidence product τ | **adopted**: τ = 0.3 (0.15–0.5 within ~1 ms); block 8 best with it | `TENYAK_DF_TAU` |
+| FP8 DFlash2 drafter + FP8 skinny GEMM | **adopted**: −8.0% ms/token, acceptance unchanged; no gain at 4 streams | 807e606, v0.6.0 |
+| CUDA graph for the DFlash2 draft | **rejected**: already GPU-busy at 228 GB/s, the DRAM roof | fccb1fe |
+| Head-indexer top-k reuse across draft steps; last draft's `lm_head` merged into the verify | **open**: estimated ~3% and ~4.6 ms at k ≥ 2; never tried | — |
+
+## Boot and memory
+
+| idea | outcome | pointer |
+|---|---|---|
+| Parallel weight promotion (12 threads) | **adopted**: cold 2k-prompt first token 100 → 27 s | e9c9bdb |
+| Per-expert partial residency (VMM slices) | **adopted**: cold first token ~2.4 s | 3393d1d |
+| Staged `O_DIRECT` → pinned → DMA promotion | **adopted**: cold fully resident 8.19 s (BF16) | 7b9fb5b |
+| `posix_fadvise` eviction of promoted source pages | **adopted**: memory accounting, not speed (`MADV_DONTNEED` keeps the page cache) | ec7b767 |
+| Weight holder process + CUDA IPC | **adopted**: warm first token 0.84 s | `tenyak-hold` |
+| Slab allocator | **rejected**: 19.9 → 36.7 s; for small tensors saves ~13 MiB | aae07f4 |
+| THP-backed zero-copy mapping | **rejected**: 162.9 vs 157.8 GB/s; device memory 222 | 46c3d86 |
+| Managed memory + `cudaMemAdvise` | **rejected** (analysis): ~165 vs 241 GB/s device | — |
+| Prefix caching on the fixed-size recurrent state | **adopted**: 64k next-turn TTFT 13.4 → 0.30 s | 85fa1d9 |
+| fp8 / nvfp4 KV cache | **adopted**: fp8 within bf16 noise at 1.89× tokens; nvfp4 3.14×, ~2 points lower agreement (experimental) | v0.6.0 |
+| Quantised indexer pooled keys | **open**: 3% more tokens; changes selections | — |
+| GDN state in bf16 | **open**: halves 61.6 MiB/stream; a numerics change | — |
+| Prefix snapshot-pool fairness; live-end resume from a busy slot | **open** | #59 |
+| Overlap engine construction with first cold reads | **open**: cold 2k first forward 7.8 s vs 6.3 s read floor | — |
+
+## Corrections to earlier claims
+
+| claim | measured |
+|---|---|
+| FP8 decode GEMV at 160–200 GB/s | 207–224 GB/s (BF16 223–234); widening loads is worth ≤ 0.26–0.55 ms/token |
+| MoE BM=64 prefill tile 12% slower | void: the knob never changed the kernel. Untested |
+| Uniform-router expert count at B=32 (163/layer) | real routing touches 56–64 experts/layer |
+| 16 n-gram rows per token | 13.47 on real prose |
+| The indexer is minor in prefill | 9.5% at 128k, 30% at 512k, 48% at 1M |
+| 32-stream prefill only 2.97× over sequential is a scheduling bug | expected: a 2k chunk already reads all 256 experts (298.8 ms vs ~290 ms floor), nothing left to amortise |
+| QSA tie-break decides many selections | only 0.01–0.02% of rows have a real tie |
+| `memplan`: 4 × 512k fits with BF16 weights | it does not (129.2 of 121.7 GiB); it now counts the n-gram table and `MemAvailable` |
+| "The 4th MTP draft is never accepted" | under-powered sample; the `1207` head gains to k=3–4 on code |
+| Decode floor ~33 ms at 1790 launches | measured 31.9 ms at 8k, ~1350 launches |
+| `refdata/prompts/prompt-16k.txt` is prose | it is 16,384 token ids, one per line |
+
+## Quality gates and their limits
+
+| gate | floor | catches |
+|---|---|---|
+| `nllcheck` argmax + NLL shift | 92.1–92.7% agreement (chunk 1024 vs 2048) | gross errors; large-T fast paths sit inside the floor (92.32%) |
+| `nllcheck` KLD | 2.8e-2 mean, 2.4e-1 p99 | format changes (nvfp4 without block scales: 44× the floor); misses a 1.1× scale bug |
+| `kvqcheck` | bit-exact against a host reference | quantiser bugs that KLD misses |

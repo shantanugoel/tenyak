@@ -45,12 +45,8 @@ def corpus_text() -> str:
                 return text
     print("[mtp_prompt] the essay cache is not there; using the repository's docs")
     here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    parts = []
-    for name in ("MTP.md", "DESIGN.md", "bench/qwen4-35b-a3b.md"):
-        path = os.path.join(here, "docs", name)
-        if os.path.exists(path):
-            parts.append(open(path, encoding="utf-8").read())
-    return "\n\n".join(parts)
+    paths = sorted(glob.glob(os.path.join(here, "docs", "**", "*.md"), recursive=True))
+    return "\n\n".join(open(p, encoding="utf-8").read() for p in paths)
 
 
 def main(argv: list[str] | None = None) -> int:

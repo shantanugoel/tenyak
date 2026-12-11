@@ -1,7 +1,8 @@
 //! Issue #32's gating experiment: can a compute-bound GDN chunk kernel and a
 //! DRAM-bound MoE grouped GEMM co-reside on GB10's SMs?
 //!
-//! `docs/RESEARCH-2.md` §2.3 designs two-stream intra-sequence overlap (ISO)
+//! A research report (`git show v0.8.1:docs/RESEARCH-2.md` §2.3; outcome in
+//! `docs/research/README.md`) designed two-stream intra-sequence overlap (ISO)
 //! for prefill: split the sequence along the token dimension so two sub-batches
 //! sit at different layers at once, overlapping the fp32-CUDA-core-bound GDN
 //! recurrence against the DRAM-bound MoE / QSA / hyper-connection kernels.  The

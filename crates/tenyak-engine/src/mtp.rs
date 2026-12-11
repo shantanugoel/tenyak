@@ -33,7 +33,7 @@
 //! `fc_hidden` weight is shared by the `hc_count` streams, and the hidden-side
 //! pre-FC norm takes **one** RMS over all `hc_count * hidden` elements (the
 //! reading vLLM and SGLang both implement; llama.cpp differs — see
-//! `docs/MTP.md` §9.1).
+//! `docs/DESIGN.md` §2.3, "Norms").
 //!
 //! # The one-position-ahead shift
 //!

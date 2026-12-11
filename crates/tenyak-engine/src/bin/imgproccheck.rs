@@ -21,7 +21,7 @@
 //! `--neg-control` additionally runs deliberately wrong variants that **must**
 //! fail: a bilinear resize, a wrong normalisation constant, a transposed patch
 //! order and a `smart_resize` that rounds half away from zero.  The two controls
-//! `docs/WORKING.md` rules out (`TENYAK_MOE_ZERO=force`, rolling the tiny
+//! `docs/DEVELOPING.md` rules out (`TENYAK_MOE_ZERO=force`, rolling the tiny
 //! model's indexer selection) are not used.
 //!
 //! Every verdict prints the measured numbers, and the strict verdict

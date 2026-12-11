@@ -122,10 +122,11 @@ for many users, long contexts and coding agents.
 
 - [`docs/CONFIG.md`](docs/CONFIG.md): every server option
 - [`crates/tenyak-serve/README.md`](crates/tenyak-serve/README.md): the serving surface in depth
-- [`docs/DEVELOPING.md`](docs/DEVELOPING.md): build details, the correctness suite, benchmarking, source layout
+- [`docs/DEVELOPING.md`](docs/DEVELOPING.md): start here to contribute: build, GPU rules, the gate, benchmarking, source layout
 - [`docs/DESIGN.md`](docs/DESIGN.md): architecture
 - [`docs/bench/`](docs/bench/README.md): measurements per model, and how each was taken
-- [`docs/BACKLOG.md`](docs/BACKLOG.md): what's left, and what didn't work
+- [GitHub issues](https://github.com/shantanugoel/tenyak/issues): what's left
+- [`docs/research/`](docs/research/README.md): what was tried, and what didn't work
 
 ## License
 

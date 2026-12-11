@@ -4,7 +4,6 @@
 |---|---|
 | [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md) | Qwen4-35B-A3B, BF16 and FP8: decode, speculation, prefill, long context, prefix cache, pooled KV, KV quantisation, boot, vision |
 | [`inkling-2-mini.md`](inkling-2-mini.md) | Inkling-2-Mini (NVFP4/MXFP8): decode, DSpark MTP, prefill, next-turn TTFT, memory, boot |
-| [`investigations.md`](investigations.md) | one-line results of the design experiments: what was kept, what was rejected, and which earlier claims were wrong |
 
 ## Headline: a daily multi-agent coding server
 
@@ -25,7 +24,7 @@ on short prompts, like Qwen4's chat sets.
 
 ## Method
 
-- **Hardware:** NVIDIA DGX Spark (GB10, sm_121), 48 SMs, 24 MB L2, 121.6 GiB
+- **Hardware:** NVIDIA DGX Spark (GB10, sm_121), 48 SMs, 24 MB L2 (8–12 MB effective), 121.6 GiB
   unified memory, no swap. Measured read bandwidth: 235 GB/s.
 - **Warm unless marked cold.** A number is pass 2 of `--repeat 2`, with the GPU
   uncontended (`tools/gpu --exclusive`). Never compare a cold run with a warm
@@ -49,4 +48,4 @@ tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --histor
 tools/coldboot 2048 "0 1 2"
 ```
 
-[`docs/DEVELOPING.md`](../DEVELOPING.md) lists every benchmark binary.
+[`docs/DEVELOPING.md`](../DEVELOPING.md) has more benchmark and check commands.

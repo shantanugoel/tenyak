@@ -11,7 +11,7 @@ them.  This module therefore *assembles* the head from upstream's classes:
 * ``Qwen4MoeTextRMSNorm``        — the Gemma-style ``1 + w`` norms.
 
 so every number in the head comes from upstream's code path.  Only the wiring
-is ours, and it follows the specification in ``docs/MTP.md`` (which is itself
+is ours, and it follows the specification in ``docs/DESIGN.md`` §2.3 (itself
 reconstructed from vLLM's and SGLang's MTP implementations):
 
 * the input is the **embedding of the token whose successor is predicted**,

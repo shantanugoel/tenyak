@@ -202,3 +202,24 @@ a 31k prompt prefills):
 - Hand-written bf16 MMA flash attention: 2.0–3.1× faster than the FMA kernel
   it replaced.
 - The image processor is bit-exact against HF (0 of 1.84M values differ).
+
+## Correctness
+
+The recorded results of the last full gate: `git notes --ref=gate show HEAD`.
+The numbers that say how close the engine is to upstream:
+
+- `forwardcheck` real, 40 layers, un-injected: 653/653; tiny: 68/68.
+  `mtpcheck` 23/23 on both.
+- `mmcheck` against HF bf16, image prompt: `pixel_values` bit-identical,
+  48/48 greedy tokens, mean |Δlogit| 0.50 (text prompts 0.19–0.22). Video
+  prompt: |Δlogit| 0.46, greedy identical for 28/48 tokens, then a flip at a
+  0.5-logit gap.
+- `logprobcheck` against HF: max |Δlogprob| 2.41 / 1.81 (mean 0.45 / 0.35) on
+  two real prompts, inside the 2·max|Δlogit| bound.
+- `visioncheck` 92 stages, 7 negative controls rejected; `visionfwd` 300/300
+  image rows bit-identical.
+- `jpegcheck` 231/231 files bit-identical to Pillow; `videoproccheck` 11
+  clips bit-identical to transformers.
+- `decodecheck` 411/414: three known tiny-magnitude DeltaNet misses
+  (`docs/DEVELOPING.md`).
+- lm-eval-harness 0.4.13 `arc_easy --limit 200`: acc 0.815, acc_norm 0.795.

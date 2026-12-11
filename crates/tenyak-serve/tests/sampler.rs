@@ -4,7 +4,7 @@
 //! the same check can be run against a deliberately broken sampler and required
 //! to fail.  That is the negative control: a check that passes on a sampler
 //! which ignores top-p, samples uniformly, or skips the penalties is not a
-//! check.  `docs/WORKING.md` explains why two controls tried elsewhere in this
+//! check.  `docs/DEVELOPING.md` explains why two controls tried elsewhere in this
 //! repo were invalid; the ones here are chosen so that they genuinely differ
 //! from the thing under test.
 //!

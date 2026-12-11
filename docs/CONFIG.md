@@ -135,7 +135,7 @@ Video needs `ffmpeg` on `PATH`.
 | variable | default | what it does |
 |---|---|---|
 | `TENYAK_DFLASH=DIR` | off | use the [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter instead of the MTP head (faster, still exact) |
-| `TENYAK_SPEC_K=N` | 2 | single-stream MTP draft length (`1207` MTP head); `0` turns speculation off |
+| `TENYAK_SPEC_K=N` | 2 | single-stream MTP draft length (max 7); `0` turns speculation off (MTP, DFlash2 or DSpark) |
 | `TENYAK_SPEC_MULTI=0` | on | speculate only when one request is decoding |
 | `TENYAK_DECODE_STEPS=N` | 2 | steps of the decoding requests alone between steps that carry prefill rows, while both kinds are live; `0` puts the decoders back into the prefill steps (one token per ~0.4 s step). Higher favours decode over time to first token |
 | `TENYAK_HOLD=0` | on | ignore a running `tenyak-hold` |
@@ -143,5 +143,52 @@ Video needs `ffmpeg` on `PATH`.
 | `TENYAK_LOAD_TRACE=1` | off | print the time of each engine-load stage |
 | `TENYAK_SKIP_MEMGUARD=1` | off | skip the startup check that refuses an Inkling configuration (or a prefix cache) that does not fit `MemAvailable` |
 
-The engine's tuning and debugging variables are listed in
-[`docs/WORKING.md`](WORKING.md#knobs).
+## Engine tuning and debugging
+
+For benchmarks, checks and A/B measurements; the defaults are the measured
+best. The `TENYAK_QSA_*SELFCHECK` checks are how the tensor-core QSA path is
+validated ([`DEVELOPING.md`](DEVELOPING.md)).
+
+| variable | default | effect |
+|---|---|---|
+| `TENYAK_MTP` | auto | force the MTP head on/off; unset, it loads unless `TENYAK_DFLASH` is set (3.5 GiB saved) |
+| `TENYAK_DFLASH_FP8=1` | off | FP8 DFlash2 drafter and draft `lm_head` slice: 8.0% faster at 1 stream, acceptance unchanged, still exact |
+| `TENYAK_DFLASH_BLOCK` | 8 | DFlash2 block length (drafts up to block − 1), 2..8 |
+| `TENYAK_DF_TAU` | 0.3 | verify a DFlash2 draft while its confidence product stays ≥ this; 0 verifies the whole block |
+| `TENYAK_DSPARK_TAU` | 0.25 | the same cut-off for Inkling-2-Mini's DSpark drafter |
+| `TENYAK_MTP_DRAFT_VOCAB` | per request | force the draft `lm_head` column count |
+| `TENYAK_SPEC_ROWS` | 16 | cap on one multi-stream verify's rows (16 is the row-invariant maximum) |
+| `TENYAK_SPEC_COST=A,B` | measured | the multi-stream planner's step cost model |
+| `TENYAK_SPEC_MTP_K` | 2 at ≤ 2 streams, else 1 | MTP drafts per stream in a multi-stream step |
+| `TENYAK_SPEC_TRACE=1` | off | log every speculative step's plan and acceptance |
+| `TENYAK_SPEC_REPLAY=forward` | stateful | undo a rejected draft with a full trunk forward (slow control) |
+| `TENYAK_KV_CACHE_GB` / `TENYAK_KV_DTYPE` | off / `bf16` | `--kv-cache-gb` / `--kv-cache-dtype` for benches and checks |
+| `TENYAK_WARM` | 1 | cold start: `0` promote on demand, `1` bounded-window prefetch + promote, `2` prefault everything (a control, expected to lose) |
+| `TENYAK_STAGED` | `direct` | weight promotion: `direct` (O_DIRECT → pinned → DMA), `buffered`, `0` (plain memcpy) |
+| `TENYAK_SLICED` | on | `0` promotes stacked expert tensors whole instead of per expert |
+| `TENYAK_NGRAM_THREADS` | 8 | n-gram gather threads |
+| `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` | 64 | rows per thread before the gather fans out (8 for a table that does not fit in page cache) |
+| `TENYAK_NGRAM_DIRECT=1` | off | O_DIRECT n-gram reads: frees no usable RAM, −6.5% |
+| `TENYAK_CUDA_BLOCK=1` | off | blocking stream sync instead of spin: ~2% slower |
+| `TENYAK_LOGITS_THREADS` | 1 | threads widening the bf16 logits staging to f32 |
+| `TENYAK_PDL=0` | on | launch without programmatic dependent launch (for attribution) |
+| `TENYAK_GRAPH_MAX_T` | 64 | largest row count replayed as a CUDA graph |
+| `TENYAK_SKINNY_MAX_M` | 16 | largest M on the skinny (one-weight-stream) GEMM |
+| `TENYAK_MOE_DECODE_MAX_T` | 16 | largest T on the fused small-T MoE path |
+| `TENYAK_MOE_NARROW_MAX_T` | 255 | largest T on the narrow (BM=16) MoE tile |
+| `TENYAK_MOE_PIPE_MIN_T` | 256 | smallest T on the pipelined grouped MoE GEMM |
+| `TENYAK_HC_FUSED_MIN_T` | 512 | smallest T on the fused hyper-connection kernels (`TENYAK_HC_FUSED=0` disables them) |
+| `TENYAK_HC_SMALL_MAX_T` | 16 | largest T on the decode-sized HC kernels; lowering it below the verify rows breaks speculation's bit-identity |
+| `TENYAK_LT_TUNE`, `TENYAK_LT_CACHE` | on | cuBLASLt autotuning and its plan cache |
+| `TENYAK_GDN_CHUNK2` | on | `0` uses the older GDN chunk kernel |
+| `TENYAK_QSA_SCORER` | `mma` | `tiled` / `old` select the CUDA-core indexer scorers |
+| `TENYAK_QSA_MMA_CHUNK` | ~512 blocks | group split of the tensor-core scorer |
+| `TENYAK_QSA_TC_COMPACT` | on | `0` disables per-warp selection compaction in TC attention |
+| `TENYAK_QSA_SELFCHECK=N` | off | indexer selections vs the reference scorer (differing rows get an fp64 exact top-k) |
+| `TENYAK_QSA_TC_SELFCHECK=N` | off | TC attention, compacted vs uncompacted |
+| `TENYAK_QSA_ATTN_SELFCHECK=N` | off | TC attention vs the FMA `k_qsa_attn` |
+| `TENYAK_MROPE=0` | on | plain positions for image rows (measures M-RoPE's effect) |
+| `TENYAK_MROPE_POOL=1`, `TENYAK_MROPE_TRACE=1` | off | start the image rotary pool at one row (exercises growth); log where image rows land |
+| `TENYAK_GRAMMAR_TRACE=1` | off | log each constrained request's mask counts and times |
+| `TENYAK_RESET_POISON` | off | a slot reset fills KV rows and pooled keys (`1`) or every state buffer (`all`) with NaN; output must not change with `1` |
+| `TENYAK_MAX_LAYERS` | all | run only N layers (forward then returns **empty logits**) |

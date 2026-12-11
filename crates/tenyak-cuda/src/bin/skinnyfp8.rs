@@ -1,7 +1,7 @@
 //! Issue #36: does the FP8 skinny GEMM halve the drafter's weight traffic?
 //!
 //! The DFlash2 drafter runs at M <= 8, where its GEMMs are weight-bandwidth
-//! bound: `docs/BACKLOG.md` §0.3 measures the draft at 3.82 ms for 0.79 GB, i.e.
+//! bound: the draft was measured at 3.82 ms for 0.79 GB (nsys), i.e.
 //! 228 GB/s, the DRAM roof. So halving the weight bytes is the whole win, and
 //! the activation side can stay bf16 because it is tiny at M <= 8.
 //!

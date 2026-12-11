@@ -761,7 +761,7 @@ class Gate:
                                     capture_output=True, text=True).stdout.strip())
         missing = [p for s in self.stages for p in NEEDS[s] if not os.path.exists(os.path.join(ROOT, p))]
         if missing:
-            print("missing reference data (see docs/DEVELOPING.md, 'Verify' and 'Images'):")
+            print("missing reference data (see docs/DEVELOPING.md, 'Where data lives' and 'Measure'):")
             for p in sorted(set(missing)):
                 print("  ", p)
             sys.exit(2)
