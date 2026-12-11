@@ -3,8 +3,9 @@
 
     tools/gate                 # everything (~42 min); run before merging to main
     tools/gate fast            # tiny-model suite + CPU checks (~3 min)
-    tools/gate correct exact   # pick stages: fast cpu correct exact fp8 perf
+    tools/gate correct exact   # pick stages: fast cpu correct exact fp8 inkling perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
+    tools/gate inkling perf --merge-baseline   # record only the metrics this run measured
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
 
 Stages
@@ -57,7 +58,13 @@ Stages
            reference (bench/ref/fp8_multi-*)
   perf     8k / 64k prefill and decode, multibench throughput (from `exact`),
            cold start and warm (holder) start, against bench/baseline.json;
-           with the fp8 stage also fp8_* (8k, multibench, cold and warm start).
+           with the fp8 stage also fp8_* (8k, multibench, cold and warm start),
+           with the inkling stage also inkling_* (8k / 64k, multibench, cold and
+           warm start).
+  inkling  Inkling-2-Mini (models/inkling-2-mini; part of the default run when it
+           is present): multibench 1 and 4 streams, DSpark output == plain and
+           plain == its saved reference (bench/ref/inkling_multi-*), prompts
+           tokenized with Inkling's own tokenizer (tenyak_engine::benchprompt)
            A metric outside its tolerance is re-measured A/B against the base
            build (--base, default: the commit the baseline was recorded at),
            alternating runs, before it is called a regression.
@@ -84,13 +91,14 @@ import time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MODEL = "models/qwen4-35b-a3b"
 FP8_MODEL = "models/qwen4-35b-a3b-fp8"
+INK_MODEL = "models/inkling-2-mini"
 DFLASH = "models/dflash2"
 T = "./target/release"
 BASELINE = "bench/baseline.json"
 GATE_REF = "bench/ref"
-STAGES = ["fast", "cpu", "correct", "exact", "fp8", "perf"]
-# stages the default run may skip: fp8 needs the optional FP8 checkpoint
-OPTIONAL = {"fp8": FP8_MODEL}
+STAGES = ["fast", "cpu", "correct", "exact", "fp8", "inkling", "perf"]
+# stages the default run may skip: each needs its optional checkpoint
+OPTIONAL = {"fp8": FP8_MODEL, "inkling": INK_MODEL}
 # stages that never touch the GPU (need no tools/gpu --exclusive lease)
 CPU_ONLY_STAGES = {"cpu"}
 CHAT = "bench/prompts"
@@ -101,6 +109,11 @@ SETS = {
     "1x": [f"{CHAT}/write.ids"],
 }
 DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "mtp": {}, "dflash": {"TENYAK_DFLASH": DFLASH}}
+# Inkling-2-Mini: its own drafter (DSpark, the checkpoint's MTP companion), no DFlash2
+INK_SETS = {k: SETS[k] for k in ("4x", "1x")}
+INK_DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "dspark": {}}
+# metric prefix -> (model, prompt sets, drafters)
+MODELS = {"": (MODEL, SETS, DRAFTERS), "fp8_": (FP8_MODEL, SETS, DRAFTERS), "inkling_": (INK_MODEL, INK_SETS, INK_DRAFTERS)}
 # Engine::new skips the MTP head when TENYAK_DFLASH is set (it is dead weight under
 # the drafter).  Two different things follow, and the gate has to cover both:
 #
@@ -129,6 +142,8 @@ NEEDS = {
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache"],
     "fp8": [FP8_MODEL, MODEL, DFLASH, "refdata/prompts/essay.ids"] + sorted({p for s in SETS.values() for p in s}),
+    # multibench re-tokenizes each saved .ids from its .json source for Inkling
+    "inkling": [INK_MODEL] + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s}),
 }
 
 
@@ -141,6 +156,7 @@ class Gate:
         self.checks = []  # (stage, name, ok, detail)
         self.metrics = {}  # name -> value
         self.metric_rows = []  # (name, value, base, delta%, tol, status, note)
+        self.base_cache = {}  # sha -> (bin dir, short sha): the one base build checked out
         self.env = dict(os.environ)
         self.env["PATH"] = "/usr/local/cuda-13.0/bin:" + self.env.get("PATH", "")
         self.env.setdefault("TENYAK_KERNEL_DIR", os.path.join(ROOT, "kernels"))
@@ -473,9 +489,10 @@ class Gate:
 
     def stage_exact(self, stage="exact", model=MODEL, prefix=""):
         run = os.path.join(self.dir, f"{prefix}multi")
-        for s, files in SETS.items():
+        _, sets, drafters = MODELS[prefix]
+        for s, files in sets.items():
             plain_dir, ref = f"{run}/{s}-plain", f"{GATE_REF}/{prefix}multi-{s}"
-            for name, env in DRAFTERS.items():
+            for name, env in drafters.items():
                 extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
                 rc, out, tps = self.multibench(f"{prefix}{s}-{name}", files, env, extra, model=model)
                 if tps is not None:
@@ -501,6 +518,10 @@ class Gate:
                 self.check(stage, f"{name} {s} == plain", rc == 0 and same,
                            f"{n} streams identical, {acc.group(1) if acc else '?'} drafts accepted" if same
                            else f"rc={rc}; " + "; ".join(re.findall(r"DIFFERS.*", out)[:2]))
+
+    # ---- inkling --------------------------------------------------------
+    def stage_inkling(self):
+        self.stage_exact("inkling", INK_MODEL, "inkling_")
 
     # ---- fp8 ------------------------------------------------------------
     def nll(self, model, chunk, tag, extra, env=None):
@@ -573,10 +594,19 @@ class Gate:
                 if "resident in" in open(log.name).read():
                     break
                 time.sleep(0.5)
-            t0 = time.time()
-            rc, out = self.run(f"warm {tag}", [f"{bin_dir}/ctxbench", model, "--slots", "1", "--len", "8", "--chunk", "8",
-                                               "--decode", "1", "--repeat", "1"])
-            res.append(time.time() - t0 if rc == 0 else None)
+            # a holder that died would silently time a cold start
+            if h.poll() is not None or "resident in" not in open(log.name).read():
+                res.append(None)
+                return res
+            # the median of three: one warm start is noisy (Inkling-2-Mini read
+            # 2.3-3.3 s run to run, wider than the 15% tolerance)
+            warm = []
+            for _ in range(3):
+                t0 = time.time()
+                rc, out = self.run(f"warm {tag}", [f"{bin_dir}/ctxbench", model, "--slots", "1", "--len", "8", "--chunk",
+                                                   "8", "--decode", "1", "--repeat", "1"])
+                warm.append(time.time() - t0 if rc == 0 and h.poll() is None else None)
+            res.append(None if None in warm else statistics.median(warm))
         finally:
             h.terminate()  # by PID; it releases the weights on SIGTERM
             try:
@@ -596,6 +626,16 @@ class Gate:
             got["prefill_64k_tps"], got["decode_64k_ms"] = self.ctxbench(bin_dir, 65536, 16384, f"64k {tag}")
         if want("cold_first_s", "cold_resident_s", "warm_first_s"):
             got["cold_first_s"], got["cold_resident_s"], got["warm_first_s"] = self.boot(bin_dir, tag)
+        if "inkling" in self.stages or any(k.startswith("inkling_") for k in which or []):
+            if want("inkling_prefill_8k_tps", "inkling_decode_8k_ms"):
+                got["inkling_prefill_8k_tps"], got["inkling_decode_8k_ms"] = self.ctxbench(
+                    bin_dir, 8192, 8192, f"inkling 8k {tag}", model=INK_MODEL)
+            if want("inkling_prefill_64k_tps", "inkling_decode_64k_ms"):
+                got["inkling_prefill_64k_tps"], got["inkling_decode_64k_ms"] = self.ctxbench(
+                    bin_dir, 65536, 16384, f"inkling 64k {tag}", model=INK_MODEL)
+            if want("inkling_cold_first_s", "inkling_cold_resident_s", "inkling_warm_first_s"):
+                got["inkling_cold_first_s"], got["inkling_cold_resident_s"], got["inkling_warm_first_s"] = \
+                    self.boot(bin_dir, f"inkling {tag}", model=INK_MODEL)
         if "fp8" in self.stages or any(k.startswith("fp8_") for k in which or []):
             if want("fp8_prefill_8k_tps", "fp8_decode_8k_ms"):
                 got["fp8_prefill_8k_tps"], got["fp8_decode_8k_ms"] = self.ctxbench(bin_dir, 8192, 8192, f"fp8 8k {tag}",
@@ -604,21 +644,27 @@ class Gate:
                 got["fp8_cold_first_s"], got["fp8_cold_resident_s"], got["fp8_warm_first_s"] = \
                     self.boot(bin_dir, f"fp8 {tag}", model=FP8_MODEL)
         for k in list(which or []):
-            m = re.match(r"(fp8_)?multi_(\w+?)_(\w+)_tps", k)
-            if m and m.group(2) in SETS:
-                model = FP8_MODEL if m.group(1) else MODEL
-                _, _, got[k] = self.multibench(f"{m.group(1) or ''}{m.group(2)}-{m.group(3)} {tag}", SETS[m.group(2)],
-                                               DRAFTERS[m.group(3)], [], model=model, bin_dir=bin_dir)
+            m = re.match(r"(fp8_|inkling_)?multi_(\w+?)_(\w+)_tps", k)
+            model, sets, drafters = MODELS[m.group(1) or ""] if m else (None, {}, {})
+            if m and m.group(2) in sets and m.group(3) in drafters:
+                _, _, got[k] = self.multibench(f"{m.group(1) or ''}{m.group(2)}-{m.group(3)} {tag}", sets[m.group(2)],
+                                               drafters[m.group(3)], [], model=model, bin_dir=bin_dir)
         return {k: v for k, v in got.items() if which is None or k in which}
 
-    def base_bins(self):
-        base = self.args.base or self.baseline.get("commit")
+    def base_bins(self, metric=None):
+        """The base build to A/B `metric` against: --base, else the commit the
+        metric was recorded at (`--merge-baseline` records it per metric), else
+        the baseline's commit."""
+        rec = self.baseline.get("metrics", {}).get(metric, {}) if metric else {}
+        base = self.args.base or rec.get("commit") or self.baseline.get("commit")
         if not base:
             return None, None
         sha = subprocess.run(["git", "rev-parse", "--verify", base + "^{commit}"], cwd=ROOT, capture_output=True,
                              text=True).stdout.strip()
         if not sha:
             return None, base
+        if sha in self.base_cache:
+            return self.base_cache[sha]
         wt = os.path.join(ROOT, "tmp/gate/base")
         cur = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip() \
             if os.path.isdir(wt) else ""
@@ -630,19 +676,22 @@ class Gate:
         rc, _ = self.run("build base", ["cargo", "build", "--release", "-p", "tenyak-engine", "-p", "tenyak-model",
                                         "--bin", "ctxbench", "--bin", "multibench", "--bin", "tenyak-hold"],
                          env=env, cwd=wt, timeout=3600)
-        return (os.path.join(wt, "target/release") if rc == 0 else None), sha[:9]
+        self.base_cache = {sha: ((os.path.join(wt, "target/release") if rc == 0 else None), sha[:9])}
+        return self.base_cache[sha]
 
     def stage_perf(self):
         only = set(self.args.metrics.split(",")) if self.args.metrics else None
         if only:
             self.metrics = {k: v for k, v in self.metrics.items() if k in only}
-        self.metrics.update(self.measure(T, "new", sorted(only) if only else None))
+        # (metrics a stage already measured this run -- multibench from exact,
+        # fp8, inkling -- are not measured twice)
+        self.metrics.update(self.measure(T, "new", sorted(k for k in only if k not in self.metrics) if only else None))
         if "exact" not in self.stages and not only:  # multibench throughput comes from the exact stage
             for s in SETS:
                 for d in DRAFTERS:
                     self.metrics.update(self.measure(T, "new", [f"multi_{s}_{d}_tps"]))
         # (fp8_multi_* come from the fp8 stage, which runs whenever fp8 metrics are measured)
-        if self.args.update_baseline:
+        if self.args.update_baseline or self.args.merge_baseline:
             return
         base = self.baseline.get("metrics", {})
         suspect = []
@@ -662,11 +711,11 @@ class Gate:
                 suspect.append(k)
         if suspect:
             print(f"  {len(suspect)} metric(s) outside tolerance; re-measuring A/B against the base build", flush=True)
-            bins, sha = self.base_bins()
             for row in self.metric_rows:
                 k = row[0]
                 if k not in suspect:
                     continue
+                bins, sha = self.base_bins(k)
                 if not bins:
                     row[5], row[6] = "FAIL", f"no base build ({sha}) to A/B against"
                     continue
@@ -696,8 +745,13 @@ class Gate:
         skipped = [s for s in STAGES if s not in self.stages and not a.stages]
         if skipped:
             print(f"gate: skipping {' '.join(skipped)} ({', '.join(OPTIONAL[s] for s in skipped)} not present)")
-        if a.update_baseline and "perf" not in self.stages:
-            sys.exit("--update-baseline needs the perf stage")
+        if (a.update_baseline or a.merge_baseline) and "perf" not in self.stages:
+            sys.exit("--update-baseline / --merge-baseline need the perf stage")
+        if a.update_baseline and a.stages:
+            sys.exit("--update-baseline re-records every metric: run it without naming stages "
+                     "(or record a subset with --merge-baseline --metrics ...)")
+        if a.update_baseline and a.merge_baseline:
+            sys.exit("--update-baseline and --merge-baseline are exclusive")
         bf = a.baseline_file or os.path.join(ROOT, BASELINE)
         self.baseline = json.load(open(bf)) if os.path.exists(bf) else {}
         if a.update_baseline and (a.metrics or a.baseline_file):
@@ -721,21 +775,35 @@ class Gate:
         for s in self.stages:
             print(f"== {s}", flush=True)
             getattr(self, f"stage_{s}")()
-        if a.update_baseline:
-            self.write_baseline(head, dirty)
+        if a.update_baseline or a.merge_baseline:
+            self.write_baseline(head, dirty, merge=a.merge_baseline)
         return self.finish(head, dirty, t0)
 
-    def write_baseline(self, head, dirty):
+    def write_baseline(self, head, dirty, merge=False):
+        """Record the measured metrics.  `merge` keeps every other metric and
+        the baseline's commit, and stamps each recorded metric with this commit
+        (its A/B base, see `base_bins`)."""
         tol = {"prefill": 2.5, "decode": 2.0, "multi": 3.0, "cold": 12.0, "warm": 15.0}
-        metrics = {}
+        metrics = dict(self.baseline.get("metrics", {})) if merge else {}
+        if not merge:
+            # a checkpoint absent from this run keeps its recorded metrics
+            gone = tuple(f"{s}_" for s in OPTIONAL if s not in self.stages)
+            metrics = {k: v for k, v in self.baseline.get("metrics", {}).items() if k.startswith(gone)} if gone else {}
         for k, v in sorted(self.metrics.items()):
             if v is None:
                 continue
-            kind = k.removeprefix("fp8_").split("_")[0]
+            kind = k.removeprefix("fp8_").removeprefix("inkling_").split("_")[0]
             metrics[k] = {"value": round(v, 4), "higher_is_better": k.endswith("_tps"), "tol_pct": tol[kind]}
-        data = {"commit": head, "dirty": dirty, "recorded": datetime.datetime.now().isoformat(timespec="seconds"),
-                "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8), DGX Spark, plain unless named; ms/s "
-                        "lower is better, tok/s higher. Written by `tools/gate --update-baseline`.", "metrics": metrics}
+            if merge:
+                metrics[k]["commit"] = head
+        metrics = dict(sorted(metrics.items()))
+        data = {"commit": self.baseline.get("commit", head) if merge else head,
+                "dirty": self.baseline.get("dirty", dirty) if merge else dirty,
+                "recorded": datetime.datetime.now().isoformat(timespec="seconds"),
+                "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8) or inkling_ (models/inkling-2-mini), "
+                        "DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by "
+                        "`tools/gate --update-baseline` (a metric with its own commit: `--merge-baseline`).",
+                "metrics": metrics}
         os.makedirs(os.path.dirname(os.path.join(ROOT, BASELINE)), exist_ok=True)
         with open(os.path.join(ROOT, BASELINE), "w") as f:
             json.dump(data, f, indent=2)
@@ -773,6 +841,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stages", nargs="*", metavar="stage", help=" ".join(STAGES))
     ap.add_argument("--update-baseline", action="store_true", help="record this build's perf numbers and plain outputs")
+    ap.add_argument("--merge-baseline", action="store_true",
+                    help="record only the metrics this run measured into bench/baseline.json, keeping the rest")
     ap.add_argument("--allow-drift", action="store_true", help="plain output may differ from the saved reference")
     ap.add_argument("--base", help="commit to A/B a suspect metric against (default: the baseline's commit)")
     ap.add_argument("--no-build", action="store_true")

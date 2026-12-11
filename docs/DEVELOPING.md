@@ -32,7 +32,8 @@ tools/gate correct exact      # any subset of: fast cpu correct exact perf
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only` with MTP and DFlash2, `structcheck` with MTP and DFlash2 (requests under a grammar: speculative output == plain output, every output valid; control: verify rows masked from the step's starting state differ), `logprobcheck` with MTP (prompt logprobs against HF) and DFlash2 (`--spec-only`), `prefixcheck` (prefix-cache hits, in place and copied from another slot, bit-identical to cold runs split alike; copying from a decoding slot changes nothing; resumes from the prefix store likewise, 8 conversations on 4 slots; MTP and DFlash2 after hits == plain), `forkcheck` (`n > 1`: every choice bit-identical to its own request split alike, at once, after waiting for a slot and with copied rows; MTP and DFlash2 == plain; two negative controls), `visioncheck`, `visionfwd`, `mmcheck` against HF bf16 (greedy identical, mean \|Δlogit\| ≤ 0.55), `mmcheck --spec` with MTP and DFlash2; per KV format (fp8, nvfp4): `nllcheck` against bf16 KV (essay, 6144 positions, the last 256 decoded) with the `fp8` stage's bound against bf16's chunk-size floor, and `multibench` 2 streams MTP and DFlash2 == plain under that format |
 | `exact` | `multibench` at 4, 2 and 1 streams: MTP and DFlash2 output identical to plain output of the same build, and plain output identical to the saved reference |
 | `fp8` | the FP8 checkpoint `models/qwen4-35b-a3b-fp8` (in the default run when present, else skipped with a note): `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor (argmax agreement at most 3 points below the floor's, mean-NLL shift at most twice the floor's or 0.01), `multibench` speculation == plain and plain == `bench/ref/fp8_multi-*` |
-| `perf` | 8k and 64k prefill tok/s and decode ms/token, multibench tok/s, cold first token, cold fully resident, warm (holder) first token, against `bench/baseline.json`; with the `fp8` stage also the `fp8_*` metrics (8k, multibench, cold, warm) |
+| `inkling` | Inkling-2-Mini `models/inkling-2-mini` (in the default run when present, else skipped with a note): `multibench` at 4 and 1 streams on prompts tokenized with Inkling's own tokenizer (`tenyak_engine::benchprompt`), DSpark output == plain and plain == `bench/ref/inkling_multi-*` |
+| `perf` | 8k and 64k prefill tok/s and decode ms/token, multibench tok/s, cold first token, cold fully resident, warm (holder) first token, against `bench/baseline.json`; with the `fp8` stage also the `fp8_*` metrics (8k, multibench, cold, warm); with the `inkling` stage also the `inkling_*` metrics (8k and 64k, multibench plain / DSpark, cold, warm) |
 
 A metric outside its tolerance (prefill 2.5%, decode 2%, multibench 3%, cold
 12%, warm 15%, all a few times the measured run-to-run noise) is not failed on
@@ -47,7 +48,10 @@ A change that legitimately moves the numerics (plain output no longer equals
 the reference) passes with `--allow-drift` once `forwardcheck`/`mmcheck` vouch
 for it; a change that legitimately moves performance, or the drift, is then
 recorded with `tools/gate --update-baseline` (commit `bench/baseline.json`
-with the change). The gate holds one `tools/gpu --exclusive` lease throughout,
+with the change). `--merge-baseline` records only the metrics a run measured
+(for example `tools/gate inkling perf --merge-baseline --metrics inkling_...`)
+and keeps the rest; each merged metric carries its own commit, which its A/B
+re-measure builds as the base. The gate holds one `tools/gpu --exclusive` lease throughout,
 runs real-model steps under `tools/memwatch`, writes logs and a report to
 `tmp/gate/runs/<time>/`, and on a clean tree attaches the report to HEAD as a
 git note (`git notes --ref=gate show`). It lists any reference data it
