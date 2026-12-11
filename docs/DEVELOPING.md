@@ -112,9 +112,17 @@ environment.
   makes a byte-level tokenizer instead.
 * The QSA attention writes its output over `q`; a self-check that re-runs it
   must copy `q` first.
-* No `ncu`: perf counters need root (`RmProfilingAdminOnly=1`) and there is no
-  passwordless sudo, so no `/proc/sys/vm/drop_caches` either
+* `ncu` works without root (`RmProfilingAdminOnly: 0`); run it under
+  `tools/gpu --exclusive`. Model-free drivers (`moefp8check`, `moecheck`) are the
+  easiest targets. **Pin the launch with `--launch-skip` and check its grid**:
+  `moefp8check`'s first pipelined MoE launches are T = 17, not a prefill size.
+  GB10 has no `dram__*` metrics; memory traffic is
+  `lts__d_sectors_fill_sysmem.sum` × 32 B. Its durations are at base clock with
+  cold caches, not kernel times.
+* There is no passwordless sudo, so no `/proc/sys/vm/drop_caches`
   (`tools/coldcache` evicts with `posix_fadvise` instead).
+* A decode profile taken while the background warmer runs is **eager** (no CUDA
+  graphs): use `ctxbench --warm-first`, or read pass 2.
 
 ## Verify
 
@@ -266,7 +274,9 @@ Method and headline numbers: [`bench/README.md`](bench/README.md).
   wrong kernels, and deleting a small kernel often gains nothing. Judge a
   decode change with PDL on; find where time goes with `TENYAK_PDL=0`
   (`tools/prof/decprof NAME [ENV]`, `tools/prof/preprof NAME LEN CHUNK [ENV]`,
-  `tools/prof/marg.py` for marginal costs).
+  `tools/prof/marg.py` for marginal costs). `tools/prof/decbreak MODEL LEN
+  [TENYAK_PDL=0]` gives the per-kernel decode breakdown at any context, and
+  `tools/prof/floor.py MODEL` the bytes-per-token floor.
 * **Cold boot.** `tools/coldboot` evicts the page cache (`tools/coldcache`)
   *inside* the exclusive lease: evicting first and then waiting lets another
   process re-warm the cache. `python3 tools/coldcache --report M` shows

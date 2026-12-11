@@ -382,6 +382,8 @@ pub struct Scheduler {
     /// how many have run since the last prefill step.
     decode_steps: usize,
     decode_streak: usize,
+    /// `TENYAK_NGRAM_PREFETCH` (see `prefetch_next_calls`).
+    ngram_prefetch: bool,
     /// The pooled KV cache: what made room (see [`KvCounts`]).
     pub(super) kv_counts: KvCounts,
 }
@@ -457,6 +459,7 @@ impl Scheduler {
             fork_log: None,
             decode_steps: default_decode_steps(),
             decode_streak: 0,
+            ngram_prefetch: std::env::var("TENYAK_NGRAM_PREFETCH").map_or(true, |v| v != "0"),
             kv_counts: KvCounts::default(),
         })
         .map(|mut sc| {
@@ -1103,6 +1106,10 @@ impl Scheduler {
             return Ok(report);
         }
 
+        if self.ngram_prefetch {
+            let calls = [(&text_tokens, &text_plan), (&img_tokens, &img_plan)];
+            self.prefetch_next_calls(calls, chunk_cap);
+        }
         if !text_plan.is_empty() {
             self.run_call(&text_tokens, &text_slots, &text_plan, &[], &mut report)?;
             report.rows += text_tokens.len();
@@ -1116,6 +1123,38 @@ impl Scheduler {
 
         self.reap(&mut report);
         Ok(report)
+    }
+
+    /// Before the forwards of `calls` (each: the tokens and the plan), queue
+    /// readahead for the n-gram rows of every prompt's *following* chunk, so
+    /// a table that is not in the page cache is read while the GPU works on
+    /// this one (`TENYAK_NGRAM_PREFETCH=0` turns it off).  A prompt's first
+    /// chunk gets nothing.
+    fn prefetch_next_calls(&self, calls: [(&Vec<u32>, &Vec<(usize, usize, bool)>); 2], chunk_cap: usize) {
+        let mut items: Vec<(usize, &[u32], &[u32])> = Vec::new();
+        for (tokens, plan) in calls {
+            let mut off = 0usize;
+            for &(i, rows, _) in plan {
+                let fed = &tokens[off..off + rows];
+                off += rows;
+                let seq = &self.live[i];
+                if seq.remaining.is_empty() {
+                    continue;
+                }
+                // the next chunk: up to the cap, ending at the next cut
+                let done = seq.prompt_len - seq.remaining.len();
+                let mut next = seq.remaining.len().min(chunk_cap);
+                if let Some(&(c, _)) = seq.cuts.iter().find(|(c, _)| *c > done) {
+                    next = next.min(c - done);
+                }
+                if next > 0 {
+                    items.push((seq.slot, fed, &seq.remaining[..next]));
+                }
+            }
+        }
+        if !items.is_empty() {
+            self.engine.prefetch_ngram_ahead(&items);
+        }
     }
 
     /// Whether `pending[i]` should wait for a running prefill: some live

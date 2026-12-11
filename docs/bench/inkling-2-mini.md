@@ -61,6 +61,45 @@ changed, so greedy output differs from the old build after a few tokens. On
 with mean dNLL −4e-4 and mean KLD 9e-4. Changing the old build's prefill chunk
 gives 478, +1.4e-2 and 1.0e-2, so the change is within the noise.
 
+**Floor and where plain decode goes** (decode kernels as of `c08b105`;
+`tools/prof/floor.py` for bytes, `tools/prof/decbreak` for the trace, `ctxbench
+--decode 256 --repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`):
+
+A token reads 5.49 GB of weights (48 layer visits: 2.73 GB dense, 1.84 GB for 8
+of 128 experts per visit, 0.92 GB `lm_head`), 23.4 ms at 235 GB/s, plus the KV
+it attends over: 6 MB at 32 tokens, 436 MB at 8k (167.8 MB sliding window,
+268.4 MB global).
+
+| context | 32 tokens | 8k |
+|---|---:|---:|
+| ms/token | 34.11 | 35.80 |
+| floor (weights + KV) | 23.40 | 25.23 |
+| ratio | 1.46× | 1.42× |
+
+| bucket, ms per token (nsys, PDL on, marginal) | 32 tokens | 8k |
+|---|---:|---:|
+| MoE (expert GEMMs 11.2, router, sort, quantise, SwiGLU, combine) | 12.41 | 12.43 |
+| attention block (`k_attn_res`, decode attention, short conv, message gate) | 8.40 | 9.94 |
+| dense GEMMs | 8.87 | 9.04 |
+| `lm_head` | 3.92 | 3.93 |
+| drafter context write (outside the graph), other, idle gaps | 0.15, 0.02, 0.06 | 0.15, 0.01, 0.07 |
+| GPU span | 33.83 | 35.58 |
+| host gap between steps | 0.89 | 0.92 |
+
+- `lm_head` runs at the floor (922 MB in 3.9 ms, 235 GB/s). The 10.5 ms over it
+  is spread over fixed-cost kernels. MoE +4.6 ms: the NVFP4/MXFP8 expert GEMVs read
+  their 1.84 GB at 164 GB/s (70%: 11.2 ms against 7.8) and the router, sort,
+  quantise, SwiGLU and combine kernels add 1.2. Dense + attention block +5.7 ms:
+  96 single-block `k_attn_res` launches cost 3.2 ms, and short conv, message
+  gate, cross-pass and decode attention are small kernels that PDL does not fully
+  hide.
+- The KV is not where the gap is: from 32 tokens to 8k the step grows 1.7 ms
+  and the floor 1.8 ms (`k_attn_decode_gqa` 1.76 → 3.07 ms). An FP8 KV cache can
+  take at most half of that: 0.9 ms at 8k. At 128k the KV floor is 19.0 ms of
+  the 54.6 ms step, so it can pay there (up to ~9.5 ms).
+- Issue #66 estimated 22.6 ms; it left out the expert block scales and the
+  four MXFP8 layers (8-bit weights), which put the weight floor at 23.4 ms.
+
 ## Prefill
 
 | context (chunk) | 8k (8192) | 64k (16384) | 128k (16384) |

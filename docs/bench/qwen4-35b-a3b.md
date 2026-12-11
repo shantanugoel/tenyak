@@ -40,6 +40,60 @@ Decode runs at 1.13× its weight-read floor: 6.6 GB/token is 28.3 ms at
 233 GB/s. QSA reads at most 2,051 KV positions per query, so decode stays
 almost flat as context grows.
 
+FP8 reads 5.64 GB/token (trunk 3.62, routed experts 1.01, `lm_head` 1.02), a
+24.0 ms floor at 235 GB/s. Plain decode is 1.12× that at 8k and 1.35× at 512k.
+
+### Decode by context: where the time goes (FP8)
+
+FP8, 1 stream, plain (`TENYAK_SPEC_K=0`), decode kernels as of `c08b105`. The
+headline is `ctxbench --chunk 16384 --decode 256 --repeat 2 --wait-resident`
+(pass 2; 512k: `--repeat 1 --warm-first`, a second 2.5-minute prefill was not
+worth it). The floor is the weights plus the DRAM context a token must read
+(`tools/prof/floor.py`: the 2,051 selected KV positions and the pooled indexer
+keys of the 10 QSA layers).
+
+| context | 8k | 128k | 128k real text | 512k |
+|---|---:|---:|---:|---:|
+| ms/token | 27.05 | 28.99 | 28.80 | 34.52 |
+| floor (weights + DRAM context) | 24.20 | 24.54 | 24.54 | 25.61 |
+| ratio | 1.12× | 1.18× | 1.17× | 1.35× |
+
+Where a step goes, in ms per token (nsys, last 32 graphed steps, PDL on; each
+kernel is charged only the time it adds past the previous kernel's end):
+
+| bucket | 8k | 128k | 128k real | 512k |
+|---|---:|---:|---:|---:|
+| dense GEMMs (bf16 `k_skinny`: attention, GDN, shared expert, HC) | 10.22 | 10.04 | 10.15 | 10.07 |
+| routed MoE | 6.65 | 6.80 | 6.87 | 6.94 |
+| `lm_head` | 4.29 | 4.20 | 4.24 | 4.23 |
+| hyper-connections | 3.04 | 3.11 | 3.13 | 3.22 |
+| GDN | 1.21 | 1.19 | 1.19 | 1.24 |
+| QSA select (`k_qsa_select`) | 0.25 | 1.41 | 1.42 | **4.98** |
+| QSA indexer pool + scoring | 0.27 | 0.72 | 0.72 | **2.37** |
+| QSA attention | 0.92 | 1.06 | 1.06 | 0.97 |
+| other, idle gaps | 0.03, 0.00 | 0.04, 0.00 | 0.04, 0.00 | 0.04, 0.00 |
+| GPU span | 26.88 | 28.57 | 28.82 | 34.06 |
+| host gap between steps | 0.76 | 0.74 | 3.39 | 0.76 |
+
+- Everything the weights cost is flat across context (dense 10.0–10.2, MoE
+  6.7–6.9, `lm_head` 4.2–4.3). The whole 7.5 ms growth from 8k to 512k is the
+  QSA indexer: select grows 0.25 → 1.41 → 4.98 ms and scoring 0.27 → 0.72 →
+  2.37 ms, 92% of it. The floor grows only 1.4 ms (the pooled keys).
+- `k_qsa_select` is one 256-thread block per token reading an L2-resident score
+  row (8 / 128 / 512 KiB per layer, five passes), 3.8 ns per group at 512k: one
+  block's throughput limits it, not memory bandwidth. Pool + scoring takes 2.0×
+  (128k) and 1.7× (512k) the time the pooled keys need from DRAM.
+- Real text (the repository's own docs and code) is within 0.6% of the synthetic
+  ids in select and scoring at 128k. The 3.4 ms host gap of the real-text trace
+  is first-touch n-gram page faults on a table that was not fully resident
+  (decode of a new text with the table evicted costs +1.4 ms/token over 256
+  steps: 28.95 against 27.58 ms at 8k); the headline, run with the table warm,
+  is unaffected.
+- With `TENYAK_PDL=0` the span is 28.2 / 30.1 / 35.8 ms: the small kernels
+  stop hiding under the GEMV prefetch (dense +1.5 ms, GDN −0.4, HC +0.5), but
+  select and scoring barely move (`k_qsa_select` 4.98 → 5.30 ms at 512k). Per-kernel rows, PDL-off traces and the 8k
+  real-text run: `tools/prof/decbreak` (`kbreak.py --diff` compares two traces).
+
 **Speculative, one stream, by prompt** (BF16, `schedbench`, 256 tokens, ms/token):
 
 | prompt | plain | MTP k=1 | DFlash2 | DFlash2 vs plain |
@@ -79,8 +133,9 @@ route to mostly different experts.
   slower again.
 - Each 8,192-row chunk takes about 1.5 s: MoE about 450 ms (1.15× its floor),
   dense GEMMs 330 ms, hyper-connections 270 ms, GDN 180 ms, QSA 140 ms.
-- FP8 halves the MoE time, but prefill is mostly BF16 GEMMs, so FP8 prefill
-  matches BF16's.
+- FP8 cuts the MoE GEMM time by about a third (ncu at T = 4096: gate/up 5.84 →
+  3.81 ms, down 3.42 → 2.40 ms), but prefill is mostly BF16 GEMMs, so FP8
+  prefill matches BF16's.
 
 ## Long context
 

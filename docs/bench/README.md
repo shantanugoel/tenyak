@@ -36,6 +36,15 @@ on short prompts, like Qwen4's chat sets.
   low) and inflate speculation. A random-id prompt made MTP look 1.64× faster.
 - **Profiles** use `TENYAK_PROFILE=1 TENYAK_GPUPROF=1`. They sync at stage
   boundaries, so headline numbers are never taken with them on.
+- **Decode by kernel:** `tools/prof/decbreak MODEL LEN` traces one `ctxbench`
+  run with nsys; `tools/prof/kbreak.py` charges each kernel its marginal time per
+  decode step (marginal + idle gaps = the step), by kernel and by bucket, and
+  `--diff A B` compares two traces. Attribution only: nsys inflates the totals.
+- **Profile decode only after graph capture.** While the weight warmer runs no
+  CUDA graph is captured and decode is eager (35.6 ms/step against 27.7 at 8k).
+  Use `ctxbench --warm-first` or pass 2; `kbreak.py` refuses eager steps.
+- **Floors:** `tools/prof/floor.py MODEL` gives the bytes read per decode token
+  from the checkpoint headers, and their time at 235 GB/s.
 - **Regression gate:** `tools/gate perf` compares against
   `bench/baseline.json`. Tolerances: prefill 2.5%, decode 2%, multibench 3%.
 

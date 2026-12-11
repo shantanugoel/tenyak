@@ -289,6 +289,14 @@ fn sliced_promotion() -> bool {
     })
 }
 
+/// Decrements `prefetch_running` however an n-gram readahead thread exits.
+struct PrefetchGuard(Arc<AtomicUsize>);
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Decrements `warm_running` however a promoter thread exits.
 struct WarmGuard(Option<Arc<ModelStore>>);
 impl Drop for WarmGuard {
@@ -419,6 +427,11 @@ pub struct ModelStore {
     include_mtp: bool,
     /// Whether `gather_ngram_row` bypasses the page cache with `O_DIRECT`.
     ngram_direct: AtomicBool,
+    /// Readahead threads of `prefault_ngram_rows_async` still running.  Its
+    /// own `Arc`: a thread counts itself out after it has let go of the store.
+    prefetch_running: Arc<AtomicUsize>,
+    /// Hints dropped because too many were already running.
+    prefetch_dropped: AtomicU64,
 }
 
 /// Per-thread staging for weight promotion: two pinned buffers, each with its
@@ -745,6 +758,8 @@ impl ModelStore {
             imported: None,
             include_mtp: opts.include_mtp,
             ngram_direct: AtomicBool::new(ngram_table::ngram_direct_env()),
+            prefetch_running: Arc::default(),
+            prefetch_dropped: AtomicU64::new(0),
         };
         if store.ngram.is_some() {
             ngram_table::mark_ngram_random(&store.infos, &store.shards);
@@ -1967,7 +1982,7 @@ impl ModelStore {
     }
 
     /// Process exit, or the owner asked the promoters to stop.
-    fn stopping(&self) -> bool {
+    pub(crate) fn stopping(&self) -> bool {
         WARM_STOP.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire)
     }
 
@@ -1978,7 +1993,9 @@ impl ModelStore {
     /// second engine that way and ran out of memory.
     pub fn stop_warmers(&self) {
         self.stop.store(true, Ordering::Release);
-        while self.warm_running.load(Ordering::Acquire) > 0 {
+        while self.warm_running.load(Ordering::Acquire) > 0
+            || self.prefetch_running.load(Ordering::Acquire) > 0
+        {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -2336,7 +2353,48 @@ impl ModelStore {
 
     /// Queue readahead for the pages holding `rows`.
     pub fn prefault_ngram_rows(&self, rows: &[u32]) {
-        ngram_table::prefault_rows(self, rows)
+        ngram_table::advise_rows(self, rows)
+    }
+
+    /// `prefault_ngram_rows` on a thread of its own, so the caller does not
+    /// wait for the requests to be issued.  Never blocks: with two hints
+    /// still running, this one is dropped and counted.  The thread owns a
+    /// reference to the store, and `stop_warmers` waits for it.
+    pub fn prefault_ngram_rows_async(self: &Arc<Self>, rows: Vec<u32>) {
+        if rows.is_empty() || self.ngram.is_none() || self.ngram_direct() || self.stopping() {
+            return;
+        }
+        let running = Arc::clone(&self.prefetch_running);
+        if running.fetch_add(1, Ordering::AcqRel) >= 2 {
+            running.fetch_sub(1, Ordering::AcqRel);
+            self.prefetch_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // `stop_warmers` may have run between the check above and the count
+        if self.stopping() {
+            running.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let store = Arc::clone(self);
+        let guard_count = Arc::clone(&running);
+        let spawned = std::thread::Builder::new()
+            .name("tenyak-ngram".into())
+            .spawn(move || {
+                // declared first, so dropped last: the store reference goes
+                // before the count `stop_warmers` waits on, even on a panic
+                let _guard = PrefetchGuard(guard_count);
+                let store = store;
+                ngram_table::advise_rows(&store, &rows);
+            });
+        if spawned.is_err() {
+            // the closure, and with it the guard, never ran
+            running.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Readahead hints `prefault_ngram_rows_async` has dropped.
+    pub fn ngram_prefetch_dropped(&self) -> u64 {
+        self.prefetch_dropped.load(Ordering::Relaxed)
     }
 
     pub fn total_bytes(&self) -> u64 {

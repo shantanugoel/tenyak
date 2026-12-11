@@ -139,6 +139,7 @@ Video needs `ffmpeg` on `PATH`.
 | `TENYAK_SPEC_MULTI=0` | on | speculate only when one request is decoding |
 | `TENYAK_DECODE_STEPS=N` | 2 | steps of the decoding requests alone between steps that carry prefill rows, while both kinds are live; `0` puts the decoders back into the prefill steps (one token per ~0.4 s step). Higher favours decode over time to first token |
 | `TENYAK_HOLD=0` | on | ignore a running `tenyak-hold` |
+| `TENYAK_TOKCACHE_MB=N` | 64 | `tenyak-serve` keeps the token ids of chat segments already encoded (text plus ids, cleared when full), so a later turn encodes only what is new: ~20 ms → under 1 ms at 64k tokens; `0` turns it off |
 | `TENYAK_DSPARK_FOLD_CACHE=0` | on | don't cache the DSpark drafter's folded head on disk (`$TENYAK_CACHE_DIR`, else `$XDG_CACHE_HOME/tenyak`, else `~/.cache/tenyak`); it saves ~1.3 s of every Inkling start |
 | `TENYAK_LOAD_TRACE=1` | off | print the time of each engine-load stage |
 | `TENYAK_SKIP_MEMGUARD=1` | off | skip the startup check that refuses an Inkling configuration (or a prefix cache) that does not fit `MemAvailable` |
@@ -167,6 +168,7 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_STAGED` | `direct` | weight promotion: `direct` (O_DIRECT → pinned → DMA), `buffered`, `0` (plain memcpy) |
 | `TENYAK_SLICED` | on | `0` promotes stacked expert tensors whole instead of per expert |
 | `TENYAK_NGRAM_THREADS` | 8 | n-gram gather threads |
+| `TENYAK_NGRAM_PREFETCH` | 1 | the scheduler queues readahead for each prompt's next chunk of n-gram rows while the GPU works on this one; `0` turns it off |
 | `TENYAK_NGRAM_MIN_ROWS_PER_THREAD` | 64 | rows per thread before the gather fans out (8 for a table that does not fit in page cache) |
 | `TENYAK_NGRAM_DIRECT=1` | off | O_DIRECT n-gram reads: frees no usable RAM, −6.5% |
 | `TENYAK_CUDA_BLOCK=1` | off | blocking stream sync instead of spin: ~2% slower |
@@ -187,8 +189,12 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_QSA_SELFCHECK=N` | off | indexer selections vs the reference scorer (differing rows get an fp64 exact top-k) |
 | `TENYAK_QSA_TC_SELFCHECK=N` | off | TC attention, compacted vs uncompacted |
 | `TENYAK_QSA_ATTN_SELFCHECK=N` | off | TC attention vs the FMA `k_qsa_attn` |
+| `TENYAK_QSA_SELECT=bsearch` | radix | the 32-pass threshold search the radix top-k select replaced (same groups) |
+| `TENYAK_QSA_SCORE_GPB` | 64 | fewest groups per block in the tensor-core scorer |
+| `TENYAK_QSA_TIMING=1` | off | cudaEvent split of the indexer into pool, score and select; it synchronises, so at decode it needs `TENYAK_GRAPH_MAX_T=0` |
 | `TENYAK_MROPE=0` | on | plain positions for image rows (measures M-RoPE's effect) |
 | `TENYAK_MROPE_POOL=1`, `TENYAK_MROPE_TRACE=1` | off | start the image rotary pool at one row (exercises growth); log where image rows land |
+| `TENYAK_TOKCACHE_CHECK=1` | off | encode every chat segment again and compare with the token cache; a difference logs `token cache MISMATCH` and uses the fresh ids |
 | `TENYAK_GRAMMAR_TRACE=1` | off | log each constrained request's mask counts and times |
 | `TENYAK_RESET_POISON` | off | a slot reset fills KV rows and pooled keys (`1`) or every state buffer (`all`) with NaN; output must not change with `1` |
 | `TENYAK_MAX_LAYERS` | all | run only N layers (forward then returns **empty logits**) |

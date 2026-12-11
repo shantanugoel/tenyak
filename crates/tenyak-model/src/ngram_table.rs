@@ -345,11 +345,16 @@ pub(crate) fn gather_rows(store: &ModelStore, rows: &[u32], dst: &mut [u8]) -> R
     }
 }
 
-pub(crate) fn prefault_rows(store: &ModelStore, rows: &[u32]) {
+/// Queue readahead (`madvise(WILLNEED)`) for the pages holding `rows`, and
+/// return once the requests are issued.  A hint only: rows out of range are
+/// skipped, and an `O_DIRECT` table, whose gathers never read the page cache,
+/// is left alone.
+pub(crate) fn advise_rows(store: &ModelStore, rows: &[u32]) {
     let Some(t) = store.ngram.as_ref() else { return };
+    if store.ngram_direct() {
+        return;
+    }
     let ps = page_size();
-    let threads = ngram_gather_threads().min(rows.len() / 256).max(1);
-    let per = rows.len().div_ceil(threads);
     let shard_base: Vec<usize> = t
         .tensor_ids
         .iter()
@@ -358,20 +363,44 @@ pub(crate) fn prefault_rows(store: &ModelStore, rows: &[u32]) {
             store.shards[i.shard].mmap.as_ptr() as usize + i.offset
         })
         .collect();
+    // every page each row touches (a row can straddle two), each page once
+    let mut pages: Vec<usize> = Vec::with_capacity(rows.len());
+    for &r in rows {
+        let row = r as usize;
+        if row >= t.total_rows {
+            continue;
+        }
+        let at = shard_base[row / t.rows_per_shard] + (row % t.rows_per_shard) * t.src_row_bytes;
+        let mut page = at & !(ps - 1);
+        while page < at + t.src_row_bytes {
+            pages.push(page);
+            page += ps;
+        }
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    // neighbouring pages in one call
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for page in pages {
+        match ranges.last_mut() {
+            Some((start, len)) if *start + *len == page => *len += ps,
+            _ => ranges.push((page, ps)),
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    let threads = ngram_gather_threads().min(ranges.len() / 256).max(1);
     std::thread::scope(|scope| {
-        for chunk in rows.chunks(per) {
-            let shard_base = &shard_base;
+        for chunk in ranges.chunks(ranges.len().div_ceil(threads)) {
             scope.spawn(move || {
-                for &r in chunk {
-                    let row = r as usize;
-                    if row >= t.total_rows {
-                        continue;
+                for &(start, len) in chunk {
+                    if store.stopping() {
+                        break;
                     }
-                    let at = shard_base[row / t.rows_per_shard]
-                        + (row % t.rows_per_shard) * t.src_row_bytes;
-                    let start = at & !(ps - 1);
+                    // SAFETY: a hint on pages of a mapping `store` keeps alive.
                     unsafe {
-                        libc::madvise(start as *mut c_void, ps, libc::MADV_WILLNEED);
+                        libc::madvise(start as *mut c_void, len, libc::MADV_WILLNEED);
                     }
                 }
             });

@@ -11,6 +11,10 @@
 //! ./target/release/ctxbench models/qwen4-35b-a3b --slots 2 --len 524288 --chunk 2048
 //! ./target/release/ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident
 //! ```
+//!
+//! `--warm-first` makes every weight resident before the first prefill chunk.
+//! Without it pass 1 decodes while the background warmer is still running, so
+//! no CUDA graphs are captured: profile decode only with it (or in pass 2).
 
 use std::path::Path;
 use std::time::Instant;
@@ -33,7 +37,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: ctxbench <model-dir> [--slots N] [--len N] [--chunk N] [--decode N] [--repeat N]"
+            "usage: ctxbench <model-dir> [--slots N] [--len N] [--chunk N] [--decode N] [--repeat N] \
+             [--prompt FILE] [--warm-first] [--wait-resident]"
         );
         std::process::exit(2);
     }
@@ -60,6 +65,29 @@ fn main() {
         gib(engine.state_device_bytes()),
         gib(engine.ws_device_bytes()),
     );
+
+    if args.iter().any(|a| a == "--warm-first") {
+        let store = engine.store();
+        // Experts otherwise wait for the first forward to return.
+        store.release_expert_warmer();
+        let t = Instant::now();
+        // not warming yet not resident: nothing will make it so (give a
+        // promoter finishing right now a moment to publish)
+        let mut stalled: Option<Instant> = None;
+        while store.warming() || !store.all_resident() {
+            stalled = if store.warming() { None } else { stalled.or(Some(Instant::now())) };
+            if t.elapsed().as_secs() > 300 || stalled.is_some_and(|s| s.elapsed().as_secs() >= 2) {
+                eprintln!("--warm-first: not resident after 300 s (TENYAK_WARM=0, or the warm budget halted?)");
+                std::process::exit(2);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!(
+            "warm-first: all weights resident ({:.1} GiB) after {:.2} s",
+            gib(store.resident_bytes() as usize),
+            t.elapsed().as_secs_f64()
+        );
+    }
 
     // `--prompt FILE` (saved ids, a `.json` chat request or `.txt` text) feeds real text, cycled if
     // shorter than the context and offset per slot; otherwise a deterministic

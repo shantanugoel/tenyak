@@ -27,9 +27,11 @@ pub mod bpe;
 pub mod chat;
 pub mod error;
 pub mod json;
+mod segcache;
 pub mod vocab;
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub use bpe::{CoreBpe, O200K_PAT_STR, PAT_STR};
 pub use chat::{
@@ -37,6 +39,7 @@ pub use chat::{
     Segment, IGNORE_INDEX,
 };
 pub use error::{Result, TokenizerError};
+use segcache::SegmentCache;
 
 use vocab::MESSAGE_MODEL;
 
@@ -47,6 +50,7 @@ pub struct Tokenizer {
     bos_id: Option<u32>,
     eos_id: Option<u32>,
     pad_id: Option<u32>,
+    seg_cache: Option<SegmentCache>,
 }
 
 impl Tokenizer {
@@ -73,7 +77,22 @@ impl Tokenizer {
             pad_id: lookup(loaded.pad_tok),
             chat_format,
             bpe,
+            seg_cache: None,
         })
+    }
+
+    /// Keep the ids of chat segments, up to `cap_bytes` of text and ids, so a
+    /// conversation that grows by a turn only encodes what is new.  The ids
+    /// are the same with and without it; `0` leaves it off.  For a server:
+    /// one-shot users have nothing to hit.
+    pub fn with_segment_cache(mut self, cap_bytes: usize) -> Self {
+        self.seg_cache = (cap_bytes > 0).then(|| SegmentCache::new(cap_bytes));
+        self
+    }
+
+    /// `(hits, misses)` of the segment cache, if there is one.
+    pub fn segment_cache_stats(&self) -> Option<(u64, u64)> {
+        self.seg_cache.as_ref().map(SegmentCache::stats)
     }
 
     /// The chat template / response parsing format detected for this tokenizer.
@@ -139,7 +158,7 @@ impl Tokenizer {
         let mut ids = Vec::new();
         let mut points = Vec::new();
         let mut in_system = true;
-        for segment in &segments {
+        self.for_each_segment_ids(&segments, |segment, segment_ids| {
             let is_role_start = segment.tag.ends_with("/role")
                 && match self.chat_format {
                     ChatFormat::Qwen4 => segment.text.starts_with(vocab::IM_START),
@@ -155,8 +174,8 @@ impl Tokenizer {
                     in_system = false;
                 }
             }
-            ids.extend(self.tokenize_segment(&segment.text, segment.allow_special));
-        }
+            ids.extend_from_slice(segment_ids);
+        });
         Ok((ids, points))
     }
 
@@ -181,10 +200,39 @@ impl Tokenizer {
     /// Tokenize a list of segments.
     pub fn segments_to_tokens(&self, segments: &[Segment]) -> Vec<u32> {
         let mut ids = Vec::new();
-        for segment in segments {
-            ids.extend(self.tokenize_segment(&segment.text, segment.allow_special));
-        }
+        self.for_each_segment_ids(segments, |_, segment_ids| ids.extend_from_slice(segment_ids));
         ids
+    }
+
+    /// Call `f` with every segment and its ids, in order.
+    fn for_each_segment_ids(&self, segments: &[Segment], mut f: impl FnMut(&Segment, &[u32])) {
+        let Some(cache) = &self.seg_cache else {
+            for segment in segments {
+                f(segment, &self.tokenize_segment(&segment.text, segment.allow_special));
+            }
+            return;
+        };
+        let held = cache.encode(segments, |text, special| self.tokenize_segment(text, special));
+        // `TENYAK_TOKCACHE_CHECK=1`: encode everything again and compare.
+        static CHECK: OnceLock<bool> = OnceLock::new();
+        let check = *CHECK.get_or_init(|| {
+            std::env::var("TENYAK_TOKCACHE_CHECK").is_ok_and(|v| v == "1")
+        });
+        for (i, (segment, ids)) in segments.iter().zip(&held).enumerate() {
+            if check {
+                let fresh = self.tokenize_segment(&segment.text, segment.allow_special);
+                if fresh[..] != ids[..] {
+                    eprintln!(
+                        "[tenyak] token cache MISMATCH in segment {i} ({}, {} bytes): using the fresh ids",
+                        segment.tag,
+                        segment.text.len()
+                    );
+                    f(segment, &fresh);
+                    continue;
+                }
+            }
+            f(segment, ids);
+        }
     }
 
     /// Render a conversation and produce `(ids, labels)` for training.

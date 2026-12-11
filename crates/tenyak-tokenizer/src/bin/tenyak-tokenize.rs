@@ -7,14 +7,20 @@
 //! tenyak-tokenize render  --model-dir DIR --chat FILE.json
 //! tenyak-tokenize parse   --model-dir DIR ID [ID ...]
 //! tenyak-tokenize info    --model-dir DIR
+//! tenyak-tokenize chat-bench --model-dir DIR --chat FILE.json [--repeat N] [--cached]
 //! ```
 //!
 //! `encode`, `chat` and `parse` print JSON on stdout; `decode` and `render`
-//! print the raw text.
+//! print the raw text. `chat-bench` times what a server does to a chat request
+//! before the first token: parse, render, encode, and the cost per turn as the
+//! conversation grows.  `--cached` also replays the turns through a tokenizer
+//! with the server's segment cache and fails if any prompt differs.
 
+use std::hint::black_box;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use serde_json::{json, Value};
 use tenyak_tokenizer::{ChatOptions, Message, Tokenizer};
@@ -30,6 +36,7 @@ USAGE:
   tenyak-tokenize render  --model-dir DIR --chat FILE.json
   tenyak-tokenize parse   --model-dir DIR ID [ID ...]
   tenyak-tokenize info    --model-dir DIR
+  tenyak-tokenize chat-bench --model-dir DIR --chat FILE.json [--repeat N] [--cached]
 
 OPTIONS:
   --model-dir DIR   Directory holding tiktoken.model (default: refdata/tokenizer-ref)
@@ -37,6 +44,8 @@ OPTIONS:
   --input FILE      JSON array of strings (encode-batch)
   --ordinary        Encode without recognising control tokens
   --ids-only        Print ids as a plain space separated list
+  --repeat N        chat-bench: median of N runs after one warm-up (default 7)
+  --cached          chat-bench: also replay the turns with the segment cache
 ";
 
 fn main() -> ExitCode {
@@ -57,6 +66,8 @@ struct Args {
     ordinary: bool,
     ids_only: bool,
     positional: Vec<String>,
+    repeat: usize,
+    cached: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -67,6 +78,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         ordinary: false,
         ids_only: false,
         positional: Vec::new(),
+        repeat: 7,
+        cached: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -86,6 +99,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 let v = args.get(i).ok_or("--input needs a value")?;
                 out.input = Some(v.clone());
             }
+            "--repeat" => {
+                i += 1;
+                let v = args.get(i).ok_or("--repeat needs a value")?;
+                out.repeat = v.parse().map_err(|e| format!("--repeat {v}: {e}"))?;
+            }
+            "--cached" => out.cached = true,
             "--ordinary" => out.ordinary = true,
             "--ids-only" => out.ids_only = true,
             "-h" | "--help" => {
@@ -146,14 +165,15 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", tokenizer.decode(&ids));
         }
         "chat" => {
-            let (messages, opts) = load_chat(&parsed.chat)?;
+            let (_, messages, opts) = load_chat(&parsed.chat)?;
             let ids = tokenizer
                 .apply_chat_template(&messages, &opts)
                 .map_err(|e| e.to_string())?;
             emit_ids(&ids, parsed.ids_only);
         }
+        "chat-bench" => chat_bench(&tokenizer, &parsed)?,
         "render" => {
-            let (messages, opts) = load_chat(&parsed.chat)?;
+            let (_, messages, opts) = load_chat(&parsed.chat)?;
             let text = tokenizer
                 .render_chat_string(&messages, &opts)
                 .map_err(|e| e.to_string())?;
@@ -221,8 +241,106 @@ fn parse_ids(values: &[String]) -> Result<Vec<u32>, String> {
         .collect()
 }
 
+/// Median wall time of `n` calls of `f` in ms, after one untimed call.
+fn median_ms<T>(n: usize, mut f: impl FnMut() -> T) -> f64 {
+    black_box(f());
+    let mut ms: Vec<f64> = (0..n.max(1))
+        .map(|_| {
+            let t = Instant::now();
+            black_box(f());
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    ms.sort_by(f64::total_cmp);
+    ms[ms.len() / 2]
+}
+
+/// The message counts of the requests a multi-turn client sends: every prefix
+/// of the conversation that ends at a user message.
+fn turn_prefixes(messages: &[Message]) -> Vec<usize> {
+    (1..=messages.len())
+        .filter(|&n| messages[n - 1].role == "user")
+        .collect()
+}
+
+fn chat_bench(tokenizer: &Tokenizer, args: &Args) -> Result<(), String> {
+    let path = args.chat.as_deref().ok_or("--chat FILE is required")?;
+    let (raw, messages, opts) = load_chat(&args.chat)?;
+    let n = args.repeat;
+    let segments = tokenizer
+        .render_segments(&messages, &opts)
+        .map_err(|e| e.to_string())?;
+    let (ids, _) = tokenizer
+        .apply_chat_template_with_boundaries(&messages, &opts)
+        .map_err(|e| e.to_string())?;
+
+    let parse = median_ms(n, || {
+        let value: Value = serde_json::from_str(&raw).expect("parsed once already");
+        tenyak_tokenizer::chat_request_from_json(&value).expect("parsed once already")
+    });
+    let render = median_ms(n, || tokenizer.render_segments(&messages, &opts));
+    let encode = median_ms(n, || tokenizer.segments_to_tokens(&segments));
+    let total = median_ms(n, || {
+        tokenizer.apply_chat_template_with_boundaries(&messages, &opts)
+    });
+    println!(
+        "{path}: {} tokens, {} segments, {} bytes of JSON",
+        ids.len(),
+        segments.len(),
+        raw.len()
+    );
+    println!("parse {parse:.3} ms  render {render:.3} ms  encode {encode:.3} ms  total {total:.3} ms");
+
+    // The server's cache at its default size, carried from turn to turn.
+    let cached = if args.cached {
+        let tok = Tokenizer::load(&args.model_dir).map_err(|e| e.to_string())?;
+        Some(tok.with_segment_cache(64 << 20))
+    } else {
+        None
+    };
+    let mut mismatches = 0;
+    for (k, &len) in turn_prefixes(&messages).iter().enumerate() {
+        let prefix = &messages[..len];
+        let want = tokenizer
+            .apply_chat_template_with_boundaries(prefix, &opts)
+            .map_err(|e| e.to_string())?;
+        let uncached = median_ms(n, || {
+            tokenizer.apply_chat_template_with_boundaries(prefix, &opts)
+        });
+        let mut row = format!(
+            "turn {:>3}  {:>7} tokens  uncached {uncached:8.3} ms",
+            k + 1,
+            want.0.len()
+        );
+        if let Some(tok) = &cached {
+            // One timed call: a repeat would hit what the first one stored.
+            let (hits, misses) = tok.segment_cache_stats().expect("cache on");
+            let t = Instant::now();
+            let got = tok
+                .apply_chat_template_with_boundaries(prefix, &opts)
+                .map_err(|e| e.to_string())?;
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let after = tok.segment_cache_stats().expect("cache on");
+            row += &format!(
+                "  cached {ms:8.3} ms  hits {} misses {}",
+                after.0 - hits,
+                after.1 - misses
+            );
+            if got != want {
+                row += "  MISMATCH";
+                mismatches += 1;
+            }
+        }
+        println!("{row}");
+    }
+    if mismatches > 0 {
+        return Err(format!("{mismatches} turns differ with the segment cache"));
+    }
+    Ok(())
+}
+
 /// Read the chat JSON: `{"messages": [...], "tools": [...], ...}`.
-fn load_chat(path: &Option<String>) -> Result<(Vec<Message>, ChatOptions), String> {
+fn load_chat(path: &Option<String>) -> Result<(String, Vec<Message>, ChatOptions), String> {
     let Some(path) = path else {
         return Err("--chat FILE is required".to_string());
     };
@@ -235,5 +353,7 @@ fn load_chat(path: &Option<String>) -> Result<(Vec<Message>, ChatOptions), Strin
         raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     }
     let value: Value = serde_json::from_str(&raw).map_err(|e| format!("{path}: {e}"))?;
-    tenyak_tokenizer::chat_request_from_json(&value).map_err(|e| format!("{path}: {e}"))
+    let (messages, opts) =
+        tenyak_tokenizer::chat_request_from_json(&value).map_err(|e| format!("{path}: {e}"))?;
+    Ok((raw, messages, opts))
 }
