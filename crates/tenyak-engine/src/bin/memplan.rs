@@ -423,23 +423,34 @@ fn main() {
     );
 
     // weights, if the store can be opened (all shards present)
-    let (weight_bytes, ngram_bytes, ngram_row_bytes) =
+    let (weight_bytes, ngram_bytes, ngram_row_bytes, coded_bytes) =
         match ModelStore::open_with_options(model_dir, tenyak_model::StoreOptions { include_mtp: mtp_wanted }) {
             Ok(s) => {
                 let row = s.ngram.as_ref().map(|t| t.row_bytes as u64);
-                (s.warmable_bytes(), s.ngram_bytes(), row)
+                let (warmable, ngram) = (s.warmable_bytes(), s.ngram_bytes());
+                // the coded copy of the decode weights (#60) is a second resident slab, planned from shapes
+                let store = std::sync::Arc::new(s);
+                let coded = match tenyak_engine::weights::Weights::resolve(store.clone(), tc) {
+                    Ok(w) => tenyak_engine::coded::CodedState::new(&w, &store, tenyak_engine::coded::coded_mode()).planned_bytes() as u64,
+                    Err(_) => 0,
+                };
+                (warmable, ngram, row, coded)
             }
             Err(e) => {
                 println!("(weights not fully present: {e})");
-                (0, 0, None)
+                (0, 0, None, 0)
             }
         };
+    let weight_raw_bytes = weight_bytes;
+    // everything below budgets `weight_bytes` as resident: the coded slab is resident too
+    let weight_bytes = weight_bytes + coded_bytes;
     if weight_bytes > 0 {
         println!(
-            "weights: {:.1} GiB resident (experts + dense), n-gram table {:.1} GiB streamed, total params {:.2}B",
+            "weights: {:.1} GiB resident (experts + dense{}), n-gram table {:.1} GiB streamed, total params {:.2}B",
             gib(weight_bytes),
+            if coded_bytes > 0 { format!(", of which {:.2} GiB the coded decode copy, TENYAK_CODED=0 to drop it", gib(coded_bytes)) } else { String::new() },
             gib(ngram_bytes),
-            (weight_bytes + ngram_bytes) as f64 / 2.0 / 1e9
+            (weight_raw_bytes + ngram_bytes) as f64 / 2.0 / 1e9
         );
     }
 

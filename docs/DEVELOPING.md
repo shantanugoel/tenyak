@@ -90,6 +90,11 @@ inherit (`ln -sfn <main checkout>/models models`, same for `tmp`), and never
   table is never copied, only streamed from the mmap through the page cache.
   The FP8 checkpoint is 54.6 GiB on disk, **37.0 GiB resident**, with a
   19.07 GiB n-gram table.
+* On top of that the coded decode copy of the dense weights (`TENYAK_CODED`,
+  default on) is **2.80 GiB** on both checkpoints, taken out of the expert warm
+  budget and allocated once after the first forward when the weights are
+  resident; `memplan` counts it (`TENYAK_CODED=0` drops it). A benchmark that
+  times decode calls `Engine::wait_coded()` first (`ctxbench` does).
 * **Two processes cannot both load the BF16 checkpoint**, and any timing taken
   while another process is on the GPU is worthless.
 
