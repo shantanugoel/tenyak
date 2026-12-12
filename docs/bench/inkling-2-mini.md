@@ -17,7 +17,7 @@ under `tools/gpu --exclusive`. Method and hardware: [README](README.md).
 | resident weights | 18.8 GiB |
 | 1 stream, short prompt: plain / DSpark MTP | 31.5 / **42.0** tok/s (through `tenyak-serve`: 44.6–46.8) |
 | 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |
-| plain decode at 8k / 64k | **32.4 / 25.2** tok/s at `0fe882a` (30.85 / 39.7 ms; 128k not re-measured: 18.3 tok/s at `c08b105`) |
+| plain decode at 8k / 64k | **32.4 / 25.2** tok/s at `0fe882a` (30.83 / 39.6 ms; 128k not re-measured: 18.3 tok/s at `c08b105`) |
 | prefill at 8k / 64k / 128k | 3,203 / 2,597 / 2,100 tok/s (were 3,238 / 2,396 / 1,755) |
 | next-turn TTFT, cached, 10k / 38k / 69k history | **0.30 / 0.35 / 0.47 s** (cold: 3.6 / 14.0 / 29.6 s) |
 | boot: cold, every weight on the device / warm first token | 2.9 s / **0.94 s** (were 5.2–5.4 s / 2.3–3.3 s) |
@@ -104,7 +104,7 @@ it attends over: 6 MB at 32 tokens, 436 MB at 8k (167.8 MB sliding window,
 
 | context | 32 tokens before | 32 tokens after | 8k before | 8k after |
 |---|---:|---:|---:|---:|
-| ms/token | 34.05 | **29.28** | 35.80 | **30.85** |
+| ms/token | 34.00 | **29.26** | 35.77 | **30.83** |
 | floor (weights + KV) | 23.40 | 23.40 | 25.23 | 25.23 |
 | ratio | 1.46× | **1.25×** | 1.42× | **1.22×** |
 
@@ -141,11 +141,11 @@ Two changes made the difference (each measured alone with `ctxbench`, base and n
   0.96, and ~20 small kernels. PDL hides part of each.
 - The KV is not where the gap is: from 32 tokens to 8k the step grows 1.6 ms
   and the floor 1.8 ms (`k_attn_decode_gqa` 15 → 51 µs a call). An FP8 KV cache can
-  take at most half of that: 0.9 ms at 8k (30.85 → 30.47 measured). At 128k the KV floor is 19.0 ms of
-  the 54.6 ms step (measured before #66), so it can pay there (up to ~9.5 ms). 64k now decodes in 39.7 ms.
+  take at most half of that: 0.9 ms at 8k (30.83 → 30.44 measured). At 128k the KV floor is 19.0 ms of
+  the 54.6 ms step (measured before #66), so it can pay there (up to ~9.5 ms). 64k now decodes in 39.6 ms.
 - Issue #66 estimated 22.6 ms; it left out the expert block scales and the
   four MXFP8 layers (8-bit weights), which put the weight floor at 23.4 ms.
-- Follow-ups from this breakdown (issues filed from `followups.md`): coded dense weights for Inkling (the dense
+- Follow-ups from this breakdown (filed as issues): coded dense weights for Inkling (the dense
   2.73 GB and `lm_head` already stream at 231–235 GB/s, so only fewer bytes help), the message-gate chain, the
   residual in the decode expert kernels, and the short-context attention fixed cost.
 

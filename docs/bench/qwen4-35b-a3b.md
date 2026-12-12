@@ -62,7 +62,7 @@ weights): coded/raw time at M = 1 is 0.74 on `lm_head` (3.23 vs 4.35 ms), 0.76-0
 
 FP8 reads 5.64 GB/token (trunk 3.62, routed experts 1.01, `lm_head` 1.02) if every dense matrix is
 streamed as stored: a **24.0 ms floor** at 235 GB/s. With the coded copy the dense matrices a decode token reads
-come to 3,550 MB raw but **2,694 MB read** (0.7587×: 111 matrices, the two raw-flagged blocks counted at 2,048 B;
+come to 3,550 MB raw but **2,694 MB read** (0.7587×: 111 non-MTP matrices coded, two matrices kept raw, each raw-flagged block counted at 1,552 + 2,048 B;
 the MTP head's two matrices are not read by plain decode and are left out), so what the hardware has to move is
 4.78 GB, a **20.4 ms floor**. `tools/prof/floor.py MODEL --coded-log CTXBENCH.log` prints both from the engine's
 `[coded] ... raw_replaced_bytes= coded_read_bytes=` line.
