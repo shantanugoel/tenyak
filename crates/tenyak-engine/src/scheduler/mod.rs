@@ -846,6 +846,12 @@ impl Scheduler {
                     }
                     let first_image = tokens.iter().position(|&t| self.engine.is_vision_placeholder(t)).unwrap_or(tokens.len());
                     cuts.extend(pc.cache_points(&tokens, a.cached, first_image, &p.cache_points).into_iter().map(|(c, k)| (c, Some(k))));
+                    // a placeholder in the prompt ends every match (`resume_limit`),
+                    // so nothing past it can be hit: no reply snapshot is owed
+                    // (a text-only prompt can hold a literal `<|image_pad|>` id)
+                    if first_image < tokens.len() {
+                        pc.reply_stop(a.slot);
+                    }
                     let (slot, r) = (a.slot, a.cached);
                     if pc.recording() {
                         calls = a.splits.clone();
