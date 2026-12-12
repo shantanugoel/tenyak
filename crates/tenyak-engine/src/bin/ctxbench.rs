@@ -187,6 +187,13 @@ fn main() {
                 next.push(best.0 as u32);
             }
         }
+        // the lossless coded copy of the decode weights packs on a side stream after the first
+        // forward: wait for it, so the decode below is never a raw/coded mix (#60)
+        let t_coded = Instant::now();
+        engine.wait_coded().expect("coded weights");
+        if let Some((n, ready_s)) = engine.coded_info() {
+            println!("coded weights: {n} matrices, ready {ready_s:.3} s after the first forward ({:.3} s waited)", t_coded.elapsed().as_secs_f64());
+        }
         let t_dec = Instant::now();
         if let Some(p) = engine.profile() {
             p.reset();

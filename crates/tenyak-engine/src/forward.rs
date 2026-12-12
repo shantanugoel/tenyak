@@ -888,6 +888,24 @@ impl Engine {
         }
     }
 
+    /// Block until the lossless coded copy of the decode weights is packed (or coding is off for this
+    /// run): a benchmark calls this before the timed decode so it never measures a raw/coded mix.
+    /// A no-op for a model without one.
+    pub fn wait_coded(&mut self) -> Result<(), String> {
+        match &mut self.runner {
+            ModelRunner::Qwen4(q) => q.coded.wait(&self.rt.store),
+            ModelRunner::Inkling2(_) => Ok(()),
+        }
+    }
+
+    /// `(coded matrices, seconds until ready)` once the coded copy is packed.
+    pub fn coded_info(&self) -> Option<(usize, f64)> {
+        match &self.runner {
+            ModelRunner::Qwen4(q) if q.coded.ready() => Some((q.coded.len(), q.coded.ready_after_s.unwrap_or(0.0))),
+            _ => None,
+        }
+    }
+
     /// Greedy next token.
     pub fn greedy(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, String> {
         let logits = self.forward(slot, tokens)?;
@@ -909,6 +927,23 @@ impl Engine {
 }
 
 impl Qwen4Runner {
+    /// `C[m,n] = A[m,k] * W[n,k]^T` for the weight tensor `id` (raw device copy `raw`): through its
+    /// lossless coded copy when it has one and the call is a decode-sized GEMM, bit-identically
+    /// through the raw copy otherwise (`TENYAK_CODED`).
+    pub(crate) fn gemm_w(
+        &self,
+        rt: &Runtime,
+        a: *const c_void,
+        id: usize,
+        raw: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), i32> {
+        rt.lt.gemm_w(&rt.stream, a, self.coded.w(id, raw), c, m, n, k)
+    }
+
     fn prefetch_ngram(&self, rt: &Runtime, slot: usize, tokens: &[u32]) {
         let Some(layer) = (0..self.cfg.num_hidden_layers)
             .find(|&l| self.cfg.ple_index_for_layer(l).is_some())
@@ -1280,6 +1315,7 @@ impl Qwen4Runner {
                 && rt.graph_seen.get(&key).copied().unwrap_or(0) >= 1
                 && !rt.store.warming()
                 && rt.store.all_resident()
+                && self.coded.settled()
             {
                 rt.stream.begin_capture().map_err(|e| format!("graph begin: {e}"))?;
                 let r = self.device_pass(rt, tokens, images, &groups, t, nrows);
@@ -1333,6 +1369,7 @@ impl Qwen4Runner {
         }
         rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
         rt.store.release_expert_warmer();
+        self.coded.advance(&rt.store);
 
         // ---- host-side bookkeeping -------------------------------------
         for g in &groups {
@@ -1531,17 +1568,17 @@ impl Qwen4Runner {
         .map_err(|e| format!("logits gather: {e}"))?;
         rt.gmark(Stage::Other);
         let head = rt.store.device_ptr(self.w.lm_head)?;
-        rt.lt
-            .gemm_bf16_raw(
-                &rt.stream,
-                self.ws.logits_in.as_ptr() as *const c_void,
-                head as *const c_void,
-                self.ws.logits.as_ptr(),
-                nrows,
-                vocab,
-                h,
-            )
-            .map_err(|e| format!("lm_head: {e}"))?;
+        self.gemm_w(
+            rt,
+            self.ws.logits_in.as_ptr() as *const c_void,
+            self.w.lm_head,
+            head as *const c_void,
+            self.ws.logits.as_ptr(),
+            nrows,
+            vocab,
+            h,
+        )
+        .map_err(|e| format!("lm_head: {e}"))?;
         rt.gmark(Stage::LmHead);
         Ok(false)
     }
@@ -1650,11 +1687,9 @@ impl Qwen4Runner {
         let w_conv = rt.store.device_ptr(ple.conv)?;
         let s = &rt.stream;
 
-        rt.lt
-            .gemm_bf16_raw(s, emb, w_key as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, pe)
+        self.gemm_w(rt, emb, ple.key_proj, w_key as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, pe)
             .map_err(|e| format!("ple key: {e}"))?;
-        rt.lt
-            .gemm_bf16_raw(s, emb, w_val as *const c_void, self.ws.ple_val.as_ptr(), t, h, pe)
+        self.gemm_w(rt, emb, ple.value_proj, w_val as *const c_void, self.ws.ple_val.as_ptr(), t, h, pe)
             .map_err(|e| format!("ple value: {e}"))?;
         ops::rmsnorm_grouped(s, self.ws.ple_key.as_ptr() as *const c_void, w_nk as *const c_void, self.ws.ple_key.as_ptr(), t, hdim, h, cfg.rms_norm_eps)
             .map_err(|e| format!("ple norm_key: {e}"))?;
@@ -1712,9 +1747,9 @@ impl Qwen4Runner {
         let wnorm = rt.store.device_ptr(gdn.norm)?;
         let wout = rt.store.device_ptr(gdn.out_proj)?;
 
-        rt.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wqkv as *const c_void, self.ws.qkv.as_ptr(), t, conv_dim, h)
+        self.gemm_w(rt, self.ws.mixed.as_ptr() as *const c_void, gdn.in_proj_qkv, wqkv as *const c_void, self.ws.qkv.as_ptr(), t, conv_dim, h)
             .map_err(|e| format!("qkv: {e}"))?;
-        rt.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wz as *const c_void, self.ws.z.as_ptr(), t, val_dim, h)
+        self.gemm_w(rt, self.ws.mixed.as_ptr() as *const c_void, gdn.in_proj_z, wz as *const c_void, self.ws.z.as_ptr(), t, val_dim, h)
             .map_err(|e| format!("z: {e}"))?;
         rt.lt.gemm_bf16_raw(s, self.ws.mixed.as_ptr() as *const c_void, wb as *const c_void, self.ws.b.as_ptr(), t, hv, h)
             .map_err(|e| format!("b: {e}"))?;
@@ -1835,8 +1870,7 @@ impl Qwen4Runner {
         .map_err(|e| format!("gdn norm: {e}"))?;
         rt.cap(&format!("deltanet.{l}.norm_out"), self.ws.core.as_ptr(), t * val_dim);
 
-        rt.lt
-            .gemm_bf16_raw(s, self.ws.core.as_ptr() as *const c_void, wout as *const c_void, self.ws.block_out.as_ptr(), t, h, val_dim)
+        self.gemm_w(rt, self.ws.core.as_ptr() as *const c_void, gdn.out_proj, wout as *const c_void, self.ws.block_out.as_ptr(), t, h, val_dim)
             .map_err(|e| format!("gdn out: {e}"))?;
         rt.cap(&format!("deltanet.{l}.out"), self.ws.block_out.as_ptr(), t * h);
         Ok(())
@@ -1877,7 +1911,7 @@ impl Qwen4Runner {
         let wiq = rt.store.device_ptr(qsa.index_q_norm)?;
         let wik = rt.store.device_ptr(qsa.index_k_norm)?;
 
-        rt.lt.gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wq as *const c_void, ws.q.as_ptr(), t, nh * hd * 2, h)
+        self.gemm_w(rt, ws.mixed.as_ptr() as *const c_void, qsa.q_proj, wq as *const c_void, ws.q.as_ptr(), t, nh * hd * 2, h)
             .map_err(|e| format!("q_proj: {e}"))?;
         rt.lt.gemm_bf16_raw(s, ws.mixed.as_ptr() as *const c_void, wk as *const c_void, ws.k.as_ptr(), t, nkv * hd, h)
             .map_err(|e| format!("k_proj: {e}"))?;
@@ -1993,8 +2027,7 @@ impl Qwen4Runner {
             rt.cap(&format!("qsa.{tag}.values"), slot_off(st.kv_v), per_slot);
         }
 
-        rt.lt
-            .gemm_bf16_raw(s, ws.attn.as_ptr() as *const c_void, wo as *const c_void, ws.block_out.as_ptr(), t, h, nh * hd)
+        self.gemm_w(rt, ws.attn.as_ptr() as *const c_void, qsa.o_proj, wo as *const c_void, ws.block_out.as_ptr(), t, h, nh * hd)
             .map_err(|e| format!("o_proj: {e}"))?;
         Ok(())
     }

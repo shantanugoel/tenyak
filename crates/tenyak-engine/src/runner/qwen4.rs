@@ -49,6 +49,8 @@ pub struct Qwen4Runner {
     pub(crate) inject_mtp_dir: Option<String>,
     /// Active speculative drafter (`None`, MTP head, or DFlash2).
     pub drafter: Drafter,
+    /// Lossless 12-bit coded copies of the decode weights (`TENYAK_CODED`).
+    pub(crate) coded: crate::coded::CodedState,
     /// M-RoPE: each slot's image spans, in row order.
     pub(crate) mrope_spans: Vec<Vec<MropeSpan>>,
     /// First row of the rotary table's image region; 0 until `enable_vision`.
@@ -96,6 +98,8 @@ impl Qwen4Runner {
         let video_token_id = model_cfg.video_token_id;
 
         let w = Weights::resolve(store.clone(), &cfg)?;
+        // the coded copy of the decode weights (#60): planned from shapes alone, packed after the first forward
+        let coded = crate::coded::CodedState::new(&w, store, crate::coded::coded_mode());
         let max_len = if kv_cache.is_some() {
             StatePool::paged_layout(&cfg, max_len).0
         } else {
@@ -112,7 +116,11 @@ impl Qwen4Runner {
         // and workspace already claimed.
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
-            let claimed = state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + margin;
+            let claimed = state.device_bytes()
+                + kv_cache.unwrap_or(0)
+                + ws.device_bytes()
+                + margin
+                + coded.planned_bytes();
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);
             if budget < store.warmable_bytes() {
@@ -242,6 +250,7 @@ impl Qwen4Runner {
             inject_router_dir: std::env::var("TENYAK_ROUTER_DIR").ok(),
             inject_mtp_dir: None,
             drafter,
+            coded,
             mrope_spans: vec![Vec::new(); slots],
             img_rope_base: 0,
             img_rope_cap: 0,
