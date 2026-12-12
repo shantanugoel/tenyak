@@ -42,14 +42,35 @@ pub(crate) fn inkling2_kv_dtype_ok(kv_dtype: KvDtype) -> Result<(), String> {
     }
 }
 
+/// Rows up to which the expert GEMMs use the GEMV-style decode kernels (`k_moed_*`) instead
+/// of the tensor-core GEMM.  They read the packed experts once per row-group and are
+/// memory-bound at decode, where the GEMM's 36 x 129 grid has only 288 live blocks (#66).
+/// Default 16 = `SPEC_MAX_ROWS`: every plain decode and every speculative verify batch takes
+/// the same kernel, which is what keeps speculation bit-identical to plain decode.
+/// `TENYAK_INKLING_MOED_MAX_T=0` restores the tensor-core path; values of 1..15 are refused
+/// by `moed_max_t_check` (they would send a plain row and a verify row to different kernels).
+const MOED_DEFAULT_MAX_T: usize = 16;
+
 fn moed_max_t() -> usize {
     static MAX_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX_T.get_or_init(|| {
         std::env::var("TENYAK_INKLING_MOED_MAX_T")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
+            .unwrap_or(MOED_DEFAULT_MAX_T)
     })
+}
+
+fn moed_max_t_check() -> Result<(), String> {
+    let m = moed_max_t();
+    if m != 0 && m < MOED_DEFAULT_MAX_T {
+        return Err(format!(
+            "TENYAK_INKLING_MOED_MAX_T={m}: use 0 (tensor-core experts) or >= {MOED_DEFAULT_MAX_T}; \
+             a smaller value runs a speculative verify batch through a different expert kernel \
+             than plain decode"
+        ));
+    }
+    Ok(())
 }
 
 fn req_tensor(
@@ -1604,6 +1625,7 @@ impl Inkling2Runner {
             ));
         }
         inkling2_kv_dtype_ok(kv_dtype)?;
+        moed_max_t_check()?;
 
         let qcfg = match &model_cfg.quant {
             QuantScheme::Inkling2Mixed(q) => Some(q),
