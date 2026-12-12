@@ -527,6 +527,30 @@ fn main() {
         .max(tenyak_engine::scheduler::SPEC_MAX_K + 1)
         .max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
     let ws = Workspace::new(tc, max_tokens, logits_rows).expect("workspace");
+    // The engine decides the coded slab's fit from this very rule (`Qwen4Runner::build`): it stays
+    // off when it would cut the warm budget below the weights (the 8 GiB margin is the warmer's).
+    let (weight_bytes, coded_bytes) = match tenyak_engine::coded::headroom_verdict(
+        info.total_mem as u64,
+        (state.device_bytes() + ws.device_bytes()) as u64 + (8u64 << 30),
+        weight_raw_bytes,
+        0,
+        coded_bytes,
+        None,
+    ) {
+        Some(why) => {
+            println!("coded decode copy: OFF at this configuration, so not counted below: {why}");
+            (weight_raw_bytes, 0)
+        }
+        None => (weight_bytes, coded_bytes),
+    };
+    if coded_bytes > 0 {
+        println!(
+            "coded decode copy: {:.2} GiB resident, counted above (each tenyak-hold client pays its own slab; \
+             the engine also turns it off at start-up when MemAvailable would drop under the {:.0} GiB margin)",
+            gib(coded_bytes),
+            gib(tenyak_engine::memguard::MARGIN)
+        );
+    }
     let (fixed, per_token) = state.per_slot_bytes();
     println!(
         "state ({} KV rows): {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",

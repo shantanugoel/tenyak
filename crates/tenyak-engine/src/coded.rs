@@ -36,6 +36,47 @@ pub enum CodedMode {
     ZeroTrailer,
 }
 
+/// Whether the coded slab fits this run, decided up front from the plan so it never steals
+/// from the expert warmer: `Some(reason)` when coding must be off.  Shared by
+/// `Qwen4Runner::build` and `memplan`.
+///
+/// * `base_claimed`: what the engine claims without the slab (state pool, KV cache, workspace,
+///   the 8 GiB margin the warm budget keeps).
+/// * `warmable`: the bytes this process promotes itself (0 for weights imported from a holder).
+/// * `resident`: of those, already resident.  `mem_available`: `/proc/meminfo`, `None` skips
+///   that check (`memplan` does not know the load of the box it will run on).
+pub fn headroom_verdict(total_mem: u64, base_claimed: u64, warmable: u64, resident: u64, planned: u64, mem_available: Option<u64>) -> Option<String> {
+    if planned == 0 {
+        return None;
+    }
+    let budget_with = total_mem.saturating_sub(base_claimed.saturating_add(planned));
+    if budget_with < warmable {
+        let budget_without = total_mem.saturating_sub(base_claimed);
+        return Some(format!(
+            "the {:.2} GiB coded slab would cut the warm budget to {:.1} GiB, below the {:.1} GiB of warmable weights \
+             (without it: {:.1} GiB); the weights keep the memory, decoding stays on the raw copy",
+            memguard::gib(planned),
+            memguard::gib(budget_with),
+            memguard::gib(warmable),
+            memguard::gib(budget_without)
+        ));
+    }
+    if let Some(avail) = mem_available {
+        let need = warmable.saturating_sub(resident).saturating_add(planned);
+        if need.saturating_add(memguard::MARGIN) > avail && !std::env::var("TENYAK_SKIP_MEMGUARD").is_ok_and(|v| v == "1") {
+            return Some(format!(
+                "the {:.2} GiB coded slab plus the {:.1} GiB of weights still to load would leave less than the {:.1} GiB margin \
+                 (MemAvailable {:.1} GiB); decoding stays on the raw copy",
+                memguard::gib(planned),
+                memguard::gib(warmable.saturating_sub(resident)),
+                memguard::gib(memguard::MARGIN),
+                memguard::gib(avail)
+            ));
+        }
+    }
+    None
+}
+
 pub fn coded_mode() -> CodedMode {
     match std::env::var("TENYAK_CODED").ok().as_deref() {
         Some("0") | Some("off") | Some("false") => CodedMode::Off,
@@ -66,8 +107,6 @@ pub struct CodedState {
     mode: CodedMode,
     plan: Vec<PlanItem>,
     phase: Phase,
-    /// forwards that have returned (the pack starts after the first)
-    forwards: u64,
     started: Option<Instant>,
     /// seconds `CodedPacker::start` held the calling thread (the slab allocation and the queueing)
     blocked_s: f64,
@@ -77,11 +116,18 @@ pub struct CodedState {
 impl CodedState {
     /// Metadata only: no I/O, no device allocation.
     pub fn new(w: &Weights, store: &ModelStore, mode: CodedMode) -> Self {
-        let force = mode == CodedMode::Force;
+        // `zero-trailer` is `force` with the trailers zeroed; `force` lifts the shape thresholds
+        // only: the escape / raw-block rule still decides per matrix
+        let force = matches!(mode, CodedMode::Force | CodedMode::ZeroTrailer);
         let mut plan = Vec::new();
         let infos = store.infos();
         let mut add = |id: usize| {
             let i = &infos[id];
+            // a weight the store does not warm (the MTP head when the drafter is DFlash2 or
+            // TENYAK_MTP=0) is never read: it gets no coded copy and is not promoted for one
+            if !store.should_warm(i) {
+                return;
+            }
             if i.dtype != Dtype::BF16 || i.shape.len() != 2 || !i.is_contiguous() {
                 return;
             }
@@ -113,7 +159,7 @@ impl CodedState {
             }
         }
         let phase = if plan.is_empty() { Phase::Off } else { Phase::Pending };
-        Self { mode, plan, phase, forwards: 0, started: None, blocked_s: 0.0, ready_after_s: None }
+        Self { mode, plan, phase, started: None, blocked_s: 0.0, ready_after_s: None }
     }
 
     /// Device bytes the slab will take, exact from shapes (0 when coding is off).
@@ -165,14 +211,13 @@ impl CodedState {
     /// Called after every forward call: starts the pack once the weights are resident, then
     /// moves it a phase when the side stream finished the last one.  Never blocks.
     pub fn advance(&mut self, store: &ModelStore) {
-        self.forwards += 1;
         let next = match std::mem::replace(&mut self.phase, Phase::Off) {
             Phase::Pending => {
                 // the test modes must not miss the window: a check that runs a handful of forwards would
                 // otherwise finish before the warmer has made the weights resident
                 if matches!(self.mode, CodedMode::Force | CodedMode::ZeroTrailer) {
                     let t0 = Instant::now();
-                    while (!store.all_resident() || store.warming()) && t0.elapsed().as_secs() < 180 {
+                    while store.warming() && !store.all_resident() && t0.elapsed().as_secs() < 180 {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 }
@@ -210,22 +255,44 @@ impl CodedState {
     }
 
     /// Wait for the pack (benchmarks and tests that must not time a raw/coded mix).
+    ///
+    /// Never spins for nothing: while a warmer runs it waits for it (up to 300 s, then `Err`);
+    /// with no warmer and the weights not resident (`TENYAK_WARM=0`, or a warm budget that
+    /// halted it) nothing will start the pack, so it logs that and returns `Ok` at once, the
+    /// caller then times the raw weights.
     pub fn wait(&mut self, store: &ModelStore) -> Result<(), String> {
-        let mut spins = 0u32;
+        let t0 = Instant::now();
         while !self.settled() {
             if let Phase::Packing(p) = &mut self.phase {
                 let _ = p.wait();
             }
             self.advance(store);
             if matches!(self.phase, Phase::Pending) {
-                spins += 1;
-                if spins > 20_000 {
-                    return Err("coded: the weights never became resident".into());
+                if !store.warming() && !store.all_resident() {
+                    eprintln!(
+                        "[coded] not waiting for the pack: no warmer is running and the weights are not all resident \
+                         (TENYAK_WARM=0, or the warm budget halted the warmer), so it cannot start; decoding on the raw weights"
+                    );
+                    return Ok(());
+                }
+                if t0.elapsed().as_secs() >= 300 {
+                    return Err("coded: the weights did not become resident within 300 s".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
         Ok(())
+    }
+
+    /// Turn coding off for this run (before any allocation), logging why once.  `planned_bytes()`
+    /// is 0 afterwards, so the warm budget is not reduced for a slab that will never exist.
+    pub fn disable(&mut self, reason: &str) {
+        if matches!(self.phase, Phase::Off) {
+            return;
+        }
+        eprintln!("[coded] off for this run: {reason}");
+        self.plan.clear();
+        self.phase = Phase::Off;
     }
 
     fn start(&mut self, store: &ModelStore) -> Result<CodedPacker, String> {
