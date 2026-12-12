@@ -415,6 +415,7 @@ TENYAK_SPEC_K=0 ./target/release/multibench M --prompts bench/prompts/write.ids,
 tools/coldboot 2048 "0 1 2"      # cold start
 tools/longruns 1m 4x512k         # the headline long-context runs
 tools/gpu --exclusive ./target/release/prefixbench M --history 8192,32000,65536   # next-turn TTFT
+tools/gpu --exclusive ./target/release/prefixbench M --agent a,b --json tmp/agent.json   # #59: long agent prompts, pool fairness (A) and resume from a busy slot (B), ~10 min
 #   also: --shared 4096,16384,65536 (copied system prompt), --splitcost 1536,3072,8192 (cache-point cost),
 #         --interleave 8 --slots 4 --turns 3 --history 4096 --store-gb 4 (prefix store)
 tools/gpu tools/serve_e2e.py                                                      # the server end to end, real checkpoint
