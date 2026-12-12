@@ -42,7 +42,9 @@ prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
 
 `tenyak_skinny.cu` is the dispatcher; the kernels live in `tenyak_skinny.cuh` and
 are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
-a skinny file does not rebuild one 35 s unit. A kernel edit now costs the
+a skinny file does not rebuild one 35 s unit. The lossless coded-weight GEMM (`tenyak_skinny_coded.cuh`, #60)
+is 24 kernels in 4 more shards (`tenyak_skinny_coded_s0..s3.cu`, ≈ 3 s each); they include `tenyak_skinny.cuh`
+but leave the raw shards' machine code untouched (`tools/sasscmp` prints IDENTICAL for `tenyak_skinny_s*.o`). A kernel edit now costs the
 build script ≈ 2–5 s (≈ 5 s for a skinny shard, 23 s for `tenyak_qsa.cu`, the
 longest single file); under `release` the Rust bins then re-link for ~35 s
 (thin LTO, one codegen unit) whatever the build script does.
@@ -63,7 +65,7 @@ in `target/dev-release/`, no LTO, 16 codegen units, incremental: a one-line
 parameter names; `TY_CUDA_ONLY` marks one with no Rust binding) and a `fn` in an
 `extern "C"` block of `crates/tenyak-cuda/src/*.rs`. Add both, then the
 definition. The two sides are held together at build time: every `.cu` that
-defines an `extern "C"` function (all but the 8 skinny shards, which define
+defines an `extern "C"` function (all but the 8 raw and 4 coded skinny shards, which define
 none) includes the header first, so nvcc rejects a definition whose parameter types,
 constness, arity or return type differ; `build.rs` compares the header with
 every Rust declaration (`crates/tenyak-cuda/build/ffi_check.rs`; fixtures in

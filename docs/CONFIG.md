@@ -213,6 +213,7 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_PDL=0` | on | launch without programmatic dependent launch (for attribution) |
 | `TENYAK_GRAPH_MAX_T` | 64 | largest row count replayed as a CUDA graph |
 | `TENYAK_SKINNY_MAX_M` | 16 | largest M on the skinny (one-weight-stream) GEMM |
+| `TENYAK_CODED` | `1` | lossless 12-bit coded copy of the dense BF16 decode weights (`lm_head`, GDN `in_proj_qkv`/`in_proj_z`/`out_proj`, QSA `q_proj`/`o_proj`, PLE key/value, MTP and DFlash heads): `0` off; `1` pack after the first forward on a side stream and use it for decode GEMMs with M ≤ 16 (≤ 8 on the KS=2 shapes); `force` pack synchronously and accept any matrix (tests); `zero-trailer` force with the escape trailers zeroed (negative control: must diverge). The raw weights stay resident, prefill and M > 16 read them, and every output is bit-identical to the BF16 path. Costs about 0.76 × the dense bytes of extra resident memory (the slab is taken out of the expert warm budget) |
 | `TENYAK_MOE_DECODE_MAX_T` | 16 | largest T on the fused small-T MoE path |
 | `TENYAK_MOE_NARROW_MAX_T` | 255 | largest T on the narrow (BM=16) MoE tile |
 | `TENYAK_MOE_PIPE_MIN_T` | 256 | smallest T on the pipelined grouped MoE GEMM |

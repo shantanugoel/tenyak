@@ -706,6 +706,24 @@ class Gate:
         check("stagecheck", [f"{T}/stagecheck", tiny, "tools/oracle/goldens/tiny-bf16"], r"stage checks passed")
         check("batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
         check("schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
+        # lossless 12-bit coded dense weights (#60): the coded skinny GEMM against the raw one, bit for bit
+        # (synthetic shapes, escapes, raw blocks, Inf/NaN, k tails, row prefixes), under both K-split regimes
+        check("skinnycoded selftest", [f"{T}/skinnycoded", "--selftest"], r"^skinnycoded selftest: PASS",
+              detail_re=r"^(\d+ outputs compared, 0 differ, 0 errors.*)$")
+        check("skinnycoded selftest BIG_N=1024", [f"{T}/skinnycoded", "--selftest"], r"^skinnycoded selftest: PASS",
+              env={"TENYAK_SKINNY_BIG_N": "1024"}, detail_re=r"^(\d+ outputs compared, 0 differ, 0 errors.*)$")
+        # its negative control: a packer that zeroes every escape count must make the outputs differ (exit 1);
+        # an exit 0 or any other status means the comparison above compares nothing
+        # `sanitize` runs the reduced list (a < 1 min sanitizer run that still covers k tails and raw blocks)
+        self.tiny_specs["skinnycoded selftest small"] = ([f"{T}/skinnycoded", "--selftest", "--small"], None, r"^skinnycoded selftest: PASS")
+
+        def coded_control():
+            rc, out = self.run("skinnycoded zero-trailer", [f"{T}/skinnycoded", "--selftest", "--small", "--zero-trailer"])
+            ok = rc == 1 and re.search(r"^negative control: differences found, as it must", out, re.M) is not None
+            self.check("fast", "skinnycoded negative control", ok,
+                       "zeroed trailers make coded != raw" if ok else f"rc={rc}: the control did not fail")
+
+        items.append(("fast", "skinnycoded negative control", coded_control))
 
         self.tiny_specs["decodecheck"] = ([f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], L3, None)
 
@@ -715,10 +733,29 @@ class Gate:
             self.check("fast", "decodecheck", ok, why)
 
         items.append(("fast", "decodecheck", decodecheck))
+        # the same two on lossless coded weights: TENYAK_CODED=force codes the tiny model's matrices (below the
+        # perf thresholds) and packs synchronously after the first forward, so every later step decodes through
+        # the coded kernels -- and must stay as exact as before.  The pass line also needs the packer's own
+        # `[coded] N/M matrices coded` (N > 0), so a run that silently stayed raw cannot pass.
+        CF = {"TENYAK_CODED": "force"}
+        coded_ran = r"(?=.*^\[coded\] [1-9]\d*/\d+ matrices coded)"
+        self.tiny_specs["decodecheck coded"] = ([f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], {**L3, **CF}, None)
+
+        def decodecheck_coded():
+            rc, out = self.run("decodecheck coded", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env={**L3, **CF})
+            ok, why = decodecheck_verdict(rc, out)
+            if ok and not re.search(r"(?s)" + coded_ran, out, re.M):
+                ok, why = False, "the coded weights were never packed"
+            self.check("fast", "decodecheck coded", ok, why)
+
+        items.append(("fast", "decodecheck coded", decodecheck_coded))
         # forwardcheck / mtpcheck write and read back a scratch directory: one each,
         # so two of them can run at once
         check("forwardcheck tiny", [f"{T}/forwardcheck", tiny, *goldens,
                                     os.path.join(self.dir, "forwardcheck-inject-tiny")], r"^\d+ checks, all passed")
+        check("forwardcheck tiny, coded", [f"{T}/forwardcheck", tiny, *goldens,
+                                           os.path.join(self.dir, "forwardcheck-inject-tiny-coded")],
+              r"(?s)" + coded_ran + r"(?=.*^\d+ checks, all passed)", env=CF, detail_re=r"^(\d+ checks, all passed.*)$")
         check("mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp",
                                 os.path.join(self.dir, "mtpcheck-inject-tiny")], r"^\d+ checks, all passed")
         check("schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
@@ -836,7 +873,7 @@ class Gate:
         nothing cannot pass.  decodecheck exits non-zero by design: its verdict is
         exactly the 3 known failures."""
         cmd, env, pattern = self.tiny_specs[name]
-        if name in ("forwardcheck tiny", "mtpcheck tiny"):  # their scratch directory, apart from `fast`'s
+        if name in ("forwardcheck tiny", "mtpcheck tiny", "forwardcheck tiny, coded"):  # their scratch directory, apart from `fast`'s
             cmd = cmd[:-1] + [cmd[-1] + f"-{tool}"]
         label = f"{tool} {name}"
         # one tracked process (the checks are single-process); --kill: the target dies
@@ -854,7 +891,7 @@ class Gate:
         else:
             m = re.findall(r"^========= ERROR SUMMARY: (\d+) errors?", out, re.M)
             n = int(m[-1]) if m else None
-        if name == "decodecheck":
+        if name in ("decodecheck", "decodecheck coded"):
             own, own_why = decodecheck_verdict(rc, out)
         else:
             own = rc == 0 and re.search(pattern, out, re.M) is not None
@@ -881,9 +918,12 @@ class Gate:
         self.tiny_items()
         memcheck = ["opstest", "pletest", "stagecheck", "batchcheck", "decodecheck", "forwardcheck tiny", "mtpcheck tiny",
                     "kvqcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test", "schedcheck tiny MTP",
-                    "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV"]
+                    "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV",
+                    # the coded GEMM and the device packer (#60): reduced selftest, the tiny model on coded weights
+                    "skinnycoded selftest small", "forwardcheck tiny, coded", "decodecheck coded"]
         # shared-memory hazards: the kernels with cp.async pipelines and block reductions
-        racecheck = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck"]
+        racecheck = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
+                     "skinnycoded selftest small"]
         items = [("sanitize", f"memcheck {n}", lambda n=n: self.sanitize("memcheck", n)) for n in memcheck]
         items += [("sanitize", f"racecheck {n}", lambda n=n: self.sanitize("racecheck", n)) for n in racecheck]
         self.run_items(items)
