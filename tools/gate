@@ -208,6 +208,8 @@ def decodecheck_verdict(rc, out):
         return False, f"known failures but did not complete (rc={rc}, no summary line)"
     return True, "exactly the 3 known failures"
 # compute-sanitizer suppressions (see docs/DEVELOPING.md "Sanitizer"): passed only if the file exists
+# the packer's own line: a coded run that silently stayed on the raw weights has none (N > 0 matrices coded)
+CODED_RAN = r"(?=.*^\[coded\] [1-9]\d*/\d+ matrices coded)"
 SANITIZER_TIMEOUT = 240  # s; the slowest row takes ~75 s, so a stall fails here (and its process tree is killed) instead of hanging the gate
 SANITIZER_SUPP = "tools/sanitizer/suppressions.xml"
 
@@ -738,7 +740,7 @@ class Gate:
         # the coded kernels -- and must stay as exact as before.  The pass line also needs the packer's own
         # `[coded] N/M matrices coded` (N > 0), so a run that silently stayed raw cannot pass.
         CF = {"TENYAK_CODED": "force"}
-        coded_ran = r"(?=.*^\[coded\] [1-9]\d*/\d+ matrices coded)"
+        coded_ran = CODED_RAN
         self.tiny_specs["decodecheck coded"] = ([f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], {**L3, **CF}, None)
 
         def decodecheck_coded():
@@ -893,6 +895,8 @@ class Gate:
             n = int(m[-1]) if m else None
         if name in ("decodecheck", "decodecheck coded"):
             own, own_why = decodecheck_verdict(rc, out)
+            if own and name == "decodecheck coded" and not re.search(r"(?s)" + CODED_RAN, out, re.M):
+                own, own_why = False, "the coded weights were never packed"
         else:
             own = rc == 0 and re.search(pattern, out, re.M) is not None
             tail = [l for l in out.strip().splitlines() if l and not l.startswith(("[", "="))]

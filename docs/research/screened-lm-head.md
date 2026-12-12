@@ -1,6 +1,6 @@
 # Screened `lm_head` (#65)
 
-Question: can decode skip most of the 0.508 GB `lm_head` read (248,320 × 2,048 BF16) by scoring every
+Question: can decode skip most of the 1.02 GB `lm_head` read (248,320 × 2,048 BF16) by scoring every
 vocabulary row with a cheap, *certified* approximation, then rescoring only the rows that could still be
 in the top-k, and keep the result **bit-identical** to the full GEMV?
 
@@ -25,7 +25,7 @@ Notation: `x ∈ bf16^K` is the final-normed hidden row (`K = 2048`), `w_r` is h
      `ŵ_j = s_r q_j` taken as the real product; `Δ = max_j |w_j − s_r q_j|` computed in fp64 at pack time and
      rounded up.
    * *V1, 8-bit plane of a planar coded head*: sign, full exponent, top 3 mantissa bits. The dropped 4 bits
-     make the error one-sided, so `ŵ` is the midpoint and `Δ_j = 7.5/128 · 2^(e−127)`. Escaped weights are
+     make the error one-sided, so `ŵ` is the midpoint and `Δ_j = 7.5/128 · 2^(e−127)` (`7.5/128 · 2^(−126)` for a subnormal, `e = 0`). Escaped weights are
      patched from the block trailer first (the clamped code does not bound them); raw-overflow blocks use
      `ŵ = w, Δ = 0`.
 3. **Screen output.** `c_r = fl(Σ x_j ŵ_j)` with height `h'` (`h'+1` for V2's scale multiply),
@@ -71,7 +71,7 @@ same kind of hidden state; the decision below does not depend on it.
 
 **Containment: 100.000 % of rows for every class, variant and k** (0 rows fail, 880-2,047 rows per class; none
 unscreenable). The negative control (`--no-margin`, `m = 0`, V2, 256 rows per class) breaks it as it must:
-99.6 % at k = 1, 91-96 % at k = 20, 78-80 % at k = 64.
+99.6 % at k = 1, 90-96 % at k = 20, 73-80 % at k = 64.
 
 **Survivors** (global k-th threshold; the per-CTA rule is 5-20 % larger at k = 20):
 
