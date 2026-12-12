@@ -136,7 +136,7 @@ fn pick_cg(i: usize, mg: usize, mode: Pos, rng: &mut Rng) -> usize {
         Pos::Full => mg,
         Pos::Mixed => {
             let list = [0usize, 1, 7, 8, 9, 31, 32, 33, 511, 512, 513, 600, 1000, mg / 3, mg.saturating_sub(1), mg, mg / 2 + 3];
-            if i < list.len() * 2 && i % 2 == 0 {
+            if i < list.len() * 2 && i.is_multiple_of(2) {
                 list[(i / 2) % list.len()].min(mg)
             } else {
                 (rng.next_u64() % (mg as u64 + 1)) as usize
