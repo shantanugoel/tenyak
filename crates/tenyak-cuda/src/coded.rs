@@ -1,0 +1,712 @@
+//! Lossless 12-bit coded BF16 dense weights (#60): host side of
+//! `kernels/tenyak_codec.cu` (the device packer) and `kernels/tenyak_skinny_coded.cuh`
+//! (the coded skinny GEMM).  The layout is documented in `kernels/tenyak_coded_fmt.h`.
+//!
+//! A coded copy sits *beside* the raw weights (they stay: prefill, `T > 16`, the
+//! DFlash control slice and every other reader keep using them) and is only read by
+//! decode-sized GEMMs, which produce the same bits from fewer bytes (0.758x).
+//!
+//! Packing is a small state machine over one side stream, advanced from the host
+//! without ever blocking the engine stream: [`CodedPacker::poll`] runs the next phase
+//! when the previous phase's event is ready (histograms -> encode -> raw blocks), so
+//! a whole boot costs three event queries, not three syncs per matrix.
+
+use std::collections::HashMap;
+use std::os::raw::{c_int, c_void};
+use std::time::Instant;
+
+use crate::{legacy_sync, memcpy_async, memset_async, DeviceBuf, Event, Lt, PinnedBuf, Stream, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
+
+extern "C" {
+    fn ty_skinny_gemm_coded(
+        x: *const c_void,
+        cw: *const c_void,
+        rawtab: *const c_void,
+        base: c_int,
+        ks: c_int,
+        nblk: c_int,
+        y: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_skinny_ks(n: c_int, k: c_int) -> c_int;
+    fn ty_codec_hist(w: *const c_void, count: usize, hist: *mut u64, stream: *mut c_void) -> c_int;
+    fn ty_codec_encode(
+        w: *const c_void,
+        n: c_int,
+        k: c_int,
+        ks: c_int,
+        nblk: c_int,
+        base: c_int,
+        cw: *mut c_void,
+        stats: *mut u64,
+        ovf_list: *mut c_int,
+        ovf_cap: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_codec_raw_fill(
+        w: *const c_void,
+        n: c_int,
+        k: c_int,
+        ks: c_int,
+        nblk: c_int,
+        cw: *mut c_void,
+        rawtab: *mut c_void,
+        ovf_sorted: *const c_int,
+        count: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_codec_zero_trailers(cw: *mut c_void, nblocks: usize, stream: *mut c_void) -> c_int;
+}
+
+/// Bytes per coded block (1,024 weights).
+pub const BLK: usize = 1552;
+/// 16-byte chunks per block.
+pub const BLK_CHUNKS: usize = 128;
+/// Bytes of one raw block in the raw table.
+pub const RAW_BLK_BYTES: usize = 2048;
+/// Escapes a block's trailer can patch; more and the block is stored raw.
+pub const MAX_ESC: usize = 3;
+/// A matrix stays raw (speed rule, never correctness) above this many escapes per thousand weights...
+pub const MAX_ESC_PER_MILLE: u64 = 1;
+/// ...or above this share of raw blocks (percent of all blocks).  `proto2/r2_stress_sweep.txt`: at 0.89 %
+/// raw blocks coded runs at 0.767x of raw, at 4.4 % 0.85x, at 20.5 % 1.19x.
+pub const MAX_RAW_BLOCK_PCT: u64 = 1;
+const ALIGN: usize = 2 << 20;
+
+/// The K split `ty_skinny_gemm` uses for an (n, k) GEMM under the current environment
+/// (`TENYAK_SKINNY_BIG_N`): the order its partial sums are added in.
+pub fn skinny_ks(n: usize, k: usize) -> i32 {
+    unsafe { ty_skinny_ks(n as c_int, k as c_int) }
+}
+
+/// `Some(ks)` when an (n, k) matrix gets a coded copy: `k` a multiple of 8, a K split of 1 or 2
+/// and, unless `force`, `n >= 768` and every K slice at least 128 chunks (1,024 * KS columns), the
+/// shapes where the microbench measured a win (a KS = 4 slice is half padding: 1.34-1.45x slower).
+pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
+    if n == 0 || k < 8 || !k.is_multiple_of(8) {
+        return None;
+    }
+    let ks = skinny_ks(n, k);
+    if ks != 1 && ks != 2 {
+        return None;
+    }
+    if !force && (n < 768 || k < 1024 * ks as usize) {
+        return None;
+    }
+    Some(ks)
+}
+
+/// Blocks per (row, K slice) for a `k`-column matrix split `ks` ways.
+pub fn nblk_for(k: usize, ks: usize) -> usize {
+    let chunks = k / 8;
+    chunks.div_ceil(ks).div_ceil(BLK_CHUNKS)
+}
+
+/// A packed matrix: views into the slab, valid for the slab's lifetime.
+#[derive(Debug, Clone, Copy)]
+pub struct CodedMat {
+    pub cw: *const c_void,
+    pub rawtab: *const c_void,
+    pub base: i32,
+    pub ks: i32,
+    pub nblk: i32,
+    pub n: usize,
+    pub k: usize,
+}
+
+// SAFETY: device addresses into a slab that outlives every user (the owner holds both).
+unsafe impl Send for CodedMat {}
+unsafe impl Sync for CodedMat {}
+
+/// A weight operand for [`Lt::gemm_w`].
+#[derive(Clone, Copy)]
+pub enum W<'a> {
+    Raw(*const c_void),
+    /// `raw` is always valid: the coded GEMM declines (shape, M, K split, alignment, env) and the
+    /// call streams the raw copy.
+    Coded { raw: *const c_void, c: &'a CodedMat },
+}
+
+impl Lt {
+    /// `C[m,n] = A[m,k] * W[n,k]^T`, as [`Lt::gemm_bf16_raw`]; a coded `W` is read through the coded
+    /// skinny GEMM when it serves the call and bit-identically through the raw copy otherwise.
+    pub fn gemm_w(
+        &self,
+        stream: &Stream,
+        a: *const c_void,
+        w: W<'_>,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), i32> {
+        match w {
+            W::Raw(p) => self.gemm_bf16_raw(stream, a, p, c, m, n, k),
+            W::Coded { raw, c: cm } => {
+                // A prefix of the rows is a coded matrix too (MTP's `cols`, DFlash's 64k head); the
+                // caller may not ask for more rows or another K than were packed.
+                if n <= cm.n && k == cm.k {
+                    let rc = unsafe {
+                        ty_skinny_gemm_coded(
+                            a,
+                            cm.cw,
+                            cm.rawtab,
+                            cm.base,
+                            cm.ks,
+                            cm.nblk,
+                            c,
+                            m as c_int,
+                            n as c_int,
+                            k as c_int,
+                            stream.as_ptr(),
+                        )
+                    };
+                    if rc == 0 {
+                        return Ok(());
+                    }
+                    if rc < 0 {
+                        return Err(-rc);
+                    }
+                }
+                self.gemm_bf16_raw(stream, a, raw, c, m, n, k)
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ layout
+
+#[derive(Debug, Clone, Copy)]
+struct ItemLayout {
+    nblk: usize,
+    blocks: usize,
+    cw_off: usize,
+    raw_off: usize,
+    raw_cap: usize,
+}
+
+/// Where every coded matrix lives in the one slab: each `cw` on a 2 MiB boundary (the rule
+/// `ModelStore` measured an 8 % decode loss for), the raw tables after them, sized for the most
+/// raw blocks the packer rule admits (1 %).
+#[derive(Debug, Clone)]
+pub struct SlabLayout {
+    items: Vec<ItemLayout>,
+    pub bytes: usize,
+}
+
+impl SlabLayout {
+    /// `shapes`: (n, k, ks) per matrix.
+    pub fn new(shapes: &[(usize, usize, i32)]) -> Self {
+        Self::with_reserve(shapes, 100)
+    }
+
+    /// `reserve_div`: the raw table holds `blocks / reserve_div` raw blocks per matrix (100 = the rule's 1 %).
+    fn with_reserve(shapes: &[(usize, usize, i32)], reserve_div: usize) -> Self {
+        let mut items = Vec::with_capacity(shapes.len());
+        let mut off = 0usize;
+        for &(n, k, ks) in shapes {
+            let ks = ks as usize;
+            let nblk = nblk_for(k, ks);
+            let blocks = n * ks * nblk;
+            off = off.next_multiple_of(ALIGN);
+            items.push(ItemLayout { nblk, blocks, cw_off: off, raw_off: 0, raw_cap: blocks.div_ceil(reserve_div) });
+            off += blocks * BLK;
+        }
+        off = off.next_multiple_of(ALIGN);
+        for it in &mut items {
+            it.raw_off = off;
+            off += (it.raw_cap * RAW_BLK_BYTES).next_multiple_of(256);
+        }
+        Self { items, bytes: off.next_multiple_of(ALIGN) }
+    }
+}
+
+/// Bytes of the slab for these shapes (what the engine reserves before the warm budget).
+pub fn slab_bytes(shapes: &[(usize, usize, i32)]) -> usize {
+    SlabLayout::new(shapes).bytes
+}
+
+// ------------------------------------------------------------------ packer
+
+/// Which matrices the packer keeps coded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PackRule {
+    /// The speed rule: at most 0.1 % escapes and 1 % raw blocks, else the matrix stays raw.
+    Speed,
+    /// Keep every matrix that fits its raw-table reserve (tests that must exercise raw blocks).
+    Any,
+}
+
+/// One matrix to pack: `w` is its raw bf16 device copy (row-major `[n][k]`, 16-byte aligned).
+#[derive(Debug, Clone, Copy)]
+pub struct PackItem {
+    pub key: usize,
+    pub w: *const c_void,
+    pub n: usize,
+    pub k: usize,
+    pub ks: i32,
+}
+
+/// What the packer found in one matrix.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ItemReport {
+    pub key: usize,
+    pub n: usize,
+    pub k: usize,
+    pub ks: i32,
+    pub base: i32,
+    pub escapes: u64,
+    pub esc_blocks: u64,
+    pub raw_blocks: u64,
+    pub blocks: u64,
+    /// false: the matrix broke the speed rule and stays raw (it has no entry in the set).
+    pub accepted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Hist,
+    Encode,
+    Fill,
+    Done,
+}
+
+/// The finished slab.
+pub struct CodedSet {
+    _slab: DeviceBuf,
+    mats: HashMap<usize, CodedMat>,
+    pub report: Vec<ItemReport>,
+    pub bytes: usize,
+    pub seconds: f64,
+}
+
+impl CodedSet {
+    pub fn get(&self, key: usize) -> Option<&CodedMat> {
+        self.mats.get(&key)
+    }
+    /// The packer's findings for `key`.
+    pub fn report_of(&self, key: usize) -> Option<&ItemReport> {
+        self.report.iter().find(|r| r.key == key)
+    }
+    pub fn len(&self) -> usize {
+        self.mats.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.mats.is_empty()
+    }
+}
+
+pub struct CodedPacker {
+    _drain: DrainOnDrop,
+    slab: DeviceBuf,
+    layout: SlabLayout,
+    items: Vec<PackItem>,
+    stream: Stream,
+    ev: Event,
+    phase: Phase,
+    zero_trailer: bool,
+    rule: PackRule,
+    t0: Instant,
+    // device scratch: hist [items][128] u64 | stats [items][4] u64 | ovf lists
+    scratch: DeviceBuf,
+    // host mirrors: `down` receives hist/stats/lists, `up` carries the sorted lists back
+    down: PinnedBuf,
+    up: PinnedBuf,
+    list_off: Vec<usize>, // per item, in ints, within the list region
+    bases: Vec<i32>,
+    report: Vec<ItemReport>,
+}
+
+const STATS_PER_ITEM: usize = 4;
+
+/// Drains the packer's side stream when the packer is dropped.  The stream reads the weights
+/// and writes the slab, the scratch and the pinned mirrors, so it has to be idle before any
+/// of them (or the weights' owner) goes away.  A field of its own, declared first, so the
+/// drain runs before every other field drops and `into_set` can still move the slab out.
+struct DrainOnDrop(*mut c_void);
+
+impl Drop for DrainOnDrop {
+    fn drop(&mut self) {
+        let _ = unsafe { crate::ty_stream_sync(self.0) };
+    }
+}
+
+impl CodedPacker {
+    /// Allocate the slab and the scratch, and queue every histogram.  The weights `items[i].w`
+    /// must be resident and unchanged until [`Self::poll`] reports done.
+    pub fn start(items: Vec<PackItem>, zero_trailer: bool) -> Result<Self, String> {
+        Self::start_with(items, zero_trailer, PackRule::Speed)
+    }
+
+    /// [`Self::start`] with an explicit [`PackRule`]; under `Any` the raw-table reserve covers
+    /// every block so a test can force any number of raw blocks.
+    pub fn start_with(items: Vec<PackItem>, zero_trailer: bool, rule: PackRule) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let shapes: Vec<(usize, usize, i32)> = items.iter().map(|i| (i.n, i.k, i.ks)).collect();
+        let layout = SlabLayout::with_reserve(&shapes, if rule == PackRule::Any { 1 } else { 100 });
+        let slab = DeviceBuf::new(layout.bytes).map_err(|e| format!("coded slab {} MiB: cuda {e}", layout.bytes >> 20))?;
+        let ni = items.len();
+        let hist_u64 = ni * 128;
+        let stats_u64 = ni * STATS_PER_ITEM;
+        let mut list_off = Vec::with_capacity(ni);
+        let mut lists = 0usize;
+        for it in &layout.items {
+            list_off.push(lists);
+            lists += it.raw_cap.max(1);
+        }
+        let scratch_bytes = (hist_u64 + stats_u64) * 8 + lists * 4;
+        let scratch = DeviceBuf::new(scratch_bytes.max(256)).map_err(|e| format!("coded scratch: cuda {e}"))?;
+        let down = PinnedBuf::new(scratch_bytes.max(256)).map_err(|e| format!("coded pinned: cuda {e}"))?;
+        let up = PinnedBuf::new((lists * 4).max(256)).map_err(|e| format!("coded pinned: cuda {e}"))?;
+        let stream = Stream::new_nonblocking().map_err(|e| format!("coded stream: cuda {e}"))?;
+        let ev = Event::new().map_err(|e| format!("coded event: cuda {e}"))?;
+        let p = Self {
+            _drain: DrainOnDrop(stream.as_ptr()),
+            slab,
+            layout,
+            items,
+            stream,
+            ev,
+            phase: Phase::Hist,
+            zero_trailer,
+            rule,
+            t0,
+            scratch,
+            down,
+            up,
+            list_off,
+            bases: vec![0; ni],
+            report: Vec::new(),
+        };
+        // Every access to the slab, the scratch and the weights below runs on the non-blocking
+        // `p.stream`, which does not order against the legacy default stream.  What was queued
+        // there first (a TENYAK_POISON fill of the fresh buffers, the weights' own uploads) has
+        // to be finished by the host before this stream starts; the zeroing goes on the stream.
+        legacy_sync().map_err(|e| format!("coded legacy sync: cuda {e}"))?;
+        memset_async(p.scratch.as_ptr(), 0, p.scratch.bytes(), &p.stream).map_err(|e| format!("coded scratch memset: cuda {e}"))?;
+        for (i, it) in p.items.iter().enumerate() {
+            let rc = unsafe { ty_codec_hist(it.w, it.n * it.k, p.hist_ptr(i), p.stream.as_ptr()) };
+            if rc != 0 {
+                return Err(format!("ty_codec_hist: {rc}"));
+            }
+        }
+        // hist and stats are contiguous at the front of the scratch: one copy brings the hists down
+        memcpy_async(p.down.host_ptr(), p.scratch.as_ptr(), hist_u64 * 8, MEMCPY_DEVICE_TO_HOST, &p.stream)
+            .map_err(|e| format!("coded hist d2h: cuda {e}"))?;
+        p.ev.record(&p.stream).map_err(|e| format!("coded event: cuda {e}"))?;
+        Ok(p)
+    }
+
+    fn hist_ptr(&self, i: usize) -> *mut u64 {
+        unsafe { (self.scratch.as_ptr() as *mut u64).add(i * 128) }
+    }
+    fn stats_off_u64(&self) -> usize {
+        self.items.len() * 128
+    }
+    fn stats_ptr(&self, i: usize) -> *mut u64 {
+        unsafe { (self.scratch.as_ptr() as *mut u64).add(self.stats_off_u64() + i * STATS_PER_ITEM) }
+    }
+    fn list_dev_ptr(&self, i: usize) -> *mut c_int {
+        let base = (self.items.len() * (128 + STATS_PER_ITEM)) * 8;
+        unsafe { (self.scratch.as_ptr() as *mut u8).add(base + self.list_off[i] * 4) as *mut c_int }
+    }
+    fn down_u64(&self, idx: usize) -> u64 {
+        unsafe { *(self.down.host_ptr() as *const u64).add(idx) }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.phase == Phase::Done
+    }
+
+    /// Advance to the next phase if the current one has finished on the GPU.  Never blocks.
+    /// Returns whether the whole pack is done.
+    pub fn poll(&mut self) -> Result<bool, String> {
+        if self.phase == Phase::Done {
+            return Ok(true);
+        }
+        if !self.ev.is_ready().map_err(|e| format!("coded event query: cuda {e}"))? {
+            return Ok(false);
+        }
+        let ni = self.items.len();
+        match self.phase {
+            Phase::Hist => {
+                for i in 0..ni {
+                    // the best 8-wide window of exponent bits 7..1 (first one on a tie)
+                    let h: Vec<u64> = (0..128).map(|b| self.down_u64(i * 128 + b)).collect();
+                    let (mut best, mut base) = (0u64, 0i32);
+                    for b in 0..=120usize {
+                        let s: u64 = h[b..b + 8].iter().sum();
+                        if s > best {
+                            best = s;
+                            base = b as i32;
+                        }
+                    }
+                    self.bases[i] = base;
+                }
+                for i in 0..ni {
+                    let it = self.items[i];
+                    let lay = self.layout.items[i];
+                    let cw = unsafe { (self.slab.as_ptr() as *mut u8).add(lay.cw_off) } as *mut c_void;
+                    let rc = unsafe {
+                        ty_codec_encode(
+                            it.w,
+                            it.n as c_int,
+                            it.k as c_int,
+                            it.ks,
+                            lay.nblk as c_int,
+                            self.bases[i],
+                            cw,
+                            self.stats_ptr(i),
+                            self.list_dev_ptr(i),
+                            lay.raw_cap as c_int,
+                            self.stream.as_ptr(),
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(format!("ty_codec_encode: {rc}"));
+                    }
+                }
+                // stats and lists are contiguous after the hists
+                let from = self.stats_off_u64() * 8;
+                let bytes = self.scratch.bytes().min(self.down.bytes()) - from;
+                let src = unsafe { (self.scratch.as_ptr() as *const u8).add(from) } as *const c_void;
+                let dst = unsafe { (self.down.host_ptr() as *mut u8).add(from) } as *mut c_void;
+                memcpy_async(dst, src, bytes, MEMCPY_DEVICE_TO_HOST, &self.stream).map_err(|e| format!("coded stats d2h: cuda {e}"))?;
+                self.ev.record(&self.stream).map_err(|e| format!("coded event: cuda {e}"))?;
+                self.phase = Phase::Encode;
+                Ok(false)
+            }
+            Phase::Encode => {
+                let list_base = ni * (128 + STATS_PER_ITEM) * 8;
+                let mut report = Vec::with_capacity(ni);
+                for i in 0..ni {
+                    let it = self.items[i];
+                    let lay = self.layout.items[i];
+                    let so = self.stats_off_u64() + i * STATS_PER_ITEM;
+                    let (esc, escb, raw) = (self.down_u64(so), self.down_u64(so + 1), self.down_u64(so + 2));
+                    let weights = (it.n * it.k) as u64;
+                    let blocks = lay.blocks as u64;
+                    let within_rule = esc * 1000 <= weights * MAX_ESC_PER_MILLE && raw * 100 <= blocks * MAX_RAW_BLOCK_PCT;
+                    let accepted = raw as usize <= lay.raw_cap && (within_rule || self.rule == PackRule::Any);
+                    report.push(ItemReport {
+                        key: it.key,
+                        n: it.n,
+                        k: it.k,
+                        ks: it.ks,
+                        base: self.bases[i],
+                        escapes: esc,
+                        esc_blocks: escb,
+                        raw_blocks: raw,
+                        blocks,
+                        accepted,
+                    });
+                    if !accepted || raw == 0 {
+                        continue;
+                    }
+                    // the raw blocks in block order: sort the list, send it back, fill the raw table
+                    let src = unsafe { (self.down.host_ptr() as *const u8).add(list_base + self.list_off[i] * 4) as *const c_int };
+                    let mut v: Vec<c_int> = unsafe { std::slice::from_raw_parts(src, raw as usize) }.to_vec();
+                    v.sort_unstable();
+                    let dst_host = unsafe { (self.up.host_ptr() as *mut u8).add(self.list_off[i] * 4) as *mut c_int };
+                    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), dst_host, v.len()) };
+                    memcpy_async(self.list_dev_ptr(i) as *mut c_void, dst_host as *const c_void, v.len() * 4, MEMCPY_HOST_TO_DEVICE, &self.stream)
+                        .map_err(|e| format!("coded list h2d: cuda {e}"))?;
+                    let cw = unsafe { (self.slab.as_ptr() as *mut u8).add(lay.cw_off) } as *mut c_void;
+                    let rt = unsafe { (self.slab.as_ptr() as *mut u8).add(lay.raw_off) } as *mut c_void;
+                    let rc = unsafe {
+                        ty_codec_raw_fill(it.w, it.n as c_int, it.k as c_int, it.ks, lay.nblk as c_int, cw, rt, self.list_dev_ptr(i), v.len() as c_int, self.stream.as_ptr())
+                    };
+                    if rc != 0 {
+                        return Err(format!("ty_codec_raw_fill: {rc}"));
+                    }
+                }
+                if self.zero_trailer {
+                    for (i, r) in report.iter().enumerate() {
+                        if r.accepted {
+                            let lay = self.layout.items[i];
+                            let cw = unsafe { (self.slab.as_ptr() as *mut u8).add(lay.cw_off) } as *mut c_void;
+                            let rc = unsafe { ty_codec_zero_trailers(cw, lay.blocks, self.stream.as_ptr()) };
+                            if rc != 0 {
+                                return Err(format!("ty_codec_zero_trailers: {rc}"));
+                            }
+                        }
+                    }
+                }
+                self.report = report;
+                self.ev.record(&self.stream).map_err(|e| format!("coded event: cuda {e}"))?;
+                self.phase = Phase::Fill;
+                Ok(false)
+            }
+            Phase::Fill => {
+                self.phase = Phase::Done;
+                Ok(true)
+            }
+            Phase::Done => Ok(true),
+        }
+    }
+
+    /// Block until the pack is done (tests and bench binaries; the engine uses [`Self::poll`]).
+    pub fn wait(&mut self) -> Result<(), String> {
+        while !self.is_done() {
+            self.ev.sync().map_err(|e| format!("coded event sync: cuda {e}"))?;
+            self.poll()?;
+        }
+        Ok(())
+    }
+
+    /// The finished set.  Panics unless done.
+    pub fn into_set(self) -> CodedSet {
+        assert!(self.phase == Phase::Done, "coded pack not finished");
+        let mut mats = HashMap::new();
+        for (i, r) in self.report.iter().enumerate() {
+            if !r.accepted {
+                continue;
+            }
+            let lay = self.layout.items[i];
+            let it = self.items[i];
+            let cw = unsafe { (self.slab.as_ptr() as *const u8).add(lay.cw_off) } as *const c_void;
+            let rawtab = unsafe { (self.slab.as_ptr() as *const u8).add(lay.raw_off) } as *const c_void;
+            mats.insert(it.key, CodedMat { cw, rawtab, base: r.base, ks: it.ks, nblk: lay.nblk as i32, n: it.n, k: it.k });
+        }
+        let bytes = self.layout.bytes;
+        let seconds = self.t0.elapsed().as_secs_f64();
+        CodedSet { _slab: self.slab, mats, report: self.report, bytes, seconds }
+    }
+}
+
+// ------------------------------------------------------------ host reference
+
+/// Host reference packer (tests): byte-for-byte what the device packer writes for a matrix whose
+/// raw blocks the caller indexes in block order.  Returns (cw, rawtab as u16s, base, [esc, esc_blocks, raw_blocks]).
+pub fn reference_pack(w: &[u16], n: usize, k: usize, ks_n: usize) -> (Vec<u8>, Vec<u16>, i32, [u64; 3]) {
+    assert_eq!(w.len(), n * k);
+    let mut hist = [0u64; 128];
+    for &v in w {
+        hist[((v >> 8) & 0x7f) as usize] += 1;
+    }
+    let (mut best, mut base) = (0u64, 0i32);
+    for b in 0..=120usize {
+        let s: u64 = hist[b..b + 8].iter().sum();
+        if s > best {
+            best = s;
+            base = b as i32;
+        }
+    }
+    let chunks = k / 8;
+    let per = chunks.div_ceil(ks_n);
+    let nblk = nblk_for(k, ks_n);
+    let mut cw = vec![0u8; n * ks_n * nblk * BLK];
+    let mut raw: Vec<u16> = Vec::new();
+    let mut stats = [0u64; 3];
+    for row in 0..n {
+        for ks in 0..ks_n {
+            let c0 = ks * per;
+            let c1 = chunks.min(c0 + per);
+            for b in 0..nblk {
+                let blk = &mut cw[((row * ks_n + ks) * nblk + b) * BLK..][..BLK];
+                let mut ents: Vec<u32> = Vec::new();
+                let mut rawb = vec![0u16; 1024];
+                for lane in 0..32usize {
+                    for t in 0..4usize {
+                        let c = c0 + lane + 32 * (4 * b + t);
+                        if c >= c1 {
+                            continue;
+                        }
+                        for e in 0..8usize {
+                            let v = w[row * k + c * 8 + e];
+                            rawb[lane * 32 + t * 8 + e] = v;
+                            let hb = (v >> 8) as i32;
+                            let (s, e7) = (hb >> 7, hb & 0x7f);
+                            let o = e7 - base;
+                            let nib = ((s << 3) | o.clamp(0, 7)) as u8;
+                            blk[lane * 32 + t * 8 + e] = (v & 0xff) as u8;
+                            blk[1024 + lane * 16 + t * 4 + (e & 3)] |= nib << (4 * (e >> 2));
+                            if !(0..=7).contains(&o) {
+                                ents.push((((lane << 5) | (t << 3) | e) as u32) << 8 | hb as u32);
+                            }
+                        }
+                    }
+                }
+                stats[0] += ents.len() as u64;
+                if !ents.is_empty() {
+                    stats[1] += 1;
+                }
+                let tr = &mut blk[1536..1552];
+                if ents.len() > MAX_ESC {
+                    tr[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+                    tr[4..8].copy_from_slice(&(stats[2] as u32).to_le_bytes());
+                    stats[2] += 1;
+                    raw.extend_from_slice(&rawb);
+                } else {
+                    tr[0..4].copy_from_slice(&(ents.len() as u32).to_le_bytes());
+                    for (j, e) in ents.iter().enumerate() {
+                        tr[4 + 4 * j..8 + 4 * j].copy_from_slice(&e.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    (cw, raw, base, stats)
+}
+
+/// Host decode of a reference-packed matrix back to bf16 bits (tests: the codec round-trips exactly).
+pub fn reference_unpack(cw: &[u8], raw: &[u16], base: i32, n: usize, k: usize, ks_n: usize) -> Vec<u16> {
+    let chunks = k / 8;
+    let per = chunks.div_ceil(ks_n);
+    let nblk = nblk_for(k, ks_n);
+    let mut out = vec![0u16; n * k];
+    for row in 0..n {
+        for ks in 0..ks_n {
+            let c0 = ks * per;
+            let c1 = chunks.min(c0 + per);
+            for b in 0..nblk {
+                let blk = &cw[((row * ks_n + ks) * nblk + b) * BLK..][..BLK];
+                let tr: Vec<u32> = (0..4).map(|j| u32::from_le_bytes(blk[1536 + 4 * j..1540 + 4 * j].try_into().unwrap())).collect();
+                for lane in 0..32usize {
+                    for t in 0..4usize {
+                        let c = c0 + lane + 32 * (4 * b + t);
+                        if c >= c1 {
+                            continue;
+                        }
+                        for e in 0..8usize {
+                            let dst = row * k + c * 8 + e;
+                            if tr[0] == u32::MAX {
+                                out[dst] = raw[tr[1] as usize * 1024 + lane * 32 + t * 8 + e];
+                                continue;
+                            }
+                            let lo = blk[lane * 32 + t * 8 + e] as u16;
+                            let nw = blk[1024 + lane * 16 + t * 4 + (e & 3)];
+                            let nib = ((nw >> (4 * (e >> 2))) & 15) as i32;
+                            let mut hb = (((nib & 7) + base) | ((nib >> 3) << 7)) as u16;
+                            for j in 0..tr[0] as usize {
+                                let ent = tr[1 + j];
+                                let pos = ent >> 8;
+                                if (pos >> 5) as usize == lane && ((pos >> 3) & 3) as usize == t && (pos & 7) as usize == e {
+                                    hb = (ent & 0xff) as u16;
+                                }
+                            }
+                            out[dst] = (hb << 8) | lo;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `y[m][n] = x[m][k] . W[n][k]^T` straight through the coded kernel, for tests and benches.
+/// `Ok(true)`: served; `Ok(false)`: the dispatcher declined (the caller must use the raw copy).
+pub fn skinny_gemm_coded(s: &Stream, x: *const c_void, c: &CodedMat, y: *mut c_void, m: usize, n: usize) -> Result<bool, i32> {
+    let rc = unsafe {
+        ty_skinny_gemm_coded(x, c.cw, c.rawtab, c.base, c.ks, c.nblk, y, m as c_int, n as c_int, c.k as c_int, s.as_ptr())
+    };
+    match rc {
+        0 => Ok(true),
+        1 => Ok(false),
+        neg => Err(-neg),
+    }
+}

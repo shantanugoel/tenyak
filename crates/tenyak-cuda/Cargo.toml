@@ -18,6 +18,10 @@ name = "skinnyfp8"
 path = "src/bin/skinnyfp8.rs"
 
 [[bin]]
+name = "skinnycoded"
+path = "src/bin/skinnycoded.rs"
+
+[[bin]]
 name = "zerocopy"
 path = "src/bin/zerocopy.rs"
 

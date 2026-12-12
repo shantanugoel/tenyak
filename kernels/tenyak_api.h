@@ -3,7 +3,7 @@
  * (crates/tenyak-cuda/src/*.rs).
  *
  * Every .cu that defines an extern "C" function (all but the skinny shards
- * tenyak_skinny_s*.cu, which define none) includes this header first, so nvcc
+ * tenyak_skinny_s*.cu and tenyak_skinny_coded_s*.cu, which define none) includes this header first, so nvcc
  * itself rejects a definition whose parameter types, constness, arity or
  * return type differ from the prototype here, and -Werror=missing-declarations (build.rs) rejects an
  * extern "C" definition that has no prototype. build.rs checks the Rust side:
@@ -376,6 +376,7 @@ int ty_ipc_close(void *p);
 int ty_host_to_device(void *dst, const void *src, size_t bytes);
 int ty_device_to_host(void *dst, const void *src, size_t bytes);
 int ty_memset(void *dst, int value, size_t bytes);
+int ty_memset_async(void *dst, int value, size_t bytes, void *stream);
 int ty_stream_create(void **s);
 int ty_stream_create_nb(void **s);
 int ty_stream_destroy(void *s);
@@ -419,6 +420,22 @@ int ty_graph_destroy(void *exec);
 int ty_skinny_gemm_fp8(const void *x, const void *w, float scale, void *y, int m, int n, int k,
                        void *stream);
 int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int n, int k, void *stream);
+/* Same contract as ty_skinny_gemm with W in the lossless 12-bit coded layout (tenyak_coded_fmt.h);
+ * the result is bit-identical to ty_skinny_gemm on the raw weights. `base`: the matrix's exponent
+ * window start (0..120); `ks`/`nblk`: the K split and blocks per (row, slice) it was packed with.
+ * Returns 1 when the caller must use the raw weights instead (m, k, ks, alignment, env). */
+int ty_skinny_gemm_coded(const void *x, const void *cw, const void *rawtab, int base, int ks,
+                         int nblk, void *y, int m, int n, int k, void *stream);
+/* the K split (1, 2 or 4) ty_skinny_gemm uses for an (n, k) GEMM under the current environment */
+int ty_skinny_ks(int n, int k);
+
+/* ---- tenyak_codec.cu ---- (device packer of the coded layout; see its header) */
+int ty_codec_hist(const void *w, size_t count, unsigned long long *hist, void *stream);
+int ty_codec_encode(const void *w, int n, int k, int ks, int nblk, int base, void *cw,
+                    unsigned long long *stats, int *ovf_list, int ovf_cap, void *stream);
+int ty_codec_raw_fill(const void *w, int n, int k, int ks, int nblk, void *cw, void *rawtab,
+                      const int *ovf_sorted, int count, void *stream);
+int ty_codec_zero_trailers(void *cw, size_t nblocks, void *stream);
 
 /* ---- tenyak_vision.cu ---- */
 int ty_vision_layernorm(const void *x, const void *w, const void *b, void *out, int rows, int dim,

@@ -40,6 +40,25 @@ Decode runs at 1.13× its weight-read floor: 6.6 GB/token is 28.3 ms at
 233 GB/s. QSA reads at most 2,051 KV positions per query, so decode stays
 almost flat as context grows.
 
+**Coded dense weights** (`TENYAK_CODED`, #60, `63f9bfb`..): the dense BF16 matrices a decode token reads
+(`lm_head`, GDN `in_proj_qkv`/`in_proj_z`/`out_proj`, QSA `q_proj`/`o_proj`, PLE, the MTP head) are
+also kept as a lossless 12-bit coded copy (1,552 B per 1,024 weights, 0.758× the bytes) that the skinny GEMV
+decodes back to the exact BF16 bit patterns: every logit is bit-identical to the BF16 path. One stream, plain
+(`TENYAK_SPEC_K=0`), `ctxbench --slots 1 --len L --chunk L --decode 256 --repeat 2 --wait-resident`, pass 2,
+`tools/gpu --exclusive`, `TENYAK_CODED=0` and `1` alternated twice:
+
+| ms/token | FP8, 512 | FP8, 8k | BF16, 512 | BF16, 8k |
+|---|---:|---:|---:|---:|
+| `TENYAK_CODED=0` | 27.31 / 27.31 | 27.47 / 27.41 | 31.71 / 31.69 | 32.05 / 31.90 |
+| `TENYAK_CODED=1` | 23.31 / 23.29 | 23.52 / 23.58 | 27.42 / 27.42 | 27.69 / 27.72 |
+| saving | 4.0 | 3.9 | 4.3 | 4.3 |
+
+113 of 115 candidate matrices are coded (two small matrices (2048×2048 and 2048×4096) exceed the 1 % raw-block rule and stay
+raw); the slab is 2.80 GiB, packed in ≈0.2 s on a side stream after the first forward, and prefill (5.43k vs
+5.40k tok/s at 8k) is unchanged because it reads the raw weights. Micro-benchmark (`skinnycoded --bench`, real
+weights): coded/raw time at M = 1 is 0.74 on `lm_head` (3.23 vs 4.35 ms), 0.76-0.78 on the 8k-row projections and
+0.77 on the KS = 2 `out_proj`/`o_proj`; it is capped at M ≤ 8 for KS = 2.
+
 FP8 reads 5.64 GB/token (trunk 3.62, routed experts 1.01, `lm_head` 1.02), a
 24.0 ms floor at 235 GB/s. Plain decode is 1.12× that at 8k and 1.35× at 512k.
 

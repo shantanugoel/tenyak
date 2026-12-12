@@ -40,7 +40,9 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Inkling decode at 1.46× its 23.4 ms floor | **open**: expert GEMVs at 70% of bandwidth (+3.4 ms), 96 single-block `k_attn_res` 3.2 ms, ~20 small kernels ~3 ms; KV is not the gap | #66 |
 | MTP head KV holds its own draft rows at depth ≥ 2 (vLLM rebuilds them) | **open**: negligible at measured scale; unmeasured since k=2 | — |
 | L2 prefetch / persistence of weights | **rejected**: slower in every form; `createpolicy` faults on sm_121 | b7e7e0d |
+| Lossless 12-bit coded dense BF16 decode weights (`lm_head`, GDN, QSA, PLE, MTP / DFlash heads), 1,552 B per 1,024 weights, exact escapes | **adopted**: 27.3 → 23.3 ms/token (FP8) and 31.7 → 27.4 (BF16) at 512 and 8k, bit-identical (coded == raw on every logit, both checkpoints); +2.8 GiB resident | #60, `skinnycoded --bench` |
 | Exact `lm_head` pruning for the trunk | **rejected** (analysis): bounds looser than the logit margins | — |
+| Certified screened `lm_head` (INT8 / 8-bit-plane screen, bound + exact rescore of survivors) | **marginal, not integrated**: the bound holds (100 % containment on 880-2,047 real decode rows per class, negative control breaks it), V2 survivors are tens to a few hundred rows, but a 1-byte/weight stream is 2.2 ms against the 3.23 ms coded head: ≈1.0 ms ceiling, ≈0.8-0.95 after selection and fallbacks | #65, `docs/research/screened-lm-head.md` |
 | Blocking CUDA sync; pinning to the fast cores | **rejected**: blocking −2%; affinity no change | `TENYAK_CUDA_BLOCK` |
 
 ## n-gram table

@@ -2,6 +2,7 @@
 //! model architectures (Qwen4-35B-A3B, Inkling-2).
 
 pub mod benchprompt;
+pub mod coded;
 pub mod dflash;
 pub mod drafter;
 pub mod dspark;

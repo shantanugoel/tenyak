@@ -423,23 +423,34 @@ fn main() {
     );
 
     // weights, if the store can be opened (all shards present)
-    let (weight_bytes, ngram_bytes, ngram_row_bytes) =
+    let (weight_bytes, ngram_bytes, ngram_row_bytes, coded_bytes) =
         match ModelStore::open_with_options(model_dir, tenyak_model::StoreOptions { include_mtp: mtp_wanted }) {
             Ok(s) => {
                 let row = s.ngram.as_ref().map(|t| t.row_bytes as u64);
-                (s.warmable_bytes(), s.ngram_bytes(), row)
+                let (warmable, ngram) = (s.warmable_bytes(), s.ngram_bytes());
+                // the coded copy of the decode weights (#60) is a second resident slab, planned from shapes
+                let store = std::sync::Arc::new(s);
+                let coded = match tenyak_engine::weights::Weights::resolve(store.clone(), tc) {
+                    Ok(w) => tenyak_engine::coded::CodedState::new(&w, &store, tenyak_engine::coded::coded_mode()).planned_bytes() as u64,
+                    Err(_) => 0,
+                };
+                (warmable, ngram, row, coded)
             }
             Err(e) => {
                 println!("(weights not fully present: {e})");
-                (0, 0, None)
+                (0, 0, None, 0)
             }
         };
+    let weight_raw_bytes = weight_bytes;
+    // everything below budgets `weight_bytes` as resident: the coded slab is resident too
+    let weight_bytes = weight_bytes + coded_bytes;
     if weight_bytes > 0 {
         println!(
-            "weights: {:.1} GiB resident (experts + dense), n-gram table {:.1} GiB streamed, total params {:.2}B",
+            "weights: {:.1} GiB resident (experts + dense{}), n-gram table {:.1} GiB streamed, total params {:.2}B",
             gib(weight_bytes),
+            if coded_bytes > 0 { format!(", of which {:.2} GiB the coded decode copy, TENYAK_CODED=0 to drop it", gib(coded_bytes)) } else { String::new() },
             gib(ngram_bytes),
-            (weight_bytes + ngram_bytes) as f64 / 2.0 / 1e9
+            (weight_raw_bytes + ngram_bytes) as f64 / 2.0 / 1e9
         );
     }
 
@@ -516,6 +527,30 @@ fn main() {
         .max(tenyak_engine::scheduler::SPEC_MAX_K + 1)
         .max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
     let ws = Workspace::new(tc, max_tokens, logits_rows).expect("workspace");
+    // The engine decides the coded slab's fit from this very rule (`Qwen4Runner::build`): it stays
+    // off when it would cut the warm budget below the weights (the 8 GiB margin is the warmer's).
+    let (weight_bytes, coded_bytes) = match tenyak_engine::coded::headroom_verdict(
+        info.total_mem as u64,
+        (state.device_bytes() + ws.device_bytes()) as u64 + (8u64 << 30),
+        weight_raw_bytes,
+        0,
+        coded_bytes,
+        None,
+    ) {
+        Some(why) => {
+            println!("coded decode copy: OFF at this configuration, so not counted below: {why}");
+            (weight_raw_bytes, 0)
+        }
+        None => (weight_bytes, coded_bytes),
+    };
+    if coded_bytes > 0 {
+        println!(
+            "coded decode copy: {:.2} GiB resident, counted above (each tenyak-hold client pays its own slab; \
+             the engine also turns it off at start-up when MemAvailable would drop under the {:.0} GiB margin)",
+            gib(coded_bytes),
+            gib(tenyak_engine::memguard::MARGIN)
+        );
+    }
     let (fixed, per_token) = state.per_slot_bytes();
     println!(
         "state ({} KV rows): {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
@@ -598,6 +633,7 @@ fn main() {
     // overage instead: a planner reading this must be able to see that a
     // configuration does not fit.
     let headroom = total_mem as i128 - used as i128;
+    let memguard_margin = tenyak_engine::memguard::MARGIN;
     println!("--- what the engine allocates that memplan used to omit ---");
     if mtp {
         println!("MTP head KV rows ({slots} x {max_len} x one layer): {:.2} GiB", gib(head_kv));
@@ -643,6 +679,15 @@ fn main() {
             } else {
                 ""
             }
+        );
+    }
+    if coded_bytes > 0 && headroom < memguard_margin as i128 {
+        println!(
+            "note: headroom {:.1} GiB with the coded copy ({:.1} GiB without) is under the {:.0} GiB margin: the engine's late check (MemAvailable, once the weights are resident) \
+             will most likely turn coding off, logged as `[coded] off: ... does not fit`; decode then reads the raw weights",
+            headroom as f64 / (1024.0 * 1024.0 * 1024.0),
+            (headroom + coded_bytes as i128) as f64 / (1024.0 * 1024.0 * 1024.0),
+            gib(memguard_margin)
         );
     }
     if headroom < 0 {

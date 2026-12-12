@@ -634,16 +634,20 @@ impl Engine {
         ops::add(s, df.x.as_ptr(), df.r.as_ptr(), df.r.as_ptr(), hb).map_err(e("add"))?;
         ops::rmsnorm(s, df.r.as_ptr(), df.wp(df.norm), df.n.as_ptr(), rows, H, EPS, false).map_err(e("norm"))?;
         let head = rt.store.device_ptr(q.w.lm_head)? as *const c_void;
+        // the first `cols` rows of the head are a row prefix of its coded copy when it has one
+        let gemm_head = |a_: *const c_void, c_: *mut c_void, mm: usize, n: usize| {
+            q.gemm_w(rt, a_, q.w.lm_head, head, c_, mm, n, H).map_err(e("lm_head"))
+        };
         let (r0, nr) = if m == 1 { (1, np) } else { (0, rows) };
         let src = at(&df.n, r0 * H) as *const c_void;
         match &df.head_q {
             Some((hq, hs)) if df.head_q_cols >= cols && nr <= 8 && (H & 7) == 0 => {
                 match tenyak_cuda::kernels::skinny_gemm_fp8(s, src, hq.as_ptr(), *hs, df.logits.as_ptr(), nr, cols, H) {
                     Ok(()) => {}
-                    Err(_) => gemm(src, head, df.logits.as_ptr(), nr, cols, H, "lm_head")?,
+                    Err(_) => gemm_head(src, df.logits.as_ptr(), nr, cols)?,
                 }
             }
-            _ => gemm(src, head, df.logits.as_ptr(), nr, cols, H, "lm_head")?,
+            _ => gemm_head(src, df.logits.as_ptr(), nr, cols)?,
         }
         dk::topk16(s, df.logits.as_ptr(), nr, cols, cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.cand_v.as_ptr() as *mut f32, df.cand_i.as_ptr() as *mut i32)
             .map_err(e("topk"))?;

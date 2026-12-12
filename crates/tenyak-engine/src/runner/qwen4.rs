@@ -20,6 +20,10 @@ use crate::workspace::Workspace;
 /// Architecture-specific state and workspaces for Qwen4-MoE.
 pub struct Qwen4Runner {
     pub cfg: TextConfig,
+    /// Lossless 12-bit coded copies of the decode weights (`TENYAK_CODED`).  Declared before `w`
+    /// on purpose: fields drop in order, and the packer's side stream may still be reading the
+    /// raw weights, which `w` (the last owner of the store) frees or, from a holder, unmaps.
+    pub(crate) coded: crate::coded::CodedState,
     pub w: Weights,
     pub rope: RopeTable,
     pub ws: Workspace,
@@ -96,6 +100,8 @@ impl Qwen4Runner {
         let video_token_id = model_cfg.video_token_id;
 
         let w = Weights::resolve(store.clone(), &cfg)?;
+        // the coded copy of the decode weights (#60): planned from shapes alone, packed after the first forward
+        let mut coded = crate::coded::CodedState::new(&w, store, crate::coded::coded_mode());
         let max_len = if kv_cache.is_some() {
             StatePool::paged_layout(&cfg, max_len).0
         } else {
@@ -112,7 +118,26 @@ impl Qwen4Runner {
         // and workspace already claimed.
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
-            let claimed = state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + margin;
+            let base_claimed = state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + margin;
+            // the coded slab (#60) must not come out of the warmer's budget or the box's margin:
+            // if it would, coding is off for this run, decided here before anything is reduced
+            // (weights imported from a holder are resident in the holder: only the margin check applies)
+            let (warmable, resident) = if store.is_imported() {
+                (0, 0)
+            } else {
+                (store.warmable_bytes(), store.resident_bytes())
+            };
+            if let Some(why) = crate::coded::headroom_verdict(
+                info.total_mem as u64,
+                base_claimed as u64,
+                warmable,
+                resident,
+                coded.planned_bytes() as u64,
+                crate::memguard::mem_available(),
+            ) {
+                coded.disable(&why);
+            }
+            let claimed = base_claimed + coded.planned_bytes();
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);
             if budget < store.warmable_bytes() {
@@ -242,6 +267,7 @@ impl Qwen4Runner {
             inject_router_dir: std::env::var("TENYAK_ROUTER_DIR").ok(),
             inject_mtp_dir: None,
             drafter,
+            coded,
             mrope_spans: vec![Vec::new(); slots],
             img_rope_base: 0,
             img_rope_cap: 0,

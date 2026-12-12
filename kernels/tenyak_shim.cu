@@ -68,7 +68,12 @@ extern "C" int ty_malloc(void **p, size_t bytes) {
         const char *e = getenv("TENYAK_POISON");
         poison = e ? atoi(e) : -1;
     }
-    if (poison >= 0 && bytes) TY_CHECK(cudaMemset(*p, poison, bytes));
+    if (poison >= 0 && bytes) {
+        TY_CHECK(cudaMemset(*p, poison, bytes));
+        // the fill runs on the legacy stream, which does not order against a
+        // non-blocking stream (the coded packer's): finish it before returning
+        TY_CHECK(cudaStreamSynchronize(0));
+    }
     return 0;
 }
 extern "C" int ty_free(void *p) {
@@ -106,6 +111,11 @@ extern "C" int ty_device_to_host(void *dst, const void *src, size_t bytes) {
 }
 extern "C" int ty_memset(void *dst, int value, size_t bytes) {
     TY_CHECK(cudaMemset(dst, value, bytes));
+    return 0;
+}
+
+extern "C" int ty_memset_async(void *dst, int value, size_t bytes, void *stream) {
+    TY_CHECK(cudaMemsetAsync(dst, value, bytes, (cudaStream_t)stream));
     return 0;
 }
 
