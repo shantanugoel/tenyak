@@ -44,7 +44,10 @@ on short prompts, like Qwen4's chat sets.
   CUDA graph is captured and decode is eager (35.6 ms/step against 27.7 at 8k).
   Use `ctxbench --warm-first` or pass 2; `kbreak.py` refuses eager steps.
 - **Floors:** `tools/prof/floor.py MODEL` gives the bytes read per decode token
-  from the checkpoint headers, and their time at 235 GB/s.
+  from the checkpoint headers, and their time at 235 GB/s. For a checkpoint whose dense matrices
+  are coded (#60) it prints two: the raw one, and the bytes the coded kernel actually fetches when
+  given the engine's `[coded]` line (`--coded-log CTXBENCH.log`, or `--coded-raw R --coded-read C`;
+  both count the matrices a plain decode token reads, MTP heads excluded).
 - **Regression gate:** `tools/gate perf` compares against
   `bench/baseline.json`. Tolerances: prefill 2.5%, decode 2%, multibench 3%.
 

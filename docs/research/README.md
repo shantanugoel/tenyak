@@ -35,8 +35,8 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Fused hyper-connection kernels for small T | **adopted**: 41.9 → 38.7 ms with graphs | bc48edc |
 | Merge same-input GEMVs / fuse small kernels further | **rejected** (analysis): under PDL they are already hidden | — |
 | Rewrite GDN recurrent decode kernel (FLA-style) | **rejected** (analysis): ≤ 1.4 ms available; recurrence hidden under PDL | — |
-| Persistent decode megakernel | **open**: not pursued; decode is at 1.13× its floor | — |
-| Qwen4 FP8 decode growth with context: single-block `k_qsa_select`, indexer scoring | **open**: 8k → 512k adds 7.5 ms/token, 92% of it select (0.25 → 4.98 ms) and scoring (0.27 → 2.37) | #66, #33 |
+| Persistent decode megakernel | **open**: not pursued; Qwen4 decode is at 1.14× its bytes-actually-read floor (FP8 8k: 23.44 vs 20.56 ms; hyper-connections 2.5 ms and the MoE gap are what is left) | #66 |
+| Qwen4 FP8 decode growth with context: single-block `k_qsa_select`, indexer scoring | **select adopted** (G4's multi-block select, #33): 512k select 4.98 → 0.47 ms, and 8k → 512k now adds 2.6 ms/token (23.44 → 26.06). **Scoring is open**: 0.26 → 2.35 ms at 512k against a ~1.4 ms floor for the pooled keys (`k_qsa_score` 224 µs per call at 512k, floor ~143 µs) | #66, #33 |
 | Inkling decode at 1.46× its 23.4 ms floor | **open**: expert GEMVs at 70% of bandwidth (+3.4 ms), 96 single-block `k_attn_res` 3.2 ms, ~20 small kernels ~3 ms; KV is not the gap | #66 |
 | MTP head KV holds its own draft rows at depth ≥ 2 (vLLM rebuilds them) | **open**: negligible at measured scale; unmeasured since k=2 | — |
 | L2 prefetch / persistence of weights | **rejected**: slower in every form; `createpolicy` faults on sm_121 | b7e7e0d |

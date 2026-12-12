@@ -17,7 +17,7 @@ under `tools/gpu --exclusive`. Method and hardware: [README](README.md).
 | resident weights | 18.8 GiB |
 | 1 stream, short prompt: plain / DSpark MTP | 31.5 / **42.0** tok/s (through `tenyak-serve`: 44.6–46.8) |
 | 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |
-| plain decode at 8k / 64k / 128k | 27.8 / 22.3 / 18.3 tok/s (were 25.9 / 18.4 / 13.8) |
+| plain decode at 8k / 64k | **32.4 / 25.2** tok/s at `0fe882a` (30.85 / 39.7 ms; 128k not re-measured: 18.3 tok/s at `c08b105`) |
 | prefill at 8k / 64k / 128k | 3,203 / 2,597 / 2,100 tok/s (were 3,238 / 2,396 / 1,755) |
 | next-turn TTFT, cached, 10k / 38k / 69k history | **0.30 / 0.35 / 0.47 s** (cold: 3.6 / 14.0 / 29.6 s) |
 | boot: cold, every weight on the device / warm first token | 2.9 s / **0.94 s** (were 5.2–5.4 s / 2.3–3.3 s) |
@@ -93,44 +93,61 @@ changed, so greedy output differs from the old build after a few tokens. On
 with mean dNLL −4e-4 and mean KLD 9e-4. Changing the old build's prefill chunk
 gives 478, +1.4e-2 and 1.0e-2, so the change is within the noise.
 
-**Floor and where plain decode goes** (decode kernels as of `c08b105`;
+**Floor and where plain decode goes** (issue #66; decode kernels before = main `f509cae` with #60/#62, after = `0fe882a`;
 `tools/prof/floor.py` for bytes, `tools/prof/decbreak` for the trace, `ctxbench
---decode 256 --repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`):
+--decode 256 --repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`, `tools/gpu --exclusive`):
 
 A token reads 5.49 GB of weights (48 layer visits: 2.73 GB dense, 1.84 GB for 8
 of 128 experts per visit, 0.92 GB `lm_head`), 23.4 ms at 235 GB/s, plus the KV
 it attends over: 6 MB at 32 tokens, 436 MB at 8k (167.8 MB sliding window,
 268.4 MB global).
 
-| context | 32 tokens | 8k |
-|---|---:|---:|
-| ms/token | 34.11 | 35.80 |
-| floor (weights + KV) | 23.40 | 25.23 |
-| ratio | 1.46× | 1.42× |
+| context | 32 tokens before | 32 tokens after | 8k before | 8k after |
+|---|---:|---:|---:|---:|
+| ms/token | 34.05 | **29.28** | 35.80 | **30.85** |
+| floor (weights + KV) | 23.40 | 23.40 | 25.23 | 25.23 |
+| ratio | 1.46× | **1.25×** | 1.42× | **1.22×** |
 
-| bucket, ms per token (nsys, PDL on, marginal) | 32 tokens | 8k |
-|---|---:|---:|
-| MoE (expert GEMMs 11.2, router, sort, quantise, SwiGLU, combine) | 12.41 | 12.43 |
-| attention block (`k_attn_res`, decode attention, short conv, message gate) | 8.40 | 9.94 |
-| dense GEMMs | 8.87 | 9.04 |
-| `lm_head` | 3.92 | 3.93 |
-| drafter context write (outside the graph), other, idle gaps | 0.15, 0.02, 0.06 | 0.15, 0.01, 0.07 |
-| GPU span | 33.83 | 35.58 |
-| host gap between steps | 0.89 | 0.92 |
+| bucket, ms per token (nsys, PDL on, marginal) | 32 before | 32 after | 8k before | 8k after |
+|---|---:|---:|---:|---:|
+| MoE (expert GEMMs, router, sort, quantise, SwiGLU, combine) | 12.37 | 10.51 | 12.46 | 10.62 |
+| attention block (`k_attn_res`, decode attention, short conv, message gate) | 8.41 | 5.04 | 9.97 | 6.58 |
+| dense GEMMs | 8.89 | 9.03 | 9.08 | 9.20 |
+| `lm_head` | 3.93 | 3.95 | 3.95 | 3.97 |
+| GPU span | 33.84 | 28.75 | 35.69 | 30.60 |
+| host gap between steps | 0.91 | 0.99 | 0.93 | 0.99 |
 
-- `lm_head` runs at the floor (922 MB in 3.9 ms, 235 GB/s). The 10.5 ms over it
-  is spread over fixed-cost kernels. MoE +4.6 ms: the NVFP4/MXFP8 expert GEMVs read
-  their 1.84 GB at 164 GB/s (70%: 11.2 ms against 7.8) and the router, sort,
-  quantise, SwiGLU and combine kernels add 1.2. Dense + attention block +5.7 ms:
-  96 single-block `k_attn_res` launches cost 3.2 ms, and short conv, message
-  gate, cross-pass and decode attention are small kernels that PDL does not fully
-  hide.
-- The KV is not where the gap is: from 32 tokens to 8k the step grows 1.7 ms
-  and the floor 1.8 ms (`k_attn_decode_gqa` 1.76 → 3.07 ms). An FP8 KV cache can
-  take at most half of that: 0.9 ms at 8k. At 128k the KV floor is 19.0 ms of
-  the 54.6 ms step, so it can pay there (up to ~9.5 ms).
+Two changes made the difference (each measured alone with `ctxbench`, base and new alternated twice in one lease):
+
+- **Loop-state kernels** (`k_attn_res`, `k_cross_pass_msgs_layer`, `k_msg_gate_prep`): the original ran up to 23
+  block reductions one after another from one block, with 528 B of stack. The new kernels keep each row's state in
+  registers and reduce several values per block pass, with the same tree per value, so the output is bit-identical
+  (`inkattncheck`: 2,352 cases, 121.5 M output words, 0 differing, 4 negative controls caught; end to end `nllcheck`
+  save files byte-identical, `rowinv` at T = 8 / 16 identical across all 48 visits, `bench/ref` reproduced exactly with
+  `TENYAK_INKLING_MOED_MAX_T=0`). `k_attn_res` goes 30.1 → 7.5 µs a call with PDL off (96 calls), `k_cross_pass_msgs_layer`
+  13.8 → 6.9, `k_msg_gate_prep` 3.6 → 1.8. Step: −2.7 ms at 32 tokens, −2.4 at 64, −2.7 at 8k.
+  `TENYAK_INKLING_ATTN_RES=ref` runs the old kernels.
+- **Decode expert kernels** (`k_moed_*`, `TENYAK_INKLING_MOED_MAX_T`, default 16): for T ≤ 16 rows the expert
+  GEMMs are memory-bound GEMV-style kernels instead of the tensor-core GEMM, whose 36 × 129 grid at T = 1 has only 288
+  live blocks, two stages and 69% of the bandwidth. They read the 1.58 GB of NVFP4 experts at 198 GB/s (84%; w13 114 µs
+  for 23.9 MB = 209 GB/s, w2 67 µs for 11.9 MB = 178 GB/s, PDL off) against 162 GB/s before, and the 4 MXFP8 visits at
+  221 / 204 GB/s. Step: −2.4 ms at 32 tokens (31.56 → 29.13 with Fix A in both), 4 streams plain 67.9 → 76.3 tok/s,
+  DSpark 68.0 → 75.7. Not bit-identical to the GEMM (see Correctness): plain greedy output moves.
+
+- `lm_head` runs at the floor (922 MB in 3.9 ms, 235 GB/s). The 5.9 ms still over the floor at 32 tokens (PDL off,
+  per kernel, 1,383 kernels a step): the expert kernels 1.4 ms over their bytes (7.98 + 1.22 ms for 1.84 GB, floor
+  7.83), the message gates 1.6 ms (down GEMV 0.45, `k_msg_gate_up_part` 0.55, `k_msg_gate_norm_write` 0.42, prep
+  0.17) for 0.48 ms of bytes, `k_router_topk` 0.37, short conv 0.6, decode attention + combine + `rel_logits`
+  0.96, and ~20 small kernels. PDL hides part of each.
+- The KV is not where the gap is: from 32 tokens to 8k the step grows 1.6 ms
+  and the floor 1.8 ms (`k_attn_decode_gqa` 15 → 51 µs a call). An FP8 KV cache can
+  take at most half of that: 0.9 ms at 8k (30.85 → 30.47 measured). At 128k the KV floor is 19.0 ms of
+  the 54.6 ms step (measured before #66), so it can pay there (up to ~9.5 ms). 64k now decodes in 39.7 ms.
 - Issue #66 estimated 22.6 ms; it left out the expert block scales and the
   four MXFP8 layers (8-bit weights), which put the weight floor at 23.4 ms.
+- Follow-ups from this breakdown (issues filed from `followups.md`): coded dense weights for Inkling (the dense
+  2.73 GB and `lm_head` already stream at 231–235 GB/s, so only fewer bytes help), the message-gate chain, the
+  residual in the decode expert kernels, and the short-context attention fixed cost.
 
 ## Prefill
 
@@ -326,3 +343,37 @@ On code, fp8's KLD is 1.10× the floor, still inside 2×.
   fp8 output differs from the bf16 references after 4 to 18 tokens (greedy
   decoding amplifies the quantisation noise): expected, and why the fp8 gate row
   compares fp8 with fp8.
+
+### Decode expert kernels (issue #66)
+
+`k_moed_*` replace the tensor-core expert GEMM for T ≤ 16 rows by default. They are row-invariant (each row is
+summed in the same order whatever T) but not bit-identical to the GEMM, so plain greedy output moved and
+`bench/ref/inkling_multi-{1x,4x}` were re-recorded: with `TENYAK_INKLING_MOED_MAX_T=0` the old references are
+reproduced bit for bit; with the default, 4x stream 0 diverges after 172 tokens and stream 3 after 92 (streams 1, 2
+unchanged), 1x after 52. What vouches for the change:
+
+- `inkmoedcheck`: all four kernels (w13 / w2 × NVFP4 / MXFP8) against a bit-exact f32 model of their order and a
+  float64 model, T ∈ {1, 2, 4, 8, 16}, top_k ∈ {2, 3, 4, 6, 8, 9}, H = 2304 and 512, repeated and out-of-range router
+  ids, zero amax, `w_denom` null and set, soft caps on and off, and cancelling data that makes any reordering of the
+  reduction visible: 360 cases, 4.1 M output words, w2 bit-exact, w13 within one bf16 ulp of the host's libm (2 of 952,320
+  words), a T-row call equal to T one-row calls; negative controls (dropped block scales, dropped last pass, two
+  lanes swapped, a flipped bit) caught for both formats. Under `memcheck --padding 4096` and `racecheck` (`--quick`).
+- `forwardcheck` against the FP32+W4A4 oracle with `TENYAK_INKLING_MOED_MAX_T=32` so the 32-token goldens take the
+  decode kernels on all 48 visits (NVFP4 and the 4 MXFP8): 436 / 436 checks pass.
+- End to end, `nllcheck` on `essay.ids` (6,144 positions, the last 512 decoded one token at a time, every decoded
+  position's KLD kept; `--kld-tail-stride 1`), old path at chunk 2,048 as the reference:
+
+| | decoded tail argmax | mean ΔNLL | tail KLD mean / p99 |
+|---|---:|---:|---:|
+| floor: old path, chunk 1,024 | 476 / 512 (93.0%) | +2.8e-4 | 1.12e-2 / 7.2e-2 |
+| decode kernels, chunk 2,048 | 510 / 512 (99.6%) | −5.3e-4 | **8.8e-5** / 1.07e-3 |
+| negative control: NVFP4 block scales dropped | 73 / 512 | +3.5 | 3.6 / 8.7 |
+| negative control: MXFP8 weight block scales dropped | 197 / 512 | +3.7 | 3.5 / 12.8 |
+
+  (0.008× the floor; both controls fail the bar of 2× the floor by two orders of magnitude.) `tools/gate inkling`
+  gates the same two rows.
+- DSpark equals plain at 1x and 4x with the new default (`multibench`, and the gate's rows); `logprobcheck --spec-only`
+  passes; `structcheck` has one failing row, "plain, json_schema, sampled (seed 7)" (the sampled output runs on to the
+  200-token cap without closing the object), and fails identically on `f509cae` and with
+  `TENYAK_INKLING_MOED_MAX_T=0`, so it is not from this change (it is outside the gate, which runs `structcheck` on
+  Qwen4 only); its DSpark-equals-plain rows and both controls pass.

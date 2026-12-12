@@ -305,8 +305,10 @@ counting the n-gram table and `MemAvailable`.
 
 ## 4. Performance model
 
-* **Decode** is weight-bandwidth bound: ~6.6 GB/token at 233 GB/s is a
-  28.3 ms floor (BF16), and the engine runs at 1.13× of it. Kernels use
+* **Decode** is weight-bandwidth bound: ~6.6 GB/token as stored at 233 GB/s is a
+  28.3 ms floor (BF16). The coded dense weights (#60) read 0.86 GB less, so the floor
+  to hold a token against is the bytes-actually-read one (24.8 ms BF16 / 20.6 ms FP8 at 8k,
+  `tools/prof/floor.py --coded-log`), and the engine runs at 1.14× of it (28.22 / 23.44 ms). Kernels use
   programmatic dependent launch, so small kernels hide under the next GEMV's
   weight prefetch, and decode graphs are replayed up to 64 rows.
 * **Speculative decoding** reads dense weights once per step for several
