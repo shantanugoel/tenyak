@@ -39,11 +39,13 @@ fn gib(b: u64) -> f64 {
 }
 
 /// The per-forward workspaces `forward.rs` allocates *outside* `Workspace`:
-/// the MoE grouped-GEMM scratch, the GDN chunk pre-pass and the QSA indexer's
-/// score buffer.  `memplan` used to omit all of them, which is most of why its
-/// total read ~6 GiB low.  The pinned n-gram staging is added by the caller,
-/// which has the store and so knows the real row size.
-fn forward_workspaces(tc: &tenyak_model::TextConfig, max_tokens: usize, slots: usize, max_groups: usize) -> (u64, u64, u64) {
+/// the MoE grouped-GEMM scratch, the GDN chunk pre-pass and the QSA workspace
+/// (`qsa_ws` = the larger of the indexer's row-batched score buffer and the
+/// attention's split-K scratch; the indexer's part is returned too).  `memplan`
+/// used to omit all of them, which is most of why its total read ~6 GiB low.
+/// The pinned n-gram staging is added by the caller, which has the store and so
+/// knows the real row size.
+fn forward_workspaces(tc: &tenyak_model::TextConfig, max_tokens: usize, slots: usize, max_groups: usize) -> (u64, u64, u64, u64) {
     let moe = kernels::moe_workspace_bytes(
         max_tokens,
         tc.num_experts,
@@ -66,7 +68,7 @@ fn forward_workspaces(tc: &tenyak_model::TextConfig, max_tokens: usize, slots: u
         tc.indexer_budget + tc.indexer_compress_ratio - 1,
     ) as u64;
     let qsa = qsa_idx.max(qsa_attn);
-    (moe.max(256), gdn.max(256), qsa.max(256))
+    (moe.max(256), gdn.max(256), qsa.max(256), qsa_idx)
 }
 
 /// The DFlash2 drafter's resident footprint, when it is the drafter.
@@ -590,7 +592,7 @@ fn main() {
     } else {
         0
     };
-    let (moe_ws, gdn_ws, qsa_ws) = forward_workspaces(tc, max_tokens, slots, state.max_groups);
+    let (moe_ws, gdn_ws, qsa_ws, qsa_idx_ws) = forward_workspaces(tc, max_tokens, slots, state.max_groups);
     // Pinned n-gram staging: `max_tokens x ngram_heads() x row_bytes x layers`.
     // The row size comes from the store when it opened (128 dims x 2 B); the
     // engine falls back to 0 (-> the 4096 floor) when there is no table.
@@ -639,7 +641,12 @@ fn main() {
         println!("MTP head KV rows ({slots} x {max_len} x one layer): {:.2} GiB", gib(head_kv));
         println!("MTP head workspace ({mtp_rows} rows): {:.2} GiB", gib(mtp_ws));
     }
-    println!("QSA indexer score workspace (qsa_ws, {max_tokens} x {} groups): {:.2} GiB", state.max_groups, gib(qsa_ws));
+    println!(
+        "QSA workspace (qsa_ws = max(indexer in row batches, attention), {max_tokens} rows x {} groups; the indexer alone: {:.2} GiB): {:.2} GiB",
+        state.max_groups,
+        gib(qsa_idx_ws),
+        gib(qsa_ws)
+    );
     println!("MoE grouped-GEMM scratch: {:.2} GiB", gib(moe_ws));
     println!("GDN chunk pre-pass: {:.2} GiB", gib(gdn_ws));
     println!("n-gram pinned staging: {:.2} GiB", gib(pinned));
