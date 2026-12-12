@@ -9,7 +9,9 @@
 
 | | Qwen4-35B-A3B FP8 | Qwen4-35B-A3B BF16 | Inkling-2-Mini |
 |---|---:|---:|---:|
-| context per slot (4 slots) | 512k | 128k (512k with fp8 KV) | 384k |
+| max context per slot, 4 slots, bf16 KV | 704k | 320k | 512k |
+| max context per slot, 4 slots, fp8 KV | 1M | 640k | 896k |
+| memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 9.7 / 22.8 GiB | 11.1 / 9.2 GiB | 12.9 / 12.9 GiB |
 | resident weights | 37.0 GiB | 67.7 GiB | 18.8 GiB |
 | cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
 | 1-stream decode, best drafter | 72.2 tok/s (DFlash2) | 51.5 tok/s (DFlash2) | 42.0 tok/s (DSpark) |
@@ -24,8 +26,32 @@ Updated 2026-12-12 from the full gate run that re-recorded `bench/baseline.json`
 Not re-measured since #60/#66: FP8 64k decode and 64k prefill, Inkling 128k decode,
 Inkling's short-prompt 1- and 4-stream rows, and the TTFT rows.
 
+The decode, prefill, boot and TTFT rows were measured at the earlier preset contexts (4 slots at FP8 512k,
+BF16 128k, Inkling 384k), not at the maxima in the first rows; they were not re-measured.
+
 Inkling's TTFT rows are at 10k / 38k / 69k of history. Its 4-stream decode is
 on short prompts, like Qwen4's chat sets.
+
+## Verified maximum context
+
+The two max-context rows are the largest `--max-len` (a multiple of 64k, `--slots 4`, daily-preset flags) that ran
+on the real machine with **at least 8 GiB of `MemAvailable` left at the minimum**. Configs that ran with less are
+listed in each model's file as "absolute max, not recommended". Each config was one `tenyak-serve` under
+`tools/gpu --exclusive`, with nothing else heavy on the box (`memplan` allocates tens of GiB for Qwen4: never run it next to a
+server) and `MemAvailable` back above 110 GiB before the start:
+
+1. Boot, then wait until every weight is resident and `MemAvailable` is steady (and the coded-weights line is printed, for Qwen4).
+2. Four concurrent short chats, each checked for the right answer.
+3. One real-text request (Paul Graham essays plus this repo's docs and source, chat-templated by the server) of
+   63–92% of `--max-len` into one slot, while the other three slots stream long generations. A short chat afterwards must still answer correctly.
+4. `MemAvailable` sampled every 0.1 s throughout; the harness kills the server by PID if it drops under 6 GiB, so a
+   config that needs the last 6 GiB is reported as aborted, not pushed further.
+
+The KV cache is allocated up front, so the minimum is reached while the weights warm (Qwen4) or at the long prefill
+(Inkling) and does not depend much on how full the slot is. `memplan`'s "headroom" overstates what is really
+left by 8–9 GiB for Qwen4 and 9.5–10 GiB for Inkling (CUDA context, allocator slack and whatever else the plan leaves out),
+consistently across every run: a `memplan` headroom of about 17 GiB (Qwen4) or 18 GiB (Inkling) is what 8 GiB of real headroom takes.
+Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#verified-maximum-context-4-slots) and [`inkling-2-mini.md`](inkling-2-mini.md#verified-maximum-context-4-slots).
 
 ## Method
 

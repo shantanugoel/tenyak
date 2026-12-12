@@ -244,6 +244,33 @@ with a message naming the parts, instead of being OOM-killed
 drafter's 8 GiB and the snapshot pool. That is why it showed 34 GiB of headroom
 at 4 × 512k when about 12 GiB was really free.
 
+### Verified maximum context (4 slots)
+
+Largest per-slot `--max-len` with `--slots 4` that ran on the real machine, 2026-12-13, binaries from `96bff14`.
+Method: [`README.md`](README.md#verified-maximum-context). "Recommended" keeps at least 8 GiB of `MemAvailable` at the
+minimum; "absolute max" ran with less.
+
+```bash
+tools/gpu --exclusive ./target/release/tenyak-serve --model models/inkling-2-mini --listen 127.0.0.1:8123 \
+  --slots 4 --max-len L --prefix-store-dir DIR --prefix-store-gb 128 [--kv-cache-dtype fp8]
+```
+
+| KV | `--max-len` | `memplan` planned / headroom (GiB) | min `MemAvailable` (GiB) | result |
+|---|---:|---:|---:|---|
+| bf16 | 384k (393,216) | 81.0 / 40.7 | 31.18 | pass (memory); 364k-token prompt, 379 s |
+| bf16 | 512k (524,288) | 99.0 / 22.7 | **12.94** | **recommended max**; 484k-token prompt, 610 s |
+| bf16 | 576k | 108.0 / 13.7 | 5.94 | aborted by the 6 GiB watchdog while booting |
+| fp8 | 768k | 88.5 / 33.2 | 23.49 | pass; 725k-token prompt, 1,254 s |
+| fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93** | **recommended max**; 840k-token prompt, 1,559 s |
+| fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s |
+| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (the start-up guard wants about 113 GiB available) |
+
+Every passing run: four short chats correct, the long answer a correct one-sentence summary of the corpus, the three
+streaming slots kept decoding during the long prefill, a short chat correct afterwards, `oom_kill` unchanged. (The first
+384k run's long answer was empty: the 64-token cap ended inside Inkling's reasoning. The memory numbers stand; the re-run
+at 512k and the fp8 runs allowed 1,500 tokens.) `memplan`'s headroom overstated the real minimum by 9.5–10.1 GiB in every run
+that completed, so about 18 GiB of plan headroom is what 8 GiB of real `MemAvailable` takes.
+
 ## Boot
 
 | | now | `v0.8.0` |
