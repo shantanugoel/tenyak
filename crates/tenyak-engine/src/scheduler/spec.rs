@@ -152,27 +152,6 @@ fn geometric(q: f64, len: usize) -> Vec<f64> {
     (1..=len as i32).map(|i| q.powi(i)).collect()
 }
 
-/// A chain of `len` drafts whose expected accepted tokens are `expect`
-/// (`r^1 + .. + r^len` solved for `r`): what to weigh a drafter that does
-/// not report confidences (the MTP head, one sequence) by.
-fn chain_for_expected(expect: f64, len: usize) -> Vec<f64> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let target = expect.clamp(0.0, len as f64 - 0.01);
-    let (mut lo, mut hi) = (0.0f64, 1.0f64);
-    for _ in 0..30 {
-        let r = 0.5 * (lo + hi);
-        let sum: f64 = geometric(r, len).iter().sum();
-        if sum < target {
-            lo = r;
-        } else {
-            hi = r;
-        }
-    }
-    geometric(0.5 * (lo + hi), len)
-}
-
 /// `TENYAK_SPEC_TRACE=1`: log every multi-sequence speculative step.
 fn spec_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -272,6 +251,7 @@ impl Scheduler {
             .k
             .min(left.saturating_sub(1))
             .min(room.saturating_sub(2))
+            .min(self.engine.max_tokens().saturating_sub(1))
             .min(self.engine.logits_rows().saturating_sub(1))
             .min(SPEC_MAX_ROWS - 1);
         if k > SPEC_MAX_K && self.engine.kv_budget().is_some() && self.engine.kv_need(slot, seq_len + k + 1) > 0 {
@@ -361,12 +341,15 @@ impl Scheduler {
             let cost = |r: usize| eng.step_cost(r);
             let (ks, v_lookup) = plan_value(&[geometric(q, p.toks.len())], p.toks.len() + 1, cost);
             let km = model.drafts.len();
-            let chain_m = match (&model.chain, self.live[i].lookup.as_ref()) {
-                (Some(c), _) => c.clone(),
-                (None, Some(lk)) => chain_for_expected(lk.model_ema as f64, km),
-                (None, None) => Vec::new(),
+            // expected accepted tokens of the model's draft: its confidences' sum, or,
+            // for a drafter that reports none (the MTP head, one sequence), the
+            // average it has been accepting per step
+            let expect_m = match (&model.chain, self.live[i].lookup.as_ref()) {
+                (Some(c), _) => c.iter().sum::<f64>(),
+                (None, Some(lk)) if km > 0 => (lk.model_ema as f64).clamp(0.0, km as f64 - 0.01),
+                _ => 0.0,
             };
-            let v_model = (1.0 + chain_m.iter().sum::<f64>()) / cost(km + 1);
+            let v_model = (1.0 + expect_m) / cost(km + 1);
             let width = if cfg.full_width {
                 p.toks.len()
             } else if p.match_len >= cfg.strong {
@@ -544,7 +527,7 @@ impl Scheduler {
                 cand[j] = lchain.clone();
                 let v = plan_value(&cand, cap, cost).1;
                 if skip[j] || p.match_len >= cfg.strong || v > best {
-                    best = v.max(best);
+                    best = v;
                     head_valid[j] = Some(if skip[j] {
                         0
                     } else {
