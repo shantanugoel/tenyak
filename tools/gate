@@ -32,9 +32,9 @@ Stages
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~6 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
-           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV; racecheck (shared-memory
-           hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck, mtpcheck,
-           decodecheck, kvqcheck; qsaselcheck runs in its --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, and qsaselcheck; racecheck
+           (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
+           mtpcheck, decodecheck, kvqcheck and qsaselcheck; qsaselcheck runs in its --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
