@@ -104,7 +104,8 @@ fn usage() -> ! {
                             a scale per token and head: 1.89x the tokens per
                             GiB) or nvfp4 (E2M1 + E4M3 block scales:
                             3.14x; experimental, see docs/bench/qwen4-35b-a3b.md); the
-                            indexer keys stay bf16
+                            indexer keys stay bf16.  Inkling-2-Mini takes
+                            bf16 or fp8 only (nvfp4 is refused)
   --api-key KEY             require `Authorization: Bearer KEY` (default: none;
                             also read from TENYAK_API_KEY)
   --max-conns N             concurrent connections (default 64)

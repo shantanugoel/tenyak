@@ -197,7 +197,7 @@ and MTP (DSpark) on. Times are TTFT.
 | config | KV / state | notes |
 |---|---|---|
 | per sequence | 168.7 MiB fixed + 32.0 KiB/token | bf16 KV; only the 8 global visits grow |
-| per sequence, `--kv-cache-dtype fp8` | 168.7 MiB fixed + 16.5 KiB/token | the 8 global visits only: 1,056 B per token and layer (1,024 E4M3 + 8 × fp32 scales + padding); 51,150 tokens per GiB against 29,127 |
+| per sequence, `--kv-cache-dtype fp8` | 168.7 MiB fixed + 16.5 KiB/token | the 8 global visits only: 1,056 B per token and layer (1,024 E4M3 + 8 × fp32 scales, 0 B padding); 51,150 tokens per GiB against 29,127 including the 4.0 KiB/token drafter |
 | 4 × 393,216 | 48.7 GiB + 6.0 GiB drafter | the daily-server setting; `memplan`: 81.0 GiB planned, 31.3 GiB `MemAvailable` headroom |
 | 4 × 512k | 64.7 GiB + 8.0 GiB drafter | `memplan`: 99.0 GiB planned, about 13 GiB headroom; a live server left 13.7 GiB `MemAvailable` |
 | 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |

@@ -3239,6 +3239,7 @@ extern "C" int ty_inkling_sconv_dynamic(const void *x, const void *static_w, con
 // bf16 with an odd slot stride (it would silently truncate).
 static int64_t kv_stride_units(int kv_fmt, int64_t kv_slot_bytes, int ring_cap, int hd,
                                const void *kv_k, const void *kv_v) {
+    if (ring_cap < 0) return -1;
     if (kv_fmt == KVQ_FP8) {
         if (ring_cap > 0 || kv_k == nullptr || kv_v == nullptr || hd % 32 != 0) return -1;
         if ((kv_slot_bytes & 3) != 0 || (((uintptr_t)kv_k | (uintptr_t)kv_v) & 3) != 0) return -1;

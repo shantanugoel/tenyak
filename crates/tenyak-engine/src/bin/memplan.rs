@@ -415,8 +415,10 @@ fn main() {
             // prefix pools leave of the smaller of the device total and MemAvailable
             // less the guard's margin (the `headroom` lines above).  A `--kv-cache-gb`
             // budget is not subtracted: it is the part of this that the KV rows take.
+            // The prefix pools are held at the CLI `--slots` count, so the stream
+            // columns do not add `checkpoints * snap` per extra stream.
             let avail_total = match mem_available {
-                Some(a) => (info.total_mem as u64).min(a + held_bytes).saturating_sub(margin),
+                Some(a) => (info.total_mem as u64).min((a + held_bytes).saturating_sub(margin)),
                 None => info.total_mem as u64,
             };
             let state_budget = avail_total.saturating_sub(weight_bytes + ws_bytes + prefix_bytes + snap + store);

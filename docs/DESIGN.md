@@ -780,7 +780,7 @@ rows quantised; bf16 stays the default and its path is the old code.
   `k_attn_decode_gqa<NREP, FP8>` (a lane's 16 dims are one `uint4`; raw rows
   are prefetched and dequantised in the compute loop), the other decode
   kernels, and `k_attn_prefill_mma<HD, FP8>` (raw rows staged with `cp.async`,
-  dequantised into one bf16 tile; 34,304 B against bf16's 34,816).  The C ABI
+  dequantised into one bf16 tile; 34,304 B for the Q/K/V union against bf16's 34,816, 40,192 B against 40,704 B of total static smem).  The C ABI
   carries `kv_fmt` and the slot stride in **bytes**; each kernel converts to
   its storage unit, so the bf16 instantiations are the old code (SASS
   identical).  `kvqcheck`'s Inkling arm holds every instantiation to the same
