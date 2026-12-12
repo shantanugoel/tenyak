@@ -65,7 +65,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Tile-union tensor-core QSA attention, 16-row logical tile | **adopted**: 506 → 160 ms per 4096-row call; R=16 beats R=8 (9.45 vs 14.8 ms/layer) | ed8961e, 0e31e63 |
 | Tensor-core indexer scoring | **adopted**: 8.08 → 0.82 ms/layer at 8192 rows | c47f5c5 |
 | Indexer workspace slab-streaming | **rejected**: row-batched scores (R rows at a time) plus tile maxima shrink the workspace to 0.51 GiB with no re-scoring | #33 |
-| Exact bucket-bound pruning in the indexer (tile-max: U = k-th largest 8-group max, keep tiles with max ≥ U) | **adopted**, bit-identical: 512k prefill 155.6 → 128.6 s (last chunk 6714 → 4723 ms); 1M indexer workspace 16.02 → 0.51 GiB | #33 |
+| Exact bucket-bound pruning in the indexer (tile-max: U = k-th largest 8-group max, keep tiles with max ≥ U) | **adopted**, bit-identical: 512k prefill 155.6 → 128.6 s (last 16,384-row chunk 6714 → 4723 ms; single samples); 1M indexer workspace 16.02 → 0.51 GiB | #33 |
 | Re-score the surviving tiles instead of storing scores | **open**: would drop the score row entirely; not measured | #33 |
 | Multi-block decode select (T ≤ 32, radix passes split over blocks) | **adopted**, bit-identical: 512k decode 34.83 → 29.79 ms/token, 128k 29.21 → 28.37 | #66 |
 | GDN chunk 64 → 32 | **adopted**: smem ~90 → ~50 KiB, 2 blocks/SM | 9fb886f |
