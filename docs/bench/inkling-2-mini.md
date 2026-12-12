@@ -22,6 +22,7 @@ under `tools/gpu --exclusive`. Method and hardware: [README](README.md).
 | next-turn TTFT, cached, 10k / 38k / 69k history | **0.30 / 0.35 / 0.47 s** (cold: 3.6 / 14.0 / 29.6 s) |
 | boot: cold, every weight on the device / warm first token | 2.9 s / **0.94 s** (were 5.2–5.4 s / 2.3–3.3 s) |
 | daily server: 4 × 393,216 context | 54.7 GiB KV, ready in 7.4 s, about 30 GiB left free |
+| `--kv-cache-dtype fp8` (issue #62; opt-in), plain decode at 8k / 64k / 128k | 35.4 / 41.2 / 47.0 ms (bf16 35.9 / 44.5 / 53.9); 4 × 393,216 plans 57.7 GiB (bf16 81.0) |
 
 ## Decode
 
@@ -47,6 +48,31 @@ costs 0.00 ms: short-conv snapshots are batched, so nothing replays.
 | ms/token | 36.0 | 44.8 | 54.6 |
 | tok/s | 27.8 | 22.3 | 18.3 |
 | ms/token before #52 | 38.6 | 54.3 | 72.7 |
+
+**`--kv-cache-dtype fp8`** (issue #62, opt-in; the default stays bf16). The 8
+global-attention visits read an E4M3 cache with one fp32 scale per (token, kv
+head), the same format as Qwen4's: 1,056 B per token and layer instead of 2,048
+(16.5 KiB per token across the 8 visits, not 32). The SWA rings and the DSpark
+drafter's KV stay bf16. `ctxbench --slots 1 --len L --chunk C --decode 256
+--repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`, one bf16/fp8 pair after
+the other under `tools/gpu --exclusive` (a second 8k pair reproduced the first
+to 0.04 ms):
+
+| context | short (64) | 8k | 64k | 128k |
+|---|---:|---:|---:|---:|
+| bf16 ms/token | 34.19 | 35.86 | 44.53 | 53.90 |
+| fp8 ms/token | 34.34 | 35.42 | 41.17 | 46.98 |
+| saved | −0.15 | 0.44 | 3.36 | 6.92 |
+| bytes model (L × 15,872 B at 235 GB/s) | 0 | 0.55 | 4.4 | 8.8 |
+| fp8 tok/s | 29.1 | 28.2 | 24.3 | 21.3 |
+
+The kernel realises 76–80% of the bytes saving at 64k and 128k (and 80% at 8k);
+the rest is the dequantisation work in the kernel. At short context fp8 costs
+0.15 ms (0.4%), in the noise of the run. The decode step at 384k, where the saving is
+largest, is not in this table: it is a 25-minute exclusive run that the
+orchestrator owns (`TENYAK_KV_DTYPE={bf16,fp8} TENYAK_SPEC_K=0 tools/gpu
+--exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len
+393216 --chunk 16384 --decode 256 --repeat 2 --wait-resident`).
 
 Unlike Qwen4, Inkling's decode slows as context grows. Its 8 global-attention
 visits read the full KV every token (32 KiB per token across them). Qwen4's QSA
@@ -108,6 +134,20 @@ it attends over: 6 MB at 32 tokens, 436 MB at 8k (167.8 MB sliding window,
 | last chunk | 2.6 s | 7.4 s | 10.4 s |
 | before #52: tok/s / last chunk | 3,238 / 2.5 s | 2,396 / 8.7 s | 1,755 / 13.6 s |
 
+**fp8 KV prefill** (same runs as the decode table, pass 2):
+
+| context (chunk) | 8k (8192) | 64k (16384) | 128k (16384) |
+|---|---:|---:|---:|
+| bf16 tok/s / last chunk | 3,224 / 2.54 s | 2,609 / 7.38 s | 2,114 / 10.31 s |
+| fp8 tok/s / last chunk | 3,215 / 2.55 s | 2,574 / 7.55 s | 2,059 / 10.75 s |
+| fp8 / bf16 | 0.997× | 0.987× | 0.974× |
+
+Prefill attention is compute-bound (MMA), so the halved K/V bytes buy nothing,
+and each K/V tile is dequantised before the MMA: fp8 is 0.3% slower at 8k and
+2.6% slower at 128k. Quantise-on-write is fused into `k_qkvr_prep` and costs
+nothing measurable. Prefill is where fp8 KV pays, not in speed but in the state:
+the 128k run's KV is 2.74 GiB, against 4.68 GiB.
+
 The per-chunk time grows with context for the same reason: global attention is
 dense. Since #52 the MMA prefill attention loads each K/V tile with `cp.async`
 one tile ahead (double-buffered), where it used to stall on a synchronous load
@@ -157,9 +197,18 @@ and MTP (DSpark) on. Times are TTFT.
 | config | KV / state | notes |
 |---|---|---|
 | per sequence | 168.7 MiB fixed + 32.0 KiB/token | bf16 KV; only the 8 global visits grow |
+| per sequence, `--kv-cache-dtype fp8` | 168.7 MiB fixed + 16.5 KiB/token | the 8 global visits only: 1,056 B per token and layer (1,024 E4M3 + 8 × fp32 scales + padding); 51,150 tokens per GiB against 29,127 |
 | 4 × 393,216 | 48.7 GiB + 6.0 GiB drafter | the daily-server setting; `memplan`: 81.0 GiB planned, 31.3 GiB `MemAvailable` headroom |
 | 4 × 512k | 64.7 GiB + 8.0 GiB drafter | `memplan`: 99.0 GiB planned, about 13 GiB headroom; a live server left 13.7 GiB `MemAvailable` |
 | 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |
+| 4 × 393,216, fp8 | 25.4 GiB + 6.0 GiB drafter | `memplan`: 57.7 GiB planned (bf16 81.0), 64.0 GiB headroom against the device total |
+| 4 × 512k, fp8 | 33.7 GiB + 8.0 GiB drafter | `memplan`: 68.0 GiB planned (bf16 99.0) |
+| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device, but the `MemAvailable` guard passes only with about 20 GiB more free than the 80 GiB seen when this was planned |
+
+With fp8 KV a token costs 16.5 + 4.0 KiB (global KV + the drafter's bf16 KV)
+instead of 32.0 + 4.0: 1.76× as many tokens in the same memory. `memplan` prints
+the table for every format. The paged pool rounds each slot's slice up to a
+whole page (at most 32 MiB per slot), so small contexts save a little less.
 
 `memplan` plans Inkling arithmetically and allocates nothing. It counts the
 DSpark drafter's state (one full-attention layer, 4 KiB/token), the workspace
@@ -225,3 +274,49 @@ For v0.8.1 (`eb494ed`), `tools/gate fast cpu` passed, and so did
 (the decode summation order changed with #52), DSpark equals plain, and all
 27 perf metrics are within tolerance. The `correct`, `exact` and `fp8` stages
 were not re-run for that cut.
+
+### `--kv-cache-dtype fp8` (issue #62)
+
+Reference: the same build with bf16 KV. bf16 against the pre-change build
+(same chunk): argmax 6,144/6,144, KLD −4.5e-12. The default path did not move:
+`tools/sasscmp` finds the 21 other kernel objects identical, and all 73 bf16
+instantiations of the Inkling kernels in `tenyak_inkling2.o` compile to the same
+SASS as before. Plain bf16 4x equals `bench/ref/inkling_multi-4x` again.
+
+**Quality** (`nllcheck`, `refdata/prompts/essay.ids`, 6,144 positions, the last
+256 decoded one token at a time, chunk 2,048). The floor is bf16 KV at chunk
+1,024 against bf16 at chunk 2,048: what prefill chunking alone changes.
+
+| | argmax agree | mean ΔNLL | mean \|ΔNLL\| | KLD mean / p99 | captured mass | decoded tail argmax |
+|---|---:|---:|---:|---:|---:|---:|
+| floor (bf16, chunk 1,024) | 95.17% | +1.70e-3 | 0.0905 | 1.0115e-2 / 7.85e-2 | 0.990 | 240/256 |
+| fp8 KV | 94.45% | −3.84e-4 | 0.0947 | 1.0247e-2 / 7.36e-2 | 0.990 | 237/256 |
+
+fp8's KLD is 1.01× the floor; its ΔNLL has the opposite sign and is smaller. The
+`tools/gate inkling` rows apply the same bounds as Qwen4's (argmax ≥ floor − 3
+points, \|ΔNLL\| ≤ max(2 × floor, 0.01), KLD ≤ 2 × floor, mass ≥ 0.95) and gate
+the decoded tail too (the decode kernels).
+
+**Longer contexts** (the floor is chunk 2,048 against chunk 4,096; the global
+layers' `tau` scaling is active past 8,192):
+
+| text | positions | floor: argmax / ΔNLL / KLD | fp8: argmax / ΔNLL / KLD | fp8 tail |
+|---|---:|---:|---:|---:|
+| essay | 17,456 | 95.1% / −2.25e-3 / 9.69e-3 | 95.3% / −1.89e-3 / 9.72e-3 | 247/256 |
+| code (repository sources) | 56,681 | 98.9% / −6.9e-4 / 5.62e-3 | 98.8% / −1.22e-3 / 6.20e-3 | 249/256 |
+
+On code, fp8's KLD is 1.10× the floor, still inside 2×.
+
+- `kvqcheck`, Inkling arm (four shapes: 24 × 8 × 128, 40 × 8 × 128, 4 × 2 × 64,
+  4 × 2 × 96): every byte of the quantised rows equals the host quantisation,
+  padding included; decode (T = 1, 8), verify rows and prefill (T = 40, 128)
+  are bitwise equal to a bf16 cache holding the dequantised rows; slot 0 stays
+  untouched. 39 negative controls are caught (a round-toward-zero reference, a
+  row scale ×64 on K and on V, and the launcher refusals); builds with
+  `TENYAK_KVQ_FAULT=1` and `=2` fail the write rows.
+- `rowinv` under fp8 (`--t 8` and `--t 16`, with and without `--nocap`): 0 of
+  200,058 logits differ.
+- DSpark equals plain under fp8 (`multibench` 4x, 256 tokens, all 4 streams).
+  fp8 output differs from the bf16 references after 4 to 18 tokens (greedy
+  decoding amplifies the quantisation noise): expected, and why the fp8 gate row
+  compares fp8 with fp8.

@@ -43,7 +43,7 @@ tenyak-serve --model M --reasoning-effort off --temperature 0.7 --top-p 0.8 --pr
 | `--slots N` | 4 | concurrent sequences; each costs 61.6 MiB of recurrent state |
 | `--max-len N` | 131072 | context per sequence |
 | `--kv-cache-gb G` | off | one shared KV budget, backed on demand, instead of `slots × max-len` reserved up front; prompts wait until they fit, a request that cannot grow is preempted |
-| `--kv-cache-dtype T` | `bf16` | `fp8` (1.89× tokens per GiB, quality within bf16's noise) or `nvfp4` (3.14×, experimental: ~2 points lower argmax agreement) |
+| `--kv-cache-dtype T` | `bf16` | `fp8` (1.89× tokens per GiB, quality within bf16's noise) or `nvfp4` (3.14×, experimental: ~2 points lower argmax agreement). Inkling-2-Mini takes `bf16` or `fp8` only: it quantises the 8 global-attention visits' KV (32 → 16.5 KiB per token; the SWA rings and the DSpark drafter's KV stay bf16) and refuses `nvfp4` |
 | `--row-budget N` | 16384 | rows one scheduler step may feed |
 | `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while others decode |
 
