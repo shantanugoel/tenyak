@@ -251,7 +251,6 @@ static __device__ void legacy_row(const float *srow, int cg, int query_count, in
         int tie_local = 0;
         for (int g = lo + lane; g < hi; g += 32) tie_local += (fkey(srow[g]) == v) ? 1 : 0;
         const int tie_base = block_excl_scan(tie_local, scan, tid, nthreads);
-        (void)block_sum_int(tie_local, sw, nwarps, tid, lane, warp);
         if (tid == 0) *cnt = 0;
         __syncthreads();
         int written = 0;
@@ -340,13 +339,16 @@ __global__ __launch_bounds__(256) void k_qsa_mb_hist(const int *__restrict__ pos
         const int h = hist[i];
         if (h) atomicAdd(&S->hist[pass][i], h);
     }
-    __threadfence();
+    __threadfence(); // release: this block's histogram adds are visible before its ticket
     __syncthreads();
-    // an empty slice still takes its ticket
-    if (tid == 0) last = (atomicAdd(&S->ticket[pass], 1) == nb - 1);
+    // an empty slice still takes its ticket; the acquire fence is on the thread that took it, and
+    // the barrier carries it to the other threads of the (last) block
+    if (tid == 0) {
+        last = (atomicAdd(&S->ticket[pass], 1) == nb - 1);
+        if (last) __threadfence();
+    }
     __syncthreads();
     if (!last) return;
-    __threadfence();
     const int above0 = pass ? S->above : 0;
     const int *gh = S->hist[pass];
     const int pb = bins / 256;
@@ -391,8 +393,7 @@ __global__ __launch_bounds__(256) void k_qsa_mb_collect(const int *__restrict__ 
     unsigned long long *pairs = (unsigned long long *)smem_mb;
     unsigned long long *tk = pairs + npow2_pairs;
     int *scan = (int *)(tk + tiecap);
-    int *sw = scan + 256;
-    int *lastp = sw + 32;
+    int *lastp = scan + 256;
     const int t = blockIdx.y, b = blockIdx.x, nb = gridDim.x;
     const int tid = threadIdx.x;
     const int query_count = pos[t] + 1;
@@ -422,12 +423,15 @@ __global__ __launch_bounds__(256) void k_qsa_mb_collect(const int *__restrict__ 
             if (q < tiecap) gties[q] = g;
         }
     }
-    __threadfence();
+    __threadfence(); // release: this block's pairs / ties are visible before its ticket
     __syncthreads();
-    if (tid == 0) *lastp = (atomicAdd(&S->ticket[3], 1) == nb - 1);
+    if (tid == 0) {
+        const bool l = (atomicAdd(&S->ticket[3], 1) == nb - 1);
+        if (l) __threadfence(); // acquire, carried to the block's other threads by the barrier
+        *lastp = l;
+    }
     __syncthreads();
     if (!*lastp) return;
-    __threadfence();
     const int n_eq = __ldcg(&S->cnt_tie);
     const int chunk = (cg + 7) / 8;
     for (int i = tid; i < above; i += 256) pairs[i] = __ldcg(gpairs + i);
@@ -454,7 +458,7 @@ __global__ __launch_bounds__(256) void k_qsa_mb_collect(const int *__restrict__ 
 }
 
 static size_t mb_collect_smem(int npow2_pairs) {
-    return (size_t)npow2_pairs * 8 + (size_t)qsa_tiecap(npow2_pairs) * 8 + (256 + 32 + 4) * sizeof(int);
+    return (size_t)npow2_pairs * 8 + (size_t)qsa_tiecap(npow2_pairs) * 8 + (256 + 4) * sizeof(int);
 }
 
 template <typename K>
@@ -560,10 +564,16 @@ __device__ void radix_kth(Acc acc, int N, int k_sel, int *hist, int *sw, int *sc
     above_out = above;
 }
 
-// smem: pairs[npow2] | tk[tiecap] | sw[32] | scan[256] | cnt[4] | hist[2048] | surv[SURV_CAP]
+// smem: pairs[npow2] | tk[tiecap] aliased with hist[2048] | sw[32] | scan[256] | cnt[4] | surv[SURV_CAP]
+// (hist is dead once the survivors' radix select ends; tk is first written after it, and the
+// fallback legacy_row never touches tk)
+__host__ __device__ static inline size_t tm_alias_bytes(int npow2_pairs) {
+    const size_t a = (size_t)qsa_tiecap(npow2_pairs) * 8, b = (size_t)QSA_HIST_BINS * sizeof(int);
+    return a > b ? a : b;
+}
 static size_t tm_smem(int npow2_pairs) {
-    return (size_t)npow2_pairs * 8 + (size_t)qsa_tiecap(npow2_pairs) * 8 +
-           (size_t)(32 + 256 + 4 + QSA_HIST_BINS + QSA_TM_SURV_CAP) * sizeof(int);
+    return (size_t)npow2_pairs * 8 + tm_alias_bytes(npow2_pairs) +
+           (size_t)(32 + 256 + 4 + QSA_TM_SURV_CAP) * sizeof(int);
 }
 
 __global__ __launch_bounds__(256) void k_qsa_select_tm(
@@ -576,11 +586,11 @@ __global__ __launch_bounds__(256) void k_qsa_select_tm(
     const int tiecap = qsa_tiecap(npow2_pairs);
     unsigned long long *pairs = (unsigned long long *)smem_tm;
     unsigned long long *tk = pairs + npow2_pairs;
-    int *sw = (int *)(tk + tiecap);
+    int *hist = (int *)tk; // aliases tk: see tm_smem
+    int *sw = (int *)((unsigned char *)tk + tm_alias_bytes(npow2_pairs));
     int *scan = sw + 32;
     int *cnt = scan + 256; // [0] keys > v, [1] survivors, [2] ties
-    int *hist = cnt + 4;
-    int *surv = hist + QSA_HIST_BINS;
+    int *surv = cnt + 4;
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int query_count = pos[t] + 1;
@@ -778,7 +788,7 @@ void qsa_exactcheck_report(const QsaExactArgs &a) {
     std::vector<int> ia(ni), ib(ni);
     if (cudaMemcpy(ia.data(), a.ref_idx, ni * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
         cudaMemcpy(ib.data(), a.out_idx, ni * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        fprintf(stderr, "[tenyak] qsa exactcheck call=%d: device-to-host copy failed\n", a.call);
+        fprintf(stderr, "[tenyak] qsa exactcheck call=%d: device-to-host copy failed (DIFFER)\n", a.call);
         return;
     }
     long long diff_rows = 0;
@@ -795,23 +805,34 @@ void qsa_exactcheck_report(const QsaExactArgs &a) {
         }
     }
     // counters and the scorer comparison on a bounded sample of rows
-    long long B = 0, K = 0, Z = 0, F = 0, rows = 0, sc_bad = 0, tm_bad = 0;
+    long long B = 0, K = 0, Z = 0, F = 0, rows = 0, sc_bad = 0, tm_bad = 0, sc_checked = 0;
+    const auto copy_failed = [&]() {
+        fprintf(stderr, "[tenyak] qsa exactcheck call=%d: device-to-host copy failed (DIFFER)\n", a.call);
+    };
     const long long max_work = 1ll << 27;
     long long nsample = std::max<long long>(1, std::min<long long>(a.T, max_work / a.max_groups));
     nsample = std::min<long long>(nsample, 2048);
     std::vector<float> ref((size_t)a.max_groups), got((size_t)a.max_groups);
     std::vector<unsigned> tgot((size_t)a.ntile_max), keys, tmx;
-    for (long long s = 0; s < nsample; ++s) {
-        const int t = (int)(s * a.T / nsample);
+    // a stride sample over all rows, plus up to 16 rows spread over the last batch (the stride can
+    // step over a short last batch, which would leave its scores unchecked)
+    std::vector<int> sample;
+    for (long long s = 0; s < nsample; ++s) sample.push_back((int)(s * a.T / nsample));
+    for (int j = 0; j < std::min(16, a.rows_last); ++j)
+        sample.push_back(a.t0_last + (int)((long long)j * a.rows_last / std::min(16, a.rows_last)));
+    for (const int t : sample) {
         const int cg = std::min((a.pos_host[t] + 1) / a.ratio, a.max_groups);
         const int k_sel = std::min(a.group_budget, cg);
         if (cg <= 0) continue;
         ++rows;
         if (cudaMemcpy(ref.data(), a.ref_scores + (size_t)t * a.max_groups, (size_t)cg * 4,
-                       cudaMemcpyDeviceToHost) != cudaSuccess) return;
+                       cudaMemcpyDeviceToHost) != cudaSuccess)
+            return copy_failed();
         if (t >= a.t0_last && t < a.t0_last + a.rows_last) {
             if (cudaMemcpy(got.data(), a.scores_last + (size_t)(t - a.t0_last) * a.max_groups,
-                           (size_t)cg * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+                           (size_t)cg * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                return copy_failed();
+            ++sc_checked;
             if (memcmp(ref.data(), got.data(), (size_t)cg * 4) != 0) ++sc_bad;
         }
         keys.resize(cg);
@@ -825,7 +846,8 @@ void qsa_exactcheck_report(const QsaExactArgs &a) {
         for (int g = 0; g < cg; ++g) tmx[g / QSA_TM_TILE] = std::max(tmx[g / QSA_TM_TILE], keys[g]);
         if (a.tmax_last && t >= a.t0_last && t < a.t0_last + a.rows_last) {
             if (cudaMemcpy(tgot.data(), a.tmax_last + (size_t)(t - a.t0_last) * a.ntile_max,
-                           (size_t)ntiles * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+                           (size_t)ntiles * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                return copy_failed();
             if (memcmp(tgot.data(), tmx.data(), (size_t)ntiles * 4) != 0) ++tm_bad;
         }
         if (cg > a.group_budget) ++B;
@@ -858,7 +880,7 @@ void qsa_exactcheck_report(const QsaExactArgs &a) {
             "[tenyak] qsa exactcheck call=%d T=%d max_groups=%d path=%s batches=%d: %s, last-batch scores %s%s "
             "(binding rows %lld, n_eq>need rows %lld, v==0 rows %lld, tilemax fallback rows %lld; %lld rows sampled)\n",
             a.call, a.T, a.max_groups, a.path, a.batches, idxmsg,
-            sc_bad == 0 ? "BIT-IDENTICAL" : "DIFFER",
-            a.tmax_last ? (tm_bad == 0 ? ", tile maxima IDENTICAL" : ", tile maxima DIFFER") : "", B, K, Z,
+            sc_bad ? "DIFFER" : sc_checked ? "BIT-IDENTICAL" : "untested",
+            a.tmax_last ? (tm_bad ? ", tile maxima DIFFER" : sc_checked ? ", tile maxima IDENTICAL" : ", tile maxima untested") : "", B, K, Z,
             F, rows);
 }
