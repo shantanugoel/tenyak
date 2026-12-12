@@ -58,21 +58,27 @@ drafter's KV stay bf16. `ctxbench --slots 1 --len L --chunk C --decode 256
 the other under `tools/gpu --exclusive` (a second 8k pair reproduced the first
 to 0.04 ms):
 
-| context | short (64) | 8k | 64k | 128k |
-|---|---:|---:|---:|---:|
-| bf16 ms/token | 34.19 | 35.86 | 44.53 | 53.90 |
-| fp8 ms/token | 34.34 | 35.42 | 41.17 | 46.98 |
-| saved | −0.15 | 0.44 | 3.36 | 6.92 |
-| bytes model (L × 15,872 B at 235 GB/s) | 0 | 0.55 | 4.4 | 8.8 |
-| fp8 tok/s | 29.1 | 28.2 | 24.3 | 21.3 |
+| context | short (64) | 8k | 64k | 128k | 384k |
+|---|---:|---:|---:|---:|---:|
+| bf16 ms/token | 34.19 | 35.86 | 44.53 | 53.90 | 90.65 |
+| fp8 ms/token | 34.34 | 35.42 | 41.17 | 46.98 | 71.49 |
+| saved | −0.15 | 0.44 | 3.36 | 6.92 | 19.16 |
+| bytes model (L × 15,872 B at 235 GB/s) | 0 | 0.55 | 4.4 | 8.8 | 26.6 |
+| fp8 tok/s | 29.1 | 28.2 | 24.3 | 21.3 | 14.0 |
+| bf16 tok/s | 29.2 | 27.9 | 22.5 | 18.6 | 11.0 |
 
-The kernel realises 76–80% of the bytes saving at 64k and 128k (and 80% at 8k);
-the rest is the dequantisation work in the kernel. At short context fp8 costs
-0.15 ms (0.4%), in the noise of the run. The decode step at 384k, where the saving is
-largest, is not in this table: it is a 25-minute exclusive run that the
-orchestrator owns (`TENYAK_KV_DTYPE={bf16,fp8} TENYAK_SPEC_K=0 tools/gpu
---exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1 --len
-393216 --chunk 16384 --decode 256 --repeat 2 --wait-resident`).
+The kernel realises 76–80% of the bytes saving at 64k and 128k (and 80% at 8k),
+72% at 384k; the rest is the dequantisation work in the kernel. At short
+context fp8 costs 0.15 ms (0.4%), in the noise of the run. At 384k, where the
+saving is largest, fp8 decodes 21% faster per token (14.0 against 11.0 tok/s;
+`TENYAK_KV_DTYPE={bf16,fp8} TENYAK_SPEC_K=0 tools/gpu --exclusive
+./target/release/ctxbench models/inkling-2-mini --slots 1 --len 393216 --chunk
+16384 --decode 256 --repeat 2 --wait-resident`, one bf16 run then one fp8 run,
+pass 2; pass 1 agrees to 0.1%: 90.70 and 71.53 ms). The 384k state is 7.87 GiB
+under fp8 against 13.68 GiB. The 384k prefill is 5% slower under fp8, from the
+same tile dequantisation that costs 2.6% at 128k: 1,146 tok/s against 1,207
+(344 s against 326 s for the 393,216 tokens, pass 2). The extra 17 s is paid back
+by the 19.2 ms per decoded token after about 910 tokens.
 
 Unlike Qwen4, Inkling's decode slows as context grows. Its 8 global-attention
 visits read the full KV every token (32 KiB per token across them). Qwen4's QSA
