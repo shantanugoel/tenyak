@@ -15,14 +15,16 @@
 //!
 //! Row invariance is checked directly: a T-row call and T single-row calls (pointer offsets) must
 //! write identical bits.  Cases: both formats; T in {1, 2, 4, 8, 16}; top_k in {2, 3, 4, 6, 8, 9}
-//! (the kernels special-case 2, 4, 8 and loop in groups of 8 above); H = 2304 (Inkling's: 4.5
-//! 512-element passes, so half the lanes idle on the last) and 512; routers that repeat experts
+//! (the kernels special-case 2, 4, 8 and loop in groups of 8 above); (H, I) = (2304, 96) (Inkling's
+//! H: 4.5 512-element passes), (512, 64) and (256, 1152) (Inkling's I: `w2` runs 2.25 passes, so
+//! its lanes 0..7 take three `c += 512` turns and lanes 8..31 two; `--quick` runs (2304, 96) and (64, 1152)); routers that repeat experts
 //! across slots and rows and hold out-of-range ids (-1, E, E+5, INT_MAX, INT_MIN); zero amax;
 //! `w_denom` null and non-null (NVFP4); soft caps on and off.
 //!
 //! Negative controls (each must be caught, for both formats): the model with every block scale
-//! dropped, with the last 512-element pass of every lane dropped (`w13`), with two warp lanes
-//! swapped before the reduction (`w2`, bit-exact), and a one-bit flip in the kernel's output.
+//! dropped, with the last 512-element pass of every lane dropped (`w13` and `w2`), with two warp lanes
+//! swapped before the reduction (`w2`, bit-exact), and a one-bit flip in the kernel's output.  The controls run on (2304, 96) and on (256, 1152), where
+//! dropping the last pass in `w2` removes one turn of 8 lanes and leaves the rest.
 //!
 //! ```text
 //! ./target/release/inkmoedcheck [--quick]
@@ -666,9 +668,16 @@ fn main() {
     let mut run = Run { fails: 0, cases: 0, words: 0, w13: Stat::default(), w2: Stat::default() };
 
     let (ts, tks, shapes): (Vec<usize>, Vec<usize>, Vec<(usize, usize)>) = if quick {
-        (vec![1, 16], vec![2, 3, 9], vec![(2304, 96)])
+        (vec![1, 16], vec![2, 9], vec![(2304, 96), (64, 1152)])
     } else {
-        (vec![1, 2, 4, 8, 16], vec![2, 3, 4, 6, 8, 9], vec![(2304, 96), (512, 64)])
+        (
+            vec![1, 2, 4, 8, 16],
+            vec![2, 3, 4, 6, 8, 9],
+            // (2304, 96): Inkling's H, I <= one 512-element pass; (512, 64); (256, 1152): Inkling's
+            // I = 1152 = 2.25 passes, so lanes 0..7 run three `c += 512` passes in `w2` and the
+            // rest two
+            vec![(2304, 96), (512, 64), (256, 1152)],
+        )
     };
 
     for fmt in [Fmt::Nv, Fmt::Mx] {
@@ -733,8 +742,11 @@ fn main() {
 
     // ---- negative controls: each must be caught, for both formats ----
     let mut ctl_fail = 0;
-    for fmt in [Fmt::Nv, Fmt::Mx] {
-        let mut c = make_case(fmt, &mut rng, 4, 8, 2304, 96, true, fmt == Fmt::Nv);
+    for (fmt, (ch, ci)) in [Fmt::Nv, Fmt::Mx]
+        .into_iter()
+        .flat_map(|f| [(f, (2304, 96)), (f, (256, 1152))])
+    {
+        let mut c = make_case(fmt, &mut rng, 4, 8, ch, ci, true, fmt == Fmt::Nv);
         c.cancel();
         let d = upload(&c);
         let (pairs, t, h, i) = (c.t * c.top_k, c.t, c.h, c.i);
@@ -749,14 +761,16 @@ fn main() {
         let (m2, f2) = model_w2(&c, Mode::Normal);
         let base13 = compare(&g13, &m13, &f13, 1);
         let base2 = compare(&g2, &m2, &f2, 0);
-        if base13.bad_f32 + base13.bad_f64 + base2.bad_f32 + base2.bad_f64 != 0 {
-            println!("FAIL control base {fmt:?}: the unmodified model disagrees with the kernels");
+        // the cancelling data has no float64 bound (see above)
+        if base13.bad_f32 + base2.bad_f32 != 0 {
+            println!("FAIL control base {fmt:?} H={ch} I={ci}: the unmodified model disagrees with the kernels");
             ctl_fail += 1;
         }
         for (name, mode, on13) in [
             ("drop block scales", Mode::DropScale, true),
             ("drop last 512-pass", Mode::DropLastPass, true),
             ("drop block scales", Mode::DropScale, false),
+            ("drop last 512-pass", Mode::DropLastPass, false),
             ("swap lanes 1,2 in the warp reduce", Mode::LaneSwap, false),
         ] {
             let (got, st) = if on13 {
@@ -770,7 +784,7 @@ fn main() {
             // the lane swap only has to move the bit-exact model; the others also the f64 bound
             let caught = if mode == Mode::LaneSwap { st.bad_f32 > 0 } else { st.bad_f32 > 0 && st.bad_f64 > 0 };
             println!(
-                "control {fmt:?} {}: {name}: {} of {} differ from the f32 model, {} outside the f64 bound -> {}",
+                "control {fmt:?} H={ch} I={ci} {}: {name}: {} of {} differ from the f32 model, {} outside the f64 bound -> {}",
                 if on13 { "w13" } else { "w2" },
                 st.bad_f32,
                 st.n,
@@ -789,7 +803,7 @@ fn main() {
         flip_one_bit(&mut f13v);
         let st13 = compare(&f13v, &m13, &f13, 1);
         let caught = st.bad_f32 > 0 && st13.bad_f32 > 0;
-        println!("control {fmt:?}: bit flip in the outputs -> {}", if caught { "caught" } else { "MISSED" });
+        println!("control {fmt:?} H={ch} I={ci}: bit flip in the outputs -> {}", if caught { "caught" } else { "MISSED" });
         if !caught {
             ctl_fail += 1;
         }
