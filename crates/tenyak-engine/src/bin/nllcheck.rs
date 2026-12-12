@@ -155,8 +155,13 @@ fn main() {
         }
         std::fs::write(f, t).unwrap();
         println!(
-            "kld reference: {} positions (stride {kld_stride}), top-{kld_k}, mean captured mass {:.6}",
+            "kld reference: {} positions (stride {kld_stride}{}), top-{kld_k}, mean captured mass {:.6}",
             kld_ref.len(),
+            if decode > 0 && kld_tail_stride != kld_stride {
+                format!(", tail stride {kld_tail_stride}")
+            } else {
+                String::new()
+            },
             kld_ref.iter().map(|r| r.2).sum::<f64>() / kld_ref.len().max(1) as f64
         );
     }

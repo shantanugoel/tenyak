@@ -72,7 +72,7 @@ def qwen4(tensors, cfg, ctxs, bw, coded=None):
     line("n-gram rows", ngram, bw)
     line("weights floor (raw BF16 dense)", weights, bw)
     saved = 0
-    if coded:
+    if coded and coded[0] > 0:
         raw_replaced, coded_read = coded
         saved = raw_replaced - coded_read
         line(f"coded dense copy: {raw_replaced / 1e6:.1f} MB raw -> {coded_read / 1e6:.1f} MB read",

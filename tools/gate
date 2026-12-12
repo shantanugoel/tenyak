@@ -1302,8 +1302,9 @@ class Gate:
             self.check("inkling", "decode experts: decoded-tail KLD vs tensor-core experts", False, rcs)
         else:
             ok = kq[1] <= 2.0 * kfloor[1] and kq[3] >= 0.95
+            ratio = f"{kq[1] / kfloor[1]:.3f}x" if kfloor[1] > 0 else "inf"
             self.check("inkling", "decode experts: decoded-tail KLD vs tensor-core experts", ok,
-                       f"{kq[0]} positions, mean KLD {kq[1]:.4e} (floor {kfloor[1]:.4e}, {kq[1] / kfloor[1]:.3f}x), "
+                       f"{kq[0]} positions, mean KLD {kq[1]:.4e} (floor {kfloor[1]:.4e}, {ratio}), "
                        f"p99 {kq[2]:.4e} (floor {kfloor[2]:.4e}), captured mass {kq[3]:.6f}")
 
     # ---- fp8 ------------------------------------------------------------
