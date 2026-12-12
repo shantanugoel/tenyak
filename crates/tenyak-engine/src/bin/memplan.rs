@@ -107,8 +107,13 @@ fn dflash_bytes(dflash_dir: &Path, max_rows: usize, slots: usize, vocab: usize) 
     // the draft step's own logits buffer (`MAX_BLOCK` rows per slot, bf16)
     let logits = 8 * slots as u64 * vocab as u64 * 2;
     // `TENYAK_DFLASH_FP8=1` adds an E4M3 copy of the GEMM weights (half the
-    // repacked file's bytes)
-    let fp8 = if std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false) { file / 2 } else { 0 };
+    // repacked file's bytes) and of the first `<= 65536` rows of `lm_head`
+    // (`dflash_draft_multi`: 2048 columns each, one byte)
+    let fp8 = if std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false) {
+        file / 2 + vocab.min(65536) as u64 * 2048
+    } else {
+        0
+    };
     weights + ring + taps + logits + fp8
 }
 
@@ -211,7 +216,18 @@ fn main() {
         tenyak_engine::drafter::Kind::Off => false,
         _ => resolved.include_mtp.unwrap_or_else(tenyak_engine::mtp_head_wanted),
     };
-    println!("{}", resolved.describe(if dflash { "dflash2" } else if mtp_wanted { "mtp" } else { "none" }, None));
+    let active = if dflash {
+        "dflash2"
+    } else if !mtp_wanted {
+        "none"
+    } else if model_cfg.common.arch == tenyak_model::ModelArch::Qwen4Moe {
+        "mtp"
+    } else if model_cfg.mtp.is_some() {
+        "dspark"
+    } else {
+        "none"
+    };
+    println!("{}", resolved.describe(active, None));
     let info = device_info().expect("device");
     println!("device: {} ({} MiB), {} SMs", info.name, info.total_mem >> 20, info.sm_count);
 
@@ -428,21 +444,12 @@ fn main() {
     }
 
     let _s = Stream::new().expect("stream");
-    // `Engine::new` skips the MTP head when the DFlash2 drafter is in use
-    // (`tenyak_engine::mtp_head_wanted`), so the plan must skip it too --
-    // otherwise it counts KV and a workspace that will never be allocated.
-    //
-    // `mtp_head_wanted()` decides by reading `TENYAK_DFLASH` from the
-    // *environment*, but memplan's `--dflash DIR` is a command-line flag that
-    // never sets it.  Calling it here therefore always planned the head in,
-    // even for a `--dflash` run where the engine skips it: 4.12 GiB of KV plus
-    // a 0.53 GiB workspace at 4 x 524288.  Decide from the flag, and still let
-    // an explicit TENYAK_MTP override win.
-    // One decision, used for the KV rows, the workspace AND the weights.
-    // `mtp_head_wanted()` in tenyak-model reads the environment only, so it
-    // cannot see `--dflash`, and `warmable_bytes()` calls it internally -- which
-    // is why an earlier version dropped head_kv/mtp_ws but still counted the
-    // MTP weights.
+    // The drafter decision above (`drafter::resolve`, the one `tenyak-serve`
+    // makes) sets `mtp_wanted`: the engine builds no MTP head when DFlash2 or
+    // nothing serves, so the plan must not count its KV or workspace.  One
+    // decision, used for the KV rows, the workspace AND the weights
+    // (`warmable_bytes()` is given it explicitly; it would otherwise read the
+    // environment, which cannot see `--drafter`).
     let mtp = tc.mtp_num_hidden_layers.unwrap_or(0) > 0 && mtp_wanted;
     // the prefix store: a conversation of `seq` tokens is stored with its
     // rows (KV, pooled keys, the head's) and three running-state copies (its

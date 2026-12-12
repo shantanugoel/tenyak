@@ -9,14 +9,19 @@
 //!
 //! | choice | Qwen4 result |
 //! |---|---|
-//! | `Dflash2` | `dir_flag`, else `TENYAK_DFLASH`, else [`find_dflash2`]; none of them: an error |
+//! | `Dflash2` | `dir_flag`, else `TENYAK_DFLASH`, else a [`find_dflash2`] of the target's vocabulary; none of them: an error |
 //! | `Mtp` | the MTP head |
 //! | `Off` | no drafter (and no head) |
-//! | `Auto` | `dir_flag`, else `TENYAK_DFLASH`, else a valid [`find_dflash2`], else the MTP head |
+//! | `Auto` | `dir_flag`, else `TENYAK_DFLASH`, else a [`find_dflash2`], else the MTP head |
 //!
-//! `TENYAK_MTP` (`1`/`0`) only overrides whether the head is built under
-//! `Auto`; an explicit `--drafter` always wins over it.  Inkling-2 keeps its own
-//! DSpark drafter, which this module does not touch.
+//! Whenever DFlash2 runs, the MTP head is not built (the engine drops it when
+//! it enables DFlash2: the two never run together), whatever `TENYAK_MTP` says.
+//! Under `Auto` with no DFlash2, `TENYAK_MTP=0` turns the head off; an explicit
+//! `--drafter` always wins over it.
+//!
+//! Inkling-2 keeps its own DSpark drafter (`Kind::Mtp`, the checkpoint's own):
+//! `Auto` and `Mtp` build it, `Off` (or `Auto` with `TENYAK_MTP=0`) does not, and
+//! `include_mtp` says so explicitly, so the engine and `memplan` agree.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -82,12 +87,16 @@ impl Resolved {
     }
 }
 
-/// The DFlash2 checkpoint next to a model: `<model>/dflash2`, then
-/// `<model>/../dflash2`.
-pub fn find_dflash2(model_dir: &Path) -> Option<PathBuf> {
-    let inside = model_dir.join("dflash2");
-    let sibling = model_dir.parent().map(|p| p.join("dflash2"));
-    std::iter::once(inside).chain(sibling).find(|d| looks_like_dflash2(d, None))
+/// Where a DFlash2 checkpoint is looked for next to a model: `<model>/dflash2`,
+/// then `<model>/../dflash2`.
+pub fn dflash2_candidates(model_dir: &Path) -> Vec<PathBuf> {
+    std::iter::once(model_dir.join("dflash2")).chain(model_dir.parent().map(|p| p.join("dflash2"))).collect()
+}
+
+/// The first DFlash2 checkpoint next to a model that the engine can load for
+/// a target of this vocabulary ([`looks_like_dflash2`]).
+pub fn find_dflash2(model_dir: &Path, vocab: Option<usize>) -> Option<PathBuf> {
+    dflash2_candidates(model_dir).into_iter().find(|d| looks_like_dflash2(d, vocab))
 }
 
 /// Whether `dir` holds a DFlash2 checkpoint the engine can load: a
@@ -105,6 +114,10 @@ pub fn looks_like_dflash2(dir: &Path, vocab: Option<usize>) -> bool {
         && num("num_hidden_layers") == Some(5)
         && num("intermediate_size") == Some(6144)
         && vocab.is_none_or(|n| num("vocab_size") == Some(n as u64))
+}
+
+fn describe_paths(paths: &[PathBuf]) -> String {
+    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" or ")
 }
 
 fn env_flag(v: Option<&str>) -> Option<bool> {
@@ -133,17 +146,19 @@ pub fn resolve(
         if asked && choice != DrafterChoice::Off {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());
         }
+        // `include_mtp` is explicit: `None` would leave it to `TENYAK_MTP`
+        // (the engine's default), and `--drafter off` would still load DSpark.
         return Ok(match choice {
-            DrafterChoice::Off => Resolved { kind: Kind::Off, include_mtp: None, why: "--drafter off".into() },
-            _ => Resolved { kind: Kind::Mtp, include_mtp: None, why: "the checkpoint's own drafter".into() },
+            DrafterChoice::Off => Resolved { kind: Kind::Off, include_mtp: Some(false), why: "--drafter off".into() },
+            DrafterChoice::Mtp => Resolved { kind: Kind::Mtp, include_mtp: Some(true), why: "--drafter mtp".into() },
+            _ => match env_flag(env_mtp) {
+                Some(false) => Resolved { kind: Kind::Off, include_mtp: Some(false), why: "TENYAK_MTP=0".into() },
+                _ => Resolved { kind: Kind::Mtp, include_mtp: Some(true), why: "the checkpoint's own drafter".into() },
+            },
         });
     }
-    let dflash = |dir: PathBuf, why: String| Resolved {
-        kind: Kind::Dflash2(dir),
-        // Only `Auto` lets TENYAK_MTP=1 keep the head beside DFlash2 (diagnostics).
-        include_mtp: Some(choice == DrafterChoice::Auto && env_flag(env_mtp) == Some(true)),
-        why,
-    };
+    // The engine drops the MTP head when it enables DFlash2, so none is built.
+    let dflash = |dir: PathBuf, why: String| Resolved { kind: Kind::Dflash2(dir), include_mtp: Some(false), why };
     match choice {
         DrafterChoice::Off => {
             Ok(Resolved { kind: Kind::Off, include_mtp: Some(false), why: "--drafter off".into() })
@@ -158,12 +173,12 @@ pub fn resolve(
             if let Some(d) = env_dflash {
                 return Ok(dflash(PathBuf::from(d), "TENYAK_DFLASH".into()));
             }
-            match find_dflash2(model_dir) {
+            match find_dflash2(model_dir, vocab) {
                 Some(d) => Ok(dflash(d, "found next to the model".into())),
                 None => Err(format!(
-                    "no DFlash2 checkpoint at {} or {}: pass --drafter-dir",
-                    model_dir.join("dflash2").display(),
-                    model_dir.parent().unwrap_or(model_dir).join("dflash2").display()
+                    "no DFlash2 checkpoint for vocabulary {} at {}: pass --drafter-dir",
+                    cfg.common.unpadded_vocab_size,
+                    describe_paths(&dflash2_candidates(model_dir))
                 )),
             }
         }
@@ -174,15 +189,10 @@ pub fn resolve(
             if let Some(d) = env_dflash {
                 return Ok(dflash(PathBuf::from(d), "TENYAK_DFLASH".into()));
             }
-            let sibling = [model_dir.join("dflash2"), model_dir.parent().unwrap_or(model_dir).join("dflash2")];
-            if let Some(d) = sibling.iter().find(|d| looks_like_dflash2(d, vocab)) {
-                return Ok(dflash(d.clone(), "found next to the model".into()));
+            if let Some(d) = find_dflash2(model_dir, vocab) {
+                return Ok(dflash(d, "found next to the model".into()));
             }
-            let why = format!(
-                "no DFlash2 checkpoint at {} or {}",
-                sibling[0].display(),
-                sibling[1].display()
-            );
+            let why = format!("no DFlash2 checkpoint at {}", describe_paths(&dflash2_candidates(model_dir)));
             Ok(match env_flag(env_mtp) {
                 Some(false) => Resolved {
                     kind: Kind::Off,
@@ -260,9 +270,12 @@ mod tests {
         // an explicit dflash2 with nothing to load is an error
         assert!(resolve(DrafterChoice::Dflash2, None, None, None).unwrap_err().contains("--drafter-dir"));
 
-        // a checkpoint of another vocabulary is not ours
+        // a checkpoint of another vocabulary is not ours: not guessed under auto,
+        // and refused cleanly under --drafter dflash2 (not loaded to fail on a tensor size)
         fake_dflash(&root.join("dflash2"), vocab + 1);
         assert_eq!(resolve(DrafterChoice::Auto, None, None, None).unwrap().kind, Kind::Mtp);
+        let e = resolve(DrafterChoice::Dflash2, None, None, None).unwrap_err();
+        assert!(e.contains("--drafter-dir") && e.contains(&format!("vocabulary {vocab}")), "{e}");
         // inside the model directory wins over the sibling
         fake_dflash(&root.join("dflash2"), vocab);
         let r = resolve(DrafterChoice::Auto, None, None, None).unwrap();
@@ -289,15 +302,23 @@ mod tests {
         let r = resolve(DrafterChoice::Off, None, None, None).unwrap();
         assert_eq!((r.kind, r.include_mtp), (Kind::Off, Some(false)));
         let r = resolve(DrafterChoice::Dflash2, Some(&other), None, None).unwrap();
-        assert_eq!((r.kind, r.include_mtp), (Kind::Dflash2(other), Some(false)));
+        assert_eq!((r.kind, r.include_mtp), (Kind::Dflash2(other.clone()), Some(false)));
 
         // TENYAK_MTP only matters to auto
         let r = resolve(DrafterChoice::Auto, None, None, None).unwrap();
         assert_eq!(r.include_mtp, Some(false), "no head beside a found DFlash2 ...");
         let r = resolve(DrafterChoice::Auto, None, None, Some("1")).unwrap();
-        assert_eq!(r.include_mtp, Some(true), "... unless TENYAK_MTP=1 asks for it");
+        assert_eq!(r.include_mtp, Some(false), "... and TENYAK_MTP=1 does not bring it back: the engine would drop it");
+        let r = resolve(DrafterChoice::Auto, Some(&other), None, Some("1")).unwrap();
+        assert_eq!(
+            (r.kind, r.include_mtp),
+            (Kind::Dflash2(other.clone()), Some(false)),
+            "--drafter-dir implies DFlash2 even under TENYAK_MTP=1"
+        );
         let r = resolve(DrafterChoice::Dflash2, None, None, Some("1")).unwrap();
         assert_eq!(r.include_mtp, Some(false), "--drafter dflash2 beats TENYAK_MTP=1");
+        let r = resolve(DrafterChoice::Mtp, Some(&other), None, None).unwrap();
+        assert_eq!((r.kind, r.include_mtp), (Kind::Mtp, Some(true)), "--drafter mtp beats --drafter-dir");
         let r = resolve(DrafterChoice::Mtp, None, None, Some("0")).unwrap();
         assert_eq!(r.include_mtp, Some(true), "--drafter mtp beats TENYAK_MTP=0");
         std::fs::remove_dir_all(root.join("dflash2")).unwrap();
@@ -305,6 +326,24 @@ mod tests {
         let r = resolve(DrafterChoice::Auto, None, None, Some("0")).unwrap();
         assert_eq!((r.kind, r.include_mtp), (Kind::Off, Some(false)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Inkling-2 (the tiny test model): its own DSpark drafter, whose `include_mtp` is
+    /// always explicit, so `--drafter off` and `--drafter mtp` mean the same to the
+    /// engine (which loads DSpark by it) and to `memplan`.
+    #[test]
+    fn inkling2_keeps_its_own_drafter_and_says_so() {
+        let m = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/tiny-inkling2");
+        let cfg = ModelConfig::from_dir(&m).unwrap();
+        let r = |c, flag: Option<&Path>, env: Option<&str>, mtp: Option<&str>| resolve(&m, &cfg, c, flag, env, mtp);
+        let own = |r: Resolved| (r.kind, r.include_mtp);
+        assert_eq!(own(r(DrafterChoice::Auto, None, None, None).unwrap()), (Kind::Mtp, Some(true)));
+        assert_eq!(own(r(DrafterChoice::Auto, None, None, Some("1")).unwrap()), (Kind::Mtp, Some(true)));
+        assert_eq!(own(r(DrafterChoice::Auto, None, None, Some("0")).unwrap()), (Kind::Off, Some(false)));
+        assert_eq!(own(r(DrafterChoice::Mtp, None, None, Some("0")).unwrap()), (Kind::Mtp, Some(true)), "--drafter mtp beats TENYAK_MTP=0");
+        assert_eq!(own(r(DrafterChoice::Off, None, None, Some("1")).unwrap()), (Kind::Off, Some(false)), "--drafter off beats TENYAK_MTP=1");
+        assert!(r(DrafterChoice::Dflash2, None, None, None).is_err());
+        assert!(r(DrafterChoice::Auto, Some(Path::new("/x")), None, None).is_err());
     }
 
     #[test]
