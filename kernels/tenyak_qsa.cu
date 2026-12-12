@@ -63,6 +63,7 @@
 //   * `compress_ratio` is even and `rotary_dim` is even.
 
 #define PDL_GROUP 16
+#include "tenyak_api.h"
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
@@ -195,7 +196,7 @@ __global__ void k_qsa_rope(const bf16 *__restrict__ x, bf16 *__restrict__ out,
     for (int i = rotary_dim + lane; i < D; i += 32) orow[i] = xr[i];
 }
 
-extern "C" int ty_qsa_rope_qk(const void *q, const void *k, const float *cos_tab,
+extern "C" int ty_qsa_rope_qk(void *q, void *k, const float *cos_tab,
                               const float *sin_tab, const int *pos, int T, int Hq, int Hkv,
                               int D, int rotary_dim, void *stream) {
     const int threads = 256;
@@ -521,6 +522,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int *scan, int tid, int nt
 }
 
 // ascending bitonic sort of unsigned long long keys
+__device__ void bitonic_sort_ull(unsigned long long *a, int n, int tid, int nthreads);
 __device__ void bitonic_sort_ull(unsigned long long *a, int n, int tid, int nthreads) {
     for (int k = 2; k <= n; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
@@ -828,14 +830,16 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
             v = max(v, __shfl_xor_sync(0xffffffffu, v, off));
             vb = max(vb, __shfl_xor_sync(0xffffffffu, vb, off));
         }
+        // lane 0 writes only the two slots it read itself (red[0], red[NW]); red[1] would
+        // overwrite what lane 1 just read, a cross-lane WAR that racecheck reports
         if (lane == 0) {
             red[0] = v;
-            red[1] = vb;
+            red[NW] = vb;
         }
     }
     __syncthreads();
     cgmax = red[0];
-    cgmax_blk = red[1];
+    cgmax_blk = red[NW];
     __syncthreads();
     if (cgmax <= 0) return;
 
@@ -2664,13 +2668,6 @@ static int qsa_attn_legacy_mode() {
             QSA_LAUNCH(kernel, qd, nwb, grid, threads, smem, st, __VA_ARGS__);                    \
     } while (0)
 
-extern "C" size_t ty_qsa_tc_workspace_bytes(int T, int S, int W);
-extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const void *k_cache,
-                                      const void *v_cache, const int *slot, const int *pos,
-                                      void *out, int T, int S, int max_len, int Hq, int Hkv,
-                                      int D, int W, const void *gate, int gate_ld, int kv_fmt,
-                                      long long slot_bytes, void *workspace, size_t workspace_bytes,
-                                      void *stream, int *ran);
 
 static size_t qsa_part_need_for(int T, int Hq, int Hkv, int D, int W, bool allow_nwb_override) {
     if (T <= 0 || Hq <= 0 || Hkv <= 0 || D <= 0 || D % 32 != 0 || Hq % Hkv != 0) return 0;

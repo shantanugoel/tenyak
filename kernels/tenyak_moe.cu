@@ -43,6 +43,7 @@
 //     multiply; so do we.
 
 #define PDL_GROUP 8
+#include "tenyak_api.h"
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
@@ -1119,12 +1120,6 @@ static inline size_t tp_smem_bytes(int brows) {
 // pass when `sh_out` is set: out = bf16(experts + bf16(sh_out *
 // bf16(sigmoid(sh_gate_logit[t])))), and `dbg_experts` (optional) gets the
 // routed sum.
-extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
-                                 const int *indices, const void *gate_up_proj,
-                                 const void *down_proj, void *out, void *workspace,
-                                 size_t workspace_bytes, int T, int E, int K, int H, int I,
-                                 const void *sh_out, const void *sh_gate_logit,
-                                 void *dbg_experts, void *stream);
 extern "C" int ty_moe_experts(const void *x, const void *weights_bf16,
                               const int *indices, const void *gate_up_proj,
                               const void *down_proj, void *out, void *workspace,

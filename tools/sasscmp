@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""sasscmp: are two sets of CUDA objects the same machine code?
+
+    tools/sasscmp OLD NEW                         # a dir (all *.o in it) or a .o each
+    tools/sasscmp --old A.o B.o --new DIR/*.o     # any number of objects per side
+
+Exit 0 = identical, 1 = differs, 2 = usage / cuobjdump error.
+
+The first check for any refactor that must not change a kernel (moving code
+between .cu files, a header change, a flag that should not matter): `cuobjdump
+-sass` every object, split per `Function :` block, and compare the two sides
+as multisets of (kernel name, instruction list). Per instruction the address
+is dropped and whitespace collapsed; **both 64-bit encoding words are kept**,
+so a changed register, immediate or scheduling control word counts. The
+anonymous-namespace tag (`_GLOBAL__N__<hash>_<n>_<file>_cu_<hash>`) embeds the
+translation unit's file name and hash, so it is replaced by ANON wherever it
+appears (code that moves between files keeps its identity). A multiset is used
+because two files may each define an anonymous `k_foo`.
+
+Negative control: compile one object with a changed `-D` (for the skinny GEMM,
+`-DSK_UNROLL=4`) and it must report DIFFERENT.
+"""
+import argparse
+import collections
+import concurrent.futures
+import hashlib
+import os
+import re
+import subprocess
+import sys
+
+# `<len>_GLOBAL__N__<8 hex>_<n>_<file stem>_cu_<8 hex>[_<n>]` is the anonymous
+# namespace's mangled component; <len> says how many characters follow (the
+# optional `_<n>` suffix cannot be told from the next component's own length
+# prefix any other way)
+ANON_START = re.compile(r"(?<![0-9])(\d+)_GLOBAL__N__")
+
+
+def anon(s):
+    out, pos = [], 0
+    for m in ANON_START.finditer(s):
+        if m.start() < pos:
+            continue
+        out.append(s[pos : m.start()])
+        out.append("ANON")
+        pos = m.start(1) + len(m.group(1)) + int(m.group(1))
+    out.append(s[pos:])
+    return "".join(out)
+
+
+class SassError(Exception):
+    """usage / cuobjdump problem: reported on stderr, exit code 2"""
+
+
+ARCH_RE = re.compile(r"code for (sm_\w+)")
+ADDR_RE = re.compile(r"^\s*/\*[0-9a-f]{4,}\*/")  # 4+ digits: kernels past 64 KiB
+WORD_RE = re.compile(r"^\s*/\* 0x[0-9a-f]+ \*/\s*$")
+FUNC_RE = re.compile(r"Function : (\S+)")
+
+
+def objects(paths):
+    out = []
+    for p in paths:
+        if os.path.isdir(p):
+            found = sorted(
+                os.path.join(p, f) for f in os.listdir(p) if f.endswith(".o")
+            )
+            if not found:
+                raise SassError(f"no .o files in {p}")
+            out += found
+        elif os.path.isfile(p):
+            out.append(p)
+        else:
+            raise SassError(f"{p}: no such file or directory")
+    return out
+
+
+def one_object(o):
+    """cuobjdump one object -> [(normalised name, instruction list)]."""
+    try:
+        r = subprocess.run(["cuobjdump", "-sass", o], capture_output=True, text=True)
+    except OSError as e:
+        raise SassError(f"cannot run cuobjdump (is /usr/local/cuda-13.0/bin on PATH?): {e}")
+    if r.returncode != 0:
+        raise SassError(f"cuobjdump failed on {o}: {r.stderr.strip()}")
+    found, cur, arch = [], None, "?"
+    for line in r.stdout.splitlines():
+        a = ARCH_RE.search(line)
+        if a:
+            arch = a.group(1)  # sm_121 vs sm_121a with identical text must differ
+            continue
+        m = FUNC_RE.search(line)
+        if m:
+            if cur is not None:
+                found.append(cur)
+            cur = (anon(m.group(1)), [f"// {arch}"])
+            continue
+        if cur is None:
+            continue
+        if ADDR_RE.match(line):
+            ins = ADDR_RE.sub("", line)
+            cur[1].append(" ".join(anon(ins).split()))
+        elif WORD_RE.match(line):
+            cur[1].append(line.strip())  # second half of the 128-bit encoding
+    if cur is not None:
+        found.append(cur)
+    return found
+
+
+def kernels(objs):
+    """Counter of (normalised name, digest of instruction text) -> count, and the text."""
+    ctr = collections.Counter()
+    text = {}
+    with concurrent.futures.ProcessPoolExecutor() as pool:
+        for found in pool.map(one_object, objs):
+            for cur in found:
+                ctr[add(cur, text)] += 1
+    return ctr, text
+
+
+def add(cur, text):
+    name, ins = cur
+    digest = hashlib.sha1("\n".join(ins).encode()).hexdigest()
+    text[(name, digest)] = ins
+    return (name, digest)
+
+
+def main():
+    try:
+        return run()
+    except SassError as e:
+        print(f"sasscmp: {e}", file=sys.stderr)
+        return 2
+
+
+def run():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("pos", nargs="*", help="OLD NEW (one dir or .o each)")
+    ap.add_argument("--old", nargs="+", default=[], metavar="PATH")
+    ap.add_argument("--new", nargs="+", default=[], metavar="PATH")
+    a = ap.parse_args()
+    if a.pos:
+        if len(a.pos) != 2 or a.old or a.new:
+            ap.error("give either OLD NEW, or --old ... --new ...")
+        a.old, a.new = [a.pos[0]], [a.pos[1]]
+    if not a.old or not a.new:
+        ap.error("need an old and a new side")
+    old, otext = kernels(objects(a.old))
+    new, ntext = kernels(objects(a.new))
+    total = sum(old.values())
+    if not total or not sum(new.values()):
+        raise SassError("no kernels found (empty cuobjdump output)")
+    only_old, only_new = old - new, new - old
+    if not only_old and not only_new:
+        print(f"sasscmp: IDENTICAL ({total} kernels)")
+        return 0
+    print(
+        f"sasscmp: DIFFERENT ({sum(only_old.values())} of {total} old kernels "
+        f"not in new; {sum(only_new.values())} of {sum(new.values())} new not in old)"
+    )
+    by_name = collections.defaultdict(list)
+    for name, d in only_new:
+        by_name[name].append(d)
+    shown = 0
+    for (name, d) in sorted(only_old):
+        if shown >= 5:
+            print("  ...")
+            break
+        shown += 1
+        if name not in by_name:
+            print(f"  only in old: {name}")
+            continue
+        o, n = otext[(name, d)], ntext[(name, by_name[name][0])]
+        i = next((i for i in range(min(len(o), len(n))) if o[i] != n[i]), min(len(o), len(n)))
+        print(f"  differs: {name}  ({len(o)} vs {len(n)} lines, first at {i})")
+        print(f"    old: {o[i] if i < len(o) else '<end>'}")
+        print(f"    new: {n[i] if i < len(n) else '<end>'}")
+    for name, d in sorted(only_new):
+        if name not in {k for k, _ in only_old} and shown < 5:
+            shown += 1
+            print(f"  only in new: {name}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

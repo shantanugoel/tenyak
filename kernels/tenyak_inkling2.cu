@@ -9,6 +9,7 @@
 //     on success (or nonzero CUDA/validation error) and never synchronize.
 
 #define PDL_GROUP 256
+#include "tenyak_api.h"
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
@@ -2771,6 +2772,12 @@ struct SconvDesc {
     uint32_t snap_off_f32;
     int32_t c;
 };
+// copied to the device as raw bytes from `SconvDesc` in crates/tenyak-cuda/src/inkling2.rs,
+// which asserts the same layout
+static_assert(sizeof(SconvDesc) == 32 && offsetof(SconvDesc, state_base) == 0 &&
+                  offsetof(SconvDesc, hist_base) == 8 && offsetof(SconvDesc, slot_stride_f32) == 16 &&
+                  offsetof(SconvDesc, snap_off_f32) == 24 && offsetof(SconvDesc, c) == 28,
+              "SconvDesc layout is shared with Rust");
 
 __global__ void k_sconv_snapshot_batched(const SconvDesc *__restrict__ descs, int n_convs,
                                          int slot, float *__restrict__ snap_out, int state_len) {

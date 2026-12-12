@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include "tenyak_api.h"
 
 #define TY_CHECK(expr)                                                       \
     do {                                                                     \

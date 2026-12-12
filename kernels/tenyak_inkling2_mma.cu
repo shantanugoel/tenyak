@@ -17,6 +17,7 @@
 //     the given stream, and never synchronize.
 
 #define PDL_GROUP 16
+#include "tenyak_api.h"
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"

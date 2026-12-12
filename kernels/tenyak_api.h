@@ -1,0 +1,454 @@
+/*
+ * tenyak_api.h -- the C ABI between the CUDA kernels (kernels/*.cu) and Rust
+ * (crates/tenyak-cuda/src/*.rs).
+ *
+ * Every .cu that defines an extern "C" function (all but the skinny shards
+ * tenyak_skinny_s*.cu, which define none) includes this header first, so nvcc
+ * itself rejects a definition whose parameter types, constness, arity or
+ * return type differ from the prototype here, and -Werror=missing-declarations (build.rs) rejects an
+ * extern "C" definition that has no prototype. build.rs checks the Rust side:
+ * every `extern "C"` declaration in crates/tenyak-cuda/src/*.rs must match the
+ * prototype of the same name, and every prototype below must have a Rust
+ * declaration unless it is marked TY_CUDA_ONLY (CUDA-internal: called across
+ * translation units, or by a hand-built test, never from Rust). A mismatch
+ * fails the build with both signatures.
+ *
+ * Style (the checker's parser is strict): one prototype per statement,
+ * `ret name(type name, ...);`, `void` for an empty list, types only from this
+ * table -- void, char, int, float, size_t, long long, int64_t,
+ * unsigned long long, uint64_t, TyLt -- with `const` and `*` (`void **` is the
+ * deepest). Write the parameter names; they are not compared but they are the
+ * documentation. Add a new `extern "C"` function here (in the section of the
+ * .cu that defines it) before writing the definition.
+ *
+ * Not here: C++-only declarations (tenyak_skinny_launch.h) and the device
+ * descriptor structs copied as raw bytes (SconvDesc, pinned by static_asserts
+ * in tenyak_inkling2.cu and const asserts in inkling2.rs).
+ */
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+/* marks a prototype with no Rust binding */
+#define TY_CUDA_ONLY
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* opaque cuBLASLt matmul handle (defined in tenyak_shim.cu, LtHandle in Rust) */
+typedef struct TyLt TyLt;
+
+/* ---- tenyak_dflash.cu ---- */
+int ty_df_tap_copy(const void *src, void *dst, int rows, int h, int ntap, int tap, void *stream);
+int ty_df_qk_norm_rope(void *qkv, int rows, int ld, const void *qw, const void *kw, int pos0,
+                       float theta, float eps, void *stream);
+int ty_df_qk_norm_rope_ex(void *qkv, int rows, int ld, const void *qw, const void *kw, int nq,
+                          int nkv, int hd, int pos0, float theta, float eps, void *stream);
+int ty_df_ctx_write(const void *kv, int n, int nlayer, const void *kw, const int *pos,
+                    const int *slot, void *cache, int ring, float theta, float eps, void *stream);
+int ty_df_ctx_write_ex(const void *k_src, const void *v_src, int n, const void *kw, const int *pos,
+                       const int *slot, void *cache_k, void *cache_v, int interleaved,
+                       size_t slot_stride_k, size_t slot_stride_v, int cap, int nkv, int hd,
+                       size_t kv_src_stride, float theta, float eps, void *stream);
+int ty_df_conv(const void *x, const void *proj, int side, const void *base, void *out, int rows,
+               int block, int h, int group, void *stream);
+int ty_df_attn_ex(const void *qkv, int ld, const void *cache_k, const void *cache_v,
+                  int interleaved, int ring, int a, int rows, int window, int is_causal,
+                  int window_anchor_at_start, int nq, int nkv, int hd, int nsplit,
+                  void *scratch_ml, void *scratch_acc, void *out, void *stream);
+int ty_df_attn(const void *qkv, int ld, const void *cache_l, int ring, int a, int rows, int window,
+               int nsplit, void *scratch_ml, void *scratch_acc, void *out, void *stream);
+int ty_df_add_offset(void *ix, int n, int off, void *stream);
+int ty_df_merge16(const void *va, const void *ia, const void *vb, const void *ib, void *out_v,
+                  void *out_i, int rows, void *stream);
+int ty_df_topk16(const void *x, int rows, int cols, int ld, void *scratch_v, void *scratch_i,
+                 float *out_v, int *out_i, void *stream);
+int ty_df_select(const int *cand, const float *unary, const void *hp, const void *P, const void *S,
+                 int rank, int n, const int *anchor, int *out, void *stream);
+int ty_dspark_mix_rmsnorm_indexed(const void *taps, const float *alpha_f32, const void *norm_w,
+                                  void *out, int rows, int ntaps, int h, float eps,
+                                  const int *src_row_idx_opt, const int *dst_row_idx_opt,
+                                  void *stream);
+int ty_dspark_mix_rmsnorm(const void *taps, const float *alpha_f32, const void *norm_w, void *out,
+                          int rows, int ntaps, int h, float eps, void *stream);
+int ty_dspark_swiglu_concat(const void *gu, void *out, int rows, int inter, void *stream);
+int ty_dspark_build_block_embeds(const void *anchor_embed, const void *embed_norm_w,
+                                 const void *mask_embed, void *out, int bs, int block_size, int h,
+                                 float eps, void *stream);
+int ty_dspark_rnn_inputs(const void *state, const int *prev_tokens, const void *markov_w1,
+                         const void *hidden, const void *f_rnn, void *out, int bs, int rank, int h,
+                         int hidden_stride, void *stream);
+int ty_dspark_rnn_gates(const void *proj, const void *state, void *new_state, void *latent, int bs,
+                        int rank, void *stream);
+int ty_dspark_fold_fp64(const void *unembed, const void *hidden_out_w, const void *hidden_out_b,
+                        void *fold_w, void *fold_b, int vocab, int h, int rank, void *stream);
+int ty_dspark_fold_step_argmax_ex(const void *base_logits, int base_is_f32,
+                                  const void *base_tail_opt, int tail_start, int tail_len,
+                                  int ld_tail, const void *latent, const void *fold_w,
+                                  const void *fold_b, int *out_tok, float *out_prob_opt,
+                                  float *out_logits_f32_opt, void *scratch_val, void *scratch_idx,
+                                  int bs, int prefix_cols, int ld_base, int rank, float softcap,
+                                  void *stream);
+int ty_dspark_fold_step_argmax(const void *base_logits, int base_is_f32, const void *latent,
+                               const void *fold_w, const void *fold_b, int *out_tok,
+                               float *out_logits_f32_opt, void *scratch_val, void *scratch_idx,
+                               int bs, int vocab, int ld_base, int rank, float softcap, void *stream);
+
+/* ---- tenyak_gdn.cu ---- */
+TY_CUDA_ONLY size_t ty_gdn_workspace_bytes(int T);
+TY_CUDA_ONLY size_t ty_gdn_chunk_workspace_bytes(int T);
+size_t ty_gdn_chunk_workspace_bytes_ex(int T, int Hv, int chunk_size);
+int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_raw, const void *a,
+                 const void *b, const float *A_log, const float *dt_bias, const int *slot,
+                 float *state, void *out, void *workspace, size_t workspace_bytes, int T, int Hk,
+                 int Hv, int Dk, int Dv, int chunk_size, void *stream);
+int ty_gdn_recurrent_snap(const void *q_raw, const void *k_raw, const void *v_raw, const void *a,
+                          const void *b, const float *A_log, const float *dt_bias, const int *slot,
+                          float *state, void *out, float *snap, long long snap_stride,
+                          void *workspace, size_t workspace_bytes, int T, int Hk, int Hv, int Dk,
+                          int Dv, void *stream);
+int ty_gdn_recurrent(const void *q_raw, const void *k_raw, const void *v_raw, const void *a,
+                     const void *b, const float *A_log, const float *dt_bias, const int *slot,
+                     float *state, void *out, void *workspace, size_t workspace_bytes, int T,
+                     int Hk, int Hv, int Dk, int Dv, void *stream);
+
+/* ---- tenyak_hc.cu ---- */
+int ty_hc_small_ok(int T, int h, int hc, int lowr);
+int ty_hc_fused_small(const void *x, const void *w_norm, const void *w_down, const void *w_up,
+                      const void *w_inj, void *low, void *mixed, void *inj, float *inv,
+                      int inv_ready, int T, int h, int hc, int lowr, float eps, void *stream);
+int ty_hc_stats(const void *x, float *inv, int rows, int h, int hc, float eps, void *stream);
+int ty_hc_post_stats(const void *hyper, const void *block_out, const void *inj, void *out,
+                     float *inv, int rows, int h, int hc, float eps, void *stream);
+int ty_hc_fused_ok(int h, int hc, int lowr);
+int ty_hc_fused(const void *x, const float *inv, const void *w_norm, const void *w_down,
+                const void *w_up, const void *w_inj, void *low, void *mixed, void *inj, int T,
+                int h, int hc, int lowr, void *stream);
+
+/* ---- tenyak_inkling2.cu ---- */
+int ty_inkling_attn_res(const void *b0, const void *b1, const void *b2, const void *b3,
+                        const void *partial, const float *queries, const void *norm_weights,
+                        void *out, int T, int H, int num_blocks, int num_q, int partial_is_f32,
+                        float eps, void *stream);
+int ty_inkling_cross_pass_msgs(const void *b_prev, const void *partial_prev,
+                               const float *q_mlp_queries, const float *kv_queries, float *msg_out,
+                               int T, int H, int L_core, int partial_is_f32, float eps, void *stream);
+int ty_inkling_cross_pass_msgs_layer(const void *b_prev, const void *partial_prev,
+                                     const float *q_mlp_queries, const float *kv_queries,
+                                     float *msg_out, int T, int H, int layer_idx,
+                                     int partial_is_f32, float eps, void *stream);
+int ty_inkling_msg_gate_prep(const float *h, const float *m, void *out, int T, int H, float eps,
+                             void *stream);
+int ty_inkling_msg_gate_apply(const float *h, const float *m, const void *forget_raw,
+                              const void *gain_raw, const void *norm_w, void *out, int T, int H,
+                              int raw_is_f32, float eps, void *stream);
+int ty_inkling_msg_gate_up_apply(const float *h, const float *m, const void *msg_low,
+                                 const void *forget_w, const void *gain_w, const void *norm_w,
+                                 void *out, float *tmp_f32, int T, int H, int gate_rank, float eps,
+                                 void *stream);
+int ty_inkling_split_qrg_sink(const void *src, void *q, void *r, void *gate, void *sink, int T,
+                              int q_dim, int r_dim, int nq, void *stream);
+int ty_inkling_split_kv(const void *src, void *k, void *v, int T, int kv_dim, void *stream);
+int ty_inkling_sconv_static(const void *x, const void *w, const void *residual, void *out,
+                            float *conv_state, const int *seq_ids, const int *positions, int T,
+                            int C, int out_mode, void *stream);
+int ty_inkling_sconv_dynamic(const void *x, const void *static_w, const void *dyn_w,
+                             const void *residual, void *out, float *conv_state,
+                             const int *seq_ids, const int *positions, int T, int C, int nkv,
+                             int out_mode, void *stream);
+int ty_inkling_qkvr_prep(void *q, void *k, void *v, void *r, const void *q_scale,
+                         const void *rel_scale, void *kv_k, void *kv_v, const int *seq_ids,
+                         const int *positions, int T, int nq, int nkv, int hd, int d_rel,
+                         int ring_cap, int64_t kv_stride, float qk_clip_thresh,
+                         float rel_clip_thresh, int is_global, float log_n_floor, float log_alpha,
+                         float eps, void *stream);
+int ty_inkling_swa_ring_commit(const void *ws_k, const void *ws_v, void *kv_k, void *kv_v,
+                               const int *seq_ids, const int *positions, int T, int nkv, int hd,
+                               int ring_cap, int window, void *stream);
+size_t ty_inkling_attn_decode_workspace_bytes(int max_T, int nq, int hd, int max_splits);
+int ty_inkling_attn_decode(const void *q, const void *kv_k, const void *kv_v,
+                           const void *rel_logits, const void *sink, const void *gate_attn,
+                           void *out, const int *seq_ids, const int *positions, void *workspace,
+                           size_t workspace_bytes, int T, int nq, int nkv, int hd, int rel_extent,
+                           int window, int ring_cap, int64_t kv_stride, int rel_is_f32,
+                           int max_splits, void *stream);
+int ty_inkling_attn_prefill(const void *q, const void *r, const void *rel_proj, const void *sink,
+                            const void *gate_attn, const void *kv_k, const void *kv_v,
+                            const void *ws_k, const void *ws_v, void *out, const int *seq_ids,
+                            const int *positions, int T, int nq, int nkv, int hd, int d_rel,
+                            int rel_extent, int window, int ring_cap, int64_t kv_stride,
+                            int rel_transposed, void *stream);
+int ty_inkling_router_topk(const float *logits, const float *bias, float *weights, int *indices,
+                           int T, int E, int top_k, float route_scale, void *stream);
+int ty_inkling_moe_combine(const void *expert_out, const float *router_w, void *out, int T,
+                           int top_k, int H, void *stream);
+int ty_inkling_lm_head_f32_softcap(const void *x, const void *w, float *out, int T, int V_unpad,
+                                   int H, float cap, void *stream);
+int ty_inkling_softcap_f32(float *x, size_t n, float cap, void *stream);
+int ty_inkling_rel_logits(const void *r, const void *proj, float *out, int T, int nq, int d_rel,
+                          int rel_extent, void *stream);
+int ty_inkling_rel_logits_pos(const void *r, const void *proj, const int *positions, float *out,
+                              int T, int nq, int d_rel, int rel_extent, void *stream);
+int ty_inkling_bf16_to_f32(const void *src, float *dst, size_t n, void *stream);
+int ty_inkling_add_bf16_to_f32(const void *src, float *dst, size_t n, void *stream);
+int ty_inkling_sconv_rollback(const float *pre_state_f32, const void *hist_in_bf16,
+                              float *state_out_f32, int c, int row_off, int committed,
+                              int state_len, void *stream);
+int ty_inkling_sconv_snapshot_batched(const void *descs, int n_convs, int slot, void *snap_out,
+                                      int max_c, int state_len, void *stream);
+int ty_inkling_sconv_rollback_batched(const void *descs, int n_convs, int slot,
+                                      const void *pre_base, int max_c, int row_off, int committed,
+                                      int state_len, void *stream);
+
+/* ---- tenyak_inkling2_mma.cu ---- */
+int ty_inkling_quant_nvfp4(const void *x, void *x_q, void *x_s, float *x_amax, int R, int K,
+                           void *stream);
+int ty_inkling_quant_mxfp8(const void *x, void *x_q, void *x_s, int R, int K, void *stream);
+int ty_inkling_swiglu_quant_nvfp4(const void *w13_out, void *mid_q, void *mid_s, float *mid_amax,
+                                  int R, int I, float gate_cap, float up_cap, int in_is_f32,
+                                  void *stream);
+int ty_inkling_swiglu_quant_mxfp8(const void *w13_out, void *mid_q, void *mid_s, int R, int I,
+                                  float gate_cap, float up_cap, int in_is_f32, void *stream);
+int ty_inkling_swiglu_interleaved_bf16(const void *w13_out, void *out, int R, int I,
+                                       float gate_cap, float up_cap, void *stream);
+int ty_inkling_moed_w13_nvfp4(const void *x_q, const void *x_s, const float *x_amax,
+                              const void *w_q, const void *w_s, const float *w_amax,
+                              const float *w_denom, const int *router_idx, void *out, int T, int E,
+                              int top_k, int H, int I, float gate_cap, float up_cap, void *stream);
+int ty_inkling_moed_w2_nvfp4(const void *mid_q, const void *mid_s, const float *mid_amax,
+                             const void *w_q, const void *w_s, const float *w_amax,
+                             const float *w_denom, const int *router_idx, const float *router_w,
+                             void *out, int T, int E, int top_k, int H, int I, void *stream);
+int ty_inkling_moed_w13_mxfp8(const void *x_q, const void *x_s, const void *w_q, const void *w_s,
+                              const int *router_idx, void *out, int T, int E, int top_k, int H,
+                              int I, float gate_cap, float up_cap, void *stream);
+int ty_inkling_moed_w2_mxfp8(const void *mid_q, const void *mid_s, const void *w_q,
+                             const void *w_s, const int *router_idx, const float *router_w,
+                             void *out, int T, int E, int top_k, int H, int I, void *stream);
+int ty_inkling_moe_tile_bm(int T);
+size_t ty_inkling_moe_max_tiles(int T, int E, int top_k, int BM);
+int ty_inkling_moe_sort(const int *router_idx, int *dst2src, int *src2dst, int *pair_token,
+                        int *expert_count, int *expert_offset, int *tile_expert, int *tile_start,
+                        int *tile_count, int T, int E, int top_k, int BM, void *stream);
+int ty_inkling_moe_gemm_nvfp4(const void *x_q, const void *x_s, const float *x_amax,
+                              const void *w_q, const void *w_s, const float *w_amax,
+                              const float *w_denom, const int *tile_expert, const int *tile_start,
+                              const int *tile_count, const int *pair_token, void *out, int N,
+                              int K, int max_tiles, int BM, void *stream);
+int ty_inkling_moe_gemm_mxfp8(const void *x_q, const void *x_s, const void *w_q, const void *w_s,
+                              const int *tile_expert, const int *tile_start, const int *tile_count,
+                              const int *pair_token, void *out, int N, int K, int max_tiles,
+                              int BM, void *stream);
+int ty_inkling_moe_scatter_reduce(const void *y_sorted, const int *dst2src, const float *router_w,
+                                  void *out, float *acc_f32, int T, int top_k, int H, void *stream);
+int ty_inkling_moe_combine_sorted(const void *y_sorted, const int *src2dst, const float *router_w,
+                                  void *out, int T, int top_k, int H, void *stream);
+
+/* ---- tenyak_moe.cu ---- */
+int ty_moe_route(const void *logits, float *weights, void *weights_bf16, int *indices, int T,
+                 int E, int K, int norm_topk_prob, void *stream);
+size_t ty_moe_workspace_bytes(int T, int E, int K, int H, int I);
+TY_CUDA_ONLY int ty_moe_sort_pairs(const void *indices, const void *weights_bf16, void *workspace,
+                                   size_t workspace_bytes, int T, int E, int K, int BM, void *stream);
+int ty_moe_experts(const void *x, const void *weights_bf16, const int *indices,
+                   const void *gate_up_proj, const void *down_proj, void *out, void *workspace,
+                   size_t workspace_bytes, int T, int E, int K, int H, int I, void *stream);
+int ty_moe_experts_ex(const void *x, const void *weights_bf16, const int *indices,
+                      const void *gate_up_proj, const void *down_proj, void *out, void *workspace,
+                      size_t workspace_bytes, int T, int E, int K, int H, int I,
+                      const void *sh_out, const void *sh_gate_logit, void *dbg_experts, void *stream);
+int ty_moe_decode_ok(int T, int K, int H, int I, int Is);
+size_t ty_moe_decode_workspace_bytes(int T, int K, int I, int Is);
+int ty_moe_decode(const void *x, const int *idx, const void *wts, const void *Wgu, const void *Wd,
+                  const void *Wsg, const void *Wsu, const void *Wsd, const void *Wse, void *out,
+                  void *dbg_experts, void *dbg_shared, void *workspace, size_t workspace_bytes,
+                  int T, int K, int H, int I, int Is, void *stream);
+int ty_moe_decode_fp8(const void *x, const int *idx, const void *wts, const void *Wgu,
+                      const float *Sgu, const void *Wd, const float *Sd, const void *Wsg,
+                      const void *Wsu, const void *Wsd, const void *Wse, void *out,
+                      void *dbg_experts, void *dbg_shared, void *workspace, size_t workspace_bytes,
+                      int T, int K, int H, int I, int Is, void *stream);
+int ty_moe_experts_fp8(const void *x, const void *weights_bf16, const int *indices,
+                       const void *gate_up_proj, const float *gate_up_scale, const void *down_proj,
+                       const float *down_scale, void *out, void *workspace, size_t workspace_bytes,
+                       int T, int E, int K, int H, int I, const void *sh_out,
+                       const void *sh_gate_logit, void *dbg_experts, void *stream);
+int ty_fp8_dequant(const void *q, const float *s, void *out, size_t R, int C, void *stream);
+
+/* ---- tenyak_nvfp4.cu ---- */
+int ty_nvfp4_quantize(const void *x, void *q, void *s, size_t rows, int dim, int blk,
+                      int scale_dtype, float global_scale, void *stream);
+int ty_nvfp4_dequantize(const void *q, const void *s, void *out, size_t rows, int dim, int blk,
+                        int scale_dtype, float global_scale, void *stream);
+size_t ty_nvfp4_bytes(size_t rows, int dim, int blk, int scale_dtype);
+
+/* ---- tenyak_ops.cu ---- */
+int ty_rmsnorm(const void *x, const void *w, void *out, int rows, int dim, float eps, int add_one,
+               void *stream);
+int ty_rmsnorm_grouped(const void *x, const void *w, void *out, int rows, int dim, int group,
+                       float eps, void *stream);
+int ty_silu_scale(void *x, size_t n, float scale, void *stream);
+int ty_sigmoid(void *x, size_t n, void *stream);
+int ty_sigmoid_scale(const void *x, void *out, size_t n, float scale, void *stream);
+int ty_mul(const void *a, const void *b, void *out, size_t n, void *stream);
+int ty_add(const void *a, const void *b, void *out, size_t n, void *stream);
+int ty_gather_rows(const void *table, const void *idx, void *out, int rows, int dim, void *stream);
+int ty_repeat_streams(const void *x, void *out, int rows, int dim, int hc, void *stream);
+int ty_hc_mix_reduce_sigmoid(const void *w, const void *normed, void *out, int rows, int dim,
+                             int hc, void *stream);
+int ty_hc_mix_reduce(const void *w, const void *normed, void *out, int rows, int dim, int hc,
+                     void *stream);
+int ty_hc_post(const void *hyper, const void *block_out, const void *inj, void *out, int rows,
+               int dim, int hc, void *stream);
+int ty_causal_conv1d(const void *x, const void *w, void *state, void *out, int T, int C, int K,
+                     int silu, void *stream);
+int ty_rope_partial(const void *x, const float *cos_tab, const float *sin_tab, const int *pos,
+                    void *out, int rows, int heads, int dim, int rotary_dim, void *stream);
+int ty_mul_row_scalar(const void *a, const void *b, void *out, int rows, int cols, void *stream);
+int ty_silu_mul(const void *a, const void *b, void *out, size_t n, void *stream);
+int ty_scale(void *x, size_t n, float scale, void *stream);
+int ty_argmax(const void *x, int *out_idx, void *out_val, int rows, int cols, void *stream);
+int ty_norm_gated(const void *x, const void *w, const void *gate, void *out, int rows, int dim,
+                  float eps, int activation, void *stream);
+int ty_conv1d_split3(const void *x, const void *w, void *state_base, const int *group_start,
+                     const int *group_slot, void *a, void *b, void *c, int T, int d0, int d1,
+                     int d2, int K, int silu, int n_groups, void *stream);
+
+/* ---- tenyak_ple.cu ---- */
+int ty_ple_gate(const void *key, const void *query, const void *value, void *out, int rows, int hc,
+                int dim, void *stream);
+int ty_causal_conv1d_dilated(const void *x, const void *w, void *state, void *out, int T, int C,
+                             int K, int D, int silu, void *stream);
+int ty_causal_conv1d_dilated_slots(const void *x, const void *w, void *state_base,
+                                   const int *group_start, const int *group_slot, void *out, int T,
+                                   int C, int K, int D, int silu, int n_groups, void *stream);
+
+/* ---- tenyak_qsa.cu ---- */
+int ty_qsa_norm_heads(const void *x, const void *w, void *out, int T, int H, int D, float eps,
+                      void *stream);
+int ty_qsa_rope_qk(void *q, void *k, const float *cos_tab, const float *sin_tab,
+                   const int *pos, int T, int Hq, int Hkv, int D, int rotary_dim, void *stream);
+int ty_qsa_q_prep(const void *x, const void *w, void *out, const float *cos_tab,
+                  const float *sin_tab, const int *pos, int T, int H, int D, int rotary_dim,
+                  float eps, void *stream);
+int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *bytes);
+int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w, const void *k_norm_w,
+                   const float *cos_tab, const float *sin_tab, const int *slot, const int *pos,
+                   const int *rope_pos, void *idx_k_cache, void *idx_tail_k, int *idx_tail_pos,
+                   int *idx_tail_len, int *idx_ngroups, int *out_idx, void *workspace,
+                   size_t workspace_bytes, int T, int S, int max_groups, int Hq_idx, int Hkv_idx,
+                   int D_idx, int rotary_dim, int budget, int compress_ratio, float eps,
+                   void *stream);
+size_t ty_qsa_attention_workspace_bytes(int max_T, int S, int Hq, int Hkv, int D, int W);
+int ty_kv_row_bytes(int kv_fmt, int Hkv, int D);
+int ty_qsa_kv_write(const void *k, const void *v, void *k_cache, void *v_cache, const int *slot,
+                    const int *pos, int *kv_len, int T, int Hkv, int D, int max_len, int kv_fmt,
+                    long long slot_bytes, void *stream);
+int ty_qsa_attention_gated_kv(const void *q, const void *k, const void *v, const int *out_idx,
+                              void *k_cache, void *v_cache, const int *slot, const int *pos,
+                              int *kv_len, void *out, int T, int S, int max_len, int Hq, int Hkv,
+                              int D, int W, const void *gate, int gate_ld, int kv_fmt,
+                              long long slot_bytes, void *workspace, size_t workspace_bytes,
+                              void *stream);
+int ty_qsa_attention(const void *q, const void *k, const void *v, const int *out_idx,
+                     void *k_cache, void *v_cache, const int *slot, const int *pos, int *kv_len,
+                     void *out, int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                     void *workspace, size_t workspace_bytes, void *stream);
+
+/* ---- tenyak_qsa_tc.cu ---- */
+TY_CUDA_ONLY size_t ty_qsa_tc_workspace_bytes(int T, int S, int W);
+TY_CUDA_ONLY int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const void *k_cache,
+                                        const void *v_cache, const int *slot, const int *pos,
+                                        void *out, int T, int S, int max_len, int Hq, int Hkv,
+                                        int D, int W, const void *gate, int gate_ld, int kv_fmt,
+                                        long long slot_bytes, void *workspace,
+                                        size_t workspace_bytes, void *stream, int *ran);
+
+/* ---- tenyak_shim.cu ---- */
+int ty_device_info(char *name, int name_len, int *cc_major, int *cc_minor, size_t *total_mem,
+                   int *sm_count);
+int ty_malloc(void **p, size_t bytes);
+int ty_free(void *p);
+int ty_ipc_get(void *p, void *handle);
+int ty_ipc_open(void **p, const void *handle);
+int ty_ipc_close(void *p);
+int ty_host_to_device(void *dst, const void *src, size_t bytes);
+int ty_device_to_host(void *dst, const void *src, size_t bytes);
+int ty_memset(void *dst, int value, size_t bytes);
+int ty_stream_create(void **s);
+int ty_stream_create_nb(void **s);
+int ty_stream_destroy(void *s);
+int ty_stream_sync(void *s);
+int ty_device_sync(void);
+int ty_event_create(void **ev);
+int ty_event_destroy(void *ev);
+int ty_event_record(void *ev, void *stream);
+int ty_stream_wait_event(void *stream, void *ev);
+int ty_event_sync(void *ev);
+int ty_event_query(void *ev);
+int ty_host_register(void *p, size_t bytes);
+int ty_host_unregister(void *p);
+int ty_host_device_ptr(void **dp, void *p);
+size_t ty_vmm_granularity(void);
+int ty_vmm_reserve(void **va, size_t bytes);
+int ty_vmm_map(void *va, size_t bytes, unsigned long long *handle);
+int ty_vmm_unmap(void *va, size_t bytes, unsigned long long handle);
+int ty_vmm_free(void *va, size_t bytes);
+int ty_malloc_host(void **p, size_t bytes);
+int ty_free_host(void *p);
+int ty_memcpy_async(void *dst, const void *src, size_t bytes, int kind, void *stream);
+int ty_sum_f32(const float *x, float *out, size_t n, void *stream);
+TyLt *ty_lt_create(size_t workspace_mb);
+void ty_lt_destroy(TyLt *lt);
+int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A, const void *W, void *C, int m, int n,
+                    int k);
+int ty_lt_gemm_bf16_bias(TyLt *lt, void *stream, const void *A, const void *W, const void *bias,
+                         void *C, int m, int n, int k);
+int ty_lt_gemm_bf16_f32(TyLt *lt, void *stream, const void *A, const void *W, float *C, int m,
+                        int n, int k);
+int ty_graph_begin(void *stream);
+int ty_graph_end(void *stream, void **exec);
+int ty_graph_launch(void *exec, void *stream);
+int ty_graph_destroy(void *exec);
+
+/* ---- tenyak_skinny.cu ---- */
+/* y[m][n] = x[m][k] . W[n][k]^T for m <= 16: bf16 in, fp32 accumulate, bf16 out, row-major.
+ * Return 0 on success, 1 when the shape is not handled here (the caller falls
+ * back), or a negative CUDA error. */
+int ty_skinny_gemm_fp8(const void *x, const void *w, float scale, void *y, int m, int n, int k,
+                       void *stream);
+int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int n, int k, void *stream);
+
+/* ---- tenyak_vision.cu ---- */
+int ty_vision_layernorm(const void *x, const void *w, const void *b, void *out, int rows, int dim,
+                        float eps, void *stream);
+int ty_vision_gelu_tanh(void *x, size_t n, void *stream);
+int ty_vision_gelu_erf(void *x, size_t n, void *stream);
+int ty_vision_silu(void *x, size_t n, void *stream);
+int ty_vision_pos_embed(const void *table, const void *indices, const void *weights, void *out,
+                        int patches, int dim, void *stream);
+int ty_vision_rope_axial(const void *src, void *dst, const void *cos, const void *sin, int tokens,
+                         int heads, int dim, int src_col, int src_row, int dst_col, int dst_row,
+                         void *stream);
+int ty_vision_rope_pairwise(const void *src, void *dst, const void *cos, const void *sin,
+                            int tokens, int heads, int dim, int src_col, int src_row, int dst_col,
+                            int dst_row, void *stream);
+int ty_vision_layerscale_add(const void *x, const void *gamma, void *resid, int rows, int dim,
+                             void *stream);
+int ty_vision_unmerge_patches(const void *pixel_values, void *out, int n_tokens, int merge,
+                              int patch, int channels, void *stream);
+int ty_vision_scatter_cls_and_patches(const void *class_emb, const void *cls_pos_emb,
+                                      const void *patch_emb, const void *pos_emb,
+                                      const void *cu_seqlens, const void *patch_index, void *out,
+                                      int num_images, int num_patches, int dim, void *stream);
+int ty_vision_gather_patches(const void *src, const void *patch_index, void *out, int num_patches,
+                             int dim, void *stream);
+int ty_vision_attn(const void *q, const void *k, const void *v, const void *cu_seqlens, void *out,
+                   int tokens, int heads, int dim, int num_segments, int max_seg_len, int q_col,
+                   int q_row, int k_col, int k_row, int v_col, int v_row, float scale, int variant,
+                   void *stream);
+
+#ifdef __cplusplus
+}
+#endif

@@ -59,6 +59,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cstdio>
+#include "tenyak_api.h"
 
 #define TY_CHECK(expr)                                                       \
     do {                                                                     \

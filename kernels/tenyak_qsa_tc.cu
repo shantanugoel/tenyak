@@ -31,6 +31,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "tenyak_api.h"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
 #include "tenyak_kvq.cuh"

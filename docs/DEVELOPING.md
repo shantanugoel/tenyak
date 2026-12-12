@@ -25,11 +25,55 @@ export TENYAK_KERNEL_DIR=$PWD/kernels
 cargo build --release --workspace
 ```
 
-`build.rs` compiles every `.cu` in `kernels/`; `TENYAK_KERNEL_FILES=a.cu,b.cu`
-pins a subset (a list that omits a file another one calls fails at link time).
+`build.rs` compiles every `.cu` in `kernels/` through a **content-addressed
+object cache**, one nvcc per file, all cores at once. A file is recompiled only
+if its bytes, any header it includes (`nvcc -MD` lists them, system headers
+too), the nvcc arguments, or the nvcc / gcc versions changed; everything else is
+a hard link. `cargo build -vv` (or `target/release/build/tenyak-cuda/*/output`)
+prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
+
+| env | effect |
+|---|---|
+| `TENYAK_KERNEL_DIR` | read the kernels from another directory (a frozen snapshot) |
+| `TENYAK_KERNEL_FILES=a.cu,b.cu` | pin a subset; an entry ending in `*` is a prefix (`tenyak_skinny*` = the dispatcher and its 8 shards; a list naming `tenyak_skinny.cu` alone fails at link time, as does one that omits a file another calls) |
+| `TENYAK_NVCC_FLAGS` | extra nvcc arguments, e.g. `-DSK_UNROLL=4` (part of the cache key) |
+| `TENYAK_NVCC_JOBS` | parallel nvcc runs (default: one per core) |
+| `TENYAK_NVCC_CACHE` | cache directory (default `target/tenyak-nvcc-cache`, shared by every profile of that target dir; `rm -rf` it to clear, a full kernel set is ~12 MB: nvcc runs with `--compress-mode=size`, so the fatbins are ZSTD-compressed and a binary is ~13 MB, not ~73 MB — the default only compresses a cubin above ~8 MB, which none of the 8 skinny shards reaches) |
+
+`tenyak_skinny.cu` is the dispatcher; the kernels live in `tenyak_skinny.cuh` and
+are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
+a skinny file does not rebuild one 35 s unit. A kernel edit now costs the
+build script ≈ 2–5 s (≈ 5 s for a skinny shard, 23 s for `tenyak_qsa.cu`, the
+longest single file); under `release` the Rust bins then re-link for ~35 s
+(thin LTO, one codegen unit) whatever the build script does.
+
+**Kernel edit loop:** `cargo build --profile dev-release --workspace` (binaries
+in `target/dev-release/`, no LTO, 16 codegen units, incremental: a one-line
+`tenyak_ops.cu` edit is ~15 s end to end, 2.4 s of it nvcc, against ~40 s under
+`release`) — or build only the bin you test, `cargo build --release -p tenyak-cuda
+--bin opstest`. Never take perf numbers, baselines or a gate run from
+`dev-release`: the gate and every example in this file use `target/release`.
+
 `cargo build --all-targets` and `cargo clippy --release --workspace
 --all-targets` are warning-free; keep them that way (lint policy: workspace
 `Cargo.toml`).
+
+**The C header.** Every `extern "C"` kernel entry point has a prototype in
+`kernels/tenyak_api.h` (in the section of the `.cu` that defines it, with
+parameter names; `TY_CUDA_ONLY` marks one with no Rust binding) and a `fn` in an
+`extern "C"` block of `crates/tenyak-cuda/src/*.rs`. Add both, then the
+definition. The two sides are held together at build time: every `.cu` that
+defines an `extern "C"` function (all but the 8 skinny shards, which define
+none) includes the header first, so nvcc rejects a definition whose parameter types,
+constness, arity or return type differ; `build.rs` compares the header with
+every Rust declaration (`crates/tenyak-cuda/build/ffi_check.rs`; fixtures in
+`cargo test -p tenyak-cuda --test ffi_check`) and fails the build naming both
+signatures. `-Xcompiler -Werror=missing-declarations` makes an `extern "C"`
+definition with no prototype an error, and with it any non-`static` host helper
+nothing declares first: make it `static`, put it in an anonymous namespace, or
+declare it. Device structs copied as raw bytes (`SconvDesc`) are not in the
+header; a `static_assert` in the `.cu` and a const assert in the `.rs` pin
+their layout. `kernels/tests/*.cu` are hand-built and outside all of this.
 
 **In a git worktree:** `export CARGO_TARGET_DIR=$PWD/target` (so agents do not
 share a cargo lock or clobber binaries), recreate the links it does not
@@ -131,7 +175,7 @@ environment.
 ```bash
 tools/gate                  # everything, ~40 min, exit 0 = pass
 tools/gate fast cpu         # ~2.5 min: run at least this before calling a change safe
-tools/gate correct exact    # any subset of: fast cpu correct exact fp8 inkling perf
+tools/gate correct exact    # any subset of: fast cpu sanitize correct exact fp8 inkling perf
 tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
 ```
 
@@ -142,7 +186,8 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `fast` | tiny-model suite (`forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, unit tests, and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
+| `fast` | tiny-model suite (`forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, unit tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
+| `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 15 of them, racecheck on 7 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` |
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format |
 | `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
@@ -168,6 +213,49 @@ has no two-run flip treatment, so it cannot tell a kernel error from a tie flip
 accumulated over steps. (Count with `grep -E '^step.*FAIL'`: `grep -c FAIL`
 also matches the summary line.)
 
+### Sanitizer
+
+`tools/gate sanitize` runs the tiny-model checks under `compute-sanitizer`, in
+the gate's single GPU lane (concurrent sanitizer processes contend in the
+driver: three at once took 427 s against 299 s serial). A row passes only with a
+sanitizer summary of **0 errors (racecheck: 0 errors and 0 warnings)**, the
+check's own exit status 0 and its own pass line (`decodecheck`, which exits
+non-zero by design: exactly its 3 known failures) — a crash or a run that did
+nothing cannot pass. memcheck runs with `--padding 4096`, so a read just past a
+`cudaMalloc` lands in a guard; it sees overruns only at `cudaMalloc`
+granularity, not inside one arena or VMM pool, so "0 errors" is no more than that.
+`decodecheck` must also run to its end (exit status 1 and its `N checks over …,
+SOME FAILED` line), so a crash after the known failures cannot pass. Each row
+runs with `--target-processes application-only --kill`; one that runs over
+4 minutes (the slowest takes ~75 s) is killed, with every process of its session,
+and fails, so a stall costs 4 minutes of the gate's GPU lease instead of hanging
+it.
+
+Not in the stage, run by hand when touching that code (all 0 errors when this
+was set up):
+
+```bash
+tools/gpu compute-sanitizer --tool memcheck --padding 4096 target/release/kvpoolcheck tools/oracle/tiny-model-mtp   # 172 s
+tools/gpu compute-sanitizer --tool racecheck target/release/gdncheck --t 320 --bench 0   # k_gdn_chunk2, the real model's GDN kernel (the tiny model's Dv = 16 never reaches it); ~30 s
+```
+
+`schedcheck` / `prefixcheck` at bf16 KV (the fp8 / nvfp4 runs take the same paths
+and the quantised kernels), `serve_e2e` (a multi-process HTTP harness),
+`storecheck --slice-fault` (fault injection) and racecheck of `moefp8check`
+(> 8 min) are left out.
+
+**A finding.** Re-run the one check with `--show-backtrace device
+--print-limit 0 --save tmp/x.san` and `TENYAK_PDL=0` to tell a PDL-overlap
+artefact from a real bug. A real out-of-bounds, misaligned or uninitialised read
+or shared-memory race is fixed in the kernel (one commit per fix, with the
+check that reaches it and `tools/gate fast`). Only a benign case (an idempotent
+racy write of identical values, a sanitizer limitation) is suppressed, and only
+in `tools/sanitizer/suppressions.xml` (the gate passes `--suppressions` when
+the file exists), as narrow as the format allows (kernel name and error kind),
+under an XML comment giving the justification and the run that showed it. A
+real bug that cannot be fixed on the spot gets an issue, a suppression that
+points to it, and a line in the PR — never a silent one. There are none now.
+
 ### Verification discipline — not optional
 
 * **Faithfulness beats accuracy.** Where upstream rounds an intermediate to
@@ -190,12 +278,25 @@ also matches the summary line.)
 
 ### "Should be identical" changes
 
+For a refactor of kernel *files* (moving code between `.cu`s, a header change, a
+flag that should not matter) the first proof is machine code, not behaviour:
+`tools/sasscmp OLD NEW` compares `cuobjdump -sass` of two object sets (a
+directory of `.o` or `--old A.o B.o --new C.o`; exit 0 = identical). Save the
+objects before the change (`cp target/release/build/tenyak-cuda/<hash>/out/*.o
+tmp/old-obj/`; pick the `out` whose `libtenyak_kernels.a` is newest) and
+compare after. It ignores nothing but addresses and the anonymous-namespace
+tag, so a moved kernel is still identical and a changed register is not. Then
+the end-to-end check:
+
 ```bash
 git stash; cargo build --release ...
-tools/gpu ./target/release/detcheck M --t 400 --runs 1 --nocap --dump tmp/det_400.bin
+tools/gpu ./target/release/detcheck M --t 400 --runs 2 --nocap --dump tmp/det_400.bin
 git stash pop; cargo build --release ...
-tools/gpu ./target/release/detcheck M --t 400 --runs 1 --nocap --cmp tmp/det_400.bin
+tools/gpu ./target/release/detcheck M --t 400 --runs 2 --nocap --cmp tmp/det_400.bin
 ```
+
+The evidence is the `cross-process: identical to …` line (`--runs 1` makes the
+in-process verdict vacuous; `detcheck` always exits 0).
 
 Use T = 1 (decode split), 20 (mid path) and 400 (pipelined MoE ≥ 256,
 tensor-core QSA ≥ 64); `--t` ≤ 512. `forwardcheck` does not reach the

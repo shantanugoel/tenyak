@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include "tenyak_api.h"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
 

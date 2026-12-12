@@ -18,6 +18,7 @@
 #include <cublasLt.h>
 #include <cstdlib>
 
+#include "tenyak_api.h"
 #include "ty_common.cuh"
 
 // ---------------------------------------------------------------- device info
@@ -209,6 +210,8 @@ struct Vmm {
     decltype(&cuMemGetAllocationGranularity) gran = nullptr;
     bool ok = false;
 };
+const Vmm &vmm();
+CUmemAllocationProp vmm_prop();
 const Vmm &vmm() {
     static Vmm v = [] {
         Vmm v;
@@ -489,9 +492,6 @@ extern "C" void ty_lt_destroy(TyLt *lt) {
     delete lt;
 }
 
-// C[m,n] = A[m,k] * W[n,k]^T, bf16 in / fp32 accumulate / bf16 out, row-major.
-extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int n, int k,
-                              void *stream);
 
 // Rows at or below which the weight-streaming kernel in tenyak_skinny.cu
 // replaces cuBLASLt (TENYAK_SKINNY_MAX_M, default 16, the most it handles;

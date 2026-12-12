@@ -30,6 +30,7 @@
 #include <cstdlib>
 
 #define PDL_GROUP 64
+#include "tenyak_api.h"
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
@@ -778,8 +779,6 @@ extern "C" int ty_hc_small_ok(int T, int h, int hc, int lowr) {
 // T <= 8: low, mixed, inj (if w_inj) straight from x.  `inv` is fp32 [T, hc]:
 // the per-stream inverse RMS of x when `inv_ready` (hc_post_stats wrote it),
 // else scratch that hc_stats fills first.
-extern "C" int ty_hc_stats(const void *x, float *inv, int rows, int h, int hc, float eps,
-                           void *stream);
 extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *w_down,
                                  const void *w_up, const void *w_inj, void *low, void *mixed,
                                  void *inj, float *inv, int inv_ready, int T, int h, int hc,

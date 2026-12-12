@@ -44,6 +44,7 @@
 //     k_cumdecay = A^-1 decayed_k_beta (identical result, one matmul less).
 
 #define PDL_GROUP 4
+#include "tenyak_api.h"
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include <cmath>
@@ -290,6 +291,11 @@ __device__ __forceinline__ void gdn_cp_async_commit() {
 }
 __device__ __forceinline__ void gdn_cp_async_wait() {
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+// commit_group + wait_group 0: also waits for copies issued since the last commit, which
+// wait_group 0 alone does not
+__device__ __forceinline__ void gdn_cp_async_wait_all() {
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
 }
 
 // T' = strict_lower((I + L)^-1) for a unit-lower C x C system, L given
@@ -636,7 +642,6 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                                        kp + (size_t)t * qk_stride + (size_t)c * 8,
                                        ok ? 16 : 0);
                     }
-                    gdn_cp_async_commit();
                 } else {
                     for (int i = tid; i < C * Dk; i += GDN_BLK) {
                         const int t = i / Dk, dk = i - t * Dk;
@@ -662,7 +667,9 @@ __global__ void __launch_bounds__(GDN_BLK) k_gdn_chunk(
                     }
                 }
             }
-            gdn_cp_async_wait();
+            // the V copies above were issued after the Q/K ones: wait_all, not wait_group 0
+            // (which only waits for committed groups, so sV could still be in flight here)
+            gdn_cp_async_wait_all();
             __syncthreads();
 
             // The ten per-row scales and both UT matrices are independent of the
