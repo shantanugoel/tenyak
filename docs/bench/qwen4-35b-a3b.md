@@ -12,13 +12,17 @@ hardware: [README](README.md).
 | metric | BF16 | FP8 |
 |---|---:|---:|
 | resident weights (+ n-gram table in page cache) | 67.7 GiB (+38.2) | **37.0 GiB** (+19.1) |
-| 1 stream, prose: plain / MTP k=2 / DFlash2 / DFlash2 with FP8 drafter (tok/s) | 31.9 / 43.7 / 47.2 / 48.5 | **36.8 / 56.7 / 64.4 / 67.3** |
+| 1 stream, prose: plain / MTP k=2 / DFlash2 / DFlash2 with FP8 drafter (tok/s) | 36.9 / 48.3 / 51.5 / 48.5 | **43.7 / 65.0 / 72.2 / 67.3** |
 | 1 stream, code: MTP best k / DFlash2 with FP8 drafter (tok/s) | 55.8 (k=3) / 66.2 | **72.3 (k=4) / 90.7** |
-| 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 68.4 / 76.4 / 82.4 | **92.6 / 101.9 / 105.6** |
+| 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 72.7 / 80.4 / 84.9 | **99.1 / 107.2 / 110.8** |
 | 32 streams, 4k chats, `--kv-cache-gb 8` (tok/s total) | 108.1 | **133.9** |
 | plain decode at 8k / 128k (tok/s), coded dense weights (#60), `3b3d3a1` | 35.4 / 34.4 | **42.7 / 41.1** |
-| prefill at 8k / 64k (tok/s) | 5,335 / 5,265 | 5,419 / 5,201 |
-| boot: cold first token / cold fully resident / warm first token (s) | 2.48 / 8.19 / 0.84 | **2.45 / 5.26 / 0.67** |
+| prefill at 8k / 64k (tok/s) | 5,427 / 5,299 | 5,519 / 5,201 |
+| boot: cold first token / cold fully resident / warm first token (s) | 2.40 / 8.13 / 0.84 | **2.36 / 5.19 / 0.67** |
+
+Plain, MTP, DFlash2, prefill and boot rows: gate run `20261212-221803` on `96bff14`, which
+re-recorded `bench/baseline.json`. The FP8-drafter, code, 32-stream rows, FP8 64k prefill and
+the warm-first-token column were not re-measured (DFlash2 with the FP8 drafter predates #60).
 
 Speculative output (MTP, DFlash2) is token-for-token identical to plain
 decoding at 1, 2 and 4 streams (`multibench --cmp`, `tools/gate exact`).

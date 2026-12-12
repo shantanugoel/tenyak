@@ -11,13 +11,18 @@
 |---|---:|---:|---:|
 | context per slot (4 slots) | 512k | 128k (512k with fp8 KV) | 384k |
 | resident weights | 37.0 GiB | 67.7 GiB | 18.8 GiB |
-| cold boot, every weight on the device | 5.3 s | 8.2 s | 2.9 s |
-| 1-stream decode, best drafter | 64.4 tok/s (DFlash2) | 47.2 tok/s (DFlash2) | 42.0 tok/s (DSpark) |
-| 4-stream decode, best drafter | 105.6 tok/s | 82.4 tok/s | 132.9 tok/s |
-| plain decode at 8k / 64k / 128k | 36.2 / 35.0 / 33.6 | 31.3 / 30.3 / 29.2 | 27.8 / 22.3 / 18.3 |
-| prefill at 8k / 64k | 5,419 / 5,201 tok/s | 5,335 / 5,265 tok/s | 3,203 / 2,597 tok/s |
+| cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
+| 1-stream decode, best drafter | 72.2 tok/s (DFlash2) | 51.5 tok/s (DFlash2) | 42.0 tok/s (DSpark) |
+| 4-stream decode, best drafter | 110.8 tok/s | 84.9 tok/s | 132.9 tok/s |
+| plain decode at 8k / 64k / 128k | 42.7 / — / 41.1 | 35.4 / 35.3 / 34.4 | 32.6 / 25.3 / 18.3 |
+| prefill at 8k / 64k | 5,519 / 5,201 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 8k / 32k / 64k | 0.21 / 0.23 / 0.21 s | 0.30 / 0.34 / 0.30 s | 0.30 / 0.35 / 0.47 s |
 | same turn, cold | 1.7 / 6.5 / 13.3 s | 1.6 / 6.6 / 13.4 s | 3.6 / 14.0 / 29.6 s |
+
+Updated 2026-12-12 from the full gate run that re-recorded `bench/baseline.json`
+(`20261212-221803`, `96bff14`) and the #66 re-measure (`ctxbench --chunk 16384`, FP8 and BF16 8k/128k
+). Not re-measured since #60/#66: FP8 64k decode and 64k prefill, Inkling 128k decode,
+Inkling's short-prompt 1- and 4-stream rows, and the TTFT rows.
 
 Inkling's TTFT rows are at 10k / 38k / 69k of history. Its 4-stream decode is
 on short prompts, like Qwen4's chat sets.

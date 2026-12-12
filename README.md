@@ -22,10 +22,10 @@ slots, with the prefix cache on. Every row was measured under
 | | Qwen4-35B-A3B FP8 | Qwen4-35B-A3B BF16 | Inkling-2-Mini |
 |---|---:|---:|---:|
 | context per slot (4 slots) | 512k | 128k (512k with fp8 KV) | 384k |
-| cold boot, every weight on the device | 5.3 s | 8.2 s | 2.9 s |
-| 1-stream decode, best drafter | **64.4 tok/s** | 47.2 tok/s | 42.0 tok/s |
-| 4-stream decode, total | 105.6 tok/s | 82.4 tok/s | **132.9 tok/s** |
-| prefill, 8k / 64k | 5,419 / 5,201 tok/s | 5,335 / 5,265 tok/s | 3,203 / 2,597 tok/s |
+| cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
+| 1-stream decode, best drafter | **72.2 tok/s** | 51.5 tok/s | 42.0 tok/s |
+| 4-stream decode, total | 110.8 tok/s | 84.9 tok/s | **132.9 tok/s** |
+| prefill, 8k / 64k | 5,519 / 5,201 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 64k history | **0.21 s** (cold: 13.3 s) | 0.30 s (cold: 13.4 s) | 0.47 s (cold: 29.6 s) |
 
 The best drafter is DFlash2 for Qwen4 and the built-in DSpark MTP head for
