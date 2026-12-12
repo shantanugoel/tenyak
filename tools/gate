@@ -17,7 +17,9 @@ Stages
            bit-exact, attention on them bitwise equal to bf16 on the dequantised
            cache), qsaselcheck (the QSA indexer's three selects, legacy / multi-block /
            tile-max, byte-identical to a host transcription of the legacy kernel's tie rule,
-           3 negative controls) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
+           3 negative controls), inkattncheck (Inkling's attn_res / cross-pass / message-gate-prep
+           kernels bit-identical to their reference kernels, 4 negative controls), inkmoedcheck (Inkling's decode expert
+           kernels k_moed_*: all four against f32 and float64 models, row invariance, negative controls) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
            TENYAK_KV_DTYPE fp8 and nvfp4, unit, integration and doc tests,
            logprobcheck (prompt
            logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
@@ -32,9 +34,9 @@ Stages
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~6 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
-           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, and qsaselcheck; racecheck
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck; racecheck
            (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
-           mtpcheck, decodecheck, kvqcheck and qsaselcheck; qsaselcheck runs in its --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
+           mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck and inkmoedcheck; those three run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
@@ -802,6 +804,15 @@ class Gate:
         check("kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
         # the QSA indexer's selects against the host transcription of the legacy tie rule
         check("qsaselcheck", [f"{T}/qsaselcheck"], r"qsaselcheck: PASS", detail_re=r"^(\d+ negative controls caught)")
+        # Inkling's loop-state kernels (k_attn_res, k_cross_pass_msgs_layer, k_msg_gate_prep) against their
+        # untouched reference kernels, bit for bit, plus a changed-tree control per kernel (#66)
+        check("inkattncheck", [f"{T}/inkattncheck"], r"inkattncheck: PASS",
+              detail_re=r"^(\d+ negative controls caught)")
+        # Inkling's decode expert kernels (k_moed_*, default for T <= 16 rows): all four against a
+        # bit-exact f32 model of their order and a float64 model, row invariance, bad router ids,
+        # and negative controls for both formats (#66)
+        check("inkmoedcheck", [f"{T}/inkmoedcheck"], r"inkmoedcheck: PASS",
+              detail_re=r"^(\d+ cases, .*)$")
         for dt in KV_DTYPES:
             kv = {"TENYAK_KV_DTYPE": dt}
             check(f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
@@ -932,14 +943,18 @@ class Gate:
         # the full qsaselcheck matrix (1M-context rows) is too slow under the sanitizers
         cmd, env, pattern = self.tiny_specs["qsaselcheck"]
         self.tiny_specs["qsaselcheck"] = (cmd + ["--quick"], env, pattern)
+        cmd, env, pattern = self.tiny_specs["inkattncheck"]
+        self.tiny_specs["inkattncheck"] = (cmd + ["--quick"], env, pattern)
+        cmd, env, pattern = self.tiny_specs["inkmoedcheck"]
+        self.tiny_specs["inkmoedcheck"] = (cmd + ["--quick"], env, pattern)
         memcheck = ["opstest", "pletest", "stagecheck", "batchcheck", "decodecheck", "forwardcheck tiny", "mtpcheck tiny",
-                    "kvqcheck", "qsaselcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test",
+                    "kvqcheck", "qsaselcheck", "inkattncheck", "inkmoedcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test",
                     "schedcheck tiny MTP", "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV",
                     # the coded GEMM and the device packer (#60): reduced selftest, the tiny model on coded weights
                     "skinnycoded selftest small", "forwardcheck tiny, coded", "decodecheck coded"]
         # shared-memory hazards: the kernels with cp.async pipelines and block reductions
         racecheck = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
-                     "qsaselcheck", "skinnycoded selftest small"]
+                     "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small"]
         items = [("sanitize", f"memcheck {n}", lambda n=n: self.sanitize("memcheck", n)) for n in memcheck]
         items += [("sanitize", f"racecheck {n}", lambda n=n: self.sanitize("racecheck", n)) for n in racecheck]
         self.run_items(items)
@@ -1194,6 +1209,7 @@ class Gate:
     def stage_inkling(self):
         self.stage_exact("inkling", INK_MODEL, "inkling_", hold=None)  # no Inkling holder
         self.inkling_kv_fp8()
+        self.inkling_moed()
 
     def inkling_kv_fp8(self):
         """--kv-cache-dtype fp8 on Inkling-2-Mini (issue #62): the global-attention KV
@@ -1250,6 +1266,47 @@ class Gate:
             same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
             self.check("inkling", f"fp8 KV: {name} 4x == plain", rc == 0 and same, spec_detail(rc, out, n, same))
 
+    def inkling_moed(self):
+        """The decode expert kernels (`k_moed_*`, the default for T <= 16 rows, #66) against the
+        tensor-core expert GEMM they replaced (`TENYAK_INKLING_MOED_MAX_T=0`).  Three nllcheck runs
+        (essay, 6144 positions, the last 512 decoded one token at a time, every decoded position's
+        KLD kept): the old path at chunk 2048 is the reference, the old path at chunk 1024 is its own
+        noise floor, the default at chunk 2048 is the candidate.  The prefill is the same MMA path in
+        both, so the difference is the 512 decoded positions: argmax at most 5 points below the
+        floor's, |mean dNLL| at most max(2x the floor's, 0.02), and the tail's mean KLD at most twice
+        the floor's with the reference's captured mass at least 0.95.  Measured when this was set up:
+        floor tail KLD 1.12e-2, argmax 476/512; moed tail KLD 8.8e-5 (0.008x), argmax 510/512.  The
+        row is as loose as the floor is wide (the floor is attention noise from re-chunking), so the
+        kernels' own bar is `inkmoedcheck`; this is the end-to-end one."""
+        ref, kref = (os.path.join(self.dir, f) for f in ("ink-nll-moed0-2048.txt", "ink-kld-moed0-2048.txt"))
+        tail = ["--decode", "512", "--kld-tail-stride", "1"]
+        old = {"TENYAK_INKLING_MOED_MAX_T": "0"}
+        rc0, _, _, _ = self.nll_kld_tail(INK_MODEL, 2048, "inkling moed off 2048", ["--save", ref, "--kld-save", kref] + tail,
+                                         env=old, hold=None)
+        rc1, _, _, tfloor = self.nll_kld_tail(INK_MODEL, 1024, "inkling moed off 1024 (floor)",
+                                              ["--cmp", ref, "--kld-cmp", kref] + tail, env=old, hold=None)
+        kfloor = self.tail_kld
+        rc2, _, _, tq = self.nll_kld_tail(INK_MODEL, 2048, "inkling moed on 2048", ["--cmp", ref, "--kld-cmp", kref] + tail,
+                                          hold=None)
+        kq = self.tail_kld
+        rcs = f"rc={rc0}/{rc1}/{rc2}"
+        if rc0 or rc1 or rc2 or not tfloor or not tq:
+            self.check("inkling", "decode experts: decoded tail vs tensor-core experts", False, rcs)
+        else:
+            fa, qa = tfloor[0] / tfloor[1], tq[0] / tq[1]
+            ok = qa >= fa - 0.05 and abs(tq[2]) <= max(2 * abs(tfloor[2]), 0.02)
+            self.check("inkling", "decode experts: decoded tail vs tensor-core experts", ok,
+                       f"argmax agree {qa:.1%} (floor {fa:.1%}), mean dNLL {tq[2]:+.4f} (floor {tfloor[2]:+.4f}), "
+                       f"mean |dNLL| {tq[3]:.3f} (floor {tfloor[3]:.3f})")
+        if rc0 or rc1 or rc2 or not kfloor or not kq:
+            self.check("inkling", "decode experts: decoded-tail KLD vs tensor-core experts", False, rcs)
+        else:
+            ok = kq[1] <= 2.0 * kfloor[1] and kq[3] >= 0.95
+            ratio = f"{kq[1] / kfloor[1]:.3f}x" if kfloor[1] > 0 else "inf"
+            self.check("inkling", "decode experts: decoded-tail KLD vs tensor-core experts", ok,
+                       f"{kq[0]} positions, mean KLD {kq[1]:.4e} (floor {kfloor[1]:.4e}, {ratio}), "
+                       f"p99 {kq[2]:.4e} (floor {kfloor[2]:.4e}), captured mass {kq[3]:.6f}")
+
     # ---- fp8 ------------------------------------------------------------
     def nll(self, model, chunk, tag, extra, env=None, hold="default"):
         rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
@@ -1270,13 +1327,17 @@ class Gate:
 
     def nll_kld_tail(self, model, chunk, tag, extra, env=None, hold="default"):
         """nll_kld() and the `--decode N` tail line too: (rc, nll, kld, (agree, of, mean dNLL, mean |dNLL|)).
-        The tail is the positions decoded one token at a time, i.e. the decode kernels."""
+        The tail is the positions decoded one token at a time, i.e. the decode kernels.  The tail's own
+        KLD (`--kld-cmp` with a `--decode` tail) is left in `self.tail_kld` as (positions, mean, p99,
+        captured mass), None when the run printed none."""
         rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
                                                "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
                            hold=hold)
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
-        k = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
+        k = re.search(r"^kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out, re.M)
         t = re.search(r"decoded tail: argmax agree (\d+)/(\d+), mean dNLL ([-+0-9.e]+), mean \|dNLL\| ([0-9.e+-]+)", out)
+        tk = re.search(r"^decoded tail kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out, re.M)
+        self.tail_kld = (int(tk.group(1)), float(tk.group(2)), float(tk.group(3)), float(tk.group(4))) if tk else None
         return (rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None,
                 (float(k.group(2)), float(k.group(3)), float(k.group(4))) if k else None,
                 (int(t.group(1)), int(t.group(2)), float(t.group(3)), float(t.group(4))) if t else None)

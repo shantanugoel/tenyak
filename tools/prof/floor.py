@@ -2,10 +2,22 @@
 """Bytes read per plain decode token, and the memory floor they imply.
 
     python3 tools/prof/floor.py MODEL [--ctx L ...] [--bw 235]
+                                [--coded-log CTXBENCH.log | --coded-raw R --coded-read C]
 
 Reads only `config.json` and the safetensors JSON headers.  Units are decimal:
 ms = bytes / 1e9 / bw_GB_per_s * 1e3; 235 GB/s is the measured read bandwidth
 (docs/bench/README.md).
+
+Two weight floors are printed for a Qwen4 checkpoint when the coded decode copy of
+the dense weights (#60, `TENYAK_CODED`) is given: the **raw-BF16 floor** (every dense
+matrix at its checkpoint bytes, the historical one) and the **bytes-actually-read
+floor**, where each coded matrix is charged what the coded kernel fetches.  The saving
+is exact, not a ratio: `R - C`, where `R` (`raw_replaced_bytes`) and `C`
+(`coded_read_bytes`) come from the `[coded] ...` line the engine prints once the copy is
+packed (`--coded-log` parses a ctxbench log).  `C` is `blocks * 1552 + raw_blocks * 2048`
+over the accepted matrices: the slab size is not it (2 MiB-aligned items plus a raw-table
+reserve), a rejected matrix stays raw, and the MTP head's matrices are left out (plain
+decode never reads them).  Inkling has no coded path: one floor.
 
 The floor is weights read once per visit plus the context the attention must
 fetch from DRAM.  It leaves out writes, activations, recurrent state and
@@ -40,7 +52,7 @@ def line(label, b, bw, note=""):
     print(f"  {label:<46} {b / 1e6:10.1f} MB {ms(b, bw):8.2f} ms  {note}")
 
 
-def qwen4(tensors, cfg, ctxs, bw):
+def qwen4(tensors, cfg, ctxs, bw, coded=None):
     t = cfg["text_config"]
     layers, per_tok, experts = t["num_hidden_layers"], t["num_experts_per_tok"], t["num_experts"]
     lang = "model.language_model."
@@ -58,7 +70,14 @@ def qwen4(tensors, cfg, ctxs, bw):
     line(f"{per_tok} of {experts} routed experts x {layers} layers", routed, bw)
     line("lm_head", lm_head, bw)
     line("n-gram rows", ngram, bw)
-    line("weights floor", weights, bw)
+    line("weights floor (raw BF16 dense)", weights, bw)
+    saved = 0
+    if coded and coded[0] > 0:
+        raw_replaced, coded_read = coded
+        saved = raw_replaced - coded_read
+        line(f"coded dense copy: {raw_replaced / 1e6:.1f} MB raw -> {coded_read / 1e6:.1f} MB read",
+             -saved, bw, f"{coded_read / raw_replaced:.4f} of raw")
+        line("weights floor (bytes actually read)", weights - saved, bw)
 
     qsa = sum(1 for k in t["layer_types"] if k == "full_attention")
     kv_pos = t["num_key_value_heads"] * t["head_dim"] * 2 * 2          # bf16 K and V
@@ -74,7 +93,9 @@ def qwen4(tensors, cfg, ctxs, bw):
         line(f"KV of {selected} selected positions", kv, bw)
         line(f"pooled indexer keys, {groups} groups", idx, bw)
         line("DRAM context floor", kv + idx, bw)
-        line("weights + DRAM context floor", weights + kv + idx, bw)
+        line("weights + DRAM context floor (raw BF16 dense)", weights + kv + idx, bw)
+        if coded:
+            line("weights + DRAM context floor (bytes read)", weights - saved + kv + idx, bw)
         line("score row (L2-resident, not in the floor)", score, bw,
              f"{4 * groups / 1024:.0f} KiB/layer; written by k_qsa_score, read 5x by k_qsa_select")
 
@@ -131,14 +152,30 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--ctx", type=int, nargs="*", default=[8192, 131072, 524288])
     ap.add_argument("--bw", type=float, default=235.0, help="GB/s (decimal)")
+    ap.add_argument("--coded-log", help="ctxbench log holding the engine's `[coded] ...` line")
+    ap.add_argument("--coded-raw", type=int, help="raw_replaced_bytes of the `[coded]` line")
+    ap.add_argument("--coded-read", type=int, help="coded_read_bytes of the `[coded]` line")
     args = ap.parse_args()
+    coded = None
+    if args.coded_log:
+        found = re.findall(r"^\[coded\] .*raw_replaced_bytes=(\d+) coded_read_bytes=(\d+)", open(args.coded_log).read(), re.M)
+        if not found:
+            ap.error(f"{args.coded_log}: no `[coded] ... raw_replaced_bytes=R coded_read_bytes=C` line "
+                     "(coding off, or a build from before it was printed)")
+        coded = (int(found[-1][0]), int(found[-1][1]))
+    elif (args.coded_raw is None) != (args.coded_read is None):
+        ap.error("--coded-raw and --coded-read go together")
+    elif args.coded_raw is not None:
+        coded = (args.coded_raw, args.coded_read)
     cfg = json.load(open(os.path.join(args.model, "config.json")))
     tensors = headers(args.model)
     print(f"{args.model}: floor at {args.bw:.0f} GB/s")
     if cfg["model_type"].startswith("inkling"):
+        if coded:
+            print("note: Inkling has no coded dense path; --coded-* ignored")
         inkling(tensors, cfg, args.ctx, args.bw)
     else:
-        qwen4(tensors, cfg, args.ctx, args.bw)
+        qwen4(tensors, cfg, args.ctx, args.bw, coded)
 
 
 if __name__ == "__main__":

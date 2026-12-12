@@ -180,6 +180,7 @@ impl Engine {
             ModelArch::Inkling2Loop => {
                 // before the weights are opened (the runner and the plan check it too)
                 crate::runner::inkling2::inkling2_kv_dtype_ok(kv_dtype)?;
+                crate::runner::inkling2::inkling2_moed_max_t_ok()?;
             }
         }
 

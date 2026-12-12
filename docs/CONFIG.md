@@ -175,6 +175,8 @@ Video needs `ffmpeg` on `PATH`.
 | `TENYAK_DSPARK_FOLD_CACHE=0` | on | don't cache the DSpark drafter's folded head on disk (`$TENYAK_CACHE_DIR`, else `$XDG_CACHE_HOME/tenyak`, else `~/.cache/tenyak`); it saves ~1.3 s of every Inkling start |
 | `TENYAK_LOAD_TRACE=1` | off | print the time of each engine-load stage |
 | `TENYAK_SKIP_MEMGUARD=1` | off | skip the startup check that refuses an Inkling configuration (or a prefix cache) that does not fit `MemAvailable` |
+| `TENYAK_INKLING_ATTN_RES=ref` | batched | Inkling-2-Mini's loop-state kernels (`k_attn_res`, `k_cross_pass_msgs_layer`, `k_msg_gate_prep`) run the original serial-reduction kernels instead of the batched ones (#66). Both produce the same bits (`inkattncheck`); the switch exists for A/B runs and for the check |
+| `TENYAK_INKLING_MOED_MAX_T=N` | 16 | Inkling-2-Mini runs its expert GEMMs for up to N rows per forward with the memory-bound decode kernels (`k_moed_*`) instead of the tensor-core GEMM (#66). 16 = `SPEC_MAX_ROWS`, so plain decode and every speculative verify batch take the same kernels and speculation stays bit-identical to plain decoding. `0` restores the tensor-core path. Values 1..15 are refused at start-up (a verify batch would run on a different kernel than plain decode); any forward of up to N rows takes them, a short prompt or the last chunk of a prefill included; values above 16 are for checks (`forwardcheck` at 32). The two paths differ in rounding (the decode kernels sum in f32 per row; the GEMM accumulates in its MMA order), not in format: the gate's `decode experts` rows bound the end-to-end difference |
 
 ## Engine tuning and debugging
 

@@ -16,7 +16,7 @@ hardware: [README](README.md).
 | 1 stream, code: MTP best k / DFlash2 with FP8 drafter (tok/s) | 55.8 (k=3) / 66.2 | **72.3 (k=4) / 90.7** |
 | 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 68.4 / 76.4 / 82.4 | **92.6 / 101.9 / 105.6** |
 | 32 streams, 4k chats, `--kv-cache-gb 8` (tok/s total) | 108.1 | **133.9** |
-| plain decode at 8k / 64k / 128k / 256k (tok/s) | 31.3 / 30.3 / 29.2 / 27.9 | **36.2 / 35.0 / 33.6 / 31.8** |
+| plain decode at 8k / 128k (tok/s), coded dense weights (#60), `3b3d3a1` | 35.4 / 34.4 | **42.7 / 41.1** |
 | prefill at 8k / 64k (tok/s) | 5,335 / 5,265 | 5,419 / 5,201 |
 | boot: cold first token / cold fully resident / warm first token (s) | 2.48 / 8.19 / 0.84 | **2.45 / 5.26 / 0.67** |
 
@@ -30,15 +30,16 @@ Commands: `multibench --decode 256` (gate prompt sets), `ctxbench --len L
 
 ## Decode
 
-**One stream, plain, by context** (BF16, `d4f7821`):
+**One stream, plain, by context** (BF16, decode kernels as of `3b3d3a1`, coded dense weights on):
 
-| context | 8k | 32k | 64k | 128k |
-|---|---:|---:|---:|---:|
-| ms/token | 31.9 | 32.2 | 32.9 | 33.9 |
+| context | 8k | 128k |
+|---|---:|---:|
+| ms/token | 28.22 | 29.10 |
 
-Decode runs at 1.13× its weight-read floor: 6.6 GB/token is 28.3 ms at
-233 GB/s. QSA reads at most 2,051 KV positions per query, so decode stays
-almost flat as context grows.
+Before the coded copy (`d4f7821`) it was 31.9 / 32.2 / 32.9 / 33.9 ms at 8k / 32k / 64k / 128k, 1.13× the 28.3 ms
+floor of 6.6 GB/token at 233 GB/s; the coded weights read 0.86 GB less, so the floor to hold it against is the
+bytes-actually-read one (24.8 ms at 8k, 1.14×, below). QSA reads at most 2,051 KV positions per query, so decode
+stays almost flat as context grows.
 
 **Coded dense weights** (`TENYAK_CODED`, #60, `63f9bfb`..): the dense BF16 matrices a decode token reads
 (`lm_head`, GDN `in_proj_qkv`/`in_proj_z`/`out_proj`, QSA `q_proj`/`o_proj`, PLE, the MTP head) are
@@ -59,59 +60,102 @@ raw); the slab is 2.80 GiB, packed in ≈0.2 s on a side stream after the first 
 weights): coded/raw time at M = 1 is 0.74 on `lm_head` (3.23 vs 4.35 ms), 0.76-0.78 on the 8k-row projections and
 0.77 on the KS = 2 `out_proj`/`o_proj`; it is capped at M ≤ 8 for KS = 2.
 
-FP8 reads 5.64 GB/token (trunk 3.62, routed experts 1.01, `lm_head` 1.02), a
-24.0 ms floor at 235 GB/s. Plain decode is 1.12× that at 8k and 1.35× at 512k.
+FP8 reads 5.64 GB/token (trunk 3.62, routed experts 1.01, `lm_head` 1.02) if every dense matrix is
+streamed as stored: a **24.0 ms floor** at 235 GB/s. With the coded copy the dense matrices a decode token reads
+come to 3,550 MB raw but **2,694 MB read** (0.7587×: 111 non-MTP matrices coded, two matrices kept raw, each raw-flagged block counted at 1,552 + 2,048 B;
+the MTP head's two matrices are not read by plain decode and are left out), so what the hardware has to move is
+4.78 GB, a **20.4 ms floor**. `tools/prof/floor.py MODEL --coded-log CTXBENCH.log` prints both from the engine's
+`[coded] ... raw_replaced_bytes= coded_read_bytes=` line.
 
-### Decode by context: where the time goes (FP8)
+### Decode by context: where the time goes
 
-FP8, 1 stream, plain (`TENYAK_SPEC_K=0`), decode kernels as of `c08b105`. The
-headline is `ctxbench --chunk 16384 --decode 256 --repeat 2 --wait-resident`
-(pass 2; 512k: `--repeat 1 --warm-first`, a second 2.5-minute prefill was not
-worth it). The floor is the weights plus the DRAM context a token must read
-(`tools/prof/floor.py`: the 2,051 selected KV positions and the pooled indexer
-keys of the 10 QSA layers).
+Decode kernels as of `3b3d3a1` (main `f509cae`: G4's multi-block select, G6's coded weights). One stream, plain
+(`TENYAK_SPEC_K=0`), `ctxbench --chunk 16384 --decode 256 --repeat 2 --wait-resident`, pass 2 (512k:
+`--repeat 1 --warm-first`, a second 2.5-minute prefill was not worth it), `tools/gpu --exclusive`. The floor is
+the weights plus the DRAM context a token must read (`tools/prof/floor.py`: the 2,051 selected KV positions and
+the pooled indexer keys of the 10 QSA layers). Two floors, both at 235 GB/s: the **raw** one charges every dense
+matrix its stored bytes (the historical 1.12× / 1.35×), the **read** one what the coded kernel fetches. The ratio
+that says how far from the hardware the step is the second.
 
-| context | 8k | 128k | 128k real text | 512k |
-|---|---:|---:|---:|---:|
-| ms/token | 27.05 | 28.99 | 28.80 | 34.52 |
-| floor (weights + DRAM context) | 24.20 | 24.54 | 24.54 | 25.61 |
-| ratio | 1.12× | 1.18× | 1.17× | 1.35× |
+| FP8, ms/token | 8k | 128k | 512k |
+|---|---:|---:|---:|
+| measured | 23.44 | 24.33 | 26.06 |
+| raw-BF16 floor | 24.20 | 24.54 | 25.61 |
+| ratio to the raw floor | 0.97× | 0.99× | 1.02× |
+| **bytes-actually-read floor** | 20.56 | 20.89 | 21.96 |
+| **ratio to the bytes-read floor** | **1.14×** | **1.16×** | **1.19×** |
 
-Where a step goes, in ms per token, **before the multi-block select** (#66; at 512k the decode step is now 5.0 ms shorter in total, see Long context) (nsys, last 32 graphed steps, PDL on; each
-kernel is charged only the time it adds past the previous kernel's end):
+(The gate's own `fp8_decode_8k_ms` method, `--chunk 8192`, gives 23.47 at 8k: its baseline, 27.717, predates the
+coded weights and was never lowered.) BF16 checkpoint, same method: 8k 28.22 ms (raw floor 28.49, bytes-read
+floor 24.84, **1.14×**) and 128k 29.10 ms (28.82, 25.17, **1.16×**). Same coded copy, 3,550 → 2,694 MB.
 
-| bucket | 8k | 128k | 128k real | 512k |
-|---|---:|---:|---:|---:|
-| dense GEMMs (bf16 `k_skinny`: attention, GDN, shared expert, HC) | 10.22 | 10.04 | 10.15 | 10.07 |
-| routed MoE | 6.65 | 6.80 | 6.87 | 6.94 |
-| `lm_head` | 4.29 | 4.20 | 4.24 | 4.23 |
-| hyper-connections | 3.04 | 3.11 | 3.13 | 3.22 |
-| GDN | 1.21 | 1.19 | 1.19 | 1.24 |
-| QSA select (`k_qsa_select`) | 0.25 | 1.41 | 1.42 | **4.98** |
-| QSA indexer pool + scoring | 0.27 | 0.72 | 0.72 | **2.37** |
-| QSA attention | 0.92 | 1.06 | 1.06 | 0.97 |
-| other, idle gaps | 0.03, 0.00 | 0.04, 0.00 | 0.04, 0.00 | 0.04, 0.00 |
-| GPU span | 26.88 | 28.57 | 28.82 | 34.06 |
-| host gap between steps | 0.76 | 0.74 | 3.39 | 0.76 |
+Where a step goes, in ms per token (nsys, last 32 graphed steps, PDL on; each kernel is charged only the time it
+adds past the previous kernel's end; per-kernel rows are in the traces `tools/prof/decbreak` writes):
 
-- Everything the weights cost is flat across context (dense 10.0–10.2, MoE
-  6.7–6.9, `lm_head` 4.2–4.3). The whole 7.5 ms growth from 8k to 512k is the
-  QSA indexer: select grows 0.25 → 1.41 → 4.98 ms and scoring 0.27 → 0.72 →
-  2.37 ms, 92% of it. The floor grows only 1.4 ms (the pooled keys).
-- `k_qsa_select` is one 256-thread block per token reading an L2-resident score
-  row (8 / 128 / 512 KiB per layer, five passes), 3.8 ns per group at 512k: one
-  block's throughput limits it, not memory bandwidth. Pool + scoring takes 2.0×
-  (128k) and 1.7× (512k) the time the pooled keys need from DRAM.
-- Real text (the repository's own docs and code) is within 0.6% of the synthetic
-  ids in select and scoring at 128k. The 3.4 ms host gap of the real-text trace
-  is first-touch n-gram page faults on a table that was not fully resident
-  (decode of a new text with the table evicted costs +1.4 ms/token over 256
-  steps: 28.95 against 27.58 ms at 8k); the headline, run with the table warm,
-  is unaffected.
-- With `TENYAK_PDL=0` the span is 28.2 / 30.1 / 35.8 ms: the small kernels
-  stop hiding under the GEMV prefetch (dense +1.5 ms, GDN −0.4, HC +0.5), but
-  select and scoring barely move (`k_qsa_select` 4.98 → 5.30 ms at 512k). Per-kernel rows, PDL-off traces and the 8k
-  real-text run: `tools/prof/decbreak` (`kbreak.py --diff` compares two traces).
+FP8:
+
+| bucket | 8k | 128k | 512k |
+|---|---:|---:|---:|
+| dense GEMMs (`k_skinny_coded` for the coded matrices, raw `k_skinny` for the rest) | 8.50 | 8.61 | 8.67 |
+| routed MoE + shared expert (`k_moed_*`, `k_moe_route`) | 6.57 | 6.76 | 6.88 |
+| `lm_head` | 3.04 | 3.06 | 3.10 |
+| hyper-connections | 2.52 | 2.52 | 2.58 |
+| GDN | 1.00 | 0.94 | 0.96 |
+| QSA select (`k_qsa_mb_*`, `k_qsa_select_tm`, `k_qsa_tmax_from_scores`) | 0.25 | 0.45 | 0.47 |
+| QSA indexer pool + scoring | 0.26 | 0.72 | 2.35 |
+| QSA attention | 0.83 | 0.92 | 0.87 |
+| other (norms, PLE) | 0.03 | 0.04 | 0.04 |
+| idle gaps | 0.00 | 0.00 | 0.00 |
+| **GPU span** | 23.01 | 24.01 | 25.92 |
+| host gap between steps | 0.75 | 0.78 | 0.77 |
+
+BF16 (the routed experts are bf16: 2.01 GB, 8.6 ms of bytes):
+
+| bucket | 8k | 128k |
+|---|---:|---:|
+| dense GEMMs (`k_skinny_coded` for the coded matrices, raw `k_skinny` for the rest) | 8.49 | 8.95 |
+| routed MoE + shared expert (`k_moed_*`, `k_moe_route`) | 10.91 | 10.96 |
+| `lm_head` | 3.02 | 3.06 |
+| hyper-connections | 2.52 | 2.58 |
+| GDN | 1.00 | 0.98 |
+| QSA select (`k_qsa_mb_*`, `k_qsa_select_tm`, `k_qsa_tmax_from_scores`) | 0.25 | 0.45 |
+| QSA indexer pool + scoring | 0.27 | 0.74 |
+| QSA attention | 0.84 | 0.97 |
+| other (norms, PLE) | 0.04 | 0.04 |
+| idle gaps | 0.00 | 0.00 |
+| **GPU span** | 27.35 | 28.72 |
+| host gap between steps | 0.71 | 0.73 |
+
+FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap PDL hides):
+
+| bucket | 8k | 128k |
+|---|---:|---:|
+| dense GEMMs (`k_skinny_coded` for the coded matrices, raw `k_skinny` for the rest) | 9.18 | 9.28 |
+| routed MoE + shared expert (`k_moed_*`, `k_moe_route`) | 6.08 | 6.19 |
+| `lm_head` | 3.04 | 3.07 |
+| hyper-connections | 3.60 | 3.64 |
+| GDN | 0.77 | 0.78 |
+| QSA select (`k_qsa_mb_*`, `k_qsa_select_tm`, `k_qsa_tmax_from_scores`) | 0.25 | 0.47 |
+| QSA indexer pool + scoring | 0.27 | 0.73 |
+| QSA attention | 0.60 | 0.66 |
+| other (norms, PLE) | 0.02 | 0.02 |
+| idle gaps | 0.45 | 0.47 |
+| **GPU span** | 24.26 | 25.29 |
+| host gap between steps | 0.75 | 0.78 |
+
+- **Weights are flat across context** (dense 8.5–8.7, routed MoE 6.6–6.9, `lm_head` 3.0–3.1, HC 2.5–2.6). The
+  whole 2.9 ms growth from 8k to 512k is the QSA indexer: pool + scoring 0.26 → 0.72 → **2.35**, select
+  0.25 → 0.45 → 0.47 (it was 4.98 ms at 512k before G4's multi-block select), attention 0.83 → 0.87.
+- **`lm_head`** streams its coded 771 MB in 3.06 ms (252 GB/s): the head is as fast as the box reads.
+- **Routed MoE + shared expert** is 6.6–6.9 ms with PDL on for 1,259 MB (1.01 GB routed FP8 + 0.25 GB bf16
+  shared), 5.36 ms of bytes. The kernels themselves are near the floor: with `TENYAK_PDL=0` `k_moed_up` takes 96 µs
+  for 21.0 MB (219 GB/s) and `k_moed_down` 49 µs for 10.5 MB (215 GB/s), 6.08 ms for the bucket; PDL on adds the
+  overlap of their weight loads with the previous kernel's tail back, not a slower kernel.
+- **Hyper-connections** are 2.5 ms of small kernels (`k_hcs_up_mix` 81 launches × 20 µs and `k_hcs_down` 80 × 21 µs
+  PDL-off, 3.6 ms in all, hidden to 2.5 by PDL), GDN 1.0 and QSA attention 0.8–0.9: kernels with almost no bytes,
+  and with the MoE they are the 3.0 ms between the measured step and its bytes-read floor.
+- At 512k scoring is 2.35 ms against a 1.43 ms floor for the pooled keys (1.6×), the only bucket that still
+  grows with context. With `TENYAK_PDL=0` the select and scoring rows do not move (0.47 / 0.73 at 128k).
 
 **Speculative, one stream, by prompt** (BF16, `schedbench`, 256 tokens, ms/token):
 
@@ -158,12 +202,15 @@ route to mostly different experts.
 
 ## Long context
 
-| run | prefill | decode | notes |
+| run | prefill | decode (when measured) | notes |
 |---|---|---|---|
 | FP8, 1 × 128k | 4,865 tok/s | 33.2 ms/token | BF16: 4,893 tok/s, 35.3 ms |
 | FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned when measured, before the row-batched indexer workspace (not re-run; `memplan` now plans 66.4 GiB for FP8 weights, bf16 KV, default drafter, with the 2.76 GiB coded decode copy) |
 | FP8, 4 × 256k, DFlash2 | 251 s (4,175 tok/s) | 78.3 tok/s total | largest 4-slot config measured with bf16 KV and BF16 weights (4 × 512k now plans 117.8 GiB, see below) |
 
+- Decode in this table predates the coded dense weights (#60) and the multi-block select (#33). On `3b3d3a1`
+  (plain, graphed, chunk 16384, pass 2) FP8 decodes 128k at 24.33 ms/token and 512k at 26.06 (BF16, 128k: 29.10);
+  the breakdown is in "Decode by context" above.
 - At 512k the QSA indexer is 30% of prefill, and at 1M it is 48%. It is
   traffic-bound and is the main long-context cost.
 - Tile-max pruning and the row-batched workspace (#33, #66 part A), FP8,
