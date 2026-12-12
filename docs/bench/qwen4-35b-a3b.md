@@ -161,8 +161,8 @@ route to mostly different experts.
 | run | prefill | decode | notes |
 |---|---|---|---|
 | FP8, 1 × 128k | 4,865 tok/s | 33.2 ms/token | BF16: 4,893 tok/s, 35.3 ms |
-| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned when measured, before the row-batched indexer workspace (not re-run; `memplan` now plans 63.6 GiB for FP8 weights, bf16 KV, default drafter) |
-| FP8, 4 × 256k, DFlash2 | 251 s (4,175 tok/s) | 78.3 tok/s total | largest 4-slot config measured with bf16 KV and BF16 weights (4 × 512k now plans 115.0 GiB, see below) |
+| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned when measured, before the row-batched indexer workspace (not re-run; `memplan` now plans 66.4 GiB for FP8 weights, bf16 KV, default drafter, with the 2.76 GiB coded decode copy) |
+| FP8, 4 × 256k, DFlash2 | 251 s (4,175 tok/s) | 78.3 tok/s total | largest 4-slot config measured with bf16 KV and BF16 weights (4 × 512k now plans 117.8 GiB, see below) |
 
 - At 512k the QSA indexer is 30% of prefill, and at 1M it is 48%. It is
   traffic-bound and is the main long-context cost.
@@ -176,18 +176,19 @@ route to mostly different experts.
   The indexer workspace (`memplan`, BF16) is capped at ~0.51 GiB from 128k up
   (smaller at shorter contexts); it was 2.02 GiB at 128k and 16.02 GiB at 1M.
   `memplan` at the default drafter (DFlash2, which dropped the MTP head's
-  buffers): 1 × 1M plans 93.6 GiB (headroom 28.1; FP8 weights 63.6); 4 × 512k
-  with BF16 weights and bf16 KV plans 115.0 GiB, headroom 6.6, which on paper
-  fits but leaves almost no page cache for the 38 GiB n-gram table (with fp8 KV:
-  95.7 GiB). Outputs are bit-identical (`qsaselcheck`, exactcheck at
+  buffers) and with the 2.76 GiB coded decode copy (#60, `TENYAK_CODED=0` drops
+  it): 1 × 1M plans 96.4 GiB (headroom 25.3; FP8 weights 66.4); 4 × 512k with
+  BF16 weights and bf16 KV plans 117.8 GiB, headroom 3.9 (6.6 without the
+  coded copy, which the engine then turns off), which on paper fits but leaves
+  almost no page cache for the 38 GiB n-gram table (with fp8 KV: 98.4 GiB). Outputs are bit-identical (`qsaselcheck`, exactcheck at
   16k/128k/512k, `rowinv`, `schedbench`, `detcheck`). The 1M row above was not
   re-run.
 - Each sequence needs 61.6 MiB of fixed state plus 20.62 KiB per token
   (bf16 KV).
-- With BF16 weights, 4 × 512k with bf16 KV plans 115.0 GiB of 121.7 (headroom
-  6.6 GiB, no room for the n-gram table's page cache): use
-  `--kv-cache-dtype fp8` (95.7 GiB). FP8 weights fit 4 × 512k with bf16 KV
-  (41.5 GiB of KV, 85.0 GiB planned).
+- With BF16 weights, 4 × 512k with bf16 KV plans 117.8 GiB of 121.7 (headroom
+  3.9 GiB, 6.6 without the coded copy; no room for the n-gram table's page
+  cache): use `--kv-cache-dtype fp8` (98.4 GiB). FP8 weights fit 4 × 512k with
+  bf16 KV (41.5 GiB of KV, 87.8 GiB planned).
 
 ## Serving: prefix cache, store, fork
 
