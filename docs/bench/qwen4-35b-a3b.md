@@ -223,9 +223,9 @@ sent after 1,024 of them and copies from the busy slot.
 
 | phase A, turns 2-3 | plain LRU | tiered (default) |
 |---|---:|---:|
-| resumed short of the previous prompt's end | 5 of 9 (at the 6k system boundary) | 0 of 9 |
+| resumed short of the previous prompt's end | 5 of 8 (at the 6k system boundary) | 0 of 8 |
 | cached tokens | 252,720 | 304,832 |
-| TTFT, sum over the 9 turns | 15.27 s | 3.86 s (-75 %) |
+| TTFT, sum over the 8 turns | 15.27 s | 3.86 s (-75 %) |
 | protected snapshots evicted / system block cached at the end | 3 / yes | 0 / yes |
 
 | phase B, `--prefix-reply-every` | 0 | 64 |

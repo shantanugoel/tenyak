@@ -504,7 +504,13 @@ draft row, the head rows of the reply span were written from the draft's own
 hidden states rather than rebuilt from the trunk's, so they may differ from a
 cold prefill's (§2, "Rollback"): the same cost, acceptance and not output
 (`prefixcheck` asserts the trunk's rows and tokens bit-identical in every
-speculation mode, and the head's state only for plain decoding and MTP k=1).
+speculation mode, and the whole end state (trunk, MTP head and DFlash2 ring
+or DSpark state) after a reply hit for plain decoding, MTP k=1, DFlash2 and
+DSpark; not for MTP k >= 2).  The end-state digest hashes the MTP head's
+indexer tail over its live entries only: `k_qsa_tail_update` writes just the
+first `idx_tail_len` of the `compress_ratio` slots, so the others hold bytes
+from earlier calls that nothing reads, and they differ between a request
+that stepped by 2 over a group edge and a cold one that stepped by 1.
 The DFlash2 ring is part of a snapshot, so drafts after a cut-back or a copy
 read the right context.
 
