@@ -235,8 +235,8 @@ sent after 1,024 of them and copies from the busy slot.
 | first turn's solo decode (tokens 1-1,024, mean of 2) | 56.72 tok/s | 56.97 tok/s |
 
 An exact re-render resumes at the live end under both policies (same cached tokens per request,
-TTFT within 3 %). A reply snapshot costs one 61.6 MiB device copy (~0.6 ms against ~18 ms a token
-here): the decode rate is unchanged within noise.
+TTFT within 3 %). A reply snapshot costs one 61.6 MiB device copy (~0.6 ms by bandwidth, not timed on its
+own against ~18 ms a token here): the decode rate is unchanged within noise.
 
 **Decode next to a long prefill** (BF16 with DFlash2: a 600-token decode while
 a 31k prompt prefills):

@@ -422,7 +422,8 @@ first, as a copy into it always did.
 * a reply snapshot: a request that is still decoding takes a snapshot of its
   committed length every `--prefix-reply-every` tokens (default 64; 0: off;
   the library default is 0).  It costs one device-to-device copy of the
-  running state (~0.6 ms against ~30 ms a token: ~0.03 %), a slot keeps its
+  running state (~0.6 ms by bandwidth; a 65k-token reply decoded at 56.97
+  tok/s with it against 56.72 without, so it is lost in the noise), a slot keeps its
   newest two (the older one is dropped when a new one is taken, so the pool
   cost is at most 2 segments per decoding slot whatever the reply length),
   and none is taken for a request with images or once a placeholder is in
