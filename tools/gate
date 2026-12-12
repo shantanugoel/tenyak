@@ -987,7 +987,7 @@ class Gate:
             rc, out = self.run(name, [f"{T}/rowinv", M, "--prompt", "refdata/prompts/prompt-16k.txt", "--cont",
                                       "refdata/prompts/longdoc.ids", "--skip", "256", "--t", "8"],
                                env=env, real=True, hold=M)
-            lines = re.findall(r"qsa exactcheck call=\d+ T=(\d+) .*? path=(\w+) batches=(\d+): (out_idx \S+)", out)
+            lines = re.findall(r"qsa exactcheck call=\d+ T=(\d+) .*? path=(\w+) batches=(\d+): out_idx (\w+)", out)
             ident = [(int(t), p, int(b)) for t, p, b, v in lines if v == "IDENTICAL"]
             tm = any(p == "tilemax" and b > 1 for _, p, b in ident)
             mb = any(p == "multiblock" and t == 1 for t, p, _ in ident) and any(p == "multiblock" and t == 8 for t, p, _ in ident)
