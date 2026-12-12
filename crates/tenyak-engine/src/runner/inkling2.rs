@@ -49,7 +49,7 @@ pub(crate) fn inkling2_kv_dtype_ok(kv_dtype: KvDtype) -> Result<(), String> {
 /// the same kernel, which is what keeps speculation bit-identical to plain decode.
 /// `TENYAK_INKLING_MOED_MAX_T=0` restores the tensor-core path; values of 1..15 are refused
 /// by `moed_max_t_check` (they would send a plain row and a verify row to different kernels).
-const MOED_DEFAULT_MAX_T: usize = 16;
+const MOED_DEFAULT_MAX_T: usize = crate::scheduler::SPEC_MAX_ROWS;
 
 fn moed_max_t() -> usize {
     static MAX_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -61,8 +61,14 @@ fn moed_max_t() -> usize {
     })
 }
 
-fn moed_max_t_check() -> Result<(), String> {
-    let m = moed_max_t();
+/// Refuses `TENYAK_INKLING_MOED_MAX_T` values in `1..15`.  Called at every entry, like
+/// `inkling2_kv_dtype_ok`: engine options (before the weights are opened), the memory plan and
+/// the runner.
+pub(crate) fn inkling2_moed_max_t_ok() -> Result<(), String> {
+    moed_max_t_check(moed_max_t())
+}
+
+fn moed_max_t_check(m: usize) -> Result<(), String> {
     if m != 0 && m < MOED_DEFAULT_MAX_T {
         return Err(format!(
             "TENYAK_INKLING_MOED_MAX_T={m}: use 0 (tensor-core experts) or >= {MOED_DEFAULT_MAX_T}; \
@@ -717,6 +723,7 @@ impl Inkling2StatePlan {
         kv_dtype: KvDtype,
     ) -> Result<Self, String> {
         inkling2_kv_dtype_ok(kv_dtype)?;
+        inkling2_moed_max_t_ok()?;
         let visits = cfg.effective_visits();
         let num_global_visits = visits.iter().filter(|&&(_, p, _)| cfg.is_global_layer(p)).count();
         let num_swa_visits = visits.len() - num_global_visits;
@@ -1625,7 +1632,7 @@ impl Inkling2Runner {
             ));
         }
         inkling2_kv_dtype_ok(kv_dtype)?;
-        moed_max_t_check()?;
+        inkling2_moed_max_t_ok()?;
 
         let qcfg = match &model_cfg.quant {
             QuantScheme::Inkling2Mixed(q) => Some(q),
@@ -3972,9 +3979,22 @@ impl Inkling2Runner {
 
 #[cfg(test)]
 mod tests {
+    use super::{moed_max_t_check, MOED_DEFAULT_MAX_T};
     use crate::Engine;
     use std::path::Path;
     use tenyak_model::ModelArch;
+
+    #[test]
+    fn moed_max_t_refuses_only_the_values_that_split_a_verify_batch() {
+        assert_eq!(MOED_DEFAULT_MAX_T, crate::scheduler::SPEC_MAX_ROWS);
+        for ok in [0, MOED_DEFAULT_MAX_T, 32] {
+            assert!(moed_max_t_check(ok).is_ok(), "{ok}");
+        }
+        for bad in [1, 8, MOED_DEFAULT_MAX_T - 1] {
+            let e = moed_max_t_check(bad).unwrap_err();
+            assert!(e.contains(&format!("MOED_MAX_T={bad}")), "{e}");
+        }
+    }
 
     #[test]
     fn gpu_tiny_inkling2_decode_wraparound_logscale_prefix_graph() {
