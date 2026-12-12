@@ -52,6 +52,8 @@ cargo test  --release -p tenyak-serve
 | `--max-len N` | 131072 | context per sequence (61.6 MiB + 20.6 KiB per token per slot; 10.9 KiB with `--kv-cache-dtype fp8`, 6.6 KiB with `nvfp4`) |
 | `--kv-cache-gb G` | off | one KV-cache budget of G GiB shared by the slots and backed on demand, instead of `slots × max-len` reserved up front (see "Pooled KV cache") |
 | `--kv-cache-dtype T` | `bf16` | `bf16`, `fp8` or `nvfp4` (experimental): store the attention KV cache quantised (see "Quantised KV cache") |
+| `--drafter D` | `auto` | the speculative drafter: `auto` (the DFlash2 drafter when its checkpoint is next to the model, else the MTP head), `dflash2`, `mtp` or `off`; the startup log says which runs and why (see `docs/CONFIG.md`, "Speculative decoding") |
+| `--drafter-dir DIR` | found | the DFlash2 checkpoint (`<model>/dflash2` or `<model>/../dflash2` when omitted); implies `--drafter dflash2` unless `--drafter` says otherwise |
 | `--row-budget N` | 16384 | rows one scheduler step may feed |
 | `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while other sequences are decoding; with none decoding a prompt gets the whole row budget (every call reads all experts, so bigger prefill calls amortise that) |
 | `--default-max-tokens N` | the rest of the context | when a request does not say |
