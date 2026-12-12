@@ -1366,6 +1366,30 @@ impl Scheduler {
             }
         }
         if let Some(pc) = self.prefix.as_mut() {
+            // A decoding slot's live end, every `reply_every` committed tokens,
+            // so a next turn that arrives while this reply is still generating
+            // resumes near its end.  Here every decoding sequence is between
+            // forwards, with its drafter state settled: a step's rows past
+            // the committed length are rolled back, and the head fill the last
+            // call owed has just run.  So a sequence whose cache length is
+            // its committed one is at a boundary a finished request's live
+            // end would be at, with the same bits.
+            for seq in self.live.iter().filter(|s| s.via_cache && !s.finished && !s.is_prefilling() && !s.has_images && !s.generated.is_empty()) {
+                let pos = self.engine.seq_len(seq.slot);
+                if pos != seq.fed.len() {
+                    continue;
+                }
+                let Some(from) = pc.reply_due(seq.slot, seq.id, pos, seq.prompt_len) else { continue };
+                // a placeholder ends every match (`resume_limit`): nothing
+                // past one can be hit, so no snapshot is owed past one
+                if seq.fed[from.min(pos)..pos].iter().any(|&t| self.engine.is_vision_placeholder(t)) {
+                    pc.reply_stop(seq.slot);
+                    continue;
+                }
+                let head_next = if seq.head_synced { seq.generated.last().copied() } else { None };
+                let calls = if pc.recording() { seq.calls.clone() } else { Vec::new() };
+                pc.owe(Owed { slot: seq.slot, id: seq.id, pos, kind: CachePoint::Reply, head_next, tokens: seq.fed.clone(), calls, also: Vec::new() });
+            }
             pc.take_owed(&self.engine);
         }
         if !self.groups.is_empty() {
