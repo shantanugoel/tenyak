@@ -241,6 +241,43 @@ route to mostly different experts.
   cache): use `--kv-cache-dtype fp8` (98.4 GiB). FP8 weights fit 4 × 512k with
   bf16 KV (41.5 GiB of KV, 87.8 GiB planned).
 
+## Verified maximum context (4 slots)
+
+Largest per-slot `--max-len` with `--slots 4` that ran on the real machine, 2026-12-13, binaries from `96bff14`
+(the commits since are docs and baselines). Method: [`README.md`](README.md#verified-maximum-context). "Recommended" keeps at
+least 8 GiB of `MemAvailable` at the minimum; "absolute max" ran but with less, and the engine has too little page cache
+left to count on it.
+
+```bash
+TENYAK_DFLASH=models/dflash2 tools/gpu --exclusive ./target/release/tenyak-serve --model models/qwen4-35b-a3b[-fp8] \
+  --listen 127.0.0.1:8123 --slots 4 --max-len L --prefix-store-dir DIR --prefix-store-gb 128 [--kv-cache-dtype fp8]
+```
+
+| checkpoint | KV | `--max-len` | `memplan` planned / headroom (GiB) | min `MemAvailable` (GiB) | result |
+|---|---|---:|---:|---:|---|
+| FP8 | bf16 | 704k (720,896) | 103.4 / 18.3 | **9.73** (warm 10.16) | **recommended max**; 592k-token prompt, 309 s |
+| FP8 | bf16 | 768k | 108.5 / 13.1 | 5.08 | absolute max (an earlier run, with a 1.5 GiB watchdog; 499k-token prompt); not repeatable under the 6 GiB watchdog |
+| FP8 | fp8 | 1M (model max) | 90.6 / 31.1 | **22.82** | **recommended max**; 658k-token prompt, 341 s |
+| BF16 | bf16 | 320k (327,680) | 102.2 / 19.5 | **11.14** | **recommended max**; 283k-token prompt, 179 s |
+| BF16 | bf16 | 384k | 107.4 / 14.3 | 5.74 | aborted by the 6 GiB watchdog during the long prefill (not an engine failure) |
+| BF16 | bf16 | 512k | 117.8 / 3.9 | not run | past the 6 GiB line on paper (about −4 GiB real) |
+| BF16 | fp8 | 512k | 98.4 / 23.3 | 14.8 | pass; 440k-token prompt |
+| BF16 | fp8 | 640k (655,360) | 103.9 / 17.7 | **9.19** | **recommended max**; 541k-token prompt, 360 s |
+| BF16 | fp8 | 704k | 106.7 / 15.0 | 6.66 | absolute max, not recommended; 592k-token prompt, 427 s |
+| BF16 | fp8 | 768k | 109.5 / 12.2 | 5.88 | aborted by the watchdog while the weights warmed |
+| BF16 | fp8 | 1M | 117.8 / 3.9 | n/a | refused at start-up: the prefix-cache guard wanted 61.1 GiB with 60 GiB of weights still loading, and `MemAvailable` was 57.9 GiB; the coded weights turn themselves off |
+
+Every passing run: four short chats correct, the long answer sensible (a one-sentence summary of the corpus), the
+three streaming slots kept decoding through the long prefill, a short chat correct afterwards, `oom_kill` unchanged.
+
+`memplan`'s headroom overstated the real minimum by 8.0–8.7 GiB in the nine Qwen4 configs that ran (7.5 GiB in the 768k
+run that the watchdog stopped while the weights were still warming): 18.3 planned against 9.73, 13.1 against 5.08, 17.7
+against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailable` takes.
+
+**Never run `memplan` next to a server on Qwen4.** For Qwen4 it still builds the state it plans (unlike Inkling's
+arithmetic plan): `memplan models/qwen4-35b-a3b-fp8 --slots 4 --len 720896` took `MemAvailable` from 117.6 to 56 GiB. Started
+next to a 704k server it sent the box into the kernel OOM killer (the first 704k attempt).
+
 ## Serving: prefix cache, store, fork
 
 **TTFT of a chat's next turn.** Turn 2 is the full history plus the reply plus
