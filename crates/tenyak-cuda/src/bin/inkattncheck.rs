@@ -13,7 +13,8 @@
 //! partial, a fused-norm output or not (`attn_res`); has_b, a bf16 or f32 partial and layer 0 / 3
 //! (`cross_pass_msgs_layer`); `msg_gate_prep`.  Data: uniform, magnitudes spread over 1e-30..1e30
 //! (overflowing squares), all-equal states (softmax ties), +-0 and subnormals, NaN / +-Inf rows,
-//! 1e30-scaled rows.  A loose float64 host model also checks the finite uniform cases, so a rewrite
+//! 1e30-scaled rows; the kind of each case is a hash of its number, and the run fails if any
+//! (norm | layer, kind) pair is never run.  A loose float64 host model also checks the finite uniform cases, so a rewrite
 //! that dropped elements (a row longer than the registers hold) cannot hide behind "same as the
 //! reference".
 //!
@@ -41,6 +42,44 @@ const KIND_NAMES: [&str; KINDS] = [
     "big",
 ];
 const EPS: f32 = 1e-6;
+
+/// The data kind of case `n`.  `n % KINDS` would phase-lock: the innermost loops have period 2
+/// (`norm`, `layer`), KINDS is even, so one `norm` value would only ever see three of the six
+/// kinds.  A hash of the case number breaks the lock; `Coverage` below fails the run if any
+/// (flag, kind) pair is still missed.
+fn kind_of(n: u64) -> usize {
+    let mut z = n.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) % KINDS as u64) as usize
+}
+
+/// Which (flag value, data kind) pairs a loop has run: every pair must be hit.
+#[derive(Default)]
+struct Coverage([[usize; KINDS]; 2]);
+
+impl Coverage {
+    fn hit(&mut self, flag: bool, kind: usize) {
+        self.0[flag as usize][kind] += 1;
+    }
+    /// Names every missed pair; true when none is missing.
+    fn complete(&self, what: &str, flag: &str) -> bool {
+        let mut ok = true;
+        for (f, row) in self.0.iter().enumerate() {
+            for (k, n) in row.iter().enumerate() {
+                if *n == 0 {
+                    eprintln!(
+                        "inkattncheck: FAIL coverage: {what} never ran {flag}={} on data={}",
+                        f == 1,
+                        KIND_NAMES[k]
+                    );
+                    ok = false;
+                }
+            }
+        }
+        ok
+    }
+}
 
 /// One input value of the given kind (before any bf16 rounding).
 fn gen(kind: usize, rng: &mut Rng, row: usize) -> f32 {
@@ -124,6 +163,7 @@ struct Tally {
     model_cases: usize,
     batched_cases: usize,
     failures: usize,
+    model_norm: [usize; 2],
 }
 
 impl Tally {
@@ -234,7 +274,7 @@ fn run_attn(
     s.sync().unwrap();
     let words = if c.norm { n_out.div_ceil(2) } else { n_out };
     // a host float64 model for finite uniform data: returned alongside the raw words
-    let model = if c.kind == 0 {
+    let model = if c.kind == 0 && kernel == LoopKernel::Reference {
         attn_model(c, &blocks_h, &partial_h, &q_h, &nw_h)
     } else {
         Vec::new()
@@ -422,6 +462,8 @@ fn main() {
     let s = Stream::new().expect("stream");
     let mut tally = Tally::default();
     let mut case_no = 0u64;
+    let mut attn_cov = Coverage::default();
+    let mut cross_cov = Coverage::default();
 
     let (ts, hs, nbs, nqs): (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) = if quick {
         (
@@ -447,7 +489,8 @@ fn main() {
                     for f32p in [false, true] {
                         for norm in [false, true] {
                             case_no += 1;
-                            let kind = (case_no as usize) % KINDS;
+                            let kind = kind_of(case_no);
+                            attn_cov.hit(norm, kind);
                             let c = AttnCase {
                                 t,
                                 h,
@@ -475,6 +518,7 @@ fn main() {
                             );
                             if kind == 0 {
                                 tally.model_cases += 1;
+                                tally.model_norm[norm as usize] += 1;
                                 if let Some((i, g, m)) = close(&g0, &m0, norm) {
                                     tally.failures += 1;
                                     eprintln!("inkattncheck: FAIL host model: attn_res T={t} H={h} nb={nb} nq={nq} norm={norm}: element {i} = {g}, model {m}");
@@ -494,7 +538,8 @@ fn main() {
                 for f32p in [false, true] {
                     for layer in [0usize, 3] {
                         case_no += 1;
-                        let kind = (case_no as usize) % KINDS;
+                        let kind = kind_of(case_no);
+                        cross_cov.hit(layer == 3, kind);
                         let c = CrossCase {
                             t,
                             h,
@@ -578,10 +623,16 @@ fn main() {
         t0.elapsed().as_secs_f64()
     );
     let mut ok = tally.failures == 0 && tally.differing == 0;
+    ok &= attn_cov.complete("attn_res", "norm");
+    ok &= cross_cov.complete("cross_pass_msgs_layer", "layer==3");
+    if tally.model_norm.contains(&0) {
+        eprintln!("inkattncheck: FAIL coverage: the float64 host model did not run for both norm=false and norm=true");
+        ok = false;
+    }
 
     // ---- negative controls ----
     let mut caught = 0;
-    let mut ctl_diff = [0usize; 3];
+    let mut ctl_diff = [0usize; 4];
     // f32 outputs show every ulp of a changed tree; the bf16 outputs (the fused norm, prep) hide
     // almost all of them, so those controls run over more rows and seeds
     for seed in 0..if quick { 3u64 } else { 6 } {
@@ -600,7 +651,7 @@ fn main() {
                 .unwrap()
                 .0;
             match run_attn(&a, LoopKernel::NegCtl, &s, 77 + seed) {
-                Ok((r1, _, _)) => ctl_diff[0] += diff_u32(&r0, &r1).0,
+                Ok((r1, _, _)) => ctl_diff[norm as usize] += diff_u32(&r0, &r1).0,
                 Err(e) => {
                     eprintln!("inkattncheck: attn_res control did not run (rc {e})");
                     ok = false;
@@ -617,7 +668,7 @@ fn main() {
         };
         let r0 = run_cross(&c, LoopKernel::Reference, &s, 78 + seed).unwrap();
         match run_cross(&c, LoopKernel::NegCtl, &s, 78 + seed) {
-            Ok(r1) => ctl_diff[1] += diff_u32(&r0, &r1).0,
+            Ok(r1) => ctl_diff[2] += diff_u32(&r0, &r1).0,
             Err(e) => {
                 eprintln!("inkattncheck: cross_pass control did not run (rc {e})");
                 ok = false;
@@ -626,15 +677,20 @@ fn main() {
         let t = 512; // bf16 outputs: one row in a million-odd elements sees a 1-ulp change in the f32 inverse
         let r0 = run_prep(t, 2304, 0, LoopKernel::Reference, &s, 79 + seed).unwrap();
         match run_prep(t, 2304, 0, LoopKernel::NegCtl, &s, 79 + seed) {
-            Ok(r1) => ctl_diff[2] += diff_u16(&r0, &r1).0,
+            Ok(r1) => ctl_diff[3] += diff_u16(&r0, &r1).0,
             Err(e) => {
                 eprintln!("inkattncheck: prep control did not run (rc {e})");
                 ok = false;
             }
         }
     }
-    for (name, d) in ["attn_res", "cross_pass_msgs_layer", "msg_gate_prep"]
-        .iter()
+    for (name, d) in [
+        "attn_res (plain output)",
+        "attn_res (fused norm)",
+        "cross_pass_msgs_layer",
+        "msg_gate_prep",
+    ]
+    .iter()
         .zip(ctl_diff)
     {
         if d > 0 {
@@ -664,8 +720,8 @@ fn main() {
         ok = false;
     }
     println!(
-        "{caught} negative controls caught (rows-words differing under the changed tree: attn_res {}, cross_pass {}, prep {})",
-        ctl_diff[0], ctl_diff[1], ctl_diff[2]
+        "{caught} negative controls caught (words differing under the changed tree: attn_res {} plain + {} fused norm, cross_pass {}, prep {})",
+        ctl_diff[0], ctl_diff[1], ctl_diff[2], ctl_diff[3]
     );
     println!(
         "{}",
