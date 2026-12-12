@@ -323,6 +323,7 @@ impl Scheduler {
             cache_points: if self.engine.kv_budget().is_some() { g.cache_points.clone() } else { Vec::new() },
             has_images: false,
             resumed: false,
+            lookup: self.new_lookup(&g.tokens, 0),
         };
         if let Some(h) = l.hooks.as_mut() {
             h.on_admit(pt.cached);

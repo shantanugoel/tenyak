@@ -201,6 +201,40 @@ pub struct SpecSeq {
     pub drafts: Vec<u32>,
     /// Keep this sequence's MTP head in step with its trunk.
     pub sync_head: bool,
+    /// How many leading drafts equal what the MTP head itself drafted (its
+    /// rows past that are for other tokens and are discarded after the verify,
+    /// whatever is accepted).  `drafts.len()` when the head drafted them all;
+    /// less when another source (prompt lookup) replaced the tail.
+    pub head_valid: usize,
+}
+
+impl SpecSeq {
+    /// A sequence whose drafts all came from the drafter in use.
+    pub fn new(slot: usize, token: u32, drafts: Vec<u32>, sync_head: bool) -> Self {
+        let head_valid = drafts.len();
+        Self { slot, token, drafts, sync_head, head_valid }
+    }
+}
+
+/// One sequence's draft, before its verify ([`Engine::drafter_draft_one`]).
+#[derive(Debug, Clone)]
+pub struct OneDraft {
+    pub drafts: Vec<u32>,
+    /// Cumulative acceptance probabilities of `drafts` (the DFlash2 and DSpark
+    /// confidences' running products); `None` for the MTP head, whose single-
+    /// sequence draft carries none.
+    pub chain: Option<Vec<f64>>,
+    /// Seconds the draft took.
+    pub draft_s: f64,
+    /// The MTP head drafted (and its rows must be kept in step).
+    pub mtp: bool,
+}
+
+impl OneDraft {
+    /// No draft (a plain decode row), as when a step skips its drafter.
+    pub fn none(mtp: bool) -> Self {
+        Self { drafts: Vec::new(), chain: None, draft_s: 0.0, mtp }
+    }
 }
 
 /// Where one speculative step's wall clock went.
@@ -233,6 +267,18 @@ fn spec_mtp_multi_k(n: usize) -> usize {
             .and_then(|v| v.parse().ok())
     });
     k.unwrap_or(if n <= 2 { 2 } else { 1 }).clamp(1, SPEC_MAX_K)
+}
+
+/// Running products of per-token confidences: the cumulative probability that
+/// draft `j` is committed (drafts `0..=j` all are).
+pub(crate) fn running_products(conf: &[f32]) -> Vec<f64> {
+    let mut c = 1.0f64;
+    conf.iter()
+        .map(|&p| {
+            c *= (p as f64).min(1.0);
+            c
+        })
+        .collect()
 }
 
 /// A sequence's MTP head drafts deeper only while its chain so far is at least
@@ -416,29 +462,42 @@ impl Engine {
         draft_cols: usize,
         pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
-        match &self.runner {
-            crate::runner::ModelRunner::Qwen4(q) => match &q.drafter {
-                Drafter::Dflash(_) => self.dflash_step_with(slot, token, max_k, draft_cols, pick),
-                Drafter::Mtp(_) => self.speculative_step_with(slot, token, max_k, draft_cols, pick),
-                Drafter::None => Err("no speculative drafter is enabled".into()),
-            },
-            crate::runner::ModelRunner::Inkling2(_) => {
-                self.dspark_step_with(slot, token, max_k, draft_cols, pick)
-            }
-        }
+        let d = self.drafter_draft_one(slot, token, max_k, draft_cols)?;
+        let head_valid = d.drafts.len();
+        self.spec_verify_one(slot, token, d.drafts, d.draft_s, d.mtp, head_valid, pick)
     }
 
-    fn dspark_step_with(
+    /// The active drafter's draft for one sequence (the first half of
+    /// [`Engine::drafter_step_with`]): up to `max_k` tokens after `token`.
+    pub fn drafter_draft_one(
         &mut self,
         slot: usize,
         token: u32,
         max_k: usize,
         draft_cols: usize,
-        pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
-    ) -> Result<SpecStep, String> {
+    ) -> Result<OneDraft, String> {
+        match &self.runner {
+            crate::runner::ModelRunner::Qwen4(q) => match &q.drafter {
+                Drafter::Dflash(_) => self.dflash_draft_one(slot, token, max_k, draft_cols),
+                Drafter::Mtp(_) => self.mtp_draft_one(slot, token, max_k, draft_cols),
+                Drafter::None => Err("no speculative drafter is enabled".into()),
+            },
+            crate::runner::ModelRunner::Inkling2(_) => {
+                self.dspark_draft_one(slot, token, max_k, draft_cols)
+            }
+        }
+    }
+
+    fn dspark_draft_one(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_k: usize,
+        draft_cols: usize,
+    ) -> Result<OneDraft, String> {
         let anchor_pos = self.seq_len(slot);
         let t_draft = std::time::Instant::now();
-        let drafts = {
+        let (drafts, chain) = {
             let (rt, i) = self.split_inkling2_mut();
             let ds = i
                 .dspark
@@ -446,7 +505,7 @@ impl Engine {
                 .ok_or("no speculative drafter is enabled")?;
             let k = max_k.min(ds.gamma());
             if k == 0 {
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else {
                 let (mut d, probs) =
                     ds.draft_with_conf(&rt.stream, slot, token, anchor_pos, k, draft_cols)?;
@@ -463,11 +522,12 @@ impl Engine {
                     }
                     d.truncate(keep.max(1));
                 }
-                d
+                (d, running_products(&probs))
             }
         };
         let draft_s = t_draft.elapsed().as_secs_f64();
-        self.spec_verify(slot, token, drafts, draft_s, false, pick)
+        let chain = chain[..drafts.len().min(chain.len())].to_vec();
+        Ok(OneDraft { drafts, chain: Some(chain), draft_s, mtp: false })
     }
 
     /// Draft tokens and cumulative acceptance chains for a batch of decoding
@@ -605,6 +665,17 @@ impl Engine {
         draft_cols: usize,
         pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
+        let d = self.mtp_draft_one(slot, token, k, draft_cols)?;
+        self.spec_verify(slot, token, d.drafts, d.draft_s, true, pick)
+    }
+
+    fn mtp_draft_one(
+        &mut self,
+        slot: usize,
+        token: u32,
+        k: usize,
+        draft_cols: usize,
+    ) -> Result<OneDraft, String> {
         let snap_rows = self
             .mtp()
             .ok_or("this checkpoint has no MTP head")?
@@ -620,7 +691,7 @@ impl Engine {
         let drafts = self.mtp_draft_cols(slot, token, k, draft_cols)?;
         self.rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
         let draft_s = t_draft.elapsed().as_secs_f64();
-        self.spec_verify(slot, token, drafts, draft_s, true, pick)
+        Ok(OneDraft { drafts, chain: None, draft_s, mtp: true })
     }
 
     pub fn dflash_step_with(
@@ -631,12 +702,23 @@ impl Engine {
         draft_cols: usize,
         pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
+        let d = self.dflash_draft_one(slot, token, max_k, draft_cols)?;
+        self.spec_verify(slot, token, d.drafts, d.draft_s, false, pick)
+    }
+
+    fn dflash_draft_one(
+        &mut self,
+        slot: usize,
+        token: u32,
+        max_k: usize,
+        draft_cols: usize,
+    ) -> Result<OneDraft, String> {
         let t_draft = std::time::Instant::now();
         let mut drafts = self.dflash_draft(slot, token, draft_cols)?;
         drafts.truncate(max_k.max(1));
+        let conf = &self.dflash().ok_or("DFlash2 is not enabled")?.conf;
         let tau = dflash_tau();
         if tau > 0.0 {
-            let conf = &self.dflash().unwrap().conf;
             let mut c = 1.0f32;
             let mut keep = 0;
             while keep < drafts.len() {
@@ -648,8 +730,9 @@ impl Engine {
             }
             drafts.truncate(keep.max(1));
         }
+        let chain = running_products(&conf[..drafts.len().min(conf.len())]);
         let draft_s = t_draft.elapsed().as_secs_f64();
-        self.spec_verify(slot, token, drafts, draft_s, false, pick)
+        Ok(OneDraft { drafts, chain: Some(chain), draft_s, mtp: false })
     }
 
     fn spec_verify(
@@ -659,18 +742,30 @@ impl Engine {
         drafts: Vec<u32>,
         draft_s: f64,
         mtp: bool,
+        pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
+    ) -> Result<SpecStep, String> {
+        let head_valid = drafts.len();
+        self.spec_verify_one(slot, token, drafts, draft_s, mtp, head_valid, pick)
+    }
+
+    /// Verify one sequence's `drafts` in one `drafts.len() + 1`-row forward
+    /// (the second half of [`Engine::drafter_step_with`]).  `head_valid`: how
+    /// many leading drafts the MTP head drafted itself (see
+    /// [`SpecSeq::head_valid`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spec_verify_one(
+        &mut self,
+        slot: usize,
+        token: u32,
+        drafts: Vec<u32>,
+        draft_s: f64,
+        mtp: bool,
+        head_valid: usize,
         mut pick: impl FnMut(usize, &mut [f32]) -> (u32, bool),
     ) -> Result<SpecStep, String> {
-        let mut steps = self.spec_verify_impl(
-            &[SpecSeq {
-                slot,
-                token,
-                drafts,
-                sync_head: mtp,
-            }],
-            draft_s,
-            |_, i, row| pick(i, row),
-        )?;
+        let mut seq = SpecSeq::new(slot, token, drafts, mtp);
+        seq.head_valid = head_valid.min(seq.drafts.len());
+        let mut steps = self.spec_verify_impl(&[seq], draft_s, |_, i, row| pick(i, row))?;
         Ok(steps
             .pop()
             .expect("single-sequence verify returns one step"))
@@ -884,15 +979,6 @@ impl Engine {
                 "a multi-sequence verify needs the stateful replay (TENYAK_SPEC_REPLAY)".into(),
             );
         }
-        for q in seqs {
-            let m_j = q.drafts.len() + 1;
-            if m_j > crate::dspark::SWA_RING_SLACK {
-                return Err(format!(
-                    "inkling2 verify: sequence row count {m_j} exceeds SWA_RING_SLACK ({})",
-                    crate::dspark::SWA_RING_SLACK
-                ));
-            }
-        }
         let t: usize = seqs.iter().map(|q| q.drafts.len() + 1).sum();
         let lr = self.logits_rows();
         if t > lr {
@@ -1051,10 +1137,14 @@ impl Engine {
                     continue;
                 }
                 let head = q.drafter.mtp_mut().ok_or("no MTP head")?;
-                if head.rows[seq.slot] > lens[j] + acc {
+                // The head's row `p` was made from the drafted token at `p + 1`:
+                // only the rows below `lens + min(acc, head_valid)` are for
+                // tokens that were committed *and* drafted by the head itself.
+                let keep = lens[j] + acc.min(seq.head_valid);
+                if head.rows[seq.slot] > keep {
                     let st = head.slot_state(seq.slot);
-                    head.load_snapshot(seq.slot, lens[j] + acc - 1, &st, &rt.stream)?;
-                    head.rows[seq.slot] = lens[j] + acc;
+                    head.load_snapshot(seq.slot, keep - 1, &st, &rt.stream)?;
+                    head.rows[seq.slot] = keep;
                 }
             }
         }

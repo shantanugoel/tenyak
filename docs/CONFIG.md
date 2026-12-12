@@ -189,6 +189,10 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_DSPARK_TAU` | 0.25 | the same cut-off for Inkling-2-Mini's DSpark drafter |
 | `TENYAK_MTP_CTRL=0` | on | drop the MTP head's control-token `lm_head` slice (ids 248044+) from its draft vocabulary; a measurement knob (the DFlash2 one is `TENYAK_DFLASH_CTRL`) |
 | `TENYAK_MTP_DRAFT_VOCAB` | per request | force the draft `lm_head` column count |
+| `TENYAK_LOOKUP=1` | off | prompt lookup (#61): a per-request 4-gram index over the prompt and the output proposes up to `TENYAK_LOOKUP_K` tokens that the 16-row verify checks next to (or instead of) the drafter's. Exact: the request's own pick decides. Opt-in: +17% on a Rust edit, +7% on a Python edit, 0 to +1% on a file rewrite, −4% on a unified diff, ±0 on prose and code chat (see `docs/research/README.md`). Qwen4 only |
+| `TENYAK_LOOKUP_MIN` | 6 | shortest match (tokens) that may propose |
+| `TENYAK_LOOKUP_K` | 15 | longest lookup draft (1..15; a draft wider than 7 needs the page of KV it would write: with `--kv-cache-gb` it is trimmed to 7 otherwise) |
+| `TENYAK_LOOKUP_SKIP_DRAFT=1` | off | skip the model drafter on steps where a lookup draft exists (one forward fewer, no fallback); +0.4% in the measurements, within noise |
 | `TENYAK_SPEC_ROWS` | 16 | cap on one multi-stream verify's rows (16 is the row-invariant maximum) |
 | `TENYAK_SPEC_COST=A,B` | measured | the multi-stream planner's step cost model |
 | `TENYAK_SPEC_MTP_K` | 2 at ≤ 2 streams, else 1 | MTP drafts per stream in a multi-stream step |

@@ -104,6 +104,7 @@
 mod fork;
 mod invariants;
 mod kv_manager;
+mod lookup;
 mod spec;
 mod vision_plan;
 
@@ -111,6 +112,7 @@ pub use fork::{ForkFault, ForkInfo};
 #[doc(hidden)]
 pub use invariants::{SchedulerCorrupt, SchedulerUndo};
 pub use kv_manager::KvCounts;
+pub use lookup::LookupCfg;
 pub use spec::{SPEC_MAX_K, SPEC_MAX_ROWS, SpecCounts, default_spec_k};
 
 use std::collections::VecDeque;
@@ -179,6 +181,9 @@ pub(super) struct Live {
     /// plus the tokens generated before it but the last, which is the next
     /// input, so the prompt's end is not sampled.
     pub(super) resumed: bool,
+    /// Prompt-lookup history and statistics (see `lookup.rs`); `None` when
+    /// lookup is off.
+    pub(super) lookup: Option<Box<lookup::Lookup>>,
 }
 
 impl Live {
@@ -386,6 +391,8 @@ pub struct Scheduler {
     ngram_prefetch: bool,
     /// The pooled KV cache: what made room (see [`KvCounts`]).
     pub(super) kv_counts: KvCounts,
+    /// Prompt-lookup drafting (see [`LookupCfg`], [`Scheduler::set_lookup`]).
+    pub(super) lookup_cfg: LookupCfg,
 }
 
 /// Decode-only steps between steps that carry prefill rows, while both kinds
@@ -461,6 +468,7 @@ impl Scheduler {
             decode_streak: 0,
             ngram_prefetch: std::env::var("TENYAK_NGRAM_PREFETCH").map_or(true, |v| v != "0"),
             kv_counts: KvCounts::default(),
+            lookup_cfg: LookupCfg::from_env(),
         })
         .map(|mut sc| {
             sc.set_speculative(default_spec_k());
@@ -820,6 +828,8 @@ impl Scheduler {
             }
             let mut head_synced = self.spec_k > 0 && self.needs_head_sync();
             let mut tokens = p.tokens;
+            // the whole prompt, before a prefix-cache hit takes its head off
+            let lookup = self.new_lookup(&tokens, p.resume.as_ref().map_or(0, |g| g.len().saturating_sub(1)));
             let mut fed = Vec::new();
             let mut calls = Vec::new();
             let mut cuts: Vec<(usize, Option<CachePoint>)> = p.splits.iter().map(|&c| (c, None)).collect();
@@ -909,6 +919,7 @@ impl Scheduler {
                 cache_points,
                 has_images,
                 resumed,
+                lookup,
             });
             let policy = self.engine.draft_vocab_policy();
             if let Some(l) = self.live.last_mut() {

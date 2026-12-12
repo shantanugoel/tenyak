@@ -495,6 +495,111 @@ fn main() {
         }
     }
 
+    // ---- prompt lookup (#61), forced -------------------------------------
+    // The scheduler verifies drafts taken from the request's own history
+    // (`scheduler/lookup.rs`) in place of the drafter's, up to 16 rows of one
+    // sequence.  A draft is a guess whatever its source: the committed tokens
+    // must equal plain decoding's, greedy and sampled, one sequence alone and
+    // several together.  `strong: 4` makes every match win over the model's
+    // draft and `full_width` verifies the whole proposal, so the wide verify,
+    // its rollback and the MTP head's rewind (`SpecSeq::head_valid`) all run;
+    // the controls are that lookup drafts were accepted and that one
+    // sequence verified more than `SPEC_MAX_K + 1` rows in a step.  Runs for
+    // the MTP head, and for DFlash2 when `TENYAK_DFLASH` is set.
+    if !dry {
+        let dflash = std::env::var("TENYAK_DFLASH").ok();
+        let mut drafters: Vec<Option<String>> = vec![None];
+        if dflash.is_some() {
+            drafters.push(dflash.clone());
+        }
+        for drafter in drafters {
+            // one engine with 16 logits rows: a single-stream lookup verify
+            // is clamped to `logits_rows - 1` drafts
+            let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
+            let caps = e.drafter_caps();
+            if caps.max_k == 0 && drafter.is_none() {
+                println!("prompt lookup: the checkpoint has no MTP head, skipped");
+                continue;
+            }
+            if let Some(dir) = &drafter {
+                e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+            }
+            let name = if drafter.is_some() { "dflash" } else { caps.name };
+            let mut eng = Some(e);
+            let forced = tenyak_engine::scheduler::LookupCfg {
+                on: true,
+                min: 4,
+                k: 15,
+                strong: 4,
+                skip_draft: false,
+                full_width: true,
+            };
+            let mut run = |ps: &[Vec<u32>], n: usize, lookup: bool, sampled: bool| -> (Vec<Vec<u32>>, tenyak_engine::scheduler::SpecCounts) {
+                let mut sc = Scheduler::new(eng.take().unwrap(), row_budget, prefill_chunk).expect("scheduler");
+                sc.set_speculative(1);
+                if lookup {
+                    sc.set_lookup(forced);
+                }
+                let ids: Vec<u64> = ps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let hooks: Option<Box<dyn RequestHooks>> = if sampled {
+                            Some(Box::new(Seeded { state: 0x9E3779B97F4A7C15 ^ (i as u64 + 1), temp: 0.7 }))
+                        } else {
+                            None
+                        };
+                        sc.submit_with(p.clone(), n, Vec::new(), None, Vec::new(), hooks).expect("submit")
+                    })
+                    .collect();
+                while !sc.is_idle() {
+                    sc.step().expect("step");
+                }
+                let done = sc.take_finished();
+                let outs = ids.iter().map(|id| done.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap()).collect();
+                let c = sc.spec_counts();
+                eng = Some(sc.into_engine());
+                (outs, c)
+            };
+            // a text that repeats itself, so that matches exist from the start
+            let pattern: Vec<u32> = (0..12).map(|i| (100 + i * 7) as u32 % (vocab as u32 - 1)).collect();
+            let rep: Vec<u32> = pattern.iter().cycle().take(36).cloned().collect();
+            let sets: Vec<(&str, Vec<Vec<u32>>)> = vec![
+                ("1 sequence", vec![rep.clone()]),
+                ("3 sequences", vec![rep.clone(), prompt(11, 19, vocab), pattern.iter().cycle().take(30).cloned().collect()]),
+            ];
+            for (what, ps) in &sets {
+                for sampled in [false, true] {
+                    let (want, _) = run(ps, 120, false, sampled);
+                    let (got, c) = run(ps, 120, true, sampled);
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        if g != w {
+                            ok = false;
+                            println!("FAIL prompt lookup ({name}, {what}) sampled={sampled} request {i}: tokens differ\n  lookup {g:?}\n  plain  {w:?}");
+                        }
+                    }
+                    let wide = if ps.len() == 1 { SPEC_MAX_K as u64 + 2 } else { 0 };
+                    // sampled runs wander off the pattern and may never match: exactness is
+                    // all they must show; the greedy ones must also reach the wide verify
+                    if !sampled && (c.lookup_tokens == 0 || c.lookup_accepted == 0 || (ps.len() == 1 && c.lookup_max_rows < wide)) {
+                        ok = false;
+                        println!(
+                            "FAIL prompt lookup ({name}, {what}) sampled={sampled}: {} lookup drafts, {} tokens, {} accepted, at most {} rows in a step \
+                             (the check must reach {} rows with one sequence)",
+                            c.lookup_drafts, c.lookup_tokens, c.lookup_accepted, c.lookup_max_rows, wide
+                        );
+                    } else {
+                        println!(
+                            "prompt lookup ({name}, {what}, {}): identical to plain decoding ({} lookup drafts, {} tokens, {} accepted, up to {} rows)",
+                            if sampled { "sampled" } else { "greedy" },
+                            c.lookup_drafts, c.lookup_tokens, c.lookup_accepted, c.lookup_max_rows
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // ---- speculative decoding alongside a prefill ------------------------
     // While one request prefills, the others decode: `TENYAK_DECODE_STEPS`
     // steps of the decoders alone run between the steps that carry prefill

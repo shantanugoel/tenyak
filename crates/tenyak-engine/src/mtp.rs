@@ -957,6 +957,20 @@ impl HeadLogits {
     }
 }
 
+/// How many token ids a draft considers: the first `TENYAK_MTP_DRAFT_VOCAB`
+/// (default: all; the scheduler picks per request, see
+/// `Scheduler::set_speculative`).  The verify still scores the full vocabulary, so this
+/// changes only how often a draft is accepted, never what is committed.
+pub fn draft_vocab(vocab: usize) -> usize {
+    draft_vocab_env().unwrap_or(usize::MAX).min(vocab)
+}
+
+/// `TENYAK_MTP_DRAFT_VOCAB`, if set.
+pub fn draft_vocab_env() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("TENYAK_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()))
+}
+
 #[cfg(test)]
 mod ctrl_tests {
     use super::*;
@@ -988,18 +1002,4 @@ mod ctrl_tests {
         let z = (0.0f32 - 3.0).exp() + (2.0f32 - 3.0).exp() + 1.0 + (0.0f32 - 3.0).exp();
         assert!((conf - 1.0 / z).abs() < 1e-6);
     }
-}
-
-/// How many token ids a draft considers: the first `TENYAK_MTP_DRAFT_VOCAB`
-/// (default: all; the scheduler picks per request, see
-/// `Scheduler::set_speculative`).  The verify still scores the full vocabulary, so this
-/// changes only how often a draft is accepted, never what is committed.
-pub fn draft_vocab(vocab: usize) -> usize {
-    draft_vocab_env().unwrap_or(usize::MAX).min(vocab)
-}
-
-/// `TENYAK_MTP_DRAFT_VOCAB`, if set.
-pub fn draft_vocab_env() -> Option<usize> {
-    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("TENYAK_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()))
 }

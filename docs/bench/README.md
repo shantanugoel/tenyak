@@ -104,6 +104,27 @@ identical to plain (`--cmp`).  `spec_steps` are exact, tok/s spread was ≤ 0.1.
 The geomean is carried by the short turns, where a control token is a large
 share of the output; on the 400–1000-token turns the slice is worth under 1%.
 
+### Prompt lookup (#61)
+
+DFlash2, `--decode 1024`, passes 2–3, `TENYAK_LOOKUP_MIN=6 TENYAK_LOOKUP_K=15`, alternated with lookup off,
+2 rounds, weight holder, tokens identical to plain.
+
+| prompt | steps off / on | tok/s off | tok/s on | gain |
+|---|---:|---:|---:|---:|
+| `agent-edit-rs` (copy, Rust) | 176 / 139 | 64.95 | 76.02 | +17.0% |
+| `agent-edit` (copy, Python) | 203 / 180 | 60.14 | 64.53 | +7.3% |
+| `agent-write` (rewrite) | 208 / 203 | 74.53 | 75.19 | +0.9% |
+| `agent-diff` (`apply_patch`) | 103 / 108 | 64.12 | 61.43 | −4.2% |
+| copy-prompt geomean | | | | **+5.0%** |
+| `agent-fresh` (control) | 235 / 235 | 73.47 | 73.42 | −0.1% |
+| `agent-final` (control) | 31 / 30 | 52.61 | 53.48 | +1.7% |
+| `write.ids` (control) | 510 / 512 | 43.09 | 42.88 | −0.5% |
+| `code.ids` (control) | 367 / 367 | 55.25 | 55.26 | 0.0% |
+
+Streams (3 passes, tok/s lookup off → on): 2 agent streams (`edit`, `edit-rs`) DFlash2 82.06 → 85.35, MTP 75.89 → 80.35;
+4 agent streams DFlash2 98.55 → 98.72, MTP 80.50 → 84.42; gate 2x DFlash2 77.34 → 77.48, MTP 69.40 → 70.67;
+gate 4x DFlash2 83.06 → 82.14, MTP 77.84 → 77.69.
+
 Every prompt was validated by one plain greedy run: the thought (if any)
 closes with `</think>`, a `<tool_call>` closes, a turn ends with `<|im_end|>`
 (and the scheduler's stop on `<|endoftext|>`). `agent-fresh` is the exception:

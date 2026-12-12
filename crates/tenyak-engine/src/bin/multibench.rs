@@ -161,6 +161,7 @@ fn main() {
     for pass in 1..=repeat {
         let (s0, a0) = sched.spec_stats();
         let r0 = sched.spec_rows();
+        let c0 = sched.spec_counts();
         sched.engine_mut().reset_spec_timing();
         let t0 = Instant::now();
         let ids: Vec<u64> = prompts
@@ -212,6 +213,15 @@ fn main() {
             r1 - r0,
             a1 - a0,
         );
+        if sched.lookup_cfg().on {
+            let c = sched.spec_counts();
+            println!(
+                "  lookup: drafts {} tokens {} accepted {}",
+                c.lookup_drafts - c0.lookup_drafts,
+                c.lookup_tokens - c0.lookup_tokens,
+                c.lookup_accepted - c0.lookup_accepted
+            );
+        }
         if let Some(b) = sched.engine().kv_budget() {
             let g = |x: usize| x as f64 / (1u64 << 30) as f64;
             let k = sched.kv_counts();
