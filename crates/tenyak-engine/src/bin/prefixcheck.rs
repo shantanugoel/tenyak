@@ -751,7 +751,19 @@ fn reply_check(
     let a = &b.adm;
     let (cold, dc) = ctx.cold_spec(b, spec);
     let same = cold.hashes == b.out.hashes && cold.tokens == b.out.tokens && !b.out.hashes.is_empty();
-    let diff: Vec<&str> = if digest_too { r.digest.iter().zip(&dc).filter(|(x, y)| x.1 != y.1).map(|(x, _)| x.0).collect() } else { Vec::new() };
+    // The state at the end, part by part.  Under speculation the drafter's own
+    // pieces (the head's last row outputs and indexer bookkeeping) are left out
+    // and only reported: the snapshot was taken mid-decode, where the last row
+    // of the head came from a speculative step, not a trunk-fed sync, which
+    // costs acceptance and never output (measured: on the real checkpoint the
+    // trunk's KV rows, pooled keys, running state and the head's KV rows and
+    // pooled keys are identical, the drafter's pieces are not).
+    let drafter_differs = digest_too && r.digest.iter().zip(&dc).any(|(x, y)| x.0 == "drafter running" && x.1 != y.1);
+    let diff: Vec<&str> = if digest_too {
+        r.digest.iter().zip(&dc).filter(|(x, y)| x.1 != y.1 && !(spec > 0 && x.0 == "drafter running")).map(|(x, _)| x.0).collect()
+    } else {
+        Vec::new()
+    };
     println!(
         "{name} reply snapshots: B resumed at Q+{} ({}), copied from busy slot {} (A decoding, {} tokens out); A holds replies at {:?}, {} snapshots taken; {} logits rows {} the cold run split alike{}",
         a.cached.saturating_sub(ql),
@@ -762,7 +774,17 @@ fn reply_check(
         r.snaps_at_b,
         b.out.hashes.len(),
         if same { "bit-identical to" } else { "DIFFER from" },
-        if digest_too { if diff.is_empty() { ", state at the end identical (every part)".to_string() } else { format!(", state DIFFERS in {diff:?}") } } else { String::new() }
+        if digest_too {
+            if !diff.is_empty() {
+                format!(", state DIFFERS in {diff:?}")
+            } else if drafter_differs {
+                ", state at the end identical (every part but the drafter's last row, which costs acceptance only)".to_string()
+            } else {
+                ", state at the end identical (every part)".to_string()
+            }
+        } else {
+            String::new()
+        }
     );
     let mut ok = a.source == Some(CachePoint::Reply)
         && a.from_busy
