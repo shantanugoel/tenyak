@@ -155,6 +155,16 @@ impl Drafter {
         }
     }
 
+    /// The drafter's per-slot state for a digest, in named parts (live entries
+    /// only: see [`MtpHead::digest_parts`]).  The stream must be synced.
+    pub(crate) fn digest_parts(&self, slot: usize) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
+        match self {
+            Self::Mtp(m) => m.digest_parts(slot),
+            Self::Dflash(d) => vec![("drafter ring", vec![d.ring(slot)])],
+            Self::None => Vec::new(),
+        }
+    }
+
     /// Rows currently written in the drafter's per-slot state (0 if the drafter
     /// has no separate row counter).
     pub fn head_rows(&self, slot: usize) -> usize {

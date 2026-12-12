@@ -2361,8 +2361,8 @@ impl Engine {
 
     pub fn slot_digest(&self, slot: usize) -> Result<Vec<(&'static str, u64)>, String> {
         let len = self.seq_len(slot);
-        let parts = self.runner.prefix_digest_parts(slot, len);
         self.rt.stream.sync().map_err(|e| format!("slot_digest: sync: cuda {e}"))?;
+        let parts = self.runner.prefix_digest_parts(slot, len);
         let mut out = Vec::new();
         let mut host: Vec<u8> = Vec::new();
         for (name, ranges) in parts {

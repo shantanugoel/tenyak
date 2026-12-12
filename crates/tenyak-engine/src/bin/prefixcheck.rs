@@ -56,7 +56,8 @@
 //!   ended (plain, MTP k = 1 and 3, DFlash2, DSpark); the decoding request
 //!   itself produces what it produces alone (plain; the same tokens under
 //!   speculation).  After the request is stopped, a next turn that diverges
-//!   from its live end resumes in place from a reply snapshot.
+//!   from its live end resumes from a holder's reply snapshot (in place, or
+//!   copied into an empty slot that loses fewer cached tokens).
 //!
 //! Negative controls: a resume that skips the restore, one that restores all
 //! but the DeltaNet recurrences, and one that restores another snapshot must
@@ -652,7 +653,8 @@ struct ReplyRun {
 /// submitted.  The step that admits B copies A's slot (A decoding: a decode-only
 /// step) and A is then cancelled, so B prefills and decodes alone, in the same
 /// calls as its cold reference.  `stop`: afterwards a turn that cuts A's reply
-/// at 2.5 k resumes in A's own slot, from its reply snapshot.
+/// at 2.5 k resumes from a holder's reply snapshot (A's slot, in place or copied
+/// out, or B's, which copied the same one).
 fn reply_run(ctx: &mut Ctx, rp: &ReplyPrompts, spec: usize, fault: Fault, stop: bool) -> ReplyRun {
     let k = rp.k;
     let g = 3 * k + k / 2;
@@ -730,7 +732,8 @@ fn reply_run(ctx: &mut Ctx, rp: &ReplyPrompts, spec: usize, fault: Fault, stop: 
 /// decoding (exact positions, A against A alone, the stop turn); the others
 /// compare tokens and rows of B with its cold run, and the head's rows only
 /// at plain and MTP k = 1 (k >= 2 drafts write rows the trunk does not rebuild,
-/// which costs acceptance, not output).  Returns A's and B's outputs.
+/// which costs acceptance, not output).  Returns A's output, B's step and B's
+/// cold reference (the controls reuse them).
 #[allow(clippy::too_many_arguments)]
 fn reply_check(
     ctx: &mut Ctx,
@@ -741,7 +744,7 @@ fn reply_check(
     digest_too: bool,
     want_head: bool,
     fail: &mut dyn FnMut(String),
-) -> Out {
+) -> (Out, Step, Out) {
     let k = rp.k;
     let ql = rp.q.len();
     let g = 3 * k + k / 2;
@@ -751,16 +754,10 @@ fn reply_check(
     let a = &b.adm;
     let (cold, dc) = ctx.cold_spec(b, spec);
     let same = cold.hashes == b.out.hashes && cold.tokens == b.out.tokens && !b.out.hashes.is_empty();
-    // The state at the end, part by part.  Under speculation the drafter's own
-    // pieces (the head's last row outputs and indexer bookkeeping) are left out
-    // and only reported: the snapshot was taken mid-decode, where the last row
-    // of the head came from a speculative step, not a trunk-fed sync, which
-    // costs acceptance and never output (measured: on the real checkpoint the
-    // trunk's KV rows, pooled keys, running state and the head's KV rows and
-    // pooled keys are identical, the drafter's pieces are not).
-    let drafter_differs = digest_too && r.digest.iter().zip(&dc).any(|(x, y)| x.0 == "drafter running" && x.1 != y.1);
+    // The state at the end, part by part (the drafter's too: its indexer tail
+    // is hashed over its live entries, see `MtpHead::digest_parts`).
     let diff: Vec<&str> = if digest_too {
-        r.digest.iter().zip(&dc).filter(|(x, y)| x.1 != y.1 && !(spec > 0 && x.0 == "drafter running")).map(|(x, _)| x.0).collect()
+        r.digest.iter().zip(&dc).filter(|(x, y)| x.1 != y.1).map(|(x, _)| x.0).collect()
     } else {
         Vec::new()
     };
@@ -777,8 +774,6 @@ fn reply_check(
         if digest_too {
             if !diff.is_empty() {
                 format!(", state DIFFERS in {diff:?}")
-            } else if drafter_differs {
-                ", state at the end identical (every part but the drafter's last row, which costs acceptance only)".to_string()
             } else {
                 ", state at the end identical (every part)".to_string()
             }
@@ -861,17 +856,15 @@ fn reply_check(
             fail(format!("{name}: taking reply snapshots changed A's output"));
         }
     }
-    r.a
+    (r.a, clone_step(&r.b), cold)
 }
 
 /// Negative controls of [`reply_check`]: a restore that skips the recurrent
 /// state, or restores another snapshot, must make B differ from its cold run.
-fn reply_controls(ctx: &mut Ctx, rp: &ReplyPrompts, fail: &mut dyn FnMut(String)) {
-    let good = reply_run(ctx, rp, 0, Fault::None, false);
-    let (cold, _) = ctx.cold_spec(&good.b, 0);
+fn reply_controls(ctx: &mut Ctx, rp: &ReplyPrompts, good: &Step, cold: &Out, fail: &mut dyn FnMut(String)) {
     for fault in [Fault::SkipRecurrent, Fault::WrongSnapshot] {
         let r = reply_run(ctx, rp, 0, fault, false);
-        let same_req = r.b.req.tokens == good.b.req.tokens && r.b.adm.cached == good.b.adm.cached && r.b.adm.source == Some(CachePoint::Reply);
+        let same_req = r.b.req.tokens == good.req.tokens && r.b.adm.cached == good.adm.cached && r.b.adm.source == Some(CachePoint::Reply);
         let differs = r.b.out.hashes != cold.hashes;
         println!(
             "NEGATIVE CONTROL {fault:?} (reply): B differs from its cold reference: {}{}",
@@ -1310,8 +1303,8 @@ fn main() {
         let (q, y, z, k) = if tiny { (text(90, 60), text(91, 8), text(92, 8), 4) } else { (text(90, 2000), text(91, 120), text(92, 120), 16) };
         ReplyPrompts { q, y, z, k, m, ban: Rc::new(ban) }
     };
-    let plain_a = reply_check(&mut ctx, &rp, 0, "plain", None, true, false, &mut fail);
-    reply_controls(&mut ctx, &rp, &mut fail);
+    let (plain_a, plain_b, plain_cold) = reply_check(&mut ctx, &rp, 0, "plain", None, true, false, &mut fail);
+    reply_controls(&mut ctx, &rp, &plain_b, &plain_cold, &mut fail);
     if has_head {
         busy_copy_check(&mut ctx, &sh, 1, "MTP k=1", &mut fail);
         reply_check(&mut ctx, &rp, 1, "MTP k=1", Some(&plain_a), true, true, &mut fail);
@@ -1719,7 +1712,7 @@ fn main() {
     if has_dspark {
         check_spec("DSpark", &mut ctx, 1, false, &mut fail);
         busy_copy_check(&mut ctx, &sh, 1, "DSpark", &mut fail);
-        reply_check(&mut ctx, &rp, 1, "DSpark", Some(&plain_a), false, false, &mut fail);
+        reply_check(&mut ctx, &rp, 1, "DSpark", Some(&plain_a), true, false, &mut fail);
         check_spec("DSpark sampled", &mut ctx, 1, true, &mut fail);
     }
     if let Ok(df) = std::env::var("TENYAK_DFLASH") {
@@ -1737,7 +1730,7 @@ fn main() {
         }
         check_spec("DFlash2", &mut ctx, 1, false, &mut fail);
         busy_copy_check(&mut ctx, &sh, 1, "DFlash2", &mut fail);
-        reply_check(&mut ctx, &rp, 1, "DFlash2", Some(&plain_a), false, false, &mut fail);
+        reply_check(&mut ctx, &rp, 1, "DFlash2", Some(&plain_a), true, false, &mut fail);
         check_spec("DFlash2 sampled", &mut ctx, 1, true, &mut fail);
     }
 
