@@ -69,6 +69,7 @@
 #include "ty_mma.cuh"
 #include "tenyak_kvq.cuh"
 #include "tenyak_qsa_common.cuh"
+#include "tenyak_qsa_select.h"
 #include <cmath>
 #include <cstdint>
 #include <climits>
@@ -918,7 +919,8 @@ __global__ __launch_bounds__(QSM_HQ * 32) void k_qsa_prep_q(
 __global__ __launch_bounds__(128) void k_qsa_score_mma(
     const bf16 *__restrict__ qprep, const bf16 *__restrict__ idx_k_cache,
     const int *__restrict__ slot, const int *__restrict__ pos, float *__restrict__ scores,
-    int T, int compress_ratio, int max_groups, int nchunks) {
+    unsigned *__restrict__ tmax, int ntile_max, int T, int compress_ratio, int max_groups,
+    int nchunks) {
     extern __shared__ __align__(16) unsigned char qsm_smem[];
     bf16 *sQ = (bf16 *)qsm_smem;                    // [BQ][QS]
     bf16 *sK = sQ + QSM_BQ * QSM_QS;                // [2][KG][KS]
@@ -927,7 +929,7 @@ __global__ __launch_bounds__(128) void k_qsa_score_mma(
     int *sSlots = sCg + QSM_BQ;                     // [BQ] distinct slots
     int *sNs = sSlots + QSM_BQ;                     // [1]
     // no early trigger: k_qsa_select's blocks would only sit on the SMs
-    pdl_wait_launder(qprep, idx_k_cache, slot, pos, scores);
+    pdl_wait_launder(qprep, idx_k_cache, slot, pos, scores, tmax);
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int tbase = blockIdx.x * QSM_BQ;
@@ -977,7 +979,10 @@ __global__ __launch_bounds__(128) void k_qsa_score_mma(
         int cgmax = 0;
         for (int i = 0; i < QSM_BQ; ++i)
             if (sRow[i] == s && sCg[i] > cgmax) cgmax = sCg[i];
-        const int per = (cgmax + nchunks - 1) / nchunks;
+        int per = (cgmax + nchunks - 1) / nchunks;
+        // with tile maxima a block's range is whole 8-group tiles (and whole 32-group key tiles):
+        // a score is a function of (query row, key) only, so rounding `per` up moves no value
+        if (tmax) per = (per + QSM_KG - 1) & ~(QSM_KG - 1);
         const int g0 = blockIdx.y * per;
         const int g1 = min(cgmax, g0 + per);
         if (g0 >= g1) continue;  // uniform across the block
@@ -1045,12 +1050,32 @@ __global__ __launch_bounds__(128) void k_qsa_score_mma(
 #pragma unroll
             for (int n = 0; n < QSM_KG / 8; ++n) {
                 const int g = gt + n * 8 + 2 * (lane & 3);
+                unsigned m0 = 0u, m1 = 0u;  // this lane's maxima of the stored keys (0 never raises one)
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    if (w0 && g + j < g1 && g + j < c0)
-                        scores[(size_t)t0 * max_groups + g + j] = sum[n][j] * inv_sqrt_d;
-                    if (w1 && g + j < g1 && g + j < c1)
-                        scores[(size_t)t1 * max_groups + g + j] = sum[n][2 + j] * inv_sqrt_d;
+                    if (w0 && g + j < g1 && g + j < c0) {
+                        const float sv = sum[n][j] * inv_sqrt_d;
+                        scores[(size_t)t0 * max_groups + g + j] = sv;
+                        m0 = max(m0, fkey(sv));
+                    }
+                    if (w1 && g + j < g1 && g + j < c1) {
+                        const float sv = sum[n][2 + j] * inv_sqrt_d;
+                        scores[(size_t)t1 * max_groups + g + j] = sv;
+                        m1 = max(m1, fkey(sv));
+                    }
+                }
+                if (tmax) {
+                    // the 8 groups of tile n sit in the 4 lanes of a quad: reduce over it (all lanes
+                    // take the shuffles, never inside a branch)
+                    m0 = max(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
+                    m0 = max(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
+                    m1 = max(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
+                    m1 = max(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
+                    const int g8 = gt + n * 8;
+                    if ((lane & 3) == 0) {
+                        if (w0 && g8 < g1 && g8 < c0) tmax[(size_t)t0 * ntile_max + (g8 >> 3)] = m0;
+                        if (w1 && g8 < g1 && g8 < c1) tmax[(size_t)t1 * ntile_max + (g8 >> 3)] = m1;
+                    }
                 }
             }
             __syncthreads();  // the buffer is refilled next iteration
@@ -1309,6 +1334,26 @@ __global__ void k_qsa_select_bsearch(const int *__restrict__ slot, const int *__
     }
 }
 
+// Launchers for tenyak_qsa_select.cu (the test entry and the dispatch there) and the
+// `TENYAK_QSA_SELECT=legacy|bsearch` paths.
+static inline size_t qsa_legacy_select_smem(int npow2_pairs) {
+    return (size_t)npow2_pairs * sizeof(unsigned long long) +
+           (size_t)(32 + 256 + 1 + QSA_HIST_BINS) * sizeof(int);
+}
+cudaError_t qsa_select_legacy_launch(const int *slot, const int *pos, float *scores, int *out_idx,
+                                     int T, const QsaSelShape &sh, cudaStream_t st) {
+    return launch_pdl(k_qsa_select, dim3(T), dim3(256), qsa_legacy_select_smem(sh.npow2_pairs), st,
+                      slot, pos, scores, out_idx, T, sh.ratio, sh.budget, sh.group_budget,
+                      sh.max_groups, sh.idx_width, sh.npow2_pairs);
+}
+cudaError_t qsa_select_bsearch_launch(const int *slot, const int *pos, float *scores, int *out_idx,
+                                      int T, const QsaSelShape &sh, cudaStream_t st) {
+    k_qsa_select_bsearch<<<T, 256, qsa_legacy_select_smem(sh.npow2_pairs), st>>>(
+        slot, pos, scores, out_idx, T, sh.ratio, sh.budget, sh.group_budget, sh.max_groups,
+        sh.idx_width, sh.npow2_pairs);
+    return cudaGetLastError();
+}
+
 // Verification aid: run both scoring kernels over the same inputs and compare
 // the fp32 scores bit for bit.  `TENYAK_QSA_SELFCHECK=1` enables it; it costs a
 // second T*max_groups buffer and a device->host copy, so it is debug-only.
@@ -1326,19 +1371,24 @@ static int qsa_timing = -1;
 static int qsa_timing_calls = 0;
 static double qsa_t_pool = 0.0, qsa_t_score = 0.0, qsa_t_select = 0.0;
 
-// `TENYAK_QSA_SELECT=bsearch` keeps the 32-pass threshold search.
-static int qsa_force_bsearch = -1;
-
-static void qsa_selfcheck_compare(const float *ref, const float *got, size_t n, int T,
-                                  int max_groups) {
-    size_t bad = 0, first = (size_t)-1;
+// Bit-compare the scores of the visible groups only (the scorers never write g >= cg, so those
+// bytes are stale or uninitialised); `-0.0` vs `+0.0` and NaN payloads count as differences.
+static void qsa_selfcheck_compare(const float *ref, const float *got, int T, int max_groups,
+                                  const int *hpos, int ratio) {
+    size_t bad = 0, first = (size_t)-1, n = 0;
     double worst = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        if (ref[i] != got[i]) {
-            if (bad == 0) first = i;
-            ++bad;
-            const double d = (double)ref[i] - (double)got[i];
-            if (d < 0 ? -d : d) worst = (d < 0 ? -d : d) > worst ? (d < 0 ? -d : d) : worst;
+    for (int t = 0; t < T; ++t) {
+        int cg = (hpos[t] + 1) / ratio;
+        if (cg > max_groups) cg = max_groups;
+        const float *a = ref + (size_t)t * max_groups, *b = got + (size_t)t * max_groups;
+        n += (size_t)cg;
+        for (int g = 0; g < cg; ++g) {
+            if (memcmp(a + g, b + g, sizeof(float)) != 0) {
+                if (bad == 0) first = (size_t)t * max_groups + g;
+                ++bad;
+                const double d = std::fabs((double)a[g] - (double)b[g]);
+                if (d > worst) worst = d;
+            }
         }
     }
     if (bad == 0) {
@@ -1368,27 +1418,30 @@ static void qsa_selfcheck_compare_idx(const int *ref, const int *got, size_t n, 
     } else {
         fprintf(stderr,
                 "[tenyak] qsa selfcheck T=%d width=%d: %zu of %zu selected indices differ "
-                "(first at row %zu entry %zu: %d vs %d)\n",
+                "(first at row %zu entry %zu: %d vs %d; the reference breaks ties by lowest index, "
+                "the shipped select by its traversal order, so rows with n_eq > need differ by design: "
+                "TENYAK_QSA_EXACTCHECK is the bit-exact oracle)\n",
                 T, idx_width, bad, n, first / (size_t)idx_width, first % (size_t)idx_width,
                 ref[first], got[first]);
     }
 }
 
-// scores [T, max_groups] fp32 | slot map S*3 ints | (256-aligned) prepared
-// queries for the mma scorer, [T, QSM_HQ, QSM_D] bf16
-static inline size_t ty_qsa_qprep_offset(int T, int S, int max_groups) {
-    const size_t b = (size_t)T * (size_t)max_groups * sizeof(float) + (size_t)S * 3 * sizeof(int);
-    return (b + 255) & ~(size_t)255;
-}
-static inline size_t ty_qsa_indexer_workspace_bytes(int T, int S, int max_groups) {
-    return ty_qsa_qprep_offset(T, S, max_groups) + (size_t)T * QSM_HQ * QSM_D * sizeof(bf16);
-}
-
 extern "C" int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *bytes) {
     if (!bytes) return -1;
-    *bytes = ty_qsa_indexer_workspace_bytes(T, S, max_groups);
+    *bytes = qsa_idx_layout(T, S, max_groups).total;
     return 0;
 }
+
+// `TENYAK_QSA_EXACTCHECK=N`: for the first N calls whose largest row position is
+// at least `TENYAK_QSA_EXACTCHECK_MIN_POS`, run the legacy scorer launch and the
+// legacy select over the same inputs and compare `out_idx` byte for byte with
+// what the production path wrote (and the production scores / tile maxima of the
+// last row batch).  Debug only: it synchronises, and costs 2 x T*max_groups*4 B.
+struct QsaExactCfg {
+    int left = -1, minpos = 0, calls = 0;
+    bool capture_noted = false;
+};
+static QsaExactCfg qsa_exact;
 
 extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
                                const void *k_norm_w, const float *cos_tab,
@@ -1411,15 +1464,19 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     const int group_budget = budget / compress_ratio;
     const int npow2_pairs = npow2(group_budget > 0 ? group_budget : 1);
     // the selection sorts `group_budget` keys in shared memory
-    if (npow2_pairs > 4096) return -1;
-    const size_t need = ty_qsa_indexer_workspace_bytes(T, S, max_groups);
-    if (workspace_bytes < need) return -1;
+    if (npow2_pairs > QSA_MAX_NPOW2) return -1;
+    const QsaSelEnv &senv = qsa_sel_env();
+    const QsaIdxLayout L = qsa_idx_layout(T, S, max_groups);
+    if (workspace_bytes < L.total) return -1;
 
     char *ws = (char *)workspace;
     int *row_begin = (int *)ws;
     int *row_len = row_begin + S;
     int *p0 = row_len + S;
-    float *scores = (float *)(p0 + S);
+    float *scores = (float *)(ws + L.off_scores);
+    unsigned *tmax_ws = (unsigned *)(ws + L.off_tmax);
+    void *sel_state = ws + L.off_sel;
+    bf16 *qprep = (bf16 *)(ws + L.off_qprep);
 
     cudaStream_t st = (cudaStream_t)stream;
 
@@ -1427,13 +1484,12 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         const char *e = getenv("TENYAK_QSA_TIMING");
         qsa_timing = (e && atoi(e) > 0) ? 1 : 0;
     }
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr, ev3 = nullptr;
+    std::vector<cudaEvent_t> evs;  // start, after pooling, then (scored, selected) per batch
     if (qsa_timing) {
-        cudaEventCreate(&ev0);
-        cudaEventCreate(&ev1);
-        cudaEventCreate(&ev2);
-        cudaEventCreate(&ev3);
-        cudaEventRecord(ev0, st);
+        evs.resize(2);
+        cudaEventCreate(&evs[0]);
+        cudaEventCreate(&evs[1]);
+        cudaEventRecord(evs[0], st);
     }
 
     launch_pdl(k_qsa_slot_map, dim3(1), dim3(256), 0, (cudaStream_t)(st), slot, pos, T, S, row_begin, row_len, p0);
@@ -1454,18 +1510,20 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
                                          row_len, p0, rpos, Hq_idx, Hkv_idx, D_idx, compress_ratio);
     TY_CHECK(cudaGetLastError());
 
-    if (qsa_timing) cudaEventRecord(ev1, st);
+    if (qsa_timing) cudaEventRecord(evs[1], st);
 
     // scoring, then selection
     const size_t q_bytes = (size_t)Hq_idx * D_idx * sizeof(float);
     const size_t inv_bytes = (size_t)(((Hq_idx + 1) & ~1) * (int)sizeof(float));
     const size_t score_smem = q_bytes + inv_bytes;
-    const size_t pairs_bytes = (size_t)npow2_pairs * sizeof(unsigned long long);
-    // `k_qsa_select` needs the radix histogram on top of the sort scratch;
-    // `k_qsa_select_bsearch` only needs the sort scratch, so give both the max.
-    const size_t sel_smem = pairs_bytes +
-                            (size_t)(32 + threads + 1 + QSA_HIST_BINS) * sizeof(int);
     const int idx_width = budget + compress_ratio - 1;
+    QsaSelShape shape;
+    shape.ratio = compress_ratio;
+    shape.budget = budget;
+    shape.group_budget = group_budget;
+    shape.max_groups = max_groups;
+    shape.idx_width = idx_width;
+    shape.npow2_pairs = npow2_pairs;
 
     // How many chunks to split each query's group scan into.
     //
@@ -1484,20 +1542,25 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         const char *e = getenv("TENYAK_QSA_SCORE_GPB");
         gpb = (e && atoi(e) > 0) ? atoi(e) : 64;
     }
-    int nchunks = (cg_max + gpb - 1) / gpb;
-    if (nchunks < 1) nchunks = 1;
-    if (nchunks > 512) nchunks = 512;
-    // With many queries already filling the machine, chunking buys less; cap
-    // the grid so a 2048-token prefill chunk does not launch millions of blocks.
-    const long long want_blocks = 4096;
-    long long have = (long long)T * nchunks;
-    if (have > want_blocks && T > 1) {
-        int cap = (int)(want_blocks / T);
-        if (cap < 1) cap = 1;
-        if (nchunks > cap) nchunks = cap;
-    }
+    // chunks for a launch over `rows` queries
+    auto score_chunks = [&](int rows) {
+        int nchunks = (cg_max + gpb - 1) / gpb;
+        if (nchunks < 1) nchunks = 1;
+        if (nchunks > 512) nchunks = 512;
+        // With many queries already filling the machine, chunking buys less; cap
+        // the grid so a 2048-token prefill chunk does not launch millions of blocks.
+        const long long want_blocks = 4096;
+        long long have = (long long)rows * nchunks;
+        if (have > want_blocks && rows > 1) {
+            int cap = (int)(want_blocks / rows);
+            if (cap < 1) cap = 1;
+            if (nchunks > cap) nchunks = cap;
+        }
+        return nchunks;
+    };
 
-    dim3 sgrid(T, nchunks);
+    // the scorer is chosen once, on the full T: a short last row batch must not switch to
+    // another scorer (the mma scores differ from the FMA scorers' in the last bits)
     bool tiled_ok = (T >= 32) && (D_idx % 32 == 0) && (D_idx % 8 == 0) &&
                     (D_idx / 32 <= 8) && (rotary_dim <= D_idx) &&
                     (Hq_idx == 1 || Hq_idx == 2 || Hq_idx == 4 || Hq_idx == 8);
@@ -1511,31 +1574,6 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         const char *e = getenv("TENYAK_QSA_SELFCHECK");
         qsa_selfcheck_left = (e && atoi(e) > 0) ? atoi(e) : 0;
     }
-    float *ref_scores = nullptr;
-    int *ref_idx = nullptr;
-    if (tiled_ok && qsa_selfcheck_left > 0) {
-        --qsa_selfcheck_left;
-        const size_t nb = (size_t)T * (size_t)max_groups * sizeof(float);
-        const size_t ni = (size_t)T * (size_t)idx_width * sizeof(int);
-        if (cudaMalloc((void **)&ref_scores, nb) != cudaSuccess ||
-            cudaMalloc((void **)&ref_idx, ni) != cudaSuccess) {
-            fprintf(stderr, "[tenyak] qsa selfcheck: cudaMalloc(%zu / %zu) failed\n", nb, ni);
-            cudaFree(ref_scores);
-            cudaFree(ref_idx);
-            ref_scores = nullptr;
-            ref_idx = nullptr;
-        } else {
-            launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
-                sin_tab, slot, pos, rpos, ref_scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
-                compress_ratio, max_groups, nchunks, eps);
-            TY_CHECK(cudaGetLastError());
-            k_qsa_select_bsearch<<<T, threads, sel_smem, st>>>(
-                slot, pos, ref_scores, ref_idx, T, compress_ratio, budget, group_budget,
-                max_groups, idx_width, npow2_pairs);
-            TY_CHECK(cudaGetLastError());
-        }
-    }
-
     static int qsa_mma_scorer = -1;
     if (qsa_mma_scorer < 0) {
         const char *e = getenv("TENYAK_QSA_SCORER");
@@ -1543,50 +1581,65 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     }
     const bool mma_ok = tiled_ok && qsa_mma_scorer && T >= QSM_BQ && Hq_idx == QSM_HQ &&
                         D_idx == QSM_D && rotary_dim <= D_idx;
-    if (mma_ok) {
-        // 64 queries per block; split the groups so the grid is ~512 blocks
-        const int nq = (T + QSM_BQ - 1) / QSM_BQ;
-        int mchunk = (int)(((long long)512 + nq - 1) / nq);
-        int max_mchunk = cg_max / QSM_KG;
-        if (max_mchunk < 1) max_mchunk = 1;
-        if (mchunk > max_mchunk) mchunk = max_mchunk;
-        if (mchunk < 1) mchunk = 1;
-        {
-            static int fc = -2;
-            if (fc == -2) {
-                const char *e = getenv("TENYAK_QSA_MMA_CHUNK");
-                fc = e ? atoi(e) : -1;
+
+    // which select: tile-max needs the mma scorer's tile maxima; multi-block is for few rows
+    const bool bsearch = senv.mode == QSA_SEL_BSEARCH;
+    const bool new_sel = senv.mode == QSA_SEL_AUTO || senv.mode == QSA_SEL_FORCE;
+    const bool use_tm = new_sel && mma_ok && L.tm_reserved;
+    const bool use_mb = new_sel && !mma_ok && T <= QSA_MB_MAX_T &&
+                        (senv.mode == QSA_SEL_FORCE || max_groups >= senv.mb_min_groups);
+    const char *path = bsearch ? "bsearch" : use_tm ? "tilemax" : use_mb ? "multiblock" : "legacy";
+    const int R = L.R;
+    const int nbatch = (T + R - 1) / R;
+    unsigned *tmax = use_tm ? tmax_ws : nullptr;
+
+    // ---- the scorers, over rows [t0, t0 + Rb) into `sc` (row 0 = row t0) ----
+    static bool mattr = false;
+    auto score_rows = [&](float *sc, unsigned *tm, int t0, int Rb) -> cudaError_t {
+        const int *slot_b = slot + t0, *pos_b = pos + t0, *rpos_b = rpos + t0;
+        const bf16 *qk_b = (const bf16 *)qk_raw + (size_t)t0 * (Hq_idx + Hkv_idx) * D_idx;
+        const int nchunks = score_chunks(Rb);
+        dim3 sgrid(Rb, nchunks);
+        if (mma_ok) {
+            // 64 queries per block; split the groups so the grid is ~512 blocks
+            const int nq = (Rb + QSM_BQ - 1) / QSM_BQ;
+            int mchunk = (int)(((long long)512 + nq - 1) / nq);
+            int max_mchunk = cg_max / QSM_KG;
+            if (max_mchunk < 1) max_mchunk = 1;
+            if (mchunk > max_mchunk) mchunk = max_mchunk;
+            if (mchunk < 1) mchunk = 1;
+            {
+                static int fc = -2;
+                if (fc == -2) {
+                    const char *e = getenv("TENYAK_QSA_MMA_CHUNK");
+                    fc = e ? atoi(e) : -1;
+                }
+                if (fc > 0) mchunk = fc;
             }
-            if (fc > 0) mchunk = fc;
+            const size_t msmem = qsa_score_mma_smem();
+            if (!mattr) {
+                const cudaError_t e = cudaFuncSetAttribute(
+                    k_qsa_score_mma, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)msmem);
+                if (e != cudaSuccess) return e;
+                mattr = true;
+            }
+            return launch_pdl(k_qsa_score_mma, dim3(nq, mchunk), dim3(128), msmem, (cudaStream_t)(st),
+                              (const bf16 *)(qprep + (size_t)t0 * QSM_HQ * QSM_D),
+                              (const bf16 *)idx_k_cache, slot_b, pos_b, sc, tm, L.ntile_max, Rb,
+                              compress_ratio, max_groups, mchunk);
         }
-        const size_t msmem = qsa_score_mma_smem();
-        static bool mattr = false;
-        if (!mattr) {
-            TY_CHECK(cudaFuncSetAttribute(k_qsa_score_mma,
-                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)msmem));
-            mattr = true;
+        if (!tiled_ok) {
+            return launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), qk_b,
+                              (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab, sin_tab, slot_b,
+                              pos_b, rpos_b, sc, Rb, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio,
+                              max_groups, nchunks, eps);
         }
-        bf16 *qprep = (bf16 *)((char *)workspace + ty_qsa_qprep_offset(T, S, max_groups));
-        launch_pdl(k_qsa_prep_q, dim3(T), dim3(QSM_HQ * 32), 0, (cudaStream_t)(st),
-                   (const bf16 *)qk_raw, (const bf16 *)q_norm_w, cos_tab, sin_tab, rpos, qprep, T,
-                   rotary_dim, eps);
-        TY_CHECK(cudaGetLastError());
-        launch_pdl(k_qsa_score_mma, dim3(nq, mchunk), dim3(128), msmem, (cudaStream_t)(st),
-                   (const bf16 *)qprep, (const bf16 *)idx_k_cache, slot, pos, scores, T,
-                   compress_ratio, max_groups, mchunk);
-        TY_CHECK(cudaGetLastError());
-    } else if (!tiled_ok) {
-        launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
-            sin_tab, slot, pos, rpos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio,
-            max_groups, nchunks, eps);
-        TY_CHECK(cudaGetLastError());
-    } else {
         // Tiled scoring.  BQ = 8 warps * 4 queries, so a 2048-token prefill chunk
         // is 64 query-blocks and the 67 MB key set at 1M is read 64 times
         // instead of 2048 times.  Chunk the groups so the grid fills the machine
         // several times over without starving a block of groups.
         const int BQ = 8 * 4;
-        const int nq = (T + BQ - 1) / BQ;
+        const int nq = (Rb + BQ - 1) / BQ;
         int tchunk = (int)(((long long)512 + nq - 1) / nq);
         int max_tchunk = cg_max / 64;
         if (max_tchunk < 1) max_tchunk = 1;
@@ -1594,16 +1647,16 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         if (tchunk > 512) tchunk = 512;
         if (tchunk < 1) tchunk = 1;
 
-        const size_t q_bytes = (size_t)8 * Hq_idx * D_idx * sizeof(bf16);
-        const size_t k_bytes = (size_t)32 * D_idx * sizeof(bf16);
-        const size_t un = q_bytes > k_bytes ? q_bytes : k_bytes;
+        const size_t tq_bytes = (size_t)8 * Hq_idx * D_idx * sizeof(bf16);
+        const size_t tk_bytes = (size_t)32 * D_idx * sizeof(bf16);
+        const size_t un = tq_bytes > tk_bytes ? tq_bytes : tk_bytes;
         const size_t tiled_smem = un + 32 * sizeof(int);
         dim3 tgrid(nq, tchunk);
 
 #define TY_QSA_TILED(HQ_, VD_)                                                            \
     k_qsa_score_tiled<HQ_, VD_, 4><<<tgrid, threads, tiled_smem, st>>>(                   \
-        (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,  \
-        sin_tab, slot, pos, rpos, scores, T, D_idx, rotary_dim, compress_ratio, max_groups, \
+        qk_b, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,                  \
+        sin_tab, slot_b, pos_b, rpos_b, sc, Rb, D_idx, rotary_dim, compress_ratio, max_groups, \
         tchunk, eps)
 
         const int vd = D_idx / 32;
@@ -1644,65 +1697,154 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             launched = false;
         }
 #undef TY_QSA_TILED
-        if (launched) {
-            TY_CHECK(cudaGetLastError());
+        if (launched) return cudaGetLastError();
+        return launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), qk_b,
+                          (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab, sin_tab, slot_b, pos_b,
+                          rpos_b, sc, Rb, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio, max_groups,
+                          nchunks, eps);
+    };
+
+    // ---- the prepared queries of the mma scorer, once over all T rows ----
+    if (mma_ok) {
+        launch_pdl(k_qsa_prep_q, dim3(T), dim3(QSM_HQ * 32), 0, (cudaStream_t)(st),
+                   (const bf16 *)qk_raw, (const bf16 *)q_norm_w, cos_tab, sin_tab, rpos, qprep, T,
+                   rotary_dim, eps);
+        TY_CHECK(cudaGetLastError());
+    }
+
+    // ---- debug references (TENYAK_QSA_SELFCHECK / TENYAK_QSA_EXACTCHECK) ----
+    float *ref_scores = nullptr;
+    int *ref_idx = nullptr;
+    if (tiled_ok && qsa_selfcheck_left > 0) {
+        --qsa_selfcheck_left;
+        const size_t nb = (size_t)T * (size_t)max_groups * sizeof(float);
+        const size_t ni = (size_t)T * (size_t)idx_width * sizeof(int);
+        if (cudaMalloc((void **)&ref_scores, nb) != cudaSuccess ||
+            cudaMalloc((void **)&ref_idx, ni) != cudaSuccess) {
+            fprintf(stderr, "[tenyak] qsa selfcheck: cudaMalloc(%zu / %zu) failed\n", nb, ni);
+            cudaFree(ref_scores);
+            cudaFree(ref_idx);
+            ref_scores = nullptr;
+            ref_idx = nullptr;
         } else {
-            launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
-                sin_tab, slot, pos, rpos, scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
-                compress_ratio, max_groups, nchunks, eps);
+            const int nchunks_t = score_chunks(T);
+            launch_pdl(k_qsa_score, dim3(T, nchunks_t), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
+                sin_tab, slot, pos, rpos, ref_scores, T, Hq_idx, Hkv_idx, D_idx, rotary_dim,
+                compress_ratio, max_groups, nchunks_t, eps);
             TY_CHECK(cudaGetLastError());
+            TY_CHECK(qsa_select_bsearch_launch(slot, pos, ref_scores, ref_idx, T, shape, st));
+        }
+    }
+    if (qsa_exact.left < 0) {
+        const char *e = getenv("TENYAK_QSA_EXACTCHECK");
+        qsa_exact.left = (e && atoi(e) > 0) ? atoi(e) : 0;
+        const char *m = getenv("TENYAK_QSA_EXACTCHECK_MIN_POS");
+        qsa_exact.minpos = m ? atoi(m) : 0;
+    }
+    float *ec_scores = nullptr;
+    int *ec_idx = nullptr;
+    std::vector<int> ec_pos;
+    int ec_call = 0;
+    if (qsa_exact.left > 0) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(st, &cs);
+        if (cs != cudaStreamCaptureStatusNone) {
+            if (!qsa_exact.capture_noted) {
+                fprintf(stderr, "[tenyak] qsa exactcheck: skipped under graph capture (set TENYAK_GRAPH_MAX_T=0)\n");
+                qsa_exact.capture_noted = true;
+            }
+        } else {
+            ec_pos.resize(T);
+            TY_CHECK(cudaMemcpyAsync(ec_pos.data(), pos, (size_t)T * sizeof(int), cudaMemcpyDeviceToHost, st));
+            TY_CHECK(cudaStreamSynchronize(st));
+            int maxpos = 0;
+            for (int t = 0; t < T; ++t) maxpos = std::max(maxpos, ec_pos[t]);
+            if (maxpos >= qsa_exact.minpos) {
+                --qsa_exact.left;
+                ec_call = ++qsa_exact.calls;
+                const size_t nb = (size_t)T * (size_t)max_groups * sizeof(float);
+                const size_t ni = (size_t)T * (size_t)idx_width * sizeof(int);
+                if (cudaMalloc((void **)&ec_scores, nb) != cudaSuccess ||
+                    cudaMalloc((void **)&ec_idx, ni) != cudaSuccess) {
+                    fprintf(stderr, "[tenyak] qsa exactcheck: cudaMalloc(%zu / %zu) failed\n", nb, ni);
+                    cudaFree(ec_scores);
+                    cudaFree(ec_idx);
+                    ec_scores = nullptr;
+                    ec_idx = nullptr;
+                    cudaGetLastError();
+                } else {
+                    // the scorer of the production path with the pre-batching launch shape
+                    // (all T rows in one launch, no tile maxima), then the legacy select
+                    TY_CHECK(score_rows(ec_scores, nullptr, 0, T));
+                    TY_CHECK(qsa_select_legacy_launch(slot, pos, ec_scores, ec_idx, T, shape, st));
+                }
+            }
         }
     }
 
-    if (qsa_timing) cudaEventRecord(ev2, st);
-
-    if (qsa_force_bsearch < 0) {
-        const char *e = getenv("TENYAK_QSA_SELECT");
-        qsa_force_bsearch = (e && strcmp(e, "bsearch") == 0) ? 1 : 0;
+    // ---- scoring and selection over row batches ----
+    std::vector<float> sb_host;  // SELFCHECK: the production scores of every batch
+    if (ref_scores && ref_idx) sb_host.resize((size_t)T * (size_t)max_groups);
+    for (int t0 = 0; t0 < T; t0 += R) {
+        const int Rb = std::min(R, T - t0);
+        TY_CHECK(score_rows(scores, tmax, t0, Rb));
+        if (qsa_timing) {
+            evs.resize(evs.size() + 2);
+            cudaEventCreate(&evs[evs.size() - 2]);
+            cudaEventCreate(&evs[evs.size() - 1]);
+            cudaEventRecord(evs[evs.size() - 2], st);
+        }
+        const int *slot_b = slot + t0, *pos_b = pos + t0;
+        int *out_b = out_idx + (size_t)t0 * idx_width;
+        if (bsearch) {
+            TY_CHECK(qsa_select_bsearch_launch(slot_b, pos_b, scores, out_b, Rb, shape, st));
+        } else if (use_tm) {
+            TY_CHECK(qsa_tm_select_launch(slot_b, pos_b, scores, tmax, L.ntile_max, out_b, Rb, shape, st));
+        } else if (use_mb) {
+            TY_CHECK(qsa_mb_select_launch(slot_b, pos_b, scores, out_b, sel_state, Rb, shape, st));
+        } else {
+            TY_CHECK(qsa_select_legacy_launch(slot_b, pos_b, scores, out_b, Rb, shape, st));
+        }
+        if (qsa_timing) cudaEventRecord(evs.back(), st);
+        if (!sb_host.empty()) {
+            TY_CHECK(cudaStreamSynchronize(st));
+            TY_CHECK(cudaMemcpy(sb_host.data() + (size_t)t0 * max_groups, scores,
+                                (size_t)Rb * max_groups * sizeof(float), cudaMemcpyDeviceToHost));
+        }
     }
-
-    if (qsa_force_bsearch) {
-        k_qsa_select_bsearch<<<T, threads, sel_smem, st>>>(
-            slot, pos, scores, out_idx, T, compress_ratio, budget, group_budget, max_groups,
-            idx_width, npow2_pairs);
-    } else {
-        launch_pdl(k_qsa_select, dim3(T), dim3(threads), sel_smem, (cudaStream_t)(st), slot, pos, scores, out_idx, T, compress_ratio, budget, group_budget, max_groups,
-            idx_width, npow2_pairs);
-    }
-    TY_CHECK(cudaGetLastError());
 
     if (ref_scores && ref_idx) {
         const size_t ns = (size_t)T * (size_t)max_groups;
         const size_t ni = (size_t)T * (size_t)idx_width;
         float *sa = (float *)malloc(ns * sizeof(float));
-        float *sb = (float *)malloc(ns * sizeof(float));
         int *ia = (int *)malloc(ni * sizeof(int));
         int *ib = (int *)malloc(ni * sizeof(int));
-        if (sa && sb && ia && ib) {
+        std::vector<int> hpos(T);
+        if (sa && ia && ib) {
             TY_CHECK(cudaStreamSynchronize(st));
             TY_CHECK(cudaMemcpy(sa, ref_scores, ns * sizeof(float), cudaMemcpyDeviceToHost));
-            TY_CHECK(cudaMemcpy(sb, scores, ns * sizeof(float), cudaMemcpyDeviceToHost));
             TY_CHECK(cudaMemcpy(ia, ref_idx, ni * sizeof(int), cudaMemcpyDeviceToHost));
             TY_CHECK(cudaMemcpy(ib, out_idx, ni * sizeof(int), cudaMemcpyDeviceToHost));
-            qsa_selfcheck_compare(sa, sb, ns, T, max_groups);
+            TY_CHECK(cudaMemcpy(hpos.data(), pos, T * sizeof(int), cudaMemcpyDeviceToHost));
+            const float *sb = sb_host.data();
+            qsa_selfcheck_compare(sa, sb, T, max_groups, hpos.data(), compress_ratio);
             qsa_selfcheck_compare_idx(ia, ib, ni, T, idx_width);
             if (mma_ok) {
                 // Which scorer's top groups are closer to the exact ones?  For
                 // rows whose selections differ, score every visible group in
                 // fp64 from the same prepared query and keys and compare each
                 // scorer's top-`group_budget` set against the exact one.
-                const bf16 *qprep_d = (const bf16 *)((const char *)workspace + ty_qsa_qprep_offset(T, S, max_groups));
                 std::vector<bf16> hq((size_t)T * QSM_HQ * QSM_D);
-                std::vector<int> hslot(T), hpos(T);
-                TY_CHECK(cudaMemcpy(hq.data(), qprep_d, hq.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
+                std::vector<int> hslot(T);
+                TY_CHECK(cudaMemcpy(hq.data(), qprep, hq.size() * sizeof(bf16), cudaMemcpyDeviceToHost));
                 TY_CHECK(cudaMemcpy(hslot.data(), slot, T * sizeof(int), cudaMemcpyDeviceToHost));
-                TY_CHECK(cudaMemcpy(hpos.data(), pos, T * sizeof(int), cudaMemcpyDeviceToHost));
+                const int *hp = hpos.data();
                 std::vector<bf16> hk((size_t)max_groups * QSM_D);
                 int cur_slot = -1, rows = 0;
                 long long miss_a = 0, miss_b = 0;
                 for (int t = 0; t < T && rows < 256; ++t) {
                     if (memcmp(ia + (size_t)t * idx_width, ib + (size_t)t * idx_width, idx_width * sizeof(int)) == 0) continue;
-                    int cg = (hpos[t] + 1) / compress_ratio;
+                    int cg = (hp[t] + 1) / compress_ratio;
                     if (cg > max_groups) cg = max_groups;
                     if (cg <= group_budget) continue;
                     if (hslot[t] != cur_slot) {
@@ -1749,34 +1891,63 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             }
         }
         free(sa);
-        free(sb);
         free(ia);
         free(ib);
         cudaFree(ref_scores);
         cudaFree(ref_idx);
     }
 
+    if (ec_scores && ec_idx) {
+        TY_CHECK(cudaStreamSynchronize(st));
+        QsaExactArgs a;
+        a.path = path;
+        a.call = ec_call;
+        a.batches = nbatch;
+        a.T = T;
+        a.t0_last = (nbatch - 1) * R;
+        a.rows_last = T - a.t0_last;
+        a.max_groups = max_groups;
+        a.ratio = compress_ratio;
+        a.budget = budget;
+        a.group_budget = group_budget;
+        a.idx_width = idx_width;
+        a.ntile_max = L.ntile_max;
+        a.pos_host = ec_pos.data();
+        a.ref_scores = ec_scores;
+        a.ref_idx = ec_idx;
+        a.out_idx = out_idx;
+        a.scores_last = scores;
+        a.tmax_last = tmax;
+        qsa_exactcheck_report(a);
+        cudaFree(ec_scores);
+        cudaFree(ec_idx);
+    }
+
     if (qsa_timing) {
-        cudaEventRecord(ev3, st);
-        cudaEventSynchronize(ev3);
+        cudaEvent_t last = evs.back();
+        cudaEventSynchronize(last);
         float a = 0.f, b = 0.f, c = 0.f;
-        cudaEventElapsedTime(&a, ev0, ev1);
-        cudaEventElapsedTime(&b, ev1, ev2);
-        cudaEventElapsedTime(&c, ev2, ev3);
+        cudaEventElapsedTime(&a, evs[0], evs[1]);
+        cudaEvent_t prev = evs[1];
+        for (size_t i = 2; i + 1 < evs.size(); i += 2) {
+            float x = 0.f, y = 0.f;
+            cudaEventElapsedTime(&x, prev, evs[i]);
+            cudaEventElapsedTime(&y, evs[i], evs[i + 1]);
+            b += x;
+            c += y;
+            prev = evs[i + 1];
+        }
         qsa_t_pool += a;
         qsa_t_score += b;
         qsa_t_select += c;
         if (++qsa_timing_calls % 10 == 0) {
             fprintf(stderr,
-                    "[tenyak] qsa timing T=%d max_groups=%d  per layer: pool %.3f  score %.3f  "
+                    "[tenyak] qsa timing T=%d max_groups=%d path=%s batches=%d  per layer: pool %.3f  score %.3f  "
                     "select %.3f ms\n",
-                    T, max_groups, qsa_t_pool / 10.0, qsa_t_score / 10.0, qsa_t_select / 10.0);
+                    T, max_groups, path, nbatch, qsa_t_pool / 10.0, qsa_t_score / 10.0, qsa_t_select / 10.0);
             qsa_t_pool = qsa_t_score = qsa_t_select = 0.0;
         }
-        cudaEventDestroy(ev0);
-        cudaEventDestroy(ev1);
-        cudaEventDestroy(ev2);
-        cudaEventDestroy(ev3);
+        for (cudaEvent_t e : evs) cudaEventDestroy(e);
     }
     return 0;
 }

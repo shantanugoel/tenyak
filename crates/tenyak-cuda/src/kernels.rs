@@ -178,6 +178,26 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     fn ty_qsa_indexer_workspace(t: c_int, s: c_int, max_groups: c_int, bytes: *mut usize) -> c_int;
+    fn ty_qsa_select_rows_workspace(
+        t: c_int,
+        max_groups: c_int,
+        budget: c_int,
+        compress_ratio: c_int,
+        bytes: *mut usize,
+    ) -> c_int;
+    fn ty_qsa_select_rows(
+        scores: *const f32,
+        pos: *const c_int,
+        out_idx: *mut c_int,
+        ws: *mut c_void,
+        ws_bytes: usize,
+        t: c_int,
+        max_groups: c_int,
+        budget: c_int,
+        compress_ratio: c_int,
+        mode: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_qsa_indexer(
         qk_raw: *const c_void,
         q_norm_w: *const c_void,
@@ -798,6 +818,53 @@ pub fn qsa_indexer_workspace_bytes(t: usize, s: usize, max_groups: usize) -> usi
     let mut b = 0usize;
     unsafe { ty_qsa_indexer_workspace(t as c_int, s as c_int, max_groups as c_int, &mut b) };
     b
+}
+
+/// Which select [`qsa_select_rows`] runs (the check's entry, see `tenyak_api.h`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QsaSelectMode {
+    /// the legacy one-block-per-row kernel: the oracle
+    Legacy = 0,
+    /// multi-block (T <= 32 rows per launch)
+    MultiBlock = 1,
+    /// tile-max (the 8-group maxima are derived from the scores)
+    TileMax = 2,
+    /// multi-block with the tie choice reversed: the check's negative control
+    MultiBlockReversedTies = -1,
+}
+
+/// Scratch bytes [`qsa_select_rows`] needs for `t` rows.
+pub fn qsa_select_rows_workspace_bytes(t: usize, max_groups: usize, budget: usize, ratio: usize) -> usize {
+    let mut b = 0usize;
+    let rc = unsafe {
+        ty_qsa_select_rows_workspace(t as c_int, max_groups as c_int, budget as c_int, ratio as c_int, &mut b)
+    };
+    assert_eq!(rc, 0, "ty_qsa_select_rows_workspace rejected the shape");
+    b
+}
+
+/// One select over a finished score matrix `[t][max_groups]` (visible groups
+/// per row from `pos`), into `out_idx [t][budget + ratio - 1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select_rows(
+    s: &Stream,
+    scores: *const f32,
+    pos: *const i32,
+    out_idx: *mut i32,
+    ws: *mut c_void,
+    ws_bytes: usize,
+    t: usize,
+    max_groups: usize,
+    budget: usize,
+    ratio: usize,
+    mode: QsaSelectMode,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_select_rows(
+            scores, pos, out_idx, ws, ws_bytes, t as c_int, max_groups as c_int, budget as c_int,
+            ratio as c_int, mode as c_int, s.as_ptr(),
+        )
+    })
 }
 
 pub fn qsa_indexer(
