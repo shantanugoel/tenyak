@@ -129,6 +129,7 @@ struct Case {
     budget: usize,
     ratio: usize,
     pos: Pos,
+    kinds: u32, // bit mask of the data kinds to run
 }
 
 fn pick_cg(i: usize, mg: usize, mode: Pos, rng: &mut Rng) -> usize {
@@ -195,6 +196,9 @@ fn run_case(c: &Case, stream: &Stream, rng: &mut Rng, st: &mut Stats, ctl: &mut 
     let ws = DeviceBuf::new(wsb.max(256)).map_err(|e| format!("{e:?}"))?;
     dpos.copy_from_host(&pos).map_err(|e| format!("{e:?}"))?;
     for kind in 0..KINDS {
+        if c.kinds >> kind & 1 == 0 {
+            continue;
+        }
         for t in 0..c.t {
             let k_sel = gb.min(cgs[t]);
             fill(kind, &mut host[t * c.mg..(t + 1) * c.mg], cgs[t], k_sel, rng);
@@ -307,21 +311,19 @@ fn main() {
     let stream = Stream::new().expect("stream");
     let mut rng = Rng(0x51a5_e1ec_7000_0001);
     let mut cases: Vec<Case> = vec![];
-    let mk = |t, mg, budget, ratio, pos| Case { t, mg, budget, ratio, pos };
+    let mk = |t, mg, budget, ratio, pos| Case { t, mg, budget, ratio, pos, kinds: (1 << KINDS) - 1 };
     if quick {
-        for &t in &[1usize, 4, 16] {
-            for &mg in &[2049usize, 8193] {
-                cases.push(mk(t, mg, 2048, 4, Pos::Full));
-                cases.push(mk(t, mg, 2048, 4, Pos::Mixed));
-            }
-        }
-        cases.push(mk(64, 4609, 2048, 4, Pos::Mixed));
-        cases.push(mk(70, 4609, 2048, 4, Pos::Full));
-        for &b in &[32usize, 1200, 16384] {
-            cases.push(mk(16, 4161, b, 4, Pos::Mixed));
-        }
-        cases.push(mk(8, 2049, 2048, 8, Pos::Mixed));
-        cases.push(mk(8, 2049, 2048, 2, Pos::Mixed));
+        // racecheck instruments every shared-memory op (~3 s per heavy row), so each kernel path is
+        // reached by as few rows as possible; the full matrix is the fast stage's
+        cases.push(mk(1, 8193, 2048, 4, Pos::Full)); // multi-block nb = 3; tile-max prunes (1025 tiles > 512)
+        // T = 34: multi-block (nb = 2) chunks of 32 + 2 rows; every cg of the list (0 .. 4609); tile-max
+        // prunes (577 tiles > 512 on the rows past 4096 groups) and hits its tie / overflow branches
+        cases.push(mk(34, 4609, 2048, 4, Pos::Mixed));
+        // npow2 = 4096: > 48 KB dynamic smem.  Its 4096-element sorts are the costliest rows, so
+        // only the uniform, alphabet-7 and tie-plateau data
+        cases.push(Case { kinds: 0b1000_0011, ..mk(2, 2049, 16384, 4, Pos::Mixed) });
+        cases.push(mk(4, 2049, 32, 2, Pos::Mixed));
+        cases.push(mk(4, 2049, 1200, 8, Pos::Mixed));
     } else {
         for &t in &[1usize, 4, 8, 16] {
             for &mg in &[2049usize, 4161, 32769, 131073, 262145] {
@@ -350,11 +352,19 @@ fn main() {
     }
     let mut st = Stats { cases: 0, binding: 0, n_eq_gt_need: 0, v_zero: 0, big_ties: 0, tm_pruned: 0, tm_overflow: 0, tm_tie_scan: 0, ctl_lowest_differs: 0, ctl_reversed_differs: 0, failures: 0 };
     let mut ctl = Ctl::default();
+    let verbose = std::env::var_os("QSASELCHECK_TIMES").is_some();
     for c in &cases {
+        let tc = Instant::now();
         if let Err(e) = run_case(c, &stream, &mut rng, &mut st, &mut ctl) {
             eprintln!("qsaselcheck: FAIL {e}");
             st.failures += 1;
             break;
+        }
+        if verbose {
+            eprintln!(
+                "qsaselcheck: case T={} max_groups={} budget={} ratio={} {}: {:.2} s",
+                c.t, c.mg, c.budget, c.ratio, if c.pos == Pos::Full { "full" } else { "mixed" }, tc.elapsed().as_secs_f64()
+            );
         }
     }
     println!(
