@@ -106,6 +106,9 @@ enum Phase {
 pub struct CodedState {
     mode: CodedMode,
     plan: Vec<PlanItem>,
+    /// tensors of the MTP head: coded like the rest, but plain decode never reads them, so the
+    /// `[coded]` line's byte counts (and `tools/prof/floor.py`) leave them out
+    mtp_keys: Vec<usize>,
     phase: Phase,
     started: Option<Instant>,
     /// seconds `CodedPacker::start` held the calling thread (the slab allocation and the queueing)
@@ -120,8 +123,9 @@ impl CodedState {
         // only: the escape / raw-block rule still decides per matrix
         let force = matches!(mode, CodedMode::Force | CodedMode::ZeroTrailer);
         let mut plan = Vec::new();
+        let mut mtp_keys = Vec::new();
         let infos = store.infos();
-        let mut add = |id: usize| {
+        let mut add = |id: usize, mtp: bool| {
             let i = &infos[id];
             // a weight the store does not warm (the MTP head when the drafter is DFlash2 or
             // TENYAK_MTP=0) is never read: it gets no coded copy and is not promoted for one
@@ -134,32 +138,35 @@ impl CodedState {
             let (n, k) = (i.shape[0], i.shape[1]);
             if let Some(ks) = coded::plan_ks(n, k, force) {
                 plan.push(PlanItem { key: id, n, k, ks });
+                if mtp {
+                    mtp_keys.push(id);
+                }
             }
         };
         if mode != CodedMode::Off {
-            add(w.lm_head);
+            add(w.lm_head, false);
             for l in &w.layers {
                 if let Some(g) = &l.gdn {
-                    add(g.in_proj_qkv);
-                    add(g.in_proj_z);
-                    add(g.out_proj);
+                    add(g.in_proj_qkv, false);
+                    add(g.in_proj_z, false);
+                    add(g.out_proj, false);
                 }
                 if let Some(q) = &l.qsa {
-                    add(q.q_proj);
-                    add(q.o_proj);
+                    add(q.q_proj, false);
+                    add(q.o_proj, false);
                 }
                 if let Some(p) = &l.ple {
-                    add(p.key_proj);
-                    add(p.value_proj);
+                    add(p.key_proj, false);
+                    add(p.value_proj, false);
                 }
             }
             if let Some(m) = &w.mtp {
-                add(m.qsa.q_proj);
-                add(m.qsa.o_proj);
+                add(m.qsa.q_proj, true);
+                add(m.qsa.o_proj, true);
             }
         }
         let phase = if plan.is_empty() { Phase::Off } else { Phase::Pending };
-        Self { mode, plan, phase, started: None, blocked_s: 0.0, ready_after_s: None }
+        Self { mode, plan, mtp_keys, phase, started: None, blocked_s: 0.0, ready_after_s: None }
     }
 
     /// Device bytes the slab will take, exact from shapes (0 when coding is off).
@@ -317,8 +324,19 @@ impl CodedState {
         let raw_blocks: u64 = set.report.iter().map(|r| r.raw_blocks).sum();
         let esc: u64 = set.report.iter().map(|r| r.escapes).sum();
         let weights: u64 = set.report.iter().map(|r| (r.n * r.k) as u64).sum();
+        // what a plain decode token reads of the accepted matrices, exact: a coded matrix streams
+        // `blocks` x 1552 B plus 2048 B per raw-flagged block (the kernel fetches the block first,
+        // then branches to the raw table), against `n * k * 2` B of bf16.  `set.bytes` is the slab
+        // (2 MiB-aligned items, a raw-table reserve per item), not bytes read.  MTP-head matrices
+        // are left out: plain decode does not read them.
+        let (mut raw_replaced, mut coded_read, mut counted) = (0u64, 0u64, 0usize);
+        for r in set.report.iter().filter(|r| r.accepted && !self.mtp_keys.contains(&r.key)) {
+            raw_replaced += (r.n * r.k * 2) as u64;
+            coded_read += r.blocks * coded::BLK as u64 + r.raw_blocks * coded::RAW_BLK_BYTES as u64;
+            counted += 1;
+        }
         eprintln!(
-            "[coded] {accepted}/{} matrices coded, slab {:.2} GiB, {esc} escapes in {weights} weights, {raw_blocks} raw blocks, packed in {:.0} ms (side stream; the first forward waited {:.0} ms to start it)",
+            "[coded] {accepted}/{} matrices coded, slab {:.2} GiB, {esc} escapes in {weights} weights, {raw_blocks} raw blocks, packed in {:.0} ms (side stream; the first forward waited {:.0} ms to start it); plain decode reads: {counted} matrices, raw_replaced_bytes={raw_replaced} coded_read_bytes={coded_read}",
             set.report.len(),
             set.bytes as f64 / (1u64 << 30) as f64,
             set.seconds * 1e3,

@@ -23,7 +23,9 @@ import sys
 # First match wins.  Matched against the kernel's short name (lm_head: below).
 BUCKETS = [
     ("lm_head", r"k_argmax|k_softcap"),
-    ("qsa_select", r"k_qsa_select"),
+    # G4's multi-block select: k_qsa_mb_{init,hist,collect}, the tile-max select k_qsa_select_tm and
+    # k_qsa_tmax_from_scores (all in kernels/tenyak_qsa_select.cu; the last is part of the select)
+    ("qsa_select", r"k_qsa_select|k_qsa_mb_|k_qsa_tmax_from_scores"),
     ("qsa_index_score", r"k_qsa_(slot_map|pool|tail_update|score|score_tiled|prep_q|score_mma)"),
     ("qsa_attn", r"k_qsa_(attn|attn_part|attn_comb|attn_comb2|cache_write|cache_write_q|norm_heads|rope|q_prep|gate_strided|tc_)"),
     ("moe", r"k_moe_|k_moed_|k_fp8_dequant|k_inkling_moe|k_router_topk|k_swiglu_|k_lm_head|k_quant_"),
@@ -55,8 +57,9 @@ class Kernel:
     def is_head(self):
         # Qwen4's lm_head shares its instantiation with the wide dense
         # projections (gridX 15520 vs <= 1024), and Inkling's with its MoE
-        # router (12504 vs 32): only the grid tells them apart.
-        return (self.short.startswith("k_lm_head") or self.short == "k_skinny") and self.gx >= 8000
+        # router (12504 vs 32): only the grid tells them apart.  With the coded
+        # dense weights (#60) Qwen4's head is k_skinny_coded, same rule.
+        return (self.short.startswith("k_lm_head") or self.short in ("k_skinny", "k_skinny_coded")) and self.gx >= 8000
 
     def bucket(self):
         if self.tail:
