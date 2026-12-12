@@ -248,7 +248,7 @@ cudaError_t launch_m(const void *x, const void *w, float scale, void *y, int n, 
             default: return ::launch<IsFp8, M, RB, 1, 4>(x, w, scale, y, n, k, s);
         }
     }
-    if (n >= 192 * 4 || k < 1024) return ::launch<IsFp8, M, 2, 2, 4>(x, w, scale, y, n, k, s);
+    if (n >= SKINNY_KS2_MIN_N || k < 1024) return ::launch<IsFp8, M, 2, 2, 4>(x, w, scale, y, n, k, s);
     return ::launch<IsFp8, M, 1, 4, 4>(x, w, scale, y, n, k, s);
 }
 

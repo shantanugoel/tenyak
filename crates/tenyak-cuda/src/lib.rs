@@ -12,6 +12,7 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 
+pub mod coded;
 pub mod dflash;
 pub mod inkling2;
 pub mod inkling2_mma;

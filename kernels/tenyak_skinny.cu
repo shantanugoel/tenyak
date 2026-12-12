@@ -1,13 +1,16 @@
-// Skinny GEMM dispatcher: the two extern "C" entry points.  The kernels live
+// Skinny GEMM dispatcher: the extern "C" entry points (raw bf16, raw fp8, coded bf16).  The kernels live
 // in tenyak_skinny.cuh and are compiled in 8 shards (tenyak_skinny_s0..s7.cu,
 // M = i+1 and 16-i each) so a full rebuild is not one 35 s translation unit.
-// See tenyak_skinny.cuh for what the kernel does.
+// See tenyak_skinny.cuh for what the kernel does.  The coded-weight GEMM (#60)
+// lives in tenyak_skinny_coded.cuh, compiled in 4 shards (tenyak_skinny_coded_s*.cu).
 
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stdlib.h>
 
 #include "tenyak_api.h"
+#include "tenyak_coded_fmt.h"
+#include "tenyak_skinny_coded_launch.h"
 #include "tenyak_skinny_launch.h"
 
 namespace {
@@ -58,6 +61,26 @@ int dispatch_skinny(const void *x, const void *w, float scale, void *y, int m, i
     return e == cudaSuccess ? 0 : -(int)e;
 }
 
+// The K split k_skinny picks for (n, k) -- the order its accumulators are
+// summed in.  launch_m reads the same big_n; a coded matrix is only served when
+// the split it was packed for is the one the raw kernel would use now.
+static int skinny_ks(int n, int k) {
+    int big_n, big_w;
+    skinny_big_params(&big_n, &big_w);
+    (void)big_w;
+    return ty_skinny::skinny_ks_for(n, k, big_n);
+}
+
+// TENYAK_SKINNY_MAX_M as tenyak_shim.cu reads it: the largest M routed here.
+static int skinny_env_max_m() {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TENYAK_SKINNY_MAX_M");
+        v = e ? atoi(e) : 16;
+    }
+    return v;
+}
+
 }  // namespace
 
 // Returns 0 on success, 1 when the shape is not handled here (the caller
@@ -71,3 +94,38 @@ extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int 
                               void *stream) {
     return dispatch_skinny<false>(x, w, 1.0f, y, m, n, k, stream);
 }
+
+// Same contract as ty_skinny_gemm, with W in the coded layout (tenyak_coded_fmt.h).
+// Bit-identical to ty_skinny_gemm on the raw weights.  Returns 1 (the caller
+// streams the raw copy) unless every one of these holds: m in 1..16 and
+// <= TENYAK_SKINNY_MAX_M and <= the K split's measured limit; k a multiple of 8;
+// `ks` is the split the raw kernel uses for (n, k) right now and is 1 or 2;
+// `nblk` matches (k, ks); TENYAK_SKINNY_BIG_W is the default 4 (the coded kernel
+// has one tiling); pointers are 16-byte aligned.
+extern "C" int ty_skinny_gemm_coded(const void *x, const void *cw, const void *rawtab, int base,
+                                    int ks, int nblk, void *y, int m, int n, int k, void *stream) {
+    if (m < 1 || m > 16 || m > skinny_env_max_m() || n < 1 || k < 8 || (k & 7) != 0) return 1;
+    if (ks < 1 || ks > 2 || m > ty_skinny::coded_max_m(ks) || ks != skinny_ks(n, k)) return 1;
+    if (base < 0 || base > 120) return 1;
+    int big_n, big_w;
+    skinny_big_params(&big_n, &big_w);
+    if (big_w != 4) return 1;
+    const int chunks = k >> 3, per = (chunks + ks - 1) / ks;
+    if (nblk != (per + ty_coded::BLK_CHUNKS - 1) / ty_coded::BLK_CHUNKS) return 1;
+    if ((((uintptr_t)x) | ((uintptr_t)cw) | ((uintptr_t)rawtab)) & 15) return 1;
+    cudaStream_t s = (cudaStream_t)stream;
+    cudaError_t e;
+    switch (m) {
+#define TY_CODED_CASE(M) \
+    case M: e = ty_skinny::launch_coded_m<M>(x, cw, rawtab, base, ks, nblk, y, n, k, s); break;
+        TY_CODED_CASE(1) TY_CODED_CASE(2) TY_CODED_CASE(3) TY_CODED_CASE(4)
+        TY_CODED_CASE(5) TY_CODED_CASE(6) TY_CODED_CASE(7) TY_CODED_CASE(8)
+        TY_CODED_CASE(9) TY_CODED_CASE(10) TY_CODED_CASE(11) TY_CODED_CASE(12)
+        TY_CODED_CASE(13) TY_CODED_CASE(14) TY_CODED_CASE(15)
+        default: e = ty_skinny::launch_coded_m<16>(x, cw, rawtab, base, ks, nblk, y, n, k, s); break;
+#undef TY_CODED_CASE
+    }
+    return e == cudaSuccess ? 0 : -(int)e;
+}
+
+extern "C" int ty_skinny_ks(int n, int k) { return skinny_ks(n, k); }
