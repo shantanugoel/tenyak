@@ -407,6 +407,50 @@ fn main() {
             println!(
                 "(not counted: the vision tower's weights and workspace when images are on, the DSpark drafter's workspace, derived/repacked weight copies, CUDA graphs)"
             );
+
+            // Every KV format Inkling accepts, side by side (issue #62).  Only the
+            // global-attention rows are quantised; the SWA rings and the DSpark
+            // drafter's KV (4 KiB/token) stay bf16, so they are in every row of the
+            // table.  The state budget is what the weights, the workspace and the
+            // prefix pools leave of the smaller of the device total and MemAvailable
+            // less the guard's margin (the `headroom` lines above).  A `--kv-cache-gb`
+            // budget is not subtracted: it is the part of this that the KV rows take.
+            let avail_total = match mem_available {
+                Some(a) => (info.total_mem as u64).min(a + held_bytes as u64).saturating_sub(margin),
+                None => info.total_mem as u64,
+            };
+            let state_budget = avail_total.saturating_sub(weight_bytes + ws_bytes + prefix_bytes + snap + store);
+            let drafter_per_token = drafter_kv as f64 / (slots * plan.max_len).max(1) as f64;
+            let drafter_per_token = drafter_per_token.round() as usize;
+            println!(
+                "KV formats ({} global-attention visits quantised; SWA rings{} stay bf16; {:.1} GiB for state):",
+                plan.num_global_visits,
+                if has_drafter { " and the DSpark drafter's KV" } else { "" },
+                gib(state_budget)
+            );
+            println!("  dtype   row B   KiB/token   (+drafter)   tokens/GiB   x bf16   streams at 128k / 384k / 512k / 1M");
+            let plan_of = |d: KvDtype| Inkling2StatePool::plan(tc, 1, 1, false, d);
+            let bf16_tok = plan_of(KvDtype::Bf16).map(|p| p.per_token() + drafter_per_token).unwrap_or(0);
+            for d in KvDtype::ALL {
+                let Ok(p) = plan_of(d) else { continue };
+                let row = p.kv_row;
+                let tok = p.per_token() + drafter_per_token;
+                let fixed = p.fixed_per_slot() + drafter_fixed;
+                let streams = |len: usize| state_budget / (fixed + tok * len).max(1) as u64;
+                println!(
+                    "  {:<6} {:>6} {:>11.2} {:>12.2} {:>12} {:>7.2}x   {} / {} / {} / {}",
+                    d.name(),
+                    row,
+                    p.per_token() as f64 / 1024.0,
+                    drafter_per_token as f64 / 1024.0,
+                    (1usize << 30) / tok.max(1),
+                    bf16_tok as f64 / tok.max(1) as f64,
+                    streams(131072),
+                    streams(393216),
+                    streams(524288),
+                    streams(1 << 20)
+                );
+            }
             return;
         }
     };
