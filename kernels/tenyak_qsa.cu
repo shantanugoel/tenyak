@@ -68,6 +68,7 @@
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
 #include "tenyak_kvq.cuh"
+#include "tenyak_qsa_common.cuh"
 #include <cmath>
 #include <cstdint>
 #include <climits>
@@ -91,20 +92,6 @@ __device__ __forceinline__ float rmul(float a, float b) { return __fmul_rn(a, b)
 __device__ __forceinline__ float radd(float a, float b) { return __fadd_rn(a, b); }
 __device__ __forceinline__ float rsub(float a, float b) { return __fsub_rn(a, b); }
 __device__ __forceinline__ float ty_rsqrt(float x) { return __fdiv_rn(1.0f, __fsqrt_rn(x)); }
-
-// monotonic uint32 key of a non-negative float (sign bit cleared)
-__device__ __forceinline__ unsigned fkey(float f) {
-    return __float_as_uint(f) & 0x7fffffffu;
-}
-
-// smallest power of two >= n.  Saturates instead of overflowing: `p <<= 1`
-// would be undefined for n > 2^30.
-static inline int npow2(int n) {
-    if (n <= 1) return 1;
-    unsigned p = 1u;
-    while (p < (unsigned)n && p < (1u << 30)) p <<= 1;
-    return (int)p;
-}
 
 // ===========================================================================
 // 1. RMSNorm over head_dim, with (1 + w)
@@ -488,59 +475,6 @@ __global__ void k_qsa_tail_update(const bf16 *__restrict__ qk_raw,
 }
 
 // ---- 3d: scoring + selection ----------------------------------------------
-
-// block-wide integer sum; `sw` must have at least 32 ints.
-__device__ __forceinline__ int block_sum_int(int v, int *sw, int nwarps, int tid,
-                                              int lane, int warp) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-    if (lane == 0) sw[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        int t = (lane < nwarps) ? sw[lane] : 0;
-        for (int off = 16; off > 0; off >>= 1) t += __shfl_xor_sync(0xffffffffu, t, off);
-        if (lane == 0) sw[0] = t;
-    }
-    __syncthreads();
-    const int total = sw[0];
-    __syncthreads();
-    return total;
-}
-
-// block-wide exclusive prefix sum over `scan[tid]`
-__device__ __forceinline__ int block_excl_scan(int v, int *scan, int tid, int nthreads) {
-    scan[tid] = v;
-    __syncthreads();
-    for (int off = 1; off < nthreads; off <<= 1) {
-        const int t = (tid >= off) ? scan[tid - off] : 0;
-        __syncthreads();
-        scan[tid] += t;
-        __syncthreads();
-    }
-    const int base = scan[tid] - v;
-    __syncthreads();
-    return base;
-}
-
-// ascending bitonic sort of unsigned long long keys
-__device__ void bitonic_sort_ull(unsigned long long *a, int n, int tid, int nthreads);
-__device__ void bitonic_sort_ull(unsigned long long *a, int n, int tid, int nthreads) {
-    for (int k = 2; k <= n; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = tid; i < n; i += nthreads) {
-                const int l = i ^ j;
-                if (l > i) {
-                    const bool dir = ((i & k) == 0);
-                    const unsigned long long ai = a[i], al = a[l];
-                    if (dir ? (ai > al) : (ai < al)) {
-                        a[i] = al;
-                        a[l] = ai;
-                    }
-                }
-            }
-            __syncthreads();
-        }
-    }
-}
 
 // Normalise and RoPE one indexer query into `q_sh` (Hq_idx * D_idx floats).
 //
@@ -1130,23 +1064,6 @@ static inline size_t qsa_score_mma_smem() {
            (size_t)(3 * QSM_BQ + 1) * sizeof(int);
 }
 
-// block-wide integer max; `sw` must have at least 32 ints.
-__device__ __forceinline__ int block_max_int(int v, int *sw, int nwarps, int tid,
-                                              int lane, int warp) {
-    for (int off = 16; off > 0; off >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, off));
-    if (lane == 0) sw[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        int t = (lane < nwarps) ? sw[lane] : INT_MIN;
-        for (int off = 16; off > 0; off >>= 1) t = max(t, __shfl_xor_sync(0xffffffffu, t, off));
-        if (lane == 0) sw[0] = t;
-    }
-    __syncthreads();
-    const int total = sw[0];
-    __syncthreads();
-    return total;
-}
-
 // Deterministic top-k over the scores `k_qsa_score` wrote, one block per query.
 //
 // The threshold is found with three radix passes over the 32-bit score key
@@ -1156,10 +1073,6 @@ __device__ __forceinline__ int block_max_int(int v, int *sw, int nwarps, int tid
 // it selects from.  Three histograms plus two collection passes is 6.4x less.
 //
 // `hist` needs QSA_HIST_BINS ints of shared memory; see `ty_qsa_indexer`.
-#define QSA_HIST_BITS 11
-#define QSA_HIST_BINS (1 << QSA_HIST_BITS)
-#define QSA_HIST_PASSES 3
-
 __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict__ pos,
                              float *__restrict__ scores, int *__restrict__ out_idx, int T,
                              int compress_ratio, int budget, int group_budget, int max_groups,
