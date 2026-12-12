@@ -867,6 +867,9 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
         min_spacing: 16,
         min_split: 8,
         store_bytes: 16 << 20,
+        // reply snapshots on, so the invariants and the pooled-KV budget see
+        // them and the rolling drop
+        reply_every: 4,
         ..PrefixConfig::default()
     })
     .expect("prefix cache");
@@ -2200,6 +2203,9 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64, rows_per_p
         min_spacing: 16,
         min_split: 8,
         store_bytes: 16 << 20,
+        // reply snapshots on, so the invariants and the pooled-KV budget see
+        // them and the rolling drop
+        reply_every: 4,
         ..PrefixConfig::default()
     })
     .expect("driver prefix cache");
@@ -2300,15 +2306,16 @@ fn run_randomized_driver(mut engine: Engine, vocab: usize, seed: u64, rows_per_p
 
     let counts = drv.sc.kv_counts();
     let kv_grows = drv.sc.engine().kv_stats().grows;
-    let (prefix_hits, store_saves, store_evictions) = match drv.sc.prefix_cache() {
+    let (prefix_hits, store_saves, store_evictions, reply_snaps, pool_evictions) = match drv.sc.prefix_cache() {
         Some(pc) => {
             let st = pc.store_stats();
-            (pc.stats().hits, st.map_or(0, |s| s.saves), st.map_or(0, |s| s.evictions))
+            let ps = pc.stats();
+            (ps.hits, st.map_or(0, |s| s.saves), st.map_or(0, |s| s.evictions), ps.reply_snapshots, ps.evictions)
         }
-        None => (0, 0, 0),
+        None => (0, 0, 0, 0, 0),
     };
     println!(
-        "invariants: driver stats phase1={phase1_steps} steps (shrunk={phase1_shrunk}), phase2={phase2_steps} steps (shrunk={phase2_shrunk}), settle={settle_steps}, refused={}, preemptions={}, kv_evictions={}, unfit={}, kv_grows={kv_grows}, prefix_hits={prefix_hits}, store_saves={store_saves}, store_evictions={store_evictions}, spec_steps={}",
+        "invariants: driver stats phase1={phase1_steps} steps (shrunk={phase1_shrunk}), phase2={phase2_steps} steps (shrunk={phase2_shrunk}), settle={settle_steps}, refused={}, preemptions={}, kv_evictions={}, unfit={}, kv_grows={kv_grows}, prefix_hits={prefix_hits}, store_saves={store_saves}, store_evictions={store_evictions}, reply_snapshots={reply_snaps}, pool_evictions={pool_evictions}, spec_steps={}",
         drv.refused,
         counts.preemptions,
         counts.evictions,

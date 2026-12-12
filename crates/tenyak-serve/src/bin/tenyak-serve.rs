@@ -63,6 +63,7 @@ struct Args {
     prefix_checkpoints: usize,
     prefix_min_split: usize,
     prefix_min_spacing: usize,
+    prefix_reply_every: usize,
     prefix_cache_gb: Option<f64>,
     prefix_store_dir: Option<PathBuf>,
     prefix_store_gb: Option<f64>,
@@ -136,6 +137,11 @@ fn usage() -> ! {
                             miss (default 2048)
   --prefix-min-spacing N    boundaries in between: only N+ tokens apart
                             (default 8192)
+  --prefix-reply-every N    a request that is still generating takes a snapshot of
+                            its live end every N committed tokens (the newest two
+                            kept per slot), so a next turn that arrives before the
+                            reply is done resumes near its end instead of at the
+                            end of the prompt (default 64; 0: off)
   --prefix-cache-gb G       a prefix store of G GiB, allocated at startup: an
                             idle slot about to lose its cached state (another
                             conversation takes it, or --kv-cache-gb evicts it)
@@ -239,6 +245,7 @@ fn parse() -> Args {
         prefix_checkpoints: tenyak_engine::prefix::DEFAULT_CHECKPOINTS,
         prefix_min_split: tenyak_engine::prefix::MIN_SPLIT,
         prefix_min_spacing: tenyak_engine::prefix::MIN_SPACING,
+        prefix_reply_every: tenyak_engine::prefix::REPLY_EVERY,
         prefix_cache_gb: None,
         prefix_store_dir: None,
         prefix_store_gb: None,
@@ -335,6 +342,7 @@ fn parse() -> Args {
             "--prefix-checkpoints" => a.prefix_checkpoints = num(flag, value(&mut i)),
             "--prefix-min-split" => a.prefix_min_split = num(flag, value(&mut i)),
             "--prefix-min-spacing" => a.prefix_min_spacing = num(flag, value(&mut i)),
+            "--prefix-reply-every" => a.prefix_reply_every = num(flag, value(&mut i)),
             "--prefix-cache-gb" => a.prefix_cache_gb = Some(num(flag, value(&mut i))),
             "--prefix-store-dir" => a.prefix_store_dir = Some(PathBuf::from(value(&mut i))),
             "--prefix-store-gb" => a.prefix_store_gb = Some(num(flag, value(&mut i))),
@@ -453,6 +461,7 @@ fn main() {
             prefix_checkpoints: a.prefix_cache.then_some(a.prefix_checkpoints),
             prefix_min_split: a.prefix_min_split,
             prefix_min_spacing: a.prefix_min_spacing,
+            prefix_reply_every: a.prefix_reply_every,
             prefix_store: if a.prefix_cache { a.prefix_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes) } else { None },
             prefix_store_dir: if a.prefix_cache { a.prefix_store_dir.clone() } else { None },
             prefix_store_disk_bytes: if a.prefix_cache && a.prefix_store_dir.is_some() {
@@ -513,11 +522,17 @@ fn main() {
     match info.prefix_checkpoints {
         Some(n) => eprintln!(
             "prefix cache on: a pool of {} snapshots ({n} per slot) of {:.1} MiB, {:.2} GiB in all; \
-             message boundaries {}+ tokens past the last cache point",
+             message boundaries {}+ tokens past the last cache point{}",
             n * info.slots,
             info.prefix_snapshot_bytes as f64 / (1024.0 * 1024.0),
             info.prefix_pool_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            a.prefix_min_split
+            a.prefix_min_split,
+            // (no pool, no snapshots of any kind: today's text)
+            match (n, a.prefix_reply_every) {
+                (0, _) => String::new(),
+                (_, 0) => ", no reply snapshots".to_string(),
+                (_, k) => format!(", a reply snapshot every {k} tokens"),
+            }
         ),
         None => eprintln!("prefix cache off"),
     }

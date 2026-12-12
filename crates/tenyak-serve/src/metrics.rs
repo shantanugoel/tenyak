@@ -174,6 +174,11 @@ pub struct Metrics {
     /// and the tokens that went with them.
     pub prefix_discards: AtomicU64,
     pub prefix_lost_tokens: AtomicU64,
+    /// Snapshots evicted from a full pool, reply snapshots taken, and hits
+    /// that resumed from one.
+    pub prefix_evictions: AtomicU64,
+    pub prefix_reply_snapshots: AtomicU64,
+    pub prefix_reply_hits: AtomicU64,
     /// The prefix store (`--prefix-cache-gb`): hits (requests) and the
     /// tokens they reused, slots stored, entries evicted; bytes held over
     /// its size, entries held.
@@ -224,6 +229,9 @@ impl Metrics {
             prefix_hits: AtomicU64::new(0),
             prefix_copies: AtomicU64::new(0),
             prefix_discards: AtomicU64::new(0),
+            prefix_evictions: AtomicU64::new(0),
+            prefix_reply_snapshots: AtomicU64::new(0),
+            prefix_reply_hits: AtomicU64::new(0),
             prefix_lost_tokens: AtomicU64::new(0),
             store_hits: AtomicU64::new(0),
             store_tokens: AtomicU64::new(0),
@@ -357,6 +365,27 @@ impl Metrics {
             "Cached prompt tokens discarded with those states.",
             &label,
             ld(&self.prefix_lost_tokens),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_cache_evictions_total",
+            "Snapshots evicted from a full pool to make room for another.",
+            &label,
+            ld(&self.prefix_evictions),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_cache_reply_snapshots_total",
+            "Reply snapshots taken (--prefix-reply-every): a decoding request's live end.",
+            &label,
+            ld(&self.prefix_reply_snapshots),
+        );
+        counter(
+            &mut out,
+            "tenyak:prefix_cache_reply_hits_total",
+            "Prefix-cache hits that resumed from a reply snapshot (requests).",
+            &label,
+            ld(&self.prefix_reply_hits),
         );
         counter(
             &mut out,
