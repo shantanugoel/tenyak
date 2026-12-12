@@ -356,6 +356,17 @@ int ty_qsa_attention(const void *q, const void *k, const void *v, const int *out
                      void *out, int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                      void *workspace, size_t workspace_bytes, void *stream);
 
+/* ---- tenyak_qsa_select.cu ---- */
+/* Test entry: one select over a finished score matrix [T][max_groups] (rows whose visible group
+ * count is cg = min((pos[t]+1)/ratio, max_groups)).  mode 0 = the legacy one-block-per-row kernel,
+ * 1 = multi-block, 2 = tile-max (its 8-group maxima are derived from `scores` by a helper kernel),
+ * -1 = multi-block with the tie choice reversed (the check's negative control). */
+int ty_qsa_select_rows_workspace(int T, int max_groups, int budget, int compress_ratio,
+                                 size_t *bytes);
+int ty_qsa_select_rows(const float *scores, const int *pos, int *out_idx, void *ws,
+                       size_t ws_bytes, int T, int max_groups, int budget, int compress_ratio,
+                       int mode, void *stream);
+
 /* ---- tenyak_qsa_tc.cu ---- */
 TY_CUDA_ONLY size_t ty_qsa_tc_workspace_bytes(int T, int S, int W);
 TY_CUDA_ONLY int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const void *k_cache,

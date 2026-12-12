@@ -19,6 +19,7 @@ pub mod inkling2_mma;
 pub mod kernels;
 pub mod nvfp4;
 pub mod ops;
+pub mod qsa_ref;
 pub mod testutil;
 pub mod vision;
 

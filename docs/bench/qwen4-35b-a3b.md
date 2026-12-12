@@ -77,7 +77,7 @@ keys of the 10 QSA layers).
 | floor (weights + DRAM context) | 24.20 | 24.54 | 24.54 | 25.61 |
 | ratio | 1.12× | 1.18× | 1.17× | 1.35× |
 
-Where a step goes, in ms per token (nsys, last 32 graphed steps, PDL on; each
+Where a step goes, in ms per token, **before the multi-block select** (#66; at 512k the decode step is now 5.0 ms shorter in total, see Long context) (nsys, last 32 graphed steps, PDL on; each
 kernel is charged only the time it adds past the previous kernel's end):
 
 | bucket | 8k | 128k | 128k real | 512k |
@@ -161,15 +161,34 @@ route to mostly different experts.
 | run | prefill | decode | notes |
 |---|---|---|---|
 | FP8, 1 × 128k | 4,865 tok/s | 33.2 ms/token | BF16: 4,893 tok/s, 35.3 ms |
-| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned |
-| FP8, 4 × 256k, DFlash2 | 251 s (4,175 tok/s) | 78.3 tok/s total | largest 4-slot config that fits with bf16 KV and BF16 weights |
+| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned when measured, before the row-batched indexer workspace (not re-run; `memplan` now plans 66.4 GiB for FP8 weights, bf16 KV, default drafter, with the 2.76 GiB coded decode copy) |
+| FP8, 4 × 256k, DFlash2 | 251 s (4,175 tok/s) | 78.3 tok/s total | largest 4-slot config measured with bf16 KV and BF16 weights (4 × 512k now plans 117.8 GiB, see below) |
 
 - At 512k the QSA indexer is 30% of prefill, and at 1M it is 48%. It is
   traffic-bound and is the main long-context cost.
+- Tile-max pruning and the row-batched workspace (#33, #66 part A), FP8,
+  `ctxbench --chunk 16384`, **one sample per side** (not alternated; the box was
+  shared): 512k prefill 155.6 → 128.6 s (last 16,384-row chunk 6714 → 4723 ms),
+  128k prefill 26.14 → 25.60 s (8 chunks, −2.1%: close to run-to-run noise);
+  decode (graphed, one slot) 128k 29.21 → 28.37 ms/token, 512k 34.83 → 29.79
+  ms/token (the gate's 64k decode agrees: 33.13 → 32.36 ms). **Not measured:**
+  1M prefill and decode, 4 × 512k, and the issue's ≥ 2 s/chunk estimate at 1M.
+  The indexer workspace (`memplan`, BF16) is capped at ~0.51 GiB from 128k up
+  (smaller at shorter contexts); it was 2.02 GiB at 128k and 16.02 GiB at 1M.
+  `memplan` at the default drafter (DFlash2, which dropped the MTP head's
+  buffers) and with the 2.76 GiB coded decode copy (#60, `TENYAK_CODED=0` drops
+  it): 1 × 1M plans 96.4 GiB (headroom 25.3; FP8 weights 66.4); 4 × 512k with
+  BF16 weights and bf16 KV plans 117.8 GiB, headroom 3.9 (6.6 without the
+  coded copy, which the engine then turns off), which on paper fits but leaves
+  almost no page cache for the 38 GiB n-gram table (with fp8 KV: 98.4 GiB). Outputs are bit-identical (`qsaselcheck`, exactcheck at
+  16k/128k/512k, `rowinv`, `schedbench`, `detcheck`). The 1M row above was not
+  re-run.
 - Each sequence needs 61.6 MiB of fixed state plus 20.62 KiB per token
   (bf16 KV).
-- With BF16 weights, 4 × 512k fits only with `--kv-cache-dtype fp8`. FP8
-  weights fit 4 × 512k with bf16 KV (41.5 GiB of KV).
+- With BF16 weights, 4 × 512k with bf16 KV plans 117.8 GiB of 121.7 (headroom
+  3.9 GiB, 6.6 without the coded copy; no room for the n-gram table's page
+  cache): use `--kv-cache-dtype fp8` (98.4 GiB). FP8 weights fit 4 × 512k with
+  bf16 KV (41.5 GiB of KV, 87.8 GiB planned).
 
 ## Serving: prefix cache, store, fork
 

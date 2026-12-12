@@ -15,7 +15,9 @@ Stages
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
            the bf16 ones on dequantised weights), kvqcheck (fp8 / nvfp4 KV rows
            bit-exact, attention on them bitwise equal to bf16 on the dequantised
-           cache) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
+           cache), qsaselcheck (the QSA indexer's three selects, legacy / multi-block /
+           tile-max, byte-identical to a host transcription of the legacy kernel's tie rule,
+           3 negative controls) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
            TENYAK_KV_DTYPE fp8 and nvfp4, unit, integration and doc tests,
            logprobcheck (prompt
            logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
@@ -30,9 +32,9 @@ Stages
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~6 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
-           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV; racecheck (shared-memory
-           hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck, mtpcheck,
-           decodecheck, kvqcheck. Passes only with 0 unsuppressed errors, the check's own exit
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, and qsaselcheck; racecheck
+           (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
+           mtpcheck, decodecheck, kvqcheck and qsaselcheck; qsaselcheck runs in its --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
@@ -793,6 +795,8 @@ class Gate:
         # quantised KV (--kv-cache-dtype): the kernels against a host transcription and a bf16
         # cache of the dequantised values; the tiny suite's state plumbing under each format
         check("kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
+        # the QSA indexer's selects against the host transcription of the legacy tie rule
+        check("qsaselcheck", [f"{T}/qsaselcheck"], r"qsaselcheck: PASS", detail_re=r"^(\d+ negative controls caught)")
         for dt in KV_DTYPES:
             kv = {"TENYAK_KV_DTYPE": dt}
             check(f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
@@ -816,8 +820,8 @@ class Gate:
         def test(name, cmd, **kw):
             items.append(("fast", name, lambda: self.cargo_test("fast", name, cmd, **kw)))
 
-        test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model"]
-        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=98)
+        test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda"]
+        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=105)
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -920,14 +924,17 @@ class Gate:
         memcheck sees out-of-bounds accesses only at cudaMalloc granularity: an
         overrun inside one large arena or VMM pool is invisible to it."""
         self.tiny_items()
+        # the full qsaselcheck matrix (1M-context rows) is too slow under the sanitizers
+        cmd, env, pattern = self.tiny_specs["qsaselcheck"]
+        self.tiny_specs["qsaselcheck"] = (cmd + ["--quick"], env, pattern)
         memcheck = ["opstest", "pletest", "stagecheck", "batchcheck", "decodecheck", "forwardcheck tiny", "mtpcheck tiny",
-                    "kvqcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test", "schedcheck tiny MTP",
-                    "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV",
+                    "kvqcheck", "qsaselcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test",
+                    "schedcheck tiny MTP", "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV",
                     # the coded GEMM and the device packer (#60): reduced selftest, the tiny model on coded weights
                     "skinnycoded selftest small", "forwardcheck tiny, coded", "decodecheck coded"]
         # shared-memory hazards: the kernels with cp.async pipelines and block reductions
         racecheck = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
-                     "skinnycoded selftest small"]
+                     "qsaselcheck", "skinnycoded selftest small"]
         items = [("sanitize", f"memcheck {n}", lambda n=n: self.sanitize("memcheck", n)) for n in memcheck]
         items += [("sanitize", f"racecheck {n}", lambda n=n: self.sanitize("racecheck", n)) for n in racecheck]
         self.run_items(items)
@@ -965,6 +972,35 @@ class Gate:
         check("detcheck T=200 (narrow MoE tile)", [f"{T}/detcheck", M, "--t", "200", "--runs", "2", "--nocap"],
               r"detcheck: DETERMINISTIC")
         check("servecheck", [f"{T}/servecheck", M], r"servecheck: PASS")
+
+        # The QSA select at a binding budget on the real model.  A 16.6k prefix (cg 4160 > 512; its
+        # last chunk has 520 tiles > 512, so the tile-max select prunes) then T = 1 and T = 8 rows
+        # (multi-block; 20 + 80 + 10 calls); every call from position 16384 on is compared with the legacy scorer
+        # launch and the legacy select, byte for byte on out_idx (exactcheck refuses graph
+        # capture, hence GRAPH_MAX_T=0).  TENYAK_QSA_SCORE_WS_MIB=1 makes the 256-row last chunk
+        # run in 4 batches.  rowinv's own verdict (T=8 rows == 8 one-row forwards) is held to
+        # the same standard: it exits 0 even when they differ, so its output is parsed.
+        def qsa_exact():
+            name = "qsa select exact (rowinv, 16.6k prefix)"
+            env = {"TENYAK_QSA_SELECT": "force", "TENYAK_GRAPH_MAX_T": "0", "TENYAK_QSA_EXACTCHECK": "120",
+                   "TENYAK_QSA_EXACTCHECK_MIN_POS": "16384", "TENYAK_QSA_SCORE_WS_MIB": "1"}
+            rc, out = self.run(name, [f"{T}/rowinv", M, "--prompt", "refdata/prompts/prompt-16k.txt", "--cont",
+                                      "refdata/prompts/longdoc.ids", "--skip", "256", "--t", "8"],
+                               env=env, real=True, hold=M)
+            lines = re.findall(r"qsa exactcheck call=\d+ T=(\d+) .*? path=(\w+) batches=(\d+): out_idx (\w+)", out)
+            ident = [(int(t), p, int(b)) for t, p, b, v in lines if v == "IDENTICAL"]
+            tm = any(p == "tilemax" and b > 1 for _, p, b in ident)
+            mb = any(p == "multiblock" and t == 1 for t, p, _ in ident) and any(p == "multiblock" and t == 8 for t, p, _ in ident)
+            rows_ok = len(re.findall(r"^logits row \d+: 0 of \d+ differ", out, re.M)) == 8
+            same = "T=8: first differing capture: none" in out
+            ok = (rc == 0 and tm and mb and rows_ok and same and "DIFFER" not in out and len(ident) == len(lines)
+                  and len(re.findall(r"scores BIT-IDENTICAL", out)) == len(lines))
+            detail = (f"{len(ident)} calls IDENTICAL (tilemax batches>1 {tm}, multiblock T=1 and T=8 {mb}); T=8 rows == 1-row forwards"
+                      if ok else f"rc={rc} calls={len(lines)} identical={len(ident)} tilemax={tm} multiblock={mb} "
+                                 f"logits_rows_ok={rows_ok} rows_same={same} differ={'DIFFER' in out}")
+            self.check("correct", name, ok, detail[:110])
+
+        item("qsa select exact (rowinv, 16.6k prefix)", qsa_exact)
         for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
             check(f"schedcheck spec {d}", [f"{T}/schedcheck", M, "--spec-only"], r"schedcheck: PASS", env=env)
             # TENYAK_DFLASH_FP8=1 quantises the drafter and the 64k lm_head slice

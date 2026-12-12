@@ -193,10 +193,10 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `fast` | tiny-model suite (`forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, unit tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
-| `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 15 of them, racecheck on 7 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
+| `fast` | tiny-model suite (`qsaselcheck` (the QSA select against a CPU reference), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, unit tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
+| `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 19 of them (with the coded-GEMM checks), racecheck on 9 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` |
-| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format |
+| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format; `qsa select exact` (`rowinv` over a 16.6k prefix with `TENYAK_QSA_EXACTCHECK`: tile-max and multi-block selects against the legacy kernel, bit for bit) |
 | `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
 | `fp8` | FP8 checkpoint when present: `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor, `multibench` exactness |
 | `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*` |
@@ -304,6 +304,17 @@ tools/gpu ./target/release/detcheck M --t 400 --runs 2 --nocap --cmp tmp/det_400
 
 The evidence is the `cross-process: identical to …` line (`--runs 1` makes the
 in-process verdict vacuous; `detcheck` always exits 0).
+
+For the QSA indexer select, ties at the budget boundary are broken by the
+legacy traversal order (chunk, warp, lane, iteration), **not** lowest index;
+`out_idx` is a function of that set and decode attention is order-sensitive.
+`detcheck` prompts (≤ 512 rows) never reach a binding budget, so they cannot
+prove a select change. The oracle is `qsaselcheck` (`--quick` under sanitize)
+plus `TENYAK_QSA_EXACTCHECK=N TENYAK_QSA_EXACTCHECK_MIN_POS=P`, which runs the
+legacy select next to the new one on the real scores and compares `out_idx` and
+the visible scores bit for bit; use it through `rowinv` with a prefix long enough
+(16k+) that the budget binds (see the gate's `qsa select exact` item).
+`TENYAK_KERNEL_FILES=tenyak_qsa*` now covers the split select file too.
 
 Use T = 1 (decode split), 20 (mid path) and 400 (pipelined MoE ≥ 256,
 tensor-core QSA ≥ 64); `--t` ≤ 512. `forwardcheck` does not reach the
