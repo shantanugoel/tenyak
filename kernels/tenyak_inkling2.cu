@@ -10,6 +10,7 @@
 
 #define PDL_GROUP 256
 #include "tenyak_api.h"
+#include "tenyak_kvq.cuh"
 #include "tenyak_pdl.cuh"
 #include "ty_common.cuh"
 #include "ty_mma.cuh"
@@ -1178,16 +1179,39 @@ __global__ void k_sconv_state_update(const bf16 *__restrict__ x, float *__restri
 // 4. Q/K/V/R Post-Norm, L2-Clip, Log-Scale & KV Scatter + SWA Ring Commit
 // ============================================================================
 
+// FP8: one warp writes head `h` of token `phys_pos`'s row of the global cache
+// (slot stride `kv_stride` in bytes) and, for head 0, zeroes the row's padding
+// (the Qwen4 cache write does the same: prefix copies and kvqcheck compare bytes).
+// `x` holds the head's bf16-rounded values lane-strided.
+__device__ __forceinline__ void fp8_store_row(uint8_t *base, int slot, int phys_pos, int h,
+                                              const float *x, int64_t kv_stride, int nkv, int hd,
+                                              int lane) {
+    const int row_bytes = kvq_row_bytes(KVQ_FP8, nkv, hd);
+    uint8_t *row = base + (int64_t)slot * kv_stride + (int64_t)phys_pos * row_bytes;
+    kvq_store_head_fp8_strided(x, row, h, nkv, hd, lane);
+    if (h == 0) {
+        for (int i = kvq_rs_off(KVQ_FP8, nkv, hd) + nkv * 4 + lane; i < row_bytes; i += 32) row[i] = 0;
+    }
+}
+
+// FMT is the KV cache format (KVQ_BF16 / KVQ_FP8, tenyak_kvq.cuh).  `kv_k` / `kv_v`
+// are the cache: bf16 `[slot][pos][nkv][hd]` or, for FP8, the global-visit cache's
+// 1056-byte-class rows (kvq_row_bytes), written quantised here.  `kv_stride` is in
+// the cache's storage unit: bf16 elements, or bytes for FP8.  FP8 needs ring_cap == 0,
+// non-null kv_k / kv_v and hd % 32 == 0 (the launcher enforces all three).
+template <int FMT>
 __global__ void k_qkvr_prep(bf16 *__restrict__ q, bf16 *__restrict__ k, bf16 *__restrict__ v,
                             bf16 *__restrict__ r, const bf16 *__restrict__ q_scale,
-                            const bf16 *__restrict__ rel_scale, bf16 *__restrict__ kv_k,
-                            bf16 *__restrict__ kv_v, const int *__restrict__ seq_ids,
+                            const bf16 *__restrict__ rel_scale, void *__restrict__ kv_k_raw,
+                            void *__restrict__ kv_v_raw, const int *__restrict__ seq_ids,
                             const int *__restrict__ positions, int T, int nq, int nkv, int hd,
                             int d_rel, int ring_cap, int64_t kv_stride, float qk_clip_thresh,
                             float rel_clip_thresh, int is_global, float log_n_floor,
                             float log_alpha, float eps) {
     pdl_trigger();
-    pdl_wait_launder(q, k, v, r, q_scale, rel_scale, kv_k, kv_v, seq_ids, positions);
+    pdl_wait_launder(q, k, v, r, q_scale, rel_scale, kv_k_raw, kv_v_raw, seq_ids, positions);
+    bf16 *__restrict__ kv_k = static_cast<bf16 *>(kv_k_raw);  // the bf16 branches only
+    bf16 *__restrict__ kv_v = static_cast<bf16 *>(kv_v_raw);
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -1239,7 +1263,7 @@ __global__ void k_qkvr_prep(bf16 *__restrict__ q, bf16 *__restrict__ k, bf16 *__
         const int phys_pos = (ring_cap > 0) ? (pos % ring_cap) : pos;
 
         bf16 *kp = k + (size_t)idx * hd;
-        bf16 *dst = (kv_k != nullptr)
+        bf16 *dst = (FMT == KVQ_BF16 && kv_k != nullptr)
                         ? (kv_k + (int64_t)slot * slot_stride + (int64_t)phys_pos * nkv * hd +
                            (int64_t)h * hd)
                         : kp;
@@ -1255,7 +1279,13 @@ __global__ void k_qkvr_prep(bf16 *__restrict__ q, bf16 *__restrict__ k, bf16 *__
         const float norm = sqrtf(warp_sum(sq));
         const float s = fminf(1.0f, qk_clip_thresh / (norm + 1e-6f));
         j = 0;
-        for (int d = lane; d < hd; d += 32, ++j) dst[d] = to_b(vals[j] * s);
+        if constexpr (FMT == KVQ_BF16) {
+            for (int d = lane; d < hd; d += 32, ++j) dst[d] = to_b(vals[j] * s);
+        } else {
+            // quantise what the bf16 cache would hold: round to bf16 first
+            for (int d = lane; d < hd; d += 32, ++j) vals[j] = to_f(to_b(vals[j] * s));
+            fp8_store_row(static_cast<uint8_t *>(kv_k_raw), slot, phys_pos, h, vals, kv_stride, nkv, hd, lane);
+        }
     } else if (gidx < q_cnt + k_cnt + v_cnt) {
         const int idx = gidx - q_cnt - k_cnt;
         const int t = idx / nkv;
@@ -1265,7 +1295,7 @@ __global__ void k_qkvr_prep(bf16 *__restrict__ q, bf16 *__restrict__ k, bf16 *__
         const int phys_pos = (ring_cap > 0) ? (pos % ring_cap) : pos;
 
         bf16 *vp = v + (size_t)idx * hd;
-        bf16 *dst = (kv_v != nullptr)
+        bf16 *dst = (FMT == KVQ_BF16 && kv_v != nullptr)
                         ? (kv_v + (int64_t)slot * slot_stride + (int64_t)phys_pos * nkv * hd +
                            (int64_t)h * hd)
                         : vp;
@@ -1280,7 +1310,12 @@ __global__ void k_qkvr_prep(bf16 *__restrict__ q, bf16 *__restrict__ k, bf16 *__
         }
         const float inv = rsqrtf(warp_sum(sq) / (float)hd + eps);
         j = 0;
-        for (int d = lane; d < hd; d += 32, ++j) dst[d] = to_b(vals[j] * inv);
+        if constexpr (FMT == KVQ_BF16) {
+            for (int d = lane; d < hd; d += 32, ++j) dst[d] = to_b(vals[j] * inv);
+        } else {
+            for (int d = lane; d < hd; d += 32, ++j) vals[j] = to_f(to_b(vals[j] * inv));
+            fp8_store_row(static_cast<uint8_t *>(kv_v_raw), slot, phys_pos, h, vals, kv_stride, nkv, hd, lane);
+        }
     } else {
         const int idx = gidx - q_cnt - k_cnt - v_cnt;
         const int t = idx / nq;
@@ -1361,16 +1396,22 @@ constexpr int ATTN_DEC_SPLIT_KV = 256;
 constexpr int ATTN_DEC_MAX_SPLITS_GQA = 128;  // workspace splits the grouped path may use
 
 // Single-pass decode (used when max_splits <= 1 or workspace == nullptr), OR split-K part.
-template <bool SplitK, int HD_SPEC>
-__global__ void k_attn_decode(const bf16 *__restrict__ q, const bf16 *__restrict__ kv_k,
-                              const bf16 *__restrict__ kv_v, const void *__restrict__ rel_logits,
+// FMT is the format of kv_k / kv_v (KVQ_BF16, or KVQ_FP8 for the global cache:
+// ring_cap == 0, `kv_stride` in bytes, rows of kvq_row_bytes).  An fp8 element
+// is read as f32(bf16(f32(e4m3) * rs)) (kvq_round), so the arithmetic after the
+// load is the bf16 kernel's.
+template <bool SplitK, int HD_SPEC, int FMT>
+__global__ void k_attn_decode(const bf16 *__restrict__ q, const void *__restrict__ kv_k_raw,
+                              const void *__restrict__ kv_v_raw, const void *__restrict__ rel_logits,
                               const bf16 *__restrict__ sink, const bf16 *__restrict__ gate_attn,
                               void *__restrict__ out_or_ws, const int *__restrict__ seq_ids,
                               const int *__restrict__ positions, int T, int nq, int nkv, int hd,
                               int rel_extent, int window, int ring_cap, int64_t kv_stride,
                               int rel_is_f32, int s_max) {
     pdl_trigger();
-    pdl_wait_launder(q, kv_k, kv_v, rel_logits, sink, gate_attn, out_or_ws, seq_ids, positions);
+    pdl_wait_launder(q, kv_k_raw, kv_v_raw, rel_logits, sink, gate_attn, out_or_ws, seq_ids, positions);
+    const bf16 *__restrict__ kv_k = static_cast<const bf16 *>(kv_k_raw);  // bf16 only
+    const bf16 *__restrict__ kv_v = static_cast<const bf16 *>(kv_v_raw);
 
     const int h_q = blockIdx.x;
     const int t = blockIdx.y;
@@ -1406,6 +1447,10 @@ __global__ void k_attn_decode(const bf16 *__restrict__ q, const bf16 *__restrict
     const bf16 *qp = q + ((size_t)t * nq + h_q) * H_DIM;
     const bf16 *k_base = kv_k + (int64_t)slot * slot_stride + (int64_t)kv_h * H_DIM;
     const bf16 *v_base = kv_v + (int64_t)slot * slot_stride + (int64_t)kv_h * H_DIM;
+    // fp8: this slot's rows, `row_bytes` apart; head kv_h's values start at kv_h * H_DIM
+    const int fp8_row_bytes = (FMT == KVQ_FP8) ? kvq_row_bytes(KVQ_FP8, nkv, H_DIM) : 0;
+    const uint8_t *k8 = static_cast<const uint8_t *>(kv_k_raw) + (int64_t)slot * kv_stride;
+    const uint8_t *v8 = static_cast<const uint8_t *>(kv_v_raw) + (int64_t)slot * kv_stride;
     const void *rel_row =
         (rel_logits != nullptr && rel_extent > 0)
             ? (rel_is_f32
@@ -1445,7 +1490,22 @@ __global__ void k_attn_decode(const bf16 *__restrict__ q, const bf16 *__restrict
         const bf16 *vp = v_base + (int64_t)phys * nkv * H_DIM;
 
         float dot = 0.0f;
-        if constexpr (HD_SPEC == 128) {
+        if constexpr (FMT == KVQ_FP8) {
+            const uint8_t *krow = k8 + (int64_t)p_k * fp8_row_bytes;
+            if constexpr (HD_SPEC == 128) {
+                float kf[4];
+                kvq_load<KVQ_FP8, 4>(kf, krow, kv_h, lane * 4, nkv, H_DIM);
+                dot = fmaf(q_reg[0], kf[0], dot);
+                dot = fmaf(q_reg[1], kf[1], dot);
+                dot = fmaf(q_reg[2], kf[2], dot);
+                dot = fmaf(q_reg[3], kf[3], dot);
+            } else {
+                const float rs = *reinterpret_cast<const float *>(krow + kvq_rs_off(KVQ_FP8, nkv, H_DIM) + kv_h * 4);
+                int j = 0;
+                for (int d = lane; d < H_DIM; d += 32, ++j)
+                    dot += q_reg[j] * kvq_round(kvq_e4m3(krow[kv_h * H_DIM + d]), rs);
+            }
+        } else if constexpr (HD_SPEC == 128) {
             const uint2 kv = *reinterpret_cast<const uint2 *>(kp + lane * 4);
             const __nv_bfloat162 *kb = reinterpret_cast<const __nv_bfloat162 *>(&kv);
             const float2 kf0 = __bfloat1622float2(kb[0]);
@@ -1471,7 +1531,22 @@ __global__ void k_attn_decode(const bf16 *__restrict__ q, const bf16 *__restrict
         const float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
         const float p = expf(s - m_new);
         l_w = l_w * alpha + p;
-        if constexpr (HD_SPEC == 128) {
+        if constexpr (FMT == KVQ_FP8) {
+            const uint8_t *vrow = v8 + (int64_t)p_k * fp8_row_bytes;
+            if constexpr (HD_SPEC == 128) {
+                float vf[4];
+                kvq_load<KVQ_FP8, 4>(vf, vrow, kv_h, lane * 4, nkv, H_DIM);
+                acc[0] = fmaf(p, vf[0], acc[0] * alpha);
+                acc[1] = fmaf(p, vf[1], acc[1] * alpha);
+                acc[2] = fmaf(p, vf[2], acc[2] * alpha);
+                acc[3] = fmaf(p, vf[3], acc[3] * alpha);
+            } else {
+                const float rs = *reinterpret_cast<const float *>(vrow + kvq_rs_off(KVQ_FP8, nkv, H_DIM) + kv_h * 4);
+                int j = 0;
+                for (int d = lane; d < H_DIM; d += 32, ++j)
+                    acc[j] = acc[j] * alpha + p * kvq_round(kvq_e4m3(vrow[kv_h * H_DIM + d]), rs);
+            }
+        } else if constexpr (HD_SPEC == 128) {
             const uint2 vv = *reinterpret_cast<const uint2 *>(vp + lane * 4);
             const __nv_bfloat162 *vb = reinterpret_cast<const __nv_bfloat162 *>(&vv);
             const float2 vf0 = __bfloat1622float2(vb[0]);
@@ -1599,6 +1674,10 @@ __global__ void k_attn_decode_comb(const float *__restrict__ ws, const bf16 *__r
 constexpr int ATTN_GQA_SPLIT_KV = 128;  // fewest keys per split
 constexpr int ATTN_GQA_GROUPS = ATTN_DEC_THREADS / 8;  // 16 key groups per block
 constexpr int ATTN_GQA_UNROLL = 2;
+// keys in flight per group of the fp8 kernel (raw rows are 4 registers, not 16
+// floats): each group still visits keys g, g+16, g+32, ... in the same order,
+// so any value gives the same result
+constexpr int ATTN_GQA_UNROLL_FP8 = 2;
 
 __device__ __forceinline__ void load_bf16x16(const bf16 *p, float (&f)[16]) {
     const uint4 a = __ldg(reinterpret_cast<const uint4 *>(p));
@@ -1626,18 +1705,25 @@ __device__ __forceinline__ float group8_sum(float v) {
     return v;
 }
 
-template <int NREP>
+// FMT: KVQ_BF16, or KVQ_FP8 (ring_cap == 0, `kv_stride` in bytes, rows of
+// kvq_row_bytes(FP8, nkv, 128)).  A lane's 16 dims are 16 contiguous bytes of
+// the fp8 row, one uint4; the 8 lanes of a key group read the head's 128 bytes
+// and all the same fp32 row scale.
+template <int NREP, int FMT>
 __global__ void __launch_bounds__(ATTN_DEC_THREADS)
-    k_attn_decode_gqa(const bf16 *__restrict__ q, const bf16 *__restrict__ kv_k,
-                      const bf16 *__restrict__ kv_v, const void *__restrict__ rel_logits,
+    k_attn_decode_gqa(const bf16 *__restrict__ q, const void *__restrict__ kv_k_raw,
+                      const void *__restrict__ kv_v_raw, const void *__restrict__ rel_logits,
                       float *__restrict__ ws, const int *__restrict__ seq_ids,
                       const int *__restrict__ positions, int T, int nq, int nkv,
                       int rel_extent, int window, int ring_cap, int64_t kv_stride,
                       int rel_is_f32, int s_max) {
     constexpr int HD = 128;
     static_assert(ATTN_DEC_THREADS == HD, "the merge gives thread tid dim tid");
+    constexpr int UNROLL = (FMT == KVQ_FP8) ? ATTN_GQA_UNROLL_FP8 : ATTN_GQA_UNROLL;
     pdl_trigger();
-    pdl_wait_launder(q, kv_k, kv_v, rel_logits, ws, seq_ids, positions);
+    pdl_wait_launder(q, kv_k_raw, kv_v_raw, rel_logits, ws, seq_ids, positions);
+    const bf16 *__restrict__ kv_k = static_cast<const bf16 *>(kv_k_raw);  // bf16 only
+    const bf16 *__restrict__ kv_v = static_cast<const bf16 *>(kv_v_raw);
 
     const int kv_h = blockIdx.x;
     const int t = blockIdx.y;
@@ -1663,6 +1749,11 @@ __global__ void __launch_bounds__(ATTN_DEC_THREADS)
     const float scale = rsqrtf((float)HD);
     const bf16 *k_base = kv_k + (int64_t)slot * slot_stride + (int64_t)kv_h * HD + sub * 16;
     const bf16 *v_base = kv_v + (int64_t)slot * slot_stride + (int64_t)kv_h * HD + sub * 16;
+    // fp8: byte row stride, this slot's start, the head's scale address within a row
+    const int row_bytes8 = (FMT == KVQ_FP8) ? kvq_row_bytes(KVQ_FP8, nkv, HD) : 0;
+    const uint8_t *k8 = static_cast<const uint8_t *>(kv_k_raw) + (int64_t)slot * kv_stride;
+    const uint8_t *v8 = static_cast<const uint8_t *>(kv_v_raw) + (int64_t)slot * kv_stride;
+    const int rs_off8 = kvq_rs_off(KVQ_FP8, nkv, HD) + kv_h * 4;
 
     float qr[NREP][16];
     float acc[NREP][16];
@@ -1683,21 +1774,37 @@ __global__ void __launch_bounds__(ATTN_DEC_THREADS)
     // long global row have none at all
     const bool has_rel = rel_logits != nullptr && rel_extent > 0 && p_q - (k1 - 1) < rel_extent;
 
-    for (int base = k0 + g; base < k1; base += ATTN_GQA_GROUPS * ATTN_GQA_UNROLL) {
-        float kf[ATTN_GQA_UNROLL][16], vf[ATTN_GQA_UNROLL][16];
+    for (int base = k0 + g; base < k1; base += ATTN_GQA_GROUPS * UNROLL) {
+        float kf[UNROLL][16], vf[UNROLL][16];
+        // fp8: the raw rows and their scales are loaded here, dequantised below
+        uint4 kraw[UNROLL], vraw[UNROLL];
+        float krs[UNROLL], vrs[UNROLL];
 #pragma unroll
-        for (int u = 0; u < ATTN_GQA_UNROLL; ++u) {
+        for (int u = 0; u < UNROLL; ++u) {
             const int p_k = base + u * ATTN_GQA_GROUPS;
             if (p_k < k1) {
-                const int phys = (ring_cap > 0) ? (p_k % ring_cap) : p_k;
-                load_bf16x16(k_base + (int64_t)phys * row_stride, kf[u]);
-                load_bf16x16(v_base + (int64_t)phys * row_stride, vf[u]);
+                if constexpr (FMT == KVQ_FP8) {
+                    const uint8_t *kr = k8 + (int64_t)p_k * row_bytes8;
+                    const uint8_t *vr = v8 + (int64_t)p_k * row_bytes8;
+                    kraw[u] = __ldg(reinterpret_cast<const uint4 *>(kr + kv_h * HD + sub * 16));
+                    vraw[u] = __ldg(reinterpret_cast<const uint4 *>(vr + kv_h * HD + sub * 16));
+                    krs[u] = __ldg(reinterpret_cast<const float *>(kr + rs_off8));
+                    vrs[u] = __ldg(reinterpret_cast<const float *>(vr + rs_off8));
+                } else {
+                    const int phys = (ring_cap > 0) ? (p_k % ring_cap) : p_k;
+                    load_bf16x16(k_base + (int64_t)phys * row_stride, kf[u]);
+                    load_bf16x16(v_base + (int64_t)phys * row_stride, vf[u]);
+                }
             }
         }
 #pragma unroll
-        for (int u = 0; u < ATTN_GQA_UNROLL; ++u) {
+        for (int u = 0; u < UNROLL; ++u) {
             const int p_k = base + u * ATTN_GQA_GROUPS;
             if (p_k >= k1) break;  // uniform across the group's 8 lanes
+            if constexpr (FMT == KVQ_FP8) {
+                kvq_fp8x16(kraw[u], krs[u], kf[u]);
+                kvq_fp8x16(vraw[u], vrs[u], vf[u]);
+            }
             const int dist = p_q - p_k;
 #pragma unroll
             for (int r = 0; r < NREP; ++r) {
@@ -1864,34 +1971,60 @@ __device__ __forceinline__ float dot8_bf16_pair(const uint4 &a, const uint4 &b) 
     return acc;
 }
 
+// Shared memory of k_attn_prefill_mma.  Q is staged once and held in registers; its
+// smem is then reused for the K/V tiles.  bf16: two bf16 tiles, filled with cp.async one
+// tile ahead (#52).  fp8: one bf16 tile that the dequant fills from two raw-byte staging
+// buffers (+ their row scales), which cp.async fills one tile ahead: 34,304 B at HD 128,
+// below bf16's 34,816, so the kernel's occupancy is unchanged.
+template <int HD, int FMT>
+union PfSmem;
 template <int HD>
+union PfSmem<HD, KVQ_BF16> {
+    bf16 Qs[PF_BQ][HD + 8];
+    struct {
+        bf16 K[2][PF_BK][HD + 8];
+        bf16 V[2][PF_BK][HD + 8];
+    } kv;
+};
+template <int HD>
+union PfSmem<HD, KVQ_FP8> {
+    bf16 Qs[PF_BQ][HD + 8];
+    struct {
+        bf16 K[PF_BK][HD + 8];
+        bf16 V[PF_BK][HD + 8];
+        uint8_t Kr[2][PF_BK][HD];
+        uint8_t Vr[2][PF_BK][HD];
+        float Krs[2][PF_BK];
+        float Vrs[2][PF_BK];
+    } kv;
+};
+
+// FMT: KVQ_BF16, or KVQ_FP8 (ring_cap == 0, `kv_stride` in bytes, rows of
+// kvq_row_bytes(FP8, nkv, HD)): the cache is read as f32(bf16(f32(e4m3) * rs)), staged
+// raw and dequantised into the bf16 tile the (unchanged) MMA code reads.
+template <int HD, int FMT>
 __global__ void __launch_bounds__(PF_THREADS, 2)
 k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
                    const bf16 *__restrict__ rel_proj, const bf16 *__restrict__ sink,
-                   const bf16 *__restrict__ gate_attn, const bf16 *__restrict__ kv_k,
-                   const bf16 *__restrict__ kv_v, const bf16 *__restrict__ ws_k,
+                   const bf16 *__restrict__ gate_attn, const void *__restrict__ kv_k_raw,
+                   const void *__restrict__ kv_v_raw, const bf16 *__restrict__ ws_k,
                    const bf16 *__restrict__ ws_v, bf16 *__restrict__ out,
                    const int *__restrict__ seq_ids, const int *__restrict__ positions, int T,
                    int nq, int nkv, int d_rel, int rel_extent, int window, int ring_cap,
                    int64_t kv_stride, int rel_transposed) {
     static_assert(HD % 16 == 0, "HD must be a multiple of 16");
     pdl_trigger();
-    pdl_wait_launder(q, r, rel_proj, sink, gate_attn, kv_k, kv_v, ws_k, ws_v, out, seq_ids,
+    pdl_wait_launder(q, r, rel_proj, sink, gate_attn, kv_k_raw, kv_v_raw, ws_k, ws_v, out, seq_ids,
                      positions);
+    const bf16 *__restrict__ kv_k = static_cast<const bf16 *>(kv_k_raw);  // bf16 only
+    const bf16 *__restrict__ kv_v = static_cast<const bf16 *>(kv_v_raw);
 
     constexpr int MMA_LD = HD + 8;  // 72 (HD=64) or 136 (HD=128): 0 ldmatrix bank conflicts
     constexpr int MMA_KT = HD / 16;
     constexpr int MMA_OT = HD / 8;
 
-    // Q is staged once and held in registers; its smem is then reused for the
-    // double-buffered K/V tiles, filled with cp.async one tile ahead (#52).
-    __shared__ __align__(16) union {
-        bf16 Qs[PF_BQ][MMA_LD];
-        struct {
-            bf16 K[2][PF_BK][MMA_LD];
-            bf16 V[2][PF_BK][MMA_LD];
-        } kv;
-    } qv_smem;
+    static_assert(MMA_LD == HD + 8, "PfSmem's row width");
+    __shared__ __align__(16) PfSmem<HD, FMT> qv_smem;
     __shared__ __align__(16) bf16 Rs[PF_BQ][32];
     __shared__ int sh_slot[PF_BQ];
     __shared__ int sh_pq[PF_BQ];
@@ -2000,6 +2133,12 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
         const int p_ref = sh_pq[run_r0];
         const bf16 *k_slot_base = kv_k + (int64_t)run_slot * slot_stride + (int64_t)kv_h * HD;
         const bf16 *v_slot_base = kv_v + (int64_t)run_slot * slot_stride + (int64_t)kv_h * HD;
+        // fp8: this slot's rows (`row_bytes` apart); the head's values start at kv_h * HD,
+        // its row scale at rs_off
+        const int row_bytes8 = (FMT == KVQ_FP8) ? kvq_row_bytes(KVQ_FP8, nkv, HD) : 0;
+        const uint8_t *k_slot8 = static_cast<const uint8_t *>(kv_k_raw) + (int64_t)run_slot * kv_stride;
+        const uint8_t *v_slot8 = static_cast<const uint8_t *>(kv_v_raw) + (int64_t)run_slot * kv_stride;
+        const int rs_off8 = kvq_rs_off(KVQ_FP8, nkv, HD) + kv_h * 4;
 
         const bool active0 = (row0 >= run_r0 && row0 < run_r1);
         const bool active1 = (row1 >= run_r0 && row1 < run_r1);
@@ -2020,6 +2159,29 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
         // queue the cp.async copies of the tile starting at key kb into buffer buf
         auto issue = [&](int kb, int buf) {
             const int kc = min(PF_BK, run_kmax - kb + 1);
+            if constexpr (FMT == KVQ_FP8) {
+                // value bytes: HD / 16 sixteen-byte copies per row; one 4-byte copy of the
+                // row scale per row.  An invalid row is zero-filled (codes and scale), so
+                // it dequantises to 0 as bf16's zero fill is 0.
+                constexpr int PER_ROW8 = HD / 16;
+                constexpr int TOTAL8 = PF_BK * PER_ROW8;
+                for (int i = tid; i < TOTAL8; i += PF_THREADS) {
+                    const int krow = i / PER_ROW8;
+                    const int g = i - krow * PER_ROW8;
+                    const bool valid = krow < kc;
+                    const int64_t off = valid ? (int64_t)(kb + krow) * row_bytes8 : 0;
+                    ty_cp_async_16(&qv_smem.kv.Kr[buf][krow][16 * g], k_slot8 + off + kv_h * HD + 16 * g, valid);
+                    ty_cp_async_16(&qv_smem.kv.Vr[buf][krow][16 * g], v_slot8 + off + kv_h * HD + 16 * g, valid);
+                }
+                for (int krow = tid; krow < PF_BK; krow += PF_THREADS) {
+                    const bool valid = krow < kc;
+                    const int64_t off = valid ? (int64_t)(kb + krow) * row_bytes8 : 0;
+                    ty_cp_async_4(&qv_smem.kv.Krs[buf][krow], k_slot8 + off + rs_off8, valid);
+                    ty_cp_async_4(&qv_smem.kv.Vrs[buf][krow], v_slot8 + off + rs_off8, valid);
+                }
+                ty_cp_async_commit();
+                return;
+            }
             constexpr int PER_ROW = HD / 8;
             constexpr int TOTAL = PF_BK * PER_ROW;
             for (int i = tid; i < TOTAL; i += PF_THREADS) {
@@ -2052,8 +2214,10 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
                     }
                 }
                 // invalid rows are zero-filled (src-size 0: nothing is read)
-                ty_cp_async_16(&qv_smem.kv.K[buf][krow][8 * g], ks + 8 * g, valid);
-                ty_cp_async_16(&qv_smem.kv.V[buf][krow][8 * g], vs + 8 * g, valid);
+                if constexpr (FMT == KVQ_BF16) {
+                    ty_cp_async_16(&qv_smem.kv.K[buf][krow][8 * g], ks + 8 * g, valid);
+                    ty_cp_async_16(&qv_smem.kv.V[buf][krow][8 * g], vs + 8 * g, valid);
+                }
             }
             ty_cp_async_commit();
         };
@@ -2070,8 +2234,40 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
                 ty_cp_async_wait<0>();  // last tile: nothing left in flight
             }
             __syncthreads();
-            auto &Ks = qv_smem.kv.K[buf];
-            auto &Vs = qv_smem.kv.V[buf];
+            if constexpr (FMT == KVQ_FP8) {
+                // dequantise the staged raw tile into the one bf16 tile: 8 elements per item,
+                // K items then V items.  This and the sync after it sit outside the
+                // per-warp skip below: every thread takes part.
+                constexpr int ITEMS = PF_BK * (HD / 8);
+                for (int i = tid; i < 2 * ITEMS; i += PF_THREADS) {
+                    const bool isv = i >= ITEMS;
+                    const int rem = isv ? i - ITEMS : i;
+                    const int krow = rem / (HD / 8);
+                    const int g = rem - krow * (HD / 8);
+                    const uint2 raw = *reinterpret_cast<const uint2 *>(isv ? &qv_smem.kv.Vr[buf][krow][8 * g]
+                                                                           : &qv_smem.kv.Kr[buf][krow][8 * g]);
+                    const float rs = isv ? qv_smem.kv.Vrs[buf][krow] : qv_smem.kv.Krs[buf][krow];
+                    const uint32_t w[2] = {raw.x, raw.y};
+                    uint32_t pk[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 f = kvq_e4m3x2((uint16_t)((w[j >> 1] >> (16 * (j & 1))) & 0xffffu));
+                        const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * rs, f.y * rs);
+                        pk[j] = *reinterpret_cast<const uint32_t *>(&b);
+                    }
+                    *reinterpret_cast<uint4 *>(isv ? &qv_smem.kv.V[krow][8 * g] : &qv_smem.kv.K[krow][8 * g]) =
+                        make_uint4(pk[0], pk[1], pk[2], pk[3]);
+                }
+                __syncthreads();
+            }
+            auto &Ks = [&]() -> auto & {
+                if constexpr (FMT == KVQ_FP8) return qv_smem.kv.K;
+                else return qv_smem.kv.K[buf];
+            }();
+            auto &Vs = [&]() -> auto & {
+                if constexpr (FMT == KVQ_FP8) return qv_smem.kv.V;
+                else return qv_smem.kv.V[buf];
+            }();
 
             const bool warp_skip = (wkmax < kb) || (wkmin > kb + kc - 1);
             if (!warp_skip) {
@@ -2260,19 +2456,24 @@ k_attn_prefill_mma(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
 }
 
 // Generic SIMT fallback for arbitrary head_dim (not 64 or 128).
+// FMT as in k_attn_prefill_mma: KVQ_FP8 reads the global cache (ring_cap == 0, byte
+// `kv_stride`) with kvq_round after each element's load.
+template <int FMT>
 __global__ void k_attn_prefill_simt(const bf16 *__restrict__ q, const bf16 *__restrict__ r,
                                     const bf16 *__restrict__ rel_proj,
                                     const bf16 *__restrict__ sink,
                                     const bf16 *__restrict__ gate_attn,
-                                    const bf16 *__restrict__ kv_k, const bf16 *__restrict__ kv_v,
+                                    const void *__restrict__ kv_k_raw, const void *__restrict__ kv_v_raw,
                                     const bf16 *__restrict__ ws_k, const bf16 *__restrict__ ws_v,
                                     bf16 *__restrict__ out, const int *__restrict__ seq_ids,
                                     const int *__restrict__ positions, int T, int nq, int nkv,
                                     int hd, int d_rel, int rel_extent, int window, int ring_cap,
                                     int64_t kv_stride, int rel_transposed) {
     pdl_trigger();
-    pdl_wait_launder(q, r, rel_proj, sink, gate_attn, kv_k, kv_v, ws_k, ws_v, out, seq_ids,
+    pdl_wait_launder(q, r, rel_proj, sink, gate_attn, kv_k_raw, kv_v_raw, ws_k, ws_v, out, seq_ids,
                      positions);
+    const bf16 *__restrict__ kv_k = static_cast<const bf16 *>(kv_k_raw);  // bf16 only
+    const bf16 *__restrict__ kv_v = static_cast<const bf16 *>(kv_v_raw);
 
     const int t = blockIdx.x;
     const int h_q = blockIdx.y;
@@ -2329,7 +2530,14 @@ __global__ void k_attn_prefill_simt(const bf16 *__restrict__ q, const bf16 *__re
 
         float dot = 0.0f;
         j = 0;
-        for (int d = lane; d < hd; d += 32, ++j) dot += q_reg[j] * to_f(kp[d]);
+        if constexpr (FMT == KVQ_FP8) {
+            const uint8_t *krow = static_cast<const uint8_t *>(kv_k_raw) + (int64_t)slot * kv_stride +
+                                  (int64_t)p_k * kvq_row_bytes(KVQ_FP8, nkv, hd);
+            const float rs = *reinterpret_cast<const float *>(krow + kvq_rs_off(KVQ_FP8, nkv, hd) + kv_h * 4);
+            for (int d = lane; d < hd; d += 32, ++j) dot += q_reg[j] * kvq_round(kvq_e4m3(krow[kv_h * hd + d]), rs);
+        } else {
+            for (int d = lane; d < hd; d += 32, ++j) dot += q_reg[j] * to_f(kp[d]);
+        }
         dot = warp_sum(dot);
         float s = dot * scale;
         const int dist = p_q - p_k;
@@ -2353,7 +2561,15 @@ __global__ void k_attn_prefill_simt(const bf16 *__restrict__ q, const bf16 *__re
         const float p = expf(s - m_new);
         l_w = l_w * alpha + p;
         j = 0;
-        for (int d = lane; d < hd; d += 32, ++j) acc[j] = acc[j] * alpha + p * to_f(vp[d]);
+        if constexpr (FMT == KVQ_FP8) {
+            const uint8_t *vrow = static_cast<const uint8_t *>(kv_v_raw) + (int64_t)slot * kv_stride +
+                                  (int64_t)p_k * kvq_row_bytes(KVQ_FP8, nkv, hd);
+            const float rs = *reinterpret_cast<const float *>(vrow + kvq_rs_off(KVQ_FP8, nkv, hd) + kv_h * 4);
+            for (int d = lane; d < hd; d += 32, ++j)
+                acc[j] = acc[j] * alpha + p * kvq_round(kvq_e4m3(vrow[kv_h * hd + d]), rs);
+        } else {
+            for (int d = lane; d < hd; d += 32, ++j) acc[j] = acc[j] * alpha + p * to_f(vp[d]);
+        }
         m_w = m_new;
     }
 
@@ -3014,22 +3230,45 @@ extern "C" int ty_inkling_sconv_dynamic(const void *x, const void *static_w, con
     return 0;
 }
 
+// The KV cache arguments every attention launcher takes: `kv_fmt` (0 bf16, 1 fp8: the
+// Rust KvDtype::code) and `kv_slot_bytes`, the byte stride between slots (used only when
+// ring_cap == 0).  Returns the stride in the kernels' storage unit (bf16 elements, fp8
+// bytes) or -1 when the arguments are refused: an unknown format; fp8 on a ring (SWA
+// never reads a quantised stride), with null cache pointers, with hd not a multiple of
+// 32, or with a slot stride / pointers not 4-byte aligned (the row scale is a float);
+// bf16 with an odd slot stride (it would silently truncate).
+static int64_t kv_stride_units(int kv_fmt, int64_t kv_slot_bytes, int ring_cap, int hd,
+                               const void *kv_k, const void *kv_v) {
+    if (kv_fmt == KVQ_FP8) {
+        if (ring_cap > 0 || kv_k == nullptr || kv_v == nullptr || hd % 32 != 0) return -1;
+        if ((kv_slot_bytes & 3) != 0 || (((uintptr_t)kv_k | (uintptr_t)kv_v) & 3) != 0) return -1;
+        return kv_slot_bytes;
+    }
+    if (kv_fmt != KVQ_BF16) return -1;
+    if (ring_cap == 0 && (kv_slot_bytes & 1) != 0) return -1;
+    return kv_slot_bytes / 2;
+}
+
 extern "C" int ty_inkling_qkvr_prep(void *q, void *k, void *v, void *r, const void *q_scale,
                                     const void *rel_scale, void *kv_k, void *kv_v,
                                     const int *seq_ids, const int *positions, int T, int nq,
-                                    int nkv, int hd, int d_rel, int ring_cap, int64_t kv_stride,
-                                    float qk_clip_thresh, float rel_clip_thresh, int is_global,
-                                    float log_n_floor, float log_alpha, float eps, void *stream) {
+                                    int nkv, int hd, int d_rel, int ring_cap, int kv_fmt,
+                                    int64_t kv_slot_bytes, float qk_clip_thresh,
+                                    float rel_clip_thresh, int is_global, float log_n_floor,
+                                    float log_alpha, float eps, void *stream) {
     if (T <= 0) return 0;
     if (nq <= 0 || nkv <= 0 || hd <= 0 || hd > 256 || d_rel > 256) return -1;
+    const int64_t kv_stride = kv_stride_units(kv_fmt, kv_slot_bytes, ring_cap, hd, kv_k, kv_v);
+    if (kv_stride < 0) return -1;
     const int r_cnt = (r != nullptr && d_rel > 0) ? (T * nq) : 0;
     const int total_warps = T * (nq + 2 * nkv) + r_cnt;
     const int threads = 256;
     const int wpb = threads / 32;
     const int blocks = (total_warps + wpb - 1) / wpb;
-    TY_CHECK(launch_pdl(k_qkvr_prep, dim3(blocks), dim3(threads), 0, (cudaStream_t)stream,
+    TY_CHECK(launch_pdl(kv_fmt == KVQ_FP8 ? k_qkvr_prep<KVQ_FP8> : k_qkvr_prep<KVQ_BF16>,
+                        dim3(blocks), dim3(threads), 0, (cudaStream_t)stream,
                         (bf16 *)q, (bf16 *)k, (bf16 *)v, (bf16 *)r, (const bf16 *)q_scale,
-                        (const bf16 *)rel_scale, (bf16 *)kv_k, (bf16 *)kv_v, seq_ids, positions,
+                        (const bf16 *)rel_scale, kv_k, kv_v, seq_ids, positions,
                         T, nq, nkv, hd, d_rel, ring_cap, kv_stride, qk_clip_thresh,
                         rel_clip_thresh, is_global, log_n_floor, log_alpha, eps));
     return 0;
@@ -3060,15 +3299,19 @@ extern "C" int ty_inkling_attn_decode(const void *q, const void *kv_k, const voi
                                       const void *gate_attn, void *out, const int *seq_ids,
                                       const int *positions, void *workspace, size_t workspace_bytes,
                                       int T, int nq, int nkv, int hd, int rel_extent, int window,
-                                      int ring_cap, int64_t kv_stride, int rel_is_f32,
-                                      int max_splits, void *stream) {
+                                      int ring_cap, int kv_fmt, int64_t kv_slot_bytes,
+                                      int rel_is_f32, int max_splits, void *stream) {
     if (T <= 0) return 0;
     if (nq <= 0 || nkv <= 0 || (nq % nkv) != 0 || hd <= 0 || hd > 256) return -1;
+    const int64_t kv_stride = kv_stride_units(kv_fmt, kv_slot_bytes, ring_cap, hd, kv_k, kv_v);
+    if (kv_stride < 0) return -1;
+    const bool fp8 = kv_fmt == KVQ_FP8;
 
     // grouped path (#52): hd 128, 16-byte aligned rows, up to 4 q heads per kv head
+    // (kv_stride is in elements for bf16, bytes for fp8: 16 bytes either way)
     const int nrep = nq / nkv;
     const bool gqa =
-        (hd == 128) && nrep >= 1 && nrep <= 4 && (ring_cap > 0 || (kv_stride & 7) == 0) &&
+        (hd == 128) && nrep >= 1 && nrep <= 4 && (ring_cap > 0 || (kv_stride & (fp8 ? 15 : 7)) == 0) &&
         (((((uintptr_t)q) | ((uintptr_t)kv_k) | ((uintptr_t)kv_v)) & 15) == 0);
     int g_max = std::min(max_splits, ATTN_DEC_MAX_SPLITS_GQA);
     if (window > 0) g_max = std::min(g_max, (window + ATTN_GQA_SPLIT_KV - 1) / ATTN_GQA_SPLIT_KV);
@@ -3078,16 +3321,15 @@ extern "C" int ty_inkling_attn_decode(const void *q, const void *kv_k, const voi
         if (workspace_bytes < need) return -1;
         auto launch = [&](auto kern) {
             return launch_pdl(kern, dim3(nkv, T, s_max), dim3(ATTN_DEC_THREADS), 0,
-                              (cudaStream_t)stream, (const bf16 *)q, (const bf16 *)kv_k,
-                              (const bf16 *)kv_v, rel_logits, (float *)workspace, seq_ids,
-                              positions, T, nq, nkv, rel_extent, window, ring_cap, kv_stride,
-                              rel_is_f32, s_max);
+                              (cudaStream_t)stream, (const bf16 *)q, kv_k, kv_v, rel_logits,
+                              (float *)workspace, seq_ids, positions, T, nq, nkv, rel_extent,
+                              window, ring_cap, kv_stride, rel_is_f32, s_max);
         };
         switch (nrep) {
-            case 1: TY_CHECK(launch(k_attn_decode_gqa<1>)); break;
-            case 2: TY_CHECK(launch(k_attn_decode_gqa<2>)); break;
-            case 3: TY_CHECK(launch(k_attn_decode_gqa<3>)); break;
-            default: TY_CHECK(launch(k_attn_decode_gqa<4>)); break;
+            case 1: TY_CHECK(fp8 ? launch(k_attn_decode_gqa<1, KVQ_FP8>) : launch(k_attn_decode_gqa<1, KVQ_BF16>)); break;
+            case 2: TY_CHECK(fp8 ? launch(k_attn_decode_gqa<2, KVQ_FP8>) : launch(k_attn_decode_gqa<2, KVQ_BF16>)); break;
+            case 3: TY_CHECK(fp8 ? launch(k_attn_decode_gqa<3, KVQ_FP8>) : launch(k_attn_decode_gqa<3, KVQ_BF16>)); break;
+            default: TY_CHECK(fp8 ? launch(k_attn_decode_gqa<4, KVQ_FP8>) : launch(k_attn_decode_gqa<4, KVQ_BF16>)); break;
         }
         TY_CHECK(launch_pdl(k_attn_decode_gqa_comb, dim3(nq, T), dim3(ATTN_DEC_THREADS), 0,
                             (cudaStream_t)stream, (const float *)workspace, (const bf16 *)sink,
@@ -3110,20 +3352,17 @@ extern "C" int ty_inkling_attn_decode(const void *q, const void *kv_k, const voi
     if (workspace != nullptr && s_max > 1) {
         size_t need = ty_inkling_attn_decode_workspace_bytes(T, nq, hd, s_max);
         if (workspace_bytes < need) return -1;
+        auto launch = [&](auto kern) {
+            return launch_pdl(kern, dim3(nq, T, s_max), dim3(ATTN_DEC_THREADS), 0,
+                              (cudaStream_t)stream, (const bf16 *)q, kv_k, kv_v, rel_logits,
+                              (const bf16 *)sink, (const bf16 *)gate_attn, workspace, seq_ids,
+                              positions, T, nq, nkv, hd, rel_extent, window, ring_cap, kv_stride,
+                              rel_is_f32, s_max);
+        };
         if (hd128_vec) {
-            TY_CHECK(launch_pdl(k_attn_decode<true, 128>, dim3(nq, T, s_max),
-                                dim3(ATTN_DEC_THREADS), 0, (cudaStream_t)stream, (const bf16 *)q,
-                                (const bf16 *)kv_k, (const bf16 *)kv_v, rel_logits,
-                                (const bf16 *)sink, (const bf16 *)gate_attn, workspace, seq_ids,
-                                positions, T, nq, nkv, hd, rel_extent, window, ring_cap,
-                                kv_stride, rel_is_f32, s_max));
+            TY_CHECK(fp8 ? launch(k_attn_decode<true, 128, KVQ_FP8>) : launch(k_attn_decode<true, 128, KVQ_BF16>));
         } else {
-            TY_CHECK(launch_pdl(k_attn_decode<true, 0>, dim3(nq, T, s_max),
-                                dim3(ATTN_DEC_THREADS), 0, (cudaStream_t)stream, (const bf16 *)q,
-                                (const bf16 *)kv_k, (const bf16 *)kv_v, rel_logits,
-                                (const bf16 *)sink, (const bf16 *)gate_attn, workspace, seq_ids,
-                                positions, T, nq, nkv, hd, rel_extent, window, ring_cap,
-                                kv_stride, rel_is_f32, s_max));
+            TY_CHECK(fp8 ? launch(k_attn_decode<true, 0, KVQ_FP8>) : launch(k_attn_decode<true, 0, KVQ_BF16>));
         }
         TY_CHECK(launch_pdl(k_attn_decode_comb, dim3(nq, T), dim3(ATTN_DEC_THREADS), 0,
                             (cudaStream_t)stream, (const float *)workspace, (const bf16 *)sink,
@@ -3132,18 +3371,16 @@ extern "C" int ty_inkling_attn_decode(const void *q, const void *kv_k, const voi
         return 0;
     }
 
+    auto launch1 = [&](auto kern) {
+        return launch_pdl(kern, dim3(nq, T), dim3(ATTN_DEC_THREADS), 0, (cudaStream_t)stream,
+                          (const bf16 *)q, kv_k, kv_v, rel_logits, (const bf16 *)sink,
+                          (const bf16 *)gate_attn, out, seq_ids, positions, T, nq, nkv, hd,
+                          rel_extent, window, ring_cap, kv_stride, rel_is_f32, 1);
+    };
     if (hd128_vec) {
-        TY_CHECK(launch_pdl(k_attn_decode<false, 128>, dim3(nq, T), dim3(ATTN_DEC_THREADS), 0,
-                            (cudaStream_t)stream, (const bf16 *)q, (const bf16 *)kv_k,
-                            (const bf16 *)kv_v, rel_logits, (const bf16 *)sink,
-                            (const bf16 *)gate_attn, out, seq_ids, positions, T, nq, nkv, hd,
-                            rel_extent, window, ring_cap, kv_stride, rel_is_f32, 1));
+        TY_CHECK(fp8 ? launch1(k_attn_decode<false, 128, KVQ_FP8>) : launch1(k_attn_decode<false, 128, KVQ_BF16>));
     } else {
-        TY_CHECK(launch_pdl(k_attn_decode<false, 0>, dim3(nq, T), dim3(ATTN_DEC_THREADS), 0,
-                            (cudaStream_t)stream, (const bf16 *)q, (const bf16 *)kv_k,
-                            (const bf16 *)kv_v, rel_logits, (const bf16 *)sink,
-                            (const bf16 *)gate_attn, out, seq_ids, positions, T, nq, nkv, hd,
-                            rel_extent, window, ring_cap, kv_stride, rel_is_f32, 1));
+        TY_CHECK(fp8 ? launch1(k_attn_decode<false, 0, KVQ_FP8>) : launch1(k_attn_decode<false, 0, KVQ_BF16>));
     }
     return 0;
 }
@@ -3153,43 +3390,46 @@ extern "C" int ty_inkling_attn_prefill(const void *q, const void *r, const void 
                                        const void *kv_v, const void *ws_k, const void *ws_v,
                                        void *out, const int *seq_ids, const int *positions, int T,
                                        int nq, int nkv, int hd, int d_rel, int rel_extent,
-                                       int window, int ring_cap, int64_t kv_stride,
-                                       int rel_transposed, void *stream) {
+                                       int window, int ring_cap, int kv_fmt,
+                                       int64_t kv_slot_bytes, int rel_transposed, void *stream) {
     if (T <= 0) return 0;
     if (nq <= 0 || nkv <= 0 || (nq % nkv) != 0 || hd <= 0 || hd > 256) return -1;
     if (ring_cap > 0 && (ws_k == nullptr || ws_v == nullptr)) return -1;
+    const int64_t kv_stride = kv_stride_units(kv_fmt, kv_slot_bytes, ring_cap, hd, kv_k, kv_v);
+    if (kv_stride < 0) return -1;
+    const bool fp8 = kv_fmt == KVQ_FP8;
 
+    // (kv_stride is in elements for bf16, bytes for fp8: 16 bytes either way)
     const bool aligned16 =
-        (ring_cap > 0 || (kv_stride & 7) == 0) &&
+        (ring_cap > 0 || (kv_stride & (fp8 ? 15 : 7)) == 0) &&
         ((((uintptr_t)q) | ((uintptr_t)gate_attn) | ((uintptr_t)kv_k) | ((uintptr_t)kv_v) |
           ((uintptr_t)ws_k) | ((uintptr_t)ws_v) | ((uintptr_t)out)) &
          15) == 0;
+    auto launch_mma = [&](auto kern) {
+        return launch_pdl(kern, dim3((T + PF_BQ - 1) / PF_BQ, nq), dim3(PF_THREADS), 0,
+                          (cudaStream_t)stream, (const bf16 *)q, (const bf16 *)r,
+                          (const bf16 *)rel_proj, (const bf16 *)sink, (const bf16 *)gate_attn,
+                          kv_k, kv_v, (const bf16 *)ws_k, (const bf16 *)ws_v, (bf16 *)out,
+                          seq_ids, positions, T, nq, nkv, d_rel, rel_extent, window, ring_cap,
+                          kv_stride, rel_transposed);
+    };
     if (aligned16 && hd == 128) {
-        dim3 grid((T + PF_BQ - 1) / PF_BQ, nq);
-        TY_CHECK(launch_pdl(k_attn_prefill_mma<128>, grid, dim3(PF_THREADS), 0,
-                            (cudaStream_t)stream, (const bf16 *)q, (const bf16 *)r,
-                            (const bf16 *)rel_proj, (const bf16 *)sink, (const bf16 *)gate_attn,
-                            (const bf16 *)kv_k, (const bf16 *)kv_v, (const bf16 *)ws_k,
-                            (const bf16 *)ws_v, (bf16 *)out, seq_ids, positions, T, nq, nkv,
-                            d_rel, rel_extent, window, ring_cap, kv_stride, rel_transposed));
+        TY_CHECK(fp8 ? launch_mma(k_attn_prefill_mma<128, KVQ_FP8>) : launch_mma(k_attn_prefill_mma<128, KVQ_BF16>));
         return 0;
     }
     if (aligned16 && hd == 64) {
-        dim3 grid((T + PF_BQ - 1) / PF_BQ, nq);
-        TY_CHECK(launch_pdl(k_attn_prefill_mma<64>, grid, dim3(PF_THREADS), 0,
-                            (cudaStream_t)stream, (const bf16 *)q, (const bf16 *)r,
-                            (const bf16 *)rel_proj, (const bf16 *)sink, (const bf16 *)gate_attn,
-                            (const bf16 *)kv_k, (const bf16 *)kv_v, (const bf16 *)ws_k,
-                            (const bf16 *)ws_v, (bf16 *)out, seq_ids, positions, T, nq, nkv,
-                            d_rel, rel_extent, window, ring_cap, kv_stride, rel_transposed));
+        TY_CHECK(fp8 ? launch_mma(k_attn_prefill_mma<64, KVQ_FP8>) : launch_mma(k_attn_prefill_mma<64, KVQ_BF16>));
         return 0;
     }
-    TY_CHECK(launch_pdl(k_attn_prefill_simt, dim3(T, nq), dim3(ATTN_DEC_THREADS), 0,
-                        (cudaStream_t)stream, (const bf16 *)q, (const bf16 *)r,
-                        (const bf16 *)rel_proj, (const bf16 *)sink, (const bf16 *)gate_attn,
-                        (const bf16 *)kv_k, (const bf16 *)kv_v, (const bf16 *)ws_k,
-                        (const bf16 *)ws_v, (bf16 *)out, seq_ids, positions, T, nq, nkv, hd,
-                        d_rel, rel_extent, window, ring_cap, kv_stride, rel_transposed));
+    auto launch_simt = [&](auto kern) {
+        return launch_pdl(kern, dim3(T, nq), dim3(ATTN_DEC_THREADS), 0, (cudaStream_t)stream,
+                          (const bf16 *)q, (const bf16 *)r, (const bf16 *)rel_proj,
+                          (const bf16 *)sink, (const bf16 *)gate_attn, kv_k, kv_v,
+                          (const bf16 *)ws_k, (const bf16 *)ws_v, (bf16 *)out, seq_ids, positions,
+                          T, nq, nkv, hd, d_rel, rel_extent, window, ring_cap, kv_stride,
+                          rel_transposed);
+    };
+    TY_CHECK(fp8 ? launch_simt(k_attn_prefill_simt<KVQ_FP8>) : launch_simt(k_attn_prefill_simt<KVQ_BF16>));
     return 0;
 }
 

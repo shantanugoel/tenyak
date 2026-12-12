@@ -141,7 +141,9 @@ impl Engine {
     /// (`--kv-cache-dtype`): bf16, or FP8 / NVFP4 quantised on write and
     /// dequantised in the attention kernels (`kernels/tenyak_kvq.cuh`).  The
     /// trunk's and the MTP head's KV rows take it; the pooled indexer keys
-    /// stay bf16.
+    /// stay bf16.  Inkling-2-Mini takes bf16 or FP8 for its global-attention
+    /// KV only (the SWA rings and the DSpark drafter's KV stay bf16) and
+    /// refuses NVFP4.
     pub fn with_kv_options(
         model_dir: &Path,
         max_tokens: usize,
@@ -176,12 +178,8 @@ impl Engine {
         match common_cfg.arch {
             ModelArch::Qwen4Moe => {}
             ModelArch::Inkling2Loop => {
-                if kv_dtype != KvDtype::Bf16 {
-                    return Err(format!(
-                        "Inkling2 only supports bf16 KV cache in v1 (got {})",
-                        kv_dtype.name()
-                    ));
-                }
+                // before the weights are opened (the runner and the plan check it too)
+                crate::runner::inkling2::inkling2_kv_dtype_ok(kv_dtype)?;
             }
         }
 
