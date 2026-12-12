@@ -45,6 +45,7 @@ extern "C" {
     fn ty_host_to_device(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
     fn ty_device_to_host(dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
     fn ty_memset(dst: *mut c_void, value: c_int, bytes: usize) -> c_int;
+    fn ty_memset_async(dst: *mut c_void, value: c_int, bytes: usize, stream: *mut c_void) -> c_int;
 
     fn ty_stream_create(s: *mut *mut c_void) -> c_int;
     fn ty_stream_create_nb(s: *mut *mut c_void) -> c_int;
@@ -810,6 +811,16 @@ pub unsafe fn device_to_host(dst: *mut c_void, src: *const c_void, bytes: usize)
 /// without touching the others.
 pub fn memset(dst: *mut c_void, value: i32, bytes: usize) -> CudaResult<()> {
     let rc = unsafe { ty_memset(dst, value, bytes) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok(())
+}
+
+/// [`memset`] queued on `s` instead of the legacy default stream: use it when the range is
+/// consumed on a non-blocking stream, which does not order against the legacy one.
+pub fn memset_async(dst: *mut c_void, value: i32, bytes: usize, s: &Stream) -> CudaResult<()> {
+    let rc = unsafe { ty_memset_async(dst, value, bytes, s.as_ptr()) };
     if rc != 0 {
         return Err(rc);
     }

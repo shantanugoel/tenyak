@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
 use std::time::Instant;
 
-use crate::{memcpy_async, memset, DeviceBuf, Event, Lt, PinnedBuf, Stream, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
+use crate::{legacy_sync, memcpy_async, memset_async, DeviceBuf, Event, Lt, PinnedBuf, Stream, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
 
 extern "C" {
     fn ty_skinny_gemm_coded(
@@ -300,6 +300,7 @@ impl CodedSet {
 }
 
 pub struct CodedPacker {
+    _drain: DrainOnDrop,
     slab: DeviceBuf,
     layout: SlabLayout,
     items: Vec<PackItem>,
@@ -320,6 +321,18 @@ pub struct CodedPacker {
 }
 
 const STATS_PER_ITEM: usize = 4;
+
+/// Drains the packer's side stream when the packer is dropped.  The stream reads the weights
+/// and writes the slab, the scratch and the pinned mirrors, so it has to be idle before any
+/// of them (or the weights' owner) goes away.  A field of its own, declared first, so the
+/// drain runs before every other field drops and `into_set` can still move the slab out.
+struct DrainOnDrop(*mut c_void);
+
+impl Drop for DrainOnDrop {
+    fn drop(&mut self) {
+        let _ = unsafe { crate::ty_stream_sync(self.0) };
+    }
+}
 
 impl CodedPacker {
     /// Allocate the slab and the scratch, and queue every histogram.  The weights `items[i].w`
@@ -346,12 +359,12 @@ impl CodedPacker {
         }
         let scratch_bytes = (hist_u64 + stats_u64) * 8 + lists * 4;
         let scratch = DeviceBuf::new(scratch_bytes.max(256)).map_err(|e| format!("coded scratch: cuda {e}"))?;
-        memset(scratch.as_ptr(), 0, scratch.bytes()).map_err(|e| format!("coded scratch memset: cuda {e}"))?;
         let down = PinnedBuf::new(scratch_bytes.max(256)).map_err(|e| format!("coded pinned: cuda {e}"))?;
         let up = PinnedBuf::new((lists * 4).max(256)).map_err(|e| format!("coded pinned: cuda {e}"))?;
         let stream = Stream::new_nonblocking().map_err(|e| format!("coded stream: cuda {e}"))?;
         let ev = Event::new().map_err(|e| format!("coded event: cuda {e}"))?;
         let p = Self {
+            _drain: DrainOnDrop(stream.as_ptr()),
             slab,
             layout,
             items,
@@ -368,6 +381,12 @@ impl CodedPacker {
             bases: vec![0; ni],
             report: Vec::new(),
         };
+        // Every access to the slab, the scratch and the weights below runs on the non-blocking
+        // `p.stream`, which does not order against the legacy default stream.  What was queued
+        // there first (a TENYAK_POISON fill of the fresh buffers, the weights' own uploads) has
+        // to be finished by the host before this stream starts; the zeroing goes on the stream.
+        legacy_sync().map_err(|e| format!("coded legacy sync: cuda {e}"))?;
+        memset_async(p.scratch.as_ptr(), 0, p.scratch.bytes(), &p.stream).map_err(|e| format!("coded scratch memset: cuda {e}"))?;
         for (i, it) in p.items.iter().enumerate() {
             let rc = unsafe { ty_codec_hist(it.w, it.n * it.k, p.hist_ptr(i), p.stream.as_ptr()) };
             if rc != 0 {

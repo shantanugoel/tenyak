@@ -376,6 +376,7 @@ int ty_ipc_close(void *p);
 int ty_host_to_device(void *dst, const void *src, size_t bytes);
 int ty_device_to_host(void *dst, const void *src, size_t bytes);
 int ty_memset(void *dst, int value, size_t bytes);
+int ty_memset_async(void *dst, int value, size_t bytes, void *stream);
 int ty_stream_create(void **s);
 int ty_stream_create_nb(void **s);
 int ty_stream_destroy(void *s);

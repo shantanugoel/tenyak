@@ -94,6 +94,9 @@ fn gen_weights(c: &Case, seed: u64) -> Vec<u16> {
 fn upload(s: &Stream, v: &[u16]) -> DeviceBuf {
     let d = DeviceBuf::new(v.len() * 2).expect("alloc");
     d.copy_from_host(v).expect("h2d");
+    // a pageable H2D copy may return before its DMA has landed, and the packer reads `d` on a
+    // non-blocking stream: finish the legacy stream first
+    tenyak_cuda::legacy_sync().expect("legacy sync");
     let _ = s;
     d
 }
