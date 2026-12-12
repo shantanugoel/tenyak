@@ -1345,6 +1345,11 @@ impl Qwen4Runner {
             }
         }
         if !done && self.device_pass(rt, tokens, images, &groups, t, nrows)? {
+            // stopped early (TENYAK_MAX_LAYERS): the weights it did read still get their coded copy, so a
+            // truncated check (decodecheck on 3 layers) exercises the coded kernels too
+            rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
+            rt.store.release_expert_warmer();
+            self.coded.advance(&rt.store);
             return Ok(Vec::new());
         }
         if self.state.paged && !done {

@@ -69,6 +69,8 @@ pub struct CodedState {
     /// forwards that have returned (the pack starts after the first)
     forwards: u64,
     started: Option<Instant>,
+    /// seconds `CodedPacker::start` held the calling thread (the slab allocation and the queueing)
+    blocked_s: f64,
     pub ready_after_s: Option<f64>,
 }
 
@@ -111,7 +113,7 @@ impl CodedState {
             }
         }
         let phase = if plan.is_empty() { Phase::Off } else { Phase::Pending };
-        Self { mode, plan, phase, forwards: 0, started: None, ready_after_s: None }
+        Self { mode, plan, phase, forwards: 0, started: None, blocked_s: 0.0, ready_after_s: None }
     }
 
     /// Device bytes the slab will take, exact from shapes (0 when coding is off).
@@ -235,8 +237,11 @@ impl CodedState {
             let w = store.device_ptr(p.key)?;
             items.push(PackItem { key: p.key, w: w as *const _, n: p.n, k: p.k, ks: p.ks });
         }
-        self.started = Some(Instant::now());
-        CodedPacker::start(items, self.mode == CodedMode::ZeroTrailer)
+        let t0 = Instant::now();
+        self.started = Some(t0);
+        let p = CodedPacker::start(items, self.mode == CodedMode::ZeroTrailer);
+        self.blocked_s = t0.elapsed().as_secs_f64();
+        p
     }
 
     fn finish(&mut self, p: CodedPacker) -> Phase {
@@ -246,10 +251,11 @@ impl CodedState {
         let esc: u64 = set.report.iter().map(|r| r.escapes).sum();
         let weights: u64 = set.report.iter().map(|r| (r.n * r.k) as u64).sum();
         eprintln!(
-            "[coded] {accepted}/{} matrices coded, slab {:.2} GiB, {esc} escapes in {weights} weights, {raw_blocks} raw blocks, packed in {:.0} ms (side stream)",
+            "[coded] {accepted}/{} matrices coded, slab {:.2} GiB, {esc} escapes in {weights} weights, {raw_blocks} raw blocks, packed in {:.0} ms (side stream; the first forward waited {:.0} ms to start it)",
             set.report.len(),
             set.bytes as f64 / (1u64 << 30) as f64,
-            set.seconds * 1e3
+            set.seconds * 1e3,
+            self.blocked_s * 1e3
         );
         for r in set.report.iter().filter(|r| !r.accepted) {
             eprintln!("[coded] kept raw: tensor {} {}x{}: {} escapes, {} raw blocks of {}", r.key, r.n, r.k, r.escapes, r.raw_blocks, r.blocks);
