@@ -213,6 +213,31 @@ route to mostly different experts.
 - Over HTTP (8 chats, 4 slots, `--prefix-cache-gb 4`), later turns take
   157–171 ms against 893 ms without the store.
 
+**Long agent prompts: pool fairness and reply snapshots** (`prefixbench --agent a,b`, BF16
+with MTP, 4 slots, 16 pool segments, EOS masked so replies reach their length). Phase A: four
+conversations of 12k / 16k / 24k / 98k tokens behind a 6k system block (message boundaries every
+4,096), three turns, the long one first to evict; the next turn re-renders the reply cut in half
+(a stop overshoot or a re-tokenised reply), so it resumes from the conversation's prompt end if
+that snapshot survived. Phase B: a 65,536-token prompt generating 1,536 tokens; its next turn is
+sent after 1,024 of them and copies from the busy slot.
+
+| phase A, turns 2-3 | plain LRU | tiered (default) |
+|---|---:|---:|
+| resumed short of the previous prompt's end | 5 of 8 (at the 6k system boundary) | 0 of 8 |
+| cached tokens | 252,720 | 304,832 |
+| TTFT, sum over the 8 turns | 15.27 s | 3.86 s (-75 %) |
+| protected snapshots evicted / system block cached at the end | 3 / yes | 0 / yes |
+
+| phase B, `--prefix-reply-every` | 0 | 64 |
+|---|---:|---:|
+| next turn resumes at | 65,536 (prompt end) | 66,515 (reply; 66,560 sent) |
+| next turn TTFT | 1,177 ms | 924 ms (-21 %) |
+| first turn's solo decode (tokens 1-1,024, mean of 2) | 56.72 tok/s | 56.97 tok/s |
+
+An exact re-render resumes at the live end under both policies (same cached tokens per request,
+TTFT within 3 %). A reply snapshot costs one 61.6 MiB device copy (~0.6 ms by bandwidth, not timed on its
+own against ~18 ms a token here): the decode rate is unchanged within noise.
+
 **Decode next to a long prefill** (BF16 with DFlash2: a 600-token decode while
 a 31k prompt prefills):
 

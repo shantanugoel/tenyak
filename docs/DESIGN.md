@@ -367,8 +367,12 @@ prompt_len - 1, first image row)` over every slot, where LCP is against the
 tokens that slot was fed. An idle slot offers its live end and the snapshots
 it holds; a busy one (prefilling or decoding) only its snapshots: its rows
 below its committed length do not change while it decodes (rollback only
-rewinds rows past it), so they are copied between two of its steps. Image
-and video placeholders end the match (different images share one id).
+rewinds rows past it), so they are copied between two of its steps. A
+decoding request keeps a snapshot of its own live end, every
+`--prefix-reply-every` tokens (the *reply* cache point below), so a next turn
+that arrives while the reply is still generating resumes within that many
+tokens of what the client has seen, instead of at the previous prompt's end.
+Image and video placeholders end the match (different images share one id).
 
 **What a slot loses when another request takes it.**  A slot is the only
 place a conversation's state lives (without a store, §5.8), and a slot that
@@ -414,11 +418,44 @@ first, as a copy into it always did.
   default) apart;
 * `prompt_len - 4` for prompts of 2048+ tokens (its own 4-row call, 50 to
   ~200 ms on a miss), unless a boundary that is a cache point lies within
-  `--prefix-min-split` of it.
+  `--prefix-min-split` of it;
+* a reply snapshot: a request that is still decoding takes a snapshot of its
+  committed length every `--prefix-reply-every` tokens (default 64; 0: off;
+  the library default is 0).  It costs one device-to-device copy of the
+  running state (~0.6 ms by bandwidth; a 65k-token reply decoded at 56.97
+  tok/s with it against 56.72 without, so it is lost in the noise), a slot keeps its
+  newest two (the older one is dropped when a new one is taken, so the pool
+  cost is at most 2 segments per decoding slot whatever the reply length),
+  and none is taken for a request with images or once a placeholder is in
+  its reply (`resume_limit` stops every match there).  It is taken between
+  steps (`Scheduler::flush_sync`), where every decoding sequence's drafter
+  state is settled: a speculative step's rows past the committed length are
+  rolled back and the head fill the last call owed has run, so it holds the
+  state a finished request's live end would.  A slot that is released keeps
+  its replies, which is what a next turn resumes from when a stop string or a
+  cancel left the engine having fed tokens the client never kept.
 
 **Snapshot pool.** One pool for all slots, `--prefix-checkpoints` per slot
-(default 4, so 16 for 4 slots; shown at startup and by `memplan`), least
-recently used (taken or restored) evicted first. A snapshot belongs to its
+(default 4, so 16 for 4 slots; shown at startup and by `memplan`). A full pool
+evicts in tiers, least recently used (taken or restored) first within a tier:
+tier 0 is a snapshot one slot holds (its shallow boundaries and tails, and a
+slot's older reply snapshot), tier 1 a snapshot two or more slots hold (the
+system + tools block every conversation of an agent client copied), tier 2 the
+protected ones, each slot's deepest snapshot and its deepest that is not a
+reply (its prompt end).  Plain LRU was the policy before (`EvictPolicy::Lru`,
+kept for the benches and `prefixcheck`'s control): one 90k-token prompt owes
+~10-13 snapshots in a prefill, all newer than anything the other slots hold,
+so it evicted their prompt ends, and a next turn that does not extend a slot's
+live end exactly (a re-render that tokenises the reply differently, a stop
+string, an edit) then resumed at the shared system block instead
+(`prefixbench --agent`, `docs/bench/qwen4-35b-a3b.md`).  Tier 2 holds at most
+two snapshots per slot, so it is reached only when `--prefix-checkpoints` is
+2 or less.  A pool sized by prompt length was rejected: a segment is a fixed
+61.6 MiB whatever the length, the pool is preallocated and memguarded, and an
+elastic pool would take runtime allocations from the memory the KV budget
+shares, with the same eviction problem at the new size; so was a hard per-slot
+quota (a shared snapshot has several holders, and dropping one frees
+nothing).  A snapshot belongs to its
 *holders*: the slots whose rows `[0, pos)` are the ones it was taken
 against, i.e. the slot that took it and every slot those rows were copied
 to. When a slot is overwritten from `p` on (a request resumes there at `p`;
@@ -462,8 +499,20 @@ still runs (both only with the cache on; a few ms per request). The head's
 row `r - 1` was computed from the token the old sequence had at `r`; if the
 new prompt has another token there, that one head row is stale, which can
 cost draft acceptance, never output (at a message boundary both have
-`<|im_start|>`). The DFlash2 ring is part of a snapshot, so drafts after a
-cut-back or a copy read the right context.
+`<|im_start|>`). After a reply-snapshot hit under MTP with more than one
+draft row, the head rows of the reply span were written from the draft's own
+hidden states rather than rebuilt from the trunk's, so they may differ from a
+cold prefill's (§2, "Rollback"): the same cost, acceptance and not output
+(`prefixcheck` asserts the trunk's rows and tokens bit-identical in every
+speculation mode, and the whole end state (trunk, MTP head and DFlash2 ring
+or DSpark state) after a reply hit for plain decoding, MTP k=1, DFlash2 and
+DSpark; not for MTP k >= 2).  The end-state digest hashes the MTP head's
+indexer tail over its live entries only: `k_qsa_tail_update` writes just the
+first `idx_tail_len` of the `compress_ratio` slots, so the others hold bytes
+from earlier calls that nothing reads, and they differ between a request
+that stepped by 2 over a group edge and a cold one that stepped by 1.
+The DFlash2 ring is part of a snapshot, so drafts after a cut-back or a copy
+read the right context.
 
 ### 5.2 Structured outputs (`crates/tenyak-serve/src/grammar.rs`)
 

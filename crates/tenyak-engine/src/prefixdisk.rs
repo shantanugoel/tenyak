@@ -626,6 +626,7 @@ fn kind_to_u8(k: CachePoint) -> u8 {
         CachePoint::PromptEnd => 1,
         CachePoint::PromptTail => 2,
         CachePoint::Message => 3,
+        CachePoint::Reply => 4,
     }
 }
 
@@ -635,6 +636,7 @@ fn kind_from_u8(v: u8) -> Result<CachePoint, String> {
         1 => Ok(CachePoint::PromptEnd),
         2 => Ok(CachePoint::PromptTail),
         3 => Ok(CachePoint::Message),
+        4 => Ok(CachePoint::Reply),
         other => Err(format!("prefix disk: invalid CachePoint tag {other}")),
     }
 }

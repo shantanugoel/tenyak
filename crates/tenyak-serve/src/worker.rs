@@ -83,6 +83,10 @@ pub struct EngineConfig {
     /// `tenyak_engine::prefix::PrefixConfig`.
     pub prefix_min_split: usize,
     pub prefix_min_spacing: usize,
+    /// `--prefix-reply-every`: a decoding request's live end is snapshotted
+    /// every this many committed tokens (0: never); see
+    /// `tenyak_engine::prefix::PrefixConfig::reply_every`.
+    pub prefix_reply_every: usize,
     /// `--prefix-cache-gb`: the prefix store's RAM arena bytes (cached
     /// prefixes kept beyond the slots); `None`: no RAM arena.
     pub prefix_store: Option<usize>,
@@ -419,6 +423,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
             checkpoints: n,
             min_split: cfg.prefix_min_split,
             min_spacing: cfg.prefix_min_spacing,
+            reply_every: cfg.prefix_reply_every,
             store_bytes: cfg.prefix_store.unwrap_or(0),
             store_dir: cfg.prefix_store_dir.clone(),
             store_disk_bytes: cfg.prefix_store_disk_bytes,
@@ -748,6 +753,9 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
         stats.prefix_misses.store(p.misses, Ordering::Relaxed);
         stats.prefix_copied_tokens.store(p.copied_tokens, Ordering::Relaxed);
         stats.prefix_waits.store(p.waits, Ordering::Relaxed);
+        m.prefix_evictions.store(p.evictions, Ordering::Relaxed);
+        m.prefix_reply_snapshots.store(p.reply_snapshots, Ordering::Relaxed);
+        m.prefix_reply_hits.store(p.reply_hits, Ordering::Relaxed);
         m.prefix_copies.store(p.copies, Ordering::Relaxed);
         m.prefix_discards.store(p.discards, Ordering::Relaxed);
         m.prefix_lost_tokens.store(p.lost_tokens, Ordering::Relaxed);

@@ -63,6 +63,7 @@ history: 0.3 s instead of 13 s).
 | `--prefix-checkpoints N` | 4 | recurrent-state snapshots per slot (~62 MiB each) |
 | `--prefix-min-split N` | 2048 | snapshot a message boundary only N+ tokens past the previous one |
 | `--prefix-min-spacing N` | 8192 | minimum spacing of boundaries in between |
+| `--prefix-reply-every N` | 64 | a request that is still generating takes a snapshot of its live end every N committed tokens (the newest two per slot are kept, taken between steps, never for a request with images), so a next turn that arrives before the reply is done resumes within N tokens of it instead of at the previous prompt's end; 0 turns it off. A snapshot is one 61.6 MiB device copy (decode tok/s measured unchanged within 0.5 %) and takes at most 2 pool segments per decoding slot |
 | `--prefix-cache-gb G` | none | a RAM store of G GiB for prefixes evicted from slots, so more conversations stay warm than there are slots |
 | `--prefix-store-dir DIR` | none | `O_DIRECT` disk spill tier for the prefix store (must be on an `O_DIRECT`-capable filesystem, not `tmpfs`); works with `--prefix-cache-gb G` (L2 write-behind) or `--prefix-cache-gb 0` (disk-only) |
 | `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` |

@@ -820,7 +820,10 @@ impl ModelRunner {
                     parts.push(("head kv", bank.positional(slot, h, true, false)));
                     parts.push(("head pooled keys", bank.positional(slot, h, false, true)));
                 }
-                parts.push(("running", q.prefix_pieces(slot)));
+                parts.push(("running", q.state.pieces(slot)));
+                // the drafter's own: the MTP head's indexer bookkeeping (live tail
+                // entries only) and last row, or the DFlash2 ring
+                parts.extend(q.drafter.digest_parts(slot));
                 parts
             }
             Self::Inkling2(i) => {

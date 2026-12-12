@@ -68,6 +68,7 @@ cargo test  --release -p tenyak-serve
 | `--prefix-checkpoints N` | 4 | recurrent-state snapshots in the pool per slot (one pool of N × `--slots`), 61.6 MiB each; 0 keeps only each slot's live end |
 | `--prefix-min-split N` | 2048 | a chat message boundary is snapshotted only N+ tokens past the previous cache point (each costs a miss ~0.25 s of TTFT) |
 | `--prefix-min-spacing N` | 8192 | message boundaries between the first and the last: only N+ tokens apart |
+| `--prefix-reply-every N` | 64 | a request that is still generating snapshots its live end every N committed tokens (two kept per slot), so a next turn sent before the reply is done resumes near its end instead of at the previous prompt's end; 0 = off |
 | `--prefix-cache-gb G` | off | a prefix store of G GiB, allocated at startup: an idle slot about to lose its cached state is copied there at its actual length, and prompts resume from it too, so more conversations stay warm than there are slots (see "Prefix store") |
 | `--prefix-store-dir DIR` | off | `O_DIRECT` disk spill tier for the prefix store (must live on an `O_DIRECT`-capable filesystem, e.g. NVMe): spills evicted/idle prefixes to disk with zero OS page-cache footprint, survives restarts when model/KV/drafter fingerprint matches (see "Prefix store") |
 | `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` |
@@ -556,7 +557,12 @@ share waits for it to get there, then copies it.
 
 Memory: the KV of a slot is the cache (no extra memory); the snapshots are
 one pool of `--prefix-checkpoints` × `--slots` × 61.6 MiB (+10.3 MiB each
-with DFlash2), the least recently used evicted first, printed at startup.
+with DFlash2), printed at startup.  A full pool evicts a slot's shallow
+snapshots first, then ones several slots share (the system block), and only
+then a slot's deepest (its prompt end): see `docs/DESIGN.md` §5.1.  With
+`--prefix-reply-every` (64) a request that is still generating also keeps a
+snapshot of its live end, the newest two per slot, for a next turn that
+arrives before it is done.
 Each admission logs one line:
 
 ```text
@@ -728,6 +734,8 @@ built for vLLM work unchanged; every sample has a `model_name` label (the
 | `vllm:num_preemptions_total`, `tenyak:kv_cache_evictions_total` | counter | with `--kv-cache-gb`: running requests preempted (queued again, KV recomputed); idle slots whose pages were released |
 | `tenyak:prefix_cache_snapshot_usage_perc` | gauge | prefix-cache snapshots held over `slots × --prefix-checkpoints` (0..1) |
 | `tenyak:prefix_cache_copies_total` | counter | prefix-cache hits whose state was copied from another slot (requests; their tokens are in `vllm:prefix_cache_hits_total`) |
+| `tenyak:prefix_cache_evictions_total` | counter | snapshots evicted from a full pool to make room for another (`/health` `prefix_cache.evictions`) |
+| `tenyak:prefix_cache_reply_snapshots_total`, `tenyak:prefix_cache_reply_hits_total` | counter | reply snapshots taken (`--prefix-reply-every`), and hits (requests) that resumed from one |
 | `tenyak:prefix_cache_discards_total`, `tenyak:prefix_cache_lost_tokens_total` | counter | admissions (and pooled-KV evictions) that discarded cached state a slot held for a shallower resume or a miss, which no prefix store kept, and the tokens that went with them |
 | `tenyak:prefix_store_hits_total`, `tenyak:prefix_store_hit_tokens_total` | counter | with `--prefix-cache-gb` / `--prefix-store-dir`: hits resumed from the prefix store (RAM + disk, requests), and their tokens (included in `vllm:prefix_cache_hits_total`) |
 | `tenyak:prefix_store_saves_total`, `tenyak:prefix_store_evictions_total` | counter | slots copied into the prefix store; RAM arena entries evicted to make room |

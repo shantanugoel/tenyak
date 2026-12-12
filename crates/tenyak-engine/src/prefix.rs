@@ -34,7 +34,9 @@
 //! and the snapshots it holds; a busy one only its snapshots: its rows below
 //! its committed length do not change while it decodes (speculative rollback
 //! only rewinds rows past it), so they can be copied between two of its
-//! steps.  At least one prompt token is always fed, so the request gets its
+//! steps.  A decoding request keeps snapshots of its own live end
+//! ([`CachePoint::Reply`]), so a next turn that arrives while it is still
+//! generating resumes near the end of what it has generated so far.  At least one prompt token is always fed, so the request gets its
 //! first logits from a forward as usual.  An image or video placeholder ends
 //! the match: different images share one placeholder id.
 //!
@@ -59,12 +61,31 @@
 //!   resume point: a hit there then saves more than the split cost;
 //! * `prompt_len - 4` for prompts of at least [`TAIL_MIN_PROMPT`] tokens: the
 //!   last 4 prompt rows go in their own call (50-200 ms on a miss).  This is
-//!   what a regenerated message reuses when no boundary is near the end.
+//!   what a regenerated message reuses when no boundary is near the end;
+//! * with [`PrefixConfig::reply_every`] `K` > 0, a decoding request's
+//!   committed length every `K` tokens (a *reply* snapshot).  It is owed by
+//!   `Scheduler::flush_sync`, between steps, where every decoding sequence's
+//!   drafter state is settled (rolled back and head-synced), so it holds what
+//!   a finished request's live end would.  A slot keeps its newest
+//!   [`REPLY_KEEP`] (the older ones are dropped when it takes a new one), so
+//!   it costs at most 2 pool segments per decoding slot whatever the reply
+//!   length.  None is taken for a request with images, or once its reply
+//!   holds a vision placeholder (nothing past one can ever match).  A released
+//!   slot keeps its replies: what a next turn resumes from when a stop
+//!   string or a cancel left the engine having fed tokens the client never
+//!   kept.
 //!
 //! # The snapshot pool
 //!
-//! One pool of `checkpoints * slots` snapshots for all slots, the least
-//! recently used evicted first.  A snapshot belongs to the slots whose rows
+//! One pool of `checkpoints * slots` snapshots for all slots.  A full pool
+//! evicts by [`EvictPolicy::Fair`]: tier 2 (last) a slot's deepest snapshot
+//! and its deepest that is not a reply, tier 1 one that two or more slots hold
+//! (the system block every conversation of an agent client copied), tier 0 the
+//! rest, least recently used first within a tier.  One long prompt owes
+//! ~10-13 snapshots in a prefill, all newer than any other slot's, and plain
+//! LRU ([`EvictPolicy::Lru`]) spent them on the other slots' prompt ends, which
+//! is what a next turn resumes from when it does not extend the live end
+//! exactly (issue #59).  A snapshot belongs to the slots whose rows
 //! `[0, pos)` it was taken against (its *holders*): the slot that took it,
 //! and every slot those rows were copied to.  It is usable only through a
 //! holder.  When a slot is overwritten from position `p` on (a request
@@ -128,6 +149,12 @@ pub const MIN_SPACING: usize = 8192;
 /// at ~6.5k tokens/s a hit then saves more than the ~0.25 s split costs a
 /// miss (`docs/bench/qwen4-35b-a3b.md`).
 pub const MIN_SPLIT: usize = 2048;
+/// `tenyak-serve`'s default for [`PrefixConfig::reply_every`] (the library's
+/// is 0: off).
+pub const REPLY_EVERY: usize = 64;
+/// Reply snapshots a slot keeps: when it takes a new one it drops its holding
+/// of all but the newest `REPLY_KEEP - 1` older ones.
+pub const REPLY_KEEP: usize = 2;
 
 /// Prefix-cache settings.
 #[derive(Clone, Debug)]
@@ -159,6 +186,12 @@ pub struct PrefixConfig {
     /// Time-to-live in seconds for disk entries (`--prefix-store-ttl`, default
     /// 7 days; 0 disables expiry).
     pub store_ttl_secs: u64,
+    /// A decoding request takes a snapshot of its live end (a *reply*
+    /// snapshot) every this many committed tokens, so a next turn that
+    /// arrives while the reply is still generating resumes near its end
+    /// instead of at the end of the prompt (`--prefix-reply-every`; 0: off,
+    /// the library's default; `tenyak-serve` passes [`REPLY_EVERY`]).
+    pub reply_every: usize,
 }
 
 impl Default for PrefixConfig {
@@ -173,6 +206,7 @@ impl Default for PrefixConfig {
             store_dir: None,
             store_disk_bytes: 0,
             store_ttl_secs: DEFAULT_TTL_SECS,
+            reply_every: 0,
         }
     }
 }
@@ -188,6 +222,9 @@ pub enum CachePoint {
     PromptEnd,
     /// A message boundary the chat encoder passed.
     Message,
+    /// A decoding request's committed length, every
+    /// [`PrefixConfig::reply_every`] tokens (see the module docs).
+    Reply,
 }
 
 impl CachePoint {
@@ -197,6 +234,7 @@ impl CachePoint {
             CachePoint::PromptTail => "prompt tail",
             CachePoint::PromptEnd => "prompt end",
             CachePoint::Message => "message boundary",
+            CachePoint::Reply => "reply",
         }
     }
 }
@@ -334,6 +372,17 @@ pub struct PrefixStats {
     /// (included in `hits` / `cached_tokens`).
     pub store_hits: u64,
     pub store_tokens: u64,
+    /// Pool segments reclaimed by evicting a snapshot (the pool was full),
+    /// and the sum of their positions (how deep the evicted reuse was).
+    pub evictions: u64,
+    pub evicted_depth: u64,
+    /// Evictions that had to take a protected snapshot (a slot's deepest
+    /// one: the pool is too small for the floor, or the policy is `Lru`).
+    pub evicted_protected: u64,
+    /// Reply snapshots taken, and hits that resumed from one (included in
+    /// `hits`).
+    pub reply_snapshots: u64,
+    pub reply_hits: u64,
 }
 
 /// One saved state.
@@ -379,6 +428,9 @@ struct Entry {
     /// `(entry, r)`: the rows `[0, r)` were restored from that prefix-store
     /// entry and not overwritten since.
     origin: Option<(u64, usize)>,
+    /// The position of the current owner's last reply snapshot (0: none);
+    /// `usize::MAX`: no more are owed for it (see [`PrefixCache::reply_stop`]).
+    reply_at: usize,
 }
 
 /// A snapshot a call made due, taken once the head has been synced.
@@ -408,6 +460,23 @@ pub struct EntryInfo {
     /// Ends of the prefill calls of the requests that built `tokens`
     /// (with [`PrefixCache::set_record`]).
     pub calls: Vec<usize>,
+}
+
+/// Which snapshot a full pool evicts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EvictPolicy {
+    /// Tiered: a snapshot that is some slot's deepest one (or its deepest
+    /// that is not a reply) goes last, then one several slots share, then
+    /// the rest; least recently used first within a tier.  One long prompt
+    /// owes ~10-13 snapshots in a row, all newer than anything the other
+    /// slots hold, and plain LRU would spend them on those slots' deepest
+    /// state.
+    #[default]
+    Fair,
+    /// The least recently used snapshot, whatever it is (the behaviour
+    /// before the tiers; for the bench's "before" arm and the negative
+    /// control of `prefixcheck`).
+    Lru,
 }
 
 /// Where a resume point is.
@@ -442,6 +511,7 @@ pub struct PrefixCache {
     record_calls: bool,
     log: bool,
     prefer_busy: bool,
+    policy: EvictPolicy,
 }
 
 /// Verification only (`schedcheck --invariants`): break exactly one
@@ -519,6 +589,42 @@ pub(crate) fn best_resume(
         }
     }
     (lcp, best)
+}
+
+/// The snapshot to evict from a full pool, and whether it was protected (a
+/// slot's deepest, or its deepest that is not a reply: tier 2).
+/// `snaps[i] = (pos, is_reply, stamp, holders)`.  `Lru` takes the least
+/// recently used one (the first of equals); `Fair` takes the lowest
+/// `(tier, stamp, index)` with tier 0 = one slot's, 1 = shared by 2 or more
+/// slots, 2 = protected.  Tier 2 holds at most two snapshots per slot, so it
+/// is reached only when the pool is that small.
+pub(crate) fn evict_victim(policy: EvictPolicy, snaps: &[(usize, bool, u64, &[bool])]) -> Option<(usize, bool)> {
+    let slots = snaps.iter().map(|s| s.3.len()).max().unwrap_or(0);
+    let mut protected = vec![false; snaps.len()];
+    for s in 0..slots {
+        let held = |i: usize| snaps[i].3.get(s).copied().unwrap_or(false);
+        // (positions of one slot's snapshots are distinct)
+        if let Some(i) = (0..snaps.len()).filter(|&i| held(i)).max_by_key(|&i| snaps[i].0) {
+            protected[i] = true;
+        }
+        if let Some(i) = (0..snaps.len()).filter(|&i| held(i) && !snaps[i].1).max_by_key(|&i| snaps[i].0) {
+            protected[i] = true;
+        }
+    }
+    let tier = |i: usize| -> u8 {
+        if protected[i] {
+            2
+        } else if snaps[i].3.iter().filter(|&&h| h).count() >= 2 {
+            1
+        } else {
+            0
+        }
+    };
+    let i = match policy {
+        EvictPolicy::Lru => (0..snaps.len()).min_by_key(|&i| snaps[i].2)?,
+        EvictPolicy::Fair => (0..snaps.len()).min_by_key(|&i| (tier(i), snaps[i].2, i))?,
+    };
+    Some((i, tier(i) == 2))
 }
 
 /// The cache points of a prompt of `n` tokens resumed at `cached`, given the
@@ -644,6 +750,7 @@ impl PrefixCache {
             record_calls: false,
             log: false,
             prefer_busy: false,
+            policy: EvictPolicy::default(),
             store,
         })
     }
@@ -724,6 +831,11 @@ impl PrefixCache {
     /// bits).
     pub fn set_prefer_busy(&mut self, on: bool) {
         self.prefer_busy = on;
+    }
+    /// Which snapshot a full pool evicts (see [`EvictPolicy`]; `Fair` by
+    /// default).  Not part of [`PrefixConfig`]: the server does not expose it.
+    pub fn set_evict_policy(&mut self, p: EvictPolicy) {
+        self.policy = p;
     }
     /// Verification: keep every admission (see
     /// [`crate::Scheduler::take_admissions`]) and the end of every prefill
@@ -1038,6 +1150,9 @@ impl PrefixCache {
         self.begin(slot, id, r);
         self.stats.hits += 1;
         self.stats.cached_tokens += r as u64;
+        if source == CachePoint::Reply {
+            self.stats.reply_hits += 1;
+        }
         Ok(Admission {
             slot,
             prompt_len: prompt.len(),
@@ -1268,6 +1383,7 @@ impl PrefixCache {
         e.head_next = None;
         e.last_used = clock;
         e.tainted = false;
+        e.reply_at = 0;
     }
 
     /// Copy snapshot `i` into `slot` and set the host state to its position.
@@ -1294,6 +1410,27 @@ impl PrefixCache {
         Ok(())
     }
 
+    /// Whether request `id` in `slot`, decoding at committed length `pos` of
+    /// a prompt of `prompt_len`, is due a reply snapshot: `Some(from)`, the
+    /// start of the reply span no snapshot covers yet.
+    pub(crate) fn reply_due(&self, slot: usize, id: u64, pos: usize, prompt_len: usize) -> Option<usize> {
+        let e = self.entries.get(slot)?;
+        let from = prompt_len.max(e.reply_at);
+        (self.cfg.reply_every > 0
+            && !self.bufs.is_empty()
+            && e.owner == id
+            && e.busy
+            && !e.tainted
+            && pos >= from.saturating_add(self.cfg.reply_every))
+        .then_some(from)
+    }
+
+    /// No more reply snapshots for the current owner of `slot` (its reply
+    /// holds a vision placeholder, which ends every match).
+    pub(crate) fn reply_stop(&mut self, slot: usize) {
+        self.entries[slot].reply_at = usize::MAX;
+    }
+
     /// A call made a snapshot due (see [`Owed`]).
     pub(crate) fn owe(&mut self, o: Owed) {
         if !self.bufs.is_empty() {
@@ -1309,8 +1446,13 @@ impl PrefixCache {
             if e.owner != o.id || e.tainted || engine.seq_len(o.slot) != o.pos {
                 continue;
             }
+            let (slot, kind) = (o.slot, o.kind);
             if let Err(err) = self.save(engine, o) {
                 eprintln!("[tenyak] prefix cache: snapshot failed ({err}); the slot starts cold next time");
+                if kind == CachePoint::Reply {
+                    // no retry on every step
+                    self.entries[slot].reply_at = usize::MAX;
+                }
             }
         }
     }
@@ -1324,12 +1466,32 @@ impl PrefixCache {
                 s.holders[o.slot] = false;
             }
         }
+        if o.kind == CachePoint::Reply {
+            // rolling: the slot keeps its newest `REPLY_KEEP - 1` replies
+            // (every one it holds, copied ones too: only its own holding is
+            // dropped, so a snapshot another slot holds is never freed)
+            let mut mine: Vec<(usize, usize)> = (0..self.snaps.len())
+                .filter(|&i| self.snaps[i].kind == CachePoint::Reply && self.snaps[i].holders[o.slot])
+                .map(|i| (self.snaps[i].pos, i))
+                .collect();
+            mine.sort_unstable();
+            let n = mine.len().saturating_sub(REPLY_KEEP - 1);
+            for &(_, i) in &mine[..n] {
+                self.snaps[i].holders[o.slot] = false;
+            }
+        }
         self.unhold(o.slot, usize::MAX);
         let seg = match self.free.pop() {
             Some(g) => g,
             None => {
-                let i = (0..self.snaps.len()).min_by_key(|&i| self.snaps[i].stamp).ok_or("an empty pool")?;
-                self.snaps.swap_remove(i).seg
+                let view: Vec<(usize, bool, u64, &[bool])> =
+                    self.snaps.iter().map(|s| (s.pos, s.kind == CachePoint::Reply, s.stamp, s.holders.as_slice())).collect();
+                let (i, protected) = evict_victim(self.policy, &view).ok_or("an empty pool")?;
+                let gone = self.snaps.swap_remove(i);
+                self.stats.evictions += 1;
+                self.stats.evicted_depth += gone.pos as u64;
+                self.stats.evicted_protected += u64::from(protected);
+                gone.seg
             }
         };
         if let Err(e) = engine.prefix_save_opt(o.slot, self.bufs[seg].as_ref(), 0) {
@@ -1361,6 +1523,10 @@ impl PrefixCache {
         e.tokens = o.tokens;
         if self.record_calls {
             e.calls = o.calls;
+        }
+        if o.kind == CachePoint::Reply {
+            e.reply_at = o.pos;
+            self.stats.reply_snapshots += 1;
         }
         self.stats.snapshots += 1;
         Ok(())
@@ -1462,6 +1628,7 @@ impl PrefixCache {
         e.busy = false;
         e.owner = u64::MAX;
         e.head_next = None;
+        e.reply_at = 0;
     }
 
     /// The slots whose rows `prompt`'s best resume point needs (the slot of
@@ -1492,6 +1659,7 @@ impl PrefixCache {
             e.valid = false;
             e.tokens.clear();
             e.head_next = None;
+            e.reply_at = 0;
         }
         for s in self.snaps.drain(..) {
             self.free.push(s.seg);
@@ -2193,8 +2361,8 @@ impl Engine {
 
     pub fn slot_digest(&self, slot: usize) -> Result<Vec<(&'static str, u64)>, String> {
         let len = self.seq_len(slot);
-        let parts = self.runner.prefix_digest_parts(slot, len);
         self.rt.stream.sync().map_err(|e| format!("slot_digest: sync: cuda {e}"))?;
+        let parts = self.runner.prefix_digest_parts(slot, len);
         let mut out = Vec::new();
         let mut host: Vec<u8> = Vec::new();
         for (name, ranges) in parts {
@@ -2304,5 +2472,157 @@ mod tests {
         // no pool: no cache points
         let off = PrefixConfig { checkpoints: 0, ..cfg };
         assert!(plan_cache_points(&off, 9000, 0, 9000, &[5000]).is_empty());
+    }
+
+    // ---- the eviction policy (host side only) ----
+
+    /// One snapshot of the model pool: `(pos, is_reply, stamp, holders)`.
+    type Sn = (usize, bool, u64, Vec<bool>);
+
+    fn held(slots: usize, by: &[usize]) -> Vec<bool> {
+        (0..slots).map(|s| by.contains(&s)).collect()
+    }
+
+    fn victim(policy: EvictPolicy, pool: &[Sn]) -> Option<(usize, bool)> {
+        let view: Vec<(usize, bool, u64, &[bool])> = pool.iter().map(|s| (s.0, s.1, s.2, s.3.as_slice())).collect();
+        evict_victim(policy, &view)
+    }
+
+    /// Evict `n` snapshots one after the other, as `n` saves to a full pool do
+    /// (each save then adds its own, so the evictions are of what was there
+    /// first); returns `(pos, stamp)` of each victim and how many were protected.
+    fn evict_n(policy: EvictPolicy, mut pool: Vec<Sn>, n: usize) -> (Vec<(usize, u64)>, usize) {
+        let (mut out, mut prot) = (Vec::new(), 0);
+        for _ in 0..n {
+            let (i, p) = victim(policy, &pool).expect("a victim");
+            let s = pool.swap_remove(i);
+            out.push((s.0, s.2));
+            prot += usize::from(p);
+        }
+        (out, prot)
+    }
+
+    #[test]
+    fn lru_is_the_least_recently_used_snapshot() {
+        // random pools: always the first minimum of the stamps, never a
+        // different one because of what is protected
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..200 {
+            let n = 1 + (next() % 12) as usize;
+            let pool: Vec<Sn> = (0..n)
+                .map(|_| {
+                    let by: Vec<usize> = (0..4).filter(|_| next() % 3 == 0).collect();
+                    ((next() % 1000) as usize + 1, next() % 5 == 0, next() % 6, held(4, &by))
+                })
+                .collect();
+            let want = (0..n).min_by_key(|&i| pool[i].2).unwrap();
+            assert_eq!(victim(EvictPolicy::Lru, &pool).unwrap().0, want);
+        }
+        assert_eq!(victim(EvictPolicy::Lru, &[]), None);
+        assert_eq!(victim(EvictPolicy::Fair, &[]), None);
+    }
+
+    /// 3 slots hold [shared sys, boundary, end]; the 4th (a long prompt) holds
+    /// sys and `own` snapshots of its own, all newer.  Stamps: sys `sys_stamp`.
+    fn long_prompt_pool(sys_stamp: u64, own: usize) -> Vec<Sn> {
+        let mut v: Vec<Sn> = vec![(6000, false, sys_stamp, held(4, &[0, 1, 2, 3]))];
+        for s in 0..3usize {
+            v.push((10_000 + s, false, 3 + 2 * s as u64, held(4, &[s])));
+            v.push((12_000 + s, false, 4 + 2 * s as u64, held(4, &[s])));
+        }
+        for k in 0..own {
+            v.push((14_000 + 2000 * k, false, 21 + k as u64, held(4, &[3])));
+        }
+        v
+    }
+
+    #[test]
+    fn a_long_prompt_does_not_evict_the_other_slots_deepest() {
+        // slot 3's save wave: its own boundaries are the newest; under Fair
+        // the three shallow boundaries go, then slot 3's own oldest ones,
+        // and no slot loses its deepest snapshot or the shared one
+        let (gone, prot) = evict_n(EvictPolicy::Fair, long_prompt_pool(20, 10), 8);
+        assert_eq!(prot, 0);
+        let deepest = [12_000usize, 12_001, 12_002];
+        let sys = 6000usize;
+        for (pos, _) in &gone {
+            assert!(!deepest.contains(pos) && *pos != sys, "evicted {pos}");
+        }
+        // the first three are the shallow boundaries (oldest of tier 0)
+        let first: Vec<usize> = gone[..3].iter().map(|g| g.0).collect();
+        assert_eq!(first, vec![10_000, 10_001, 10_002]);
+        // and the next ones are slot 3's own, oldest first (its deepest is protected)
+        assert_eq!(gone[3].0, 14_000);
+        // under Lru the three prompt ends go first
+        let (gone, prot) = evict_n(EvictPolicy::Lru, long_prompt_pool(20, 10), 6);
+        assert_eq!(prot, 3, "Lru evicted {:?}", gone);
+    }
+
+    #[test]
+    fn a_shared_snapshot_outlives_a_long_prompts_newer_private_ones() {
+        // the system block, restamped by slot 3's admission after the others'
+        // snapshots were taken, is still older than slot 3's own ones
+        let pool = long_prompt_pool(20, 10);
+        let (gone, prot) = evict_n(EvictPolicy::Fair, pool.clone(), 3 + 9);
+        assert_eq!(prot, 0);
+        assert!(gone.iter().all(|g| g.0 != 6000), "the shared snapshot was evicted: {gone:?}");
+        // the order: 3 shallow, then slot 3's own 9 older ones
+        assert_eq!(gone.iter().filter(|g| g.0 >= 14_000).count(), 9);
+        // under Lru the shared one goes before slot 3's own oldest
+        let (gone, _) = evict_n(EvictPolicy::Lru, pool, 7);
+        assert_eq!(gone.last().unwrap().0, 6000, "{gone:?}");
+    }
+
+    #[test]
+    fn when_every_snapshot_is_protected_it_falls_back_to_the_oldest() {
+        // checkpoints = 1: one snapshot per slot, each its slot's deepest
+        let pool: Vec<Sn> = (0..4).map(|s| (100 + s, false, 10 - s as u64, held(4, &[s]))).collect();
+        let (i, protected) = victim(EvictPolicy::Fair, &pool).unwrap();
+        assert_eq!((i, protected), (3, true));
+        assert_eq!(victim(EvictPolicy::Lru, &pool).unwrap(), (3, true));
+    }
+
+    #[test]
+    fn a_slot_with_a_reply_protects_it_and_its_prompt_end() {
+        // slot 0: end@80, reply@90, reply@100; slot 1: end@50
+        let pool: Vec<Sn> = vec![
+            (80, false, 1, held(2, &[0])),
+            (90, true, 2, held(2, &[0])),
+            (100, true, 3, held(2, &[0])),
+            (50, false, 4, held(2, &[1])),
+        ];
+        // the older reply is the only unprotected one, though it is not the oldest
+        assert_eq!(victim(EvictPolicy::Fair, &pool).unwrap(), (1, false));
+        // without it: everything is protected, the oldest goes and is flagged
+        let two: Vec<Sn> = vec![pool[0].clone(), pool[2].clone(), pool[3].clone()];
+        assert_eq!(victim(EvictPolicy::Fair, &two).unwrap(), (0, true));
+    }
+
+    #[test]
+    fn a_shared_snapshot_that_is_one_slots_deepest_is_protected() {
+        // sys@6000 is held by slots 0 and 1 and is slot 1's deepest; slot 0
+        // also holds b@9000 (its deepest) and c@7000 (private, newer)
+        let pool: Vec<Sn> = vec![
+            (6000, false, 1, held(2, &[0, 1])),
+            (9000, false, 2, held(2, &[0])),
+            (7000, false, 3, held(2, &[0])),
+        ];
+        assert_eq!(victim(EvictPolicy::Fair, &pool).unwrap(), (2, false));
+        // tier 1 (shared, not anyone's deepest) goes after tier 0 but before tier 2
+        let pool: Vec<Sn> = vec![
+            (6000, false, 1, held(3, &[0, 1])),
+            (9000, false, 2, held(3, &[0])),
+            (8000, false, 3, held(3, &[1])),
+            (7000, false, 4, held(3, &[2])),
+            (7500, false, 5, held(3, &[2])),
+        ];
+        let (gone, prot) = evict_n(EvictPolicy::Fair, pool, 2);
+        assert_eq!((gone[0].0, gone[1].0, prot), (7000, 6000, 0));
     }
 }

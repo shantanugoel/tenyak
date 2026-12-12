@@ -197,6 +197,29 @@ impl MtpHead {
         ]
     }
 
+    /// The head's per-slot state for a digest (`Engine::slot_digest`), piece by
+    /// piece, with the indexer tail cut to its live entries `0..idx_tail_len`.
+    /// `k_qsa_tail_update` writes only those, so the slots past them hold
+    /// whatever an earlier call left (dead bytes nothing reads, and which differ
+    /// between runs that reached the same length in different steps).  The
+    /// caller has synced the stream.
+    pub(crate) fn digest_parts(&self, slot: usize) -> Vec<(&'static str, Vec<(*mut c_void, usize)>)> {
+        let p = self.prefix_pieces(slot);
+        let l = self.snap_layout;
+        let ratio = l[1] / 4;
+        let mut len = 0i32;
+        let rc = unsafe { tenyak_cuda::device_to_host(&mut len as *mut i32 as *mut c_void, p[2].0 as *const c_void, 4) };
+        // (a failed read hashes the whole tail: the digest then differs loudly)
+        let live = if rc == 0 { (len.max(0) as usize).min(ratio) } else { ratio };
+        let entry = l[0] / ratio;
+        vec![
+            ("head tail (live)", if live > 0 { vec![(p[0].0, live * entry)] } else { Vec::new() }),
+            ("head tail pos (live)", if live > 0 { vec![(p[1].0, live * 4)] } else { Vec::new() }),
+            ("head tail len, groups, kv_len", vec![p[2], p[3], p[4]]),
+            ("head last row", vec![p[5], p[6]]),
+        ]
+    }
+
     /// The head's QSA state for one slot.
     pub fn slot_state(&self, slot: usize) -> QsaState {
         self.state.qsa_state_slot(0, slot)

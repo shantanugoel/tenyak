@@ -391,6 +391,9 @@ impl Api {
                 "copies": m.prefix_copies.load(Ordering::Relaxed),
                 "copied_tokens": s.prefix_copied_tokens.load(Ordering::Relaxed),
                 "waits": s.prefix_waits.load(Ordering::Relaxed),
+                "evictions": m.prefix_evictions.load(Ordering::Relaxed),
+                "reply_snapshots": m.prefix_reply_snapshots.load(Ordering::Relaxed),
+                "reply_hits": m.prefix_reply_hits.load(Ordering::Relaxed),
                 // cached tokens a slot held that were discarded for a
                 // shallower resume (or a miss) and not kept by the store
                 "discards": m.prefix_discards.load(Ordering::Relaxed),

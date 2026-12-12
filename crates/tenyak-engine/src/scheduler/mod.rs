@@ -846,6 +846,12 @@ impl Scheduler {
                     }
                     let first_image = tokens.iter().position(|&t| self.engine.is_vision_placeholder(t)).unwrap_or(tokens.len());
                     cuts.extend(pc.cache_points(&tokens, a.cached, first_image, &p.cache_points).into_iter().map(|(c, k)| (c, Some(k))));
+                    // a placeholder in the prompt ends every match (`resume_limit`),
+                    // so nothing past it can be hit: no reply snapshot is owed
+                    // (a text-only prompt can hold a literal `<|image_pad|>` id)
+                    if first_image < tokens.len() {
+                        pc.reply_stop(a.slot);
+                    }
                     let (slot, r) = (a.slot, a.cached);
                     if pc.recording() {
                         calls = a.splits.clone();
@@ -1366,6 +1372,30 @@ impl Scheduler {
             }
         }
         if let Some(pc) = self.prefix.as_mut() {
+            // A decoding slot's live end, every `reply_every` committed tokens,
+            // so a next turn that arrives while this reply is still generating
+            // resumes near its end.  Here every decoding sequence is between
+            // forwards, with its drafter state settled: a step's rows past
+            // the committed length are rolled back, and the head fill the last
+            // call owed has just run.  So a sequence whose cache length is
+            // its committed one is at a boundary a finished request's live
+            // end would be at, with the same bits.
+            for seq in self.live.iter().filter(|s| s.via_cache && !s.finished && !s.is_prefilling() && !s.has_images && !s.generated.is_empty()) {
+                let pos = self.engine.seq_len(seq.slot);
+                if pos != seq.fed.len() {
+                    continue;
+                }
+                let Some(from) = pc.reply_due(seq.slot, seq.id, pos, seq.prompt_len) else { continue };
+                // a placeholder ends every match (`resume_limit`): nothing
+                // past one can be hit, so no snapshot is owed past one
+                if seq.fed[from.min(pos)..pos].iter().any(|&t| self.engine.is_vision_placeholder(t)) {
+                    pc.reply_stop(seq.slot);
+                    continue;
+                }
+                let head_next = if seq.head_synced { seq.generated.last().copied() } else { None };
+                let calls = if pc.recording() { seq.calls.clone() } else { Vec::new() };
+                pc.owe(Owed { slot: seq.slot, id: seq.id, pos, kind: CachePoint::Reply, head_next, tokens: seq.fed.clone(), calls, also: Vec::new() });
+            }
             pc.take_owed(&self.engine);
         }
         if !self.groups.is_empty() {
