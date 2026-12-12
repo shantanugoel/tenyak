@@ -666,6 +666,11 @@ the stored bytes, so speculation is token-identical to plain decoding under
 each format, but output differs from a bf16-KV server's.  `/health` reports
 the format as `kv_cache.dtype`.  `memplan --kv-cache-dtype T` plans it.
 
+Inkling-2-Mini accepts `bf16` and `fp8` (it refuses `nvfp4`).  `fp8` quantises
+the 8 global-attention visits' K and V (1,056 B a row of 8 heads × 128 instead
+of 2,048: 16.5 KiB a token instead of 32); the 40 sliding-window visits' rings
+and the DSpark drafter's KV stay bf16.  See `docs/bench/inkling-2-mini.md`.
+
 ### Timings and metrics
 
 **Per request.** Non-streamed responses carry `usage` and `timings`.  A

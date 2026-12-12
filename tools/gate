@@ -73,7 +73,10 @@ Stages
   inkling  Inkling-2-Mini (models/inkling-2-mini; part of the default run when it
            is present): multibench 1 and 4 streams, DSpark output == plain and
            plain == its saved reference (bench/ref/inkling_multi-*), prompts
-           tokenized with Inkling's own tokenizer (tenyak_engine::benchprompt)
+           tokenized with Inkling's own tokenizer (tenyak_engine::benchprompt);
+           --kv-cache-dtype fp8 (issue #62): NLL, KLD and the decoded tail against
+           bf16 KV next to bf16's own chunk-size floor (essay), and DSpark == plain
+           under fp8 KV
            A metric outside its tolerance is re-measured A/B against the base
            build (--base, default: the commit the baseline was recorded at),
            alternating runs, before it is called a regression.
@@ -192,7 +195,9 @@ NEEDS = {
     "perf": [MODEL, "tools/coldcache"],
     "fp8": [FP8_MODEL, MODEL, DFLASH, "refdata/prompts/essay.ids"] + sorted({p for s in SETS.values() for p in s}),
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
-    "inkling": [INK_MODEL] + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s}),
+    # essay.ids: nllcheck re-tokenizes the .txt beside it for Inkling (the fp8 KV rows)
+    "inkling": [INK_MODEL, "refdata/prompts/essay.ids", "refdata/prompts/essay.txt"]
+    + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s}),
 }
 NEEDS["sanitize"] = NEEDS["fast"]
 # decodecheck exits non-zero by design: these three tiny-magnitude DeltaNet tensors are its known failures
@@ -821,7 +826,7 @@ class Gate:
             items.append(("fast", name, lambda: self.cargo_test("fast", name, cmd, **kw)))
 
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda"]
-        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=105)
+        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=173)
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1188,6 +1193,62 @@ class Gate:
     # ---- inkling --------------------------------------------------------
     def stage_inkling(self):
         self.stage_exact("inkling", INK_MODEL, "inkling_", hold=None)  # no Inkling holder
+        self.inkling_kv_fp8()
+
+    def inkling_kv_fp8(self):
+        """--kv-cache-dtype fp8 on Inkling-2-Mini (issue #62): the global-attention KV
+        quantised, SWA rings and the drafter's KV bf16.  Three nllcheck runs (essay, 6144
+        positions, the last 256 decoded one by one: the decode kernels) -- bf16 KV at chunk
+        2048 (the reference), bf16 at chunk 1024 (its own noise floor) and fp8 KV at chunk 2048
+        -- each read for NLL, KLD and the decoded tail; and DSpark == plain under fp8 (4 streams).
+        Measured when this was set up
+        (argmax / mean dNLL / KLD mean): floor 95.2% / +0.0017 / 1.01e-2, fp8 94.4% / -0.0004 /
+        1.02e-2 (1.01x the floor), decoded tail 237/256 vs the floor's 240/256.
+        kvqcheck's Inkling arm is the bit-exact check of the kernels; these rows are the quality
+        bar, and like Qwen4's they do not catch a 1.1x row scale (that is kvqcheck's job)."""
+        ref, kref = (os.path.join(self.dir, f) for f in ("ink-nll-kv-bf16.txt", "ink-kld-kv-bf16.txt"))
+        tail = ["--decode", "256"]
+        rc0, _, _, _ = self.nll_kld_tail(INK_MODEL, 2048, "inkling kv bf16 2048", ["--save", ref, "--kld-save", kref] + tail, hold=None)
+        rc1, floor, kfloor, tfloor = self.nll_kld_tail(INK_MODEL, 1024, "inkling kv bf16 1024 (floor)",
+                                                       ["--cmp", ref, "--kld-cmp", kref] + tail, hold=None)
+        rc2, q, kq, tq = self.nll_kld_tail(INK_MODEL, 2048, "inkling kv fp8 2048", ["--cmp", ref, "--kld-cmp", kref] + tail,
+                                           env={"TENYAK_KV_DTYPE": "fp8"}, hold=None)
+        rcs = f"rc={rc0}/{rc1}/{rc2}"
+        if rc0 or rc1 or rc2 or not floor or not q:
+            self.check("inkling", "fp8 KV: NLL vs bf16 KV", False, rcs)
+        else:
+            self.nll_bound("inkling", "fp8 KV: NLL vs bf16 KV", floor, q)
+        if rc0 or rc1 or rc2 or not kfloor or not kq:
+            self.check("inkling", "fp8 KV: KLD vs bf16 KV", False, rcs)
+        else:
+            self.kld_bound("inkling", "fp8 KV: KLD vs bf16 KV", kfloor, kq)
+        # the 256 decoded positions alone (4% of the run: a decode-kernel regression is diluted
+        # 24x in the aggregate): at most 5 points of argmax below the floor's (256 samples: one
+        # token is 0.4 points), and a mean-NLL shift of at most twice the floor's or 0.02
+        if rc0 or rc1 or rc2 or not tfloor or not tq:
+            self.check("inkling", "fp8 KV: decoded tail vs bf16 KV", False, rcs)
+        else:
+            fa, qa = tfloor[0] / tfloor[1], tq[0] / tq[1]
+            ok = qa >= fa - 0.05 and abs(tq[2]) <= max(2 * abs(tfloor[2]), 0.02)
+            self.check("inkling", "fp8 KV: decoded tail vs bf16 KV", ok,
+                       f"argmax agree {qa:.1%} (floor {fa:.1%}), mean dNLL {tq[2]:+.4f} (floor {tfloor[2]:+.4f}), "
+                       f"mean |dNLL| {tq[3]:.3f} (floor {tfloor[3]:.3f})")
+        # speculation under fp8 KV is exactly plain decoding (each verify row takes the decode
+        # path, whose split count depends on the row's length only); one pass: the tok/s is not used
+        kv = {"TENYAK_KV_DTYPE": "fp8"}
+        plain_dir = os.path.join(self.dir, "ink-kv-fp8-4x-plain")
+        files = INK_SETS["4x"]
+        for name, env in INK_DRAFTERS.items():
+            extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
+            rc, out, _ = self.multibench(f"inkling kv fp8 4x-{name}", files, {**env, **kv}, extra, model=INK_MODEL, hold=None, repeat=1)
+            if name == "plain":
+                if rc != 0:
+                    self.check("inkling", "fp8 KV: multibench 4x plain", False, fail_detail(rc, out)[:110])
+                    return
+                continue
+            n = len(files)
+            same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
+            self.check("inkling", f"fp8 KV: {name} 4x == plain", rc == 0 and same, spec_detail(rc, out, n, same))
 
     # ---- fp8 ------------------------------------------------------------
     def nll(self, model, chunk, tag, extra, env=None, hold="default"):
@@ -1204,13 +1265,21 @@ class Gate:
         log-probabilities, every 8th position, with the candidate evaluated at the
         reference's own indices; the captured mass is reported so the truncation
         is visible."""
+        rc, n, k, _ = self.nll_kld_tail(model, chunk, tag, extra, env=env, hold=hold)
+        return rc, n, k
+
+    def nll_kld_tail(self, model, chunk, tag, extra, env=None, hold="default"):
+        """nll_kld() and the `--decode N` tail line too: (rc, nll, kld, (agree, of, mean dNLL, mean |dNLL|)).
+        The tail is the positions decoded one token at a time, i.e. the decode kernels."""
         rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
                                                "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
                            hold=hold)
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
         k = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
+        t = re.search(r"decoded tail: argmax agree (\d+)/(\d+), mean dNLL ([-+0-9.e]+), mean \|dNLL\| ([0-9.e+-]+)", out)
         return (rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None,
-                (float(k.group(2)), float(k.group(3)), float(k.group(4))) if k else None)
+                (float(k.group(2)), float(k.group(3)), float(k.group(4))) if k else None,
+                (int(t.group(1)), int(t.group(2)), float(t.group(3)), float(t.group(4))) if t else None)
 
     def stage_fp8(self):
         # BF16's two runs first, under its holder: they emit no rows, so the rows

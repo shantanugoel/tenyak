@@ -770,6 +770,21 @@ rows quantised; bf16 stays the default and its path is the old code.
   caught.  The tiny-model scheduler, prefix, fork and pool checks run under
   each format (`fast`); on the real checkpoint `nllcheck` against bf16 KV
   next to bf16's chunk-size floor and speculation == plain (`correct`).
+* **Inkling-2-Mini (issue #62).**  The same row format and read contract
+  (`kvq_row_bytes(FP8, 8, 128)` = 1,056 B, 1.94× fewer), for the **global**
+  visits' K and V only: the 40 sliding-window visits read a constant 168 MB a
+  token and the DSpark drafter's KV is 4 KiB a token, so both stay bf16.  The
+  fp8 write is fused into `k_qkvr_prep<FP8>` (a warp holds its head
+  lane-strided; `kvq_store_head_fp8_strided` takes the same amax, scale and
+  codes as the Qwen4 writer, from bf16-rounded values); the read is
+  `k_attn_decode_gqa<NREP, FP8>` (a lane's 16 dims are one `uint4`; raw rows
+  are prefetched and dequantised in the compute loop), the other decode
+  kernels, and `k_attn_prefill_mma<HD, FP8>` (raw rows staged with `cp.async`,
+  dequantised into one bf16 tile; 34,304 B for the Q/K/V union against bf16's 34,816, 40,192 B against 40,704 B of total static smem).  The C ABI
+  carries `kv_fmt` and the slot stride in **bytes**; each kernel converts to
+  its storage unit, so the bf16 instantiations are the old code (SASS
+  identical).  `kvqcheck`'s Inkling arm holds every instantiation to the same
+  bit-for-bit contract; NVFP4 is refused for Inkling.
 
 ### 5.8 Prefix store (`prefixstore.rs`, `prefix.rs`)
 

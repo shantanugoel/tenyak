@@ -22,6 +22,19 @@
 //! 3. **Numbers** (informational): SQNR of the dequantised K/V and the
 //!    attention output's relative error against the original bf16 cache.
 //!
+//! 4. **Inkling-2-Mini's global-attention KV** (`--kv-cache-dtype fp8`,
+//!    issue #62; `inkling_arm`): the same write / read contract through
+//!    `ty_inkling_qkvr_prep`, `_attn_decode` and `_attn_prefill`, at four
+//!    shapes that between them reach every kernel instantiation (the real
+//!    model's 24 x 8 x 128 and the 5-rep 40 x 8 x 128 fallback, the tiny
+//!    model's 4 x 2 x 64, and a 4 x 2 x 96 one for the SIMT prefill).  The
+//!    fp8 cache is written by the fused prep kernel from the same inputs as a
+//!    bf16 cache, and every byte must equal the host quantisation of the bf16
+//!    cache's row; decode, verify rows and prefill over it must equal, bit for
+//!    bit, the same call over a bf16 cache holding the dequantised rows.
+//!    Controls: round-toward-zero, a scale x64 on one attended row (K and V),
+//!    and the launchers' refusals.
+//!
 //! ```text
 //! ./target/release/kvqcheck [--ctx 4096]
 //! ```
@@ -30,7 +43,7 @@ use std::os::raw::c_void;
 
 use tenyak_cuda::kernels::{self, KvDtype};
 use tenyak_cuda::nvfp4::{e2m1_code, e2m1_value, e4m3_to_f32, f32_to_e4m3};
-use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
+use tenyak_cuda::{bf16_to_f32, f32_to_bf16, inkling2, DeviceBuf, Stream};
 
 struct Rng(u64);
 impl Rng {
@@ -144,6 +157,422 @@ struct Shape {
     hkv: usize,
     d: usize,
     budget: usize,
+}
+
+/// One Inkling shape of `inkling_arm`.
+struct InkShape {
+    name: &'static str,
+    nq: usize,
+    nkv: usize,
+    hd: usize,
+    /// cache length (the 5-rep and hd-96 shapes use fewer keys: the kernels they add are not
+    /// length-sensitive)
+    ctx: usize,
+    /// run the prefill (T = 40 and 128 rows) over the cache
+    prefill: bool,
+}
+
+/// Issue #62: Inkling-2-Mini's fp8 global KV cache against its own bf16 cache (see the
+/// module doc).  Returns (failures, controls caught).
+fn inkling_arm(s: &Stream, ctx_arg: usize) -> (usize, usize) {
+    const REL: usize = 1024; // rel_extent
+    const DREL: usize = 16;
+    const MAX_SPLITS: usize = 48; // the engine's ATTN_DEC_MAX_SPLITS
+    let (mut fails, mut controls) = (0usize, 0usize);
+    let mut fail = |what: String| {
+        println!("FAIL {what}");
+        fails += 1;
+    };
+    let up_u8 = |bytes: &[u8]| {
+        let b = DeviceBuf::new(bytes.len().max(4)).unwrap();
+        b.copy_from_host(bytes).unwrap();
+        b
+    };
+    let up_bf = |v: &[f32]| {
+        let bits: Vec<u16> = v.iter().map(|x| f32_to_bf16(*x)).collect();
+        let b = DeviceBuf::new((bits.len() * 2).max(4)).unwrap();
+        b.copy_from_host(&bits).unwrap();
+        b
+    };
+    let up_i = |v: &[i32]| {
+        let b = DeviceBuf::new(v.len() * 4).unwrap();
+        b.copy_from_host(v).unwrap();
+        b
+    };
+    let up_f = |v: &[f32]| {
+        let b = DeviceBuf::new(v.len() * 4).unwrap();
+        b.copy_from_host(v).unwrap();
+        b
+    };
+    let shapes = [
+        InkShape { name: "A 24x8x128 (GQA<3>, MMA<128>)", nq: 24, nkv: 8, hd: 128, ctx: ctx_arg, prefill: true },
+        InkShape { name: "B 40x8x128 (5 reps: per-head 128)", nq: 40, nkv: 8, hd: 128, ctx: ctx_arg.min(512), prefill: false },
+        InkShape { name: "C 4x2x64 (tiny: generic decode, MMA<64>)", nq: 4, nkv: 2, hd: 64, ctx: ctx_arg, prefill: true },
+        InkShape { name: "D 4x2x96 (SIMT prefill)", nq: 4, nkv: 2, hd: 96, ctx: ctx_arg.min(512), prefill: true },
+    ];
+    for sh in &shapes {
+        let (nq, nkv, hd, ctx) = (sh.nq, sh.nkv, sh.hd, sh.ctx);
+        let tag = format!("inkling {}", sh.name);
+        let max_len = ctx + 8;
+        let row = KvDtype::Fp8.row_bytes(nkv, hd).expect("fp8 row bytes");
+        let row_bf = nkv * hd * 2;
+        // odd per-slot strides (multiples of 16): the kernels must take them, not max_len
+        let slot_fp8 = max_len * row + 16 * 37;
+        let slot_bf = max_len * row_bf + 16 * 37;
+        let mut rng = Rng(11 + (hd * 1000 + nq) as u64);
+
+        // ---- 1. write: K/V [ctx][nkv][hd] through the fused prep kernel, into slot 1 of a
+        // bf16 cache and of an fp8 cache
+        let gen = |rng: &mut Rng, v: bool| -> Vec<f32> {
+            let mut x = vec![0f32; ctx * nkv * hd];
+            for t in 0..ctx {
+                for h in 0..nkv {
+                    let mag = 10f32.powf(rng.unit() * 2.25 - 0.75);
+                    for i in 0..hd {
+                        x[(t * nkv + h) * hd + i] = rb(rng.unit() * mag);
+                    }
+                }
+            }
+            let at = |t: usize, h: usize| (t * nkv + h) * hd;
+            x[at(5, 0)..at(5, 0) + hd].fill(0.0); // an all-zero head row
+            for i in 0..hd {
+                x[at(6, 1) + i] = rb(0.01 * rng.unit()); // an outlier among small values
+                if !v {
+                    x[at(7, 0) + i] = rb(1e-36 * rng.unit()); // f32-subnormal scales (V is RMS-normed back up)
+                }
+            }
+            x[at(6, 1) + 3] = 1000.0;
+            x[at(8, 1)..at(8, 1) + 16].fill(0.0); // a zero block in a live row
+            x
+        };
+        let kin = gen(&mut rng, false);
+        let vin = gen(&mut rng, true);
+        let kd = up_bf(&kin);
+        let vd = up_bf(&vin);
+        let q_scale = up_bf(&vec![1.0f32; nq * hd]);
+        let rel_scale = up_bf(&vec![1.0f32; nq * DREL]);
+        let kb_cache = DeviceBuf::new(2 * slot_bf).unwrap();
+        let vb_cache = DeviceBuf::new(2 * slot_bf).unwrap();
+        let kq_cache = DeviceBuf::new(2 * slot_fp8).unwrap();
+        let vq_cache = DeviceBuf::new(2 * slot_fp8).unwrap();
+        for b in [&kb_cache, &vb_cache, &kq_cache, &vq_cache] {
+            b.zero().unwrap();
+        }
+        for (dt, kc, vc, sb) in [
+            (KvDtype::Bf16, &kb_cache, &vb_cache, slot_bf),
+            (KvDtype::Fp8, &kq_cache, &vq_cache, slot_fp8),
+        ] {
+            for c0 in (0..ctx).step_by(1000) {
+                let n = 1000.min(ctx - c0);
+                let slot = up_i(&vec![1i32; n]);
+                let pos = up_i(&(c0..c0 + n).map(|p| p as i32).collect::<Vec<_>>());
+                // q is clipped in place: a fresh one per call
+                let qd = up_bf(&(0..n * nq * hd).map(|_| rb(rng.unit() * 0.6)).collect::<Vec<_>>());
+                inkling2::qkvr_prep(
+                    s,
+                    qd.as_ptr(),
+                    unsafe { kd.as_ptr().add(c0 * nkv * hd * 2) },
+                    unsafe { vd.as_ptr().add(c0 * nkv * hd * 2) },
+                    std::ptr::null_mut(),
+                    q_scale.as_ptr() as *const c_void,
+                    rel_scale.as_ptr() as *const c_void,
+                    kc.as_ptr(),
+                    vc.as_ptr(),
+                    slot.as_ptr() as *const i32,
+                    pos.as_ptr() as *const i32,
+                    n,
+                    nq,
+                    nkv,
+                    hd,
+                    0,
+                    0,
+                    dt,
+                    sb as i64,
+                    22.6,
+                    22.6,
+                    true,
+                    8192.0,
+                    0.1,
+                    1e-6,
+                )
+                .unwrap_or_else(|e| panic!("{tag}: qkvr_prep {} failed: {e}", dt.name()));
+            }
+        }
+        s.sync().unwrap();
+        let dl = |b: &DeviceBuf, n: usize| {
+            let mut v = vec![0u8; n];
+            b.copy_to_host(&mut v).unwrap();
+            v
+        };
+        let (kbb, vbb) = (dl(&kb_cache, 2 * slot_bf), dl(&vb_cache, 2 * slot_bf));
+        let (kqb, vqb) = (dl(&kq_cache, 2 * slot_fp8), dl(&vq_cache, 2 * slot_fp8));
+        let bf_row = |bytes: &[u8], t: usize| -> Vec<f32> {
+            let o = slot_bf + t * row_bf;
+            (0..nkv * hd).map(|i| bf16_to_f32(u16::from_le_bytes([bytes[o + 2 * i], bytes[o + 2 * i + 1]]))).collect()
+        };
+        let (mut bad, mut bad_rtz, mut other) = (0usize, 0usize, 0usize);
+        // the dequantised rows, placed in a bf16 cache of the same layout as the bf16 one
+        let mut kdq_bytes = vec![0u8; 2 * slot_bf];
+        let mut vdq_bytes = vec![0u8; 2 * slot_bf];
+        let (mut kdq, mut vdq, mut korig, mut vorig) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (bf_bytes, fq_bytes, dq_bytes, dq, orig) in [
+            (&kbb, &kqb, &mut kdq_bytes, &mut kdq, &mut korig),
+            (&vbb, &vqb, &mut vdq_bytes, &mut vdq, &mut vorig),
+        ] {
+            other += fq_bytes[..slot_fp8].iter().filter(|&&b| b != 0).count();
+            for t in 0..ctx {
+                let x = bf_row(bf_bytes, t);
+                let got = &fq_bytes[slot_fp8 + t * row..slot_fp8 + (t + 1) * row];
+                let want = quantise_row(KvDtype::Fp8, &x, nkv, hd, row, false);
+                let rtz = quantise_row(KvDtype::Fp8, &x, nkv, hd, row, true);
+                bad += got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                bad_rtz += got.iter().zip(&rtz).filter(|(a, b)| a != b).count();
+                let d = dequantise_row(KvDtype::Fp8, got, nkv, hd);
+                for (i, v) in d.iter().enumerate() {
+                    let o = slot_bf + t * row_bf + 2 * i;
+                    dq_bytes[o..o + 2].copy_from_slice(&f32_to_bf16(*v).to_le_bytes());
+                }
+                dq.extend_from_slice(&d);
+                orig.extend_from_slice(&x);
+            }
+        }
+        let total = 2 * ctx * row;
+        if bad != 0 || other != 0 {
+            fail(format!("{tag}: write: {bad} of {total} bytes differ from the host quantisation of the bf16 cache, {other} bytes of slot 0 touched"));
+        } else {
+            println!("ok   {tag}: write: all {total} bytes ({ctx} rows of K and V, {row} B each, padding included) equal the host quantisation of the bf16 cache");
+        }
+        if bad_rtz > 0 {
+            controls += 1;
+            println!("ok   CONTROL {tag}: a round-toward-zero reference differs in {bad_rtz} bytes (caught)");
+        } else {
+            fail(format!("{tag}: CONTROL: a round-toward-zero reference is not told apart"));
+        }
+        let flat = |v: &Vec<f32>| v.clone();
+        println!("     {tag}: SQNR K {:.2} dB, V {:.2} dB", sqnr(&flat(&korig), &flat(&kdq)), sqnr(&flat(&vorig), &flat(&vdq)));
+
+        // ---- 2. attention over the fp8 cache == over the bf16 cache of its dequantised rows
+        let kdq_cache = up_u8(&kdq_bytes);
+        let vdq_cache = up_u8(&vdq_bytes);
+        let tmax = 128usize;
+        let qv: Vec<f32> = (0..tmax * nq * hd).map(|_| rb(rng.unit() * 0.6)).collect();
+        let rel: Vec<f32> = (0..tmax * nq * REL).map(|_| rng.unit() * 3.0).collect();
+        let sink: Vec<f32> = (0..tmax * nq).map(|_| rb(rng.unit() * 4.0)).collect();
+        let gate: Vec<f32> = (0..tmax * nq * hd).map(|_| rb(rng.unit() * 2.0)).collect();
+        let rr: Vec<f32> = (0..tmax * nq * DREL).map(|_| rb(rng.unit())).collect();
+        let proj: Vec<f32> = (0..REL * DREL).map(|_| rb(rng.unit() * 0.5)).collect();
+        let (qd, reld, sinkd, gated, rd, projd) = (up_bf(&qv), up_f(&rel), up_bf(&sink), up_bf(&gate), up_bf(&rr), up_bf(&proj));
+        let p0 = ctx - tmax; // row r of the 128 sits at position p0 + r
+        let ids = up_i(&vec![1i32; tmax]);
+        let pos = up_i(&(0..tmax).map(|r| (p0 + r) as i32).collect::<Vec<_>>());
+        let dws = inkling2::attn_decode_workspace_bytes(16, nq, hd, 128);
+        let ws = DeviceBuf::new(dws.max(4)).unwrap();
+        let off = |b: &DeviceBuf, bytes: usize| unsafe { (b.as_ptr() as *const u8).add(bytes) } as *const c_void;
+        // decode rows [r0, r0 + t) (position p0 + r0 + i); `with_ws`: the split-K workspace
+        let decode = |kc: &DeviceBuf, vc: &DeviceBuf, dt: KvDtype, sb: usize, r0: usize, t: usize, with_ws: bool| -> Result<Vec<u16>, i32> {
+            let out = DeviceBuf::new(t * nq * hd * 2).unwrap();
+            out.zero().unwrap();
+            ws.copy_from_host(&vec![f32::NAN; dws.max(4) / 4]).unwrap();
+            inkling2::attn_decode(
+                s,
+                off(&qd, r0 * nq * hd * 2),
+                kc.as_ptr() as *const c_void,
+                vc.as_ptr() as *const c_void,
+                off(&reld, r0 * nq * REL * 4),
+                off(&sinkd, r0 * nq * 2),
+                off(&gated, r0 * nq * hd * 2),
+                out.as_ptr(),
+                off(&ids, r0 * 4) as *const i32,
+                off(&pos, r0 * 4) as *const i32,
+                if with_ws { ws.as_ptr() } else { std::ptr::null_mut() },
+                if with_ws { dws } else { 0 },
+                t,
+                nq,
+                nkv,
+                hd,
+                REL,
+                0,
+                0,
+                dt,
+                sb as i64,
+                true,
+                MAX_SPLITS,
+            )?;
+            s.sync().unwrap();
+            let mut bits = vec![0u16; t * nq * hd];
+            out.copy_to_host(&mut bits).unwrap();
+            Ok(bits)
+        };
+        // prefill rows [tmax - t, tmax) (the last t positions of the cache)
+        let prefill = |kc: &DeviceBuf, vc: &DeviceBuf, dt: KvDtype, sb: usize, t: usize| -> Result<Vec<u16>, i32> {
+            let r0 = tmax - t;
+            let out = DeviceBuf::new(t * nq * hd * 2).unwrap();
+            out.zero().unwrap();
+            inkling2::attn_prefill(
+                s,
+                off(&qd, r0 * nq * hd * 2),
+                off(&rd, r0 * nq * DREL * 2),
+                projd.as_ptr() as *const c_void,
+                off(&sinkd, r0 * nq * 2),
+                off(&gated, r0 * nq * hd * 2),
+                kc.as_ptr() as *const c_void,
+                vc.as_ptr() as *const c_void,
+                std::ptr::null(),
+                std::ptr::null(),
+                out.as_ptr(),
+                off(&ids, r0 * 4) as *const i32,
+                off(&pos, r0 * 4) as *const i32,
+                t,
+                nq,
+                nkv,
+                hd,
+                DREL,
+                REL,
+                0,
+                0,
+                dt,
+                sb as i64,
+                true,
+            )?;
+            s.sync().unwrap();
+            let mut bits = vec![0u16; t * nq * hd];
+            out.copy_to_host(&mut bits).unwrap();
+            Ok(bits)
+        };
+        let ndiff = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+        let mut good: Vec<(String, Vec<u16>)> = Vec::new();
+        // [name, fp8 result, bf16-of-dequantised result]
+        let mut paths: Vec<(String, Result<Vec<u16>, i32>, Result<Vec<u16>, i32>)> = Vec::new();
+        for (name, r0, t, with_ws) in [("decode T=1", tmax - 1, 1usize, true), ("verify T=8", tmax - 8, 8, true)] {
+            paths.push((
+                name.to_string(),
+                decode(&kq_cache, &vq_cache, KvDtype::Fp8, slot_fp8, r0, t, with_ws),
+                decode(&kdq_cache, &vdq_cache, KvDtype::Bf16, slot_bf, r0, t, with_ws),
+            ));
+        }
+        if nq / nkv > 4 {
+            // the single-pass per-head kernel (no workspace)
+            paths.push((
+                "decode T=1, no workspace".to_string(),
+                decode(&kq_cache, &vq_cache, KvDtype::Fp8, slot_fp8, tmax - 1, 1, false),
+                decode(&kdq_cache, &vdq_cache, KvDtype::Bf16, slot_bf, tmax - 1, 1, false),
+            ));
+        }
+        if sh.prefill {
+            for t in [40usize, 128] {
+                paths.push((
+                    format!("prefill T={t}"),
+                    prefill(&kq_cache, &vq_cache, KvDtype::Fp8, slot_fp8, t),
+                    prefill(&kdq_cache, &vdq_cache, KvDtype::Bf16, slot_bf, t),
+                ));
+            }
+        }
+        for (name, a, b) in paths {
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    let n = ndiff(&a, &b);
+                    if n == 0 {
+                        println!("ok   {tag}: {name}: fp8 cache == bf16 cache of its dequantised rows, bit for bit ({} outputs)", a.len());
+                    } else {
+                        fail(format!("{tag}: {name}: {n} of {} outputs differ from the bf16 cache of the dequantised rows", a.len()));
+                    }
+                    good.push((name, a));
+                }
+                (a, b) => fail(format!("{tag}: {name}: launcher refused (fp8 {:?}, bf16 {:?})", a.err(), b.err())),
+            }
+        }
+        // a verify's rows == their own one-row calls
+        if let Some((_, v8)) = good.iter().find(|(n, _)| n == "verify T=8") {
+            let mut n = 0;
+            for r in 0..8 {
+                let one = decode(&kq_cache, &vq_cache, KvDtype::Fp8, slot_fp8, tmax - 8 + r, 1, true).unwrap();
+                n += ndiff(&one, &v8[r * nq * hd..(r + 1) * nq * hd]);
+            }
+            if n == 0 {
+                println!("ok   {tag}: each of the 8 verify rows == its own one-row call");
+            } else {
+                fail(format!("{tag}: verify rows differ from one-row calls in {n} outputs"));
+            }
+        }
+        // quality against the original bf16 cache (informational)
+        let bf_out = decode(&kb_cache, &vb_cache, KvDtype::Bf16, slot_bf, tmax - 1, 1, true).unwrap();
+        if let Some((_, a)) = good.iter().find(|(n, _)| n == "decode T=1") {
+            let (mut se, mut sa) = (0f64, 0f64);
+            for (x, y) in a.iter().zip(&bf_out) {
+                let (x, y) = (bf16_to_f32(*x) as f64, bf16_to_f32(*y) as f64);
+                se += (x - y) * (x - y);
+                sa += y * y;
+            }
+            println!("     {tag}: decode output vs the bf16 cache the prep kernel wrote: rel rms {:.3e}", (se / sa.max(1e-300)).sqrt());
+        }
+
+        // ---- controls
+        // (a) one attended row (position ctx-3), head 0: its K and V row scales x64
+        let rs_off = nkv * hd;
+        let (mut kb2, mut vb2) = (kqb.clone(), vqb.clone());
+        for b in [&mut kb2, &mut vb2] {
+            let at = slot_fp8 + (ctx - 3) * row + rs_off;
+            let v = f32::from_le_bytes(b[at..at + 4].try_into().unwrap()) * 64.0;
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let (kbad, vbad) = (up_u8(&kb2), up_u8(&vb2));
+        let mut ctl: Vec<(&str, Vec<u16>, Vec<u16>)> = Vec::new();
+        if let Some((_, g)) = good.iter().find(|(n, _)| n == "decode T=1") {
+            ctl.push(("decode T=1", decode(&kbad, &vbad, KvDtype::Fp8, slot_fp8, tmax - 1, 1, true).unwrap(), g.clone()));
+        }
+        if let Some((_, g)) = good.iter().find(|(n, _)| n == "prefill T=40") {
+            ctl.push(("prefill T=40", prefill(&kbad, &vbad, KvDtype::Fp8, slot_fp8, 40).unwrap(), g.clone()));
+        }
+        for (name, bad_out, g) in &ctl {
+            let n = ndiff(bad_out, g);
+            if n > 0 {
+                controls += 1;
+                println!("ok   CONTROL {tag}: {name}: a K and V row scale x64 changes {n} outputs (caught)");
+            } else {
+                fail(format!("{tag}: CONTROL {name}: a row scale x64 is not seen"));
+            }
+        }
+        // (b) the launchers refuse what the kernels cannot read.  The cache pointers are
+        // valid; q, k, v, r, the id lists and outputs are the buffers above (nothing runs:
+        // a refusal returns before any launch).
+        let refused = |what: &str, r: Result<Vec<u16>, i32>, controls: &mut usize, fail: &mut dyn FnMut(String)| {
+            if r.is_err() {
+                *controls += 1;
+                println!("ok   CONTROL {tag}: {what} is refused (caught)");
+            } else {
+                fail(format!("{tag}: CONTROL: {what} was not refused"));
+            }
+        };
+        // fp8 over an SWA ring (ring_cap > 0)
+        let ring = inkling2::attn_decode(
+            s, qd.as_ptr() as *const c_void, kq_cache.as_ptr() as *const c_void, vq_cache.as_ptr() as *const c_void,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), ws.as_ptr(), ids.as_ptr() as *const i32,
+            pos.as_ptr() as *const i32, std::ptr::null_mut(), 0, 1, nq, nkv, hd, 0, 0, 64, KvDtype::Fp8, 0, true, 1,
+        );
+        refused("fp8 on an SWA ring (attn_decode)", ring.map(|_| Vec::new()), &mut controls, &mut fail);
+        // fp8 with a stride that is not 4-byte aligned
+        let odd = inkling2::attn_decode(
+            s, qd.as_ptr() as *const c_void, kq_cache.as_ptr() as *const c_void, vq_cache.as_ptr() as *const c_void,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), ws.as_ptr(), ids.as_ptr() as *const i32,
+            pos.as_ptr() as *const i32, std::ptr::null_mut(), 0, 1, nq, nkv, hd, 0, 0, 0, KvDtype::Fp8, slot_fp8 as i64 + 2, true, 1,
+        );
+        refused("fp8 with a 2-byte-aligned slot stride (attn_decode)", odd.map(|_| Vec::new()), &mut controls, &mut fail);
+        // fp8 without cache pointers, in the writer (bf16 may write back to the scratch K/V; fp8 cannot)
+        let nokv = inkling2::qkvr_prep(
+            s, qd.as_ptr(), kd.as_ptr(), vd.as_ptr(), std::ptr::null_mut(), q_scale.as_ptr() as *const c_void,
+            rel_scale.as_ptr() as *const c_void, std::ptr::null_mut(), std::ptr::null_mut(), ids.as_ptr() as *const i32,
+            pos.as_ptr() as *const i32, 1, nq, nkv, hd, 0, 0, KvDtype::Fp8, slot_fp8 as i64, 22.6, 22.6, true, 8192.0, 0.1, 1e-6,
+        );
+        refused("fp8 qkvr_prep without cache pointers", nokv.map(|_| Vec::new()), &mut controls, &mut fail);
+        // NVFP4 is not an Inkling format
+        let nv = inkling2::attn_decode(
+            s, qd.as_ptr() as *const c_void, kq_cache.as_ptr() as *const c_void, vq_cache.as_ptr() as *const c_void,
+            std::ptr::null(), std::ptr::null(), std::ptr::null(), ws.as_ptr(), ids.as_ptr() as *const i32,
+            pos.as_ptr() as *const i32, std::ptr::null_mut(), 0, 1, nq, nkv, hd, 0, 0, 0, KvDtype::Nvfp4, slot_fp8 as i64, true, 1,
+        );
+        refused("an nvfp4 cache (attn_decode)", nv.map(|_| Vec::new()), &mut controls, &mut fail);
+    }
+    (fails, controls)
 }
 
 fn main() {
@@ -404,6 +833,9 @@ fn main() {
             }
         }
     }
+    let (f, c) = inkling_arm(&s, ctx);
+    fails += f;
+    controls += c;
     println!("{controls} negative controls caught");
     if fails == 0 {
         println!("kvqcheck: PASS");

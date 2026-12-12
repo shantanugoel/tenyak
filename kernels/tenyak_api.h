@@ -157,10 +157,14 @@ int ty_inkling_sconv_dynamic(const void *x, const void *static_w, const void *dy
                              const void *residual, void *out, float *conv_state,
                              const int *seq_ids, const int *positions, int T, int C, int nkv,
                              int out_mode, void *stream);
+// kv_fmt is KvDtype::code (0 bf16, 1 fp8); kv_slot_bytes the byte stride between slots of the
+// global cache (read only when ring_cap == 0).  The launchers return -1 for an unknown kv_fmt,
+// fp8 with ring_cap > 0 / null cache pointers / hd % 32 != 0 / a 4-byte-misaligned stride or
+// pointer, and bf16 with an odd stride.
 int ty_inkling_qkvr_prep(void *q, void *k, void *v, void *r, const void *q_scale,
                          const void *rel_scale, void *kv_k, void *kv_v, const int *seq_ids,
                          const int *positions, int T, int nq, int nkv, int hd, int d_rel,
-                         int ring_cap, int64_t kv_stride, float qk_clip_thresh,
+                         int ring_cap, int kv_fmt, int64_t kv_slot_bytes, float qk_clip_thresh,
                          float rel_clip_thresh, int is_global, float log_n_floor, float log_alpha,
                          float eps, void *stream);
 int ty_inkling_swa_ring_commit(const void *ws_k, const void *ws_v, void *kv_k, void *kv_v,
@@ -171,14 +175,14 @@ int ty_inkling_attn_decode(const void *q, const void *kv_k, const void *kv_v,
                            const void *rel_logits, const void *sink, const void *gate_attn,
                            void *out, const int *seq_ids, const int *positions, void *workspace,
                            size_t workspace_bytes, int T, int nq, int nkv, int hd, int rel_extent,
-                           int window, int ring_cap, int64_t kv_stride, int rel_is_f32,
-                           int max_splits, void *stream);
+                           int window, int ring_cap, int kv_fmt, int64_t kv_slot_bytes,
+                           int rel_is_f32, int max_splits, void *stream);
 int ty_inkling_attn_prefill(const void *q, const void *r, const void *rel_proj, const void *sink,
                             const void *gate_attn, const void *kv_k, const void *kv_v,
                             const void *ws_k, const void *ws_v, void *out, const int *seq_ids,
                             const int *positions, int T, int nq, int nkv, int hd, int d_rel,
-                            int rel_extent, int window, int ring_cap, int64_t kv_stride,
-                            int rel_transposed, void *stream);
+                            int rel_extent, int window, int ring_cap, int kv_fmt,
+                            int64_t kv_slot_bytes, int rel_transposed, void *stream);
 int ty_inkling_router_topk(const float *logits, const float *bias, float *weights, int *indices,
                            int T, int E, int top_k, float route_scale, void *stream);
 int ty_inkling_moe_combine(const void *expert_out, const float *router_w, void *out, int T,

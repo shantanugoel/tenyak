@@ -175,6 +175,60 @@ __device__ __forceinline__ void kvq_load(float *dst, const uint8_t *__restrict__
 
 // ---------------------------------------------------------------- quantise
 
+// Verification-only fault injection (issue #20): a deliberately broken
+// quantiser, to prove that `nllcheck`'s KLD catches a quality
+// regression that argmax agreement plus a mean-NLL shift lets through.
+// `kvqcheck` already catches these bit-exactly; the point is the
+// end-to-end quality gate.  Build with -DTENYAK_KVQ_FAULT=n.
+//   1  fp8 clipped at half its range (amax/224)
+//   2  the row scale stored 1.1x too large
+//   3  nvfp4 without its block scales
+// Every fp8 store (the QSA cache write and Inkling's fused qkvr_prep) takes its
+// row scale from `kvq_fp8_scale`, so the controls reach both.
+#ifndef TENYAK_KVQ_FAULT
+#define TENYAK_KVQ_FAULT 0
+#endif
+
+// the fp8 row scale of a head row whose largest magnitude is `amax`
+__device__ __forceinline__ float kvq_fp8_scale(float amax) {
+    return __fdiv_rn(amax, TENYAK_KVQ_FAULT == 1 ? 224.f : 448.f) * (TENYAK_KVQ_FAULT == 2 ? 1.1f : 1.f);
+}
+
+// Sixteen consecutive E4M3 codes (one uint4) of one head row -> the floats of
+// their bf16 values, f32(bf16(f32(e4m3) * rs)): `kvq_load<FP8, 16>`.  The byte
+// order is the element order (low byte of `raw.x` is element 0).
+__device__ __forceinline__ void kvq_fp8x16(const uint4 &raw, float rs, float (&f)[16]) {
+    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 a = kvq_e4m3x2((uint16_t)(w[i] & 0xffffu));
+        const float2 b = kvq_e4m3x2((uint16_t)(w[i] >> 16));
+        f[4 * i + 0] = kvq_round(a.x, rs);
+        f[4 * i + 1] = kvq_round(a.y, rs);
+        f[4 * i + 2] = kvq_round(b.x, rs);
+        f[4 * i + 3] = kvq_round(b.y, rs);
+    }
+}
+
+// FP8 only.  One warp quantises one head row of D values that it holds
+// lane-strided: lane l has x[j] = element l + 32*j for j < D/32 (already
+// bf16-rounded, as the fused Inkling writer holds them).  The bytes equal
+// `kvq_store_head<FP8>`'s for the same D values: the amax is a full-warp max
+// (exact and order independent), each code is elementwise, and the scale is the
+// same `kvq_fp8_scale`.  `x` has at least D/32 entries; no more are read.
+__device__ __forceinline__ void kvq_store_head_fp8_strided(const float *x, uint8_t *__restrict__ row, int h,
+                                                           int Hkv, int D, int lane) {
+    float a = 0.f;
+    for (int j = 0, d = lane; d < D; d += 32, ++j) a = fmaxf(a, fabsf(x[j]));
+    float amax = a;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float rs = kvq_fp8_scale(amax);
+    uint8_t *p = row + h * D;
+    for (int j = 0, d = lane; d < D; d += 32, ++j) p[d] = amax > 0.f ? kvq_to_e4m3(__fdiv_rn(x[j], rs)) : (uint8_t)0;
+    if (lane == 0) *reinterpret_cast<float *>(row + kvq_rs_off(KVQ_FP8, Hkv, D) + h * 4) = rs;
+}
+
 // One warp quantises one head row of D bf16 values (`x`) into `row`'s head
 // `h`.  Lane l owns elements [l*EPL, (l+1)*EPL), EPL = D/32.
 template <int FMT, int EPL>
@@ -192,19 +246,7 @@ __device__ __forceinline__ void kvq_store_head(const __nv_bfloat16 *__restrict__
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     float *rsp = reinterpret_cast<float *>(row + kvq_rs_off(FMT, Hkv, D) + h * 4);
     if (FMT == KVQ_FP8) {
-        // Verification-only fault injection (issue #20): a deliberately broken
-        // quantiser, to prove that `nllcheck`'s KLD catches a quality
-        // regression that argmax agreement plus a mean-NLL shift lets through.
-        // `kvqcheck` already catches these bit-exactly; the point is the
-        // end-to-end quality gate.  Build with -DTENYAK_KVQ_FAULT=n.
-        //   1  fp8 clipped at half its range (amax/224)
-        //   2  the row scale stored 1.1x too large
-        //   3  nvfp4 without its block scales
-#ifndef TENYAK_KVQ_FAULT
-#define TENYAK_KVQ_FAULT 0
-#endif
-        const float rs = __fdiv_rn(amax, TENYAK_KVQ_FAULT == 1 ? 224.f : 448.f)
-                         * (TENYAK_KVQ_FAULT == 2 ? 1.1f : 1.f);
+        const float rs = kvq_fp8_scale(amax);
         uint8_t *p = row + h * D + d0;
 #pragma unroll
         for (int j = 0; j < EPL; ++j) p[j] = amax > 0.f ? kvq_to_e4m3(__fdiv_rn(v[j], rs)) : (uint8_t)0;

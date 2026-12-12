@@ -6,6 +6,7 @@
 
 use std::os::raw::{c_int, c_void};
 
+use crate::kernels::KvDtype;
 use crate::{CudaResult, Stream};
 
 /// Output mode for [`sconv_static`] and [`sconv_dynamic`].
@@ -198,7 +199,8 @@ extern "C" {
         hd: c_int,
         d_rel: c_int,
         ring_cap: c_int,
-        kv_stride: i64,
+        kv_fmt: c_int,
+        kv_slot_bytes: i64,
         qk_clip_thresh: f32,
         rel_clip_thresh: f32,
         is_global: c_int,
@@ -249,7 +251,8 @@ extern "C" {
         rel_extent: c_int,
         window: c_int,
         ring_cap: c_int,
-        kv_stride: i64,
+        kv_fmt: c_int,
+        kv_slot_bytes: i64,
         rel_is_f32: c_int,
         max_splits: c_int,
         stream: *mut c_void,
@@ -276,7 +279,8 @@ extern "C" {
         rel_extent: c_int,
         window: c_int,
         ring_cap: c_int,
-        kv_stride: i64,
+        kv_fmt: c_int,
+        kv_slot_bytes: i64,
         rel_transposed: c_int,
         stream: *mut c_void,
     ) -> c_int;
@@ -704,6 +708,13 @@ pub fn sconv_dynamic(
 }
 
 /// Fused Q/K/V/R post-norm, L2-clip, log-scale, and KV cache scatter.
+///
+/// `kv_dtype` / `kv_slot_bytes` describe the global cache (`ring_cap == 0`): its format and
+/// the byte stride between slots (an SWA ring, `ring_cap > 0`, is bf16 and ignores the
+/// stride; pass `Bf16, 0`).  With `Fp8` the K/V rows are written quantised
+/// (`kvq_row_bytes`, issue #62).  An unsupported combination (fp8 on a ring, with null
+/// caches, with `hd % 32 != 0` or a stride / pointer that is not 4-byte aligned; bf16 with
+/// an odd stride) is refused: `Err(-1)`.
 #[allow(clippy::too_many_arguments)]
 pub fn qkvr_prep(
     s: &Stream,
@@ -723,7 +734,8 @@ pub fn qkvr_prep(
     hd: usize,
     d_rel: usize,
     ring_cap: usize,
-    kv_stride: i64,
+    kv_dtype: KvDtype,
+    kv_slot_bytes: i64,
     qk_clip_thresh: f32,
     rel_clip_thresh: f32,
     is_global: bool,
@@ -749,7 +761,8 @@ pub fn qkvr_prep(
             hd as c_int,
             d_rel as c_int,
             ring_cap as c_int,
-            kv_stride,
+            kv_dtype.code(),
+            kv_slot_bytes,
             qk_clip_thresh,
             rel_clip_thresh,
             is_global as c_int,
@@ -831,7 +844,8 @@ pub fn attn_decode(
     rel_extent: usize,
     window: usize,
     ring_cap: usize,
-    kv_stride: i64,
+    kv_dtype: KvDtype,
+    kv_slot_bytes: i64,
     rel_is_f32: bool,
     max_splits: usize,
 ) -> CudaResult<()> {
@@ -855,7 +869,8 @@ pub fn attn_decode(
             rel_extent as c_int,
             window as c_int,
             ring_cap as c_int,
-            kv_stride,
+            kv_dtype.code(),
+            kv_slot_bytes,
             rel_is_f32 as c_int,
             max_splits as c_int,
             s.as_ptr(),
@@ -888,7 +903,8 @@ pub fn attn_prefill(
     rel_extent: usize,
     window: usize,
     ring_cap: usize,
-    kv_stride: i64,
+    kv_dtype: KvDtype,
+    kv_slot_bytes: i64,
     rel_transposed: bool,
 ) -> CudaResult<()> {
     check(unsafe {
@@ -913,7 +929,8 @@ pub fn attn_prefill(
             rel_extent as c_int,
             window as c_int,
             ring_cap as c_int,
-            kv_stride,
+            kv_dtype.code(),
+            kv_slot_bytes,
             rel_transposed as c_int,
             s.as_ptr(),
         )
@@ -1324,7 +1341,7 @@ mod tests {
             let outb = DeviceBuf::new(t_n * nq * hd * 2).unwrap();
             let idb = DeviceBuf::new(t_n * 4).unwrap();
             let posb = DeviceBuf::new(t_n * 4).unwrap();
-            let kv_stride = if c.ring_cap > 0 { 0 } else { (per_slot * row) as i64 };
+            let kv_slot_bytes = if c.ring_cap > 0 { 0 } else { (per_slot * row * 2) as i64 };
 
             // run rows [t0, t0 + n) as one batch; slot = row index
             let run = |t0: usize, n: usize| -> Vec<u16> {
@@ -1357,7 +1374,8 @@ mod tests {
                     if c.rel { rel_extent } else { 0 },
                     c.window,
                     c.ring_cap,
-                    kv_stride,
+                    KvDtype::Bf16,
+                    kv_slot_bytes,
                     c.rel_f32,
                     128,
                 )

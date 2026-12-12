@@ -27,6 +27,21 @@ use crate::vision_inkling2::Inkling2VisionTower;
 const ATTN_DEC_MAX_SPLITS: usize = 48;
 const SMALL_T_THRESHOLD: usize = 16;
 
+/// The KV formats Inkling2's global-attention cache can hold: bf16 and fp8 (issue #62).
+/// The SWA rings and the DSpark drafter's KV are always bf16.  NVFP4 is refused: its
+/// 16-element block amax does not fit the fused writer's lane-strided rows, and its quality
+/// on Inkling is unmeasured.  Called at every entry (engine options, the memory plan, the
+/// runner) so the refusal comes before any weights are opened.
+pub(crate) fn inkling2_kv_dtype_ok(kv_dtype: KvDtype) -> Result<(), String> {
+    match kv_dtype {
+        KvDtype::Bf16 | KvDtype::Fp8 => Ok(()),
+        KvDtype::Nvfp4 => Err(format!(
+            "Inkling2 supports bf16 and fp8 KV caches (got {})",
+            kv_dtype.name()
+        )),
+    }
+}
+
 fn moed_max_t() -> usize {
     static MAX_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX_T.get_or_init(|| {
@@ -680,12 +695,7 @@ impl Inkling2StatePlan {
         paged: bool,
         kv_dtype: KvDtype,
     ) -> Result<Self, String> {
-        if kv_dtype != KvDtype::Bf16 {
-            return Err(format!(
-                "Inkling2 only supports bf16 KV cache in v1 (got {})",
-                kv_dtype.name()
-            ));
-        }
+        inkling2_kv_dtype_ok(kv_dtype)?;
         let visits = cfg.effective_visits();
         let num_global_visits = visits.iter().filter(|&&(_, p, _)| cfg.is_global_layer(p)).count();
         let num_swa_visits = visits.len() - num_global_visits;
@@ -1593,12 +1603,7 @@ impl Inkling2Runner {
                 cfg.loop_config.gate_rank
             ));
         }
-        if kv_dtype != KvDtype::Bf16 {
-            return Err(format!(
-                "Inkling2 only supports bf16 KV cache in v1 (got {})",
-                kv_dtype.name()
-            ));
-        }
+        inkling2_kv_dtype_ok(kv_dtype)?;
 
         let qcfg = match &model_cfg.quant {
             QuantScheme::Inkling2Mixed(q) => Some(q),
@@ -3176,26 +3181,31 @@ impl Inkling2Runner {
         let q_scale = rt.store.device_ptr(lw.q_l2_clip_scale)?;
         let rel_scale = rt.store.device_ptr(lw.rel_l2_clip_scale)?;
 
-        let (kv_k_buf, kv_v_buf, ring_cap, kv_stride) = match visit_kv {
+        // The cache the visit reads, with its format and slot stride in bytes: the global
+        // cache is bf16 or fp8 (`--kv-cache-dtype`, #62); the SWA rings are always bf16.
+        let (kv_k_buf, kv_v_buf, ring_cap, kv_dtype, kv_slot_bytes) = match visit_kv {
             VisitKv::Global(g_idx) => (
                 self.state.global_kv.kv_k_layer(g_idx),
                 self.state.global_kv.kv_v_layer(g_idx),
                 0usize,
-                (self.state.global_kv.kv_slot_bytes() / 2) as i64,
+                self.state.kv_dtype,
+                self.state.global_kv.kv_slot_bytes() as i64,
             ),
             VisitKv::Swa(s_idx) => (
                 self.state.swa_k.at(s_idx, 0),
                 self.state.swa_v.at(s_idx, 0),
                 self.state.ring_cap,
+                KvDtype::Bf16,
                 0i64,
             ),
         };
 
-        let (prep_kv_k, prep_kv_v, prep_ring_cap, prep_stride) =
+        let (prep_kv_k, prep_kv_v, prep_ring_cap, prep_dtype, prep_slot_bytes) =
             if lw.is_global || t <= SMALL_T_THRESHOLD {
-                (kv_k_buf, kv_v_buf, ring_cap, kv_stride)
+                (kv_k_buf, kv_v_buf, ring_cap, kv_dtype, kv_slot_bytes)
             } else {
-                (std::ptr::null_mut(), std::ptr::null_mut(), 0usize, 0i64)
+                // SWA prefill: K/V stay in the scratch workspace (committed to the ring after)
+                (std::ptr::null_mut(), std::ptr::null_mut(), 0usize, KvDtype::Bf16, 0i64)
             };
 
         inkling2::qkvr_prep(
@@ -3216,7 +3226,8 @@ impl Inkling2Runner {
             hd,
             d_rel,
             prep_ring_cap,
-            prep_stride,
+            prep_dtype,
+            prep_slot_bytes,
             self.cfg.qk_l2_clip_threshold as f32,
             self.cfg.rel_l2_clip_threshold as f32,
             lw.is_global,
@@ -3260,7 +3271,8 @@ impl Inkling2Runner {
                 rel_extent,
                 window,
                 ring_cap,
-                kv_stride,
+                kv_dtype,
+                kv_slot_bytes,
                 true,
                 ATTN_DEC_MAX_SPLITS,
             )
@@ -3296,7 +3308,8 @@ impl Inkling2Runner {
                 rel_extent,
                 window,
                 ring_cap,
-                kv_stride,
+                kv_dtype,
+                kv_slot_bytes,
                 true,
             )
             .map_err(|e| format!("v{v} attn_prefill: {e}"))?;
@@ -4048,5 +4061,64 @@ mod tests {
             fork_diff, 0.0,
             "forked state decode differed by {fork_diff}"
         );
+    }
+
+    /// Issue #62: the fp8 global KV cache end to end on the tiny model (hd 64, 2 kv heads:
+    /// 144-byte rows with 8 padding bytes).  Plumbing, not numerics (kvqcheck's Inkling arm
+    /// holds the kernels bit for bit): prefill across the SWA ring's wraparound and decode
+    /// under graphs stay finite, a forked slot decodes bit-identically, a pooled (paged)
+    /// cache gives the same logits as the dense one, the fp8 path really ran (the bf16
+    /// engine's logits differ), and NVFP4 is refused before any weight is opened.
+    #[test]
+    fn gpu_tiny_inkling2_fp8_kv() {
+        use tenyak_cuda::kernels::KvDtype;
+        let _gpu_guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let model_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/tiny-inkling2");
+        if !model_dir.exists() {
+            eprintln!("skipping gpu_tiny_inkling2_fp8_kv: missing {}", model_dir.display());
+            return;
+        }
+        let err = match Engine::with_kv_options(&model_dir, 128, 3, 1200, 16, None, KvDtype::Nvfp4) {
+            Ok(_) => panic!("nvfp4 KV must be refused for Inkling2"),
+            Err(e) => e,
+        };
+        assert!(err.contains("bf16 and fp8"), "unexpected refusal: {err}");
+
+        let ids: Vec<u32> = (0..1120).map(|i| ((i * 73 + 19) % 320) as u32).collect();
+        // prefill 1100 tokens in chunks of 100 (ring wraparound), decode 10, fork, decode once more
+        // on both: (last decode logits, the fork's logits, graphs captured)
+        let drive = |kv_cache: Option<usize>, dtype: KvDtype| -> (Vec<f32>, Vec<f32>, usize) {
+            let mut engine = Engine::with_kv_options(&model_dir, 128, 3, 1200, 16, kv_cache, dtype)
+                .unwrap_or_else(|e| panic!("tiny engine ({}): {e}", dtype.name()));
+            let slot = engine.new_sequence().expect("slot");
+            for chunk in ids[..1100].chunks(100) {
+                let lg = engine.forward(slot, chunk).expect("chunk prefill");
+                assert!(lg.iter().all(|x| x.is_finite()), "non-finite prefill logits ({})", dtype.name());
+            }
+            let mut last = Vec::new();
+            for &tok in &ids[1100..1110] {
+                last = engine.forward(slot, &[tok]).expect("decode step");
+                assert!(last.iter().all(|x| x.is_finite()), "non-finite decode logits ({})", dtype.name());
+            }
+            let graphs = engine.graph_count();
+            let fork = engine.new_sequence().expect("fork slot");
+            engine.copy_prefix(slot, fork, 1110, 0).expect("copy_prefix");
+            engine.copy_running(slot, fork).expect("copy_running");
+            engine.set_seq_len(fork, 1110);
+            let a = engine.forward(slot, &[ids[1110]]).expect("decode on the original");
+            let b = engine.forward(fork, &[ids[1110]]).expect("decode on the fork");
+            assert_eq!(a, b, "a forked {} slot decodes differently", dtype.name());
+            (last, a, graphs)
+        };
+        let (fp8_last, fp8_fork, graphs) = drive(None, KvDtype::Fp8);
+        assert!(graphs >= 1, "expected CUDA graph capture for T=1 decode under fp8");
+        let (paged_last, paged_fork, _) = drive(Some(64 << 20), KvDtype::Fp8);
+        assert_eq!(fp8_last, paged_last, "a pooled fp8 cache gives other logits than a dense one");
+        assert_eq!(fp8_fork, paged_fork, "a pooled fp8 cache gives other fork logits than a dense one");
+        let (bf16_last, _, _) = drive(None, KvDtype::Bf16);
+        assert_ne!(fp8_last, bf16_last, "fp8 and bf16 KV gave identical logits: the fp8 path did not run");
     }
 }
