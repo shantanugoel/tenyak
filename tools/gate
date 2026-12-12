@@ -826,7 +826,7 @@ class Gate:
             items.append(("fast", name, lambda: self.cargo_test("fast", name, cmd, **kw)))
 
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda"]
-        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=105)
+        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=173)
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
