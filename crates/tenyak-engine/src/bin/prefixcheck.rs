@@ -42,6 +42,22 @@
 //!   slot exactly the output it has when the copy is taken from an idle slot
 //!   holding the same state, and the copy the same output too.
 //!
+//! * the snapshot pool under pressure (tiny model only: the policy is host-side
+//!   bookkeeping): three conversations leave their prompt ends in a small pool
+//!   and a fourth, long prompt owes ~20 snapshots in a row.  Under the default
+//!   (tiered) policy each of the three still resumes at its prompt end after a
+//!   re-render that cuts its reply (bit-identical to the cold run), the shared
+//!   system block survives for a new conversation, and no protected snapshot
+//!   is evicted; under plain LRU (the control) they do not;
+//! * reply snapshots (`reply_every` K): a request that is still decoding takes a
+//!   snapshot of its live end every K committed tokens (two kept).  A next turn
+//!   submitted while it decodes resumes from the newest one, copied from the
+//!   busy slot, bit-identical to the cold run split where the slot's calls
+//!   ended (plain, MTP k = 1 and 3, DFlash2, DSpark); the decoding request
+//!   itself produces what it produces alone (plain; the same tokens under
+//!   speculation).  After the request is stopped, a next turn that diverges
+//!   from its live end resumes in place from a reply snapshot.
+//!
 //! Negative controls: a resume that skips the restore, one that restores all
 //! but the DeltaNet recurrences, and one that restores another snapshot must
 //! each make a snapshot hit differ from its cold reference; a copy that
@@ -58,7 +74,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use tenyak_engine::forward::ImageInput;
-use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, Fault, PrefixConfig, RestoreFault};
+use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, EvictPolicy, Fault, PrefixConfig, RestoreFault, REPLY_KEEP};
 use tenyak_engine::prefixstore::{StoreFault, BLOCK};
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
@@ -497,6 +513,355 @@ fn store_scenario(
     (steps, digests, stats, evicted)
 }
 
+/// [`Rec`] with the ids in `ban` masked before sampling, so a reply of the
+/// random tiny model never ends (an end-of-sequence id) or holds a vision
+/// placeholder (which ends every match).
+struct MaskRec {
+    rec: Rec,
+    ban: Rc<Vec<usize>>,
+}
+
+impl RequestHooks for MaskRec {
+    fn sample(&mut self, row: &mut [f32]) -> u32 {
+        for &b in self.ban.iter() {
+            if let Some(x) = row.get_mut(b) {
+                *x = f32::NEG_INFINITY;
+            }
+        }
+        self.rec.sample(row)
+    }
+    fn on_token(&mut self, t: u32) -> bool {
+        self.rec.on_token(t)
+    }
+    fn on_finish(&mut self, tokens: &[u32], reason: FinishReason) {
+        self.rec.on_finish(tokens, reason)
+    }
+    fn on_admit(&mut self, cached: usize) {
+        self.rec.on_admit(cached)
+    }
+}
+
+/// What the pool-pressure scenario needs: a system block `s` (cut at its end,
+/// then the message marker `mk`), three conversations' user messages, a long
+/// prompt `l`, their next messages and a fourth conversation's.
+struct PoolPrompts {
+    s: Vec<u32>,
+    mk: u32,
+    users: Vec<Vec<u32>>,
+    l: Vec<u32>,
+    next: Vec<Vec<u32>>,
+    m: usize,
+}
+
+struct PoolOut {
+    /// The three conversations' next turns, the new conversation's turn.
+    turns: Vec<Step>,
+    stats: tenyak_engine::prefix::PrefixStats,
+    /// `check_invariants` failures, with the request they followed.
+    invariants: Vec<String>,
+}
+
+/// Three conversations share a system block and leave their prompt ends in a
+/// pool of 8 snapshots on 4 slots; a long prompt then owes ~20 snapshots in
+/// one prefill.  Then each conversation's next turn (its reply cut in half:
+/// a re-render that differs, so the live end does not match and the prompt
+/// end is what resumes) and a new conversation on the same system block.
+fn pool_pressure(ctx: &mut Ctx, pp: &PoolPrompts, policy: EvictPolicy) -> PoolOut {
+    // 2 snapshots per slot, with reply snapshots off
+    let pcfg = PrefixConfig { checkpoints: 2, min_spacing: 16, min_split: 8, reply_every: 0, ..ctx.pcfg.clone() };
+    let mut sc = ctx.sched_cfg(0, Fault::None, pcfg);
+    sc.prefix_cache_mut().unwrap().set_evict_policy(policy);
+    let mut invariants = Vec::new();
+    let mut check = |sc: &Scheduler, what: &str| {
+        if let Err(e) = sc.check_invariants() {
+            invariants.push(format!("after {what}: {e}"));
+        }
+    };
+    let conv = |i: usize| -> Req {
+        let mut t = pp.s.clone();
+        t.push(pp.mk);
+        t.extend(&pp.users[i]);
+        Req { tokens: t, max_new: pp.m, images: Vec::new(), points: vec![pp.s.len()] }
+    };
+    let mut firsts = Vec::new();
+    for i in 0..3 {
+        let st = ctx.run(&mut sc, "pool: conversation", &conv(i));
+        check(&sc, "a first turn");
+        firsts.push(st);
+    }
+    // the long prompt: the system block, a boundary every 16 tokens, ~20 snapshots
+    let mut l = pp.s.clone();
+    l.push(pp.mk);
+    l.extend(&pp.l);
+    let points: Vec<usize> = (0..).map(|j| pp.s.len() + 16 * j).take_while(|&c| c < l.len() - 8).collect();
+    ctx.run(&mut sc, "pool: long prompt", &Req { tokens: l, max_new: 2, images: Vec::new(), points });
+    check(&sc, "the long prompt");
+    let mut turns = Vec::new();
+    for (i, f) in firsts.iter().enumerate() {
+        let mut t = f.req.tokens.clone();
+        t.extend(&f.out.tokens[..(f.out.tokens.len() / 2).max(1)]);
+        t.extend(&pp.next[i]);
+        turns.push(ctx.run(&mut sc, "pool: next turn, reply cut", &req(t, pp.m)));
+        check(&sc, "a next turn");
+    }
+    // a new conversation on the same system block
+    let mut t = pp.s.clone();
+    t.push(pp.mk);
+    t.extend(&pp.users[3]);
+    turns.push(ctx.run(&mut sc, "pool: new conversation", &Req { tokens: t, max_new: pp.m, images: Vec::new(), points: vec![pp.s.len()] }));
+    check(&sc, "the new conversation");
+    let stats = sc.prefix_cache().unwrap().stats();
+    ctx.put(sc);
+    PoolOut { turns, stats, invariants }
+}
+
+/// Prompts of the reply-snapshot scenario.
+struct ReplyPrompts {
+    /// The history prompt.
+    q: Vec<u32>,
+    y: Vec<u32>,
+    z: Vec<u32>,
+    /// Reply snapshot interval, and the reply length of B and the one
+    /// after the stop.
+    k: usize,
+    m: usize,
+    /// Ids a reply must never sample.
+    ban: Rc<Vec<usize>>,
+}
+
+/// What [`reply_run`] saw.
+struct ReplyRun {
+    /// A (cancelled) and B.
+    a: Out,
+    b: Step,
+    adm_a: Admission,
+    /// `Reply` positions in A's slot when B was admitted, most replies ever
+    /// held by it, and `reply_snapshots` at B's admission.
+    replies_at_b: Vec<usize>,
+    max_replies: usize,
+    snaps_at_b: u64,
+    /// B's slot at its end (digest) and the invariant failures.
+    digest: Vec<(&'static str, u64)>,
+    invariants: Vec<String>,
+    /// 5c: the next turn after A was stopped, its slot being A's.
+    after_stop: Option<Step>,
+}
+
+/// A decodes `Q` and takes a reply snapshot every `k` tokens; when it has
+/// emitted `g = 3.5 k` tokens, B (`Q`, `A`'s first `g` tokens, `y`) is
+/// submitted.  The step that admits B copies A's slot (A decoding: a decode-only
+/// step) and A is then cancelled, so B prefills and decodes alone, in the same
+/// calls as its cold reference.  `stop`: afterwards a turn that cuts A's reply
+/// at 2.5 k resumes in A's own slot, from its reply snapshot.
+fn reply_run(ctx: &mut Ctx, rp: &ReplyPrompts, spec: usize, fault: Fault, stop: bool) -> ReplyRun {
+    let k = rp.k;
+    let g = 3 * k + k / 2;
+    let pcfg = PrefixConfig { reply_every: k, ..ctx.pcfg.clone() };
+    let mut sc = ctx.sched_cfg(spec, fault, pcfg);
+    let mut invariants = Vec::new();
+    let mut adms: Vec<(u64, Admission)> = Vec::new();
+    let oa = Rc::new(RefCell::new(Out::default()));
+    let masked = |out: &Rc<RefCell<Out>>| -> Box<dyn RequestHooks> {
+        Box::new(MaskRec { rec: Rec { out: out.clone(), seed: None }, ban: rp.ban.clone() })
+    };
+    let id_a = sc.submit_with(rp.q.clone(), g + 24, Vec::new(), None, Vec::new(), Some(masked(&oa))).expect("submit");
+    let mut max_replies = 0usize;
+    let mut slot_a = None;
+    let mut guard = 0;
+    while oa.borrow().tokens.len() < g {
+        sc.step().expect("step");
+        adms.extend(sc.take_admissions());
+        if slot_a.is_none() {
+            slot_a = adms.iter().find(|a| a.0 == id_a).map(|a| a.1.slot);
+        }
+        if let Some(sl) = slot_a {
+            let e = sc.prefix_cache().unwrap().entry(sl).unwrap();
+            max_replies = max_replies.max(e.snapshots.iter().filter(|x| x.1 == CachePoint::Reply).count());
+        }
+        guard += 1;
+        assert!(guard < 10_000, "A never reached {g} tokens");
+    }
+    let slot_a = slot_a.expect("A was admitted");
+    let a_tokens = oa.borrow().tokens.clone();
+    let mut tb = rp.q.clone();
+    tb.extend(&a_tokens[..g]);
+    tb.extend(&rp.y);
+    let b_req = req(tb, rp.m);
+    let ob = Rc::new(RefCell::new(Out::default()));
+    let id_b = ctx.submit(&mut sc, &b_req, &ob);
+    sc.step().expect("step");
+    adms.extend(sc.take_admissions());
+    if let Err(e) = sc.check_invariants() {
+        invariants.push(format!("after B's admission: {e}"));
+    }
+    let snaps_at_b = sc.prefix_cache().unwrap().stats().reply_snapshots;
+    let replies_at_b: Vec<usize> =
+        sc.prefix_cache().unwrap().entry(slot_a).unwrap().snapshots.iter().filter(|x| x.1 == CachePoint::Reply).map(|x| x.0).collect();
+    sc.cancel(id_a);
+    while !sc.is_idle() {
+        sc.step().expect("step");
+    }
+    adms.extend(sc.take_admissions());
+    if let Err(e) = sc.check_invariants() {
+        invariants.push(format!("after B: {e}"));
+    }
+    let adm_a = adms.iter().find(|a| a.0 == id_a).expect("A's admission").1.clone();
+    let adm_b = adms.iter().find(|a| a.0 == id_b).expect("B's admission").1.clone();
+    let digest = sc.engine().slot_digest(adm_b.slot).expect("digest");
+    let splits = adm_b.splits.clone();
+    let b = Step { name: "reply: B, submitted while A decodes", req: b_req, out: ob.borrow().clone(), adm: adm_b, splits };
+    let a = oa.borrow().clone();
+    let after_stop = stop.then(|| {
+        // a re-render that cut A's reply at 2.5 k: A's live end does not match
+        let mut t = rp.q.clone();
+        t.extend(&a_tokens[..2 * k + k / 2]);
+        t.extend(&rp.z);
+        let st = ctx.run(&mut sc, "reply: next turn after A was stopped", &req(t, rp.m));
+        if let Err(e) = sc.check_invariants() {
+            invariants.push(format!("after the turn after the stop: {e}"));
+        }
+        st
+    });
+    ctx.put(sc);
+    ReplyRun { a, b, adm_a, replies_at_b, max_replies, snaps_at_b, digest, invariants, after_stop }
+}
+
+/// A decoding request's reply snapshots: see [`reply_run`].  `spec` 0 is plain
+/// decoding (exact positions, A against A alone, the stop turn); the others
+/// compare tokens and rows of B with its cold run, and the head's rows only
+/// at plain and MTP k = 1 (k >= 2 drafts write rows the trunk does not rebuild,
+/// which costs acceptance, not output).  Returns A's and B's outputs.
+#[allow(clippy::too_many_arguments)]
+fn reply_check(
+    ctx: &mut Ctx,
+    rp: &ReplyPrompts,
+    spec: usize,
+    name: &str,
+    plain_a: Option<&Out>,
+    digest_too: bool,
+    want_head: bool,
+    fail: &mut dyn FnMut(String),
+) -> Out {
+    let k = rp.k;
+    let ql = rp.q.len();
+    let g = 3 * k + k / 2;
+    let plain = spec == 0;
+    let r = reply_run(ctx, rp, spec, Fault::None, plain);
+    let b = &r.b;
+    let a = &b.adm;
+    let (cold, dc) = ctx.cold_spec(b, spec);
+    let same = cold.hashes == b.out.hashes && cold.tokens == b.out.tokens && !b.out.hashes.is_empty();
+    let diff: Vec<&str> = if digest_too { r.digest.iter().zip(&dc).filter(|(x, y)| x.1 != y.1).map(|(x, _)| x.0).collect() } else { Vec::new() };
+    println!(
+        "{name} reply snapshots: B resumed at Q+{} ({}), copied from busy slot {} (A decoding, {} tokens out); A holds replies at {:?}, {} snapshots taken; {} logits rows {} the cold run split alike{}",
+        a.cached.saturating_sub(ql),
+        a.source.map_or("miss", |s| s.as_str()),
+        a.from,
+        r.a.tokens.len(),
+        r.replies_at_b.iter().map(|p| p - ql).collect::<Vec<_>>(),
+        r.snaps_at_b,
+        b.out.hashes.len(),
+        if same { "bit-identical to" } else { "DIFFER from" },
+        if digest_too { if diff.is_empty() { ", state at the end identical (every part)".to_string() } else { format!(", state DIFFERS in {diff:?}") } } else { String::new() }
+    );
+    let mut ok = a.source == Some(CachePoint::Reply)
+        && a.from_busy
+        && a.copied
+        && a.from == r.adm_a.slot
+        && a.cached > ql
+        && a.cached <= ql + g
+        && r.max_replies <= REPLY_KEEP
+        && !r.replies_at_b.is_empty()
+        && (a.head || !want_head);
+    if plain {
+        // exact positions: replies at K, 2K, 3K (the first rolled off)
+        ok &= a.cached == ql + 3 * k && r.snaps_at_b == 3 && r.replies_at_b == vec![ql + 2 * k, ql + 3 * k];
+    }
+    if !ok {
+        fail(format!(
+            "{name}: reply resume wrong: cached {} (Q {ql}) source {:?} from_busy {} copied {} from {} (A slot {}), A held at most {} replies ({:?}), {} snapshots",
+            a.cached, a.source, a.from_busy, a.copied, a.from, r.adm_a.slot, r.max_replies, r.replies_at_b, r.snaps_at_b
+        ));
+    }
+    if !same || !diff.is_empty() {
+        fail(format!("{name}: a reply-snapshot hit differs from its cold reference"));
+    }
+    for e in &r.invariants {
+        fail(format!("{name}: invariants {e}"));
+    }
+    if let Some(pa) = plain_a {
+        let n = r.a.tokens.len().min(pa.tokens.len());
+        if r.a.tokens[..n] != pa.tokens[..n] || n <= g {
+            fail(format!("{name}: A's tokens differ from plain decoding's"));
+        }
+    }
+    if let Some(st) = &r.after_stop {
+        // A's slot held replies at 2K and 3K; the turn cuts A's reply at 2.5 K.
+        // The state comes from a holder: A's slot (in place, or copied out when
+        // an empty slot would lose less than A's slot, which holds 7 tokens past
+        // the resume point) or B's, which copied the same snapshot
+        let ok = st.adm.source == Some(CachePoint::Reply)
+            && st.adm.cached == ql + 2 * k
+            && (st.adm.from == r.adm_a.slot || st.adm.from == r.b.adm.slot);
+        let cold = ctx.cold(st);
+        let same = cold.hashes == st.out.hashes && cold.tokens == st.out.tokens && !st.out.hashes.is_empty();
+        println!(
+            "{name} reply snapshots, after A was stopped: next turn (A's reply cut at Q+{}) resumed at Q+{} ({}, {} slot {} into slot {}), {} logits rows {} the cold run",
+            2 * k + k / 2,
+            st.adm.cached.saturating_sub(ql),
+            st.adm.source.map_or("miss", |s| s.as_str()),
+            if st.adm.copied { "copied from" } else { "in place, from" },
+            st.adm.from,
+            st.adm.slot,
+            st.out.hashes.len(),
+            if same { "bit-identical to" } else { "DIFFER from" }
+        );
+        if !ok || !same {
+            fail(format!("{name}: the turn after a stop did not resume from a reply snapshot of a holder, or differs ({:?})", st.adm));
+        }
+        // A alone, with reply snapshots off, and as long as A ran: the same rows
+        let mut sc = ctx.sched(0, Fault::None);
+        let oa = Rc::new(RefCell::new(Out::default()));
+        let hooks: Box<dyn RequestHooks> = Box::new(MaskRec { rec: Rec { out: oa.clone(), seed: None }, ban: rp.ban.clone() });
+        sc.submit_with(rp.q.clone(), r.a.tokens.len(), Vec::new(), None, Vec::new(), Some(hooks)).expect("submit");
+        while !sc.is_idle() {
+            sc.step().expect("step");
+        }
+        ctx.put(sc);
+        let alone = oa.borrow().clone();
+        let same_a = alone.tokens == r.a.tokens && alone.hashes == r.a.hashes;
+        println!(
+            "{name} reply snapshots: A ({} rows) {} A alone with reply snapshots off",
+            r.a.hashes.len(),
+            if same_a { "identical to" } else { "DIFFERS from" }
+        );
+        if !same_a {
+            fail(format!("{name}: taking reply snapshots changed A's output"));
+        }
+    }
+    r.a
+}
+
+/// Negative controls of [`reply_check`]: a restore that skips the recurrent
+/// state, or restores another snapshot, must make B differ from its cold run.
+fn reply_controls(ctx: &mut Ctx, rp: &ReplyPrompts, fail: &mut dyn FnMut(String)) {
+    let good = reply_run(ctx, rp, 0, Fault::None, false);
+    let (cold, _) = ctx.cold_spec(&good.b, 0);
+    for fault in [Fault::SkipRecurrent, Fault::WrongSnapshot] {
+        let r = reply_run(ctx, rp, 0, fault, false);
+        let same_req = r.b.req.tokens == good.b.req.tokens && r.b.adm.cached == good.b.adm.cached && r.b.adm.source == Some(CachePoint::Reply);
+        let differs = r.b.out.hashes != cold.hashes;
+        println!(
+            "NEGATIVE CONTROL {fault:?} (reply): B differs from its cold reference: {}{}",
+            if differs { "yes" } else { "NO" },
+            if same_req && differs { " (ok)" } else { "" }
+        );
+        if !same_req || !differs {
+            fail(format!("negative control {fault:?} (reply) was not caught"));
+        }
+    }
+}
+
 fn clone_step(st: &Step) -> Step {
     Step { name: st.name, req: st.req.clone(), out: st.out.clone(), adm: st.adm.clone(), splits: st.splits.clone() }
 }
@@ -915,8 +1280,81 @@ fn main() {
     }
     // copying from a busy slot
     busy_copy_check(&mut ctx, &sh, 0, "plain", &mut fail);
+    // reply snapshots: a request still decoding offers its live end
+    let rp = {
+        let mut ban: Vec<usize> = eos_tokens.iter().map(|&t| t as usize).collect();
+        ban.extend(image_token.map(|t| t as usize));
+        ban.extend(video_token.map(|t| t as usize));
+        let (q, y, z, k) = if tiny { (text(90, 60), text(91, 8), text(92, 8), 4) } else { (text(90, 2000), text(91, 120), text(92, 120), 16) };
+        ReplyPrompts { q, y, z, k, m, ban: Rc::new(ban) }
+    };
+    let plain_a = reply_check(&mut ctx, &rp, 0, "plain", None, true, false, &mut fail);
+    reply_controls(&mut ctx, &rp, &mut fail);
     if has_head {
         busy_copy_check(&mut ctx, &sh, 1, "MTP k=1", &mut fail);
+        reply_check(&mut ctx, &rp, 1, "MTP k=1", Some(&plain_a), true, true, &mut fail);
+        reply_check(&mut ctx, &rp, 3, "MTP k=3", Some(&plain_a), false, true, &mut fail);
+    }
+    // the snapshot pool under pressure (host-side policy: the tiny model is enough)
+    if tiny {
+        let pp = PoolPrompts {
+            s: text(100, 40),
+            mk: sh.mk,
+            users: (0..4).map(|i| text(110 + i, 24)).collect(),
+            l: text(120, 300),
+            next: (0..4).map(|i| text(130 + i, 12)).collect(),
+            m,
+        };
+        let plen = |i: usize| pp.s.len() + 1 + pp.users[i].len();
+        let fair = pool_pressure(&mut ctx, &pp, EvictPolicy::Fair);
+        let mut at_end = 0usize;
+        let mut same_all = true;
+        for (i, st) in fair.turns.iter().take(3).enumerate() {
+            let a = &st.adm;
+            if a.source == Some(CachePoint::PromptEnd) && !a.copied && a.cached == plen(i) {
+                at_end += 1;
+            }
+            let cold = ctx.cold(st);
+            same_all &= cold.hashes == st.out.hashes && cold.tokens == st.out.tokens && !st.out.hashes.is_empty();
+        }
+        let n = &fair.turns[3].adm;
+        let st = &fair.stats;
+        println!(
+            "pool pressure (fair): {at_end} of 3 conversations resumed at their prompt end after a 20-snapshot prompt ({} evictions, {} of them protected, mean depth {:.0}), a new conversation resumed at {} ({}), {}",
+            st.evictions,
+            st.evicted_protected,
+            st.evicted_depth as f64 / st.evictions.max(1) as f64,
+            n.cached,
+            n.source.map_or("miss", |s| s.as_str()),
+            if same_all { "all bit-identical to their cold runs" } else { "some DIFFER from their cold runs" }
+        );
+        if at_end != 3 || !same_all || n.source != Some(CachePoint::Message) || n.cached != pp.s.len() || st.evictions < 19 || st.evicted_protected != 0 {
+            fail(format!(
+                "pool pressure (fair): {at_end} of 3 resumed at their prompt end, the new conversation at {} ({:?}), {} evictions, {} protected",
+                n.cached, n.source, st.evictions, st.evicted_protected
+            ));
+        }
+        for e in &fair.invariants {
+            fail(format!("pool pressure (fair): invariants {e}"));
+        }
+        let lru = pool_pressure(&mut ctx, &pp, EvictPolicy::Lru);
+        let short = lru.turns.iter().take(3).enumerate().filter(|(i, t)| t.adm.cached < plen(*i)).count();
+        let sys_gone = lru.turns[3].adm.cached < pp.s.len();
+        let ok = short >= 1 && lru.stats.evicted_protected >= 1;
+        println!(
+            "NEGATIVE CONTROL lru: {short} of 3 resumed short of their prompt end, system block evicted: {}, {} protected evictions{}",
+            if sys_gone { "yes" } else { "no" },
+            lru.stats.evicted_protected,
+            if ok { " (ok)" } else { "" }
+        );
+        if !ok {
+            fail("negative control lru (pool pressure) was not caught".into());
+        }
+        for e in &lru.invariants {
+            fail(format!("pool pressure (lru): invariants {e}"));
+        }
+    } else {
+        println!("pool pressure: tiny model only (host-side policy)");
     }
 
     // ---- the prefix store: 8 conversations on 4 slots ------------------------
@@ -1259,6 +1697,7 @@ fn main() {
     if has_dspark {
         check_spec("DSpark", &mut ctx, 1, false, &mut fail);
         busy_copy_check(&mut ctx, &sh, 1, "DSpark", &mut fail);
+        reply_check(&mut ctx, &rp, 1, "DSpark", Some(&plain_a), false, false, &mut fail);
         check_spec("DSpark sampled", &mut ctx, 1, true, &mut fail);
     }
     if let Ok(df) = std::env::var("TENYAK_DFLASH") {
@@ -1276,6 +1715,7 @@ fn main() {
         }
         check_spec("DFlash2", &mut ctx, 1, false, &mut fail);
         busy_copy_check(&mut ctx, &sh, 1, "DFlash2", &mut fail);
+        reply_check(&mut ctx, &rp, 1, "DFlash2", Some(&plain_a), false, false, &mut fail);
         check_spec("DFlash2 sampled", &mut ctx, 1, true, &mut fail);
     }
 

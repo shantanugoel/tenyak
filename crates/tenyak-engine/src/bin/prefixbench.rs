@@ -26,18 +26,43 @@
 //! turn's TTFT and cached tokens per conversation, and the memory the prefix
 //! cache holds (`TENYAK_KV_CACHE_GB` pools the KV cache, as elsewhere).
 //!
+//! `--agent a|b|a,b` reproduces issue #59 (agent clients with long prompts), in
+//! two separate phases, each on `--slots` slots (default 4):
+//!
+//! * **A, the snapshot pool**: four conversations (`--agent-hist`, the long
+//!   one last, all behind one `--agent-sys` system block, message boundaries
+//!   every `--agent-msg-every`) take their first turns, the long one last,
+//!   then `--agent-turns` turns round-robin.  Arms: the eviction policy
+//!   (`--evict lru|fair|both`) times how the next turn re-renders the reply
+//!   (`--rerender exact|cut|both`; `cut` keeps its first half, as a stop
+//!   overshoot or a re-tokenised reply would, so the next turn needs the
+//!   conversation's prompt-end snapshot).  Reports each turn's resume point and
+//!   TTFT, the pool's evictions, and whether the system block is still cached.
+//! * **B, resume from a busy slot**: one `--agent-long` token prompt generating
+//!   `--agent-long-reply` tokens; after `--agent-overlap` of them its next turn
+//!   is sent (a free slot copies it from the busy one).  Arms:
+//!   `--reply-every 0|N|both` (both = 0 and 64), `--agent-reps` times,
+//!   alternated.  Reports that turn's resume point and TTFT and the first
+//!   turn's solo decode tok/s.
+//!
+//! Every request masks the EOS and vision placeholder ids, so replies reach
+//! their length and never end a match.  `--json FILE` writes one object per arm.
+//!
 //! ```text
+//! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --agent a,b --json tmp/g8/after.json
 //! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --history 8192,32000,65536
 //! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --splitcost 1536,3072,8192,16384,32768
 //! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --shared 4096,16384,65536
 //! tools/gpu --exclusive ./target/release/prefixbench models/qwen4-35b-a3b --interleave 8 --slots 4 --store-gb 4 --history 4096
 //! ```
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
-use tenyak_engine::prefix::PrefixConfig;
-use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_engine::prefix::{Admission, CachePoint, EvictPolicy, PrefixConfig, PrefixStats};
+use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
 
 /// Submit, step until the request emits, then run it to the end.  Returns
@@ -66,6 +91,473 @@ fn turn_at(sc: &mut Scheduler, prompt: &[u32], n: usize, splits: Vec<usize>, poi
     (ttft.unwrap_or(f64::NAN), out, cached)
 }
 
+// ---------------------------------------------------------------- --agent
+
+/// Greedy decoding with the EOS and vision placeholder ids masked, so a
+/// reply always reaches its length (and a placeholder never ends a match).
+struct Masked {
+    out: Rc<RefCell<Vec<u32>>>,
+    ban: Rc<Vec<usize>>,
+}
+
+impl RequestHooks for Masked {
+    fn sample(&mut self, row: &mut [f32]) -> u32 {
+        for &b in self.ban.iter() {
+            if let Some(x) = row.get_mut(b) {
+                *x = f32::NEG_INFINITY;
+            }
+        }
+        tenyak_engine::pick::argmax(row)
+    }
+    fn on_token(&mut self, t: u32) -> bool {
+        self.out.borrow_mut().push(t);
+        false
+    }
+    fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
+}
+
+struct AgentArgs {
+    phases: String,
+    hist: Vec<usize>,
+    sys: usize,
+    msg_every: usize,
+    new: usize,
+    reply: usize,
+    turns: usize,
+    long: usize,
+    long_reply: usize,
+    overlap: usize,
+    reps: usize,
+    evict: String,
+    rerender: String,
+    reply_every: String,
+    json: Option<std::path::PathBuf>,
+    slots: usize,
+}
+
+/// One request run to the end on its own: TTFT, its tokens, its admission.
+struct Turn {
+    ttft: f64,
+    out: Vec<u32>,
+    adm: Admission,
+}
+
+fn agent_turn(sc: &mut Scheduler, prompt: &[u32], n: usize, points: Vec<usize>, ban: &Rc<Vec<usize>>) -> Turn {
+    let t0 = Instant::now();
+    let out = Rc::new(RefCell::new(Vec::new()));
+    let hooks = Masked { out: out.clone(), ban: ban.clone() };
+    let id = sc.submit_with(prompt.to_vec(), n, Vec::new(), None, points, Some(Box::new(hooks))).expect("submit");
+    let mut ttft = None;
+    while !sc.is_idle() {
+        let r = sc.step().expect("step");
+        if ttft.is_none() && r.emitted.iter().any(|(i, _)| *i == id) {
+            ttft = Some(t0.elapsed().as_secs_f64());
+        }
+    }
+    sc.take_finished();
+    let adm = sc.take_admissions().into_iter().find(|a| a.0 == id).expect("an admission").1;
+    let out = out.borrow().clone();
+    Turn { ttft: ttft.unwrap_or(f64::NAN), out, adm }
+}
+
+fn src_name(a: &Admission) -> &'static str {
+    a.source.map_or("miss", |s| s.as_str())
+}
+
+/// One request of phase A.
+#[derive(Clone, Debug)]
+struct ReqA {
+    conv: usize,
+    turn: usize,
+    prompt: usize,
+    prev_end: usize,
+    cached: usize,
+    source: &'static str,
+    ttft: f64,
+}
+
+struct ArmA {
+    policy: &'static str,
+    rerender: &'static str,
+    reqs: Vec<ReqA>,
+    stats: PrefixStats,
+    sys_held: bool,
+    seconds: f64,
+}
+
+impl ArmA {
+    fn later(&self) -> impl Iterator<Item = &ReqA> {
+        self.reqs.iter().filter(|r| r.turn >= 2)
+    }
+    fn sum_cached(&self) -> usize {
+        self.later().map(|r| r.cached).sum()
+    }
+    fn sum_ttft(&self) -> f64 {
+        self.later().map(|r| r.ttft).sum()
+    }
+    /// Turn >= 2 requests that resumed short of the previous prompt's end.
+    fn short(&self) -> Vec<(usize, usize)> {
+        self.later().filter(|r| r.cached < r.prev_end).map(|r| (r.conv, r.turn)).collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase_a(
+    eng: &mut Option<Engine>,
+    budget: usize,
+    text: &[u32],
+    a: &AgentArgs,
+    ban: &Rc<Vec<usize>>,
+    policy: EvictPolicy,
+    cut: bool,
+) -> ArmA {
+    let t_arm = Instant::now();
+    let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
+    sc.enable_prefix_cache(PrefixConfig { reply_every: 0, ..PrefixConfig::default() }).expect("prefix cache");
+    let pc = sc.prefix_cache_mut().unwrap();
+    pc.set_record(true);
+    pc.set_evict_policy(policy);
+    let n = a.hist.len();
+    // text layout: the system block, then each conversation's own window (its
+    // first-turn body, then `new` tokens for each later turn)
+    let sys = &text[..a.sys];
+    let mut start = vec![0usize; n];
+    let mut at = a.sys;
+    for c in 0..n {
+        start[c] = at;
+        at += (a.hist[c] - a.sys) + a.turns * a.new;
+    }
+    let mut prompts: Vec<Vec<u32>> = Vec::new();
+    let mut points: Vec<Vec<usize>> = Vec::new();
+    let mut reqs = Vec::new();
+    let mut replies: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for t in 1..=a.turns {
+        for c in 0..n {
+            let (prompt, prev_end) = if t == 1 {
+                let mut p = sys.to_vec();
+                p.extend(&text[start[c]..start[c] + a.hist[c] - a.sys]);
+                let mut pts = vec![a.sys];
+                let mut x = a.sys + a.msg_every;
+                while x < p.len() {
+                    pts.push(x);
+                    x += a.msg_every;
+                }
+                prompts.push(p.clone());
+                points.push(pts);
+                (p, 0)
+            } else {
+                let keep = if cut { replies[c].len() / 2 } else { replies[c].len() };
+                let prev_end = prompts[c].len();
+                let mut p = prompts[c].clone();
+                p.extend(&replies[c][..keep]);
+                points[c].push(p.len());
+                let off = start[c] + (a.hist[c] - a.sys) + (t - 2) * a.new;
+                p.extend(&text[off..off + a.new]);
+                prompts[c] = p.clone();
+                (p, prev_end)
+            };
+            let r = agent_turn(&mut sc, &prompt, a.reply, points[c].clone(), ban);
+            println!(
+                "  A {:>4} {:>5} conv {c} turn {t}: prompt {:>6}, resumed at {:>6} ({}{}), TTFT {:>7.0} ms",
+                policy_name(policy),
+                if cut { "cut" } else { "exact" },
+                prompt.len(),
+                r.adm.cached,
+                src_name(&r.adm),
+                if t > 1 && r.adm.cached < prev_end { ", SHORT of the previous prompt" } else { "" },
+                r.ttft * 1e3
+            );
+            reqs.push(ReqA { conv: c, turn: t, prompt: prompt.len(), prev_end, cached: r.adm.cached, source: src_name(&r.adm), ttft: r.ttft });
+            replies[c] = r.out;
+        }
+    }
+    let pc = sc.prefix_cache().unwrap();
+    let stats = pc.stats();
+    let sys_held = (0..sc.engine().slots()).any(|s| pc.entry(s).is_some_and(|e| e.snapshots.iter().any(|&(p, _)| p == a.sys)));
+    *eng = Some(sc.into_engine());
+    ArmA { policy: policy_name(policy), rerender: if cut { "cut" } else { "exact" }, reqs, stats, sys_held, seconds: t_arm.elapsed().as_secs_f64() }
+}
+
+fn policy_name(p: EvictPolicy) -> &'static str {
+    match p {
+        EvictPolicy::Lru => "lru",
+        EvictPolicy::Fair => "fair",
+    }
+}
+
+struct ArmB {
+    reply_every: usize,
+    rep: usize,
+    /// Turn 2's admission and TTFT.
+    adm: Admission,
+    ttft: f64,
+    prompt2: usize,
+    /// Turn 1's decode tok/s from its first to its `overlap`-th token (nothing else running).
+    solo_tps: f64,
+    stats: PrefixStats,
+    seconds: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase_b(
+    eng: &mut Option<Engine>,
+    budget: usize,
+    text: &[u32],
+    a: &AgentArgs,
+    ban: &Rc<Vec<usize>>,
+    reply_every: usize,
+    rep: usize,
+) -> ArmB {
+    let t_arm = Instant::now();
+    let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
+    sc.enable_prefix_cache(PrefixConfig { reply_every, ..PrefixConfig::default() }).expect("prefix cache");
+    let pc = sc.prefix_cache_mut().unwrap();
+    pc.set_record(true);
+    // turn 1: the system block and its own window, boundaries every msg_every
+    let mut p1 = text[..a.sys].to_vec();
+    p1.extend(&text[a.sys..a.long]);
+    let mut points = vec![a.sys];
+    let mut x = a.sys + a.msg_every;
+    while x < p1.len() {
+        points.push(x);
+        x += a.msg_every;
+    }
+    let out1 = Rc::new(RefCell::new(Vec::new()));
+    let id1 = sc
+        .submit_with(p1.clone(), a.long_reply, Vec::new(), None, points.clone(), Some(Box::new(Masked { out: out1.clone(), ban: ban.clone() })))
+        .expect("submit");
+    let (mut first, mut last): (Option<(Instant, usize)>, Option<(Instant, usize)>) = (None, None);
+    let mut cum = 0usize;
+    while cum < a.overlap {
+        let r = sc.step().expect("step");
+        let k = r.emitted.iter().filter(|(i, _)| *i == id1).count();
+        if k > 0 {
+            cum += k;
+            let now = Instant::now();
+            if first.is_none() {
+                first = Some((now, cum));
+            }
+            last = Some((now, cum));
+        }
+        assert!(!sc.is_idle(), "turn 1 ended before the overlap point");
+    }
+    let solo_tps = match (first, last) {
+        (Some((t0, c0)), Some((t1, c1))) if c1 > c0 => (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64(),
+        _ => f64::NAN,
+    };
+    // turn 2: turn 1's prompt, the first `overlap` tokens of its reply, a new message
+    let mut p2 = p1.clone();
+    p2.extend(&out1.borrow()[..a.overlap]);
+    points.push(p2.len());
+    let off = a.long;
+    p2.extend(&text[off..off + a.new]);
+    let t0 = Instant::now();
+    let out2 = Rc::new(RefCell::new(Vec::new()));
+    let id2 = sc
+        .submit_with(p2.clone(), 64, Vec::new(), None, points, Some(Box::new(Masked { out: out2.clone(), ban: ban.clone() })))
+        .expect("submit");
+    let mut ttft = None;
+    while !sc.is_idle() {
+        let r = sc.step().expect("step");
+        if ttft.is_none() && r.emitted.iter().any(|(i, _)| *i == id2) {
+            ttft = Some(t0.elapsed().as_secs_f64());
+        }
+    }
+    sc.take_finished();
+    let adm = sc.take_admissions().into_iter().find(|x| x.0 == id2).expect("turn 2 admission").1;
+    let stats = sc.prefix_cache().unwrap().stats();
+    *eng = Some(sc.into_engine());
+    ArmB { reply_every, rep, adm, ttft: ttft.unwrap_or(f64::NAN), prompt2: p2.len(), solo_tps, stats, seconds: t_arm.elapsed().as_secs_f64() }
+}
+
+fn agent(dir: &Path, a: &AgentArgs) {
+    let cfg = tenyak_model::ModelConfig::from_dir(dir).expect("config");
+    let mut ban: Vec<usize> = cfg.common.eos_token_ids.iter().map(|&t| t as usize).collect();
+    ban.extend(cfg.image_token_id.map(|t| t as usize));
+    ban.extend(cfg.video_token_id.map(|t| t as usize));
+    let ban = Rc::new(ban);
+    let want_a = a.phases.split(',').any(|x| x == "a");
+    let want_b = a.phases.split(',').any(|x| x == "b");
+    assert!(want_a || want_b, "--agent takes a, b or a,b");
+    assert!(a.hist.iter().all(|&h| h > a.sys), "--agent-hist must exceed --agent-sys");
+    let loader = tenyak_engine::benchprompt::PromptLoader::new(dir).expect("prompt loader");
+    let sources: Vec<Vec<u32>> = ["refdata/prompts/longdoc.ids", "refdata/prompts/essay.ids"].iter().map(|p| loader.must(p)).collect();
+    let need = a.sys + a.hist.iter().map(|h| h - a.sys + a.turns * a.new).sum::<usize>() + a.long + a.new + 4096;
+    let mut text: Vec<u32> = Vec::new();
+    while text.len() < need {
+        for s in &sources {
+            text.extend(s);
+        }
+    }
+    let max_a = if want_a { a.hist.iter().max().unwrap() + a.turns * (a.reply + a.new) } else { 0 };
+    let max_b = if want_b { a.long + a.long_reply + a.new } else { 0 };
+    let max_len = max_a.max(max_b) + 64;
+    let budget = 16384;
+    let engine = Engine::new(dir, budget, a.slots, max_len, SPEC_MAX_K.max(SPEC_MAX_ROWS) + 1).expect("engine");
+    let mut eng = Some(engine);
+    {
+        let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
+        turn(&mut sc, &text[..4096], 4, Vec::new());
+        eng = Some(sc.into_engine());
+    }
+    println!(
+        "agent bench: {} slots, max_len {max_len}, speculation k={}",
+        a.slots,
+        // (the scheduler's default)
+        tenyak_engine::scheduler::default_spec_k()
+    );
+    let mut json: Vec<serde_json::Value> = Vec::new();
+    let mut failed = 0usize;
+    let mut check = |name: &str, ok: bool, detail: String| {
+        println!("{} {name}: {detail}", if ok { "PASS" } else { "FAIL" });
+        if !ok {
+            failed += 1;
+        }
+    };
+
+    if want_a {
+        println!("== phase A: {} conversations ({:?} tokens, {} of them system), {} turns of +{} (reply {}) ==", a.hist.len(), a.hist, a.sys, a.turns, a.new, a.reply);
+        let policies: Vec<EvictPolicy> = match a.evict.as_str() {
+            "lru" => vec![EvictPolicy::Lru],
+            "fair" => vec![EvictPolicy::Fair],
+            _ => vec![EvictPolicy::Lru, EvictPolicy::Fair],
+        };
+        let rerenders: Vec<bool> = match a.rerender.as_str() {
+            "exact" => vec![false],
+            "cut" => vec![true],
+            _ => vec![false, true],
+        };
+        let mut arms: Vec<ArmA> = Vec::new();
+        for &cut in &rerenders {
+            for &pol in &policies {
+                let arm = phase_a(&mut eng, budget, &text, a, &ban, pol, cut);
+                println!(
+                    "A {} {}: later turns cached {} tokens, TTFT {:.2} s in all; {} resumed short {:?}; pool: {} evictions (mean depth {:.0}), {} of them protected; system block {} ({:.0} s)",
+                    arm.policy,
+                    arm.rerender,
+                    arm.sum_cached(),
+                    arm.sum_ttft(),
+                    arm.short().len(),
+                    arm.short(),
+                    arm.stats.evictions,
+                    arm.stats.evicted_depth as f64 / arm.stats.evictions.max(1) as f64,
+                    arm.stats.evicted_protected,
+                    if arm.sys_held { "still cached" } else { "EVICTED" },
+                    arm.seconds
+                );
+                json.push(serde_json::json!({
+                    "phase": "A", "policy": arm.policy, "rerender": arm.rerender,
+                    "sum_cached": arm.sum_cached(), "sum_ttft_s": arm.sum_ttft(), "short": arm.short().len(),
+                    "evictions": arm.stats.evictions, "evicted_depth": arm.stats.evicted_depth,
+                    "evicted_protected": arm.stats.evicted_protected, "sys_held": arm.sys_held,
+                    "requests": arm.reqs.iter().map(|r| serde_json::json!({
+                        "conv": r.conv, "turn": r.turn, "prompt": r.prompt, "prev_end": r.prev_end,
+                        "cached": r.cached, "source": r.source, "ttft_s": r.ttft })).collect::<Vec<_>>(),
+                }));
+                arms.push(arm);
+            }
+        }
+        let find = |p: &str, r: &str| arms.iter().find(|x| x.policy == p && x.rerender == r);
+        if let (Some(l), Some(f)) = (find("lru", "cut"), find("fair", "cut")) {
+            check(
+                "A cut: every conversation resumes at its previous prompt's end under fair",
+                f.short().is_empty(),
+                format!("fair: {} short {:?}; lru: {} short {:?}", f.short().len(), f.short(), l.short().len(), l.short()),
+            );
+            check("A cut: lru resumes short somewhere", !l.short().is_empty(), format!("{} short", l.short().len()));
+            check("A cut: more cached tokens under fair", f.sum_cached() > l.sum_cached(), format!("fair {} vs lru {}", f.sum_cached(), l.sum_cached()));
+            let gain = 1.0 - f.sum_ttft() / l.sum_ttft();
+            check("A cut: TTFT (turns >= 2) at least 25% lower under fair", gain >= 0.25, format!("{:.2} s vs {:.2} s: {:.0}% lower", f.sum_ttft(), l.sum_ttft(), gain * 100.0));
+        }
+        if let (Some(l), Some(f)) = (find("lru", "exact"), find("fair", "exact")) {
+            let same = l.reqs.iter().zip(&f.reqs).all(|(x, y)| x.cached == y.cached);
+            check("A exact: every request's resume point identical under lru and fair", same, "all live-end hits".to_string());
+            let d = (f.sum_ttft() / l.sum_ttft() - 1.0) * 100.0;
+            check("A exact: TTFT within 5%", d.abs() <= 5.0, format!("{:.2} s vs {:.2} s ({:+.1}%)", f.sum_ttft(), l.sum_ttft(), d));
+        }
+        for f in arms.iter().filter(|x| x.policy == "fair") {
+            check(
+                &format!("A fair {}: no protected snapshot evicted, system block still cached", f.rerender),
+                f.stats.evicted_protected == 0 && f.sys_held,
+                format!("{} protected evictions, system block {}", f.stats.evicted_protected, f.sys_held),
+            );
+        }
+    }
+
+    if want_b {
+        println!(
+            "== phase B: a {} token prompt generating {} tokens; its next turn is sent after {} of them (+{} new) ==",
+            a.long, a.long_reply, a.overlap, a.new
+        );
+        let modes: Vec<usize> = match a.reply_every.as_str() {
+            "both" => vec![0, 64],
+            v => vec![v.parse().expect("--reply-every")],
+        };
+        let mut arms: Vec<ArmB> = Vec::new();
+        for rep in 0..a.reps {
+            for &m in &modes {
+                let arm = phase_b(&mut eng, budget, &text, a, &ban, m, rep);
+                println!(
+                    "B rep {} reply-every {:>2}: turn 2 prompt {}, resumed at {} ({}{}{}), TTFT {:.0} ms; turn 1 solo decode {:.2} tok/s; {} reply snapshots, {} reply hits ({:.0} s)",
+                    arm.rep,
+                    arm.reply_every,
+                    arm.prompt2,
+                    arm.adm.cached,
+                    src_name(&arm.adm),
+                    if arm.adm.from_busy { ", from the busy slot" } else { ", NOT from a busy slot" },
+                    if arm.adm.copied { ", copied" } else { "" },
+                    arm.ttft * 1e3,
+                    arm.solo_tps,
+                    arm.stats.reply_snapshots,
+                    arm.stats.reply_hits,
+                    arm.seconds
+                );
+                json.push(serde_json::json!({
+                    "phase": "B", "reply_every": arm.reply_every, "rep": arm.rep, "prompt2": arm.prompt2,
+                    "cached": arm.adm.cached, "source": src_name(&arm.adm), "from_busy": arm.adm.from_busy,
+                    "ttft_s": arm.ttft, "solo_tps": arm.solo_tps,
+                    "reply_snapshots": arm.stats.reply_snapshots, "reply_hits": arm.stats.reply_hits,
+                }));
+                arms.push(arm);
+            }
+        }
+        let busy_ok = arms.iter().all(|x| x.adm.from_busy);
+        check("B: turn 2 was admitted from the busy slot in every arm", busy_ok, format!("{} arms", arms.len()));
+        for m in &modes {
+            let of: Vec<&ArmB> = arms.iter().filter(|x| x.reply_every == *m).collect();
+            if *m == 0 {
+                check(
+                    "B reply-every 0: turn 2 resumes at the previous prompt's end",
+                    of.iter().all(|x| x.adm.cached == a.long && x.adm.source == Some(CachePoint::PromptEnd)),
+                    format!("cached {:?}", of.iter().map(|x| x.adm.cached).collect::<Vec<_>>()),
+                );
+            } else {
+                check(
+                    &format!("B reply-every {m}: turn 2 resumes from a reply snapshot within {} tokens of the reply it was sent at", m + 16),
+                    of.iter().all(|x| x.adm.source == Some(CachePoint::Reply) && x.adm.cached + m + 16 >= a.long + a.overlap),
+                    format!("cached {:?} of {}", of.iter().map(|x| x.adm.cached).collect::<Vec<_>>(), a.long + a.overlap),
+                );
+            }
+        }
+        if modes.len() == 2 {
+            let mean = |m: usize, f: &dyn Fn(&ArmB) -> f64| {
+                let v: Vec<f64> = arms.iter().filter(|x| x.reply_every == m).map(f).collect();
+                v.iter().sum::<f64>() / v.len() as f64
+            };
+            let (t0, t1) = (mean(0, &|x| x.ttft), mean(64, &|x| x.ttft));
+            println!("B turn 2 TTFT: {:.0} ms with reply snapshots vs {:.0} ms without ({:+.0} ms, {:.0}% lower)", t1 * 1e3, t0 * 1e3, (t1 - t0) * 1e3, (1.0 - t1 / t0) * 100.0);
+            let (d0, d1) = (mean(0, &|x| x.solo_tps), mean(64, &|x| x.solo_tps));
+            let slow = (1.0 - d1 / d0) * 100.0;
+            check("B turn 1 solo decode tok/s slower by at most 2% with reply snapshots", slow <= 2.0, format!("{d1:.2} vs {d0:.2} tok/s ({slow:+.2}% slower)"));
+        }
+    }
+    if let Some(p) = &a.json {
+        std::fs::write(p, serde_json::to_string_pretty(&json).unwrap()).expect("--json");
+        println!("wrote {}", p.display());
+    }
+    println!("agent bench: {}", if failed == 0 { "all thresholds met".to_string() } else { format!("{failed} threshold(s) NOT met (numbers above)") });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = Path::new(args.get(1).map(String::as_str).unwrap_or("models/qwen4-35b-a3b"));
@@ -76,6 +568,24 @@ fn main() {
     let (mut interleave, mut nslots, mut turns, mut store_gb) = (0usize, 4usize, 3usize, 0.0f64);
     let mut store_dir: Option<std::path::PathBuf> = None;
     let mut store_disk_gb: f64 = 64.0;
+    let mut ag = AgentArgs {
+        phases: String::new(),
+        hist: vec![12000, 16000, 24000, 98304],
+        sys: 6000,
+        msg_every: 4096,
+        new: 1024,
+        reply: 64,
+        turns: 3,
+        long: 65536,
+        long_reply: 1536,
+        overlap: 1024,
+        reps: 2,
+        evict: "both".into(),
+        rerender: "both".into(),
+        reply_every: "both".into(),
+        json: None,
+        slots: 4,
+    };
     let mut i = 2;
     while i + 1 < args.len() {
         let v = &args[i + 1];
@@ -92,9 +602,29 @@ fn main() {
             "--store-gb" => store_gb = v.parse().expect("--store-gb"),
             "--store-dir" => store_dir = Some(std::path::PathBuf::from(v)),
             "--store-disk-gb" => store_disk_gb = v.parse().expect("--store-disk-gb"),
+            "--agent" => ag.phases = v.clone(),
+            "--agent-hist" => ag.hist = v.split(',').map(|x| x.parse().expect("--agent-hist")).collect(),
+            "--agent-sys" => ag.sys = v.parse().expect("--agent-sys"),
+            "--agent-msg-every" => ag.msg_every = v.parse().expect("--agent-msg-every"),
+            "--agent-new" => ag.new = v.parse().expect("--agent-new"),
+            "--agent-reply" => ag.reply = v.parse().expect("--agent-reply"),
+            "--agent-turns" => ag.turns = v.parse().expect("--agent-turns"),
+            "--agent-long" => ag.long = v.parse().expect("--agent-long"),
+            "--agent-long-reply" => ag.long_reply = v.parse().expect("--agent-long-reply"),
+            "--agent-overlap" => ag.overlap = v.parse().expect("--agent-overlap"),
+            "--agent-reps" => ag.reps = v.parse().expect("--agent-reps"),
+            "--evict" => ag.evict = v.clone(),
+            "--rerender" => ag.rerender = v.clone(),
+            "--reply-every" => ag.reply_every = v.clone(),
+            "--json" => ag.json = Some(std::path::PathBuf::from(v)),
             other => panic!("unknown argument {other}"),
         }
         i += 2;
+    }
+    if !ag.phases.is_empty() {
+        ag.slots = nslots;
+        agent(dir, &ag);
+        return;
     }
     // real text, cycled to the longest history plus the new messages, in this
     // model's ids: the saved Qwen4 ids for Qwen4, `longdoc.json` and
