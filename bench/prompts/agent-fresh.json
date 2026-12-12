@@ -1,0 +1,210 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a coding agent working inside a software repository. You can read and edit files and run commands through the tools you are given.\n\nGuidelines:\n- Look at a file before you change it. Do not guess at its content.\n- Make the smallest change that fully solves the task. Keep the existing style, naming and comments.\n- When you edit, quote the surrounding code exactly; edits that do not match the file are rejected.\n- Call one tool at a time and wait for its result before the next step.\n- When the task is done, answer with a short summary of what you changed. Do not paste the code again.\n- Prefer the standard library. Add a dependency only when the task asks for it.\n- Every public function gets a docstring with its arguments and return value, and a type hint on each parameter.\n- New modules come with tests next to them (tests/test_<module>.py, pytest style); run them before you finish.\n- Never write to files outside the repository. Never run commands that need network access."
+  },
+  {
+   "role": "user",
+   "content": "Create `ratelimit.py`: a token-bucket rate limiter with a monotonic clock that can be replaced in tests. `TokenBucket(rate, burst, clock=time.monotonic)` has `try_acquire(n=1)` (returns bool, never blocks), `acquire(n=1, timeout=None)` (blocks with a condition variable until the tokens are there or the timeout passes, returns bool) and `available()`; it is thread-safe. Add `KeyedLimiter`, which keeps one bucket per key (LRU-evicted past `max_keys`) and exposes `try_acquire(key, n=1)`. Write it with write_file."
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "read_file",
+    "description": "Read a file from the workspace and return its content.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_dir",
+    "description": "List the entries of a directory.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "grep",
+    "description": "Search the workspace for a regular expression; returns file:line matches.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "pattern"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "str_replace",
+    "description": "Replace exactly one occurrence of old_str with new_str in a file. old_str must match the file byte for byte, including indentation.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "old_str": {
+       "type": "string"
+      },
+      "new_str": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "old_str",
+      "new_str"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "write_file",
+    "description": "Write the whole content of a file, replacing it if it exists.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "content": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path",
+      "content"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "apply_patch",
+    "description": "Apply a unified diff (as produced by `diff -u`, with ---/+++ headers and @@ hunks) to the workspace.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "patch": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "patch"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_tests",
+    "description": "Run the test suite or a single test command and return its output.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "run_command",
+    "description": "Run a shell command in the workspace and return stdout, stderr and the exit code.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_dir",
+    "description": "Create a directory (and its parents).",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "remove_file",
+    "description": "Remove a file from the workspace.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  }
+ ],
+ "reasoning_effort": "low"
+}

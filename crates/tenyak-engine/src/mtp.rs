@@ -579,6 +579,18 @@ impl Engine {
     }
 
     fn mtp_logits_cols(&mut self, src: *const c_void, rows: usize, vocab: usize) -> Result<Vec<f32>, String> {
+        // the full-vocabulary callers: no control tail
+        Ok(self.mtp_head_logits(src, rows, vocab, false)?.data)
+    }
+
+    /// The head's logits for `rows` rows over the first `cols` token ids, and
+    /// (with `ctrl`, when `cols` leaves the tail out) over the tokenizer's
+    /// control tokens too, `ctrl_first..vocab` (#58: the draft vocabulary
+    /// stops at `DRAFT_PREFIX`, so `</think>`, `<tool_call>` and `<|im_end|>`
+    /// could never be proposed).  Costs one more small GEMM of 276 columns.
+    fn mtp_head_logits(&mut self, src: *const c_void, rows: usize, cols: usize, ctrl: bool) -> Result<HeadLogits, String> {
+        let vocab = self.unpadded_vocab_size();
+        let (ctrl_first, nctrl) = if ctrl && mtp_ctrl_on() { ctrl_span(cols, vocab) } else { (cols, 0) };
         let logits_ptr = {
             let (rt, q) = self.split_qwen4();
             let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
@@ -589,19 +601,21 @@ impl Engine {
             let head = rt.store.device_ptr(q.w.lm_head)?;
             let dst = mtp.ws.logits.as_ptr();
             rt.lt
-                .gemm_bf16_raw(
-                    &rt.stream,
-                    src,
-                    head as *const c_void,
-                    dst,
-                    rows,
-                    vocab,
-                    h,
-                )
+                .gemm_bf16_raw(&rt.stream, src, head as *const c_void, dst, rows, cols, h)
                 .map_err(|e| format!("mtp lm_head: {e}"))?;
+            if nctrl > 0 {
+                // rows * (cols + nctrl) <= rows * vocab: the buffer is
+                // sized for full-vocabulary rows
+                let head_ctrl = unsafe { (head as *const u8).add(ctrl_first * h * 2) } as *const c_void;
+                let dst_ctrl = unsafe { (dst as *mut u8).add(rows * cols * 2) } as *mut c_void;
+                rt.lt
+                    .gemm_bf16_raw(&rt.stream, src, head_ctrl, dst_ctrl, rows, nctrl, h)
+                    .map_err(|e| format!("mtp lm_head ctrl: {e}"))?;
+            }
             dst as *const c_void
         };
-        self.download_bf16_logits_ptr(logits_ptr, rows * vocab, "mtp logits d2h")
+        let data = self.download_bf16_logits_ptr(logits_ptr, rows * (cols + nctrl), "mtp logits d2h")?;
+        Ok(HeadLogits { data, rows, cols, ctrl_first, nctrl })
     }
 }
 
@@ -648,7 +662,7 @@ impl Engine {
             let logits = if written == p + 1 {
                 let mtp = self.mtp().unwrap();
                 let src = unsafe { mtp.last_sample.as_ptr().add(slot * h * 2) } as *const c_void;
-                self.mtp_logits_cols(src, 1, cols)?
+                self.mtp_head_logits(src, 1, cols, true)?
             } else if written == p {
                 let hidden: *const c_void = if i == 0 {
                     let rows = self.rt.last_rows[slot];
@@ -664,13 +678,13 @@ impl Engine {
                 };
                 self.mtp_write_row(slot, p, cur, hidden)?;
                 let src = self.mtp().unwrap().ws.mixed.as_ptr() as *const c_void;
-                self.mtp_logits_cols(src, 1, cols)?
+                self.mtp_head_logits(src, 1, cols, true)?
             } else {
                 return Err(format!(
                     "the MTP head is at row {written} but the draft needs row {p}"
                 ));
             };
-            let d = argmax(&logits);
+            let d = logits.argmax(0).0;
             drafts.push(d);
             cur = d;
         }
@@ -821,16 +835,8 @@ impl Engine {
             }
         };
         let cols = cols.clamp(1, vocab);
-        let logits = self.mtp_logits_cols(src, n, cols)?;
-        Ok((0..n)
-            .map(|j| {
-                let row = &logits[j * cols..(j + 1) * cols];
-                let d = argmax(row);
-                let m = row[d as usize];
-                let z: f32 = row.iter().map(|x| (x - m).exp()).sum();
-                (d, 1.0 / z)
-            })
-            .collect())
+        let logits = self.mtp_head_logits(src, n, cols, true)?;
+        Ok((0..n).map(|j| logits.draft(j)).collect())
     }
 
     pub fn mtp_draft_next_multi(&mut self, seqs: &[(usize, u32)], cols: usize) -> Result<Vec<(u32, f32)>, String> {
@@ -879,16 +885,75 @@ impl Engine {
             }
             mtp.ws.mixed.as_ptr() as *const c_void
         };
-        let logits = self.mtp_logits_cols(src, n, cols)?;
-        Ok((0..n)
-            .map(|j| {
-                let row = &logits[j * cols..(j + 1) * cols];
-                let d = argmax(row);
-                let m = row[d as usize];
-                let z: f32 = row.iter().map(|x| (x - m).exp()).sum();
-                (d, 1.0 / z)
-            })
-            .collect())
+        let logits = self.mtp_head_logits(src, n, cols, true)?;
+        Ok((0..n).map(|j| logits.draft(j)).collect())
+    }
+}
+
+/// The tokenizer's control tokens start here (`DraftVocabPolicy::special_first`).
+const CTRL_FIRST: usize = 248044;
+
+/// `TENYAK_MTP_CTRL=0` leaves the control tokens out of the head's draft
+/// vocabulary (measurement knob, as `TENYAK_DFLASH_CTRL` for DFlash2).
+fn mtp_ctrl_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TENYAK_MTP_CTRL").as_deref() != Ok("0"))
+}
+
+/// The id range `[first, vocab)` appended to a draft over the first `cols`
+/// ids: the control tokens, but never ids the main span already covers.
+fn ctrl_span(cols: usize, vocab: usize) -> (usize, usize) {
+    let first = CTRL_FIRST.max(cols);
+    (first, vocab.saturating_sub(first))
+}
+
+/// The best of two spans: the main prefix's argmax and the control tail's.
+/// A tie goes to the lower id (the main span), as `pick::argmax` does.
+fn merged_argmax(main: &[f32], ctrl: &[f32], ctrl_first: usize) -> (u32, f32) {
+    let d = argmax(main);
+    let m = main.get(d as usize).copied().unwrap_or(f32::NEG_INFINITY);
+    if ctrl.is_empty() {
+        return (d, m);
+    }
+    let c = argmax(ctrl);
+    let cm = ctrl[c as usize];
+    if cm > m || !(m > f32::NEG_INFINITY) && cm > f32::NEG_INFINITY {
+        (ctrl_first as u32 + c, cm)
+    } else {
+        (d, m)
+    }
+}
+
+/// Head logits for `rows` rows: `rows * cols` main values, then
+/// `rows * nctrl` control-tail values (ids from `ctrl_first`).
+struct HeadLogits {
+    data: Vec<f32>,
+    rows: usize,
+    cols: usize,
+    ctrl_first: usize,
+    nctrl: usize,
+}
+
+impl HeadLogits {
+    fn parts(&self, j: usize) -> (&[f32], &[f32]) {
+        let main = &self.data[j * self.cols..(j + 1) * self.cols];
+        let base = self.rows * self.cols;
+        (main, &self.data[base + j * self.nctrl..base + (j + 1) * self.nctrl])
+    }
+
+    /// Greedy token of row `j` and its logit.
+    fn argmax(&self, j: usize) -> (u32, f32) {
+        let (main, ctrl) = self.parts(j);
+        merged_argmax(main, ctrl, self.ctrl_first)
+    }
+
+    /// The draft of row `j` and its confidence (the softmax mass of the
+    /// winner over the columns the draft considers).
+    fn draft(&self, j: usize) -> (u32, f32) {
+        let (main, ctrl) = self.parts(j);
+        let (d, m) = merged_argmax(main, ctrl, self.ctrl_first);
+        let z: f32 = main.iter().chain(ctrl).map(|x| (x - m).exp()).sum();
+        (d, 1.0 / z)
     }
 }
 
@@ -904,4 +969,37 @@ pub fn draft_vocab(vocab: usize) -> usize {
 pub fn draft_vocab_env() -> Option<usize> {
     static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("TENYAK_MTP_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()))
+}
+
+#[cfg(test)]
+mod ctrl_tests {
+    use super::*;
+
+    #[test]
+    fn the_control_tail_never_overlaps_the_main_span() {
+        assert_eq!(ctrl_span(65536, 248320), (248044, 276));
+        assert_eq!(ctrl_span(250000, 248320), (250000, 0));
+        assert_eq!(ctrl_span(248320, 248320), (248320, 0));
+        assert_eq!(ctrl_span(248100, 248320), (248100, 220));
+    }
+
+    #[test]
+    fn merged_argmax_picks_the_best_across_both_spans() {
+        let main = [0.1f32, 0.9, 0.3];
+        assert_eq!(merged_argmax(&main, &[], 100), (1, 0.9));
+        assert_eq!(merged_argmax(&main, &[0.2, 1.5, 0.0], 100), (101, 1.5));
+        assert_eq!(merged_argmax(&main, &[0.9, 0.1], 100), (1, 0.9), "a tie keeps the lower id");
+        assert_eq!(merged_argmax(&main, &[0.5], 100), (1, 0.9));
+    }
+
+    #[test]
+    fn a_draft_row_reads_its_own_slice_of_both_spans() {
+        let l = HeadLogits { data: vec![0.0, 2.0, 5.0, 1.0, /*ctrl*/ 3.0, 0.0, 0.0, 4.0], rows: 2, cols: 2, ctrl_first: 10, nctrl: 2 };
+        assert_eq!(l.argmax(0), (10, 3.0));
+        assert_eq!(l.argmax(1), (0, 5.0));
+        let (d, conf) = l.draft(0);
+        assert_eq!(d, 10);
+        let z = (0.0f32 - 3.0).exp() + (2.0f32 - 3.0).exp() + 1.0 + (0.0f32 - 3.0).exp();
+        assert!((conf - 1.0 / z).abs() < 1e-6);
+    }
 }

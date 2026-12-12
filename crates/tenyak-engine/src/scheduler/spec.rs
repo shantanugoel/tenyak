@@ -1,3 +1,4 @@
+use super::lookup::{Lookup, LookupCfg, Proposal};
 use super::{Live, Scheduler, StepReport};
 
 const DRAFT_PREFIX_MAX_SHARE: f32 = 0.05;
@@ -132,6 +133,25 @@ fn plan_rows(chains: &[Vec<f64>], cap: usize, cost: impl Fn(usize) -> f64) -> Ve
     ks
 }
 
+/// [`plan_rows`], and the expected tokens per millisecond it plans for.
+fn plan_value(chains: &[Vec<f64>], cap: usize, cost: impl Fn(usize) -> f64) -> (Vec<usize>, f64) {
+    let ks = plan_rows(chains, cap, &cost);
+    let n = chains.len();
+    let rows = n + ks.iter().sum::<usize>();
+    let tokens = n as f64
+        + chains
+            .iter()
+            .zip(&ks)
+            .map(|(c, &k)| c[..k].iter().sum::<f64>())
+            .sum::<f64>();
+    (ks, tokens / cost(rows))
+}
+
+/// Cumulative acceptance `q^1, q^2, ..` of `len` lookup tokens.
+fn geometric(q: f64, len: usize) -> Vec<f64> {
+    (1..=len as i32).map(|i| q.powi(i)).collect()
+}
+
 /// `TENYAK_SPEC_TRACE=1`: log every multi-sequence speculative step.
 fn spec_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -149,6 +169,14 @@ pub struct SpecCounts {
     pub draft_tokens: u64,
     /// Draft tokens accepted.
     pub accepted: u64,
+    /// The part of the above drafted by prompt lookup (`lookup.rs`):
+    /// proposals, tokens verified, tokens accepted.
+    pub lookup_drafts: u64,
+    pub lookup_tokens: u64,
+    pub lookup_accepted: u64,
+    /// Most rows a single-sequence step with a lookup draft verified (a
+    /// maximum, not a sum: the check that the wide verify really ran).
+    pub lookup_max_rows: u64,
 }
 
 impl Scheduler {
@@ -189,6 +217,49 @@ impl Scheduler {
         }
     }
 
+    /// Prompt-lookup drafting for the requests admitted from now on (see
+    /// [`LookupCfg`]); the default is `TENYAK_LOOKUP*`.
+    pub fn set_lookup(&mut self, cfg: LookupCfg) {
+        self.lookup_cfg = cfg;
+    }
+
+    pub fn lookup_cfg(&self) -> LookupCfg {
+        self.lookup_cfg
+    }
+
+    /// The lookup state of a request admitted with `prompt` (whose first
+    /// `synced_gen` generated tokens it already contains).
+    pub(super) fn new_lookup(&self, prompt: &[u32], synced_gen: usize) -> Option<Box<Lookup>> {
+        let ok = self.lookup_cfg.on
+            && self.spec_k > 0
+            && !self.dry_run
+            && self.engine.arch() == tenyak_model::ModelArch::Qwen4Moe;
+        ok.then(|| Box::new(Lookup::new(prompt.to_vec(), synced_gen)))
+    }
+
+    /// The longest lookup draft `slot` may verify now, or 0.  It stays under
+    /// the engine's logits rows, the 16-row verify and `room`, and
+    /// with a pooled KV cache it only goes past [`SPEC_MAX_K`] where the
+    /// extra rows lie in pages that are already backed: the pool keeps
+    /// `SPEC_MAX_K + 1` rows of headroom per sequence (`kv_grow`), and a wider
+    /// verify must not map pages the pool has not budgeted.
+    fn lookup_width(&self, slot: usize, left: usize) -> usize {
+        let seq_len = self.engine.seq_len(slot);
+        let room = self.engine.max_len().saturating_sub(seq_len);
+        let mut k = self
+            .lookup_cfg
+            .k
+            .min(left.saturating_sub(1))
+            .min(room.saturating_sub(2))
+            .min(self.engine.max_tokens().saturating_sub(1))
+            .min(self.engine.logits_rows().saturating_sub(1))
+            .min(SPEC_MAX_ROWS - 1);
+        if k > SPEC_MAX_K && self.engine.kv_budget().is_some() && self.engine.kv_need(slot, seq_len + k + 1) > 0 {
+            k = SPEC_MAX_K;
+        }
+        k
+    }
+
     /// Whether the active drafter requires per-step post-forward sync (e.g. MTP).
     pub(super) fn needs_head_sync(&self) -> bool {
         self.engine.drafter_caps().needs_post_sync
@@ -225,7 +296,7 @@ impl Scheduler {
         !seq.finished && !seq.is_prefilling() && ready && left >= 2 && room > self.spec_k + 1
     }
 
-    /// One speculative step for `live[0]` (see [`Scheduler::set_speculative`]).
+    /// One speculative step for `live[i]` (see [`Scheduler::set_speculative`]).
     pub(super) fn spec_step(&mut self, i: usize, report: &mut StepReport) -> Result<(), String> {
         let eos = self.engine.eos();
         let left = {
@@ -235,16 +306,73 @@ impl Scheduler {
         let k = self.spec_k.min(left - 1);
         let policy = self.engine.draft_vocab_policy();
         let cols = self.live[i].draft_cols(&policy, false);
+        let slot = self.live[i].slot;
+        let token = *self.live[i].generated.last().expect("decoder has a token");
+
+        // ---- prompt lookup: a draft from this request's own history ---------
+        let cfg = self.lookup_cfg;
+        let kl = if self.live[i].lookup.is_some() { self.lookup_width(slot, left) } else { 0 };
+        let mut proposal: Option<Proposal> = None;
+        let mut q = 0.0f64;
+        let mut skip = false;
+        if kl > 0 {
+            let seq = &mut self.live[i];
+            if let Some(lk) = seq.lookup.as_mut() {
+                lk.sync(&seq.generated);
+                if !lk.cooling() {
+                    proposal = lk.propose(kl, cfg.min);
+                    q = lk.q() as f64;
+                }
+                skip = cfg.skip_draft && q >= 0.9 && proposal.as_ref().is_some_and(|p| p.match_len >= cfg.strong);
+            }
+        }
+        // ---- the model's draft ------------------------------------------------
+        let model = if skip {
+            crate::spec::OneDraft::none(self.needs_head_sync())
+        } else {
+            self.engine.drafter_draft_one(slot, token, k, cols)?
+        };
+        // ---- which one to verify ---------------------------------------------
+        let mut drafts = model.drafts.clone();
+        let mut head_valid = drafts.len();
+        let mut used_lookup = false;
+        if let Some(p) = proposal {
+            let eng = &self.engine;
+            let cost = |r: usize| eng.step_cost(r);
+            let (ks, v_lookup) = plan_value(&[geometric(q, p.toks.len())], p.toks.len() + 1, cost);
+            let km = model.drafts.len();
+            // expected accepted tokens of the model's draft: its confidences' sum, or,
+            // for a drafter that reports none (the MTP head, one sequence), the
+            // average it has been accepting per step
+            let expect_m = match (&model.chain, self.live[i].lookup.as_ref()) {
+                (Some(c), _) => c.iter().sum::<f64>(),
+                (None, Some(lk)) if km > 0 => (lk.model_ema as f64).clamp(0.0, km as f64 - 0.01),
+                _ => 0.0,
+            };
+            let v_model = (1.0 + expect_m) / cost(km + 1);
+            let width = if cfg.full_width {
+                p.toks.len()
+            } else if p.match_len >= cfg.strong {
+                ks[0].max(1)
+            } else {
+                ks[0]
+            };
+            if skip || (width > 0 && (p.match_len >= cfg.strong || v_lookup > v_model)) {
+                drafts = p.toks[..width.min(p.toks.len())].to_vec();
+                head_valid = drafts.iter().zip(&model.drafts).take_while(|(a, b)| a == b).count();
+                used_lookup = true;
+            }
+        }
         let seq = &mut self.live[i];
-        let token = *seq.generated.last().expect("decoder has a token");
-        let slot = seq.slot;
-        let mut emitted: Vec<u32> = Vec::with_capacity(k + 1);
+        let mut emitted: Vec<u32> = Vec::with_capacity(drafts.len() + 1);
         let pick = |_: usize, row: &mut [f32]| {
             let (tok, done) = seq.commit(row, eos, &policy);
             emitted.push(tok);
             (tok, done)
         };
-        let step = self.engine.drafter_step_with(slot, token, k, cols, pick)?;
+        let step = self
+            .engine
+            .spec_verify_one(slot, token, drafts, model.draft_s, model.mtp, head_valid, pick)?;
         self.spec_steps += 1;
         self.spec_accepted += step.accepted as u64;
         let drafted = step.verified_rows - 1;
@@ -252,8 +380,22 @@ impl Scheduler {
             self.spec_counts.drafts += 1;
             self.spec_counts.draft_tokens += drafted as u64;
             self.spec_counts.accepted += step.accepted as u64;
+            if used_lookup {
+                let c = &mut self.spec_counts;
+                c.lookup_drafts += 1;
+                c.lookup_tokens += drafted as u64;
+                c.lookup_accepted += step.accepted as u64;
+                c.lookup_max_rows = c.lookup_max_rows.max(step.verified_rows as u64);
+            }
             if let Some(h) = self.live[i].hooks.as_mut() {
                 h.on_spec(drafted, step.accepted);
+            }
+        }
+        if let Some(lk) = self.live[i].lookup.as_mut() {
+            if used_lookup {
+                lk.note_lookup(drafted, step.accepted);
+            } else {
+                lk.note_model(step.accepted);
             }
         }
         report.decoding += 1;
@@ -310,6 +452,42 @@ impl Scheduler {
             })
             .collect();
 
+        // ---- prompt lookup proposals, before the model drafts (a sure thing
+        // may skip its sequence's model draft) -----------------------------
+        let cfg = self.lookup_cfg;
+        let mut kmax = kmax;
+        let mut props: Vec<Option<Proposal>> = vec![None; n];
+        let mut lq = vec![0.0f64; n];
+        let mut skip = vec![false; n];
+        if cfg.on {
+            for j in 0..n {
+                if kmax[j] == 0 {
+                    continue;
+                }
+                let (slot, left) = {
+                    let seq = &self.live[idx[j]];
+                    (seq.slot, seq.max_new_tokens.saturating_sub(seq.generated.len()))
+                };
+                let kl = if self.live[idx[j]].lookup.is_some() { self.lookup_width(slot, left) } else { 0 };
+                if kl == 0 {
+                    continue;
+                }
+                let seq = &mut self.live[idx[j]];
+                if let Some(lk) = seq.lookup.as_mut() {
+                    lk.sync(&seq.generated);
+                    if lk.cooling() {
+                        continue;
+                    }
+                    props[j] = lk.propose(kl, cfg.min);
+                    lq[j] = lk.q() as f64;
+                    if cfg.skip_draft && lq[j] >= 0.9 && props[j].as_ref().is_some_and(|p| p.match_len >= cfg.strong) {
+                        skip[j] = true;
+                        kmax[j] = 0;
+                    }
+                }
+            }
+        }
+
         // ---- draft ---------------------------------------------------------
         let calib = spec_calib();
         let seq_slots: Vec<usize> = idx.iter().map(|&i| self.live[i].slot).collect();
@@ -332,6 +510,36 @@ impl Scheduler {
             calib,
         )?;
 
+        // ---- which sequences verify a lookup draft: each one whose draft
+        // raises the plan's expected tokens per millisecond (or is a sure
+        // thing) --------------------------------------------------------------
+        let mut chains = chains;
+        let mut used_lookup = vec![false; n];
+        let mut head_valid: Vec<Option<usize>> = vec![None; n];
+        if props.iter().any(Option::is_some) {
+            let eng = &self.engine;
+            let cost = |r: usize| eng.step_cost(r);
+            let mut best = plan_value(&chains, cap, cost).1;
+            for j in 0..n {
+                let Some(p) = props[j].as_ref() else { continue };
+                let lchain = geometric(lq[j], p.toks.len());
+                let mut cand = chains.clone();
+                cand[j] = lchain.clone();
+                let v = plan_value(&cand, cap, cost).1;
+                if skip[j] || p.match_len >= cfg.strong || v > best {
+                    best = v;
+                    head_valid[j] = Some(if skip[j] {
+                        0
+                    } else {
+                        p.toks.iter().zip(&drafts[j]).take_while(|(a, b)| a == b).count()
+                    });
+                    drafts[j] = p.toks.clone();
+                    chains[j] = lchain;
+                    used_lookup[j] = true;
+                }
+            }
+        }
+
         // ---- plan and verify -----------------------------------------------
         let ks = {
             let eng = &self.engine;
@@ -344,12 +552,16 @@ impl Scheduler {
                 let seq = &self.live[i];
                 let mut d = std::mem::take(&mut drafts[j]);
                 d.truncate(ks[j]);
-                crate::spec::SpecSeq {
-                    slot: seq.slot,
-                    token: *seq.generated.last().expect("decoder has a token"),
-                    drafts: d,
-                    sync_head: seq.head_synced && needs_sync,
+                let mut sq = crate::spec::SpecSeq::new(
+                    seq.slot,
+                    *seq.generated.last().expect("decoder has a token"),
+                    d,
+                    seq.head_synced && needs_sync,
+                );
+                if let Some(h) = head_valid[j] {
+                    sq.head_valid = h.min(sq.drafts.len());
                 }
+                sq
             })
             .collect();
         let live = &mut self.live;
@@ -391,8 +603,21 @@ impl Scheduler {
                 self.spec_counts.drafts += 1;
                 self.spec_counts.draft_tokens += drafted as u64;
                 self.spec_counts.accepted += steps[j].accepted as u64;
+                if used_lookup[j] {
+                    let c = &mut self.spec_counts;
+                    c.lookup_drafts += 1;
+                    c.lookup_tokens += drafted as u64;
+                    c.lookup_accepted += steps[j].accepted as u64;
+                }
                 if let Some(h) = seq.hooks.as_mut() {
                     h.on_spec(drafted, steps[j].accepted);
+                }
+            }
+            if let Some(lk) = seq.lookup.as_mut() {
+                if used_lookup[j] {
+                    lk.note_lookup(drafted, steps[j].accepted);
+                } else if kmax[j] > 0 {
+                    lk.note_model(steps[j].accepted);
                 }
             }
             if seq.via_cache {

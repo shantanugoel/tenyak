@@ -61,6 +61,44 @@ impl RequestHooks for Seeded {
     }
     fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
 }
+
+/// A request that repeats a script, except that every `every`-th token is the
+/// model's own pick (greedy, or `pick`'s sample): the script gives prompt
+/// lookup matches that are right most of the time, the model's tokens end each
+/// run of them and depend on the logits, so a draft that is verified, rejected
+/// and rolled back must leave the trunk (and the MTP head) exactly where plain
+/// decoding would be, or the next pick differs.
+struct Echo {
+    script: Vec<u32>,
+    every: usize,
+    n: usize,
+    pick: Option<Seeded>,
+}
+impl RequestHooks for Echo {
+    fn sample(&mut self, row: &mut [f32]) -> u32 {
+        let t = self.n;
+        self.n += 1;
+        if t % self.every != self.every - 1 {
+            return self.script[t % self.script.len()];
+        }
+        match self.pick.as_mut() {
+            Some(s) => s.sample(row),
+            None => {
+                let mut best = 0usize;
+                for (i, &x) in row.iter().enumerate() {
+                    if x > row[best] {
+                        best = i;
+                    }
+                }
+                best as u32
+            }
+        }
+    }
+    fn on_token(&mut self, _token: u32) -> bool {
+        false
+    }
+    fn on_finish(&mut self, _tokens: &[u32], _reason: FinishReason) {}
+}
 use tenyak_model::ModelConfig;
 
 fn prompt(seed: usize, len: usize, vocab: usize) -> Vec<u32> {
@@ -491,6 +529,138 @@ fn main() {
                 println!("FAIL multi-sequence {name}: no speculative step ran");
             } else {
                 println!("multi-sequence speculative ({name}): 3 and 2 requests, greedy and sampled, identical to plain decoding ({steps} steps, {acc} drafts accepted)");
+            }
+        }
+    }
+
+    // ---- prompt lookup (#61), forced -------------------------------------
+    // The scheduler verifies drafts taken from the request's own history
+    // (`scheduler/lookup.rs`) in place of the drafter's, up to 16 rows of one
+    // sequence.  A draft is a guess whatever its source: the committed tokens
+    // must equal plain decoding's, greedy and sampled, one sequence alone and
+    // two together (request 0 repeats a script except for every 11th token, which
+    // is the model's own pick: matches that are right for a stretch and then not).  The reference is plain non-speculative decoding with
+    // lookup off (whatever `TENYAK_LOOKUP` says); the other run speculates
+    // with two drafts per sequence (the MTP head then writes a draft row of
+    // its own: with one draft it writes none, and a rewind of the head's
+    // rows never has anything to do) and `strong: 4` makes every match win
+    // over the model's draft, `full_width` verifies the whole proposal, so
+    // the wide verify, its rollback and the MTP head's rewind
+    // (`SpecSeq::head_valid`) all run.  Controls: lookup drafts were
+    // accepted, one sequence verified more than `SPEC_MAX_K + 1` rows in a
+    // step, and (MTP) the head's rewind that `head_valid` alone requires ran
+    // (`SpecTiming::head_rewinds`; with the rewind broken to `lens + acc` the
+    // block fails, see impl-notes).  Runs for the MTP head, and for DFlash2
+    // when `TENYAK_DFLASH` is set.
+    if !dry {
+        let dflash = std::env::var("TENYAK_DFLASH").ok();
+        let mut drafters: Vec<Option<String>> = vec![None];
+        if dflash.is_some() {
+            drafters.push(dflash.clone());
+        }
+        for drafter in drafters {
+            // one engine with 16 logits rows: a single-stream lookup verify
+            // is clamped to `logits_rows - 1` drafts
+            let mut e = Engine::new(model_dir, row_budget, slots, max_len, SPEC_MAX_ROWS).expect("engine");
+            let caps = e.drafter_caps();
+            if caps.max_k == 0 && drafter.is_none() {
+                println!("prompt lookup: the checkpoint has no MTP head, skipped");
+                continue;
+            }
+            if let Some(dir) = &drafter {
+                e.enable_dflash(Path::new(dir), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+            }
+            let name = if drafter.is_some() { "dflash" } else { caps.name };
+            let mut eng = Some(e);
+            let forced = tenyak_engine::scheduler::LookupCfg {
+                on: true,
+                min: 4,
+                k: 15,
+                strong: 4,
+                skip_draft: false,
+                full_width: true,
+            };
+            // a text that repeats itself, so that matches exist from the start; request 0
+            // goes on repeating it (`Echo`: all but every 11th token, so a lookup draft
+            // is right for a stretch and then wrong), the others are the model's own
+            let pattern: Vec<u32> = (0..12).map(|i| (100 + i * 7) as u32 % (vocab as u32 - 1)).collect();
+            let rep: Vec<u32> = pattern.iter().cycle().take(36).cloned().collect();
+            let mut run = |ps: &[Vec<u32>], n: usize, lookup: bool, sampled: bool| -> (Vec<Vec<u32>>, tenyak_engine::scheduler::SpecCounts, usize) {
+                let mut e = eng.take().unwrap();
+                e.reset_spec_timing();
+                let mut sc = Scheduler::new(e, row_budget, prefill_chunk).expect("scheduler");
+                // the reference: plain decoding, no lookup, whatever the environment says
+                sc.set_speculative(if lookup { 2 } else { 0 });
+                sc.set_lookup(if lookup { forced } else { tenyak_engine::scheduler::LookupCfg::OFF });
+                let ids: Vec<u64> = ps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let seeded = || Seeded { state: 0x9E3779B97F4A7C15 ^ (i as u64 + 1), temp: 0.7 };
+                        let hooks: Option<Box<dyn RequestHooks>> = if i == 0 {
+                            Some(Box::new(Echo { script: pattern.clone(), every: 11, n: 0, pick: sampled.then(seeded) }))
+                        } else if sampled {
+                            Some(Box::new(seeded()))
+                        } else {
+                            None
+                        };
+                        sc.submit_with(p.clone(), n, Vec::new(), None, Vec::new(), hooks).expect("submit")
+                    })
+                    .collect();
+                while !sc.is_idle() {
+                    sc.step().expect("step");
+                }
+                let done = sc.take_finished();
+                let outs = ids.iter().map(|id| done.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap()).collect();
+                let c = sc.spec_counts();
+                let e = sc.into_engine();
+                let rewinds = e.spec_timing().map_or(0, |t| t.head_rewinds);
+                eng = Some(e);
+                (outs, c, rewinds)
+            };
+            // one sequence alone (the single-stream verify, the head drafts 2) and
+            // two (the multi-sequence verify, 2 drafts each), one of them without
+            // a match so a lookup draft and a model draft share the step
+            let sets: Vec<(&str, Vec<Vec<u32>>)> = vec![
+                ("1 sequence", vec![rep.clone()]),
+                ("2 sequences", vec![rep.clone(), prompt(11, 19, vocab)]),
+            ];
+            let mut rewinds = 0usize;
+            for (what, ps) in &sets {
+                for sampled in [false, true] {
+                    let (want, _, _) = run(ps, 48, false, sampled);
+                    let (got, c, rw) = run(ps, 48, true, sampled);
+                    rewinds += rw;
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        if g != w {
+                            ok = false;
+                            println!("FAIL prompt lookup ({name}, {what}) sampled={sampled} request {i}: tokens differ\n  lookup {g:?}\n  plain  {w:?}");
+                        }
+                    }
+                    let wide = if ps.len() == 1 { SPEC_MAX_K as u64 + 2 } else { 0 };
+                    // request 0 repeats the script in every run, so lookup drafts exist and are
+                    // accepted in all of them, and one sequence alone reaches the wide verify
+                    if c.lookup_tokens == 0 || c.lookup_accepted == 0 || (ps.len() == 1 && c.lookup_max_rows < wide) {
+                        ok = false;
+                        println!(
+                            "FAIL prompt lookup ({name}, {what}) sampled={sampled}: {} lookup drafts, {} tokens, {} accepted, at most {} rows in a step \
+                             (the check must reach {} rows with one sequence)",
+                            c.lookup_drafts, c.lookup_tokens, c.lookup_accepted, c.lookup_max_rows, wide
+                        );
+                    } else {
+                        println!(
+                            "prompt lookup ({name}, {what}, {}): identical to plain decoding ({} lookup drafts, {} tokens, {} accepted, up to {} rows)",
+                            if sampled { "sampled" } else { "greedy" },
+                            c.lookup_drafts, c.lookup_tokens, c.lookup_accepted, c.lookup_max_rows
+                        );
+                    }
+                }
+            }
+            if drafter.is_none() && rewinds == 0 {
+                ok = false;
+                println!("FAIL prompt lookup ({name}): the MTP head's rewind for a draft that was not its own never ran");
+            } else if drafter.is_none() {
+                println!("prompt lookup ({name}): the head's rewind ran {rewinds} times");
             }
         }
     }
@@ -988,6 +1158,103 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
         );
     }
     drop(sc);
+
+    // ---- section 2b: prompt lookup's wide verify stays inside backed KV pages
+    // A pooled KV cache backs `SPEC_MAX_K + 1` rows ahead of every decoder
+    // (`kv_grow`); a lookup draft of up to 15 tokens goes past that only where
+    // the pages are already backed (`Scheduler::lookup_width`, `kv_need`).  The
+    // request sits `8` rows below the end of its first page set, so a 16-row
+    // verify would map the next one.  With a budget of one page set that is
+    // "KV cache budget exhausted" and a failed step; with room for two it is a
+    // verify wider than `SPEC_MAX_K + 1` rows before the pages are backed.
+    // Controls: lookup drafts ran, no step failed, the narrow verifies stayed
+    // narrow, and the wide ones ran once the second page set was backed.  The
+    // sampler always picks the same token (`NoEos`), so every draft that
+    // repeats it is accepted whole and the output is known.
+    {
+        let pos = rows_per_page - KV_PAD - 8;
+        let n_new = 40usize;
+        let mut prompt = inv_prompt(5, pos - 8);
+        prompt.extend(std::iter::repeat_n(8u32, 8)); // `NoEos`'s token for request 0
+        let forced = tenyak_engine::scheduler::LookupCfg {
+            on: true,
+            min: 4,
+            k: 15,
+            strong: 4,
+            skip_draft: false,
+            full_width: true,
+        };
+        for (label, sets) in [("one page set", 1usize), ("two page sets", 2usize)] {
+            let mut engine =
+                Engine::with_kv_options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16).expect("2b engine");
+            if engine.drafter_caps().max_k == 0 {
+                println!("invariants: lookup at the KV page boundary: the checkpoint has no MTP head, skipped");
+                break;
+            }
+            let fit = engine.kv_fresh(pos + SPEC_MAX_K + 1);
+            let wide = engine.kv_fresh(pos + SPEC_MAX_ROWS);
+            assert!(
+                fit > 0 && engine.kv_fresh(pos) == fit && wide > fit,
+                "pos={pos} must lie 8 rows below a KV page boundary (fit={fit}, wide={wide})"
+            );
+            engine.set_kv_budget(sets * fit).expect("2b budget");
+            let mut sc = Scheduler::new(engine, 2048, 2048).expect("scheduler");
+            sc.set_speculative(2);
+            sc.set_lookup(forced);
+            let hooks = no_eos_hooks(1).pop().unwrap();
+            let id = sc.submit_with(prompt.clone(), n_new, Vec::new(), None, Vec::new(), hooks).expect("submit");
+            let mut bad: Vec<String> = Vec::new();
+            let mut steps = 0usize;
+            while !sc.is_idle() && steps < 64 {
+                steps += 1;
+                if let Err(e) = sc.step() {
+                    bad.push(format!("step {steps} failed: {e}"));
+                    break;
+                }
+            }
+            let c = sc.spec_counts();
+            let done = sc.take_finished();
+            let got = done.iter().find(|(i, _)| *i == id).map(|(_, v)| v.clone()).unwrap_or_default();
+            let narrow = SPEC_MAX_K as u64 + 1;
+            if c.lookup_drafts == 0 {
+                bad.push("no lookup draft ran".to_string());
+            }
+            if got.iter().any(|&t| t != 8) {
+                bad.push(format!("tokens are not the sampler's: {got:?}"));
+            }
+            if sets == 1 {
+                // the second page set can never be backed: the request ends there by length
+                if c.lookup_max_rows > narrow {
+                    bad.push(format!("a lookup verify of {} rows ran with one page set (at most {narrow} are backed)", c.lookup_max_rows));
+                }
+                if got.is_empty() {
+                    bad.push("no token was committed".to_string());
+                }
+            } else {
+                if got.len() != n_new {
+                    bad.push(format!("{} tokens, not {n_new}", got.len()));
+                }
+                if c.lookup_max_rows <= narrow {
+                    bad.push(format!("no wide lookup verify ran once the pages were backed (at most {} rows)", c.lookup_max_rows));
+                }
+                if sc.kv_counts().unfit != 0 || sc.kv_counts().preemptions != 0 {
+                    bad.push(format!("unfit {} / preemptions {}", sc.kv_counts().unfit, sc.kv_counts().preemptions));
+                }
+            }
+            if let Err(e) = sc.check_invariants() {
+                bad.push(format!("check_invariants: {e}"));
+            }
+            for b in &bad {
+                fail!("section 2b ({label}): {b}");
+            }
+            if bad.is_empty() {
+                println!(
+                    "invariants: prompt lookup at a KV page boundary ({label}): {} tokens in {steps} steps, {} lookup drafts, up to {} rows (ok)",
+                    got.len(), c.lookup_drafts, c.lookup_max_rows
+                );
+            }
+        }
+    }
 
     // ---- section 3: a failed fork frees its slot ------------------------
     sec_fails = fails;

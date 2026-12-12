@@ -58,3 +58,81 @@ tools/coldboot 2048 "0 1 2"
 ```
 
 [`docs/DEVELOPING.md`](../DEVELOPING.md) has more benchmark and check commands.
+
+## Agent-turn prompts
+
+`bench/prompts/agent-*.json` (+ `.ids`) are the history of a coding agent just
+before its next assistant turn, as `tenyak-tokenize chat` renders it for
+Qwen4: a system prompt, a tool list, an earlier `read_file` call with its
+result, and the user's request. They exist because the chat sets (`write`,
+`code`, ...) are prose: an agent turn is mostly a tool call that *quotes a
+file back*, wrapped in control tokens (`</think>`, `<tool_call>`,
+`</tool_call>`, `<|im_end|>`), which is what the drafters and prompt lookup
+([`research/README.md`](../research/README.md)) are measured on. The files
+come from this repo (`bench/prompts/agent/src/`), `bench/prompts/agent/mk.py`
+writes the `.json`, `bench/prompts/agent/ids.sh` tokenizes them.
+
+| prompt | tokens | what the model emits (plain greedy, BF16, `--decode 1024`) | used for |
+|---|---:|---|---|
+| `agent-plan` | 849 | a one-line thought, `</think>`, `read_file` call, `<|im_end|>` (38 tokens) | control slice |
+| `agent-short` | 532 | a one-line thought, `</think>`, a `grep` call (48) | control slice |
+| `agent-edit` | 2806 | ~400 tokens of thinking, `</think>`, two `str_replace` calls quoting `floor.py` (696) | slice, lookup (copy) |
+| `agent-edit-rs` | 2949 | thinking, then `str_replace` calls quoting `hc.rs` with Rust doc comments (684) | lookup (copy, Rust) |
+| `agent-write` | 1191 | a short thought, `write_file` with the whole rewritten script (957) | slice, lookup (copy) |
+| `agent-diff` | 2702 | a short thought, one `apply_patch` unified diff (`+`/`-`/space-prefixed lines, 402) | lookup (copy, prefixed) |
+| `agent-final` | 3260 | `</think>`, a short prose summary, `<|im_end|>` (91) | slice, lookup (control) |
+| `agent-fresh` | 1164 | a new module from a spec, ten tools in the list, nothing in context to copy (1023, cut at `--decode`) | lookup (greenfield control) |
+| `agent-edit-nothink` | 2761 | `enable_thinking: false`: the `str_replace` call at once (99) | a short-decode (256-token) lookup check; not in `tools/gate` while #61 is opt-in |
+
+### Control-token slice (#58)
+
+Greedy, `--decode 1024`, passes 2–4 of `multibench --repeat 4`, weight holder, tokens
+identical to plain (`--cmp`).  `spec_steps` are exact, tok/s spread was ≤ 0.1.
+`on` / `off` is `TENYAK_DFLASH_CTRL` (DFlash2) or `TENYAK_MTP_CTRL` (MTP head).
+
+| prompt | DFlash2 steps on/off | DFlash2 tok/s gain | MTP steps on/off | MTP tok/s gain |
+|---|---:|---:|---:|---:|
+| `agent-plan` (38 tok) | 13 / 14 | +3.7% | 13 / 16 | +18.9% |
+| `agent-short` (48) | 16 / 19 | +13.3% | 17 / 19 | +12.7% |
+| `agent-edit` (696) | 203 / 204 | +0.3% | 260 / 262 | +0.6% |
+| `agent-write` (957) | 208 / 211 | +0.8% | 350 / 352 | +0.6% |
+| `agent-final` (91) | 31 / 32 | +1.9% | 38 / 38 | −0.2% |
+| agent-set geomean | | **+3.9%** | | **+6.3%** |
+| control `write.ids` | 510 / 509 | −0.5% | 516 / 514 | −0.5% |
+| control `code.ids` | 367 / 367 | −0.1% | 443 / 443 | 0.0% |
+
+The geomean is carried by the short turns, where a control token is a large
+share of the output; on the 400–1000-token turns the slice is worth under 1%.
+
+### Prompt lookup (#61)
+
+DFlash2, `--decode 1024`, passes 2–3, `TENYAK_LOOKUP_MIN=6 TENYAK_LOOKUP_K=15` (and the default
+`TENYAK_LOOKUP_SKIP_DRAFT=0`), alternated with lookup off, 2 rounds, weight holder, tokens identical to plain.
+The control rows were measured with `TENYAK_LOOKUP_SKIP_DRAFT=1` (they hardly ever propose a lookup draft, so
+it makes no difference there); for the copy prompts that setting gave +17.0% / +7.3% / +0.9% / −4.2%
+(geomean +5.0%), within noise of the default's.
+
+| prompt | steps off / on | tok/s off | tok/s on | gain |
+|---|---:|---:|---:|---:|
+| `agent-edit-rs` (copy, Rust) | 176 / 139 | 64.95 | 75.35 | +16.0% |
+| `agent-edit` (copy, Python) | 203 / 180 | 60.14 | 64.22 | +6.8% |
+| `agent-write` (rewrite) | 208 / 203 | 74.53 | 75.08 | +0.7% |
+| `agent-diff` (`apply_patch`) | 103 / 108 | 64.12 | 61.32 | −4.4% |
+| copy-prompt geomean | | | | **+4.5%** |
+| `agent-fresh` (control) | 235 / 235 | 73.47 | 73.42 | −0.1% |
+| `agent-final` (control) | 31 / 30 | 52.61 | 53.48 | +1.7% |
+| `write.ids` (control) | 510 / 512 | 43.09 | 42.88 | −0.5% |
+| `code.ids` (control) | 367 / 367 | 55.25 | 55.26 | 0.0% |
+
+Streams (3 passes, tok/s lookup off → on): 2 agent streams (`edit`, `edit-rs`) DFlash2 82.06 → 85.35, MTP 75.89 → 80.35;
+4 agent streams DFlash2 98.55 → 98.72, MTP 80.50 → 84.42; gate 2x DFlash2 77.34 → 77.48, MTP 69.40 → 70.67;
+gate 4x DFlash2 83.06 → 82.14, MTP 77.84 → 77.69.
+
+Every prompt was validated by one plain greedy run: the thought (if any)
+closes with `</think>`, a `<tool_call>` closes, a turn ends with `<|im_end|>`
+(and the scheduler's stop on `<|endoftext|>`). `agent-fresh` is the exception:
+a whole module is longer than 1024 tokens. A model may think for a while or
+not at all (`agent-edit` thinks, `agent-plan`'s thought is one line), and
+`reasoning_effort` is part of each request, so regenerate the plain outputs
+when the template, the model or the prompts change. Do not judge acceptance on
+raw text (DEVELOPING): these are the prompts.

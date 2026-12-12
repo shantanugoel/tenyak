@@ -115,6 +115,37 @@ A request's own values win, then these flags, then the checkpoint's
 `--reasoning-effort xhigh|high|low|off` (default `high`),
 `--no-preserve-thinking` (drop earlier turns' reasoning from the prompt).
 
+## Speculative decoding
+
+Greedy and sampled output is the same with any drafter or none (every draft
+is verified against the model's own sampler); the drafter only decides how
+many tokens a step commits.
+
+| option | default | what it does |
+|---|---|---|
+| `--drafter D` | `auto` | `auto`: the DFlash2 drafter when its checkpoint is there, else the model's MTP head; `dflash2`: insist on DFlash2 (an error if it is not found); `mtp`: the MTP head; `off`: no speculation (and no MTP head in memory) |
+| `--drafter-dir DIR` | found | the DFlash2 checkpoint; implies `--drafter dflash2` unless `--drafter` says otherwise |
+
+`auto` looks at `--drafter-dir`, then `TENYAK_DFLASH`, then a `dflash2`
+directory inside `--model` or next to it (`models/dflash2` beside
+`models/qwen4-35b-a3b`), and uses it only if its `config.json` is a DFlash2
+for this model. The server prints which drafter it runs and why
+(`[tenyak] drafter: dflash2 (models/dflash2, block 8; found next to the model)`).
+The MTP head's 1.6 GiB of weights and 2 GiB of KV are not loaded when DFlash2
+runs (DFlash2 costs ~1.2 GiB with its context rings). Inkling-2 keeps its own
+DSpark drafter, whatever `--drafter auto` says; `--drafter off` turns it off.
+The prefix store's disk tier fingerprints the drafter, so switching drafters
+(including to this default) misses the entries on disk once.
+`TENYAK_MTP=0` turns the head (and, for Inkling-2, DSpark) off under `auto` when there is no
+DFlash2; `TENYAK_MTP=1` never brings the head back beside DFlash2 (the engine drops it when it
+enables DFlash2), and `--drafter-dir` always means DFlash2 under `auto`. An explicit
+`--drafter` always wins over `TENYAK_MTP`.
+
+```bash
+# MTP instead of DFlash2 (e.g. to compare, or to keep the head's 3.5 GiB of KV and weights out of a tight plan: --drafter off)
+tenyak-serve --model M --drafter mtp
+```
+
 ## Images and video
 
 | option | default | what it does |
@@ -134,7 +165,7 @@ Video needs `ffmpeg` on `PATH`.
 
 | variable | default | what it does |
 |---|---|---|
-| `TENYAK_DFLASH=DIR` | off | use the [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter instead of the MTP head (faster, still exact) |
+| `TENYAK_DFLASH=DIR` | found | the [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) checkpoint (faster than the MTP head, still exact). `tenyak-serve` finds `<model>/dflash2` or `<model>/../dflash2` by itself (see Speculative decoding); the check and bench binaries use DFlash2 only when this is set |
 | `TENYAK_SPEC_K=N` | 2 | single-stream MTP draft length (max 7); `0` turns speculation off (MTP, DFlash2 or DSpark) |
 | `TENYAK_SPEC_MULTI=0` | on | speculate only when one request is decoding |
 | `TENYAK_DECODE_STEPS=N` | 2 | steps of the decoding requests alone between steps that carry prefill rows, while both kinds are live; `0` puts the decoders back into the prefill steps (one token per ~0.4 s step). Higher favours decode over time to first token |
@@ -152,12 +183,18 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 
 | variable | default | effect |
 |---|---|---|
-| `TENYAK_MTP` | auto | force the MTP head on/off; unset, it loads unless `TENYAK_DFLASH` is set (3.5 GiB saved) |
+| `TENYAK_MTP` | auto | force the MTP head on/off. Unset: the check and bench binaries load it unless `TENYAK_DFLASH` is set (3.5 GiB saved); `tenyak-serve` decides with `--drafter` and lets this override only under `auto` |
+| `TENYAK_DFLASH_CTRL=0` | on | drop the DFlash2 draft's control-token `lm_head` slice (ids 248044+: `</think>`, `<tool_call>`, `<|im_end|>`...), as before #25; a measurement knob |
 | `TENYAK_DFLASH_FP8=1` | off | FP8 DFlash2 drafter and draft `lm_head` slice: 8.0% faster at 1 stream, acceptance unchanged, still exact |
 | `TENYAK_DFLASH_BLOCK` | 8 | DFlash2 block length (drafts up to block − 1), 2..8 |
 | `TENYAK_DF_TAU` | 0.3 | verify a DFlash2 draft while its confidence product stays ≥ this; 0 verifies the whole block |
 | `TENYAK_DSPARK_TAU` | 0.25 | the same cut-off for Inkling-2-Mini's DSpark drafter |
+| `TENYAK_MTP_CTRL=0` | on | drop the MTP head's control-token `lm_head` slice (ids 248044+) from its draft vocabulary; a measurement knob (the DFlash2 one is `TENYAK_DFLASH_CTRL`) |
 | `TENYAK_MTP_DRAFT_VOCAB` | per request | force the draft `lm_head` column count |
+| `TENYAK_LOOKUP=1` | off | prompt lookup (#61): a per-request 4-gram index over the prompt and the output proposes up to `TENYAK_LOOKUP_K` tokens that the 16-row verify checks next to (or instead of) the drafter's. Exact: the request's own pick decides. Opt-in: +16% on a Rust edit, +7% on a Python edit, 0 to +1% on a file rewrite, −4% on a unified diff, ±0 on prose and code chat (see `docs/research/README.md`). Qwen4 only |
+| `TENYAK_LOOKUP_MIN` | 6 | shortest match (tokens) that may propose |
+| `TENYAK_LOOKUP_K` | 15 | longest lookup draft (1..15; a draft wider than 7 needs the page of KV it would write: with `--kv-cache-gb` it is trimmed to 7 otherwise) |
+| `TENYAK_LOOKUP_SKIP_DRAFT=1` | off | skip the model drafter when a strong lookup match (≥ 16 tokens) has been right (acceptance estimate ≥ 0.9): one forward fewer, no fallback; +0.4% in the measurements, within noise |
 | `TENYAK_SPEC_ROWS` | 16 | cap on one multi-stream verify's rows (16 is the row-invariant maximum) |
 | `TENYAK_SPEC_COST=A,B` | measured | the multi-stream planner's step cost model |
 | `TENYAK_SPEC_MTP_K` | 2 at ≤ 2 streams, else 1 | MTP drafts per stream in a multi-stream step |

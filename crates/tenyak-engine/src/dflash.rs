@@ -29,6 +29,14 @@ const H: usize = 2048;
 /// `SPECIAL_FIRST`).  They sit past `DRAFT_PREFIX`, so the draft vocabulary
 /// could never propose them until #25.
 const CTRL_FIRST: u32 = 248044;
+
+/// `TENYAK_DFLASH_CTRL=0` turns the control-token slice off (a debug and
+/// measurement knob: the draft vocabulary is then the first `DRAFT_PREFIX`
+/// ids only, as before #25).
+fn dflash_ctrl_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TENYAK_DFLASH_CTRL").as_deref() != Ok("0"))
+}
 const NL: usize = 5;
 const QKV: usize = 2560; // 16*128 q + 2*128 k + 2*128 v
 const FF: usize = 6144;
@@ -456,6 +464,19 @@ impl DflashDraft {
     }
 }
 
+/// `TENYAK_DFLASH_BLOCK` (default [`MAX_BLOCK`]), checked against the engine's
+/// `logits_rows`.  Shared by [`Engine::enable_dflash_from_env`] and
+/// `tenyak-serve`.
+pub fn dflash_block_from_env(logits_rows: usize) -> Result<usize, String> {
+    let block = std::env::var("TENYAK_DFLASH_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_BLOCK);
+    if !(2..=MAX_BLOCK).contains(&block) || block > logits_rows {
+        return Err(format!(
+            "TENYAK_DFLASH_BLOCK={block}: must be 2..={MAX_BLOCK} and at most the {logits_rows} logits rows"
+        ));
+    }
+    Ok(block)
+}
+
 impl Engine {
     /// Load the DFlash2 drafter from `dir`.  Must be called before the first
     /// forward of any sequence that will speculate with it: the context ring
@@ -468,11 +489,7 @@ impl Engine {
         if self.arch() != tenyak_model::ModelArch::Qwen4Moe {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());
         }
-        let block = std::env::var("TENYAK_DFLASH_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_BLOCK);
-        let lr = self.logits_rows();
-        if !(2..=MAX_BLOCK).contains(&block) || block > lr {
-            return Err(format!("TENYAK_DFLASH_BLOCK={block}: must be 2..={MAX_BLOCK} and at most the {lr} logits rows"));
-        }
+        let block = dflash_block_from_env(self.logits_rows())?;
         self.enable_dflash(Path::new(&dir), block)?;
         Ok(true)
     }
@@ -631,7 +648,7 @@ impl Engine {
         dk::topk16(s, df.logits.as_ptr(), nr, cols, cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.cand_v.as_ptr() as *mut f32, df.cand_i.as_ptr() as *mut i32)
             .map_err(e("topk"))?;
         let ctrl_cols = (df.vocab as u32).saturating_sub(CTRL_FIRST) as usize;
-        if ctrl_cols > 0 && cols < df.vocab {
+        if ctrl_cols > 0 && cols < df.vocab && dflash_ctrl_on() {
             let head_ctrl = unsafe { (head as *const u8).add(CTRL_FIRST as usize * H * 2) } as *const c_void;
             gemm(src, head_ctrl, df.logits.as_ptr(), nr, ctrl_cols, H, "lm_head ctrl")?;
             dk::topk16(s, df.logits.as_ptr(), nr, ctrl_cols, ctrl_cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.ctrl_v.as_ptr() as *mut f32, df.ctrl_i.as_ptr() as *mut i32)
