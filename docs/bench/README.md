@@ -20,8 +20,8 @@
 | same turn, cold | 1.7 / 6.5 / 13.3 s | 1.6 / 6.6 / 13.4 s | 3.6 / 14.0 / 29.6 s |
 
 Updated 2026-12-12 from the full gate run that re-recorded `bench/baseline.json`
-(`20261212-221803`, `96bff14`) and the #66 re-measure (`ctxbench --chunk 16384`, FP8 and BF16 8k/128k
-). Not re-measured since #60/#66: FP8 64k decode and 64k prefill, Inkling 128k decode,
+(`20261212-221803`, `96bff14`) and the #66 re-measure (`ctxbench --chunk 16384`, FP8 and BF16 8k/128k).
+Not re-measured since #60/#66: FP8 64k decode and 64k prefill, Inkling 128k decode,
 Inkling's short-prompt 1- and 4-stream rows, and the TTFT rows.
 
 Inkling's TTFT rows are at 10k / 38k / 69k of history. Its 4-stream decode is
