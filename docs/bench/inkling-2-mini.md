@@ -203,7 +203,7 @@ and MTP (DSpark) on. Times are TTFT.
 | 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |
 | 4 × 393,216, fp8 | 25.4 GiB + 6.0 GiB drafter | `memplan`: 57.7 GiB planned (bf16 81.0), 64.0 GiB headroom against the device total |
 | 4 × 512k, fp8 | 33.7 GiB + 8.0 GiB drafter | `memplan`: 68.0 GiB planned (bf16 99.0) |
-| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device, but the `MemAvailable` guard passes only with about 20 GiB more free than the 80 GiB seen when this was planned |
+| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device, but the `MemAvailable` guard passes only with about 113 GiB available (it showed −32.8 GiB at 80 GiB) |
 
 With fp8 KV a token costs 16.5 + 4.0 KiB (global KV + the drafter's bf16 KV)
 instead of 32.0 + 4.0: 1.76× as many tokens in the same memory. `memplan` prints
