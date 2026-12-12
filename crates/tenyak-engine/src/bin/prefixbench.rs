@@ -380,6 +380,10 @@ fn agent(dir: &Path, a: &AgentArgs) {
     let want_b = a.phases.split(',').any(|x| x == "b");
     assert!(want_a || want_b, "--agent takes a, b or a,b");
     assert!(a.hist.iter().all(|&h| h > a.sys), "--agent-hist must exceed --agent-sys");
+    if want_b {
+        assert!(a.long > a.sys, "--agent-long must exceed --agent-sys");
+        assert!(a.overlap <= a.long_reply, "--agent-overlap must not exceed --agent-long-reply");
+    }
     let loader = tenyak_engine::benchprompt::PromptLoader::new(dir).expect("prompt loader");
     let sources: Vec<Vec<u32>> = ["refdata/prompts/longdoc.ids", "refdata/prompts/essay.ids"].iter().map(|p| loader.must(p)).collect();
     let need = a.sys + a.hist.iter().map(|h| h - a.sys + a.turns * a.new).sum::<usize>() + a.long + a.new + 4096;
@@ -540,9 +544,14 @@ fn agent(dir: &Path, a: &AgentArgs) {
             }
         }
         if modes.len() == 2 {
+            // only arms that were admitted from the busy slot measure what is claimed
             let mean = |m: usize, f: &dyn Fn(&ArmB) -> f64| {
-                let v: Vec<f64> = arms.iter().filter(|x| x.reply_every == m).map(f).collect();
-                v.iter().sum::<f64>() / v.len() as f64
+                let v: Vec<f64> = arms.iter().filter(|x| x.reply_every == m && x.adm.from_busy).map(f).collect();
+                if v.is_empty() {
+                    f64::NAN
+                } else {
+                    v.iter().sum::<f64>() / v.len() as f64
+                }
             };
             let (t0, t1) = (mean(0, &|x| x.ttft), mean(64, &|x| x.ttft));
             println!("B turn 2 TTFT: {:.0} ms with reply snapshots vs {:.0} ms without ({:+.0} ms, {:.0}% lower)", t1 * 1e3, t0 * 1e3, (t1 - t0) * 1e3, (1.0 - t1 / t0) * 100.0);
