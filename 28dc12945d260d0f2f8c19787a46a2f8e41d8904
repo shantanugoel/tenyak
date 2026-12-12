@@ -1,0 +1,347 @@
+# gate FAIL: 28dc12945
+2026-12-12T08:57:55, 48.0 min, stages: fast cpu sanitize correct exact fp8 inkling perf
+
+| stage | check | result | detail |
+|---|---|---|---|
+| build | cargo build --release | pass | ok |
+| fast | opstest | pass | 20 checks, 0 failed |
+| fast | pletest | pass | all PLE checks passed |
+| fast | stagecheck | pass | stage checks passed |
+| fast | batchcheck | pass | batchcheck: PASS (1862 tensors, 3 error paths rejected) |
+| fast | schedcheck tiny | pass | schedcheck: PASS |
+| fast | decodecheck | pass | exactly the 3 known failures |
+| fast | forwardcheck tiny | pass | 68 checks, all passed |
+| fast | mtpcheck tiny | pass | 23 checks, all passed |
+| fast | schedcheck tiny MTP | pass | schedcheck: PASS |
+| fast | schedcheck tiny invariants | pass | invariants: seed 0x9e3779b97f4a7c15, 639 events, 403 steps, 743 invariant checks, 0 violations |
+| fast | prefixcheck tiny | pass | 15 hits checked against cold references |
+| fast | prefixcheck tiny faults | pass | faults: all 6 sections passed |
+| fast | storecheck slice fault | pass | slice fault: 3/3 scenarios passed (map 0.4 ms, copy 0.8 ms, copy-after-queue 31.0 ms, 0 bytes mapped) |
+| fast | forkcheck tiny | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 52.0 MiB mapped in 4.76 ms |
+| fast | prefixcheck tiny pooled KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny pooled KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | logprobcheck tiny | pass | MTP k=3: tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true]; 84 draft tok |
+| fast | serve_e2e tiny | pass | /metrics parses strictly |
+| fast | nvfp4test | pass | 82 checks, 0 failed |
+| fast | forwardcheck tiny per-expert | pass | 68 checks, all passed |
+| fast | moefp8check | pass | moefp8check: PASS |
+| fast | kvqcheck | pass | 12 negative controls caught |
+| fast | qsaselcheck | pass | 3 negative controls caught |
+| fast | schedcheck tiny MTP, fp8 KV | pass | schedcheck: PASS |
+| fast | prefixcheck tiny pooled, fp8 KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny, fp8 KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny, fp8 KV | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 52.0 MiB mapped in 11.22 ms |
+| fast | schedcheck tiny MTP, nvfp4 KV | pass | schedcheck: PASS |
+| fast | prefixcheck tiny pooled, nvfp4 KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny, nvfp4 KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny, nvfp4 KV | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 56.0 MiB mapped in 18.21 ms |
+| fast | clippy warning-free | pass | no warnings |
+| fast | unit tests | pass | 154 passed |
+| fast | ffi_check tests | pass | 18 passed |
+| fast | sampler tests | pass | 16 passed |
+| fast | tokenizer crosscheck | pass | 10 passed |
+| fast | doc tests | pass | 2 passed |
+| cpu | imgproccheck | pass | RESULT: PASS |
+| cpu | jpegcheck | pass | 231 files: 231 identical to PIL |
+| cpu | decoder fuzz | pass | fuzz: 14211 decoded, 18789 refused, 0 panics |
+| cpu | videoproccheck | pass | videoproccheck: 11 cases, 0 failure(s); 4/4 negative controls caught |
+| cpu | grammarcheck | pass | all cases: 411 masks, mean 95 us (p90 30, max 2321) |
+| sanitize | memcheck opstest | pass | 0 errors |
+| sanitize | memcheck pletest | pass | 0 errors |
+| sanitize | memcheck stagecheck | pass | 0 errors |
+| sanitize | memcheck batchcheck | pass | 0 errors |
+| sanitize | memcheck decodecheck | pass | 0 errors |
+| sanitize | memcheck forwardcheck tiny | pass | 0 errors |
+| sanitize | memcheck mtpcheck tiny | pass | 0 errors |
+| sanitize | memcheck kvqcheck | pass | 0 errors |
+| sanitize | memcheck qsaselcheck | pass | 0 errors |
+| sanitize | memcheck forkcheck tiny | pass | 0 errors |
+| sanitize | memcheck logprobcheck tiny | pass | 0 errors |
+| sanitize | memcheck moefp8check | pass | 0 errors |
+| sanitize | memcheck nvfp4test | pass | 0 errors |
+| sanitize | memcheck schedcheck tiny MTP | pass | 0 errors |
+| sanitize | memcheck prefixcheck tiny pooled, fp8 KV | pass | 0 errors |
+| sanitize | memcheck prefixcheck tiny pooled, nvfp4 KV | pass | 0 errors |
+| sanitize | racecheck opstest | pass | 0 errors+warnings |
+| sanitize | racecheck pletest | pass | 0 errors+warnings |
+| sanitize | racecheck stagecheck | pass | 0 errors+warnings |
+| sanitize | racecheck forwardcheck tiny | pass | 0 errors+warnings |
+| sanitize | racecheck mtpcheck tiny | pass | 0 errors+warnings |
+| sanitize | racecheck decodecheck | pass | 0 errors+warnings |
+| sanitize | racecheck kvqcheck | pass | 0 errors+warnings |
+| sanitize | racecheck qsaselcheck | pass | 0 errors+warnings |
+| correct | forwardcheck | pass | 653 checks, all passed |
+| correct | mtpcheck | pass | 23 checks, all passed |
+| correct | graphcheck | pass | graphcheck: PASS |
+| correct | moecheck T=32 (narrow MoE tile) | pass | moecheck: PASS |
+| correct | moecheck T=128 (narrow MoE tile) | pass | moecheck: PASS |
+| correct | detcheck T=200 (narrow MoE tile) | pass | detcheck: DETERMINISTIC |
+| correct | servecheck | pass | servecheck: PASS |
+| correct | qsa select exact (rowinv, 16.6k prefix) | **FAIL** | rc=0 calls=110 identical=0 tilemax=False multiblock=False logits_rows_ok=True rows_same=True differ=False |
+| correct | schedcheck spec MTP | pass | schedcheck: PASS |
+| correct | structcheck MTP | pass | CONTROL: rows of a verify masked from the step's starting state differ from plain decoding: 4 of 4 requests di |
+| correct | logprobcheck MTP | pass | MTP k=3: tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true]; 181 draft to |
+| correct | schedcheck spec DFlash2 | pass | schedcheck: PASS |
+| correct | schedcheck spec DFlash2 FP8 drafter | pass | schedcheck: PASS |
+| correct | structcheck DFlash2 | pass | CONTROL: rows of a verify masked from the step's starting state differ from plain decoding: 4 of 4 requests di |
+| correct | logprobcheck DFlash2 | pass | dflash2 (default k): tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true];  |
+| correct | prefixcheck | pass | 8 hits checked against cold references |
+| correct | forkcheck | pass | DFlash2: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain (17 + 32 speculative steps) |
+| correct | graphcheck head off | pass | graphcheck: PASS |
+| correct | kvpoolcheck | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 286.0 MiB mapped in 30.34 ms |
+| correct | visioncheck | pass | rejected (ok) |
+| correct | visionfwd | pass | 300 of 300 |
+| correct | mmcheck vs HF | pass | greedy: 48 tokens identical to HF |
+| correct | mmcheck logit drift | pass | mean |dlogit| 0.5048 (max 0.55) |
+| correct | mmcheck --spec MTP | pass | 130 drafts accepted |
+| correct | mmcheck --spec DFlash2 | pass | 166 drafts accepted |
+| correct | mmcheck video rotary rows | pass | rotary rows: 91 text rows, 0 off upstream's position; 1100 image rows, 0 whose |
+| correct | mmcheck video logit drift | pass | mean |dlogit| 0.4646 (max 0.55); greedy: DIFFERS at token 28 of 48: ours 681 HF 553; forced: 18 of 19 later steps agree |
+| correct | mmcheck video --spec MTP | pass | 125 drafts accepted |
+| correct | mmcheck video --spec DFlash2 | pass | 133 drafts accepted |
+| correct | fp8 KV: NLL vs bf16 KV | pass | argmax agree 92.6% (floor 92.6%), mean NLL shift -0.0038 (floor -0.0045), mean |dNLL| 0.153 (floor 0.142) |
+| correct | fp8 KV: mtp 2x == plain | pass | 2 streams identical, 293 drafts accepted |
+| correct | fp8 KV: dflash 2x == plain | pass | 2 streams identical, 314 drafts accepted |
+| correct | nvfp4 KV: NLL vs bf16 KV | pass | argmax agree 90.9% (floor 92.6%), mean NLL shift -0.0008 (floor -0.0045), mean |dNLL| 0.175 (floor 0.142) |
+| correct | nvfp4 KV: mtp 2x == plain | pass | 2 streams identical, 292 drafts accepted |
+| correct | nvfp4 KV: dflash 2x == plain | pass | 2 streams identical, 321 drafts accepted |
+| exact | plain 4x vs reference | pass | identical tokens |
+| exact | mtp 4x == plain | pass | 4 streams identical, 398 drafts accepted |
+| exact | dflash 4x == plain | pass | 4 streams identical, 532 drafts accepted |
+| exact | plain 2x vs reference | pass | identical tokens |
+| exact | mtp 2x == plain | pass | 2 streams identical, 285 drafts accepted |
+| exact | dflash 2x == plain | pass | 2 streams identical, 327 drafts accepted |
+| exact | plain 1x vs reference | pass | identical tokens |
+| exact | mtp 1x == plain | pass | 1 streams identical, 134 drafts accepted |
+| exact | dflash 1x == plain | pass | 1 streams identical, 141 drafts accepted |
+| fp8 | storecheck | pass | storecheck: PASS |
+| fp8 | NLL vs bf16 | pass | argmax agree 91.1% (floor 92.7%), mean NLL shift -0.0066 (floor -0.0052), mean |dNLL| 0.168 (floor 0.142) |
+| fp8 | KLD vs bf16 | pass | mean KLD 3.3854e-02 (floor 2.7508e-02, 1.23x), p99 2.9528e-01 (floor 2.4000e-01), captured mass 0.987367 |
+| fp8 | plain 4x vs reference | pass | identical tokens |
+| fp8 | mtp 4x == plain | pass | 4 streams identical, 403 drafts accepted |
+| fp8 | dflash 4x == plain | pass | 4 streams identical, 536 drafts accepted |
+| fp8 | plain 2x vs reference | pass | identical tokens |
+| fp8 | mtp 2x == plain | pass | 2 streams identical, 289 drafts accepted |
+| fp8 | dflash 2x == plain | pass | 2 streams identical, 322 drafts accepted |
+| fp8 | plain 1x vs reference | pass | identical tokens |
+| fp8 | mtp 1x == plain | pass | 1 streams identical, 141 drafts accepted |
+| fp8 | dflash 1x == plain | pass | 1 streams identical, 156 drafts accepted |
+| inkling | plain 4x vs reference | pass | identical tokens |
+| inkling | dspark 4x == plain | pass | 4 streams identical, 497 drafts accepted |
+| inkling | plain 1x vs reference | pass | identical tokens |
+| inkling | dspark 1x == plain | pass | 1 streams identical, 105 drafts accepted |
+| perf | all metrics | pass | 41 within tolerance |
+
+| metric | now | baseline | Δ | tol | status | note |
+|---|---|---|---|---|---|---|
+| cold_first_s | 2.414 | 2.400 | +0.55% | 12.0% | ok |  |
+| cold_resident_s | 8.120 | 8.050 | +0.87% | 12.0% | ok |  |
+| decode_64k_ms | 32.362 | 33.126 | -2.31% | 2.0% | ok |  |
+| decode_8k_ms | 31.876 | 32.119 | -0.76% | 2.0% | ok |  |
+| fp8_cold_first_s | 2.359 | 2.300 | +2.55% | 12.0% | ok |  |
+| fp8_cold_resident_s | 5.180 | 5.130 | +0.97% | 12.0% | ok |  |
+| fp8_decode_8k_ms | 27.420 | 27.717 | -1.07% | 2.0% | ok |  |
+| fp8_multi_1x_dflash_tps | 64.620 | 64.280 | +0.53% | 3.0% | ok |  |
+| fp8_multi_1x_mtp_tps | 57.040 | 56.840 | +0.35% | 3.0% | ok |  |
+| fp8_multi_1x_plain_tps | 36.960 | 36.810 | +0.41% | 3.0% | ok |  |
+| fp8_multi_2x_dflash_tps | 92.570 | 92.070 | +0.54% | 3.0% | ok |  |
+| fp8_multi_2x_mtp_tps | 88.010 | 88.180 | -0.19% | 3.0% | ok |  |
+| fp8_multi_2x_plain_tps | 61.350 | 61.040 | +0.51% | 3.0% | ok |  |
+| fp8_multi_4x_dflash_tps | 105.720 | 105.860 | -0.13% | 3.0% | ok |  |
+| fp8_multi_4x_mtp_tps | 102.490 | 102.450 | +0.04% | 3.0% | ok |  |
+| fp8_multi_4x_plain_tps | 93.100 | 92.890 | +0.23% | 3.0% | ok |  |
+| fp8_prefill_8k_tps | 5477.200 | 5479.400 | -0.04% | 2.5% | ok |  |
+| fp8_warm_first_s | 1.112 | 1.173 | -5.23% | 15.0% | ok |  |
+| inkling_cold_first_s | 2.915 | 2.862 | +1.86% | 12.0% | ok |  |
+| inkling_cold_resident_s | 2.970 | 2.900 | +2.41% | 12.0% | ok |  |
+| inkling_decode_64k_ms | 44.597 | 43.884 | +1.62% | 2.0% | ok |  |
+| inkling_decode_8k_ms | 35.794 | 35.008 | +2.25% | 2.0% | ok (A/B) | A/B vs 970ab1201: new 35.816 base 35.812 (+0.01%) |
+| inkling_multi_1x_dspark_tps | 29.400 | 29.920 | -1.74% | 3.0% | ok |  |
+| inkling_multi_1x_plain_tps | 29.430 | 30.140 | -2.36% | 3.0% | ok |  |
+| inkling_multi_4x_dspark_tps | 65.860 | 66.850 | -1.48% | 3.0% | ok |  |
+| inkling_multi_4x_plain_tps | 64.760 | 65.610 | -1.30% | 3.0% | ok |  |
+| inkling_prefill_64k_tps | 2608.000 | 2610.500 | -0.10% | 2.5% | ok |  |
+| inkling_prefill_8k_tps | 3212.800 | 3234.300 | -0.66% | 2.5% | ok |  |
+| inkling_warm_first_s | 0.914 | 0.940 | -2.71% | 15.0% | ok |  |
+| multi_1x_dflash_tps | 47.060 | 46.940 | +0.26% | 3.0% | ok |  |
+| multi_1x_mtp_tps | 43.640 | 43.500 | +0.32% | 3.0% | ok |  |
+| multi_1x_plain_tps | 31.800 | 31.720 | +0.25% | 3.0% | ok |  |
+| multi_2x_dflash_tps | 75.600 | 75.620 | -0.03% | 3.0% | ok |  |
+| multi_2x_mtp_tps | 68.030 | 67.910 | +0.18% | 3.0% | ok |  |
+| multi_2x_plain_tps | 48.770 | 48.580 | +0.39% | 3.0% | ok |  |
+| multi_4x_dflash_tps | 82.360 | 82.130 | +0.28% | 3.0% | ok |  |
+| multi_4x_mtp_tps | 76.970 | 76.390 | +0.76% | 3.0% | ok |  |
+| multi_4x_plain_tps | 68.890 | 68.330 | +0.82% | 3.0% | ok |  |
+| prefill_64k_tps | 5284.800 | 5302.100 | -0.33% | 2.5% | ok |  |
+| prefill_8k_tps | 5390.500 | 5406.300 | -0.29% | 2.5% | ok |  |
+| warm_first_s | 1.405 | 1.506 | -6.70% | 15.0% | ok |  |
+
+## time
+total 48.0 min; per stage: fast+cpu 2.4 min, sanitize 7.5 min, correct 20.2 min, exact 4.8 min, fp8 3.7 min, inkling 2.0 min, perf 7.2 min
+holders: bf16 started 2x (10.0 s, 10.2 s), fp8 started 1x (5.6 s)
+
+| # | start | stage | step | lane | holder | s | rc | min avail |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0.0 | build | build | main | - | 0.1 | 0 |  |
+| 2 | 0.1 | fast | clippy | main | - | 0.9 | 0 |  |
+| 3 | 1.0 | fast | unit tests | main | - | 4.9 | 0 |  |
+| 4 | 5.9 | fast | ffi_check tests | main | - | 0.0 | 0 |  |
+| 5 | 5.9 | fast | sampler tests | main | - | 0.4 | 0 |  |
+| 6 | 6.4 | fast | tokenizer crosscheck | main | - | 0.7 | 0 |  |
+| 7 | 7.1 | fast | doc tests | main | - | 0.5 | 0 |  |
+| 8 | 7.6 | cpu | imgproccheck | cpu_0 | - | 2.2 | 0 |  |
+| 9 | 7.6 | fast | serve_e2e tiny | gpu_0 | - | 51.4 | 0 |  |
+| 10 | 9.8 | cpu | jpegcheck | cpu_0 | - | 1.8 | 0 |  |
+| 11 | 11.5 | cpu | decoder fuzz | cpu_0 | - | 4.3 | 0 |  |
+| 12 | 15.8 | cpu | videoproccheck | cpu_0 | - | 5.1 | 0 |  |
+| 13 | 20.9 | cpu | grammarcheck | cpu_0 | - | 0.8 | 0 |  |
+| 14 | 59.1 | fast | kvpoolcheck tiny, nvfp4 KV | gpu_1 | - | 40.8 | 0 |  |
+| 15 | 59.1 | fast | nvfp4test | gpu_0 | - | 12.3 | 0 |  |
+| 16 | 59.1 | fast | kvpoolcheck tiny, fp8 KV | gpu_2 | - | 34.8 | 0 |  |
+| 17 | 71.4 | fast | schedcheck tiny MTP | gpu_0 | - | 29.5 | 0 |  |
+| 18 | 93.9 | fast | schedcheck tiny MTP, nvfp4 KV | gpu_2 | - | 9.8 | 0 |  |
+| 19 | 99.9 | fast | prefixcheck tiny faults | gpu_1 | - | 8.2 | 0 |  |
+| 20 | 100.9 | fast | schedcheck tiny MTP, fp8 KV | gpu_0 | - | 16.3 | 0 |  |
+| 21 | 103.7 | fast | kvpoolcheck tiny | gpu_2 | - | 12.3 | 0 |  |
+| 22 | 108.1 | fast | schedcheck tiny invariants | gpu_1 | - | 6.9 | 0 |  |
+| 23 | 115.0 | fast | prefixcheck tiny pooled KV | gpu_1 | - | 13.1 | 0 |  |
+| 24 | 116.0 | fast | prefixcheck tiny pooled, fp8 KV | gpu_2 | - | 16.9 | 0 |  |
+| 25 | 117.2 | fast | prefixcheck tiny pooled, nvfp4 KV | gpu_0 | - | 16.9 | 0 |  |
+| 26 | 128.0 | fast | prefixcheck tiny | gpu_1 | - | 8.3 | 0 |  |
+| 27 | 132.9 | fast | moefp8check | gpu_2 | - | 3.0 | 0 |  |
+| 28 | 134.2 | fast | schedcheck tiny | gpu_0 | - | 2.1 | 0 |  |
+| 29 | 135.9 | fast | opstest | gpu_2 | - | 0.8 | 0 |  |
+| 30 | 136.2 | fast | pletest | gpu_0 | - | 0.8 | 0 |  |
+| 31 | 136.3 | fast | stagecheck | gpu_1 | - | 0.9 | 0 |  |
+| 32 | 136.7 | fast | batchcheck | gpu_2 | - | 1.5 | 0 |  |
+| 33 | 137.0 | fast | decodecheck | gpu_0 | - | 1.4 | 1 |  |
+| 34 | 137.2 | fast | forwardcheck tiny | gpu_1 | - | 1.3 | 0 |  |
+| 35 | 138.2 | fast | mtpcheck tiny | gpu_2 | - | 1.6 | 0 |  |
+| 36 | 138.3 | fast | storecheck slice fault | gpu_0 | - | 0.7 | 0 |  |
+| 37 | 138.5 | fast | forkcheck tiny | gpu_1 | - | 2.1 | 0 |  |
+| 38 | 139.1 | fast | forkcheck tiny pooled KV | gpu_0 | - | 1.9 | 0 |  |
+| 39 | 139.8 | fast | logprobcheck tiny | gpu_2 | - | 1.6 | 0 |  |
+| 40 | 140.6 | fast | forwardcheck tiny per-expert | gpu_1 | - | 1.5 | 0 |  |
+| 41 | 141.0 | fast | kvqcheck | gpu_0 | - | 1.0 | 0 |  |
+| 42 | 141.4 | fast | qsaselcheck | gpu_2 | - | 5.4 | 0 |  |
+| 43 | 142.0 | fast | forkcheck tiny, fp8 KV | gpu_0 | - | 2.3 | 0 |  |
+| 44 | 142.1 | fast | forkcheck tiny, nvfp4 KV | gpu_1 | - | 2.3 | 0 |  |
+| 45 | 146.8 | sanitize | memcheck opstest | main | - | 0.7 | 0 |  |
+| 46 | 147.4 | sanitize | memcheck pletest | main | - | 0.7 | 0 |  |
+| 47 | 148.1 | sanitize | memcheck stagecheck | main | - | 0.9 | 0 |  |
+| 48 | 149.0 | sanitize | memcheck batchcheck | main | - | 1.7 | 0 |  |
+| 49 | 150.7 | sanitize | memcheck decodecheck | main | - | 1.4 | 1 |  |
+| 50 | 152.1 | sanitize | memcheck forwardcheck tiny | main | - | 1.4 | 0 |  |
+| 51 | 153.5 | sanitize | memcheck mtpcheck tiny | main | - | 1.3 | 0 |  |
+| 52 | 154.8 | sanitize | memcheck kvqcheck | main | - | 3.5 | 0 |  |
+| 53 | 158.3 | sanitize | memcheck qsaselcheck | main | - | 1.8 | 0 |  |
+| 54 | 160.1 | sanitize | memcheck forkcheck tiny | main | - | 9.2 | 0 |  |
+| 55 | 169.3 | sanitize | memcheck logprobcheck tiny | main | - | 8.2 | 0 |  |
+| 56 | 177.5 | sanitize | memcheck moefp8check | main | - | 11.3 | 0 |  |
+| 57 | 188.9 | sanitize | memcheck nvfp4test | main | - | 31.1 | 0 |  |
+| 58 | 220.0 | sanitize | memcheck schedcheck tiny MTP | main | - | 53.5 | 0 |  |
+| 59 | 273.5 | sanitize | memcheck prefixcheck tiny pooled, fp8 KV | main | - | 75.7 | 0 |  |
+| 60 | 349.2 | sanitize | memcheck prefixcheck tiny pooled, nvfp4 KV | main | - | 77.1 | 0 |  |
+| 61 | 426.3 | sanitize | racecheck opstest | main | - | 0.9 | 0 |  |
+| 62 | 427.2 | sanitize | racecheck pletest | main | - | 1.4 | 0 |  |
+| 63 | 428.6 | sanitize | racecheck stagecheck | main | - | 1.7 | 0 |  |
+| 64 | 430.3 | sanitize | racecheck forwardcheck tiny | main | - | 4.8 | 0 |  |
+| 65 | 435.1 | sanitize | racecheck mtpcheck tiny | main | - | 2.3 | 0 |  |
+| 66 | 437.4 | sanitize | racecheck decodecheck | main | - | 8.0 | 1 |  |
+| 67 | 445.4 | sanitize | racecheck kvqcheck | main | - | 65.1 | 0 |  |
+| 68 | 510.5 | sanitize | racecheck qsaselcheck | main | - | 88.1 | 0 |  |
+| 69 | 598.6 | correct | forwardcheck | main | - | 9.2 | 0 | 76 GiB |
+| 70 | 607.7 | correct | mtpcheck | main | - | 2.4 | 0 | 108 GiB |
+| 71 | 610.2 | correct | graphcheck | main | - | 19.8 | 0 | 46 GiB |
+| 72 | 630.0 | correct | graphcheck head off | main | - | 19.2 | 0 | 47 GiB |
+| 73 | 649.3 | correct | visioncheck | main | - | 10.0 | 0 | 110 GiB |
+| 74 | 659.2 | correct | visionfwd | main | - | 3.9 | 0 | 101 GiB |
+| 75 | 663.1 | correct | moecheck T=32 (narrow MoE tile) | main | - | 3.1 | 0 | 111 GiB |
+| 76 | 666.2 | correct | moecheck T=128 (narrow MoE tile) | main | - | 3.1 | 0 | 111 GiB |
+| 77 | 669.2 | correct | holder start bf16 | main | bf16 | 10.0 | 0 |  |
+| 78 | 679.3 | correct | detcheck T=200 (narrow MoE tile) | main | bf16 | 2.2 | 0 | 45 GiB |
+| 79 | 681.5 | correct | servecheck | main | bf16 | 15.9 | 0 | 45 GiB |
+| 80 | 697.4 | correct | qsa select exact (rowinv, 16.6k prefix) | main | bf16 | 25.1 | 0 | 36 GiB |
+| 81 | 722.5 | correct | schedcheck spec MTP | main | bf16 | 97.2 | 0 | 46 GiB |
+| 82 | 819.7 | correct | structcheck MTP | main | bf16 | 22.7 | 0 | 45 GiB |
+| 83 | 842.5 | correct | logprobcheck MTP | main | bf16 | 35.4 | 0 | 43 GiB |
+| 84 | 877.9 | correct | schedcheck spec DFlash2 | main | bf16 | 67.8 | 0 | 44 GiB |
+| 85 | 945.7 | correct | schedcheck spec DFlash2 FP8 drafter | main | bf16 | 100.9 | 0 | 44 GiB |
+| 86 | 1046.6 | correct | structcheck DFlash2 | main | bf16 | 18.2 | 0 | 45 GiB |
+| 87 | 1064.9 | correct | logprobcheck DFlash2 | main | bf16 | 18.2 | 0 | 45 GiB |
+| 88 | 1083.1 | correct | prefixcheck | main | bf16 | 304.2 | 0 | 40 GiB |
+| 89 | 1387.3 | correct | forkcheck | main | bf16 | 82.0 | 0 | 43 GiB |
+| 90 | 1469.3 | correct | kvpoolcheck | main | bf16 | 114.9 | 0 | 45 GiB |
+| 91 | 1584.2 | correct | mmcheck vs HF | main | bf16 | 4.1 | 0 | 46 GiB |
+| 92 | 1588.3 | correct | mmcheck --spec MTP | main | bf16 | 16.6 | 0 | 46 GiB |
+| 93 | 1604.9 | correct | mmcheck --spec DFlash2 | main | bf16 | 16.4 | 0 | 45 GiB |
+| 94 | 1621.3 | correct | mmcheck video | main | bf16 | 4.9 | 1 | 44 GiB |
+| 95 | 1626.2 | correct | mmcheck video --spec MTP | main | bf16 | 23.8 | 0 | 45 GiB |
+| 96 | 1650.0 | correct | mmcheck video --spec DFlash2 | main | bf16 | 23.4 | 0 | 44 GiB |
+| 97 | 1673.4 | correct | nllcheck kv bf16 2048 | main | bf16 | 17.8 | 0 | 42 GiB |
+| 98 | 1691.2 | correct | nllcheck kv bf16 1024 (floor) | main | bf16 | 18.2 | 0 | 44 GiB |
+| 99 | 1709.4 | correct | nllcheck kv fp8 2048 | main | bf16 | 17.8 | 0 | 42 GiB |
+| 100 | 1727.2 | correct | multibench kv fp8 2x-plain | main | bf16 | 14.1 | 0 | 47 GiB |
+| 101 | 1741.3 | correct | multibench kv fp8 2x-mtp | main | bf16 | 9.4 | 0 | 47 GiB |
+| 102 | 1750.8 | correct | multibench kv fp8 2x-dflash | main | bf16 | 10.3 | 0 | 45 GiB |
+| 103 | 1761.0 | correct | nllcheck kv nvfp4 2048 | main | bf16 | 17.7 | 0 | 42 GiB |
+| 104 | 1778.8 | correct | multibench kv nvfp4 2x-plain | main | bf16 | 13.1 | 0 | 47 GiB |
+| 105 | 1791.9 | correct | multibench kv nvfp4 2x-mtp | main | bf16 | 9.6 | 0 | 47 GiB |
+| 106 | 1801.5 | correct | multibench kv nvfp4 2x-dflash | main | bf16 | 9.8 | 0 | 46 GiB |
+| 107 | 1811.4 | exact | holder stop bf16 | main | bf16 | 1.0 | 0 |  |
+| 108 | 1812.3 | exact | multibench 4x-plain | main | - | 47.4 | 0 | 43 GiB |
+| 109 | 1859.8 | exact | multibench 4x-mtp | main | - | 42.6 | 0 | 42 GiB |
+| 110 | 1902.4 | exact | multibench 4x-dflash | main | - | 40.7 | 0 | 43 GiB |
+| 111 | 1943.1 | exact | multibench 2x-plain | main | - | 33.3 | 0 | 46 GiB |
+| 112 | 1976.4 | exact | multibench 2x-mtp | main | - | 27.2 | 0 | 46 GiB |
+| 113 | 2003.6 | exact | multibench 2x-dflash | main | - | 25.2 | 0 | 46 GiB |
+| 114 | 2028.8 | exact | multibench 1x-plain | main | - | 27.2 | 0 | 46 GiB |
+| 115 | 2056.0 | exact | multibench 1x-mtp | main | - | 22.9 | 0 | 46 GiB |
+| 116 | 2078.9 | exact | multibench 1x-dflash | main | - | 21.9 | 0 | 46 GiB |
+| 117 | 2100.7 | fp8 | holder start bf16 | main | bf16 | 10.2 | 0 |  |
+| 118 | 2111.0 | fp8 | nllcheck bf16 2048 | main | bf16 | 10.2 | 0 | 41 GiB |
+| 119 | 2121.2 | fp8 | nllcheck bf16 1024 (floor) | main | bf16 | 10.2 | 0 | 44 GiB |
+| 120 | 2131.4 | fp8 | holder stop bf16 | main | bf16 | 1.0 | 0 |  |
+| 121 | 2132.3 | fp8 | storecheck | main | - | 5.3 | 0 | 112 GiB |
+| 122 | 2137.6 | fp8 | holder start fp8 | main | fp8 | 5.6 | 0 |  |
+| 123 | 2143.3 | fp8 | nllcheck fp8 2048 | main | fp8 | 12.8 | 0 | 72 GiB |
+| 124 | 2156.1 | fp8 | multibench fp8_4x-plain | main | fp8 | 31.7 | 0 | 74 GiB |
+| 125 | 2187.8 | fp8 | multibench fp8_4x-mtp | main | fp8 | 25.0 | 0 | 74 GiB |
+| 126 | 2212.8 | fp8 | multibench fp8_4x-dflash | main | fp8 | 25.0 | 0 | 73 GiB |
+| 127 | 2237.8 | fp8 | multibench fp8_2x-plain | main | fp8 | 19.9 | 0 | 78 GiB |
+| 128 | 2257.7 | fp8 | multibench fp8_2x-mtp | main | fp8 | 13.7 | 0 | 78 GiB |
+| 129 | 2271.5 | fp8 | multibench fp8_2x-dflash | main | fp8 | 13.7 | 0 | 76 GiB |
+| 130 | 2285.2 | fp8 | multibench fp8_1x-plain | main | fp8 | 16.1 | 0 | 78 GiB |
+| 131 | 2301.3 | fp8 | multibench fp8_1x-mtp | main | fp8 | 11.1 | 0 | 78 GiB |
+| 132 | 2312.4 | fp8 | multibench fp8_1x-dflash | main | fp8 | 10.4 | 0 | 76 GiB |
+| 133 | 2322.9 | fp8 | holder stop fp8 | main | fp8 | 0.8 | 0 |  |
+| 134 | 2323.6 | inkling | multibench inkling_4x-plain | main | - | 39.9 | 0 | 91 GiB |
+| 135 | 2363.5 | inkling | multibench inkling_4x-dspark | main | - | 39.1 | 0 | 90 GiB |
+| 136 | 2402.6 | inkling | multibench inkling_1x-plain | main | - | 21.3 | 0 | 95 GiB |
+| 137 | 2423.8 | inkling | multibench inkling_1x-dspark | main | - | 21.3 | 0 | 95 GiB |
+| 138 | 2445.1 | perf | ctxbench 8k new | main | - | 34.9 | 0 | 43 GiB |
+| 139 | 2480.1 | perf | ctxbench 64k new | main | - | 61.2 | 0 | 39 GiB |
+| 140 | 2541.2 | perf | coldcache | main | - | 0.7 | 0 |  |
+| 141 | 2542.0 | perf | cold new | main | - | 9.8 | 0 | 47 GiB |
+| 142 | 2561.8 | perf | warm new | main | - | 1.4 | 0 |  |
+| 143 | 2563.2 | perf | warm new | main | - | 1.4 | 0 |  |
+| 144 | 2564.6 | perf | warm new | main | - | 1.4 | 0 |  |
+| 145 | 2566.9 | perf | ctxbench inkling 8k new | main | - | 27.0 | 0 | 92 GiB |
+| 146 | 2593.9 | perf | ctxbench inkling 64k new | main | - | 76.7 | 0 | 88 GiB |
+| 147 | 2670.6 | perf | coldcache | main | - | 0.0 | 0 |  |
+| 148 | 2670.7 | perf | cold inkling new | main | - | 3.5 | 0 | 95 GiB |
+| 149 | 2677.6 | perf | warm inkling new | main | - | 0.9 | 0 |  |
+| 150 | 2678.5 | perf | warm inkling new | main | - | 0.9 | 0 |  |
+| 151 | 2679.4 | perf | warm inkling new | main | - | 0.9 | 0 |  |
+| 152 | 2680.7 | perf | ctxbench fp8 8k new | main | - | 29.0 | 0 | 75 GiB |
+| 153 | 2709.7 | perf | coldcache | main | - | 0.2 | 0 |  |
+| 154 | 2710.0 | perf | cold fp8 new | main | - | 6.3 | 0 | 79 GiB |
+| 155 | 2722.3 | perf | warm fp8 new | main | - | 1.1 | 0 |  |
+| 156 | 2723.4 | perf | warm fp8 new | main | - | 1.1 | 0 |  |
+| 157 | 2724.6 | perf | warm fp8 new | main | - | 1.1 | 0 |  |
+| 158 | 2726.4 | perf | build base | main | - | 44.5 | 0 |  |
+| 159 | 2770.8 | perf | ctxbench inkling 8k ab-new | main | - | 27.0 | 0 | 91 GiB |
+| 160 | 2797.8 | perf | ctxbench inkling 8k ab-base-970ab1201 | main | - | 27.0 | 0 | 92 GiB |
+| 161 | 2824.8 | perf | ctxbench inkling 8k ab-new | main | - | 27.0 | 0 | 92 GiB |
+| 162 | 2851.8 | perf | ctxbench inkling 8k ab-base-970ab1201 | main | - | 26.9 | 0 | 92 GiB |
