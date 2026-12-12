@@ -86,7 +86,7 @@ pub fn skinny_ks(n: usize, k: usize) -> i32 {
 /// and, unless `force`, `n >= 768` and every K slice at least 128 chunks (1,024 * KS columns), the
 /// shapes where the microbench measured a win (a KS = 4 slice is half padding: 1.34-1.45x slower).
 pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
-    if n == 0 || k < 8 || k % 8 != 0 {
+    if n == 0 || k < 8 || !k.is_multiple_of(8) {
         return None;
     }
     let ks = skinny_ks(n, k);

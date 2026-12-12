@@ -300,7 +300,7 @@ fn bench(args: &[String]) -> i32 {
         let file = it.next().unwrap();
         let bytes = std::fs::read(file).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(bytes.len(), n * k * 2, "{file}: size");
-        let w: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let w: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         let ks = coded::skinny_ks(n, k);
         if ks != 1 && ks != 2 {
             println!("{file}: n={n} k={k}: K split {ks}, not a coded shape");
