@@ -77,7 +77,7 @@ keys of the 10 QSA layers).
 | floor (weights + DRAM context) | 24.20 | 24.54 | 24.54 | 25.61 |
 | ratio | 1.12× | 1.18× | 1.17× | 1.35× |
 
-Where a step goes, in ms per token (nsys, last 32 graphed steps, PDL on; each
+Where a step goes, in ms per token, **before the multi-block select** (#66; at 512k the decode step is now 5.0 ms shorter in total, see Long context) (nsys, last 32 graphed steps, PDL on; each
 kernel is charged only the time it adds past the previous kernel's end):
 
 | bucket | 8k | 128k | 128k real | 512k |
@@ -161,11 +161,19 @@ route to mostly different experts.
 | run | prefill | decode | notes |
 |---|---|---|---|
 | FP8, 1 × 128k | 4,865 tok/s | 33.2 ms/token | BF16: 4,893 tok/s, 35.3 ms |
-| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned |
+| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned (measured before the row-batched indexer workspace; not re-run) |
 | FP8, 4 × 256k, DFlash2 | 251 s (4,175 tok/s) | 78.3 tok/s total | largest 4-slot config that fits with bf16 KV and BF16 weights |
 
 - At 512k the QSA indexer is 30% of prefill, and at 1M it is 48%. It is
   traffic-bound and is the main long-context cost.
+- Tile-max pruning and the row-batched workspace (#33, #66): 512k prefill
+  155.6 → 128.6 s (last 4096-row chunk 6714 → 4723 ms), 128k prefill 26.14 →
+  25.60 s (8 chunks); decode (graphed, FP8, one slot) 128k 29.21 → 28.37
+  ms/token, 512k 34.83 → 29.79 ms/token. The indexer workspace (`memplan`,
+  BF16) is 0.51 GiB at any length (128k: 2.02, 1M: 16.02 GiB before), so the
+  planned 1M total falls 112.0 → 96.5 GiB and 4 × 512k fits (127.4 → 119.9
+  GiB). Outputs are bit-identical (`qsaselcheck`, exactcheck at 16k/128k/512k,
+  `rowinv`, `schedbench`, `detcheck`). The 1M row below was not re-run.
 - Each sequence needs 61.6 MiB of fixed state plus 20.62 KiB per token
   (bf16 KV).
 - With BF16 weights, 4 × 512k fits only with `--kv-cache-dtype fp8`. FP8
