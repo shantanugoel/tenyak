@@ -175,6 +175,7 @@ Video needs `ffmpeg` on `PATH`.
 | `TENYAK_DSPARK_FOLD_CACHE=0` | on | don't cache the DSpark drafter's folded head on disk (`$TENYAK_CACHE_DIR`, else `$XDG_CACHE_HOME/tenyak`, else `~/.cache/tenyak`); it saves ~1.3 s of every Inkling start |
 | `TENYAK_LOAD_TRACE=1` | off | print the time of each engine-load stage |
 | `TENYAK_SKIP_MEMGUARD=1` | off | skip the startup check that refuses an Inkling configuration (or a prefix cache) that does not fit `MemAvailable` |
+| `TENYAK_INKLING_ATTN_RES=ref` | batched | Inkling-2-Mini's loop-state kernels (`k_attn_res`, `k_cross_pass_msgs_layer`, `k_msg_gate_prep`) run the original serial-reduction kernels instead of the batched ones (#66). Both produce the same bits (`inkattncheck`); the switch exists for A/B runs and for the check |
 
 ## Engine tuning and debugging
 

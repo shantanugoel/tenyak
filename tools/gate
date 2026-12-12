@@ -17,7 +17,8 @@ Stages
            bit-exact, attention on them bitwise equal to bf16 on the dequantised
            cache), qsaselcheck (the QSA indexer's three selects, legacy / multi-block /
            tile-max, byte-identical to a host transcription of the legacy kernel's tie rule,
-           3 negative controls) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
+           3 negative controls), inkattncheck (Inkling's attn_res / cross-pass / message-gate-prep
+           kernels bit-identical to their reference kernels, 4 negative controls) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
            TENYAK_KV_DTYPE fp8 and nvfp4, unit, integration and doc tests,
            logprobcheck (prompt
            logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
@@ -32,9 +33,9 @@ Stages
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~6 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
-           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, and qsaselcheck; racecheck
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck and inkattncheck; racecheck
            (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
-           mtpcheck, decodecheck, kvqcheck and qsaselcheck; qsaselcheck runs in its --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
+           mtpcheck, decodecheck, kvqcheck, qsaselcheck and inkattncheck; those two run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
@@ -802,6 +803,10 @@ class Gate:
         check("kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
         # the QSA indexer's selects against the host transcription of the legacy tie rule
         check("qsaselcheck", [f"{T}/qsaselcheck"], r"qsaselcheck: PASS", detail_re=r"^(\d+ negative controls caught)")
+        # Inkling's loop-state kernels (k_attn_res, k_cross_pass_msgs_layer, k_msg_gate_prep) against their
+        # untouched reference kernels, bit for bit, plus a changed-tree control per kernel (#66)
+        check("inkattncheck", [f"{T}/inkattncheck"], r"inkattncheck: PASS",
+              detail_re=r"^(\d+ negative controls caught)")
         for dt in KV_DTYPES:
             kv = {"TENYAK_KV_DTYPE": dt}
             check(f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
@@ -932,14 +937,16 @@ class Gate:
         # the full qsaselcheck matrix (1M-context rows) is too slow under the sanitizers
         cmd, env, pattern = self.tiny_specs["qsaselcheck"]
         self.tiny_specs["qsaselcheck"] = (cmd + ["--quick"], env, pattern)
+        cmd, env, pattern = self.tiny_specs["inkattncheck"]
+        self.tiny_specs["inkattncheck"] = (cmd + ["--quick"], env, pattern)
         memcheck = ["opstest", "pletest", "stagecheck", "batchcheck", "decodecheck", "forwardcheck tiny", "mtpcheck tiny",
-                    "kvqcheck", "qsaselcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test",
+                    "kvqcheck", "qsaselcheck", "inkattncheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test",
                     "schedcheck tiny MTP", "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV",
                     # the coded GEMM and the device packer (#60): reduced selftest, the tiny model on coded weights
                     "skinnycoded selftest small", "forwardcheck tiny, coded", "decodecheck coded"]
         # shared-memory hazards: the kernels with cp.async pipelines and block reductions
         racecheck = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
-                     "qsaselcheck", "skinnycoded selftest small"]
+                     "qsaselcheck", "inkattncheck", "skinnycoded selftest small"]
         items = [("sanitize", f"memcheck {n}", lambda n=n: self.sanitize("memcheck", n)) for n in memcheck]
         items += [("sanitize", f"racecheck {n}", lambda n=n: self.sanitize("racecheck", n)) for n in racecheck]
         self.run_items(items)
@@ -1270,13 +1277,17 @@ class Gate:
 
     def nll_kld_tail(self, model, chunk, tag, extra, env=None, hold="default"):
         """nll_kld() and the `--decode N` tail line too: (rc, nll, kld, (agree, of, mean dNLL, mean |dNLL|)).
-        The tail is the positions decoded one token at a time, i.e. the decode kernels."""
+        The tail is the positions decoded one token at a time, i.e. the decode kernels.  The tail's own
+        KLD (`--kld-cmp` with a `--decode` tail) is left in `self.tail_kld` as (positions, mean, p99,
+        captured mass), None when the run printed none."""
         rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
                                                "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
                            hold=hold)
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
-        k = re.search(r"kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out)
+        k = re.search(r"^kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out, re.M)
         t = re.search(r"decoded tail: argmax agree (\d+)/(\d+), mean dNLL ([-+0-9.e]+), mean \|dNLL\| ([0-9.e+-]+)", out)
+        tk = re.search(r"^decoded tail kld: (\d+) positions, mean ([0-9.e+-]+), p99 ([0-9.e+-]+).*captured mass ([0-9.]+)", out, re.M)
+        self.tail_kld = (int(tk.group(1)), float(tk.group(2)), float(tk.group(3)), float(tk.group(4))) if tk else None
         return (rc, (int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None,
                 (float(k.group(2)), float(k.group(3)), float(k.group(4))) if k else None,
                 (int(t.group(1)), int(t.group(2)), float(t.group(3)), float(t.group(4))) if t else None)

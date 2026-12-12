@@ -20,6 +20,15 @@
 //! N positions one token per call (the decode kernels instead of the prefill
 //! ones) and reports them separately too.  `TENYAK_KV_DTYPE` selects the KV
 //! cache format, as for every engine built with `Engine::new`.
+//!
+//! The decoded tail is 4% of a 6144-position run and only 32 of the 768 KLD
+//! samples, so an aggregate hides a decode-kernel error 24-fold.  With
+//! `--decode N` and a KLD reference the tail's KLD is therefore printed on its
+//! own line (`decoded tail kld: ...`); `--kld-tail-stride S` (default: the
+//! main `--kld-stride`) samples the tail every S-th position when saving, and
+//! `1` makes the tail's KLD cover every decoded position.  The aggregate `kld:`
+//! line always covers the `--kld-stride` positions only, whatever the tail
+//! stride.
 
 use std::path::Path;
 
@@ -53,6 +62,7 @@ fn main() {
     let kld_cmp = arg(&args, "--kld-cmp");
     let kld_k: usize = arg(&args, "--kld-k").and_then(|v| v.parse().ok()).unwrap_or(256);
     let kld_stride: usize = arg(&args, "--kld-stride").and_then(|v| v.parse().ok()).unwrap_or(8).max(1);
+    let kld_tail_stride: usize = arg(&args, "--kld-tail-stride").and_then(|v| v.parse().ok()).unwrap_or(kld_stride).max(1);
     // (position, lse, captured mass, [(index, log-prob)] descending)
     let mut kld_ref: Vec<(usize, f64, f64, Vec<(u32, f64)>)> = Vec::new();
     // reference loaded from a --kld-save file: position -> [(index, log-prob)], lse
@@ -77,7 +87,8 @@ fn main() {
                 .collect()
         })
         .unwrap_or_default();
-    let mut kld_vals: Vec<(f64, f64)> = Vec::new(); // (kld, captured mass)
+    let mut kld_vals: Vec<(usize, f64, f64)> = Vec::new(); // (position, kld, captured mass)
+    let tail_start = n - decode;
 
     let calls = ids[..n - decode].chunks(chunk).chain(ids[n - decode..n].chunks(1));
     for c in calls {
@@ -95,7 +106,8 @@ fn main() {
             let next = ids[out.len() + 1] as usize;
             out.push((am as u32, lse - row[next] as f64));
             let pos = out.len() - 1;
-            if kld_save.is_some() && pos.is_multiple_of(kld_stride) {
+            let tail_sample = decode > 0 && pos >= tail_start && (pos - tail_start).is_multiple_of(kld_tail_stride);
+            if kld_save.is_some() && (pos.is_multiple_of(kld_stride) || tail_sample) {
                 let mut idx: Vec<(f32, u32)> =
                     row.iter().enumerate().map(|(j, &x)| (x, j as u32)).collect();
                 let keep = kld_k.min(idx.len());
@@ -117,7 +129,7 @@ fn main() {
                     let lp_c = row[j as usize] as f64 - lse;
                     acc += p_r * (lp_r - lp_c);
                 }
-                kld_vals.push((acc, mass));
+                kld_vals.push((pos, acc, mass));
             }
         }
     }
@@ -148,19 +160,28 @@ fn main() {
             kld_ref.iter().map(|r| r.2).sum::<f64>() / kld_ref.len().max(1) as f64
         );
     }
-    if !kld_vals.is_empty() {
-        let mut k: Vec<f64> = kld_vals.iter().map(|v| v.0).collect();
+    let kld_line = |label: &str, v: &[(usize, f64, f64)]| {
+        let mut k: Vec<f64> = v.iter().map(|x| x.1).collect();
         k.sort_by(|a, b| a.total_cmp(b));
         let mean = k.iter().sum::<f64>() / k.len() as f64;
         let p99 = k[((k.len() as f64 * 0.99) as usize).min(k.len() - 1)];
-        let mass = kld_vals.iter().map(|v| v.1).sum::<f64>() / kld_vals.len() as f64;
+        let mass = v.iter().map(|x| x.2).sum::<f64>() / v.len() as f64;
         println!(
-            "kld: {} positions, mean {:.4e}, p99 {:.4e}  (over the reference's top-{kld_k}; mean captured mass {:.6})",
+            "{label}kld: {} positions, mean {:.4e}, p99 {:.4e}  (over the reference's top-{kld_k}; mean captured mass {:.6})",
             k.len(),
             mean,
             p99,
             mass
         );
+    };
+    // the aggregate: the --kld-stride grid only, so a denser tail does not move it
+    let grid: Vec<(usize, f64, f64)> = kld_vals.iter().filter(|x| x.0.is_multiple_of(kld_stride)).cloned().collect();
+    if !grid.is_empty() {
+        kld_line("", &grid);
+    }
+    let tail_kld: Vec<(usize, f64, f64)> = kld_vals.iter().filter(|x| decode > 0 && x.0 >= tail_start).cloned().collect();
+    if !tail_kld.is_empty() {
+        kld_line("decoded tail ", &tail_kld);
     }
     if let Some(f) = arg(&args, "--cmp") {
         let r: Vec<(u32, f64)> = std::fs::read_to_string(f)

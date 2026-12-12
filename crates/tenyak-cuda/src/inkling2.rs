@@ -62,6 +62,42 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn ty_inkling_attn_res_ref(
+        b0: *const c_void,
+        b1: *const c_void,
+        b2: *const c_void,
+        b3: *const c_void,
+        partial: *const c_void,
+        queries: *const f32,
+        norm_weights: *const c_void,
+        out: *mut c_void,
+        t: c_int,
+        h: c_int,
+        num_blocks: c_int,
+        num_q: c_int,
+        partial_is_f32: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_inkling_attn_res_negctl(
+        b0: *const c_void,
+        b1: *const c_void,
+        b2: *const c_void,
+        b3: *const c_void,
+        partial: *const c_void,
+        queries: *const f32,
+        norm_weights: *const c_void,
+        out: *mut c_void,
+        t: c_int,
+        h: c_int,
+        num_blocks: c_int,
+        num_q: c_int,
+        partial_is_f32: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
     fn ty_inkling_cross_pass_msgs(
         b_prev: *const c_void,
         partial_prev: *const c_void,
@@ -90,7 +126,55 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    fn ty_inkling_cross_pass_msgs_layer_ref(
+        b_prev: *const c_void,
+        partial_prev: *const c_void,
+        q_mlp_queries: *const f32,
+        kv_queries: *const f32,
+        msg_out: *mut f32,
+        t: c_int,
+        h: c_int,
+        layer_idx: c_int,
+        partial_is_f32: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_inkling_cross_pass_msgs_layer_negctl(
+        b_prev: *const c_void,
+        partial_prev: *const c_void,
+        q_mlp_queries: *const f32,
+        kv_queries: *const f32,
+        msg_out: *mut f32,
+        t: c_int,
+        h: c_int,
+        layer_idx: c_int,
+        partial_is_f32: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
     fn ty_inkling_msg_gate_prep(
+        h_ptr: *const f32,
+        m_ptr: *const f32,
+        out: *mut c_void,
+        t: c_int,
+        h: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_inkling_msg_gate_prep_ref(
+        h_ptr: *const f32,
+        m_ptr: *const f32,
+        out: *mut c_void,
+        t: c_int,
+        h: c_int,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    fn ty_inkling_msg_gate_prep_negctl(
         h_ptr: *const f32,
         m_ptr: *const f32,
         out: *mut c_void,
@@ -398,6 +482,27 @@ fn check(rc: c_int) -> CudaResult<()> {
     Ok(())
 }
 
+/// Which kernel the loop-state wrappers ([`attn_res`], [`cross_pass_msgs_layer`], [`msg_gate_prep`])
+/// launch.  `Batched` is the engine's (Fix A of #66: one shared-memory round per pass instead of up
+/// to 23 serial block reductions, bit-identical to `Reference`); `Reference` is the original
+/// serial kernel (`TENYAK_INKLING_ATTN_RES=ref`, read once); `NegCtl` is `inkattncheck`'s
+/// negative control (one reduction tree changed; an error for shapes it does not cover).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoopKernel {
+    Batched,
+    Reference,
+    NegCtl,
+}
+
+/// `TENYAK_INKLING_ATTN_RES=ref` selects the reference kernels, for A/B runs and checks.
+pub fn loop_kernel_from_env() -> LoopKernel {
+    static MODE: std::sync::OnceLock<LoopKernel> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("TENYAK_INKLING_ATTN_RES").as_deref() {
+        Ok("ref") => LoopKernel::Reference,
+        _ => LoopKernel::Batched,
+    })
+}
+
 /// Block attention residual over `blocks[..num_blocks]` (BF16 `[T, H]`) plus `partial`
 /// (BF16 or FP32 `[T, H]` depending on `partial_is_f32`).
 ///
@@ -417,13 +522,50 @@ pub fn attn_res(
     partial_is_f32: bool,
     eps: f32,
 ) -> CudaResult<()> {
+    attn_res_with(
+        loop_kernel_from_env(),
+        s,
+        blocks,
+        partial,
+        queries,
+        norm_weights,
+        out,
+        t,
+        h,
+        num_q,
+        partial_is_f32,
+        eps,
+    )
+}
+
+/// [`attn_res`] with an explicit kernel choice.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_res_with(
+    kernel: LoopKernel,
+    s: &Stream,
+    blocks: &[*const c_void],
+    partial: *const c_void,
+    queries: *const f32,
+    norm_weights: *const c_void,
+    out: *mut c_void,
+    t: usize,
+    h: usize,
+    num_q: usize,
+    partial_is_f32: bool,
+    eps: f32,
+) -> CudaResult<()> {
+    let f = match kernel {
+        LoopKernel::Batched => ty_inkling_attn_res,
+        LoopKernel::Reference => ty_inkling_attn_res_ref,
+        LoopKernel::NegCtl => ty_inkling_attn_res_negctl,
+    };
     assert!(blocks.len() <= 4, "attn_res supports up to 4 block states");
     let b0 = blocks.first().copied().unwrap_or(std::ptr::null());
     let b1 = blocks.get(1).copied().unwrap_or(std::ptr::null());
     let b2 = blocks.get(2).copied().unwrap_or(std::ptr::null());
     let b3 = blocks.get(3).copied().unwrap_or(std::ptr::null());
     check(unsafe {
-        ty_inkling_attn_res(
+        f(
             b0,
             b1,
             b2,
@@ -492,8 +634,45 @@ pub fn cross_pass_msgs_layer(
     partial_is_f32: bool,
     eps: f32,
 ) -> CudaResult<()> {
+    cross_pass_msgs_layer_with(
+        loop_kernel_from_env(),
+        s,
+        b_prev,
+        partial_prev,
+        q_mlp_queries,
+        kv_queries,
+        msg_out,
+        t,
+        h,
+        layer_idx,
+        partial_is_f32,
+        eps,
+    )
+}
+
+/// [`cross_pass_msgs_layer`] with an explicit kernel choice.
+#[allow(clippy::too_many_arguments)]
+pub fn cross_pass_msgs_layer_with(
+    kernel: LoopKernel,
+    s: &Stream,
+    b_prev: *const c_void,
+    partial_prev: *const c_void,
+    q_mlp_queries: *const f32,
+    kv_queries: *const f32,
+    msg_out: *mut f32,
+    t: usize,
+    h: usize,
+    layer_idx: usize,
+    partial_is_f32: bool,
+    eps: f32,
+) -> CudaResult<()> {
+    let f = match kernel {
+        LoopKernel::Batched => ty_inkling_cross_pass_msgs_layer,
+        LoopKernel::Reference => ty_inkling_cross_pass_msgs_layer_ref,
+        LoopKernel::NegCtl => ty_inkling_cross_pass_msgs_layer_negctl,
+    };
     check(unsafe {
-        ty_inkling_cross_pass_msgs_layer(
+        f(
             b_prev,
             partial_prev,
             q_mlp_queries,
@@ -519,8 +698,37 @@ pub fn msg_gate_prep(
     h: usize,
     eps: f32,
 ) -> CudaResult<()> {
+    msg_gate_prep_with(
+        loop_kernel_from_env(),
+        s,
+        h_ptr,
+        m_ptr,
+        out,
+        t,
+        h,
+        eps,
+    )
+}
+
+/// [`msg_gate_prep`] with an explicit kernel choice.
+#[allow(clippy::too_many_arguments)]
+pub fn msg_gate_prep_with(
+    kernel: LoopKernel,
+    s: &Stream,
+    h_ptr: *const f32,
+    m_ptr: *const f32,
+    out: *mut c_void,
+    t: usize,
+    h: usize,
+    eps: f32,
+) -> CudaResult<()> {
+    let f = match kernel {
+        LoopKernel::Batched => ty_inkling_msg_gate_prep,
+        LoopKernel::Reference => ty_inkling_msg_gate_prep_ref,
+        LoopKernel::NegCtl => ty_inkling_msg_gate_prep_negctl,
+    };
     check(unsafe {
-        ty_inkling_msg_gate_prep(h_ptr, m_ptr, out, t as c_int, h as c_int, eps, s.as_ptr())
+        f(h_ptr, m_ptr, out, t as c_int, h as c_int, eps, s.as_ptr())
     })
 }
 
