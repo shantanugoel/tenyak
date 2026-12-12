@@ -250,6 +250,10 @@ pub struct SpecTiming {
     pub sync_s: f64,
     /// How many times a rollback happened.
     pub rollbacks: usize,
+    /// How many times the MTP head's rows were rewound only because the
+    /// verified draft was not the head's own ([`SpecSeq::head_valid`]): rows
+    /// that `lens + accepted` alone would have kept.
+    pub head_rewinds: usize,
     /// How many steps this covers.
     pub steps: usize,
 }
@@ -1129,6 +1133,7 @@ impl Engine {
                 self.forward(seq.slot, kept)?;
             }
         }
+        let mut head_rewinds = 0usize;
         {
             let (rt, q) = self.split_qwen4_mut();
             for (j, seq) in seqs.iter().enumerate() {
@@ -1144,6 +1149,7 @@ impl Engine {
                 if head.rows[seq.slot] > keep {
                     let st = head.slot_state(seq.slot);
                     head.load_snapshot(seq.slot, keep - 1, &st, &rt.stream)?;
+                    head_rewinds += (head.rows[seq.slot] <= lens[j] + acc) as usize;
                     head.rows[seq.slot] = keep;
                 }
             }
@@ -1175,6 +1181,7 @@ impl Engine {
             tm.rollback_s += rollback_s;
             tm.sync_s += sync_s;
             tm.rollbacks += rollbacks;
+            tm.head_rewinds += head_rewinds;
             tm.steps += 1;
         }
         Ok(steps)
