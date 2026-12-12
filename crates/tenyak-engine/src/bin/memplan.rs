@@ -633,6 +633,7 @@ fn main() {
     // overage instead: a planner reading this must be able to see that a
     // configuration does not fit.
     let headroom = total_mem as i128 - used as i128;
+    let memguard_margin = tenyak_engine::memguard::MARGIN;
     println!("--- what the engine allocates that memplan used to omit ---");
     if mtp {
         println!("MTP head KV rows ({slots} x {max_len} x one layer): {:.2} GiB", gib(head_kv));
@@ -678,6 +679,15 @@ fn main() {
             } else {
                 ""
             }
+        );
+    }
+    if coded_bytes > 0 && headroom < memguard_margin as i128 {
+        println!(
+            "note: headroom {:.1} GiB with the coded copy ({:.1} GiB without) is under the {:.0} GiB margin: the engine's late check (MemAvailable, once the weights are resident) \
+             will most likely turn coding off, logged as `[coded] off: ... does not fit`; decode then reads the raw weights",
+            headroom as f64 / (1024.0 * 1024.0 * 1024.0),
+            (headroom + coded_bytes as i128) as f64 / (1024.0 * 1024.0 * 1024.0),
+            gib(memguard_margin)
         );
     }
     if headroom < 0 {

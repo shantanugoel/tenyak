@@ -335,3 +335,38 @@ impl CodedState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::headroom_verdict;
+
+    const GIB: u64 = 1 << 30;
+    fn g(x: f64) -> u64 {
+        (x * GIB as f64) as u64
+    }
+
+    /// `tools/longruns 4x512k`, BF16 KV, 8192 rows: 41.49 GiB of state, 1.83 GiB of workspace, the warmer's 8 GiB
+    /// margin, 67.7 GiB of weights on a 121.6 GiB box.  The slab would cut the warm budget to 67.48 GiB.
+    #[test]
+    fn slab_that_starves_the_warmer_turns_coding_off() {
+        let base = g(41.49 + 1.83 + 8.0);
+        let why = headroom_verdict(g(121.6), base, g(67.7), 0, g(2.80), None).expect("must refuse");
+        assert!(why.contains("warm budget"), "{why}");
+        // the same box with a 4096-row workspace leaves the warmer its budget
+        assert!(headroom_verdict(g(121.6), g(41.49 + 0.83 + 8.0), g(67.7), 0, g(2.80), None).is_none());
+        // weights imported from a holder are not this process's to warm: only the memory margin applies
+        assert!(headroom_verdict(g(121.6), base, 0, 0, g(2.80), None).is_none());
+        // nothing planned, nothing to decide
+        assert!(headroom_verdict(g(121.6), base, g(67.7), 0, 0, None).is_none());
+    }
+
+    #[test]
+    fn slab_that_breaches_the_margin_turns_coding_off() {
+        // 67.7 GiB still to load + 2.8 GiB slab + the 4 GiB margin needs 74.5 GiB of MemAvailable
+        assert!(headroom_verdict(g(121.6), g(30.0), g(67.7), 0, g(2.80), Some(g(74.0))).is_some());
+        assert!(headroom_verdict(g(121.6), g(30.0), g(67.7), 0, g(2.80), Some(g(75.0))).is_none());
+        // weights already resident count nothing against it
+        assert!(headroom_verdict(g(121.6), g(30.0), g(67.7), g(67.7), g(2.80), Some(g(7.0))).is_none());
+        assert!(headroom_verdict(g(121.6), g(30.0), g(67.7), g(67.7), g(2.80), Some(g(6.0))).is_some());
+    }
+}
