@@ -33,6 +33,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | CUDA graph replay for decode | **adopted**: kernel gap 2.2 → 0.9 µs (an analysis had predicted ~0) | bc48edc |
 | Programmatic dependent launch | **adopted**: 33.90 → 32.97 ms at 8k; small kernels now hide under GEMV prefetch | b7e7e0d, 4d2db4b |
 | Fused hyper-connection kernels for small T | **adopted**: 41.9 → 38.7 ms with graphs | bc48edc |
+| Fuse the 244 hyper-connection launches / batch the three mixes of a block (#71's premise) | **rejected** (analysis): each mix streams 8.4 MB of `down` + `up` weights, so the bucket is byte-bound, not launch-bound — 3.60 ms with PDL off against 2.92 ms of bytes, and the 2.52 ms PDL hides is already under its own byte time. Fewer bytes was the only lever (#71's coded weights) | #71 |
 | Merge same-input GEMVs / fuse small kernels further | **rejected** (analysis): under PDL they are already hidden | — |
 | Rewrite GDN recurrent decode kernel (FLA-style) | **rejected** (analysis): ≤ 1.4 ms available; recurrence hidden under PDL | — |
 | Persistent decode megakernel | **open**: not pursued; Qwen4 decode is at 1.14× its bytes-actually-read floor (FP8 8k: 23.44 vs 20.56 ms; hyper-connections 2.5 ms and the MoE gap are what is left) | #66 |

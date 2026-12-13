@@ -64,13 +64,15 @@ decodes back to the exact BF16 bit patterns: every logit is bit-identical to the
 raw); the slab is 2.80 GiB, packed in ≈0.2 s on a side stream after the first forward, and prefill (5.43k vs
 5.40k tok/s at 8k) is unchanged because it reads the raw weights. Micro-benchmark (`skinnycoded --bench`, real
 weights): coded/raw time at M = 1 is 0.74 on `lm_head` (3.23 vs 4.35 ms), 0.76-0.78 on the 8k-row projections and
-0.77 on the KS = 2 `out_proj`/`o_proj`; it is capped at M ≤ 8 for KS = 2.
+0.77 on the KS = 2 `out_proj`/`o_proj`; it is capped at M ≤ 8 for KS = 2. (These are #60's numbers; the
+hyper-connection matrices #71 adds on top are counted separately below.)
 
 FP8 reads 5.64 GB/token (trunk 3.62, routed experts 1.01, `lm_head` 1.02) if every dense matrix is
-streamed as stored: a **24.0 ms floor** at 235 GB/s. With the coded copy the dense matrices a decode token reads
-come to 3,550 MB raw but **2,694 MB read** (0.7587×: 111 non-MTP matrices coded, two matrices kept raw, each raw-flagged block counted at 1,552 + 2,048 B;
-the MTP head's two matrices are not read by plain decode and are left out), so what the hardware has to move is
-4.78 GB, a **20.4 ms floor**. `tools/prof/floor.py MODEL --coded-log CTXBENCH.log` prints both from the engine's
+streamed as stored: a **24.0 ms floor** at 235 GB/s. With the coded copy the dense and hyper-connection matrices a
+decode token reads come to 4,222 MB raw but **3,207 MB read** (0.7597×: 279 of 283 matrices coded, the four kept raw
+being 2048×2048, 2048×4096 and two hyper-connection matrices above their 4 % raw-block rule; each raw-flagged block counted at 1,552 + 2,048 B;
+the MTP head's matrices are not read by plain decode and are left out), so what the hardware has to move is
+4.63 GB, a **19.7 ms floor**. `tools/prof/floor.py MODEL --coded-log CTXBENCH.log` prints both from the engine's
 `[coded] ... raw_replaced_bytes= coded_read_bytes=` line.
 
 ### Decode by context: where the time goes
@@ -217,7 +219,7 @@ route to mostly different experts.
 | run | prefill | decode (when measured) | notes |
 |---|---|---|---|
 | FP8, 1 × 128k | 4,865 tok/s | 33.2 ms/token | BF16: 4,893 tok/s, 35.3 ms |
-| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned when measured, before the row-batched indexer workspace (not re-run; `memplan` now plans 66.4 GiB for FP8 weights, bf16 KV, default drafter, with the 2.76 GiB coded decode copy) |
+| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned when measured, before the row-batched indexer workspace (not re-run; `memplan` now plans 66.4 GiB for FP8 weights, bf16 KV, default drafter, with the 3.48 GiB coded decode copy) |
 | FP8, 4 × 256k, DFlash2 | 251 s (4,175 tok/s) | 78.3 tok/s total | largest 4-slot config measured with bf16 KV and BF16 weights (4 × 512k now plans 117.8 GiB, see below) |
 
 - Decode in this table predates the coded dense weights (#60) and the multi-block select (#33). On `3b3d3a1`
@@ -235,8 +237,8 @@ route to mostly different experts.
   The indexer workspace (`memplan`, BF16) is capped at ~0.51 GiB from 128k up
   (smaller at shorter contexts); it was 2.02 GiB at 128k and 16.02 GiB at 1M.
   `memplan` at the default drafter (DFlash2, which dropped the MTP head's
-  buffers) and with the 2.76 GiB coded decode copy (#60, `TENYAK_CODED=0` drops
-  it): 1 × 1M plans 96.4 GiB (headroom 25.3; FP8 weights 66.4); 4 × 512k with
+  buffers) and with the 3.48 GiB coded decode copy (#60 and #71, `TENYAK_CODED=0` drops
+  it, and the hyper-connection part goes first when memory is short): 1 × 1M plans 96.4 GiB (headroom 25.3; FP8 weights 66.4); 4 × 512k with
   BF16 weights and bf16 KV plans 117.8 GiB, headroom 3.9 (6.6 without the
   coded copy, which the engine then turns off), which on paper fits but leaves
   almost no page cache for the 38 GiB n-gram table (with fp8 KV: 98.4 GiB). Outputs are bit-identical (`qsaselcheck`, exactcheck at

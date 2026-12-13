@@ -108,9 +108,11 @@ ignored): add explicit paths.
   The FP8 checkpoint is 54.6 GiB on disk, **37.0 GiB resident**, with a
   19.07 GiB n-gram table.
 * On top of that the coded decode copy of the dense weights (`TENYAK_CODED`,
-  default on) is **2.80 GiB** on both checkpoints, taken out of the expert warm
-  budget and allocated once after the first forward when the weights are
-  resident; `memplan` counts it (`TENYAK_CODED=0` drops it). `multibench` and
+  default on) is **3.48 GiB** on both checkpoints (2.80 GiB of decode GEMM
+  matrices and 0.68 GiB of hyper-connection down / up matrices, #71), taken out
+  of the expert warm budget and allocated once after the first forward when the
+  weights are resident; `memplan` counts it (`TENYAK_CODED=0` drops it, and the
+  hyper-connection part goes first when memory is short). `multibench` and
   `ctxbench` time every pass after the first behind a **steady-state barrier**
   (all weights resident, no warmer, `Engine::wait_coded()`:
   `benchstate::steady_barrier`), print a `state` line per pass (resident, coded
