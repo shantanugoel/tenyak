@@ -18,9 +18,12 @@ crates/tenyak-serve
 ├── src/metrics.rs    what GET /metrics exports (Prometheus text)
 ├── src/signals.rs    SIGTERM/SIGINT via sigwait, for the graceful shutdown
 ├── src/http.rs       a hand-rolled HTTP/1.1 server (and CORS)
-├── src/api.rs        the OpenAI request/response shapes, the shared chat path
-├── src/api/anthropic.rs  /v1/messages: Anthropic's shapes, translated to chat
-├── src/api/responses.rs  /v1/responses: OpenAI's Responses shapes, translated to chat
+├── src/api/mod.rs          the API type: request parsing, validation, response shapes
+├── src/api/chat.rs         /v1/chat/completions, and the chat path the other two share
+├── src/api/completions.rs  /v1/completions
+├── src/api/sse.rs          SSE framing and stream lifecycle, shared by every streaming endpoint
+├── src/api/anthropic.rs    /v1/messages: Anthropic's shapes, translated to chat
+├── src/api/responses.rs    /v1/responses: OpenAI's Responses shapes, translated to chat
 └── src/bin/          tenyak-serve, samplerbench, mktinytok, servecheck, videoproccheck,
                       logprobcheck
 ```

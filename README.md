@@ -27,7 +27,7 @@ slots, with the prefix cache on. Every row was measured under
 | cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
 | 1-stream decode, best drafter | **72.2 tok/s** | 51.5 tok/s | 42.0 tok/s |
 | 4-stream decode, total | 110.8 tok/s | 84.9 tok/s | **132.9 tok/s** |
-| prefill, 8k / 64k | 5,519 / 5,201 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
+| prefill, 8k / 64k | 5,519 / 5,227 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 64k history | **0.21 s** (cold: 13.3 s) | 0.30 s (cold: 13.4 s) | 0.47 s (cold: 29.6 s) |
 
 The context rows are the largest multiple of 64k per slot that ran on the real machine with at least
@@ -35,11 +35,17 @@ The context rows are the largest multiple of 64k per slot that ran on the real m
 were measured earlier, at the preset contexts below (FP8 512k, BF16 128k, Inkling 384k), and not re-measured at these maxima.
 
 The best drafter is DFlash2 for Qwen4 and the built-in DSpark MTP head for
-Inkling. On code, Qwen4 FP8 reaches 72 tok/s with its own MTP head and 91
-tok/s with the FP8 DFlash2 drafter.
+Inkling. On code (pre-#60, before coded dense weights), Qwen4 FP8 reaches 72
+tok/s with its own MTP head and 91 tok/s with the FP8 DFlash2 drafter.
 
-Speculative decoding is exact: the output is token-for-token identical to
-plain decoding, for any number of concurrent requests.
+Speculative decoding is exact: every decoding request's output is
+token-for-token identical to plain decoding, at any number of concurrent
+requests. The one exception is a request that is still prefilling while others
+decode: its prefill chunks are capped while a decoder is live, so a decoder
+that finishes sooner under speculation lifts that cap at another offset and
+the prefilling request's own output may differ — as it already may without
+speculation, since the cap depends on arrival timing either way (the comment on
+decode-only steps in [`scheduler/mod.rs`](crates/tenyak-engine/src/scheduler/mod.rs)).
 
 [`docs/bench/`](docs/bench/README.md) has the per-model detail: long context,
 32-stream pooled KV, the RAM and NVMe prefix store, KV quantisation, boot, and
@@ -47,21 +53,23 @@ how each number was taken.
 
 ### Recommended presets
 
-- **Daily multi-agent coding server, Qwen4:** FP8 checkpoint with
-  `TENYAK_DFLASH=models/dflash2`, plus `--slots 4 --max-len 524288
-  --prefix-store-dir ~/.cache/tenyak/prefix-store --prefix-store-gb 128`. The
-  prefix store lives on NVMe, uses no RAM and survives restarts. That
-  leaves plenty of room: the FP8 checkpoint was verified up to 4 × 704k with bf16
-  KV (9.7 GiB free at the minimum), or 4 × 1M with `--kv-cache-dtype fp8`
-  (22.8 GiB free). The BF16 checkpoint fits 4 × 320k (11.1 GiB free), or
-  4 × 640k with `--kv-cache-dtype fp8` (9.2 GiB free).
+- **Daily multi-agent coding server, Qwen4:** FP8 checkpoint with the DFlash2
+  drafter in `models/dflash2` (found next to the model; or `--drafter-dir DIR`),
+  plus `--slots 4 --max-len 524288 --prefix-store-dir ~/.cache/tenyak/prefix-store
+  --prefix-store-gb 128`. The prefix store lives on NVMe, uses no RAM and survives
+  restarts. That leaves plenty of room: the FP8 checkpoint was verified up to
+  4 × 704k with bf16 KV (9.7 GiB free at the minimum), or 4 × 1M with
+  `--kv-cache-dtype fp8` (22.8 GiB free). The BF16 checkpoint fits 4 × 320k
+  (11.1 GiB free), or 4 × 640k with `--kv-cache-dtype fp8` (9.2 GiB free).
 - **Daily server, Inkling-2-Mini:** `--slots 4 --max-len 393216` with the same
   prefix-store flags. DSpark speculation is on by default. This leaves about
   31 GiB free. Verified maxima: 4 × 512k with bf16 KV (12.9 GiB free), or
   4 × 896k with `--kv-cache-dtype fp8` (12.9 GiB free). Past those the
   headroom is thin, and a configuration that does not fit is refused at startup.
-- **Solo, fastest:** Qwen4 FP8 with `TENYAK_DFLASH=models/dflash2
-  TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code.
+- **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter and
+  `TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code. Both
+  numbers predate the coded weights (#60) and were not re-measured, so they do
+  not compare with the 72.2 tok/s in the table above.
 - **Many users:** Qwen4 FP8 with `--slots 32 --max-len 131072 --kv-cache-gb 8
   --prefix-checkpoints 1`, for about 134 tok/s in total.
 
@@ -92,7 +100,12 @@ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
 
 **Faster Qwen4 decode (optional):** download the
 [DFlash2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
-(0.74 GiB) and set `TENYAK_DFLASH=models/dflash2`.
+(0.74 GiB) into `models/dflash2`
+(`hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/dflash2`).
+`tenyak-serve` finds a `dflash2` directory inside or next to `--model` by
+itself, `--drafter-dir DIR` points somewhere else, and `--drafter off|mtp`
+overrides; [`docs/CONFIG.md`](docs/CONFIG.md#speculative-decoding) has the
+full search order.
 
 **Instant restarts (optional):** `./target/release/tenyak-hold models/qwen4-35b-a3b &`
 keeps the weights resident (67.7 GiB, 37.0 for FP8, 19.0 for Inkling-2-Mini).

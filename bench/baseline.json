@@ -1,7 +1,7 @@
 {
   "commit": "96bff14af1135931ffebf76a86ec74c050ca2cb3",
   "dirty": false,
-  "recorded": "2026-12-12T23:09:42",
+  "recorded": "2026-12-13T18:40:39",
   "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8) or inkling_ (models/inkling-2-mini), DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline` (a metric with its own commit: `--merge-baseline`).",
   "metrics": {
     "cold_first_s": {
@@ -33,6 +33,12 @@
       "value": 5.19,
       "higher_is_better": false,
       "tol_pct": 12.0
+    },
+    "fp8_decode_64k_ms": {
+      "value": 24.178,
+      "higher_is_better": false,
+      "tol_pct": 2.0,
+      "commit": "ca7f4a90c8c3adbb62c6289489109a2eb067ba31"
     },
     "fp8_decode_8k_ms": {
       "value": 23.567,
@@ -83,6 +89,12 @@
       "value": 99.14,
       "higher_is_better": true,
       "tol_pct": 3.0
+    },
+    "fp8_prefill_64k_tps": {
+      "value": 5227.3,
+      "higher_is_better": true,
+      "tol_pct": 2.5,
+      "commit": "ca7f4a90c8c3adbb62c6289489109a2eb067ba31"
     },
     "fp8_prefill_8k_tps": {
       "value": 5519.4,

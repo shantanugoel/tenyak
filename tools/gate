@@ -12,7 +12,8 @@
 
 Stages
   unit     the CPU-only tests, no lease: clippy, every crate's lib tests, the FFI-check,
-           sampler and tokenizer crosscheck targets, and the doc tests, with the GPU
+           sampler and tokenizer crosscheck targets, the doc tests, and the docs' own
+           `*.rs` reference check (tools/docrefs), with the GPU
            hidden (CUDA_VISIBLE_DEVICES=""), so one that reaches for it fails here
            instead of waiting on the lease
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck, both also with a
@@ -78,7 +79,7 @@ Stages
            reference (bench/ref/fp8_multi-*)
   perf     8k / 64k prefill and decode, multibench throughput (from `exact`),
            cold start and warm (holder) start, against bench/baseline.json;
-           with the fp8 stage also fp8_* (8k, multibench, cold and warm start),
+           with the fp8 stage also fp8_* (8k / 64k, multibench, cold and warm start),
            with the inkling stage also inkling_* (8k / 64k, multibench, cold and
            warm start).
   inkling  Inkling-2-Mini (models/inkling-2-mini; part of the default run when it
@@ -883,7 +884,8 @@ class Gate:
         return items
 
     def unit_items(self):
-        """`unit`: every CPU-only cargo target.  The GPU is hidden
+        """`unit`: every CPU-only cargo target, plus the docs' own `*.rs`
+        reference check.  The GPU is hidden
         (`CUDA_VISIBLE_DEVICES=""`) so a test that reaches for it fails here
         instead of contending with whoever holds the lease, and `TENYAK_HOLD=0`
         keeps ModelStore from mapping a weight holder's IPC memory."""
@@ -896,6 +898,12 @@ class Gate:
                        else f"rc={rc}, {warns} warnings/errors")
 
         items = [("unit", "clippy warning-free", clippy)]
+
+        def docrefs():
+            self.expect("unit", "doc references resolve", ["python3", "tools/docrefs"],
+                        r"^docrefs: [1-9]\d* references, all resolve$", env=CPU_ENV)
+
+        items.append(("unit", "doc references resolve", docrefs))
 
         def test(name, cmd, **kw):
             items.append(("unit", name, lambda: self.cargo_test("unit", name, cmd, env=CPU_ENV, **kw)))
@@ -1554,6 +1562,9 @@ class Gate:
             if want("fp8_prefill_8k_tps", "fp8_decode_8k_ms"):
                 got["fp8_prefill_8k_tps"], got["fp8_decode_8k_ms"] = self.ctxbench(bin_dir, 8192, 8192, f"fp8 8k {tag}",
                                                                                    model=FP8_MODEL)
+            if want("fp8_prefill_64k_tps", "fp8_decode_64k_ms"):
+                got["fp8_prefill_64k_tps"], got["fp8_decode_64k_ms"] = self.ctxbench(bin_dir, 65536, 16384,
+                                                                                     f"fp8 64k {tag}", model=FP8_MODEL)
             if want("fp8_cold_first_s", "fp8_cold_resident_s", "fp8_warm_first_s"):
                 got["fp8_cold_first_s"], got["fp8_cold_resident_s"], got["fp8_warm_first_s"] = \
                     self.boot(bin_dir, f"fp8 {tag}", model=FP8_MODEL)

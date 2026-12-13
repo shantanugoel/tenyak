@@ -17,12 +17,14 @@ hardware: [README](README.md).
 | 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 72.7 / 80.4 / 84.9 | **99.1 / 107.2 / 110.8** |
 | 32 streams, 4k chats, `--kv-cache-gb 8` (tok/s total) | 108.1 | **133.9** |
 | plain decode at 8k / 128k (tok/s), coded dense weights (#60), `3b3d3a1` | 35.4 / 34.4 | **42.7 / 41.1** |
-| prefill at 8k / 64k (tok/s) | 5,427 / 5,299 | 5,519 / 5,201 |
+| prefill at 8k / 64k (tok/s) | 5,427 / 5,299 | 5,519 / 5,227 |
 | boot: cold first token / cold fully resident / warm first token (s) | 2.40 / 8.13 / 0.84 | **2.36 / 5.19 / 0.67** |
 
 Plain, MTP, DFlash2, prefill and boot rows: gate run `20261212-221803` on `96bff14`, which
-re-recorded `bench/baseline.json`. The FP8-drafter, code, 32-stream rows, FP8 64k prefill and
-the warm-first-token column were not re-measured (DFlash2 with the FP8 drafter predates #60).
+re-recorded `bench/baseline.json`. The FP8-drafter, code and 32-stream rows and the
+warm-first-token column were not re-measured (DFlash2 with the FP8 drafter predates #60).
+FP8 64k prefill is the gate's `fp8_prefill_64k_tps` (#91, `ctxbench --chunk 16384`, pass 2), recorded by
+`tools/gate perf --merge-baseline` run `20261213-183939` on `ca7f4a9`.
 
 Speculative output (MTP, DFlash2) is token-for-token identical to plain
 decoding at 1, 2 and 4 streams (`multibench --cmp`, `tools/gate exact`).
@@ -89,8 +91,8 @@ that says how far from the hardware the step is the second.
 | **bytes-actually-read floor** | 20.56 | 20.89 | 21.96 |
 | **ratio to the bytes-read floor** | **1.14×** | **1.16×** | **1.19×** |
 
-(The gate's own `fp8_decode_8k_ms` method, `--chunk 8192`, gives 23.47 at 8k: its baseline, 27.717, predates the
-coded weights and was never lowered.) BF16 checkpoint, same method: 8k 28.22 ms (raw floor 28.49, bytes-read
+(The gate's own `fp8_decode_8k_ms` method, `--chunk 8192`, gives 23.47 at 8k; its baseline was re-recorded
+after the coded weights and is 23.567.) BF16 checkpoint, same method: 8k 28.22 ms (raw floor 28.49, bytes-read
 floor 24.84, **1.14×**) and 128k 29.10 ms (28.82, 25.17, **1.16×**). Same coded copy, 3,550 → 2,694 MB.
 
 Where a step goes, in ms per token (nsys, last 32 graphed steps, PDL on; each kernel is charged only the time it

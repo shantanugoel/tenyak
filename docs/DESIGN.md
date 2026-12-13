@@ -603,7 +603,7 @@ matcher over the committed token.
   bounds |Δ logprob| per position by 2·max|Δ logit| of that row, and the
   largest by twice `forwardcheck`'s drift bound without its flip term.
 
-### 5.4 Admission, timeouts and shutdown (`worker.rs`, `api.rs`, `signals.rs`)
+### 5.4 Admission, timeouts and shutdown (`worker.rs`, `api/mod.rs`, `signals.rs`)
 
 * **Where.** The engine thread enforces `--max-queue` and
   `--request-timeout`, because only it knows the scheduler's queue and can
@@ -629,7 +629,7 @@ matcher over the committed token.
   process exits 0. A second signal `_exit`s: an `exit` would run the CUDA
   runtime's `atexit` teardown under a stepping engine thread.
 
-### 5.5 `n > 1`: one prefill, forked (`scheduler.rs`, `prefix.rs`)
+### 5.5 `n > 1`: one prefill, forked (`scheduler/mod.rs`, `prefix.rs`)
 
 * **Fork.** `Scheduler::submit_n` queues the first choice as an ordinary
   request and the others in a group behind it. The call that ends its
@@ -665,7 +665,7 @@ matcher over the committed token.
   positions live in the slot's spans), so a prompt with images or video is
   submitted as `n` requests.
 
-### 5.6 Pooled KV cache (`kvpool.rs`, `state.rs`, `scheduler.rs`)
+### 5.6 Pooled KV cache (`kvpool.rs`, `state.rs`, `scheduler/mod.rs`)
 
 `--kv-cache-gb G` (`Engine::with_kv_cache`; `TENYAK_KV_CACHE_GB` for
 benches and checks) replaces the `slots x max_len` reservation with one
