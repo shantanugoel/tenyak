@@ -36,6 +36,7 @@ use tenyak_model::{
     CommonTextConfig, ModelArch, ModelConfig, ModelStore, StoreOptions, StorePolicy,
 };
 
+use crate::coded::CodedPhase;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::runner::{
@@ -908,6 +909,14 @@ impl Engine {
         match &self.runner {
             ModelRunner::Qwen4(q) if q.coded.ready() => Some((q.coded.len(), q.coded.ready_after_s.unwrap_or(0.0))),
             _ => None,
+        }
+    }
+
+    /// The coded copy's phase; `Absent` for a model without one (Inkling, until #69).
+    pub fn coded_phase(&self) -> CodedPhase {
+        match &self.runner {
+            ModelRunner::Qwen4(q) => q.coded.phase(),
+            ModelRunner::Inkling2(_) => CodedPhase::Absent,
         }
     }
 

@@ -1963,7 +1963,7 @@ impl ModelStore {
         if self.warmed_bytes.load(Ordering::Relaxed) + nbytes as u64 <= budget {
             return true;
         }
-        if !self.warm_halted.swap(true, Ordering::Relaxed) {
+        if !self.warm_halted.swap(true, Ordering::AcqRel) {
             eprintln!(
                 "[warmer] stopping: {} GiB resident of a {} GiB budget; \
                  promotion on demand still works",
@@ -2003,6 +2003,13 @@ impl ModelStore {
     /// Whether a background promoter may still issue CUDA calls.
     pub fn warming(&self) -> bool {
         self.warm_running.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether the warm budget stopped the warmer before every weight was resident.  The
+    /// promoters that stay to serve urgent requests keep `warming()` true, so a caller that waits
+    /// for residency must read this too: nothing will make the remaining weights resident.
+    pub fn warm_halted(&self) -> bool {
+        self.warm_halted.load(Ordering::Acquire)
     }
 
     fn wait_for_warm_gate(&self) {

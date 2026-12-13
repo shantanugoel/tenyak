@@ -1385,6 +1385,8 @@ class Gate:
         rc, out = self.run(f"ctxbench {tag}", [f"{bin_dir}/ctxbench", model, "--len", str(length), "--chunk", str(chunk),
                                                "--decode", "256", "--repeat", "2", "--wait-resident"],
                            env={"TENYAK_SPEC_K": "0"}, real=True)
+        if rc != 0 or "=== pass 2 ===" not in out:  # a failed run (a steady-state failure exits 2), never pass 1's numbers
+            return None, None
         p2 = out.split("=== pass 2 ===")[-1]
         pf = re.search(r"prefill 1 x \d+ tokens: .*\(([0-9.]+) tok/s overall", p2)
         dc = re.search(r"decode 256 steps .* ([0-9.]+) ms/token", p2)

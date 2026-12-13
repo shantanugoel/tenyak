@@ -4,11 +4,11 @@
 #   tools/prof/decbreak MODEL LEN [--chunk C] [--decode N] [--tag T] [--needs-gib G]
 #                       [--prompt P] [ENV=VAL ...]
 #
-# Weights are made resident before the prefill (`ctxbench --warm-first`), so the
-# decode steps replay CUDA graphs as in steady state.  Outputs go to
-# tmp/prof/decbreak/TAG.{log,nsys-rep,sqlite,csv,txt}.  Plain decoding
-# (TENYAK_SPEC_K=0).  `TENYAK_PDL=0` gives the view without programmatic
-# dependent launch.  nsys inflates ms/step: attribution only.
+# Weights are made resident and the coded copy packed before the prefill
+# (`ctxbench --warm-first`), so the decode steps replay CUDA graphs as in
+# steady state.  Outputs go to tmp/prof/decbreak/TAG.{log,nsys-rep,sqlite,csv,txt}.
+# Plain decoding (TENYAK_SPEC_K=0).  `TENYAK_PDL=0` gives the view without
+# programmatic dependent launch.  nsys inflates ms/step: attribution only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 [[ $# -ge 2 ]] || { sed -n '2,12p' "$0" >&2; exit 2; }

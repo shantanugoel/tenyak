@@ -59,7 +59,9 @@ Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#veri
   unified memory, no swap. Measured read bandwidth: 235 GB/s.
 - **Warm unless marked cold.** A number is pass 2 of `--repeat 2`, with the GPU
   uncontended (`tools/gpu --exclusive`). Never compare a cold run with a warm
-  one.
+  one. The bins mark each pass `cold` or `steady` in its `state` line, and
+  `multibench` closes with a `decode tok/s:` line that keeps pass 1 apart from
+  the steady passes (barrier and `state` line: [DEVELOPING.md](../DEVELOPING.md), coded copy).
 - **Cold means evicted:** `tools/coldcache` (`posix_fadvise(DONTNEED)`) runs
   inside the same exclusive lease as the measurement.
 - **Real text:** pass `--prompt refdata/prompts/prompt-16k.txt` or the
@@ -73,7 +75,8 @@ Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#veri
   `--diff A B` compares two traces. Attribution only: nsys inflates the totals.
 - **Profile decode only after graph capture.** While the weight warmer runs no
   CUDA graph is captured and decode is eager (35.6 ms/step against 27.7 at 8k).
-  Use `ctxbench --warm-first` or pass 2; `kbreak.py` refuses eager steps.
+  Use pass 2 or later, or `ctxbench --warm-first` (both run behind the
+  steady-state barrier); `kbreak.py` refuses eager steps.
 - **Floors:** `tools/prof/floor.py MODEL` gives the bytes read per decode token
   from the checkpoint headers, and their time at 235 GB/s. For a checkpoint whose dense matrices
   are coded (#60) it prints two: the raw one, and the bytes the coded kernel actually fetches when

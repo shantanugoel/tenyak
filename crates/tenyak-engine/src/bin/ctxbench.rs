@@ -12,13 +12,17 @@
 //! ./target/release/ctxbench models/qwen4-35b-a3b --len 8 --chunk 8 --decode 1 --wait-resident
 //! ```
 //!
-//! `--warm-first` makes every weight resident before the first prefill chunk.
-//! Without it pass 1 decodes while the background warmer is still running, so
-//! no CUDA graphs are captured: profile decode only with it (or in pass 2).
+//! `--warm-first` runs the steady-state barrier (every weight resident, the coded copy
+//! settled: `tenyak_engine::benchstate`) before the first prefill chunk.  Without it pass 1
+//! is cold: it decodes while the background warmer is still running, so no CUDA graphs are
+//! captured.  Every later pass runs the barrier first, prints a `state` line, and fails
+//! (exit 2) if that state changes while it is timed.  Profile decode with `--warm-first` or
+//! in pass 2.
 
 use std::path::Path;
 use std::time::Instant;
 
+use tenyak_engine::benchstate::{self, BenchState};
 use tenyak_engine::Engine;
 use tenyak_model::ModelConfig;
 
@@ -66,27 +70,19 @@ fn main() {
         gib(engine.ws_device_bytes()),
     );
 
-    if args.iter().any(|a| a == "--warm-first") {
-        let store = engine.store();
-        // Experts otherwise wait for the first forward to return.
-        store.release_expert_warmer();
-        let t = Instant::now();
-        // not warming yet not resident: nothing will make it so (give a
-        // promoter finishing right now a moment to publish)
-        let mut stalled: Option<Instant> = None;
-        while store.warming() || !store.all_resident() {
-            stalled = if store.warming() { None } else { stalled.or(Some(Instant::now())) };
-            if t.elapsed().as_secs() > 300 || stalled.is_some_and(|s| s.elapsed().as_secs() >= 2) {
-                eprintln!("--warm-first: not resident after 300 s (TENYAK_WARM=0, or the warm budget halted?)");
-                std::process::exit(2);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    // `--warm-first`: pass 1 is steady too, so the barrier runs before it (it also releases the
+    // expert warmer, which otherwise waits for the first forward to return)
+    let steady_first = args.iter().any(|a| a == "--warm-first");
+    if steady_first {
+        match benchstate::steady_barrier(&mut engine) {
+            Ok(s) => println!(
+                "warm-first: all weights resident ({:.1} GiB), coded={}, after {:.2} s",
+                gib(engine.store().resident_bytes() as usize),
+                benchstate::phase_name(engine.coded_phase()),
+                s
+            ),
+            Err(e) => benchstate::fail(&format!("--warm-first: {e}")),
         }
-        println!(
-            "warm-first: all weights resident ({:.1} GiB) after {:.2} s",
-            gib(store.resident_bytes() as usize),
-            t.elapsed().as_secs_f64()
-        );
     }
 
     // `--prompt FILE` (saved ids, a `.json` chat request or `.txt` text) feeds real text, cycled if
@@ -107,12 +103,21 @@ fn main() {
 
     for pass in 0..repeat {
         println!("\n=== pass {} ===", pass + 1);
+        // pass 1 is cold unless `--warm-first` ran the barrier; every later pass is steady
+        let steady = pass > 0 || steady_first;
+        if pass > 0 {
+            match benchstate::steady_barrier(&mut engine) {
+                Ok(s) => println!("  barrier: steady state after {s:.2} s"),
+                Err(e) => benchstate::fail(&format!("ctxbench: pass {}: {e}", pass + 1)),
+            }
+        }
         for _ in 0..slots {
             engine.new_sequence().expect("slot");
         }
 
         // ---- chunked prefill ---------------------------------------------
         let mut logits: Vec<f32> = Vec::new();
+        let s0 = BenchState::read(&engine);
         let t_pre = Instant::now();
         if let Some(p) = engine.profile() {
             p.reset();
@@ -199,6 +204,7 @@ fn main() {
         if let Some((n, ready_s)) = engine.coded_info() {
             println!("coded weights: {n} matrices, ready {ready_s:.3} s after the first forward ({:.3} s waited)", t_coded.elapsed().as_secs_f64());
         }
+        let s1 = BenchState::read(&engine);
         let t_dec = Instant::now();
         if let Some(p) = engine.profile() {
             p.reset();
@@ -223,6 +229,7 @@ fn main() {
             }
         }
         let dec = t_dec.elapsed();
+        let s2 = BenchState::read(&engine);
         let _ = eos;
         println!(
             "decode {decode} steps x {slots} streams at context {len}: {:?}  \
@@ -232,6 +239,20 @@ fn main() {
             (decode * slots) as f64 / dec.as_secs_f64(),
             dec.as_secs_f64() * 1e3 / (decode * slots).max(1) as f64
         );
+        println!(
+            "  state pass={} {} prefill: {} decode: {} after: {}",
+            pass + 1,
+            if steady { "steady" } else { "cold" },
+            s0.kv(),
+            s1.kv(),
+            s2.kv()
+        );
+        // a steady pass starts settled and `all_resident` is sticky, so this should never fire
+        if steady {
+            if let Err(e) = benchstate::check_steady("ctxbench", pass + 1, &[("prefill", &s0, &s1), ("decode", &s1, &s2)]) {
+                benchstate::fail(&e);
+            }
+        }
 
         if let Some(p) = engine.profile() {
             println!("\nstage profile, pass {} DECODE:", pass + 1);
