@@ -919,15 +919,18 @@ __global__ __launch_bounds__(HC_NT, HS_MINB) void k_hcs_down_coded(
     }
 }
 
-// k_hcs_up_mix (NP = 4) with w_up from the coded copy.  w_up [hc*h, 256] is
-// contiguous, so it is also the matrix [hc*h/4, 1024]: flat row R holds the four
-// consecutive columns n = 4m..4m+3 of one stream c (R = c * h/4 + m), and the
-// raw kernel's lane l chunk of column 4m+j is that block's chunk (lane l, t = j).
-// A warp owns the four columns: per stream it loads its lanes' 32 B of low
-// bytes, 16 B of codes and the block's trailer (all coalesced), decodes the four
-// chunks above the PDL wait, and then runs the raw kernel's column loop.  NW
-// warps per CTA.  Needs lowr == 256 (one trip of the raw kernel's k loop).
-template <int TM, int NW>
+// k_hcs_up_mix with w_up from the coded copy.  w_up [hc*h, 256] is contiguous,
+// so it is also the matrix [hc*h/4, 1024]: flat row R holds the four consecutive
+// columns n = 4m..4m+3 of one stream c (R = c * h/4 + m), and the raw kernel's
+// lane l chunk of column 4m+j is that block's chunk (lane l, t = j).
+// COLS = 4: a warp owns the four columns of one flat row; per stream it loads
+// its lanes' 32 B of low bytes, 16 B of codes and the block's trailer (all
+// coalesced) and decodes the four chunks above the PDL wait.
+// COLS = 1: a warp owns one column, as in the raw kernel (NP = 1); the four
+// warps of a flat row read t = 0..3 of the same block, which L1 serves.
+// Either way the per-column body is the raw kernel's, unchanged.  NW warps per
+// CTA.  Needs lowr == 256 (one trip of the raw kernel's k loop).
+template <int TM, int NW, int COLS>
 __global__ __launch_bounds__(NW * 32) void k_hcs_up_mix_coded(
     const bf16 *__restrict__ low, const uint8_t *__restrict__ cw, const uint4 *__restrict__ rawtab,
     uint32_t base4, const bf16 *__restrict__ x, const float *__restrict__ inv,
@@ -938,56 +941,68 @@ __global__ __launch_bounds__(NW * 32) void k_hcs_up_mix_coded(
     bf16 *sL = (bf16 *)smem; // [T][lowr]
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int K = hc * h;
-    const int nb = (blockIdx.x * NW + warp) * 4;
+    const int nb = (blockIdx.x * NW + warp) * COLS; // first column of this warp
     pdl_trigger();
-    uint4 wpre[4][4]; // [column nb + j][stream c]
+    uint4 wpre[COLS][4]; // [column nb + j][stream c]
+    if constexpr (COLS == 4) {
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        uint4 lo0 = make_uint4(0, 0, 0, 0), lo1 = lo0, cd = lo0, tr = lo0;
-        if (c < hc && nb < h) {
-            const uint8_t *p = cw + ((size_t)c * (h >> 2) + (nb >> 2)) * BLK;
-            lo0 = __ldcs(reinterpret_cast<const uint4 *>(p + lane * 32));
-            lo1 = __ldcs(reinterpret_cast<const uint4 *>(p + lane * 32 + 16));
-            cd = __ldcs(reinterpret_cast<const uint4 *>(p + 1024 + lane * 16));
-            tr = __ldcs(reinterpret_cast<const uint4 *>(p + TRAILER_OFF));
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t l0 = j == 0 ? lo0.x : j == 1 ? lo0.z : j == 2 ? lo1.x : lo1.z;
-            const uint32_t l1 = j == 0 ? lo0.y : j == 1 ? lo0.w : j == 2 ? lo1.y : lo1.w;
-            const uint32_t nw = j == 0 ? cd.x : j == 1 ? cd.y : j == 2 ? cd.z : cd.w;
-            uint4 wv = coded_decode8(l0, l1, nw, base4);
-            const uint32_t cnt = tr.x; // warp-uniform: every lane loaded the same trailer
-            if (cnt != 0u) {
-                if (cnt == RAW_FLAG) {
-                    wv = __ldcs(rawtab + (size_t)tr.y * BLK_CHUNKS + lane * 4 + j);
-                } else {
-                    coded_patch(wv, tr.y, lane, j);
-                    if (cnt > 1) coded_patch(wv, tr.z, lane, j);
-                    if (cnt > 2) coded_patch(wv, tr.w, lane, j);
-                }
+        for (int c = 0; c < 4; ++c) {
+            uint4 lo0 = make_uint4(0, 0, 0, 0), lo1 = lo0, cd = lo0, tr = lo0;
+            if (c < hc && nb < h) {
+                const uint8_t *p = cw + ((size_t)c * (h >> 2) + (nb >> 2)) * BLK;
+                lo0 = __ldcs(reinterpret_cast<const uint4 *>(p + lane * 32));
+                lo1 = __ldcs(reinterpret_cast<const uint4 *>(p + lane * 32 + 16));
+                cd = __ldcs(reinterpret_cast<const uint4 *>(p + 1024 + lane * 16));
+                tr = __ldcs(reinterpret_cast<const uint4 *>(p + TRAILER_OFF));
             }
-            wpre[j][c] = wv;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t l0 = j == 0 ? lo0.x : j == 1 ? lo0.z : j == 2 ? lo1.x : lo1.z;
+                const uint32_t l1 = j == 0 ? lo0.y : j == 1 ? lo0.w : j == 2 ? lo1.y : lo1.w;
+                const uint32_t nw = j == 0 ? cd.x : j == 1 ? cd.y : j == 2 ? cd.z : cd.w;
+                uint4 wv = coded_decode8(l0, l1, nw, base4);
+                const uint32_t cnt = tr.x; // warp-uniform: every lane loaded the same trailer
+                if (cnt != 0u) {
+                    if (cnt == RAW_FLAG) {
+                        wv = __ldcs(rawtab + (size_t)tr.y * BLK_CHUNKS + lane * 4 + j);
+                    } else {
+                        coded_patch(wv, tr.y, lane, j);
+                        if (cnt > 1) coded_patch(wv, tr.z, lane, j);
+                        if (cnt > 2) coded_patch(wv, tr.w, lane, j);
+                    }
+                }
+                wpre[j][c] = wv;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint4 wv = make_uint4(0, 0, 0, 0);
+            if (c < hc && nb < h) {
+                const uint8_t *p = cw + ((size_t)c * (h >> 2) + (nb >> 2)) * BLK;
+                wv = hc_coded_chunk(p, rawtab, base4, lane, nb & 3);
+            }
+            wpre[0][c] = wv;
         }
     }
     pdl_wait_launder(low, x, inv, mixed);
     // x, inv and the norm weight for every (token, stream) this warp needs, one
     // per lane, as in k_hcs_up_mix
     constexpr int XS = TM > 8 ? 2 : 1;
-    float xpre[XS][4], ivpre[XS], w1pre[4];
+    float xpre[XS][COLS], ivpre[XS], w1pre[COLS];
 #pragma unroll
     for (int xs = 0; xs < XS; ++xs) {
         const int tt = (lane >> 2) + 8 * xs, cc = lane & 3;
         const bool ok = tt < T && cc < hc;
         ivpre[xs] = ok ? inv[(size_t)tt * hc + cc] : 0.f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < COLS; ++j) {
             const int n = nb + j;
             xpre[xs][j] = (ok && n < h) ? to_f(x[(size_t)tt * K + (size_t)cc * h + n]) : 0.f;
         }
     }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < COLS; ++j) {
         const int n = nb + j;
         w1pre[j] = (lane < hc && n < h) ? 1.f + to_f(w_norm[(size_t)lane * h + n]) : 0.f;
     }
@@ -995,7 +1010,7 @@ __global__ __launch_bounds__(NW * 32) void k_hcs_up_mix_coded(
         *reinterpret_cast<uint4 *>(sL + i) = *reinterpret_cast<const uint4 *>(low + i);
     __syncthreads();
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < COLS; ++j) {
         const int n = nb + j;
         if (n >= h) break;
         float accm[TM];
@@ -1076,9 +1091,18 @@ static bool hc_coded_args_ok(const void *cw, const void *rawtab, int base, int n
            base <= 120 && nblk == want_nblk;
 }
 
-// warps per CTA of k_hcs_up_mix_coded (256 CTAs of 2 warps: the raw kernel's CTA count)
+// warps per CTA of k_hcs_up_mix_coded: 8, so the CTA is the raw kernel's (256 threads, one column
+// per warp, 1,024 CTAs at h = 8,192)
 #ifndef HS_UPC_WARPS
-#define HS_UPC_WARPS 2
+#define HS_UPC_WARPS 8
+#endif
+// columns per warp of k_hcs_up_mix_coded: 1 (the raw kernel's shape, four warps sharing a block in L1)
+// or 4 (one flat row of the coded matrix per warp).  `hccheck --small-coded --bench` on the real
+// matrices: 4 columns is 0.95x of raw at T = 1 but 1.40x at T = 8 and 1.32x at T = 16 (four times the
+// weight registers per warp), 1 column is 0.83x at T = 1, 0.84x at T = 2, 0.75x at T = 4, 0.97x at
+// T = 8 and 0.99x at T = 16.
+#ifndef HS_UPC_COLS
+#define HS_UPC_COLS 1
 #endif
 
 } // namespace
@@ -1125,9 +1149,9 @@ extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *
     }
     const size_t sm2 = (size_t)T * lowr * sizeof(bf16);
     if (cup_cw) {
-        constexpr int NW = HS_UPC_WARPS;
-        auto up = T == 1 ? k_hcs_up_mix_coded<1, NW> : T == 2 ? k_hcs_up_mix_coded<2, NW> : T <= 4 ? k_hcs_up_mix_coded<4, NW> : T <= 8 ? k_hcs_up_mix_coded<8, NW> : k_hcs_up_mix_coded<16, NW>;
-        TY_CHECK(launch_pdl(up, dim3((h / 4 + NW - 1) / NW), dim3(NW * 32), sm2, st,
+        constexpr int NW = HS_UPC_WARPS, COLS = HS_UPC_COLS;
+        auto up = T == 1 ? k_hcs_up_mix_coded<1, NW, COLS> : T == 2 ? k_hcs_up_mix_coded<2, NW, COLS> : T <= 4 ? k_hcs_up_mix_coded<4, NW, COLS> : T <= 8 ? k_hcs_up_mix_coded<8, NW, COLS> : k_hcs_up_mix_coded<16, NW, COLS>;
+        TY_CHECK(launch_pdl(up, dim3(((COLS == 4 ? h / 4 : h) + NW - 1) / NW), dim3(NW * 32), sm2, st,
                             (const bf16 *)low, (const uint8_t *)cup_cw, (const uint4 *)cup_rawtab,
                             (uint32_t)cup_base * 0x01010101u, (const bf16 *)x, (const float *)inv,
                             (const bf16 *)w_norm, (bf16 *)mixed, T, h, hc));
