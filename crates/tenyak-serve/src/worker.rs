@@ -774,6 +774,17 @@ fn publish(sched: &Scheduler, stats: &WorkerStats) {
     m.spec_drafts.store(spec.drafts, Ordering::Relaxed);
     m.spec_draft_tokens.store(spec.draft_tokens, Ordering::Relaxed);
     m.spec_accepted.store(spec.accepted, Ordering::Relaxed);
+    // the CUDA-graph cache's counters, host-side integers copied from the engine
+    let g = sched.engine().graph_stats();
+    m.graph_hits.store(g.hits, Ordering::Relaxed);
+    m.graph_captures.store(g.captures, Ordering::Relaxed);
+    m.graph_capture_failures.store(g.capture_failures, Ordering::Relaxed);
+    m.graph_eager_misses.store(g.misses_eager, Ordering::Relaxed);
+    m.graph_ungraphable.store(g.eager_steps_ungraphable, Ordering::Relaxed);
+    m.graph_flushes.store(g.flushes, Ordering::Relaxed);
+    m.graph_evicted.store(g.evicted_entries, Ordering::Relaxed);
+    m.graph_invalidated.store(g.invalidated_entries, Ordering::Relaxed);
+    m.graph_entries.set(sched.engine().graph_count() as f64);
     if let Some(pc) = sched.prefix_cache() {
         let p = pc.stats();
         stats.prefix_hits.store(p.hits, Ordering::Relaxed);

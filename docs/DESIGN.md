@@ -310,7 +310,10 @@ counting the n-gram table and `MemAvailable`.
   to hold a token against is the bytes-actually-read one (24.8 ms BF16 / 20.6 ms FP8 at 8k,
   `tools/prof/floor.py --coded-log`), and the engine runs at 1.14× of it (28.22 / 23.44 ms). Kernels use
   programmatic dependent launch, so small kernels hide under the next GEMV's
-  weight prefetch, and decode graphs are replayed up to 64 rows.
+  weight prefetch, and decode graphs are replayed up to 64 rows: a pass is captured
+  on its key's second sighting, once the weights are resident (and, on Qwen4, the
+  coded copy has settled), and the cache holds 64 graphs and is flushed whole when
+  full (`tenyak:graph_*` in `crates/tenyak-serve/README.md` measures this policy).
 * **Speculative decoding** reads dense weights once per step for several
   tokens, but each extra verify row costs ~5–8 ms of distinct expert reads,
   which caps the gain at ~1.3× (MTP) to ~1.7× (DFlash2) at one stream. Every

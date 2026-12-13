@@ -1067,7 +1067,9 @@ def run_metrics(base, tiny):
             "vllm:prompt_tokens_total", "vllm:generation_tokens_total", "vllm:request_success_total",
             "vllm:spec_decode_num_drafts_total", "vllm:spec_decode_num_draft_tokens_total",
             "vllm:spec_decode_num_accepted_tokens_total", "vllm:prefix_cache_queries_total",
-            "vllm:prefix_cache_hits_total"] + [f"vllm:{h}_count" for h in (
+            "vllm:prefix_cache_hits_total", "tenyak:graph_steps_total", "tenyak:graph_cache_flushes_total",
+            "tenyak:graph_cache_evicted_total", "tenyak:graph_cache_invalidated_total",
+            "tenyak:graph_cache_entries"] + [f"vllm:{h}_count" for h in (
                 "time_to_first_token_seconds", "inter_token_latency_seconds", "time_per_output_token_seconds",
                 "e2e_request_latency_seconds", "request_queue_time_seconds", "request_prompt_tokens",
                 "request_generation_tokens")]
@@ -1205,6 +1207,24 @@ def run_metrics(base, tiny):
           (sd > 0 and 0 < nd <= sd) if not tiny else nd <= sd, f"{nd:g} proposals, {sd} draft tokens, {sa} accepted")
     idle = [(k, val(after, k)) for k in ("vllm:num_requests_running", "vllm:num_requests_waiting", "vllm:kv_cache_usage_perc")]
     check("idle: nothing running or waiting, no KV in use", all(v == 0 for _, v in idle), str(idle))
+
+    # ---- the CUDA-graph cache: passes counted, and the cache's own accounting ------
+    # `after` is the idle scrape, so the gauge and the counters were published together.
+    outcomes = ("hit", "capture", "capture_failed", "eager_miss", "ungraphable")
+    labelled = all(any(n == "tenyak:graph_steps_total" and ("outcome", o) in ls for n, ls in after) for o in outcomes)
+    steps = d("tenyak:graph_steps_total")
+    held, captured = val(after, "tenyak:graph_cache_entries"), val(after, "tenyak:graph_steps_total", outcome="capture")
+    evicted, invalidated = val(after, "tenyak:graph_cache_evicted_total"), val(after, "tenyak:graph_cache_invalidated_total")
+    flushes = val(after, "tenyak:graph_cache_flushes_total")
+    check("graph cache: passes counted, cache accounting consistent",
+          steps > 0 and labelled and 0 <= held <= 64
+          # graphs held = captured - evicted - invalidated (the counters are never reset)
+          and held == captured - evicted - invalidated
+          # the flush is whole-cache at exactly 64: #111 / #115 own changing that policy
+          and evicted == 64 * flushes
+          and (tiny or d("tenyak:graph_steps_total", outcome="hit") > 0),
+          f"{steps:g} passes, held {held:g} = {captured:g} captured - {evicted:g} evicted - {invalidated:g} invalidated; "
+          f"{flushes:g} flushes; hits {d('tenyak:graph_steps_total', outcome='hit'):g}")
 
     # ---- a request in flight, then abandoned (real model: long enough to catch) ----
     if tiny:

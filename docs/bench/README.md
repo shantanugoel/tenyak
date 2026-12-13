@@ -76,7 +76,10 @@ Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#veri
 - **Profile decode only after graph capture.** While the weight warmer runs no
   CUDA graph is captured and decode is eager (35.6 ms/step against 27.7 at 8k).
   Use pass 2 or later, or `ctxbench --warm-first` (both run behind the
-  steady-state barrier); `kbreak.py` refuses eager steps.
+  steady-state barrier); `kbreak.py` refuses eager steps. `multibench` and
+  `ctxbench` print a `graphs:` line per pass with the same counts as `/metrics`
+  `tenyak:graph_steps_total` (fields: `crates/tenyak-serve/README.md`): a pass
+  that ran eagerly shows `eager_miss` where a graphed one shows `hit`.
 - **Floors:** `tools/prof/floor.py MODEL` gives the bytes read per decode token
   from the checkpoint headers, and their time at 235 GB/s. For a checkpoint whose dense matrices
   are coded (#60) it prints two: the raw one, and the bytes the coded kernel actually fetches when
