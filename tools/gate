@@ -1127,6 +1127,10 @@ class Gate:
             test("inkling GPU tests (cuda)",
                  ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "gpu_inkling2", "--", "--nocapture"],
                  min_passed=2, forbid="skipping"),
+            # builds the tiny Qwen4 and Inkling engines (under the stage's lease), never a GPU-free stage
+            test("prefix fingerprint goldens",
+                 ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_prefix_fingerprint"],
+                 min_passed=2),
         ]
 
     def cpu_items(self):
