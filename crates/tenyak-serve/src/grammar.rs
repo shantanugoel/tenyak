@@ -29,6 +29,13 @@
 //! Grammars are Lark text ([`build_lark`]): a JSON schema becomes `%json {..}`;
 //! a tool call uses the chat template's format (XML parameter blocks inside
 //! `<tool_call>...</tool_call>` for Qwen4; `<|message_model|>NAME<|content_invoke_tool_json|>{"name":...,"args":...}<|end_message|>` for Inkling2).
+//!
+//! Thinking.  Qwen4's reasoning block is outside the grammar (the grammar
+//! starts after `</think>`, and with thinking off the template has already
+//! closed it).  Inkling2's reasoning is `<|content_thinking|>` messages, which
+//! the grammar itself admits before the constrained output, and only when the
+//! request has thinking on: its effort-0 prompt does not stop the model
+//! reasoning, so with thinking off the grammar admits no thinking message.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
@@ -208,10 +215,16 @@ pub struct ToolTokens {
 
 /// The Lark grammar for `spec` in `format`, or `None` when nothing is
 /// constrained (no `response_format`, no strict tool, `tool_choice` `auto`).
+///
+/// `thinking`: the request has thinking on (effort not off).  Inkling2's
+/// grammar then admits thinking messages before the constrained output; with it
+/// off it admits none.  Qwen4 ignores it: its reasoning block is outside the
+/// grammar (the template closes it when thinking is off).
 pub fn build_lark(
     format: ChatFormat,
     spec: &Spec,
     toks: Option<ToolTokens>,
+    thinking: bool,
 ) -> Result<Option<String>, String> {
     let forced = spec.choice != ToolChoice::Auto;
     if forced && spec.tools.is_empty() {
@@ -228,7 +241,7 @@ pub fn build_lark(
     }
     let g = match format {
         ChatFormat::Qwen4 => build_lark_qwen4(spec, toks, forced, any_strict)?,
-        ChatFormat::Inkling2 => build_lark_inkling2(spec, forced, any_strict)?,
+        ChatFormat::Inkling2 => build_lark_inkling2(spec, forced, any_strict, thinking)?,
     };
     Ok(Some(g))
 }
@@ -285,12 +298,19 @@ fn build_lark_inkling2(
     spec: &Spec,
     forced: bool,
     any_strict: bool,
+    thinking: bool,
 ) -> Result<String, String> {
-    let mut g = format!(
-        "FREE: /(?s:.*)/\n\
-         think_msg: {MESSAGE_MODEL} {CONTENT_THINKING} FREE {END_MESSAGE}\n"
-    );
     let content = spec.json.as_ref().map(|s| format!("%json {}", json_text(s)));
+    // `FREE` is the body of a thinking message and of the strict-tools text
+    // message (strict tools, `auto`, no schema); define it only where used.
+    let mut g = String::new();
+    if thinking || (!forced && content.is_none()) {
+        g.push_str("FREE: /(?s:.*)/\n");
+    }
+    if thinking {
+        g.push_str(&format!("think_msg: {MESSAGE_MODEL} {CONTENT_THINKING} FREE {END_MESSAGE}\n"));
+    }
+    let think = if thinking { "think_msg* " } else { "" };
 
     if forced || !spec.tools.is_empty() && (any_strict || content.is_some()) {
         let mut alts = Vec::new();
@@ -316,17 +336,17 @@ fn build_lark_inkling2(
         let many = spec.parallel && !matches!(spec.choice, ToolChoice::Named(_));
         g.push_str(if many { "calls: call+\n" } else { "calls: call\n" });
         if forced {
-            g.push_str("start: think_msg* calls\n");
+            g.push_str(&format!("start: {think}calls\n"));
         } else if let Some(c) = content {
             g.push_str(&format!(
                 "content_body: {c}\n\
                  text_msg: {MESSAGE_MODEL} {CONTENT_TEXT} content_body {END_MESSAGE}\n\
-                 start: think_msg* (text_msg | calls)\n"
+                 start: {think}(text_msg | calls)\n"
             ));
         } else {
             g.push_str(&format!(
                 "text_msg: {MESSAGE_MODEL} ({CONTENT_TEXT} | {CONTENT_TOOL_ERROR} | {CONTENT_INVOKE_TOOL_TEXT}) FREE {END_MESSAGE}\n\
-                 start: think_msg* (text_msg+ calls? | calls)\n"
+                 start: {think}(text_msg+ calls? | calls)\n"
             ));
         }
     } else {
@@ -334,7 +354,7 @@ fn build_lark_inkling2(
         g.push_str(&format!(
             "content_body: {c}\n\
              text_msg: {MESSAGE_MODEL} {CONTENT_TEXT} content_body {END_MESSAGE}\n\
-             start: think_msg* text_msg\n"
+             start: {think}text_msg\n"
         ));
     }
     Ok(g)
@@ -761,8 +781,10 @@ mod tests {
             choice: ToolChoice::Auto,
             parallel: true,
         };
-        assert!(build_lark(ChatFormat::Qwen4, &spec, None).unwrap().is_none());
-        assert!(build_lark(ChatFormat::Inkling2, &spec, None).unwrap().is_none());
+        for thinking in [true, false] {
+            assert!(build_lark(ChatFormat::Qwen4, &spec, None, thinking).unwrap().is_none());
+            assert!(build_lark(ChatFormat::Inkling2, &spec, None, thinking).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -773,16 +795,77 @@ mod tests {
             choice: ToolChoice::Required,
             parallel: true,
         };
-        assert!(build_lark(ChatFormat::Qwen4, &spec, None).is_err());
+        assert!(build_lark(ChatFormat::Qwen4, &spec, None, true).is_err());
         let toks = Some(ToolTokens { open: 10, close: 11 });
-        let g = build_lark(ChatFormat::Qwen4, &spec, toks).unwrap().unwrap();
+        let g = build_lark(ChatFormat::Qwen4, &spec, toks, true).unwrap().unwrap();
         assert!(g.contains("start: calls"), "{g}");
-        let gi = build_lark(ChatFormat::Inkling2, &spec, None).unwrap().unwrap();
+        let gi = build_lark(ChatFormat::Inkling2, &spec, None, true).unwrap().unwrap();
         assert!(gi.contains("start: think_msg* calls"), "{gi}");
         assert!(gi.contains("<|content_invoke_tool_json|>"), "{gi}");
+        // thinking off: no thinking message, and no rule for one
+        let gi_off = build_lark(ChatFormat::Inkling2, &spec, None, false).unwrap().unwrap();
+        assert!(gi_off.contains("start: calls") && !gi_off.contains("think_msg"), "{gi_off}");
+        assert!(gi_off.contains("<|content_invoke_tool_json|>"), "{gi_off}");
         spec.choice = ToolChoice::Named("g".into());
-        assert!(build_lark(ChatFormat::Qwen4, &spec, toks).is_err());
-        assert!(build_lark(ChatFormat::Inkling2, &spec, None).is_err());
+        assert!(build_lark(ChatFormat::Qwen4, &spec, toks, true).is_err());
+        assert!(build_lark(ChatFormat::Inkling2, &spec, None, true).is_err());
+        assert!(build_lark(ChatFormat::Inkling2, &spec, None, false).is_err());
+    }
+
+    /// The four shapes `build_lark` has for a constrained request: a schema only;
+    /// forced tools; a schema with tools under `auto`; strict tools under `auto`
+    /// with no schema.  The schema is any object; the tool is `f`, taking any object.
+    fn grammar_shapes() -> [(&'static str, Spec); 4] {
+        let obj = || json!({"type": "object"});
+        let f = || tool("f", obj(), true);
+        let spec = |json: Option<Value>, tools, choice, parallel| Spec { json, tools, choice, parallel };
+        [
+            ("schema only", spec(Some(obj()), vec![], ToolChoice::Auto, true)),
+            ("forced tools", spec(None, vec![f()], ToolChoice::Required, true)),
+            ("schema + tools, auto", spec(Some(obj()), vec![f()], ToolChoice::Auto, false)),
+            ("strict tools, auto, no schema", spec(None, vec![f()], ToolChoice::Auto, true)),
+        ]
+    }
+
+    #[test]
+    fn qwen4_grammar_ignores_thinking_and_inkling_thinking_on_is_unchanged() {
+        let toks = Some(ToolTokens { open: 10, close: 11 });
+        let think = "think_msg: <|message_model|> <|content_thinking|> FREE <|end_message|>\n";
+        let free = "FREE: /(?s:.*)/\n";
+        let tools = "args0: %json {\"type\":\"object\"}\n\
+            call0: <|message_model|> \"f\" <|content_invoke_tool_json|> \"{\\\"name\\\":\\\"f\\\",\\\"args\\\":\" args0 \"}\" <|end_message|>\n\
+            call: call0\n";
+        let body = "content_body: %json {\"type\":\"object\"}\n\
+            text_msg: <|message_model|> <|content_text|> content_body <|end_message|>\n";
+        // Inkling2's grammar before #97, literally, for each shape (thinking on)
+        let before = [
+            format!("{free}{think}{body}start: think_msg* text_msg\n"),
+            format!("{free}{think}{tools}calls: call+\nstart: think_msg* calls\n"),
+            format!("{free}{think}{tools}calls: call\n{body}start: think_msg* (text_msg | calls)\n"),
+            format!(
+                "{free}{think}{tools}calls: call+\n\
+                 text_msg: <|message_model|> (<|content_text|> | <|content_tool_error|> | <|content_invoke_tool_text|>) FREE <|end_message|>\n\
+                 start: think_msg* (text_msg+ calls? | calls)\n"
+            ),
+        ];
+        for ((name, spec), before) in grammar_shapes().iter().zip(&before) {
+            let q = |thinking| build_lark(ChatFormat::Qwen4, spec, toks, thinking).unwrap().unwrap();
+            assert_eq!(q(true), q(false), "Qwen4 ignores thinking: {name}");
+
+            let ink = |thinking| build_lark(ChatFormat::Inkling2, spec, None, thinking).unwrap().unwrap();
+            assert_eq!(&ink(true), before, "thinking on is unchanged: {name}");
+            // thinking off: the same grammar without the thinking message.  `FREE` stays
+            // only where `text_msg` uses it (strict tools under auto, no schema).
+            let off = ink(false);
+            assert!(!off.contains("think_msg") && !off.contains("content_thinking"), "{name}: {off}");
+            let keeps_free = name.starts_with("strict tools");
+            assert_eq!(off.contains("FREE:"), keeps_free, "{name}: {off}");
+            let mut want = before.replace(think, "").replace("think_msg* ", "");
+            if !keeps_free {
+                want = want.replacen(free, "", 1);
+            }
+            assert_eq!(off, want, "thinking off drops only the thinking message: {name}");
+        }
     }
 
     #[test]
@@ -823,7 +906,7 @@ mod tests {
         let g = Grammars::new(tok.clone(), 248_320, tok.special_token_id("<|im_end|>").unwrap());
         let s = json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"],
                        "additionalProperties": false, "x-guidance": {"whitespace_flexible": false}});
-        let lark = build_lark(ChatFormat::Qwen4, &schema_spec(s), None).unwrap().unwrap();
+        let lark = build_lark(ChatFormat::Qwen4, &schema_spec(s), None, true).unwrap().unwrap();
         let accepts = |text: &str| {
             let mut m = g.compile(&lark).unwrap();
             let ids = tok.encode_ordinary(text);
@@ -850,7 +933,7 @@ mod tests {
             "required": ["a"],
             "additionalProperties": false
         });
-        let lark = build_lark(ChatFormat::Inkling2, &schema_spec(schema), None).unwrap().unwrap();
+        let lark = build_lark(ChatFormat::Inkling2, &schema_spec(schema.clone()), None, true).unwrap().unwrap();
         let accepts = |lark: &str, text: &str| {
             let mut m = g.compile(lark).unwrap();
             let ids = tok.encode(text);
@@ -866,6 +949,14 @@ mod tests {
         assert!(!accepts(&lark, "<|message_model|><|content_text|>{\"a\": 1}"));
         assert!(!accepts(&lark, "<|message_model|><|content_text|>{\"a\": \"bad\"}<|end_message|>"));
         assert!(!accepts(&lark, "{\"a\": 1}"));
+        // thinking off: the JSON message alone; a thinking message first is refused
+        let lark_off = build_lark(ChatFormat::Inkling2, &schema_spec(schema), None, false).unwrap().unwrap();
+        assert!(accepts(&lark_off, "<|message_model|><|content_text|>{\"a\": 1}<|end_message|>"));
+        assert!(!accepts(
+            &lark_off,
+            "<|message_model|><|content_thinking|>let me think<|end_message|><|message_model|><|content_text|>{\"a\": 1}<|end_message|>"
+        ));
+        assert!(!accepts(&lark_off, "<|message_model|><|content_text|>{\"a\": \"bad\"}<|end_message|>"));
 
         let spec = Spec {
             json: None,
@@ -880,7 +971,7 @@ mod tests {
             choice: ToolChoice::Auto,
             parallel: false,
         };
-        let tool_lark = build_lark(ChatFormat::Inkling2, &spec, None).unwrap().unwrap();
+        let tool_lark = build_lark(ChatFormat::Inkling2, &spec, None, true).unwrap().unwrap();
         assert!(accepts(
             &tool_lark,
             "<|message_model|><|content_text|>Sunny today.<|end_message|>"
@@ -902,6 +993,18 @@ mod tests {
             "<|message_model|><|content_tool_error|>warn<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"
         ));
 
+        // thinking off, strict tools under auto (the branch whose `text_msg` uses `FREE`):
+        // text and calls as before, no thinking message
+        let tool_off = build_lark(ChatFormat::Inkling2, &spec, None, false).unwrap().unwrap();
+        let call = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>";
+        let text = "<|message_model|><|content_text|>Sunny today.<|end_message|>";
+        let think = "<|message_model|><|content_thinking|>check<|end_message|>";
+        assert!(accepts(&tool_off, text));
+        assert!(accepts(&tool_off, call));
+        assert!(accepts(&tool_off, &format!("{text}{call}")));
+        assert!(!accepts(&tool_off, &format!("{think}{call}")));
+        assert!(!accepts(&tool_off, &format!("{think}{text}")));
+
         // Parameters object omitting "type" gets "type": "object" injected.
         let untyped_spec = Spec {
             json: None,
@@ -909,7 +1012,7 @@ mod tests {
             choice: ToolChoice::Required,
             parallel: false,
         };
-        let untyped_lark = build_lark(ChatFormat::Inkling2, &untyped_spec, None).unwrap().unwrap();
+        let untyped_lark = build_lark(ChatFormat::Inkling2, &untyped_spec, None, true).unwrap().unwrap();
         assert!(accepts(
             &untyped_lark,
             "<|message_model|>ping<|content_invoke_tool_json|>{\"name\":\"ping\",\"args\":{\"x\":1}}<|end_message|>"

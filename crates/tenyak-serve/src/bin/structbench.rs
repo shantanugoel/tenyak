@@ -105,6 +105,7 @@ fn main() {
         fmt,
         &Spec { json: Some(schema), tools: Vec::new(), choice: ToolChoice::Auto, parallel: true },
         None,
+        false, // the prompts above have thinking off
     )
     .expect("grammar")
     .expect("a grammar");

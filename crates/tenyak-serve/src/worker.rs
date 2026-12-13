@@ -274,6 +274,29 @@ impl WorkerHandle {
         }
     }
 
+    /// A handle whose stand-in engine thread passes every submitted request to
+    /// the returned receiver and answers with an id: a test sees what
+    /// `Api::submit_chat` built (its grammar, its prompt) without an engine.
+    #[cfg(test)]
+    pub(crate) fn capturing() -> (Self, Receiver<GenerateRequest>) {
+        let (cmd, rx) = channel::<Command>();
+        let (seen_tx, seen) = channel();
+        // ends when the handle (the only sender of commands) is dropped
+        std::thread::spawn(move || {
+            let mut id = 0;
+            while let Ok(c) = rx.recv() {
+                if let Command::Submit { req, reply } = c {
+                    id += 1;
+                    let _ = seen_tx.send(*req);
+                    let _ = reply.send(Ok(id));
+                }
+            }
+        });
+        let mut handle = Self::dummy();
+        handle.cmd = cmd;
+        (handle, seen)
+    }
+
     /// Hand a request to the engine thread and wait for its id (with
     /// `n > 1` choices, its first choice's: [`WorkerHandle::cancel`] with
     /// it cancels them all).

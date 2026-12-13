@@ -54,8 +54,9 @@ impl Api {
     /// The grammar a chat request asks for (`response_format`, `tool_choice`,
     /// strict tools), compiled, or `None` when it asks for none.  Also
     /// records in `req.constrained_tools` the tools whose calls it
-    /// constrains, for reading their arguments back.
-    fn chat_grammar(&self, req: &mut ChatRequest) -> Result<Option<llguidance::Matcher>, String> {
+    /// constrains, for reading their arguments back.  `thinking`: the request
+    /// has thinking on ([`Thinking::opened`]); see [`build_lark`].
+    fn chat_grammar(&self, req: &mut ChatRequest, thinking: bool) -> Result<Option<llguidance::Matcher>, String> {
         let json = response_schema(&req.response_format)?;
         let choice = parse_tool_choice(&req.tool_choice)?;
         let tools = match (&choice, req.tools.as_deref()) {
@@ -81,7 +82,7 @@ impl Api {
             }
             ChatFormat::Inkling2 => None,
         };
-        let Some(lark) = build_lark(fmt, &spec, toks)? else {
+        let Some(lark) = build_lark(fmt, &spec, toks, thinking)? else {
             return Ok(None);
         };
         let m = self.grammars().compile(&lark).map_err(|e| format!("cannot constrain the output to this schema: {e}"))?;
@@ -140,7 +141,7 @@ impl Api {
         let thinking = parsed.thinking(&self.chat_defaults).map_err(bad)?;
         // a schema or tool_choice the grammar cannot express is refused
         // before the prompt is built
-        let grammar = self.chat_grammar(parsed).map_err(bad)?;
+        let grammar = self.chat_grammar(parsed, thinking.opened()).map_err(bad)?;
 
         // ---- messages, media, prompt ----------------------------------
         let thinking_opened =
@@ -1138,8 +1139,9 @@ pub struct Thinking {
 }
 
 impl Thinking {
-    /// Whether the generation prompt leaves a `<think>` block open, i.e. the
-    /// response starts in its reasoning.
+    /// Whether thinking is on (effort not off).  On Qwen4 the generation
+    /// prompt then leaves a `<think>` block open, i.e. the response starts in
+    /// its reasoning.
     pub fn opened(&self) -> bool {
         ChatEncoder::normalize_thinking_controls(self.enable_thinking, self.reasoning_effort)
             .map(|e| e != ReasoningEffort::Off)
@@ -1406,6 +1408,55 @@ mod tests {
         let (expanded, media) = api.expand_media(&prompt, vec![img], Vec::new()).unwrap();
         assert_eq!(media.len(), 1);
         assert_eq!(expanded.iter().filter(|&&t| t == img_tok).count(), 12);
+    }
+
+    /// `submit_chat` compiles an Inkling request's grammar for the request's thinking
+    /// switches (#97): with thinking off it admits no thinking message, because the
+    /// effort-0 prompt alone does not stop the model reasoning.
+    #[test]
+    fn inkling2_grammar_follows_the_requests_thinking_switches() {
+        use std::sync::Arc;
+        use crate::images::NoImageProcessor;
+        use crate::worker::WorkerHandle;
+        use tenyak_tokenizer::Tokenizer;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/inkling-2-mini");
+        if !dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let tok = Arc::new(Tokenizer::load(&dir).expect("inkling2 tokenizer"));
+        let (worker, seen) = WorkerHandle::capturing();
+        let api = Api::new(worker, tok.clone(), "test-model".into(), Arc::new(NoImageProcessor));
+        let thought = tok.encode("<|message_model|><|content_thinking|>hmm<|end_message|>");
+        let answer = tok.encode("<|message_model|><|content_text|>{\"a\": 1}<|end_message|>");
+        // the grammar `submit_chat` hands the engine for a schema request with these switches
+        let grammar = |switches: Value| {
+            let mut body = json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 64,
+                "response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {
+                    "type": "object", "properties": {"a": {"type": "integer"}},
+                    "required": ["a"], "additionalProperties": false}}}
+            });
+            body.as_object_mut().unwrap().extend(switches.as_object().unwrap().clone());
+            let mut req = chat(body);
+            api.submit_chat(&mut req, Instant::now()).unwrap_or_else(|_| panic!("submit_chat refused {switches}"));
+            seen.recv().unwrap().grammar.expect("a grammar")
+        };
+        let consumes = |mut m: llguidance::Matcher, ids: &[u32]| m.try_consume_tokens(ids).unwrap() == ids.len();
+        for (switches, thinking) in [
+            (json!({}), true),
+            (json!({"enable_thinking": true}), true),
+            (json!({"reasoning_effort": "low"}), true),
+            (json!({"reasoning_effort": "minimal"}), true),
+            (json!({"reasoning": {"effort": "high"}}), true),
+            (json!({"enable_thinking": false}), false),
+            (json!({"reasoning_effort": "none"}), false),
+            (json!({"chat_template_kwargs": {"reasoning_effort": "off"}}), false),
+        ] {
+            assert!(consumes(grammar(switches.clone()), &answer), "the JSON message alone: {switches}");
+            assert_eq!(consumes(grammar(switches.clone()), &thought), thinking, "a thinking message first: {switches}");
+        }
     }
 
     #[test]
