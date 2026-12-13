@@ -29,7 +29,7 @@ Stages
            bit-exact, attention on them bitwise equal to bf16 on the dequantised
            cache), qsaselcheck (the QSA indexer's three selects, legacy / multi-block /
            tile-max, byte-identical to a host transcription of the legacy kernel's tie rule,
-           3 negative controls), inkattncheck (Inkling's attn_res / cross-pass / message-gate-prep
+           and its decode scorer bit-identical to the legacy scorer, 5 negative controls), inkattncheck (Inkling's attn_res / cross-pass / message-gate-prep
            kernels bit-identical to their reference kernels, 4 negative controls), inkmoedcheck (Inkling's decode expert
            kernels k_moed_*: all four against f32 and float64 models, row invariance, negative controls) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
            TENYAK_KV_DTYPE fp8 and nvfp4, the tiny-Inkling GPU tests (cargo test --test
