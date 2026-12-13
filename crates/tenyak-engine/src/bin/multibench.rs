@@ -16,7 +16,13 @@
 //! Prompt files hold token ids, whitespace-separated.  `--save DIR` writes
 //! each request's output to `DIR/<n>.out`; `--cmp DIR` reports, per request,
 //! whether it is identical to the saved one.  The batch runs `--repeat` times
-//! (default 2) on one engine; pass 1 warms the weights from disk.
+//! (default 2) on one engine.  Pass 1 is cold: it warms the weights from disk.  Every later
+//! pass first waits for the steady-state barrier (every weight resident, the coded copy
+//! settled: `tenyak_engine::benchstate`), prints a `state` line, and fails (exit 2) if that
+//! state changes while it is timed.  A run whose weights can never become resident
+//! (`TENYAK_WARM=0`, or a pooled KV cache that leaves the warm budget too small) therefore
+//! fails at pass 2: `--repeat 1` times the cold pass alone.  The closing `decode tok/s:` line
+//! keeps the cold pass apart from the steady ones.
 //!
 //! Many sequences in a pooled KV cache (`--kv-cache-gb`):
 //!
@@ -34,6 +40,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use tenyak_engine::benchstate::{self, BenchState};
 use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
 
@@ -158,11 +165,23 @@ fn main() {
         }
     );
     let mut first: Option<Vec<Vec<u32>>> = None;
+    let mut decode_tps: Vec<f64> = Vec::new();
     for pass in 1..=repeat {
+        // pass 1 is the cold pass; every later one is timed in a steady state
+        let steady = pass >= 2;
+        if steady {
+            match benchstate::steady_barrier(sched.engine_mut()) {
+                Ok(s) => println!("  barrier: steady state after {s:.2} s"),
+                Err(e) => benchstate::fail(&format!(
+                    "multibench: pass {pass}: {e}; --repeat 1 times the cold pass only"
+                )),
+            }
+        }
         let (s0, a0) = sched.spec_stats();
         let r0 = sched.spec_rows();
         let c0 = sched.spec_counts();
         sched.engine_mut().reset_spec_timing();
+        let before = BenchState::read(sched.engine());
         let t0 = Instant::now();
         let ids: Vec<u64> = prompts
             .iter()
@@ -190,6 +209,7 @@ fn main() {
             }
         }
         let t_end = Instant::now();
+        let after = BenchState::read(sched.engine());
         let done = sched.take_finished();
         let outs: Vec<Vec<u32>> = ids
             .iter()
@@ -204,14 +224,22 @@ fn main() {
         let dec = (t_end - td).as_secs_f64();
         let (s1, a1) = sched.spec_stats();
         let r1 = sched.spec_rows();
+        let tps = emitted as f64 / dec.max(1e-9);
+        decode_tps.push(tps);
         println!(
             "pass {pass}: prefill+first tokens {:.1} ms; decode {emitted} tokens in {:.1} ms = {:.2} tok/s total over {steps} steps; spec steps {} drafts {} accepted {}",
             (td - t0).as_secs_f64() * 1e3,
             dec * 1e3,
-            emitted as f64 / dec.max(1e-9),
+            tps,
             s1 - s0,
             r1 - r0,
             a1 - a0,
+        );
+        println!(
+            "  state pass={pass} {} before: {} after: {}",
+            if steady { "steady" } else { "cold" },
+            before.kv(),
+            after.kv()
         );
         if sched.lookup_cfg().on {
             let c = sched.spec_counts();
@@ -257,7 +285,14 @@ fn main() {
             Some(f) if *f != outs => println!("  note: pass {pass} output differs from pass 1"),
             _ => {}
         }
+        // a steady pass starts settled and `all_resident` is sticky, so this should never fire
+        if steady {
+            if let Err(e) = benchstate::check_steady("multibench", pass, &[("timing", &before, &after)]) {
+                benchstate::fail(&e);
+            }
+        }
     }
+    println!("{}", benchstate::decode_summary(&decode_tps));
     let dropped = sched.engine().store().ngram_prefetch_dropped();
     if dropped > 0 {
         println!("n-gram readahead hints dropped: {dropped}");

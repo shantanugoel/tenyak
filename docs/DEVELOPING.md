@@ -93,8 +93,15 @@ inherit (`ln -sfn <main checkout>/models models`, same for `tmp`), and never
 * On top of that the coded decode copy of the dense weights (`TENYAK_CODED`,
   default on) is **2.80 GiB** on both checkpoints, taken out of the expert warm
   budget and allocated once after the first forward when the weights are
-  resident; `memplan` counts it (`TENYAK_CODED=0` drops it). A benchmark that
-  times decode calls `Engine::wait_coded()` first (`ctxbench` does).
+  resident; `memplan` counts it (`TENYAK_CODED=0` drops it). `multibench` and
+  `ctxbench` time every pass after the first behind a **steady-state barrier**
+  (all weights resident, no warmer, `Engine::wait_coded()`:
+  `benchstate::steady_barrier`), print a `state` line per pass (resident, coded
+  phase and matrices, graphs; pass 1 says `cold`, later passes `steady`) and
+  exit 2 if that state changes while they time. A run whose weights can never
+  become resident (`TENYAK_WARM=0`, or a pooled KV cache that leaves the warm
+  budget too small) therefore fails at pass 2: `--repeat 1` times the cold pass
+  alone. Inkling has no coded copy yet (#69): its phase reads `none`.
 * **Two processes cannot both load the BF16 checkpoint**, and any timing taken
   while another process is on the GPU is worthless.
 
@@ -173,7 +180,8 @@ environment.
 * There is no passwordless sudo, so no `/proc/sys/vm/drop_caches`
   (`tools/coldcache` evicts with `posix_fadvise` instead).
 * A decode profile taken while the background warmer runs is **eager** (no CUDA
-  graphs): use `ctxbench --warm-first`, or read pass 2.
+  graphs): use `ctxbench --warm-first` (it runs the barrier before pass 1), or
+  read pass 2 or later.
 
 ## Verify
 
@@ -387,7 +395,8 @@ Method and headline numbers: [`bench/README.md`](bench/README.md).
   host returns long before the GPU finishes, which is how a 73 s prefill looks
   like 4 s. `TENYAK_GPUPROF=1` syncs at stage boundaries and reports real GPU
   time; use it for attribution, never for headline numbers. Read **pass 2** of
-  a `--repeat 2` run (pass 1 includes the cold load).
+  a `--repeat 2` run (pass 1 includes the cold load; pass 2 starts behind the
+  steady-state barrier).
 * **PDL.** Decode kernels use programmatic dependent launch, so short kernels
   hide under the next GEMV's prefetch: a stage profile with PDL on blames the
   wrong kernels, and deleting a small kernel often gains nothing. Judge a
