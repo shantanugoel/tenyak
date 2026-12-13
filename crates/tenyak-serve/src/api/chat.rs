@@ -1412,7 +1412,9 @@ mod tests {
 
     /// `submit_chat` compiles an Inkling request's grammar for the request's thinking
     /// switches (#97): with thinking off it admits no thinking message, because the
-    /// effort-0 prompt alone does not stop the model reasoning.
+    /// effort-0 prompt alone does not stop the model reasoning.  A missing tokenizer
+    /// fails the test (#87): a `--lib` test that cannot find its fixture must not
+    /// return early.
     #[test]
     fn inkling2_grammar_follows_the_requests_thinking_switches() {
         use std::sync::Arc;
@@ -1421,9 +1423,11 @@ mod tests {
         use tenyak_tokenizer::Tokenizer;
 
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/inkling-2-mini");
-        if !dir.join("tokenizer.json").exists() {
-            return;
-        }
+        assert!(
+            dir.join("tokenizer.json").exists(),
+            "missing fixture {}/tokenizer.json: see docs/DEVELOPING.md (\"Where data lives\")",
+            dir.display()
+        );
         let tok = Arc::new(Tokenizer::load(&dir).expect("inkling2 tokenizer"));
         let (worker, seen) = WorkerHandle::capturing();
         let api = Api::new(worker, tok.clone(), "test-model".into(), Arc::new(NoImageProcessor));
