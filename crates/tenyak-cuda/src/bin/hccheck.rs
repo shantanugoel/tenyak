@@ -361,8 +361,8 @@ mod small_coded {
         let (dn, dk, dks) = coded::plan_hc_down(H, HC, LOWR).ok_or("plan_hc_down refused the HC shape")?;
         let (un, uk, uks) = coded::plan_hc_up(H, HC, LOWR).ok_or("plan_hc_up refused the HC shape")?;
         let items = vec![
-            PackItem { key: 1, w: down.as_ptr(), n: dn, k: dk, ks: dks },
-            PackItem { key: 2, w: up.as_ptr(), n: un, k: uk, ks: uks },
+            PackItem { key: 1, w: down.as_ptr(), n: dn, k: dk, ks: dks, raw_pct: coded::HC_RAW_BLOCK_PCT },
+            PackItem { key: 2, w: up.as_ptr(), n: un, k: uk, ks: uks, raw_pct: coded::HC_RAW_BLOCK_PCT },
         ];
         let mut p = CodedPacker::start_with(items, zero_trailer, PackRule::Any)?;
         p.wait()?;

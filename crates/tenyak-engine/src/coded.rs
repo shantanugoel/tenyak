@@ -226,6 +226,9 @@ struct PlanItem {
     k: usize,
     ks: i32,
     plain_decode: bool,
+    /// raw blocks (percent) the packer's speed rule admits for this matrix: the dense GEMM's
+    /// [`coded::MAX_RAW_BLOCK_PCT`], or [`coded::HC_RAW_BLOCK_PCT`] for a hyper-connection one
+    raw_pct: u64,
 }
 
 /// Where a label's rows sit in a packed item: rows `row0 .. row0 + n` of `plan[item]`.
@@ -297,7 +300,7 @@ fn plan_entries(entries: Vec<(CodedLabel, Entry)>, force: bool) -> (Vec<PlanItem
             Slot::Store(label, id, n, k) => {
                 if let Some(ks) = coded::plan_ks(n, k, force) {
                     views.push(LabelView { key: label.key, item: items.len(), row0: 0, n });
-                    items.push(PlanItem { key: label.key, src: ItemSrc::Store(id), n, k, ks, plain_decode: label.plain_decode });
+                    items.push(PlanItem { key: label.key, src: ItemSrc::Store(id), n, k, ks, plain_decode: label.plain_decode, raw_pct: coded::MAX_RAW_BLOCK_PCT });
                 }
             }
             Slot::Group(g) => plan_group(&groups[g], force, &mut items, &mut views),
@@ -340,7 +343,15 @@ fn plan_group(g: &Group, force: bool, items: &mut Vec<PlanItem>, views: &mut Vec
     }
     let src = ItemSrc::Ptr((g.ptr as *const u8).wrapping_add(off) as *const c_void);
     let item = items.len();
-    items.push(PlanItem { key: kept[0].label.key, src, n: hi - lo, k, ks, plain_decode: kept.iter().any(|m| m.label.plain_decode) });
+    items.push(PlanItem {
+        key: kept[0].label.key,
+        src,
+        n: hi - lo,
+        k,
+        ks,
+        plain_decode: kept.iter().any(|m| m.label.plain_decode),
+        raw_pct: coded::MAX_RAW_BLOCK_PCT,
+    });
     for m in kept {
         views.push(LabelView { key: m.label.key, item, row0: m.row_offset - lo, n: m.n });
     }
@@ -486,7 +497,15 @@ impl CodedState {
             };
             if let Some((n, k, ks)) = packed {
                 self.views.push(LabelView { key: id, item: self.plan.len() + self.hc_plan.len(), row0: 0, n });
-                self.hc_plan.push(PlanItem { key: id, src: ItemSrc::Store(id), n, k, ks, plain_decode: !mtp });
+                self.hc_plan.push(PlanItem {
+                    key: id,
+                    src: ItemSrc::Store(id),
+                    n,
+                    k,
+                    ks,
+                    plain_decode: !mtp,
+                    raw_pct: coded::HC_RAW_BLOCK_PCT,
+                });
             }
         }
         if matches!(self.phase, Phase::Off) && !self.hc_plan.is_empty() {
@@ -505,12 +524,13 @@ impl CodedState {
     }
 
     fn slab<'a>(items: impl Iterator<Item = &'a PlanItem>) -> usize {
-        let shapes: Vec<(usize, usize, i32)> = items.map(|p| (p.n, p.k, p.ks)).collect();
-        if shapes.is_empty() {
-            0
-        } else {
-            coded::slab_bytes(&shapes)
+        let items: Vec<&PlanItem> = items.collect();
+        if items.is_empty() {
+            return 0;
         }
+        let shapes: Vec<(usize, usize, i32)> = items.iter().map(|p| (p.n, p.k, p.ks)).collect();
+        let pcts: Vec<u64> = items.iter().map(|p| p.raw_pct).collect();
+        coded::slab_bytes_with(&shapes, &pcts)
     }
 
     /// Whether the hyper-connection matrices are still in the plan.
@@ -711,7 +731,7 @@ impl CodedState {
                 ItemSrc::Store(id) => store.device_ptr(id)? as *const c_void,
                 ItemSrc::Ptr(ptr) => ptr,
             };
-            items.push(PackItem { key: p.key, w, n: p.n, k: p.k, ks: p.ks });
+            items.push(PackItem { key: p.key, w, n: p.n, k: p.k, ks: p.ks, raw_pct: p.raw_pct });
         }
         let t0 = Instant::now();
         self.started = Some(t0);
@@ -875,13 +895,13 @@ mod tests {
         let ptr = 0x1000_0000;
         // k = 4096 qualifies today: the whole matrix and its two 1,024-row halves are KS 2 with 2 blocks a slice
         let (items, views) = plan_entries(vec![(lab(1), buf(ptr, 2048, 4096, 0)), (lab(2), buf(ptr, 1024, 4096, 0)), (lab(3), buf(ptr, 1024, 4096, 1024))], false);
-        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(1, 0, 0, 2048), view(2, 0, 0, 1024), view(3, 0, 1024, 1024)]);
         let shapes: Vec<_> = items.iter().map(|i| (i.n, i.k, i.ks)).collect();
         assert_eq!(coded::slab_bytes(&shapes), coded::slab_bytes(&[(2048, 4096, 2)]), "the slab holds one matrix, not three");
         // only the halves, at offsets 512 and 1536: the item starts at the hull's first row
         let (items, views) = plan_entries(vec![(lab(2), buf(ptr, 1024, 4096, 512)), (lab(3), buf(ptr, 1024, 4096, 1536))], false);
-        assert_eq!(items, vec![PlanItem { key: 2, src: at(ptr, 512 * 4096 * 2), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(items, vec![PlanItem { key: 2, src: at(ptr, 512 * 4096 * 2), n: 2048, k: 4096, ks: 2, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(2, 0, 0, 1024), view(3, 0, 1024, 1024)]);
         // another buffer, or another K, is another matrix
         let (items, _) = plan_entries(vec![(lab(1), buf(ptr, 2048, 4096, 0)), (lab(2), buf(ptr + 0x100, 2048, 4096, 0)), (lab(3), buf(ptr, 2048, 2048, 0))], false);
@@ -934,7 +954,7 @@ mod tests {
         let ptr = 0x3000_0000;
         // hull 4096 rows: KS 1; the 2048-row halves are KS 2
         let (items, views) = plan_entries(vec![(lab(1), buf(ptr, 4096, 2048, 0)), (lab(2), buf(ptr, 2048, 2048, 0)), (lab(3), buf(ptr, 2048, 2048, 2048))], false);
-        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 4096, k: 2048, ks: 1, plain_decode: true }]);
+        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 4096, k: 2048, ks: 1, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(1, 0, 0, 4096)]);
         // the halves alone: the hull is KS 1, nobody reads it as KS 1: nothing is planned
         let (items, views) = plan_entries(vec![(lab(2), buf(ptr, 2048, 2048, 0)), (lab(3), buf(ptr, 2048, 2048, 2048))], false);
@@ -942,14 +962,14 @@ mod tests {
         // a KS 2 member outside the rows of the KS 1 survivor is dropped with its rows: the item starts at the survivor's
         // first row, and its key and plain-decode flag are the survivor's
         let (items, views) = plan_entries(vec![(lab(7), buf(ptr, 1024, 4096, 0)), (mtp(8), buf(ptr, 4096, 4096, 1024))], false);
-        assert_eq!(items, vec![PlanItem { key: 8, src: at(ptr, 1024 * 4096 * 2), n: 4096, k: 4096, ks: 1, plain_decode: false }]);
+        assert_eq!(items, vec![PlanItem { key: 8, src: at(ptr, 1024 * 4096 * 2), n: 4096, k: 4096, ks: 1, plain_decode: false, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(8, 0, 0, 4096)]);
         // a member the rules refuse (an empty slice, rows past usize) neither packs nor poisons the group
         let (items, views) = plan_entries(
             vec![(lab(1), buf(ptr, 0, 4096, 0)), (lab(2), buf(ptr, 1024, 4096, usize::MAX)), (lab(3), buf(ptr, 2048, 4096, 0)), (lab(4), buf(ptr, 16, 4096, 8192))],
             false,
         );
-        assert_eq!(items, vec![PlanItem { key: 3, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(items, vec![PlanItem { key: 3, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(3, 0, 0, 2048)]);
     }
 

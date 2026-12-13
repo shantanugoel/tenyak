@@ -118,7 +118,7 @@ struct Packed {
 }
 
 fn pack(w: *const c_void, n: usize, k: usize, ks: i32, zero_trailer: bool) -> Result<Packed, String> {
-    let item = PackItem { key: 7, w, n, k, ks };
+    let item = PackItem { key: 7, w, n, k, ks, raw_pct: coded::MAX_RAW_BLOCK_PCT };
     let mut p = CodedPacker::start_with(vec![item], zero_trailer, PackRule::Any)?;
     p.wait()?;
     Ok(Packed { set: p.into_set(), key: 7 })
