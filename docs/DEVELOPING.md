@@ -402,6 +402,11 @@ tensor-core QSA ≥ 64); `--t` ≤ 512. `forwardcheck` does not reach the
 tensor-core QSA path (its prompts are under 64 rows): the `TENYAK_QSA_*SELFCHECK`
 variables (`docs/CONFIG.md`) validate it.
 
+A change that touches the prefix-store fingerprint (`src/fingerprint.rs`, the
+runners' `prefix_fingerprint`) must leave `tests/gpu_prefix_fingerprint.rs`
+passing unchanged: re-recording its digests invalidates every user's NVMe
+store, so that is a behaviour change in a PR of its own.
+
 **Speculative decoding must stay bit-identical to plain decoding.** Every
 kernel on the verify path must compute row i of a T-row forward as a one-row
 forward would, or a near-tie flips. The window is `ROW_INVARIANT_MAX_T` = 16

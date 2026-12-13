@@ -7,6 +7,7 @@ pub mod coded;
 pub mod dflash;
 pub mod drafter;
 pub mod dspark;
+pub(crate) mod fingerprint;
 pub mod foldcache;
 pub mod forward;
 pub mod mtp;
