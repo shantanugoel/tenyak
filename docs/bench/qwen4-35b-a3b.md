@@ -300,11 +300,12 @@ three streaming slots kept decoding through the long prefill, a short chat corre
 run that the watchdog stopped while the weights were still warming): 18.3 planned against 9.73, 13.1 against 5.08, 17.7
 against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailable` takes.
 
-**#71's hyper-connection copy adds about 0.66 GiB to these plans**, and the engine drops it first and alone when the
-plan headroom with it would fall under 16.7 GiB (the 8 GiB floor plus that 8.0–8.7 GiB gap), so the recommended rows
-keep it and the 3.9-headroom rows lose it. The 1 GiB of slack the engine allows for what still falls after the pack
-starts is provisional: the one run here that recorded both ends dropped 0.43 GiB (FP8 bf16 704k: warm 10.16 → min
-9.73). None of these rows has been re-run with the coded hyper-connection weights yet.
+**#71's hyper-connection copy adds about 0.66 GiB to these plans** (every run above used the DFlash2 drafter, so
+there is no MTP head), and the engine drops it first and alone when the plan headroom with it would fall under
+16.7 GiB (the 8 GiB floor plus that 8.0–8.7 GiB gap), with the dense copy untouched: the four recommended rows sit
+at 17.7–31.1 and keep it, the 3.9-headroom rows lose it. The 1 GiB of slack the engine allows for what still falls
+after the pack starts is provisional: the one run here that recorded both ends dropped 0.43 GiB (FP8 bf16 704k:
+warm 10.16 → min 9.73). None of these rows has been re-run with the coded hyper-connection weights yet.
 
 `memplan` plans Qwen4 arithmetically and touches no GPU (no allocation, no CUDA context, no `tenyak-hold` import), so it is
 safe next to a server or a holder. `tenyak-serve` (`Engine`) checks the same plan before it allocates anything or starts
