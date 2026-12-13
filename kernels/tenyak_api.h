@@ -219,9 +219,6 @@ int ty_inkling_rel_logits_pos(const void *r, const void *proj, const int *positi
                               int T, int nq, int d_rel, int rel_extent, void *stream);
 int ty_inkling_bf16_to_f32(const void *src, float *dst, size_t n, void *stream);
 int ty_inkling_add_bf16_to_f32(const void *src, float *dst, size_t n, void *stream);
-int ty_inkling_sconv_rollback(const float *pre_state_f32, const void *hist_in_bf16,
-                              float *state_out_f32, int c, int row_off, int committed,
-                              int state_len, void *stream);
 int ty_inkling_sconv_snapshot_batched(const void *descs, int n_convs, int slot, void *snap_out,
                                       int max_c, int state_len, void *stream);
 int ty_inkling_sconv_rollback_batched(const void *descs, int n_convs, int slot,
