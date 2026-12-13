@@ -35,8 +35,8 @@ The context rows are the largest multiple of 64k per slot that ran on the real m
 were measured earlier, at the preset contexts below (FP8 512k, BF16 128k, Inkling 384k), and not re-measured at these maxima.
 
 The best drafter is DFlash2 for Qwen4 and the built-in DSpark MTP head for
-Inkling. On code, Qwen4 FP8 reaches 72 tok/s with its own MTP head and 91
-tok/s with the FP8 DFlash2 drafter.
+Inkling. On code (pre-#60, before coded dense weights), Qwen4 FP8 reaches 72
+tok/s with its own MTP head and 91 tok/s with the FP8 DFlash2 drafter.
 
 Speculative decoding is exact: every decoding request's output is
 token-for-token identical to plain decoding, at any number of concurrent
