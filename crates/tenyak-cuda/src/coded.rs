@@ -75,9 +75,10 @@ pub const MAX_ESC_PER_MILLE: u64 = 1;
 /// raw blocks coded runs at 0.767x of raw, at 4.4 % 0.85x, at 20.5 % 1.19x.
 pub const MAX_RAW_BLOCK_PCT: u64 = 1;
 /// The share the hyper-connection down / up matrices (#71) are held to instead: their coded kernels
-/// decode a whole 1,024-weight block per token, and `hccheck --bench` on the real matrices measured
-/// them at 0.85x of raw with 3 % raw blocks (0.90x with 5.4 %), still a win where the dense GEMM's
-/// 1 % rule would leave 42 of 168 matrices raw.
+/// decode a whole 1,024-weight block per token, and `hccheck --small-coded --bench` on the real
+/// matrices measured the pair at 0.83x of raw on the typical ones and 0.88x on the worst (3 % / 5.4 %
+/// raw blocks) at T = 1, still a win where the dense GEMM's 1 % rule would leave 42 of 168 matrices
+/// raw.
 pub const HC_RAW_BLOCK_PCT: u64 = 4;
 const ALIGN: usize = 2 << 20;
 
@@ -245,7 +246,7 @@ struct ItemLayout {
 
 /// Where every coded matrix lives in the one slab: each `cw` on a 2 MiB boundary (the rule
 /// `ModelStore` measured an 8 % decode loss for), the raw tables after them, sized for the most
-/// raw blocks the packer rule admits (1 %).
+/// raw blocks the packer rule admits for that matrix ([`MAX_RAW_BLOCK_PCT`] or [`HC_RAW_BLOCK_PCT`]).
 #[derive(Debug, Clone)]
 pub struct SlabLayout {
     items: Vec<ItemLayout>,
@@ -286,6 +287,7 @@ pub fn slab_bytes(shapes: &[(usize, usize, i32)]) -> usize {
 
 /// [`slab_bytes`] with the raw-block share (percent) each matrix is held to.
 pub fn slab_bytes_with(shapes: &[(usize, usize, i32)], raw_pcts: &[u64]) -> usize {
+    assert_eq!(shapes.len(), raw_pcts.len(), "one raw-block share per matrix");
     let divs: Vec<usize> = raw_pcts.iter().map(|p| (100 / p.max(&1)) as usize).collect();
     SlabLayout::with_reserve(shapes, &divs).bytes
 }
@@ -295,7 +297,9 @@ pub fn slab_bytes_with(shapes: &[(usize, usize, i32)], raw_pcts: &[u64]) -> usiz
 /// Which matrices the packer keeps coded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PackRule {
-    /// The speed rule: at most 0.1 % escapes and 1 % raw blocks, else the matrix stays raw.
+    /// The speed rule: at most 0.1 % escapes and the item's own share of raw blocks
+    /// ([`MAX_RAW_BLOCK_PCT`] for a decode GEMM's matrix, [`HC_RAW_BLOCK_PCT`] for a hyper-connection
+    /// one), else the matrix stays raw.
     Speed,
     /// Keep every matrix that fits its raw-table reserve (tests that must exercise raw blocks).
     Any,
