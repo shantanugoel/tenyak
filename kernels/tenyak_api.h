@@ -118,8 +118,16 @@ int ty_gdn_recurrent(const void *q_raw, const void *k_raw, const void *v_raw, co
 
 /* ---- tenyak_hc.cu ---- */
 int ty_hc_small_ok(int T, int h, int hc, int lowr);
+/* the shapes the coded down / up kernels of ty_hc_fused_small handle (on top of ty_hc_small_ok) */
+int ty_hc_small_coded_ok(int h, int hc, int lowr);
+/* cdown_* / cup_*: the coded copy (tenyak_coded_fmt.h, KS = 1) of w_down [lowr, hc*h] and of w_up
+ * [hc*h, lowr] viewed as [hc*h/4, 1024] (cw, rawtab, exponent base 0..120, blocks per row), or cw ==
+ * NULL for the raw matrix; the outputs are bit-identical either way.  Returns -1 for a call it does
+ * not handle (also coded arguments that do not fit ty_hc_small_coded_ok). */
 int ty_hc_fused_small(const void *x, const void *w_norm, const void *w_down, const void *w_up,
-                      const void *w_inj, void *low, void *mixed, void *inj, float *inv,
+                      const void *w_inj, const void *cdown_cw, const void *cdown_rawtab,
+                      int cdown_base, int cdown_nblk, const void *cup_cw, const void *cup_rawtab,
+                      int cup_base, int cup_nblk, void *low, void *mixed, void *inj, float *inv,
                       int inv_ready, int T, int h, int hc, int lowr, float eps, void *stream);
 int ty_hc_stats(const void *x, float *inv, int rows, int h, int hc, float eps, void *stream);
 int ty_hc_post_stats(const void *hyper, const void *block_out, const void *inj, void *out,

@@ -11,6 +11,10 @@
 //! `inj` is only produced for the per-block hyper-connections; the final
 //! `hyper_connection_mixer` has no `block_inject_weight`.
 //!
+//! For `T <= 16` (decode, MTP / DFlash2 verify) the mix runs as two weight-streaming kernels
+//! ([`small`]); they read `down` and `up` from the lossless coded copy (#71,
+//! [`crate::coded::CodedState::hc`]) once it is packed, which is the same bits from 0.758x the
+//! bytes.
 //! For `T >= TENYAK_HC_FUSED_MIN_T` (default 512) the whole mix runs as two
 //! fused kernels (`kernels/tenyak_hc.cu`) that never materialise `normed` or
 //! `mix_w`; they take the per-stream inverse RMS of `hidden`, which
@@ -21,6 +25,7 @@
 use std::os::raw::c_void;
 use std::sync::OnceLock;
 
+use tenyak_cuda::coded::CodedMat;
 use tenyak_cuda::{ops, Lt, Stream};
 use tenyak_model::ModelStore;
 
@@ -73,13 +78,19 @@ pub fn post(
     Ok(want)
 }
 
+/// The coded copies of a hyper-connection's `down` and `up` matrices (`None`: not packed, rejected,
+/// or coding is off), as [`crate::coded::CodedState::hc`] returns them.
+pub type HcCoded<'a> = (Option<&'a CodedMat>, Option<&'a CodedMat>);
+
 /// The hyper-connection mix.  `inv` is fp32 `[t, hc_count]` scratch; when
-/// `inv_ready` it already holds the stats of `hidden` (from [`post`]).
+/// `inv_ready` it already holds the stats of `hidden` (from [`post`]).  `coded` is read by the
+/// decode-sized kernels only; every other path reads the raw matrices.
 pub fn hyper_connection(
     lt: &Lt,
     s: &Stream,
     store: &ModelStore,
     hc: &HcWeights,
+    coded: HcCoded<'_>,
     hidden: *const c_void,
     normed: *mut c_void,
     lowrank: *mut c_void,
@@ -105,7 +116,7 @@ pub fn hyper_connection(
         };
         return ops::hc_fused_small(
             s, hidden, w_norm as *const c_void, w_down as *const c_void, w_up as *const c_void,
-            w_inj, lowrank, mixed, inj, inv, inv_ready, t, h, hc_count, low, eps,
+            w_inj, coded.0, coded.1, lowrank, mixed, inj, inv, inv_ready, t, h, hc_count, low, eps,
         )
         .map_err(|e| format!("hc small: {e}"));
     }

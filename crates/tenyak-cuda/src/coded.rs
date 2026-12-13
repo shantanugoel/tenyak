@@ -106,6 +106,21 @@ pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
     Some(ks)
 }
 
+/// `(n, k, ks)` to pack the hyper-connection down weight `[lowr, hc*h]` for the decode HC kernels
+/// (#71), `None` when `ty_hc_small_coded_ok` refuses the shape (so not even `TENYAK_CODED=force`
+/// packs a copy nothing would read).  `KS = 1`: those kernels walk the chunks in their own order,
+/// which a lossless random-access layout serves whatever it is.
+pub fn plan_hc_down(h: usize, hc: usize, lowr: usize) -> Option<(usize, usize, i32)> {
+    crate::ops::hc_small_coded_ok(h, hc, lowr).then_some((lowr, hc * h, 1))
+}
+
+/// `(n, k, ks)` to pack the hyper-connection up weight `[hc*h, lowr]` as the matrix
+/// `[hc*h*lowr/1024, 1024]` it is when read flat (one 1,024-weight block = four consecutive columns
+/// of one stream, which is what the coded up kernel's lanes read), `None` as [`plan_hc_down`].
+pub fn plan_hc_up(h: usize, hc: usize, lowr: usize) -> Option<(usize, usize, i32)> {
+    crate::ops::hc_small_coded_ok(h, hc, lowr).then_some((hc * h * lowr / 1024, 1024, 1))
+}
+
 /// Blocks per (row, K slice) for a `k`-column matrix split `ks` ways.
 pub fn nblk_for(k: usize, ks: usize) -> usize {
     let chunks = k / 8;

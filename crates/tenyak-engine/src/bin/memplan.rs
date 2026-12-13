@@ -389,23 +389,27 @@ fn main() {
     );
 
     // weights, if the store can be opened (all shards present)
-    let (weight_bytes, ngram_bytes, ngram_row_bytes, coded_bytes) =
+    let (weight_bytes, ngram_bytes, ngram_row_bytes, coded_dense_bytes, coded_bytes) =
         // no holder import: that would open a CUDA IPC handle, and a plan needs only the index
         match ModelStore::open_index(model_dir, tenyak_model::StoreOptions { include_mtp: mtp_wanted }) {
             Ok(s) => {
                 let row = s.ngram.as_ref().map(|t| t.row_bytes);
                 let (warmable, ngram) = (s.warmable_bytes(), s.ngram_bytes());
-                // the coded copy of the decode weights (#60) is a second resident slab, planned from shapes
+                // the coded copy of the decode weights (#60, with the hyper-connection matrices of #71) is a
+                // second resident slab, planned from shapes: with and without the HC part
                 let store = std::sync::Arc::new(s);
-                let coded = match tenyak_engine::weights::Weights::resolve(store.clone(), tc) {
-                    Ok(w) => tenyak_engine::coded::CodedState::new(&w, &store, tenyak_engine::coded::coded_mode()).planned_bytes() as u64,
-                    Err(_) => 0,
+                let (dense, both) = match tenyak_engine::weights::Weights::resolve(store.clone(), tc) {
+                    Ok(w) => {
+                        let c = tenyak_engine::coded::CodedState::new(&w, &store, tc, tenyak_engine::coded::coded_mode());
+                        (c.planned_bytes_dense() as u64, c.planned_bytes() as u64)
+                    }
+                    Err(_) => (0, 0),
                 };
-                (warmable, ngram, row, coded)
+                (warmable, ngram, row, dense, both)
             }
             Err(e) => {
                 println!("(weights not fully present: {e})");
-                (0, 0, None, 0)
+                (0, 0, None, 0, 0)
             }
         };
     let weight_raw_bytes = weight_bytes;
@@ -415,7 +419,7 @@ fn main() {
         println!(
             "weights: {:.1} GiB resident (experts + dense{}), n-gram table {:.1} GiB streamed, total params {:.2}B",
             gib(weight_bytes),
-            if coded_bytes > 0 { format!(", of which {:.2} GiB the coded decode copy, TENYAK_CODED=0 to drop it", gib(coded_bytes)) } else { String::new() },
+            if coded_bytes > 0 { format!(", of which {:.2} GiB the coded decode copy ({:.2} GiB of it the hyper-connection part), TENYAK_CODED=0 to drop it", gib(coded_bytes), gib(coded_bytes.saturating_sub(coded_dense_bytes))) } else { String::new() },
             gib(ngram_bytes),
             (weight_raw_bytes + ngram_bytes) as f64 / 2.0 / 1e9
         );
@@ -513,28 +517,38 @@ fn main() {
     .expect("state plan");
     let state = plan.state;
     let ws_bytes = plan.ws;
-    // The engine decides the coded slab's fit from this very rule (`Qwen4Runner::build`): it stays
-    // off when it would cut the warm budget below the weights (the 8 GiB margin is the warmer's).
-    let (weight_bytes, coded_bytes) = match tenyak_engine::coded::headroom_verdict(
+    // The engine decides the coded slab's fit from this very rule (`Qwen4Runner::build`): the
+    // hyper-connection part goes first and alone, then the dense copy.  Neither stays when it would cut the
+    // warm budget below the weights (the 8 GiB margin is the warmer's).
+    let fit = tenyak_engine::coded::fit_verdict(
         total_mem,
         state.device_bytes() as u64 + ws_bytes + (8u64 << 30),
         weight_raw_bytes,
         0,
+        coded_dense_bytes,
         coded_bytes,
         None,
-    ) {
-        Some(why) => {
+    );
+    let (weight_bytes, coded_bytes) = match fit {
+        tenyak_engine::coded::CodedFit { dense: Some(why), .. } => {
             println!("coded decode copy: OFF at this configuration, so not counted below: {why}");
             (weight_raw_bytes, 0)
         }
-        None => (weight_bytes, coded_bytes),
+        tenyak_engine::coded::CodedFit { hc: Some(why), .. } => {
+            println!("coded decode copy: the hyper-connection part is OFF at this configuration (the dense copy stays on), so it is not counted below: {why}");
+            (weight_raw_bytes + coded_dense_bytes, coded_dense_bytes)
+        }
+        _ => (weight_bytes, coded_bytes),
     };
     if coded_bytes > 0 {
         println!(
             "coded decode copy: {:.2} GiB resident, counted above (each tenyak-hold client pays its own slab; \
-             the engine also turns it off at start-up when MemAvailable would drop under the {:.0} GiB margin)",
+             the engine also turns it off at start-up when MemAvailable would drop under the {:.0} GiB margin, \
+             its hyper-connection part ({:.2} GiB) under {:.0} GiB)",
             gib(coded_bytes),
-            gib(tenyak_engine::memguard::MARGIN)
+            gib(tenyak_engine::memguard::MARGIN),
+            gib(coded_bytes.saturating_sub(coded_dense_bytes)),
+            gib(tenyak_engine::coded::HC_MARGIN)
         );
     }
     let (fixed, per_token) = state.per_slot_bytes();
@@ -582,6 +596,24 @@ fn main() {
     // 0.0 GiB", which is indistinguishable from exactly fitting.  Report the
     // overage instead: a planner reading this must be able to see that a
     // configuration does not fit.
+    // The hyper-connection part of the coded copy (#71) is held to the presets' floor of 8 GiB real
+    // `MemAvailable`; this plan's headroom overstates the real minimum by `PLAN_GAP` (8.0-8.7 GiB on
+    // the nine Qwen4 configs that ran), so the engine's late check turns HC off below floor + gap.  The
+    // dense copy stays: that is the engine's two-stage rule (`CodedState::fit`, `late_verdict`).
+    let hc_bytes = coded_bytes.saturating_sub(coded_dense_bytes);
+    let hc_floor_plan = (tenyak_engine::coded::HC_FLOOR + tenyak_engine::coded::PLAN_GAP) as i128;
+    let hc_short = hc_bytes > 0 && (total_mem as i128 - used as i128) < hc_floor_plan;
+    let (used, coded_bytes) = if hc_short { (used - hc_bytes, coded_dense_bytes) } else { (used, coded_bytes) };
+    if hc_short {
+        println!(
+            "coded decode copy: the hyper-connection part ({:.2} GiB) is OFF at this configuration (the dense copy stays on): \
+             the plan headroom with it would be under {:.1} GiB, the {:.0} GiB floor plus the {:.1} GiB by which this plan overstates the real minimum",
+            gib(hc_bytes),
+            hc_floor_plan as f64 / (1024.0 * 1024.0 * 1024.0),
+            gib(tenyak_engine::coded::HC_FLOOR),
+            gib(tenyak_engine::coded::PLAN_GAP)
+        );
+    }
     let headroom = total_mem as i128 - used as i128;
     let memguard_margin = tenyak_engine::memguard::MARGIN;
     println!("--- what the engine allocates that memplan used to omit ---");

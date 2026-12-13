@@ -1522,7 +1522,7 @@ impl Qwen4Runner {
 
             rt.gmark(Stage::Other);
             hyper_connection(
-                &rt.lt, &rt.stream, &rt.store, &lw.attn_hc,
+                &rt.lt, &rt.stream, &rt.store, &lw.attn_hc, self.coded.hc(&lw.attn_hc),
                 self.ws.hidden.as_ptr() as *const c_void,
                 self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
                 self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
@@ -1578,7 +1578,7 @@ impl Qwen4Runner {
 
             rt.gmark(Stage::Other);
             hyper_connection(
-                &rt.lt, &rt.stream, &rt.store, &lw.mlp_hc,
+                &rt.lt, &rt.stream, &rt.store, &lw.mlp_hc, self.coded.hc(&lw.mlp_hc),
                 self.ws.hidden.as_ptr() as *const c_void,
                 self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
                 self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
@@ -1629,7 +1629,7 @@ impl Qwen4Runner {
 
         // ---- final mixer + head ----------------------------------------
         hyper_connection(
-            &rt.lt, &rt.stream, &rt.store, &self.w.final_hc,
+            &rt.lt, &rt.stream, &rt.store, &self.w.final_hc, self.coded.hc(&self.w.final_hc),
             self.ws.hidden.as_ptr() as *const c_void,
             self.ws.normed.as_ptr(), self.ws.lowrank.as_ptr(), self.ws.mix_w.as_ptr(),
             self.ws.mixed.as_ptr(), self.ws.inj.as_ptr(),
