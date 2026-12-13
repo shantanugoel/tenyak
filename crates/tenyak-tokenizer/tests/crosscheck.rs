@@ -379,6 +379,7 @@ fn inkling2_loads_from_tokenizer_json_without_tiktoken() {
     let Some(tk_tok) = load_inkling_tokenizer() else { return };
     let src = inkling_model_dir();
     if !src.join("tokenizer.json").exists() {
+        eprintln!("skipping: no vocabulary at {} (no tokenizer.json)", src.display());
         return;
     }
 
