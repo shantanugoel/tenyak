@@ -61,7 +61,7 @@ Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#veri
   uncontended (`tools/gpu --exclusive`). Never compare a cold run with a warm
   one. The bins mark each pass `cold` or `steady` in its `state` line, and
   `multibench` closes with a `decode tok/s:` line that keeps pass 1 apart from
-  the steady passes (barrier and `state` line: `DEVELOPING.md`, coded copy).
+  the steady passes (barrier and `state` line: [DEVELOPING.md](../DEVELOPING.md), coded copy).
 - **Cold means evicted:** `tools/coldcache` (`posix_fadvise(DONTNEED)`) runs
   inside the same exclusive lease as the measurement.
 - **Real text:** pass `--prompt refdata/prompts/prompt-16k.txt` or the

@@ -7,7 +7,8 @@
 //!
 //! * a pass is **steady** iff [`steady_barrier`] ran right before it (all weights resident, no
 //!   warmer, the coded copy packed or off) and **cold** otherwise: pass 1 is deliberately cold
-//!   (it is what boot, `coldboot` and `longruns` measure), every later pass is steady;
+//!   (it is what boot, `coldboot` and `longruns` measure, unless `ctxbench --warm-first` is
+//!   passed), every later pass is steady;
 //! * the bins read a [`BenchState`] right before and right after each timed region, print it
 //!   (`state ...` lines, [`BenchState::kv`]) and fail the run ([`fail`], exit 2) when a steady
 //!   pass's regime changed while it was timed ([`check_steady`]).
@@ -16,8 +17,6 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use tenyak_model::ModelStore;
 
 use crate::coded::CodedPhase;
 use crate::Engine;
@@ -33,7 +32,7 @@ pub const CAP: Duration = Duration::from_secs(300);
 pub struct BenchState {
     /// every weight the engine reads is on the device (`ModelStore::all_resident`)
     pub resident: bool,
-    /// a warmer is still making progress: running, and not stopped by the warm budget
+    /// a background promoter thread is alive (`ModelStore::warming`)
     pub warming: bool,
     /// bytes the warmer has made resident, in GiB (not part of the regime)
     pub resident_gib: f64,
@@ -66,19 +65,16 @@ pub fn phase_name(p: CodedPhase) -> &'static str {
     }
 }
 
-/// Whether a warmer can still change what is resident.  A warm budget that stopped the warmer
-/// leaves its urgent-only promoter threads running for good, so `warming()` alone stays true.
-fn warmer_active(store: &ModelStore) -> bool {
-    store.warming() && !store.warm_halted()
-}
-
 impl BenchState {
     pub fn read(e: &Engine) -> Self {
         let store = e.store();
         let info = e.coded_info();
         BenchState {
             resident: store.all_resident(),
-            warming: warmer_active(store),
+            // the engine's own gates (`forward.rs`, `inkling2.rs`, `coded.rs`) read
+            // `store.warming()` alone, so this must too: a halted warmer whose urgent-only
+            // promoters stay alive still blocks CUDA graph capture and the coded pack
+            warming: store.warming(),
             resident_gib: store.resident_bytes() as f64 / (1u64 << 30) as f64,
             coded: e.coded_phase(),
             coded_matrices: info.map_or(0, |c| c.0),
@@ -142,18 +138,20 @@ impl BenchState {
 
 /// What a residency wait reads each poll.
 #[derive(Clone, Copy, Debug)]
-pub struct Residency {
-    pub resident: bool,
+struct Residency {
+    resident: bool,
     /// `ModelStore::warming`: a promoter thread is alive
-    pub warming: bool,
+    warming: bool,
     /// `ModelStore::warm_halted`: the warm budget stopped the warmer
-    pub halted: bool,
+    halted: bool,
 }
 
-/// Wait until every weight is resident and no warmer is working.  Gives up after `stall` of no
-/// progress (not resident, and no warmer making progress: nothing will make it so) or `cap` in
-/// total.  A halted warmer is no progress even though its urgent-only threads keep `warming`
-/// true, so a warm budget that cannot hold the weights fails in `stall`, not `cap`.
+/// Wait until every weight is resident and no promoter thread is alive.  Gives up after
+/// `stall` of no progress (a halted warmer is no progress even though its urgent-only threads
+/// keep `warming` true: nothing will make the remaining weights resident, and nothing will make
+/// those threads leave) or `cap` in total.  So a warm budget that cannot hold the weights fails
+/// in `stall`, not `cap`, and a halted warmer that is still `warming` is never reported settled:
+/// the engine's own graph-capture and coded-pack gates read `warming()` alone.
 fn wait_resident_with(
     mut probe: impl FnMut() -> Residency,
     stall: Duration,
@@ -164,10 +162,10 @@ fn wait_resident_with(
     let mut stalled: Option<Instant> = None;
     loop {
         let r = probe();
-        let active = r.warming && !r.halted;
-        if r.resident && !active {
+        if r.resident && !r.warming {
             return Ok(());
         }
+        let active = r.warming && !r.halted;
         stalled = if active { None } else { stalled.or(Some(Instant::now())) };
         if t.elapsed() > cap {
             return Err(format!(
@@ -176,7 +174,9 @@ fn wait_resident_with(
             ));
         }
         if stalled.is_some_and(|s| s.elapsed() >= stall) {
-            return Err(if r.halted {
+            return Err(if r.halted && r.resident {
+                "warm budget halted the warmer; urgent promoter threads are still running".to_string()
+            } else if r.halted {
                 "warm budget halted the warmer before all weights became resident".to_string()
             } else {
                 "not resident and no warmer running (TENYAK_WARM=0, or the warm budget halted?)".to_string()
@@ -434,6 +434,20 @@ mod tests {
         let (r, took) = run(|| Residency { resident: false, warming: true, halted: true }, 40, 5000);
         assert_eq!(r.unwrap_err(), "warm budget halted the warmer before all weights became resident");
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn residency_wait_never_settles_while_a_halted_warmer_still_warms() {
+        // on-demand promotion made every weight resident after the budget halted the warmer, but
+        // its urgent-only promoters never leave: the engine's graph-capture and coded-pack gates
+        // read `warming()` alone, so this must fail rather than report a steady state
+        let (r, took) = run(|| Residency { resident: true, warming: true, halted: true }, 40, 5000);
+        assert_eq!(r.unwrap_err(), "warm budget halted the warmer; urgent promoter threads are still running");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // ... and the same state read as a BenchState is not settled either
+        let s = BenchState { warming: true, ..st() };
+        assert_eq!(s.unsettled().unwrap(), "a warmer is still running");
+        assert!(!s.settled());
     }
 
     #[test]
