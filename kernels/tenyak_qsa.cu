@@ -1962,11 +1962,13 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
 #ifndef QSA_ATTN_TILE
 #define QSA_ATTN_TILE 256
 #endif
-// the split-K partials scratch (see `qsa_part_workspace`).  Sized for the
-// row-invariant split up to QSA_SPLIT_INVARIANT_T = 16 rows on the real shape
-// (16 rows x 2 kv heads x 96 chunks x 8 x 258 floats = 25.4 MB): a smaller
-// scratch made 6..16-row verifies fall back to one block per (row, kv head),
-// ~1 ms per layer at 9 rows and not row-invariant.
+// the split-K partials scratch: `qsa_part_need` sizes a call's partials,
+// `qsa_part_need_for` clamps that to this budget (the launcher checks it
+// again), and the static_assert under `qsa_part_need` ties the size to the
+// window.  Sized for the row-invariant split up to TY_ROW_INVARIANT_MAX_T rows
+// on the real shape (16 rows x 2 kv heads x 96 chunks x 8 x 258 floats =
+// 25.4 MB): a smaller scratch made 6..16-row verifies fall back to one block per
+// (row, kv head), ~1 ms per layer at 9 rows and not row-invariant.
 #define QSA_PART_BYTES (32u << 20)
 
 // write this row's k/v into the KV cache
@@ -2753,25 +2755,43 @@ static int qsa_attn_legacy_mode() {
     } while (0)
 
 
-static size_t qsa_part_need_for(int T, int Hq, int Hkv, int D, int W, bool allow_nwb_override) {
+// Split-K partials one call needs, before the scratch-size clamp (0 = no split).
+// `ov` is the TENYAK_QSA_NWB override, 0 for the default chunking.  constexpr so
+// the assert below evaluates the same arithmetic the runtime does.
+static constexpr size_t qsa_part_need(int T, int Hq, int Hkv, int D, int W, int ov) {
     if (T <= 0 || Hq <= 0 || Hkv <= 0 || D <= 0 || D % 32 != 0 || Hq % Hkv != 0) return 0;
     const int n_rep = Hq / Hkv;
     const int qd = D / 32;
     int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
-    if (allow_nwb_override) {
-        const int ov = qsa_nwb_override();
-        if (ov >= 1 && ov <= qd && (qd % ov) == 0) nwb = ov;
-    }
+    if (ov >= 1 && ov <= qd && (qd % ov) == 0) nwb = ov;
     const int want_blocks = 192;
     if ((long long)T * Hkv >= want_blocks || W <= nwb) return 0;
-    const long long rows = T <= 16 ? 1 : (long long)T;
+    const long long rows = T <= TY_ROW_INVARIANT_MAX_T ? 1 : (long long)T;
     int nchunks = (int)(((long long)want_blocks + rows * Hkv - 1) / (rows * Hkv));
     int per = (W + nchunks - 1) / nchunks;
     per = ((per + nwb - 1) / nwb) * nwb;
     if (per < nwb) per = nwb;
     nchunks = (W + per - 1) / per;
     if (nchunks <= 1) return 0;
-    const size_t need = (size_t)T * Hkv * nchunks * n_rep * (D + 2) * sizeof(float);
+    return (size_t)T * Hkv * nchunks * n_rep * (D + 2) * sizeof(float);
+}
+
+// The scratch must hold the split for every row of the exactness window at the
+// shipped shape (16 q heads, 2 kv heads, D = 256): with
+// T <= TY_ROW_INVARIANT_MAX_T each row keeps the T = 1 chunk count, and W = 384
+// saturates it (192 blocks / 2 kv heads = 96 chunks), so this is the peak over W
+// at that shape.  A smaller scratch would make a verify fall back to one block
+// per (row, kv head), which is not row-invariant.  It is a capacity check at
+// this one shape, not at every shape the kernel can be called with; the other
+// window-dependent capacities have their own asserts (`tenyak_skinny.cu`,
+// `tenyak_hc.cu`, `tenyak_inkling2.cu`), which a window raise past 16 trips
+// even where this one still holds.
+static_assert(qsa_part_need(TY_ROW_INVARIANT_MAX_T, 16, 2, 256, 384, 0) <= QSA_PART_BYTES,
+              "QSA_PART_BYTES does not hold the row-invariant split for TY_ROW_INVARIANT_MAX_T rows");
+
+static size_t qsa_part_need_for(int T, int Hq, int Hkv, int D, int W, bool allow_nwb_override) {
+    const size_t need =
+        qsa_part_need(T, Hq, Hkv, D, W, allow_nwb_override ? qsa_nwb_override() : 0);
     return need <= QSA_PART_BYTES ? need : 0;
 }
 
@@ -3024,7 +3044,7 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
     // else is in the call: a speculative verify's rows then equal the
     // one-token decode steps they stand for.  Past it, the blocks are shared
     // out over the rows.
-    constexpr int QSA_SPLIT_INVARIANT_T = 16;
+    constexpr int QSA_SPLIT_INVARIANT_T = TY_ROW_INVARIANT_MAX_T;
     if ((long long)T * Hkv < want_blocks && W > nwb) {
         const long long rows = T <= QSA_SPLIT_INVARIANT_T ? 1 : (long long)T;
         nchunks = (int)(((long long)want_blocks + rows * Hkv - 1) / (rows * Hkv));
