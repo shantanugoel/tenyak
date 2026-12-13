@@ -40,8 +40,7 @@ on short prompts, like Qwen4's chat sets.
 The two max-context rows are the largest `--max-len` (a multiple of 64k, `--slots 4`, daily-preset flags) that ran
 on the real machine with **at least 8 GiB of `MemAvailable` left at the minimum**. Configs that ran with less are
 listed in each model's file as "absolute max, not recommended". Each config was one `tenyak-serve` under
-`tools/gpu --exclusive`, with nothing else heavy on the box (`memplan` allocates tens of GiB for Qwen4: never run it next to a
-server) and `MemAvailable` back above 110 GiB before the start:
+`tools/gpu --exclusive`, with nothing else heavy on the box and `MemAvailable` back above 110 GiB before the start:
 
 1. Boot, then wait until every weight is resident and `MemAvailable` is steady (and the coded-weights line is printed, for Qwen4).
 2. Four concurrent short chats, each checked for the right answer.

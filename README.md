@@ -65,7 +65,7 @@ how each number was taken.
   prefix-store flags. DSpark speculation is on by default. This leaves about
   31 GiB free. Verified maxima: 4 × 512k with bf16 KV (12.9 GiB free), or
   4 × 896k with `--kv-cache-dtype fp8` (12.9 GiB free). Past those the
-  headroom is thin, and a configuration that does not fit is refused at startup.
+  headroom is thin, and a configuration that does not fit is refused at startup (Qwen4 too).
 - **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter and
   `TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code. Both
   numbers predate the coded weights (#60) and were not re-measured, so they do
