@@ -67,14 +67,18 @@ pub enum CodedPhase {
 /// recommended maximum context of every preset, `docs/bench/qwen4-35b-a3b.md` "Verified maximum context").
 pub const HC_FLOOR: u64 = 8 << 30;
 /// How far MemAvailable still falls after the pack starts (the prefix cache, graph captures and the
-/// first long prefill's buffers), measured on the max-context runs: HC is kept only if the floor
-/// holds beyond it.
+/// first long prefill's buffers): HC is kept only if the floor holds beyond it.  **Provisional**: the
+/// one max-context run that recorded both ends dropped 0.43 GiB (FP8, bf16 KV, 704k: warm 10.16 ->
+/// min 9.73 GiB, `docs/bench/qwen4-35b-a3b.md` "Verified maximum context"), so 1 GiB is a margin over
+/// the only measurement there is; the re-run of those rows on this branch decides whether it stands.
 pub const HC_DRIFT: u64 = 1 << 30;
 /// The margin the HC copy is held to, against the 4 GiB [`memguard::MARGIN`] of the dense copy.
 pub const HC_MARGIN: u64 = HC_FLOOR + HC_DRIFT;
 /// `memplan` overstates the real minimum MemAvailable by 8.0-8.7 GiB (`docs/bench/qwen4-35b-a3b.md`):
-/// the plan headroom `memplan` holds the HC copy to is the floor plus that gap.
-pub const PLAN_GAP: u64 = 8_700_000_000;
+/// the plan headroom `memplan` holds the HC copy to is the floor plus that gap.  Binary GiB, like
+/// every other byte constant here (8.7e9 would be 8.10 GiB and let plans through that the floor
+/// was meant to stop).
+pub const PLAN_GAP: u64 = (87u64 << 30) / 10;
 
 /// Whether the coded slab fits this run, decided up front from the plan so it never steals
 /// from the expert warmer: `Some(reason)` when coding must be off.  Shared by
@@ -1079,7 +1083,12 @@ mod tests {
     /// The presets' floor is 8 GiB of real MemAvailable and `memplan` overstates the real minimum by up to 8.7 GiB.
     #[test]
     fn plan_gap_is_the_documented_one() {
-        assert_eq!(PLAN_GAP, 8_700_000_000);
+        // binary GiB, as the doc comment and `memplan` print it: 8.7e9 bytes is 8.10 GiB and let
+        // plans through the floor was meant to stop
+        assert_eq!(PLAN_GAP, (87u64 << 30) / 10);
+        assert_eq!(PLAN_GAP, 9_341_553_868);
+        // the plan line `memplan` holds the HC copy to, as it prints it: 8 + 8.7 GiB
+        assert_eq!(format!("{:.1}", (HC_FLOOR + PLAN_GAP) as f64 / GIB as f64), "16.7");
         const { assert!(HC_MARGIN >= 8 << 30) };
     }
 }
