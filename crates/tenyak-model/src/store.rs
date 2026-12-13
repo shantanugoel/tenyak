@@ -532,7 +532,15 @@ impl ModelStore {
         policy: StorePolicy,
         opts: StoreOptions,
     ) -> Result<Self, String> {
-        Self::open_impl(dir, None, policy, opts)
+        Self::open_impl(dir, None, policy, opts, true)
+    }
+
+    /// Open the checkpoint's index only, for a planner: like
+    /// [`Self::open_with_options`], but a running `tenyak-hold` holder is not
+    /// imported, so nothing touches the GPU (the import opens a CUDA IPC
+    /// handle).  [`Self::is_imported`] is then always false.
+    pub fn open_index(dir: &Path, opts: StoreOptions) -> Result<Self, String> {
+        Self::open_impl(dir, None, StorePolicy::qwen4_default(), opts, false)
     }
 
     /// Open only the tensors whose name starts with `prefix`.
@@ -547,6 +555,7 @@ impl ModelStore {
             Some(prefix),
             StorePolicy::qwen4_default(),
             StoreOptions::default(),
+            true,
         )
     }
 
@@ -557,7 +566,7 @@ impl ModelStore {
         policy: StorePolicy,
         opts: StoreOptions,
     ) -> Result<Self, String> {
-        Self::open_impl(dir, Some(prefix), policy, opts)
+        Self::open_impl(dir, Some(prefix), policy, opts, true)
     }
 
     fn open_shard(path: &Path) -> Result<Shard, String> {
@@ -667,6 +676,7 @@ impl ModelStore {
         prefix: Option<&str>,
         policy: StorePolicy,
         opts: StoreOptions,
+        import_holder: bool,
     ) -> Result<Self, String> {
         let files = Self::discover(dir, prefix, &policy.extra_files)?;
         let mut shards = Vec::with_capacity(files.len() + policy.extra_files.len());
@@ -765,7 +775,7 @@ impl ModelStore {
             ngram_table::mark_ngram_random(&store.infos, &store.shards);
         }
         let mut store = store;
-        if holder_enabled() {
+        if import_holder && holder_enabled() {
             match store.import_holder() {
                 Ok(true) => {}
                 Ok(false) => {}
