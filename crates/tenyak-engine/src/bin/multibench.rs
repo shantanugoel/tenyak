@@ -22,7 +22,8 @@
 //! state changes while it is timed.  A run whose weights can never become resident
 //! (`TENYAK_WARM=0`, or a pooled KV cache that leaves the warm budget too small) therefore
 //! fails at pass 2: `--repeat 1` times the cold pass alone.  The closing `decode tok/s:` line
-//! keeps the cold pass apart from the steady ones.
+//! keeps the cold pass apart from the steady ones.  Each pass also prints a `graphs:` line,
+//! which shows what the CUDA-graph cache did during it (see `GraphStats`).
 //!
 //! Many sequences in a pooled KV cache (`--kv-cache-gb`):
 //!
@@ -182,6 +183,7 @@ fn main() {
         let c0 = sched.spec_counts();
         sched.engine_mut().reset_spec_timing();
         let before = BenchState::read(sched.engine());
+        let g0 = sched.engine().graph_stats();
         let t0 = Instant::now();
         let ids: Vec<u64> = prompts
             .iter()
@@ -210,6 +212,7 @@ fn main() {
         }
         let t_end = Instant::now();
         let after = BenchState::read(sched.engine());
+        let g1 = sched.engine().graph_stats();
         let done = sched.take_finished();
         let outs: Vec<Vec<u32>> = ids
             .iter()
@@ -241,6 +244,17 @@ fn main() {
             before.kv(),
             after.kv()
         );
+        // what the CUDA-graph cache did during the pass, and whether its counters add up to
+        // the graph count the `state` line reports (print-only: a counting bug must not fail
+        // an exactness row)
+        let d = g1.since(&g0);
+        println!("  graphs: {d}");
+        if !d.explains(before.graphs, after.graphs) {
+            println!(
+                "  graphs: counters INCONSISTENT with the cache ({} + {} captured - {} evicted - {} invalidated != {})",
+                before.graphs, d.captures, d.evicted_entries, d.invalidated_entries, after.graphs
+            );
+        }
         if sched.lookup_cfg().on {
             let c = sched.spec_counts();
             println!(

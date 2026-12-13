@@ -1766,7 +1766,7 @@ impl Inkling2Runner {
             .map_err(|e| format!("inkling2 vision_out alloc: {e}"))?;
         self.vision = Some(tower);
         self.vision_out = Some(vision_out);
-        rt.graphs.clear();
+        rt.drop_graphs();
         Ok(())
     }
 
@@ -1968,7 +1968,7 @@ impl Inkling2Runner {
             let cap = rows.max(crate::scheduler::SPEC_MAX_ROWS);
             let prev_slots = self.verify_sconv.as_ref().map_or(1, |r| r.snap_slots);
             let snap_slots = need_slots.max(prev_slots);
-            rt.graphs.retain(|k, _| !k.rec);
+            rt.drop_recording_graphs();
             rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
             self.verify_sconv = Some(VerifySconvRec::new(
                 &self.cfg,
@@ -2282,6 +2282,7 @@ impl Inkling2Runner {
                 g.launch(&rt.stream)
                     .map_err(|e| format!("graph launch: {e}"))?;
                 done = true;
+                rt.graph_stats.hits += 1;
             } else if !rt.graph_failed.contains(&key)
                 && rt.graph_seen.get(&key).copied().unwrap_or(0) >= 1
                 && !rt.store.warming()
@@ -2293,13 +2294,12 @@ impl Inkling2Runner {
                 let r = self.device_pass(rt, t, nrows, &img_positions);
                 match (r, rt.stream.end_capture()) {
                     (Ok(_), Ok(g)) => {
-                        if rt.graphs.len() >= 64 {
-                            rt.graphs.clear();
-                        }
+                        rt.graph_make_room();
                         g.launch(&rt.stream)
                             .map_err(|e| format!("graph launch: {e}"))?;
                         rt.graphs.insert(key.clone(), g);
                         done = true;
+                        rt.graph_stats.captures += 1;
                     }
                     (r, g) => {
                         eprintln!(
@@ -2311,11 +2311,15 @@ impl Inkling2Runner {
                             }
                         );
                         rt.graph_failed.insert(key.clone());
+                        rt.graph_stats.capture_failures += 1;
                     }
                 }
             } else {
                 *rt.graph_seen.entry(key.clone()).or_insert(0) += 1;
+                rt.graph_stats.misses_eager += 1;
             }
+        } else {
+            rt.graph_stats.eager_steps_ungraphable += 1;
         }
         if !done && self.device_pass(rt, t, nrows, &img_positions)? {
             return Ok(Vec::new());

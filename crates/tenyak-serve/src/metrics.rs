@@ -196,6 +196,21 @@ pub struct Metrics {
     pub store_disk_corrupt: AtomicU64,
     pub store_disk_usage: Gauge,
     pub store_disk_entries: Gauge,
+    // ---- CUDA graph cache (copied from the engine after every step) ----
+    /// Target-model device passes by how they ran: `hit`, `capture`,
+    /// `capture_failed`, `eager_miss`, `ungraphable`.
+    pub graph_hits: AtomicU64,
+    pub graph_captures: AtomicU64,
+    pub graph_capture_failures: AtomicU64,
+    pub graph_eager_misses: AtomicU64,
+    pub graph_ungraphable: AtomicU64,
+    /// Whole-cache flushes at the 64-graph limit, and the graphs they dropped.
+    pub graph_flushes: AtomicU64,
+    pub graph_evicted: AtomicU64,
+    /// Graphs dropped because a buffer they address was reallocated.
+    pub graph_invalidated: AtomicU64,
+    /// Graphs held.
+    pub graph_entries: Gauge,
     // ---- histograms -------------------------------------------------------
     pub ttft: Histogram,
     pub itl: Histogram,
@@ -246,6 +261,15 @@ impl Metrics {
             store_disk_corrupt: AtomicU64::new(0),
             store_disk_usage: Gauge::default(),
             store_disk_entries: Gauge::default(),
+            graph_hits: AtomicU64::new(0),
+            graph_captures: AtomicU64::new(0),
+            graph_capture_failures: AtomicU64::new(0),
+            graph_eager_misses: AtomicU64::new(0),
+            graph_ungraphable: AtomicU64::new(0),
+            graph_flushes: AtomicU64::new(0),
+            graph_evicted: AtomicU64::new(0),
+            graph_invalidated: AtomicU64::new(0),
+            graph_entries: Gauge::default(),
             ttft: Histogram::new(TTFT_BUCKETS.to_vec()),
             itl: Histogram::new(ITL_BUCKETS.to_vec()),
             e2e: Histogram::new(REQUEST_BUCKETS.to_vec()),
@@ -337,6 +361,43 @@ impl Metrics {
         );
         counter(&mut out, "vllm:spec_decode_num_draft_tokens_total", "Draft tokens verified.", &label, ld(&self.spec_draft_tokens));
         counter(&mut out, "vllm:spec_decode_num_accepted_tokens_total", "Draft tokens accepted.", &label, ld(&self.spec_accepted));
+        header(
+            &mut out,
+            "tenyak:graph_steps_total",
+            "Target-model device passes by how they ran: hit (a cached CUDA graph replayed), capture (captured, then replayed), capture_failed (capture failed, ran eagerly), eager_miss (graphable but not cached: first sighting, capture deferred while weights warm or the coded copy packs, or a key whose capture failed), ungraphable (more rows than TENYAK_GRAPH_MAX_T, images, trace/profile modes).",
+            "counter",
+        );
+        for (name, a) in [
+            ("hit", &self.graph_hits),
+            ("capture", &self.graph_captures),
+            ("capture_failed", &self.graph_capture_failures),
+            ("eager_miss", &self.graph_eager_misses),
+            ("ungraphable", &self.graph_ungraphable),
+        ] {
+            let _ = writeln!(out, "tenyak:graph_steps_total{{{label},outcome=\"{name}\"}} {}", a.load(Ordering::Relaxed));
+        }
+        counter(
+            &mut out,
+            "tenyak:graph_cache_flushes_total",
+            "Whole-cache flushes at the 64-graph limit.",
+            &label,
+            ld(&self.graph_flushes),
+        );
+        counter(
+            &mut out,
+            "tenyak:graph_cache_evicted_total",
+            "CUDA graphs dropped by those flushes.",
+            &label,
+            ld(&self.graph_evicted),
+        );
+        counter(
+            &mut out,
+            "tenyak:graph_cache_invalidated_total",
+            "CUDA graphs dropped because a buffer they address was reallocated (vision, image rotary pool, speculative record or snapshot buffers, a drafter change).",
+            &label,
+            ld(&self.graph_invalidated),
+        );
+        gauge(&mut out, "tenyak:graph_cache_entries", "CUDA graphs held.", &label, self.graph_entries.get());
         counter(
             &mut out,
             "vllm:prefix_cache_queries_total",
@@ -679,6 +740,15 @@ mod tests {
         m.ttft.observe(0.03);
         m.itl.observe(100.0);
         m.prompt_len.observe(70.0);
+        m.graph_hits.store(11, Ordering::Relaxed);
+        m.graph_captures.store(12, Ordering::Relaxed);
+        m.graph_capture_failures.store(13, Ordering::Relaxed);
+        m.graph_eager_misses.store(14, Ordering::Relaxed);
+        m.graph_ungraphable.store(15, Ordering::Relaxed);
+        m.graph_flushes.store(16, Ordering::Relaxed);
+        m.graph_evicted.store(17, Ordering::Relaxed);
+        m.graph_invalidated.store(18, Ordering::Relaxed);
+        m.graph_entries.set(19.0);
         let text = m.render("odd \"model\"\\name\n");
         let s = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         let key = |k: &str| s.iter().find(|(n, _)| n.starts_with(k)).map(|(_, v)| *v);
@@ -693,6 +763,15 @@ mod tests {
         assert!(s.iter().any(|(n, v)| n.starts_with("vllm:time_to_first_token_seconds_bucket") && n.contains("le=\"0.02\"") && *v == 0.0));
         assert!(s.iter().any(|(n, v)| n.starts_with("vllm:inter_token_latency_seconds_bucket") && n.contains("+Inf") && *v == 1.0));
         assert!(text.contains("model_name=\"odd \\\"model\\\"\\\\name\\n\""));
+        // the graph cache: one family, five outcome labels, three counters and a gauge
+        for (outcome, v) in [("hit", 11.0), ("capture", 12.0), ("capture_failed", 13.0), ("eager_miss", 14.0), ("ungraphable", 15.0)] {
+            let sample = format!("tenyak:graph_steps_total{{model_name=\"odd \\\"model\\\"\\\\name\\n\",outcome=\"{outcome}\"}}");
+            assert_eq!(s.get(&sample), Some(&v), "{sample}\n{text}");
+        }
+        assert_eq!(key("tenyak:graph_cache_flushes_total{"), Some(16.0));
+        assert_eq!(key("tenyak:graph_cache_evicted_total{"), Some(17.0));
+        assert_eq!(key("tenyak:graph_cache_invalidated_total{"), Some(18.0));
+        assert_eq!(key("tenyak:graph_cache_entries{"), Some(19.0));
     }
 
     #[test]

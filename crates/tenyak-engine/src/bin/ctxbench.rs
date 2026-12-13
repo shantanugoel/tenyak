@@ -17,7 +17,8 @@
 //! is cold: it decodes while the background warmer is still running, so no CUDA graphs are
 //! captured.  Every later pass runs the barrier first, prints a `state` line, and fails
 //! (exit 2) if that state changes while it is timed.  Profile decode with `--warm-first` or
-//! in pass 2.
+//! in pass 2.  Each pass also prints a `graphs:` line showing what the CUDA-graph cache did
+//! (a cold/eager pass shows `eager_miss` where a graphed one shows `hit`).
 
 use std::path::Path;
 use std::time::Instant;
@@ -118,6 +119,7 @@ fn main() {
         // ---- chunked prefill ---------------------------------------------
         let mut logits: Vec<f32> = Vec::new();
         let s0 = BenchState::read(&engine);
+        let g0 = engine.graph_stats();
         let t_pre = Instant::now();
         if let Some(p) = engine.profile() {
             p.reset();
@@ -230,6 +232,7 @@ fn main() {
         }
         let dec = t_dec.elapsed();
         let s2 = BenchState::read(&engine);
+        let g2 = engine.graph_stats();
         let _ = eos;
         println!(
             "decode {decode} steps x {slots} streams at context {len}: {:?}  \
@@ -247,6 +250,17 @@ fn main() {
             s1.kv(),
             s2.kv()
         );
+        // what the CUDA-graph cache did during the pass, and whether its counters add up to
+        // the graph count the `state` line reports (print-only: a counting bug must not fail
+        // an exactness row)
+        let d = g2.since(&g0);
+        println!("  graphs: {d}");
+        if !d.explains(s0.graphs, s2.graphs) {
+            println!(
+                "  graphs: counters INCONSISTENT with the cache ({} + {} captured - {} evicted - {} invalidated != {})",
+                s0.graphs, d.captures, d.evicted_entries, d.invalidated_entries, s2.graphs
+            );
+        }
         // a steady pass starts settled and `all_resident` is sticky, so this should never fire
         if steady {
             if let Err(e) = benchstate::check_steady("ctxbench", pass + 1, &[("prefill", &s0, &s1), ("decode", &s1, &s2)]) {

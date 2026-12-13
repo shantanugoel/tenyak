@@ -10,6 +10,10 @@
 //! Negative control: the eager run repeated with one decode token changed
 //! must differ, so the comparison is not vacuous.
 //!
+//! It also checks the graph-cache counters (`Engine::graph_stats`): every run
+//! makes the same calls, each counted once, and the graph count moves by
+//! exactly what they say.
+//!
 //! ```text
 //! ./target/release/graphcheck models/qwen4-35b-a3b [--prompt 300] [--steps 12]
 //! ```
@@ -87,14 +91,22 @@ fn main() {
     let prompt: Vec<u32> = (0..plen).map(|i| ((i * 7919 + 13) % 150000) as u32).collect();
     let mut e = Engine::new(model, plen.max(64), 2, plen + 4 * steps + 16, 4).expect("engine");
 
+    // the counters are never reset, so each window is read as a delta
+    let s0 = e.graph_stats();
     e.set_graph_max_t(0);
     let eager = run(&mut e, &prompt, steps, false);
+    let s1 = e.graph_stats();
     let eager2 = run(&mut e, &prompt, steps, false);
     let flipped = run(&mut e, &prompt, steps, true);
     e.set_graph_max_t(64);
+    let s2 = e.graph_stats();
+    let held_before = e.graph_count();
     let graphed = run(&mut e, &prompt, steps, false);
+    let s3 = e.graph_stats();
     let ngraphs = e.graph_count();
     let graphed2 = run(&mut e, &prompt, steps, false);
+    let s4 = e.graph_stats();
+    let ngraphs2 = e.graph_count();
 
     let det = first_diff(&eager, &eager2);
     let g1 = first_diff(&eager, &graphed);
@@ -105,7 +117,26 @@ fn main() {
     println!("eager vs graphs (1):  {}", g1.map(|(i, n)| format!("call {i}: {n} differ")).unwrap_or("identical".into()));
     println!("eager vs graphs (2):  {}", g2.map(|(i, n)| format!("call {i}: {n} differ")).unwrap_or("identical".into()));
     println!("negative control:     {}", neg.map(|(i, n)| format!("call {i}: {n} differ -> detected")).unwrap_or("NOT DETECTED".into()));
-    let ok = det.is_none() && g1.is_none() && g2.is_none() && neg.map(|(i, _)| i == 4).unwrap_or(false) && ngraphs >= 3;
+    // the counters: every run makes the same calls, each counted once, and the graph count
+    // moves by exactly what they say
+    let (de, d1, d2) = (s1.since(&s0), s3.since(&s2), s4.since(&s3));
+    let calls = eager.len() as u64;
+    let counts_ok = de.steps() == calls
+        && de.eager_steps_ungraphable == calls // graphs off: every pass ungraphable
+        && d1.steps() == calls
+        && d2.steps() == calls // the same calls are counted once each
+        && d1.eager_steps_ungraphable == d2.eager_steps_ungraphable // the long prefills
+        && d1.capture_failures == 0
+        && d2.capture_failures == 0
+        && d1.explains(held_before, ngraphs)
+        && d2.explains(ngraphs, ngraphs2)
+        && d2.misses_eager == 0 // once captured, steady state is fully graphed
+        && d2.hits > 0;
+    println!(
+        "graph counters: eager {de}; graphed (1) {d1}; graphed (2) {d2}: {}",
+        if counts_ok { "consistent" } else { "INCONSISTENT" }
+    );
+    let ok = det.is_none() && g1.is_none() && g2.is_none() && neg.map(|(i, _)| i == 4).unwrap_or(false) && ngraphs >= 3 && counts_ok;
     println!("graphcheck: {}", if ok { "PASS" } else { "FAIL" });
     if !ok {
         std::process::exit(1);

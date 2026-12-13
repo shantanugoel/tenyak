@@ -40,7 +40,7 @@ use crate::coded::CodedPhase;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::runner::{
-    GraphKey, Inkling2Runner, MropeSpan, Qwen4Runner, Runtime,
+    GraphKey, GraphStats, Inkling2Runner, MropeSpan, Qwen4Runner, Runtime,
 };
 pub use crate::runner::{
     DraftVocabPolicy, Group, ImageInput, ModelRunner, SlotReset, EXTRA_LOGITS_ROWS,
@@ -306,6 +306,7 @@ impl Engine {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(64),
+            graph_stats: GraphStats::default(),
             logits_stage,
             extra_logits: None,
             kv_budget: kv_cache,
@@ -623,7 +624,7 @@ impl Engine {
     /// replayed; 0 turns graphs off.
     pub fn set_graph_max_t(&mut self, max_t: usize) {
         self.rt.graph_max_t = max_t;
-        self.rt.graphs.clear();
+        self.rt.drop_graphs();
         self.rt.graph_seen.clear();
         self.rt.graph_failed.clear();
     }
@@ -631,6 +632,12 @@ impl Engine {
     /// How many device passes are currently held as graphs.
     pub fn graph_count(&self) -> usize {
         self.rt.graphs.len()
+    }
+
+    /// What the CUDA-graph cache has done since the engine was built (never reset):
+    /// see [`GraphStats`].  [`Engine::graph_count`] is how many graphs it holds now.
+    pub fn graph_stats(&self) -> GraphStats {
+        self.rt.graph_stats
     }
 
     pub fn eos(&self) -> u32 {
@@ -1011,7 +1018,7 @@ impl Qwen4Runner {
         self.rope = self.rope.grown(&rt.stream, cap)?;
         self.img_rope_base = max_pos;
         self.img_rope_cap = cap;
-        rt.graphs.clear();
+        rt.drop_graphs();
         Ok(())
     }
 
@@ -1058,7 +1065,7 @@ impl Qwen4Runner {
             }
             self.rope = self.rope.grown(&rt.stream, cap)?;
             self.img_rope_cap = cap;
-            rt.graphs.clear();
+            rt.drop_graphs();
             if mrope_trace() {
                 eprintln!("[mrope] image pool grown to {cap} rows");
             }
@@ -1319,6 +1326,7 @@ impl Qwen4Runner {
             if let Some(g) = rt.graphs.get(&key) {
                 g.launch(&rt.stream).map_err(|e| format!("graph launch: {e}"))?;
                 done = true;
+                rt.graph_stats.hits += 1;
             } else if !rt.graph_failed.contains(&key)
                 && rt.graph_seen.get(&key).copied().unwrap_or(0) >= 1
                 && !rt.store.warming()
@@ -1329,12 +1337,11 @@ impl Qwen4Runner {
                 let r = self.device_pass(rt, tokens, images, &groups, t, nrows);
                 match (r, rt.stream.end_capture()) {
                     (Ok(_), Ok(g)) => {
-                        if rt.graphs.len() >= 64 {
-                            rt.graphs.clear();
-                        }
+                        rt.graph_make_room();
                         g.launch(&rt.stream).map_err(|e| format!("graph launch: {e}"))?;
                         rt.graphs.insert(key.clone(), g);
                         done = true;
+                        rt.graph_stats.captures += 1;
                     }
                     (r, g) => {
                         eprintln!(
@@ -1346,11 +1353,15 @@ impl Qwen4Runner {
                             }
                         );
                         rt.graph_failed.insert(key.clone());
+                        rt.graph_stats.capture_failures += 1;
                     }
                 }
             } else {
                 *rt.graph_seen.entry(key.clone()).or_insert(0) += 1;
+                rt.graph_stats.misses_eager += 1;
             }
+        } else {
+            rt.graph_stats.eager_steps_ungraphable += 1;
         }
         if !done && self.device_pass(rt, tokens, images, &groups, t, nrows)? {
             // stopped early (TENYAK_MAX_LAYERS): the weights it did read still get their coded copy, so a
@@ -2312,7 +2323,7 @@ impl Qwen4Runner {
         if self.spec_rec.as_ref().map(|r| r.rows >= rows).unwrap_or(false) {
             return Ok(());
         }
-        rt.graphs.retain(|k, _| !k.rec);
+        rt.drop_recording_graphs();
         self.spec_rec = Some(crate::mtp::SpecRecord::new(&self.cfg, rows.max(8))?);
         Ok(())
     }

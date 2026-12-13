@@ -34,7 +34,7 @@ pub mod weights;
 pub mod workspace;
 
 pub use forward::Engine;
-pub use runner::{DraftVocabPolicy, Inkling2Runner, ModelRunner, Qwen4Runner, Runtime};
+pub use runner::{DraftVocabPolicy, GraphStats, Inkling2Runner, ModelRunner, Qwen4Runner, Runtime};
 pub use tenyak_cuda::kernels::KvDtype;
 pub use profile::{Profile, Stage};
 pub use rope::RopeTable;
