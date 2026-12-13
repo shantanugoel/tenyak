@@ -3,10 +3,13 @@
 //!
 //! Which tensors, when, and how it stays off the boot path:
 //!
-//! * **Plan** ([`CodedState::new`]) is metadata only: tensor shapes from the store's
-//!   index, no I/O, no allocation.  `planned_bytes()` is what `Qwen4Runner::build`
-//!   subtracts from the warm budget before `set_warm_budget`, so the warmer never
-//!   promotes into the bytes the slab will take.
+//! * **Plan** ([`CodedState::from_sources`]; Qwen4 goes through [`CodedState::new`]) is metadata
+//!   only: tensor shapes from the store's index, no I/O, no allocation.  A source is a store
+//!   tensor or rows of a runner-owned device buffer ([`CodedSource`]); buffer sources over one
+//!   buffer are packed once and each reads its rows through a row view
+//!   ([`CodedMat::rows`](tenyak_cuda::coded::CodedMat::rows)).  `planned_bytes()` is what
+//!   `Qwen4Runner::build` subtracts from the warm budget before `set_warm_budget`, so the warmer
+//!   never promotes into the bytes the slab will take.
 //! * **Pack** starts after a forward call has returned, every warmable tensor is
 //!   resident and no warmer runs (the point `release_expert_warmer` already marks):
 //!   one `cudaMalloc` for the slab, then device kernels on a side stream, advanced a phase
@@ -17,6 +20,8 @@
 //!
 //! The raw weights stay resident: prefill, `T > 16` and every non-decode reader use them.
 
+use std::collections::{HashMap, HashSet};
+use std::os::raw::c_void;
 use std::time::Instant;
 
 use tenyak_cuda::coded::{self, CodedMat, CodedPacker, CodedSet, PackItem, W};
@@ -25,9 +30,10 @@ use tenyak_model::{Dtype, ModelStore};
 use crate::memguard;
 use crate::weights::Weights;
 
-/// `TENYAK_CODED`: `0` off, `1` on (the default), `force` also codes every matrix that can be
-/// (the tiny oracle model's, whose shapes are below the perf thresholds), `zero-trailer` is the
-/// packer-side negative control (every escape count zeroed: outputs must then differ).
+/// `TENYAK_CODED`: `0` off, `1` on (the default), `force` lifts the shape and byte thresholds, so it also
+/// codes every matrix the format can hold (the tiny oracle model's, whose shapes are below the perf
+/// thresholds and whose coded rows are bigger than raw), `zero-trailer` is the packer-side negative control
+/// (`force` with every escape count zeroed: outputs must then differ).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CodedMode {
     Off,
@@ -99,19 +105,173 @@ pub fn coded_mode() -> CodedMode {
     }
 }
 
+/// Where a planned matrix's bf16 rows live.
 #[derive(Clone, Copy, Debug)]
+pub enum CodedSource {
+    /// A store tensor: planned only when the store warms it and it is 2-D, BF16 and contiguous; its device
+    /// pointer is read when the pack starts.
+    Store(usize),
+    /// Rows `row_offset .. row_offset + n` of a runner-owned row-major `[*, k]` BF16 device buffer that starts
+    /// at `ptr` (the buffer's start, not the rows').  Buffer sources with the same `ptr` and `k` are packed
+    /// once, over the hull of their rows, and each gets a row view: `kv_w`, its K half and its V half share
+    /// one packed matrix.  The buffer must stay allocated and unchanged while the state lives, because the
+    /// packer's side stream reads it: declare the `CodedState` field before the buffers in the owner, so it
+    /// drops first.  `ptr` must be 16-byte aligned (a null or misaligned buffer is not planned).
+    Buffer { ptr: *const c_void, n: usize, k: usize, row_offset: usize },
+}
+
+/// What [`CodedState::get`] and [`CodedState::w`] look a planned matrix up by.  Qwen4: the store tensor id.
+/// Keys are unique per state.  `plain_decode: false` (the MTP head) leaves it out of the `[coded]` line's
+/// plain-decode byte counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodedLabel {
+    pub key: usize,
+    pub plain_decode: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ItemSrc {
+    Store(usize),
+    /// the device pointer of the item's first row (already offset to the hull's first row)
+    Ptr(*const c_void),
+}
+
+/// One matrix the packer packs.  `key` is the packer's key (`kept raw: tensor <key>`): Qwen4's store tensor
+/// id, a buffer group's first label key.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct PlanItem {
     key: usize,
+    src: ItemSrc,
     n: usize,
     k: usize,
     ks: i32,
+    plain_decode: bool,
+}
+
+/// Where a label's rows sit in a packed item: rows `row0 .. row0 + n` of `plan[item]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LabelView {
+    key: usize,
+    item: usize,
+    row0: usize,
+    n: usize,
+}
+
+/// A planned source after the store eligibility filter.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    Store { id: usize, n: usize, k: usize },
+    Buffer { ptr: *const c_void, n: usize, k: usize, row_offset: usize },
+}
+
+struct Member {
+    label: CodedLabel,
+    n: usize,
+    row_offset: usize,
+}
+
+/// Buffer sources over one device buffer and K.
+struct Group {
+    ptr: *const c_void,
+    k: usize,
+    members: Vec<Member>,
+}
+
+fn assert_unique_keys(keys: impl Iterator<Item = usize>) {
+    let mut seen = HashSet::new();
+    for key in keys {
+        assert!(seen.insert(key), "coded: label key {key} is used twice (a key names one planned matrix)");
+    }
+}
+
+/// The pure planner: which matrices are packed, in what order, and where each label's rows are.
+/// Store entries get one item each, in input order (the key is the label's key, so Qwen4's pack key stays
+/// the tensor id).  A buffer group takes the place of its first member and becomes one item over the hull of
+/// the members it serves, see [`plan_group`].
+fn plan_entries(entries: Vec<(CodedLabel, Entry)>, force: bool) -> (Vec<PlanItem>, Vec<LabelView>) {
+    assert_unique_keys(entries.iter().map(|(l, _)| l.key));
+    enum Slot {
+        Store(CodedLabel, usize, usize, usize),
+        Group(usize),
+    }
+    let mut slots = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    for (label, e) in entries {
+        match e {
+            Entry::Store { id, n, k } => slots.push(Slot::Store(label, id, n, k)),
+            Entry::Buffer { ptr, n, k, row_offset } => {
+                let m = Member { label, n, row_offset };
+                match groups.iter().position(|g| g.ptr == ptr && g.k == k) {
+                    Some(i) => groups[i].members.push(m),
+                    None => {
+                        groups.push(Group { ptr, k, members: vec![m] });
+                        slots.push(Slot::Group(groups.len() - 1));
+                    }
+                }
+            }
+        }
+    }
+    let (mut items, mut views) = (Vec::new(), Vec::new());
+    for slot in slots {
+        match slot {
+            Slot::Store(label, id, n, k) => {
+                if let Some(ks) = coded::plan_ks(n, k, force) {
+                    views.push(LabelView { key: label.key, item: items.len(), row0: 0, n });
+                    items.push(PlanItem { key: label.key, src: ItemSrc::Store(id), n, k, ks, plain_decode: label.plain_decode });
+                }
+            }
+            Slot::Group(g) => plan_group(&groups[g], force, &mut items, &mut views),
+        }
+    }
+    (items, views)
+}
+
+/// One packed matrix over a buffer's rows, and a view for every member it can serve.
+///
+/// A member is served only when its own row count gets the K split the packed matrix has: the coded GEMM
+/// declines a call whose `(n, k)` splits otherwise and the raw copy answers, so such a member would pay the
+/// slab bytes for nothing.  The K split comes from the hull's row count, then the members that agree with it
+/// are re-hulled, so rows nobody reads are never packed, and the item's key and plain-decode flag come from
+/// the members that stay.  (`plan_ks`'s K split never rises with the row count, so the tighter hull keeps it.)
+fn plan_group(g: &Group, force: bool, items: &mut Vec<PlanItem>, views: &mut Vec<LabelView>) {
+    let k = g.k;
+    // a null or misaligned buffer cannot feed the packer (16-byte vector loads)
+    if g.ptr.is_null() || !(g.ptr as usize).is_multiple_of(16) {
+        return;
+    }
+    fn hull(ms: &[&Member]) -> Option<(usize, usize)> {
+        let lo = ms.iter().map(|m| m.row_offset).min()?;
+        let hi = ms.iter().map(|m| m.row_offset + m.n).max()?;
+        Some((lo, hi))
+    }
+    let eligible: Vec<&Member> =
+        g.members.iter().filter(|m| m.row_offset.checked_add(m.n).is_some() && coded::plan_ks(m.n, k, force).is_some()).collect();
+    let Some((lo, hi)) = hull(&eligible) else { return };
+    let Some(ks) = coded::plan_ks(hi - lo, k, force) else { return };
+    let kept: Vec<&Member> = eligible.into_iter().filter(|m| coded::plan_ks(m.n, k, force) == Some(ks)).collect();
+    let Some((lo, hi)) = hull(&kept) else { return };
+    if coded::plan_ks(hi - lo, k, force) != Some(ks) {
+        return;
+    }
+    // the hull's byte range must be a real address range
+    let (Some(off), Some(end)) = (lo.checked_mul(k).and_then(|e| e.checked_mul(2)), hi.checked_mul(k).and_then(|e| e.checked_mul(2))) else { return };
+    if (g.ptr as usize).checked_add(end).is_none() {
+        return;
+    }
+    let src = ItemSrc::Ptr((g.ptr as *const u8).wrapping_add(off) as *const c_void);
+    let item = items.len();
+    items.push(PlanItem { key: kept[0].label.key, src, n: hi - lo, k, ks, plain_decode: kept.iter().any(|m| m.label.plain_decode) });
+    for m in kept {
+        views.push(LabelView { key: m.label.key, item, row0: m.row_offset - lo, n: m.n });
+    }
 }
 
 enum Phase {
     /// waiting for the first forward to finish and the weights to be resident
     Pending,
     Packing(Box<CodedPacker>),
-    Ready(CodedSet),
+    /// `mats`: label key -> its coded matrix (a row view of a packed one)
+    Ready { set: CodedSet, mats: HashMap<usize, CodedMat> },
     /// not coding this run: the reason, logged once
     Off,
 }
@@ -119,9 +279,7 @@ enum Phase {
 pub struct CodedState {
     mode: CodedMode,
     plan: Vec<PlanItem>,
-    /// tensors of the MTP head: coded like the rest, but plain decode never reads them, so the
-    /// `[coded]` line's byte counts (and `tools/prof/floor.py`) leave them out
-    mtp_keys: Vec<usize>,
+    views: Vec<LabelView>,
     phase: Phase,
     started: Option<Instant>,
     /// seconds `CodedPacker::start` held the calling thread (the slab allocation and the queueing)
@@ -130,33 +288,13 @@ pub struct CodedState {
 }
 
 impl CodedState {
-    /// Metadata only: no I/O, no device allocation.
+    /// Metadata only: no I/O, no device allocation.  Qwen4's dense weights, by store tensor id, in the order the
+    /// slab is laid out.
     pub fn new(w: &Weights, store: &ModelStore, mode: CodedMode) -> Self {
-        // `zero-trailer` is `force` with the trailers zeroed; `force` lifts the shape thresholds
-        // only: the escape / raw-block rule still decides per matrix
-        let force = matches!(mode, CodedMode::Force | CodedMode::ZeroTrailer);
-        let mut plan = Vec::new();
-        let mut mtp_keys = Vec::new();
-        let infos = store.infos();
-        let mut add = |id: usize, mtp: bool| {
-            let i = &infos[id];
-            // a weight the store does not warm (the MTP head when the drafter is DFlash2 or
-            // TENYAK_MTP=0) is never read: it gets no coded copy and is not promoted for one
-            if !store.should_warm(i) {
-                return;
-            }
-            if i.dtype != Dtype::BF16 || i.shape.len() != 2 || !i.is_contiguous() {
-                return;
-            }
-            let (n, k) = (i.shape[0], i.shape[1]);
-            if let Some(ks) = coded::plan_ks(n, k, force) {
-                plan.push(PlanItem { key: id, n, k, ks });
-                if mtp {
-                    mtp_keys.push(id);
-                }
-            }
-        };
+        let mut sources = Vec::new();
         if mode != CodedMode::Off {
+            // the MTP head is coded like the rest, but plain decode never reads it
+            let mut add = |id: usize, mtp: bool| sources.push((CodedLabel { key: id, plain_decode: !mtp }, CodedSource::Store(id)));
             add(w.lm_head, false);
             for l in &w.layers {
                 if let Some(g) = &l.gdn {
@@ -178,8 +316,37 @@ impl CodedState {
                 add(m.qsa.o_proj, true);
             }
         }
+        Self::from_sources(sources, store, mode)
+    }
+
+    /// Metadata only: no I/O, no device allocation.  Plans `sources` in order (a buffer group takes its first
+    /// member's place).  Labels' keys are unique, across the ones the store drops too.
+    pub fn from_sources(sources: Vec<(CodedLabel, CodedSource)>, store: &ModelStore, mode: CodedMode) -> Self {
+        assert_unique_keys(sources.iter().map(|(l, _)| l.key));
+        // `zero-trailer` is `force` with the trailers zeroed; `force` lifts the shape and byte thresholds:
+        // the escape / raw-block rule still decides per matrix
+        let force = matches!(mode, CodedMode::Force | CodedMode::ZeroTrailer);
+        let mut entries = Vec::new();
+        if mode != CodedMode::Off {
+            let infos = store.infos();
+            for (label, src) in sources {
+                match src {
+                    CodedSource::Store(id) => {
+                        let i = &infos[id];
+                        // a weight the store does not warm (the MTP head when the drafter is DFlash2 or
+                        // TENYAK_MTP=0) is never read: it gets no coded copy and is not promoted for one
+                        if !store.should_warm(i) || i.dtype != Dtype::BF16 || i.shape.len() != 2 || !i.is_contiguous() {
+                            continue;
+                        }
+                        entries.push((label, Entry::Store { id, n: i.shape[0], k: i.shape[1] }));
+                    }
+                    CodedSource::Buffer { ptr, n, k, row_offset } => entries.push((label, Entry::Buffer { ptr, n, k, row_offset })),
+                }
+            }
+        }
+        let (plan, views) = plan_entries(entries, force);
         let phase = if plan.is_empty() { Phase::Off } else { Phase::Pending };
-        Self { mode, plan, mtp_keys, phase, started: None, blocked_s: 0.0, ready_after_s: None }
+        Self { mode, plan, views, phase, started: None, blocked_s: 0.0, ready_after_s: None }
     }
 
     /// Device bytes the slab will take, exact from shapes (0 when coding is off).
@@ -193,11 +360,11 @@ impl CodedState {
 
     /// No further state change: packed, or not coding.  Graph capture waits for this.
     pub fn settled(&self) -> bool {
-        matches!(self.phase, Phase::Ready(_) | Phase::Off)
+        matches!(self.phase, Phase::Ready { .. } | Phase::Off)
     }
 
     pub fn ready(&self) -> bool {
-        matches!(self.phase, Phase::Ready(_))
+        matches!(self.phase, Phase::Ready { .. })
     }
 
     /// Where the pack is, for a benchmark's `state` line.
@@ -205,15 +372,15 @@ impl CodedState {
         match self.phase {
             Phase::Pending => CodedPhase::Pending,
             Phase::Packing(_) => CodedPhase::Packing,
-            Phase::Ready(_) => CodedPhase::Ready,
+            Phase::Ready { .. } => CodedPhase::Ready,
             Phase::Off => CodedPhase::Off,
         }
     }
 
-    /// Matrices with a coded copy.
+    /// Packed matrices (a buffer group is one matrix, however many labels read it).
     pub fn len(&self) -> usize {
         match &self.phase {
-            Phase::Ready(s) => s.len(),
+            Phase::Ready { set, .. } => set.len(),
             _ => 0,
         }
     }
@@ -222,17 +389,20 @@ impl CodedState {
         self.len() == 0
     }
 
-    /// The coded copy of tensor `id`, once packed.
-    pub fn get(&self, id: usize) -> Option<&CodedMat> {
+    /// The coded copy of the matrix labelled `key` (a store tensor id for Qwen4), once packed: for a buffer
+    /// source, a row view of the group's packed matrix.
+    pub fn get(&self, key: usize) -> Option<&CodedMat> {
         match &self.phase {
-            Phase::Ready(s) => s.get(id),
+            Phase::Ready { mats, .. } => mats.get(&key),
             _ => None,
         }
     }
 
-    /// The weight operand for tensor `id`, whose raw device copy is `raw`.
-    pub fn w(&self, id: usize, raw: *const std::os::raw::c_void) -> W<'_> {
-        match self.get(id) {
+    /// The weight operand for the matrix labelled `key`, whose raw device copy is `raw`.  For a buffer source
+    /// `raw` is the label's own first row (the buffer's `row_offset` rows in), which is what the GEMM streams
+    /// whenever the coded kernel declines.
+    pub fn w(&self, key: usize, raw: *const c_void) -> W<'_> {
+        match self.get(key) {
             Some(c) => W::Coded { raw, c },
             None => W::Raw(raw),
         }
@@ -322,6 +492,7 @@ impl CodedState {
         }
         eprintln!("[coded] off for this run: {reason}");
         self.plan.clear();
+        self.views.clear();
         self.phase = Phase::Off;
     }
 
@@ -331,8 +502,11 @@ impl CodedState {
         memguard::check_fits_margin(bytes, memguard::MARGIN, "the coded weight copy")?;
         let mut items = Vec::with_capacity(self.plan.len());
         for p in &self.plan {
-            let w = store.device_ptr(p.key)?;
-            items.push(PackItem { key: p.key, w: w as *const _, n: p.n, k: p.k, ks: p.ks });
+            let w = match p.src {
+                ItemSrc::Store(id) => store.device_ptr(id)? as *const c_void,
+                ItemSrc::Ptr(ptr) => ptr,
+            };
+            items.push(PackItem { key: p.key, w, n: p.n, k: p.k, ks: p.ks });
         }
         let t0 = Instant::now();
         self.started = Some(t0);
@@ -353,7 +527,8 @@ impl CodedState {
         // (2 MiB-aligned items, a raw-table reserve per item), not bytes read.  MTP-head matrices
         // are left out: plain decode does not read them.
         let (mut raw_replaced, mut coded_read, mut counted) = (0u64, 0u64, 0usize);
-        for r in set.report.iter().filter(|r| r.accepted && !self.mtp_keys.contains(&r.key)) {
+        let off_plain: HashSet<usize> = self.plan.iter().filter(|p| !p.plain_decode).map(|p| p.key).collect();
+        for r in set.report.iter().filter(|r| r.accepted && !off_plain.contains(&r.key)) {
             raw_replaced += (r.n * r.k * 2) as u64;
             coded_read += r.blocks * coded::BLK as u64 + r.raw_blocks * coded::RAW_BLK_BYTES as u64;
             counted += 1;
@@ -370,16 +545,22 @@ impl CodedState {
         }
         self.ready_after_s = self.started.map(|t| t.elapsed().as_secs_f64());
         if accepted == 0 {
-            Phase::Off
-        } else {
-            Phase::Ready(set)
+            return Phase::Off;
         }
+        // every label reads its rows of the packed matrix its item became (a store tensor's view is the matrix itself)
+        let mut mats = HashMap::new();
+        for v in &self.views {
+            if let Some(m) = set.get(self.plan[v.item].key).and_then(|m| m.rows(v.row0, v.n)) {
+                mats.insert(v.key, m);
+            }
+        }
+        Phase::Ready { set, mats }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::headroom_verdict;
+    use super::*;
 
     const GIB: u64 = 1 << 30;
     fn g(x: f64) -> u64 {
@@ -409,5 +590,196 @@ mod tests {
         // weights already resident count nothing against it
         assert!(headroom_verdict(g(121.6), g(30.0), g(67.7), g(67.7), g(2.80), Some(g(7.0))).is_none());
         assert!(headroom_verdict(g(121.6), g(30.0), g(67.7), g(67.7), g(2.80), Some(g(6.0))).is_some());
+    }
+
+    // ------------------------------------------------------------------ the planner (CPU only: no store, no device)
+
+    /// `plan_ks` follows the K split `TENYAK_SKINNY_BIG_N` sets: with it set these shape tests assert something else.
+    fn default_split() {
+        assert!(std::env::var_os("TENYAK_SKINNY_BIG_N").is_none(), "run these tests with TENYAK_SKINNY_BIG_N unset");
+    }
+
+    fn lab(key: usize) -> CodedLabel {
+        CodedLabel { key, plain_decode: true }
+    }
+    fn mtp(key: usize) -> CodedLabel {
+        CodedLabel { key, plain_decode: false }
+    }
+    fn store(id: usize, n: usize, k: usize) -> Entry {
+        Entry::Store { id, n, k }
+    }
+    fn buf(ptr: usize, n: usize, k: usize, row_offset: usize) -> Entry {
+        Entry::Buffer { ptr: ptr as *const c_void, n, k, row_offset }
+    }
+    fn at(ptr: usize, byte_off: usize) -> ItemSrc {
+        ItemSrc::Ptr((ptr + byte_off) as *const c_void)
+    }
+    fn view(key: usize, item: usize, row0: usize, n: usize) -> LabelView {
+        LabelView { key, item, row0, n }
+    }
+
+    /// Qwen4's dense shapes in the order `CodedState::new` walks them: the plan, its keys and its slab do not move.
+    #[test]
+    fn store_entries_keep_order_and_keys() {
+        default_split();
+        // (store id, n, k, plain decode), with a matrix the rules refuse in the middle and the MTP head last
+        let walk = [
+            (900, 248320, 2048, true),
+            (12, 8192, 2048, true),
+            (5, 4096, 2048, true),
+            (77, 2048, 4096, true),
+            (78, 64, 128, true), // below every threshold: not planned
+            (3, 2048, 2048, true),
+            (41, 2048, 4096, false),
+            (42, 2048, 2048, false),
+        ];
+        let entries: Vec<_> = walk.iter().map(|&(id, n, k, plain)| (CodedLabel { key: id, plain_decode: plain }, store(id, n, k))).collect();
+        let (items, views) = plan_entries(entries, false);
+        let want: Vec<(usize, usize, usize, i32, bool)> = vec![
+            (900, 248320, 2048, 1, true),
+            (12, 8192, 2048, 1, true),
+            (5, 4096, 2048, 1, true),
+            (77, 2048, 4096, 2, true),
+            (3, 2048, 2048, 2, true),
+            (41, 2048, 4096, 2, false),
+            (42, 2048, 2048, 2, false),
+        ];
+        let got: Vec<_> = items.iter().map(|i| (i.key, i.n, i.k, i.ks, i.plain_decode)).collect();
+        assert_eq!(got, want);
+        for (i, it) in items.iter().enumerate() {
+            assert_eq!(it.src, ItemSrc::Store(it.key), "the pack key and the store tensor are the same id");
+            assert_eq!(views[i], view(it.key, i, 0, it.n), "a store tensor's view is the whole matrix");
+        }
+        assert_eq!(views.len(), items.len());
+        let shapes: Vec<_> = items.iter().map(|i| (i.n, i.k, i.ks)).collect();
+        let by_hand = [(248320, 2048, 1), (8192, 2048, 1), (4096, 2048, 1), (2048, 4096, 2), (2048, 2048, 2), (2048, 4096, 2), (2048, 2048, 2)];
+        assert_eq!(coded::slab_bytes(&shapes), coded::slab_bytes(&by_hand));
+        // `force` plans the matrix the shape thresholds refuse too
+        let entries: Vec<_> = walk.iter().map(|&(id, n, k, plain)| (CodedLabel { key: id, plain_decode: plain }, store(id, n, k))).collect();
+        assert_eq!(plan_entries(entries, true).0.len(), 8);
+    }
+
+    #[test]
+    fn kv_w_halves_share_one_matrix() {
+        default_split();
+        let ptr = 0x1000_0000;
+        // k = 4096 qualifies today: the whole matrix and its two 1,024-row halves are KS 2 with 2 blocks a slice
+        let (items, views) = plan_entries(vec![(lab(1), buf(ptr, 2048, 4096, 0)), (lab(2), buf(ptr, 1024, 4096, 0)), (lab(3), buf(ptr, 1024, 4096, 1024))], false);
+        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(views, vec![view(1, 0, 0, 2048), view(2, 0, 0, 1024), view(3, 0, 1024, 1024)]);
+        let shapes: Vec<_> = items.iter().map(|i| (i.n, i.k, i.ks)).collect();
+        assert_eq!(coded::slab_bytes(&shapes), coded::slab_bytes(&[(2048, 4096, 2)]), "the slab holds one matrix, not three");
+        // only the halves, at offsets 512 and 1536: the item starts at the hull's first row
+        let (items, views) = plan_entries(vec![(lab(2), buf(ptr, 1024, 4096, 512)), (lab(3), buf(ptr, 1024, 4096, 1536))], false);
+        assert_eq!(items, vec![PlanItem { key: 2, src: at(ptr, 512 * 4096 * 2), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(views, vec![view(2, 0, 0, 1024), view(3, 0, 1024, 1024)]);
+        // another buffer, or another K, is another matrix
+        let (items, _) = plan_entries(vec![(lab(1), buf(ptr, 2048, 4096, 0)), (lab(2), buf(ptr + 0x100, 2048, 4096, 0)), (lab(3), buf(ptr, 2048, 2048, 0))], false);
+        assert_eq!(items.len(), 3);
+    }
+
+    /// The five matrices #69 would code (`models/inkling-2-mini`) all grow under 1,024-weight blocks: nothing is planned.
+    #[test]
+    fn inkling_shapes_plan_nothing() {
+        default_split();
+        let ptr = 0x2000_0000;
+        let entries = || {
+            vec![
+                (lab(1), buf(ptr, 2048, 2304, 0)),         // kv_w
+                (lab(2), buf(ptr, 1024, 2304, 0)),         // its K half
+                (lab(3), buf(ptr, 1024, 2304, 1024)),      // its V half
+                (lab(4), buf(ptr + 0x4000_0000, 6552, 2304, 0)), // qrg_sink_w
+                (lab(5), store(10, 2304, 3072)),           // wo_ud
+                (lab(6), store(11, 200058, 2304)),         // lm_head
+            ]
+        };
+        let (items, views) = plan_entries(entries(), false);
+        assert!(items.is_empty() && views.is_empty(), "{items:?}");
+        // the test modes lift the byte rule: kv_w and its halves are one item, then qrg_sink_w, wo_ud and lm_head
+        let (items, views) = plan_entries(entries(), true);
+        let shapes: Vec<_> = items.iter().map(|i| (i.key, i.n, i.k, i.ks)).collect();
+        assert_eq!(shapes, vec![(1, 2048, 2304, 2), (4, 6552, 2304, 1), (5, 2304, 3072, 2), (6, 200058, 2304, 1)]);
+        assert_eq!(views.len(), 6);
+    }
+
+    /// The tiny test models' shapes (K <= 256) can never save bytes, so the gate's tiny coded rows run on `force`
+    /// planning them anyway: `[coded] N/M` with N > 0 (`tools/gate` `CODED_RAN`).
+    #[test]
+    fn tiny_shapes_plan_under_force_only() {
+        default_split();
+        let tiny = [(64, 128), (128, 64), (128, 128), (128, 256), (256, 128), (512, 128)];
+        let entries = || tiny.iter().enumerate().map(|(i, &(n, k))| (lab(i), store(i, n, k))).collect::<Vec<_>>();
+        assert!(plan_entries(entries(), false).0.is_empty());
+        let (items, views) = plan_entries(entries(), true);
+        assert_eq!(items.len(), tiny.len());
+        assert!(items.iter().all(|i| i.ks == 2));
+        assert_eq!(views.len(), tiny.len());
+    }
+
+    /// A member whose own rows split K another way than the packed matrix would be served the raw copy by the
+    /// dispatcher: it gets no view, and rows nobody reads are not packed.
+    #[test]
+    fn view_with_another_k_split_gets_no_view() {
+        default_split();
+        let ptr = 0x3000_0000;
+        // hull 4096 rows: KS 1; the 2048-row halves are KS 2
+        let (items, views) = plan_entries(vec![(lab(1), buf(ptr, 4096, 2048, 0)), (lab(2), buf(ptr, 2048, 2048, 0)), (lab(3), buf(ptr, 2048, 2048, 2048))], false);
+        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 4096, k: 2048, ks: 1, plain_decode: true }]);
+        assert_eq!(views, vec![view(1, 0, 0, 4096)]);
+        // the halves alone: the hull is KS 1, nobody reads it as KS 1: nothing is planned
+        let (items, views) = plan_entries(vec![(lab(2), buf(ptr, 2048, 2048, 0)), (lab(3), buf(ptr, 2048, 2048, 2048))], false);
+        assert!(items.is_empty() && views.is_empty());
+        // a KS 2 member outside the rows of the KS 1 survivor is dropped with its rows: the item starts at the survivor's
+        // first row, and its key and plain-decode flag are the survivor's
+        let (items, views) = plan_entries(vec![(lab(7), buf(ptr, 1024, 4096, 0)), (mtp(8), buf(ptr, 4096, 4096, 1024))], false);
+        assert_eq!(items, vec![PlanItem { key: 8, src: at(ptr, 1024 * 4096 * 2), n: 4096, k: 4096, ks: 1, plain_decode: false }]);
+        assert_eq!(views, vec![view(8, 0, 0, 4096)]);
+        // a member the rules refuse (an empty slice, rows past usize) neither packs nor poisons the group
+        let (items, views) = plan_entries(
+            vec![(lab(1), buf(ptr, 0, 4096, 0)), (lab(2), buf(ptr, 1024, 4096, usize::MAX)), (lab(3), buf(ptr, 2048, 4096, 0)), (lab(4), buf(ptr, 16, 4096, 8192))],
+            false,
+        );
+        assert_eq!(items, vec![PlanItem { key: 3, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(views, vec![view(3, 0, 0, 2048)]);
+    }
+
+    #[test]
+    fn group_needs_aligned_ptr() {
+        default_split();
+        let one = |ptr: usize| plan_entries(vec![(lab(1), buf(ptr, 2048, 4096, 0))], false).0.len();
+        assert_eq!(one(0x1000_0000), 1);
+        assert_eq!(one(0x1000_0008), 0, "8-byte aligned");
+        assert_eq!(one(0x1000_0001), 0);
+        assert_eq!(one(0), 0, "null");
+    }
+
+    #[test]
+    fn groups_take_their_first_members_place() {
+        default_split();
+        let (a, b) = (0x1000_0000, 0x5000_0000);
+        let (items, views) = plan_entries(
+            vec![(lab(1), store(1, 4096, 2048)), (lab(2), buf(a, 2048, 4096, 0)), (lab(3), store(3, 8192, 2048)), (lab(4), buf(b, 2048, 4096, 0)), (lab(5), buf(a, 1024, 4096, 1024))],
+            false,
+        );
+        assert_eq!(items.iter().map(|i| i.key).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        // views are listed per item: label 5 reads the second half of the group item that label 2 opened
+        assert_eq!(views, vec![view(1, 0, 0, 4096), view(2, 1, 0, 2048), view(5, 1, 1024, 1024), view(3, 2, 0, 8192), view(4, 3, 0, 2048)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "used twice")]
+    fn duplicate_keys_panic() {
+        let _ = plan_entries(vec![(lab(1), store(1, 4096, 2048)), (lab(1), store(2, 4096, 2048))], false);
+    }
+
+    #[test]
+    fn mtp_only_items_leave_plain_decode() {
+        default_split();
+        let ptr = 0x1000_0000;
+        let flag = |a: CodedLabel, b: CodedLabel| plan_entries(vec![(a, buf(ptr, 2048, 4096, 0)), (b, buf(ptr, 2048, 4096, 0))], false).0[0].plain_decode;
+        assert!(flag(lab(1), mtp(2)));
+        assert!(flag(mtp(1), lab(2)));
+        assert!(!flag(mtp(1), mtp(2)));
+        assert!(!plan_entries(vec![(mtp(1), store(1, 2048, 2048))], false).0[0].plain_decode);
     }
 }
