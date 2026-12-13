@@ -43,7 +43,7 @@ pub fn fused(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
 /// [`crate::row_window`]).  Every row of a call goes through the same
 /// arithmetic in these kernels whatever `t` is, so a speculative verify of up to
 /// 16 rows computes each row bit-identically to a one-row decode step; the
-/// unfused cuBLASLt path rounds differently, and a verify through it can flip a
+/// unfused path rounds differently, and a verify through it can flip a
 /// near-tie that plain decoding would not.
 pub fn small(t: usize, h: usize, hc_count: usize, low: usize) -> bool {
     // a malformed value never gets here in an engine: `with_kv_mtp_options` refused it
