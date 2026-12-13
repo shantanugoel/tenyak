@@ -19,7 +19,8 @@
 //! block.  Every
 //! request's tokens with speculation on (the drafter's default, and MTP
 //! k = 3) must equal its tokens with speculation off, and every output must
-//! parse (JSON, or tool calls of an offered tool).
+//! parse (JSON, or tool calls of an offered tool); a request with thinking off
+//! must come back with no reasoning.
 //!
 //! Negative control: the same speculative run with each verify's rows all
 //! masked from the grammar state at the start of the step (the hooks see a
@@ -234,7 +235,7 @@ fn main() {
     };
     let larks: Vec<String> = cases
         .iter()
-        .map(|c| build_lark(fmt, &c.spec, tool_tokens).expect("grammar").expect("a grammar"))
+        .map(|c| build_lark(fmt, &c.spec, tool_tokens, c.thinking).expect("grammar").expect("a grammar"))
         .collect();
 
     // ---- one run of all four ------------------------------------------------
@@ -332,13 +333,16 @@ fn main() {
             }
         };
         let ended = o.tokens.last() == Some(&im_end);
+        // a thinking-off request has no reasoning (#97: Inkling's effort-0 prompt
+        // alone does not stop it, so its grammar admits no thinking message)
+        let reasoned = c.thinking || !o.reasoning.is_empty();
         check(
-            &format!("plain, {}: output valid and ended by {}", c.name, fmt.end_of_turn_token()),
-            valid && ended,
+            &format!("plain, {}: output valid{} and ended by {}", c.name, if c.thinking { "" } else { ", no reasoning" }, fmt.end_of_turn_token()),
+            valid && ended && (c.thinking || o.reasoning.is_empty()),
             format!(
                 "{} tokens{}: {:?}",
                 o.tokens.len(),
-                if c.thinking { format!(", {} chars of reasoning", o.reasoning.len()) } else { String::new() },
+                if reasoned { format!(", {} chars of reasoning", o.reasoning.len()) } else { String::new() },
                 if c.spec.json.is_some() { o.content.clone() } else { tok.decode(&o.tokens) }
             ),
         );

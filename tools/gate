@@ -30,7 +30,8 @@ Stages
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid
-           responses accepted, corrupted ones rejected where they go wrong)
+           responses accepted, corrupted ones rejected where they go wrong; Qwen4,
+           and Inkling when it is present)
   sanitize compute-sanitizer over the tiny-model checks, one at a time (~6 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
@@ -78,7 +79,8 @@ Stages
            tokenized with Inkling's own tokenizer (tenyak_engine::benchprompt);
            --kv-cache-dtype fp8 (issue #62): NLL, KLD and the decoded tail against
            bf16 KV next to bf16's own chunk-size floor (essay), and DSpark == plain
-           under fp8 KV
+           under fp8 KV; structcheck (grammar-constrained requests under DSpark ==
+           plain; a thinking-off request comes back with no reasoning, issue #97)
            A metric outside its tolerance is re-measured A/B against the base
            build (--base, default: the commit the baseline was recorded at),
            alternating runs, before it is called a regression.
@@ -869,6 +871,9 @@ class Gate:
               detail_re=r"videoproccheck: \d+ cases.*")
         check("grammarcheck", [f"{T}/grammarcheck", MODEL], r"grammarcheck: PASS",
               detail_re=r"^(all cases: .*?);")
+        if os.path.isdir(os.path.join(ROOT, INK_MODEL)):  # CPU only; the one run of Inkling's grammar cases
+            check("grammarcheck inkling", [f"{T}/grammarcheck", INK_MODEL], r"grammarcheck: PASS",
+                  detail_re=r"^(all cases: .*?);")
         return items
 
     def stage_fast(self):
@@ -1208,6 +1213,8 @@ class Gate:
     # ---- inkling --------------------------------------------------------
     def stage_inkling(self):
         self.stage_exact("inkling", INK_MODEL, "inkling_", hold=None)  # no Inkling holder
+        self.expect("inkling", "structcheck DSpark", [f"{T}/structcheck", INK_MODEL], r"structcheck: PASS",
+                    real=True, hold=None, detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
         self.inkling_kv_fp8()
         self.inkling_moed()
 

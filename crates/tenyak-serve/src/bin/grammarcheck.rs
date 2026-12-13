@@ -8,7 +8,8 @@
 //! token and checks that every token is allowed by the mask computed before
 //! it and that the end-of-turn token is allowed at the end; then feeds a
 //! corrupted response (the negative control) and checks that the mask rejects
-//! it, at the position where it goes wrong.  Reports the time per mask and per
+//! it, at the position where it goes wrong (for Inkling2 with thinking off, a
+//! thinking message is such a corruption).  Reports the time per mask and per
 //! mask application on a full-width logits row.  Nothing here touches the
 //! GPU.
 
@@ -23,6 +24,9 @@ use tenyak_tokenizer::{ChatFormat, Tokenizer};
 struct Case {
     name: &'static str,
     spec: Spec,
+    /// The request has thinking on (`build_lark`'s `thinking`).  Only Inkling2's
+    /// grammar depends on it: with it off no thinking message is admitted.
+    thinking: bool,
     good: String,
     /// A response that must be rejected, and the byte offset of its first
     /// wrong character.
@@ -106,36 +110,42 @@ fn qwen4_cases(nested: Value, good: &str) -> Vec<Case> {
         Case {
             name: "json_schema: nested object, enum, array, $ref, anyOf, pattern",
             spec: schema_spec(nested.clone()),
+            thinking: true,
             good: good.into(),
             bad: good.replace("\"admin\"", "\"root\""),
         },
         Case {
             name: "json_schema: array bounds (maxItems 3)",
             spec: schema_spec(nested.clone()),
+            thinking: true,
             good: good.replace(r#"["math", "engines"]"#, r#"["a", "b", "c"]"#),
             bad: good.replace(r#"["math", "engines"]"#, r#"["a", "b", "c", "d"]"#),
         },
         Case {
             name: "json_schema: the pattern of a $ref'd property",
             spec: schema_spec(nested),
+            thinking: true,
             good: good.into(),
             bad: good.replace("12345", "1234x"),
         },
         Case {
             name: "json_object",
             spec: schema_spec(json!({"type": "object"})),
+            thinking: true,
             good: "{\n  \"anything\": [1, 2.5, null, {\"x\": true}]\n}".into(),
             bad: "[1, 2]".into(),
         },
         Case {
             name: "tool_choice required: one call, raw string, enum, integer",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: false },
+            thinking: true,
             good: tc("<function=get_weather>\n<parameter=city>\nParis, France\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"),
             bad: tc("<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=unit>\nkelvin\n</parameter>\n</function>\n"),
         },
         Case {
             name: "tool_choice required: parallel calls, $ref'd object parameter",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: true },
+            thinking: true,
             good: tc("<function=search>\n<parameter=query>\nrust llguidance\n</parameter>\n<parameter=filters>\n{\"site\": \"github.com\"}\n</parameter>\n</function>\n")
                 + "\n"
                 + &tc("<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=days>\n1\n</parameter>\n</function>\n"),
@@ -144,12 +154,14 @@ fn qwen4_cases(nested: Value, good: &str) -> Vec<Case> {
         Case {
             name: "tool_choice named: only that function",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Named("search".into()), parallel: true },
+            thinking: true,
             good: tc("<function=search>\n<parameter=query>\na\nmulti-line </parameter> query\n</parameter>\n</function>\n"),
             bad: tc("<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"),
         },
         Case {
             name: "strict tool under auto: text, then a constrained call",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Auto, parallel: true },
+            thinking: true,
             good: "Let me look that up.".to_string()
                 + &tc("<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n"),
             bad: "Let me look that up.".to_string()
@@ -168,42 +180,49 @@ fn inkling2_cases(nested: Value, good: &str) -> Vec<Case> {
         Case {
             name: "json_schema: nested object, enum, array, $ref, anyOf, pattern",
             spec: schema_spec(nested.clone()),
+            thinking: true,
             good: txt(good),
             bad: txt(&good.replace("\"admin\"", "\"root\"")),
         },
         Case {
             name: "json_schema: optional thinking block before JSON",
             spec: schema_spec(nested.clone()),
+            thinking: true,
             good: think("Let me construct the JSON.") + &txt(good),
             bad: think("Let me construct the JSON.") + &txt(&good.replace("\"admin\"", "\"root\"")),
         },
         Case {
             name: "json_schema: multiple thinking blocks + array bounds (maxItems 3)",
             spec: schema_spec(nested.clone()),
+            thinking: true,
             good: think("step 1") + &think("step 2") + &txt(&good.replace(r#"["math", "engines"]"#, r#"["a", "b", "c"]"#)),
             bad: think("step 1") + &txt(&good.replace(r#"["math", "engines"]"#, r#"["a", "b", "c", "d"]"#)),
         },
         Case {
             name: "json_schema: the pattern of a $ref'd property",
             spec: schema_spec(nested),
+            thinking: true,
             good: txt(good),
             bad: txt(&good.replace("12345", "1234x")),
         },
         Case {
             name: "json_object",
             spec: schema_spec(json!({"type": "object"})),
+            thinking: true,
             good: txt("{\n  \"anything\": [1, 2.5, null, {\"x\": true}]\n}"),
             bad: txt("[1, 2]"),
         },
         Case {
             name: "tool_choice required: one call, string, enum, integer",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: false },
+            thinking: true,
             good: tc("get_weather", r#"{"city":"Paris, France","unit":"celsius","days":3}"#),
             bad: tc("get_weather", r#"{"city":"Paris","unit":"kelvin"}"#),
         },
         Case {
             name: "tool_choice required: thinking + parallel calls, $ref'd object parameter",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: true },
+            thinking: true,
             good: think("Calling search then weather.")
                 + &tc("search", r#"{"query":"rust llguidance","filters":{"site":"github.com"}}"#)
                 + &tc("get_weather", r#"{"city":"Oslo","days":1}"#),
@@ -212,26 +231,54 @@ fn inkling2_cases(nested: Value, good: &str) -> Vec<Case> {
         Case {
             name: "tool_choice named: only that function",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Named("search".into()), parallel: true },
+            thinking: true,
             good: tc("search", r#"{"query":"a\nmulti-line query"}"#),
             bad: tc("get_weather", r#"{"city":"Paris","days":3}"#),
         },
         Case {
             name: "tool_choice required: header name must match JSON name",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: false },
+            thinking: true,
             good: tc("get_weather", r#"{"city":"Rome","days":2}"#),
             bad: "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"search\",\"args\":{\"query\":\"Rome\"}}<|end_message|>".into(),
         },
         Case {
             name: "strict tool under auto: text, then a constrained call",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Auto, parallel: true },
+            thinking: true,
             good: txt("Let me look that up.") + &tc("get_weather", r#"{"city":"Rome","days":2}"#),
             bad: txt("Let me look that up.") + &tc("get_weather", r#"{"city":"Rome","days":20}"#),
         },
         Case {
             name: "strict tool under auto: text only",
             spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Auto, parallel: true },
+            thinking: true,
             good: txt("It is sunny today."),
             bad: tc("get_weather", r#"{"city":"Rome","days":20}"#),
+        },
+        // Thinking off (#97): the effort-0 prompt does not stop Inkling reasoning, so
+        // the grammar admits no thinking message.  Each bad response is the good one
+        // behind a thinking message, so the control is rejected at token 1.
+        Case {
+            name: "json_schema, thinking off: no thinking message",
+            spec: schema_spec(nested_schema()),
+            thinking: false,
+            good: txt(good),
+            bad: think("Let me construct the JSON.") + &txt(good),
+        },
+        Case {
+            name: "tool_choice required, thinking off: no thinking message",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Required, parallel: false },
+            thinking: false,
+            good: tc("get_weather", r#"{"city":"Rome","days":2}"#),
+            bad: think("Calling the weather tool.") + &tc("get_weather", r#"{"city":"Rome","days":2}"#),
+        },
+        Case {
+            name: "strict tool under auto, thinking off: no thinking message",
+            spec: Spec { json: None, tools: vec![weather(), search()], choice: ToolChoice::Auto, parallel: true },
+            thinking: false,
+            good: txt("Let me look that up.") + &tc("get_weather", r#"{"city":"Rome","days":2}"#),
+            bad: think("Let me think.") + &txt("Let me look that up.") + &tc("get_weather", r#"{"city":"Rome","days":2}"#),
         },
     ]
 }
@@ -329,7 +376,7 @@ fn main() {
     let mut all_mask = Vec::new();
     let mut all_apply = Vec::new();
     for c in cases(fmt) {
-        let lark = match build_lark(fmt, &c.spec, tools) {
+        let lark = match build_lark(fmt, &c.spec, tools, c.thinking) {
             Ok(Some(l)) => l,
             Ok(None) => {
                 println!("FAIL {}: no grammar", c.name);
@@ -403,7 +450,7 @@ fn main() {
         ("a dangling $ref", json!({"$ref": "#/$defs/missing"})),
         ("an unsatisfiable schema", json!({"type": "integer", "minimum": 5, "maximum": 1})),
     ] {
-        let lark = build_lark(fmt, &schema_spec(s), tools).unwrap().unwrap();
+        let lark = build_lark(fmt, &schema_spec(s), tools, true).unwrap().unwrap();
         match g.compile(&lark) {
             Err(e) => println!("ok   refused: {name} ({})", e.lines().next().unwrap_or("")),
             Ok(_) => {

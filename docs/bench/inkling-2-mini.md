@@ -400,7 +400,5 @@ unchanged), 1x after 52. What vouches for the change:
   (0.008× the floor; both controls fail the bar of 2× the floor by two orders of magnitude.) `tools/gate inkling`
   gates the same two rows.
 - DSpark equals plain at 1x and 4x with the new default (`multibench`, and the gate's rows); `logprobcheck --spec-only`
-  passes; `structcheck` has one failing row, "plain, json_schema, sampled (seed 7)" (the sampled output runs on to the
-  200-token cap without closing the object), and fails identically on `f509cae` and with
-  `TENYAK_INKLING_MOED_MAX_T=0`, so it is not from this change (it is outside the gate, which runs `structcheck` on
-  Qwen4 only); its DSpark-equals-plain rows and both controls pass.
+  passes; `structcheck` passes every row after #97 (its sampled seed-7 row failed before, and not because of this
+  change: the grammar let a thinking-off request reason past its token budget), and `tools/gate inkling` runs it.

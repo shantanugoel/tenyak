@@ -472,7 +472,8 @@ impl ChatStreamState {
     /// Whether the grammar mask applies to the next token.
     ///
     /// Qwen4's grammar starts after `</think>`; Inkling2's grammar includes
-    /// the optional thinking blocks and stays active from token 0.
+    /// the thinking messages (only when thinking is on) and stays active from
+    /// token 0.
     fn grammar_active(&self) -> bool {
         match self {
             ChatStreamState::Qwen4 { in_reasoning, .. } => !*in_reasoning,
@@ -1160,6 +1161,7 @@ mod tests {
             ChatFormat::Inkling2,
             &Spec { json: Some(schema), tools: Vec::new(), choice: ToolChoice::Auto, parallel: true },
             None,
+            true,
         )
         .unwrap()
         .unwrap();
@@ -1306,6 +1308,7 @@ mod tests {
             ChatFormat::Qwen4,
             &Spec { json: Some(schema), tools: Vec::new(), choice: ToolChoice::Auto, parallel: true },
             Some(toks),
+            true,
         )
         .unwrap()
         .unwrap();
