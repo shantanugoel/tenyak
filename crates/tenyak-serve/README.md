@@ -475,11 +475,13 @@ its token tables built from this tokenizer, `src/grammar.rs`):
 | tools with `"strict": true`, `tool_choice` `auto` | free text and/or calls; a call to a strict tool follows its schema |
 | `response_format` together with tools under `auto` | either the JSON content or tool calls |
 
-* **Thinking.** With thinking on, the reasoning block is not constrained; the
-  grammar starts after `</think>`.  With it off (the template has already
-  written `<think></think>`) it applies from the first token.  A reasoning
-  block that runs into `max_tokens` leaves no room for the answer
-  (`finish_reason: "length"`), as it would without a grammar.
+* **Thinking.** With thinking on, reasoning is not constrained: Qwen4's
+  grammar starts after `</think>`, Inkling's admits `<|content_thinking|>`
+  messages before the constrained one.  With it off the response has none:
+  Qwen4's template has already written `<think></think>`, and Inkling's grammar
+  admits no thinking message (its effort-0 prompt alone does not stop it
+  reasoning).  Reasoning that runs into `max_tokens` leaves no room for the
+  answer (`finish_reason: "length"`), as it would without a grammar.
 * **Tool calls** are the chat template's own format (`<tool_call>` /
   `<function=…>` / `<parameter=…>`), which the response parser reads back into
   `tool_calls`.  Parameters come in the schema's order, required ones always,

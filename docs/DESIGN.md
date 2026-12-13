@@ -529,10 +529,16 @@ the request's `RequestHooks::sample`, which sets every token the grammar does
 not allow to `-inf` before the sampler runs, and `on_token` advances the
 matcher over the committed token.
 
-* **Thinking.** The mask applies only outside the reasoning block: with
+* **Thinking.** Qwen4: the mask applies only outside the reasoning block: with
   thinking on, the template ends in `<think>` and the grammar starts after
   `</think>`; with it off the template ends in `<think></think>` and the
-  grammar applies from the first token.
+  grammar applies from the first token.  Inkling has no block to close: its
+  grammar applies from token 0 and itself admits `<|content_thinking|>`
+  messages only when thinking is on (`build_lark`'s `thinking`, from
+  `Thinking::opened`).  Effort 0 is just a line in the system message and does
+  not stop it reasoning: until #97 the grammar admitted thinking regardless,
+  and a thinking-off request spent 177 of its 200 tokens reasoning and ran out
+  of budget inside the JSON.
 * **Speculation.** A verify offers its rows to `pick` in order and row `i`
   only after rows `0..i` committed their drafts (`Engine::spec_verify`,
   `spec_verify_multi`), so the mask for row `i` is the matcher after the
