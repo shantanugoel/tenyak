@@ -69,11 +69,11 @@ hyper-connection matrices #71 adds on top are counted separately below.)
 
 FP8 reads 5.64 GB/token (trunk 3.62, routed experts 1.01, `lm_head` 1.02) if every dense matrix is
 streamed as stored: a **24.0 ms floor** at 235 GB/s. With the coded copy the dense and hyper-connection matrices a
-decode token reads come to 4,222 MB raw but **3,207 MB read** (0.7597×: 279 of 283 matrices coded, the four kept raw
-being 2048×2048, 2048×4096 and two hyper-connection matrices above their 4 % raw-block rule; each raw-flagged block counted at 1,552 + 2,048 B;
-the MTP head's matrices are not read by plain decode and are left out), so what the hardware has to move is
-4.63 GB, a **19.7 ms floor**. `tools/prof/floor.py MODEL --coded-log CTXBENCH.log` prints both from the engine's
-`[coded] ... raw_replaced_bytes= coded_read_bytes=` line.
+decode token reads come to 4,222 MB raw but **3,207 MB read** (0.7597×: 271 of the 275 trunk matrices coded, 279 of
+283 with the MTP head's eight, which plain decode does not read; the four kept raw are 2048×2048, 2048×4096 and
+two hyper-connection matrices above their 4 % raw-block rule; each raw-flagged block counted at 1,552 + 2,048 B),
+so what the hardware has to move is 4.63 GB, a **19.7 ms floor**. `tools/prof/floor.py MODEL --coded-log
+CTXBENCH.log` prints both from the engine's `[coded] ... raw_replaced_bytes= coded_read_bytes=` line.
 
 ### Decode by context: where the time goes
 
@@ -101,10 +101,11 @@ floor 24.84, **1.14×**) and 128k 29.10 ms (28.82, 25.17, **1.16×**). Same code
 The HC down / up matrices are read from the coded copy by the decode-sized kernels at every T ≤ 16, which takes
 158 MB/token off the bytes-read floor: **20.56 → 19.89 ms at 8k, 20.89 → 20.22 ms at 128k, 21.96 → 21.29 ms at
 512k** (`floor.py --coded-log`). End to end, A/B against `dad706b` (`ctxbench --slots 1 --len L --chunk L
---decode 256 --repeat 2`, pass 2, `tools/gpu --exclusive`, one holder, ABBA): 8k **23.88 → 23.33** ms/token
-(A 23.722 / 23.755 / 24.071 / 23.987, B 24.453 / 23.099 / 23.019 / 22.750 — the box was shared, so the B arm
-spread is 1.7 ms) and 128k **24.47 → 23.53** (A 24.620 / 24.439 / 24.404 / 24.406, B 23.707 / 23.478 / 23.508 /
-23.438; A/A spread 0.22).
+--decode 256 --repeat 2`, pass 2, `tools/gpu --exclusive`, one holder, ABBA): 128k **24.47 → 23.53** ms/token
+(A 24.620 / 24.439 / 24.404 / 24.406, B 23.707 / 23.478 / 23.508 / 23.438; A/A spread 0.22, so the 0.93 ms gain
+clears the bar of ≥ 0.4 ms and more than 2× the A/A spread). The 8k pair taken on a shared box, 23.88 → 23.33
+(A 23.722 / 23.755 / 24.071 / 23.987, B 24.453 / 23.099 / 23.019 / 22.750; 0.55 ms against an A/A spread of 0.35
+and a B spread of 1.7 ms), is **below that bar: pending a quiet-box re-run, and evidence neither way yet**.
 
 Where a step goes, in ms per token (nsys, last 32 graphed steps, PDL on; each kernel is charged only the time it
 adds past the previous kernel's end; per-kernel rows are in the traces `tools/prof/decbreak` writes):
@@ -230,7 +231,7 @@ route to mostly different experts.
 | run | prefill | decode (when measured) | notes |
 |---|---|---|---|
 | FP8, 1 × 128k | 4,865 tok/s | 33.2 ms/token | BF16: 4,893 tok/s, 35.3 ms |
-| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned when measured, before the row-batched indexer workspace (not re-run; `memplan` now plans 66.4 GiB for FP8 weights, bf16 KV, default drafter, with the 3.48 GiB coded decode copy) |
+| FP8, 1 × 1M | 395 s (2,653 tok/s) | 43.9 ms/token | 82.7 of 121.7 GiB planned when measured, before the row-batched indexer workspace (not re-run; at `dad706b` `memplan` plans 66.4 GiB for FP8 weights, bf16 KV, default drafter, with #60's 2.76 GiB coded decode copy; #71's hyper-connection part is not in that figure) |
 | FP8, 4 × 256k, DFlash2 | 251 s (4,175 tok/s) | 78.3 tok/s total | largest 4-slot config measured with bf16 KV and BF16 weights (4 × 512k now plans 117.8 GiB, see below) |
 
 - Decode in this table predates the coded dense weights (#60) and the multi-block select (#33). On `3b3d3a1`
@@ -248,13 +249,17 @@ route to mostly different experts.
   The indexer workspace (`memplan`, BF16) is capped at ~0.51 GiB from 128k up
   (smaller at shorter contexts); it was 2.02 GiB at 128k and 16.02 GiB at 1M.
   `memplan` at the default drafter (DFlash2, which dropped the MTP head's
-  buffers) and with the 3.48 GiB coded decode copy (#60 and #71, `TENYAK_CODED=0` drops
-  it, and the hyper-connection part goes first when memory is short): 1 × 1M plans 96.4 GiB (headroom 25.3; FP8 weights 66.4); 4 × 512k with
+  buffers), **at `dad706b` with #60's 2.76 GiB coded decode copy** (`TENYAK_CODED=0` drops
+  it): 1 × 1M plans 96.4 GiB (headroom 25.3; FP8 weights 66.4); 4 × 512k with
   BF16 weights and bf16 KV plans 117.8 GiB, headroom 3.9 (6.6 without the
   coded copy, which the engine then turns off), which on paper fits but leaves
   almost no page cache for the 38 GiB n-gram table (with fp8 KV: 98.4 GiB). Outputs are bit-identical (`qsaselcheck`, exactcheck at
   16k/128k/512k, `rowinv`, `schedbench`, `detcheck`). The 1M row above was not
-  re-run.
+  re-run. **#71 adds the hyper-connection part to that copy** (the 162 trunk down / up matrices, about 0.66 GiB
+  at this drafter, 3.42 GiB in all), which `memplan` holds to 16.7 GiB of plan headroom — the 8 GiB floor plus
+  the 8.0–8.7 GiB by which a plan overstates the real minimum — and drops first and alone below that line, with
+  the dense copy untouched (4 × 512k BF16 / bf16 sits at 3.9, so that row's plan does not move). Every figure in
+  this paragraph is `dad706b`'s; the re-run with the larger slab is pending.
 - Each sequence needs 61.6 MiB of fixed state plus 20.62 KiB per token
   (bf16 KV).
 - With BF16 weights, 4 × 512k with bf16 KV plans 117.8 GiB of 121.7 (headroom
@@ -294,6 +299,12 @@ three streaming slots kept decoding through the long prefill, a short chat corre
 `memplan`'s headroom overstated the real minimum by 8.0–8.7 GiB in the nine Qwen4 configs that ran (7.5 GiB in the 768k
 run that the watchdog stopped while the weights were still warming): 18.3 planned against 9.73, 13.1 against 5.08, 17.7
 against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailable` takes.
+
+**#71's hyper-connection copy adds about 0.66 GiB to these plans**, and the engine drops it first and alone when the
+plan headroom with it would fall under 16.7 GiB (the 8 GiB floor plus that 8.0–8.7 GiB gap), so the recommended rows
+keep it and the 3.9-headroom rows lose it. The 1 GiB of slack the engine allows for what still falls after the pack
+starts is provisional: the one run here that recorded both ends dropped 0.43 GiB (FP8 bf16 704k: warm 10.16 → min
+9.73). None of these rows has been re-run with the coded hyper-connection weights yet.
 
 `memplan` plans Qwen4 arithmetically and touches no GPU (no allocation, no CUDA context, no `tenyak-hold` import), so it is
 safe next to a server or a holder. `tenyak-serve` (`Engine`) checks the same plan before it allocates anything or starts

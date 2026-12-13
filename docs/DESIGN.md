@@ -306,10 +306,11 @@ counting the n-gram table and `MemAvailable`.
 ## 4. Performance model
 
 * **Decode** is weight-bandwidth bound: ~6.6 GB/token as stored at 233 GB/s is a
-  28.3 ms floor (BF16). The coded dense weights (#60) read 0.86 GB less, and the coded
-  hyper-connection weights (#71) another 0.16 GB, so the floor to hold a token against is the
-  bytes-actually-read one (24.2 ms BF16 / 19.9 ms FP8 at 8k, `tools/prof/floor.py --coded-log`),
-  and the engine runs at 1.14× of it (28.22 / 23.44 ms at `dad706b`). Kernels use
+  28.3 ms floor (BF16). The coded dense weights (#60) read 0.86 GB less, so the floor
+  to hold a token against is the bytes-actually-read one (24.84 ms BF16 / 20.56 ms FP8 at 8k at
+  `dad706b`, `tools/prof/floor.py --coded-log`), and the engine runs at 1.14× of it (28.22 / 23.44 ms,
+  the same commit). #71's coded hyper-connection weights take another 0.16 GB off that floor (19.89 ms
+  FP8 at 8k); the step has not been re-traced against it yet. Kernels use
   programmatic dependent launch, so small kernels hide under the next GEMV's
   weight prefetch, and decode graphs are replayed up to 64 rows: a pass is captured
   on its key's second sighting, once the weights are resident (and, on Qwen4, the

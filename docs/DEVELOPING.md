@@ -109,7 +109,8 @@ ignored): add explicit paths.
   19.07 GiB n-gram table.
 * On top of that the coded decode copy of the dense weights (`TENYAK_CODED`,
   default on) is **3.48 GiB** on both checkpoints (2.80 GiB of decode GEMM
-  matrices and 0.68 GiB of hyper-connection down / up matrices, #71), taken out
+  matrices and 0.68 GiB of hyper-connection down / up matrices, #71; ≈ 3.42 GiB
+  with the DFlash2 drafter, which builds no MTP head), taken out
   of the expert warm budget and allocated once after the first forward when the
   weights are resident; `memplan` counts it (`TENYAK_CODED=0` drops it, and the
   hyper-connection part goes first when memory is short). `multibench` and
