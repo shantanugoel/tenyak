@@ -116,7 +116,7 @@ fn main() {
         ops::scale(&s, inj_o.as_ptr(), t * hc, 1.0 / hc as f32).unwrap();
         ops::sigmoid_scale(&s, p(&inj_o), inj_o.as_ptr(), t * hc, 2.0).unwrap();
     };
-    let small = t <= 8;
+    let small = t <= 16;
     let fused = |xb: &DeviceBuf, wnb: &DeviceBuf, stats: bool| {
         if small {
             ops::hc_fused_small(
@@ -149,7 +149,7 @@ fn main() {
     assert!(ops::hc_fused_ok(h, hc, low));
     if small {
         assert!(ops::hc_small_ok(t, h, hc, low));
-        println!("(t <= 8: testing the decode-sized kernels)");
+        println!("(t <= 16: testing the decode-sized kernels)");
     }
     let ms_old = time(&old);
     let ms_new = time(&|| fused(&xd, &wnd, true));

@@ -798,7 +798,7 @@ pub fn hc_small_ok(t: usize, h: usize, hc: usize, lowr: usize) -> bool {
     unsafe { ty_hc_small_ok(t as c_int, h as c_int, hc as c_int, lowr as c_int) != 0 }
 }
 
-/// The hyper-connection mix for decode-sized calls (`t <= 8`): two
+/// The hyper-connection mix for decode-sized calls (`t <= 16`): two
 /// weight-streaming kernels that compute the per-stream RMS themselves.  `inv`
 /// is fp32 `[t, hc]` scratch.
 pub fn hc_fused_small(

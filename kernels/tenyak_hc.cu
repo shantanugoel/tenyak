@@ -98,6 +98,14 @@ __global__ __launch_bounds__(HC_NT) void k_hc_stats(const bf16 *__restrict__ x,
 // inverse RMS of each stored stream.  Exactly k_hc_post's arithmetic; in place
 // (out == hyper) is fine because every element is read and written by the same
 // thread.
+//
+// PS (per stream): grid (rows, hc), block (r, c) does stream c alone.  Each
+// stream's reduction is the same sequence of operations as in the one-block-
+// per-row form (the thread-to-chunk map, the q-order fp32 sum, the xor tree,
+// then the warp partials added in warp order by one thread), so the outputs
+// are bit-identical; at decode sizes (rows <= 16) it replaces a 4-stream serial
+// loop on one block by four blocks that each run one pass.
+template <bool PS>
 __global__ __launch_bounds__(HC_NT) void k_hc_post_stats(
     const bf16 *__restrict__ hyper, const bf16 *__restrict__ block_out,
     const bf16 *__restrict__ inj, bf16 *__restrict__ out, float *__restrict__ inv, int rows,
@@ -106,9 +114,10 @@ __global__ __launch_bounds__(HC_NT) void k_hc_post_stats(
     pdl_wait_launder(hyper, block_out, inj, out, inv);
     const int r = blockIdx.x;
     if (r >= rows) return;
-    __shared__ float red[4][HC_NT / 32];
+    __shared__ float red[PS ? 1 : 4][HC_NT / 32];
     const bf16 *bo = block_out + (size_t)r * h;
-    for (int c = 0; c < hc; ++c) {
+    const int c0 = PS ? blockIdx.y : 0, c1 = PS ? blockIdx.y + 1 : hc;
+    for (int c = c0; c < c1; ++c) {
         const float iv = to_f(inj[(size_t)r * hc + c]);
         const size_t base = (size_t)r * hc * h + (size_t)c * h;
         float s = 0.f;
@@ -131,12 +140,19 @@ __global__ __launch_bounds__(HC_NT) void k_hc_post_stats(
         if (inv) {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
-            if ((threadIdx.x & 31) == 0) red[c][threadIdx.x >> 5] = s;
+            if ((threadIdx.x & 31) == 0) red[PS ? 0 : c][threadIdx.x >> 5] = s;
         }
     }
     if (!inv) return;
     __syncthreads();
-    if (threadIdx.x < hc) {
+    if constexpr (PS) {
+        if (threadIdx.x == 0) {
+            float s = 0.f;
+#pragma unroll
+            for (int w = 0; w < HC_NT / 32; ++w) s += red[0][w];
+            inv[(size_t)r * hc + blockIdx.y] = rsqrtf(s / (float)h + eps);
+        }
+    } else if (threadIdx.x < hc) {
         float s = 0.f;
 #pragma unroll
         for (int w = 0; w < HC_NT / 32; ++w) s += red[threadIdx.x][w];
@@ -546,7 +562,7 @@ __global__ __launch_bounds__(HC_NT, HU_MINB) void k_hc_up_mix(
 
 // ------------------------------------------------------------- small T
 //
-// Decode / MTP-verify sized calls (T <= 8).  The unfused path is eight launches
+// Decode / MTP-verify sized calls (T <= 16).  The unfused path is eight launches
 // per hyper-connection (80 per token) and several of them run 1-4 blocks; here
 // it is two weight-streaming kernels.  Same rounding points as above.
 
@@ -780,7 +796,7 @@ extern "C" int ty_hc_small_ok(int T, int h, int hc, int lowr) {
            (size_t)HS_TG * hc * h * 2 <= 96 * 1024;
 }
 
-// T <= 8: low, mixed, inj (if w_inj) straight from x.  `inv` is fp32 [T, hc]:
+// T <= 16: low, mixed, inj (if w_inj) straight from x.  `inv` is fp32 [T, hc]:
 // the per-stream inverse RMS of x when `inv_ready` (hc_post_stats wrote it),
 // else scratch that hc_stats fills first.
 extern "C" int ty_hc_fused_small(const void *x, const void *w_norm, const void *w_down,
@@ -827,7 +843,15 @@ extern "C" int ty_hc_post_stats(const void *hyper, const void *block_out, const 
                                 void *stream) {
     if (hc > 4 || h % 8) return -1;
     if (rows <= 0) return 0;
-    TY_CHECK(launch_pdl(k_hc_post_stats, dim3(rows), dim3(HC_NT), 0, (cudaStream_t)stream,
+    // decode-sized: one block per (row, stream), so the four streams' passes run side by side
+    // instead of one after the other (bit-identical: see the kernel)
+    if (rows <= 16) {
+        TY_CHECK(launch_pdl(k_hc_post_stats<true>, dim3(rows, hc), dim3(HC_NT), 0, (cudaStream_t)stream,
+                            (const bf16 *)hyper, (const bf16 *)block_out, (const bf16 *)inj,
+                            (bf16 *)out, inv, rows, h, hc, eps));
+        return 0;
+    }
+    TY_CHECK(launch_pdl(k_hc_post_stats<false>, dim3(rows), dim3(HC_NT), 0, (cudaStream_t)stream,
                         (const bf16 *)hyper, (const bf16 *)block_out, (const bf16 *)inj,
                         (bf16 *)out, inv, rows, h, hc, eps));
     return 0;
