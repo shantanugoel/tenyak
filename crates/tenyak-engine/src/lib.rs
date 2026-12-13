@@ -29,6 +29,7 @@ pub mod runner;
 pub mod scheduler;
 pub mod spec;
 pub mod state;
+pub(crate) mod util;
 pub mod vision;
 pub mod vision_inkling2;
 pub mod weights;
