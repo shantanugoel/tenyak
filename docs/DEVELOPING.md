@@ -181,8 +181,9 @@ environment.
 
 ```bash
 tools/gate                  # everything, ~40 min, exit 0 = pass
-tools/gate fast cpu         # ~2.5 min: run at least this before calling a change safe
-tools/gate correct exact    # any subset of: fast cpu sanitize correct exact fp8 inkling perf
+tools/gate unit fast cpu    # ~2.5 min: run at least this before calling a change safe
+tools/gate correct exact    # any subset of: unit fast cpu sanitize correct exact fp8 inkling perf
+tools/gate unit             # seconds after the tree is built, no lease: the CPU-only tests while the GPU is busy
 tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
 tools/gate fast --allow-env # with TENYAK_* set: recorded, never a baseline
 ```
@@ -194,14 +195,18 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `fast` | tiny-model suite (`qsaselcheck` (the QSA select against a CPU reference), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, unit tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
+| `unit` | the CPU-only tests, no lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck` and the doc tests — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease |
+| `fast` | tiny-model suite (`qsaselcheck` (the QSA select against a CPU reference), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
 | `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 21 of them (with the coded-GEMM checks and Inkling's `inkattncheck` / `inkmoedcheck`), racecheck on 11 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` |
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format; `qsa select exact` (`rowinv` over a 16.6k prefix with `TENYAK_QSA_EXACTCHECK`: tile-max and multi-block selects against the legacy kernel, bit for bit) |
 | `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
 | `fp8` | FP8 checkpoint when present: `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor, `multibench` exactness |
-| `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*` |
+| `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*`, and the real-checkpoint GPU tests (`cargo test -p tenyak-engine --test gpu_inkling2_real`: DSpark and the vision tower against their oracles) |
 | `perf` | prefill, decode, multibench, cold and warm boot per checkpoint, against `bench/baseline.json` |
+
+A test that cannot find its fixture fails; GPU tests live in `crates/*/tests/gpu_*.rs`,
+never in `--lib`, so `cargo test --lib` (and `tools/gate unit`) needs no GPU.
 
 A perf metric outside its tolerance (prefill 2.5%, decode 2%, multibench 3%,
 cold 12%, warm 15%: a few times run-to-run noise) is not failed on the spot:
