@@ -2,14 +2,19 @@
 """The pre-merge gate: correctness, exactness and performance, pass/fail.
 
     tools/gate                 # everything (~40 min); run before merging to main
-    tools/gate fast cpu        # tiny-model suite + CPU checks (~2.5 min)
+    tools/gate unit            # CPU-only tests, no lease (seconds after build)
+    tools/gate unit fast cpu   # the same plus the tiny-model suite and CPU checks (~2.5 min); the minimum before calling a change safe
     tools/gate fast --allow-env    # run with TENYAK_* set (recorded; never a baseline)
-    tools/gate correct exact   # pick stages: fast cpu sanitize correct exact fp8 inkling perf
+    tools/gate correct exact   # pick stages: unit fast cpu sanitize correct exact fp8 inkling perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
     tools/gate inkling perf --merge-baseline   # record only the metrics this run measured
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
 
 Stages
+  unit     the CPU-only tests, no lease: clippy, every crate's lib tests, the FFI-check,
+           sampler and tokenizer crosscheck targets, and the doc tests, with the GPU
+           hidden (CUDA_VISIBLE_DEVICES=""), so one that reaches for it fails here
+           instead of waiting on the lease
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck, both also with a
            pooled KV cache, kvpoolcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
@@ -21,7 +26,9 @@ Stages
            3 negative controls), inkattncheck (Inkling's attn_res / cross-pass / message-gate-prep
            kernels bit-identical to their reference kernels, 4 negative controls), inkmoedcheck (Inkling's decode expert
            kernels k_moed_*: all four against f32 and float64 models, row invariance, negative controls) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
-           TENYAK_KV_DTYPE fp8 and nvfp4, unit, integration and doc tests,
+           TENYAK_KV_DTYPE fp8 and nvfp4, the tiny-Inkling GPU tests (cargo test --test
+           gpu_inkling2, engine and cuda: DSpark vs its oracle, decode wraparound, fp8 KV,
+           sconv rollback, attn decode),
            logprobcheck (prompt
            logprobs vs the engine's own rows and HF, prefix cache, MTP == plain),
            and tenyak-serve over HTTP (serve_e2e.py --tiny: timings, /metrics,
@@ -81,14 +88,16 @@ Stages
            --kv-cache-dtype fp8 (issue #62): NLL, KLD and the decoded tail against
            bf16 KV next to bf16's own chunk-size floor (essay), and DSpark == plain
            under fp8 KV; structcheck (grammar-constrained requests under DSpark ==
-           plain; a thinking-off request comes back with no reasoning, issue #97)
+           plain; a thinking-off request comes back with no reasoning, issue #97),
+           and the real-checkpoint GPU tests (cargo test --test gpu_inkling2_real:
+           DSpark and the vision tower against their oracles)
            A metric outside its tolerance is re-measured A/B against the base
            build (--base, default: the commit the baseline was recorded at),
            alternating runs, before it is called a regression.
 
 Everything runs inside one `tools/gpu --exclusive` lease, one real model at a
-time, real-model runs under `tools/memwatch` (the CPU-only `cpu` stage takes no
-lease, so it can run beside a busy GPU).  The tiny checks run in `--lanes`
+time, real-model runs under `tools/memwatch` (the CPU-only `unit` and `cpu`
+stages take no lease, so they can run beside a busy GPU).  The tiny checks run in `--lanes`
 parallel lanes, with `cpu` in one more when it is the next stage.
 
 Weight holders (tenyak-hold): `correct` first runs the checks that must load the
@@ -131,11 +140,11 @@ DFLASH = "models/dflash2"
 T = "./target/release"
 BASELINE = "bench/baseline.json"
 GATE_REF = "bench/ref"
-STAGES = ["fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf"]
+STAGES = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf"]
 # stages the default run may skip: each needs its optional checkpoint
 OPTIONAL = {"fp8": FP8_MODEL, "inkling": INK_MODEL}
 # stages that never touch the GPU (need no tools/gpu --exclusive lease)
-CPU_ONLY_STAGES = {"cpu"}
+CPU_ONLY_STAGES = {"unit", "cpu"}
 # TENYAK_* names the gate accepts from the caller's environment: the ones the gate and its tools
 # set themselves.  #92 replaces this set with a registry lookup (keep the check in env_check()).
 GATE_ENV_INTERNAL = {"TENYAK_GATE_INNER", "TENYAK_GPU_LEASE", "TENYAK_COLD_INNER", "TENYAK_KERNEL_DIR"}
@@ -225,9 +234,11 @@ SERVE_E2E_SOLO = True
 
 # data every stage needs, and where it comes from
 NEEDS = {
+    "unit": ["refdata/tokenizer-ref/tiktoken.model", f"{MODEL}/tiktoken.model",
+             f"{INK_MODEL}/tiktoken/tokenizer.model", f"{INK_MODEL}/tokenizer.json"],
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
              "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer", "refdata/prompts/prompt-16k.txt",
-             "refdata/tokenizer-ref/tiktoken.model"],
+             "tools/oracle/tiny-inkling2", "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors"],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, "refdata/prompts/longdoc.ids", "refdata/prompts/prompt-16k.txt", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
                 "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
@@ -236,7 +247,8 @@ NEEDS = {
     "fp8": [FP8_MODEL, MODEL, DFLASH, "refdata/prompts/essay.ids"] + sorted({p for s in SETS.values() for p in s}),
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
     # essay.ids: nllcheck re-tokenizes the .txt beside it for Inkling (the fp8 KV rows)
-    "inkling": [INK_MODEL, "refdata/prompts/essay.ids", "refdata/prompts/essay.txt"]
+    "inkling": [INK_MODEL, "refdata/prompts/essay.ids", "refdata/prompts/essay.txt",
+                "refdata/oracle/inkling2/dspark-real", "refdata/oracle/inkling2/real-mm-fp32-w4a4"]
     + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s}),
 }
 NEEDS["sanitize"] = NEEDS["fast"]
@@ -707,10 +719,10 @@ class Gate:
         self.check(stage, name, ok, detail.strip()[:110])
         return ok, out
 
-    def cargo_test(self, stage, name, cmd, min_passed, forbid=None):
+    def cargo_test(self, stage, name, cmd, min_passed, forbid=None, env=None):
         """Run a `cargo test` command; require rc==0, zero failures/ignores,
         at least `min_passed` passed, and absence of any `forbid` marker."""
-        rc, out = self.run(name, cmd)
+        rc, out = self.run(name, cmd, env=env)
         # One anchored parse of libtest's summary line, so a test's own output
         # (crosscheck runs with --nocapture) cannot be mistaken for a summary.
         rows = re.findall(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
@@ -870,30 +882,52 @@ class Gate:
                   detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
         return items
 
-    def cargo_items(self):
+    def unit_items(self):
+        """`unit`: every CPU-only cargo target.  The GPU is hidden
+        (`CUDA_VISIBLE_DEVICES=""`) so a test that reaches for it fails here
+        instead of contending with whoever holds the lease, and `TENYAK_HOLD=0`
+        keeps ModelStore from mapping a weight holder's IPC memory."""
+        CPU_ENV = {"CUDA_VISIBLE_DEVICES": "", "TENYAK_HOLD": "0"}
+
         def clippy():
-            rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"])
+            rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"], env=CPU_ENV)
             warns = len(re.findall(r"^(warning|error)(\[\w+\])?:", out, re.M))
-            self.check("fast", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
+            self.check("unit", "clippy warning-free", rc == 0 and warns == 0, "no warnings" if rc == 0 and warns == 0
                        else f"rc={rc}, {warns} warnings/errors")
 
-        items = [("fast", "clippy warning-free", clippy)]
+        items = [("unit", "clippy warning-free", clippy)]
 
         def test(name, cmd, **kw):
-            items.append(("fast", name, lambda: self.cargo_test("fast", name, cmd, **kw)))
+            items.append(("unit", name, lambda: self.cargo_test("unit", name, cmd, env=CPU_ENV, **kw)))
 
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda"]
-        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=173)
+        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=184)
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
         # --nocapture ensures crosscheck's `skipping: no vocabulary` eprintln is never hidden by libtest
         test("tokenizer crosscheck",
              ["cargo", "test", "--release", "-q", "-p", "tenyak-tokenizer", "--test", "crosscheck", "--", "--nocapture"],
-             min_passed=7, forbid="skipping: no vocabulary")
+             min_passed=10, forbid="skipping: no vocabulary")
         # both current doc examples are `no_run` compile-checks, reported as `passed` by rustdoc
         test("doc tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--doc"], min_passed=2)
         return items
+
+    def gpu_test_items(self):
+        """`fast`'s GPU integration targets: the tiny Inkling checkpoint's tests,
+        which used to sit in `--lib`.  A missing fixture fails (nothing returns
+        early), and `--nocapture` plus `forbid` catches a reintroduced skip."""
+        def test(name, cmd, **kw):
+            return ("fast", name, lambda: self.cargo_test("fast", name, cmd, **kw))
+
+        return [
+            test("inkling GPU tests (engine)",
+                 ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_inkling2", "--", "--nocapture"],
+                 min_passed=3, forbid="skipping"),
+            test("inkling GPU tests (cuda)",
+                 ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "gpu_inkling2", "--", "--nocapture"],
+                 min_passed=2, forbid="skipping"),
+        ]
 
     def cpu_items(self):
         w = "refdata/imgproc-work"
@@ -920,9 +954,12 @@ class Gate:
                   detail_re=r"^(all cases: .*?);")
         return items
 
+    def stage_unit(self):
+        self.run_items(self.unit_items())
+
     def stage_fast(self):
-        gpu, cargo, lanes = self.tiny_items(), self.cargo_items(), self.args.lanes
-        items = gpu + cargo
+        gpu, tests, lanes = self.tiny_items(), self.gpu_test_items(), self.args.lanes
+        items = gpu + tests
         if lanes == 1:
             return self.run_items(items)
         # `cpu` gets a lane of its own when it is the next stage
@@ -931,9 +968,9 @@ class Gate:
             items += self.cpu_items()
         print(f"== {'fast + cpu (parallel, ' if merge else 'fast ('}{lanes} GPU lanes)", flush=True)
         solo = next(i for i, x in enumerate(items) if x[1] == "serve_e2e tiny") if SERVE_E2E_SOLO else None
-        # cargo first: a stale tree must not compile beside serve_e2e's timing asserts
-        self.run_items(items, lanes=lanes, first=range(len(gpu), len(gpu) + len(cargo)),
-                       cpu=range(len(gpu) + len(cargo), len(items)), solo=solo)
+        # the GPU test targets first: a stale tree must not compile beside serve_e2e's timing asserts
+        self.run_items(items, lanes=lanes, first=range(len(gpu), len(gpu) + len(tests)),
+                       cpu=range(len(gpu) + len(tests), len(items)), solo=solo)
         self.cpu_done = merge
 
     # ---- sanitize ---------------------------------------------------------
@@ -1264,6 +1301,10 @@ class Gate:
                     real=True, hold=None, detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
         self.inkling_kv_fp8()
         self.inkling_moed()
+        # the real-checkpoint GPU tests (they need models/inkling-2-mini and its oracle goldens)
+        self.cargo_test("inkling", "inkling GPU tests (real checkpoint)",
+                        ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_inkling2_real",
+                         "--", "--nocapture"], min_passed=2, forbid="skipping")
 
     def inkling_kv_fp8(self):
         """--kv-cache-dtype fp8 on Inkling-2-Mini (issue #62): the global-attention KV
@@ -1656,7 +1697,10 @@ class Gate:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             if signal.getsignal(sig) != signal.SIG_IGN:
                 signal.signal(sig, lambda s, f: sys.exit(128 + s))
-        if not a.no_build:
+        # `unit` runs only cargo (clippy and tests), which build what they need
+        # themselves: no workspace build, so a lease-less unit run does not relink
+        # the binaries another checkout's gate may be executing.
+        if not a.no_build and self.stages != ["unit"]:
             self.cur_stage = "build"
             rc, out = self.run("build", ["cargo", "build", "--release", "--workspace"], timeout=3600)
             self.check("build", "cargo build --release", rc == 0, "ok" if rc == 0 else out.strip().splitlines()[-1][:110])

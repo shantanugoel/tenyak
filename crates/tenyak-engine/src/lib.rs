@@ -53,6 +53,3 @@ pub fn mtp_head_wanted() -> bool {
         _ => std::env::var("TENYAK_DFLASH").is_err(),
     }
 }
-
-#[cfg(test)]
-pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
