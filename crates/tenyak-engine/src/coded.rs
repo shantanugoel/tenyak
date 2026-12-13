@@ -616,14 +616,17 @@ impl CodedState {
                 } else {
                     match self.start(store) {
                         // the test modes pack synchronously: a check must run on coded weights from its second forward on
-                        Ok(mut p) if matches!(self.mode, CodedMode::Force | CodedMode::ZeroTrailer) => match p.wait() {
+                        Ok(Some(mut p)) if matches!(self.mode, CodedMode::Force | CodedMode::ZeroTrailer) => match p.wait() {
                             Ok(()) => self.finish(p),
                             Err(e) => {
                                 eprintln!("[coded] off: {e}");
                                 Phase::Off
                             }
                         },
-                        Ok(p) => Phase::Packing(Box::new(p)),
+                        Ok(Some(p)) => Phase::Packing(Box::new(p)),
+                        // the late check dropped the last planned items: nothing to pack, and `drop_hc`
+                        // already logged why and left the state off
+                        Ok(None) => Phase::Off,
                         Err(e) => {
                             eprintln!("[coded] off: {e}");
                             Phase::Off
@@ -722,12 +725,30 @@ impl CodedState {
         }
     }
 
-    fn start(&mut self, store: &ModelStore) -> Result<CodedPacker, String> {
-        // the slab is allocated now, with the weights resident: it must leave the box its margin, and
-        // the HC part (+0.6 GiB) the 8 GiB floor of the presets; short of that HC goes and dense stays
-        let avail = if memguard::skip_requested() { None } else { memguard::mem_available() };
+    /// The late memory check, right before the slab is allocated with the weights resident: `Err`
+    /// when not even the dense copy leaves the usual margin (all coding off); otherwise the HC part
+    /// is dropped alone when it would breach its own floor, and what is left is what gets packed.
+    fn late_check(&mut self, avail: Option<u64>) -> Result<(), String> {
+        // the HC part (+0.6 GiB) needs the 8 GiB floor of the presets; short of that HC goes and dense stays
         if let Some(why) = late_verdict(avail, self.planned_bytes_dense() as u64, self.planned_bytes() as u64)? {
             self.drop_hc(&why);
+        }
+        Ok(())
+    }
+
+    /// Whether the late check left anything to pack.
+    fn nothing_to_pack(&self) -> bool {
+        self.plan.is_empty() && self.hc_plan.is_empty()
+    }
+
+    /// `Ok(None)` when the late check dropped the last planned items: a packer started with no items
+    /// would allocate its scratch buffers and end in a `[coded] 0/0 matrices coded` line.
+    fn start(&mut self, store: &ModelStore) -> Result<Option<CodedPacker>, String> {
+        // the slab is allocated now, with the weights resident: it must leave the box its margin
+        let avail = if memguard::skip_requested() { None } else { memguard::mem_available() };
+        self.late_check(avail)?;
+        if self.nothing_to_pack() {
+            return Ok(None);
         }
         let mut items = Vec::with_capacity(self.plan.len() + self.hc_plan.len());
         for p in self.plan.iter().chain(&self.hc_plan) {
@@ -741,7 +762,7 @@ impl CodedState {
         self.started = Some(t0);
         let p = CodedPacker::start(items, self.mode == CodedMode::ZeroTrailer);
         self.blocked_s = t0.elapsed().as_secs_f64();
-        p
+        p.map(Some)
     }
 
     fn finish(&mut self, p: CodedPacker) -> Phase {
@@ -756,8 +777,8 @@ impl CodedState {
         // then branches to the raw table), against `n * k * 2` B of bf16.  `set.bytes` is the slab
         // (2 MiB-aligned items, a raw-table reserve per item), not bytes read.  MTP-head matrices
         // are left out: plain decode does not read them.
-        // every planned item, dense first: `views` indexes this order, and the MTP head's matrices (dense or
-        // HC) stay out of the plain-decode byte counts
+        // every planned item, dense first: `views` indexes this order, and `off_plain` below covers
+        // the head's matrices in both halves
         let items: Vec<&PlanItem> = self.plan.iter().chain(&self.hc_plan).collect();
         let (mut raw_replaced, mut coded_read, mut counted) = (0u64, 0u64, 0usize);
         let off_plain: HashSet<usize> = items.iter().filter(|p| !p.plain_decode).map(|p| p.key).collect();
@@ -1090,5 +1111,59 @@ mod tests {
         // the plan line `memplan` holds the HC copy to, as it prints it: 8 + 8.7 GiB
         assert_eq!(format!("{:.1}", (HC_FLOOR + PLAN_GAP) as f64 / GIB as f64), "16.7");
         const { assert!(HC_MARGIN >= 8 << 30) };
+    }
+
+    /// A plan whose only items are hyper-connection ones, on a box that cannot take them: the late
+    /// check drops HC, which empties the plan.  Nothing may be left to pack (an empty packer would
+    /// allocate its scratch and log `[coded] 0/0 matrices coded`).
+    #[test]
+    fn late_check_that_empties_the_plan_leaves_nothing_to_pack() {
+        let hc = PlanItem { key: 0, src: ItemSrc::Store(0), n: 256, k: 8192, ks: 1, plain_decode: true, raw_pct: coded::HC_RAW_BLOCK_PCT };
+        let mut st = CodedState {
+            mode: CodedMode::On,
+            plan: vec![],
+            views: vec![],
+            hc_plan: vec![hc],
+            phase: Phase::Pending,
+            started: None,
+            blocked_s: 0.0,
+            ready_after_s: None,
+        };
+        assert!(!st.nothing_to_pack());
+        assert!(st.hc_planned());
+        // MemAvailable that takes the (empty) dense copy under the 4 GiB margin but not the HC part
+        // under its own: HC goes, and with it the whole plan
+        st.late_check(Some((4 << 30) + 1)).expect("the dense copy is not planned, so it cannot be refused");
+        assert!(!st.hc_planned());
+        assert!(st.nothing_to_pack());
+        assert!(matches!(st.phase, Phase::Off));
+        assert_eq!(st.planned_bytes(), 0);
+        assert!(st.settled());
+    }
+
+    /// The same late check with dense matrices still planned: the HC part goes alone and there is
+    /// still something to pack.
+    #[test]
+    fn late_check_that_keeps_dense_still_has_something_to_pack() {
+        let dense = PlanItem { key: 1, src: ItemSrc::Store(1), n: 8192, k: 4096, ks: 1, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT };
+        let hc = PlanItem { key: 0, src: ItemSrc::Store(0), n: 256, k: 8192, ks: 1, plain_decode: true, raw_pct: coded::HC_RAW_BLOCK_PCT };
+        let mut st = CodedState {
+            mode: CodedMode::On,
+            plan: vec![dense],
+            views: vec![],
+            hc_plan: vec![hc],
+            phase: Phase::Pending,
+            started: None,
+            blocked_s: 0.0,
+            ready_after_s: None,
+        };
+        let (dense_bytes, both_bytes) = (st.planned_bytes_dense() as u64, st.planned_bytes() as u64);
+        // MemAvailable between the two margins: dense + 4 GiB fits, dense + HC + HC_MARGIN does not
+        st.late_check(Some(dense_bytes + (4 << 30))).expect("dense still fits");
+        assert!(!st.hc_planned());
+        assert!(!st.nothing_to_pack());
+        assert_eq!(st.planned_bytes() as u64, dense_bytes);
+        assert!(both_bytes > dense_bytes);
+        assert!(matches!(st.phase, Phase::Pending));
     }
 }
