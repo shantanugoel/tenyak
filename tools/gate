@@ -1552,6 +1552,9 @@ class Gate:
             if want("fp8_prefill_8k_tps", "fp8_decode_8k_ms"):
                 got["fp8_prefill_8k_tps"], got["fp8_decode_8k_ms"] = self.ctxbench(bin_dir, 8192, 8192, f"fp8 8k {tag}",
                                                                                    model=FP8_MODEL)
+            if want("fp8_prefill_64k_tps", "fp8_decode_64k_ms"):
+                got["fp8_prefill_64k_tps"], got["fp8_decode_64k_ms"] = self.ctxbench(bin_dir, 65536, 16384,
+                                                                                     f"fp8 64k {tag}", model=FP8_MODEL)
             if want("fp8_cold_first_s", "fp8_cold_resident_s", "fp8_warm_first_s"):
                 got["fp8_cold_first_s"], got["fp8_cold_resident_s"], got["fp8_warm_first_s"] = \
                     self.boot(bin_dir, f"fp8 {tag}", model=FP8_MODEL)
