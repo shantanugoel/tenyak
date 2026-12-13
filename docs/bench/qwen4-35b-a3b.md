@@ -17,13 +17,14 @@ hardware: [README](README.md).
 | 4 streams, chat: plain / MTP / DFlash2 (tok/s total) | 72.7 / 80.4 / 84.9 | **99.1 / 107.2 / 110.8** |
 | 32 streams, 4k chats, `--kv-cache-gb 8` (tok/s total) | 108.1 | **133.9** |
 | plain decode at 8k / 128k (tok/s), coded dense weights (#60), `3b3d3a1` | 35.4 / 34.4 | **42.7 / 41.1** |
-| prefill at 8k / 64k (tok/s) | 5,427 / 5,299 | 5,519 / 5,225 |
+| prefill at 8k / 64k (tok/s) | 5,427 / 5,299 | 5,519 / 5,227 |
 | boot: cold first token / cold fully resident / warm first token (s) | 2.40 / 8.13 / 0.84 | **2.36 / 5.19 / 0.67** |
 
 Plain, MTP, DFlash2, prefill and boot rows: gate run `20261212-221803` on `96bff14`, which
 re-recorded `bench/baseline.json`. The FP8-drafter, code and 32-stream rows and the
 warm-first-token column were not re-measured (DFlash2 with the FP8 drafter predates #60).
-FP8 64k prefill is the gate's `fp8_prefill_64k_tps` (#91, `ctxbench --chunk 16384`, pass 2).
+FP8 64k prefill is the gate's `fp8_prefill_64k_tps` (#91, `ctxbench --chunk 16384`, pass 2), recorded by
+`tools/gate perf --merge-baseline` run `20261213-183939` on `ca7f4a9`.
 
 Speculative output (MTP, DFlash2) is token-for-token identical to plain
 decoding at 1, 2 and 4 streams (`multibench --cmp`, `tools/gate exact`).

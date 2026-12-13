@@ -27,7 +27,7 @@ slots, with the prefix cache on. Every row was measured under
 | cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
 | 1-stream decode, best drafter | **72.2 tok/s** | 51.5 tok/s | 42.0 tok/s |
 | 4-stream decode, total | 110.8 tok/s | 84.9 tok/s | **132.9 tok/s** |
-| prefill, 8k / 64k | 5,519 / 5,225 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
+| prefill, 8k / 64k | 5,519 / 5,227 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 64k history | **0.21 s** (cold: 13.3 s) | 0.30 s (cold: 13.4 s) | 0.47 s (cold: 29.6 s) |
 
 The context rows are the largest multiple of 64k per slot that ran on the real machine with at least
