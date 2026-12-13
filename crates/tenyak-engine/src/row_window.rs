@@ -150,7 +150,8 @@ mod tests {
             for v in [1, 8, ROW_INVARIANT_MAX_T - 1] {
                 for spec in [false, true] {
                     let e = check_knob(k, Ok(v), spec).unwrap_err();
-                    assert!(e.contains(k.env()) && e.contains(&format!("={v}")) && e.contains(">= 16"), "{e}");
+                    let want = format!(">= {ROW_INVARIANT_MAX_T}");
+                    assert!(e.contains(k.env()) && e.contains(&format!("={v}")) && e.contains(&want), "{e}");
                 }
             }
         }
