@@ -50,12 +50,13 @@ impl Live {
 }
 
 /// Most rows a multi-sequence speculative verify uses (`TENYAK_SPEC_ROWS`
-/// lowers it).  Up to 16 rows every kernel computes each row exactly as it
-/// would alone (the HC small path, the skinny GEMMs, the fused MoE and the
-/// DeltaNet replay are all row-invariant there; `rowinv` checks it), so a
-/// verify of several sequences commits exactly what plain decoding of each
-/// would.  The engine must keep this many logits rows.
-pub const SPEC_MAX_ROWS: usize = 16;
+/// lowers it): [`crate::ROW_INVARIANT_MAX_T`].  Up to that many rows every
+/// kernel computes each row exactly as it would alone (the HC small path, the
+/// skinny GEMMs, the fused MoE and the DeltaNet replay are all row-invariant
+/// there; `rowinv` checks it), so a verify of several sequences commits
+/// exactly what plain decoding of each would.  The engine must keep this many
+/// logits rows.
+pub const SPEC_MAX_ROWS: usize = crate::ROW_INVARIANT_MAX_T;
 
 /// Longest draft a speculative step may use; the engine must keep
 /// `SPEC_MAX_K + 1` logits rows for it.
@@ -195,26 +196,44 @@ impl Scheduler {
     /// With the DFlash2 drafter enabled ([`Engine::enable_dflash`]) the step
     /// drafts with it instead, up to its block length (any `k > 0` turns it
     /// on), and the MTP head is not kept in sync at all.
+    ///
+    /// Turning it on (a resulting draft length above 0) while a row-crossover
+    /// knob would break `speculative == plain` is refused
+    /// ([`crate::row_window`]): this panics with that message, where
+    /// [`Scheduler::try_set_speculative`] returns it.
     pub fn set_speculative(&mut self, k: usize) {
-        let caps = self.engine.drafter_caps();
-        if caps.max_k == 0 || k == 0 {
-            self.spec_k = 0;
-            return;
+        if let Err(e) = self.try_set_speculative(k) {
+            panic!("{e}");
         }
-        if !caps.needs_post_sync {
+    }
+
+    /// [`Scheduler::set_speculative`] that reports a refused row-crossover knob
+    /// ([`crate::row_window::row_window_ok`]) instead of panicking; the draft
+    /// length stays as it was then.
+    pub fn try_set_speculative(&mut self, k: usize) -> Result<(), String> {
+        let caps = self.engine.drafter_caps();
+        let new_k = if caps.max_k == 0 || k == 0 {
+            0
+        } else if !caps.needs_post_sync {
             if std::env::var("TENYAK_SPEC_K")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .is_some()
             {
-                self.spec_k = k.min(caps.max_k);
+                k.min(caps.max_k)
             } else {
-                self.spec_k = caps.max_k;
+                caps.max_k
             }
+        } else if self.engine.logits_rows() > k {
+            k.min(caps.max_k)
         } else {
-            let ok = self.engine.logits_rows() > k;
-            self.spec_k = if ok { k.min(caps.max_k) } else { 0 };
+            0
+        };
+        if new_k > 0 {
+            crate::row_window::row_window_ok(true)?;
         }
+        self.spec_k = new_k;
+        Ok(())
     }
 
     /// Prompt-lookup drafting for the requests admitted from now on (see

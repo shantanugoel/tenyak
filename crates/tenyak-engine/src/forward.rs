@@ -54,17 +54,17 @@ use crate::workspace::Workspace;
 /// The chunked kernel pads to C=64 tokens, so above this the padding is a
 /// smaller fraction of the work and the chunked path's parallelism wins.  An MTP
 /// verify (k+1 rows of one slot) and a plain decode step are both well under it.
-const GDN_RECURRENT_MAX_ROWS: usize = 16;
+/// It is [`crate::ROW_INVARIANT_MAX_T`]: every verify must take the recurrent
+/// kernel (`replay_multi` requires it).
+const GDN_RECURRENT_MAX_ROWS: usize = crate::ROW_INVARIANT_MAX_T;
 
-/// Largest row count that takes the fused small-T MoE path (`moe_decode`).
+/// Largest row count that takes the fused small-T MoE path (`moe_decode`):
+/// `TENYAK_MOE_DECODE_MAX_T`, default 16 = [`crate::ROW_INVARIANT_MAX_T`].  0 takes the
+/// grouped tensor-core GEMM for every row; 1..15 are refused at start-up, and 0 while
+/// speculating (see [`crate::row_window`]).
 fn moe_decode_max_t() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("TENYAK_MOE_DECODE_MAX_T")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16)
-    })
+    // a malformed value never gets here in an engine: `with_kv_mtp_options` refused it
+    crate::row_window::Knob::MoeDecodeMaxT.value().unwrap_or(crate::ROW_INVARIANT_MAX_T)
 }
 
 /// Rows per DeltaNet chunk (`TENYAK_GDN_CHUNK`, default 32).
@@ -184,7 +184,13 @@ impl Engine {
             }
         }
 
+        // Before the weights are opened (#85): the row-crossover knobs must not break
+        // `speculative == plain`.  An environment-chosen drafter is `TENYAK_MTP` or `TENYAK_DFLASH`;
+        // a caller that decided (`Some`) has already taken `TENYAK_DFLASH` into account, so
+        // `--drafter off` is not refused for a variable it ignores.
+        let env_dflash = include_mtp.is_none() && std::env::var_os("TENYAK_DFLASH").is_some();
         let include_mtp = include_mtp.unwrap_or_else(crate::mtp_head_wanted);
+        crate::row_window::start_check(include_mtp || env_dflash)?;
         let policy = StorePolicy::from_config(&model_cfg, include_mtp);
         let store = Arc::new(ModelStore::open_with_policy(
             model_dir,

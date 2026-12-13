@@ -769,6 +769,10 @@ __global__ __launch_bounds__(HC_NT) void k_hcs_up_mix(
 
 } // namespace
 
+// 16 is the small kernels' row capacity (k_hcs_down<16>, k_hcs_up_mix<16, ...>), which the
+// exactness window must fit.
+static_assert(TY_ROW_INVARIANT_MAX_T <= 16, "the HC small kernels are instantiated for T <= 16");
+
 // Whether ty_hc_fused_small handles this call.
 extern "C" int ty_hc_small_ok(int T, int h, int hc, int lowr) {
     return T >= 1 && T <= 16 && hc >= 1 && hc <= 4 && h % 8 == 0 && lowr % 256 == 0 &&

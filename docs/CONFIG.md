@@ -198,7 +198,7 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_LOOKUP_MIN` | 6 | shortest match (tokens) that may propose |
 | `TENYAK_LOOKUP_K` | 15 | longest lookup draft (1..15; a draft wider than 7 needs the page of KV it would write: with `--kv-cache-gb` it is trimmed to 7 otherwise) |
 | `TENYAK_LOOKUP_SKIP_DRAFT=1` | off | skip the model drafter when a strong lookup match (≥ 16 tokens) has been right (acceptance estimate ≥ 0.9): one forward fewer, no fallback; +0.4% in the measurements, within noise |
-| `TENYAK_SPEC_ROWS` | 16 | cap on one multi-stream verify's rows (16 is the row-invariant maximum) |
+| `TENYAK_SPEC_ROWS` | 16 | cap on one multi-stream verify's rows (16 = `ROW_INVARIANT_MAX_T`, the row-invariant maximum) |
 | `TENYAK_SPEC_COST=A,B` | measured | the multi-stream planner's step cost model |
 | `TENYAK_SPEC_MTP_K` | 2 at ≤ 2 streams, else 1 | MTP drafts per stream in a multi-stream step |
 | `TENYAK_SPEC_TRACE=1` | off | log every speculative step's plan and acceptance |
@@ -215,13 +215,13 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_LOGITS_THREADS` | 1 | threads widening the bf16 logits staging to f32 |
 | `TENYAK_PDL=0` | on | launch without programmatic dependent launch (for attribution) |
 | `TENYAK_GRAPH_MAX_T` | 64 | largest row count replayed as a CUDA graph |
-| `TENYAK_SKINNY_MAX_M` | 16 | largest M on the skinny (one-weight-stream) GEMM |
+| `TENYAK_SKINNY_MAX_M` | 16 | largest M on the skinny (one-weight-stream) GEMM; `0` = cuBLASLt for every dense GEMM. 1..15, and 0 while speculating, are refused at start-up (they break speculative == plain), as is a value that is not a non-negative integer |
 | `TENYAK_CODED` | `1` | lossless 12-bit coded copy of the dense BF16 decode weights (`lm_head`, GDN `in_proj_qkv`/`in_proj_z`/`out_proj`, QSA `q_proj`/`o_proj`, PLE key/value, MTP and DFlash heads): `0` off; `1` pack after the first forward on a side stream and use it for decode GEMMs with M ≤ 16 (≤ 8 on the KS=2 shapes); `force` pack synchronously right after the first forward and lift the shape thresholds, so the tiny test models are coded (the escape and raw-block rule still applies; tests); `zero-trailer` is `force` with the escape trailers zeroed (negative control: must diverge). Coding turns itself off, logged once as `[coded] off for this run: ...`, when the slab would cut the expert warm budget below the weights or leave less than the 4 GiB memory margin; MTP-head weights the store does not warm (DFlash2, `TENYAK_MTP=0`) get no coded copy. The raw weights stay resident, prefill and M > 16 read them, and every output is bit-identical to the BF16 path. Costs about 0.76 × the dense bytes of extra resident memory (the slab is taken out of the expert warm budget) |
-| `TENYAK_MOE_DECODE_MAX_T` | 16 | largest T on the fused small-T MoE path |
+| `TENYAK_MOE_DECODE_MAX_T` | 16 | largest T on the fused small-T MoE path; `0` = the grouped tensor-core GEMM. 1..15, and 0 while speculating, are refused at start-up (they break speculative == plain), as is a value that is not a non-negative integer |
 | `TENYAK_MOE_NARROW_MAX_T` | 255 | largest T on the narrow (BM=16) MoE tile |
 | `TENYAK_MOE_PIPE_MIN_T` | 256 | smallest T on the pipelined grouped MoE GEMM |
 | `TENYAK_HC_FUSED_MIN_T` | 512 | smallest T on the fused hyper-connection kernels (`TENYAK_HC_FUSED=0` disables them) |
-| `TENYAK_HC_SMALL_MAX_T` | 16 | largest T on the decode-sized HC kernels; lowering it below the verify rows breaks speculation's bit-identity |
+| `TENYAK_HC_SMALL_MAX_T` | 16 | largest T on the decode-sized HC kernels; `0` = the unfused hyper-connection path. 1..15, and 0 while speculating, are refused at start-up (they break speculative == plain), as is a value that is not a non-negative integer |
 | `TENYAK_LT_TUNE`, `TENYAK_LT_CACHE` | on | cuBLASLt autotuning and its plan cache |
 | `TENYAK_GDN_CHUNK2` | on | `0` uses the older GDN chunk kernel |
 | `TENYAK_QSA_SCORER` | `mma` | `tiled` / `old` select the CUDA-core indexer scorers |

@@ -25,7 +25,7 @@ use crate::vision_inkling2::Inkling2VisionTower;
 // 32..128 measured the same at 8k and 64k; 48 fills the 48 SMs with the 8 kv
 // heads and keeps a 16-row workspace (9.6 MB) in L2.
 const ATTN_DEC_MAX_SPLITS: usize = 48;
-const SMALL_T_THRESHOLD: usize = 16;
+const SMALL_T_THRESHOLD: usize = crate::ROW_INVARIANT_MAX_T;
 
 /// The KV formats Inkling2's global-attention cache can hold: bf16 and fp8 (issue #62).
 /// The SWA rings and the DSpark drafter's KV are always bf16.  NVFP4 is refused: its
@@ -45,11 +45,11 @@ pub(crate) fn inkling2_kv_dtype_ok(kv_dtype: KvDtype) -> Result<(), String> {
 /// Rows up to which the expert GEMMs use the GEMV-style decode kernels (`k_moed_*`) instead
 /// of the tensor-core GEMM.  They read the packed experts once per row-group and are
 /// memory-bound at decode, where the GEMM's 36 x 129 grid has only 288 live blocks (#66).
-/// Default 16 = `SPEC_MAX_ROWS`: every plain decode and every speculative verify batch takes
+/// Default 16 = `ROW_INVARIANT_MAX_T`: every plain decode and every speculative verify batch takes
 /// the same kernel, which is what keeps speculation bit-identical to plain decode.
 /// `TENYAK_INKLING_MOED_MAX_T=0` restores the tensor-core path; values of 1..15 are refused
 /// by `moed_max_t_check` (they would send a plain row and a verify row to different kernels).
-const MOED_DEFAULT_MAX_T: usize = crate::scheduler::SPEC_MAX_ROWS;
+const MOED_DEFAULT_MAX_T: usize = crate::ROW_INVARIANT_MAX_T;
 
 fn moed_max_t() -> usize {
     static MAX_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3986,7 +3986,7 @@ mod tests {
 
     #[test]
     fn moed_max_t_refuses_only_the_values_that_split_a_verify_batch() {
-        assert_eq!(MOED_DEFAULT_MAX_T, crate::scheduler::SPEC_MAX_ROWS);
+        assert_eq!(MOED_DEFAULT_MAX_T, crate::ROW_INVARIANT_MAX_T);
         for ok in [0, MOED_DEFAULT_MAX_T, 32] {
             assert!(moed_max_t_check(ok).is_ok(), "{ok}");
         }

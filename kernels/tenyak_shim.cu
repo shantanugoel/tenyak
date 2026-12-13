@@ -504,23 +504,31 @@ extern "C" void ty_lt_destroy(TyLt *lt) {
 
 
 // Rows at or below which the weight-streaming kernel in tenyak_skinny.cu
-// replaces cuBLASLt (TENYAK_SKINNY_MAX_M, default 16, the most it handles;
-// 0 = always cuBLASLt).  Its rows are computed independently of M, which is
-// what keeps a speculative verify of up to 16 rows exact.
-static int skinny_max_m() {
-    static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("TENYAK_SKINNY_MAX_M");
-        v = e ? atoi(e) : 16;
-    }
-    return v;
-}
-
+// replaces cuBLASLt (ty_skinny_max_m(): TENYAK_SKINNY_MAX_M, default
+// TY_ROW_INVARIANT_MAX_T = 16, the most it handles; 0 = always cuBLASLt).  Its
+// rows are computed independently of M, which is what keeps a speculative
+// verify of up to 16 rows exact; a smaller value (but not 0) or 0 while
+// speculating is refused by the engine at start-up.  A malformed value (-1) is
+// an error here too, not a silent 0.
+//
+// Returns 0, -1..-5 (cuBLASLt: descriptor, layouts or preference, no algorithm,
+// cublasLtMatmul), -6 (the skinny kernel failed) or -7 (TENYAK_SKINNY_MAX_M is
+// malformed).
 extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
                                const void *W, void *C, int m, int n, int k) {
     const float alpha = 1.0f, beta = 0.0f;
 
-    if (m <= skinny_max_m()) {
+    const int smax = ty_skinny_max_m();
+    if (smax < 0) {
+        static const bool said = [] {
+            const char *e = getenv("TENYAK_SKINNY_MAX_M");
+            fprintf(stderr, "[tenyak] TENYAK_SKINNY_MAX_M=\"%s\" is not a non-negative integer\n", e ? e : "");
+            return true;
+        }();
+        (void)said;
+        return -7;
+    }
+    if (m <= smax) {
         int r = ty_skinny_gemm(A, W, C, m, n, k, stream);
         if (r == 0) return 0;
         if (r < 0) {
