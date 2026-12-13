@@ -375,8 +375,10 @@ int ty_qsa_attention(const void *q, const void *k, const void *v, const int *out
                      void *workspace, size_t workspace_bytes, void *stream);
 
 /* Test entry: one scoring launch over a finished pool, scorer picked by `mode` (no environment):
- * 0 = the legacy k_qsa_score with the production chunking.  scores is [T][max_groups]; groups past
- * a row's visible count are not written.  rpos may be null (= pos).  Hkv_idx is 1. */
+ * 0 = the legacy k_qsa_score with the production chunking, 1 = the decode scorer k_qsa_score_dec with
+ * the production grid (-1 if the shape has no instance), -1 = the decode scorer with the head sum
+ * reversed (negative control).  scores is [T][max_groups]; groups past a row's visible count are not
+ * written.  rpos may be null (= pos).  Hkv_idx is 1. */
 int ty_qsa_score_rows(const void *qk_raw, const void *q_norm_w, const void *idx_k_cache,
                       const float *cos_tab, const float *sin_tab, const int *slot, const int *pos,
                       const int *rpos, float *scores, int T, int Hq_idx, int D_idx,

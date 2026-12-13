@@ -537,6 +537,11 @@ __device__ __forceinline__ void qsa_prepare_query(const bf16 *__restrict__ qk_ra
 // then cost ~0.58 us per token of context, which extrapolates to well over half
 // a second per token at 1M.  Splitting the scan over chunks puts the whole GPU
 // on it.
+//
+// This is the oracle of every other scorer, bit for bit (`TENYAK_QSA_SELFCHECK`, `qsaselcheck`),
+// the fallback for shapes without a tiled or decode instance, and what
+// `TENYAK_QSA_SCORER=old` runs; decode (T < 32) normally takes `k_qsa_score_dec`.  Do not
+// change its arithmetic: it defines the scores.
 __global__ void k_qsa_score(const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
                             const bf16 *__restrict__ idx_k_cache,
                             const float *__restrict__ cos_tab,
@@ -839,6 +844,222 @@ __global__ __launch_bounds__(256) void k_qsa_score_tiled(
         }
         __syncthreads();
     }
+}
+
+// Tuning of the decode scorer (k_qsa_score_dec), fixed by the #130 sweep (UG 2 / 4 / 8, WAVES
+// 1 / 2 / 3, MIN_PER 4 / 8 / 16, with and without the streaming key load and with the first loads
+// issued before or after the query is prepared).
+#define QSA_DEC_UG 4        // groups in flight per warp (2 and 8 are within noise of it)
+#define QSA_DEC_WAVES 1     // waves of blocks over the machine's resident blocks (2 and 3 lose at short context)
+#define QSA_DEC_MIN_PER 8   // fewest groups a warp is given before the grid stops growing
+
+// ---- 3d'': decode scoring --------------------------------------------------
+//
+// `k_qsa_score` serves every launch with fewer than 32 rows: decode (T = 1), verify and the rows of
+// several decoding streams.  At 512k context one call scans 131k groups x 256 B = 33.5 MB and ran at
+// ~150 GB/s: each warp walks its groups one at a time, every key element is a scalar 2-byte load
+// that the head loop reloads, the query comes from shared memory with a 4-way bank conflict, and
+// lane 0 stores each score alone.  This kernel computes the same per-(row, group) value with the
+// body of `k_qsa_score_tiled` and a different schedule:
+//
+//   * a lane's VD bf16 are ONE vector load (8 B at D = 128, a warp reads one group's 256 B in a
+//     single coalesced instruction), and UG groups' loads are issued before any of them is used;
+//   * the query is prepared exactly as `k_qsa_score` does (`qsa_prepare_query`) and then lives in
+//     registers (`q[HQ][VD]`, the same floats), so the hot loop has no shared-memory reads; the
+//     first key loads do not depend on it and fly while it is prepared;
+//   * each warp takes one contiguous slice of the row's groups, scores it in tiles of 32 and stores
+//     one coalesced 128 B row per tile;
+//   * the grid is sized from the occupancy of this kernel, not from a minimum groups-per-block
+//     knob, and a block whose groups are all past the row's live `cg` leaves before preparing the
+//     query (the grid depends only on the pool's capacity, which keeps it graph-replay safe).
+//
+// What must not change is the arithmetic of one (row, group): per head, VD fused multiply-adds in
+// order j = 0 .. VD-1 over the lane's own dims, then the xor butterfly 16, 8, 4, 2, 1, then ReLU
+// and a sum over the heads in ascending order (`RevHeads` descends: the scorer check's negative
+// control), then the multiply by rsqrt(D).  A 16 B load per lane would change the FMA chain and the
+// butterfly tree, so it is not an option.  Which warp scores which group, how many are in flight and
+// how the scores are stored are free, because no value ever combines two groups or two rows.
+//
+// HQ = Hq_idx, VD = D_idx / 32 (1 or 4), UG = groups in flight per warp.  256 threads (8 warps).
+
+// One lane's VD bf16 of a group as raw words (VD * 2 bytes: one 2 B, or one 8 B, load).  The keys
+// are read once per layer per step, so the load is streaming (`.cs`): it leaves the rest of L2
+// alone.  Values are unaffected.
+template <int VD>
+__device__ __forceinline__ void qsa_dec_ld(const bf16 *__restrict__ p, unsigned *raw) {
+    static_assert(VD == 1 || VD == 4, "no decode scorer instance for this D");
+    if (VD == 1) {
+        raw[0] = __ldcs((const unsigned short *)p);
+    } else {
+        const uint2 w = __ldcs((const uint2 *)p);
+        raw[0] = w.x;
+        raw[1] = w.y;
+    }
+}
+
+// The same floats `qsa_load_bf16_run` yields: bf16 -> f32 is an exact shift.
+template <int VD>
+__device__ __forceinline__ void qsa_dec_unpack(const unsigned *raw, float *out) {
+    if (VD == 1) {
+        out[0] = __uint_as_float(raw[0] << 16);
+    } else {
+        out[0] = __uint_as_float((raw[0] & 0x0000ffffu) << 16);
+        out[1] = __uint_as_float(raw[0] & 0xffff0000u);
+        out[2] = __uint_as_float((raw[1] & 0x0000ffffu) << 16);
+        out[3] = __uint_as_float(raw[1] & 0xffff0000u);
+    }
+}
+
+template <int HQ, int VD, int UG, bool RevHeads = false>
+__global__ __launch_bounds__(256) void k_qsa_score_dec(
+    const bf16 *__restrict__ qk_raw, const bf16 *__restrict__ q_norm_w,
+    const bf16 *__restrict__ idx_k_cache, const float *__restrict__ cos_tab,
+    const float *__restrict__ sin_tab, const int *__restrict__ slot, const int *__restrict__ pos,
+    const int *__restrict__ rpos, float *__restrict__ scores, int D_idx, int rotary_dim,
+    int compress_ratio, int max_groups, float eps) {
+    constexpr int NW = 8;
+    constexpr int D = VD * 32;
+    constexpr int RW = (VD == 1) ? 1 : 2; // raw words per group per lane
+    pdl_trigger();
+    pdl_wait_launder(qk_raw, q_norm_w, idx_k_cache, cos_tab, sin_tab, slot, pos, rpos, scores);
+    extern __shared__ char smem_raw[];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+
+    int cg = (pos[t] + 1) / compress_ratio;
+    if (cg > max_groups) cg = max_groups;
+    if (cg <= 0) return;
+    const int nw_row = gridDim.y * NW;            // warps scoring this row
+    const int per = (cg + nw_row - 1) / nw_row;   // groups per warp: one contiguous slice each
+    if ((int)blockIdx.y * NW * per >= cg) return; // block-uniform: nothing of this row is here
+    const int w = (int)blockIdx.y * NW + warp;
+    const int gfirst = w * per;
+    const int glimit = min(cg, gfirst + per);
+    const bool work = gfirst < glimit;
+
+    const bf16 *kbase = idx_k_cache + (size_t)slot[t] * max_groups * D_idx + lane * VD;
+    // a step is UG groups [gb + j, gb + j + UG) of the tile [gb, gb + n); never read a group >= cg
+    // (the pool's pages past a slot's backed range may be unmapped)
+    int gb = gfirst, j = 0, n = work ? min(32, glimit - gfirst) : 0;
+    unsigned raw[UG][RW];
+    auto issue = [&](int gb_, int j_, int n_) {
+#pragma unroll
+        for (int u = 0; u < UG; ++u)
+            if (j_ + u < n_) qsa_dec_ld<VD>(kbase + (size_t)(gb_ + j_ + u) * D_idx, raw[u]);
+    };
+    // the first loads do not depend on the query: they fly while it is prepared
+    if (work) issue(gb, j, n);
+
+    float *q_sh = (float *)smem_raw;
+    float *inv_sh = q_sh + (size_t)HQ * D;
+    qsa_prepare_query(qk_raw, q_norm_w, cos_tab, sin_tab, q_sh, inv_sh, t, rpos[t], HQ, D_idx,
+                      rotary_dim, eps, tid, lane, warp, NW);
+
+    if (!work) return;
+
+    float q[HQ][VD];
+#pragma unroll
+    for (int h = 0; h < HQ; ++h)
+#pragma unroll
+        for (int v = 0; v < VD; ++v) q[h][v] = q_sh[h * D + lane * VD + v];
+
+    float *srow = scores + (size_t)t * max_groups;
+    const float inv_sqrt_d = ty_rsqrt((float)D_idx);
+    float myval = 0.f;
+    for (;;) {
+#pragma unroll
+        for (int u = 0; u < UG; ++u) {
+            if (j + u < n) {
+                float kd[VD];
+                qsa_dec_unpack<VD>(raw[u], kd);
+                float acc_score = 0.f;
+#pragma unroll
+                for (int hh = 0; hh < HQ; ++hh) {
+                    // ascending head order; RevHeads descends (the scorer check's negative control)
+                    const int h = RevHeads ? (HQ - 1 - hh) : hh;
+                    float a = 0.f;
+#pragma unroll
+                    for (int v = 0; v < VD; ++v) a += q[h][v] * kd[v];
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+                    acc_score += (a > 0.f) ? a : 0.f;
+                }
+                if (lane == j + u) myval = acc_score * inv_sqrt_d;
+            }
+        }
+        if (j + UG >= n) { // the tile is done: one coalesced store of its scores
+            if (lane < n) srow[gb + lane] = myval;
+            myval = 0.f;
+            gb += 32;
+            j = 0;
+            if (gb >= glimit) break;
+            n = min(32, glimit - gb);
+        } else {
+            j += UG;
+        }
+        issue(gb, j, n); // the next step's loads, before the next step's arithmetic
+    }
+}
+
+// Launch of k_qsa_score_dec, shared by `ty_qsa_indexer` and the `ty_qsa_score_rows` test entry so
+// that the check runs the production grid.  The grid is `Rb` rows x `nblk` blocks with `nblk` from
+// the kernel's occupancy: enough blocks for QSA_DEC_WAVES waves of the machine, never more than
+// one block per QSA_DEC_MIN_PER groups of a warp.  It depends on the pool's capacity `cg_max` and
+// `Rb` only, so it is the same in every replay of a CUDA graph.  Static per instantiation: two
+// shapes differ in registers and shared memory, so they differ in occupancy.
+template <int HQ, int VD, int UG, bool RevHeads>
+static cudaError_t qsa_score_dec_launch_impl(const bf16 *qk_b, const bf16 *q_norm_w,
+                                             const bf16 *idx_k_cache, const float *cos_tab,
+                                             const float *sin_tab, const int *slot_b,
+                                             const int *pos_b, const int *rpos_b, float *sc,
+                                             int Rb, int D_idx, int rotary_dim,
+                                             int compress_ratio, int max_groups, int cg_max,
+                                             float eps, cudaStream_t st) {
+    constexpr int NW = 8;
+    const size_t smem = (size_t)HQ * D_idx * sizeof(float) + (size_t)(((HQ + 1) & ~1) * (int)sizeof(float));
+    static int occ = -1, sms = 0;
+    if (occ < 0) {
+        int dev = 0, o = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, k_qsa_score_dec<HQ, VD, UG, RevHeads>, 256, smem);
+        occ = std::max(1, o);
+        sms = std::max(1, sms);
+    }
+    const int hi = std::max(1, (cg_max + NW * QSA_DEC_MIN_PER - 1) / (NW * QSA_DEC_MIN_PER));
+    const int want = (occ * sms * QSA_DEC_WAVES + Rb - 1) / std::max(1, Rb);
+    const int nblk = std::min(hi, std::max(1, want));
+    return launch_pdl(k_qsa_score_dec<HQ, VD, UG, RevHeads>, dim3(Rb, nblk), dim3(256), smem, st,
+                      qk_b, q_norm_w, idx_k_cache, cos_tab, sin_tab, slot_b, pos_b, rpos_b, sc,
+                      D_idx, rotary_dim, compress_ratio, max_groups, eps);
+}
+
+// Is there a decode-scorer instance for this indexer shape?
+static bool qsa_dec_shape_ok(int Hq_idx, int D_idx, int rotary_dim) {
+    return Hq_idx == 4 && (D_idx == 32 || D_idx == 128) && rotary_dim <= D_idx;
+}
+
+// Launch the decode scorer; `*launched` is false (and nothing ran) for a shape with no instance.
+// `rev_heads` is the check's negative control (D = 128 only).
+static cudaError_t qsa_score_dec_launch(bool rev_heads, const bf16 *qk_b, const bf16 *q_norm_w,
+                                        const bf16 *idx_k_cache, const float *cos_tab,
+                                        const float *sin_tab, const int *slot_b, const int *pos_b,
+                                        const int *rpos_b, float *sc, int Rb, int Hq_idx,
+                                        int D_idx, int rotary_dim, int compress_ratio,
+                                        int max_groups, int cg_max, float eps, cudaStream_t st,
+                                        bool *launched) {
+    *launched = qsa_dec_shape_ok(Hq_idx, D_idx, rotary_dim) && (!rev_heads || D_idx == 128);
+    if (!*launched) return cudaSuccess;
+#define TY_QSA_DEC_ARGS                                                                          \
+    qk_b, q_norm_w, idx_k_cache, cos_tab, sin_tab, slot_b, pos_b, rpos_b, sc, Rb, D_idx,        \
+        rotary_dim, compress_ratio, max_groups, cg_max, eps, st
+    if (D_idx == 128) {
+        if (rev_heads) return qsa_score_dec_launch_impl<4, 4, QSA_DEC_UG, true>(TY_QSA_DEC_ARGS);
+        return qsa_score_dec_launch_impl<4, 4, QSA_DEC_UG, false>(TY_QSA_DEC_ARGS);
+    }
+    return qsa_score_dec_launch_impl<4, 1, QSA_DEC_UG, false>(TY_QSA_DEC_ARGS);
+#undef TY_QSA_DEC_ARGS
 }
 
 // ------------------------------------------------------------ mma scoring
@@ -1583,6 +1804,9 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         qsa_force_old = (e && strcmp(e, "old") == 0) ? 1 : 0;
     }
     if (qsa_force_old) tiled_ok = false;
+    // fewer than 32 rows (decode, verify, several decoding streams): the decode scorer, unless the
+    // original is forced or the shape has no instance (then k_qsa_score, as before)
+    const bool dec_ok = !tiled_ok && !qsa_force_old && qsa_dec_shape_ok(Hq_idx, D_idx, rotary_dim);
 
     if (qsa_selfcheck_left < 0) {
         const char *e = getenv("TENYAK_QSA_SELFCHECK");
@@ -1643,6 +1867,14 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
                               compress_ratio, max_groups, mchunk);
         }
         if (!tiled_ok) {
+            if (dec_ok) {
+                bool launched = false;
+                const cudaError_t e = qsa_score_dec_launch(
+                    false, qk_b, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab, sin_tab,
+                    slot_b, pos_b, rpos_b, sc, Rb, Hq_idx, D_idx, rotary_dim, compress_ratio,
+                    max_groups, cg_max, eps, st, &launched);
+                if (launched) return e;
+            }
             return launch_pdl(k_qsa_score, dim3(sgrid), dim3(threads), score_smem, (cudaStream_t)(st), qk_b,
                               (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab, sin_tab, slot_b,
                               pos_b, rpos_b, sc, Rb, Hq_idx, Hkv_idx, D_idx, rotary_dim, compress_ratio,
@@ -1729,7 +1961,23 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     // ---- debug references (TENYAK_QSA_SELFCHECK / TENYAK_QSA_EXACTCHECK) ----
     float *ref_scores = nullptr;
     int *ref_idx = nullptr;
-    if (tiled_ok && qsa_selfcheck_left > 0) {
+    // the reference is the legacy launch; the tiled / mma scorers (T >= 32) and the decode scorer
+    // (T < 32) are compared against it, bit for bit
+    bool selfcheck_run = (tiled_ok || dec_ok) && qsa_selfcheck_left > 0;
+    if (selfcheck_run) {
+        // it synchronises, which a stream under CUDA-graph capture cannot do
+        static bool capture_noted = false;
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(st, &cs);
+        if (cs != cudaStreamCaptureStatusNone) {
+            if (!capture_noted) {
+                fprintf(stderr, "[tenyak] qsa selfcheck: skipped under graph capture (set TENYAK_GRAPH_MAX_T=0)\n");
+                capture_noted = true;
+            }
+            selfcheck_run = false;
+        }
+    }
+    if (selfcheck_run) {
         --qsa_selfcheck_left;
         const size_t nb = (size_t)T * (size_t)max_groups * sizeof(float);
         const size_t ni = (size_t)T * (size_t)idx_width * sizeof(int);
@@ -1740,6 +1988,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
             cudaFree(ref_idx);
             ref_scores = nullptr;
             ref_idx = nullptr;
+            cudaGetLastError();
         } else {
             const int nchunks_t = score_chunks(T);
             launch_pdl(k_qsa_score, dim3(T, nchunks_t), dim3(threads), score_smem, (cudaStream_t)(st), (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
@@ -1971,6 +2220,9 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
 // check can run two scorers over the same inputs in one process.  `scores` is `[T][max_groups]`;
 // the groups past a row's visible count are not written.  `rpos` may be null (= `pos`).
 // mode 0 = the legacy `k_qsa_score` with the production chunking.
+// mode 1 = the decode scorer `k_qsa_score_dec` with the production grid (-1 if the shape has no
+//          instance: a check must not pass on a silent fall-back to the legacy kernel).
+// mode -1 = the decode scorer with the head sum in descending order: the check's negative control.
 extern "C" int ty_qsa_score_rows(const void *qk_raw, const void *q_norm_w, const void *idx_k_cache,
                                  const float *cos_tab, const float *sin_tab, const int *slot,
                                  const int *pos, const int *rpos, float *scores, int T,
@@ -1990,6 +2242,15 @@ extern "C" int ty_qsa_score_rows(const void *qk_raw, const void *q_norm_w, const
                           (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache,
                           cos_tab, sin_tab, slot, pos, rpos, scores, T, Hq_idx, 1, D_idx,
                           rotary_dim, compress_ratio, max_groups, nchunks, eps);
+    }
+    if (mode == 1 || mode == -1) {
+        bool launched = false;
+        const cudaError_t e = qsa_score_dec_launch(
+            mode == -1, (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache, cos_tab,
+            sin_tab, slot, pos, rpos, scores, T, Hq_idx, D_idx, rotary_dim, compress_ratio, max_groups,
+            qsa_cg_max(max_groups, compress_ratio), eps, st, &launched);
+        if (!launched) return -1;
+        return e;
     }
     return -1;
 }

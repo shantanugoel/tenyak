@@ -849,6 +849,11 @@ pub fn qsa_indexer_workspace_bytes(t: usize, s: usize, max_groups: usize) -> usi
 pub enum QsaScoreMode {
     /// the legacy `k_qsa_score` with the production chunking: the oracle
     Legacy = 0,
+    /// the decode scorer `k_qsa_score_dec` with the production grid (an error for a shape without
+    /// an instance, never a fall-back to the legacy kernel)
+    Decode = 1,
+    /// the decode scorer with the head sum reversed: the check's negative control
+    DecodeReversedHeads = -1,
 }
 
 /// One scoring launch over a finished pool: `scores[t][g]` for the visible groups of each row

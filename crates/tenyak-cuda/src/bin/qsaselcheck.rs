@@ -21,11 +21,28 @@
 //!   1. a lowest-index host reference differs from the legacy kernel on a
 //!      tie-heavy row (the check can see a tie-rule change);
 //!   2. one selected group flipped in a GPU output is reported;
-//!   3. the multi-block select with its tie choice reversed fails.
+//!   3. the multi-block select with its tie choice reversed fails;
+//!   4. the decode scorer with its head sum reversed differs from the legacy scorer;
+//!   5. a score written past a row's visible groups is reported.
+//!
+//! Scorer section: the decode scorer `k_qsa_score_dec` (what a T < 32 launch runs) against the
+//! legacy `k_qsa_score`, bit for bit, through `ty_qsa_score_rows` (the production grid and chunking
+//! of each, selected by an argument, no environment).  Inputs are synthetic: Gaussian queries and a
+//! Gaussian pool, with D = 32 and 128, T = 1 .. 31 rows of different slots, positions and rotary rows
+//! in one launch, visible group counts around every unrolling and tile edge (0, 1, 7, 31, 32, 33, 63 ..
+//! 65, 255 .. 257, 2047 .. 2049) and up to 262,144, a short live context in a big pool, a row past
+//! `max_groups` (clamped), `rotary_dim < D`, a null rotary row pointer, and pools whose last group is
+//! the last byte of the allocation (so memcheck's guard catches a read past it).  Keys are Gaussian,
+//! random +-0, mostly zero, or full of NaN / inf / denormals.  The score buffers start as a sentinel:
+//! the visible groups must be identical in both modes and every other float must still be the
+//! sentinel (a store past `cg` would show).  Mode 1 must also refuse (not fall back) on a shape with
+//! no decode instance.
 //!
 //! `--bench-score` (not in the gate) times the indexer's scorer on synthetic pools at decode shapes
-//! (T = 1 at 128k / 512k / 1M context, T = 4 at 512k, and a short live context in a 1M pool), one
-//! graph of cold-cache launches per scorer mode, and prints us per call and GB/s of keys read.
+//! (T = 1 at 128k / 512k / 1M context, T = 4 at 512k, and a short live context in a 1M pool): one
+//! graph of launches that walk sets of slots in turn, so no call finds the keys of the last one in
+//! the L2 (as between two layers of a decode step).  It prints us per call, GB/s of keys read, and
+//! whether the mode's scores are bit-identical to the legacy scorer's.
 //! `--bench-cg N`, `--bench-t T`, `--bench-mode M` and `--bench-iters N` narrow it to one shape (what
 //! `ncu` wants: it then profiles only that launch).
 //!
@@ -359,6 +376,7 @@ struct ScoreRows {
 
 /// One synthetic launch: `t` rows over a pool `[slots][max_groups][d]`.
 struct ScoreInputs {
+    rpos_null: bool,
     qk: DeviceBuf,
     qnorm: DeviceBuf,
     keys: DeviceBuf,
@@ -379,11 +397,16 @@ fn derr<E: std::fmt::Debug>(e: E) -> String {
 }
 
 impl ScoreInputs {
-    fn new(rows: &ScoreRows, slots: usize, max_groups: usize, d: usize, rd: usize, keys: &[u16], seed: u64) -> Result<Self, String> {
+    fn new(rows: &ScoreRows, slots: usize, max_groups: usize, d: usize, rd: usize, keys: &[u16], seed: u64, poison_q: bool, rpos_null: bool) -> Result<Self, String> {
         let t = rows.slot.len();
         assert_eq!(keys.len(), slots * max_groups * d);
         let qk = DeviceBuf::new(t * (SCORE_HQ + 1) * d * 2).map_err(derr)?;
-        qk.copy_from_host(&gauss_bf16(t * (SCORE_HQ + 1) * d, seed ^ 0x51, 1.0)).map_err(derr)?;
+        let mut qkh = gauss_bf16(t * (SCORE_HQ + 1) * d, seed ^ 0x51, 1.0);
+        if poison_q {
+            // an infinite query element: the normalised query holds NaNs, so every dot is NaN
+            qkh[d + 5] = f32_to_bf16(f32::INFINITY);
+        }
+        qk.copy_from_host(&qkh).map_err(derr)?;
         let qnorm = DeviceBuf::new(d * 2).map_err(derr)?;
         qnorm.copy_from_host(&gauss_bf16(d, seed ^ 0x52, 0.1)).map_err(derr)?;
         let kb = DeviceBuf::new(keys.len() * 2).map_err(derr)?;
@@ -398,15 +421,33 @@ impl ScoreInputs {
             b.copy_from_host(v).map_err(derr)?;
             Ok(b)
         };
-        Ok(Self { qk, qnorm, keys: kb, cos, sin, slot: up(&rows.slot)?, pos: up(&rows.pos)?, rpos: up(&rows.rpos)? })
+        Ok(Self { rpos_null, qk, qnorm, keys: kb, cos, sin, slot: up(&rows.slot)?, pos: up(&rows.pos)?, rpos: up(&rows.rpos)? })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn launch(&self, s: &Stream, scores: *mut f32, t: usize, d: usize, rd: usize, max_groups: usize, mode: QsaScoreMode) -> Result<(), String> {
+        self.launch_hq(s, scores, t, SCORE_HQ, d, rd, max_groups, mode)
+    }
+
+    /// Launch over rows `row0 .. row0 + t` of the row arrays (a set of the pool's slots).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_set(&self, s: &Stream, scores: *mut f32, row0: usize, t: usize, d: usize, rd: usize, max_groups: usize, mode: QsaScoreMode) -> Result<(), String> {
+        let at = |b: &DeviceBuf| unsafe { (b.as_ptr() as *const i32).add(row0) };
+        kernels::qsa_score_rows(
+            s, unsafe { (self.qk.as_ptr() as *const u16).add(row0 * (SCORE_HQ + 1) * d) } as *const std::ffi::c_void, self.qnorm.as_ptr(),
+            self.keys.as_ptr(), self.cos.as_ptr() as *const f32, self.sin.as_ptr() as *const f32, at(&self.slot), at(&self.pos),
+            at(&self.rpos), scores, t, SCORE_HQ, d, rd, SCORE_RATIO, max_groups, SCORE_EPS, mode,
+        )
+        .map_err(derr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_hq(&self, s: &Stream, scores: *mut f32, t: usize, hq: usize, d: usize, rd: usize, max_groups: usize, mode: QsaScoreMode) -> Result<(), String> {
+        let rpos = if self.rpos_null { std::ptr::null() } else { self.rpos.as_ptr() as *const i32 };
         kernels::qsa_score_rows(
             s, self.qk.as_ptr(), self.qnorm.as_ptr(), self.keys.as_ptr(), self.cos.as_ptr() as *const f32,
             self.sin.as_ptr() as *const f32, self.slot.as_ptr() as *const i32, self.pos.as_ptr() as *const i32,
-            self.rpos.as_ptr() as *const i32, scores, t, SCORE_HQ, d, rd, SCORE_RATIO, max_groups, SCORE_EPS, mode,
+            rpos, scores, t, hq, d, rd, SCORE_RATIO, max_groups, SCORE_EPS, mode,
         )
         .map_err(derr)
     }
@@ -417,90 +458,369 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
-/// `--bench-score`: us per scorer call on cold keys.  Each mode gets two CUDA graphs of `REPS`
-/// repetitions: a read-only flush of a 256 MB buffer (so no key survives in L2 from the last call),
-/// and the same flush followed by the scorer.  Time per call is (both - flush alone) / REPS, medians
-/// over passes, alternating the two graphs.
+/// `--bench-score`: us per scorer call on cold keys.  The pool holds `n` sets of `T` slots (at least
+/// 192 MB of keys in all, far over the L2), and a CUDA graph of `REPS` launches walks the sets in
+/// turn, so no launch finds the keys of the last call in the L2, as between two layers of a real
+/// decode step.  The graph is replayed `passes` times (host-timed around launch + sync, 30 us over
+/// `REPS` calls); the median is reported with the spread.  Run with `TENYAK_PDL=0` for the kernel
+/// alone, without the early launch of the next call.
 fn bench_score(args: &[String]) -> Result<(), String> {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<i64>().ok());
     let only_cg = arg("--bench-cg");
     let only_t = arg("--bench-t");
     let only_mode = arg("--bench-mode");
     let iters = arg("--bench-iters").unwrap_or(200).max(1) as usize;
-    const REPS: usize = 10;
-    let passes = iters.div_ceil(REPS).max(2);
+    const REPS: usize = 20;
+    let passes = iters.div_ceil(REPS).max(3);
     let stream = Stream::new().map_err(derr)?;
-    let flush_n = (256usize << 20) / 4;
-    let flush = DeviceBuf::new(flush_n * 4).map_err(derr)?;
-    flush.zero().map_err(derr)?;
-    let sink = DeviceBuf::new(4).map_err(derr)?;
     let d = 128usize;
     let rd = 64usize;
-    // (label, T, slots, groups scanned per row, pool max_groups)
-    let mut shapes: Vec<(String, usize, usize, usize, usize)> = vec![];
+    // (label, T, groups scanned per row, pool max_groups)
+    let mut shapes: Vec<(String, usize, usize, usize)> = vec![];
     if let Some(cg) = only_cg {
         let t = only_t.unwrap_or(1) as usize;
-        shapes.push((format!("T={t} cg={cg}"), t, t.min(4), cg as usize, cg as usize + 64));
+        shapes.push((format!("T={t} cg={cg}"), t, cg as usize, cg as usize + 64));
     } else {
         for cg in [32768usize, 131072, 262144] {
-            shapes.push((format!("T=1 cg={cg}"), 1, 1, cg, cg + 64));
+            shapes.push((format!("T=1 cg={cg}"), 1, cg, cg + 64));
         }
-        shapes.push(("T=4 cg=131072, 4 slots".into(), 4, 4, 131072, 131072 + 64));
-        shapes.push(("T=1 cg=2048 live in a 262144 pool".into(), 1, 1, 2048, 262144));
+        shapes.push(("T=4 cg=131072 (4 slots)".into(), 4, 131072, 131072 + 64));
+        shapes.push(("T=1 cg=2048 live in 262144 pool".into(), 1, 2048, 262144));
     }
-    let modes: Vec<(i32, QsaScoreMode)> = [(0, QsaScoreMode::Legacy)].into_iter().filter(|(m, _)| only_mode.is_none_or(|o| o == *m as i64)).collect();
-    println!("qsaselcheck --bench-score: us per scorer call, cold keys, {REPS} calls per graph, {passes} passes (median)");
-    for (label, t, slots, cg, mg) in &shapes {
-        let (t, slots, cg, mg) = (*t, *slots, *cg, *mg);
+    let modes: Vec<(i32, QsaScoreMode)> = [(0, QsaScoreMode::Legacy), (1, QsaScoreMode::Decode)].into_iter().filter(|(m, _)| only_mode.is_none_or(|o| o == *m as i64)).collect();
+    println!("qsaselcheck --bench-score: us per scorer call, keys cold (rotating pools), {REPS} calls per graph, {passes} replays (median [min .. max])");
+    for (label, t, cg, mg) in &shapes {
+        let (t, cg, mg) = (*t, *cg, *mg);
+        // sets of T slots each, rotated per launch
+        let nsets = ((192usize << 20) / (t * mg * d * 2)).clamp(2, REPS);
+        let slots = nsets * t;
         let keys = gauss_bf16(slots * mg * d, 0x4b45, 1.0);
+        // one position per row, so that (pos + 1) / SCORE_RATIO is exactly the row's groups: the
+        // kernel scans `cgs[r]` groups per row, and that is what is checked and what GB/s is from
+        let pos: Vec<i32> = (0..slots).map(|i| (((cg - i % t).max(1)) * SCORE_RATIO - 1) as i32).collect();
+        let cgs: Vec<usize> = pos.iter().map(|&p| ((p as usize + 1) / SCORE_RATIO).min(mg)).collect();
+        let scanned: usize = (0..t).map(|r| cgs[r]).sum();
         let rows = ScoreRows {
-            slot: (0..t).map(|i| (i % slots) as i32).collect(),
-            pos: (0..t).map(|i| (((cg - i).max(1)) * SCORE_RATIO + SCORE_RATIO - 1) as i32).collect(),
-            rpos: (0..t).map(|i| ((cg + i) % SCORE_ROPE_ROWS) as i32).collect(),
+            slot: (0..slots).map(|i| i as i32).collect(),
+            pos: pos.clone(),
+            rpos: (0..slots).map(|i| ((cg + i) % SCORE_ROPE_ROWS) as i32).collect(),
         };
-        let inp = ScoreInputs::new(&rows, slots, mg, d, rd, &keys, 7)?;
+        let inp = ScoreInputs::new(&rows, slots, mg, d, rd, &keys, 7, false, false)?;
         drop(keys);
         let scores = DeviceBuf::new(t * mg * 4).map_err(derr)?;
+        let sentinel = vec![SENTINEL; t * mg];
+        // the legacy scorer's scores over the first set: what every mode must reproduce bit for bit
+        scores.copy_from_host(&sentinel).map_err(derr)?;
+        inp.launch_set(&stream, scores.as_ptr() as *mut f32, 0, t, d, rd, mg, QsaScoreMode::Legacy)?;
+        stream.sync().map_err(derr)?;
+        let mut reference = vec![0u32; t * mg];
+        scores.copy_to_host(&mut reference).map_err(derr)?;
         for &(mid, mode) in &modes {
-            let mut graphs = Vec::new();
-            for with_scorer in [false, true] {
-                stream.begin_capture().map_err(derr)?;
-                for _ in 0..REPS {
-                    tenyak_cuda::sum_f32(flush.as_ptr() as *const f32, sink.as_ptr() as *mut f32, flush_n, &stream).map_err(derr)?;
-                    if with_scorer {
-                        inp.launch(&stream, scores.as_ptr() as *mut f32, t, d, rd, mg, mode)?;
-                    }
-                }
-                let g = stream.end_capture().map_err(derr)?;
+            // one launch per set (the arrays are laid out set by set), the scores always into the same buffer
+            let one = |k: usize| inp.launch_set(&stream, scores.as_ptr() as *mut f32, k * t, t, d, rd, mg, mode);
+            scores.copy_from_host(&sentinel).map_err(derr)?;
+            one(0)?;
+            stream.sync().map_err(derr)?;
+            let mut got = vec![0u32; t * mg];
+            scores.copy_to_host(&mut got).map_err(derr)?;
+            // every row's visible groups bit for bit, and nothing written past them
+            let mut n_bad = 0usize;
+            let mut n_past = 0usize;
+            for r in 0..t {
+                n_bad += (0..cgs[r]).filter(|&g| got[r * mg + g] != reference[r * mg + g]).count();
+                n_past += (cgs[r]..mg).filter(|&g| got[r * mg + g] != SENTINEL).count();
+            }
+            let same = if n_bad == 0 && n_past == 0 {
+                "bit-identical to the legacy scorer".to_string()
+            } else {
+                format!("{n_bad} SCORES DIFFER from the legacy scorer, {n_past} floats past the visible groups written")
+            };
+            stream.begin_capture().map_err(derr)?;
+            for k in 0..REPS {
+                one(k % nsets)?;
+            }
+            let g = stream.end_capture().map_err(derr)?;
+            for _ in 0..2 {
                 g.launch(&stream).map_err(derr)?; // warm
-                graphs.push(g);
             }
             stream.sync().map_err(derr)?;
-            let (mut tf, mut ts) = (vec![], vec![]);
-            for pass in 0..passes {
-                let mut tm = [0f64; 2];
-                for j in 0..2 {
-                    let which = if pass & 1 == 1 { 1 - j } else { j };
-                    let t0 = Instant::now();
-                    graphs[which].launch(&stream).map_err(derr)?;
-                    stream.sync().map_err(derr)?;
-                    tm[which] = t0.elapsed().as_secs_f64() * 1e6 / REPS as f64;
-                }
-                tf.push(tm[0]);
-                ts.push(tm[1]);
+            let mut v = vec![];
+            for _ in 0..passes {
+                let t0 = Instant::now();
+                g.launch(&stream).map_err(derr)?;
+                stream.sync().map_err(derr)?;
+                v.push(t0.elapsed().as_secs_f64() * 1e6 / REPS as f64);
             }
-            let diffs: Vec<f64> = ts.iter().zip(&tf).map(|(a, b)| a - b).collect();
-            let (mut dmin, mut dmax) = (f64::MAX, 0f64);
-            for &x in &diffs {
-                dmin = dmin.min(x);
-                dmax = dmax.max(x);
-            }
-            let us = median(&mut diffs.clone());
-            let gbs = (t * cg * d * 2) as f64 / (us * 1e-6) / 1e9;
-            println!("  {label:36} mode {mid:2}: {us:8.2} us/call [{dmin:7.2} .. {dmax:7.2}]  {gbs:6.1} GB/s of keys  (flush alone {:.1} us)", median(&mut tf.clone()));
+            let (mn, mx) = (v.iter().cloned().fold(f64::MAX, f64::min), v.iter().cloned().fold(0f64, f64::max));
+            let us = median(&mut v);
+            let gbs = (scanned * d * 2) as f64 / (us * 1e-6) / 1e9;
+            println!("  {label:34} mode {mid:2}: {us:8.2} us/call [{mn:7.2} .. {mx:7.2}]  {gbs:6.1} GB/s of keys  {same}");
         }
     }
     Ok(())
+}
+
+// ---- the indexer's scorer: decode scorer against the legacy one ------------------------------
+
+const SENTINEL: u32 = 0x7fc0_dead;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum KeyKind {
+    Gauss,
+    Zeros,
+    Sparse,
+    Special,
+}
+
+const KEY_KINDS: [KeyKind; 4] = [KeyKind::Gauss, KeyKind::Zeros, KeyKind::Sparse, KeyKind::Special];
+
+/// One launch of both scorers over `cgs.len()` rows (row t wants `cgs[t % len]` visible groups; a
+/// value above `max_groups` is clamped by the kernels).
+struct ScoreCase {
+    d: usize,
+    rd: usize,
+    slots: usize,
+    max_groups: usize,
+    cgs: Vec<usize>,
+    rows: usize,
+    kind: KeyKind,
+    rpos_null: bool,
+}
+
+#[derive(Default)]
+struct ScoreStats {
+    launches: usize,
+    rows: usize,
+    scores: u64,
+    nonzero: u64,
+    sentinel: u64,
+    ctl_reversed_differs: u64,
+    ctl_sentinel_caught: bool,
+    fallback_refused: u32,
+}
+
+fn make_keys(kind: KeyKind, n: usize, seed: u64) -> Vec<u16> {
+    let mut v = gauss_bf16(n, seed, 1.0);
+    let mut rng = Rng(seed ^ 0xabcd_ef01);
+    match kind {
+        KeyKind::Gauss => {}
+        KeyKind::Zeros => {
+            for x in &mut v {
+                *x = if rng.next_u64() & 1 == 0 { 0x0000 } else { 0x8000 };
+            }
+        }
+        KeyKind::Sparse => {
+            for x in &mut v {
+                if !rng.next_u64().is_multiple_of(20) {
+                    *x = 0;
+                } else {
+                    *x = f32_to_bf16(bf16_to_f32(*x) * 100.0);
+                }
+            }
+        }
+        KeyKind::Special => {
+            for x in &mut v {
+                match rng.next_u64() % 40 {
+                    0 => *x = 0x7fc0 | (rng.next_u64() as u16 & 0x003f), // NaN
+                    1 => *x = 0x7f80,                                   // +inf
+                    2 => *x = 0xff80,                                   // -inf
+                    3 => *x = 0x7f7f,                                   // max finite
+                    4 => *x = 0xff7f,
+                    5 => *x = (rng.next_u64() as u16) & 0x007f,         // denormal
+                    6 => *x = 0x8000 | ((rng.next_u64() as u16) & 0x007f),
+                    7 => *x = 0x8000,                                   // -0
+                    _ => {}
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Visible groups of a row and the first position of a row that sees `cg_want` groups.  The kernels
+/// compute `cg = (pos + 1) / ratio`, so the positions `cg_want * ratio - 1 .. cg_want * ratio + ratio - 2`
+/// (four values at ratio 4) all see exactly `cg_want` groups.
+fn row_pos(cg_want: usize, rng: &mut Rng) -> i32 {
+    if cg_want == 0 {
+        (rng.next_u64() % (SCORE_RATIO as u64 - 1)) as i32 // pos + 1 < ratio
+    } else {
+        (cg_want * SCORE_RATIO - 1 + (rng.next_u64() % SCORE_RATIO as u64) as usize) as i32
+    }
+}
+
+/// Compare the visible groups of every row bit for bit, and require every other float of both
+/// buffers to still be the sentinel.  `Err` names the first difference.
+fn compare_scores(a: &[u32], b: &[u32], cgs: &[usize], mg: usize) -> Result<(), String> {
+    for (t, &cg) in cgs.iter().enumerate() {
+        let cg = cg.min(mg);
+        for g in 0..mg {
+            let (x, y) = (a[t * mg + g], b[t * mg + g]);
+            if g < cg {
+                if x != y {
+                    return Err(format!("row {t} group {g} of {cg}: legacy {x:#010x} ({}) decode {y:#010x} ({})", f32::from_bits(x), f32::from_bits(y)));
+                }
+            } else if x != SENTINEL || y != SENTINEL {
+                return Err(format!("row {t} group {g} (past the visible {cg}): legacy {x:#010x} decode {y:#010x}, want the sentinel"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_scores(inp: &ScoreInputs, stream: &Stream, t: usize, d: usize, rd: usize, mg: usize, mode: QsaScoreMode) -> Result<Vec<u32>, String> {
+    let sc = DeviceBuf::new(t * mg * 4).map_err(derr)?;
+    sc.copy_from_host(&vec![SENTINEL; t * mg]).map_err(derr)?;
+    inp.launch(stream, sc.as_ptr() as *mut f32, t, d, rd, mg, mode)?;
+    stream.sync().map_err(derr)?;
+    let mut out = vec![0u32; t * mg];
+    sc.copy_to_host(&mut out).map_err(derr)?;
+    Ok(out)
+}
+
+fn run_score_case(c: &ScoreCase, stream: &Stream, rng: &mut Rng, st: &mut ScoreStats, with_control: bool) -> Result<(), String> {
+    let t = c.rows;
+    let mg = c.max_groups;
+    let rows = ScoreRows {
+        slot: (0..t).map(|i| ((i * 3 + 1) % c.slots) as i32).collect(),
+        pos: (0..t).map(|i| row_pos(c.cgs[i % c.cgs.len()], rng)).collect(),
+        rpos: vec![],
+    };
+    let rows = ScoreRows {
+        rpos: if c.rpos_null {
+            rows.pos.clone()
+        } else {
+            // a rotary row that is not the position (M-RoPE), or the position where the table has it
+            rows.pos.iter().enumerate().map(|(i, &p)| if i % 3 == 2 && (p as usize) < SCORE_ROPE_ROWS { p } else { ((p as usize * 7 + 3 * i) % SCORE_ROPE_ROWS) as i32 }).collect()
+        },
+        ..rows
+    };
+    if c.rpos_null {
+        assert!(rows.pos.iter().all(|&p| (p as usize) < SCORE_ROPE_ROWS), "rpos == null needs positions inside the rotary table");
+    }
+    let cgs: Vec<usize> = rows.pos.iter().map(|&p| ((p as usize + 1) / SCORE_RATIO).min(mg)).collect();
+    let keys = make_keys(c.kind, c.slots * mg * c.d, rng.next_u64());
+    let inp = ScoreInputs::new(&rows, c.slots, mg, c.d, c.rd, &keys, rng.next_u64(), c.kind == KeyKind::Special, c.rpos_null)?;
+    drop(keys);
+    let tag = || format!("D={} rd={} T={t} S={} max_groups={mg} cgs={:?} kind={:?}", c.d, c.rd, c.slots, &cgs[..cgs.len().min(8)], c.kind);
+    let a = run_scores(&inp, stream, t, c.d, c.rd, mg, QsaScoreMode::Legacy).map_err(|e| format!("legacy launch failed: {e}: {}", tag()))?;
+    let b = run_scores(&inp, stream, t, c.d, c.rd, mg, QsaScoreMode::Decode).map_err(|e| format!("decode launch failed: {e}: {}", tag()))?;
+    compare_scores(&a, &b, &cgs, mg).map_err(|e| format!("decode scorer != legacy: {e}: {}", tag()))?;
+    st.launches += 1;
+    st.rows += t;
+    for (r, &cg) in cgs.iter().enumerate() {
+        st.scores += cg as u64;
+        st.nonzero += a[r * mg..r * mg + cg].iter().filter(|&&x| x != 0 && x != 0x8000_0000).count() as u64;
+        st.sentinel += (mg - cg) as u64;
+    }
+    if with_control {
+        // control 4: the descending head order is a different sum, so some score must move
+        let r = run_scores(&inp, stream, t, c.d, c.rd, mg, QsaScoreMode::DecodeReversedHeads)?;
+        st.ctl_reversed_differs += cgs.iter().enumerate().map(|(i, &cg)| (0..cg).filter(|&g| r[i * mg + g] != a[i * mg + g]).count() as u64).sum::<u64>();
+        // control 5: one float written past a row's visible groups must be reported
+        if let Some(i) = (0..t).find(|&i| cgs[i] < mg) {
+            let mut bad = b.clone();
+            bad[i * mg + cgs[i]] = 0;
+            st.ctl_sentinel_caught = compare_scores(&a, &bad, &cgs, mg).is_err() && compare_scores(&a, &b, &cgs, mg).is_ok();
+        }
+    }
+    Ok(())
+}
+
+/// Mode 1 must refuse a shape with no decode instance instead of running the legacy kernel.
+fn check_no_silent_fallback(stream: &Stream, st: &mut ScoreStats) -> Result<(), String> {
+    let (d, rd, mg) = (64usize, 16usize, 128usize);
+    let cg = 100usize;
+    let rows = ScoreRows { slot: vec![0], pos: vec![(cg * SCORE_RATIO + 1) as i32], rpos: vec![5] };
+    let keys = make_keys(KeyKind::Gauss, mg * d, 11);
+    let inp = ScoreInputs::new(&rows, 1, mg, d, rd, &keys, 12, false, false)?;
+    let sc = DeviceBuf::new(mg * 4).map_err(derr)?;
+    for (hq, label) in [(SCORE_HQ, "D = 64"), (2, "Hq = 2")] {
+        let (dd, rr) = if hq == 2 { (128usize, 64usize) } else { (d, rd) };
+        let inp2;
+        let inp_ref = if hq == 2 {
+            let k2 = make_keys(KeyKind::Gauss, mg * dd, 13);
+            inp2 = ScoreInputs::new(&rows, 1, mg, dd, rr, &k2, 14, false, false)?;
+            &inp2
+        } else {
+            &inp
+        };
+        inp_ref.launch_hq(stream, sc.as_ptr() as *mut f32, 1, hq, dd, rr, mg, QsaScoreMode::Legacy).map_err(|e| format!("legacy {label} must run: {e}"))?;
+        stream.sync().map_err(derr)?;
+        if inp_ref.launch_hq(stream, sc.as_ptr() as *mut f32, 1, hq, dd, rr, mg, QsaScoreMode::Decode).is_ok() {
+            return Err(format!("decode scorer accepted a shape with no instance ({label}): it would fall back silently"));
+        }
+        st.fallback_refused += 1;
+    }
+    Ok(())
+}
+
+fn scorer_cases(quick: bool) -> Vec<ScoreCase> {
+    let small: Vec<usize> = vec![0, 1, 7, 31, 32, 33, 63, 64, 65, 255, 256, 257, 2047, 2048, 2049];
+    let mk = |d: usize, rows: usize, slots: usize, mg: usize, cgs: Vec<usize>, kind: KeyKind| ScoreCase {
+        d,
+        rd: if d == 128 { 64 } else { 8 },
+        slots,
+        max_groups: mg,
+        cgs,
+        rows,
+        kind,
+        rpos_null: false,
+    };
+    let mut v = vec![];
+    // exact allocations: the last visible group is the last group of the pool, so an unrolled load
+    // past it reads the memcheck guard
+    for d in [128usize, 32] {
+        for cg in [1usize, 7, 33, 65, 257] {
+            v.push(mk(d, 1, 1, cg, vec![cg], KeyKind::Gauss));
+        }
+    }
+    let ts: &[usize] = if quick { &[1, 4, 31] } else { &[1, 2, 4, 8, 16, 31] };
+    let kinds: &[KeyKind] = if quick { &[KeyKind::Gauss, KeyKind::Special] } else { &KEY_KINDS };
+    for d in [128usize, 32] {
+        for &kind in kinds {
+            for &t in ts {
+                // every row a different group count; rotate the list so each count meets each position
+                let mut cgs = small.clone();
+                cgs.rotate_left(t % small.len());
+                v.push(mk(d, t, t.min(4), 2049 + 7, cgs.clone(), kind));
+                if t >= 4 {
+                    // one row past the pool's capacity: the visible count is clamped to it
+                    let mut clamped = cgs;
+                    clamped[0] = 2049 + 9;
+                    v.push(mk(d, t, t.min(4), 2049, clamped, kind));
+                }
+            }
+        }
+    }
+    // rpos == null (the rotary row is pos), rotary_dim == D
+    v.push(ScoreCase { rpos_null: true, ..mk(128, 4, 2, 2049, vec![255, 2047, 7, 64], KeyKind::Gauss) });
+    v.push(ScoreCase { rd: 128, ..mk(128, 4, 2, 2049, vec![255, 2047, 7, 64], KeyKind::Gauss) });
+    v.push(ScoreCase { rd: 32, ..mk(32, 3, 1, 2049, vec![33, 2048, 1], KeyKind::Gauss) });
+    if !quick {
+        for d in [128usize, 32] {
+            v.push(mk(d, 1, 1, 32768 + 7, vec![32768], KeyKind::Gauss));
+            v.push(mk(d, 4, 4, 131072 + 3, vec![131072 + 3, 2048, 33, 131072], KeyKind::Gauss));
+            v.push(mk(d, 1, 1, 262144, vec![262144], KeyKind::Gauss));
+            // a short live context in a big pool, next to a long one
+            v.push(mk(d, 2, 2, 262144, vec![2048, 262144], KeyKind::Gauss));
+            v.push(mk(d, 3, 3, 100000, vec![100001, 77, 100000], KeyKind::Gauss));
+        }
+        v.push(mk(128, 1, 1, 32768 + 7, vec![32768], KeyKind::Sparse));
+        v.push(mk(128, 2, 2, 8200, vec![8191, 4097], KeyKind::Special));
+    }
+    v
+}
+
+fn scorer_section(quick: bool, stream: &Stream, rng: &mut Rng, st: &mut ScoreStats) -> Result<(), String> {
+    let cases = scorer_cases(quick);
+    for c in &cases {
+        run_score_case(c, stream, rng, st, false)?;
+    }
+    // the negative controls run on a Gaussian launch whose rows have 512 groups: the head sum has
+    // four terms, so reversing it moves some of the 1024 scores
+    let ctl = ScoreCase { d: 128, rd: 64, slots: 2, max_groups: 700, cgs: vec![512, 512], rows: 2, kind: KeyKind::Gauss, rpos_null: false };
+    run_score_case(&ctl, stream, rng, st, true)?;
+    check_no_silent_fallback(stream, st)
 }
 
 fn main() {
@@ -573,6 +893,11 @@ fn main() {
             );
         }
     }
+    let mut sst = ScoreStats::default();
+    if let Err(e) = scorer_section(quick, &stream, &mut rng, &mut sst) {
+        eprintln!("qsaselcheck: FAIL scorer: {e}");
+        st.failures += 1;
+    }
     println!(
         "qsaselcheck: {} cases (3 selects each), {} binding rows, {} rows with n_eq > need ({} with n_eq > tie buffer), {} rows with v == 0, {:.1} s",
         st.cases, st.binding, st.n_eq_gt_need, st.big_ties, st.v_zero, t0.elapsed().as_secs_f64()
@@ -583,6 +908,10 @@ fn main() {
     );
     let mut caught = 0;
     let mut ok = st.failures == 0;
+    if sst.fallback_refused != 2 {
+        eprintln!("qsaselcheck: the no-silent-fallback probe did not run");
+        ok = false;
+    }
     if st.ctl_lowest_differs > 0 {
         caught += 1;
     } else {
@@ -601,7 +930,26 @@ fn main() {
         eprintln!("qsaselcheck: control 3 NOT caught: the reversed tie choice never differed");
         ok = false;
     }
-    println!("{caught} negative controls caught (lowest-index rows differing: {}, reversed-tie rows differing: {})", st.ctl_lowest_differs, st.ctl_reversed_differs);
+    if sst.ctl_reversed_differs > 0 {
+        caught += 1;
+    } else {
+        eprintln!("qsaselcheck: control 4 NOT caught: the reversed head order never changed a score");
+        ok = false;
+    }
+    if sst.ctl_sentinel_caught {
+        caught += 1;
+    } else {
+        eprintln!("qsaselcheck: control 5 NOT caught: a score past the visible groups was not reported");
+        ok = false;
+    }
+    println!(
+        "qsaselcheck: scorer: {} launches, {} rows, {} scores bit-identical to the legacy scorer ({} nonzero), {} floats past the visible groups still the sentinel, shapes without an instance refused: {}",
+        sst.launches, sst.rows, sst.scores, sst.nonzero, sst.sentinel, sst.fallback_refused
+    );
+    println!(
+        "{caught} negative controls caught (lowest-index rows differing: {}, reversed-tie rows differing: {}, reversed-head scores differing: {})",
+        st.ctl_lowest_differs, st.ctl_reversed_differs, sst.ctl_reversed_differs
+    );
     println!("{}", if ok { "qsaselcheck: PASS" } else { "qsaselcheck: FAIL" });
     std::process::exit(if ok { 0 } else { 1 });
 }
