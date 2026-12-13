@@ -347,7 +347,13 @@ impl KvBank {
     /// (`nkv * hd * 2` bytes per row) is a whole multiple of the CUDA VMM
     /// mapping granularity.
     pub fn paged_max_len(nkv: usize, hd: usize, max_len: usize) -> usize {
-        let g = VmmRange::granularity().max(1);
+        Self::paged_max_len_g(nkv, hd, max_len, VmmRange::granularity())
+    }
+
+    /// [`KvBank::paged_max_len`] for a VMM granularity `g` (pure: no driver
+    /// query).
+    pub fn paged_max_len_g(nkv: usize, hd: usize, max_len: usize, g: usize) -> usize {
+        let g = g.max(1);
         let bf16_row = nkv * hd * 2;
         let unit = g / gcd(g, bf16_row.max(1));
         max_len.next_multiple_of(unit)
@@ -642,6 +648,156 @@ pub fn kv_row_bytes(num_key_value_heads: usize, head_dim: usize, kv_dtype: KvDty
     })
 }
 
+/// What a [`StatePool`] allocates, as arithmetic: no GPU, no allocation.
+///
+/// [`StatePool::new`] and [`StatePool::new_paged`] build the pool from this
+/// and return an error if what they allocated differs from it, so the plan and
+/// the allocation cannot drift.  `memplan` and `Qwen4Runner::check_memory`
+/// use it to say what a configuration needs before anything is allocated
+/// (issue #86; Inkling-2 has `Inkling2StatePlan`).
+///
+/// One field per `(layer, slot)` slice, with the layout the buffers have (see
+/// [`StatePool`]); the accessors below are the pool's accessors computed
+/// without the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatePlan {
+    pub slots: usize,
+    /// `max_len`, after a paged pool's rounding ([`StatePool::paged_layout`]).
+    pub max_len: usize,
+    pub max_groups: usize,
+    pub paged: bool,
+    pub kv_dtype: KvDtype,
+    /// Bytes of one token's row of `kv_k` (and of `kv_v`).
+    pub kv_row: usize,
+    pub n_linear: usize,
+    pub n_full: usize,
+    pub n_ple: usize,
+    /// `indexer_compress_ratio`: tokens per pooled indexer key.
+    pub ratio: usize,
+    /// Bytes of one pooled indexer key (`indexer_head_dim * 2`).
+    pub group: usize,
+    /// The VMM granularity the layout was made for (read by [`StatePlan::kv_fresh`] only).
+    pub granularity: usize,
+    pub gdn_state_per: usize,
+    pub gdn_conv_per: usize,
+    pub ple_conv_per: usize,
+    /// One slice of `kv_k` (and of `kv_v`): `max_len` rows, whole pages when paged.
+    pub kv_per: usize,
+    pub idx_k_per: usize,
+    pub idx_tail_per: usize,
+    pub idx_tail_pos_per: usize,
+    pub idx_tail_len_per: usize,
+    pub idx_ngroups_per: usize,
+    pub kv_len_per: usize,
+}
+
+impl StatePlan {
+    /// The plan for a VMM granularity `g` (pure; only a paged plan reads it).
+    /// A paged plan with `g == 0` is refused, as [`Layered::new_paged`] does.
+    pub fn with_granularity(
+        cfg: &TextConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+        g: usize,
+    ) -> Result<Self, String> {
+        let ratio = cfg.indexer_compress_ratio;
+        let (max_len, max_groups) = if paged {
+            if g == 0 {
+                return Err("kv_k: the CUDA virtual memory API is not available".into());
+            }
+            StatePool::paged_layout_g(cfg, max_len, g)
+        } else {
+            (max_len, max_len.div_ceil(ratio) + 1)
+        };
+        let kv_row = StatePool::kv_row_bytes(cfg, kv_dtype)?;
+        let n_linear = (0..cfg.num_hidden_layers).filter(|&l| !cfg.is_full_attention(l)).count();
+        let hv = cfg.linear_num_value_heads;
+        let dk = cfg.linear_key_head_dim;
+        let dv = cfg.linear_value_head_dim;
+        let conv_dim = dk * cfg.linear_num_key_heads * 2 + dv * hv;
+        let hdim = cfg.hc_count * cfg.hidden_size;
+        let ple_state = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        let idx_dim = cfg.indexer_head_dim;
+        Ok(Self {
+            slots,
+            max_len,
+            max_groups,
+            paged,
+            kv_dtype,
+            kv_row,
+            n_linear,
+            n_full: cfg.num_hidden_layers - n_linear,
+            n_ple: cfg.ple_layer_ids.len(),
+            ratio,
+            group: idx_dim * 2,
+            granularity: g,
+            gdn_state_per: hv * dk * dv * 4,
+            gdn_conv_per: conv_dim * (cfg.linear_conv_kernel_dim - 1) * 2,
+            ple_conv_per: hdim * ple_state * 2,
+            kv_per: kv_slice_bytes_g(max_len, kv_row, paged, g),
+            idx_k_per: max_groups * idx_dim * 2,
+            idx_tail_per: ratio * idx_dim * 2,
+            idx_tail_pos_per: ratio * 4,
+            idx_tail_len_per: 4,
+            idx_ngroups_per: 4,
+            kv_len_per: 4,
+        })
+    }
+
+    /// The plan the engine allocates: a paged one reads the driver's granularity.
+    pub fn new(cfg: &TextConfig, slots: usize, max_len: usize, paged: bool, kv_dtype: KvDtype) -> Result<Self, String> {
+        Self::with_granularity(cfg, slots, max_len, paged, kv_dtype, if paged { VmmRange::granularity() } else { 1 })
+    }
+
+    /// Device bytes the pool holds at construction ([`StatePool::device_bytes`]):
+    /// a paged pool's KV rows and pooled keys are reserved address space, backed
+    /// only as they are committed.
+    pub fn device_bytes(&self) -> usize {
+        let (s, f, l) = (self.slots, self.n_full, self.n_linear);
+        let mut b = l * s * (self.gdn_state_per + self.gdn_conv_per)
+            + self.n_ple * s * self.ple_conv_per
+            + f * s * (self.idx_tail_per + self.idx_tail_pos_per + self.idx_tail_len_per + self.idx_ngroups_per + self.kv_len_per);
+        if !self.paged {
+            b += f * s * (2 * self.kv_per + self.idx_k_per);
+        }
+        b
+    }
+
+    /// Bytes one sequence costs, as [`StatePool::per_slot_bytes`]: the fixed
+    /// part and the per-token part (the pooled keys' share is an integer floor).
+    pub fn per_slot_bytes(&self) -> (usize, usize) {
+        let fixed = self.n_linear * (self.gdn_state_per + self.gdn_conv_per)
+            + self.n_ple * self.ple_conv_per
+            + self.n_full * (self.idx_tail_per + self.idx_tail_pos_per + self.idx_tail_len_per + self.idx_ngroups_per);
+        (fixed, self.n_full * (2 * self.kv_row + self.idx_k_per / self.max_len.max(1)))
+    }
+
+    /// Bytes of one slot's snapshot ([`StatePool::snapshot_bytes`]).
+    pub fn snapshot_bytes(&self) -> usize {
+        (self.n_linear * (self.gdn_state_per + self.gdn_conv_per)
+            + self.n_ple * self.ple_conv_per
+            + self.n_full
+                * (self.idx_tail_per + self.idx_tail_pos_per + self.idx_tail_len_per + self.idx_ngroups_per + self.kv_len_per))
+            .max(4)
+    }
+
+    /// Bytes a slot with nothing backed maps to write rows below `end`
+    /// ([`StatePool::kv_fresh`]; 0 when not paged).
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.paged {
+            return 0;
+        }
+        let rows = (end + KV_PAD).min(self.max_len);
+        let kv = rows * self.kv_row;
+        let idx = (rows.div_ceil(self.ratio) + 1).min(self.max_groups) * self.group;
+        let g = self.granularity.max(1);
+        let r = |b: usize, per: usize| b.next_multiple_of(g).min(per);
+        self.n_full * (2 * r(kv, self.kv_per) + r(idx, self.idx_k_per))
+    }
+}
+
 pub struct StatePool {
     pub slots: usize,
     pub max_len: usize,
@@ -689,8 +845,19 @@ pub const KV_PAD: usize = 128;
 
 impl StatePool {
     pub fn new(cfg: &TextConfig, slots: usize, max_len: usize, kv_dtype: KvDtype) -> Result<Self, String> {
-        let max_groups = max_len.div_ceil(cfg.indexer_compress_ratio) + 1;
-        Self::build(cfg, slots, max_len, max_groups, false, kv_dtype)
+        Self::build_from(cfg, &StatePlan::new(cfg, slots, max_len, false, kv_dtype)?)
+    }
+
+    /// What [`StatePool::new`] (or, `paged`, [`StatePool::new_paged`]) would
+    /// allocate, without allocating or touching the GPU (a paged plan asks
+    /// the driver for its granularity: [`StatePlan::with_granularity`] takes it).
+    pub fn plan(cfg: &TextConfig, slots: usize, max_len: usize, paged: bool, kv_dtype: KvDtype) -> Result<StatePlan, String> {
+        StatePlan::new(cfg, slots, max_len, paged, kv_dtype)
+    }
+
+    /// [`StatePool::plan`]'s [`StatePlan::device_bytes`].
+    pub fn plan_bytes(cfg: &TextConfig, slots: usize, max_len: usize, paged: bool, kv_dtype: KvDtype) -> Result<usize, String> {
+        Ok(Self::plan(cfg, slots, max_len, paged, kv_dtype)?.device_bytes())
     }
 
     /// Bytes of one token's row of the K (or V) cache in `kv_dtype`.
@@ -717,10 +884,16 @@ impl StatePool {
     /// its rows are not a power of two, and its kernels take the stride in
     /// bytes.)
     pub fn paged_layout(cfg: &TextConfig, max_len: usize) -> (usize, usize) {
-        let g = VmmRange::granularity().max(1);
+        Self::paged_layout_g(cfg, max_len, VmmRange::granularity())
+    }
+
+    /// [`StatePool::paged_layout`] for a VMM granularity `g` (pure: no driver
+    /// query).
+    pub fn paged_layout_g(cfg: &TextConfig, max_len: usize, g: usize) -> (usize, usize) {
+        let g = g.max(1);
         let group = cfg.indexer_head_dim * 2;
         let unit = g / gcd(g, group.max(1));
-        let len = KvBank::paged_max_len(cfg.num_key_value_heads, cfg.head_dim(), max_len);
+        let len = KvBank::paged_max_len_g(cfg.num_key_value_heads, cfg.head_dim(), max_len, g);
         let groups = (len.div_ceil(cfg.indexer_compress_ratio) + 1).next_multiple_of(unit);
         (len, groups)
     }
@@ -730,59 +903,73 @@ impl StatePool {
     /// asks, at [`StatePool::paged_layout`]'s `max_len`.  Everything else is
     /// allocated for every slot as in [`StatePool::new`].
     pub fn new_paged(cfg: &TextConfig, slots: usize, max_len: usize, kv_dtype: KvDtype) -> Result<Self, String> {
-        let (len, groups) = Self::paged_layout(cfg, max_len);
-        Self::build(cfg, slots, len, groups, true, kv_dtype)
+        Self::build_from(cfg, &StatePlan::new(cfg, slots, max_len, true, kv_dtype)?)
     }
 
-    fn build(
-        cfg: &TextConfig,
-        slots: usize,
-        max_len: usize,
-        max_groups: usize,
-        paged: bool,
-        kv_dtype: KvDtype,
-    ) -> Result<Self, String> {
-        let n_linear = (0..cfg.num_hidden_layers).filter(|&l| !cfg.is_full_attention(l)).count();
-        let n_full = cfg.num_hidden_layers - n_linear;
-        let n_ple = cfg.ple_layer_ids.len();
-
-        let hv = cfg.linear_num_value_heads;
-        let dk = cfg.linear_key_head_dim;
-        let dv = cfg.linear_value_head_dim;
-        let conv_dim = dk * cfg.linear_num_key_heads * 2 + dv * hv;
-        let ratio = cfg.indexer_compress_ratio;
-        let qsa = QsaBank::new(cfg, n_full, slots, max_len, max_groups, paged, kv_dtype, "")?;
-        let kv_row = qsa.kv_row;
-
-        let hdim = cfg.hc_count * cfg.hidden_size;
-        let ple_state = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
-
+    /// Allocate the pool `plan` describes, and check that what was allocated
+    /// is what it says (the allocation order is the QSA bank, then the
+    /// DeltaNet state and conv, then the PLE conv).
+    fn build_from(cfg: &TextConfig, plan: &StatePlan) -> Result<Self, String> {
+        let slots = plan.slots;
+        let qsa = QsaBank::new(cfg, plan.n_full, slots, plan.max_len, plan.max_groups, plan.paged, plan.kv_dtype, "")?;
         let ngram_ctx = (0..slots).map(|_| vec![0u64; cfg.ngram_size - 1]).collect();
-
-        Ok(Self {
+        let pool = Self {
             slots,
-            max_len,
-            gdn_state: Layered::new(n_linear, slots, hv * dk * dv * 4, "gdn_state")?,
-            gdn_conv: Layered::new(
-                n_linear,
-                slots,
-                conv_dim * (cfg.linear_conv_kernel_dim - 1) * 2,
-                "gdn_conv",
-            )?,
+            max_len: plan.max_len,
+            gdn_state: Layered::new(plan.n_linear, slots, plan.gdn_state_per, "gdn_state")?,
+            gdn_conv: Layered::new(plan.n_linear, slots, plan.gdn_conv_per, "gdn_conv")?,
             qsa,
-            ple_conv: Layered::new(n_ple, slots, hdim * ple_state * 2, "ple_conv")?,
+            ple_conv: Layered::new(plan.n_ple, slots, plan.ple_conv_per, "ple_conv")?,
             ngram_ctx,
             seq_len: vec![0; slots],
             in_use: vec![false; slots],
-            n_linear,
-            n_full,
-            n_ple,
-            max_groups,
-            ratio,
-            paged,
-            kv_dtype,
-            kv_row,
-        })
+            n_linear: plan.n_linear,
+            n_full: plan.n_full,
+            n_ple: plan.n_ple,
+            max_groups: plan.max_groups,
+            ratio: plan.ratio,
+            paged: plan.paged,
+            kv_dtype: plan.kv_dtype,
+            kv_row: plan.kv_row,
+        };
+        pool.check_plan(plan)?;
+        Ok(pool)
+    }
+
+    /// `Err` when this pool is not what `plan` says: every quantity the plan
+    /// answers is read back from the allocation (a drifted `memplan` would be
+    /// a wrong refusal, or none).
+    fn check_plan(&self, plan: &StatePlan) -> Result<(), String> {
+        let idx_per = self.qsa.idx_k.as_ref().map(|k| k.per);
+        // `snapshot_bytes(0)` reads slot 0's pointers, which a pool of no slots has none of
+        let snap = (self.slots > 0).then(|| self.snapshot_bytes(0));
+        let ok = self.device_bytes() == plan.device_bytes()
+            && self.per_slot_bytes() == plan.per_slot_bytes()
+            && snap.is_none_or(|b| b == plan.snapshot_bytes())
+            && (self.max_len, self.max_groups) == (plan.max_len, plan.max_groups)
+            && self.qsa.kv_slot_bytes() == plan.kv_per
+            && idx_per == Some(plan.idx_k_per)
+            && [0, plan.max_len].iter().all(|&e| self.kv_fresh(e) == plan.kv_fresh(e));
+        if ok {
+            return Ok(());
+        }
+        Err(format!(
+            "qwen4 state plan drifted from the pool (plan / pool): device {} / {}, per slot {:?} / {:?},              snapshot {} / {:?}, max_len {} / {}, max_groups {} / {}, kv slice {} / {}, indexer slice {} / {:?}",
+            plan.device_bytes(),
+            self.device_bytes(),
+            plan.per_slot_bytes(),
+            self.per_slot_bytes(),
+            plan.snapshot_bytes(),
+            snap,
+            plan.max_len,
+            self.max_len,
+            plan.max_groups,
+            self.max_groups,
+            plan.kv_per,
+            self.qsa.kv_slot_bytes(),
+            plan.idx_k_per,
+            idx_per
+        ))
     }
 
     // ---- the paged KV cache ---------------------------------------------
@@ -1125,10 +1312,169 @@ impl StateSnapshot {
 /// up to whole pages when paged (a no-op for bf16, whose paged `max_len` is
 /// already a whole number of pages).
 pub(crate) fn kv_slice_bytes(max_len: usize, row: usize, paged: bool) -> usize {
+    kv_slice_bytes_g(max_len, row, paged, if paged { VmmRange::granularity() } else { 1 })
+}
+
+/// [`kv_slice_bytes`] for a VMM granularity `g` (pure: no driver query).
+pub(crate) fn kv_slice_bytes_g(max_len: usize, row: usize, paged: bool, g: usize) -> usize {
     let b = max_len * row;
-    if paged { b.next_multiple_of(VmmRange::granularity().max(1)) } else { b }
+    if paged { b.next_multiple_of(g.max(1)) } else { b }
 }
 
 fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
+}
+
+#[cfg(test)]
+mod tests {
+    //! CPU only: the plan is arithmetic.  Whether the pool the plan builds is
+    //! the pool it describes is checked by `StatePool::build_from` on every
+    //! engine start (the `fast` and `correct` gate stages build real pools).
+    use super::*;
+    use crate::testcfg;
+
+    /// What the layout doc comments on [`StatePool`], [`KvBank`] and
+    /// [`StatePool::paged_layout`] say, written out here from scratch: nothing
+    /// below calls a `StatePlan` helper.
+    struct Want {
+        device: usize,
+        fixed: usize,
+        per_token: usize,
+        snapshot: usize,
+        max_len: usize,
+        max_groups: usize,
+        /// `kv_fresh(end)` for a slot with nothing backed.
+        fresh: Box<dyn Fn(usize) -> usize>,
+    }
+
+    fn want(tc: &TextConfig, slots: usize, len: usize, paged: bool, dt: KvDtype, g: usize) -> Want {
+        let lin = tc.layer_types.iter().filter(|t| t.as_str() == "linear_attention").count();
+        let full = tc.layer_types.len() - lin;
+        let ple = tc.ple_layer_ids.len();
+        let (hv, dk, dv) = (tc.linear_num_value_heads, tc.linear_key_head_dim, tc.linear_value_head_dim);
+        // fp32 [n_linear, slots, Hv, Dk, Dv]
+        let gdn_state = hv * dk * dv * 4;
+        // bf16 [n_linear, slots, conv_dim, K-1], conv_dim = q + k + v channels
+        let conv_dim = 2 * dk * tc.linear_num_key_heads + dv * hv;
+        let gdn_conv = conv_dim * (tc.linear_conv_kernel_dim - 1) * 2;
+        // bf16 [n_ple, slots, hc_count*hidden, (k-1)*dilation], the dilation being the n-gram size
+        let ple_conv = tc.hc_count * tc.hidden_size * (tc.ple_conv_kernel_size - 1) * tc.ngram_size * 2;
+        let (ratio, idx_dim) = (tc.indexer_compress_ratio, tc.indexer_head_dim);
+        let row = StatePool::kv_row_bytes(tc, dt).unwrap();
+        // a paged pool rounds `max_len` up until a slot's bf16 rows are whole pages, and
+        // `max_groups` until its pooled keys are
+        let (max_len, max_groups) = if paged {
+            let bf16_row = tc.num_key_value_heads * tc.head_dim() * 2;
+            let rows = (1..).find(|n| (n * bf16_row).is_multiple_of(g)).unwrap();
+            let group_bytes = idx_dim * 2;
+            let groups = (1..).find(|n| (n * group_bytes).is_multiple_of(g)).unwrap();
+            let max_len = len.div_ceil(rows) * rows;
+            (max_len, (max_len.div_ceil(ratio) + 1).div_ceil(groups) * groups)
+        } else {
+            (len, len.div_ceil(ratio) + 1)
+        };
+        // bf16 [full, slots, max_len, kv_row] twice; a quantised row is not a power of two,
+        // so a paged slice is rounded up to a page
+        let kv_slice = if paged { (max_len * row).div_ceil(g) * g } else { max_len * row };
+        // bf16 [full, slots, max_groups, indexer_head_dim]
+        let idx_k = max_groups * idx_dim * 2;
+        // bf16 [full, slots, ratio, indexer_head_dim]; i32 [.., ratio]; three i32 [full, slots]
+        let tails = ratio * idx_dim * 2 + ratio * 4 + 4 + 4;
+        let kv_len = 4;
+        let running = lin * (gdn_state + gdn_conv) + ple * ple_conv;
+        let dense_kv = if paged { 0 } else { full * slots * (2 * kv_slice + idx_k) };
+        Want {
+            device: slots * running + full * slots * (tails + kv_len) + dense_kv,
+            fixed: running + full * tails,
+            // the pooled keys' share per token is the integer floor
+            per_token: full * (2 * row + idx_k / max_len.max(1)),
+            snapshot: (running + full * (tails + kv_len)).max(4),
+            max_len,
+            max_groups,
+            fresh: Box::new(move |end| {
+                if !paged {
+                    return 0;
+                }
+                // the rows below `end` and the speculative pad (`KV_PAD`), at most the slice
+                let rows = (end + 128).min(max_len);
+                let groups = (rows.div_ceil(ratio) + 1).min(max_groups);
+                let pages = |bytes: usize, slice: usize| (bytes.div_ceil(g) * g).min(slice);
+                full * (2 * pages(rows * row, kv_slice) + pages(groups * idx_dim * 2, idx_k))
+            }),
+        }
+    }
+
+    #[test]
+    fn plan_matches_layout() {
+        const G: usize = 2 << 20;
+        let mut n = 0;
+        for (name, tc) in testcfg::all() {
+            let real = name == "qwen4-35b-a3b";
+            let lens: &[usize] = if real { &[1, 4097, 131072, 720896, 1048576] } else { &[1, 4097, 131072] };
+            for slots in [1, 4] {
+                for &len in lens {
+                    for dt in KvDtype::ALL {
+                        if dt.row_bytes(tc.num_key_value_heads, tc.head_dim()).is_none() {
+                            continue;
+                        }
+                        for (paged, g) in [(false, 1), (true, G), (true, 64 << 10)] {
+                            let ctx = format!("{name} {slots}x{len} {} paged={paged} g={g}", dt.name());
+                            let p = StatePlan::with_granularity(&tc, slots, len, paged, dt, g).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                            let w = want(&tc, slots, len, paged, dt, g);
+                            assert_eq!(p.device_bytes(), w.device, "{ctx}: device_bytes");
+                            assert_eq!(p.per_slot_bytes(), (w.fixed, w.per_token), "{ctx}: per_slot_bytes");
+                            assert_eq!(p.snapshot_bytes(), w.snapshot, "{ctx}: snapshot_bytes");
+                            assert_eq!((p.max_len, p.max_groups), (w.max_len, w.max_groups), "{ctx}: layout");
+                            for end in [0, 1, 4096, w.max_len] {
+                                assert_eq!(p.kv_fresh(end), (w.fresh)(end), "{ctx}: kv_fresh({end})");
+                            }
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n > 200, "{n} cases");
+    }
+
+    /// The numbers `DESIGN.md` and the saved `memplan` logs give for the real
+    /// model, as bytes.
+    #[test]
+    fn real_anchors() {
+        let tc = testcfg::real();
+        let plan = |slots, len, paged, dt| StatePlan::with_granularity(&tc, slots, len, paged, dt, 2 << 20).unwrap();
+        let p = plan(1, 4096, false, KvDtype::Bf16);
+        // 30 DeltaNet layers x (2 MiB state + 48 KiB conv) + the PLE conv + 10 layers of indexer tails
+        assert_eq!(p.per_slot_bytes(), (64_547_056, 21_120));
+        assert_eq!(p.kv_row, 1024);
+        // 4 slots x 128k, bf16: 10.55 GiB (the `state:` line of `memplan`)
+        assert_eq!(plan(4, 131072, false, KvDtype::Bf16).device_bytes(), 11_331_161_184);
+        // the recommended and the model maximum
+        assert_eq!(plan(4, 720896, false, KvDtype::Bf16).device_bytes(), 61_159_492_704);
+        assert_eq!(plan(4, 1048576, false, KvDtype::Bf16).device_bytes(), 88_841_899_104);
+        // the quantised rows: 512 value bytes + 8 of scales, padded to 16; and 256 + 32 + 8, padded
+        assert_eq!(plan(1, 4096, false, KvDtype::Fp8).kv_row, 528);
+        assert_eq!(plan(1, 4096, false, KvDtype::Nvfp4).kv_row, 304);
+    }
+
+    #[test]
+    fn paged_g0_refuses() {
+        let tc = testcfg::real();
+        let e = StatePlan::with_granularity(&tc, 4, 131072, true, KvDtype::Bf16, 0).unwrap_err();
+        assert!(e.contains("virtual memory API is not available"), "{e}");
+        // a dense plan does not read the granularity
+        assert!(StatePlan::with_granularity(&tc, 4, 131072, false, KvDtype::Bf16, 0).is_ok());
+    }
+
+    /// A pool of no slots is a plan of its fixed buffers' zero bytes, not a panic.
+    #[test]
+    fn no_slots() {
+        let tc = testcfg::real();
+        let p = StatePlan::with_granularity(&tc, 0, 4096, false, KvDtype::Bf16, 1).unwrap();
+        assert_eq!(p.device_bytes(), 0);
+        assert_eq!(p.per_slot_bytes().0, 64_547_056);
+        let p = StatePlan::with_granularity(&tc, 0, 4096, true, KvDtype::Fp8, 2 << 20).unwrap();
+        assert_eq!(p.device_bytes(), 0);
+        assert_eq!(p.kv_fresh(0), (StatePlan::with_granularity(&tc, 1, 4096, true, KvDtype::Fp8, 2 << 20).unwrap()).kv_fresh(0));
+    }
 }

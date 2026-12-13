@@ -55,3 +55,6 @@ pub fn mtp_head_wanted() -> bool {
         _ => std::env::var("TENYAK_DFLASH").is_err(),
     }
 }
+
+#[cfg(test)]
+pub(crate) mod testcfg;
