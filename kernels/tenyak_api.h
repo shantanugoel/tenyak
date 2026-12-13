@@ -374,6 +374,15 @@ int ty_qsa_attention(const void *q, const void *k, const void *v, const int *out
                      void *out, int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                      void *workspace, size_t workspace_bytes, void *stream);
 
+/* Test entry: one scoring launch over a finished pool, scorer picked by `mode` (no environment):
+ * 0 = the legacy k_qsa_score with the production chunking.  scores is [T][max_groups]; groups past
+ * a row's visible count are not written.  rpos may be null (= pos).  Hkv_idx is 1. */
+int ty_qsa_score_rows(const void *qk_raw, const void *q_norm_w, const void *idx_k_cache,
+                      const float *cos_tab, const float *sin_tab, const int *slot, const int *pos,
+                      const int *rpos, float *scores, int T, int Hq_idx, int D_idx,
+                      int rotary_dim, int compress_ratio, int max_groups, float eps, int mode,
+                      void *stream);
+
 /* ---- tenyak_qsa_select.cu ---- */
 /* Test entry: one select over a finished score matrix [T][max_groups] (rows whose visible group
  * count is cg = min((pos[t]+1)/ratio, max_groups)).  mode 0 = the legacy one-block-per-row kernel,

@@ -1432,6 +1432,49 @@ extern "C" int ty_qsa_indexer_workspace(int T, int S, int max_groups, size_t *by
     return 0;
 }
 
+// The largest visible group count a pool of `max_groups` groups can hold.  It comes from the
+// pool's capacity, not from the live position, so a launch grid sized from it is the same under
+// CUDA-graph replay.
+static int qsa_cg_max(int max_groups, int compress_ratio) {
+    const int max_pos = (max_groups * compress_ratio) + 1;
+    int cg_max = max_pos / compress_ratio;
+    if (cg_max > max_groups) cg_max = max_groups;
+    return cg_max;
+}
+
+// How many chunks to split each query's group scan into in a launch of the legacy scorer
+// `k_qsa_score` (the fallback for shapes without a decode or tiled instance, the SELFCHECK
+// reference and `TENYAK_QSA_SCORER=old`).
+//
+// A decode step is T = 1, so without chunking the whole scan runs in one
+// block on a 48-SM GPU.  Aim for enough blocks to fill the machine several
+// times over, but keep at least ~512 groups per block so the per-block
+// query preparation stays amortised.
+//
+// TENYAK_QSA_SCORE_GPB: minimum groups per block (default 64).  It was
+// 512, which at decode left a 2048-group (8k-token) scan on 5 of 48 SMs:
+// 75 us per layer; the query preparation it amortises is ~1 us.
+static int qsa_legacy_score_chunks(int cg_max, int rows) {
+    static int gpb = -1;
+    if (gpb < 0) {
+        const char *e = getenv("TENYAK_QSA_SCORE_GPB");
+        gpb = (e && atoi(e) > 0) ? atoi(e) : 64;
+    }
+    int nchunks = (cg_max + gpb - 1) / gpb;
+    if (nchunks < 1) nchunks = 1;
+    if (nchunks > 512) nchunks = 512;
+    // With many queries already filling the machine, chunking buys less; cap
+    // the grid so a 2048-token prefill chunk does not launch millions of blocks.
+    const long long want_blocks = 4096;
+    long long have = (long long)rows * nchunks;
+    if (have > want_blocks && rows > 1) {
+        int cap = (int)(want_blocks / rows);
+        if (cap < 1) cap = 1;
+        if (nchunks > cap) nchunks = cap;
+    }
+    return nchunks;
+}
+
 // `TENYAK_QSA_EXACTCHECK=N`: for the first N calls whose largest row position is
 // at least `TENYAK_QSA_EXACTCHECK_MIN_POS`, run the legacy scorer launch and the
 // legacy select over the same inputs and compare `out_idx` byte for byte with
@@ -1525,39 +1568,10 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     shape.idx_width = idx_width;
     shape.npow2_pairs = npow2_pairs;
 
-    // How many chunks to split each query's group scan into.
-    //
-    // A decode step is T = 1, so without chunking the whole scan runs in one
-    // block on a 48-SM GPU.  Aim for enough blocks to fill the machine several
-    // times over, but keep at least ~512 groups per block so the per-block
-    // query preparation stays amortised.
-    const int max_pos = (max_groups * compress_ratio) + 1;
-    int cg_max = max_pos / compress_ratio;
-    if (cg_max > max_groups) cg_max = max_groups;
-    // TENYAK_QSA_SCORE_GPB: minimum groups per block (default 64).  It was
-    // 512, which at decode left a 2048-group (8k-token) scan on 5 of 48 SMs:
-    // 75 us per layer; the query preparation it amortises is ~1 us.
-    static int gpb = -1;
-    if (gpb < 0) {
-        const char *e = getenv("TENYAK_QSA_SCORE_GPB");
-        gpb = (e && atoi(e) > 0) ? atoi(e) : 64;
-    }
-    // chunks for a launch over `rows` queries
-    auto score_chunks = [&](int rows) {
-        int nchunks = (cg_max + gpb - 1) / gpb;
-        if (nchunks < 1) nchunks = 1;
-        if (nchunks > 512) nchunks = 512;
-        // With many queries already filling the machine, chunking buys less; cap
-        // the grid so a 2048-token prefill chunk does not launch millions of blocks.
-        const long long want_blocks = 4096;
-        long long have = (long long)rows * nchunks;
-        if (have > want_blocks && rows > 1) {
-            int cap = (int)(want_blocks / rows);
-            if (cap < 1) cap = 1;
-            if (nchunks > cap) nchunks = cap;
-        }
-        return nchunks;
-    };
+    // The legacy scorer's chunking and the largest visible group count of the pool
+    // (see qsa_legacy_score_chunks).
+    const int cg_max = qsa_cg_max(max_groups, compress_ratio);
+    auto score_chunks = [&](int rows) { return qsa_legacy_score_chunks(cg_max, rows); };
 
     // the scorer is chosen once, on the full T: a short last row batch must not switch to
     // another scorer (the mma scores differ from the FMA scorers' in the last bits)
@@ -1950,6 +1964,34 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         for (cudaEvent_t e : evs) cudaEventDestroy(e);
     }
     return 0;
+}
+
+// Test entry for the QSA indexer's scorer (`qsaselcheck`): one scoring launch over `T` rows of
+// a finished pool, with the scorer picked by `mode` instead of by environment variables, so a
+// check can run two scorers over the same inputs in one process.  `scores` is `[T][max_groups]`;
+// the groups past a row's visible count are not written.  `rpos` may be null (= `pos`).
+// mode 0 = the legacy `k_qsa_score` with the production chunking.
+extern "C" int ty_qsa_score_rows(const void *qk_raw, const void *q_norm_w, const void *idx_k_cache,
+                                 const float *cos_tab, const float *sin_tab, const int *slot,
+                                 const int *pos, const int *rpos, float *scores, int T,
+                                 int Hq_idx, int D_idx, int rotary_dim, int compress_ratio,
+                                 int max_groups, float eps, int mode, void *stream) {
+    if (T <= 0) return 0;
+    if (D_idx % 32 != 0 || compress_ratio % 2 != 0 || rotary_dim % 2 != 0) return -1;
+    if (rpos == nullptr) rpos = pos;
+    cudaStream_t st = (cudaStream_t)stream;
+    const size_t q_bytes = (size_t)Hq_idx * D_idx * sizeof(float);
+    const size_t inv_bytes = (size_t)(((Hq_idx + 1) & ~1) * (int)sizeof(float));
+    const size_t score_smem = q_bytes + inv_bytes;
+    if (mode == 0) {
+        const int nchunks =
+            qsa_legacy_score_chunks(qsa_cg_max(max_groups, compress_ratio), T);
+        return launch_pdl(k_qsa_score, dim3(T, nchunks), dim3(256), score_smem, st,
+                          (const bf16 *)qk_raw, (const bf16 *)q_norm_w, (const bf16 *)idx_k_cache,
+                          cos_tab, sin_tab, slot, pos, rpos, scores, T, Hq_idx, 1, D_idx,
+                          rotary_dim, compress_ratio, max_groups, nchunks, eps);
+    }
+    return -1;
 }
 
 // ===========================================================================

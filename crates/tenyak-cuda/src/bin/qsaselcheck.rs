@@ -23,12 +23,19 @@
 //!   2. one selected group flipped in a GPU output is reported;
 //!   3. the multi-block select with its tie choice reversed fails.
 //!
+//! `--bench-score` (not in the gate) times the indexer's scorer on synthetic pools at decode shapes
+//! (T = 1 at 128k / 512k / 1M context, T = 4 at 512k, and a short live context in a 1M pool), one
+//! graph of cold-cache launches per scorer mode, and prints us per call and GB/s of keys read.
+//! `--bench-cg N`, `--bench-t T`, `--bench-mode M` and `--bench-iters N` narrow it to one shape (what
+//! `ncu` wants: it then profiles only that launch).
+//!
 //! ```text
 //! ./target/release/qsaselcheck [--quick]
+//! ./target/release/qsaselcheck --bench-score [--bench-cg N] [--bench-t T] [--bench-mode M] [--bench-iters N]
 //! ```
 use std::time::Instant;
 
-use tenyak_cuda::kernels::{self, QsaSelectMode};
+use tenyak_cuda::kernels::{self, QsaScoreMode, QsaSelectMode};
 use tenyak_cuda::qsa_ref::{qsa_row_stats, qsa_select_ref, TieRule};
 use tenyak_cuda::testutil::Rng;
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
@@ -304,8 +311,207 @@ struct Ctl {
     flip_caught: bool,
 }
 
+// ---- the indexer's scorer: synthetic pools ---------------------------------------------------
+
+/// Deterministic, parallel bf16 Gaussians (Box-Muller), `scale` standard deviations.
+fn gauss_bf16(n: usize, seed: u64, scale: f32) -> Vec<u16> {
+    let mut v = vec![0u16; n];
+    let nt = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4).min(16);
+    let per = n.div_ceil(nt * 4).max(1 << 16);
+    std::thread::scope(|s| {
+        for (ci, ch) in v.chunks_mut(per).enumerate() {
+            s.spawn(move || {
+                let mut rng = Rng(seed ^ (ci as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let u = |r: &mut Rng| ((r.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+                for x in ch {
+                    let (a, b) = (u(&mut rng), u(&mut rng));
+                    let z = (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos();
+                    *x = f32_to_bf16(z as f32 * scale);
+                }
+            });
+        }
+    });
+    v
+}
+
+/// cos / sin of `p * theta^(-2j / rd)` for `p < n_pos`, rotated-half layout `[n_pos][rd]`.
+fn rope_tables(n_pos: usize, rd: usize) -> (Vec<f32>, Vec<f32>) {
+    let half = rd / 2;
+    let mut cos = vec![0f32; n_pos * rd];
+    let mut sin = vec![0f32; n_pos * rd];
+    for p in 0..n_pos {
+        for i in 0..rd {
+            let inv = 10_000_000f64.powf(-2.0 * (i % half) as f64 / rd as f64);
+            let a = p as f64 * inv;
+            cos[p * rd + i] = a.cos() as f32;
+            sin[p * rd + i] = a.sin() as f32;
+        }
+    }
+    (cos, sin)
+}
+
+/// Rows of one scorer launch: slot, position (so `cg = (pos + 1) / ratio`) and rotary row.
+struct ScoreRows {
+    slot: Vec<i32>,
+    pos: Vec<i32>,
+    rpos: Vec<i32>,
+}
+
+/// One synthetic launch: `t` rows over a pool `[slots][max_groups][d]`.
+struct ScoreInputs {
+    qk: DeviceBuf,
+    qnorm: DeviceBuf,
+    keys: DeviceBuf,
+    cos: DeviceBuf,
+    sin: DeviceBuf,
+    slot: DeviceBuf,
+    pos: DeviceBuf,
+    rpos: DeviceBuf,
+}
+
+const SCORE_HQ: usize = 4;
+const SCORE_RATIO: usize = 4;
+const SCORE_ROPE_ROWS: usize = 8192;
+const SCORE_EPS: f32 = 1e-6;
+
+fn derr<E: std::fmt::Debug>(e: E) -> String {
+    format!("{e:?}")
+}
+
+impl ScoreInputs {
+    fn new(rows: &ScoreRows, slots: usize, max_groups: usize, d: usize, rd: usize, keys: &[u16], seed: u64) -> Result<Self, String> {
+        let t = rows.slot.len();
+        assert_eq!(keys.len(), slots * max_groups * d);
+        let qk = DeviceBuf::new(t * (SCORE_HQ + 1) * d * 2).map_err(derr)?;
+        qk.copy_from_host(&gauss_bf16(t * (SCORE_HQ + 1) * d, seed ^ 0x51, 1.0)).map_err(derr)?;
+        let qnorm = DeviceBuf::new(d * 2).map_err(derr)?;
+        qnorm.copy_from_host(&gauss_bf16(d, seed ^ 0x52, 0.1)).map_err(derr)?;
+        let kb = DeviceBuf::new(keys.len() * 2).map_err(derr)?;
+        kb.copy_from_host(keys).map_err(derr)?;
+        let (c, s) = rope_tables(SCORE_ROPE_ROWS, rd);
+        let cos = DeviceBuf::new(c.len() * 4).map_err(derr)?;
+        cos.copy_from_host(&c).map_err(derr)?;
+        let sin = DeviceBuf::new(s.len() * 4).map_err(derr)?;
+        sin.copy_from_host(&s).map_err(derr)?;
+        let up = |v: &[i32]| -> Result<DeviceBuf, String> {
+            let b = DeviceBuf::new(t * 4).map_err(derr)?;
+            b.copy_from_host(v).map_err(derr)?;
+            Ok(b)
+        };
+        Ok(Self { qk, qnorm, keys: kb, cos, sin, slot: up(&rows.slot)?, pos: up(&rows.pos)?, rpos: up(&rows.rpos)? })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch(&self, s: &Stream, scores: *mut f32, t: usize, d: usize, rd: usize, max_groups: usize, mode: QsaScoreMode) -> Result<(), String> {
+        kernels::qsa_score_rows(
+            s, self.qk.as_ptr(), self.qnorm.as_ptr(), self.keys.as_ptr(), self.cos.as_ptr() as *const f32,
+            self.sin.as_ptr() as *const f32, self.slot.as_ptr() as *const i32, self.pos.as_ptr() as *const i32,
+            self.rpos.as_ptr() as *const i32, scores, t, SCORE_HQ, d, rd, SCORE_RATIO, max_groups, SCORE_EPS, mode,
+        )
+        .map_err(derr)
+    }
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+/// `--bench-score`: us per scorer call on cold keys.  Each mode gets two CUDA graphs of `REPS`
+/// repetitions: a read-only flush of a 256 MB buffer (so no key survives in L2 from the last call),
+/// and the same flush followed by the scorer.  Time per call is (both - flush alone) / REPS, medians
+/// over passes, alternating the two graphs.
+fn bench_score(args: &[String]) -> Result<(), String> {
+    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<i64>().ok());
+    let only_cg = arg("--bench-cg");
+    let only_t = arg("--bench-t");
+    let only_mode = arg("--bench-mode");
+    let iters = arg("--bench-iters").unwrap_or(200).max(1) as usize;
+    const REPS: usize = 10;
+    let passes = iters.div_ceil(REPS).max(2);
+    let stream = Stream::new().map_err(derr)?;
+    let flush_n = (256usize << 20) / 4;
+    let flush = DeviceBuf::new(flush_n * 4).map_err(derr)?;
+    flush.zero().map_err(derr)?;
+    let sink = DeviceBuf::new(4).map_err(derr)?;
+    let d = 128usize;
+    let rd = 64usize;
+    // (label, T, slots, groups scanned per row, pool max_groups)
+    let mut shapes: Vec<(String, usize, usize, usize, usize)> = vec![];
+    if let Some(cg) = only_cg {
+        let t = only_t.unwrap_or(1) as usize;
+        shapes.push((format!("T={t} cg={cg}"), t, t.min(4), cg as usize, cg as usize + 64));
+    } else {
+        for cg in [32768usize, 131072, 262144] {
+            shapes.push((format!("T=1 cg={cg}"), 1, 1, cg, cg + 64));
+        }
+        shapes.push(("T=4 cg=131072, 4 slots".into(), 4, 4, 131072, 131072 + 64));
+        shapes.push(("T=1 cg=2048 live in a 262144 pool".into(), 1, 1, 2048, 262144));
+    }
+    let modes: Vec<(i32, QsaScoreMode)> = [(0, QsaScoreMode::Legacy)].into_iter().filter(|(m, _)| only_mode.is_none_or(|o| o == *m as i64)).collect();
+    println!("qsaselcheck --bench-score: us per scorer call, cold keys, {REPS} calls per graph, {passes} passes (median)");
+    for (label, t, slots, cg, mg) in &shapes {
+        let (t, slots, cg, mg) = (*t, *slots, *cg, *mg);
+        let keys = gauss_bf16(slots * mg * d, 0x4b45, 1.0);
+        let rows = ScoreRows {
+            slot: (0..t).map(|i| (i % slots) as i32).collect(),
+            pos: (0..t).map(|i| (((cg - i).max(1)) * SCORE_RATIO + SCORE_RATIO - 1) as i32).collect(),
+            rpos: (0..t).map(|i| ((cg + i) % SCORE_ROPE_ROWS) as i32).collect(),
+        };
+        let inp = ScoreInputs::new(&rows, slots, mg, d, rd, &keys, 7)?;
+        drop(keys);
+        let scores = DeviceBuf::new(t * mg * 4).map_err(derr)?;
+        for &(mid, mode) in &modes {
+            let mut graphs = Vec::new();
+            for with_scorer in [false, true] {
+                stream.begin_capture().map_err(derr)?;
+                for _ in 0..REPS {
+                    tenyak_cuda::sum_f32(flush.as_ptr() as *const f32, sink.as_ptr() as *mut f32, flush_n, &stream).map_err(derr)?;
+                    if with_scorer {
+                        inp.launch(&stream, scores.as_ptr() as *mut f32, t, d, rd, mg, mode)?;
+                    }
+                }
+                let g = stream.end_capture().map_err(derr)?;
+                g.launch(&stream).map_err(derr)?; // warm
+                graphs.push(g);
+            }
+            stream.sync().map_err(derr)?;
+            let (mut tf, mut ts) = (vec![], vec![]);
+            for pass in 0..passes {
+                let mut tm = [0f64; 2];
+                for j in 0..2 {
+                    let which = if pass & 1 == 1 { 1 - j } else { j };
+                    let t0 = Instant::now();
+                    graphs[which].launch(&stream).map_err(derr)?;
+                    stream.sync().map_err(derr)?;
+                    tm[which] = t0.elapsed().as_secs_f64() * 1e6 / REPS as f64;
+                }
+                tf.push(tm[0]);
+                ts.push(tm[1]);
+            }
+            let diffs: Vec<f64> = ts.iter().zip(&tf).map(|(a, b)| a - b).collect();
+            let (mut dmin, mut dmax) = (f64::MAX, 0f64);
+            for &x in &diffs {
+                dmin = dmin.min(x);
+                dmax = dmax.max(x);
+            }
+            let us = median(&mut diffs.clone());
+            let gbs = (t * cg * d * 2) as f64 / (us * 1e-6) / 1e9;
+            println!("  {label:36} mode {mid:2}: {us:8.2} us/call [{dmin:7.2} .. {dmax:7.2}]  {gbs:6.1} GB/s of keys  (flush alone {:.1} us)", median(&mut tf.clone()));
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--bench-score") {
+        if let Err(e) = bench_score(&args) {
+            eprintln!("qsaselcheck: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let quick = args.iter().any(|a| a == "--quick");
     let t0 = Instant::now();
     let stream = Stream::new().expect("stream");
