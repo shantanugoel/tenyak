@@ -36,6 +36,19 @@ pub enum CodedMode {
     ZeroTrailer,
 }
 
+/// What a benchmark can see of the coded copy (`Engine::coded_phase`): where the pack is, or
+/// that there is nothing to pack.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodedPhase {
+    /// the model has no coded copy (Inkling, until #69): nothing to wait for
+    Absent,
+    /// not coding this run
+    Off,
+    Pending,
+    Packing,
+    Ready,
+}
+
 /// Whether the coded slab fits this run, decided up front from the plan so it never steals
 /// from the expert warmer: `Some(reason)` when coding must be off.  Shared by
 /// `Qwen4Runner::build` and `memplan`.
@@ -185,6 +198,16 @@ impl CodedState {
 
     pub fn ready(&self) -> bool {
         matches!(self.phase, Phase::Ready(_))
+    }
+
+    /// Where the pack is, for a benchmark's `state` line.
+    pub fn phase(&self) -> CodedPhase {
+        match self.phase {
+            Phase::Pending => CodedPhase::Pending,
+            Phase::Packing(_) => CodedPhase::Packing,
+            Phase::Ready(_) => CodedPhase::Ready,
+            Phase::Off => CodedPhase::Off,
+        }
     }
 
     /// Matrices with a coded copy.
