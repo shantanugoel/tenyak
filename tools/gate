@@ -3,6 +3,7 @@
 
     tools/gate                 # everything (~40 min); run before merging to main
     tools/gate fast cpu        # tiny-model suite + CPU checks (~2.5 min)
+    tools/gate fast --allow-env    # run with TENYAK_* set (recorded; never a baseline)
     tools/gate correct exact   # pick stages: fast cpu sanitize correct exact fp8 inkling perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
     tools/gate inkling perf --merge-baseline   # record only the metrics this run measured
@@ -98,7 +99,10 @@ TENYAK_HOLD from the environment is ignored.
 
 Logs and a report (with the time of every step) land in tmp/gate/runs/<time>/;
 on a clean tree the report is also attached to HEAD as a git note (`git notes
---ref=gate show HEAD`).  Exit status 0 means every stage passed.
+--ref=gate show HEAD`).  The gate refuses any TENYAK_* variable it does not set itself
+unless --allow-env is passed; such a run is marked non-default in the report and note,
+records no baseline and seeds no reference.  Secret-named values print as <redacted>,
+and the step table lists each step's own overrides.  Exit status 0 means every stage passed.
 """
 
 import argparse
@@ -130,6 +134,38 @@ STAGES = ["fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf
 OPTIONAL = {"fp8": FP8_MODEL, "inkling": INK_MODEL}
 # stages that never touch the GPU (need no tools/gpu --exclusive lease)
 CPU_ONLY_STAGES = {"cpu"}
+# TENYAK_* names the gate accepts from the caller's environment: the ones the gate and its tools
+# set themselves.  #92 replaces this set with a registry lookup (keep the check in env_check()).
+GATE_ENV_INTERNAL = {"TENYAK_GATE_INNER", "TENYAK_GPU_LEASE", "TENYAK_COLD_INNER", "TENYAK_KERNEL_DIR"}
+GATE_ENV_IGNORED = {"TENYAK_HOLD"}  # dropped in Gate.__init__ (the gate decides where holders are used)
+SECRET_RE = re.compile(r"API_KEY|TOKEN|SECRET", re.I)
+_LINE_BREAKS = re.compile(r"[\r\n]+")
+
+
+def redact(name, value):
+    return "<redacted>" if SECRET_RE.search(name) else value
+
+
+def env_str(d):
+    """`K=V K=V`, sorted, secrets redacted, on one line (for the report and stdout)."""
+    return " ".join(f"{k}={_LINE_BREAKS.sub(' ', redact(k, v))}" for k, v in sorted(d.items()))
+
+
+def env_check(environ):
+    """(internal, stray): the caller's TENYAK_* variables the gate accepts as its own, and every
+    other one (which needs --allow-env).  The one place #92 swaps for its registry."""
+    internal, stray = {}, {}
+    kdir = os.path.realpath(os.path.join(ROOT, "kernels"))
+    for k, v in environ.items():
+        if not k.startswith("TENYAK_") or k in GATE_ENV_IGNORED:
+            continue
+        # a kernel dir is the build under test: only this checkout's own `kernels/`, as an absolute
+        # path (a relative one means something else to the gate, to build.rs and after the chdir)
+        ok = k in GATE_ENV_INTERNAL and (k != "TENYAK_KERNEL_DIR" or (os.path.isabs(v) and os.path.realpath(v) == kdir))
+        (internal if ok else stray)[k] = v
+    return internal, stray
+
+
 CHAT = "bench/prompts"
 # multibench prompt sets: name -> prompt files
 SETS = {
@@ -481,6 +517,13 @@ class Gate:
         # the gate holds the exclusive lease: a script that calls tools/gpu must not wait for it
         if os.environ.get("TENYAK_GATE_INNER") == "1":
             self.env["TENYAK_GPU_LEASE"] = "0"
+        # What the report records (already redacted).  main() refused any stray TENYAK_* unless --allow-env.
+        _, stray = env_check(os.environ)
+        assert not stray or args.allow_env, f"gate: stray {sorted(stray)} without --allow-env"
+        self.env_nondefault = bool(stray)
+        self.env_accepted = {k: redact(k, v) for k, v in stray.items()}
+        # what the gate itself runs with: the caller's internal names plus its own defaults
+        self.env_internal = {k: redact(k, v) for k, v in self.env.items() if k in GATE_ENV_INTERNAL and k not in stray}
         self.lock = threading.RLock()
         self.steps = []  # one dict per step run, for the report's time table
         self.stage_wall = {}  # stage label -> seconds
@@ -524,7 +567,7 @@ class Gate:
         if why:
             out = f"holder check failed: {why}"
             self.holder_failed.append((name, why))
-            self.log_step(name, cmd, out, 98, t0, hold)
+            self.log_step(name, cmd, out, 98, t0, hold, env)
             return 98, out
         if self.aborting:
             return 130, "gate aborted"
@@ -568,7 +611,7 @@ class Gate:
             # last, so a check row's detail shows it
             out += "\nholder check failed: " + "; ".join(probs)
             self.holder_failed.append((name, "; ".join(probs)))
-        self.log_step(name, cmd, out, rc, t0, hold)
+        self.log_step(name, cmd, out, rc, t0, hold, env)
         if died:
             self.holders.died(f"weight holder for {HOLDER_TAG[hold]} died during {name}")
         return rc, out
@@ -580,20 +623,21 @@ class Gate:
             for pid in self.live:
                 _killpg(pid)
 
-    def log_step(self, name, cmd, out, rc, t0, hold):
+    def log_step(self, name, cmd, out, rc, t0, hold, env=None):
         secs = time.time() - t0
         log = os.path.join(self.dir, "logs", re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".log")
         with open(log, "a") as f:
             f.write(f"$ {' '.join(cmd)}\n{out}\n[gate] rc={rc} {secs:.1f}s\n")
         m = re.search(r"^min_avail=(\d+)G", out, re.M)
-        self.record(name, t0, secs, rc, int(m.group(1)) if m else None, HOLDER_TAG.get(hold, "-"))
+        self.record(name, t0, secs, rc, int(m.group(1)) if m else None, HOLDER_TAG.get(hold, "-"), env)
 
-    def record(self, name, t0, secs, rc, min_avail=None, hold="-"):
+    def record(self, name, t0, secs, rc, min_avail=None, hold="-", env=None):
+        """`env`: the step's own overrides (the dict passed to run), secrets redacted."""
         th = threading.current_thread()
         with self.lock:
             self.steps.append({"stage": getattr(self.tls, "stage", None) or self.cur_stage, "name": name, "start": t0 - self.t0, "secs": secs, "rc": rc,
                                "lane": "main" if th is threading.main_thread() else th.name, "hold": hold,
-                               "min_avail": min_avail})
+                               "min_avail": min_avail, "env": {k: redact(k, v) for k, v in (env or {}).items()}})
 
     def check(self, stage, name, ok, detail):
         with self.lock:
@@ -1190,7 +1234,10 @@ class Gate:
                         for d in drafters:  # the drafters not run are not measured either
                             self.metrics.setdefault(f"{prefix}multi_{s}_{d}_tps", None)
                         break
-                    if self.args.update_baseline or not os.path.isdir(ref):
+                    if not os.path.isdir(ref) and self.env_nondefault:
+                        self.check(stage, f"plain {s} vs reference", False,
+                                   f"no saved reference {ref}; a non-default environment does not record one")
+                    elif self.args.update_baseline or not os.path.isdir(ref):
                         self.check(stage, f"plain {s} vs reference", True, "reference (re)recorded")
                         shutil.rmtree(ref, ignore_errors=True)
                         shutil.copytree(plain_dir, ref)
@@ -1592,6 +1639,8 @@ class Gate:
                       "stop it first — the gate never reuses or kills a holder it did not start")
                 sys.exit(2)
         print(f"gate: {head[:9]}{' + uncommitted changes' if dirty else ''}, stages {' '.join(self.stages)}; logs {self.dir}")
+        if self.env_nondefault:
+            print(f"gate: NON-DEFAULT environment (--allow-env): {env_str(self.env_accepted)}")
         t0 = time.time()
         # SIGINT already raises KeyboardInterrupt; these unwind the same way, so the
         # running step is killed.  An ignored signal (nohup) stays ignored.
@@ -1628,6 +1677,7 @@ class Gate:
         """Record the measured metrics.  `merge` keeps every other metric and
         the baseline's commit, and stamps each recorded metric with this commit
         (its A/B base, see `base_bins`)."""
+        assert not self.env_nondefault and not self.args.allow_env, "a baseline is only recorded from a clean environment"
         tol = {"prefill": 2.5, "decode": 2.0, "multi": 3.0, "cold": 12.0, "warm": 15.0}
         metrics = dict(self.baseline.get("metrics", {})) if merge else {}
         if not merge:
@@ -1664,19 +1714,24 @@ class Gate:
                 by_tag.setdefault(tag, []).append(f"{secs:.1f} s")
             lines.append("holders: " + ", ".join(f"{t} started {len(v)}x ({', '.join(v)})" for t, v in by_tag.items()))
         lines += ["",
-                 "| # | start | stage | step | lane | holder | s | rc | min avail |", "|---|---|---|---|---|---|---|---|---|"]
+                 "| # | start | stage | step | lane | holder | env | s | rc | min avail |", "|---|---|---|---|---|---|---|---|---|---|"]
         for i, x in enumerate(sorted(self.steps, key=lambda x: x["start"]), 1):
             avail = "" if x["min_avail"] is None else f"{x['min_avail']} GiB"
-            lines.append(f"| {i} | {x['start']:.1f} | {x['stage']} | {x['name']} | {x['lane']} | {x['hold']} | "
+            env = env_str(x["env"]).replace("|", "\\|")
+            lines.append(f"| {i} | {x['start']:.1f} | {x['stage']} | {x['name']} | {x['lane']} | {x['hold']} | {env} | "
                          f"{x['secs']:.1f} | {x['rc']} | {avail} |")
         return lines
 
     def finish(self, head, dirty, t0):
         # a held step whose rows do not look at rc must still fail the run
         ok = all(c[2] for c in self.checks) and not self.holder_failed
-        lines = [f"# gate {'PASS' if ok else 'FAIL'}: {head[:9]}{' (dirty tree)' if dirty else ''}",
+        internal = env_str(self.env_internal) or "none"
+        envline = (f"environment: **non-default** (--allow-env): {env_str(self.env_accepted)}; gate-internal: {internal}; "
+                   "not usable as a baseline" if self.env_nondefault else f"environment: default; gate-internal: {internal}")
+        lines = [f"# gate {'PASS' if ok else 'FAIL'}: {head[:9]}{' (dirty tree)' if dirty else ''}"
+                 f"{' (non-default environment)' if self.env_nondefault else ''}",
                  f"{datetime.datetime.now().isoformat(timespec='seconds')}, {(time.time() - t0) / 60:.1f} min, "
-                 f"stages: {' '.join(self.stages)}", "", "| stage | check | result | detail |", "|---|---|---|---|"]
+                 f"stages: {' '.join(self.stages)}", envline, "", "| stage | check | result | detail |", "|---|---|---|---|"]
         lines += [f"| {s} | {n} | {'pass' if o else '**FAIL**'} | {d} |" for s, n, o, d in self.checks]
         if self.metric_rows:
             lines += ["", "| metric | now | baseline | Δ | tol | status | note |", "|---|---|---|---|---|---|---|"]
@@ -1692,7 +1747,8 @@ class Gate:
         report = "\n".join(lines) + "\n"
         open(os.path.join(self.dir, "report.md"), "w").write(report)
         data = {"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics,
-                "steps": self.steps, "stage_wall": self.stage_wall}
+                "steps": self.steps, "stage_wall": self.stage_wall,
+                "env": {"nondefault": self.env_nondefault, "accepted": self.env_accepted, "internal": self.env_internal}}
         if self.holder_failed:
             data["holder_failed"] = self.holder_failed
         json.dump(data, open(os.path.join(self.dir, "report.json"), "w"), indent=1)
@@ -1718,12 +1774,23 @@ def main():
                     help="parallel GPU lanes for the tiny `fast` checks (1: everything serial)")
     ap.add_argument("--metrics", help="perf: measure only these (comma-separated names from bench/baseline.json)")
     ap.add_argument("--baseline-file", help="compare against this file instead of bench/baseline.json")
+    ap.add_argument("--allow-env", action="store_true",
+                    help="run with TENYAK_* variables the gate does not set itself (recorded in the report; "
+                         "never with a baseline update)")
     args = ap.parse_args()
     bad = [s for s in args.stages if s not in STAGES]
     if bad:
         ap.error(f"unknown stage {bad}; stages are {' '.join(STAGES)}")
     if args.lanes < 1:
         ap.error("--lanes must be at least 1")
+    # before the lease and the build: a refused run waits for nothing and leaves no run directory
+    if args.allow_env and (args.update_baseline or args.merge_baseline):
+        ap.error("--allow-env cannot record a baseline: unset the variables and run from a clean environment")
+    _, stray = env_check(os.environ)
+    if stray and not args.allow_env:
+        sys.exit(f"gate: refusing to run with {', '.join(sorted(stray))} set (not the default configuration). "
+                 "Unset them, or pass --allow-env to run and record a non-default environment "
+                 "(a baseline is only ever recorded from a clean one).")
     needs_gpu = not (args.stages and set(args.stages) <= CPU_ONLY_STAGES)
     # one exclusive lease for the whole gate: nothing interleaves with a timing,
     # and the cold-start eviction happens while we hold it (CPU-only stages need none)
