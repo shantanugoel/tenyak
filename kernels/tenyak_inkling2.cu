@@ -3455,7 +3455,7 @@ extern "C" int ty_inkling_msg_gate_up_apply(const float *h, const float *m, cons
     if (H <= 0 || gate_rank <= 0 || gate_rank > 256) return -1;
     cudaStream_t st = (cudaStream_t)stream;
     const int n_tiles = (H + MG_PART_ROWS - 1) / MG_PART_ROWS;
-    if (T <= 16 && tmp_f32 != nullptr && n_tiles <= 64) {
+    if (T <= TY_ROW_INVARIANT_MAX_T && tmp_f32 != nullptr && n_tiles <= 64) {
         float *tmp_val = tmp_f32;
         float *tmp_sq = tmp_f32 + (size_t)T * H;
         TY_CHECK(launch_pdl(k_msg_gate_up_part, dim3((unsigned)n_tiles, (unsigned)T), dim3(256), 0,
@@ -3798,7 +3798,9 @@ extern "C" int ty_inkling_lm_head_f32_softcap(const void *x, const void *w, floa
     const bf16 *wb = (const bf16 *)w;
     const bool aligned16 = ((((uintptr_t)x) | ((uintptr_t)w)) & 15) == 0;
 
-    if (T <= 16 && (H & 7) == 0 && H >= 8 && aligned16) {
+    // launch_lm_m has one instantiation per row count below: the window must fit them.
+    static_assert(TY_ROW_INVARIANT_MAX_T <= 16, "ty_inkling_lm_head_f32_softcap has cases for T <= 16");
+    if (T <= TY_ROW_INVARIANT_MAX_T && (H & 7) == 0 && H >= 8 && aligned16) {
         cudaError_t e;
         switch (T) {
             case 1: e = launch_lm_m<1>(xb, wb, out, V_unpad, H, cap, s); break;

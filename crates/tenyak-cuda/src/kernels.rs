@@ -4,7 +4,8 @@
 //! Layouts and preconditions are documented at the top of each `.cu` file; the
 //! wrappers here only add the Rust signatures.
 
-use std::os::raw::{c_int, c_void};
+use std::ffi::CString;
+use std::os::raw::{c_char, c_int, c_void};
 
 use crate::{CudaResult, Stream};
 
@@ -21,6 +22,9 @@ extern "C" {
         k: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    // ---- row-count knobs (#85), kernels/tenyak_skinny.cu ---------------
+    fn ty_row_knob_parse(s: *const c_char, dflt: c_int) -> c_int;
+    fn ty_skinny_max_m() -> c_int;
 
     // ---- GDN -----------------------------------------------------------
     fn ty_gdn_chunk_workspace_bytes_ex(t: c_int, hv: c_int, chunk_size: c_int) -> usize;
@@ -1048,4 +1052,41 @@ pub fn skinny_gemm(
 ) -> CudaResult<()> {
     let rc = unsafe { ty_skinny_gemm(x, w, y, m as c_int, n as c_int, k as c_int, s.as_ptr()) };
     if rc == 0 { Ok(()) } else if rc > 0 { Err(-1) } else { Err(-rc) }
+}
+
+/// The one grammar of the row-crossover knobs (`TENYAK_SKINNY_MAX_M`, `TENYAK_MOE_DECODE_MAX_T`,
+/// `TENYAK_HC_SMALL_MAX_T`): `None` (unset) is `dflt`; ASCII digits only, at most `i32::MAX`, is the
+/// value (`"016"` is 16); anything else (`""`, `"abc"`, `"-1"`, `"+16"`, `" 16"`, `"16 "`, an overflow,
+/// text with a NUL) is `None`, i.e. malformed.  Host-only C: needs no GPU.
+pub fn row_knob_parse(raw: Option<&str>, dflt: usize) -> Option<usize> {
+    let rc = match raw {
+        None => unsafe { ty_row_knob_parse(std::ptr::null(), dflt as c_int) },
+        Some(s) => {
+            let c = CString::new(s).ok()?;
+            unsafe { ty_row_knob_parse(c.as_ptr(), dflt as c_int) }
+        }
+    };
+    usize::try_from(rc).ok()
+}
+
+/// `TENYAK_SKINNY_MAX_M` as `ty_lt_gemm_bf16` reads it (parsed once, in C): the largest M routed to
+/// the skinny kernels, or `None` when the variable is malformed.
+pub fn skinny_max_m() -> Option<usize> {
+    usize::try_from(unsafe { ty_skinny_max_m() }).ok()
+}
+
+#[cfg(test)]
+mod row_knob_tests {
+    use super::row_knob_parse;
+
+    #[test]
+    fn row_knob_grammar() {
+        assert_eq!(row_knob_parse(None, 16), Some(16));
+        for (s, v) in [("0", 0), ("1", 1), ("15", 15), ("16", 16), ("17", 17), ("016", 16), ("2147483647", 2147483647)] {
+            assert_eq!(row_knob_parse(Some(s), 16), Some(v), "{s:?}");
+        }
+        for s in ["", "abc", "-1", "+16", " 16", "16 ", "16x", "1.5", "2147483648", "99999999999999999999", "16\0", "１６"] {
+            assert_eq!(row_knob_parse(Some(s), 16), None, "{s:?}");
+        }
+    }
 }

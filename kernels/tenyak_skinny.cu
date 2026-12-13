@@ -5,6 +5,7 @@
 // lives in tenyak_skinny_coded.cuh, compiled in 4 shards (tenyak_skinny_coded_s*.cu).
 
 #include <cuda_runtime.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -12,6 +13,10 @@
 #include "tenyak_coded_fmt.h"
 #include "tenyak_skinny_coded_launch.h"
 #include "tenyak_skinny_launch.h"
+
+// The exactness window must fit the kernels' row capacity: dispatch_skinny's switch and
+// launch_coded_m<1..16> below (a template capacity, not a crossover knob).
+static_assert(TY_ROW_INVARIANT_MAX_T <= 16, "the skinny kernels are instantiated for M = 1..16");
 
 namespace {
 
@@ -71,17 +76,29 @@ static int skinny_ks(int n, int k) {
     return ty_skinny::skinny_ks_for(n, k, big_n);
 }
 
-// TENYAK_SKINNY_MAX_M as tenyak_shim.cu reads it: the largest M routed here.
-static int skinny_env_max_m() {
-    static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("TENYAK_SKINNY_MAX_M");
-        v = e ? atoi(e) : 16;
+}  // namespace
+
+// Strict parse of a row-count knob (see tenyak_api.h): the one grammar shared with the
+// TENYAK_MOE_DECODE_MAX_T and TENYAK_HC_SMALL_MAX_T readers in Rust, so a typo is a refusal and
+// not a silent 0.  No strtol: it accepts a sign, leading blanks and trailing text.
+extern "C" int ty_row_knob_parse(const char *s, int dflt) {
+    if (s == nullptr) return dflt;
+    if (*s == '\0') return -1;
+    long long v = 0;
+    for (; *s != '\0'; ++s) {
+        if (*s < '0' || *s > '9') return -1;
+        v = v * 10 + (*s - '0');
+        if (v > INT_MAX) return -1;
     }
-    return v;
+    return (int)v;
 }
 
-}  // namespace
+// TENYAK_SKINNY_MAX_M, parsed once and shared by ty_lt_gemm_bf16 (tenyak_shim.cu), the coded GEMM
+// below and the engine's start-up check: the largest M routed to the skinny kernels.
+extern "C" int ty_skinny_max_m(void) {
+    static const int v = ty_row_knob_parse(getenv("TENYAK_SKINNY_MAX_M"), TY_ROW_INVARIANT_MAX_T);
+    return v;
+}
 
 // Returns 0 on success, 1 when the shape is not handled here (the caller
 // falls back), or a negative CUDA error.
@@ -98,13 +115,13 @@ extern "C" int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int 
 // Same contract as ty_skinny_gemm, with W in the coded layout (tenyak_coded_fmt.h).
 // Bit-identical to ty_skinny_gemm on the raw weights.  Returns 1 (the caller
 // streams the raw copy) unless every one of these holds: m in 1..16 and
-// <= TENYAK_SKINNY_MAX_M and <= the K split's measured limit; k a multiple of 8;
+// <= ty_skinny_max_m() (TENYAK_SKINNY_MAX_M) and <= the K split's measured limit; k a multiple of 8;
 // `ks` is the split the raw kernel uses for (n, k) right now and is 1 or 2;
 // `nblk` matches (k, ks); TENYAK_SKINNY_BIG_W is the default 4 (the coded kernel
 // has one tiling); pointers are 16-byte aligned.
 extern "C" int ty_skinny_gemm_coded(const void *x, const void *cw, const void *rawtab, int base,
                                     int ks, int nblk, void *y, int m, int n, int k, void *stream) {
-    if (m < 1 || m > 16 || m > skinny_env_max_m() || n < 1 || k < 8 || (k & 7) != 0) return 1;
+    if (m < 1 || m > 16 || m > ty_skinny_max_m() || n < 1 || k < 8 || (k & 7) != 0) return 1;
     if (ks < 1 || ks > 2 || m > ty_skinny::coded_max_m(ks) || ks != skinny_ks(n, k)) return 1;
     if (base < 0 || base > 120) return 1;
     int big_n, big_w;

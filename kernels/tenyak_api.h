@@ -32,6 +32,13 @@
 /* marks a prototype with no Rust binding */
 #define TY_CUDA_ONLY
 
+/* The exactness window: up to this many rows, every kernel on the speculative verify path computes
+ * each row as a one-row call does, so speculative output == plain output (`rowinv` checks it).
+ * Mirrors tenyak_engine::ROW_INVARIANT_MAX_T (a Rust unit test checks the two agree). Kernel
+ * template capacities that merely equal it (skinny launch_m<1..16>, HC small T <= 16, the Inkling
+ * lm-head launch_lm_m<1..16>) stay literals, each guarded by a static_assert. */
+#define TY_ROW_INVARIANT_MAX_T 16
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -450,6 +457,14 @@ int ty_skinny_gemm_coded(const void *x, const void *cw, const void *rawtab, int 
                          int nblk, void *y, int m, int n, int k, void *stream);
 /* the K split (1, 2 or 4) ty_skinny_gemm uses for an (n, k) GEMM under the current environment */
 int ty_skinny_ks(int n, int k);
+/* Strict parse of a row-count knob (TENYAK_SKINNY_MAX_M, TENYAK_MOE_DECODE_MAX_T,
+ * TENYAK_HC_SMALL_MAX_T): NULL -> dflt; ASCII digits only, at most INT_MAX -> the value; anything
+ * else ("", "abc", "-1", "+16", " 16", "16 ", overflow) -> -1. */
+int ty_row_knob_parse(const char *s, int dflt);
+/* TENYAK_SKINNY_MAX_M through ty_row_knob_parse (default TY_ROW_INVARIANT_MAX_T), read once: the
+ * largest M ty_lt_gemm_bf16 routes to the skinny kernels. -1 when the variable is malformed (the
+ * engine refuses that at start-up; ty_lt_gemm_bf16 returns -7). */
+int ty_skinny_max_m(void);
 
 /* ---- tenyak_codec.cu ---- (device packer of the coded layout; see its header) */
 int ty_codec_hist(const void *w, size_t count, unsigned long long *hist, void *stream);
