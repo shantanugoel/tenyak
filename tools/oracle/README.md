@@ -277,6 +277,7 @@ refdata/venv-oracle/bin/python -m tools.oracle.inkling2_dump \
 refdata/venv-oracle/bin/python tools/oracle/dspark_ref.py \
     --model tools/oracle/tiny-inkling2 --golden <scratch> \
     --out tools/oracle/goldens/tiny-dspark --device cpu
+# commit only dspark_ref.safetensors; delete the dspark_ref.json beside it (local absolute paths)
 ```
 
 ---
