@@ -98,20 +98,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_cross_pass_msgs(
-        b_prev: *const c_void,
-        partial_prev: *const c_void,
-        q_mlp_queries: *const f32,
-        kv_queries: *const f32,
-        msg_out: *mut f32,
-        t: c_int,
-        h: c_int,
-        l_core: c_int,
-        partial_is_f32: c_int,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> c_int;
-
     fn ty_inkling_cross_pass_msgs_layer(
         b_prev: *const c_void,
         partial_prev: *const c_void,
@@ -180,20 +166,6 @@ extern "C" {
         out: *mut c_void,
         t: c_int,
         h: c_int,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> c_int;
-
-    fn ty_inkling_msg_gate_apply(
-        h_ptr: *const f32,
-        m_ptr: *const f32,
-        forget_raw: *const c_void,
-        gain_raw: *const c_void,
-        norm_w: *const c_void,
-        out: *mut c_void,
-        t: c_int,
-        h: c_int,
-        raw_is_f32: c_int,
         eps: f32,
         stream: *mut c_void,
     ) -> c_int;
@@ -404,17 +376,6 @@ extern "C" {
 
     fn ty_inkling_softcap_f32(x: *mut f32, n: usize, cap: f32, stream: *mut c_void) -> c_int;
 
-    fn ty_inkling_rel_logits(
-        r: *const c_void,
-        proj: *const c_void,
-        out: *mut f32,
-        t: c_int,
-        nq: c_int,
-        d_rel: c_int,
-        rel_extent: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
-
     fn ty_inkling_rel_logits_pos(
         r: *const c_void,
         proj: *const c_void,
@@ -424,13 +385,6 @@ extern "C" {
         nq: c_int,
         d_rel: c_int,
         rel_extent: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
-
-    fn ty_inkling_bf16_to_f32(
-        src: *const c_void,
-        dst: *mut f32,
-        n: usize,
         stream: *mut c_void,
     ) -> c_int;
 
@@ -574,39 +528,6 @@ pub fn attn_res_with(
     })
 }
 
-/// Compute all `[L_core, 4, T, H]` FP32 cross-pass message vectors `(q, k, v, mlp)`
-/// in a single launch from `b_prev` (nullable BF16 `[T, H]`) and `partial_prev` (`[T, H]`).
-#[allow(clippy::too_many_arguments)]
-pub fn cross_pass_msgs(
-    s: &Stream,
-    b_prev: *const c_void,
-    partial_prev: *const c_void,
-    q_mlp_queries: *const f32,
-    kv_queries: *const f32,
-    msg_out: *mut f32,
-    t: usize,
-    h: usize,
-    l_core: usize,
-    partial_is_f32: bool,
-    eps: f32,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_inkling_cross_pass_msgs(
-            b_prev,
-            partial_prev,
-            q_mlp_queries,
-            kv_queries,
-            msg_out,
-            t as c_int,
-            h as c_int,
-            l_core as c_int,
-            partial_is_f32 as c_int,
-            eps,
-            s.as_ptr(),
-        )
-    })
-}
-
 /// Compute `[4, T, H]` FP32 cross-pass message vectors `(q, k, v, mlp)` for a single
 /// loop layer `layer_idx` from `b_prev` (nullable BF16 `[T, H]`) and `partial_prev` (`[T, H]`).
 #[allow(clippy::too_many_arguments)]
@@ -718,39 +639,6 @@ pub fn msg_gate_prep_with(
     };
     check(unsafe {
         f(h_ptr, m_ptr, out, t as c_int, h as c_int, eps, s.as_ptr())
-    })
-}
-
-/// Apply cross-pass message gates `(1 - tanh(forget_raw)) * h + tanh(gain_raw) * m`
-/// with optional fused `Inkling2LoopRMSNorm(norm_w, eps)` -> BF16 `[T, H]`.
-#[allow(clippy::too_many_arguments)]
-pub fn msg_gate_apply(
-    s: &Stream,
-    h_ptr: *const f32,
-    m_ptr: *const f32,
-    forget_raw: *const c_void,
-    gain_raw: *const c_void,
-    norm_w: *const c_void,
-    out: *mut c_void,
-    t: usize,
-    h: usize,
-    raw_is_f32: bool,
-    eps: f32,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_inkling_msg_gate_apply(
-            h_ptr,
-            m_ptr,
-            forget_raw,
-            gain_raw,
-            norm_w,
-            out,
-            t as c_int,
-            h as c_int,
-            raw_is_f32 as c_int,
-            eps,
-            s.as_ptr(),
-        )
     })
 }
 
@@ -1217,33 +1105,6 @@ pub fn softcap_f32(s: &Stream, x: *mut f32, n: usize, cap: f32) -> CudaResult<()
 }
 
 /// Compute `out[t, h, d] = sum_{j=0..d_rel-1} to_f(r[t, h, j]) * to_f(proj[j, d])`
-/// into FP32 `[T, nq, rel_extent]` where `proj` is `[d_rel, rel_extent]` BF16.
-#[allow(clippy::too_many_arguments)]
-pub fn rel_logits(
-    s: &Stream,
-    r: *const c_void,
-    proj: *const c_void,
-    out: *mut f32,
-    t: usize,
-    nq: usize,
-    d_rel: usize,
-    rel_extent: usize,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_inkling_rel_logits(
-            r,
-            proj,
-            out,
-            t as c_int,
-            nq as c_int,
-            d_rel as c_int,
-            rel_extent as c_int,
-            s.as_ptr(),
-        )
-    })
-}
-
-/// Compute `out[t, h, d] = sum_{j=0..d_rel-1} to_f(r[t, h, j]) * to_f(proj[j, d])`
 /// for `d <= min(positions[t], rel_extent - 1)` into FP32 `[T, nq, rel_extent]`.
 #[allow(clippy::too_many_arguments)]
 pub fn rel_logits_pos(
@@ -1270,11 +1131,6 @@ pub fn rel_logits_pos(
             s.as_ptr(),
         )
     })
-}
-
-/// Convert `n` BF16 elements in `src` to FP32 in `dst`.
-pub fn bf16_to_f32_dev(s: &Stream, src: *const c_void, dst: *mut f32, n: usize) -> CudaResult<()> {
-    check(unsafe { ty_inkling_bf16_to_f32(src, dst, n, s.as_ptr()) })
 }
 
 /// Accumulate `dst[i] += to_f(src[i])` across `n` elements.

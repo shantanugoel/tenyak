@@ -229,23 +229,6 @@ extern "C" {
         rank: c_int,
         s: *mut c_void,
     ) -> c_int;
-    fn ty_dspark_fold_step_argmax(
-        base_logits: *const c_void,
-        base_is_f32: c_int,
-        latent: *const c_void,
-        fold_w: *const c_void,
-        fold_b: *const c_void,
-        out_tok: *mut c_int,
-        out_logits_f32_opt: *mut f32,
-        scratch_val: *mut c_void,
-        scratch_idx: *mut c_void,
-        bs: c_int,
-        vocab: c_int,
-        ld_base: c_int,
-        rank: c_int,
-        softcap: f32,
-        s: *mut c_void,
-    ) -> c_int;
     fn ty_dspark_fold_step_argmax_ex(
         base_logits: *const c_void,
         base_is_f32: c_int,
@@ -825,46 +808,6 @@ pub fn dspark_fold_fp64(
             vocab as c_int,
             h as c_int,
             rank as c_int,
-            s.as_ptr(),
-        )
-    })
-}
-
-/// Fused Markov fold step + deterministic two-pass parallel argmax (ties to lowest id).
-#[allow(clippy::too_many_arguments)]
-pub fn dspark_fold_step_argmax(
-    s: &Stream,
-    base_logits: *const c_void,
-    base_is_f32: bool,
-    latent: *const c_void,
-    fold_w: *const c_void,
-    fold_b: *const c_void,
-    out_tok: *mut c_int,
-    out_logits_f32_opt: *mut f32,
-    scratch_val: *mut c_void,
-    scratch_idx: *mut c_void,
-    bs: usize,
-    vocab: usize,
-    ld_base: usize,
-    rank: usize,
-    softcap: f32,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_dspark_fold_step_argmax(
-            base_logits,
-            base_is_f32 as c_int,
-            latent,
-            fold_w,
-            fold_b,
-            out_tok,
-            out_logits_f32_opt,
-            scratch_val,
-            scratch_idx,
-            bs as c_int,
-            vocab as c_int,
-            ld_base as c_int,
-            rank as c_int,
-            softcap,
             s.as_ptr(),
         )
     })

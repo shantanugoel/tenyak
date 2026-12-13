@@ -90,10 +90,6 @@ int ty_dspark_fold_step_argmax_ex(const void *base_logits, int base_is_f32,
                                   float *out_logits_f32_opt, void *scratch_val, void *scratch_idx,
                                   int bs, int prefix_cols, int ld_base, int rank, float softcap,
                                   void *stream);
-int ty_dspark_fold_step_argmax(const void *base_logits, int base_is_f32, const void *latent,
-                               const void *fold_w, const void *fold_b, int *out_tok,
-                               float *out_logits_f32_opt, void *scratch_val, void *scratch_idx,
-                               int bs, int vocab, int ld_base, int rank, float softcap, void *stream);
 
 /* ---- tenyak_gdn.cu ---- */
 TY_CUDA_ONLY size_t ty_gdn_workspace_bytes(int T);
@@ -142,9 +138,6 @@ int ty_inkling_attn_res_negctl(const void *b0, const void *b1, const void *b2, c
                                const void *partial, const float *queries, const void *norm_weights,
                                void *out, int T, int H, int num_blocks, int num_q,
                                int partial_is_f32, float eps, void *stream);
-int ty_inkling_cross_pass_msgs(const void *b_prev, const void *partial_prev,
-                               const float *q_mlp_queries, const float *kv_queries, float *msg_out,
-                               int T, int H, int L_core, int partial_is_f32, float eps, void *stream);
 int ty_inkling_cross_pass_msgs_layer(const void *b_prev, const void *partial_prev,
                                      const float *q_mlp_queries, const float *kv_queries,
                                      float *msg_out, int T, int H, int layer_idx,
@@ -163,9 +156,6 @@ int ty_inkling_msg_gate_prep_ref(const float *h, const float *m, void *out, int 
                                  float eps, void *stream);
 int ty_inkling_msg_gate_prep_negctl(const float *h, const float *m, void *out, int T, int H,
                                     float eps, void *stream);
-int ty_inkling_msg_gate_apply(const float *h, const float *m, const void *forget_raw,
-                              const void *gain_raw, const void *norm_w, void *out, int T, int H,
-                              int raw_is_f32, float eps, void *stream);
 int ty_inkling_msg_gate_up_apply(const float *h, const float *m, const void *msg_low,
                                  const void *forget_w, const void *gain_w, const void *norm_w,
                                  void *out, float *tmp_f32, int T, int H, int gate_rank, float eps,
@@ -213,11 +203,8 @@ int ty_inkling_moe_combine(const void *expert_out, const float *router_w, void *
 int ty_inkling_lm_head_f32_softcap(const void *x, const void *w, float *out, int T, int V_unpad,
                                    int H, float cap, void *stream);
 int ty_inkling_softcap_f32(float *x, size_t n, float cap, void *stream);
-int ty_inkling_rel_logits(const void *r, const void *proj, float *out, int T, int nq, int d_rel,
-                          int rel_extent, void *stream);
 int ty_inkling_rel_logits_pos(const void *r, const void *proj, const int *positions, float *out,
                               int T, int nq, int d_rel, int rel_extent, void *stream);
-int ty_inkling_bf16_to_f32(const void *src, float *dst, size_t n, void *stream);
 int ty_inkling_add_bf16_to_f32(const void *src, float *dst, size_t n, void *stream);
 int ty_inkling_sconv_snapshot_batched(const void *descs, int n_convs, int slot, void *snap_out,
                                       int max_c, int state_len, void *stream);
