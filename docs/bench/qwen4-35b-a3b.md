@@ -97,6 +97,15 @@ that says how far from the hardware the step is the second.
 after the coded weights and is 23.567.) BF16 checkpoint, same method: 8k 28.22 ms (raw floor 28.49, bytes-read
 floor 24.84, **1.14×**) and 128k 29.10 ms (28.82, 25.17, **1.16×**). Same coded copy, 3,550 → 2,694 MB.
 
+**#71, the coded hyper-connection weights** (this branch; the table above is at `dad706b` until it is re-traced).
+The HC down / up matrices are read from the coded copy by the decode-sized kernels at every T ≤ 16, which takes
+158 MB/token off the bytes-read floor: **20.56 → 19.89 ms at 8k, 20.89 → 20.22 ms at 128k, 21.96 → 21.29 ms at
+512k** (`floor.py --coded-log`). End to end, A/B against `dad706b` (`ctxbench --slots 1 --len L --chunk L
+--decode 256 --repeat 2`, pass 2, `tools/gpu --exclusive`, one holder, ABBA): 8k **23.88 → 23.33** ms/token
+(A 23.722 / 23.755 / 24.071 / 23.987, B 24.453 / 23.099 / 23.019 / 22.750 — the box was shared, so the B arm
+spread is 1.7 ms) and 128k **24.47 → 23.53** (A 24.620 / 24.439 / 24.404 / 24.406, B 23.707 / 23.478 / 23.508 /
+23.438; A/A spread 0.22).
+
 Where a step goes, in ms per token (nsys, last 32 graphed steps, PDL on; each kernel is charged only the time it
 adds past the previous kernel's end; per-kernel rows are in the traces `tools/prof/decbreak` writes):
 
@@ -164,8 +173,10 @@ FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap P
   for 21.0 MB (219 GB/s) and `k_moed_down` 49 µs for 10.5 MB (215 GB/s), 6.08 ms for the bucket; PDL on adds the
   overlap of their weight loads with the previous kernel's tail back, not a slower kernel.
 - **Hyper-connections** are 2.5 ms of small kernels (`k_hcs_up_mix` 81 launches × 20 µs and `k_hcs_down` 80 × 21 µs
-  PDL-off, 3.6 ms in all, hidden to 2.5 by PDL), GDN 1.0 and QSA attention 0.8–0.9: kernels with almost no bytes,
-  and with the MoE they are the 3.0 ms between the measured step and its bytes-read floor.
+  PDL-off, 3.6 ms in all, hidden to 2.5 by PDL), GDN 1.0 and QSA attention 0.8–0.9, and with the MoE they are the
+  3.0 ms between the measured step and its bytes-read floor. They are **not** kernels with almost no bytes: each
+  mix streams 8.4 MB of `down` + `up` weights, 686 MB/token in all, 2.92 ms at 235 GB/s — the bucket is byte-bound,
+  which is why #71 codes those weights (0.76× the bytes) rather than fusing launches.
 - At 512k scoring is 1.69 ms against a 1.43 ms floor for the pooled keys (1.18×), still the only bucket that
   grows with context; at 1M it is 3.19 ms (4.14 ms before #130, `tools/prof/decbreak`). At `3b3d3a1` (before
   #130), with `TENYAK_PDL=0` the select and scoring rows did not move (0.47 / 0.73 at 128k; the PDL-off and
