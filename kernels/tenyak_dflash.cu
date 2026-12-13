@@ -1491,15 +1491,3 @@ extern "C" int ty_dspark_fold_step_argmax_ex(const void *base_logits, int base_i
     TY_CHECK(cudaGetLastError());
     return 0;
 }
-
-extern "C" int ty_dspark_fold_step_argmax(const void *base_logits, int base_is_f32,
-                                          const void *latent, const void *fold_w,
-                                          const void *fold_b, int *out_tok,
-                                          float *out_logits_f32_opt, void *scratch_val,
-                                          void *scratch_idx, int bs, int vocab, int ld_base,
-                                          int rank, float softcap, void *stream) {
-    return ty_dspark_fold_step_argmax_ex(base_logits, base_is_f32, nullptr, 0, 0, 0, latent,
-                                         fold_w, fold_b, out_tok, nullptr, out_logits_f32_opt,
-                                         scratch_val, scratch_idx, bs, vocab, ld_base, rank,
-                                         softcap, stream);
-}

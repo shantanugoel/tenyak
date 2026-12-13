@@ -98,20 +98,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_cross_pass_msgs(
-        b_prev: *const c_void,
-        partial_prev: *const c_void,
-        q_mlp_queries: *const f32,
-        kv_queries: *const f32,
-        msg_out: *mut f32,
-        t: c_int,
-        h: c_int,
-        l_core: c_int,
-        partial_is_f32: c_int,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> c_int;
-
     fn ty_inkling_cross_pass_msgs_layer(
         b_prev: *const c_void,
         partial_prev: *const c_void,
@@ -180,20 +166,6 @@ extern "C" {
         out: *mut c_void,
         t: c_int,
         h: c_int,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> c_int;
-
-    fn ty_inkling_msg_gate_apply(
-        h_ptr: *const f32,
-        m_ptr: *const f32,
-        forget_raw: *const c_void,
-        gain_raw: *const c_void,
-        norm_w: *const c_void,
-        out: *mut c_void,
-        t: c_int,
-        h: c_int,
-        raw_is_f32: c_int,
         eps: f32,
         stream: *mut c_void,
     ) -> c_int;
@@ -404,17 +376,6 @@ extern "C" {
 
     fn ty_inkling_softcap_f32(x: *mut f32, n: usize, cap: f32, stream: *mut c_void) -> c_int;
 
-    fn ty_inkling_rel_logits(
-        r: *const c_void,
-        proj: *const c_void,
-        out: *mut f32,
-        t: c_int,
-        nq: c_int,
-        d_rel: c_int,
-        rel_extent: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
-
     fn ty_inkling_rel_logits_pos(
         r: *const c_void,
         proj: *const c_void,
@@ -427,28 +388,10 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_bf16_to_f32(
-        src: *const c_void,
-        dst: *mut f32,
-        n: usize,
-        stream: *mut c_void,
-    ) -> c_int;
-
     fn ty_inkling_add_bf16_to_f32(
         src: *const c_void,
         dst: *mut f32,
         n: usize,
-        stream: *mut c_void,
-    ) -> c_int;
-
-    fn ty_inkling_sconv_rollback(
-        pre_state_f32: *const f32,
-        hist_in_bf16: *const c_void,
-        state_out_f32: *mut f32,
-        c: c_int,
-        row_off: c_int,
-        committed: c_int,
-        state_len: c_int,
         stream: *mut c_void,
     ) -> c_int;
 
@@ -585,39 +528,6 @@ pub fn attn_res_with(
     })
 }
 
-/// Compute all `[L_core, 4, T, H]` FP32 cross-pass message vectors `(q, k, v, mlp)`
-/// in a single launch from `b_prev` (nullable BF16 `[T, H]`) and `partial_prev` (`[T, H]`).
-#[allow(clippy::too_many_arguments)]
-pub fn cross_pass_msgs(
-    s: &Stream,
-    b_prev: *const c_void,
-    partial_prev: *const c_void,
-    q_mlp_queries: *const f32,
-    kv_queries: *const f32,
-    msg_out: *mut f32,
-    t: usize,
-    h: usize,
-    l_core: usize,
-    partial_is_f32: bool,
-    eps: f32,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_inkling_cross_pass_msgs(
-            b_prev,
-            partial_prev,
-            q_mlp_queries,
-            kv_queries,
-            msg_out,
-            t as c_int,
-            h as c_int,
-            l_core as c_int,
-            partial_is_f32 as c_int,
-            eps,
-            s.as_ptr(),
-        )
-    })
-}
-
 /// Compute `[4, T, H]` FP32 cross-pass message vectors `(q, k, v, mlp)` for a single
 /// loop layer `layer_idx` from `b_prev` (nullable BF16 `[T, H]`) and `partial_prev` (`[T, H]`).
 #[allow(clippy::too_many_arguments)]
@@ -729,39 +639,6 @@ pub fn msg_gate_prep_with(
     };
     check(unsafe {
         f(h_ptr, m_ptr, out, t as c_int, h as c_int, eps, s.as_ptr())
-    })
-}
-
-/// Apply cross-pass message gates `(1 - tanh(forget_raw)) * h + tanh(gain_raw) * m`
-/// with optional fused `Inkling2LoopRMSNorm(norm_w, eps)` -> BF16 `[T, H]`.
-#[allow(clippy::too_many_arguments)]
-pub fn msg_gate_apply(
-    s: &Stream,
-    h_ptr: *const f32,
-    m_ptr: *const f32,
-    forget_raw: *const c_void,
-    gain_raw: *const c_void,
-    norm_w: *const c_void,
-    out: *mut c_void,
-    t: usize,
-    h: usize,
-    raw_is_f32: bool,
-    eps: f32,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_inkling_msg_gate_apply(
-            h_ptr,
-            m_ptr,
-            forget_raw,
-            gain_raw,
-            norm_w,
-            out,
-            t as c_int,
-            h as c_int,
-            raw_is_f32 as c_int,
-            eps,
-            s.as_ptr(),
-        )
     })
 }
 
@@ -1228,33 +1105,6 @@ pub fn softcap_f32(s: &Stream, x: *mut f32, n: usize, cap: f32) -> CudaResult<()
 }
 
 /// Compute `out[t, h, d] = sum_{j=0..d_rel-1} to_f(r[t, h, j]) * to_f(proj[j, d])`
-/// into FP32 `[T, nq, rel_extent]` where `proj` is `[d_rel, rel_extent]` BF16.
-#[allow(clippy::too_many_arguments)]
-pub fn rel_logits(
-    s: &Stream,
-    r: *const c_void,
-    proj: *const c_void,
-    out: *mut f32,
-    t: usize,
-    nq: usize,
-    d_rel: usize,
-    rel_extent: usize,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_inkling_rel_logits(
-            r,
-            proj,
-            out,
-            t as c_int,
-            nq as c_int,
-            d_rel as c_int,
-            rel_extent as c_int,
-            s.as_ptr(),
-        )
-    })
-}
-
-/// Compute `out[t, h, d] = sum_{j=0..d_rel-1} to_f(r[t, h, j]) * to_f(proj[j, d])`
 /// for `d <= min(positions[t], rel_extent - 1)` into FP32 `[T, nq, rel_extent]`.
 #[allow(clippy::too_many_arguments)]
 pub fn rel_logits_pos(
@@ -1283,40 +1133,9 @@ pub fn rel_logits_pos(
     })
 }
 
-/// Convert `n` BF16 elements in `src` to FP32 in `dst`.
-pub fn bf16_to_f32_dev(s: &Stream, src: *const c_void, dst: *mut f32, n: usize) -> CudaResult<()> {
-    check(unsafe { ty_inkling_bf16_to_f32(src, dst, n, s.as_ptr()) })
-}
-
 /// Accumulate `dst[i] += to_f(src[i])` across `n` elements.
 pub fn add_bf16_to_f32(s: &Stream, src: *const c_void, dst: *mut f32, n: usize) -> CudaResult<()> {
     check(unsafe { ty_inkling_add_bf16_to_f32(src, dst, n, s.as_ptr()) })
-}
-
-/// Zero-replay speculative rollback for `k = 4` short convolution state (`[state_len, C]` FP32).
-#[allow(clippy::too_many_arguments)]
-pub fn sconv_rollback(
-    s: &Stream,
-    pre_state_f32: *const f32,
-    hist_in_bf16: *const c_void,
-    state_out_f32: *mut f32,
-    c: usize,
-    row_off: usize,
-    committed: usize,
-    state_len: usize,
-) -> CudaResult<()> {
-    check(unsafe {
-        ty_inkling_sconv_rollback(
-            pre_state_f32,
-            hist_in_bf16,
-            state_out_f32,
-            c as c_int,
-            row_off as c_int,
-            committed as c_int,
-            state_len as c_int,
-            s.as_ptr(),
-        )
-    })
 }
 
 /// Batched snapshot of all `n_convs` short-conv states for `slot` in 1 kernel launch.
@@ -1379,57 +1198,107 @@ mod tests {
     use super::*;
     use crate::{bf16_to_f32, f32_to_bf16, DeviceBuf};
 
+    /// `sconv_rollback_batched` for every `committed` in `0..=4` (the pre-state rows that
+    /// survive, then the `hist` rows that follow) over two convs of different widths: the
+    /// narrower one hits the `c >= d.c` early return, and the other slot stays untouched.
     #[test]
     fn gpu_sconv_rollback_edge_cases() {
         let stream = Stream::new().expect("stream");
-        let c = 16usize;
         let state_len = 3usize;
         let row_off = 2usize;
         let t_verify = 7usize;
+        let slot = 1usize;
+        let n_slots = 2usize;
+        let sentinel = -7.0f32;
+        let max_c = 16usize;
 
-        let pre_host: Vec<f32> = (0..state_len * c)
-            .map(|i| 100.0 + i as f32 * 0.25)
+        // conv 0: c = 16, conv 1: c = 8 (< max_c); each with its own pre-state and history
+        struct Conv {
+            c: usize,
+            pre: Vec<f32>,
+            hist: Vec<f32>,
+            snap_off: usize,
+            hist_buf: DeviceBuf,
+            state_buf: DeviceBuf,
+        }
+        let mut convs: Vec<Conv> = Vec::new();
+        let mut snap_off = 0usize;
+        for (c, pre0, pre_step, h0, h_step) in
+            [(16usize, 100.0f32, 0.25f32, -3.0f32, 0.5f32), (8, 200.0, 0.5, 1.0, 0.25)]
+        {
+            let pre: Vec<f32> = (0..state_len * c).map(|i| pre0 + i as f32 * pre_step).collect();
+            let hist: Vec<f32> = (0..t_verify * c)
+                .map(|i| bf16_to_f32(f32_to_bf16(h0 + (i as f32) * h_step)))
+                .collect();
+            let hist_bf16: Vec<u16> = hist.iter().map(|&v| f32_to_bf16(v)).collect();
+            let hist_buf = DeviceBuf::new(hist_bf16.len() * 2).expect("hist");
+            hist_buf.copy_from_host(&hist_bf16).expect("hist h2d");
+            let state_buf = DeviceBuf::new(n_slots * state_len * c * 4).expect("state");
+            convs.push(Conv { c, pre, hist, snap_off, hist_buf, state_buf });
+            snap_off += state_len * c;
+        }
+        let pre_all: Vec<f32> = convs.iter().flat_map(|v| v.pre.iter().copied()).collect();
+        let pre_buf = DeviceBuf::new(pre_all.len() * 4).expect("pre");
+        pre_buf.copy_from_host(&pre_all).expect("pre h2d");
+        let descs: Vec<SconvDesc> = convs
+            .iter()
+            .map(|v| SconvDesc {
+                state_base: v.state_buf.as_ptr() as *mut f32,
+                hist_base: v.hist_buf.as_ptr() as *const c_void,
+                slot_stride_f32: (state_len * v.c) as u64,
+                snap_off_f32: v.snap_off as u32,
+                c: v.c as i32,
+            })
             .collect();
-        let hist_f32: Vec<f32> = (0..t_verify * c)
-            .map(|i| bf16_to_f32(f32_to_bf16((i as f32) * 0.5 - 3.0)))
-            .collect();
-        let hist_bf16: Vec<u16> = hist_f32.iter().map(|&v| f32_to_bf16(v)).collect();
-
-        let pre_buf = DeviceBuf::new(pre_host.len() * 4).expect("pre");
-        pre_buf.copy_from_host(&pre_host).expect("pre h2d");
-        let hist_buf = DeviceBuf::new(hist_bf16.len() * 2).expect("hist");
-        hist_buf.copy_from_host(&hist_bf16).expect("hist h2d");
-        let out_buf = DeviceBuf::new(state_len * c * 4).expect("out");
+        let desc_buf = DeviceBuf::new(descs.len() * std::mem::size_of::<SconvDesc>()).expect("descs");
+        desc_buf.copy_from_host(&descs).expect("descs h2d");
 
         for committed in [0usize, 1, 2, 3, 4] {
-            sconv_rollback(
-                &stream,
-                pre_buf.as_ptr() as *const f32,
-                hist_buf.as_ptr() as *const c_void,
-                out_buf.as_ptr() as *mut f32,
-                c,
-                row_off,
-                committed,
-                state_len,
-            )
-            .expect("sconv_rollback");
+            // each iteration starts from a state buffer that nothing has written
+            for v in &convs {
+                v.state_buf
+                    .copy_from_host(&vec![sentinel; n_slots * state_len * v.c])
+                    .expect("state reset");
+            }
+            unsafe {
+                sconv_rollback_batched(
+                    &stream,
+                    desc_buf.as_ptr() as *const SconvDesc,
+                    convs.len(),
+                    slot,
+                    pre_buf.as_ptr() as *const c_void,
+                    max_c,
+                    row_off,
+                    committed,
+                    state_len,
+                )
+            }
+            .expect("sconv_rollback_batched");
             stream.sync().expect("sync");
-            let mut got = vec![0.0f32; state_len * c];
-            out_buf.copy_to_host(&mut got).expect("out d2h");
 
-            for j in 0..state_len {
-                for col in 0..c {
-                    let idx = committed + j;
-                    let want = if idx < state_len {
-                        pre_host[idx * c + col]
-                    } else {
-                        hist_f32[(row_off + idx - state_len) * c + col]
-                    };
-                    assert_eq!(
-                        got[j * c + col],
-                        want,
-                        "mismatch at committed={committed} j={j} col={col}"
-                    );
+            for (ci, v) in convs.iter().enumerate() {
+                let c = v.c;
+                let mut got = vec![0.0f32; n_slots * state_len * c];
+                v.state_buf.copy_to_host(&mut got).expect("state d2h");
+                let (other, mine) = got.split_at(state_len * c);
+                assert!(
+                    other.iter().all(|&x| x == sentinel),
+                    "conv {ci} committed={committed}: slot 0 was written"
+                );
+                for j in 0..state_len {
+                    for col in 0..c {
+                        let idx = committed + j;
+                        let want = if idx < state_len {
+                            v.pre[idx * c + col]
+                        } else {
+                            v.hist[(row_off + idx - state_len) * c + col]
+                        };
+                        assert_eq!(
+                            mine[j * c + col],
+                            want,
+                            "mismatch at conv={ci} committed={committed} j={j} col={col}"
+                        );
+                    }
                 }
             }
         }

@@ -310,108 +310,7 @@ __global__ void k_attn_res_ref(const bf16 *b0, const bf16 *b1, const bf16 *b2, c
     }
 }
 
-// One block per (t, l): computes [l, 0..3, t, :] = (q, k, v, mlp) messages.
-__global__ void k_cross_pass_msgs(const bf16 *__restrict__ b_prev,
-                                  const void *__restrict__ partial_prev,
-                                  const float *__restrict__ q_mlp_queries,
-                                  const float *__restrict__ kv_queries,
-                                  float *__restrict__ msg_out,
-                                  int T, int H, int L_core, int partial_is_f32, float eps) {
-    pdl_trigger();
-    pdl_wait_launder(b_prev, partial_prev, q_mlp_queries, kv_queries, msg_out);
-
-    const int t = blockIdx.x;
-    const int l = blockIdx.y;
-    if (t >= T || l >= L_core) return;
-
-    const int tid = threadIdx.x;
-    const size_t row_off = (size_t)t * H;
-    const bool has_b = (b_prev != nullptr);
-
-    __shared__ float red[33];
-    __shared__ float sh_inv[2];
-    __shared__ float sh_w[4][2];
-
-    float sq0 = 0.0f;
-    float sq1 = 0.0f;
-    for (int i = tid; i < H; i += blockDim.x) {
-        const size_t idx = row_off + i;
-        if (has_b) {
-            float v0 = to_f(b_prev[idx]);
-            sq0 += v0 * v0;
-        }
-        float v1 = load_state_val(partial_prev, idx, partial_is_f32);
-        sq1 += v1 * v1;
-    }
-    if (has_b) {
-        float tot0 = block_sum(sq0, red);
-        if (tid == 0) sh_inv[0] = rsqrtf(tot0 / (float)H + eps);
-    }
-    float tot1 = block_sum(sq1, red);
-    if (tid == 0) sh_inv[has_b ? 1 : 0] = rsqrtf(tot1 / (float)H + eps);
-    __syncthreads();
-
-    const float *qp[4] = {
-        q_mlp_queries + (size_t)(2 * l + 0) * H,  // 0: q
-        kv_queries + (size_t)(2 * l + 0) * H,     // 1: k
-        kv_queries + (size_t)(2 * l + 1) * H,     // 2: v
-        q_mlp_queries + (size_t)(2 * l + 1) * H,  // 3: mlp
-    };
-
-    float dots[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
-    if (has_b) {
-        const float inv0 = sh_inv[0];
-        const float inv1 = sh_inv[1];
-        for (int i = tid; i < H; i += blockDim.x) {
-            const size_t idx = row_off + i;
-            const float s0 = to_f(b_prev[idx]) * inv0;
-            const float s1 = load_state_val(partial_prev, idx, partial_is_f32) * inv1;
-#pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                float qv = qp[m][i];
-                dots[m][0] += s0 * qv;
-                dots[m][1] += s1 * qv;
-            }
-        }
-        const float scale = rsqrtf((float)H);
-#pragma unroll
-        for (int m = 0; m < 4; ++m) {
-            float d0 = block_sum(dots[m][0], red) * scale;
-            float d1 = block_sum(dots[m][1], red) * scale;
-            if (tid == 0) {
-                float mx = fmaxf(d0, d1);
-                float e0 = expf(d0 - mx);
-                float e1 = expf(d1 - mx);
-                float inv_l = 1.0f / (e0 + e1);
-                sh_w[m][0] = e0 * inv_l;
-                sh_w[m][1] = e1 * inv_l;
-            }
-        }
-        __syncthreads();
-
-        for (int i = tid; i < H; i += blockDim.x) {
-            const size_t idx = row_off + i;
-            const float s0 = to_f(b_prev[idx]) * inv0;
-            const float s1 = load_state_val(partial_prev, idx, partial_is_f32) * inv1;
-#pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                msg_out[(((size_t)l * 4 + m) * T + t) * H + i] = sh_w[m][0] * s0 + sh_w[m][1] * s1;
-            }
-        }
-    } else {
-        const float inv0 = sh_inv[0];
-        for (int i = tid; i < H; i += blockDim.x) {
-            const size_t idx = row_off + i;
-            const float s0 = load_state_val(partial_prev, idx, partial_is_f32) * inv0;
-#pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                msg_out[(((size_t)l * 4 + m) * T + t) * H + i] = s0;
-            }
-        }
-    }
-}
-
-// Single-layer variant: computes [4, T, H] for layer `l` only (eliminates L_core * 4 * T * H buffer).
+// Computes the [4, T, H] messages (q, k, v, mlp) for loop layer `l`.
 __global__ void k_cross_pass_msgs_layer_ref(const bf16 *__restrict__ b_prev,
                                         const void *__restrict__ partial_prev,
                                         const float *__restrict__ q_mlp_queries,
@@ -968,66 +867,6 @@ __global__ void k_msg_gate_prep_ref(const float *__restrict__ h, const float *__
     for (int i = tid; i < H; i += blockDim.x) {
         orow[i] = to_b(hr[i] * inv_h);
         orow[H + i] = to_b(mr[i] * inv_m);
-    }
-}
-
-__global__ void k_msg_gate_apply(const float *__restrict__ h, const float *__restrict__ m,
-                                 const void *__restrict__ forget_raw,
-                                 const void *__restrict__ gain_raw,
-                                 const bf16 *__restrict__ norm_w, bf16 *__restrict__ out,
-                                 int T, int H, int raw_is_f32, float eps) {
-    pdl_trigger();
-    pdl_wait_launder(h, m, forget_raw, gain_raw, norm_w, out);
-
-    const int t = blockIdx.x;
-    if (t >= T) return;
-    const int tid = threadIdx.x;
-    const size_t row_off = (size_t)t * H;
-
-    if (norm_w == nullptr) {
-        for (int i = tid; i < H; i += blockDim.x) {
-            const size_t idx = row_off + i;
-            float fg = tanhf(load_state_val(forget_raw, idx, raw_is_f32));
-            float gg = tanhf(load_state_val(gain_raw, idx, raw_is_f32));
-            out[idx] = to_b((1.0f - fg) * h[idx] + gg * m[idx]);
-        }
-        return;
-    }
-
-    __shared__ float red[33];
-    __shared__ float sh_inv;
-
-    constexpr int MAX_REG_E = 16;  // covers H <= 4096 with 256 threads
-    const bool use_regs = (H <= (int)blockDim.x * MAX_REG_E);
-    float reg_val[MAX_REG_E];
-
-    float sq = 0.0f;
-    int step = 0;
-    for (int i = tid; i < H; i += blockDim.x, ++step) {
-        const size_t idx = row_off + i;
-        float fg = tanhf(load_state_val(forget_raw, idx, raw_is_f32));
-        float gg = tanhf(load_state_val(gain_raw, idx, raw_is_f32));
-        float v = (1.0f - fg) * h[idx] + gg * m[idx];
-        sq += v * v;
-        if (use_regs) reg_val[step] = v;
-    }
-    float tot = block_sum(sq, red);
-    if (tid == 0) sh_inv = rsqrtf(tot / (float)H + eps);
-    __syncthreads();
-
-    const float inv = sh_inv;
-    step = 0;
-    for (int i = tid; i < H; i += blockDim.x, ++step) {
-        const size_t idx = row_off + i;
-        float v;
-        if (use_regs) {
-            v = reg_val[step];
-        } else {
-            float fg = tanhf(load_state_val(forget_raw, idx, raw_is_f32));
-            float gg = tanhf(load_state_val(gain_raw, idx, raw_is_f32));
-            v = (1.0f - fg) * h[idx] + gg * m[idx];
-        }
-        out[idx] = to_b(to_f(norm_w[i]) * (v * inv));
     }
 }
 
@@ -3364,37 +3203,11 @@ __global__ void k_rel_logits(const bf16 *__restrict__ r, const bf16 *__restrict_
     }
 }
 
-__global__ void k_bf16_to_f32(const bf16 *__restrict__ src, float *__restrict__ dst, size_t n) {
-    pdl_trigger();
-    pdl_wait_launder(src, dst);
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = to_f(src[i]);
-}
-
 __global__ void k_add_bf16_to_f32(const bf16 *__restrict__ src, float *__restrict__ dst, size_t n) {
     pdl_trigger();
     pdl_wait_launder(src, dst);
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += to_f(src[i]);
-}
-
-__global__ void k_sconv_rollback(const float *__restrict__ pre_state_f32,
-                                 const bf16 *__restrict__ hist_in_bf16,
-                                 float *__restrict__ state_out_f32, int C, int row_off,
-                                 int committed, int state_len) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    for (int j = 0; j < state_len; ++j) {
-        const int idx = committed + j;
-        float v;
-        if (idx < state_len) {
-            v = pre_state_f32[(size_t)idx * C + c];
-        } else {
-            const int src_row = row_off + idx - state_len;
-            v = to_f(hist_in_bf16[(size_t)src_row * C + c]);
-        }
-        state_out_f32[(size_t)j * C + c] = v;
-    }
 }
 
 struct SconvDesc {
@@ -3526,19 +3339,6 @@ extern "C" int ty_inkling_attn_res_negctl(const void *b0, const void *b1, const 
                           num_q, partial_is_f32, eps, stream);
 }
 
-extern "C" int ty_inkling_cross_pass_msgs(const void *b_prev, const void *partial_prev,
-                                          const float *q_mlp_queries, const float *kv_queries,
-                                          float *msg_out, int T, int H, int L_core,
-                                          int partial_is_f32, float eps, void *stream) {
-    if (T <= 0 || L_core <= 0) return 0;
-    if (H <= 0) return -1;
-    const int threads = 256;
-    TY_CHECK(launch_pdl(k_cross_pass_msgs, dim3(T, L_core), dim3(threads), 0,
-                        (cudaStream_t)stream, (const bf16 *)b_prev, partial_prev, q_mlp_queries,
-                        kv_queries, msg_out, T, H, L_core, partial_is_f32, eps));
-    return 0;
-}
-
 template <bool HAS_B, int RE, bool NEG>
 static cudaError_t cross_pass_go(const bf16 *b_prev, const void *partial_prev, const float *qm,
                                  const float *kvq, float *msg_out, int T, int H, int l,
@@ -3645,18 +3445,6 @@ extern "C" int ty_inkling_msg_gate_prep_ref(const float *h, const float *m, void
 extern "C" int ty_inkling_msg_gate_prep_negctl(const float *h, const float *m, void *out, int T,
                                                int H, float eps, void *stream) {
     return msg_gate_prep_entry(2, h, m, out, T, H, eps, stream);
-}
-
-extern "C" int ty_inkling_msg_gate_apply(const float *h, const float *m, const void *forget_raw,
-                                         const void *gain_raw, const void *norm_w, void *out,
-                                         int T, int H, int raw_is_f32, float eps, void *stream) {
-    if (T <= 0) return 0;
-    if (H <= 0) return -1;
-    const int threads = 256;
-    TY_CHECK(launch_pdl(k_msg_gate_apply, dim3(T), dim3(threads), 0, (cudaStream_t)stream, h, m,
-                        forget_raw, gain_raw, (const bf16 *)norm_w, (bf16 *)out, T, H, raw_is_f32,
-                        eps));
-    return 0;
 }
 
 extern "C" int ty_inkling_msg_gate_up_apply(const float *h, const float *m, const void *msg_low,
@@ -4055,18 +3843,6 @@ extern "C" int ty_inkling_softcap_f32(float *x, size_t n, float cap, void *strea
     return 0;
 }
 
-extern "C" int ty_inkling_rel_logits(const void *r, const void *proj, float *out, int T, int nq,
-                                     int d_rel, int rel_extent, void *stream) {
-    if (T <= 0 || nq <= 0 || rel_extent <= 0) return 0;
-    if (d_rel < 0) return -1;
-    const int threads = 256;
-    dim3 grid((unsigned)((rel_extent + threads - 1) / threads), (unsigned)nq, (unsigned)T);
-    TY_CHECK(launch_pdl(k_rel_logits, grid, dim3(threads), 0, (cudaStream_t)stream,
-                        (const bf16 *)r, (const bf16 *)proj, (const int *)nullptr, out, T, nq,
-                        d_rel, rel_extent));
-    return 0;
-}
-
 extern "C" int ty_inkling_rel_logits_pos(const void *r, const void *proj, const int *positions,
                                          float *out, int T, int nq, int d_rel, int rel_extent,
                                          void *stream) {
@@ -4080,31 +3856,11 @@ extern "C" int ty_inkling_rel_logits_pos(const void *r, const void *proj, const 
     return 0;
 }
 
-extern "C" int ty_inkling_bf16_to_f32(const void *src, float *dst, size_t n, void *stream) {
-    if (n == 0) return 0;
-    const int threads = 256;
-    TY_CHECK(launch_pdl(k_bf16_to_f32, dim3((unsigned int)((n + threads - 1) / threads)),
-                        dim3(threads), 0, (cudaStream_t)stream, (const bf16 *)src, dst, n));
-    return 0;
-}
-
 extern "C" int ty_inkling_add_bf16_to_f32(const void *src, float *dst, size_t n, void *stream) {
     if (n == 0) return 0;
     const int threads = 256;
     TY_CHECK(launch_pdl(k_add_bf16_to_f32, dim3((unsigned int)((n + threads - 1) / threads)),
                         dim3(threads), 0, (cudaStream_t)stream, (const bf16 *)src, dst, n));
-    return 0;
-}
-
-extern "C" int ty_inkling_sconv_rollback(const float *pre_state_f32, const void *hist_in_bf16,
-                                         float *state_out_f32, int c, int row_off, int committed,
-                                         int state_len, void *stream) {
-    if (c <= 0 || state_len <= 0 || row_off < 0 || committed < 0) return -1;
-    const int threads = 128;
-    const int blocks = (c + threads - 1) / threads;
-    k_sconv_rollback<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-        pre_state_f32, (const bf16 *)hist_in_bf16, state_out_f32, c, row_off, committed, state_len);
-    TY_CHECK(cudaGetLastError());
     return 0;
 }
 
