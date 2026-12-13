@@ -64,6 +64,16 @@ struct Case {
     special: bool,
     /// n of a row-prefix call as well (0: none)
     prefix: usize,
+    /// (first row, rows) of a row view `CodedMat::rows` as well, read against the raw kernel on the same rows
+    /// of the weights (`(0, 0)`: none).  Compared only when the view's own row count splits K the way the
+    /// matrix was packed: the dispatcher declines the others (`tenyak_skinny.cu` `ks != skinny_ks(n, k)`).
+    view: (usize, usize),
+}
+
+impl Case {
+    fn with_view(self, r0: usize, n: usize) -> Case {
+        Case { view: (r0, n), ..self }
+    }
 }
 
 fn gen_weights(c: &Case, seed: u64) -> Vec<u16> {
@@ -164,16 +174,23 @@ fn selftest_case(s: &Stream, c: &Case, ms: &[usize], zero_trailer: bool, seed: u
     let max_m = *ms.iter().max().unwrap();
     let ycap = max_m * c.n * 2;
     let (y0, y1) = (DeviceBuf::new(ycap).unwrap(), DeviceBuf::new(ycap).unwrap());
-    let mut calls: Vec<usize> = vec![c.n];
+    // the whole matrix, a row prefix and a row view; each call is the raw kernel on `raw` against the coded one on `cm`
+    let (v0, vn) = c.view;
+    let view = if vn > 0 && coded::skinny_ks(vn, c.k) == ks { Some(mat.rows(v0, vn).ok_or_else(|| format!("{}: no row view {v0}+{vn}", c.name))?) } else { None };
+    let view_raw = (dw.as_ptr() as *const u8).wrapping_add(v0 * c.k * 2) as *const c_void;
+    let mut calls: Vec<(usize, *const c_void, CodedMat)> = vec![(c.n, dw.as_ptr(), mat)];
     if c.prefix > 0 && coded::skinny_ks(c.prefix, c.k) == ks {
-        calls.push(c.prefix);
+        calls.push((c.prefix, dw.as_ptr(), mat));
     }
-    for &n_call in &calls {
+    if let Some(v) = view {
+        calls.push((vn, view_raw, v));
+    }
+    for &(n_call, raw, cm) in &calls {
         for &m in ms {
             y0.zero().unwrap();
             y1.zero().unwrap();
-            kernels::skinny_gemm(s, dx.as_ptr(), dw.as_ptr(), y0.as_ptr(), m, n_call, c.k).map_err(|e| format!("raw gemm: cuda {e}"))?;
-            let served = coded::skinny_gemm_coded(s, dx.as_ptr(), &mat, y1.as_ptr(), m, n_call).map_err(|e| format!("coded gemm: cuda {e}"))?;
+            kernels::skinny_gemm(s, dx.as_ptr(), raw, y0.as_ptr(), m, n_call, c.k).map_err(|e| format!("raw gemm: cuda {e}"))?;
+            let served = coded::skinny_gemm_coded(s, dx.as_ptr(), &cm, y1.as_ptr(), m, n_call).map_err(|e| format!("coded gemm: cuda {e}"))?;
             s.sync().map_err(|e| format!("sync: cuda {e}"))?;
             let want_served = m <= if ks == 1 { 16 } else { 8 } && std::env::var("TENYAK_SKINNY_BIG_W").map(|v| v == "4").unwrap_or(true);
             if served != want_served {
@@ -205,12 +222,12 @@ fn selftest(small: bool, zero_trailer: bool) -> i32 {
     let s = Stream::new().expect("stream");
     let ms_all: Vec<usize> = (1..=16).collect();
     let ms_small = vec![1usize, 2, 3, 8, 9, 16];
-    let case = |name, n, k, esc, special, prefix| Case { name, n, k, esc, special, prefix };
+    let case = |name, n, k, esc, special, prefix| Case { name, n, k, esc, special, prefix, view: (0, 0) };
     let cases: Vec<Case> = if small {
         vec![
             case("ks1 k=2048", 3080, 2048, 0.0, false, 3072),
             case("ks2 k=1032 tail", 800, 1032, 0.0005, true, 0),
-            case("ks2 k=2056 tail", 1024, 2056, 0.002, false, 0),
+            case("ks2 k=2056 tail", 1024, 2056, 0.002, false, 0).with_view(256, 768),
             case("ks2 forced raw blocks", 768, 2048, 0.02, true, 0),
             case("tiny ks2 k=128", 256, 128, 0.0, true, 0),
         ]
@@ -223,13 +240,13 @@ fn selftest(small: bool, zero_trailer: bool) -> i32 {
             case("ks1 k=1032 tail", 3100, 1032, 0.0005, true, 0),
             case("ks1 k=2056 tail", 3100, 2056, 0.001, true, 0),
             case("ks2 k=2048", 768, 2048, 0.0, false, 0),
-            case("ks2 k=4096", 2048, 4096, 0.0005, true, 0),
+            case("ks2 k=4096", 2048, 4096, 0.0005, true, 0).with_view(1024, 1024),
             case("ks2 k=4096 esc 0.2%", 1024, 4096, 0.002, false, 0),
             case("ks2 k=1032 tail", 800, 1032, 0.0005, true, 0),
             case("ks2 k=2056 tail", 1000, 2056, 0.001, true, 0),
             case("ks2 k=8 chunk", 700, 8, 0.0, true, 0),
             case("ks2 forced raw blocks", 768, 2048, 0.02, true, 0),
-            case("ks2 raw blocks 10%", 1024, 4096, 0.2, false, 0),
+            case("ks2 raw blocks 10%", 1024, 4096, 0.2, false, 0).with_view(256, 768),
             case("tiny ks2 k=128", 256, 128, 0.0, true, 0),
             case("tiny ks2 k=64 n=128", 128, 64, 0.001, true, 0),
         ]

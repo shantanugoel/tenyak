@@ -83,8 +83,15 @@ pub fn skinny_ks(n: usize, k: usize) -> i32 {
 }
 
 /// `Some(ks)` when an (n, k) matrix gets a coded copy: `k` a multiple of 8, a K split of 1 or 2
-/// and, unless `force`, `n >= 768` and every K slice at least 128 chunks (1,024 * KS columns), the
-/// shapes where the microbench measured a win (a KS = 4 slice is half padding: 1.34-1.45x slower).
+/// and, unless `force`, the shapes where coding wins:
+/// * `n >= 768` and every K slice at least 128 chunks (1,024 * KS columns), where the microbench
+///   measured a win (a KS = 4 slice is half padding: 1.34-1.45x slower);
+/// * coded rows strictly smaller than raw, `coded_row_bytes(k, ks) < 2 * k`: a slice is whole 1,024-weight
+///   blocks, so a K that leaves a block mostly padding (K = 2,304 at KS = 1 is 3 blocks for 2.25) makes
+///   the coded copy *bigger* than the bf16 one and the GEMM read more, not less.  Equal bytes lose too,
+///   to the decode work.  The K split comes from the row count `n`, so the rule is keyed on (rows, K) -> KS -> slice.
+///
+/// `force` (the test modes: the tiny models are far below every threshold) lifts both rules.
 pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
     if n == 0 || k < 8 || !k.is_multiple_of(8) {
         return None;
@@ -93,7 +100,7 @@ pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
     if ks != 1 && ks != 2 {
         return None;
     }
-    if !force && (n < 768 || k < 1024 * ks as usize) {
+    if !force && (n < 768 || k < 1024 * ks as usize || coded_row_bytes(k, ks as usize) >= k.saturating_mul(2)) {
         return None;
     }
     Some(ks)
@@ -103,6 +110,12 @@ pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
 pub fn nblk_for(k: usize, ks: usize) -> usize {
     let chunks = k / 8;
     chunks.div_ceil(ks).div_ceil(BLK_CHUNKS)
+}
+
+/// Bytes one coded row takes (raw table excluded): a row is `ks` K slices of `ceil(k / 8 / ks)` chunks,
+/// each `nblk_for(k, ks)` blocks of [`BLK`] bytes.  A raw row is `2 * k`.
+pub fn coded_row_bytes(k: usize, ks: usize) -> usize {
+    ks * nblk_for(k, ks) * BLK
 }
 
 /// A packed matrix: views into the slab, valid for the slab's lifetime.
@@ -120,6 +133,28 @@ pub struct CodedMat {
 // SAFETY: device addresses into a slab that outlives every user (the owner holds both).
 unsafe impl Send for CodedMat {}
 unsafe impl Sync for CodedMat {}
+
+impl CodedMat {
+    /// Rows `r0 .. r0 + n` of this matrix as a matrix of their own, for a reader that wants a slice of
+    /// one packed matrix (`kv_w`'s K and V halves).  `None` for an empty or out-of-range slice.
+    ///
+    /// * A row is `ks * nblk * BLK` bytes and `BLK` is a multiple of 16, so the view's `cw` stays 16-byte aligned.
+    /// * A raw block's trailer indexes the **whole** matrix's raw table in block order (`reference_pack`:
+    ///   `tr[4..8]` = the running raw-block count), so the view keeps the parent's `rawtab` and `base`.
+    /// * The coded GEMM serves a view only when the call's own `(n, k)` has the K split the matrix was packed
+    ///   with (`tenyak_skinny.cu:108`, `ks != skinny_ks(n, k)`); otherwise [`Lt::gemm_w`] streams the raw copy,
+    ///   which the caller must point at the view's first row.
+    pub fn rows(&self, r0: usize, n: usize) -> Option<CodedMat> {
+        let end = r0.checked_add(n)?;
+        if n == 0 || end > self.n || self.ks < 1 || self.nblk < 1 {
+            return None;
+        }
+        let off = (self.ks as usize).checked_mul(self.nblk as usize)?.checked_mul(BLK)?.checked_mul(r0)?;
+        // wrapping_add: `cw` is a device address, not a Rust allocation, so no in-bounds claim is made
+        let cw = (self.cw as *const u8).wrapping_add(off) as *const c_void;
+        Some(CodedMat { cw, n, ..*self })
+    }
+}
 
 /// A weight operand for [`Lt::gemm_w`].
 #[derive(Clone, Copy)]
@@ -708,5 +743,170 @@ pub fn skinny_gemm_coded(s: &Stream, x: *const c_void, c: &CodedMat, y: *mut c_v
         0 => Ok(true),
         1 => Ok(false),
         neg => Err(-neg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The K split follows `TENYAK_SKINNY_BIG_N`: with it set these shape tests would assert something
+    /// else (or pass vacuously), so a stray value fails them loudly.
+    fn default_split() {
+        assert!(std::env::var_os("TENYAK_SKINNY_BIG_N").is_none(), "run these tests with TENYAK_SKINNY_BIG_N unset");
+    }
+
+    /// (name, rows, K, KS) of the five Inkling matrices #69 would code (`models/inkling-2-mini`): all of them
+    /// grow under 1,024-weight blocks.
+    const INKLING: [(&str, usize, usize, i32); 5] = [
+        ("qrg_sink_w", 6552, 2304, 1),
+        ("kv_w", 2048, 2304, 2),
+        ("kv_w half", 1024, 2304, 2),
+        ("wo_ud", 2304, 3072, 2),
+        ("lm_head", 200058, 2304, 1),
+    ];
+
+    /// The dense BF16 shapes of both Qwen4 checkpoints (115 matrices, all coded today).
+    const QWEN4: [(usize, usize, i32); 5] = [(2048, 2048, 2), (2048, 4096, 2), (4096, 2048, 1), (8192, 2048, 1), (248320, 2048, 1)];
+
+    /// The shapes of the tiny test models' candidates (`q_proj`, PLE key/value): K <= 256, so KS = 2 and one block.
+    const TINY: [(usize, usize); 6] = [(64, 128), (128, 64), (128, 128), (128, 256), (256, 128), (512, 128)];
+
+    #[test]
+    fn plan_ks_refuses_the_inkling_shapes() {
+        default_split();
+        for (name, n, k, ks) in INKLING {
+            assert_eq!(skinny_ks(n, k), ks, "{name}: K split");
+            assert!(coded_row_bytes(k, ks as usize) >= 2 * k, "{name}: {} coded B/row vs {} raw", coded_row_bytes(k, ks as usize), 2 * k);
+            assert_eq!(plan_ks(n, k, false), None, "{name}: the default mode must not code a matrix that grows");
+            // `force` (tests) lifts the byte rule with the shape thresholds
+            assert_eq!(plan_ks(n, k, true), Some(ks), "{name}: force");
+        }
+    }
+
+    #[test]
+    fn plan_ks_keeps_every_qwen4_shape() {
+        default_split();
+        for (n, k, ks) in QWEN4 {
+            assert!(coded_row_bytes(k, ks as usize) < 2 * k, "{n}x{k}");
+            for force in [false, true] {
+                assert_eq!(plan_ks(n, k, force), Some(ks), "{n}x{k} force={force}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan_ks_byte_rule_edges() {
+        default_split();
+        // KS 1: 2048 columns are 2 blocks (3104 B vs 4096 B); 2056 are 3 blocks (4656 B vs 4112 B); 1032 are 2 blocks (3104 B vs 2064 B)
+        assert_eq!(plan_ks(4096, 2048, false), Some(1));
+        assert_eq!(plan_ks(4096, 2056, false), None);
+        assert_eq!(plan_ks(4096, 1032, false), None);
+        // KS 2: 4096 columns are 2 blocks per slice (6208 B vs 8192 B); 2304 are 1152 columns per slice, still 2 blocks (6208 B vs 4608 B)
+        assert_eq!(plan_ks(2048, 4096, false), Some(2));
+        assert_eq!(plan_ks(2048, 2304, false), None);
+        // the comparison is strict: a coded row of exactly the raw bytes loses to the decode work
+        assert_eq!(coded_row_bytes(776, 1), 1552);
+        assert_eq!(coded_row_bytes(776, 1), 2 * 776);
+        assert!(coded_row_bytes(784, 1) < 2 * 784);
+        // K = 776 is below the K >= 1024 * KS shape floor: only `force` codes it
+        assert_eq!(plan_ks(4096, 776, true), Some(1));
+        assert_eq!(plan_ks(4096, 776, false), None);
+        // a pure helper
+        assert_eq!(coded_row_bytes(2048, 1), 2 * BLK);
+        assert_eq!(coded_row_bytes(4096, 2), 4 * BLK);
+        assert_eq!(coded_row_bytes(2304, 2), 4 * BLK);
+        assert_eq!(coded_row_bytes(2304, 1), 3 * BLK);
+    }
+
+    /// The gate's tiny coded rows (`decodecheck coded`, `forwardcheck tiny, coded`, fast and sanitize) run under
+    /// `TENYAK_CODED=force` and need `[coded] N/M` with N > 0.  No tiny matrix can save bytes (3,104 coded B/row
+    /// against at most 512 raw), so they stay coded only because `force` lifts the byte rule too.
+    #[test]
+    fn plan_ks_tiny_fixture_shapes() {
+        default_split();
+        for (n, k) in TINY {
+            assert!(coded_row_bytes(k, 2) >= 2 * k, "{n}x{k}");
+            assert_eq!(plan_ks(n, k, false), None, "{n}x{k}");
+            assert_eq!(plan_ks(n, k, true), Some(2), "{n}x{k} must stay coded under force");
+        }
+    }
+
+    #[test]
+    fn row_view_offsets() {
+        let (cw, rawtab) = (0x10000 as *const c_void, 0x9000_0000 as *const c_void);
+        let m = CodedMat { cw, rawtab, base: 5, ks: 2, nblk: 2, n: 2048, k: 4096 };
+        let row = 2 * 2 * BLK;
+        let v = m.rows(1024, 1024).expect("the V half");
+        assert_eq!(v.cw as usize, cw as usize + 1024 * row);
+        assert_eq!(v.cw as usize % 16, 0);
+        assert_eq!((v.rawtab, v.base, v.ks, v.nblk, v.n, v.k), (rawtab, 5, 2, 2, 1024, 4096));
+        // the whole matrix is the identity
+        let all = m.rows(0, 2048).unwrap();
+        assert_eq!((all.cw, all.rawtab, all.base, all.ks, all.nblk, all.n, all.k), (cw, rawtab, 5, 2, 2, 2048, 4096));
+        assert!(m.rows(1024, 1025).is_none());
+        assert!(m.rows(2048, 1).is_none());
+        assert!(m.rows(0, 0).is_none());
+        assert!(m.rows(usize::MAX, 2).is_none());
+        assert!(m.rows(1, usize::MAX).is_none());
+        // a view of a view stays inside it
+        let vv = v.rows(512, 512).unwrap();
+        assert_eq!(vv.cw as usize, cw as usize + (1024 + 512) * row);
+        assert!(v.rows(512, 513).is_none());
+        // an unpacked or corrupt descriptor offers no view
+        assert!(CodedMat { ks: 0, ..m }.rows(0, 1).is_none());
+        assert!(CodedMat { nblk: 0, ..m }.rows(0, 1).is_none());
+    }
+
+    /// bf16 with exponent window `0x30..0x37` (the packer's best window) and noise below it, `esc` positions
+    /// pushed out of the window (an escape each).
+    fn row_view_weights(n: usize, k: usize, esc: &[usize]) -> Vec<u16> {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u16
+        };
+        let mut w: Vec<u16> = (0..n * k)
+            .map(|_| {
+                let r = next();
+                ((r & 1) << 15) | ((0x30 + ((r >> 1) & 7)) << 8) | ((r >> 4) & 0xff)
+            })
+            .collect();
+        for &i in esc {
+            w[i] = (w[i] & 0x80ff) | (if i % 2 == 0 { 0x10 } else { 0x70 }) << 8;
+        }
+        w
+    }
+
+    /// A view's rows decode exactly from the parent's bytes and the parent's raw table: the raw blocks'
+    /// trailers hold absolute indices into it.
+    #[test]
+    fn row_view_decodes_exactly() {
+        let (n, k, ks) = (6usize, 2048usize, 2usize);
+        let nblk = nblk_for(k, ks);
+        assert_eq!(nblk, 1);
+        // one block is (row, slice): 1,024 columns.  Blocks (1, 0) and (4, 1) get 8 escapes (> MAX_ESC: raw blocks 0 and 1);
+        // (5, 0) gets 2 (patched by its trailer)
+        let mut esc: Vec<usize> = (0..8).map(|j| k + j * 7).collect();
+        esc.extend((0..8).map(|j| 4 * k + 1024 + j * 7));
+        esc.extend([5 * k + 3, 5 * k + 900]);
+        let w = row_view_weights(n, k, &esc);
+        let (cw, raw, base, stats) = reference_pack(&w, n, k, ks);
+        assert_eq!(base, 0x30);
+        assert_eq!(stats[2], 2, "two raw blocks");
+        let blk_off = |row: usize, slice: usize| ((row * ks + slice) * nblk) * BLK;
+        let e0 = |row: usize, slice: usize| u32::from_le_bytes(cw[blk_off(row, slice) + 1536 + 4..][..4].try_into().unwrap());
+        let flag = |row: usize, slice: usize| u32::from_le_bytes(cw[blk_off(row, slice) + 1536..][..4].try_into().unwrap());
+        assert_eq!((flag(1, 0), e0(1, 0)), (u32::MAX, 0));
+        assert_eq!((flag(4, 1), e0(4, 1)), (u32::MAX, 1), "a raw block past the view's first row: its index is the matrix's, not the view's");
+        assert_eq!(flag(5, 0), 2);
+        let m = CodedMat { cw: cw.as_ptr() as *const c_void, rawtab: raw.as_ptr() as *const c_void, base, ks: ks as i32, nblk: nblk as i32, n, k };
+        for (r0, nv) in [(0, 6), (3, 3), (4, 1), (1, 4), (5, 1), (2, 2)] {
+            let v = m.rows(r0, nv).unwrap();
+            let row_bytes = ks * nblk * BLK;
+            assert_eq!(v.cw as usize, cw[r0 * row_bytes..].as_ptr() as usize);
+            let got = reference_unpack(&cw[r0 * row_bytes..], &raw, v.base, v.n, v.k, ks);
+            assert_eq!(got, w[r0 * k..(r0 + nv) * k], "rows {r0}..{}", r0 + nv);
+        }
     }
 }
