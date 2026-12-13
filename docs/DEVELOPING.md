@@ -184,6 +184,7 @@ tools/gate                  # everything, ~40 min, exit 0 = pass
 tools/gate fast cpu         # ~2.5 min: run at least this before calling a change safe
 tools/gate correct exact    # any subset of: fast cpu sanitize correct exact fp8 inkling perf
 tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
+tools/gate fast --allow-env # with TENYAK_* set: recorded, never a baseline
 ```
 
 After the cold-load checks, `correct` and `fp8` run each real-model check
@@ -213,6 +214,15 @@ subset) and commit `bench/baseline.json` with the change. The gate holds one
 exclusive lease, writes to `tmp/gate/runs/<time>/`, and on a clean tree
 attaches its report as a git note: `git notes --ref=gate show HEAD` is the
 recorded bar.
+
+The gate refuses any `TENYAK_*` variable it does not set itself (its own
+`TENYAK_GATE_INNER`, `TENYAK_GPU_LEASE`, `TENYAK_COLD_INNER`, and
+`TENYAK_KERNEL_DIR` when it is this checkout's `kernels/` as an absolute path),
+because an exported flag changes every step. `--allow-env` runs anyway: the
+report and note list the variables and mark the run non-default, so
+`--update-baseline` / `--merge-baseline` refuse it and `exact` does not seed a
+missing reference. Values of names containing `API_KEY`, `TOKEN` or `SECRET`
+print as `<redacted>`; the step table's `env` column is each step's own overrides.
 
 `decodecheck`'s three known failures are tiny-magnitude DeltaNet tensors
 (`step.7.deltanet.2.{core,norm_out,out}`) — **exactly these and no more**. It
