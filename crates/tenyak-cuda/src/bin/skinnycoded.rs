@@ -10,7 +10,8 @@
 //! **Selftest.**  For every shape and injection case it packs with the device packer, checks the bytes
 //! against the host reference packer (`coded::reference_pack`) and the host round trip, then runs the coded
 //! GEMM and `ty_skinny_gemm` at M = 1..16 and compares every output bit (so also `Inf` and `NaN` weights, `+-0`,
-//! subnormals, escapes in a chunk, raw blocks, `k` tails that leave a block partly padding, a row prefix).
+//! subnormals, escapes in a chunk, raw blocks, `k` tails that leave a block partly padding, a row prefix, and a row view
+//! of the packed matrix (`CodedMat::rows`, `kv_w`'s K / V halves) against the raw kernel on the same rows).
 //! A coded call the dispatcher declines (M above the limit for the K split) must return "raw", never a result.
 //! The K split is taken from `ty_skinny_ks`, so the same list serves `TENYAK_SKINNY_BIG_N` variants; a coded
 //! kernel summing in a different order than the raw kernel would differ in the last bit and fail here.
