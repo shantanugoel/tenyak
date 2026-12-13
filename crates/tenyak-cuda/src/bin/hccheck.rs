@@ -385,7 +385,7 @@ mod small_coded {
         fn poison(&self) {
             self.low.copy_from_host(&vec![0xa5a5u16; 16 * LOWR]).unwrap();
             self.mixed.copy_from_host(&vec![0xa5a5u16; 16 * H]).unwrap();
-            self.inj.copy_from_host(&vec![0xa5a5u16; 16 * HC]).unwrap();
+            self.inj.copy_from_host(&[0xa5a5u16; 16 * HC]).unwrap();
         }
         fn read(&self, t: usize) -> [Vec<u16>; 3] {
             [d2h(&self.low, t * LOWR), d2h(&self.mixed, t * H), d2h(&self.inj, t * HC)]

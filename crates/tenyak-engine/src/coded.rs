@@ -1060,6 +1060,6 @@ mod tests {
     #[test]
     fn plan_gap_is_the_documented_one() {
         assert_eq!(PLAN_GAP, 8_700_000_000);
-        assert!(HC_MARGIN >= 8 << 30);
+        const { assert!(HC_MARGIN >= 8 << 30) };
     }
 }
