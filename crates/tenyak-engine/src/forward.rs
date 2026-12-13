@@ -162,6 +162,11 @@ impl Engine {
     /// `None` leaves it to [`crate::mtp_head_wanted`] (the environment).  A
     /// server that has already chosen its drafter ([`crate::drafter`]) says
     /// so here, before the weight store opens.
+    ///
+    /// With `None`, the DFlash2 directory the memory check counts is
+    /// `TENYAK_DFLASH`'s, which is what [`Engine::enable_dflash_from_env`]
+    /// (every bench and check) attaches later; a server passes its own through
+    /// [`Engine::with_kv_drafter_options`].
     #[allow(clippy::too_many_arguments)]
     pub fn with_kv_mtp_options(
         model_dir: &Path,
@@ -172,6 +177,39 @@ impl Engine {
         kv_cache: Option<usize>,
         kv_dtype: KvDtype,
         include_mtp: Option<bool>,
+    ) -> Result<Self, String> {
+        let env_dflash = match include_mtp {
+            None => std::env::var_os("TENYAK_DFLASH").map(std::path::PathBuf::from),
+            Some(_) => None,
+        };
+        Self::with_kv_drafter_options(
+            model_dir,
+            max_tokens,
+            slots,
+            max_len,
+            logits_rows,
+            kv_cache,
+            kv_dtype,
+            include_mtp,
+            env_dflash.as_deref(),
+        )
+    }
+
+    /// [`Engine::with_kv_mtp_options`] with the DFlash2 directory the caller
+    /// will attach ([`Engine::enable_dflash`]) once the engine is up, so that
+    /// the startup memory check counts its drafter (Qwen4 only; the drafter is
+    /// not loaded here).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_kv_drafter_options(
+        model_dir: &Path,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+        kv_cache: Option<usize>,
+        kv_dtype: KvDtype,
+        include_mtp: Option<bool>,
+        dflash_dir: Option<&Path>,
     ) -> Result<Self, String> {
         crate::profile::load_mark("engine: start");
         let model_cfg = ModelConfig::from_dir(model_dir)?;
@@ -212,9 +250,9 @@ impl Engine {
 
         // Refuse a configuration that cannot fit before the warmers start
         // promoting weights and before anything is allocated: a dense state
-        // pool that does not fit is an OOM kill, not an error (issue #55).
-        if common_cfg.arch == ModelArch::Inkling2Loop {
-            Inkling2Runner::check_memory(
+        // pool that does not fit is an OOM kill, not an error (issues #55, #86).
+        match common_cfg.arch {
+            ModelArch::Inkling2Loop => Inkling2Runner::check_memory(
                 &model_cfg,
                 &store,
                 max_tokens,
@@ -224,7 +262,19 @@ impl Engine {
                 kv_cache,
                 kv_dtype,
                 include_mtp,
-            )?;
+            )?,
+            ModelArch::Qwen4Moe => Qwen4Runner::check_memory(
+                &model_cfg,
+                &store,
+                max_tokens,
+                slots,
+                max_len,
+                logits_rows,
+                kv_cache,
+                kv_dtype,
+                include_mtp,
+                dflash_dir,
+            )?,
         }
         let warm_mode = std::env::var("TENYAK_WARM")
             .ok()

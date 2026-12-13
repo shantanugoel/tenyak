@@ -1,10 +1,11 @@
 //! Qwen4-35B-A3B model runner (hybrid DeltaNet + QSA + PLE + MoE).
 
 use std::os::raw::c_void;
+use std::path::Path;
 use std::sync::Arc;
 
-use tenyak_cuda::kernels::{self, KvDtype};
-use tenyak_cuda::{bf16_to_f32, ops, DeviceBuf, PinnedBuf, Stream};
+use tenyak_cuda::kernels::KvDtype;
+use tenyak_cuda::{bf16_to_f32, ops, DeviceBuf, PinnedBuf, Stream, VmmRange};
 use tenyak_model::{ModelConfig, ModelStore, NgramHasher, TextConfig};
 
 use crate::rope::RopeTable;
@@ -72,6 +73,85 @@ pub struct Qwen4Runner {
 }
 
 impl Qwen4Runner {
+    /// Refuse a configuration whose state, workspaces, drafter, KV budget and
+    /// not-yet-resident weights do not fit `MemAvailable`, before any of it
+    /// is allocated (issues #55 and #86).  `Engine` calls this before it
+    /// starts the weight warmers, so nothing is in flight; weights already
+    /// mapped from a `tenyak-hold` holder count as resident.
+    ///
+    /// The plan is arithmetic (`memplan::Qwen4Plan`: the allocators build from
+    /// the same functions), so it touches the GPU for nothing but the VMM
+    /// granularity of a pooled cache.  `dflash` is the DFlash2 directory the
+    /// server will attach once the engine is up (its drafter is allocated
+    /// then, not here).  Not counted, as in `memplan`: the prefix cache and
+    /// store (their own guard, `PrefixCache::new`), the vision tower and the
+    /// CUDA context (the margin).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_memory(
+        model_cfg: &ModelConfig,
+        store: &Arc<ModelStore>,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+        kv_cache: Option<usize>,
+        kv_dtype: KvDtype,
+        include_mtp: bool,
+        dflash: Option<&Path>,
+    ) -> Result<(), String> {
+        use crate::coded::{coded_mode, CodedMode, CodedState};
+        use crate::memguard::gib;
+        use crate::memplan::{qwen4_fit, Qwen4Plan, Qwen4PlanArgs};
+        if crate::memguard::skip_requested() {
+            return Ok(());
+        }
+        let tc = model_cfg.as_qwen4().ok_or("Qwen4Runner requires a Qwen4Moe ModelConfig")?;
+        let paged = kv_cache.is_some();
+        let plan = Qwen4Plan::new(
+            tc,
+            &Qwen4PlanArgs {
+                slots,
+                max_len,
+                max_tokens,
+                logits_rows,
+                paged,
+                kv_dtype,
+                // `memplan`'s rule: conservative against `w.mtp.is_some()`
+                mtp: include_mtp && tc.mtp_num_hidden_layers.unwrap_or(0) > 0,
+                dflash,
+                ngram_row_bytes: store.ngram.as_ref().map(|t| t.row_bytes).unwrap_or(0),
+                granularity: if paged { VmmRange::granularity() } else { 1 },
+            },
+        )?;
+        // The coded copy of the decode weights (#60): metadata only.  Weights that
+        // do not resolve fail `build` with their own message right after.
+        let mode = coded_mode();
+        let coded = if mode == CodedMode::Off {
+            0
+        } else {
+            Weights::resolve(store.clone(), tc)
+                .map(|w| CodedState::new(&w, store, mode).planned_bytes() as u64)
+                .unwrap_or(0)
+        };
+        let kv = kv_cache.unwrap_or(0) as u64;
+        let weights = store.warmable_bytes().saturating_sub(store.resident_bytes());
+        let what = format!(
+            "{slots} slots x {max_len} tokens (state {:.1} GiB, workspaces {:.1} GiB, drafter {:.1} GiB, KV budget {:.1} GiB, weights still to load {:.1} GiB{})",
+            gib(plan.state.device_bytes() as u64),
+            gib(plan.workspaces()),
+            gib(plan.drafter_bytes()),
+            gib(kv),
+            gib(weights),
+            // never part of the sum above: a copy that does not fit is not allocated
+            if coded > 0 {
+                format!("; the {:.1} GiB coded copy of the decode weights is not counted, it turns itself off when it does not fit", gib(coded))
+            } else {
+                String::new()
+            }
+        );
+        qwen4_fit(&plan, kv, coded, weights, crate::memguard::mem_available(), false, &what).map(|_| ())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         model_cfg: &ModelConfig,
@@ -187,38 +267,17 @@ impl Qwen4Runner {
         let gate_act = ops::GateActivation::from_name(cfg.output_gate())
             .ok_or_else(|| format!("unsupported output_gate_type {:?}", cfg.output_gate()))?;
 
-        let moe_bytes = kernels::moe_workspace_bytes(
-            max_tokens,
-            cfg.num_experts,
-            cfg.num_experts_per_tok,
-            cfg.hidden_size,
-            cfg.moe_intermediate_size,
-        );
-        let gdn_bytes = kernels::gdn_chunk_workspace_bytes_ex(
-            max_tokens + 64 * slots,
-            cfg.linear_num_value_heads,
-            64,
-        );
-        let qsa_idx_bytes =
-            kernels::qsa_indexer_workspace_bytes(max_tokens, slots, state.max_groups);
-        let qsa_attn_bytes = kernels::qsa_attention_workspace_bytes(
-            max_tokens,
-            slots,
-            cfg.num_attention_heads,
-            cfg.num_key_value_heads,
-            cfg.head_dim(),
-            cfg.indexer_budget + cfg.indexer_compress_ratio - 1,
-        );
-        let qsa_bytes = qsa_idx_bytes.max(qsa_attn_bytes);
-        let moe_ws = DeviceBuf::new(moe_bytes.max(256)).map_err(|e| format!("moe ws: {e}"))?;
-        let gdn_ws = DeviceBuf::new(gdn_bytes.max(256)).map_err(|e| format!("gdn ws: {e}"))?;
-        let qsa_ws = DeviceBuf::new(qsa_bytes.max(256)).map_err(|e| format!("qsa ws: {e}"))?;
+        // the same sizes `memplan` and `check_memory` plan with (already `.max(256)`)
+        let (moe_bytes, gdn_bytes, qsa_bytes, _) =
+            crate::memplan::forward_workspaces(&cfg, max_tokens, slots, state.max_groups);
+        let moe_ws = DeviceBuf::new(moe_bytes as usize).map_err(|e| format!("moe ws: {e}"))?;
+        let gdn_ws = DeviceBuf::new(gdn_bytes as usize).map_err(|e| format!("gdn ws: {e}"))?;
+        let qsa_ws = DeviceBuf::new(qsa_bytes as usize).map_err(|e| format!("qsa ws: {e}"))?;
 
         let ngram_row_bytes = store.ngram.as_ref().map(|t| t.row_bytes).unwrap_or(0);
         let pinned_stride = max_tokens * cfg.ngram_heads() * ngram_row_bytes;
-        let n_ple = cfg.ple_layer_ids.len().max(1);
-        let pinned =
-            PinnedBuf::new((pinned_stride * n_ple).max(4096)).map_err(|e| format!("pinned: {e}"))?;
+        let pinned = PinnedBuf::new(crate::memplan::pinned_bytes(&cfg, max_tokens, ngram_row_bytes) as usize)
+            .map_err(|e| format!("pinned: {e}"))?;
 
         stream.sync().map_err(|e| format!("sync: {e}"))?;
 
@@ -226,7 +285,7 @@ impl Qwen4Runner {
             None => Drafter::None,
             Some(_) if !include_mtp => Drafter::None,
             Some(mw) => {
-                let max_rows = max_tokens.clamp(8, 2048);
+                let max_rows = crate::memplan::mtp_rows(max_tokens);
                 let snap_rows = max_rows;
                 Drafter::Mtp(Box::new(crate::mtp::MtpHead::new(
                     *mw,

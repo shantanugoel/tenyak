@@ -401,7 +401,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     // refused when a drafter is chosen.  The engine's own check cannot see a DFlash2 drafter here
     // (it is built with `include_mtp: Some(false)` and enabled below).
     tenyak_engine::row_window::start_check(cfg.drafter.kind != Kind::Off)?;
-    let mut engine = Engine::with_kv_mtp_options(
+    let mut engine = Engine::with_kv_drafter_options(
         &cfg.model_dir,
         cfg.row_budget,
         cfg.slots,
@@ -412,6 +412,11 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         cfg.kv_cache,
         cfg.kv_dtype,
         cfg.drafter.include_mtp,
+        // attached below, once the engine is up: the startup memory check counts it
+        match &cfg.drafter.kind {
+            Kind::Dflash2(dir) => Some(dir.as_path()),
+            _ => None,
+        },
     )?;
     if let Some(patches) = cfg.vision_max_patches {
         engine.enable_vision(patches)?;
