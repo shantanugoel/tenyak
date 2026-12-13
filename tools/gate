@@ -2,8 +2,8 @@
 """The pre-merge gate: correctness, exactness and performance, pass/fail.
 
     tools/gate                 # everything (~40 min); run before merging to main
-    tools/gate fast cpu        # tiny-model suite + CPU checks (~2.5 min)
-    tools/gate unit fast cpu   # the same plus the CPU-only tests; the minimum before calling a change safe
+    tools/gate unit            # CPU-only tests, no lease (seconds after build)
+    tools/gate unit fast cpu   # the same plus the tiny-model suite and CPU checks (~2.5 min); the minimum before calling a change safe
     tools/gate fast --allow-env    # run with TENYAK_* set (recorded; never a baseline)
     tools/gate correct exact   # pick stages: unit fast cpu sanitize correct exact fp8 inkling perf
     tools/gate --update-baseline   # record this build's numbers as the baseline
