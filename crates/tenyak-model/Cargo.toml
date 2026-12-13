@@ -41,9 +41,5 @@ path = "src/bin/ngramcheck.rs"
 name = "tenyak-hold"
 path = "src/bin/tenyak-hold.rs"
 
-[[bin]]
-name = "codedtc"
-path = "src/bin/codedtc.rs"
-
 [lints]
 workspace = true

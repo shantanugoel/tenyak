@@ -475,21 +475,6 @@ int ty_codec_raw_fill(const void *w, int n, int k, int ks, int nblk, void *cw, v
                       const int *ovf_sorted, int count, void *stream);
 int ty_codec_zero_trailers(void *cw, size_t nblocks, void *stream);
 
-/* ---- tenyak_coded_tc.cu ---- (#74 microbench: coded tensor-core GEMM for M > 16, decode-to-scratch and
- * cuBLASLt candidate access; used only by the codedtc tool).  0 = ran, 1 = declined / not handled,
- * < 0 = -cudaError (ty_tcg_lt_run: -cublas status - 1000) */
-int ty_tcg_gemm(const void *a, const void *w, void *c, int m, int n, int k, int variant, void *stream);
-int ty_tcg_gemm_coded(const void *a, const void *cw, const void *rawtab, int base, int ks, int nblk,
-                      int tch, void *c, int m, int n, int k, int variant, void *stream);
-int ty_tcg_unpack(const void *cw, const void *rawtab, int base, int ks, int nblk, int tch, void *w_out,
-                  int n, int k, void *stream);
-int ty_tcg_variants(void);
-int ty_tcg_variant_info(int variant, int *info);
-int ty_tcg_lt_candidates(int m, int n, int k, size_t ws_bytes, int *returned);
-int ty_tcg_lt_run(const void *a, const void *w, void *c, int m, int n, int k, void *ws, size_t ws_bytes,
-                  int idx, void *stream);
-int ty_tcg_lt_describe(int m, int n, int k, size_t ws_bytes, int idx, char *buf, int len);
-
 /* ---- tenyak_vision.cu ---- */
 int ty_vision_layernorm(const void *x, const void *w, const void *b, void *out, int rows, int dim,
                         float eps, void *stream);
