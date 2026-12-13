@@ -1455,6 +1455,17 @@ mod tests {
         // the quantised rows: 512 value bytes + 8 of scales, padded to 16; and 256 + 32 + 8, padded
         assert_eq!(plan(1, 4096, false, KvDtype::Fp8).kv_row, 528);
         assert_eq!(plan(1, 4096, false, KvDtype::Nvfp4).kv_row, 304);
+        // the same state with fp8 KV rows, each value the `state:` line of the
+        // `memplan` binary prints (43.99, 27.58 and 30.32 GiB)
+        for (len, bytes, printed) in [
+            (1_048_576, 47_234_403_424u64, "43.99"),
+            (655_360, 29_618_326_624, "27.58"),
+            (720_896, 32_554_339_424, "30.32"),
+        ] {
+            let got = plan(4, len, false, KvDtype::Fp8).device_bytes() as u64;
+            assert_eq!(got, bytes, "4 slots x {len} tokens, fp8 KV");
+            assert_eq!(format!("{:.2}", got as f64 / (1u64 << 30) as f64), printed, "4 slots x {len} tokens, fp8 KV");
+        }
     }
 
     #[test]
