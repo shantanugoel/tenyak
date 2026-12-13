@@ -260,6 +260,25 @@ differs only by floating-point reduction order:
 So an engine that reproduces the fp32 reference within ~1e-5 is at the noise
 floor; anything above that is a real mismatch.
 
+### The tiny DSpark golden
+
+`tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors` is the reference the
+tiny Inkling-2 checkpoint's DSpark drafter is checked against
+(`crates/tenyak-engine/tests/gpu_inkling2.rs`): the target taps, anchor and
+draft tokens of `tools/oracle/dspark_ref.py`.  It is tracked, so a missing
+fixture fails that test.  Regenerating it needs the Inkling dumper and the oracle
+venv, and another torch build will not match bit for bit: back it up rather than
+rebuild it.
+
+```bash
+refdata/venv-oracle/bin/python -m tools.oracle.inkling2_dump \
+    --model tools/oracle/tiny-inkling2 --mode fp32-w4a4 --device cpu \
+    --seq-len 48 --decode 2 --out <scratch>                  # the golden it reads
+refdata/venv-oracle/bin/python tools/oracle/dspark_ref.py \
+    --model tools/oracle/tiny-inkling2 --golden <scratch> \
+    --out tools/oracle/goldens/tiny-dspark --device cpu
+```
+
 ---
 
 ## 3. Real-checkpoint mode

@@ -8,8 +8,8 @@ Usage::
 
     refdata/venv-oracle/bin/python tools/oracle/dspark_ref.py \
         --model tools/oracle/tiny-inkling2 \
-        --golden tmp/tiny-inkling2-check \
-        --out tmp/tiny-dspark-ref \
+        --golden <inkling2_dump fp32-w4a4 output> \
+        --out tools/oracle/goldens/tiny-dspark \
         --device cpu
 
     ./tools/gpu refdata/venv-oracle/bin/python tools/oracle/dspark_ref.py \
