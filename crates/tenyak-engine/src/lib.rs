@@ -23,6 +23,7 @@ pub mod videoproc;
 pub mod jpeg;
 pub mod profile;
 pub mod rope;
+pub mod row_window;
 pub mod runner;
 pub mod scheduler;
 pub mod spec;
@@ -37,6 +38,7 @@ pub use runner::{DraftVocabPolicy, Inkling2Runner, ModelRunner, Qwen4Runner, Run
 pub use tenyak_cuda::kernels::KvDtype;
 pub use profile::{Profile, Stage};
 pub use rope::RopeTable;
+pub use row_window::ROW_INVARIANT_MAX_T;
 pub use scheduler::{Scheduler, StepReport};
 pub use vision::{Grid, VisionOutput, VisionTower};
 pub use weights::Weights;

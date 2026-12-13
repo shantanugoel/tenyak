@@ -39,7 +39,7 @@ pub struct LookupCfg {
     /// The shortest match (in tokens, at least 4) that proposes a draft.
     pub min: usize,
     /// The longest lookup draft (clamped to the engine's logits rows and the
-    /// verify width: 16 rows in all).
+    /// verify width: `ROW_INVARIANT_MAX_T` = 16 rows in all).
     pub k: usize,
     /// A match this long is used without weighing it against the model's draft.
     pub strong: usize,
@@ -52,7 +52,7 @@ pub struct LookupCfg {
 }
 
 impl LookupCfg {
-    pub const OFF: Self = Self { on: false, min: 6, k: 15, strong: 16, skip_draft: false, full_width: false };
+    pub const OFF: Self = Self { on: false, min: 6, k: crate::ROW_INVARIANT_MAX_T - 1, strong: 16, skip_draft: false, full_width: false };
 
     /// `TENYAK_LOOKUP` (0/1), `TENYAK_LOOKUP_MIN`, `TENYAK_LOOKUP_K`,
     /// `TENYAK_LOOKUP_SKIP_DRAFT`.
@@ -62,7 +62,7 @@ impl LookupCfg {
         Self {
             on: flag("TENYAK_LOOKUP", Self::OFF.on),
             min: num("TENYAK_LOOKUP_MIN", Self::OFF.min).max(NGRAM),
-            k: num("TENYAK_LOOKUP_K", Self::OFF.k).clamp(1, 15),
+            k: num("TENYAK_LOOKUP_K", Self::OFF.k).clamp(1, crate::ROW_INVARIANT_MAX_T - 1),
             strong: Self::OFF.strong,
             skip_draft: flag("TENYAK_LOOKUP_SKIP_DRAFT", false),
             full_width: false,

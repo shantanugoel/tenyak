@@ -470,9 +470,10 @@ impl Scheduler {
             kv_counts: KvCounts::default(),
             lookup_cfg: LookupCfg::from_env(),
         })
-        .map(|mut sc| {
-            sc.set_speculative(default_spec_k());
-            sc
+        .and_then(|mut sc| {
+            // a refused row-crossover knob is an error here, not a panic
+            sc.try_set_speculative(default_spec_k())?;
+            Ok(sc)
         })
     }
 

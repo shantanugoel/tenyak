@@ -374,6 +374,11 @@ pub fn spawn(cfg: EngineConfig, tok: Arc<Tokenizer>) -> Result<WorkerHandle, Str
 
 fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     use tenyak_engine::drafter::Kind;
+    // Before any weights open (#85): a row-crossover knob that breaks `speculative == plain` is
+    // refused when a drafter is chosen.  The engine's own check cannot see a DFlash2 drafter here
+    // (it is built with `include_mtp: Some(false)` and enabled below), nor ignores one that
+    // `--drafter off` turned off while `TENYAK_DFLASH` is exported.
+    tenyak_engine::row_window::start_check(cfg.drafter.kind != Kind::Off)?;
     let mut engine = Engine::with_kv_mtp_options(
         &cfg.model_dir,
         cfg.row_budget,
