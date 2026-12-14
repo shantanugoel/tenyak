@@ -1,0 +1,186 @@
+# The gate's model manifest (issue #94): every checkpoint, fixture, drafter, KV
+# format and prompt set the gate's recipes use, and each daily preset's published
+# floors.  `tools/gate` projects its constants from this file; `tools/test_gate_models.py`
+# validates it (schema, tracked paths, and the report's model x check matrix).
+#
+# Two kinds of table:
+#   [models.<id>]   one per real checkpoint (a weight format is its own entry)
+#   [presets.<id>]  one per daily preset, referring to a model; it owns the floors
+# Shared data ([prompt_sets], [fixtures], [drafters], [tiny], [oracles]) is declared
+# once.  Arrays are iteration order; `model_order` is the report's column order and
+# `perf_order` the order perf measures in (the primary checkpoint first).
+#
+# Values are the published v0.9.0 numbers (docs/releases/v0.9.0.md, method in
+# docs/bench/README.md); #114 re-verifies them.  Nothing here is scheduled from:
+# the floors are the bar later PRs are judged against, not a job list, and a
+# max-context floor is never a matrix row.
+version = 1
+model_order = ["qwen_bf16", "qwen_fp8", "inkling"]
+perf_order = ["qwen_bf16", "inkling", "qwen_fp8"]
+
+# multibench prompt sets: name -> prompt files (the name is the stream count)
+[prompt_sets]
+4x = ["bench/prompts/analyze.ids", "bench/prompts/zh.ids", "refdata/prompts/longdoc.ids", "bench/prompts/write.ids"]
+2x = ["bench/prompts/write.ids", "bench/prompts/code.ids"]
+1x = ["bench/prompts/write.ids"]
+
+# files and directories the recipes share outside a model table
+[fixtures]
+chat_dir = "bench/prompts"
+essay_ids = "refdata/prompts/essay.ids"
+essay_txt = "refdata/prompts/essay.txt"
+longdoc_ids = "refdata/prompts/longdoc.ids"
+prompt_16k = "refdata/prompts/prompt-16k.txt"
+test_image = "refdata/test-image.png"
+
+# drafters: the env that enables each one, and the variants the gate overlays
+[drafters.plain]
+env = { TENYAK_SPEC_K = "0" }
+
+[drafters.mtp]
+env = {}
+
+[drafters.dflash]
+path = "models/dflash2"
+env = { TENYAK_DFLASH = "models/dflash2" }
+# Engine::new skips the MTP head when TENYAK_DFLASH is set, so the two unpaired
+# checks (prefixcheck, forkcheck) run with the head back on.
+with_head = { TENYAK_MTP = "1" }
+fp8_drafter = { TENYAK_DFLASH_FP8 = "1" }
+
+[drafters.dspark]
+env = {}
+
+# tiny fixtures: one family per architecture, shared by every checkpoint of it
+[tiny.qwen]
+paths = { stacked = "tools/oracle/tiny-model-stacked", mtp = "tools/oracle/tiny-model-mtp", per_expert = "tools/oracle/tiny-model" }
+goldens = { bf16 = "tools/oracle/goldens/tiny-bf16", fp32 = "tools/oracle/goldens/tiny-fp32", mtp = "tools/oracle/goldens/tiny-mtp" }
+tokenizer = "refdata/tiny-tokenizer"
+
+[tiny.inkling]
+paths = { default = "tools/oracle/tiny-inkling2" }
+goldens = { dspark = "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors" }
+
+# real-checkpoint oracle directories
+[oracles.qwen]
+forward = "refdata/oracle/real-bf16"
+mtp = "refdata/oracle/real-mtp"
+vision = "refdata/oracle/vision"
+vision_fp32 = "refdata/oracle/vision-fp32"
+image = "refdata/mm/ref"
+video = "refdata/mm/video-ref"
+
+[oracles.inkling]
+dspark = "refdata/oracle/inkling2/dspark-real"
+vision = "refdata/oracle/inkling2/real-mm-fp32-w4a4"
+imageproc = "refdata/imgproc-work/inkling2"
+
+[models.qwen_bf16]
+label = "Qwen4 BF16"
+path = "models/qwen4-35b-a3b"
+arch = "qwen4"
+tiny = "qwen"
+oracles = "qwen"
+prefix = ""
+primary = true
+optional = false
+quantized = false
+stages = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "perf"]
+exact_stage = "exact"
+sets = ["4x", "2x", "1x"]
+prompt_source = "ids"
+drafters = ["plain", "mtp", "dflash"]
+kv_dtypes = ["bf16", "fp8", "nvfp4"]
+kv_stage = "correct"
+kv_spec_set = "2x"
+kv_rows = ["nll", "spec"]
+holder = { gib = 68, tag = "bf16", exact = false }
+
+# the FP8 checkpoint of the same architecture: its own weights, the same tiny
+# fixtures and oracles, and its own stage
+[models.qwen_fp8]
+label = "Qwen4 FP8"
+path = "models/qwen4-35b-a3b-fp8"
+variant_of = "qwen_bf16"
+path_suffix = "-fp8"
+arch = "qwen4"
+tiny = "qwen"
+oracles = "qwen"
+prefix = "fp8_"
+primary = false
+optional = true
+quantized = true
+stages = ["fast", "sanitize", "fp8", "perf"]
+exact_stage = "fp8"
+sets = ["4x", "2x", "1x"]
+prompt_source = "ids"
+drafters = ["plain", "mtp", "dflash"]
+kv_dtypes = ["bf16", "fp8", "nvfp4"]
+kv_rows = []
+holder = { gib = 37, tag = "fp8", exact = true }
+
+[models.inkling]
+label = "Inkling"
+path = "models/inkling-2-mini"
+arch = "inkling2"
+tiny = "inkling"
+oracles = "inkling"
+prefix = "inkling_"
+primary = false
+optional = true
+quantized = false
+stages = ["unit", "fast", "cpu", "sanitize", "inkling", "perf"]
+exact_stage = "inkling"
+sets = ["4x", "1x"]
+# multibench re-tokenizes each saved .ids from its .json source for Inkling
+prompt_source = "json"
+drafters = ["plain", "dspark"]
+kv_dtypes = ["bf16", "fp8"]
+kv_stage = "inkling"
+kv_spec_set = "4x"
+kv_rows = ["nll", "kld", "tail", "spec"]
+# no persistent holder: Inkling never runs held
+holder = { gib = 0, tag = "", exact = false }
+
+[presets.qwen_bf16]
+model = "qwen_bf16"
+slots = 4
+min_mem_available_gib = 8
+max_context_tokens = { bf16 = 327680, fp8 = 655360 }
+decode = ["decode_8k_ms", "decode_64k_ms"]
+prefill = ["prefill_8k_tps", "prefill_64k_tps"]
+multibench = ["multi_4x_plain_tps", "multi_4x_mtp_tps", "multi_4x_dflash_tps",
+              "multi_2x_plain_tps", "multi_2x_mtp_tps", "multi_2x_dflash_tps",
+              "multi_1x_plain_tps", "multi_1x_mtp_tps", "multi_1x_dflash_tps"]
+quality = ["exact.4x", "exact.2x", "exact.1x",
+           "real.forward", "real.mtp", "real.structcheck", "real.logprob",
+           "real.vision", "real.mm_image", "real.mm_video",
+           "kv.fp8.nll", "kv.fp8.spec", "kv.nvfp4.nll", "kv.nvfp4.spec"]
+
+[presets.qwen_fp8]
+model = "qwen_fp8"
+slots = 4
+min_mem_available_gib = 8
+max_context_tokens = { bf16 = 720896, fp8 = 1048576 }
+decode = ["fp8_decode_8k_ms", "fp8_decode_64k_ms"]
+prefill = ["fp8_prefill_8k_tps", "fp8_prefill_64k_tps"]
+multibench = ["fp8_multi_4x_plain_tps", "fp8_multi_4x_mtp_tps", "fp8_multi_4x_dflash_tps",
+              "fp8_multi_2x_plain_tps", "fp8_multi_2x_mtp_tps", "fp8_multi_2x_dflash_tps",
+              "fp8_multi_1x_plain_tps", "fp8_multi_1x_mtp_tps", "fp8_multi_1x_dflash_tps"]
+quality = ["exact.4x", "exact.2x", "exact.1x", "checkpoint.nll", "checkpoint.kld"]
+
+# The loader tests (`checkpoint.storecheck`, `checkpoint.store_cargo`) are matrix
+# rows but not preset quality bars: they check how a checkpoint is stored, not what
+# it decodes.  `real.gpu_oracles` is a bar because it compares DSpark and the vision
+# tower against their oracles.
+[presets.inkling]
+model = "inkling"
+slots = 4
+min_mem_available_gib = 8
+max_context_tokens = { bf16 = 524288, fp8 = 917504 }
+decode = ["inkling_decode_8k_ms", "inkling_decode_64k_ms"]
+prefill = ["inkling_prefill_8k_tps", "inkling_prefill_64k_tps"]
+multibench = ["inkling_multi_4x_plain_tps", "inkling_multi_4x_dspark_tps",
+              "inkling_multi_1x_plain_tps", "inkling_multi_1x_dspark_tps"]
+quality = ["exact.4x", "exact.1x", "real.structcheck", "kv.fp8.nll", "kv.fp8.kld",
+           "kv.fp8.tail", "kv.fp8.spec", "moed.tail", "moed.kld", "real.gpu_oracles"]

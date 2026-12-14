@@ -1,0 +1,870 @@
+#!/usr/bin/env python3
+"""`bench/models.toml`: the gate's model manifest (issue #94).
+
+Stdlib only, and independent of `tools/gate` and of the weight-holder IPC: the
+gate calls `load_models(ROOT)` once at its constants block and projects its
+compatibility names from the result, and `tools/test_gate_models.py` runs
+`validate_tracked()` and the report matrix against the real checkout.
+
+Three groups of entry points:
+
+* `load_models(root)` -- parse and validate; every problem raises `ManifestError`
+  naming the file and the offending key, before any work is done.  No cwd
+  dependency, no ambient override, no fallback default, no filesystem or Git
+  probe.
+* `validate_tracked(root, catalog)` -- every path the manifest references that is
+  not under `models/` or `refdata/` (external by policy) must be in the Git index
+  and on disk; a directory must have tracked descendants, all present.
+* `matrix_rows(catalog)` / `coverage(catalog, checks, metric_rows)` /
+  `matrix_markdown(matrix)` -- the report's `model x check` table.  A row is a
+  logical check with stable ID; a cell is PASS / FAIL / not run / not applicable,
+  computed from the finalized check tuples and perf metric rows only.
+"""
+
+import os
+import re
+import subprocess
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None
+
+MANIFEST = "bench/models.toml"
+VERSION = 1
+# the gate's stages, in run order (tools/gate asserts it has exactly these)
+STAGES = ("unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf")
+KV_DTYPES = ("bf16", "fp8", "nvfp4")
+PROMPT_SOURCES = ("ids", "json")
+KV_ROWS = ("nll", "kld", "tail", "spec")
+# not in the index and not ours: only these prefixes are exempt from validate_tracked
+EXTERNAL = ("models/", "refdata/")
+SECRET_RE = re.compile(r"API_KEY|TOKEN|SECRET", re.I)
+PREFIX_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*_$")
+SET_RE = re.compile(r"^([1-9]\d*)x$")
+# a plain-vs-reference row only proves identity when the gate compared the tokens
+REF_PROOF = ("identical tokens",)
+
+PASS, FAIL, NOT_RUN, NA = "PASS", "FAIL", "not run", "not applicable"
+
+_TOP = {"version", "model_order", "perf_order", "prompt_sets", "fixtures", "drafters", "tiny", "oracles",
+        "models", "presets"}
+_MODEL_KEYS = {"label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
+               "stages", "exact_stage", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows",
+               "kv_stage", "kv_spec_set", "holder", "variant_of", "path_suffix"}
+_MODEL_REQUIRED = ("label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
+                   "stages", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows", "holder")
+_PRESET_KEYS = {"model", "slots", "min_mem_available_gib", "max_context_tokens", "decode", "prefill",
+                "multibench", "quality"}
+_DRAFTER_KEYS = {"path", "env", "with_head", "fp8_drafter"}
+_TINY_KEYS = {"paths", "goldens", "tokenizer"}
+
+
+class ManifestError(Exception):
+    """`bench/models.toml` is missing, unreadable or does not validate."""
+
+
+def _err(key, problem):
+    raise ManifestError(f"{MANIFEST}: {key}: {problem}")
+
+
+# ---- parsing -------------------------------------------------------------
+def load_models(root):
+    """Parse and validate `<root>/bench/models.toml`; return the normalized catalog."""
+    if tomllib is None:
+        raise ManifestError(f"{MANIFEST}: Python 3.11+ is required (tomllib is missing from this interpreter)")
+    path = os.path.join(root, MANIFEST)
+    try:
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+    except FileNotFoundError:
+        raise ManifestError(f"{MANIFEST}: not found under {root}") from None
+    except OSError as x:
+        raise ManifestError(f"{MANIFEST}: cannot read {path}: {x.strerror or x}") from None
+    except tomllib.TOMLDecodeError as x:
+        raise ManifestError(f"{MANIFEST}: not valid TOML: {x}") from None
+    return _validate(raw)
+
+
+def _table(value, key, what="a table"):
+    if not isinstance(value, dict):
+        _err(key, f"must be {what}, not {type(value).__name__}")
+    return value
+
+
+def _str(value, key):
+    if not isinstance(value, str) or not value:
+        _err(key, f"must be a non-empty string, not {value!r}")
+    return value
+
+
+def _int(value, key):
+    if not isinstance(value, int) or isinstance(value, bool):
+        _err(key, f"must be an integer, not {value!r}")
+    return value
+
+
+def _bool(value, key):
+    if not isinstance(value, bool):
+        _err(key, f"must be true or false, not {value!r}")
+    return value
+
+
+def _strlist(value, key, unique=True, nonempty=True):
+    if not isinstance(value, list) or (nonempty and not value):
+        _err(key, "must be a non-empty array of strings" if nonempty else "must be an array of strings")
+    for i, v in enumerate(value):
+        _str(v, f"{key}[{i}]")
+    if unique and len(set(value)) != len(value):
+        _err(key, f"repeats an entry: {value}")
+    return list(value)
+
+
+def _relpath(value, key):
+    """A relative path without traversal; worktree symlinks are fine (nothing is resolved)."""
+    _str(value, key)
+    if value.startswith("/") or "\\" in value or value != value.strip():
+        _err(key, f"must be a relative path, not {value!r}")
+    parts = value.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        _err(key, f"must not contain empty, '.' or '..' components: {value!r}")
+    return value
+
+
+def _known(mapping, key, allowed):
+    for k in mapping:
+        if k not in allowed:
+            _err(f"{key}.{k}" if key else k, f"unknown key (expected one of {', '.join(sorted(allowed))})")
+
+
+def _validate(raw):
+    _known(raw, "", _TOP)
+    if _int(raw.get("version"), "version") != VERSION:
+        _err("version", f"must be {VERSION}")
+    order = _strlist(raw.get("model_order"), "model_order")
+    perf_order = _strlist(raw.get("perf_order"), "perf_order")
+    if sorted(order) != sorted(perf_order):
+        _err("perf_order", f"must be a permutation of model_order {order}, not {perf_order}")
+
+    prompt_sets = _table(raw.get("prompt_sets"), "prompt_sets")
+    for name, files in prompt_sets.items():
+        m = SET_RE.match(name)
+        if not m:
+            _err(f"prompt_sets.{name}", "a set name is its stream count followed by 'x' (4x, 2x, 1x)")
+        files = _strlist(files, f"prompt_sets.{name}")
+        if len(files) != int(m.group(1)):
+            _err(f"prompt_sets.{name}", f"is named for {m.group(1)} streams but lists {len(files)} prompt files")
+        for i, p in enumerate(files):
+            _relpath(p, f"prompt_sets.{name}[{i}]")
+
+    fixtures = _table(raw.get("fixtures"), "fixtures")
+    for k, v in fixtures.items():
+        _relpath(v, f"fixtures.{k}")
+
+    drafters = _table(raw.get("drafters"), "drafters")
+    for name, d in drafters.items():
+        key = f"drafters.{name}"
+        _table(d, key)
+        _known(d, key, _DRAFTER_KEYS)
+        for field in ("env", "with_head", "fp8_drafter"):
+            if field in d:
+                _table(d[field], f"{key}.{field}", "a table of string values")
+                for k, v in d[field].items():
+                    if not k.startswith("TENYAK_"):
+                        _err(f"{key}.{field}.{k}", "a drafter override must be a TENYAK_* engine variable")
+                    if SECRET_RE.search(k):
+                        _err(f"{key}.{field}.{k}", "a secret-named variable cannot be a drafter override")
+                    _str(v, f"{key}.{field}.{k}")
+        if "path" in d:
+            _relpath(d["path"], f"{key}.path")
+            if d.get("env", {}).get("TENYAK_DFLASH") not in (None, d["path"]):
+                _err(f"{key}.path", f"must be the path TENYAK_DFLASH enables ({d['env']['TENYAK_DFLASH']})")
+
+    tiny = _table(raw.get("tiny"), "tiny")
+    for name, t in tiny.items():
+        key = f"tiny.{name}"
+        _table(t, key)
+        _known(t, key, _TINY_KEYS)
+        for field in ("paths", "goldens"):
+            _table(t.get(field), f"{key}.{field}")
+            if not t[field]:
+                _err(f"{key}.{field}", "must not be empty")
+            for k, v in t[field].items():
+                _relpath(v, f"{key}.{field}.{k}")
+        if "tokenizer" in t:
+            _relpath(t["tokenizer"], f"{key}.tokenizer")
+
+    oracles = _table(raw.get("oracles"), "oracles")
+    for name, o in oracles.items():
+        _table(o, f"oracles.{name}")
+        for k, v in o.items():
+            _relpath(v, f"oracles.{name}.{k}")
+
+    models = _table(raw.get("models"), "models")
+    for mid in order:
+        if mid not in models:
+            _err(f"model_order", f"names {mid}, which has no [models.{mid}] table")
+    for mid in models:
+        if mid not in order:
+            _err(f"models.{mid}", f"is not in model_order {order}")
+    catalog = {"version": VERSION, "model_order": list(order), "perf_order": list(perf_order),
+               "prompt_sets": {k: list(v) for k, v in prompt_sets.items()},
+               "fixtures": dict(fixtures), "drafters": {k: dict(v) for k, v in drafters.items()},
+               "tiny": {k: dict(v) for k, v in tiny.items()}, "oracles": {k: dict(v) for k, v in oracles.items()},
+               "models": {}, "presets": {}}
+    for mid in order:
+        catalog["models"][mid] = _model(mid, models[mid], catalog)
+
+    _cross(catalog)
+    ids = {r["id"] for r in matrix_rows(catalog)}
+    presets = _table(raw.get("presets"), "presets")
+    for pid, p in presets.items():
+        catalog["presets"][pid] = _preset(pid, p, catalog, ids)
+    if sorted(catalog["presets"]) != sorted(order):
+        _err("presets", f"every model needs exactly one preset: {sorted(order)} vs {sorted(catalog['presets'])}")
+    seen = {}
+    for mid in order:
+        for k in speed_keys(catalog, mid) + boot_keys(catalog, mid):
+            if k in seen:
+                _err(f"models.{mid}", f"metric {k} is already owned by {seen[k]}")
+            seen[k] = mid
+    return catalog
+
+
+def _model(mid, m, catalog):
+    key = f"models.{mid}"
+    _table(m, key)
+    _known(m, key, _MODEL_KEYS)
+    for f in _MODEL_REQUIRED:
+        if f not in m:
+            _err(f"{key}.{f}", "is required")
+    out = {"label": _str(m["label"], f"{key}.label"),
+           "path": _relpath(m["path"], f"{key}.path"),
+           "arch": _str(m["arch"], f"{key}.arch"),
+           "prefix": _str(m["prefix"], f"{key}.prefix") if m["prefix"] != "" else "",
+           "primary": _bool(m["primary"], f"{key}.primary"),
+           "optional": _bool(m["optional"], f"{key}.optional"),
+           "quantized": _bool(m["quantized"], f"{key}.quantized"),
+           "prompt_source": _str(m["prompt_source"], f"{key}.prompt_source"),
+           "kv_rows": _strlist(m["kv_rows"], f"{key}.kv_rows", nonempty=False)}
+    if out["prefix"] and not PREFIX_RE.match(out["prefix"]):
+        _err(f"{key}.prefix", f"must be lower-case words joined by '_' and end with '_', not {out['prefix']!r}")
+    if out["prompt_source"] not in PROMPT_SOURCES:
+        _err(f"{key}.prompt_source", f"must be one of {', '.join(PROMPT_SOURCES)}")
+    for f, table in (("tiny", "tiny"), ("oracles", "oracles")):
+        if m[f] not in catalog[table]:
+            _err(f"{key}.{f}", f"{m[f]!r} has no [{table}.{m[f]}] table")
+        out[f] = m[f]
+    stages = _strlist(m["stages"], f"{key}.stages")
+    for s in stages:
+        if s not in STAGES:
+            _err(f"{key}.stages", f"unknown stage {s!r} (stages are {' '.join(STAGES)})")
+    if stages != [s for s in STAGES if s in stages]:
+        _err(f"{key}.stages", f"must be declared in stage order ({' '.join(STAGES)})")
+    out["stages"] = stages
+    if "exact_stage" in m:
+        out["exact_stage"] = _str(m["exact_stage"], f"{key}.exact_stage")
+        if out["exact_stage"] not in stages:
+            _err(f"{key}.exact_stage", f"{out['exact_stage']!r} is not one of this model's stages {stages}")
+    elif out["optional"]:
+        _err(f"{key}.exact_stage", "an optional checkpoint needs the stage its exactness recipe runs in")
+    sets = _strlist(m["sets"], f"{key}.sets")
+    for s in sets:
+        if s not in catalog["prompt_sets"]:
+            _err(f"{key}.sets", f"{s!r} has no [prompt_sets.{s}] entry")
+    counts = [int(SET_RE.match(s).group(1)) for s in sets]
+    if counts != sorted(counts, reverse=True):
+        _err(f"{key}.sets", f"must run from the most streams to the fewest, not {sets}")
+    out["sets"] = sets
+    drafters = _strlist(m["drafters"], f"{key}.drafters")
+    if drafters[0] != "plain":
+        _err(f"{key}.drafters", f"must start with plain (the reference every drafter is compared with), not {drafters}")
+    for d in drafters:
+        if d not in catalog["drafters"]:
+            _err(f"{key}.drafters", f"{d!r} has no [drafters.{d}] table")
+    out["drafters"] = drafters
+    kvs = _strlist(m["kv_dtypes"], f"{key}.kv_dtypes")
+    if kvs[0] != "bf16":
+        _err(f"{key}.kv_dtypes", f"must start with bf16, not {kvs}")
+    for dt in kvs:
+        if dt not in KV_DTYPES:
+            _err(f"{key}.kv_dtypes", f"unsupported KV dtype {dt!r} (known: {', '.join(KV_DTYPES)})")
+    out["kv_dtypes"] = kvs
+    for r in out["kv_rows"]:
+        if r not in KV_ROWS:
+            _err(f"{key}.kv_rows", f"unknown KV row {r!r} (known: {', '.join(KV_ROWS)})")
+    if out["kv_rows"]:
+        if "kv_stage" not in m:
+            _err(f"{key}.kv_stage", "is required when kv_rows is not empty")
+        out["kv_stage"] = _str(m["kv_stage"], f"{key}.kv_stage")
+        if out["kv_stage"] not in stages:
+            _err(f"{key}.kv_stage", f"{out['kv_stage']!r} is not one of this model's stages {stages}")
+        if "spec" in out["kv_rows"]:
+            if "kv_spec_set" not in m:
+                _err(f"{key}.kv_spec_set", "is required when kv_rows contains spec")
+            out["kv_spec_set"] = _str(m["kv_spec_set"], f"{key}.kv_spec_set")
+            if out["kv_spec_set"] not in sets:
+                _err(f"{key}.kv_spec_set", f"{out['kv_spec_set']!r} is not one of this model's sets {sets}")
+    elif "kv_stage" in m or "kv_spec_set" in m:
+        _err(key, "kv_stage / kv_spec_set need kv_rows")
+    holder = _table(m["holder"], f"{key}.holder")
+    _known(holder, f"{key}.holder", {"gib", "tag", "exact"})
+    gib = _int(holder.get("gib"), f"{key}.holder.gib")
+    if gib < 0:
+        _err(f"{key}.holder.gib", f"must not be negative, not {gib}")
+    tag = holder.get("tag", "")
+    if gib and not tag:
+        _err(f"{key}.holder.tag", "a checkpoint with a holder size needs a tag")
+    if not gib and tag:
+        _err(f"{key}.holder.tag", "a zero-size holder takes no tag")
+    if tag:
+        _str(tag, f"{key}.holder.tag")
+    out["holder"] = {"gib": gib, "tag": tag, "exact": _bool(holder.get("exact"), f"{key}.holder.exact")}
+    if "variant_of" in m or "path_suffix" in m:
+        if "variant_of" not in m or "path_suffix" not in m:
+            _err(key, "variant_of and path_suffix go together")
+        out["variant_of"] = _str(m["variant_of"], f"{key}.variant_of")
+        out["path_suffix"] = _str(m["path_suffix"], f"{key}.path_suffix")
+    return out
+
+
+def _cross(catalog):
+    """Checks that need every model parsed."""
+    models, order = catalog["models"], catalog["model_order"]
+    primary = [mid for mid in order if models[mid]["primary"]]
+    if len(primary) != 1:
+        _err("models", f"exactly one model must be primary, not {primary or 'none'}")
+    p = primary[0]
+    if order[0] != p:
+        _err("model_order", f"the primary checkpoint {p} comes first, not {order[0]}")
+    if catalog["perf_order"][0] != p:
+        _err("perf_order", f"the primary checkpoint {p} is measured first, not {catalog['perf_order'][0]}")
+    if models[p]["optional"]:
+        _err(f"models.{p}.optional", "the primary checkpoint cannot be optional")
+    if models[p]["prefix"]:
+        _err(f"models.{p}.prefix", f"the primary checkpoint's metrics are unprefixed, not {models[p]['prefix']!r}")
+    if not [dt for dt in models[p]["kv_dtypes"] if dt != "bf16"]:
+        _err(f"models.{p}.kv_dtypes", "the primary checkpoint needs at least one quantised KV format "
+             "(the tiny and real KV rows run over them)")
+    prefixes, tags, exact_stages = {}, {}, {}
+    for mid in order:
+        m = models[mid]
+        key = f"models.{mid}"
+        if mid != p and not m["prefix"]:
+            _err(f"{key}.prefix", "only the primary checkpoint may have an empty metric prefix")
+        if m["quantized"] and not m["prefix"]:
+            _err(f"{key}.quantized", "a weight-quantised checkpoint needs its own metric prefix")
+        if m["prefix"] in prefixes:
+            _err(f"{key}.prefix", f"{m['prefix']!r} is already used by {prefixes[m['prefix']]}")
+        prefixes[m["prefix"]] = mid
+        if m["optional"]:
+            if m["exact_stage"] in exact_stages:
+                _err(f"{key}.exact_stage", f"stage {m['exact_stage']!r} is already the optional stage of "
+                     f"{exact_stages[m['exact_stage']]}")
+            exact_stages[m["exact_stage"]] = mid
+        if m["holder"]["gib"]:
+            if m["holder"]["tag"] in tags:
+                _err(f"{key}.holder.tag", f"{m['holder']['tag']!r} is already used by {tags[m['holder']['tag']]}")
+            tags[m["holder"]["tag"]] = mid
+        if "variant_of" in m:
+            base = m["variant_of"]
+            if base not in models:
+                _err(f"{key}.variant_of", f"{base!r} has no [models.{base}] table")
+            if base == mid:
+                _err(f"{key}.variant_of", "a model cannot be a variant of itself")
+            b = models[base]
+            if "variant_of" in b:
+                _err(f"{key}.variant_of", f"{base} is itself a variant")
+            if m["path"] != b["path"] + m["path_suffix"]:
+                _err(f"{key}.path", f"must be {b['path']}{m['path_suffix']} (variant_of {base}), not {m['path']}")
+            for f in ("arch", "tiny", "oracles"):
+                if m[f] != b[f]:
+                    _err(f"{key}.{f}", f"a variant of {base} shares its {f} ({b[f]!r}), not {m[f]!r}")
+
+
+def _preset(pid, p, catalog, ids):
+    key = f"presets.{pid}"
+    _table(p, key)
+    _known(p, key, _PRESET_KEYS)
+    for f in _PRESET_KEYS:
+        if f not in p:
+            _err(f"{key}.{f}", "is required")
+    mid = _str(p["model"], f"{key}.model")
+    if mid not in catalog["models"]:
+        _err(f"{key}.model", f"{mid!r} has no [models.{mid}] table")
+    m = catalog["models"][mid]
+    slots = _int(p["slots"], f"{key}.slots")
+    if slots != 4:
+        _err(f"{key}.slots", f"the published maxima are four-slot, not {slots}")
+    floor = _int(p["min_mem_available_gib"], f"{key}.min_mem_available_gib")
+    if floor < 8:
+        _err(f"{key}.min_mem_available_gib", f"the published floor is 8 GiB of measured MemAvailable, not {floor}")
+    ctx = _table(p["max_context_tokens"], f"{key}.max_context_tokens")
+    for dt, n in ctx.items():
+        if dt not in m["kv_dtypes"]:
+            _err(f"{key}.max_context_tokens.{dt}", f"{dt} is not a KV dtype of {mid} ({m['kv_dtypes']})")
+        if _int(n, f"{key}.max_context_tokens.{dt}") <= 0:
+            _err(f"{key}.max_context_tokens.{dt}", f"must be a positive token count, not {n}")
+    for dt in ("bf16", "fp8"):
+        if dt not in ctx:
+            _err(f"{key}.max_context_tokens", f"the published {dt} KV maximum is required")
+    out = {"model": mid, "slots": slots, "min_mem_available_gib": floor,
+           "max_context_tokens": {k: int(v) for k, v in ctx.items()}}
+    pre = m["prefix"]
+    for field, want in (("decode", [f"{pre}decode_8k_ms", f"{pre}decode_64k_ms"]),
+                        ("prefill", [f"{pre}prefill_8k_tps", f"{pre}prefill_64k_tps"]),
+                        ("multibench", [f"{pre}multi_{s}_{d}_tps" for s in m["sets"] for d in m["drafters"]])):
+        got = _strlist(p[field], f"{key}.{field}")
+        if got != want:
+            _err(f"{key}.{field}", f"must be exactly {want}, not {got}")
+        out[field] = got
+    quality = _strlist(p["quality"], f"{key}.quality")
+    for q in quality:
+        if q not in ids:
+            _err(f"{key}.quality", f"{q!r} is not a model x check matrix ID")
+    out["quality"] = quality
+    return out
+
+
+# ---- derived keys --------------------------------------------------------
+def speed_keys(catalog, mid):
+    """The preset's declared speed metrics for `mid` (decode, prefill, multibench)."""
+    p = catalog["presets"][mid]
+    return list(p["decode"]) + list(p["prefill"]) + list(p["multibench"])
+
+
+def boot_keys(catalog, mid):
+    """The three boot metrics perf measures for `mid` (not declared by the preset)."""
+    pre = catalog["models"][mid]["prefix"]
+    return [f"{pre}cold_first_s", f"{pre}cold_resident_s", f"{pre}warm_first_s"]
+
+
+def quantized_dtypes(catalog):
+    """Every quantised KV format any model publishes, in the canonical order."""
+    have = {dt for mid in catalog["model_order"] for dt in catalog["models"][mid]["kv_dtypes"]}
+    return [dt for dt in KV_DTYPES if dt in have and dt != "bf16"]
+
+
+def set_names(catalog):
+    """Every prompt set a model uses, from the most streams to the fewest."""
+    have = {s for mid in catalog["model_order"] for s in catalog["models"][mid]["sets"]}
+    return sorted(have, key=lambda s: -int(SET_RE.match(s).group(1)))
+
+
+def required_paths(catalog):
+    """Every path the manifest references, sorted."""
+    out = []
+    for mid in catalog["model_order"]:
+        m = catalog["models"][mid]
+        out.append(m["path"])
+        if m["prompt_source"] == "json":  # re-tokenized from the saved .json source
+            for s in m["sets"]:
+                out += [p.removesuffix(".ids") + ".json" for p in catalog["prompt_sets"][s]]
+    for d in catalog["drafters"].values():
+        if "path" in d:
+            out.append(d["path"])
+    for files in catalog["prompt_sets"].values():
+        out += files
+    out += list(catalog["fixtures"].values())
+    for t in catalog["tiny"].values():
+        out += list(t["paths"].values()) + list(t["goldens"].values())
+        if t.get("tokenizer"):
+            out.append(t["tokenizer"])
+    for o in catalog["oracles"].values():
+        out += list(o.values())
+    return sorted(set(out))
+
+
+def git_index(root):
+    """Every path in `root`'s Git index."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
+    out = subprocess.run(["git", "-C", root, "ls-files", "-z"], check=True, capture_output=True, env=env).stdout
+    return {p.decode() for p in out.split(b"\0") if p}
+
+
+def validate_tracked(root, catalog, index=None):
+    """Every referenced path outside `models/` and `refdata/` must be in the index and on
+    disk.  A directory needs tracked descendants under its own slash boundary, all present.
+    `index` overrides the Git index (tests).  Raises `ManifestError` listing every problem."""
+    tracked = git_index(root) if index is None else set(index)
+    problems = []
+    if MANIFEST not in tracked:
+        problems.append(f"{MANIFEST}: not in the Git index")
+    for path in [MANIFEST] + required_paths(catalog):
+        if path.startswith(EXTERNAL):
+            continue  # weights and third-party reference data: external by policy
+        full = os.path.join(root, path)
+        if path in tracked:
+            if not os.path.isfile(full):
+                problems.append(f"{path}: in the Git index but not a file on disk")
+            continue
+        kids = sorted(p for p in tracked if p.startswith(path + "/"))
+        if not kids:
+            problems.append(f"{path}: not in the Git index (no tracked file or directory by that name)")
+            continue
+        if not os.path.isdir(full):
+            problems.append(f"{path}: tracked files live under it but it is not a directory on disk")
+        for p in kids:
+            if not os.path.isfile(os.path.join(root, p)):
+                problems.append(f"{p}: in the Git index but not a file on disk (under {path})")
+    if problems:
+        raise ManifestError(f"{MANIFEST}: referenced paths are not all tracked and present:\n  "
+                            + "\n  ".join(problems))
+
+
+# ---- the model x check matrix -------------------------------------------
+def _c(stage, name):
+    return ("check", stage, name)
+
+
+def _ref(stage, name):
+    """A plain-vs-saved-reference comparison: only `identical tokens` proves identity."""
+    return ("ref", stage, name)
+
+
+def _fo(stage, name):
+    """A label the gate only emits when that row fails (it cannot be required for PASS)."""
+    return ("fail_only", stage, name)
+
+
+def _m(key):
+    return ("metric", key)
+
+
+def _scope(need, key, mid, model):
+    """(evidence key, why this model is structurally excluded)."""
+    if "arch" in need and model["arch"] != need["arch"]:
+        return None, f"the {need['arch']} architecture only"
+    if "model" in need and mid != need["model"]:
+        return None, f"the {need['model']} checkpoint only"
+    if "kv" in need and need["kv"] not in model["kv_dtypes"]:
+        return None, f"{need['kv']} KV is not a published format of this checkpoint"
+    if "drafter" in need and need["drafter"] not in model["drafters"]:
+        return None, f"{need['drafter']} is not a drafter of this checkpoint"
+    if "quantized" in need and model["quantized"] != need["quantized"]:
+        return None, ("a weight-quantised checkpoint only" if need["quantized"]
+                      else "an unquantised checkpoint only")
+    return {"all": "*", "tiny": model["tiny"], "arch": model["arch"], "model": mid,
+            "kv": need.get("kv"), "drafter": need.get("drafter"), "set": need.get("set")}[key], None
+
+
+def matrix_rows(catalog):
+    """The ordered logical checks, each with the evidence every model is expected to
+    produce: `{"id", "label", "cells": {model_id: {"evidence": [...], "na": reason|None}}}`.
+
+    Applicability comes from the manifest alone -- never from a stage that was not
+    selected, a checkpoint that is absent, a set that was not run or a result."""
+    models, order = catalog["models"], catalog["model_order"]
+    qdts, sets = quantized_dtypes(catalog), set_names(catalog)
+    rows = []
+
+    def add(rid, label, cells, key="all"):
+        rows.append({"id": rid, "label": label, "cells": cells, "_key": key})
+
+    def scoped(need=None, key="all", ev=None):
+        out = {}
+        for mid in order:
+            k, why = _scope(need or {}, key, mid, models[mid])
+            out[mid] = {"evidence": [] if why else list((ev or {}).get(k, [])), "na": why}
+        return out
+
+    # ---- fast: the tiny fixture families (one run per family, not per checkpoint)
+    add("fast.tiny_stage", "fast · tiny stage/batch checks",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "stagecheck"), _c("fast", "batchcheck")]}), key="tiny")
+    add("fast.tiny_forward", "fast · tiny forwardcheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "forwardcheck tiny"), _c("fast", "forwardcheck tiny, coded"),
+                                        _c("fast", "forwardcheck tiny per-expert")]}), key="tiny")
+    add("fast.tiny_decode", "fast · tiny decodecheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "decodecheck"), _c("fast", "decodecheck coded")]}), key="tiny")
+    add("fast.tiny_mtp", "fast · tiny mtpcheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "mtpcheck tiny")]}), key="tiny")
+    add("fast.tiny_sched", "fast · tiny schedcheck (incl. invariants)",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "schedcheck tiny"), _c("fast", "schedcheck tiny MTP"),
+                                        _c("fast", "schedcheck tiny invariants")]}), key="tiny")
+    add("fast.tiny_prefix", "fast · tiny prefixcheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny"), _c("fast", "prefixcheck tiny pooled KV")]}),
+        key="tiny")
+    add("fast.tiny_prefix_faults", "fast · tiny prefixcheck --faults",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny faults")],
+                               "inkling": [_c("fast", "prefixcheck tiny Inkling faults")]}), key="tiny")
+    add("fast.tiny_fork", "fast · tiny forkcheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "forkcheck tiny"), _c("fast", "forkcheck tiny pooled KV")]}),
+        key="tiny")
+    add("fast.tiny_pool", "fast · tiny kvpoolcheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "kvpoolcheck tiny")]}), key="tiny")
+    add("fast.tiny_logprob", "fast · tiny logprobcheck",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "logprobcheck tiny")]}), key="tiny")
+    add("fast.tiny_serve", "fast · tiny serve_e2e",
+        scoped(key="tiny", ev={"qwen": [_c("fast", "serve_e2e tiny")]}), key="tiny")
+    # no tiny row exists for these yet (#95): an applicable check with no evidence is a gap
+    for rid, label in (("fast.tiny_graph", "fast · tiny graphcheck"),
+                       ("fast.tiny_rowinv", "fast · tiny rowinv"),
+                       ("fast.tiny_detcheck", "fast · tiny detcheck")):
+        add(rid, label, scoped(key="tiny"), key="tiny")
+    for dt in qdts:
+        add(f"fast.tiny_kv.{dt}", f"fast · tiny {dt} KV (sched/prefix/fork/pool)",
+            scoped(need={"kv": dt}, key="tiny",
+                   ev={"qwen": [_c("fast", f"schedcheck tiny MTP, {dt} KV"),
+                                _c("fast", f"prefixcheck tiny pooled, {dt} KV"),
+                                _c("fast", f"forkcheck tiny, {dt} KV"),
+                                _c("fast", f"kvpoolcheck tiny, {dt} KV")]}), key="tiny")
+    add("fast.qsa_selects", "fast · QSA select/scorer kernels",
+        scoped(need={"arch": "qwen4"}, key="arch", ev={"qwen4": [_c("fast", "qsaselcheck")]}), key="arch")
+    add("fast.inkling_kernels", "fast · Inkling loop-state / decode-expert kernels",
+        scoped(need={"arch": "inkling2"}, key="arch",
+               ev={"inkling2": [_c("fast", "inkattncheck"), _c("fast", "inkmoedcheck")]}), key="arch")
+    add("fast.tiny_gpu_cargo", "fast · tiny GPU tests (cargo)",
+        scoped(key="tiny", ev={"inkling": [_c("fast", "inkling GPU tests (engine)"),
+                                           _c("fast", "inkling GPU tests (cuda)")]}), key="tiny")
+    add("fast.prefix_fingerprint", "fast · prefix fingerprint goldens (combined)",
+        scoped(ev={"*": [_c("fast", "prefix fingerprint goldens")]}))
+
+    # ---- sanitize: the same tiny checks under compute-sanitizer
+    add("sanitize.memcheck_stage", "sanitize · memcheck tiny stage/batch checks",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck stagecheck"), _c("sanitize", "memcheck batchcheck")]}),
+        key="tiny")
+    add("sanitize.memcheck_forward", "sanitize · memcheck tiny forwardcheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forwardcheck tiny"),
+                                        _c("sanitize", "memcheck forwardcheck tiny, coded")]}), key="tiny")
+    add("sanitize.memcheck_decode", "sanitize · memcheck tiny decodecheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck decodecheck"),
+                                        _c("sanitize", "memcheck decodecheck coded")]}), key="tiny")
+    add("sanitize.memcheck_mtp", "sanitize · memcheck tiny mtpcheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck mtpcheck tiny")]}), key="tiny")
+    add("sanitize.memcheck_sched", "sanitize · memcheck tiny schedcheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck schedcheck tiny MTP")]}), key="tiny")
+    add("sanitize.memcheck_fork", "sanitize · memcheck tiny forkcheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forkcheck tiny")]}), key="tiny")
+    add("sanitize.memcheck_logprob", "sanitize · memcheck tiny logprobcheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck logprobcheck tiny")]}), key="tiny")
+    for dt in qdts:
+        add(f"sanitize.memcheck_prefix.{dt}", f"sanitize · memcheck tiny prefixcheck, {dt} KV",
+            scoped(need={"kv": dt}, key="tiny",
+                   ev={"qwen": [_c("sanitize", f"memcheck prefixcheck tiny pooled, {dt} KV")]}), key="tiny")
+    add("sanitize.racecheck_stage", "sanitize · racecheck tiny stage checks",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck stagecheck")]}), key="tiny")
+    add("sanitize.racecheck_forward", "sanitize · racecheck tiny forwardcheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck forwardcheck tiny")]}), key="tiny")
+    add("sanitize.racecheck_decode", "sanitize · racecheck tiny decodecheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck decodecheck")]}), key="tiny")
+    add("sanitize.racecheck_mtp", "sanitize · racecheck tiny mtpcheck",
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck mtpcheck tiny")]}), key="tiny")
+    add("sanitize.memcheck_qsa", "sanitize · memcheck QSA selects",
+        scoped(need={"arch": "qwen4"}, key="arch", ev={"qwen4": [_c("sanitize", "memcheck qsaselcheck")]}),
+        key="arch")
+    add("sanitize.racecheck_qsa", "sanitize · racecheck QSA selects",
+        scoped(need={"arch": "qwen4"}, key="arch", ev={"qwen4": [_c("sanitize", "racecheck qsaselcheck")]}),
+        key="arch")
+    add("sanitize.memcheck_inkling_kernels", "sanitize · memcheck Inkling kernels",
+        scoped(need={"arch": "inkling2"}, key="arch",
+               ev={"inkling2": [_c("sanitize", "memcheck inkattncheck"), _c("sanitize", "memcheck inkmoedcheck")]}),
+        key="arch")
+    add("sanitize.racecheck_inkling_kernels", "sanitize · racecheck Inkling kernels",
+        scoped(need={"arch": "inkling2"}, key="arch",
+               ev={"inkling2": [_c("sanitize", "racecheck inkattncheck"), _c("sanitize", "racecheck inkmoedcheck")]}),
+        key="arch")
+
+    # ---- cpu: the real checkpoints' tokenizer / processor (the primary only)
+    add("cpu.grammar", "cpu · grammarcheck",
+        scoped(key="model", ev={"qwen_bf16": [_c("cpu", "grammarcheck")],
+                                "inkling": [_c("cpu", "grammarcheck inkling")]}))
+    add("cpu.videoproc", "cpu · videoproccheck", scoped(key="model", ev={"qwen_bf16": [_c("cpu", "videoproccheck")]}))
+
+    # ---- real checkpoints
+    real = {
+        "real.forward": ("real · forwardcheck", ["forwardcheck"]),
+        "real.mtp": ("real · mtpcheck", ["mtpcheck"]),
+        "real.graph": ("real · graphcheck", ["graphcheck", "graphcheck head off"]),
+        "real.serve": ("real · servecheck", ["servecheck"]),
+        "real.moe_tile": ("real · moecheck (narrow MoE tile)",
+                          ["moecheck T=32 (narrow MoE tile)", "moecheck T=128 (narrow MoE tile)"]),
+        "real.detcheck": ("real · detcheck (narrow MoE tile)", ["detcheck T=200 (narrow MoE tile)"]),
+        "real.rowinv": ("real · rowinv (Qwen: T=8 rows only)", ["qsa select exact (rowinv, 16.6k prefix)"]),
+        "real.spec_sched": ("real · schedcheck --spec-only",
+                            ["schedcheck spec MTP", "schedcheck spec DFlash2", "schedcheck spec DFlash2 FP8 drafter"]),
+        "real.structcheck": ("real · structcheck", ["structcheck MTP", "structcheck DFlash2"]),
+        "real.logprob": ("real · logprobcheck", ["logprobcheck MTP", "logprobcheck DFlash2"]),
+        "real.prefix": ("real · prefixcheck", ["prefixcheck"]),
+        "real.fork": ("real · forkcheck", ["forkcheck"]),
+        "real.kvpool": ("real · kvpoolcheck", ["kvpoolcheck"]),
+        "real.vision": ("real · visioncheck", ["visioncheck", "visionfwd"]),
+        "real.mm_image": ("real · mmcheck image vs HF", ["mmcheck vs HF", "mmcheck logit drift"]),
+        "real.mm_video": ("real · mmcheck video vs HF", ["mmcheck video rotary rows", "mmcheck video logit drift"]),
+        "real.mm_spec": ("real · mmcheck --spec (image and video)",
+                         ["mmcheck --spec MTP", "mmcheck --spec DFlash2",
+                          "mmcheck video --spec MTP", "mmcheck video --spec DFlash2"]),
+    }
+    for rid, (label, names) in real.items():
+        ev = {"qwen_bf16": [_c("correct", n) for n in names]}
+        if rid == "real.structcheck":
+            ev["inkling"] = [_c("inkling", "structcheck DSpark")]
+        add(rid, label, scoped(key="model", ev=ev))
+    # an oracle cargo target is its own row: it does not stand in for visioncheck
+    add("real.gpu_oracles", "real · GPU oracle tests (cargo)",
+        scoped(key="model", ev={"inkling": [_c("inkling", "inkling GPU tests (real checkpoint)")]}))
+
+    # ---- checkpoint loading and weight quantisation
+    add("checkpoint.storecheck", "checkpoint · storecheck",
+        scoped(key="model", ev={"qwen_fp8": [_c("fp8", "storecheck")]}))
+    add("checkpoint.store_cargo", "checkpoint · store test (cargo)",
+        scoped(key="model", ev={"inkling": [_c("inkling", "inkling store test (real checkpoint)")]}))
+    add("checkpoint.config", "checkpoint · config test (cargo)",
+        scoped(key="model", ev={"qwen_fp8": [_c("fp8", "qwen4 fp8 config test")]}))
+    add("checkpoint.nll", "checkpoint · NLL vs BF16",
+        scoped(need={"quantized": True}, key="model",
+               ev={"qwen_fp8": [_c("fp8", "NLL vs bf16")]}))
+    add("checkpoint.kld", "checkpoint · KLD vs BF16",
+        scoped(need={"quantized": True}, key="model", ev={"qwen_fp8": [_c("fp8", "KLD vs bf16")]}))
+
+    # ---- quantised KV on the real checkpoint
+    kv_names = {"nll": "{dt} KV: NLL vs bf16 KV", "kld": "{dt} KV: KLD vs bf16 KV",
+                "tail": "{dt} KV: decoded tail vs bf16 KV"}
+    kv_labels = {"nll": "NLL", "kld": "KLD", "tail": "decoded tail", "spec": "speculation == plain"}
+    for dt in qdts:
+        for kind in KV_ROWS:
+            cells = {}
+            for mid in order:
+                m = models[mid]
+                _, why = _scope({"kv": dt}, "model", mid, m)
+                ev = []
+                if not why and kind in m["kv_rows"]:
+                    st = m["kv_stage"]
+                    if kind == "spec":
+                        s = m["kv_spec_set"]
+                        ev = [_fo(st, f"{dt} KV: multibench {s} plain")]
+                        ev += [_c(st, f"{dt} KV: {d} {s} == plain") for d in m["drafters"] if d != "plain"]
+                    else:
+                        ev = [_c(st, kv_names[kind].format(dt=dt))]
+                cells[mid] = {"evidence": ev, "na": why}
+            add(f"kv.{dt}.{kind}", f"kv · {dt} {kv_labels[kind]} vs bf16 KV" if kind != "spec"
+                else f"kv · {dt} speculation == plain", cells)
+
+    # ---- Inkling's decode experts end to end
+    add("moed.tail", "moed · decoded tail vs tensor-core experts",
+        scoped(need={"arch": "inkling2"}, key="arch",
+               ev={"inkling2": [_c("inkling", "decode experts: decoded tail vs tensor-core experts")]}))
+    add("moed.kld", "moed · decoded-tail KLD vs tensor-core experts",
+        scoped(need={"arch": "inkling2"}, key="arch",
+               ev={"inkling2": [_c("inkling", "decode experts: decoded-tail KLD vs tensor-core experts")]}))
+
+    # ---- exactness: plain vs the saved reference, and every drafter vs plain
+    for s in sets:
+        cells = {}
+        for mid in order:
+            m = models[mid]
+            ev = []
+            if s in m["sets"] and m.get("exact_stage"):
+                st = m["exact_stage"]
+                ev = [_ref(st, f"plain {s} vs reference"), _fo(st, f"multibench {s} plain")]
+                ev += [_c(st, f"{d} {s} == plain") for d in m["drafters"] if d != "plain"]
+            cells[mid] = {"evidence": ev, "na": None}
+        add(f"exact.{s}", f"exact · {s}", cells, key="set")
+
+    # ---- perf: one row per metric group, never "all metrics"
+    for rid, label, name in (("perf.decode_8k", "perf · decode 8k", "decode_8k_ms"),
+                             ("perf.decode_64k", "perf · decode 64k", "decode_64k_ms"),
+                             ("perf.prefill_8k", "perf · prefill 8k", "prefill_8k_tps"),
+                             ("perf.prefill_64k", "perf · prefill 64k", "prefill_64k_tps"),
+                             ("perf.boot_cold_first", "perf · cold start, first token", "cold_first_s"),
+                             ("perf.boot_cold_resident", "perf · cold start, fully resident", "cold_resident_s"),
+                             ("perf.boot_warm_first", "perf · warm start (holder)", "warm_first_s")):
+        add(rid, label, {mid: {"evidence": [_m(models[mid]["prefix"] + name)], "na": None} for mid in order})
+    for s in sets:
+        cells = {}
+        for mid in order:
+            m = models[mid]
+            ev = [_m(f"{m['prefix']}multi_{s}_{d}_tps") for d in m["drafters"]] if s in m["sets"] else []
+            cells[mid] = {"evidence": ev, "na": None}
+        add(f"perf.multi.{s}", f"perf · multibench {s}", cells, key="set")
+
+    for r in rows:
+        r["label"] = _shared_label(r, models, order)
+        del r["_key"]
+    return rows
+
+
+def _shared_label(row, models, order):
+    """Mark a row whose evidence is produced once per architecture (a tiny fixture
+    family or a kernel set), not once per checkpoint."""
+    if row["_key"] not in ("tiny", "arch"):
+        return row["label"]
+    for arch in {models[mid]["arch"] for mid in order}:
+        group = [mid for mid in order if models[mid]["arch"] == arch]
+        if len(group) < 2:
+            continue
+        evs = [row["cells"][mid]["evidence"] for mid in group]
+        if evs[0] and all(e == evs[0] for e in evs[1:]):
+            return f"{row['label']} (shared by arch)"
+    return row["label"]
+
+
+def _cell(evidence, checks, metrics):
+    if not evidence:
+        return NOT_RUN  # applicable, but nothing is expected to produce evidence yet
+    failed = False
+    for e in evidence:
+        if e[0] == "metric":
+            failed |= any(r[5] in ("FAIL", "REGRESSION") for r in metrics.get(e[1], ()))
+        else:
+            failed |= any(not ok for ok, _ in checks.get((e[1], e[2]), ()))
+    if failed:
+        return FAIL  # any failed contributing verdict wins, duplicates included
+    for e in evidence:
+        if e[0] == "fail_only":
+            continue  # only ever emitted on failure: it cannot be required for PASS
+        if e[0] == "metric":
+            hits = metrics.get(e[1], ())
+            if not hits or not all(r[5] in ("ok", "ok (A/B)") for r in hits):
+                return NOT_RUN  # new, uncompared, filtered out or never measured
+            continue
+        hits = checks.get((e[1], e[2]), ())
+        if not hits or not all(ok for ok, _ in hits):
+            return NOT_RUN
+        if e[0] == "ref" and not all(detail in REF_PROOF for _, detail in hits):
+            return NOT_RUN  # a re-seeded reference or an allowed drift proves nothing
+    return PASS
+
+
+def coverage(catalog, checks, metric_rows):
+    """The report's matrix from the finalized check tuples and perf metric rows."""
+    idx, midx = {}, {}
+    for stage, name, ok, detail in checks:
+        idx.setdefault((stage, name), []).append((bool(ok), detail or ""))
+    for row in metric_rows or ():
+        midx.setdefault(row[0], []).append(row)
+    rows = []
+    for r in matrix_rows(catalog):
+        cells, na = {}, {}
+        for mid in catalog["model_order"]:
+            spec = r["cells"][mid]
+            if spec["na"]:
+                cells[mid], na[mid] = NA, spec["na"]
+            else:
+                cells[mid] = _cell(spec["evidence"], idx, midx)
+        rows.append({"id": r["id"], "label": r["label"], "cells": cells, "na": na})
+    return {"models": list(catalog["model_order"]),
+            "labels": {mid: catalog["models"][mid]["label"] for mid in catalog["model_order"]},
+            "rows": rows}
+
+
+LEGEND = (
+    "cells: PASS, FAIL, not run, not applicable. `not run` also covers a check the manifest expects that "
+    "no stage ran yet (the gaps #95 and #96 fill), a reference that was re-seeded or a drift that was "
+    "allowed, and a metric that was filtered out, is new or was never measured.",
+    "A row marked (shared by arch) runs once per tiny fixture family or kernel set, not once per "
+    "checkpoint, and never exercises the real weights; a combined row's failure flags every family it "
+    "covers without naming a culprit. The `cpu` rows run on the primary checkpoint only.",
+)
+
+
+def matrix_markdown(matrix):
+    """The `## model x check` section, as report lines."""
+    ids = matrix["models"]
+    lines = ["", "## model × check",
+             f"models: {', '.join(matrix['labels'][m] for m in ids)}"]
+    lines += list(LEGEND)
+    lines += ["", "| check | " + " | ".join(matrix["labels"][m] for m in ids) + " |",
+              "|---" * (len(ids) + 1) + "|"]
+    for r in matrix["rows"]:
+        lines.append(f"| {r['label']} | " + " | ".join(r["cells"][m] for m in ids) + " |")
+    return lines

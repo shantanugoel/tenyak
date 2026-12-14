@@ -108,6 +108,12 @@ time, real-model runs under `tools/memwatch` (the CPU-only `unit` and `cpu`
 stages take no GPU lease, so they can run beside a busy GPU).  The tiny checks run in `--lanes`
 parallel lanes, with `cpu` in one more when it is the next stage.
 
+The checkpoints, fixtures, drafters, prompt sets, KV formats and each preset's
+published floors come from `bench/models.toml` (issue #94); the recipes, the step
+lists and the verdicts stay here.  The report adds a `model × check` matrix
+(PASS / FAIL / not run / not applicable per model), so a coverage gap is visible
+instead of silent.
+
 Host quiet window (tools/quiet_lock.py): the measurements that perf reads run
 inside an exclusive window -- the whole `perf` stage, and before it the
 multibench group of `exact`, `fp8` and `inkling` whenever perf is still to
@@ -152,18 +158,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import quiet_lock  # noqa: E402  the host quiet window (tools/quiet, tools/gpu and this gate share it)
+import gate_models  # noqa: E402  bench/models.toml: the models, fixtures, drafters and floors (issue #94)
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-MODEL = "models/qwen4-35b-a3b"
-FP8_MODEL = "models/qwen4-35b-a3b-fp8"
-INK_MODEL = "models/inkling-2-mini"
-DFLASH = "models/dflash2"
 T = "./target/release"
 BASELINE = "bench/baseline.json"
 GATE_REF = "bench/ref"
 STAGES = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf"]
-# stages the default run may skip: each needs its optional checkpoint
-OPTIONAL = {"fp8": FP8_MODEL, "inkling": INK_MODEL}
 # stages that never touch the GPU (need no tools/gpu --exclusive lease)
 CPU_ONLY_STAGES = {"unit", "cpu"}
 # every CPU-only cargo row: the GPU hidden (a test that reaches for it fails here instead of
@@ -201,19 +202,136 @@ def env_check(environ):
     return internal, stray
 
 
-CHAT = "bench/prompts"
+# ---- the model manifest: bench/models.toml (issue #94) --------------------
+# The recipes below stay here; the manifest says which checkpoint, fixture, drafter,
+# prompt set and KV format each one uses, and owns each preset's published floors.
+# Nothing here probes the filesystem or Git: a missing checkpoint is still reported by
+# the preflight in main(), with the test that needs it.
+def _project(c):
+    """The gate's compatibility names, projected from the catalog.
+
+    A recipe that needs something the manifest no longer declares raises
+    ManifestError (exit 2, naming the file and the key) instead of a KeyError
+    halfway through a run."""
+    def need(ok, key, problem):
+        if not ok:
+            raise gate_models.ManifestError(f"{gate_models.MANIFEST}: {key}: {problem}")
+
+    need(tuple(STAGES) == gate_models.STAGES, "stages",
+         f"the gate runs {STAGES} but the manifest knows {list(gate_models.STAGES)}")
+    models, order, presets = c["models"], c["model_order"], c["presets"]
+    for mid in ("qwen_bf16", "qwen_fp8", "inkling"):
+        need(mid in models, f"models.{mid}", "the gate's recipe for this checkpoint needs its table")
+        need(mid in presets, f"presets.{mid}", "the gate needs this preset's published floors")
+    primary = next(mid for mid in order if models[mid]["primary"])
+
+    def owner(stage):
+        owners = [mid for mid in order if stage in models[mid]["stages"]]
+        need(len(owners) == 1, "models", f"the {stage!r} stage needs exactly one owning model, not {owners}")
+        return owners[0]
+
+    for stage in STAGES:
+        if not [mid for mid in order if stage in models[mid]["stages"]]:
+            need(False, "models", f"no model declares the {stage!r} stage")
+    for stage in ("correct", "exact", "fp8", "inkling"):
+        owner(stage)
+    for stage in ("cpu", "perf"):
+        need(stage in models[primary]["stages"], f"models.{primary}.stages",
+             f"the gate's {stage!r} preflight uses the primary checkpoint")
+    for stage in ("fast", "sanitize", "inkling"):
+        need(stage in models["inkling"]["stages"], "models.inkling.stages",
+             f"the gate runs the {stage!r} stage against Inkling-2-Mini")
+
+    def entry(table, key, fields):
+        need(key in c[table], f"{table}.{key}", "the gate's recipes need it")
+        for f in fields:
+            need(f in c[table][key], f"{table}.{key}.{f}", "the gate's recipes need it")
+        return c[table][key]
+
+    for k in ("chat_dir", "essay_ids", "essay_txt", "longdoc_ids", "prompt_16k", "test_image"):
+        need(k in c["fixtures"], f"fixtures.{k}", "the gate's recipes need it")
+    fixtures = c["fixtures"]
+    for name in ("plain", "mtp", "dflash", "dspark"):
+        entry("drafters", name, ("env",))
+    dflash = entry("drafters", "dflash", ("path", "env", "with_head", "fp8_drafter"))
+    tq = entry("tiny", "qwen", ("paths", "goldens", "tokenizer"))
+    ti = entry("tiny", "inkling", ("paths", "goldens"))
+    for k in ("stacked", "mtp", "per_expert"):
+        need(k in tq["paths"], f"tiny.qwen.paths.{k}", "the gate's tiny recipes need it")
+    for k in ("bf16", "fp32", "mtp"):
+        need(k in tq["goldens"], f"tiny.qwen.goldens.{k}", "the gate's tiny recipes need it")
+    need("default" in ti["paths"], "tiny.inkling.paths.default", "the gate's tiny recipes need it")
+    need("dspark" in ti["goldens"], "tiny.inkling.goldens.dspark", "the gate's tiny recipes need it")
+    oq = entry("oracles", "qwen", ("forward", "mtp", "vision", "vision_fp32", "image", "video"))
+    oi = entry("oracles", "inkling", ("dspark", "vision", "imageproc"))
+
+    def sets_of(mid):
+        return {s: list(c["prompt_sets"][s]) for s in models[mid]["sets"]}
+
+    def drafters_of(mid):
+        return {d: dict(c["drafters"][d]["env"]) for d in models[mid]["drafters"]}
+
+    def holder(field):
+        return {models[mid]["path"]: models[mid]["holder"][field] for mid in order if models[mid]["holder"]["gib"]}
+
+    by_prefix = {models[mid]["prefix"]: (models[mid]["path"], sets_of(mid), drafters_of(mid)) for mid in order}
+    multi_keys = {f"{models[mid]['prefix']}multi_{s}_{d}_tps": (models[mid]["prefix"], s, d)
+                  for mid in order for s in models[mid]["sets"] for d in models[mid]["drafters"]}
+    fp8_mid, ink_mid = owner("fp8"), owner("inkling")
+    # a variant's own metrics never collide with the checkpoint it is a variant of
+    prefixes = sorted((models[mid]["prefix"] for mid in order if models[mid]["prefix"]), key=len, reverse=True)
+    return {
+        "MODEL": models[primary]["path"],
+        "FP8_MODEL": models[fp8_mid]["path"],
+        "INK_MODEL": models[ink_mid]["path"],
+        "DFLASH": dflash["path"],
+        "OPTIONAL": {models[mid]["exact_stage"]: models[mid]["path"] for mid in order if models[mid]["optional"]},
+        "CHAT": fixtures["chat_dir"],
+        "SETS": sets_of(primary),
+        "DRAFTERS": drafters_of(primary),
+        "INK_SETS": sets_of(ink_mid),
+        "INK_DRAFTERS": drafters_of(ink_mid),
+        "MODELS": by_prefix,
+        "MULTI_KEYS": multi_keys,
+        "PREFIXES": prefixes,
+        "DFLASH_ENV": dict(dflash["env"]),
+        "DFLASH_MTP_ENV": {**dflash["env"], **dflash["with_head"]},
+        "DFLASH_FP8_ENV": dict(dflash["fp8_drafter"]),
+        "KV_DTYPES": [dt for dt in models[primary]["kv_dtypes"] if dt != "bf16"],
+        "HOLDER_GIB": holder("gib"),
+        "HOLDER_TAG": holder("tag"),
+        "EXACT_HELD": holder("exact"),
+        "TINY_MODELS": [tq["paths"][k] for k in ("stacked", "mtp", "per_expert")],
+        "TINY_INKLING": ti["paths"]["default"],
+        "GOLD": oi["imageproc"],
+        "TINY_QWEN": tq, "TINY_INKLING_TABLE": ti, "ORACLES_QWEN": oq, "ORACLES_INKLING": oi,
+        "FIXTURES": fixtures, "OWNER": owner, "PRIMARY": primary,
+    }
+
+
+try:
+    CATALOG = gate_models.load_models(ROOT)
+    _P = _project(CATALOG)
+except gate_models.ManifestError as x:
+    sys.stderr.write(f"gate: {x}\n")
+    sys.exit(2)
+
+MODEL, FP8_MODEL, INK_MODEL, DFLASH = _P["MODEL"], _P["FP8_MODEL"], _P["INK_MODEL"], _P["DFLASH"]
+# stages the default run may skip: each needs its optional checkpoint
+OPTIONAL = _P["OPTIONAL"]
+CHAT = _P["CHAT"]
 # multibench prompt sets: name -> prompt files
-SETS = {
-    "4x": [f"{CHAT}/analyze.ids", f"{CHAT}/zh.ids", "refdata/prompts/longdoc.ids", f"{CHAT}/write.ids"],
-    "2x": [f"{CHAT}/write.ids", f"{CHAT}/code.ids"],
-    "1x": [f"{CHAT}/write.ids"],
-}
-DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "mtp": {}, "dflash": {"TENYAK_DFLASH": DFLASH}}
+SETS = _P["SETS"]
+DRAFTERS = _P["DRAFTERS"]
 # Inkling-2-Mini: its own drafter (DSpark, the checkpoint's MTP companion), no DFlash2
-INK_SETS = {k: SETS[k] for k in ("4x", "1x")}
-INK_DRAFTERS = {"plain": {"TENYAK_SPEC_K": "0"}, "dspark": {}}
+INK_SETS = _P["INK_SETS"]
+INK_DRAFTERS = _P["INK_DRAFTERS"]
 # metric prefix -> (model, prompt sets, drafters)
-MODELS = {"": (MODEL, SETS, DRAFTERS), "fp8_": (FP8_MODEL, SETS, DRAFTERS), "inkling_": (INK_MODEL, INK_SETS, INK_DRAFTERS)}
+MODELS = _P["MODELS"]
+# generated multi metric key -> (model, prompt set, drafter)
+MULTI_KEYS = _P["MULTI_KEYS"]
+# every non-empty metric prefix, longest first (write_baseline's kind)
+PREFIXES = _P["PREFIXES"]
 # Engine::new skips the MTP head when TENYAK_DFLASH is set (it is dead weight under
 # the drafter).  Two different things follow, and the gate has to cover both:
 #
@@ -222,28 +340,30 @@ MODELS = {"": (MODEL, SETS, DRAFTERS), "fp8_": (FP8_MODEL, SETS, DRAFTERS), "ink
 #   DFLASH_MTP_ENV  -- drafter on AND head on, for the two checks that run unpaired
 #                      (prefixcheck, forkcheck) and would otherwise silently skip
 #                      their MTP blocks while still printing PASS.
-DFLASH_ENV = {"TENYAK_DFLASH": DFLASH}
-DFLASH_MTP_ENV = {"TENYAK_DFLASH": DFLASH, "TENYAK_MTP": "1"}
+DFLASH_ENV = _P["DFLASH_ENV"]
+DFLASH_MTP_ENV = _P["DFLASH_MTP_ENV"]
+# TENYAK_DFLASH_FP8=1 quantises the drafter and the 64k lm_head slice: its own row
+DFLASH_FP8_ENV = _P["DFLASH_FP8_ENV"]
 # quantised KV cache formats (--kv-cache-dtype; TENYAK_KV_DTYPE for the check binaries)
-KV_DTYPES = ["fp8", "nvfp4"]
+KV_DTYPES = _P["KV_DTYPES"]
 # mean |dlogit| of the image prompt's last 40 rows against HF bf16: 0.50 when
 # this was set up (text prompts 0.19-0.22); a kernel change that moves it past
 # this is an accuracy regression even if greedy tokens still agree
 MM_DLOGIT_MAX = 0.55
 
 # weight holders (tenyak-hold): which checkpoints the gate holds, and their size
-HOLDER_GIB = {MODEL: 68, FP8_MODEL: 37}
-HOLDER_TAG = {MODEL: "bf16", FP8_MODEL: "fp8"}
+HOLDER_GIB = _P["HOLDER_GIB"]
+HOLDER_TAG = _P["HOLDER_TAG"]
 ANY = "any"  # a step that neither needs nor forbids a holder: leave things as they are
 # `exact` records baselined tok/s, so it runs under a holder only where that does
 # not move them (measured held vs. free; BF16's 1x DFlash2 reads 1.8% faster held,
 # so BF16 stays free until its multibench metrics are re-recorded held)
-EXACT_HELD = {MODEL: False, FP8_MODEL: True}
+EXACT_HELD = _P["EXACT_HELD"]
 # stage boundaries a holder survives
 KEEP_HOLDER = {("correct", "exact"), ("correct", "fp8"), ("exact", "fp8")}
 REAL_STAGES = {"correct", "exact", "fp8", "inkling", "perf"}
-TINY_MODELS = ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp", "tools/oracle/tiny-model"]
-TINY_INKLING = "tools/oracle/tiny-inkling2"
+TINY_MODELS = _P["TINY_MODELS"]
+TINY_INKLING = _P["TINY_INKLING"]
 
 # with --lanes > 1 the tiny `fast` checks start longest first (seconds, measured);
 # the rest follow in report order
@@ -262,8 +382,13 @@ SERVE_E2E_SOLO = True
 # `--lib`; the two optional checkpoints' weights and FP8 config have a standalone target each,
 # run at the start of the stage that owns them.  The preflight names the owning test, so a
 # missing file fails the stage even when it stops the run before cargo.
+# The paths come from bench/models.toml; the file names under them, the image corpora and
+# the Rust fixtures stay here (they are not the manifest's to own).
 INK = INK_MODEL + "/"
-GOLD = "refdata/imgproc-work/inkling2"
+GOLD = _P["GOLD"]
+FIX = _P["FIXTURES"]
+OQ = _P["ORACLES_QWEN"]
+TINY_QWEN = _P["TINY_QWEN"]
 FILE_TEST = {
     "unit": {
         f"{MODEL}/config.json": "loads_qwen4_checkpoints",
@@ -273,11 +398,12 @@ FILE_TEST = {
         **{f"{INK}{p}": "loads_real_inkling2_mini" for p in ("config.json", "hf_quant_config.json")},
         **{f"{INK}{p}": "inkling2_parse_chat_reasoning_tokens_stops_and_expand_media"
            for p in ("tokenizer.json", "tiktoken/tokenizer.model", "tokenizer_config.json")},
-        **{f"refdata/prompts/{p}": "saved_ids_and_retokenized_sources"
-           for p in ("longdoc.ids", "longdoc.json", "essay.ids", "essay.txt", "prompt-16k.txt")},
+        **{p: "saved_ids_and_retokenized_sources"
+           for p in (FIX["longdoc_ids"], FIX["longdoc_ids"].removesuffix(".ids") + ".json",
+                     FIX["essay_ids"], FIX["essay_txt"], FIX["prompt_16k"])},
         **{f"{CHAT}/{n}{e}": "saved_ids_and_retokenized_sources"
            for n in ("write", "code", "zh") for e in (".ids", ".json")},
-        "refdata/test-image.png": "enum_dispatch_and_real_test_assets",
+        FIX["test_image"]: "enum_dispatch_and_real_test_assets",
         "refdata/jpeg/orient6.jpg": "enum_dispatch_and_real_test_assets",
         **{f"refdata/jpeg/{n}": "matches_hf_oracle_goldens_bit_exact"
            for n in ("orient3.jpg", "s640x480_420_q75.jpg")},
@@ -294,20 +420,23 @@ FILE_TEST = {
 # data every stage needs, and where it comes from
 NEEDS = {
     "unit": sorted(FILE_TEST["unit"]),
-    "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
-             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer", "refdata/prompts/prompt-16k.txt",
-             TINY_INKLING, "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors"],
+    # (the per-expert tiny checkpoint is used by a `fast` command but stays out of the preflight)
+    "fast": [TINY_QWEN["paths"]["stacked"], TINY_QWEN["goldens"]["bf16"], TINY_QWEN["goldens"]["fp32"],
+             TINY_QWEN["paths"]["mtp"], TINY_QWEN["goldens"]["mtp"], TINY_QWEN["tokenizer"], FIX["prompt_16k"],
+             TINY_INKLING, _P["TINY_INKLING_TABLE"]["goldens"]["dspark"]],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
-    "correct": [MODEL, DFLASH, "refdata/prompts/longdoc.ids", "refdata/prompts/prompt-16k.txt", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
-                "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
+    "correct": [MODEL, DFLASH, FIX["longdoc_ids"], FIX["prompt_16k"],
+                _P["ORACLES_QWEN"]["forward"], _P["ORACLES_QWEN"]["mtp"], _P["ORACLES_QWEN"]["vision"],
+                _P["ORACLES_QWEN"]["vision_fp32"], _P["ORACLES_QWEN"]["image"], _P["ORACLES_QWEN"]["video"],
+                FIX["test_image"]],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache"],
-    "fp8": [FP8_MODEL, MODEL, DFLASH, "refdata/prompts/essay.ids"] + sorted({p for s in SETS.values() for p in s})
+    "fp8": [FP8_MODEL, MODEL, DFLASH, FIX["essay_ids"]] + sorted({p for s in SETS.values() for p in s})
            + sorted(FILE_TEST["fp8"]),
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
     # essay.ids: nllcheck re-tokenizes the .txt beside it for Inkling (the fp8 KV rows)
-    "inkling": [INK_MODEL, "refdata/prompts/essay.ids", "refdata/prompts/essay.txt",
-                "refdata/oracle/inkling2/dspark-real", "refdata/oracle/inkling2/real-mm-fp32-w4a4"]
+    "inkling": [INK_MODEL, FIX["essay_ids"], FIX["essay_txt"],
+                _P["ORACLES_INKLING"]["dspark"], _P["ORACLES_INKLING"]["vision"]]
     + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s})
     + sorted(FILE_TEST["inkling"]),
 }
@@ -331,6 +460,18 @@ def decodecheck_verdict(rc, out):
 CODED_RAN = r"(?=.*^\[coded\] [1-9]\d*/\d+ matrices coded)"
 SANITIZER_TIMEOUT = 240  # s; the slowest row takes ~75 s, so a stall fails here (and its process tree is killed) instead of hanging the gate
 SANITIZER_SUPP = "tools/sanitizer/suppressions.xml"
+# the tiny rows compute-sanitizer runs (`tiny_specs` keys; a row's label is `f"{tool} {name}"`)
+SANITIZE_MEMCHECK = ["opstest", "pletest", "stagecheck", "batchcheck", "decodecheck", "forwardcheck tiny", "mtpcheck tiny",
+                     "kvqcheck", "qsaselcheck", "inkattncheck", "inkmoedcheck", "forkcheck tiny", "logprobcheck tiny",
+                     "moefp8check", "nvfp4test", "schedcheck tiny MTP"]
+SANITIZE_MEMCHECK += [f"prefixcheck tiny pooled, {dt} KV" for dt in KV_DTYPES]
+# the coded GEMM and the device packer (#60): reduced selftest, the tiny model on coded weights
+SANITIZE_MEMCHECK += ["skinnycoded selftest small", "hccheck small-coded quick", "forwardcheck tiny, coded",
+                      "decodecheck coded"]
+# shared-memory hazards: the kernels with cp.async pipelines and block reductions
+SANITIZE_RACECHECK = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
+                      "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small",
+                      "hccheck small-coded quick"]
 
 
 def _killpg(pid):
@@ -942,8 +1083,9 @@ class Gate:
     # ---- stages ---------------------------------------------------------
     def tiny_items(self):
         """`fast`'s GPU checks on the tiny models, in report order."""
-        tiny, mtp = "tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp"
-        goldens = ["tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32"]
+        tiny, mtp, per_expert = TINY_MODELS
+        gold = TINY_QWEN["goldens"]
+        goldens = [gold["bf16"], gold["fp32"]]
         L3 = {"TENYAK_MAX_LAYERS": "3"}
         items = []
         self.tiny_specs = {}  # name -> (cmd, env, pass regex): `sanitize` runs the same commands
@@ -954,7 +1096,7 @@ class Gate:
 
         check("opstest", [f"{T}/opstest"], r"^\d+ checks, 0 failed")
         check("pletest", [f"{T}/pletest"], r"all PLE checks passed")
-        check("stagecheck", [f"{T}/stagecheck", tiny, "tools/oracle/goldens/tiny-bf16"], r"stage checks passed")
+        check("stagecheck", [f"{T}/stagecheck", tiny, gold["bf16"]], r"stage checks passed")
         check("batchcheck", [f"{T}/batchcheck", tiny], r"batchcheck: PASS.*", env=L3)
         check("schedcheck tiny", [f"{T}/schedcheck", tiny], r"schedcheck: PASS", env=L3)
         # lossless 12-bit coded dense weights (#60): the coded skinny GEMM against the raw one, bit for bit
@@ -991,10 +1133,10 @@ class Gate:
 
         items.append(("fast", "hccheck small-coded negative control", hc_coded_control))
 
-        self.tiny_specs["decodecheck"] = ([f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], L3, None)
+        self.tiny_specs["decodecheck"] = ([f"{T}/decodecheck", tiny, gold["fp32"]], L3, None)
 
         def decodecheck():
-            rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env=L3)
+            rc, out = self.run("decodecheck", [f"{T}/decodecheck", tiny, gold["fp32"]], env=L3)
             ok, why = decodecheck_verdict(rc, out)
             self.check("fast", "decodecheck", ok, why)
 
@@ -1005,10 +1147,10 @@ class Gate:
         # `[coded] N/M matrices coded` (N > 0), so a run that silently stayed raw cannot pass.
         CF = {"TENYAK_CODED": "force"}
         coded_ran = CODED_RAN
-        self.tiny_specs["decodecheck coded"] = ([f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], {**L3, **CF}, None)
+        self.tiny_specs["decodecheck coded"] = ([f"{T}/decodecheck", tiny, gold["fp32"]], {**L3, **CF}, None)
 
         def decodecheck_coded():
-            rc, out = self.run("decodecheck coded", [f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], env={**L3, **CF})
+            rc, out = self.run("decodecheck coded", [f"{T}/decodecheck", tiny, gold["fp32"]], env={**L3, **CF})
             ok, why = decodecheck_verdict(rc, out)
             if ok and not re.search(r"(?s)" + coded_ran, out, re.M):
                 ok, why = False, "the coded weights were never packed"
@@ -1022,7 +1164,7 @@ class Gate:
         check("forwardcheck tiny, coded", [f"{T}/forwardcheck", tiny, *goldens,
                                            os.path.join(self.dir, "forwardcheck-inject-tiny-coded")],
               r"(?s)" + coded_ran + r"(?=.*^\d+ checks, all passed)", env=CF, detail_re=r"^(\d+ checks, all passed.*)$")
-        check("mtpcheck tiny", [f"{T}/mtpcheck", mtp, "tools/oracle/goldens/tiny-mtp",
+        check("mtpcheck tiny", [f"{T}/mtpcheck", mtp, gold["mtp"],
                                 os.path.join(self.dir, "mtpcheck-inject-tiny")], r"^\d+ checks, all passed")
         check("schedcheck tiny MTP", [f"{T}/schedcheck", mtp], r"schedcheck: PASS")
         check("schedcheck tiny invariants", [f"{T}/schedcheck", mtp, "--invariants"],
@@ -1047,13 +1189,13 @@ class Gate:
               env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
         check("forkcheck tiny pooled KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS",
               env={"TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
-        check("logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", "refdata/tiny-tokenizer",
-                                    "--golden", "tools/oracle/goldens/tiny-bf16"], r"logprobcheck: PASS",
+        check("logprobcheck tiny", [f"{T}/logprobcheck", mtp, "--tokenizer", TINY_QWEN["tokenizer"],
+                                    "--golden", gold["bf16"]], r"logprobcheck: PASS",
               detail_re=r"^ok   (MTP k=3: .*)$")
         check("serve_e2e tiny", ["python3", "tools/serve_e2e.py", "--tiny", "--server", f"{T}/tenyak-serve"],
               r"^serve_e2e: PASS$", detail_re=r"^ok   (promtool check metrics|/metrics parses strictly)")
         check("nvfp4test", [f"{T}/nvfp4test"], r".", detail_re=r"^.*\d+ checks.*$")
-        check("forwardcheck tiny per-expert", [f"{T}/forwardcheck", "tools/oracle/tiny-model", *goldens,
+        check("forwardcheck tiny per-expert", [f"{T}/forwardcheck", per_expert, *goldens,
                                                os.path.join(self.dir, "forwardcheck-inject-tiny-per-expert")],
               r"^\d+ checks, all passed")
         check("moefp8check", [f"{T}/moefp8check", "--bench", "0"], r"moefp8check: PASS",
@@ -1258,16 +1400,8 @@ class Gate:
         self.tiny_specs["inkattncheck"] = (cmd + ["--quick"], env, pattern)
         cmd, env, pattern = self.tiny_specs["inkmoedcheck"]
         self.tiny_specs["inkmoedcheck"] = (cmd + ["--quick"], env, pattern)
-        memcheck = ["opstest", "pletest", "stagecheck", "batchcheck", "decodecheck", "forwardcheck tiny", "mtpcheck tiny",
-                    "kvqcheck", "qsaselcheck", "inkattncheck", "inkmoedcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test",
-                    "schedcheck tiny MTP", "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV",
-                    # the coded GEMM and the device packer (#60): reduced selftest, the tiny model on coded weights
-                    "skinnycoded selftest small", "hccheck small-coded quick", "forwardcheck tiny, coded", "decodecheck coded"]
-        # shared-memory hazards: the kernels with cp.async pipelines and block reductions
-        racecheck = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
-                     "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small", "hccheck small-coded quick"]
-        items = [("sanitize", f"memcheck {n}", lambda n=n: self.sanitize("memcheck", n)) for n in memcheck]
-        items += [("sanitize", f"racecheck {n}", lambda n=n: self.sanitize("racecheck", n)) for n in racecheck]
+        items = [("sanitize", f"memcheck {n}", lambda n=n: self.sanitize("memcheck", n)) for n in SANITIZE_MEMCHECK]
+        items += [("sanitize", f"racecheck {n}", lambda n=n: self.sanitize("racecheck", n)) for n in SANITIZE_RACECHECK]
         self.run_items(items)
 
     def stage_cpu(self):
@@ -1286,8 +1420,8 @@ class Gate:
 
         # hold=None: these load the weights themselves, lazily streamed, which a
         # holder would skip (all weights resident from the start).  They run first.
-        check("forwardcheck", [f"{T}/forwardcheck", M, "refdata/oracle/real-bf16"], r"^\d+ checks, all passed", hold=None)
-        check("mtpcheck", [f"{T}/mtpcheck", M, "refdata/oracle/real-mtp"], r"^\d+ checks, all passed", hold=None)
+        check("forwardcheck", [f"{T}/forwardcheck", M, OQ["forward"]], r"^\d+ checks, all passed", hold=None)
+        check("mtpcheck", [f"{T}/mtpcheck", M, OQ["mtp"]], r"^\d+ checks, all passed", hold=None)
         check("graphcheck", [f"{T}/graphcheck", M], r"graphcheck: PASS", hold=None)
         # The narrow MoE tile (TY_BM_NARROW_MAX_T, default 255) is the path
         # every B=32..128 decode takes, and nothing above reaches it: SETS is
@@ -1315,8 +1449,8 @@ class Gate:
             name = "qsa select exact (rowinv, 16.6k prefix)"
             env = {"TENYAK_QSA_SELECT": "force", "TENYAK_GRAPH_MAX_T": "0", "TENYAK_QSA_EXACTCHECK": "120",
                    "TENYAK_QSA_EXACTCHECK_MIN_POS": "16384", "TENYAK_QSA_SCORE_WS_MIB": "1"}
-            rc, out = self.run(name, [f"{T}/rowinv", M, "--prompt", "refdata/prompts/prompt-16k.txt", "--cont",
-                                      "refdata/prompts/longdoc.ids", "--skip", "256", "--t", "8"],
+            rc, out = self.run(name, [f"{T}/rowinv", M, "--prompt", FIX["prompt_16k"], "--cont",
+                                      FIX["longdoc_ids"], "--skip", "256", "--t", "8"],
                                env=env, real=True, hold=M)
             lines = re.findall(r"qsa exactcheck call=\d+ T=(\d+) .*? path=(\w+) batches=(\d+): out_idx (\w+)", out)
             ident = [(int(t), p, int(b)) for t, p, b, v in lines if v == "IDENTICAL"]
@@ -1339,10 +1473,10 @@ class Gate:
             # that only ad-hoc measurement caught, so it gets its own row.
             if d == "DFlash2":
                 check("schedcheck spec DFlash2 FP8 drafter", [f"{T}/schedcheck", M, "--spec-only"],
-                      r"schedcheck: PASS", env={**env, "TENYAK_DFLASH_FP8": "1"})
+                      r"schedcheck: PASS", env={**env, **DFLASH_FP8_ENV})
             check(f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env,
                   detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
-            lp_args = ["--golden", "refdata/oracle/real-bf16"] if d == "MTP" else ["--spec-only"]
+            lp_args = ["--golden", OQ["forward"]] if d == "MTP" else ["--spec-only"]
             check(f"logprobcheck {d}", [f"{T}/logprobcheck", M] + lp_args, r"logprobcheck: PASS", env=env,
                   detail_re=r"^ok   (forward_seq301: vs HF log_softmax: within .*?,.*?\d+ positions|.*bit-identical to plain decoding: identical.*)")
         check("prefixcheck", [f"{T}/prefixcheck", M], r"prefixcheck: PASS",
@@ -1358,15 +1492,15 @@ class Gate:
         check("graphcheck head off", [f"{T}/graphcheck", M], r"graphcheck: PASS", env=DFLASH_ENV, hold=None)
         check("kvpoolcheck", [f"{T}/kvpoolcheck", M], r"kvpoolcheck: all passed",
               detail_re=r"^PASS (growth: the slot grew step by step: .*)$")
-        check("visioncheck", [f"{T}/visioncheck", M, "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32",
+        check("visioncheck", [f"{T}/visioncheck", M, OQ["vision"], "--fp32", OQ["vision_fp32"],
                               "--capture-blocks", "0,6,13,20,26", "--neg-control"], r"^PASS$", hold=None,
               detail_re=r"rejected \(ok\)")
-        check("visionfwd", [f"{T}/visionfwd", M, "refdata/oracle/vision"], r"^PASS$", hold=None,
+        check("visionfwd", [f"{T}/visionfwd", M, OQ["vision"]], r"^PASS$", hold=None,
               detail_re=r"image rows matching the tower's output bit for bit: (\d+ of \d+)")
 
         def mmcheck_image():
             ok, out = self.expect("correct", "mmcheck vs HF",
-                                  [f"{T}/mmcheck", M, "refdata/mm/ref", "--image", "refdata/test-image.png"],
+                                  [f"{T}/mmcheck", M, OQ["image"], "--image", FIX["test_image"]],
                                   r"greedy: \d+ tokens identical", real=True, detail_re=r"greedy: .*", hold=M)
             m = re.search(r"mean \|dlogit\| ([0-9.]+)", out)
             d = float(m.group(1)) if m else float("inf")
@@ -1374,13 +1508,13 @@ class Gate:
 
         item("mmcheck vs HF", mmcheck_image)
         for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
-            check(f"mmcheck --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/ref", "--spec", "96"],
+            check(f"mmcheck --spec {d}", [f"{T}/mmcheck", M, OQ["image"], "--spec", "96"],
                   r"2 image requests \+ 1 text request: .* identical to plain", env=env,
                   detail_re=r"(\d+ drafts accepted)")
 
         # video: frame pairs as (1, h, w) images behind <|video_pad|>, timestamps between
         def mmcheck_video():
-            rc, out = self.run("mmcheck video", [f"{T}/mmcheck", M, "refdata/mm/video-ref"], real=True, hold=M)
+            rc, out = self.run("mmcheck video", [f"{T}/mmcheck", M, OQ["video"]], real=True, hold=M)
             # mmcheck exits 1 when a greedy token differs from HF, as one does here
             # (a known tie), so rc alone cannot be required: the run must have
             # reached its greedy verdict, and a held step must have used the holder
@@ -1401,7 +1535,7 @@ class Gate:
 
         item("mmcheck video rotary rows", mmcheck_video)
         for d, env in [("MTP", {}), ("DFlash2", DFLASH_ENV)]:
-            check(f"mmcheck video --spec {d}", [f"{T}/mmcheck", M, "refdata/mm/video-ref", "--spec", "96"],
+            check(f"mmcheck video --spec {d}", [f"{T}/mmcheck", M, OQ["video"], "--spec", "96"],
                   r"2 image requests \+ 1 text request: .* identical to plain", env=env,
                   detail_re=r"(\d+ drafts accepted)")
         item(f"{KV_DTYPES[0]} KV: NLL vs bf16 KV", self.kv_dtypes)
@@ -1642,7 +1776,7 @@ class Gate:
 
     # ---- fp8 ------------------------------------------------------------
     def nll(self, model, chunk, tag, extra, env=None, hold="default"):
-        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
+        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", FIX["essay_ids"],
                                                "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
                            hold=hold)
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
@@ -1663,7 +1797,7 @@ class Gate:
         The tail is the positions decoded one token at a time, i.e. the decode kernels.  The tail's own
         KLD (`--kld-cmp` with a `--decode` tail) is left in `self.tail_kld` as (positions, mean, p99,
         captured mass), None when the run printed none."""
-        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", "refdata/prompts/essay.ids",
+        rc, out = self.run(f"nllcheck {tag}", [f"{T}/nllcheck", model, "--ids", FIX["essay_ids"],
                                                "--n", "6144", "--chunk", str(chunk)] + extra, env=env, real=True,
                            hold=hold)
         m = re.search(r"argmax agree (\d+)/(\d+), mean NLL [0-9.]+ vs [0-9.]+ \(([-+0-9.e]+)\), mean \|dNLL\| ([0-9.e+-]+)", out)
@@ -1773,41 +1907,35 @@ class Gate:
         return res
 
     def measure(self, bin_dir, tag, which=None):
-        """Measure `which` metrics (all by default) with the binaries in bin_dir."""
+        """Measure `which` metrics (all by default) with the binaries in bin_dir.
+
+        The checkpoints are measured in the manifest's `perf_order`: the primary
+        always, an optional one when its stage is in this run or one of its metrics
+        was asked for by name."""
         got = {}
         want = lambda *ks: which is None or any(k in which for k in ks)
-        if want("prefill_8k_tps", "decode_8k_ms"):
-            got["prefill_8k_tps"], got["decode_8k_ms"] = self.ctxbench(bin_dir, 8192, 8192, f"8k {tag}")
-        if want("prefill_64k_tps", "decode_64k_ms"):
-            got["prefill_64k_tps"], got["decode_64k_ms"] = self.ctxbench(bin_dir, 65536, 16384, f"64k {tag}")
-        if want("cold_first_s", "cold_resident_s", "warm_first_s"):
-            got["cold_first_s"], got["cold_resident_s"], got["warm_first_s"] = self.boot(bin_dir, tag)
-        if "inkling" in self.stages or any(k.startswith("inkling_") for k in which or []):
-            if want("inkling_prefill_8k_tps", "inkling_decode_8k_ms"):
-                got["inkling_prefill_8k_tps"], got["inkling_decode_8k_ms"] = self.ctxbench(
-                    bin_dir, 8192, 8192, f"inkling 8k {tag}", model=INK_MODEL)
-            if want("inkling_prefill_64k_tps", "inkling_decode_64k_ms"):
-                got["inkling_prefill_64k_tps"], got["inkling_decode_64k_ms"] = self.ctxbench(
-                    bin_dir, 65536, 16384, f"inkling 64k {tag}", model=INK_MODEL)
-            if want("inkling_cold_first_s", "inkling_cold_resident_s", "inkling_warm_first_s"):
-                got["inkling_cold_first_s"], got["inkling_cold_resident_s"], got["inkling_warm_first_s"] = \
-                    self.boot(bin_dir, f"inkling {tag}", model=INK_MODEL)
-        if "fp8" in self.stages or any(k.startswith("fp8_") for k in which or []):
-            if want("fp8_prefill_8k_tps", "fp8_decode_8k_ms"):
-                got["fp8_prefill_8k_tps"], got["fp8_decode_8k_ms"] = self.ctxbench(bin_dir, 8192, 8192, f"fp8 8k {tag}",
-                                                                                   model=FP8_MODEL)
-            if want("fp8_prefill_64k_tps", "fp8_decode_64k_ms"):
-                got["fp8_prefill_64k_tps"], got["fp8_decode_64k_ms"] = self.ctxbench(bin_dir, 65536, 16384,
-                                                                                     f"fp8 64k {tag}", model=FP8_MODEL)
-            if want("fp8_cold_first_s", "fp8_cold_resident_s", "fp8_warm_first_s"):
-                got["fp8_cold_first_s"], got["fp8_cold_resident_s"], got["fp8_warm_first_s"] = \
-                    self.boot(bin_dir, f"fp8 {tag}", model=FP8_MODEL)
+        for mid in CATALOG["perf_order"]:
+            m = CATALOG["models"][mid]
+            pre, path = m["prefix"], m["path"]
+            if pre and m["exact_stage"] not in self.stages and not any(k.startswith(pre) for k in which or []):
+                continue
+            label = f"{pre.rstrip('_')} " if pre else ""
+            if want(f"{pre}prefill_8k_tps", f"{pre}decode_8k_ms"):
+                got[f"{pre}prefill_8k_tps"], got[f"{pre}decode_8k_ms"] = self.ctxbench(
+                    bin_dir, 8192, 8192, f"{label}8k {tag}", model=path)
+            if want(f"{pre}prefill_64k_tps", f"{pre}decode_64k_ms"):
+                got[f"{pre}prefill_64k_tps"], got[f"{pre}decode_64k_ms"] = self.ctxbench(
+                    bin_dir, 65536, 16384, f"{label}64k {tag}", model=path)
+            if want(f"{pre}cold_first_s", f"{pre}cold_resident_s", f"{pre}warm_first_s"):
+                got[f"{pre}cold_first_s"], got[f"{pre}cold_resident_s"], got[f"{pre}warm_first_s"] = \
+                    self.boot(bin_dir, f"{label}{tag}", model=path)
         for k in list(which or []):
-            m = re.match(r"(fp8_|inkling_)?multi_(\w+?)_(\w+)_tps", k)
-            model, sets, drafters = MODELS[m.group(1) or ""] if m else (None, {}, {})
-            if m and m.group(2) in sets and m.group(3) in drafters:
-                rc, _, got[k] = self.multibench(f"{m.group(1) or ''}{m.group(2)}-{m.group(3)} {tag}", sets[m.group(2)],
-                                               drafters[m.group(3)], [], model=model, bin_dir=bin_dir)
+            hit = MULTI_KEYS.get(k)
+            if hit:
+                pre, s, d = hit
+                path, sets, drafters = MODELS[pre]
+                rc, _, got[k] = self.multibench(f"{pre}{s}-{d} {tag}", sets[s], drafters[d], [], model=path,
+                                                bin_dir=bin_dir)
         return {k: v for k, v in got.items() if which is None or k in which}
 
     def base_bins(self, metric=None):
@@ -1998,12 +2126,14 @@ class Gate:
         metrics = dict(self.baseline.get("metrics", {})) if merge else {}
         if not merge:
             # a checkpoint absent from this run keeps its recorded metrics
-            gone = tuple(f"{s}_" for s in OPTIONAL if s not in self.stages)
+            gone = tuple(CATALOG["models"][mid]["prefix"] for mid in CATALOG["model_order"]
+                         if CATALOG["models"][mid]["optional"]
+                         and CATALOG["models"][mid]["exact_stage"] not in self.stages)
             metrics = {k: v for k, v in self.baseline.get("metrics", {}).items() if k.startswith(gone)} if gone else {}
         for k, v in sorted(self.metrics.items()):
             if v is None:
                 continue
-            kind = k.removeprefix("fp8_").removeprefix("inkling_").split("_")[0]
+            kind = next((k[len(p):] for p in PREFIXES if k.startswith(p)), k).split("_")[0]
             metrics[k] = {"value": round(v, 4), "higher_is_better": k.endswith("_tps"), "tol_pct": tol[kind]}
             if merge:
                 metrics[k]["commit"] = head
@@ -2075,6 +2205,9 @@ class Gate:
             lines += ["", "| metric | value |", "|---|---|"] + [f"| {k} | {v} |" for k, v in sorted(self.metrics.items())]
         if self.holder_failed:
             lines += ["", "## holder failures"] + [f"- {step}: {why}" for step, why in self.holder_failed]
+        # the model x check matrix (issue #94): rendered once, from the finalized rows
+        matrix = gate_models.coverage(CATALOG, self.checks, self.metric_rows)
+        lines += gate_models.matrix_markdown(matrix)
         lines += self.time_report(t0)
         report = "\n".join(lines) + "\n"
         open(os.path.join(self.dir, "report.md"), "w").write(report)
@@ -2082,6 +2215,7 @@ class Gate:
                 "steps": self.steps, "stage_wall": self.stage_wall,
                 "quiet_windows": self.quiet_windows, "ab_metrics": self.ab_metrics,
                 "ab_tagged_steps": self.ab_counts()[1], "base_steps": self.ab_counts()[0],
+                "model_check_matrix": matrix,
                 "env": {"nondefault": self.env_nondefault, "accepted": self.env_accepted, "internal": self.env_internal}}
         if self.holder_failed:
             data["holder_failed"] = self.holder_failed
