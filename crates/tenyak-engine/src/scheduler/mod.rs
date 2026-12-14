@@ -127,9 +127,9 @@ use vision_plan::{adjust_for_runs, placeholder_runs};
 pub(super) struct Live {
     pub(super) id: u64,
     pub(super) slot: usize,
-    /// Prompt tokens not yet fed to the model.
+    /// The prompt token buffer: the tokens not yet fed are `remaining[remaining_off..]`.
     pub(super) remaining: Vec<u32>,
-    /// The prompt tokens not yet fed are `remaining[remaining_off..]`.
+    /// The read cursor into `remaining`: how many of its tokens have been fed.
     pub(super) remaining_off: usize,
     /// Tokens generated so far, including the first one sampled from the prompt.
     pub(super) generated: Vec<u32>,

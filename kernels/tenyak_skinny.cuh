@@ -38,8 +38,6 @@
 
 namespace {
 
-
-
 // R rows of W per warp; the block's warps form (SK_WARPS / KS) row groups x KS
 // slices of K.  U chunks per row are loaded before any is used, so a lane
 // keeps R * U loads in flight.  Unified BF16 and per-tensor FP8 weight-stream
