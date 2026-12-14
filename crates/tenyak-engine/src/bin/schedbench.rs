@@ -22,6 +22,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: schedbench <model-dir> --prompt FILE [--len N] [--decode N] [--repeat N] [--budget N]");

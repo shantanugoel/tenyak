@@ -172,6 +172,7 @@ fn conv1d_ref(
 }
 
 fn main() {
+    knobs::scan();
     let s = Stream::new().expect("stream");
     let mut rng = Rng(0x1234_5678);
     let mut reports = Vec::new();

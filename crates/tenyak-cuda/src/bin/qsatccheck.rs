@@ -45,6 +45,7 @@ fn hash(a: u64) -> f32 {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let ctx = arg(&args, "--ctx", 16384);
     let t = arg(&args, "--t", 1024);

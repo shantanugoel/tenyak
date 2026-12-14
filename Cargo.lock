@@ -302,6 +302,7 @@ version = "0.9.0"
 dependencies = [
  "libc",
  "memmap2",
+ "tenyak-knobs",
 ]
 
 [[package]]
@@ -311,9 +312,14 @@ dependencies = [
  "libc",
  "serde_json",
  "tenyak-cuda",
+ "tenyak-knobs",
  "tenyak-model",
  "tenyak-tokenizer",
 ]
+
+[[package]]
+name = "tenyak-knobs"
+version = "0.9.0"
 
 [[package]]
 name = "tenyak-model"
@@ -325,6 +331,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tenyak-cuda",
+ "tenyak-knobs",
 ]
 
 [[package]]
@@ -336,6 +343,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tenyak-engine",
+ "tenyak-knobs",
  "tenyak-model",
  "tenyak-tokenizer",
  "toktrie",
@@ -348,6 +356,7 @@ dependencies = [
  "fancy-regex",
  "serde",
  "serde_json",
+ "tenyak-knobs",
 ]
 
 [[package]]

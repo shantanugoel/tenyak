@@ -1223,6 +1223,7 @@ fn bench(gpu: &Gpu) {
 // --------------------------------------------------------------------- main
 
 fn main() {
+    knobs::scan();
     let info = device_info().unwrap();
     println!(
         "device: {} cc {}.{} SMs {} mem {:.1} GiB",

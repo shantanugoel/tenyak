@@ -335,6 +335,7 @@ fn config_vocab_size(dir: &Path) -> Option<usize> {
 }
 
 fn main() {
+    knobs::scan();
     let mut dir = PathBuf::from("models/qwen4-35b-a3b");
     let mut vocab: Option<usize> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();

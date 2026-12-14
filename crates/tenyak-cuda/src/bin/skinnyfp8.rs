@@ -67,6 +67,7 @@ fn to_e4m3(x: f32) -> u8 {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let m = arg(&args, "--m", 8);
     let n = arg(&args, "--n", 6144);

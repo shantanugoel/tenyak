@@ -204,6 +204,7 @@ impl Checks {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: logprobcheck <model-dir> [--tokenizer DIR] [--golden DIR] [--spec-only] [--bench LEN,LEN]");

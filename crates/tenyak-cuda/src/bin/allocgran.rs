@@ -37,6 +37,7 @@ fn avail() -> u64 {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let bytes: usize = arg(&args, "--bytes").and_then(|v| v.parse().ok()).unwrap_or(512 * 1024);
     let ns: Vec<usize> = arg(&args, "--ns")

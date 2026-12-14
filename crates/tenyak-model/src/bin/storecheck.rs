@@ -24,6 +24,7 @@ use tenyak_model::store::{PromoteFault, StoreOptions, StorePolicy};
 use tenyak_model::{ModelConfig, ModelStore};
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().skip(1).any(|a| a == "--slice-fault") {
         run_slice_fault();

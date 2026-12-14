@@ -144,6 +144,7 @@ fn parse_seed(args: &[String]) -> u64 {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: schedcheck <model-dir> [--spec-only | --invariants [--seed <u64>] | --invariants-smoke]");

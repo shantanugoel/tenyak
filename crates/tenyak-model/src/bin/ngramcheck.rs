@@ -52,6 +52,7 @@ impl Dump {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: ngramcheck <model-dir> <oracle-dump-dir>");

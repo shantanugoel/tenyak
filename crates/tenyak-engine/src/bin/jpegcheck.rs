@@ -19,6 +19,7 @@ use std::time::Instant;
 use tenyak_engine::imageproc::{decode_image, process_rgb, ImageProcConfig, RgbImage};
 
 fn main() {
+    knobs::scan();
     let dir = std::env::args().nth(1).unwrap_or_else(|| "refdata/jpeg".into());
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .expect("corpus dir")

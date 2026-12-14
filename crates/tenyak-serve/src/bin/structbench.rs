@@ -43,6 +43,7 @@ const MAX_LEN: usize = 4096;
 const ROW_BUDGET: usize = 2048;
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let dir = Path::new(args.get(1).map(String::as_str).unwrap_or("models/qwen4-35b-a3b"));
     let mut streams = vec![1usize, 4];

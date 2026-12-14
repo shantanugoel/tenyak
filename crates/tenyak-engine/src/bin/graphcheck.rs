@@ -84,6 +84,7 @@ fn first_diff(x: &[Vec<f32>], y: &[Vec<f32>]) -> Option<(usize, usize)> {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let model = Path::new(&args[1]);
     let plen = arg(&args, "--prompt", 300);

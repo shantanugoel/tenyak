@@ -40,6 +40,7 @@ fn time<F: FnMut() -> u64>(reps: usize, mut f: F) -> f64 {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let mut vocab = 248_320usize;
     let mut reps = 200usize;

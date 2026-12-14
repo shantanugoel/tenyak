@@ -94,6 +94,7 @@ fn engine(dir: &Path) -> Engine {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: servecheck <model-dir>");

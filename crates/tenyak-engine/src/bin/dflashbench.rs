@@ -33,6 +33,7 @@ fn argmax(r: &[f32]) -> u32 {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let model = Path::new(&args[1]);
     let ddir = arg(&args, "--dflash").unwrap_or_else(|| "models/dflash2".into());

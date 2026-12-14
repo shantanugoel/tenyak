@@ -186,6 +186,7 @@ fn run_case(case: &Case, rng: &mut Rng, s: &Stream) -> bool {
 }
 
 fn main() {
+    knobs::scan();
     let s = Stream::new().expect("stream");
     let mut rng = Rng(0xC0FF_EE11);
     let cases = [

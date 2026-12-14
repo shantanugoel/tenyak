@@ -35,6 +35,8 @@ fn main() {
         eprintln!("usage: tenyak-hold <model-dir> [--threads N]");
         std::process::exit(2);
     }
+    // after the usage check and before the holder rewrites its own environment
+    knobs::scan();
     let dir = Path::new(&args[1]);
     let threads: usize = args
         .iter()

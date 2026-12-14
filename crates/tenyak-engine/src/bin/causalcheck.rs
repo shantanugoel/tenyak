@@ -18,6 +18,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let model = Path::new(&args[1]);
     let ids: Vec<u32> = std::fs::read_to_string(arg(&args, "--ids").expect("--ids"))

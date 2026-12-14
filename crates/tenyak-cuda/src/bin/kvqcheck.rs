@@ -576,6 +576,7 @@ fn inkling_arm(s: &Stream, ctx_arg: usize) -> (usize, usize) {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let ctx = arg(&args, "--ctx", 4096);
     let s = Stream::new().unwrap();

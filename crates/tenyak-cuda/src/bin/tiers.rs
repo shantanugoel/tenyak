@@ -31,6 +31,7 @@ fn gbps(bytes: usize, secs: f64) -> f64 {
 }
 
 fn main() {
+    knobs::scan();
     let info = device_info().unwrap();
     println!(
         "device: {} cc {}.{} SMs {}\n",

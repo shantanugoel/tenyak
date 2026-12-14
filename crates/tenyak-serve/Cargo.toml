@@ -6,6 +6,7 @@ license = "MIT"
 description = "Sampler, generate loop and OpenAI-compatible HTTP server for tenyak-engine"
 
 [dependencies]
+knobs = { path = "../tenyak-knobs", package = "tenyak-knobs" }
 tenyak-engine = { path = "../tenyak-engine" }
 tenyak-model = { path = "../tenyak-model" }
 tenyak-tokenizer = { path = "../tenyak-tokenizer" }

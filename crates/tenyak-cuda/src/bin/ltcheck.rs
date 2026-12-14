@@ -25,6 +25,7 @@ impl Rng {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let ms: Vec<usize> = args
         .iter()
