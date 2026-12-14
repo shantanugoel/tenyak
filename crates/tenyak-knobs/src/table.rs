@@ -26,6 +26,9 @@ const UNLESS_0: Rule = Rule::Ne(&["0"]);
 /// The same `v != "0"` read, for a switch that is **off** when unset
 /// (`map_or(false, ..)`): `0` is the default, anything else an override.
 const OFF_UNLESS_NONZERO: Rule = Rule::Default(&["0"]);
+/// `e[0] == '0'` in the kernels: off when the text starts with `0`, on (the
+/// default) otherwise.  A leading-zero spelling of the default number is off.
+const UNLESS_0_PREFIX: Rule = Rule::NePrefix(&["0"]);
 /// `var() == "1"`: off unless the text is exactly `1`.
 const ONLY_1: Rule = Rule::Eq(&["1"]);
 
@@ -124,12 +127,12 @@ pub static KNOBS: &[Knob] = &[
     knob!("TENYAK_GDN_CHUNK", Integer, "32", Rule::Int { default: 32 }, Threshold, Engine, CudaGdn, V010,
         "rows per DeltaNet chunk; 64 → 32 adopted (`docs/research/README.md`), the workspace is still sized for 64, and anything that is not a multiple of 4 in 4..=64 reads as 32",
         values = "a multiple of 4, 4..=64", affects_numerics = true, tracking = "#109"),
-    knob!("TENYAK_GDN_CHUNK2", Switch, "on", Rule::Int { default: 1 }, Selector, Check, CudaGdn, V010,
+    knob!("TENYAK_GDN_CHUNK2", Switch, "on", UNLESS_0_PREFIX, Selector, Check, CudaGdn, V010,
         "`0` uses the older GDN chunk kernel (same results)",
-        values = "0 (off) or anything else (on)", tracking = "#107"),
-    knob!("TENYAK_GDN_INV", Switch, "on", Rule::Int { default: 1 }, Selector, Check, CudaGdn, V010,
+        values = "a text starting with `0` (off) or anything else (on)", tracking = "#107"),
+    knob!("TENYAK_GDN_INV", Switch, "on", UNLESS_0_PREFIX, Selector, Check, CudaGdn, V010,
         "`0` keeps the in-loop forward substitution (the reference path); re-read per call, so `gdncheck` A/Bs both in one process",
-        values = "0 (off) or anything else (on)", affects_numerics = true, tracking = "#107"),
+        values = "a text starting with `0` (off) or anything else (on)", affects_numerics = true, tracking = "#107"),
     knob!("TENYAK_GPUPROF", Presence, "off", Rule::Presence, Debug, Engine, EngineCore, V010,
         "sync at stage boundaries and report real GPU time (attribution only, never headline numbers)",
         tracking = "#108"),
@@ -205,9 +208,9 @@ pub static KNOBS: &[Knob] = &[
         CudaShim, STABLE,
         "the cuBLASLt plan cache: `off` disables it, a path overrides where the persisted picks live (per GPU and cuBLASLt version), so results are reproducible on a machine",
         values = "off, or a path", affects_numerics = true),
-    knob!("TENYAK_LT_TUNE", Switch, "on", Rule::Int { default: 1 }, Numerics, Engine, CudaShim, STABLE,
+    knob!("TENYAK_LT_TUNE", Switch, "on", UNLESS_0_PREFIX, Numerics, Engine, CudaShim, STABLE,
         "cuBLASLt autotuning: `0` takes the heuristic's first candidate, because a timed pick can differ from process to process and with it the fp32 summation order",
-        values = "0 (off) or anything else (on)", affects_numerics = true),
+        values = "a text starting with `0` (off) or anything else (on)", affects_numerics = true),
     knob!("TENYAK_MAX_LAYERS", Integer, "all", Rule::Any, Check, Check, EngineCore, V010,
         "run only N layers (forward then returns **empty logits**); `schedcheck` also takes its presence as a dry run, and a value that is not a number runs every layer",
         values = "0..=the model's layer count", affects_numerics = true, tracking = "#108"),
@@ -338,9 +341,9 @@ pub static KNOBS: &[Knob] = &[
     knob!("TENYAK_QSA_SELFCHECK", Integer, "off", Rule::Int { default: 0 }, Check, Check, CudaQsa, V010,
         "indexer scores vs the legacy FMA scorer `k_qsa_score` (the tiled / mma scorers at T >= 32, the decode scorer at T < 32), and selections vs the **lowest-index** `bsearch` select (so rows with more ties at the threshold than slots to fill differ by design; differing rows get an fp64 exact top-k). Not a bit-exact oracle for the select: use `TENYAK_QSA_EXACTCHECK`. Skipped under graph capture, so set `TENYAK_GRAPH_MAX_T=0` for a decode",
         values = "N >= 1", tracking = "#108"),
-    knob!("TENYAK_QSA_TC_COMPACT", Switch, "on", Rule::Int { default: 1 }, Delete, Engine, CudaQsa, V010,
+    knob!("TENYAK_QSA_TC_COMPACT", Switch, "on", UNLESS_0_PREFIX, Delete, Engine, CudaQsa, V010,
         "`0` disables per-warp selection compaction in TC attention",
-        values = "0 (off) or anything else (on)", affects_numerics = true, tracking = "#106"),
+        values = "a text starting with `0` (off) or anything else (on)", affects_numerics = true, tracking = "#106"),
     knob!("TENYAK_QSA_TC_SELFCHECK", Integer, "off", Rule::Int { default: 0 }, Check, Check, CudaQsa, V010,
         "TC attention, compacted vs uncompacted: for N calls, rerun with the identity entry list (the unpacked kernel) and report how far the packed output is",
         values = "N >= 1", tracking = "#108"),
@@ -384,8 +387,9 @@ pub static KNOBS: &[Knob] = &[
         EngineScheduler, STABLE,
         "the multi-stream planner's step cost model in milliseconds, `A + B * E[distinct experts per layer]`; the default is per model, so a value is only the default when it equals that model's own pair",
         values = "A,B"),
-    knob!("TENYAK_SPEC_K", Integer, "2", Rule::Int { default: 2 }, Config, Engine, EngineScheduler, STABLE,
-        "single-stream MTP draft length (max 7); `0` turns speculation off (MTP, DFlash2 or DSpark)",
+    knob!("TENYAK_SPEC_K", Integer, "2 for the MTP head; DFlash2 and DSpark draft their own block length", Rule::Any,
+        Config, Engine, EngineScheduler, STABLE,
+        "single-stream draft length (max 7); `0` turns speculation off (MTP, DFlash2 or DSpark). Unset is not one number: the MTP head drafts 2, while DFlash2 and DSpark draft their own block length, so any value (2 included) is an override",
         values = "0..7 (clamped)"),
     knob!("TENYAK_SPEC_MTP_K", Integer, "2 at ≤ 2 streams, else 1", Rule::Any, Swept, Engine, EngineScheduler, STABLE,
         "MTP drafts per stream in a multi-stream step (the default depends on the stream count, so any value is an override)",

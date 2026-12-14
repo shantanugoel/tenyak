@@ -273,12 +273,18 @@ pub enum Rule {
     EqCi(&'static [&'static str]),
     /// The reader turns it off for exactly these spellings; everything else is the default.
     Ne(&'static [&'static str]),
+    /// The reader turns it off when the text *starts with* one of these
+    /// (`e[0] == '0'` in the kernels); everything else is the default.
+    NePrefix(&'static [&'static str]),
     /// The reader reads exactly these spellings as the row's default, and
     /// anything else as an override: a default-**off** switch read as
     /// `v != "0"`, where `0` (like unset) is the default.  [`Rule::Ne`] is the
     /// same read for a default-**on** switch, where `0` is the override.
     Default(&'static [&'static str]),
-    /// An integer with a fixed default; equal numbers are the default.
+    /// An integer with a fixed default; an equal number written as plain
+    /// digits (after an optional `-`) is the default.  A `+`-signed spelling is
+    /// not: the readers do not share one grammar (`ty_row_knob_parse` refuses
+    /// it), so it is never provably the default.
     Int { default: i64 },
     /// A float with a fixed default; equal numbers are the default.
     Float { default: f64 },
@@ -566,8 +572,14 @@ fn is_default(knob: &Knob, raw: &[u8]) -> bool {
         Rule::Eq(lits) => !lits.contains(&text),
         Rule::EqCi(lits) => !lits.iter().any(|l| l.eq_ignore_ascii_case(text)),
         Rule::Ne(lits) => !lits.contains(&text),
+        Rule::NePrefix(lits) => !lits.iter().any(|l| text.starts_with(l)),
         Rule::Default(lits) => lits.contains(&text),
-        Rule::Int { default } => text.parse::<i64>() == Ok(default),
+        Rule::Int { default } => {
+            // plain digits (after an optional `-`) only: `i64::from_str` also takes a
+            // leading `+`, which the row-crossover grammar refuses at start-up
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && text.parse::<i64>() == Ok(default)
+        }
         Rule::Float { default } => text.parse::<f64>() == Ok(default),
         Rule::Enum { same, .. } => same.contains(&text),
     }

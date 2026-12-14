@@ -554,14 +554,19 @@ fn defaults_are_compared_by_the_read_rule() {
     // an explicit value that reads as the default is not an override
     for (k, v) in [
         ("TENYAK_WARM", "1"),
-        ("TENYAK_SPEC_K", "2"),
-        ("TENYAK_SPEC_K", "02"),          // an equal number
+        ("TENYAK_DECODE_STEPS", "2"),
+        ("TENYAK_DECODE_STEPS", "02"),   // an equal number
         ("TENYAK_DF_TAU", "0.30"),        // an equal float
         ("TENYAK_KV_DTYPE", "auto"),      // an alias of bf16
         ("TENYAK_LOAD_TRACE", "0"),       // `== "1"` is off, and off is the default
         ("TENYAK_MROPE", "1"),            // `!= "0"` is on, and on is the default
         ("TENYAK_NGRAM_DIRECT", "0"),
         ("TENYAK_SKINNY_MAX_M", "016"),   // the row-knob grammar reads 016 as 16
+        ("TENYAK_LT_TUNE", "1"),          // `e[0] == '0'` is off, and on is the default
+        ("TENYAK_GDN_INV", "1"),
+        ("TENYAK_GDN_CHUNK2", "1"),
+        ("TENYAK_QSA_TC_COMPACT", "1"),
+        ("TENYAK_LT_TUNE", "abc"),        // not starting with `0`: still on
     ] {
         let obs = classify(&pairs(&[(k, v)]));
         assert!(obs.overrides.is_empty(), "{k}={v} should be the default, got {obs:?}");
@@ -569,12 +574,17 @@ fn defaults_are_compared_by_the_read_rule() {
     // and the other side of each rule is an override
     for (k, v) in [
         ("TENYAK_WARM", "0"),
-        ("TENYAK_SPEC_K", "3"),
+        ("TENYAK_DECODE_STEPS", "3"),
+        ("TENYAK_SPEC_K", "2"),           // the MTP head's default, but DFlash2 / DSpark draft their own block
         ("TENYAK_DF_TAU", "0.31"),
         ("TENYAK_KV_DTYPE", "fp8"),
         ("TENYAK_LOAD_TRACE", "1"),
         ("TENYAK_MROPE", "0"),
         ("TENYAK_NGRAM_DIRECT", "TRUE"),
+        ("TENYAK_LT_TUNE", "01"),         // a leading zero is off, whatever it parses to
+        ("TENYAK_GDN_INV", "01"),
+        ("TENYAK_QSA_TC_COMPACT", "0"),
+        ("TENYAK_SKINNY_MAX_M", "+16"),   // `ty_row_knob_parse` refuses it: not the default
     ] {
         let obs = classify(&pairs(&[(k, v)]));
         assert_eq!(names(&obs), [k], "{k}={v} should be an override");
@@ -605,7 +615,8 @@ fn presence_and_empty_values() {
 
 #[test]
 fn per_model_and_automatic_defaults_are_always_overrides() {
-    for k in ["TENYAK_SPEC_COST", "TENYAK_SPEC_MTP_K", "TENYAK_MTP", "TENYAK_DFLASH", "TENYAK_MTP_DRAFT_VOCAB"] {
+    for k in ["TENYAK_SPEC_K", "TENYAK_SPEC_COST", "TENYAK_SPEC_MTP_K", "TENYAK_MTP", "TENYAK_DFLASH",
+              "TENYAK_MTP_DRAFT_VOCAB"] {
         let obs = classify(&pairs(&[(k, "1")]));
         assert_eq!(names(&obs), [k], "{k} has no fixed default");
     }
