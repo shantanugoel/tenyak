@@ -1900,8 +1900,7 @@ impl ModelStore {
         ids
     }
 
-    /// The tensor index, for tools that need a tensor's shard and offset
-    /// (the n-gram table's `O_DIRECT` probe, `ngdirect`, uses it).
+    /// The tensor index, for tools that need a tensor's shard and offset.
     pub fn infos(&self) -> &[TensorInfo] {
         &self.infos
     }

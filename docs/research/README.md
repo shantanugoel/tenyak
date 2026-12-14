@@ -56,7 +56,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | `MADV_RANDOM`, 8-thread gather, next-chunk `WILLNEED` | **adopted**: prefill per 2k chunk at 64k 6.3 → 2.06 s (readahead read 200× the bytes) | 7106c9d |
 | Overlap the gather with the previous step; mapped pinned rows | **adopted** | bc48edc, 827b8be |
 | `O_DIRECT` / `io_uring` reads | **rejected**: −6.5% decode, frees no page cache (prefill's `WILLNEED` fills it anyway) | 03099ca |
-| …the same under memory pressure (8 × 128k) | **rejected**: page cache still +3.3%: a free hot-row cache (~22% hits) | — |
+| …the same under memory pressure (8 × 128k) | **rejected**: page cache still +3.3%: a free hot-row cache (~22% hits) | c8a75d5 |
 | Prefetch rows for draft tokens | **rejected**: −3.7% (~144 syscalls to hide a 0.154 ms gather) | f93ebc9 |
 | Wider gather fan-out (rows/8) | **rejected**: −2.5% decode when warm; default stays rows/64 | — |
 | Scheduler readahead of each prompt's next chunk | **adopted**: cold-table first token 28.0 → 17.3 s at 64k, 50.1 → 31.9 s at 128k (warm: 12.5, 26.3 s) | #67 |
@@ -139,7 +139,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Staged `O_DIRECT` → pinned → DMA promotion | **adopted**: cold fully resident 8.19 s (BF16) | 7b9fb5b |
 | `posix_fadvise` eviction of promoted source pages | **adopted**: memory accounting, not speed (`MADV_DONTNEED` keeps the page cache) | ec7b767 |
 | Weight holder process + CUDA IPC | **adopted**: warm first token 0.84 s | `tenyak-hold` |
-| Slab allocator | **rejected**: 19.9 → 36.7 s; for small tensors saves ~13 MiB | aae07f4 |
+| Slab allocator | **rejected**: 19.9 → 36.7 s; for small tensors saves ~13 MiB | aae07f4, 8c9fd21 |
 | THP-backed zero-copy mapping | **rejected**: 162.9 vs 157.8 GB/s; device memory 222 | 46c3d86 |
 | Managed memory + `cudaMemAdvise` | **rejected** (analysis): ~165 vs 241 GB/s device | — |
 | Prefix caching on the fixed-size recurrent state | **adopted**: 64k next-turn TTFT 13.4 → 0.30 s | 85fa1d9 |
