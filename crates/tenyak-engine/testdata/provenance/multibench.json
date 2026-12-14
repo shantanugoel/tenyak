@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "tool": "multibench",
+  "started_unix_s": 1797265352,
+  "provenance": {
+    "kernel_id": null,
+    "numerics_epoch": null,
+    "lt_table_hash": null,
+    "git_sha": "d43e64edcc0f4d4707c80391d89f36f1a30ffc66",
+    "dirty": false,
+    "model_fingerprint": "2a18a90ec5e64083f21144bef763d76322156d5f6f3f9bca89f5bb0141147da0",
+    "knobs": {
+      "TENYAK_SPEC_K": "0"
+    },
+    "coded": {
+      "phase": "ready",
+      "matrices": 279,
+      "ready_s": 0.296097762
+    },
+    "mem_available_start_gib": 111.69737243652344,
+    "mem_available_min_gib": 40.20645523071289,
+    "gpu_clock_mhz": 2093,
+    "mem_clock_mhz": null,
+    "cublaslt_version": 130101,
+    "kv_dtype": "bf16",
+    "holder_mapped": false
+  },
+  "metrics": {
+    "prompt_tokens": [
+      51,
+      67
+    ],
+    "decode": 64,
+    "repeat": 2,
+    "slots": 2,
+    "max_len": 147,
+    "budget": 118,
+    "kv_cache_bytes": null,
+    "spec_k": 0,
+    "drafter": null,
+    "readahead_dropped": 0,
+    "cmp": [
+      {
+        "request": 0,
+        "len": 64,
+        "ref_len": 64,
+        "matched": 64,
+        "identical": true,
+        "first_diff": null
+      },
+      {
+        "request": 1,
+        "len": 64,
+        "ref_len": 64,
+        "matched": 64,
+        "identical": true,
+        "first_diff": null
+      }
+    ],
+    "summary": {
+      "cold_tps": 22.858984223481986,
+      "steady_mean_tps": 55.35933942958552,
+      "steady_min_tps": 55.35933942958552,
+      "steady_max_tps": 55.35933942958552
+    },
+    "passes": [
+      {
+        "pass": 1,
+        "steady": false,
+        "barrier_s": null,
+        "prefill_first_ms": 6975.073327,
+        "decode_tokens": 126,
+        "decode_ms": 5512.05595,
+        "decode_tps": 22.858984223481986,
+        "steps": 63,
+        "spec_steps": 0,
+        "drafts": 0,
+        "accepted": 0,
+        "state": {
+          "before": {
+            "resident": false,
+            "warming": true,
+            "resident_gib": 2.4729485511779785,
+            "coded": "pending",
+            "coded_matrices": 0,
+            "coded_ready_s": null,
+            "graphs": 0
+          },
+          "after": {
+            "resident": false,
+            "warming": true,
+            "resident_gib": 66.51405858248472,
+            "coded": "pending",
+            "coded_matrices": 0,
+            "coded_ready_s": null,
+            "graphs": 0
+          }
+        },
+        "graphs": {
+          "hits": 0,
+          "captures": 0,
+          "capture_failures": 0,
+          "misses_eager": 63,
+          "eager_steps_ungraphable": 1,
+          "flushes": 0,
+          "evicted_entries": 0,
+          "invalidated_entries": 0,
+          "steps": 64,
+          "consistent": true
+        },
+        "lookup": null,
+        "spec_timing": null,
+        "kv": {
+          "kind": "dense",
+          "state_gib": 0.12659797817468643,
+          "live_peak": 2
+        },
+        "matches_pass1": null
+      },
+      {
+        "pass": 2,
+        "steady": true,
+        "barrier_s": 0.437089729,
+        "prefill_first_ms": 200.573446,
+        "decode_tokens": 126,
+        "decode_ms": 2276.0387189999997,
+        "decode_tps": 55.35933942958552,
+        "steps": 63,
+        "spec_steps": 0,
+        "drafts": 0,
+        "accepted": 0,
+        "state": {
+          "before": {
+            "resident": true,
+            "warming": false,
+            "resident_gib": 67.69374608248472,
+            "coded": "ready",
+            "coded_matrices": 279,
+            "coded_ready_s": 0.296097762,
+            "graphs": 0
+          },
+          "after": {
+            "resident": true,
+            "warming": false,
+            "resident_gib": 67.69374608248472,
+            "coded": "ready",
+            "coded_matrices": 279,
+            "coded_ready_s": 0.296097762,
+            "graphs": 1
+          }
+        },
+        "graphs": {
+          "hits": 62,
+          "captures": 1,
+          "capture_failures": 0,
+          "misses_eager": 0,
+          "eager_steps_ungraphable": 1,
+          "flushes": 0,
+          "evicted_entries": 0,
+          "invalidated_entries": 0,
+          "steps": 64,
+          "consistent": true
+        },
+        "lookup": null,
+        "spec_timing": null,
+        "kv": {
+          "kind": "dense",
+          "state_gib": 0.12659797817468643,
+          "live_peak": 2
+        },
+        "matches_pass1": true
+      }
+    ]
+  }
+}

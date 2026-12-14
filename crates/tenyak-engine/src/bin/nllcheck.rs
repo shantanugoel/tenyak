@@ -29,9 +29,15 @@
 //! `1` makes the tail's KLD cover every decoded position.  The aggregate `kld:`
 //! line always covers the `--kld-stride` positions only, whatever the tail
 //! stride.
+//!
+//! `--json PATH` writes the run's provenance and printed metrics (schema:
+//! `tenyak_engine::provenance`); stdout is unchanged.
 
 use std::path::Path;
 
+use serde_json::Value;
+use tenyak_engine::benchstate::{self, BenchState};
+use tenyak_engine::provenance::{self, PathArg, Run};
 use tenyak_engine::Engine;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -41,6 +47,22 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 fn main() {
     knobs::scan();
     let args: Vec<String> = std::env::args().collect();
+    // `--json PATH` (refused before any model work).  With no model argument the index below
+    // panics exactly as it always did, so the flag is only parsed once there is one.
+    let path_args: Vec<String> = ["--ids", "--save", "--cmp", "--kld-save", "--kld-cmp"]
+        .iter()
+        .filter_map(|name| arg(&args, name))
+        .collect();
+    let others: Vec<PathArg<'_>> = path_args.iter().map(|p| PathArg::File(p.as_str())).collect();
+    let run = if args.len() >= 2 {
+        match provenance::parse_json_arg(&args, &others) {
+            Ok(Some(path)) => Some(Run::start("nllcheck", path)),
+            Ok(None) => None,
+            Err(e) => benchstate::fail(&format!("nllcheck: {e}")),
+        }
+    } else {
+        None
+    };
     let model = Path::new(&args[1]);
     // in this model's ids (`tenyak_engine::benchprompt`, issue #53)
     let ids: Vec<u32> = tenyak_engine::benchprompt::PromptLoader::new(model)
@@ -135,16 +157,19 @@ fn main() {
         }
     }
     let mean = out.iter().map(|o| o.1).sum::<f64>() / out.len() as f64;
+    let positions = out.len();
+    let ppl = mean.exp();
     println!(
         "{} positions, chunk {chunk}, kv {}: mean NLL {mean:.6} (ppl {:.4})",
-        out.len(),
+        positions,
         e.kv_dtype().name(),
-        mean.exp()
+        ppl
     );
     if let Some(f) = arg(&args, "--save") {
         let s: String = out.iter().map(|(a, l)| format!("{a} {l:.9}\n")).collect();
         std::fs::write(f, s).unwrap();
     }
+    let mut kld_reference: Option<(usize, f64)> = None;
     if let Some(f) = &kld_save {
         let mut t = String::new();
         for (pos, lse, mass, top) in &kld_ref {
@@ -155,18 +180,21 @@ fn main() {
             t.push('\n');
         }
         std::fs::write(f, t).unwrap();
+        let ref_positions = kld_ref.len();
+        let ref_mass = kld_ref.iter().map(|r| r.2).sum::<f64>() / kld_ref.len().max(1) as f64;
         println!(
             "kld reference: {} positions (stride {kld_stride}{}), top-{kld_k}, mean captured mass {:.6}",
-            kld_ref.len(),
+            ref_positions,
             if decode > 0 && kld_tail_stride != kld_stride {
                 format!(", tail stride {kld_tail_stride}")
             } else {
                 String::new()
             },
-            kld_ref.iter().map(|r| r.2).sum::<f64>() / kld_ref.len().max(1) as f64
+            ref_mass
         );
+        kld_reference = Some((ref_positions, ref_mass));
     }
-    let kld_line = |label: &str, v: &[(usize, f64, f64)]| {
+    let kld_line = |label: &str, v: &[(usize, f64, f64)]| -> (usize, f64, f64, f64) {
         let mut k: Vec<f64> = v.iter().map(|x| x.1).collect();
         k.sort_by(|a, b| a.total_cmp(b));
         let mean = k.iter().sum::<f64>() / k.len() as f64;
@@ -179,16 +207,15 @@ fn main() {
             p99,
             mass
         );
+        (k.len(), mean, p99, mass)
     };
     // the aggregate: the --kld-stride grid only, so a denser tail does not move it
     let grid: Vec<(usize, f64, f64)> = kld_vals.iter().filter(|x| x.0.is_multiple_of(kld_stride)).cloned().collect();
-    if !grid.is_empty() {
-        kld_line("", &grid);
-    }
+    let kld_block = (!grid.is_empty()).then(|| kld_line("", &grid));
     let tail_kld: Vec<(usize, f64, f64)> = kld_vals.iter().filter(|x| decode > 0 && x.0 >= tail_start).cloned().collect();
-    if !tail_kld.is_empty() {
-        kld_line("decoded tail ", &tail_kld);
-    }
+    let tail_kld_block = (!tail_kld.is_empty()).then(|| kld_line("decoded tail ", &tail_kld));
+    let mut comparison: Option<(usize, usize, f64, f64, f64, f64, f64)> = None;
+    let mut tail_comparison: Option<(usize, usize, f64, f64)> = None;
     if let Some(f) = arg(&args, "--cmp") {
         let r: Vec<(u32, f64)> = std::fs::read_to_string(f)
             .unwrap()
@@ -204,10 +231,12 @@ fn main() {
         let mad = d.iter().map(|x| x.abs()).sum::<f64>() / m as f64;
         let maxd = d.iter().fold(0f64, |a, x| a.max(x.abs()));
         let rmean = r[..m].iter().map(|o| o.1).sum::<f64>() / m as f64;
+        let mean_dnll = mean - rmean;
         println!(
             "vs ref: argmax agree {agree}/{m}, mean NLL {mean:.6} vs {rmean:.6} ({:+.2e}), mean |dNLL| {mad:.3e}, max {maxd:.3e}",
-            mean - rmean
+            mean_dnll
         );
+        comparison = Some((agree, m, mean, rmean, mean_dnll, mad, maxd));
         if decode > 0 && m == out.len() {
             // the decoded positions alone
             let a = m - decode;
@@ -215,6 +244,50 @@ fn main() {
             let dm = (a..m).map(|i| out[i].1 - r[i].1).sum::<f64>() / decode as f64;
             let mad = (a..m).map(|i| (out[i].1 - r[i].1).abs()).sum::<f64>() / decode as f64;
             println!("decoded tail: argmax agree {agree}/{decode}, mean dNLL {dm:+.2e}, mean |dNLL| {mad:.3e}");
+            tail_comparison = Some((agree, decode, dm, mad));
         }
+    }
+    if let Some(run) = run {
+        let last = BenchState::read(&e);
+        let kld_json = |b: Option<(usize, f64, f64, f64)>| b.map_or(Value::Null, |(positions, mean, p99, mass)| {
+            serde_json::json!({
+                "positions": positions,
+                "mean": provenance::num(mean),
+                "p99": provenance::num(p99),
+                "mean_captured_mass": provenance::num(mass),
+            })
+        });
+        let metrics = serde_json::json!({
+            "positions": positions,
+            "chunk": chunk,
+            "decode": decode,
+            "mean_nll": provenance::num(mean),
+            "ppl": provenance::num(ppl),
+            "kld_k": kld_k,
+            "kld_stride": kld_stride,
+            "kld_tail_stride": kld_tail_stride,
+            "kld_reference": kld_reference.map_or(Value::Null, |(positions, mass)| serde_json::json!({
+                "positions": positions,
+                "mean_captured_mass": provenance::num(mass),
+            })),
+            "kld": kld_json(kld_block),
+            "tail_kld": kld_json(tail_kld_block),
+            "comparison": comparison.map_or(Value::Null, |(agree, compared, mean_nll, ref_mean_nll, mean_dnll, mean_abs_dnll, max_abs_dnll)| serde_json::json!({
+                "agree": agree,
+                "compared": compared,
+                "mean_nll": provenance::num(mean_nll),
+                "ref_mean_nll": provenance::num(ref_mean_nll),
+                "mean_dnll": provenance::num(mean_dnll),
+                "mean_abs_dnll": provenance::num(mean_abs_dnll),
+                "max_abs_dnll": provenance::num(max_abs_dnll),
+            })),
+            "tail_comparison": tail_comparison.map_or(Value::Null, |(agree, compared, mean_dnll, mean_abs_dnll)| serde_json::json!({
+                "agree": agree,
+                "compared": compared,
+                "mean_dnll": provenance::num(mean_dnll),
+                "mean_abs_dnll": provenance::num(mean_abs_dnll),
+            })),
+        });
+        run.finish(&e, &last, metrics);
     }
 }

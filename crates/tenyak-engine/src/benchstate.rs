@@ -237,22 +237,41 @@ pub fn fail(msg: &str) -> ! {
     std::process::exit(2);
 }
 
+/// What `multibench`'s closing line reports, and what its `--json` writes (#93).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecodeStats {
+    /// pass 1's tok/s: never averaged in
+    pub cold: f64,
+    /// passes 2..N as `(mean, min, max)`; `None` when there is no steady pass
+    pub steady: Option<(f64, f64, f64)>,
+    /// how many passes the list holds
+    pub passes: usize,
+}
+
+/// The cold pass apart from the steady ones; `None` for an empty list.
+pub fn decode_stats(tps: &[f64]) -> Option<DecodeStats> {
+    let (cold, steady) = tps.split_first()?;
+    let steady = (!steady.is_empty()).then(|| {
+        let mean = steady.iter().sum::<f64>() / steady.len() as f64;
+        let lo = steady.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = steady.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (mean, lo, hi)
+    });
+    Some(DecodeStats { cold: *cold, steady, passes: tps.len() })
+}
+
 /// `multibench`'s closing line: the cold pass 1 apart from the steady passes 2..N, which are
 /// the ones a comparison reads.  The cold pass is never averaged in.
 pub fn decode_summary(tps: &[f64]) -> String {
-    let Some((cold, steady)) = tps.split_first() else {
+    let Some(DecodeStats { cold, steady, passes }) = decode_stats(tps) else {
         return "decode tok/s: no pass".to_string();
     };
-    if steady.is_empty() {
-        return format!("decode tok/s: cold pass 1 {cold:.2}; no steady pass (--repeat 1)");
+    match steady {
+        None => format!("decode tok/s: cold pass 1 {cold:.2}; no steady pass (--repeat 1)"),
+        Some((mean, lo, hi)) => format!(
+            "decode tok/s: cold pass 1 {cold:.2}; steady passes 2-{passes}: mean {mean:.2}, min {lo:.2}, max {hi:.2}"
+        ),
     }
-    let mean = steady.iter().sum::<f64>() / steady.len() as f64;
-    let lo = steady.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = steady.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    format!(
-        "decode tok/s: cold pass 1 {cold:.2}; steady passes 2-{}: mean {mean:.2}, min {lo:.2}, max {hi:.2}",
-        tps.len()
-    )
 }
 
 #[cfg(test)]
@@ -372,6 +391,21 @@ mod tests {
         );
         assert_eq!(decode_summary(&[100.0, 150.0]), "decode tok/s: cold pass 1 100.00; steady passes 2-2: mean 150.00, min 150.00, max 150.00");
         assert_eq!(decode_summary(&[99.5]), "decode tok/s: cold pass 1 99.50; no steady pass (--repeat 1)");
+        assert_eq!(decode_summary(&[]), "decode tok/s: no pass");
+    }
+
+    #[test]
+    fn decode_stats_split_cold_from_steady() {
+        assert_eq!(decode_stats(&[]), None);
+        assert_eq!(decode_stats(&[99.5]), Some(DecodeStats { cold: 99.5, steady: None, passes: 1 }));
+        assert_eq!(
+            decode_stats(&[100.0, 150.0, 170.0]),
+            Some(DecodeStats { cold: 100.0, steady: Some((160.0, 150.0, 170.0)), passes: 3 })
+        );
+        // the cold pass is never part of the steady mean, min or max
+        let s = decode_stats(&[1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(s.steady, Some((2.5, 2.0, 3.0)));
+        assert_eq!(s.passes, 3);
     }
 
     fn run(

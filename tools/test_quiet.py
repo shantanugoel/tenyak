@@ -11,7 +11,9 @@ process it ever signals, and only by PID.
 
 `GateModelsTest` (tools/test_gate_models.py, issue #94) is imported at module
 scope and runs here too, so `tools/gate unit` covers the model manifest with the
-same CPU-only Python test command.
+same CPU-only Python test command.  `ProvenanceTest` (tools/test_provenance.py,
+issue #93) is imported the same way: the bench `--json` schema and its
+agreement with the printed metrics.
 """
 
 import contextlib
@@ -41,6 +43,7 @@ LOCKS = ("gpu.lock", "gpu.bench.lock", "gpu.mem.lock")
 if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_gate_models import GateModelsTest  # noqa: E402,F401  the shared runner's second suite
+from test_provenance import ProvenanceTest  # noqa: E402,F401  the bench --json suite (issue #93)
 
 # a holder: opens and locks one file, then waits for its stdin to close
 HOLDER = r"""
