@@ -144,8 +144,7 @@ class KnobPolicyTest(unittest.TestCase):
         good = json.loads(pathlib.Path(REAL_ROOT, "tools", "knob-policy.json").read_text())
         for name, mutate in [
             ("not json", None),
-            ("wrong schema", lambda p: p.update(schema=2)),
-            ("empty launcher", lambda p: p.update(launcher=[])),
+            ("wrong schema", lambda p: p.update(schema=2)),            ("empty launcher", lambda p: p.update(launcher=[])),
             ("a name that is not TENYAK_*", lambda p: p.update(dropped=["HOLD"])),
             ("overlapping sets", lambda p: p.update(dropped=p["launcher"])),
             ("no own kernel directory", lambda p: p.update(own_kernels="")),
@@ -170,6 +169,15 @@ class KnobPolicyTest(unittest.TestCase):
         # a missing file is the same refusal, never a default
         with self.assertRaises(mod.KnobPolicyError):
             mod.load_knob_policy(os.path.join(self.base, "nowhere"))
+        # valid JSON that is not an object is refused too, not an AttributeError
+        for text in ("[]", "null", "3"):
+            with self.subTest(text):
+                root = os.path.join(self.base, "not-an-object-" + re.sub(r"\W+", "", text))
+                os.makedirs(os.path.join(root, "tools"), exist_ok=True)
+                pathlib.Path(root, "tools", "knob-policy.json").write_text(text)
+                with self.assertRaises(mod.KnobPolicyError) as x:
+                    mod.load_knob_policy(root)
+                self.assertIn("knob-policy.json", str(x.exception))
 
     def test_expiry_is_numeric(self):
         mod = gate_module()
@@ -191,6 +199,12 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertEqual(mod.engine_version(REAL_ROOT), (0, 9, 0))
         root = self.root(engine_version="0.10.0", name="v010")
         self.assertEqual(mod.engine_version(root), (0, 10, 0))
+        # a version that is not x.y.z is an error, never a silently truncated tuple
+        for v in ("0.10", "0.10.0.1", "0.10.x"):
+            with self.subTest(v):
+                bad = self.root(engine_version=v, name="v" + re.sub(r"\W+", "", v))
+                with self.assertRaises(ValueError):
+                    mod.engine_version(bad)
 
     # ---- env_check --------------------------------------------------------
     def test_kernel_directory_paths(self):

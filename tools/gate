@@ -198,6 +198,8 @@ def load_knob_policy(root):
             p = json.load(f)
     except (OSError, ValueError) as x:
         raise KnobPolicyError(f"{KNOB_POLICY}: {x}; regenerate with `{KNOB_REGEN}`") from None
+    if not isinstance(p, dict):
+        raise KnobPolicyError(f"{KNOB_POLICY}: not a JSON object; regenerate with `{KNOB_REGEN}`")
     bad = []
 
     def names(key, want_list=True):
@@ -250,7 +252,10 @@ def engine_version(root):
     """crates/tenyak-engine's package version as a numeric tuple: the expiry authority."""
     with open(os.path.join(root, "crates/tenyak-engine/Cargo.toml"), "rb") as f:
         v = tomllib.load(f)["package"]["version"]
-    return tuple(int(x) for x in v.split(".")[:3])
+    parts = v.split(".")
+    if len(parts) != 3:
+        raise ValueError(f"version {v!r} is not x.y.z")
+    return tuple(int(x) for x in parts)
 
 
 def check_knob_expiry(policy, version):
