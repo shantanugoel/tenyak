@@ -248,7 +248,7 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve) and `tools/test_quiet.py` (the quiet window's own tests) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
+| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve) and `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
 | `fast` | tiny-model suite (`qsaselcheck` (the QSA selects against a CPU reference and the decode scorer against `k_qsa_score`, bit for bit), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV — and `prefixcheck --faults` on tiny Qwen MTP and tiny Inkling at default KV), `hccheck --small-coded` (the coded decode hyper-connection mixes against the raw kernels, bit for bit, T = 1..16, with a zero-trailer negative control that must fail; #71), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), `gpu_prefix_fingerprint` (the prefix-store fingerprint of the tiny Qwen4 and Inkling checkpoints, pinned byte for byte), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
 | `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 22 of them (with the coded-GEMM and coded-HC checks and Inkling's `inkattncheck` / `inkmoedcheck`), racecheck on 12 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present) |
@@ -263,6 +263,21 @@ never in `--lib`, so `cargo test --lib` (and `tools/gate unit`) needs no GPU. Th
 that need checkpoint weights or an optional checkpoint — Inkling-2-Mini's store and
 the FP8 config — are standalone targets in `crates/tenyak-model/tests/`, run at the
 start of the `inkling` and `fp8` stages.
+
+The checkpoints, fixtures, drafters, prompt sets, KV formats and each preset's
+published floors live in [`bench/models.toml`](../bench/models.toml), which
+`tools/gate` loads with Python 3.11+'s `tomllib`: one `[models.<id>]` per real
+checkpoint, one `[presets.<id>]` per daily preset. The step lists and commands are
+unchanged; the manifest only says which checkpoint and fixture each recipe uses, and
+`unit` checks the schema and that every path it references outside `models/` and
+`refdata/` is tracked and on disk. The report's `## model × check` section gives
+each model a PASS / FAIL / not run / not applicable per logical check, so a gap is
+visible: `not run` also covers a check no stage runs yet, a re-seeded reference or
+an allowed drift, and a metric that was filtered out or has no baseline, and a row
+marked `(shared by arch)` is one tiny-fixture or kernel run standing in for every
+checkpoint of that architecture, never the real weights. The verified max contexts
+and their headroom floor are data in the manifest, not something the gate schedules;
+the method is [`bench/README.md`](bench/README.md) and #114 re-measures them.
 
 A perf metric outside its tolerance (prefill 2.5%, decode 2%, multibench 3%,
 cold 12%, warm 15%: a few times run-to-run noise) is not failed on the spot:
@@ -460,8 +475,9 @@ growth from rel ~1e-5).
 | path | what | in git |
 |---|---|---|
 | `bench/prompts/` | the gate's and benchmarks' chat prompts (`.json` + tokenized `.ids`) | yes |
+| `bench/models.toml` | the gate's models, fixtures, drafters, prompt sets, KV formats and per-preset floors | yes |
 | `bench/baseline.json`, `bench/ref/` | the perf baseline and plain-decoding reference outputs (this machine's) | yes |
-| `tools/oracle/tiny-model*`, `tools/oracle/goldens/` | tiny test models and their HF goldens | yes |
+| `tools/oracle/tiny-model*`, `tools/oracle/tiny-inkling2`, `tools/oracle/goldens/` | tiny test models and their HF goldens | yes |
 | `tools/oracle/requirements.lock` | the oracle venv's exact packages | yes |
 | `refdata/` | third-party prompts (`prompts/`), real-checkpoint goldens (`oracle/`, `mm/`), image corpora, tokenizer references, upstream modeling code, the oracle venv | no (~6 GB) |
 | `refdata/imgproc-work/inkling2/` | Inkling image-processor goldens the `--lib` test compares bit for bit (see below) | no (~7.4 MB) |
@@ -574,8 +590,9 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `crates/tenyak-serve` | sampler, grammars, logprobs, the HTTP server ([README](../crates/tenyak-serve/README.md)) |
 | `kernels/` | the CUDA kernels |
 | `tools/gate`, `tools/gpu` | the merge gate and the GPU lease |
+| `tools/gate_models.py` | `bench/models.toml`: the gate's model manifest and the report's model × check matrix |
 | `tools/quiet`, `tools/quiet_lock.py` | the host quiet window: `tools/quiet` wraps one foreground host job, the module is what `tools/gpu` and the gate share |
-| `tools/test_quiet.py` | the quiet window's tests (the gate's `unit` stage runs them) |
+| `tools/test_quiet.py`, `tools/test_gate_models.py` | the quiet window's and the model manifest's tests (the gate's `unit` stage runs them) |
 | `tools/docrefs` | checks that every `*.rs` reference in the docs resolves to a tracked file (the gate's `unit` stage runs it) |
 | `tools/oracle/` | the HF correctness oracle and golden dumpers |
 | `tools/refbench/` | the llama.cpp reference harness |

@@ -8,6 +8,10 @@ touched, and no live `kache` process is started or stopped.  Every child starts
 from an environment with no inherited `TENYAK_*` variable, only the descriptors
 a test means to pass, and bounded waits; a child this file starts is the only
 process it ever signals, and only by PID.
+
+`GateModelsTest` (tools/test_gate_models.py, issue #94) is imported at module
+scope and runs here too, so `tools/gate unit` covers the model manifest with the
+same CPU-only Python test command.
 """
 
 import contextlib
@@ -28,8 +32,12 @@ import unittest
 
 REAL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = os.path.join(REAL_ROOT, "tmp", f"quiet-tests-{os.getpid()}")
-TOOLS = ("quiet", "quiet_lock.py", "gpu", "gate")
+TOOLS = ("quiet", "quiet_lock.py", "gpu", "gate", "gate_models.py")
 LOCKS = ("gpu.lock", "gpu.bench.lock", "gpu.mem.lock")
+
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_gate_models import GateModelsTest  # noqa: E402,F401  the shared runner's second suite
 
 # a holder: opens and locks one file, then waits for its stdin to close
 HOLDER = r"""
@@ -108,6 +116,9 @@ class Roots:
         for f in TOOLS:
             shutil.copy2(os.path.join(REAL_ROOT, "tools", f), os.path.join(self.main, "tools", f))
         open(os.path.join(self.main, "tools", "coldcache"), "w").close()  # a NEEDS entry, never run
+        # the gate loads its model manifest at import: the disposable root needs its own copy
+        os.makedirs(os.path.join(self.main, "bench"), exist_ok=True)
+        shutil.copy2(os.path.join(REAL_ROOT, "bench", "models.toml"), os.path.join(self.main, "bench", "models.toml"))
         for lock in LOCKS:
             open(os.path.join(self.main, "tmp", lock), "w").close()
         git(self.main, "init", "-q", "-b", "main")
