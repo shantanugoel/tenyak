@@ -121,16 +121,6 @@ impl KvSnap {
     }
 }
 
-/// One `--cmp` row: counts only, never a token sequence.
-struct CmpRow {
-    request: usize,
-    len: usize,
-    ref_len: usize,
-    matched: usize,
-    identical: bool,
-    first_diff: Option<usize>,
-}
-
 /// Everything one pass prints, typed until the run's last timer has stopped.
 struct Pass {
     pass: usize,
@@ -556,14 +546,15 @@ fn main() {
             std::fs::write(format!("{d}/{i}.out"), s.join("\n")).unwrap();
         }
     }
-    let mut cmp_rows: Option<Vec<CmpRow>> = None;
+    let mut cmp_rows: Option<Vec<provenance::CmpRow>> = None;
     if let Some(d) = arg(&args, "--cmp") {
-        let mut rows: Vec<CmpRow> = Vec::new();
+        let mut rows: Vec<provenance::CmpRow> = Vec::new();
         for (i, o) in first.iter().enumerate() {
             let r = read_ids(&format!("{d}/{i}.out"));
             let m = r.len().min(o.len());
-            let diff = (0..m).find(|&j| r[j] != o[j]);
-            match diff {
+            // one scan, used by both the text and the row
+            let row = provenance::cmp_row(i, &r, o);
+            match row.first_diff {
                 None if r.len() == o.len() => {
                     println!("request {i} ({}): identical over {m} tokens", files[i])
                 }
@@ -579,14 +570,7 @@ fn main() {
                 ),
             }
             if capturing {
-                rows.push(CmpRow {
-                    request: i,
-                    len: o.len(),
-                    ref_len: r.len(),
-                    matched: m,
-                    identical: diff.is_none(),
-                    first_diff: diff,
-                });
+                rows.push(row);
             }
         }
         if capturing {

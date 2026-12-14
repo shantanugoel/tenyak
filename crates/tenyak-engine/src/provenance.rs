@@ -66,7 +66,10 @@
 //!   each `{calls, wall_s, total_s, stages: {name: s}}` (null unless `TENYAK_PROFILE` is on).
 //! * `multibench`: `prompt_tokens[], decode, repeat, slots, max_len, budget`, nullable
 //!   `kv_cache_bytes`, `spec_k`, nullable `drafter`, `readahead_dropped`, nullable `cmp[]`
-//!   `{request, len, ref_len, matched, identical, first_diff}`, nullable `summary {cold_tps,
+//!   `{request, len, ref_len, matched, identical, first_diff}` (`matched` counts the leading
+//!   tokens that agree: the first differing index, or the compared length; `identical` needs
+//!   equal tokens *and* the same length, so a truncated or extended run is not identical;
+//!   `first_diff` is that index or `null`), nullable `summary {cold_tps,
 //!   steady_mean_tps, steady_min_tps, steady_max_tps}`, and `passes[]` — `pass`, `steady`,
 //!   nullable `barrier_s`, `prefill_first_ms`, `decode_tokens`, `decode_ms`, `decode_tps`,
 //!   `steps`, `spec_steps`, `drafts`, `accepted`, `state {before, after}`, `graphs`, nullable
@@ -502,6 +505,42 @@ pub fn knobs_json(pairs: &[(&str, String)]) -> Value {
     Value::Object(m)
 }
 
+/// One `--cmp` row of `multibench`: counts only, never a token sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CmpRow {
+    pub request: usize,
+    /// this run's output length
+    pub len: usize,
+    /// the saved reference's length
+    pub ref_len: usize,
+    /// the leading tokens that agree: the first differing index, or the compared length
+    pub matched: usize,
+    /// every compared token equal *and* the same length
+    pub identical: bool,
+    /// the first differing token index, when the compared prefix has one
+    pub first_diff: Option<usize>,
+}
+
+/// The `--cmp` row for one request: `reference` is the saved output, `candidate` this run's.
+///
+/// `identical` needs the same length as well as equal tokens: a candidate that stops early (or
+/// runs longer) matches every compared token and is still not identical, which is what the text
+/// prints (`identical over N tokens, lengths A vs B`, a line the gate's
+/// `identical over \d+ tokens$` does not match).  `matched` counts the leading tokens that
+/// agree, not the compared length.
+pub fn cmp_row(request: usize, reference: &[u32], candidate: &[u32]) -> CmpRow {
+    let m = reference.len().min(candidate.len());
+    let diff = (0..m).find(|&j| reference[j] != candidate[j]);
+    CmpRow {
+        request,
+        len: candidate.len(),
+        ref_len: reference.len(),
+        matched: diff.unwrap_or(m),
+        identical: diff.is_none() && reference.len() == candidate.len(),
+        first_diff: diff,
+    }
+}
+
 /// Everything [`Run::finish`] reads from the process, typed until the object is built.
 pub struct Stamp {
     pub tool: &'static str,
@@ -830,6 +869,44 @@ mod tests {
         let v = knobs_json(&[("A", "1".to_string()), ("B", "two".to_string())]);
         assert_eq!(v, serde_json::json!({"A": "1", "B": "two"}));
         assert_eq!(knobs_json(&[]), serde_json::json!({}));
+    }
+
+    #[test]
+    fn cmp_row_identical_needs_the_same_length() {
+        assert_eq!(
+            cmp_row(0, &[1, 2, 3], &[1, 2, 3]),
+            CmpRow { request: 0, len: 3, ref_len: 3, matched: 3, identical: true, first_diff: None }
+        );
+        // a candidate that stops early matches every compared token and is still not identical
+        assert_eq!(
+            cmp_row(1, &[1, 2, 3, 4], &[1, 2, 3]),
+            CmpRow { request: 1, len: 3, ref_len: 4, matched: 3, identical: false, first_diff: None }
+        );
+        // ... and one that runs longer
+        assert_eq!(
+            cmp_row(2, &[1, 2], &[1, 2, 3]),
+            CmpRow { request: 2, len: 3, ref_len: 2, matched: 2, identical: false, first_diff: None }
+        );
+        // nothing to compare: equal only when both sides are empty
+        assert!(cmp_row(3, &[], &[]).identical);
+        assert!(!cmp_row(4, &[], &[1]).identical);
+    }
+
+    #[test]
+    fn cmp_row_counts_the_matching_prefix() {
+        // a token diff at position j: `matched` is j, not the compared length
+        assert_eq!(
+            cmp_row(0, &[1, 2, 3, 4], &[1, 2, 9, 4]),
+            CmpRow { request: 0, len: 4, ref_len: 4, matched: 2, identical: false, first_diff: Some(2) }
+        );
+        // a diff at the very first token
+        assert_eq!(
+            cmp_row(1, &[1, 2], &[9, 2]),
+            CmpRow { request: 1, len: 2, ref_len: 2, matched: 0, identical: false, first_diff: Some(0) }
+        );
+        // a diff past the shorter side is never compared
+        let short = cmp_row(2, &[1, 2, 3], &[1, 2]);
+        assert_eq!((short.matched, short.first_diff, short.identical), (2, None, false));
     }
 
     #[test]
