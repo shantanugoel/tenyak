@@ -22,9 +22,9 @@ import io
 import json
 import os
 import pathlib
-import re
 import shutil
 import sys
+import tempfile
 import time
 import tomllib
 import types
@@ -32,7 +32,6 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REAL_ROOT = os.path.dirname(HERE)
-BASE = os.path.join(REAL_ROOT, "tmp", f"gate-models-tests-{os.getpid()}")
 
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
@@ -363,9 +362,12 @@ class GateModelsTest(unittest.TestCase):
         self._path = list(sys.path)
         for k in [k for k in os.environ if k.startswith("TENYAK_")]:
             del os.environ[k]
-        self.base = os.path.join(BASE, re.sub(r"\W+", "-", self.id().rsplit(".", 1)[-1]))
-        os.makedirs(self.base, exist_ok=True)
-        self._runs = []
+        # a private root for every Gate this test builds (#168): `tools/gate unit` runs
+        # this suite inside its own run, and a Gate built on the real root could share --
+        # and then delete -- that run's directory.  The context removes only this tree.
+        tmp = os.path.join(REAL_ROOT, "tmp")
+        os.makedirs(tmp, exist_ok=True)
+        self.base = self.enterContext(tempfile.TemporaryDirectory(dir=tmp, prefix="gate-models-tests-"))
 
     def tearDown(self):
         os.chdir(self._cwd)
@@ -374,11 +376,16 @@ class GateModelsTest(unittest.TestCase):
         sys.modules.clear()
         sys.modules.update(self._modules)
         sys.path[:] = self._path
-        shutil.rmtree(self.base, ignore_errors=True)
-        for d in self._runs:
-            shutil.rmtree(d, ignore_errors=True)
 
     # ---- helpers ---------------------------------------------------------
+    def make_gate(self, mod, args):
+        """`mod`'s Gate with ROOT inside this test's own disposable directory: the run
+        directory it creates and the knob policy it reads both stay there."""
+        mod.ROOT = self.base
+        os.makedirs(os.path.join(self.base, "tools"), exist_ok=True)
+        shutil.copy2(os.path.join(REAL_ROOT, mod.KNOB_POLICY), os.path.join(self.base, mod.KNOB_POLICY))
+        return mod.Gate(args)
+
     def catalog(self):
         return gm.load_models(REAL_ROOT)
 
@@ -741,15 +748,11 @@ class GateModelsTest(unittest.TestCase):
         """The matrix lands before `## time`, the legacy fields are untouched, and a
         secret never reaches the report."""
         c = self.catalog()
-        mod = gate_module()
         os.environ["TENYAK_API_KEY"] = "s3cret-value"
         args = types.SimpleNamespace(stages=["fast"], update_baseline=False, merge_baseline=False,
                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
                                     baseline_file=None, allow_env=True)
-        g = mod.Gate(args)
-        self._runs.append(g.dir)
-        g.dir = os.path.join(self.base, "run")
-        os.makedirs(os.path.join(g.dir, "logs"), exist_ok=True)
+        g = self.make_gate(gate_module(), args)
         g.stages, g.cur_stage = ["fast"], "fast"
         g.checks = [("fast", "forwardcheck tiny", True, "12 checks, all passed"),
                     ("fast", "forwardcheck tiny, coded", True, "12 checks, all passed"),
@@ -851,8 +854,7 @@ class GateModelsTest(unittest.TestCase):
         args = types.SimpleNamespace(stages=["perf"], update_baseline=False, merge_baseline=False,
                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
                                     baseline_file=None, allow_env=False)
-        g = mod.Gate(args)
-        self._runs.append(g.dir)
+        g = self.make_gate(mod, args)
         g.stages, g.stage_at, g.cur_stage = ["perf"], 0, "perf"
         seen = []
 
@@ -886,8 +888,7 @@ class GateModelsTest(unittest.TestCase):
         args = types.SimpleNamespace(stages=stages, update_baseline=False, merge_baseline=False,
                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
                                     baseline_file=None, allow_env=False)
-        g = mod.Gate(args)
-        self._runs.append(g.dir)
+        g = self.make_gate(mod, args)
         g.dir = os.path.join(self.base, "run")
         os.makedirs(os.path.join(g.dir, "logs"), exist_ok=True)
         g.stages, g.stage_at, g.cur_stage = stages, 0, None
@@ -994,8 +995,7 @@ class GateModelsTest(unittest.TestCase):
         args = types.SimpleNamespace(stages=["exact", "perf"], update_baseline=False, merge_baseline=False,
                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
                                     baseline_file=None, allow_env=False)
-        g = mod.Gate(args)
-        self._runs.append(g.dir)
+        g = self.make_gate(mod, args)
         g.stages, g.stage_at, g.cur_stage = ["exact", "perf"], 0, "perf"
         seen = []
 
