@@ -1054,7 +1054,9 @@ class Gate:
             items.append(("unit", name, lambda: self.cargo_test("unit", name, cmd, env=CPU_ENV, **kw)))
 
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda"]
-        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=184)
+        # the floor is the exact `--lib` count of this tree (199 on main + this branch's 15 coded tests):
+        # pin it to what the row prints, and recount when the tree gains or loses a `--lib` test
+        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=214)
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
