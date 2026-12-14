@@ -664,7 +664,7 @@ def matrix_rows(catalog):
                ev={"inkling2": [_c("sanitize", "racecheck inkattncheck"), _c("sanitize", "racecheck inkmoedcheck")]}),
         key="arch")
 
-    # ---- cpu: the real checkpoints' tokenizer / processor (the primary only)
+    # ---- cpu: the real checkpoints' tokenizer / processor (the primary, plus Inkling's grammarcheck)
     add("cpu.grammar", "cpu · grammarcheck",
         scoped(key="model", ev={"qwen_bf16": [_c("cpu", "grammarcheck")],
                                 "inkling": [_c("cpu", "grammarcheck inkling")]}))
@@ -853,7 +853,8 @@ LEGEND = (
     "allowed, and a metric that was filtered out, is new or was never measured.",
     "A row marked (shared by arch) runs once per tiny fixture family or kernel set, not once per "
     "checkpoint, and never exercises the real weights; a combined row's failure flags every family it "
-    "covers without naming a culprit. The `cpu` rows run on the primary checkpoint only.",
+    "covers without naming a culprit. The `cpu` rows run against the primary checkpoint, plus "
+    "`grammarcheck` against Inkling when it is present; no `cpu` row runs against the FP8 checkpoint.",
 )
 
 
