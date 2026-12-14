@@ -559,6 +559,13 @@ fn main() {
         if dflash.is_some() {
             drafters.push(dflash.clone());
         }
+        // prompt lookup is Qwen4-only (`Scheduler::new_lookup`): on any other
+        // architecture the section is stated as not applicable and no engine
+        // is built, rather than reporting zero lookup drafts as a failure
+        if !tenyak_engine::scheduler::lookup_supported(cfg.common.arch) {
+            println!("prompt lookup: not applicable: the scheduler drafts from prompt lookup on Qwen4 only (scheduler::lookup_supported)");
+            drafters.clear();
+        }
         for drafter in drafters {
             // one engine with 16 logits rows: a single-stream lookup verify
             // is clamped to `logits_rows - 1` drafts
@@ -1188,7 +1195,16 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
             skip_draft: false,
             full_width: true,
         };
+        // prompt lookup is Qwen4-only: on any other architecture the section
+        // is stated as not applicable, and no engine is built for it
+        let applicable = tenyak_engine::scheduler::lookup_supported(cfg.common.arch);
+        if !applicable {
+            println!("invariants: lookup at the KV page boundary: not applicable: the scheduler drafts from prompt lookup on Qwen4 only");
+        }
         for (label, sets) in [("one page set", 1usize), ("two page sets", 2usize)] {
+            if !applicable {
+                break;
+            }
             let mut engine =
                 Engine::with_kv_options(model_dir, 4096, 2, max_len, SPEC_MAX_ROWS, Some(128 << 20), KvDtype::Bf16).expect("2b engine");
             if engine.drafter_caps().max_k == 0 {
