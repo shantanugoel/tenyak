@@ -20,15 +20,27 @@
 //!
 //! Negative controls (each must be caught): each batched kernel with one reduction tree changed
 //! (`LoopKernel::NegCtl`: two per-warp partials swap places in the second step) must differ from
-//! the reference, and a one-bit flip in an output must be reported.
+//! the reference, a one-bit flip in an output must be reported, and each of the fused decode
+//! chain's two controls (`MsgGateDecode::NegDown`, `NegTile`) must differ from the old chain.
+//!
+//! The fused decode message-gate chain (#70, `msg_gate_decode`): for one row, prep + the down GEMV
+//! in one launch and the up tiles + the norm epilogue in a second, for one gate or a group of
+//! three.  Each case runs it against an oracle built from the untouched entries (`msg_gate_prep` +
+//! `skinny_gemm` + `msg_gate_up_apply`) on the same inputs and compares the 64 BF16 `low` values,
+//! every f32 tile value, every f32 tile sum and the BF16 output bit for bit, with poison in every
+//! buffer and guard words past each one.  Cases: G = 1 and G = 3 (shared `u` and norm, as the
+//! local visits pass them, and distinct ones, as the global visits do) over all six data kinds;
+//! row consistency against the old chain at T = 2, 8, 16; a CUDA graph of three back-to-back
+//! groups over one poisoned scratch, replayed with alternating inputs; every decline of the
+//! eligibility predicate, each of which must launch nothing.
 //!
 //! ```text
 //! ./target/release/inkattncheck [--quick]
 //! ```
-use std::os::raw::c_void;
+use std::os::raw::{c_int, c_void};
 use std::time::Instant;
 
-use tenyak_cuda::inkling2::{self, LoopKernel};
+use tenyak_cuda::inkling2::{self, LoopKernel, MsgGateDecode, MsgGatePtrs};
 use tenyak_cuda::testutil::Rng;
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
 
@@ -456,6 +468,991 @@ fn run_prep(
     Ok(down_u16(&out, t * 2 * h))
 }
 
+// ---- msg_gate (decode, fused) ------------------------------------------------
+//
+// One row of a message gate in two launches (prep + down GEMV, up tiles + norm epilogue) for one
+// gate or a group of three, against an oracle built from the untouched entries: msg_gate_prep,
+// the skinny GEMM and msg_gate_up_apply.  Every value is compared as a bit pattern.
+
+const MG_H: usize = 2304;
+const MG_RANK: usize = 64;
+const MG_TILES: usize = MG_H.div_ceil(128); // 18 tiles of 128 rows
+const MG_GUARD: usize = 64; // words past what the kernels write in every buffer
+
+const POISON_LOW: u16 = 0xbeef;
+const POISON_OUT: u16 = 0xcafe;
+const POISON_TMP: u32 = 0xdead_beef;
+const POISON_CAT: u16 = 0xabcd;
+const POISON_OLOW: u16 = 0x0bad;
+const POISON_OTMP: u32 = 0x0bad_f00d;
+
+fn poison16(b: &DeviceBuf, n: usize, p: u16) {
+    b.copy_from_host(&vec![p; n]).unwrap();
+}
+
+fn poison32(b: &DeviceBuf, n: usize, p: u32) {
+    b.copy_from_host(&vec![p; n]).unwrap();
+}
+
+/// Host data of one fused case, per gate: the two f32 inputs, the three controller weights and
+/// the gate's norm.  A shared input (the local visits' `u`, the local `attn_norm`) repeats gate
+/// 0's values and is aliased to gate 0's pointer by [`GateDev::ptrs`].
+struct GateHost {
+    h: Vec<Vec<f32>>,
+    m: Vec<Vec<f32>>,
+    down: Vec<Vec<f32>>,
+    forget: Vec<Vec<f32>>,
+    gain: Vec<Vec<f32>>,
+    norm: Vec<Vec<f32>>,
+}
+
+impl GateHost {
+    fn new(g: usize, kind: usize, seed: u64, shared_h: bool, shared_norm: bool) -> Self {
+        let mut rng = Rng(seed);
+        let mut host = GateHost {
+            h: Vec::new(),
+            m: Vec::new(),
+            down: Vec::new(),
+            forget: Vec::new(),
+            gain: Vec::new(),
+            norm: Vec::new(),
+        };
+        for gi in 0..g {
+            if gi == 0 || !shared_h {
+                host.h.push(fill(kind, &mut rng, 1, MG_H));
+            } else {
+                host.h.push(host.h[0].clone());
+            }
+            host.m.push(fill(kind, &mut rng, 1, MG_H));
+            // finite bf16 weights: uniform +-0.05, and a non-unit norm
+            host.down
+                .push((0..MG_RANK * 2 * MG_H).map(|_| rng.unit() * 0.05).collect());
+            host.forget
+                .push((0..MG_H * MG_RANK).map(|_| rng.unit() * 0.05).collect());
+            host.gain
+                .push((0..MG_H * MG_RANK).map(|_| rng.unit() * 0.05).collect());
+            if gi == 0 || !shared_norm {
+                host.norm
+                    .push((0..MG_H).map(|_| 1.0 + rng.unit() * 0.5).collect());
+            } else {
+                host.norm.push(host.norm[0].clone());
+            }
+        }
+        host
+    }
+}
+
+/// The device buffers of one fused case; `upload` rewrites them in place, so a captured graph
+/// replays over new inputs.
+struct GateDev {
+    h: Vec<DeviceBuf>,
+    m: Vec<DeviceBuf>,
+    down: Vec<DeviceBuf>,
+    forget: Vec<DeviceBuf>,
+    gain: Vec<DeviceBuf>,
+    norm: Vec<DeviceBuf>,
+}
+
+impl GateDev {
+    fn new(g: usize) -> Self {
+        Self {
+            h: (0..g).map(|_| up_f32(&vec![0.0; MG_H])).collect(),
+            m: (0..g).map(|_| up_f32(&vec![0.0; MG_H])).collect(),
+            down: (0..g)
+                .map(|_| up_bf16(&vec![0.0; MG_RANK * 2 * MG_H]))
+                .collect(),
+            forget: (0..g).map(|_| up_bf16(&vec![0.0; MG_H * MG_RANK])).collect(),
+            gain: (0..g).map(|_| up_bf16(&vec![0.0; MG_H * MG_RANK])).collect(),
+            norm: (0..g).map(|_| up_bf16(&vec![0.0; MG_H])).collect(),
+        }
+    }
+
+    fn upload(&self, host: &GateHost) {
+        for (b, v) in self.h.iter().zip(&host.h) {
+            b.copy_from_host(v).unwrap();
+        }
+        for (b, v) in self.m.iter().zip(&host.m) {
+            b.copy_from_host(v).unwrap();
+        }
+        for (b, v) in self.down.iter().zip(&host.down) {
+            b.copy_from_host(&v.iter().map(|x| f32_to_bf16(*x)).collect::<Vec<u16>>())
+                .unwrap();
+        }
+        for (b, v) in self.forget.iter().zip(&host.forget) {
+            b.copy_from_host(&v.iter().map(|x| f32_to_bf16(*x)).collect::<Vec<u16>>())
+                .unwrap();
+        }
+        for (b, v) in self.gain.iter().zip(&host.gain) {
+            b.copy_from_host(&v.iter().map(|x| f32_to_bf16(*x)).collect::<Vec<u16>>())
+                .unwrap();
+        }
+        for (b, v) in self.norm.iter().zip(&host.norm) {
+            b.copy_from_host(&v.iter().map(|x| f32_to_bf16(*x)).collect::<Vec<u16>>())
+                .unwrap();
+        }
+    }
+
+    fn ptrs(&self, outs: &[DeviceBuf], shared_h: bool, shared_norm: bool) -> Vec<MsgGatePtrs> {
+        (0..self.h.len())
+            .map(|g| MsgGatePtrs {
+                h: self.h[if shared_h { 0 } else { g }].as_ptr() as *const f32,
+                m: self.m[g].as_ptr() as *const f32,
+                down_w: self.down[g].as_ptr() as *const c_void,
+                forget_w: self.forget[g].as_ptr() as *const c_void,
+                gain_w: self.gain[g].as_ptr() as *const c_void,
+                norm_w: self.norm[if shared_norm { 0 } else { g }].as_ptr() as *const c_void,
+                out: outs[g].as_ptr(),
+            })
+            .collect()
+    }
+}
+
+/// `g` output buffers of `[H]` BF16 plus guard words, poisoned.
+fn new_outs(g: usize) -> Vec<DeviceBuf> {
+    (0..g)
+        .map(|_| DeviceBuf::new((MG_H + MG_GUARD) * 2).unwrap())
+        .collect()
+}
+
+fn poison_outs(outs: &[DeviceBuf]) {
+    for o in outs {
+        poison16(o, MG_H + MG_GUARD, POISON_OUT);
+    }
+}
+
+fn outs_untouched(outs: &[DeviceBuf]) -> bool {
+    outs.iter()
+        .all(|o| down_u16(o, MG_H + MG_GUARD)[MG_H..].iter().all(|w| *w == POISON_OUT))
+}
+
+/// The fused chain's shared scratch, sized for `g` gates as the runner's workspace is and
+/// poisoned: `low` is the [g, 64] BF16 down output, `tmp` holds the tile values, the tile sums and
+/// one ticket per gate.  Both have guard words past what the kernels write.
+struct FusedScratch {
+    low: DeviceBuf,
+    tmp: DeviceBuf,
+}
+
+impl FusedScratch {
+    fn new(g: usize) -> Self {
+        Self {
+            low: DeviceBuf::new(((g * MG_RANK + MG_GUARD) * 2).max(256)).unwrap(),
+            tmp: DeviceBuf::new(((g * MG_H + (MG_TILES + 1) * g + MG_GUARD) * 4).max(256)).unwrap(),
+        }
+    }
+
+    fn poison(&self) {
+        poison16(&self.low, self.low.bytes() / 2, POISON_LOW);
+        poison32(&self.tmp, self.tmp.bytes() / 4, POISON_TMP);
+    }
+
+    /// Every word past what the kernels write is still poison.
+    fn untouched(&self, g: usize) -> bool {
+        down_u16(&self.low, self.low.bytes() / 2)[g * MG_RANK..]
+            .iter()
+            .all(|w| *w == POISON_LOW)
+            && down_u32(&self.tmp, self.tmp.bytes() / 4)[g * MG_H + (MG_TILES + 1) * g..]
+                .iter()
+                .all(|w| *w == POISON_TMP)
+    }
+}
+
+/// The old chain's scratch for one gate: the [2H] BF16 prep output, the [64] BF16 down output,
+/// the f32 tile values and sums (`H + 64` floats per row, as the runner sizes it) and the output.
+struct OracleScratch {
+    cat: DeviceBuf,
+    low: DeviceBuf,
+    tmp: DeviceBuf,
+    out: DeviceBuf,
+}
+
+impl OracleScratch {
+    fn new() -> Self {
+        Self {
+            cat: DeviceBuf::new(MG_H * 2 * 2).unwrap(),
+            low: DeviceBuf::new((MG_RANK + MG_GUARD) * 2).unwrap(),
+            tmp: DeviceBuf::new((MG_H + 64) * 4).unwrap(),
+            out: DeviceBuf::new((MG_H + MG_GUARD) * 2).unwrap(),
+        }
+    }
+
+    fn poison(&self) {
+        poison16(&self.cat, MG_H * 2, POISON_CAT);
+        poison16(&self.low, MG_RANK + MG_GUARD, POISON_OLOW);
+        poison32(&self.tmp, MG_H + 64, POISON_OTMP);
+        poison16(&self.out, MG_H + MG_GUARD, POISON_OUT);
+    }
+
+    /// The oracle's spare tail (`tmp` past the tile sums) and its guard words are still poison.
+    fn untouched(&self) -> bool {
+        down_u16(&self.low, MG_RANK + MG_GUARD)[MG_RANK..]
+            .iter()
+            .all(|w| *w == POISON_OLOW)
+            && down_u32(&self.tmp, MG_H + 64)[MG_H + MG_TILES..]
+                .iter()
+                .all(|w| *w == POISON_OTMP)
+            && down_u16(&self.out, MG_H + MG_GUARD)[MG_H..]
+                .iter()
+                .all(|w| *w == POISON_OUT)
+    }
+}
+
+/// What the fused chain wrote, read back from its own scratch layout.
+struct FusedRead {
+    low: Vec<u16>,       // [g, 64]
+    vals: Vec<u32>,      // [g, H] f32 bits
+    sums: Vec<u32>,      // [g, 18] f32 bits
+    tickets: Vec<u32>,   // [g]
+    outs: Vec<Vec<u16>>, // per gate [H]
+    untouched: bool,
+}
+
+fn run_fused(
+    s: &Stream,
+    gates: &[MsgGatePtrs],
+    mode: MsgGateDecode,
+    fs: &FusedScratch,
+    outs: &[DeviceBuf],
+) -> Result<FusedRead, i32> {
+    fs.poison();
+    poison_outs(outs);
+    inkling2::msg_gate_decode(
+        mode,
+        s,
+        gates,
+        1,
+        MG_H,
+        MG_RANK,
+        EPS,
+        fs.low.as_ptr(),
+        fs.low.bytes(),
+        fs.tmp.as_ptr() as *mut f32,
+        fs.tmp.bytes() / 4,
+    )?;
+    s.sync().unwrap();
+    let g = gates.len();
+    let low = down_u16(&fs.low, g * MG_RANK);
+    let tmp = down_u32(&fs.tmp, g * MG_H + (MG_TILES + 1) * g);
+    Ok(FusedRead {
+        low,
+        vals: tmp[..g * MG_H].to_vec(),
+        sums: tmp[g * MG_H..g * MG_H + MG_TILES * g].to_vec(),
+        tickets: tmp[g * MG_H + MG_TILES * g..].to_vec(),
+        outs: (0..g).map(|i| down_u16(&outs[i], MG_H)).collect(),
+        untouched: fs.untouched(g) && outs_untouched(outs),
+    })
+}
+
+/// What the old chain wrote for the same gates, read back from its own scratch layout.
+struct OracleRead {
+    low: Vec<u16>,       // [g, 64]
+    vals: Vec<u32>,      // [g, H] f32 bits
+    sums: Vec<u32>,      // [g, 18] f32 bits
+    outs: Vec<Vec<u16>>, // per gate [H]
+    untouched: bool,
+}
+
+fn run_oracle(
+    s: &Stream,
+    dev: &GateDev,
+    shared_h: bool,
+    shared_norm: bool,
+    os: &OracleScratch,
+) -> Result<OracleRead, i32> {
+    os.poison();
+    let g = dev.h.len();
+    let mut read = OracleRead {
+        low: Vec::new(),
+        vals: Vec::new(),
+        sums: Vec::new(),
+        outs: Vec::new(),
+        untouched: true,
+    };
+    for i in 0..g {
+        let h = dev.h[if shared_h { 0 } else { i }].as_ptr() as *const f32;
+        let m = dev.m[i].as_ptr() as *const f32;
+        inkling2::msg_gate_prep_with(LoopKernel::Batched, s, h, m, os.cat.as_ptr(), 1, MG_H, EPS)?;
+        tenyak_cuda::kernels::skinny_gemm(
+            s,
+            os.cat.as_ptr() as *const c_void,
+            dev.down[i].as_ptr() as *const c_void,
+            os.low.as_ptr(),
+            1,
+            MG_RANK,
+            2 * MG_H,
+        )?;
+        inkling2::msg_gate_up_apply(
+            s,
+            h,
+            m,
+            os.low.as_ptr() as *const c_void,
+            dev.forget[i].as_ptr() as *const c_void,
+            dev.gain[i].as_ptr() as *const c_void,
+            dev.norm[if shared_norm { 0 } else { i }].as_ptr() as *const c_void,
+            os.out.as_ptr(),
+            os.tmp.as_ptr() as *mut f32,
+            1,
+            MG_H,
+            MG_RANK,
+            EPS,
+        )?;
+        s.sync().unwrap();
+        read.low.extend(down_u16(&os.low, MG_RANK));
+        let tmp = down_u32(&os.tmp, MG_H + MG_TILES);
+        read.vals.extend_from_slice(&tmp[..MG_H]);
+        read.sums.extend_from_slice(&tmp[MG_H..]);
+        read.outs.push(down_u16(&os.out, MG_H));
+        read.untouched &= os.untouched();
+    }
+    Ok(read)
+}
+
+/// The per-category differences of one fused run against the oracle.
+#[derive(Default)]
+struct FusedDiff {
+    low: (usize, Option<usize>),
+    vals: (usize, Option<usize>),
+    sums: (usize, Option<usize>),
+    outs: (usize, Option<usize>),
+}
+
+fn diff_fused(f: &FusedRead, o: &OracleRead) -> FusedDiff {
+    let mut d = FusedDiff {
+        low: diff_u16(&f.low, &o.low),
+        vals: diff_u32(&f.vals, &o.vals),
+        sums: diff_u32(&f.sums, &o.sums),
+        outs: (0, None),
+    };
+    for (a, b) in f.outs.iter().zip(&o.outs) {
+        let (n, first) = diff_u16(a, b);
+        if n > 0 && d.outs.1.is_none() {
+            d.outs.1 = first;
+        }
+        d.outs.0 += n;
+    }
+    d
+}
+
+/// Compare one fused run with the oracle and the witnesses; every difference is a failure.
+fn report_fused(what: &str, f: &FusedRead, o: &OracleRead, tally: &mut Tally) -> FusedDiff {
+    let d = diff_fused(f, o);
+    tally.report(&format!("{what}: low"), d.low.0, d.low.1);
+    tally.report(&format!("{what}: tile values"), d.vals.0, d.vals.1);
+    tally.report(&format!("{what}: tile sums"), d.sums.0, d.sums.1);
+    tally.report(&format!("{what}: output"), d.outs.0, d.outs.1);
+    if !f.untouched {
+        tally.failures += 1;
+        eprintln!("inkattncheck: FAIL {what}: the fused chain wrote past its buffers");
+    }
+    if !o.untouched {
+        tally.failures += 1;
+        eprintln!("inkattncheck: FAIL {what}: the oracle wrote past its buffers");
+    }
+    for (i, t) in f.tickets.iter().enumerate() {
+        if *t != MG_TILES as u32 {
+            tally.failures += 1;
+            eprintln!("inkattncheck: FAIL {what}: ticket {i} is {t}, expected {MG_TILES}");
+        }
+    }
+    d
+}
+
+/// One fused case: a group of `g` gates over data `kind`, run and compared with the oracle.
+#[allow(clippy::too_many_arguments)]
+fn check_fused_case(
+    s: &Stream,
+    what: &str,
+    g: usize,
+    kind: usize,
+    seed: u64,
+    shared_h: bool,
+    shared_norm: bool,
+    fs: &FusedScratch,
+    os: &OracleScratch,
+    tally: &mut Tally,
+) -> Result<FusedDiff, i32> {
+    let host = GateHost::new(g, kind, seed, shared_h, shared_norm);
+    let dev = GateDev::new(g);
+    dev.upload(&host);
+    let outs = new_outs(g);
+    let gates = dev.ptrs(&outs, shared_h, shared_norm);
+    let f = run_fused(s, &gates, MsgGateDecode::Fused, fs, &outs)?;
+    let o = run_oracle(s, &dev, shared_h, shared_norm, os)?;
+    tally.cases += 1;
+    tally.elems += f.low.len() + f.vals.len() + f.sums.len() + g * MG_H;
+    Ok(report_fused(what, &f, &o, tally))
+}
+
+/// Row consistency, the model-free `rowinv`: a forced fused T=1 gate equals row t of the old
+/// chain run at T rows on the same stacked inputs (the old chain is row-invariant).
+fn check_row_consistency(
+    s: &Stream,
+    kind: usize,
+    seed: u64,
+    t: usize,
+    fs: &FusedScratch,
+    outs: &[DeviceBuf],
+    tally: &mut Tally,
+) -> Result<(), i32> {
+    let mut rng = Rng(seed);
+    let hh = fill(kind, &mut rng, t, MG_H);
+    let mm = fill(kind, &mut rng, t, MG_H);
+    let down_h: Vec<f32> = (0..MG_RANK * 2 * MG_H).map(|_| rng.unit() * 0.05).collect();
+    let forget_h: Vec<f32> = (0..MG_H * MG_RANK).map(|_| rng.unit() * 0.05).collect();
+    let gain_h: Vec<f32> = (0..MG_H * MG_RANK).map(|_| rng.unit() * 0.05).collect();
+    let norm_h: Vec<f32> = (0..MG_H).map(|_| 1.0 + rng.unit() * 0.5).collect();
+
+    let h_d = up_f32(&hh);
+    let m_d = up_f32(&mm);
+    let down = up_bf16(&down_h);
+    let forget = up_bf16(&forget_h);
+    let gain = up_bf16(&gain_h);
+    let norm = up_bf16(&norm_h);
+    let cat = DeviceBuf::new(t * 2 * MG_H * 2).unwrap();
+    let low = DeviceBuf::new(t * MG_RANK * 2).unwrap();
+    let tmp = DeviceBuf::new(t * (MG_H + 64) * 4).unwrap();
+    let out = DeviceBuf::new(t * MG_H * 2).unwrap();
+
+    inkling2::msg_gate_prep_with(
+        LoopKernel::Batched,
+        s,
+        h_d.as_ptr() as *const f32,
+        m_d.as_ptr() as *const f32,
+        cat.as_ptr(),
+        t,
+        MG_H,
+        EPS,
+    )?;
+    tenyak_cuda::kernels::skinny_gemm(
+        s,
+        cat.as_ptr() as *const c_void,
+        down.as_ptr() as *const c_void,
+        low.as_ptr(),
+        t,
+        MG_RANK,
+        2 * MG_H,
+    )?;
+    inkling2::msg_gate_up_apply(
+        s,
+        h_d.as_ptr() as *const f32,
+        m_d.as_ptr() as *const f32,
+        low.as_ptr() as *const c_void,
+        forget.as_ptr() as *const c_void,
+        gain.as_ptr() as *const c_void,
+        norm.as_ptr() as *const c_void,
+        out.as_ptr(),
+        tmp.as_ptr() as *mut f32,
+        t,
+        MG_H,
+        MG_RANK,
+        EPS,
+    )?;
+    s.sync().unwrap();
+    let low_t = down_u16(&low, t * MG_RANK);
+    let tmp_t = down_u32(&tmp, t * (MG_H + MG_TILES));
+    let out_t = down_u16(&out, t * MG_H);
+
+    for r in 0..t {
+        let gates = [MsgGatePtrs {
+            h: unsafe { (h_d.as_ptr() as *const f32).add(r * MG_H) },
+            m: unsafe { (m_d.as_ptr() as *const f32).add(r * MG_H) },
+            down_w: down.as_ptr() as *const c_void,
+            forget_w: forget.as_ptr() as *const c_void,
+            gain_w: gain.as_ptr() as *const c_void,
+            norm_w: norm.as_ptr() as *const c_void,
+            out: outs[0].as_ptr(),
+        }];
+        let f = run_fused(s, &gates, MsgGateDecode::Fused, fs, outs)?;
+        let what = format!("msg_gate decode row consistency T={t} row={r}");
+        let (n, first) = diff_u16(&f.low, &low_t[r * MG_RANK..(r + 1) * MG_RANK]);
+        tally.report(&format!("{what}: low"), n, first);
+        let (n, first) = diff_u32(&f.vals, &tmp_t[r * MG_H..(r + 1) * MG_H]);
+        tally.report(&format!("{what}: tile values"), n, first);
+        let (n, first) = diff_u32(
+            &f.sums,
+            &tmp_t[t * MG_H + r * MG_TILES..t * MG_H + (r + 1) * MG_TILES],
+        );
+        tally.report(&format!("{what}: tile sums"), n, first);
+        let (n, first) = diff_u16(&f.outs[0], &out_t[r * MG_H..(r + 1) * MG_H]);
+        tally.report(&format!("{what}: output"), n, first);
+        if !f.untouched {
+            tally.failures += 1;
+            eprintln!("inkattncheck: FAIL {what}: the fused chain wrote past its buffers");
+        }
+        if f.tickets[0] != MG_TILES as u32 {
+            tally.failures += 1;
+            eprintln!("inkattncheck: FAIL {what}: ticket is {}", f.tickets[0]);
+        }
+    }
+    Ok(())
+}
+
+/// A CUDA graph of three back-to-back groups (G=1, G=3, G=1) over one poisoned scratch, replayed
+/// with two alternating input sets; every replay is compared with a fresh oracle run.  The last
+/// group owns the scratch's gate-0 slots, so its values are compared there and the middle group's
+/// gates 1 and 2 in theirs; every group's output has its own buffer.
+fn check_graph(
+    s: &Stream,
+    seed: u64,
+    replays: usize,
+    fs: &FusedScratch,
+    os: &OracleScratch,
+    tally: &mut Tally,
+) -> Result<(), i32> {
+    let devs = [GateDev::new(1), GateDev::new(3), GateDev::new(1)];
+    let hosts = [
+        [GateHost::new(1, 0, seed, false, false), GateHost::new(1, 0, seed + 1, false, false)],
+        [GateHost::new(3, 0, seed + 2, true, true), GateHost::new(3, 0, seed + 3, true, true)],
+        [GateHost::new(1, 0, seed + 4, false, false), GateHost::new(1, 0, seed + 5, false, false)],
+    ];
+    let outs = [new_outs(1), new_outs(3), new_outs(1)];
+    for (d, hs) in devs.iter().zip(&hosts) {
+        d.upload(&hs[0]);
+    }
+    let gates = [
+        devs[0].ptrs(&outs[0], false, false),
+        devs[1].ptrs(&outs[1], true, true),
+        devs[2].ptrs(&outs[2], false, false),
+    ];
+
+    s.begin_capture().inspect_err(|e| {
+        eprintln!("inkattncheck: graph capture did not start (rc {e})");
+    })?;
+    for g in &gates {
+        if let Err(e) = inkling2::msg_gate_decode(
+            MsgGateDecode::Fused,
+            s,
+            g,
+            1,
+            MG_H,
+            MG_RANK,
+            EPS,
+            fs.low.as_ptr(),
+            fs.low.bytes(),
+            fs.tmp.as_ptr() as *mut f32,
+            fs.tmp.bytes() / 4,
+        ) {
+            eprintln!("inkattncheck: the fused chain refused a capture (rc {e})");
+            let _ = s.end_capture();
+            return Err(e);
+        }
+    }
+    let exec = s.end_capture().inspect_err(|e| {
+        eprintln!("inkattncheck: graph capture failed (rc {e})");
+    })?;
+
+    for rep in 0..replays {
+        let which = rep % 2;
+        for (d, hs) in devs.iter().zip(&hosts) {
+            d.upload(&hs[which]);
+        }
+        fs.poison();
+        for o in &outs {
+            poison_outs(o);
+        }
+        exec.launch(s).inspect_err(|e| {
+            eprintln!("inkattncheck: graph replay {rep} did not launch (rc {e})");
+        })?;
+        s.sync().unwrap();
+        // The three groups share one scratch, so only what the last group (z, G=1: low[0..64],
+        // tmp[0..H+19]) cannot reach is still there: y's (G=3) tickets, y's gate 1 and 2 low, y's
+        // gate 2 tile values and all of y's tile sums.  Every output has its own buffer.
+        let low = down_u16(&fs.low, 3 * MG_RANK);
+        let tmp = down_u32(&fs.tmp, 3 * MG_H + (MG_TILES + 1) * 3);
+        let what = format!("msg_gate decode graph replay {rep}");
+        let mut low_d = (0usize, None);
+        let mut vals_d = (0usize, None);
+        let mut sums_d = (0usize, None);
+        let mut outs_d = (0usize, None);
+        let acc = |d: &mut (usize, Option<usize>), n: (usize, Option<usize>)| {
+            d.0 += n.0;
+            if d.1.is_none() {
+                d.1 = n.1;
+            }
+        };
+        let oy = run_oracle(s, &devs[1], true, true, os)?;
+        for i in 1..3 {
+            acc(
+                &mut low_d,
+                diff_u16(
+                    &low[i * MG_RANK..(i + 1) * MG_RANK],
+                    &oy.low[i * MG_RANK..(i + 1) * MG_RANK],
+                ),
+            );
+            acc(
+                &mut sums_d,
+                diff_u32(
+                    &tmp[3 * MG_H + i * MG_TILES..3 * MG_H + (i + 1) * MG_TILES],
+                    &oy.sums[i * MG_TILES..(i + 1) * MG_TILES],
+                ),
+            );
+            acc(&mut outs_d, diff_u16(&down_u16(&outs[1][i], MG_H), &oy.outs[i]));
+        }
+        acc(
+            &mut vals_d,
+            diff_u32(&tmp[2 * MG_H..3 * MG_H], &oy.vals[2 * MG_H..3 * MG_H]),
+        );
+        acc(
+            &mut sums_d,
+            diff_u32(&tmp[3 * MG_H..3 * MG_H + MG_TILES], &oy.sums[0..MG_TILES]),
+        );
+        acc(&mut outs_d, diff_u16(&down_u16(&outs[1][0], MG_H), &oy.outs[0]));
+        // the last group (z, one gate) owns the G=1 layout
+        let oz = run_oracle(s, &devs[2], false, false, os)?;
+        acc(&mut low_d, diff_u16(&low[0..MG_RANK], &oz.low));
+        acc(&mut vals_d, diff_u32(&tmp[0..MG_H], &oz.vals));
+        acc(&mut sums_d, diff_u32(&tmp[MG_H..MG_H + MG_TILES], &oz.sums));
+        acc(&mut outs_d, diff_u16(&down_u16(&outs[2][0], MG_H), &oz.outs[0]));
+        // the first group (x, one gate) kept only its output
+        let ox = run_oracle(s, &devs[0], false, false, os)?;
+        acc(&mut outs_d, diff_u16(&down_u16(&outs[0][0], MG_H), &ox.outs[0]));
+        tally.report(&format!("{what}: low"), low_d.0, low_d.1);
+        tally.report(&format!("{what}: tile values"), vals_d.0, vals_d.1);
+        tally.report(&format!("{what}: tile sums"), sums_d.0, sums_d.1);
+        tally.report(&format!("{what}: outputs"), outs_d.0, outs_d.1);
+        if !fs.untouched(3) || !outs.iter().all(|o| outs_untouched(o)) {
+            tally.failures += 1;
+            eprintln!("inkattncheck: FAIL {what}: the graph wrote past its buffers");
+        }
+        let tickets = [
+            tmp[MG_H + MG_TILES],             // z's, the G=1 layout
+            tmp[3 * MG_H + MG_TILES * 3],     // y's, the G=3 layout
+            tmp[3 * MG_H + MG_TILES * 3 + 1],
+            tmp[3 * MG_H + MG_TILES * 3 + 2],
+        ];
+        for (i, t) in tickets.iter().enumerate() {
+            if *t != MG_TILES as u32 {
+                tally.failures += 1;
+                eprintln!("inkattncheck: FAIL {what}: ticket {i} is {t}, expected {MG_TILES}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The eligibility predicate must refuse the shape, and a forced launch must return -3 without
+/// writing anything (the scratch is still poison).
+#[allow(clippy::too_many_arguments)]
+fn expect_decline(
+    s: &Stream,
+    what: &str,
+    gates: &[MsgGatePtrs],
+    t: usize,
+    h: usize,
+    rank: usize,
+    eps: f32,
+    low: *mut c_void,
+    low_bytes: usize,
+    tmp: *mut f32,
+    tmp_floats: usize,
+    fs: &FusedScratch,
+    outs: &[DeviceBuf],
+    tally: &mut Tally,
+) {
+    let ok = inkling2::msg_gate_decode_ok(
+        gates,
+        t,
+        h,
+        rank,
+        eps,
+        low as *const c_void,
+        low_bytes,
+        tmp,
+        tmp_floats,
+    );
+    let rc = inkling2::msg_gate_decode(
+        MsgGateDecode::Fused,
+        s,
+        gates,
+        t,
+        h,
+        rank,
+        eps,
+        low,
+        low_bytes,
+        tmp,
+        tmp_floats,
+    );
+    s.sync().unwrap();
+    let untouched = fs.untouched(0) && outs_untouched(outs);
+    if ok || rc != Err(-3) || !untouched {
+        tally.failures += 1;
+        eprintln!(
+            "inkattncheck: FAIL decline {what}: ok={ok} rc={rc:?} scratch untouched={untouched}"
+        );
+    }
+}
+
+fn offset(p: *const c_void, bytes: usize) -> *const c_void {
+    unsafe { (p as *const u8).add(bytes) as *const c_void }
+}
+
+/// Every decline of the fused chain's eligibility predicate, and the two sizes one unit above the
+/// minimum that must still be accepted.  Returns the number of declines checked.
+fn check_declines(
+    s: &Stream,
+    seed: u64,
+    fs: &FusedScratch,
+    outs: &[DeviceBuf],
+    tally: &mut Tally,
+) -> usize {
+    let dev = GateDev::new(3);
+    dev.upload(&GateHost::new(3, 0, seed, false, false));
+    let base = dev.ptrs(outs, false, false);
+    let dev1 = GateDev::new(1);
+    dev1.upload(&GateHost::new(1, 0, seed + 1, false, false));
+    let one = dev1.ptrs(&outs[0..1], false, false);
+
+    fs.poison();
+    poison_outs(outs);
+    let low = fs.low.as_ptr();
+    let tmp = fs.tmp.as_ptr() as *mut f32;
+    // the sizes this scratch and the runner's workspace give
+    let low_bytes = fs.low.bytes();
+    let tmp_floats = fs.tmp.bytes() / 4;
+    let mut n = 0usize;
+    // a macro, not a closure: each call borrows `tally` and `n` mutably
+    macro_rules! expect {
+        ($what:expr, $gates:expr, $t:expr, $h:expr, $rank:expr, $eps:expr, $low:expr, $lb:expr,
+         $tmp:expr, $tf:expr $(,)?) => {{
+            n += 1;
+            expect_decline(
+                s, $what, $gates, $t, $h, $rank, $eps, $low, $lb, $tmp, $tf, fs, outs, tally,
+            );
+        }};
+    }
+
+    // the groups these buffers were built for are eligible (nothing runs here)
+    for (what, gates, low_bytes, tmp_floats) in [
+        ("G=3", &base[..], 3 * MG_RANK * 2, 3 * MG_H + (MG_TILES + 1) * 3),
+        ("G=1", &one[..], MG_RANK * 2, MG_H + MG_TILES + 1),
+    ] {
+        if !inkling2::msg_gate_decode_ok(
+            gates,
+            1,
+            MG_H,
+            MG_RANK,
+            EPS,
+            low as *const c_void,
+            low_bytes,
+            tmp,
+            tmp_floats,
+        ) {
+            tally.failures += 1;
+            eprintln!("inkattncheck: FAIL declines: the reference {what} group is not eligible");
+        }
+    }
+
+    for t in [0usize, 2, 16, 17] {
+        expect!(&format!("T={t}"), &base, t, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    }
+    for h in [2048usize, 2432] {
+        expect!(&format!("H={h}"), &base, 1, h, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    }
+    for rank in [32usize, 128] {
+        expect!(&format!("rank={rank}"), &base, 1, MG_H, rank, EPS, low, low_bytes, tmp, tmp_floats);
+    }
+    expect!("G=0", &[], 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    expect!("G=2", &base[..2], 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    let mut four = base.clone();
+    four.push(base[0]);
+    expect!("G=4", &four, 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+
+    // a null gate_ptrs array reaches the C entry itself
+    let ok = unsafe {
+        inkling2::ty_inkling_msg_gate_decode_ok(
+            std::ptr::null(),
+            3,
+            1,
+            MG_H as c_int,
+            MG_RANK as c_int,
+            EPS,
+            low as *const c_void,
+            low_bytes,
+            tmp,
+            tmp_floats,
+        )
+    };
+    let rc = unsafe {
+        inkling2::ty_inkling_msg_gate_decode(
+            0,
+            std::ptr::null(),
+            3,
+            1,
+            MG_H as c_int,
+            MG_RANK as c_int,
+            EPS,
+            low,
+            low_bytes,
+            tmp,
+            tmp_floats,
+            s.as_ptr(),
+        )
+    };
+    s.sync().unwrap();
+    let untouched = fs.untouched(0) && outs_untouched(outs);
+    n += 1;
+    if ok != 0 || rc != -3 || !untouched {
+        tally.failures += 1;
+        eprintln!("inkattncheck: FAIL decline null gate_ptrs: ok={ok} rc={rc} untouched={untouched}");
+    }
+
+    let mut g = base.clone();
+    g[1].norm_w = std::ptr::null();
+    expect!("null norm_w", &g, 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    expect!("null low", &base, 1, MG_H, MG_RANK, EPS, std::ptr::null_mut(), low_bytes, tmp, tmp_floats);
+    expect!("null tmp", &base, 1, MG_H, MG_RANK, EPS, low, low_bytes, std::ptr::null_mut(), tmp_floats);
+    for (what, eps) in [("eps=NaN", f32::NAN), ("eps=+inf", f32::INFINITY)] {
+        expect!(what, &base, 1, MG_H, MG_RANK, eps, low, low_bytes, tmp, tmp_floats);
+    }
+    for (what, which) in [("down_w +2", 2usize), ("forget_w +2", 3), ("gain_w +2", 4)] {
+        let mut g = base.clone();
+        match which {
+            2 => g[0].down_w = offset(g[0].down_w, 2),
+            3 => g[0].forget_w = offset(g[0].forget_w, 2),
+            _ => g[0].gain_w = offset(g[0].gain_w, 2),
+        }
+        expect!(what, &g, 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    }
+    expect!(
+        "low +2",
+        &base,
+        1,
+        MG_H,
+        MG_RANK,
+        EPS,
+        unsafe { (low as *mut u8).add(2) as *mut c_void },
+        low_bytes,
+        tmp,
+        tmp_floats,
+    );
+    let mut g = base.clone();
+    g[0].norm_w = offset(g[0].norm_w, 1);
+    expect!("norm_w +1", &g, 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    let mut g = base.clone();
+    g[0].out = unsafe { (g[0].out as *mut u8).add(1) as *mut c_void };
+    expect!("out +1", &g, 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    expect!(
+        "low_bytes one short (G=3)",
+        &base,
+        1,
+        MG_H,
+        MG_RANK,
+        EPS,
+        low,
+        3 * MG_RANK * 2 - 1,
+        tmp,
+        tmp_floats,
+    );
+    expect!(
+        "tmp one float short (G=3)",
+        &base,
+        1,
+        MG_H,
+        MG_RANK,
+        EPS,
+        low,
+        low_bytes,
+        tmp,
+        3 * MG_H + (MG_TILES + 1) * 3 - 1,
+    );
+    expect!(
+        "tmp one float short (G=1)",
+        &one,
+        1,
+        MG_H,
+        MG_RANK,
+        EPS,
+        low,
+        low_bytes,
+        tmp,
+        MG_H + MG_TILES + 1 - 1,
+    );
+    expect!(
+        "low_bytes one short (G=1)",
+        &one,
+        1,
+        MG_H,
+        MG_RANK,
+        EPS,
+        low,
+        MG_RANK * 2 - 1,
+        tmp,
+        tmp_floats,
+    );
+    n
+}
+
+/// The NegDown control's crafted case: `h = m = 1.0` (the prep is then exactly BF16 1.0) and every
+/// down row split by K slice as +1e8 / 0 / -1e8 / +1, so the production fold gives 1152 in every
+/// `low` element and the 0,1,3,2 fold gives 0 (1152 is below half an ulp of the first slice's
+/// 1.15e11).  `forget_w` and `gain_w` differ, so the gate output differs too.  Returns the number
+/// of differing `low` and output words under NegDown.
+fn check_neg_down(
+    s: &Stream,
+    fs: &FusedScratch,
+    outs: &[DeviceBuf],
+    os: &OracleScratch,
+    tally: &mut Tally,
+) -> Result<(usize, usize), i32> {
+    let mut rng = Rng(0x9e37_79b9);
+    let ones = vec![1.0f32; MG_H];
+    let mut down_h = vec![0.0f32; MG_RANK * 2 * MG_H];
+    for row in 0..MG_RANK {
+        for k in 0..2 * MG_H {
+            down_h[row * 2 * MG_H + k] = match k / (MG_H / 2) {
+                0 => 1e8,
+                1 => 0.0,
+                2 => -1e8,
+                _ => 1.0,
+            };
+        }
+    }
+    let host = GateHost {
+        h: vec![ones.clone()],
+        m: vec![ones],
+        down: vec![down_h],
+        forget: vec![vec![1.0; MG_H * MG_RANK]],
+        gain: vec![vec![0.0; MG_H * MG_RANK]],
+        norm: vec![(0..MG_H).map(|_| 1.0 + rng.unit() * 0.5).collect()],
+    };
+    let dev = GateDev::new(1);
+    dev.upload(&host);
+    let gates = dev.ptrs(outs, false, false);
+    let prod = run_fused(s, &gates, MsgGateDecode::Fused, fs, outs)?;
+    let o = run_oracle(s, &dev, false, false, os)?;
+    let want = f32_to_bf16(1152.0);
+    if !prod.low.iter().all(|w| *w == want) || !o.low.iter().all(|w| *w == want) {
+        tally.failures += 1;
+        eprintln!(
+            "inkattncheck: FAIL NegDown case: production or the oracle did not give 1152 in every low element"
+        );
+    }
+    report_fused("msg_gate decode NegDown case (production)", &prod, &o, tally);
+    let neg = run_fused(s, &gates, MsgGateDecode::NegDown, fs, outs)?;
+    let d = diff_fused(&neg, &o);
+    Ok((d.low.0, d.outs.0))
+}
+
+/// The NegTile control: the tile sum's second step reads two per-warp partials swapped, so the f32
+/// tile sums differ.  Returns the number of differing tile sums.
+fn check_neg_tile(
+    s: &Stream,
+    fs: &FusedScratch,
+    outs: &[DeviceBuf],
+    os: &OracleScratch,
+    tally: &mut Tally,
+) -> Result<usize, i32> {
+    let dev = GateDev::new(1);
+    dev.upload(&GateHost::new(1, 0, 0x1234_5678, false, false));
+    let gates = dev.ptrs(outs, false, false);
+    let prod = run_fused(s, &gates, MsgGateDecode::Fused, fs, outs)?;
+    let o = run_oracle(s, &dev, false, false, os)?;
+    report_fused("msg_gate decode NegTile case (production)", &prod, &o, tally);
+    let neg = run_fused(s, &gates, MsgGateDecode::NegTile, fs, outs)?;
+    Ok(diff_fused(&neg, &o).sums.0)
+}
+
 fn main() {
     knobs::scan();
     let quick = std::env::args().any(|a| a == "--quick");
@@ -614,6 +1611,67 @@ fn main() {
         );
     }
 
+    // ---- msg_gate (decode, fused) ----
+    let fs1 = FusedScratch::new(1);
+    let fs3 = FusedScratch::new(3);
+    let os = OracleScratch::new();
+    let outs1 = new_outs(1);
+    let outs3 = new_outs(3);
+    let mut fused_cases = 0usize;
+    let mut fused_g = [0usize; 2];
+    let mut fused_kinds = [0usize; KINDS];
+    let mut fused_rows = 0usize;
+    let mut fused_replays = 0usize;
+    for kind in 0..KINDS {
+        for (g, shared_h, shared_norm, what) in [
+            (1usize, false, false, "one gate"),
+            (3, true, true, "q/k/v, shared u and norm"),
+            (3, false, false, "q/k/v, distinct u and norms"),
+        ] {
+            case_no += 1;
+            let seed = 0x3c6e_f372 + case_no * 104729;
+            let what = format!("msg_gate decode G={g} ({what}) data={}", KIND_NAMES[kind]);
+            let fs = if g == 1 { &fs1 } else { &fs3 };
+            match check_fused_case(
+                &s,
+                &what,
+                g,
+                kind,
+                seed,
+                shared_h,
+                shared_norm,
+                fs,
+                &os,
+                &mut tally,
+            ) {
+                Ok(_) => {}
+                Err(e) => {
+                    tally.failures += 1;
+                    eprintln!("inkattncheck: FAIL {what}: the fused chain did not run (rc {e})");
+                }
+            }
+            fused_cases += 1;
+            fused_g[(g == 3) as usize] += 1;
+            fused_kinds[kind] += 1;
+        }
+    }
+    for t in [2usize, 8, 16] {
+        case_no += 1;
+        let seed = 0x2f6b_1d35 + case_no * 15485863;
+        if let Err(e) = check_row_consistency(&s, 0, seed, t, &fs1, &outs1, &mut tally) {
+            tally.failures += 1;
+            eprintln!("inkattncheck: FAIL msg_gate decode row consistency T={t}: rc {e}");
+        }
+        fused_rows += t;
+    }
+    let replays = if quick { 8 } else { 100 };
+    if let Err(e) = check_graph(&s, 0x51ed_270b, replays, &fs3, &os, &mut tally) {
+        tally.failures += 1;
+        eprintln!("inkattncheck: FAIL msg_gate decode graph: rc {e}");
+    }
+    fused_replays += replays;
+    let declines = check_declines(&s, 0x7f4a_7c15, &fs3, &outs3, &mut tally);
+
     println!(
         "inkattncheck: {} cases ({} on the batched kernels, the rest through the reference fallback), {} output words compared, {} differing outputs; {} cases also against a float64 host model; {:.1} s",
         tally.cases,
@@ -623,12 +1681,29 @@ fn main() {
         tally.model_cases,
         t0.elapsed().as_secs_f64()
     );
+    println!(
+        "inkattncheck: msg_gate decode chain: {fused_cases} cases (G=1: {}, G=3: {}), {fused_rows} row-consistency rows, {fused_replays} graph replays, {declines} declines",
+        fused_g[0], fused_g[1]
+    );
     let mut ok = tally.failures == 0 && tally.differing == 0;
     ok &= attn_cov.complete("attn_res", "norm");
     ok &= cross_cov.complete("cross_pass_msgs_layer", "layer==3");
     if tally.model_norm.contains(&0) {
         eprintln!("inkattncheck: FAIL coverage: the float64 host model did not run for both norm=false and norm=true");
         ok = false;
+    }
+    if fused_cases == 0 || fused_g.contains(&0) {
+        eprintln!("inkattncheck: FAIL coverage: the fused decode chain did not run both G=1 and G=3");
+        ok = false;
+    }
+    for (k, n) in fused_kinds.iter().enumerate() {
+        if *n == 0 {
+            eprintln!(
+                "inkattncheck: FAIL coverage: the fused decode chain never ran data={}",
+                KIND_NAMES[k]
+            );
+            ok = false;
+        }
     }
 
     // ---- negative controls ----
@@ -720,9 +1795,44 @@ fn main() {
         eprintln!("inkattncheck: control NOT caught: a flipped output bit was not reported");
         ok = false;
     }
+    // the fused decode chain's two controls: a changed slice order in the down GEMV (caught by a
+    // crafted absorption input) and a changed tile-sum tree in the up tiles
+    let mut neg_down = (0usize, 0usize);
+    let mut neg_tile = 0usize;
+    match check_neg_down(&s, &fs1, &outs1, &os, &mut tally) {
+        Ok(d) => neg_down = d,
+        Err(e) => {
+            eprintln!("inkattncheck: the NegDown control did not run (rc {e})");
+            ok = false;
+        }
+    }
+    match check_neg_tile(&s, &fs1, &outs1, &os, &mut tally) {
+        Ok(n) => neg_tile = n,
+        Err(e) => {
+            eprintln!("inkattncheck: the NegTile control did not run (rc {e})");
+            ok = false;
+        }
+    }
+    if neg_down.0 > 0 && neg_down.1 > 0 {
+        caught += 1;
+    } else {
+        eprintln!(
+            "inkattncheck: control NOT caught: the fused chain with a changed down-GEMV slice order never differed (low {}, output {})",
+            neg_down.0, neg_down.1
+        );
+        ok = false;
+    }
+    if neg_tile > 0 {
+        caught += 1;
+    } else {
+        eprintln!(
+            "inkattncheck: control NOT caught: the fused chain with a changed tile-sum tree never differed"
+        );
+        ok = false;
+    }
     println!(
-        "{caught} negative controls caught (words differing under the changed tree: attn_res {} plain + {} fused norm, cross_pass {}, prep {})",
-        ctl_diff[0], ctl_diff[1], ctl_diff[2], ctl_diff[3]
+        "{caught} negative controls caught (words differing under the changed tree: attn_res {} plain + {} fused norm, cross_pass {}, prep {}; under the fused chain's changed order: NegDown {} low + {} output, NegTile {} tile sums)",
+        ctl_diff[0], ctl_diff[1], ctl_diff[2], ctl_diff[3], neg_down.0, neg_down.1, neg_tile
     );
     println!(
         "{}",
