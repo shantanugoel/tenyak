@@ -3087,7 +3087,7 @@ static constexpr size_t qsa_part_need(int T, int Hq, int Hkv, int D, int W, int 
 // per (row, kv head), which is not row-invariant.  It is a capacity check at
 // this one shape, not at every shape the kernel can be called with; the other
 // window-dependent capacities have their own asserts (`tenyak_skinny.cu`,
-// `tenyak_hc.cu`, `tenyak_inkling2.cu`), which a window raise past 16 trips
+// `tenyak_hc.cu`, `tenyak_inkling2_head.cu`), which a window raise past 16 trips
 // even where this one still holds.
 static_assert(qsa_part_need(TY_ROW_INVARIANT_MAX_T, 16, 2, 256, 384, 0) <= QSA_PART_BYTES,
               "QSA_PART_BYTES does not hold the row-invariant split for TY_ROW_INVARIANT_MAX_T rows");
