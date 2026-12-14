@@ -1330,14 +1330,15 @@ class Gate:
               detail_re=r"^moefp8check: PASS$")
         # the five checks that used to run nowhere (#126): cuBLASLt's exactness at the small m,
         # the fused small-T MoE, the tensor-core QSA prefill attention, the FP8 skinny GEMM (all
-        # at the real shapes, each with its own negative control) and the host n-gram row ids
+        # at the real shapes; the first three with a built-in negative control, skinnyfp8
+        # asserting nan == 0 and diff == 0) and the host n-gram row ids
         check("ltcheck", [f"{T}/ltcheck"], r"^ltcheck: worst exact fraction .* -> PASS$",
               detail_re=r"^(negative control .*)$")
         check("moedcheck", [f"{T}/moedcheck", "--bench", "0"], r"^moedcheck: PASS$")
         check("qsatccheck", [f"{T}/qsatccheck", "--bench", "0"], r"^qsatccheck: PASS$")
-        check("skinnyfp8", [f"{T}/skinnyfp8", "--bench", "1"], r"fp8 vs bf16-on-dequantised: 0 of \d+ outputs differ")
-        # ngramcheck prints `skip ... (missing)` and exits 0 when a golden is absent, and expect()
-        # has no forbid=: the row pins the exact count and rejects any skip line
+        check("skinnyfp8", [f"{T}/skinnyfp8", "--bench", "1"], r"fp8 vs bf16-on-dequantised: 0 of [1-9]\d* outputs differ")
+        # ngramcheck counts a missing golden or tensor as a failure; expect() has no forbid=, so
+        # the row also pins the exact count and rejects any `skip` line
         check("ngramcheck", [f"{T}/ngramcheck", tiny, gold["bf16"]],
               r"\A(?![\s\S]*^skip )[\s\S]*^23 checks, 0 failed$", detail_re=r"^(\d+ checks, 0 failed)$")
         # quantised KV (--kv-cache-dtype): the kernels against a host transcription and a bf16
