@@ -31,7 +31,7 @@ use std::path::Path;
 
 use tenyak_cuda::device_info;
 use tenyak_engine::memguard;
-use tenyak_engine::memplan::{Qwen4Plan, Qwen4PlanArgs, PLAN_VMM_GRANULARITY};
+use tenyak_engine::memplan::{kv_at, Qwen4Plan, Qwen4PlanArgs, PLAN_VMM_GRANULARITY};
 use tenyak_engine::runner::inkling2::{Inkling2StatePool, Inkling2Workspace};
 use tenyak_engine::state::StatePlan;
 use tenyak_engine::KvDtype;
@@ -455,8 +455,9 @@ fn main() {
         // pooled: the address space only; nothing per-token is backed
         let pool = StatePlan::with_granularity(tc, slots, max_len, true, dtype, PLAN_VMM_GRANULARITY).expect("paged state plan");
         let budget = tenyak_engine::kvpool::gib_bytes(gb).unwrap_or(0) as u64;
-        let head = |b: usize| if mtp { b / pool.n_full.max(1) } else { 0 };
-        let at = |n: usize| pool.kv_fresh(n) + head(pool.kv_fresh(n));
+        // one slot's KV rows, the MTP head's included: the same formula the
+        // start-up check bounds the pool with (`Qwen4Plan::kv_pool_max`)
+        let at = |n: usize| kv_at(&pool, mtp, n);
         let fixed = pool.device_bytes() as u64;
         // the same slots x max_len, dense, as today (trunk + MTP head)
         let dense = StatePlan::with_granularity(tc, 1, max_len, false, dtype, 1).expect("state plan");
@@ -473,9 +474,9 @@ fn main() {
         println!(
             "  a {seq}-token sequence takes {:.1} MiB of the budget ({} fit at once), one at max_len {:.2} GiB ({} fit)",
             at(seq) as f64 / 1048576.0,
-            budget / at(seq).max(1) as u64,
-            gib(at(pool.max_len) as u64),
-            budget / at(pool.max_len).max(1) as u64
+            budget / at(seq).max(1),
+            gib(at(pool.max_len)),
+            budget / at(pool.max_len).max(1)
         );
         println!(
             "  dense, for comparison: {slots} x {max_len} = {:.2} GiB; 4 x {max_len} = {:.2} GiB",

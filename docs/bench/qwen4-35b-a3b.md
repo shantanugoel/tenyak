@@ -279,8 +279,9 @@ against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailabl
 `memplan` plans Qwen4 arithmetically and touches no GPU (no allocation, no CUDA context, no `tenyak-hold` import), so it is
 safe next to a server or a holder. `tenyak-serve` (`Engine`) checks the same plan before it allocates anything or starts
 promoting weights, and refuses a configuration that does not fit: the state, the workspaces, the drafter (the MTP head's rows or
-DFlash2), the `--kv-cache-gb` budget, the weights still to load and the coded copy (counted only when it fits) must leave
-the 4 GiB margin of `MemAvailable`. Details and `TENYAK_SKIP_MEMGUARD=1`: [Inkling's memory section](inkling-2-mini.md#memory).
+DFlash2), the `--kv-cache-gb` budget (or all slots at `--max-len`, when that is smaller), the weights still to load and the coded
+copy (counted only when it fits) must leave the 4 GiB margin of `MemAvailable`. Details and `TENYAK_SKIP_MEMGUARD=1`:
+[Inkling's memory section](inkling-2-mini.md#memory).
 
 ## Serving: prefix cache, store, fork
 

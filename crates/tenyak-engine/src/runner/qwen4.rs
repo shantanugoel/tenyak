@@ -81,11 +81,13 @@ impl Qwen4Runner {
     ///
     /// The plan is arithmetic (`memplan::Qwen4Plan`: the allocators build from
     /// the same functions), so it touches the GPU for nothing but the VMM
-    /// granularity of a pooled cache.  `dflash` is the DFlash2 directory the
-    /// server will attach once the engine is up (its drafter is allocated
-    /// then, not here).  Not counted, as in `memplan`: the prefix cache and
-    /// store (their own guard, `PrefixCache::new`), the vision tower and the
-    /// CUDA context (the margin).
+    /// granularity of a pooled cache.  A pooled cache counts its
+    /// `--kv-cache-gb` budget, or all slots at `--max-len` when the pool cannot
+    /// reach the cap (`Qwen4Plan::kv_pool_max`).  `dflash` is the DFlash2
+    /// directory the server will attach once the engine is up (its drafter is
+    /// allocated then, not here).  Not counted, as in `memplan`: the prefix
+    /// cache and store (their own guard, `PrefixCache::new`), the vision tower
+    /// and the CUDA context (the margin).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_memory(
         model_cfg: &ModelConfig,
@@ -100,8 +102,7 @@ impl Qwen4Runner {
         dflash: Option<&Path>,
     ) -> Result<(), String> {
         use crate::coded::{coded_mode, CodedMode, CodedState};
-        use crate::memguard::gib;
-        use crate::memplan::{qwen4_fit, Qwen4Plan, Qwen4PlanArgs};
+        use crate::memplan::{qwen4_fit, qwen4_what, Qwen4Plan, Qwen4PlanArgs};
         if crate::memguard::skip_requested() {
             return Ok(());
         }
@@ -135,20 +136,7 @@ impl Qwen4Runner {
         };
         let kv = kv_cache.unwrap_or(0) as u64;
         let weights = store.warmable_bytes().saturating_sub(store.resident_bytes());
-        let what = format!(
-            "{slots} slots x {max_len} tokens (state {:.1} GiB, workspaces {:.1} GiB, drafter {:.1} GiB, KV budget {:.1} GiB, weights still to load {:.1} GiB{})",
-            gib(plan.state.device_bytes() as u64),
-            gib(plan.workspaces()),
-            gib(plan.drafter_bytes()),
-            gib(kv),
-            gib(weights),
-            // never part of the sum above: a copy that does not fit is not allocated
-            if coded > 0 {
-                format!("; the {:.1} GiB coded copy of the decode weights is not counted, it turns itself off when it does not fit", gib(coded))
-            } else {
-                String::new()
-            }
-        );
+        let what = qwen4_what(&plan, slots, max_len, kv, coded, weights);
         qwen4_fit(&plan, kv, coded, weights, crate::memguard::mem_available(), false, &what).map(|_| ())
     }
 
