@@ -20,6 +20,7 @@ const FAKE: &str = concat!("TENYAK_", "FAKE");
 const TYPO: &str = concat!("TENYAK_", "CODDED");
 const EXTRA_TOKEN: &str = concat!("TENYAK_", "EXTRA_TOKEN");
 const OTHER: &str = concat!("TENYAK_", "OTHER");
+const MANIFEST: &str = concat!("TENYAK_", "MANIFEST");
 
 fn synth(suffix: &str) -> &'static str {
     Box::leak(format!("{}{suffix}", concat!("TENYAK_", "SYNTH_")).into_boxed_str())
@@ -223,9 +224,9 @@ fn collector_sees_a_fake_cuda_reader() {
     // a binary and a generated policy are not evidence
     std::fs::write(base.join("kernels/blob.cu"), [0u8, 1, 2, 3]).unwrap();
     std::fs::write(base.join("tools/knob-policy.json"), format!("{{\"secret\": [\"{}{}\"]}}", "TENYAK_", "FAKE")).unwrap();
-    // the manifest is a root of its own: a registered name in it is not missing
+    // the manifest is a root of its own: an unregistered name in it is missing too
     std::fs::create_dir_all(base.join("bench")).unwrap();
-    std::fs::write(base.join("bench/models.toml"), format!("env = {{ {}{} = \"x\" }}\n", "TENYAK_", "DFLASH")).unwrap();
+    std::fs::write(base.join("bench/models.toml"), format!("env = {{ {MANIFEST} = \"x\" }}\n")).unwrap();
 
     let mut out = Vec::new();
     for (rel, kind) in [("crates", Root::Crates), ("kernels", Root::Kernels), ("tools", Root::Tools)] {
@@ -238,8 +239,10 @@ fn collector_sees_a_fake_cuda_reader() {
     // the fake reader's token is exactly what the real test would report
     let all = mentions(&base).unwrap_or_else(|e| panic!("{e}"));
     let miss = missing(&all);
-    assert_eq!(miss.len(), 6, "{miss:?}");
+    assert_eq!(miss.len(), 7, "{miss:?}");
     assert!(miss.iter().any(|m| m.starts_with(&format!("{FAKE} (kernels/fake.cu:1)"))), "{miss:?}");
+    // all four roots: the manifest's own unregistered token is reported with its path
+    assert!(miss.iter().any(|m| m.starts_with(&format!("{MANIFEST} (bench/models.toml:1)"))), "{miss:?}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -353,6 +356,21 @@ fn config_renders_every_row_once() {
     // the two anchors the reference has always had
     assert!(region.contains("\n## Environment\n"));
     assert!(region.contains("\n## Engine tuning and debugging\n"));
+    // representative rows of both numerics verdicts, and the column that carries them
+    for (name, want) in [
+        ("TENYAK_KV_DTYPE", true),
+        ("TENYAK_LT_TUNE", true),
+        ("TENYAK_CODED", true),
+        ("TENYAK_LOAD_TRACE", false),
+        ("TENYAK_GDN_CHUNK2", false),
+        ("TENYAK_SPEC_K", false),
+    ] {
+        let k = find(name).unwrap_or_else(|| panic!("{name} is registered"));
+        assert_eq!(k.affects_numerics, want, "{name}");
+        let line = region.lines().find(|l| l.starts_with(&format!("| `{name}`"))).expect("row");
+        assert!(line.ends_with(if want { "| yes |" } else { "| no |" }), "{line}");
+    }
+    assert!(KNOBS.iter().any(|k| k.affects_numerics) && KNOBS.iter().any(|k| !k.affects_numerics));
 }
 
 #[test]
@@ -683,11 +701,23 @@ fn secrets_are_anonymous_everywhere() {
     assert_eq!(obs.banner(), "[knobs] TENYAK_CODED=0 secret=<redacted>");
     assert!(!obs.banner().contains("API_KEY") && !obs.banner().contains("s3cret"));
     assert_eq!(obs.resolved(), vec![("TENYAK_CODED", "0".to_string())]);
-    // two secrets stay two anonymous markers, deterministically ordered
-    let obs = classify(&pairs(&[("TENYAK_API_KEY", "a"), (OTHER, "b")]));
-    let obs2 = classify(&pairs(&[(OTHER, "b"), ("TENYAK_API_KEY", "a")]));
+    // two registered secrets stay two anonymous markers, deterministically ordered
+    let api_key = find("TENYAK_API_KEY").expect("the registry's secret row");
+    let mut second = synthetic(synth("PW2"));
+    second.secret = true;
+    second.default = REDACTED;
+    second.rule = Rule::Path;
+    let second: &'static Knob = Box::leak(Box::new(second));
+    let two = [api_key, second];
+    let obs = classify_with(&two, &pairs(&[(api_key.name, "a"), (second.name, "b")]));
+    let obs2 = classify_with(&two, &pairs(&[(second.name, "b"), (api_key.name, "a")]));
+    assert_eq!(obs.secrets, 2);
+    assert_eq!(obs.banner(), "[knobs] secret=<redacted> secret#2=<redacted>");
     assert_eq!(obs.banner(), obs2.banner());
-    assert_eq!(obs.secrets, 1, "only the registered secret counts");
+    assert!(obs.overrides.is_empty() && obs.resolved().is_empty());
+    assert!(!obs.banner().contains("API_KEY") && !obs.banner().contains("PW2"), "{}", obs.banner());
+    // an unregistered name is never counted as a secret
+    assert_eq!(classify(&pairs(&[(OTHER, "b")])).secrets, 0);
 }
 
 #[test]
