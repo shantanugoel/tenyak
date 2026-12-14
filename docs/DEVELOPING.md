@@ -263,7 +263,7 @@ The report ends with the time of every step.
 | `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
 | `fp8` | FP8 checkpoint when present: `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor, `multibench` exactness |
 | `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*`; `structcheck` (grammar-constrained output, DSpark == plain), and the real-checkpoint GPU tests (`cargo test -p tenyak-engine --test gpu_inkling2_real`: DSpark and the vision tower against their oracles) |
-| `perf` | prefill, decode, multibench, cold and warm boot per checkpoint, against `bench/baseline.json` |
+| `perf` | prefill, decode, multibench, cold and warm boot per checkpoint, and the mixed-load latency row (three decoding agents beside a 64k uncached prompt: overlap ITL p99 / mean and the long prompt's TTFT, #105), against `bench/baseline.json` |
 
 A test that cannot find its fixture fails; GPU tests live in `crates/*/tests/gpu_*.rs`,
 never in `--lib`, so `cargo test --lib` (and `tools/gate unit`) needs no GPU. The two
@@ -287,15 +287,19 @@ and their headroom floor are data in the manifest, not something the gate schedu
 the method is [`bench/README.md`](bench/README.md) and #114 re-measures them.
 
 A perf metric outside its tolerance (prefill 2.5%, decode 2%, multibench 3%,
-cold 12%, warm 15%: a few times run-to-run noise) is not failed on the spot:
+cold 12%, warm 15%: a few times run-to-run noise; mixed load per preset from
+`bench/models.toml` `mixed_tol_pct`, set from the measured A/A spread) is not
+failed on the spot:
 the gate builds the base commit in `tmp/gate/base`, measures both builds
 alternately twice each, and fails only if the new one is slower by more than
-the tolerance. A change that legitimately moves numerics passes with
-`--allow-drift` once `forwardcheck`/`mmcheck` vouch for it, and `--allow-drift`
-itself needs a `NUMERICS_EPOCH` bump (see "Changes allowed to round
-differently"). `--update-baseline` compares before it overwrites: an identical
-reference is kept (so a perf-only re-record needs neither flag) and a drifted
-one is refused without `--allow-drift`. Record a new
+the tolerance. A preset's three mixed metrics are re-measured as one group (one
+run per arm, all three keys), because one mixed run produces all of them. A
+change that legitimately moves numerics passes with `--allow-drift` once
+`forwardcheck`/`mmcheck` vouch for it, and `--allow-drift` itself needs a
+`NUMERICS_EPOCH` bump (see "Changes allowed to round differently").
+`--update-baseline` compares before it overwrites: an identical reference is
+kept (so a perf-only re-record needs neither flag) and a drifted one is refused
+without `--allow-drift`. Record a new
 baseline with `--update-baseline` (or `--merge-baseline --metrics ...` for a
 subset) and commit `bench/baseline.json` with the change. The gate holds one
 exclusive lease, writes to `tmp/gate/runs/<time>/`, and on a clean tree
@@ -615,6 +619,11 @@ TENYAK_PROFILE=1 TENYAK_GPUPROF=1 tools/gpu --exclusive \
 # concurrent requests through the scheduler; --save/--cmp check exactness
 TENYAK_SPEC_K=0 tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --save tmp/multi/plain
 tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --cmp tmp/multi/plain
+
+# what a decoding agent feels while a 64k uncached prompt is prefilled beside it (#105)
+tools/gpu --exclusive ./target/release/multibench M --mixed \
+  --prompts bench/prompts/agent-edit.ids,bench/prompts/agent-edit-rs.ids,bench/prompts/agent-diff.ids \
+  --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 512 --repeat 1
 ```
 
 `ctxbench`, `multibench` and `nllcheck` take `--json PATH`: the run's provenance (commit, dirty state, model fingerprint, resolved knobs, coding state, memory, clocks) plus the metrics it already prints, written next to unchanged stdout. The schema and its null rules live in `crates/tenyak-engine/src/provenance.rs`; `dirty` there covers the tracked build inputs only, unlike the gate's whole-tree flag. Read the file only after exit 0, use a fresh path per run, and compare steady passes. `kernel_id`, `numerics_epoch` and `lt_table_hash` are filled (the same values the prefix store's build identity uses; `lt_table_hash` is read at the end of the run). The gate still parses the text; `prefixbench`'s `--json` keeps its own array-of-arms format.

@@ -88,7 +88,9 @@ Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#veri
   given the engine's `[coded]` line (`--coded-log CTXBENCH.log`, or `--coded-raw R --coded-read C`;
   both count the matrices a plain decode token reads, MTP heads excluded).
 - **Regression gate:** `tools/gate perf` compares against
-  `bench/baseline.json`. Tolerances: prefill 2.5%, decode 2%, multibench 3%.
+  `bench/baseline.json`. Tolerances: prefill 2.5%, decode 2%, multibench 3%,
+  mixed load per preset from `bench/models.toml` (`mixed_tol_pct`, set from the
+  measured A/A spread).
 
 ```bash
 export PATH=/usr/local/cuda-13.0/bin:$PATH TENYAK_KERNEL_DIR=$PWD/kernels
@@ -147,7 +149,6 @@ The geomean is carried by the short turns, where a control token is a large
 share of the output; on the 400–1000-token turns the slice is worth under 1%.
 
 ### Prompt lookup (#61)
-
 DFlash2, `--decode 1024`, passes 2–3, `TENYAK_LOOKUP_MIN=6 TENYAK_LOOKUP_K=15` (and the default
 `TENYAK_LOOKUP_SKIP_DRAFT=0`), alternated with lookup off, 2 rounds, weight holder, tokens identical to plain.
 The control rows were measured with `TENYAK_LOOKUP_SKIP_DRAFT=1` (they hardly ever propose a lookup draft, so
@@ -178,3 +179,68 @@ not at all (`agent-edit` thinks, `agent-plan`'s thought is one line), and
 `reasoning_effort` is part of each request, so regenerate the plain outputs
 when the template, the model or the prompts change. Do not judge acceptance on
 raw text (DEVELOPING): these are the prompts.
+
+## Mixed-load latency (#105)
+
+`multibench --mixed` measures what a decoding agent feels while someone pastes a
+large uncached prompt. Three agents decode agent-style turns
+(`bench/prompts/agent-edit.ids`, `agent-edit-rs.ids`, `agent-diff.ids`); once
+every agent has emitted 16 tokens a fourth request arrives with a 64k-token
+prompt, cycled at token level from `refdata/prompts/essay.txt`, and decodes 32
+tokens. Everything goes through the scheduler exactly as `tenyak-serve` drives
+it: 4 slots, row budget 16384, prefill chunk 1024, the drafter `--drafter auto`
+would pick for the checkpoint (DFlash2 on Qwen4, DSpark on Inkling), and no
+prefix cache, so the long prompt is uncached. The workload is declared once in
+`bench/models.toml [mixed]`; the gate runs exactly that.
+
+Passes, on one engine: load, then one steady-state barrier; the **agents-only**
+pass (the identity reference and the "alone" latency); a **warm mini-mix**
+(untimed, tokens unchecked: the same agents plus a one-period long prompt, the
+source's token length + 16 and at most `--long-len`, so the n-gram rows and the
+4-sequence decode and speculative graphs the timed pass needs are already warm);
+then `--repeat` **timed mixed passes**, each bracketed by `BenchState::read` /
+`check_steady`, whose samples are pooled.
+
+```bash
+tools/gpu --exclusive ./target/release/multibench M --mixed \
+  --prompts bench/prompts/agent-edit.ids,bench/prompts/agent-edit-rs.ids,bench/prompts/agent-diff.ids \
+  --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 \
+  --decode 512 --budget 16384 --prefill-chunk 1024 --repeat 1
+tools/gpu --exclusive ./target/release/multibench M --trace bench/prompts/agent/trace-4agent.tsv   # 4 agents, wall-clock arrivals
+```
+
+### What the numbers mean
+
+- **Emission events.** A step that commits k tokens for a stream is one event at
+  the instant `step()` returned — the stall a streaming client sees. Inter-token
+  latency is the gap between a stream's consecutive events, so a k-token
+  speculative event is one sample. TTFT is first event minus submit; queue time
+  is admission minus submit.
+- **Overlap window.** An agent interval `[t_prev, t_curr]` belongs to the overlap
+  iff `t_curr > t_submit(long)` and `t_prev < t_long_first` (interval
+  intersection, so the interval that carries the last prefill chunk is in).
+- **Percentiles** are nearest rank, `sorted[ceil(q·n) − 1]`, always printed with
+  `n`.
+- **The distribution is bimodal, about 50/50.** While both kinds of sequence are
+  live the scheduler runs `TENYAK_DECODE_STEPS` (default 2) decode-only steps and
+  then one prefill-only step that carries no decoder, so every agent's intervals
+  alternate between a fast decode step and a prefill stall. `p50` sits on that
+  cliff: it is printed but **not gated**.
+- **Gated per preset:** `{pre}mixed_itl_p99_ms` (overlap p99, the deepest-context
+  chunks), `{pre}mixed_itl_mean_ms` (overlap mean, which moves with either mode)
+  and `{pre}mixed_ttft_long_ms` (the time the person who pasted waits). Every
+  other number goes to `report.json["mixed"]` and the report's `## mixed load`
+  table.
+
+### Hard checks
+
+`--mixed` exits 1, with the verdict as the last printed line, when the agents'
+tokens differ from the agents-only run (including length), when pass k differs
+from pass 1 (`--repeat` ≥ 2), when an agent finishes before the long prompt's
+first token (`raise --decode`), or when a pooled KV cache preempted or refused a
+request (identity is not defined then; give more `--kv-cache-gb`). A
+steady-state failure exits 2, as in every other bench. `--trace` replays a
+scripted sequence of agent turns with **wall-clock** arrivals, so its
+pass-to-pass comparison is a note, never a failure: identity is mixed mode's
+job. `TENYAK_DECODE_STEPS=0` would mix prefill and decode rows in one call and
+can legitimately break agent-vs-alone identity; the gate never sets it.
