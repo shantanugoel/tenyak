@@ -39,20 +39,10 @@ prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
 The five build variables (`TENYAK_KERNEL_DIR`, `TENYAK_KERNEL_FILES`,
 `TENYAK_NVCC_FLAGS`, `TENYAK_NVCC_JOBS`, `TENYAK_NVCC_CACHE`) are rows of the
 generated knob reference ([`CONFIG.md`](CONFIG.md), "Build and launcher
-variables"), which owns their type, default, owner and expiry; what follows is
-only what the build script does with them.
-
-`TENYAK_KERNEL_FILES=a.cu,b.cu` pins a subset: an entry ending in `*` is a
-prefix (`tenyak_skinny*` = the dispatcher and its 8 shards; a list naming
-`tenyak_skinny.cu` alone fails at link time, as does one that omits a file
-another calls). `TENYAK_NVCC_FLAGS` adds nvcc arguments, e.g. `-DSK_UNROLL=4`
-(part of the cache key), and `TENYAK_NVCC_JOBS` caps the parallel nvcc runs
-(default: one per core). `TENYAK_NVCC_CACHE` is the object cache's directory
-(default `target/tenyak-nvcc-cache`, shared by every profile of that target
-dir; `rm -rf` it to clear): a full kernel set is ~12 MB, because nvcc runs with
-`--compress-mode=size`, so the fatbins are ZSTD-compressed and a binary is
-~13 MB, not ~73 MB — the default only compresses a cubin above ~8 MB, which
-none of the 8 skinny shards reaches.
+variables"), which owns their type, default, effect and expiry. The one detail
+it does not carry: nvcc runs with `--compress-mode=size`, so the fatbins are
+ZSTD-compressed and a binary is ~13 MB, not ~73 MB — the default only
+compresses a cubin above ~8 MB, which none of the 8 skinny shards reaches.
 
 `tenyak_inkling2*` in a `TENYAK_KERNEL_FILES` list covers all six Inkling units:
 the five `sm_121` families `tenyak_inkling2_attnres.cu`, `tenyak_inkling2_msggate.cu`,
