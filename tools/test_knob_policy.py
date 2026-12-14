@@ -20,13 +20,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REAL_ROOT = os.path.dirname(HERE)
-BASE = os.path.join(REAL_ROOT, "tmp", f"knob-policy-tests-{os.getpid()}")
 TOOLS = ("gate", "gate_models.py", "quiet_lock.py")
 LOCKS = ("gpu.lock", "gpu.bench.lock", "gpu.mem.lock")
 SENTINEL = "registry92-sentinel"
@@ -73,9 +73,12 @@ class KnobPolicyTest(unittest.TestCase):
         self._path = list(sys.path)
         for k in [k for k in os.environ if k.startswith("TENYAK_")]:
             del os.environ[k]
-        self.base = os.path.join(BASE, re.sub(r"\W+", "-", self.id().rsplit(".", 1)[-1]))
-        os.makedirs(self.base, exist_ok=True)
-        self._runs = []
+        # a private root for every Gate this test builds (#168): `tools/gate unit` runs
+        # this suite inside its own run, and a Gate built on the real root could share --
+        # and then delete -- that run's directory.  The context removes only this tree.
+        tmp = os.path.join(REAL_ROOT, "tmp")
+        os.makedirs(tmp, exist_ok=True)
+        self.base = self.enterContext(tempfile.TemporaryDirectory(dir=tmp, prefix="knob-policy-tests-"))
 
     def tearDown(self):
         os.chdir(self._cwd)
@@ -84,9 +87,6 @@ class KnobPolicyTest(unittest.TestCase):
         sys.modules.clear()
         sys.modules.update(self._modules)
         sys.path[:] = self._path
-        shutil.rmtree(self.base, ignore_errors=True)
-        for d in self._runs:
-            shutil.rmtree(d, ignore_errors=True)
 
     # ---- disposable roots -----------------------------------------------
     def root(self, policy=None, engine_version="0.9.0", name="root"):
@@ -313,13 +313,10 @@ class KnobPolicyTest(unittest.TestCase):
 
     # ---- the report --------------------------------------------------------
     def test_report_never_shows_a_secret(self):
-        mod = gate_module()
+        mod = gate_module(self.root())
         os.environ[SECRET] = SENTINEL
         os.environ["TENYAK_CODED"] = "0"
         g = mod.Gate(self.args(stages=["unit"], allow_env=True))
-        self._runs.append(g.dir)
-        g.dir = os.path.join(self.base, "run")
-        os.makedirs(os.path.join(g.dir, "logs"), exist_ok=True)
         # every stage a default run needs, so finish() takes the git-note branch
         g.stages, g.cur_stage = [s for s in mod.STAGES if s not in mod.OPTIONAL], "unit"
         g.checks = [("unit", "unit tests", True, "300 passed")]
@@ -355,11 +352,10 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertEqual(sorted(g.steps[0]["env"]), ["TENYAK_MAX_LAYERS", "secret"])
 
     def test_gate_ignores_the_dropped_name(self):
-        mod = gate_module()
+        mod = gate_module(self.root())
         os.environ["TENYAK_HOLD"] = "0"
         with contextlib.redirect_stdout(io.StringIO()) as out:
             g = mod.Gate(self.args())
-        self._runs.append(g.dir)
         self.assertNotIn("TENYAK_HOLD", g.env)
         self.assertIn("ignoring TENYAK_HOLD", out.getvalue())
         self.assertFalse(g.env_nondefault)
