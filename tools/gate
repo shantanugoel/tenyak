@@ -43,18 +43,21 @@ Stages
            and tenyak-serve over HTTP (serve_e2e.py --tiny: timings, /metrics,
            grammar masks, logprobs, logit_bias, /tokenize, --max-queue,
            --request-timeout, graceful shutdown, CORS, /v1/messages and
-           /v1/responses, every stream's held-back tail)
+           /v1/responses, every stream's held-back tail); and tiny Inkling's own
+           8 checks (forwardcheck, schedcheck and its invariants, prefixcheck,
+           forkcheck, kvpoolcheck, graphcheck, rowinv, detcheck) at default and
+           quantised KV (forwardcheck at default KV only)
   cpu      image decoders against Pillow (imgproccheck, jpegcheck, a capped fuzz);
            the video pipeline against the checkpoint's processor (videoproccheck);
            grammarcheck (structured-output grammars on the real tokenizer: valid
            responses accepted, corrupted ones rejected where they go wrong; Qwen4,
            and Inkling when it is present)
-  sanitize compute-sanitizer over the tiny-model checks, one at a time (~6 min): memcheck
+  sanitize compute-sanitizer over the tiny-model checks, one at a time (~11 min): memcheck
            (with --padding 4096) over opstest, pletest, stagecheck, batchcheck, decodecheck,
            forwardcheck, mtpcheck, kvqcheck, forkcheck, logprobcheck, moefp8check, nvfp4test,
-           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck; racecheck
+           schedcheck MTP and the pooled prefixcheck under fp8 / nvfp4 KV, qsaselcheck, inkattncheck and inkmoedcheck (26 rows, four of them tiny Inkling's: forwardcheck, schedcheck, forkcheck and the pooled prefixcheck under fp8 KV); racecheck
            (shared-memory hazards, warnings count) over opstest, pletest, stagecheck, forwardcheck,
-           mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck and inkmoedcheck; those three run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
+           mtpcheck, decodecheck, kvqcheck, qsaselcheck, inkattncheck and inkmoedcheck (13 rows, one of them tiny Inkling's forwardcheck); those three run in their --quick shape. Passes only with 0 unsuppressed errors, the check's own exit
            status and verdict line (decodecheck: its 3 known failures)
   correct  real checkpoint: forwardcheck, mtpcheck, graphcheck, servecheck,
            schedcheck --spec-only (MTP and DFlash2), structcheck (grammar-
@@ -377,7 +380,8 @@ def _project(c):
     for k in ("bf16", "fp32", "mtp"):
         need(k in tq["goldens"], f"tiny.qwen.goldens.{k}", "the gate's tiny recipes need it")
     need("default" in ti["paths"], "tiny.inkling.paths.default", "the gate's tiny recipes need it")
-    need("dspark" in ti["goldens"], "tiny.inkling.goldens.dspark", "the gate's tiny recipes need it")
+    for k in ("dspark", "fp32", "bf16"):
+        need(k in ti["goldens"], f"tiny.inkling.goldens.{k}", "the gate's tiny recipes need it")
     oq = entry("oracles", "qwen", ("forward", "mtp", "vision", "vision_fp32", "image", "video"))
     oi = entry("oracles", "inkling", ("dspark", "vision", "imageproc"))
 
@@ -420,6 +424,8 @@ def _project(c):
         "DFLASH_FP8_ENV": dict(dflash["fp8_drafter"]),
         "KV_DTYPES": [dt for dt in models[primary]["kv_dtypes"] if dt != "bf16"],
         "INK_KV": next(dt for dt in models[ink_mid]["kv_dtypes"] if dt != "bf16"),
+        # every quantised KV format the Inkling checkpoint declares: the tiny Inkling rows loop over it
+        "INK_KV_DTYPES": [dt for dt in models[ink_mid]["kv_dtypes"] if dt != "bf16"],
         "HOLDER_GIB": holder("gib"),
         "HOLDER_TAG": holder("tag"),
         "EXACT_HELD": holder("exact"),
@@ -470,6 +476,8 @@ DFLASH_FP8_ENV = _P["DFLASH_FP8_ENV"]
 KV_DTYPES = _P["KV_DTYPES"]
 # Inkling's quantised KV format: the `inkling` stage's KV rows are named after it
 INK_KV = _P["INK_KV"]
+# every quantised KV format the tiny Inkling rows run under
+INK_KV_DTYPES = _P["INK_KV_DTYPES"]
 # mean |dlogit| of the image prompt's last 40 rows against HF bf16: 0.50 when
 # this was set up (text prompts 0.19-0.22); a kernel change that moves it past
 # this is an accuracy regression even if greedy tokens still agree
@@ -491,7 +499,14 @@ TINY_INKLING = _P["TINY_INKLING"]
 
 # with --lanes > 1 the tiny `fast` checks start longest first (seconds, measured);
 # the rest follow in report order
-FAST_PRIO = {"serve_e2e tiny": 51, "kvpoolcheck tiny, nvfp4 KV": 20, "nvfp4test": 11, "kvpoolcheck tiny, fp8 KV": 10,
+FAST_PRIO = {"serve_e2e tiny": 51, "inkmoedcheck": 53.9,
+             **{f"kvpoolcheck tiny Inkling, {dt} KV": 39 for dt in INK_KV_DTYPES},
+             "kvpoolcheck tiny Inkling": 21,
+             **{f"schedcheck tiny Inkling, {dt} KV": 8 for dt in INK_KV_DTYPES},
+             "schedcheck tiny Inkling": 6.8, "prefixcheck tiny Inkling pooled KV": 5.3,
+             "prefixcheck tiny Inkling": 4.9, "schedcheck tiny Inkling invariants": 4.5,
+             **{f"prefixcheck tiny Inkling pooled, {dt} KV": 5 for dt in INK_KV_DTYPES},
+             "kvpoolcheck tiny, nvfp4 KV": 20, "nvfp4test": 11, "kvpoolcheck tiny, fp8 KV": 10,
              "schedcheck tiny MTP": 7.5, "schedcheck tiny MTP, nvfp4 KV": 7.4, "schedcheck tiny MTP, fp8 KV": 7.1,
              "prefixcheck tiny faults": 7.1, "kvpoolcheck tiny": 5.8, "schedcheck tiny invariants": 4.6,
              "prefixcheck tiny pooled KV": 3.7, "prefixcheck tiny pooled, fp8 KV": 3.7,
@@ -500,6 +515,65 @@ FAST_PRIO = {"serve_e2e tiny": 51, "kvpoolcheck tiny, nvfp4 KV": 20, "nvfp4test"
 # grace) that fail when other processes share the GPU: it runs before the other
 # GPU lanes, beside only the CPU lane
 SERVE_E2E_SOLO = True
+
+# ---- the tiny Inkling rows' verdicts (issue #95) ---------------------------
+# `expect()` and `sanitize()` both apply a row's pattern with `re.search(pattern, out, re.M)`
+# over the whole output and build the report detail with `re.findall(detail_re or pattern, ...)`,
+# so every row here passes an explicit `detail_re` and every pattern is one pass from `\A`.
+L = r"[^\n]*"   # inside one line: never `.*`, which DOTALL lets cross lines
+
+
+def need_lines(*ls, end):
+    """Every line in `ls` and the verdict `end` appear in the output, in any order; one pass from \\A."""
+    return r"(?s)\A" + "".join(f"(?=.*^{l.lstrip('^')})" for l in ls) + f"(?=.*^{end.lstrip('^')})"
+
+
+PREFIX_CONTROLS = ["SkipRestore", "SkipRecurrent", "WrongSnapshot", "SkipKvRows", r"SkipRecurrent \(reply\)",
+                   r"WrongSnapshot \(reply\)", "lru", r"SkipStoreState \(store\)", r"SkipKvRows \(store\)"]
+# A row that silently skipped a section would otherwise still print its verdict, so each
+# pattern pins the lines that prove the section ran -- and, for schedcheck's prompt lookup,
+# the line that states it is not applicable (the scheduler drafts from prompt lookup on
+# Qwen4 only).  If lookup ever gains Inkling support these rows fail until coverage is added.
+INK_REQUIRE = {
+    "forwardcheck": need_lines(rf"negative control +ok \(rejected\){L}$", end=r"94 checks, all passed$"),
+    "schedcheck": need_lines(
+        rf"speculative \(dspark\): k=\d+, {L}\([1-9]\d* steps, \d+ drafts accepted\)$",
+        rf"multi-sequence speculative \(dspark\): {L}\([1-9]\d* steps, \d+ drafts accepted\)$",
+        rf"speculation alongside a prefill \(dspark\): {L}identical{L}\([1-9]\d* speculative steps",
+        r"prompt lookup: not applicable: ",
+        r"request 6: 1 tokens, identical to solo run$",
+        end=r"schedcheck: PASS$"),
+    "schedcheck_inv": need_lines(
+        r"invariants: seed 0x[0-9a-f]+, [1-9]\d* events, [1-9]\d* steps, [1-9]\d* invariant checks, 0 violations$",
+        r"invariants: negative controls: ([1-9]\d*)/\1 invariants tripped and restored cleanly \(",
+        r"invariants: lookup at the KV page boundary: not applicable: ",
+        end=r"schedcheck: PASS$"),
+    "prefixcheck": need_lines(
+        rf"DSpark: 5 of 5 requests \(after hits\) identical to plain decoding \([1-9]\d* speculative steps",
+        rf"DSpark sampled: 5 of 5 requests \(after hits\) identical to plain decoding \([1-9]\d* speculative steps",
+        r"image A: ", r"15 hits checked against cold references$",
+        *[rf"NEGATIVE CONTROL {c}: {L}\(ok\)$" for c in PREFIX_CONTROLS],
+        end=r"prefixcheck: PASS$"),
+    "forkcheck": need_lines(
+        r"DSpark: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain \([1-9]\d* \+ [1-9]\d* speculative steps\)$",
+        rf"NEGATIVE CONTROL fork without the running state: {L}\(ok\)$",
+        rf"NEGATIVE CONTROL waiting choice started without the saved state: {L}\(ok\)$",
+        end=r"forkcheck: PASS$"),
+    "kvpoolcheck": need_lines(rf"PASS control: a remapped zeroed page is caught: {L}$",
+                              rf"PASS budget: all four end as unconstrained{L}$", end=r"kvpoolcheck: all passed$"),
+    "graphcheck": need_lines(rf"negative control: {L}-> detected$", rf"graph counters: {L}: consistent$",
+                             end=r"graphcheck: PASS$"),
+    "rowinv": lambda t: need_lines(rf"T={t}: [1-9]\d* captures compared$", rf"T={t}: first differing capture: none$",
+                                   rf"negative control: {L}-> detected$", end=r"rowinv: PASS$"),
+    "detcheck": need_lines(rf"negative control: {L}-> detected$", end=r"detcheck: DETERMINISTIC$"),
+}
+INK_DETAIL = {"forwardcheck": r"^(\d+ checks, all passed)$", "schedcheck": r"^(speculative \(dspark\): .*)$",
+              "schedcheck_inv": r"^(invariants: seed .*, 0 violations)$",
+              "prefixcheck": r"^(\d+ hits checked against cold references)$",
+              "forkcheck": r"^(n=6 on 4 slots, prefix cache on: .*)$",
+              "kvpoolcheck": r"^PASS (growth: the slot grew step by step: .*)$",
+              "graphcheck": r"^(graph counters: .*)$", "rowinv": r"^(T=\d+: \d+ captures compared)$",
+              "detcheck": r"^(run \d+: logits 0 differ.*)$"}
 
 # ---- required files, and the test that fails without each ------------------
 # `unit` reads the real checkpoints' metadata, tokenizers, prompts and image goldens in
@@ -513,6 +587,7 @@ GOLD = _P["GOLD"]
 FIX = _P["FIXTURES"]
 OQ = _P["ORACLES_QWEN"]
 TINY_QWEN = _P["TINY_QWEN"]
+TINY_INKLING_TABLE = _P["TINY_INKLING_TABLE"]
 FILE_TEST = {
     "unit": {
         f"{MODEL}/config.json": "loads_qwen4_checkpoints",
@@ -547,7 +622,8 @@ NEEDS = {
     # (the per-expert tiny checkpoint is used by a `fast` command but stays out of the preflight)
     "fast": [TINY_QWEN["paths"]["stacked"], TINY_QWEN["goldens"]["bf16"], TINY_QWEN["goldens"]["fp32"],
              TINY_QWEN["paths"]["mtp"], TINY_QWEN["goldens"]["mtp"], TINY_QWEN["tokenizer"], FIX["prompt_16k"],
-             TINY_INKLING, _P["TINY_INKLING_TABLE"]["goldens"]["dspark"]],
+             TINY_INKLING, _P["TINY_INKLING_TABLE"]["goldens"]["dspark"],
+             _P["TINY_INKLING_TABLE"]["goldens"]["fp32"], _P["TINY_INKLING_TABLE"]["goldens"]["bf16"]],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, FIX["longdoc_ids"], FIX["prompt_16k"],
                 _P["ORACLES_QWEN"]["forward"], _P["ORACLES_QWEN"]["mtp"], _P["ORACLES_QWEN"]["vision"],
@@ -582,7 +658,7 @@ def decodecheck_verdict(rc, out):
 # compute-sanitizer suppressions (see docs/DEVELOPING.md "Sanitizer"): passed only if the file exists
 # the packer's own line: a coded run that silently stayed on the raw weights has none (N > 0 matrices coded)
 CODED_RAN = r"(?=.*^\[coded\] [1-9]\d*/\d+ matrices coded)"
-SANITIZER_TIMEOUT = 240  # s; the slowest row takes ~75 s, so a stall fails here (and its process tree is killed) instead of hanging the gate
+SANITIZER_TIMEOUT = 240  # s; the slowest row takes ~134 s (memcheck prefixcheck tiny Inkling pooled, fp8 KV), so a stall fails here (and its process tree is killed) instead of hanging the gate
 SANITIZER_SUPP = "tools/sanitizer/suppressions.xml"
 # the tiny rows compute-sanitizer runs (`tiny_specs` keys; a row's label is `f"{tool} {name}"`)
 SANITIZE_MEMCHECK = ["opstest", "pletest", "stagecheck", "batchcheck", "decodecheck", "forwardcheck tiny", "mtpcheck tiny",
@@ -592,10 +668,13 @@ SANITIZE_MEMCHECK += [f"prefixcheck tiny pooled, {dt} KV" for dt in KV_DTYPES]
 # the coded GEMM and the device packer (#60): reduced selftest, the tiny model on coded weights
 SANITIZE_MEMCHECK += ["skinnycoded selftest small", "hccheck small-coded quick", "forwardcheck tiny, coded",
                       "decodecheck coded"]
+# tiny Inkling's rows (issue #95): the same set Qwen gets, less kvpoolcheck (172 s, as for Qwen)
+SANITIZE_MEMCHECK += ["forwardcheck tiny Inkling", "schedcheck tiny Inkling", "forkcheck tiny Inkling"] \
+    + [f"prefixcheck tiny Inkling pooled, {dt} KV" for dt in INK_KV_DTYPES]
 # shared-memory hazards: the kernels with cp.async pipelines and block reductions
 SANITIZE_RACECHECK = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
                       "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small",
-                      "hccheck small-coded quick"]
+                      "hccheck small-coded quick", "forwardcheck tiny Inkling"]
 
 
 def _killpg(pid):
@@ -1355,6 +1434,49 @@ class Gate:
         # and negative controls for both formats (#66)
         check("inkmoedcheck", [f"{T}/inkmoedcheck"], r"inkmoedcheck: PASS",
               detail_re=r"^(\d+ cases, .*)$")
+        # ---- tiny Inkling: the 8 checks at default and quantised KV (issue #95) ----
+        # forwardcheck stays at bf16 KV only: its reference is an fp32 oracle, the fp8
+        # KV error sits inside its post-`v1` bounds, and the `inkling` stage already
+        # measures fp8 KV by NLL, KLD and the decoded tail.
+        I, GI = TINY_INKLING, TINY_INKLING_TABLE["goldens"]
+
+        def ink(name, key, argv, env=None, **kw):
+            check(name, argv, INK_REQUIRE[key] if key != "rowinv" else INK_REQUIRE[key](kw.pop("t")),
+                  env=env, detail_re=INK_DETAIL[key])
+
+        ink("forwardcheck tiny Inkling", "forwardcheck",
+            [f"{T}/forwardcheck", I, GI["fp32"], GI["bf16"],
+             os.path.join(self.dir, "forwardcheck-inject-tiny-inkling")])
+        ink("schedcheck tiny Inkling", "schedcheck", [f"{T}/schedcheck", I])
+        ink("schedcheck tiny Inkling invariants", "schedcheck_inv", [f"{T}/schedcheck", I, "--invariants"])
+        ink("prefixcheck tiny Inkling", "prefixcheck", [f"{T}/prefixcheck", I])
+        ink("prefixcheck tiny Inkling pooled KV", "prefixcheck", [f"{T}/prefixcheck", I],
+            env={"TENYAK_KV_CACHE_GB": "2"})
+        ink("forkcheck tiny Inkling", "forkcheck", [f"{T}/forkcheck", I])
+        ink("forkcheck tiny Inkling pooled KV", "forkcheck", [f"{T}/forkcheck", I],
+            env={"TENYAK_KV_CACHE_GB": "2"})
+        ink("kvpoolcheck tiny Inkling", "kvpoolcheck", [f"{T}/kvpoolcheck", I])
+        ink("graphcheck tiny Inkling", "graphcheck", [f"{T}/graphcheck", I])
+        ink("rowinv tiny Inkling T=8", "rowinv", [f"{T}/rowinv", I, "--prompt", FIX["prompt_16k"], "--t", "8",
+                                                  "--control"], t=8)
+        ink("rowinv tiny Inkling T=16", "rowinv", [f"{T}/rowinv", I, "--prompt", FIX["prompt_16k"], "--t", "16",
+                                                   "--control"], t=16)
+        # T = 1, 8 and 16 take the decode-expert path (k_moed_*, T <= 16); 20 crosses to the
+        # tensor-core experts and 400 is a prefill (it fits `Engine::new(..., 512, ...)`).
+        for t in (1, 8, 16, 20, 400):
+            ink(f"detcheck tiny Inkling T={t}", "detcheck", [f"{T}/detcheck", I, "--t", str(t), "--control"])
+        for dt in INK_KV_DTYPES:
+            kv = {"TENYAK_KV_DTYPE": dt}
+            ink(f"schedcheck tiny Inkling, {dt} KV", "schedcheck", [f"{T}/schedcheck", I], env=kv)
+            ink(f"prefixcheck tiny Inkling pooled, {dt} KV", "prefixcheck", [f"{T}/prefixcheck", I],
+                env={**kv, "TENYAK_KV_CACHE_GB": "2"})
+            ink(f"forkcheck tiny Inkling, {dt} KV", "forkcheck", [f"{T}/forkcheck", I], env=kv)
+            ink(f"kvpoolcheck tiny Inkling, {dt} KV", "kvpoolcheck", [f"{T}/kvpoolcheck", I], env=kv)
+            ink(f"graphcheck tiny Inkling, {dt} KV", "graphcheck", [f"{T}/graphcheck", I], env=kv)
+            ink(f"rowinv tiny Inkling T=16, {dt} KV", "rowinv",
+                [f"{T}/rowinv", I, "--prompt", FIX["prompt_16k"], "--t", "16", "--control"], env=kv, t=16)
+            ink(f"detcheck tiny Inkling T=400, {dt} KV", "detcheck",
+                [f"{T}/detcheck", I, "--t", "400", "--control"], env=kv)
         for dt in KV_DTYPES:
             kv = {"TENYAK_KV_DTYPE": dt}
             check(f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
@@ -1412,13 +1534,14 @@ class Gate:
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (288: 235 at c1846ce -- 229 at the
+        # recount when the tree gains or loses a `--lib` test (289: 235 at c1846ce -- 229 at the
         # train top plus #71's 6 coded hyper-connection verdict / late-check tests in `coded.rs` --
         # plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry / validity tests in
         # `tenyak-engine` -- plus #93's 20 bench-provenance tests in `provenance.rs` and its
-        # `decode_stats` test in `benchstate.rs`, plus #126's Inkling segment pin).
+        # `decode_stats` test in `benchstate.rs`, plus #126's Inkling segment pin and #95's
+        # `fold_into_vocab` test in `benchprompt.rs`).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=288, forbid="skipping")
+             min_passed=289, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1502,7 +1625,8 @@ class Gate:
         nothing cannot pass.  decodecheck exits non-zero by design: its verdict is
         exactly the 3 known failures."""
         cmd, env, pattern = self.tiny_specs[name]
-        if name in ("forwardcheck tiny", "mtpcheck tiny", "forwardcheck tiny, coded"):  # their scratch directory, apart from `fast`'s
+        if name in ("forwardcheck tiny", "mtpcheck tiny", "forwardcheck tiny, coded",
+                    "forwardcheck tiny Inkling"):  # their scratch directory, apart from `fast`'s
             cmd = cmd[:-1] + [cmd[-1] + f"-{tool}"]
         label = f"{tool} {name}"
         # one tracked process (the checks are single-process); --kill: the target dies
@@ -1537,9 +1661,9 @@ class Gate:
         """compute-sanitizer over the tiny-model checks, serially (concurrent
         sanitizer processes contend in the driver and run slower than one after
         the other).  What it does not cover, run by hand when touching that code:
-        kvpoolcheck (172 s under memcheck; host-side pool logic the other runs
-        already drive), gdncheck under racecheck (the only run that reaches
-        k_gdn_chunk2; 1-3 min and flaky), schedcheck / prefixcheck at bf16 KV (the fp8 / nvfp4 runs
+        kvpoolcheck, tiny Qwen's and tiny Inkling's (172 s under memcheck; host-side pool logic
+        the other runs already drive), gdncheck under racecheck (the only run that reaches
+        k_gdn_chunk2; 1-3 min and flaky), prefixcheck at bf16 KV (the fp8 / nvfp4 runs
         take the same paths plus the quantised kernels), serve_e2e (a multi-process
         HTTP harness), storecheck --slice-fault (fault injection), and any
         racecheck of moefp8check (> 8 min).
@@ -1598,7 +1722,8 @@ class Gate:
         # launch and the legacy select, byte for byte on out_idx (exactcheck refuses graph
         # capture, hence GRAPH_MAX_T=0).  TENYAK_QSA_SCORE_WS_MIB=1 makes the 256-row last chunk
         # run in 4 batches.  rowinv's own verdict (T=8 rows == 8 one-row forwards) is held to
-        # the same standard: it exits 0 even when they differ, so its output is parsed.
+        # the same standard: it prints a verdict and exits 1 on a difference, and the row still
+        # parses its lines for the QSA counts.
         def qsa_exact():
             name = "qsa select exact (rowinv, 16.6k prefix)"
             env = {"TENYAK_QSA_SELECT": "force", "TENYAK_GRAPH_MAX_T": "0", "TENYAK_QSA_EXACTCHECK": "120",
