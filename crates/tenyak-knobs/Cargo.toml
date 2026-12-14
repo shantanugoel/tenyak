@@ -1,0 +1,17 @@
+[package]
+name = "tenyak-knobs"
+version = "0.9.0"
+edition = "2021"
+license = "MIT"
+description = "One typed table of every TENYAK_* name: the startup banner, provenance and the generated knob reference"
+
+[dependencies]
+# std only: this crate is linked by every binary, including the CPU-only
+# tokenizer and the server, and must never pull in CUDA.
+
+[lib]
+name = "tenyak_knobs"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

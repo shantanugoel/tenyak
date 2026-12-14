@@ -80,6 +80,7 @@ fn is_state(name: &str) -> bool {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: batchcheck <model-dir>");

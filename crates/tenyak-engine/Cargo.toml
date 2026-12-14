@@ -6,6 +6,7 @@ license = "MIT"
 description = "tenyak inference engine for DGX Spark: forward pass, decode loop and scheduler (currently Qwen4-35B-A3B)"
 
 [dependencies]
+knobs = { path = "../tenyak-knobs", package = "tenyak-knobs" }
 tenyak-cuda = { path = "../tenyak-cuda" }
 tenyak-model = { path = "../tenyak-model" }
 tenyak-tokenizer = { path = "../tenyak-tokenizer" }

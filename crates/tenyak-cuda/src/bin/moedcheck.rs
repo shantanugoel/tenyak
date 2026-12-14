@@ -51,6 +51,7 @@ fn silu(v: f64) -> f64 {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let t = arg(&args, "--t", 1);
     let bench = arg(&args, "--bench", 20);

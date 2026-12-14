@@ -23,6 +23,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn main() {
+    knobs::scan();
     let info = device_info().unwrap();
     println!(
         "device: {} cc {}.{} SMs {}",

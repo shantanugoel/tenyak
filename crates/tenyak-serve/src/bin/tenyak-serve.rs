@@ -383,6 +383,8 @@ fn main() {
     // the signals reach only the shutdown thread's sigwait
     let signal_set = signals::block_termination();
     let a = parse();
+    // after the arguments parse (so `--help` and a usage error print alone) and before any worker exists
+    knobs::scan();
     let cors = Cors::parse(&a.cors).unwrap_or_else(|e| {
         eprintln!("{e}");
         usage()

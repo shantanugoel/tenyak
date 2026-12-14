@@ -568,6 +568,7 @@ fn agent(dir: &Path, a: &AgentArgs) {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let dir = Path::new(args.get(1).map(String::as_str).unwrap_or("models/qwen4-35b-a3b"));
     let mut hist: Vec<usize> = vec![8192, 32768, 65536];

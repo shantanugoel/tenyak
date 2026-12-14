@@ -924,6 +924,7 @@ fn synthetic_text_from(vocab: usize, image: Option<u64>, video: Option<u64>, eos
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: prefixcheck <model-dir> [--faults]");

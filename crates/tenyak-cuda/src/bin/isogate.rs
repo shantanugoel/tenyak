@@ -34,6 +34,7 @@ fn up<T: Copy>(v: &[T]) -> DeviceBuf {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     // Qwen4-35B-A3B shapes.
     let t = arg(&args, "--t", 16384);

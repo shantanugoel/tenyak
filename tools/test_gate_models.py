@@ -442,9 +442,10 @@ class GateModelsTest(unittest.TestCase):
         g = mod.Gate.__new__(mod.Gate)
         g.dir = "<run>"
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
-        # `hccheck small-coded quick` row to each sanitizer list
+        # `hccheck small-coded quick` row to each sanitizer list; #92 added the knob registry's
+        # own Python tests to `unit_items`
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [8, 42, 3, 6])
+                         [9, 42, 3, 6])
         self.assertEqual((len(mod.SANITIZE_MEMCHECK), len(mod.SANITIZE_RACECHECK)), (22, 12))
         self.assertEqual(len(mod.MULTI_KEYS), 22)
 
@@ -763,7 +764,10 @@ class GateModelsTest(unittest.TestCase):
         self.assertLess(report.index("## model × check"), report.index("## time"))
         self.assertIn("| fast · tiny forwardcheck (shared by arch) | PASS | PASS | not run |", report)
         self.assertNotIn("s3cret-value", report)
-        self.assertIn("TENYAK_API_KEY=<redacted>", report)
+        # a secret is anonymous in the report (#92): the registry's projection decides, not #84's
+        # regex alone, and the name itself never reaches the report
+        self.assertNotIn("TENYAK_API_KEY", report)
+        self.assertIn("secret=<redacted>", report)
         data = json.loads(pathlib.Path(g.dir, "report.json").read_text())
         self.assertEqual(sorted(data), sorted(["head", "dirty", "ok", "checks", "metrics", "steps", "stage_wall",
                                                "quiet_windows", "ab_metrics", "ab_tagged_steps", "base_steps",

@@ -23,6 +23,7 @@ fn ids(p: &str) -> Vec<u32> {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let model = Path::new(&args[1]);
     let t: usize = arg(&args, "--t").map(|v| v.parse().unwrap()).unwrap_or(8);

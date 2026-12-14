@@ -6,6 +6,7 @@ license = "MIT"
 description = "Thin Rust FFI over the tenyak CUDA kernels and cuBLASLt"
 
 [dependencies]
+knobs = { path = "../tenyak-knobs", package = "tenyak-knobs" }
 memmap2 = "0.9"
 libc = "0.2"
 

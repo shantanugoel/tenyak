@@ -52,6 +52,7 @@ impl Drop for Aligned {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let model = Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b"));
     let rows: usize = arg(&args, "--rows").and_then(|v| v.parse().ok()).unwrap_or(16);

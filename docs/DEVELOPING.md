@@ -36,13 +36,13 @@ too), the nvcc arguments, or the nvcc / gcc versions changed; everything else is
 a hard link. `cargo build -vv` (or `target/release/build/tenyak-cuda/*/output`)
 prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
 
-| env | effect |
-|---|---|
-| `TENYAK_KERNEL_DIR` | read the kernels from another directory (a frozen snapshot) |
-| `TENYAK_KERNEL_FILES=a.cu,b.cu` | pin a subset; an entry ending in `*` is a prefix (`tenyak_skinny*` = the dispatcher and its 8 shards; a list naming `tenyak_skinny.cu` alone fails at link time, as does one that omits a file another calls) |
-| `TENYAK_NVCC_FLAGS` | extra nvcc arguments, e.g. `-DSK_UNROLL=4` (part of the cache key) |
-| `TENYAK_NVCC_JOBS` | parallel nvcc runs (default: one per core) |
-| `TENYAK_NVCC_CACHE` | cache directory (default `target/tenyak-nvcc-cache`, shared by every profile of that target dir; `rm -rf` it to clear, a full kernel set is ~12 MB: nvcc runs with `--compress-mode=size`, so the fatbins are ZSTD-compressed and a binary is ~13 MB, not ~73 MB — the default only compresses a cubin above ~8 MB, which none of the 8 skinny shards reaches) |
+The five build variables (`TENYAK_KERNEL_DIR`, `TENYAK_KERNEL_FILES`,
+`TENYAK_NVCC_FLAGS`, `TENYAK_NVCC_JOBS`, `TENYAK_NVCC_CACHE`) are rows of the
+generated knob reference ([`CONFIG.md`](CONFIG.md), "Build and launcher
+variables"), which owns their type, default, effect and expiry. The one detail
+it does not carry: nvcc runs with `--compress-mode=size`, so the fatbins are
+ZSTD-compressed and a binary is ~13 MB, not ~73 MB — the default only
+compresses a cubin above ~8 MB, which none of the 8 skinny shards reaches.
 
 `tenyak_inkling2*` in a `TENYAK_KERNEL_FILES` list covers all six Inkling units:
 the five `sm_121` families `tenyak_inkling2_attnres.cu`, `tenyak_inkling2_msggate.cu`,
@@ -255,7 +255,7 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve) and `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
+| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve), `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix) and `tools/test_knob_policy.py` (the knob registry's projection: the preflight, the expiry refusal, redaction and the report) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
 | `fast` | tiny-model suite (`qsaselcheck` (the QSA selects against a CPU reference and the decode scorer against `k_qsa_score`, bit for bit), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV — and `prefixcheck --faults` on tiny Qwen MTP and tiny Inkling at default KV), `hccheck --small-coded` (the coded decode hyper-connection mixes against the raw kernels, bit for bit, T = 1..16, with a zero-trailer negative control that must fail; #71), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), `gpu_prefix_fingerprint` (the prefix-store fingerprint of the tiny Qwen4 and Inkling checkpoints, pinned byte for byte), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
 | `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 22 of them (with the coded-GEMM and coded-HC checks and Inkling's `inkattncheck` / `inkmoedcheck`), racecheck on 12 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present) |
@@ -312,14 +312,52 @@ build seconds); the same fields are in `report.json` as `quiet_windows`,
 taken (a timeout, an interrupt) fails the run instead of measuring next to
 other work, and never records a baseline.
 
-The gate refuses any `TENYAK_*` variable it does not set itself (its own
-`TENYAK_GATE_INNER`, `TENYAK_GPU_LEASE`, `TENYAK_COLD_INNER`, and
-`TENYAK_KERNEL_DIR` when it is this checkout's `kernels/` as an absolute path),
-because an exported flag changes every step. `--allow-env` runs anyway: the
-report and note list the variables and mark the run non-default, so
-`--update-baseline` / `--merge-baseline` refuse it and `exact` does not seed a
-missing reference. Values of names containing `API_KEY`, `TOKEN` or `SECRET`
-print as `<redacted>`; the step table's `env` column is each step's own overrides.
+The gate refuses any `TENYAK_*` variable it does not set itself, because an
+exported flag changes every step. Which names it accepts, drops and redacts is
+read from the knob registry's projection (`tools/knob-policy.json`, "The knob
+registry" below), never from a second hand-written list: its own
+`TENYAK_GATE_INNER`, `TENYAK_GPU_LEASE` and `TENYAK_COLD_INNER`, plus
+`TENYAK_KERNEL_DIR` when it is this checkout's `kernels/` as an absolute path;
+`TENYAK_HOLD` is dropped. `--allow-env` runs anyway: the report and note list
+the variables and mark the run non-default, so `--update-baseline` /
+`--merge-baseline` refuse it and `exact` does not seed a missing reference. A
+secret — a name the registry marks secret, or one containing `API_KEY`, `TOKEN`
+or `SECRET` — never reaches the report, the note or stdout: it is shown as an
+anonymous `secret=<redacted>`, and two of them stay two entries. The step
+table's `env` column is each step's own overrides.
+
+### The knob registry (#92)
+
+Every `TENYAK_*` name is one row of `crates/tenyak-knobs/src/table.rs`: type,
+default, the rule its reader compares by, class, scope, owner, expiry, whether
+it changes arithmetic, and whether it is secret. The crate is std only, so the
+tokenizer and the server link it without CUDA, and it is re-exported as
+`tenyak_engine::knobs`.
+
+* **Registration is forced.** `registry_complete` walks `crates/`, `kernels/`,
+  `tools/` and `bench/models.toml` for `TENYAK_[A-Z0-9_]+` and fails on a name
+  with no row (a typo included); the reverse test fails on a row nothing
+  mentions any more. Both run in `--lib`, so `tools/gate unit` catches them.
+* **The reference is generated.** `docs/CONFIG.md`'s knob region and
+  `tools/knob-policy.json` come from the same rows:
+  `cargo run --release -p tenyak-knobs --example knobgen -- --write`
+  regenerates both, `--check` and `unit` fail when either is stale, and
+  `--print-config-md` prints the region. Never hand-edit inside the markers.
+* **Expiry is a release, not a date.** `expires` is `stable` or the first
+  release in which the knob may not exist, compared numerically against
+  `crates/tenyak-engine/Cargo.toml`. A row that is due needs an explicit
+  disposition or a reviewed renewal — never an automatic extension — and the
+  gate refuses a run whose rows have expired, before any build or lease.
+* **A binary only observes.** `knobs::scan()` prints one `[knobs]` line on
+  stderr listing the non-default runtime knobs the process started with
+  (`[knobs] (defaults)` when there are none) and warns about a name nobody
+  registered; it changes no reader, default or number, and `knobs::resolved()`
+  is the same snapshot for #93's provenance. A secret is anonymous there too.
+  Unknown names only warn here: turning that into an error is a separate
+  decision once a week of runs shows no false positives.
+* **The gate's refusal is separate** from that banner: a registered ordinary
+  or build name, an unknown name and a name set to its own default are all
+  stray at the gate, whatever the binary would print.
 
 `decodecheck`'s three known failures are tiny-magnitude DeltaNet tensors
 (`step.7.deltanet.2.{core,norm_out,out}`) — **exactly these and no more**. It
@@ -594,12 +632,13 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `crates/tenyak-model` | config and `quantization_config` validation, safetensors index, layout adapters (per-expert → stacked), the weight store, n-gram hashing |
 | `crates/tenyak-engine` | forward pass, state pool, scheduler, speculative decoding (MTP, DFlash2, DSpark), prefix cache, vision, profiler, most check and bench binaries |
 | `crates/tenyak-tokenizer` | tiktoken BPE, special tokens, chat templates |
+| `crates/tenyak-knobs` | the `TENYAK_*` registry: the startup banner, `resolved()` for provenance, and the generator of `docs/CONFIG.md`'s knob region and `tools/knob-policy.json` (std only, no CUDA) |
 | `crates/tenyak-serve` | sampler, grammars, logprobs, the HTTP server ([README](../crates/tenyak-serve/README.md)) |
 | `kernels/` | the CUDA kernels |
 | `tools/gate`, `tools/gpu` | the merge gate and the GPU lease |
 | `tools/gate_models.py` | `bench/models.toml`: the gate's model manifest and the report's model × check matrix |
 | `tools/quiet`, `tools/quiet_lock.py` | the host quiet window: `tools/quiet` wraps one foreground host job, the module is what `tools/gpu` and the gate share |
-| `tools/test_quiet.py`, `tools/test_gate_models.py` | the quiet window's and the model manifest's tests (the gate's `unit` stage runs them) |
+| `tools/test_quiet.py`, `tools/test_gate_models.py`, `tools/test_knob_policy.py` | the quiet window's, the model manifest's and the knob registry's tests (the gate's `unit` stage runs them) |
 | `tools/docrefs` | checks that every `*.rs` reference in the docs resolves to a tracked file (the gate's `unit` stage runs it) |
 | `tools/oracle/` | the HF correctness oracle and golden dumpers |
 | `tools/refbench/` | the llama.cpp reference harness |

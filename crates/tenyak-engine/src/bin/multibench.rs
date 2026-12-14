@@ -61,6 +61,7 @@ fn read_ids(p: &str) -> Vec<u32> {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: multibench <model-dir> --prompts F1,F2,.. [--decode N] [--repeat N] [--len N] [--save DIR] [--cmp DIR]");

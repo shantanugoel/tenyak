@@ -211,6 +211,8 @@ impl Engine {
         include_mtp: Option<bool>,
         dflash_dir: Option<&Path>,
     ) -> Result<Self, String> {
+        // the startup environment, once per process, before the first load mark
+        crate::knobs::scan();
         crate::profile::load_mark("engine: start");
         let model_cfg = ModelConfig::from_dir(model_dir)?;
         let common_cfg = model_cfg.common.clone();

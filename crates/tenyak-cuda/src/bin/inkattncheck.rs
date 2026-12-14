@@ -457,6 +457,7 @@ fn run_prep(
 }
 
 fn main() {
+    knobs::scan();
     let quick = std::env::args().any(|a| a == "--quick");
     let t0 = Instant::now();
     let s = Stream::new().expect("stream");

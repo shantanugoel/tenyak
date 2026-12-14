@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "launcher": ["TENYAK_COLD_INNER", "TENYAK_GATE_INNER", "TENYAK_GPU_LEASE"],
+  "own_kernels": "TENYAK_KERNEL_DIR",
+  "dropped": ["TENYAK_HOLD"],
+  "secret": ["TENYAK_API_KEY"],
+  "earliest_expiry": {"release": [0, 10, 0], "name": "TENYAK_CAP_ONLY", "owner": "engine/core", "count": 81}
+}

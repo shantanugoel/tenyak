@@ -38,6 +38,7 @@ pub mod weights;
 pub mod workspace;
 
 pub use forward::Engine;
+pub use knobs;
 pub use runner::{DraftVocabPolicy, GraphStats, Inkling2Runner, ModelRunner, Qwen4Runner, Runtime};
 pub use tenyak_cuda::kernels::KvDtype;
 pub use profile::{Profile, Stage};
@@ -59,3 +60,25 @@ pub fn mtp_head_wanted() -> bool {
 
 #[cfg(test)]
 pub(crate) mod testcfg;
+
+#[cfg(test)]
+mod knob_tests {
+    /// The registry's expiry is judged against this crate's release: a row that is
+    /// due at the version we are about to ship must not ship with it.
+    #[test]
+    fn no_knob_has_expired_at_this_release() {
+        let v = knobs::render::parse_version(env!("CARGO_PKG_VERSION")).expect("the package version is x.y.z");
+        if let Err(why) = knobs::validate_expiry(v) {
+            panic!("{why}");
+        }
+    }
+
+    /// The table the engine's banner, #93's provenance and the generated reference
+    /// all read is well formed (names, order, owners, lifecycle, secrecy).
+    #[test]
+    fn the_knob_registry_is_valid() {
+        if let Err(bad) = knobs::validate() {
+            panic!("the knob registry is invalid:\n{}", bad.join("\n"));
+        }
+    }
+}

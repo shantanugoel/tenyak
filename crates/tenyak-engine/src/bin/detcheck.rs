@@ -17,6 +17,7 @@ fn arg(args: &[String], name: &str, d: usize) -> usize {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let model = Path::new(&args[1]);
     let t = arg(&args, "--t", 301);

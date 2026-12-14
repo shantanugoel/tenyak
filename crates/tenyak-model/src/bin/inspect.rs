@@ -24,6 +24,7 @@ fn read_i64(store: &ModelStore, name: &str) -> Option<Vec<i64>> {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let dir = args
         .get(1)

@@ -6,6 +6,7 @@ license = "MIT"
 description = "Qwen4 tokenizer: tiktoken BPE + the Qwen4 chat encoding protocol"
 
 [dependencies]
+knobs = { path = "../tenyak-knobs", package = "tenyak-knobs" }
 # Same regex engine tiktoken itself uses, so the pre-tokenizer splits text
 # byte-for-byte like the reference implementation.
 fancy-regex = "0.14"

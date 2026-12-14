@@ -131,6 +131,7 @@ fn chat(tok: &Tokenizer, text: &str, tools: Option<&[Value]>, thinking: bool) ->
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: structcheck <model-dir>");

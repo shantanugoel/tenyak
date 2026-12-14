@@ -70,6 +70,7 @@ fn same(a: &[u16], b: &[u16]) -> (bool, usize, Option<usize>) {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let bench = arg(&args, "--bench", 20);
     let (e, k, h, i, is) = (256usize, 8usize, 2048usize, 512usize, 512usize);

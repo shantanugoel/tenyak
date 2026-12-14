@@ -316,6 +316,7 @@ fn bench(dir: &Path, lens: &[usize]) {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: forkcheck <model-dir> [--bench L[,L...]]");

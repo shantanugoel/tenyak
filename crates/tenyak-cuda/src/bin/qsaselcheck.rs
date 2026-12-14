@@ -824,6 +824,7 @@ fn scorer_section(quick: bool, stream: &Stream, rng: &mut Rng, st: &mut ScoreSta
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--bench-score") {
         if let Err(e) = bench_score(&args) {

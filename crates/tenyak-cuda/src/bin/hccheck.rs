@@ -78,6 +78,7 @@ fn cmp(a: &[f32], b: &[f32]) -> (f64, usize) {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--small-coded") {
         std::process::exit(small_coded::run(&args));

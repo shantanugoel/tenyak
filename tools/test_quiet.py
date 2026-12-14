@@ -119,6 +119,13 @@ class Roots:
         # the gate loads its model manifest at import: the disposable root needs its own copy
         os.makedirs(os.path.join(self.main, "bench"), exist_ok=True)
         shutil.copy2(os.path.join(REAL_ROOT, "bench", "models.toml"), os.path.join(self.main, "bench", "models.toml"))
+        # and the knob registry's projection and the engine's version, which its preflight reads
+        # (issue #92).  Both are copied before the commit, so the linked worktree inherits them.
+        shutil.copy2(os.path.join(REAL_ROOT, "tools", "knob-policy.json"),
+                     os.path.join(self.main, "tools", "knob-policy.json"))
+        os.makedirs(os.path.join(self.main, "crates", "tenyak-engine"), exist_ok=True)
+        shutil.copy2(os.path.join(REAL_ROOT, "crates", "tenyak-engine", "Cargo.toml"),
+                     os.path.join(self.main, "crates", "tenyak-engine", "Cargo.toml"))
         for lock in LOCKS:
             open(os.path.join(self.main, "tmp", lock), "w").close()
         git(self.main, "init", "-q", "-b", "main")
@@ -661,6 +668,7 @@ class QuietTest(unittest.TestCase):
         rc, out = self.run_tool(["python3", gate, "exact"], env=scrub_env({"TENYAK_API_KEY": "s3cret"}))
         self.assert_refused(rc, out, "refusing to run")
         self.assertNotIn("s3cret", out)
+        self.assertNotIn("TENYAK_API_KEY", out)  # a secret's name is anonymous in the refusal too
         self.assertEqual(set(os.listdir(runs)) if os.path.isdir(runs) else set(), before)
         self.assertFalse(os.path.exists(os.path.join(self.main, "tmp", "gpu.quiet.lock")))
 

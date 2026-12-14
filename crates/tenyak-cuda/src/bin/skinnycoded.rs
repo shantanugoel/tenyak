@@ -427,6 +427,7 @@ fn bench(args: &[String]) -> i32 {
 }
 
 fn main() {
+    knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     let code = if args.iter().any(|a| a == "--selftest") {
         selftest(args.iter().any(|a| a == "--small"), args.iter().any(|a| a == "--zero-trailer"))

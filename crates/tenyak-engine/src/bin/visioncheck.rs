@@ -355,6 +355,7 @@ fn run_inkling2_vision(model_cfg: &ModelConfig, args: &Args) {
 }
 
 fn main() {
+    knobs::scan();
     let args = parse_args();
     let mcfg = ModelConfig::from_dir(Path::new(&args.model_dir)).expect("model config");
     if mcfg.common.arch == ModelArch::Inkling2Loop {

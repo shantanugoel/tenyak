@@ -171,7 +171,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             emit_ids(&ids, parsed.ids_only);
         }
-        "chat-bench" => chat_bench(&tokenizer, &parsed)?,
+        "chat-bench" => {
+            knobs::scan();
+            chat_bench(&tokenizer, &parsed)?
+        }
         "render" => {
             let (_, messages, opts) = load_chat(&parsed.chat)?;
             let text = tokenizer
