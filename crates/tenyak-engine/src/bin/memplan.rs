@@ -41,6 +41,81 @@ fn gib(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
+/// What of the coded decode copy (#60, #71) this plan counts, after the two decisions `memplan`
+/// makes about it: the start-up fit (`fit_verdict`, the engine's own rule) and then the
+/// hyper-connection floor of this plan's headroom.  `used_base` is everything the plan takes but the
+/// slab.  The returned `line` is the only line the report prints about the copy, and it never claims
+/// a copy the plan does not count.
+struct CodedPlan {
+    /// the weights line's byte count: the raw weights plus the coded copy the plan counts
+    weight_bytes: u64,
+    /// the coded copy the plan counts (0 when it is off)
+    coded_bytes: u64,
+    line: String,
+}
+
+fn coded_plan(
+    total_mem: u64,
+    used_base: u64,
+    weight_raw_bytes: u64,
+    coded_dense_bytes: u64,
+    coded_both_bytes: u64,
+    fit: &tenyak_engine::coded::CodedFit,
+) -> CodedPlan {
+    if coded_both_bytes == 0 {
+        // no store (weights not present): nothing planned, nothing to say
+        return CodedPlan { weight_bytes: weight_raw_bytes, coded_bytes: 0, line: String::new() };
+    }
+    let hc_bytes = coded_both_bytes.saturating_sub(coded_dense_bytes);
+    // The hyper-connection part is held to the presets' floor of 8 GiB real `MemAvailable`, and a
+    // plan's headroom overstates the real minimum by `PLAN_GAP` (8.0-8.7 GiB on the nine Qwen4
+    // configs that ran), so it goes when the plan headroom with it would be under floor + gap.  The
+    // dense copy stays: that is the engine's two-stage rule (`CodedState::fit`, `late_verdict`).
+    let hc_floor_plan = tenyak_engine::coded::HC_FLOOR + tenyak_engine::coded::PLAN_GAP;
+    let headroom_with_hc = total_mem as i128 - (used_base + coded_both_bytes) as i128;
+    let gib_i = |b: i128| b as f64 / (1024.0 * 1024.0 * 1024.0);
+    let (coded_bytes, line) = match (&fit.dense, &fit.hc) {
+        (Some(why), _) => (
+            0,
+            format!("coded decode copy: OFF at this configuration, so not counted in the plan: {why}"),
+        ),
+        (None, Some(why)) => (
+            coded_dense_bytes,
+            format!(
+                "coded decode copy: the hyper-connection part ({:.2} GiB) is OFF at this configuration and not counted in the plan, the dense copy ({:.2} GiB) stays on: {why}",
+                gib(hc_bytes),
+                gib(coded_dense_bytes)
+            ),
+        ),
+        (None, None) if hc_bytes > 0 && headroom_with_hc < hc_floor_plan as i128 => (
+            coded_dense_bytes,
+            format!(
+                "coded decode copy: the hyper-connection part ({:.2} GiB) is OFF at this configuration and not counted in the plan, the dense copy ({:.2} GiB) stays on: \
+                 the plan headroom with it would be {:.1} GiB, under the {:.1} GiB the {:.0} GiB floor plus the {:.1} GiB by which this plan overstates the real minimum takes",
+                gib(hc_bytes),
+                gib(coded_dense_bytes),
+                gib_i(headroom_with_hc),
+                gib_i(hc_floor_plan as i128),
+                gib(tenyak_engine::coded::HC_FLOOR),
+                gib(tenyak_engine::coded::PLAN_GAP)
+            ),
+        ),
+        (None, None) => (
+            coded_both_bytes,
+            format!(
+                "coded decode copy: {:.2} GiB resident, counted above (each tenyak-hold client pays its own slab; \
+                 the engine also turns it off at start-up when MemAvailable would drop under the {:.0} GiB margin, \
+                 its hyper-connection part ({:.2} GiB) under {:.0} GiB)",
+                gib(coded_both_bytes),
+                gib(tenyak_engine::memguard::MARGIN),
+                gib(hc_bytes),
+                gib(tenyak_engine::coded::HC_MARGIN)
+            ),
+        ),
+    };
+    CodedPlan { weight_bytes: weight_raw_bytes + coded_bytes, coded_bytes, line }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let model_dir = Path::new(args.get(1).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b"));
@@ -389,37 +464,53 @@ fn main() {
     );
 
     // weights, if the store can be opened (all shards present)
-    let (weight_bytes, ngram_bytes, ngram_row_bytes, coded_bytes) =
+    let (weight_bytes, ngram_bytes, ngram_row_bytes, coded_dense_bytes, coded_bytes) =
         // no holder import: that would open a CUDA IPC handle, and a plan needs only the index
         match ModelStore::open_index(model_dir, tenyak_model::StoreOptions { include_mtp: mtp_wanted }) {
             Ok(s) => {
                 let row = s.ngram.as_ref().map(|t| t.row_bytes);
                 let (warmable, ngram) = (s.warmable_bytes(), s.ngram_bytes());
-                // the coded copy of the decode weights (#60) is a second resident slab, planned from shapes
+                // the coded copy of the decode weights (#60, with the hyper-connection matrices of #71) is a
+                // second resident slab, planned from shapes: with and without the HC part
                 let store = std::sync::Arc::new(s);
-                let coded = match tenyak_engine::weights::Weights::resolve(store.clone(), tc) {
-                    Ok(w) => tenyak_engine::coded::CodedState::new(&w, &store, tenyak_engine::coded::coded_mode()).planned_bytes() as u64,
-                    Err(_) => 0,
+                let (dense, both) = match tenyak_engine::weights::Weights::resolve(store.clone(), tc) {
+                    Ok(w) => {
+                        let c = tenyak_engine::coded::CodedState::new(&w, &store, tc, tenyak_engine::coded::coded_mode());
+                        (c.planned_bytes_dense() as u64, c.planned_bytes() as u64)
+                    }
+                    Err(_) => (0, 0),
                 };
-                (warmable, ngram, row, coded)
+                (warmable, ngram, row, dense, both)
             }
             Err(e) => {
                 println!("(weights not fully present: {e})");
-                (0, 0, None, 0)
+                (0, 0, None, 0, 0)
             }
         };
     let weight_raw_bytes = weight_bytes;
-    // everything below budgets `weight_bytes` as resident: the coded slab is resident too
-    let weight_bytes = weight_bytes + coded_bytes;
-    if weight_bytes > 0 {
+    // The coded slab is resident too, but what of it this plan counts is decided further down (the
+    // start-up fit, then the hyper-connection floor of the plan's own headroom), so the weights line
+    // and the copy's one line are printed there, once both decisions are made.
+    let print_weights = |weight_bytes: u64, coded_bytes: u64, coded_dense_bytes: u64| {
+        if weight_bytes == 0 {
+            return;
+        }
         println!(
             "weights: {:.1} GiB resident (experts + dense{}), n-gram table {:.1} GiB streamed, total params {:.2}B",
             gib(weight_bytes),
-            if coded_bytes > 0 { format!(", of which {:.2} GiB the coded decode copy, TENYAK_CODED=0 to drop it", gib(coded_bytes)) } else { String::new() },
+            if coded_bytes > 0 {
+                format!(
+                    ", of which {:.2} GiB the coded decode copy ({:.2} GiB of it the hyper-connection part), TENYAK_CODED=0 to drop it",
+                    gib(coded_bytes),
+                    gib(coded_bytes.saturating_sub(coded_dense_bytes))
+                )
+            } else {
+                String::new()
+            },
             gib(ngram_bytes),
             (weight_raw_bytes + ngram_bytes) as f64 / 2.0 / 1e9
         );
-    }
+    };
 
     // The drafter decision above (`drafter::resolve`, the one `tenyak-serve`
     // makes) sets `mtp_wanted`: the engine builds no MTP head when DFlash2 or
@@ -455,6 +546,8 @@ fn main() {
         // pooled: the address space only; nothing per-token is backed
         let pool = StatePlan::with_granularity(tc, slots, max_len, true, dtype, PLAN_VMM_GRANULARITY).expect("paged state plan");
         let budget = tenyak_engine::kvpool::gib_bytes(gb).unwrap_or(0) as u64;
+        // a pooled plan does not judge the fit, so it names the whole planned copy
+        print_weights(weight_raw_bytes + coded_bytes, coded_bytes, coded_dense_bytes);
         // one slot's KV rows, the MTP head's included: the same formula the
         // start-up check bounds the pool with (`Qwen4Plan::kv_pool_max`)
         let at = |n: usize| kv_at(&pool, mtp, n);
@@ -513,31 +606,50 @@ fn main() {
     .expect("state plan");
     let state = plan.state;
     let ws_bytes = plan.ws;
-    // The engine decides the coded slab's fit from this very rule (`Qwen4Runner::build`): it stays
-    // off when it would cut the warm budget below the weights (the 8 GiB margin is the warmer's).
-    let (weight_bytes, coded_bytes) = match tenyak_engine::coded::headroom_verdict(
+    // The engine decides the coded slab's fit from this very rule (`Qwen4Runner::build`): the
+    // hyper-connection part goes first and alone, then the dense copy.  Neither stays when it would cut the
+    // warm budget below the weights (the 8 GiB margin is the warmer's).  The second decision, the
+    // hyper-connection floor of this plan's own headroom, needs the whole plan: [`coded_plan`].
+    let fit = tenyak_engine::coded::fit_verdict(
         total_mem,
         state.device_bytes() as u64 + ws_bytes + (8u64 << 30),
         weight_raw_bytes,
         0,
+        coded_dense_bytes,
         coded_bytes,
         None,
-    ) {
-        Some(why) => {
-            println!("coded decode copy: OFF at this configuration, so not counted below: {why}");
-            (weight_raw_bytes, 0)
-        }
-        None => (weight_bytes, coded_bytes),
-    };
-    if coded_bytes > 0 {
-        println!(
-            "coded decode copy: {:.2} GiB resident, counted above (each tenyak-hold client pays its own slab; \
-             the engine also turns it off at start-up when MemAvailable would drop under the {:.0} GiB margin)",
-            gib(coded_bytes),
-            gib(tenyak_engine::memguard::MARGIN)
-        );
-    }
+    );
     let (fixed, per_token) = state.per_slot_bytes();
+
+    // the prefix cache's snapshot pool, shared by all slots (tenyak-serve:
+    // --prefix-checkpoints per slot, off with --no-prefix-cache)
+    let snap = tenyak_engine::prefix::snapshot_bytes(&state, tc, mtp, dflash).next_multiple_of(256);
+    let prefix_bytes = (slots * checkpoints * snap) as u64;
+
+    // What `memplan` used to omit and the plan now adds, each from `Qwen4Plan`:
+    // the MTP head's KV rows (`StatePool::device_bytes()` covers the trunk's QSA
+    // rows, the pooled indexer keys and the recurrent state, *not* the head's
+    // own layer: the engine allocates that separately, which is why memplan
+    // reported 13.78 GiB of state where the server allocates 15.13), the MTP
+    // head's own `Workspace`, the forward scratch, the pinned staging, the
+    // rotary table and the rollback snapshot buffer.
+    let Qwen4Plan { head_kv, mtp_rows, mtp_ws, moe_ws, gdn_ws, qsa_ws, qsa_idx_ws, pinned, rope, snap_buf, drafter, .. } = plan;
+    if dflash && drafter == 0 {
+        eprintln!("(no DFlash2 drafter found at {}; its weights are not in the plan)", dflash_path.display());
+    }
+    // everything the plan takes but the coded slab
+    let used_base = weight_raw_bytes + plan.engine_bytes() + prefix_bytes + store;
+    // Both coded-copy decisions are made now, and the report says what the plan counts of the copy
+    // exactly once: the weights line and the copy's line below are the only places that name it.
+    // (`saturating_sub` used to clamp an over-budget plan to "headroom 0.0 GiB", which is
+    // indistinguishable from exactly fitting: the overage is reported instead.)
+    let coded = coded_plan(total_mem, used_base, weight_raw_bytes, coded_dense_bytes, coded_bytes, &fit);
+    let (weight_bytes, coded_bytes) = (coded.weight_bytes, coded.coded_bytes);
+    let used = used_base + coded_bytes;
+    print_weights(weight_bytes, coded_bytes, coded_dense_bytes);
+    if !coded.line.is_empty() {
+        println!("{}", coded.line);
+    }
     println!(
         "state ({} KV rows): {} slots x {} tokens = {:.2} GiB  (fixed {:.1} MiB/seq, {:.2} KiB/token)",
         dtype.name(),
@@ -552,11 +664,6 @@ fn main() {
         max_tokens,
         gib(ws_bytes)
     );
-
-    // the prefix cache's snapshot pool, shared by all slots (tenyak-serve:
-    // --prefix-checkpoints per slot, off with --no-prefix-cache)
-    let snap = tenyak_engine::prefix::snapshot_bytes(&state, tc, mtp, dflash).next_multiple_of(256);
-    let prefix_bytes = (slots * checkpoints * snap) as u64;
     println!(
         "prefix cache: a pool of {} snapshots ({checkpoints} per slot) x {:.1} MiB{} = {:.2} GiB",
         slots * checkpoints,
@@ -564,24 +671,7 @@ fn main() {
         if dflash { " (with the DFlash2 ring)" } else { "" },
         gib(prefix_bytes)
     );
-
     print_store(&state);
-    // What `memplan` used to omit and the plan now adds, each from `Qwen4Plan`:
-    // the MTP head's KV rows (`StatePool::device_bytes()` covers the trunk's QSA
-    // rows, the pooled indexer keys and the recurrent state, *not* the head's
-    // own layer: the engine allocates that separately, which is why memplan
-    // reported 13.78 GiB of state where the server allocates 15.13), the MTP
-    // head's own `Workspace`, the forward scratch, the pinned staging, the
-    // rotary table and the rollback snapshot buffer.
-    let Qwen4Plan { head_kv, mtp_rows, mtp_ws, moe_ws, gdn_ws, qsa_ws, qsa_idx_ws, pinned, rope, snap_buf, drafter, .. } = plan;
-    if dflash && drafter == 0 {
-        eprintln!("(no DFlash2 drafter found at {}; its weights are not in the plan)", dflash_path.display());
-    }
-    let used = weight_bytes + plan.engine_bytes() + prefix_bytes + store;
-    // `saturating_sub` here used to clamp an over-budget plan to "headroom
-    // 0.0 GiB", which is indistinguishable from exactly fitting.  Report the
-    // overage instead: a planner reading this must be able to see that a
-    // configuration does not fit.
     let headroom = total_mem as i128 - used as i128;
     let memguard_margin = tenyak_engine::memguard::MARGIN;
     println!("--- what the engine allocates that memplan used to omit ---");
@@ -697,5 +787,81 @@ fn main() {
                 streams(1 << 20)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{coded_plan, gib};
+    use tenyak_engine::coded::{CodedFit, HC_FLOOR, PLAN_GAP};
+
+    const GIB: u64 = 1 << 30;
+    fn g(x: f64) -> u64 {
+        (x * GIB as f64) as u64
+    }
+
+    /// The DFlash2 (no MTP head) coded copy on Qwen4: 2.76 GiB of decode GEMM matrices and 0.66 GiB
+    /// of the 162 trunk hyper-connection matrices.  Binary GiB throughout: `memplan` prints these.
+    const DENSE: f64 = 2.76;
+    const BOTH: f64 = 3.42;
+    const RAW: f64 = 66.0;
+    const FIXED: f64 = 20.0;
+
+    /// The KV-formats table's budget: what the weights line and the fixed overhead leave.  It used to
+    /// keep subtracting the hyper-connection bytes after they were dropped from the plan.
+    fn state_budget(total: u64, weight_bytes: u64) -> u64 {
+        total.saturating_sub(weight_bytes + g(FIXED))
+    }
+
+    #[test]
+    fn hc_short_drops_hc_from_the_plan_and_from_the_weights_line() {
+        let total = g(121.0);
+        // a plan whose headroom with the whole copy is 16 GiB: under the 16.7 GiB line (the 8 GiB
+        // floor plus the 8.7 GiB by which a plan overstates the real minimum)
+        let used_base = total - g(BOTH) - g(16.0);
+        let plan = coded_plan(total, used_base, g(RAW), g(DENSE), g(BOTH), &CodedFit::default());
+        assert_eq!(plan.coded_bytes, g(DENSE), "only the HC part goes: {}", plan.line);
+        assert_eq!(plan.weight_bytes, g(RAW) + g(DENSE), "the weights line must not count the dropped HC bytes");
+        // the KV table's budget follows the weights line, not the planned-then-dropped slab
+        assert_eq!(state_budget(total, plan.weight_bytes), total - g(RAW) - g(DENSE) - g(FIXED));
+        assert_ne!(state_budget(total, plan.weight_bytes), state_budget(total, g(RAW) + g(BOTH)));
+        // one line, and it does not claim the copy it dropped
+        assert!(plan.line.contains("hyper-connection part (0.66 GiB) is OFF"), "{}", plan.line);
+        assert!(plan.line.contains("16.0 GiB") && plan.line.contains("16.7 GiB"), "{}", plan.line);
+        assert!(!plan.line.contains("resident"), "{}", plan.line);
+    }
+
+    #[test]
+    fn a_plan_at_the_line_keeps_the_whole_copy() {
+        let total = g(121.0);
+        let floor = HC_FLOOR + PLAN_GAP;
+        // exactly at the line: the pair stays; one byte under it: the HC part goes alone
+        let used_base = total - g(BOTH) - floor;
+        let plan = coded_plan(total, used_base, g(RAW), g(DENSE), g(BOTH), &CodedFit::default());
+        assert_eq!((plan.coded_bytes, plan.weight_bytes), (g(BOTH), g(RAW) + g(BOTH)));
+        assert!(plan.line.contains("3.42 GiB resident"), "{}", plan.line);
+        let plan = coded_plan(total, used_base + 1, g(RAW), g(DENSE), g(BOTH), &CodedFit::default());
+        assert_eq!((plan.coded_bytes, plan.weight_bytes), (g(DENSE), g(RAW) + g(DENSE)));
+        // the line's floor is 16.7 GiB, not the 16.1 an SI-gigabyte gap would give
+        assert_eq!(format!("{:.1}", gib(floor)), "16.7");
+    }
+
+    #[test]
+    fn the_start_up_fit_decides_first_and_the_line_names_what_the_plan_counts() {
+        let total = g(121.0);
+        let used_base = total - g(BOTH) - g(30.0);
+        let dense_off = CodedFit { dense: Some("would cut the warm budget".into()), hc: None };
+        let plan = coded_plan(total, used_base, g(RAW), g(DENSE), g(BOTH), &dense_off);
+        assert_eq!((plan.coded_bytes, plan.weight_bytes), (0, g(RAW)));
+        assert!(plan.line.contains("OFF at this configuration"), "{}", plan.line);
+
+        let hc_off = CodedFit { dense: None, hc: Some("would breach the margin".into()) };
+        let plan = coded_plan(total, used_base, g(RAW), g(DENSE), g(BOTH), &hc_off);
+        assert_eq!((plan.coded_bytes, plan.weight_bytes), (g(DENSE), g(RAW) + g(DENSE)));
+        assert!(plan.line.contains("hyper-connection part") && plan.line.contains("would breach the margin"), "{}", plan.line);
+
+        // no store: nothing planned, nothing printed
+        let plan = coded_plan(total, used_base, 0, 0, 0, &CodedFit::default());
+        assert_eq!((plan.coded_bytes, plan.weight_bytes, plan.line.is_empty()), (0, 0, true));
     }
 }

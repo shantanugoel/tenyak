@@ -226,7 +226,7 @@ fn main() {
         };
 
         hyper_connection(
-            &lt, &s, &store, &lw.attn_hc, hidden.as_ptr() as *const c_void,
+            &lt, &s, &store, &lw.attn_hc, (None, None), hidden.as_ptr() as *const c_void,
             normed.as_ptr(), lowrank.as_ptr(), mix_w.as_ptr(), mixed.as_ptr(), inj.as_ptr(),
             t, hdim, h, hc, low, tc.rms_norm_eps, hc_inv.as_ptr() as *mut f32, false,
         )
@@ -312,7 +312,7 @@ fn main() {
         let hidden = upload_bf16(&hidden_host);
 
         hyper_connection(
-            &lt, &s, &store, &lw.mlp_hc, hidden.as_ptr() as *const c_void,
+            &lt, &s, &store, &lw.mlp_hc, (None, None), hidden.as_ptr() as *const c_void,
             normed.as_ptr(), lowrank.as_ptr(), mix_w.as_ptr(), mixed.as_ptr(), inj.as_ptr(),
             t, hdim, h, hc, low, tc.rms_norm_eps, hc_inv.as_ptr() as *mut f32, false,
         )
@@ -379,7 +379,7 @@ fn main() {
         let hidden_host = g.f32s(&format!("layer.{last}.hidden_out")).unwrap();
         let hidden = upload_bf16(&hidden_host);
         hyper_connection(
-            &lt, &s, &store, &w.final_hc, hidden.as_ptr() as *const c_void,
+            &lt, &s, &store, &w.final_hc, (None, None), hidden.as_ptr() as *const c_void,
             normed.as_ptr(), lowrank.as_ptr(), mix_w.as_ptr(), mixed.as_ptr(), inj.as_ptr(),
             t, hdim, h, hc, low, tc.rms_norm_eps, hc_inv.as_ptr() as *mut f32, false,
         )

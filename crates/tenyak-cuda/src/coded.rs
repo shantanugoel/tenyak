@@ -74,6 +74,12 @@ pub const MAX_ESC_PER_MILLE: u64 = 1;
 /// ...or above this share of raw blocks (percent of all blocks).  `proto2/r2_stress_sweep.txt`: at 0.89 %
 /// raw blocks coded runs at 0.767x of raw, at 4.4 % 0.85x, at 20.5 % 1.19x.
 pub const MAX_RAW_BLOCK_PCT: u64 = 1;
+/// The share the hyper-connection down / up matrices (#71) are held to instead: their coded kernels
+/// decode a whole 1,024-weight block per token, and `hccheck --small-coded --bench` on the real
+/// matrices measured the pair at 0.83x of raw on the typical ones and 0.88x on the worst (3 % / 5.4 %
+/// raw blocks) at T = 1, still a win where the dense GEMM's 1 % rule would leave 42 of 168 matrices
+/// raw.
+pub const HC_RAW_BLOCK_PCT: u64 = 4;
 const ALIGN: usize = 2 << 20;
 
 /// The K split `ty_skinny_gemm` uses for an (n, k) GEMM under the current environment
@@ -104,6 +110,21 @@ pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
         return None;
     }
     Some(ks)
+}
+
+/// `(n, k, ks)` to pack the hyper-connection down weight `[lowr, hc*h]` for the decode HC kernels
+/// (#71), `None` when `ty_hc_small_coded_ok` refuses the shape (so not even `TENYAK_CODED=force`
+/// packs a copy nothing would read).  `KS = 1`: those kernels walk the chunks in their own order,
+/// which a lossless random-access layout serves whatever it is.
+pub fn plan_hc_down(h: usize, hc: usize, lowr: usize) -> Option<(usize, usize, i32)> {
+    crate::ops::hc_small_coded_ok(h, hc, lowr).then_some((lowr, hc * h, 1))
+}
+
+/// `(n, k, ks)` to pack the hyper-connection up weight `[hc*h, lowr]` as the matrix
+/// `[hc*h*lowr/1024, 1024]` it is when read flat (one 1,024-weight block = four consecutive columns
+/// of one stream, which is what the coded up kernel's lanes read), `None` as [`plan_hc_down`].
+pub fn plan_hc_up(h: usize, hc: usize, lowr: usize) -> Option<(usize, usize, i32)> {
+    crate::ops::hc_small_coded_ok(h, hc, lowr).then_some((hc * h * lowr / 1024, 1024, 1))
 }
 
 /// Blocks per (row, K slice) for a `k`-column matrix split `ks` ways.
@@ -225,7 +246,7 @@ struct ItemLayout {
 
 /// Where every coded matrix lives in the one slab: each `cw` on a 2 MiB boundary (the rule
 /// `ModelStore` measured an 8 % decode loss for), the raw tables after them, sized for the most
-/// raw blocks the packer rule admits (1 %).
+/// raw blocks the packer rule admits for that matrix ([`MAX_RAW_BLOCK_PCT`] or [`HC_RAW_BLOCK_PCT`]).
 #[derive(Debug, Clone)]
 pub struct SlabLayout {
     items: Vec<ItemLayout>,
@@ -233,21 +254,21 @@ pub struct SlabLayout {
 }
 
 impl SlabLayout {
-    /// `shapes`: (n, k, ks) per matrix.
+    /// `shapes`: (n, k, ks) per matrix, each under [`MAX_RAW_BLOCK_PCT`].
     pub fn new(shapes: &[(usize, usize, i32)]) -> Self {
-        Self::with_reserve(shapes, 100)
+        Self::with_reserve(shapes, &vec![100; shapes.len()])
     }
 
-    /// `reserve_div`: the raw table holds `blocks / reserve_div` raw blocks per matrix (100 = the rule's 1 %).
-    fn with_reserve(shapes: &[(usize, usize, i32)], reserve_div: usize) -> Self {
+    /// `divs[i]`: the raw table of matrix `i` holds `blocks / divs[i]` raw blocks (100 = the 1 % rule).
+    fn with_reserve(shapes: &[(usize, usize, i32)], divs: &[usize]) -> Self {
         let mut items = Vec::with_capacity(shapes.len());
         let mut off = 0usize;
-        for &(n, k, ks) in shapes {
+        for (i, &(n, k, ks)) in shapes.iter().enumerate() {
             let ks = ks as usize;
             let nblk = nblk_for(k, ks);
             let blocks = n * ks * nblk;
             off = off.next_multiple_of(ALIGN);
-            items.push(ItemLayout { nblk, blocks, cw_off: off, raw_off: 0, raw_cap: blocks.div_ceil(reserve_div) });
+            items.push(ItemLayout { nblk, blocks, cw_off: off, raw_off: 0, raw_cap: blocks.div_ceil(divs[i].max(1)) });
             off += blocks * BLK;
         }
         off = off.next_multiple_of(ALIGN);
@@ -264,12 +285,21 @@ pub fn slab_bytes(shapes: &[(usize, usize, i32)]) -> usize {
     SlabLayout::new(shapes).bytes
 }
 
+/// [`slab_bytes`] with the raw-block share (percent) each matrix is held to.
+pub fn slab_bytes_with(shapes: &[(usize, usize, i32)], raw_pcts: &[u64]) -> usize {
+    assert_eq!(shapes.len(), raw_pcts.len(), "one raw-block share per matrix");
+    let divs: Vec<usize> = raw_pcts.iter().map(|p| (100 / p.max(&1)) as usize).collect();
+    SlabLayout::with_reserve(shapes, &divs).bytes
+}
+
 // ------------------------------------------------------------------ packer
 
 /// Which matrices the packer keeps coded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PackRule {
-    /// The speed rule: at most 0.1 % escapes and 1 % raw blocks, else the matrix stays raw.
+    /// The speed rule: at most 0.1 % escapes and the item's own share of raw blocks
+    /// ([`MAX_RAW_BLOCK_PCT`] for a decode GEMM's matrix, [`HC_RAW_BLOCK_PCT`] for a hyper-connection
+    /// one), else the matrix stays raw.
     Speed,
     /// Keep every matrix that fits its raw-table reserve (tests that must exercise raw blocks).
     Any,
@@ -283,6 +313,9 @@ pub struct PackItem {
     pub n: usize,
     pub k: usize,
     pub ks: i32,
+    /// Raw blocks (percent of all blocks) the speed rule admits for this matrix: [`MAX_RAW_BLOCK_PCT`]
+    /// for a decode GEMM's matrix, [`HC_RAW_BLOCK_PCT`] for a hyper-connection one.
+    pub raw_pct: u64,
 }
 
 /// What the packer found in one matrix.
@@ -381,7 +414,11 @@ impl CodedPacker {
     pub fn start_with(items: Vec<PackItem>, zero_trailer: bool, rule: PackRule) -> Result<Self, String> {
         let t0 = Instant::now();
         let shapes: Vec<(usize, usize, i32)> = items.iter().map(|i| (i.n, i.k, i.ks)).collect();
-        let layout = SlabLayout::with_reserve(&shapes, if rule == PackRule::Any { 1 } else { 100 });
+        let divs: Vec<usize> = items
+            .iter()
+            .map(|i| if rule == PackRule::Any { 1 } else { (100 / i.raw_pct.max(1)) as usize })
+            .collect();
+        let layout = SlabLayout::with_reserve(&shapes, &divs);
         let slab = DeviceBuf::new(layout.bytes).map_err(|e| format!("coded slab {} MiB: cuda {e}", layout.bytes >> 20))?;
         let ni = items.len();
         let hist_u64 = ni * 128;
@@ -524,7 +561,7 @@ impl CodedPacker {
                     let (esc, escb, raw) = (self.down_u64(so), self.down_u64(so + 1), self.down_u64(so + 2));
                     let weights = (it.n * it.k) as u64;
                     let blocks = lay.blocks as u64;
-                    let within_rule = esc * 1000 <= weights * MAX_ESC_PER_MILLE && raw * 100 <= blocks * MAX_RAW_BLOCK_PCT;
+                    let within_rule = esc * 1000 <= weights * MAX_ESC_PER_MILLE && raw * 100 <= blocks * it.raw_pct;
                     let accepted = raw as usize <= lay.raw_cap && (within_rule || self.rule == PackRule::Any);
                     report.push(ItemReport {
                         key: it.key,

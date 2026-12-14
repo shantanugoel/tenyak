@@ -7,6 +7,7 @@
 
 use std::os::raw::{c_int, c_void};
 
+use crate::coded::CodedMat;
 use crate::{CudaResult, Stream};
 
 extern "C" {
@@ -90,12 +91,21 @@ extern "C" {
     ) -> c_int;
     fn ty_hc_fused_ok(h: c_int, hc: c_int, lowr: c_int) -> c_int;
     fn ty_hc_small_ok(t: c_int, h: c_int, hc: c_int, lowr: c_int) -> c_int;
+    fn ty_hc_small_coded_ok(h: c_int, hc: c_int, lowr: c_int) -> c_int;
     fn ty_hc_fused_small(
         x: *const c_void,
         w_norm: *const c_void,
         w_down: *const c_void,
         w_up: *const c_void,
         w_inj: *const c_void,
+        cdown_cw: *const c_void,
+        cdown_rawtab: *const c_void,
+        cdown_base: c_int,
+        cdown_nblk: c_int,
+        cup_cw: *const c_void,
+        cup_rawtab: *const c_void,
+        cup_base: c_int,
+        cup_nblk: c_int,
         low: *mut c_void,
         mixed: *mut c_void,
         inj: *mut c_void,
@@ -798,9 +808,17 @@ pub fn hc_small_ok(t: usize, h: usize, hc: usize, lowr: usize) -> bool {
     unsafe { ty_hc_small_ok(t as c_int, h as c_int, hc as c_int, lowr as c_int) != 0 }
 }
 
-/// The hyper-connection mix for decode-sized calls (`t <= 8`): two
+/// Whether [`hc_fused_small`] can read the hyper-connection weights of this shape from their coded
+/// copy (on top of [`hc_small_ok`]).
+pub fn hc_small_coded_ok(h: usize, hc: usize, lowr: usize) -> bool {
+    unsafe { ty_hc_small_coded_ok(h as c_int, hc as c_int, lowr as c_int) != 0 }
+}
+
+/// The hyper-connection mix for decode-sized calls (`t <= 16`): two
 /// weight-streaming kernels that compute the per-stream RMS themselves.  `inv`
-/// is fp32 `[t, hc]` scratch.
+/// is fp32 `[t, hc]` scratch.  `cdown` / `cup`: the coded copy (#71, `KS = 1`) of `w_down`
+/// `[lowr, hc*h]` and of `w_up` viewed as `[hc*h/4, 1024]`, which the kernel reads instead of the
+/// raw matrix (`None`: the raw one; each is chosen alone, the outputs are bit-identical either way).
 pub fn hc_fused_small(
     s: &Stream,
     x: *const c_void,
@@ -808,6 +826,8 @@ pub fn hc_fused_small(
     w_down: *const c_void,
     w_up: *const c_void,
     w_inj: *const c_void,
+    cdown: Option<&CodedMat>,
+    cup: Option<&CodedMat>,
     low: *mut c_void,
     mixed: *mut c_void,
     inj: *mut c_void,
@@ -819,10 +839,16 @@ pub fn hc_fused_small(
     lowr: usize,
     eps: f32,
 ) -> CudaResult<()> {
+    let flat = |c: Option<&CodedMat>| match c {
+        Some(c) => (c.cw, c.rawtab, c.base, c.nblk),
+        None => (std::ptr::null(), std::ptr::null(), 0, 0),
+    };
+    let (dcw, drt, dbase, dnblk) = flat(cdown);
+    let (ucw, urt, ubase, unblk) = flat(cup);
     check(unsafe {
         ty_hc_fused_small(
-            x, w_norm, w_down, w_up, w_inj, low, mixed, inj, inv, inv_ready as c_int, t as c_int, h as c_int, hc as c_int,
-            lowr as c_int, eps, s.as_ptr(),
+            x, w_norm, w_down, w_up, w_inj, dcw, drt, dbase, dnblk, ucw, urt, ubase, unblk, low, mixed, inj, inv,
+            inv_ready as c_int, t as c_int, h as c_int, hc as c_int, lowr as c_int, eps, s.as_ptr(),
         )
     })
 }

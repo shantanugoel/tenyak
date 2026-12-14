@@ -976,6 +976,21 @@ class Gate:
 
         items.append(("fast", "skinnycoded negative control", coded_control))
 
+        # the same for the decode-sized hyper-connection kernels (#71): coded down / up weights against the raw ones,
+        # every T = 1..16, with and without the inject rows, plus hc_post_stats and the row invariance of a verify;
+        # `sanitize` runs `--quick`
+        check("hccheck small-coded", [f"{T}/hccheck", "--small-coded"], r"^hccheck small-coded: PASS",
+              detail_re=r"^(\d+ words compared.*)$")
+        self.tiny_specs["hccheck small-coded quick"] = ([f"{T}/hccheck", "--small-coded", "--quick"], None, r"^hccheck small-coded: PASS")
+
+        def hc_coded_control():
+            rc, out = self.run("hccheck zero-trailer", [f"{T}/hccheck", "--small-coded", "--quick", "--zero-trailer"])
+            ok = rc == 1 and re.search(r"^negative control: differences found, as it must", out, re.M) is not None
+            self.check("fast", "hccheck small-coded negative control", ok,
+                       "zeroed trailers make coded != raw" if ok else f"rc={rc}: the control did not fail")
+
+        items.append(("fast", "hccheck small-coded negative control", hc_coded_control))
+
         self.tiny_specs["decodecheck"] = ([f"{T}/decodecheck", tiny, "tools/oracle/goldens/tiny-fp32"], L3, None)
 
         def decodecheck():
@@ -1104,10 +1119,10 @@ class Gate:
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (229: 217 below it, plus this
-        # branch's 12 memplan / state / workspace tests).
+        # recount when the tree gains or loses a `--lib` test (235: 229 at the train top, plus this
+        # branch's 6 coded hyper-connection verdict / late-check tests in `coded.rs`).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=229, forbid="skipping")
+             min_passed=235, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1247,10 +1262,10 @@ class Gate:
                     "kvqcheck", "qsaselcheck", "inkattncheck", "inkmoedcheck", "forkcheck tiny", "logprobcheck tiny", "moefp8check", "nvfp4test",
                     "schedcheck tiny MTP", "prefixcheck tiny pooled, fp8 KV", "prefixcheck tiny pooled, nvfp4 KV",
                     # the coded GEMM and the device packer (#60): reduced selftest, the tiny model on coded weights
-                    "skinnycoded selftest small", "forwardcheck tiny, coded", "decodecheck coded"]
+                    "skinnycoded selftest small", "hccheck small-coded quick", "forwardcheck tiny, coded", "decodecheck coded"]
         # shared-memory hazards: the kernels with cp.async pipelines and block reductions
         racecheck = ["opstest", "pletest", "stagecheck", "forwardcheck tiny", "mtpcheck tiny", "decodecheck", "kvqcheck",
-                     "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small"]
+                     "qsaselcheck", "inkattncheck", "inkmoedcheck", "skinnycoded selftest small", "hccheck small-coded quick"]
         items = [("sanitize", f"memcheck {n}", lambda n=n: self.sanitize("memcheck", n)) for n in memcheck]
         items += [("sanitize", f"racecheck {n}", lambda n=n: self.sanitize("racecheck", n)) for n in racecheck]
         self.run_items(items)

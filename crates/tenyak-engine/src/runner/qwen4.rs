@@ -131,7 +131,7 @@ impl Qwen4Runner {
             0
         } else {
             Weights::resolve(store.clone(), tc)
-                .map(|w| CodedState::new(&w, store, mode).planned_bytes() as u64)
+                .map(|w| CodedState::new(&w, store, tc, mode).planned_bytes() as u64)
                 .unwrap_or(0)
         };
         let kv = kv_cache.unwrap_or(0) as u64;
@@ -167,7 +167,7 @@ impl Qwen4Runner {
 
         let w = Weights::resolve(store.clone(), &cfg)?;
         // the coded copy of the decode weights (#60): planned from shapes alone, packed after the first forward
-        let mut coded = crate::coded::CodedState::new(&w, store, crate::coded::coded_mode());
+        let mut coded = crate::coded::CodedState::new(&w, store, &cfg, crate::coded::coded_mode());
         let max_len = if kv_cache.is_some() {
             StatePool::paged_layout(&cfg, max_len).0
         } else {
@@ -186,23 +186,16 @@ impl Qwen4Runner {
             let margin = 8usize << 30;
             let base_claimed = state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + margin;
             // the coded slab (#60) must not come out of the warmer's budget or the box's margin:
-            // if it would, coding is off for this run, decided here before anything is reduced
+            // if it would, coding (or just its HC part) is off for this run, decided here before anything is reduced
             // (weights imported from a holder are resident in the holder: only the margin check applies)
             let (warmable, resident) = if store.is_imported() {
                 (0, 0)
             } else {
                 (store.warmable_bytes(), store.resident_bytes())
             };
-            if let Some(why) = crate::coded::headroom_verdict(
-                info.total_mem as u64,
-                base_claimed as u64,
-                warmable,
-                resident,
-                coded.planned_bytes() as u64,
-                crate::memguard::mem_available(),
-            ) {
-                coded.disable(&why);
-            }
+            // the hyper-connection part (#71) goes first, under its own 8 GiB floor, and never takes the
+            // dense copy with it
+            coded.fit(info.total_mem as u64, base_claimed as u64, warmable, resident, crate::memguard::mem_available());
             let claimed = base_claimed + coded.planned_bytes();
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);

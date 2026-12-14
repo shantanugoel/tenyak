@@ -1,5 +1,12 @@
-//! Lossless 12-bit coded copies of the dense decode weights (#60; see `docs/CONFIG.md`
-//! `TENYAK_CODED` and `crates/tenyak-cuda/src/coded.rs`).
+//! Lossless 12-bit coded copies of the dense decode weights and of the hyper-connection down / up
+//! weights (#60, #71; see `docs/CONFIG.md` `TENYAK_CODED` and `crates/tenyak-cuda/src/coded.rs`).
+//!
+//! The dense matrices are `lm_head`, GDN `in_proj_qkv` / `in_proj_z` / `out_proj`, QSA `q_proj` /
+//! `o_proj`, the PLE key / value projections and the MTP head's QSA projections.  The hyper-connection
+//! (HC) matrices are every layer's attention and MLP `input_mix_weight_down` / `_up` and the final
+//! mixer's, read by the decode-sized HC kernels (`T <= 16`; `up` is packed as the flat matrix
+//! `[hc*h*lowr/1024, 1024]`, see [`tenyak_cuda::coded::plan_hc_up`]).  HC is a separate plan
+//! (`hc_plan`): it is the first thing to go when memory is short, and never takes the dense copy with it.
 //!
 //! Which tensors, when, and how it stays off the boot path:
 //!
@@ -25,10 +32,11 @@ use std::os::raw::c_void;
 use std::time::Instant;
 
 use tenyak_cuda::coded::{self, CodedMat, CodedPacker, CodedSet, PackItem, W};
-use tenyak_model::{Dtype, ModelStore};
+use tenyak_model::{Dtype, ModelStore, TextConfig};
 
+use crate::hc::HcCoded;
 use crate::memguard;
-use crate::weights::Weights;
+use crate::weights::{HcWeights, Weights};
 
 /// `TENYAK_CODED`: `0` off, `1` on (the default), `force` lifts the shape and byte thresholds, so it also
 /// codes every matrix the format can hold (the tiny oracle model's, whose shapes are below the perf
@@ -55,9 +63,26 @@ pub enum CodedPhase {
     Ready,
 }
 
+/// MemAvailable the box keeps with the hyper-connection copy resident (the repo's floor at the
+/// recommended maximum context of every preset, `docs/bench/qwen4-35b-a3b.md` "Verified maximum context").
+pub const HC_FLOOR: u64 = 8 << 30;
+/// How far MemAvailable still falls after the pack starts (the prefix cache, graph captures and the
+/// first long prefill's buffers): HC is kept only if the floor holds beyond it.  The largest
+/// warm -> min drop measured with the coded copy resident is 0.43 GiB (FP8, bf16 KV, 704k: warm
+/// 10.16 -> min 9.73 GiB, `docs/bench/qwen4-35b-a3b.md` "Verified maximum context"), so 1 GiB is a
+/// margin over it.
+pub const HC_DRIFT: u64 = 1 << 30;
+/// The margin the HC copy is held to, against the 4 GiB [`memguard::MARGIN`] of the dense copy.
+pub const HC_MARGIN: u64 = HC_FLOOR + HC_DRIFT;
+/// `memplan` overstates the real minimum MemAvailable by 8.0-8.7 GiB (`docs/bench/qwen4-35b-a3b.md`):
+/// the plan headroom `memplan` holds the HC copy to is the floor plus that gap.  Binary GiB, like
+/// every other byte constant here (8.7e9 would be 8.10 GiB and let plans through that the floor
+/// was meant to stop).
+pub const PLAN_GAP: u64 = (87u64 << 30) / 10;
+
 /// Whether the coded slab fits this run, decided up front from the plan so it never steals
 /// from the expert warmer: `Some(reason)` when coding must be off.  Shared by
-/// `Qwen4Runner::build` and `memplan`.
+/// `Qwen4Runner::build` and `memplan` (through [`fit_verdict`]).
 ///
 /// * `base_claimed`: what the engine claims without the slab (state pool, KV cache, workspace,
 ///   the 8 GiB margin the warm budget keeps).
@@ -65,6 +90,19 @@ pub enum CodedPhase {
 /// * `resident`: of those, already resident.  `mem_available`: `/proc/meminfo`, `None` skips
 ///   that check (`memplan` does not know the load of the box it will run on).
 pub fn headroom_verdict(total_mem: u64, base_claimed: u64, warmable: u64, resident: u64, planned: u64, mem_available: Option<u64>) -> Option<String> {
+    headroom_verdict_margin(total_mem, base_claimed, warmable, resident, planned, mem_available, memguard::MARGIN)
+}
+
+/// [`headroom_verdict`] with the MemAvailable margin to keep after the slab and the weights still to load.
+pub fn headroom_verdict_margin(
+    total_mem: u64,
+    base_claimed: u64,
+    warmable: u64,
+    resident: u64,
+    planned: u64,
+    mem_available: Option<u64>,
+    margin: u64,
+) -> Option<String> {
     if planned == 0 {
         return None;
     }
@@ -82,18 +120,64 @@ pub fn headroom_verdict(total_mem: u64, base_claimed: u64, warmable: u64, reside
     }
     if let Some(avail) = mem_available {
         let need = warmable.saturating_sub(resident).saturating_add(planned);
-        if need.saturating_add(memguard::MARGIN) > avail && !std::env::var("TENYAK_SKIP_MEMGUARD").is_ok_and(|v| v == "1") {
+        if need.saturating_add(margin) > avail && !std::env::var("TENYAK_SKIP_MEMGUARD").is_ok_and(|v| v == "1") {
             return Some(format!(
                 "the {:.2} GiB coded slab plus the {:.1} GiB of weights still to load would leave less than the {:.1} GiB margin \
                  (MemAvailable {:.1} GiB); decoding stays on the raw copy",
                 memguard::gib(planned),
                 memguard::gib(warmable.saturating_sub(resident)),
-                memguard::gib(memguard::MARGIN),
+                memguard::gib(margin),
                 memguard::gib(avail)
             ));
         }
     }
     None
+}
+
+/// What of the coded copy survives the start-up memory check: a refusal reason for each part that
+/// must stay off (`dense`: the whole copy; `hc`: only the hyper-connection part).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CodedFit {
+    pub hc: Option<String>,
+    pub dense: Option<String>,
+}
+
+/// The two-stage start-up decision, shared by `Qwen4Runner::build` and `memplan`: the slab with the
+/// HC matrices (`planned_both`) must fit under [`HC_MARGIN`]; if not, HC alone is dropped and the
+/// dense slab (`planned_dense`) is judged by itself under the usual margin, so adding the HC copy
+/// never turns off a dense copy that fits.  Arguments as [`headroom_verdict`].
+pub fn fit_verdict(
+    total_mem: u64,
+    base_claimed: u64,
+    warmable: u64,
+    resident: u64,
+    planned_dense: u64,
+    planned_both: u64,
+    mem_available: Option<u64>,
+) -> CodedFit {
+    let mut fit = CodedFit::default();
+    if planned_both > planned_dense {
+        fit.hc = headroom_verdict_margin(total_mem, base_claimed, warmable, resident, planned_both, mem_available, HC_MARGIN);
+    }
+    // only a dropped HC copy leaves the dense one to judge: when the pair fits, so does the part
+    if fit.hc.is_some() || planned_both == planned_dense {
+        fit.dense = headroom_verdict(total_mem, base_claimed, warmable, resident, planned_dense, mem_available);
+    }
+    fit
+}
+
+/// The late check, right before the slab is allocated with the weights resident: `Err` when not even
+/// the dense copy leaves the usual margin (all coding off); `Ok(Some(why))` when the HC copy must stay
+/// off; `Ok(None)` when everything fits.  `avail` is `MemAvailable` (`None` passes).
+pub fn late_verdict(avail: Option<u64>, planned_dense: u64, planned_both: u64) -> Result<Option<String>, String> {
+    let hc = if planned_both > planned_dense {
+        memguard::check_fits_avail(planned_both, HC_MARGIN, avail, false, "the coded weight copy with its hyper-connection part").err()
+    } else {
+        None
+    };
+    let planned = if planned_both > planned_dense && hc.is_none() { planned_both } else { planned_dense };
+    memguard::check_fits_avail(planned, memguard::MARGIN, avail, false, "the coded weight copy")?;
+    Ok(hc)
 }
 
 pub fn coded_mode() -> CodedMode {
@@ -146,6 +230,9 @@ struct PlanItem {
     k: usize,
     ks: i32,
     plain_decode: bool,
+    /// raw blocks (percent) the packer's speed rule admits for this matrix: the dense GEMM's
+    /// [`coded::MAX_RAW_BLOCK_PCT`], or [`coded::HC_RAW_BLOCK_PCT`] for a hyper-connection one
+    raw_pct: u64,
 }
 
 /// Where a label's rows sit in a packed item: rows `row0 .. row0 + n` of `plan[item]`.
@@ -217,7 +304,7 @@ fn plan_entries(entries: Vec<(CodedLabel, Entry)>, force: bool) -> (Vec<PlanItem
             Slot::Store(label, id, n, k) => {
                 if let Some(ks) = coded::plan_ks(n, k, force) {
                     views.push(LabelView { key: label.key, item: items.len(), row0: 0, n });
-                    items.push(PlanItem { key: label.key, src: ItemSrc::Store(id), n, k, ks, plain_decode: label.plain_decode });
+                    items.push(PlanItem { key: label.key, src: ItemSrc::Store(id), n, k, ks, plain_decode: label.plain_decode, raw_pct: coded::MAX_RAW_BLOCK_PCT });
                 }
             }
             Slot::Group(g) => plan_group(&groups[g], force, &mut items, &mut views),
@@ -260,10 +347,27 @@ fn plan_group(g: &Group, force: bool, items: &mut Vec<PlanItem>, views: &mut Vec
     }
     let src = ItemSrc::Ptr((g.ptr as *const u8).wrapping_add(off) as *const c_void);
     let item = items.len();
-    items.push(PlanItem { key: kept[0].label.key, src, n: hi - lo, k, ks, plain_decode: kept.iter().any(|m| m.label.plain_decode) });
+    items.push(PlanItem {
+        key: kept[0].label.key,
+        src,
+        n: hi - lo,
+        k,
+        ks,
+        plain_decode: kept.iter().any(|m| m.label.plain_decode),
+        raw_pct: coded::MAX_RAW_BLOCK_PCT,
+    });
     for m in kept {
         views.push(LabelView { key: m.label.key, item, row0: m.row_offset - lo, n: m.n });
     }
+}
+
+/// What reads a hyper-connection matrix's coded copy (the dense decode matrices go through
+/// [`CodedSource`] and are planned for every reader).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// the HC down / up weights of the decode-sized HC kernels
+    HcDown,
+    HcUp,
 }
 
 enum Phase {
@@ -278,8 +382,12 @@ enum Phase {
 
 pub struct CodedState {
     mode: CodedMode,
+    /// the dense decode matrices
     plan: Vec<PlanItem>,
     views: Vec<LabelView>,
+    /// the hyper-connection down / up matrices (#71); emptied alone when memory is short.  Their views
+    /// index `plan` ++ `hc_plan`, so they follow the dense items.
+    hc_plan: Vec<PlanItem>,
     phase: Phase,
     started: Option<Instant>,
     /// seconds `CodedPacker::start` held the calling thread (the slab allocation and the queueing)
@@ -289,8 +397,9 @@ pub struct CodedState {
 
 impl CodedState {
     /// Metadata only: no I/O, no device allocation.  Qwen4's dense weights, by store tensor id, in the order the
-    /// slab is laid out.
-    pub fn new(w: &Weights, store: &ModelStore, mode: CodedMode) -> Self {
+    /// slab is laid out, then the hyper-connection down / up matrices of every layer (#71), which
+    /// [`Self::plan_hc`] keeps in a plan of their own so they can be dropped alone.
+    pub fn new(w: &Weights, store: &ModelStore, cfg: &TextConfig, mode: CodedMode) -> Self {
         let mut sources = Vec::new();
         if mode != CodedMode::Off {
             // the MTP head is coded like the rest, but plain decode never reads it
@@ -316,7 +425,9 @@ impl CodedState {
                 add(m.qsa.o_proj, true);
             }
         }
-        Self::from_sources(sources, store, mode)
+        let mut st = Self::from_sources(sources, store, mode);
+        st.plan_hc(w, store, cfg);
+        st
     }
 
     /// Metadata only: no I/O, no device allocation.  Plans `sources` in order (a buffer group takes its first
@@ -346,16 +457,95 @@ impl CodedState {
         }
         let (plan, views) = plan_entries(entries, force);
         let phase = if plan.is_empty() { Phase::Off } else { Phase::Pending };
-        Self { mode, plan, views, phase, started: None, blocked_s: 0.0, ready_after_s: None }
+        Self { mode, plan, views, hc_plan: Vec::new(), phase, started: None, blocked_s: 0.0, ready_after_s: None }
+    }
+
+    /// The hyper-connection part of the plan (#71), after the dense items: one item per HC matrix whose shape
+    /// the decode-sized HC kernels take.  `down` is `[lowr, hc*h]`, `up` is `[hc*h, lowr]`; a shape they do not
+    /// take (the tiny test models: `lowr = 32`) is not packed even under `force`.  Each matrix is its own
+    /// label (a store tensor, the whole packed matrix), so `views` keeps indexing `plan` ++ `hc_plan`.
+    fn plan_hc(&mut self, w: &Weights, store: &ModelStore, cfg: &TextConfig) {
+        if self.mode == CodedMode::Off {
+            return;
+        }
+        let (h, hc, lowr) = (cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank);
+        // (tensor, in the MTP head, what reads its copy)
+        let mut want: Vec<(usize, bool, Kind)> = Vec::new();
+        let mut hc_pair = |m: &HcWeights, mtp: bool| {
+            want.push((m.down, mtp, Kind::HcDown));
+            want.push((m.up, mtp, Kind::HcUp));
+        };
+        for l in &w.layers {
+            hc_pair(&l.attn_hc, false);
+            hc_pair(&l.mlp_hc, false);
+        }
+        hc_pair(&w.final_hc, false);
+        if let Some(m) = &w.mtp {
+            hc_pair(&m.attn_hc, true);
+            hc_pair(&m.mlp_hc, true);
+            hc_pair(&m.mixer, true);
+        }
+        let infos = store.infos();
+        for (id, mtp, kind) in want {
+            let i = &infos[id];
+            // a weight the store does not warm (the MTP head when the drafter is DFlash2 or
+            // TENYAK_MTP=0) is never read: it gets no coded copy and is not promoted for one
+            if !store.should_warm(i) || i.dtype != Dtype::BF16 || i.shape.len() != 2 || !i.is_contiguous() {
+                continue;
+            }
+            let (n, k) = (i.shape[0], i.shape[1]);
+            let packed = match kind {
+                Kind::HcDown if (n, k) == (lowr, hc * h) => coded::plan_hc_down(h, hc, lowr),
+                Kind::HcUp if (n, k) == (hc * h, lowr) => coded::plan_hc_up(h, hc, lowr),
+                _ => None,
+            };
+            if let Some((n, k, ks)) = packed {
+                self.views.push(LabelView { key: id, item: self.plan.len() + self.hc_plan.len(), row0: 0, n });
+                self.hc_plan.push(PlanItem {
+                    key: id,
+                    src: ItemSrc::Store(id),
+                    n,
+                    k,
+                    ks,
+                    plain_decode: !mtp,
+                    raw_pct: coded::HC_RAW_BLOCK_PCT,
+                });
+            }
+        }
+        if matches!(self.phase, Phase::Off) && !self.hc_plan.is_empty() {
+            self.phase = Phase::Pending;
+        }
     }
 
     /// Device bytes the slab will take, exact from shapes (0 when coding is off).
     pub fn planned_bytes(&self) -> usize {
-        if self.plan.is_empty() {
+        Self::slab(self.plan.iter().chain(&self.hc_plan))
+    }
+
+    /// [`Self::planned_bytes`] without the hyper-connection matrices.
+    pub fn planned_bytes_dense(&self) -> usize {
+        Self::slab(self.plan.iter())
+    }
+
+    fn slab<'a>(items: impl Iterator<Item = &'a PlanItem>) -> usize {
+        let items: Vec<&PlanItem> = items.collect();
+        if items.is_empty() {
             return 0;
         }
-        let shapes: Vec<(usize, usize, i32)> = self.plan.iter().map(|p| (p.n, p.k, p.ks)).collect();
-        coded::slab_bytes(&shapes)
+        let shapes: Vec<(usize, usize, i32)> = items.iter().map(|p| (p.n, p.k, p.ks)).collect();
+        let pcts: Vec<u64> = items.iter().map(|p| p.raw_pct).collect();
+        coded::slab_bytes_with(&shapes, &pcts)
+    }
+
+    /// Whether the hyper-connection matrices are still in the plan.
+    pub fn hc_planned(&self) -> bool {
+        !self.hc_plan.is_empty()
+    }
+
+    /// The coded copies of a hyper-connection's `down` and `up`, once packed (`None` for a matrix that
+    /// has none: HC off, rejected by the packer, or not yet packed), as `hc::hyper_connection` takes them.
+    pub fn hc(&self, hcw: &HcWeights) -> HcCoded<'_> {
+        (self.get(hcw.down), self.get(hcw.up))
     }
 
     /// No further state change: packed, or not coding.  Graph capture waits for this.
@@ -426,14 +616,17 @@ impl CodedState {
                 } else {
                     match self.start(store) {
                         // the test modes pack synchronously: a check must run on coded weights from its second forward on
-                        Ok(mut p) if matches!(self.mode, CodedMode::Force | CodedMode::ZeroTrailer) => match p.wait() {
+                        Ok(Some(mut p)) if matches!(self.mode, CodedMode::Force | CodedMode::ZeroTrailer) => match p.wait() {
                             Ok(()) => self.finish(p),
                             Err(e) => {
                                 eprintln!("[coded] off: {e}");
                                 Phase::Off
                             }
                         },
-                        Ok(p) => Phase::Packing(Box::new(p)),
+                        Ok(Some(p)) => Phase::Packing(Box::new(p)),
+                        // the late check dropped the last planned items: nothing to pack, and `drop_hc`
+                        // already logged why and left the state off
+                        Ok(None) => Phase::Off,
                         Err(e) => {
                             eprintln!("[coded] off: {e}");
                             Phase::Off
@@ -493,31 +686,89 @@ impl CodedState {
         eprintln!("[coded] off for this run: {reason}");
         self.plan.clear();
         self.views.clear();
+        self.hc_plan.clear();
         self.phase = Phase::Off;
     }
 
-    fn start(&mut self, store: &ModelStore) -> Result<CodedPacker, String> {
-        let bytes = self.planned_bytes() as u64;
+    /// Leave the hyper-connection matrices out of this run (before any allocation), logging why once;
+    /// the dense copy is untouched.  The HC kernels then read the raw weights.
+    pub fn drop_hc(&mut self, reason: &str) {
+        if self.hc_plan.is_empty() {
+            return;
+        }
+        eprintln!("[coded] hc off for this run: {reason}");
+        self.hc_plan.clear();
+        // the labels that read an HC item go with it
+        let dense = self.plan.len();
+        self.views.retain(|v| v.item < dense);
+        if self.plan.is_empty() {
+            self.phase = Phase::Off;
+        }
+    }
+
+    /// The start-up memory decision (`Qwen4Runner::build`; `memplan` asks [`fit_verdict`] the same
+    /// question): HC first, then the dense copy.  Arguments as [`headroom_verdict`].
+    pub fn fit(&mut self, total_mem: u64, base_claimed: u64, warmable: u64, resident: u64, mem_available: Option<u64>) {
+        let fit = fit_verdict(
+            total_mem,
+            base_claimed,
+            warmable,
+            resident,
+            self.planned_bytes_dense() as u64,
+            self.planned_bytes() as u64,
+            mem_available,
+        );
+        if let Some(why) = fit.dense {
+            self.disable(&why);
+        } else if let Some(why) = fit.hc {
+            self.drop_hc(&why);
+        }
+    }
+
+    /// The late memory check, right before the slab is allocated with the weights resident: `Err`
+    /// when not even the dense copy leaves the usual margin (all coding off); otherwise the HC part
+    /// is dropped alone when it would breach its own floor, and what is left is what gets packed.
+    fn late_check(&mut self, avail: Option<u64>) -> Result<(), String> {
+        // the HC part (+0.6 GiB) needs the 8 GiB floor of the presets; short of that HC goes and dense stays
+        if let Some(why) = late_verdict(avail, self.planned_bytes_dense() as u64, self.planned_bytes() as u64)? {
+            self.drop_hc(&why);
+        }
+        Ok(())
+    }
+
+    /// Whether the late check left anything to pack.
+    fn nothing_to_pack(&self) -> bool {
+        self.plan.is_empty() && self.hc_plan.is_empty()
+    }
+
+    /// `Ok(None)` when the late check dropped the last planned items: a packer started with no items
+    /// would allocate its scratch buffers and end in a `[coded] 0/0 matrices coded` line.
+    fn start(&mut self, store: &ModelStore) -> Result<Option<CodedPacker>, String> {
         // the slab is allocated now, with the weights resident: it must leave the box its margin
-        memguard::check_fits_margin(bytes, memguard::MARGIN, "the coded weight copy")?;
-        let mut items = Vec::with_capacity(self.plan.len());
-        for p in &self.plan {
+        let avail = if memguard::skip_requested() { None } else { memguard::mem_available() };
+        self.late_check(avail)?;
+        if self.nothing_to_pack() {
+            return Ok(None);
+        }
+        let mut items = Vec::with_capacity(self.plan.len() + self.hc_plan.len());
+        for p in self.plan.iter().chain(&self.hc_plan) {
             let w = match p.src {
                 ItemSrc::Store(id) => store.device_ptr(id)? as *const c_void,
                 ItemSrc::Ptr(ptr) => ptr,
             };
-            items.push(PackItem { key: p.key, w, n: p.n, k: p.k, ks: p.ks });
+            items.push(PackItem { key: p.key, w, n: p.n, k: p.k, ks: p.ks, raw_pct: p.raw_pct });
         }
         let t0 = Instant::now();
         self.started = Some(t0);
         let p = CodedPacker::start(items, self.mode == CodedMode::ZeroTrailer);
         self.blocked_s = t0.elapsed().as_secs_f64();
-        p
+        p.map(Some)
     }
 
     fn finish(&mut self, p: CodedPacker) -> Phase {
         let set = p.into_set();
         let accepted = set.report.iter().filter(|r| r.accepted).count();
+        let hc_accepted = set.report.iter().filter(|r| r.accepted && self.hc_plan.iter().any(|p| p.key == r.key)).count();
         let raw_blocks: u64 = set.report.iter().map(|r| r.raw_blocks).sum();
         let esc: u64 = set.report.iter().map(|r| r.escapes).sum();
         let weights: u64 = set.report.iter().map(|r| (r.n * r.k) as u64).sum();
@@ -526,16 +777,20 @@ impl CodedState {
         // then branches to the raw table), against `n * k * 2` B of bf16.  `set.bytes` is the slab
         // (2 MiB-aligned items, a raw-table reserve per item), not bytes read.  MTP-head matrices
         // are left out: plain decode does not read them.
+        // every planned item, dense first: `views` indexes this order, and `off_plain` below covers
+        // the head's matrices in both halves
+        let items: Vec<&PlanItem> = self.plan.iter().chain(&self.hc_plan).collect();
         let (mut raw_replaced, mut coded_read, mut counted) = (0u64, 0u64, 0usize);
-        let off_plain: HashSet<usize> = self.plan.iter().filter(|p| !p.plain_decode).map(|p| p.key).collect();
+        let off_plain: HashSet<usize> = items.iter().filter(|p| !p.plain_decode).map(|p| p.key).collect();
         for r in set.report.iter().filter(|r| r.accepted && !off_plain.contains(&r.key)) {
             raw_replaced += (r.n * r.k * 2) as u64;
             coded_read += r.blocks * coded::BLK as u64 + r.raw_blocks * coded::RAW_BLK_BYTES as u64;
             counted += 1;
         }
         eprintln!(
-            "[coded] {accepted}/{} matrices coded, slab {:.2} GiB, {esc} escapes in {weights} weights, {raw_blocks} raw blocks, packed in {:.0} ms (side stream; the first forward waited {:.0} ms to start it); plain decode reads: {counted} matrices, raw_replaced_bytes={raw_replaced} coded_read_bytes={coded_read}",
+            "[coded] {accepted}/{} matrices coded{}, slab {:.2} GiB, {esc} escapes in {weights} weights, {raw_blocks} raw blocks, packed in {:.0} ms (side stream; the first forward waited {:.0} ms to start it); plain decode reads: {counted} matrices, raw_replaced_bytes={raw_replaced} coded_read_bytes={coded_read}",
             set.report.len(),
+            if self.hc_plan.is_empty() { String::new() } else { format!(" (hc {hc_accepted}/{})", self.hc_plan.len()) },
             set.bytes as f64 / (1u64 << 30) as f64,
             set.seconds * 1e3,
             self.blocked_s * 1e3
@@ -550,7 +805,7 @@ impl CodedState {
         // every label reads its rows of the packed matrix its item became (a store tensor's view is the matrix itself)
         let mut mats = HashMap::new();
         for v in &self.views {
-            if let Some(m) = set.get(self.plan[v.item].key).and_then(|m| m.rows(v.row0, v.n)) {
+            if let Some(m) = set.get(items[v.item].key).and_then(|m| m.rows(v.row0, v.n)) {
                 mats.insert(v.key, m);
             }
         }
@@ -665,13 +920,13 @@ mod tests {
         let ptr = 0x1000_0000;
         // k = 4096 qualifies today: the whole matrix and its two 1,024-row halves are KS 2 with 2 blocks a slice
         let (items, views) = plan_entries(vec![(lab(1), buf(ptr, 2048, 4096, 0)), (lab(2), buf(ptr, 1024, 4096, 0)), (lab(3), buf(ptr, 1024, 4096, 1024))], false);
-        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(1, 0, 0, 2048), view(2, 0, 0, 1024), view(3, 0, 1024, 1024)]);
         let shapes: Vec<_> = items.iter().map(|i| (i.n, i.k, i.ks)).collect();
         assert_eq!(coded::slab_bytes(&shapes), coded::slab_bytes(&[(2048, 4096, 2)]), "the slab holds one matrix, not three");
         // only the halves, at offsets 512 and 1536: the item starts at the hull's first row
         let (items, views) = plan_entries(vec![(lab(2), buf(ptr, 1024, 4096, 512)), (lab(3), buf(ptr, 1024, 4096, 1536))], false);
-        assert_eq!(items, vec![PlanItem { key: 2, src: at(ptr, 512 * 4096 * 2), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(items, vec![PlanItem { key: 2, src: at(ptr, 512 * 4096 * 2), n: 2048, k: 4096, ks: 2, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(2, 0, 0, 1024), view(3, 0, 1024, 1024)]);
         // another buffer, or another K, is another matrix
         let (items, _) = plan_entries(vec![(lab(1), buf(ptr, 2048, 4096, 0)), (lab(2), buf(ptr + 0x100, 2048, 4096, 0)), (lab(3), buf(ptr, 2048, 2048, 0))], false);
@@ -724,7 +979,7 @@ mod tests {
         let ptr = 0x3000_0000;
         // hull 4096 rows: KS 1; the 2048-row halves are KS 2
         let (items, views) = plan_entries(vec![(lab(1), buf(ptr, 4096, 2048, 0)), (lab(2), buf(ptr, 2048, 2048, 0)), (lab(3), buf(ptr, 2048, 2048, 2048))], false);
-        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 4096, k: 2048, ks: 1, plain_decode: true }]);
+        assert_eq!(items, vec![PlanItem { key: 1, src: at(ptr, 0), n: 4096, k: 2048, ks: 1, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(1, 0, 0, 4096)]);
         // the halves alone: the hull is KS 1, nobody reads it as KS 1: nothing is planned
         let (items, views) = plan_entries(vec![(lab(2), buf(ptr, 2048, 2048, 0)), (lab(3), buf(ptr, 2048, 2048, 2048))], false);
@@ -732,14 +987,14 @@ mod tests {
         // a KS 2 member outside the rows of the KS 1 survivor is dropped with its rows: the item starts at the survivor's
         // first row, and its key and plain-decode flag are the survivor's
         let (items, views) = plan_entries(vec![(lab(7), buf(ptr, 1024, 4096, 0)), (mtp(8), buf(ptr, 4096, 4096, 1024))], false);
-        assert_eq!(items, vec![PlanItem { key: 8, src: at(ptr, 1024 * 4096 * 2), n: 4096, k: 4096, ks: 1, plain_decode: false }]);
+        assert_eq!(items, vec![PlanItem { key: 8, src: at(ptr, 1024 * 4096 * 2), n: 4096, k: 4096, ks: 1, plain_decode: false, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(8, 0, 0, 4096)]);
         // a member the rules refuse (an empty slice, rows past usize) neither packs nor poisons the group
         let (items, views) = plan_entries(
             vec![(lab(1), buf(ptr, 0, 4096, 0)), (lab(2), buf(ptr, 1024, 4096, usize::MAX)), (lab(3), buf(ptr, 2048, 4096, 0)), (lab(4), buf(ptr, 16, 4096, 8192))],
             false,
         );
-        assert_eq!(items, vec![PlanItem { key: 3, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true }]);
+        assert_eq!(items, vec![PlanItem { key: 3, src: at(ptr, 0), n: 2048, k: 4096, ks: 2, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT }]);
         assert_eq!(views, vec![view(3, 0, 0, 2048)]);
     }
 
@@ -781,5 +1036,134 @@ mod tests {
         assert!(flag(mtp(1), lab(2)));
         assert!(!flag(mtp(1), mtp(2)));
         assert!(!plan_entries(vec![(mtp(1), store(1, 2048, 2048))], false).0[0].plain_decode);
+    }
+
+    // The hyper-connection part (#71) is +0.63 GiB on top of the 2.76 GiB dense copy.
+    const DENSE: f64 = 2.76;
+    const BOTH: f64 = 3.39;
+
+    /// Start-up: the pair does not fit the warm budget, the dense copy alone does, so only HC goes.
+    #[test]
+    fn startup_drops_hc_before_dense_when_the_warm_budget_is_tight() {
+        // budget without any copy: 121.6 - 50.8 = 70.8; the weights need 67.7: dense (2.76) leaves 68.04
+        // and fits; dense + HC (3.39) leaves 67.41 and does not
+        let base = g(50.8);
+        let fit = fit_verdict(g(121.6), base, g(67.7), 0, g(DENSE), g(BOTH), None);
+        assert!(fit.dense.is_none(), "{fit:?}");
+        assert!(fit.hc.as_deref().is_some_and(|w| w.contains("warm budget")), "{fit:?}");
+        // a box where both fit keeps both
+        assert_eq!(fit_verdict(g(121.6), g(40.0), g(67.7), 0, g(DENSE), g(BOTH), None), CodedFit::default());
+        // a box where not even the dense copy fits: both refused, HC for its part and dense for itself
+        let fit = fit_verdict(g(121.6), g(52.0), g(67.7), 0, g(DENSE), g(BOTH), None);
+        assert!(fit.dense.is_some() && fit.hc.is_some(), "{fit:?}");
+        // no HC planned (TENYAK_CODED on a model without them): the dense verdict alone
+        assert!(fit_verdict(g(121.6), g(50.8), g(67.7), 0, g(DENSE), g(DENSE), None).dense.is_none());
+        assert!(fit_verdict(g(121.6), g(52.0), g(67.7), 0, g(DENSE), g(DENSE), None).dense.is_some());
+        // nothing planned
+        assert_eq!(fit_verdict(g(121.6), g(52.0), g(67.7), 0, 0, 0, None), CodedFit::default());
+    }
+
+    /// Start-up, on MemAvailable: HC needs the 8 GiB floor (plus drift), dense the usual 4 GiB.
+    #[test]
+    fn startup_holds_hc_to_its_floor_and_dense_to_the_margin() {
+        let (total, base) = (g(121.6), g(30.0));
+        // weights resident: only the slabs count against MemAvailable
+        let at = |avail: f64| fit_verdict(total, base, g(67.7), g(67.7), g(DENSE), g(BOTH), Some(g(avail)));
+        // 3.39 + 4 GiB (dense margin) = 7.39 fits, 3.39 + HC_MARGIN does not: dense stays, HC goes
+        let need_hc = BOTH + HC_MARGIN as f64 / GIB as f64;
+        assert_eq!(at(need_hc + 0.01), CodedFit::default());
+        let fit = at(need_hc - 0.01);
+        assert!(fit.dense.is_none() && fit.hc.as_deref().is_some_and(|w| w.contains("margin")), "{fit:?}");
+        // between the two margins: still dense only
+        assert!(at(DENSE + 4.5).dense.is_none() && at(DENSE + 4.5).hc.is_some());
+        // under the dense margin as well: everything off
+        assert!(at(DENSE + 3.9).dense.is_some());
+    }
+
+    /// The late check, right before the allocation: the case the review named, MemAvailable that fits
+    /// dense + the 4 GiB margin but not dense + HC + the floor.
+    #[test]
+    fn late_check_drops_hc_and_keeps_dense() {
+        let (dense, both) = (g(DENSE), g(BOTH));
+        let floor = HC_MARGIN;
+        // plenty: both stay
+        assert_eq!(late_verdict(Some(both + floor + 1), dense, both), Ok(None));
+        // one byte short of dense + HC + floor, still above dense + 4 GiB: HC off, dense on
+        let why = late_verdict(Some(both + floor - 1), dense, both).expect("dense still fits").expect("HC must go");
+        assert!(why.contains("hyper-connection"), "{why}");
+        assert_eq!(late_verdict(Some(dense + (4 << 30)), dense, both).map(|r| r.is_some()), Ok(true));
+        // under dense + 4 GiB: everything off
+        assert!(late_verdict(Some(dense + (4 << 30) - 1), dense, both).is_err());
+        // no HC planned: the dense margin alone
+        assert_eq!(late_verdict(Some(dense + (4 << 30)), dense, dense), Ok(None));
+        assert!(late_verdict(Some(dense + (4 << 30) - 1), dense, dense).is_err());
+        // no /proc/meminfo: passes
+        assert_eq!(late_verdict(None, dense, both), Ok(None));
+    }
+
+    /// The presets' floor is 8 GiB of real MemAvailable and `memplan` overstates the real minimum by up to 8.7 GiB.
+    #[test]
+    fn plan_gap_is_the_documented_one() {
+        // binary GiB, as the doc comment and `memplan` print it: 8.7e9 bytes is 8.10 GiB and let
+        // plans through the floor was meant to stop
+        assert_eq!(PLAN_GAP, (87u64 << 30) / 10);
+        assert_eq!(PLAN_GAP, 9_341_553_868);
+        // the plan line `memplan` holds the HC copy to, as it prints it: 8 + 8.7 GiB
+        assert_eq!(format!("{:.1}", (HC_FLOOR + PLAN_GAP) as f64 / GIB as f64), "16.7");
+        const { assert!(HC_MARGIN >= 8 << 30) };
+    }
+
+    /// A plan whose only items are hyper-connection ones, on a box that cannot take them: the late
+    /// check drops HC, which empties the plan.  Nothing may be left to pack (an empty packer would
+    /// allocate its scratch and log `[coded] 0/0 matrices coded`).
+    #[test]
+    fn late_check_that_empties_the_plan_leaves_nothing_to_pack() {
+        let hc = PlanItem { key: 0, src: ItemSrc::Store(0), n: 256, k: 8192, ks: 1, plain_decode: true, raw_pct: coded::HC_RAW_BLOCK_PCT };
+        let mut st = CodedState {
+            mode: CodedMode::On,
+            plan: vec![],
+            views: vec![],
+            hc_plan: vec![hc],
+            phase: Phase::Pending,
+            started: None,
+            blocked_s: 0.0,
+            ready_after_s: None,
+        };
+        assert!(!st.nothing_to_pack());
+        assert!(st.hc_planned());
+        // MemAvailable that takes the (empty) dense copy under the 4 GiB margin but not the HC part
+        // under its own: HC goes, and with it the whole plan
+        st.late_check(Some((4 << 30) + 1)).expect("the dense copy is not planned, so it cannot be refused");
+        assert!(!st.hc_planned());
+        assert!(st.nothing_to_pack());
+        assert!(matches!(st.phase, Phase::Off));
+        assert_eq!(st.planned_bytes(), 0);
+        assert!(st.settled());
+    }
+
+    /// The same late check with dense matrices still planned: the HC part goes alone and there is
+    /// still something to pack.
+    #[test]
+    fn late_check_that_keeps_dense_still_has_something_to_pack() {
+        let dense = PlanItem { key: 1, src: ItemSrc::Store(1), n: 8192, k: 4096, ks: 1, plain_decode: true, raw_pct: coded::MAX_RAW_BLOCK_PCT };
+        let hc = PlanItem { key: 0, src: ItemSrc::Store(0), n: 256, k: 8192, ks: 1, plain_decode: true, raw_pct: coded::HC_RAW_BLOCK_PCT };
+        let mut st = CodedState {
+            mode: CodedMode::On,
+            plan: vec![dense],
+            views: vec![],
+            hc_plan: vec![hc],
+            phase: Phase::Pending,
+            started: None,
+            blocked_s: 0.0,
+            ready_after_s: None,
+        };
+        let (dense_bytes, both_bytes) = (st.planned_bytes_dense() as u64, st.planned_bytes() as u64);
+        // MemAvailable between the two margins: dense + 4 GiB fits, dense + HC + HC_MARGIN does not
+        st.late_check(Some(dense_bytes + (4 << 30))).expect("dense still fits");
+        assert!(!st.hc_planned());
+        assert!(!st.nothing_to_pack());
+        assert_eq!(st.planned_bytes() as u64, dense_bytes);
+        assert!(both_bytes > dense_bytes);
+        assert!(matches!(st.phase, Phase::Pending));
     }
 }

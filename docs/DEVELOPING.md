@@ -48,7 +48,8 @@ prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
 are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
 a skinny file does not rebuild one 35 s unit. The lossless coded-weight GEMM (`tenyak_skinny_coded.cuh`, #60)
 is 24 kernels in 4 more shards (`tenyak_skinny_coded_s0..s3.cu`, ≈ 3 s each); they include `tenyak_skinny.cuh`
-but leave the raw shards' machine code untouched (`tools/sasscmp` prints IDENTICAL for `tenyak_skinny_s*.o`). A kernel edit now costs the
+but leave the raw shards' machine code untouched (`tools/sasscmp` prints IDENTICAL for `tenyak_skinny_s*.o`). The coded decode helpers
+(`coded_decode8`, `coded_patch`) live in `tenyak_coded_dec.cuh`, shared with the coded hyper-connection kernels in `tenyak_hc.cu` (#71). A kernel edit now costs the
 build script ≈ 2–5 s (≈ 5 s for a skinny shard, 23 s for `tenyak_qsa.cu`, the
 longest single file); under `release` the Rust bins then re-link for ~35 s
 (thin LTO, one codegen unit) whatever the build script does.
@@ -107,9 +108,12 @@ ignored): add explicit paths.
   The FP8 checkpoint is 54.6 GiB on disk, **37.0 GiB resident**, with a
   19.07 GiB n-gram table.
 * On top of that the coded decode copy of the dense weights (`TENYAK_CODED`,
-  default on) is **2.80 GiB** on both checkpoints, taken out of the expert warm
-  budget and allocated once after the first forward when the weights are
-  resident; `memplan` counts it (`TENYAK_CODED=0` drops it). `multibench` and
+  default on) is **3.48 GiB** on both checkpoints (2.80 GiB of decode GEMM
+  matrices and 0.68 GiB of hyper-connection down / up matrices, #71; ≈ 3.42 GiB
+  with the DFlash2 drafter, which builds no MTP head), taken out
+  of the expert warm budget and allocated once after the first forward when the
+  weights are resident; `memplan` counts it (`TENYAK_CODED=0` drops it, and the
+  hyper-connection part goes first when memory is short). `multibench` and
   `ctxbench` time every pass after the first behind a **steady-state barrier**
   (all weights resident, no warmer, `Engine::wait_coded()`:
   `benchstate::steady_barrier`), print a `state` line per pass (resident, coded
@@ -245,8 +249,8 @@ The report ends with the time of every step.
 | stage | what it runs |
 |---|---|
 | `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve) and `tools/test_quiet.py` (the quiet window's own tests) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
-| `fast` | tiny-model suite (`qsaselcheck` (the QSA selects against a CPU reference and the decode scorer against `k_qsa_score`, bit for bit), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV — and `prefixcheck --faults` on tiny Qwen MTP and tiny Inkling at default KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), `gpu_prefix_fingerprint` (the prefix-store fingerprint of the tiny Qwen4 and Inkling checkpoints, pinned byte for byte), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
-| `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 21 of them (with the coded-GEMM checks and Inkling's `inkattncheck` / `inkmoedcheck`), racecheck on 11 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
+| `fast` | tiny-model suite (`qsaselcheck` (the QSA selects against a CPU reference and the decode scorer against `k_qsa_score`, bit for bit), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV — and `prefixcheck --faults` on tiny Qwen MTP and tiny Inkling at default KV), `hccheck --small-coded` (the coded decode hyper-connection mixes against the raw kernels, bit for bit, T = 1..16, with a zero-trailer negative control that must fail; #71), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), `gpu_prefix_fingerprint` (the prefix-store fingerprint of the tiny Qwen4 and Inkling checkpoints, pinned byte for byte), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
+| `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 22 of them (with the coded-GEMM and coded-HC checks and Inkling's `inkattncheck` / `inkmoedcheck`), racecheck on 12 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present) |
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format; `qsa select exact` (`rowinv` over a 16.6k prefix with `TENYAK_QSA_EXACTCHECK`: tile-max and multi-block selects against the legacy kernel, bit for bit) |
 | `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
