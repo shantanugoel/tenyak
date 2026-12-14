@@ -303,6 +303,7 @@ def _project(c):
         "DFLASH_MTP_ENV": {**dflash["env"], **dflash["with_head"]},
         "DFLASH_FP8_ENV": dict(dflash["fp8_drafter"]),
         "KV_DTYPES": [dt for dt in models[primary]["kv_dtypes"] if dt != "bf16"],
+        "INK_KV": next(dt for dt in models[ink_mid]["kv_dtypes"] if dt != "bf16"),
         "HOLDER_GIB": holder("gib"),
         "HOLDER_TAG": holder("tag"),
         "EXACT_HELD": holder("exact"),
@@ -351,6 +352,8 @@ DFLASH_MTP_ENV = _P["DFLASH_MTP_ENV"]
 DFLASH_FP8_ENV = _P["DFLASH_FP8_ENV"]
 # quantised KV cache formats (--kv-cache-dtype; TENYAK_KV_DTYPE for the check binaries)
 KV_DTYPES = _P["KV_DTYPES"]
+# Inkling's quantised KV format: the `inkling` stage's KV rows are named after it
+INK_KV = _P["INK_KV"]
 # mean |dlogit| of the image prompt's last 40 rows against HF bf16: 0.50 when
 # this was set up (text prompts 0.19-0.22); a kernel change that moves it past
 # this is an accuracy regression even if greedy tokens still agree
@@ -1310,7 +1313,7 @@ class Gate:
 
         check("imgproccheck", [f"{T}/imgproccheck", f"{w}/ref", "--oracle-golden", f"{w}/oracle_golden.pv.f32",
                                "--oracle-grid", f"{w}/oracle_golden.grid.i64", "--oracle-manifest",
-                               "refdata/oracle/vision/manifest.json", "--neg-control"],
+                               f"{OQ['vision']}/manifest.json", "--neg-control"],
               r"RESULT: PASS", detail_re=r"^(\d+ checks.*|RESULT: PASS)$")
         check("jpegcheck", [f"{T}/jpegcheck", "refdata/jpeg"], r"\d+ files: \d+ identical to PIL, 0 differ, 0 failed",
               detail_re=r"\d+ files: \d+ identical to PIL")
@@ -1699,44 +1702,44 @@ class Gate:
         rc0, _, _, _ = self.nll_kld_tail(INK_MODEL, 2048, "inkling kv bf16 2048", ["--save", ref, "--kld-save", kref] + tail, hold=None)
         rc1, floor, kfloor, tfloor = self.nll_kld_tail(INK_MODEL, 1024, "inkling kv bf16 1024 (floor)",
                                                        ["--cmp", ref, "--kld-cmp", kref] + tail, hold=None)
-        rc2, q, kq, tq = self.nll_kld_tail(INK_MODEL, 2048, "inkling kv fp8 2048", ["--cmp", ref, "--kld-cmp", kref] + tail,
-                                           env={"TENYAK_KV_DTYPE": "fp8"}, hold=None)
+        rc2, q, kq, tq = self.nll_kld_tail(INK_MODEL, 2048, f"inkling kv {INK_KV} 2048", ["--cmp", ref, "--kld-cmp", kref] + tail,
+                                           env={"TENYAK_KV_DTYPE": INK_KV}, hold=None)
         rcs = f"rc={rc0}/{rc1}/{rc2}"
         if rc0 or rc1 or rc2 or not floor or not q:
-            self.check("inkling", "fp8 KV: NLL vs bf16 KV", False, rcs)
+            self.check("inkling", f"{INK_KV} KV: NLL vs bf16 KV", False, rcs)
         else:
-            self.nll_bound("inkling", "fp8 KV: NLL vs bf16 KV", floor, q)
+            self.nll_bound("inkling", f"{INK_KV} KV: NLL vs bf16 KV", floor, q)
         if rc0 or rc1 or rc2 or not kfloor or not kq:
-            self.check("inkling", "fp8 KV: KLD vs bf16 KV", False, rcs)
+            self.check("inkling", f"{INK_KV} KV: KLD vs bf16 KV", False, rcs)
         else:
-            self.kld_bound("inkling", "fp8 KV: KLD vs bf16 KV", kfloor, kq)
+            self.kld_bound("inkling", f"{INK_KV} KV: KLD vs bf16 KV", kfloor, kq)
         # the 256 decoded positions alone (4% of the run: a decode-kernel regression is diluted
         # 24x in the aggregate): at most 5 points of argmax below the floor's (256 samples: one
         # token is 0.4 points), and a mean-NLL shift of at most twice the floor's or 0.02
         if rc0 or rc1 or rc2 or not tfloor or not tq:
-            self.check("inkling", "fp8 KV: decoded tail vs bf16 KV", False, rcs)
+            self.check("inkling", f"{INK_KV} KV: decoded tail vs bf16 KV", False, rcs)
         else:
             fa, qa = tfloor[0] / tfloor[1], tq[0] / tq[1]
             ok = qa >= fa - 0.05 and abs(tq[2]) <= max(2 * abs(tfloor[2]), 0.02)
-            self.check("inkling", "fp8 KV: decoded tail vs bf16 KV", ok,
+            self.check("inkling", f"{INK_KV} KV: decoded tail vs bf16 KV", ok,
                        f"argmax agree {qa:.1%} (floor {fa:.1%}), mean dNLL {tq[2]:+.4f} (floor {tfloor[2]:+.4f}), "
                        f"mean |dNLL| {tq[3]:.3f} (floor {tfloor[3]:.3f})")
         # speculation under fp8 KV is exactly plain decoding (each verify row takes the decode
         # path, whose split count depends on the row's length only); one pass: the tok/s is not used
-        kv = {"TENYAK_KV_DTYPE": "fp8"}
-        plain_dir = os.path.join(self.dir, "ink-kv-fp8-4x-plain")
+        kv = {"TENYAK_KV_DTYPE": INK_KV}
+        plain_dir = os.path.join(self.dir, f"ink-kv-{INK_KV}-4x-plain")
         files = INK_SETS["4x"]
         for name, env in INK_DRAFTERS.items():
             extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
-            rc, out, _ = self.multibench(f"inkling kv fp8 4x-{name}", files, {**env, **kv}, extra, model=INK_MODEL, hold=None, repeat=1)
+            rc, out, _ = self.multibench(f"inkling kv {INK_KV} 4x-{name}", files, {**env, **kv}, extra, model=INK_MODEL, hold=None, repeat=1)
             if name == "plain":
                 if rc != 0:
-                    self.check("inkling", "fp8 KV: multibench 4x plain", False, fail_detail(rc, out)[:110])
+                    self.check("inkling", f"{INK_KV} KV: multibench 4x plain", False, fail_detail(rc, out)[:110])
                     return
                 continue
             n = len(files)
             same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
-            self.check("inkling", f"fp8 KV: {name} 4x == plain", rc == 0 and same, spec_detail(rc, out, n, same))
+            self.check("inkling", f"{INK_KV} KV: {name} 4x == plain", rc == 0 and same, spec_detail(rc, out, n, same))
 
     def inkling_moed(self):
         """The decode expert kernels (`k_moed_*`, the default for T <= 16 rows, #66) against the
@@ -2067,8 +2070,9 @@ class Gate:
             sys.exit(2)
         # A holder the gate did not start would turn its cold starts warm (and a
         # second 68 GiB does not fit).  A cpu-only run touches no GPU: no check.
-        models = [MODEL, FP8_MODEL, INK_MODEL] if set(self.stages) & REAL_STAGES else []
-        models += TINY_MODELS + [TINY_INKLING] if {"fast", "sanitize"} & set(self.stages) else []
+        models = [CATALOG["models"][mid]["path"] for mid in CATALOG["model_order"]] if set(self.stages) & REAL_STAGES else []
+        models += list(dict.fromkeys(p for t in CATALOG["tiny"].values() for p in t["paths"].values())) \
+            if {"fast", "sanitize"} & set(self.stages) else []
         for m in models:
             if pid := holder_pid(m):
                 print(f"gate: a weight holder (pid {pid}) is already running for {m} ({manifest_path(m)}); "
@@ -2143,10 +2147,12 @@ class Gate:
             if merge:
                 metrics[k]["commit"] = head
         metrics = dict(sorted(metrics.items()))
+        prefixed = " or ".join(f"{m['prefix']} ({m['path']})" for mid in CATALOG["model_order"]
+                               for m in (CATALOG["models"][mid],) if m["prefix"])
         data = {"commit": self.baseline.get("commit", head) if merge else head,
                 "dirty": self.baseline.get("dirty", dirty) if merge else dirty,
                 "recorded": datetime.datetime.now().isoformat(timespec="seconds"),
-                "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8) or inkling_ (models/inkling-2-mini), "
+                "note": f"BF16 unless prefixed {prefixed}, "
                         "DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by "
                         "`tools/gate --update-baseline` (a metric with its own commit: `--merge-baseline`).",
                 "metrics": metrics}

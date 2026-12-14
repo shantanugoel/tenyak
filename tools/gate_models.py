@@ -752,11 +752,11 @@ def matrix_rows(catalog):
 
     # ---- Inkling's decode experts end to end
     add("moed.tail", "moed · decoded tail vs tensor-core experts",
-        scoped(need={"arch": "inkling2"}, key="arch",
-               ev={"inkling2": [_c("inkling", "decode experts: decoded tail vs tensor-core experts")]}))
+        scoped(need={"arch": "inkling2"}, key="model",
+               ev={"inkling": [_c("inkling", "decode experts: decoded tail vs tensor-core experts")]}))
     add("moed.kld", "moed · decoded-tail KLD vs tensor-core experts",
-        scoped(need={"arch": "inkling2"}, key="arch",
-               ev={"inkling2": [_c("inkling", "decode experts: decoded-tail KLD vs tensor-core experts")]}))
+        scoped(need={"arch": "inkling2"}, key="model",
+               ev={"inkling": [_c("inkling", "decode experts: decoded-tail KLD vs tensor-core experts")]}))
 
     # ---- exactness: plain vs the saved reference, and every drafter vs plain
     for s in sets:
