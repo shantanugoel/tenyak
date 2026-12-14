@@ -1365,14 +1365,7 @@ mod tests {
 
     #[test]
     fn inkling2_parse_chat_reasoning_tokens_stops_and_expand_media() {
-        use std::sync::Arc;
-        use tenyak_tokenizer::Tokenizer;
-
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/inkling-2-mini");
-        if !dir.join("tokenizer.json").exists() {
-            return;
-        }
-        let tok = Arc::new(Tokenizer::load(&dir).expect("inkling2 tokenizer"));
+        let tok = crate::test_tok::inkling2();
         let api = test_api(tok.clone());
 
         // stop_tokens uses <|content_model_end_sampling|> and <|endoftext|> (not <|im_end|>).
@@ -1420,15 +1413,8 @@ mod tests {
         use std::sync::Arc;
         use crate::images::NoImageProcessor;
         use crate::worker::WorkerHandle;
-        use tenyak_tokenizer::Tokenizer;
 
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/inkling-2-mini");
-        assert!(
-            dir.join("tokenizer.json").exists(),
-            "missing fixture {}/tokenizer.json: see docs/DEVELOPING.md (\"Where data lives\")",
-            dir.display()
-        );
-        let tok = Arc::new(Tokenizer::load(&dir).expect("inkling2 tokenizer"));
+        let tok = crate::test_tok::inkling2();
         let (worker, seen) = WorkerHandle::capturing();
         let api = Api::new(worker, tok.clone(), "test-model".into(), Arc::new(NoImageProcessor));
         let thought = tok.encode("<|message_model|><|content_thinking|>hmm<|end_message|>");
@@ -1465,14 +1451,7 @@ mod tests {
 
     #[test]
     fn qwen4_parse_chat_and_reasoning_tokens() {
-        use std::sync::Arc;
-        use tenyak_tokenizer::Tokenizer;
-
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen4-35b-a3b");
-        if !dir.join("tiktoken.model").exists() {
-            return;
-        }
-        let tok = Arc::new(Tokenizer::load(&dir).expect("qwen4 tokenizer"));
+        let tok = crate::test_tok::qwen4();
         let api = test_api(tok.clone());
 
         let stops = api.stop_tokens(&[]);

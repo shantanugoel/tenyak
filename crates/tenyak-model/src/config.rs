@@ -1587,10 +1587,16 @@ mod tests {
     }
 
     #[test]
-    fn loads_real_inkling2_mini_if_present() {
+    fn loads_real_inkling2_mini() {
         let dir = repo_root().join("models/inkling-2-mini");
-        if !dir.join("config.json").exists() {
-            return;
+        // from_dir reads hf_quant_config.json only when it is there, so both are required by name
+        for f in ["config.json", "hf_quant_config.json"] {
+            let path = dir.join(f);
+            assert!(
+                path.is_file(),
+                "missing fixture {}: see docs/DEVELOPING.md (\"Where data lives\")",
+                path.display()
+            );
         }
         let cfg = ModelConfig::from_dir(&dir).expect("inkling-2-mini ModelConfig");
         assert_eq!(cfg.common.arch, ModelArch::Inkling2Loop);
@@ -1626,21 +1632,15 @@ mod tests {
         assert!(matches!(cfg.vision, Some(VisionArchConfig::Qwen4(_))));
         assert!(cfg.mtp.is_none());
 
-        for (rel, want_quant) in [
-            ("models/qwen4-35b-a3b", QuantScheme::None),
-            ("models/qwen4-35b-a3b-fp8", QuantScheme::Fp8Block128),
-        ] {
-            let dir = repo_root().join(rel);
-            if !dir.join("config.json").exists() {
-                continue;
-            }
-            let c = ModelConfig::from_dir(&dir).unwrap_or_else(|e| panic!("{rel}: {e}"));
-            assert_eq!(c.common.arch, ModelArch::Qwen4Moe);
-            assert_eq!(c.quant, want_quant);
-            let tc = c.as_qwen4().unwrap();
-            assert_eq!(c.kv_bytes_per_token(), tc.kv_bytes_per_token());
-            assert_eq!(c.state_bytes_per_seq(), tc.state_bytes_per_seq());
-        }
+        // the FP8 checkpoint's config is `tests/qwen4_fp8_config.rs` (the `fp8` stage's)
+        let rel = "models/qwen4-35b-a3b";
+        let dir = repo_root().join(rel);
+        let c = ModelConfig::from_dir(&dir).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        assert_eq!(c.common.arch, ModelArch::Qwen4Moe);
+        assert_eq!(c.quant, QuantScheme::None);
+        let tc = c.as_qwen4().unwrap();
+        assert_eq!(c.kv_bytes_per_token(), tc.kv_bytes_per_token());
+        assert_eq!(c.state_bytes_per_seq(), tc.state_bytes_per_seq());
     }
 
     #[test]

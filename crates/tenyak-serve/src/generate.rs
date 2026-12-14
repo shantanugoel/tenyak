@@ -1062,11 +1062,6 @@ mod tests {
     use crate::grammar::{build_lark, Grammars, Spec, ToolChoice, ToolTokens};
     use crate::sampler::SamplingParams;
 
-    fn load_tok(rel: &str, check: &str) -> Option<Arc<Tokenizer>> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-        dir.join(check).exists().then(|| Arc::new(Tokenizer::load(&dir).expect("tokenizer")))
-    }
-
     fn drive(
         tok: Arc<Tokenizer>,
         tokens: &[u32],
@@ -1110,9 +1105,7 @@ mod tests {
 
     #[test]
     fn inkling2_streaming_routes_thinking_text_tool_calls_and_keeps_grammar_synced() {
-        let Some(tok) = load_tok("../../models/inkling-2-mini", "tokenizer.json") else {
-            return;
-        };
+        let tok = crate::test_tok::inkling2();
         let eos = tok.special_token_id(ChatFormat::Inkling2.end_of_turn_token()).unwrap();
 
         // 1. Multiple thinking blocks + text + end_sampling.
@@ -1204,9 +1197,7 @@ mod tests {
 
     #[test]
     fn inkling2_toolless_request_and_phase_transition_flushing() {
-        let Some(tok) = load_tok("../../models/inkling-2-mini", "tokenizer.json") else {
-            return;
-        };
+        let tok = crate::test_tok::inkling2();
         let eos = tok.special_token_id(ChatFormat::Inkling2.end_of_turn_token()).unwrap();
 
         // 1. With parse_tools=false, <|content_invoke_tool_json|> streams as ordinary text, not tool_text.
@@ -1276,9 +1267,7 @@ mod tests {
 
     #[test]
     fn qwen4_streaming_preserves_think_and_tool_call_behavior() {
-        let Some(tok) = load_tok("../../models/qwen4-35b-a3b", "tiktoken.model") else {
-            return;
-        };
+        let tok = crate::test_tok::qwen4();
         let eos = tok.special_token_id(ChatFormat::Qwen4.end_of_turn_token()).unwrap();
         let seq = tok.encode(
             "thought</think>Hi! \

@@ -159,40 +159,71 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
+    /// A file the test cannot do without.  `PromptLoader::with_tokenizer`
+    /// swallows a tokenizer that does not load (and `takes_saved_ids` is then
+    /// true for a checkpoint with none), so every input is required by name.
+    fn require(path: &Path) -> std::path::PathBuf {
+        assert!(
+            path.is_file(),
+            "missing fixture {}: see docs/DEVELOPING.md (\"Where data lives\")",
+            path.display()
+        );
+        path.to_path_buf()
+    }
+
     /// Qwen4 reads saved ids as they are, and re-tokenizing their sources
     /// gives the same ids; Inkling gets its own ids, all in its vocabulary.
-    /// Skipped where the checkpoints or `refdata/` are absent.
     #[test]
     fn saved_ids_and_retokenized_sources() {
         let r = root();
         let (qwen, ink) = (r.join("models/qwen4-35b-a3b"), r.join("models/inkling-2-mini"));
-        let doc = r.join("refdata/prompts/longdoc.ids");
-        if !doc.is_file() {
-            return;
+        // the two checkpoints' configs, and the tokenizer files each loader reads
+        // (`vocab.rs` falls back between layouts, so all of Inkling's are named)
+        require(&qwen.join("config.json"));
+        require(&qwen.join("tiktoken.model"));
+        for p in [
+            "config.json",
+            "hf_quant_config.json",
+            "tokenizer.json",
+            "tiktoken/tokenizer.model",
+            "tokenizer_config.json",
+        ] {
+            require(&ink.join(p));
         }
-        if qwen.join("config.json").is_file() {
-            let l = PromptLoader::new(&qwen).unwrap();
-            assert!(l.takes_saved_ids());
-            assert_eq!(l.load(&doc).unwrap(), read_ids(&doc).unwrap());
-            assert_eq!(l.load(r.join("refdata/prompts/longdoc.json")).unwrap(), read_ids(&doc).unwrap());
-            let essay = r.join("refdata/prompts/essay.ids");
-            assert_eq!(l.load(r.join("refdata/prompts/essay.txt")).unwrap(), read_ids(&essay).unwrap());
-            for p in ["write", "code", "zh"] {
-                let ids = r.join(format!("bench/prompts/{p}.ids"));
-                assert_eq!(l.load(ids.with_extension("json")).unwrap(), read_ids(&ids).unwrap(), "{p}");
-            }
+        let doc = require(&r.join("refdata/prompts/longdoc.ids"));
+        let doc_json = require(&r.join("refdata/prompts/longdoc.json"));
+        let essay = require(&r.join("refdata/prompts/essay.ids"));
+        let essay_txt = require(&r.join("refdata/prompts/essay.txt"));
+        let p16 = require(&r.join("refdata/prompts/prompt-16k.txt"));
+        // every tracked prompt set: its saved ids and the chat request they came from
+        let tracked: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = ["write", "code", "zh"]
+            .iter()
+            .map(|p| {
+                (
+                    p.to_string(),
+                    require(&r.join(format!("bench/prompts/{p}.ids"))),
+                    require(&r.join(format!("bench/prompts/{p}.json"))),
+                )
+            })
+            .collect();
+
+        let l = PromptLoader::new(&qwen).unwrap();
+        assert_eq!(l.tokenizer().expect("qwen4 tokenizer loaded").chat_format(), ChatFormat::Qwen4);
+        assert!(l.takes_saved_ids());
+        assert_eq!(l.load(&doc).unwrap(), read_ids(&doc).unwrap());
+        assert_eq!(l.load(&doc_json).unwrap(), read_ids(&doc).unwrap());
+        assert_eq!(l.load(&essay_txt).unwrap(), read_ids(&essay).unwrap());
+        for (p, ids, json) in &tracked {
+            assert_eq!(l.load(json).unwrap(), read_ids(ids).unwrap(), "{p}");
         }
-        if ink.join("config.json").is_file() {
-            let l = PromptLoader::new(&ink).unwrap();
-            assert!(!l.takes_saved_ids());
-            let ids = l.load(&doc).unwrap();
-            assert_ne!(ids, read_ids(&doc).unwrap());
-            assert!(ids.len() > 1000);
-            // saved ids with no source to re-tokenize are refused
-            let p16 = r.join("refdata/prompts/prompt-16k.txt");
-            if p16.is_file() {
-                assert!(l.load(&p16).unwrap_err().contains("saved Qwen4 ids"));
-            }
-        }
+
+        let l = PromptLoader::new(&ink).unwrap();
+        assert_eq!(l.tokenizer().expect("inkling2 tokenizer loaded").chat_format(), ChatFormat::Inkling2);
+        assert!(!l.takes_saved_ids());
+        let ids = l.load(&doc).unwrap();
+        assert_ne!(ids, read_ids(&doc).unwrap());
+        assert!(ids.len() > 1000);
+        // saved ids with no source to re-tokenize are refused
+        assert!(l.load(&p16).unwrap_err().contains("saved Qwen4 ids"));
     }
 }

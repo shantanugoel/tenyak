@@ -68,3 +68,29 @@ refdata/venv-oracle/bin/python tools/oracle/imageproc/model_resize.py   # 42 exa
 
 `model_resize.py` is slow (~2 minutes) because it is a scalar Python loop over
 a 5000x4000 downscale.
+
+## Inkling2 (`imageproc_inkling2.rs`)
+
+The `--lib` test `matches_hf_oracle_goldens_bit_exact` compares
+`crates/tenyak-engine/src/imageproc_inkling2.rs` with the checkpoint's own
+`Inkling2ImageProcessor`, bit for bit.  Generate its goldens once per checkout:
+
+```bash
+refdata/venv-video/bin/python tools/oracle/imageproc/inkling2_refgen.py
+```
+
+It needs `models/inkling-2-mini` and four images — `refdata/test-image.png`,
+`refdata/jpeg/orient6.jpg`, `refdata/jpeg/orient3.jpg` and
+`refdata/jpeg/s640x480_420_q75.jpg` — and writes into `refdata/imgproc-work/inkling2/`
+(gitignored, ~7.4 MiB):
+
+| file | what |
+|---|---|
+| `inkling_synthetic_rgba.png` | the 103x67 RGBA input (alpha included) the padding control uses |
+| `<case>.pv.f32` | `pixel_values`, raw little-endian f32, row-major |
+
+Each output is checked against the SHA-256 the script records before it is
+installed, an identical file already there is left alone, and a differing one is
+never overwritten: a build that does not reproduce the recorded oracle fails
+instead of moving the reference.  The venv matters — `refdata/venv-oracle` has no
+`torchvision`, so `AutoImageProcessor` cannot resolve the Inkling processor there.
