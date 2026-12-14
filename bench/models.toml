@@ -49,7 +49,7 @@ long_decode = 32
 decode = 896
 row_budget = 16384
 prefill_chunk = 1024
-passes = 1
+passes = 2
 
 # drafters: the env that enables each one, and the variants the gate overlays
 [drafters.plain]
@@ -174,7 +174,7 @@ multibench = ["multi_4x_plain_tps", "multi_4x_mtp_tps", "multi_4x_dflash_tps",
 # would run for this checkpoint, and the tolerances from the A/A spread
 mixed = ["mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms"]
 mixed_drafter = "dflash"
-mixed_tol_pct = { itl_p99 = 5.0, itl_mean = 3.0, ttft_long = 5.0 }
+mixed_tol_pct = { itl_p99 = 5.5, itl_mean = 3.0, ttft_long = 3.0 }
 quality = ["exact.4x", "exact.2x", "exact.1x",
            "real.forward", "real.mtp", "real.structcheck", "real.logprob",
            "real.vision", "real.mm_image", "real.mm_video",
@@ -192,7 +192,7 @@ multibench = ["fp8_multi_4x_plain_tps", "fp8_multi_4x_mtp_tps", "fp8_multi_4x_df
               "fp8_multi_1x_plain_tps", "fp8_multi_1x_mtp_tps", "fp8_multi_1x_dflash_tps"]
 mixed = ["fp8_mixed_itl_p99_ms", "fp8_mixed_itl_mean_ms", "fp8_mixed_ttft_long_ms"]
 mixed_drafter = "dflash"
-mixed_tol_pct = { itl_p99 = 5.0, itl_mean = 3.0, ttft_long = 5.0 }
+mixed_tol_pct = { itl_p99 = 3.0, itl_mean = 3.0, ttft_long = 3.0 }
 quality = ["exact.4x", "exact.2x", "exact.1x", "checkpoint.nll", "checkpoint.kld"]
 
 # The loader tests (`checkpoint.storecheck`, `checkpoint.store_cargo`) are matrix
@@ -210,6 +210,6 @@ multibench = ["inkling_multi_4x_plain_tps", "inkling_multi_4x_dspark_tps",
               "inkling_multi_1x_plain_tps", "inkling_multi_1x_dspark_tps"]
 mixed = ["inkling_mixed_itl_p99_ms", "inkling_mixed_itl_mean_ms", "inkling_mixed_ttft_long_ms"]
 mixed_drafter = "dspark"
-mixed_tol_pct = { itl_p99 = 5.0, itl_mean = 3.0, ttft_long = 5.0 }
+mixed_tol_pct = { itl_p99 = 3.0, itl_mean = 3.0, ttft_long = 3.0 }
 quality = ["exact.4x", "exact.1x", "real.structcheck", "kv.fp8.nll", "kv.fp8.kld",
            "kv.fp8.tail", "kv.fp8.spec", "moed.tail", "moed.kld", "real.gpu_oracles"]

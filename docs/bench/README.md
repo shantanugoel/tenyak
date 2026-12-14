@@ -232,13 +232,34 @@ tools/gpu --exclusive ./target/release/multibench M --trace bench/prompts/agent/
   other number goes to `report.json["mixed"]` and the report's `## mixed load`
   table.
 
+### Tolerance method
+
+The tolerances in `bench/models.toml` (`mixed_tol_pct`) come from a gate-identical
+A/A series: 4 fresh processes per preset with `--repeat 3`, in one exclusive
+lease, no `TENYAK_*` beyond the drafter's own. For each candidate metric and
+each `m ∈ {1, 2, 3}` (the first `m` timed passes pooled) the across-process
+spread is `(max − min) / median`; `S(m)` is the largest over the presets and the
+gated metrics. The rule is the smallest `m` with `S(m) ≤ 5%`, and the tolerance
+is `max(3.0, round_up_0.5(2 × spread at that m))`.
+
+Measured (`tmp/plan75/105/impl-notes.md` has the full table): `S(1) = 5.81%`
+(Qwen4 BF16's overlap p99), `S(2) = 2.65%`, `S(3) = 2.13%` — so `passes = 2`.
+At `m = 2` the overlap mean's worst preset spread is 0.67% against p95's 1.63%,
+so the **mean** is the second gated key. Overlap p50 is not gated: its spread
+stays at 8.0% even with three passes pooled, because it sits on the 50/50 cliff.
+
 ### Hard checks
 
 `--mixed` exits 1, with the verdict as the last printed line, when the agents'
 tokens differ from the agents-only run (including length), when pass k differs
-from pass 1 (`--repeat` ≥ 2), when an agent finishes before the long prompt's
-first token (`raise --decode`), or when a pooled KV cache preempted or refused a
-request (identity is not defined then; give more `--kv-cache-gb`). A
+from pass 1 (`--repeat` ≥ 2), when an agent contributes no interval to the
+overlap window or the long prompt never produced a token (`raise --decode`), or
+when a pooled KV cache preempted or refused a request (identity is not defined
+then; give more `--kv-cache-gb`). An agent whose turn ends before the long
+prompt's first token is a `note:`, not a failure: a turn that ends at the
+model's EOS cannot be lengthened by `--decode` (Inkling's agent turns end at
+about 512 tokens, well inside a 64k prefill), and its intervals up to its last
+one still intersect the overlap window. A
 steady-state failure exits 2, as in every other bench. `--trace` replays a
 scripted sequence of agent turns with **wall-clock** arrivals, so its
 pass-to-pass comparison is a note, never a failure: identity is mixed mode's

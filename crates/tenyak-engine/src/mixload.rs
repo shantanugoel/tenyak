@@ -24,9 +24,13 @@
 //! nearest rank, `sorted[ceil(q*n) - 1]`, always with `n` printed.
 //!
 //! Hard checks (exit 1, the verdict is the last printed line): the agents'
-//! tokens equal the agents-only run, pass k equals pass 1, every agent outlives
-//! the long prompt's first token, and a pooled KV cache neither preempted nor
-//! refused a request.  A steady-state failure exits 2 (`benchstate::fail`).
+//! tokens equal the agents-only run, pass k equals pass 1, every agent
+//! contributes an interval to the overlap window (and the long prompt produced
+//! a token at all), and a pooled KV cache neither preempted nor refused a
+//! request.  An agent whose turn ends before the long prompt's first token is a
+//! `note:`, not a failure: a turn that ends at the model's EOS cannot be
+//! lengthened by `--decode`.  A steady-state failure exits 2
+//! (`benchstate::fail`).
 //!
 //! `multibench --trace FILE` replays a scripted sequence of agent turns with
 //! wall-clock arrivals (informational: its pass-to-pass comparison is a note,
@@ -119,10 +123,16 @@ pub fn compare(a: &[u32], b: &[u32]) -> Verdict {
     }
 }
 
-/// Coverage: the agent's last emission must come after the long prompt's first
-/// token (a pass where the long request never started has no coverage).
-pub fn covered(last_emission: Option<Instant>, t_long_first: Option<Instant>) -> bool {
-    matches!((last_emission, t_long_first), (Some(l), Some(f)) if l > f)
+/// Coverage: the agent must contribute at least one interval to the overlap
+/// window, i.e. it must still be emitting after the long request was submitted
+/// and before the long prompt's first token.  An agent whose turn ends before
+/// that first token still overlaps (its intervals up to its last one intersect
+/// the window); whether it *outlives* the long prompt is reported as a note,
+/// because a turn that ends at the model's EOS cannot be lengthened by
+/// `--decode` (Inkling's agent turns end at ~512 tokens, well inside a 64k
+/// prefill).
+pub fn overlapped(events: &[(Instant, usize)], t_submit_long: Instant, t_long_first: Instant) -> bool {
+    events.windows(2).any(|w| w[1].0 > t_submit_long && w[0].0 < t_long_first)
 }
 
 /// `len` tokens made by cycling `src` at token level; an empty source is refused.
@@ -476,6 +486,7 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs) -> i32 {
         .map(|(f, p)| Job { name: f.clone(), tokens: p.clone(), max_new: a.decode })
         .collect();
     let mut fails: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
 
     // ---- pass 2: the agents alone (identity reference, "alone" latency)
     let k0 = sched.kv_counts();
@@ -552,11 +563,28 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs) -> i32 {
             if let Some(v) = s.queue_ms() {
                 queues.push(v);
             }
-            if !covered(s.last(), t_long_first) {
-                fails.push(format!(
-                    "mixed: agent {i} ({}) finished before the long prompt's first token: raise --decode",
-                    s.name
-                ));
+            match (t_submit_long, t_long_first) {
+                (Some(ts), Some(tf)) => {
+                    if !overlapped(&s.events, ts, tf) {
+                        fails.push(format!(
+                            "mixed: agent {i} ({}) never overlapped the long prompt: raise --decode",
+                            s.name
+                        ));
+                    } else if s.last().is_some_and(|l| l <= tf) {
+                        let total = s.tokens.len();
+                        notes.push(format!(
+                            "note: agent {i} ({}) finished before the long prompt's first token \
+                             ({} of {total} tokens left)",
+                            s.name,
+                            total - s.tokens_by(tf)
+                        ));
+                    }
+                }
+                _ => fails.push(
+                    "mixed: the long prompt never produced a token (no agent reached --long-after, or \
+                     --long-decode is 0): raise --decode"
+                        .to_string(),
+                ),
             }
             match compare(&p.tokens[i], &alone.tokens[i]) {
                 Verdict::Identical => {}
@@ -669,6 +697,13 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs) -> i32 {
     print_min_avail("mixed", min_avail);
 
     if fails.is_empty() {
+        let mut seen = Vec::new();
+        for n in &notes {
+            if !seen.contains(n) {
+                println!("{n}");
+                seen.push(n.clone());
+            }
+        }
         println!(
             "mixed: agents identical to the agents-only run ({n} streams, {} tokens)",
             alone.tokens.iter().map(|t| t.len().to_string()).collect::<Vec<_>>().join("/")
@@ -1038,13 +1073,19 @@ mod tests {
     }
 
     #[test]
-    fn coverage_needs_an_emission_after_the_long_prompt() {
+    fn coverage_needs_an_overlapping_interval() {
         let t0 = Instant::now();
-        assert!(covered(Some(at(t0, 20)), Some(at(t0, 10))));
-        assert!(!covered(Some(at(t0, 10)), Some(at(t0, 10))));
-        assert!(!covered(Some(at(t0, 5)), Some(at(t0, 10))));
-        assert!(!covered(Some(at(t0, 20)), None));
-        assert!(!covered(None, Some(at(t0, 10))));
+        let ev = |p: u64, c: u64| [(at(t0, p), 1), (at(t0, c), 1)];
+        let (ts, tf) = (at(t0, 100), at(t0, 500));
+        // an agent still emitting inside the window overlaps it
+        assert!(overlapped(&ev(400, 600), ts, tf));
+        // so does one whose turn ends before the long prompt's first token
+        assert!(overlapped(&ev(150, 300), ts, tf));
+        // an agent that finished before the long request was submitted does not
+        assert!(!overlapped(&ev(0, 50), ts, tf));
+        assert!(!overlapped(&ev(0, 100), ts, tf));
+        // nor one with a single event (no interval at all)
+        assert!(!overlapped(&[(at(t0, 300), 1)], ts, tf));
     }
 
     #[test]
