@@ -418,6 +418,7 @@ fn open_dir_lock(dir: &Path) -> Result<fs::File, String> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false) // an existing lock file is opened as it is, never emptied
         .open(&p)
         .map_err(|e| format!("prefix disk: open {}: {e}", p.display()))
 }

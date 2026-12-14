@@ -68,6 +68,8 @@ struct Args {
     prefix_store_dir: Option<PathBuf>,
     prefix_store_gb: Option<f64>,
     prefix_store_ttl: u64,
+    prefix_store_trust_build: bool,
+    prefix_store_prune: bool,
     logprobs_mode: tenyak_serve::logprobs::LogprobsMode,
     max_queue: Option<usize>,
     request_timeout: Option<f64>,
@@ -156,6 +158,17 @@ fn usage() -> ! {
                             (default: 64 when --prefix-store-dir is set)
   --prefix-store-ttl S      TTL in seconds for disk entries (default: 604800 =
                             7 days; 0 disables expiry)
+  --prefix-store-trust-build
+                            development only: restore disk entries written by
+                            another kernel build or numerics epoch, and tag
+                            what this process writes so no normal run restores
+                            it (outputs can differ from a cold run); needs
+                            --prefix-store-dir
+  --prefix-store-prune      delete this model's disk entries from other builds
+                            (they are otherwise kept, outside the budget);
+                            needs --prefix-store-dir and the directory to
+                            itself: refused while another tenyak process has it
+                            open
 
  completion length
   --default-max-tokens N    when a request does not say (default: the rest of
@@ -250,6 +263,8 @@ fn parse() -> Args {
         prefix_store_dir: None,
         prefix_store_gb: None,
         prefix_store_ttl: tenyak_engine::prefixdisk::DEFAULT_TTL_SECS,
+        prefix_store_trust_build: false,
+        prefix_store_prune: false,
         drafter: Default::default(),
         drafter_dir: None,
     };
@@ -347,6 +362,8 @@ fn parse() -> Args {
             "--prefix-store-dir" => a.prefix_store_dir = Some(PathBuf::from(value(&mut i))),
             "--prefix-store-gb" => a.prefix_store_gb = Some(num(flag, value(&mut i))),
             "--prefix-store-ttl" => a.prefix_store_ttl = num(flag, value(&mut i)),
+            "--prefix-store-trust-build" => a.prefix_store_trust_build = true,
+            "--prefix-store-prune" => a.prefix_store_prune = true,
             "-h" | "--help" => usage(),
             other => {
                 eprintln!("unknown argument {other}");
@@ -365,6 +382,21 @@ fn parse() -> Args {
     for (flag, v) in [("--request-timeout", a.request_timeout), ("--shutdown-grace", Some(a.shutdown_grace))] {
         if v.is_some_and(|x| !(x.is_finite() && x >= 0.0)) || (flag == "--request-timeout" && v == Some(0.0)) {
             eprintln!("{flag}: give a positive number of seconds");
+            usage();
+        }
+    }
+    // Refused here, before any model is loaded: neither flag does anything
+    // without a disk tier, and the trust flag changes what a run may restore.
+    for (flag, on) in [
+        ("--prefix-store-trust-build", a.prefix_store_trust_build),
+        ("--prefix-store-prune", a.prefix_store_prune),
+    ] {
+        if on && a.prefix_store_dir.is_none() {
+            eprintln!("{flag} needs --prefix-store-dir");
+            usage();
+        }
+        if on && !a.prefix_cache {
+            eprintln!("{flag} needs the prefix cache (--no-prefix-cache turns the disk tier off)");
             usage();
         }
     }
@@ -481,6 +513,8 @@ fn main() {
                 0
             },
             prefix_store_ttl_secs: a.prefix_store_ttl,
+            prefix_store_trust_build: a.prefix_store_trust_build,
+            prefix_store_prune: a.prefix_store_prune,
             max_queue: a.max_queue,
             request_timeout: a.request_timeout.map(std::time::Duration::from_secs_f64),
             drafter,

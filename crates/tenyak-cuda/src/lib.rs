@@ -870,9 +870,8 @@ pub fn lt_picks(start: usize, out: &mut Vec<[i32; 5]>) {
             break;
         }
         let got = got as usize;
-        for row in buf[..got * 5].chunks_exact(5) {
-            out.push([row[0], row[1], row[2], row[3], row[4]]);
-        }
+        let (rows, _) = buf[..got * 5].as_chunks::<5>();
+        out.extend(rows.iter().map(|r| [r[0], r[1], r[2], r[3], r[4]]));
         at += got;
         if got < CHUNK {
             break;

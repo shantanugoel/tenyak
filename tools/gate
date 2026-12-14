@@ -81,8 +81,11 @@ Stages
            speculation == plain
   exact    multibench: speculative output (MTP, DFlash2) must equal plain output
            of the same build, and plain output must equal the saved reference
-           (a change there means the numerics moved: pass --allow-drift once
-           forwardcheck has vouched for it, then --update-baseline)
+           (a change there means the numerics moved: --allow-drift needs a
+           NUMERICS_EPOCH bump over every epoch base -- an explicit --base, else
+           the baseline's commit and the main-line merge-bases -- and
+           --update-baseline keeps an identical reference and refuses to
+           overwrite a drifted one without --allow-drift)
   fp8      the FP8 checkpoint (models/qwen4-35b-a3b-fp8; part of the default
            run when it is present): its config test (cargo test -p tenyak-model --test
            qwen4_fp8_config), storecheck (fused expert tensors, FP8
@@ -262,6 +265,143 @@ def engine_version(root):
     if len(parts) != 3:
         raise ValueError(f"version {v!r} is not x.y.z")
     return tuple(int(x) for x in parts)
+
+
+EPOCH_FILE = "crates/tenyak-engine/src/numerics_epoch.rs"
+EPOCH_RE = re.compile(r"^pub const NUMERICS_EPOCH: u32 = (\d+);$", re.M)
+EPOCH_LABELS = "`--base`, `baseline`, `refs/remotes/<r>/main`, `refs/heads/main`, `upstream`, `HEAD`"
+
+
+class EpochRefusal(Exception):
+    """The gate cannot decide whether the epoch was bumped: it refuses the run."""
+
+
+def numerics_epoch(text):
+    """The one `pub const NUMERICS_EPOCH: u32 = N;` line's N; anything else is an error."""
+    found = EPOCH_RE.findall(text)
+    if len(found) != 1:
+        raise ValueError(f"{EPOCH_FILE}: expected exactly one `pub const NUMERICS_EPOCH: u32 = N;` line, "
+                         f"found {len(found)}")
+    return int(found[0])
+
+
+def git(root, *args):
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+
+
+def resolve(root, rev):
+    """`rev` as a commit sha, or None when this clone cannot resolve it."""
+    r = git(root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def merge_base(root, a, b):
+    r = git(root, "merge-base", a, b)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def epoch_at(root, sha):
+    """The epoch at a *verified* commit.  0 only when the file is absent there; a git or parse
+    failure raises, and the gate refuses rather than read it as 0."""
+    r = git(root, "ls-tree", sha, "--", EPOCH_FILE)
+    if r.returncode != 0:
+        raise ValueError(f"git ls-tree {sha[:9]} -- {EPOCH_FILE}: {r.stderr.strip()}")
+    if not r.stdout.strip():
+        return 0
+    r = git(root, "show", f"{sha}:{EPOCH_FILE}")
+    if r.returncode != 0:
+        raise ValueError(f"git show {sha[:9]}:{EPOCH_FILE}: {r.stderr.strip()}")
+    return numerics_epoch(r.stdout)
+
+
+def epoch_bases(root, explicit, baseline_commit):
+    """`([(label, sha)], [note lines])` in a deterministic order; every candidate verified first.
+
+    An explicit `--base REF` is the only base, and an unresolvable one is refused.  Otherwise the
+    baseline's commit (skipped with a note when the clone cannot resolve it) and the main-line
+    bases: attached `main` uses its upstream's merge-base, else HEAD itself; any other branch or
+    a detached HEAD uses the sorted `refs/remotes/*/main` refs plus `refs/heads/main`, which is
+    skipped only when it is HEAD's own commit and a remote main produced a merge-base."""
+    if explicit is not None:
+        sha = resolve(root, explicit)
+        if sha is None:
+            raise EpochRefusal(f"gate: --base {explicit} is not a commit")
+        return [("--base", sha)], []
+    bases, notes = [], []
+    if baseline_commit:
+        sha = resolve(root, baseline_commit)
+        if sha is None:
+            notes.append(f"gate: baseline commit {baseline_commit[:9]} is not in this clone; "
+                         "not used as an epoch base")
+        else:
+            bases.append(("baseline", sha))
+    head = resolve(root, "HEAD")
+    if head is None:
+        raise EpochRefusal("gate: HEAD is not a commit")
+    if git(root, "symbolic-ref", "-q", "HEAD").stdout.strip() == "refs/heads/main":
+        up = git(root, "rev-parse", "--verify", "--quiet", "@{upstream}").stdout.strip()
+        mb = merge_base(root, head, up) if up else None
+        bases.append(("upstream", mb) if mb else ("HEAD", head))
+    else:
+        refs = sorted({l for l in git(root, "for-each-ref", "--format=%(refname)",
+                                      "refs/remotes/*/main").stdout.splitlines() if l.strip()})
+        remote = [(ref, merge_base(root, head, ref)) for ref in refs]
+        remote = [(ref, mb) for ref, mb in remote if mb]
+        bases += [(ref, mb) for ref, mb in remote]
+        local = "refs/heads/main"
+        local_sha = resolve(root, local)
+        if local_sha is not None and not (local_sha == head and remote):
+            mb = merge_base(root, head, local)
+            if mb:
+                bases.append((local, mb))
+    return bases, notes
+
+
+def check_epoch_bump(root, bases):
+    """None when the working tree's epoch exceeds every base's, else the refusal naming the
+    binding base."""
+    try:
+        with open(os.path.join(root, EPOCH_FILE)) as f:
+            working = numerics_epoch(f.read())
+    except (OSError, ValueError) as x:
+        return f"gate: {x}"
+    if not bases:
+        return "gate: no epoch base: fetch main (e.g. git fetch <remote> main) or pass --base REF"
+    binding = None
+    for label, sha in bases:
+        try:
+            at = epoch_at(root, sha)
+        except ValueError as x:
+            return f"gate: {x}"
+        if binding is None or at > binding[2]:
+            binding = (label, sha, at)
+    if working > binding[2]:
+        return None
+    return (f"gate: --allow-drift needs a NUMERICS_EPOCH bump: the working tree has {working}, "
+            f"{binding[0]} {binding[1][:9]} has {binding[2]} (labels: {EPOCH_LABELS}); "
+            f"bump {EPOCH_FILE} (see docs/DEVELOPING.md, \"Changes allowed to round differently\")")
+
+
+def reference_action(exists, same, update, allow_drift):
+    """`(ok, overwrite, detail)` for one `plain <s> vs reference` row.
+
+    `--update-baseline` no longer overwrites a reference it has not compared: an identical one is
+    kept (a perf-only re-record needs neither flag), a drifted one needs `--allow-drift`, which
+    the epoch preflight has already checked."""
+    if not exists:
+        return True, True, "reference (re)recorded"
+    if update:
+        if same:
+            return True, False, "identical tokens (reference kept)"
+        if allow_drift:
+            return True, True, "reference (re)recorded (drift allowed)"
+        return (False, False,
+                "plain output DRIFTED; re-record with --allow-drift and a NUMERICS_EPOCH bump")
+    if same:
+        return True, False, "identical tokens"
+    if allow_drift:
+        return True, False, "plain output DRIFTED from the reference (allowed)"
+    return False, False, "plain output DRIFTED from the reference"
 
 
 def check_knob_expiry(policy, version):
@@ -1384,7 +1524,7 @@ class Gate:
         # the same injected faults on tiny Inkling, whose placeholder tokens and
         # store entry size differ from Qwen's (issue #142)
         check("prefixcheck tiny Inkling faults", [f"{T}/prefixcheck", TINY_INKLING, "--faults"],
-              r"^faults: all 6 sections passed\nprefixcheck: PASS$", detail_re=r"^(faults: .*)$")
+              r"^faults: all 7 sections passed\nprefixcheck: PASS$", detail_re=r"^(faults: .*)$")
         check("storecheck slice fault", [f"{T}/storecheck", "--slice-fault"],
               r"^storecheck: PASS$", env={"TENYAK_HOLD": "0", "TENYAK_SLICED": "1"},
               detail_re=r"^(slice fault: .*)$")
@@ -1512,9 +1652,12 @@ class Gate:
         def quiet_tests():
             # the host quiet window's own tests: disposable Git roots under tmp/, fake leases
             rc, out = self.run("quiet lock tests", ["python3", "tools/test_quiet.py"], env=CPU_ENV)
-            ok = rc == 0 and re.search(r"^OK$", out, re.M) is not None
+            # the count is part of the verdict: a dropped import shows as a lower number
+            m = re.search(r"^Ran (\d+) tests? in ", out, re.M)
+            ok = rc == 0 and re.search(r"^OK$", out, re.M) is not None and m is not None and int(m.group(1)) > 0
             tail = [l for l in out.strip().splitlines() if l and not l.startswith(("  ", "gate:", "== "))]
-            self.check("unit", "quiet lock tests", ok, "unittest OK" if ok else f"rc={rc}: {(tail or ['no output'])[-1][:110]}")
+            self.check("unit", "quiet lock tests", ok,
+                       f"unittest OK ({m.group(1)} tests)" if ok else f"rc={rc}: {(tail or ['no output'])[-1][:110]}")
 
         items.append(("unit", "quiet lock tests", quiet_tests))
 
@@ -1534,14 +1677,16 @@ class Gate:
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (289: 235 at c1846ce -- 229 at the
-        # train top plus #71's 6 coded hyper-connection verdict / late-check tests in `coded.rs` --
-        # plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry / validity tests in
-        # `tenyak-engine` -- plus #93's 20 bench-provenance tests in `provenance.rs` and its
-        # `decode_stats` test in `benchstate.rs`, plus #126's Inkling segment pin and #95's
-        # `fold_into_vocab` test in `benchprompt.rs`).
+        # recount when the tree gains or loses a `--lib` test (301: 287 after #93 -- 235 at
+        # c1846ce, 229 at the train top plus #71's 6 coded hyper-connection verdict / late-check
+        # tests in `coded.rs`, plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry /
+        # validity tests in `tenyak-engine`, plus #93's 20 bench-provenance tests in
+        # `provenance.rs` and its `decode_stats` test in `benchstate.rs`, plus #126's Inkling
+        # segment pin and #95's `fold_into_vocab` test in `benchprompt.rs` -- plus #99's 12
+        # build-identity, pick-chain, header-v3, verdict, removal-counter and directory-lock
+        # tests).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=289, forbid="skipping")
+             min_passed=301, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1926,16 +2071,16 @@ class Gate:
                     if not os.path.isdir(ref) and self.env_nondefault:
                         self.check(stage, f"plain {s} vs reference", False,
                                    f"no saved reference {ref}; a non-default environment does not record one")
-                    elif self.args.update_baseline or not os.path.isdir(ref):
-                        self.check(stage, f"plain {s} vs reference", True, "reference (re)recorded")
-                        shutil.rmtree(ref, ignore_errors=True)
-                        shutil.copytree(plain_dir, ref)
                     else:
-                        same = all(open(f"{ref}/{f}").read() == open(f"{plain_dir}/{f}").read() for f in os.listdir(ref))
-                        ok = same or self.args.allow_drift
-                        self.check(stage, f"plain {s} vs reference", ok,
-                                   "identical tokens" if same else "plain output DRIFTED from the reference"
-                                   + (" (allowed)" if self.args.allow_drift else ""))
+                        exists = os.path.isdir(ref)
+                        same = exists and all(open(f"{ref}/{f}").read() == open(f"{plain_dir}/{f}").read()
+                                              for f in os.listdir(ref))
+                        ok, overwrite, detail = reference_action(exists, same, self.args.update_baseline,
+                                                                 self.args.allow_drift)
+                        self.check(stage, f"plain {s} vs reference", ok, detail)
+                        if ok and overwrite:
+                            shutil.rmtree(ref, ignore_errors=True)
+                            shutil.copytree(plain_dir, ref)
                     continue
                 n = len(files)
                 same = len(re.findall(r"identical over \d+ tokens$", out, re.M)) == n and "DIFFERS" not in out
@@ -2548,6 +2693,24 @@ def main():
         sys.exit(f"gate: crates/tenyak-engine/Cargo.toml: {x}")
     if expired:
         sys.exit(f"gate: refusing to run: {expired}")
+    # The drift rule, before the lease, the build and the run directory: `--allow-drift` needs a
+    # NUMERICS_EPOCH bump over every base (an explicit --base, else the baseline's commit and the
+    # main-line merge-bases).
+    if args.allow_drift:
+        bf = args.baseline_file or os.path.join(ROOT, BASELINE)
+        try:
+            baseline_commit = json.load(open(bf)).get("commit") if os.path.exists(bf) else None
+        except ValueError as x:
+            sys.exit(f"gate: {bf}: {x}")
+        try:
+            bases, notes = epoch_bases(ROOT, args.base, baseline_commit)
+        except EpochRefusal as x:
+            sys.exit(str(x))
+        for line in notes:
+            print(line)
+        why = check_epoch_bump(ROOT, bases)
+        if why:
+            sys.exit(why)
     _, stray = env_check(os.environ, policy)
     if stray and not args.allow_env:
         sys.exit(f"gate: refusing to run with {', '.join(safe_names(stray, policy))} set (not the default configuration). "
