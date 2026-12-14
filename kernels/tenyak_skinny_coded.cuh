@@ -5,8 +5,8 @@
 // the unchanged fmaf chain, butterfly and K-slice sum give bit-identical outputs.
 //
 // Include after tenyak_skinny.cuh (which must be the first include of the shard:
-// it sets PDL_GROUP and defines ld_stream / ld_pre / dot8 in the anonymous
-// namespace this file reuses).
+// it sets PDL_GROUP and includes ty_stream.cuh's ld_stream / ld_pre / dot8 in
+// the anonymous namespace this file reuses).
 //
 // PDL: exactly one block (block 0: low bytes, codes, trailer for each of the R
 // rows) is loaded above griddepcontrol.wait, with the coherent .cs loads ptxas

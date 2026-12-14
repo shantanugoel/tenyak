@@ -1,5 +1,5 @@
 // Shared FP8 E4M3 helpers, used by the MoE FP8 paths (tenyak_moe.cu) and the
-// FP8 skinny GEMM (tenyak_skinny.cu, issue #36).
+// FP8 skinny GEMM (tenyak_skinny.cuh, issue #36).
 //
 // A weight is used as `bf16(f32(q) * s)`, which is exactly what transformers'
 // `Fp8Dequantize` produces, and the dot products then run in the BF16 kernels'
@@ -51,7 +51,7 @@ __device__ __forceinline__ uint2 ld_stream8(const uint8_t *p) {
 // path has to match whichever BF16 kernel it shadows:
 //
 //   tenyak_moe.cu     `dot8(a, b)`      starts at 0, call site `acc += dot8(...)`
-//   tenyak_skinny.cu  `dot8(acc, a, b)` chains,    call site `acc = dot8(acc, ...)`
+//   ty_stream.cuh     `dot8(acc, a, b)` chains,    call site `acc = dot8(acc, ...)`
 //
 // `dot8_fp8` follows the MoE convention; `dot8_fp8_acc` follows the skinny one.
 // Mixing them changes the rounding and breaks bit-identity -- using the chained
@@ -70,7 +70,7 @@ __device__ __forceinline__ float dot8_fp8(uint2 q, float s, uint4 b) {
     return acc;
 }
 
-/// The chained form, matching `tenyak_skinny.cu`'s `dot8(acc, w, x)`.
+/// The chained form, matching `ty_stream.cuh`'s `dot8(acc, w, x)`.
 __device__ __forceinline__ float dot8_fp8_acc(float acc, uint2 q, float s, uint4 b) {
     float w[8];
     fp8_deq8(q, s, w);
