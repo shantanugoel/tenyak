@@ -1,5 +1,5 @@
 //! Safe-ish FFI wrappers over the non-MMA Inkling-2-Mini kernels in
-//! `kernels/tenyak_inkling2_{attnres,msggate,attn,head,misc}.cu`.
+//! `kernels/tenyak_inkling2_{attnres,msggate,msggate_fused,attn,head,misc}.cu`.
 //!
 //! All tensor arguments are raw device pointers in row-major layout unless noted;
 //! `seq_ids` and `positions` are device `int32` arrays of length `t`.
@@ -183,6 +183,36 @@ extern "C" {
         h: c_int,
         gate_rank: c_int,
         eps: f32,
+        stream: *mut c_void,
+    ) -> c_int;
+
+    // The C entries of the fused decode chain (tenyak_inkling2_msggate_fused.cu), public only so
+    // `inkattncheck` can hand the predicate a null `gate_ptrs` array itself; use the wrappers below.
+    pub fn ty_inkling_msg_gate_decode_ok(
+        gate_ptrs: *const *const c_void,
+        g: c_int,
+        t: c_int,
+        h: c_int,
+        rank: c_int,
+        eps: f32,
+        low: *const c_void,
+        low_bytes: usize,
+        tmp: *const f32,
+        tmp_floats: usize,
+    ) -> c_int;
+
+    pub fn ty_inkling_msg_gate_decode(
+        mode: c_int,
+        gate_ptrs: *const *const c_void,
+        g: c_int,
+        t: c_int,
+        h: c_int,
+        rank: c_int,
+        eps: f32,
+        low: *mut c_void,
+        low_bytes: usize,
+        tmp: *mut f32,
+        tmp_floats: usize,
         stream: *mut c_void,
     ) -> c_int;
 
@@ -680,6 +710,131 @@ pub fn msg_gate_up_apply(
             s.as_ptr(),
         )
     })
+}
+
+/// The device pointers of one message gate, for [`msg_gate_decode`] / [`msg_gate_decode_ok`].
+#[derive(Clone, Copy)]
+pub struct MsgGatePtrs {
+    pub h: *const f32,
+    pub m: *const f32,
+    pub down_w: *const c_void,
+    pub forget_w: *const c_void,
+    pub gain_w: *const c_void,
+    pub norm_w: *const c_void,
+    pub out: *mut c_void,
+}
+
+/// Which instantiation of the fused decode message-gate chain to launch (an explicit selector
+/// argument, so no environment knob chooses it).  `Fused` is production; `NegDown` and `NegTile`
+/// are `inkattncheck`'s negative controls, each a pure summation-order change of one reduction, and
+/// must never be used by an engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MsgGateDecode {
+    Fused = 0,
+    NegDown = 1,
+    NegTile = 2,
+}
+
+/// Flatten `gates` into the host array the C entries read (7 pointers per gate) and hand it to
+/// `f` with the gate count.  One or three gates (the only shapes the chain accepts) stay on the
+/// stack; a longer slice spills to the heap, so a decline case such as `G = 4` reaches the C-side
+/// refusal instead of panicking here.
+fn with_flat_gates<T>(gates: &[MsgGatePtrs], f: impl FnOnce(*const *const c_void, c_int) -> T) -> T {
+    let flat7 = |g: &MsgGatePtrs| {
+        [
+            g.h as *const c_void,
+            g.m as *const c_void,
+            g.down_w,
+            g.forget_w,
+            g.gain_w,
+            g.norm_w,
+            g.out as *const c_void,
+        ]
+    };
+    let n = gates.len() as c_int;
+    if gates.len() <= 3 {
+        let mut flat = [std::ptr::null::<c_void>(); 21];
+        for (i, g) in gates.iter().enumerate() {
+            flat[i * 7..i * 7 + 7].copy_from_slice(&flat7(g));
+        }
+        f(flat.as_ptr(), n)
+    } else {
+        let flat: Vec<*const c_void> = gates.iter().flat_map(flat7).collect();
+        f(flat.as_ptr(), n)
+    }
+}
+
+/// Whether the fused two-launch chain covers this exact gate group: one or three gates, `t == 1`,
+/// `h == 2304`, `rank == 64`, a finite `eps`, every pointer non-null and aligned as the kernels
+/// assume, `low` at least `G * rank` BF16 and `tmp` at least `G * h + 19 * G` floats (the scratch
+/// layout of [`msg_gate_decode`]), and the old chain's down GEMV routed to the skinny kernel this
+/// chain copies.  The launcher refuses exactly when this is false, so the runner's choice and the
+/// launcher's refusal cannot drift apart; anything else takes the four-launch chain.
+#[allow(clippy::too_many_arguments)]
+pub fn msg_gate_decode_ok(
+    gates: &[MsgGatePtrs],
+    t: usize,
+    h: usize,
+    rank: usize,
+    eps: f32,
+    low: *const c_void,
+    low_bytes: usize,
+    tmp: *const f32,
+    tmp_floats: usize,
+) -> bool {
+    with_flat_gates(gates, |ptrs, g| unsafe {
+        ty_inkling_msg_gate_decode_ok(
+            ptrs,
+            g,
+            t as c_int,
+            h as c_int,
+            rank as c_int,
+            eps,
+            low,
+            low_bytes,
+            tmp,
+            tmp_floats,
+        ) == 1
+    })
+}
+
+/// The fused decode message-gate chain for `gates` (1 or 3 of them) at `t == 1`: prep + down GEMV
+/// in one launch, the up tiles + the norm epilogue in a second, bit-identical to `msg_gate_prep` +
+/// the skinny GEMM + `msg_gate_up_apply` on the same pointers.
+///
+/// Scratch in `tmp`: `vals [G * h]`, then the tile sums `[18 * G]`, then one `unsigned` ticket per
+/// gate; `low` holds the `[G, rank]` BF16 down output.  Returns the launcher's code on refusal
+/// (`-3` when [`msg_gate_decode_ok`] is false or the mode is out of range, nothing launched).
+#[allow(clippy::too_many_arguments)]
+pub fn msg_gate_decode(
+    mode: MsgGateDecode,
+    s: &Stream,
+    gates: &[MsgGatePtrs],
+    t: usize,
+    h: usize,
+    rank: usize,
+    eps: f32,
+    low: *mut c_void,
+    low_bytes: usize,
+    tmp: *mut f32,
+    tmp_floats: usize,
+) -> CudaResult<()> {
+    check(with_flat_gates(gates, |ptrs, g| unsafe {
+        ty_inkling_msg_gate_decode(
+            mode as c_int,
+            ptrs,
+            g,
+            t as c_int,
+            h as c_int,
+            rank as c_int,
+            eps,
+            low,
+            low_bytes,
+            tmp,
+            tmp_floats,
+            s.as_ptr(),
+        )
+    }))
 }
 
 /// Unpack `[T, 2*q_dim + r_dim + nq]` BF16 into `q`, `r`, `gate`, and `sink`.

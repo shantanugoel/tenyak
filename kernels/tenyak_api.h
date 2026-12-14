@@ -178,6 +178,16 @@ int ty_inkling_msg_gate_up_apply(const float *h, const float *m, const void *msg
                                  void *out, float *tmp_f32, int T, int H, int gate_rank, float eps,
                                  void *stream);
 
+/* ---- tenyak_inkling2_msggate_fused.cu ---- */
+/* gate_ptrs: G*7 host pointers per gate, in order h, m, down_w, forget_w, gain_w, norm_w, out.
+   Read once at enqueue (copied into kernel parameters), so a stack array is fine under capture. */
+int ty_inkling_msg_gate_decode_ok(const void *const *gate_ptrs, int G, int T, int H, int rank,
+                                  float eps, const void *low, size_t low_bytes, const float *tmp,
+                                  size_t tmp_floats);
+int ty_inkling_msg_gate_decode(int mode, const void *const *gate_ptrs, int G, int T, int H, int rank,
+                               float eps, void *low, size_t low_bytes, float *tmp, size_t tmp_floats,
+                               void *stream);
+
 /* ---- tenyak_inkling2_attn.cu ---- */
 size_t ty_inkling_attn_decode_workspace_bytes(int max_T, int nq, int hd, int max_splits);
 int ty_inkling_attn_decode(const void *q, const void *kv_k, const void *kv_v,
