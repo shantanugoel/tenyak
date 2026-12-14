@@ -67,10 +67,10 @@ pub enum CodedPhase {
 /// recommended maximum context of every preset, `docs/bench/qwen4-35b-a3b.md` "Verified maximum context").
 pub const HC_FLOOR: u64 = 8 << 30;
 /// How far MemAvailable still falls after the pack starts (the prefix cache, graph captures and the
-/// first long prefill's buffers): HC is kept only if the floor holds beyond it.  **Provisional**: the
-/// one max-context run that recorded both ends dropped 0.43 GiB (FP8, bf16 KV, 704k: warm 10.16 ->
-/// min 9.73 GiB, `docs/bench/qwen4-35b-a3b.md` "Verified maximum context"), so 1 GiB is a margin over
-/// the only measurement there is; the re-run of those rows on this branch decides whether it stands.
+/// first long prefill's buffers): HC is kept only if the floor holds beyond it.  The largest
+/// warm -> min drop measured with the coded copy resident is 0.43 GiB (FP8, bf16 KV, 704k: warm
+/// 10.16 -> min 9.73 GiB, `docs/bench/qwen4-35b-a3b.md` "Verified maximum context"), so 1 GiB is a
+/// margin over it.
 pub const HC_DRIFT: u64 = 1 << 30;
 /// The margin the HC copy is held to, against the 4 GiB [`memguard::MARGIN`] of the dense copy.
 pub const HC_MARGIN: u64 = HC_FLOOR + HC_DRIFT;

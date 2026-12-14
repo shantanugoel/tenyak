@@ -310,7 +310,7 @@ counting the n-gram table and `MemAvailable`.
   to hold a token against is the bytes-actually-read one (24.84 ms BF16 / 20.56 ms FP8 at 8k at
   `dad706b`, `tools/prof/floor.py --coded-log`), and the engine runs at 1.14× of it (28.22 / 23.44 ms,
   the same commit). #71's coded hyper-connection weights take another 0.16 GB off that floor (19.89 ms
-  FP8 at 8k); the step has not been re-traced against it yet. Kernels use
+  FP8 at 8k), where the step measures 22.61 ms — 1.137× of the new floor. Kernels use
   programmatic dependent launch, so small kernels hide under the next GEMV's
   weight prefetch, and decode graphs are replayed up to 64 rows: a pass is captured
   on its key's second sighting, once the weights are resident (and, on Qwen4, the
