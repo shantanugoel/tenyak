@@ -25,6 +25,20 @@
 //! keeps the cold pass apart from the steady ones.  Each pass also prints a `graphs:` line,
 //! which shows what the CUDA-graph cache did during it (see `GraphStats`).
 //!
+//! Two latency modes branch to `tenyak_engine::mixload` before anything else:
+//!
+//! ```text
+//! ./target/release/multibench M --mixed --prompts bench/prompts/agent-edit.ids,bench/prompts/agent-edit-rs.ids,bench/prompts/agent-diff.ids \
+//!     --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 512 --repeat 1
+//! ./target/release/multibench M --trace bench/prompts/agent/trace-4agent.tsv
+//! ```
+//!
+//! `--mixed` decodes the agents while a large uncached prompt is prefilled beside them and
+//! reports TTFT, inter-token latency percentiles, queue time and the minimum `MemAvailable`;
+//! `--trace` replays a scripted sequence of agent turns with wall-clock arrivals.  Both take
+//! `--budget` (default 16384) and `--prefill-chunk` (default 1024), the server's values, and
+//! refuse `--synth`, `--save`, `--cmp` and `--len`.
+//!
 //! Many sequences in a pooled KV cache (`--kv-cache-gb`):
 //!
 //! ```text
@@ -184,6 +198,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: multibench <model-dir> --prompts F1,F2,.. [--decode N] [--repeat N] [--len N] [--save DIR] [--cmp DIR]");
+        eprintln!("       multibench <model-dir> --mixed --prompts F1,.. [--long FILE] [--long-len N] [--decode N] [--repeat N]");
+        eprintln!("       multibench <model-dir> --trace FILE [--slots N] [--repeat N]");
         std::process::exit(2);
     }
     // `--json PATH` (refused before any model work; without it nothing is recorded)
@@ -211,6 +227,10 @@ fn main() {
     let capturing = run.is_some();
 
     let dir = Path::new(&args[1]);
+    // the latency modes (#105) own their arguments and refuse the ones above
+    if args.iter().any(|a| a == "--mixed" || a == "--trace") {
+        std::process::exit(tenyak_engine::mixload::main(dir, &args[2..]));
+    }
     // prompts in this model's ids: saved Qwen4 `.ids` as they are for Qwen4,
     // their `.json` / `.txt` source re-tokenized for any other model (#53)
     let loader = tenyak_engine::benchprompt::PromptLoader::new(dir).expect("prompt loader");
@@ -295,7 +315,11 @@ fn main() {
     .expect("engine");
     let state_bytes = engine.state_device_bytes();
     engine.enable_dflash_from_env().expect("dflash");
-    let mut sched = Scheduler::new(engine, budget, budget).expect("scheduler");
+    // `--prefill-chunk` defaults to the whole budget, which is what every row ran with
+    let prefill_chunk: usize = arg(&args, "--prefill-chunk")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(budget);
+    let mut sched = Scheduler::new(engine, budget, prefill_chunk).expect("scheduler");
     println!(
         "{n} prompts ({} tokens), decode {decode} each, speculative k={}{}",
         prompts

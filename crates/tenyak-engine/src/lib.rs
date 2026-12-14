@@ -24,6 +24,7 @@ pub mod kvpool;
 pub mod memguard;
 pub mod memplan;
 pub mod numerics_epoch;
+pub mod mixload;
 pub mod videoproc;
 pub mod jpeg;
 pub mod profile;

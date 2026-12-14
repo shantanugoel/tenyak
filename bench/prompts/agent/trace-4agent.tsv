@@ -1,0 +1,26 @@
+# A scripted 4-agent session for `multibench --trace` (issue #105).  It is
+# SCRIPTED, not a recording: the delays are chosen to look like a busy session,
+# not measured from one.  Columns: agent delay_s prompt max_tokens.
+#
+#   agent        0-based agent index; an agent's turns run in file order
+#   delay_s      for an agent's first turn: seconds after the replay starts;
+#                for a later turn: seconds after that agent's previous turn
+#                finished (closed loop)
+#   prompt       a prompt path, or long:LEN:FILE for LEN tokens cycled from FILE
+#   max_tokens   that turn's max_new_tokens
+#
+# Arrivals are wall-clock, so turns can land on different scheduler steps in
+# different passes and their tokens may legitimately differ: the pass-to-pass
+# comparison is informational.  Identity is `--mixed`'s job.
+0 0.0 bench/prompts/agent-edit.ids 128
+1 0.2 bench/prompts/agent-edit-rs.ids 128
+2 0.4 bench/prompts/agent-diff.ids 128
+3 0.6 bench/prompts/agent-write.ids 96
+0 0.5 bench/prompts/agent-plan.ids 64
+1 0.5 bench/prompts/agent-short.ids 64
+2 1.0 long:65536:refdata/prompts/essay.txt 32
+3 1.0 bench/prompts/agent-final.ids 96
+0 1.0 bench/prompts/agent-write.ids 96
+1 1.0 bench/prompts/agent-plan.ids 64
+2 0.5 bench/prompts/agent-short.ids 64
+3 0.5 bench/prompts/agent-diff.ids 96

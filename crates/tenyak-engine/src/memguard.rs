@@ -79,9 +79,62 @@ pub fn check_fits_avail(need: u64, margin: u64, avail: Option<u64>, skip: bool, 
     Ok(())
 }
 
+/// The minimum `MemAvailable` seen while a measurement runs (#105): a host
+/// thread samples it every [`MinAvail::INTERVAL`] from [`MinAvail::start`]
+/// until [`MinAvail::stop`], which joins it.  It never touches the engine, so a
+/// benchmark can hold one across its timed passes.
+pub struct MinAvail {
+    tx: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<Option<(u64, usize)>>>,
+}
+
+impl MinAvail {
+    pub const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+    /// Start sampling.  The first sample is taken at once.
+    pub fn start() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let mut min: Option<u64> = None;
+            let mut n = 0usize;
+            loop {
+                if let Some(b) = mem_available() {
+                    min = Some(min.map_or(b, |m| m.min(b)));
+                    n += 1;
+                }
+                // a stop (or a dropped `MinAvail`) ends the loop between samples
+                match rx.recv_timeout(Self::INTERVAL) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            min.map(|m| (m, n))
+        });
+        Self { tx: Some(tx), handle: Some(handle) }
+    }
+
+    /// Stop sampling and join the thread: `Some((minimum bytes, samples))`, or
+    /// `None` where `/proc/meminfo` was never readable (never 0).
+    pub fn stop(mut self) -> Option<(u64, usize)> {
+        drop(self.tx.take());
+        self.handle.take().and_then(|h| h.join().ok().flatten())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_avail_samples_and_joins() {
+        let t = std::time::Instant::now();
+        let m = MinAvail::start();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (min, n) = m.stop().expect("a sample");
+        assert!(n >= 1, "{n} samples in 250 ms");
+        assert!(min > 0 && min < mem_total().unwrap_or(u64::MAX), "{min} bytes");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "stop joins promptly");
+    }
 
     #[test]
     fn boundary() {
