@@ -114,7 +114,7 @@ pub fn plan_ks(n: usize, k: usize, force: bool) -> Option<i32> {
 }
 
 /// `(n, k, ks)` to pack the hyper-connection down weight `[lowr, hc*h]` for the decode HC kernels
-/// (#71), `None` when `ty_hc_small_coded_ok` refuses the shape (so not even `TENYAK_CODED=force`
+/// (#71), `None` when `ty_hc_small_coded_ok` refuses the shape (so not even `TENYAK_CHECK=coded-force`
 /// packs a copy nothing would read).  `KS = 1`: those kernels walk the chunks in their own order,
 /// which a lossless random-access layout serves whatever it is.
 pub fn plan_hc_down(h: usize, hc: usize, lowr: usize) -> Option<(usize, usize, i32)> {
@@ -954,7 +954,7 @@ mod tests {
     }
 
     /// The gate's tiny coded rows (`decodecheck coded`, `forwardcheck tiny, coded`, fast and sanitize) run under
-    /// `TENYAK_CODED=force` and need `[coded] N/M` with N > 0.  No tiny matrix can save bytes (3,104 coded B/row
+    /// `TENYAK_CHECK=coded-force` and need `[coded] N/M` with N > 0.  No tiny matrix can save bytes (3,104 coded B/row
     /// against at most 512 raw), so they stay coded only because `force` lifts the byte rule too.
     #[test]
     fn plan_ks_tiny_fixture_shapes() {

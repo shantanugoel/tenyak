@@ -361,8 +361,9 @@ pub fn validate_expiry_of(rows: &[&'static Knob], keys: &'static [Key], version:
         let aliased = keys.iter().filter(|k| k.alias.is_some()).count();
         if let Some(first) = keys.iter().find(|k| k.alias.is_some()) {
             let alias = first.alias.expect("filtered on alias");
-            let from = match alias.read {
-                keys::Legacy::Eq(literal) => format!("{}={literal}", alias.env),
+            // only a value alias names a literal; every other alias fires on "set at all"
+            let from = match (alias.env == keys::VALUE_ALIAS_ENV, alias.read) {
+                (true, keys::Legacy::Eq(literal)) => format!("{}={literal}", alias.env),
                 _ => alias.env.to_string(),
             };
             return Err(format!(
@@ -422,6 +423,14 @@ pub fn validate_keys() -> Result<(), Vec<String>> {
         if let keys::Value::Enum { values, .. } = k.value {
             if values.is_empty() {
                 bad.push(format!("{at}: an enum key needs its accepted values"));
+            }
+        }
+        // #108: an integer key's text must fit the C readers' `char b[32]` without
+        // truncation, which holds only while its range is inside `0..=i32::MAX`
+        // (10 digits) -- and the C `atoi` then reads the same number.
+        if let keys::Value::Int { min, max } = k.value {
+            if min < 0 || max > i32::MAX as i64 || min > max {
+                bad.push(format!("{at}: an integer key must accept only 0..=i32::MAX, not {min}..={max}"));
             }
         }
     }
@@ -797,7 +806,7 @@ static SNAPSHOT: OnceLock<Observation> = OnceLock::new();
 
 /// The process's own environment, classified once.  Every later caller sees
 /// the same snapshot, so a binary that rewrites its own environment afterwards
-/// (`visionfwd`, `gdncheck`, `tenyak-hold`) still reports what it started with.
+/// (`gdncheck`, `tenyak-hold`) still reports what it started with.
 pub fn observe() -> &'static Observation {
     SNAPSHOT.get_or_init(|| classify(&std::env::vars_os().collect::<Vec<_>>()))
 }

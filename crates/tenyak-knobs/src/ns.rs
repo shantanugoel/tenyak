@@ -112,21 +112,27 @@ fn not_a_key(keys: &[Key], ns: Ns, pos: usize) -> String {
     format!("{}: entry {pos} is not a key; valid keys: {}", ns.env(), valid_keys(keys, ns))
 }
 
+/// A plain decimal number: digits only, no sign, and no leading zero beyond
+/// `0` itself.  The last rule bounds the text at 10 characters (the largest
+/// value a key accepts is `i32::MAX`), which is what the C readers' `char b[32]`
+/// relies on: a longer spelling would be truncated to a different number.
 fn is_plain_int(text: &[u8]) -> Option<i64> {
-    if text.is_empty() || !text.iter().all(|b| b.is_ascii_digit()) {
+    if text.is_empty() || (text.len() > 1 && text[0] == b'0') || !text.iter().all(|b| b.is_ascii_digit()) {
         return None;
     }
     std::str::from_utf8(text).ok()?.parse::<i64>().ok()
 }
 
 /// A mask `strtol(.., 0)` reads as the same number: decimal without a leading
-/// zero, or `0x` / `0X` hex, at most `0x7fffffff`.
+/// zero, or `0x` / `0X` hex, at most `0x7fffffff`.  At most 8 hex digits, for
+/// the same `char b[32]` reason as [`is_plain_int`].
 fn is_mask(text: &[u8]) -> bool {
     const MAX: u64 = 0x7fff_ffff;
     let hex = text.strip_prefix(b"0x").or_else(|| text.strip_prefix(b"0X"));
     match hex {
         Some(digits) => {
             !digits.is_empty()
+                && digits.len() <= 8
                 && digits.iter().all(|b| b.is_ascii_hexdigit())
                 && std::str::from_utf8(digits).ok().and_then(|d| u64::from_str_radix(d, 16).ok()).is_some_and(|v| v <= MAX)
         }

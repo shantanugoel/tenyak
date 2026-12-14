@@ -124,12 +124,15 @@ impl Key {
             Value::Flag => format!("{} takes no value", self.key),
             Value::Int { min, max } => {
                 if max >= i32::MAX as i64 {
-                    format!("{} needs an integer >= {min}", self.key)
+                    format!("{} needs an integer >= {min}, without a leading zero", self.key)
                 } else {
-                    format!("{} needs an integer {min}..={max}", self.key)
+                    format!("{} needs an integer {min}..={max}, without a leading zero", self.key)
                 }
             }
-            Value::Mask => format!("{} needs a mask: decimal digits or 0x hex, at most 0x7fffffff", self.key),
+            Value::Mask => format!(
+                "{} needs a mask: decimal digits or 0x hex (at most 8 digits), at most 0x7fffffff",
+                self.key
+            ),
             Value::Path => format!("{} needs a path", self.key),
             Value::Names => format!("{} needs a +-separated list of names", self.key),
             Value::Enum { values, bare_ok } => {

@@ -898,6 +898,17 @@ fn ns_grammar() {
     assert!(ns::parse(Ns::Check, b"max-layers=0").is_ok());
     assert!(ns::parse(Ns::Check, b"max-layers=-1").is_err());
     assert!(ns::parse(Ns::Check, b"max-layers=+3").is_err());
+    // the C readers copy the value into `char b[32]`: a spelling longer than the
+    // number itself would be truncated to a different value, so a multi-digit
+    // leading zero is refused (`0` itself is fine)
+    assert!(ns::parse(Ns::Check, b"poison=00").is_err());
+    assert!(ns::parse(Ns::Check, b"max-layers=03").is_err());
+    assert!(ns::parse(Ns::Check, b"qsa-selfcheck=0000000002").is_err());
+    // the boundary: 10 digits is the longest value a key accepts, and one past it
+    assert!(ns::parse(Ns::Check, b"qsa-selfcheck=2147483647").is_ok());
+    assert!(ns::parse(Ns::Check, b"qsa-selfcheck=2147483648").is_err());
+    assert!(ns::parse(Ns::Check, b"qsa-exactcheck-min-pos=2147483647").is_ok());
+    assert!(ns::parse(Ns::Check, b"qsa-exactcheck-min-pos=99999999999").is_err());
     // a call budget needs its value: a bare entry would read as atoi("") = 0
     assert!(ns::parse(Ns::Check, b"qsa-selfcheck").is_err());
     assert!(ns::parse(Ns::Check, b"qsa-selfcheck=2").is_ok());
@@ -908,6 +919,11 @@ fn ns_grammar() {
     assert!(ns::parse(Ns::Debug, b"pdl=0").is_ok());
     assert!(ns::parse(Ns::Debug, b"pdl=010").is_err());
     assert!(ns::parse(Ns::Debug, b"pdl=0x80000000").is_err());
+    // at most 8 hex digits: a longer spelling would not fit the C reader's buffer
+    assert!(ns::parse(Ns::Debug, b"pdl=0x7fffffff").is_ok());
+    assert!(ns::parse(Ns::Debug, b"pdl=0x00000006").is_ok());
+    assert!(ns::parse(Ns::Debug, b"pdl=0x000000006").is_err());
+    assert!(ns::parse(Ns::Debug, b"pdl=0x00000000000000000000000000000006").is_err());
     // an enum keeps both levels; a bare entry is allowed only where the row says so
     assert!(ns::parse(Ns::Check, b"reset-poison").is_ok());
     assert!(ns::parse(Ns::Check, b"reset-poison=all").is_ok());
@@ -1094,6 +1110,28 @@ fn ns_conflicts() {
     // a deprecated variable that is set but off still conflicts with its key
     let off = ns_resolve(&[("TENYAK_LOAD_TRACE", "0"), (DBG, "load-trace")]);
     assert!(off.errors()[0].contains("load-trace is also set through its deprecated name TENYAK_LOAD_TRACE"), "{:?}", off.errors());
+    // and the whole projection drops the conflicting variable: it is in neither the
+    // banner nor provenance, and `scan` writes only the error lines
+    for case in [
+        vec![("TENYAK_PDL", "1"), (DBG, "nopdl")],
+        vec![("TENYAK_MAX_LAYERS", "3"), (CHK, "max-layers=3")],
+        vec![("TENYAK_CODED", "force"), (CHK, "coded-zero-trailer")],
+    ] {
+        let obs = classify(&pairs(&case));
+        assert!(!obs.ns_errors().is_empty(), "{case:?} must conflict");
+        // the deprecated variable's own row is ordinary configuration and stays; the
+        // namespace that took part in the conflict is in neither the banner nor provenance
+        for name in [DBG, CHK] {
+            assert!(!names(&obs).contains(&name), "{case:?} listed {name}: {:?}", names(&obs));
+            assert!(!obs.resolved().iter().any(|(n, _)| *n == name), "{case:?}");
+            assert!(!obs.banner().contains(name), "{case:?}: {}", obs.banner());
+        }
+        let mut written = Vec::new();
+        obs.write_scan(&mut written);
+        let text = String::from_utf8_lossy(&written).into_owned();
+        assert!(text.lines().all(|l| l.starts_with("[knobs] error: ")), "{case:?}: {text}");
+        assert!(!text.contains("=3") && !text.contains("=1"), "{case:?}: {text}");
+    }
 }
 
 #[test]
