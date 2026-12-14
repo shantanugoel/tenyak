@@ -1499,6 +1499,19 @@ fn entry_file_path(dir: &Path, uid: u64) -> PathBuf {
 
 // ------------------------------------------------------------------ DiskTier
 
+/// Unlink one stale entry the prune pass owns.  Counted only when the unlink
+/// really succeeded: a file that survives is reported once, as stale, by the
+/// normal scan that follows.
+fn prune_one(path: &Path, file_bytes: u64, stats: &mut DiskStats) {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            stats.pruned += 1;
+            stats.pruned_bytes += file_bytes;
+        }
+        Err(e) => eprintln!("[tenyak] prefix disk: prune failed for {}: {e}", path.display()),
+    }
+}
+
 /// Scan `dir`'s `entry-*.tpx` files.
 ///
 /// Normal mode: index the entries that are [`Verdict::Ours`], keep foreign and
@@ -1549,9 +1562,7 @@ fn scan_dir(
                     }
                     Verdict::Stale => {
                         if prune_only {
-                            let _ = fs::remove_file(&path);
-                            stats.pruned += 1;
-                            stats.pruned_bytes += dec.entry.file_bytes;
+                            prune_one(&path, dec.entry.file_bytes, stats);
                         } else {
                             stats.stale += 1;
                             stats.stale_bytes += dec.entry.file_bytes;
@@ -1592,9 +1603,7 @@ fn scan_dir(
                 // entry, or any other older layout, is foreign
                 if older_is_stale(v2_model, ident) {
                     if prune_only {
-                        let _ = fs::remove_file(&path);
-                        stats.pruned += 1;
-                        stats.pruned_bytes += file_bytes;
+                        prune_one(&path, file_bytes, stats);
                     } else {
                         stats.stale += 1;
                         stats.stale_bytes += file_bytes;

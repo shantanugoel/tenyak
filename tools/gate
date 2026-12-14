@@ -339,7 +339,7 @@ def epoch_bases(root, explicit, baseline_commit):
     if head is None:
         raise EpochRefusal("gate: HEAD is not a commit")
     if git(root, "symbolic-ref", "-q", "HEAD").stdout.strip() == "refs/heads/main":
-        up = git(root, "rev-parse", "--verify", "--quiet", "@{upstream}").stdout.strip()
+        up = resolve(root, "@{upstream}")
         mb = merge_base(root, head, up) if up else None
         bases.append(("upstream", mb) if mb else ("HEAD", head))
     else:

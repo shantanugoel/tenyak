@@ -116,14 +116,32 @@ class NumericsEpochTest(unittest.TestCase):
         self.assertIsNone(self.check(explicit=base)[0])
 
     def test_a_base_without_the_file_needs_at_least_one(self):
-        self.write(0)
+        # the base commit is made before the file exists, so `git ls-tree` is
+        # empty for it: that is the only path that reads the epoch as 0
         base = self.commit()
-        # the base has no epoch file: 0 there, so a working tree of 0 is refused
+        self.assertEqual(git(self.root, "ls-tree", base, "--", EPOCH_FILE).stdout.strip(), "")
         self.assertEqual(self.mod.epoch_at(self.root, base), 0)
+        # 0 there, so a working tree of 0 is refused
+        self.write(0)
         why, _, _ = self.check(explicit=base)
         self.assertIn("has 0", why)
         self.write(1)
         self.assertIsNone(self.check(explicit=base)[0])
+        # and once the file is committed the same commit is no longer a 0 base
+        later = self.commit()
+        self.assertNotEqual(git(self.root, "ls-tree", later, "--", EPOCH_FILE).stdout.strip(), "")
+        self.assertEqual(self.mod.epoch_at(self.root, later), 1)
+
+    def test_a_bad_sha_is_an_error_never_zero(self):
+        """A git failure must raise, never read as "the file is absent there"."""
+        self.write(1)
+        self.commit()
+        for bad in ("0" * 40, "not-a-commit"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.mod.epoch_at(self.root, bad)
+        # and a resolvable commit whose tree cannot be read is not silently 0 either
+        with self.assertRaises(ValueError):
+            self.mod.epoch_at(self.root, "")
 
     def test_a_dirty_tree_is_read_from_the_worktree(self):
         self.write(1)

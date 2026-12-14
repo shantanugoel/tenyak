@@ -929,7 +929,8 @@ in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
   footprint, per-chunk checksums, and entries tagged with a fingerprint of
   the weights, config, KV dtype and drafter (built in
   `crates/tenyak-engine/src/fingerprint.rs`, shared by both runners), so they
-  survive a restart when it matches (`crates/tenyak-serve/README.md`, "Prefix store").
+  survive a restart when it and the build's numerics identity match
+  (`crates/tenyak-serve/README.md`, "Prefix store").
   An entry's identity is that model digest plus the **build identity** — the
   `KERNEL_ID` of its canonical SASS, `NUMERICS_EPOCH`, the registry's
   `affects_numerics` knobs and the cuBLASLt version — plus the cuBLASLt picks

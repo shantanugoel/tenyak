@@ -2662,8 +2662,10 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
                     st.disk_pruned
                 ));
             }
-            drop(sc);
-            // the lock was downgraded: a normal tier opens next to it
+            // `sc` stays open on purpose: a second normal tier opening next to it
+            // is only possible if the pruner really downgraded `LOCK_EX` to
+            // `LOCK_SH` (a released lock would pass this too, which the next
+            // check rules out).
             let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
             let mut sc2 = Scheduler::new(eng, 32, 16).expect("scheduler");
             if let Err(e) = sc2.enable_prefix_cache(PrefixConfig {
@@ -2672,8 +2674,31 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
                 store_disk_bytes: 128 << 20,
                 ..PrefixConfig::default()
             }) {
-                bad7.push(format!("{what}: a second normal tier was refused after a prune: {e}"));
+                bad7.push(format!("{what}: a normal tier was refused while the pruner still held the directory: {e}"));
             }
+            drop(sc2);
+            // ... and the pruner still holds the lock: a second prune is refused.
+            let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+            let mut sc3 = Scheduler::new(eng, 32, 16).expect("scheduler");
+            match sc3.enable_prefix_cache(PrefixConfig {
+                store_bytes: 0,
+                store_dir: Some(d.clone()),
+                store_disk_bytes: 128 << 20,
+                prune: true,
+                identity_tweak: tweak,
+                ..PrefixConfig::default()
+            }) {
+                Err(e) => {
+                    if !e.contains("needs") || !e.contains("to itself") {
+                        bad7.push(format!("{what}: the second prune was refused for the wrong reason: {e}"));
+                    }
+                }
+                Ok(_) => bad7.push(format!(
+                    "{what}: a second prune was accepted while the first pruner still had the directory open"
+                )),
+            }
+            drop(sc3);
+            drop(sc);
         }
     }
 

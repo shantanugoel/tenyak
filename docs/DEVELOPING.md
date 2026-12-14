@@ -452,9 +452,9 @@ The same canonicalisation gives the build's `KERNEL_ID`
 `tenyak-cuda:` build line): two builds have an equal `KERNEL_ID` exactly when
 `sasscmp` reports IDENTICAL for their objects, so a comment-only edit or a
 kernel that moved between `.cu` files keeps it and one changed encoding word
-does not. Computing it needs `python3` and `cuobjdump` (the toolkit's own, next
-to `nvcc`, and the stock OS's); a missing one fails the build rather than
-stamping an unknown ID.
+does not. Computing it needs `python3` and `cuobjdump` (the stock OS's `python3`,
+and the toolkit's own `cuobjdump` next to `nvcc`); a missing one fails the build
+rather than stamping an unknown ID.
 
 Then the end-to-end check:
 

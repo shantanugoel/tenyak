@@ -129,7 +129,8 @@ Any server started afterwards maps them instead of reading the disk.
 - **Memory:** prefix caching across turns, conversations and slots, with an
   optional RAM store (`--prefix-cache-gb`) and strict `O_DIRECT` NVMe disk
   spill tier (`--prefix-store-dir`, zero page-cache footprint, survives
-  restarts); shared KV budget (`--kv-cache-gb`) for many concurrent requests;
+  restarts of the same build); shared KV budget (`--kv-cache-gb`) for many
+  concurrent requests;
   fp8 / nvfp4 KV cache.
 - **Operations:** API key, CORS, bounded queue, request timeouts, graceful
   shutdown.
