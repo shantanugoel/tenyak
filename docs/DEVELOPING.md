@@ -203,7 +203,7 @@ environment.
   `AutoImageProcessor` from the PIL backend to a different bicubic and
   silently moves every vision golden. Video and Inkling imageproc use
   `refdata/venv-video` (below).
-* `TENYAK_MAX_LAYERS` makes `forward` return empty logits — never set it for a
+* `TENYAK_CHECK=max-layers=N` makes `forward` return empty logits — never set it for a
   check that needs logits.
 * `ctxbench` must allocate `len + decode` for the state pool, or decode panics
   with `"sequence length N exceeds max_len N-1"`.
@@ -258,7 +258,7 @@ The report ends with the time of every step.
 |---|---|
 | `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve), `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix, `tools/test_provenance.py`: the bench `--json` schema and its agreement with the printed metrics, `tools/test_numerics_epoch.py`: the `NUMERICS_EPOCH` drift rule and the `--update-baseline` reference decision, and `tools/test_sasscmp.py`: `tools/sasscmp`'s `KERNEL_ID` modes; the row reports how many tests ran) and `tools/test_knob_policy.py` (the knob registry's projection: the preflight, the expiry refusal, redaction and the report) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
 | `fast` | tiny-model suite (`qsaselcheck` (the QSA selects against a CPU reference and the decode scorer against `k_qsa_score`, bit for bit), `inkattncheck` (Inkling's loop-state kernels against the original ones, and the fused decode message-gate chain against the four-launch chain it replaces, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV — and `prefixcheck --faults` on tiny Qwen MTP and tiny Inkling at default KV), `hccheck --small-coded` (the coded decode hyper-connection mixes against the raw kernels, bit for bit, T = 1..16, with a zero-trailer negative control that must fail; #71), `decodecheck` (exactly 3 known failures), `moefp8check`, the model-free kernel checks `ltcheck`, `moedcheck`, `qsatccheck`, `skinnyfp8` at the real shapes, and `ngramcheck` (n-gram row ids vs the oracle), `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), `gpu_prefix_fingerprint` (the prefix-store fingerprint of the tiny Qwen4 and Inkling checkpoints, pinned byte for byte), `gpu_bufspec` (the Qwen4 workspace, state pool and rotary table's live buffers against the tables they allocated from, one test at a time), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control), and tiny Inkling's own 8 checks (`forwardcheck`, `schedcheck` and its `--invariants`, `prefixcheck`, `forkcheck`, `kvpoolcheck`, `graphcheck`, `rowinv`, `detcheck`) at default and fp8 KV — `forwardcheck` at default KV only (#95) || `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 26 of them (with the coded-GEMM and coded-HC checks, Inkling's `inkattncheck` / `inkmoedcheck` and tiny Inkling's `forwardcheck` / `schedcheck` / `forkcheck` / pooled `prefixcheck` under fp8 KV), racecheck on 13 (see "Sanitizer" below), about 11 min; 0 errors, 0 warnings, the check's own pass line || `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present) |
-| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format; `qsa select exact` (`rowinv` over a 16.6k prefix with `TENYAK_QSA_EXACTCHECK`: tile-max and multi-block selects against the legacy kernel, bit for bit) |
+| `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format; `qsa select exact` (`rowinv` over a 16.6k prefix with `TENYAK_CHECK=qsa-exactcheck=…`: tile-max and multi-block selects against the legacy kernel, bit for bit) |
 | `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
 | `fp8` | FP8 checkpoint when present: `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor, `multibench` exactness |
 | `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*`; `structcheck` (grammar-constrained output, DSpark == plain), and the real-checkpoint GPU tests (`cargo test -p tenyak-engine --test gpu_inkling2_real`: DSpark and the vision tower against their oracles) |
@@ -422,7 +422,7 @@ and the quantised kernels), `kvpoolcheck` on tiny Inkling as well as tiny Qwen,
 (> 8 min) are left out.
 
 **A finding.** Re-run the one check with `--show-backtrace device
---print-limit 0 --save tmp/x.san` and `TENYAK_PDL=0` to tell a PDL-overlap
+--print-limit 0 --save tmp/x.san` and `TENYAK_DEBUG=nopdl` to tell a PDL-overlap
 artefact from a real bug. A real out-of-bounds, misaligned or uninitialised read
 or shared-memory race is fixed in the kernel (one commit per fix, with the
 check that reaches it and `tools/gate fast`). Only a benign case (an idempotent
@@ -441,7 +441,7 @@ points to it, and a line in the PR — never a silent one. There are none now.
   two-run measurement. **Never fit a bound to make a check pass**, and print
   the strict verdict beside the bound used.
 * Every check needs a **negative control that actually fails**. Two that are
-  invalid: `TENYAK_MOE_ZERO=force` (leaves stale descriptors without a prior
+  invalid: `TENYAK_CHECK=moe-zero` (leaves stale descriptors without a prior
   shape) and rolling the tiny model's indexer selection (its budget covers all
   12 groups, so the set never changes).
 * The two-run pattern (`forwardcheck`, `mtpcheck`, `visioncheck`): one run
@@ -490,19 +490,19 @@ legacy traversal order (chunk, warp, lane, iteration), **not** lowest index;
 `out_idx` is a function of that set and decode attention is order-sensitive.
 `detcheck` prompts (≤ 512 rows) never reach a binding budget, so they cannot
 prove a select change. The oracle is `qsaselcheck` (`--quick` under sanitize)
-plus `TENYAK_QSA_EXACTCHECK=N TENYAK_QSA_EXACTCHECK_MIN_POS=P`, which runs the
+plus `TENYAK_CHECK=qsa-exactcheck=N,qsa-exactcheck-min-pos=P`, which runs the
 legacy select next to the new one on the real scores and compares `out_idx` and
 the visible scores bit for bit; use it through `rowinv` with a prefix long enough
 (16k+) that the budget binds (see the gate's `qsa select exact` item).
 A *scorer* change is not proven by that (both sides use the production scorer): `qsaselcheck`'s scorer section
-runs the decode scorer against `k_qsa_score` bit for bit, and `TENYAK_QSA_SELFCHECK=N TENYAK_GRAPH_MAX_T=0`
+runs the decode scorer against `k_qsa_score` bit for bit, and `TENYAK_CHECK=qsa-selfcheck=N TENYAK_GRAPH_MAX_T=0`
 does the same on real data at T < 32 (decode, verify).
 `TENYAK_KERNEL_FILES=tenyak_qsa*` now covers the split select file too.
 
 Use T = 1 (decode split), 20 (mid path) and 400 (pipelined MoE ≥ 256,
 tensor-core QSA ≥ 64); `--t` ≤ 512. `forwardcheck` does not reach the
-tensor-core QSA path (its prompts are under 64 rows): the `TENYAK_QSA_*SELFCHECK`
-variables (`docs/CONFIG.md`) validate it.
+tensor-core QSA path (its prompts are under 64 rows): the `TENYAK_CHECK=qsa-*selfcheck`
+keys (`docs/CONFIG.md`) validate it.
 
 A change that touches the prefix-store fingerprint
 (`crates/tenyak-engine/src/fingerprint.rs`, the runners' `prefix_fingerprint`)
@@ -603,19 +603,19 @@ the outputs and their recorded hashes.
 
 Method and headline numbers: [`bench/README.md`](bench/README.md).
 
-* **Profiles.** `TENYAK_PROFILE=1` is host-side only and never syncs — the
+* **Profiles.** `TENYAK_DEBUG=profile` is host-side only and never syncs — the
   host returns long before the GPU finishes, which is how a 73 s prefill looks
-  like 4 s. `TENYAK_GPUPROF=1` syncs at stage boundaries and reports real GPU
+  like 4 s. `TENYAK_DEBUG=gpuprof` syncs at stage boundaries and reports real GPU
   time; use it for attribution, never for headline numbers. Read **pass 2** of
   a `--repeat 2` run (pass 1 includes the cold load; pass 2 starts behind the
   steady-state barrier).
 * **PDL.** Decode kernels use programmatic dependent launch, so short kernels
   hide under the next GEMV's prefetch: a stage profile with PDL on blames the
   wrong kernels, and deleting a small kernel often gains nothing. Judge a
-  decode change with PDL on; find where time goes with `TENYAK_PDL=0`
+  decode change with PDL on; find where time goes with `TENYAK_DEBUG=nopdl`
   (`tools/prof/decprof NAME [ENV]`, `tools/prof/preprof NAME LEN CHUNK [ENV]`,
   `tools/prof/marg.py` for marginal costs). `tools/prof/decbreak MODEL LEN
-  [TENYAK_PDL=0]` gives the per-kernel decode breakdown at any context, and
+  [TENYAK_DEBUG=nopdl]` gives the per-kernel decode breakdown at any context, and
   `tools/prof/floor.py MODEL` the bytes-per-token floor.
 * **Cold boot.** `tools/coldboot` evicts the page cache (`tools/coldcache`)
   *inside* the exclusive lease: evicting first and then waiting lets another
@@ -626,7 +626,7 @@ Method and headline numbers: [`bench/README.md`](bench/README.md).
 
 ```bash
 # prefill + decode at a context, with per-stage attribution
-TENYAK_PROFILE=1 TENYAK_GPUPROF=1 tools/gpu --exclusive \
+TENYAK_DEBUG=profile,gpuprof tools/gpu --exclusive \
   ./target/release/ctxbench M --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2
 
 # concurrent requests through the scheduler; --save/--cmp check exactness

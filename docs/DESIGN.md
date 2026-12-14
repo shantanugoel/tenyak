@@ -499,7 +499,7 @@ recently used), so a conversation's next turn stays in place and a new
 conversation that shares only the system prompt with an idle one is copied
 into an empty slot instead of overwriting that conversation. A miss takes an
 empty slot, else the least recently used, and clears only the second row's
-state (`TENYAK_RESET_POISON=1` fills the KV and pooled keys with NaN on
+state (`TENYAK_CHECK=reset-poison` fills the KV and pooled keys with NaN on
 every reset, and plain, MTP and DFlash2 output on the 4-stream gate set
 stayed identical to the reference).
 

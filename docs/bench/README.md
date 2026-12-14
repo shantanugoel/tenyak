@@ -80,7 +80,7 @@ Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#veri
 - **Real text:** pass `--prompt refdata/prompts/prompt-16k.txt` or the
   `bench/prompts/*.ids` sets. Synthetic ids distort routing (MoE measured 14%
   low) and inflate speculation. A random-id prompt made MTP look 1.64× faster.
-- **Profiles** use `TENYAK_PROFILE=1 TENYAK_GPUPROF=1`. They sync at stage
+- **Profiles** use `TENYAK_DEBUG=profile,gpuprof`. They sync at stage
   boundaries, so headline numbers are never taken with them on.
 - **Decode by kernel:** `tools/prof/decbreak MODEL LEN` traces one `ctxbench`
   run with nsys; `tools/prof/kbreak.py` charges each kernel its marginal time per
