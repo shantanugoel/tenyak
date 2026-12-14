@@ -6,6 +6,20 @@
 
 Exit 0 = identical, 1 = differs, 2 = usage / cuobjdump error.
 
+Three more modes build the build identity's KERNEL_ID (issue #99) out of the
+same canonicalisation, so `KERNEL_ID` equal <=> `sasscmp` IDENTICAL:
+
+    tools/sasscmp --kernel-lines OBJ...   # per object: `== <path>`, then its
+                                          # kernels as sorted `<name>\t<sha1>`
+    tools/sasscmp --combine FILE...       # `--kernel-lines` output files ->
+                                          # one 64-hex KERNEL_ID
+    tools/sasscmp --kernel-id PATH...     # both steps, on objects or dirs
+
+`--cuobjdump PATH` picks the disassembler (default: `cuobjdump` on PATH).  One
+object may hold no kernel at all (a host-only `.cu`), so its block is empty;
+an empty *total* is refused, as is a `--combine` line that is not
+`<name>\t<40 lowercase hex>`.
+
 The first check for any refactor that must not change a kernel (moving code
 between .cu files, a header change, a flag that should not matter): `cuobjdump
 -sass` every object, split per `Function :` block, and compare the two sides
@@ -34,6 +48,19 @@ import sys
 # optional `_<n>` suffix cannot be told from the next component's own length
 # prefix any other way)
 ANON_START = re.compile(r"(?<![0-9])(\d+)_GLOBAL__N__")
+
+# the disassembler `--cuobjdump` names; a module global so `one_object` keeps
+# its signature (the pool's initializer sets it in every worker)
+CUOBJDUMP = "cuobjdump"
+
+# one `--kernel-lines` line: a kernel name, a tab, 40 lowercase hex digits
+KID_LINE = re.compile(r"[^\t]+\t[0-9a-f]{40}")
+
+
+def _set_cuobjdump(path):
+    global CUOBJDUMP
+    CUOBJDUMP = path
+
 
 
 def anon(s):
@@ -78,7 +105,7 @@ def objects(paths):
 def one_object(o):
     """cuobjdump one object -> [(normalised name, instruction list)]."""
     try:
-        r = subprocess.run(["cuobjdump", "-sass", o], capture_output=True, text=True)
+        r = subprocess.run([CUOBJDUMP, "-sass", o], capture_output=True, text=True)
     except OSError as e:
         raise SassError(f"cannot run cuobjdump (is /usr/local/cuda-13.0/bin on PATH?): {e}")
     if r.returncode != 0:
@@ -111,7 +138,7 @@ def kernels(objs):
     """Counter of (normalised name, digest of instruction text) -> count, and the text."""
     ctr = collections.Counter()
     text = {}
-    with concurrent.futures.ProcessPoolExecutor() as pool:
+    with concurrent.futures.ProcessPoolExecutor(initializer=_set_cuobjdump, initargs=(CUOBJDUMP,)) as pool:
         for found in pool.map(one_object, objs):
             for cur in found:
                 ctr[add(cur, text)] += 1
@@ -123,6 +150,43 @@ def add(cur, text):
     digest = hashlib.sha1("\n".join(ins).encode()).hexdigest()
     text[(name, digest)] = ins
     return (name, digest)
+
+
+def kernel_lines(objs):
+    """Per object, in order: `(path, sorted ["<name>\\t<sha1>" lines])`.
+
+    Duplicates are kept (a multiset, like the comparison mode) and an object
+    with no device kernel yields an empty list.
+    """
+    out = []
+    with concurrent.futures.ProcessPoolExecutor(initializer=_set_cuobjdump, initargs=(CUOBJDUMP,)) as pool:
+        for path, found in zip(objs, pool.map(one_object, objs)):
+            text = {}
+            lines = sorted("{}\t{}".format(*add(cur, text)) for cur in found)
+            out.append((path, lines))
+    return out
+
+
+def read_kid(path):
+    """One `--kernel-lines` file: its lines, each validated."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        raise SassError(f"{path}: {e}")
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not KID_LINE.fullmatch(line):
+            raise SassError(f"{path}:{n}: not a `<name>\\t<40 hex>` line: {line!r}")
+        out.append(line)
+    return out
+
+
+def combine_lines(lines):
+    """`lines` already sorted: the KERNEL_ID, 64 lowercase hex digits."""
+    if not lines:
+        raise SassError("no kernels found (empty cuobjdump output)")
+    return hashlib.sha256(("tenyak-kernel-id-v1\n" + "\n".join(lines)).encode()).hexdigest()
 
 
 def main():
@@ -138,7 +202,37 @@ def run():
     ap.add_argument("pos", nargs="*", help="OLD NEW (one dir or .o each)")
     ap.add_argument("--old", nargs="+", default=[], metavar="PATH")
     ap.add_argument("--new", nargs="+", default=[], metavar="PATH")
+    ap.add_argument("--kernel-lines", action="store_true",
+                    help="per object, print `== <path>` and its kernels as sorted `<name>\\t<sha1>` lines")
+    ap.add_argument("--combine", nargs="+", default=[], metavar="FILE",
+                    help="combine `--kernel-lines` files into one 64-hex KERNEL_ID")
+    ap.add_argument("--kernel-id", action="store_true",
+                    help="print the KERNEL_ID of the objects or directories given")
+    ap.add_argument("--cuobjdump", default="cuobjdump", metavar="PATH")
     a = ap.parse_args()
+    _set_cuobjdump(a.cuobjdump)
+    if sum([a.kernel_lines, bool(a.combine), a.kernel_id]) > 1:
+        ap.error("give one of --kernel-lines, --combine, --kernel-id")
+    if a.kernel_lines or a.kernel_id:
+        if a.old or a.new:
+            ap.error("--kernel-lines / --kernel-id take their objects positionally")
+        if not a.pos:
+            ap.error("need at least one object or directory")
+        if a.kernel_lines:
+            for path, lines in kernel_lines(objects(a.pos)):
+                print(f"== {path}")
+                for line in lines:
+                    print(line)
+            return 0
+        lines = sorted(l for _p, ls in kernel_lines(objects(a.pos)) for l in ls)
+        print(combine_lines(lines))
+        return 0
+    if a.combine:
+        if a.pos or a.old or a.new:
+            ap.error("--combine takes only files")
+        lines = sorted(l for f in a.combine for l in read_kid(f))
+        print(combine_lines(lines))
+        return 0
     if a.pos:
         if len(a.pos) != 2 or a.old or a.new:
             ap.error("give either OLD NEW, or --old ... --new ...")

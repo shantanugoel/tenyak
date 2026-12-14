@@ -464,6 +464,14 @@ int ty_lt_gemm_bf16_bias(TyLt *lt, void *stream, const void *A, const void *W, c
                          void *C, int m, int n, int k);
 int ty_lt_gemm_bf16_f32(TyLt *lt, void *stream, const void *A, const void *W, float *C, int m,
                         int n, int k);
+/* The cuBLASLt autotune picks this process holds, in order (host only; the
+ * prefix store's build identity binds an entry to the picks it was computed
+ * with). ty_lt_pick_count loads the pick cache as the first tuned GEMM would
+ * and returns how many picks there are; ty_lt_picks copies picks
+ * [start, start+cap) as five ints each (m n k ws_mb idx) and returns how many
+ * it copied. Both return 0 when tuning is off (TENYAK_LT_TUNE=0). */
+int ty_lt_pick_count(void);
+int ty_lt_picks(int start, int *out, int cap);
 int ty_graph_begin(void *stream);
 int ty_graph_end(void *stream, void **exec);
 int ty_graph_launch(void *exec, void *stream);

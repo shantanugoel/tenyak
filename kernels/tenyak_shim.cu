@@ -435,6 +435,46 @@ static void lt_cache_add(int m, int n, int k, int ws_mb, int idx) {
     fclose(f);
 }
 
+// TENYAK_LT_TUNE=0: take the heuristic's first candidate.  Timing picks can
+// differ from process to process (noise), and with them the fp32 summation
+// order, so the timed choice is not reproducible.  Read once, thread-safe.
+static bool lt_tune_on() {
+    static std::once_flag once;
+    static bool on = true;
+    std::call_once(once, []() {
+        const char *e = getenv("TENYAK_LT_TUNE");
+        on = !(e && e[0] == '0');
+    });
+    return on;
+}
+
+// The picks this process holds, in order, for the prefix store's build
+// identity (#99): an entry binds to the picks it was computed with.  Host
+// only, no device code.  Loading here matches what the first tuned GEMM does.
+extern "C" int ty_lt_pick_count(void) {
+    if (!lt_tune_on()) return 0;
+    std::lock_guard<std::mutex> g(g_lt_cache_mu);
+    lt_cache_load();
+    return (int)g_lt_cache.size();
+}
+
+extern "C" int ty_lt_picks(int start, int *out, int cap) {
+    if (!lt_tune_on()) return 0;
+    if (!out || start < 0 || cap <= 0) return 0;
+    std::lock_guard<std::mutex> g(g_lt_cache_mu);
+    lt_cache_load();
+    int n = 0;
+    for (size_t i = (size_t)start; i < g_lt_cache.size() && n < cap; ++i, ++n) {
+        const LtChoice &c = g_lt_cache[i];
+        out[n * 5 + 0] = c.m;
+        out[n * 5 + 1] = c.n;
+        out[n * 5 + 2] = c.k;
+        out[n * 5 + 3] = c.ws_mb;
+        out[n * 5 + 4] = c.idx;
+    }
+    return n;
+}
+
 struct TyLt {
     cublasLtHandle_t handle;
     void *workspace;
@@ -614,14 +654,9 @@ extern "C" int ty_lt_gemm_bf16(TyLt *lt, void *stream, const void *A,
             goto cleanup;
         }
 
-        // TENYAK_LT_TUNE=0: take the heuristic's first candidate.  Timing picks
-        // can differ from process to process (noise), and with them the fp32
-        // summation order, so the timed choice is not reproducible.
-        static int tune = -1;
-        if (tune < 0) {
-            const char *e = getenv("TENYAK_LT_TUNE");
-            tune = (e && e[0] == '0') ? 0 : 1;
-        }
+        // TENYAK_LT_TUNE=0: take the heuristic's first candidate (see
+        // lt_tune_on).
+        const bool tune = lt_tune_on();
         int best = 0;
         const int ws_mb = (int)(lt->workspace_bytes >> 20);
         const int cached = (tune && returned > 1) ? lt_cache_find(m, n, k, ws_mb) : -1;

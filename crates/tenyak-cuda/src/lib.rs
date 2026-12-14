@@ -23,6 +23,16 @@ pub mod qsa_ref;
 pub mod testutil;
 pub mod vision;
 
+// The digest of every kernel in this build's canonical SASS, written by
+// `build.rs` (issue #99): equal for two builds exactly when `tools/sasscmp`
+// reports IDENTICAL for their objects.
+include!(concat!(env!("OUT_DIR"), "/kernel_id.rs"));
+
+/// [`KERNEL_ID`] as 64 lowercase hex digits.
+pub fn kernel_id_hex() -> String {
+    KERNEL_ID.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[repr(C)]
 pub struct LtHandle {
     _private: [u8; 0],
@@ -93,6 +103,9 @@ extern "C" {
         n: c_int,
         k: c_int,
     ) -> c_int;
+
+    fn ty_lt_pick_count() -> c_int;
+    fn ty_lt_picks(start: c_int, out: *mut c_int, cap: c_int) -> c_int;
 
     fn ty_vmm_granularity() -> usize;
     fn ty_vmm_reserve(va: *mut *mut c_void, bytes: usize) -> c_int;
@@ -835,6 +848,36 @@ pub fn sum_f32(x: *const f32, out: *mut f32, n: usize, s: &Stream) -> CudaResult
         return Err(rc);
     }
     Ok(())
+}
+
+// ---- cuBLASLt autotune picks (host only) -------------------------------
+
+/// How many cuBLASLt picks this process holds, in order (0 when tuning is
+/// off).  Loads the pick cache as the first tuned GEMM would.
+pub fn lt_pick_count() -> usize {
+    let n = unsafe { ty_lt_pick_count() };
+    n.max(0) as usize
+}
+
+/// Append the picks `[start, ..)` as `[m, n, k, ws_mb, idx]` rows, in order.
+pub fn lt_picks(start: usize, out: &mut Vec<[i32; 5]>) {
+    const CHUNK: usize = 4096;
+    let mut buf = vec![0i32; CHUNK * 5];
+    let mut at = start;
+    while at <= c_int::MAX as usize {
+        let got = unsafe { ty_lt_picks(at as c_int, buf.as_mut_ptr(), CHUNK as c_int) };
+        if got <= 0 {
+            break;
+        }
+        let got = got as usize;
+        for row in buf[..got * 5].chunks_exact(5) {
+            out.push([row[0], row[1], row[2], row[3], row[4]]);
+        }
+        at += got;
+        if got < CHUNK {
+            break;
+        }
+    }
 }
 
 // ---- bf16 helpers (host side) -------------------------------------------
