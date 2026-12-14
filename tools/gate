@@ -1710,7 +1710,7 @@ class Gate:
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (343: 313 on main -- 301 before #105 -- 235 at
+        # recount when the tree gains or loses a `--lib` test (346: 313 on main -- 301 before #105 -- 235 at
         # c1846ce, 229 at the train top plus #71's 6 coded hyper-connection verdict / late-check
         # tests in `coded.rs`, plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry /
         # validity tests in `tenyak-engine`, plus #93's 20 bench-provenance tests in
@@ -1718,9 +1718,9 @@ class Gate:
         # segment pin and #95's `fold_into_vocab` test in `benchprompt.rs` -- plus #99's 12
         # build-identity, pick-chain, header-v3, verdict, removal-counter and directory-lock
         # tests -- plus #105's 12: 11 in `mixload.rs` and `MinAvail` in `memguard.rs` -- plus
-        # #112's 30 buffer-table tests: 6 in `tenyak-cuda`'s `bufspec.rs`, 5 in the engine's Qwen4 owners, 2 in Inkling's, 1 for the DSpark drafter's state plan and 16 for the vision / rollback / logits / spec-record / prefix owners).
+        # #112's 33 buffer-table tests: 6 in `tenyak-cuda`'s `bufspec.rs`, 2 in its `coded.rs`, 5 in the engine's Qwen4 owners, 2 in Inkling's, 1 for the DSpark drafter's state plan, 16 for the vision / rollback / logits / spec-record / prefix owners and 1 for the coded projections).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=343, forbid="skipping")
+             min_passed=346, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)

@@ -534,6 +534,8 @@ impl CodedState {
         }
         let shapes: Vec<(usize, usize, i32)> = items.iter().map(|p| (p.n, p.k, p.ks)).collect();
         let pcts: Vec<u64> = items.iter().map(|p| p.raw_pct).collect();
+        // one layout walk for both projections: the dense-only endpoint is the dense
+        // prefix finalized with its own alignment and raw tails
         coded::slab_bytes_with(&shapes, &pcts)
     }
 
@@ -816,6 +818,32 @@ impl CodedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both projections come from the one shared layout walk, and an empty plan
+    /// has no slab at all (the packer is never started, so no scratch or pinned
+    /// buffer either).
+    #[test]
+    fn bufspec_coded_projections() {
+        let mk = |key: usize, n: usize, k: usize, ks: i32, raw_pct: u64| PlanItem {
+            key,
+            src: ItemSrc::Ptr(std::ptr::null()),
+            n,
+            k,
+            ks,
+            plain_decode: true,
+            raw_pct,
+        };
+        let dense = [mk(1, 2048, 4096, 2, coded::MAX_RAW_BLOCK_PCT)];
+        let hc = [mk(2, 256, 8192, 1, coded::HC_RAW_BLOCK_PCT)];
+        let both = CodedState::slab(dense.iter().chain(hc.iter()));
+        let dense_only = CodedState::slab(dense.iter());
+        assert!(both > dense_only);
+        // the dense-only endpoint is the dense prefix finalized on its own
+        let shapes: Vec<(usize, usize, i32)> = dense.iter().map(|p| (p.n, p.k, p.ks)).collect();
+        let pcts: Vec<u64> = dense.iter().map(|p| p.raw_pct).collect();
+        assert_eq!(dense_only, coded::slab_bytes_with(&shapes, &pcts));
+        assert_eq!(CodedState::slab(std::iter::empty()), 0);
+    }
 
     const GIB: u64 = 1 << 30;
     fn g(x: f64) -> u64 {
