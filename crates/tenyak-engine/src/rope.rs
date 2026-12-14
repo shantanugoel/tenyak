@@ -204,15 +204,16 @@ pub fn mrope_rows(cfg: &TextConfig, pos: &[[i64; 3]]) -> (Vec<f32>, Vec<f32>) {
 mod tests {
     use super::*;
 
-    /// The checkpoint's text config, when it is present (`models/`).
-    fn cfg() -> Option<TextConfig> {
+    /// The checkpoint's text config.  A missing or unparsable one fails the
+    /// test: `Config::load` names the `config.json` it could not read.
+    fn cfg() -> TextConfig {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen4-35b-a3b");
-        tenyak_model::Config::load(&dir).ok().map(|c| c.text_config)
+        tenyak_model::Config::load(&dir).expect("models/qwen4-35b-a3b/config.json").text_config
     }
 
     #[test]
     fn interleaved_mrope_takes_h_and_w_every_third_frequency() {
-        let Some(c) = cfg() else { return };
+        let c = cfg();
         assert_eq!(c.rotary_dim(), 64);
         let axes: Vec<usize> = (0..32).map(|i| mrope_axis(&c, i)).collect();
         assert_eq!(axes.iter().filter(|&&a| a == 1).count(), 11);
@@ -224,7 +225,7 @@ mod tests {
 
     #[test]
     fn equal_positions_give_the_plain_row() {
-        let Some(c) = cfg() else { return };
+        let c = cfg();
         for p in [0usize, 1, 7, 300, 8191] {
             let (cos, sin) = mrope_rows(&c, &[[p as i64; 3]]);
             let (c0, s0) = rope_row(&c, p);

@@ -229,8 +229,8 @@ mod tests {
     }
 
     /// The reference conversations, replayed turn by turn through one cached
-    /// tokenizer, must give the uncached ids and boundaries.  Skipped without
-    /// the vocabulary (`refdata/`, like `tests/crosscheck.rs`).
+    /// tokenizer, must give the uncached ids and boundaries.  A missing
+    /// vocabulary or fixture fails the test (nothing here returns early).
     #[test]
     fn cached_conversations_match_uncached() {
         use crate::{chat_request_from_json, ChatOptions, Message, Tokenizer};
@@ -238,14 +238,21 @@ mod tests {
 
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let dir = crate_dir.join("../../refdata/tokenizer-ref");
-        if !dir.join("tiktoken.model").exists() {
-            eprintln!("skipping: no vocabulary at {}", dir.display());
-            return;
-        }
-        let load = || Tokenizer::load(&dir).expect("tokenizer loads");
+        let vocab = dir.join("tiktoken.model");
+        assert!(
+            vocab.is_file(),
+            "missing fixture {}: see docs/DEVELOPING.md (\"Where data lives\")",
+            vocab.display()
+        );
+        let load = || {
+            Tokenizer::load(&dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        };
         let (plain, cached, tiny) =
             (load(), load().with_segment_cache(1 << 20), load().with_segment_cache(4096));
-        let fixture = std::fs::read(crate_dir.join("tests/fixtures/reference.json")).expect("fixture");
+        let fixture_path = crate_dir.join("tests/fixtures/reference.json");
+        let fixture = std::fs::read(&fixture_path)
+            .unwrap_or_else(|e| panic!("missing fixture {}: {e}", fixture_path.display()));
         let fixture: serde_json::Value = serde_json::from_slice(&fixture).expect("json");
 
         let compare = |tok: &Tokenizer, messages: &[Message], opts: &ChatOptions, name: &str| {

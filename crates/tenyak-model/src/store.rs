@@ -2582,57 +2582,6 @@ mod tests {
     }
 
     #[test]
-    fn open_with_policy_real_inkling2_mini_if_present() {
-        let dir = repo_root().join("models/inkling-2-mini");
-        if !dir.join("config.json").exists() || !dir.join("model-00001-of-00001.safetensors").exists()
-        {
-            return;
-        }
-        let cfg = ModelConfig::from_dir(&dir).expect("config");
-        let policy = StorePolicy::from_config(&cfg, true);
-        let store =
-            ModelStore::open_with_policy(&dir, policy, StoreOptions { include_mtp: true })
-                .expect("open models/inkling-2-mini");
-
-        // 1244 main tensors + 54 mtp.* tensors
-        assert_eq!(store.infos.len(), 1244 + 54);
-        assert!(store.ngram.is_none());
-        assert_eq!(
-            store.infos.iter().filter(|i| store.is_companion(i.id)).count(),
-            128
-        );
-
-        let embed = store.require("model.llm.embed.weight").unwrap();
-        assert_eq!(embed.dtype, Dtype::BF16);
-        assert_eq!(embed.shape, vec![201_024, 2304]);
-
-        let l0_w13 = store
-            .require("model.llm.layers.0.mlp.experts.w13_weight")
-            .unwrap();
-        assert_eq!(l0_w13.dtype, Dtype::U8);
-        assert_eq!(l0_w13.shape, vec![128, 2304, 1152]);
-        assert!(store.companions(l0_w13.id).iter().all(Option::is_some));
-
-        let l20_w13 = store
-            .require("model.llm.layers.20.mlp.experts.w13_weight")
-            .unwrap();
-        assert_eq!(l20_w13.dtype, Dtype::F8E4M3);
-        assert_eq!(l20_w13.shape, vec![128, 2304, 2304]);
-        let l20_s = store
-            .require("model.llm.layers.20.mlp.experts.w13_weight_scale")
-            .unwrap();
-        assert_eq!(l20_s.dtype, Dtype::U8);
-        assert_eq!(l20_s.shape, vec![128, 2304, 72]);
-        assert_eq!(store.companions(l20_w13.id), [Some(l20_s.id), None, None]);
-
-        let mtp_fuse = store.require("mtp.fuse_weight").unwrap();
-        assert_eq!(mtp_fuse.dtype, Dtype::BF16);
-        let mtp_markov = store.require("mtp.markov_head.markov_w1.weight").unwrap();
-        assert_eq!(mtp_markov.dtype, Dtype::BF16);
-        assert_eq!(mtp_markov.shape, vec![201_024, 256]);
-    }
-
-    #[test]
     fn open_with_policy_qwen4_checkpoints_and_synthetic_companions() {
         // Tiny stacked Qwen4 checkpoint
         let qwen_dir = repo_root().join("tools/oracle/tiny-model-stacked");

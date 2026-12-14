@@ -272,8 +272,7 @@ mod tests {
 
     fn tok() -> Arc<Tokenizer> {
         // The real tokenizer, from the checkpoint's own files.
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen4-35b-a3b");
-        Arc::new(Tokenizer::load(&dir).expect("tokenizer"))
+        crate::test_tok::qwen4()
     }
 
     fn spec(texts: &[&str]) -> StopSpec {

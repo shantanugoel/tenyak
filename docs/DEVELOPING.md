@@ -189,7 +189,8 @@ environment.
   running copy executes garbage from the new text. Write a new file.
 * **Never install `torchvision` into `refdata/venv-oracle`.** It switches
   `AutoImageProcessor` from the PIL backend to a different bicubic and
-  silently moves every vision golden. Video uses `refdata/venv-video` (below).
+  silently moves every vision golden. Video and Inkling imageproc use
+  `refdata/venv-video` (below).
 * `TENYAK_MAX_LAYERS` makes `forward` return empty logits — never set it for a
   check that needs logits.
 * `ctxbench` must allocate `len + decode` for the state pool, or decode panics
@@ -243,7 +244,7 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve) and `tools/test_quiet.py` (the quiet window's own tests) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease |
+| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve) and `tools/test_quiet.py` (the quiet window's own tests) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
 | `fast` | tiny-model suite (`qsaselcheck` (the QSA select against a CPU reference), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
 | `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 21 of them (with the coded-GEMM checks and Inkling's `inkattncheck` / `inkmoedcheck`), racecheck on 11 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present) |
@@ -254,7 +255,10 @@ The report ends with the time of every step.
 | `perf` | prefill, decode, multibench, cold and warm boot per checkpoint, against `bench/baseline.json` |
 
 A test that cannot find its fixture fails; GPU tests live in `crates/*/tests/gpu_*.rs`,
-never in `--lib`, so `cargo test --lib` (and `tools/gate unit`) needs no GPU.
+never in `--lib`, so `cargo test --lib` (and `tools/gate unit`) needs no GPU. The two
+that need checkpoint weights or an optional checkpoint — Inkling-2-Mini's store and
+the FP8 config — are standalone targets in `crates/tenyak-model/tests/`, run at the
+start of the `inkling` and `fp8` stages.
 
 A perf metric outside its tolerance (prefill 2.5%, decode 2%, multibench 3%,
 cold 12%, warm 15%: a few times run-to-run noise) is not failed on the spot:
@@ -447,13 +451,15 @@ growth from rel ~1e-5).
 | `tools/oracle/tiny-model*`, `tools/oracle/goldens/` | tiny test models and their HF goldens | yes |
 | `tools/oracle/requirements.lock` | the oracle venv's exact packages | yes |
 | `refdata/` | third-party prompts (`prompts/`), real-checkpoint goldens (`oracle/`, `mm/`), image corpora, tokenizer references, upstream modeling code, the oracle venv | no (~6 GB) |
+| `refdata/imgproc-work/inkling2/` | Inkling image-processor goldens the `--lib` test compares bit for bit (see below) | no (~7.4 MB) |
 | `tmp/` | scratch: logs, locks, gate runs, profiles | no |
 
 Regenerating `refdata/` needs the checkpoint and the exact oracle venv, and HF
 outputs from another torch/transformers build will not match bit for bit:
 back it up rather than rebuild it.
 
-`refdata/venv-video` (for `tools/oracle/video/refgen.py` only) adds
+`refdata/venv-video` (for `tools/oracle/video/refgen.py` and
+`tools/oracle/imageproc/inkling2_refgen.py`) adds
 `torchvision` and `torchcodec` on top of the oracle venv's packages:
 
 ```bash
@@ -462,6 +468,11 @@ refdata/venv-oracle/bin/python -c 'import site; print(site.getsitepackages()[0])
     > refdata/venv-video/lib/python3.12/site-packages/oracle.pth
 refdata/venv-video/bin/pip install --no-deps torchvision==0.29.1 torchcodec==1.0.0   # the +cu130 builds
 ```
+
+`refdata/imgproc-work/inkling2/` is provisioned once, from the checkpoint and four images
+in `refdata/`, with `refdata/venv-video/bin/python tools/oracle/imageproc/inkling2_refgen.py`;
+[`tools/oracle/imageproc/README.md`](../tools/oracle/imageproc/README.md) owns the inputs,
+the outputs and their recorded hashes.
 
 ## Measure
 

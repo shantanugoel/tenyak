@@ -16,7 +16,10 @@ Stages
            `*.rs` reference check (tools/docrefs) and the quiet window's own tests
            (tools/test_quiet.py), with the GPU
            hidden (CUDA_VISIBLE_DEVICES=""), so one that reaches for it fails here
-           instead of waiting on the lease
+           instead of waiting on the lease.  The real checkpoints' configs, tokenizers,
+           prompts and Inkling image goldens are required (the weights themselves are
+           not read): a missing one fails the stage and names the test that needs it, and
+           a printed skip is rejected.
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck, both also with a
            pooled KV cache, kvpoolcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
@@ -74,7 +77,8 @@ Stages
            (a change there means the numerics moved: pass --allow-drift once
            forwardcheck has vouched for it, then --update-baseline)
   fp8      the FP8 checkpoint (models/qwen4-35b-a3b-fp8; part of the default
-           run when it is present): storecheck (fused expert tensors, FP8
+           run when it is present): its config test (cargo test -p tenyak-model --test
+           qwen4_fp8_config), storecheck (fused expert tensors, FP8
            n-gram rows), NLL / argmax against bf16 next to bf16's own chunk-size
            noise floor, multibench speculation == plain and plain == its saved
            reference (bench/ref/fp8_multi-*)
@@ -84,7 +88,8 @@ Stages
            with the inkling stage also inkling_* (8k / 64k, multibench, cold and
            warm start).
   inkling  Inkling-2-Mini (models/inkling-2-mini; part of the default run when it
-           is present): multibench 1 and 4 streams, DSpark output == plain and
+           is present): its store test (cargo test -p tenyak-model --test inkling2_store),
+           multibench 1 and 4 streams, DSpark output == plain and
            plain == its saved reference (bench/ref/inkling_multi-*), prompts
            tokenized with Inkling's own tokenizer (tenyak_engine::benchprompt);
            --kv-cache-dtype fp8 (issue #62): NLL, KLD and the decoded tail against
@@ -160,6 +165,9 @@ STAGES = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling
 OPTIONAL = {"fp8": FP8_MODEL, "inkling": INK_MODEL}
 # stages that never touch the GPU (need no tools/gpu --exclusive lease)
 CPU_ONLY_STAGES = {"unit", "cpu"}
+# every CPU-only cargo row: the GPU hidden (a test that reaches for it fails here instead of
+# waiting on the lease) and no weight-holder IPC (`TENYAK_HOLD=0`, see store.rs)
+CPU_ENV = {"CUDA_VISIBLE_DEVICES": "", "TENYAK_HOLD": "0"}
 # TENYAK_* names the gate accepts from the caller's environment: the ones the gate and its tools
 # set themselves.  #92 replaces this set with a registry lookup (keep the check in env_check()).
 GATE_ENV_INTERNAL = {"TENYAK_GATE_INNER", "TENYAK_GPU_LEASE", "TENYAK_COLD_INNER", "TENYAK_KERNEL_DIR"}
@@ -247,10 +255,43 @@ FAST_PRIO = {"serve_e2e tiny": 51, "kvpoolcheck tiny, nvfp4 KV": 20, "nvfp4test"
 # GPU lanes, beside only the CPU lane
 SERVE_E2E_SOLO = True
 
+# ---- required files, and the test that fails without each ------------------
+# `unit` reads the real checkpoints' metadata, tokenizers, prompts and image goldens in
+# `--lib`; the two optional checkpoints' weights and FP8 config have a standalone target each,
+# run at the start of the stage that owns them.  The preflight names the owning test, so a
+# missing file fails the stage even when it stops the run before cargo.
+INK = INK_MODEL + "/"
+GOLD = "refdata/imgproc-work/inkling2"
+FILE_TEST = {
+    "unit": {
+        f"{MODEL}/config.json": "loads_qwen4_checkpoints",
+        f"{MODEL}/tiktoken.model": "qwen4_parse_chat_and_reasoning_tokens",
+        "refdata/tokenizer-ref/tiktoken.model": "cached_conversations_match_uncached",
+        "crates/tenyak-tokenizer/tests/fixtures/reference.json": "cached_conversations_match_uncached",
+        **{f"{INK}{p}": "loads_real_inkling2_mini" for p in ("config.json", "hf_quant_config.json")},
+        **{f"{INK}{p}": "inkling2_parse_chat_reasoning_tokens_stops_and_expand_media"
+           for p in ("tokenizer.json", "tiktoken/tokenizer.model", "tokenizer_config.json")},
+        **{f"refdata/prompts/{p}": "saved_ids_and_retokenized_sources"
+           for p in ("longdoc.ids", "longdoc.json", "essay.ids", "essay.txt", "prompt-16k.txt")},
+        **{f"{CHAT}/{n}{e}": "saved_ids_and_retokenized_sources"
+           for n in ("write", "code", "zh") for e in (".ids", ".json")},
+        "refdata/test-image.png": "enum_dispatch_and_real_test_assets",
+        "refdata/jpeg/orient6.jpg": "enum_dispatch_and_real_test_assets",
+        **{f"refdata/jpeg/{n}": "matches_hf_oracle_goldens_bit_exact"
+           for n in ("orient3.jpg", "s640x480_420_q75.jpg")},
+        f"{GOLD}/inkling_synthetic_rgba.png": "matches_hf_oracle_goldens_bit_exact",
+        **{f"{GOLD}/{n}.pv.f32": "matches_hf_oracle_goldens_bit_exact"
+           for n in ("test_image_png", "synthetic_rgba_103x67", "jpeg_orient6", "jpeg_orient3", "jpeg_640x480")},
+    },
+    "inkling": {f"{INK}{p}": "open_with_policy_real_inkling2_mini"
+                for p in ("config.json", "hf_quant_config.json", "model.safetensors.index.json",
+                          "model-00001-of-00001.safetensors", "mtp.safetensors")},
+    "fp8": {f"{FP8_MODEL}/config.json": "loads_qwen4_fp8_config"},
+}
+
 # data every stage needs, and where it comes from
 NEEDS = {
-    "unit": ["refdata/tokenizer-ref/tiktoken.model", f"{MODEL}/tiktoken.model",
-             f"{INK_MODEL}/tiktoken/tokenizer.model", f"{INK_MODEL}/tokenizer.json"],
+    "unit": sorted(FILE_TEST["unit"]),
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
              "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer", "refdata/prompts/prompt-16k.txt",
              "tools/oracle/tiny-inkling2", "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors"],
@@ -259,12 +300,14 @@ NEEDS = {
                 "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache"],
-    "fp8": [FP8_MODEL, MODEL, DFLASH, "refdata/prompts/essay.ids"] + sorted({p for s in SETS.values() for p in s}),
+    "fp8": [FP8_MODEL, MODEL, DFLASH, "refdata/prompts/essay.ids"] + sorted({p for s in SETS.values() for p in s})
+           + sorted(FILE_TEST["fp8"]),
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
     # essay.ids: nllcheck re-tokenizes the .txt beside it for Inkling (the fp8 KV rows)
     "inkling": [INK_MODEL, "refdata/prompts/essay.ids", "refdata/prompts/essay.txt",
                 "refdata/oracle/inkling2/dspark-real", "refdata/oracle/inkling2/real-mm-fp32-w4a4"]
-    + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s}),
+    + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s})
+    + sorted(FILE_TEST["inkling"]),
 }
 NEEDS["sanitize"] = NEEDS["fast"]
 # decodecheck exits non-zero by design: these three tiny-magnitude DeltaNet tensors are its known failures
@@ -1025,7 +1068,6 @@ class Gate:
         (`CUDA_VISIBLE_DEVICES=""`) so a test that reaches for it fails here
         instead of contending with whoever holds the lease, and `TENYAK_HOLD=0`
         keeps ModelStore from mapping a weight holder's IPC memory."""
-        CPU_ENV = {"CUDA_VISIBLE_DEVICES": "", "TENYAK_HOLD": "0"}
 
         def clippy():
             rc, out = self.run("clippy", ["cargo", "clippy", "--release", "--workspace", "--all-targets"], env=CPU_ENV)
@@ -1054,9 +1096,12 @@ class Gate:
             items.append(("unit", name, lambda: self.cargo_test("unit", name, cmd, env=CPU_ENV, **kw)))
 
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda"]
-        # the floor is the exact `--lib` count of this tree (199 on main + this branch's 15 coded tests):
-        # pin it to what the row prints, and recount when the tree gains or loses a `--lib` test
-        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib"], min_passed=214)
+        # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
+        # The floor is the exact `--lib` count of this tree (214 below it, minus the store test
+        # this branch moves to a standalone target): pin it to what the row prints, and recount
+        # when the tree gains or loses a `--lib` test.
+        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
+             min_passed=213, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1460,6 +1505,10 @@ class Gate:
 
     # ---- inkling --------------------------------------------------------
     def stage_inkling(self):
+        # the real checkpoint's store (CPU only, so it runs before any GPU row)
+        self.cargo_test("inkling", "inkling store test (real checkpoint)",
+                        ["cargo", "test", "--release", "-q", "-p", "tenyak-model", "--test", "inkling2_store",
+                         "--", "--nocapture"], min_passed=1, forbid="skipping", env=CPU_ENV)
         self.stage_exact("inkling", INK_MODEL, "inkling_", hold=None)  # no Inkling holder
         self.expect("inkling", "structcheck DSpark", [f"{T}/structcheck", INK_MODEL], r"structcheck: PASS",
                     real=True, hold=None, detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
@@ -1602,6 +1651,10 @@ class Gate:
                 (int(t.group(1)), int(t.group(2)), float(t.group(3)), float(t.group(4))) if t else None)
 
     def stage_fp8(self):
+        # the FP8 config (CPU only, and it leaves a surviving BF16 holder alone)
+        self.cargo_test("fp8", "qwen4 fp8 config test",
+                        ["cargo", "test", "--release", "-q", "-p", "tenyak-model", "--test", "qwen4_fp8_config",
+                         "--", "--nocapture"], min_passed=1, forbid="skipping", env=CPU_ENV)
         # BF16's two runs first, under its holder: they emit no rows, so the rows
         # keep their order (storecheck, NLL, KLD).  Each run serves both bars.
         # Quantisation moves the numerics, so the bar is bf16's own noise floor
@@ -1851,7 +1904,8 @@ class Gate:
         if missing:
             print("missing reference data (see docs/DEVELOPING.md, 'Where data lives' and 'Measure'):")
             for p in sorted(set(missing)):
-                print("  ", p)
+                owner = next((FILE_TEST[s][p] for s in self.stages if p in FILE_TEST.get(s, {})), None)
+                print("  ", p + (f"  (needed by {owner})" if owner else ""))
             sys.exit(2)
         # A holder the gate did not start would turn its cold starts warm (and a
         # second 68 GiB does not fit).  A cpu-only run touches no GPU: no check.

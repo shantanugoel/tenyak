@@ -47,3 +47,44 @@ pub use images::{
 };
 pub use sampler::{Rng, Sampler, SamplingParams, TokenHistory};
 pub use worker::{WorkerHandle, WorkerStats};
+
+/// The two real checkpoints' tokenizers, for this crate's `--lib` tests.  A
+/// missing file fails the test: nothing in a `--lib` test may return early
+/// (docs/DEVELOPING.md, "Where data lives").
+#[cfg(test)]
+pub(crate) mod test_tok {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use tenyak_tokenizer::Tokenizer;
+
+    fn checkpoint(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
+    }
+
+    fn load(dir: &Path, files: &[&str]) -> Arc<Tokenizer> {
+        for f in files {
+            let path = dir.join(f);
+            assert!(
+                path.is_file(),
+                "missing fixture {}: see docs/DEVELOPING.md (\"Where data lives\")",
+                path.display()
+            );
+        }
+        Arc::new(Tokenizer::load(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())))
+    }
+
+    /// `models/qwen4-35b-a3b`
+    pub fn qwen4() -> Arc<Tokenizer> {
+        load(&checkpoint("../../models/qwen4-35b-a3b"), &["tiktoken.model"])
+    }
+
+    /// `models/inkling-2-mini`.  The vocabulary loader falls back between the
+    /// tiktoken and the `tokenizer.json` layout, so all three files are named.
+    pub fn inkling2() -> Arc<Tokenizer> {
+        load(
+            &checkpoint("../../models/inkling-2-mini"),
+            &["tokenizer.json", "tiktoken/tokenizer.model", "tokenizer_config.json"],
+        )
+    }
+}

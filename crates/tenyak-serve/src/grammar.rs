@@ -877,15 +877,9 @@ mod tests {
         assert!(raw_string(&json!({"type": ["string", "null"]})).is_none());
     }
 
-    /// The real tokenizer, when the checkpoint is present.
-    fn real() -> Option<Arc<Tokenizer>> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen4-35b-a3b");
-        dir.join("tiktoken.model").exists().then(|| Arc::new(Tokenizer::load(&dir).expect("tokenizer")))
-    }
-
     #[test]
     fn a_raw_string_value_ends_at_the_first_terminator() {
-        let Some(tok) = real() else { return };
+        let tok = crate::test_tok::qwen4();
         let g = Grammars::new(tok.clone(), 248_320, tok.special_token_id("<|im_end|>").unwrap());
         let lark = format!("{}\nstart: V\n", raw_value("V"));
         let accepts = |text: &str| {
@@ -902,7 +896,7 @@ mod tests {
 
     #[test]
     fn llguidance_options_inside_a_schema_are_honoured() {
-        let Some(tok) = real() else { return };
+        let tok = crate::test_tok::qwen4();
         let g = Grammars::new(tok.clone(), 248_320, tok.special_token_id("<|im_end|>").unwrap());
         let s = json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"],
                        "additionalProperties": false, "x-guidance": {"whitespace_flexible": false}});
@@ -916,14 +910,9 @@ mod tests {
         assert!(!accepts("{ \"a\": 1}"));
     }
 
-    fn real_inkling2() -> Option<Arc<Tokenizer>> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/inkling-2-mini");
-        dir.join("tokenizer.json").exists().then(|| Arc::new(Tokenizer::load(&dir).expect("inkling2 tokenizer")))
-    }
-
     #[test]
     fn inkling2_grammar_allows_optional_thinking_and_enforces_schema_and_tools() {
-        let Some(tok) = real_inkling2() else { return };
+        let tok = crate::test_tok::inkling2();
         let eos = tok.special_token_id(ChatFormat::Inkling2.end_of_turn_token()).unwrap();
         let g = Grammars::new(tok.clone(), 201_024, eos);
 
