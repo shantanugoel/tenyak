@@ -20,7 +20,9 @@
 
 use std::path::Path;
 
+use tenyak_engine::benchprompt::fold_into_vocab;
 use tenyak_engine::Engine;
+use tenyak_model::ModelConfig;
 
 fn arg(args: &[String], name: &str, d: usize) -> usize {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|v| v.parse().unwrap()).unwrap_or(d)
@@ -89,7 +91,10 @@ fn main() {
     let model = Path::new(&args[1]);
     let plen = arg(&args, "--prompt", 300);
     let steps = arg(&args, "--steps", 12);
-    let prompt: Vec<u32> = (0..plen).map(|i| ((i * 7919 + 13) % 150000) as u32).collect();
+    // the synthetic prompt is Qwen4-sized; fold it into this checkpoint's
+    // vocabulary (ids inside it come back unchanged)
+    let vocab = ModelConfig::from_dir(model).expect("config").common.unpadded_vocab_size;
+    let prompt: Vec<u32> = (0..plen).map(|i| fold_into_vocab(((i * 7919 + 13) % 150000) as u32, vocab)).collect();
     let mut e = Engine::new(model, plen.max(64), 2, plen + 4 * steps + 16, 4).expect("engine");
 
     // the counters are never reset, so each window is read as a delta

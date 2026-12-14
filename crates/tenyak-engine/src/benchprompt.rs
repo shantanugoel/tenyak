@@ -138,6 +138,24 @@ fn is_id_list(path: &Path) -> Result<bool, String> {
     Ok(any)
 }
 
+/// Fold one token id into a vocabulary it may not fit.
+///
+/// Ids below `vocab` come back unchanged, so a checkpoint whose vocabulary
+/// already holds them (every real Qwen4 id) is fed exactly what it was fed
+/// before.  The rest become `8 + id % (vocab - 9)`, the rule the fork
+/// benchmarks already use for a model with a smaller vocabulary.  The check
+/// binaries that build synthetic prompts (`graphcheck`, `detcheck`, `rowinv`)
+/// use it, so they run on any checkpoint instead of tripping a kernel's range
+/// check.
+pub fn fold_into_vocab(id: u32, vocab: usize) -> u32 {
+    assert!(vocab > 9, "fold_into_vocab: vocab {vocab} must be larger than 9");
+    if (id as usize) < vocab {
+        id
+    } else {
+        8 + id % ((vocab - 9) as u32)
+    }
+}
+
 /// A whitespace-separated id file.
 pub fn read_ids(path: &Path) -> Result<Vec<u32>, String> {
     std::fs::read_to_string(path)
@@ -154,6 +172,28 @@ fn file_name(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ids inside the vocabulary are untouched, ids past it land inside it,
+    /// and a vocabulary too small for the rule is refused rather than folded
+    /// into nonsense.
+    #[test]
+    fn fold_into_vocab_keeps_every_id_in_range() {
+        for vocab in [10usize, 18, 320, 384, 248_320] {
+            for id in [0u32, 1, 8, 9, 17, 18, 319, 383, 384, 7932, 149_999, u32::MAX] {
+                let t = fold_into_vocab(id, vocab);
+                assert!((t as usize) < vocab, "{id} into vocab {vocab} gave {t}");
+                if (id as usize) < vocab {
+                    assert_eq!(t, id, "{id} is inside vocab {vocab}");
+                } else {
+                    assert_eq!(t, 8 + id % (vocab as u32 - 9));
+                    assert!(t >= 8);
+                }
+            }
+        }
+        // the vocabulary has to leave room for the folded range
+        let refused = std::panic::catch_unwind(|| fold_into_vocab(3, 9));
+        assert!(refused.is_err(), "a vocabulary of 9 must be refused");
+    }
 
     fn root() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
