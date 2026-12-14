@@ -885,6 +885,44 @@ fn r_tokens(st: &Step) -> Vec<u32> {
     st.out.tokens.clone()
 }
 
+/// Synthetic tiny-model text: the polynomial ids of `seed` without the model's
+/// configured image / video / EOS ids, so a synthetic prompt never carries a
+/// placeholder a resume has to stop at (an image id in a text-only prompt caps
+/// reuse at the placeholder, whatever the checkpoint stored).  One generator
+/// for normal tiny mode and `--faults` (issue #142).
+fn synthetic_text(cfg: &ModelConfig, seed: usize, len: usize) -> Vec<u32> {
+    synthetic_text_from(cfg.common.unpadded_vocab_size, cfg.image_token_id, cfg.video_token_id, &cfg.common.eos_token_ids, seed, len)
+        .expect("synthetic text")
+}
+
+fn synthetic_text_from(vocab: usize, image: Option<u64>, video: Option<u64>, eos: &[u32], seed: usize, len: usize) -> Result<Vec<u32>, String> {
+    if vocab <= 9 {
+        return Err(format!("synthetic text needs an unpadded vocab above 9, this model has {vocab}"));
+    }
+    let span = vocab - 9;
+    let special = |t: u32| image == Some(t as u64) || video == Some(t as u64) || eos.contains(&t);
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0usize;
+    let mut rejected = 0usize;
+    while out.len() < len {
+        let tok = (8 + (seed * 977 + i * 13 + i * i * 7) % span) as u32;
+        i += 1;
+        if special(tok) {
+            // the candidates repeat with period `span`: a whole period of
+            // rejections means this seed has no usable id at all
+            rejected += 1;
+            if rejected >= span {
+                let hi = vocab - 1;
+                return Err(format!("every synthetic id of seed {seed} in 8..{hi} is a special token"));
+            }
+            continue;
+        }
+        rejected = 0;
+        out.push(tok);
+    }
+    Ok(out)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -895,7 +933,7 @@ fn main() {
     let cfg = ModelConfig::from_dir(dir).expect("config");
     let vocab = cfg.common.unpadded_vocab_size;
     if args.iter().skip(2).any(|a| a == "--faults") {
-        run_faults(dir, vocab);
+        run_faults(dir, &cfg);
         return;
     }
     let tiny = vocab < 1024;
@@ -917,20 +955,7 @@ fn main() {
     // text: avoid image/video/eos special markers in synthetic tiny-model text
     let text = |seed: usize, len: usize| -> Vec<u32> {
         if tiny {
-            let mut out = Vec::with_capacity(len);
-            let mut i = 0usize;
-            while out.len() < len {
-                let tok = (8 + (seed * 977 + i * 13 + i * i * 7) % (vocab - 9)) as u32;
-                i += 1;
-                if image_token == Some(tok as u64)
-                    || video_token == Some(tok as u64)
-                    || eos_tokens.contains(&tok)
-                {
-                    continue;
-                }
-                out.push(tok);
-            }
-            out
+            synthetic_text(&cfg, seed, len)
         } else {
             let doc: Vec<u32> = std::fs::read_to_string("refdata/prompts/longdoc.ids")
                 .expect("refdata/prompts/longdoc.ids")
@@ -1788,11 +1813,8 @@ fn run_to_idle(sc: &mut Scheduler, tokens: Vec<u32>, max_new: usize, points: Vec
 
 /// `--faults`: injected failures in the prefix cache and the prefix store,
 /// and what each one must leave behind (issue #45).
-fn run_faults(dir: &Path, vocab: usize) {
-    let text = |seed: usize, len: usize| -> Vec<u32> {
-        let span = vocab.saturating_sub(9).max(1);
-        (0..len).map(|i| (8 + (seed * 977 + i * 13 + i * i * 7) % span) as u32).collect()
-    };
+fn run_faults(dir: &Path, cfg: &ModelConfig) {
+    let text = |seed: usize, len: usize| synthetic_text(cfg, seed, len);
     let mut fails = 0usize;
     let mut fail = |msg: String| {
         println!("FAIL {msg}");
@@ -2027,8 +2049,15 @@ fn run_faults(dir: &Path, vocab: usize) {
     drop(sc);
 
     // ---- section 3: a spill that does not fit keeps the superseded entry --
-    let pcfg3 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 2 * BLOCK, ..PrefixConfig::default() };
     let eng3 = Engine::new(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS).expect("engine");
+    // The store holds exactly one short live end (its rows plus its snapshot),
+    // whatever that costs on this model: X1's spill is then skipped while T1
+    // is protected, and M1's spill of the long T2 does not fit at all.
+    let row_lo = eng3.store_row_bytes(short_len, 0).div_ceil(BLOCK);
+    let row_hi = eng3.store_row_bytes(short_len, short_len).div_ceil(BLOCK);
+    let snap3 = eng3.prefix_snapshot_bytes().div_ceil(BLOCK);
+    let short_bytes = (row_lo.max(row_hi) + snap3) * BLOCK;
+    let pcfg3 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: short_bytes, ..PrefixConfig::default() };
     let mut sc = Scheduler::new(eng3, 256, 256).expect("scheduler");
     if sc.engine().drafter_caps().max_k > 0 {
         sc.set_speculative(1);
@@ -2036,14 +2065,18 @@ fn run_faults(dir: &Path, vocab: usize) {
     sc.enable_prefix_cache(pcfg3).expect("prefix cache");
     sc.prefix_cache_mut().expect("a cache").set_record(true);
     let mut bad: Vec<String> = Vec::new();
-    // T1 -> slot 0; X1 is a miss that spills T1 into the two-block store
+    if row_lo != row_hi {
+        bad.push(format!("fixture: a {short_len}-token entry takes {row_lo}..{row_hi} store blocks: its head rows are not derivable"));
+    }
+    // T1 -> slot 0; X1 is a miss that spills T1 into the one-entry store
     if let Err(e) = run_to_idle(&mut sc, text(20, short_len), 1, Vec::new()) {
         bad.push(format!("T1: {e}"));
     }
     if let Err(e) = run_to_idle(&mut sc, text(21, short_len), 1, Vec::new()) {
         bad.push(format!("X1: {e}"));
     }
-    // T2 hits T1 in the store: slot 0 then holds T2 with `origin` = T1's entry
+    // T2 hits T1 in the store: slot 0 then holds T2 with `origin` = T1's entry,
+    // and the spill of X1 it owes is skipped rather than evicting T1
     let mut t2 = text(20, short_len);
     t2.extend(text(22, long_len - short_len));
     match run_to_idle(&mut sc, t2, 1, Vec::new()) {
@@ -2054,14 +2087,35 @@ fn run_faults(dir: &Path, vocab: usize) {
         let pc = sc.prefix_cache().expect("a cache");
         (pc.store_entries(), pc.store_stats().expect("a store"))
     };
-    if entries_before.len() != 1 || entries_before[0].1.len() != 1 || stats_before.evictions != 0 || stats_before.superseded != 0 {
+    let t1 = text(20, short_len);
+    let holds_t1 = entries_before.len() == 1
+        && entries_before.first().is_some_and(|(toks, pts)| *toks == t1 && pts.as_slice() == [(short_len, CachePoint::LiveEnd)]);
+    if !holds_t1
+        || stats_before.used_bytes != short_bytes as u64
+        || stats_before.evictions != 0
+        || stats_before.superseded != 0
+        || stats_before.skipped != 1
+    {
         bad.push(format!(
-            "precondition: {} entries, {:?} points, {} evictions, {} superseded",
+            "precondition: {} entries {:?}, {} of {short_bytes} bytes, {} evictions, {} superseded, {} skips (X1's)",
             entries_before.len(),
-            entries_before.first().map(|e| e.1.len()),
+            entries_before.first().map(|e| (e.0.len(), e.1.clone())),
+            stats_before.used_bytes,
             stats_before.evictions,
-            stats_before.superseded
+            stats_before.superseded,
+            stats_before.skipped
         ));
+    }
+    // M1's spill of T2 has to be the one that does not fit: measure the slot
+    // the way `spill` does (the tokens it holds), and as in section 1 take the
+    // larger of no head rows and all of them, which is never less than what
+    // the store charges
+    let live_len = sc.prefix_cache().expect("a cache").entry(0).map_or(0, |e| e.tokens.len());
+    let long_lo = sc.engine().store_row_bytes(live_len, 0).div_ceil(BLOCK);
+    let long_hi = sc.engine().store_row_bytes(live_len, live_len).div_ceil(BLOCK);
+    let long_bytes = (long_lo.max(long_hi) + sc.engine().prefix_snapshot_bytes().div_ceil(BLOCK)) * BLOCK;
+    if live_len > 0 && long_bytes <= short_bytes {
+        bad.push(format!("a long entry ({live_len} tokens, {long_lo}..{long_hi} row blocks) would fit: {long_bytes} of {short_bytes} bytes"));
     }
     // M1 is a miss that takes slot 0 and spills T2, which does not fit
     if let Err(e) = run_to_idle(&mut sc, text(23, short_len), 1, Vec::new()) {
@@ -2403,5 +2457,73 @@ fn run_faults(dir: &Path, vocab: usize) {
     } else {
         println!("prefixcheck: FAIL ({fails})");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_cfg(name: &str) -> ModelConfig {
+        let dir = format!("{}/../../tools/oracle/{name}", env!("CARGO_MANIFEST_DIR"));
+        ModelConfig::from_dir(Path::new(&dir)).expect("tracked tiny config")
+    }
+
+    /// The unfiltered stream `--faults` generated before #142.
+    fn unfiltered(vocab: usize, seed: usize, len: usize) -> Vec<u32> {
+        let span = vocab - 9;
+        (0..len).map(|i| (8 + (seed * 977 + i * 13 + i * i * 7) % span) as u32).collect()
+    }
+
+    fn placeholders(cfg: &ModelConfig, toks: &[u32]) -> Vec<usize> {
+        toks.iter()
+            .enumerate()
+            .filter(|(_, &t)| Some(t as u64) == cfg.image_token_id || Some(t as u64) == cfg.video_token_id || cfg.common.eos_token_ids.contains(&t))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn inkling_text_holds_no_placeholder() {
+        let cfg = tiny_cfg("tiny-inkling2");
+        let vocab = cfg.common.unpadded_vocab_size;
+        // seed 20 (section 3's T1) used to carry the image id at 29 and 58
+        assert_eq!(placeholders(&cfg, &unfiltered(vocab, 20, 64)), [29, 58]);
+        for len in [64usize, 746] {
+            let t = synthetic_text(&cfg, 20, len);
+            assert_eq!(t.len(), len);
+            assert!(placeholders(&cfg, &t).is_empty());
+            assert!(t.iter().all(|&t| (t as usize) < vocab));
+            // a shorter prompt is a prefix of a longer one
+            assert_eq!(synthetic_text(&cfg, 20, 64), t[..64]);
+        }
+    }
+
+    #[test]
+    fn seed_21_skips_its_first_candidate() {
+        let cfg = tiny_cfg("tiny-inkling2");
+        let first = unfiltered(cfg.common.unpadded_vocab_size, 21, 1)[0];
+        assert_eq!(Some(first as u64), cfg.image_token_id);
+        let t = synthetic_text(&cfg, 21, 64);
+        assert_eq!(t.len(), 64);
+        assert!(placeholders(&cfg, &t).is_empty());
+    }
+
+    #[test]
+    fn qwen_text_is_unchanged() {
+        // Qwen's special ids are all below 8, outside the generator's range
+        let cfg = tiny_cfg("tiny-model-mtp");
+        let vocab = cfg.common.unpadded_vocab_size;
+        for seed in 0..100 {
+            assert_eq!(synthetic_text(&cfg, seed, 4096), unfiltered(vocab, seed, 4096));
+        }
+    }
+
+    #[test]
+    fn unusable_configs_are_refused() {
+        assert!(synthetic_text_from(9, None, None, &[], 0, 4).is_err());
+        // one whole period of candidates is special: nothing this seed can use
+        assert!(synthetic_text_from(11, None, None, &[8, 9], 0, 4).is_err());
+        assert!(synthetic_text_from(11, None, None, &[8, 9], 0, 0).is_ok());
     }
 }

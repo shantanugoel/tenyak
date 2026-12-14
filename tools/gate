@@ -21,7 +21,8 @@ Stages
            not read): a missing one fails the stage and names the test that needs it, and
            a printed skip is rejected.
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck, both also with a
-           pooled KV cache, kvpoolcheck; forwardcheck on both the
+           pooled KV cache, prefixcheck --faults on tiny Qwen MTP and tiny Inkling,
+           kvpoolcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
            the bf16 ones on dequantised weights), kvqcheck (fp8 / nvfp4 KV rows
@@ -242,6 +243,7 @@ EXACT_HELD = {MODEL: False, FP8_MODEL: True}
 KEEP_HOLDER = {("correct", "exact"), ("correct", "fp8"), ("exact", "fp8")}
 REAL_STAGES = {"correct", "exact", "fp8", "inkling", "perf"}
 TINY_MODELS = ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp", "tools/oracle/tiny-model"]
+TINY_INKLING = "tools/oracle/tiny-inkling2"
 
 # with --lanes > 1 the tiny `fast` checks start longest first (seconds, measured);
 # the rest follow in report order
@@ -294,7 +296,7 @@ NEEDS = {
     "unit": sorted(FILE_TEST["unit"]),
     "fast": ["tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
              "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer", "refdata/prompts/prompt-16k.txt",
-             "tools/oracle/tiny-inkling2", "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors"],
+             TINY_INKLING, "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors"],
     "cpu": ["refdata/imgproc-work/ref", "refdata/jpeg", "refdata/video/ref", MODEL],
     "correct": [MODEL, DFLASH, "refdata/prompts/longdoc.ids", "refdata/prompts/prompt-16k.txt", "refdata/oracle/real-bf16", "refdata/oracle/real-mtp", "refdata/oracle/vision",
                 "refdata/oracle/vision-fp32", "refdata/mm/ref", "refdata/mm/video-ref", "refdata/test-image.png"],
@@ -1015,6 +1017,10 @@ class Gate:
               detail_re=r"^(\d+ hits checked against cold references)$")
         check("prefixcheck tiny faults", [f"{T}/prefixcheck", mtp, "--faults"],
               r"^prefixcheck: PASS$", detail_re=r"^(faults: .*)$")
+        # the same injected faults on tiny Inkling, whose placeholder tokens and
+        # store entry size differ from Qwen's (issue #142)
+        check("prefixcheck tiny Inkling faults", [f"{T}/prefixcheck", TINY_INKLING, "--faults"],
+              r"^faults: all 6 sections passed\nprefixcheck: PASS$", detail_re=r"^(faults: .*)$")
         check("storecheck slice fault", [f"{T}/storecheck", "--slice-fault"],
               r"^storecheck: PASS$", env={"TENYAK_HOLD": "0", "TENYAK_SLICED": "1"},
               detail_re=r"^(slice fault: .*)$")
@@ -1914,7 +1920,7 @@ class Gate:
         # A holder the gate did not start would turn its cold starts warm (and a
         # second 68 GiB does not fit).  A cpu-only run touches no GPU: no check.
         models = [MODEL, FP8_MODEL, INK_MODEL] if set(self.stages) & REAL_STAGES else []
-        models += TINY_MODELS if {"fast", "sanitize"} & set(self.stages) else []
+        models += TINY_MODELS + [TINY_INKLING] if {"fast", "sanitize"} & set(self.stages) else []
         for m in models:
             if pid := holder_pid(m):
                 print(f"gate: a weight holder (pid {pid}) is already running for {m} ({manifest_path(m)}); "
