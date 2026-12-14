@@ -330,8 +330,9 @@ were not re-run for that cut.
 Reference: the same build with bf16 KV. bf16 against the pre-change build
 (same chunk): argmax 6,144/6,144, KLD −4.5e-12. The default path did not move:
 `tools/sasscmp` finds the 21 other kernel objects identical, and all 73 bf16
-instantiations of the Inkling kernels in `tenyak_inkling2.o` compile to the same
-SASS as before. Plain bf16 4x equals `bench/ref/inkling_multi-4x` again.
+instantiations of the Inkling kernels in the single sm_121 Inkling object at the
+time compile to the same SASS as before. Plain bf16 4x equals
+`bench/ref/inkling_multi-4x` again.
 
 **Quality** (`nllcheck`, `refdata/prompts/essay.ids`, 6,144 positions, the last
 256 decoded one token at a time, chunk 2,048). The floor is bf16 KV at chunk

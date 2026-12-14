@@ -334,13 +334,14 @@ fn cache_dir(out_dir: &Path) -> PathBuf {
     out_dir.join("cache")
 }
 
-/// Misses start in this order: the long poles first (qsa, inkling2, the
-/// skinny shards), then the rest, biggest source first.
+/// Misses start in this order: the long poles first (qsa, the Inkling
+/// attention-residual unit, the skinny shards), then the rest, biggest source
+/// first.
 fn priority(src: &Path) -> (u8, std::cmp::Reverse<u64>) {
     let name = src.file_name().unwrap().to_string_lossy();
     let tier = if name == "tenyak_qsa.cu" {
         0
-    } else if name == "tenyak_inkling2.cu" || name.starts_with("tenyak_skinny_s") {
+    } else if name == "tenyak_inkling2_attnres.cu" || name.starts_with("tenyak_skinny_s") {
         1
     } else {
         2

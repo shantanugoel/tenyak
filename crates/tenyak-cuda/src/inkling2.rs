@@ -1,5 +1,5 @@
 //! Safe-ish FFI wrappers over the non-MMA Inkling-2-Mini kernels in
-//! `kernels/tenyak_inkling2.cu`.
+//! `kernels/tenyak_inkling2_{attnres,msggate,attn,head,misc}.cu`.
 //!
 //! All tensor arguments are raw device pointers in row-major layout unless noted;
 //! `seq_ids` and `positions` are device `int32` arrays of length `t`.
@@ -33,7 +33,7 @@ pub struct SconvDesc {
     pub snap_off_f32: u32,
     pub c: i32,
 }
-// the layout of `SconvDesc` in kernels/tenyak_inkling2.cu, which asserts the same
+// the layout of `SconvDesc` in kernels/tenyak_inkling2_misc.cu, which asserts the same
 const _: () = assert!(
     std::mem::size_of::<SconvDesc>() == 32
         && std::mem::offset_of!(SconvDesc, state_base) == 0
