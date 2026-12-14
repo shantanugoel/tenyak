@@ -255,7 +255,7 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve), `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix) and `tools/test_knob_policy.py` (the knob registry's projection: the preflight, the expiry refusal, redaction and the report) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
+| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve), `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix, and `tools/test_provenance.py`: the bench `--json` schema and its agreement with the printed metrics) and `tools/test_knob_policy.py` (the knob registry's projection: the preflight, the expiry refusal, redaction and the report) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
 | `fast` | tiny-model suite (`qsaselcheck` (the QSA selects against a CPU reference and the decode scorer against `k_qsa_score`, bit for bit), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV — and `prefixcheck --faults` on tiny Qwen MTP and tiny Inkling at default KV), `hccheck --small-coded` (the coded decode hyper-connection mixes against the raw kernels, bit for bit, T = 1..16, with a zero-trailer negative control that must fail; #71), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), `gpu_prefix_fingerprint` (the prefix-store fingerprint of the tiny Qwen4 and Inkling checkpoints, pinned byte for byte), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
 | `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 22 of them (with the coded-GEMM and coded-HC checks and Inkling's `inkattncheck` / `inkmoedcheck`), racecheck on 12 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present) |
@@ -583,6 +583,12 @@ TENYAK_SPEC_K=0 tools/gpu --exclusive ./target/release/multibench M --prompts be
 tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --cmp tmp/multi/plain
 ```
 
+`ctxbench`, `multibench` and `nllcheck` take `--json PATH`: the run's provenance (commit, dirty state, model fingerprint, resolved knobs, coding state, memory, clocks) plus the metrics it already prints, written next to unchanged stdout. The schema and its null rules live in `crates/tenyak-engine/src/provenance.rs`; `dirty` there covers the tracked build inputs only, unlike the gate's whole-tree flag. Read the file only after exit 0, use a fresh path per run, and compare steady passes. `kernel_id`, `numerics_epoch` and `lt_table_hash` stay null until #99 fills them. The gate still parses the text; `prefixbench`'s `--json` keeps its own array-of-arms format.
+
+```bash
+tools/gpu --exclusive ./target/release/ctxbench M --len 8192 --chunk 2048 --decode 256 --repeat 2 --json tmp/ctx.json
+```
+
 `--exclusive` also holds the host quiet window, so an A/B or ABBA sequence
 runs under **one** lease from first to last: put the whole sequence in one
 `tools/gpu --exclusive bash -c '...'` (or a script) rather than one lease per
@@ -638,7 +644,7 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `tools/gate`, `tools/gpu` | the merge gate and the GPU lease |
 | `tools/gate_models.py` | `bench/models.toml`: the gate's model manifest and the report's model × check matrix |
 | `tools/quiet`, `tools/quiet_lock.py` | the host quiet window: `tools/quiet` wraps one foreground host job, the module is what `tools/gpu` and the gate share |
-| `tools/test_quiet.py`, `tools/test_gate_models.py`, `tools/test_knob_policy.py` | the quiet window's, the model manifest's and the knob registry's tests (the gate's `unit` stage runs them) |
+| `tools/test_quiet.py`, `tools/test_gate_models.py`, `tools/test_knob_policy.py`, `tools/test_provenance.py` | the quiet window's, the model manifest's, the knob registry's and the bench JSON's tests (the gate's `unit` stage runs them) |
 | `tools/docrefs` | checks that every `*.rs` reference in the docs resolves to a tracked file (the gate's `unit` stage runs it) |
 | `tools/oracle/` | the HF correctness oracle and golden dumpers |
 | `tools/refbench/` | the llama.cpp reference harness |
@@ -647,6 +653,7 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 
 When you finish, report what you changed (paths), what you measured (numbers
 and method), what you did **not** verify and why, and anything that
-contradicts the docs (then fix the docs). A clean negative result is a
+contradicts the docs (then fix the docs). A perf claim carries its `--json`
+file. A clean negative result is a
 deliverable: say so plainly, and add a line to
 [`research/README.md`](research/README.md).
