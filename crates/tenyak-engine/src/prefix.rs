@@ -192,6 +192,30 @@ pub struct PrefixConfig {
     /// instead of at the end of the prompt (`--prefix-reply-every`; 0: off,
     /// the library's default; `tenyak-serve` passes [`REPLY_EVERY`]).
     pub reply_every: usize,
+    /// `--prefix-store-trust-build` (development only): restore disk entries
+    /// written by another kernel build or numerics epoch, and tag what this
+    /// process writes so no normal run ever restores it.
+    pub trust_build: bool,
+    /// `--prefix-store-prune`: delete this model's stale disk entries, under
+    /// the exclusive directory lock; refused while another tenyak process has
+    /// the directory open.  Off: stale entries are kept, outside the budget.
+    pub prune: bool,
+    /// A check control: open the disk tier as if this were another build.
+    #[doc(hidden)]
+    pub identity_tweak: Option<IdentityTweak>,
+}
+
+/// A check control that makes a disk tier open as if it were another build
+/// (`prefixcheck --faults`, issue #99).  Never set in production.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityTweak {
+    /// Another `NUMERICS_EPOCH`.
+    Epoch(u32),
+    /// Another `KERNEL_ID`.
+    Kernel([u8; 32]),
+    /// A reader whose cuBLASLt pick table is empty.
+    NoPicks,
 }
 
 impl Default for PrefixConfig {
@@ -207,6 +231,9 @@ impl Default for PrefixConfig {
             store_disk_bytes: 0,
             store_ttl_secs: DEFAULT_TTL_SECS,
             reply_every: 0,
+            trust_build: false,
+            prune: false,
+            identity_tweak: None,
         }
     }
 }
@@ -731,6 +758,11 @@ impl PrefixCache {
                 cfg.store_disk_bytes,
                 cfg.store_ttl_secs,
                 engine,
+                crate::prefixdisk::DiskOpts {
+                    trust_build: cfg.trust_build,
+                    prune: cfg.prune,
+                    tweak: cfg.identity_tweak,
+                },
             )?)
         } else {
             None
