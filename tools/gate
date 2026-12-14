@@ -25,7 +25,10 @@ Stages
            kvpoolcheck; forwardcheck on both the
            stacked and the per-expert tiny checkpoint), decodecheck with exactly
            its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
-           the bf16 ones on dequantised weights), kvqcheck (fp8 / nvfp4 KV rows
+           the bf16 ones on dequantised weights), the model-free kernel checks
+           ltcheck, moedcheck, qsatccheck and skinnyfp8 at the real shapes, and
+           ngramcheck (the host n-gram row ids against the oracle's goldens),
+           kvqcheck (fp8 / nvfp4 KV rows
            bit-exact, attention on them bitwise equal to bf16 on the dequantised
            cache), qsaselcheck (the QSA indexer's three selects, legacy / multi-block /
            tile-max, byte-identical to a host transcription of the legacy kernel's tie rule,
@@ -1325,6 +1328,18 @@ class Gate:
               r"^\d+ checks, all passed")
         check("moefp8check", [f"{T}/moefp8check", "--bench", "0"], r"moefp8check: PASS",
               detail_re=r"^moefp8check: PASS$")
+        # the five checks that used to run nowhere (#126): cuBLASLt's exactness at the small m,
+        # the fused small-T MoE, the tensor-core QSA prefill attention, the FP8 skinny GEMM (all
+        # at the real shapes, each with its own negative control) and the host n-gram row ids
+        check("ltcheck", [f"{T}/ltcheck"], r"^ltcheck: worst exact fraction .* -> PASS$",
+              detail_re=r"^(negative control .*)$")
+        check("moedcheck", [f"{T}/moedcheck", "--bench", "0"], r"^moedcheck: PASS$")
+        check("qsatccheck", [f"{T}/qsatccheck", "--bench", "0"], r"^qsatccheck: PASS$")
+        check("skinnyfp8", [f"{T}/skinnyfp8", "--bench", "1"], r"fp8 vs bf16-on-dequantised: 0 of \d+ outputs differ")
+        # ngramcheck prints `skip ... (missing)` and exits 0 when a golden is absent, and expect()
+        # has no forbid=: the row pins the exact count and rejects any skip line
+        check("ngramcheck", [f"{T}/ngramcheck", tiny, gold["bf16"]],
+              r"\A(?![\s\S]*^skip )[\s\S]*^23 checks, 0 failed$", detail_re=r"^(\d+ checks, 0 failed)$")
         # quantised KV (--kv-cache-dtype): the kernels against a host transcription and a bf16
         # cache of the dequantised values; the tiny suite's state plumbing under each format
         check("kvqcheck", [f"{T}/kvqcheck"], r"kvqcheck: PASS", detail_re=r"^(\d+ negative controls caught)$")
