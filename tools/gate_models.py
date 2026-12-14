@@ -166,6 +166,8 @@ def _validate(raw):
         key = f"drafters.{name}"
         _table(d, key)
         _known(d, key, _DRAFTER_KEYS)
+        if "env" not in d:
+            _err(f"{key}.env", "is required (a drafter with no engine overrides declares an empty table)")
         for field in ("env", "with_head", "fp8_drafter"):
             if field in d:
                 _table(d[field], f"{key}.{field}", "a table of string values")
@@ -252,9 +254,9 @@ def _model(mid, m, catalog):
     if out["prompt_source"] not in PROMPT_SOURCES:
         _err(f"{key}.prompt_source", f"must be one of {', '.join(PROMPT_SOURCES)}")
     for f, table in (("tiny", "tiny"), ("oracles", "oracles")):
-        if m[f] not in catalog[table]:
-            _err(f"{key}.{f}", f"{m[f]!r} has no [{table}.{m[f]}] table")
-        out[f] = m[f]
+        out[f] = _str(m[f], f"{key}.{f}")
+        if out[f] not in catalog[table]:
+            _err(f"{key}.{f}", f"{out[f]!r} has no [{table}.{out[f]}] table")
     stages = _strlist(m["stages"], f"{key}.stages")
     for s in stages:
         if s not in STAGES:
@@ -313,13 +315,16 @@ def _model(mid, m, catalog):
     if gib < 0:
         _err(f"{key}.holder.gib", f"must not be negative, not {gib}")
     tag = holder.get("tag", "")
+    if not isinstance(tag, str):
+        _err(f"{key}.holder.tag", f"must be a string, not {tag!r}")
     if gib and not tag:
         _err(f"{key}.holder.tag", "a checkpoint with a holder size needs a tag")
     if not gib and tag:
         _err(f"{key}.holder.tag", "a zero-size holder takes no tag")
-    if tag:
-        _str(tag, f"{key}.holder.tag")
-    out["holder"] = {"gib": gib, "tag": tag, "exact": _bool(holder.get("exact"), f"{key}.holder.exact")}
+    exact = _bool(holder.get("exact"), f"{key}.holder.exact")
+    if exact and not gib:
+        _err(f"{key}.holder.exact", "a checkpoint with no holder is never held, so it cannot record held exactness")
+    out["holder"] = {"gib": gib, "tag": tag, "exact": exact}
     if "variant_of" in m or "path_suffix" in m:
         if "variant_of" not in m or "path_suffix" not in m:
             _err(key, "variant_of and path_suffix go together")
@@ -346,10 +351,13 @@ def _cross(catalog):
     if not [dt for dt in models[p]["kv_dtypes"] if dt != "bf16"]:
         _err(f"models.{p}.kv_dtypes", "the primary checkpoint needs at least one quantised KV format "
              "(the tiny and real KV rows run over them)")
-    prefixes, tags, exact_stages = {}, {}, {}
+    prefixes, tags, exact_stages, paths = {}, {}, {}, {}
     for mid in order:
         m = models[mid]
         key = f"models.{mid}"
+        if m["path"] in paths:
+            _err(f"{key}.path", f"{m['path']!r} is already the path of {paths[m['path']]}")
+        paths[m["path"]] = mid
         if mid != p and not m["prefix"]:
             _err(f"{key}.prefix", "only the primary checkpoint may have an empty metric prefix")
         if m["quantized"] and not m["prefix"]:
@@ -392,6 +400,9 @@ def _preset(pid, p, catalog, ids):
     mid = _str(p["model"], f"{key}.model")
     if mid not in catalog["models"]:
         _err(f"{key}.model", f"{mid!r} has no [models.{mid}] table")
+    if mid != pid:
+        _err(f"{key}.model", f"a preset is named for its checkpoint (its speed metrics are looked up by ID): "
+             f"[presets.{pid}] must declare model = {pid!r}, not {mid!r}")
     m = catalog["models"][mid]
     slots = _int(p["slots"], f"{key}.slots")
     if slots != 4:

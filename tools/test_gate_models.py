@@ -573,6 +573,28 @@ class GateModelsTest(unittest.TestCase):
         def unknown_key(r):
             r["models"]["inkling"]["nope"] = 1
 
+        def shared_path(r):
+            r["models"]["inkling"]["path"] = "models/qwen4-35b-a3b"
+
+        def swap_preset_models(r):
+            a, b = r["presets"]["qwen_fp8"], r["presets"]["inkling"]
+            a["model"], b["model"] = b["model"], a["model"]
+
+        def no_drafter_env(r):
+            del r["drafters"]["mtp"]["env"]
+
+        def list_tiny(r):
+            r["models"]["inkling"]["tiny"] = ["qwen"]
+
+        def list_oracles(r):
+            r["models"]["inkling"]["oracles"] = ["inkling"]
+
+        def list_tag(r):
+            r["models"]["inkling"]["holder"]["tag"] = []
+
+        def held_without_holder(r):
+            r["models"]["inkling"]["holder"]["exact"] = True
+
         def bad_version(r):
             r["version"] = 2
 
@@ -593,6 +615,13 @@ class GateModelsTest(unittest.TestCase):
             ("no primary checkpoint", no_primary, "models"),
             ("two checkpoints with one metric prefix", duplicate_prefix, "is already used by qwen_fp8"),
             ("an unknown key", unknown_key, "models.inkling.nope"),
+            ("two checkpoints with one path", shared_path, "models.inkling.path"),
+            ("a preset that is not named for its checkpoint", swap_preset_models, "presets.qwen_fp8.model"),
+            ("a drafter without env", no_drafter_env, "drafters.mtp.env"),
+            ("a tiny reference that is not a string", list_tiny, "models.inkling.tiny"),
+            ("an oracles reference that is not a string", list_oracles, "models.inkling.oracles"),
+            ("a holder tag that is not a string", list_tag, "models.inkling.holder.tag"),
+            ("held exactness without a holder", held_without_holder, "models.inkling.holder.exact"),
             ("another manifest version", bad_version, "version"),
         ]
         for name, mutate, needle in cases:
