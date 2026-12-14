@@ -1,7 +1,7 @@
 {
   "commit": "96bff14af1135931ffebf76a86ec74c050ca2cb3",
   "dirty": false,
-  "recorded": "2026-12-15T03:48:21",
+  "recorded": "2026-12-15T05:07:35",
   "note": "BF16 unless prefixed fp8_ (models/qwen4-35b-a3b-fp8) or inkling_ (models/inkling-2-mini), DGX Spark, plain unless named; ms/s lower is better, tok/s higher. Written by `tools/gate --update-baseline` (a metric with its own commit: `--merge-baseline`).",
   "metrics": {
     "cold_first_s": {
@@ -46,22 +46,22 @@
       "tol_pct": 2.0
     },
     "fp8_mixed_itl_mean_ms": {
-      "value": 209.9,
+      "value": 210.0,
       "higher_is_better": false,
       "tol_pct": 3.0,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "fp8_mixed_itl_p99_ms": {
       "value": 390.1,
       "higher_is_better": false,
       "tol_pct": 3.0,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "fp8_mixed_ttft_long_ms": {
-      "value": 27153.0,
+      "value": 27160.7,
       "higher_is_better": false,
       "tol_pct": 3.0,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "fp8_multi_1x_dflash_tps": {
       "value": 72.24,
@@ -145,22 +145,22 @@
       "tol_pct": 2.0
     },
     "inkling_mixed_itl_mean_ms": {
-      "value": 295.1,
+      "value": 295.0,
       "higher_is_better": false,
       "tol_pct": 3.0,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "inkling_mixed_itl_p99_ms": {
-      "value": 600.7,
+      "value": 601.6,
       "higher_is_better": false,
       "tol_pct": 3.0,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "inkling_mixed_ttft_long_ms": {
-      "value": 35867.8,
+      "value": 35833.8,
       "higher_is_better": false,
       "tol_pct": 3.0,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "inkling_multi_1x_dspark_tps": {
       "value": 38.08,
@@ -198,22 +198,22 @@
       "tol_pct": 15.0
     },
     "mixed_itl_mean_ms": {
-      "value": 285.1,
+      "value": 284.7,
       "higher_is_better": false,
       "tol_pct": 3.0,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "mixed_itl_p99_ms": {
-      "value": 520.9,
+      "value": 541.4,
       "higher_is_better": false,
       "tol_pct": 5.5,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "mixed_ttft_long_ms": {
-      "value": 36544.3,
+      "value": 36488.8,
       "higher_is_better": false,
       "tol_pct": 3.0,
-      "commit": "6995f1329233946d1fa37ff9e64a81784be07e5f"
+      "commit": "93becb77e31fbca531478cad5a72a7e5fa79e759"
     },
     "multi_1x_dflash_tps": {
       "value": 51.51,
