@@ -15,6 +15,7 @@ pub mod pick;
 pub mod prefix;
 pub mod prefixdisk;
 pub mod prefixstore;
+pub mod provenance;
 pub mod golden;
 pub mod hc;
 pub mod imageproc;
