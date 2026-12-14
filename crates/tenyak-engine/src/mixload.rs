@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use crate::benchprompt::PromptLoader;
 use crate::benchstate::{self, BenchState};
 use crate::memguard::MinAvail;
+use crate::provenance::{self, Run};
 use crate::scheduler::{KvCounts, Scheduler, StepReport, SPEC_MAX_K, SPEC_MAX_ROWS};
 use crate::{Engine, GraphStats};
 
@@ -399,9 +400,39 @@ fn drafter(sched: &Scheduler) -> String {
     }
 }
 
+fn itl_json(s: Option<&Summary>) -> serde_json::Value {
+    match s {
+        Some(s) => serde_json::json!({
+            "n": s.n,
+            "p50_ms": provenance::num(s.p50),
+            "p95_ms": provenance::num(s.p95),
+            "p99_ms": provenance::num(s.p99),
+            "mean_ms": provenance::num(s.mean),
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn opt_num(v: Option<f64>) -> serde_json::Value {
+    v.map_or(serde_json::Value::Null, provenance::num)
+}
+
+/// Write `--json PATH` (#93): the engine must still be alive, and the call comes after
+/// every check, so the file records the run as it finished.
+fn finish_run(run: Option<Run>, sched: &Scheduler, metrics: serde_json::Value) {
+    if let Some(run) = run {
+        let last = BenchState::read(sched.engine());
+        run.finish(sched.engine(), &last, metrics);
+    }
+}
+
+fn memguard_gib(b: u64) -> f64 {
+    crate::memguard::gib(b)
+}
+
 fn print_min_avail(tag: &str, min: Option<(u64, usize)>) {
     match min {
-        Some((b, n)) => println!("{tag} min avail: {:.2} GiB (n={n} samples)", crate::memguard::gib(b)),
+        Some((b, n)) => println!("{tag} min avail: {:.2} GiB (n={n} samples)", memguard_gib(b)),
         None => println!("{tag} min avail: n/a"),
     }
 }
@@ -426,8 +457,9 @@ pub struct MixedArgs {
 }
 
 /// Run the mixed workload.  Returns the process exit status: 0, or 1 when a
-/// hard check failed (its verdict is the last printed line).
-pub fn run_mixed(dir: &Path, a: &MixedArgs) -> i32 {
+/// hard check failed (its verdict is the last printed line).  `run` is #93's
+/// `--json` capture, finished with the mixed metrics.
+pub fn run_mixed(dir: &Path, a: &MixedArgs, run: Option<Run>) -> i32 {
     let loader = PromptLoader::new(dir).expect("prompt loader");
     let agents: Vec<(String, Vec<u32>)> = a.prompts.iter().map(|f| (f.clone(), loader.must(f))).collect();
     let long_src = loader.must(&a.long);
@@ -696,6 +728,31 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs) -> i32 {
     );
     print_min_avail("mixed", min_avail);
 
+    finish_run(
+        run,
+        &sched,
+        serde_json::json!({
+            "mixed": {
+                "agents": n,
+                "decode": a.decode,
+                "long_len": a.long_len,
+                "long_after": a.long_after,
+                "long_decode": a.long_decode,
+                "repeat": a.repeat,
+                "budget": a.budget,
+                "prefill_chunk": a.prefill_chunk,
+                "overlap": itl_json(summary(&overlap_pool).as_ref()),
+                "alone": itl_json(summary(&alone_itls).as_ref()),
+                "whole": itl_json(summary(&whole_pool).as_ref()),
+                "agents_ttft_ms": itl_json(summary(&agent_ttfts).as_ref()),
+                "long_ttft_ms": opt_num(percentile(&long_ttfts, 0.5)),
+                "queue_max_ms": opt_num(queues.iter().cloned().reduce(f64::max)),
+                "min_avail_gib": min_avail.map_or(serde_json::Value::Null, |(b, _)| provenance::num(memguard_gib(b))),
+                "verdict": if fails.is_empty() { "identical" } else { "failed" },
+            }
+        }),
+    );
+
     if fails.is_empty() {
         let mut seen = Vec::new();
         for n in &notes {
@@ -793,7 +850,7 @@ fn replay(sched: &mut Scheduler, turns: &[Turn], jobs: &[Job]) -> Vec<(usize, St
 }
 
 /// Run the trace replay.  Exit status 0, or 1 when the trace file does not parse.
-pub fn run_trace(dir: &Path, a: &TraceArgs) -> i32 {
+pub fn run_trace(dir: &Path, a: &TraceArgs, run: Option<Run>) -> i32 {
     let text = std::fs::read_to_string(&a.file).unwrap_or_else(|e| panic!("{}: {e}", a.file));
     let turns = match parse_trace(&text) {
         Ok(t) => t,
@@ -891,7 +948,26 @@ pub fn run_trace(dir: &Path, a: &TraceArgs) -> i32 {
     println!("trace pooled ttft: {}", pct3(&ttfts));
     println!("trace pooled itl: {}", pct3(&itls));
     println!("trace pooled queue: {}", pct3(&queues));
-    print_min_avail("trace", sampler.stop());
+    let min_avail = sampler.stop();
+    print_min_avail("trace", min_avail);
+    finish_run(
+        run,
+        &sched,
+        serde_json::json!({
+            "trace": {
+                "turns": turns.len(),
+                "agents": n_agents,
+                "slots": slots,
+                "repeat": a.repeat,
+                "budget": a.budget,
+                "prefill_chunk": a.prefill_chunk,
+                "ttft_ms": itl_json(summary(&ttfts).as_ref()),
+                "itl_ms": itl_json(summary(&itls).as_ref()),
+                "queue_ms": itl_json(summary(&queues).as_ref()),
+                "min_avail_gib": min_avail.map_or(serde_json::Value::Null, |(b, _)| provenance::num(memguard_gib(b))),
+            }
+        }),
+    );
     0
 }
 
@@ -911,8 +987,9 @@ fn refuse(what: &str) -> ! {
 }
 
 /// `--mixed` / `--trace`: parse the mode's arguments, refuse what it cannot
-/// take, and run it.  Returns the process exit status.
-pub fn main(dir: &Path, args: &[String]) -> i32 {
+/// take, and run it.  Returns the process exit status.  `run` is #93's `--json`
+/// capture.
+pub fn main(dir: &Path, args: &[String], run: Option<Run>) -> i32 {
     let mixed = args.iter().any(|a| a == "--mixed");
     let trace = opt(args, "--trace");
     if mixed && trace.is_some() {
@@ -945,6 +1022,7 @@ pub fn main(dir: &Path, args: &[String]) -> i32 {
                 max_len,
                 kv_cache_gb,
             },
+            run,
         );
     }
     let Some(prompts) = opt(args, "--prompts") else {
@@ -979,6 +1057,7 @@ pub fn main(dir: &Path, args: &[String]) -> i32 {
             max_len,
             kv_cache_gb,
         },
+        run,
     )
 }
 

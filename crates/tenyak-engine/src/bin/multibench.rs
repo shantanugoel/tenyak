@@ -219,6 +219,12 @@ fn main() {
     for d in [save_arg.as_deref(), cmp_arg.as_deref()].into_iter().flatten() {
         others.push(PathArg::Dir(d));
     }
+    // the latency modes' own inputs (#105): a `--json` path must not collide with them either
+    let long_arg = arg(&args, "--long");
+    let trace_arg = arg(&args, "--trace");
+    for f in [long_arg.as_deref(), trace_arg.as_deref()].into_iter().flatten() {
+        others.push(PathArg::File(f));
+    }
     let run = match provenance::parse_json_arg(&args, &others) {
         Ok(Some(path)) => Some(Run::start("multibench", path)),
         Ok(None) => None,
@@ -229,7 +235,7 @@ fn main() {
     let dir = Path::new(&args[1]);
     // the latency modes (#105) own their arguments and refuse the ones above
     if args.iter().any(|a| a == "--mixed" || a == "--trace") {
-        std::process::exit(tenyak_engine::mixload::main(dir, &args[2..]));
+        std::process::exit(tenyak_engine::mixload::main(dir, &args[2..], run));
     }
     // prompts in this model's ids: saved Qwen4 `.ids` as they are for Qwen4,
     // their `.json` / `.txt` source re-tokenized for any other model (#53)

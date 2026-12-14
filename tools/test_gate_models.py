@@ -992,17 +992,13 @@ class GateModelsTest(unittest.TestCase):
         "mixed: agents identical to the agents-only run (3 streams, 512/512/512 tokens)\n")
 
     def _gate(self, mod, stages=("perf",)):
-        """A Gate for this test, built on a **private root** (#168): its run directory and
-        the knob policy it reads both stay inside this test's own tree, so nothing here can
-        touch -- or later delete -- an outer gate's run directory.  The module is a fresh
-        one per call, so pointing its ROOT at the disposable tree is safe."""
+        """A Gate for this test on the suite's private root (#168): `make_gate` puts ROOT,
+        the run directory and the knob policy inside this test's own tree, and nothing
+        outside it is ever removed."""
         args = types.SimpleNamespace(stages=list(stages), update_baseline=False, merge_baseline=False,
                                      allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
                                      baseline_file=None, allow_env=False)
-        mod.ROOT = self.base
-        os.makedirs(os.path.join(self.base, "tools"), exist_ok=True)
-        shutil.copy2(os.path.join(REAL_ROOT, mod.KNOB_POLICY), os.path.join(self.base, mod.KNOB_POLICY))
-        g = mod.Gate(args)
+        g = self.make_gate(mod, args)
         g.dir = os.path.join(self.base, "run")
         os.makedirs(os.path.join(g.dir, "logs"), exist_ok=True)
         g.stages, g.stage_at, g.cur_stage = list(stages), 0, stages[-1]
