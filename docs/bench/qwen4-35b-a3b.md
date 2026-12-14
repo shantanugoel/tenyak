@@ -97,11 +97,13 @@ that says how far from the hardware the step is the second.
 after the coded weights and is 23.567.) BF16 checkpoint, same method: 8k 28.22 ms (raw floor 28.49, bytes-read
 floor 24.84, **1.14×**) and 128k 29.10 ms (28.82, 25.17, **1.16×**). Same coded copy, 3,550 → 2,694 MB.
 
-**#71, the coded hyper-connection weights** (this branch; the table above is at `dad706b` until it is re-traced).
-The HC down / up matrices are read from the coded copy by the decode-sized kernels at every T ≤ 16, which takes
-158 MB/token off the bytes-read floor: **20.56 → 19.89 ms at 8k, 20.89 → 20.22 ms at 128k, 21.96 → 21.29 ms at
-512k** (`floor.py --coded-log`). End to end, A/B against `dad706b` (`ctxbench --slots 1 --len L --chunk L
---decode 256 --repeat 2`, pass 2, `tools/gpu --exclusive`, one holder, 12 interleaved runs on a quiet box):
+**#71, the coded hyper-connection weights** (the table above is still the pre-#71 `3b3d3a1` trace, not re-traced;
+`dad706b`, the A/B base below, carries the same Qwen4 decode kernels). The HC down / up matrices are read from the
+coded copy by the decode-sized kernels at every T ≤ 16, which takes 158 MB/token off the bytes-read floor:
+**20.56 → 19.89 ms at 8k, 20.89 → 20.22 ms at 128k, 21.96 → 21.29 ms at 512k** (`floor.py --coded-log`).
+End to end, A/B against `dad706b` (`ctxbench --slots 1 --len L --chunk L --decode 256 --repeat 2`, pass 2,
+`tools/gpu --exclusive`, 12 interleaved runs on a quiet box, one holder for the two 8k pairs and none for 128k,
+which loads the checkpoint itself):
 FP8 8k **23.588 → 22.605** ms/token (Δ 0.983, A/A spread 0.084), FP8 128k **24.265 → 23.335** (Δ 0.930, A/A
 0.079) and BF16 8k **27.654 → 26.672** (Δ 0.981, A/A 0.068): every pair is ≥ 0.4 ms and more than 2× its own
 A/A spread, and the outputs are bit-identical. BF16 4-stream DFlash2 is neutral (85.03 → 85.47 tok/s).
@@ -166,8 +168,8 @@ FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap P
   0.19 → 0.52 → **1.69**, select 0.25 → 0.45 → 0.47 (it was 4.98 ms at 512k before G4's multi-block select),
   attention 0.83 → 0.87. The pool + scoring cells are re-measured with #130, where the decode scorer
   `k_qsa_score_dec` replaces `k_qsa_score` (2.33 → 1.69 ms at 512k and 0.72 → 0.52 at 128k on the same base,
-  `tools/prof/decbreak`, 32 steps, PDL on; the 8k cell, 0.19, is the branch's own run); every other row is
-  still `3b3d3a1`.
+  `tools/prof/decbreak`, 32 steps, PDL on; the 8k cell, 0.19, is the branch's own run); every other row,
+  besides #71's 8k hyper-connection cell, is still `3b3d3a1`.
 - **`lm_head`** streams its coded 771 MB in 3.06 ms (252 GB/s): the head is as fast as the box reads.
 - **Routed MoE + shared expert** is 6.6–6.9 ms with PDL on for 1,259 MB (1.01 GB routed FP8 + 0.25 GB bf16
   shared), 5.36 ms of bytes. The kernels themselves are near the floor: with `TENYAK_PDL=0` `k_moed_up` takes 96 µs
@@ -306,21 +308,16 @@ three streaming slots kept decoding through the long prefill, a short chat corre
 run that the watchdog stopped while the weights were still warming): 18.3 planned against 9.73, 13.1 against 5.08, 17.7
 against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailable` takes.
 
-**#71's hyper-connection copy adds about 0.66 GiB to these plans** (every run above used the DFlash2 drafter, so
-there is no MTP head), and the engine drops it first and alone when the plan headroom with it would fall under
-16.7 GiB (the 8 GiB floor plus that 8.0–8.7 GiB gap), with the dense copy untouched: the four recommended rows sit
-at 17.7–31.1 and keep it, the 3.9-headroom rows lose it. The 1 GiB of slack the engine allows for what still falls
-after the pack starts stands: the largest warm → min drop measured with the coded copy resident is 0.43 GiB
-(FP8 bf16 704k).
-
-**Re-run with #71's coded hyper-connection weights.** The four recommended rows were re-measured at their maxima
-with the same server flags, but with short warm-up requests instead of the long real-text prompt of the method above
+**Re-run with #71's coded hyper-connection weights.** `memplan` keeps the 0.66 GiB slab on all four recommended
+rows — 17.7 / 30.5 / 18.8 / 17.1 GiB of plan headroom, each above the 16.7 GiB plan threshold stated above — while
+the engine at runtime holds it to 9 GiB of live `MemAvailable` (the 8 GiB floor plus 1 GiB of `HC_DRIFT`, against a
+largest measured warm → min drop of 0.43 GiB, FP8 bf16 704k). The four rows were re-measured at their maxima with
+the same server flags, but with short warm-up requests instead of the long real-text prompt of the method above
 (one exclusive lease per row, nothing else resident), so the minima are not a like-for-like replacement for the
-table: **9.30 / 21.87 / 9.82 / 8.78 GiB** (FP8 bf16 704k / FP8 fp8 1M / BF16 bf16 320k / BF16 fp8 640k), against
-`memplan`'s 17.7 / 30.5 / 18.8 / 17.1 GiB of plan headroom for the same rows. All four stay above the 8 GiB floor;
-on the thinnest (BF16 fp8 640k) the engine dropped the hyper-connection part through its own two-stage check and kept
-the dense copy. The minima are 0.4–1.3 GiB below the rows above, of which 0.66 GiB is the HC slab and the rest is
-this harness's extra warm-up requests.
+table: **9.30 / 21.87 / 9.82 / 8.78 GiB** (FP8 bf16 704k / FP8 fp8 1M / BF16 bf16 320k / BF16 fp8 640k), all above
+the 8 GiB floor; on the thinnest (BF16 fp8 640k) the runtime check dropped the hyper-connection part and only that,
+keeping the dense copy. The minima are 0.4–1.3 GiB below the table's rows, of which 0.66 GiB is the HC slab on the
+three rows that kept it and the rest is this harness's extra warm-up requests.
 
 `memplan` plans Qwen4 arithmetically and touches no GPU (no allocation, no CUDA context, no `tenyak-hold` import), so it is
 safe next to a server or a holder. `tenyak-serve` (`Engine`) checks the same plan before it allocates anything or starts
