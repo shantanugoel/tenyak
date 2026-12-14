@@ -100,6 +100,9 @@ use std::os::raw::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use tenyak_cuda::bufspec::{
+    check_drift, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+};
 use tenyak_cuda::{
     bf16_to_f32, f32_to_bf16, ops, vision as vk, DeviceBuf, Lt, Stream, MEMCPY_DEVICE_TO_DEVICE,
 };
@@ -504,47 +507,121 @@ struct VisionWorkspace {
     mout: DeviceBuf,
 }
 
-fn buf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
-    DeviceBuf::new(bytes.max(256)).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))
+/// Every vision buffer is at least this long (the kernels address whole
+/// 256-byte units).
+const FLOOR: usize = 256;
+
+/// Allocate the next device row, keeping the owner's error context.
+fn alloc(cur: &mut BufCursor<'_>, name: &'static str, what: &str) -> Result<DeviceBuf, String> {
+    cur.alloc_device(name, None).map_err(|e| match e {
+        BufAllocError::Cuda { row, code } => {
+            format!("alloc {what} ({} bytes): {code}", row.spec.bytes)
+        }
+        other => other.to_string(),
+    })
 }
 
 impl VisionWorkspace {
-    fn new(cfg: &TowerConfig, max_patches: usize) -> Result<Self, String> {
+    /// The rows [`Self::new`] allocates, in allocation order: `pixel` through
+    /// `mout`, every one device memory with the 256-byte floor.  `cos` / `sin`
+    /// are sized once for `max_patches`; `cu` starts at 4096 bytes and grows
+    /// ([`grow_cu`]) when an image set needs more segment boundaries.
+    fn specs(cfg: &TowerConfig, max_patches: usize) -> Vec<BufRow> {
         let p = max_patches.max(1);
         let h = cfg.hidden_size;
         let bf = |rows: usize, cols: usize| rows * cols * 2;
-        Ok(Self {
-            pixel: buf(bf(p, cfg.patch_elems()), "vision pixel")?,
-            hidden: buf(bf(p, h), "vision hidden")?,
-            normed: buf(bf(p, h), "vision normed")?,
-            pos: buf(bf(p, h), "vision pos")?,
-            qkv: buf(bf(p, 3 * h), "vision qkv")?,
-            qk: buf(bf(p, 2 * h), "vision qk")?,
-            attn: buf(bf(p, h), "vision attn")?,
-            proj: buf(bf(p, h), "vision proj")?,
-            fc1: buf(bf(p, cfg.intermediate_size), "vision fc1")?,
-            mlp: buf(bf(p, h), "vision mlp")?,
-            cos: buf(p * cfg.head_dim * 4, "vision cos")?,
-            sin: buf(p * cfg.head_dim * 4, "vision sin")?,
-            idx: buf(p * 4 * 4, "vision idx")?,
-            iw: buf(p * 4 * 4, "vision iw")?,
-            cu: buf(1024 * 4, "vision cu")?,
-            mfc1: buf(
-                bf(
-                    p.div_ceil(cfg.spatial_merge_size.max(1) * cfg.spatial_merge_size.max(1)).max(1),
-                    h * cfg.spatial_merge_size * cfg.spatial_merge_size,
-                ),
-                "vision mfc1",
-            )?,
-            mout: buf(
-                bf(
-                    p.div_ceil(cfg.spatial_merge_size.max(1) * cfg.spatial_merge_size.max(1)).max(1),
-                    cfg.out_hidden_size,
-                ),
-                "vision mout",
-            )?,
-        })
+        let merged = p.div_ceil(cfg.spatial_merge_size.max(1) * cfg.spatial_merge_size.max(1)).max(1);
+        let f = |bytes: usize| bytes.max(FLOOR);
+        vec![
+            BufRow::device("pixel", f(bf(p, cfg.patch_elems()))),
+            BufRow::device("hidden", f(bf(p, h))),
+            BufRow::device("normed", f(bf(p, h))),
+            BufRow::device("pos", f(bf(p, h))),
+            BufRow::device("qkv", f(bf(p, 3 * h))),
+            BufRow::device("qk", f(bf(p, 2 * h))),
+            BufRow::device("attn", f(bf(p, h))),
+            BufRow::device("proj", f(bf(p, h))),
+            BufRow::device("fc1", f(bf(p, cfg.intermediate_size))),
+            BufRow::device("mlp", f(bf(p, h))),
+            BufRow::device("cos", f(p * cfg.head_dim * 4)),
+            BufRow::device("sin", f(p * cfg.head_dim * 4)),
+            BufRow::device("idx", f(p * 4 * 4)),
+            BufRow::device("iw", f(p * 4 * 4)),
+            BufRow::device("cu", f(1024 * 4)),
+            BufRow::device(
+                "mfc1",
+                f(bf(merged, h * cfg.spatial_merge_size * cfg.spatial_merge_size)),
+            ),
+            BufRow::device("mout", f(bf(merged, cfg.out_hidden_size))),
+        ]
     }
+
+    /// The live buffers in the order [`Self::specs`] asks for them.
+    fn buffers(&self) -> Vec<(&'static str, &DeviceBuf)> {
+        vec![
+            ("pixel", &self.pixel),
+            ("hidden", &self.hidden),
+            ("normed", &self.normed),
+            ("pos", &self.pos),
+            ("qkv", &self.qkv),
+            ("qk", &self.qk),
+            ("attn", &self.attn),
+            ("proj", &self.proj),
+            ("fc1", &self.fc1),
+            ("mlp", &self.mlp),
+            ("cos", &self.cos),
+            ("sin", &self.sin),
+            ("idx", &self.idx),
+            ("iw", &self.iw),
+            ("cu", &self.cu),
+            ("mfc1", &self.mfc1),
+            ("mout", &self.mout),
+        ]
+    }
+
+    fn new(cfg: &TowerConfig, max_patches: usize) -> Result<Self, String> {
+        let table = BufTable::from_rows("vision workspace", Self::specs(cfg, max_patches));
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let ws = Self {
+            pixel: alloc(&mut cur, "pixel", "vision pixel")?,
+            hidden: alloc(&mut cur, "hidden", "vision hidden")?,
+            normed: alloc(&mut cur, "normed", "vision normed")?,
+            pos: alloc(&mut cur, "pos", "vision pos")?,
+            qkv: alloc(&mut cur, "qkv", "vision qkv")?,
+            qk: alloc(&mut cur, "qk", "vision qk")?,
+            attn: alloc(&mut cur, "attn", "vision attn")?,
+            proj: alloc(&mut cur, "proj", "vision proj")?,
+            fc1: alloc(&mut cur, "fc1", "vision fc1")?,
+            mlp: alloc(&mut cur, "mlp", "vision mlp")?,
+            cos: alloc(&mut cur, "cos", "vision cos")?,
+            sin: alloc(&mut cur, "sin", "vision sin")?,
+            idx: alloc(&mut cur, "idx", "vision idx")?,
+            iw: alloc(&mut cur, "iw", "vision iw")?,
+            cu: alloc(&mut cur, "cu", "vision cu")?,
+            mfc1: alloc(&mut cur, "mfc1", "vision mfc1")?,
+            mout: alloc(&mut cur, "mout", "vision mout")?,
+        };
+        cur.finish().map_err(|e| e.to_string())?;
+        let observed: Vec<BufObservation> = table
+            .rows()
+            .iter()
+            .zip(ws.buffers())
+            .map(|(_row, (name, buf))| {
+                BufObservation::root(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr())
+            })
+            .collect();
+        check_drift("vision workspace", table.rows(), &observed).map_err(|e| e.to_string())?;
+        Ok(ws)
+    }
+}
+
+/// The one row a grown `cu` is allocated from.
+fn grow_cu(bytes: usize) -> Result<DeviceBuf, String> {
+    let table = BufTable::from_rows("vision cu", [BufRow::device("cu", bytes.max(FLOOR))]);
+    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+    let buf = alloc(&mut cur, "cu", "vision cu")?;
+    cur.finish().map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 // --------------------------------------------------------------- output
@@ -948,7 +1025,7 @@ impl VisionTower {
         self.ws.iw.copy_from_host(&geo.interp_w).map_err(|e| format!("iw H2D: {e}"))?;
         let cu_bytes = geo.cu_seqlens.len() * 4;
         if cu_bytes > self.ws.cu.bytes() {
-            self.ws.cu = buf(cu_bytes, "vision cu")?;
+            self.ws.cu = grow_cu(cu_bytes)?;
         }
         self.ws.cu.copy_from_host(&geo.cu_seqlens).map_err(|e| format!("cu H2D: {e}"))?;
         let (cos, sin) = rope_tables(&self.cfg, &geo.positions);
@@ -1325,5 +1402,89 @@ impl VisionTower {
         self.gpu_us = t_gpu.elapsed().as_micros();
 
         Ok((m, geo.merged_per_image))
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the vision workspace's request table against the arithmetic
+    //! written out again here.
+    use super::*;
+
+    fn cfg() -> TowerConfig {
+        TowerConfig {
+            depth: 2,
+            hidden_size: 144,
+            intermediate_size: 288,
+            num_heads: 2,
+            head_dim: 72,
+            patch_size: 14,
+            spatial_merge_size: 2,
+            temporal_patch_size: 2,
+            out_hidden_size: 96,
+            in_channels: 3,
+            num_grid_per_side: 4,
+            num_position_embeddings: 16,
+            rope_theta: 10_000.0,
+            hidden_act: "gelu_pytorch_tanh".to_string(),
+            norm_eps: 1e-6,
+        }
+    }
+
+    /// 17 device roots in allocation order, each with the 256-byte floor,
+    /// summing to the arithmetic of the field list.
+    #[test]
+    fn bufspec_vision_workspace_table() {
+        let c = cfg();
+        for p in [0usize, 1, 3, 4, 16, 17, 1024] {
+            let ctx = format!("p={p}");
+            let rows = VisionWorkspace::specs(&c, p);
+            let table = BufTable::from_rows("vision workspace", rows.clone());
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(rows.len(), 17, "{ctx}");
+            assert!(
+                rows.iter().all(|r| r.backing == BufBacking::Device && !r.is_alias() && r.index.is_none()),
+                "{ctx}"
+            );
+            let pp = p.max(1);
+            let h = c.hidden_size;
+            let merged = pp.div_ceil(2 * 2).max(1);
+            let want = [
+                pp * c.patch_elems() * 2,
+                pp * h * 2,
+                pp * h * 2,
+                pp * h * 2,
+                pp * 3 * h * 2,
+                pp * 2 * h * 2,
+                pp * h * 2,
+                pp * h * 2,
+                pp * c.intermediate_size * 2,
+                pp * h * 2,
+                pp * c.head_dim * 4,
+                pp * c.head_dim * 4,
+                pp * 16,
+                pp * 16,
+                4096,
+                merged * (h * 2 * 2) * 2,
+                merged * c.out_hidden_size * 2,
+            ];
+            for (row, w) in rows.iter().zip(want) {
+                assert_eq!(row.spec.bytes, w.max(256), "{ctx}: {}", row.spec.name);
+            }
+            let sum: usize = want.iter().map(|&b| b.max(256)).sum();
+            assert_eq!(table.total(BufBacking::Device).unwrap(), sum, "{ctx}");
+            assert_eq!(table.committed().unwrap(), sum, "{ctx}");
+            for backing in [BufBacking::Pinned, BufBacking::Reserve, BufBacking::Map, BufBacking::External] {
+                assert_eq!(table.total(backing).unwrap(), 0, "{ctx}: {backing:?}");
+            }
+        }
+    }
+
+    /// The grown `cu` is its own one-row request.
+    #[test]
+    fn bufspec_vision_cu_row() {
+        let table = BufTable::from_rows("vision cu", [BufRow::device("cu", 8192)]);
+        table.validate().unwrap();
+        assert_eq!(table.total(BufBacking::Device).unwrap(), 8192);
     }
 }

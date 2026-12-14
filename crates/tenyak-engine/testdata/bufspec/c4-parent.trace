@@ -1,0 +1,1772 @@
+CASE workspace t=1 rows=1 threads=1
+BUF workspace t=1 rows=1 0 0 16384 - 0
+BUF workspace t=1 rows=1 0 0 16384 - 1
+BUF workspace t=1 rows=1 0 0 16384 - 0
+BUF workspace t=1 rows=1 0 0 16384 - 0
+BUF workspace t=1 rows=1 0 0 16384 - 0
+BUF workspace t=1 rows=1 0 0 512 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 8 - 0
+BUF workspace t=1 rows=1 0 0 16 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 16384 - 0
+BUF workspace t=1 rows=1 0 0 8192 - 0
+BUF workspace t=1 rows=1 0 0 64 - 0
+BUF workspace t=1 rows=1 0 0 64 - 0
+BUF workspace t=1 rows=1 0 0 8192 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 8192 - 0
+BUF workspace t=1 rows=1 0 0 16384 - 0
+BUF workspace t=1 rows=1 0 0 1024 - 0
+BUF workspace t=1 rows=1 0 0 1024 - 0
+BUF workspace t=1 rows=1 0 0 8192 - 0
+BUF workspace t=1 rows=1 0 0 1280 - 0
+BUF workspace t=1 rows=1 0 0 8204 - 0
+BUF workspace t=1 rows=1 0 0 512 - 0
+BUF workspace t=1 rows=1 0 0 32 - 0
+BUF workspace t=1 rows=1 0 0 16 - 0
+BUF workspace t=1 rows=1 0 0 32 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 1024 - 0
+BUF workspace t=1 rows=1 0 0 1024 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 2 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 16384 - 0
+BUF workspace t=1 rows=1 0 0 16384 - 0
+BUF workspace t=1 rows=1 0 0 4 - 0
+BUF workspace t=1 rows=1 0 0 4 - 0
+BUF workspace t=1 rows=1 0 0 4 - 0
+BUF workspace t=1 rows=1 0 0 4 - 0
+BUF workspace t=1 rows=1 0 0 4 - 0
+BUF workspace t=1 rows=1 0 0 4 - 0
+BUF workspace t=1 rows=1 0 0 496640 - 0
+BUF workspace t=1 rows=1 0 0 4096 - 0
+BUF workspace t=1 rows=1 0 0 4 - 0
+CASE workspace t=17 rows=5 threads=1
+BUF workspace t=17 rows=5 0 0 278528 - 0
+BUF workspace t=17 rows=5 0 0 278528 - 1
+BUF workspace t=17 rows=5 0 0 278528 - 0
+BUF workspace t=17 rows=5 0 0 278528 - 0
+BUF workspace t=17 rows=5 0 0 278528 - 0
+BUF workspace t=17 rows=5 0 0 8704 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 136 - 0
+BUF workspace t=17 rows=5 0 0 272 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 278528 - 0
+BUF workspace t=17 rows=5 0 0 139264 - 0
+BUF workspace t=17 rows=5 0 0 1088 - 0
+BUF workspace t=17 rows=5 0 0 1088 - 0
+BUF workspace t=17 rows=5 0 0 139264 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 139264 - 0
+BUF workspace t=17 rows=5 0 0 278528 - 0
+BUF workspace t=17 rows=5 0 0 17408 - 0
+BUF workspace t=17 rows=5 0 0 17408 - 0
+BUF workspace t=17 rows=5 0 0 139264 - 0
+BUF workspace t=17 rows=5 0 0 21760 - 0
+BUF workspace t=17 rows=5 0 0 139468 - 0
+BUF workspace t=17 rows=5 0 0 8704 - 0
+BUF workspace t=17 rows=5 0 0 544 - 0
+BUF workspace t=17 rows=5 0 0 272 - 0
+BUF workspace t=17 rows=5 0 0 544 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 17408 - 0
+BUF workspace t=17 rows=5 0 0 17408 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 34 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 69632 - 0
+BUF workspace t=17 rows=5 0 0 278528 - 0
+BUF workspace t=17 rows=5 0 0 278528 - 0
+BUF workspace t=17 rows=5 0 0 68 - 0
+BUF workspace t=17 rows=5 0 0 68 - 0
+BUF workspace t=17 rows=5 0 0 68 - 0
+BUF workspace t=17 rows=5 0 0 68 - 0
+BUF workspace t=17 rows=5 0 0 68 - 0
+BUF workspace t=17 rows=5 0 0 68 - 0
+BUF workspace t=17 rows=5 0 0 2483200 - 0
+BUF workspace t=17 rows=5 0 0 20480 - 0
+BUF workspace t=17 rows=5 0 0 20 - 0
+CASE workspace t=256 rows=16 threads=1
+BUF workspace t=256 rows=16 0 0 4194304 - 0
+BUF workspace t=256 rows=16 0 0 4194304 - 1
+BUF workspace t=256 rows=16 0 0 4194304 - 0
+BUF workspace t=256 rows=16 0 0 4194304 - 0
+BUF workspace t=256 rows=16 0 0 4194304 - 0
+BUF workspace t=256 rows=16 0 0 131072 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 2048 - 0
+BUF workspace t=256 rows=16 0 0 4096 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 4194304 - 0
+BUF workspace t=256 rows=16 0 0 2097152 - 0
+BUF workspace t=256 rows=16 0 0 16384 - 0
+BUF workspace t=256 rows=16 0 0 16384 - 0
+BUF workspace t=256 rows=16 0 0 2097152 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 2097152 - 0
+BUF workspace t=256 rows=16 0 0 4194304 - 0
+BUF workspace t=256 rows=16 0 0 262144 - 0
+BUF workspace t=256 rows=16 0 0 262144 - 0
+BUF workspace t=256 rows=16 0 0 2097152 - 0
+BUF workspace t=256 rows=16 0 0 327680 - 0
+BUF workspace t=256 rows=16 0 0 2100224 - 0
+BUF workspace t=256 rows=16 0 0 131072 - 0
+BUF workspace t=256 rows=16 0 0 8192 - 0
+BUF workspace t=256 rows=16 0 0 4096 - 0
+BUF workspace t=256 rows=16 0 0 8192 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 262144 - 0
+BUF workspace t=256 rows=16 0 0 262144 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 512 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 1048576 - 0
+BUF workspace t=256 rows=16 0 0 4194304 - 0
+BUF workspace t=256 rows=16 0 0 4194304 - 0
+BUF workspace t=256 rows=16 0 0 1024 - 0
+BUF workspace t=256 rows=16 0 0 1024 - 0
+BUF workspace t=256 rows=16 0 0 1024 - 0
+BUF workspace t=256 rows=16 0 0 1024 - 0
+BUF workspace t=256 rows=16 0 0 1024 - 0
+BUF workspace t=256 rows=16 0 0 1024 - 0
+BUF workspace t=256 rows=16 0 0 7946240 - 0
+BUF workspace t=256 rows=16 0 0 65536 - 0
+BUF workspace t=256 rows=16 0 0 64 - 0
+CASE workspace t=64 rows=1 threads=1
+BUF workspace t=64 rows=1 0 0 1048576 - 0
+BUF workspace t=64 rows=1 0 0 1048576 - 1
+BUF workspace t=64 rows=1 0 0 1048576 - 0
+BUF workspace t=64 rows=1 0 0 1048576 - 0
+BUF workspace t=64 rows=1 0 0 1048576 - 0
+BUF workspace t=64 rows=1 0 0 32768 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 512 - 0
+BUF workspace t=64 rows=1 0 0 1024 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 1048576 - 0
+BUF workspace t=64 rows=1 0 0 524288 - 0
+BUF workspace t=64 rows=1 0 0 4096 - 0
+BUF workspace t=64 rows=1 0 0 4096 - 0
+BUF workspace t=64 rows=1 0 0 524288 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 524288 - 0
+BUF workspace t=64 rows=1 0 0 1048576 - 0
+BUF workspace t=64 rows=1 0 0 65536 - 0
+BUF workspace t=64 rows=1 0 0 65536 - 0
+BUF workspace t=64 rows=1 0 0 524288 - 0
+BUF workspace t=64 rows=1 0 0 81920 - 0
+BUF workspace t=64 rows=1 0 0 525056 - 0
+BUF workspace t=64 rows=1 0 0 32768 - 0
+BUF workspace t=64 rows=1 0 0 2048 - 0
+BUF workspace t=64 rows=1 0 0 1024 - 0
+BUF workspace t=64 rows=1 0 0 2048 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 65536 - 0
+BUF workspace t=64 rows=1 0 0 65536 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 128 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 262144 - 0
+BUF workspace t=64 rows=1 0 0 1048576 - 0
+BUF workspace t=64 rows=1 0 0 1048576 - 0
+BUF workspace t=64 rows=1 0 0 256 - 0
+BUF workspace t=64 rows=1 0 0 256 - 0
+BUF workspace t=64 rows=1 0 0 256 - 0
+BUF workspace t=64 rows=1 0 0 256 - 0
+BUF workspace t=64 rows=1 0 0 256 - 0
+BUF workspace t=64 rows=1 0 0 256 - 0
+BUF workspace t=64 rows=1 0 0 496640 - 0
+BUF workspace t=64 rows=1 0 0 4096 - 0
+BUF workspace t=64 rows=1 0 0 4 - 0
+CASE state dense slots=2 len=64 kv=bf16 threads=1
+BUF state dense slots=2 len=64 kv=bf16 0 0 1310720 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 1310720 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 87040 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 20480 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 320 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 80 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 80 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 80 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 125829120 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 2949120 - 0
+BUF state dense slots=2 len=64 kv=bf16 0 0 294912 - 0
+CASE state dense slots=0 len=64 kv=bf16 threads=1
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+BUF state dense slots=0 len=64 kv=bf16 0 0 0 - 0
+CASE state dense slots=1 len=300 kv=fp8 threads=1
+BUF state dense slots=1 len=300 kv=fp8 0 0 1584000 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 1584000 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 194560 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 10240 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 160 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 40 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 40 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 40 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 62914560 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 1474560 - 0
+BUF state dense slots=1 len=300 kv=fp8 0 0 147456 - 0
+CASE state paged slots=2 len=8192 kv=bf16 threads=1
+BUF state paged slots=2 len=8192 kv=bf16 0 2 167772160 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 2 167772160 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 2 41943040 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 0 20480 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 0 320 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 0 80 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 0 80 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 0 80 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 0 125829120 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 0 2949120 - 0
+BUF state paged slots=2 len=8192 kv=bf16 0 0 294912 - 0
+CASE state paged slots=2 len=8192 kv=bf16 commit 1 threads=1
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 0 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 4194304 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 8388608 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 12582912 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 16777216 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 20971520 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 25165824 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 29360128 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 33554432 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 37748736 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 0 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 16777216 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 33554432 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 50331648 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 67108864 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 83886080 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 100663296 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 117440512 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 134217728 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 150994944 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 0 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 16777216 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 33554432 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 50331648 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 67108864 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 83886080 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 100663296 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 117440512 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 134217728 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 1 0 3 2097152 150994944 0
+CASE state paged slots=2 len=8192 kv=bf16 commit 100 threads=0
+CASE state paged slots=2 len=8192 kv=bf16 commit 3000 threads=1
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 2097152 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 18874368 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 35651584 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 52428800 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 69206016 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 85983232 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 102760448 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 119537664 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 136314880 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 153092096 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 2097152 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 18874368 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 35651584 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 52428800 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 69206016 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 85983232 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 102760448 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 119537664 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 136314880 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 3000 0 3 2097152 153092096 0
+CASE state paged slots=2 len=8192 kv=bf16 commit 8000 threads=1
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 4194304 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 20971520 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 37748736 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 54525952 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 71303168 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 88080384 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 104857600 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 121634816 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 138412032 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 155189248 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 4194304 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 20971520 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 37748736 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 54525952 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 71303168 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 88080384 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 104857600 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 121634816 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 138412032 0
+BUF state paged slots=2 len=8192 kv=bf16 commit 8000 0 3 4194304 155189248 0
+CASE state paged slots=2 len=8192 kv=bf16 trim 100 threads=0
+CASE state paged slots=2 len=8192 kv=bf16 trim all threads=0
+CASE state paged slots=1 len=4096 kv=fp8 threads=1
+BUF state paged slots=1 len=4096 kv=fp8 0 2 41943040 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 2 41943040 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 2 20971520 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 0 10240 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 0 160 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 0 40 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 0 40 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 0 40 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 0 62914560 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 0 1474560 - 0
+BUF state paged slots=1 len=4096 kv=fp8 0 0 147456 - 0
+CASE state paged slots=1 len=4096 kv=fp8 commit 1 threads=1
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 0 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 2097152 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 4194304 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 6291456 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 8388608 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 10485760 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 12582912 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 14680064 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 16777216 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 18874368 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 0 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 4194304 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 8388608 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 12582912 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 16777216 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 20971520 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 25165824 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 29360128 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 33554432 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 37748736 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 0 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 4194304 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 8388608 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 12582912 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 16777216 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 20971520 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 25165824 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 29360128 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 33554432 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 1 0 3 2097152 37748736 0
+CASE state paged slots=1 len=4096 kv=fp8 commit 100 threads=0
+CASE state paged slots=1 len=4096 kv=fp8 commit 3000 threads=0
+CASE state paged slots=1 len=4096 kv=fp8 commit 8000 threads=1
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 2097152 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 6291456 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 10485760 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 14680064 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 18874368 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 23068672 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 27262976 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 31457280 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 35651584 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 39845888 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 2097152 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 6291456 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 10485760 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 14680064 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 18874368 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 23068672 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 27262976 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 31457280 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 35651584 0
+BUF state paged slots=1 len=4096 kv=fp8 commit 8000 0 3 2097152 39845888 0
+CASE state paged slots=1 len=4096 kv=fp8 trim 100 threads=0
+CASE state paged slots=1 len=4096 kv=fp8 trim all threads=0
+CASE rope 128 threads=1
+BUF rope 128 0 0 32768 - 0
+BUF rope 128 0 0 32768 - 0
+CASE rope 128+16 threads=1
+BUF rope 128+16 0 0 36864 - 0
+BUF rope 128+16 0 0 36864 - 0
+CASE rope grown 64 threads=1
+BUF rope grown 64 0 0 49152 - 0
+BUF rope grown 64 0 0 49152 - 0
+CASE engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false threads=1
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 4 67108864 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 1
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 10240 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4480 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 64 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 64 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8320 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 24576 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4608 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 18432 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 22528 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 425872 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2408704 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 1 8192 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 24320 - 0
+BUF engine tiny-model-stacked slots=2 len=256 pool=None kv=bf16 mtp=false 0 1 4096 - 0
+CASE engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true threads=1
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 4 67108864 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 1
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 10240 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4480 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 64 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 64 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8320 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 24576 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4608 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 18432 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 22528 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 425872 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2408704 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 1 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 1
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 10240 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4480 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 64 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8320 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 18176 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 25856 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=true 0 1 4096 - 0
+CASE engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false threads=1
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 4 67108864 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 1
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 10240 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4480 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 64 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 64 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8320 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 24576 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4608 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 18432 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 22528 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 425872 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2408704 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 1 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 24320 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=None kv=bf16 mtp=false 0 1 4096 - 0
+CASE engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true threads=1
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 4 67108864 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 524288 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 524288 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 1
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 10240 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4480 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 64 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 64 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 2 4194304 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 2 4194304 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 2 4194304 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 24576 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4608 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 18432 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 22528 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 425872 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 6594816 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 1 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 1
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 10240 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 4480 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 64 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 2 4194304 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 2 4194304 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 2 4194304 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 18176 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 0 25856 - 0
+BUF engine tiny-model-mtp slots=2 len=256 pool=Some(67108864) kv=fp8 mtp=true 0 1 4096 - 0
+CASE dflash2 threads=1
+BUF dflash2 0 0 800804608 - 0
+BUF dflash2 0 0 21626880 - 0
+BUF dflash2 0 0 655360 - 0
+BUF dflash2 0 0 131072 - 0
+BUF dflash2 0 0 163840 - 0
+BUF dflash2 0 0 64 - 0
+BUF dflash2 0 0 16 - 0
+BUF dflash2 0 0 65536 - 0
+BUF dflash2 0 0 65536 - 0
+BUF dflash2 0 0 65536 - 0
+BUF dflash2 0 0 65536 - 0
+BUF dflash2 0 0 16384 - 0
+BUF dflash2 0 0 81920 - 0
+BUF dflash2 0 0 65536 - 0
+BUF dflash2 0 0 196608 - 0
+BUF dflash2 0 0 196608 - 0
+BUF dflash2 0 0 196608 - 0
+BUF dflash2 0 0 7946240 - 0
+BUF dflash2 0 0 32768 - 0
+BUF dflash2 0 0 32768 - 0
+BUF dflash2 0 0 1024 - 0
+BUF dflash2 0 0 1024 - 0
+BUF dflash2 0 0 1024 - 0
+BUF dflash2 0 0 1024 - 0
+BUF dflash2 0 0 1024 - 0
+BUF dflash2 0 0 1024 - 0
+BUF dflash2 0 0 8192 - 0
+BUF dflash2 0 0 64 - 0
+BUF dflash2 0 0 8192 - 0
+BUF dflash2 0 0 524288 - 0
+CASE engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false threads=1
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 4 67108864 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 1 16785408 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 1 16785408 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 98304 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 20480 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 49152 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 37120 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 811008 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 20480 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 655360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 655360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 40 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 163840 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 163840 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 61440 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 61440 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 0 256256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=false 0 1 4096 - 0
+CASE engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true threads=1
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 4 67108864 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 98304 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 20480 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 49152 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 37120 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 811008 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 20480 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 655360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 655360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 40 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 163840 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 163840 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 61440 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 61440 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 48 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 524288 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 524288 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 196608 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 20480 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 640 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 24576 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 110592 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 784 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 1 784 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 1 16 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 3072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 3872 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2304 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 16 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 1 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 1 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 6144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 0 289536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=bf16 mtp=true 0 1 4096 - 0
+CASE engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true threads=1
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 4 67108864 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 296960 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 98304 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 20480 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 49152 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 37120 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 811008 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 256 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 20480 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 368640 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 368640 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 40 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 163840 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 163840 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 15360 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 61440 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 61440 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 48 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 524288 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 524288 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 262144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 196608 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 20480 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 640 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 512 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 24576 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 110592 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 131072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 65536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 784 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 1 784 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 1 16 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 4096 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 8192 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 32768 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 3072 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 3872 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 1024 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 128 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2304 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 384 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 16 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 1 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 1 24 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 6144 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 2048 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 0 289536 - 0
+BUF engine tiny-inkling2 slots=2 len=256 pool=None kv=fp8 mtp=true 0 1 4096 - 0
+CASE engine+vision tiny-model-mtp threads=1
+BUF engine+vision tiny-model-mtp 0 4 67108864 - 0
+BUF engine+vision tiny-model-mtp 0 0 16384 - 0
+BUF engine+vision tiny-model-mtp 0 0 16384 - 0
+BUF engine+vision tiny-model-mtp 0 0 32768 - 0
+BUF engine+vision tiny-model-mtp 0 0 32768 - 1
+BUF engine+vision tiny-model-mtp 0 0 32768 - 0
+BUF engine+vision tiny-model-mtp 0 0 32768 - 0
+BUF engine+vision tiny-model-mtp 0 0 32768 - 0
+BUF engine+vision tiny-model-mtp 0 0 2048 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 256 - 0
+BUF engine+vision tiny-model-mtp 0 0 512 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 4096 - 0
+BUF engine+vision tiny-model-mtp 0 0 256 - 0
+BUF engine+vision tiny-model-mtp 0 0 256 - 0
+BUF engine+vision tiny-model-mtp 0 0 4096 - 0
+BUF engine+vision tiny-model-mtp 0 0 2048 - 0
+BUF engine+vision tiny-model-mtp 0 0 2048 - 0
+BUF engine+vision tiny-model-mtp 0 0 4096 - 0
+BUF engine+vision tiny-model-mtp 0 0 32768 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 16384 - 0
+BUF engine+vision tiny-model-mtp 0 0 10240 - 0
+BUF engine+vision tiny-model-mtp 0 0 4480 - 0
+BUF engine+vision tiny-model-mtp 0 0 512 - 0
+BUF engine+vision tiny-model-mtp 0 0 256 - 0
+BUF engine+vision tiny-model-mtp 0 0 128 - 0
+BUF engine+vision tiny-model-mtp 0 0 256 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 2048 - 0
+BUF engine+vision tiny-model-mtp 0 0 2048 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 64 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 32768 - 0
+BUF engine+vision tiny-model-mtp 0 0 32768 - 0
+BUF engine+vision tiny-model-mtp 0 0 128 - 0
+BUF engine+vision tiny-model-mtp 0 0 128 - 0
+BUF engine+vision tiny-model-mtp 0 0 128 - 0
+BUF engine+vision tiny-model-mtp 0 0 128 - 0
+BUF engine+vision tiny-model-mtp 0 0 128 - 0
+BUF engine+vision tiny-model-mtp 0 0 128 - 0
+BUF engine+vision tiny-model-mtp 0 0 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 4096 - 0
+BUF engine+vision tiny-model-mtp 0 0 64 - 0
+BUF engine+vision tiny-model-mtp 0 0 131072 - 0
+BUF engine+vision tiny-model-mtp 0 0 131072 - 0
+BUF engine+vision tiny-model-mtp 0 0 8320 - 0
+BUF engine+vision tiny-model-mtp 0 0 512 - 0
+BUF engine+vision tiny-model-mtp 0 0 32 - 0
+BUF engine+vision tiny-model-mtp 0 0 8 - 0
+BUF engine+vision tiny-model-mtp 0 0 8 - 0
+BUF engine+vision tiny-model-mtp 0 0 8 - 0
+BUF engine+vision tiny-model-mtp 0 0 24576 - 0
+BUF engine+vision tiny-model-mtp 0 0 4608 - 0
+BUF engine+vision tiny-model-mtp 0 0 18432 - 0
+BUF engine+vision tiny-model-mtp 0 0 32 - 0
+BUF engine+vision tiny-model-mtp 0 0 32 - 0
+BUF engine+vision tiny-model-mtp 0 0 32 - 0
+BUF engine+vision tiny-model-mtp 0 0 22528 - 0
+BUF engine+vision tiny-model-mtp 0 0 425872 - 0
+BUF engine+vision tiny-model-mtp 0 0 2408704 - 0
+BUF engine+vision tiny-model-mtp 0 1 8192 - 0
+BUF engine+vision tiny-model-mtp 0 0 24320 - 0
+BUF engine+vision tiny-model-mtp 0 1 4096 - 0
+CASE vision tiny-model-mtp refused: vision head_dim 32 != 72 (unsupported)
+CASE engine+vision tiny-inkling2 threads=1
+BUF engine+vision tiny-inkling2 0 4 67108864 - 0
+BUF engine+vision tiny-inkling2 0 0 296960 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 2048 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 296960 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 2048 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1536 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 296960 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 2048 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 296960 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 2048 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1536 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 296960 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 2048 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 296960 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 2048 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 65536 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 1536 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 131072 - 0
+BUF engine+vision tiny-inkling2 0 0 98304 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 2048 - 0
+BUF engine+vision tiny-inkling2 0 0 20480 - 0
+BUF engine+vision tiny-inkling2 0 0 49152 - 0
+BUF engine+vision tiny-inkling2 0 0 37120 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 4096 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 811008 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 1024 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 512 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 256 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 32768 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 16384 - 0
+BUF engine+vision tiny-inkling2 0 0 8192 - 0
+BUF engine+vision tiny-inkling2 0 0 20480 - 0
+BUF engine+vision tiny-inkling2 0 0 655360 - 0
+BUF engine+vision tiny-inkling2 0 0 655360 - 0
+BUF engine+vision tiny-inkling2 0 0 40 - 0
+BUF engine+vision tiny-inkling2 0 0 163840 - 0
+BUF engine+vision tiny-inkling2 0 0 163840 - 0
+BUF engine+vision tiny-inkling2 0 0 15360 - 0
+BUF engine+vision tiny-inkling2 0 0 15360 - 0
+BUF engine+vision tiny-inkling2 0 0 15360 - 0
+BUF engine+vision tiny-inkling2 0 0 15360 - 0
+BUF engine+vision tiny-inkling2 0 0 61440 - 0
+BUF engine+vision tiny-inkling2 0 0 61440 - 0
+BUF engine+vision tiny-inkling2 0 0 256256 - 0
+BUF engine+vision tiny-inkling2 0 1 4096 - 0
+CASE vision tiny-inkling2 threads=1
+BUF vision tiny-inkling2 0 0 98304 - 0
+BUF vision tiny-inkling2 0 0 768 - 0
+BUF vision tiny-inkling2 0 0 98304 - 0
+BUF vision tiny-inkling2 0 0 768 - 0
+BUF vision tiny-inkling2 0 0 1228800 - 0
+BUF vision tiny-inkling2 0 0 614400 - 0
+BUF vision tiny-inkling2 0 0 65536 - 0
+BUF vision tiny-inkling2 0 0 65536 - 0
+BUF vision tiny-inkling2 0 0 65536 - 0
+BUF vision tiny-inkling2 0 0 81920 - 0
+BUF vision tiny-inkling2 0 0 81920 - 0
+BUF vision tiny-inkling2 0 0 245760 - 0
+BUF vision tiny-inkling2 0 0 81920 - 0
+BUF vision tiny-inkling2 0 0 81920 - 0
+BUF vision tiny-inkling2 0 0 81920 - 0
+BUF vision tiny-inkling2 0 0 81920 - 0
+BUF vision tiny-inkling2 0 0 327680 - 0
+BUF vision tiny-inkling2 0 0 81920 - 0
+BUF vision tiny-inkling2 0 0 40960 - 0
+BUF vision tiny-inkling2 0 0 40960 - 0
+BUF vision tiny-inkling2 0 0 4096 - 0
+BUF vision tiny-inkling2 0 0 4096 - 0
+BUF vision tiny-inkling2 0 0 1024 - 0
+BUF vision tiny-inkling2 0 0 4096 - 0
+BUF vision tiny-inkling2 0 0 32768 - 0
+BUF vision tiny-inkling2 0 0 32768 - 0
+BUF vision tiny-inkling2 0 0 32768 - 0
+CASE prefix cache ram threads=1
+BUF prefix cache ram 0 4 67108864 - 0
+BUF prefix cache ram 0 0 16384 - 0
+BUF prefix cache ram 0 0 16384 - 0
+BUF prefix cache ram 0 0 32768 - 0
+BUF prefix cache ram 0 0 32768 - 1
+BUF prefix cache ram 0 0 32768 - 0
+BUF prefix cache ram 0 0 32768 - 0
+BUF prefix cache ram 0 0 32768 - 0
+BUF prefix cache ram 0 0 2048 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 256 - 0
+BUF prefix cache ram 0 0 512 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 4096 - 0
+BUF prefix cache ram 0 0 256 - 0
+BUF prefix cache ram 0 0 256 - 0
+BUF prefix cache ram 0 0 4096 - 0
+BUF prefix cache ram 0 0 2048 - 0
+BUF prefix cache ram 0 0 2048 - 0
+BUF prefix cache ram 0 0 4096 - 0
+BUF prefix cache ram 0 0 32768 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 16384 - 0
+BUF prefix cache ram 0 0 10240 - 0
+BUF prefix cache ram 0 0 4480 - 0
+BUF prefix cache ram 0 0 512 - 0
+BUF prefix cache ram 0 0 256 - 0
+BUF prefix cache ram 0 0 128 - 0
+BUF prefix cache ram 0 0 256 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 2048 - 0
+BUF prefix cache ram 0 0 2048 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 64 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 32768 - 0
+BUF prefix cache ram 0 0 32768 - 0
+BUF prefix cache ram 0 0 128 - 0
+BUF prefix cache ram 0 0 128 - 0
+BUF prefix cache ram 0 0 128 - 0
+BUF prefix cache ram 0 0 128 - 0
+BUF prefix cache ram 0 0 128 - 0
+BUF prefix cache ram 0 0 128 - 0
+BUF prefix cache ram 0 0 8192 - 0
+BUF prefix cache ram 0 0 4096 - 0
+BUF prefix cache ram 0 0 64 - 0
+BUF prefix cache ram 0 0 131072 - 0
+BUF prefix cache ram 0 0 131072 - 0
+BUF prefix cache ram 0 0 8320 - 0
+BUF prefix cache ram 0 0 512 - 0
+BUF prefix cache ram 0 0 32 - 0
+BUF prefix cache ram 0 0 8 - 0
+BUF prefix cache ram 0 0 8 - 0
+BUF prefix cache ram 0 0 8 - 0
+BUF prefix cache ram 0 0 24576 - 0
+BUF prefix cache ram 0 0 4608 - 0
+BUF prefix cache ram 0 0 18432 - 0
+BUF prefix cache ram 0 0 32 - 0
+BUF prefix cache ram 0 0 32 - 0
+BUF prefix cache ram 0 0 32 - 0
+BUF prefix cache ram 0 0 22528 - 0
+BUF prefix cache ram 0 0 425872 - 0
+BUF prefix cache ram 0 0 2408704 - 0
+BUF prefix cache ram 0 1 8192 - 0
+BUF prefix cache ram 0 0 24320 - 0
+BUF prefix cache ram 0 1 4096 - 0
+BUF prefix cache ram 0 0 24320 - 0
+BUF prefix cache ram 0 0 24320 - 0
+BUF prefix cache ram 0 0 24320 - 0
+BUF prefix cache ram 0 0 24320 - 0
+BUF prefix cache ram 0 0 8388608 - 0
+CASE prefix cache disk threads=1
+BUF prefix cache disk 0 0 24320 - 0
+BUF prefix cache disk 0 0 24320 - 0
+BUF prefix cache disk 0 1 4194304 - 0
+BUF prefix cache disk 0 1 4194304 - 0
+BUF prefix cache disk 0 1 4194304 - 0
+BUF prefix cache disk 0 1 4194304 - 0
+CASE done threads=0

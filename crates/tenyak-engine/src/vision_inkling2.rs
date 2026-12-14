@@ -22,6 +22,9 @@ use std::os::raw::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use tenyak_cuda::bufspec::{
+    check_drift, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+};
 use tenyak_cuda::{
     bf16_to_f32, memcpy_async, vision as vk, DeviceBuf, Event, Lt, Stream,
     MEMCPY_DEVICE_TO_DEVICE, MEMCPY_HOST_TO_DEVICE,
@@ -213,16 +216,27 @@ impl Inkling2VisionWeights {
             qkv_w_host.extend_from_slice(store.host_bytes(q_w));
             qkv_w_host.extend_from_slice(store.host_bytes(k_w));
             qkv_w_host.extend_from_slice(store.host_bytes(v_w));
-            let qkv_w = alloc_buf(qkv_w_host.len(), "inkling2 vision qkv_w")?;
-            qkv_w
-                .copy_from_host(&qkv_w_host)
-                .map_err(|e| format!("inkling2 vision qkv_w H2D: {e}"))?;
 
             let mut qkv_b_host = Vec::with_capacity(3 * h * 2);
             qkv_b_host.extend_from_slice(store.host_bytes(q_b));
             qkv_b_host.extend_from_slice(store.host_bytes(k_b));
             qkv_b_host.extend_from_slice(store.host_bytes(v_b));
-            let qkv_b = alloc_buf(qkv_b_host.len(), "inkling2 vision qkv_b")?;
+
+            // the layer's two derived copies, in allocation order
+            let layer = layer_specs(qkv_w_host.len(), qkv_b_host.len());
+            let mut lcur = layer.cursor().map_err(|e| e.to_string())?;
+            let qkv_w = alloc(&mut lcur, "qkv_w", "inkling2 vision qkv_w")?;
+            let qkv_b = alloc(&mut lcur, "qkv_b", "inkling2 vision qkv_b")?;
+            lcur.finish().map_err(|e| e.to_string())?;
+            let layer_observed = [
+                BufObservation::root("qkv_w", None, BufBacking::Device, qkv_w.bytes(), qkv_w.as_ptr()),
+                BufObservation::root("qkv_b", None, BufBacking::Device, qkv_b.bytes(), qkv_b.as_ptr()),
+            ];
+            check_drift("inkling2 vision layer", layer.rows(), &layer_observed)
+                .map_err(|e| e.to_string())?;
+            qkv_w
+                .copy_from_host(&qkv_w_host)
+                .map_err(|e| format!("inkling2 vision qkv_w H2D: {e}"))?;
             qkv_b
                 .copy_from_host(&qkv_b_host)
                 .map_err(|e| format!("inkling2 vision qkv_b H2D: {e}"))?;
@@ -460,8 +474,28 @@ fn build_rope_cos_sin(
 
 // ---------------------------------------------------------------- workspace
 
-fn alloc_buf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
-    DeviceBuf::new(bytes.max(256)).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))
+/// Every Inkling vision buffer is at least this long.
+const FLOOR: usize = 256;
+
+/// Allocate the next device row, keeping the owner's error context.
+fn alloc(cur: &mut BufCursor<'_>, name: &'static str, what: &str) -> Result<DeviceBuf, String> {
+    cur.alloc_device(name, None).map_err(|e| match e {
+        BufAllocError::Cuda { row, code } => {
+            format!("alloc {what} ({} bytes): {code}", row.spec.bytes)
+        }
+        other => other.to_string(),
+    })
+}
+
+/// The two fused copies one physical layer allocates, in allocation order.
+fn layer_specs(qkv_w_bytes: usize, qkv_b_bytes: usize) -> BufTable {
+    BufTable::from_rows(
+        "inkling2 vision layer",
+        [
+            BufRow::device("qkv_w", qkv_w_bytes.max(FLOOR)),
+            BufRow::device("qkv_b", qkv_b_bytes.max(FLOOR)),
+        ],
+    )
 }
 
 unsafe fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
@@ -517,7 +551,10 @@ struct Inkling2Workspace {
 }
 
 impl Inkling2Workspace {
-    fn new(cfg: &Inkling2TowerCfg, max_tokens: usize) -> Result<Self, String> {
+    /// The rows [`Self::new`] allocates, in allocation order.  `cap_seq` is
+    /// `patches + max(tokens, 16)`: the CLS / frame tokens extend the patch
+    /// rows, so the per-token buffers are sized for the longer sequence.
+    fn specs(cfg: &Inkling2TowerCfg, max_tokens: usize) -> Vec<BufRow> {
         let tok = max_tokens.max(1);
         let mm = cfg.adapter_merge_size * cfg.adapter_merge_size;
         let max_patches = tok * mm;
@@ -525,41 +562,125 @@ impl Inkling2Workspace {
         let h = cfg.hidden_size;
         let eff = cfg.eff_patch_size();
         let bf = |rows: usize, cols: usize| rows * cols * 2;
+        let f = |bytes: usize| bytes.max(FLOOR);
+        vec![
+            BufRow::device("pixel_f32", f(tok * eff * eff * cfg.num_channels * 4)),
+            BufRow::device("patches", f(bf(max_patches, cfg.patch_elems()))),
+            BufRow::device("patch_emb", f(bf(max_patches, h))),
+            BufRow::device("pos_emb", f(bf(max_patches, h))),
+            BufRow::device("patch_states", f(bf(max_patches, h))),
+            BufRow::device("hidden", f(bf(cap_seq, h))),
+            BufRow::device("normed", f(bf(cap_seq, h))),
+            BufRow::device("qkv", f(bf(cap_seq, 3 * h))),
+            BufRow::device("q_rot", f(bf(cap_seq, h))),
+            BufRow::device("k_rot", f(bf(cap_seq, h))),
+            BufRow::device("attn", f(bf(cap_seq, h))),
+            BufRow::device("proj", f(bf(cap_seq, h))),
+            BufRow::device("fc1", f(bf(cap_seq, cfg.intermediate_size))),
+            BufRow::device("mlp", f(bf(cap_seq, h))),
+            BufRow::device("cos", f(cap_seq * cfg.head_dim * 4)),
+            BufRow::device("sin", f(cap_seq * cfg.head_dim * 4)),
+            BufRow::device("idx", f(max_patches * 4 * 4)),
+            BufRow::device("iw", f(max_patches * 4 * 4)),
+            BufRow::device("patch_index", f(max_patches * 4)),
+            BufRow::device("cu", f(1024 * 4)),
+            BufRow::device("proj_hidden", f(bf(tok, cfg.projection_hidden_dim))),
+            BufRow::device("mout", f(bf(tok, cfg.text_hidden_size))),
+        ]
+    }
 
-        Ok(Self {
+    /// The rows [`Self::ensure_seq_capacity`] replaces, in replacement order:
+    /// the eleven per-sequence buffers, never `cu` (which grows on its own).
+    fn seq_specs(cfg: &Inkling2TowerCfg, total_seq: usize) -> Vec<BufRow> {
+        let h = cfg.hidden_size;
+        let bf = |rows: usize, cols: usize| rows * cols * 2;
+        let f = |bytes: usize| bytes.max(FLOOR);
+        vec![
+            BufRow::device("hidden", f(bf(total_seq, h))),
+            BufRow::device("normed", f(bf(total_seq, h))),
+            BufRow::device("qkv", f(bf(total_seq, 3 * h))),
+            BufRow::device("q_rot", f(bf(total_seq, h))),
+            BufRow::device("k_rot", f(bf(total_seq, h))),
+            BufRow::device("attn", f(bf(total_seq, h))),
+            BufRow::device("proj", f(bf(total_seq, h))),
+            BufRow::device("fc1", f(bf(total_seq, cfg.intermediate_size))),
+            BufRow::device("mlp", f(bf(total_seq, h))),
+            BufRow::device("cos", f(total_seq * cfg.head_dim * 4)),
+            BufRow::device("sin", f(total_seq * cfg.head_dim * 4)),
+        ]
+    }
+
+    /// The live buffers in the order [`Self::specs`] asks for them.
+    fn buffers(&self) -> Vec<(&'static str, &DeviceBuf)> {
+        vec![
+            ("pixel_f32", &self.pixel_f32),
+            ("patches", &self.patches),
+            ("patch_emb", &self.patch_emb),
+            ("pos_emb", &self.pos_emb),
+            ("patch_states", &self.patch_states),
+            ("hidden", &self.hidden),
+            ("normed", &self.normed),
+            ("qkv", &self.qkv),
+            ("q_rot", &self.q_rot),
+            ("k_rot", &self.k_rot),
+            ("attn", &self.attn),
+            ("proj", &self.proj),
+            ("fc1", &self.fc1),
+            ("mlp", &self.mlp),
+            ("cos", &self.cos),
+            ("sin", &self.sin),
+            ("idx", &self.idx),
+            ("iw", &self.iw),
+            ("patch_index", &self.patch_index),
+            ("cu", &self.cu),
+            ("proj_hidden", &self.proj_hidden),
+            ("mout", &self.mout),
+        ]
+    }
+
+    fn new(cfg: &Inkling2TowerCfg, max_tokens: usize) -> Result<Self, String> {
+        let tok = max_tokens.max(1);
+        let mm = cfg.adapter_merge_size * cfg.adapter_merge_size;
+        let cap_seq = tok * mm + tok.max(16);
+        let table = BufTable::from_rows("inkling2 vision workspace", Self::specs(cfg, max_tokens));
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let ws = Self {
             cap_seq,
-            pixel_f32: alloc_buf(
-                tok * eff * eff * cfg.num_channels * 4,
-                "inkling2 vision pixel_f32",
-            )?,
-            patches: alloc_buf(
-                bf(max_patches, cfg.patch_elems()),
-                "inkling2 vision patches",
-            )?,
-            patch_emb: alloc_buf(bf(max_patches, h), "inkling2 vision patch_emb")?,
-            pos_emb: alloc_buf(bf(max_patches, h), "inkling2 vision pos_emb")?,
-            patch_states: alloc_buf(bf(max_patches, h), "inkling2 vision patch_states")?,
-            hidden: alloc_buf(bf(cap_seq, h), "inkling2 vision hidden")?,
-            normed: alloc_buf(bf(cap_seq, h), "inkling2 vision normed")?,
-            qkv: alloc_buf(bf(cap_seq, 3 * h), "inkling2 vision qkv")?,
-            q_rot: alloc_buf(bf(cap_seq, h), "inkling2 vision q_rot")?,
-            k_rot: alloc_buf(bf(cap_seq, h), "inkling2 vision k_rot")?,
-            attn: alloc_buf(bf(cap_seq, h), "inkling2 vision attn")?,
-            proj: alloc_buf(bf(cap_seq, h), "inkling2 vision proj")?,
-            fc1: alloc_buf(bf(cap_seq, cfg.intermediate_size), "inkling2 vision fc1")?,
-            mlp: alloc_buf(bf(cap_seq, h), "inkling2 vision mlp")?,
-            cos: alloc_buf(cap_seq * cfg.head_dim * 4, "inkling2 vision cos")?,
-            sin: alloc_buf(cap_seq * cfg.head_dim * 4, "inkling2 vision sin")?,
-            idx: alloc_buf(max_patches * 4 * 4, "inkling2 vision idx")?,
-            iw: alloc_buf(max_patches * 4 * 4, "inkling2 vision iw")?,
-            patch_index: alloc_buf(max_patches * 4, "inkling2 vision patch_index")?,
-            cu: alloc_buf(1024 * 4, "inkling2 vision cu")?,
-            proj_hidden: alloc_buf(
-                bf(tok, cfg.projection_hidden_dim),
-                "inkling2 vision proj_hidden",
-            )?,
-            mout: alloc_buf(bf(tok, cfg.text_hidden_size), "inkling2 vision mout")?,
-        })
+            pixel_f32: alloc(&mut cur, "pixel_f32", "inkling2 vision pixel_f32")?,
+            patches: alloc(&mut cur, "patches", "inkling2 vision patches")?,
+            patch_emb: alloc(&mut cur, "patch_emb", "inkling2 vision patch_emb")?,
+            pos_emb: alloc(&mut cur, "pos_emb", "inkling2 vision pos_emb")?,
+            patch_states: alloc(&mut cur, "patch_states", "inkling2 vision patch_states")?,
+            hidden: alloc(&mut cur, "hidden", "inkling2 vision hidden")?,
+            normed: alloc(&mut cur, "normed", "inkling2 vision normed")?,
+            qkv: alloc(&mut cur, "qkv", "inkling2 vision qkv")?,
+            q_rot: alloc(&mut cur, "q_rot", "inkling2 vision q_rot")?,
+            k_rot: alloc(&mut cur, "k_rot", "inkling2 vision k_rot")?,
+            attn: alloc(&mut cur, "attn", "inkling2 vision attn")?,
+            proj: alloc(&mut cur, "proj", "inkling2 vision proj")?,
+            fc1: alloc(&mut cur, "fc1", "inkling2 vision fc1")?,
+            mlp: alloc(&mut cur, "mlp", "inkling2 vision mlp")?,
+            cos: alloc(&mut cur, "cos", "inkling2 vision cos")?,
+            sin: alloc(&mut cur, "sin", "inkling2 vision sin")?,
+            idx: alloc(&mut cur, "idx", "inkling2 vision idx")?,
+            iw: alloc(&mut cur, "iw", "inkling2 vision iw")?,
+            patch_index: alloc(&mut cur, "patch_index", "inkling2 vision patch_index")?,
+            cu: alloc(&mut cur, "cu", "inkling2 vision cu")?,
+            proj_hidden: alloc(&mut cur, "proj_hidden", "inkling2 vision proj_hidden")?,
+            mout: alloc(&mut cur, "mout", "inkling2 vision mout")?,
+        };
+        cur.finish().map_err(|e| e.to_string())?;
+        let observed: Vec<BufObservation> = table
+            .rows()
+            .iter()
+            .zip(ws.buffers())
+            .map(|(_row, (name, buf))| {
+                BufObservation::root(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr())
+            })
+            .collect();
+        check_drift("inkling2 vision workspace", table.rows(), &observed)
+            .map_err(|e| e.to_string())?;
+        Ok(ws)
     }
 
     fn ensure_seq_capacity(
@@ -574,19 +695,54 @@ impl Inkling2Workspace {
         stream
             .sync()
             .map_err(|e| format!("inkling2 vision resize sync: {e}"))?;
-        let h = cfg.hidden_size;
-        let bf = |rows: usize, cols: usize| rows * cols * 2;
-        self.hidden = alloc_buf(bf(total_seq, h), "inkling2 vision hidden")?;
-        self.normed = alloc_buf(bf(total_seq, h), "inkling2 vision normed")?;
-        self.qkv = alloc_buf(bf(total_seq, 3 * h), "inkling2 vision qkv")?;
-        self.q_rot = alloc_buf(bf(total_seq, h), "inkling2 vision q_rot")?;
-        self.k_rot = alloc_buf(bf(total_seq, h), "inkling2 vision k_rot")?;
-        self.attn = alloc_buf(bf(total_seq, h), "inkling2 vision attn")?;
-        self.proj = alloc_buf(bf(total_seq, h), "inkling2 vision proj")?;
-        self.fc1 = alloc_buf(bf(total_seq, cfg.intermediate_size), "inkling2 vision fc1")?;
-        self.mlp = alloc_buf(bf(total_seq, h), "inkling2 vision mlp")?;
-        self.cos = alloc_buf(total_seq * cfg.head_dim * 4, "inkling2 vision cos")?;
-        self.sin = alloc_buf(total_seq * cfg.head_dim * 4, "inkling2 vision sin")?;
+        let table = BufTable::from_rows("inkling2 vision sequence", Self::seq_specs(cfg, total_seq));
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let hidden = alloc(&mut cur, "hidden", "inkling2 vision hidden")?;
+        let normed = alloc(&mut cur, "normed", "inkling2 vision normed")?;
+        let qkv = alloc(&mut cur, "qkv", "inkling2 vision qkv")?;
+        let q_rot = alloc(&mut cur, "q_rot", "inkling2 vision q_rot")?;
+        let k_rot = alloc(&mut cur, "k_rot", "inkling2 vision k_rot")?;
+        let attn = alloc(&mut cur, "attn", "inkling2 vision attn")?;
+        let proj = alloc(&mut cur, "proj", "inkling2 vision proj")?;
+        let fc1 = alloc(&mut cur, "fc1", "inkling2 vision fc1")?;
+        let mlp = alloc(&mut cur, "mlp", "inkling2 vision mlp")?;
+        let cos = alloc(&mut cur, "cos", "inkling2 vision cos")?;
+        let sin = alloc(&mut cur, "sin", "inkling2 vision sin")?;
+        cur.finish().map_err(|e| e.to_string())?;
+        let grown = [
+            ("hidden", &hidden),
+            ("normed", &normed),
+            ("qkv", &qkv),
+            ("q_rot", &q_rot),
+            ("k_rot", &k_rot),
+            ("attn", &attn),
+            ("proj", &proj),
+            ("fc1", &fc1),
+            ("mlp", &mlp),
+            ("cos", &cos),
+            ("sin", &sin),
+        ];
+        let observed: Vec<BufObservation> = table
+            .rows()
+            .iter()
+            .zip(grown.iter())
+            .map(|(_row, (name, buf))| {
+                BufObservation::root(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr())
+            })
+            .collect();
+        check_drift("inkling2 vision sequence", table.rows(), &observed)
+            .map_err(|e| e.to_string())?;
+        self.hidden = hidden;
+        self.normed = normed;
+        self.qkv = qkv;
+        self.q_rot = q_rot;
+        self.k_rot = k_rot;
+        self.attn = attn;
+        self.proj = proj;
+        self.fc1 = fc1;
+        self.mlp = mlp;
+        self.cos = cos;
+        self.sin = sin;
         self.cap_seq = total_seq;
         Ok(())
     }
@@ -811,7 +967,12 @@ impl Inkling2VisionTower {
             stream
                 .sync()
                 .map_err(|e| format!("inkling2 vision cu resize sync: {e}"))?;
-            self.ws.cu = alloc_buf(cu_bytes, "inkling2 vision cu")?;
+            let table =
+                BufTable::from_rows("inkling2 vision cu", [BufRow::device("cu", cu_bytes.max(FLOOR))]);
+            let mut cur = table.cursor().map_err(|e| e.to_string())?;
+            let cu = alloc(&mut cur, "cu", "inkling2 vision cu")?;
+            cur.finish().map_err(|e| e.to_string())?;
+            self.ws.cu = cu;
         }
 
         // Upload FP32 pixel_values per image and geometry tables asynchronously on `stream`.
@@ -1319,5 +1480,130 @@ mod tests {
         assert_eq!(geo.positions[9], (0, 0));
         assert_eq!(geo.positions[10], (1, 1));
         assert_eq!(geo.positions[14], (3, 1));
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the Inkling vision workspace, its sequence regrowth and the
+    //! per-layer fused copies.
+    use super::*;
+
+    fn cfg() -> Inkling2TowerCfg {
+        Inkling2TowerCfg {
+            num_hidden_layers: 2,
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_heads: 4,
+            head_dim: 16,
+            native_patch_size: 2,
+            adapter_merge_size: 2,
+            num_channels: 3,
+            posemb_grid_size: 4,
+            projection_hidden_dim: 32,
+            text_hidden_size: 48,
+            projector_bias: true,
+            layer_norm_eps: 1e-6,
+            use_gelu_tanh: true,
+        }
+    }
+
+    /// 22 device roots in allocation order: `cap_seq` is patches + max(tokens,
+    /// 16), so the CLS / frame tokens have room.
+    #[test]
+    fn bufspec_inkling2_vision_workspace_table() {
+        let c = cfg();
+        for t in [0usize, 1, 15, 16, 17, 512] {
+            let ctx = format!("t={t}");
+            let rows = Inkling2Workspace::specs(&c, t);
+            let table = BufTable::from_rows("inkling2 vision workspace", rows.clone());
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(rows.len(), 22, "{ctx}");
+            let tok = t.max(1);
+            let patches = tok * 2 * 2;
+            let cap_seq = patches + tok.max(16);
+            let h = c.hidden_size;
+            let eff = 2 * 2;
+            let want = [
+                tok * eff * eff * 3 * 4,
+                patches * (3 * 2 * 2) * 2,
+                patches * h * 2,
+                patches * h * 2,
+                patches * h * 2,
+                cap_seq * h * 2,
+                cap_seq * h * 2,
+                cap_seq * 3 * h * 2,
+                cap_seq * h * 2,
+                cap_seq * h * 2,
+                cap_seq * h * 2,
+                cap_seq * h * 2,
+                cap_seq * 128 * 2,
+                cap_seq * h * 2,
+                cap_seq * 16 * 4,
+                cap_seq * 16 * 4,
+                patches * 16,
+                patches * 16,
+                patches * 4,
+                4096,
+                tok * 32 * 2,
+                tok * 48 * 2,
+            ];
+            for (row, w) in rows.iter().zip(want) {
+                assert_eq!(row.spec.bytes, w.max(256), "{ctx}: {}", row.spec.name);
+            }
+            let sum: usize = want.iter().map(|&b| b.max(256)).sum();
+            assert_eq!(table.total(BufBacking::Device).unwrap(), sum, "{ctx}");
+        }
+    }
+
+    /// The sequence regrowth replaces the eleven per-sequence buffers, in
+    /// order, and never `cu`.
+    #[test]
+    fn bufspec_inkling2_vision_sequence_table() {
+        let c = cfg();
+        for seq in [17usize, 64, 1000] {
+            let ctx = format!("seq={seq}");
+            let rows = Inkling2Workspace::seq_specs(&c, seq);
+            let table = BufTable::from_rows("inkling2 vision sequence", rows.clone());
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(rows.len(), 11, "{ctx}");
+            let names: Vec<&str> = rows.iter().map(|r| r.spec.name).collect();
+            assert_eq!(
+                names,
+                ["hidden", "normed", "qkv", "q_rot", "k_rot", "attn", "proj", "fc1", "mlp", "cos", "sin"],
+                "{ctx}"
+            );
+            let h = c.hidden_size;
+            let want = [
+                seq * h * 2,
+                seq * h * 2,
+                seq * 3 * h * 2,
+                seq * h * 2,
+                seq * h * 2,
+                seq * h * 2,
+                seq * h * 2,
+                seq * 128 * 2,
+                seq * h * 2,
+                seq * 16 * 4,
+                seq * 16 * 4,
+            ];
+            for (row, w) in rows.iter().zip(want) {
+                assert_eq!(row.spec.bytes, w.max(256), "{ctx}: {}", row.spec.name);
+            }
+        }
+    }
+
+    /// One physical layer's two derived copies, with the 256-byte floor.
+    #[test]
+    fn bufspec_inkling2_vision_layer_table() {
+        for (w, b) in [(3 * 64 * 64 * 2usize, 3 * 64 * 2usize), (1, 1)] {
+            let ctx = format!("w={w} b={b}");
+            let table = layer_specs(w, b);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows().len(), 2, "{ctx}");
+            assert_eq!(table.rows()[0].spec.bytes, w.max(256), "{ctx}");
+            assert_eq!(table.rows()[1].spec.bytes, b.max(256), "{ctx}");
+            assert_eq!(table.total(BufBacking::Device).unwrap(), w.max(256) + b.max(256), "{ctx}");
+        }
     }
 }

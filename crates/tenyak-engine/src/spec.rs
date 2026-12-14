@@ -359,6 +359,15 @@ pub(crate) struct SpecRecord {
 }
 
 impl SpecRecord {
+    /// The one row the packed GDN / QSA / PLE record is allocated from, at
+    /// its first size and at every growth (at least 4 bytes).
+    pub(crate) fn specs(bytes: usize) -> tenyak_cuda::bufspec::BufTable {
+        tenyak_cuda::bufspec::BufTable::from_rows(
+            "spec record",
+            [tenyak_cuda::bufspec::BufRow::device("record", bytes.max(4))],
+        )
+    }
+
     pub(crate) fn new(cfg: &TextConfig, rows: usize) -> Result<Self, String> {
         let n_gdn = (0..cfg.num_hidden_layers)
             .filter(|&l| !cfg.is_full_attention(l))
@@ -372,7 +381,15 @@ impl SpecRecord {
             (cfg.indexer_n_heads.unwrap_or(0) + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
         let hdim = cfg.hc_count * cfg.hidden_size;
         let bytes = rows * 2 * (n_gdn * (conv_dim + 2 * hv) + n_qsa * idx_w + n_ple * hdim);
-        let buf = DeviceBuf::new(bytes.max(4)).map_err(|e| format!("spec record: {e}"))?;
+        let table = Self::specs(bytes);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let buf = cur.alloc_device("record", None).map_err(|e| match e {
+            tenyak_cuda::bufspec::BufAllocError::Cuda { row, code } => {
+                format!("spec record: {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        cur.finish().map_err(|e| e.to_string())?;
         Ok(Self {
             buf,
             rows,
@@ -1222,7 +1239,18 @@ impl Engine {
         }
         let l = self.seq_len(slot);
         let bytes = self.as_qwen4().state.snapshot_bytes(slot);
-        let tmp = DeviceBuf::new(bytes).map_err(|e| format!("selftest buffer: {e}"))?;
+        let table = tenyak_cuda::bufspec::BufTable::from_rows(
+            "replay self-test snapshot",
+            [tenyak_cuda::bufspec::BufRow::device("selftest", bytes)],
+        );
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let tmp = cur.alloc_device("selftest", None).map_err(|e| match e {
+            tenyak_cuda::bufspec::BufAllocError::Cuda { row, code } => {
+                format!("selftest buffer: {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        cur.finish().map_err(|e| e.to_string())?;
         let download = |eng: &Self| -> Result<Vec<u8>, String> {
             let (rt, q) = eng.split_qwen4();
             q.state.snapshot_into(slot, &rt.stream, &tmp)?;
@@ -1303,5 +1331,24 @@ impl Engine {
             worst = worst.max((x - y).abs());
         }
         Ok(worst)
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the packed spec record's request.
+    use super::*;
+
+    /// One row, at least 4 bytes, at the first size and at every growth.
+    #[test]
+    fn bufspec_spec_record_row() {
+        for bytes in [0usize, 3, 4, 1 << 20] {
+            let ctx = format!("bytes={bytes}");
+            let table = SpecRecord::specs(bytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows().len(), 1, "{ctx}");
+            assert_eq!(table.rows()[0].spec.bytes, bytes.max(4), "{ctx}");
+            assert_eq!(table.total(tenyak_cuda::bufspec::BufBacking::Device).unwrap(), bytes.max(4), "{ctx}");
+        }
     }
 }

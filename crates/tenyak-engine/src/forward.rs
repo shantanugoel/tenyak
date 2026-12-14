@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tenyak_cuda::{
-    kernels, ops, DeviceBuf, Lt, PinnedBuf, Stream,
+    kernels, ops, Lt, Stream,
     MEMCPY_DEVICE_TO_DEVICE, MEMCPY_HOST_TO_DEVICE,
 };
 use tenyak_cuda::kernels::KvDtype;
@@ -344,10 +344,9 @@ impl Engine {
         let snap_buf = if snap_seg == 0 {
             None
         } else {
-            Some(DeviceBuf::new(snap_seg).map_err(|e| format!("snapshot buffer: {e}"))?)
+            Some(crate::runner::grow_snap_buf(snap_seg)?)
         };
-        let logits_stage = PinnedBuf::new(4096)
-            .map_err(|e| format!("logits staging: {e}"))?;
+        let logits_stage = crate::runner::grow_logits_stage(4096)?;
 
         crate::profile::load_mark("snapshot buffers");
         warmer_guard.0 = None;
@@ -1231,8 +1230,19 @@ impl Qwen4Runner {
 
         let need = want.max(1) * h * 2;
         if self.vision_out.as_ref().is_none_or(|b| b.bytes() < need) {
-            self.vision_out =
-                Some(DeviceBuf::new(need).map_err(|e| format!("vision output buffer: {e}"))?);
+            let table = tenyak_cuda::bufspec::BufTable::from_rows(
+                "qwen4 vision_out",
+                [tenyak_cuda::bufspec::BufRow::device("vision_out", need)],
+            );
+            let mut cur = table.cursor().map_err(|e| e.to_string())?;
+            let buf = cur.alloc_device("vision_out", None).map_err(|e| match e {
+                tenyak_cuda::bufspec::BufAllocError::Cuda { row, code } => {
+                    format!("vision output buffer: {code} ({} bytes)", row.spec.bytes)
+                }
+                other => other.to_string(),
+            })?;
+            cur.finish().map_err(|e| e.to_string())?;
+            self.vision_out = Some(buf);
         }
         let out = self.vision_out.as_mut().expect("vision_out");
 

@@ -5,7 +5,9 @@ use std::os::raw::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation, BufRow, BufTable};
+use tenyak_cuda::bufspec::{
+    check_drift, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+};
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{f32_to_bf16, inkling2, inkling2_mma, ops, DeviceBuf, Lt, Stream};
 use tenyak_model::safetensors::Dtype;
@@ -1586,6 +1588,41 @@ pub(crate) struct Inkling2ExtraLogits {
     pub host: Vec<f32>,
 }
 
+/// Allocate the next device row, keeping the owner's error context.
+fn alloc_row(cur: &mut BufCursor<'_>, name: &'static str, what: &str) -> Result<DeviceBuf, String> {
+    cur.alloc_device(name, None).map_err(|e| match e {
+        BufAllocError::Cuda { row, code } => format!("{what} ({} bytes): {code}", row.spec.bytes),
+        other => other.to_string(),
+    })
+}
+
+/// The one row the Inkling vision output buffer is allocated from, at its
+/// initial size and at every growth.
+fn vision_out_specs(bytes: usize) -> BufTable {
+    BufTable::from_rows("inkling2 vision_out", [BufRow::device("vision_out", bytes.max(256))])
+}
+
+fn vision_out_row(bytes: usize) -> Result<DeviceBuf, String> {
+    let table = vision_out_specs(bytes);
+    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+    let buf = alloc_row(&mut cur, "vision_out", "inkling2 vision_out alloc")?;
+    cur.finish().map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// The three lazily allocated prompt-logits buffers of one Inkling runner.
+fn prompt_logits_specs(h: usize, v_unpad: usize) -> BufTable {
+    BufTable::from_rows(
+        "inkling2 prompt logits",
+        [
+            BufRow::device("input", EXTRA_LOGITS_ROWS * h * 2),
+            BufRow::device("idx", EXTRA_LOGITS_ROWS * 4),
+            // the unpadded vocabulary, fp32
+            BufRow::device("out", EXTRA_LOGITS_ROWS * v_unpad * 4),
+        ],
+    )
+}
+
 pub(crate) struct VerifySconvRec {
     pub buf: DeviceBuf,
     pub cap_rows: usize,
@@ -1601,6 +1638,20 @@ pub(crate) struct VerifySconvRec {
 }
 
 impl VerifySconvRec {
+    /// The rows [`Self::new`] allocates, in allocation order: the packed
+    /// per-visit K / V / attention / MLP history, the per-slot snapshot and
+    /// the descriptor array, each with its 256-byte floor.
+    fn specs(packed_bytes: usize, snap_bytes: usize, desc_bytes: usize) -> BufTable {
+        BufTable::from_rows(
+            "inkling2 verify_sconv",
+            [
+                BufRow::device("packed", packed_bytes.max(256)),
+                BufRow::device("snap_buf", snap_bytes.max(256)),
+                BufRow::device("desc", desc_bytes.max(256)),
+            ],
+        )
+    }
+
     fn new(
         cfg: &Inkling2TextConfig,
         visits: &[(usize, usize, usize)],
@@ -1635,11 +1686,15 @@ impl VerifySconvRec {
             mlp_off.push(off);
             off += cap * h * 2;
         }
-        let buf = DeviceBuf::new(off.max(256))
-            .map_err(|e| format!("inkling2 verify_sconv alloc ({off} bytes): {e}"))?;
         let snap_bytes = (snap_slots * sconv_snap_bytes).max(256);
-        let snap_buf = DeviceBuf::new(snap_bytes)
-            .map_err(|e| format!("inkling2 verify_sconv snap alloc ({snap_bytes} bytes): {e}"))?;
+        let table = Self::specs(
+            off,
+            snap_bytes,
+            visits.len() * 4 * std::mem::size_of::<inkling2::SconvDesc>(),
+        );
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let buf = alloc_row(&mut cur, "packed", "inkling2 verify_sconv alloc")?;
+        let snap_buf = alloc_row(&mut cur, "snap_buf", "inkling2 verify_sconv snap alloc")?;
 
         let mut descs = Vec::with_capacity(visits.len() * 4);
         let mut snap_at = 0usize;
@@ -1690,9 +1745,14 @@ impl VerifySconvRec {
             }
         }
         let n_convs = descs.len();
-        let desc_bytes = (n_convs * std::mem::size_of::<inkling2::SconvDesc>()).max(256);
-        let desc_buf = DeviceBuf::new(desc_bytes)
-            .map_err(|e| format!("inkling2 verify_sconv desc alloc ({desc_bytes} bytes): {e}"))?;
+        let desc_buf = alloc_row(&mut cur, "desc", "inkling2 verify_sconv desc alloc")?;
+        cur.finish().map_err(|e| e.to_string())?;
+        let observed = [
+            BufObservation::root("packed", None, BufBacking::Device, buf.bytes(), buf.as_ptr()),
+            BufObservation::root("snap_buf", None, BufBacking::Device, snap_buf.bytes(), snap_buf.as_ptr()),
+            BufObservation::root("desc", None, BufBacking::Device, desc_buf.bytes(), desc_buf.as_ptr()),
+        ];
+        check_drift("inkling2 verify_sconv", table.rows(), &observed).map_err(|e| e.to_string())?;
         let desc_slice = unsafe {
             std::slice::from_raw_parts(
                 descs.as_ptr() as *const u8,
@@ -1952,8 +2012,7 @@ impl Inkling2Runner {
             rt.lt.clone(),
         )?;
         let out_bytes = max_tokens * self.cfg.hidden_size * 2;
-        let vision_out = DeviceBuf::new(out_bytes.max(256))
-            .map_err(|e| format!("inkling2 vision_out alloc: {e}"))?;
+        let vision_out = vision_out_row(out_bytes)?;
         self.vision = Some(tower);
         self.vision_out = Some(vision_out);
         rt.drop_graphs();
@@ -2134,9 +2193,14 @@ impl Inkling2Runner {
             if rec.snap_slots < need_slots {
                 rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
                 let snap_bytes = (need_slots * sconv_snap_bytes).max(256);
-                rec.snap_buf = DeviceBuf::new(snap_bytes).map_err(|e| {
-                    format!("inkling2 verify_sconv snap alloc ({snap_bytes} bytes): {e}")
-                })?;
+                let table = BufTable::from_rows(
+                    "inkling2 verify_sconv snap",
+                    [BufRow::device("snap_buf", snap_bytes)],
+                );
+                let mut cur = table.cursor().map_err(|e| e.to_string())?;
+                let snap_buf = alloc_row(&mut cur, "snap_buf", "inkling2 verify_sconv snap alloc")?;
+                cur.finish().map_err(|e| e.to_string())?;
+                rec.snap_buf = snap_buf;
                 rec.snap_slots = need_slots;
             }
         }
@@ -2290,10 +2354,7 @@ impl Inkling2Runner {
             let h = self.cfg.hidden_size;
             let need = total_img_tokens.max(1) * h * 2;
             if self.vision_out.as_ref().is_none_or(|b| b.bytes() < need) {
-                self.vision_out = Some(
-                    DeviceBuf::new(need.max(256))
-                        .map_err(|e| format!("inkling2 vision_out alloc: {e}"))?,
-                );
+                self.vision_out = Some(vision_out_row(need)?);
             }
             let vision = self.vision.as_mut().expect("checked above");
             let vision_out = self.vision_out.as_mut().expect("allocated above");
@@ -2528,13 +2589,23 @@ impl Inkling2Runner {
         if self.extra_logits.is_none() {
             let h = self.cfg.hidden_size;
             let v_unpad = self.cfg.unpadded_vocab_size();
+            let table = prompt_logits_specs(h, v_unpad);
+            let mut cur = table.cursor().map_err(|e| e.to_string())?;
+            let input = alloc_row(&mut cur, "input", "prompt logits input")?;
+            let idx = alloc_row(&mut cur, "idx", "prompt logits idx")?;
+            let out = alloc_row(&mut cur, "out", "prompt logits out")?;
+            cur.finish().map_err(|e| e.to_string())?;
+            let observed = [
+                BufObservation::root("input", None, BufBacking::Device, input.bytes(), input.as_ptr()),
+                BufObservation::root("idx", None, BufBacking::Device, idx.bytes(), idx.as_ptr()),
+                BufObservation::root("out", None, BufBacking::Device, out.bytes(), out.as_ptr()),
+            ];
+            check_drift("inkling2 prompt logits", table.rows(), &observed)
+                .map_err(|e| e.to_string())?;
             self.extra_logits = Some(Inkling2ExtraLogits {
-                input: DeviceBuf::new(EXTRA_LOGITS_ROWS * h * 2)
-                    .map_err(|e| format!("prompt logits input: {e}"))?,
-                idx: DeviceBuf::new(EXTRA_LOGITS_ROWS * 4)
-                    .map_err(|e| format!("prompt logits idx: {e}"))?,
-                out: DeviceBuf::new(EXTRA_LOGITS_ROWS * v_unpad * 4)
-                    .map_err(|e| format!("prompt logits out: {e}"))?,
+                input,
+                idx,
+                out,
                 host: vec![0f32; EXTRA_LOGITS_ROWS * v_unpad],
             });
         }
@@ -4372,6 +4443,69 @@ mod tests {
         for bad in [1, 8, MOED_DEFAULT_MAX_T - 1] {
             let e = moed_max_t_check(bad).unwrap_err();
             assert!(e.contains(&format!("MOED_MAX_T={bad}")), "{e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the Inkling verify record, vision output and prompt logits.
+    use super::*;
+
+    /// The packed record, its snapshot and the descriptor array, each with the
+    /// 256-byte floor, in allocation order.
+    #[test]
+    fn bufspec_inkling2_verify_sconv_table() {
+        for (packed, snap, desc) in [(4096usize, 1024usize, 512usize), (0, 0, 0)] {
+            let ctx = format!("packed={packed} snap={snap} desc={desc}");
+            let table = VerifySconvRec::specs(packed, snap, desc);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let rows = table.rows();
+            assert_eq!(rows.len(), 3, "{ctx}");
+            assert_eq!(rows[0].key(), ("packed", None), "{ctx}");
+            assert_eq!(rows[1].key(), ("snap_buf", None), "{ctx}");
+            assert_eq!(rows[2].key(), ("desc", None), "{ctx}");
+            assert_eq!(rows[0].spec.bytes, packed.max(256), "{ctx}");
+            assert_eq!(rows[1].spec.bytes, snap.max(256), "{ctx}");
+            assert_eq!(rows[2].spec.bytes, desc.max(256), "{ctx}");
+            assert_eq!(
+                table.total(BufBacking::Device).unwrap(),
+                packed.max(256) + snap.max(256) + desc.max(256),
+                "{ctx}"
+            );
+        }
+    }
+
+    /// The vision output buffer is one row at its initial size and at every
+    /// growth.
+    #[test]
+    fn bufspec_inkling2_vision_out_row() {
+        for bytes in [0usize, 64, 4096] {
+            let table = vision_out_specs(bytes);
+            table.validate().unwrap();
+            assert_eq!(table.rows().len(), 1);
+            assert_eq!(table.rows()[0].spec.bytes, bytes.max(256));
+        }
+    }
+
+    /// The lazily allocated prompt logits: a bf16 input, the i32 row index and
+    /// the unpadded fp32 output.
+    #[test]
+    fn bufspec_inkling2_prompt_logits_table() {
+        for (h, v) in [(64usize, 100usize), (2048, 248320)] {
+            let ctx = format!("h={h} v={v}");
+            let table = prompt_logits_specs(h, v);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let rows = table.rows();
+            assert_eq!(rows.len(), 3, "{ctx}");
+            assert_eq!(rows[0].spec.bytes, EXTRA_LOGITS_ROWS * h * 2, "{ctx}");
+            assert_eq!(rows[1].spec.bytes, EXTRA_LOGITS_ROWS * 4, "{ctx}");
+            assert_eq!(rows[2].spec.bytes, EXTRA_LOGITS_ROWS * v * 4, "{ctx}");
+            assert_eq!(
+                table.total(BufBacking::Device).unwrap(),
+                EXTRA_LOGITS_ROWS * (h * 2 + 4 + v * 4),
+                "{ctx}"
+            );
         }
     }
 }

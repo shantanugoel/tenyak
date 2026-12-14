@@ -269,6 +269,17 @@ enum StoreUndoInner {
 }
 
 impl Store {
+    /// The one row the RAM arena is allocated from: whole 2 MiB blocks, and no
+    /// row at all for a disk-only store.
+    pub(crate) fn specs(nblocks: usize) -> tenyak_cuda::bufspec::BufTable {
+        let rows: Vec<tenyak_cuda::bufspec::BufRow> = if nblocks == 0 {
+            Vec::new()
+        } else {
+            vec![tenyak_cuda::bufspec::BufRow::device("arena", nblocks * BLOCK)]
+        };
+        tenyak_cuda::bufspec::BufTable::from_rows("prefix store arena", rows)
+    }
+
     /// An arena of `bytes` (rounded down to whole blocks; 0 allowed when a disk
     /// tier is configured), plus an optional O_DIRECT disk spill tier.
     pub fn new(
@@ -287,10 +298,16 @@ impl Store {
             return Err(format!("prefix store: {bytes} bytes is less than one {BLOCK}-byte block"));
         }
         let arena = if nblocks > 0 {
-            Some(
-                DeviceBuf::new(nblocks * BLOCK)
-                    .map_err(|e| format!("prefix store: {} bytes: cuda {e}", nblocks * BLOCK))?,
-            )
+            let table = Self::specs(nblocks);
+            let mut cur = table.cursor().map_err(|e| e.to_string())?;
+            let arena = cur.alloc_device("arena", None).map_err(|e| match e {
+                tenyak_cuda::bufspec::BufAllocError::Cuda { row, code } => {
+                    format!("prefix store: {} bytes: cuda {code}", row.spec.bytes)
+                }
+                other => other.to_string(),
+            })?;
+            cur.finish().map_err(|e| e.to_string())?;
+            Some(arena)
         } else {
             None
         };
@@ -1448,5 +1465,32 @@ impl Engine {
     pub fn kv_token_bytes(&self) -> usize {
         let n = 1usize << 16;
         self.store_ranges(0, n, n).iter().map(|r| r.1).sum::<usize>() / n
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the prefix store's RAM arena.
+    use super::*;
+
+    /// Whole 2 MiB blocks, and no row at all for a disk-only store.
+    #[test]
+    fn bufspec_prefix_store_arena_row() {
+        for nblocks in [0usize, 1, 4, 16] {
+            let ctx = format!("nblocks={nblocks}");
+            let table = Store::specs(nblocks);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            if nblocks == 0 {
+                assert!(table.is_empty(), "{ctx}");
+                continue;
+            }
+            assert_eq!(table.rows().len(), 1, "{ctx}");
+            assert_eq!(table.rows()[0].spec.bytes, nblocks * BLOCK, "{ctx}");
+            assert_eq!(
+                table.total(tenyak_cuda::bufspec::BufBacking::Device).unwrap(),
+                nblocks * BLOCK,
+                "{ctx}"
+            );
+        }
     }
 }

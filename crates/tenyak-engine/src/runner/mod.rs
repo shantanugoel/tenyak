@@ -6,6 +6,9 @@ use std::os::raw::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use tenyak_cuda::bufspec::{
+    check_drift, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+};
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{DeviceBuf, GraphExec, Lt, PinnedBuf, Stream};
 use tenyak_model::{CommonTextConfig, ModelArch, ModelConfig, ModelStore};
@@ -390,8 +393,7 @@ impl Runtime {
         label: &'static str,
     ) -> Result<Vec<f32>, String> {
         if self.logits_stage.bytes() < need * 2 {
-            self.logits_stage = tenyak_cuda::PinnedBuf::new(need * 2)
-                .map_err(|e| format!("logits staging: {e}"))?;
+            self.logits_stage = grow_logits_stage(need * 2)?;
         }
         let bits = unsafe { self.logits_stage.host_slice_mut::<u16>(need) };
         let rc = unsafe {
@@ -439,8 +441,7 @@ impl Runtime {
     ) -> Result<Vec<f32>, String> {
         let bytes = need * 4;
         if self.logits_stage.bytes() < bytes {
-            self.logits_stage = tenyak_cuda::PinnedBuf::new(bytes)
-                .map_err(|e| format!("logits staging: {e}"))?;
+            self.logits_stage = grow_logits_stage(bytes)?;
         }
         let staged = unsafe { self.logits_stage.host_slice_mut::<f32>(need) };
         let rc = unsafe {
@@ -487,24 +488,90 @@ impl Runtime {
         // recording graphs captured with the old buffer would write into freed memory
         self.drop_recording_graphs();
         self.stream.sync().map_err(|e| format!("sync: {e}"))?;
-        self.snap_buf = Some(DeviceBuf::new(want).map_err(|e| format!("snapshot buffer: {e}"))?);
+        self.snap_buf = Some(grow_snap_buf(want)?);
         Ok(())
     }
 
     pub(crate) fn ensure_extra_logits(&mut self, h: usize, vocab: usize) -> Result<&ExtraLogits, String> {
         if self.extra_logits.is_none() {
-            let n = EXTRA_LOGITS_ROWS;
-            let b = |bytes: usize, what: &str| {
-                DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))
-            };
-            self.extra_logits = Some(ExtraLogits {
-                input: b(n * h * 2, "prompt logits input")?,
-                idx: b(n * 4, "prompt logits rows")?,
-                out: b(n * vocab * 2, "prompt logits")?,
-            });
+            let table = prompt_logits_specs(h, vocab);
+            let mut cur = table.cursor().map_err(|e| e.to_string())?;
+            let input = alloc_row(&mut cur, "input", "prompt logits input")?;
+            let idx = alloc_row(&mut cur, "idx", "prompt logits rows")?;
+            let out = alloc_row(&mut cur, "out", "prompt logits")?;
+            cur.finish().map_err(|e| e.to_string())?;
+            let observed = [
+                BufObservation::root("input", None, BufBacking::Device, input.bytes(), input.as_ptr()),
+                BufObservation::root("idx", None, BufBacking::Device, idx.bytes(), idx.as_ptr()),
+                BufObservation::root("out", None, BufBacking::Device, out.bytes(), out.as_ptr()),
+            ];
+            check_drift("qwen4 prompt logits", table.rows(), &observed)
+                .map_err(|e| e.to_string())?;
+            self.extra_logits = Some(ExtraLogits { input, idx, out });
         }
         Ok(self.extra_logits.as_ref().expect("allocated above"))
     }
+}
+
+/// Allocate the next device row, keeping the owner's error context.
+fn alloc_row(cur: &mut BufCursor<'_>, name: &'static str, what: &str) -> Result<DeviceBuf, String> {
+    cur.alloc_device(name, None).map_err(|e| match e {
+        BufAllocError::Cuda { row, code } => {
+            format!("alloc {what} ({} bytes): {code}", row.spec.bytes)
+        }
+        other => other.to_string(),
+    })
+}
+
+/// The one row the pinned logits staging buffer is grown from (it starts at
+/// 4096 bytes and grows to whatever a 2- or 4-byte element row needs).
+pub(crate) fn logits_stage_specs(bytes: usize) -> BufTable {
+    BufTable::from_rows("logits staging", [BufRow::pinned("logits_stage", bytes)])
+}
+
+pub(crate) fn grow_logits_stage(bytes: usize) -> Result<PinnedBuf, String> {
+    let table = logits_stage_specs(bytes);
+    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+    let buf = cur.alloc_pinned("logits_stage", None).map_err(|e| match e {
+        BufAllocError::Cuda { row, code } => {
+            format!("logits staging: {code} ({} bytes)", row.spec.bytes)
+        }
+        other => other.to_string(),
+    })?;
+    cur.finish().map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// The one row the rollback snapshot buffer is allocated from: one segment at
+/// build, `max(n, 1)` segments at every growth.
+pub(crate) fn snap_buf_specs(bytes: usize) -> BufTable {
+    BufTable::from_rows("rollback snapshot", [BufRow::device("snap_buf", bytes)])
+}
+
+pub(crate) fn grow_snap_buf(bytes: usize) -> Result<DeviceBuf, String> {
+    let table = snap_buf_specs(bytes);
+    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+    let buf = cur.alloc_device("snap_buf", None).map_err(|e| match e {
+        BufAllocError::Cuda { row, code } => {
+            format!("snapshot buffer: {code} ({} bytes)", row.spec.bytes)
+        }
+        other => other.to_string(),
+    })?;
+    cur.finish().map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// The three lazily allocated prompt-logits buffers of one Qwen4 runtime:
+/// a bf16 input, the i32 row index and the bf16 output.
+pub(crate) fn prompt_logits_specs(h: usize, vocab: usize) -> BufTable {
+    BufTable::from_rows(
+        "qwen4 prompt logits",
+        [
+            BufRow::device("input", EXTRA_LOGITS_ROWS * h * 2),
+            BufRow::device("idx", EXTRA_LOGITS_ROWS * 4),
+            BufRow::device("out", EXTRA_LOGITS_ROWS * vocab * 2),
+        ],
+    )
 }
 
 /// Architecture-specific model runner.
@@ -1067,5 +1134,53 @@ mod graph_stats_tests {
             s.to_string(),
             "hit 1, capture 2, capture_failed 3, eager_miss 4, ungraphable 5 (15 passes); flushes 6 (evicted 7), invalidated 8"
         );
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the runtime's regrowth requests.
+    use super::*;
+
+    /// The pinned logits staging starts at 4096 bytes and grows to whatever a
+    /// 2- or 4-byte element row needs; it is host staging, not device payload.
+    #[test]
+    fn bufspec_logits_staging_row() {
+        for bytes in [4096usize, 2 * 248320, 4 * 248320] {
+            let ctx = format!("bytes={bytes}");
+            let table = logits_stage_specs(bytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows().len(), 1, "{ctx}");
+            assert_eq!(table.rows()[0].backing, BufBacking::Pinned, "{ctx}");
+            assert_eq!(table.total(BufBacking::Pinned).unwrap(), bytes, "{ctx}");
+            assert_eq!(table.committed().unwrap(), 0, "{ctx}");
+        }
+    }
+
+    /// The rollback snapshot buffer: one segment at build, `max(n, 1)`
+    /// segments at every growth.
+    #[test]
+    fn bufspec_rollback_snapshot_row() {
+        for bytes in [0usize, 256, 4 << 20] {
+            let table = snap_buf_specs(bytes);
+            table.validate().unwrap();
+            assert_eq!(table.rows()[0].spec.bytes, bytes);
+            assert_eq!(table.total(BufBacking::Device).unwrap(), bytes);
+        }
+    }
+
+    /// The lazily allocated Qwen4 prompt logits.
+    #[test]
+    fn bufspec_qwen4_prompt_logits_table() {
+        for (h, v) in [(64usize, 100usize), (2048, 248320)] {
+            let ctx = format!("h={h} v={v}");
+            let table = prompt_logits_specs(h, v);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let rows = table.rows();
+            assert_eq!(rows.len(), 3, "{ctx}");
+            assert_eq!(rows[0].spec.bytes, EXTRA_LOGITS_ROWS * h * 2, "{ctx}");
+            assert_eq!(rows[1].spec.bytes, EXTRA_LOGITS_ROWS * 4, "{ctx}");
+            assert_eq!(rows[2].spec.bytes, EXTRA_LOGITS_ROWS * v * 2, "{ctx}");
+        }
     }
 }

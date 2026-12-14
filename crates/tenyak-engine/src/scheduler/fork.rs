@@ -470,6 +470,28 @@ impl Scheduler {
         }
     }
 
+    /// One unrounded raw snapshot for a due fork point: the state exactly as
+    /// `prefix_snapshot_bytes` reports it.
+    fn fork_snapshot_specs(bytes: usize) -> tenyak_cuda::bufspec::BufTable {
+        tenyak_cuda::bufspec::BufTable::from_rows(
+            "fork point snapshot",
+            [tenyak_cuda::bufspec::BufRow::device("fork_snapshot", bytes)],
+        )
+    }
+
+    fn fork_snapshot_row(bytes: usize) -> Result<tenyak_cuda::DeviceBuf, String> {
+        let table = Self::fork_snapshot_specs(bytes);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let buf = cur.alloc_device("fork_snapshot", None).map_err(|e| match e {
+            tenyak_cuda::bufspec::BufAllocError::Cuda { row, code } => {
+                format!("{} bytes: cuda {code}", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        cur.finish().map_err(|e| e.to_string())?;
+        Ok(buf)
+    }
+
     /// Save the running state of the groups whose choices wait for a slot
     /// (after the head fill of the call that ended their prompt).
     pub(super) fn save_fork_points(&mut self) {
@@ -486,8 +508,7 @@ impl Scheduler {
             let saved = if bytes == 0 {
                 Ok(None)
             } else {
-                tenyak_cuda::DeviceBuf::new(bytes)
-                    .map_err(|e| format!("{bytes} bytes: cuda {e}"))
+                Self::fork_snapshot_row(bytes)
                     .and_then(|buf| self.engine.prefix_save(pt.parent_slot, &buf, 0).map(|_| Some(buf)))
             };
             match saved {
@@ -529,6 +550,25 @@ impl Scheduler {
             .collect();
         for p in orphans {
             self.end_children(p, FinishReason::Cancelled, report);
+        }
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the fork point snapshot's request.
+    use super::*;
+
+    /// One unrounded raw snapshot per due point with waiters.
+    #[test]
+    fn bufspec_fork_snapshot_row() {
+        for bytes in [1usize, 4096, 1 << 20] {
+            let ctx = format!("bytes={bytes}");
+            let table = Scheduler::fork_snapshot_specs(bytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows().len(), 1, "{ctx}");
+            assert_eq!(table.rows()[0].spec.bytes, bytes, "{ctx}");
+            assert_eq!(table.total(tenyak_cuda::bufspec::BufBacking::Device).unwrap(), bytes, "{ctx}");
         }
     }
 }
