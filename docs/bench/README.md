@@ -57,6 +57,13 @@ The KV cache is allocated up front, so the minimum is reached while the weights 
 (Inkling) and does not depend much on how full the slot is. `memplan`'s "headroom" overstates what is really
 left by 8–9 GiB for Qwen4 and 9.5–10 GiB for Inkling (CUDA context, allocator slack and whatever else the plan leaves out),
 consistently across every run: a `memplan` headroom of about 17 GiB (Qwen4) or 18 GiB (Inkling) is what 8 GiB of real headroom takes.
+
+What the per-model tables are and are not: their rows are historical measurements (2026-12-13, binaries from `96bff14`),
+not re-measured by changes that only describe allocations and change none (#112); their `memplan` columns are the plan's
+arithmetic, not a measurement — it leaves out what it does not count (the CUDA context, allocator fragmentation, the
+cuBLASLt workspace and the lazily allocated buffers its own output lists), which is why the headroom overstates the real
+minimum; and the CLI's CUDA requirement differs per model: Qwen4's `memplan` touches no GPU, while Inkling's still asks the
+device for its memory and the VMM granularity (the GPU-free Inkling CLI is #113's).
 Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#verified-maximum-context-4-slots) and [`inkling-2-mini.md`](inkling-2-mini.md#verified-maximum-context-4-slots).
 
 ## Method

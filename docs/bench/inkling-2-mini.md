@@ -274,7 +274,9 @@ Every passing run: four short chats correct, the long answer a correct one-sente
 streaming slots kept decoding during the long prefill, a short chat correct afterwards, `oom_kill` unchanged. (The first
 384k run's long answer was empty: the 64-token cap ended inside Inkling's reasoning. The memory numbers stand; the re-run
 at 512k and the fp8 runs allowed 1,500 tokens.) `memplan`'s headroom overstated the real minimum by 9.5–10.1 GiB in every run
-that completed, so about 18 GiB of plan headroom is what 8 GiB of real `MemAvailable` takes.
+that completed, so about 18 GiB of plan headroom is what 8 GiB of real `MemAvailable` takes. The rows are historical and the
+`memplan` columns are the plan's arithmetic, not a measurement: [`README.md`](README.md#verified-maximum-context) says
+what the plan leaves out and what the Inkling CLI still asks the device for.
 
 ## Boot
 

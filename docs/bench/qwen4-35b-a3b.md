@@ -304,9 +304,11 @@ TENYAK_DFLASH=models/dflash2 tools/gpu --exclusive ./target/release/tenyak-serve
 Every passing run: four short chats correct, the long answer sensible (a one-sentence summary of the corpus), the
 three streaming slots kept decoding through the long prefill, a short chat correct afterwards, `oom_kill` unchanged.
 
-`memplan`'s headroom overstated the real minimum by 8.0–8.7 GiB in the nine Qwen4 configs that ran (7.5 GiB in the 768k
-run that the watchdog stopped while the weights were still warming): 18.3 planned against 9.73, 13.1 against 5.08, 17.7
-against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailable` takes.
+`memplan`'s headroom overstated the real minimum by 8.0–8.7 GiB in the nine Qwen4 configs that ran (12.2 − 5.88 = 6.32 GiB
+in the 768k run that the watchdog stopped while the weights were still warming): 18.3 planned against 9.73, 13.1 against 5.08, 17.7
+against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailable` takes. The rows are historical and the
+`memplan` columns are the plan's arithmetic, not a measurement: [`README.md`](README.md#verified-maximum-context) says
+what the plan leaves out.
 
 **Re-run with #71's coded hyper-connection weights.** `memplan` keeps the 0.66 GiB slab on all four recommended
 rows — 17.7 / 30.5 / 18.8 / 17.1 GiB of plan headroom, each above the 16.7 GiB plan threshold stated above — while
