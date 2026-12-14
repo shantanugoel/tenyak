@@ -15,9 +15,11 @@ same CPU-only Python test command.
 """
 
 import contextlib
+import datetime
 import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -29,6 +31,7 @@ import sys
 import time
 import types
 import unittest
+from unittest import mock
 
 REAL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = os.path.join(REAL_ROOT, "tmp", f"quiet-tests-{os.getpid()}")
@@ -803,6 +806,90 @@ class QuietTest(unittest.TestCase):
         g.stages, g.stage_at = list(stages), 0
         g.baseline = {"commit": "x", "metrics": {}}
         return g, mod
+
+    def test_unit_preserves_outer_run(self):
+        """#168: the two suites `tools/gate unit` runs build Gates of their own, in the
+        same second as the gate that started them.  Each must build them under a root of
+        its own and clean up only that root: the outer run directory, its logs and both
+        reports have to survive the row."""
+        import test_gate_models
+        import test_knob_policy
+        marker_bytes = b"the outer gate's own run directory\n"
+        # the suites run in full against the disposable outer checkout, so it needs what
+        # `cpu_items()` and `env_check()` read from their ROOT
+        if os.path.isdir(os.path.join(REAL_ROOT, "models", "inkling-2-mini")):
+            os.makedirs(os.path.join(self.main, "models", "inkling-2-mini"), exist_ok=True)
+        os.symlink(os.path.join(REAL_ROOT, "kernels"), os.path.join(self.main, "kernels"))
+        cases = (("quiet lock tests", test_gate_models, test_gate_models.GateModelsTest, 11),
+                 ("knob policy tests", test_knob_policy, test_knob_policy.KnobPolicyTest, 23))
+        for label, suite, cls, second in cases:
+            with self.subTest(label):
+                # a real value, built before `datetime.datetime` is patched
+                stamp = datetime.datetime(2026, 1, 2, 3, 4, second)
+                inner = {}
+                with mock.patch("datetime.datetime") as clock:
+                    clock.now.return_value = stamp  # the outer gate and every inner Gate share this second
+                    outer, mod = self.gate(self.main)
+                    outer.cur_stage = "unit"
+                    marker = os.path.join(outer.dir, "logs", "outer.marker")
+                    with open(marker, "wb") as f:
+                        f.write(marker_bytes)
+                    # the suite's own loader, redirected to the disposable outer checkout for a
+                    # no-argument import (an explicit fixture root still works), and recording
+                    # the root every Gate is built on
+                    loader, built_on = suite.gate_module, []
+
+                    def gate_module(root=None, _loader=loader):
+                        m = _loader(self.main if root is None else root)
+                        real_init = m.Gate.__init__
+
+                        def init(gate, args):
+                            built_on.append(os.path.realpath(m.ROOT))
+                            return real_init(gate, args)
+
+                        m.Gate.__init__ = init
+                        return m
+
+                    rows = [i for i in outer.unit_items() if i[1] == label]
+                    self.assertEqual(len(rows), 1, f"{label}: exactly one unit row")
+                    outer.unit_items = lambda _rows=rows: _rows
+
+                    def run(name, cmd, env=None, **_):
+                        # the row's own suite, in process: real setUp, tearDown and cleanups
+                        tests = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
+                        buf = io.StringIO()
+                        res = unittest.TextTestRunner(stream=buf).run(tests)
+                        inner.update(want=tests.countTestCases(), ran=res.testsRun, out=buf.getvalue(),
+                                     bad=(len(res.failures), len(res.errors), len(res.skipped)))
+                        outer.log_step(name, cmd, inner["out"], 0, outer.t0, None, env)
+                        return 0, inner["out"]
+
+                    outer.run = run
+                    with mock.patch.object(suite, "gate_module", gate_module):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            outer.stage_unit()
+                # the outer run directory is the outer gate's: check the marker first, so a
+                # suite that deleted it fails here rather than inside `finish`
+                self.assertTrue(os.path.exists(marker), "the row's suite deleted the outer gate's run directory")
+                with open(marker, "rb") as f:
+                    self.assertEqual(f.read(), marker_bytes)
+                self.assertEqual(inner["ran"], inner["want"], inner["out"])
+                self.assertEqual(inner["bad"], (0, 0, 0), inner["out"])
+                self.assertEqual([(s, n, o) for s, n, o, _ in outer.checks], [("unit", label, True)], outer.checks)
+                log = os.path.join(outer.dir, "logs", re.sub(r"[^A-Za-z0-9_.-]+", "_", label) + ".log")
+                self.assertTrue(os.path.exists(log), log)
+                # and no Gate was built on a root the suite does not own
+                self.assertTrue(built_on, "the suites must build at least one Gate")
+                self.assertNotIn(os.path.realpath(self.main), built_on,
+                                 "a Gate was built on the outer checkout's root")
+                self.assertNotIn(os.path.realpath(REAL_ROOT), built_on,
+                                 "a Gate was built on the real checkout's root")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = outer.finish("abc123456", True, outer.t0)
+                self.assertEqual(rc, 0)
+                report = pathlib.Path(outer.dir, "report.md").read_text()
+                self.assertTrue(report.startswith("# gate PASS"), report[:120])
+                self.assertTrue(os.path.exists(os.path.join(outer.dir, "report.json")))
 
     def test_gate_dispatch_takes_the_window_only_for_host_work(self):
         g, mod = self.gate(self.main)
