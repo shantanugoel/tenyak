@@ -182,6 +182,26 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
     fn ty_qsa_indexer_workspace(t: c_int, s: c_int, max_groups: c_int, bytes: *mut usize) -> c_int;
+    fn ty_qsa_score_rows(
+        qk_raw: *const c_void,
+        q_norm_w: *const c_void,
+        idx_k_cache: *const c_void,
+        cos_tab: *const f32,
+        sin_tab: *const f32,
+        slot: *const c_int,
+        pos: *const c_int,
+        rpos: *const c_int,
+        scores: *mut f32,
+        t: c_int,
+        hq_idx: c_int,
+        d_idx: c_int,
+        rotary_dim: c_int,
+        compress_ratio: c_int,
+        max_groups: c_int,
+        eps: f32,
+        mode: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_qsa_select_rows_workspace(
         t: c_int,
         max_groups: c_int,
@@ -822,6 +842,51 @@ pub fn qsa_indexer_workspace_bytes(t: usize, s: usize, max_groups: usize) -> usi
     let mut b = 0usize;
     unsafe { ty_qsa_indexer_workspace(t as c_int, s as c_int, max_groups as c_int, &mut b) };
     b
+}
+
+/// Which scorer [`qsa_score_rows`] runs (the check's entry, see `tenyak_api.h`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QsaScoreMode {
+    /// the legacy `k_qsa_score` with the production chunking: the oracle
+    Legacy = 0,
+    /// the decode scorer `k_qsa_score_dec` with the production grid (an error for a shape without
+    /// an instance, never a fall-back to the legacy kernel)
+    Decode = 1,
+    /// the decode scorer with the head sum reversed: the check's negative control
+    DecodeReversedHeads = -1,
+}
+
+/// One scoring launch over a finished pool: `scores[t][g]` for the visible groups of each row
+/// (`slot[t]`, `pos[t]`, rotary row `rpos[t]` or `pos[t]` when `rpos` is null), by the scorer
+/// `mode` picks.  `qk_raw` is `[t][hq_idx + 1][d_idx]` bf16, `idx_k_cache` `[S][max_groups][d_idx]`.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_score_rows(
+    s: &Stream,
+    qk_raw: *const c_void,
+    q_norm_w: *const c_void,
+    idx_k_cache: *const c_void,
+    cos_tab: *const f32,
+    sin_tab: *const f32,
+    slot: *const i32,
+    pos: *const i32,
+    rpos: *const i32,
+    scores: *mut f32,
+    t: usize,
+    hq_idx: usize,
+    d_idx: usize,
+    rotary_dim: usize,
+    compress_ratio: usize,
+    max_groups: usize,
+    eps: f32,
+    mode: QsaScoreMode,
+) -> CudaResult<()> {
+    check(unsafe {
+        ty_qsa_score_rows(
+            qk_raw, q_norm_w, idx_k_cache, cos_tab, sin_tab, slot, pos, rpos, scores, t as c_int,
+            hq_idx as c_int, d_idx as c_int, rotary_dim as c_int, compress_ratio as c_int,
+            max_groups as c_int, eps, mode as c_int, s.as_ptr(),
+        )
+    })
 }
 
 /// Which select [`qsa_select_rows`] runs (the check's entry, see `tenyak_api.h`).

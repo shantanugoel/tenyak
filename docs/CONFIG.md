@@ -224,10 +224,10 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_HC_SMALL_MAX_T` | 16 | largest T on the decode-sized HC kernels; `0` = the unfused hyper-connection path. 1..15, and 0 while speculating, are refused at start-up (they break speculative == plain), as is a value that is not a non-negative integer |
 | `TENYAK_LT_TUNE`, `TENYAK_LT_CACHE` | on | cuBLASLt autotuning and its plan cache |
 | `TENYAK_GDN_CHUNK2` | on | `0` uses the older GDN chunk kernel |
-| `TENYAK_QSA_SCORER` | `mma` | `tiled` / `old` select the CUDA-core indexer scorers |
+| `TENYAK_QSA_SCORER` | `mma` | `tiled` / `old` select the CUDA-core indexer scorers; `old` also turns off the decode scorer (T < 32), so `k_qsa_score` serves every row count |
 | `TENYAK_QSA_MMA_CHUNK` | ~512 blocks | group split of the tensor-core scorer |
 | `TENYAK_QSA_TC_COMPACT` | on | `0` disables per-warp selection compaction in TC attention |
-| `TENYAK_QSA_SELFCHECK=N` | off | indexer scores vs the FMA scorer, and selections vs the **lowest-index** `bsearch` select (so rows with more ties at the threshold than slots to fill differ by design; differing rows get an fp64 exact top-k). Not a bit-exact oracle for the select: use `TENYAK_QSA_EXACTCHECK` |
+| `TENYAK_QSA_SELFCHECK=N` | off | indexer scores vs the legacy FMA scorer `k_qsa_score` (the tiled / mma scorers at T >= 32, the decode scorer at T < 32), and selections vs the **lowest-index** `bsearch` select (so rows with more ties at the threshold than slots to fill differ by design; differing rows get an fp64 exact top-k). Not a bit-exact oracle for the select: use `TENYAK_QSA_EXACTCHECK`. Skipped under graph capture, so set `TENYAK_GRAPH_MAX_T=0` for a decode |
 | `TENYAK_QSA_EXACTCHECK=N` | off | the first N indexer calls (whose largest position is `>= TENYAK_QSA_EXACTCHECK_MIN_POS`, default 0) also run the pre-batching scorer launch and the legacy `k_qsa_select`, and compare `out_idx` byte for byte with what the production path wrote, plus the production scores (and tile maxima) of the last row batch. One line per call: `path=legacy\|multiblock\|tilemax batches=B: out_idx IDENTICAL, last-batch scores BIT-IDENTICAL (binding rows, n_eq>need rows, v==0 rows, ...)`. It synchronises and allocates `T x max_groups x 4 + T x idx_width x 4` B (a score matrix for the legacy scorer and an index matrix: the production path reuses `qsa_ws`): at 512k use `--chunk 4096`. Skipped under graph capture (`TENYAK_GRAPH_MAX_T=0`) |
 | `TENYAK_QSA_TC_SELFCHECK=N` | off | TC attention, compacted vs uncompacted |
 | `TENYAK_QSA_ATTN_SELFCHECK=N` | off | TC attention vs the FMA `k_qsa_attn` |
@@ -236,7 +236,7 @@ validated ([`DEVELOPING.md`](DEVELOPING.md)).
 | `TENYAK_QSA_MB_SLICE` | 4096 | groups per multi-block slice; blocks per row = ceil(max_groups / slice), at most 64 and `256 / T` |
 | `TENYAK_QSA_TM_MIN_GROUPS` | 8192 | smallest `max_groups` that takes the tile-max select |
 | `TENYAK_QSA_SCORE_WS_MIB` | 512 | the indexer scores T rows in batches that fit this many MiB of score (and tile-max) buffer, a multiple of 64 rows; `qsa_ws` is sized with it |
-| `TENYAK_QSA_SCORE_GPB` | 64 | fewest groups per block in the tensor-core scorer |
+| `TENYAK_QSA_SCORE_GPB` | 64 | fewest groups per block of the legacy CUDA-core `k_qsa_score` launch: the fallback for shapes without a decode or tiled instance, `TENYAK_QSA_SCORER=old`, and the `TENYAK_QSA_SELFCHECK` reference. The decode scorer (T < 32) sizes its grid from its own occupancy and ignores it; the tiled and tensor-core scorers chunk by themselves |
 | `TENYAK_QSA_TIMING=1` | off | cudaEvent split of the indexer into pool, score and select; it synchronises, so at decode it needs `TENYAK_GRAPH_MAX_T=0` |
 | `TENYAK_MROPE=0` | on | plain positions for image rows (measures M-RoPE's effect) |
 | `TENYAK_MROPE_POOL=1`, `TENYAK_MROPE_TRACE=1` | off | start the image rotary pool at one row (exercises growth); log where image rows land |
