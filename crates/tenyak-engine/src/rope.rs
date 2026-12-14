@@ -9,6 +9,7 @@
 //! rounding it to bf16 changes the indexer scores enough to move the QSA block
 //! selection.
 
+use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{DeviceBuf, Stream};
 use tenyak_model::TextConfig;
 
@@ -26,15 +27,25 @@ impl RopeTable {
         Self::with_extra(cfg, stream, max_pos, 0)
     }
 
+    /// The two ordered requests the table allocates: `cos`, then `sin`, each
+    /// `(max_pos + extra) * rotary_dim * 4` bytes.  Pure: no GPU, no allocation.
+    pub fn specs(cfg: &TextConfig, max_pos: usize, extra: usize) -> Result<[BufRow; 2], String> {
+        let rotary_dim = cfg.rotary_dim();
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
+            return Err(format!("bad rotary_dim {rotary_dim}"));
+        }
+        let bytes = (max_pos + extra) * rotary_dim * 4;
+        Ok([BufRow::device("rope_cos", bytes), BufRow::device("rope_sin", bytes)])
+    }
+
     /// The table for positions `0..max_pos`, followed by `extra` rows that
     /// start zeroed and are written per image with [`mrope_rows`]: an image
     /// token's T, H and W positions differ, so its cos/sin is not any row of
     /// the plain table.
     pub fn with_extra(cfg: &TextConfig, stream: &Stream, max_pos: usize, extra: usize) -> Result<Self, String> {
         let rotary_dim = cfg.rotary_dim();
-        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
-            return Err(format!("bad rotary_dim {rotary_dim}"));
-        }
+        let table = BufTable::from_array("rope table", Self::specs(cfg, max_pos, extra)?);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let half = rotary_dim / 2;
         let theta = cfg.rope_parameters.rope_theta;
 
@@ -62,9 +73,10 @@ impl RopeTable {
 
         cos.resize((max_pos + extra) * rotary_dim, 0.0);
         sin.resize((max_pos + extra) * rotary_dim, 0.0);
-        let bytes = (max_pos + extra) * rotary_dim * 4;
-        let cos_buf = DeviceBuf::new(bytes).map_err(|e| format!("rope cos alloc: {e}"))?;
-        let sin_buf = DeviceBuf::new(bytes).map_err(|e| format!("rope sin alloc: {e}"))?;
+        let cos_bytes = cur.next_device("rope_cos", None).map_err(|e| e.to_string())?;
+        let sin_bytes = cur.next_device("rope_sin", None).map_err(|e| e.to_string())?;
+        let cos_buf = DeviceBuf::new(cos_bytes).map_err(|e| format!("rope cos alloc: {e}"))?;
+        let sin_buf = DeviceBuf::new(sin_bytes).map_err(|e| format!("rope sin alloc: {e}"))?;
         cos_buf
             .copy_from_host(&cos)
             .map_err(|e| format!("rope cos H2D: {e}"))?;
@@ -72,6 +84,7 @@ impl RopeTable {
             .copy_from_host(&sin)
             .map_err(|e| format!("rope sin H2D: {e}"))?;
         stream.sync().map_err(|e| format!("rope sync: {e}"))?;
+        cur.finish().map_err(|e| e.to_string())?;
 
         Ok(Self {
             max_pos,
@@ -100,9 +113,15 @@ impl RopeTable {
         let bytes = rows * self.rotary_dim * 4;
         let old = self.rows() * self.rotary_dim * 4;
         let zeros = vec![0u8; bytes - old];
+        let table = BufTable::from_array(
+            "rope grow",
+            [BufRow::device("rope_cos", bytes), BufRow::device("rope_sin", bytes)],
+        );
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(2);
-        for src in [&self.cos, &self.sin] {
-            let dst = DeviceBuf::new(bytes).map_err(|e| format!("rope grow alloc: {e}"))?;
+        for (name, src) in [("rope_cos", &self.cos), ("rope_sin", &self.sin)] {
+            let n = cur.next_device(name, None).map_err(|e| e.to_string())?;
+            let dst = DeviceBuf::new(n).map_err(|e| format!("rope grow alloc: {e}"))?;
             for (d, s, n, kind) in [
                 (dst.as_ptr() as *mut u8, src.as_ptr() as *const u8, old, tenyak_cuda::MEMCPY_DEVICE_TO_DEVICE),
                 (unsafe { (dst.as_ptr() as *mut u8).add(old) }, zeros.as_ptr(), bytes - old, tenyak_cuda::MEMCPY_HOST_TO_DEVICE),
@@ -115,6 +134,7 @@ impl RopeTable {
             out.push(dst);
         }
         stream.sync().map_err(|e| format!("rope grow sync: {e}"))?;
+        cur.finish().map_err(|e| e.to_string())?;
         let sin = out.pop().unwrap();
         let cos = out.pop().unwrap();
         Ok(Self { max_pos: self.max_pos, rotary_dim: self.rotary_dim, cos, sin })

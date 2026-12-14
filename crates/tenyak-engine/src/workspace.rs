@@ -4,6 +4,7 @@
 //! Nothing here is per-sequence; the sequence-dependent state lives in
 //! [`crate::state::StatePool`].
 
+use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation, BufRow, BufTable};
 use tenyak_cuda::DeviceBuf;
 use tenyak_model::TextConfig;
 
@@ -230,23 +231,67 @@ impl WorkspaceSizes {
         }
     }
 
-    /// The bytes [`Workspace::device_bytes`] counts: every buffer but the
-    /// `ple_conv_out` alias.
-    pub fn owned_total(&self) -> usize {
+    /// The ordered requests [`Workspace::new`] allocates from: `ple_key`, its
+    /// `ple_conv_out` view, then `hidden` through `row_idx` (46 roots and one
+    /// view).  Pure arithmetic: no GPU, no allocation.
+    pub fn specs(&self) -> [BufRow; 47] {
         [
-            self.hidden, self.normed, self.mix_w, self.lowrank, self.mixed, self.inj,
-            self.hc_inv, self.block_out, self.emb, self.qkv, self.z, self.a, self.b, self.core,
-            self.q, self.k, self.v, self.attn, self.idx_qk,
-            self.gdn_q, self.gdn_k, self.gdn_v, self.idx_out, self.router_logits,
-            self.route_w, self.route_w_bf16, self.route_idx, self.expert_out,
-            self.sh_gate, self.sh_up, self.sh_out, self.sh_gate_sig, self.ple_emb,
-            self.ple_key, self.ple_val, self.ple_gated, self.ple_gated_n,
-            self.token_ids, self.positions, self.rope_pos, self.slots,
-            self.group_start, self.group_slot,
-            self.logits, self.logits_in, self.row_idx,
+            BufRow::device("ple_key", self.ple_key),
+            BufRow::alias("ple_conv_out", BufBacking::Device, "ple_key", self.ple_conv_out),
+            BufRow::device("hidden", self.hidden),
+            BufRow::device("normed", self.normed),
+            BufRow::device("mix_w", self.mix_w),
+            BufRow::device("lowrank", self.lowrank),
+            BufRow::device("mixed", self.mixed),
+            BufRow::device("inj", self.inj),
+            BufRow::device("hc_inv", self.hc_inv),
+            BufRow::device("block_out", self.block_out),
+            BufRow::device("emb", self.emb),
+            BufRow::device("qkv", self.qkv),
+            BufRow::device("z", self.z),
+            BufRow::device("a", self.a),
+            BufRow::device("b", self.b),
+            BufRow::device("core", self.core),
+            BufRow::device("gdn_q", self.gdn_q),
+            BufRow::device("gdn_k", self.gdn_k),
+            BufRow::device("gdn_v", self.gdn_v),
+            BufRow::device("q", self.q),
+            BufRow::device("k", self.k),
+            BufRow::device("v", self.v),
+            BufRow::device("attn", self.attn),
+            BufRow::device("idx_qk", self.idx_qk),
+            BufRow::device("idx_out", self.idx_out),
+            BufRow::device("router_logits", self.router_logits),
+            BufRow::device("route_w", self.route_w),
+            BufRow::device("route_w_bf16", self.route_w_bf16),
+            BufRow::device("route_idx", self.route_idx),
+            BufRow::device("expert_out", self.expert_out),
+            BufRow::device("sh_gate", self.sh_gate),
+            BufRow::device("sh_up", self.sh_up),
+            BufRow::device("sh_out", self.sh_out),
+            BufRow::device("sh_gate_sig", self.sh_gate_sig),
+            BufRow::device("ple_emb", self.ple_emb),
+            BufRow::device("ple_val", self.ple_val),
+            BufRow::device("ple_gated", self.ple_gated),
+            BufRow::device("ple_gated_n", self.ple_gated_n),
+            BufRow::device("token_ids", self.token_ids),
+            BufRow::device("positions", self.positions),
+            BufRow::device("rope_pos", self.rope_pos),
+            BufRow::device("slots", self.slots),
+            BufRow::device("group_start", self.group_start),
+            BufRow::device("group_slot", self.group_slot),
+            BufRow::device("logits", self.logits),
+            BufRow::device("logits_in", self.logits_in),
+            BufRow::device("row_idx", self.row_idx),
         ]
-        .iter()
-        .sum()
+    }
+
+    /// The bytes [`Workspace::device_bytes`] counts: the table's device roots,
+    /// which is every buffer but the `ple_conv_out` view (checked arithmetic).
+    pub fn owned_total(&self) -> Result<usize, String> {
+        BufTable::from_array("qwen4 workspace", self.specs())
+            .total(BufBacking::Device)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -258,9 +303,14 @@ impl Workspace {
     /// `logits_rows` is how many rows of logits to keep: 1 is enough for
     /// decode and for prefill (only the last position is sampled), and avoids
     /// allocating `max_tokens * vocab` which is gigabytes for a long prefill.
+    ///
+    /// Every buffer is allocated from [`WorkspaceSizes::specs`], in the table's
+    /// order, and checked against it afterwards.
     pub fn new(cfg: &TextConfig, max_tokens: usize, logits_rows: usize) -> Result<Self, String> {
         let t = max_tokens;
         let sz = WorkspaceSizes::new(cfg, max_tokens, logits_rows);
+        let table = BufTable::from_array("qwen4 workspace", sz.specs());
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
 
         // `ple_conv_out` aliases `ple_key`.  Their liveness is disjoint inside
         // a forward: in `Qwen4Runner::ple_device`, `ple_key` is written by the
@@ -273,85 +323,154 @@ impl Workspace {
         // Do NOT alias `ple_gated_n` here instead: `k_causal_conv1d_dilated_slots`
         // reads rows `t-9..t` in the same thread loop that writes row `t`, so an
         // in-place alias would corrupt the result.
-        let ple_key = b(sz.ple_key, "ple_key")?;
+        let ple_key = b(cur.next_device("ple_key", None).map_err(|e| e.to_string())?, "ple_key")?;
         // SAFETY: the view is the same size as `ple_key` and does not outlive
         // it -- both are fields of this struct, and `ple_key` owns the bytes.
-        let ple_conv_out = unsafe { DeviceBuf::borrowed(ple_key.as_ptr(), sz.ple_conv_out) };
+        let ple_conv_out = unsafe {
+            cur.borrow("ple_conv_out", None, &ple_key, 0)
+                .map_err(|e| e.to_string())?
+        };
 
+        let mut d = |name: &'static str| -> Result<DeviceBuf, String> {
+            let bytes = cur.next_device(name, None).map_err(|e| e.to_string())?;
+            b(bytes, name)
+        };
         let ws = Self {
             max_tokens: t,
             ple_key,
             ple_conv_out,
-            hidden: b(sz.hidden, "hidden")?,
-            normed: b(sz.normed, "normed")?,
-            mix_w: b(sz.mix_w, "mix_w")?,
-            lowrank: b(sz.lowrank, "lowrank")?,
-            mixed: b(sz.mixed, "mixed")?,
-            inj: b(sz.inj, "inj")?,
-            hc_inv: b(sz.hc_inv, "hc_inv")?,
-            block_out: b(sz.block_out, "block_out")?,
-            emb: b(sz.emb, "emb")?,
+            hidden: d("hidden")?,
+            normed: d("normed")?,
+            mix_w: d("mix_w")?,
+            lowrank: d("lowrank")?,
+            mixed: d("mixed")?,
+            inj: d("inj")?,
+            hc_inv: d("hc_inv")?,
+            block_out: d("block_out")?,
+            emb: d("emb")?,
 
-            qkv: b(sz.qkv, "qkv")?,
-            z: b(sz.z, "z")?,
-            a: b(sz.a, "a")?,
-            b: b(sz.b, "b")?,
-            core: b(sz.core, "core")?,
-            gdn_q: b(sz.gdn_q, "gdn_q")?,
-            gdn_k: b(sz.gdn_k, "gdn_k")?,
-            gdn_v: b(sz.gdn_v, "gdn_v")?,
+            qkv: d("qkv")?,
+            z: d("z")?,
+            a: d("a")?,
+            b: d("b")?,
+            core: d("core")?,
+            gdn_q: d("gdn_q")?,
+            gdn_k: d("gdn_k")?,
+            gdn_v: d("gdn_v")?,
 
-            q: b(sz.q, "q")?,
-            k: b(sz.k, "k")?,
-            v: b(sz.v, "v")?,
-            attn: b(sz.attn, "attn")?,
-            idx_qk: b(sz.idx_qk, "idx_qk")?,
-            idx_out: b(sz.idx_out, "idx_out")?,
+            q: d("q")?,
+            k: d("k")?,
+            v: d("v")?,
+            attn: d("attn")?,
+            idx_qk: d("idx_qk")?,
+            idx_out: d("idx_out")?,
 
-            router_logits: b(sz.router_logits, "router_logits")?,
-            route_w: b(sz.route_w, "route_w")?,
-            route_w_bf16: b(sz.route_w_bf16, "route_w_bf16")?,
-            route_idx: b(sz.route_idx, "route_idx")?,
-            expert_out: b(sz.expert_out, "expert_out")?,
-            sh_gate: b(sz.sh_gate, "sh_gate")?,
-            sh_up: b(sz.sh_up, "sh_up")?,
-            sh_out: b(sz.sh_out, "sh_out")?,
-            sh_gate_sig: b(sz.sh_gate_sig, "sh_gate_sig")?,
+            router_logits: d("router_logits")?,
+            route_w: d("route_w")?,
+            route_w_bf16: d("route_w_bf16")?,
+            route_idx: d("route_idx")?,
+            expert_out: d("expert_out")?,
+            sh_gate: d("sh_gate")?,
+            sh_up: d("sh_up")?,
+            sh_out: d("sh_out")?,
+            sh_gate_sig: d("sh_gate_sig")?,
 
-            ple_emb: b(sz.ple_emb, "ple_emb")?,
+            ple_emb: d("ple_emb")?,
 
-            ple_val: b(sz.ple_val, "ple_val")?,
-            ple_gated: b(sz.ple_gated, "ple_gated")?,
-            ple_gated_n: b(sz.ple_gated_n, "ple_gated_n")?,
+            ple_val: d("ple_val")?,
+            ple_gated: d("ple_gated")?,
+            ple_gated_n: d("ple_gated_n")?,
 
-            token_ids: b(sz.token_ids, "token_ids")?,
-            positions: b(sz.positions, "positions")?,
-            rope_pos: b(sz.rope_pos, "rope_pos")?,
+            token_ids: d("token_ids")?,
+            positions: d("positions")?,
+            rope_pos: d("rope_pos")?,
             mrope: std::cell::Cell::new(false),
-            slots: b(sz.slots, "slots")?,
-            group_start: b(sz.group_start, "group_start")?,
-            group_slot: b(sz.group_slot, "group_slot")?,
+            slots: d("slots")?,
+            group_start: d("group_start")?,
+            group_slot: d("group_slot")?,
 
-            logits: b(sz.logits, "logits")?,
-            logits_in: b(sz.logits_in, "logits_in")?,
-            row_idx: b(sz.row_idx, "row_idx")?,
+            logits: d("logits")?,
+            logits_in: d("logits_in")?,
+            row_idx: d("row_idx")?,
             logits_rows,
         };
-        // the plan (`Workspace::plan_bytes`) is what `memplan` and the
-        // startup memory check count: it must be what was allocated
-        if ws.device_bytes() != sz.owned_total() {
-            return Err(format!(
-                "qwen4 workspace plan drifted from the workspace: planned {} bytes, allocated {}",
-                sz.owned_total(),
-                ws.device_bytes()
-            ));
-        }
+        cur.finish().map_err(|e| e.to_string())?;
+
+        // The table is what `Workspace::plan_bytes` (and so `memplan` and the
+        // startup memory check) counts: what was allocated must be exactly
+        // what it asked for, key for key, and the view must really be a view
+        // of `ple_key`.
+        let observed: Vec<BufObservation> = table
+            .rows()
+            .iter()
+            .zip(ws.buffers())
+            .map(|(row, (name, buf))| match row.spec.alias_of {
+                None => BufObservation::root(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr()),
+                Some(root) => {
+                    BufObservation::view(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr(), (root, None))
+                }
+            })
+            .collect();
+        check_drift("qwen4 workspace", table.rows(), &observed).map_err(|e| e.to_string())?;
         Ok(ws)
+    }
+
+    /// The live buffers in the order [`WorkspaceSizes::specs`] asks for them.
+    pub fn buffers(&self) -> [(&'static str, &DeviceBuf); 47] {
+        [
+            ("ple_key", &self.ple_key),
+            ("ple_conv_out", &self.ple_conv_out),
+            ("hidden", &self.hidden),
+            ("normed", &self.normed),
+            ("mix_w", &self.mix_w),
+            ("lowrank", &self.lowrank),
+            ("mixed", &self.mixed),
+            ("inj", &self.inj),
+            ("hc_inv", &self.hc_inv),
+            ("block_out", &self.block_out),
+            ("emb", &self.emb),
+            ("qkv", &self.qkv),
+            ("z", &self.z),
+            ("a", &self.a),
+            ("b", &self.b),
+            ("core", &self.core),
+            ("gdn_q", &self.gdn_q),
+            ("gdn_k", &self.gdn_k),
+            ("gdn_v", &self.gdn_v),
+            ("q", &self.q),
+            ("k", &self.k),
+            ("v", &self.v),
+            ("attn", &self.attn),
+            ("idx_qk", &self.idx_qk),
+            ("idx_out", &self.idx_out),
+            ("router_logits", &self.router_logits),
+            ("route_w", &self.route_w),
+            ("route_w_bf16", &self.route_w_bf16),
+            ("route_idx", &self.route_idx),
+            ("expert_out", &self.expert_out),
+            ("sh_gate", &self.sh_gate),
+            ("sh_up", &self.sh_up),
+            ("sh_out", &self.sh_out),
+            ("sh_gate_sig", &self.sh_gate_sig),
+            ("ple_emb", &self.ple_emb),
+            ("ple_val", &self.ple_val),
+            ("ple_gated", &self.ple_gated),
+            ("ple_gated_n", &self.ple_gated_n),
+            ("token_ids", &self.token_ids),
+            ("positions", &self.positions),
+            ("rope_pos", &self.rope_pos),
+            ("slots", &self.slots),
+            ("group_start", &self.group_start),
+            ("group_slot", &self.group_slot),
+            ("logits", &self.logits),
+            ("logits_in", &self.logits_in),
+            ("row_idx", &self.row_idx),
+        ]
     }
 
     /// What [`Workspace::new`] allocates, in bytes, without allocating or
     /// touching the GPU.
-    pub fn plan_bytes(cfg: &TextConfig, max_tokens: usize, logits_rows: usize) -> usize {
+    pub fn plan_bytes(cfg: &TextConfig, max_tokens: usize, logits_rows: usize) -> Result<usize, String> {
         WorkspaceSizes::new(cfg, max_tokens, logits_rows).owned_total()
     }
 
@@ -424,7 +543,7 @@ mod tests {
                 for rows in [1, 16, 256] {
                     // `logits`, `logits_in` (bf16) and `row_idx` (i32) per logits row
                     let want = t * row_bytes(&cfg) + rows * (2 * cfg.vocab_size + 2 * cfg.hidden_size + 4);
-                    assert_eq!(Workspace::plan_bytes(&cfg, t, rows), want, "{name} t={t} rows={rows}");
+                    assert_eq!(Workspace::plan_bytes(&cfg, t, rows).unwrap(), want, "{name} t={t} rows={rows}");
                 }
             }
         }
@@ -441,6 +560,58 @@ mod tests {
         assert_eq!(shifted.owned_total(), sz.owned_total());
         let mut grown = sz;
         grown.ple_key += 1 << 20;
-        assert_eq!(grown.owned_total(), sz.owned_total() + (1 << 20));
+        assert_eq!(grown.owned_total().unwrap(), sz.owned_total().unwrap() + (1 << 20));
+    }
+
+    /// The request table [`Workspace::new`] allocates from: 46 device roots in
+    /// allocation order and one view of `ple_key`, summing to the old
+    /// arithmetic (`row_bytes`, written out above from the field list).
+    #[test]
+    fn bufspec_workspace_table() {
+        for (name, cfg) in testcfg::all() {
+            for t in [1, 8, 2048, 16384] {
+                for rows in [1, 16, 256] {
+                    let ctx = format!("{name} t={t} rows={rows}");
+                    let sz = WorkspaceSizes::new(&cfg, t, rows);
+                    let table = BufTable::from_array("qwen4 workspace", sz.specs());
+                    table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    let r = table.rows();
+                    assert_eq!(r.len(), 47, "{ctx}");
+                    // `ple_key` first, then its view, then the rest
+                    assert_eq!(r[0].key(), ("ple_key", None), "{ctx}");
+                    assert_eq!(r[1].spec.alias_of, Some("ple_key"), "{ctx}");
+                    assert_eq!(r[1].spec.bytes, sz.ple_conv_out, "{ctx}");
+                    assert!(r[1..].iter().all(|row| row.index.is_none()), "{ctx}");
+                    assert!(r[2..].iter().all(|row| !row.is_alias()), "{ctx}");
+                    // every root is device memory; nothing else is allocated here
+                    assert!(r.iter().all(|row| row.backing == BufBacking::Device), "{ctx}");
+                    for backing in [BufBacking::Pinned, BufBacking::Reserve, BufBacking::Map, BufBacking::External] {
+                        assert_eq!(table.total(backing).unwrap(), 0, "{ctx}: {backing:?}");
+                    }
+                    // the roots sum to the independent arithmetic, the view adds nothing
+                    let want = t * row_bytes(&cfg) + rows * (2 * cfg.vocab_size + 2 * cfg.hidden_size + 4);
+                    assert_eq!(table.total(BufBacking::Device).unwrap(), want, "{ctx}");
+                    assert_eq!(table.committed().unwrap(), want, "{ctx}");
+                    assert_eq!(sz.owned_total().unwrap(), want, "{ctx}");
+                    // and the cursor hands them out in the order `Workspace::new` allocates
+                    let mut cur = table.cursor().unwrap();
+                    assert_eq!(cur.next_device("ple_key", None).unwrap(), sz.ple_key, "{ctx}");
+                    assert_eq!(cur.next_alias("ple_conv_out", None, sz.ple_key, 0).unwrap().spec.bytes, sz.ple_conv_out, "{ctx}");
+                    for (row, field) in r[2..].iter().zip([
+                        sz.hidden, sz.normed, sz.mix_w, sz.lowrank, sz.mixed, sz.inj, sz.hc_inv, sz.block_out, sz.emb,
+                        sz.qkv, sz.z, sz.a, sz.b, sz.core, sz.gdn_q, sz.gdn_k, sz.gdn_v,
+                        sz.q, sz.k, sz.v, sz.attn, sz.idx_qk, sz.idx_out,
+                        sz.router_logits, sz.route_w, sz.route_w_bf16, sz.route_idx, sz.expert_out,
+                        sz.sh_gate, sz.sh_up, sz.sh_out, sz.sh_gate_sig,
+                        sz.ple_emb, sz.ple_val, sz.ple_gated, sz.ple_gated_n,
+                        sz.token_ids, sz.positions, sz.rope_pos, sz.slots, sz.group_start, sz.group_slot,
+                        sz.logits, sz.logits_in, sz.row_idx,
+                    ]) {
+                        assert_eq!(cur.next_device(row.spec.name, None).unwrap(), field, "{ctx}: {}", row.spec.name);
+                    }
+                    cur.finish().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                }
+            }
+        }
     }
 }

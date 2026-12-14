@@ -1710,16 +1710,17 @@ class Gate:
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (313: 301 on main -- 235 at
+        # recount when the tree gains or loses a `--lib` test (324: 313 on main -- 301 before #105 -- 235 at
         # c1846ce, 229 at the train top plus #71's 6 coded hyper-connection verdict / late-check
         # tests in `coded.rs`, plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry /
         # validity tests in `tenyak-engine`, plus #93's 20 bench-provenance tests in
         # `provenance.rs` and its `decode_stats` test in `benchstate.rs`, plus #126's Inkling
         # segment pin and #95's `fold_into_vocab` test in `benchprompt.rs` -- plus #99's 12
         # build-identity, pick-chain, header-v3, verdict, removal-counter and directory-lock
-        # tests -- plus #105's 12: 11 in `mixload.rs` and `MinAvail` in `memguard.rs`).
+        # tests -- plus #105's 12: 11 in `mixload.rs` and `MinAvail` in `memguard.rs` -- plus
+        # #112's 11 buffer-table tests: 6 in `tenyak-cuda`'s `bufspec.rs` and 5 in the engine's Qwen4 owners).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=313, forbid="skipping")
+             min_passed=324, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1749,6 +1750,12 @@ class Gate:
             test("prefix fingerprint goldens",
                  ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_prefix_fingerprint"],
                  min_passed=2),
+            # every owner's live buffers against the buffer table it allocated from; one GPU, so
+            # the tests run one at a time
+            test("bufspec tables",
+                 ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_bufspec",
+                  "--", "--nocapture", "--test-threads=1"],
+                 min_passed=4, forbid="skipping"),
         ]
 
     def cpu_items(self):

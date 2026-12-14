@@ -738,6 +738,8 @@ def matrix_rows(catalog):
                                            _c("fast", "inkling GPU tests (cuda)")]}), key="tiny")
     add("fast.prefix_fingerprint", "fast · prefix fingerprint goldens (combined)",
         scoped(ev={"*": [_c("fast", "prefix fingerprint goldens")]}))
+    add("fast.bufspec", "fast · buffer-table checks (combined)",
+        scoped(ev={"*": [_c("fast", "bufspec tables")]}))
 
     # ---- sanitize: the same tiny checks under compute-sanitizer
     add("sanitize.memcheck_stage", "sanitize · memcheck tiny stage/batch checks",

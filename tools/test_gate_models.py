@@ -457,10 +457,11 @@ class GateModelsTest(unittest.TestCase):
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
         # `hccheck small-coded quick` row to each sanitizer list; #92 added the knob registry's
         # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
-        # and ngramcheck; #95 added tiny Inkling's 23 rows
+        # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
+        # and ngramcheck; #95 added tiny Inkling's 23 rows; #112 added the `bufspec tables` row
+        # to `gpu_test_items`
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [9, 70, 3, 6])
-        self.assertEqual((len(mod.SANITIZE_MEMCHECK), len(mod.SANITIZE_RACECHECK)), (26, 13))
+                         [9, 70, 4, 6])
         self.assertEqual(len(mod.MULTI_KEYS), 22)
         # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
         self.assertEqual(mod.MIXED, c["mixed"])

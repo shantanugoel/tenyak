@@ -18,6 +18,11 @@ use crate::memguard;
 use crate::state::StatePlan;
 use crate::workspace::Workspace;
 
+/// The engine's buffer layout tables ([`tenyak_cuda::bufspec`]): every owner
+/// allocates from an ordered table of [`BufRow`]s, so the plan and the
+/// allocation cannot drift.
+pub use tenyak_cuda::bufspec::{BufBacking, BufObservation, BufRow, BufSpec, BufTable};
+
 /// The VMM mapping granularity `memplan` plans a pooled KV cache with: 2 MiB,
 /// GB10's (see [`crate::state::StatePool::paged_layout`]).  The binary takes
 /// no driver query so that it never touches the GPU; the engine's own check
@@ -76,6 +81,31 @@ pub fn pinned_bytes(tc: &TextConfig, max_tokens: usize, ngram_row_bytes: usize) 
 pub fn kv_at(pool: &StatePlan, mtp: bool, end: usize) -> u64 {
     let fresh = pool.kv_fresh(end) as u64;
     fresh + if mtp { fresh / pool.n_full.max(1) as u64 } else { 0 }
+}
+
+/// The runner's own buffers, outside `Workspace` and `StatePool`, in the order
+/// `Qwen4Runner::build` allocates them: one fp32 `A_log`/`dt_bias` pair per
+/// DeltaNet layer that has one (`gdn_layers`, `8 * Hv` bytes each), the MoE
+/// grouped-GEMM scratch, the GDN chunk pre-pass, the shared QSA workspace and
+/// the pinned n-gram staging.  Pure: no GPU, no allocation.
+pub fn forward_rows(
+    tc: &TextConfig,
+    max_tokens: usize,
+    slots: usize,
+    max_groups: usize,
+    ngram_row_bytes: usize,
+    gdn_layers: &[usize],
+) -> BufTable {
+    let (moe, gdn, qsa, _) = forward_workspaces(tc, max_tokens, slots, max_groups);
+    let mut table = BufTable::new("qwen4 runner");
+    for &l in gdn_layers {
+        table.push(BufRow::device_at("gdn_params", l, 8 * tc.linear_num_value_heads));
+    }
+    table.push(BufRow::device("moe_ws", moe as usize));
+    table.push(BufRow::device("gdn_ws", gdn as usize));
+    table.push(BufRow::device("qsa_ws", qsa as usize));
+    table.push(BufRow::pinned("pinned", pinned_bytes(tc, max_tokens, ngram_row_bytes) as usize));
+    table
 }
 
 /// Rows of the MTP head's own `Workspace` (`MtpHead::new`, as
@@ -192,10 +222,10 @@ impl Qwen4Plan {
         let (per_token, n_full) = (state.per_slot_bytes().1, state.n_full.max(1));
         Ok(Self {
             mtp: a.mtp,
-            ws: Workspace::plan_bytes(tc, a.max_tokens, a.logits_rows) as u64,
+            ws: Workspace::plan_bytes(tc, a.max_tokens, a.logits_rows)? as u64,
             head_kv: if a.mtp && !a.paged { (per_token * state.max_len / n_full) as u64 * a.slots as u64 } else { 0 },
             mtp_rows,
-            mtp_ws: if a.mtp { Workspace::plan_bytes(tc, mtp_rows, mtp_rows.min(256)) as u64 } else { 0 },
+            mtp_ws: if a.mtp { Workspace::plan_bytes(tc, mtp_rows, mtp_rows.min(256))? as u64 } else { 0 },
             moe_ws,
             gdn_ws,
             qsa_ws,
@@ -242,10 +272,7 @@ impl Qwen4Plan {
     /// slice is capped at the slice's own size and the rows at `max_len`
     /// (`Layered::commit`, `KvBank::kv_want`), so no budget can map more.
     pub fn kv_pool_max(&self) -> u64 {
-        if !self.state.paged {
-            return 0;
-        }
-        (self.state.slots as u64).saturating_mul(kv_at(&self.state, self.mtp, self.state.max_len))
+        kv_pool_max_for(&self.state, self.mtp)
     }
 
     /// What the start-up check counts for the KV cache: the `--kv-cache-gb`
@@ -254,8 +281,23 @@ impl Qwen4Plan {
     /// would refuse a configuration that fits; where the slots do reach it, it
     /// counts in full.
     pub fn kv_counted(&self, kv_budget: u64) -> u64 {
-        kv_budget.min(self.kv_pool_max())
+        kv_counted_for(&self.state, self.mtp, kv_budget)
     }
+}
+
+/// [`Qwen4Plan::kv_pool_max`] as a pure function of the state plan (no GPU,
+/// no allocation): what a pooled KV cache can ever map.
+pub fn kv_pool_max_for(state: &StatePlan, mtp: bool) -> u64 {
+    if !state.paged {
+        return 0;
+    }
+    (state.slots as u64).saturating_mul(kv_at(state, mtp, state.max_len))
+}
+
+/// [`Qwen4Plan::kv_counted`] as a pure function of the state plan: the
+/// `--kv-cache-gb` budget, or [`kv_pool_max_for`] when the slots cannot reach it.
+pub fn kv_counted_for(state: &StatePlan, mtp: bool, kv_budget: u64) -> u64 {
+    kv_budget.min(kv_pool_max_for(state, mtp))
 }
 
 /// The `what` of the start-up check: the terms in parentheses sum to `need`.
@@ -329,6 +371,7 @@ pub fn qwen4_fit(
 mod tests {
     use super::*;
     use crate::testcfg::real;
+    use tenyak_cuda::bufspec::check_drift;
 
     fn args(slots: usize, max_len: usize) -> Qwen4PlanArgs<'static> {
         Qwen4PlanArgs {
@@ -509,8 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn dflash_bytes_formula() {
-        let dir = std::env::temp_dir().join(format!("tenyak-memplan-dflash-{}", std::process::id()));
+    fn dflash_bytes_formula() {        let dir = std::env::temp_dir().join(format!("tenyak-memplan-dflash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // no weights: nothing to count
@@ -530,5 +572,203 @@ mod tests {
             Some(want + (1 << 19) + 65536 * 2048)
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The runner's own buffers, as rows: one fp32 pair per DeltaNet layer
+    /// that has one, the three forward scratches and the pinned staging, in
+    /// the order `Qwen4Runner::build` allocates them.
+    #[test]
+    fn bufspec_forward_rows() {
+        let tc = real();
+        let hv = tc.linear_num_value_heads;
+        for (tokens, slots, groups, ngram) in [
+            (16384usize, 4usize, 131072 / 4 + 1, 256usize),
+            (512, 4, 8192, 256),
+            (16384, 1, 1, 0),
+            (1, 0, 0, 0),
+        ] {
+            let ctx = format!("tokens={tokens} slots={slots} groups={groups} ngram={ngram}");
+            let layers: Vec<usize> = (0..tc.num_hidden_layers).filter(|l| !tc.is_full_attention(*l)).collect();
+            let table = forward_rows(&tc, tokens, slots, groups, ngram, &layers);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let (moe, gdn, qsa, _) = forward_workspaces(&tc, tokens, slots, groups);
+            // the pinned staging is host memory, never device payload
+            assert_eq!(table.total(BufBacking::Pinned).unwrap(), pinned_bytes(&tc, tokens, ngram) as usize, "{ctx}");
+            assert_eq!(
+                table.total(BufBacking::Device).unwrap(),
+                layers.len() * 8 * hv + (moe + gdn + qsa) as usize,
+                "{ctx}"
+            );
+            assert_eq!(table.committed().unwrap(), table.total(BufBacking::Device).unwrap(), "{ctx}");
+            // without an n-gram table the staging is the 4096-byte floor
+            if ngram == 0 {
+                assert_eq!(table.total(BufBacking::Pinned).unwrap(), 4096, "{ctx}");
+            }
+            // the order: the layers' pairs, then the scratches, then the staging
+            let r = table.rows();
+            assert_eq!(r.len(), layers.len() + 4, "{ctx}");
+            for (row, l) in r.iter().zip(&layers) {
+                assert_eq!(row.key(), ("gdn_params", Some(*l)), "{ctx}");
+                assert_eq!(row.spec.bytes, 8 * hv, "{ctx}");
+            }
+            let names: Vec<&str> = r[layers.len()..].iter().map(|row| row.spec.name).collect();
+            assert_eq!(names, ["moe_ws", "gdn_ws", "qsa_ws", "pinned"], "{ctx}");
+            let mut cur = table.cursor().unwrap();
+            for l in &layers {
+                assert_eq!(cur.next_device("gdn_params", Some(*l)).unwrap(), 8 * hv, "{ctx}");
+            }
+            assert_eq!(cur.next_device("moe_ws", None).unwrap(), moe as usize, "{ctx}");
+            assert_eq!(cur.next_device("gdn_ws", None).unwrap(), gdn as usize, "{ctx}");
+            assert_eq!(cur.next_device("qsa_ws", None).unwrap(), qsa as usize, "{ctx}");
+            assert_eq!(cur.next_pinned("pinned", None).unwrap(), pinned_bytes(&tc, tokens, ngram) as usize, "{ctx}");
+            cur.finish().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        }
+    }
+
+    /// The pooled-KV helpers #113 clamps with are pure functions of the state
+    /// plan: the reach, the cap below it, and no overflow at the top.
+    #[test]
+    fn bufspec_kv_helpers_are_pure() {
+        let tc = real();
+        const G: usize = 2 << 20;
+        let mib = 1u64 << 20;
+        let p = StatePlan::with_granularity(&tc, 4, 10432, true, KvDtype::Bf16, G).unwrap();
+        let reach = kv_pool_max_for(&p, false);
+        assert_eq!(reach, 4 * 260 * mib);
+        assert_eq!(kv_pool_max_for(&p, true), 4 * 286 * mib);
+        assert_eq!(kv_counted_for(&p, false, reach - 1), reach - 1);
+        assert_eq!(kv_counted_for(&p, false, reach), reach);
+        assert_eq!(kv_counted_for(&p, false, reach + 1), reach);
+        assert_eq!(kv_counted_for(&p, false, u64::MAX), reach);
+        // a dense plan has no pool to bound
+        let d = StatePlan::with_granularity(&tc, 4, 10432, false, KvDtype::Bf16, 1).unwrap();
+        assert_eq!(kv_pool_max_for(&d, true), 0);
+        assert_eq!(kv_counted_for(&d, true, u64::MAX), 0);
+        // 32 x 131072 fp8 reaches past an 8 GiB cap, which then counts in full
+        let q = StatePlan::with_granularity(&tc, 32, 131072, true, KvDtype::Fp8, G).unwrap();
+        assert!(kv_pool_max_for(&q, false) > 8 << 30);
+        assert_eq!(kv_counted_for(&q, false, 8 << 30), 8 << 30);
+        assert_eq!(kv_counted_for(&q, false, u64::MAX), kv_pool_max_for(&q, false));
+        // and the plan's methods are the same functions
+        let plan = Qwen4Plan::new(&tc, &pooled(4, 10432, false)).unwrap();
+        assert_eq!(plan.kv_pool_max(), reach);
+        assert_eq!(plan.kv_counted(u64::MAX), reach);
+        assert_eq!(plan.kv_counted(64 << 30), reach);
+    }
+
+    /// The negative control for every table-to-allocation check: known-good
+    /// observations pass, and each drift shape is refused with the owner, the
+    /// key and (for a size error) the expected and the actual bytes.
+    #[test]
+    fn bufspec_rejects_size_drift() {
+        let at = |n: usize| (0x1000usize + n) as *mut std::ffi::c_void;
+        // `ple_key` (128) with its view, two same-size roots, two indices of
+        // one name, and two names at one index
+        let rows = vec![
+            BufRow::device("ple_val", 256),
+            BufRow::device("ple_key", 128),
+            BufRow::alias("ple_conv_out", BufBacking::Device, "ple_key", 128),
+            BufRow::device("hidden", 64),
+            BufRow::device("normed", 64),
+            BufRow::device_at("kv_k", 0, 32),
+            BufRow::device_at("kv_k", 1, 32),
+            BufRow::device_at("idx_k", 0, 32),
+        ];
+        let observed = vec![
+            BufObservation::root("ple_val", None, BufBacking::Device, 256, at(0)),
+            BufObservation::root("ple_key", None, BufBacking::Device, 128, at(256)),
+            BufObservation::view("ple_conv_out", None, BufBacking::Device, 128, at(256), ("ple_key", None)),
+            BufObservation::root("hidden", None, BufBacking::Device, 64, at(384)),
+            BufObservation::root("normed", None, BufBacking::Device, 64, at(448)),
+            BufObservation::root("kv_k", Some(0), BufBacking::Device, 32, at(512)),
+            BufObservation::root("kv_k", Some(1), BufBacking::Device, 32, at(544)),
+            BufObservation::root("idx_k", Some(0), BufBacking::Device, 32, at(576)),
+        ];
+        // the known-good pair passes, and the table is well formed
+        check_drift("qwen4 workspace", &rows, &observed).unwrap();
+        BufTable::from_rows("qwen4 workspace", rows.clone()).validate().unwrap();
+
+        let refused = |rows: &[BufRow], what: &str| {
+            let e = check_drift("qwen4 workspace", rows, &observed).expect_err(what);
+            assert_eq!(e.owner, "qwen4 workspace", "{what}: {e}");
+            e
+        };
+
+        // 1. one byte more than was allocated
+        let mut r = rows.clone();
+        r[1].spec.bytes += 1;
+        let e = refused(&r, "ple_key +1");
+        assert_eq!(e.key, Some(("ple_key", None)), "{e}");
+        assert!(e.message.contains("expected 129 bytes, allocated 128"), "{e}");
+
+        // 2. two equal-size fields swapped: the total is unchanged, the keys are not
+        let mut r = rows.clone();
+        r.swap(3, 4);
+        let e = refused(&r, "equal-size swap");
+        assert_eq!(e.key, Some(("normed", None)), "{e}");
+        assert!(e.message.contains("found hidden"), "{e}");
+
+        // 3. the view bound to another root
+        let mut r = rows.clone();
+        r[2].spec.alias_of = Some("ple_val");
+        let e = refused(&r, "misbound alias");
+        assert_eq!(e.key, Some(("ple_conv_out", None)), "{e}");
+        assert!(e.message.contains("ple_val") && e.message.contains("ple_key"), "{e}");
+
+        // 4. opposite size deltas that leave the total alone
+        let mut r = rows.clone();
+        r[1].spec.bytes += 8;
+        r[3].spec.bytes -= 8;
+        let before = BufTable::from_rows("qwen4 workspace", rows.clone()).total(BufBacking::Device).unwrap();
+        let after = BufTable::from_rows("qwen4 workspace", r.clone()).total(BufBacking::Device).unwrap();
+        assert_eq!(before, after, "the total is unchanged, so only the per-key check can see it");
+        let e = refused(&r, "opposite deltas");
+        assert_eq!(e.key, Some(("ple_key", None)), "{e}");
+        assert!(e.message.contains("expected 136 bytes, allocated 128"), "{e}");
+
+        // a view that is not inside its root, and a root that is not owned
+        let mut o = observed.clone();
+        o[2].base = at(4096);
+        let e = check_drift("qwen4 workspace", &rows, &o).unwrap_err();
+        assert_eq!(e.key, Some(("ple_conv_out", None)), "{e}");
+        let mut o = observed.clone();
+        o[1].owned = false;
+        assert!(check_drift("qwen4 workspace", &rows, &o).is_err());
+
+        // a buffer missing, and one extra
+        let mut o = observed.clone();
+        o.pop();
+        assert!(check_drift("qwen4 workspace", &rows, &o).is_err());
+        let mut o = observed.clone();
+        o.push(BufObservation::root("extra", None, BufBacking::Device, 1, at(1024)));
+        assert!(check_drift("qwen4 workspace", &rows, &o).is_err());
+
+        // duplicate keys and ambiguous alias targets are refused by the table
+        let mut r = rows.clone();
+        r.push(BufRow::device("hidden", 64));
+        let e = BufTable::from_rows("qwen4 workspace", r).validate().unwrap_err();
+        assert!(e.message.contains("duplicate"), "{e}");
+        // a view with an index has two candidate roots: `(taps, None)` and `(taps, 0)`
+        let amb = BufTable::from_rows(
+            "qwen4 workspace",
+            [
+                BufRow::device("taps", 64),
+                BufRow::device_at("taps", 0, 64),
+                BufRow::alias_at("taps_view", BufBacking::Device, 0, "taps", 32),
+            ],
+        );
+        let e = amb.validate().unwrap_err();
+        assert_eq!(e.key, Some(("taps_view", Some(0))), "{e}");
+        assert!(e.message.contains("ambiguous"), "{e}");
+        // one candidate of the two is fine
+        BufTable::from_rows(
+            "qwen4 workspace",
+            [
+                BufRow::device("taps", 64),
+                BufRow::alias_at("taps_view", BufBacking::Device, 0, "taps", 32),
+            ],
+        )
+        .validate()
+        .unwrap();
     }
 }
