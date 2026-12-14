@@ -1,31 +1,31 @@
-engine load: 1.652966666s  (state 0.24 GiB, workspace 0.41 GiB, 1 slots x 8192 tokens)
+engine load: 855.680439ms  (state 0.24 GiB, workspace 0.41 GiB, 1 slots x 8192 tokens)
 
 === pass 1 ===
-  prefill     2048 / 8192:   8004.91 ms  (   255.8 tok/s, chunk 2048)
-  prefill     4096 / 8192:   1999.60 ms  (  1024.2 tok/s, chunk 2048)
-  prefill     6144 / 8192:   1078.05 ms  (  1899.7 tok/s, chunk 2048)
-  prefill     8192 / 8192:    821.72 ms  (  2492.3 tok/s, chunk 2048)
-prefill 1 x 8192 tokens: 12.00194836s  (682.6 tok/s overall, 1.465 ms/token)
-  first chunk 8004.9 ms vs last chunk 821.7 ms  (0.10x growth over the context)
-coded weights: 279 matrices, ready 1.008 s after the first forward (2.842 s waited)
-decode 256 steps x 1 streams at context 8192: 7.685758683s  30.02 ms/step, 33.3 tok/s aggregate, 30.022 ms/token
-  state pass=1 cold prefill: resident=no warming=yes coded=pending matrices=0 coded_ready_s=- graphs=0 decode: resident=yes warming=no coded=ready matrices=279 coded_ready_s=1.008 graphs=0 after: resident=yes warming=no coded=ready matrices=279 coded_ready_s=1.008 graphs=1
+  prefill     2048 / 8192:   6617.63 ms  (   309.5 tok/s, chunk 2048)
+  prefill     4096 / 8192:   1467.07 ms  (  1396.0 tok/s, chunk 2048)
+  prefill     6144 / 8192:    758.38 ms  (  2700.5 tok/s, chunk 2048)
+  prefill     8192 / 8192:    626.09 ms  (  3271.1 tok/s, chunk 2048)
+prefill 1 x 8192 tokens: 9.50614578s  (861.8 tok/s overall, 1.160 ms/token)
+  first chunk 6617.6 ms vs last chunk 626.1 ms  (0.09x growth over the context)
+coded weights: 279 matrices, ready 0.238 s after the first forward (1.558 s waited)
+decode 256 steps x 1 streams at context 8192: 6.933064527s  27.08 ms/step, 36.9 tok/s aggregate, 27.082 ms/token
+  state pass=1 cold prefill: resident=no warming=yes coded=pending matrices=0 coded_ready_s=- graphs=0 decode: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.238 graphs=0 after: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.238 graphs=1
   graphs: hit 254, capture 1, capture_failed 0, eager_miss 1, ungraphable 4 (260 passes); flushes 0 (evicted 0), invalidated 0
 
-weight promotion over 1338 tensors: cudaMalloc 145.33s, H2D copy 57.84s, MADV_DONTNEED 0.41s  (total 203.57s, 67.69 GiB -> 0.36 GB/s)
+weight promotion over 1338 tensors: cudaMalloc 109.84s, H2D copy 43.48s, MADV_DONTNEED 0.31s  (total 153.63s, 67.69 GiB -> 0.47 GB/s)
 
 === pass 2 ===
   barrier: steady state after 0.00 s
-  prefill     2048 / 8192:   1225.45 ms  (  1671.2 tok/s, chunk 2048)
-  prefill     4096 / 8192:    573.76 ms  (  3569.4 tok/s, chunk 2048)
-  prefill     6144 / 8192:    519.47 ms  (  3942.5 tok/s, chunk 2048)
-  prefill     8192 / 8192:    543.41 ms  (  3768.8 tok/s, chunk 2048)
-prefill 1 x 8192 tokens: 2.972536548s  (2755.9 tok/s overall, 0.363 ms/token)
-  first chunk 1225.4 ms vs last chunk 543.4 ms  (0.44x growth over the context)
-coded weights: 279 matrices, ready 1.008 s after the first forward (0.000 s waited)
-decode 256 steps x 1 streams at context 8192: 7.714227026s  30.13 ms/step, 33.2 tok/s aggregate, 30.134 ms/token
-  state pass=2 steady prefill: resident=yes warming=no coded=ready matrices=279 coded_ready_s=1.008 graphs=1 decode: resident=yes warming=no coded=ready matrices=279 coded_ready_s=1.008 graphs=1 after: resident=yes warming=no coded=ready matrices=279 coded_ready_s=1.008 graphs=1
+  prefill     2048 / 8192:    488.84 ms  (  4189.5 tok/s, chunk 2048)
+  prefill     4096 / 8192:    496.64 ms  (  4123.7 tok/s, chunk 2048)
+  prefill     6144 / 8192:    476.76 ms  (  4295.7 tok/s, chunk 2048)
+  prefill     8192 / 8192:    479.30 ms  (  4272.9 tok/s, chunk 2048)
+prefill 1 x 8192 tokens: 1.977335392s  (4142.9 tok/s overall, 0.241 ms/token)
+  first chunk 488.8 ms vs last chunk 479.3 ms  (0.98x growth over the context)
+coded weights: 279 matrices, ready 0.238 s after the first forward (0.000 s waited)
+decode 256 steps x 1 streams at context 8192: 7.007736048s  27.37 ms/step, 36.5 tok/s aggregate, 27.374 ms/token
+  state pass=2 steady prefill: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.238 graphs=1 decode: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.238 graphs=1 after: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.238 graphs=1
   graphs: hit 256, capture 0, capture_failed 0, eager_miss 0, ungraphable 4 (260 passes); flushes 0 (evicted 0), invalidated 0
 
-weight promotion over 1338 tensors: cudaMalloc 145.33s, H2D copy 57.84s, MADV_DONTNEED 0.41s  (total 203.57s, 67.69 GiB -> 0.36 GB/s)
-all weights resident (67.7 GiB) 34.87 s after engine start
+weight promotion over 1338 tensors: cudaMalloc 109.84s, H2D copy 43.48s, MADV_DONTNEED 0.31s  (total 153.63s, 67.69 GiB -> 0.47 GB/s)
+all weights resident (67.7 GiB) 27.84 s after engine start

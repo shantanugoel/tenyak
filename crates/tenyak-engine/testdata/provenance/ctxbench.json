@@ -1,22 +1,22 @@
 {
   "schema_version": 1,
   "tool": "ctxbench",
-  "started_unix_s": 1797265260,
+  "started_unix_s": 1797288998,
   "provenance": {
-    "kernel_id": null,
-    "numerics_epoch": null,
-    "lt_table_hash": null,
-    "git_sha": "d43e64edcc0f4d4707c80391d89f36f1a30ffc66",
+    "kernel_id": "3525e6e561c52d0fdcbd76234e5fed95c6e3f849e1986e422f9d914408032daa",
+    "numerics_epoch": 1,
+    "lt_table_hash": "e679351a246e3d15db0d40a45199f1e85b0e699ce684dab84acf221e20fd8322",
+    "git_sha": "1b7c72258ac76a326bf4f19efc8e6f979202f753",
     "dirty": false,
     "model_fingerprint": "2a18a90ec5e64083f21144bef763d76322156d5f6f3f9bca89f5bb0141147da0",
     "knobs": {},
     "coded": {
       "phase": "ready",
       "matrices": 279,
-      "ready_s": 0.508134049
+      "ready_s": 0.257416103
     },
-    "mem_available_start_gib": 115.71132278442383,
-    "mem_available_min_gib": 37.289608001708984,
+    "mem_available_start_gib": 115.78728103637695,
+    "mem_available_min_gib": 39.27630615234375,
     "gpu_clock_mhz": 2093,
     "mem_clock_mhz": null,
     "cublaslt_version": 130101,
@@ -31,12 +31,12 @@
     "repeat": 2,
     "warm_first": false,
     "wait_resident": true,
-    "load_s": 1.004960758,
+    "load_s": 0.899711311,
     "state_gib": 0.24290280416607857,
     "workspace_gib": 0.41162586584687233,
     "warm_first_s": null,
     "warm_first_resident_gib": null,
-    "resident_s": 31.415677442,
+    "resident_s": 27.537472151,
     "resident_gib": 67.69374608248472,
     "passes": [
       {
@@ -47,46 +47,46 @@
           {
             "done": 2048,
             "n": 2048,
-            "ms": 7509.396673,
-            "tps": 272.7249723487872
+            "ms": 6568.537931,
+            "tps": 311.78932382114
           },
           {
             "done": 4096,
             "n": 2048,
-            "ms": 1512.438903,
-            "tps": 1354.1042854277862
+            "ms": 1376.955785,
+            "tps": 1487.3389707280978
           },
           {
             "done": 6144,
             "n": 2048,
-            "ms": 730.5530289999999,
-            "tps": 2803.3557027384527
+            "ms": 730.7487689999999,
+            "tps": 2802.604789608616
           },
           {
             "done": 8192,
             "n": 2048,
-            "ms": 618.031162,
-            "tps": 3313.748765309022
+            "ms": 606.3918299999999,
+            "tps": 3377.3542100657924
           }
         ],
-        "prefill_s": 10.413545981,
-        "prefill_tps": 786.6676744834742,
-        "prefill_ms_per_token": 1.2711848121337892,
-        "first_chunk_ms": 7509.396673,
-        "last_chunk_ms": 618.031162,
-        "chunk_growth": 0.08230104080426702,
-        "coded_wait_s": 1.979366703,
+        "prefill_s": 9.31901389,
+        "prefill_tps": 879.0629670367408,
+        "prefill_ms_per_token": 1.1375749377441406,
+        "first_chunk_ms": 6568.537931,
+        "last_chunk_ms": 606.3918299999999,
+        "chunk_growth": 0.09231762629216976,
+        "coded_wait_s": 1.577274187,
         "coded_matrices": 279,
-        "coded_ready_s": 0.508134049,
-        "decode_s": 7.725956645,
-        "decode_ms_per_step": 30.17951814453125,
-        "decode_tps": 33.13505521231151,
-        "decode_ms_per_token": 30.17951814453125,
+        "coded_ready_s": 0.257416103,
+        "decode_s": 6.852301881,
+        "decode_ms_per_step": 26.766804222656248,
+        "decode_tps": 37.3597083791411,
+        "decode_ms_per_token": 26.766804222656248,
         "state": {
           "prefill": {
             "resident": false,
             "warming": true,
-            "resident_gib": 2.138150602579117,
+            "resident_gib": 1.856442540884018,
             "coded": "pending",
             "coded_matrices": 0,
             "coded_ready_s": null,
@@ -98,7 +98,7 @@
             "resident_gib": 67.69374608248472,
             "coded": "ready",
             "coded_matrices": 279,
-            "coded_ready_s": 0.508134049,
+            "coded_ready_s": 0.257416103,
             "graphs": 0
           },
           "after": {
@@ -107,7 +107,7 @@
             "resident_gib": 67.69374608248472,
             "coded": "ready",
             "coded_matrices": 279,
-            "coded_ready_s": 0.508134049,
+            "coded_ready_s": 0.257416103,
             "graphs": 1
           }
         },
@@ -125,58 +125,58 @@
         },
         "promotion": {
           "tensors": 1338,
-          "malloc_s": 122.492848892,
-          "copy_s": 48.451813829,
-          "drop_s": 0.285221108,
-          "total_s": 171.229883829,
+          "malloc_s": 107.3559153,
+          "copy_s": 44.673785231,
+          "drop_s": 0.27648519,
+          "total_s": 152.306185721,
           "gib": 67.69374608248472,
-          "gb_per_s": 0.42449136077548255
+          "gb_per_s": 0.47723344950117874
         },
         "profile": null
       },
       {
         "pass": 2,
         "steady": true,
-        "barrier_s": 6.72e-7,
+        "barrier_s": 5.44e-7,
         "chunks": [
           {
             "done": 2048,
             "n": 2048,
-            "ms": 528.805606,
-            "tps": 3872.8787606688115
+            "ms": 485.07887500000004,
+            "tps": 4221.993794308193
           },
           {
             "done": 4096,
             "n": 2048,
-            "ms": 532.505468,
-            "tps": 3845.9698971579387
+            "ms": 500.834071,
+            "tps": 4089.1786693162094
           },
           {
             "done": 6144,
             "n": 2048,
-            "ms": 503.31786199999993,
-            "tps": 4068.999244060208
+            "ms": 478.269785,
+            "tps": 4282.101993961421
           },
           {
             "done": 8192,
             "n": 2048,
-            "ms": 503.540392,
-            "tps": 4067.2010280359
+            "ms": 483.409429,
+            "tps": 4236.574375962368
           }
         ],
-        "prefill_s": 2.125562009,
-        "prefill_tps": 3854.0395271056054,
-        "prefill_ms_per_token": 0.2594680186767578,
-        "first_chunk_ms": 528.805606,
-        "last_chunk_ms": 503.540392,
-        "chunk_growth": 0.9522221139236561,
-        "coded_wait_s": 5.76e-7,
+        "prefill_s": 1.983766092,
+        "prefill_tps": 4129.519116712476,
+        "prefill_ms_per_token": 0.24215894677734376,
+        "first_chunk_ms": 485.07887500000004,
+        "last_chunk_ms": 483.409429,
+        "chunk_growth": 0.996558403001986,
+        "coded_wait_s": 3.36e-7,
         "coded_matrices": 279,
-        "coded_ready_s": 0.508134049,
-        "decode_s": 8.151234129,
-        "decode_ms_per_step": 31.84075831640625,
-        "decode_tps": 31.406287188981317,
-        "decode_ms_per_token": 31.84075831640625,
+        "coded_ready_s": 0.257416103,
+        "decode_s": 6.891830315,
+        "decode_ms_per_step": 26.92121216796875,
+        "decode_tps": 37.14542992197857,
+        "decode_ms_per_token": 26.92121216796875,
         "state": {
           "prefill": {
             "resident": true,
@@ -184,7 +184,7 @@
             "resident_gib": 67.69374608248472,
             "coded": "ready",
             "coded_matrices": 279,
-            "coded_ready_s": 0.508134049,
+            "coded_ready_s": 0.257416103,
             "graphs": 1
           },
           "decode": {
@@ -193,7 +193,7 @@
             "resident_gib": 67.69374608248472,
             "coded": "ready",
             "coded_matrices": 279,
-            "coded_ready_s": 0.508134049,
+            "coded_ready_s": 0.257416103,
             "graphs": 1
           },
           "after": {
@@ -202,7 +202,7 @@
             "resident_gib": 67.69374608248472,
             "coded": "ready",
             "coded_matrices": 279,
-            "coded_ready_s": 0.508134049,
+            "coded_ready_s": 0.257416103,
             "graphs": 1
           }
         },
@@ -220,12 +220,12 @@
         },
         "promotion": {
           "tensors": 1338,
-          "malloc_s": 122.492848892,
-          "copy_s": 48.451813829,
-          "drop_s": 0.285221108,
-          "total_s": 171.229883829,
+          "malloc_s": 107.3559153,
+          "copy_s": 44.673785231,
+          "drop_s": 0.27648519,
+          "total_s": 152.306185721,
           "gib": 67.69374608248472,
-          "gb_per_s": 0.42449136077548255
+          "gb_per_s": 0.47723344950117874
         },
         "profile": null
       }

@@ -1,13 +1,13 @@
 2 prompts (51/67 tokens), decode 64 each, speculative k=0
-pass 1: prefill+first tokens 6975.1 ms; decode 126 tokens in 5512.1 ms = 22.86 tok/s total over 63 steps; spec steps 0 drafts 0 accepted 0
+pass 1: prefill+first tokens 6060.0 ms; decode 126 tokens in 6309.2 ms = 19.97 tok/s total over 63 steps; spec steps 0 drafts 0 accepted 0
   state pass=1 cold before: resident=no warming=yes coded=pending matrices=0 coded_ready_s=- graphs=0 after: resident=no warming=yes coded=pending matrices=0 coded_ready_s=- graphs=0
   graphs: hit 0, capture 0, capture_failed 0, eager_miss 63, ungraphable 1 (64 passes); flushes 0 (evicted 0), invalidated 0
   dense KV: state 0.13 GiB allocated (2 slots x 147), 2 sequences at once
   barrier: steady state after 0.44 s
-pass 2: prefill+first tokens 200.6 ms; decode 126 tokens in 2276.0 ms = 55.36 tok/s total over 63 steps; spec steps 0 drafts 0 accepted 0
-  state pass=2 steady before: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.296 graphs=0 after: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.296 graphs=1
+pass 2: prefill+first tokens 209.1 ms; decode 126 tokens in 2371.9 ms = 53.12 tok/s total over 63 steps; spec steps 0 drafts 0 accepted 0
+  state pass=2 steady before: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.259 graphs=0 after: resident=yes warming=no coded=ready matrices=279 coded_ready_s=0.259 graphs=1
   graphs: hit 62, capture 1, capture_failed 0, eager_miss 0, ungraphable 1 (64 passes); flushes 0 (evicted 0), invalidated 0
   dense KV: state 0.13 GiB allocated (2 slots x 147), 2 sequences at once
-decode tok/s: cold pass 1 22.86; steady passes 2-2: mean 55.36, min 55.36, max 55.36
+decode tok/s: cold pass 1 19.97; steady passes 2-2: mean 53.12, min 53.12, max 53.12
 request 0 (bench/prompts/write.ids): identical over 64 tokens
 request 1 (bench/prompts/code.ids): identical over 64 tokens
