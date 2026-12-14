@@ -211,14 +211,10 @@ fn process_nonce() -> [u8; 16] {
     })
 }
 
-/// TEMPORARY (#99 until #93 merges): the cuBLASLt version the picks come from.
-/// #93 adds `provenance::cublaslt_version()`, the only reader; this one is
-/// replaced by a call to it in the post-#93 commit and then deleted.
+/// The cuBLASLt the picks come from: `provenance::cublaslt_version()`, the only reader of
+/// that symbol in the engine (#93).
 fn cublaslt_version() -> u64 {
-    extern "C" {
-        fn cublasLtGetVersion() -> usize;
-    }
-    unsafe { cublasLtGetVersion() as u64 }
+    crate::provenance::cublaslt_version() as u64
 }
 
 /// The one place the model digest and the build identity are combined.
@@ -337,8 +333,6 @@ impl LtChain {
 /// The digest of every pick a run could have used, as 64 lowercase hex digits
 /// (the end-of-run `lt_table_hash` of #93's provenance).  Equal hashes mean
 /// identical ordered picks for every shape either run touched.
-// Unused until #93's `provenance::identity()` calls it.
-#[allow(dead_code)]
 pub fn lt_table_hash() -> String {
     let mut c = LtChain::new();
     c.refresh();

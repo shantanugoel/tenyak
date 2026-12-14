@@ -7,7 +7,7 @@
 //! ```text
 //! { "schema_version": 1, "tool": "ctxbench|multibench|nllcheck", "started_unix_s": int,
 //!   "provenance": { "git_sha": str|null, "dirty": bool|null,
-//!                   "kernel_id": null, "numerics_epoch": null, "lt_table_hash": null,
+//!                   "kernel_id": "64 hex", "numerics_epoch": int, "lt_table_hash": "64 hex",
 //!                   "model_fingerprint": "64 hex", "knobs": {name: str},
 //!                   "coded": {"phase": str, "matrices": int, "ready_s": num|null},
 //!                   "mem_available_start_gib": num|null, "mem_available_min_gib": num|null,
@@ -23,8 +23,15 @@
 //!   `Cargo.toml`, `Cargo.lock`) differ from `git_sha`; it is narrower than the gate's
 //!   whole-tree flag (`tools/gate`), on purpose, so that editing a doc or a tool neither
 //!   rebuilds the engine nor reports a stale bit.
-//! * `kernel_id`, `numerics_epoch`, `lt_table_hash` — `null` until #99 fills
-//!   [`identity`].  `null` means unknown; it is never evidence that two builds match.
+//! * `kernel_id`, `numerics_epoch`, `lt_table_hash` — [`identity`], never `null`: the same
+//!   values the prefix store's build identity is built from.  `kernel_id` is
+//!   `tenyak_cuda::KERNEL_ID`, the digest of every kernel's canonical SASS (equal for two
+//!   builds exactly when `tools/sasscmp` reports IDENTICAL for their objects);
+//!   `numerics_epoch` is [`crate::NUMERICS_EPOCH`]; `lt_table_hash` is the head of the
+//!   cuBLASLt pick chain, read at the end of the run, after the last timer, so it covers every
+//!   pick any measured pass could have used.  Equal hashes mean identical *ordered* picks for
+//!   every shape either run touched; a run that tuned extra shapes differs, which errs on the
+//!   conservative side.
 //! * `model_fingerprint` — [`Engine::prefix_fingerprint`] as 64 lowercase hex digits: the
 //!   checkpoint, the per-layer weight format, the KV format and per-slot snapshot geometry and
 //!   the active drafter, i.e. the model, not the build.  The geometry it hashes is per token and
@@ -350,14 +357,15 @@ fn spawn_sampler(
 
 // ---- identity and the environment ---------------------------------------
 
-/// The build identity #99 fills in: `kernel_id`, `numerics_epoch` and `lt_table_hash`, each
-/// read from the symbol the prefix fingerprint reads, never recomputed.  All three are `null`
-/// in #93; #99 edits only this function.
+/// The build identity: `kernel_id`, `numerics_epoch` and `lt_table_hash`, each read from the
+/// symbol the prefix store's build identity reads, never recomputed.  `lt_table_hash` is taken
+/// here, in [`Run::finish`] after the last timer, so it covers every pick a measured pass could
+/// have used.
 pub fn identity(_engine: &Engine) -> Map<String, Value> {
     let mut m = Map::new();
-    m.insert("kernel_id".to_string(), Value::Null);
-    m.insert("numerics_epoch".to_string(), Value::Null);
-    m.insert("lt_table_hash".to_string(), Value::Null);
+    m.insert("kernel_id".to_string(), Value::from(tenyak_cuda::kernel_id_hex()));
+    m.insert("numerics_epoch".to_string(), Value::from(crate::NUMERICS_EPOCH));
+    m.insert("lt_table_hash".to_string(), Value::from(crate::fingerprint::lt_table_hash()));
     m
 }
 
@@ -1005,9 +1013,9 @@ mod tests {
         ];
         want.sort_unstable();
         assert_eq!(keys, want);
-        assert_eq!(p["kernel_id"], Value::Null);
-        assert_eq!(p["numerics_epoch"], Value::Null);
-        assert_eq!(p["lt_table_hash"], Value::Null);
+        assert_eq!(p["kernel_id"], Value::from("aa".repeat(32)));
+        assert_eq!(p["numerics_epoch"], Value::from(3));
+        assert_eq!(p["lt_table_hash"], Value::from("bb".repeat(32)));
         assert_eq!(p["model_fingerprint"], Value::from("11".repeat(32)));
         assert_eq!(p["knobs"], serde_json::json!({"TENYAK_SPEC_K": "0"}));
         assert_eq!(p["coded"], serde_json::json!({"phase": "ready", "matrices": 157, "ready_s": 4.5}));
@@ -1021,11 +1029,14 @@ mod tests {
         assert_eq!(v["metrics"], serde_json::json!({"passes": []}));
     }
 
+    /// A filled identity, the shape [`identity`] returns.  The live values are checked by
+    /// `tools/test_provenance.py` against the captures (and against the build's `kernel_id` in
+    /// the test report): they need the shim's pick table, which no CPU-only test may read.
     fn identity_of_nulls() -> Map<String, Value> {
         let mut m = Map::new();
-        m.insert("kernel_id".to_string(), Value::Null);
-        m.insert("numerics_epoch".to_string(), Value::Null);
-        m.insert("lt_table_hash".to_string(), Value::Null);
+        m.insert("kernel_id".to_string(), Value::from("aa".repeat(32)));
+        m.insert("numerics_epoch".to_string(), Value::from(3));
+        m.insert("lt_table_hash".to_string(), Value::from("bb".repeat(32)));
         m
     }
 

@@ -24,8 +24,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The tracked paths compiled into these binaries; `dirty` is scoped to them.
-const BUILD_INPUTS: [&str; 4] = ["crates", "kernels", "Cargo.toml", "Cargo.lock"];
+/// The tracked paths compiled into these binaries; `dirty` is scoped to them.  `tools/sasscmp`
+/// is in the list because `tenyak-cuda`'s build reads it to compute the `KERNEL_ID` it stamps
+/// into the archive (#99), so an edit to it changes what the binaries are.
+const BUILD_INPUTS: [&str; 5] = ["crates", "kernels", "tools/sasscmp", "Cargo.toml", "Cargo.lock"];
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
