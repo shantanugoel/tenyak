@@ -303,6 +303,7 @@ impl Scheduler {
             id: child.id,
             slot,
             remaining: Vec::new(),
+            remaining_off: 0,
             generated: Vec::new(),
             max_new_tokens: child.max_new_tokens,
             finished: false,
