@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tenyak_cuda::bufspec::{
     check_drift, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
 };
+use knobs::Ns;
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{DeviceBuf, GraphExec, Lt, PinnedBuf, Stream};
 use tenyak_model::{CommonTextConfig, ModelArch, ModelConfig, ModelStore};
@@ -265,16 +266,12 @@ impl Drop for Runtime {
     }
 }
 
-/// Capture mode only: `TENYAK_CAP_ONLY=a,b,...` keeps just the named captures
+/// Capture mode only: `TENYAK_DEBUG=cap-only=a+b` keeps just the named captures
 /// (exact names), so a long sequence can dump a few tensors without syncing
 /// and downloading every stage.
 pub(crate) fn cap_wanted(name: &str) -> bool {
     static ONLY: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
-    match ONLY.get_or_init(|| {
-        std::env::var("TENYAK_CAP_ONLY")
-            .ok()
-            .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
-    }) {
+    match ONLY.get_or_init(|| knobs::ns::list(Ns::Debug, "cap-only")) {
         Some(list) => list.iter().any(|n| n == name),
         None => true,
     }
@@ -291,11 +288,9 @@ pub(crate) fn logits_threads() -> usize {
 }
 
 impl Runtime {
-    /// Start a profile, or `None` when `TENYAK_PROFILE` is unset.
+    /// Start a profile, or `None` when `TENYAK_DEBUG=profile` is not set.
     pub(crate) fn profile_from_env() -> Option<Arc<Profile>> {
-        std::env::var("TENYAK_PROFILE")
-            .ok()
-            .map(|_| Arc::new(Profile::default()))
+        knobs::ns::flag(Ns::Debug, "profile").then(|| Arc::new(Profile::default()))
     }
 
     pub(crate) fn prof(&self, stage: Stage, dt: std::time::Duration) {

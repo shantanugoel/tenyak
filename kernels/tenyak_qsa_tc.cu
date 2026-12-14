@@ -614,7 +614,10 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
     TY_CHECK(cudaGetLastError());
 
     static int tc_stats = -1;
-    if (tc_stats < 0) tc_stats = getenv("TENYAK_QSA_TC_STATS") != nullptr ? 1 : 0;
+    if (tc_stats < 0) {
+        if (ty_ns_get("TENYAK_DEBUG", "qsa-tc-stats", nullptr, 0)) tc_stats = 1;
+        else tc_stats = getenv("TENYAK_QSA_TC_STATS") != nullptr ? 1 : 0;  // deprecated alias, goes in 0.11.0 (#108)
+    }
     if (tc_stats) {
         int nt = 0;
         cudaStreamSynchronize(st);
@@ -639,13 +642,15 @@ extern "C" int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const v
     }
     const float scale_log2 = (1.0f / sqrtf((float)D)) * 1.4426950408889634f;
     dim3 grid(maxt, Hkv);
-    // TENYAK_QSA_TC_SELFCHECK=N: for N calls, rerun with the identity entry
+    // TENYAK_CHECK=qsa-tc-selfcheck=N: for N calls, rerun with the identity entry
     // list (the unpacked kernel) and report how far the packed output is.
     // The engine runs this in place (out == q), so q is copied first.
     static int sc_left = -1;
     if (sc_left < 0) {
-        const char *e = getenv("TENYAK_QSA_TC_SELFCHECK");
-        sc_left = e ? atoi(e) : 0;
+        char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
+        if (ty_ns_get("TENYAK_CHECK", "qsa-tc-selfcheck", b, sizeof b)) sc_left = atoi(b);
+        else { const char *e = getenv("TENYAK_QSA_TC_SELFCHECK");  // deprecated alias, goes in 0.11.0 (#108)
+               sc_left = e ? atoi(e) : 0; }
     }
     bf16 *qcopy = nullptr;
     const size_t nq_el = (size_t)T * Hq * QTC_D;

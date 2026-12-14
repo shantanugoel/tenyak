@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use knobs::Ns;
 use memmap2::{Mmap, MmapOptions};
 use tenyak_cuda::bufspec::{BufAllocError, BufBacking, BufCursor, BufRow, BufTable};
 use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_HOST_TO_DEVICE};
@@ -594,7 +595,7 @@ pub(crate) fn page_size() -> usize {
 
 fn slice_log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("TENYAK_SLICE_LOG").is_some())
+    *ON.get_or_init(|| knobs::ns::flag(Ns::Debug, "slice-log"))
 }
 
 impl ModelStore {

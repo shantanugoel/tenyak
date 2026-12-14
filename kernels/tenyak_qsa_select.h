@@ -71,7 +71,7 @@ cudaError_t qsa_tmax_from_scores_launch(const int *pos, const float *scores, uns
                                         int ntile_max, int T, const QsaSelShape &sh,
                                         cudaStream_t st);
 
-// debug: compare the production path with the reference (see TENYAK_QSA_EXACTCHECK)
+// debug: compare the production path with the reference (see TENYAK_CHECK=qsa-exactcheck)
 struct QsaExactArgs {
     const char *path;       // "legacy" | "multiblock" | "tilemax"
     int call, batches, T, t0_last, rows_last, max_groups, ratio, budget, group_budget, idx_width;

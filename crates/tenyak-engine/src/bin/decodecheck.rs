@@ -9,7 +9,7 @@
 //! Run with:
 //!   ./target/release/decodecheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
 //!
-//! `TENYAK_MAX_LAYERS=n` stops the forward after `n` layers, which is how the
+//! `TENYAK_CHECK=max-layers=n` stops the forward after `n` layers, which is how the
 //! QSA layer can be skipped while its kernel is being fixed.
 
 use std::path::Path;

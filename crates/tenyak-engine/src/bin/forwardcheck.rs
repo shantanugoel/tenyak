@@ -16,6 +16,8 @@
 
 use std::path::{Path, PathBuf};
 
+use knobs::Ns;
+
 use tenyak_engine::golden::Golden;
 use tenyak_engine::Engine;
 use tenyak_model::{Config, ModelArch, ModelConfig, ModelStore};
@@ -411,7 +413,7 @@ fn run_inkling2(
     let caps_i_map: std::collections::HashMap<String, Vec<i64>> = caps_i.iter().cloned().collect();
     let caps_i_inj_map: std::collections::HashMap<String, Vec<i64>> = caps_i_inj.into_iter().collect();
 
-    if let Ok(dir) = std::env::var("TENYAK_DUMP_DIR") {
+    if let Some(dir) = knobs::ns::value(Ns::Debug, "dump-dir") {
         let dir = Path::new(&dir);
         std::fs::create_dir_all(dir).expect("dump dir");
         for (name, got) in &caps {
@@ -929,9 +931,9 @@ fn run_qwen4(
     let (caps, caps_i) = engine.take_captures();
     let caps_inj: std::collections::HashMap<String, Vec<f32>> = caps_inj.into_iter().collect();
 
-    // TENYAK_DUMP_DIR=<dir> writes every capture as a raw little-endian file
+    // TENYAK_DEBUG=dump-dir=<dir> writes every capture as a raw little-endian file
     // (`.f32` / `.i32`, name sanitised) so mismatches can be inspected offline.
-    if let Ok(dir) = std::env::var("TENYAK_DUMP_DIR") {
+    if let Some(dir) = knobs::ns::value(Ns::Debug, "dump-dir") {
         let dir = Path::new(&dir);
         std::fs::create_dir_all(dir).expect("dump dir");
         let write = |name: &str, ext: &str, bytes: &[u8]| {
@@ -1177,7 +1179,7 @@ fn run_qwen4(
         ok &= same;
     }
 
-    // logits come back from forward(); `TENYAK_MAX_LAYERS` stops early and
+    // logits come back from forward(); `TENYAK_CHECK=max-layers` stops early and
     // returns none, in which case only the per-stage captures are compared.
     if logits.is_empty() {
         println!("\n{checked} checks (early stop, logits not compared)");

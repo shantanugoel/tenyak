@@ -13,6 +13,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use knobs::Ns;
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::scheduler::{FinishReason, RequestHooks};
 use tenyak_tokenizer::vocab::{
@@ -1046,10 +1047,10 @@ impl RequestHooks for ServeHooks {
     }
 }
 
-/// `TENYAK_GRAMMAR_TRACE=1`: log each constrained request's mask times.
+/// `TENYAK_DEBUG=grammar-trace`: log each constrained request's mask times.
 fn grammar_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var("TENYAK_GRAMMAR_TRACE").as_deref() == Ok("1"))
+    *T.get_or_init(|| knobs::ns::flag(Ns::Debug, "grammar-trace"))
 }
 
 #[cfg(test)]

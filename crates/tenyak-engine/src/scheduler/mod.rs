@@ -357,7 +357,7 @@ pub struct Scheduler {
     /// When set, a step still plans and runs its batch but does not sample: a
     /// sequence is finished as soon as its prompt is consumed.  This exercises
     /// the whole admission / chunking / batching path on a model that is stopped
-    /// early (`TENYAK_MAX_LAYERS`) and therefore produces no logits.
+    /// early (`TENYAK_CHECK=max-layers`) and therefore produces no logits.
     dry_run: bool,
     /// Draft length of a speculative step (0 = off).  See [`Scheduler::step`].
     pub(super) spec_k: usize,
@@ -1256,7 +1256,7 @@ impl Scheduler {
         }
         if logits.is_empty() {
             return Err(
-                "forward produced no logits; the model was stopped early (TENYAK_MAX_LAYERS)? \
+                "forward produced no logits; the model was stopped early (TENYAK_CHECK=max-layers)? \
                  use set_dry_run(true) to exercise the scheduler without sampling"
                     .into(),
             );

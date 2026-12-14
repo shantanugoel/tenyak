@@ -509,7 +509,7 @@ impl CodedPacker {
         };
         // Every access to the slab, the scratch and the weights below runs on the non-blocking
         // `p.stream`, which does not order against the legacy default stream.  What was queued
-        // there first (a TENYAK_POISON fill of the fresh buffers, the weights' own uploads) has
+        // there first (a `TENYAK_CHECK=poison=N` fill of the fresh buffers, the weights' own uploads) has
         // to be finished by the host before this stream starts; the zeroing goes on the stream.
         legacy_sync().map_err(|e| format!("coded legacy sync: cuda {e}"))?;
         memset_async(p.scratch.as_ptr(), 0, p.scratch.bytes(), &p.stream).map_err(|e| format!("coded scratch memset: cuda {e}"))?;

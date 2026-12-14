@@ -621,7 +621,7 @@ pub fn apply_mask(mask: &SimpleVob, row: &mut [f32]) {
     }
 }
 
-/// Mask-computation time, for `TENYAK_GRAMMAR_TRACE` and the benchmarks.
+/// Mask-computation time, for `TENYAK_DEBUG=grammar-trace` and the benchmarks.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MaskTime {
     pub masks: u64,

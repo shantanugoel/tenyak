@@ -6,6 +6,8 @@
 //!   process environment sets, plus a warning for a name nobody registered.
 //!   Observe mode only: no reader, default, CLI precedence or number changes.
 //! * [`resolved`] is the same snapshot, silent, for #93's provenance.
+//! * [`ns`] is the `TENYAK_DEBUG` / `TENYAK_CHECK` namespace parser (#108) and
+//!   [`keys`] its key table; [`scan`] exits 2 when either variable is invalid.
 //! * [`render`] generates `docs/CONFIG.md`'s knob reference and
 //!   `tools/knob-policy.json` from the same rows.
 //!
@@ -17,12 +19,15 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 
+pub mod keys;
+pub mod ns;
 pub mod render;
 mod table;
 
 #[cfg(test)]
 mod tests;
 
+pub use keys::{Key, Ns, KEYS};
 pub use table::KNOBS;
 
 /// How a knob's text is read: the display type in the generated reference.
@@ -331,23 +336,113 @@ pub fn expired(version: (u16, u16, u16)) -> Vec<&'static Knob> {
 /// `Ok(())` when no row has expired at `version`, else the diagnostic the gate
 /// and the tests print: how many rows are due, the first one and its owner.
 pub fn validate_expiry(version: (u16, u16, u16)) -> Result<(), String> {
-    let due = expired(version);
-    let Some(first) = due.first() else { return Ok(()) };
-    Err(format!(
-        "{} knob(s) expired at {} (first: {}, owner {}); every due row needs an explicit disposition or a \
-         reviewed renewal in crates/tenyak-knobs/src/table.rs, then `cargo run --release -p tenyak-knobs \
-         --example knobgen -- --write`",
-        due.len(),
-        first.expires.text(),
-        first.name,
-        first.owner.as_str(),
-    ))
+    validate_expiry_of(&KNOBS.iter().collect::<Vec<_>>(), KEYS, version)
+}
+
+/// [`validate_expiry`] over any table and key list (the tests build synthetic
+/// ones).  The namespace aliases go with their rows: a key that still carries
+/// one at [`keys::ALIAS_EXPIRY`] fails even when no registry row is due, so the
+/// two `TENYAK_CODED` value aliases (which have no row of their own) cannot
+/// outlive the 29 that have one.
+pub fn validate_expiry_of(rows: &[&'static Knob], keys: &'static [Key], version: (u16, u16, u16)) -> Result<(), String> {
+    let due: Vec<&'static Knob> = rows.iter().copied().filter(|k| k.expires.is_expired(version)).collect();
+    if let Some(first) = due.first() {
+        return Err(format!(
+            "{} knob(s) expired at {} (first: {}, owner {}); every due row needs an explicit disposition or a \
+             reviewed renewal in crates/tenyak-knobs/src/table.rs, then `cargo run --release -p tenyak-knobs \
+             --example knobgen -- --write`",
+            due.len(),
+            first.expires.text(),
+            first.name,
+            first.owner.as_str(),
+        ));
+    }
+    if keys::ALIAS_EXPIRY.is_expired(version) {
+        let aliased = keys.iter().filter(|k| k.alias.is_some()).count();
+        if let Some(first) = keys.iter().find(|k| k.alias.is_some()) {
+            let alias = first.alias.expect("filtered on alias");
+            let from = match alias.read {
+                keys::Legacy::Eq(literal) => format!("{}={literal}", alias.env),
+                _ => alias.env.to_string(),
+            };
+            return Err(format!(
+                "{aliased} namespace key(s) still carry a deprecated alias at {} (first: {}={} <- {from}, owner {}); \
+                 remove the alias rows and the legacy branches",
+                keys::ALIAS_EXPIRY.text(),
+                first.ns.env(),
+                first.key,
+                first.owner.as_str(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Self-check of the table: names, order, blanks, and the scope / source /
 /// class / policy / secrecy / lifecycle rules.  Every problem is reported.
 pub fn validate() -> Result<(), Vec<String>> {
-    validate_rows(KNOBS)
+    let mut bad = validate_rows(KNOBS).err().unwrap_or_default();
+    bad.extend(validate_keys().err().unwrap_or_default());
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad)
+    }
+}
+
+/// Self-check of the namespace key table: order, spelling, docs, aliases and
+/// the conflict table.
+pub fn validate_keys() -> Result<(), Vec<String>> {
+    let mut bad = Vec::new();
+    let mut prev: Option<(Ns, &str)> = None;
+    for k in KEYS {
+        let at = format!("{}={}", k.ns.env(), k.key);
+        if k.key.is_empty() || !k.key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            bad.push(format!("{at}: malformed key (a key is [a-z0-9-]+)"));
+        }
+        if let Some((ns, key)) = prev {
+            if (ns, key) == (k.ns, k.key) {
+                bad.push(format!("{at}: duplicate key"));
+            } else if (ns, key) > (k.ns, k.key) {
+                bad.push(format!("{at}: keys are not sorted by (namespace, key)"));
+            }
+        }
+        prev = Some((k.ns, k.key));
+        if k.doc.trim().is_empty() {
+            bad.push(format!("{at}: blank doc"));
+        }
+        if k.tracking.is_empty() {
+            bad.push(format!("{at}: a key must name the issue that decides it"));
+        }
+        if let Some(alias) = k.alias {
+            if find(alias.env).is_none() {
+                bad.push(format!("{at}: alias {} is not a registered row", alias.env));
+            }
+        }
+        if let keys::Value::Enum { values, .. } = k.value {
+            if values.is_empty() {
+                bad.push(format!("{at}: an enum key needs its accepted values"));
+            }
+        }
+    }
+    for (a, b) in keys::CONFLICTS {
+        for name in [a, b] {
+            if KEYS.iter().all(|k| k.key != *name) {
+                bad.push(format!("CONFLICTS names {name}, which is not a key"));
+            }
+        }
+    }
+    // a key is never secret: neither namespace variable may be a secret row
+    for ns in Ns::ALL {
+        if find(ns.env()).is_some_and(|row| row.secret) {
+            bad.push(format!("{}: a namespace variable must not be a secret row", ns.env()));
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad)
+    }
 }
 
 /// [`validate`] over any table (the tests build deliberately broken ones).
@@ -420,6 +515,30 @@ pub fn validate_rows(rows: &[Knob]) -> Result<(), Vec<String>> {
             }
         }
     }
+    // #108: a deprecated alias row expires with the namespace aliases, names
+    // the issue that decides it, and is never secret.  `TENYAK_CODED` stays
+    // STABLE: its two value aliases are guarded by `validate_expiry` instead.
+    for k in keys::KEYS {
+        let Some(alias) = k.alias else { continue };
+        if alias.env == keys::VALUE_ALIAS_ENV {
+            continue;
+        }
+        if let Some(row) = rows.iter().find(|r| r.name == alias.env) {
+            if row.expires != keys::ALIAS_EXPIRY {
+                bad.push(format!(
+                    "{}: a deprecated alias row must expire at {}",
+                    row.name,
+                    keys::ALIAS_EXPIRY.text()
+                ));
+            }
+            if row.tracking.is_empty() {
+                bad.push(format!("{}: a deprecated alias row must name the issue that decides it", row.name));
+            }
+            if row.secret {
+                bad.push(format!("{}: a deprecated alias row must not be secret", row.name));
+            }
+        }
+    }
     let own = rows.iter().filter(|k| k.gate == Gate::OwnKernels).count();
     if own != 1 {
         bad.push(format!("exactly one row may be the gate's own kernel directory, found {own}"));
@@ -464,6 +583,10 @@ pub enum Warning {
     UnknownSecret,
     /// A registered compile-time or historical name, set in the environment.
     NoRuntimeEffect(&'static Knob),
+    /// A deprecated spelling of a namespace key (#108): the variable (and, for
+    /// a value alias, the table's literal), the key it spells, and never the
+    /// value the caller wrote.
+    Deprecated { old: &'static str, key: &'static Key, literal: Option<&'static str> },
 }
 
 /// What one process environment says about the registry.
@@ -476,6 +599,8 @@ pub struct Observation {
     pub secrets: usize,
     /// Sorted by name.
     pub warnings: Vec<Warning>,
+    /// The two namespaces and their deprecated spellings (#108).
+    pub ns: ns::Resolved,
 }
 
 impl Observation {
@@ -512,8 +637,49 @@ impl Observation {
                         Source::Env => "not a runtime variable",
                     }
                 ),
+                Warning::Deprecated { old, key, literal } => {
+                    let from = match literal {
+                        Some(l) => format!("{old}={l}"),
+                        None => old.to_string(),
+                    };
+                    format!(
+                        "[knobs] warning: {from} is deprecated and goes in {}: use {}={}",
+                        keys::ALIAS_EXPIRY.text(),
+                        key.ns.env(),
+                        key.form()
+                    )
+                }
             })
             .collect()
+    }
+
+    /// The start-up errors of the two namespaces, one `[knobs] error:` line
+    /// each.  Built from positions and registered key names only.
+    pub fn error_lines(&self) -> Vec<String> {
+        self.ns_errors().iter().map(|e| format!("[knobs] error: {e}")).collect()
+    }
+
+    /// The namespace errors: non-empty means the process must stop, and the
+    /// variables they came from are absent from every other projection.
+    pub fn ns_errors(&self) -> &[String] {
+        self.ns.errors()
+    }
+
+    /// What [`scan`] writes into `w`: only the error lines when a namespace is
+    /// invalid, otherwise the banner and the warnings.
+    pub fn write_scan(&self, w: &mut dyn Write) {
+        if !self.ns_errors().is_empty() {
+            for line in self.error_lines() {
+                let _ = writeln!(w, "{line}");
+            }
+            let _ = w.flush();
+            return;
+        }
+        let _ = writeln!(w, "{}", self.banner());
+        for line in self.warning_lines() {
+            let _ = writeln!(w, "{line}");
+        }
+        let _ = w.flush();
     }
 
     /// Non-secret, non-default runtime values, sorted by name (#93).
@@ -562,7 +728,8 @@ fn is_default(knob: &Knob, raw: &[u8]) -> bool {
 
 /// Classify `pairs` against `knobs`.  Pure: no environment, no I/O.
 pub fn classify_with(knobs: &[&'static Knob], pairs: &[(OsString, OsString)]) -> Observation {
-    let mut obs = Observation::default();
+    let mut obs = Observation { ns: ns::resolve(pairs), ..Observation::default() };
+    let bad: Vec<&str> = obs.ns.bad_vars().iter().map(|ns| ns.env()).collect();
     let mut rows: Vec<(Vec<u8>, &'static Knob, Vec<u8>)> = Vec::new();
     let mut unknown: Vec<(Vec<u8>, bool)> = Vec::new();
     for (name, value) in pairs {
@@ -584,6 +751,9 @@ pub fn classify_with(knobs: &[&'static Knob], pairs: &[(OsString, OsString)]) ->
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     unknown.sort_by(|a, b| a.0.cmp(&b.0));
+    // an invalid namespace variable is dropped entirely: it never reaches the
+    // banner, provenance or a warning
+    rows.retain(|(name, _, _)| !bad.iter().any(|b| b.as_bytes() == name.as_slice()));
     for (_, knob, raw) in rows {
         if !knob.scope.is_runtime() {
             // build and launcher names are recognised, never listed as runtime settings
@@ -608,6 +778,13 @@ pub fn classify_with(knobs: &[&'static Knob], pairs: &[(OsString, OsString)]) ->
     for (name, secret) in unknown {
         obs.warnings.push(if secret { Warning::UnknownSecret } else { Warning::Unknown(escape(&name)) });
     }
+    let deprecated: Vec<Warning> = obs
+        .ns
+        .deprecated()
+        .iter()
+        .map(|(old, key, literal)| Warning::Deprecated { old, key, literal: *literal })
+        .collect();
+    obs.warnings.extend(deprecated);
     obs
 }
 
@@ -627,24 +804,30 @@ pub fn observe() -> &'static Observation {
 
 /// The startup banner and warnings, on stderr, best effort, at most once per
 /// process.  Never touches stdout, an exit status or a reader.
+///
+/// Narrowed by #108: an invalid `TENYAK_DEBUG` / `TENYAK_CHECK` stops the
+/// process.  Only the `[knobs] error:` lines are printed (no banner, no
+/// warnings) and the exit status is 2; an invalid value is never printed.
 pub fn scan() {
+    let obs = observe();
+    if !obs.ns_errors().is_empty() {
+        let mut err = std::io::stderr();
+        obs.write_scan(&mut err);
+        std::process::exit(2);
+    }
     let mut err = std::io::stderr();
     scan_to(&mut err);
 }
 
 /// [`scan`] into `w`; `true` when this call emitted, `false` when another
-/// already did.  One banner line plus one line per warning.
+/// already did.  One banner line plus one line per warning, or only the error
+/// lines when a namespace is invalid.  Pure: the exit lives in [`scan`] alone.
 pub fn scan_to(w: &mut dyn Write) -> bool {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let mut emitted = false;
     ONCE.call_once(|| {
         emitted = true;
-        let obs = observe();
-        let _ = writeln!(w, "{}", obs.banner());
-        for line in obs.warning_lines() {
-            let _ = writeln!(w, "{line}");
-        }
-        let _ = w.flush();
+        observe().write_scan(w);
     });
     emitted
 }

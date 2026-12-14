@@ -18,6 +18,7 @@ pub mod dflash;
 pub mod inkling2;
 pub mod inkling2_mma;
 pub mod kernels;
+pub mod ns;
 pub mod nvfp4;
 pub mod ops;
 pub mod qsa_ref;

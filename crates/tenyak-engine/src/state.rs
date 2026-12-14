@@ -25,6 +25,7 @@ use std::os::raw::c_void;
 use tenyak_cuda::bufspec::{
     check_drift, observe, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
 };
+use knobs::Ns;
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{memset, DeviceBuf, Stream, VmmRange};
 use tenyak_model::{ArchConfig, ModelConfig, TextConfig};
@@ -1436,12 +1437,12 @@ impl StatePool {
     /// Zero one slot's device state, so a reused slot never inherits the
     /// previous sequence's recurrence, conv history, KV or indexer tables.
     ///
-    /// `TENYAK_RESET_POISON=1` (verification only) fills the positional
+    /// `TENYAK_CHECK=reset-poison` (verification only) fills the positional
     /// buffers (KV rows, pooled indexer keys) with bf16 NaN instead of
     /// zeros: a kernel that read a row at or past `kv_len` / `ngroups` would
     /// then turn the logits into NaN.  That is how
     /// [`StatePool::reset_slot_state`] (which leaves those buffers alone) was
-    /// shown to be enough.  `TENYAK_RESET_POISON=all` poisons every buffer,
+    /// shown to be enough.  `TENYAK_CHECK=reset-poison=all` poisons every buffer,
     /// the control that shows the poison does reach the logits when read.
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
         let value = if reset_poison(false) { 0xFF } else { 0 };
@@ -1580,13 +1581,13 @@ impl StatePool {
     }
 }
 
-/// `TENYAK_RESET_POISON`: see [`StatePool::reset_slot`].  `1` poisons the
+/// `TENYAK_CHECK=reset-poison`: see [`StatePool::reset_slot`].  The bare key poisons the
 /// positional buffers, `all` (the control) every buffer.
 pub(crate) fn reset_poison(positional: bool) -> bool {
     static P: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let level = *P.get_or_init(|| match std::env::var("TENYAK_RESET_POISON").as_deref() {
-        Ok("1") => 1,
-        Ok("all") => 2,
+    let level = *P.get_or_init(|| match knobs::ns::value(Ns::Check, "reset-poison") {
+        Some("") => 1,
+        Some("all") => 2,
         _ => 0,
     });
     level == 2 || (level == 1 && positional)

@@ -20,7 +20,7 @@
 //! Run with:
 //!   ./target/release/batchcheck tools/oracle/tiny-model-stacked
 //!
-//! `TENYAK_MAX_LAYERS=n` stops the forward after `n` layers; the per-layer
+//! `TENYAK_CHECK=max-layers=n` stops the forward after `n` layers; the per-layer
 //! captures still work then, which is how the QSA layer can be skipped while its
 //! kernel is being fixed.  Logits are only compared when the model ran to the end.
 

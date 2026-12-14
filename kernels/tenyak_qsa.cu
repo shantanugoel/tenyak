@@ -538,7 +538,7 @@ __device__ __forceinline__ void qsa_prepare_query(const bf16 *__restrict__ qk_ra
 // a second per token at 1M.  Splitting the scan over chunks puts the whole GPU
 // on it.
 //
-// This is the oracle of every other scorer, bit for bit (`TENYAK_QSA_SELFCHECK`, `qsaselcheck`),
+// This is the oracle of every other scorer, bit for bit (`TENYAK_CHECK=qsa-selfcheck`, `qsaselcheck`),
 // the fallback for shapes without a tiled or decode instance, and what
 // `TENYAK_QSA_SCORER=old` runs; decode (T < 32) normally takes `k_qsa_score_dec`.  Do not
 // change its arithmetic: it defines the scores.
@@ -1463,7 +1463,7 @@ __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict
 }
 
 // Reference implementation of the threshold search: the 32-pass binary search
-// `k_qsa_select` replaced.  Kept so `TENYAK_QSA_SELFCHECK` can prove the radix
+// `k_qsa_select` replaced.  Kept so `TENYAK_CHECK=qsa-selfcheck` can prove the radix
 // version picks the same groups, and as `TENYAK_QSA_SELECT=bsearch`.
 __global__ void k_qsa_select_bsearch(const int *__restrict__ slot, const int *__restrict__ pos,
                                      float *__restrict__ scores, int *__restrict__ out_idx, int T,
@@ -1576,7 +1576,7 @@ cudaError_t qsa_select_bsearch_launch(const int *slot, const int *pos, float *sc
 }
 
 // Verification aid: run both scoring kernels over the same inputs and compare
-// the fp32 scores bit for bit.  `TENYAK_QSA_SELFCHECK=1` enables it; it costs a
+// the fp32 scores bit for bit.  `TENYAK_CHECK=qsa-selfcheck=N` enables it; it costs a
 // second T*max_groups buffer and a device->host copy, so it is debug-only.
 static int qsa_selfcheck_left = -1;
 
@@ -1584,7 +1584,7 @@ static int qsa_selfcheck_left = -1;
 // scoring kernel so the slope can be measured with one binary.
 static int qsa_force_old = -1;
 
-// Attribution aid: `TENYAK_QSA_TIMING=1` wraps the indexer's three phases in
+// Attribution aid: `TENYAK_DEBUG=qsa-timing` wraps the indexer's three phases in
 // cudaEvent timers and prints a running per-chunk split.  It synchronises
 // inside the entry point, so it is for attribution only, never for a headline
 // number.
@@ -1641,7 +1641,7 @@ static void qsa_selfcheck_compare_idx(const int *ref, const int *got, size_t n, 
                 "[tenyak] qsa selfcheck T=%d width=%d: %zu of %zu selected indices differ "
                 "(first at row %zu entry %zu: %d vs %d; the reference breaks ties by lowest index, "
                 "the shipped select by its traversal order, so rows with n_eq > need differ by design: "
-                "TENYAK_QSA_EXACTCHECK is the bit-exact oracle)\n",
+                "TENYAK_CHECK=qsa-exactcheck is the bit-exact oracle)\n",
                 T, idx_width, bad, n, first / (size_t)idx_width, first % (size_t)idx_width,
                 ref[first], got[first]);
     }
@@ -1696,8 +1696,8 @@ static int qsa_legacy_score_chunks(int cg_max, int rows) {
     return nchunks;
 }
 
-// `TENYAK_QSA_EXACTCHECK=N`: for the first N calls whose largest row position is
-// at least `TENYAK_QSA_EXACTCHECK_MIN_POS`, run the legacy scorer launch and the
+// `TENYAK_CHECK=qsa-exactcheck=N`: for the first N calls whose largest row position is
+// at least `qsa-exactcheck-min-pos`, run the legacy scorer launch and the
 // legacy select over the same inputs and compare `out_idx` byte for byte with
 // what the production path wrote (and the production scores / tile maxima of the
 // last row batch).  Debug only: it synchronises, and costs 2 x T*max_groups*4 B.
@@ -1745,8 +1745,9 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     cudaStream_t st = (cudaStream_t)stream;
 
     if (qsa_timing < 0) {
-        const char *e = getenv("TENYAK_QSA_TIMING");
-        qsa_timing = (e && atoi(e) > 0) ? 1 : 0;
+        if (ty_ns_get("TENYAK_DEBUG", "qsa-timing", nullptr, 0)) qsa_timing = 1;
+        else { const char *e = getenv("TENYAK_QSA_TIMING");  // deprecated alias, goes in 0.11.0 (#108)
+               qsa_timing = (e && atoi(e) > 0) ? 1 : 0; }
     }
     std::vector<cudaEvent_t> evs;  // start, after pooling, then (scored, selected) per batch
     if (qsa_timing) {
@@ -1809,8 +1810,10 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     const bool dec_ok = !tiled_ok && !qsa_force_old && qsa_dec_shape_ok(Hq_idx, D_idx, rotary_dim);
 
     if (qsa_selfcheck_left < 0) {
-        const char *e = getenv("TENYAK_QSA_SELFCHECK");
-        qsa_selfcheck_left = (e && atoi(e) > 0) ? atoi(e) : 0;
+        char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
+        if (ty_ns_get("TENYAK_CHECK", "qsa-selfcheck", b, sizeof b)) qsa_selfcheck_left = atoi(b);
+        else { const char *e = getenv("TENYAK_QSA_SELFCHECK");  // deprecated alias, goes in 0.11.0 (#108)
+               qsa_selfcheck_left = (e && atoi(e) > 0) ? atoi(e) : 0; }
     }
     static int qsa_mma_scorer = -1;
     if (qsa_mma_scorer < 0) {
@@ -1958,7 +1961,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         TY_CHECK(cudaGetLastError());
     }
 
-    // ---- debug references (TENYAK_QSA_SELFCHECK / TENYAK_QSA_EXACTCHECK) ----
+    // ---- debug references (qsa-selfcheck / qsa-exactcheck) ----
     float *ref_scores = nullptr;
     int *ref_idx = nullptr;
     // the reference is the legacy launch; the tiled / mma scorers (T >= 32) and the decode scorer
@@ -1999,10 +2002,13 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         }
     }
     if (qsa_exact.left < 0) {
-        const char *e = getenv("TENYAK_QSA_EXACTCHECK");
-        qsa_exact.left = (e && atoi(e) > 0) ? atoi(e) : 0;
-        const char *m = getenv("TENYAK_QSA_EXACTCHECK_MIN_POS");
-        qsa_exact.minpos = m ? atoi(m) : 0;
+        char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
+        if (ty_ns_get("TENYAK_CHECK", "qsa-exactcheck", b, sizeof b)) qsa_exact.left = atoi(b);
+        else { const char *e = getenv("TENYAK_QSA_EXACTCHECK");  // deprecated alias, goes in 0.11.0 (#108)
+               qsa_exact.left = (e && atoi(e) > 0) ? atoi(e) : 0; }
+        if (ty_ns_get("TENYAK_CHECK", "qsa-exactcheck-min-pos", b, sizeof b)) qsa_exact.minpos = atoi(b);
+        else { const char *m = getenv("TENYAK_QSA_EXACTCHECK_MIN_POS");  // deprecated alias, goes in 0.11.0 (#108)
+               qsa_exact.minpos = m ? atoi(m) : 0; }
     }
     float *ec_scores = nullptr;
     int *ec_idx = nullptr;
@@ -3245,13 +3251,15 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
     // Prefill-sized calls take the tensor-core tile-union kernel
     // (tenyak_qsa_tc.cu); decode and short verify calls keep flash-decoding.
     if (T >= 64 && qsa_attn_tc_mode()) {
-        // TENYAK_QSA_ATTN_SELFCHECK=N: for N calls, also run the FMA kernel
+        // TENYAK_CHECK=qsa-attn-selfcheck=N: for N calls, also run the FMA kernel
         // (per query, fp32, no tensor cores) on a copy of q -- the call is in
         // place -- and report how far the tensor-core output is from it.
         static int sc_left = -1;
         if (sc_left < 0) {
-            const char *e = getenv("TENYAK_QSA_ATTN_SELFCHECK");
-            sc_left = e ? atoi(e) : 0;
+            char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
+            if (ty_ns_get("TENYAK_CHECK", "qsa-attn-selfcheck", b, sizeof b)) sc_left = atoi(b);
+            else { const char *e = getenv("TENYAK_QSA_ATTN_SELFCHECK");  // deprecated alias, goes in 0.11.0 (#108)
+                   sc_left = e ? atoi(e) : 0; }
         }
         const size_t nel = (size_t)T * Hq * D;
         bf16 *qcopy = nullptr;

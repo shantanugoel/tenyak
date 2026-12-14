@@ -1,6 +1,6 @@
 //! Where a forward call's wall time goes, by stage.
 //!
-//! Enabled by `TENYAK_PROFILE=1`.  Unlike the `TENYAK_TRACE` path this never
+//! Enabled by `TENYAK_DEBUG=profile`.  Unlike the `TENYAK_DEBUG=trace` path this never
 //! synchronises the CUDA stream, so it can be left on inside a benchmark: the
 //! boundaries it measures are host-side (a gather, a blocking copy, a launch
 //! sequence) and the stages still sum to the wall time of the call.
@@ -13,6 +13,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use knobs::Ns;
 
 /// The stages a forward call is split into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +216,7 @@ impl Profile {
     }
 }
 
-/// Engine-load trace: with `TENYAK_LOAD_TRACE=1`, print the time since the
+/// Engine-load trace: with `TENYAK_DEBUG=load-trace`, print the time since the
 /// first mark and since the previous one at each stage of `Engine` startup
 /// (store open / holder import, weight resolution and repacks, workspace,
 /// state, drafter, ...).  Off, it costs one atomic load.
@@ -223,7 +225,7 @@ pub fn load_mark(what: &str) {
     use std::time::Instant;
     static ON: OnceLock<bool> = OnceLock::new();
     static T: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
-    if !*ON.get_or_init(|| std::env::var("TENYAK_LOAD_TRACE").is_ok_and(|v| v == "1")) {
+    if !*ON.get_or_init(|| knobs::ns::flag(Ns::Debug, "load-trace")) {
         return;
     }
     let now = Instant::now();

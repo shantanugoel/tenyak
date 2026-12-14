@@ -7,11 +7,16 @@
 // before it writes anything.  What it may do before the wait is read constant
 // data: the weight-streaming kernels issue their first weight loads there, so
 // the DRAM pipe stays full across the kernel boundary.  Both calls are no-ops
-// in a normally launched kernel.  TENYAK_PDL=0 launches everything normally.
+// in a normally launched kernel.  `TENYAK_DEBUG=nopdl` (or `pdl=0`) launches
+// everything normally.
 #pragma once
 #include <cuda_runtime.h>
 #include <cstdlib>
 #include <utility>
+
+// the namespace lookup pdl_on() reads its keys through (#108); prototypes only, so the
+// 12 skinny shards that include this header through tenyak_skinny.cuh are unaffected
+#include "tenyak_api.h"
 
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 // griddepcontrol.wait is an asm with a memory clobber, but the compiler still
@@ -29,7 +34,7 @@ template <typename... P> __device__ __forceinline__ void pdl_wait_launder(P &...
 }
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;"); }
 
-// Each kernel file sets its own bit, so TENYAK_PDL can be a mask
+// Each kernel file sets its own bit, so `TENYAK_DEBUG=pdl=MASK` can be a mask
 // (0 = off, 1 = all files, otherwise the OR of PDL_GROUP bits).
 #ifndef PDL_GROUP
 #define PDL_GROUP 1
@@ -37,8 +42,13 @@ __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.lau
 static inline bool pdl_on() {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("TENYAK_PDL");
-        v = e ? (int)strtol(e, nullptr, 0) : 1;
+        char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
+        if (ty_ns_get("TENYAK_DEBUG", "nopdl", nullptr, 0)) v = 0;
+        else if (ty_ns_get("TENYAK_DEBUG", "pdl", b, sizeof b)) v = (int)strtol(b, nullptr, 0);
+        else {
+            const char *e = getenv("TENYAK_PDL");  // deprecated alias, goes in 0.11.0 (#108)
+            v = e ? (int)strtol(e, nullptr, 0) : 1;
+        }
     }
     return v == 1 || (v & PDL_GROUP) != 0;
 }

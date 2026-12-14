@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation};
+use knobs::Ns;
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{bf16_to_f32, ops, DeviceBuf, PinnedBuf, Stream, VmmRange};
 use tenyak_model::{ModelConfig, ModelStore, NgramHasher, TextConfig};
@@ -327,13 +328,12 @@ impl Qwen4Runner {
             pinned,
             pinned_stride,
             gate_act,
-            max_layers: std::env::var("TENYAK_MAX_LAYERS")
-                .ok()
+            max_layers: knobs::ns::value(Ns::Check, "max-layers")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(usize::MAX),
-            inject_qsa_dir: std::env::var("TENYAK_QSA_IDX_DIR").ok(),
-            inject_qsa_file: std::env::var("TENYAK_QSA_IDX").ok(),
-            inject_router_dir: std::env::var("TENYAK_ROUTER_DIR").ok(),
+            inject_qsa_dir: knobs::ns::value(Ns::Check, "qsa-idx-dir").map(str::to_string),
+            inject_qsa_file: knobs::ns::value(Ns::Check, "qsa-idx").map(str::to_string),
+            inject_router_dir: knobs::ns::value(Ns::Check, "router-dir").map(str::to_string),
             inject_mtp_dir: None,
             drafter,
             coded,

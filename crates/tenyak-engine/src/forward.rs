@@ -36,6 +36,8 @@ use tenyak_model::{
     CommonTextConfig, ModelArch, ModelConfig, ModelStore, StoreOptions, StorePolicy,
 };
 
+use knobs::Ns;
+
 use crate::coded::CodedPhase;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
@@ -82,7 +84,7 @@ fn gdn_chunk_rows() -> i32 {
 
 fn moe_zero_force() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("TENYAK_MOE_ZERO").as_deref() == Ok("force"))
+    *V.get_or_init(|| knobs::ns::flag(Ns::Check, "moe-zero"))
 }
 
 fn mrope_enabled() -> bool {
@@ -92,7 +94,7 @@ fn mrope_enabled() -> bool {
 
 fn mrope_trace() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("TENYAK_MROPE_TRACE").is_some())
+    *V.get_or_init(|| knobs::ns::flag(Ns::Debug, "mrope-trace"))
 }
 
 pub struct Engine {
@@ -373,10 +375,10 @@ impl Engine {
             snap_buf,
             snap_seg,
             prof: Runtime::profile_from_env(),
-            gpuprof: std::env::var("TENYAK_GPUPROF").is_ok(),
+            gpuprof: knobs::ns::flag(Ns::Debug, "gpuprof"),
             cursor: RefCell::new(std::time::Instant::now()),
             kv_dtype,
-            trace: std::env::var("TENYAK_TRACE").is_ok(),
+            trace: knobs::ns::flag(Ns::Debug, "trace"),
             capture: false,
             captures: RefCell::new(Vec::new()),
             captures_i: RefCell::new(Vec::new()),
@@ -1068,7 +1070,7 @@ impl Qwen4Runner {
         self.vision = Some(tower);
         let merge = self.vision.as_ref().unwrap().cfg.spatial_merge_size.max(1);
         let mut cap = self.state.slots * (max_patches.max(1) / (merge * merge)).max(1);
-        if let Some(n) = std::env::var("TENYAK_MROPE_POOL").ok().and_then(|v| v.parse().ok()) {
+        if let Some(n) = knobs::ns::value(Ns::Check, "mrope-pool").and_then(|v| v.parse().ok()) {
             cap = n;
         }
         let max_pos = self.rope.max_pos;
@@ -1432,7 +1434,7 @@ impl Qwen4Runner {
             rt.graph_stats.eager_steps_ungraphable += 1;
         }
         if !done && self.device_pass(rt, tokens, images, &groups, t, nrows)? {
-            // stopped early (TENYAK_MAX_LAYERS): the weights it did read still get their coded copy, so a
+            // stopped early (TENYAK_CHECK=max-layers): the weights it did read still get their coded copy, so a
             // truncated check (decodecheck on 3 layers) exercises the coded kernels too
             rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
             rt.store.release_expert_warmer();
@@ -1476,7 +1478,7 @@ impl Qwen4Runner {
     /// gather to the LM head.  Inputs must already be in the workspace (and
     /// the PLE rows in pinned staging); nothing here touches the host, so the
     /// whole pass can be recorded into a CUDA graph.  Returns `true` when
-    /// `TENYAK_MAX_LAYERS` stopped it early.
+    /// `TENYAK_CHECK=max-layers` stopped it early.
     fn device_pass(
         &mut self,
         rt: &Runtime,
@@ -1630,7 +1632,7 @@ impl Qwen4Runner {
             rt.gmark(Stage::HcPost);
             rt.cap(&format!("layer.{l}.hidden_out"), self.ws.hidden.as_ptr(), t * hdim);
             if l + 1 >= self.max_layers {
-                rt.mark("stopping early (TENYAK_MAX_LAYERS)", &t0);
+                rt.mark("stopping early (TENYAK_CHECK=max-layers)", &t0);
                 return Ok(true);
             }
         }
