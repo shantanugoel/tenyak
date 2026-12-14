@@ -949,6 +949,26 @@ class GateModelsTest(unittest.TestCase):
                     if e[0] in ("check", "ref") and e[1] in replayed:
                         self.assertIn((e[1], e[2]), produced, f"{r['id']} / {mid}: {e[1]} {e[2]}")
 
+    def test_matrix_labels_match_the_gate_builders(self):
+        """The replay cross-checks the matrix's real-model evidence against the rows the
+        gate produces; this does the same for `fast`, `cpu` and `sanitize`, against the
+        builders and the two sanitizer lists."""
+        mod = gate_module()
+        g = mod.Gate.__new__(mod.Gate)
+        g.dir = "<run>"
+        produced = {("fast", lbl) for _, lbl, _ in g.tiny_items() + g.gpu_test_items()}
+        produced |= {("cpu", lbl) for _, lbl, _ in g.cpu_items()}
+        produced |= {("sanitize", f"memcheck {n}") for n in mod.SANITIZE_MEMCHECK}
+        produced |= {("sanitize", f"racecheck {n}") for n in mod.SANITIZE_RACECHECK}
+        checked = set()
+        for r in gm.matrix_rows(self.catalog()):
+            for mid, spec in r["cells"].items():
+                for e in spec["evidence"]:
+                    if e[0] != "metric" and e[1] in ("fast", "cpu", "sanitize"):
+                        self.assertIn((e[1], e[2]), produced, f"{r['id']} / {mid}: {e[1]} {e[2]}")
+                        checked.add((e[1], e[2]))
+        self.assertGreater(len(checked), 50)  # not vacuous: 59 distinct labels today
+
     def test_measure_walks_the_perf_order(self):
         """perf measures the manifest's perf_order, the primary first, and skips an
         optional checkpoint whose stage is not in the run."""
@@ -986,7 +1006,15 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(len(got), 21)  # 12 ctxbench metrics and 9 boot metrics, no multibench
         self.assertEqual(got["inkling_decode_8k_ms"], 2.0)
         self.assertEqual(got["fp8_warm_first_s"], 5.0)
-        # a run without the optional stages measures the primary alone
+        # a run without the optional stages measures the primary alone, unfiltered
+        seen.clear()
+        g.stages = ["exact", "perf"]
+        got = g.measure("./target/release", "new")
+        self.assertEqual([s[1] for s in seen], ["8k new", "64k new", "new"])
+        self.assertEqual(sorted(got), sorted(["prefill_8k_tps", "decode_8k_ms", "prefill_64k_tps", "decode_64k_ms",
+                                              "cold_first_s", "cold_resident_s", "warm_first_s"]))
+        self.assertEqual(got["decode_8k_ms"], 2.0)
+        # a named metric of an optional checkpoint is measured on its own
         seen.clear()
         g.stages = ["exact", "perf"]
         g.measure("./target/release", "new", ["inkling_decode_8k_ms"])
