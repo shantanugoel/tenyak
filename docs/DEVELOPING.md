@@ -622,8 +622,8 @@ tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/writ
 
 # what a decoding agent feels while a 64k uncached prompt is prefilled beside it (#105)
 tools/gpu --exclusive ./target/release/multibench M --mixed \
-  --prompts bench/prompts/agent-edit.ids,bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids \
-  --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 512 --repeat 1
+  --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids \
+  --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --repeat 1
 ```
 
 `ctxbench`, `multibench` and `nllcheck` take `--json PATH`: the run's provenance (commit, dirty state, model fingerprint, resolved knobs, coding state, memory, clocks) plus the metrics it already prints, written next to unchanged stdout. The schema and its null rules live in `crates/tenyak-engine/src/provenance.rs`; `dirty` there covers the tracked build inputs only, unlike the gate's whole-tree flag. Read the file only after exit 0, use a fresh path per run, and compare steady passes. `kernel_id`, `numerics_epoch` and `lt_table_hash` are filled (the same values the prefix store's build identity uses; `lt_table_hash` is read at the end of the run). The gate still parses the text; `prefixbench`'s `--json` keeps its own array-of-arms format.

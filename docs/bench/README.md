@@ -203,9 +203,9 @@ then `--repeat` **timed mixed passes**, each bracketed by `BenchState::read` /
 
 ```bash
 tools/gpu --exclusive ./target/release/multibench M --mixed \
-  --prompts bench/prompts/agent-edit.ids,bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids \
+  --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids \
   --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 \
-  --decode 512 --budget 16384 --prefill-chunk 1024 --repeat 1
+  --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 1
 tools/gpu --exclusive ./target/release/multibench M --trace bench/prompts/agent/trace-4agent.tsv   # 4 agents, wall-clock arrivals
 ```
 

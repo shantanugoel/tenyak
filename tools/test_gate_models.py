@@ -444,8 +444,8 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 11, 4, 11, 11, 7, 10, 14, 10])
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
-            "bench/prompts/agent-edit.ids", "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids",
-            "bench/prompts/agent-edit.json", "bench/prompts/agent-edit-rs.json", "bench/prompts/agent-write.json"]))
+            "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
+            "bench/prompts/agent-edit-rs.json", "bench/prompts/agent-write.json", "bench/prompts/agent-fresh.json"]))
         self.assertEqual(sorted(mod.NEEDS["fast"]), sorted([
             "tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer",
@@ -515,7 +515,7 @@ class GateModelsTest(unittest.TestCase):
         mx = c["mixed"]
         self.assertEqual(sorted(mx), sorted(["agents", "long", "long_len", "long_after", "long_decode", "decode",
                                              "row_budget", "prefill_chunk", "passes"]))
-        self.assertEqual((mx["long_len"], mx["long_after"], mx["long_decode"], mx["decode"]), (65536, 16, 32, 768))
+        self.assertEqual((mx["long_len"], mx["long_after"], mx["long_decode"], mx["decode"]), (65536, 16, 32, 896))
         self.assertEqual((mx["row_budget"], mx["prefill_chunk"]), (16384, 1024))
         self.assertEqual(len(mx["agents"]), 3)
         for mid, p in c["presets"].items():
