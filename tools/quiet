@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Run one foreground host job inside the quiet window (issue #150).
+
+    tools/quiet cargo build --release --workspace
+    tools/quiet cargo test --release -p tenyak-engine --lib
+    tools/quiet python3 -m py_compile tools/gate
+
+Heavy host work -- builds, clippy, CPU tests, a direct nvcc or CPU executable --
+takes the window shared, so it drains before a measurement and cannot start
+inside one.  Wrap the actual foreground job: the lock lives as long as the last
+copy of the descriptor, a detached child or an idle shell included.  No nesting
+(`tools/quiet` refuses `tools/quiet`, `tools/gpu` and `tools/gate`, which take
+the window themselves) and no GPU-dependent wait while holding it.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import quiet_lock  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(quiet_lock.cli_quiet(sys.argv[1:]))

@@ -22,8 +22,12 @@ and decode, with vision and speculative decoding working.
 ```bash
 export PATH=/usr/local/cuda-13.0/bin:$PATH
 export TENYAK_KERNEL_DIR=$PWD/kernels
-cargo build --release --workspace
+tools/quiet cargo build --release --workspace
 ```
+
+`tools/quiet` runs one foreground host job inside the machine's quiet window
+(see "One GPU, one memory pool"), so a build or a CPU test does not land next
+to somebody else's timing: wrap every heavy host command with it.
 
 `build.rs` compiles every `.cu` in `kernels/` through a **content-addressed
 object cache**, one nvcc per file, all cores at once. A file is recompiled only
@@ -78,9 +82,21 @@ header; a `static_assert` in the `.cu` and a const assert in the `.rs` pin
 their layout. `kernels/tests/*.cu` are hand-built and outside all of this.
 
 **In a git worktree:** `export CARGO_TARGET_DIR=$PWD/target` (so agents do not
-share a cargo lock or clobber binaries), recreate the links it does not
-inherit (`ln -sfn <main checkout>/models models`, same for `tmp`), and never
-`git add -A` there (`models` and `tmp` are symlinks): add explicit paths.
+share a cargo lock or clobber binaries), keep a **real** `tmp/` and link only
+the three GPU lease files to the main checkout's, so every tree takes the same
+leases. `tools/quiet`, `tools/gpu` and `tools/gate` refuse a linked `tmp/`, a
+missing link or a local regular lock file, and say which link is wrong:
+
+```bash
+export CARGO_TARGET_DIR=$PWD/target
+ln -sfn <main checkout>/models models
+ln -sfn <main checkout>/refdata refdata
+mkdir -p tmp
+for l in gpu.lock gpu.bench.lock gpu.mem.lock; do ln -sfn <main checkout>/tmp/$l tmp/$l; done
+```
+
+Never `git add -A` there (`models` and `refdata` are symlinks, `tmp` is
+ignored): add explicit paths.
 
 ## One GPU, one memory pool
 
@@ -116,7 +132,31 @@ It takes advisory flock leases in order: `tmp/gpu.mem.lock` (only with
 `--needs-gib N`, which also waits for that much `MemAvailable`),
 `tmp/gpu.bench.lock` (benchmarks exclusive, short runs shared — a benchmark
 drains running short runs and blocks new ones) and `tmp/gpu.lock` (exclusive
-for everyone). They only work because everyone uses them.
+for everyone). An exclusive run then takes the **host quiet window**
+(`tmp/gpu.quiet.lock`, exclusive, via `tools/quiet_lock.py`). They only work
+because everyone uses them.
+
+The quiet window is the host side of the same idea: a timing taken beside
+another agent's compiler is worthless (#150), so a measurement holds it
+exclusively and heavy host work takes it shared through `tools/quiet`:
+
+```bash
+tools/quiet cargo build --release --workspace
+tools/quiet cargo clippy --release --workspace --all-targets
+tools/quiet cargo test --release -p tenyak-engine --lib
+tools/quiet python3 tools/some_cpu_script.py
+```
+
+The full order is `mem → bench → gpu → turn → quiet`; a job waits up to 600 s
+for an exclusive window and 3600 s for a shared one, and a writer that is
+waiting keeps new arrivals out while a waiting reader keeps its place. It is
+advisory like the GPU leases: an unwrapped job is simply not seen. **No
+nesting**: `tools/quiet` refuses `tools/quiet`, `tools/gpu` and `tools/gate`
+(which take the window themselves), and every entry refuses a descriptor
+inherited from an outer lease — that is how a shell started under a quiet
+window would otherwise wait for itself. The lock lives as long as the last
+copy of its descriptor, so never wrap a daemon or an idle shell, and never
+wait for the GPU while holding host access. Wrap the actual foreground job.
 
 **Do not run a long benchmark unless the task asks for one.** The parent
 thread owns the long-context runs (512k / 1M). Delegated tasks use short
@@ -191,7 +231,7 @@ environment.
 tools/gate                  # everything, ~40 min, exit 0 = pass
 tools/gate unit fast cpu    # ~2.5 min: run at least this before calling a change safe
 tools/gate correct exact    # any subset of: unit fast cpu sanitize correct exact fp8 inkling perf
-tools/gate unit             # seconds after the tree is built, no lease: the CPU-only tests while the GPU is busy
+tools/gate unit             # seconds after the tree is built, no GPU lease: the CPU-only tests while the GPU is busy
 tools/gate fast --lanes 1   # the tiny checks one at a time (default: 3 lanes)
 tools/gate fast --allow-env # with TENYAK_* set: recorded, never a baseline
 ```
@@ -203,7 +243,7 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `unit` | the CPU-only tests, no lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests and `tools/docrefs` (the docs' `*.rs` references resolve) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease |
+| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve) and `tools/test_quiet.py` (the quiet window's own tests) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease |
 | `fast` | tiny-model suite (`qsaselcheck` (the QSA select against a CPU reference), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV), `decodecheck` (exactly 3 known failures), `moefp8check`, `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control) |
 | `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 21 of them (with the coded-GEMM checks and Inkling's `inkattncheck` / `inkmoedcheck`), racecheck on 11 (see "Sanitizer" below), about 6 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present) |
@@ -227,6 +267,20 @@ subset) and commit `bench/baseline.json` with the change. The gate holds one
 exclusive lease, writes to `tmp/gate/runs/<time>/`, and on a clean tree
 attaches its report as a git note: `git notes --ref=gate show HEAD` is the
 recorded bar.
+
+Every measurement the perf stage reads runs inside an exclusive **quiet
+window**: the whole `perf` stage (fresh numbers, boot eviction, the base build
+and each new/base/new/base re-measure, never released between arms) and, when
+perf is still to come, the multibench group of `exact`, `fp8` and `inkling`
+whose throughput perf compares against its baseline. The gate's own host work
+(the build, cargo tests, the CPU-only stages) takes the window shared. The
+report's `## time` section prints each window — `perf quiet waited 12.4 s,
+held 324.1 s, load1 mean 2.10 max 4.30 (65 samples)` — the total exclusive
+wait, and the A/B counts (suspect metrics, tagged steps, base steps, base
+build seconds); the same fields are in `report.json` as `quiet_windows`,
+`ab_metrics`, `ab_tagged_steps` and `base_steps`. A window that cannot be
+taken (a timeout, an interrupt) fails the run instead of measuring next to
+other work, and never records a baseline.
 
 The gate refuses any `TENYAK_*` variable it does not set itself (its own
 `TENYAK_GATE_INNER`, `TENYAK_GPU_LEASE`, `TENYAK_COLD_INNER`, and
@@ -440,9 +494,16 @@ TENYAK_PROFILE=1 TENYAK_GPUPROF=1 tools/gpu --exclusive \
   ./target/release/ctxbench M --slots 1 --len 65536 --chunk 16384 --decode 256 --repeat 2
 
 # concurrent requests through the scheduler; --save/--cmp check exactness
-TENYAK_SPEC_K=0 ./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --save tmp/multi/plain
-./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --cmp tmp/multi/plain
+TENYAK_SPEC_K=0 tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --save tmp/multi/plain
+tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/write.ids,bench/prompts/code.ids --decode 256 --cmp tmp/multi/plain
+```
 
+`--exclusive` also holds the host quiet window, so an A/B or ABBA sequence
+runs under **one** lease from first to last: put the whole sequence in one
+`tools/gpu --exclusive bash -c '...'` (or a script) rather than one lease per
+run, which would let other work in between the arms.
+
+```bash
 tools/coldboot 2048 "0 1 2"      # cold start
 tools/longruns 1m 4x512k         # the headline long-context runs
 tools/gpu --exclusive ./target/release/prefixbench M --history 8192,32000,65536   # next-turn TTFT
@@ -489,6 +550,8 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `crates/tenyak-serve` | sampler, grammars, logprobs, the HTTP server ([README](../crates/tenyak-serve/README.md)) |
 | `kernels/` | the CUDA kernels |
 | `tools/gate`, `tools/gpu` | the merge gate and the GPU lease |
+| `tools/quiet`, `tools/quiet_lock.py` | the host quiet window: `tools/quiet` wraps one foreground host job, the module is what `tools/gpu` and the gate share |
+| `tools/test_quiet.py` | the quiet window's tests (the gate's `unit` stage runs them) |
 | `tools/docrefs` | checks that every `*.rs` reference in the docs resolves to a tracked file (the gate's `unit` stage runs it) |
 | `tools/oracle/` | the HF correctness oracle and golden dumpers |
 | `tools/refbench/` | the llama.cpp reference harness |

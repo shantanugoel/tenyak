@@ -2,7 +2,7 @@
 """The pre-merge gate: correctness, exactness and performance, pass/fail.
 
     tools/gate                 # everything (~40 min); run before merging to main
-    tools/gate unit            # CPU-only tests, no lease (seconds after build)
+    tools/gate unit            # CPU-only tests, no GPU lease (seconds after build)
     tools/gate unit fast cpu   # the same plus the tiny-model suite and CPU checks (~2.5 min); the minimum before calling a change safe
     tools/gate fast --allow-env    # run with TENYAK_* set (recorded; never a baseline)
     tools/gate correct exact   # pick stages: unit fast cpu sanitize correct exact fp8 inkling perf
@@ -11,9 +11,10 @@
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
 
 Stages
-  unit     the CPU-only tests, no lease: clippy, every crate's lib tests, the FFI-check,
-           sampler and tokenizer crosscheck targets, the doc tests, and the docs' own
-           `*.rs` reference check (tools/docrefs), with the GPU
+  unit     the CPU-only tests, no GPU lease: clippy, every crate's lib tests, the FFI-check,
+           sampler and tokenizer crosscheck targets, the doc tests, the docs' own
+           `*.rs` reference check (tools/docrefs) and the quiet window's own tests
+           (tools/test_quiet.py), with the GPU
            hidden (CUDA_VISIBLE_DEVICES=""), so one that reaches for it fails here
            instead of waiting on the lease
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck, both also with a
@@ -98,8 +99,17 @@ Stages
 
 Everything runs inside one `tools/gpu --exclusive` lease, one real model at a
 time, real-model runs under `tools/memwatch` (the CPU-only `unit` and `cpu`
-stages take no lease, so they can run beside a busy GPU).  The tiny checks run in `--lanes`
+stages take no GPU lease, so they can run beside a busy GPU).  The tiny checks run in `--lanes`
 parallel lanes, with `cpu` in one more when it is the next stage.
+
+Host quiet window (tools/quiet_lock.py): the measurements that perf reads run
+inside an exclusive window -- the whole `perf` stage, and before it the
+multibench group of `exact`, `fp8` and `inkling` whenever perf is still to
+come -- so another agent's build or CPU test drains first and cannot start
+inside one.  The gate's own host work (the build, cargo tests, the CPU-only
+stages) takes the window shared, and `tools/quiet` is the wrapper every other
+heavy host job goes through.  The report prints each window's wait, held time
+and load average.
 
 Weight holders (tenyak-hold): `correct` first runs the checks that must load the
 weights themselves (forwardcheck, mtpcheck, graphcheck, visioncheck, visionfwd),
@@ -120,6 +130,7 @@ and the step table lists each step's own overrides.  Exit status 0 means every s
 import argparse
 import atexit
 import concurrent.futures
+import contextlib
 import ctypes
 import datetime
 import json
@@ -132,6 +143,9 @@ import subprocess
 import sys
 import threading
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import quiet_lock  # noqa: E402  the host quiet window (tools/quiet, tools/gpu and this gate share it)
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MODEL = "models/qwen4-35b-a3b"
@@ -551,6 +565,9 @@ class Gate:
         self.tls = threading.local()  # .rows: a run_items buffer, or None
         self.holder_failed = []  # (step, why)
         self.holders = Holders(self)
+        self.quiet_windows = []  # one record per exclusive host window this run took
+        self.ab_metrics = []  # the perf metrics that fell outside tolerance and were re-measured A/B
+        self.in_quiet_window = False  # a gate-owned exclusive window is open (its own builds need no shared one)
         if self.env.pop("TENYAK_HOLD", None) is not None:
             print("gate: ignoring TENYAK_HOLD from the environment (the gate decides where weight holders are used)")
 
@@ -560,7 +577,19 @@ class Gate:
 
         `hold`: the checkpoint whose weight holder the step runs under (it fails
         unless every engine mapped it), None (no holder: the step fails if an
-        engine mapped one) or ANY.  Default: None for a real-model step."""
+        engine mapped one) or ANY.  Default: None for a real-model step.
+
+        A host step (cargo, or a CPU-only stage) takes the quiet window shared,
+        so the gate's own builds drain before a measurement and cannot start
+        inside one; inside the gate's own exclusive window no second lock is
+        taken.  The gate holds the descriptor across the child."""
+        stage = getattr(self.tls, "stage", None) or self.cur_stage
+        if self.in_quiet_window or not (cmd[0] == "cargo" or stage in CPU_ONLY_STAGES):
+            return self._run(name, cmd, env, real, timeout, cwd, hold)
+        with quiet_lock.shared(cancel=lambda: self.aborting, what=name):
+            return self._run(name, cmd, env, real, timeout, cwd, hold)
+
+    def _run(self, name, cmd, env=None, real=False, timeout=3600, cwd=ROOT, hold="default"):
         assert "tools/gpu" not in cmd[:2], "the gate already holds the lease"
         if hold == "default":
             hold = None if real else ANY
@@ -675,38 +704,48 @@ class Gate:
             stage, label, fn = items[i]
             self.tls.rows, self.tls.stage = [], stage
             try:
+                if self.aborting:  # a sibling failed admission or was interrupted: do not start new work
+                    self.check(stage, label, False, "gate aborted")
+                    return
                 fn()
+            except quiet_lock.QuietLockError:
+                self.abort()  # the wait is over for every sibling, queued ones included
+                raise
             except Exception as x:
                 self.check(stage, label, False, f"gate error: {x!r}"[:110])
             finally:
                 buffers[i], self.tls.rows, self.tls.stage = self.tls.rows, None, None
 
-        for i in first:
-            item(i)
-        rest = [i for i in (range(len(items)) if order is None else order) if i not in first]
-        if lanes == 1:
-            for i in rest:
+        try:
+            for i in first:
                 item(i)
-        else:
-            gpu = sorted((i for i in rest if i not in cpu), key=lambda i: -FAST_PRIO.get(items[i][1], 0))
-            pool = concurrent.futures.ThreadPoolExecutor
-            gpu_ex, cpu_ex = pool(lanes, thread_name_prefix="gpu"), pool(1, thread_name_prefix="cpu")
-            try:
-                futures = [cpu_ex.submit(item, i) for i in cpu]
-                if solo is not None:
-                    gpu_ex.submit(item, solo).result()
-                    gpu.remove(solo)
-                futures += [gpu_ex.submit(item, i) for i in gpu]
-                concurrent.futures.wait(futures)
-                for f in futures:
-                    f.result()  # an item's own errors are rows; this surfaces the gate's
-            except BaseException:
-                self.abort()
-                raise
-            finally:
-                for ex in (gpu_ex, cpu_ex):
-                    ex.shutdown(wait=True, cancel_futures=True)
-        self.checks.extend(row for i in range(len(items)) for row in buffers.get(i, []))
+            rest = [i for i in (range(len(items)) if order is None else order) if i not in first]
+            if lanes == 1:
+                for i in rest:
+                    item(i)
+            else:
+                gpu = sorted((i for i in rest if i not in cpu), key=lambda i: -FAST_PRIO.get(items[i][1], 0))
+                pool = concurrent.futures.ThreadPoolExecutor
+                gpu_ex, cpu_ex = pool(lanes, thread_name_prefix="gpu"), pool(1, thread_name_prefix="cpu")
+                try:
+                    futures = [cpu_ex.submit(item, i) for i in cpu]
+                    if solo is not None:
+                        gpu_ex.submit(item, solo).result()
+                        gpu.remove(solo)
+                    futures += [gpu_ex.submit(item, i) for i in gpu]
+                    concurrent.futures.wait(futures)
+                    for f in futures:
+                        f.result()  # an item's own errors are rows; this surfaces the gate's
+                except BaseException:
+                    self.abort()
+                    raise
+                finally:
+                    for ex in (gpu_ex, cpu_ex):
+                        ex.shutdown(wait=True, cancel_futures=True)
+        finally:
+            # every row an item already produced stays in the report, even when a
+            # QuietLockError (or an interrupt) unwinds the whole stage
+            self.checks.extend(row for i in range(len(items)) for row in buffers.get(i, []))
 
     def expect(self, stage, name, cmd, pattern, env=None, real=False, detail_re=None, hold="default"):
         """A check that passes when it exits 0 and its output matches `pattern`."""
@@ -757,6 +796,103 @@ class Gate:
                     parts.append(tail[-1].strip())
             detail = "; ".join(parts) or f"rc={rc}"
         self.check(stage, name, ok, detail[:110])
+
+    # ---- the host quiet window -----------------------------------------
+    @contextlib.contextmanager
+    def _load_sampler(self, samples):
+        """Sample load1 while a window is held: at once, every 5 s through the base
+        build and the A/B runs, and at the end.  A main-thread SIGALRM timer
+        rather than a sampler thread: `boot` forks with a preexec_fn, and a
+        thread would cross that fork.  A timer that is already running is left
+        alone (endpoint samples only); a read that fails is skipped."""
+        def sample():
+            try:
+                samples.append(os.getloadavg()[0])
+            except OSError:
+                pass
+
+        sample()
+        prev, installed, armed = None, False, False
+        try:
+            try:
+                if signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0):
+                    prev = signal.signal(signal.SIGALRM, lambda s, f: sample())
+                    installed = True
+                    signal.setitimer(signal.ITIMER_REAL, 5.0, 5.0)
+                    armed = True
+            except (AttributeError, OSError, ValueError):
+                armed = False  # no itimer here, or not the main thread
+            yield
+        finally:
+            if armed:
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, 0)  # disarm first ...
+                except (OSError, ValueError):
+                    pass
+            if installed:
+                try:
+                    signal.signal(signal.SIGALRM, prev)  # ... then restore the handler
+                except (OSError, TypeError, ValueError):
+                    pass
+            sample()
+
+    @staticmethod
+    def quiet_summary(rec):
+        load = (f"load1 mean {rec['load1_mean']:.2f} max {rec['load1_max']:.2f} ({rec['samples']} samples)"
+                if rec["samples"] else "load1 unavailable (0 samples)")
+        if rec["outcome"] != "acquired":
+            return f"{rec['stage']} quiet window not taken after {rec['wait_s'] or 0:.1f} s; {load}"
+        return f"{rec['stage']} quiet waited {rec['wait_s']:.1f} s, held {rec['held_s']:.1f} s, {load}"
+
+    @contextlib.contextmanager
+    def quiet_window(self, stage):
+        """An exclusive host quiet window around a timing group (main thread only).
+
+        Other agents' builds and CPU tests drain before this returns and cannot
+        start until it is released.  A failed admission -- a timeout, a
+        cancellation, an unusable path -- raises QuietLockError, so a measurement
+        never runs unprotected."""
+        assert threading.current_thread() is threading.main_thread(), "quiet windows are main-thread only"
+        rec = {"stage": stage, "start": time.time() - self.t0, "wait_s": None, "held_s": None,
+               "load1_mean": None, "load1_max": None, "samples": 0, "outcome": "failed"}
+        self.quiet_windows.append(rec)
+        samples, held = [], None
+        t_wait = time.monotonic()
+        try:
+            try:
+                held = quiet_lock.acquire("exclusive", cancel=lambda: self.aborting,
+                                          what=f"the {stage} quiet window")
+            except quiet_lock.QuietLockError as x:
+                rec.update(wait_s=time.monotonic() - t_wait, outcome=f"failed: {x}")
+                print(f"  ....  {self.quiet_summary(rec)}: {x}", flush=True)
+                raise
+            rec.update(wait_s=time.monotonic() - t_wait, outcome="acquired")
+            print(f"  ....  {stage} quiet window: waited {rec['wait_s']:.1f} s", flush=True)
+            self.in_quiet_window = True
+            t_held = time.monotonic()
+            try:
+                with self._load_sampler(samples):
+                    yield rec
+            finally:
+                rec["held_s"] = time.monotonic() - t_held
+        finally:
+            self.in_quiet_window = False
+            if held is not None:
+                held.release()
+            rec["samples"] = len(samples)
+            if samples:
+                rec["load1_mean"], rec["load1_max"] = statistics.mean(samples), max(samples)
+            if rec["outcome"] == "acquired":
+                print(f"  ....  {self.quiet_summary(rec)}", flush=True)
+
+    def _protect_multi(self, prefix):
+        """True when this stage's multibench numbers are measured for perf: the perf
+        stage is still to come and the metric filter does not exclude them."""
+        if "perf" not in self.stages[self.stage_at + 1:]:
+            return False
+        only = set(self.args.metrics.split(",")) if self.args.metrics else None
+        _, sets, drafters = MODELS[prefix]
+        return only is None or bool(only & {f"{prefix}multi_{s}_{n}_tps" for s in sets for n in drafters})
 
     # ---- stages ---------------------------------------------------------
     def tiny_items(self):
@@ -904,6 +1040,15 @@ class Gate:
                         r"^docrefs: [1-9]\d* references, all resolve$", env=CPU_ENV)
 
         items.append(("unit", "doc references resolve", docrefs))
+
+        def quiet_tests():
+            # the host quiet window's own tests: disposable Git roots under tmp/, fake leases
+            rc, out = self.run("quiet lock tests", ["python3", "tools/test_quiet.py"], env=CPU_ENV)
+            ok = rc == 0 and re.search(r"^OK$", out, re.M) is not None
+            tail = [l for l in out.strip().splitlines() if l and not l.startswith(("  ", "gate:", "== "))]
+            self.check("unit", "quiet lock tests", ok, "unittest OK" if ok else f"rc={rc}: {(tail or ['no output'])[-1][:110]}")
+
+        items.append(("unit", "quiet lock tests", quiet_tests))
 
         def test(name, cmd, **kw):
             items.append(("unit", name, lambda: self.cargo_test("unit", name, cmd, env=CPU_ENV, **kw)))
@@ -1271,6 +1416,15 @@ class Gate:
     def stage_exact(self, stage="exact", model=MODEL, prefix="", hold=MODEL if EXACT_HELD[MODEL] else None):
         run = os.path.join(self.dir, f"{prefix}multi")
         _, sets, drafters = MODELS[prefix]
+        # these multibench numbers are perf's: hold the host quiet while they are taken,
+        # after a holder carried from `correct` has drained (that wait is not held time)
+        protect = self._protect_multi(prefix)
+        if protect and hold is None:
+            self.holders.ensure(None)
+        with (self.quiet_window(stage) if protect else contextlib.nullcontext()):
+            self._exact_group(stage, model, prefix, hold, run, sets, drafters)
+
+    def _exact_group(self, stage, model, prefix, hold, run, sets, drafters):
         for s, files in sets.items():
             plain_dir, ref = f"{run}/{s}-plain", f"{GATE_REF}/{prefix}multi-{s}"
             for name, env in drafters.items():
@@ -1605,6 +1759,12 @@ class Gate:
         return self.base_cache[sha]
 
     def stage_perf(self):
+        # one window for the whole stage: the fresh measurements, the boot eviction,
+        # the base build and every new/base/new/base re-measure, never released between arms
+        with self.quiet_window("perf"):
+            self._perf_body()
+
+    def _perf_body(self):
         only = set(self.args.metrics.split(",")) if self.args.metrics else None
         if only:
             self.metrics = {k: v for k, v in self.metrics.items() if k in only}
@@ -1634,6 +1794,7 @@ class Gate:
             self.metric_rows.append([k, v, b["value"], d, b["tol_pct"], "ok" if ok else "SUSPECT", ""])
             if not ok:
                 suspect.append(k)
+        self.ab_metrics.extend(suspect)
         if suspect:
             print(f"  {len(suspect)} metric(s) outside tolerance; re-measuring A/B against the base build", flush=True)
             for row in self.metric_rows:
@@ -1708,33 +1869,43 @@ class Gate:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             if signal.getsignal(sig) != signal.SIG_IGN:
                 signal.signal(sig, lambda s, f: sys.exit(128 + s))
-        # `unit` runs only cargo (clippy and tests), which build what they need
-        # themselves: no workspace build, so a lease-less unit run does not relink
-        # the binaries another checkout's gate may be executing.
-        if not a.no_build and self.stages != ["unit"]:
-            self.cur_stage = "build"
-            rc, out = self.run("build", ["cargo", "build", "--release", "--workspace"], timeout=3600)
-            self.check("build", "cargo build --release", rc == 0, "ok" if rc == 0 else out.strip().splitlines()[-1][:110])
-            if rc != 0:
-                return self.finish(head, dirty, t0)
         atexit.register(self.holders.stop_all)
+        # One cleanup boundary for the build and every stage.  A quiet-window failure
+        # stops the dispatch with a failed row; the baseline is written only on the
+        # success branch (the cleanup below aborts, which must not suppress a good run).
         try:
+            # `unit` runs only cargo (clippy and tests), which build what they need
+            # themselves: no workspace build, so a lease-less unit run does not relink
+            # the binaries another checkout's gate may be executing.
+            if not a.no_build and self.stages != ["unit"]:
+                self.cur_stage = "build"
+                rc, out = self.run("build", ["cargo", "build", "--release", "--workspace"], timeout=3600)
+                self.check("build", "cargo build --release", rc == 0,
+                           "ok" if rc == 0 else out.strip().splitlines()[-1][:110])
+                if rc != 0:
+                    return self.finish(head, dirty, t0)
             for i, s in enumerate(self.stages):
                 if s == "cpu" and self.cpu_done:
                     continue
                 self.cur_stage, self.stage_at = s, i
                 if s != "fast" or a.lanes == 1:  # stage_fast names its lanes itself
                     print(f"== {s}", flush=True)
-                t = time.time()
-                getattr(self, f"stage_{s}")()
-                if (s, (self.stages[i + 1:] or [None])[0]) not in KEEP_HOLDER:
-                    self.holders.stop()
-                label = "fast+cpu" if s == "fast" and self.cpu_done else s
-                self.stage_wall[label] = self.stage_wall.get(label, 0) + time.time() - t
+                t = time.time()  # the stage's wall time includes any wait for the quiet window
+                try:
+                    getattr(self, f"stage_{s}")()
+                    if (s, (self.stages[i + 1:] or [None])[0]) not in KEEP_HOLDER:
+                        self.holders.stop()
+                finally:
+                    label = "fast+cpu" if s == "fast" and self.cpu_done else s
+                    self.stage_wall[label] = self.stage_wall.get(label, 0) + time.time() - t
+        except quiet_lock.QuietLockError as x:
+            # the measurement never ran unprotected: stop here with a failed row
+            self.check(self.cur_stage or "build", "quiet window", False, str(x)[:110])
+        else:
+            if a.update_baseline or a.merge_baseline:
+                self.write_baseline(head, dirty, merge=a.merge_baseline)
         finally:
             self.holders.stop_all()
-        if a.update_baseline or a.merge_baseline:
-            self.write_baseline(head, dirty, merge=a.merge_baseline)
         return self.finish(head, dirty, t0)
 
     def write_baseline(self, head, dirty, merge=False):
@@ -1769,6 +1940,13 @@ class Gate:
             f.write("\n")
         print(f"baseline written: {BASELINE} ({len(metrics)} metrics)")
 
+    def ab_counts(self):
+        """(base steps, tagged steps) over the perf stage's steps: `base` counts the
+        base build and the base side of every A/B (issue #150's count); `tagged`
+        counts both arms."""
+        names = [x["name"] for x in self.steps if x["stage"] == "perf"]
+        return sum("base" in n for n in names), sum("ab-new" in n or "ab-base-" in n for n in names)
+
     def time_report(self, t0):
         walls = ", ".join(f"{k} {v / 60:.1f} min" for k, v in self.stage_wall.items())
         lines = ["", "## time", f"total {(time.time() - t0) / 60:.1f} min; per stage: {walls}"]
@@ -1777,6 +1955,15 @@ class Gate:
             for tag, secs in self.holders.starts:
                 by_tag.setdefault(tag, []).append(f"{secs:.1f} s")
             lines.append("holders: " + ", ".join(f"{t} started {len(v)}x ({', '.join(v)})" for t, v in by_tag.items()))
+        if self.quiet_windows:
+            lines.append("quiet: " + "; ".join(self.quiet_summary(r) for r in self.quiet_windows)
+                         + f"; total exclusive wait {sum(r['wait_s'] or 0 for r in self.quiet_windows):.1f} s")
+        if "perf" in self.stages:
+            base_steps, tagged = self.ab_counts()
+            builds = [x["secs"] for x in self.steps if x["name"] == "build base"]
+            lines.append(f"A/B: {len(self.ab_metrics)} suspect metric(s) ({', '.join(self.ab_metrics) or 'none'}); "
+                         f"{tagged} tagged steps; {base_steps} base steps"
+                         + (f"; base build {' + '.join(f'{s:.1f} s' for s in builds)}" if builds else ""))
         lines += ["",
                  "| # | start | stage | step | lane | holder | env | s | rc | min avail |", "|---|---|---|---|---|---|---|---|---|---|"]
         for i, x in enumerate(sorted(self.steps, key=lambda x: x["start"]), 1):
@@ -1812,6 +1999,8 @@ class Gate:
         open(os.path.join(self.dir, "report.md"), "w").write(report)
         data = {"head": head, "dirty": dirty, "ok": ok, "checks": self.checks, "metrics": self.metrics,
                 "steps": self.steps, "stage_wall": self.stage_wall,
+                "quiet_windows": self.quiet_windows, "ab_metrics": self.ab_metrics,
+                "ab_tagged_steps": self.ab_counts()[1], "base_steps": self.ab_counts()[0],
                 "env": {"nondefault": self.env_nondefault, "accepted": self.env_accepted, "internal": self.env_internal}}
         if self.holder_failed:
             data["holder_failed"] = self.holder_failed
@@ -1856,6 +2045,13 @@ def main():
                  "Unset them, or pass --allow-env to run and record a non-default environment "
                  "(a baseline is only ever recorded from a clean one).")
     needs_gpu = not (args.stages and set(args.stages) <= CPU_ONLY_STAGES)
+    # the quiet window's entry rules, before the lease, the run directory or any lock:
+    # a gate inside a quiet window would wait for itself, and an outer gate must not
+    # inherit a GPU lease it does not own
+    try:
+        quiet_lock.gate_entry(needs_gpu=needs_gpu)
+    except quiet_lock.QuietLockError as x:
+        sys.exit(f"gate: {x}")
     # one exclusive lease for the whole gate: nothing interleaves with a timing,
     # and the cold-start eviction happens while we hold it (CPU-only stages need none)
     if needs_gpu and os.environ.get("TENYAK_GATE_INNER") != "1":
