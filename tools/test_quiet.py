@@ -28,13 +28,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import unittest
 from unittest import mock
 
 REAL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BASE = os.path.join(REAL_ROOT, "tmp", f"quiet-tests-{os.getpid()}")
 TOOLS = ("quiet", "quiet_lock.py", "gpu", "gate", "gate_models.py")
 LOCKS = ("gpu.lock", "gpu.bench.lock", "gpu.mem.lock")
 
@@ -111,7 +111,11 @@ class Roots:
     """A disposable main checkout and one linked worktree, both with a copy of the tools."""
 
     def __init__(self, name):
-        self.base = os.path.join(BASE, re.sub(r"\W+", "-", name))
+        # a unique directory of its own, straight under tmp/ (#168): a PID-named base
+        # can be adopted by a later run, and an empty parent is left behind
+        tmp = os.path.join(REAL_ROOT, "tmp")
+        os.makedirs(tmp, exist_ok=True)
+        self.base = tempfile.mkdtemp(dir=tmp, prefix=f"quiet-tests-{re.sub(r'\W+', '-', name)}-")
         self.main = os.path.join(self.base, "main")
         self.wt = os.path.join(self.base, "wt")
         os.makedirs(os.path.join(self.main, "tools"))
