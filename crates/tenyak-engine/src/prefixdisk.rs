@@ -63,7 +63,7 @@ use tenyak_cuda::{memcpy_async, Event, PinnedBuf, Stream, MEMCPY_DEVICE_TO_HOST,
 use crate::forward::Engine;
 use crate::prefix::CachePoint;
 use crate::prefixstore::{Part, Restored};
-// the digest moved to `util`; foldcache and the runners reach it through here
+// the digest moved to `util`; foldcache still reaches it through here
 pub(crate) use crate::util::Sha256;
 
 /// Required alignment for `O_DIRECT` buffers, file offsets, and transfer sizes.
