@@ -44,11 +44,12 @@ it does not carry: nvcc runs with `--compress-mode=size`, so the fatbins are
 ZSTD-compressed and a binary is ~13 MB, not ~73 MB — the default only
 compresses a cubin above ~8 MB, which none of the 8 skinny shards reaches.
 
-`tenyak_inkling2*` in a `TENYAK_KERNEL_FILES` list covers all six Inkling units:
-the five `sm_121` families `tenyak_inkling2_attnres.cu`, `tenyak_inkling2_msggate.cu`,
+`tenyak_inkling2*` in a `TENYAK_KERNEL_FILES` list covers all seven Inkling units:
+the six `sm_121` families `tenyak_inkling2_attnres.cu`, `tenyak_inkling2_msggate.cu`,
+`tenyak_inkling2_msggate_fused.cu` (the fused decode message-gate chain, #70),
 `tenyak_inkling2_attn.cu` (decode and prefill attention), `tenyak_inkling2_head.cu` and
 `tenyak_inkling2_misc.cu` (Q/K/V/R split and prep, short convolutions) plus the separate
-`sm_121a` unit `tenyak_inkling2_mma.cu`. The five share `tenyak_inkling2.cuh`; pin the
+`sm_121a` unit `tenyak_inkling2_mma.cu`. The six share `tenyak_inkling2.cuh`; pin the
 prefix, since any one of them alone fails at link time.
 
 `tenyak_skinny.cu` is the dispatcher; the kernels live in `tenyak_skinny.cuh` and

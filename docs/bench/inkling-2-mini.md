@@ -104,25 +104,29 @@ it attends over: 6 MB at 32 tokens, 436 MB at 8k (167.8 MB sliding window,
 
 | context | 32 tokens before | 32 tokens after | 8k before | 8k after |
 |---|---:|---:|---:|---:|
-| ms/token | 34.00 | **29.26** | 35.77 | **30.83** |
+| ms/token | 34.00 | **28.69** | 35.77 | **30.83** |
 | floor (weights + KV) | 23.40 | 23.40 | 25.23 | 25.23 |
-| ratio | 1.46× | **1.25×** | 1.42× | **1.22×** |
+| ratio | 1.46× | **1.23×** | 1.42× | **1.22×** |
+
+The 32-token "after" columns were re-measured with #70's fused decode message-gate chain (12 interleaved A/B runs,
+`ctxbench --slots 1 --len 32 --chunk 32 --decode 256 --repeat 2`: 29.080 → 28.694 ms/token, Δ 0.386, A/A spread
+0.011); the 8k columns are #66's and do not include it.
 
 | bucket, ms per token (nsys, PDL on, marginal) | 32 before | 32 after | 8k before | 8k after |
 |---|---:|---:|---:|---:|
-| MoE (expert GEMMs, router, sort, quantise, SwiGLU, combine) | 12.37 | 10.51 | 12.46 | 10.62 |
-| attention block (`k_attn_res`, decode attention, short conv, message gate) | 8.41 | 5.04 | 9.97 | 6.58 |
-| dense GEMMs | 8.89 | 9.03 | 9.08 | 9.20 |
+| MoE (expert GEMMs, router, sort, quantise, SwiGLU, combine) | 12.37 | 10.62 | 12.46 | 10.62 |
+| attention block (`k_attn_res`, decode attention, short conv, message gate) | 8.41 | 4.73 | 9.97 | 6.58 |
+| dense GEMMs | 8.89 | 8.83 | 9.08 | 9.20 |
 | `lm_head` | 3.93 | 3.95 | 3.95 | 3.97 |
-| GPU span | 33.84 | 28.75 | 35.69 | 30.60 |
-| host gap between steps | 0.91 | 0.99 | 0.93 | 0.99 |
+| GPU span | 33.84 | 28.36 | 35.69 | 30.60 |
+| host gap between steps | 0.91 | 0.80 | 0.93 | 0.99 |
 
 Two changes made the difference (each measured alone with `ctxbench`, base and new alternated twice in one lease):
 
 - **Loop-state kernels** (`k_attn_res`, `k_cross_pass_msgs_layer`, `k_msg_gate_prep`): the original ran up to 23
   block reductions one after another from one block, with 528 B of stack. The new kernels keep each row's state in
   registers and reduce several values per block pass, with the same tree per value, so the output is bit-identical
-  (`inkattncheck`: 2,352 cases, 121.5 M output words, 0 differing, 4 negative controls caught; end to end `nllcheck`
+  (`inkattncheck`: 2,370 cases, 121.7 M output words, 0 differing, 7 negative controls caught; end to end `nllcheck`
   save files byte-identical, `rowinv` at T = 8 / 16 identical across all 48 visits, `bench/ref` reproduced exactly with
   `TENYAK_INKLING_MOED_MAX_T=0`). `k_attn_res` goes 30.1 → 7.5 µs a call with PDL off (96 calls), `k_cross_pass_msgs_layer`
   13.8 → 6.9, `k_msg_gate_prep` 3.6 → 1.8. Step: −2.7 ms at 32 tokens, −2.4 at 64, −2.7 at 8k.
@@ -134,11 +138,12 @@ Two changes made the difference (each measured alone with `ctxbench`, base and n
   221 / 204 GB/s. Step: −2.4 ms at 32 tokens (31.56 → 29.13 with Fix A in both), 4 streams plain 67.9 → 76.3 tok/s,
   DSpark 68.0 → 75.7. Not bit-identical to the GEMM (see Correctness): plain greedy output moves.
 
-- `lm_head` runs at the floor (922 MB in 3.9 ms, 235 GB/s). The 5.9 ms still over the floor at 32 tokens (PDL off,
-  per kernel, 1,383 kernels a step): the expert kernels 1.4 ms over their bytes (7.98 + 1.22 ms for 1.84 GB, floor
-  7.83), the message gates 1.6 ms (down GEMV 0.45, `k_msg_gate_up_part` 0.55, `k_msg_gate_norm_write` 0.42, prep
-  0.17) for 0.48 ms of bytes, `k_router_topk` 0.37, short conv 0.6, decode attention + combine + `rel_logits`
-  0.96, and ~20 small kernels. PDL hides part of each.
+- `lm_head` runs at the floor (922 MB in 3.9 ms, 235 GB/s). The 5.3 ms still over the floor at 32 tokens (PDL off,
+  per kernel, 1,095 kernels a step with #70's fused chain, 1,383 before): the expert kernels 1.4 ms over their bytes
+  (7.98 + 1.22 ms for 1.84 GB, floor 7.83), the message gates 0.94 ms (`k_msg_gate_prep_down` 0.24 + 0.12 and
+  `k_msg_gate_up_last` 0.34 + 0.25, the three-gate and the one-gate group) for 0.48 ms of bytes — 1.58 ms before
+  (down GEMV 0.45, `k_msg_gate_up_part` 0.55, `k_msg_gate_norm_write` 0.42, prep 0.17), `k_router_topk` 0.37, short
+  conv 0.6, decode attention + combine + `rel_logits` 0.96, and ~20 small kernels. PDL hides part of each.
 - The KV is not where the gap is: from 32 tokens to 8k the step grows 1.6 ms
   and the floor 1.8 ms (`k_attn_decode_gqa` 15 → 51 µs a call). An FP8 KV cache can
   take at most half of that: 0.9 ms at 8k (30.83 → 30.44 measured). At 128k the KV floor is 19.0 ms of
@@ -146,7 +151,7 @@ Two changes made the difference (each measured alone with `ctxbench`, base and n
 - Issue #66 estimated 22.6 ms; it left out the expert block scales and the
   four MXFP8 layers (8-bit weights), which put the weight floor at 23.4 ms.
 - Follow-ups from this breakdown (filed as issues): coded dense weights for Inkling (the dense
-  2.73 GB and `lm_head` already stream at 231–235 GB/s, so only fewer bytes help), the message-gate chain, the
+  2.73 GB and `lm_head` already stream at 231–235 GB/s, so only fewer bytes help), the
   residual in the decode expert kernels, and the short-context attention fixed cost.
 
 ## Prefill
