@@ -270,7 +270,8 @@ pub fn qwen4_what(
     weights_left: u64,
 ) -> String {
     let counted = plan.kv_counted(kv_budget);
-    let cap = if counted < kv_budget {
+    // only a pooled cache can fall short of its cap: a dense plan has no pool to clamp
+    let cap = if plan.state.paged && counted < kv_budget {
         format!(" (all {slots} slots at max_len; the cap is {:.1} GiB)", memguard::gib(kv_budget))
     } else {
         String::new()
@@ -473,8 +474,8 @@ mod tests {
         // no overflow at the top of the range
         assert_eq!(qwen4_fit(&cap_above, u64::MAX, 0, 0, Some(rest + reach + memguard::MARGIN), false, "x"), Ok(0));
         // the gate's `kvpoolcheck` shape: 4 x 10432, a 64 GiB cap, row budget
-        // 512, the weights already resident, 46 GiB available
-        let gate = Qwen4Plan::new(&tc, &Qwen4PlanArgs { max_tokens: 512, ..pooled(4, 10432, false) }).unwrap();
+        // 512, the MTP head on, the weights already resident, 46 GiB available
+        let gate = Qwen4Plan::new(&tc, &Qwen4PlanArgs { max_tokens: 512, ..pooled(4, 10432, true) }).unwrap();
         assert_eq!(qwen4_fit(&gate, 64 << 30, 0, 0, Some(46 << 30), false, "x"), Ok(0));
     }
 
