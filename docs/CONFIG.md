@@ -199,8 +199,6 @@ For benchmarks, checks and A/B measurements; the defaults are the measured
 best. The `TENYAK_QSA_*SELFCHECK` checks are how the tensor-core QSA path is
 validated ([`DEVELOPING.md`](DEVELOPING.md)).
 
-Generated from `crates/tenyak-knobs/src/table.rs`: run `cargo run --release -p tenyak-knobs --example knobgen -- --write` after changing a row, and `unit` fails when this region is stale. `type` is how the value is read, with its range; `default` is what an unset variable means; `scope / class` says where it applies and what its lifecycle is; `owner` is the lane that decides its disposition; `expires` is the first release in which the knob may not exist any more; `numerics` marks a knob that changes arithmetic. A row whose `expires` names an issue is that issue's to delete, merge or promote.
-
 ### Tuning, thresholds and selectors
 
 | variable | type | default | effect | scope / class | owner | expires | numerics |

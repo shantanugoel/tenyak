@@ -46,16 +46,16 @@ impl Group {
         Group::NotEnv,
     ];
 
-    /// `(section, heading, intro)`: the two `##` anchors the reference has
-    /// always had, and one short subsection per group.
-    pub const fn section(self) -> (&'static str, &'static str, &'static str) {
+    /// `(section, heading)`: the two `##` anchors the reference has always
+    /// had, and one short subsection per group.
+    pub const fn section(self) -> (&'static str, &'static str) {
         match self {
-            Group::Runtime => ("## Environment", "### Runtime settings", ""),
-            Group::CheckInputs => ("## Environment", "### Check and bench inputs", ""),
-            Group::Tuning => ("## Engine tuning and debugging", "### Tuning, thresholds and selectors", ""),
-            Group::Debug => ("## Engine tuning and debugging", "### Debug, trace and self-checks", ""),
-            Group::BuildLauncher => ("## Engine tuning and debugging", "### Build and launcher variables", ""),
-            Group::NotEnv => ("## Engine tuning and debugging", "### Not environment variables", ""),
+            Group::Runtime => ("## Environment", "### Runtime settings"),
+            Group::CheckInputs => ("## Environment", "### Check and bench inputs"),
+            Group::Tuning => ("## Engine tuning and debugging", "### Tuning, thresholds and selectors"),
+            Group::Debug => ("## Engine tuning and debugging", "### Debug, trace and self-checks"),
+            Group::BuildLauncher => ("## Engine tuning and debugging", "### Build and launcher variables"),
+            Group::NotEnv => ("## Engine tuning and debugging", "### Not environment variables"),
         }
     }
 }
@@ -176,7 +176,7 @@ pub fn config_region_of(rows: &[&'static Knob]) -> String {
     let _ = writeln!(out, "{BEGIN}");
     let mut current = "";
     for group in Group::ALL {
-        let (section, heading, _intro) = group.section();
+        let (section, heading) = group.section();
         if section != current {
             if !current.is_empty() {
                 out.push('\n');
@@ -185,7 +185,10 @@ pub fn config_region_of(rows: &[&'static Knob]) -> String {
             if section.starts_with("## Engine tuning") {
                 let _ = writeln!(out, "{TUNING_INTRO}\n");
             }
-            let _ = writeln!(out, "{BLURB}\n");
+            // the legend explains the whole region: once, under the first heading
+            if current.is_empty() {
+                let _ = writeln!(out, "{BLURB}\n");
+            }
             current = section;
         }
         let group_rows = rows_of_in(rows, group);
@@ -279,7 +282,8 @@ pub fn policy_json_of(rows: &[&'static Knob]) -> String {
     let own = rows.iter().find(|k| k.gate == Gate::OwnKernels).map(|k| k.name).unwrap_or("");
 
     let mut due: Vec<&Knob> = rows.iter().copied().filter(|k| k.expires.tuple().is_some()).collect();
-    due.sort_by_key(|k| k.expires.tuple().unwrap_or((u16::MAX, u16::MAX, u16::MAX)));
+    // the earliest release first, then by name: deterministic for any input order
+    due.sort_by_key(|k| (k.expires.tuple().unwrap_or((u16::MAX, u16::MAX, u16::MAX)), k.name));
     let earliest = due.first().map(|first| {
         let tuple = first.expires.tuple().unwrap_or((0, 0, 0));
         let count = due.iter().filter(|k| k.expires.tuple() == Some(tuple)).count();

@@ -12,7 +12,7 @@
 //! The crate is std only, so the tokenizer and the server can link it without
 //! CUDA, and it is re-exported as `tenyak_engine::knobs`.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
@@ -170,26 +170,6 @@ pub enum Owner {
 }
 
 impl Owner {
-    pub const ALL: [Owner; 17] = [
-        Owner::EngineCore,
-        Owner::EngineQwen4,
-        Owner::EngineInkling2,
-        Owner::EngineScheduler,
-        Owner::EngineMem,
-        Owner::CudaQsa,
-        Owner::CudaSkinny,
-        Owner::CudaMoe,
-        Owner::CudaGdn,
-        Owner::CudaHc,
-        Owner::CudaShim,
-        Owner::CudaVision,
-        Owner::CudaBuild,
-        Owner::ModelStore,
-        Owner::Serve,
-        Owner::Tokenizer,
-        Owner::ToolsGate,
-    ];
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Owner::EngineCore => "engine/core",
@@ -555,11 +535,6 @@ pub fn escape(raw: &[u8]) -> String {
         }
     }
     out
-}
-
-/// Escape a name for a warning line (the same rules).
-pub fn escape_name(name: &OsStr) -> String {
-    escape(name.as_bytes())
 }
 
 fn is_default(knob: &Knob, raw: &[u8]) -> bool {
