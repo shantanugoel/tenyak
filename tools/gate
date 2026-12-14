@@ -1917,7 +1917,7 @@ class Gate:
         for mid in CATALOG["perf_order"]:
             m = CATALOG["models"][mid]
             pre, path = m["prefix"], m["path"]
-            if pre and m["exact_stage"] not in self.stages and not any(k.startswith(pre) for k in which or []):
+            if m["optional"] and m["exact_stage"] not in self.stages and not any(k.startswith(pre) for k in which or []):
                 continue
             label = f"{pre.rstrip('_')} " if pre else ""
             if want(f"{pre}prefill_8k_tps", f"{pre}decode_8k_ms"):

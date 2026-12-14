@@ -749,10 +749,10 @@ class GateModelsTest(unittest.TestCase):
         self.assertNotIn("s3cret-value", json.dumps(data))
 
     # ---- a synthetic fourth checkpoint -----------------------------------
-    def test_synthetic_model_reuses_a_recipe(self):
-        """A new checkpoint that reuses an existing recipe needs no new row: it is
-        discovered, gets its own metric prefix, keeps the prompt order and appears in
-        the report's column order.  (Nothing here touches bench/models.toml.)"""
+    def probe_catalog(self):
+        """A fourth checkpoint that reuses Qwen's recipes: not optional, and it owns no
+        exactness stage of its own (Deviation 1), with its own metric prefix.
+        (Nothing here touches bench/models.toml.)"""
         raw = self.raw()
         mid = "qwen_probe"
         probe = dict(raw["models"]["qwen_bf16"])
@@ -770,7 +770,13 @@ class GateModelsTest(unittest.TestCase):
         raw["presets"][mid] = preset
         raw["model_order"].insert(1, mid)
         raw["perf_order"].insert(1, mid)
-        c = gm._validate(raw)
+        return gm._validate(raw), mid
+
+    def test_synthetic_model_reuses_a_recipe(self):
+        """A new checkpoint that reuses an existing recipe needs no new row: it is
+        discovered, gets its own metric prefix, keeps the prompt order and appears in
+        the report's column order.  (Nothing here touches bench/models.toml.)"""
+        c, mid = self.probe_catalog()
         self.assertEqual(c["model_order"], ["qwen_bf16", "qwen_probe", "qwen_fp8", "inkling"])
         projected = gate_module()._project(c)
         self.assertEqual(list(projected["MODELS"]), ["", "probe_", "fp8_", "inkling_"])
@@ -787,6 +793,40 @@ class GateModelsTest(unittest.TestCase):
         # the production manifest is untouched: same rows, no probe column
         self.assertEqual({r["id"] for r in gm.matrix_rows(self.catalog())}, {r["id"] for r in gm.matrix_rows(c)})
         self.assertNotIn("qwen_probe", gm.load_models(REAL_ROOT)["models"])
+
+    def test_measure_measures_a_non_optional_checkpoint(self):
+        """Deviation 1 in `measure`: only an optional checkpoint is skipped for a stage
+        this run does not have.  A checkpoint that is neither optional nor the primary
+        owns no `exact_stage`, and perf measures it like any other (no KeyError)."""
+        mod = gate_module()
+        c, _ = self.probe_catalog()
+        mod.CATALOG = c
+        args = types.SimpleNamespace(stages=["perf"], update_baseline=False, merge_baseline=False,
+                                    allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
+                                    baseline_file=None, allow_env=False)
+        g = mod.Gate(args)
+        self._runs.append(g.dir)
+        g.stages, g.stage_at, g.cur_stage = ["perf"], 0, "perf"
+        seen = []
+
+        def ctxbench(bin_dir, length, chunk, tag, model=None):
+            seen.append(("ctx", tag, model))
+            return 1.0, 2.0
+
+        def boot(bin_dir, tag, model=None):
+            seen.append(("boot", tag, model))
+            return 3.0, 4.0, 5.0
+
+        g.ctxbench, g.boot = ctxbench, boot
+        got = g.measure("./target/release", "new")
+        self.assertEqual([s[1] for s in seen if s[0] == "ctx"],
+                         ["8k new", "64k new", "probe 8k new", "probe 64k new"])
+        self.assertEqual([s[1] for s in seen if s[0] == "boot"], ["new", "probe new"])
+        self.assertEqual([s[2] for s in seen], ["models/qwen4-35b-a3b"] * 3 + ["models/qwen4-35b-a3b-probe"] * 3)
+        self.assertEqual(len(got), 14)  # the primary's 7 and the probe's 7
+        self.assertEqual(got["probe_decode_8k_ms"], 2.0)
+        self.assertNotIn("inkling_decode_8k_ms", got)  # the optional stages are not in this run
+        self.assertNotIn("fp8_decode_8k_ms", got)
 
     # ---- the real-model recipes ------------------------------------------
     def _replay(self, mod):
