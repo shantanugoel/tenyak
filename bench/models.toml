@@ -41,12 +41,12 @@ test_image = "refdata/test-image.png"
 # chunk are the server's defaults; `passes` is the number of timed mixed passes
 # whose samples are pooled (set from the measured A/A spread, docs/bench/README.md).
 [mixed]
-agents = ["bench/prompts/agent-edit.ids", "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-diff.ids"]
+agents = ["bench/prompts/agent-edit.ids", "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids"]
 long = "refdata/prompts/essay.txt"
 long_len = 65536
 long_after = 16
 long_decode = 32
-decode = 512
+decode = 768
 row_budget = 16384
 prefill_chunk = 1024
 passes = 1

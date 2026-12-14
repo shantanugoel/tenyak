@@ -444,8 +444,8 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 11, 4, 11, 11, 7, 10, 14, 10])
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
-            "bench/prompts/agent-edit.ids", "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-diff.ids",
-            "bench/prompts/agent-edit.json", "bench/prompts/agent-edit-rs.json", "bench/prompts/agent-diff.json"]))
+            "bench/prompts/agent-edit.ids", "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids",
+            "bench/prompts/agent-edit.json", "bench/prompts/agent-edit-rs.json", "bench/prompts/agent-write.json"]))
         self.assertEqual(sorted(mod.NEEDS["fast"]), sorted([
             "tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer",
@@ -515,7 +515,7 @@ class GateModelsTest(unittest.TestCase):
         mx = c["mixed"]
         self.assertEqual(sorted(mx), sorted(["agents", "long", "long_len", "long_after", "long_decode", "decode",
                                              "row_budget", "prefill_chunk", "passes"]))
-        self.assertEqual((mx["long_len"], mx["long_after"], mx["long_decode"], mx["decode"]), (65536, 16, 32, 512))
+        self.assertEqual((mx["long_len"], mx["long_after"], mx["long_decode"], mx["decode"]), (65536, 16, 32, 768))
         self.assertEqual((mx["row_budget"], mx["prefill_chunk"]), (16384, 1024))
         self.assertEqual(len(mx["agents"]), 3)
         for mid, p in c["presets"].items():
@@ -992,11 +992,17 @@ class GateModelsTest(unittest.TestCase):
         "mixed: agents identical to the agents-only run (3 streams, 512/512/512 tokens)\n")
 
     def _gate(self, mod, stages=("perf",)):
+        """A Gate for this test, built on a **private root** (#168): its run directory and
+        the knob policy it reads both stay inside this test's own tree, so nothing here can
+        touch -- or later delete -- an outer gate's run directory.  The module is a fresh
+        one per call, so pointing its ROOT at the disposable tree is safe."""
         args = types.SimpleNamespace(stages=list(stages), update_baseline=False, merge_baseline=False,
                                      allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
                                      baseline_file=None, allow_env=False)
+        mod.ROOT = self.base
+        os.makedirs(os.path.join(self.base, "tools"), exist_ok=True)
+        shutil.copy2(os.path.join(REAL_ROOT, mod.KNOB_POLICY), os.path.join(self.base, mod.KNOB_POLICY))
         g = mod.Gate(args)
-        self._runs.append(g.dir)
         g.dir = os.path.join(self.base, "run")
         os.makedirs(os.path.join(g.dir, "logs"), exist_ok=True)
         g.stages, g.stage_at, g.cur_stage = list(stages), 0, stages[-1]
@@ -1136,14 +1142,14 @@ class GateModelsTest(unittest.TestCase):
         g.env_nondefault = False
         g.baseline = {"metrics": {}}
         g.metrics = {"mixed_itl_p99_ms": 500.0, "decode_8k_ms": 12.0}
-        root, base = mod.ROOT, mod.BASELINE
-        mod.ROOT, mod.BASELINE = self.base, "baseline.json"
+        base = mod.BASELINE
+        mod.BASELINE = "baseline.json"  # the private root, never bench/baseline.json
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 g.write_baseline("abc123456", False, merge=True)
             data = json.loads(pathlib.Path(self.base, "baseline.json").read_text())
         finally:
-            mod.ROOT, mod.BASELINE = root, base
+            mod.BASELINE = base
         tol = gm.mixed_tol(self.catalog())
         self.assertEqual(data["metrics"]["mixed_itl_p99_ms"]["tol_pct"], tol["mixed_itl_p99_ms"])
         self.assertEqual(data["metrics"]["mixed_itl_p99_ms"]["commit"], "abc123456")

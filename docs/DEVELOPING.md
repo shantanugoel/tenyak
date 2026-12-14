@@ -622,7 +622,7 @@ tools/gpu --exclusive ./target/release/multibench M --prompts bench/prompts/writ
 
 # what a decoding agent feels while a 64k uncached prompt is prefilled beside it (#105)
 tools/gpu --exclusive ./target/release/multibench M --mixed \
-  --prompts bench/prompts/agent-edit.ids,bench/prompts/agent-edit-rs.ids,bench/prompts/agent-diff.ids \
+  --prompts bench/prompts/agent-edit.ids,bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids \
   --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 512 --repeat 1
 ```
 
