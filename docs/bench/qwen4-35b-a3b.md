@@ -108,7 +108,7 @@ FP8:
 | hyper-connections | 2.52 | 2.52 | 2.58 |
 | GDN | 1.00 | 0.94 | 0.96 |
 | QSA select (`k_qsa_mb_*`, `k_qsa_select_tm`, `k_qsa_tmax_from_scores`) | 0.25 | 0.45 | 0.47 |
-| QSA indexer pool + scoring | 0.26 | 0.72 | 2.35 |
+| QSA indexer pool + scoring | 0.19 | 0.52 | 1.69 |
 | QSA attention | 0.83 | 0.92 | 0.87 |
 | other (norms, PLE) | 0.03 | 0.04 | 0.04 |
 | idle gaps | 0.00 | 0.00 | 0.00 |
@@ -149,9 +149,13 @@ FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap P
 | **GPU span** | 24.26 | 25.29 |
 | host gap between steps | 0.75 | 0.78 |
 
-- **Weights are flat across context** (dense 8.5–8.7, routed MoE 6.6–6.9, `lm_head` 3.0–3.1, HC 2.5–2.6). The
-  whole 2.9 ms growth from 8k to 512k is the QSA indexer: pool + scoring 0.26 → 0.72 → **2.35**, select
-  0.25 → 0.45 → 0.47 (it was 4.98 ms at 512k before G4's multi-block select), attention 0.83 → 0.87.
+- **Weights are flat across context** (dense 8.5–8.7, routed MoE 6.6–6.9, `lm_head` 3.0–3.1, HC 2.5–2.6). At
+  `3b3d3a1` the whole 2.9 ms growth from 8k to 512k was the QSA indexer; after #130 pool + scoring is
+  0.19 → 0.52 → **1.69**, select 0.25 → 0.45 → 0.47 (it was 4.98 ms at 512k before G4's multi-block select),
+  attention 0.83 → 0.87. The pool + scoring cells are re-measured with #130, where the decode scorer
+  `k_qsa_score_dec` replaces `k_qsa_score` (2.33 → 1.69 ms at 512k and 0.72 → 0.52 at 128k on the same base,
+  `tools/prof/decbreak`, 32 steps, PDL on; the 8k cell, 0.19, is the branch's own run); every other row is
+  still `3b3d3a1`.
 - **`lm_head`** streams its coded 771 MB in 3.06 ms (252 GB/s): the head is as fast as the box reads.
 - **Routed MoE + shared expert** is 6.6–6.9 ms with PDL on for 1,259 MB (1.01 GB routed FP8 + 0.25 GB bf16
   shared), 5.36 ms of bytes. The kernels themselves are near the floor: with `TENYAK_PDL=0` `k_moed_up` takes 96 µs
@@ -160,8 +164,10 @@ FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap P
 - **Hyper-connections** are 2.5 ms of small kernels (`k_hcs_up_mix` 81 launches × 20 µs and `k_hcs_down` 80 × 21 µs
   PDL-off, 3.6 ms in all, hidden to 2.5 by PDL), GDN 1.0 and QSA attention 0.8–0.9: kernels with almost no bytes,
   and with the MoE they are the 3.0 ms between the measured step and its bytes-read floor.
-- At 512k scoring is 2.35 ms against a 1.43 ms floor for the pooled keys (1.6×), the only bucket that still
-  grows with context. With `TENYAK_PDL=0` the select and scoring rows do not move (0.47 / 0.73 at 128k).
+- At 512k scoring is 1.69 ms against a 1.43 ms floor for the pooled keys (1.18×), still the only bucket that
+  grows with context; at 1M it is 3.19 ms (4.14 ms before #130, `tools/prof/decbreak`). At `3b3d3a1` (before
+  #130), with `TENYAK_PDL=0` the select and scoring rows did not move (0.47 / 0.73 at 128k; the PDL-off and
+  BF16 tables above were not re-measured).
 
 **Speculative, one stream, by prompt** (BF16, `schedbench`, 256 tokens, ms/token):
 
