@@ -298,6 +298,9 @@ exclusive lease, writes to `tmp/gate/runs/<time>/`, and on a clean tree
 attaches its report as a git note: `git notes --ref=gate show HEAD` is the
 recorded bar.
 
+Tests that construct a Gate must give it a private root under the checkout's
+`tmp/` before construction and clean up only that root.
+
 Every measurement the perf stage reads runs inside an exclusive **quiet
 window**: the whole `perf` stage (fresh numbers, boot eviction, the base build
 and each new/base/new/base re-measure, never released between arms) and, when
