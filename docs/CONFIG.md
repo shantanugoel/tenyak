@@ -68,6 +68,8 @@ history: 0.3 s instead of 13 s).
 | `--prefix-store-dir DIR` | none | `O_DIRECT` disk spill tier for the prefix store (must be on an `O_DIRECT`-capable filesystem, not `tmpfs`); works with `--prefix-cache-gb G` (L2 write-behind) or `--prefix-cache-gb 0` (disk-only) |
 | `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` |
 | `--prefix-store-ttl S` | 604800 | TTL in seconds for disk prefix entries (7 days; 0 disables expiry) |
+| `--prefix-store-trust-build` | | development only: restore disk entries written by another kernel build or numerics epoch, and tag what this process writes so no normal run ever restores it; outputs can differ from a cold run. Needs `--prefix-store-dir` |
+| `--prefix-store-prune` | | remove this model's disk entries from other builds (they are otherwise kept, outside `--prefix-store-gb`); needs `--prefix-store-dir` and the directory to itself: refused while another tenyak process has it open |
 
 A slot is the only place a conversation's cached state lives. When another
 request takes the slot, it keeps only what that request reuses, so with more
@@ -79,7 +81,9 @@ in `/metrics`) count what is thrown away that way; `--prefix-cache-gb` keeps
 it in RAM (8 GiB holds 3-9 conversations of 30k-98k tokens; `memplan --prefix-cache-gb`
 prints the plan), and `--prefix-store-dir` spills to NVMe via strict `O_DIRECT`
 (0 page-cache footprint, survives restarts when the checkpoint/KV/drafter
-fingerprint matches).
+fingerprint **and the build's numerics identity** match).  Entries from another
+build (or written before the build identity existed) are kept on disk but never
+used, outside the budget, until `--prefix-store-prune` reclaims them.
 
 ## Requests and limits
 

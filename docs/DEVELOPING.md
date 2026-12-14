@@ -255,7 +255,7 @@ The report ends with the time of every step.
 
 | stage | what it runs |
 |---|---|
-| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve), `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix, and `tools/test_provenance.py`: the bench `--json` schema and its agreement with the printed metrics) and `tools/test_knob_policy.py` (the knob registry's projection: the preflight, the expiry refusal, redaction and the report) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
+| `unit` | the CPU-only tests, no GPU lease: `cargo clippy --workspace --all-targets`, every crate's `--lib` tests, the FFI-check tests (`cargo test -p tenyak-cuda --test ffi_check`), `sampler`, the tokenizer `crosscheck`, the doc tests, `tools/docrefs` (the docs' `*.rs` references resolve), `tools/test_quiet.py` (the quiet window's own tests, and with them `tools/test_gate_models.py`: the `bench/models.toml` schema, its tracked paths and the report's model × check matrix, `tools/test_provenance.py`: the bench `--json` schema and its agreement with the printed metrics, `tools/test_numerics_epoch.py`: the `NUMERICS_EPOCH` drift rule and the `--update-baseline` reference decision, and `tools/test_sasscmp.py`: `tools/sasscmp`'s `KERNEL_ID` modes; the row reports how many tests ran) and `tools/test_knob_policy.py` (the knob registry's projection: the preflight, the expiry refusal, redaction and the report) — all with `CUDA_VISIBLE_DEVICES=""`, so a test that reaches for the GPU fails here instead of waiting on the lease. The real checkpoints' configs, tokenizers, prompts and the Inkling image goldens are required (no weights are read): a missing one fails the stage and names the test that needs it, and a printed skip is rejected |
 | `fast` | tiny-model suite (`qsaselcheck` (the QSA selects against a CPU reference and the decode scorer against `k_qsa_score`, bit for bit), `inkattncheck` (Inkling's loop-state kernels against the original ones, bit for bit) and `inkmoedcheck` (Inkling's decode expert kernels `k_moed_*` against f32 and float64 host models, row-invariant, with negative controls), `forwardcheck`, `schedcheck`, `prefixcheck`, `forkcheck`, `kvpoolcheck` — the last four also under fp8 and nvfp4 KV — and `prefixcheck --faults` on tiny Qwen MTP and tiny Inkling at default KV), `hccheck --small-coded` (the coded decode hyper-connection mixes against the raw kernels, bit for bit, T = 1..16, with a zero-trailer negative control that must fail; #71), `decodecheck` (exactly 3 known failures), `moefp8check`, the model-free kernel checks `ltcheck`, `moedcheck`, `qsatccheck`, `skinnyfp8` at the real shapes, and `ngramcheck` (n-gram row ids vs the oracle), `kvqcheck`, `logprobcheck`, the tiny-Inkling GPU tests (`cargo test --test gpu_inkling2` for `tenyak-engine` and `tenyak-cuda`: DSpark vs its oracle, decode wraparound, fp8 KV, sconv rollback, attn decode), `gpu_prefix_fingerprint` (the prefix-store fingerprint of the tiny Qwen4 and Inkling checkpoints, pinned byte for byte), and `serve_e2e.py --tiny` (the HTTP surface of all four APIs, timings, `/metrics`, structured outputs, logprobs, queue/timeout/shutdown, `n > 1`, prefix store; each with a control), and tiny Inkling's own 8 checks (`forwardcheck`, `schedcheck` and its `--invariants`, `prefixcheck`, `forkcheck`, `kvpoolcheck`, `graphcheck`, `rowinv`, `detcheck`) at default and fp8 KV — `forwardcheck` at default KV only (#95) |
 | `sanitize` | `compute-sanitizer` over the tiny-model checks, one at a time: memcheck (`--padding 4096`) on 26 of them (with the coded-GEMM and coded-HC checks, Inkling's `inkattncheck` / `inkmoedcheck` and tiny Inkling's `forwardcheck` / `schedcheck` / `forkcheck` / pooled `prefixcheck` under fp8 KV), racecheck on 13 (see "Sanitizer" below), about 11 min; 0 errors, 0 warnings, the check's own pass line |
 | `cpu` | `imgproccheck`, `jpegcheck` (bit-identical to Pillow), decoder fuzz under an 8 GB cap, `videoproccheck`, `grammarcheck` (Qwen4; Inkling too when present) |
@@ -291,7 +291,11 @@ cold 12%, warm 15%: a few times run-to-run noise) is not failed on the spot:
 the gate builds the base commit in `tmp/gate/base`, measures both builds
 alternately twice each, and fails only if the new one is slower by more than
 the tolerance. A change that legitimately moves numerics passes with
-`--allow-drift` once `forwardcheck`/`mmcheck` vouch for it; record a new
+`--allow-drift` once `forwardcheck`/`mmcheck` vouch for it, and `--allow-drift`
+itself needs a `NUMERICS_EPOCH` bump (see "Changes allowed to round
+differently"). `--update-baseline` compares before it overwrites: an identical
+reference is kept (so a perf-only re-record needs neither flag) and a drifted
+one is refused without `--allow-drift`. Record a new
 baseline with `--update-baseline` (or `--merge-baseline --metrics ...` for a
 subset) and commit `bench/baseline.json` with the change. The gate holds one
 exclusive lease, writes to `tmp/gate/runs/<time>/`, and on a clean tree
@@ -441,8 +445,18 @@ directory of `.o` or `--old A.o B.o --new C.o`; exit 0 = identical). Save the
 objects before the change (`cp target/release/build/tenyak-cuda/<hash>/out/*.o
 tmp/old-obj/`; pick the `out` whose `libtenyak_kernels.a` is newest) and
 compare after. It ignores nothing but addresses and the anonymous-namespace
-tag, so a moved kernel is still identical and a changed register is not. Then
-the end-to-end check:
+tag, so a moved kernel is still identical and a changed register is not.
+
+The same canonicalisation gives the build's `KERNEL_ID`
+(`tools/sasscmp --kernel-id DIR`, also printed as `kernel_id` on the
+`tenyak-cuda:` build line): two builds have an equal `KERNEL_ID` exactly when
+`sasscmp` reports IDENTICAL for their objects, so a comment-only edit or a
+kernel that moved between `.cu` files keeps it and one changed encoding word
+does not. Computing it needs `python3` and `cuobjdump` (the toolkit's own, next
+to `nvcc`, and the stock OS's); a missing one fails the build rather than
+stamping an unknown ID.
+
+Then the end-to-end check:
 
 ```bash
 git stash; cargo build --release ...
@@ -477,7 +491,9 @@ A change that touches the prefix-store fingerprint
 (`crates/tenyak-engine/src/fingerprint.rs`, the runners' `prefix_fingerprint`)
 must leave `crates/tenyak-engine/tests/gpu_prefix_fingerprint.rs` passing
 unchanged: re-recording its digests invalidates every user's NVMe store, so
-that is a behaviour change in a PR of its own.
+that is a behaviour change in a PR of its own.  Those goldens pin the **model**
+digest only; the build identity is added after it by `with_build_identity`
+(which has its own unit golden in `fingerprint.rs`) and never moves them.
 
 **Speculative decoding must stay bit-identical to plain decoding.** Every
 kernel on the verify path must compute row i of a T-row forward as a one-row
@@ -497,6 +513,20 @@ TENYAK_DFLASH=models/dflash2 ./target/release/schedbench M --prompt P --len N --
 ```
 
 ### Changes allowed to round differently
+
+**Bump `NUMERICS_EPOCH`** (`crates/tenyak-engine/src/numerics_epoch.rs`) by
+hand in any PR whose outputs drift for a reason the canonical SASS cannot see:
+Rust or C++ host code that picks a split, chunk, order or format (launchers in
+`kernels/*.cu` included), or a numerics knob's default.  `tools/gate
+--allow-drift` refuses an unbumped epoch before it takes a lease or builds
+anything: the working tree's epoch must exceed the epoch at every base — an
+explicit `--base REF` (an unresolvable one is refused, never read as 0), else
+`bench/baseline.json`'s `commit` (or `--baseline-file`'s, skipped with a note
+when the clone cannot resolve it) and the main-line merge-bases (attached
+`main` uses its upstream's, else `HEAD` itself; any other branch or a detached
+HEAD uses the sorted `refs/remotes/*/main` refs plus `refs/heads/main`, which
+is skipped only when it is HEAD's own commit and a remote main merged).  Zero
+resolvable bases are refused.
 
 Judge them at the logits against the noise floor of a known-harmless change,
 a different prefill chunk:
@@ -648,7 +678,7 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `tools/gate`, `tools/gpu` | the merge gate and the GPU lease |
 | `tools/gate_models.py` | `bench/models.toml`: the gate's model manifest and the report's model × check matrix |
 | `tools/quiet`, `tools/quiet_lock.py` | the host quiet window: `tools/quiet` wraps one foreground host job, the module is what `tools/gpu` and the gate share |
-| `tools/test_quiet.py`, `tools/test_gate_models.py`, `tools/test_knob_policy.py`, `tools/test_provenance.py` | the quiet window's, the model manifest's, the knob registry's and the bench JSON's tests (the gate's `unit` stage runs them) |
+| `tools/test_quiet.py`, `tools/test_gate_models.py`, `tools/test_knob_policy.py`, `tools/test_provenance.py`, `tools/test_numerics_epoch.py`, `tools/test_sasscmp.py` | the quiet window's, the model manifest's, the knob registry's, the bench JSON's, the epoch drift rule's and `sasscmp`'s `KERNEL_ID` tests (the gate's `unit` stage runs them; the last three are imported into `test_quiet.py`) |
 | `tools/docrefs` | checks that every `*.rs` reference in the docs resolves to a tracked file (the gate's `unit` stage runs it) |
 | `tools/oracle/` | the HF correctness oracle and golden dumpers |
 | `tools/refbench/` | the llama.cpp reference harness |

@@ -930,3 +930,16 @@ in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
   the weights, config, KV dtype and drafter (built in
   `crates/tenyak-engine/src/fingerprint.rs`, shared by both runners), so they
   survive a restart when it matches (`crates/tenyak-serve/README.md`, "Prefix store").
+  An entry's identity is that model digest plus the **build identity** — the
+  `KERNEL_ID` of its canonical SASS, `NUMERICS_EPOCH`, the registry's
+  `affects_numerics` knobs and the cuBLASLt version — plus the cuBLASLt picks
+  it was computed with.  Another model's entries are kept.  Another build's, or
+  this model's pre-#99, entries are **kept on disk, skipped and never
+  restored**, outside `--prefix-store-gb`, and reported at open with their GiB;
+  `--prefix-store-prune` removes them under an exclusive lock on
+  `DIR/.tenyak-prefix-store.lock` that every open tier holds shared.  `flock`
+  coordinates processes on one host, so `--prefix-store-dir` is meant for local
+  NVMe, not an NFS `nolock` mount.  Two concurrent writers on one directory
+  stay unsupported.  `--prefix-store-trust-build` (development only) restores
+  another build's entries and tags what it writes so no normal run ever
+  restores it.

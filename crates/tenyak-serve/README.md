@@ -73,9 +73,11 @@ cargo test  --release -p tenyak-serve
 | `--prefix-min-spacing N` | 8192 | message boundaries between the first and the last: only N+ tokens apart |
 | `--prefix-reply-every N` | 64 | a request that is still generating snapshots its live end every N committed tokens (two kept per slot), so a next turn sent before the reply is done resumes near its end instead of at the previous prompt's end; 0 = off |
 | `--prefix-cache-gb G` | off | a prefix store of G GiB, allocated at startup: an idle slot about to lose its cached state is copied there at its actual length, and prompts resume from it too, so more conversations stay warm than there are slots (see "Prefix store") |
-| `--prefix-store-dir DIR` | off | `O_DIRECT` disk spill tier for the prefix store (must live on an `O_DIRECT`-capable filesystem, e.g. NVMe): spills evicted/idle prefixes to disk with zero OS page-cache footprint, survives restarts when model/KV/drafter fingerprint matches (see "Prefix store") |
+| `--prefix-store-dir DIR` | off | `O_DIRECT` disk spill tier for the prefix store (must live on an `O_DIRECT`-capable filesystem, e.g. NVMe): spills evicted/idle prefixes to disk with zero OS page-cache footprint, survives restarts of the same build (model/KV/drafter fingerprint **and** its numerics identity; see "Prefix store") |
 | `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` |
 | `--prefix-store-ttl S` | 604800 | TTL in seconds for disk prefix entries (7 days; 0 disables expiry) |
+| `--prefix-store-trust-build` | off | development only: restore disk entries written by another kernel build or numerics epoch, and tag what this process writes so no normal run ever restores it; outputs can differ from a cold run. Needs `--prefix-store-dir` |
+| `--prefix-store-prune` | | remove this model's disk entries from other builds, which are otherwise kept outside the budget; needs `--prefix-store-dir` and the directory to itself (refused while another tenyak process has it open) |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `generation_config.json` | sampling defaults for requests that omit them |
 | `--reasoning-effort L` | the model's (`high`) | `xhigh`, `high`, `low` or `off`, for chat requests that do not say |
 | `--no-preserve-thinking` | | drop earlier assistant turns' reasoning from the prompt |
@@ -622,8 +624,15 @@ per-256 KiB chunk checksummed, and tagged with a SHA-256 fingerprint of the
 checkpoint (`config.json` and `hf_quant_config.json`; each weight shard's name,
 size, safetensors header and first and last 4 KiB), its weight and KV formats,
 the store's range and snapshot geometry, and the drafter (MTP, DFlash2 or
-DSpark); on restart, matching entries are recovered automatically while torn,
-corrupt, or expired files are dropped cleanly. Each slot stored logs a line:
+DSpark), plus the build's numerics identity (its `KERNEL_ID`, `NUMERICS_EPOCH`,
+numerics knobs and cuBLASLt version) and the cuBLASLt picks each entry was
+computed with; on restart, matching entries are recovered automatically while
+torn, corrupt, or expired files are dropped cleanly.  The tier therefore
+survives a restart **of the same build**.  Entries of other builds (and ones
+written before the build identity existed) are kept on disk but never used, and
+sit outside `--prefix-store-gb`; start once with `--prefix-store-prune`, with no
+other tenyak process on the directory, to reclaim their space.  Each slot stored
+logs a line:
 
 ```text
 [tenyak] prefix store: slot 2 stored (4214 tokens, 3 resume points); 5 entries, 1104 of 4096 MiB
