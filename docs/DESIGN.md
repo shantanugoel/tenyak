@@ -925,5 +925,6 @@ in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
 * **Disk tier.**  `--prefix-store-dir DIR` adds an `O_DIRECT` NVMe tier
   (write-behind under `--prefix-cache-gb`, or alone with `0`): no page-cache
   footprint, per-chunk checksums, and entries tagged with a fingerprint of
-  the weights, config, KV dtype and drafter, so they survive a restart when it
-  matches (`crates/tenyak-serve/README.md`, "Prefix store").
+  the weights, config, KV dtype and drafter (built in
+  `crates/tenyak-engine/src/fingerprint.rs`, shared by both runners), so they
+  survive a restart when it matches (`crates/tenyak-serve/README.md`, "Prefix store").

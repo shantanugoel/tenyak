@@ -619,9 +619,11 @@ L2 under `--prefix-cache-gb G` or standalone with `--prefix-cache-gb 0`.
 Files (`entry-<uid>.tpx`) are written and read strictly with `O_DIRECT` (probed
 at startup; `tmpfs` is refused so the n-gram page cache is never evicted),
 per-256 KiB chunk checksummed, and tagged with a SHA-256 fingerprint of the
-checkpoint weights, `config.json`, KV dtype, and MTP/DFlash2 configuration; on
-restart, matching entries are recovered automatically while torn, corrupt, or
-expired files are dropped cleanly. Each slot stored logs a line:
+checkpoint (`config.json` and `hf_quant_config.json`; each weight shard's name,
+size, safetensors header and first and last 4 KiB), its weight and KV formats,
+the store's range and snapshot geometry, and the drafter (MTP, DFlash2 or
+DSpark); on restart, matching entries are recovered automatically while torn,
+corrupt, or expired files are dropped cleanly. Each slot stored logs a line:
 
 ```text
 [tenyak] prefix store: slot 2 stored (4214 tokens, 3 resume points); 5 entries, 1104 of 4096 MiB

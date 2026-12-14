@@ -1,14 +1,12 @@
 //! Qwen4-35B-A3B model runner (hybrid DeltaNet + QSA + PLE + MoE).
 
 use std::os::raw::c_void;
-use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
 use tenyak_cuda::kernels::{self, KvDtype};
 use tenyak_cuda::{bf16_to_f32, ops, DeviceBuf, PinnedBuf, Stream};
-use tenyak_model::{ModelArch, ModelConfig, ModelStore, NgramHasher, QuantScheme, TextConfig};
+use tenyak_model::{ModelConfig, ModelStore, NgramHasher, TextConfig};
 
-use crate::prefixdisk::Sha256;
 use crate::rope::RopeTable;
 use crate::runner::{decode_u32_slice, encode_u32_slice, DraftVocabPolicy, MropeSpan, Runtime};
 use crate::spec::Drafter;
@@ -324,29 +322,9 @@ impl Qwen4Runner {
     /// Compute a 256-bit fingerprint identifying this checkpoint, weight
     /// format, quant scheme, KV dtype/layout, and active drafter state.
     pub fn prefix_fingerprint(&self, rt: &Runtime) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"tenyak-prefix-store-fingerprint-v2\0");
-        h.update_u64(crate::prefixdisk::FORMAT_VERSION as u64);
-        h.update_u64(match rt.common_cfg.arch {
-            ModelArch::Qwen4Moe => 0,
-            ModelArch::Inkling2Loop => 1,
-        });
-        h.update_u64(match &rt.model_cfg.quant {
-            QuantScheme::None => 0,
-            QuantScheme::Fp8Block128 => 1,
-            QuantScheme::Inkling2Mixed(_) => 2,
-        });
+        let mut h = crate::fingerprint::base(rt.common_cfg.arch, &rt.model_cfg.quant, &rt.store.dir);
 
-        // 1. Checkpoint config files raw bytes + core TextConfig fields.
-        for name in ["config.json", "hf_quant_config.json"] {
-            let path = rt.store.dir.join(name);
-            if let Ok(bytes) = std::fs::read(&path) {
-                h.update_u64(bytes.len() as u64);
-                h.update(&bytes);
-            } else {
-                h.update_u64(0);
-            }
-        }
+        // 1. Checkpoint config files raw bytes (in `base`) + core TextConfig fields.
         let c = &self.cfg;
         for v in [
             c.hidden_size,
@@ -373,22 +351,7 @@ impl Qwen4Runner {
         }
 
         // 2. Weight shard manifest.
-        h.update_u64(rt.store.shards.len() as u64);
-        for sh in &rt.store.shards {
-            let name = sh.path.file_name().map(|s| s.as_bytes()).unwrap_or(b"");
-            h.update_u64(name.len() as u64);
-            h.update(name);
-            h.update_u64(sh.mmap.len() as u64);
-            h.update_u64(sh.header.data_start as u64);
-            let hdr_end = sh.header.data_start.min(sh.mmap.len());
-            h.update(&sh.mmap[..hdr_end]);
-            let payload = &sh.mmap[hdr_end..];
-            let head = payload.len().min(4096);
-            h.update(&payload[..head]);
-            if payload.len() > 4096 {
-                h.update(&payload[payload.len() - 4096..]);
-            }
-        }
+        crate::fingerprint::shard_manifest(&mut h, &rt.store.shards);
 
         // 3. Weight format per layer (FP8 vs BF16) + n-gram FP8 decode flag.
         h.update_u64(self.w.layers.len() as u64);
@@ -400,28 +363,20 @@ impl Qwen4Runner {
         h.update_u64(ngram_fp8);
 
         // 4. KV cache format and exact range/snapshot geometry.
-        h.update_u64(self.state.kv_dtype.code() as u64);
-        h.update_u64(self.state.kv_row as u64);
-        let range_count = if self.state.slots == 0 {
-            0
+        let (range_count, pieces) = if self.state.slots == 0 {
+            (0, None)
         } else {
-            self.prefix_store_ranges(0, 0, 0).len()
+            let sizes: Vec<usize> = self.prefix_pieces(0).iter().map(|p| p.1).collect();
+            (self.prefix_store_ranges(0, 0, 0).len(), Some(sizes))
         };
-        h.update_u64(range_count as u64);
-        h.update_u64(self.prefix_kv_token_bytes() as u64);
-        let pieces = if self.state.slots > 0 {
-            self.prefix_pieces(0)
-        } else {
-            Vec::new()
-        };
-        let snap_bytes: usize = pieces.iter().map(|p| p.1).sum();
-        h.update_u64(snap_bytes as u64);
-        if self.state.slots > 0 {
-            h.update_u64(pieces.len() as u64);
-            for &(_, n) in &pieces {
-                h.update_u64(n as u64);
-            }
-        }
+        crate::fingerprint::kv_geometry(
+            &mut h,
+            self.state.kv_dtype,
+            self.state.kv_row,
+            range_count,
+            self.prefix_kv_token_bytes(),
+            pieces.as_deref(),
+        );
 
         // 5. Active drafter identity (MTP head weight format or DFlash2 checkpoint identity).
         match self.drafter.mtp() {
