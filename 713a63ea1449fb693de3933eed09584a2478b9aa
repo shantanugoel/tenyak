@@ -1,0 +1,522 @@
+# gate PASS: 713a63ea1
+2026-12-15T00:30:46, 57.5 min, stages: unit fast cpu sanitize correct exact fp8 inkling perf
+environment: default; gate-internal: TENYAK_GATE_INNER=1 TENYAK_GPU_LEASE=0 TENYAK_KERNEL_DIR=/home/shantanu/.t3/worktrees/tenyak-engine/t3-89acff72-c4f229231bb8f804/kernels
+
+| stage | check | result | detail |
+|---|---|---|---|
+| build | cargo build --release | pass | ok |
+| unit | clippy warning-free | pass | no warnings |
+| unit | doc references resolve | pass | docrefs: 63 references, all resolve |
+| unit | quiet lock tests | pass | unittest OK |
+| unit | knob policy tests | pass | unittest OK |
+| unit | unit tests | pass | 287 passed |
+| unit | ffi_check tests | pass | 18 passed |
+| unit | sampler tests | pass | 16 passed |
+| unit | tokenizer crosscheck | pass | 10 passed |
+| unit | doc tests | pass | 2 passed |
+| fast | opstest | pass | 20 checks, 0 failed |
+| fast | pletest | pass | all PLE checks passed |
+| fast | stagecheck | pass | stage checks passed |
+| fast | batchcheck | pass | batchcheck: PASS (1862 tensors, 3 error paths rejected) |
+| fast | schedcheck tiny | pass | schedcheck: PASS |
+| fast | skinnycoded selftest | pass | 4076272 outputs compared, 0 differ, 0 errors, 1.9 s |
+| fast | skinnycoded selftest BIG_N=1024 | pass | 4560624 outputs compared, 0 differ, 0 errors, 1.9 s |
+| fast | skinnycoded negative control | pass | zeroed trailers make coded != raw |
+| fast | hccheck small-coded | pass | 3837248 words compared (coded == raw), 0 differ |
+| fast | hccheck small-coded negative control | pass | zeroed trailers make coded != raw |
+| fast | decodecheck | pass | exactly the 3 known failures |
+| fast | decodecheck coded | pass | exactly the 3 known failures |
+| fast | forwardcheck tiny | pass | 68 checks, all passed |
+| fast | forwardcheck tiny, coded | pass | 68 checks, all passed |
+| fast | mtpcheck tiny | pass | 23 checks, all passed |
+| fast | schedcheck tiny MTP | pass | schedcheck: PASS |
+| fast | schedcheck tiny invariants | pass | invariants: seed 0x9e3779b97f4a7c15, 639 events, 403 steps, 743 invariant checks, 0 violations |
+| fast | prefixcheck tiny | pass | 15 hits checked against cold references |
+| fast | prefixcheck tiny faults | pass | faults: all 6 sections passed |
+| fast | prefixcheck tiny Inkling faults | pass | faults: all 6 sections passed |
+| fast | storecheck slice fault | pass | slice fault: 3/3 scenarios passed (map 0.5 ms, copy 8.8 ms, copy-after-queue 51.8 ms, 0 bytes mapped) |
+| fast | forkcheck tiny | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 52.0 MiB mapped in 6.18 ms |
+| fast | prefixcheck tiny pooled KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny pooled KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | logprobcheck tiny | pass | MTP k=3: tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true]; 84 draft tok |
+| fast | serve_e2e tiny | pass | /metrics parses strictly |
+| fast | nvfp4test | pass | 82 checks, 0 failed |
+| fast | forwardcheck tiny per-expert | pass | 68 checks, all passed |
+| fast | moefp8check | pass | moefp8check: PASS |
+| fast | kvqcheck | pass | 39 negative controls caught |
+| fast | qsaselcheck | pass | 5 negative controls caught |
+| fast | inkattncheck | pass | 5 negative controls caught |
+| fast | inkmoedcheck | pass | 540 cases, 11237376 output words; w13 7809019/7809024 exact, 5 within 1 ulp; w2 3428352/3428352 exact; 0 faili |
+| fast | schedcheck tiny MTP, fp8 KV | pass | schedcheck: PASS |
+| fast | prefixcheck tiny pooled, fp8 KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny, fp8 KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny, fp8 KV | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 52.0 MiB mapped in 9.54 ms |
+| fast | schedcheck tiny MTP, nvfp4 KV | pass | schedcheck: PASS |
+| fast | prefixcheck tiny pooled, nvfp4 KV | pass | 15 hits checked against cold references |
+| fast | forkcheck tiny, nvfp4 KV | pass | n=6 on 4 slots, prefix cache on: choices [4, 5] waited for a slot (slot 0 rows from 0, slot 1 rows from 1); 6  |
+| fast | kvpoolcheck tiny, nvfp4 KV | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 56.0 MiB mapped in 5.68 ms |
+| fast | inkling GPU tests (engine) | pass | 3 passed |
+| fast | inkling GPU tests (cuda) | pass | 2 passed |
+| fast | prefix fingerprint goldens | pass | 2 passed |
+| cpu | imgproccheck | pass | RESULT: PASS |
+| cpu | jpegcheck | pass | 231 files: 231 identical to PIL |
+| cpu | decoder fuzz | pass | fuzz: 14211 decoded, 18789 refused, 0 panics |
+| cpu | videoproccheck | pass | videoproccheck: 11 cases, 0 failure(s); 4/4 negative controls caught |
+| cpu | grammarcheck | pass | all cases: 411 masks, mean 95 us (p90 30, max 2316) |
+| cpu | grammarcheck inkling | pass | all cases: 815 masks, mean 8 us (p90 16, max 108) |
+| sanitize | memcheck opstest | pass | 0 errors |
+| sanitize | memcheck pletest | pass | 0 errors |
+| sanitize | memcheck stagecheck | pass | 0 errors |
+| sanitize | memcheck batchcheck | pass | 0 errors |
+| sanitize | memcheck decodecheck | pass | 0 errors |
+| sanitize | memcheck forwardcheck tiny | pass | 0 errors |
+| sanitize | memcheck mtpcheck tiny | pass | 0 errors |
+| sanitize | memcheck kvqcheck | pass | 0 errors |
+| sanitize | memcheck qsaselcheck | pass | 0 errors |
+| sanitize | memcheck inkattncheck | pass | 0 errors |
+| sanitize | memcheck inkmoedcheck | pass | 0 errors |
+| sanitize | memcheck forkcheck tiny | pass | 0 errors |
+| sanitize | memcheck logprobcheck tiny | pass | 0 errors |
+| sanitize | memcheck moefp8check | pass | 0 errors |
+| sanitize | memcheck nvfp4test | pass | 0 errors |
+| sanitize | memcheck schedcheck tiny MTP | pass | 0 errors |
+| sanitize | memcheck prefixcheck tiny pooled, fp8 KV | pass | 0 errors |
+| sanitize | memcheck prefixcheck tiny pooled, nvfp4 KV | pass | 0 errors |
+| sanitize | memcheck skinnycoded selftest small | pass | 0 errors |
+| sanitize | memcheck hccheck small-coded quick | pass | 0 errors |
+| sanitize | memcheck forwardcheck tiny, coded | pass | 0 errors |
+| sanitize | memcheck decodecheck coded | pass | 0 errors |
+| sanitize | racecheck opstest | pass | 0 errors+warnings |
+| sanitize | racecheck pletest | pass | 0 errors+warnings |
+| sanitize | racecheck stagecheck | pass | 0 errors+warnings |
+| sanitize | racecheck forwardcheck tiny | pass | 0 errors+warnings |
+| sanitize | racecheck mtpcheck tiny | pass | 0 errors+warnings |
+| sanitize | racecheck decodecheck | pass | 0 errors+warnings |
+| sanitize | racecheck kvqcheck | pass | 0 errors+warnings |
+| sanitize | racecheck qsaselcheck | pass | 0 errors+warnings |
+| sanitize | racecheck inkattncheck | pass | 0 errors+warnings |
+| sanitize | racecheck inkmoedcheck | pass | 0 errors+warnings |
+| sanitize | racecheck skinnycoded selftest small | pass | 0 errors+warnings |
+| sanitize | racecheck hccheck small-coded quick | pass | 0 errors+warnings |
+| correct | forwardcheck | pass | 653 checks, all passed |
+| correct | mtpcheck | pass | 23 checks, all passed |
+| correct | graphcheck | pass | graphcheck: PASS |
+| correct | moecheck T=32 (narrow MoE tile) | pass | moecheck: PASS |
+| correct | moecheck T=128 (narrow MoE tile) | pass | moecheck: PASS |
+| correct | detcheck T=200 (narrow MoE tile) | pass | detcheck: DETERMINISTIC |
+| correct | servecheck | pass | servecheck: PASS |
+| correct | qsa select exact (rowinv, 16.6k prefix) | pass | 110 calls IDENTICAL (tilemax batches>1 True, multiblock T=1 and T=8 True); T=8 rows == 1-row forwards |
+| correct | schedcheck spec MTP | pass | schedcheck: PASS |
+| correct | structcheck MTP | pass | CONTROL: rows of a verify masked from the step's starting state differ from plain decoding: 4 of 4 requests di |
+| correct | logprobcheck MTP | pass | MTP k=3: tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true]; 181 draft to |
+| correct | schedcheck spec DFlash2 | pass | schedcheck: PASS |
+| correct | schedcheck spec DFlash2 FP8 drafter | pass | schedcheck: PASS |
+| correct | structcheck DFlash2 | pass | CONTROL: rows of a verify masked from the step's starting state differ from plain decoding: 4 of 4 requests di |
+| correct | logprobcheck DFlash2 | pass | dflash2 (default k): tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true];  |
+| correct | prefixcheck | pass | 8 hits checked against cold references |
+| correct | forkcheck | pass | DFlash2: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain (17 + 32 speculative steps) |
+| correct | graphcheck head off | pass | graphcheck: PASS |
+| correct | kvpoolcheck | pass | growth: the slot grew step by step: 6 growth steps for 6 pages of KV, 286.0 MiB mapped in 28.25 ms |
+| correct | visioncheck | pass | rejected (ok) |
+| correct | visionfwd | pass | 300 of 300 |
+| correct | mmcheck vs HF | pass | greedy: 48 tokens identical to HF |
+| correct | mmcheck logit drift | pass | mean |dlogit| 0.5048 (max 0.55) |
+| correct | mmcheck --spec MTP | pass | 130 drafts accepted |
+| correct | mmcheck --spec DFlash2 | pass | 166 drafts accepted |
+| correct | mmcheck video rotary rows | pass | rotary rows: 91 text rows, 0 off upstream's position; 1100 image rows, 0 whose |
+| correct | mmcheck video logit drift | pass | mean |dlogit| 0.4646 (max 0.55); greedy: DIFFERS at token 28 of 48: ours 681 HF 553; forced: 18 of 19 later steps agree |
+| correct | mmcheck video --spec MTP | pass | 125 drafts accepted |
+| correct | mmcheck video --spec DFlash2 | pass | 133 drafts accepted |
+| correct | fp8 KV: NLL vs bf16 KV | pass | argmax agree 92.6% (floor 92.6%), mean NLL shift -0.0038 (floor -0.0045), mean |dNLL| 0.153 (floor 0.142) |
+| correct | fp8 KV: mtp 2x == plain | pass | 2 streams identical, 293 drafts accepted |
+| correct | fp8 KV: dflash 2x == plain | pass | 2 streams identical, 314 drafts accepted |
+| correct | nvfp4 KV: NLL vs bf16 KV | pass | argmax agree 90.9% (floor 92.6%), mean NLL shift -0.0008 (floor -0.0045), mean |dNLL| 0.175 (floor 0.142) |
+| correct | nvfp4 KV: mtp 2x == plain | pass | 2 streams identical, 292 drafts accepted |
+| correct | nvfp4 KV: dflash 2x == plain | pass | 2 streams identical, 321 drafts accepted |
+| exact | plain 4x vs reference | pass | identical tokens |
+| exact | mtp 4x == plain | pass | 4 streams identical, 398 drafts accepted |
+| exact | dflash 4x == plain | pass | 4 streams identical, 532 drafts accepted |
+| exact | plain 2x vs reference | pass | identical tokens |
+| exact | mtp 2x == plain | pass | 2 streams identical, 285 drafts accepted |
+| exact | dflash 2x == plain | pass | 2 streams identical, 327 drafts accepted |
+| exact | plain 1x vs reference | pass | identical tokens |
+| exact | mtp 1x == plain | pass | 1 streams identical, 134 drafts accepted |
+| exact | dflash 1x == plain | pass | 1 streams identical, 141 drafts accepted |
+| fp8 | qwen4 fp8 config test | pass | 1 passed |
+| fp8 | storecheck | pass | storecheck: PASS |
+| fp8 | NLL vs bf16 | pass | argmax agree 91.1% (floor 92.7%), mean NLL shift -0.0066 (floor -0.0052), mean |dNLL| 0.168 (floor 0.142) |
+| fp8 | KLD vs bf16 | pass | mean KLD 3.3854e-02 (floor 2.7508e-02, 1.23x), p99 2.9528e-01 (floor 2.4000e-01), captured mass 0.987367 |
+| fp8 | plain 4x vs reference | pass | identical tokens |
+| fp8 | mtp 4x == plain | pass | 4 streams identical, 403 drafts accepted |
+| fp8 | dflash 4x == plain | pass | 4 streams identical, 536 drafts accepted |
+| fp8 | plain 2x vs reference | pass | identical tokens |
+| fp8 | mtp 2x == plain | pass | 2 streams identical, 289 drafts accepted |
+| fp8 | dflash 2x == plain | pass | 2 streams identical, 322 drafts accepted |
+| fp8 | plain 1x vs reference | pass | identical tokens |
+| fp8 | mtp 1x == plain | pass | 1 streams identical, 141 drafts accepted |
+| fp8 | dflash 1x == plain | pass | 1 streams identical, 156 drafts accepted |
+| inkling | inkling store test (real checkpoint) | pass | 1 passed |
+| inkling | plain 4x vs reference | pass | identical tokens |
+| inkling | dspark 4x == plain | pass | 4 streams identical, 501 drafts accepted |
+| inkling | plain 1x vs reference | pass | identical tokens |
+| inkling | dspark 1x == plain | pass | 1 streams identical, 125 drafts accepted |
+| inkling | structcheck DSpark | pass | CONTROL: rows of a verify masked from the step's starting state differ from plain decoding: 4 of 4 requests di |
+| inkling | fp8 KV: NLL vs bf16 KV | pass | argmax agree 94.4% (floor 95.2%), mean NLL shift -0.0003 (floor +0.0017), mean |dNLL| 0.095 (floor 0.090) |
+| inkling | fp8 KV: KLD vs bf16 KV | pass | mean KLD 1.0244e-02 (floor 1.0104e-02, 1.01x), p99 7.3560e-02 (floor 7.8522e-02), captured mass 0.990078 |
+| inkling | fp8 KV: decoded tail vs bf16 KV | pass | argmax agree 92.6% (floor 93.8%), mean dNLL +0.0047 (floor +0.0022), mean |dNLL| 0.110 (floor 0.099) |
+| inkling | fp8 KV: dspark 4x == plain | pass | 4 streams identical, 515 drafts accepted |
+| inkling | decode experts: decoded tail vs tensor-core experts | pass | argmax agree 99.6% (floor 93.0%), mean dNLL -0.0005 (floor +0.0003), mean |dNLL| 0.007 (floor 0.093) |
+| inkling | decode experts: decoded-tail KLD vs tensor-core experts | pass | 512 positions, mean KLD 8.7855e-05 (floor 1.1246e-02, 0.008x), p99 1.0719e-03 (floor 7.2191e-02), captured mass 0.987371 |
+| inkling | inkling GPU tests (real checkpoint) | pass | 2 passed |
+| perf | all metrics | pass | 43 within tolerance |
+
+| metric | now | baseline | Δ | tol | status | note |
+|---|---|---|---|---|---|---|
+| cold_first_s | 2.443 | 2.396 | +1.95% | 12.0% | ok |  |
+| cold_resident_s | 8.150 | 8.130 | +0.25% | 12.0% | ok |  |
+| decode_64k_ms | 27.539 | 28.296 | -2.68% | 2.0% | ok |  |
+| decode_8k_ms | 29.125 | 27.752 | +4.95% | 2.0% | ok (A/B) | A/B vs 96bff14af: new 26.742 base 27.870 (-4.05%) |
+| fp8_cold_first_s | 2.387 | 2.365 | +0.97% | 12.0% | ok |  |
+| fp8_cold_resident_s | 5.240 | 5.190 | +0.96% | 12.0% | ok |  |
+| fp8_decode_64k_ms | 23.083 | 24.178 | -4.53% | 2.0% | ok |  |
+| fp8_decode_8k_ms | 22.629 | 23.567 | -3.98% | 2.0% | ok |  |
+| fp8_multi_1x_dflash_tps | 73.600 | 72.240 | +1.88% | 3.0% | ok |  |
+| fp8_multi_1x_mtp_tps | 66.130 | 64.970 | +1.79% | 3.0% | ok |  |
+| fp8_multi_1x_plain_tps | 44.840 | 43.740 | +2.51% | 3.0% | ok |  |
+| fp8_multi_2x_dflash_tps | 101.950 | 100.260 | +1.69% | 3.0% | ok |  |
+| fp8_multi_2x_mtp_tps | 98.520 | 97.070 | +1.49% | 3.0% | ok |  |
+| fp8_multi_2x_plain_tps | 72.250 | 70.890 | +1.92% | 3.0% | ok |  |
+| fp8_multi_4x_dflash_tps | 111.230 | 110.780 | +0.41% | 3.0% | ok |  |
+| fp8_multi_4x_mtp_tps | 110.680 | 107.180 | +3.27% | 3.0% | ok |  |
+| fp8_multi_4x_plain_tps | 103.390 | 99.140 | +4.29% | 3.0% | ok |  |
+| fp8_prefill_64k_tps | 5240.300 | 5227.300 | +0.25% | 2.5% | ok |  |
+| fp8_prefill_8k_tps | 5507.600 | 5519.400 | -0.21% | 2.5% | ok |  |
+| fp8_warm_first_s | 1.314 | 1.274 | +3.20% | 15.0% | ok |  |
+| inkling_cold_first_s | 2.915 | 2.886 | +1.01% | 12.0% | ok |  |
+| inkling_cold_resident_s | 2.950 | 2.930 | +0.68% | 12.0% | ok |  |
+| inkling_decode_64k_ms | 39.745 | 39.551 | +0.49% | 2.0% | ok |  |
+| inkling_decode_8k_ms | 30.846 | 30.714 | +0.43% | 2.0% | ok |  |
+| inkling_multi_1x_dspark_tps | 37.880 | 38.080 | -0.53% | 3.0% | ok |  |
+| inkling_multi_1x_plain_tps | 34.300 | 34.580 | -0.81% | 3.0% | ok |  |
+| inkling_multi_4x_dspark_tps | 74.800 | 75.640 | -1.11% | 3.0% | ok |  |
+| inkling_multi_4x_plain_tps | 76.050 | 76.370 | -0.42% | 3.0% | ok |  |
+| inkling_prefill_64k_tps | 2778.600 | 2790.000 | -0.41% | 2.5% | ok |  |
+| inkling_prefill_8k_tps | 3470.900 | 3493.500 | -0.65% | 2.5% | ok |  |
+| inkling_warm_first_s | 0.911 | 0.909 | +0.17% | 15.0% | ok |  |
+| multi_1x_dflash_tps | 52.380 | 51.510 | +1.69% | 3.0% | ok |  |
+| multi_1x_mtp_tps | 49.240 | 48.300 | +1.95% | 3.0% | ok |  |
+| multi_1x_plain_tps | 38.090 | 36.920 | +3.17% | 3.0% | ok |  |
+| multi_2x_dflash_tps | 80.300 | 79.920 | +0.48% | 3.0% | ok |  |
+| multi_2x_mtp_tps | 73.890 | 72.830 | +1.46% | 3.0% | ok |  |
+| multi_2x_plain_tps | 55.520 | 54.280 | +2.28% | 3.0% | ok |  |
+| multi_4x_dflash_tps | 85.180 | 84.860 | +0.38% | 3.0% | ok |  |
+| multi_4x_mtp_tps | 81.210 | 80.370 | +1.05% | 3.0% | ok |  |
+| multi_4x_plain_tps | 74.050 | 72.650 | +1.93% | 3.0% | ok |  |
+| prefill_64k_tps | 5181.600 | 5298.800 | -2.21% | 2.5% | ok |  |
+| prefill_8k_tps | 5403.200 | 5426.500 | -0.43% | 2.5% | ok |  |
+| warm_first_s | 1.660 | 1.574 | +5.49% | 15.0% | ok |  |
+
+## model × check
+models: Qwen4 BF16, Qwen4 FP8, Inkling
+cells: PASS, FAIL, not run, not applicable. `not run` also covers a check the manifest expects that no stage ran yet (the gaps #95 and #96 fill), a reference that was re-seeded or a drift that was allowed, and a metric that was filtered out, is new or was never measured.
+A row marked (shared by arch) runs once per tiny fixture family or kernel set, not once per checkpoint, and never exercises the real weights; a combined row's failure flags every family it covers without naming a culprit. The `cpu` rows run against the primary checkpoint, plus `grammarcheck` against Inkling when it is present; no `cpu` row runs against the FP8 checkpoint.
+
+| check | Qwen4 BF16 | Qwen4 FP8 | Inkling |
+|---|---|---|---|
+| fast · tiny stage/batch checks (shared by arch) | PASS | PASS | not run |
+| fast · tiny forwardcheck (shared by arch) | PASS | PASS | not run |
+| fast · tiny decodecheck (shared by arch) | PASS | PASS | not run |
+| fast · tiny mtpcheck (shared by arch) | PASS | PASS | not run |
+| fast · tiny schedcheck (incl. invariants) (shared by arch) | PASS | PASS | not run |
+| fast · tiny prefixcheck (shared by arch) | PASS | PASS | not run |
+| fast · tiny prefixcheck --faults (shared by arch) | PASS | PASS | PASS |
+| fast · tiny forkcheck (shared by arch) | PASS | PASS | not run |
+| fast · tiny kvpoolcheck (shared by arch) | PASS | PASS | not run |
+| fast · tiny logprobcheck (shared by arch) | PASS | PASS | not run |
+| fast · tiny serve_e2e (shared by arch) | PASS | PASS | not run |
+| fast · tiny graphcheck | not run | not run | not run |
+| fast · tiny rowinv | not run | not run | not run |
+| fast · tiny detcheck | not run | not run | not run |
+| fast · tiny fp8 KV (sched/prefix/fork/pool) (shared by arch) | PASS | PASS | not run |
+| fast · tiny nvfp4 KV (sched/prefix/fork/pool) (shared by arch) | PASS | PASS | not applicable |
+| fast · QSA select/scorer kernels (shared by arch) | PASS | PASS | not applicable |
+| fast · Inkling loop-state / decode-expert kernels | not applicable | not applicable | PASS |
+| fast · tiny GPU tests (cargo) | not run | not run | PASS |
+| fast · prefix fingerprint goldens (combined) | PASS | PASS | PASS |
+| sanitize · memcheck tiny stage/batch checks (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck tiny forwardcheck (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck tiny decodecheck (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck tiny mtpcheck (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck tiny schedcheck (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck tiny forkcheck (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck tiny logprobcheck (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck tiny prefixcheck, fp8 KV (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck tiny prefixcheck, nvfp4 KV (shared by arch) | PASS | PASS | not applicable |
+| sanitize · racecheck tiny stage checks (shared by arch) | PASS | PASS | not run |
+| sanitize · racecheck tiny forwardcheck (shared by arch) | PASS | PASS | not run |
+| sanitize · racecheck tiny decodecheck (shared by arch) | PASS | PASS | not run |
+| sanitize · racecheck tiny mtpcheck (shared by arch) | PASS | PASS | not run |
+| sanitize · memcheck QSA selects (shared by arch) | PASS | PASS | not applicable |
+| sanitize · racecheck QSA selects (shared by arch) | PASS | PASS | not applicable |
+| sanitize · memcheck Inkling kernels | not applicable | not applicable | PASS |
+| sanitize · racecheck Inkling kernels | not applicable | not applicable | PASS |
+| cpu · grammarcheck | PASS | not run | PASS |
+| cpu · videoproccheck | PASS | not run | not run |
+| real · forwardcheck | PASS | not run | not run |
+| real · mtpcheck | PASS | not run | not run |
+| real · graphcheck | PASS | not run | not run |
+| real · servecheck | PASS | not run | not run |
+| real · moecheck (narrow MoE tile) | PASS | not run | not run |
+| real · detcheck (narrow MoE tile) | PASS | not run | not run |
+| real · rowinv (Qwen: T=8 rows only) | PASS | not run | not run |
+| real · schedcheck --spec-only | PASS | not run | not run |
+| real · structcheck | PASS | not run | PASS |
+| real · logprobcheck | PASS | not run | not run |
+| real · prefixcheck | PASS | not run | not run |
+| real · forkcheck | PASS | not run | not run |
+| real · kvpoolcheck | PASS | not run | not run |
+| real · visioncheck | PASS | not run | not run |
+| real · mmcheck image vs HF | PASS | not run | not run |
+| real · mmcheck video vs HF | PASS | not run | not run |
+| real · mmcheck --spec (image and video) | PASS | not run | not run |
+| real · GPU oracle tests (cargo) | not run | not run | PASS |
+| checkpoint · storecheck | not run | PASS | not run |
+| checkpoint · store test (cargo) | not run | not run | PASS |
+| checkpoint · config test (cargo) | not run | PASS | not run |
+| checkpoint · NLL vs BF16 | not applicable | PASS | not applicable |
+| checkpoint · KLD vs BF16 | not applicable | PASS | not applicable |
+| kv · fp8 NLL vs bf16 KV | PASS | not run | PASS |
+| kv · fp8 KLD vs bf16 KV | not run | not run | PASS |
+| kv · fp8 decoded tail vs bf16 KV | not run | not run | PASS |
+| kv · fp8 speculation == plain | PASS | not run | PASS |
+| kv · nvfp4 NLL vs bf16 KV | PASS | not run | not applicable |
+| kv · nvfp4 KLD vs bf16 KV | not run | not run | not applicable |
+| kv · nvfp4 decoded tail vs bf16 KV | not run | not run | not applicable |
+| kv · nvfp4 speculation == plain | PASS | not run | not applicable |
+| moed · decoded tail vs tensor-core experts | not applicable | not applicable | PASS |
+| moed · decoded-tail KLD vs tensor-core experts | not applicable | not applicable | PASS |
+| exact · 4x | PASS | PASS | PASS |
+| exact · 2x | PASS | PASS | not run |
+| exact · 1x | PASS | PASS | PASS |
+| perf · decode 8k | PASS | PASS | PASS |
+| perf · decode 64k | PASS | PASS | PASS |
+| perf · prefill 8k | PASS | PASS | PASS |
+| perf · prefill 64k | PASS | PASS | PASS |
+| perf · cold start, first token | PASS | PASS | PASS |
+| perf · cold start, fully resident | PASS | PASS | PASS |
+| perf · warm start (holder) | PASS | PASS | PASS |
+| perf · multibench 4x | PASS | PASS | PASS |
+| perf · multibench 2x | PASS | PASS | not run |
+| perf · multibench 1x | PASS | PASS | PASS |
+
+## time
+total 57.5 min; per stage: unit 1.3 min, fast+cpu 4.0 min, sanitize 7.7 min, correct 21.4 min, exact 4.8 min, fp8 3.8 min, inkling 6.0 min, perf 8.3 min
+holders: bf16 started 2x (10.4 s, 10.2 s), fp8 started 1x (5.6 s)
+quiet: exact quiet waited 4.8 s, held 282.8 s, load1 mean 3.79 max 11.05 (58 samples); fp8 quiet waited 8.3 s, held 154.9 s, load1 mean 1.78 max 3.12 (32 samples); inkling quiet waited 36.0 s, held 106.6 s, load1 mean 5.28 max 9.16 (23 samples); perf quiet waited 11.5 s, held 487.1 s, load1 mean 4.74 max 18.84 (99 samples); total exclusive wait 60.6 s
+A/B: 1 suspect metric(s) (decode_8k_ms); 4 tagged steps; 3 base steps; base build 36.7 s
+
+| # | start | stage | step | lane | holder | env | s | rc | min avail |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0.0 | build | build | main | - |  | 9.4 | 0 |  |
+| 2 | 9.4 | unit | clippy | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 36.7 | 0 |  |
+| 3 | 46.1 | unit | doc references resolve | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 0.0 | 0 |  |
+| 4 | 46.1 | unit | quiet lock tests | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 17.2 | 0 |  |
+| 5 | 63.3 | unit | knob policy tests | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 0.7 | 0 |  |
+| 6 | 64.0 | unit | unit tests | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 12.1 | 0 |  |
+| 7 | 76.1 | unit | ffi_check tests | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 2.1 | 0 |  |
+| 8 | 78.2 | unit | sampler tests | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 5.2 | 0 |  |
+| 9 | 83.4 | unit | tokenizer crosscheck | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 5.9 | 0 |  |
+| 10 | 89.3 | unit | doc tests | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 0.6 | 0 |  |
+| 11 | 89.9 | fast | inkling GPU tests (engine) | main | - |  | 32.0 | 0 |  |
+| 12 | 121.9 | fast | inkling GPU tests (cuda) | main | - |  | 3.0 | 0 |  |
+| 13 | 124.9 | fast | prefix fingerprint goldens | main | - |  | 5.9 | 0 |  |
+| 14 | 130.8 | fast | serve_e2e tiny | gpu_0 | - |  | 51.3 | 0 |  |
+| 15 | 130.8 | cpu | imgproccheck | cpu_0 | - |  | 2.4 | 0 |  |
+| 16 | 133.2 | cpu | jpegcheck | cpu_0 | - |  | 2.3 | 0 |  |
+| 17 | 135.5 | cpu | decoder fuzz | cpu_0 | - |  | 4.3 | 0 |  |
+| 18 | 139.8 | cpu | videoproccheck | cpu_0 | - |  | 5.4 | 0 |  |
+| 19 | 145.1 | cpu | grammarcheck | cpu_0 | - |  | 0.7 | 0 |  |
+| 20 | 145.8 | cpu | grammarcheck inkling | cpu_0 | - |  | 0.6 | 0 |  |
+| 21 | 182.1 | fast | kvpoolcheck tiny, nvfp4 KV | gpu_0 | - | TENYAK_KV_DTYPE=nvfp4 | 40.7 | 0 |  |
+| 22 | 182.1 | fast | nvfp4test | gpu_1 | - |  | 12.3 | 0 |  |
+| 23 | 182.1 | fast | kvpoolcheck tiny, fp8 KV | gpu_2 | - | TENYAK_KV_DTYPE=fp8 | 34.6 | 0 |  |
+| 24 | 194.4 | fast | schedcheck tiny MTP | gpu_1 | - |  | 30.8 | 0 |  |
+| 25 | 216.6 | fast | schedcheck tiny MTP, nvfp4 KV | gpu_2 | - | TENYAK_KV_DTYPE=nvfp4 | 11.1 | 0 |  |
+| 26 | 222.7 | fast | prefixcheck tiny faults | gpu_0 | - |  | 8.2 | 0 |  |
+| 27 | 225.2 | fast | schedcheck tiny MTP, fp8 KV | gpu_1 | - | TENYAK_KV_DTYPE=fp8 | 18.5 | 0 |  |
+| 28 | 227.8 | fast | kvpoolcheck tiny | gpu_2 | - |  | 12.0 | 0 |  |
+| 29 | 231.0 | fast | schedcheck tiny invariants | gpu_0 | - |  | 7.8 | 0 |  |
+| 30 | 238.8 | fast | prefixcheck tiny pooled KV | gpu_0 | - | TENYAK_KV_CACHE_GB=2 | 17.8 | 0 |  |
+| 31 | 239.7 | fast | prefixcheck tiny pooled, fp8 KV | gpu_2 | - | TENYAK_KV_CACHE_GB=2 TENYAK_KV_DTYPE=fp8 | 17.8 | 0 |  |
+| 32 | 243.7 | fast | prefixcheck tiny pooled, nvfp4 KV | gpu_1 | - | TENYAK_KV_CACHE_GB=2 TENYAK_KV_DTYPE=nvfp4 | 17.3 | 0 |  |
+| 33 | 256.6 | fast | prefixcheck tiny | gpu_0 | - |  | 6.6 | 0 |  |
+| 34 | 257.5 | fast | moefp8check | gpu_2 | - |  | 2.8 | 0 |  |
+| 35 | 260.3 | fast | schedcheck tiny | gpu_2 | - | TENYAK_MAX_LAYERS=3 | 2.4 | 0 |  |
+| 36 | 260.9 | fast | opstest | gpu_1 | - |  | 0.4 | 0 |  |
+| 37 | 261.4 | fast | pletest | gpu_1 | - |  | 0.4 | 0 |  |
+| 38 | 261.8 | fast | stagecheck | gpu_1 | - |  | 0.7 | 0 |  |
+| 39 | 262.4 | fast | batchcheck | gpu_1 | - | TENYAK_MAX_LAYERS=3 | 1.4 | 0 |  |
+| 40 | 262.6 | fast | skinnycoded selftest | gpu_2 | - |  | 2.4 | 0 |  |
+| 41 | 263.2 | fast | skinnycoded selftest BIG_N=1024 | gpu_0 | - | TENYAK_SKINNY_BIG_N=1024 | 2.4 | 0 |  |
+| 42 | 263.8 | fast | skinnycoded zero-trailer | gpu_1 | - |  | 0.6 | 1 |  |
+| 43 | 264.5 | fast | hccheck small-coded | gpu_1 | - |  | 0.6 | 0 |  |
+| 44 | 265.0 | fast | hccheck zero-trailer | gpu_2 | - |  | 0.6 | 1 |  |
+| 45 | 265.1 | fast | decodecheck | gpu_1 | - | TENYAK_MAX_LAYERS=3 | 1.5 | 1 |  |
+| 46 | 265.6 | fast | decodecheck coded | gpu_0 | - | TENYAK_CODED=force TENYAK_MAX_LAYERS=3 | 1.4 | 1 |  |
+| 47 | 265.7 | fast | forwardcheck tiny | gpu_2 | - |  | 1.4 | 0 |  |
+| 48 | 266.6 | fast | forwardcheck tiny, coded | gpu_1 | - | TENYAK_CODED=force | 1.4 | 0 |  |
+| 49 | 266.9 | fast | mtpcheck tiny | gpu_0 | - |  | 1.3 | 0 |  |
+| 50 | 267.1 | fast | prefixcheck tiny Inkling faults | gpu_2 | - |  | 9.3 | 0 |  |
+| 51 | 268.0 | fast | storecheck slice fault | gpu_1 | - | TENYAK_HOLD=0 TENYAK_SLICED=1 | 0.6 | 0 |  |
+| 52 | 268.2 | fast | forkcheck tiny | gpu_0 | - |  | 1.9 | 0 |  |
+| 53 | 268.6 | fast | forkcheck tiny pooled KV | gpu_1 | - | TENYAK_KV_CACHE_GB=2 | 1.8 | 0 |  |
+| 54 | 270.1 | fast | logprobcheck tiny | gpu_0 | - |  | 1.6 | 0 |  |
+| 55 | 270.4 | fast | forwardcheck tiny per-expert | gpu_1 | - |  | 1.1 | 0 |  |
+| 56 | 271.5 | fast | kvqcheck | gpu_1 | - |  | 1.9 | 0 |  |
+| 57 | 271.7 | fast | qsaselcheck | gpu_0 | - |  | 7.1 | 0 |  |
+| 58 | 273.4 | fast | inkattncheck | gpu_1 | - |  | 4.4 | 0 |  |
+| 59 | 276.4 | fast | inkmoedcheck | gpu_2 | - |  | 54.4 | 0 |  |
+| 60 | 277.7 | fast | forkcheck tiny, fp8 KV | gpu_1 | - | TENYAK_KV_DTYPE=fp8 | 1.5 | 0 |  |
+| 61 | 278.8 | fast | forkcheck tiny, nvfp4 KV | gpu_0 | - | TENYAK_KV_DTYPE=nvfp4 | 1.3 | 0 |  |
+| 62 | 330.8 | sanitize | memcheck opstest | main | - |  | 0.7 | 0 |  |
+| 63 | 331.4 | sanitize | memcheck pletest | main | - |  | 0.6 | 0 |  |
+| 64 | 332.1 | sanitize | memcheck stagecheck | main | - |  | 0.9 | 0 |  |
+| 65 | 333.0 | sanitize | memcheck batchcheck | main | - | TENYAK_MAX_LAYERS=3 | 1.7 | 0 |  |
+| 66 | 334.7 | sanitize | memcheck decodecheck | main | - | TENYAK_MAX_LAYERS=3 | 1.4 | 1 |  |
+| 67 | 336.1 | sanitize | memcheck forwardcheck tiny | main | - |  | 1.4 | 0 |  |
+| 68 | 337.5 | sanitize | memcheck mtpcheck tiny | main | - |  | 1.4 | 0 |  |
+| 69 | 338.9 | sanitize | memcheck kvqcheck | main | - |  | 5.3 | 0 |  |
+| 70 | 344.2 | sanitize | memcheck qsaselcheck | main | - |  | 1.3 | 0 |  |
+| 71 | 345.5 | sanitize | memcheck inkattncheck | main | - |  | 1.4 | 0 |  |
+| 72 | 346.9 | sanitize | memcheck inkmoedcheck | main | - |  | 8.1 | 0 |  |
+| 73 | 355.0 | sanitize | memcheck forkcheck tiny | main | - |  | 9.0 | 0 |  |
+| 74 | 364.0 | sanitize | memcheck logprobcheck tiny | main | - |  | 8.0 | 0 |  |
+| 75 | 372.0 | sanitize | memcheck moefp8check | main | - |  | 11.3 | 0 |  |
+| 76 | 383.3 | sanitize | memcheck nvfp4test | main | - |  | 31.1 | 0 |  |
+| 77 | 414.4 | sanitize | memcheck schedcheck tiny MTP | main | - |  | 59.0 | 0 |  |
+| 78 | 473.4 | sanitize | memcheck prefixcheck tiny pooled, fp8 KV | main | - | TENYAK_KV_CACHE_GB=2 TENYAK_KV_DTYPE=fp8 | 77.9 | 0 |  |
+| 79 | 551.3 | sanitize | memcheck prefixcheck tiny pooled, nvfp4 KV | main | - | TENYAK_KV_CACHE_GB=2 TENYAK_KV_DTYPE=nvfp4 | 78.9 | 0 |  |
+| 80 | 630.3 | sanitize | memcheck skinnycoded selftest small | main | - |  | 1.1 | 0 |  |
+| 81 | 631.3 | sanitize | memcheck hccheck small-coded quick | main | - |  | 0.9 | 0 |  |
+| 82 | 632.2 | sanitize | memcheck forwardcheck tiny, coded | main | - | TENYAK_CODED=force | 1.4 | 0 |  |
+| 83 | 633.6 | sanitize | memcheck decodecheck coded | main | - | TENYAK_CODED=force TENYAK_MAX_LAYERS=3 | 1.4 | 1 |  |
+| 84 | 635.0 | sanitize | racecheck opstest | main | - |  | 0.9 | 0 |  |
+| 85 | 635.9 | sanitize | racecheck pletest | main | - |  | 1.4 | 0 |  |
+| 86 | 637.3 | sanitize | racecheck stagecheck | main | - |  | 1.6 | 0 |  |
+| 87 | 638.9 | sanitize | racecheck forwardcheck tiny | main | - |  | 4.8 | 0 |  |
+| 88 | 643.7 | sanitize | racecheck mtpcheck tiny | main | - |  | 2.3 | 0 |  |
+| 89 | 646.0 | sanitize | racecheck decodecheck | main | - | TENYAK_MAX_LAYERS=3 | 7.8 | 1 |  |
+| 90 | 653.8 | sanitize | racecheck kvqcheck | main | - |  | 76.2 | 0 |  |
+| 91 | 730.0 | sanitize | racecheck qsaselcheck | main | - |  | 20.3 | 0 |  |
+| 92 | 750.2 | sanitize | racecheck inkattncheck | main | - |  | 15.2 | 0 |  |
+| 93 | 765.4 | sanitize | racecheck inkmoedcheck | main | - |  | 18.2 | 0 |  |
+| 94 | 783.7 | sanitize | racecheck skinnycoded selftest small | main | - |  | 2.2 | 0 |  |
+| 95 | 785.8 | sanitize | racecheck hccheck small-coded quick | main | - |  | 5.0 | 0 |  |
+| 96 | 790.8 | correct | forwardcheck | main | - |  | 9.6 | 0 | 73 GiB |
+| 97 | 800.4 | correct | mtpcheck | main | - |  | 2.6 | 0 | 106 GiB |
+| 98 | 803.0 | correct | graphcheck | main | - |  | 20.2 | 0 | 40 GiB |
+| 99 | 823.2 | correct | graphcheck head off | main | - | TENYAK_DFLASH=models/dflash2 | 19.2 | 0 | 42 GiB |
+| 100 | 842.5 | correct | visioncheck | main | - |  | 11.0 | 0 | 108 GiB |
+| 101 | 853.5 | correct | visionfwd | main | - |  | 5.3 | 0 | 88 GiB |
+| 102 | 858.8 | correct | moecheck T=32 (narrow MoE tile) | main | - |  | 2.9 | 0 | 109 GiB |
+| 103 | 861.6 | correct | moecheck T=128 (narrow MoE tile) | main | - |  | 3.1 | 0 | 108 GiB |
+| 104 | 864.7 | correct | holder start bf16 | main | bf16 |  | 10.4 | 0 |  |
+| 105 | 875.1 | correct | detcheck T=200 (narrow MoE tile) | main | bf16 |  | 2.9 | 0 | 39 GiB |
+| 106 | 878.0 | correct | servecheck | main | bf16 |  | 17.8 | 0 | 39 GiB |
+| 107 | 895.8 | correct | qsa select exact (rowinv, 16.6k prefix) | main | bf16 | TENYAK_GRAPH_MAX_T=0 TENYAK_QSA_EXACTCHECK=120 TENYAK_QSA_EXACTCHECK_MIN_POS=16384 TENYAK_QSA_SCORE_WS_MIB=1 TENYAK_QSA_SELECT=force | 25.9 | 0 | 31 GiB |
+| 108 | 921.7 | correct | schedcheck spec MTP | main | bf16 |  | 106.3 | 0 | 39 GiB |
+| 109 | 1028.0 | correct | structcheck MTP | main | bf16 |  | 21.5 | 0 | 40 GiB |
+| 110 | 1049.5 | correct | logprobcheck MTP | main | bf16 |  | 36.3 | 0 | 36 GiB |
+| 111 | 1085.8 | correct | schedcheck spec DFlash2 | main | bf16 | TENYAK_DFLASH=models/dflash2 | 78.5 | 0 | 38 GiB |
+| 112 | 1164.3 | correct | schedcheck spec DFlash2 FP8 drafter | main | bf16 | TENYAK_DFLASH=models/dflash2 TENYAK_DFLASH_FP8=1 | 122.4 | 0 | 39 GiB |
+| 113 | 1286.7 | correct | structcheck DFlash2 | main | bf16 | TENYAK_DFLASH=models/dflash2 | 17.4 | 0 | 39 GiB |
+| 114 | 1304.1 | correct | logprobcheck DFlash2 | main | bf16 | TENYAK_DFLASH=models/dflash2 | 17.8 | 0 | 39 GiB |
+| 115 | 1321.9 | correct | prefixcheck | main | bf16 | TENYAK_DFLASH=models/dflash2 TENYAK_MTP=1 | 323.9 | 0 | 35 GiB |
+| 116 | 1645.9 | correct | forkcheck | main | bf16 | TENYAK_DFLASH=models/dflash2 TENYAK_MTP=1 | 79.2 | 0 | 36 GiB |
+| 117 | 1725.0 | correct | kvpoolcheck | main | bf16 |  | 116.9 | 0 | 35 GiB |
+| 118 | 1841.9 | correct | mmcheck vs HF | main | bf16 |  | 4.8 | 0 | 35 GiB |
+| 119 | 1846.7 | correct | mmcheck --spec MTP | main | bf16 |  | 17.2 | 0 | 35 GiB |
+| 120 | 1863.9 | correct | mmcheck --spec DFlash2 | main | bf16 | TENYAK_DFLASH=models/dflash2 | 17.3 | 0 | 35 GiB |
+| 121 | 1881.2 | correct | mmcheck video | main | bf16 |  | 5.6 | 1 | 37 GiB |
+| 122 | 1886.8 | correct | mmcheck video --spec MTP | main | bf16 |  | 24.6 | 0 | 36 GiB |
+| 123 | 1911.4 | correct | mmcheck video --spec DFlash2 | main | bf16 | TENYAK_DFLASH=models/dflash2 | 23.8 | 0 | 35 GiB |
+| 124 | 1935.2 | correct | nllcheck kv bf16 2048 | main | bf16 |  | 22.6 | 0 | 32 GiB |
+| 125 | 1957.8 | correct | nllcheck kv bf16 1024 (floor) | main | bf16 |  | 17.6 | 0 | 37 GiB |
+| 126 | 1975.4 | correct | nllcheck kv fp8 2048 | main | bf16 | TENYAK_KV_DTYPE=fp8 | 18.0 | 0 | 33 GiB |
+| 127 | 1993.4 | correct | multibench kv fp8 2x-plain | main | bf16 | TENYAK_KV_DTYPE=fp8 TENYAK_SPEC_K=0 | 14.2 | 0 | 40 GiB |
+| 128 | 2007.6 | correct | multibench kv fp8 2x-mtp | main | bf16 | TENYAK_KV_DTYPE=fp8 | 9.4 | 0 | 40 GiB |
+| 129 | 2017.0 | correct | multibench kv fp8 2x-dflash | main | bf16 | TENYAK_DFLASH=models/dflash2 TENYAK_KV_DTYPE=fp8 | 10.2 | 0 | 39 GiB |
+| 130 | 2027.3 | correct | nllcheck kv nvfp4 2048 | main | bf16 | TENYAK_KV_DTYPE=nvfp4 | 17.2 | 0 | 35 GiB |
+| 131 | 2044.4 | correct | multibench kv nvfp4 2x-plain | main | bf16 | TENYAK_KV_DTYPE=nvfp4 TENYAK_SPEC_K=0 | 12.8 | 0 | 39 GiB |
+| 132 | 2057.2 | correct | multibench kv nvfp4 2x-mtp | main | bf16 | TENYAK_KV_DTYPE=nvfp4 | 9.7 | 0 | 39 GiB |
+| 133 | 2066.9 | correct | multibench kv nvfp4 2x-dflash | main | bf16 | TENYAK_DFLASH=models/dflash2 TENYAK_KV_DTYPE=nvfp4 | 10.4 | 0 | 37 GiB |
+| 134 | 2077.3 | exact | holder stop bf16 | main | bf16 |  | 1.1 | 0 |  |
+| 135 | 2083.1 | exact | multibench 4x-plain | main | - | TENYAK_SPEC_K=0 | 48.3 | 0 | 37 GiB |
+| 136 | 2131.4 | exact | multibench 4x-mtp | main | - |  | 41.8 | 0 | 37 GiB |
+| 137 | 2173.1 | exact | multibench 4x-dflash | main | - | TENYAK_DFLASH=models/dflash2 | 40.1 | 0 | 38 GiB |
+| 138 | 2213.3 | exact | multibench 2x-plain | main | - | TENYAK_SPEC_K=0 | 31.5 | 0 | 40 GiB |
+| 139 | 2244.8 | exact | multibench 2x-mtp | main | - |  | 26.6 | 0 | 40 GiB |
+| 140 | 2271.4 | exact | multibench 2x-dflash | main | - | TENYAK_DFLASH=models/dflash2 | 25.2 | 0 | 41 GiB |
+| 141 | 2296.6 | exact | multibench 1x-plain | main | - | TENYAK_SPEC_K=0 | 25.6 | 0 | 41 GiB |
+| 142 | 2322.1 | exact | multibench 1x-mtp | main | - |  | 22.3 | 0 | 41 GiB |
+| 143 | 2344.4 | exact | multibench 1x-dflash | main | - | TENYAK_DFLASH=models/dflash2 | 21.5 | 0 | 41 GiB |
+| 144 | 2366.0 | fp8 | qwen4 fp8 config test | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 7.2 | 0 |  |
+| 145 | 2373.1 | fp8 | holder start bf16 | main | bf16 |  | 10.2 | 0 |  |
+| 146 | 2383.3 | fp8 | nllcheck bf16 2048 | main | bf16 |  | 10.8 | 0 | 36 GiB |
+| 147 | 2394.1 | fp8 | nllcheck bf16 1024 (floor) | main | bf16 |  | 10.6 | 0 | 37 GiB |
+| 148 | 2404.7 | fp8 | holder stop bf16 | main | bf16 |  | 1.0 | 0 |  |
+| 149 | 2405.8 | fp8 | storecheck | main | - |  | 5.1 | 0 | 110 GiB |
+| 150 | 2410.9 | fp8 | holder start fp8 | main | fp8 |  | 5.6 | 0 |  |
+| 151 | 2416.5 | fp8 | nllcheck fp8 2048 | main | fp8 |  | 13.0 | 0 | 66 GiB |
+| 152 | 2437.8 | fp8 | multibench fp8_4x-plain | main | fp8 | TENYAK_SPEC_K=0 | 29.8 | 0 | 69 GiB |
+| 153 | 2467.7 | fp8 | multibench fp8_4x-mtp | main | fp8 |  | 23.8 | 0 | 69 GiB |
+| 154 | 2491.4 | fp8 | multibench fp8_4x-dflash | main | fp8 | TENYAK_DFLASH=models/dflash2 | 24.2 | 0 | 68 GiB |
+| 155 | 2515.6 | fp8 | multibench fp8_2x-plain | main | fp8 | TENYAK_SPEC_K=0 | 17.6 | 0 | 72 GiB |
+| 156 | 2533.3 | fp8 | multibench fp8_2x-mtp | main | fp8 |  | 12.7 | 0 | 72 GiB |
+| 157 | 2546.0 | fp8 | multibench fp8_2x-dflash | main | fp8 | TENYAK_DFLASH=models/dflash2 | 13.1 | 0 | 71 GiB |
+| 158 | 2559.1 | fp8 | multibench fp8_1x-plain | main | fp8 | TENYAK_SPEC_K=0 | 13.8 | 0 | 72 GiB |
+| 159 | 2572.8 | fp8 | multibench fp8_1x-mtp | main | fp8 |  | 10.0 | 0 | 72 GiB |
+| 160 | 2582.9 | fp8 | multibench fp8_1x-dflash | main | fp8 | TENYAK_DFLASH=models/dflash2 | 9.8 | 0 | 71 GiB |
+| 161 | 2592.7 | fp8 | holder stop fp8 | main | fp8 |  | 0.7 | 0 |  |
+| 162 | 2593.4 | inkling | inkling store test (real checkpoint) | main | - | CUDA_VISIBLE_DEVICES= TENYAK_HOLD=0 | 2.0 | 0 |  |
+| 163 | 2631.5 | inkling | multibench inkling_4x-plain | main | - | TENYAK_SPEC_K=0 | 35.0 | 0 | 89 GiB |
+| 164 | 2666.5 | inkling | multibench inkling_4x-dspark | main | - |  | 35.2 | 0 | 88 GiB |
+| 165 | 2701.7 | inkling | multibench inkling_1x-plain | main | - | TENYAK_SPEC_K=0 | 18.8 | 0 | 93 GiB |
+| 166 | 2720.5 | inkling | multibench inkling_1x-dspark | main | - |  | 17.6 | 0 | 93 GiB |
+| 167 | 2738.1 | inkling | structcheck DSpark | main | - |  | 17.6 | 0 | 88 GiB |
+| 168 | 2755.7 | inkling | nllcheck inkling kv bf16 2048 | main | - |  | 19.6 | 0 | 86 GiB |
+| 169 | 2775.3 | inkling | nllcheck inkling kv bf16 1024 (floor) | main | - |  | 19.6 | 0 | 88 GiB |
+| 170 | 2794.9 | inkling | nllcheck inkling kv fp8 2048 | main | - | TENYAK_KV_DTYPE=fp8 | 20.1 | 0 | 84 GiB |
+| 171 | 2815.0 | inkling | multibench inkling kv fp8 4x-plain | main | - | TENYAK_KV_DTYPE=fp8 TENYAK_SPEC_K=0 | 19.4 | 0 | 88 GiB |
+| 172 | 2834.4 | inkling | multibench inkling kv fp8 4x-dspark | main | - | TENYAK_KV_DTYPE=fp8 | 19.3 | 0 | 87 GiB |
+| 173 | 2853.7 | inkling | nllcheck inkling moed off 2048 | main | - | TENYAK_INKLING_MOED_MAX_T=0 | 30.4 | 0 | 84 GiB |
+| 174 | 2884.1 | inkling | nllcheck inkling moed off 1024 (floor) | main | - | TENYAK_INKLING_MOED_MAX_T=0 | 30.0 | 0 | 86 GiB |
+| 175 | 2914.1 | inkling | nllcheck inkling moed on 2048 | main | - |  | 28.5 | 0 | 83 GiB |
+| 176 | 2942.6 | inkling | inkling GPU tests (real checkpoint) | main | - |  | 8.6 | 0 |  |
+| 177 | 2962.6 | perf | ctxbench 8k new | main | - | TENYAK_SPEC_K=0 | 35.3 | 0 | 37 GiB |
+| 178 | 2997.9 | perf | ctxbench 64k new | main | - | TENYAK_SPEC_K=0 | 61.2 | 0 | 33 GiB |
+| 179 | 3059.2 | perf | coldcache | main | - |  | 0.7 | 0 |  |
+| 180 | 3059.9 | perf | cold new | main | - |  | 9.8 | 0 | 45 GiB |
+| 181 | 3080.2 | perf | warm new | main | - |  | 1.7 | 0 |  |
+| 182 | 3081.9 | perf | warm new | main | - |  | 1.6 | 0 |  |
+| 183 | 3083.5 | perf | warm new | main | - |  | 1.7 | 0 |  |
+| 184 | 3086.0 | perf | ctxbench inkling 8k new | main | - | TENYAK_SPEC_K=0 | 24.1 | 0 | 90 GiB |
+| 185 | 3110.1 | perf | ctxbench inkling 64k new | main | - | TENYAK_SPEC_K=0 | 71.1 | 0 | 86 GiB |
+| 186 | 3181.3 | perf | coldcache | main | - |  | 0.0 | 0 |  |
+| 187 | 3181.3 | perf | cold inkling new | main | - |  | 3.5 | 0 | 93 GiB |
+| 188 | 3188.3 | perf | warm inkling new | main | - |  | 0.9 | 0 |  |
+| 189 | 3189.2 | perf | warm inkling new | main | - |  | 0.9 | 0 |  |
+| 190 | 3190.1 | perf | warm inkling new | main | - |  | 0.9 | 0 |  |
+| 191 | 3191.5 | perf | ctxbench fp8 8k new | main | - | TENYAK_SPEC_K=0 | 27.4 | 0 | 69 GiB |
+| 192 | 3218.9 | perf | ctxbench fp8 64k new | main | - | TENYAK_SPEC_K=0 | 53.7 | 0 | 64 GiB |
+| 193 | 3272.5 | perf | coldcache | main | - |  | 0.5 | 0 |  |
+| 194 | 3273.1 | perf | cold fp8 new | main | - |  | 6.5 | 0 | 76 GiB |
+| 195 | 3285.6 | perf | warm fp8 new | main | - |  | 1.4 | 0 |  |
+| 196 | 3287.0 | perf | warm fp8 new | main | - |  | 1.3 | 0 |  |
+| 197 | 3288.3 | perf | warm fp8 new | main | - |  | 1.3 | 0 |  |
+| 198 | 3290.5 | perf | build base | main | - | CARGO_TARGET_DIR=/home/shantanu/.t3/worktrees/tenyak-engine/t3-89acff72-c4f229231bb8f804/tmp/gate/base/target TENYAK_KERNEL_DIR=/home/shantanu/.t3/worktrees/tenyak-engine/t3-89acff72-c4f229231bb8f804/tmp/gate/base/kernels | 36.7 | 0 |  |
+| 199 | 3327.2 | perf | ctxbench 8k ab-new | main | - | TENYAK_SPEC_K=0 | 33.7 | 0 | 37 GiB |
+| 200 | 3360.9 | perf | ctxbench 8k ab-base-96bff14af | main | - | TENYAK_SPEC_K=0 | 29.8 | 0 | 38 GiB |
+| 201 | 3390.7 | perf | ctxbench 8k ab-new | main | - | TENYAK_SPEC_K=0 | 29.2 | 0 | 37 GiB |
+| 202 | 3419.9 | perf | ctxbench 8k ab-base-96bff14af | main | - | TENYAK_SPEC_K=0 | 29.8 | 0 | 38 GiB |
