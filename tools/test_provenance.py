@@ -28,6 +28,7 @@ GATE = os.path.join(ROOT, "tools", "gate")
 # too, and this file must not look like a reference to an unregistered name
 API_KEY = "TENYAK_" + "API_KEY"
 TOKEN = "TENYAK_" + "FAKE_TOKEN"
+SPEC_K = "TENYAK_" + "SPEC_K"
 
 # ---- the gate's own patterns, verbatim (see the drift guard) --------------
 PREFILL_TPS = r"prefill 1 x \d+ tokens: .*\(([0-9.]+) tok/s overall"
@@ -210,6 +211,8 @@ class ProvenanceTest(unittest.TestCase):
             self.assert_int(p, "cublaslt_version")
             self.assertIn(p["kv_dtype"], ("bf16", "fp8", "nvfp4"))
             self.assertIsInstance(p["holder_mapped"], bool)
+        # the positive control of the live secret run: a real knob is there, nothing else
+        self.assertEqual(load("multibench.json")["provenance"]["knobs"], {SPEC_K: "0"})
 
     def check_state(self, s, what):
         self.assert_keys(s, STATE, what)
@@ -317,8 +320,14 @@ class ProvenanceTest(unittest.TestCase):
             self.assertIsNone(p["spec_timing"])
             if p["kv"]["kind"] == "dense":
                 self.assert_keys(p["kv"], KV_DENSE, "multibench dense kv")
+                self.assert_num(p["kv"], "state_gib")
+                self.assert_int(p["kv"], "live_peak")
             else:
                 self.assert_keys(p["kv"], KV_POOLED, "multibench pooled kv")
+                for k in ("used_peak_gib", "budget_gib", "state_gib", "total_peak_gib", "map_ms"):
+                    self.assert_num(p["kv"], k)
+                for k in ("live_peak", "grows", "releases", "preemptions", "evictions", "unfit"):
+                    self.assert_int(p["kv"], k)
             if i == 0:
                 self.assertIsNone(p["matches_pass1"])
             else:
@@ -333,6 +342,11 @@ class ProvenanceTest(unittest.TestCase):
             self.assertIsInstance(r["identical"], bool)
             if r["first_diff"] is not None:
                 self.assert_int(r, "first_diff")
+            # the row's own rules: `matched` counts the leading tokens that agree, and
+            # `identical` needs the same length as well as equal tokens
+            compared = min(r["len"], r["ref_len"])
+            self.assertEqual(r["identical"], r["first_diff"] is None and r["len"] == r["ref_len"])
+            self.assertEqual(r["matched"], compared if r["first_diff"] is None else r["first_diff"])
         self.assert_keys(m["summary"], SUMMARY, "multibench summary")
         self.assert_num(m["summary"], "cold_tps")
         for k in ("steady_mean_tps", "steady_min_tps", "steady_max_tps"):
@@ -425,7 +439,8 @@ class ProvenanceTest(unittest.TestCase):
         self.assertIsNotNone(g, "the gate's comparison pattern must match the capture")
         self.assertEqual(m["comparison"]["agree"], int(g.group(1)))
         self.assertEqual(m["comparison"]["compared"], int(g.group(2)))
-        agree(m["comparison"]["mean_nll"] - m["comparison"]["ref_mean_nll"], g.group(3), what="mean_dnll")
+        agree(m["comparison"]["mean_nll"] - m["comparison"]["ref_mean_nll"], g.group(3), what="mean_nll - ref_mean_nll")
+        agree(m["comparison"]["mean_dnll"], g.group(3), what="mean_dnll")
         agree(m["comparison"]["mean_abs_dnll"], g.group(4), what="mean_abs_dnll")
         g = re.search(KLD, out, re.M)
         self.assertIsNotNone(g, "the gate's kld pattern must match the capture")

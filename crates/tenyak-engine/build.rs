@@ -69,6 +69,9 @@ fn main() {
             if p.exists() {
                 watch(&p);
             } else {
+                // the stop is this checkout's own `refs/heads`, not any directory that happens
+                // to be named `heads` (a branch like `foo/heads/bar` must not stop early)
+                let heads = git_path(&root, "refs/heads");
                 let mut cur = p;
                 while let Some(parent) = cur.parent().map(Path::to_path_buf) {
                     cur = parent;
@@ -76,7 +79,7 @@ fn main() {
                         watch(&cur);
                         break;
                     }
-                    if cur.file_name() == Some(OsStr::new("heads")) {
+                    if Some(&cur) == heads.as_ref() {
                         break;
                     }
                 }
