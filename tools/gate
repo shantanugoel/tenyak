@@ -93,10 +93,12 @@ Stages
            noise floor, multibench speculation == plain and plain == its saved
            reference (bench/ref/fp8_multi-*)
   perf     8k / 64k prefill and decode, multibench throughput (from `exact`),
-           cold start and warm (holder) start, against bench/baseline.json;
-           with the fp8 stage also fp8_* (8k / 64k, multibench, cold and warm start),
-           with the inkling stage also inkling_* (8k / 64k, multibench, cold and
-           warm start).
+           cold start and warm (holder) start, mixed-load latency (three decoding
+           agents beside a 64k uncached prompt: overlap ITL p99 / mean and the long
+           prompt's TTFT, #105), against bench/baseline.json;
+           with the fp8 stage also fp8_* (8k / 64k, multibench, mixed load, cold and
+           warm start), with the inkling stage also inkling_* (8k / 64k, multibench,
+           mixed load, cold and warm start).
   inkling  Inkling-2-Mini (models/inkling-2-mini; part of the default run when it
            is present): its store test (cargo test -p tenyak-model --test inkling2_store),
            multibench 1 and 4 streams, DSpark output == plain and
@@ -537,6 +539,19 @@ def _project(c):
     by_prefix = {models[mid]["prefix"]: (models[mid]["path"], sets_of(mid), drafters_of(mid)) for mid in order}
     multi_keys = {f"{models[mid]['prefix']}multi_{s}_{d}_tps": (models[mid]["prefix"], s, d)
                   for mid in order for s in models[mid]["sets"] for d in models[mid]["drafters"]}
+    # the mixed-load row (#105): the one workload, the metrics each preset gates, their
+    # tolerances and the drafter the server's `--drafter auto` would run for the checkpoint
+    need("mixed" in c, "mixed", "the gate's mixed-load row needs it")
+    mixed = c["mixed"]
+    mixed_keys, mixed_env = {}, {}
+    for mid in order:
+        for f in ("mixed", "mixed_drafter", "mixed_tol_pct"):
+            need(f in presets[mid], f"presets.{mid}.{f}", "the gate's mixed-load row needs it")
+        pre = models[mid]["prefix"]
+        for k in presets[mid]["mixed"]:
+            mixed_keys[k] = pre
+        mixed_env[pre] = dict(c["drafters"][presets[mid]["mixed_drafter"]]["env"])
+    mixed_tol = gate_models.mixed_tol(c)
     fp8_mid, ink_mid = owner("fp8"), owner("inkling")
     # the two prompt sets the recipes index directly
     need("2x" in models[primary]["sets"], f"models.{primary}.sets",
@@ -558,6 +573,10 @@ def _project(c):
         "INK_DRAFTERS": drafters_of(ink_mid),
         "MODELS": by_prefix,
         "MULTI_KEYS": multi_keys,
+        "MIXED": dict(mixed),
+        "MIXED_KEYS": mixed_keys,
+        "MIXED_TOL": mixed_tol,
+        "MIXED_ENV": mixed_env,
         "PREFIXES": prefixes,
         "DFLASH_ENV": dict(dflash["env"]),
         "DFLASH_MTP_ENV": {**dflash["env"], **dflash["with_head"]},
@@ -598,6 +617,12 @@ INK_DRAFTERS = _P["INK_DRAFTERS"]
 MODELS = _P["MODELS"]
 # generated multi metric key -> (model, prompt set, drafter)
 MULTI_KEYS = _P["MULTI_KEYS"]
+# the mixed-load workload (#105), its gated metric keys -> prefix, their tolerances and the
+# drafter env per prefix
+MIXED = _P["MIXED"]
+MIXED_KEYS = _P["MIXED_KEYS"]
+MIXED_TOL = _P["MIXED_TOL"]
+MIXED_ENV = _P["MIXED_ENV"]
 # every non-empty metric prefix, longest first (write_baseline's kind)
 PREFIXES = _P["PREFIXES"]
 # Engine::new skips the MTP head when TENYAK_DFLASH is set (it is dead weight under
@@ -770,7 +795,9 @@ NEEDS = {
                 _P["ORACLES_QWEN"]["vision_fp32"], _P["ORACLES_QWEN"]["image"], _P["ORACLES_QWEN"]["video"],
                 FIX["test_image"]],
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
-    "perf": [MODEL, "tools/coldcache"],
+    "perf": [MODEL, "tools/coldcache", DFLASH, MIXED["long"]] + list(MIXED["agents"])
+            + sorted({p.removesuffix(".ids") + ".json" for p in MIXED["agents"]
+                      if any(m["prompt_source"] == "json" for m in CATALOG["models"].values())}),
     "fp8": [FP8_MODEL, MODEL, DFLASH, FIX["essay_ids"]] + sorted({p for s in SETS.values() for p in s})
            + sorted(FILE_TEST["fp8"]),
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
@@ -1068,6 +1095,9 @@ class Gate:
         self.checks = []  # (stage, name, ok, detail)
         self.metrics = {}  # name -> value
         self.metric_rows = []  # (name, value, base, delta%, tol, status, note)
+        self.metric_fail = {}  # mixed key -> why its fresh measurement failed (the gate's own verdict)
+        self.metric_fail_ab = {}  # the same for an A/B arm, cleared per A/B group
+        self.mixed_detail = {}  # prefix -> the mixed-load report table's numbers (#105)
         self.base_cache = {}  # sha -> (bin dir, short sha): the one base build checked out
         self.env = dict(os.environ)
         self.env["PATH"] = "/usr/local/cuda-13.0/bin:" + self.env.get("PATH", "")
@@ -1677,16 +1707,16 @@ class Gate:
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (301: 287 after #93 -- 235 at
+        # recount when the tree gains or loses a `--lib` test (311: 301 on main -- 235 at
         # c1846ce, 229 at the train top plus #71's 6 coded hyper-connection verdict / late-check
         # tests in `coded.rs`, plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry /
         # validity tests in `tenyak-engine`, plus #93's 20 bench-provenance tests in
         # `provenance.rs` and its `decode_stats` test in `benchstate.rs`, plus #126's Inkling
         # segment pin and #95's `fold_into_vocab` test in `benchprompt.rs` -- plus #99's 12
         # build-identity, pick-chain, header-v3, verdict, removal-counter and directory-lock
-        # tests).
+        # tests -- plus #105's 10: 9 in `mixload.rs` and `MinAvail` in `memguard.rs`).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=301, forbid="skipping")
+             min_passed=311, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -2330,6 +2360,60 @@ class Gate:
             log.close()
         return res
 
+    def mixed(self, bin_dir, tag, mid):
+        """One preset's mixed-load latency (#105): the gated `{pre}mixed_*` metrics, or all
+        `None` with the run's own verdict in `metric_fail` (a fresh measurement) or
+        `metric_fail_ab` (an A/B arm).
+
+        The step name carries `tag`, so `ab_counts` counts A/B re-measures; the report's
+        `mixed_detail` is only ever filled by the fresh (`new`) measurement."""
+        m, p = CATALOG["models"][mid], CATALOG["presets"][mid]
+        pre = m["prefix"]
+        label = f"{pre.rstrip('_')} " if pre else ""
+        mx = MIXED
+        rc, out = self.run(f"mixed {label}{tag}",
+                           [f"{bin_dir}/multibench", m["path"], "--mixed",
+                            "--prompts", ",".join(mx["agents"]), "--long", mx["long"],
+                            "--long-len", str(mx["long_len"]), "--long-after", str(mx["long_after"]),
+                            "--long-decode", str(mx["long_decode"]), "--decode", str(mx["decode"]),
+                            "--budget", str(mx["row_budget"]), "--prefill-chunk", str(mx["prefill_chunk"]),
+                            "--repeat", str(mx["passes"])],
+                           env=MIXED_ENV[pre], real=True)
+        keys = list(p["mixed"])
+
+        def itl(line):
+            mm = re.search(rf"^{line}: itl p50 ([0-9.]+) p95 ([0-9.]+) p99 ([0-9.]+) mean ([0-9.]+) ms \(n=(\d+)\)",
+                           out, re.M)
+            return None if not mm else {"p50": float(mm.group(1)), "p95": float(mm.group(2)),
+                                        "p99": float(mm.group(3)), "mean": float(mm.group(4)), "n": int(mm.group(5))}
+
+        ov = itl("mixed overlap")
+        lg = re.search(r"^mixed long: ttft ([0-9.]+) ms", out, re.M)
+        ok = rc == 0 and ov is not None and lg is not None and re.search(r"^mixed: agents identical", out, re.M)
+        if not ok:
+            detail = fail_detail(rc, out)[:110]
+            for k in keys:
+                (self.metric_fail if tag == "new" else self.metric_fail_ab)[k] = detail
+            return {k: None for k in keys}
+        if tag == "new":
+            tt = re.search(r"^mixed agents ttft: p50 ([0-9.]+) p95 ([0-9.]+) p99 ([0-9.]+) ms \(n=(\d+)\)", out, re.M)
+            q = re.search(r"^mixed queue: max ([0-9.]+|n/a)", out, re.M)
+            ma = re.search(r"^mixed min avail: ([0-9.]+) GiB \(n=(\d+) samples\)", out, re.M)
+            self.mixed_detail[pre] = {
+                "overlap": ov, "alone": itl("mixed alone"), "whole": itl("mixed whole"),
+                "agents_ttft": None if not tt else {"p50": float(tt.group(1)), "p95": float(tt.group(2)),
+                                                    "p99": float(tt.group(3)), "n": int(tt.group(4))},
+                "long_ttft_ms": float(lg.group(1)),
+                "queue_max_ms": None if not q or q.group(1) == "n/a" else float(q.group(1)),
+                "min_avail_gib": None if not ma else float(ma.group(1)),
+            }
+        vals = {}
+        for k in keys:
+            suffix = k[len(pre) + len("mixed_"):-len("_ms")]
+            vals[k] = {"itl_p99": ov["p99"], "itl_mean": ov["mean"], "itl_p95": ov["p95"],
+                       "ttft_long": float(lg.group(1))}[suffix]
+        return vals
+
     def measure(self, bin_dir, tag, which=None):
         """Measure `which` metrics (all by default) with the binaries in bin_dir.
 
@@ -2350,6 +2434,11 @@ class Gate:
             if want(f"{pre}prefill_64k_tps", f"{pre}decode_64k_ms"):
                 got[f"{pre}prefill_64k_tps"], got[f"{pre}decode_64k_ms"] = self.ctxbench(
                     bin_dir, 65536, 16384, f"{label}64k {tag}", model=path)
+            # the mixed-load row runs here, after ctxbench has warmed the page cache and
+            # before boot() evicts it with tools/coldcache (#105)
+            mixed_keys = CATALOG["presets"][mid]["mixed"]
+            if want(*mixed_keys):
+                got.update(self.mixed(bin_dir, tag, mid))
             if want(f"{pre}cold_first_s", f"{pre}cold_resident_s", f"{pre}warm_first_s"):
                 got[f"{pre}cold_first_s"], got[f"{pre}cold_resident_s"], got[f"{pre}warm_first_s"] = \
                     self.boot(bin_dir, f"{label}{tag}", model=path)
@@ -2362,12 +2451,17 @@ class Gate:
                                                 bin_dir=bin_dir)
         return {k: v for k, v in got.items() if which is None or k in which}
 
+    def base_commit(self, metric):
+        """The commit `metric` is A/B'd against (`--base`, else the commit it was recorded at)."""
+        rec = self.baseline.get("metrics", {}).get(metric, {}) if metric else {}
+        return self.args.base or rec.get("commit") or self.baseline.get("commit")
+
     def base_bins(self, metric=None):
         """The base build to A/B `metric` against: --base, else the commit the
         metric was recorded at (`--merge-baseline` records it per metric), else
         the baseline's commit."""
         rec = self.baseline.get("metrics", {}).get(metric, {}) if metric else {}
-        base = self.args.base or rec.get("commit") or self.baseline.get("commit")
+        base = self.base_commit(metric)
         if not base:
             return None, None
         sha = subprocess.run(["git", "rev-parse", "--verify", base + "^{commit}"], cwd=ROOT, capture_output=True,
@@ -2415,7 +2509,8 @@ class Gate:
         for k, v in sorted(self.metrics.items()):
             b = base.get(k)
             if v is None:
-                self.metric_rows.append((k, None, b and b["value"], None, None, "FAIL", "not measured"))
+                self.metric_rows.append((k, None, b and b["value"], None, None, "FAIL",
+                                         self.metric_fail.get(k, "not measured")))
                 continue
             if not b:
                 self.metric_rows.append((k, v, None, None, None, "new", "no baseline"))
@@ -2429,27 +2524,41 @@ class Gate:
         self.ab_metrics.extend(suspect)
         if suspect:
             print(f"  {len(suspect)} metric(s) outside tolerance; re-measuring A/B against the base build", flush=True)
-            for row in self.metric_rows:
-                k = row[0]
-                if k not in suspect:
-                    continue
-                bins, sha = self.base_bins(k)
+            # a preset's mixed metrics are re-measured as one group (one run per arm), each
+            # keyed by the commit it is compared against; every other metric keeps its own
+            groups = {}
+            for k in suspect:
+                gid = (MIXED_KEYS[k] + "mixed", self.base_commit(k)) if k in MIXED_KEYS else (k, self.base_commit(k))
+                groups.setdefault(gid, []).append(k)
+            for keys in groups.values():
+                rows = [r for r in self.metric_rows if r[0] in keys]
+                bins, sha = self.base_bins(keys[0])
                 if not bins:
-                    row[5], row[6] = "FAIL", f"no base build ({sha}) to A/B against"
+                    for row in rows:
+                        row[5], row[6] = "FAIL", f"no base build ({sha}) to A/B against"
                     continue
-                news, bases = [], []
+                for k in keys:
+                    self.metric_fail_ab.pop(k, None)
+                news = {k: [] for k in keys}
+                bases = {k: [] for k in keys}
                 for _ in range(2):  # alternate, so drift in machine state hits both
-                    news.append(self.measure(T, "ab-new", [k]).get(k))
-                    bases.append(self.measure(bins, f"ab-base-{sha}", [k]).get(k))
-                if None in news or None in bases:
-                    row[5], row[6] = "FAIL", "A/B run failed"
-                    continue
-                n, b = statistics.mean(news), statistics.mean(bases)
-                hib = base[k]["higher_is_better"]
-                worse = (b - n) / b * 100 if hib else (n - b) / b * 100
-                ok = worse <= base[k]["tol_pct"]
-                row[5] = "ok (A/B)" if ok else "REGRESSION"
-                row[6] = f"A/B vs {sha}: new {n:.3f} base {b:.3f} ({-worse if hib else worse:+.2f}%)"
+                    for k, v in self.measure(T, "ab-new", keys).items():
+                        news.setdefault(k, []).append(v)
+                    for k, v in self.measure(bins, f"ab-base-{sha}", keys).items():
+                        bases.setdefault(k, []).append(v)
+                for row in rows:
+                    k = row[0]
+                    n, b = news[k], bases[k]
+                    if None in n or None in b:
+                        detail = self.metric_fail_ab.get(k, "")
+                        row[5], row[6] = "FAIL", "A/B run failed" + (f": {detail}" if detail else "")
+                        continue
+                    n, b = statistics.mean(n), statistics.mean(b)
+                    hib = base[k]["higher_is_better"]
+                    worse = (b - n) / b * 100 if hib else (n - b) / b * 100
+                    ok = worse <= base[k]["tol_pct"]
+                    row[5] = "ok (A/B)" if ok else "REGRESSION"
+                    row[6] = f"A/B vs {sha}: new {n:.3f} base {b:.3f} ({-worse if hib else worse:+.2f}%)"
         for row in self.metric_rows:
             if row[5] not in ("ok", "ok (A/B)", "new"):
                 self.check("perf", row[0], False, row[6] or "outside tolerance")
@@ -2558,8 +2667,11 @@ class Gate:
         for k, v in sorted(self.metrics.items()):
             if v is None:
                 continue
+            # a mixed-load metric takes its tolerance from the manifest; the rest from the
+            # per-kind table
             kind = next((k[len(p):] for p in PREFIXES if k.startswith(p)), k).split("_")[0]
-            metrics[k] = {"value": round(v, 4), "higher_is_better": k.endswith("_tps"), "tol_pct": tol[kind]}
+            metrics[k] = {"value": round(v, 4), "higher_is_better": k.endswith("_tps"),
+                          "tol_pct": MIXED_TOL[k] if k in MIXED_TOL else tol[kind]}
             if merge:
                 metrics[k]["commit"] = head
         metrics = dict(sorted(metrics.items()))
@@ -2611,6 +2723,36 @@ class Gate:
                          f"{x['secs']:.1f} | {x['rc']} | {avail} |")
         return lines
 
+    def mixed_report(self):
+        """The `## mixed load` table (#105): the agents' inter-token latency while the long
+        prompt is prefilled, over the whole timed pass and alone, plus the waits."""
+        def f(x, unit="", nd=1):
+            return "n/a" if x is None else f"{x:.{nd}f}{unit}"
+
+        def g(d, key):
+            return None if not d else d.get(key)
+
+        lines = ["", "## mixed load",
+                 "agents' inter-token latency (ms) while a 64k uncached prompt is prefilled beside them "
+                 "(overlap), over the whole timed pass (whole) and alone; "
+                 f"{MIXED['long_len']} tokens, "
+                 f"{len(MIXED['agents'])} agents, {MIXED['passes']} timed pass(es) pooled",
+                 "", "| preset | overlap p50 | p95 | p99 | mean | n | alone p50 | alone p99 | long TTFT | "
+                 "agent TTFT p50/p95/p99 | max queue | min MemAvailable |",
+                 "|---" * 12 + "|"]
+        for mid in CATALOG["model_order"]:
+            pre = CATALOG["models"][mid]["prefix"]
+            d = self.mixed_detail.get(pre)
+            if not d:
+                continue
+            ov, al, tt = d["overlap"], d["alone"], d["agents_ttft"]
+            lines.append(
+                f"| {CATALOG['models'][mid]['label']} | {f(g(ov, 'p50'))} | {f(g(ov, 'p95'))} | {f(g(ov, 'p99'))} | "
+                f"{f(g(ov, 'mean'))} | {g(ov, 'n') if ov else 'n/a'} | {f(g(al, 'p50'))} | {f(g(al, 'p99'))} | "
+                f"{f(d['long_ttft_ms'])} | {f(g(tt, 'p50'))} / {f(g(tt, 'p95'))} / {f(g(tt, 'p99'))} | "
+                f"{f(d['queue_max_ms'])} | {f(d['min_avail_gib'], ' GiB', 2)} |")
+        return lines
+
     def finish(self, head, dirty, t0):
         # a held step whose rows do not look at rc must still fail the run
         ok = all(c[2] for c in self.checks) and not self.holder_failed
@@ -2632,6 +2774,8 @@ class Gate:
             lines += ["", "| metric | value |", "|---|---|"] + [f"| {k} | {v} |" for k, v in sorted(self.metrics.items())]
         if self.holder_failed:
             lines += ["", "## holder failures"] + [f"- {step}: {why}" for step, why in self.holder_failed]
+        if self.mixed_detail:
+            lines += self.mixed_report()
         # the model x check matrix (issue #94): rendered once, from the finalized rows
         matrix = gate_models.coverage(CATALOG, self.checks, self.metric_rows)
         lines += gate_models.matrix_markdown(matrix)
@@ -2646,6 +2790,8 @@ class Gate:
                 "env": {"nondefault": self.env_nondefault, "accepted": self.env_accepted, "internal": self.env_internal}}
         if self.holder_failed:
             data["holder_failed"] = self.holder_failed
+        if self.mixed_detail:
+            data["mixed"] = self.mixed_detail
         json.dump(data, open(os.path.join(self.dir, "report.json"), "w"), indent=1)
         print("\n" + report)
         if not dirty and set(STAGES) - set(OPTIONAL) <= set(self.stages):

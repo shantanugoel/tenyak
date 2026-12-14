@@ -6,7 +6,7 @@
 # Two kinds of table:
 #   [models.<id>]   one per real checkpoint (a weight format is its own entry)
 #   [presets.<id>]  one per daily preset, referring to a model; it owns the floors
-# Shared data ([prompt_sets], [fixtures], [drafters], [tiny], [oracles]) is declared
+# Shared data ([prompt_sets], [fixtures], [drafters], [tiny], [oracles], [mixed]) is declared
 # once.  Arrays are iteration order; `model_order` is the report's column order and
 # `perf_order` the order perf measures in (the primary checkpoint first).
 #
@@ -32,6 +32,24 @@ essay_txt = "refdata/prompts/essay.txt"
 longdoc_ids = "refdata/prompts/longdoc.ids"
 prompt_16k = "refdata/prompts/prompt-16k.txt"
 test_image = "refdata/test-image.png"
+
+# the mixed-load workload (#105): what a decoding agent feels while someone pastes
+# a large uncached prompt.  `multibench --mixed` runs exactly this for every preset;
+# `agents` decode greedily for `decode` tokens, and once every agent has emitted
+# `long_after` tokens a request of `long_len` tokens (the `--long` source cycled at
+# token level) is submitted and decodes `long_decode`.  The row budget and prefill
+# chunk are the server's defaults; `passes` is the number of timed mixed passes
+# whose samples are pooled (set from the measured A/A spread, docs/bench/README.md).
+[mixed]
+agents = ["bench/prompts/agent-edit.ids", "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-diff.ids"]
+long = "refdata/prompts/essay.txt"
+long_len = 65536
+long_after = 16
+long_decode = 32
+decode = 512
+row_budget = 16384
+prefill_chunk = 1024
+passes = 1
 
 # drafters: the env that enables each one, and the variants the gate overlays
 [drafters.plain]
@@ -152,6 +170,11 @@ prefill = ["prefill_8k_tps", "prefill_64k_tps"]
 multibench = ["multi_4x_plain_tps", "multi_4x_mtp_tps", "multi_4x_dflash_tps",
               "multi_2x_plain_tps", "multi_2x_mtp_tps", "multi_2x_dflash_tps",
               "multi_1x_plain_tps", "multi_1x_mtp_tps", "multi_1x_dflash_tps"]
+# the mixed-load row: the metrics it gates, the drafter `tenyak-serve --drafter auto`
+# would run for this checkpoint, and the tolerances from the A/A spread
+mixed = ["mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms"]
+mixed_drafter = "dflash"
+mixed_tol_pct = { itl_p99 = 5.0, itl_mean = 3.0, ttft_long = 5.0 }
 quality = ["exact.4x", "exact.2x", "exact.1x",
            "real.forward", "real.mtp", "real.structcheck", "real.logprob",
            "real.vision", "real.mm_image", "real.mm_video",
@@ -167,6 +190,9 @@ prefill = ["fp8_prefill_8k_tps", "fp8_prefill_64k_tps"]
 multibench = ["fp8_multi_4x_plain_tps", "fp8_multi_4x_mtp_tps", "fp8_multi_4x_dflash_tps",
               "fp8_multi_2x_plain_tps", "fp8_multi_2x_mtp_tps", "fp8_multi_2x_dflash_tps",
               "fp8_multi_1x_plain_tps", "fp8_multi_1x_mtp_tps", "fp8_multi_1x_dflash_tps"]
+mixed = ["fp8_mixed_itl_p99_ms", "fp8_mixed_itl_mean_ms", "fp8_mixed_ttft_long_ms"]
+mixed_drafter = "dflash"
+mixed_tol_pct = { itl_p99 = 5.0, itl_mean = 3.0, ttft_long = 5.0 }
 quality = ["exact.4x", "exact.2x", "exact.1x", "checkpoint.nll", "checkpoint.kld"]
 
 # The loader tests (`checkpoint.storecheck`, `checkpoint.store_cargo`) are matrix
@@ -182,5 +208,8 @@ decode = ["inkling_decode_8k_ms", "inkling_decode_64k_ms"]
 prefill = ["inkling_prefill_8k_tps", "inkling_prefill_64k_tps"]
 multibench = ["inkling_multi_4x_plain_tps", "inkling_multi_4x_dspark_tps",
               "inkling_multi_1x_plain_tps", "inkling_multi_1x_dspark_tps"]
+mixed = ["inkling_mixed_itl_p99_ms", "inkling_mixed_itl_mean_ms", "inkling_mixed_ttft_long_ms"]
+mixed_drafter = "dspark"
+mixed_tol_pct = { itl_p99 = 5.0, itl_mean = 3.0, ttft_long = 5.0 }
 quality = ["exact.4x", "exact.1x", "real.structcheck", "kv.fp8.nll", "kv.fp8.kld",
            "kv.fp8.tail", "kv.fp8.spec", "moed.tail", "moed.kld", "real.gpu_oracles"]

@@ -21,6 +21,7 @@ Three groups of entry points:
   computed from the finalized check tuples and perf metric rows only.
 """
 
+import math
 import os
 import re
 import subprocess
@@ -48,16 +49,28 @@ REF_PROOF = ("identical tokens",)
 PASS, FAIL, NOT_RUN, NA = "PASS", "FAIL", "not run", "not applicable"
 
 _TOP = {"version", "model_order", "perf_order", "prompt_sets", "fixtures", "drafters", "tiny", "oracles",
-        "models", "presets"}
+        "models", "presets", "mixed"}
 _MODEL_KEYS = {"label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
                "stages", "exact_stage", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows",
                "kv_stage", "kv_spec_set", "holder", "variant_of", "path_suffix"}
 _MODEL_REQUIRED = ("label", "path", "arch", "tiny", "oracles", "prefix", "primary", "optional", "quantized",
                    "stages", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows", "holder")
 _PRESET_KEYS = {"model", "slots", "min_mem_available_gib", "max_context_tokens", "decode", "prefill",
-                "multibench", "quality"}
+                "multibench", "quality", "mixed", "mixed_drafter", "mixed_tol_pct"}
 _DRAFTER_KEYS = {"path", "env", "with_head", "fp8_drafter"}
 _TINY_KEYS = {"paths", "goldens", "tokenizer"}
+# the mixed-load workload (#105): one table for every preset, and per preset the
+# metrics it gates, the drafter the server's `--drafter auto` would run, and
+# their tolerances (set from the measured A/A spread)
+_MIXED_KEYS = {"agents", "long", "long_len", "long_after", "long_decode", "decode", "row_budget",
+               "prefill_chunk", "passes"}
+# a gated mixed metric is `{prefix}mixed_<one of these>_ms`; a preset gates the two
+# tail order statistics of the overlap (p99, and the mean or p95 -- the A/A spread
+# picks one) and the long prompt's time to first token
+MIXED_METRICS = ("itl_p99", "itl_mean", "itl_p95", "ttft_long")
+MIXED_REQUIRED = ("itl_p99", "ttft_long")
+MIXED_EITHER = ("itl_mean", "itl_p95")
+MIXED_LABELS = {"itl_p99": "ITL p99", "itl_mean": "ITL mean", "itl_p95": "ITL p95", "ttft_long": "long TTFT"}
 
 
 class ManifestError(Exception):
@@ -213,7 +226,7 @@ def _validate(raw):
                "prompt_sets": {k: list(v) for k, v in prompt_sets.items()},
                "fixtures": dict(fixtures), "drafters": {k: dict(v) for k, v in drafters.items()},
                "tiny": {k: dict(v) for k, v in tiny.items()}, "oracles": {k: dict(v) for k, v in oracles.items()},
-               "models": {}, "presets": {}}
+               "mixed": _mixed(raw.get("mixed")), "models": {}, "presets": {}}
     for mid in order:
         catalog["models"][mid] = _model(mid, models[mid], catalog)
 
@@ -231,6 +244,28 @@ def _validate(raw):
                 _err(f"models.{mid}", f"metric {k} is already owned by {seen[k]}")
             seen[k] = mid
     return catalog
+
+
+def _mixed(m):
+    """The `[mixed]` table: the one workload every preset's mixed-load row runs."""
+    key = "mixed"
+    _table(m, key)
+    _known(m, key, _MIXED_KEYS)
+    for f in _MIXED_KEYS:
+        if f not in m:
+            _err(f"{key}.{f}", "is required")
+    agents = _strlist(m["agents"], f"{key}.agents")
+    for i, p in enumerate(agents):
+        _relpath(p, f"{key}.agents[{i}]")
+    out = {"agents": agents, "long": _relpath(m["long"], f"{key}.long")}
+    for f in ("long_len", "long_after", "long_decode", "decode", "row_budget", "prefill_chunk", "passes"):
+        v = _int(m[f], f"{key}.{f}")
+        if v <= 0:
+            _err(f"{key}.{f}", f"must be a positive integer, not {v}")
+        out[f] = v
+    if out["prefill_chunk"] > out["row_budget"]:
+        _err(f"{key}.prefill_chunk", f"must not exceed row_budget {out['row_budget']}, not {out['prefill_chunk']}")
+    return out
 
 
 def _model(mid, m, catalog):
@@ -434,14 +469,61 @@ def _preset(pid, p, catalog, ids):
         if q not in ids:
             _err(f"{key}.quality", f"{q!r} is not a model x check matrix ID")
     out["quality"] = quality
+    # the mixed-load row (#105): the exact metric names, the drafter, the tolerances
+    mixed = _strlist(p["mixed"], f"{key}.mixed")
+    if len(mixed) != 3:
+        _err(f"{key}.mixed", f"must gate exactly 3 metrics, not {len(mixed)}: {mixed}")
+    suffixes = []
+    for i, name in enumerate(mixed):
+        if not name.startswith(f"{pre}mixed_") or not name.endswith("_ms"):
+            _err(f"{key}.mixed[{i}]", f"must be {pre}mixed_<metric>_ms, not {name!r}")
+        s = name[len(pre) + len("mixed_"):-len("_ms")]
+        if s not in MIXED_METRICS:
+            _err(f"{key}.mixed[{i}]", f"{s!r} is not a gated mixed metric ({', '.join(MIXED_METRICS)})")
+        suffixes.append(s)
+    if len(set(suffixes)) != len(suffixes):
+        _err(f"{key}.mixed", f"repeats a metric: {mixed}")
+    missing = [s for s in MIXED_REQUIRED if s not in suffixes]
+    if missing:
+        _err(f"{key}.mixed", f"must gate {' and '.join(MIXED_REQUIRED)}: {mixed}")
+    if not any(s in suffixes for s in MIXED_EITHER):
+        _err(f"{key}.mixed", f"must gate one of {' / '.join(MIXED_EITHER)}: {mixed}")
+    out["mixed"] = mixed
+    drafter = _str(p["mixed_drafter"], f"{key}.mixed_drafter")
+    if drafter not in m["drafters"]:
+        _err(f"{key}.mixed_drafter", f"{drafter!r} is not a drafter of {mid} ({m['drafters']})")
+    out["mixed_drafter"] = drafter
+    tol = _table(p["mixed_tol_pct"], f"{key}.mixed_tol_pct")
+    if sorted(tol) != sorted(suffixes):
+        _err(f"{key}.mixed_tol_pct", f"must hold exactly the gated metrics {sorted(suffixes)}, not {sorted(tol)}")
+    out["mixed_tol_pct"] = {}
+    for k, v in tol.items():
+        # tomllib parses `5` as an int and `5.0` as a float; both are numbers here
+        if not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 < v <= 50):
+            _err(f"{key}.mixed_tol_pct.{k}", f"must be a number in (0, 50], not {v!r}")
+        out["mixed_tol_pct"][k] = float(v)
     return out
 
 
 # ---- derived keys --------------------------------------------------------
 def speed_keys(catalog, mid):
-    """The preset's declared speed metrics for `mid` (decode, prefill, multibench)."""
+    """The preset's declared speed metrics for `mid` (decode, prefill, multibench, mixed load)."""
     p = catalog["presets"][mid]
-    return list(p["decode"]) + list(p["prefill"]) + list(p["multibench"])
+    return list(p["decode"]) + list(p["prefill"]) + list(p["multibench"]) + list(p["mixed"])
+
+
+def mixed_suffix(catalog, key):
+    """The gated metric a `{prefix}mixed_<suffix>_ms` key names."""
+    for mid, p in catalog["presets"].items():
+        if key in p["mixed"]:
+            pre = catalog["models"][p["model"]]["prefix"]
+            return key[len(pre) + len("mixed_"):-len("_ms")]
+    raise KeyError(key)
+
+
+def mixed_tol(catalog):
+    """Every gated mixed metric's tolerance, by full metric name."""
+    return {k: p["mixed_tol_pct"][mixed_suffix(catalog, k)] for p in catalog["presets"].values() for k in p["mixed"]}
 
 
 def boot_keys(catalog, mid):
@@ -476,6 +558,11 @@ def required_paths(catalog):
             out.append(d["path"])
     for files in catalog["prompt_sets"].values():
         out += files
+    mx = catalog.get("mixed")
+    if mx:
+        out += list(mx["agents"]) + [mx["long"]]
+        if any(m["prompt_source"] == "json" for m in catalog["models"].values()):  # re-tokenized from the .json
+            out += [p.removesuffix(".ids") + ".json" for p in mx["agents"]]
     out += list(catalog["fixtures"].values())
     for t in catalog["tiny"].values():
         out += list(t["paths"].values()) + list(t["goldens"].values())
@@ -816,6 +903,16 @@ def matrix_rows(catalog):
             ev = [_m(f"{m['prefix']}multi_{s}_{d}_tps") for d in m["drafters"]] if s in m["sets"] else []
             cells[mid] = {"evidence": ev, "na": None}
         add(f"perf.multi.{s}", f"perf · multibench {s}", cells, key="set")
+    # the mixed-load row (#105): the three metrics each preset gates.  `_validate` builds
+    # the row list before the presets are parsed (it only needs the IDs), so an absent
+    # preset contributes no evidence here.
+    presets = catalog.get("presets", {})
+    mixed_cells = {mid: {"evidence": [_m(k) for k in presets.get(mid, {}).get("mixed", [])], "na": None}
+                   for mid in order}
+    primary = next(mid for mid in order if models[mid]["primary"])
+    gated = presets.get(primary, {}).get("mixed", [])
+    mixed_label = ", ".join(MIXED_LABELS[mixed_suffix(catalog, k)] for k in gated) if gated else "ITL, long TTFT"
+    add("perf.mixed", f"perf · mixed load ({mixed_label})", mixed_cells)
 
     for r in rows:
         r["label"] = _shared_label(r, models, order)
