@@ -135,8 +135,12 @@ Logs and a report (with the time of every step) land in tmp/gate/runs/<time>/;
 on a clean tree the report is also attached to HEAD as a git note (`git notes
 --ref=gate show HEAD`).  The gate refuses any TENYAK_* variable it does not set itself
 unless --allow-env is passed; such a run is marked non-default in the report and note,
-records no baseline and seeds no reference.  Secret-named values print as <redacted>,
-and the step table lists each step's own overrides.  Exit status 0 means every stage passed.
+records no baseline and seeds no reference.  Which names it accepts, drops or redacts
+comes from the knob registry's projection (tools/knob-policy.json, issue #92), which
+also carries the earliest expiry: a release whose rows have expired is refused before
+anything runs.  A secret's name and value never reach the report, the note or stdout (it
+is shown as an anonymous `secret=<redacted>`), and the step table lists each step's own
+overrides.  Exit status 0 means every stage passed.
 """
 
 import argparse
@@ -155,6 +159,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import quiet_lock  # noqa: E402  the host quiet window (tools/quiet, tools/gpu and this gate share it)
@@ -170,34 +175,137 @@ CPU_ONLY_STAGES = {"unit", "cpu"}
 # every CPU-only cargo row: the GPU hidden (a test that reaches for it fails here instead of
 # waiting on the lease) and no weight-holder IPC (`TENYAK_HOLD=0`, see store.rs)
 CPU_ENV = {"CUDA_VISIBLE_DEVICES": "", "TENYAK_HOLD": "0"}
-# TENYAK_* names the gate accepts from the caller's environment: the ones the gate and its tools
-# set themselves.  #92 replaces this set with a registry lookup (keep the check in env_check()).
-GATE_ENV_INTERNAL = {"TENYAK_GATE_INNER", "TENYAK_GPU_LEASE", "TENYAK_COLD_INNER", "TENYAK_KERNEL_DIR"}
-GATE_ENV_IGNORED = {"TENYAK_HOLD"}  # dropped in Gate.__init__ (the gate decides where holders are used)
+# The knob registry's projection (crates/tenyak-knobs/src/table.rs -> tools/knob-policy.json, #92):
+# the names the gate may accept from the caller's environment, the one it drops, the ones it must
+# never show, and the earliest expiry.  Loaded in main() after the arguments parse, so `--help` and
+# a test that imports this module still work when the file is missing or a row has expired.
+KNOB_POLICY = "tools/knob-policy.json"
+KNOB_REGEN = "cargo run --release -p tenyak-knobs --example knobgen -- --write"
 SECRET_RE = re.compile(r"API_KEY|TOKEN|SECRET", re.I)
 _LINE_BREAKS = re.compile(r"[\r\n]+")
 
 
-def redact(name, value):
-    return "<redacted>" if SECRET_RE.search(name) else value
+class KnobPolicyError(Exception):
+    """tools/knob-policy.json is missing, malformed or inconsistent: the gate fails closed."""
+
+
+def load_knob_policy(root):
+    """The checked-in policy projection, validated.  Raises KnobPolicyError rather than returning
+    a half-valid policy: the gate refuses the run instead."""
+    path = os.path.join(root, KNOB_POLICY)
+    try:
+        with open(path) as f:
+            p = json.load(f)
+    except (OSError, ValueError) as x:
+        raise KnobPolicyError(f"{KNOB_POLICY}: {x}; regenerate with `{KNOB_REGEN}`") from None
+    bad = []
+
+    def names(key, want_list=True):
+        v = p.get(key)
+        if want_list:
+            if not (isinstance(v, list) and v and all(isinstance(x, str) for x in v)):
+                bad.append(f"{key} must be a non-empty list of names")
+                return []
+            out = list(v)
+        else:
+            if not isinstance(v, str):
+                bad.append(f"{key} must be a name")
+                return ""
+            out = [v]
+        if any(not x.startswith("TENYAK_") for x in out):
+            bad.append(f"{key} holds a name that is not TENYAK_*")
+        return out if want_list else v
+
+    if p.get("schema") != 1:
+        bad.append(f"schema must be 1, not {p.get('schema')!r}")
+    launcher, dropped, secret = names("launcher"), names("dropped"), names("secret")
+    own = names("own_kernels", want_list=False)
+    sets = {"launcher": set(launcher), "dropped": set(dropped), "secret": set(secret), "own_kernels": {own}}
+    for a, b in (("launcher", "dropped"), ("launcher", "secret"), ("dropped", "secret"),
+                 ("launcher", "own_kernels"), ("dropped", "own_kernels"), ("secret", "own_kernels")):
+        if sets[a] & sets[b]:
+            bad.append(f"{a} and {b} overlap: {sorted(sets[a] & sets[b])}")
+    e = p.get("earliest_expiry")
+    if e is not None:
+        rel = e.get("release") if isinstance(e, dict) else None
+        name = e.get("name") if isinstance(e, dict) else None
+        owner = e.get("owner") if isinstance(e, dict) else None
+        count = e.get("count") if isinstance(e, dict) else None
+        if not (isinstance(rel, list) and len(rel) == 3
+                and all(isinstance(x, int) and not isinstance(x, bool) for x in rel)):
+            bad.append("earliest_expiry.release must be three integers")
+        if not isinstance(name, str) or not name.startswith("TENYAK_"):
+            bad.append("earliest_expiry.name must be a TENYAK_* name")
+        if not isinstance(owner, str) or not owner:
+            bad.append("earliest_expiry.owner must be a lane")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            bad.append("earliest_expiry.count must be a positive integer")
+    if bad:
+        raise KnobPolicyError(f"{KNOB_POLICY}: " + "; ".join(bad) + f"; regenerate with `{KNOB_REGEN}`")
+    return {"launcher": set(launcher), "own_kernels": own, "dropped": set(dropped), "secret": set(secret),
+            "earliest": e}
+
+
+def engine_version(root):
+    """crates/tenyak-engine's package version as a numeric tuple: the expiry authority."""
+    with open(os.path.join(root, "crates/tenyak-engine/Cargo.toml"), "rb") as f:
+        v = tomllib.load(f)["package"]["version"]
+    return tuple(int(x) for x in v.split(".")[:3])
+
+
+def check_knob_expiry(policy, version):
+    """None while no row has expired, else why the gate refuses this run."""
+    e = policy["earliest"]
+    if not e or tuple(version) < tuple(e["release"]):
+        return None
+    return (f"{e['count']} knob(s) expired at {'.'.join(str(x) for x in e['release'])} (first: {e['name']}, "
+            f"owner {e['owner']}): every due row needs an explicit disposition or a reviewed renewal in "
+            f"crates/tenyak-knobs/src/table.rs, then `{KNOB_REGEN}`; "
+            "`cargo test -p tenyak-knobs --lib` names them all")
+
+
+def safe_env(d, policy=None):
+    """`d` as the report and stdout may show it: ordinary names and values, and every secret
+    replaced by an anonymous `secret` / `secret#2` entry (never its name, never two secrets
+    collapsed into one).  A name is secret when the registry says so, or when #84's regex matches."""
+    secret = policy["secret"] if policy else set()
+    keys = sorted(k for k in d if k in secret or SECRET_RE.search(k))
+    out = {k: v for k, v in d.items() if k not in keys}
+    for i, _ in enumerate(keys):
+        out["secret" if i == 0 else f"secret#{i + 1}"] = "<redacted>"
+    return out
+
+
+def safe_names(d, policy=None):
+    """The names of `d` as a refusal message may show them (a secret stays anonymous)."""
+    safe = safe_env(d, policy)
+    anon = [k for k in safe if k.startswith("secret")]
+    real = sorted(k for k in safe if not k.startswith("secret"))
+    if anon:
+        real.append(f"{len(anon)} secret-named variable{'s' if len(anon) > 1 else ''}")
+    return real
 
 
 def env_str(d):
-    """`K=V K=V`, sorted, secrets redacted, on one line (for the report and stdout)."""
-    return " ".join(f"{k}={_LINE_BREAKS.sub(' ', redact(k, v))}" for k, v in sorted(d.items()))
+    """`K=V K=V`, sorted, on one line (for the report and stdout).  `d` must already be safe
+    (see safe_env): a secret's name and value never reach it."""
+    return " ".join(f"{k}={_LINE_BREAKS.sub(' ', v)}" for k, v in sorted(d.items()))
 
 
-def env_check(environ):
+def env_check(environ, policy=None):
     """(internal, stray): the caller's TENYAK_* variables the gate accepts as its own, and every
-    other one (which needs --allow-env).  The one place #92 swaps for its registry."""
+    other one (which needs --allow-env).  Derived from the registry's projection, never a second
+    hand-written list."""
+    policy = policy or load_knob_policy(ROOT)
     internal, stray = {}, {}
     kdir = os.path.realpath(os.path.join(ROOT, "kernels"))
     for k, v in environ.items():
-        if not k.startswith("TENYAK_") or k in GATE_ENV_IGNORED:
+        if not k.startswith("TENYAK_") or k in policy["dropped"]:
             continue
         # a kernel dir is the build under test: only this checkout's own `kernels/`, as an absolute
         # path (a relative one means something else to the gate, to build.rs and after the chdir)
-        ok = k in GATE_ENV_INTERNAL and (k != "TENYAK_KERNEL_DIR" or (os.path.isabs(v) and os.path.realpath(v) == kdir))
+        ok = k in policy["launcher"] or (k == policy["own_kernels"]
+                                         and os.path.isabs(v) and os.path.realpath(v) == kdir)
         (internal if ok else stray)[k] = v
     return internal, stray
 
@@ -741,12 +849,15 @@ class Gate:
         if os.environ.get("TENYAK_GATE_INNER") == "1":
             self.env["TENYAK_GPU_LEASE"] = "0"
         # What the report records (already redacted).  main() refused any stray TENYAK_* unless --allow-env.
-        _, stray = env_check(os.environ)
-        assert not stray or args.allow_env, f"gate: stray {sorted(stray)} without --allow-env"
+        self.policy = load_knob_policy(ROOT)
+        _, stray = env_check(os.environ, self.policy)
+        assert not stray or args.allow_env, f"gate: stray {', '.join(safe_names(stray, self.policy))} without --allow-env"
         self.env_nondefault = bool(stray)
-        self.env_accepted = {k: redact(k, v) for k, v in stray.items()}
+        self.env_accepted = safe_env(stray, self.policy)
         # what the gate itself runs with: the caller's internal names plus its own defaults
-        self.env_internal = {k: redact(k, v) for k, v in self.env.items() if k in GATE_ENV_INTERNAL and k not in stray}
+        own = {k: v for k, v in self.env.items()
+               if (k in self.policy["launcher"] or k == self.policy["own_kernels"]) and k not in stray}
+        self.env_internal = safe_env(own, self.policy)
         self.lock = threading.RLock()
         self.steps = []  # one dict per step run, for the report's time table
         self.stage_wall = {}  # stage label -> seconds
@@ -762,8 +873,9 @@ class Gate:
         self.quiet_windows = []  # one record per exclusive host window this run took
         self.ab_metrics = []  # the perf metrics that fell outside tolerance and were re-measured A/B
         self.in_quiet_window = False  # a gate-owned exclusive window is open (its own builds need no shared one)
-        if self.env.pop("TENYAK_HOLD", None) is not None:
-            print("gate: ignoring TENYAK_HOLD from the environment (the gate decides where weight holders are used)")
+        for dropped in sorted(self.policy["dropped"]):
+            if self.env.pop(dropped, None) is not None:
+                print(f"gate: ignoring {dropped} from the environment (the gate decides where weight holders are used)")
 
     # ---- running things -------------------------------------------------
     def run(self, name, cmd, env=None, real=False, timeout=3600, cwd=ROOT, hold="default"):
@@ -870,12 +982,12 @@ class Gate:
         self.record(name, t0, secs, rc, int(m.group(1)) if m else None, HOLDER_TAG.get(hold, "-"), env)
 
     def record(self, name, t0, secs, rc, min_avail=None, hold="-", env=None):
-        """`env`: the step's own overrides (the dict passed to run), secrets redacted."""
+        """`env`: the step's own overrides, as the report may show them (a secret is anonymous)."""
         th = threading.current_thread()
         with self.lock:
             self.steps.append({"stage": getattr(self.tls, "stage", None) or self.cur_stage, "name": name, "start": t0 - self.t0, "secs": secs, "rc": rc,
                                "lane": "main" if th is threading.main_thread() else th.name, "hold": hold,
-                               "min_avail": min_avail, "env": {k: redact(k, v) for k, v in (env or {}).items()}})
+                               "min_avail": min_avail, "env": safe_env(env or {}, self.policy)})
 
     def check(self, stage, name, ok, detail):
         with self.lock:
@@ -1263,16 +1375,28 @@ class Gate:
 
         items.append(("unit", "quiet lock tests", quiet_tests))
 
+        def knob_policy_tests():
+            # the registry's projection: the preflight, the expiry refusal, redaction and the
+            # report controls, against disposable roots under tmp/ (no lease, no nested gate)
+            rc, out = self.run("knob policy tests", ["python3", "tools/test_knob_policy.py"], env=CPU_ENV)
+            ok = rc == 0 and re.search(r"^OK$", out, re.M) is not None
+            tail = [l for l in out.strip().splitlines() if l and not l.startswith(("  ", "gate:", "== "))]
+            self.check("unit", "knob policy tests", ok, "unittest OK" if ok else f"rc={rc}: {(tail or ['no output'])[-1][:110]}")
+
+        items.append(("unit", "knob policy tests", knob_policy_tests))
+
         def test(name, cmd, **kw):
             items.append(("unit", name, lambda: self.cargo_test("unit", name, cmd, env=CPU_ENV, **kw)))
 
-        test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda"]
+        test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (235: 229 at the train top, plus this
-        # branch's 6 coded hyper-connection verdict / late-check tests in `coded.rs`).
+        # recount when the tree gains or loses a `--lib` test (266: 235 at c1846ce -- 229 at the
+        # train top plus #71's 6 coded hyper-connection verdict / late-check tests in `coded.rs` --
+        # plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry / validity tests in
+        # `tenyak-engine`).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=235, forbid="skipping")
+             min_passed=266, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -2265,9 +2389,21 @@ def main():
     # before the lease and the build: a refused run waits for nothing and leaves no run directory
     if args.allow_env and (args.update_baseline or args.merge_baseline):
         ap.error("--allow-env cannot record a baseline: unset the variables and run from a clean environment")
-    _, stray = env_check(os.environ)
+    # the knob registry's projection, after the arguments parse (so --help and a usage error still
+    # work) and before anything else: no build, no lock, no run directory
+    try:
+        policy = load_knob_policy(ROOT)
+    except KnobPolicyError as x:
+        sys.exit(f"gate: {x}")
+    try:
+        expired = check_knob_expiry(policy, engine_version(ROOT))
+    except (OSError, KeyError, ValueError, tomllib.TOMLDecodeError) as x:
+        sys.exit(f"gate: crates/tenyak-engine/Cargo.toml: {x}")
+    if expired:
+        sys.exit(f"gate: refusing to run: {expired}")
+    _, stray = env_check(os.environ, policy)
     if stray and not args.allow_env:
-        sys.exit(f"gate: refusing to run with {', '.join(sorted(stray))} set (not the default configuration). "
+        sys.exit(f"gate: refusing to run with {', '.join(safe_names(stray, policy))} set (not the default configuration). "
                  "Unset them, or pass --allow-env to run and record a non-default environment "
                  "(a baseline is only ever recorded from a clean one).")
     needs_gpu = not (args.stages and set(args.stages) <= CPU_ONLY_STAGES)
