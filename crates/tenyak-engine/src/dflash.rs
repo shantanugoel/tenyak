@@ -19,6 +19,7 @@
 use std::os::raw::c_void;
 use std::path::Path;
 
+use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{dflash as dk, ops, DeviceBuf};
 use tenyak_model::safetensors::ShardHeader;
 
@@ -325,7 +326,52 @@ impl DflashDraft {
         }
         let kv_all = push(&mut host, &kv_parts);
         let knorm_all = push(&mut host, &kn_parts);
-        let w = dbuf(host.len(), "weights")?;
+        // The drafter's buffers, in the order they are allocated (every row
+        // carries `dbuf`'s 16-byte floor).
+        let fp8 = std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false);
+        let b = MAX_BLOCK * slots.max(1);
+        let (tkv, tki) = dk::topk_scratch_bytes(b);
+        let mut rows = BufTable::new("dflash drafter");
+        rows.push(BufRow::device("w", host.len().max(16)));
+        if fp8 {
+            rows.push(BufRow::device("wq", (host.len() / 2).max(16)));
+        }
+        rows.push(BufRow::device("cache", (slots * NL * RING * KVROW * 2).max(16)));
+        rows.push(BufRow::device("taps", (max_rows * NTAP * H * 2).max(16)));
+        rows.push(BufRow::device("ctx_proj", (max_rows * H * 2).max(16)));
+        rows.push(BufRow::device("ctx_kv", (max_rows * NL * 512 * 2).max(16)));
+        rows.push(BufRow::device("ids", (b * 4).max(16)));
+        rows.push(BufRow::device("anchor", (slots.max(1) * 4).max(16)));
+        rows.push(BufRow::device("x", (b * H * 2).max(16)));
+        rows.push(BufRow::device("r", (b * H * 2).max(16)));
+        rows.push(BufRow::device("n", (b * H * 2).max(16)));
+        rows.push(BufRow::device("n2", (b * H * 2).max(16)));
+        rows.push(BufRow::device("cproj", (b * 512 * 2).max(16)));
+        rows.push(BufRow::device("qkv", (b * QKV * 2).max(16)));
+        rows.push(BufRow::device("att", (b * H * 2).max(16)));
+        rows.push(BufRow::device("g", (b * FF * 2).max(16)));
+        rows.push(BufRow::device("u", (b * FF * 2).max(16)));
+        rows.push(BufRow::device("act", (b * FF * 2).max(16)));
+        rows.push(BufRow::device("logits", (b * vocab * 2).max(16)));
+        rows.push(BufRow::device("tk_v", tkv.max(16)));
+        rows.push(BufRow::device("tk_i", tki.max(16)));
+        rows.push(BufRow::device("cand_v", (b * 16 * 4).max(16)));
+        rows.push(BufRow::device("cand_i", (b * 16 * 4).max(16)));
+        rows.push(BufRow::device("ctrl_v", (b * 16 * 4).max(16)));
+        rows.push(BufRow::device("ctrl_i", (b * 16 * 4).max(16)));
+        rows.push(BufRow::device("mrg_v", (b * 16 * 4).max(16)));
+        rows.push(BufRow::device("mrg_i", (b * 16 * 4).max(16)));
+        rows.push(BufRow::device("hp", (b * RANK * 2).max(16)));
+        rows.push(BufRow::device("out", (b * 4).max(16)));
+        rows.push(BufRow::device("ml", (MAX_BLOCK * 16 * NSPLIT * 2 * 4).max(16)));
+        rows.push(BufRow::device("acc", (MAX_BLOCK * 16 * NSPLIT * 128 * 4).max(16)));
+        let mut cur = rows.cursor().map_err(|e| e.to_string())?;
+        let mut next = |name: &'static str, what: &str| -> Result<DeviceBuf, String> {
+            let bytes = cur.next_device(name, None).map_err(|e| e.to_string())?;
+            dbuf(bytes, what)
+        };
+
+        let w = next("w", "weights")?;
         w.copy_from_host(&host).map_err(|e| format!("dflash upload: {e}"))?;
 
         // Issue #36: an E4M3 copy of the GEMM weights.  The drafter runs at
@@ -333,7 +379,6 @@ impl DflashDraft {
         // weight bytes is the whole win (measured 1.88-1.93x).  Only the big
         // projections are quantised: the norms, the conv base kernels and the
         // 242 MiB of selector codebooks are read once or are not GEMMs.
-        let fp8 = std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false);
         let (wq, wq_scale) = if fp8 {
             let mut q = vec![0u8; host.len() / 2];
             let mut scales = Vec::new();
@@ -357,7 +402,7 @@ impl DflashDraft {
                 }
                 scales.push((off, scale));
             }
-            let d = dbuf(q.len(), "weights fp8")?;
+            let d = next("wq", "weights fp8")?;
             d.copy_from_host(&q).map_err(|e| format!("dflash fp8 upload: {e}"))?;
             (Some(d), scales)
         } else {
@@ -365,14 +410,12 @@ impl DflashDraft {
         };
         drop(host);
 
-        let cache = dbuf(slots * NL * RING * KVROW * 2, "cache")?;
+        let cache = next("cache", "cache")?;
         cache.zero().map_err(|e| format!("dflash cache zero: {e}"))?;
         // draft buffers hold one block per slot: a multi-sequence step
         // drafts every slot in one forward
-        let b = MAX_BLOCK * slots.max(1);
-        let (tkv, tki) = dk::topk_scratch_bytes(b);
         let wq_is_some = wq.is_some();
-        Ok(Self {
+        let out = Self {
             wq,
             wq_scale,
             head_q: None,
@@ -390,39 +433,41 @@ impl DflashDraft {
             block,
             cache,
             slots,
-            taps: dbuf(max_rows * NTAP * H * 2, "taps")?,
-            ctx_proj: dbuf(max_rows * H * 2, "ctx_proj")?,
-            ctx_kv: dbuf(max_rows * NL * 512 * 2, "ctx_kv")?,
+            taps: next("taps", "taps")?,
+            ctx_proj: next("ctx_proj", "ctx_proj")?,
+            ctx_kv: next("ctx_kv", "ctx_kv")?,
             max_rows,
-            ids: dbuf(b * 4, "ids")?,
-            anchor: dbuf(slots.max(1) * 4, "anchor")?,
-            x: dbuf(b * H * 2, "x")?,
-            r: dbuf(b * H * 2, "r")?,
-            n: dbuf(b * H * 2, "n")?,
-            n2: dbuf(b * H * 2, "n2")?,
-            cproj: dbuf(b * 512 * 2, "cproj")?,
-            qkv: dbuf(b * QKV * 2, "qkv")?,
-            att: dbuf(b * H * 2, "att")?,
-            g: dbuf(b * FF * 2, "g")?,
-            u: dbuf(b * FF * 2, "u")?,
-            act: dbuf(b * FF * 2, "act")?,
-            logits: dbuf(b * vocab * 2, "logits")?,
-            tk_v: dbuf(tkv, "tk_v")?,
-            tk_i: dbuf(tki, "tk_i")?,
-            cand_v: dbuf(b * 16 * 4, "cand_v")?,
-            cand_i: dbuf(b * 16 * 4, "cand_i")?,
-            ctrl_v: dbuf(b * 16 * 4, "ctrl_v")?,
-            ctrl_i: dbuf(b * 16 * 4, "ctrl_i")?,
-            mrg_v: dbuf(b * 16 * 4, "mrg_v")?,
-            mrg_i: dbuf(b * 16 * 4, "mrg_i")?,
-            hp: dbuf(b * RANK * 2, "hp")?,
-            out: dbuf(b * 4, "out")?,
-            ml: dbuf(MAX_BLOCK * 16 * NSPLIT * 2 * 4, "ml")?,
-            acc: dbuf(MAX_BLOCK * 16 * NSPLIT * 128 * 4, "acc")?,
+            ids: next("ids", "ids")?,
+            anchor: next("anchor", "anchor")?,
+            x: next("x", "x")?,
+            r: next("r", "r")?,
+            n: next("n", "n")?,
+            n2: next("n2", "n2")?,
+            cproj: next("cproj", "cproj")?,
+            qkv: next("qkv", "qkv")?,
+            att: next("att", "att")?,
+            g: next("g", "g")?,
+            u: next("u", "u")?,
+            act: next("act", "act")?,
+            logits: next("logits", "logits")?,
+            tk_v: next("tk_v", "tk_v")?,
+            tk_i: next("tk_i", "tk_i")?,
+            cand_v: next("cand_v", "cand_v")?,
+            cand_i: next("cand_i", "cand_i")?,
+            ctrl_v: next("ctrl_v", "ctrl_v")?,
+            ctrl_i: next("ctrl_i", "ctrl_i")?,
+            mrg_v: next("mrg_v", "mrg_v")?,
+            mrg_i: next("mrg_i", "mrg_i")?,
+            hp: next("hp", "hp")?,
+            out: next("out", "out")?,
+            ml: next("ml", "ml")?,
+            acc: next("acc", "acc")?,
             vocab,
             conf: Vec::new(),
             fingerprint: (file_len, hdr_hash, block, wq_is_some),
-        })
+        };
+        cur.finish().map_err(|e| e.to_string())?;
+        Ok(out)
     }
 
     /// Checkpoint/mode identity for the disk prefix store's fingerprint.
@@ -553,7 +598,11 @@ impl Engine {
                 }
                 let scale = if amax > 0.0 { amax / 448.0 } else { 1.0 };
                 let q: Vec<u8> = h.iter().map(|&b| e4m3_rn(f32::from_bits((b as u32) << 16) / scale)).collect();
-                let d = dbuf(q.len(), "head fp8")?;
+                // the grown FP8 head, as its own one-row request
+                let table = BufTable::from_rows("dflash head", [BufRow::device("head_q", q.len().max(16))]);
+                let mut cur = table.cursor().map_err(|e| e.to_string())?;
+                let d = dbuf(cur.next_device("head_q", None).map_err(|e| e.to_string())?, "head fp8")?;
+                cur.finish().map_err(|e| e.to_string())?;
                 d.copy_from_host(&q).map_err(|e| format!("dflash head fp8: {e}"))?;
                 if let Some(dfm) = self.dflash_mut() {
                     dfm.head_q = Some((d, scale));

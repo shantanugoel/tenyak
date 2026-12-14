@@ -1621,12 +1621,8 @@ impl StateSnapshot {
 
 /// Bytes of one `(layer, slot)` slice of KV rows: `max_len` rows, rounded
 /// up to whole pages when paged (a no-op for bf16, whose paged `max_len` is
-/// already a whole number of pages).
-pub(crate) fn kv_slice_bytes(max_len: usize, row: usize, paged: bool) -> usize {
-    kv_slice_bytes_g(max_len, row, paged, if paged { VmmRange::granularity() } else { 1 })
-}
-
-/// [`kv_slice_bytes`] for a VMM granularity `g` (pure: no driver query).
+/// already a whole number of pages).  Pure: the caller passes the VMM
+/// granularity `g` (the engine's is the driver's, `memplan`'s 2 MiB).
 pub(crate) fn kv_slice_bytes_g(max_len: usize, row: usize, paged: bool, g: usize) -> usize {
     let b = max_len * row;
     if paged { b.next_multiple_of(g.max(1)) } else { b }

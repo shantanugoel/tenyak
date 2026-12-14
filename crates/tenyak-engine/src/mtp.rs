@@ -56,6 +56,7 @@
 
 use std::os::raw::c_void;
 
+use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{ops, DeviceBuf, Stream};
 use tenyak_model::TextConfig;
 
@@ -112,23 +113,40 @@ impl MtpHead {
         // logits are only ever taken for a few rows (a draft is one row; the
         // checks take a chunk's worth), so the buffer is not sized by
         // max_rows: at 2048 rows it would be 1 GB
-        let ws = Workspace::new(cfg, max_rows, max_rows.min(256))?;
-        let state = QsaBank::new(cfg, 1, slots, max_len, max_groups, paged, kv_dtype, "mtp")?;
         let h = cfg.hidden_size;
         let hdim = cfg.hc_count * h;
-        let last_multi =
-            DeviceBuf::new(slots * hdim * 2).map_err(|e| format!("mtp multi: {e}"))?;
-        let last_sample = DeviceBuf::new(slots * h * 2).map_err(|e| format!("mtp sample: {e}"))?;
         let ratio = cfg.indexer_compress_ratio;
         let idx_dim = cfg.indexer_head_dim;
-        let z = DeviceBuf::new(max_rows * h * 2).map_err(|e| format!("mtp z: {e}"))?;
-        let f = DeviceBuf::new(max_rows * hdim * 2).map_err(|e| format!("mtp f: {e}"))?;
-        let zr = DeviceBuf::new(max_rows * hdim * 2).map_err(|e| format!("mtp zr: {e}"))?;
         let snap_layout = [ratio * idx_dim * 2, ratio * 4, 4, 4, 4];
         let per: usize = snap_layout.iter().sum();
         let snap_rows = snap_rows.max(2);
-        let snapshots = DeviceBuf::new(slots * snap_rows * per)
-            .map_err(|e| format!("mtp snapshot: {e}"))?;
+        // The head's own buffers, in the order they are allocated; the
+        // workspace and the QSA bank are their own owners' tables.
+        let table = BufTable::from_array(
+            "mtp head",
+            [
+                BufRow::device("last_multi", slots * hdim * 2),
+                BufRow::device("last_sample", slots * h * 2),
+                BufRow::device("z", max_rows * h * 2),
+                BufRow::device("f", max_rows * hdim * 2),
+                BufRow::device("zr", max_rows * hdim * 2),
+                BufRow::device("snapshots", slots * snap_rows * per),
+            ],
+        );
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let mut next = |name: &'static str, what: &str| -> Result<DeviceBuf, String> {
+            let bytes = cur.next_device(name, None).map_err(|e| e.to_string())?;
+            DeviceBuf::new(bytes).map_err(|e| format!("mtp {what}: {e}"))
+        };
+        let ws = Workspace::new(cfg, max_rows, max_rows.min(256))?;
+        let state = QsaBank::new(cfg, 1, slots, max_len, max_groups, paged, kv_dtype, "mtp")?;
+        let last_multi = next("last_multi", "multi")?;
+        let last_sample = next("last_sample", "sample")?;
+        let z = next("z", "z")?;
+        let f = next("f", "f")?;
+        let zr = next("zr", "zr")?;
+        let snapshots = next("snapshots", "snapshot")?;
+        cur.finish().map_err(|e| e.to_string())?;
         Ok(Self {
             w,
             ws,
