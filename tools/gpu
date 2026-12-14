@@ -30,12 +30,22 @@
 # run that needs almost the whole pool does not start next to one that is
 # already holding it.
 #
-# The locks are advisory flock, so they only work if everyone uses this script.
-# Set TENYAK_GPU_LEASE=0 to bypass (debugging a hang in the lease itself).
+# An exclusive run also takes the host quiet window (tools/quiet_lock.py):
+# tmp/gpu.quiet.lock, exclusive, after the GPU lease, so another agent's build
+# or CPU test drains before a timing and cannot start beside it.  The gate is
+# the one exception: `tools/gpu --exclusive python3 tools/gate` with
+# TENYAK_GATE_INNER=1 hands its lease descriptors straight to the gate, which
+# takes its own windows.  Short runs take only the leases above.
+#
+# The locks are advisory flock, so they only work if everyone uses this script
+# (and wraps heavy host work in tools/quiet).  Set TENYAK_GPU_LEASE=0 to bypass
+# the GPU leases (debugging a hang in the lease itself): the entry checks still
+# run, but the script then execs directly, so this run takes no quiet window
+# either -- only the gate's own windows still apply.
 
 set -euo pipefail
-cd "$(dirname "$0")/.."
-mkdir -p tmp
+tools_dir="$(cd "$(dirname "$0")" && pwd)"
+cd "$tools_dir/.."
 
 exclusive=0
 needs_gib=0
@@ -50,6 +60,14 @@ if [[ $# -eq 0 ]]; then
   echo "usage: tools/gpu [--exclusive] [--needs-gib N] <command> [args...]" >&2
   exit 2
 fi
+
+# The quiet window's rules (paths, inherited locks, no nested wrapper) are checked
+# before anything is created or opened, so a refused run leaves no tmp/ and no lock.
+mode=short
+if [[ $exclusive -eq 1 ]]; then mode=exclusive; fi
+python3 "$tools_dir/quiet_lock.py" gpu-preflight --mode "$mode" -- "$@" || exit $?
+mkdir -p tmp
+
 if [[ "${TENYAK_GPU_LEASE:-1}" == "0" ]]; then
   exec "$@"
 fi
@@ -84,6 +102,9 @@ exec 8>"tmp/gpu.lock"
 flock -x 8
 
 if [[ $exclusive -eq 1 ]]; then
-  echo "[gpu] $(date +%H:%M:%S) bench lease: $*" >&2
+  # mode only: the command line and the environment stay out of the banner
+  echo "[gpu] $(date +%H:%M:%S) bench lease: exclusive" >&2
+  # the quiet window for this benchmark (and the inner gate's own handoff) lives in the module
+  exec python3 "$tools_dir/quiet_lock.py" benchmark -- "$@"
 fi
 exec "$@"
