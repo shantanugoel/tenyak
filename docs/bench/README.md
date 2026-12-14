@@ -210,6 +210,11 @@ tools/gpu --exclusive ./target/release/multibench M --mixed \
 tools/gpu --exclusive ./target/release/multibench M --trace bench/prompts/agent/trace-4agent.tsv   # 4 agents, wall-clock arrivals
 ```
 
+`--json PATH` (#93) records the run's provenance and the same numbers as
+`metrics.mixed` (overlap / alone / whole ITL percentiles, the agents' TTFT, the
+long prompt's TTFT, the maximum queue time, the minimum `MemAvailable` and the
+verdict); stdout is unchanged and the gate reads the text.
+
 ### What the numbers mean
 
 - **Emission events.** A step that commits k tokens for a stream is one event at
