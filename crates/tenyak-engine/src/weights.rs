@@ -8,6 +8,7 @@
 use std::os::raw::c_void;
 use std::sync::Arc;
 
+use tenyak_cuda::bufspec::BufRow;
 use tenyak_cuda::{memcpy_async, DeviceBuf, Stream, MEMCPY_DEVICE_TO_DEVICE, MEMCPY_DEVICE_TO_HOST};
 use tenyak_model::{Dtype, ModelStore, TextConfig, FP8_BLOCK};
 
@@ -22,9 +23,27 @@ use tenyak_model::{Dtype, ModelStore, TextConfig, FP8_BLOCK};
 /// of an Inkling-2-Mini warm start (issue #54).  The sources are weights the
 /// warmer promotes anyway, so this costs no memory a cold boot does not
 /// already spend.
-pub fn concat_resident(store: &ModelStore, ids: &[usize], min_bytes: usize, what: &str) -> Result<DeviceBuf, String> {
+pub fn concat_resident(store: &ModelStore, ids: &[usize], min_bytes: usize, what: &'static str) -> Result<DeviceBuf, String> {
+    let row = concat_row(store, ids, min_bytes, what);
+    concat_resident_row(store, ids, row.spec.bytes, what)
+}
+
+/// The request a [`concat_resident`] buffer is made from: the sources' own
+/// lengths in the store's metadata, at least the caller's minimum.  Pure: no
+/// allocation, no device.
+pub fn concat_row(store: &ModelStore, ids: &[usize], min_bytes: usize, name: &'static str) -> BufRow {
     let total: usize = ids.iter().map(|&id| store.infos()[id].nbytes).sum();
-    let buf = DeviceBuf::new(total.max(min_bytes)).map_err(|e| format!("{what} alloc: cuda {e}"))?;
+    BufRow::device(name, total.max(min_bytes))
+}
+
+/// [`concat_resident`] for a row that already says how long the buffer is:
+/// the sources are copied on the device, back to back, in the order given.
+pub fn concat_resident_row(store: &ModelStore, ids: &[usize], bytes: usize, what: &str) -> Result<DeviceBuf, String> {
+    let total: usize = ids.iter().map(|&id| store.infos()[id].nbytes).sum();
+    if bytes < total {
+        return Err(format!("{what}: the row asks for {bytes} bytes, the sources are {total}"));
+    }
+    let buf = DeviceBuf::new(bytes).map_err(|e| format!("{what} alloc: cuda {e}"))?;
     let stream = Stream::new().map_err(|e| format!("{what} stream: cuda {e}"))?;
     let mut off = 0usize;
     for &id in ids {

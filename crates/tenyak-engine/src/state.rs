@@ -127,7 +127,8 @@ impl Layered {
         }
     }
 
-    fn base(&self) -> *mut c_void {
+    /// The buffer's base pointer: the dense allocation, or the reservation.
+    pub fn base(&self) -> *mut c_void {
         match &self.buf {
             Backing::Dense(b) => b.as_ptr(),
             Backing::Paged(p) => p.range.as_ptr(),
@@ -323,8 +324,8 @@ pub struct QsaState {
 /// KV-only attention banks.
 pub struct KvBank {
     /// `[layers, slots, max_len, kv_row]` in `kv_dtype`.
-    kv_k: Layered,
-    kv_v: Layered,
+    pub(crate) kv_k: Layered,
+    pub(crate) kv_v: Layered,
     /// bf16 `[layers, slots, max_groups, indexer_head_dim]` — pooled indexer keys (`None` for dense KV).
     pub idx_k: Option<Layered>,
     /// bf16 `[layers, slots, ratio, indexer_head_dim]` — incomplete group tail keys (`None` for dense KV).
@@ -336,7 +337,7 @@ pub struct KvBank {
     /// i32 `[layers, slots]` — completed groups so far (`None` for dense KV).
     idx_ngroups: Option<Layered>,
     /// i32 `[layers, slots]` — KV length per layer per slot.
-    kv_len: Layered,
+    pub(crate) kv_len: Layered,
 
     pub layers: usize,
     pub max_len: usize,
@@ -577,6 +578,44 @@ impl KvBank {
         };
         cur.finish().map_err(|e| e.to_string())?;
         Ok(bank)
+    }
+
+    /// Allocate the three rows of [`dense_rows`] from `cur`, in order: a
+    /// dense KV-only bank with no sparse indexer tables.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_dense_cursor(
+        cur: &mut BufCursor<'_>,
+        kv_per: usize,
+        n_layers: usize,
+        slots: usize,
+        max_len: usize,
+        kv_row: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<Self, String> {
+        let positional = if paged { BufBacking::Reserve } else { BufBacking::Device };
+        let mut next = |name: &'static str, backing: BufBacking, per: usize| -> Result<Layered, String> {
+            let row = cur.next_root(name, None, backing).map_err(|e| e.to_string())?;
+            Layered::from_row(row, n_layers, slots, per, name)
+        };
+        Ok(Self {
+            kv_k: next("kv_k", positional, kv_per)?,
+            kv_v: next("kv_v", positional, kv_per)?,
+            idx_k: None,
+            idx_tail: None,
+            idx_tail_pos: None,
+            idx_tail_len: None,
+            idx_ngroups: None,
+            kv_len: next("kv_len", BufBacking::Device, 4)?,
+            layers: n_layers,
+            max_len,
+            max_groups: 0,
+            kv_row,
+            group: 0,
+            ratio: 1,
+            paged,
+            kv_dtype,
+        })
     }
 
     pub fn has_idx(&self) -> bool {
