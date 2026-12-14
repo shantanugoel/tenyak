@@ -23,6 +23,9 @@ const STABLE: Expiry = Expiry::Stable;
 
 /// `var() != Ok("0")`: on unless the text is exactly `0`.
 const UNLESS_0: Rule = Rule::Ne(&["0"]);
+/// The same `v != "0"` read, for a switch that is **off** when unset
+/// (`map_or(false, ..)`): `0` is the default, anything else an override.
+const OFF_UNLESS_NONZERO: Rule = Rule::Default(&["0"]);
 /// `var() == "1"`: off unless the text is exactly `1`.
 const ONLY_1: Rule = Rule::Eq(&["1"]);
 
@@ -186,7 +189,7 @@ pub static KNOBS: &[Knob] = &[
     knob!("TENYAK_LOGITS_THREADS", Integer, "1", Rule::Int { default: 1 }, Threshold, Engine, EngineCore, V010,
         "threads widening the bf16 logits staging to f32",
         values = ">= 1", tracking = "#109"),
-    knob!("TENYAK_LOOKUP", Switch, "off", UNLESS_0, Config, Engine, EngineScheduler, V010,
+    knob!("TENYAK_LOOKUP", Switch, "off", OFF_UNLESS_NONZERO, Config, Engine, EngineScheduler, V010,
         "prompt lookup (#61): a per-request 4-gram index over the prompt and the output proposes up to `TENYAK_LOOKUP_K` tokens that the 16-row verify checks next to (or instead of) the drafter's. Exact: the request's own pick decides. Opt-in: +16% on a Rust edit, +7% on a Python edit, 0 to +1% on a file rewrite, −4% on a unified diff, ±0 on prose and code chat (see `docs/research/README.md`). Qwen4 only",
         values = "0 (off) or anything else (on)", experimental = true, tracking = "#61"),
     knob!("TENYAK_LOOKUP_K", Integer, "15", Rule::Int { default: 15 }, Threshold, Engine, EngineScheduler, V010,
@@ -195,7 +198,7 @@ pub static KNOBS: &[Knob] = &[
     knob!("TENYAK_LOOKUP_MIN", Integer, "6", Rule::Int { default: 6 }, Threshold, Engine, EngineScheduler, V010,
         "shortest match (tokens) that may propose; never below the 4-gram floor",
         values = ">= 4 (clamped)", tracking = "#109"),
-    knob!("TENYAK_LOOKUP_SKIP_DRAFT", Switch, "off", UNLESS_0, Delete, Engine, EngineScheduler, V010,
+    knob!("TENYAK_LOOKUP_SKIP_DRAFT", Switch, "off", OFF_UNLESS_NONZERO, Delete, Engine, EngineScheduler, V010,
         "skip the model drafter when a strong lookup match (≥ 16 tokens) has been right (acceptance estimate ≥ 0.9): one forward fewer, no fallback; +0.4% in the measurements, within noise",
         values = "0 (off) or anything else (on)", tracking = "#106"),
     knob!("TENYAK_LT_CACHE", Path, "automatic (`$XDG_CACHE_HOME/tenyak`, else `~/.cache/tenyak`)", Rule::Any, Numerics, Engine,

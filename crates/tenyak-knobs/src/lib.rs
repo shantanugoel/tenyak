@@ -273,6 +273,11 @@ pub enum Rule {
     EqCi(&'static [&'static str]),
     /// The reader turns it off for exactly these spellings; everything else is the default.
     Ne(&'static [&'static str]),
+    /// The reader reads exactly these spellings as the row's default, and
+    /// anything else as an override: a default-**off** switch read as
+    /// `v != "0"`, where `0` (like unset) is the default.  [`Rule::Ne`] is the
+    /// same read for a default-**on** switch, where `0` is the override.
+    Default(&'static [&'static str]),
     /// An integer with a fixed default; equal numbers are the default.
     Int { default: i64 },
     /// A float with a fixed default; equal numbers are the default.
@@ -561,6 +566,7 @@ fn is_default(knob: &Knob, raw: &[u8]) -> bool {
         Rule::Eq(lits) => !lits.contains(&text),
         Rule::EqCi(lits) => !lits.iter().any(|l| l.eq_ignore_ascii_case(text)),
         Rule::Ne(lits) => !lits.contains(&text),
+        Rule::Default(lits) => lits.contains(&text),
         Rule::Int { default } => text.parse::<i64>() == Ok(default),
         Rule::Float { default } => text.parse::<f64>() == Ok(default),
         Rule::Enum { same, .. } => same.contains(&text),

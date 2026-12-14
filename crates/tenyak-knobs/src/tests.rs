@@ -579,6 +579,17 @@ fn defaults_are_compared_by_the_read_rule() {
         let obs = classify(&pairs(&[(k, v)]));
         assert_eq!(names(&obs), [k], "{k}={v} should be an override");
     }
+    // a default-off switch read as `v != "0"`: `0` is the default, `1` an override
+    // that the banner and #93's provenance must both see
+    for k in ["TENYAK_LOOKUP", "TENYAK_LOOKUP_SKIP_DRAFT"] {
+        let off = classify(&pairs(&[(k, "0")]));
+        assert!(off.overrides.is_empty() && off.resolved().is_empty(), "{k}=0 is the default, got {off:?}");
+        assert_eq!(off.banner(), "[knobs] (defaults)");
+        let on = classify(&pairs(&[(k, "1")]));
+        assert_eq!(names(&on), [k], "{k}=1 must be an override");
+        assert_eq!(on.banner(), format!("[knobs] {k}=1"));
+        assert_eq!(on.resolved(), vec![(k, "1".to_string())], "{k}=1 must reach provenance");
+    }
 }
 
 #[test]
