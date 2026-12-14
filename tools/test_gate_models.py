@@ -433,6 +433,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(mod.DFLASH_MTP_ENV, {"TENYAK_DFLASH": "models/dflash2", "TENYAK_MTP": "1"})
         self.assertEqual(mod.DFLASH_FP8_ENV, {"TENYAK_DFLASH_FP8": "1"})
         self.assertEqual(mod.KV_DTYPES, ["fp8", "nvfp4"])
+        self.assertEqual(mod.INK_KV_DTYPES, ["fp8"])
         self.assertEqual(mod.HOLDER_GIB, {mod.MODEL: 68, mod.FP8_MODEL: 37})
         self.assertEqual(mod.HOLDER_TAG, {mod.MODEL: "bf16", mod.FP8_MODEL: "fp8"})
         self.assertEqual(mod.EXACT_HELD, {mod.MODEL: False, mod.FP8_MODEL: True})
@@ -440,21 +441,22 @@ class GateModelsTest(unittest.TestCase):
                                            "tools/oracle/tiny-model"])
         self.assertEqual(mod.TINY_INKLING, "tools/oracle/tiny-inkling2")
         # the preflight's fixtures and the builders' item counts are unchanged
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 9, 4, 9, 11, 7, 10, 14, 2])
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 11, 4, 11, 11, 7, 10, 14, 2])
         self.assertEqual(sorted(mod.NEEDS["fast"]), sorted([
             "tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer",
             "refdata/prompts/prompt-16k.txt", "tools/oracle/tiny-inkling2",
-            "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors"]))
+            "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors",
+            "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", "tools/oracle/goldens/tiny-inkling2-bf16-w4a4"]))
         g = mod.Gate.__new__(mod.Gate)
         g.dir = "<run>"
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
         # `hccheck small-coded quick` row to each sanitizer list; #92 added the knob registry's
         # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
-        # and ngramcheck
+        # and ngramcheck; #95 added tiny Inkling's 23 rows
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [9, 47, 3, 6])
-        self.assertEqual((len(mod.SANITIZE_MEMCHECK), len(mod.SANITIZE_RACECHECK)), (22, 12))
+                         [9, 70, 3, 6])
+        self.assertEqual((len(mod.SANITIZE_MEMCHECK), len(mod.SANITIZE_RACECHECK)), (26, 13))
         self.assertEqual(len(mod.MULTI_KEYS), 22)
 
     def test_pinned_models_presets_and_published_floors(self):
@@ -662,7 +664,7 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(cells["fast.tiny_forward"]["cells"]["inkling"], gm.NOT_RUN)
         self.assertIn("(shared by arch)", cells["fast.tiny_forward"]["label"])
         # a check no fixture runs yet is a visible gap, not a silent one
-        self.assertEqual(cells["fast.tiny_graph"]["cells"]["inkling"], gm.NOT_RUN)
+        self.assertEqual(cells["fast.tiny_graph"]["cells"]["qwen_bf16"], gm.NOT_RUN)
         # structural exclusions, with a reason
         self.assertEqual(cells["kv.nvfp4.nll"]["cells"]["inkling"], gm.NA)
         self.assertIn("nvfp4", cells["kv.nvfp4.nll"]["na"]["inkling"])
@@ -685,6 +687,48 @@ class GateModelsTest(unittest.TestCase):
         cells, _ = self.cells([("fast", "prefixcheck tiny Inkling faults", True, "faults: all 6 sections passed")])
         self.assertEqual(cells["fast.tiny_prefix_faults"]["cells"]["inkling"], gm.PASS)
         self.assertEqual(cells["fast.tiny_prefix_faults"]["cells"]["qwen_bf16"], gm.NOT_RUN)
+
+    def test_matrix_tiny_inkling(self):
+        """Tiny Inkling's rows (#95): every cell they fill is PASS, the Qwen cells of
+        the same rows are unchanged, and a missing row leaves a visible gap."""
+        ink = [("fast", n, True, "ok") for n in (
+            "forwardcheck tiny Inkling", "schedcheck tiny Inkling", "schedcheck tiny Inkling invariants",
+            "prefixcheck tiny Inkling", "prefixcheck tiny Inkling pooled KV",
+            "forkcheck tiny Inkling", "forkcheck tiny Inkling pooled KV", "kvpoolcheck tiny Inkling",
+            "graphcheck tiny Inkling", "graphcheck tiny Inkling, fp8 KV",
+            "rowinv tiny Inkling T=8", "rowinv tiny Inkling T=16", "rowinv tiny Inkling T=16, fp8 KV",
+            "detcheck tiny Inkling T=1", "detcheck tiny Inkling T=8", "detcheck tiny Inkling T=16",
+            "detcheck tiny Inkling T=20", "detcheck tiny Inkling T=400", "detcheck tiny Inkling T=400, fp8 KV",
+            "schedcheck tiny Inkling, fp8 KV", "prefixcheck tiny Inkling pooled, fp8 KV",
+            "forkcheck tiny Inkling, fp8 KV", "kvpoolcheck tiny Inkling, fp8 KV")]
+        ink += [("sanitize", n, True, "0 errors") for n in (
+            "memcheck forwardcheck tiny Inkling", "memcheck schedcheck tiny Inkling",
+            "memcheck forkcheck tiny Inkling", "memcheck prefixcheck tiny Inkling pooled, fp8 KV",
+            "racecheck forwardcheck tiny Inkling")]
+        cells, _ = self.cells(ink)
+        for rid in ("fast.tiny_forward", "fast.tiny_sched", "fast.tiny_prefix", "fast.tiny_fork",
+                    "fast.tiny_pool", "fast.tiny_graph", "fast.tiny_rowinv", "fast.tiny_detcheck",
+                    "fast.tiny_kv.fp8", "sanitize.memcheck_forward", "sanitize.memcheck_sched",
+                    "sanitize.memcheck_fork", "sanitize.memcheck_prefix.fp8", "sanitize.racecheck_forward"):
+            self.assertEqual(cells[rid]["cells"]["inkling"], gm.PASS, rid)
+        # the Qwen cells of the same rows are untouched by the Inkling evidence
+        for rid in ("fast.tiny_forward", "fast.tiny_sched", "fast.tiny_prefix", "fast.tiny_fork",
+                    "fast.tiny_pool", "fast.tiny_graph", "fast.tiny_rowinv", "fast.tiny_detcheck",
+                    "fast.tiny_kv.fp8"):
+            self.assertEqual(cells[rid]["cells"]["qwen_bf16"], gm.NOT_RUN, rid)
+        # one detcheck T missing leaves the whole row a gap rather than a pass
+        cells, _ = self.cells([c for c in ink if c[1] != "detcheck tiny Inkling T=20"])
+        self.assertEqual(cells["fast.tiny_detcheck"]["cells"]["inkling"], gm.NOT_RUN)
+        # nvfp4 is not a published KV format of Inkling
+        self.assertEqual(cells["fast.tiny_kv.nvfp4"]["cells"]["inkling"], gm.NA)
+        self.assertIn("nvfp4", cells["fast.tiny_kv.nvfp4"]["na"]["inkling"])
+        # the MTP rows are Qwen4's drafter only: NA for Inkling, still applicable for Qwen
+        for rid in ("fast.tiny_mtp", "sanitize.memcheck_mtp", "sanitize.racecheck_mtp"):
+            self.assertEqual(cells[rid]["cells"]["inkling"], gm.NA, rid)
+            self.assertIn("mtp is not a drafter", cells[rid]["na"]["inkling"], rid)
+            self.assertIsNone(cells[rid]["na"].get("qwen_bf16"), rid)
+            self.assertIsNone(cells[rid]["na"].get("qwen_fp8"), rid)
+        self.assertEqual(cells["fast.tiny_mtp"]["cells"]["qwen_bf16"], gm.NOT_RUN)  # nothing ran it
 
     def test_matrix_exact_and_reference_proof(self):
         """A re-seeded reference or an allowed drift proves nothing; a failure-only
@@ -987,7 +1031,7 @@ class GateModelsTest(unittest.TestCase):
                     if e[0] != "metric" and e[1] in ("fast", "cpu", "sanitize"):
                         self.assertIn((e[1], e[2]), produced, f"{r['id']} / {mid}: {e[1]} {e[2]}")
                         checked.add((e[1], e[2]))
-        self.assertGreater(len(checked), 50)  # not vacuous: 59 distinct labels today
+        self.assertGreater(len(checked), 80)  # not vacuous: 87 distinct labels today
 
     def test_measure_walks_the_perf_order(self):
         """perf measures the manifest's perf_order, the primary first, and skips an
