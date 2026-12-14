@@ -40,7 +40,7 @@ import gate_models as gm  # noqa: E402
 
 # The real-model stages' rows, in report order, and every step they request
 # (name, argv, env overrides, real, holder, timeout) with the run directory
-# normalised: frozen from `tools/gate` at cd7fe48, so a recipe that moves fails
+# normalised: frozen from `tools/gate` at c1846ce, so a recipe that moves fails
 # here instead of quietly changing what the gate measures.
 EXPECTED_ROWS = [
     ("correct", "forwardcheck"),
@@ -441,9 +441,11 @@ class GateModelsTest(unittest.TestCase):
             "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors"]))
         g = mod.Gate.__new__(mod.Gate)
         g.dir = "<run>"
+        # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
+        # `hccheck small-coded quick` row to each sanitizer list
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [8, 40, 3, 6])
-        self.assertEqual((len(mod.SANITIZE_MEMCHECK), len(mod.SANITIZE_RACECHECK)), (21, 11))
+                         [8, 42, 3, 6])
+        self.assertEqual((len(mod.SANITIZE_MEMCHECK), len(mod.SANITIZE_RACECHECK)), (22, 12))
         self.assertEqual(len(mod.MULTI_KEYS), 22)
 
     def test_pinned_models_presets_and_published_floors(self):
@@ -862,7 +864,7 @@ class GateModelsTest(unittest.TestCase):
 
     def test_real_model_recipes_are_unchanged(self):
         """The real-model stages' rows, order, argv, env overrides, holder and timeout
-        are exactly what main ran (frozen at cd7fe48), and every (stage, check) the
+        are exactly what main ran (frozen at c1846ce), and every (stage, check) the
         matrix expects is a row the gate really produces."""
         rows, calls, measured = self._replay(gate_module())
         self.assertEqual(rows, [tuple(r) for r in EXPECTED_ROWS])
