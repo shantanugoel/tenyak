@@ -912,7 +912,8 @@ fn synthetic_text_from(vocab: usize, image: Option<u64>, video: Option<u64>, eos
             // rejections means this seed has no usable id at all
             rejected += 1;
             if rejected >= span {
-                return Err(format!("every synthetic id of seed {seed} in 8..{vocab} is a special token"));
+                let hi = vocab - 1;
+                return Err(format!("every synthetic id of seed {seed} in 8..{hi} is a special token"));
             }
             continue;
         }
