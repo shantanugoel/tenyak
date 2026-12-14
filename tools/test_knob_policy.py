@@ -354,7 +354,7 @@ class KnobPolicyTest(unittest.TestCase):
 
     # ---- the namespace-aware env merge (#108) ------------------------------
     def test_merge_env_joins_namespace_entries(self):
-        mod = gate_module()
+        mod = gate_module(self.root())
         ns = "TENYAK_" + "CHECK"
         dbg = "TENYAK_" + "DEBUG"
         L3 = {ns: "max-layers=3"}
@@ -377,29 +377,28 @@ class KnobPolicyTest(unittest.TestCase):
         with self.assertRaises(ValueError) as x:
             mod.merge_env({dbg: "api_key=1"}, {dbg: "api_key=2"})
         self.assertNotIn("api_key", str(x.exception))
-        # a malformed duplicate inside one side is left alone, never echoed
+        # a malformed entry is never repaired: it must reach knobs::scan(), which refuses it
         self.assertEqual(mod.merge_env({ns: "max-layers=3,max-layers=4"}, {}), {ns: "max-layers=3,max-layers=4"})
+        self.assertEqual(mod.merge_env({dbg: "trace,,profile"}, {dbg: "load-trace"}), {dbg: "trace,,profile,load-trace"})
+        self.assertEqual(mod.merge_env({dbg: "trace,trace"}, {dbg: "load-trace"}), {dbg: "trace,trace,load-trace"})
+        self.assertEqual(mod.merge_env({dbg: "trace"}, {dbg: "load-trace,,"}), {dbg: "trace,load-trace,,"})
         # ordinary keys still merge as a dict
         self.assertEqual(mod.merge_env({"TENYAK_WARM": "1"}, {"TENYAK_WARM": "2", "PATH": "/bin"}),
                          {"TENYAK_WARM": "2", "PATH": "/bin"})
         # the gate's own constants and every tiny step's env merge without a conflict
         with contextlib.redirect_stdout(io.StringIO()):
             g = mod.Gate(self.args(stages=["unit"]))
-        self._runs.append(g.dir)
         g.tiny_items()
         for name, (cmd, env, pattern) in g.tiny_specs.items():
             mod.merge_env(g.env, env or {})
         mod.merge_env(mod.CPU_ENV, mod.DFLASH_ENV, mod.DFLASH_MTP_ENV, mod.DFLASH_FP8_ENV)
 
     def test_run_conflict_fails_the_step(self):
-        mod = gate_module()
+        mod = gate_module(self.root())
         ns = "TENYAK_" + "CHECK"
         os.environ[ns] = "max-layers=4"
         with contextlib.redirect_stdout(io.StringIO()):
             g = mod.Gate(self.args(stages=["unit"], allow_env=True))
-        self._runs.append(g.dir)
-        g.dir = os.path.join(self.base, "conflict")
-        os.makedirs(os.path.join(g.dir, "logs"), exist_ok=True)
         started = []
         real_popen = mod.subprocess.Popen
 
@@ -409,7 +408,7 @@ class KnobPolicyTest(unittest.TestCase):
 
         mod.subprocess.Popen = fake_popen
         try:
-            rc, out = g._run("a step", ["./target/release/opstest"], env={ns: "max-layers=3"})
+            rc, out = g._run("a step", ["python3", "-c", "pass"], env={ns: "max-layers=3"})
         finally:
             mod.subprocess.Popen = real_popen
         self.assertEqual(rc, 97)
@@ -419,11 +418,29 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertEqual(len(g.steps), 1)
         self.assertEqual(g.steps[0]["rc"], 97)
         self.assertIn("max-layers", g.steps[0]["env"][ns])
-        # a step that does not conflict still runs
-        with contextlib.redirect_stdout(io.StringIO()):
-            g.env.pop(ns)
-        rc, out = g._run("another step", ["./target/release/opstest"], env={ns: "max-layers=3"})
-        self.assertNotEqual(rc, 97)
+        # a step that does not conflict still runs (a CPU command: this suite never touches the GPU)
+        g.env.pop(ns)
+        rc, out = g._run("another step", ["python3", "-c", "print('ran')"], env={ns: "max-layers=3"})
+        self.assertEqual(rc, 0)
+        self.assertIn("ran", out)
+
+    def test_manifest_env_conflict_is_a_manifest_error(self):
+        mod = gate_module(self.root())
+        ns = "TENYAK_" + "CHECK"
+        catalog = json.loads(json.dumps(mod.CATALOG))
+        dflash = catalog["drafters"]["dflash"]
+        dflash["env"][ns] = "max-layers=3"
+        dflash["with_head"][ns] = "max-layers=4"
+        with self.assertRaises(mod.gate_models.ManifestError) as x:
+            mod._project(catalog)
+        text = str(x.exception)
+        self.assertIn("bench/models.toml", text)
+        self.assertIn("max-layers", text)
+        self.assertNotIn("=3", text)
+        self.assertNotIn("=4", text)
+        # and the same merge is fine when the two sides agree
+        dflash["with_head"][ns] = "max-layers=3"
+        self.assertEqual(mod._project(catalog)["DFLASH_MTP_ENV"][ns], "max-layers=3")
 
     def test_stray_namespace_is_refused(self):
         root = self.root(name="stray-ns")

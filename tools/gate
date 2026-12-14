@@ -198,25 +198,20 @@ def ns_join(var, a, b):
     twice with different values (`max-layers=3` vs `max-layers=4`, or bare vs valued: `reset-poison`
     vs `reset-poison=all`) raises ValueError naming the variable and the key, never a value.  Only
     `a` against `b` is compared, so a malformed duplicate inside one side is never echoed."""
-    def entries(text):
-        seen, out = set(), []
-        for e in (text or "").split(","):
-            if e and e not in seen:
-                seen.add(e)
-                out.append(e)
-        return out
-
-    left = entries(a)
-    keys = {e.split("=", 1)[0] for e in left}
+    # each non-empty side is kept verbatim: a malformed entry (an empty one, a duplicate key)
+    # must reach `knobs::scan()`, which refuses it, rather than be repaired here.  An empty
+    # string (an unset variable) contributes nothing, so there is no leading or trailing comma.
+    left = a.split(",") if a else []
+    right = b.split(",") if b else []
+    left_keys = {e.split("=", 1)[0] for e in left}
     out = list(left)
-    for e in entries(b):
-        key = e.split("=", 1)[0]
-        if key in keys:
-            if e not in left:  # the same key, another entry
-                shown = "a key" if SECRET_RE.search(key) else key
-                raise ValueError(f"{var}: {shown} is set by both the caller and the step, with different values")
+    for e in right:
+        if e in left:  # an identical entry is kept once
             continue
-        keys.add(key)
+        key = e.split("=", 1)[0]
+        if key in left_keys:  # the same key, another entry -- only `a` against `b`
+            shown = "a key" if SECRET_RE.search(key) else key
+            raise ValueError(f"{var}: {shown} is set twice with different values")
         out.append(e)
     return ",".join(out)
 
@@ -602,6 +597,12 @@ def _project(c):
          "the gate's Inkling KV rows run a 4-stream multibench")
     # a variant's own metrics never collide with the checkpoint it is a variant of
     prefixes = sorted((models[mid]["prefix"] for mid in order if models[mid]["prefix"]), key=len, reverse=True)
+    # the manifest's own two envs for DFlash2 join like every other env merge; a namespace key both
+    # name differently is a manifest error (exit 2, naming the file and the key), not a traceback
+    try:
+        dflash_mtp_env = merge_env(dflash["env"], dflash["with_head"])
+    except ValueError as x:
+        raise gate_models.ManifestError(f"{gate_models.MANIFEST}: drafters.dflash: {x}") from None
     return {
         "MODEL": models[primary]["path"],
         "FP8_MODEL": models[fp8_mid]["path"],
@@ -621,7 +622,7 @@ def _project(c):
         "MIXED_ENV": mixed_env,
         "PREFIXES": prefixes,
         "DFLASH_ENV": dict(dflash["env"]),
-        "DFLASH_MTP_ENV": merge_env(dflash["env"], dflash["with_head"]),
+        "DFLASH_MTP_ENV": dflash_mtp_env,
         "DFLASH_FP8_ENV": dict(dflash["fp8_drafter"]),
         "KV_DTYPES": [dt for dt in models[primary]["kv_dtypes"] if dt != "bf16"],
         "INK_KV": next(dt for dt in models[ink_mid]["kv_dtypes"] if dt != "bf16"),
