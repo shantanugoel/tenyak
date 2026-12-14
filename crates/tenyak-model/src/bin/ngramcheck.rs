@@ -1,7 +1,8 @@
 //! Verifies the host-side n-gram row hashing against the oracle's golden
 //! `ple.ngram_ids` dumps, both for a single-shot forward and for the
 //! incremental prefill + decode path (which exercises the context carry and
-//! the EOS window reset).
+//! the EOS window reset).  A missing golden file or tensor is a failure, never
+//! a skip.
 //!
 //! Run with:
 //!   ./target/release/ngramcheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
@@ -87,7 +88,9 @@ fn main() {
     for seq in [48usize, 300, 301] {
         let path = dump_dir.join(format!("forward_seq{seq}.safetensors"));
         if !path.exists() {
-            println!("skip forward_seq{seq} (missing)");
+            checks += 1;
+            failures += 1;
+            println!("forward_seq{seq}: MISSING {} (a required golden)", path.display());
             continue;
         }
         let d = Dump::open(&path).expect("dump");
@@ -144,21 +147,25 @@ fn main() {
             .into_iter()
             .map(|v| v as u64)
             .collect();
-        let mut got = Vec::new();
-        hasher.rows(&ctx, &prefill_ids, &mut got);
-        let want = d.i64s(&format!("prefill.ple.ngram_ids.layer{ple_layer}"));
+        // The oracle's decode dump carries the prefill's n-gram context, not its row
+        // ids (the three forward_seq dumps above cover multi-token prefill row ids).
+        let want_ctx = d.i64s("prefill.ple.ngram_context");
+        let got_ctx = hasher.next_context(&ctx, &prefill_ids);
         checks += 1;
-        match want {
-            Ok(w) if w.iter().map(|v| *v as u32).collect::<Vec<_>>() == got => {
-                println!("decode prefill: {} row ids match", got.len())
+        match want_ctx {
+            Ok(w) if w.iter().map(|v| *v as u64).collect::<Vec<_>>() == got_ctx => {
+                println!("decode prefill: ngram_context matches ({got_ctx:?})")
             }
-            Ok(_) => {
+            Ok(w) => {
                 failures += 1;
-                println!("decode prefill: MISMATCH")
+                println!("decode prefill: ngram_context MISMATCH got {got_ctx:?} want {w:?}")
             }
-            Err(e) => println!("decode prefill: {e}"),
+            Err(e) => {
+                failures += 1;
+                println!("decode prefill: {e}")
+            }
         }
-        ctx = hasher.next_context(&ctx, &prefill_ids);
+        ctx = got_ctx;
 
         // steps
         let mut step = 0usize;
@@ -190,7 +197,9 @@ fn main() {
         }
         println!("decode: checked {step} steps");
     } else {
-        println!("skip decode (missing)");
+        checks += 1;
+        failures += 1;
+        println!("decode: MISSING {} (a required golden)", path.display());
     }
 
     println!("\n{checks} checks, {failures} failed");
