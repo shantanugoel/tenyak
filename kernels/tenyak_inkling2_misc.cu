@@ -546,10 +546,6 @@ __global__ void k_swa_ring_commit(const bf16 *__restrict__ ws_k, const bf16 *__r
     }
 }
 
-// ============================================================================
-// 5. Hybrid Dense Attention (Decode & Prefill)
-// ============================================================================
-
 __global__ void k_add_bf16_to_f32(const bf16 *__restrict__ src, float *__restrict__ dst, size_t n) {
     pdl_trigger();
     pdl_wait_launder(src, dst);

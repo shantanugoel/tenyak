@@ -21,6 +21,10 @@ __device__ __forceinline__ uint32_t ty_pack2(float lo, float hi) {
     return *reinterpret_cast<uint32_t *>(&v);
 }
 
+// ============================================================================
+// 5. Hybrid Dense Attention (Decode & Prefill)
+// ============================================================================
+
 constexpr int ATTN_DEC_SPLIT_KV = 256;
 constexpr int ATTN_DEC_MAX_SPLITS_GQA = 128;  // workspace splits the grouped path may use
 

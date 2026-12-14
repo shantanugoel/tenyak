@@ -209,9 +209,9 @@ int ty_inkling_split_qrg_sink(const void *src, void *q, void *r, void *gate, voi
                               int q_dim, int r_dim, int nq, void *stream);
 int ty_inkling_split_kv(const void *src, void *k, void *v, int T, int kv_dim, void *stream);
 // kv_fmt is KvDtype::code (0 bf16, 1 fp8); kv_slot_bytes the byte stride between slots of the
-// global cache (read only when ring_cap == 0).  The launchers return -1 for an unknown kv_fmt,
-// fp8 with ring_cap > 0 / null cache pointers / hd % 32 != 0 / a 4-byte-misaligned stride or
-// pointer, and bf16 with an odd stride.
+// global cache (read only when ring_cap == 0).  ty_inkling_qkvr_prep, ty_inkling_attn_decode and
+// ty_inkling_attn_prefill return -1 for an unknown kv_fmt, fp8 with ring_cap > 0 / null cache
+// pointers / hd % 32 != 0 / a 4-byte-misaligned stride or pointer, and bf16 with an odd stride.
 int ty_inkling_qkvr_prep(void *q, void *k, void *v, void *r, const void *q_scale,
                          const void *rel_scale, void *kv_k, void *kv_v, const int *seq_ids,
                          const int *positions, int T, int nq, int nkv, int hd, int d_rel,
