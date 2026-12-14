@@ -278,6 +278,11 @@ def _project(c):
     multi_keys = {f"{models[mid]['prefix']}multi_{s}_{d}_tps": (models[mid]["prefix"], s, d)
                   for mid in order for s in models[mid]["sets"] for d in models[mid]["drafters"]}
     fp8_mid, ink_mid = owner("fp8"), owner("inkling")
+    # the two prompt sets the recipes index directly
+    need("2x" in models[primary]["sets"], f"models.{primary}.sets",
+         "the gate's KV rows run a 2-stream multibench of the primary checkpoint")
+    need("4x" in models[ink_mid]["sets"], f"models.{ink_mid}.sets",
+         "the gate's Inkling KV rows run a 4-stream multibench")
     # a variant's own metrics never collide with the checkpoint it is a variant of
     prefixes = sorted((models[mid]["prefix"] for mid in order if models[mid]["prefix"]), key=len, reverse=True)
     return {
@@ -305,7 +310,7 @@ def _project(c):
         "TINY_INKLING": ti["paths"]["default"],
         "GOLD": oi["imageproc"],
         "TINY_QWEN": tq, "TINY_INKLING_TABLE": ti, "ORACLES_QWEN": oq, "ORACLES_INKLING": oi,
-        "FIXTURES": fixtures, "OWNER": owner, "PRIMARY": primary,
+        "FIXTURES": fixtures,
     }
 
 
@@ -1619,7 +1624,7 @@ class Gate:
         m = re.search(rf"^pass {repeat or 2}: .*= ([0-9.]+) tok/s total", out, re.M)
         return rc, out, (float(m.group(1)) if m and rc == 0 else None)
 
-    def stage_exact(self, stage="exact", model=MODEL, prefix="", hold=MODEL if EXACT_HELD[MODEL] else None):
+    def stage_exact(self, stage="exact", model=MODEL, prefix="", hold=MODEL if EXACT_HELD.get(MODEL, False) else None):
         run = os.path.join(self.dir, f"{prefix}multi")
         _, sets, drafters = MODELS[prefix]
         # these multibench numbers are perf's: hold the host quiet while they are taken,
@@ -1828,7 +1833,7 @@ class Gate:
         self.expect("fp8", "storecheck", [f"{T}/storecheck", FP8_MODEL], r"storecheck: PASS",
                     detail_re=r"^(FP8 n-gram rows: .*|storecheck: PASS)$", real=True)
         # without a held `exact`, a holder would serve one nllcheck: not worth starting
-        held = FP8_MODEL if EXACT_HELD[FP8_MODEL] else None
+        held = FP8_MODEL if EXACT_HELD.get(FP8_MODEL, False) else None
         rc2, q, kq = self.nll_kld(FP8_MODEL, 2048, "fp8 2048", ["--cmp", ref, "--kld-cmp", kref], hold=held)
         if rc0 or rc1 or rc2 or not floor or not q:
             self.check("fp8", "NLL vs bf16", False, f"rc={rc0}/{rc1}/{rc2}")

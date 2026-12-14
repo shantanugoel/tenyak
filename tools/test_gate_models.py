@@ -823,6 +823,20 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual({r["id"] for r in gm.matrix_rows(self.catalog())}, {r["id"] for r in gm.matrix_rows(c)})
         self.assertNotIn("qwen_probe", gm.load_models(REAL_ROOT)["models"])
 
+    def test_projection_requires_the_sets_the_recipes_index(self):
+        """`kv_dtypes` runs a 2-stream multibench of the primary checkpoint and
+        `inkling_kv_fp8` a 4-stream one of Inkling: a manifest that drops either set is
+        refused by the projection, not by a KeyError mid-stage.  (The catalog is edited
+        after validation: dropping a set trips the kv_spec_set rule first.)"""
+        mod = gate_module()
+        for mid, drop in (("qwen_bf16", "2x"), ("inkling", "4x")):
+            with self.subTest(mid):
+                c = gm._validate(self.raw())
+                c["models"][mid]["sets"] = [s for s in c["models"][mid]["sets"] if s != drop]
+                with self.assertRaises(gm.ManifestError) as x:
+                    mod._project(c)
+                self.assertIn(f"models.{mid}.sets", str(x.exception))
+
     def test_measure_measures_a_non_optional_checkpoint(self):
         """Deviation 1 in `measure`: only an optional checkpoint is skipped for a stage
         this run does not have.  A checkpoint that is neither optional nor the primary
