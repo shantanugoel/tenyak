@@ -44,6 +44,13 @@ prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
 | `TENYAK_NVCC_JOBS` | parallel nvcc runs (default: one per core) |
 | `TENYAK_NVCC_CACHE` | cache directory (default `target/tenyak-nvcc-cache`, shared by every profile of that target dir; `rm -rf` it to clear, a full kernel set is ~12 MB: nvcc runs with `--compress-mode=size`, so the fatbins are ZSTD-compressed and a binary is ~13 MB, not ~73 MB — the default only compresses a cubin above ~8 MB, which none of the 8 skinny shards reaches) |
 
+`tenyak_inkling2*` in a `TENYAK_KERNEL_FILES` list covers all six Inkling units:
+the five `sm_121` families `tenyak_inkling2_attnres.cu`, `tenyak_inkling2_msggate.cu`,
+`tenyak_inkling2_attn.cu` (decode and prefill attention), `tenyak_inkling2_head.cu` and
+`tenyak_inkling2_misc.cu` (Q/K/V/R split and prep, short convolutions) plus the separate
+`sm_121a` unit `tenyak_inkling2_mma.cu`. The five share `tenyak_inkling2.cuh`; pin the
+prefix, since any one of them alone fails at link time.
+
 `tenyak_skinny.cu` is the dispatcher; the kernels live in `tenyak_skinny.cuh` and
 are compiled in 8 shards (`tenyak_skinny_s0..s7.cu`, M = i+1 and 16−i), so touching
 a skinny file does not rebuild one 35 s unit. The lossless coded-weight GEMM (`tenyak_skinny_coded.cuh`, #60)
