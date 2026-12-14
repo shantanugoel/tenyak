@@ -604,18 +604,24 @@ fn git_dirty() -> Option<bool> {
 /// Write `text` to `path` atomically: a sibling temp file created with `create_new`, synced,
 /// then renamed into place.  The temp name appends `.tmp.<pid>.<seq>` to the path's own
 /// `OsString` (`Path::with_extension` would replace `.json`), so parallel writers in one
-/// process cannot collide.  The temp file is removed on every error.
+/// process cannot collide.
+///
+/// The temp file is removed only when *this* call created it: a `create_new` that fails
+/// because something already sits at the temp name leaves that file alone.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(format!(".tmp.{}.{}", std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
-    let written = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
-    })();
+    // `create_new` first, and outside the cleanup below: a pre-existing file at the temp name
+    // is not ours to remove
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    let written = written.and_then(|()| std::fs::rename(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -745,7 +751,8 @@ mod tests {
     #[test]
     fn atomic_write_keeps_the_old_file_when_the_temp_name_is_taken() {
         // root ignores directory permissions, so take every temp name this process can pick
-        // next instead: `create_new` then fails and the older file must survive untouched
+        // next instead: `create_new` then fails, and neither the older file nor the file that
+        // already sat at the temp name (not ours) may be touched
         let dir = scratch("kept");
         let path = dir.join("run.json");
         std::fs::write(&path, "older").expect("older");
@@ -755,13 +762,15 @@ mod tests {
             let mut name = path.as_os_str().to_os_string();
             name.push(format!(".tmp.{}.{seq}", std::process::id()));
             let p = PathBuf::from(name);
-            std::fs::create_dir(&p).expect("block");
+            std::fs::write(&p, "not ours").expect("block");
             blocked.push(p);
         }
         let e = write_atomic(&path, "newer").unwrap_err();
         assert!(e.contains("run.json"), "{e}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "older");
-        assert!(entries(&dir).iter().all(|n| !n.starts_with("run.json.tmp.") || blocked.iter().any(|b| b.file_name().unwrap() == OsStr::new(n))));
+        for p in &blocked {
+            assert_eq!(std::fs::read_to_string(p).unwrap(), "not ours", "{} must survive", p.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1050,31 +1059,31 @@ mod tests {
     #[test]
     fn build_stamp_matches_the_checkout() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args(["rev-parse", "--verify", "HEAD"])
-            .output();
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args([
-                "--no-optional-locks",
-                "status",
-                "--porcelain",
-                "--untracked-files=no",
-                "--",
-                "crates",
-                "kernels",
-                "Cargo.toml",
-                "Cargo.lock",
-            ])
-            .output();
-        let toplevel = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args(["rev-parse", "--show-toplevel"])
-            .output();
+        // the same three variables `build.rs` drops, so an inherited override cannot make the
+        // test answer for another checkout
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .output()
+        };
+        let out = git(&["rev-parse", "--verify", "HEAD"]);
+        let status = git(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            "crates",
+            "kernels",
+            "Cargo.toml",
+            "Cargo.lock",
+        ]);
+        let toplevel = git(&["rev-parse", "--show-toplevel"]);
         let usable = matches!((&toplevel, &out, &status), (Ok(t), Ok(o), Ok(s))
             if t.status.success()
                 && std::fs::canonicalize(String::from_utf8_lossy(&t.stdout).trim()).ok()
