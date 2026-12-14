@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "tool": "nllcheck",
+  "started_unix_s": 1797265388,
+  "provenance": {
+    "kernel_id": null,
+    "numerics_epoch": null,
+    "lt_table_hash": null,
+    "git_sha": "d43e64edcc0f4d4707c80391d89f36f1a30ffc66",
+    "dirty": false,
+    "model_fingerprint": "2a18a90ec5e64083f21144bef763d76322156d5f6f3f9bca89f5bb0141147da0",
+    "knobs": {},
+    "coded": {
+      "phase": "ready",
+      "matrices": 279,
+      "ready_s": 1.083279503
+    },
+    "mem_available_start_gib": 114.73570251464844,
+    "mem_available_min_gib": 36.761940002441406,
+    "gpu_clock_mhz": 2093,
+    "mem_clock_mhz": null,
+    "cublaslt_version": 130101,
+    "kv_dtype": "bf16",
+    "holder_mapped": false
+  },
+  "metrics": {
+    "positions": 2048,
+    "chunk": 256,
+    "decode": 32,
+    "mean_nll": 2.0369232081310447,
+    "ppl": 7.666983159869215,
+    "kld_k": 256,
+    "kld_stride": 8,
+    "kld_tail_stride": 8,
+    "kld_reference": {
+      "positions": 256,
+      "mean_captured_mass": 0.9884148139341807
+    },
+    "kld": {
+      "positions": 256,
+      "mean": 0.03494007568702433,
+      "p99": 0.6165956588527329,
+      "mean_captured_mass": 0.9891286009220028
+    },
+    "tail_kld": {
+      "positions": 4,
+      "mean": 0.02777627510445463,
+      "p99": 0.04895289639826222,
+      "mean_captured_mass": 0.9909100475031049
+    },
+    "comparison": {
+      "agree": 1878,
+      "compared": 2048,
+      "mean_nll": 2.0369232081310447,
+      "ref_mean_nll": 2.0369845617031217,
+      "mean_dnll": -0.00006135357207703862,
+      "mean_abs_dnll": 0.16280422687809168,
+      "max_abs_dnll": 3.3558695980119495
+    },
+    "tail_comparison": {
+      "agree": 30,
+      "compared": 32,
+      "mean_dnll": 0.037264086758447,
+      "mean_abs_dnll": 0.15116845033194223
+    }
+  }
+}

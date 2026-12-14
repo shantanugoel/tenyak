@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "tool": "ctxbench",
+  "started_unix_s": 1797265260,
+  "provenance": {
+    "kernel_id": null,
+    "numerics_epoch": null,
+    "lt_table_hash": null,
+    "git_sha": "d43e64edcc0f4d4707c80391d89f36f1a30ffc66",
+    "dirty": false,
+    "model_fingerprint": "2a18a90ec5e64083f21144bef763d76322156d5f6f3f9bca89f5bb0141147da0",
+    "knobs": {},
+    "coded": {
+      "phase": "ready",
+      "matrices": 279,
+      "ready_s": 0.508134049
+    },
+    "mem_available_start_gib": 115.71132278442383,
+    "mem_available_min_gib": 37.289608001708984,
+    "gpu_clock_mhz": 2093,
+    "mem_clock_mhz": null,
+    "cublaslt_version": 130101,
+    "kv_dtype": "bf16",
+    "holder_mapped": false
+  },
+  "metrics": {
+    "slots": 1,
+    "len": 8192,
+    "chunk": 2048,
+    "decode": 256,
+    "repeat": 2,
+    "warm_first": false,
+    "wait_resident": true,
+    "load_s": 1.004960758,
+    "state_gib": 0.24290280416607857,
+    "workspace_gib": 0.41162586584687233,
+    "warm_first_s": null,
+    "warm_first_resident_gib": null,
+    "resident_s": 31.415677442,
+    "resident_gib": 67.69374608248472,
+    "passes": [
+      {
+        "pass": 1,
+        "steady": false,
+        "barrier_s": null,
+        "chunks": [
+          {
+            "done": 2048,
+            "n": 2048,
+            "ms": 7509.396673,
+            "tps": 272.7249723487872
+          },
+          {
+            "done": 4096,
+            "n": 2048,
+            "ms": 1512.438903,
+            "tps": 1354.1042854277862
+          },
+          {
+            "done": 6144,
+            "n": 2048,
+            "ms": 730.5530289999999,
+            "tps": 2803.3557027384527
+          },
+          {
+            "done": 8192,
+            "n": 2048,
+            "ms": 618.031162,
+            "tps": 3313.748765309022
+          }
+        ],
+        "prefill_s": 10.413545981,
+        "prefill_tps": 786.6676744834742,
+        "prefill_ms_per_token": 1.2711848121337892,
+        "first_chunk_ms": 7509.396673,
+        "last_chunk_ms": 618.031162,
+        "chunk_growth": 0.08230104080426702,
+        "coded_wait_s": 1.979366703,
+        "coded_matrices": 279,
+        "coded_ready_s": 0.508134049,
+        "decode_s": 7.725956645,
+        "decode_ms_per_step": 30.17951814453125,
+        "decode_tps": 33.13505521231151,
+        "decode_ms_per_token": 30.17951814453125,
+        "state": {
+          "prefill": {
+            "resident": false,
+            "warming": true,
+            "resident_gib": 2.138150602579117,
+            "coded": "pending",
+            "coded_matrices": 0,
+            "coded_ready_s": null,
+            "graphs": 0
+          },
+          "decode": {
+            "resident": true,
+            "warming": false,
+            "resident_gib": 67.69374608248472,
+            "coded": "ready",
+            "coded_matrices": 279,
+            "coded_ready_s": 0.508134049,
+            "graphs": 0
+          },
+          "after": {
+            "resident": true,
+            "warming": false,
+            "resident_gib": 67.69374608248472,
+            "coded": "ready",
+            "coded_matrices": 279,
+            "coded_ready_s": 0.508134049,
+            "graphs": 1
+          }
+        },
+        "graphs": {
+          "hits": 254,
+          "captures": 1,
+          "capture_failures": 0,
+          "misses_eager": 1,
+          "eager_steps_ungraphable": 4,
+          "flushes": 0,
+          "evicted_entries": 0,
+          "invalidated_entries": 0,
+          "steps": 260,
+          "consistent": true
+        },
+        "promotion": {
+          "tensors": 1338,
+          "malloc_s": 122.492848892,
+          "copy_s": 48.451813829,
+          "drop_s": 0.285221108,
+          "total_s": 171.229883829,
+          "gib": 67.69374608248472,
+          "gb_per_s": 0.42449136077548255
+        },
+        "profile": null
+      },
+      {
+        "pass": 2,
+        "steady": true,
+        "barrier_s": 6.72e-7,
+        "chunks": [
+          {
+            "done": 2048,
+            "n": 2048,
+            "ms": 528.805606,
+            "tps": 3872.8787606688115
+          },
+          {
+            "done": 4096,
+            "n": 2048,
+            "ms": 532.505468,
+            "tps": 3845.9698971579387
+          },
+          {
+            "done": 6144,
+            "n": 2048,
+            "ms": 503.31786199999993,
+            "tps": 4068.999244060208
+          },
+          {
+            "done": 8192,
+            "n": 2048,
+            "ms": 503.540392,
+            "tps": 4067.2010280359
+          }
+        ],
+        "prefill_s": 2.125562009,
+        "prefill_tps": 3854.0395271056054,
+        "prefill_ms_per_token": 0.2594680186767578,
+        "first_chunk_ms": 528.805606,
+        "last_chunk_ms": 503.540392,
+        "chunk_growth": 0.9522221139236561,
+        "coded_wait_s": 5.76e-7,
+        "coded_matrices": 279,
+        "coded_ready_s": 0.508134049,
+        "decode_s": 8.151234129,
+        "decode_ms_per_step": 31.84075831640625,
+        "decode_tps": 31.406287188981317,
+        "decode_ms_per_token": 31.84075831640625,
+        "state": {
+          "prefill": {
+            "resident": true,
+            "warming": false,
+            "resident_gib": 67.69374608248472,
+            "coded": "ready",
+            "coded_matrices": 279,
+            "coded_ready_s": 0.508134049,
+            "graphs": 1
+          },
+          "decode": {
+            "resident": true,
+            "warming": false,
+            "resident_gib": 67.69374608248472,
+            "coded": "ready",
+            "coded_matrices": 279,
+            "coded_ready_s": 0.508134049,
+            "graphs": 1
+          },
+          "after": {
+            "resident": true,
+            "warming": false,
+            "resident_gib": 67.69374608248472,
+            "coded": "ready",
+            "coded_matrices": 279,
+            "coded_ready_s": 0.508134049,
+            "graphs": 1
+          }
+        },
+        "graphs": {
+          "hits": 256,
+          "captures": 0,
+          "capture_failures": 0,
+          "misses_eager": 0,
+          "eager_steps_ungraphable": 4,
+          "flushes": 0,
+          "evicted_entries": 0,
+          "invalidated_entries": 0,
+          "steps": 260,
+          "consistent": true
+        },
+        "promotion": {
+          "tensors": 1338,
+          "malloc_s": 122.492848892,
+          "copy_s": 48.451813829,
+          "drop_s": 0.285221108,
+          "total_s": 171.229883829,
+          "gib": 67.69374608248472,
+          "gb_per_s": 0.42449136077548255
+        },
+        "profile": null
+      }
+    ]
+  }
+}

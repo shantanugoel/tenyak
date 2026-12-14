@@ -1,0 +1,6 @@
+2048 positions, chunk 256, kv bf16: mean NLL 2.036923 (ppl 7.6670)
+kld reference: 256 positions (stride 8), top-256, mean captured mass 0.988415
+kld: 256 positions, mean 3.4940e-2, p99 6.1660e-1  (over the reference's top-256; mean captured mass 0.989129)
+decoded tail kld: 4 positions, mean 2.7776e-2, p99 4.8953e-2  (over the reference's top-256; mean captured mass 0.990910)
+vs ref: argmax agree 1878/2048, mean NLL 2.036923 vs 2.036985 (-6.14e-5), mean |dNLL| 1.628e-1, max 3.356e0
+decoded tail: argmax agree 30/32, mean dNLL +3.73e-2, mean |dNLL| 1.512e-1
