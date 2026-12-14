@@ -168,6 +168,24 @@ fn emit_rtok(
     }
 }
 
+/// The role tag, then one text content block: `CONTENT_TEXT`, the text itself
+/// and `END_MESSAGE`, all under the same `{role_prefix}/content` tag.
+fn emit_text_content(
+    segs: &mut Vec<Segment>,
+    emitted_role_tag: &mut bool,
+    role_tok: &str,
+    header_name: Option<&str>,
+    role_prefix: &str,
+    trainable: bool,
+    text: &str,
+) {
+    emit_rtok(segs, emitted_role_tag, role_tok, header_name, role_prefix, trainable);
+    let tag = format!("{role_prefix}/content");
+    sp(segs, CONTENT_TEXT, &tag, trainable);
+    dt(segs, text, &tag, trainable);
+    sp(segs, END_MESSAGE, &tag, trainable);
+}
+
 fn parse_tool_call_args(arguments: Option<&Value>) -> Result<Map<String, Value>> {
     let Some(args) = arguments else {
         return Ok(Map::new());
@@ -251,52 +269,28 @@ pub(crate) fn encode(messages: &[Message], opts: &ChatOptions) -> Result<Vec<Seg
             Some(Value::String(s))
                 if !s.is_empty() || !(m.role == "assistant" && (has_tool_calls || has_reasoning)) =>
             {
-                emit_rtok(
+                emit_text_content(
                     &mut segs,
                     &mut emitted_role_tag,
                     role_tok,
                     header_name.as_deref(),
                     role_prefix,
                     trainable,
-                );
-                sp(
-                    &mut segs,
-                    CONTENT_TEXT,
-                    &format!("{role_prefix}/content"),
-                    trainable,
-                );
-                dt(&mut segs, s, &format!("{role_prefix}/content"), trainable);
-                sp(
-                    &mut segs,
-                    END_MESSAGE,
-                    &format!("{role_prefix}/content"),
-                    trainable,
+                    s,
                 );
             }
             Some(Value::Array(parts)) if !parts.is_empty() => {
                 for part in parts {
                     match part {
                         Value::String(s) => {
-                            emit_rtok(
+                            emit_text_content(
                                 &mut segs,
                                 &mut emitted_role_tag,
                                 role_tok,
                                 header_name.as_deref(),
                                 role_prefix,
                                 trainable,
-                            );
-                            sp(
-                                &mut segs,
-                                CONTENT_TEXT,
-                                &format!("{role_prefix}/content"),
-                                trainable,
-                            );
-                            dt(&mut segs, s, &format!("{role_prefix}/content"), trainable);
-                            sp(
-                                &mut segs,
-                                END_MESSAGE,
-                                &format!("{role_prefix}/content"),
-                                trainable,
+                                s,
                             );
                         }
                         Value::Object(obj) => {
@@ -307,31 +301,14 @@ pub(crate) fn encode(messages: &[Message], opts: &ChatOptions) -> Result<Vec<Seg
                                         .get("text")
                                         .and_then(Value::as_str)
                                         .unwrap_or_default();
-                                    emit_rtok(
+                                    emit_text_content(
                                         &mut segs,
                                         &mut emitted_role_tag,
                                         role_tok,
                                         header_name.as_deref(),
                                         role_prefix,
                                         trainable,
-                                    );
-                                    sp(
-                                        &mut segs,
-                                        CONTENT_TEXT,
-                                        &format!("{role_prefix}/content"),
-                                        trainable,
-                                    );
-                                    dt(
-                                        &mut segs,
                                         text,
-                                        &format!("{role_prefix}/content"),
-                                        trainable,
-                                    );
-                                    sp(
-                                        &mut segs,
-                                        END_MESSAGE,
-                                        &format!("{role_prefix}/content"),
-                                        trainable,
                                     );
                                 }
                                 Some("image") | Some("input_image") | Some("image_url") => {
