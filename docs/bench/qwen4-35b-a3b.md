@@ -267,7 +267,7 @@ TENYAK_DFLASH=models/dflash2 tools/gpu --exclusive ./target/release/tenyak-serve
 | BF16 | fp8 | 640k (655,360) | 103.9 / 17.7 | **9.19** | **recommended max**; 541k-token prompt, 360 s |
 | BF16 | fp8 | 704k | 106.7 / 15.0 | 6.66 | absolute max, not recommended; 592k-token prompt, 427 s |
 | BF16 | fp8 | 768k | 109.5 / 12.2 | 5.88 | aborted by the watchdog while the weights warmed |
-| BF16 | fp8 | 1M | 117.8 / 3.9 | n/a | refused at start-up: the prefix-cache guard wanted 61.1 GiB with 60 GiB of weights still loading, and `MemAvailable` was 57.9 GiB; the coded weights turn themselves off |
+| BF16 | fp8 | 1M | 117.8 / 3.9 | n/a | refused at start-up, before anything is allocated: it needs 116.7 GiB (+4.0 GiB margin) and `MemAvailable` was 115.7 GiB |
 
 Every passing run: four short chats correct, the long answer sensible (a one-sentence summary of the corpus), the
 three streaming slots kept decoding through the long prefill, a short chat correct afterwards, `oom_kill` unchanged.
@@ -276,9 +276,12 @@ three streaming slots kept decoding through the long prefill, a short chat corre
 run that the watchdog stopped while the weights were still warming): 18.3 planned against 9.73, 13.1 against 5.08, 17.7
 against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailable` takes.
 
-**Never run `memplan` next to a server on Qwen4.** For Qwen4 it still builds the state it plans (unlike Inkling's
-arithmetic plan): `memplan models/qwen4-35b-a3b-fp8 --slots 4 --len 720896` took `MemAvailable` from 117.6 to 56 GiB. Started
-next to a 704k server it sent the box into the kernel OOM killer (the first 704k attempt).
+`memplan` plans Qwen4 arithmetically and touches no GPU (no allocation, no CUDA context, no `tenyak-hold` import), so it is
+safe next to a server or a holder. `tenyak-serve` (`Engine`) checks the same plan before it allocates anything or starts
+promoting weights, and refuses a configuration that does not fit: the state, the workspaces, the drafter (the MTP head's rows or
+DFlash2), the `--kv-cache-gb` budget (or all slots at `--max-len`, when that is smaller), the weights still to load and the coded
+copy (counted only when it fits) must leave the 4 GiB margin of `MemAvailable`. Details and `TENYAK_SKIP_MEMGUARD=1`:
+[Inkling's memory section](inkling-2-mini.md#memory).
 
 ## Serving: prefix cache, store, fork
 

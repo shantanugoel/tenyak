@@ -17,13 +17,24 @@ pub const MARGIN: u64 = 4 << 30;
 /// The margin for an allocation made after the engine is up.
 pub const LATE_MARGIN: u64 = 512 << 20;
 
-/// `MemAvailable` from `/proc/meminfo`, in bytes.  `None` where it is absent.
-pub fn mem_available() -> Option<u64> {
+fn meminfo(key: &str) -> Option<u64> {
     let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
     txt.lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .find_map(|l| l.strip_prefix(key))
         .and_then(|r| r.split_whitespace().next()?.parse::<u64>().ok())
         .map(|kb| kb * 1024)
+}
+
+/// `MemAvailable` from `/proc/meminfo`, in bytes.  `None` where it is absent.
+pub fn mem_available() -> Option<u64> {
+    meminfo("MemAvailable:")
+}
+
+/// `MemTotal` from `/proc/meminfo`, in bytes.  `None` where it is absent.  On
+/// this box the GPU and the host share one pool, so it is what the device
+/// reports as its total memory, up to rounding to a whole MiB.
+pub fn mem_total() -> Option<u64> {
+    meminfo("MemTotal:")
 }
 
 pub fn gib(b: u64) -> f64 {
@@ -41,10 +52,21 @@ pub fn check_fits(need: u64, what: &str) -> Result<(), String> {
 /// is up (the prefix cache) has the CUDA context and the engine's own
 /// buffers behind it already, so it needs far less than [`MARGIN`].
 pub fn check_fits_margin(need: u64, margin: u64, what: &str) -> Result<(), String> {
-    if std::env::var("TENYAK_SKIP_MEMGUARD").is_ok_and(|v| v == "1") {
+    check_fits_avail(need, margin, mem_available(), skip_requested(), what)
+}
+
+/// `TENYAK_SKIP_MEMGUARD=1`.
+pub fn skip_requested() -> bool {
+    std::env::var("TENYAK_SKIP_MEMGUARD").is_ok_and(|v| v == "1")
+}
+
+/// The comparison [`check_fits_margin`] makes, with `MemAvailable` (`None`:
+/// unknown, passes) and whether the check is skipped passed in.
+pub fn check_fits_avail(need: u64, margin: u64, avail: Option<u64>, skip: bool, what: &str) -> Result<(), String> {
+    if skip {
         return Ok(());
     }
-    let Some(avail) = mem_available() else { return Ok(()) };
+    let Some(avail) = avail else { return Ok(()) };
     if need.saturating_add(margin) > avail {
         return Err(format!(
             "{what} does not fit: it needs {:.1} GiB (+{:.1} GiB margin) and MemAvailable is {:.1} GiB; \
@@ -55,4 +77,24 @@ pub fn check_fits_margin(need: u64, margin: u64, what: &str) -> Result<(), Strin
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary() {
+        let (need, margin) = (50u64 << 30, MARGIN);
+        // exactly the need plus the margin fits; one byte less does not
+        assert!(check_fits_avail(need, margin, Some(need + margin), false, "x").is_ok());
+        let e = check_fits_avail(need, margin, Some(need + margin - 1), false, "x").unwrap_err();
+        assert!(e.contains("x does not fit: it needs 50.0 GiB (+4.0 GiB margin)"), "{e}");
+        // no `/proc/meminfo`: nothing to compare against
+        assert!(check_fits_avail(need, margin, None, false, "x").is_ok());
+        // `TENYAK_SKIP_MEMGUARD=1` (`skip`): the refusal passes, whatever is available
+        assert!(check_fits_avail(need, margin, Some(0), true, "x").is_ok());
+        // no overflow
+        assert!(check_fits_avail(u64::MAX, margin, Some(u64::MAX - 1), false, "x").is_err());
+    }
 }

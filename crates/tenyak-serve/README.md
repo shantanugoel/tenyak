@@ -658,7 +658,12 @@ dense (`docs/bench/qwen4-35b-a3b.md`).  What changes:
   A request that cannot grow even alone ends with `length`;
 * `max_len` is rounded up to a multiple of 2048;
 * the prefix-cache snapshot pool is still `--prefix-checkpoints` × `--slots`
-  × 61.6 MiB, outside the budget: lower it with many slots.
+  × 61.6 MiB, outside the budget: lower it with many slots;
+* the budget must fit beside the weights at start-up: it is counted in full,
+  or as all slots at `--max-len` when that is smaller, even though pages are
+  mapped on demand (idle slots keep their cached prefixes until the room is
+  needed, so a busy server fills it).  A budget that does not fit is refused,
+  not over-committed.
 
 The startup log prints the budget and how many full-length sequences it
 would hold; `/health`'s `kv_cache` and the metrics below show it in use.

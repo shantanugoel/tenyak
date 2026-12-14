@@ -21,6 +21,7 @@ pub mod imageproc;
 pub mod imageproc_inkling2;
 pub mod kvpool;
 pub mod memguard;
+pub mod memplan;
 pub mod videoproc;
 pub mod jpeg;
 pub mod profile;
@@ -55,3 +56,6 @@ pub fn mtp_head_wanted() -> bool {
         _ => std::env::var("TENYAK_DFLASH").is_err(),
     }
 }
+
+#[cfg(test)]
+pub(crate) mod testcfg;
