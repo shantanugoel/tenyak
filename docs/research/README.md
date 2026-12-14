@@ -154,6 +154,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | idea | outcome | pointer |
 |---|---|---|
 | Cache the token ids of chat segments | **adopted**: encoding a 64k-token history 20 ms → 0.75 ms on the next turn | #67 |
+| Gate the latency a decoding agent feels while a 64k prompt is prefilled beside it | **adopted** (`multibench --mixed`, #105): three agent turns decode while an uncached 64k prompt arrives; per preset the agents' overlap ITL p99 526 / 390 / 602 ms (BF16 / FP8 / Inkling) against 158 / 122 / 127 ms alone, and the pasted prompt's TTFT 36.5 / 27.2 / 35.9 s. The agents' tokens equal the agents-only run, so the row cannot hide a correctness change. Feeds the latency-aware prefill/decode mix and async NVMe restore items | #105 |
 
 ## Corrections to earlier claims
 

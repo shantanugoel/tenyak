@@ -20,6 +20,7 @@
 | prefill at 8k / 64k | 5,519 / 5,227 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 8k / 32k / 64k | 0.21 / 0.23 / 0.21 s | 0.30 / 0.34 / 0.30 s | 0.30 / 0.35 / 0.47 s |
 | same turn, cold | 1.7 / 6.5 / 13.3 s | 1.6 / 6.6 / 13.4 s | 3.6 / 14.0 / 29.6 s |
+| agents' p99 inter-token latency while a 64k prompt is prefilled beside them / that prompt's TTFT | 390 ms / 27.2 s | 526 ms / 36.5 s | 602 ms / 35.9 s |
 
 Updated 2026-12-12 from the full gate run that re-recorded `bench/baseline.json`
 (`20261212-221803`, `96bff14`) and the #66 re-measure (`ctxbench --chunk 16384`, FP8 and BF16 8k/128k).
@@ -247,6 +248,20 @@ Measured (`tmp/plan75/105/impl-notes.md` has the full table): `S(1) = 5.81%`
 At `m = 2` the overlap mean's worst preset spread is 0.67% against p95's 1.63%,
 so the **mean** is the second gated key. Overlap p50 is not gated: its spread
 stays at 8.0% even with three passes pooled, because it sits on the 50/50 cliff.
+
+First numbers (the 3-pass pool, median of the 4 runs; ms unless noted):
+
+| preset | overlap p50 | p95 | p99 | mean | alone p50 | alone p99 | long TTFT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4 BF16 | 125.5 | 502.9 | 526.3 | 284.1 | 124.3 | 157.6 | 36 477 |
+| Qwen4 FP8 | 86.0 | 381.1 | 389.5 | 210.6 | 85.0 | 122.0 | 27 242 |
+| Inkling | 125.4 | 577.9 | 601.5 | 297.2 | 75.4 | 126.8 | 35 944 |
+
+The overlap distribution is bimodal, as expected: about half the intervals are
+decode steps (~85–125 ms) and half carry a 1024-row prefill chunk (~400–600 ms).
+Inkling's agent turns are short (512 / 48 / 43 tokens), so all three finish
+before the long prompt's first token; the row reports a `note:` for that and the
+overlap window still covers every interval they emit during the prefill.
 
 ### Hard checks
 
