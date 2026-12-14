@@ -280,6 +280,39 @@ refdata/venv-oracle/bin/python tools/oracle/dspark_ref.py \
 # commit only dspark_ref.safetensors; delete the dspark_ref.json beside it (local absolute paths)
 ```
 
+### The tiny Inkling forward goldens
+
+`tools/oracle/goldens/tiny-inkling2-fp32-w4a4/` and
+`tools/oracle/goldens/tiny-inkling2-bf16-w4a4/` are the two references
+`forwardcheck` reads on the tiny Inkling-2 checkpoint (`bench/models.toml`
+`[tiny.inkling].goldens`): the fp32 one is the reference, the bf16 one its
+empirical floor.  Each directory holds only `forward.safetensors` and
+`manifest.json` (the `model_dir` / `out_dir` in the manifest are rewritten to
+repo-relative paths; the dumper writes them absolute), and the `.bin` files and
+`forward.json` it also writes are duplicates that are not committed.
+
+```bash
+for m in fp32-w4a4 bf16-w4a4; do
+  refdata/venv-oracle/bin/python -m tools.oracle.inkling2_dump \
+      --model tools/oracle/tiny-inkling2 --mode $m --device cpu --seq-len 48 \
+      --out tools/oracle/goldens/tiny-inkling2-$m
+done
+```
+
+The run is CPU-only in the oracle venv and deterministic (a re-run gives a
+byte-identical `forward.safetensors`), but another torch build will not match bit
+for bit: back the files up rather than rebuild them.
+
+How much the row proves: a random model amplifies tiny differences through the
+NVFP4 activation fake-quant, so the floor-derived bounds exceed `max|ref|` from
+`v1.moe_out` onwards.  The row is strict for `embed_out`, all of `v0` (router
+indices must match exactly) and `v1` attention; past that it is a smoke test --
+every capture lines up with a golden and is finite.  The two oracles agree on
+the argmax in only 14 of the 48 rows, so on the last row `forwardcheck` grounds
+the engine's greedy flip in the oracles' own disagreement there (its shortfall
+must be inside twice their spread on that row); on the real checkpoint, where
+the oracles are expected to agree, the rule is the plain one.
+
 ---
 
 ## 3. Real-checkpoint mode
