@@ -9,6 +9,7 @@
     tools/gate --update-baseline   # record this build's numbers as the baseline
     tools/gate inkling perf --merge-baseline   # record only the metrics this run measured
     tools/gate perf --metrics decode_8k_ms,prefill_8k_tps   # a few perf numbers only
+    tools/gate unit --ack-lib-removal 1 184   # acknowledge an exact net lib-test removal (reviewed, issue 184)
 
 Stages
   unit     the CPU-only tests, no GPU lease: clippy, every crate's lib tests, the FFI-check,
@@ -169,6 +170,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -337,6 +339,250 @@ def resolve(root, rev):
 def merge_base(root, a, b):
     r = git(root, "merge-base", a, b)
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+class UnitFloorError(Exception):
+    """The `--lib` floor cannot be established: the unit row fails with the reason."""
+
+
+ACK_RE = re.compile(r"[1-9][0-9]*", re.ASCII)
+
+
+def parse_ack_lib_removal(raw):
+    """`(count, issue)` for a valid `--ack-lib-removal`, else None; ValueError otherwise."""
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        if len(raw) == 1 and isinstance(raw[0], (list, tuple)):
+            raw = raw[0]
+        if len(raw) != 2:
+            raise ValueError("--ack-lib-removal takes COUNT and ISSUE")
+        count, issue = raw
+    else:
+        raise ValueError("--ack-lib-removal takes COUNT ISSUE")
+    vals = []
+    for name, v in (("COUNT", count), ("ISSUE", issue)):
+        if isinstance(v, bool) or not isinstance(v, (str, int)):
+            raise ValueError(f"--ack-lib-removal {name} must be a positive decimal")
+        s = str(v)
+        if ACK_RE.fullmatch(s) is None:
+            raise ValueError(f"--ack-lib-removal {name} must be a positive decimal without leading zeros")
+        vals.append(int(s))
+    return tuple(vals)
+
+
+def _ref_commit(root, ref):
+    r = git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    if git(root, "show-ref", "--verify", "--quiet", ref).returncode == 0:
+        raise UnitFloorError(f"{ref} exists but does not resolve to a commit; fetch the history and retry")
+    return None
+
+
+def _unit_main(root):
+    """`(sha, ref, local_only)` for the integration main ref, preferring remotes."""
+    for ref in ("refs/remotes/tenyak/main", "refs/remotes/origin/main"):
+        sha = _ref_commit(root, ref)
+        if sha:
+            return sha, ref, False
+    r = git(root, "for-each-ref", "--format=%(refname)", "refs/remotes/*/main")
+    if r.returncode != 0:
+        raise UnitFloorError(f"git for-each-ref failed: {r.stderr.strip()[:60]}")
+    others = sorted(x.strip() for x in r.stdout.splitlines()
+                    if x.strip() and x.strip() not in ("refs/remotes/tenyak/main", "refs/remotes/origin/main"))
+    if len(others) > 1:
+        raise UnitFloorError("multiple remote main refs (" + ", ".join(others) +
+                             "); fetch one unambiguous main and retry")
+    if others:
+        sha = _ref_commit(root, others[0])
+        if not sha:
+            raise UnitFloorError(f"{others[0]} does not resolve to a commit; fetch it and retry")
+        return sha, others[0], False
+    sha = _ref_commit(root, "refs/heads/main")
+    if sha:
+        return sha, "refs/heads/main", True
+    raise UnitFloorError("no main ref; fetch main (git fetch tenyak main:refs/remotes/tenyak/main) and retry")
+
+
+def _unit_base_info(root):
+    """`(base, local_only)`: the one main-line merge-base of HEAD and whether the
+    selected main ref is a local-only refs/heads/main."""
+    main_sha, ref, local_only = _unit_main(root)
+    if not resolve(root, "HEAD"):
+        raise UnitFloorError("HEAD does not resolve to a commit; check out a commit and retry")
+    r = git(root, "merge-base", "--all", "HEAD", main_sha)
+    if r.returncode != 0:
+        tail = (r.stderr.strip().splitlines() or ["no merge base"])[-1]
+        raise UnitFloorError(f"no merge base between HEAD and {ref} ({main_sha[:9]}): {tail[:50]}; "
+                             "fetch/deepen the history and retry")
+    bases = sorted({x.strip() for x in r.stdout.splitlines() if x.strip()})
+    if len(bases) != 1:
+        raise UnitFloorError(f"ambiguous history: {len(bases)} merge bases between HEAD and {ref} ({main_sha[:9]}); "
+                             "fetch/deepen the history and retry")
+    base = resolve(root, bases[0])
+    if not base:
+        raise UnitFloorError(f"merge base {bases[0][:9]} does not resolve to a commit; fetch/deepen the history and retry")
+    return base, local_only
+
+
+def unit_base(root):
+    """The one main-line merge-base of HEAD as a full sha, or UnitFloorError."""
+    return _unit_base_info(root)[0]
+
+
+def _unit_note_parse(text, sha):
+    """`(count, None)` for a clean default full PASS note of `sha` with exactly one
+    canonical `unit / unit tests / pass / N passed` check-table row; else `(None, why)`."""
+    lines = text.splitlines()
+    if not lines:
+        return None, "empty note"
+    if lines[0] != f"# gate PASS: {sha[:9]}":
+        return None, "header is not a clean PASS for this commit"
+    m = re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d, [0-9.]+ min, stages: (.+)",
+                     lines[1] if len(lines) > 1 else "")
+    if not m:
+        return None, "no stages line"
+    stages = m.group(1).split()
+    if any(s not in STAGES for s in stages) or len(stages) != len(set(stages)):
+        return None, "malformed stage list"
+    required = [s for s in STAGES if s not in OPTIONAL]
+    if any(s not in stages for s in required):
+        return None, "not all required stages ran"
+    env_lines = [l for l in lines if l.startswith("environment: ")]
+    if len(env_lines) != 1 or not re.fullmatch(r"environment: default; gate-internal: .*", env_lines[0]):
+        return None, "not a default-environment report"
+    heads = [i for i, l in enumerate(lines) if l == "| stage | check | result | detail |"]
+    if len(heads) != 1:
+        return None, "no unique check table"
+    i = heads[0]
+    if i + 1 >= len(lines) or lines[i + 1] != "|---|---|---|---|":
+        return None, "malformed check table"
+    rows = []
+    j = i + 2
+    while j < len(lines) and lines[j].startswith("|"):
+        line = lines[j]
+        if not line.endswith("|"):
+            return None, "malformed check row"
+        cells = line[1:-1].split(" | ")
+        if len(cells) != 4:
+            return None, "malformed check row"
+        rows.append((line, cells))
+        j += 1
+    hits = [(line, cells) for line, cells in rows
+            if cells[0].strip() == "unit" and cells[1].strip() == "unit tests"]
+    if len(hits) != 1:
+        return None, "no unit tests check row" if not hits else "duplicate unit tests check rows"
+    line, _ = hits[0]
+    m = re.fullmatch(r"\| unit \| unit tests \| pass \| ([1-9][0-9]*) passed \|", line)
+    if not m:
+        return None, "unit tests row is not a canonical pass row"
+    return int(m.group(1)), None
+
+
+def unit_note_count(text, sha):
+    """The positive `unit / unit tests` count from a clean default full PASS note for
+    `sha`, or None when the note is absent, stale, partial, failed or malformed."""
+    return _unit_note_parse(text, sha)[0]
+
+
+def _unit_note_text(root, sha):
+    r = git(root, "notes", "--ref=gate", "show", sha)
+    if r.returncode == 0:
+        return r.stdout
+    err = (r.stderr or "").strip()
+    if r.returncode == 1 and "no note found" in err:
+        return None
+    tail = err.splitlines()[-1][:60] if err else "no error text"
+    raise UnitFloorError(f"cannot read refs/notes/gate for {sha[:9]} (rc={r.returncode}): {tail}; fetch notes and retry")
+
+
+def _unit_note_candidates(root, base):
+    """`base`, plus its merge parent #2 when that parent has the same tree."""
+    out = [base]
+    r = git(root, "rev-list", "--parents", "-n", "1", base)
+    if r.returncode != 0 or not r.stdout.strip():
+        raise UnitFloorError(f"cannot inspect base {base[:9]} parents; fetch the history and retry")
+    parts = r.stdout.split()
+    if parts[0] != base:
+        raise UnitFloorError(f"git rev-list returned {parts[0][:9]} for base {base[:9]}; fetch the history and retry")
+    if len(parts) >= 3:
+        p2 = resolve(root, parts[2])
+        if not p2:
+            raise UnitFloorError(f"merge parent {parts[2][:9]} of base {base[:9]} does not resolve; fetch the history")
+        t1 = git(root, "rev-parse", "--verify", f"{base}^{{tree}}")
+        t2 = git(root, "rev-parse", "--verify", f"{p2}^{{tree}}")
+        if t1.returncode != 0 or t2.returncode != 0 or not t1.stdout.strip():
+            raise UnitFloorError(f"cannot resolve the trees of base {base[:9]} and its merge parent; fetch the history")
+        if t1.stdout.strip() == t2.stdout.strip():
+            out.append(p2)
+    return out
+
+
+def unit_floor_evidence(root, base):
+    """`(count, source_sha, misses)` from the base note, else its same-tree merge
+    parent #2 note.  A miss is `(sha, why)`, never the note's text."""
+    misses = []
+    for sha in _unit_note_candidates(root, base):
+        text = _unit_note_text(root, sha)
+        if text is None:
+            continue
+        count = unit_note_count(text, sha)
+        if count is not None:
+            return count, sha, misses
+        why = _unit_note_parse(text, sha)[1] or "note rejected"
+        misses.append((sha, why))
+    return None, None, misses
+
+
+UNIT_LIST_TEST_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_:]*: test$", re.M)
+UNIT_LIST_SUMMARY_RE = re.compile(r"^(\d+) tests?, (\d+) benchmarks?$", re.M)
+
+
+def unit_floor_discover(gate, base, pkgs):
+    """Count the committed base's `--lib` tests in a private archive copy, or raise
+    UnitFloorError naming the base and a remedy.  No checkout switch, no shared tree,
+    no reuse of the perf base build; the private directory is removed in `finally`."""
+    private = os.path.abspath(tempfile.mkdtemp(prefix="unit-floor-", dir=gate.dir))
+    try:
+        tar = os.path.join(private, "base.tar")
+        src = os.path.join(private, "src")
+        os.makedirs(src)
+        r = subprocess.run(["git", "archive", "--format=tar", f"--output={tar}", base],
+                           cwd=ROOT, capture_output=True, text=True)
+        if r.returncode != 0:
+            tail = (r.stderr.strip().splitlines() or ["git archive failed"])[-1]
+            raise UnitFloorError(f"base {base[:9]}: cannot archive the base tree ({tail[:50]}); "
+                                 "fetch the base object and retry")
+        r = subprocess.run(["tar", "-xf", tar, "-C", src], cwd=ROOT, capture_output=True, text=True)
+        if r.returncode != 0:
+            tail = (r.stderr.strip().splitlines() or ["tar failed"])[-1]
+            raise UnitFloorError(f"base {base[:9]}: cannot extract the base archive ({tail[:50]}); retry")
+        env = dict(CPU_ENV)
+        env["CARGO_TARGET_DIR"] = os.path.join(private, "target")
+        env["TENYAK_KERNEL_DIR"] = os.path.join(src, "kernels")
+        cmd = ["cargo", "test", "--release", "--locked", *pkgs, "--lib", "--", "--list"]
+        rc, out = gate.run("unit tests base list", cmd, env=env, cwd=src)
+        if rc != 0:
+            tail = [l for l in out.strip().splitlines() if l and not l.startswith("[")] or ["no output"]
+            raise UnitFloorError(f"base {base[:9]}: cannot build/list the base lib tests (rc={rc}: "
+                                 f"{tail[-1].strip()[:50]}); fix the base build or fetch the base")
+        tests = UNIT_LIST_TEST_RE.findall(out)
+        summaries = UNIT_LIST_SUMMARY_RE.findall(out)
+        expected = sum(1 for x in pkgs if x == "-p")
+        if len(summaries) != expected:
+            raise UnitFloorError(f"base {base[:9]}: base listing has {len(summaries)} libtest summaries, "
+                                 f"expected {expected}; the listing is incomplete")
+        if any(int(b) != 0 for _, b in summaries):
+            raise UnitFloorError(f"base {base[:9]}: base listing reported benchmarks; cannot count lib tests")
+        total = sum(int(t) for t, _ in summaries)
+        if total <= 0:
+            raise UnitFloorError(f"base {base[:9]}: base listing found no lib tests; cannot set a floor")
+        if total != len(tests):
+            raise UnitFloorError(f"base {base[:9]}: base listing has {len(tests)} test lines, summaries say {total}")
+        return total
+    finally:
+        shutil.rmtree(private, ignore_errors=True)
 
 
 def epoch_at(root, sha):
@@ -1173,6 +1419,7 @@ class Gate:
         self.quiet_windows = []  # one record per exclusive host window this run took
         self.ab_metrics = []  # the perf metrics that fell outside tolerance and were re-measured A/B
         self.in_quiet_window = False  # a gate-owned exclusive window is open (its own builds need no shared one)
+        self.unit_floor = None  # base, source, minimum, observed and acknowledgement of the lib row
         for dropped in sorted(self.policy["dropped"]):
             if self.env.pop(dropped, None) is not None:
                 print(f"gate: ignoring {dropped} from the environment (the gate decides where weight holders are used)")
@@ -1371,9 +1618,13 @@ class Gate:
         self.check(stage, name, ok, detail.strip()[:110])
         return ok, out
 
-    def cargo_test(self, stage, name, cmd, min_passed, forbid=None, env=None):
+    def cargo_test(self, stage, name, cmd, min_passed, forbid=None, env=None,
+                   require_summaries=0, ack=None, floor_info=None):
         """Run a `cargo test` command; require rc==0, zero failures/ignores,
-        at least `min_passed` passed, and absence of any `forbid` marker."""
+        at least `min_passed` passed (with an acknowledgement, exactly
+        `min_passed - ack[0]`), and absence of any `forbid` marker.  For the lib
+        row (`require_summaries`), also require that many complete summaries,
+        zero failed fields and a positive total."""
         rc, out = self.run(name, cmd, env=env)
         # One anchored parse of libtest's summary line, so a test's own output
         # (crosscheck runs with --nocapture) cannot be mistaken for a summary.
@@ -1382,9 +1633,41 @@ class Gate:
         passed = sum(int(p) for st, p, _, _, _ in rows if st == "ok")
         ignored = sum(int(i) for _, _, _, i, _ in rows)
         filtered = sum(int(f) for _, _, _, _, f in rows)
+        failed_fields = sum(int(f) for _, _, f, _, _ in rows)
         failed = re.findall(r"^test result: FAILED.*", out, re.M)
         forbidden = forbid is not None and forbid in out
-        ok = rc == 0 and not failed and ignored == 0 and filtered == 0 and passed >= min_passed and not forbidden
+        summary_problem = None
+        if require_summaries:
+            if len(rows) != require_summaries:
+                summary_problem = f"{len(rows)} summaries, expected {require_summaries}"
+            elif failed_fields:
+                summary_problem = f"{failed_fields} failed fields"
+            elif any(st != "ok" for st, *_ in rows):
+                summary_problem = "a summary is not ok"
+            elif passed <= 0:
+                summary_problem = "0 passed"
+        numeric_problem = None
+        if ack is None:
+            enough = passed >= min_passed
+            if not enough:
+                numeric_problem = f"{passed} passed < min {min_passed}"
+        else:
+            delta, issue = ack
+            expected = min_passed - delta
+            enough = passed == expected
+            if not enough:
+                if passed > expected:
+                    numeric_problem = (f"{passed} passed != acknowledged {expected} "
+                                       f"(loss {delta} #{issue}, min {min_passed})")
+                else:
+                    numeric_problem = (f"{passed} passed < acknowledged {expected} "
+                                       f"(loss {delta} #{issue}, min {min_passed})")
+        ok = (rc == 0 and not failed and ignored == 0 and filtered == 0 and not forbidden
+              and summary_problem is None and enough)
+        if floor_info is not None:
+            floor_info["observed"] = passed
+            floor_info["acknowledged"] = {"delta": ack[0], "issue": ack[1]} if ack else None
+            self.unit_floor = floor_info
         if ok:
             detail = f"{passed} passed"
         else:
@@ -1399,8 +1682,10 @@ class Gate:
                 parts.append(f"{ignored} ignored")
             if filtered:
                 parts.append(f"{filtered} filtered out")
-            if passed < min_passed:
-                parts.append(f"{passed} passed < min {min_passed}")
+            if summary_problem:
+                parts.append(summary_problem)
+            if numeric_problem:
+                parts.append(numeric_problem)
             if rc != 0 and not rows:
                 # a compile failure has no summary line: show the compiler's
                 tail = [l for l in out.strip().splitlines() if l and not l.startswith("[")]
@@ -1756,20 +2041,8 @@ class Gate:
             items.append(("unit", name, lambda: self.cargo_test("unit", name, cmd, env=CPU_ENV, **kw)))
 
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
-        # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
-        # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (387: 359 on main -- 301 before #105 -- 235 at
-        # c1846ce, 229 at the train top plus #71's 6 coded hyper-connection verdict / late-check
-        # tests in `coded.rs`, plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry /
-        # validity tests in `tenyak-engine`, plus #93's 20 bench-provenance tests in
-        # `provenance.rs` and its `decode_stats` test in `benchstate.rs`, plus #126's Inkling
-        # segment pin and #95's `fold_into_vocab` test in `benchprompt.rs` -- plus #99's 12
-        # build-identity, pick-chain, header-v3, verdict, removal-counter and directory-lock
-        # tests -- plus #105's 12: 11 in `mixload.rs` and `MinAvail` in `memguard.rs` -- plus
-        # #112's 46 buffer-table tests: 6 in `tenyak-cuda`'s `bufspec.rs`, 2 in its `coded.rs`, 1 for its `Lt` workspace row, 5 in the engine's Qwen4 owners, 2 in Inkling's, 1 for the DSpark drafter's state plan, 1 for its ingest growth, 3 for the MTP head, the DFlash2 drafter and the DSpark workspace tables, 16 for the vision / rollback / logits / spec-record / prefix owners, 1 for the coded projections and 8 for the store's reservation, mapping, promotion, staging, holder placement, import plan, import and export rows -- plus #108's 12 namespace tests: 11 in `tenyak-knobs` and the
-        # `ty_ns_find` agreement test in `tenyak-cuda`) -- plus #113's net tests: removed the 8 old coded guard tests and 5 old Qwen4Plan/Qwen4 CLI-policy tests, added 18 pinned memory-plan tests in `memplan/pinned_tests.rs` and 1 pure residency-visitor test in `tenyak-model/src/store.rs`; plus #113's 3 follow-ups: 1 pinned 3.25 GiB refusal test, 1 `CodedState::disable_silent` late-drop test and 1 `recheck_packing` 640k live-sample test; plus fix-round-1's 4 pinned tests (prefix-RAM rounding, prepare_prefix outstanding demand on both models, overflow negative controls and report table/phase headroom); plus re-review's 2 pinned tests (compact startup summary no duplicates and prepare_prefix exact boundary / pending_warm / unplanned mandatory); plus fix-round-3's 1 pinned test (tiny MTP pooled-KV warmer claim includes the MTP head KV share).
-        test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=387, forbid="skipping")
+        # the --lib floor comes from the base's gate evidence: docs/DEVELOPING.md -> Verify
+        items.append(("unit", "unit tests", lambda: self.unit_floor_row(test_pkgs)))
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1780,6 +2053,64 @@ class Gate:
         # both current doc examples are `no_run` compile-checks, reported as `passed` by rustdoc
         test("doc tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--doc"], min_passed=2)
         return items
+
+    def unit_floor_row(self, pkgs):
+        """`unit / unit tests`: the floor is the base tree's gate evidence, else an
+        independent count of that committed base.  An acknowledgement changes only
+        the numerical comparison and must match the exact net loss."""
+        try:
+            ack = parse_ack_lib_removal(getattr(self.args, "ack_lib_removal", None))
+        except ValueError as x:
+            self.check("unit", "unit tests", False, f"invalid --ack-lib-removal: {x}"[:110])
+            return
+        try:
+            base, local_only = _unit_base_info(ROOT)
+        except UnitFloorError as x:
+            self.check("unit", "unit tests", False, str(x)[:110])
+            return
+        head = resolve(ROOT, "HEAD")
+        if head is None:
+            self.check("unit", "unit tests", False, "HEAD does not resolve to a commit; check it out and retry")
+            return
+        try:
+            minimum, source_sha, misses = unit_floor_evidence(ROOT, base)
+        except UnitFloorError as x:
+            self.unit_floor = {"base": base, "source": "note (error)", "minimum": None, "observed": None,
+                               "acknowledged": {"delta": ack[0], "issue": ack[1]} if ack else None}
+            self.check("unit", "unit tests", False, str(x)[:110])
+            return
+        source = f"note {source_sha}" if source_sha else None
+        for sha, why in misses:
+            print(f"unit floor: note on {sha[:9]} unusable ({why}); falling back", flush=True)
+        if minimum is None:
+            if base == head and local_only:
+                msg = (f"base {base[:9]} is the local-only main candidate with no usable gate note; "
+                       "fetch main (refs/remotes/tenyak/main) or test a topic branch")
+                self.unit_floor = {"base": base, "source": "note (none)", "minimum": None, "observed": None,
+                                   "acknowledged": {"delta": ack[0], "issue": ack[1]} if ack else None}
+                self.check("unit", "unit tests", False, msg[:110])
+                return
+            print(f"unit floor: base {base[:9]} has no usable gate note; counting its --lib tests privately", flush=True)
+            try:
+                minimum = unit_floor_discover(self, base, pkgs)
+            except UnitFloorError as x:
+                self.unit_floor = {"base": base, "source": "generated base list", "minimum": None, "observed": None,
+                                   "acknowledged": {"delta": ack[0], "issue": ack[1]} if ack else None}
+                self.check("unit", "unit tests", False, str(x)[:110])
+                return
+            source = "generated base list"
+        if ack and ack[0] >= minimum:
+            self.unit_floor = {"base": base, "source": source, "minimum": minimum, "observed": None,
+                               "acknowledged": {"delta": ack[0], "issue": ack[1]}}
+            self.check("unit", "unit tests", False,
+                       f"acknowledged removal {ack[0]} (#{ack[1]}) leaves no lib tests (minimum {minimum})"[:110])
+            return
+        floor_info = {"base": base, "source": source, "minimum": minimum, "observed": None,
+                      "acknowledged": {"delta": ack[0], "issue": ack[1]} if ack else None}
+        self.unit_floor = floor_info
+        cmd = ["cargo", "test", "--release", "-q", *pkgs, "--lib", "--", "--nocapture"]
+        self.cargo_test("unit", "unit tests", cmd, minimum, forbid="skipping", env=CPU_ENV,
+                        require_summaries=sum(1 for x in pkgs if x == "-p"), ack=ack, floor_info=floor_info)
 
     def gpu_test_items(self):
         """`fast`'s GPU integration targets: the tiny Inkling checkpoint's tests,
@@ -2823,6 +3154,13 @@ class Gate:
                  f"{datetime.datetime.now().isoformat(timespec='seconds')}, {(time.time() - t0) / 60:.1f} min, "
                  f"stages: {' '.join(self.stages)}", envline, "", "| stage | check | result | detail |", "|---|---|---|---|"]
         lines += [f"| {s} | {n} | {'pass' if o else '**FAIL**'} | {d} |" for s, n, o, d in self.checks]
+        uf = getattr(self, "unit_floor", None)
+        if uf:
+            fmt = lambda v: "n/a" if v is None else str(v)
+            ack = uf.get("acknowledged")
+            acktxt = f", acknowledged delta {ack['delta']} (#{ack['issue']})" if ack else ""
+            lines += ["", f"unit floor: base {uf.get('base')}, source {uf.get('source')}, "
+                          f"minimum {fmt(uf.get('minimum'))}, observed {fmt(uf.get('observed'))}{acktxt}"]
         if self.metric_rows:
             lines += ["", "| metric | now | baseline | Δ | tol | status | note |", "|---|---|---|---|---|---|---|"]
             for k, v, b, d, tol, st, note in self.metric_rows:
@@ -2847,6 +3185,8 @@ class Gate:
                 "ab_tagged_steps": self.ab_counts()[1], "base_steps": self.ab_counts()[0],
                 "model_check_matrix": matrix,
                 "env": {"nondefault": self.env_nondefault, "accepted": self.env_accepted, "internal": self.env_internal}}
+        if uf:
+            data["unit_floor"] = uf
         if self.holder_failed:
             data["holder_failed"] = self.holder_failed
         if self.mixed_detail:
@@ -2854,9 +3194,14 @@ class Gate:
         json.dump(data, open(os.path.join(self.dir, "report.json"), "w"), indent=1)
         print("\n" + report)
         if not dirty and set(STAGES) - set(OPTIONAL) <= set(self.stages):
-            subprocess.run(["git", "notes", "--ref=gate", "add", "-f", "-F", os.path.join(self.dir, "report.md"), head],
-                           cwd=ROOT, capture_output=True)
-            print(f"attached as a git note: git notes --ref=gate show {head[:9]}")
+            r = subprocess.run(["git", "notes", "--ref=gate", "add", "-f", "-F", os.path.join(self.dir, "report.md"), head],
+                               cwd=ROOT, capture_output=True, text=True)
+            if r.returncode == 0:
+                print(f"attached as a git note: git notes --ref=gate show {head[:9]}")
+            else:
+                tail = (r.stderr or "").strip().splitlines()
+                print(f"gate: warning: could not attach the report as a git note (git notes rc={r.returncode}: "
+                      f"{(tail[-1] if tail else 'no output')[:100]}); report: {self.dir}/report.md")
         print(f"report: {self.dir}/report.md")
         return 0 if ok else 1
 
@@ -2877,12 +3222,23 @@ def main():
     ap.add_argument("--allow-env", action="store_true",
                     help="run with TENYAK_* variables the gate does not set itself (recorded in the report; "
                          "never with a baseline update)")
+    ap.add_argument("--ack-lib-removal", action="append", nargs=2, metavar=("COUNT", "ISSUE"),
+                    help="acknowledge an exact net removal of COUNT lib tests, tracked in issue ISSUE (unit stage only)")
     args = ap.parse_args()
     bad = [s for s in args.stages if s not in STAGES]
     if bad:
         ap.error(f"unknown stage {bad}; stages are {' '.join(STAGES)}")
     if args.lanes < 1:
         ap.error("--lanes must be at least 1")
+    if args.ack_lib_removal is not None:
+        if len(args.ack_lib_removal) > 1:
+            ap.error("--ack-lib-removal may be given once")
+        if args.stages and "unit" not in args.stages:
+            ap.error("--ack-lib-removal only applies when the unit stage runs")
+        try:
+            args.ack_lib_removal = parse_ack_lib_removal(args.ack_lib_removal)
+        except ValueError as x:
+            ap.error(str(x))
     # before the lease and the build: a refused run waits for nothing and leaves no run directory
     if args.allow_env and (args.update_baseline or args.merge_baseline):
         ap.error("--allow-env cannot record a baseline: unset the variables and run from a clean environment")

@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -1428,6 +1429,606 @@ class GateModelsTest(unittest.TestCase):
         got = g.measure("./target/release", "new", ["fp8_multi_2x_mtp_tps"])
         self.assertEqual([s[1] for s in seen], ["fp8_2x-mtp new"])
         self.assertEqual(got, {"fp8_multi_2x_mtp_tps": 6.0})
+
+
+
+    # ---- the --lib floor (#184) ------------------------------------------
+    PKGS = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine",
+            "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
+
+    def _git(self, root, *args, input=None, check=True):
+        r = subprocess.run(["git", "-C", root, "-c", "user.email=t@example.invalid",
+                            "-c", "user.name=t", "-c", "commit.gpgsign=false", *args],
+                           capture_output=True, text=True, input=input)
+        if check and r.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)}: {r.stdout}{r.stderr}")
+        return r
+
+    def _repo(self, name, files=None):
+        root = os.path.join(self.base, name)
+        os.makedirs(root)
+        self._git(root, "init", "-q", "-b", "main")
+        os.makedirs(os.path.join(root, "tools"), exist_ok=True)
+        shutil.copy2(os.path.join(REAL_ROOT, "tools", "knob-policy.json"),
+                     os.path.join(root, "tools", "knob-policy.json"))
+        with open(os.path.join(root, ".gitignore"), "w") as f:
+            f.write("tmp/\n")
+        for path, text in (files or {}).items():
+            full = os.path.join(root, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write(text)
+        self._commit(root, "base")
+        return root
+
+    def _commit(self, root, msg="c"):
+        self._git(root, "add", "-A")
+        self._git(root, "commit", "-q", "--allow-empty", "-m", msg)
+        return self._head(root)
+
+    def _head(self, root):
+        return self._git(root, "rev-parse", "HEAD").stdout.strip()
+
+    @staticmethod
+    def _count_tests(root):
+        n = 0
+        base = os.path.join(root, "crates")
+        for here, _, files in os.walk(base):
+            for name in files:
+                if name.endswith(".rs"):
+                    with open(os.path.join(here, name)) as f:
+                        n += f.read().count("#[test]")
+        return n
+
+    def _report(self, sha, count=386, *, stages=None, envline=None, header=None,
+                rows=None, detail=None):
+        stages = stages if stages is not None else "unit fast cpu sanitize correct exact perf"
+        lines = [header if header is not None else f"# gate PASS: {sha[:9]}",
+                 f"2026-01-02T03:04:05, 56.0 min, stages: {stages}",
+                 envline if envline is not None else "environment: default; gate-internal: none",
+                 "",
+                 "| stage | check | result | detail |",
+                 "|---|---|---|---|"]
+        if rows is None:
+            rows = [("build", "cargo build --release", "pass", "ok"),
+                    ("unit", "unit tests", "pass", detail if detail is not None else f"{count} passed")]
+        lines += [f"| {s} | {n} | {r} | {d} |" for s, n, r, d in rows]
+        lines += ["", "## time", "", "x"]
+        return "\n".join(lines) + "\n"
+
+    def _note(self, root, sha, count=386, **kw):
+        self._git(root, "notes", "--ref=gate", "add", "-f", "-F", "-", sha,
+                  input=self._report(sha, count, **kw))
+
+    def _list_out(self, n, *, summaries=6, benchmarks=0, lines=None, extra=""):
+        body = lines if lines is not None else [f"crate::t{i}: test" for i in range(n)]
+        out = "\n".join(body) + ("\n" if body else "")
+        for i in range(summaries):
+            c = n if i == 0 else 0
+            b = benchmarks if i == 0 else 0
+            out += (f"{c} {'test' if c == 1 else 'tests'}, "
+                    f"{b} {'benchmark' if b == 1 else 'benchmarks'}\n")
+        return out + extra
+
+    def _six(self, passed, *, summaries=6, ignored=0, filtered=0, failed=0,
+             status="ok", skip=False, extra=""):
+        rows = []
+        for i in range(summaries):
+            if i == 0:
+                rows.append(f"test result: {status}. {passed} passed; {failed} failed; {ignored} ignored; "
+                            f"0 measured; {filtered} filtered out; finished in 0.01s")
+            else:
+                rows.append("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; "
+                            "0 filtered out; finished in 0.01s")
+        out = "\n".join(rows) + "\n"
+        if skip:
+            out += "some test ... ok\nskipping: no fixture\n"
+        return out + extra
+
+    def _floor_gate(self, root, out_fn, *, ack=None, list_out_fn=None, list_rc=0, test_rc=0):
+        mod = gate_module()
+        mod.ROOT = root
+        args = types.SimpleNamespace(stages=["unit"], update_baseline=False, merge_baseline=False,
+                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
+                                     baseline_file=None, allow_env=False)
+        if ack is not None:
+            args.ack_lib_removal = ack
+        g = mod.Gate(args)
+        g.stages, g.stage_at, g.cur_stage = ["unit"], 0, "unit"
+        calls = []
+
+        def run(name, cmd, env=None, real=False, timeout=3600, cwd=None, hold="default"):
+            calls.append({"name": name, "cmd": list(cmd), "env": dict(env or {}), "cwd": cwd,
+                          "real": real, "timeout": timeout, "hold": hold})
+            if "--list" in cmd:
+                out = list_out_fn(cwd) if list_out_fn else self._list_out(self._count_tests(cwd))
+                return list_rc, out
+            return test_rc, out_fn(root)
+
+        g.run = run
+        return g, mod, calls
+
+    def _floor(self, root, out_fn, *, ack=None, list_out_fn=None, list_rc=0, test_rc=0):
+        g, mod, calls = self._floor_gate(root, out_fn, ack=ack, list_out_fn=list_out_fn,
+                                         list_rc=list_rc, test_rc=test_rc)
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.unit_floor_row(self.PKGS)
+        return g, mod, calls
+
+    def test_unit_floor_merge_orders(self):
+        """Real merges in both orders: the base evidence moves N -> N+1 -> N+2 with no
+        gate edit, a stale smaller/different-tree/unrelated note never applies, and
+        the old count is rejected once both additions are in."""
+        root = self._repo("merges", {
+            "tools/gate": "the gate file\n",
+            "crates/tests/base.rs": "#[test]\nfn t_base() {}\n#[test]\nfn t_base2() {}\n",
+        })
+        base = self._head(root)
+        N = self._count_tests(root)
+        self.assertEqual(N, 2)
+        self._note(root, base, N)
+        # branch A adds one test in a disjoint file; its candidate PASS note is N+1
+        self._git(root, "checkout", "-q", "-b", "branch-a", base)
+        with open(os.path.join(root, "crates/tests/a.rs"), "w") as f:
+            f.write("#[test]\nfn t_a() {}\n")
+        a = self._commit(root, "add A")
+        self._note(root, a, N + 1)
+        # its own note cannot change its floor: the merge base is still base
+        g, mod, _ = self._floor_gate(root, lambda r: self._six(self._count_tests(r)))
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.unit_floor_row(self.PKGS)
+        self.assertTrue(g.checks[-1][2], g.checks[-1])
+        self.assertEqual(g.unit_floor["base"], base)
+        self.assertEqual(g.unit_floor["minimum"], N)
+        self.assertEqual(g.unit_floor["source"], f"note {base}")
+        # branch B adds one test in another disjoint file; note N+1
+        self._git(root, "checkout", "-q", "-b", "branch-b", base)
+        with open(os.path.join(root, "crates/tests/b.rs"), "w") as f:
+            f.write("#[test]\nfn t_b() {}\n")
+        b = self._commit(root, "add B")
+        self._note(root, b, N + 1)
+        # an unrelated branch with a much higher note must never apply
+        self._git(root, "checkout", "-q", "-b", "unrelated", base)
+        with open(os.path.join(root, "crates/tests/u.rs"), "w") as f:
+            f.write("#[test]\nfn t_u1() {}\n#[test]\nfn t_u2() {}\n#[test]\nfn t_u3() {}\n")
+        u = self._commit(root, "unrelated")
+        self._note(root, u, 99)
+
+        trees, first_merges = [], []
+        for i, (first, second) in enumerate(((a, b), (b, a))):
+            with self.subTest(order="A then B" if first == a else "B then A"):
+                self._git(root, "checkout", "-q", "-f", "main")
+                self._git(root, "reset", "-q", "--hard", base)
+                self._git(root, "merge", "--no-ff", "-q", "--no-edit", first)
+                m1 = self._head(root)
+                first_merges.append(m1)
+                # an unnoted same-tree merge: its parent #2 carries the note
+                g, mod, _ = self._floor_gate(root, lambda r: self._six(self._count_tests(r)))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    g.unit_floor_row(self.PKGS)
+                self.assertTrue(g.checks[-1][2], g.checks[-1])
+                self.assertEqual(g.unit_floor["base"], m1)
+                self.assertEqual(g.unit_floor["minimum"], N + 1)
+                self.assertEqual(g.unit_floor["source"], f"note {first}")
+                self._git(root, "merge", "--no-ff", "-q", "--no-edit", second)
+                m2 = self._head(root)
+                trees.append(self._git(root, "rev-parse", f"{m2}^{{tree}}").stdout.strip())
+                # the second merge's parent #2 has a different tree: its N+1 note is stale
+                self.assertEqual(mod.unit_floor_evidence(root, m2), (None, None, []))
+                # local main itself is the candidate without independent evidence: refused
+                g0, mod0, calls0 = self._floor_gate(root, lambda r: self._six(self._count_tests(r)))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    g0.unit_floor_row(self.PKGS)
+                self.assertFalse(g0.checks[-1][2])
+                self.assertIn("candidate", g0.checks[-1][3])
+                self.assertEqual([c for c in calls0 if "--list" in c["cmd"]], [])
+                # a topic tip on top of m2 resolves the base to m2 and counts N+2 privately
+                self._git(root, "checkout", "-q", "-b", f"topic-{i}", m2)
+                with open(os.path.join(root, "README"), "w") as f:
+                    f.write("no test change\n")
+                tip = self._commit(root, "topic tip")
+                g, mod, calls = self._floor_gate(root, lambda r: self._six(self._count_tests(r)))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    g.unit_floor_row(self.PKGS)
+                self.assertTrue(g.checks[-1][2], g.checks[-1])
+                self.assertEqual(mod.unit_base(root), m2)
+                self.assertEqual(g.unit_floor["base"], m2)
+                self.assertEqual(g.unit_floor["minimum"], N + 2)
+                self.assertEqual(g.unit_floor["source"], "generated base list")
+                self.assertEqual(g.checks[-1][3], f"{N + 2} passed")
+                self.assertTrue(any(c["name"] == "unit tests base list" for c in calls))
+                # the old count N+1 is rejected after both additions
+                g, mod, _ = self._floor_gate(root, lambda r: self._six(N + 1))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    g.unit_floor_row(self.PKGS)
+                self.assertFalse(g.checks[-1][2])
+                self.assertIn(f"{N + 1} passed < min {N + 2}", g.checks[-1][3])
+                # detached HEAD on the same tip: base is still m2, floor N+2
+                self._git(root, "checkout", "-q", "--detach", tip)
+                g, mod, _ = self._floor_gate(root, lambda r: self._six(N + 2))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    g.unit_floor_row(self.PKGS)
+                self.assertTrue(g.checks[-1][2], g.checks[-1])
+                self.assertEqual(g.unit_floor["minimum"], N + 2)
+                # main advancing beyond a fork: the fork's floor is its merge base m1
+                self._git(root, "checkout", "-q", "-b", f"fork-{i}", m1)
+                with open(os.path.join(root, "FORK"), "w") as f:
+                    f.write("fork\n")
+                self._commit(root, "fork tip")
+                g, mod, _ = self._floor_gate(root, lambda r: self._six(N + 1))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    g.unit_floor_row(self.PKGS)
+                self.assertEqual(mod.unit_base(root), m1)
+                self.assertTrue(g.checks[-1][2], g.checks[-1])
+                self.assertEqual(g.unit_floor["minimum"], N + 1)
+                self.assertEqual(g.unit_floor["source"], f"note {first}")
+                # a stale smaller note on parent #1 (m1) must not apply to m2's candidate
+                self._note(root, m1, 1)
+                self._git(root, "checkout", "-q", "-f", f"topic-{i}")
+                g, mod, _ = self._floor_gate(root, lambda r: self._six(N + 2))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    g.unit_floor_row(self.PKGS)
+                self.assertTrue(g.checks[-1][2], g.checks[-1])
+                self.assertEqual(g.unit_floor["minimum"], N + 2)
+                self.assertEqual(g.unit_floor["source"], "generated base list")
+        self.assertEqual(len(set(trees)), 1)
+        for m in first_merges + [self._git(root, "rev-parse", "main").stdout.strip()]:
+            self.assertEqual(self._git(root, "diff", "--exit-code", base, m, "--", "tools/gate").returncode, 0)
+        self.assertEqual(self._git(root, "diff", "--exit-code", base, "main", "--", "tools/gate").returncode, 0)
+
+    def test_unit_floor_bootstrap(self):
+        """The real legacy Markdown shape and a #113-style larger count; every
+        unusable note kind falls back to the committed base's private `--list` count;
+        no main, partial/failed listings, cleanup and exact base cwd/env/argv."""
+        root = self._repo("boot", {
+            "tools/gate": "gate\n",
+            "crates/tests/a.rs": "#[test]\nfn t1() {}\n",
+        })
+        base = self._head(root)
+        mod = gate_module()
+        legacy = (
+            f"# gate PASS: {base[:9]}\n"
+            "2026-12-16T01:07:25, 64.5 min, stages: unit fast cpu sanitize correct exact fp8 inkling perf\n"
+            "environment: default; gate-internal: TENYAK_GATE_INNER=1 TENYAK_GPU_LEASE=0\n"
+            "\n| stage | check | result | detail |\n|---|---|---|---|\n"
+            "| build | cargo build --release | pass | ok |\n"
+            "| unit | clippy warning-free | pass | no warnings |\n"
+            "| unit | unit tests | pass | 371 passed |\n"
+            "| fast | opstest | pass | 20 checks, 0 failed |\n"
+            "\n## model × check\n\n| check | Qwen4 BF16 |\n|---|---|\n")
+        self.assertEqual(mod.unit_note_count(legacy, base), 371)
+        self.assertEqual(mod.unit_note_count(legacy.replace("371 passed", "386 passed"), base), 386)
+        good = self._report(base, 386)
+        self.assertEqual(mod.unit_note_count(good, base), 386)
+        bads = {
+            "wrong sha": self._report(base, 386, header="# gate PASS: deadbeef0"),
+            "dirty tree": self._report(base, 386, header=f"# gate PASS: {base[:9]} (dirty tree)"),
+            "non-default env": self._report(
+                base, 386, envline="environment: **non-default** (--allow-env): x; gate-internal: none; not usable as a baseline"),
+            "non-default clean header": self._report(base, 386, envline="environment: non-default; gate-internal: none"),
+            "partial stages": self._report(base, 386, stages="unit fast cpu"),
+            "duplicate row": self._report(base, 386, rows=[("unit", "unit tests", "pass", "386 passed"),
+                                                            ("unit", "unit tests", "pass", "386 passed")]),
+            "failed row": self._report(base, 386, rows=[("unit", "unit tests", "**FAIL**", "386 passed")]),
+            "malformed detail": self._report(base, 386, detail="386 tests"),
+            "zero count": self._report(base, 386, detail="0 passed"),
+            "leading zero": self._report(base, 386, detail="0386 passed"),
+            "other target": self._report(base, 386, rows=[("fast", "unit tests", "pass", "386 passed")]),
+            "step only": self._report(base, 386, rows=[("build", "cargo build --release", "pass", "ok")])
+                         + '{"name": "unit tests", "detail": "386 passed"}\n',
+            "malformed row": good.replace("| unit | unit tests | pass | 386 passed |", "| unit | unit tests | pass |"),
+            "missing table": good.replace("| stage | check | result | detail |", "| stage | check | result |"),
+            "no env line": good.replace("environment: default; gate-internal: none\n", ""),
+        }
+        for name, text in bads.items():
+            with self.subTest(note=name):
+                self.assertIsNone(mod.unit_note_count(text, base))
+
+        # candidate topic branch on top of the base commit (main holds the base)
+        self._git(root, "checkout", "-q", "-b", "topic", base)
+        with open(os.path.join(root, "crates/tests/b.rs"), "w") as f:
+            f.write("#[test]\nfn t2() {}\n")
+        tip = self._commit(root, "tip")
+        self.assertEqual(self._count_tests(root), 2)
+
+        # no notes: the private base listing sets the floor; candidate 385 < base 386 fails on run one
+        g, mod, calls = self._floor(root, lambda r: self._six(385),
+                                    list_out_fn=lambda cwd: self._list_out(386))
+        self.assertFalse(g.checks[-1][2])
+        self.assertIn("385 passed < min 386", g.checks[-1][3])
+        self.assertEqual(g.unit_floor["base"], base)
+        self.assertEqual(g.unit_floor["minimum"], 386)
+        self.assertEqual(g.unit_floor["source"], "generated base list")
+        # every unusable note kind is a diagnosed miss and uses the same discovery path
+        for name, text in bads.items():
+            with self.subTest(fallback=name):
+                self._git(root, "notes", "--ref=gate", "add", "-f", "-F", "-", base, input=text)
+                g, mod, calls = self._floor(root, lambda r: self._six(386),
+                                            list_out_fn=lambda cwd: self._list_out(386))
+                self.assertTrue(g.checks[-1][2], g.checks[-1])
+                self.assertEqual(g.unit_floor["minimum"], 386)
+                self.assertEqual(g.unit_floor["source"], "generated base list")
+        self._git(root, "notes", "--ref=gate", "remove", base)
+
+        # exact base cwd, env and argv; archive holds the base tree, not the candidate's
+        seen = {}
+
+        def snapshot(cwd):
+            seen["cwd"] = cwd
+            seen["files"] = sorted(os.listdir(os.path.join(cwd, "crates/tests")))
+            with open(os.path.join(cwd, "crates/tests/a.rs")) as f:
+                seen["a"] = f.read()
+            return self._list_out(self._count_tests(cwd))
+
+        g, mod, calls = self._floor(root, lambda r: self._six(2), list_out_fn=snapshot)
+        self.assertTrue(g.checks[-1][2], g.checks[-1])
+        self.assertEqual(g.unit_floor["minimum"], 1)
+        self.assertEqual(g.checks[-1][3], "2 passed")
+        discovery = [c for c in calls if "--list" in c["cmd"]]
+        self.assertEqual(len(discovery), 1)
+        d = discovery[0]
+        self.assertEqual(d["cmd"], ["cargo", "test", "--release", "--locked", *self.PKGS, "--lib", "--", "--list"])
+        self.assertEqual(d["name"], "unit tests base list")
+        self.assertTrue(d["cwd"].startswith(g.dir + os.sep), d["cwd"])
+        parent = os.path.dirname(d["cwd"])
+        self.assertTrue(os.path.basename(parent).startswith("unit-floor-"), parent)
+        self.assertEqual(seen["cwd"], d["cwd"])
+        self.assertEqual(seen["files"], ["a.rs"])
+        self.assertIn("fn t1()", seen["a"])
+        self.assertNotIn("fn t2()", seen["a"])
+        self.assertEqual(d["env"], {
+            "CUDA_VISIBLE_DEVICES": "", "TENYAK_HOLD": "0",
+            "CARGO_TARGET_DIR": os.path.join(parent, "target"),
+            "TENYAK_KERNEL_DIR": os.path.join(d["cwd"], "kernels"),
+        })
+        self.assertEqual(d["real"], False)
+        candidate = [c for c in calls if "--list" not in c["cmd"]]
+        self.assertEqual(len(candidate), 1)
+        self.assertEqual(candidate[0]["cmd"],
+                         ["cargo", "test", "--release", "-q", *self.PKGS, "--lib", "--", "--nocapture"])
+        self.assertEqual(candidate[0]["env"], mod.CPU_ENV)
+        self.assertFalse([x for x in os.listdir(g.dir) if x.startswith("unit-floor-")])
+
+        # partial, failed, zero and malformed base listings fail; never fall back to zero
+        cases = [
+            ("rc", dict(list_rc=1, list_out_fn=lambda c: "error: could not compile `x`\n"), "cannot build/list"),
+            ("partial", dict(list_out_fn=lambda c: self._list_out(386, summaries=5)), "5 libtest summaries"),
+            ("zero", dict(list_out_fn=lambda c: self._list_out(0)), "no lib tests"),
+            ("benchmarks", dict(list_out_fn=lambda c: self._list_out(1, benchmarks=1)), "benchmarks"),
+            ("mismatch", dict(list_out_fn=lambda c: self._list_out(3, lines=[f"crate::t{i}: test" for i in range(4)])),
+             "4 test lines, summaries say 3"),
+        ]
+        for name, kw, needle in cases:
+            with self.subTest(listing=name):
+                g, mod, _ = self._floor(root, lambda r: self._six(1), **kw)
+                self.assertFalse(g.checks[-1][2], g.checks[-1])
+                self.assertIn(base[:9], g.checks[-1][3])
+                self.assertIn(needle, g.checks[-1][3])
+                self.assertIsNone(g.unit_floor["minimum"])
+                self.assertFalse([x for x in os.listdir(g.dir) if x.startswith("unit-floor-")])
+
+        # no main at all is refused with a fetch hint, without running cargo
+        nomain = self._repo("nomain", {"crates/tests/a.rs": "#[test]\nfn t() {}\n"})
+        self._git(nomain, "branch", "-m", "main", "topic")
+        g, mod, calls = self._floor_gate(nomain, lambda r: self._six(1))
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.unit_floor_row(self.PKGS)
+        self.assertFalse(g.checks[-1][2])
+        self.assertIn("fetch", g.checks[-1][3])
+        self.assertEqual(calls, [])
+
+        # a local-only main that is the candidate without note evidence requires a fetched main
+        lon = self._repo("localmain", {"crates/tests/a.rs": "#[test]\nfn t() {}\n"})
+        g, mod, calls = self._floor_gate(lon, lambda r: self._six(1))
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.unit_floor_row(self.PKGS)
+        self.assertFalse(g.checks[-1][2])
+        self.assertIn("local-only main candidate", g.checks[-1][3])
+        self.assertEqual(calls, [])
+        # ... while independent note evidence on that commit is accepted
+        lsha = self._head(lon)
+        self._note(lon, lsha, 1)
+        g, mod, calls = self._floor_gate(lon, lambda r: self._six(1))
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.unit_floor_row(self.PKGS)
+        self.assertTrue(g.checks[-1][2], g.checks[-1])
+        self.assertEqual(g.unit_floor["minimum"], 1)
+        self.assertEqual(g.unit_floor["source"], f"note {lsha}")
+
+        # HEAD == refs/remotes/tenyak/main without a note is a fetched base, not a
+        # local-only candidate: private discovery counts it (pass N, fail N-1)
+        rh = self._repo("remotehead", {"crates/tests/a.rs": "#[test]\nfn t() {}\n"})
+        rh_sha = self._head(rh)
+        self._git(rh, "update-ref", "refs/remotes/tenyak/main", rh_sha)
+        g, mod, calls = self._floor_gate(rh, lambda r: self._six(5),
+                                         list_out_fn=lambda cwd: self._list_out(5))
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.unit_floor_row(self.PKGS)
+        self.assertTrue(g.checks[-1][2], g.checks[-1])
+        self.assertEqual(g.unit_floor["base"], rh_sha)
+        self.assertEqual(g.unit_floor["minimum"], 5)
+        self.assertEqual(g.unit_floor["source"], "generated base list")
+        self.assertTrue(any(c["name"] == "unit tests base list" for c in calls))
+        g, mod, calls = self._floor_gate(rh, lambda r: self._six(4),
+                                         list_out_fn=lambda cwd: self._list_out(5))
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.unit_floor_row(self.PKGS)
+        self.assertFalse(g.checks[-1][2])
+        self.assertIn("4 passed < min 5", g.checks[-1][3])
+
+        # the remote main is preferred over a local main that moved ahead of it
+        rem = self._repo("remotes", {"crates/tests/a.rs": "#[test]\nfn t0() {}\n"})
+        rb = self._head(rem)
+        self._git(rem, "checkout", "-q", "-b", "topic", rb)
+        with open(os.path.join(rem, "TOPIC"), "w") as f:
+            f.write("t\n")
+        self._commit(rem, "topic")
+        self._git(rem, "checkout", "-q", "main")
+        with open(os.path.join(rem, "MAIN"), "w") as f:
+            f.write("m\n")
+        self._commit(rem, "local main ahead")
+        self._git(rem, "update-ref", "refs/remotes/tenyak/main", rb)
+        self._git(rem, "checkout", "-q", "topic")
+        self.assertEqual(mod.unit_base(rem), rb)
+        # origin/main is next, then one unique other remote main; two others are ambiguous
+        self._git(rem, "update-ref", "-d", "refs/remotes/tenyak/main")
+        self._git(rem, "update-ref", "refs/remotes/origin/main", rb)
+        self.assertEqual(mod.unit_base(rem), rb)
+        self._git(rem, "update-ref", "-d", "refs/remotes/origin/main")
+        self._git(rem, "update-ref", "refs/remotes/upstream/main", rb)
+        self.assertEqual(mod.unit_base(rem), rb)
+        self._git(rem, "update-ref", "refs/remotes/other/main", rb)
+        with self.assertRaises(mod.UnitFloorError) as x:
+            mod.unit_base(rem)
+        self.assertIn("multiple remote main refs", str(x.exception))
+        self._git(rem, "update-ref", "-d", "refs/remotes/upstream/main")
+        self._git(rem, "update-ref", "-d", "refs/remotes/other/main")
+        # a criss-cross history has two merge bases: refused, never silently one
+        cc = self._repo("crisscross", {"crates/tests/a.rs": "#[test]\nfn t0() {}\n"})
+        r0 = self._head(cc)
+        self._git(cc, "checkout", "-q", "-b", "left", r0)
+        with open(os.path.join(cc, "L"), "w") as f:
+            f.write("l\n")
+        left = self._commit(cc, "left")
+        self._git(cc, "checkout", "-q", "-b", "right", r0)
+        with open(os.path.join(cc, "R"), "w") as f:
+            f.write("r\n")
+        right = self._commit(cc, "right")
+        self._git(cc, "checkout", "-q", "left")
+        self._git(cc, "merge", "--no-ff", "-q", "--no-edit", right)
+        m1 = self._head(cc)
+        self._git(cc, "checkout", "-q", "right")
+        self._git(cc, "merge", "--no-ff", "-q", "--no-edit", left)
+        m2 = self._head(cc)
+        self._git(cc, "update-ref", "refs/heads/main", m2)
+        self._git(cc, "checkout", "-q", "left")
+        with self.assertRaises(mod.UnitFloorError) as x:
+            mod.unit_base(cc)
+        self.assertIn("ambiguous history", str(x.exception))
+
+    def test_unit_floor_removal(self):
+        """The real unit callback with synthetic six-summary cargo output: growth,
+        loss, exact/stale/wrong/invalid acknowledgements, report round trip, the
+        #87/#137 refusals, and the other four CPU targets' unchanged thresholds."""
+        root = self._repo("removal", {
+            "tools/gate": "gate\n",
+            "crates/tests/a.rs": "#[test]\nfn t1() {}\n",
+        })
+        base = self._head(root)
+        self._note(root, base, 100)
+        self._git(root, "checkout", "-q", "-b", "topic", base)
+        with open(os.path.join(root, "TIP"), "w") as f:
+            f.write("tip\n")
+        tip = self._commit(root, "tip")
+
+        def emitted(g, sha):
+            g.stages = ["unit", "fast", "cpu", "sanitize", "correct", "exact", "perf"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = g.finish(sha, False, time.time() - 60)
+            self.assertEqual(rc, 0)
+            data = json.loads(pathlib.Path(g.dir, "report.json").read_text())
+            report = pathlib.Path(g.dir, "report.md").read_text()
+            return data, report
+
+        # growth: 101 >= 100; row text stays exactly "N passed"
+        g, mod, _ = self._floor(root, lambda r: self._six(101))
+        self.assertTrue(g.checks[-1][2], g.checks[-1])
+        self.assertEqual(g.checks[-1][3], "101 passed")
+        self.assertEqual(g.unit_floor, {"base": base, "source": f"note {base}", "minimum": 100,
+                                         "observed": 101, "acknowledged": None})
+        data, report = emitted(g, tip)
+        self.assertEqual(data["unit_floor"], g.unit_floor)
+        self.assertIn(f"unit floor: base {base}, source note {base}, minimum 100, observed 101", report)
+        self.assertEqual(mod.unit_note_count(report, tip), 101)
+        note_text = self._git(root, "notes", "--ref=gate", "show", tip).stdout
+        self.assertIn("# gate PASS: " + tip[:9], note_text)
+        self.assertIn("unit floor:", note_text)
+        self.assertEqual(mod.unit_note_count(note_text, tip), 101)
+
+        # loss fails without an acknowledgement
+        g, _, _ = self._floor(root, lambda r: self._six(99))
+        self.assertFalse(g.checks[-1][2])
+        self.assertIn("99 passed < min 100", g.checks[-1][3])
+        self.assertEqual(g.unit_floor["observed"], 99)
+
+        # exact acknowledgement passes, keeps row text, is recorded outside the table,
+        # and the emitted PASS feeds back to the note reader as the new count
+        g, mod, _ = self._floor(root, lambda r: self._six(99), ack=[["1", "184"]])
+        self.assertTrue(g.checks[-1][2], g.checks[-1])
+        self.assertEqual(g.checks[-1][3], "99 passed")
+        self.assertEqual(g.unit_floor["acknowledged"], {"delta": 1, "issue": 184})
+        data, report = emitted(g, tip)
+        self.assertEqual(data["unit_floor"]["acknowledged"], {"delta": 1, "issue": 184})
+        self.assertIn("acknowledged delta 1 (#184)", report)
+        self.assertEqual(mod.unit_note_count(report, tip), 99)
+
+        # stale and wrong acknowledgements: no loss, larger loss, smaller loss, zero remaining
+        for out, ack in ((100, [["1", "184"]]), (98, [["1", "184"]]), (99, [["2", "184"]]),
+                         (100, [["100", "184"]])):
+            with self.subTest(out=out, ack=ack):
+                g, _, _ = self._floor(root, lambda r, n=out: self._six(n), ack=ack)
+                self.assertFalse(g.checks[-1][2], g.checks[-1])
+                self.assertEqual(g.unit_floor["observed"], None if ack[0][0] == "100" else out)
+
+        # invalid acknowledgements: zero, leading zero, plus, underscore, non-ASCII digit, duplicate
+        for raw in ([["0", "184"]], [["1", "0"]], [["+1", "184"]], [["01", "184"]], [["1_0", "184"]],
+                    [["１", "184"]], [["1", "184"], ["1", "185"]]):
+            with self.subTest(bad_ack=raw):
+                g, _, _ = self._floor(root, lambda r: self._six(99), ack=raw)
+                self.assertFalse(g.checks[-1][2], g.checks[-1])
+        # the CLI refuses invalid/repeated/unit-less acknowledgements before any run directory
+        for argv in (["fast", "--ack-lib-removal", "1", "184"],
+                     ["unit", "--ack-lib-removal", "1", "184", "--ack-lib-removal", "2", "185"],
+                     ["unit", "--ack-lib-removal", "+1", "184"],
+                     ["unit", "--ack-lib-removal", "0", "184"],
+                     ["unit", "--ack-lib-removal", "1", "01"]):
+            with self.subTest(argv=argv):
+                cli = gate_module()
+                old = sys.argv
+                sys.argv = ["tools/gate", *argv]
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        with self.assertRaises(SystemExit) as x:
+                            cli.main()
+                    self.assertEqual(x.exception.code, 2, err.getvalue())
+                    self.assertIn("--ack-lib-removal", err.getvalue())
+                finally:
+                    sys.argv = old
+
+        # every #87/#137 refusal stays, with ample passing tests and with a valid ack
+        refusals = [
+            ("missing summaries", self._six(100, summaries=5), None, 0, "summaries"),
+            ("ignored", self._six(100, ignored=2), None, 0, "ignored"),
+            ("filtered", self._six(100, filtered=1), None, 0, "filtered out"),
+            ("failed field", self._six(100, failed=1), None, 0, "failed fields"),
+            ("failed summary", self._six(100, failed=1, status="FAILED"), None, 0, "FAILED"),
+            ("rc nonzero", self._six(100), None, 1, "rc=1"),
+            ("printed skip", self._six(100, skip=True), None, 0, "forbidden output"),
+            ("skip with valid ack", self._six(99, skip=True), [["1", "184"]], 0, "forbidden output"),
+        ]
+        for name, out, ack, rc, needle in refusals:
+            with self.subTest(refusal=name):
+                g, _, _ = self._floor(root, lambda r, o=out: o, ack=ack, test_rc=rc)
+                self.assertFalse(g.checks[-1][2], g.checks[-1])
+                self.assertIn(needle, g.checks[-1][3])
+
+        # the other four CPU targets keep their hand-set thresholds and forbid markers
+        g, mod, _ = self._floor_gate(root, lambda r: self._six(100))
+        captured = {}
+
+        def fake_cargo_test(stage, name, cmd, min_passed, forbid=None, env=None, **kw):
+            captured[name] = (min_passed, forbid)
+
+        g.cargo_test = fake_cargo_test
+        for stage, name, fn in g.unit_items():
+            if name in ("ffi_check tests", "sampler tests", "tokenizer crosscheck", "doc tests"):
+                fn()
+        self.assertEqual(captured, {
+            "ffi_check tests": (18, None),
+            "sampler tests": (16, None),
+            "tokenizer crosscheck": (10, "skipping: no vocabulary"),
+            "doc tests": (2, None),
+        })
 
 
 if __name__ == "__main__":

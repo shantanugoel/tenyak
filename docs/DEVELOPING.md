@@ -270,6 +270,25 @@ that need checkpoint weights or an optional checkpoint — Inkling-2-Mini's stor
 the FP8 config — are standalone targets in `crates/tenyak-model/tests/`, run at the
 start of the `inkling` and `fp8` stages.
 
+**The `--lib` floor comes from the main base's gate evidence, never a literal.**
+`unit / unit tests` takes the merge-base of `HEAD` with the main ref
+(`refs/remotes/tenyak/main`, else `origin/main`, a unique other remote main, else local
+`main`) and reads `refs/notes/gate` on that base — or on its second parent, only when
+the merge commit has the same tree. A usable note is a clean default-environment PASS
+with every non-optional stage and exactly one `unit / unit tests / pass / N passed`
+row; a branch's own note never lowers the floor. Publish and fetch notes after each
+merge (`git push tenyak refs/notes/gate`, `git fetch tenyak
+refs/notes/gate:refs/notes/gate`); without usable evidence the gate counts the base's
+`--lib` tests in a private `git archive` copy (an extra base build — fetched notes
+avoid it), and fails rather than fall back to zero. Never edit the floor to make a
+count fit. A deliberate net test removal must be acknowledged exactly:
+`tools/gate unit --ack-lib-removal COUNT ISSUE` (both positive decimals, given once,
+only when the unit stage runs), e.g. `--ack-lib-removal 1 184` for 386 → 385. It is
+refused when stale, larger or smaller than the actual loss, or when it would leave no
+tests; a loss without it fails, and the next merged, tested main tree establishes the
+new count. The report records the base, source, minimum and observed count outside
+the check table (and in `report.json` as `unit_floor`).
+
 The checkpoints, fixtures, drafters, prompt sets, KV formats and each preset's
 published floors live in [`bench/models.toml`](../bench/models.toml), which
 `tools/gate` loads with Python 3.11+'s `tomllib`: one `[models.<id>]` per real
