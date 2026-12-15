@@ -616,10 +616,12 @@ impl CodedState {
 
     /// [`Self::disable`] without logging: the memory plan already emitted the
     /// one downgrade line (C5).
+    ///
+    /// Clears the plans unconditionally: the late packing check calls this
+    /// after temporarily replacing `phase` with `Off` in [`Self::advance`],
+    /// so a phase guard here would leave the dropped matrices queued and
+    /// pack them anyway.
     pub(crate) fn disable_silent(&mut self) {
-        if matches!(self.phase, Phase::Off) {
-            return;
-        }
         self.plan.clear();
         self.views.clear();
         self.hc_plan.clear();
@@ -952,6 +954,32 @@ mod tests {
     #[should_panic(expected = "used twice")]
     fn duplicate_keys_panic() {
         let _ = plan_entries(vec![(lab(1), store(1, 4096, 2048)), (lab(1), store(2, 4096, 2048))], false);
+    }
+
+    #[test]
+    fn disable_silent_clears_plans_even_when_phase_is_off() {
+        let item = PlanItem {
+            key: 0,
+            src: ItemSrc::Ptr(std::ptr::null()),
+            n: 2048,
+            k: 4096,
+            ks: 1,
+            plain_decode: true,
+            raw_pct: coded::MAX_RAW_BLOCK_PCT,
+        };
+        let mut st = CodedState {
+            mode: CodedMode::On,
+            plan: vec![item],
+            views: vec![LabelView { key: 0, item: 0, row0: 0, n: 2048 }],
+            hc_plan: vec![PlanItem { key: 1, ..item }],
+            phase: Phase::Off,
+            started: None,
+            blocked_s: 0.0,
+            ready_after_s: None,
+        };
+        st.disable_silent();
+        assert!(st.plan.is_empty() && st.views.is_empty() && st.hc_plan.is_empty());
+        assert!(st.nothing_to_pack());
     }
 
     #[test]

@@ -307,21 +307,32 @@ charges the selected slab plus scratch while background loader staging is gone
 (the foreground staging pair persists). `Engine::build`, `memplan` and
 `tenyak-serve` all project this object; the old `Qwen4Plan`/`dflash_bytes` and
 ad-hoc coded/prefix guards are gone. `memguard::MarginPolicy` owns the one
-startup allowance `STARTUP_UNMODELED = 2 GiB` (provisional until #114; evidence
-in the #113 decision and 18-row comparison), the 8 GiB optional floor and HC's
-1 GiB live drift (9 GiB). Static capacity uses `total`: `required peak + 2 GiB`
-and a corrected forecast `total - max(T, H + gap)` (H is the historical
-subtotal without newly itemised rows, gap 8.7 GiB Qwen / 10.1 GiB Inkling;
-provisional until #114). Live admission uses the fresh `MemAvailable`: the
-required check, then optional dense/RAM at `whole peak + 8 GiB` and HC at
-`whole peak + 9 GiB`. Missing values or `TENYAK_SKIP_MEMGUARD=1` follow the
-existing guard semantics, while structural validation and total/warmer checks
-remain. Late checks reuse the same plan with the updated outstanding rows
-(pending weights, remaining pooled pages, pending slab/scratch, lazy growth);
-they only downgrade still-unallocated choices. `memplan` and the startup log
-print minimum `MemAvailable` to boot, keep dense and keep HC, one line per
-automatic downgrade (requested, effective, failed comparison), and
-`[memory] effective_peak_bytes=N`.
+startup allowance `STARTUP_UNMODELED = 3328 MiB` (3.25 GiB = 3,489,660,928 B;
+provisional until #114; user-approved after the #113 policy decisions, 18-row
+comparison, six boot smokes and max-context replays), the 8 GiB optional
+floor and HC's 1 GiB live drift (9 GiB). Under this reserve the published
+Inkling fp8 1M rows with the disk tier, vision, or both, the Qwen BF16/fp8
+768k MTP rows and the bare Qwen FP8/bf16 768k MTP rows need more than 115 GiB
+free and refuse there; the README's recommended contexts still boot at
+110 GiB. Static capacity uses `total`: `required peak + 3.25 GiB` and a
+corrected forecast `total - max(T, H + gap)` (H is the
+historical subtotal without newly itemised rows, gap 8.7 GiB Qwen / 10.1 GiB
+Inkling; provisional until #114). Live admission uses the fresh
+`MemAvailable`: the required check, then optional dense/RAM at `whole peak +
+8 GiB` and HC at `whole peak + 9 GiB`. Missing values or
+`TENYAK_SKIP_MEMGUARD=1` follow the existing guard semantics, while structural
+validation and total/warmer checks remain. Late checks reuse the same plan
+with the updated outstanding rows (pending weights, remaining pooled pages,
+pending slab/scratch, lazy growth); they only downgrade still-unallocated
+choices. `memplan` and the startup log print the minimum `MemAvailable` to
+boot, the **plan-level** figures to keep dense and keep HC, the required peak,
+the four phase peaks (Boot/Warm/Steady/LongPrefill), one line per automatic
+downgrade (requested, effective, failed comparison), and
+`[memory] effective_peak_bytes=N`. Keeping dense or HC live needs about 2–3 GiB
+more than the plan-level figures, because the pack-time live check also sees
+the unmodeled draw. Boot smokes record the startup residual `R_boot = draw −
+allocated slab − required_peak` (with `effective_peak` residual informational)
+and the memory/RSS breakdown.
 
 ### 3.1 Loader
 

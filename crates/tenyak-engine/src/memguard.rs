@@ -10,14 +10,24 @@
 /// The fixed startup allowance above the itemised required peak, provisional
 /// until #114.
 ///
-/// Evidence: the #113 policy decision (tmp/plan75/113/advisor-decision.md,
-/// 2026-12-15) and the 18-row comparison in revision1.csv.  512 MiB
-/// undercovers the measured Qwen residual on this no-swap unified-memory box,
-/// while 4 GiB on the full itemised peak rejects the published Inkling
-/// bf16 576k and fp8 1M rows at 115 GiB.  Every production comparison and
+/// Evidence: the #113 policy decisions (tmp/plan75/113/advisor-decision.md and
+/// advisor-decision-2.md, 2026-12-15), the 18-row comparison in revision1.csv,
+/// the six boot smokes and the max-context replays.  512 MiB undercovers the
+/// measured Qwen residual on this no-swap unified-memory box, and 4 GiB on the
+/// full itemised peak rejects the published Inkling bf16 576k row at 115 GiB.
+/// 2 GiB undercovered the startup basis (R_boot 1.868 GiB in smoke 1, and
+/// older max-context runs at 2.6-3.0 GiB); the user approved **3.25 GiB**
+/// (3328 MiB = 3,489,660,928 B) so every measured R_boot and long-run peak
+/// is covered by the startup reserve.  Under this reserve the published
+/// Inkling fp8 1M rows with the disk tier, vision, or both, the Qwen BF16/fp8
+/// 768k MTP rows and the bare Qwen FP8/bf16 768k MTP rows need more than
+/// 115 GiB free and refuse there; the README's recommended contexts still
+/// boot at 110 GiB.  Known limit: it is calibrated for startup and does not
+/// guarantee unlimited request-time growth; a later live check still drops
+/// optional coding on the 8/9 GiB floors.  Every production comparison and
 /// display uses this one constant; nothing derives a margin from the old
 /// subtotal, the peak, or an estimated old veto.
-pub const STARTUP_UNMODELED: u64 = 2u64 << 30;
+pub const STARTUP_UNMODELED: u64 = 3328u64 << 20;
 
 /// The optional-feature floor: MemAvailable kept free with a selected optional
 /// feature (dense coding, the prefix RAM store) resident.
@@ -201,8 +211,8 @@ mod tests {
     #[test]
     fn startup_policy_boundary() {
         let p = MarginPolicy::DEFAULT;
-        assert_eq!(p.startup_unmodeled, 2u64 << 30);
-        assert_eq!(p.startup_unmodeled, 2_147_483_648);
+        assert_eq!(p.startup_unmodeled, 3328u64 << 20);
+        assert_eq!(p.startup_unmodeled, 3_489_660_928);
         assert_eq!(p.late_margin, 512 << 20);
         assert_eq!(p.optional_floor, 8u64 << 30);
         assert_eq!(p.hc_floor(), 9u64 << 30);

@@ -64,6 +64,14 @@ pub fn format_lines(plan: &MemoryPlan) -> Vec<String> {
         m.hc.map(|b| format!("{:.4} GiB", crate::memguard::gib(b)))
             .unwrap_or_else(|| "n/a".into()),
     )];
+    v.push(format!("[memory] required_peak_bytes={}", plan.required_peak));
+    let phases = plan
+        .phases()
+        .iter()
+        .map(|p| format!("{}={}", p.kind.name(), p.peak_bytes))
+        .collect::<Vec<_>>()
+        .join(" ");
+    v.push(format!("[memory] phases: {phases}"));
     v.push(format!("[memory] effective_peak_bytes={}", plan.effective_peak_bytes));
     v
 }

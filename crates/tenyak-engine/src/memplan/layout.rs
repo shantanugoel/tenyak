@@ -918,7 +918,13 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         .iter()
         .find(|p| p.kind == PhaseKind::Steady)
         .map_or(0, |p| p.peak_bytes);
-    let lazy_extra_bytes = long_peak_bytes.saturating_sub(steady_attach_bytes);
+    // Only the future lazy rows count as outstanding at a late check;
+    // background worker staging is gone by packing and already excluded from
+    // `pack_base_bytes`, so take its difference out of the phase delta.
+    let worker_bytes = ledger.totals(&worker_stage_ids).map_err(PlanError::Invalid)?.bytes;
+    let lazy_extra_bytes = long_peak_bytes
+        .saturating_sub(worker_bytes)
+        .saturating_sub(steady_attach_bytes);
 
     Ok(LayoutFacts {
         ledger,
@@ -1590,7 +1596,13 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         .iter()
         .find(|p| p.kind == PhaseKind::Steady)
         .map_or(0, |p| p.peak_bytes);
-    let lazy_extra_bytes = long_peak_bytes.saturating_sub(steady_attach_bytes);
+    // Only the future lazy rows count as outstanding at a late check;
+    // background worker staging is gone by packing and already excluded from
+    // `pack_base_bytes`, so take its difference out of the phase delta.
+    let worker_bytes = ledger.totals(&worker_stage_ids).map_err(PlanError::Invalid)?.bytes;
+    let lazy_extra_bytes = long_peak_bytes
+        .saturating_sub(worker_bytes)
+        .saturating_sub(steady_attach_bytes);
 
     Ok(LayoutFacts {
         ledger,

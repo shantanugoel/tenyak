@@ -55,14 +55,19 @@ listed in each model's file as "absolute max, not recommended". Each config was 
 
 The KV cache is allocated up front, so the minimum is reached while the weights warm (Qwen4) or at the long prefill
 (Inkling) and does not depend much on how full the slot is. The memory plan is one itemised plan for both models
-(`memplan::MemoryPlan`, [DESIGN.md](../DESIGN.md#3-memory-plan)). Until #114 calibrates it, a fixed **2 GiB startup
-allowance** (`STARTUP_UNMODELED`) is added to the required peak; optional features (the dense/HC coded copy and the
-prefix store RAM) are held to an **8 GiB floor** of live `MemAvailable` (HC to 9 GiB, its 1 GiB live drift). `memplan`
-and the server startup log print the minimum `MemAvailable` to boot, to keep dense and to keep HC, plus one line per
-automatic downgrade. Boot smokes check the measured start and minimum against the logged `effective_peak_bytes`: a
-draw more than 2 GiB above the planned peak stops the change for review. The tightest recommended Qwen4 DFlash2
-preset (Qwen4 FP8, bf16 KV, 640k, vision and disk on) needs about 113 GiB free to keep dense coding and about 114.6 GiB
-for HC (it boots from 104.7 GiB). The historical tables below predate #112/#113; their old `memplan` columns
+(`memplan::MemoryPlan`, [DESIGN.md](../DESIGN.md#3-memory-plan)). Until #114 calibrates it, a fixed **3.25 GiB (3328
+MiB) startup allowance** (`STARTUP_UNMODELED`, provisional until #114) is added to the required peak; optional
+features (the dense/HC coded copy and the prefix store RAM) are held to an **8 GiB floor** of live `MemAvailable`
+(HC to 9 GiB, its 1 GiB live drift). Configurations that now need more than 115 GiB free under this reserve —
+Inkling fp8 1M with the disk tier, vision, or both, Qwen BF16/fp8 768k with MTP, and bare Qwen FP8/bf16 768k with
+MTP — refuse at 115 GiB. `memplan` and the server startup log print the minimum `MemAvailable` to boot, and the
+**plan-level** figures to keep dense and to keep HC, plus one line per automatic downgrade. Keeping dense or HC live
+needs about 2–3 GiB more than those plan-level figures, because the pack-time live check also sees the unmodeled
+draw. Boot smokes record the startup residual `R_boot = draw − allocated slab − required_peak` (the `effective_peak`
+residual is informational), check the measured minimum and OOM count, and check coding. The tightest recommended
+Qwen4 DFlash2 row (Qwen4 BF16, fp8 KV, 640k, vision and disk on) boots from 105.94 GiB; its plan-level dense minimum
+is about 112.95 GiB and HC about 114.61 GiB (keeping them live needs ~2–3 GiB more). The historical tables below
+predate #112/#113; their old `memplan` columns
 overstated the real minimum by 8–9 GiB for Qwen4 and 9.5–10 GiB for Inkling (CUDA context, allocator slack and
 buffers the old plan left out), and are kept as dated observations, not as current guarantees. Both models plan
 GPU-free now: `memplan` reads configs, weight headers and `/proc/meminfo`, never CUDA or weight payloads.
