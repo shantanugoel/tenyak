@@ -242,6 +242,55 @@ fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
     DeviceBuf::new(bytes.max(16)).map_err(|e| format!("dflash {what}: cuda {e}"))
 }
 
+/// The drafter's buffers, in the order they are allocated (every row
+/// carries `dbuf`'s 16-byte floor).  Pure: no GPU, no environment; `fp8`
+/// is the caller's flag and `host_len` the packed weights' length.
+pub(crate) fn dflash_rows(
+    host_len: usize,
+    fp8: bool,
+    slots: usize,
+    max_rows: usize,
+    vocab: usize,
+) -> BufTable {
+    let b = MAX_BLOCK * slots.max(1);
+    let (tkv, tki) = dk::topk_scratch_bytes(b);
+    let mut rows = BufTable::new("dflash drafter");
+    rows.push(BufRow::device("w", host_len.max(16)));
+    if fp8 {
+        rows.push(BufRow::device("wq", (host_len / 2).max(16)));
+    }
+    rows.push(BufRow::device("cache", (slots * NL * RING * KVROW * 2).max(16)));
+    rows.push(BufRow::device("taps", (max_rows * NTAP * H * 2).max(16)));
+    rows.push(BufRow::device("ctx_proj", (max_rows * H * 2).max(16)));
+    rows.push(BufRow::device("ctx_kv", (max_rows * NL * 512 * 2).max(16)));
+    rows.push(BufRow::device("ids", (b * 4).max(16)));
+    rows.push(BufRow::device("anchor", (slots.max(1) * 4).max(16)));
+    rows.push(BufRow::device("x", (b * H * 2).max(16)));
+    rows.push(BufRow::device("r", (b * H * 2).max(16)));
+    rows.push(BufRow::device("n", (b * H * 2).max(16)));
+    rows.push(BufRow::device("n2", (b * H * 2).max(16)));
+    rows.push(BufRow::device("cproj", (b * 512 * 2).max(16)));
+    rows.push(BufRow::device("qkv", (b * QKV * 2).max(16)));
+    rows.push(BufRow::device("att", (b * H * 2).max(16)));
+    rows.push(BufRow::device("g", (b * FF * 2).max(16)));
+    rows.push(BufRow::device("u", (b * FF * 2).max(16)));
+    rows.push(BufRow::device("act", (b * FF * 2).max(16)));
+    rows.push(BufRow::device("logits", (b * vocab * 2).max(16)));
+    rows.push(BufRow::device("tk_v", tkv.max(16)));
+    rows.push(BufRow::device("tk_i", tki.max(16)));
+    rows.push(BufRow::device("cand_v", (b * 16 * 4).max(16)));
+    rows.push(BufRow::device("cand_i", (b * 16 * 4).max(16)));
+    rows.push(BufRow::device("ctrl_v", (b * 16 * 4).max(16)));
+    rows.push(BufRow::device("ctrl_i", (b * 16 * 4).max(16)));
+    rows.push(BufRow::device("mrg_v", (b * 16 * 4).max(16)));
+    rows.push(BufRow::device("mrg_i", (b * 16 * 4).max(16)));
+    rows.push(BufRow::device("hp", (b * RANK * 2).max(16)));
+    rows.push(BufRow::device("out", (b * 4).max(16)));
+    rows.push(BufRow::device("ml", (MAX_BLOCK * 16 * NSPLIT * 2 * 4).max(16)));
+    rows.push(BufRow::device("acc", (MAX_BLOCK * 16 * NSPLIT * 128 * 4).max(16)));
+    rows
+}
+
 impl DflashDraft {
     /// Load `dir/model.safetensors` and allocate the per-slot rings and the
     /// tap buffers for forwards of up to `max_rows` rows.
@@ -329,42 +378,7 @@ impl DflashDraft {
         // The drafter's buffers, in the order they are allocated (every row
         // carries `dbuf`'s 16-byte floor).
         let fp8 = std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false);
-        let b = MAX_BLOCK * slots.max(1);
-        let (tkv, tki) = dk::topk_scratch_bytes(b);
-        let mut rows = BufTable::new("dflash drafter");
-        rows.push(BufRow::device("w", host.len().max(16)));
-        if fp8 {
-            rows.push(BufRow::device("wq", (host.len() / 2).max(16)));
-        }
-        rows.push(BufRow::device("cache", (slots * NL * RING * KVROW * 2).max(16)));
-        rows.push(BufRow::device("taps", (max_rows * NTAP * H * 2).max(16)));
-        rows.push(BufRow::device("ctx_proj", (max_rows * H * 2).max(16)));
-        rows.push(BufRow::device("ctx_kv", (max_rows * NL * 512 * 2).max(16)));
-        rows.push(BufRow::device("ids", (b * 4).max(16)));
-        rows.push(BufRow::device("anchor", (slots.max(1) * 4).max(16)));
-        rows.push(BufRow::device("x", (b * H * 2).max(16)));
-        rows.push(BufRow::device("r", (b * H * 2).max(16)));
-        rows.push(BufRow::device("n", (b * H * 2).max(16)));
-        rows.push(BufRow::device("n2", (b * H * 2).max(16)));
-        rows.push(BufRow::device("cproj", (b * 512 * 2).max(16)));
-        rows.push(BufRow::device("qkv", (b * QKV * 2).max(16)));
-        rows.push(BufRow::device("att", (b * H * 2).max(16)));
-        rows.push(BufRow::device("g", (b * FF * 2).max(16)));
-        rows.push(BufRow::device("u", (b * FF * 2).max(16)));
-        rows.push(BufRow::device("act", (b * FF * 2).max(16)));
-        rows.push(BufRow::device("logits", (b * vocab * 2).max(16)));
-        rows.push(BufRow::device("tk_v", tkv.max(16)));
-        rows.push(BufRow::device("tk_i", tki.max(16)));
-        rows.push(BufRow::device("cand_v", (b * 16 * 4).max(16)));
-        rows.push(BufRow::device("cand_i", (b * 16 * 4).max(16)));
-        rows.push(BufRow::device("ctrl_v", (b * 16 * 4).max(16)));
-        rows.push(BufRow::device("ctrl_i", (b * 16 * 4).max(16)));
-        rows.push(BufRow::device("mrg_v", (b * 16 * 4).max(16)));
-        rows.push(BufRow::device("mrg_i", (b * 16 * 4).max(16)));
-        rows.push(BufRow::device("hp", (b * RANK * 2).max(16)));
-        rows.push(BufRow::device("out", (b * 4).max(16)));
-        rows.push(BufRow::device("ml", (MAX_BLOCK * 16 * NSPLIT * 2 * 4).max(16)));
-        rows.push(BufRow::device("acc", (MAX_BLOCK * 16 * NSPLIT * 128 * 4).max(16)));
+        let rows = dflash_rows(host.len(), fp8, slots, max_rows, vocab);
         let mut cur = rows.cursor().map_err(|e| e.to_string())?;
         let mut next = |name: &'static str, what: &str| -> Result<DeviceBuf, String> {
             let bytes = cur.next_device(name, None).map_err(|e| e.to_string())?;
@@ -796,5 +810,45 @@ impl crate::runner::Qwen4Runner {
         let slot = unsafe { (self.ws.slots.as_ptr() as *const i32).add(r0) };
         dk::ctx_write(s, df.ctx_kv.as_ptr(), n, NL, df.wp(df.knorm_all), pos, slot, df.cache.as_ptr(), RING, THETA, EPS)
             .map_err(e("write"))
+    }
+}
+
+#[cfg(test)]
+mod bufspec_tests {
+    //! CPU only: the DFlash2 drafter's request table.
+    use super::*;
+    use tenyak_cuda::bufspec::BufBacking;
+
+    /// The rows in allocation order, each with the 16-byte floor; the fp8 copy
+    /// of the weights is the only optional row.
+    #[test]
+    fn bufspec_dflash_rows() {
+        for (fp8, slots, max_rows) in [(false, 1usize, 8usize), (true, 2, 17), (false, 0, 1)] {
+            let ctx = format!("fp8={fp8} slots={slots} rows={max_rows}");
+            let host_len = 4096;
+            let vocab = 248_320;
+            let table = dflash_rows(host_len, fp8, slots, max_rows, vocab);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let r = table.rows();
+            assert_eq!(r.len(), if fp8 { 31 } else { 30 }, "{ctx}");
+            assert_eq!(r[0].key(), ("w", None), "{ctx}");
+            assert_eq!(r[0].spec.bytes, host_len.max(16), "{ctx}");
+            assert_eq!(r[1].key(), if fp8 { ("wq", None) } else { ("cache", None) }, "{ctx}");
+            assert!(
+                r.iter().all(|row| row.backing == BufBacking::Device && !row.is_alias() && row.index.is_none()),
+                "{ctx}"
+            );
+            // every row is at least the 16-byte floor
+            assert!(r.iter().all(|row| row.spec.bytes >= 16), "{ctx}");
+            let b = MAX_BLOCK * slots.max(1);
+            assert_eq!(table.total(BufBacking::Device).unwrap(), r.iter().map(|x| x.spec.bytes).sum::<usize>(), "{ctx}");
+            assert_eq!(r.iter().find(|x| x.spec.name == "ids").map(|x| x.spec.bytes), Some((b * 4).max(16)), "{ctx}");
+            // the cursor hands the rows out in that order
+            let mut cur = table.cursor().unwrap();
+            for row in r {
+                assert_eq!(cur.next_device(row.spec.name, None).unwrap(), row.spec.bytes, "{ctx}");
+            }
+            cur.finish().unwrap();
+        }
     }
 }

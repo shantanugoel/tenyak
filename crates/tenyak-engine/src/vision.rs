@@ -619,9 +619,13 @@ impl VisionWorkspace {
     }
 }
 
-/// The one row a grown `cu` is allocated from.
+/// The one row a grown `cu` is allocated from, with the 256-byte floor.
+fn cu_specs(bytes: usize) -> BufTable {
+    BufTable::from_rows("vision cu", [BufRow::device("cu", bytes.max(FLOOR))])
+}
+
 fn grow_cu(bytes: usize) -> Result<DeviceBuf, String> {
-    let table = BufTable::from_rows("vision cu", [BufRow::device("cu", bytes.max(FLOOR))]);
+    let table = cu_specs(bytes);
     let mut cur = table.cursor().map_err(|e| e.to_string())?;
     let buf = alloc(&mut cur, "cu", "vision cu")?;
     cur.finish().map_err(|e| e.to_string())?;
@@ -1485,11 +1489,22 @@ mod bufspec_c4_tests {
         }
     }
 
-    /// The grown `cu` is its own one-row request.
+    /// The grown `cu` is its own one-row request, with the 256-byte floor the
+    /// workspace's rows carry (the production table `grow_cu` allocates from).
     #[test]
     fn bufspec_vision_cu_row() {
-        let table = BufTable::from_rows("vision cu", [BufRow::device("cu", 8192)]);
-        table.validate().unwrap();
-        assert_eq!(table.total(BufBacking::Device).unwrap(), 8192);
+        for bytes in [0usize, 16, 256, 8192] {
+            let ctx = format!("bytes={bytes}");
+            let table = cu_specs(bytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows().len(), 1, "{ctx}");
+            assert_eq!(table.rows()[0].key(), ("cu", None), "{ctx}");
+            assert_eq!(table.rows()[0].spec.bytes, bytes.max(256), "{ctx}");
+            assert_eq!(table.total(BufBacking::Device).unwrap(), bytes.max(256), "{ctx}");
+            // the cursor hands out exactly that row
+            let mut cur = table.cursor().unwrap();
+            assert_eq!(cur.next_device("cu", None).unwrap(), bytes.max(256), "{ctx}");
+            cur.finish().unwrap();
+        }
     }
 }

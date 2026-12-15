@@ -755,14 +755,16 @@ impl Inkling2StatePlan {
         paged: bool,
         kv_dtype: KvDtype,
     ) -> Result<Self, String> {
-        inkling2_kv_dtype_ok(kv_dtype)?;
         inkling2_moed_max_t_ok()?;
         let g = if paged { tenyak_cuda::VmmRange::granularity() } else { 1 };
         Self::with_granularity(cfg, slots, max_len, paged, kv_dtype, g)
     }
 
     /// The plan for a VMM granularity `g`: pure, with no driver query and no
-    /// environment (only [`Inkling2StatePlan::new`] validates those).
+    /// environment.  It refuses what [`Inkling2StatePlan::new`] refuses -- an
+    /// unsupported KV dtype, and a paged plan whose granularity is 0 (the
+    /// CUDA virtual memory API is not available) -- so #113's GPU-free caller
+    /// cannot accept a configuration the engine would reject.
     pub fn with_granularity(
         cfg: &Inkling2TextConfig,
         slots: usize,
@@ -771,6 +773,10 @@ impl Inkling2StatePlan {
         kv_dtype: KvDtype,
         g: usize,
     ) -> Result<Self, String> {
+        inkling2_kv_dtype_ok(kv_dtype)?;
+        if paged && g == 0 {
+            return Err("kv_k: the CUDA virtual memory API is not available".into());
+        }
         let visits = cfg.effective_visits();
         let num_global_visits = visits.iter().filter(|&&(_, p, _)| cfg.is_global_layer(p)).count();
         let num_swa_visits = visits.len() - num_global_visits;
@@ -4415,6 +4421,7 @@ mod tests {
             (1usize, 64usize, KvDtype::Bf16, false, 1usize),
             (2, 256, KvDtype::Fp8, false, 1),
             (2, 4096, KvDtype::Bf16, true, 2 << 20),
+            (2, 4096, KvDtype::Bf16, true, 64 << 10),
             (0, 64, KvDtype::Bf16, false, 1),
         ] {
             let ctx = format!("{slots}x{len} {} paged={paged} g={g}", dt.name());
@@ -4457,6 +4464,17 @@ mod tests {
             assert_eq!(r[3].spec.bytes, plan.num_swa_visits * slots * plan.swa_kv_slice, "{ctx}");
             assert_eq!(r[9].spec.bytes, plan.num_visits * slots * plan.hidden_sconv_slice, "{ctx}");
         }
+        // the pure plan refuses what `new` refuses: an unsupported KV dtype,
+        // and a paged plan whose granularity is 0 (#113's GPU-free caller)
+        let e = Inkling2StatePlan::with_granularity(&cfg, 2, 256, false, KvDtype::Nvfp4, 1)
+            .expect_err("nvfp4 must be refused");
+        assert!(e.contains("bf16 and fp8"), "{e}");
+        let e = Inkling2StatePlan::with_granularity(&cfg, 2, 4096, true, KvDtype::Bf16, 0)
+            .expect_err("a paged plan with no granularity must be refused");
+        assert!(e.contains("virtual memory API"), "{e}");
+        // a dense plan never reads the granularity
+        Inkling2StatePlan::with_granularity(&cfg, 2, 256, false, KvDtype::Bf16, 0)
+            .expect("a dense plan has no granularity to check");
     }
 
     #[test]

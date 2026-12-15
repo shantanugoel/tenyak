@@ -420,6 +420,68 @@ pub fn plan_state_with_granularity(
     }
 }
 
+/// The resolved sizes the DSpark workspace's table is built from.
+pub(crate) struct DsparkWorkspaceSizes {
+    pub cap_tokens: usize,
+    pub ntaps: usize,
+    pub h: usize,
+    pub kv_dim: usize,
+    pub ingest_meta_bytes: usize,
+    pub max_batch: usize,
+    pub max_rows: usize,
+    pub qkv_dim: usize,
+    pub q_dim: usize,
+    pub inter: usize,
+    pub block_size: usize,
+    pub nq: usize,
+    pub hd: usize,
+    pub gamma: usize,
+    pub vocab_unpadded: usize,
+    pub rank: usize,
+    pub fold_val: usize,
+    pub fold_idx: usize,
+}
+
+/// The DSpark workspace's buffers, in the order they are allocated (every
+/// row carries the 16-byte floor `dbuf` / `pbuf` apply).  Pure: no GPU, no
+/// environment.
+pub(crate) fn dspark_workspace_rows(s: &DsparkWorkspaceSizes) -> BufTable {
+    let mut rows = BufTable::new("dspark workspace");
+    rows.push(BufRow::device("taps", (s.cap_tokens * s.ntaps * s.h * 2).max(16)));
+    rows.push(BufRow::device("ctx_mix", (s.cap_tokens * s.h * 2).max(16)));
+    rows.push(BufRow::device("ctx_kv", (s.cap_tokens * 2 * s.kv_dim * 2).max(16)));
+    rows.push(BufRow::device("ingest_meta", s.ingest_meta_bytes.max(16)));
+    rows.push(BufRow::pinned("ingest_stage", s.ingest_meta_bytes.max(16)));
+    rows.push(BufRow::device("anchor_ids", (s.max_batch * 4).max(16)));
+    rows.push(BufRow::pinned("anchor_stage", (s.max_batch * 4).max(16)));
+    rows.push(BufRow::device("anchor_emb", (s.max_batch * s.h * 2).max(16)));
+    rows.push(BufRow::device("x", (s.max_rows * s.h * 2).max(16)));
+    rows.push(BufRow::device("n", (s.max_rows * s.h * 2).max(16)));
+    rows.push(BufRow::device("n2", (s.max_rows * s.h * 2).max(16)));
+    rows.push(BufRow::device("qkv", (s.max_rows * s.qkv_dim * 2).max(16)));
+    rows.push(BufRow::device("att", (s.max_rows * s.q_dim * 2).max(16)));
+    rows.push(BufRow::device("gu", (s.max_rows * 2 * s.inter * 2).max(16)));
+    rows.push(BufRow::device("act", (s.max_rows * s.inter * 2).max(16)));
+    rows.push(BufRow::device("ml", (s.block_size * s.nq * NSPLIT * 2 * 4).max(16)));
+    rows.push(BufRow::device("acc", (s.block_size * s.nq * NSPLIT * s.hd * 4).max(16)));
+    rows.push(BufRow::device("draft_hidden", (s.max_batch * s.gamma * s.h * 2).max(16)));
+    rows.push(BufRow::device("base_logits", (s.max_batch * s.gamma * s.vocab_unpadded * 2 + 32).max(16)));
+    rows.push(BufRow::device("f_rnn_batch", (s.max_batch * s.h * 2).max(16)));
+    rows.push(BufRow::device("rnn_state_a", (s.max_batch * s.rank * 2).max(16)));
+    rows.push(BufRow::device("rnn_state_b", (s.max_batch * s.rank * 2).max(16)));
+    rows.push(BufRow::device("latent", (s.max_batch * s.rank * 2).max(16)));
+    rows.push(BufRow::device("rnn_in", (s.max_batch * (2 * s.rank + 2 * s.h) * 2).max(16)));
+    rows.push(BufRow::device("rnn_proj_out", (s.max_batch * 3 * s.rank * 2).max(16)));
+    rows.push(BufRow::device("prev_tok", (s.max_batch * 4).max(16)));
+    rows.push(BufRow::device("out_toks", (s.max_batch * s.gamma * 4).max(16)));
+    rows.push(BufRow::device("out_probs", (s.max_batch * s.gamma * 4).max(16)));
+    rows.push(BufRow::pinned("out_tok_stage", (s.max_batch * s.gamma * 4).max(16)));
+    rows.push(BufRow::pinned("out_prob_stage", (s.max_batch * s.gamma * 4).max(16)));
+    rows.push(BufRow::device("fold_val", s.fold_val.max(16)));
+    rows.push(BufRow::device("fold_idx", s.fold_idx.max(16)));
+    rows
+}
+
 /// The drafter's per-sequence state as `load_with_lt` allocates it, computed
 /// without allocating: `(committed, kv)`, where `committed` is what `load`
 /// backs up front and `kv` the bytes of its full-attention layers' K/V rows at
@@ -794,39 +856,26 @@ impl DsparkDrafter {
         let (fv, fi) = dk::dspark_fold_scratch_bytes(max_batch);
         // the workspace's buffers, in the order they are allocated (every row
         // carries the 16-byte floor `dbuf` / `pbuf` apply)
-        let mut wrows = BufTable::new("dspark workspace");
-        wrows.push(BufRow::device("taps", (cap_tokens * ntaps * h * 2).max(16)));
-        wrows.push(BufRow::device("ctx_mix", (cap_tokens * h * 2).max(16)));
-        wrows.push(BufRow::device("ctx_kv", (cap_tokens * 2 * kv_dim * 2).max(16)));
-        wrows.push(BufRow::device("ingest_meta", ingest_meta_bytes.max(16)));
-        wrows.push(BufRow::pinned("ingest_stage", ingest_meta_bytes.max(16)));
-        wrows.push(BufRow::device("anchor_ids", (max_batch * 4).max(16)));
-        wrows.push(BufRow::pinned("anchor_stage", (max_batch * 4).max(16)));
-        wrows.push(BufRow::device("anchor_emb", (max_batch * h * 2).max(16)));
-        wrows.push(BufRow::device("x", (max_rows * h * 2).max(16)));
-        wrows.push(BufRow::device("n", (max_rows * h * 2).max(16)));
-        wrows.push(BufRow::device("n2", (max_rows * h * 2).max(16)));
-        wrows.push(BufRow::device("qkv", (max_rows * qkv_dim * 2).max(16)));
-        wrows.push(BufRow::device("att", (max_rows * q_dim * 2).max(16)));
-        wrows.push(BufRow::device("gu", (max_rows * 2 * inter * 2).max(16)));
-        wrows.push(BufRow::device("act", (max_rows * inter * 2).max(16)));
-        wrows.push(BufRow::device("ml", (block_size * nq * NSPLIT * 2 * 4).max(16)));
-        wrows.push(BufRow::device("acc", (block_size * nq * NSPLIT * hd * 4).max(16)));
-        wrows.push(BufRow::device("draft_hidden", (max_batch * gamma * h * 2).max(16)));
-        wrows.push(BufRow::device("base_logits", (max_batch * gamma * vocab_unpadded * 2 + 32).max(16)));
-        wrows.push(BufRow::device("f_rnn_batch", (max_batch * h * 2).max(16)));
-        wrows.push(BufRow::device("rnn_state_a", (max_batch * rank * 2).max(16)));
-        wrows.push(BufRow::device("rnn_state_b", (max_batch * rank * 2).max(16)));
-        wrows.push(BufRow::device("latent", (max_batch * rank * 2).max(16)));
-        wrows.push(BufRow::device("rnn_in", (max_batch * (2 * rank + 2 * h) * 2).max(16)));
-        wrows.push(BufRow::device("rnn_proj_out", (max_batch * 3 * rank * 2).max(16)));
-        wrows.push(BufRow::device("prev_tok", (max_batch * 4).max(16)));
-        wrows.push(BufRow::device("out_toks", (max_batch * gamma * 4).max(16)));
-        wrows.push(BufRow::device("out_probs", (max_batch * gamma * 4).max(16)));
-        wrows.push(BufRow::pinned("out_tok_stage", (max_batch * gamma * 4).max(16)));
-        wrows.push(BufRow::pinned("out_prob_stage", (max_batch * gamma * 4).max(16)));
-        wrows.push(BufRow::device("fold_val", fv.max(16)));
-        wrows.push(BufRow::device("fold_idx", fi.max(16)));
+        let wrows = dspark_workspace_rows(&DsparkWorkspaceSizes {
+            cap_tokens,
+            ntaps,
+            h,
+            kv_dim,
+            ingest_meta_bytes,
+            max_batch,
+            max_rows,
+            qkv_dim,
+            q_dim,
+            inter,
+            block_size,
+            nq,
+            hd,
+            gamma,
+            vocab_unpadded,
+            rank,
+            fold_val: fv,
+            fold_idx: fi,
+        });
         let mut wcur = wrows.cursor().map_err(|e| e.to_string())?;
         let mut wbytes = |name: &'static str, pinned: bool| -> Result<usize, String> {
             if pinned {
@@ -2090,7 +2139,10 @@ impl DsparkDrafter {
 
 #[cfg(test)]
 mod tests {
-    use super::{ingest_cap_specs, plan_state_with_granularity, DsparkStatePlan};
+    use super::{
+        dspark_workspace_rows, ingest_cap_specs, plan_state_with_granularity, DsparkStatePlan,
+        DsparkWorkspaceSizes,
+    };
     use tenyak_cuda::bufspec::{BufBacking, BufTable};
 
     /// The two buffers one ingest growth allocates, in allocation order, both
@@ -2130,14 +2182,21 @@ mod tests {
     /// reservation, and `kv_fresh` rounds like the bank does.
     #[test]
     fn bufspec_dspark_state_plan() {
-        let mtp = tiny_mtp();
+        let base = tiny_mtp();
+        let nl = base.num_hidden_layers;
+        let mut all_local = base.clone();
+        all_local.local_layer_ids = (0..nl).collect();
+        let mut no_local = base.clone();
+        no_local.local_layer_ids = Vec::new();
+        for (label, mtp) in [("mixed", base), ("all-local", all_local), ("no-local", no_local)] {
         for (slots, len, paged, g) in [
             (1usize, 64usize, false, 1usize),
             (2, 256, false, 1),
             (2, 4096, true, 2 << 20),
+            (2, 4096, true, 64 << 10),
             (0, 64, false, 1),
         ] {
-            let ctx = format!("{slots}x{len} paged={paged} g={g}");
+            let ctx = format!("{label} {slots}x{len} paged={paged} g={g}");
             let plan: DsparkStatePlan = plan_state_with_granularity(&mtp, slots, len, paged, g);
             let table = BufTable::from_rows("dspark state", plan.specs());
             table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
@@ -2169,5 +2228,84 @@ mod tests {
                 assert_eq!(plan.committed(), plan.kv_len_bytes + plan.swa_bytes + plan.f_rnn_bytes + plan.kv_bytes(), "{ctx}");
             }
         }
+        }
+    }
+
+    /// The workspace's rows, in allocation order, each with the 16-byte floor;
+    /// the ingest pair is device metadata plus pinned staging.
+    #[test]
+    fn bufspec_dspark_workspace_rows() {
+        let s = DsparkWorkspaceSizes {
+            cap_tokens: 8,
+            ntaps: 2,
+            h: 64,
+            kv_dim: 32,
+            ingest_meta_bytes: 1024,
+            max_batch: 2,
+            max_rows: 16,
+            qkv_dim: 96,
+            q_dim: 64,
+            inter: 128,
+            block_size: 8,
+            nq: 4,
+            hd: 16,
+            gamma: 7,
+            vocab_unpadded: 1000,
+            rank: 8,
+            fold_val: 4096,
+            fold_idx: 2048,
+        };
+        let table = dspark_workspace_rows(&s);
+        table.validate().unwrap();
+        let r = table.rows();
+        assert_eq!(r.len(), 32);
+        assert_eq!(r[0].key(), ("taps", None));
+        assert_eq!(r[0].spec.bytes, 8 * 2 * 64 * 2);
+        assert!(r.iter().all(|row| row.spec.bytes >= 16));
+        let meta = r.iter().find(|x| x.spec.name == "ingest_meta").unwrap();
+        let stage = r.iter().find(|x| x.spec.name == "ingest_stage").unwrap();
+        assert_eq!(meta.backing, BufBacking::Device);
+        assert_eq!(stage.backing, BufBacking::Pinned);
+        assert_eq!(meta.spec.bytes, 1024);
+        assert_eq!(stage.spec.bytes, 1024);
+        // the pinned rows are host staging, not device payload
+        let pinned: usize = r.iter().filter(|x| x.backing == BufBacking::Pinned).map(|x| x.spec.bytes).sum();
+        assert_eq!(table.total(BufBacking::Pinned).unwrap(), pinned);
+        assert_eq!(table.committed().unwrap(), table.total(BufBacking::Device).unwrap());
+        // the cursor hands the rows out in that order
+        let mut cur = table.cursor().unwrap();
+        for row in r {
+            let bytes = if row.backing == BufBacking::Pinned {
+                cur.next_pinned(row.spec.name, None).unwrap()
+            } else {
+                cur.next_device(row.spec.name, None).unwrap()
+            };
+            assert_eq!(bytes, row.spec.bytes);
+        }
+        cur.finish().unwrap();
+        // a zero-sized request still asks for the floor
+        let zero = DsparkWorkspaceSizes {
+            cap_tokens: 0,
+            ntaps: 0,
+            h: 0,
+            kv_dim: 0,
+            ingest_meta_bytes: 0,
+            max_batch: 0,
+            max_rows: 0,
+            qkv_dim: 0,
+            q_dim: 0,
+            inter: 0,
+            block_size: 0,
+            nq: 0,
+            hd: 0,
+            gamma: 0,
+            vocab_unpadded: 0,
+            rank: 0,
+            fold_val: 0,
+            fold_idx: 0,
+        };
+        let t0 = dspark_workspace_rows(&zero);
+        t0.validate().unwrap();
+        assert!(t0.rows().iter().all(|row| row.spec.bytes >= 16));
     }
 }
