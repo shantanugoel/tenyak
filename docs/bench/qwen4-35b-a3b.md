@@ -263,11 +263,12 @@ route to mostly different experts.
   almost no page cache for the 38 GiB n-gram table (with fp8 KV: 98.4 GiB). Outputs are bit-identical (`qsaselcheck`, exactcheck at
   16k/128k/512k, `rowinv`, `schedbench`, `detcheck`). The 1M row above was not
   re-run. **#71 adds the hyper-connection part to that copy** (the 162 trunk down / up matrices, about 0.66 GiB
-  at this drafter, 3.42 GiB in all), which `memplan` holds to 16.7 GiB of plan headroom — the 8 GiB floor plus
-  the 8.0–8.7 GiB by which a plan overstates the real minimum — and drops first and alone below that line, with
-  the dense copy untouched (4 × 512k BF16 / bf16 sits at 3.9, so that row's plan does not move). Every figure in
-  this paragraph is `dad706b`'s; with the larger slab the four recommended rows plan 104.0 / 91.2 / 102.9 / 104.6 GiB
-  (headroom 17.7 / 30.5 / 18.8 / 17.1), all above the 16.7 GiB line, so every one keeps the HC part.
+  at this drafter, 3.42 GiB in all); under the old plan projection `memplan` held it to 16.7 GiB of plan
+  headroom and dropped it first and alone below that line, with the dense copy untouched. Every figure in
+  this paragraph is `dad706b`'s; the old projection planned the four recommended rows at 104.0 / 91.2 / 102.9 /
+  104.6 GiB. The itemised plan (#113) instead holds the coded copy to 8 GiB of live `MemAvailable` (HC 9 GiB
+  with its 1 GiB drift): all four recommended DFlash2 maxima keep dense + HC at 115 GiB, and the tightest needs
+  about 113 GiB free to keep dense and 114.6 GiB for HC.
 - Each sequence needs 61.6 MiB of fixed state plus 20.62 KiB per token
   (bf16 KV).
 - With BF16 weights, 4 × 512k with bf16 KV plans 117.8 GiB of 121.7 (headroom
