@@ -5,7 +5,7 @@
     tools/docrefs FILE...   # only these files, relative to the current directory
                             # (a scratch copy, for a negative control)
 
-A reference is a path (`crates/tenyak-engine/src/mtp.rs`) or a bare name
+A reference is a path (`crates/tenyak-engine/src/arch/qwen4/mtp.rs`) or a bare name
 (`mtp.rs`), optionally followed by `:LINE` or `:LINE-LINE`.  It resolves when a
 tracked `.rs` file matches it (the path itself, or any path ending in it, which
 is how a bare name matches) and, with a line range, when some match is at least

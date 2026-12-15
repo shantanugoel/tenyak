@@ -190,7 +190,7 @@ would not help: the prefill MoE runs at 15–33 of 103 TFLOP/s, latency-bound.)
 
 `mtp.*` is one extra decoder layer that drafts tokens for speculative
 decoding. transformers drops it, so the wiring follows vLLM and SGLang; the
-code is `crates/tenyak-engine/src/mtp.rs` (head, draft, sync) and `spec.rs`
+code is `crates/tenyak-engine/src/arch/qwen4/mtp.rs` (head, draft, sync) and `spec.rs`
 (verify, rollback), the reference `tools/oracle/mtp_ref.py` (upstream modules,
 this wiring). `mtpcheck` passes 23/23 on the tiny and real checkpoints,
 internals included — but a wiring error shared by `mtp.rs` and `mtp_ref.py`
@@ -359,9 +359,10 @@ the MoE (fused small-T GEMV path for decode and verify, a pipelined grouped
 mma GEMM for prefill), Gated DeltaNet (recurrent for decode, a parallel
 prepass + chunk scan for prefill), QSA (tensor-core indexer scoring, a
 tile-union tensor-core attention for prefill and a flash-decoding split for
-decode), hyper-connections, PLE and vision. A model is driven by a runner
-(`crates/tenyak-engine/src/runner/`); the scheduler does continuous batching
-with chunked prefill over a fixed number of slots.
+decode), hyper-connections, PLE and vision. A model is driven by its runner
+under `crates/tenyak-engine/src/arch/`, on the shared runtime in `runner/`; the
+scheduler does continuous batching with chunked prefill over a fixed number of
+slots.
 
 ### 5.1 Prefix cache (`crates/tenyak-engine/src/prefix.rs`)
 

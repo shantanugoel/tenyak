@@ -72,7 +72,7 @@ a 5000x4000 downscale.
 ## Inkling2 (`imageproc_inkling2.rs`)
 
 The `--lib` test `matches_hf_oracle_goldens_bit_exact` compares
-`crates/tenyak-engine/src/imageproc_inkling2.rs` with the checkpoint's own
+`crates/tenyak-engine/src/arch/inkling2/imageproc_inkling2.rs` with the checkpoint's own
 `Inkling2ImageProcessor`, bit for bit.  Generate its goldens once per checkout:
 
 ```bash
