@@ -17,8 +17,11 @@
 //!    a speculative verify's rows (T = 8, the row-invariant split), T = 40
 //!    (rows sharing the split), and T = 128 on the FMA kernel and on the
 //!    tensor-core kernel.  Each verify row must also equal its own one-row
-//!    call.  Control: one selected row's K scale x64 in the quantised cache
-//!    must change the output.
+//!    call.  The 16 x 2 x 256 shape at T = 128 proves the real TC arm (on the
+//!    quantised cache and its dequantised bf16 twin) and the FMA arm through
+//!    `QsaRan`; the 4 x 2 x 64 shape proves that a TC request falls back to FMA.
+//!    Control: one selected row's K scale x64 in the quantised cache must
+//!    change the output.
 //! 3. **Numbers** (informational): SQNR of the dequantised K/V and the
 //!    attention output's relative error against the original bf16 cache.
 //!
@@ -41,7 +44,7 @@
 
 use std::os::raw::c_void;
 
-use tenyak_cuda::kernels::{self, KvDtype};
+use tenyak_cuda::kernels::{self, KvDtype, QsaAttnMode, QsaAttnOpts, QsaCombine, QsaRan};
 use tenyak_cuda::nvfp4::{e2m1_code, e2m1_value, e4m3_to_f32, f32_to_e4m3};
 use tenyak_cuda::{bf16_to_f32, f32_to_bf16, inkling2, DeviceBuf, Stream};
 
@@ -65,6 +68,54 @@ fn arg(args: &[String], name: &str, d: usize) -> usize {
 
 fn rb(x: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(x))
+}
+
+#[derive(Default)]
+struct PathTally {
+    tc: usize,
+    fma_single: usize,
+    fma_split: usize,
+    unexpected: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArmKind {
+    Tc,
+    FmaSingle,
+    FmaSplit,
+}
+
+fn arm_kind(ran: QsaRan) -> Option<ArmKind> {
+    if ran.legacy {
+        return None;
+    }
+    if ran.tc && !ran.fma_single && !ran.fma_split && !ran.comb_online && !ran.comb_twopass {
+        Some(ArmKind::Tc)
+    } else if ran.fma_single && !ran.tc && !ran.fma_split && !ran.comb_online && !ran.comb_twopass {
+        Some(ArmKind::FmaSingle)
+    } else if ran.fma_split && ran.comb_twopass && !ran.comb_online && !ran.tc && !ran.fma_single {
+        Some(ArmKind::FmaSplit)
+    } else {
+        None
+    }
+}
+
+fn tally(t: &mut PathTally, ran: QsaRan) {
+    match arm_kind(ran) {
+        Some(ArmKind::Tc) => t.tc += 1,
+        Some(ArmKind::FmaSingle) => t.fma_single += 1,
+        Some(ArmKind::FmaSplit) => t.fma_split += 1,
+        None => t.unexpected += 1,
+    }
+}
+
+fn verify_expected(ran: QsaRan, want: ArmKind) -> bool {
+    arm_kind(ran) == Some(want)
+}
+
+/// The two-arm verifier for the T=128 case: a TC request must take TC and an FMA request FMA.
+fn verify_tc_and_fma(tc: QsaRan, fma: QsaRan) -> bool {
+    verify_expected(tc, ArmKind::Tc) && verify_expected(fma, ArmKind::FmaSingle)
 }
 
 /// E4M3 with round-toward-zero (the control's wrong rounding).
@@ -603,8 +654,12 @@ fn main() {
         b
     };
 
+    let mut paths = PathTally::default();
+    let mut arms_ok = true;
+    let mut fallback_ok = true;
     for shape in [Shape { hq: 16, hkv: 2, d: 256, budget: 2048 }, Shape { hq: 4, hkv: 2, d: 64, budget: 256 }] {
         let (hq, hkv, d, budget, ratio) = (shape.hq, shape.hkv, shape.d, shape.budget, 4usize);
+        let tc_shape = hq == 16 && hkv == 2 && d == 256;
         let w = budget + ratio - 1;
         let max_len = ctx + 8;
         let mut rng = Rng(7 + d as u64);
@@ -744,8 +799,7 @@ fn main() {
             let kq_dq = up_bf(&kdq);
             let vq_dq = up_bf(&vdq);
             // run `t` query rows starting at row r0 of the 128; `quant`: which cache
-            let run = |cache: u8, mode: &str, r0: usize, t: usize, kqb: &DeviceBuf, vqb: &DeviceBuf| -> Vec<u16> {
-                std::env::set_var("TENYAK_QSA_ATTN", mode);
+            let run = |cache: u8, opts: QsaAttnOpts, r0: usize, t: usize, kqb: &DeviceBuf, vqb: &DeviceBuf| -> (Vec<u16>, QsaRan) {
                 let out = DeviceBuf::new(t * hq * d * 2).unwrap();
                 let qrows = unsafe { q.as_ptr().add(r0 * hq * d * 2) } as *const c_void;
                 // the call writes its own rows first: give each cache what it
@@ -766,37 +820,91 @@ fn main() {
                 };
                 let ws_bytes = kernels::qsa_attention_workspace_bytes(t, 2, hq, hkv, d, w);
                 let ws = DeviceBuf::new(ws_bytes.max(256)).unwrap();
-                kernels::qsa_attention_gated_kv(
+                let ran = kernels::qsa_attention_gated_kv_with_opts(
                     &s, qrows, kr as *const c_void, vr as *const c_void, sel, kcache, vcache,
                     slot.as_ptr() as *const i32, pos.as_ptr() as *const i32, kl.as_ptr() as *mut i32,
                     out.as_ptr(), t, 2, max_len, hq, hkv, d, w, std::ptr::null(), 0, dt, sb,
-                    ws.as_ptr(), ws_bytes,
+                    ws.as_ptr(), ws_bytes, opts,
                 )
                 .unwrap();
                 s.sync().unwrap();
-                std::env::remove_var("TENYAK_QSA_ATTN");
                 let mut bits = vec![0u16; t * hq * d];
                 out.copy_to_host(&mut bits).unwrap();
-                bits
+                (bits, ran)
             };
+            let fma_opts = QsaAttnOpts { mode: QsaAttnMode::Fma, combine: QsaCombine::TwoPass };
+            let tc_opts = QsaAttnOpts { mode: QsaAttnMode::Tc, combine: QsaCombine::TwoPass };
             let mut outs = Vec::new();
-            for (name, mode, t) in [("decode T=1", "fma", 1), ("verify T=8", "fma", 8), ("T=40", "fma", 40),
-                                     ("FMA T=128", "fma", 128), ("tensor-core T=128", "tc", 128)] {
-                let a = run(0, mode, 0, t, &kq, &vq);
-                let b = run(1, mode, 0, t, &kq, &vq);
+            let mut tc_128 = QsaRan::default();
+            let mut fma_128 = QsaRan::default();
+            for (name, opts, t) in [
+                ("decode T=1", fma_opts, 1usize),
+                ("verify T=8", fma_opts, 8),
+                ("T=40", fma_opts, 40),
+                ("FMA T=128", fma_opts, 128),
+                ("tensor-core T=128", tc_opts, 128),
+            ] {
+                let (a, ra) = run(0, opts, 0, t, &kq, &vq);
+                let (b, rb) = run(1, opts, 0, t, &kq, &vq);
+                tally(&mut paths, ra);
+                tally(&mut paths, rb);
+                let want = if opts.mode == QsaAttnMode::Tc && tc_shape {
+                    ArmKind::Tc
+                } else if t == 128 {
+                    ArmKind::FmaSingle
+                } else {
+                    // other rows do not pin a single arm, but must be a modern arm
+                    ArmKind::FmaSplit
+                };
+                let row_ok = if t == 128 || opts.mode == QsaAttnMode::Tc {
+                    verify_expected(ra, want) && verify_expected(rb, want)
+                } else {
+                    arm_kind(ra).is_some() && arm_kind(rb).is_some()
+                };
+                if !row_ok {
+                    arms_ok = false;
+                    fail(format!(
+                        "{tag}: {name}: path check failed: quant={ra:?} bf16={rb:?}, expected {want:?}"
+                    ));
+                }
+                if name == "FMA T=128" {
+                    fma_128 = ra;
+                }
+                if name == "tensor-core T=128" {
+                    tc_128 = ra;
+                    if !tc_shape {
+                        fallback_ok &= verify_expected(ra, ArmKind::FmaSingle)
+                            && verify_expected(rb, ArmKind::FmaSingle)
+                            && !ra.tc
+                            && !rb.tc;
+                    }
+                }
                 let n = a.iter().zip(&b).filter(|(x, y)| x != y).count();
                 if n == 0 {
-                    println!("ok   {tag}: {name}: quantised cache == bf16 cache of its values, bit for bit ({} outputs)", a.len());
+                    println!("ok   {tag}: {name}: quantised cache == bf16 cache of its values, bit for bit ({} outputs) [quant={:?} bf16={:?}]", a.len(), arm_kind(ra), arm_kind(rb));
                 } else {
                     fail(format!("{tag}: {name}: {n} of {} outputs differ from the bf16 cache of the dequantised values", a.len()));
                 }
-                outs.push((name, mode, t, a));
+                outs.push((name, opts, t, a));
+            }
+            if tc_shape {
+                let pair_ok = verify_tc_and_fma(tc_128, fma_128);
+                arms_ok &= pair_ok;
+                if !pair_ok {
+                    fail(format!("{tag}: T=128 TC/FMA arms: tc={tc_128:?} fma={fma_128:?}"));
+                }
+            } else {
+                println!("ok   {tag}: tensor-core request at T=128 falls back to FMA (no TC)");
             }
             // a verify's rows == their own one-row calls
             let v8 = &outs[1].3;
             let mut n = 0;
             for r in 0..8 {
-                let one = run(0, "fma", r, 1, &kq, &vq);
+                let (one, ran) = run(0, fma_opts, r, 1, &kq, &vq);
+                tally(&mut paths, ran);
+                if ran.tc || ran.legacy {
+                    arms_ok = false;
+                }
                 n += one.iter().zip(&v8[r * hq * d..(r + 1) * hq * d]).filter(|(x, y)| x != y).count();
             }
             if n == 0 {
@@ -805,7 +913,17 @@ fn main() {
                 fail(format!("{tag}: verify rows differ from one-row calls in {n} outputs"));
             }
             // quality against the original bf16 cache (informational)
-            let orig = run(2, "tc", 0, 128, &kq, &vq);
+            let (orig, ran_orig) = run(2, tc_opts, 0, 128, &kq, &vq);
+            tally(&mut paths, ran_orig);
+            let orig_ok = if tc_shape {
+                verify_expected(ran_orig, ArmKind::Tc)
+            } else {
+                verify_expected(ran_orig, ArmKind::FmaSingle) && !ran_orig.tc
+            };
+            if !orig_ok {
+                arms_ok = false;
+                fail(format!("{tag}: original-cache T=128 path {ran_orig:?} (expected TC={tc_shape})"));
+            }
             let (mut se, mut sa) = (0f64, 0f64);
             for (x, y) in outs[4].3.iter().zip(&orig) {
                 let (x, y) = (bf16_to_f32(*x) as f64, bf16_to_f32(*y) as f64);
@@ -822,8 +940,12 @@ fn main() {
             let rsv = f32::from_le_bytes(kb2[at..at + 4].try_into().unwrap()) * 64.0;
             kb2[at..at + 4].copy_from_slice(&rsv.to_le_bytes());
             let kbad = up(&kb2);
-            for (name, mode, t, good) in [&outs[0], &outs[4]] {
-                let a = run(0, mode, 0, *t, &kbad, &vq);
+            for (name, opts, t, good) in [&outs[0], &outs[4]] {
+                let (a, ran) = run(0, *opts, 0, *t, &kbad, &vq);
+                tally(&mut paths, ran);
+                if ran.tc != (opts.mode == QsaAttnMode::Tc && tc_shape) || ran.legacy {
+                    arms_ok = false;
+                }
                 let n = a.iter().zip(good).filter(|(x, y)| x != y).count();
                 if n > 0 {
                     controls += 1;
@@ -837,11 +959,37 @@ fn main() {
     let (f, c) = inkling_arm(&s, ctx);
     fails += f;
     controls += c;
+    println!(
+        "kvq path tally: tc={} fma_single={} fma_split={} unexpected={}; fallback(4/2/64 without TC)={}",
+        paths.tc,
+        paths.fma_single,
+        paths.fma_split,
+        paths.unexpected,
+        if fallback_ok { "ok" } else { "FAILED" }
+    );
+    // the verifier must reject the same arm twice and a zero mask
+    let tc_arm = QsaRan { tc: true, ..QsaRan::default() };
+    let fma_arm = QsaRan { fma_single: true, ..QsaRan::default() };
+    let zero_arm = QsaRan::default();
+    let verifier_ok = verify_tc_and_fma(tc_arm, fma_arm)
+        && !verify_tc_and_fma(tc_arm, tc_arm)
+        && !verify_tc_and_fma(fma_arm, fma_arm)
+        && !verify_tc_and_fma(zero_arm, zero_arm)
+        && !verify_expected(zero_arm, ArmKind::Tc)
+        && !verify_expected(zero_arm, ArmKind::FmaSingle);
+    println!(
+        "verifier controls: same arm twice rejected, zero mask rejected -> {}",
+        if verifier_ok { "ok" } else { "FAILED" }
+    );
+    let path_ok = paths.unexpected == 0 && paths.tc > 0 && paths.fma_single > 0;
     println!("{controls} negative controls caught");
-    if fails == 0 {
+    if fails == 0 && arms_ok && fallback_ok && verifier_ok && path_ok {
         println!("kvqcheck: PASS");
     } else {
-        println!("kvqcheck: FAIL ({fails})");
+        println!(
+            "kvqcheck: FAIL ({fails} checks; arms_ok={arms_ok} fallback_ok={fallback_ok} verifier_ok={verifier_ok} paths={})",
+            path_ok
+        );
         std::process::exit(1);
     }
 }

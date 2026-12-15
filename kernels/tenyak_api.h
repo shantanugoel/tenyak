@@ -429,6 +429,30 @@ int ty_qsa_attention(const void *q, const void *k, const void *v, const int *out
                      void *k_cache, void *v_cache, const int *slot, const int *pos, int *kv_len,
                      void *out, int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                      void *workspace, size_t workspace_bytes, void *stream);
+/* Checked dispatchers behind ty_qsa_attention_gated_kv / ty_qsa_attention.  `mode`: -1 = the
+ * production default (TC-eligible), 0 = TC-eligible, 1 = FMA, 2 = BF16 legacy; `combine`: -1 =
+ * default (two-pass), 0 = two-pass, 1 = online.  Invalid options return -4 before any launch.
+ * `ran` (optional, host stack) receives TY_QSA_RAN_* after a successful launch only; TC is
+ * recorded only from ty_qsa_attention_tc_kv's `ran`. */
+#define TY_QSA_RAN_TC 1
+#define TY_QSA_RAN_LEGACY 2
+#define TY_QSA_RAN_FMA_SINGLE 4
+#define TY_QSA_RAN_FMA_SPLIT 8
+#define TY_QSA_RAN_COMB_ONLINE 16
+#define TY_QSA_RAN_COMB_TWOPASS 32
+int ty_qsa_attention_gated_kv_opts(const void *q, const void *k, const void *v,
+                                   const int *out_idx, void *k_cache, void *v_cache,
+                                   const int *slot, const int *pos, int *kv_len, void *out,
+                                   int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                                   const void *gate, int gate_ld, int kv_fmt,
+                                   long long slot_bytes, void *workspace,
+                                   size_t workspace_bytes, int mode, int combine, int *ran,
+                                   void *stream);
+int ty_qsa_attention_opts(const void *q, const void *k, const void *v, const int *out_idx,
+                          void *k_cache, void *v_cache, const int *slot, const int *pos,
+                          int *kv_len, void *out, int T, int S, int max_len, int Hq, int Hkv,
+                          int D, int W, void *workspace, size_t workspace_bytes, int mode,
+                          int combine, int *ran, void *stream);
 
 /* Test entry: one scoring launch over a finished pool, scorer picked by `mode` (no environment):
  * 0 = the legacy k_qsa_score with the production chunking, 1 = the decode scorer k_qsa_score_dec with

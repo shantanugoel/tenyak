@@ -297,6 +297,60 @@ extern "C" {
         workspace_bytes: usize,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_qsa_attention_gated_kv_opts(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out_idx: *const c_int,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        slot: *const c_int,
+        pos: *const c_int,
+        kv_len: *mut c_int,
+        out: *mut c_void,
+        t: c_int,
+        s: c_int,
+        max_len: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        w: c_int,
+        gate: *const c_void,
+        gate_ld: c_int,
+        kv_fmt: c_int,
+        slot_bytes: i64,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        mode: c_int,
+        combine: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_qsa_attention_opts(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out_idx: *const c_int,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        slot: *const c_int,
+        pos: *const c_int,
+        kv_len: *mut c_int,
+        out: *mut c_void,
+        t: c_int,
+        s: c_int,
+        max_len: c_int,
+        hq: c_int,
+        hkv: c_int,
+        d: c_int,
+        w: c_int,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        mode: c_int,
+        combine: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
 
     // ---- MoE -----------------------------------------------------------
     fn ty_moe_route(
@@ -862,6 +916,84 @@ pub fn qsa_attention_workspace_bytes(
     }
 }
 
+/// Which attention implementation [`qsa_attention_with_opts`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QsaAttnMode {
+    /// the tensor-core tile-union kernel when eligible (`T >= 64`), FMA otherwise
+    #[default]
+    Tc,
+    /// the FMA kernel
+    Fma,
+    /// the BF16-only legacy kernel
+    Legacy,
+}
+
+impl QsaAttnMode {
+    fn code(self) -> c_int {
+        match self {
+            QsaAttnMode::Tc => 0,
+            QsaAttnMode::Fma => 1,
+            QsaAttnMode::Legacy => 2,
+        }
+    }
+}
+
+/// Which split-KV combine [`qsa_attention_with_opts`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QsaCombine {
+    /// the two-pass max-then-sum combine
+    #[default]
+    TwoPass,
+    /// the serial online-softmax combine
+    Online,
+}
+
+impl QsaCombine {
+    fn code(self) -> c_int {
+        match self {
+            QsaCombine::TwoPass => 0,
+            QsaCombine::Online => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QsaAttnOpts {
+    pub mode: QsaAttnMode,
+    pub combine: QsaCombine,
+}
+
+/// What a successful `qsa_attention*_with_opts` call actually launched (never a request).
+pub const QSA_RAN_TC: i32 = 1;
+pub const QSA_RAN_LEGACY: i32 = 2;
+pub const QSA_RAN_FMA_SINGLE: i32 = 4;
+pub const QSA_RAN_FMA_SPLIT: i32 = 8;
+pub const QSA_RAN_COMB_ONLINE: i32 = 16;
+pub const QSA_RAN_COMB_TWOPASS: i32 = 32;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QsaRan {
+    pub tc: bool,
+    pub legacy: bool,
+    pub fma_single: bool,
+    pub fma_split: bool,
+    pub comb_online: bool,
+    pub comb_twopass: bool,
+}
+
+impl QsaRan {
+    pub fn from_bits(bits: i32) -> Self {
+        Self {
+            tc: bits & QSA_RAN_TC != 0,
+            legacy: bits & QSA_RAN_LEGACY != 0,
+            fma_single: bits & QSA_RAN_FMA_SINGLE != 0,
+            fma_split: bits & QSA_RAN_FMA_SPLIT != 0,
+            comb_online: bits & QSA_RAN_COMB_ONLINE != 0,
+            comb_twopass: bits & QSA_RAN_COMB_TWOPASS != 0,
+        }
+    }
+}
+
 /// [`qsa_attention`] over a KV cache of format `dtype` whose per-slot stride is
 /// `slot_bytes` (ignored for bf16, whose stride is `max_len` rows), with optional
 /// output gating (`out *= bf16(sigmoid(gate))`).
@@ -899,6 +1031,52 @@ pub fn qsa_attention_gated_kv(
             s.as_ptr(),
         )
     })
+}
+
+/// [`qsa_attention_gated_kv`] with explicit attention mode and combine options, returning the
+/// path a successful call actually launched.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attention_gated_kv_with_opts(
+    s: &Stream,
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out_idx: *const i32,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    slot: *const i32,
+    pos: *const i32,
+    kv_len: *mut i32,
+    out: *mut c_void,
+    t: usize,
+    slots: usize,
+    max_len: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+    gate: *const c_void,
+    gate_ld: usize,
+    dtype: KvDtype,
+    slot_bytes: usize,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    opts: QsaAttnOpts,
+) -> CudaResult<QsaRan> {
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_qsa_attention_gated_kv_opts(
+            q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
+            slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
+            gate, gate_ld as c_int, dtype.code(), slot_bytes as i64, workspace, workspace_bytes,
+            opts.mode.code(), opts.combine.code(), &mut ran, s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(QsaRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
 }
 
 pub fn qsa_norm_heads(
@@ -1072,6 +1250,48 @@ pub fn qsa_indexer(
             s.as_ptr(),
         )
     })
+}
+
+/// [`qsa_attention`] with explicit attention mode and combine options, returning the path a
+/// successful call actually launched.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attention_with_opts(
+    s: &Stream,
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out_idx: *const i32,
+    k_cache: *mut c_void,
+    v_cache: *mut c_void,
+    slot: *const i32,
+    pos: *const i32,
+    kv_len: *mut i32,
+    out: *mut c_void,
+    t: usize,
+    slots: usize,
+    max_len: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    w: usize,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    opts: QsaAttnOpts,
+) -> CudaResult<QsaRan> {
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_qsa_attention_opts(
+            q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, t as c_int,
+            slots as c_int, max_len as c_int, hq as c_int, hkv as c_int, d as c_int, w as c_int,
+            workspace, workspace_bytes, opts.mode.code(), opts.combine.code(), &mut ran,
+            s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(QsaRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
 }
 
 pub fn qsa_attention(

@@ -6,7 +6,11 @@
 //! share most groups, plus the tail group), runs the FMA kernel and the
 //! tensor-core kernel on the same inputs, and compares both against an fp64
 //! CPU reference on sampled rows.  A negative control corrupts one selection
-//! and must be detected.
+//! and must be detected.  The large `--t` case runs, and a T=64, Hkv=2 case
+//! with full scratch always runs too: it reaches the tensor-core path and the
+//! two-chunk FMA split, so both combines (two-pass and online) are exercised.
+//! Legacy runs between two modern calls to catch a stale cached mode.  Every
+//! call reports its observed path through `QsaRan`.
 //!
 //! ```text
 //! ./target/release/qsatccheck [--ctx 16384] [--t 1024] [--bench 3]
@@ -15,7 +19,10 @@
 use std::os::raw::c_void;
 use std::time::Instant;
 
-use tenyak_cuda::{bf16_to_f32, f32_to_bf16, kernels, DeviceBuf, Stream};
+use tenyak_cuda::kernels::{
+    self, QsaAttnMode, QsaAttnOpts, QsaCombine, QsaRan,
+};
+use tenyak_cuda::{bf16_to_f32, f32_to_bf16, DeviceBuf, Stream};
 
 struct Rng(u64);
 impl Rng {
@@ -44,19 +51,68 @@ fn hash(a: u64) -> f32 {
     r.unit()
 }
 
-fn main() {
-    knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
-    let ctx = arg(&args, "--ctx", 16384);
-    let t = arg(&args, "--t", 1024);
-    let bench = arg(&args, "--bench", 3);
-    let (hq, hkv, d, budget, ratio) = (16usize, 2usize, 256usize, 2048usize, 4usize);
+#[derive(Default)]
+struct PathTally {
+    tc: usize,
+    legacy: usize,
+    fma_single: usize,
+    fma_split_twopass: usize,
+    fma_split_online: usize,
+    unexpected: usize,
+}
+
+fn tally(t: &mut PathTally, ran: QsaRan) {
+    if ran.tc && !ran.legacy && !ran.fma_single && !ran.fma_split {
+        t.tc += 1;
+    } else if ran.legacy && !ran.tc && !ran.fma_single && !ran.fma_split {
+        t.legacy += 1;
+    } else if ran.fma_single && !ran.tc && !ran.legacy && !ran.fma_split {
+        t.fma_single += 1;
+    } else if ran.fma_split && ran.comb_twopass && !ran.comb_online && !ran.tc && !ran.legacy {
+        t.fma_split_twopass += 1;
+    } else if ran.fma_split && ran.comb_online && !ran.comb_twopass && !ran.tc && !ran.legacy {
+        t.fma_split_online += 1;
+    } else {
+        t.unexpected += 1;
+    }
+}
+
+fn modern_fma_ok(ran: QsaRan, split: bool) -> bool {
+    if split {
+        ran.fma_split && !ran.fma_single && !ran.tc && !ran.legacy
+    } else {
+        ran.fma_single && !ran.fma_split && !ran.tc && !ran.legacy
+    }
+}
+
+/// The combine verifier: the two-pass arm must have run the split + two-pass combine and the
+/// online arm the split + online combine with equal outputs.
+fn verify_combine_pair(a: QsaRan, b: QsaRan, equal: bool) -> bool {
+    equal
+        && a.fma_split
+        && a.comb_twopass
+        && !a.comb_online
+        && b.fma_split
+        && b.comb_online
+        && !b.comb_twopass
+}
+
+fn run_case(
+    ctx: usize,
+    t: usize,
+    bench: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    budget: usize,
+    ratio: usize,
+    tally_acc: &mut PathTally,
+) -> (bool, bool) {
     let w = budget + ratio - 1;
     let max_len = ctx + 8;
-    let p0 = ctx - t; // first query position
+    let p0 = ctx - t;
     let mut rng = Rng(42);
 
-    // KV cache [1][max_len][hkv][d], q [t][hq][d]
     let kv_n = max_len * hkv * d;
     let kc: Vec<f32> = (0..kv_n).map(|_| rng.unit()).collect();
     let vc: Vec<f32> = (0..kv_n).map(|_| rng.unit()).collect();
@@ -66,7 +122,6 @@ fn main() {
     let vc: Vec<f32> = vc.into_iter().map(rb).collect();
     let qv: Vec<f32> = qv.into_iter().map(rb).collect();
 
-    // selections
     let gsel = budget / ratio;
     let mut idx = vec![-1i32; t * w];
     for r in 0..t {
@@ -77,7 +132,6 @@ fn main() {
         let k_sel = gsel.min(cg);
         let mut gs: Vec<(f32, usize)> = (0..cg)
             .map(|g| {
-                // smooth in the query position: a per-group base plus a slow drift
                 let s = hash(g as u64 * 7 + 1) + 0.15 * hash((g as u64) << 20 ^ (p as u64 / 16));
                 (s, g)
             })
@@ -109,8 +163,6 @@ fn main() {
     let kcd = up_bf(&kc);
     let vcd = up_bf(&vc);
     let qd = up_bf(&qv);
-    // the call's own k/v rows are written into the cache by the kernel entry;
-    // pass exactly what the cache already holds
     let krows: Vec<f32> = kc[p0 * hkv * d..(p0 + t) * hkv * d].to_vec();
     let vrows: Vec<f32> = vc[p0 * hkv * d..(p0 + t) * hkv * d].to_vec();
     let kr = up_bf(&krows);
@@ -119,22 +171,40 @@ fn main() {
     let pos = up_i(&(0..t).map(|r| (p0 + r) as i32).collect::<Vec<_>>());
     let kvlen = up_i(&[p0 as i32]);
 
+    // Full scratch for this T: the T=64 case gets the two-chunk split and the
+    // tensor-core workspace, not the one-block fallback.
     let ws_bytes = kernels::qsa_attention_workspace_bytes(t, 1, hq, hkv, d, w);
     let attn_ws = DeviceBuf::new(ws_bytes.max(256)).unwrap();
 
-    let run = |sel: &DeviceBuf, mode: &str, iters: usize| -> (Vec<f32>, f64) {
-        std::env::set_var("TENYAK_QSA_ATTN", mode);
+    let run = |sel: &DeviceBuf, opts: QsaAttnOpts, iters: usize| -> (Vec<f32>, f64, QsaRan) {
         let out = DeviceBuf::new(t * hq * d * 2).unwrap();
         let mut best = f64::MAX;
+        let mut ran = QsaRan::default();
         for _ in 0..iters.max(1) {
             s.sync().unwrap();
             let t0 = Instant::now();
-            kernels::qsa_attention(
-                &s, qd.as_ptr() as *const c_void, kr.as_ptr() as *const c_void,
-                vr.as_ptr() as *const c_void, sel.as_ptr() as *const i32, kcd.as_ptr(),
-                vcd.as_ptr(), slot.as_ptr() as *const i32, pos.as_ptr() as *const i32,
-                kvlen.as_ptr() as *mut i32, out.as_ptr(), t, 1, max_len, hq, hkv, d, w,
-                attn_ws.as_ptr(), ws_bytes,
+            ran = kernels::qsa_attention_with_opts(
+                &s,
+                qd.as_ptr() as *const c_void,
+                kr.as_ptr() as *const c_void,
+                vr.as_ptr() as *const c_void,
+                sel.as_ptr() as *const i32,
+                kcd.as_ptr(),
+                vcd.as_ptr(),
+                slot.as_ptr() as *const i32,
+                pos.as_ptr() as *const i32,
+                kvlen.as_ptr() as *mut i32,
+                out.as_ptr(),
+                t,
+                1,
+                max_len,
+                hq,
+                hkv,
+                d,
+                w,
+                attn_ws.as_ptr(),
+                ws_bytes,
+                opts,
             )
             .unwrap();
             s.sync().unwrap();
@@ -142,23 +212,49 @@ fn main() {
         }
         let mut bits = vec![0u16; t * hq * d];
         out.copy_to_host(&mut bits).unwrap();
-        (bits.into_iter().map(bf16_to_f32).collect(), best)
+        (bits.into_iter().map(bf16_to_f32).collect(), best, ran)
     };
+    let tc_opts = QsaAttnOpts { mode: QsaAttnMode::Tc, combine: QsaCombine::TwoPass };
+    let legacy_opts = QsaAttnOpts { mode: QsaAttnMode::Legacy, combine: QsaCombine::TwoPass };
+    let fma_two = QsaAttnOpts { mode: QsaAttnMode::Fma, combine: QsaCombine::TwoPass };
+    let fma_online = QsaAttnOpts { mode: QsaAttnMode::Fma, combine: QsaCombine::Online };
 
     let seld = up_i(&idx);
-    let (o_fma, ms_fma) = run(&seld, "fma", bench);
-    let (o_tc, ms_tc) = run(&seld, "tc", bench);
-    // the split-KV combine (small T): two-pass (default) vs the serial online one
-    std::env::set_var("TENYAK_QSA_COMB", "online");
-    let (o_onl, ms_onl) = run(&seld, "fma", bench);
-    std::env::remove_var("TENYAK_QSA_COMB");
-    println!("fma with online combine {ms_onl:.3} ms vs two-pass {ms_fma:.3} ms");
-    let flops = (t * hq * w * d * 4) as f64;
+    // modern -> legacy -> modern: the two modern calls must take the same path
+    // (no stale cached mode) and match each other bit for bit
+    let (o_tc1, ms_tc1, ran_tc1) = run(&seld, tc_opts, bench);
+    let (_o_leg, ms_leg, ran_leg) = run(&seld, legacy_opts, bench);
+    let (o_tc2, ms_tc2, ran_tc2) = run(&seld, tc_opts, bench);
+    let (o_fma, ms_fma, ran_fma) = run(&seld, fma_two, bench);
+    let (o_onl, ms_onl, ran_onl) = run(&seld, fma_online, bench);
+    for ran in [ran_tc1, ran_leg, ran_tc2, ran_fma, ran_onl] {
+        tally(tally_acc, ran);
+    }
+
+    let split = t * hkv < 192;
+    let modern_tc = if t >= 64 {
+        ran_tc1.tc && !ran_tc1.legacy && !ran_tc1.fma_single && !ran_tc1.fma_split
+    } else {
+        modern_fma_ok(ran_tc1, split)
+    };
+    let arms_ok = modern_tc
+        && ran_tc1 == ran_tc2
+        && ran_leg.legacy
+        && !ran_leg.tc
+        && !ran_leg.fma_single
+        && !ran_leg.fma_split
+        && modern_fma_ok(ran_fma, split)
+        && (!split || (ran_fma.comb_twopass && !ran_fma.comb_online))
+        && modern_fma_ok(ran_onl, split)
+        && (!split || (ran_onl.comb_online && !ran_onl.comb_twopass));
+    let tc_equal = o_tc1.iter().zip(&o_tc2).all(|(a, b)| a.to_bits() == b.to_bits());
+
     println!(
-        "ctx {ctx} T {t}: fma {ms_fma:.2} ms ({:.2} TFLOP/s nominal)   tc {ms_tc:.2} ms ({:.2} TFLOP/s nominal)  -> {:.2}x",
-        flops / ms_fma / 1e9,
-        flops / ms_tc / 1e9,
-        ms_fma / ms_tc
+        "ctx {ctx} T {t}: fma(two-pass) {ms_fma:.2} ms  fma(online) {ms_onl:.2} ms  tc {ms_tc1:.2} ms  legacy {ms_leg:.2} ms  tc-modern-seq ms {ms_tc2:.2}  -> {:.2}x",
+        ms_fma / ms_tc1
+    );
+    println!(
+        "  paths: tc={ran_tc1:?} legacy={ran_leg:?} fma-two={ran_fma:?} fma-online={ran_onl:?} tc2={ran_tc2:?} modern-equal={tc_equal}"
     );
 
     // fp64 reference on sampled rows
@@ -195,22 +291,27 @@ fn main() {
                 let k = (r * hq + h) * d + i;
                 mref = mref.max(rf[i].abs());
                 e_fma = e_fma.max((o_fma[k] as f64 - rf[i]).abs());
-                e_tc = e_tc.max((o_tc[k] as f64 - rf[i]).abs());
+                e_tc = e_tc.max((o_tc1[k] as f64 - rf[i]).abs());
                 e_onl = e_onl.max((o_onl[k] as f64 - rf[i]).abs());
             }
         }
     }
     for k in 0..o_fma.len() {
-        e_ab = e_ab.max((o_fma[k] - o_tc[k]).abs() as f64);
+        e_ab = e_ab.max((o_fma[k] - o_tc1[k]).abs() as f64);
     }
-    // the bf16 output rounding alone is half an ulp of max|ref|
     let ulp = mref * 2f64.powi(-8);
     println!(
-        "vs fp64 reference (sampled {} rows x {hq} heads): fma {e_fma:.3e}  tc {e_tc:.3e}  max|ref| {mref:.3e}  bf16 ulp@max {ulp:.3e}",
+        "  vs fp64 reference (sampled {} rows x {hq} heads): fma {e_fma:.3e}  fma(online) {e_onl:.3e}  tc {e_tc:.3e}  max|ref| {mref:.3e}  bf16 ulp@max {ulp:.3e}",
         sample.len()
     );
-    println!("fma vs tc, all rows: max abs {e_ab:.3e}; fma(online combine) vs fp64 {e_onl:.3e}");
-    let ok = e_tc <= 2.0 * ulp && e_tc <= 2.0 * e_fma.max(ulp) && e_fma <= 2.0 * e_onl.max(ulp);
+    println!("  fma vs tc, all rows: max abs {e_ab:.3e}");
+    let ok = e_tc <= 2.0 * ulp
+        && e_tc <= 2.0 * e_fma.max(ulp)
+        && e_fma <= 2.0 * e_onl.max(ulp)
+        && e_onl <= 2.0 * e_fma.max(ulp)
+        && tc_equal;
+    let combine_ok = e_fma <= 2.0 * e_onl.max(ulp) && e_onl <= 2.0 * e_fma.max(ulp);
+    let combine_verdict = !split || verify_combine_pair(ran_fma, ran_onl, combine_ok);
 
     // negative control: drop one selected group from one row -> must differ
     let mut bad = idx.clone();
@@ -219,15 +320,16 @@ fn main() {
         bad[r_bad * w + e] = -1;
     }
     let badd = up_i(&bad);
-    let (o_bad, _) = run(&badd, "tc", 1);
+    let (o_bad, _, ran_bad) = run(&badd, tc_opts, 1);
+    tally(tally_acc, ran_bad);
     let mut diff = 0f64;
     for k in (r_bad * hq * d)..((r_bad + 1) * hq * d) {
-        diff = diff.max((o_bad[k] - o_tc[k]).abs() as f64);
+        diff = diff.max((o_bad[k] - o_tc1[k]).abs() as f64);
     }
     let mut other = 0f64;
     for k in 0..o_bad.len() {
         if k / (hq * d) != r_bad {
-            other = other.max((o_bad[k] - o_tc[k]).abs() as f64);
+            other = other.max((o_bad[k] - o_tc1[k]).abs() as f64);
         }
     }
     let neg_ok = diff > 0.0 && other == 0.0;
@@ -235,8 +337,60 @@ fn main() {
         "negative control (row {r_bad} loses one group): row diff {diff:.3e} (must be > 0), other rows {other:.3e} (must be 0) -> {}",
         if neg_ok { "rejected" } else { "NOT DETECTED" }
     );
-    println!("{}", if ok && neg_ok { "qsatccheck: PASS" } else { "qsatccheck: FAIL" });
-    if !(ok && neg_ok) {
+    (ok && combine_verdict, arms_ok && neg_ok)
+}
+
+fn main() {
+    knobs::scan();
+    let args: Vec<String> = std::env::args().collect();
+    let ctx = arg(&args, "--ctx", 16384);
+    let t = arg(&args, "--t", 1024);
+    let bench = arg(&args, "--bench", 3);
+    let (hq, hkv, d, budget, ratio) = (16usize, 2usize, 256usize, 2048usize, 4usize);
+    let mut tally_acc = PathTally::default();
+    let mut ts = vec![t];
+    if t != 64 {
+        ts.push(64);
+    }
+    let ncases = ts.len();
+    let need_single = ts.iter().any(|&tt| tt * hkv >= 192);
+    let (mut ok, mut arms_ok) = (true, true);
+    for tt in ts {
+        let (case_ok, case_arms) = run_case(ctx, tt, bench, hq, hkv, d, budget, ratio, &mut tally_acc);
+        ok &= case_ok;
+        arms_ok &= case_arms;
+    }
+    println!(
+        "qsatc path tally: tc={} legacy={} fma_single={} fma_split+two-pass={} fma_split+online={} unexpected={}",
+        tally_acc.tc,
+        tally_acc.legacy,
+        tally_acc.fma_single,
+        tally_acc.fma_split_twopass,
+        tally_acc.fma_split_online,
+        tally_acc.unexpected
+    );
+    // the verifier must reject the same arm twice and a zero mask
+    let two_pass = QsaRan { fma_split: true, comb_twopass: true, ..QsaRan::default() };
+    let online = QsaRan { fma_split: true, comb_online: true, ..QsaRan::default() };
+    let zero = QsaRan::default();
+    let verifier_ok = verify_combine_pair(two_pass, online, true)
+        && !verify_combine_pair(two_pass, two_pass, true)
+        && !verify_combine_pair(online, online, true)
+        && !verify_combine_pair(zero, zero, true)
+        && !verify_combine_pair(zero, online, true);
+    println!(
+        "verifier controls: same arm twice rejected, zero mask rejected -> {}",
+        if verifier_ok { "ok" } else { "FAILED" }
+    );
+    let tally_ok = tally_acc.unexpected == 0
+        && tally_acc.tc > 0
+        && tally_acc.legacy >= ncases
+        && (!need_single || tally_acc.fma_single > 0)
+        && tally_acc.fma_split_twopass > 0
+        && tally_acc.fma_split_online > 0;
+    let pass = ok && arms_ok && verifier_ok && tally_ok;
+    println!("{}", if pass { "qsatccheck: PASS" } else { "qsatccheck: FAIL" });
+    if !pass {
         std::process::exit(1);
     }
 }

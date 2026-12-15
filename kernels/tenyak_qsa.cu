@@ -2851,7 +2851,7 @@ __global__ void k_qsa_attn_comb2(const float *__restrict__ ws, bf16 *__restrict_
 // 4b. the previous kernel, kept only as a measurement baseline
 // ---------------------------------------------------------------------------
 //
-// Selected with `TENYAK_QSA_ATTN=legacy`.  It is not used by the engine.
+// Selected with the `legacy` attention mode.  It is not used by the engine.
 
 __global__ void k_qsa_attn_legacy(const bf16 *__restrict__ q, const bf16 *__restrict__ k_cache,
                                   const bf16 *__restrict__ v_cache, const int *__restrict__ out_idx,
@@ -2998,15 +2998,6 @@ static int qsa_nwb_override() {
     return v;
 }
 
-static int qsa_attn_legacy_mode() {
-    static int mode = -1;
-    if (mode < 0) {
-        const char *e = getenv("TENYAK_QSA_ATTN");
-        mode = (e && !strcmp(e, "legacy")) ? 1 : 0;
-    }
-    return mode;
-}
-
 // `QD` is D/32 (dims per lane in the QK phase) and `NWB` the warps per block;
 // only pairs with NWB dividing QD are instantiated.
 #define QSA_CASE(kernel, qd, nwb, grid, threads, smem, st, ...)                                   \
@@ -3125,25 +3116,21 @@ extern "C" size_t ty_qsa_attention_workspace_bytes(int max_T, int S, int Hq, int
     return part > tc ? part : tc;
 }
 
-// Read every call (one getenv per layer is free) so a check can A/B both paths
-// in one process.
-static int qsa_attn_tc_mode() {
-    const char *e = getenv("TENYAK_QSA_ATTN");
-    return (e && (!strcmp(e, "fma") || !strcmp(e, "legacy"))) ? 0 : 1;
-}
-
 // `gate` (may be null): out = bf16(attn * bf16(sigmoid(gate))), the gate of
 // row (t, h) at gate + (t * Hq + h) * gate_ld.  The tensor-core path applies
 // it in its epilogue (*fused = 1); otherwise the caller runs the gate pass.
 // `kv_fmt` (tenyak_kvq.cuh) is the cache format; `slot_bytes` its per-slot
 // stride in bytes (unused for bf16, whose stride is max_len rows).
+// `mode`: -1 = default (TC-eligible), 0 = TC-eligible, 1 = FMA, 2 = BF16 legacy;
+// `combine`: -1 = default (two-pass), 0 = two-pass, 1 = online.  `bits` receives
+// the TY_QSA_RAN_* path on success.
 static int qsa_attention_core(const void *q, const void *k, const void *v,
                               const int *out_idx, void *k_cache, void *v_cache,
                               const int *slot, const int *pos, int *kv_len, void *out,
                               int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                               const void *gate, int gate_ld, int *fused, int kv_fmt,
                               long long slot_bytes, void *workspace, size_t workspace_bytes,
-                              void *stream);
+                              int mode, int combine, int *bits, void *stream);
 
 extern "C" int ty_kv_row_bytes(int kv_fmt, int Hkv, int D) {
     if (kv_fmt != KVQ_BF16) {
@@ -3189,6 +3176,34 @@ extern "C" int ty_qsa_kv_write(const void *k, const void *v, void *k_cache, void
     return 0;
 }
 
+extern "C" int ty_qsa_attention_gated_kv_opts(const void *q, const void *k, const void *v,
+                                              const int *out_idx, void *k_cache, void *v_cache,
+                                              const int *slot, const int *pos, int *kv_len,
+                                              void *out, int T, int S, int max_len, int Hq,
+                                              int Hkv, int D, int W, const void *gate,
+                                              int gate_ld, int kv_fmt, long long slot_bytes,
+                                              void *workspace, size_t workspace_bytes, int mode,
+                                              int combine, int *ran, void *stream) {
+    if (ran) *ran = 0;
+    int bits = 0;
+    int fused = 0;
+    const int rc = qsa_attention_core(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out,
+                                      T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, &fused, kv_fmt,
+                                      slot_bytes, workspace, workspace_bytes, mode, combine, &bits,
+                                      stream);
+    if (rc != 0) return rc;
+    if (!gate || fused || T <= 0) {
+        if (ran) *ran = bits;
+        return 0;
+    }
+    const size_t n = (size_t)T * Hq * D;
+    launch_pdl(k_qsa_gate_strided, dim3((unsigned)((n + 255) / 256)), dim3(256), 0,
+               (cudaStream_t)stream, (bf16 *)out, (const bf16 *)gate, T * Hq, D, gate_ld);
+    TY_CHECK(cudaGetLastError());
+    if (ran) *ran = bits;
+    return 0;
+}
+
 extern "C" int ty_qsa_attention_gated_kv(const void *q, const void *k, const void *v,
                                          const int *out_idx, void *k_cache, void *v_cache,
                                          const int *slot, const int *pos, int *kv_len, void *out,
@@ -3196,16 +3211,22 @@ extern "C" int ty_qsa_attention_gated_kv(const void *q, const void *k, const voi
                                          const void *gate, int gate_ld, int kv_fmt,
                                          long long slot_bytes, void *workspace,
                                          size_t workspace_bytes, void *stream) {
-    int fused = 0;
-    const int rc = qsa_attention_core(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out,
-                                      T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, &fused, kv_fmt,
-                                      slot_bytes, workspace, workspace_bytes, stream);
-    if (rc != 0 || !gate || fused || T <= 0) return rc;
-    const size_t n = (size_t)T * Hq * D;
-    launch_pdl(k_qsa_gate_strided, dim3((unsigned)((n + 255) / 256)), dim3(256), 0,
-               (cudaStream_t)stream, (bf16 *)out, (const bf16 *)gate, T * Hq, D, gate_ld);
-    TY_CHECK(cudaGetLastError());
-    return 0;
+    return ty_qsa_attention_gated_kv_opts(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len,
+                                          out, T, S, max_len, Hq, Hkv, D, W, gate, gate_ld, kv_fmt,
+                                          slot_bytes, workspace, workspace_bytes, -1, -1, nullptr,
+                                          stream);
+}
+
+extern "C" int ty_qsa_attention_opts(const void *q, const void *k, const void *v,
+                                       const int *out_idx, void *k_cache, void *v_cache,
+                                       const int *slot, const int *pos, int *kv_len, void *out,
+                                       int T, int S, int max_len, int Hq, int Hkv, int D, int W,
+                                       void *workspace, size_t workspace_bytes, int mode,
+                                       int combine, int *ran, void *stream) {
+    return ty_qsa_attention_gated_kv_opts(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len,
+                                          out, T, S, max_len, Hq, Hkv, D, W, nullptr, 0, KVQ_BF16,
+                                          0, workspace, workspace_bytes, mode, combine, ran,
+                                          stream);
 }
 
 extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
@@ -3213,9 +3234,9 @@ extern "C" int ty_qsa_attention(const void *q, const void *k, const void *v,
                                 const int *slot, const int *pos, int *kv_len, void *out,
                                 int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                                 void *workspace, size_t workspace_bytes, void *stream) {
-    return ty_qsa_attention_gated_kv(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len, out, T,
-                                     S, max_len, Hq, Hkv, D, W, nullptr, 0, KVQ_BF16, 0, workspace,
-                                     workspace_bytes, stream);
+    return ty_qsa_attention_gated_kv_opts(q, k, v, out_idx, k_cache, v_cache, slot, pos, kv_len,
+                                          out, T, S, max_len, Hq, Hkv, D, W, nullptr, 0, KVQ_BF16,
+                                          0, workspace, workspace_bytes, -1, -1, nullptr, stream);
 }
 
 static int qsa_attention_core(const void *q, const void *k, const void *v,
@@ -3224,8 +3245,10 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
                               int T, int S, int max_len, int Hq, int Hkv, int D, int W,
                               const void *gate, int gate_ld, int *fused, int kv_fmt,
                               long long slot_bytes, void *workspace, size_t workspace_bytes,
-                              void *stream) {
+                              int mode, int combine, int *bits, void *stream) {
     *fused = 0;
+    *bits = 0;
+    if (mode < -1 || mode > 2 || combine < -1 || combine > 1) return -4;
     if (T <= 0) return 0;
     if (D > 256 || D % 32 != 0) return -1;
     if (Hq % Hkv != 0) return -1;
@@ -3233,6 +3256,8 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
     if (n_rep > QSA_MAX_REP) return -1;
     const int row_bytes = ty_kv_row_bytes(kv_fmt, Hkv, D);
     if (row_bytes == 0) return -1;
+    const int mode_eff = mode == -1 ? 0 : mode;
+    const int combine_eff = combine == -1 ? 0 : combine;
 
     cudaStream_t st = (cudaStream_t)stream;
 
@@ -3250,7 +3275,7 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
 
     // Prefill-sized calls take the tensor-core tile-union kernel
     // (tenyak_qsa_tc.cu); decode and short verify calls keep flash-decoding.
-    if (T >= 64 && qsa_attn_tc_mode()) {
+    if (T >= 64 && mode_eff == 0) {
         // TENYAK_CHECK=qsa-attn-selfcheck=N: for N calls, also run the FMA kernel
         // (per query, fp32, no tensor cores) on a copy of q -- the call is in
         // place -- and report how far the tensor-core output is from it.
@@ -3265,18 +3290,19 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
         bf16 *qcopy = nullptr;
         if (sc_left > 0 && cudaMalloc((void **)&qcopy, nel * sizeof(bf16)) == cudaSuccess)
             TY_CHECK(cudaMemcpyAsync(qcopy, q, nel * sizeof(bf16), cudaMemcpyDeviceToDevice, st));
-        int ran = 0;
+        int tc_ran = 0;
         // the selfcheck compares ungated outputs
         const void *tc_gate = qcopy ? nullptr : gate;
         const int rc = ty_qsa_attention_tc_kv(q, out_idx, k_cache, v_cache, slot, pos, out, T, S,
                                               max_len, Hq, Hkv, D, W, tc_gate, gate_ld, kv_fmt,
-                                              slot_bytes, workspace, workspace_bytes, stream, &ran);
+                                              slot_bytes, workspace, workspace_bytes, stream,
+                                              &tc_ran);
         if (rc != 0) return rc;
-        if (ran && tc_gate) *fused = 1;
+        if (tc_ran && tc_gate) *fused = 1;
         if (qcopy) {
             --sc_left;
             bf16 *ref = nullptr;
-            if (ran && cudaMalloc((void **)&ref, nel * sizeof(bf16)) == cudaSuccess) {
+            if (tc_ran && cudaMalloc((void **)&ref, nel * sizeof(bf16)) == cudaSuccess) {
                 const int qd = D / 32;
                 const int nwb = (qd >= 4 && (qd % 2) == 0) ? qd / 2 : qd;
                 const size_t smem = qsa_attn_smem_bytes(n_rep, D);
@@ -3311,10 +3337,13 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
             }
             cudaFree(qcopy);
         }
-        if (ran) return 0;
+        if (tc_ran) {
+            *bits = TY_QSA_RAN_TC;
+            return 0;
+        }
     }
 
-    if (qsa_attn_legacy_mode() && kv_fmt == KVQ_BF16) {
+    if (mode_eff == 2 && kv_fmt == KVQ_BF16) {
         const size_t smem = (size_t)n_rep * D * sizeof(float) +
                             (size_t)n_rep * QSA_TILE * sizeof(float) * 2 +
                             (size_t)n_rep * 4 * sizeof(float) + (size_t)QSA_TILE * sizeof(int);
@@ -3323,6 +3352,7 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
             (const bf16 *)q, (const bf16 *)k_cache, (const bf16 *)v_cache, out_idx, slot,
             (bf16 *)out, T, Hq, Hkv, D, W, max_len, n_rep, scale);
         TY_CHECK(cudaGetLastError());
+        *bits = TY_QSA_RAN_LEGACY;
         return 0;
     }
 
@@ -3386,6 +3416,7 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
                        slot, (bf16 *)out, T, Hq, Hkv, D, W, max_len, n_rep, scale, slot_bytes,
                        row_bytes);
         TY_CHECK(cudaGetLastError());
+        *bits = TY_QSA_RAN_FMA_SINGLE;
         return 0;
     }
 
@@ -3396,18 +3427,20 @@ static int qsa_attention_core(const void *q, const void *k, const void *v,
                    row_bytes);
     TY_CHECK(cudaGetLastError());
 
-    // TENYAK_QSA_COMB=online: the serial online-softmax combine (re-read per
-    // call, for A/B checks)
-    const char *ce = getenv("TENYAK_QSA_COMB");
-    if (ce && strcmp(ce, "online") == 0) {
+    // `combine` option 1 is the serial online-softmax combine (per call, for A/B checks);
+    // 0 is the two-pass combine.
+    if (combine_eff == 1) {
         const int cthreads = 64;
         dim3 cgrid(T, Hkv * n_rep, (D + cthreads - 1) / cthreads);
         k_qsa_attn_comb<<<cgrid, cthreads, 0, st>>>(ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
+        TY_CHECK(cudaGetLastError());
+        *bits = TY_QSA_RAN_FMA_SPLIT | TY_QSA_RAN_COMB_ONLINE;
     } else {
         const int cthreads = D < 256 ? ((D + 31) / 32) * 32 : 256;
         dim3 cgrid(T, Hkv * n_rep);
         launch_pdl(k_qsa_attn_comb2, dim3(cgrid), dim3(cthreads), 2 * nchunks * sizeof(float), (cudaStream_t)(st), ws, (bf16 *)out, T, Hq, Hkv, D, n_rep, nchunks);
+        TY_CHECK(cudaGetLastError());
+        *bits = TY_QSA_RAN_FMA_SPLIT | TY_QSA_RAN_COMB_TWOPASS;
     }
-    TY_CHECK(cudaGetLastError());
     return 0;
 }
