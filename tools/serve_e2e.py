@@ -92,16 +92,110 @@ def free_port():
         return s.getsockname()[1]
 
 
+def smoke(args):
+    """Tiny Inkling serve smoke (issue #167): start, one streamed chat, GET
+    /metrics, clean SIGTERM.  No latency assertions."""
+    if not args.model or not args.tokenizer:
+        check("smoke: model and tokenizer are given", False, "--smoke needs --model DIR --tokenizer DIR")
+        print("serve_e2e smoke: FAIL")
+        return 1
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    os.makedirs("tmp/logs", exist_ok=True)
+    log_path = "tmp/logs/serve-smoke-stderr.log"
+    log = open(log_path, "w")
+    cmd = [args.server, "--model", args.model, "--tokenizer", args.tokenizer, "--no-vision", "--slots", "1",
+           "--max-len", "512", "--row-budget", "32", "--prefill-chunk", "16", "--max-max-tokens", "64",
+           "--listen", f"127.0.0.1:{port}"]
+    srv = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+    code = None
+    try:
+        t0 = time.time()
+        ready = False
+        while time.time() - t0 < 60:
+            if srv.poll() is not None:
+                break
+            try:
+                if call(base, "/health", key=None, timeout=2)[0] == 200:
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        detail = f"after {time.time() - t0:.1f}s"
+        if not ready:
+            tail = open(log_path, errors="replace").read().strip().splitlines()
+            detail = f"server did not come up: {(tail[-1] if tail else f'rc={srv.poll()}')}"
+        check("smoke: tenyak-serve ready", ready, detail)
+        if ready:
+            body = {"messages": [{"role": "user", "content": "Say hello."}], "temperature": 0,
+                    "max_tokens": 8, "stream": True}
+            chunks = None
+            try:
+                status, chunks = call(base, "/v1/chat/completions", body, key=None, stream=True)
+                chat_ok = status == 200 and isinstance(chunks, list) and len(chunks) >= 1
+            except Exception as x:
+                status, chat_ok = 0, False
+                chunks = []
+                check("smoke: streamed chat [DONE]", False, str(x)[:120])
+            else:
+                check("smoke: streamed chat [DONE]", True, f"{len(chunks)} chunks")
+            finishes = [c["choices"][0].get("finish_reason") for c in chunks
+                        if isinstance(c, dict) and c.get("choices")]
+            finished = any(f in ("stop", "length") for f in finishes)
+            check("smoke: streamed chat has chunks and a finish_reason", chat_ok and finished,
+                  f"status {status}, finish_reasons {finishes}")
+            usages = [c.get("usage") for c in chunks
+                      if isinstance(c, dict) and isinstance(c.get("usage"), dict)]
+            comp = max((u.get("completion_tokens", 0) for u in usages), default=0)
+            check("smoke: usage.completion_tokens >= 1", comp >= 1, f"completion_tokens {comp}")
+            try:
+                s, ctype, text = scrape(base)
+                m = parse_metrics(text)
+                n = val(m, "vllm:request_success_total")
+                check("smoke: /metrics parses strictly and counts the request",
+                      s == 200 and "version=0.0.4" in ctype and n == 1,
+                      f"status {s}, requests {n:g}, {len(m)} samples")
+            except Exception as x:
+                check("smoke: /metrics parses strictly and counts the request", False, str(x)[:120])
+        try:
+            srv.terminate()
+            code = srv.wait(60)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait()
+            code = -9
+        check("smoke: SIGTERM exits 0", code == 0, f"exit {code}")
+    finally:
+        if srv.poll() is None:
+            srv.terminate()
+            try:
+                srv.wait(5)
+            except subprocess.TimeoutExpired:
+                srv.kill()
+                srv.wait()
+        log.close()
+    if FAILS:
+        print("serve_e2e smoke: FAIL: " + ", ".join(FAILS))
+        return 1
+    print("serve_e2e smoke: PASS")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--server", default="./target/release/tenyak-serve")
+    ap.add_argument("--tokenizer", default=None, help="tokenizer directory (the Inkling smoke row)")
+    ap.add_argument("--smoke", action="store_true", help="tiny Inkling serve smoke: one streamed chat, /metrics, clean exit")
     ap.add_argument("--tiny", action="store_true", help="against tools/oracle/tiny-model-mtp: timings, /metrics, the grammar mask")
     ap.add_argument("--store-bench", action="store_true",
                     help="real checkpoint: 8 chats round robin, --slots 4 with and without --prefix-cache-gb, and --slots 8")
     ap.add_argument("--store-gb", default="4")
     args = ap.parse_args()
+    if args.smoke:
+        return smoke(args)
     if args.store_bench:
         return store_bench(args)
     port = args.port or (free_port() if args.tiny else 8098)

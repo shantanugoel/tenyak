@@ -75,28 +75,7 @@ impl RequestHooks for Rec {
         if !self.eos.contains(&t) {
             return t;
         }
-        // slow path, only when the argmax is an end-of-sequence id: the first
-        // index of the largest non-EOS value, NaN ignored, as `pick::argmax`
-        // does over the whole row.  No copy of the row and no write into it.
-        let mut top = f32::NEG_INFINITY;
-        let mut first: Option<u32> = None;
-        for (i, &x) in row.iter().enumerate() {
-            if self.eos.contains(&(i as u32)) {
-                continue;
-            }
-            first.get_or_insert(i as u32);
-            if x > top {
-                top = x;
-            }
-        }
-        match first {
-            Some(f) => row
-                .iter()
-                .enumerate()
-                .position(|(i, &x)| !(self.eos.contains(&(i as u32))) && x == top)
-                .map_or(f, |i| i as u32),
-            None => t,
-        }
+        tenyak_engine::pick::argmax_excluding(row, &self.eos)
     }
     fn on_token(&mut self, t: u32) -> bool {
         self.out.borrow_mut().tokens.push(t);
@@ -317,7 +296,7 @@ fn main() {
         let k = sched.kv_counts();
         let got: Vec<Out> = outs.iter().map(take).collect();
         let tag = if prefix { "budget (prefix cache on)" } else { "budget" };
-        // as the unconstrained run ended (a tiny model may stop at EOS)
+        // as the unconstrained run ended
         let complete = got.iter().zip(&refs3).all(|(o, r)| o.tokens.len() == r.tokens.len() && o.finished == r.finished && o.finished.is_some());
         check(
             complete && k.preemptions >= 1 && k.unfit == 0,

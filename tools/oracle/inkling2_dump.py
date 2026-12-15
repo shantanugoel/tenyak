@@ -53,7 +53,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 _FLT_MAX = 3.4028234663852886e38
 
@@ -660,6 +660,14 @@ def _default_device(model_dir: str) -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def _manifest_path(p: str | None, root: str | None) -> str | None:
+    if p is None:
+        return None
+    if root is None:
+        return os.path.abspath(p)
+    return os.path.relpath(os.path.abspath(p), os.path.abspath(root))
+
+
 def _versions() -> dict[str, Any]:
     import transformers
 
@@ -681,6 +689,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=1234, help="RNG seed for synthetic --ids")
     parser.add_argument("--mode", default="fp32-w4a4", choices=["fp32-w4a4", "bf16-w4a4", "hf-stock"], help="oracle reference mode")
     parser.add_argument("--decode", type=int, default=0, help="optional autoregressive decode steps")
+    parser.add_argument("--decode-ids", default=None,
+                        help="teacher-force decode steps from this decode.safetensors's decode.input_ids")
+    parser.add_argument("--relative-paths", default=None, metavar="ROOT",
+                        help="write manifest paths relative to ROOT and omit .bin file entries")
     parser.add_argument("--image", default=None, help="optional image path for vision + multimodal dump")
     parser.add_argument("--device", default=None, choices=["cpu", "cuda"], help="compute device (default: cpu for tiny, cuda for real)")
     parser.add_argument("--device-map", default=None, help="optional accelerate device_map")
@@ -792,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
             if t.is_floating_point() and not torch.isfinite(t).all():
                 raise RuntimeError(f"Non-finite values in {name}")
 
-        fwd_manifest = write_artifacts(args.out, "forward", tensors, desc, write_bins=True)
+        fwd_manifest = write_artifacts(args.out, "forward", tensors, desc, write_bins=args.relative_paths is None)
         print(f"[inkling2_dump] wrote {len(fwd_manifest)} forward tensors + .bin files to {args.out}", flush=True)
 
         decode_manifest: dict[str, Any] | None = None
@@ -800,7 +812,17 @@ def main(argv: list[str] | None = None) -> int:
             dec_tensors: dict[str, torch.Tensor] = {}
             dec_desc: dict[str, str] = {}
             cache = outputs.cache
-            next_id = outputs.logits[:, -1:].argmax(dim=-1)
+            teacher_ids = None
+            if args.decode_ids is not None:
+                teacher_ids = load_file(args.decode_ids)["decode.input_ids"].to(dtype=torch.long)
+                if teacher_ids.ndim != 2 or teacher_ids.shape[0] != 1:
+                    raise SystemExit(f"--decode-ids {args.decode_ids}: decode.input_ids must be [1, steps]")
+                if teacher_ids.shape[1] < args.decode:
+                    raise SystemExit(
+                        f"--decode-ids {args.decode_ids}: {teacher_ids.shape[1]} steps, need {args.decode}")
+                next_id = teacher_ids[:, 0:1].to(run_dev)
+            else:
+                next_id = outputs.logits[:, -1:].argmax(dim=-1)
             generated: list[torch.Tensor] = []
             step_logits: list[torch.Tensor] = []
 
@@ -822,7 +844,10 @@ def main(argv: list[str] | None = None) -> int:
                 dec_desc[f"{prefix}logits"] = "Decode step logits [batch, 1, unpadded_vocab_size]"
 
                 generated.append(next_id)
-                next_id = step_out.logits[:, -1:].argmax(dim=-1)
+                if teacher_ids is not None:
+                    next_id = teacher_ids[:, step + 1:step + 2].to(run_dev)
+                else:
+                    next_id = step_out.logits[:, -1:].argmax(dim=-1)
 
             dec_ids = torch.cat(generated, dim=1)
             dec_tensors["decode.input_ids"] = dec_ids
@@ -848,7 +873,7 @@ def main(argv: list[str] | None = None) -> int:
                 "bitwise_equal": bool(torch.equal(ref_logits, got_logits)),
             }
 
-            decode_manifest = write_artifacts(args.out, "decode", dec_tensors, dec_desc, write_bins=True)
+            decode_manifest = write_artifacts(args.out, "decode", dec_tensors, dec_desc, write_bins=args.relative_paths is None)
             print(
                 f"[inkling2_dump] wrote {len(decode_manifest)} decode tensors "
                 f"(max|diff|={checks['prefill_decode_vs_single_shot']['max_abs_diff']:.3e})",
@@ -858,14 +883,15 @@ def main(argv: list[str] | None = None) -> int:
     probe.remove()
 
     run_manifest: dict[str, Any] = {
-        "model_dir": os.path.abspath(args.model),
-        "out_dir": os.path.abspath(args.out),
+        "model_dir": _manifest_path(args.model, args.relative_paths),
+        "out_dir": _manifest_path(args.out, args.relative_paths),
         "mode": args.mode,
         "device": str(run_dev),
         "visits": tc.total_num_hidden_layers,
         "seq_len": int(input_ids.shape[1]),
         "decode_steps": args.decode,
-        "image": os.path.abspath(args.image) if args.image is not None else None,
+        "decode_ids_from": _manifest_path(args.decode_ids, args.relative_paths),
+        "image": _manifest_path(args.image, args.relative_paths) if args.image is not None else None,
         "input_ids": input_ids[0].tolist(),
         "tensors": fwd_manifest,
         "decode_tensors": decode_manifest,

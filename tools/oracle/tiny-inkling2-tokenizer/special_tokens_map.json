@@ -1,0 +1,22 @@
+{
+  "additional_special_tokens": [
+    "<|unused|>",
+    "<|message_user|>",
+    "<|message_model|>",
+    "<|message_system|>",
+    "<|message_tool|>",
+    "<|content_text|>",
+    "<|content_image|>",
+    "<|content_thinking|>",
+    "<|end_message|>",
+    "<|content_tool_error|>",
+    "<|content_xml|>",
+    "<|content_invoke_tool_json|>",
+    "<|content_invoke_tool_text|>",
+    "<|begin_of_text|>",
+    "<|endoftext|>",
+    "<|content_model_end_sampling|>"
+  ],
+  "eos_token": "<|content_model_end_sampling|>",
+  "pad_token": "<|endoftext|>"
+}
