@@ -260,6 +260,15 @@ spread is 0.67% against p95's 1.63%, so the **mean** is the second gated key.
 Overlap p50 is not gated: its spread stays at 8.04% at `m = 2` and 7.65% at
 `m = 3`, because it sits on the 50/50 cliff.
 
+A tolerance also has to survive a change of *lease*, not just of process: the
+out-of-sample null check (3 fresh runs per preset in its own lease, against the
+recorded baseline) plus both baseline recordings and the verify run give 9–10
+observations per metric over five leases. The same rule applied to that wider
+distribution leaves every tolerance at the 3.0% floor except Qwen4 BF16's
+overlap p99, whose spread is 5.05% (515.2–541.4 ms) and whose tolerance is
+therefore 10.5%. More passes would not help: the drift is between leases, and
+within one lease the same metric already pools to 2.13% at `m = 3`.
+
 First numbers (the 3-pass pool, median of the 4 runs; ms unless noted):
 
 | preset | overlap p50 | p95 | p99 | mean | alone p50 | alone p99 | long TTFT |

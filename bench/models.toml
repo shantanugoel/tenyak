@@ -174,7 +174,7 @@ multibench = ["multi_4x_plain_tps", "multi_4x_mtp_tps", "multi_4x_dflash_tps",
 # would run for this checkpoint, and the tolerances from the A/A spread
 mixed = ["mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms"]
 mixed_drafter = "dflash"
-mixed_tol_pct = { itl_p99 = 5.5, itl_mean = 3.0, ttft_long = 3.0 }
+mixed_tol_pct = { itl_p99 = 10.5, itl_mean = 3.0, ttft_long = 3.0 }
 quality = ["exact.4x", "exact.2x", "exact.1x",
            "real.forward", "real.mtp", "real.structcheck", "real.logprob",
            "real.vision", "real.mm_image", "real.mm_video",
