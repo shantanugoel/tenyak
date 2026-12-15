@@ -1227,9 +1227,6 @@ impl StatePool {
         Ok(pool)
     }
 
-    /// The live buffers in the order [`StatePlan::specs`] asks for them: the
-    /// name, what backs them, the bytes they were requested with (the whole
-    /// dense allocation, or the reserved range) and their base pointer.
     /// The live buffers as `check_drift` observations, in the order
     /// [`StatePlan::specs`] asks for them: the ownership comes from each
     /// buffer, never from the table.
@@ -1256,6 +1253,9 @@ impl StatePool {
         v
     }
 
+    /// The live buffers in the order [`StatePlan::specs`] asks for them: the
+    /// name, what backs them, the bytes they were requested with (the whole
+    /// dense allocation, or the reserved range) and their base pointer.
     pub fn buffers(&self) -> Vec<(&'static str, BufBacking, usize, *mut c_void)> {
         let q = &self.qsa;
         let mut v = Vec::with_capacity(11);

@@ -985,9 +985,6 @@ impl Inkling2StatePool {
         Ok(pool)
     }
 
-    /// The live buffers in the order [`Inkling2StatePlan::specs`] asks for
-    /// them: the name, what backs them, the bytes they were requested with
-    /// (the whole dense allocation, or the reserved range) and their base.
     /// The live buffers as `check_drift` observations, in the order the state
     /// plan's table asks for them: the ownership comes from each buffer.
     pub fn observations(&self) -> Vec<BufObservation> {
@@ -1012,6 +1009,9 @@ impl Inkling2StatePool {
         v
     }
 
+    /// The live buffers in the order [`Inkling2StatePlan::specs`] asks for
+    /// them: the name, what backs them, the bytes they were requested with
+    /// (the whole dense allocation, or the reserved range) and their base.
     pub fn buffers(&self) -> Vec<(&'static str, BufBacking, usize, *mut c_void)> {
         let mut v = Vec::with_capacity(11);
         for (name, l) in [
