@@ -39,7 +39,9 @@ const NSPLIT: usize = 8;
 pub(crate) const SWA_RING_SLACK: usize = 32;
 const SPECIAL_FIRST: usize = 199_998;
 
-use tenyak_cuda::bufspec::{BufRow, BufTable};
+use tenyak_cuda::bufspec::{
+    check_drift, observe, observe_device, BufAllocError, BufBacking, BufRow, BufTable,
+};
 
 fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
     DeviceBuf::new(bytes.max(16)).map_err(|e| format!("dspark {what}: cuda {e}"))
@@ -47,6 +49,18 @@ fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
 
 fn pbuf(bytes: usize, what: &str) -> Result<PinnedBuf, String> {
     PinnedBuf::new(bytes.max(16)).map_err(|e| format!("dspark {what}: cuda {e}"))
+}
+
+/// The two buffers one ingest growth allocates, in allocation order, both with
+/// the 16-byte floor `dbuf` / `pbuf` apply.  Pure: no GPU, no environment.
+pub(crate) fn ingest_cap_specs(bytes: usize) -> BufTable {
+    BufTable::from_rows(
+        "dspark ingest",
+        [
+            BufRow::device("ingest_meta", bytes.max(16)),
+            BufRow::pinned("ingest_stage", bytes.max(16)),
+        ],
+    )
 }
 
 fn req_mtp_tensor(
@@ -1165,8 +1179,36 @@ impl DsparkDrafter {
         let new_rows = rows.max(self.ws.ingest_cap);
         let new_seqs = n_seq.max(self.ws.ingest_seq_cap);
         let bytes = (3 * new_rows + 2 * new_seqs) * 4;
-        self.ws.ingest_meta = dbuf(bytes, "ingest_meta")?;
-        self.ws.ingest_stage = pbuf(bytes, "ingest_stage")?;
+        // the growth's two buffers, in allocation order; each field is replaced
+        // as its row is consumed, exactly as before
+        let table = ingest_cap_specs(bytes);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        self.ws.ingest_meta = cur.alloc_device("ingest_meta", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("dspark ingest_meta: cuda {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        self.ws.ingest_stage = cur.alloc_pinned("ingest_stage", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("dspark ingest_stage: cuda {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        cur.finish().map_err(|e| e.to_string())?;
+        let observed = [
+            observe_device("ingest_meta", None, &self.ws.ingest_meta, None),
+            observe(
+                "ingest_stage",
+                None,
+                BufBacking::Pinned,
+                self.ws.ingest_stage.bytes(),
+                self.ws.ingest_stage.host_ptr() as *mut c_void,
+                true,
+                None,
+            ),
+        ];
+        check_drift("dspark ingest", table.rows(), &observed).map_err(|e| e.to_string())?;
         self.ws.ingest_cap = new_rows;
         self.ws.ingest_seq_cap = new_seqs;
         Ok(())
@@ -2048,8 +2090,31 @@ impl DsparkDrafter {
 
 #[cfg(test)]
 mod tests {
-    use super::{plan_state_with_granularity, DsparkStatePlan};
+    use super::{ingest_cap_specs, plan_state_with_granularity, DsparkStatePlan};
     use tenyak_cuda::bufspec::{BufBacking, BufTable};
+
+    /// The two buffers one ingest growth allocates, in allocation order, both
+    /// with the 16-byte floor `dbuf` / `pbuf` apply.
+    #[test]
+    fn bufspec_dspark_ingest_rows() {
+        for bytes in [0usize, 8, 4096] {
+            let ctx = format!("bytes={bytes}");
+            let table = ingest_cap_specs(bytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let rows = table.rows();
+            assert_eq!(rows.len(), 2, "{ctx}");
+            assert_eq!(rows[0].key(), ("ingest_meta", None), "{ctx}");
+            assert_eq!(rows[0].backing, BufBacking::Device, "{ctx}");
+            assert_eq!(rows[1].key(), ("ingest_stage", None), "{ctx}");
+            assert_eq!(rows[1].backing, BufBacking::Pinned, "{ctx}");
+            assert_eq!(rows[0].spec.bytes, bytes.max(16), "{ctx}");
+            assert_eq!(rows[1].spec.bytes, bytes.max(16), "{ctx}");
+            assert_eq!(table.total(BufBacking::Device).unwrap(), bytes.max(16), "{ctx}");
+            assert_eq!(table.total(BufBacking::Pinned).unwrap(), bytes.max(16), "{ctx}");
+            // the pinned staging is host memory, not device payload
+            assert_eq!(table.committed().unwrap(), bytes.max(16), "{ctx}");
+        }
+    }
 
     /// The tracked tiny Inkling checkpoint's DSpark drafter config.
     fn tiny_mtp() -> tenyak_model::Inkling2MtpConfig {
