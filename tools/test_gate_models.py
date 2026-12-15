@@ -441,7 +441,11 @@ class GateModelsTest(unittest.TestCase):
                                            "tools/oracle/tiny-model"])
         self.assertEqual(mod.TINY_INKLING, "tools/oracle/tiny-inkling2")
         # the preflight's fixtures and the builders' item counts are unchanged
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 11, 4, 11, 11, 7, 10, 14, 2])
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 11, 4, 11, 11, 7, 10, 14, 10])
+        self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
+            "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
+            "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
+            "bench/prompts/agent-edit-rs.json", "bench/prompts/agent-write.json", "bench/prompts/agent-fresh.json"]))
         self.assertEqual(sorted(mod.NEEDS["fast"]), sorted([
             "tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
             "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer",
@@ -458,6 +462,13 @@ class GateModelsTest(unittest.TestCase):
                          [9, 70, 3, 6])
         self.assertEqual((len(mod.SANITIZE_MEMCHECK), len(mod.SANITIZE_RACECHECK)), (26, 13))
         self.assertEqual(len(mod.MULTI_KEYS), 22)
+        # the mixed-load workload (#105), its gated keys, their tolerances and drafter env
+        self.assertEqual(mod.MIXED, c["mixed"])
+        self.assertEqual(mod.MIXED["long_len"], 65536)
+        self.assertEqual(sorted(mod.MIXED_KEYS), sorted(k for p in c["presets"].values() for k in p["mixed"]))
+        self.assertEqual(mod.MIXED_TOL, gm.mixed_tol(c))
+        self.assertEqual(mod.MIXED_ENV, {"": {"TENYAK_DFLASH": "models/dflash2"},
+                                         "fp8_": {"TENYAK_DFLASH": "models/dflash2"}, "inkling_": {}})
 
     def test_pinned_models_presets_and_published_floors(self):
         """The three daily presets and the six published maxima: deleting both sides
@@ -474,15 +485,125 @@ class GateModelsTest(unittest.TestCase):
             self.assertEqual(p["max_context_tokens"], {"bf16": bf16, "fp8": fp8})
 
     def test_manifest_metrics_are_exactly_the_baseline_keys(self):
-        """34 declared speed metrics plus the 9 boot metrics perf measures: the whole
+        """43 declared speed metrics plus the 9 boot metrics perf measures: the whole
         of bench/baseline.json, with nothing orphaned and nothing missing."""
         c = self.catalog()
         with open(os.path.join(REAL_ROOT, "bench/baseline.json")) as f:
             baseline = set(json.load(f)["metrics"])
         speed = {k for mid in c["model_order"] for k in gm.speed_keys(c, mid)}
         boot = {k for mid in c["model_order"] for k in gm.boot_keys(c, mid)}
-        self.assertEqual((len(speed), len(boot)), (34, 9))
+        self.assertEqual((len(speed), len(boot)), (43, 9))
         self.assertEqual(speed | boot, baseline)
+
+    def test_mixed_tolerances_are_the_manifests(self):
+        """Thresholds live only in bench/models.toml: every mixed key in the recorded
+        baseline carries exactly the manifest's `mixed_tol_pct`."""
+        c = self.catalog()
+        tol = gm.mixed_tol(c)
+        with open(os.path.join(REAL_ROOT, "bench/baseline.json")) as f:
+            metrics = json.load(f)["metrics"]
+        self.assertEqual(len(tol), 9)
+        for k, v in tol.items():
+            self.assertIn(k, metrics, k)
+            self.assertEqual(metrics[k]["tol_pct"], v, k)
+            self.assertFalse(metrics[k]["higher_is_better"], k)
+
+    def test_mixed_schema(self):
+        """The one `[mixed]` workload, and per preset the exact gated metrics, a drafter
+        the checkpoint has, and one finite tolerance in (0, 50] per gated metric."""
+        c = self.catalog()
+        mx = c["mixed"]
+        self.assertEqual(sorted(mx), sorted(["agents", "long", "long_len", "long_after", "long_decode", "decode",
+                                             "row_budget", "prefill_chunk", "passes"]))
+        self.assertEqual((mx["long_len"], mx["long_after"], mx["long_decode"], mx["decode"]), (65536, 16, 32, 896))
+        self.assertEqual((mx["row_budget"], mx["prefill_chunk"]), (16384, 1024))
+        self.assertEqual(len(mx["agents"]), 3)
+        for mid, p in c["presets"].items():
+            pre = c["models"][mid]["prefix"]
+            self.assertEqual(p["mixed"], [f"{pre}mixed_itl_p99_ms", f"{pre}mixed_itl_mean_ms",
+                                          f"{pre}mixed_ttft_long_ms"])
+            self.assertIn(p["mixed_drafter"], c["models"][mid]["drafters"])
+            self.assertEqual(sorted(p["mixed_tol_pct"]), ["itl_mean", "itl_p99", "ttft_long"])
+        # an integer tolerance is a number: normalized to a float
+        raw = self.raw()
+        raw["presets"]["qwen_bf16"]["mixed_tol_pct"] = {"itl_p99": 5, "itl_mean": 3, "ttft_long": 5}
+        got = gm._validate(raw)["presets"]["qwen_bf16"]["mixed_tol_pct"]
+        self.assertEqual(got, {"itl_p99": 5.0, "itl_mean": 3.0, "ttft_long": 5.0})
+        # the A/A rule may gate p95 instead of the mean
+        raw = self.raw()
+        raw["presets"]["qwen_bf16"]["mixed"] = ["mixed_itl_p99_ms", "mixed_itl_p95_ms", "mixed_ttft_long_ms"]
+        raw["presets"]["qwen_bf16"]["mixed_tol_pct"] = {"itl_p99": 5.0, "itl_p95": 4.0, "ttft_long": 5.0}
+        self.assertEqual(gm._validate(raw)["presets"]["qwen_bf16"]["mixed"], raw["presets"]["qwen_bf16"]["mixed"])
+
+        def no_mixed(r):
+            del r["mixed"]
+
+        def wrong_name(r):
+            r["presets"]["qwen_bf16"]["mixed"][2] = "mixed_itl_p50_ms"
+
+        def wrong_prefix(r):
+            r["presets"]["qwen_bf16"]["mixed"][0] = "fp8_mixed_itl_p99_ms"
+
+        def both_summaries(r):
+            r["presets"]["qwen_bf16"]["mixed"].append("mixed_itl_p95_ms")
+            r["presets"]["qwen_bf16"]["mixed_tol_pct"]["itl_p95"] = 4.0
+
+        def no_p99(r):
+            r["presets"]["qwen_bf16"]["mixed"][0] = "mixed_itl_p95_ms"
+            r["presets"]["qwen_bf16"]["mixed_tol_pct"] = {"itl_p95": 4.0, "itl_mean": 3.0, "ttft_long": 5.0}
+
+        def bad_drafter(r):
+            r["presets"]["qwen_bf16"]["mixed_drafter"] = "dspark"
+
+        def tol(v):
+            def f(r):
+                r["presets"]["qwen_bf16"]["mixed_tol_pct"]["itl_p99"] = v
+            return f
+
+        def missing_tol(r):
+            del r["presets"]["qwen_bf16"]["mixed_tol_pct"]["itl_mean"]
+
+        def big_chunk(r):
+            r["mixed"]["prefill_chunk"] = 32768
+
+        def zero_passes(r):
+            r["mixed"]["passes"] = 0
+
+        cases = [
+            ("no [mixed] table", no_mixed, "mixed"),
+            ("a metric that is not gated", wrong_name, "presets.qwen_bf16.mixed[2]"),
+            ("another checkpoint's prefix", wrong_prefix, "presets.qwen_bf16.mixed[0]"),
+            ("both the mean and p95", both_summaries, "presets.qwen_bf16.mixed"),
+            ("no p99", no_p99, "presets.qwen_bf16.mixed"),
+            ("a drafter the checkpoint does not have", bad_drafter, "presets.qwen_bf16.mixed_drafter"),
+            ("a zero tolerance", tol(0), "presets.qwen_bf16.mixed_tol_pct.itl_p99"),
+            ("a tolerance above 50%", tol(51), "presets.qwen_bf16.mixed_tol_pct.itl_p99"),
+            ("a boolean tolerance", tol(True), "presets.qwen_bf16.mixed_tol_pct.itl_p99"),
+            ("a NaN tolerance", tol(float("nan")), "presets.qwen_bf16.mixed_tol_pct.itl_p99"),
+            ("a missing tolerance", missing_tol, "presets.qwen_bf16.mixed_tol_pct"),
+            ("a prefill chunk above the row budget", big_chunk, "mixed.prefill_chunk"),
+            ("no timed pass", zero_passes, "mixed.passes"),
+        ]
+        for name, mutate, needle in cases:
+            with self.subTest(name):
+                raw = self.raw()
+                mutate(raw)
+                self.assert_rejected(raw, needle)
+
+    def test_mixed_agent_paths_must_be_tracked(self):
+        """An agent prompt outside `refdata/` has to be in the Git index and on disk."""
+        c = self.catalog()
+        bad = copy.deepcopy(c)
+        bad["mixed"]["agents"][0] = "bench/prompts/agent-vanished.ids"
+        with self.assertRaises(gm.ManifestError) as x:
+            gm.validate_tracked(REAL_ROOT, bad)
+        self.assertIn("bench/prompts/agent-vanished.ids", str(x.exception))
+        # the real ones are: the .ids and, for a json-source checkpoint, the .json sibling
+        paths = gm.required_paths(c)
+        for p in c["mixed"]["agents"]:
+            self.assertIn(p, paths)
+            self.assertIn(p.removesuffix(".ids") + ".json", paths)
+        self.assertIn(c["mixed"]["long"], paths)
 
     def test_tracked_paths(self):
         c = self.catalog()
@@ -775,6 +896,16 @@ class GateModelsTest(unittest.TestCase):
         # one multi row needs every drafter's metric
         cells, _ = self.cells([], [row("multi_4x_plain_tps", "ok"), row("multi_4x_mtp_tps", "ok")])
         self.assertEqual(cells["perf.multi.4x"]["cells"]["qwen_bf16"], gm.NOT_RUN)
+        # the mixed-load row needs all three of a preset's gated metrics
+        mixed = ("mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms")
+        cells, _ = self.cells([], [row(k, "ok") for k in mixed])
+        self.assertEqual(cells["perf.mixed"]["cells"]["qwen_bf16"], gm.PASS)
+        self.assertEqual(cells["perf.mixed"]["cells"]["inkling"], gm.NOT_RUN)
+        cells, _ = self.cells([], [row(k, "ok") for k in mixed[:2]])
+        self.assertEqual(cells["perf.mixed"]["cells"]["qwen_bf16"], gm.NOT_RUN)
+        cells, _ = self.cells([], [row(k, "ok") for k in mixed[:2]] + [row(mixed[2], "REGRESSION")])
+        self.assertEqual(cells["perf.mixed"]["cells"]["qwen_bf16"], gm.FAIL)
+        self.assertIn("ITL p99", cells["perf.mixed"]["label"])
 
     def test_matrix_ids_match_the_presets(self):
         c = self.catalog()
@@ -828,6 +959,197 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(cells["fast.tiny_forward"], {"qwen_bf16": "PASS", "qwen_fp8": "PASS", "inkling": "not run"})
         self.assertEqual(cells["perf.decode_8k"]["qwen_bf16"], "PASS")
         self.assertNotIn("s3cret-value", json.dumps(data))
+        # a run without a mixed measurement keeps today's key set and sections ...
+        self.assertNotIn("mixed", data)
+        self.assertNotIn("## mixed load", report)
+        # ... and one with it adds both
+        g.mixed_detail = {"": {"overlap": {"p50": 100.0, "p95": 450.0, "p99": 500.0, "mean": 250.0, "n": 390},
+                               "alone": {"p50": 70.0, "p95": 90.0, "p99": 100.0, "mean": 71.0, "n": 1536},
+                               "whole": {"p50": 90.0, "p95": 400.0, "p99": 480.0, "mean": 200.0, "n": 1500},
+                               "agents_ttft": {"p50": 300.0, "p95": 310.0, "p99": 320.0, "n": 3},
+                               "long_ttft_ms": 21000.0, "queue_max_ms": 1.0, "min_avail_gib": 30.12}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.finish("abc123456", True, time.time() - 60)
+        data2 = json.loads(pathlib.Path(g.dir, "report.json").read_text())
+        self.assertIn("mixed", data2)
+        self.assertEqual(data2["mixed"][""]["overlap"]["p99"], 500.0)
+        report2 = pathlib.Path(g.dir, "report.md").read_text()
+        self.assertIn("## mixed load", report2)
+        self.assertIn("| Qwen4 BF16 | 100.0 | 450.0 | 500.0 | 250.0 | 390 | 70.0 | 100.0 | 21000.0 |", report2)
+
+    # ---- the mixed-load row (#105) --------------------------------------
+    MIXED_KEYS_BF16 = ("mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms")
+    MIXED_OUT = (
+        "mixed: 3 agents (2806/2949/2702 tokens) decode 512 each\n"
+        "  pass 1: overlap itl p50 100.0 p95 450.0 p99 500.0 mean 250.0 ms (n=390)\n"
+        "mixed alone: itl p50 70.0 p95 90.0 p99 100.0 mean 71.0 ms (n=1536)\n"
+        "mixed overlap: itl p50 100.0 p95 450.0 p99 500.0 mean 250.0 ms (n=390)\n"
+        "mixed whole: itl p50 90.0 p95 400.0 p99 480.0 mean 200.0 ms (n=1500)\n"
+        "mixed agents ttft: p50 300.0 p95 310.0 p99 320.0 ms (n=3)\n"
+        "mixed queue: max 1.0 p50 0.5 p95 0.9 p99 1.0 ms (n=4)\n"
+        "mixed long: ttft 21000.0 ms (p50 21000.0 p95 21000.0 p99 21000.0 ms (n=1)); tpot 12.0 ms; 2.6 tok/s\n"
+        "mixed min avail: 30.12 GiB (n=1234 samples)\n"
+        "mixed: agents identical to the agents-only run (3 streams, 512/512/512 tokens)\n")
+
+    def _gate(self, mod, stages=("perf",)):
+        """A Gate for this test on the suite's private root (#168): `make_gate` puts ROOT,
+        the run directory and the knob policy inside this test's own tree, and nothing
+        outside it is ever removed."""
+        args = types.SimpleNamespace(stages=list(stages), update_baseline=False, merge_baseline=False,
+                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
+                                     baseline_file=None, allow_env=False)
+        g = self.make_gate(mod, args)
+        g.dir = os.path.join(self.base, "run")
+        os.makedirs(os.path.join(g.dir, "logs"), exist_ok=True)
+        g.stages, g.stage_at, g.cur_stage = list(stages), 0, stages[-1]
+        return g
+
+    def test_gate_mixed_reads_the_gated_metrics(self):
+        """`Gate.mixed` parses the pooled overlap line and the long line, requires the
+        verdict line, and only the fresh measurement fills the report's numbers."""
+        mod = gate_module()
+        g = self._gate(mod)
+        names = []
+
+        def run(name, cmd, env=None, real=False, timeout=3600, cwd=mod.ROOT, hold="default"):
+            names.append(name)
+            self.assertIn("--mixed", cmd)
+            self.assertIn("--repeat", cmd)
+            self.assertEqual(env, mod.MIXED_ENV[""])
+            return 0, self.MIXED_OUT
+
+        g.run = run
+        self.assertEqual(g.mixed("./target/release", "new", "qwen_bf16"),
+                         {"mixed_itl_p99_ms": 500.0, "mixed_itl_mean_ms": 250.0, "mixed_ttft_long_ms": 21000.0})
+        self.assertEqual(names, ["mixed new"])
+        d = g.mixed_detail[""]
+        self.assertEqual((d["overlap"]["n"], d["overlap"]["p99"], d["overlap"]["mean"]), (390, 500.0, 250.0))
+        self.assertEqual((d["alone"]["p50"], d["alone"]["p99"]), (70.0, 100.0))
+        self.assertEqual((d["long_ttft_ms"], d["queue_max_ms"], d["min_avail_gib"]), (21000.0, 1.0, 30.12))
+        # an A/B arm carries the tag in its step name and never overwrites the report's numbers
+        g.mixed_detail = {}
+        self.assertEqual(g.mixed("./target/release", "ab-base-abc123456", "qwen_bf16")["mixed_itl_p99_ms"], 500.0)
+        self.assertEqual(names[-1], "mixed ab-base-abc123456")
+        self.assertEqual(g.mixed_detail, {})
+
+    def test_gate_mixed_failure_is_the_row_detail(self):
+        """A hard-check failure leaves all three metrics unmeasured and puts the run's own
+        verdict in the row -- never `not measured`."""
+        mod = gate_module()
+        verdict = "rc=1: mixed: agent 0 (x) DIFFERS at token 5 of 512: 1 vs 2"
+        g = self._gate(mod)
+        g.run = lambda name, cmd, env=None, real=False, timeout=3600, cwd=mod.ROOT, hold="default": (
+            1, "mixed: 3 agents\nmixed: agent 0 (x) DIFFERS at token 5 of 512: 1 vs 2")
+        self.assertEqual(g.mixed("./target/release", "new", "qwen_bf16"), {k: None for k in self.MIXED_KEYS_BF16})
+        self.assertEqual(set(g.metric_fail.values()), {verdict})
+        self.assertEqual(g.mixed_detail, {})
+        # an A/B arm records its verdict in the A/B map instead
+        g.mixed("./target/release", "ab-base-abc", "qwen_bf16")
+        self.assertEqual(set(g.metric_fail_ab.values()), {verdict})
+        self.assertEqual(set(g.metric_fail.values()), {verdict})
+        # rc 0 without the verdict line is a failure too
+        g2 = self._gate(mod)
+        g2.run = lambda *a, **k: (0, self.MIXED_OUT.replace("mixed: agents identical", "mixed: something else"))
+        self.assertEqual(g2.mixed("./target/release", "new", "qwen_bf16"), {k: None for k in self.MIXED_KEYS_BF16})
+        # ... and so is a run that printed no summary at all (an old base binary)
+        g3 = self._gate(mod)
+        g3.run = lambda *a, **k: (0, "pass 1: x = 1.0 tok/s total\n")
+        self.assertEqual(g3.mixed("./target/release", "new", "qwen_bf16"), {k: None for k in self.MIXED_KEYS_BF16})
+
+    def test_unmeasured_mixed_row_shows_the_verdict(self):
+        mod = gate_module()
+        g = self._gate(mod, stages=("exact", "perf"))
+        verdict = "rc=1: mixed: agent 0 (x) DIFFERS at token 5 of 512: 1 vs 2"
+        g.baseline = {"commit": "base000", "metrics": {k: {"value": 100.0, "higher_is_better": False,
+                                                          "tol_pct": 5.0} for k in self.MIXED_KEYS_BF16}}
+        g.metrics = {k: None for k in self.MIXED_KEYS_BF16}
+        g.metric_fail = {k: verdict for k in self.MIXED_KEYS_BF16}
+        g.measure = lambda bin_dir, tag, which=None: {k: None for k in (which or list(g.metrics))}
+        with contextlib.redirect_stdout(io.StringIO()):
+            g._perf_body()
+        rows = {r[0]: r for r in g.metric_rows}
+        self.assertEqual([rows[k][5] for k in self.MIXED_KEYS_BF16], ["FAIL"] * 3)
+        self.assertEqual([rows[k][6] for k in self.MIXED_KEYS_BF16], [verdict] * 3)
+        self.assertEqual(g.ab_metrics, [])  # an unmeasured metric is not re-measured A/B
+
+    def test_ab_groups_a_presets_mixed_metrics(self):
+        """Three suspect mixed metrics of one preset are re-measured as one group: two new
+        and two base runs, each carrying all three.  A single decode metric keeps its own."""
+        mod = gate_module()
+        g = self._gate(mod, stages=("exact", "perf"))
+        keys = self.MIXED_KEYS_BF16 + ("decode_8k_ms",)
+        g.baseline = {"commit": "base000", "metrics": {k: {"value": 100.0, "higher_is_better": False,
+                                                          "tol_pct": 5.0, "commit": "base000"} for k in keys}}
+        g.metrics = {k: 130.0 for k in keys}  # every metric reads 30% worse
+        calls = []
+
+        def measure(bin_dir, tag, which=None):
+            calls.append((bin_dir, tag, tuple(which) if which is not None else None))
+            return {k: 130.0 for k in (which if which is not None else keys)}
+
+        g.measure = measure
+        g.base_bins = lambda metric=None: ("<base bins>", "base000")
+        with contextlib.redirect_stdout(io.StringIO()):
+            g._perf_body()
+        grouped = [c for c in calls if c[2] and len(c[2]) == 3]
+        self.assertEqual(len(grouped), 4)
+        self.assertEqual([c[1] for c in grouped], ["ab-new", "ab-base-base000"] * 2)
+        self.assertEqual(set(grouped[0][2]), set(self.MIXED_KEYS_BF16))
+        single = [c for c in calls if c[2] == ("decode_8k_ms",)]
+        self.assertEqual(len(single), 4)
+        self.assertEqual([c[1] for c in single], ["ab-new", "ab-base-base000"] * 2)
+        rows = {r[0]: r for r in g.metric_rows}
+        self.assertEqual([rows[k][5] for k in keys], ["ok (A/B)"] * 4)
+
+    def test_ab_failure_note_carries_the_arms_verdict(self):
+        """A failed A/B arm's row says so and quotes the arm's own verdict; a failure with
+        no verdict has no trailing `: `."""
+        mod = gate_module()
+        g = self._gate(mod, stages=("exact", "perf"))
+        keys = self.MIXED_KEYS_BF16 + ("decode_8k_ms",)
+        g.baseline = {"commit": "base000", "metrics": {k: {"value": 100.0, "higher_is_better": False,
+                                                          "tol_pct": 5.0, "commit": "base000"} for k in keys}}
+        g.metrics = {k: 130.0 for k in keys}
+
+        def measure(bin_dir, tag, which=None):
+            ks = which if which is not None else keys
+            if tag.startswith("ab-base"):
+                for k in ks:
+                    if k in mod.MIXED_KEYS:
+                        g.metric_fail_ab[k] = "rc=1: mixed: agent 0 (x) DIFFERS at token 5 of 512: 1 vs 2"
+                return {k: None for k in ks}
+            return {k: 130.0 for k in ks}
+
+        g.measure = measure
+        g.base_bins = lambda metric=None: ("<base bins>", "base000")
+        with contextlib.redirect_stdout(io.StringIO()):
+            g._perf_body()
+        rows = {r[0]: r for r in g.metric_rows}
+        self.assertEqual(rows["mixed_itl_p99_ms"][5], "FAIL")
+        self.assertEqual(rows["mixed_itl_p99_ms"][6],
+                         "A/B run failed: rc=1: mixed: agent 0 (x) DIFFERS at token 5 of 512: 1 vs 2")
+        self.assertEqual(rows["decode_8k_ms"][6], "A/B run failed")
+
+    def test_write_baseline_uses_the_manifest_tolerance(self):
+        """A mixed metric's recorded tolerance comes from bench/models.toml, not from the
+        gate's per-kind table, and `--merge-baseline` stamps it with this commit."""
+        mod = gate_module()
+        g = self._gate(mod)
+        g.env_nondefault = False
+        g.baseline = {"metrics": {}}
+        g.metrics = {"mixed_itl_p99_ms": 500.0, "decode_8k_ms": 12.0}
+        base = mod.BASELINE
+        mod.BASELINE = "baseline.json"  # the private root, never bench/baseline.json
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                g.write_baseline("abc123456", False, merge=True)
+            data = json.loads(pathlib.Path(self.base, "baseline.json").read_text())
+        finally:
+            mod.BASELINE = base
+        tol = gm.mixed_tol(self.catalog())
+        self.assertEqual(data["metrics"]["mixed_itl_p99_ms"]["tol_pct"], tol["mixed_itl_p99_ms"])
+        self.assertEqual(data["metrics"]["mixed_itl_p99_ms"]["commit"], "abc123456")
+        self.assertEqual(data["metrics"]["decode_8k_ms"]["tol_pct"], 2.0)
 
     # ---- a synthetic fourth checkpoint -----------------------------------
     def probe_catalog(self):
@@ -848,6 +1170,7 @@ class GateModelsTest(unittest.TestCase):
         preset["prefill"] = ["probe_prefill_8k_tps", "probe_prefill_64k_tps"]
         preset["multibench"] = [f"probe_multi_{s}_{d}_tps" for s in ("4x", "2x", "1x")
                                 for d in ("plain", "mtp", "dflash")]
+        preset["mixed"] = ["probe_mixed_itl_p99_ms", "probe_mixed_itl_mean_ms", "probe_mixed_ttft_long_ms"]
         raw["presets"][mid] = preset
         raw["model_order"].insert(1, mid)
         raw["perf_order"].insert(1, mid)
@@ -912,13 +1235,22 @@ class GateModelsTest(unittest.TestCase):
             return 3.0, 4.0, 5.0
 
         g.ctxbench, g.boot = ctxbench, boot
+
+        def mixed(bin_dir, tag, mid):
+            seen.append(("mixed", tag, mod.CATALOG["models"][mid]["path"]))
+            return {k: 7.0 for k in mod.CATALOG["presets"][mid]["mixed"]}
+
+        g.mixed = mixed
         got = g.measure("./target/release", "new")
         self.assertEqual([s[1] for s in seen if s[0] == "ctx"],
                          ["8k new", "64k new", "probe 8k new", "probe 64k new"])
         self.assertEqual([s[1] for s in seen if s[0] == "boot"], ["new", "probe new"])
-        self.assertEqual([s[2] for s in seen], ["models/qwen4-35b-a3b"] * 3 + ["models/qwen4-35b-a3b-probe"] * 3)
-        self.assertEqual(len(got), 14)  # the primary's 7 and the probe's 7
+        # ctx 8k, ctx 64k, mixed, boot -- and mixed runs before boot()'s coldcache
+        self.assertEqual([s[0] for s in seen], ["ctx", "ctx", "mixed", "boot"] * 2)
+        self.assertEqual([s[2] for s in seen], ["models/qwen4-35b-a3b"] * 4 + ["models/qwen4-35b-a3b-probe"] * 4)
+        self.assertEqual(len(got), 20)  # the primary's 10 and the probe's 10
         self.assertEqual(got["probe_decode_8k_ms"], 2.0)
+        self.assertEqual(got["probe_mixed_itl_p99_ms"], 7.0)
         self.assertNotIn("inkling_decode_8k_ms", got)  # the optional stages are not in this run
         self.assertNotIn("fp8_decode_8k_ms", got)
 
@@ -1057,25 +1389,33 @@ class GateModelsTest(unittest.TestCase):
             return 0, "", 6.0
 
         g.ctxbench, g.boot, g.multibench = ctxbench, boot, multibench
+
+        def mixed(bin_dir, tag, mid):
+            seen.append(("mixed", tag, mod.CATALOG["models"][mid]["path"]))
+            return {k: 8.0 for k in mod.CATALOG["presets"][mid]["mixed"]}
+
+        g.mixed = mixed
         g.stages = ["exact", "fp8", "inkling", "perf"]
         got = g.measure("./target/release", "new")
         self.assertEqual([s[1] for s in seen if s[0] == "ctx"],
                          ["8k new", "64k new", "inkling 8k new", "inkling 64k new",
                           "fp8 8k new", "fp8 64k new"])
         self.assertEqual([s[1] for s in seen if s[0] == "boot"], ["new", "inkling new", "fp8 new"])
+        self.assertEqual([s[0] for s in seen], ["ctx", "ctx", "mixed", "boot"] * 3)
         self.assertEqual([s[2] for s in seen if s[0] == "ctx"],
                          ["models/qwen4-35b-a3b", "models/qwen4-35b-a3b", "models/inkling-2-mini",
                           "models/inkling-2-mini", "models/qwen4-35b-a3b-fp8", "models/qwen4-35b-a3b-fp8"])
-        self.assertEqual(len(got), 21)  # 12 ctxbench metrics and 9 boot metrics, no multibench
+        self.assertEqual(len(got), 30)  # 12 ctxbench, 9 boot and 9 mixed metrics, no multibench
         self.assertEqual(got["inkling_decode_8k_ms"], 2.0)
         self.assertEqual(got["fp8_warm_first_s"], 5.0)
         # a run without the optional stages measures the primary alone, unfiltered
         seen.clear()
         g.stages = ["exact", "perf"]
         got = g.measure("./target/release", "new")
-        self.assertEqual([s[1] for s in seen], ["8k new", "64k new", "new"])
+        self.assertEqual([s[0] for s in seen], ["ctx", "ctx", "mixed", "boot"])
         self.assertEqual(sorted(got), sorted(["prefill_8k_tps", "decode_8k_ms", "prefill_64k_tps", "decode_64k_ms",
-                                              "cold_first_s", "cold_resident_s", "warm_first_s"]))
+                                              "cold_first_s", "cold_resident_s", "warm_first_s",
+                                              "mixed_itl_p99_ms", "mixed_itl_mean_ms", "mixed_ttft_long_ms"]))
         self.assertEqual(got["decode_8k_ms"], 2.0)
         # a named metric of an optional checkpoint is measured on its own
         seen.clear()
