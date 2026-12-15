@@ -64,8 +64,8 @@ fn run_ple(
     let gated_n = DeviceBuf::new(t * hdim * 2).map_err(|e| format!("{e}"))?;
     let conv = DeviceBuf::new(t * hdim * 2).map_err(|e| format!("{e}"))?;
 
-    let w_key = store.device_ptr(ple.key_proj)?;
-    let w_val = store.device_ptr(ple.value_proj)?;
+    let w_key = store.device_ptr(ple.key_proj.data_id())?;
+    let w_val = store.device_ptr(ple.value_proj.data_id())?;
     let w_nk = store.device_ptr(ple.norm_key)?;
     let w_nq = store.device_ptr(ple.norm_query)?;
     let w_nc = store.device_ptr(ple.norm_conv)?;
@@ -137,7 +137,7 @@ fn main() {
         let dids = DeviceBuf::new(t * 4).unwrap();
         dids.copy_from_host(&ids).unwrap();
         let demb = DeviceBuf::new(t * h * 2).unwrap();
-        let table = store.device_ptr(w.embed_tokens).expect("embed ptr");
+        let table = store.device_ptr(w.embed_tokens.data_id()).expect("embed ptr");
         ops::gather_rows(&s, table as *const c_void, dids.as_ptr() as *const c_void, demb.as_ptr(), t, h)
             .expect("gather");
         s.sync().unwrap();
@@ -236,7 +236,7 @@ fn main() {
         if let Some(gdn) = &lw.gdn {
             let conv_dim = tc.linear_key_head_dim * tc.linear_num_key_heads * 2
                 + tc.linear_value_head_dim * tc.linear_num_value_heads;
-            let wqkv = store.device_ptr(gdn.in_proj_qkv).expect("qkv ptr");
+            let wqkv = store.device_ptr(gdn.in_proj_qkv.data_id()).expect("qkv ptr");
             let qkv = DeviceBuf::new(t * conv_dim * 2).unwrap();
             lt.gemm_bf16_raw(&s, mixed.as_ptr() as *const c_void, wqkv as *const c_void, qkv.as_ptr(), t, conv_dim, h)
                 .expect("qkv gemm");
@@ -262,8 +262,8 @@ fn main() {
             let hd = tc.head_dim();
             let rd = tc.rotary_dim();
 
-            let wk = store.device_ptr(qsa.k_proj).expect("k ptr");
-            let wv = store.device_ptr(qsa.v_proj).expect("v ptr");
+            let wk = store.device_ptr(qsa.k_proj.data_id()).expect("k ptr");
+            let wv = store.device_ptr(qsa.v_proj.data_id()).expect("v ptr");
             let kbuf = DeviceBuf::new(t * nkv * hd * 2).unwrap();
             let vbuf = DeviceBuf::new(t * nkv * hd * 2).unwrap();
             lt.gemm_bf16_raw(&s, mixed.as_ptr() as *const c_void, wk as *const c_void, kbuf.as_ptr(), t, nkv * hd, h)
@@ -319,7 +319,7 @@ fn main() {
         )
         .expect("mlp hc");
 
-        let router = store.device_ptr(lw.moe.router).expect("router ptr");
+        let router = store.device_ptr(lw.moe.router.data_id()).expect("router ptr");
         let logits = DeviceBuf::new(t * e * 2).unwrap();
         lt.gemm_bf16_raw(&s, mixed.as_ptr() as *const c_void, router as *const c_void, logits.as_ptr(), t, e, h)
             .expect("router gemm");
@@ -388,7 +388,7 @@ fn main() {
         s.sync().unwrap();
         ok &= compare("final_hidden_state", &download_bf16(&mixed, t * h), &g.f32s("final_hidden_state").unwrap());
 
-        let head = store.device_ptr(w.lm_head).expect("lm_head ptr");
+        let head = store.device_ptr(w.lm_head.data_id()).expect("lm_head ptr");
         let logits = DeviceBuf::new(t * v * 2).unwrap();
         lt.gemm_bf16_raw(&s, mixed.as_ptr() as *const c_void, head as *const c_void, logits.as_ptr(), t, v, h)
             .expect("lm_head gemm");

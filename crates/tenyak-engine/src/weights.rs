@@ -77,40 +77,40 @@ pub struct HcWeights {
     /// `hc_norm.weight`, `[hc_count * hidden]`
     pub norm: usize,
     /// `input_mix_weight_down.weight`, `[hc_lowrank, hc_count * hidden]`
-    pub down: usize,
+    pub down: WeightMatrix,
     /// `input_mix_weight_up.weight`, `[hc_count * hidden, hc_lowrank]`
-    pub up: usize,
+    pub up: WeightMatrix,
     /// `block_inject_weight.weight`, `[hc_count, hc_count * hidden]`; absent
     /// on the final `hyper_connection_mixer`.
-    pub inject: Option<usize>,
+    pub inject: Option<WeightMatrix>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct GdnWeights {
-    pub in_proj_qkv: usize,
-    pub in_proj_z: usize,
-    pub in_proj_b: usize,
-    pub in_proj_a: usize,
+    pub in_proj_qkv: WeightMatrix,
+    pub in_proj_z: WeightMatrix,
+    pub in_proj_b: WeightMatrix,
+    pub in_proj_a: WeightMatrix,
     /// `conv1d.weight`, `[conv_dim, 1, kernel]`
     pub conv: usize,
     pub a_log: usize,
     pub dt_bias: usize,
     /// `norm.weight`, `[head_v_dim]` — scaled directly, **not** `1 + w`.
     pub norm: usize,
-    pub out_proj: usize,
+    pub out_proj: WeightMatrix,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct QsaWeights {
     /// `[num_heads * head_dim * 2, hidden]`: queries then the sigmoid gate.
-    pub q_proj: usize,
-    pub k_proj: usize,
-    pub v_proj: usize,
-    pub o_proj: usize,
+    pub q_proj: WeightMatrix,
+    pub k_proj: WeightMatrix,
+    pub v_proj: WeightMatrix,
+    pub o_proj: WeightMatrix,
     pub q_norm: usize,
     pub k_norm: usize,
     /// `indexer.index_qk_proj.weight`, `[(n_heads + kv_heads) * dim, hidden]`
-    pub index_qk_proj: usize,
+    pub index_qk_proj: WeightMatrix,
     pub index_q_norm: usize,
     pub index_k_norm: usize,
 }
@@ -155,22 +155,22 @@ pub(crate) fn hash_drafter_format(h: &mut crate::util::Sha256, moe: Option<&MoeW
 
 #[derive(Debug, Clone, Copy)]
 pub struct MoeWeights {
-    pub router: usize,
+    pub router: WeightMatrix,
     /// Stacked `[E, 2*I, H]` (`WeightMatrix::bf16` or `Fp8Block128`).
     pub gate_up_proj: WeightMatrix,
     /// Stacked `[E, H, I]`.
     pub down_proj: WeightMatrix,
-    pub shared_gate_proj: usize,
-    pub shared_up_proj: usize,
-    pub shared_down_proj: usize,
+    pub shared_gate_proj: WeightMatrix,
+    pub shared_up_proj: WeightMatrix,
+    pub shared_down_proj: WeightMatrix,
     /// `shared_expert_gate.weight`, `[1, hidden]`
-    pub shared_gate: usize,
+    pub shared_gate: WeightMatrix,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct PleWeights {
-    pub key_proj: usize,
-    pub value_proj: usize,
+    pub key_proj: WeightMatrix,
+    pub value_proj: WeightMatrix,
     pub norm_key: usize,
     pub norm_query: usize,
     pub norm_conv: usize,
@@ -190,8 +190,8 @@ pub struct LayerWeights {
 
 pub struct Weights {
     pub store: Arc<ModelStore>,
-    pub embed_tokens: usize,
-    pub lm_head: usize,
+    pub embed_tokens: WeightMatrix,
+    pub lm_head: WeightMatrix,
     pub final_hc: HcWeights,
     pub layers: Vec<LayerWeights>,
     /// The MTP (multi-token prediction) head, when the checkpoint has one.
@@ -211,9 +211,9 @@ pub struct Weights {
 #[derive(Debug, Clone, Copy)]
 pub struct MtpWeights {
     /// `fc_embedding.weight`, `[hidden, hidden]`
-    pub fc_embedding: usize,
+    pub fc_embedding: WeightMatrix,
     /// `fc_hidden.weight`, `[hidden, hidden]`, shared by every HC stream.
-    pub fc_hidden: usize,
+    pub fc_hidden: WeightMatrix,
     /// `pre_fc_norm_embedding.weight`, `[hidden]`
     pub pre_fc_norm_embedding: usize,
     /// `pre_fc_norm_hidden.weight`, `[hc_count * hidden]`
@@ -235,6 +235,11 @@ impl<'a> Resolver<'a> {
     /// at load instead of as a silent wrong answer later.
     fn shaped(&self, name: &str, want: &[usize]) -> Result<usize, String> {
         self.typed(name, want, Dtype::BF16)
+    }
+
+    /// A BF16 weight matrix handle after the same shape and dtype checks.
+    fn mat(&self, name: &str, want: &[usize]) -> Result<WeightMatrix, String> {
+        Ok(WeightMatrix::bf16(self.shaped(name, want)?))
     }
 
     /// [`Self::shaped`] for a dtype other than bf16.  Every tensor's dtype is
@@ -285,13 +290,13 @@ impl<'a> Resolver<'a> {
             d => return Err(format!("{gu}: expert weights in {d:?} are not supported")),
         };
         Ok(MoeWeights {
-            router: self.shaped(&format!("{m}gate.weight"), &[e, h])?,
+            router: self.mat(&format!("{m}gate.weight"), &[e, h])?,
             gate_up_proj,
             down_proj,
-            shared_gate_proj: self.shaped(&format!("{m}shared_expert.gate_proj.weight"), &[si, h])?,
-            shared_up_proj: self.shaped(&format!("{m}shared_expert.up_proj.weight"), &[si, h])?,
-            shared_down_proj: self.shaped(&format!("{m}shared_expert.down_proj.weight"), &[h, si])?,
-            shared_gate: self.shaped(&format!("{m}shared_expert_gate.weight"), &[1, h])?,
+            shared_gate_proj: self.mat(&format!("{m}shared_expert.gate_proj.weight"), &[si, h])?,
+            shared_up_proj: self.mat(&format!("{m}shared_expert.up_proj.weight"), &[si, h])?,
+            shared_down_proj: self.mat(&format!("{m}shared_expert.down_proj.weight"), &[h, si])?,
+            shared_gate: self.mat(&format!("{m}shared_expert_gate.weight"), &[1, h])?,
         })
     }
 
@@ -299,16 +304,16 @@ impl<'a> Resolver<'a> {
         let hdim = cfg.hc_count * cfg.hidden_size;
         Ok(HcWeights {
             norm: self.shaped(&format!("{module}.hc_norm.weight"), &[hdim])?,
-            down: self.shaped(
+            down: self.mat(
                 &format!("{module}.input_mix_weight_down.weight"),
                 &[cfg.hc_lowrank, hdim],
             )?,
-            up: self.shaped(
+            up: self.mat(
                 &format!("{module}.input_mix_weight_up.weight"),
                 &[hdim, cfg.hc_lowrank],
             )?,
             inject: if with_inject {
-                Some(self.shaped(&format!("{module}.block_inject_weight.weight"), &[cfg.hc_count, hdim])?)
+                Some(self.mat(&format!("{module}.block_inject_weight.weight"), &[cfg.hc_count, hdim])?)
             } else {
                 None
             },
@@ -336,13 +341,13 @@ impl<'a> Resolver<'a> {
         let lp = "mtp.layers.0.";
         let sa = format!("{lp}self_attn.");
         let qsa = QsaWeights {
-            q_proj: self.shaped(&format!("{sa}q_proj.weight"), &[nh * hd * 2, h])?,
-            k_proj: self.shaped(&format!("{sa}k_proj.weight"), &[nkv * hd, h])?,
-            v_proj: self.shaped(&format!("{sa}v_proj.weight"), &[nkv * hd, h])?,
-            o_proj: self.shaped(&format!("{sa}o_proj.weight"), &[h, nh * hd])?,
+            q_proj: self.mat(&format!("{sa}q_proj.weight"), &[nh * hd * 2, h])?,
+            k_proj: self.mat(&format!("{sa}k_proj.weight"), &[nkv * hd, h])?,
+            v_proj: self.mat(&format!("{sa}v_proj.weight"), &[nkv * hd, h])?,
+            o_proj: self.mat(&format!("{sa}o_proj.weight"), &[h, nh * hd])?,
             q_norm: self.shaped(&format!("{sa}q_norm.weight"), &[hd])?,
             k_norm: self.shaped(&format!("{sa}k_norm.weight"), &[hd])?,
-            index_qk_proj: self.shaped(
+            index_qk_proj: self.mat(
                 &format!("{sa}indexer.index_qk_proj.weight"),
                 &[(idx_h + cfg.indexer_kv_heads) * idx_d, h],
             )?,
@@ -352,8 +357,8 @@ impl<'a> Resolver<'a> {
         let moe = self.moe(&format!("{lp}mlp."), cfg)?;
 
         Ok(Some(MtpWeights {
-            fc_embedding: self.shaped("mtp.fc_embedding.weight", &[h, h])?,
-            fc_hidden: self.shaped("mtp.fc_hidden.weight", &[h, h])?,
+            fc_embedding: self.mat("mtp.fc_embedding.weight", &[h, h])?,
+            fc_hidden: self.mat("mtp.fc_hidden.weight", &[h, h])?,
             pre_fc_norm_embedding: self.shaped("mtp.pre_fc_norm_embedding.weight", &[h])?,
             pre_fc_norm_hidden: self.shaped("mtp.pre_fc_norm_hidden.weight", &[hdim])?,
             mixer: self.hc("mtp.hyper_connection_mixer", cfg, false)?,
@@ -371,8 +376,8 @@ impl Weights {
         let h = cfg.hidden_size;
         let hdim = cfg.hc_count * h;
 
-        let embed_tokens = r.shaped(&format!("{PREFIX}embed_tokens.weight"), &[cfg.vocab_size, h])?;
-        let lm_head = r.shaped("lm_head.weight", &[cfg.vocab_size, h])?;
+        let embed_tokens = r.mat(&format!("{PREFIX}embed_tokens.weight"), &[cfg.vocab_size, h])?;
+        let lm_head = r.mat("lm_head.weight", &[cfg.vocab_size, h])?;
         let final_hc = r.hc(&format!("{PREFIX}hyper_connection_mixer"), cfg, false)?;
 
         let key_dim = cfg.linear_key_head_dim * cfg.linear_num_key_heads;
@@ -393,10 +398,10 @@ impl Weights {
             } else {
                 let m = format!("{lp}linear_attn.");
                 Some(GdnWeights {
-                    in_proj_qkv: r.shaped(&format!("{m}in_proj_qkv.weight"), &[conv_dim, h])?,
-                    in_proj_z: r.shaped(&format!("{m}in_proj_z.weight"), &[val_dim, h])?,
-                    in_proj_b: r.shaped(&format!("{m}in_proj_b.weight"), &[cfg.linear_num_value_heads, h])?,
-                    in_proj_a: r.shaped(&format!("{m}in_proj_a.weight"), &[cfg.linear_num_value_heads, h])?,
+                    in_proj_qkv: r.mat(&format!("{m}in_proj_qkv.weight"), &[conv_dim, h])?,
+                    in_proj_z: r.mat(&format!("{m}in_proj_z.weight"), &[val_dim, h])?,
+                    in_proj_b: r.mat(&format!("{m}in_proj_b.weight"), &[cfg.linear_num_value_heads, h])?,
+                    in_proj_a: r.mat(&format!("{m}in_proj_a.weight"), &[cfg.linear_num_value_heads, h])?,
                     conv: r.shaped(
                         &format!("{m}conv1d.weight"),
                         &[conv_dim, 1, cfg.linear_conv_kernel_dim],
@@ -404,7 +409,7 @@ impl Weights {
                     a_log: r.shaped(&format!("{m}A_log"), &[cfg.linear_num_value_heads])?,
                     dt_bias: r.shaped(&format!("{m}dt_bias"), &[cfg.linear_num_value_heads])?,
                     norm: r.shaped(&format!("{m}norm.weight"), &[cfg.linear_value_head_dim])?,
-                    out_proj: r.shaped(&format!("{m}out_proj.weight"), &[h, val_dim])?,
+                    out_proj: r.mat(&format!("{m}out_proj.weight"), &[h, val_dim])?,
                 })
             };
 
@@ -413,13 +418,13 @@ impl Weights {
                 let idx_h = cfg.indexer_n_heads.ok_or("indexer_n_heads missing")?;
                 let idx_d = cfg.indexer_head_dim;
                 Some(QsaWeights {
-                    q_proj: r.shaped(&format!("{m}q_proj.weight"), &[nh * hd * 2, h])?,
-                    k_proj: r.shaped(&format!("{m}k_proj.weight"), &[nkv * hd, h])?,
-                    v_proj: r.shaped(&format!("{m}v_proj.weight"), &[nkv * hd, h])?,
-                    o_proj: r.shaped(&format!("{m}o_proj.weight"), &[h, nh * hd])?,
+                    q_proj: r.mat(&format!("{m}q_proj.weight"), &[nh * hd * 2, h])?,
+                    k_proj: r.mat(&format!("{m}k_proj.weight"), &[nkv * hd, h])?,
+                    v_proj: r.mat(&format!("{m}v_proj.weight"), &[nkv * hd, h])?,
+                    o_proj: r.mat(&format!("{m}o_proj.weight"), &[h, nh * hd])?,
                     q_norm: r.shaped(&format!("{m}q_norm.weight"), &[hd])?,
                     k_norm: r.shaped(&format!("{m}k_norm.weight"), &[hd])?,
-                    index_qk_proj: r.shaped(
+                    index_qk_proj: r.mat(
                         &format!("{m}indexer.index_qk_proj.weight"),
                         &[(idx_h + cfg.indexer_kv_heads) * idx_d, h],
                     )?,
@@ -438,8 +443,8 @@ impl Weights {
                     let m = format!("{lp}ple.");
                     let pe = cfg.ple_embed_dim();
                     Some(PleWeights {
-                        key_proj: r.shaped(&format!("{m}key_proj.weight"), &[hdim, pe])?,
-                        value_proj: r.shaped(&format!("{m}value_proj.weight"), &[h, pe])?,
+                        key_proj: r.mat(&format!("{m}key_proj.weight"), &[hdim, pe])?,
+                        value_proj: r.mat(&format!("{m}value_proj.weight"), &[h, pe])?,
                         norm_key: r.shaped(&format!("{m}norm_key.weight"), &[hdim])?,
                         norm_query: r.shaped(&format!("{m}norm_query.weight"), &[hdim])?,
                         norm_conv: r.shaped(&format!("{m}norm_conv.weight"), &[hdim])?,
@@ -479,13 +484,13 @@ mod tests {
 
     fn moe(gate_up: WeightMatrix, down: WeightMatrix) -> MoeWeights {
         MoeWeights {
-            router: 1,
+            router: WeightMatrix::bf16(1),
             gate_up_proj: gate_up,
             down_proj: down,
-            shared_gate_proj: 2,
-            shared_up_proj: 3,
-            shared_down_proj: 4,
-            shared_gate: 5,
+            shared_gate_proj: WeightMatrix::bf16(2),
+            shared_up_proj: WeightMatrix::bf16(3),
+            shared_down_proj: WeightMatrix::bf16(4),
+            shared_gate: WeightMatrix::bf16(5),
         }
     }
 

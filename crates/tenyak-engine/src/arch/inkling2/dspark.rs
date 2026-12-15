@@ -112,9 +112,9 @@ struct DsparkWeights {
     rnn_proj_b: *const c_void,
     fold_w: DeviceBuf,
     fold_b: DeviceBuf,
-    embed: TensorId,
+    embed: tenyak_model::WeightMatrix,
     embed_norm: TensorId,
-    unembed: TensorId,
+    unembed: tenyak_model::WeightMatrix,
 }
 
 // SAFETY: device pointers inside `DsparkWeights` point into `DeviceBuf`s owned by
@@ -721,9 +721,17 @@ impl DsparkDrafter {
         let kv_dim = nkv * hd;
         let qkv_dim = q_dim + 2 * kv_dim;
 
-        let embed = req_mtp_tensor(&store, "model.llm.embed.weight", &[vocab_padded, h])?;
+        let embed = tenyak_model::WeightMatrix::bf16(req_mtp_tensor(
+            &store,
+            "model.llm.embed.weight",
+            &[vocab_padded, h],
+        )?);
         let embed_norm = req_mtp_tensor(&store, "model.llm.embed_norm.weight", &[h])?;
-        let unembed = req_mtp_tensor(&store, "model.llm.unembed.weight", &[vocab_padded, h])?;
+        let unembed = tenyak_model::WeightMatrix::bf16(req_mtp_tensor(
+            &store,
+            "model.llm.unembed.weight",
+            &[vocab_padded, h],
+        )?);
 
         // fuse_weight -> alpha = softmax(fuse_weight.float(), dim=-1) rounded to BF16 -> FP32
         let fuse_id = req_mtp_tensor(&store, "mtp.fuse_weight", &[nl + 1, ntaps])?;
@@ -853,7 +861,7 @@ impl DsparkDrafter {
             req_mtp_tensor(&store, "mtp.markov_head.hidden_out.weight", &[h, rank])?;
         let hidden_out_b_id = req_mtp_tensor(&store, "mtp.markov_head.hidden_out.bias", &[h])?;
 
-        let unembed_ptr = store.device_ptr(unembed)? as *const c_void;
+        let unembed_ptr = store.device_ptr(unembed.data_id())? as *const c_void;
         let hidden_out_w_ptr = store.device_ptr(hidden_out_w_id)? as *const c_void;
         let hidden_out_b_ptr = store.device_ptr(hidden_out_b_id)? as *const c_void;
 
@@ -873,7 +881,7 @@ impl DsparkDrafter {
         let (w_bytes, b_bytes) = (vocab_unpadded * rank * 2, vocab_unpadded * 2);
         let fold_key = crate::foldcache::key(
             &store,
-            &[unembed, hidden_out_w_id, hidden_out_b_id],
+            &[unembed.data_id(), hidden_out_w_id, hidden_out_b_id],
             vocab_unpadded,
             h,
             rank,
@@ -1709,9 +1717,9 @@ impl DsparkDrafter {
             .record(stream)
             .map_err(e("draft_event_rec"))?;
 
-        let embed_ptr = self.w._store.device_ptr(self.w.embed)? as *const c_void;
+        let embed_ptr = self.w._store.device_ptr(self.w.embed.data_id())? as *const c_void;
         let embed_norm_ptr = self.w._store.device_ptr(self.w.embed_norm)? as *const c_void;
-        let unembed_ptr = self.w._store.device_ptr(self.w.unembed)? as *const c_void;
+        let unembed_ptr = self.w._store.device_ptr(self.w.unembed.data_id())? as *const c_void;
 
         ops::gather_rows(
             stream,
