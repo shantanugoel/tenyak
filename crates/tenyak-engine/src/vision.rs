@@ -101,7 +101,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{
-    check_drift, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+    check_drift, observe_device, BufAllocError, BufCursor, BufObservation, BufRow, BufTable,
 };
 use tenyak_cuda::{
     bf16_to_f32, f32_to_bf16, ops, vision as vk, DeviceBuf, Lt, Stream, MEMCPY_DEVICE_TO_DEVICE,
@@ -602,16 +602,20 @@ impl VisionWorkspace {
             mout: alloc(&mut cur, "mout", "vision mout")?,
         };
         cur.finish().map_err(|e| e.to_string())?;
-        let observed: Vec<BufObservation> = table
-            .rows()
-            .iter()
-            .zip(ws.buffers())
-            .map(|(_row, (name, buf))| {
-                BufObservation::root(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr())
-            })
-            .collect();
-        check_drift("vision workspace", table.rows(), &observed).map_err(|e| e.to_string())?;
+        // the observations come from the live buffers alone: a buffer the
+        // table does not know about is drift, not a truncated zip
+        check_drift("vision workspace", table.rows(), &ws.observations())
+            .map_err(|e| e.to_string())?;
         Ok(ws)
+    }
+
+    /// The live buffers as `check_drift` observations, in the order
+    /// [`Self::specs`] asks for them.
+    fn observations(&self) -> Vec<BufObservation> {
+        self.buffers()
+            .into_iter()
+            .map(|(name, buf)| observe_device(name, None, buf, None))
+            .collect()
     }
 }
 
@@ -1410,6 +1414,7 @@ mod bufspec_c4_tests {
     //! CPU only: the vision workspace's request table against the arithmetic
     //! written out again here.
     use super::*;
+    use tenyak_cuda::bufspec::BufBacking;
 
     fn cfg() -> TowerConfig {
         TowerConfig {

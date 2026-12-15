@@ -22,7 +22,9 @@
 
 use std::os::raw::c_void;
 
-use tenyak_cuda::bufspec::{check_drift, BufBacking, BufCursor, BufObservation, BufRow, BufTable};
+use tenyak_cuda::bufspec::{
+    check_drift, observe, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+};
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{memset, DeviceBuf, Stream, VmmRange};
 use tenyak_model::{ArchConfig, ModelConfig, TextConfig};
@@ -115,6 +117,14 @@ impl Layered {
         match &self.buf {
             Backing::Dense(b) => b.bytes(),
             Backing::Paged(p) => p.range.bytes(),
+        }
+    }
+
+    /// Whether dropping this buffer frees its bytes (a view would not).
+    pub fn is_owned(&self) -> bool {
+        match &self.buf {
+            Backing::Dense(b) => b.is_owned(),
+            Backing::Paged(_) => true,
         }
     }
 
@@ -1210,13 +1220,9 @@ impl StatePool {
         cur.finish().map_err(|e| e.to_string())?;
         // The table is what `memplan` and the startup check count: what was
         // allocated must be exactly what it asked for, key for key.
-        let observed: Vec<BufObservation> = table
-            .rows()
-            .iter()
-            .zip(pool.buffers())
-            .map(|(_row, (name, backing, bytes, base))| BufObservation::root(name, None, backing, bytes, base))
-            .collect();
-        check_drift("qwen4 state", table.rows(), &observed).map_err(|e| e.to_string())?;
+        // the observations come from the live buffers alone: a buffer the
+        // table does not know about is drift, not a truncated zip
+        check_drift("qwen4 state", table.rows(), &pool.observations()).map_err(|e| e.to_string())?;
         pool.check_plan(plan)?;
         Ok(pool)
     }
@@ -1224,6 +1230,32 @@ impl StatePool {
     /// The live buffers in the order [`StatePlan::specs`] asks for them: the
     /// name, what backs them, the bytes they were requested with (the whole
     /// dense allocation, or the reserved range) and their base pointer.
+    /// The live buffers as `check_drift` observations, in the order
+    /// [`StatePlan::specs`] asks for them: the ownership comes from each
+    /// buffer, never from the table.
+    pub fn observations(&self) -> Vec<BufObservation> {
+        let q = &self.qsa;
+        let mut v = Vec::with_capacity(11);
+        for (name, l) in [
+            ("kv_k", Some(&q.kv_k)),
+            ("kv_v", Some(&q.kv_v)),
+            ("idx_k", q.idx_k.as_ref()),
+            ("idx_tail", q.idx_tail.as_ref()),
+            ("idx_tail_pos", q.idx_tail_pos.as_ref()),
+            ("idx_tail_len", q.idx_tail_len.as_ref()),
+            ("idx_ngroups", q.idx_ngroups.as_ref()),
+            ("kv_len", Some(&q.kv_len)),
+        ] {
+            if let Some(l) = l {
+                v.push(observe(name, None, l.backing(), l.requested_bytes(), l.base(), l.is_owned(), None));
+            }
+        }
+        for (name, l) in [("gdn_state", &self.gdn_state), ("gdn_conv", &self.gdn_conv), ("ple_conv", &self.ple_conv)] {
+            v.push(observe(name, None, l.backing(), l.requested_bytes(), l.base(), l.is_owned(), None));
+        }
+        v
+    }
+
     pub fn buffers(&self) -> Vec<(&'static str, BufBacking, usize, *mut c_void)> {
         let q = &self.qsa;
         let mut v = Vec::with_capacity(11);

@@ -6,7 +6,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{
-    check_drift, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+    check_drift, observe, observe_device, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow,
+    BufTable,
 };
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{f32_to_bf16, inkling2, inkling2_mma, ops, DeviceBuf, Lt, Stream};
@@ -953,13 +954,10 @@ impl Inkling2StatePool {
             in_use: vec![false; slots],
         };
         // The table is what memplan and the startup guard trust: what was
-        // allocated must be exactly what it asked for, key for key.
-        let observed: Vec<BufObservation> = table
-            .rows()
-            .iter()
-            .zip(pool.buffers())
-            .map(|(_row, (name, backing, bytes, base))| BufObservation::root(name, None, backing, bytes, base))
-            .collect();
+        // allocated must be exactly what it asked for, key for key.  The
+        // observations come from the live buffers alone, so a buffer the table
+        // does not know about is drift, not a truncated zip.
+        let observed: Vec<BufObservation> = pool.observations();
         check_drift("inkling2 state", table.rows(), &observed).map_err(|e| e.to_string())?;
         // The plan is what memplan and the startup guard trust; it must be
         // exactly what was allocated.
@@ -984,6 +982,30 @@ impl Inkling2StatePool {
     /// The live buffers in the order [`Inkling2StatePlan::specs`] asks for
     /// them: the name, what backs them, the bytes they were requested with
     /// (the whole dense allocation, or the reserved range) and their base.
+    /// The live buffers as `check_drift` observations, in the order the state
+    /// plan's table asks for them: the ownership comes from each buffer.
+    pub fn observations(&self) -> Vec<BufObservation> {
+        let mut v = Vec::with_capacity(11);
+        for (name, l) in [
+            ("kv_k", Some(&self.global_kv.kv_k)),
+            ("kv_v", Some(&self.global_kv.kv_v)),
+            ("kv_len", Some(&self.global_kv.kv_len)),
+            ("swa_k", Some(&self.swa_k)),
+            ("swa_v", Some(&self.swa_v)),
+            ("global_k_sconv", Some(&self.global_k_sconv)),
+            ("global_v_sconv", Some(&self.global_v_sconv)),
+            ("swa_k_sconv", Some(&self.swa_k_sconv)),
+            ("swa_v_sconv", Some(&self.swa_v_sconv)),
+            ("attn_sconv", Some(&self.attn_sconv)),
+            ("mlp_sconv", Some(&self.mlp_sconv)),
+        ] {
+            if let Some(l) = l {
+                v.push(observe(name, None, l.backing(), l.requested_bytes(), l.base(), l.is_owned(), None));
+            }
+        }
+        v
+    }
+
     pub fn buffers(&self) -> Vec<(&'static str, BufBacking, usize, *mut c_void)> {
         let mut v = Vec::with_capacity(11);
         for (name, l) in [
@@ -1415,17 +1437,20 @@ impl Inkling2Workspace {
         };
         cur.finish().map_err(|e| e.to_string())?;
         // the plan (`plan_bytes`) is what `memplan` and the startup guard
-        // count: what was allocated must be exactly what the table asked for
-        let observed: Vec<BufObservation> = table
-            .rows()
-            .iter()
-            .zip(ws.buffers())
-            .map(|(_row, (name, index, buf))| {
-                BufObservation::root(name, index, BufBacking::Device, buf.bytes(), buf.as_ptr())
-            })
-            .collect();
-        check_drift("inkling2 workspace", table.rows(), &observed).map_err(|e| e.to_string())?;
+        // count: what was allocated must be exactly what the table asked for,
+        // and the observations come from the live buffers alone
+        check_drift("inkling2 workspace", table.rows(), &ws.observations())
+            .map_err(|e| e.to_string())?;
         Ok(ws)
+    }
+
+    /// The live buffers as `check_drift` observations, in the order
+    /// [`workspace_rows`] asks for them.
+    pub fn observations(&self) -> Vec<BufObservation> {
+        self.buffers()
+            .into_iter()
+            .map(|(name, index, buf)| observe_device(name, index, buf, None))
+            .collect()
     }
 
     /// The live buffers in the order [`workspace_rows`] asks for them.

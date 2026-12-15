@@ -606,17 +606,21 @@ impl PinnedRing {
             slots.push(buf);
         }
         cur.finish().map_err(|e| e.to_string())?;
-        let observed: Vec<tenyak_cuda::bufspec::BufObservation> = table
-            .rows()
+        // the observations come from the live slots alone: a slot the table
+        // does not know about is drift, not a truncated zip (a pinned buffer
+        // always owns its bytes)
+        let observed: Vec<tenyak_cuda::bufspec::BufObservation> = slots
             .iter()
-            .zip(slots.iter())
-            .map(|(row, buf)| {
-                tenyak_cuda::bufspec::BufObservation::root(
+            .enumerate()
+            .map(|(i, buf)| {
+                tenyak_cuda::bufspec::observe(
                     "staging",
-                    row.index,
+                    Some(i),
                     tenyak_cuda::bufspec::BufBacking::Pinned,
                     buf.bytes(),
                     buf.host_ptr() as *mut std::os::raw::c_void,
+                    true,
+                    None,
                 )
             })
             .collect();

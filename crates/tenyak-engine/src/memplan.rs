@@ -735,13 +735,19 @@ mod tests {
         o[1].owned = false;
         assert!(check_drift("qwen4 workspace", &rows, &o).is_err());
 
-        // a buffer missing, and one extra
+        // a buffer missing, and one extra: the observations are built from the
+        // live buffers, so a count mismatch is drift in itself (a zip with the
+        // table would have truncated it away)
         let mut o = observed.clone();
         o.pop();
-        assert!(check_drift("qwen4 workspace", &rows, &o).is_err());
+        let e = check_drift("qwen4 workspace", &rows, &o).unwrap_err();
+        assert!(e.message.contains("the table has 8 rows, the allocation has 7"), "{e}");
         let mut o = observed.clone();
         o.push(BufObservation::root("extra", None, BufBacking::Device, 1, at(1024)));
-        assert!(check_drift("qwen4 workspace", &rows, &o).is_err());
+        let e = check_drift("qwen4 workspace", &rows, &o).unwrap_err();
+        assert_eq!(e.owner, "qwen4 workspace", "{e}");
+        assert_eq!(e.key, Some(("extra", None)), "{e}");
+        assert!(e.message.contains("the table has 8 rows, the allocation has 9"), "{e}");
 
         // duplicate keys and ambiguous alias targets are refused by the table
         let mut r = rows.clone();

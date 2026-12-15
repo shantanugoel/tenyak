@@ -621,6 +621,33 @@ impl BufObservation {
     }
 }
 
+/// A live buffer as its owner sees it, with everything the owner knows:
+/// the backing, the length, the base, whether dropping it frees the bytes and
+/// — for a view — the key of the root it points into.
+pub fn observe(
+    name: &'static str,
+    index: Option<usize>,
+    backing: BufBacking,
+    bytes: usize,
+    base: *mut c_void,
+    owned: bool,
+    root: Option<(&'static str, Option<usize>)>,
+) -> BufObservation {
+    BufObservation { name, index, backing, bytes, owned, base, root }
+}
+
+/// [`observe`] for a `DeviceBuf`: the ownership comes from the buffer itself
+/// (`is_owned`), never from the table it was allocated from, so a buffer that
+/// should have been a view cannot hide behind the expected spec.
+pub fn observe_device(
+    name: &'static str,
+    index: Option<usize>,
+    buf: &DeviceBuf,
+    root: Option<(&'static str, Option<usize>)>,
+) -> BufObservation {
+    observe(name, index, BufBacking::Device, buf.bytes(), buf.as_ptr(), buf.is_owned(), root)
+}
+
 /// Check live buffers against the table they were allocated from: the same
 /// keys in the same order, the same lengths, the same backing, roots owned
 /// and views not, and every view really inside its root.
@@ -717,13 +744,20 @@ pub fn check_drift(
                     ));
                 }
                 let (base, view) = (root.base as usize, obs.base as usize);
+                if view < base {
+                    return Err(BufSpecError::new(
+                        owner,
+                        Some(row.key()),
+                        format!("the view starts before its root {root_name}"),
+                    ));
+                }
                 let end = view
                     .checked_sub(base)
                     .and_then(|off| off.checked_add(obs.bytes))
                     .ok_or_else(|| {
                         BufSpecError::new(owner, Some(row.key()), "the view's offset overflows usize")
                     })?;
-                if view < base || end > root.bytes {
+                if end > root.bytes {
                     return Err(BufSpecError::new(
                         owner,
                         Some(row.key()),

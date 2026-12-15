@@ -4,7 +4,7 @@
 //! Nothing here is per-sequence; the sequence-dependent state lives in
 //! [`crate::state::StatePool`].
 
-use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation, BufRow, BufTable};
+use tenyak_cuda::bufspec::{check_drift, observe_device, BufBacking, BufObservation, BufRow, BufTable};
 use tenyak_cuda::DeviceBuf;
 use tenyak_model::TextConfig;
 
@@ -399,20 +399,23 @@ impl Workspace {
         // The table is what `Workspace::plan_bytes` (and so `memplan` and the
         // startup memory check) counts: what was allocated must be exactly
         // what it asked for, key for key, and the view must really be a view
-        // of `ple_key`.
-        let observed: Vec<BufObservation> = table
-            .rows()
-            .iter()
-            .zip(ws.buffers())
-            .map(|(row, (name, buf))| match row.spec.alias_of {
-                None => BufObservation::root(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr()),
-                Some(root) => {
-                    BufObservation::view(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr(), (root, None))
-                }
-            })
-            .collect();
-        check_drift("qwen4 workspace", table.rows(), &observed).map_err(|e| e.to_string())?;
+        // of `ple_key`.  The observations come from the live buffers alone, so
+        // a buffer the table does not know about is drift, not a truncated zip.
+        check_drift("qwen4 workspace", table.rows(), &ws.observations()).map_err(|e| e.to_string())?;
         Ok(ws)
+    }
+
+    /// The live buffers as `check_drift` observations, in the order
+    /// [`WorkspaceSizes::specs`] asks for them: the ownership comes from each
+    /// buffer, and the one view says which root it points into.
+    pub fn observations(&self) -> Vec<BufObservation> {
+        self.buffers()
+            .into_iter()
+            .map(|(name, buf)| {
+                let root = if name == "ple_conv_out" { Some(("ple_key", None)) } else { None };
+                observe_device(name, None, buf, root)
+            })
+            .collect()
     }
 
     /// The live buffers in the order [`WorkspaceSizes::specs`] asks for them.

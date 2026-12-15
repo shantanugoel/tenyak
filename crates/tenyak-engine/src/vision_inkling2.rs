@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{
-    check_drift, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+    check_drift, observe_device, BufAllocError, BufCursor, BufObservation, BufRow, BufTable,
 };
 use tenyak_cuda::{
     bf16_to_f32, memcpy_async, vision as vk, DeviceBuf, Event, Lt, Stream,
@@ -229,8 +229,8 @@ impl Inkling2VisionWeights {
             let qkv_b = alloc(&mut lcur, "qkv_b", "inkling2 vision qkv_b")?;
             lcur.finish().map_err(|e| e.to_string())?;
             let layer_observed = [
-                BufObservation::root("qkv_w", None, BufBacking::Device, qkv_w.bytes(), qkv_w.as_ptr()),
-                BufObservation::root("qkv_b", None, BufBacking::Device, qkv_b.bytes(), qkv_b.as_ptr()),
+                observe_device("qkv_w", None, &qkv_w, None),
+                observe_device("qkv_b", None, &qkv_b, None),
             ];
             check_drift("inkling2 vision layer", layer.rows(), &layer_observed)
                 .map_err(|e| e.to_string())?;
@@ -670,17 +670,20 @@ impl Inkling2Workspace {
             mout: alloc(&mut cur, "mout", "inkling2 vision mout")?,
         };
         cur.finish().map_err(|e| e.to_string())?;
-        let observed: Vec<BufObservation> = table
-            .rows()
-            .iter()
-            .zip(ws.buffers())
-            .map(|(_row, (name, buf))| {
-                BufObservation::root(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr())
-            })
-            .collect();
-        check_drift("inkling2 vision workspace", table.rows(), &observed)
+        // the observations come from the live buffers alone: a buffer the
+        // table does not know about is drift, not a truncated zip
+        check_drift("inkling2 vision workspace", table.rows(), &ws.observations())
             .map_err(|e| e.to_string())?;
         Ok(ws)
+    }
+
+    /// The live buffers as `check_drift` observations, in the order
+    /// [`Self::specs`] asks for them.
+    fn observations(&self) -> Vec<BufObservation> {
+        self.buffers()
+            .into_iter()
+            .map(|(name, buf)| observe_device(name, None, buf, None))
+            .collect()
     }
 
     fn ensure_seq_capacity(
@@ -722,13 +725,11 @@ impl Inkling2Workspace {
             ("cos", &cos),
             ("sin", &sin),
         ];
-        let observed: Vec<BufObservation> = table
-            .rows()
+        // the observations come from the live buffers alone: a buffer the
+        // table does not know about is drift, not a truncated zip
+        let observed: Vec<BufObservation> = grown
             .iter()
-            .zip(grown.iter())
-            .map(|(_row, (name, buf))| {
-                BufObservation::root(name, None, BufBacking::Device, buf.bytes(), buf.as_ptr())
-            })
+            .map(|(name, buf)| observe_device(name, None, buf, None))
             .collect();
         check_drift("inkling2 vision sequence", table.rows(), &observed)
             .map_err(|e| e.to_string())?;
@@ -1488,6 +1489,7 @@ mod bufspec_c4_tests {
     //! CPU only: the Inkling vision workspace, its sequence regrowth and the
     //! per-layer fused copies.
     use super::*;
+    use tenyak_cuda::bufspec::BufBacking;
 
     fn cfg() -> Inkling2TowerCfg {
         Inkling2TowerCfg {
