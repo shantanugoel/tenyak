@@ -264,7 +264,9 @@ Everything resident would be 105.8 GiB of 121.6 and leave ~10 GiB for KV and
 state. **The n-gram table is the fix**: 38 GiB, read 16 random rows per token
 at one layer, so it stays `mmap`'d and is never copied or pinned. It lives in
 the page cache, which the kernel evicts under pressure and which doubles as a
-free adaptive hot-row cache (~22% hits).
+free adaptive hot-row cache (~22% hits). Inkling-2's six per-layer attention
+projections are fused at load into one resident `qrg_sink_w`/`kv_w` copy
+(saving 0.89 GiB over a repacked copy).
 
 | | BF16 | FP8 |
 |---|---:|---:|

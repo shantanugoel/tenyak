@@ -231,7 +231,7 @@ and MTP (DSpark) on. Times are TTFT.
 | 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |
 | 4 × 393,216, fp8 | 25.4 GiB + 6.0 GiB drafter | `memplan`: 57.7 GiB planned (bf16 81.0), 64.0 GiB headroom against the device total |
 | 4 × 512k, fp8 | 33.7 GiB + 8.0 GiB drafter | `memplan`: 68.0 GiB planned (bf16 99.0) |
-| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device, but under the 3.25 GiB startup reserve it needs more than 115 GiB `MemAvailable` with the disk tier, vision, or both (about 115.58 GiB with both) and refuses at 115 GiB |
+| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device; under the 3.25 GiB startup reserve the disk, vision or both variants pass the startup check from about 114.35 / 114.44 / 114.69 GiB `MemAvailable` free, never completed a run, not recommended; use 896k |
 
 With fp8 KV a token costs 16.5 + 4.0 KiB (global KV + the drafter's bf16 KV)
 instead of 32.0 + 4.0: 1.76× as many tokens in the same memory. `memplan` prints
@@ -247,10 +247,9 @@ safety floors: the pack-time live check also sees the unmodeled draw (measured Q
 published refusal list are in [README.md](README.md#verified-maximum-context)). `tenyak-serve` (`Engine`) runs the same check before it allocates anything or starts
 promoting weights. A configuration that does not fit fails at startup with its itemised rows instead of being
 OOM-killed (`TENYAK_SKIP_MEMGUARD=1` skips the check). Up to v0.8.0, `memplan` left out the drafter's 8 GiB and
-the snapshot pool; with the itemised plan and the 3.25 GiB reserve the fp8 1M row with vision and disk needs more
-than 115 GiB free to start — about **115.58 GiB** (provisional until #114; the old guidance said about 113 GiB), so
-it refuses at 115 GiB. The disk tier alone needs about 115.24 GiB and vision alone about 115.33 GiB; the bare and
-prefix-only variants still fit at 115 GiB.
+the snapshot pool. With the itemised plan and the 3.25 GiB reserve the bare and prefix-only fp8 1M variants fit at
+115 GiB; the disk, vision and vision+disk variants **pass the startup check** from about 114.35 / 114.44 / 114.69 GiB
+free, never completed a run, not recommended; use 896k.
 
 ### Verified maximum context (4 slots)
 
@@ -270,8 +269,8 @@ tools/gpu --exclusive ./target/release/tenyak-serve --model models/inkling-2-min
 | bf16 | 576k | 108.0 / 13.7 | 5.94 | aborted by the 6 GiB watchdog while booting |
 | fp8 | 768k | 88.5 / 33.2 | 23.49 | pass; 725k-token prompt, 1,254 s |
 | fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93** | **recommended max**; 840k-token prompt, 1,559 s |
-| fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s |
-| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (the historical guard wanted about 113 GiB available; under the 3.25 GiB reserve the itemised plan needs more than 115 GiB free with the disk tier, vision, or both — about 115.58 GiB with both — and refuses at 115 GiB, provisional until #114) |
+| fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s (startup check passes from about 109.57 GiB since #133; not re-run) |
+| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (historical; under the 3.25 GiB reserve the disk, vision or both variants pass the startup check from about 114.35 / 114.44 / 114.69 GiB free, never completed a run, not recommended; use 896k) |
 
 Every passing run: four short chats correct, the long answer a correct one-sentence summary of the corpus, the three
 streaming slots kept decoding during the long prefill, a short chat correct afterwards, `oom_kill` unchanged. (The first
@@ -293,6 +292,7 @@ and the `memplan` columns are the old plan's arithmetic, not a measurement:
 Commands: `tools/coldcache` then `ctxbench --len 8 --wait-resident`, run
 inside one exclusive lease. Warm is `ctxbench --len 8` with the holder up.
 These are the gate's `inkling_cold_*` and `inkling_warm_first_s` metrics.
+After upgrading, restart `tenyak-hold`; a holder from an older build is ignored (cold load).
 
 Where the time went (issue #54, `TENYAK_LOAD_TRACE=1` prints the engine-load
 stages):
@@ -304,13 +304,14 @@ stages):
   (`~/.cache/tenyak/dspark-fold-<key>.bin`, 98 MiB; see `foldcache.rs`). A
   cached load takes about 60 ms. The very first start computes and writes it,
   which adds about 1.4 s once.
-- **Host-side repacks from an evicted mmap.** The fused weights (`qrg_sink_w`,
-  `kv_w`, the packed q/k/v norms, the drafter's `[q;k;v]`, `[k;v]` and
-  `[gate;up]`) were concatenated on the host from the checkpoint's mmap. Once a
-  holder or the warmer has promoted a weight, it drops the weight's file pages
+- **Host-side repacks from an evicted mmap.** The repacked weights (the packed
+  q/k/v norms, the drafter's `[q;k;v]`, `[k;v]` and `[gate;up]`) were
+  concatenated on the host from the checkpoint's mmap. Once a holder or the
+  warmer has promoted a weight, it drops the weight's file pages
   (`POSIX_FADV_DONTNEED`), so the first warm start re-read about 1 GB from
   NVMe. They are now packed with device-to-device copies from the resident
-  weights.
+  weights. The attention projections (`qrg_sink_w`, `kv_w`) are fused in the
+  store's logical layout instead, so they are promoted once with no repacked copy.
 - What remains of a warm start is about 0.3 s to open the store and map the
   holder (CUDA context creation included), 0.07 s to build the runner, about
   0.35 s of process start and CUDA initialisation, and the 0.13 s first chunk.

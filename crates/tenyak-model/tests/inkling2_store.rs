@@ -39,9 +39,18 @@ fn open_with_policy_real_inkling2_mini() {
     let store = ModelStore::open_with_policy(&dir, policy, StoreOptions { include_mtp: true })
         .expect("open models/inkling-2-mini");
 
-    // 1244 main tensors + 54 mtp.* tensors
-    assert_eq!(store.infos.len(), 1244 + 54);
+    // 1148 main tensors (24 layers: 6 sources fused into 2 each) + 54 mtp.*
+    assert_eq!(store.infos.len(), 1148 + 54);
     assert!(store.ngram.is_none());
+    let qrg = store
+        .require("model.llm.layers.0.attn.qrg_sink_w")
+        .expect("fused qrg_sink_w");
+    assert_eq!(qrg.dtype, Dtype::BF16);
+    assert_eq!(qrg.shape, vec![6552, 2304]);
+    let kv = store.require("model.llm.layers.0.attn.kv_w").expect("fused kv_w");
+    assert_eq!(kv.dtype, Dtype::BF16);
+    assert_eq!(kv.shape, vec![2048, 2304]);
+    assert!(store.tensor("model.llm.layers.0.attn.wq_du.weight").is_none());
     assert_eq!(
         store.infos.iter().filter(|i| store.is_companion(i.id)).count(),
         128

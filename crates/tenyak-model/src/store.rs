@@ -158,6 +158,9 @@ pub struct StorePolicy {
     pub sliceable_markers: Vec<&'static str>,
     /// Whether to run [`crate::layout::fuse_per_expert`] on per-expert tensors.
     pub fuse_per_expert: bool,
+    /// Whether to run [`crate::layout::fuse_inkling_attn`] on Inkling-2's
+    /// concatenated attention projection tensors.
+    pub fuse_inkling_attn: bool,
     /// Additional safetensors files in the checkpoint directory to mmap and
     /// expose as `(filename, tensor_name_prefix)`.
     pub extra_files: Vec<(String, String)>,
@@ -170,6 +173,7 @@ impl StorePolicy {
             host_stream_prefixes: vec!["ngram_embedding"],
             sliceable_markers: vec![".experts."],
             fuse_per_expert: true,
+            fuse_inkling_attn: false,
             extra_files: Vec::new(),
         }
     }
@@ -182,6 +186,7 @@ impl StorePolicy {
                 host_stream_prefixes: Vec::new(),
                 sliceable_markers: vec![".experts."],
                 fuse_per_expert: false,
+                fuse_inkling_attn: true,
                 extra_files: if include_mtp {
                     vec![("mtp.safetensors".to_string(), "mtp.".to_string())]
                 } else {
@@ -192,10 +197,14 @@ impl StorePolicy {
     }
 
     pub fn layout_adapter(&self) -> LayoutAdapter {
-        if self.fuse_per_expert {
-            LayoutAdapter::FusePerExpert
-        } else {
-            LayoutAdapter::Identity
+        debug_assert!(
+            !(self.fuse_per_expert && self.fuse_inkling_attn),
+            "fuse_per_expert and fuse_inkling_attn are exclusive"
+        );
+        match (self.fuse_per_expert, self.fuse_inkling_attn) {
+            (true, false) => LayoutAdapter::FusePerExpert,
+            (false, true) => LayoutAdapter::FuseInklingAttn,
+            _ => LayoutAdapter::Identity,
         }
     }
 
@@ -2765,9 +2774,18 @@ mod tests {
         )
         .expect("open tiny-inkling2");
 
-        // 246 main tensors + 39 mtp.* tensors
-        assert_eq!(store.infos.len(), 246 + 39);
+        // 222 main tensors (6 layers: 6 sources fused into 2 each) + 39 mtp.*
+        assert_eq!(store.infos.len(), 222 + 39);
         assert!(store.ngram.is_none());
+        let qrg = store
+            .require("model.llm.layers.0.attn.qrg_sink_w")
+            .expect("fused qrg_sink_w");
+        assert_eq!(qrg.dtype, Dtype::BF16);
+        assert_eq!(qrg.shape, vec![580, 256]);
+        let kv = store.require("model.llm.layers.0.attn.kv_w").expect("fused kv_w");
+        assert_eq!(kv.dtype, Dtype::BF16);
+        assert_eq!(kv.shape, vec![256, 256]);
+        assert!(store.tensor("model.llm.layers.0.attn.wq_du.weight").is_none());
 
         // Verify external mtp.safetensors tensors under "mtp." prefix
         let fuse = store.require("mtp.fuse_weight").expect("mtp.fuse_weight");
@@ -2851,7 +2869,7 @@ mod tests {
             StoreOptions { include_mtp: false },
         )
         .expect("open tiny-inkling2 without mtp");
-        assert_eq!(store_no_mtp.infos.len(), 246);
+        assert_eq!(store_no_mtp.infos.len(), 222);
         assert!(store_no_mtp.tensor("mtp.fuse_weight").is_none());
 
         // open_prefixed_with_policy("mtp.") opens only mtp.safetensors
@@ -2864,6 +2882,41 @@ mod tests {
         .expect("open mtp-only");
         assert_eq!(store_mtp_only.infos.len(), 39);
         assert_eq!(store_mtp_only.shards.len(), 1);
+    }
+
+    #[test]
+    fn policies_select_fusion_adapter_and_leave_qwen_untouched() {
+        let q = StorePolicy::qwen4_default();
+        assert!(q.fuse_per_expert && !q.fuse_inkling_attn);
+        assert_eq!(q.layout_adapter(), LayoutAdapter::FusePerExpert);
+
+        let inkling_dir = repo_root().join("tools/oracle/tiny-inkling2");
+        let cfg = ModelConfig::from_dir(&inkling_dir).expect("inkling config");
+        let i = StorePolicy::from_config(&cfg, true);
+        assert!(!i.fuse_per_expert && i.fuse_inkling_attn);
+        assert_eq!(i.layout_adapter(), LayoutAdapter::FuseInklingAttn);
+
+        let qwen_dir = repo_root().join("tools/oracle/tiny-model-stacked");
+        let qcfg = ModelConfig::from_dir(&qwen_dir).expect("qwen config");
+        let qp = StorePolicy::from_config(&qcfg, true);
+        assert!(qp.fuse_per_expert && !qp.fuse_inkling_attn);
+        assert_eq!(qp.layout_adapter(), LayoutAdapter::FusePerExpert);
+
+        // Qwen's adapter does not touch Inkling attention projections.
+        let mut infos = vec![TensorInfo {
+            id: 0,
+            name: "model.llm.layers.0.attn.wq_du.weight".into(),
+            shard: 0,
+            offset: 0,
+            nbytes: 8,
+            shape: vec![2, 2],
+            dtype: Dtype::BF16,
+            pieces: vec![Piece { shard: 0, offset: 0, nbytes: 8 }],
+        }];
+        let mut index = HashMap::new();
+        assert_eq!(qp.layout_adapter().apply(&mut infos, &mut index).unwrap(), 0);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].name, "model.llm.layers.0.attn.wq_du.weight");
     }
 
     #[test]

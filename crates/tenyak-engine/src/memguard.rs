@@ -18,11 +18,13 @@
 /// 2 GiB undercovered the startup basis (R_boot 1.868 GiB in smoke 1, and
 /// older max-context runs at 2.6-3.0 GiB); the user approved **3.25 GiB**
 /// (3328 MiB = 3,489,660,928 B) so every measured R_boot and long-run peak
-/// is covered by the startup reserve.  Under this reserve the published
-/// Inkling fp8 1M rows with the disk tier, vision, or both, the Qwen BF16/fp8
+/// is covered by the startup reserve.  Under this reserve the Qwen BF16/fp8
 /// 768k MTP rows and the bare Qwen FP8/bf16 768k MTP rows need more than
-/// 115 GiB free and refuse there; the README's recommended contexts still
-/// boot at 110 GiB.  Known limit: it is calibrated for startup and does not
+/// 115 GiB free and refuse there; the Inkling fp8 1M variants with the disk
+/// tier, vision, or both pass the startup check from about 114.35 / 114.44 /
+/// 114.69 GiB free after #133 (never completed a run, not recommended; use
+/// 896k), and the README's recommended contexts still boot at 110 GiB.
+/// Known limit: it is calibrated for startup and does not
 /// guarantee unlimited request-time growth; a later live check still drops
 /// optional coding on the 8/9 GiB floors.  Every production comparison and
 /// display uses this one constant; nothing derives a margin from the old

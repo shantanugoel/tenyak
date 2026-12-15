@@ -351,9 +351,8 @@ full speed needs about 116 GiB free. Keeping dense live needs the measured start
 also sees the unmodeled draw), and the 640k config remains published, still boots, and may run without coded weights
 below about 117 GiB free. The `memplan` report prints the boot/plan-level figures and every downgrade line. With MTP
 instead of DFlash2 at 115 GiB the recommended F/bf16 704k and Q/bf16 320k rows fall from dense to raw (the published
-Q/fp8 640k MTP row also runs raw), while the recommended Q/fp8 576k row keeps dense. The published Inkling fp8 1M
-row and the approved Qwen 768k MTP rows flip to refuse at 115 GiB under 3.25 GiB; all other published hard verdicts
-at 115 GiB are unchanged. Details and `TENYAK_SKIP_MEMGUARD=1`: [Inkling's memory section](inkling-2-mini.md#memory).
+Q/fp8 640k MTP row also runs raw), while the recommended Q/fp8 576k row keeps dense. The approved Qwen 768k MTP
+rows flip to refuse at 115 GiB under 3.25 GiB; all other published hard verdicts at 115 GiB are unchanged. Details and `TENYAK_SKIP_MEMGUARD=1`: [Inkling's memory section](inkling-2-mini.md#memory).
 
 ## Serving: prefix cache, store, fork
 
