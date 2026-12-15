@@ -567,6 +567,10 @@ def matrix_rows(catalog):
     selected, a checkpoint that is absent, a set that was not run or a result."""
     models, order = catalog["models"], catalog["model_order"]
     qdts, sets = quantized_dtypes(catalog), set_names(catalog)
+    # the quantised KV formats each tiny fixture family runs under, from the manifest
+    tiny_q = {fam: [dt for dt in KV_DTYPES if dt != "bf16"
+                    and any(dt in m["kv_dtypes"] for m in models.values() if m["tiny"] == fam)]
+              for fam in catalog["tiny"]}
     rows = []
 
     def add(rid, label, cells, key="all"):
@@ -584,41 +588,59 @@ def matrix_rows(catalog):
         scoped(key="tiny", ev={"qwen": [_c("fast", "stagecheck"), _c("fast", "batchcheck")]}), key="tiny")
     add("fast.tiny_forward", "fast · tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "forwardcheck tiny"), _c("fast", "forwardcheck tiny, coded"),
-                                        _c("fast", "forwardcheck tiny per-expert")]}), key="tiny")
+                                        _c("fast", "forwardcheck tiny per-expert")],
+                               "inkling": [_c("fast", "forwardcheck tiny Inkling")]}), key="tiny")
     add("fast.tiny_decode", "fast · tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "decodecheck"), _c("fast", "decodecheck coded")]}), key="tiny")
     add("fast.tiny_mtp", "fast · tiny mtpcheck",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "mtpcheck tiny")]}), key="tiny")
+        scoped(need={"drafter": "mtp"}, key="tiny", ev={"qwen": [_c("fast", "mtpcheck tiny")]}), key="tiny")
     add("fast.tiny_sched", "fast · tiny schedcheck (incl. invariants)",
         scoped(key="tiny", ev={"qwen": [_c("fast", "schedcheck tiny"), _c("fast", "schedcheck tiny MTP"),
-                                        _c("fast", "schedcheck tiny invariants")]}), key="tiny")
+                                        _c("fast", "schedcheck tiny invariants")],
+                               "inkling": [_c("fast", "schedcheck tiny Inkling"),
+                                           _c("fast", "schedcheck tiny Inkling invariants")]}), key="tiny")
     add("fast.tiny_prefix", "fast · tiny prefixcheck",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny"), _c("fast", "prefixcheck tiny pooled KV")]}),
-        key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny"), _c("fast", "prefixcheck tiny pooled KV")],
+                               "inkling": [_c("fast", "prefixcheck tiny Inkling"),
+                                           _c("fast", "prefixcheck tiny Inkling pooled KV")]}), key="tiny")
     add("fast.tiny_prefix_faults", "fast · tiny prefixcheck --faults",
         scoped(key="tiny", ev={"qwen": [_c("fast", "prefixcheck tiny faults")],
                                "inkling": [_c("fast", "prefixcheck tiny Inkling faults")]}), key="tiny")
     add("fast.tiny_fork", "fast · tiny forkcheck",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "forkcheck tiny"), _c("fast", "forkcheck tiny pooled KV")]}),
-        key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("fast", "forkcheck tiny"), _c("fast", "forkcheck tiny pooled KV")],
+                               "inkling": [_c("fast", "forkcheck tiny Inkling"),
+                                           _c("fast", "forkcheck tiny Inkling pooled KV")]}), key="tiny")
     add("fast.tiny_pool", "fast · tiny kvpoolcheck",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "kvpoolcheck tiny")]}), key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("fast", "kvpoolcheck tiny")],
+                               "inkling": [_c("fast", "kvpoolcheck tiny Inkling")]}), key="tiny")
     add("fast.tiny_logprob", "fast · tiny logprobcheck",
         scoped(key="tiny", ev={"qwen": [_c("fast", "logprobcheck tiny")]}), key="tiny")
     add("fast.tiny_serve", "fast · tiny serve_e2e",
         scoped(key="tiny", ev={"qwen": [_c("fast", "serve_e2e tiny")]}), key="tiny")
-    # no tiny row exists for these yet (#95): an applicable check with no evidence is a gap
-    for rid, label in (("fast.tiny_graph", "fast · tiny graphcheck"),
-                       ("fast.tiny_rowinv", "fast · tiny rowinv"),
-                       ("fast.tiny_detcheck", "fast · tiny detcheck")):
-        add(rid, label, scoped(key="tiny"), key="tiny")
+    # tiny Inkling runs these three; tiny Qwen's gap is #167
+    add("fast.tiny_graph", "fast · tiny graphcheck",
+        scoped(key="tiny", ev={"inkling": [_c("fast", "graphcheck tiny Inkling")]
+                               + [_c("fast", f"graphcheck tiny Inkling, {dt} KV") for dt in tiny_q["inkling"]]}),
+        key="tiny")
+    add("fast.tiny_rowinv", "fast · tiny rowinv",
+        scoped(key="tiny", ev={"inkling": [_c("fast", "rowinv tiny Inkling T=8"), _c("fast", "rowinv tiny Inkling T=16")]
+                               + [_c("fast", f"rowinv tiny Inkling T=16, {dt} KV") for dt in tiny_q["inkling"]]}),
+        key="tiny")
+    add("fast.tiny_detcheck", "fast · tiny detcheck",
+        scoped(key="tiny", ev={"inkling": [_c("fast", f"detcheck tiny Inkling T={t}") for t in (1, 8, 16, 20, 400)]
+                               + [_c("fast", f"detcheck tiny Inkling T=400, {dt} KV") for dt in tiny_q["inkling"]]}),
+        key="tiny")
     for dt in qdts:
         add(f"fast.tiny_kv.{dt}", f"fast · tiny {dt} KV (sched/prefix/fork/pool)",
             scoped(need={"kv": dt}, key="tiny",
                    ev={"qwen": [_c("fast", f"schedcheck tiny MTP, {dt} KV"),
                                 _c("fast", f"prefixcheck tiny pooled, {dt} KV"),
                                 _c("fast", f"forkcheck tiny, {dt} KV"),
-                                _c("fast", f"kvpoolcheck tiny, {dt} KV")]}), key="tiny")
+                                _c("fast", f"kvpoolcheck tiny, {dt} KV")],
+                       "inkling": [_c("fast", f"schedcheck tiny Inkling, {dt} KV"),
+                                   _c("fast", f"prefixcheck tiny Inkling pooled, {dt} KV"),
+                                   _c("fast", f"forkcheck tiny Inkling, {dt} KV"),
+                                   _c("fast", f"kvpoolcheck tiny Inkling, {dt} KV")]}), key="tiny")
     add("fast.qsa_selects", "fast · QSA select/scorer kernels",
         scoped(need={"arch": "qwen4"}, key="arch", ev={"qwen4": [_c("fast", "qsaselcheck")]}), key="arch")
     add("fast.inkling_kernels", "fast · Inkling loop-state / decode-expert kernels",
@@ -636,30 +658,37 @@ def matrix_rows(catalog):
         key="tiny")
     add("sanitize.memcheck_forward", "sanitize · memcheck tiny forwardcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forwardcheck tiny"),
-                                        _c("sanitize", "memcheck forwardcheck tiny, coded")]}), key="tiny")
+                                        _c("sanitize", "memcheck forwardcheck tiny, coded")],
+                               "inkling": [_c("sanitize", "memcheck forwardcheck tiny Inkling")]}), key="tiny")
     add("sanitize.memcheck_decode", "sanitize · memcheck tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck decodecheck"),
                                         _c("sanitize", "memcheck decodecheck coded")]}), key="tiny")
     add("sanitize.memcheck_mtp", "sanitize · memcheck tiny mtpcheck",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck mtpcheck tiny")]}), key="tiny")
+        scoped(need={"drafter": "mtp"}, key="tiny",
+               ev={"qwen": [_c("sanitize", "memcheck mtpcheck tiny")]}), key="tiny")
     add("sanitize.memcheck_sched", "sanitize · memcheck tiny schedcheck",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck schedcheck tiny MTP")]}), key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck schedcheck tiny MTP")],
+                               "inkling": [_c("sanitize", "memcheck schedcheck tiny Inkling")]}), key="tiny")
     add("sanitize.memcheck_fork", "sanitize · memcheck tiny forkcheck",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forkcheck tiny")]}), key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck forkcheck tiny")],
+                               "inkling": [_c("sanitize", "memcheck forkcheck tiny Inkling")]}), key="tiny")
     add("sanitize.memcheck_logprob", "sanitize · memcheck tiny logprobcheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "memcheck logprobcheck tiny")]}), key="tiny")
     for dt in qdts:
         add(f"sanitize.memcheck_prefix.{dt}", f"sanitize · memcheck tiny prefixcheck, {dt} KV",
             scoped(need={"kv": dt}, key="tiny",
-                   ev={"qwen": [_c("sanitize", f"memcheck prefixcheck tiny pooled, {dt} KV")]}), key="tiny")
+                   ev={"qwen": [_c("sanitize", f"memcheck prefixcheck tiny pooled, {dt} KV")],
+                       "inkling": [_c("sanitize", f"memcheck prefixcheck tiny Inkling pooled, {dt} KV")]}), key="tiny")
     add("sanitize.racecheck_stage", "sanitize · racecheck tiny stage checks",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck stagecheck")]}), key="tiny")
     add("sanitize.racecheck_forward", "sanitize · racecheck tiny forwardcheck",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck forwardcheck tiny")]}), key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck forwardcheck tiny")],
+                               "inkling": [_c("sanitize", "racecheck forwardcheck tiny Inkling")]}), key="tiny")
     add("sanitize.racecheck_decode", "sanitize · racecheck tiny decodecheck",
         scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck decodecheck")]}), key="tiny")
     add("sanitize.racecheck_mtp", "sanitize · racecheck tiny mtpcheck",
-        scoped(key="tiny", ev={"qwen": [_c("sanitize", "racecheck mtpcheck tiny")]}), key="tiny")
+        scoped(need={"drafter": "mtp"}, key="tiny",
+               ev={"qwen": [_c("sanitize", "racecheck mtpcheck tiny")]}), key="tiny")
     add("sanitize.memcheck_qsa", "sanitize · memcheck QSA selects",
         scoped(need={"arch": "qwen4"}, key="arch", ev={"qwen4": [_c("sanitize", "memcheck qsaselcheck")]}),
         key="arch")
@@ -860,7 +889,7 @@ def coverage(catalog, checks, metric_rows):
 
 LEGEND = (
     "cells: PASS, FAIL, not run, not applicable. `not run` also covers a check the manifest expects that "
-    "no stage ran yet (the gaps #95 and #96 fill), a reference that was re-seeded or a drift that was "
+    "no stage ran yet (the gaps #96 and #167 fill), a reference that was re-seeded or a drift that was "
     "allowed, and a metric that was filtered out, is new or was never measured.",
     "A row marked (shared by arch) runs once per tiny fixture family or kernel set, not once per "
     "checkpoint, and never exercises the real weights; a combined row's failure flags every family it "

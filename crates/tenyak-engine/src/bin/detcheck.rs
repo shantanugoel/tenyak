@@ -2,15 +2,21 @@
 //! times in one process, with captures on, and report the first captured
 //! tensor (in forward order) that differs bitwise from run 0.  Every kernel on
 //! the prefill path is meant to be deterministic, so any difference is a race
-//! or an uninitialised read.
+//! or an uninitialised read.  A difference in the logits, in a float capture
+//! or in a router index all count as a bad run.
+//!
+//! `--control` adds one run with one prompt token changed, which must differ
+//! from run 0 in its logits: the comparison is not vacuous.
 //!
 //! ```text
-//! ./target/release/detcheck models/qwen4-35b-a3b [--t 301] [--runs 4] [--nocap]
+//! ./target/release/detcheck models/qwen4-35b-a3b [--t 301] [--runs 4] [--nocap] [--control]
 //! ```
 
 use std::path::Path;
 
+use tenyak_engine::benchprompt::fold_into_vocab;
 use tenyak_engine::Engine;
+use tenyak_model::ModelConfig;
 
 fn arg(args: &[String], name: &str, d: usize) -> usize {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(|v| v.parse().unwrap()).unwrap_or(d)
@@ -27,7 +33,10 @@ fn main() {
     // cross-process comparison with --cmp FILE
     let dump = args.iter().position(|a| a == "--dump").map(|i| args[i + 1].clone());
     let cmpf = args.iter().position(|a| a == "--cmp").map(|i| args[i + 1].clone());
-    let toks: Vec<u32> = (0..t).map(|i| ((i * 7919 + 13) % 150000) as u32).collect();
+    // the synthetic prompt is Qwen4-sized; fold it into this checkpoint's
+    // vocabulary (ids inside it come back unchanged)
+    let vocab = ModelConfig::from_dir(model).expect("config").common.unpadded_vocab_size;
+    let toks: Vec<u32> = (0..t).map(|i| fold_into_vocab(((i * 7919 + 13) % 150000) as u32, vocab)).collect();
     let mut engine = Engine::new(model, t, 2, 512, t).expect("engine");
     engine.set_capture(cap);
     let mut base: Option<(Vec<f32>, Vec<(String, Vec<f32>)>, Vec<(String, Vec<i64>)>)> = None;
@@ -106,15 +115,41 @@ fn main() {
                         ifirst = Some(format!("{n0}: {d} differ"));
                     }
                 }
+                // the logits, a float capture or a router index: any of them
+                // differing bitwise makes the run bad
+                let differs = nl > 0 || ndiff > 0 || ifirst.is_some();
                 println!(
                     "run {r}: logits {nl} differ; {ndiff} float captures differ; first: {}; first int: {}",
                     first.unwrap_or("-".into()),
                     ifirst.unwrap_or("-".into())
                 );
-                if nl > 0 {
+                if differs {
                     bad += 1;
                 }
             }
+        }
+    }
+    if args.iter().any(|a| a == "--control") {
+        assert!(!toks.is_empty(), "--control needs at least one token");
+        let k = if t <= 1 { 0 } else { t / 2 };
+        let mut alt = fold_into_vocab(toks[k] + 1, vocab);
+        if alt == toks[k] {
+            alt = fold_into_vocab(toks[k] + 2, vocab);
+        }
+        assert!(alt != toks[k], "the control token must differ from the original");
+        let mut ctoks = toks.clone();
+        ctoks[k] = alt;
+        let slot = engine.new_sequence().expect("slot");
+        let logits = engine.forward(slot, &ctoks).expect("forward");
+        engine.free_sequence(slot);
+        engine.take_captures();
+        let nl = base.as_ref().map_or(0, |(l0, _, _)| l0.iter().zip(&logits).filter(|(a, b)| a.to_bits() != b.to_bits()).count());
+        println!(
+            "negative control: token {k} changed: logits {nl} differ -> {}",
+            if nl > 0 { "detected" } else { "NOT DETECTED" }
+        );
+        if nl == 0 {
+            std::process::exit(1);
         }
     }
     println!("detcheck: {}", if bad == 0 { "DETERMINISTIC" } else { "NONDETERMINISTIC" });

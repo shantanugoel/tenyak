@@ -49,6 +49,15 @@ impl Live {
     }
 }
 
+/// Whether the scheduler drafts from prompt lookup on `arch`.
+///
+/// Prompt lookup is a Qwen4-only experiment (`docs/CONFIG.md`): the checks
+/// that exercise it ask this instead of assuming it, so a checkpoint that does
+/// not support it says so rather than reporting zero drafts.
+pub fn lookup_supported(arch: tenyak_model::ModelArch) -> bool {
+    arch == tenyak_model::ModelArch::Qwen4Moe
+}
+
 /// Most rows a multi-sequence speculative verify uses (`TENYAK_SPEC_ROWS`
 /// lowers it): [`crate::ROW_INVARIANT_MAX_T`].  Up to that many rows every
 /// kernel computes each row exactly as it would alone (the HC small path, the
@@ -249,10 +258,7 @@ impl Scheduler {
     /// The lookup state of a request admitted with `prompt` (whose first
     /// `synced_gen` generated tokens it already contains).
     pub(super) fn new_lookup(&self, prompt: &[u32], synced_gen: usize) -> Option<Box<Lookup>> {
-        let ok = self.lookup_cfg.on
-            && self.spec_k > 0
-            && !self.dry_run
-            && self.engine.arch() == tenyak_model::ModelArch::Qwen4Moe;
+        let ok = self.lookup_cfg.on && self.spec_k > 0 && !self.dry_run && lookup_supported(self.engine.arch());
         ok.then(|| Box::new(Lookup::new(prompt.to_vec(), synced_gen)))
     }
 

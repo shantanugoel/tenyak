@@ -59,7 +59,7 @@ tokenizer = "refdata/tiny-tokenizer"
 
 [tiny.inkling]
 paths = { default = "tools/oracle/tiny-inkling2" }
-goldens = { dspark = "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors" }
+goldens = { dspark = "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors", fp32 = "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", bf16 = "tools/oracle/goldens/tiny-inkling2-bf16-w4a4" }
 
 # real-checkpoint oracle directories
 [oracles.qwen]

@@ -14,6 +14,10 @@
 //!    speculative decoding as configured (MTP k = 1 by default): every logits
 //!    row sampled and every token must equal the dense engine's, and every
 //!    page but the free slots' first must be released once the requests end.
+//!    The sampling hook never returns an end-of-sequence id, so every request
+//!    runs to its length and the budget phases below really bind (a tiny
+//!    checkpoint's EOS is inside its vocabulary, and greedy decoding would
+//!    otherwise end the requests early).
 //! 3. **A budget too small for everyone.**  Four requests whose prompts fit
 //!    together but whose decoding needs one more page per slot than the
 //!    budget has: the youngest are preempted and resumed (re-prefilled), all
@@ -46,7 +50,12 @@ struct Out {
     finished: Option<FinishReason>,
 }
 
-struct Rec(Rc<RefCell<Out>>);
+struct Rec {
+    out: Rc<RefCell<Out>>,
+    /// The checkpoint's end-of-sequence ids: the hook never samples one, so a
+    /// request runs to its length and the budget phases below actually fill.
+    eos: Vec<u32>,
+}
 
 fn fnv(row: &[f32]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -61,25 +70,51 @@ fn fnv(row: &[f32]) -> u64 {
 
 impl RequestHooks for Rec {
     fn sample(&mut self, row: &mut [f32]) -> u32 {
-        self.0.borrow_mut().hashes.push(fnv(row));
-        tenyak_engine::pick::argmax(row)
+        self.out.borrow_mut().hashes.push(fnv(row));
+        let t = tenyak_engine::pick::argmax(row);
+        if !self.eos.contains(&t) {
+            return t;
+        }
+        // slow path, only when the argmax is an end-of-sequence id: the first
+        // index of the largest non-EOS value, NaN ignored, as `pick::argmax`
+        // does over the whole row.  No copy of the row and no write into it.
+        let mut top = f32::NEG_INFINITY;
+        let mut first: Option<u32> = None;
+        for (i, &x) in row.iter().enumerate() {
+            if self.eos.contains(&(i as u32)) {
+                continue;
+            }
+            first.get_or_insert(i as u32);
+            if x > top {
+                top = x;
+            }
+        }
+        match first {
+            Some(f) => row
+                .iter()
+                .enumerate()
+                .position(|(i, &x)| !(self.eos.contains(&(i as u32))) && x == top)
+                .map_or(f, |i| i as u32),
+            None => t,
+        }
     }
     fn on_token(&mut self, t: u32) -> bool {
-        self.0.borrow_mut().tokens.push(t);
+        self.out.borrow_mut().tokens.push(t);
         false
     }
     fn on_finish(&mut self, _tokens: &[u32], reason: FinishReason) {
-        self.0.borrow_mut().finished = Some(reason);
+        self.out.borrow_mut().finished = Some(reason);
     }
 }
 
 const SLOTS: usize = 4;
 const CHUNK: usize = 512;
 
-fn submit(sched: &mut Scheduler, prompt: &[u32], decode: usize) -> (u64, Rc<RefCell<Out>>) {
+fn submit(sched: &mut Scheduler, prompt: &[u32], decode: usize, eos: &[u32]) -> (u64, Rc<RefCell<Out>>) {
     let out = Rc::new(RefCell::new(Out::default()));
+    let hooks = Rec { out: out.clone(), eos: eos.to_vec() };
     let id = sched
-        .submit_with(prompt.to_vec(), decode, Vec::new(), None, Vec::new(), Some(Box::new(Rec(out.clone()))))
+        .submit_with(prompt.to_vec(), decode, Vec::new(), None, Vec::new(), Some(Box::new(hooks)))
         .expect("submit");
     (id, out)
 }
@@ -116,6 +151,7 @@ fn main() {
     let max_len = n_a + decode + 2 * ahead;
 
     let vocab = cfg.common.unpadded_vocab_size as u32;
+    let eos = cfg.common.eos_token_ids.clone();
     let ids: Vec<u32> = {
         let text = std::fs::read_to_string("refdata/prompts/prompt-16k.txt").expect("refdata/prompts/prompt-16k.txt");
         let v: Vec<u32> = text.split_whitespace().map(|x| x.parse::<u32>().expect("id") % vocab).collect();
@@ -141,8 +177,8 @@ fn main() {
 
     // ---- dense reference --------------------------------------------------
     let run_ab = |sched: &mut Scheduler| -> (Out, Out) {
-        let (_, a) = submit(sched, prompt_a, decode);
-        let (_, b) = submit(sched, prompt_b, decode);
+        let (_, a) = submit(sched, prompt_a, decode, &eos);
+        let (_, b) = submit(sched, prompt_b, decode, &eos);
         sched.run_to_idle().expect("run");
         (take(&a), take(&b))
     };
@@ -188,7 +224,7 @@ fn main() {
     let mut sched3 = Scheduler::new(sched.into_engine(), CHUNK, CHUNK).expect("scheduler");
     std::env::remove_var("TENYAK_DECODE_STEPS");
     let refs3: Vec<Out> = {
-        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched3, p, d3).1).collect();
+        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched3, p, d3, &eos).1).collect();
         sched3.run_to_idle().expect("run");
         outs.iter().map(take).collect()
     };
@@ -268,7 +304,7 @@ fn main() {
             let cfg = PrefixConfig { checkpoints: 1, tail_min_prompt: usize::MAX, ..PrefixConfig::default() };
             sched.enable_prefix_cache(cfg).expect("prefix cache");
         }
-        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3).1).collect();
+        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3, &eos).1).collect();
         // tokens each had when the first preemption happened
         let mut at_preempt: Option<Vec<usize>> = None;
         while !sched.is_idle() {
@@ -329,7 +365,7 @@ fn main() {
         std::env::set_var("TENYAK_DECODE_STEPS", "2");
         let mut sched = Scheduler::new(eng, CHUNK, CHUNK).expect("scheduler");
         std::env::remove_var("TENYAK_DECODE_STEPS");
-        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3).1).collect();
+        let outs: Vec<_> = p3s.iter().map(|p| submit(&mut sched, p, d3, &eos).1).collect();
         // steps of decoders alone, and steps that carry both kinds of row
         let (mut decode_only, mut mixed) = (0usize, 0usize);
         while !sched.is_idle() {

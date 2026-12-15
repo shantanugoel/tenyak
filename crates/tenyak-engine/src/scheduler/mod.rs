@@ -113,7 +113,7 @@ pub use fork::{ForkFault, ForkInfo};
 pub use invariants::{SchedulerCorrupt, SchedulerUndo};
 pub use kv_manager::KvCounts;
 pub use lookup::LookupCfg;
-pub use spec::{SPEC_MAX_K, SPEC_MAX_ROWS, SpecCounts, default_spec_k};
+pub use spec::{SPEC_MAX_K, SPEC_MAX_ROWS, SpecCounts, default_spec_k, lookup_supported};
 
 use std::collections::VecDeque;
 

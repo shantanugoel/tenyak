@@ -1,6 +1,16 @@
 //! Runs the engine's full forward pass on the oracle's tiny model and diffs
 //! every intermediate the oracle dumped, layer by layer.
 //!
+//! Every bound comes from the two oracles alone.  A capture or a golden that
+//! is not finite fails: `spread` returns `+inf` for a NaN or a one-sided
+//! infinity, and every comparison tests the result for finiteness, so an
+//! infinite bound cannot launder a NaN into a pass.
+//!
+//! On Inkling the greedy next token may also be grounded in the oracle floor:
+//! when the fp32 reference and the bf16 floor pick different tokens on the
+//! last row, the engine's flip passes as long as its shortfall is inside twice
+//! the two oracles' own spread on that row.
+//!
 //! Run with:
 //!   ./target/release/forwardcheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
 
@@ -90,11 +100,27 @@ fn align(name: &str, got: &[f32], want: &[f32], d: &Dims) -> (Vec<f32>, Vec<f32>
 }
 
 /// Largest elementwise disagreement between two equally shaped tensors.
+///
+/// A `NaN` on either side, or an infinity on one side only, is not a
+/// disagreement that can be bounded: it returns `+inf`, so every comparison
+/// that uses it fails.  The callers also test the result for finiteness,
+/// because `+inf <= +inf` would otherwise pass.  A matching pair of
+/// infinities scores 0.  Finite inputs give exactly what they gave before.
 fn spread(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0f32, f32::max)
+    let mut m = 0f32;
+    for (x, y) in a.iter().zip(b) {
+        if x.is_nan() || y.is_nan() {
+            return f32::INFINITY;
+        }
+        if x.is_infinite() || y.is_infinite() {
+            if x != y {
+                return f32::INFINITY;
+            }
+            continue;
+        }
+        m = m.max((x - y).abs());
+    }
+    m
 }
 
 /// Write the goldens' own discrete decisions in the engine's injection format:
@@ -160,8 +186,8 @@ fn compare_terms(
     let strict = own <= (0.02 * scale).max(1e-6);
     let flip = flip.unwrap_or(0.0);
     let bound = drift + flip;
-    let own_ok = own <= bound.max(1e-6);
-    let inj_ok = inj.is_none_or(|a| a <= drift.max(1e-6));
+    let own_ok = own.is_finite() && bound.is_finite() && own <= bound.max(1e-6);
+    let inj_ok = inj.is_none_or(|a| a.is_finite() && drift.is_finite() && a <= drift.max(1e-6));
     let ok = own_ok && inj_ok;
     let verdict = match (own_ok, inj_ok, strict) {
         (false, _, _) => "FAIL",
@@ -185,12 +211,19 @@ fn compare_terms(
         floor.map_or(String::new(), |f| format!("; oracle floor {f:.3e}"))
     );
     if !ok {
+        // a non-finite element is what made it fail: name the first one
+        // instead of ranking differences that are not numbers
         let worst = got
             .iter()
             .zip(want)
-            .enumerate()
-            .max_by(|a, b| (a.1 .0 - a.1 .1).abs().partial_cmp(&(b.1 .0 - b.1 .1).abs()).unwrap())
-            .map(|(i, _)| i)
+            .position(|(x, y)| !x.is_finite() || !y.is_finite())
+            .or_else(|| {
+                got.iter()
+                    .zip(want)
+                    .enumerate()
+                    .max_by(|a, b| (a.1 .0 - a.1 .1).abs().total_cmp(&(b.1 .0 - b.1 .1).abs()))
+                    .map(|(i, _)| i)
+            })
             .unwrap();
         println!(
             "    worst at flat index {worst}: got {:e} want {:e}",
@@ -504,8 +537,13 @@ fn run_inkling2(
             };
             let inj_s = inj_full;
             let bound = drift + flip_s;
-            let own_ok = own_s <= bound.max(1e-6);
-            let inj_ok = inj_s.is_none_or(|a| a <= drift.max(1e-6));
+            // a NaN in a weight of an expert the golden did not pick would not
+            // reach `m_own`, so the whole capture is checked for finiteness here
+            let own_ok = got.iter().all(|x| x.is_finite())
+                && own_s.is_finite()
+                && bound.is_finite()
+                && own_s <= bound.max(1e-6);
+            let inj_ok = inj_s.is_none_or(|a| a.is_finite() && drift.is_finite() && a <= drift.max(1e-6));
             let pass = own_ok && inj_ok;
             let strict = own_s <= (0.02 * scale).max(1e-6);
             let verdict = match (own_ok, inj_ok, strict) {
@@ -725,10 +763,13 @@ fn run_inkling2(
     checked += 1;
 
     let last = &logits[(t - 1) * v_unpad..t * v_unpad];
+    // `total_cmp` never panics on a NaN, and a non-finite engine row fails
+    // the line outright rather than being ranked
+    let finite = last.iter().all(|x| x.is_finite());
     let next = last
         .iter()
         .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(i, _)| i)
         .unwrap();
     let want_row = &want_logits[(t - 1) * v_unpad..t * v_unpad];
@@ -739,18 +780,61 @@ fn run_inkling2(
         }
     }
     let mut sorted: Vec<f32> = want_row.to_vec();
-    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    sorted.sort_by(|a, b| b.total_cmp(a));
     let margin = sorted[0] - sorted[1];
     let same = next == best.0;
+    // The two oracles' own disagreement on this row, which says nothing about
+    // the engine: when the bf16 floor picks a different token than the fp32
+    // reference, the reference's own noise is larger than the engine's
+    // shortfall, and the flip is grounded in that alone.
+    let floor_last: Option<Vec<f32>> = floor_golden
+        .and_then(|f| f.f32s("logits").ok())
+        .filter(|b| b.len() == want_logits.len())
+        .map(|b| b[(t - 1) * v_unpad..t * v_unpad].to_vec());
+    let floor_best = floor_last.as_ref().map(|fr| {
+        let mut fb = (0usize, f32::NEG_INFINITY);
+        for (i, x) in fr.iter().enumerate() {
+            if *x > fb.1 {
+                fb = (i, *x);
+            }
+        }
+        fb.0
+    });
+    let floor_bound = floor_last.as_ref().map(|fr| 2.0 * spread(want_row, fr));
+    let deficit = want_row[best.0] - want_row[next];
+    let grounded = match (floor_best, floor_bound) {
+        (Some(f), Some(b)) => f != best.0 && b.is_finite() && deficit <= b,
+        _ => false,
+    };
+    let verdict = if !finite {
+        "FAIL"
+    } else if same {
+        "ok"
+    } else if margin < 0.01 {
+        "ok (inside the tie margin)"
+    } else if grounded {
+        "ok"
+    } else {
+        "FAIL"
+    };
+    let detail = match (floor_best, floor_bound) {
+        (Some(f), Some(b)) if f != best.0 => format!(
+            "oracle and its floor disagree: engine {next}, oracle {}, floor {f}; deficit {deficit:.4} <= floor bound {b:.4}",
+            best.0
+        ),
+        (Some(f), Some(b)) => format!(
+            "engine {next} vs oracle {}, floor {f}; top-1/top-2 margin {margin:.4}; deficit {deficit:.4}; floor bound {b:.4}",
+            best.0
+        ),
+        _ => format!("engine {next} vs oracle {}, top-1/top-2 margin {margin:.4}", best.0),
+    };
     println!(
-        "{:<40} {} (engine {} vs oracle {}, top-1/top-2 margin {:.4})",
+        "{:<40} {} ({detail}{})",
         "greedy next token",
-        if same { "ok" } else if margin < 0.01 { "ok (inside the tie margin)" } else { "FAIL" },
-        next,
-        best.0,
-        margin
+        verdict,
+        if finite { "" } else { "; the engine's last row has a non-finite value" }
     );
-    ok &= same || margin < 0.01;
+    ok &= finite && (same || margin < 0.01 || grounded);
 
     // Negative control (Fix Bug C): corrupt v0.router_indices relative to golden ((gold_idx + 1) % E)
     // and verify the comparator rejects it (at v0.moe_out and/or logits).
