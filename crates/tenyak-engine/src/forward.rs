@@ -438,8 +438,7 @@ impl Engine {
             graphs: HashMap::new(),
             graph_seen: HashMap::new(),
             graph_failed: HashSet::new(),
-            graph_max_t: std::env::var("TENYAK_GRAPH_MAX_T")
-                .ok()
+            graph_max_t: knobs::ns::value(Ns::Check, "graph-max-t")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(64),
             graph_stats: GraphStats::default(),

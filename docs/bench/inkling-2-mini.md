@@ -128,10 +128,10 @@ Two changes made the difference (each measured alone with `ctxbench`, base and n
   registers and reduce several values per block pass, with the same tree per value, so the output is bit-identical
   (`inkattncheck`: 2,370 cases, 121.7 M output words, 0 differing, 7 negative controls caught; end to end `nllcheck`
   save files byte-identical, `rowinv` at T = 8 / 16 identical across all 48 visits, `bench/ref` reproduced exactly with
-  `TENYAK_INKLING_MOED_MAX_T=0`). `k_attn_res` goes 30.1 → 7.5 µs a call with PDL off (96 calls), `k_cross_pass_msgs_layer`
+  `TENYAK_CHECK=moed-max-t=0`). `k_attn_res` goes 30.1 → 7.5 µs a call with PDL off (96 calls), `k_cross_pass_msgs_layer`
   13.8 → 6.9, `k_msg_gate_prep` 3.6 → 1.8. Step: −2.7 ms at 32 tokens, −2.4 at 64, −2.7 at 8k.
   `TENYAK_INKLING_ATTN_RES=ref` runs the old kernels.
-- **Decode expert kernels** (`k_moed_*`, `TENYAK_INKLING_MOED_MAX_T`, default 16): for T ≤ 16 rows the expert
+- **Decode expert kernels** (`k_moed_*`, `TENYAK_CHECK=moed-max-t`, default 16): for T ≤ 16 rows the expert
   GEMMs are memory-bound GEMV-style kernels instead of the tensor-core GEMM, whose 36 × 129 grid at T = 1 has only 288
   live blocks, two stages and 69% of the bandwidth. They read the 1.58 GB of NVFP4 experts at 198 GB/s (84%; w13 114 µs
   for 23.9 MB = 209 GB/s, w2 67 µs for 11.9 MB = 178 GB/s, PDL off) against 162 GB/s before, and the 4 MXFP8 visits at
@@ -386,7 +386,7 @@ On code, fp8's KLD is 1.10× the floor, still inside 2×.
 
 `k_moed_*` replace the tensor-core expert GEMM for T ≤ 16 rows by default. They are row-invariant (each row is
 summed in the same order whatever T) but not bit-identical to the GEMM, so plain greedy output moved and
-`bench/ref/inkling_multi-{1x,4x}` were re-recorded: with `TENYAK_INKLING_MOED_MAX_T=0` the old references are
+`bench/ref/inkling_multi-{1x,4x}` were re-recorded: with `TENYAK_CHECK=moed-max-t=0` the old references are
 reproduced bit for bit; with the default, 4x stream 0 diverges after 172 tokens and stream 3 after 92 (streams 1, 2
 unchanged), 1x after 52. What vouches for the change:
 
@@ -396,7 +396,7 @@ unchanged), 1x after 52. What vouches for the change:
   reduction visible: 360 cases, 4.1 M output words, w2 bit-exact, w13 within one bf16 ulp of the host's libm (2 of 952,320
   words), a T-row call equal to T one-row calls; negative controls (dropped block scales, dropped last pass, two
   lanes swapped, a flipped bit) caught for both formats. Under `memcheck --padding 4096` and `racecheck` (`--quick`).
-- `forwardcheck` against the FP32+W4A4 oracle with `TENYAK_INKLING_MOED_MAX_T=32` so the 32-token goldens take the
+- `forwardcheck` against the FP32+W4A4 oracle with `TENYAK_CHECK=moed-max-t=32` so the 32-token goldens take the
   decode kernels on all 48 visits (NVFP4 and the 4 MXFP8): 436 / 436 checks pass.
 - End to end, `nllcheck` on `essay.ids` (6,144 positions, the last 512 decoded one token at a time, every decoded
   position's KLD kept; `--kld-tail-stride 1`), old path at chunk 2,048 as the reference:

@@ -433,6 +433,11 @@ pub fn validate_keys() -> Result<(), Vec<String>> {
                 bad.push(format!("{at}: an integer key must accept only 0..=i32::MAX, not {min}..={max}"));
             }
         }
+        if let keys::Value::ZeroOr { min, max } = k.value {
+            if min < 1 || max > i32::MAX as i64 || min > max {
+                bad.push(format!("{at}: a zero-or-range key must accept 0 or 1..=i32::MAX, not {min}..={max}"));
+            }
+        }
     }
     for (a, b) in keys::CONFLICTS {
         for name in [a, b] {

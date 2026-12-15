@@ -535,7 +535,7 @@ legacy select next to the new one on the real scores and compares `out_idx` and
 the visible scores bit for bit; use it through `rowinv` with a prefix long enough
 (16k+) that the budget binds (see the gate's `qsa select exact` item).
 A *scorer* change is not proven by that (both sides use the production scorer): `qsaselcheck`'s scorer section
-runs the decode scorer against `k_qsa_score` bit for bit, and `TENYAK_CHECK=qsa-selfcheck=N TENYAK_GRAPH_MAX_T=0`
+runs the decode scorer against `k_qsa_score` bit for bit, and `TENYAK_CHECK=qsa-selfcheck=N,graph-max-t=0`
 does the same on real data at T < 32 (decode, verify).
 `TENYAK_KERNEL_FILES=tenyak_qsa*` now covers the split select file too.
 

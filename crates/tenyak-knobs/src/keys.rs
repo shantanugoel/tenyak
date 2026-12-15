@@ -39,6 +39,9 @@ pub enum Value {
     /// Plain decimal digits, no sign, inside `min..=max` (always inside `i32`,
     /// so the C readers' `atoi` reads the same number).
     Int { min: i64, max: i64 },
+    /// `0`, or plain decimal digits, no sign, inside `min..=max` (always inside
+    /// `i32`; a leading zero is refused).
+    ZeroOr { min: i64, max: i64 },
     /// A bit mask: decimal without a leading zero (`0` itself is fine) or
     /// `0x` / `0X` hex, at most `0x7fffffff`, so C's `strtol(.., 0)` reads the
     /// same number.  A leading-zero decimal is refused: `strtol` reads it as
@@ -103,7 +106,7 @@ impl Key {
     pub fn form(&self) -> String {
         match self.value {
             Value::Flag => self.key.to_string(),
-            Value::Int { .. } => format!("{}=N", self.key),
+            Value::Int { .. } | Value::ZeroOr { .. } => format!("{}=N", self.key),
             Value::Mask => format!("{}=MASK", self.key),
             Value::Path => format!("{}=PATH", self.key),
             Value::Names => format!("{}=a+b", self.key),
@@ -127,6 +130,13 @@ impl Key {
                     format!("{} needs an integer >= {min}, without a leading zero", self.key)
                 } else {
                     format!("{} needs an integer {min}..={max}, without a leading zero", self.key)
+                }
+            }
+            Value::ZeroOr { min, max } => {
+                if max >= i32::MAX as i64 {
+                    format!("{} needs 0 or an integer >= {min}, without a leading zero", self.key)
+                } else {
+                    format!("{} needs 0 or an integer {min}..={max}, without a leading zero", self.key)
                 }
             }
             Value::Mask => format!(
@@ -241,7 +251,7 @@ pub static KEYS: &[Key] = &[
         "print the tensor-core attention's tile-union statistics per call",
         Owner::CudaQsa, alias!("TENYAK_QSA_TC_STATS", Legacy::Presence)),
     flag(Ns::Debug, "qsa-timing",
-        "cudaEvent split of the indexer into pool, score and select; it synchronises, so at decode it needs `TENYAK_GRAPH_MAX_T=0`",
+        "cudaEvent split of the indexer into pool, score and select; it synchronises, so at decode it needs `TENYAK_CHECK=graph-max-t=0`",
         Owner::CudaQsa, alias!("TENYAK_QSA_TIMING", Legacy::AtoiPos)),
     flag(Ns::Debug, "slice-log",
         "log every sliced expert promotion",
@@ -273,6 +283,16 @@ pub static KEYS: &[Key] = &[
         alias: alias!(VALUE_ALIAS_ENV, Legacy::Eq("zero-trailer")),
         tracking: "#108",
     },
+    Key {
+        ns: Ns::Check,
+        key: "graph-max-t",
+        value: Value::Int { min: 0, max: I32 },
+        doc: "largest row count replayed as a CUDA graph (default 64); `0` disables capture and replay and also lets the QSA self-checks and exact check run, which are skipped under graph capture (set `TENYAK_CHECK=graph-max-t=0` for a decode)",
+        owner: Owner::EngineCore,
+        affects_numerics: false,
+        alias: alias!("TENYAK_GRAPH_MAX_T", Legacy::Raw),
+        tracking: "#107",
+    },
     int(Ns::Check, "max-layers", 0, I32,
         "run only N layers (forward then returns **empty logits**); `schedcheck` also takes its presence as a dry run",
         Owner::EngineCore, true, alias!("TENYAK_MAX_LAYERS", Legacy::Raw)),
@@ -285,6 +305,16 @@ pub static KEYS: &[Key] = &[
         affects_numerics: true,
         alias: alias!("TENYAK_MOE_ZERO", Legacy::Eq("force")),
         tracking: "#108",
+    },
+    Key {
+        ns: Ns::Check,
+        key: "moed-max-t",
+        value: Value::ZeroOr { min: 16, max: I32 },
+        doc: "Inkling-2-Mini runs its expert GEMMs for up to N rows per forward with the memory-bound decode kernels (`k_moed_*`) instead of the tensor-core GEMM (#66). `0` restores the tensor-core path. 16 = `SPEC_MAX_ROWS`, so plain decode and every speculative verify batch take the same kernels and speculation stays bit-identical to plain decoding. Values 1..15 are refused at start-up (a verify batch would run on a different kernel than plain decode); any forward of up to N rows takes them, a short prompt or the last chunk of a prefill included; values above 16 are for checks (`forwardcheck` at 32). The two paths differ in rounding (the decode kernels sum in f32 per row; the GEMM accumulates in its MMA order), not in format: the gate's `decode experts` rows bound the end-to-end difference",
+        owner: Owner::EngineInkling2,
+        affects_numerics: true,
+        alias: alias!("TENYAK_INKLING_MOED_MAX_T", Legacy::Raw),
+        tracking: "#107",
     },
     int(Ns::Check, "mrope-pool", 1, I32,
         "start the image rotary pool at N rows (exercises growth)",
@@ -303,7 +333,7 @@ pub static KEYS: &[Key] = &[
         "TC attention vs the FMA `k_qsa_attn`: for N calls, also run the FMA kernel on a copy of `q` (the call is in place) and report how far the tensor-core output is from it",
         Owner::CudaQsa, false, alias!("TENYAK_QSA_ATTN_SELFCHECK", Legacy::Raw)),
     int(Ns::Check, "qsa-exactcheck", 1, I32,
-        "the first N indexer calls (whose largest position is `>= qsa-exactcheck-min-pos`, default 0) also run the pre-batching scorer launch and the legacy `k_qsa_select`, and compare `out_idx` byte for byte with what the production path wrote, plus the production scores (and tile maxima) of the last row batch. One line per call: `path=legacy|multiblock|tilemax batches=B: out_idx IDENTICAL, last-batch scores BIT-IDENTICAL (binding rows, n_eq>need rows, v==0 rows, ...)`. It synchronises and allocates `T x max_groups x 4 + T x idx_width x 4` B (a score matrix for the legacy scorer and an index matrix: the production path reuses `qsa_ws`): at 512k use `--chunk 4096`. Skipped under graph capture (`TENYAK_GRAPH_MAX_T=0`)",
+        "the first N indexer calls (whose largest position is `>= qsa-exactcheck-min-pos`, default 0) also run the pre-batching scorer launch and the legacy `k_qsa_select`, and compare `out_idx` byte for byte with what the production path wrote, plus the production scores (and tile maxima) of the last row batch. One line per call: `path=legacy|multiblock|tilemax batches=B: out_idx IDENTICAL, last-batch scores BIT-IDENTICAL (binding rows, n_eq>need rows, v==0 rows, ...)`. It synchronises and allocates `T x max_groups x 4 + T x idx_width x 4` B (a score matrix for the legacy scorer and an index matrix: the production path reuses `qsa_ws`): at 512k use `--chunk 4096`. Skipped under graph capture (`TENYAK_CHECK=graph-max-t=0`)",
         Owner::CudaQsa, false, alias!("TENYAK_QSA_EXACTCHECK", Legacy::Raw)),
     int(Ns::Check, "qsa-exactcheck-min-pos", 0, I32,
         "the smallest row position `qsa-exactcheck` checks",
@@ -314,8 +344,28 @@ pub static KEYS: &[Key] = &[
     path(Ns::Check, "qsa-idx-dir",
         "inject the indexer-selection files of this directory into the run",
         Owner::EngineQwen4, true, alias!("TENYAK_QSA_IDX_DIR", Legacy::Raw)),
+    Key {
+        ns: Ns::Check,
+        key: "qsa-score-ws-mib",
+        value: Value::Int { min: 1, max: I32 },
+        doc: "the indexer scores T rows in batches that fit this many MiB of score (and tile-max) buffer (default 512), a multiple of 64 rows; `qsa_ws` is sized with it",
+        owner: Owner::CudaQsa,
+        affects_numerics: true,
+        alias: alias!("TENYAK_QSA_SCORE_WS_MIB", Legacy::Raw),
+        tracking: "#107",
+    },
+    Key {
+        ns: Ns::Check,
+        key: "qsa-select",
+        value: Value::Enum { values: &["auto", "legacy", "force", "bsearch"], bare_ok: false },
+        doc: "`auto`: multi-block select for T <= 32 rows (decode, verify) from `TENYAK_QSA_MB_MIN_GROUPS` groups, tile-max select for T >= 64 rows (every setting row-batches T >= 64: see `qsa-score-ws-mib`) from `TENYAK_QSA_TM_MIN_GROUPS` groups, the one-block-per-row `k_qsa_select` otherwise; `legacy`: that kernel everywhere (the oracle); `force`: the new selects at any size (tests, the tiny model); `bsearch`: the 32-pass threshold search (lowest-index ties). Every setting except `bsearch` produces the same `out_idx` bit for bit",
+        owner: Owner::CudaQsa,
+        affects_numerics: true,
+        alias: alias!("TENYAK_QSA_SELECT", Legacy::Raw),
+        tracking: "#107",
+    },
     int(Ns::Check, "qsa-selfcheck", 1, I32,
-        "indexer scores vs the legacy FMA scorer `k_qsa_score` (the tiled / mma scorers at T >= 32, the decode scorer at T < 32), and selections vs the **lowest-index** `bsearch` select (so rows with more ties at the threshold than slots to fill differ by design; differing rows get an fp64 exact top-k). Not a bit-exact oracle for the select: use `TENYAK_CHECK=qsa-exactcheck`. Skipped under graph capture, so set `TENYAK_GRAPH_MAX_T=0` for a decode",
+        "indexer scores vs the legacy FMA scorer `k_qsa_score` (the tiled / mma scorers at T >= 32, the decode scorer at T < 32), and selections vs the **lowest-index** `bsearch` select (so rows with more ties at the threshold than slots to fill differ by design; differing rows get an fp64 exact top-k). Not a bit-exact oracle for the select: use `TENYAK_CHECK=qsa-exactcheck`. Skipped under graph capture, so set `TENYAK_CHECK=graph-max-t=0` for a decode",
         Owner::CudaQsa, false, alias!("TENYAK_QSA_SELFCHECK", Legacy::Raw)),
     int(Ns::Check, "qsa-tc-selfcheck", 1, I32,
         "TC attention, compacted vs uncompacted: for N calls, rerun with the identity entry list (the unpacked kernel) and report how far the packed output is",

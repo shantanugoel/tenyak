@@ -50,23 +50,24 @@ pub(crate) fn inkling2_kv_dtype_ok(kv_dtype: KvDtype) -> Result<(), String> {
 /// memory-bound at decode, where the GEMM's 36 x 129 grid has only 288 live blocks (#66).
 /// Default 16 = `ROW_INVARIANT_MAX_T`: every plain decode and every speculative verify batch takes
 /// the same kernel, which is what keeps speculation bit-identical to plain decode.
-/// `TENYAK_INKLING_MOED_MAX_T=0` restores the tensor-core path; values of 1..15 are refused
+/// `TENYAK_CHECK=moed-max-t=0` restores the tensor-core path; values of 1..15 are refused
 /// by `moed_max_t_check` (they would send a plain row and a verify row to different kernels).
 const MOED_DEFAULT_MAX_T: usize = crate::ROW_INVARIANT_MAX_T;
 
-fn moed_max_t() -> usize {
+/// The one resolved reader of `TENYAK_CHECK=moed-max-t` (legacy `TENYAK_INKLING_MOED_MAX_T`
+/// alias), shared by the runner and the GPU-free planner.  A malformed legacy value falls
+/// back to the default, as the old `var().parse().ok().unwrap_or(16)` did.
+pub(crate) fn moed_max_t() -> usize {
     static MAX_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX_T.get_or_init(|| {
-        std::env::var("TENYAK_INKLING_MOED_MAX_T")
-            .ok()
+        knobs::ns::value(Ns::Check, "moed-max-t")
             .and_then(|v| v.parse().ok())
             .unwrap_or(MOED_DEFAULT_MAX_T)
     })
 }
 
-/// Refuses `TENYAK_INKLING_MOED_MAX_T` values in `1..15`.  Called at every entry, like
-/// `inkling2_kv_dtype_ok`: engine options (before the weights are opened), the memory plan and
-/// the runner.
+/// Refuses `moed-max-t` values in `1..15`.  Called at every entry, like `inkling2_kv_dtype_ok`:
+/// engine options (before the weights are opened) and the runner.
 pub(crate) fn inkling2_moed_max_t_ok() -> Result<(), String> {
     moed_max_t_check(moed_max_t())
 }
@@ -74,7 +75,7 @@ pub(crate) fn inkling2_moed_max_t_ok() -> Result<(), String> {
 fn moed_max_t_check(m: usize) -> Result<(), String> {
     if m != 0 && m < MOED_DEFAULT_MAX_T {
         return Err(format!(
-            "TENYAK_INKLING_MOED_MAX_T={m}: use 0 (tensor-core experts) or >= {MOED_DEFAULT_MAX_T}; \
+            "TENYAK_CHECK=moed-max-t={m}: use 0 (tensor-core experts) or >= {MOED_DEFAULT_MAX_T}; \
              a smaller value runs a speculative verify batch through a different expert kernel \
              than plain decode"
         ));
@@ -4498,7 +4499,7 @@ mod tests {
         }
         for bad in [1, 8, MOED_DEFAULT_MAX_T - 1] {
             let e = moed_max_t_check(bad).unwrap_err();
-            assert!(e.contains(&format!("MOED_MAX_T={bad}")), "{e}");
+            assert!(e.contains(&format!("moed-max-t={bad}")), "{e}");
         }
     }
 }

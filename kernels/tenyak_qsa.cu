@@ -1464,7 +1464,7 @@ __global__ void k_qsa_select(const int *__restrict__ slot, const int *__restrict
 
 // Reference implementation of the threshold search: the 32-pass binary search
 // `k_qsa_select` replaced.  Kept so `TENYAK_CHECK=qsa-selfcheck` can prove the radix
-// version picks the same groups, and as `TENYAK_QSA_SELECT=bsearch`.
+// version picks the same groups, and as `TENYAK_CHECK=qsa-select=bsearch`.
 __global__ void k_qsa_select_bsearch(const int *__restrict__ slot, const int *__restrict__ pos,
                                      float *__restrict__ scores, int *__restrict__ out_idx, int T,
                                      int compress_ratio, int budget, int group_budget,
@@ -1556,7 +1556,7 @@ __global__ void k_qsa_select_bsearch(const int *__restrict__ slot, const int *__
 }
 
 // Launchers for tenyak_qsa_select.cu (the test entry and the dispatch there) and the
-// `TENYAK_QSA_SELECT=legacy|bsearch` paths.
+// `TENYAK_CHECK=qsa-select=legacy|bsearch` paths.
 static inline size_t qsa_legacy_select_smem(int npow2_pairs) {
     return (size_t)npow2_pairs * sizeof(unsigned long long) +
            (size_t)(32 + 256 + 1 + QSA_HIST_BINS) * sizeof(int);
@@ -1974,7 +1974,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         cudaStreamIsCapturing(st, &cs);
         if (cs != cudaStreamCaptureStatusNone) {
             if (!capture_noted) {
-                fprintf(stderr, "[tenyak] qsa selfcheck: skipped under graph capture (set TENYAK_GRAPH_MAX_T=0)\n");
+                fprintf(stderr, "[tenyak] qsa selfcheck: skipped under graph capture (set TENYAK_CHECK=graph-max-t=0)\n");
                 capture_noted = true;
             }
             selfcheck_run = false;
@@ -2019,7 +2019,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         cudaStreamIsCapturing(st, &cs);
         if (cs != cudaStreamCaptureStatusNone) {
             if (!qsa_exact.capture_noted) {
-                fprintf(stderr, "[tenyak] qsa exactcheck: skipped under graph capture (set TENYAK_GRAPH_MAX_T=0)\n");
+                fprintf(stderr, "[tenyak] qsa exactcheck: skipped under graph capture (set TENYAK_CHECK=graph-max-t=0)\n");
                 qsa_exact.capture_noted = true;
             }
         } else {
