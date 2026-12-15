@@ -35,6 +35,9 @@
 // kernels/tenyak_api.h against the Rust extern "C" blocks; also run by tests/ffi_check.rs
 #[path = "build/ffi_check.rs"]
 mod ffi_check;
+// the leading `// ty-gencode:` directive parser (issue #120); also run by tests/ffi_check.rs
+#[path = "build/gencode.rs"]
+mod gencode;
 
 use std::collections::HashMap;
 use std::env;
@@ -174,15 +177,10 @@ struct Ctx {
 }
 
 impl Ctx {
-    /// The nvcc argument list. `name` is the source's file name, passed
-    /// separately because `src` is a placeholder when the cache key is built
-    /// (per-file arch choices must be in the key).
-    fn argv(&self, name: &str, src: &str, obj: &str, dep: Option<&str>) -> Vec<String> {
-        let gencode = if name == "tenyak_inkling2_mma.cu" {
-            "arch=compute_121a,code=sm_121a"
-        } else {
-            "arch=compute_121,code=sm_121"
-        };
+    /// The nvcc argument list. `gencode` is resolved once per source from its
+    /// leading directive and passed to both the masked key argv and the real
+    /// compile argv (`src` is a placeholder when the cache key is built).
+    fn argv(&self, gencode: gencode::Gencode, src: &str, obj: &str, dep: Option<&str>) -> Vec<String> {
         let mut a: Vec<String> = [
             "-std=c++17",
             "-O3",
@@ -193,18 +191,23 @@ impl Ctx {
             // `balance` apply the same threshold; `size` always compresses
             // (a shard: 6.4 MB -> 0.66 MB).
             "--compress-mode=size",
-            "-gencode",
-            gencode,
-            "-Xcompiler",
-            "-fPIC",
-            "-Xcompiler",
-            "-Werror=missing-declarations",
-            "-I",
-            self.cuda_inc.to_str().unwrap(),
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
+        a.extend(gencode.nvcc_argv().iter().map(|s| s.to_string()));
+        a.extend(
+            [
+                "-Xcompiler",
+                "-fPIC",
+                "-Xcompiler",
+                "-Werror=missing-declarations",
+                "-I",
+                self.cuda_inc.to_str().unwrap(),
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
         a.extend(self.extra.iter().cloned());
         if let Some(d) = dep {
             a.extend(["-MD".to_string(), "-MF".to_string(), d.to_string()]);
@@ -213,17 +216,17 @@ impl Ctx {
         a
     }
 
-    fn base_key(&self, src: &Path) -> String {
+    fn base_key(&self, src: &Path, bytes: &[u8], gencode: gencode::Gencode) -> String {
         let mut k = Key::new();
         k.str(CACHE_FORMAT).str(&self.tool_key);
         k.str(self.kernel_dir.to_str().unwrap());
         // the argv minus the source/output paths, which differ per OUT_DIR
         let name = src.file_name().unwrap().to_string_lossy().into_owned();
-        for a in self.argv(&name, "{SRC}", "{OBJ}", None) {
+        for a in self.argv(gencode, "{SRC}", "{OBJ}", None) {
             k.str(&a);
         }
         k.str(&name);
-        k.bytes(&fs::read(src).unwrap_or_else(|e| panic!("read {}: {e}", src.display())));
+        k.bytes(bytes);
         k.finish()
     }
 
@@ -280,15 +283,14 @@ impl Ctx {
     }
 
     /// Compile, then fill the cache. Returns (full key, deps).
-    fn compile(&self, src: &Path, base: &str, obj: &Path) -> (String, Vec<String>) {
+    fn compile(&self, src: &Path, base: &str, obj: &Path, gencode: gencode::Gencode) -> (String, Vec<String>) {
         let tobj = self.tmp(obj);
         let tdep = self.tmp(&self.out_dir.join(format!(
             "{}.d",
             src.file_stem().unwrap().to_string_lossy()
         )));
         let _ = fs::remove_file(&tobj);
-        let name = src.file_name().unwrap().to_string_lossy().into_owned();
-        let args = self.argv(&name, src.to_str().unwrap(), tobj.to_str().unwrap(), tdep.to_str());
+        let args = self.argv(gencode, src.to_str().unwrap(), tobj.to_str().unwrap(), tdep.to_str());
         let status = Command::new(&self.nvcc)
             .args(&args)
             .status()
@@ -377,6 +379,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", f.display());
     }
     println!("cargo:rerun-if-changed=build/ffi_check.rs");
+    println!("cargo:rerun-if-changed=build/gencode.rs");
     if let Err(e) = ffi_check::check_tree(&kernel_dir.join("tenyak_api.h"), &src_dir) {
         panic!("{e}");
     }
@@ -488,7 +491,22 @@ fn main() {
         .iter()
         .map(|s| out_dir.join(format!("{}.o", s.file_stem().unwrap().to_string_lossy())))
         .collect();
-    let bases: Vec<String> = sources.iter().map(|s| ctx.base_key(s)).collect();
+    // read each source once: the same bytes form the cache key and resolve the
+    // leading `// ty-gencode:` directive, so masked-key and compile argv agree
+    let source_bytes: Vec<Vec<u8>> = sources
+        .iter()
+        .map(|s| fs::read(s).unwrap_or_else(|e| panic!("read {}: {e}", s.display())))
+        .collect();
+    let gencodes: Vec<gencode::Gencode> = sources
+        .iter()
+        .zip(&source_bytes)
+        .map(|(s, bytes)| gencode::parse(s, bytes).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    let bases: Vec<String> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ctx.base_key(s, &source_bytes[i], gencodes[i]))
+        .collect();
     // phase 1: cache lookups (cheap, serial)
     let mut full: Vec<Option<String>> = vec![None; sources.len()];
     let mut dep_lists: Vec<Vec<String>> = vec![Vec::new(); sources.len()];
@@ -542,7 +560,7 @@ fn main() {
                 }
                 let i = misses[n];
                 let t = Instant::now();
-                let (k, deps) = ctx.compile(&sources[i], &bases[i], &objs[i]);
+                let (k, deps) = ctx.compile(&sources[i], &bases[i], &objs[i], gencodes[i]);
                 results
                     .lock()
                     .unwrap()

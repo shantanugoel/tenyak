@@ -26,7 +26,7 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use tenyak_model::{ModelArch, ModelConfig};
+use tenyak_model::{DrafterKind, ModelConfig};
 
 /// What was asked for (`--drafter`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -139,7 +139,7 @@ pub fn resolve(
     env_mtp: Option<&str>,
 ) -> Result<Resolved, String> {
     let vocab = Some(cfg.common.unpadded_vocab_size);
-    if cfg.common.arch != ModelArch::Qwen4Moe {
+    if !cfg.caps().supports_drafter(DrafterKind::Dflash2) {
         // Inkling-2 keeps DSpark; a DFlash2 request cannot be honoured
         // (`enable_dflash` refuses it too).
         let asked = choice == DrafterChoice::Dflash2 || dir_flag.is_some() || env_dflash.is_some();

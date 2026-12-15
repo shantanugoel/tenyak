@@ -36,12 +36,11 @@ const SMALL_T_THRESHOLD: usize = crate::ROW_INVARIANT_MAX_T;
 /// on Inkling is unmeasured.  Called at every entry (engine options, the memory plan, the
 /// runner) so the refusal comes before any weights are opened.
 pub(crate) fn inkling2_kv_dtype_ok(kv_dtype: KvDtype) -> Result<(), String> {
-    match kv_dtype {
-        KvDtype::Bf16 | KvDtype::Fp8 => Ok(()),
-        KvDtype::Nvfp4 => Err(format!(
-            "Inkling2 supports bf16 and fp8 KV caches (got {})",
-            kv_dtype.name()
-        )),
+    let caps = tenyak_model::ModelArch::Inkling2Loop.caps();
+    if caps.supports_kv(kv_dtype) {
+        Ok(())
+    } else {
+        Err(caps.kv_refusal(kv_dtype))
     }
 }
 

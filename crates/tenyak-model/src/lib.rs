@@ -10,9 +10,9 @@ pub mod store;
 pub mod weight;
 
 pub use config::{
-    ArchConfig, CommonTextConfig, Config, Inkling2LoopConfig, Inkling2MtpConfig,
-    Inkling2QuantConfig, Inkling2TextConfig, Inkling2VisionConfig, ModelArch, ModelConfig,
-    QuantConfig, QuantScheme, TextConfig, VisionArchConfig, VisionConfig, FP8_BLOCK,
+    ArchConfig, CommonTextConfig, Config, DrafterKind, Inkling2LoopConfig, Inkling2MtpConfig,
+    Inkling2QuantConfig, Inkling2TextConfig, Inkling2VisionConfig, ModelArch, ModelCaps, ModelConfig,
+    PrefixStoreAux, QuantConfig, QuantScheme, TextConfig, VisionArchConfig, VisionConfig, FP8_BLOCK,
 };
 pub use layout::LayoutAdapter;
 pub use ngram_table::NgramTable;

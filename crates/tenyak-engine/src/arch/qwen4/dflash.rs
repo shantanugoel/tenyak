@@ -698,7 +698,7 @@ impl Engine {
     /// Enable the DFlash2 drafter if `TENYAK_DFLASH` is set.
     pub fn enable_dflash_from_env(&mut self) -> Result<bool, String> {
         let Ok(dir) = std::env::var("TENYAK_DFLASH") else { return Ok(false) };
-        if self.arch() != tenyak_model::ModelArch::Qwen4Moe {
+        if !self.model_cfg().caps().supports_drafter(tenyak_model::DrafterKind::Dflash2) {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());
         }
         let block = dflash_block_from_env(self.logits_rows())?;
@@ -707,7 +707,7 @@ impl Engine {
     }
 
     pub fn enable_dflash(&mut self, dir: &Path, block: usize) -> Result<(), String> {
-        if self.arch() != tenyak_model::ModelArch::Qwen4Moe {
+        if !self.model_cfg().caps().supports_drafter(tenyak_model::DrafterKind::Dflash2) {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());
         }
         // before the drafter's weights load: a drafter is about to exist, so a row-crossover knob

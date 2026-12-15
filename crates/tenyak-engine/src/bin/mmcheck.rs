@@ -65,9 +65,12 @@ fn main() {
     let dir = Path::new(&args[1]);
     let ref_dir = Path::new(&args[2]);
     let mcfg = ModelConfig::from_dir(dir).expect("model config");
-    if mcfg.common.arch == ModelArch::Inkling2Loop {
-        run_inkling2(dir, ref_dir, &mcfg, &args);
-        return;
+    match mcfg.common.arch {
+        ModelArch::Inkling2Loop => {
+            run_inkling2(dir, ref_dir, &mcfg, &args);
+            return;
+        }
+        ModelArch::Qwen4Moe => {}
     }
 
     let g = Golden::open(&ref_dir.join("mm.safetensors")).expect("mm.safetensors");

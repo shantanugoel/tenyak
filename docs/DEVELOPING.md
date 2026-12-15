@@ -36,6 +36,13 @@ too), the nvcc arguments, or the nvcc / gcc versions changed; everything else is
 a hard link. `cargo build -vv` (or `target/release/build/tenyak-cuda/*/output`)
 prints `tenyak-cuda: N/M kernels from cache (compiled: …)`.
 
+A source chooses its CUDA target with a leading directive: `// ty-gencode: sm_121a`
+or `// ty-gencode: sm_121` (the default). It must be in the leading block of
+blank and `//` comment lines, at most once; a malformed, repeated, unknown or
+late (after any code line) directive fails the build with file and line. The
+directive is part of the cache key. `kernels/tenyak_inkling2_mma.cu` selects
+`sm_121a` this way; there is no file-name special case.
+
 The five build variables (`TENYAK_KERNEL_DIR`, `TENYAK_KERNEL_FILES`,
 `TENYAK_NVCC_FLAGS`, `TENYAK_NVCC_JOBS`, `TENYAK_NVCC_CACHE`) are rows of the
 generated knob reference ([`CONFIG.md`](CONFIG.md), "Build and launcher
