@@ -1140,11 +1140,30 @@ impl MemoryPlan {
                         allowance: late,
                         available: a,
                         deficit,
-                        reason: "prefix snapshots/ring mandatory shortfall".into(),
+                        reason: format!(
+                            "prefix snapshots/ring mandatory shortfall; {}",
+                            self.peak_summary()
+                        ),
                     });
                 }
             }
         }
+        // Snapshot/ring bytes added beyond the plan's original rows (e.g. an
+        // engine built without `PlannedStartup::prefix`) are not in the
+        // original candidate peaks; carry them across repeated preparations.
+        let snap_delta = snap_rows.saturating_sub(self.layout.prefix_snapshot_bytes);
+        let ring_delta = ring.saturating_sub(self.layout.disk_ring_bytes);
+        let extra = self
+            .layout
+            .prefix_prepared_extra_bytes
+            .checked_add(snap_delta)
+            .and_then(|v| v.checked_add(ring_delta))
+            .ok_or_else(|| PlanError::Invalid("prefix prepared peak overflows u64".into()))?;
+        let snap_extra = self
+            .layout
+            .prefix_prepared_snap_extra_bytes
+            .checked_add(snap_delta)
+            .ok_or_else(|| PlanError::Invalid("prefix prepared snapshot bytes overflow u64".into()))?;
         let mut effective = requested;
         if requested > 0 {
             let floor = self.policy.optional_floor;
@@ -1183,12 +1202,9 @@ impl MemoryPlan {
                 } else {
                     CandidateKind::Ram
                 };
-                let snap_delta = snap_rows.saturating_sub(self.layout.prefix_snapshot_bytes);
-                let ring_delta = ring.saturating_sub(self.layout.disk_ring_bytes);
                 let base_peak = self.layout.candidate_peak(kind, requested).map_err(PlanError::Invalid)?;
                 let whole = base_peak
-                    .checked_add(snap_delta)
-                    .and_then(|v| v.checked_add(ring_delta))
+                    .checked_add(extra)
                     .ok_or_else(|| PlanError::Invalid("prefix RAM whole peak overflows u64".into()))?;
                 let selected_slab = if self.projections.effective.hc_coded {
                     self.layout.both_slab_bytes
@@ -1198,7 +1214,7 @@ impl MemoryPlan {
                     0
                 };
                 let historical = self.layout.historical_base
-                    .checked_add(snap_delta)
+                    .checked_add(snap_extra)
                     .and_then(|v| v.checked_add(requested))
                     .and_then(|v| v.checked_add(selected_slab))
                     .ok_or_else(|| PlanError::Invalid("prefix historical subtotal overflows u64".into()))?;
@@ -1229,13 +1245,18 @@ impl MemoryPlan {
         self.projections.effective.snapshots = checkpoints > 0;
         self.projections.effective.disk = disk_dir;
         let eff = self.projections.effective.clone();
-        self.effective_peak_bytes = self
+        let base_peak = self
             .layout
             .effective_peak(eff.dense_coded, eff.hc_coded, eff.ram_store_bytes)
             .map_err(PlanError::Invalid)?;
+        self.effective_peak_bytes = base_peak
+            .checked_add(extra)
+            .ok_or_else(|| PlanError::Invalid("prefix effective peak overflows u64".into()))?;
         self.layout.prefix_snapshot_seg = snap_seg;
         self.layout.prefix_snapshot_bytes = snap_rows;
         self.layout.disk_ring_bytes = ring;
+        self.layout.prefix_prepared_extra_bytes = extra;
+        self.layout.prefix_prepared_snap_extra_bytes = snap_extra;
         self.layout.prefix_info = Some(PrefixInfo {
             checkpoints,
             store_ram_requested: requested,

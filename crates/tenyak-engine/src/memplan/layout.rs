@@ -75,6 +75,10 @@ pub struct LayoutFacts {
     pub prefix_snapshot_seg: u64,
     pub prefix_snapshot_bytes: u64,
     pub disk_ring_bytes: u64,
+    /// Snapshot/ring bytes added by a later `prepare_prefix` when the plan
+    /// was built without `PlannedStartup::prefix`.
+    pub prefix_prepared_extra_bytes: u64,
+    pub prefix_prepared_snap_extra_bytes: u64,
     pub ram_store_max: u64,
     pub prefix_info: Option<crate::memplan::model::PrefixInfo>,
     pub warmable_for_coding: u64,
@@ -1002,6 +1006,8 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         prefix_snapshot_seg: pre_seg,
         prefix_snapshot_bytes: pre_bytes,
         disk_ring_bytes: ring_bytes,
+        prefix_prepared_extra_bytes: 0,
+        prefix_prepared_snap_extra_bytes: 0,
         ram_store_max: ram_requested,
         prefix_info: inputs.prefix.clone(),
         warmable_for_coding: if inputs.weights.imported { 0 } else { inputs.weights.warmable },
@@ -1782,6 +1788,8 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         prefix_snapshot_seg: pre_seg,
         prefix_snapshot_bytes: pre_bytes,
         disk_ring_bytes: ring_bytes,
+        prefix_prepared_extra_bytes: 0,
+        prefix_prepared_snap_extra_bytes: 0,
         ram_store_max: ram_requested,
         prefix_info: inputs.prefix.clone(),
         warmable_for_coding: 0,

@@ -485,14 +485,15 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         info.prefix_store_disk_bytes = pc.store_stats().map_or(0, |s| s.disk_budget_bytes);
         info.prefix_store_disk_recovered = pc.store_stats().map_or(0, |s| s.disk_entries);
     }
-    // One startup report from the retained plan, after prefix resolution:
-    // the machine-parsed [memory] lines plus the shared owner totals,
-    // per-buffer table and per-phase planned headroom.
+    // One compact startup report from the retained plan, after prefix
+    // resolution: the machine-parsed [memory] lines once (minima, required
+    // peak, phase names, effective peak), plus per-phase owner subtotals and
+    // planned headroom.  Auto-offs were already logged once as they happened.
     let plan = sched.engine().memory_plan();
     for line in plan.report_lines() {
         eprintln!("{line}");
     }
-    eprint!("{}", tenyak_engine::memplan::report::format_plan(plan));
+    eprint!("{}", tenyak_engine::memplan::report::format_startup_summary(plan));
     Ok((sched, info))
 }
 

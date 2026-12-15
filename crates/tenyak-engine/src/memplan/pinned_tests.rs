@@ -1157,7 +1157,13 @@ fn prepare_prefix_case(label: &str, inputs: &PlanInputs, raw_snap: u64, disk_bud
     assert!(line.starts_with("[memory] prefix RAM requested=4.0GiB effective=0 reason=live headroom"), "{label}: {line}");
     let logged = drop.log_pending_auto_offs();
     assert!(logged.iter().any(|a| a.line() == line), "{label}: log line");
-    assert_eq!(drop.effective_peak_bytes, base.effective_peak_bytes, "{label}");
+    let snap_seg = if raw_snap == 0 { 0 } else { (raw_snap + 255) & !255 };
+    let snap_rows = if snap_seg == 0 { 0 } else { snap_seg * 4 * inputs.slots as u64 };
+    let slot_bytes: u64 = if disk_budget < (512u64 << 20) { 4 << 20 } else { 64 << 20 };
+    let ring: u64 = slot_bytes * 4;
+    let extra = snap_rows.saturating_sub(base.layout.prefix_snapshot_bytes)
+        + ring.saturating_sub(base.layout.disk_ring_bytes);
+    assert_eq!(drop.effective_peak_bytes, base.effective_peak_bytes + extra, "{label}");
 }
 
 #[test]
@@ -1264,4 +1270,124 @@ fn report_peak_table_and_phase_headroom_are_reconcilable() {
     assert!(full.contains("owner_totals:") && full.contains("planned_headroom_live="), "{full}");
     let err = plan(&inputs, Some(TOTAL_DEFAULT), Some(p.required_min_available - 1)).unwrap_err().to_string();
     assert!(err.contains("row owner=") && err.contains("owner_totals:"), "{err}");
+}
+
+#[test]
+fn prepare_prefix_exact_boundary_pending_warm_and_unplanned_mandatory() {
+    use crate::memguard::LATE_MARGIN;
+    // Engine built without PlannedStartup::prefix: raw snapshot/ring bytes are
+    // computed by prepare_prefix, not read from the planned rows.
+    let mut b = builder_for("Q", "bf16", 131072, "dflash2");
+    b.prefix = false;
+    b.vision = false;
+    b.disk = false;
+    let inputs = b.build();
+    let base = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let disk_budget = 128 * GIB;
+    let raw_snap = 64 * 1024;
+    let pending = GIB;
+    let mut dry = base.clone();
+    dry.prepare_prefix(4, 0, true, disk_budget, raw_snap, Some(60 * GIB), false, pending, 0)
+        .unwrap();
+    let mandatory = dry.layout.prefix_snapshot_bytes
+        + dry.layout.disk_ring_bytes
+        + dry.layout.kv_counted
+        + pending;
+    let mut short_mandatory = base.clone();
+    let err = short_mandatory
+        .prepare_prefix(
+            4,
+            0,
+            true,
+            disk_budget,
+            raw_snap,
+            Some(mandatory + LATE_MARGIN - 1),
+            false,
+            pending,
+            0,
+        )
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("prefix snapshots/ring mandatory shortfall"), "{msg}");
+    assert!(msg.contains("row owner=") && msg.contains("limiting row "), "{msg}");
+    assert!(base
+        .clone()
+        .prepare_prefix(
+            4,
+            0,
+            true,
+            disk_budget,
+            raw_snap,
+            Some(mandatory + LATE_MARGIN),
+            false,
+            pending,
+            0
+        )
+        .is_ok());
+
+    // Exact RAM boundary with pending_warm > 0:
+    // outstanding = mandatory + lazy + selected pack + requested RAM.
+    let pending_slab_pack = if dry.effective().hc_coded {
+        dry.layout.both_pack_bytes
+    } else if dry.effective().dense_coded {
+        dry.layout.dense_pack_bytes
+    } else {
+        0
+    };
+    let outstanding = mandatory
+        + dry.layout.lazy_extra_bytes
+        + pending_slab_pack
+        + 4 * GIB;
+    let boundary = outstanding + 8 * GIB;
+    let mut exact = base.clone();
+    let eff = exact
+        .prepare_prefix(4, 4 * GIB, true, disk_budget, raw_snap, Some(boundary), false, pending, 0)
+        .unwrap();
+    assert_eq!(eff, 4 * GIB, "exact outstanding+floor keeps RAM");
+    let mut below = base.clone();
+    let eff = below
+        .prepare_prefix(4, 4 * GIB, true, disk_budget, raw_snap, Some(boundary - 1), false, pending, 0)
+        .unwrap();
+    assert_eq!(eff, 0, "one byte below outstanding+floor drops RAM");
+    assert!(below
+        .auto_offs
+        .iter()
+        .any(|a| a.feature == "prefix RAM" && a.line().contains("outstanding")));
+    assert_eq!(below.layout.prefix_prepared_extra_bytes,
+        dry.layout.prefix_snapshot_bytes + dry.layout.disk_ring_bytes);
+}
+
+#[test]
+fn startup_summary_is_compact_and_has_no_duplicate_lines() {
+    use crate::memplan::report::{
+        format_phase_headroom, format_phase_headroom_static, format_startup_summary,
+    };
+    let inputs = builder_for("Q", "fp8", 655360, "dflash2").build();
+    let base = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let hc_min = base.projections.hc.as_ref().unwrap().min_available;
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(hc_min - 1));
+    assert!(!p.auto_offs.is_empty(), "need a downgrade line in the fixture");
+    let summary = format_startup_summary(&p);
+    let summary_lines: Vec<&str> = summary.lines().collect();
+    assert_eq!(summary_lines.len(), 6, "heading + four phases + effective: {summary_lines:?}");
+    assert!(!summary.contains("row owner="), "{summary}");
+    assert!(!summary.contains("minimum MemAvailable"), "{summary}");
+    assert!(!summary.contains("[coded]") && !summary.contains("[memory] prefix RAM"), "{summary}");
+    assert!(summary.contains("owners[") && summary.contains("planned_headroom_total="), "{summary}");
+    assert!(summary.contains("planned_headroom_live="), "{summary}");
+    for phase in ["Boot", "Warm", "Steady", "LongPrefill"] {
+        assert!(summary.contains(&format!("phase {phase}")), "{summary}");
+    }
+    let mut all: Vec<String> = p.report_lines();
+    all.extend(summary_lines.iter().map(|s| s.to_string()));
+    all.extend(p.auto_offs.iter().map(|a| a.line()));
+    let mut unique = all.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), all.len(), "duplicate startup lines: {all:?}");
+    let live = format_phase_headroom(&p);
+    assert!(live.contains("planned_headroom_live="), "{live}");
+    let stat = format_phase_headroom_static(&p);
+    assert!(stat.contains("planned_headroom_total="), "{stat}");
+    assert!(!stat.contains("planned_headroom_live="), "{stat}");
 }

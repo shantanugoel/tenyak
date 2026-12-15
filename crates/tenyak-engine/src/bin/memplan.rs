@@ -407,7 +407,7 @@ fn main() {
         plan.required_min_available,
         gib(plan.required_min_available)
     );
-    print!("{}", tenyak_engine::memplan::report::format_phase_headroom(&plan));
+    print!("{}", tenyak_engine::memplan::report::format_phase_headroom_static(&plan));
     println!("  limiting substep {} / {} rows:", plan.peak_phase.name(), plan.phase(plan.peak_phase).substeps[plan.phase(plan.peak_phase).peak].name);
     print!("{}", tenyak_engine::memplan::report::format_peak_table(&plan));
     let sc = &plan.projections.static_choices;
@@ -450,7 +450,7 @@ fn main() {
     if let Some(r) = &plan.projections.ram {
         println!(
             "  requested prefix RAM {}: static {}; min MemAvailable {:.4} GiB{}",
-            format_gib(inputs.prefix.as_ref().map_or(0, |p| p.store_ram_requested)),
+            format_gib(plan.layout.ram_store_max),
             if r.static_ok { "ok" } else { "blocked" },
             gib(r.min_available),
             if let Some(re) = &r.reason { format!(" ({re})") } else { String::new() }
