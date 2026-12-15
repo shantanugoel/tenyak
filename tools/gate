@@ -1567,7 +1567,9 @@ class Gate:
         # the QSA indexer's selects against the host transcription of the legacy tie rule
         check("qsaselcheck", [f"{T}/qsaselcheck"], r"qsaselcheck: PASS", detail_re=r"^(\d+ negative controls caught)")
         # Inkling's loop-state kernels (k_attn_res, k_cross_pass_msgs_layer, k_msg_gate_prep) against their
-        # untouched reference kernels, bit for bit, plus a changed-tree control per kernel (#66)
+        # untouched reference kernels, bit for bit, plus a changed-tree control per kernel (#66), and the
+        # fused decode message-gate chain against the four-launch chain it replaces, with its own two
+        # changed-order controls (#70)
         check("inkattncheck", [f"{T}/inkattncheck"], r"inkattncheck: PASS",
               detail_re=r"^(\d+ negative controls caught)")
         # Inkling's decode expert kernels (k_moed_*, default for T <= 16 rows): all four against a

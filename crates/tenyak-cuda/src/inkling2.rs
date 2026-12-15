@@ -188,6 +188,7 @@ extern "C" {
 
     // The C entries of the fused decode chain (tenyak_inkling2_msggate_fused.cu), public only so
     // `inkattncheck` can hand the predicate a null `gate_ptrs` array itself; use the wrappers below.
+    #[doc(hidden)]
     pub fn ty_inkling_msg_gate_decode_ok(
         gate_ptrs: *const *const c_void,
         g: c_int,
@@ -201,6 +202,7 @@ extern "C" {
         tmp_floats: usize,
     ) -> c_int;
 
+    #[doc(hidden)]
     pub fn ty_inkling_msg_gate_decode(
         mode: c_int,
         gate_ptrs: *const *const c_void,

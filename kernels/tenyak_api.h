@@ -179,8 +179,26 @@ int ty_inkling_msg_gate_up_apply(const float *h, const float *m, const void *msg
                                  void *stream);
 
 /* ---- tenyak_inkling2_msggate_fused.cu ---- */
-/* gate_ptrs: G*7 host pointers per gate, in order h, m, down_w, forget_w, gain_w, norm_w, out.
-   Read once at enqueue (copied into kernel parameters), so a stack array is fine under capture. */
+/* The fused decode message-gate chain (#70): one row (T = 1) of a gate in two launches instead of
+ * the four of the section above, for one gate (G = 1) or a group of three (G = 3, a q/k/v
+ * triplet).  Bit-identical to ty_inkling_msg_gate_prep + ty_skinny_gemm + ty_inkling_msg_gate_up_apply
+ * on the same pointers; every other shape keeps that chain.
+ *
+ * gate_ptrs is a host array of G*7 device pointers, 7 per gate in the order h, m, down_w,
+ * forget_w, gain_w, norm_w, out.  It is read once at enqueue (copied into the kernel's
+ * parameters), so a stack array is fine under graph capture.
+ *
+ * Scratch: `low` holds the [G, rank] BF16 down output (at least G * rank * 2 bytes, 16-byte
+ * aligned); `tmp` holds the tile values [G * H], then the tile sums [18 * G], then one unsigned
+ * ticket per gate, i.e. at least G * H + 19 * G floats.  Nothing else is read or written.
+ *
+ * `_ok` never launches: it returns 1 when the chain covers this exact call (G 1 or 3, T == 1,
+ * H == 2304, rank == 64, finite eps, every pointer non-null and aligned as the kernels assume,
+ * the scratch big enough, and the old chain's down GEMV routed to the kernel whose order was
+ * copied) and 0 otherwise.  `_decode` runs that same predicate, then launches: 0 on success, -3
+ * when the predicate refuses or `mode` is outside 0..=2 (nothing launched in either case), or a
+ * positive CUDA error code.  `mode`: 0 production, 1 NegDown and 2 NegTile (inkattncheck's
+ * negative controls, each a pure summation-order change of one reduction). */
 int ty_inkling_msg_gate_decode_ok(const void *const *gate_ptrs, int G, int T, int H, int rank,
                                   float eps, const void *low, size_t low_bytes, const float *tmp,
                                   size_t tmp_floats);
