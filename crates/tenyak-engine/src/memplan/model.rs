@@ -149,7 +149,7 @@ pub struct QwenInfo {
     pub gdn_layers: Vec<usize>,
     /// Bytes of one n-gram table row (0 without a table).
     pub ngram_row_bytes: usize,
-    /// `TENYAK_MROPE_POOL` override, resolved by the adapter.
+    /// `TENYAK_CHECK=mrope-pool` override, resolved by the adapter.
     pub mrope_pool: Option<usize>,
     /// The checkpoint has an MTP head (`mtp_num_hidden_layers > 0` and weights).
     pub has_mtp: bool,

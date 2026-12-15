@@ -81,7 +81,7 @@ pub fn dflash_fp8_from_env() -> bool {
 }
 
 pub fn mrope_pool_from_env() -> Option<usize> {
-    std::env::var("TENYAK_MROPE_POOL").ok().and_then(|v| v.parse().ok())
+    knobs::ns::value(knobs::Ns::Check, "mrope-pool").and_then(|v| v.parse().ok())
 }
 
 pub fn moed_max_t_from_env() -> usize {
