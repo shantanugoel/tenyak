@@ -407,7 +407,7 @@ fn config_renders_every_row_once() {
         ("TENYAK_LT_TUNE", true),
         ("TENYAK_CODED", true),
         ("TENYAK_LOAD_TRACE", false),
-        ("TENYAK_GDN_CHUNK2", false),
+        ("TENYAK_SPEC_MTP_K", false),
         ("TENYAK_SPEC_K", false),
     ] {
         let k = find(name).unwrap_or_else(|| panic!("{name} is registered"));
@@ -488,9 +488,9 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("expired at 0.10.0"), "{err}");
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
-    // 52 after #108 moved the 29 deprecated alias rows to 0.11.0; #106 lowers it
-    // again and must restate this bound
-    assert!(due.len() >= 50, "only {} rows due", due.len());
+    // 50 after #107's GDN family removed its two local rows; later #107 family
+    // commits and #106 lower it again and must restate this bound
+    assert_eq!(due.len(), 50, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
@@ -666,8 +666,6 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_NGRAM_DIRECT", "0"),
         ("TENYAK_SKINNY_MAX_M", "016"),   // the row-knob grammar reads 016 as 16
         ("TENYAK_LT_TUNE", "1"),          // `e[0] == '0'` is off, and on is the default
-        ("TENYAK_GDN_INV", "1"),
-        ("TENYAK_GDN_CHUNK2", "1"),
         ("TENYAK_QSA_TC_COMPACT", "1"),
         ("TENYAK_LT_TUNE", "abc"),        // not starting with `0`: still on
     ] {
@@ -685,7 +683,6 @@ fn defaults_are_compared_by_the_read_rule() {
         ("TENYAK_MROPE", "0"),
         ("TENYAK_NGRAM_DIRECT", "TRUE"),
         ("TENYAK_LT_TUNE", "01"),         // a leading zero is off, whatever it parses to
-        ("TENYAK_GDN_INV", "01"),
         ("TENYAK_QSA_TC_COMPACT", "0"),
         ("TENYAK_SKINNY_MAX_M", "+16"),   // `ty_row_knob_parse` refuses it: not the default
     ] {

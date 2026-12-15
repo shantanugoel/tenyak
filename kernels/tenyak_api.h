@@ -106,6 +106,18 @@ int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_raw, const 
                  const void *b, const float *A_log, const float *dt_bias, const int *slot,
                  float *state, void *out, void *workspace, size_t workspace_bytes, int T, int Hk,
                  int Hv, int Dk, int Dv, int chunk_size, void *stream);
+/* Checked dispatcher behind ty_gdn_chunk: `inv` and `chunk2` are 0/1, -1 = the production default
+ * (both on).  Invalid options return -4 before any launch.  `ran` (optional, host stack) receives
+ * TY_GDN_RAN_* after a successful launch only: INV = the prepass inverse, CHUNK = the plain
+ * k_gdn_chunk launch, CHUNK2 = a templated k_gdn_chunk2 launch (a fallback never sets CHUNK2). */
+#define TY_GDN_RAN_INV 1
+#define TY_GDN_RAN_CHUNK 2
+#define TY_GDN_RAN_CHUNK2 4
+int ty_gdn_chunk_opts(const void *q_raw, const void *k_raw, const void *v_raw, const void *a,
+                      const void *b, const float *A_log, const float *dt_bias, const int *slot,
+                      float *state, void *out, void *workspace, size_t workspace_bytes, int T,
+                      int Hk, int Hv, int Dk, int Dv, int chunk_size, int inv, int chunk2,
+                      int *ran, void *stream);
 int ty_gdn_recurrent_snap(const void *q_raw, const void *k_raw, const void *v_raw, const void *a,
                           const void *b, const float *A_log, const float *dt_bias, const int *slot,
                           float *state, void *out, float *snap, long long snap_stride,

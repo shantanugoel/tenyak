@@ -1391,11 +1391,16 @@ extern "C" size_t ty_gdn_chunk_workspace_bytes_ex(int T, int Hv, int chunk_size)
     return ty_gdn_workspace_bytes(T) + nchunks * (size_t)Hv * per * sizeof(float);
 }
 
-extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_raw,
-                             const void *a, const void *b, const float *A_log,
-                             const float *dt_bias, const int *slot, float *state, void *out,
-                             void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
-                             int Dk, int Dv, int chunk_size, void *stream) {
+extern "C" int ty_gdn_chunk_opts(const void *q_raw, const void *k_raw, const void *v_raw,
+                                  const void *a, const void *b, const float *A_log,
+                                  const float *dt_bias, const int *slot, float *state, void *out,
+                                  void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
+                                  int Dk, int Dv, int chunk_size, int inv_opt, int chunk2_opt,
+                                  int *ran, void *stream) {
+    if (ran) *ran = 0;
+    if ((inv_opt != -1 && inv_opt != 0 && inv_opt != 1) ||
+        (chunk2_opt != -1 && chunk2_opt != 0 && chunk2_opt != 1))
+        return -4;
     if (T <= 0) return 0;
     if (workspace == nullptr || workspace_bytes < ty_gdn_chunk_workspace_bytes(T)) return -2;
     if (chunk_size <= 0 || chunk_size % 4 != 0 || chunk_size > 64) return -3;
@@ -1459,10 +1464,10 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
             pre_attr_smem = pre_smem;
         }
     }
-    // TENYAK_GDN_INV=0 keeps the in-loop forward substitution
-    const char *inv_e = getenv("TENYAK_GDN_INV"); // re-read per call (gdncheck A/Bs it)
-    const int inv_env = (inv_e && inv_e[0] == '0') ? 0 : 1;
+    // the `inv` option 0 keeps the in-loop forward substitution (the reference path)
+    const int inv_env = inv_opt == -1 ? 1 : inv_opt;
     const int inv = (inv_env && (C == 64 || C == 32 || C == 16) && C * C * (int)sizeof(float) <= C * Dk * (int)sizeof(bf16)) ? 1 : 0;
+    int bits = inv ? TY_GDN_RAN_INV : 0;
     dim3 pgrid((unsigned)nchunks, (unsigned)Hv);
     k_gdn_prepass<<<pgrid, GDN_BLK, pre_smem, (cudaStream_t)stream>>>(
         (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)a, (const bf16 *)b, A_log,
@@ -1474,9 +1479,9 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
     const long long total = (long long)T * Hv * ndv;
     int grid = (int)(total < 2048 ? total : 2048);
     if (grid < 1) grid = 1;
-    // TENYAK_GDN_CHUNK2=0 keeps the unpipelined chunk kernel (same results)
-    const char *c2_e = getenv("TENYAK_GDN_CHUNK2");
-    const bool c2 = inv && !(c2_e && c2_e[0] == '0') && Dv % 32 == 0 && Dk % 8 == 0 &&
+    // the `chunk2` option 0 keeps the unpipelined chunk kernel (same results)
+    const int c2_env = chunk2_opt == -1 ? 1 : chunk2_opt;
+    const bool c2 = inv && c2_env && Dv % 32 == 0 && Dk % 8 == 0 &&
                     (C == 16 || C == 32 || C == 64);
     if (c2) {
         const size_t smem2 = (size_t)C * DKP * 2 * sizeof(bf16) + (size_t)C * C * sizeof(float) +
@@ -1497,16 +1502,33 @@ extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_
             TY_CHECK(cudaGetLastError());
             return 0;
         };
-        if (C == 16) return launch2(k_gdn_chunk2<16, 32>, 0);
-        if (C == 32) return launch2(k_gdn_chunk2<32, 32>, 1);
-        return launch2(k_gdn_chunk2<64, 32>, 2);
+        int rc;
+        if (C == 16) rc = launch2(k_gdn_chunk2<16, 32>, 0);
+        else if (C == 32) rc = launch2(k_gdn_chunk2<32, 32>, 1);
+        else rc = launch2(k_gdn_chunk2<64, 32>, 2);
+        if (rc != 0) return rc;
+        bits |= TY_GDN_RAN_CHUNK2;
+        if (ran) *ran = bits;
+        return 0;
     }
     k_gdn_chunk<GDN_DV_BLK><<<grid, GDN_BLK, smem, (cudaStream_t)stream>>>(
         (const bf16 *)q_raw, (const bf16 *)k_raw, (const bf16 *)v_raw, (const bf16 *)a,
         (const bf16 *)b, A_log, dt_bias, nseg, seg_slot, seg_start, seg_count, (float *)state,
         (bf16 *)out, Hk, Hv, Dk, Dv, C, ndv, Hpk, DKP, aux, utk, utq, inv, nchunks);
     TY_CHECK(cudaGetLastError());
+    bits |= TY_GDN_RAN_CHUNK;
+    if (ran) *ran = bits;
     return 0;
+}
+
+extern "C" int ty_gdn_chunk(const void *q_raw, const void *k_raw, const void *v_raw,
+                             const void *a, const void *b, const float *A_log,
+                             const float *dt_bias, const int *slot, float *state, void *out,
+                             void *workspace, size_t workspace_bytes, int T, int Hk, int Hv,
+                             int Dk, int Dv, int chunk_size, void *stream) {
+    return ty_gdn_chunk_opts(q_raw, k_raw, v_raw, a, b, A_log, dt_bias, slot, state, out,
+                             workspace, workspace_bytes, T, Hk, Hv, Dk, Dv, chunk_size, -1, -1,
+                             nullptr, stream);
 }
 
 // `snap` (optional): receives each segment's state as it was before the call,

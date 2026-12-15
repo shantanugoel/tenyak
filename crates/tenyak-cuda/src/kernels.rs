@@ -49,6 +49,30 @@ extern "C" {
         chunk_size: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_gdn_chunk_opts(
+        q_raw: *const c_void,
+        k_raw: *const c_void,
+        v_raw: *const c_void,
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        slot: *const c_int,
+        state: *mut f32,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        hk: c_int,
+        hv: c_int,
+        dk: c_int,
+        dv: c_int,
+        chunk_size: c_int,
+        inv: c_int,
+        chunk2: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_gdn_recurrent_snap(
         q_raw: *const c_void,
         k_raw: *const c_void,
@@ -532,6 +556,37 @@ pub fn gdn_chunk_workspace_bytes_ex(t: usize, hv: usize, chunk_size: usize) -> u
     unsafe { ty_gdn_chunk_workspace_bytes_ex(t as c_int, hv as c_int, chunk_size as c_int) }
 }
 
+/// The GDN chunk-path options: `None` is the production default (-1 on the C ABI), on
+/// for both fields. `inv = Some(false)` is the in-loop forward substitution (the reference
+/// path); `chunk2 = Some(false)` is the unpipelined chunk kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GdnOpts {
+    pub inv: Option<bool>,
+    pub chunk2: Option<bool>,
+}
+
+/// What a successful `gdn_chunk_with_opts` call actually launched (never a request).
+pub const GDN_RAN_INV: i32 = 1;
+pub const GDN_RAN_CHUNK: i32 = 2;
+pub const GDN_RAN_CHUNK2: i32 = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GdnRan {
+    pub inv: bool,
+    pub chunk: bool,
+    pub chunk2: bool,
+}
+
+impl GdnRan {
+    pub fn from_bits(bits: i32) -> Self {
+        Self {
+            inv: bits & GDN_RAN_INV != 0,
+            chunk: bits & GDN_RAN_CHUNK != 0,
+            chunk2: bits & GDN_RAN_CHUNK2 != 0,
+        }
+    }
+}
+
 pub fn gdn_chunk(
     s: &Stream,
     q_raw: *const c_void,
@@ -560,6 +615,49 @@ pub fn gdn_chunk(
             chunk_size as c_int, s.as_ptr(),
         )
     })
+}
+
+/// [`gdn_chunk`] with explicit selector options and the observed path of a successful call.
+pub fn gdn_chunk_with_opts(
+    s: &Stream,
+    q_raw: *const c_void,
+    k_raw: *const c_void,
+    v_raw: *const c_void,
+    a: *const c_void,
+    b: *const c_void,
+    a_log: *const f32,
+    dt_bias: *const f32,
+    slot: *const i32,
+    state: *mut f32,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+    chunk_size: usize,
+    opts: GdnOpts,
+) -> CudaResult<GdnRan> {
+    let opt = |v: Option<bool>| match v {
+        None => -1,
+        Some(false) => 0,
+        Some(true) => 1,
+    };
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_gdn_chunk_opts(
+            q_raw, k_raw, v_raw, a, b, a_log, dt_bias, slot, state, out, workspace,
+            workspace_bytes, t as c_int, hk as c_int, hv as c_int, dk as c_int, dv as c_int,
+            chunk_size as c_int, opt(opts.inv), opt(opts.chunk2), &mut ran, s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(GdnRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
 }
 
 pub fn gdn_recurrent(
