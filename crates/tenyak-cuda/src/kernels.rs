@@ -400,6 +400,28 @@ extern "C" {
         dbg_experts: *mut c_void,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_moe_experts_ex_opts(
+        x: *const c_void,
+        weights_bf16: *const c_void,
+        indices: *const c_int,
+        gate_up_proj: *const c_void,
+        down_proj: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        t: c_int,
+        e: c_int,
+        k: c_int,
+        h: c_int,
+        i: c_int,
+        sh_out: *const c_void,
+        sh_gate_logit: *const c_void,
+        dbg_experts: *mut c_void,
+        pipe: c_int,
+        pipe_min_t: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     fn ty_moe_decode_fp8(
         x: *const c_void,
         idx: *const c_int,
@@ -1348,6 +1370,125 @@ pub fn moe_route(
 
 pub fn moe_workspace_bytes(t: usize, e: usize, k: usize, h: usize, i: usize) -> usize {
     unsafe { ty_moe_workspace_bytes(t as c_int, e as c_int, k as c_int, h as c_int, i as c_int) }
+}
+
+/// The BF16 routed-expert dispatcher options: `None` is the production default (-1 on the
+/// C ABI).  `pipe = Some(false)` disables the pipelined BM128 kernel; `pipe_min_t` is the
+/// smallest T for it (default 256) and must fit an i32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoeOpts {
+    pub pipe: Option<bool>,
+    pub pipe_min_t: Option<u32>,
+}
+
+/// What a successful BF16 `moe_experts*_with_opts` call actually launched (never a request).
+pub const MOE_RAN_BM16: i32 = 1;
+pub const MOE_RAN_BM64: i32 = 2;
+pub const MOE_RAN_BM128_PIPE: i32 = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoeRan {
+    pub bm16: bool,
+    pub bm64: bool,
+    pub bm128_pipe: bool,
+}
+
+impl MoeRan {
+    pub fn from_bits(bits: i32) -> Self {
+        Self {
+            bm16: bits & MOE_RAN_BM16 != 0,
+            bm64: bits & MOE_RAN_BM64 != 0,
+            bm128_pipe: bits & MOE_RAN_BM128_PIPE != 0,
+        }
+    }
+}
+
+fn moe_opt_args(opts: MoeOpts) -> Result<(c_int, c_int), i32> {
+    let pipe = match opts.pipe {
+        None => -1,
+        Some(false) => 0,
+        Some(true) => 1,
+    };
+    let pipe_min_t = match opts.pipe_min_t {
+        None => -1,
+        Some(v) if v <= i32::MAX as u32 => v as c_int,
+        Some(_) => return Err(-1),
+    };
+    Ok((pipe, pipe_min_t))
+}
+
+/// [`moe_experts`] with explicit BF16 dispatcher options and the observed path.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    weights_bf16: *const c_void,
+    indices: *const c_int,
+    gate_up_proj: *const c_void,
+    down_proj: *const c_void,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    e: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    opts: MoeOpts,
+) -> CudaResult<MoeRan> {
+    let (pipe, pipe_min_t) = moe_opt_args(opts)?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_moe_experts_ex_opts(
+            x, weights_bf16, indices, gate_up_proj, down_proj, out, workspace,
+            workspace_bytes, t as c_int, e as c_int, k as c_int, h as c_int, i as c_int,
+            std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), pipe, pipe_min_t,
+            &mut ran, s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(MoeRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
+}
+
+/// [`moe_experts_shared`] with explicit BF16 dispatcher options and the observed path.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_shared_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    weights_bf16: *const c_void,
+    indices: *const c_int,
+    gate_up_proj: *const c_void,
+    down_proj: *const c_void,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    t: usize,
+    e: usize,
+    k: usize,
+    h: usize,
+    i: usize,
+    sh_out: *const c_void,
+    sh_gate_logit: *const c_void,
+    dbg_experts: *mut c_void,
+    opts: MoeOpts,
+) -> CudaResult<MoeRan> {
+    let (pipe, pipe_min_t) = moe_opt_args(opts)?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_moe_experts_ex_opts(
+            x, weights_bf16, indices, gate_up_proj, down_proj, out, workspace,
+            workspace_bytes, t as c_int, e as c_int, k as c_int, h as c_int, i as c_int,
+            sh_out, sh_gate_logit, dbg_experts, pipe, pipe_min_t, &mut ran, s.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(MoeRan::from_bits(ran))
+    } else {
+        Err(rc)
+    }
 }
 
 /// [`moe_experts`] with the shared expert folded into its last pass:

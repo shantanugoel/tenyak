@@ -2505,8 +2505,9 @@ class Gate:
         # every B=32..128 decode takes, and nothing above reaches it: SETS is
         # 1x/2x/4x (T <= 4 -> the fused moe_decode), stage_fp8's nllcheck runs at
         # --chunk 2048/1024 (T >= 256 -> the pipelined kernel), and moefp8check's
-        # grouped section forces TENYAK_MOE_PIPE_MIN_T=1 (BM = pipe_bm = 128).
-        # So moecheck at T=32 and T=128 is the only thing that executes it.
+        # grouped section forces pipe on at every T (BM = pipe_bm = 128).
+        # So moecheck at T=32 and T=128 is the only gate row that executes the
+        # narrow BM16 tile (its pipe=0 arm) beside the forced pipelined BM128 arm.
         for t in (32, 128):
             check(f"moecheck T={t} (narrow MoE tile)", [f"{T}/moecheck", M, "--t", str(t), "--bench", "1"],
                   r"moecheck: PASS", hold=ANY)

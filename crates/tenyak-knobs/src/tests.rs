@@ -488,9 +488,9 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("expired at 0.10.0"), "{err}");
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
-    // 48 after #107's GDN and attention families removed their local rows; later
-    // #107 family commits and #106 lower it again and must restate this bound
-    assert_eq!(due.len(), 48, "{} rows due", due.len());
+    // 46 after #107's GDN, attention and MoE families removed their local rows;
+    // later #107 family commits and #106 lower it again and must restate this bound
+    assert_eq!(due.len(), 46, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",

@@ -332,6 +332,19 @@ int ty_moe_experts_ex(const void *x, const void *weights_bf16, const int *indice
                       const void *gate_up_proj, const void *down_proj, void *out, void *workspace,
                       size_t workspace_bytes, int T, int E, int K, int H, int I,
                       const void *sh_out, const void *sh_gate_logit, void *dbg_experts, void *stream);
+/* Checked dispatcher behind ty_moe_experts / ty_moe_experts_ex (BF16 routed experts): `pipe` is
+ * 0/1, -1 = production default (on); `pipe_min_t` is >= 0, -1 = default (256).  Invalid options
+ * return -4 before any launch.  `ran` (optional, host stack) receives TY_MOE_RAN_* after a
+ * successful launch only: BM16/BM64 grouped or the BM128 pipelined kernel.  FP8 stays always
+ * pipelined (ty_moe_experts_fp8). */
+#define TY_MOE_RAN_BM16 1
+#define TY_MOE_RAN_BM64 2
+#define TY_MOE_RAN_BM128_PIPE 4
+int ty_moe_experts_ex_opts(const void *x, const void *weights_bf16, const int *indices,
+                           const void *gate_up_proj, const void *down_proj, void *out,
+                           void *workspace, size_t workspace_bytes, int T, int E, int K, int H,
+                           int I, const void *sh_out, const void *sh_gate_logit, void *dbg_experts,
+                           int pipe, int pipe_min_t, int *ran, void *stream);
 int ty_moe_decode_ok(int T, int K, int H, int I, int Is);
 size_t ty_moe_decode_workspace_bytes(int T, int K, int I, int Is);
 int ty_moe_decode(const void *x, const int *idx, const void *wts, const void *Wgu, const void *Wd,

@@ -1134,6 +1134,21 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
                                  size_t workspace_bytes, int T, int E, int K, int H, int I,
                                  const void *sh_out, const void *sh_gate_logit,
                                  void *dbg_experts, void *stream) {
+    return ty_moe_experts_ex_opts(x, weights_bf16, indices, gate_up_proj, down_proj, out,
+                                  workspace, workspace_bytes, T, E, K, H, I, sh_out,
+                                  sh_gate_logit, dbg_experts, -1, -1, nullptr, stream);
+}
+
+extern "C" int ty_moe_experts_ex_opts(const void *x, const void *weights_bf16,
+                                       const int *indices, const void *gate_up_proj,
+                                       const void *down_proj, void *out, void *workspace,
+                                       size_t workspace_bytes, int T, int E, int K, int H,
+                                       int I, const void *sh_out, const void *sh_gate_logit,
+                                       void *dbg_experts, int pipe_opt, int pipe_min_t_opt,
+                                       int *ran, void *stream) {
+    if (ran) *ran = 0;
+    if (pipe_opt != -1 && pipe_opt != 0 && pipe_opt != 1) return -4;
+    if (pipe_min_t_opt < -1) return -4;
     const bf16 *shb = (const bf16 *)sh_out, *glb = (const bf16 *)sh_gate_logit;
     bf16 *dbgb = (bf16 *)dbg_experts;
     if (T <= 0) return 0;
@@ -1150,12 +1165,10 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
     // height decides how many tiles the sorter produces, so it is chosen here,
     // before `max_tiles`.
     // Prefill-sized calls take the pipelined 128-row kernel; it needs H and I
-    // to be multiples of its 64-wide K tile.  TENYAK_MOE_PIPE=0 disables it.
-    // (re-read per call, so a check can A/B both paths in one process)
-    const char *pe = getenv("TENYAK_MOE_PIPE");
-    const int pipe_env = pe ? atoi(pe) : 1;
-    const char *pm = getenv("TENYAK_MOE_PIPE_MIN_T");
-    const int pipe_min_t = pm ? atoi(pm) : 256;
+    // to be multiples of its 64-wide K tile.  The `pipe` option 0 disables it
+    // (per-call options, so a check can A/B both paths in one process).
+    const int pipe_env = pipe_opt == -1 ? 1 : pipe_opt;
+    const int pipe_min_t = pipe_min_t_opt == -1 ? 256 : pipe_min_t_opt;
     const bool pipe = pipe_env && T >= pipe_min_t && (H % TP_BK) == 0 && (I % TP_BK) == 0;
     // `TENYAK_MOE_PIPE_BM` A/Bs the pipelined tile height (issue #29).  At
     // T=16384 each expert holds ~512 routed pairs, so a 128-row tile is 4 full
@@ -1229,12 +1242,14 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
         k_moe_combine<<<cg, 128, 0, st>>>(ybuf, ps, (const bf16 *)weights_bf16, outb, T, K, H,
                                           shb, glb, dbgb);
         TY_CHECK(cudaGetLastError());
+        if (ran) *ran = TY_MOE_RAN_BM128_PIPE;
         return 0;
     }
     // the grouped kernels: per-pair bf16 down outputs, then the same fixed-order
     // combine as the pipelined path (deterministic; no fp32 accumulator)
     bf16 *ybuf = (bf16 *)(ws + w.y);
     const int *ps = (const int *)(ws + w.pair_slot);
+    int bits;
     if (BM == TY_BM_NARROW) {
         k_moe_gemm_gate_up<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
             <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
@@ -1243,6 +1258,7 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
         k_moe_gemm_down<TY_BM_NARROW, TY_BN_NARROW, TY_BK, TY_NTHREADS, 1, 4>
             <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, te, ts, tc, ybuf, H, I);
         TY_CHECK(cudaGetLastError());
+        bits = TY_MOE_RAN_BM16;
     } else {
         k_moe_gemm_gate_up<TY_BM, TY_BN, TY_BK, TY_NTHREADS, 2, 2>
             <<<g1, TY_NTHREADS, 0, st>>>((const bf16 *)x, (const bf16 *)gate_up_proj, te, ts,
@@ -1251,11 +1267,13 @@ extern "C" int ty_moe_experts_ex(const void *x, const void *weights_bf16,
         k_moe_gemm_down<TY_BM, TY_BN, TY_BK, TY_NTHREADS, 2, 2>
             <<<g2, TY_NTHREADS, 0, st>>>(hbuf, (const bf16 *)down_proj, te, ts, tc, ybuf, H, I);
         TY_CHECK(cudaGetLastError());
+        bits = TY_MOE_RAN_BM64;
     }
     dim3 cg((unsigned)T, (unsigned)((H / 8 + 127) / 128));
     k_moe_combine<<<cg, 128, 0, st>>>(ybuf, ps, (const bf16 *)weights_bf16, outb, T, K, H, shb,
                                       glb, dbgb);
     TY_CHECK(cudaGetLastError());
+    if (ran) *ran = bits;
     return 0;
 }
 
