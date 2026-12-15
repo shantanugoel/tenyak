@@ -295,9 +295,11 @@ checks its live buffers against the table it allocated from. A row with
 `alias_of` is a view (`DeviceBuf::borrowed`): it has the view's length and its
 root's backing, and adds nothing to a total. `Device` plus live `Map` is the
 local committed payload; `Pinned` is host staging and `External` is counted
-where it already lives. The numbers `memplan` and the startup check print
-(`Qwen4Plan::head_kv`, `dflash_bytes_with`, the trunk `snap_buf`) are
-compatibility projections over these tables, not a second set of sizes.
+where it already lives. The trunk `snap_buf` is one of these tables' rows; the
+numbers `memplan` and the startup check print for the rest are named compatibility
+projections kept alongside them until #113, not projections of a table --
+`Qwen4Plan::head_kv` is still an arithmetic approximation and `dflash_bytes_with`
+the drafter's file-length estimate.
 
 ### 3.1 Loader
 

@@ -552,7 +552,8 @@ mod tests {
     }
 
     #[test]
-    fn dflash_bytes_formula() {        let dir = std::env::temp_dir().join(format!("tenyak-memplan-dflash-{}", std::process::id()));
+    fn dflash_bytes_formula() {
+        let dir = std::env::temp_dir().join(format!("tenyak-memplan-dflash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // no weights: nothing to count

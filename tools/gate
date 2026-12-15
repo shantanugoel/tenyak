@@ -1750,8 +1750,8 @@ class Gate:
             test("prefix fingerprint goldens",
                  ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_prefix_fingerprint"],
                  min_passed=2),
-            # every owner's live buffers against the buffer table it allocated from; one GPU, so
-            # the tests run one at a time
+            # the Qwen4 core owners' live buffers against the tables they allocated from; one GPU,
+            # so the tests run one at a time
             test("bufspec tables",
                  ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_bufspec",
                   "--", "--nocapture", "--test-threads=1"],
