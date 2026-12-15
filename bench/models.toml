@@ -92,6 +92,8 @@ video = "refdata/mm/video-ref"
 dspark = "refdata/oracle/inkling2/dspark-real"
 vision = "refdata/oracle/inkling2/real-mm-fp32-w4a4"
 imageproc = "refdata/imgproc-work/inkling2"
+forward_fp32 = "refdata/oracle/inkling2/real-fp32-w4a4"
+forward_bf16 = "refdata/oracle/inkling2/real-bf16-w4a4"
 
 [models.qwen_bf16]
 label = "Qwen4 BF16"
@@ -211,5 +213,7 @@ multibench = ["inkling_multi_4x_plain_tps", "inkling_multi_4x_dspark_tps",
 mixed = ["inkling_mixed_itl_p99_ms", "inkling_mixed_itl_mean_ms", "inkling_mixed_ttft_long_ms"]
 mixed_drafter = "dspark"
 mixed_tol_pct = { itl_p99 = 3.0, itl_mean = 3.0, ttft_long = 3.0 }
-quality = ["exact.4x", "exact.1x", "real.structcheck", "kv.fp8.nll", "kv.fp8.kld",
-           "kv.fp8.tail", "kv.fp8.spec", "moed.tail", "moed.kld", "real.gpu_oracles"]
+quality = ["exact.4x", "exact.1x", "real.forward", "real.prefix", "real.fork",
+           "real.vision", "real.logprob", "real.rowinv", "real.detcheck",
+           "real.structcheck", "kv.fp8.nll", "kv.fp8.kld", "kv.fp8.tail",
+           "kv.fp8.spec", "moed.tail", "moed.kld", "real.gpu_oracles"]

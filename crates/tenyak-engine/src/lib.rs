@@ -38,6 +38,11 @@ pub mod workspace;
 
 pub use forward::Engine;
 pub use knobs;
+
+/// Host-side bf16 conversions, for checks that model the prompt hooks' rounding.
+pub mod bf16 {
+    pub use tenyak_cuda::{bf16_to_f32, f32_to_bf16};
+}
 pub use numerics_epoch::NUMERICS_EPOCH;
 pub use runner::{DraftVocabPolicy, GraphStats, Inkling2Runner, ModelRunner, Qwen4Runner, Runtime};
 pub use tenyak_cuda::kernels::KvDtype;

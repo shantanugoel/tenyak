@@ -22,6 +22,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,7 @@ import time
 import tomllib
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REAL_ROOT = os.path.dirname(HERE)
@@ -106,6 +108,16 @@ EXPECTED_ROWS = [
     ("inkling", "plain 1x vs reference"),
     ("inkling", "dspark 1x == plain"),
     ("inkling", "structcheck DSpark"),
+    ("inkling", "forwardcheck Inkling"),
+    ("inkling", "prefixcheck Inkling"),
+    ("inkling", "forkcheck Inkling"),
+    ("inkling", "visioncheck Inkling"),
+    ("inkling", "logprobcheck Inkling"),
+    ("inkling", "rowinv Inkling T=8"),
+    ("inkling", "rowinv Inkling T=16"),
+    ("inkling", "detcheck Inkling T=1"),
+    ("inkling", "detcheck Inkling T=20"),
+    ("inkling", "detcheck Inkling T=400"),
     ("inkling", "fp8 KV: NLL vs bf16 KV"),
     ("inkling", "fp8 KV: KLD vs bf16 KV"),
     ("inkling", "fp8 KV: decoded tail vs bf16 KV"),
@@ -314,6 +326,36 @@ EXPECTED_CALLS = [
     ("structcheck DSpark",
      ["./target/release/structcheck", "models/inkling-2-mini"],
      [], True, None, 3600),
+    ("forwardcheck Inkling",
+     ["./target/release/forwardcheck", "models/inkling-2-mini", "refdata/oracle/inkling2/real-fp32-w4a4", "refdata/oracle/inkling2/real-bf16-w4a4", "<run>/run/forwardcheck-inject-real-inkling"],
+     [], True, None, 3600),
+    ("prefixcheck Inkling",
+     ["./target/release/prefixcheck", "models/inkling-2-mini"],
+     [], True, None, 3600),
+    ("forkcheck Inkling",
+     ["./target/release/forkcheck", "models/inkling-2-mini"],
+     [], True, None, 3600),
+    ("visioncheck Inkling",
+     ["./target/release/visioncheck", "models/inkling-2-mini", "refdata/oracle/inkling2/real-mm-fp32-w4a4", "--neg-control"],
+     [], True, None, 3600),
+    ("logprobcheck Inkling",
+     ["./target/release/logprobcheck", "models/inkling-2-mini", "--golden", "refdata/oracle/inkling2/real-fp32-w4a4", "--ink-floor", "refdata/oracle/inkling2/real-bf16-w4a4"],
+     [], True, None, 3600),
+    ("rowinv Inkling T=8",
+     ["./target/release/rowinv", "models/inkling-2-mini", "--prompt", "<run>/run/ink-swa.ids", "--t", "8", "--control"],
+     [], True, None, 3600),
+    ("rowinv Inkling T=16",
+     ["./target/release/rowinv", "models/inkling-2-mini", "--prompt", "<run>/run/ink-swa.ids", "--t", "16", "--control"],
+     [], True, None, 3600),
+    ("detcheck Inkling T=1",
+     ["./target/release/detcheck", "models/inkling-2-mini", "--t", "1", "--runs", "2", "--control"],
+     [], True, None, 3600),
+    ("detcheck Inkling T=20",
+     ["./target/release/detcheck", "models/inkling-2-mini", "--t", "20", "--runs", "2", "--control"],
+     [], True, None, 3600),
+    ("detcheck Inkling T=400",
+     ["./target/release/detcheck", "models/inkling-2-mini", "--t", "400", "--runs", "2", "--control", "--nocap"],
+     [], True, None, 3600),
     ("nllcheck inkling kv bf16 2048",
      ["./target/release/nllcheck", "models/inkling-2-mini", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--save", "<run>/run/ink-nll-kv-bf16.txt", "--kld-save", "<run>/run/ink-kld-kv-bf16.txt", "--decode", "256"],
      [], True, None, 3600),
@@ -441,8 +483,18 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(mod.TINY_MODELS, ["tools/oracle/tiny-model-stacked", "tools/oracle/tiny-model-mtp",
                                            "tools/oracle/tiny-model"])
         self.assertEqual(mod.TINY_INKLING, "tools/oracle/tiny-inkling2")
+        self.assertEqual(c["oracles"]["inkling"]["forward_fp32"], "refdata/oracle/inkling2/real-fp32-w4a4")
+        self.assertEqual(c["oracles"]["inkling"]["forward_bf16"], "refdata/oracle/inkling2/real-bf16-w4a4")
+        self.assertEqual(mod.OI["forward_fp32"], "refdata/oracle/inkling2/real-fp32-w4a4")
+        self.assertEqual(mod.OI["forward_bf16"], "refdata/oracle/inkling2/real-bf16-w4a4")
+        for p in ("refdata/oracle/inkling2/real-fp32-w4a4/forward.safetensors",
+                  "refdata/oracle/inkling2/real-bf16-w4a4/manifest.json",
+                  "refdata/prompts/longdoc.ids", "refdata/prompts/prompt-16k.txt"):
+            self.assertIn(p, mod.NEEDS["inkling"])
+            if p.startswith("refdata/oracle/"):
+                self.assertEqual(mod.FILE_TEST["inkling"][p], "forwardcheck Inkling")
         # the preflight's fixtures and the builders' item counts are unchanged
-        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 11, 4, 11, 11, 7, 10, 14, 10])
+        self.assertEqual([len(mod.NEEDS[s]) for s in mod.STAGES], [30, 11, 4, 11, 11, 7, 10, 22, 10])
         self.assertEqual(sorted(mod.NEEDS["perf"]), sorted([
             "models/qwen4-35b-a3b", "tools/coldcache", "models/dflash2", "refdata/prompts/essay.txt",
             "bench/prompts/agent-edit-rs.ids", "bench/prompts/agent-write.ids", "bench/prompts/agent-fresh.ids",
@@ -1271,6 +1323,10 @@ class GateModelsTest(unittest.TestCase):
         the argv / env / holder / timeout they ask for."""
         ref = os.path.join(self.base, "ref")
         os.makedirs(ref, exist_ok=True)
+        # `inkling_correct` reads the prompt ids from ROOT; the replay's ROOT is a temp dir
+        prompt = self.raw()["fixtures"]["prompt_16k"]
+        os.makedirs(os.path.dirname(os.path.join(self.base, prompt)), exist_ok=True)
+        shutil.copy2(os.path.join(REAL_ROOT, prompt), os.path.join(self.base, prompt))
         mod.GATE_REF = ref
         stages = ["correct", "exact", "fp8", "inkling", "perf"]
         args = types.SimpleNamespace(stages=stages, update_baseline=False, merge_baseline=False,
@@ -2133,6 +2189,284 @@ class GateModelsTest(unittest.TestCase):
         g.run = lambda name, cmd, **kw: (0, "")
         rows[0][2]()
         self.assertFalse(g.checks[-1][2])
+
+    # ---- #96: the real Inkling checkpoint's correctness rows -------------
+    FWD = (
+        "negative control                         ok (rejected) (corrupted v0.moe_out 1.807e1 vs 1.095e0; logits 8.807e0 vs 1.118e1)\n"
+        "greedy next token                        ok (engine 200001 vs oracle 200001, top-1/top-2 margin 16.8150)\n"
+        "\n436 checks, all passed\n"
+    )
+    PREFIX_OK = (
+        "NEGATIVE CONTROL SkipRestore: 2 of 2 snapshot resumes differ from their cold reference (ok)\n"
+        "NEGATIVE CONTROL SkipRecurrent: 2 of 2 snapshot resumes differ from their cold reference (ok)\n"
+        "NEGATIVE CONTROL WrongSnapshot: 2 of 2 snapshot resumes differ from their cold reference (ok)\n"
+        "NEGATIVE CONTROL SkipKvRows: copied state differs in [\"trunk kv\", \"running\"], logits rows differ too (ok)\n"
+        "image A: common prefix 600 of 816, resumed at 600 (first placeholder at 600), bit-identical to the cold run\n"
+        "NEGATIVE CONTROL SkipRecurrent (reply): B differs from its cold reference: yes (ok)\n"
+        "NEGATIVE CONTROL WrongSnapshot (reply): B differs from its cold reference: yes (ok)\n"
+        "pool pressure: tiny model only (host-side policy)\n"
+        "NEGATIVE CONTROL SkipStoreState (store): logits rows differ; state at the end differs in [\"trunk kv\", \"running\"] (ok)\n"
+        "NEGATIVE CONTROL SkipKvRows (store): logits rows differ; state at the end differs in [\"trunk kv\", \"running\"] (ok)\n"
+        "disk tier (two-tier): 8 disk hits (8/8 bit-identical rows+state), 3 L1 evictions, 12 disk writes, mincore 0/1182634 pages cached\n"
+        "disk tier (0-RAM + restart): saved 1 entries, recovered 1, restored 723 tokens (from_disk=true), bit-identical=true, mincore 0 pages\n"
+        "DSpark: 5 of 5 requests (after hits) identical to plain decoding (86 speculative steps, 27 drafts accepted)\n"
+        "DSpark sampled: 5 of 5 requests (after hits) identical to plain decoding (97 speculative steps, 15 drafts accepted)\n"
+        "8 hits checked against cold references\n"
+        "prefixcheck: PASS\n"
+    )
+    FORK_OK = (
+        "DSpark: n=4 token-identical to plain, n=6 on 4 slots token-identical to plain (12 + 12 speculative steps)\n"
+        "NEGATIVE CONTROL fork without the running state: 3 of 3 copies differ from their references, state differs in [\"running\"] (ok)\n"
+        "NEGATIVE CONTROL waiting choice started without the saved state: 2 of 2 differ, the others unchanged: true (ok)\n"
+        "forkcheck: PASS\n"
+    )
+    VISION_OK = (
+        "inkling2 vision tower: 2 blocks, hidden 128, heads 4, patch 20, merge 2, grid [1, 4, 4] -> 16 tokens\n"
+        "encode complete in 12.3 ms\n"
+        "vision_out vs oracle: cos=1.000000, rel_l2=0.000000, max_abs_diff=0.000000\n"
+        "NEGATIVE CONTROL (SiLU instead of GELU): cos=0.950000, rel_l2=0.200000, max_abs_diff=0.100000 -> CAUGHT (ok)\n"
+        "visioncheck (inkling2): PASS\n"
+    )
+    LOGPROB_OK = (
+        "ok   forward: golden and floor input_ids: 32 tokens, identical: true (floor 32 tokens)\n"
+        "ok   forward: logits shape and finiteness: 32 x 200058: shapes true true, finite true\n"
+        "ok   forward: logits_of_rows equals the forward's own logits rows, bit for bit: 31 rows in 64-row calls (0 bits differ)\n"
+        "ok   forward: prompt logprobs, one per position but the first: 31 entries for 32 tokens\n"
+        "ok   forward: logprob, rank and top-5 of every position equal an f64 log-softmax of the engine's own row: max |Δ| 1.23e-7 (bound 1e-5), ranks true, top-5 ids true\n"
+        "ok   forward: CONTROL: the same comparison one row off fails: max |Δ| 1.234\n"
+        "ok   forward: vs HF log_softmax: |Δ logprob| <= 2 max|Δ logit| of its row at every position: max |Δ logit| 0.500\n"
+        "ok   forward: vs HF log_softmax: within twice forwardcheck's logit drift bound: max |Δ logprob| 0.0123, mean 0.0045 over 31 positions, top-1 agrees 31/31 [bound 1.000 = 2 x (1.5 x floor 0.200 + 0.02 x max|logit| 20.00); strict 2% of max|logit|: over]\n"
+        "ok   prefix cache: after a request it extends, a prompt-logprobs request is admitted as a miss: cached 0 of 228 (cache hits so far 0)\n"
+        "ok   prefix cache: its prompt and sampled logprobs and tokens are bit-identical to a fresh cache's: 227 prompt positions, 3 tokens\n"
+        "ok   max_tokens 0: the prompt's logprobs and no token: 0 tokens, prompt logprobs equal true\n"
+        "ok   CONTROL: allowed to take the hit, it resumes and the reused rows have no logprobs: cached 24, 13 positions without logprobs\n"
+        "ok   plain: one logprobs entry per token, with the alternatives asked for: tokens [96, 32, 32, 32]\n"
+        "ok   plain, greedy: every token is its row's top-1 (rank 1, logprob = top[0]): 96 tokens\n"
+        "ok   plain: logit_bias -100 bans the token: token 220 (\" the\") appears 0 times; +2 on 247 appears 1 times\n"
+        "ok   dspark (default k): tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true]; 88 draft tokens, 27 accepted\n"
+        "ok   CONTROL: processed mode samples the same tokens, and its logprobs (temperature 0.7, bias, penalties) differ: tokens identical true, logprobs differ true\n"
+        "ok   processed mode: a banned token's logprob is -inf: \n"
+        "logprobcheck: PASS\n"
+    )
+    ROWINV_OK = (
+        "logits row 0: 0 of 151936 differ\n"
+        "logits row 1: 0 of 151936 differ\n"
+        "logits row 2: 0 of 151936 differ\n"
+        "logits row 3: 0 of 151936 differ\n"
+        "logits row 4: 0 of 151936 differ\n"
+        "logits row 5: 0 of 151936 differ\n"
+        "logits row 6: 0 of 151936 differ\n"
+        "logits row 7: 0 of 151936 differ\n"
+        "T=8: first differing capture: none\n"
+        "T=8: 42 captures compared\n"
+        "negative control: token 0 changed: logits row 0: 4 of 151936 differ -> detected\n"
+        "rowinv: PASS\n"
+    )
+    DET_OK = (
+        "run 1: logits 0 differ; 0 float captures differ; first: -; first int: -\n"
+        "negative control: token 5 changed: logits 7 differ -> detected\n"
+        "detcheck: DETERMINISTIC\n"
+    )
+    STRUCT_OK = (
+        "ok   plain, json_schema, greedy: output valid, no reasoning and ended by <|content_model_end_sampling|>: 79 tokens\n"
+        "ok   plain, json_schema, sampled (seed 7): output valid, no reasoning and ended by <|content_model_end_sampling|>: 74 tokens\n"
+        "ok   plain, tool_choice required, two tools: output valid, no reasoning and ended by <|content_model_end_sampling|>: 79 tokens\n"
+        "ok   plain, json_object after reasoning: output valid and ended by <|content_model_end_sampling|>: 77 tokens\n"
+        "ok   dspark (default k): every request token-identical to plain decoding under its grammar: identical [true, true, true, true]\n"
+        "ok   dspark (default k): drafts verified, some accepted, some rejected: 88 proposals, 308 draft tokens, 207 accepted\n"
+        "ok   CONTROL: rows of a verify masked from the step's starting state differ from plain decoding: 4 of 4 requests differ (9 drafts accepted)\n"
+        "ok   CONTROL: the same hooks without speculation (one token a step) change nothing: identical true\n"
+        "structcheck: PASS (dspark)\n"
+    )
+
+    def test_inkling_real_patterns(self):
+        """The real Inkling rows (#96): each pattern passes a real log excerpt,
+        every required line is load-bearing, forbids stay on one line, and the
+        source lint finds no `.*` outside the helpers' prefixes."""
+        mod = gate_module()
+        rows = {
+            "forwardcheck": (mod.INK_REAL["forwardcheck"], self.FWD, [
+                "negative control                         ok (rejected) (corrupted v0.moe_out 1.807e1 vs 1.095e0; logits 8.807e0 vs 1.118e1)",
+                "greedy next token                        ok (engine 200001 vs oracle 200001, top-1/top-2 margin 16.8150)",
+                "436 checks, all passed",
+            ]),
+            "prefixcheck": (mod.INK_REAL["prefixcheck"], self.PREFIX_OK, self.PREFIX_OK.strip().splitlines()),
+            "forkcheck": (mod.INK_REAL["forkcheck"], self.FORK_OK, self.FORK_OK.strip().splitlines()),
+            "visioncheck": (mod.INK_REAL["visioncheck"], self.VISION_OK, [
+                "inkling2 vision tower: 2 blocks, hidden 128, heads 4, patch 20, merge 2, grid [1, 4, 4] -> 16 tokens",
+                "vision_out vs oracle: cos=1.000000, rel_l2=0.000000, max_abs_diff=0.000000",
+                "NEGATIVE CONTROL (SiLU instead of GELU): cos=0.950000, rel_l2=0.200000, max_abs_diff=0.100000 -> CAUGHT (ok)",
+                "visioncheck (inkling2): PASS",
+            ]),
+            "logprobcheck": (mod.INK_REAL["logprobcheck"], self.LOGPROB_OK, [
+                "ok   forward: vs HF log_softmax: within twice forwardcheck's logit drift bound: max |Δ logprob| 0.0123, mean 0.0045 over 31 positions, top-1 agrees 31/31 [bound 1.000 = 2 x (1.5 x floor 0.200 + 0.02 x max|logit| 20.00); strict 2% of max|logit|: over]",
+                "ok   forward: logits_of_rows equals the forward's own logits rows, bit for bit: 31 rows in 64-row calls (0 bits differ)",
+                "ok   forward: CONTROL: the same comparison one row off fails: max |Δ| 1.234",
+                "ok   prefix cache: after a request it extends, a prompt-logprobs request is admitted as a miss: cached 0 of 228 (cache hits so far 0)",
+                "ok   CONTROL: allowed to take the hit, it resumes and the reused rows have no logprobs: cached 24, 13 positions without logprobs",
+                "ok   plain: one logprobs entry per token, with the alternatives asked for: tokens [96, 32, 32, 32]",
+                "ok   plain, greedy: every token is its row's top-1 (rank 1, logprob = top[0]): 96 tokens",
+                "ok   plain: logit_bias -100 bans the token: token 220 (\" the\") appears 0 times; +2 on 247 appears 1 times",
+                "ok   dspark (default k): tokens and logprobs bit-identical to plain decoding: identical [true, true, true, true]; 88 draft tokens, 27 accepted",
+                "ok   CONTROL: processed mode samples the same tokens, and its logprobs (temperature 0.7, bias, penalties) differ: tokens identical true, logprobs differ true",
+                "ok   processed mode: a banned token's logprob is -inf: ",
+                "logprobcheck: PASS",
+            ]),
+            "rowinv": (mod.INK_REAL["rowinv"](8), self.ROWINV_OK, self.ROWINV_OK.strip().splitlines()),
+            "detcheck": (mod.INK_REAL["detcheck"], self.DET_OK, self.DET_OK.strip().splitlines()),
+            "structcheck": (mod.INK_REAL["structcheck"], self.STRUCT_OK, self.STRUCT_OK.strip().splitlines()),
+        }
+        for name, (pat, out, required) in rows.items():
+            with self.subTest(row=name):
+                self.assertIsNotNone(re.search(pat, out, re.M), f"{name}: good excerpt did not match")
+                for line in required:
+                    missing = "\n".join(l for l in out.splitlines() if l != line)
+                    self.assertIsNone(re.search(pat, missing, re.M), f"{name}: passed without {line!r}")
+
+        self.assertTrue(re.findall(mod.INK_REAL_DETAIL["logprobcheck"], self.LOGPROB_OK, re.M),
+                        "the logprobcheck detail regex must match the real ok line")
+        # zero drafts / --runs 1 / skip / FAIL beside PASS
+        self.assertIsNone(re.search(mod.INK_REAL["logprobcheck"],
+                                    self.LOGPROB_OK.replace("88 draft tokens, 27 accepted", "0 draft tokens, 0 accepted"), re.M))
+        self.assertIsNone(re.search(mod.INK_REAL["detcheck"],
+                                    self.DET_OK.replace("run 1: logits 0 differ; 0 float captures differ; first: -; first int: -\n", ""), re.M))
+        self.assertIsNone(re.search(mod.INK_REAL["forwardcheck"],
+                                    self.FWD.replace("436 checks, all passed", "435 checks (early stop, logits not compared)"), re.M))
+        self.assertIsNone(re.search(mod.INK_REAL["logprobcheck"],
+                                    "\n".join(l for l in self.LOGPROB_OK.splitlines()
+                                              if "dspark (default k)" not in l and "plain:" not in l
+                                              and "plain, greedy" not in l and "CONTROL: processed" not in l
+                                              and "processed mode:" not in l), re.M))
+        self.assertIsNone(re.search(mod.INK_REAL["forwardcheck"],
+                                    self.FWD.replace("436 checks, all passed",
+                                                     "v0.attn_out                              FAIL (1 of 256 entries differ)\n436 checks, all passed"), re.M))
+        self.assertIsNone(re.search(mod.INK_REAL["logprobcheck"], self.LOGPROB_OK + "FAIL something\n", re.M))
+        # a control line with a nonzero differ still passes detcheck
+        self.assertIsNotNone(re.search(mod.INK_REAL["detcheck"],
+                                       self.DET_OK.replace("logits 7 differ", "logits 7 differ; logits row 3: 3 of 151936 differ"), re.M))
+
+        # detcheck forbids are scoped to run lines
+        self.assertIsNone(re.search(mod.INK_REAL["detcheck"],
+                                    self.DET_OK.replace("run 1: logits 0 differ; 0 float captures differ; first: -; first int: -",
+                                                        "run 1: logits 3 differ; 0 float captures differ; first: -; first int: -"), re.M))
+        self.assertIsNotNone(re.search(mod.INK_REAL["detcheck"], self.DET_OK + "unrelated first: x\n", re.M))
+        self.assertIsNotNone(re.search(mod.INK_REAL["detcheck"], self.DET_OK + "first int: -\n", re.M))
+
+        # rowinv exact-T rows
+        good = self.ROWINV_OK
+        self.assertIsNone(re.search(mod.INK_REAL["rowinv"](8),
+                                    "\n".join(l for l in good.splitlines() if l != "logits row 7: 0 of 151936 differ"), re.M))
+        self.assertIsNone(re.search(mod.INK_REAL["rowinv"](8),
+                                    good.replace("logits row 7: 0 of 151936 differ",
+                                                 "logits row 7: 0 of 151936 differ\nlogits row 8: 0 of 151936 differ"), re.M))
+        self.assertIsNone(re.search(mod.INK_REAL["rowinv"](8),
+                                    good.replace("logits row 3: 0 of 151936 differ",
+                                                 "logits row 3: 3 of 151936 differ"), re.M))
+        self.assertIsNone(re.search(mod.INK_REAL["rowinv"](8),
+                                    good.replace("logits row 3: 0 of 151936 differ",
+                                                 "logits row 3: 0 of 0 differ"), re.M))
+
+        # prefixcheck cross-line failure: a failed control followed by an (ok) line
+        bad = self.PREFIX_OK.replace(
+            "NEGATIVE CONTROL SkipRestore: 2 of 2 snapshot resumes differ from their cold reference (ok)",
+            "NEGATIVE CONTROL SkipRestore: FAILED\nNEGATIVE CONTROL SkipKvRows: copied state differs in [\"trunk kv\"] (ok)")
+        self.assertIsNone(re.search(mod.INK_REAL["prefixcheck"], bad, re.M))
+
+        # nonzero rc fails the row even when the output matches
+        g = self._gate(mod, stages=("inkling",))
+        g.run = lambda name, cmd, env=None, real=False, timeout=3600, cwd=mod.ROOT, hold="default": (1, self.FWD)
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.expect("inkling", "forwardcheck Inkling", ["x"], mod.INK_REAL["forwardcheck"], real=True, hold=None)
+        self.assertFalse(g.checks[-1][2])
+
+        # the lint: no `.*` outside the helpers' own lookahead prefixes
+        for table in ("INK_REAL", "INK_REQUIRE"):
+            for key, val in getattr(mod, table).items():
+                pat = val(8) if callable(val) else val
+                stripped = pat.replace("(?=.*^", "").replace("(?!.*^", "")
+                self.assertNotIn(".*", stripped, f"{table}[{key!r}] contains `.*`")
+
+    def test_inkling_real_matrix(self):
+        """The #96 matrix families: all evidence passes, one missing leaves the
+        cell not run, one failed fails it; T is required and not duplicated."""
+        rows = {r["id"]: r for r in gm.matrix_rows(self.catalog())}
+        families = ["real.forward", "real.prefix", "real.fork", "real.vision", "real.logprob",
+                    "real.rowinv", "real.detcheck", "real.structcheck"]
+        for rid in families:
+            with self.subTest(row=rid):
+                ev = rows[rid]["cells"]["inkling"]["evidence"]
+                self.assertTrue(ev, rid)
+                names = [e[2] for e in ev if e[0] == "check"]
+                self.assertTrue(names, rid)
+                passed = [("inkling", n, True, "ok") for n in names]
+                cells, _ = self.cells(passed)
+                self.assertEqual(cells[rid]["cells"]["inkling"], gm.PASS, rid)
+                cells, _ = self.cells(passed[1:])
+                self.assertEqual(cells[rid]["cells"]["inkling"], gm.NOT_RUN, rid)
+                failed = [("inkling", names[0], False, "rc=1: FAIL")] + passed[1:]
+                cells, _ = self.cells(failed)
+                self.assertEqual(cells[rid]["cells"]["inkling"], gm.FAIL, rid)
+        # a missing or duplicated T is not a pass
+        rowinv = [("inkling", n, True, "ok") for n in ("rowinv Inkling T=8", "rowinv Inkling T=16")]
+        cells, _ = self.cells(rowinv[:1])
+        self.assertEqual(cells["real.rowinv"]["cells"]["inkling"], gm.NOT_RUN)
+        cells, _ = self.cells(rowinv[:1] * 2)
+        self.assertEqual(cells["real.rowinv"]["cells"]["inkling"], gm.NOT_RUN)
+        cells, _ = self.cells(rowinv)
+        self.assertEqual(cells["real.rowinv"]["cells"]["inkling"], gm.PASS)
+        det = [("inkling", f"detcheck Inkling T={t}", True, "ok") for t in (1, 20, 400)]
+        cells, _ = self.cells(det[:2])
+        self.assertEqual(cells["real.detcheck"]["cells"]["inkling"], gm.NOT_RUN)
+        cells, _ = self.cells([det[0], det[0], det[2]])
+        self.assertEqual(cells["real.detcheck"]["cells"]["inkling"], gm.NOT_RUN)
+        cells, _ = self.cells(det)
+        self.assertEqual(cells["real.detcheck"]["cells"]["inkling"], gm.PASS)
+        # Inkling's quality list now names these rows
+        q = self.catalog()["presets"]["inkling"]["quality"]
+        for rid in families:
+            self.assertIn(rid, q)
+
+    def test_inkling_stage_preflight(self):
+        """An absent Inkling checkpoint skips the stage in a default run; an
+        explicit `inkling` without it fails the preflight."""
+        mod = gate_module()
+        root = os.path.join(self.base, "preflight-root")
+        os.makedirs(os.path.join(root, "tools"), exist_ok=True)
+        os.makedirs(os.path.join(root, "tmp"), exist_ok=True)
+        shutil.copy2(os.path.join(REAL_ROOT, mod.KNOB_POLICY), os.path.join(root, mod.KNOB_POLICY))
+        args = types.SimpleNamespace(stages=[], update_baseline=False, merge_baseline=False,
+                                     allow_drift=False, base=None, no_build=True, lanes=1, metrics=None,
+                                     baseline_file=None, allow_env=False)
+
+        def make(mod):
+            old = mod.ROOT
+            mod.ROOT = root
+            self.addCleanup(setattr, mod, "ROOT", old)
+            return mod.Gate(args)
+
+        with mock.patch.object(mod, "STAGES", ["unit", "inkling"]), \
+             mock.patch.object(mod, "OPTIONAL", {"inkling": "models/inkling-2-mini"}), \
+             mock.patch.object(mod, "CPU_ONLY_STAGES", {"unit"}), \
+             mock.patch.object(mod, "NEEDS", {"unit": [], "inkling": ["models/inkling-2-mini"]}), \
+             mock.patch.object(mod, "FILE_TEST", {"unit": {}, "inkling": {}}):
+            g = make(mod)
+            g.stage_unit = lambda: None
+            g.finish = lambda *a: 0
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = g.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("gate: skipping inkling", out.getvalue())
+            self.assertEqual(g.stages, ["unit"])
+            # explicit `inkling` needs its checkpoint (and oracle dirs): the missing preflight refuses
+            args.stages = ["inkling"]
+            g2 = make(mod)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as x:
+                g2.main()
+            self.assertEqual(x.exception.code, 2)
+            self.assertIn("missing reference data", out.getvalue())
+            self.assertIn("models/inkling-2-mini", out.getvalue())
 
 
 if __name__ == "__main__":

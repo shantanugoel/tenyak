@@ -264,8 +264,11 @@ The report ends with the time of every step.
 | `correct` | real checkpoint: `forwardcheck`, `mtpcheck`, `graphcheck`, `servecheck`, `schedcheck --spec-only`, `structcheck`, `logprobcheck`, `prefixcheck`, `forkcheck`, `visioncheck`, `visionfwd`, `mmcheck` (+ `--spec`) against HF; MTP and DFlash2 everywhere speculation applies; `nllcheck` and 2-stream `multibench` per KV format; `qsa select exact` (`rowinv` over a 16.6k prefix with `TENYAK_CHECK=qsa-exactcheck=…`: tile-max and multi-block selects against the legacy kernel, bit for bit) |
 | `exact` | `multibench` at 4, 2, 1 streams: MTP and DFlash2 output == plain output == the saved reference |
 | `fp8` | FP8 checkpoint when present: `storecheck`, `nllcheck` against BF16 next to BF16's chunk-size noise floor, `multibench` exactness |
-| `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*`; `structcheck` (grammar-constrained output, DSpark == plain), and the real-checkpoint GPU tests (`cargo test -p tenyak-engine --test gpu_inkling2_real`: DSpark and the vision tower against their oracles) |
+| `inkling` | Inkling-2-Mini when present: `multibench` at 4 and 1 streams, DSpark == plain == `bench/ref/inkling_multi-*`; the real-checkpoint correctness rows (`forwardcheck` against the fp32/bf16 oracles, `prefixcheck`, `forkcheck`, `visioncheck`, `logprobcheck`, `rowinv` T=8/16 across the SWA window, `detcheck` T=1/20/400 with `--runs 2`, `structcheck`); and the real-checkpoint GPU tests (`cargo test -p tenyak-engine --test gpu_inkling2_real`: DSpark and the vision tower against their oracles) |
 | `perf` | prefill, decode, multibench, cold and warm boot per checkpoint, and the mixed-load latency row (three decoding agents beside a 64k uncached prompt: overlap ITL p99 / mean and the long prompt's TTFT, #105), against `bench/baseline.json` |
+
+Real `prefixcheck --faults` stays off the gate (tiny Inkling gates all seven fault sections),
+and `logprobcheck`'s normal row covers its speculation helper (`--spec-only`).
 
 A test that cannot find its fixture fails; GPU tests live in `crates/*/tests/gpu_*.rs`,
 never in `--lib`, so `cargo test --lib` (and `tools/gate unit`) needs no GPU. The two

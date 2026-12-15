@@ -109,10 +109,14 @@ Stages
            tokenized with Inkling's own tokenizer (tenyak_engine::benchprompt);
            --kv-cache-dtype fp8 (issue #62): NLL, KLD and the decoded tail against
            bf16 KV next to bf16's own chunk-size floor (essay), and DSpark == plain
-           under fp8 KV; structcheck (grammar-constrained requests under DSpark ==
-           plain; a thinking-off request comes back with no reasoning, issue #97),
-           and the real-checkpoint GPU tests (cargo test --test gpu_inkling2_real:
-           DSpark and the vision tower against their oracles)
+           under fp8 KV; the real-checkpoint correctness rows (issue #96):
+           forwardcheck against the fp32/bf16 oracles, prefixcheck, forkcheck,
+           visioncheck, logprobcheck, rowinv T=8 and 16 across the SWA window,
+           detcheck T=1, 20 and 400 with --runs 2, and structcheck (grammar-
+           constrained requests under DSpark == plain; a thinking-off request comes
+           back with no reasoning, issue #97), and the real-checkpoint GPU tests
+           (cargo test --test gpu_inkling2_real: DSpark and the vision tower against
+           their oracles)
            A metric outside its tolerance is re-measured A/B against the base
            build (--base, default: the commit the baseline was recorded at),
            alternating runs, before it is called a regression.
@@ -809,7 +813,7 @@ def _project(c):
     for k in ("dspark", "fp32", "bf16"):
         need(k in ti["goldens"], f"tiny.inkling.goldens.{k}", "the gate's tiny recipes need it")
     oq = entry("oracles", "qwen", ("forward", "mtp", "vision", "vision_fp32", "image", "video"))
-    oi = entry("oracles", "inkling", ("dspark", "vision", "imageproc"))
+    oi = entry("oracles", "inkling", ("dspark", "vision", "imageproc", "forward_fp32", "forward_bf16"))
 
     def sets_of(mid):
         return {s: list(c["prompt_sets"][s]) for s in models[mid]["sets"]}
@@ -1030,6 +1034,97 @@ INK_DETAIL = {"forwardcheck": r"^(\d+ checks, all passed)$", "schedcheck": r"^(s
               "graphcheck": r"^(graph counters: .*)$", "rowinv": r"^(T=\d+: \d+ captures compared)$",
               "detcheck": r"^(run \d+: logits 0 differ.*)$"}
 
+
+def _line(p):
+    """One line's regex: DOTALL never reaches inside it."""
+    return f"(?-s:{p.lstrip('^')})"
+
+
+def need_lines_no(*ls, end, forbid=()):
+    """Like need_lines, plus lines that must not appear; every clause stays inside one line."""
+    return (r"(?s)\A" + "".join(f"(?=.*^{_line(l)})" for l in ls) + f"(?=.*^{_line(end)})"
+            + "".join(f"(?!.*^{_line(f)})" for f in forbid))
+
+
+def rowinv_rows(t):
+    """Exactly rows 0..t-1, each 0 of >0 differ; no row t and no nonzero row."""
+    return ("".join(f"(?=.*^{_line(rf'logits row {i}: 0 of [1-9]\d* differ$')})" for i in range(t))
+            + f"(?!.*^{_line(rf'logits row {t}:')})"
+            + f"(?!.*^{_line(r'logits row \d+: [1-9]')})")
+
+
+# The real Inkling checkpoint's correctness rows (issue #96).  Every pattern is
+# one pass from \A, every clause stays on one line (only L, never .*), and none
+# of them can pass without the section's own proof lines.
+INK_REAL = {
+    "forwardcheck": need_lines_no(
+        rf"negative control +ok \(rejected\){L}$",
+        rf"^greedy next token +ok\b{L}$",
+        end=r"^436 checks, all passed$",
+        forbid=(rf"^(?!negative control){L}\bFAIL\b",)),
+    "prefixcheck": need_lines_no(
+        rf"^DSpark: 5 of 5 requests \(after hits\) identical to plain decoding \([1-9]\d* speculative steps",
+        rf"^DSpark sampled: 5 of 5 {L}\([1-9]\d* speculative steps",
+        rf"^image A: {L}bit-identical to the cold run$",
+        rf"^disk tier \(two-tier\): 8 disk hits \(8/8 bit-identical",
+        rf"^disk tier \(0-RAM \+ restart\): {L}bit-identical=true",
+        *[rf"^NEGATIVE CONTROL {c}: {L}\(ok\)$" for c in PREFIX_CONTROLS if c != "lru"],
+        rf"^pool pressure: tiny model only{L}$",
+        r"^8 hits checked against cold references$",
+        end=r"^prefixcheck: PASS$",
+        forbid=(rf"^NEGATIVE CONTROL {L}(FAIL|MISSED)", r"^FAIL")),
+    "forkcheck": INK_REQUIRE["forkcheck"],
+    "visioncheck": need_lines_no(
+        rf"^inkling2 vision tower: {L} -> [1-9]\d* tokens$",
+        r"^vision_out vs oracle: cos=",
+        rf"^NEGATIVE CONTROL \(SiLU instead of GELU\): {L} -> CAUGHT \(ok\)$",
+        end=r"^visioncheck \(inkling2\): PASS$"),
+    "logprobcheck": need_lines_no(
+        rf"^ok   forward: vs HF log_softmax: within twice forwardcheck's logit drift bound: max \|Δ logprob\| {L} over 31 positions",
+        r"^ok   forward: logits_of_rows equals the forward's own logits rows, bit for bit",
+        r"^ok   forward: CONTROL: the same comparison one row off fails",
+        rf"^ok   prefix cache: after a request it extends, a prompt-logprobs request is admitted as a miss: cached 0 of \d+ \(cache hits so far \d+\)$",
+        rf"^ok   CONTROL: allowed to take the hit, it resumes and the reused rows have no logprobs: cached [1-9]\d*, [1-9]\d* positions without logprobs$",
+        r"^ok   plain: one logprobs entry per token, with the alternatives asked for",
+        r"^ok   plain, greedy: every token is its row's top-1",
+        r"^ok   plain: logit_bias -100 bans the token",
+        r"^ok   dspark \(default k\): tokens and logprobs bit-identical to plain decoding: identical \[true, true, true, true\]; [1-9]\d* draft tokens, [1-9]\d* accepted$",
+        r"^ok   CONTROL: processed mode samples the same tokens, and its logprobs \(temperature 0\.7, bias, penalties\) differ",
+        r"^ok   processed mode: a banned token's logprob is -inf",
+        end=r"^logprobcheck: PASS$",
+        forbid=(r"^FAIL",)),
+    "rowinv": lambda t: INK_REQUIRE["rowinv"](t) + rowinv_rows(t),
+    "detcheck": need_lines_no(
+        r"^run 1: logits 0 differ; 0 float captures differ; first: -; first int: -$",
+        rf"^negative control: {L}-> detected$",
+        end=r"^detcheck: DETERMINISTIC$",
+        forbid=(r"^run \d+: logits [1-9]",
+                rf"^run \d+: {L}; [1-9]\d* float captures",
+                rf"^run \d+: {L}; first: (?!-;)",
+                rf"^run \d+: {L}; first int: (?!-$)")),
+    "structcheck": need_lines_no(
+        r"^ok   plain, json_schema, greedy: output valid, no reasoning",
+        r"^ok   plain, json_schema, sampled \(seed 7\): output valid, no reasoning",
+        r"^ok   plain, tool_choice required, two tools: output valid, no reasoning",
+        r"^ok   plain, json_object after reasoning: output valid and ended",
+        r"^ok   dspark \(default k\): every request token-identical",
+        r"^ok   dspark \(default k\): drafts verified, some accepted, some rejected: [1-9]\d* proposals, [1-9]\d* draft tokens, [1-9]\d* accepted$",
+        rf"^ok   CONTROL: rows of a verify {L} differ from plain decoding",
+        rf"^ok   CONTROL: the same hooks without speculation {L} change nothing",
+        end=r"^structcheck: PASS \(dspark\)$",
+        forbid=(r"^FAIL",)),
+}
+INK_REAL_DETAIL = {
+    "forwardcheck": INK_DETAIL["forwardcheck"],
+    "prefixcheck": INK_DETAIL["prefixcheck"],
+    "forkcheck": INK_DETAIL["forkcheck"],
+    "visioncheck": r"^(visioncheck \(inkling2\): PASS)$",
+    "logprobcheck": r"(max \|Δ logprob\| [0-9.]+, mean [0-9.]+ over \d+ positions)",
+    "rowinv": INK_DETAIL["rowinv"],
+    "detcheck": INK_DETAIL["detcheck"],
+    "structcheck": r"^(ok   CONTROL: rows of a verify.*)$",
+}
+
 # ---- required files, and the test that fails without each ------------------
 # `unit` reads the real checkpoints' metadata, tokenizers, prompts and image goldens in
 # `--lib`; the two optional checkpoints' weights and FP8 config have a standalone target each,
@@ -1041,6 +1136,7 @@ INK = INK_MODEL + "/"
 GOLD = _P["GOLD"]
 FIX = _P["FIXTURES"]
 OQ = _P["ORACLES_QWEN"]
+OI = _P["ORACLES_INKLING"]
 TINY_QWEN = _P["TINY_QWEN"]
 TINY_INKLING_TABLE = _P["TINY_INKLING_TABLE"]
 FILE_TEST = {
@@ -1065,9 +1161,12 @@ FILE_TEST = {
         **{f"{GOLD}/{n}.pv.f32": "matches_hf_oracle_goldens_bit_exact"
            for n in ("test_image_png", "synthetic_rgba_103x67", "jpeg_orient6", "jpeg_orient3", "jpeg_640x480")},
     },
-    "inkling": {f"{INK}{p}": "open_with_policy_real_inkling2_mini"
-                for p in ("config.json", "hf_quant_config.json", "model.safetensors.index.json",
-                          "model-00001-of-00001.safetensors", "mtp.safetensors")},
+    "inkling": {**{f"{INK}{p}": "open_with_policy_real_inkling2_mini"
+                    for p in ("config.json", "hf_quant_config.json", "model.safetensors.index.json",
+                              "model-00001-of-00001.safetensors", "mtp.safetensors")},
+                **{f"{d}/{n}": "forwardcheck Inkling"
+                   for d in (OI["forward_fp32"], OI["forward_bf16"])
+                   for n in ("forward.safetensors", "manifest.json")}},
     "fp8": {f"{FP8_MODEL}/config.json": "loads_qwen4_fp8_config"},
 }
 
@@ -1093,7 +1192,8 @@ NEEDS = {
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
     # essay.ids: nllcheck re-tokenizes the .txt beside it for Inkling (the fp8 KV rows)
     "inkling": [INK_MODEL, FIX["essay_ids"], FIX["essay_txt"],
-                _P["ORACLES_INKLING"]["dspark"], _P["ORACLES_INKLING"]["vision"]]
+                OI["dspark"], OI["vision"], OI["forward_fp32"], OI["forward_bf16"],
+                FIX["longdoc_ids"], FIX["prompt_16k"]]
     + sorted({p.removesuffix(".ids") + ".json" for s in INK_SETS.values() for p in s})
     + sorted(FILE_TEST["inkling"]),
 }
@@ -2563,14 +2663,52 @@ class Gate:
                         ["cargo", "test", "--release", "-q", "-p", "tenyak-model", "--test", "inkling2_store",
                          "--", "--nocapture"], min_passed=1, forbid="skipping", env=CPU_ENV)
         self.stage_exact("inkling", INK_MODEL, "inkling_", hold=None)  # no Inkling holder
-        self.expect("inkling", "structcheck DSpark", [f"{T}/structcheck", INK_MODEL], r"structcheck: PASS",
-                    real=True, hold=None, detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
+        self.expect("inkling", "structcheck DSpark", [f"{T}/structcheck", INK_MODEL],
+                    INK_REAL["structcheck"], real=True, hold=None, detail_re=INK_REAL_DETAIL["structcheck"])
+        self.inkling_correct()
         self.inkling_kv_fp8()
         self.inkling_moed()
         # the real-checkpoint GPU tests (they need models/inkling-2-mini and its oracle goldens)
         self.cargo_test("inkling", "inkling GPU tests (real checkpoint)",
                         ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_inkling2_real",
                          "--", "--nocapture"], min_passed=2, forbid="skipping")
+
+    def inkling_correct(self):
+        """The real Inkling checkpoint's correctness rows (issue #96): each row is its
+        own process and its own T where it takes one, serial and outside any quiet
+        window.  The patterns require the section's own proof lines; exit 0 alone
+        never passes."""
+        p = os.path.join(ROOT, FIX["prompt_16k"])
+        with open(p) as f:
+            ids = f.read().split()
+        assert len(ids) == 16384, f"{FIX['prompt_16k']}: expected 16384 ids, got {len(ids)}"
+        swa = os.path.join(self.dir, "ink-swa.ids")
+        tmp = swa + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(" ".join(ids[:1104]) + "\n")
+        os.replace(tmp, swa)
+        I, F, B, V = INK_MODEL, OI["forward_fp32"], OI["forward_bf16"], OI["vision"]
+
+        def row(name, key, cmd, t=None):
+            pattern = INK_REAL[key](t) if callable(INK_REAL[key]) else INK_REAL[key]
+            self.expect("inkling", name, cmd, pattern, real=True, hold=None,
+                        detail_re=INK_REAL_DETAIL[key])
+
+        row("forwardcheck Inkling", "forwardcheck",
+            [f"{T}/forwardcheck", I, F, B, os.path.join(self.dir, "forwardcheck-inject-real-inkling")])
+        row("prefixcheck Inkling", "prefixcheck", [f"{T}/prefixcheck", I])
+        row("forkcheck Inkling", "forkcheck", [f"{T}/forkcheck", I])
+        row("visioncheck Inkling", "visioncheck", [f"{T}/visioncheck", I, V, "--neg-control"])
+        row("logprobcheck Inkling", "logprobcheck",
+            [f"{T}/logprobcheck", I, "--golden", F, "--ink-floor", B])
+        for t in (8, 16):
+            row(f"rowinv Inkling T={t}", "rowinv",
+                [f"{T}/rowinv", I, "--prompt", swa, "--t", str(t), "--control"], t=t)
+        for t in (1, 20, 400):
+            cmd = [f"{T}/detcheck", I, "--t", str(t), "--runs", "2", "--control"]
+            if t == 400:
+                cmd.append("--nocap")
+            row(f"detcheck Inkling T={t}", "detcheck", cmd)
 
     def inkling_kv_fp8(self):
         """--kv-cache-dtype fp8 on Inkling-2-Mini (issue #62): the global-attention KV
