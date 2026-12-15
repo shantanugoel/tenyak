@@ -790,9 +790,15 @@ mod tests {
 
     // ------------------------------------------------------------------ the planner (CPU only: no store, no device)
 
-    /// `plan_ks` follows the K split `TENYAK_SKINNY_BIG_N` sets: with it set these shape tests assert something else.
+    /// The production default K split: KS1 from n = 3072, KS2 from n = 768 (or k < 1024), KS4 otherwise.
     fn default_split() {
-        assert!(std::env::var_os("TENYAK_SKINNY_BIG_N").is_none(), "run these tests with TENYAK_SKINNY_BIG_N unset");
+        assert_eq!(coded::skinny_ks(3072, 2048), 1);
+        assert_eq!(coded::skinny_ks(4096, 2048), 1);
+        assert_eq!(coded::skinny_ks(3071, 2048), 2);
+        assert_eq!(coded::skinny_ks(2048, 4096), 2);
+        assert_eq!(coded::skinny_ks(768, 4096), 2);
+        assert_eq!(coded::skinny_ks(767, 4096), 4);
+        assert_eq!(coded::skinny_ks(512, 128), 2);
     }
 
     fn lab(key: usize) -> CodedLabel {

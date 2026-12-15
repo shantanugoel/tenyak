@@ -133,8 +133,8 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertEqual(sorted(p["dropped"]), ["TENYAK_HOLD"])
         self.assertEqual(sorted(p["secret"]), [SECRET])
         self.assertEqual(p["earliest"]["release"], [0, 10, 0])
-        # 46 at 0.10.0 after #107's GDN, attention and MoE families removed their local rows
-        self.assertEqual(p["earliest"]["count"], 46)
+        # 45 at 0.10.0 after #107's four family commits removed the seven local rows
+        self.assertEqual(p["earliest"]["count"], 45)
         self.assertTrue(p["earliest"]["name"].startswith("TENYAK_"))
         # the file is a projection, not a second inventory
         raw = json.loads(pathlib.Path(REAL_ROOT, "tools", "knob-policy.json").read_text())

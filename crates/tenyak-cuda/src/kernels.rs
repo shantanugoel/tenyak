@@ -22,6 +22,29 @@ extern "C" {
         k: c_int,
         stream: *mut c_void,
     ) -> c_int;
+    fn ty_skinny_gemm_opts(
+        x: *const c_void,
+        w: *const c_void,
+        y: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        big_n: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+    fn ty_skinny_gemm_fp8_opts(
+        x: *const c_void,
+        w: *const c_void,
+        scale: f32,
+        y: *mut c_void,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        big_n: c_int,
+        ran: *mut c_int,
+        stream: *mut c_void,
+    ) -> c_int;
     // ---- row-count knobs (#85), kernels/tenyak_skinny.cu ---------------
     fn ty_row_knob_parse(s: *const c_char, dflt: c_int) -> c_int;
     fn ty_skinny_max_m() -> c_int;
@@ -1546,6 +1569,55 @@ pub fn moe_experts(
     })
 }
 
+/// The skinny GEMM's K-split threshold option: `None` is the production default (-1 on the C
+/// ABI, 3072).  A value must be a positive i32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkinnyOpts {
+    pub big_n: Option<u32>,
+}
+
+impl SkinnyOpts {
+    /// `-1` for the default, the positive value, or `Err(2)` (the C `-2` invalid-option code).
+    pub(crate) fn big_n_code(self) -> Result<c_int, i32> {
+        match self.big_n {
+            None => Ok(-1),
+            Some(v) if (1..=i32::MAX as u32).contains(&v) => Ok(v as c_int),
+            Some(_) => Err(2),
+        }
+    }
+}
+
+/// The observed K split of a skinny call (never a request).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkinnyKs {
+    One,
+    Two,
+    Four,
+}
+
+impl SkinnyKs {
+    pub fn code(self) -> i32 {
+        match self {
+            SkinnyKs::One => 1,
+            SkinnyKs::Two => 2,
+            SkinnyKs::Four => 4,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            1 => Some(SkinnyKs::One),
+            2 => Some(SkinnyKs::Two),
+            4 => Some(SkinnyKs::Four),
+            _ => None,
+        }
+    }
+
+    pub fn from_bits(bits: i32) -> Option<Self> {
+        Self::from_code(bits)
+    }
+}
+
 /// The FP8 twin of [`skinny_gemm`]: E4M3 weights with one fp32 per-tensor
 /// scale (issue #36).  Halves the weight bytes on a bandwidth-bound GEMM.
 pub fn skinny_gemm_fp8(
@@ -1562,6 +1634,61 @@ pub fn skinny_gemm_fp8(
         ty_skinny_gemm_fp8(x, w, scale, y, m as c_int, n as c_int, k as c_int, s.as_ptr())
     };
     if rc == 0 { Ok(()) } else if rc > 0 { Err(-1) } else { Err(-rc) }
+}
+
+/// [`skinny_gemm_fp8`] with an explicit K-split threshold, returning the observed split
+/// (`Ok(None)`: the dispatcher declined the shape and the caller must use another path).
+#[allow(clippy::too_many_arguments)]
+pub fn skinny_gemm_fp8_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    scale: f32,
+    y: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+    opts: SkinnyOpts,
+) -> CudaResult<Option<SkinnyKs>> {
+    let big_n = opts.big_n_code()?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_skinny_gemm_fp8_opts(
+            x, w, scale, y, m as c_int, n as c_int, k as c_int, big_n, &mut ran, s.as_ptr(),
+        )
+    };
+    match rc {
+        0 => Ok(SkinnyKs::from_bits(ran)),
+        1 => Ok(None),
+        neg => Err(-neg),
+    }
+}
+
+/// [`skinny_gemm`] with an explicit K-split threshold, returning the observed split
+/// (`Ok(None)`: the dispatcher declined the shape).
+#[allow(clippy::too_many_arguments)]
+pub fn skinny_gemm_with_opts(
+    s: &Stream,
+    x: *const c_void,
+    w: *const c_void,
+    y: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+    opts: SkinnyOpts,
+) -> CudaResult<Option<SkinnyKs>> {
+    let big_n = opts.big_n_code()?;
+    let mut ran: c_int = 0;
+    let rc = unsafe {
+        ty_skinny_gemm_opts(
+            x, w, y, m as c_int, n as c_int, k as c_int, big_n, &mut ran, s.as_ptr(),
+        )
+    };
+    match rc {
+        0 => Ok(SkinnyKs::from_bits(ran)),
+        1 => Ok(None),
+        neg => Err(-neg),
+    }
 }
 
 /// The bf16 skinny GEMM, the reference the FP8 twin is checked against.

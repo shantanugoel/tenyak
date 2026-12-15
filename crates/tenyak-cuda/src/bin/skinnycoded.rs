@@ -4,7 +4,8 @@
 //! tools/gpu ./target/release/skinnycoded --selftest                  # synthetic, bitwise; exit 1 on any diff
 //! tools/gpu ./target/release/skinnycoded --selftest --small          # reduced list (the sanitizer stage)
 //! tools/gpu ./target/release/skinnycoded --selftest --zero-trailer   # negative control: MUST exit 1
-//! tools/gpu --exclusive ./target/release/skinnycoded --bench --w FILE:N:K[,FILE:N:K...] [--m 1,2,3,4,8,16] [--passes 9]
+//! tools/gpu ./target/release/skinnycoded --selftest --big-n 1024     # a K-split threshold variant
+//! tools/gpu --exclusive ./target/release/skinnycoded --bench --w FILE:N:K[,FILE:N:K...] [--m 1,2,3,4,8,16] [--passes 9] [--big-n N]
 //! ```
 //!
 //! **Selftest.**  For every shape and injection case it packs with the device packer, checks the bytes
@@ -13,8 +14,12 @@
 //! subnormals, escapes in a chunk, raw blocks, `k` tails that leave a block partly padding, a row prefix, and a row view
 //! of the packed matrix (`CodedMat::rows`, `kv_w`'s K / V halves) against the raw kernel on the same rows).
 //! A coded call the dispatcher declines (M above the limit for the K split) must return "raw", never a result.
-//! The K split is taken from `ty_skinny_ks`, so the same list serves `TENYAK_SKINNY_BIG_N` variants; a coded
-//! kernel summing in a different order than the raw kernel would differ in the last bit and fail here.
+//! The K split is taken from `ty_skinny_ks` at the `--big-n N` threshold (default 3072), so the same list
+//! serves threshold variants; a coded kernel summing in a different order than the raw kernel would differ
+//! in the last bit and fail here.  Every selftest call counts raw and served coded launches by their actual
+//! KS and verifies declines; the paired N=1024, K=4096, M=1 probe repacks at thresholds 3072 (KS2) and 1024
+//! (KS1), compares raw vs coded within each split, and checks that a mismatched KS1 pack declines (skipped
+//! under `--zero-trailer`).
 //!
 //! **Bench.**  Real weights (the dumps `tmp/orch/g6-decode-bytes/proto/w/*.bin`, bf16 `[n][k]`).  Raw and
 //! coded+rawtab copies rotate together over >= 768 MiB so no side is served from L2; the stored bytes include
@@ -25,7 +30,7 @@ use std::os::raw::c_void;
 use std::time::Instant;
 
 use tenyak_cuda::coded::{self, CodedMat, CodedPacker, PackItem, PackRule};
-use tenyak_cuda::kernels;
+use tenyak_cuda::kernels::{self, SkinnyKs, SkinnyOpts};
 use tenyak_cuda::{f32_to_bf16, memcpy_async, DeviceBuf, Stream, MEMCPY_DEVICE_TO_DEVICE, MEMCPY_DEVICE_TO_HOST};
 
 struct Rng(u64);
@@ -52,6 +57,62 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 fn bf16(v: f32) -> u16 {
     f32_to_bf16(v)
+}
+
+const USAGE: &str = "usage: skinnycoded --selftest [--small] [--zero-trailer] [--big-n N] | --bench --w FILE:N:K[,...] [--m 1,2,..] [--passes N] [--big-n N]";
+
+/// Parse `--big-n N` once (both modes): a positive i32, never a repeat.
+fn parse_big_n(args: &[String]) -> Result<Option<u32>, String> {
+    let mut found: Option<u32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--big-n" {
+            if found.is_some() {
+                return Err("--big-n given twice".into());
+            }
+            let Some(v) = args.get(i + 1) else {
+                return Err("--big-n needs a positive integer".into());
+            };
+            let n: i32 = v.parse().map_err(|_| "--big-n must be a positive integer".to_string())?;
+            if n <= 0 {
+                return Err("--big-n must be a positive integer".into());
+            }
+            found = Some(n as u32);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(found)
+}
+
+#[derive(Default)]
+struct KsCounts {
+    raw_ks1: usize,
+    raw_ks2: usize,
+    raw_ks4: usize,
+    coded_ks1: usize,
+    coded_ks2: usize,
+    declined: usize,
+    mismatched: usize,
+}
+
+impl KsCounts {
+    fn add_raw(&mut self, ks: SkinnyKs) {
+        match ks {
+            SkinnyKs::One => self.raw_ks1 += 1,
+            SkinnyKs::Two => self.raw_ks2 += 1,
+            SkinnyKs::Four => self.raw_ks4 += 1,
+        }
+    }
+
+    fn add_coded(&mut self, ks: SkinnyKs) {
+        match ks {
+            SkinnyKs::One => self.coded_ks1 += 1,
+            SkinnyKs::Two => self.coded_ks2 += 1,
+            SkinnyKs::Four => self.mismatched += 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -132,14 +193,26 @@ fn d2h<T: Copy + Default>(p: *const c_void, count: usize) -> Vec<T> {
 }
 
 /// Returns (output words compared, words that differ).
-fn selftest_case(s: &Stream, c: &Case, ms: &[usize], zero_trailer: bool, seed: u64) -> Result<(usize, usize), String> {
-    let ks = coded::skinny_ks(c.n, c.k);
-    if ks != 1 && ks != 2 {
-        return Ok((0, 0)); // not a coded shape under this environment
+#[allow(clippy::too_many_arguments)]
+fn selftest_case(
+    s: &Stream,
+    c: &Case,
+    ms: &[usize],
+    zero_trailer: bool,
+    seed: u64,
+    opts: SkinnyOpts,
+    counts: &mut KsCounts,
+) -> Result<(usize, usize), String> {
+    let Some(ks) = coded::skinny_ks_with_opts(c.n, c.k, opts) else {
+        return Ok((0, 0)); // not a coded shape at this threshold
+    };
+    let ks_code = ks.code();
+    if ks_code != 1 && ks_code != 2 {
+        return Ok((0, 0)); // not a coded shape at this threshold
     }
     let w = gen_weights(c, seed);
     let dw = upload(s, &w);
-    let pk = pack(dw.as_ptr(), c.n, c.k, ks, zero_trailer)?;
+    let pk = pack(dw.as_ptr(), c.n, c.k, ks_code, zero_trailer)?;
     let mat: CodedMat = *pk.set.get(pk.key).ok_or_else(|| format!("{}: the packer rejected the matrix", c.name))?;
     let rep = *pk.set.report_of(pk.key).unwrap();
     let mut diffs = 0usize;
@@ -147,8 +220,8 @@ fn selftest_case(s: &Stream, c: &Case, ms: &[usize], zero_trailer: bool, seed: u
 
     // device packer == host reference packer, and the codec round-trips
     if !zero_trailer && c.n * c.k <= 6_000_000 {
-        let (cw, raw, base, st) = coded::reference_pack(&w, c.n, c.k, ks as usize);
-        let nblk = coded::nblk_for(c.k, ks as usize);
+        let (cw, raw, base, st) = coded::reference_pack(&w, c.n, c.k, ks_code as usize);
+        let nblk = coded::nblk_for(c.k, ks_code as usize);
         if base != mat.base || mat.nblk as usize != nblk {
             return Err(format!("{}: base/nblk differ: device {} {}, host {} {}", c.name, mat.base, mat.nblk, base, nblk));
         }
@@ -164,7 +237,7 @@ fn selftest_case(s: &Stream, c: &Case, ms: &[usize], zero_trailer: bool, seed: u
         if dev_raw != raw {
             return Err(format!("{}: device raw table differs from the host packer", c.name));
         }
-        if coded::reference_unpack(&cw, &raw, base, c.n, c.k, ks as usize) != w {
+        if coded::reference_unpack(&cw, &raw, base, c.n, c.k, ks_code as usize) != w {
             return Err(format!("{}: host round trip is not exact", c.name));
         }
     }
@@ -177,28 +250,50 @@ fn selftest_case(s: &Stream, c: &Case, ms: &[usize], zero_trailer: bool, seed: u
     let (y0, y1) = (DeviceBuf::new(ycap).unwrap(), DeviceBuf::new(ycap).unwrap());
     // the whole matrix, a row prefix and a row view; each call is the raw kernel on `raw` against the coded one on `cm`
     let (v0, vn) = c.view;
-    let view = if vn > 0 && coded::skinny_ks(vn, c.k) == ks { Some(mat.rows(v0, vn).ok_or_else(|| format!("{}: no row view {v0}+{vn}", c.name))?) } else { None };
+    let view = if vn > 0 && coded::skinny_ks_with_opts(vn, c.k, opts) == Some(ks) {
+        Some(mat.rows(v0, vn).ok_or_else(|| format!("{}: no row view {v0}+{vn}", c.name))?)
+    } else {
+        None
+    };
     let view_raw = (dw.as_ptr() as *const u8).wrapping_add(v0 * c.k * 2) as *const c_void;
     let mut calls: Vec<(usize, *const c_void, CodedMat)> = vec![(c.n, dw.as_ptr(), mat)];
-    if c.prefix > 0 && coded::skinny_ks(c.prefix, c.k) == ks {
+    if c.prefix > 0 && coded::skinny_ks_with_opts(c.prefix, c.k, opts) == Some(ks) {
         calls.push((c.prefix, dw.as_ptr(), mat));
     }
     if let Some(v) = view {
         calls.push((vn, view_raw, v));
     }
+    let big_w_ok = std::env::var("TENYAK_SKINNY_BIG_W").map(|v| v == "4").unwrap_or(true);
     for &(n_call, raw, cm) in &calls {
+        if coded::skinny_ks_with_opts(n_call, c.k, opts) != Some(ks) {
+            return Err(format!("{}: n={n_call}: its split differs from the packed KS {}", c.name, ks_code));
+        }
         for &m in ms {
             y0.zero().unwrap();
             y1.zero().unwrap();
-            kernels::skinny_gemm(s, dx.as_ptr(), raw, y0.as_ptr(), m, n_call, c.k).map_err(|e| format!("raw gemm: cuda {e}"))?;
-            let served = coded::skinny_gemm_coded(s, dx.as_ptr(), &cm, y1.as_ptr(), m, n_call).map_err(|e| format!("coded gemm: cuda {e}"))?;
-            s.sync().map_err(|e| format!("sync: cuda {e}"))?;
-            let want_served = m <= if ks == 1 { 16 } else { 8 } && std::env::var("TENYAK_SKINNY_BIG_W").map(|v| v == "4").unwrap_or(true);
-            if served != want_served {
-                return Err(format!("{}: M={m} n={n_call}: dispatcher served={served}, expected {want_served}", c.name));
+            let raw_got = kernels::skinny_gemm_with_opts(s, dx.as_ptr(), raw, y0.as_ptr(), m, n_call, c.k, opts)
+                .map_err(|e| format!("raw gemm: cuda {e}"))?;
+            match raw_got {
+                Some(rk) if rk == ks => counts.add_raw(rk),
+                Some(rk) => return Err(format!("{}: M={m} n={n_call}: raw split {:?} != packed {:?}", c.name, rk, ks)),
+                None => return Err(format!("{}: M={m} n={n_call}: the raw dispatcher declined", c.name)),
             }
-            if !served {
-                continue;
+            let served = coded::skinny_gemm_coded_with_opts(s, dx.as_ptr(), &cm, y1.as_ptr(), m, n_call, opts)
+                .map_err(|e| format!("coded gemm: cuda {e}"))?;
+            s.sync().map_err(|e| format!("sync: cuda {e}"))?;
+            let want_served = m <= if ks == SkinnyKs::One { 16 } else { 8 } && big_w_ok;
+            if served.is_some() != want_served {
+                return Err(format!("{}: M={m} n={n_call}: dispatcher served={served:?}, expected {want_served}", c.name));
+            }
+            match served {
+                Some(got) if got == ks => counts.add_coded(got),
+                Some(got) => {
+                    return Err(format!("{}: M={m} n={n_call}: coded split {:?} != packed {:?}", c.name, got, ks));
+                }
+                None => {
+                    counts.declined += 1;
+                    continue;
+                }
             }
             let a: Vec<u16> = d2h(y0.as_ptr(), m * n_call);
             let b: Vec<u16> = d2h(y1.as_ptr(), m * n_call);
@@ -214,12 +309,124 @@ fn selftest_case(s: &Stream, c: &Case, ms: &[usize], zero_trailer: bool, seed: u
     let _ = (&dw, &dx);
     println!(
         "  {:<28} n={:<6} k={:<5} ks={} base={:<3} esc={:<8} esc_blocks={:<7} raw_blocks={:<6} | {} outputs, {} differ",
-        c.name, c.n, c.k, ks, mat.base, rep.escapes, rep.esc_blocks, rep.raw_blocks, total, diffs
+        c.name, c.n, c.k, ks_code, mat.base, rep.escapes, rep.esc_blocks, rep.raw_blocks, total, diffs
     );
     Ok((total, diffs))
 }
 
-fn selftest(small: bool, zero_trailer: bool) -> i32 {
+/// The paired-probe verifier: raw and coded must serve KS2 at the default threshold (3072) and KS1 at
+/// 1024, and the mismatched KS1 pack must be declined under the default threshold.
+fn verify_paired_splits(
+    raw2: Option<SkinnyKs>,
+    coded2: Option<SkinnyKs>,
+    raw1: Option<SkinnyKs>,
+    coded1: Option<SkinnyKs>,
+    declined: Option<SkinnyKs>,
+) -> bool {
+    raw2 == Some(SkinnyKs::Two)
+        && coded2 == Some(SkinnyKs::Two)
+        && raw1 == Some(SkinnyKs::One)
+        && coded1 == Some(SkinnyKs::One)
+        && declined.is_none()
+}
+
+/// The paired N=1024, K=4096, M=1 probe: repacks at thresholds 3072 (KS2) and 1024 (KS1), compares raw vs
+/// coded within each split, and checks that the mismatched KS1 pack declines at the default threshold.
+fn paired_probe(s: &Stream, counts: &mut KsCounts) -> Result<(), String> {
+    let (n, k, m) = (1024usize, 4096usize, 1usize);
+    let mut r = Rng(4242);
+    let w: Vec<u16> = (0..n * k).map(|_| bf16(r.normal() * 0.02)).collect();
+    let dw = upload(s, &w);
+    let mut xr = Rng(99);
+    let x: Vec<u16> = (0..m * k).map(|_| bf16(xr.normal())).collect();
+    let dx = upload(s, &x);
+    let y0 = DeviceBuf::new(m * n * 2).unwrap();
+    let y1 = DeviceBuf::new(m * n * 2).unwrap();
+    let read = |buf: &DeviceBuf| -> Vec<u16> {
+        let mut v = vec![0u16; m * n];
+        buf.copy_to_host(&mut v).unwrap();
+        v
+    };
+    let opts_default = SkinnyOpts::default();
+    let opts_1024 = SkinnyOpts { big_n: Some(1024) };
+
+    // KS2 at the default threshold, repacking for this split
+    let pk2 = pack(dw.as_ptr(), n, k, 2, false).map_err(|e| format!("probe KS2 pack: {e}"))?;
+    let mat2 = *pk2.set.get(pk2.key).ok_or("probe KS2 pack rejected")?;
+    y0.zero().unwrap();
+    y1.zero().unwrap();
+    let raw2 = kernels::skinny_gemm_with_opts(s, dx.as_ptr(), dw.as_ptr(), y0.as_ptr(), m, n, k, opts_default)
+        .map_err(|e| format!("probe KS2 raw: cuda {e}"))?;
+    match raw2 {
+        Some(k) => counts.add_raw(k),
+        None => counts.mismatched += 1,
+    }
+    let coded2 = coded::skinny_gemm_coded_with_opts(s, dx.as_ptr(), &mat2, y1.as_ptr(), m, n, opts_default)
+        .map_err(|e| format!("probe KS2 coded: cuda {e}"))?;
+    match coded2 {
+        Some(k) => counts.add_coded(k),
+        None => counts.declined += 1,
+    }
+    s.sync().unwrap();
+    let (a2, b2) = (read(&y0), read(&y1));
+    let d2 = a2.iter().zip(&b2).filter(|(a, b)| a != b).count();
+    if d2 != 0 {
+        return Err(format!("probe KS2 raw vs coded: {d2} of {} differ", a2.len()));
+    }
+    println!("  paired probe big_n=3072 (default, KS2): raw == coded bit for bit ({} outputs)", a2.len());
+
+    // KS1 at threshold 1024, repacking
+    let pk1 = pack(dw.as_ptr(), n, k, 1, false).map_err(|e| format!("probe KS1 pack: {e}"))?;
+    let mat1 = *pk1.set.get(pk1.key).ok_or("probe KS1 pack rejected")?;
+    y0.zero().unwrap();
+    y1.zero().unwrap();
+    let raw1 = kernels::skinny_gemm_with_opts(s, dx.as_ptr(), dw.as_ptr(), y0.as_ptr(), m, n, k, opts_1024)
+        .map_err(|e| format!("probe KS1 raw: cuda {e}"))?;
+    match raw1 {
+        Some(k) => counts.add_raw(k),
+        None => counts.mismatched += 1,
+    }
+    let coded1 = coded::skinny_gemm_coded_with_opts(s, dx.as_ptr(), &mat1, y1.as_ptr(), m, n, opts_1024)
+        .map_err(|e| format!("probe KS1 coded: cuda {e}"))?;
+    match coded1 {
+        Some(k) => counts.add_coded(k),
+        None => counts.declined += 1,
+    }
+    s.sync().unwrap();
+    let (a1, b1) = (read(&y0), read(&y1));
+    let d1 = a1.iter().zip(&b1).filter(|(a, b)| a != b).count();
+    if d1 != 0 {
+        return Err(format!("probe KS1 raw vs coded: {d1} of {} differ", a1.len()));
+    }
+    println!("  paired probe big_n=1024 (KS1): raw == coded bit for bit ({} outputs)", a1.len());
+
+    // mismatched pack: the KS1 pack must decline at the default threshold, which expects KS2
+    y1.zero().unwrap();
+    let declined = coded::skinny_gemm_coded_with_opts(s, dx.as_ptr(), &mat1, y1.as_ptr(), m, n, opts_default)
+        .map_err(|e| format!("probe mismatch coded: cuda {e}"))?;
+    match declined {
+        Some(k) => counts.add_coded(k),
+        None => counts.declined += 1,
+    }
+    let raw_default = kernels::skinny_gemm_with_opts(s, dx.as_ptr(), dw.as_ptr(), y0.as_ptr(), m, n, k, opts_default)
+        .map_err(|e| format!("probe default raw: cuda {e}"))?;
+    match raw_default {
+        Some(k) => counts.add_raw(k),
+        None => counts.mismatched += 1,
+    }
+    let verifier_ok = verify_paired_splits(raw2, coded2, raw1, coded1, declined)
+        && raw_default == Some(SkinnyKs::Two);
+    if !verifier_ok {
+        return Err(format!(
+            "paired probe verifier failed: raw2={raw2:?} coded2={coded2:?} raw1={raw1:?} coded1={coded1:?} declined={declined:?} raw_default={raw_default:?}"
+        ));
+    }
+    println!("  paired probe mismatched pack: KS1 pack declined under big_n=3072 (raw still KS2)");
+    let _ = (&pk2, &pk1);
+    Ok(())
+}
+
+fn selftest(small: bool, zero_trailer: bool, opts: SkinnyOpts) -> i32 {
     let s = Stream::new().expect("stream");
     let ms_all: Vec<usize> = (1..=16).collect();
     let ms_small = vec![1usize, 2, 3, 8, 9, 16];
@@ -254,16 +461,17 @@ fn selftest(small: bool, zero_trailer: bool) -> i32 {
     };
     let ms = if small { &ms_small } else { &ms_all };
     let (mut total, mut diffs, mut errors) = (0usize, 0usize, 0usize);
+    let mut counts = KsCounts::default();
     let t0 = Instant::now();
     println!(
-        "skinnycoded selftest{}{}: TENYAK_SKINNY_BIG_N={} TENYAK_SKINNY_BIG_W={}",
+        "skinnycoded selftest{}{}: big_n={} TENYAK_SKINNY_BIG_W={}",
         if small { " (small)" } else { "" },
         if zero_trailer { " [negative control: every trailer count zeroed]" } else { "" },
-        std::env::var("TENYAK_SKINNY_BIG_N").unwrap_or_else(|_| "default".into()),
+        opts.big_n.map_or_else(|| "default(3072)".to_string(), |v| v.to_string()),
         std::env::var("TENYAK_SKINNY_BIG_W").unwrap_or_else(|_| "default".into())
     );
     for (i, c) in cases.iter().enumerate() {
-        match selftest_case(&s, c, ms, zero_trailer, 1000 + i as u64) {
+        match selftest_case(&s, c, ms, zero_trailer, 1000 + i as u64, opts, &mut counts) {
             Ok((t, d)) => {
                 total += t;
                 diffs += d;
@@ -274,6 +482,30 @@ fn selftest(small: bool, zero_trailer: bool) -> i32 {
             }
         }
     }
+    let mut verifier_ok = true;
+    if !zero_trailer {
+        if let Err(e) = paired_probe(&s, &mut counts) {
+            eprintln!("  ERROR {e}");
+            errors += 1;
+        }
+        let one = Some(SkinnyKs::One);
+        let two = Some(SkinnyKs::Two);
+        let zero = SkinnyKs::from_bits(0);
+        verifier_ok = verify_paired_splits(two, two, one, one, None)
+            && !verify_paired_splits(two, two, two, two, None)
+            && !verify_paired_splits(one, one, one, one, None)
+            && !verify_paired_splits(zero, zero, zero, zero, None)
+            && !verify_paired_splits(two, two, one, one, Some(SkinnyKs::One));
+        println!(
+            "paired verifier controls: same split twice rejected, zero mask rejected, served mismatch rejected -> {}",
+            if verifier_ok { "ok" } else { "FAILED" }
+        );
+    }
+    println!(
+        "ks tally: raw KS1={} KS2={} KS4={} | coded served KS1={} KS2={} | coded declines={} mismatched={}",
+        counts.raw_ks1, counts.raw_ks2, counts.raw_ks4, counts.coded_ks1, counts.coded_ks2,
+        counts.declined, counts.mismatched
+    );
     println!("{total} outputs compared, {diffs} differ, {errors} errors, {:.1} s", t0.elapsed().as_secs_f64());
     if zero_trailer {
         println!("{}", if diffs > 0 { "negative control: differences found, as it must (exit 1)" } else { "NEGATIVE CONTROL DID NOT FAIL: the check is vacuous" });
@@ -283,7 +515,14 @@ fn selftest(small: bool, zero_trailer: bool) -> i32 {
         println!("FAIL: nothing was compared");
         return 1;
     }
-    if diffs == 0 && errors == 0 {
+    let tally_ok = counts.mismatched == 0
+        && counts.declined > 0
+        && counts.raw_ks1 > 0
+        && counts.raw_ks2 > 0
+        && counts.coded_ks1 > 0
+        && counts.coded_ks2 > 0
+        && verifier_ok;
+    if diffs == 0 && errors == 0 && tally_ok {
         println!("skinnycoded selftest: PASS (coded == raw, bit for bit)");
         0
     } else {
@@ -304,10 +543,10 @@ fn median(v: &mut [f64]) -> f64 {
     }
 }
 
-fn bench(args: &[String]) -> i32 {
+fn bench(args: &[String], opts: SkinnyOpts) -> i32 {
     let specs = arg(args, "--w").unwrap_or_default();
     if specs.is_empty() {
-        eprintln!("usage: skinnycoded --bench --w FILE:N:K[,FILE:N:K...] [--m 1,2,3,4,8,16] [--passes 9] [--inject 0.0]");
+        eprintln!("{USAGE}");
         return 2;
     }
     let ms: Vec<usize> = arg(args, "--m").unwrap_or_else(|| "1,2,3,4,8,16".into()).split(',').map(|v| v.parse().unwrap()).collect();
@@ -322,22 +561,26 @@ fn bench(args: &[String]) -> i32 {
         let bytes = std::fs::read(file).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(bytes.len(), n * k * 2, "{file}: size");
         let w: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-        let ks = coded::skinny_ks(n, k);
-        if ks != 1 && ks != 2 {
-            println!("{file}: n={n} k={k}: K split {ks}, not a coded shape");
+        let Some(ks) = coded::skinny_ks_with_opts(n, k, opts) else {
+            println!("{file}: n={n} k={k}: not a coded shape at this threshold");
+            continue;
+        };
+        let ks_code = ks.code();
+        if ks_code != 1 && ks_code != 2 {
+            println!("{file}: n={n} k={k}: K split {ks_code}, not a coded shape");
             continue;
         }
         let raw_bytes = (n * k * 2) as f64;
         let ncopy = ((768.0 * 1048576.0 / raw_bytes).ceil() as usize).max(2);
         let dw0 = upload(&s, &w);
-        let pk = pack(dw0.as_ptr(), n, k, ks, false).expect("pack");
+        let pk = pack(dw0.as_ptr(), n, k, ks_code, false).expect("pack");
         let mat = *pk.set.get(pk.key).expect("matrix accepted");
         let rep = *pk.set.report_of(pk.key).unwrap();
-        let cw_bytes = n * ks as usize * mat.nblk as usize * coded::BLK;
+        let cw_bytes = n * ks_code as usize * mat.nblk as usize * coded::BLK;
         let raw_tab = (rep.raw_blocks as usize).max(1) * coded::RAW_BLK_BYTES;
         let stored = (cw_bytes + rep.raw_blocks as usize * coded::RAW_BLK_BYTES) as f64;
         println!(
-            "{file} n={n} k={k} KS={ks} base={} escapes={} ({:.4}%) raw_blocks={} stored/raw bytes={:.4} ncopy={ncopy} passes={passes}",
+            "{file} n={n} k={k} KS={ks_code} base={} escapes={} ({:.4}%) raw_blocks={} stored/raw bytes={:.4} ncopy={ncopy} passes={passes}",
             mat.base,
             rep.escapes,
             100.0 * rep.escapes as f64 / (n * k) as f64,
@@ -366,15 +609,21 @@ fn bench(args: &[String]) -> i32 {
         s.sync().unwrap();
         let reps = if n > 100_000 { 16 } else { 100 };
         for &m in &ms {
-            let max_m = if ks == 1 { 16 } else { 8 };
+            let max_m = if ks == SkinnyKs::One { 16 } else { 8 };
             if m > max_m {
-                println!("  M={m:2}: above the coded limit for KS={ks} ({max_m}), served raw");
+                println!("  M={m:2}: above the coded limit for KS={ks_code} ({max_m}), served raw");
                 continue;
             }
             let cm = |i: usize| CodedMat { cw: cws[i % ncopy].0.as_ptr(), rawtab: cws[i % ncopy].1.as_ptr(), ..mat };
             // bitwise check on copy 0
-            kernels::skinny_gemm(&s, dx.as_ptr(), raws[0].as_ptr(), y0.as_ptr(), m, n, k).unwrap();
-            assert!(coded::skinny_gemm_coded(&s, dx.as_ptr(), &cm(0), y1.as_ptr(), m, n).unwrap());
+            assert_eq!(
+                kernels::skinny_gemm_with_opts(&s, dx.as_ptr(), raws[0].as_ptr(), y0.as_ptr(), m, n, k, opts).unwrap(),
+                Some(ks)
+            );
+            assert_eq!(
+                coded::skinny_gemm_coded_with_opts(&s, dx.as_ptr(), &cm(0), y1.as_ptr(), m, n, opts).unwrap(),
+                Some(ks)
+            );
             s.sync().unwrap();
             let a: Vec<u16> = d2h(y0.as_ptr(), m * n);
             let b: Vec<u16> = d2h(y1.as_ptr(), m * n);
@@ -387,9 +636,15 @@ fn bench(args: &[String]) -> i32 {
                 s.begin_capture().unwrap();
                 for i in 0..reps {
                     if which == 0 {
-                        kernels::skinny_gemm(&s, dx.as_ptr(), raws[i % ncopy].as_ptr(), y0.as_ptr(), m, n, k).unwrap();
+                        assert_eq!(
+                            kernels::skinny_gemm_with_opts(&s, dx.as_ptr(), raws[i % ncopy].as_ptr(), y0.as_ptr(), m, n, k, opts).unwrap(),
+                            Some(ks)
+                        );
                     } else {
-                        assert!(coded::skinny_gemm_coded(&s, dx.as_ptr(), &cm(i), y1.as_ptr(), m, n).unwrap());
+                        assert_eq!(
+                            coded::skinny_gemm_coded_with_opts(&s, dx.as_ptr(), &cm(i), y1.as_ptr(), m, n, opts).unwrap(),
+                            Some(ks)
+                        );
                     }
                 }
                 let g = s.end_capture().unwrap();
@@ -429,12 +684,21 @@ fn bench(args: &[String]) -> i32 {
 fn main() {
     knobs::scan();
     let args: Vec<String> = std::env::args().collect();
+    let big_n = match parse_big_n(&args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("skinnycoded: {e}");
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let opts = SkinnyOpts { big_n };
     let code = if args.iter().any(|a| a == "--selftest") {
-        selftest(args.iter().any(|a| a == "--small"), args.iter().any(|a| a == "--zero-trailer"))
+        selftest(args.iter().any(|a| a == "--small"), args.iter().any(|a| a == "--zero-trailer"), opts)
     } else if args.iter().any(|a| a == "--bench") {
-        bench(&args)
+        bench(&args, opts)
     } else {
-        eprintln!("usage: skinnycoded --selftest [--small] [--zero-trailer] | --bench --w FILE:N:K[,...] [--m 1,2,..] [--passes N]");
+        eprintln!("{USAGE}");
         2
     };
     std::process::exit(code);

@@ -369,7 +369,7 @@ static bool msg_gate_decode_eligible(const void *const *gate_ptrs, int G, int T,
     if (((uintptr_t)tmp & 3) != 0) return false;
     if (((uintptr_t)low & 15) != 0) return false;
     // the old chain's down GEMV must be the kernel whose order was copied: the skinny GEMM with
-    // the 4-way K split (TENYAK_SKINNY_MAX_M, TENYAK_SKINNY_BIG_N)
+    // the 4-way K split (TENYAK_SKINNY_MAX_M, the big_n threshold)
     if (ty_skinny_max_m() < 1) return false;
     if (ty_skinny_ks(MG_GATE_RANK, 2 * H) != MG_SPLIT_K) return false;
     if (low_bytes < (size_t)G * MG_GATE_RANK * 2) return false;

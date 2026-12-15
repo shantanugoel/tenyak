@@ -567,14 +567,29 @@ int ty_graph_destroy(void *exec);
 int ty_skinny_gemm_fp8(const void *x, const void *w, float scale, void *y, int m, int n, int k,
                        void *stream);
 int ty_skinny_gemm(const void *x, const void *w, void *y, int m, int n, int k, void *stream);
+/* Checked dispatchers behind the raw skinny GEMMs, the coded GEMM and ty_skinny_ks: `big_n` is
+ * the K-split threshold, -1 = the production default (3072), otherwise a positive integer;
+ * invalid options return -2 before any launch.  `ran` (optional, host stack) receives
+ * TY_SKINNY_RAN_* after a successful launch only (a decline sets no bit). */
+#define TY_SKINNY_RAN_KS1 1
+#define TY_SKINNY_RAN_KS2 2
+#define TY_SKINNY_RAN_KS4 4
+int ty_skinny_gemm_fp8_opts(const void *x, const void *w, float scale, void *y, int m, int n,
+                            int k, int big_n, int *ran, void *stream);
+int ty_skinny_gemm_opts(const void *x, const void *w, void *y, int m, int n, int k, int big_n,
+                        int *ran, void *stream);
 /* Same contract as ty_skinny_gemm with W in the lossless 12-bit coded layout (tenyak_coded_fmt.h);
  * the result is bit-identical to ty_skinny_gemm on the raw weights. `base`: the matrix's exponent
  * window start (0..120); `ks`/`nblk`: the K split and blocks per (row, slice) it was packed with.
  * Returns 1 when the caller must use the raw weights instead (m, k, ks, alignment, env). */
 int ty_skinny_gemm_coded(const void *x, const void *cw, const void *rawtab, int base, int ks,
                          int nblk, void *y, int m, int n, int k, void *stream);
-/* the K split (1, 2 or 4) ty_skinny_gemm uses for an (n, k) GEMM under the current environment */
+int ty_skinny_gemm_coded_opts(const void *x, const void *cw, const void *rawtab, int base, int ks,
+                              int nblk, void *y, int m, int n, int k, int big_n, int *ran,
+                              void *stream);
+/* the K split (1, 2 or 4) ty_skinny_gemm uses for an (n, k) GEMM at the given threshold */
 int ty_skinny_ks(int n, int k);
+int ty_skinny_ks_opts(int n, int k, int big_n);
 /* Strict parse of a row-count knob (TENYAK_SKINNY_MAX_M, TENYAK_MOE_DECODE_MAX_T,
  * TENYAK_HC_SMALL_MAX_T): NULL -> dflt; ASCII digits only, at most INT_MAX -> the value; anything
  * else ("", "abc", "-1", "+16", " 16", "16 ", overflow) -> -1. */
