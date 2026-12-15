@@ -299,7 +299,7 @@ TENYAK_DFLASH=models/dflash2 tools/gpu --exclusive ./target/release/tenyak-serve
 | BF16 | fp8 | 640k (655,360) | 103.9 / 17.7 | **9.19** | **recommended max**; 541k-token prompt, 360 s |
 | BF16 | fp8 | 704k | 106.7 / 15.0 | 6.66 | absolute max, not recommended; 592k-token prompt, 427 s |
 | BF16 | fp8 | 768k | 109.5 / 12.2 | 5.88 | aborted by the watchdog while the weights warmed |
-| BF16 | fp8 | 1M | 117.8 / 3.9 | n/a | refused at start-up, before anything is allocated: it needs 116.7 GiB (+4.0 GiB margin) and `MemAvailable` was 115.7 GiB |
+| BF16 | fp8 | 1M | 117.8 / 3.9 | n/a | refused at start-up, before anything is allocated (historical guard needed 116.7 GiB + 4 GiB, `MemAvailable` was 115.7 GiB; the itemised plan now needs 119.3 GiB peak + 2 GiB allowance = 121.3 GiB) |
 
 Every passing run: four short chats correct, the long answer sensible (a one-sentence summary of the corpus), the
 three streaming slots kept decoding through the long prefill, a short chat correct afterwards, `oom_kill` unchanged.
@@ -310,8 +310,8 @@ against 9.19. A plan headroom of about 17 GiB is what 8 GiB of real `MemAvailabl
 `memplan` columns are the plan's arithmetic, not a measurement: [`README.md`](README.md#verified-maximum-context) says
 what the plan leaves out.
 
-**Re-run with #71's coded hyper-connection weights.** `memplan` keeps the 0.66 GiB slab on all four recommended
-rows — 17.7 / 30.5 / 18.8 / 17.1 GiB of plan headroom, each above the 16.7 GiB plan threshold stated above — while
+**Re-run with #71's coded hyper-connection weights.** Under the old plan projection `memplan` kept the 0.66 GiB slab on all four recommended
+rows — 17.7 / 30.5 / 18.8 / 17.1 GiB of plan headroom, each above the old 16.7 GiB plan line — while
 the engine at runtime holds it to 9 GiB of live `MemAvailable` (the 8 GiB floor plus 1 GiB of `HC_DRIFT`, against a
 largest measured warm → min drop of 0.43 GiB, FP8 bf16 704k). The four rows were re-measured at their maxima with
 the same server flags, but with short warm-up requests instead of the long real-text prompt of the method above
@@ -321,11 +321,18 @@ the 8 GiB floor; on the thinnest (BF16 fp8 640k) the runtime check dropped the h
 keeping the dense copy. The minima are 0.4–1.3 GiB below the table's rows, of which 0.66 GiB is the HC slab on the
 three rows that kept it and the rest is this harness's extra warm-up requests.
 
-`memplan` plans Qwen4 arithmetically and touches no GPU (no allocation, no CUDA context, no `tenyak-hold` import), so it is
-safe next to a server or a holder. `tenyak-serve` (`Engine`) checks the same plan before it allocates anything or starts
-promoting weights, and refuses a configuration that does not fit: the state, the workspaces, the drafter (the MTP head's rows or
-DFlash2), the `--kv-cache-gb` budget (or all slots at `--max-len`, when that is smaller), the weights still to load and the coded
-copy (counted only when it fits) must leave the 4 GiB margin of `MemAvailable`. Details and `TENYAK_SKIP_MEMGUARD=1`:
+`memplan` plans both models arithmetically and touches no GPU (no allocation, no CUDA context, no `tenyak-hold` import),
+so it is safe next to a server or a holder. `tenyak-serve` (`Engine`) checks the same one plan before it allocates anything
+or starts promoting weights and refuses a configuration whose itemised required peak plus the fixed provisional 2 GiB
+`STARTUP_UNMODELED` allowance exceeds `MemAvailable`; the coded copy and prefix RAM are optional and drop on the 8 GiB
+floor (HC 9 GiB live) rather than refusing. The plan counts state, workspaces, drafter (MTP head rows or DFlash2), the
+counted `--kv-cache-gb` budget (or all slots at `--max-len`, whichever is smaller), vision, prefix snapshots and disk ring,
+staging, lazy growth, weights still to load and the selected optional slab/RAM. The tightest recommended preset (FP8,
+bf16 KV, 640k, DFlash2, vision + disk) needs about 113 GiB free to keep dense coding and about 114.6 GiB for HC; the
+`memplan` report prints those three minima and every downgrade line. With MTP instead of DFlash2 at 115 GiB the
+recommended F/bf16 704k, Q/bf16 320k and Q/fp8 640k rows fall from dense to raw; the published DFlash2 maxima keep
+dense + HC. All 18 published hard verdicts at 115 GiB are unchanged; the only hard flips are the unpublished
+prefix-on F/bf16 768k MTP variants (115.10–115.51 GiB minimum). Details and `TENYAK_SKIP_MEMGUARD=1`:
 [Inkling's memory section](inkling-2-mini.md#memory).
 
 ## Serving: prefix cache, store, fork

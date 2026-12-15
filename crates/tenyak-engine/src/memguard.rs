@@ -7,15 +7,110 @@
 //! they are about to allocate arithmetically and check it here first
 //! (issue #55).
 
-/// Bytes kept free beyond the plan: the CUDA context, cuBLASLt workspaces,
-/// allocator rounding and the buffers no plan itemises.  Measured on
-/// Inkling-2-Mini at 4 x 512k (`tenyak-serve` up, vision and DSpark on):
-/// MemAvailable ended 2.2 GiB below what the plan predicts (the vision
-/// tower, the drafter's workspace and repacked weight copies), so 4 GiB.
-pub const MARGIN: u64 = 4 << 30;
+/// The fixed startup allowance above the itemised required peak, provisional
+/// until #114.
+///
+/// Evidence: the #113 policy decision (tmp/plan75/113/advisor-decision.md,
+/// 2026-12-15) and the 18-row comparison in revision1.csv.  512 MiB
+/// undercovers the measured Qwen residual on this no-swap unified-memory box,
+/// while 4 GiB on the full itemised peak rejects the published Inkling
+/// bf16 576k and fp8 1M rows at 115 GiB.  Every production comparison and
+/// display uses this one constant; nothing derives a margin from the old
+/// subtotal, the peak, or an estimated old veto.
+pub const STARTUP_UNMODELED: u64 = 2u64 << 30;
+
+/// The optional-feature floor: MemAvailable kept free with a selected optional
+/// feature (dense coding, the prefix RAM store) resident.
+pub const OPTIONAL_FLOOR: u64 = 8u64 << 30;
+
+/// Live drift kept beyond the optional floor while the hyper-connection (HC)
+/// coded part is resident: HC is held to 9 GiB, not 8.
+pub const HC_DRIFT: u64 = 1u64 << 30;
+
+/// The historical total-based gap for Qwen4 and Inkling-2-Mini: the measured
+/// amount by which the old plan headroom overstated the real minimum
+/// (8.0-8.7 GiB for Qwen4, 9.5-10.1 GiB for Inkling; binary GiB, provisional
+/// until #114).
+pub const QWEN_GAP: u64 = (87u64 << 30) / 10;
+pub const INKLING_GAP: u64 = (101u64 << 30) / 10;
 
 /// The margin for an allocation made after the engine is up.
 pub const LATE_MARGIN: u64 = 512 << 20;
+
+/// The pure margin policy shared by the memory plan, the engine guards, the
+/// coded copy and the prefix store (issue #113).  No environment, procfs or
+/// CUDA reads here: snapshots and flags are passed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarginPolicy {
+    /// Fixed startup allowance above the required peak (provisional until #114).
+    pub startup_unmodeled: u64,
+    /// Immediate-allocation allowance once the engine is up.
+    pub late_margin: u64,
+    /// Optional-feature floor (dense coding, RAM store).
+    pub optional_floor: u64,
+    /// Extra live drift kept for the HC coded part.
+    pub hc_drift: u64,
+}
+
+impl MarginPolicy {
+    /// The one production policy.
+    pub const DEFAULT: Self = Self {
+        startup_unmodeled: STARTUP_UNMODELED,
+        late_margin: LATE_MARGIN,
+        optional_floor: OPTIONAL_FLOOR,
+        hc_drift: HC_DRIFT,
+    };
+
+    pub const fn hc_floor(&self) -> u64 {
+        self.optional_floor.saturating_add(self.hc_drift)
+    }
+
+    /// The minimum initial `MemAvailable` to boot a configuration whose
+    /// required peak is `required_peak`: peak + the fixed startup allowance.
+    pub fn required_min(&self, required_peak: u64) -> u64 {
+        required_peak.saturating_add(self.startup_unmodeled)
+    }
+
+    /// Required boot test: pass at equality, refuse one byte below, or when
+    /// skipped/unknown (existing guard semantics).
+    pub fn required_fits(&self, required_peak: u64, available: Option<u64>, skip: bool) -> bool {
+        if skip {
+            return true;
+        }
+        available.is_none_or(|a| self.required_min(required_peak) <= a)
+    }
+
+    /// Minimum initial `MemAvailable` to keep a candidate whose whole-machine
+    /// peak is `peak` under `floor`, never below the required boundary.
+    pub fn optional_min(&self, peak: u64, floor: u64, required_min: u64) -> u64 {
+        peak.saturating_add(floor).max(required_min)
+    }
+
+    /// Live optional test at `available`: the candidate's whole-machine peak
+    /// plus its floor must fit; pass at equality.  `skip`/unknown pass.
+    pub fn optional_fits(&self, peak: u64, floor: u64, available: Option<u64>, skip: bool) -> bool {
+        if skip {
+            return true;
+        }
+        available.is_none_or(|a| peak.saturating_add(floor) <= a)
+    }
+
+    /// The corrected static forecast (bytes) for an optional candidate:
+    /// `total - max(peak, historical_subtotal + gap)`.  `None` when total is
+    /// unknown.  Signed: negative means over capacity.
+    pub fn corrected_forecast(
+        &self,
+        total: Option<u64>,
+        peak: u64,
+        historical_subtotal: u64,
+        gap: u64,
+    ) -> Option<i128> {
+        total.map(|t| {
+            let adjusted = peak.max(historical_subtotal.saturating_add(gap));
+            t as i128 - adjusted as i128
+        })
+    }
+}
 
 fn meminfo(key: &str) -> Option<u64> {
     let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -41,42 +136,9 @@ pub fn gib(b: u64) -> f64 {
     b as f64 / (1u64 << 30) as f64
 }
 
-/// `Err` with a readable message when `need` bytes (plus [`MARGIN`]) exceed
-/// `MemAvailable`.  `TENYAK_SKIP_MEMGUARD=1` turns the check off (the kernel
-/// then decides); where `/proc/meminfo` is missing it passes.
-pub fn check_fits(need: u64, what: &str) -> Result<(), String> {
-    check_fits_margin(need, MARGIN, what)
-}
-
-/// [`check_fits`] with an explicit margin: an allocation made once the engine
-/// is up (the prefix cache) has the CUDA context and the engine's own
-/// buffers behind it already, so it needs far less than [`MARGIN`].
-pub fn check_fits_margin(need: u64, margin: u64, what: &str) -> Result<(), String> {
-    check_fits_avail(need, margin, mem_available(), skip_requested(), what)
-}
-
 /// `TENYAK_SKIP_MEMGUARD=1`.
 pub fn skip_requested() -> bool {
     std::env::var("TENYAK_SKIP_MEMGUARD").is_ok_and(|v| v == "1")
-}
-
-/// The comparison [`check_fits_margin`] makes, with `MemAvailable` (`None`:
-/// unknown, passes) and whether the check is skipped passed in.
-pub fn check_fits_avail(need: u64, margin: u64, avail: Option<u64>, skip: bool, what: &str) -> Result<(), String> {
-    if skip {
-        return Ok(());
-    }
-    let Some(avail) = avail else { return Ok(()) };
-    if need.saturating_add(margin) > avail {
-        return Err(format!(
-            "{what} does not fit: it needs {:.1} GiB (+{:.1} GiB margin) and MemAvailable is {:.1} GiB; \
-             lower --slots / --max-len or use --kv-cache-gb (TENYAK_SKIP_MEMGUARD=1 skips this check)",
-            gib(need),
-            gib(margin),
-            gib(avail)
-        ));
-    }
-    Ok(())
 }
 
 /// The minimum `MemAvailable` seen while a measurement runs (#105): a host
@@ -137,17 +199,44 @@ mod tests {
     }
 
     #[test]
-    fn boundary() {
-        let (need, margin) = (50u64 << 30, MARGIN);
-        // exactly the need plus the margin fits; one byte less does not
-        assert!(check_fits_avail(need, margin, Some(need + margin), false, "x").is_ok());
-        let e = check_fits_avail(need, margin, Some(need + margin - 1), false, "x").unwrap_err();
-        assert!(e.contains("x does not fit: it needs 50.0 GiB (+4.0 GiB margin)"), "{e}");
-        // no `/proc/meminfo`: nothing to compare against
-        assert!(check_fits_avail(need, margin, None, false, "x").is_ok());
-        // `TENYAK_SKIP_MEMGUARD=1` (`skip`): the refusal passes, whatever is available
-        assert!(check_fits_avail(need, margin, Some(0), true, "x").is_ok());
-        // no overflow
-        assert!(check_fits_avail(u64::MAX, margin, Some(u64::MAX - 1), false, "x").is_err());
+    fn startup_policy_boundary() {
+        let p = MarginPolicy::DEFAULT;
+        assert_eq!(p.startup_unmodeled, 2u64 << 30);
+        assert_eq!(p.startup_unmodeled, 2_147_483_648);
+        assert_eq!(p.late_margin, 512 << 20);
+        assert_eq!(p.optional_floor, 8u64 << 30);
+        assert_eq!(p.hc_floor(), 9u64 << 30);
+        // pass at equality, refuse one byte below
+        let peak = 50u64 << 30;
+        assert_eq!(p.required_min(peak), peak + STARTUP_UNMODELED);
+        assert!(p.required_fits(peak, Some(peak + STARTUP_UNMODELED), false));
+        assert!(!p.required_fits(peak, Some(peak + STARTUP_UNMODELED - 1), false));
+        // missing / skipped pass
+        assert!(p.required_fits(peak, None, false));
+        assert!(p.required_fits(u64::MAX, Some(0), true));
+        // optional candidate at equality and one byte below
+        let floor = p.optional_floor;
+        assert!(p.optional_fits(peak, floor, Some(peak + floor), false));
+        assert!(!p.optional_fits(peak, floor, Some(peak + floor - 1), false));
+        // required boundary wins over a lower optional threshold
+        assert_eq!(p.optional_min(peak, floor, peak + (100u64 << 30)), peak + (100u64 << 30));
+        // corrected static forecast: T vs H+gap
+        let total = 120u64 << 30;
+        let h = 100u64 << 30;
+        let gap = QWEN_GAP;
+        // T dominates
+        let t = 110u64 << 30;
+        assert_eq!(p.corrected_forecast(Some(total), t, h, gap), Some(total as i128 - t as i128));
+        // H + gap dominates
+        let t2 = 90u64 << 30;
+        assert_eq!(
+            p.corrected_forecast(Some(total), t2, h, gap),
+            Some(total as i128 - (h as i128 + gap as i128))
+        );
+        assert_eq!(p.corrected_forecast(None, t, h, gap), None);
+        // the two gaps are the documented binary values
+        assert_eq!(QWEN_GAP, 9_341_553_868);
+        assert_eq!(INKLING_GAP, 10_844_792_422);
     }
+
 }

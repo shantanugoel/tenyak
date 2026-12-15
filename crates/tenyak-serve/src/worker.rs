@@ -407,21 +407,38 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     // refused when a drafter is chosen.  The engine's own check cannot see a DFlash2 drafter here
     // (it is built with `include_mtp: Some(false)` and enabled below).
     tenyak_engine::row_window::start_check(cfg.drafter.kind != Kind::Off)?;
-    let mut engine = Engine::with_kv_drafter_options(
+    let logits_rows = cfg.slots.max(tenyak_engine::scheduler::SPEC_MAX_K + 1).max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
+    // Resolve the prefix config and vision patches up front so the one
+    // memory plan (issue #113) includes every startup attachment.
+    let prefix_cfg = cfg.prefix_checkpoints.map(|n| PrefixConfig {
+        checkpoints: n,
+        min_split: cfg.prefix_min_split,
+        min_spacing: cfg.prefix_min_spacing,
+        reply_every: cfg.prefix_reply_every,
+        store_bytes: cfg.prefix_store.unwrap_or(0),
+        store_dir: cfg.prefix_store_dir.clone(),
+        store_disk_bytes: cfg.prefix_store_disk_bytes,
+        store_ttl_secs: cfg.prefix_store_ttl_secs,
+        trust_build: cfg.prefix_store_trust_build,
+        prune: cfg.prefix_store_prune,
+        ..PrefixConfig::default()
+    });
+    let mut engine = Engine::with_planned_attachments(
         &cfg.model_dir,
         cfg.row_budget,
         cfg.slots,
         cfg.max_len,
-        // a speculative step verifies up to SPEC_MAX_K + 1 rows of one slot,
-        // or SPEC_MAX_ROWS over several
-        cfg.slots.max(tenyak_engine::scheduler::SPEC_MAX_K + 1).max(tenyak_engine::scheduler::SPEC_MAX_ROWS),
+        logits_rows,
         cfg.kv_cache,
         cfg.kv_dtype,
         cfg.drafter.include_mtp,
-        // attached below, once the engine is up: the startup memory check counts it
         match &cfg.drafter.kind {
             Kind::Dflash2(dir) => Some(dir.as_path()),
             _ => None,
+        },
+        tenyak_engine::forward::PlannedStartup {
+            vision_max_patches: cfg.vision_max_patches,
+            prefix: prefix_cfg.clone(),
         },
     )?;
     if let Some(patches) = cfg.vision_max_patches {
@@ -456,29 +473,21 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     if cfg.drafter.kind == Kind::Off {
         sched.set_speculative(0);
     }
-    if let Some(n) = cfg.prefix_checkpoints {
-        sched.enable_prefix_cache(PrefixConfig {
-            checkpoints: n,
-            min_split: cfg.prefix_min_split,
-            min_spacing: cfg.prefix_min_spacing,
-            reply_every: cfg.prefix_reply_every,
-            store_bytes: cfg.prefix_store.unwrap_or(0),
-            store_dir: cfg.prefix_store_dir.clone(),
-            store_disk_bytes: cfg.prefix_store_disk_bytes,
-            store_ttl_secs: cfg.prefix_store_ttl_secs,
-            trust_build: cfg.prefix_store_trust_build,
-            prune: cfg.prefix_store_prune,
-            ..PrefixConfig::default()
-        })?;
+    if let Some(mut pc_cfg) = prefix_cfg {
+        // the plan's effective RAM choice (auto-off to 0 keeps snapshots and disk)
+        pc_cfg.store_bytes = sched.engine().memory_plan().effective().ram_store_bytes as usize;
+        sched.enable_prefix_cache(pc_cfg)?;
         let pc = sched.prefix_cache_mut().expect("just enabled");
         pc.set_log(true);
         info.prefix_snapshot_bytes = pc.snapshot_bytes();
         info.prefix_pool_bytes = pc.device_bytes();
-        if let Some(s) = pc.store_stats() {
-            info.prefix_store_bytes = s.budget_bytes as usize;
-            info.prefix_store_disk_bytes = s.disk_budget_bytes;
-            info.prefix_store_disk_recovered = s.disk_entries;
-        }
+        info.prefix_store_bytes = pc.store_stats().map_or(0, |s| s.budget_bytes as usize);
+        info.prefix_store_disk_bytes = pc.store_stats().map_or(0, |s| s.disk_budget_bytes);
+        info.prefix_store_disk_recovered = pc.store_stats().map_or(0, |s| s.disk_entries);
+    }
+    // One startup report from the retained plan, after prefix resolution.
+    for line in sched.engine().memory_plan().report_lines() {
+        eprintln!("{line}");
     }
     Ok((sched, info))
 }

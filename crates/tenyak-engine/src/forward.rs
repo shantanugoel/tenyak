@@ -39,6 +39,7 @@ use tenyak_model::{
 use knobs::Ns;
 
 use crate::coded::CodedPhase;
+use crate::memplan::MemoryPlan;
 use crate::hc::hyper_connection;
 use crate::profile::{Profile, Stage};
 use crate::runner::{
@@ -95,6 +96,13 @@ fn mrope_enabled() -> bool {
 fn mrope_trace() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| knobs::ns::flag(Ns::Debug, "mrope-trace"))
+}
+
+/// The startup attachments the server plans with (issue #113 C5).
+#[derive(Clone, Default)]
+pub struct PlannedStartup {
+    pub vision_max_patches: Option<usize>,
+    pub prefix: Option<crate::prefix::PrefixConfig>,
 }
 
 pub struct Engine {
@@ -213,6 +221,37 @@ impl Engine {
         include_mtp: Option<bool>,
         dflash_dir: Option<&Path>,
     ) -> Result<Self, String> {
+        Self::with_planned_attachments(
+            model_dir,
+            max_tokens,
+            slots,
+            max_len,
+            logits_rows,
+            kv_cache,
+            kv_dtype,
+            include_mtp,
+            dflash_dir,
+            PlannedStartup::default(),
+        )
+    }
+
+    /// The server's narrow constructor: the same engine plus the startup
+    /// attachments it will enable (vision patches, prefix cache + disk tier)
+    /// so one [`crate::memplan::MemoryPlan`] can be planned, checked and
+    /// retained before anything is allocated (issue #113 C5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_planned_attachments(
+        model_dir: &Path,
+        max_tokens: usize,
+        slots: usize,
+        max_len: usize,
+        logits_rows: usize,
+        kv_cache: Option<usize>,
+        kv_dtype: KvDtype,
+        include_mtp: Option<bool>,
+        dflash_dir: Option<&Path>,
+        startup: PlannedStartup,
+    ) -> Result<Self, String> {
         // the startup environment, once per process, before the first load mark
         crate::knobs::scan();
         crate::profile::load_mark("engine: start");
@@ -234,6 +273,22 @@ impl Engine {
         let env_dflash = include_mtp.is_none() && std::env::var_os("TENYAK_DFLASH").is_some();
         let include_mtp = include_mtp.unwrap_or_else(crate::mtp_head_wanted);
         crate::row_window::start_check(include_mtp || env_dflash)?;
+
+        // Warm knobs resolved before planning, as the plan's staging rows and
+        // staging lifetime depend on them.
+        let warm_mode = std::env::var("TENYAK_WARM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1usize);
+        let warm_threads = std::env::var("TENYAK_WARM_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16usize);
+        let warm_window = std::env::var("TENYAK_WARM_WINDOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(24usize);
+
         let policy = StorePolicy::from_config(&model_cfg, include_mtp);
         let store = Arc::new(ModelStore::open_with_policy(
             model_dir,
@@ -252,46 +307,66 @@ impl Engine {
         }
         let mut warmer_guard = WarmerGuard(Some(Arc::clone(&store)));
 
-        // Refuse a configuration that cannot fit before the warmers start
-        // promoting weights and before anything is allocated: a dense state
-        // pool that does not fit is an OOM kill, not an error (issues #55, #86).
-        match common_cfg.arch {
-            ModelArch::Inkling2Loop => Inkling2Runner::check_memory(
-                &model_cfg,
-                &store,
-                max_tokens,
-                slots,
-                max_len,
-                logits_rows,
-                kv_cache,
-                kv_dtype,
-                include_mtp,
-            )?,
-            ModelArch::Qwen4Moe => Qwen4Runner::check_memory(
-                &model_cfg,
-                &store,
-                max_tokens,
-                slots,
-                max_len,
-                logits_rows,
-                kv_cache,
-                kv_dtype,
-                include_mtp,
-                dflash_dir,
-            )?,
-        }
-        let warm_mode = std::env::var("TENYAK_WARM")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1usize);
-        let warm_threads = std::env::var("TENYAK_WARM_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16usize);
-        let warm_window = std::env::var("TENYAK_WARM_WINDOW")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(24usize);
+        // One pure plan, built and checked before the warmers start promoting
+        // weights and before anything is allocated (issues #55, #86, #113).
+        let paged = kv_cache.is_some();
+        let granularity = if paged {
+            let g = tenyak_cuda::VmmRange::granularity();
+            if g == 0 {
+                return Err("kv_k: the CUDA virtual memory API is not available".into());
+            }
+            g as u64
+        } else {
+            1
+        };
+        let drafter_kind = if let Some(d) = dflash_dir {
+            Some(crate::drafter::Kind::Dflash2(d.to_path_buf()))
+        } else if include_mtp {
+            Some(crate::drafter::Kind::Mtp)
+        } else {
+            Some(crate::drafter::Kind::Off)
+        };
+        let req = crate::memplan::meta::PlanRequest {
+            slots,
+            max_len,
+            max_tokens,
+            logits_rows,
+            kv_dtype,
+            kv_pool: kv_cache.map(|v| v as u64),
+            granularity,
+            granularity_source: if paged {
+                crate::memplan::GranularitySource::Driver
+            } else {
+                crate::memplan::GranularitySource::Dense
+            },
+            drafter: drafter_kind,
+            dflash_dir: dflash_dir.map(|p| p.to_path_buf()),
+            include_mtp,
+            warm_mode: match warm_mode {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            },
+            warm_threads,
+            vision_patches: startup.vision_max_patches,
+            prefix: startup.prefix.map(|p| crate::memplan::PrefixInfo {
+                checkpoints: p.checkpoints,
+                store_ram_requested: p.store_bytes as u64,
+                disk_dir: p.store_dir.is_some(),
+                disk_budget: p.store_disk_bytes,
+            }),
+            dflash_fp8: crate::memplan::meta::dflash_fp8_from_env(),
+            mrope_pool: crate::memplan::meta::mrope_pool_from_env(),
+            moed_max_t: crate::memplan::meta::moed_max_t_from_env(),
+            ..Default::default()
+        };
+        let inputs = crate::memplan::meta::collect_inputs(&model_cfg, &store, &req)?;
+        let snapshot = crate::memplan::meta::collect_snapshot(false, store.is_imported(), paged);
+        let mut plan = MemoryPlan::check(&inputs, &snapshot, &crate::memguard::MarginPolicy::DEFAULT)
+            .map_err(|e| e.to_string())?;
+        // The plan's downgrade lines are startup log lines; emit them once.
+        plan.log_pending_auto_offs();
+
         match warm_mode {
             0 => {}
             1 => {
@@ -320,6 +395,7 @@ impl Engine {
                 kv_cache,
                 kv_dtype,
                 include_mtp,
+                &plan,
             )?)),
             ModelArch::Inkling2Loop => ModelRunner::Inkling2(Box::new(Inkling2Runner::build(
                 &model_cfg,
@@ -333,6 +409,7 @@ impl Engine {
                 kv_cache,
                 kv_dtype,
                 include_mtp,
+                &plan,
             )?)),
         };
 
@@ -392,9 +469,16 @@ impl Engine {
             spec_settle: false,
             last_rows: vec![0; slots],
             last_off: vec![0; slots],
+            memory_plan: plan,
         };
 
         Ok(Self { rt, runner })
+    }
+
+    /// The one pure memory plan this engine was built from and rechecks
+    /// (issue #113).
+    pub fn memory_plan(&self) -> &MemoryPlan {
+        &self.rt.memory_plan
     }
 
     pub fn arch(&self) -> ModelArch {
@@ -958,8 +1042,14 @@ impl Engine {
     /// run): a benchmark calls this before the timed decode so it never measures a raw/coded mix.
     /// A no-op for a model without one.
     pub fn wait_coded(&mut self) -> Result<(), String> {
+        let plan = &mut self.rt.memory_plan;
+        let store = &self.rt.store;
         match &mut self.runner {
-            ModelRunner::Qwen4(q) => q.coded.wait(&self.rt.store),
+            ModelRunner::Qwen4(q) => {
+                let slots = q.state.slots;
+                let mut ctx = crate::coded::LateCtx { plan, store, state: &q.state, drafter: &q.drafter, slots };
+                q.coded.wait(&mut ctx)
+            }
             ModelRunner::Inkling2(_) => Ok(()),
         }
     }
@@ -1438,7 +1528,17 @@ impl Qwen4Runner {
             // truncated check (decodecheck on 3 layers) exercises the coded kernels too
             rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
             rt.store.release_expert_warmer();
-            self.coded.advance(&rt.store);
+            {
+                let slots = self.state.slots;
+                let mut ctx = crate::coded::LateCtx {
+                    plan: &mut rt.memory_plan,
+                    store: &rt.store,
+                    state: &self.state,
+                    drafter: &self.drafter,
+                    slots,
+                };
+                self.coded.advance(&mut ctx);
+            }
             return Ok(Vec::new());
         }
         if self.state.paged && !done {
@@ -1463,7 +1563,17 @@ impl Qwen4Runner {
         }
         rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
         rt.store.release_expert_warmer();
-        self.coded.advance(&rt.store);
+        {
+            let slots = self.state.slots;
+            let mut ctx = crate::coded::LateCtx {
+                plan: &mut rt.memory_plan,
+                store: &rt.store,
+                state: &self.state,
+                drafter: &self.drafter,
+                slots,
+            };
+            self.coded.advance(&mut ctx);
+        }
 
         // ---- host-side bookkeeping -------------------------------------
         for g in &groups {

@@ -1,0 +1,972 @@
+//! Pinned, GPU-free tests for the one memory plan (issue #113).  All inputs
+//! are fixed byte metadata; no local CSV, checkpoint payload or GPU is read.
+
+use std::path::Path;
+
+use tenyak_cuda::bufspec::BufRow;
+use tenyak_cuda::kernels::KvDtype;
+use tenyak_model::{ArchConfig, ModelConfig, VisionArchConfig};
+
+use crate::memguard::{MarginPolicy, LATE_MARGIN};
+use crate::memplan::layout::LayoutFacts;
+use crate::memplan::model::{
+    CodedInfo, DflashInfo, DsparkDerivedInfo, DrafterInfo, GranularitySource, InklingInfo, MemoryPlan,
+    MemorySnapshot, PlanError, PlanInputs, PlanArch, PrefixInfo, QwenInfo, VisionInfo, WeightInfo,
+};
+use crate::memplan::plan::RowKind;
+use crate::memplan::PLAN_VMM_GRANULARITY;
+
+const GIB: u64 = 1 << 30;
+const TOTAL_DEFAULT: u64 = 124608u64 << 20;
+const DF_FILE: u64 = 790_326_352;
+const DF_PACKED: u64 = 800_804_608;
+const WARM_QWEN_BF16: u64 = 70_968_356_856;
+const WARM_QWEN_FP8: u64 = 38_763_966_456;
+const MTP_QWEN_BF16: u64 = 1_717_249_536;
+const MTP_QWEN_FP8: u64 = 912_139_776;
+const WARM_INKLING: u64 = 20_161_666_496;
+
+fn testdata(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(name)
+}
+
+fn qwen_cfg_and_vision() -> (tenyak_model::TextConfig, tenyak_model::VisionConfig) {
+    let cfg = ModelConfig::from_dir(&testdata("qwen4-35b-a3b")).expect("testdata qwen config");
+    let tc = match &cfg.arch {
+        ArchConfig::Qwen4Moe(t) => (**t).clone(),
+        _ => panic!("qwen config"),
+    };
+    let vc = match &cfg.vision {
+        Some(VisionArchConfig::Qwen4(v)) => v.clone(),
+        _ => panic!("qwen vision config"),
+    };
+    (tc, vc)
+}
+
+fn inkling_cfg() -> (
+    tenyak_model::Inkling2TextConfig,
+    tenyak_model::Inkling2MtpConfig,
+    tenyak_model::Inkling2VisionConfig,
+) {
+    let cfg = ModelConfig::from_dir(&testdata("inkling-2-mini")).expect("testdata inkling config");
+    let tc = match &cfg.arch {
+        ArchConfig::Inkling2Loop(t) => (**t).clone(),
+        _ => panic!("inkling config"),
+    };
+    let mtp = cfg.mtp.clone().expect("inkling mtp config");
+    let vc = match &cfg.vision {
+        Some(VisionArchConfig::Inkling2(v)) => v.clone(),
+        _ => panic!("inkling vision config"),
+    };
+    (tc, mtp, vc)
+}
+
+/// The derived per-physical-layer weight rows, from the checkpoint's shapes
+/// (all BF16): the same sums the store-metadata helper produces.
+fn derived_layers(cfg: &tenyak_model::Inkling2TextConfig) -> Vec<Vec<BufRow>> {
+    let h = cfg.hidden_size;
+    let d_rel = cfg.d_rel;
+    let mut out = Vec::new();
+    for l in 0..cfg.num_hidden_layers {
+        let is_global = cfg.is_global_layer(l);
+        let (nq, nkv, hd, rel_extent) = if is_global {
+            (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent)
+        } else {
+            (
+                cfg.swa_num_attention_heads,
+                cfg.swa_num_key_value_heads,
+                cfg.swa_head_dim,
+                cfg.sliding_window_size,
+            )
+        };
+        let q_dim = nq * hd;
+        let kv_dim = nkv * hd;
+        let qrg = (q_dim * h) + (nq * d_rel * h) + (q_dim * h) + (nq * h);
+        let kv = 2 * kv_dim * h;
+        let mut rows = vec![
+            BufRow::device("qrg_sink_w", (qrg * 2).max(256)),
+            BufRow::device("kv_w", (kv * 2).max(256)),
+            BufRow::device("rel_proj_t", (rel_extent * d_rel * 2).max(256)),
+        ];
+        if is_global {
+            rows.push(BufRow::device("qkv_input_norm", 3 * h * 2));
+        }
+        out.push(rows);
+    }
+    out
+}
+
+fn dspark_derived(mtp: &tenyak_model::Inkling2MtpConfig, cfg: &tenyak_model::Inkling2TextConfig) -> DsparkDerivedInfo {
+    let h = mtp.hidden_size;
+    let q_dim = mtp.num_attention_heads * mtp.head_dim;
+    let kv_dim = mtp.num_key_value_heads * mtp.head_dim;
+    let nl = mtp.num_hidden_layers as u64;
+    let ntaps = mtp.target_layer_ids.len();
+    let alpha = (((mtp.num_hidden_layers + 1) * ntaps * 4).max(16)) as u64;
+    let qkv = nl * ((q_dim * h + 2 * kv_dim * h) * 2) as u64;
+    let kv_ctx = nl * (2 * kv_dim * h * 2) as u64;
+    let gate_up = nl * (2 * mtp.intermediate_size * h * 2) as u64;
+    let vocab = cfg.unpadded_vocab_size() as u64;
+    let rank = mtp.markov_rank as u64;
+    let fold_w = (vocab * rank * 2).max(16);
+    let fold_b = (vocab * 2).max(16);
+    DsparkDerivedInfo {
+        rows: vec![
+            ("alpha_f32", alpha, 1),
+            ("qkv_proj", qkv, 1),
+            ("kv_proj_ctx", kv_ctx, 1),
+            ("gate_up_proj", gate_up, 1),
+            ("fold_w", fold_w, 1),
+            ("fold_b", fold_b, 1),
+        ],
+    }
+}
+
+fn coded_info(mtp: bool) -> CodedInfo {
+    // fixed packer layouts from the real metadata (dense-only and dense+HC;
+    // no MTP head vs the MTP head's extra QSA matrices)
+    let (dense_slab, dense_pack, both_slab, both_pack) = if mtp {
+        (3_005_218_816u64, 3_005_674_312u64, 3_737_124_864u64, 3_738_100_488u64)
+    } else {
+        (2_963_275_776, 2_963_724_096, 3_670_016_000, 3_670_965_872)
+    };
+    let mk = |slab: u64, pack: u64| {
+        vec![
+            BufRow::device("slab", slab as usize),
+            BufRow::device("scratch", (pack - slab) as usize),
+        ]
+    };
+    CodedInfo { dense_rows: mk(dense_slab, dense_pack), both_rows: mk(both_slab, both_pack), requested: true }
+}
+
+struct Builder {
+    arch: PlanArch,
+    dtype: KvDtype,
+    len: usize,
+    slots: usize,
+    logits_rows: Option<usize>,
+    drafter: &'static str,
+    prefix: bool,
+    vision: bool,
+    disk: bool,
+    cap: Option<u64>,
+    ram: u64,
+    checkpoints: usize,
+    weights_delta: i64,
+    dflash_file_delta: i64,
+    coded_requested: bool,
+}
+
+impl Builder {
+    fn qwen(dtype: &str, len: usize, drafter: &'static str) -> Self {
+        Self {
+            arch: PlanArch::Qwen4Moe,
+            dtype: kv(dtype),
+            len,
+            slots: 4,
+            logits_rows: None,
+            drafter,
+            prefix: true,
+            vision: true,
+            disk: true,
+            cap: None,
+            ram: 0,
+            checkpoints: 4,
+            weights_delta: 0,
+            dflash_file_delta: 0,
+            coded_requested: true,
+        }
+    }
+    fn inkling(dtype: &str, len: usize, drafter: &'static str) -> Self {
+        Self {
+            arch: PlanArch::Inkling2Loop,
+            dtype: kv(dtype),
+            len,
+            slots: 4,
+            logits_rows: None,
+            drafter,
+            prefix: true,
+            vision: true,
+            disk: true,
+            cap: None,
+            ram: 0,
+            checkpoints: 4,
+            weights_delta: 0,
+            dflash_file_delta: 0,
+            coded_requested: false,
+        }
+    }
+    fn build(&self) -> PlanInputs {
+        let qwen = self.arch == PlanArch::Qwen4Moe;
+        let (qwen_info, inkling_info) = if qwen {
+            let (tc, vc) = qwen_cfg_and_vision();
+            let gdn_layers = (0..tc.num_hidden_layers).filter(|&l| !tc.is_full_attention(l)).collect();
+            (
+                Some(QwenInfo {
+                    cfg: tc,
+                    vision: Some(vc),
+                    gdn_layers,
+                    ngram_row_bytes: 256,
+                    mrope_pool: None,
+                    has_mtp: true,
+                }),
+                None,
+            )
+        } else {
+            let (tc, mtp, vc) = inkling_cfg();
+            let dspark = self.drafter == "dspark";
+            (
+                None,
+                Some(InklingInfo {
+                    cfg: tc.clone(),
+                    mtp: Some(mtp.clone()),
+                    has_fuse: true,
+                    vision: Some(vc),
+                    moed_max_t: 16,
+                    derived_layers: derived_layers(&tc),
+                    dspark_derived: dspark.then(|| dspark_derived(&mtp, &tc)),
+                }),
+            )
+        };
+        let warmable = if qwen {
+            // Q vs F checkpoint: callers set weights_delta from F's table.
+            WARM_QWEN_BF16
+        } else if self.drafter == "dspark" {
+            WARM_INKLING
+        } else {
+            WARM_INKLING - 635_795_744
+        };
+        let mut warmable = (warmable as i64 + self.weights_delta) as u64;
+        if qwen && self.drafter == "mtp" {
+            warmable += if self.dtype == KvDtype::Fp8 && false { 0 } else {
+                // Q vs F checkpoint is carried in weights_delta (F set it above)
+                if warmable < 50_000_000_000 { MTP_QWEN_FP8 } else { MTP_QWEN_BF16 }
+            };
+        }
+        let drafter = match (qwen, self.drafter) {
+            (true, "dflash2") => DrafterInfo::Dflash2(DflashInfo {
+                file_len: (DF_FILE as i64 + self.dflash_file_delta) as u64,
+                packed_len: DF_PACKED,
+                fp8: false,
+            }),
+            (true, "mtp") => DrafterInfo::CheckpointOwn,
+            (false, "dspark") => DrafterInfo::CheckpointOwn,
+            _ => DrafterInfo::Off,
+        };
+        let coded = if qwen && self.coded_requested {
+            coded_info(self.drafter == "mtp")
+        } else {
+            CodedInfo::none()
+        };
+        let paged = self.cap.is_some();
+        PlanInputs {
+            arch: self.arch,
+            slots: self.slots,
+            max_len: self.len,
+            max_tokens: 16384,
+            logits_rows: self.logits_rows.unwrap_or(self.slots.max(16)),
+            kv_dtype: self.dtype,
+            kv_pool: self.cap,
+            granularity: if paged { PLAN_VMM_GRANULARITY as u64 } else { 1 },
+            granularity_source: if paged { GranularitySource::Assumed } else { GranularitySource::Dense },
+            drafter,
+            warm_mode: 1,
+            warm_threads: 16,
+            vision: self.vision.then_some(VisionInfo { max_patches: 4096 }),
+            prefix: self.prefix.then_some(PrefixInfo {
+                checkpoints: self.checkpoints,
+                store_ram_requested: self.ram,
+                disk_dir: self.disk,
+                disk_budget: 128u64 << 30,
+            }),
+            weights: WeightInfo {
+                warmable,
+                resident: 0,
+                imported: false,
+                partial: false,
+                ngram_bytes: 0,
+            },
+            coded,
+            qwen: qwen_info,
+            inkling: inkling_info,
+            assumptions: vec![],
+        }
+    }
+}
+
+fn kv(s: &str) -> KvDtype {
+    match s {
+        "fp8" => KvDtype::Fp8,
+        "nvfp4" => KvDtype::Nvfp4,
+        _ => KvDtype::Bf16,
+    }
+}
+
+fn snapshot(total: Option<u64>, available: Option<u64>) -> MemorySnapshot {
+    MemorySnapshot { total, available, skip: false, holder: false, granularity_from_driver: false }
+}
+
+fn plan(inputs: &PlanInputs, total: Option<u64>, available: Option<u64>) -> Result<MemoryPlan, PlanError> {
+    MemoryPlan::check(inputs, &snapshot(total, available), &MarginPolicy::DEFAULT)
+}
+
+fn raw_plan(inputs: &PlanInputs, total: Option<u64>, available: Option<u64>) -> MemoryPlan {
+    MemoryPlan::build(inputs, &snapshot(total, available), &MarginPolicy::DEFAULT).expect("valid plan")
+}
+
+fn choice_label(p: &MemoryPlan, stat: bool) -> &'static str {
+    if p.layout.dense_slab_bytes == 0 {
+        return "-";
+    }
+    let c = if stat { &p.projections.static_choices } else { &p.projections.effective };
+    if c.dense_coded && c.hc_coded { "H" } else if c.dense_coded { "D" } else { "R" }
+}
+
+// Fixed byte expectations from the approved inventory (revision1.csv plus the
+// named corrections in the plan, not read at test time).
+const PUBLISHED: &[(&str, &str, usize, &str, u64, &str, &str, bool)] = &[
+    ("Q", "bf16", 327680, "dflash2", 110563480248, "H", "H", true),
+    ("Q", "bf16", 393216, "dflash2", 116124076728, "R", "R", true),
+    ("Q", "bf16", 524288, "dflash2", 127283020472, "R", "refuse", false),
+    ("Q", "fp8", 524288, "dflash2", 106479272632, "H", "H", true),
+    ("Q", "fp8", 655360, "dflash2", 112408968376, "H", "H", true),
+    ("Q", "fp8", 720896, "dflash2", 115378535096, "R", "R", true),
+    ("Q", "fp8", 786432, "dflash2", 118338664632, "R", "R", true),
+    ("Q", "fp8", 1048576, "dflash2", 130235806904, "R", "refuse", false),
+    ("F", "bf16", 720896, "dflash2", 111779297976, "H", "H", true),
+    ("F", "bf16", 786432, "dflash2", 117339895992, "R", "R", true),
+    ("F", "fp8", 1048576, "dflash2", 98031416504, "H", "H", true),
+    ("I", "bf16", 393216, "dspark", 92692686708, "-", "-", true),
+    ("I", "bf16", 524288, "dspark", 112020039540, "-", "-", true),
+    ("I", "bf16", 589824, "dspark", 121683715956, "-", "-", true),
+    ("I", "fp8", 786432, "dspark", 100745750388, "-", "-", true),
+    ("I", "fp8", 917504, "dspark", 111751604084, "-", "-", true),
+    ("I", "fp8", 983040, "dspark", 117254530932, "-", "-", true),
+    ("I", "fp8", 1048576, "dspark", 122757457780, "-", "-", true),
+];
+
+fn builder_for(model: &str, dtype: &str, len: usize, drafter: &'static str) -> Builder {
+    let mut b = match model {
+        "I" => Builder::inkling(dtype, len, drafter),
+        _ => Builder::qwen(dtype, len, drafter),
+    };
+    // FP8 checkpoint has its own warmable weights; the fixture shares the same
+    // TextConfig and thus only the raw weight byte total differs.
+    if model == "F" {
+        b.weights_delta = WARM_QWEN_FP8 as i64 - WARM_QWEN_BF16 as i64;
+    }
+    b
+}
+
+#[test]
+fn published_rows_pin_verdicts_thresholds_and_choices_at_115_gib() {
+    for &(model, dtype, len, drafter, expected_new, stat, live, pass115) in PUBLISHED {
+        let inputs = builder_for(model, dtype, len, drafter).build();
+        let plan_none = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+        assert_eq!(
+            plan_none.required_min_available, expected_new,
+            "{model} {dtype} {len} {drafter}: boot threshold"
+        );
+        let p115 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+        assert_eq!(
+            p115.projections.required_refusal.is_none(),
+            pass115,
+            "{model} {dtype} {len} {drafter}: verdict at 115 GiB"
+        );
+        if pass115 {
+            assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
+        } else {
+            assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_err());
+        }
+        assert_eq!(choice_label(&plan_none, true), stat, "{model} {dtype} {len}: static");
+        assert_eq!(
+            if p115.projections.required_refusal.is_some() { "refuse" } else { choice_label(&p115, false) },
+            live,
+            "{model} {dtype} {len}: live"
+        );
+        // equality passes, one byte less refuses
+        if pass115 {
+            assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(expected_new)).is_ok());
+            let err = plan(&inputs, Some(TOTAL_DEFAULT), Some(expected_new - 1)).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("limiting row"), "{msg}");
+            assert!(msg.contains("phase="), "{msg}");
+            assert!(msg.contains("allowance="), "{msg}");
+            assert!(msg.contains("deficit"), "{msg}");
+        }
+    }
+    // Verdicts are the same without the disk ring.
+    for &(model, dtype, len, drafter, _, _, _, pass115) in PUBLISHED {
+        let mut b = builder_for(model, dtype, len, drafter);
+        b.disk = false;
+        let inputs = b.build();
+        let p115 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+        assert_eq!(p115.projections.required_refusal.is_none(), pass115, "{model} no-ring verdict");
+    }
+}
+
+#[test]
+fn six_recommended_maxima_boot_at_110_gib() {
+    let maxima = [
+        ("Q", "bf16", 327680, "dflash2", 110563480248u64),
+        ("Q", "fp8", 655360, "dflash2", 112408968376),
+        ("F", "bf16", 720896, "dflash2", 111779297976),
+        ("F", "fp8", 1048576, "dflash2", 98031416504),
+        ("I", "bf16", 524288, "dspark", 112020039540),
+        ("I", "fp8", 917504, "dspark", 111751604084),
+    ];
+    for (model, dtype, len, drafter, expected_new) in maxima {
+        let inputs = builder_for(model, dtype, len, drafter).build();
+        assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(110 * GIB)).is_ok(), "{model} {dtype} {len} at 110 GiB");
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.required_min_available, expected_new);
+        assert!(p.required_min_available <= 110 * GIB);
+        assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(expected_new - 1)).is_err());
+    }
+}
+
+#[test]
+fn recommended_dflash2_presets_keep_dense_and_hc_in_static_and_live_at_115() {
+    let recs = [
+        ("Q", "bf16", 327680),
+        ("Q", "fp8", 655360),
+        ("F", "bf16", 720896),
+        ("F", "fp8", 1048576),
+    ];
+    for (model, dtype, len) in recs {
+        let inputs = builder_for(model, dtype, len, "dflash2").build();
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+        assert!(p.projections.required_refusal.is_none());
+        assert_eq!(choice_label(&p, true), "H", "{model} {dtype} {len} static");
+        assert_eq!(choice_label(&p, false), "H", "{model} {dtype} {len} live");
+        let d = p.projections.dense.as_ref().expect("dense candidate");
+        let h = p.projections.hc.as_ref().expect("hc candidate");
+        assert!(d.static_ok && d.live_ok, "{model} {dtype} {len}: {d:?}");
+        assert!(h.static_ok && h.live_ok, "{model} {dtype} {len}: {h:?}");
+        assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(p.required_min_available)).is_ok());
+    }
+    // The display thresholds for the tightest preset (Qwen FP8 bf16 640k).
+    let inputs = builder_for("Q", "fp8", 655360, "dflash2").build();
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let m = p.minima();
+    let fmt = |b: u64| format!("{:.4}", b as f64 / GIB as f64);
+    assert_eq!(fmt(m.boot), "104.6890");
+    assert_eq!(fmt(m.dense.unwrap()), "112.9489");
+    assert_eq!(fmt(m.hc.unwrap()), "114.6076");
+    // at one byte below each threshold the choice downgrades/refuses
+    let dense_min = m.dense.unwrap();
+    let p_below_dense = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(dense_min - 1));
+    assert_eq!(p_below_dense.projections.effective.dense_coded, false);
+    let hc_min = m.hc.unwrap();
+    let p_below_hc = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(hc_min - 1));
+    assert!(p_below_hc.projections.effective.dense_coded && !p_below_hc.projections.effective.hc_coded);
+}
+
+#[test]
+fn mtp_at_recommended_lengths_at_115_pins_dense_vs_raw() {
+    let cases = [
+        ("F", "bf16", 720896, "R"),
+        ("Q", "bf16", 327680, "R"),
+        ("Q", "fp8", 655360, "R"),
+        ("F", "fp8", 1048576, "H"),
+    ];
+    for (model, dtype, len, expected) in cases {
+        let inputs = builder_for(model, dtype, len, "mtp").build();
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+        assert!(p.projections.required_refusal.is_none(), "{model} {dtype} {len} MTP boots raw at 115");
+        assert_eq!(choice_label(&p, false), expected, "{model} {dtype} {len} MTP live");
+    }
+}
+
+#[test]
+fn f_bf16_768k_mtp_prefix_on_flips_and_prefix_off_boots() {
+    // (prefix, vision, ring) -> exact new threshold bytes
+    let on = [
+        (true, false, false, 123_589_640_984u64),
+        (true, true, false, 123_759_514_392),
+        (true, false, true, 123_858_076_440),
+        (true, true, true, 124_027_949_848),
+    ];
+    for (prefix, vision, disk, expected_new) in on {
+        let mut b = builder_for("F", "bf16", 786432, "mtp");
+        b.prefix = prefix;
+        b.vision = vision;
+        b.disk = disk;
+        let inputs = b.build();
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.required_min_available, expected_new, "F bf16 768k MTP p={prefix} v={vision} d={disk}");
+        assert!(p.required_min_available > 115 * GIB);
+        let p115 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+        assert!(p115.projections.required_refusal.is_some());
+        assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_err());
+    }
+    // prefix off: the published pre-flip threshold and pass at 115
+    let mut b = builder_for("F", "bf16", 786432, "mtp");
+    b.prefix = false;
+    b.vision = false;
+    b.disk = false;
+    let inputs = b.build();
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+    assert_eq!(p.required_min_available, 122_556_539_672);
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
+}
+
+#[test]
+fn one_slot_1m_rope_growth_overlap_is_reconciled() {
+    let cases = [
+        ("Q", "bf16", 102_388_814_432u64),
+        ("Q", "fp8", 91_986_940_512),
+        ("Q", "nvfp4", 87_289_320_032),
+        ("F", "bf16", 70_184_424_032),
+        ("F", "fp8", 59_782_550_112),
+        ("F", "nvfp4", 55_084_929_632),
+    ];
+    for (model, dtype, expected_new) in cases {
+        let mut b = builder_for(model, dtype, 1048576, "off");
+        b.slots = 1;
+        b.prefix = true;
+        b.vision = true;
+        b.disk = false;
+        b.coded_requested = false;
+        let inputs = b.build();
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.required_min_available, expected_new, "{model} {dtype} 1-slot 1M");
+    }
+}
+
+#[test]
+fn pooled_32x128k_and_one_checkpoint_presets_pin_thresholds() {
+    // (model, dtype, drafter, prefix, vision, disk, ram, expected new threshold)
+    let rows = [
+        ("Q", "fp8", "off", false, false, false, 0u64, 89_848_100_488u64),
+        ("Q", "bf16", "mtp", true, true, false, 0, 102_674_992_136),
+        ("F", "bf16", "mtp", true, true, false, 0, 69_665_491_976),
+        ("Q", "bf16", "dflash2", true, true, false, 1 << 30, 103_402_224_136),
+        ("F", "bf16", "dflash2", true, true, false, 1 << 30, 71_197_833_736),
+        ("Q", "bf16", "dflash2", true, true, true, 1 << 30, 103_670_659_592),
+    ];
+    for (model, dtype, drafter, prefix, vision, disk, ram, expected_new) in rows {
+        let mut b = builder_for(model, dtype, 131072, drafter);
+        b.slots = 32;
+        b.cap = Some(8 * GIB);
+        b.prefix = prefix;
+        b.vision = vision;
+        b.disk = disk;
+        b.ram = ram;
+        let inputs = b.build();
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.required_min_available, expected_new, "pooled {model} {dtype} {drafter}");
+        assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
+    }
+    // README --prefix-checkpoints 1 rows: derived from the no-ring DFlash2
+    // entries by replacing 128 snapshot segments with 32.
+    for (model, expected_new, expected_pool) in [
+        ("Q", 96_167_590_408u64, 2_411_544_576u64),
+        ("F", 63_963_200_008, 2_411_544_576),
+    ] {
+        let mut b = builder_for(model, "bf16", 131072, "dflash2");
+        b.slots = 32;
+        b.cap = Some(8 * GIB);
+        b.prefix = true;
+        b.vision = true;
+        b.disk = false;
+        b.checkpoints = 1;
+        b.ram = 0;
+        let inputs = b.build();
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.required_min_available, expected_new, "README 1ckpt {model}");
+        assert_eq!(p.layout.prefix_snapshot_bytes, expected_pool, "1ckpt pool bytes {model}");
+        assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
+    }
+}
+
+#[test]
+fn pooled_kv_reach_clamps_caps_on_both_models_without_overflow() {
+    // Qwen: 4 x 10432 rounds to 12288: 260 MiB a slot, 286 MiB with MTP
+    let mut q_off = builder_for("Q", "bf16", 10432, "off");
+    q_off.cap = Some(64 * GIB);
+    q_off.prefix = false;
+    q_off.vision = false;
+    q_off.disk = false;
+    q_off.coded_requested = false;
+    let q_off_plan = raw_plan(&q_off.build(), None, None);
+    assert_eq!(q_off_plan.layout.kv_counted, 4 * 260 * (1 << 20));
+    let mut q_mtp = q_off.clone_builder();
+    q_mtp.drafter = "mtp";
+    let q_mtp_plan = raw_plan(&q_mtp.build(), None, None);
+    assert_eq!(q_mtp_plan.layout.kv_counted, 4 * 286 * (1 << 20));
+    // cap = reach - 1, reach, reach + 1, u64::MAX
+    let reach = q_mtp_plan.layout.kv_counted;
+    for (cap, want) in [
+        (reach - 1, reach - 1),
+        (reach, reach),
+        (reach + 1, reach),
+        (u64::MAX, reach),
+    ] {
+        let mut b = q_mtp.clone_builder();
+        b.cap = Some(cap);
+        let p = raw_plan(&b.build(), None, None);
+        assert_eq!(p.layout.kv_counted, want, "Qwen cap {cap}");
+    }
+    // Inkling: the same end feeds the trunk and DSpark banks; cap clamps to
+    // reach, never turns into dense and never wraps at u64::MAX.
+    let mut i = Builder::inkling("bf16", 10432, "dspark");
+    i.cap = Some(64 * GIB);
+    i.prefix = false;
+    i.vision = false;
+    i.disk = false;
+    let i_plan = raw_plan(&i.build(), None, None);
+    assert!(i_plan.layout.kv_counted > 0);
+    let reach = i_plan.layout.kv_counted;
+    assert_eq!(reach, 1_660_944_384u64, "Inkling reach 4x10432 DSpark"); // 1.546875 GiB (trunk + draft KV)
+    for (cap, want) in [
+        (reach - 1, reach - 1),
+        (reach, reach),
+        (reach + 1, reach),
+        (u64::MAX, reach),
+    ] {
+        let mut b = i.clone_builder();
+        b.cap = Some(cap);
+        let p = raw_plan(&b.build(), None, None);
+        assert_eq!(p.layout.kv_counted, want, "Inkling cap {cap}");
+        assert!(p.required_peak > 0);
+    }
+    // Inkling 4x10432 cap64 rows from the inventory (dspark/off, no prefix)
+    for (drafter, expected_new) in [("dspark", 32_768_163_700u64), ("off", 30_944_683_552)] {
+        let mut b = Builder::inkling("bf16", 10432, drafter);
+        b.cap = Some(64 * GIB);
+        b.prefix = false;
+        b.vision = false;
+        b.disk = false;
+        let p = raw_plan(&b.build(), Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.required_min_available, expected_new, "Inkling 10432 {drafter}");
+    }
+}
+
+trait CloneBuilder {
+    fn clone_builder(&self) -> Builder;
+}
+impl CloneBuilder for Builder {
+    fn clone_builder(&self) -> Builder {
+        Builder {
+            arch: self.arch,
+            dtype: self.dtype,
+            len: self.len,
+            slots: self.slots,
+            logits_rows: self.logits_rows,
+            drafter: self.drafter,
+            prefix: self.prefix,
+            vision: self.vision,
+            disk: self.disk,
+            cap: self.cap,
+            ram: self.ram,
+            checkpoints: self.checkpoints,
+            weights_delta: self.weights_delta,
+            dflash_file_delta: self.dflash_file_delta,
+            coded_requested: self.coded_requested,
+        }
+    }
+}
+
+#[test]
+fn margin_mutation_moves_the_threshold_by_exactly_delta() {
+    let base_b = builder_for("Q", "bf16", 327680, "dflash2");
+    let base = raw_plan(&base_b.build(), Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let p0 = base.required_peak;
+    for delta in [1i64, 256] {
+        let mut b = base_b.clone_builder();
+        b.weights_delta = delta;
+        let p = raw_plan(&b.build(), Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.required_peak, p0 + delta as u64, "winning row +{delta}");
+        assert_eq!(p.required_min_available, base.required_min_available + delta as u64);
+        // old boundary now refuses; new minus 1 refuses; new equality passes
+        assert!(plan(&b.build(), Some(TOTAL_DEFAULT), Some(base.required_min_available)).is_err());
+        assert!(plan(&b.build(), Some(TOTAL_DEFAULT), Some(p.required_min_available - 1)).is_err());
+        assert!(plan(&b.build(), Some(TOTAL_DEFAULT), Some(p.required_min_available)).is_ok());
+    }
+    // A non-winning row (the DFlash upload's file-length transient) does not
+    // move the long-prefill peak or the boot minimum.
+    let mut nb = base_b.clone_builder();
+    nb.dflash_file_delta = 1 << 20;
+    let np = raw_plan(&nb.build(), Some(TOTAL_DEFAULT), None);
+    assert_eq!(np.required_peak, p0, "non-winning upload row");
+    assert_eq!(np.required_min_available, base.required_min_available);
+}
+
+#[test]
+fn ram_auto_off_static_and_live_floors_and_validation() {
+    // raw coding so the 4 GiB RAM candidate passes static capacity at 124608 MiB
+    let mut b = builder_for("Q", "bf16", 327680, "dflash2");
+    b.ram = 4 * GIB;
+    b.coded_requested = false;
+    let inputs = b.build();
+    // invalid sub-block explicit requests fail even when skipped/under pressure
+    for bad in [1u64, (2u64 << 20) - 1] {
+        let mut badb = b.clone_builder();
+        badb.ram = bad;
+        let bi = badb.build();
+        let snap = MemorySnapshot { skip: true, ..snapshot(None, Some(0)) };
+        match MemoryPlan::build(&bi, &snap, &MarginPolicy::DEFAULT) {
+            Err(PlanError::Invalid(_)) => {}
+            other => panic!("{bad} bytes should be invalid: {other:?}"),
+        }
+    }
+    let mut okb = b.clone_builder();
+    okb.ram = 2 << 20;
+    assert!(MemoryPlan::build(&okb.build(), &snapshot(None, None), &MarginPolicy::DEFAULT).is_ok());
+
+    // find the requested-RAM live threshold
+    let with_ram = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    assert_eq!(with_ram.effective().ram_store_bytes, 4 * GIB);
+    let ram_min = with_ram.projections.ram.as_ref().unwrap().min_available;
+    // one byte short of the 8 GiB live floor: succeeds, RAM drops to 0 as a
+    // whole, snapshots and disk remain, exactly one auto-off line
+    let short = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(ram_min - 1));
+    assert_eq!(short.effective().ram_store_bytes, 0);
+    assert!(short.effective().snapshots && short.effective().disk);
+    let ram_offs: Vec<_> = short.auto_offs.iter().filter(|a| a.feature == "prefix RAM").collect();
+    assert_eq!(ram_offs.len(), 1, "{:?}", short.auto_offs);
+    let line = ram_offs[0].line();
+    assert!(line.contains("requested=4.0GiB") && line.contains("effective=0"), "{line}");
+    assert!(line.contains("live headroom"), "{line}");
+    // equality keeps the requested arena
+    let exact = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(ram_min));
+    assert_eq!(exact.effective().ram_store_bytes, 4 * GIB);
+    assert!(exact.auto_offs.is_empty());
+
+    // snapshots-only late sample: pending + snapshots + ring + 512 MiB − 1
+    // refuses; equality passes (RAM zero cannot help mandatory rows)
+    let mut sb = builder_for("Q", "bf16", 327680, "dflash2");
+    sb.ram = 0;
+    sb.coded_requested = false;
+    let si = sb.build();
+    let mut sp = raw_plan(&si, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let pending = 12_345u64;
+    let snapshots = sp.layout.prefix_snapshot_bytes;
+    let ring = sp.layout.disk_ring_bytes;
+    let mandatory = snapshots + ring + pending;
+    let mapped = sp.layout.kv_counted;
+    let r = sp.prepare_prefix(4, 0, true, Some(mandatory + LATE_MARGIN - 1), false, pending, mapped);
+    assert!(r.is_err(), "one byte below LATE_MARGIN must refuse");
+    assert!(sp.prepare_prefix(4, 0, true, Some(mandatory + LATE_MARGIN), false, pending, mapped).is_ok());
+}
+
+#[test]
+fn static_projection_is_invariant_across_live_samples() {
+    let inputs = builder_for("Q", "fp8", 655360, "dflash2").build();
+    let p115 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let p35 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(35 * GIB));
+    assert_eq!(p115.required_peak, p35.required_peak);
+    assert_eq!(p115.required_min_available, p35.required_min_available);
+    assert_eq!(p115.projections.static_choices, p35.projections.static_choices);
+    assert_eq!(p115.minima(), p35.minima());
+    assert!(p35.projections.required_refusal.is_some(), "35 GiB refuses the published maximum");
+    assert!(p115.projections.required_refusal.is_none());
+}
+
+#[test]
+fn skipped_and_missing_samples_keep_structural_validation() {
+    let inputs = builder_for("Q", "bf16", 327680, "dflash2").build();
+    let mut snap = snapshot(Some(TOTAL_DEFAULT), Some(0));
+    snap.skip = true;
+    assert!(MemoryPlan::check(&inputs, &snap, &MarginPolicy::DEFAULT).is_ok());
+    // unknown available passes the live comparison
+    let snap_none = snapshot(Some(TOTAL_DEFAULT), None);
+    assert!(MemoryPlan::check(&inputs, &snap_none, &MarginPolicy::DEFAULT).is_ok());
+    // structural errors are not bypassed by skip
+    let mut bad = inputs.clone();
+    bad.kv_pool = Some(8 * GIB);
+    bad.granularity = 0;
+    let snap_bad = MemorySnapshot { skip: true, ..snapshot(None, None) };
+    assert!(matches!(
+        MemoryPlan::build(&bad, &snap_bad, &MarginPolicy::DEFAULT),
+        Err(PlanError::Invalid(_))
+    ));
+    // partial weights never report a verified fit
+    let mut partial = inputs.clone();
+    partial.weights.warmable = 0;
+    partial.weights.partial = true;
+    let pp = raw_plan(&partial, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    assert!(pp.projections.required_refusal.as_deref().is_some_and(|r| r.contains("partial/unknown")));
+    assert!(MemoryPlan::check(&partial, &snapshot(Some(TOTAL_DEFAULT), Some(115 * GIB)), &MarginPolicy::DEFAULT).is_err());
+}
+
+#[test]
+fn deferred_shared_exports_exist() {
+    // A small compile-time guard that the compatibility exports are still
+    // root-accessible for the CLI and the engine.
+    let _ = crate::memplan::STARTUP_UNMODELED;
+}
+
+#[test]
+fn resolve_facts_is_consistent() {
+    // Layout facts must expose the checked invariants the policy relies on.
+    let inputs = builder_for("Q", "bf16", 327680, "dflash2").build();
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let f: &LayoutFacts = &p.layout;
+    assert!(f.required_peak > 0);
+    assert!(f.dense_pack_bytes > f.dense_slab_bytes);
+    assert!(f.both_pack_bytes > f.both_slab_bytes);
+    assert!(f.both_slab_bytes > f.dense_slab_bytes);
+    let _ = RowKind::Required;
+}
+
+#[test]
+fn warm_budget_deltas_follow_the_pool_clamp_and_selected_slab() {
+    let gib = |b: u64| format!("{:.4}", b as f64 / GIB as f64);
+    let budget = |p: &MemoryPlan, slab: u64| (TOTAL_DEFAULT - p.layout.warm_claim_without_slab - slab) as f64 / GIB as f64;
+    // Q 4x10432 MTP cap64: counted 1.117188 GiB; raw 109.0331; selected H 105.5526
+    let mut q = Builder::qwen("bf16", 10432, "mtp");
+    q.cap = Some(64 * GIB);
+    q.prefix = false;
+    q.vision = false;
+    q.disk = false;
+    let qi = q.build();
+    let qp = raw_plan(&qi, Some(TOTAL_DEFAULT), None);
+    assert_eq!(format!("{:.6}", qp.layout.kv_counted as f64 / GIB as f64), "1.117188");
+    assert_eq!(gib((TOTAL_DEFAULT - qp.layout.warm_claim_without_slab) as u64), "109.0331");
+    assert_eq!(gib((TOTAL_DEFAULT - qp.layout.warm_claim_without_slab - qp.layout.both_slab_bytes) as u64), "105.5526");
+    assert!(qp.projections.static_choices.hc_coded && qp.projections.static_choices.dense_coded);
+    // Q 4x10432 off cap64: counted 1.015625; raw 109.1347; selected H 105.7167
+    let mut qoff = q.clone_builder();
+    qoff.drafter = "off";
+    let qoi = qoff.build();
+    let qop = raw_plan(&qoi, Some(TOTAL_DEFAULT), None);
+    assert_eq!(format!("{:.6}", qop.layout.kv_counted as f64 / GIB as f64), "1.015625");
+    assert_eq!(gib((TOTAL_DEFAULT - qop.layout.warm_claim_without_slab) as u64), "109.1347");
+    assert_eq!(gib((TOTAL_DEFAULT - qop.layout.warm_claim_without_slab - qop.layout.both_slab_bytes) as u64), "105.7167");
+    // I 4x10432 DSpark / off cap64
+    let mut i = Builder::inkling("bf16", 10432, "dspark");
+    i.cap = Some(64 * GIB);
+    i.prefix = false;
+    i.vision = false;
+    i.disk = false;
+    let ip = raw_plan(&i.build(), Some(TOTAL_DEFAULT), None);
+    assert_eq!(format!("{:.6}", ip.layout.kv_counted as f64 / GIB as f64), "1.546875");
+    assert_eq!(gib((TOTAL_DEFAULT - ip.layout.warm_claim_without_slab) as u64), "105.1487");
+    assert_eq!(gib((TOTAL_DEFAULT - ip.layout.warm_claim_without_slab) as u64), "105.1487");
+    let mut ioff = i.clone_builder();
+    ioff.drafter = "off";
+    let iop = raw_plan(&ioff.build(), Some(TOTAL_DEFAULT), None);
+    assert_eq!(format!("{:.6}", iop.layout.kv_counted as f64 / GIB as f64), "1.375000");
+    assert_eq!(gib((TOTAL_DEFAULT - iop.layout.warm_claim_without_slab) as u64), "106.2062");
+    // Q/F 32x131072 pooled cap8 (counted in full), MTP and fp8 off
+    for (model, dtype, drafter) in [("Q", "bf16", "mtp"), ("F", "bf16", "mtp"), ("Q", "fp8", "off")] {
+        let mut b = builder_for(model, dtype, 131072, drafter);
+        b.slots = 32;
+        b.cap = Some(8 * GIB);
+        b.prefix = false;
+        b.vision = false;
+        b.disk = false;
+        let p = raw_plan(&b.build(), Some(TOTAL_DEFAULT), None);
+        assert_eq!(p.layout.kv_counted, 8 * GIB);
+        assert_eq!(gib((TOTAL_DEFAULT - p.layout.warm_claim_without_slab) as u64), "100.4596");
+        let sel = if p.layout.both_slab_bytes > p.layout.dense_slab_bytes {
+            p.layout.both_slab_bytes
+        } else {
+            p.layout.dense_slab_bytes
+        };
+        let want = if drafter == "mtp" { "96.9792" } else { "97.0417" };
+        assert_eq!(gib((TOTAL_DEFAULT - p.layout.warm_claim_without_slab - sel) as u64), want, "{model} {dtype} {drafter}");
+    }
+    let _ = budget;
+}
+
+#[test]
+fn old_new_boundaries_at_equality_and_one_byte_including_newly_admitted() {
+    // Negative diff (newly admitted interval): bare Q/fp8 640k MTP
+    let mut b = builder_for("Q", "fp8", 655360, "mtp");
+    b.prefix = false;
+    b.vision = false;
+    b.disk = false;
+    let inputs = b.build();
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+    let new = 114_722_957_080u64;
+    let old = 115_616_454_824u64;
+    assert_eq!(p.required_min_available, new);
+    assert!(new < old, "negative diff opens [new, old)");
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(new)).is_ok());
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(new - 1)).is_err());
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(old - 1)).is_ok(), "newly admitted interval");
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(old)).is_ok());
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(old + 1)).is_ok());
+    // Positive diff: F/bf16 768k MTP with prefix (old < new)
+    let mut b = builder_for("F", "bf16", 786432, "mtp");
+    b.vision = false;
+    b.disk = false;
+    let inputs = b.build();
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), None);
+    let new = p.required_min_available;
+    let old = 123_450_037_416u64;
+    assert_eq!(new, 123_589_640_984u64);
+    assert!(new > old, "positive diff closes [old, new)");
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(old)).is_err());
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(new - 1)).is_err());
+    assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(new)).is_ok());
+}
+
+#[test]
+fn optional_floors_warmer_and_negative_headroom_boundaries() {
+    // dense 8 GiB, HC 9 GiB live floors at equality and one byte below
+    let inputs = builder_for("Q", "bf16", 327680, "dflash2").build();
+    let base = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let dmin = base.projections.dense.as_ref().unwrap().min_available;
+    let hmin = base.projections.hc.as_ref().unwrap().min_available;
+    let at_h = raw_plan(&inputs, None, Some(hmin));
+    assert!(at_h.effective().dense_coded && at_h.effective().hc_coded);
+    let below_h = raw_plan(&inputs, None, Some(hmin - 1));
+    assert!(below_h.effective().dense_coded && !below_h.effective().hc_coded);
+    let at_d = raw_plan(&inputs, None, Some(dmin));
+    assert!(at_d.effective().dense_coded && !at_d.effective().hc_coded);
+    let below_d = raw_plan(&inputs, None, Some(dmin - 1));
+    assert!(!below_d.effective().dense_coded);
+    assert!(below_d.auto_offs.iter().any(|a| a.feature == "coded" && a.line().starts_with("[coded] off for this run: requested=dense+hc effective=raw reason=")));
+    assert!(below_h.auto_offs.iter().any(|a| a.feature == "coded hc" && a.line().starts_with("[coded] hc off for this run: requested=dense+hc effective=dense reason=")));
+
+    // negative total-based forecast: optional choices blocked, raw still fits
+    let inputs = builder_for("Q", "fp8", 655360, "dflash2").build();
+    let p = raw_plan(&inputs, Some(106 * GIB), None);
+    assert!(p.projections.required_refusal.is_none());
+    assert!(!p.projections.static_choices.dense_coded);
+    let h = p.projections.hc.as_ref().unwrap();
+    assert!(!h.static_ok);
+    assert!(h.reason.as_deref().is_some_and(|r| r.contains("corrected forecast")), "{h:?}");
+
+    // zero snapshots: no snapshot pool row and a smaller peak
+    let mut zb = builder_for("Q", "bf16", 327680, "dflash2");
+    zb.checkpoints = 0;
+    zb.vision = false;
+    zb.disk = false;
+    zb.coded_requested = false;
+    let z = raw_plan(&zb.build(), Some(TOTAL_DEFAULT), None);
+    assert_eq!(z.layout.prefix_snapshot_bytes, 0);
+    assert_eq!(z.rows.iter().filter(|r| r.owner == "prefix cache").count(), 0);
+    // absent MTP head means no MTP rows even if requested
+    let mut mb = builder_for("Q", "bf16", 327680, "mtp");
+    mb.prefix = false;
+    mb.vision = false;
+    mb.disk = false;
+    mb.coded_requested = false;
+    let mut mi = mb.build();
+    mi.qwen.as_mut().unwrap().has_mtp = false;
+    let mp = raw_plan(&mi, None, None);
+    assert!(mp.rows.iter().all(|r| !r.owner.starts_with("mtp")));
+}
+
+#[test]
+fn report_lines_are_stable_and_downgrades_use_the_shared_format() {
+    let inputs = builder_for("Q", "bf16", 393216, "dflash2").build();
+    let a = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let b = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    assert_eq!(a.report_lines(), b.report_lines());
+    let ar = a.report_lines();
+    let minima: Vec<&String> = ar.iter().filter(|l| l.contains("minimum MemAvailable")).collect();
+    assert_eq!(minima.len(), 1);
+    assert!(minima[0].contains("boot ") && minima[0].contains("keep_dense ") && minima[0].contains("keep_hc "));
+    assert!(ar.iter().any(|l| l.starts_with("[memory] effective_peak_bytes=")));
+    // identical inputs at a lower live sample keep the same three minima text
+    let c = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(35 * GIB));
+    let cr = c.report_lines();
+    let min_c: Vec<&String> = cr.iter().filter(|l| l.contains("minimum MemAvailable")).collect();
+    assert_eq!(minima, min_c);
+}

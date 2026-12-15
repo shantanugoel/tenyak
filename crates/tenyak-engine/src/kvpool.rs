@@ -97,6 +97,31 @@ pub struct KvStats {
     pub released_bytes: u64,
 }
 
+/// Committed bytes over `slots` of a slice of KV banks: the sum each slot
+/// holds in every bank.  Pure; shared by `Engine::kv_used` and the Qwen
+/// packing recheck.
+pub(crate) fn bank_committed_slots(banks: &[&crate::state::KvBank], slots: usize) -> usize {
+    (0..slots)
+        .map(|s| banks.iter().map(|b| b.kv_committed(s)).sum::<usize>())
+        .sum()
+}
+
+/// Qwen4's banks: the trunk QSA bank plus the optional MTP head's QSA bank; 0
+/// for a dense pool (its rows are charged in the state device bytes).
+pub(crate) fn qwen_bank_committed(
+    state: &crate::state::StatePool,
+    drafter: &crate::spec::Drafter,
+    slots: usize,
+) -> usize {
+    if !state.paged {
+        return 0;
+    }
+    match drafter.qsa_bank() {
+        Some(h) => bank_committed_slots(&[&state.qsa, h], slots),
+        None => bank_committed_slots(&[&state.qsa], slots),
+    }
+}
+
 impl crate::runner::Runtime {
     pub(crate) fn kv_quiesce(&self) -> Result<(), String> {
         self.stream
@@ -223,11 +248,7 @@ impl Engine {
             return 0;
         }
         let slots = self.slots();
-        self.kv_banks_with(|banks| {
-            (0..slots)
-                .map(|s| banks.iter().map(|b| b.kv_committed(s)).sum::<usize>())
-                .sum()
-        })
+        self.kv_banks_with(|banks| bank_committed_slots(banks, slots))
     }
 
     /// Budget left (0 for the dense layout).

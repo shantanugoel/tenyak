@@ -54,16 +54,18 @@ listed in each model's file as "absolute max, not recommended". Each config was 
    config that needs the last 6 GiB is reported as aborted, not pushed further.
 
 The KV cache is allocated up front, so the minimum is reached while the weights warm (Qwen4) or at the long prefill
-(Inkling) and does not depend much on how full the slot is. `memplan`'s "headroom" overstates what is really
-left by 8–9 GiB for Qwen4 and 9.5–10 GiB for Inkling (CUDA context, allocator slack and whatever else the plan leaves out),
-consistently across every run: a `memplan` headroom of about 17 GiB (Qwen4) or 18 GiB (Inkling) is what 8 GiB of real headroom takes.
-
-What the per-model tables are and are not: their rows are historical measurements (2026-12-13, binaries from `96bff14`),
-not re-measured by changes that only describe allocations and change none (#112); their `memplan` columns are the plan's
-arithmetic, not a measurement — it leaves out what it does not count (the CUDA context, allocator fragmentation, the
-cuBLASLt workspace and the lazily allocated buffers its own output lists), which is why the headroom overstates the real
-minimum; and the CLI's CUDA requirement differs per model: Qwen4's `memplan` touches no GPU, while Inkling's still asks the
-device for its memory and the VMM granularity (the GPU-free Inkling CLI is #113's).
+(Inkling) and does not depend much on how full the slot is. The memory plan is one itemised plan for both models
+(`memplan::MemoryPlan`, [DESIGN.md](../DESIGN.md#3-memory-plan)). Until #114 calibrates it, a fixed **2 GiB startup
+allowance** (`STARTUP_UNMODELED`) is added to the required peak; optional features (the dense/HC coded copy and the
+prefix store RAM) are held to an **8 GiB floor** of live `MemAvailable` (HC to 9 GiB, its 1 GiB live drift). `memplan`
+and the server startup log print the minimum `MemAvailable` to boot, to keep dense and to keep HC, plus one line per
+automatic downgrade. Boot smokes check the measured start and minimum against the logged `effective_peak_bytes`: a
+draw more than 2 GiB above the planned peak stops the change for review. The tightest recommended Qwen4 DFlash2
+preset (Qwen4 FP8, bf16 KV, 640k, vision and disk on) needs about 113 GiB free to keep dense coding and about 114.6 GiB
+for HC (it boots from 104.7 GiB). The historical tables below predate #112/#113; their old `memplan` columns
+overstated the real minimum by 8–9 GiB for Qwen4 and 9.5–10 GiB for Inkling (CUDA context, allocator slack and
+buffers the old plan left out), and are kept as dated observations, not as current guarantees. Both models plan
+GPU-free now: `memplan` reads configs, weight headers and `/proc/meminfo`, never CUDA or weight payloads.
 Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#verified-maximum-context-4-slots) and [`inkling-2-mini.md`](inkling-2-mini.md#verified-maximum-context-4-slots).
 
 ## Method

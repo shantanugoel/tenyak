@@ -494,7 +494,8 @@ impl Scheduler {
         if !self.is_idle() {
             return Err("enable the prefix cache before submitting requests".into());
         }
-        self.prefix = Some(PrefixCache::new(&self.engine, cfg)?);
+        let eff = self.engine.prepare_prefix_config(&cfg)?;
+        self.prefix = Some(PrefixCache::new_prepared(&self.engine, eff)?);
         self.engine.set_spec_settle(true);
         Ok(())
     }

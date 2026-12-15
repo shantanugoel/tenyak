@@ -56,8 +56,11 @@ how each number was taken.
 - **Daily multi-agent coding server, Qwen4:** FP8 checkpoint with the DFlash2
   drafter in `models/dflash2` (found next to the model; or `--drafter-dir DIR`),
   plus `--slots 4 --max-len 524288 --prefix-store-dir ~/.cache/tenyak/prefix-store
-  --prefix-store-gb 128`. The prefix store lives on NVMe, uses no RAM and survives
-  restarts of the same build. That leaves plenty of room: the FP8 checkpoint was verified up to
+  --prefix-store-gb 128`. The prefix store lives on NVMe (it keeps only a 4 × 64 MiB
+  pinned staging ring in RAM, 4 × 4 MiB under a 512 MiB budget; disk capacity is not RAM)
+  and survives restarts of the same build. `--prefix-cache-gb` is optional RAM: the memory
+  plan drops it as a whole to 0 below the 8 GiB free floor, keeping snapshots and disk
+  ([method](docs/bench/README.md#verified-maximum-context)). That leaves plenty of room: the FP8 checkpoint was verified up to
   4 × 704k with bf16 KV (9.7 GiB free at the minimum), or 4 × 1M with
   `--kv-cache-dtype fp8` (22.8 GiB free). The BF16 checkpoint fits 4 × 320k
   (11.1 GiB free), or 4 × 640k with `--kv-cache-dtype fp8` (9.2 GiB free).
@@ -65,13 +68,17 @@ how each number was taken.
   prefix-store flags. DSpark speculation is on by default. This leaves about
   31 GiB free. Verified maxima: 4 × 512k with bf16 KV (12.9 GiB free), or
   4 × 896k with `--kv-cache-dtype fp8` (12.9 GiB free). Past those the
-  headroom is thin, and a configuration that does not fit is refused at startup (Qwen4 too).
+  headroom is thin, and a configuration that does not fit is refused at startup (Qwen4 too;
+  the one memory plan's 2 GiB startup allowance and 8 GiB optional floor are in
+  [docs/bench/README.md](docs/bench/README.md#verified-maximum-context)).
 - **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter and
   `TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code. Both
   numbers predate the coded weights (#60) and were not re-measured, so they do
   not compare with the 72.2 tok/s in the table above.
 - **Many users:** Qwen4 FP8 with `--slots 32 --max-len 131072 --kv-cache-gb 8
-  --prefix-checkpoints 1`, for about 134 tok/s in total.
+  --prefix-checkpoints 1`, for about 134 tok/s in total. Snapshots are charged
+  separately from the KV budget as slots × checkpoints × the aligned snapshot size
+  (dropping from 4 to 1 checkpoint saves 3/4 of that pool).
 
 ## Run it
 

@@ -68,13 +68,13 @@ cargo test  --release -p tenyak-serve
 | `--cors-origin ORIGIN` | none | allow browser calls from `scheme://host[:port]`, or `*`; repeatable or comma-separated |
 | `--responses-store N` | 64 | `/v1/responses` keeps the last N responses in memory for `previous_response_id`; 0 keeps none |
 | `--no-prefix-cache` | | prefill every prompt from scratch (see "Prefix cache") |
-| `--prefix-checkpoints N` | 4 | recurrent-state snapshots in the pool per slot (one pool of N × `--slots`), 61.6 MiB each; 0 keeps only each slot's live end |
+| `--prefix-checkpoints N` | 4 | recurrent-state snapshots in the pool per slot (one pool of N × `--slots`), each the slot's 256-aligned state (~61.6 MiB on Qwen4, ~176.8 MiB on Inkling, +10.3 MiB with DFlash2); the pool is charged separately even with `--kv-cache-gb`, so one checkpoint on 32 slots is 32 × the aligned segment instead of 128 ×; 0 keeps only each slot's live end |
 | `--prefix-min-split N` | 2048 | a chat message boundary is snapshotted only N+ tokens past the previous cache point (each costs a miss ~0.25 s of TTFT) |
 | `--prefix-min-spacing N` | 8192 | message boundaries between the first and the last: only N+ tokens apart |
 | `--prefix-reply-every N` | 64 | a request that is still generating snapshots its live end every N committed tokens (two kept per slot), so a next turn sent before the reply is done resumes near its end instead of at the previous prompt's end; 0 = off |
-| `--prefix-cache-gb G` | off | a prefix store of G GiB, allocated at startup: an idle slot about to lose its cached state is copied there at its actual length, and prompts resume from it too, so more conversations stay warm than there are slots (see "Prefix store") |
-| `--prefix-store-dir DIR` | off | `O_DIRECT` disk spill tier for the prefix store (must live on an `O_DIRECT`-capable filesystem, e.g. NVMe): spills evicted/idle prefixes to disk with zero OS page-cache footprint, survives restarts of the same build (model/KV/drafter fingerprint **and** its numerics identity; see "Prefix store") |
-| `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` |
+| `--prefix-cache-gb G` | off | a prefix store RAM arena of G GiB (whole 2 MiB blocks), allocated at startup: an idle slot about to lose its cached state is copied there at its actual length, and prompts resume from it too, so more conversations stay warm than there are slots (see "Prefix store"). It is optional: below the 8 GiB free floor the memory plan drops the whole request to 0 (never an intermediate size) with one `[memory] prefix RAM requested=... effective=0 reason=...` line, keeping snapshots and the disk tier; an explicit positive sub-block request is refused |
+| `--prefix-store-dir DIR` | off | `O_DIRECT` disk spill tier for the prefix store (must live on an `O_DIRECT`-capable filesystem, e.g. NVMe): spills evicted/idle prefixes to disk with zero OS page-cache footprint, allocates a **4 × 64 MiB pinned staging ring** in RAM (4 × 4 MiB when the disk budget is below 512 MiB; `--prefix-cache-gb 0` is disk-only), and survives restarts of the same build (model/KV/drafter fingerprint **and** its numerics identity; see "Prefix store") |
+| `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` (disk capacity is not RAM) |
 | `--prefix-store-ttl S` | 604800 | TTL in seconds for disk prefix entries (7 days; 0 disables expiry) |
 | `--prefix-store-trust-build` | off | development only: restore disk entries written by another kernel build or numerics epoch, and tag what this process writes so no normal run ever restores it; outputs can differ from a cold run. Needs `--prefix-store-dir` |
 | `--prefix-store-prune` | | remove this model's disk entries from other builds, which are otherwise kept outside the budget; needs `--prefix-store-dir` and the directory to itself (refused while another tenyak process has it open) |
@@ -563,8 +563,10 @@ request that arrives while another one is still prefilling a prefix they
 share waits for it to get there, then copies it.
 
 Memory: the KV of a slot is the cache (no extra memory); the snapshots are
-one pool of `--prefix-checkpoints` × `--slots` × 61.6 MiB (+10.3 MiB each
-with DFlash2), printed at startup.  A full pool evicts a slot's shallow
+one pool of `--prefix-checkpoints` × `--slots` × the aligned snapshot segment
+(~61.6 MiB on Qwen4, ~176.8 MiB on Inkling, +10.3 MiB with DFlash2), printed at
+startup. It is charged outside `--kv-cache-gb` too, so lower `--prefix-checkpoints`
+with many slots (one checkpoint on 32 slots is 32 segments, not 128).  A full pool evicts a slot's shallow
 snapshots first, then ones several slots share (the system block), and only
 then a slot's deepest (its prompt end): see `docs/DESIGN.md` §5.1.  With
 `--prefix-reply-every` (64) a request that is still generating also keeps a
@@ -614,10 +616,13 @@ are let go).  Raising `--slots` (with `--kv-cache-gb`, so slots are cheap) also
 keeps more conversations warm, but each slot also takes its 61.6 MiB of
 state and `--prefix-checkpoints` snapshots for good, and admits that many
 requests at once; the store decouples the two (`docs/DESIGN.md` §5.8).
-The RAM arena is not persisted across restarts. Adding `--prefix-store-dir DIR`
+The RAM arena is not persisted across restarts and is held to the 8 GiB optional
+floor: under pressure the plan drops the whole request to 0 with one `[memory]`
+auto-off line while keeping snapshots and disk. Adding `--prefix-store-dir DIR`
 (with `--prefix-store-gb G`, default 64 GiB, and `--prefix-store-ttl S`, default
 7 days) enables an `O_DIRECT` NVMe spill tier behind it — either as write-behind
-L2 under `--prefix-cache-gb G` or standalone with `--prefix-cache-gb 0`.
+L2 under `--prefix-cache-gb G` or standalone with `--prefix-cache-gb 0` — and
+allocates its 4 × 64 MiB pinned staging ring (4 × 4 MiB under a 512 MiB budget).
 Files (`entry-<uid>.tpx`) are written and read strictly with `O_DIRECT` (probed
 at startup; `tmpfs` is refused so the n-gram page cache is never evicted),
 per-256 KiB chunk checksummed, and tagged with a SHA-256 fingerprint of the
@@ -667,12 +672,15 @@ dense (`docs/bench/qwen4-35b-a3b.md`).  What changes:
   A request that cannot grow even alone ends with `length`;
 * `max_len` is rounded up to a multiple of 2048;
 * the prefix-cache snapshot pool is still `--prefix-checkpoints` × `--slots`
-  × 61.6 MiB, outside the budget: lower it with many slots;
-* the budget must fit beside the weights at start-up: it is counted in full,
-  or as all slots at `--max-len` when that is smaller, even though pages are
+  × the aligned segment (~61.6 MiB on Qwen4, ~176.8 MiB on Inkling, +10.3 MiB
+  with DFlash2), outside the budget: lower `--prefix-checkpoints` with many
+  slots (one checkpoint saves 3/4 of the pool);
+* the budget must fit beside the weights at start-up: it is counted as the
+  reachable maximum (`slots × one slot's KV at max_len`, including the MTP or
+  DSpark draft bank), clamped to the configured cap, even though pages are
   mapped on demand (idle slots keep their cached prefixes until the room is
   needed, so a busy server fills it).  A budget that does not fit is refused,
-  not over-committed.
+  not over-committed; `memplan` prints the same static and live plan.
 
 The startup log prints the budget and how many full-length sequences it
 would hold; `/health`'s `kv_cache` and the metrics below show it in use.

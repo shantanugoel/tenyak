@@ -1767,9 +1767,9 @@ class Gate:
         # build-identity, pick-chain, header-v3, verdict, removal-counter and directory-lock
         # tests -- plus #105's 12: 11 in `mixload.rs` and `MinAvail` in `memguard.rs` -- plus
         # #112's 46 buffer-table tests: 6 in `tenyak-cuda`'s `bufspec.rs`, 2 in its `coded.rs`, 1 for its `Lt` workspace row, 5 in the engine's Qwen4 owners, 2 in Inkling's, 1 for the DSpark drafter's state plan, 1 for its ingest growth, 3 for the MTP head, the DFlash2 drafter and the DSpark workspace tables, 16 for the vision / rollback / logits / spec-record / prefix owners, 1 for the coded projections and 8 for the store's reservation, mapping, promotion, staging, holder placement, import plan, import and export rows -- plus #108's 12 namespace tests: 11 in `tenyak-knobs` and the
-        # `ty_ns_find` agreement test in `tenyak-cuda`).
+        # `ty_ns_find` agreement test in `tenyak-cuda`) -- plus #113's net tests: removed the 8 old coded guard tests and 5 old Qwen4Plan/Qwen4 CLI-policy tests, added 18 pinned memory-plan tests in `memplan/pinned_tests.rs` and 1 pure residency-visitor test in `tenyak-model/src/store.rs`.
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=371, forbid="skipping")
+             min_passed=377, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1799,12 +1799,13 @@ class Gate:
             test("prefix fingerprint goldens",
                  ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_prefix_fingerprint"],
                  min_passed=2),
-            # the Qwen4 core owners' live buffers against the tables they allocated from; one GPU,
-            # so the tests run one at a time
+            # both models' core owners' live buffers against the tables they allocated from
+            # (Qwen4 workspace/state/rope and Inkling state/workspace); one GPU, so the tests
+            # run one at a time
             test("bufspec tables",
                  ["cargo", "test", "--release", "-q", "-p", "tenyak-engine", "--test", "gpu_bufspec",
                   "--", "--nocapture", "--test-threads=1"],
-                 min_passed=4, forbid="skipping"),
+                 min_passed=6, forbid="skipping"),
         ]
 
     def cpu_items(self):

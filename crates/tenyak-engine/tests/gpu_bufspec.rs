@@ -165,3 +165,69 @@ fn rope_table_allocates_its_rows() {
     rope.cos.copy_to_host(&mut want).expect("rope d2h");
     assert_eq!(cos, want);
 }
+
+fn inkling_cfg() -> tenyak_model::Inkling2TextConfig {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/tiny-inkling2");
+    match tenyak_model::ModelConfig::from_dir(&dir).expect("tiny inkling config").arch {
+        tenyak_model::ArchConfig::Inkling2Loop(tc) => *tc,
+        _ => panic!("not an Inkling config"),
+    }
+}
+
+#[test]
+fn inkling_state_pool_allocates_its_table() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = inkling_cfg();
+    for (slots, len, dt, paged) in [
+        (2usize, 64usize, KvDtype::Bf16, false),
+        (1, 256, KvDtype::Fp8, false),
+        (2, 4096, KvDtype::Bf16, true),
+    ] {
+        let ctx = format!("{slots}x{len} {} paged={paged}", dt.name());
+        let g = if paged { tenyak_cuda::VmmRange::granularity() } else { 1 };
+        let plan = tenyak_engine::runner::inkling2::Inkling2StatePool::plan(&cfg, slots, len, paged, dt)
+            .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        // the driver-granularity plan matches the pool and its table
+        let gplan = tenyak_engine::runner::inkling2::Inkling2StatePlan::with_granularity(&cfg, slots, len, paged, dt, g).unwrap();
+        assert_eq!(plan.max_len, gplan.max_len, "{ctx}");
+        let pool = tenyak_engine::runner::inkling2::Inkling2StatePool::build(&cfg, slots, len, paged, dt)
+            .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        let table = BufTable::from_rows("inkling2 state", gplan.specs());
+        table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        let live = pool.buffers();
+        assert_eq!(live.len(), table.rows().len(), "{ctx}");
+        for (row, (name, backing, bytes, base)) in table.rows().iter().zip(&live) {
+            assert_eq!(row.spec.name, *name, "{ctx}");
+            assert_eq!(row.backing, *backing, "{ctx}: {name}");
+            assert_eq!(row.spec.bytes, *bytes, "{ctx}: {name}");
+            assert!(*bytes == 0 || !base.is_null(), "{ctx}: {name}");
+        }
+        assert_eq!(pool.device_bytes(), gplan.device_bytes(), "{ctx}");
+        assert_eq!(pool.per_slot_bytes(), (gplan.fixed_per_slot(), gplan.per_token()), "{ctx}");
+    }
+}
+
+#[test]
+fn inkling_workspace_allocates_its_table() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = inkling_cfg();
+    let n_block = cfg.n_layers_per_attn_res_block.max(1);
+    let pre = (0..cfg.loop_config.core_start).filter(|l| l.is_multiple_of(n_block)).count();
+    for (t, rows) in [(1usize, 1usize), (17, 5), (256, 16)] {
+        let ctx = format!("t={t} rows={rows}");
+        let ws = tenyak_engine::runner::inkling2::Inkling2Workspace::new(&cfg, t, rows, pre)
+            .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        let table = tenyak_engine::runner::inkling2::workspace_rows(&cfg, t, rows, pre, 16);
+        table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        let live = ws.buffers();
+        assert_eq!(live.len(), table.rows().len(), "{ctx}");
+        for (row, (name, index, buf)) in table.rows().iter().zip(&live) {
+            assert_eq!((row.spec.name, row.index), (*name, *index), "{ctx}");
+            assert_eq!(row.spec.bytes, buf.bytes(), "{ctx}: {name}");
+            assert_eq!(row.backing, BufBacking::Device, "{ctx}: {name}");
+            assert!(buf.bytes() == 0 || !buf.as_ptr().is_null(), "{ctx}: {name}");
+        }
+        assert_eq!(ws.device_bytes(), table.total(BufBacking::Device).unwrap(), "{ctx}");
+        assert_eq!(ws.device_bytes(), tenyak_engine::runner::inkling2::Inkling2Workspace::plan_bytes(&cfg, t, rows, pre), "{ctx}");
+    }
+}

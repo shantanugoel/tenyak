@@ -238,16 +238,15 @@ instead of 32.0 + 4.0: 1.76× as many tokens in the same memory. `memplan` print
 the table for every format. The paged pool rounds each slot's slice up to a
 whole page (at most 32 MiB per slot), so small contexts save a little less.
 
-`memplan` plans Inkling arithmetically and allocates nothing. It counts the
-DSpark drafter's state (one full-attention layer, 4 KiB/token), the workspace
-and the prefix-cache snapshot pool, and it judges the plan against
-`MemAvailable` less a 4 GiB margin as well as against the device total.
-`tenyak-serve` (`Engine`) runs the same check before it allocates anything or
-starts promoting weights. A configuration that does not fit fails at startup
-with a message naming the parts, instead of being OOM-killed
-(`TENYAK_SKIP_MEMGUARD=1` skips the check). Up to v0.8.0, `memplan` left out the
-drafter's 8 GiB and the snapshot pool. That is why it showed 34 GiB of headroom
-at 4 × 512k when about 12 GiB was really free.
+`memplan` plans Inkling arithmetically and allocates nothing, GPU-free like Qwen4 (no CUDA, no holder import).
+It counts the DSpark drafter's state (one full-attention layer, 4 KiB/token), its workspace and derived copies,
+the vision tower, the workspace, the prefix-cache snapshot pool and rollback, and applies the same one plan as
+Qwen4: a fixed provisional 2 GiB startup allowance above the required peak, and an 8 GiB optional floor
+(HC 9 GiB where applicable). `tenyak-serve` (`Engine`) runs the same check before it allocates anything or starts
+promoting weights. A configuration that does not fit fails at startup with its itemised rows instead of being
+OOM-killed (`TENYAK_SKIP_MEMGUARD=1` skips the check). Up to v0.8.0, `memplan` left out the drafter's 8 GiB and
+the snapshot pool; with the itemised plan the fp8 1M row with vision and disk needs about **114.3 GiB** free to
+start (the old guidance said about 113 GiB).
 
 ### Verified maximum context (4 slots)
 
@@ -268,15 +267,15 @@ tools/gpu --exclusive ./target/release/tenyak-serve --model models/inkling-2-min
 | fp8 | 768k | 88.5 / 33.2 | 23.49 | pass; 725k-token prompt, 1,254 s |
 | fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93** | **recommended max**; 840k-token prompt, 1,559 s |
 | fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s |
-| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (the start-up guard wants about 113 GiB available) |
+| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (the historical guard wanted about 113 GiB available; the itemised plan with vision + disk needs about 114.3 GiB) |
 
 Every passing run: four short chats correct, the long answer a correct one-sentence summary of the corpus, the three
 streaming slots kept decoding during the long prefill, a short chat correct afterwards, `oom_kill` unchanged. (The first
 384k run's long answer was empty: the 64-token cap ended inside Inkling's reasoning. The memory numbers stand; the re-run
 at 512k and the fp8 runs allowed 1,500 tokens.) `memplan`'s headroom overstated the real minimum by 9.5–10.1 GiB in every run
-that completed, so about 18 GiB of plan headroom is what 8 GiB of real `MemAvailable` takes. The rows are historical and the
-`memplan` columns are the plan's arithmetic, not a measurement: [`README.md`](README.md#verified-maximum-context) says
-what the plan leaves out and what the Inkling CLI still asks the device for.
+that completed, so about 18 GiB of old plan headroom is what 8 GiB of real `MemAvailable` took. The rows are historical
+and the `memplan` columns are the old plan's arithmetic, not a measurement:
+[`README.md`](README.md#verified-maximum-context) describes the itemised plan and its provisional allowances.
 
 ## Boot
 

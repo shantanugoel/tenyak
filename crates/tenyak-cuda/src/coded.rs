@@ -260,6 +260,14 @@ impl SlabLayout {
         Self::with_reserve(shapes, &vec![100; shapes.len()])
     }
 
+    /// [`SlabLayout::new`] with each matrix's raw-block share (percent) given.
+    /// Shared by the packer, the dense-only projection and the full layout so
+    /// all three walk the same source eligibility, divisors and alignment.
+    pub fn with_raw_pcts(shapes: &[(usize, usize, i32)], raw_pcts: &[u64]) -> Self {
+        assert_eq!(shapes.len(), raw_pcts.len(), "one raw-block share per matrix");
+        Self::with_reserve(shapes, &raw_divisors(raw_pcts))
+    }
+
     /// `divs[i]`: the raw table of matrix `i` holds `blocks / divs[i]` raw blocks (100 = the 1 % rule).
     fn with_reserve(shapes: &[(usize, usize, i32)], divs: &[usize]) -> Self {
         let mut items = Vec::with_capacity(shapes.len());
@@ -311,8 +319,7 @@ pub fn slab_bytes(shapes: &[(usize, usize, i32)]) -> usize {
 
 /// [`slab_bytes`] with the raw-block share (percent) each matrix is held to.
 pub fn slab_bytes_with(shapes: &[(usize, usize, i32)], raw_pcts: &[u64]) -> usize {
-    assert_eq!(shapes.len(), raw_pcts.len(), "one raw-block share per matrix");
-    SlabLayout::with_reserve(shapes, &raw_divisors(raw_pcts)).bytes
+    SlabLayout::with_raw_pcts(shapes, raw_pcts).bytes
 }
 
 // ------------------------------------------------------------------ packer
