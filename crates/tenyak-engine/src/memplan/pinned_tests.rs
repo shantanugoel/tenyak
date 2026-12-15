@@ -411,7 +411,7 @@ fn published_rows_pin_verdicts_thresholds_and_choices_at_115_gib() {
 fn six_recommended_maxima_boot_at_110_gib() {
     let maxima = [
         ("Q", "bf16", 327680, "dflash2", 110563480248u64 + BOOT_DELTA),
-        ("Q", "fp8", 655360, "dflash2", 112408968376 + BOOT_DELTA),
+        ("Q", "fp8", 589824, "dflash2", 110_772_141_752u64),
         ("F", "bf16", 720896, "dflash2", 111779297976 + BOOT_DELTA),
         ("F", "fp8", 1048576, "dflash2", 98031416504 + BOOT_DELTA),
         ("I", "bf16", 524288, "dspark", 112020039540 + BOOT_DELTA),
@@ -428,10 +428,14 @@ fn six_recommended_maxima_boot_at_110_gib() {
 }
 
 #[test]
-fn recommended_dflash2_presets_keep_dense_and_hc_in_static_and_live_at_115() {
+fn recommended_dflash2_presets_boot_time_admission_keeps_dense_and_hc_at_115() {
+    // Startup (boot-time) admission projections at a 115 GiB sample only:
+    // the pack-time live recheck can still drop HC, and dense when the measured
+    // live start-memory requirement is not met (the unmodeled draw is not part
+    // of these static/live plan projections).
     let recs = [
         ("Q", "bf16", 327680),
-        ("Q", "fp8", 655360),
+        ("Q", "fp8", 589824),
         ("F", "bf16", 720896),
         ("F", "fp8", 1048576),
     ];
@@ -447,7 +451,7 @@ fn recommended_dflash2_presets_keep_dense_and_hc_in_static_and_live_at_115() {
         assert!(h.static_ok && h.live_ok, "{model} {dtype} {len}: {h:?}");
         assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(p.required_min_available)).is_ok());
     }
-    // The display thresholds for the tightest preset (Qwen FP8 bf16 640k).
+    // The display thresholds for the published Qwen BF16, fp8 KV, 640k row.
     let inputs = builder_for("Q", "fp8", 655360, "dflash2").build();
     let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
     let m = p.minima();
@@ -474,10 +478,11 @@ fn recommended_dflash2_presets_keep_dense_and_hc_in_static_and_live_at_115() {
 }
 
 #[test]
-fn mtp_at_recommended_lengths_at_115_pins_dense_vs_raw() {
+fn mtp_at_recommended_lengths_and_published_640k_at_115_pins_dense_vs_raw() {
     let cases = [
         ("F", "bf16", 720896, "R"),
         ("Q", "bf16", 327680, "R"),
+        ("Q", "fp8", 589824, "D"),
         ("Q", "fp8", 655360, "R"),
         ("F", "fp8", 1048576, "H"),
     ];
@@ -1042,6 +1047,7 @@ fn report_lines_are_stable_and_downgrades_use_the_shared_format() {
     let minima: Vec<&String> = ar.iter().filter(|l| l.contains("minimum MemAvailable")).collect();
     assert_eq!(minima.len(), 1);
     assert!(minima[0].contains("boot ") && minima[0].contains("keep_dense ") && minima[0].contains("keep_hc "));
+    assert!(minima[0].contains("(plan-level)"));
     assert!(ar.iter().any(|l| l.starts_with("[memory] effective_peak_bytes=")));
     assert!(ar.iter().any(|l| l == &format!("[memory] required_peak_bytes={}", a.required_peak)));
     assert!(ar.iter().any(|l| l.contains("phases:") && l.contains("Boot=") && l.contains("Warm=") && l.contains("Steady=") && l.contains("LongPrefill=")));
@@ -1050,4 +1056,39 @@ fn report_lines_are_stable_and_downgrades_use_the_shared_format() {
     let cr = c.report_lines();
     let min_c: Vec<&String> = cr.iter().filter(|l| l.contains("minimum MemAvailable")).collect();
     assert_eq!(minima, min_c);
+}
+
+#[test]
+fn recheck_packing_640k_drops_hc_then_dense_and_keeps_dense_above_116_gib() {
+    let inputs = builder_for("Q", "fp8", 655360, "dflash2").build();
+    let base = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    assert!(base.effective().dense_coded && base.effective().hc_coded);
+    let outstanding = base.layout.lazy_extra_bytes;
+
+    // The measured 10.8346 GiB pack-time sample: HC first, then dense.
+    let mut low = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let drops = low.recheck_packing(
+        Some((10.8346 * GIB as f64) as u64),
+        false,
+        0,
+        0,
+        outstanding,
+    );
+    assert_eq!(drops.len(), 2, "Q BF16 fp8 640k at 10.8346 GiB");
+    assert_eq!(drops[0].feature, "coded hc");
+    assert_eq!(drops[1].feature, "coded");
+    assert!(!low.effective().dense_coded && !low.effective().hc_coded);
+
+    // At 11.6 GiB HC goes but dense stays.
+    let mut mid = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let drops = mid.recheck_packing(
+        Some((11.6 * GIB as f64) as u64),
+        false,
+        0,
+        0,
+        outstanding,
+    );
+    assert_eq!(drops.len(), 1, "Q BF16 fp8 640k at 11.6 GiB");
+    assert_eq!(drops[0].feature, "coded hc");
+    assert!(mid.effective().dense_coded && !mid.effective().hc_coded);
 }

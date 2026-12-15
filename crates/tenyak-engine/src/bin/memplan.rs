@@ -49,7 +49,7 @@ usage: memplan MODEL_DIR [options]\n\
 \n\
 Both models plan GPU-free.  The report has a static-capacity section (invariant\n\
 across MemAvailable samples) and a live-admission section (what this machine\n\
-admits now), plus minimum MemAvailable to boot / keep dense / keep HC and one\n\
+admits now), plus minimum MemAvailable to boot and the plan-level figures to keep dense / keep HC and one\n\
 line for every automatic downgrade."
     );
     std::process::exit(0);
@@ -435,7 +435,7 @@ fn main() {
     );
     if let Some(d) = &plan.projections.dense {
         println!(
-            "  dense peak {} ({:.4} GiB): static {}; min MemAvailable to keep dense {:.4} GiB{}",
+            "  dense peak {} ({:.4} GiB): static {}; plan-level min MemAvailable to keep dense {:.4} GiB{}",
             d.whole_peak,
             gib(d.whole_peak),
             if d.static_ok { "ok" } else { "blocked" },
@@ -445,7 +445,7 @@ fn main() {
     }
     if let Some(h) = &plan.projections.hc {
         println!(
-            "  HC peak {} ({:.4} GiB): static {}; min MemAvailable to keep HC {:.4} GiB{}",
+            "  HC peak {} ({:.4} GiB): static {}; plan-level min MemAvailable to keep HC {:.4} GiB{}",
             h.whole_peak,
             gib(h.whole_peak),
             if h.static_ok { "ok" } else { "blocked" },

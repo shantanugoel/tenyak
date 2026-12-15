@@ -328,9 +328,11 @@ choices. `memplan` and the startup log print the minimum `MemAvailable` to
 boot, the **plan-level** figures to keep dense and keep HC, the required peak,
 the four phase peaks (Boot/Warm/Steady/LongPrefill), one line per automatic
 downgrade (requested, effective, failed comparison), and
-`[memory] effective_peak_bytes=N`. Keeping dense or HC live needs about 2–3 GiB
-more than the plan-level figures, because the pack-time live check also sees
-the unmodeled draw. Boot smokes record the startup residual `R_boot = draw −
+`[memory] effective_peak_bytes=N`. The plan-level figures are not live safety
+floors: the pack-time live check also sees the unmodeled draw. The measured
+live start `MemAvailable` needed to keep dense coding is 115.5–117.0 GiB for
+BF16/fp8 640k, 115.1–115.9 GiB for FP8/bf16 704k and 113.7–115.0 GiB for
+BF16/bf16 320k. Boot smokes record the startup residual `R_boot = draw −
 allocated slab − required_peak` (with `effective_peak` residual informational)
 and the memory/RSS breakdown.
 

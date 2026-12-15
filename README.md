@@ -22,8 +22,8 @@ slots, with the prefix cache on. Every row was measured under
 | | Qwen4-35B-A3B FP8 | Qwen4-35B-A3B BF16 | Inkling-2-Mini |
 |---|---:|---:|---:|
 | max context per slot, 4 slots, bf16 KV | 704k | 320k | 512k |
-| max context per slot, 4 slots, fp8 KV | 1M | 640k | 896k |
-| memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 9.7 / 22.8 GiB | 11.1 / 9.2 GiB | 12.9 / 12.9 GiB |
+| max context per slot, 4 slots, fp8 KV | 1M | 576k | 896k |
+| memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 9.7 / 22.8 GiB | 11.1 / 9.86 GiB | 12.9 / 12.9 GiB |
 | cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
 | 1-stream decode, best drafter | **72.2 tok/s** | 51.5 tok/s | 42.0 tok/s |
 | 4-stream decode, total | 110.8 tok/s | 84.9 tok/s | **132.9 tok/s** |
@@ -61,9 +61,10 @@ how each number was taken.
   and survives restarts of the same build. `--prefix-cache-gb` is optional RAM: the memory
   plan drops it as a whole to 0 below the 8 GiB free floor, keeping snapshots and disk
   ([method](docs/bench/README.md#verified-maximum-context)). That leaves plenty of room: the FP8 checkpoint was verified up to
-  4 × 704k with bf16 KV (9.7 GiB free at the minimum), or 4 × 1M with
+  4 × 704k with bf16 KV (9.7 GiB free at the minimum; full speed needs about 116 GiB free), or 4 × 1M with
   `--kv-cache-dtype fp8` (22.8 GiB free). The BF16 checkpoint fits 4 × 320k
-  (11.1 GiB free), or 4 × 640k with `--kv-cache-dtype fp8` (9.2 GiB free).
+  (11.1 GiB free), or 4 × 576k with `--kv-cache-dtype fp8` (9.86 GiB free). The 640k config remains
+  published and still boots, but it may run without coded weights below about 117 GiB free.
 - **Daily server, Inkling-2-Mini:** `--slots 4 --max-len 393216` with the same
   prefix-store flags. DSpark speculation is on by default. This leaves about
   31 GiB free. Verified maxima: 4 × 512k with bf16 KV (12.9 GiB free), or

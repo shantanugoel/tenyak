@@ -243,8 +243,9 @@ It counts the DSpark drafter's state (one full-attention layer, 4 KiB/token), it
 the vision tower, the workspace, the prefix-cache snapshot pool and rollback, and applies the same one plan as
 Qwen4: a fixed provisional 3.25 GiB (3328 MiB = 3,489,660,928 B) startup allowance above the required peak
 (provisional until #114), and an 8 GiB optional floor (HC 9 GiB where applicable). The plan-level dense/HC figures printed by `memplan` are not live
-safety floors: keeping them live needs about 2–3 GiB more because the pack-time live check also sees the
-unmodeled draw. `tenyak-serve` (`Engine`) runs the same check before it allocates anything or starts
+safety floors: the pack-time live check also sees the unmodeled draw (measured Qwen4 live start needs are in
+[README.md](README.md#verified-maximum-context): 115.5–117.0 GiB for BF16/fp8 640k, 115.1–115.9 GiB for
+FP8/bf16 704k and 113.7–115.0 GiB for BF16/bf16 320k). `tenyak-serve` (`Engine`) runs the same check before it allocates anything or starts
 promoting weights. A configuration that does not fit fails at startup with its itemised rows instead of being
 OOM-killed (`TENYAK_SKIP_MEMGUARD=1` skips the check). Up to v0.8.0, `memplan` left out the drafter's 8 GiB and
 the snapshot pool; with the itemised plan and the 3.25 GiB reserve the fp8 1M row with vision and disk needs more

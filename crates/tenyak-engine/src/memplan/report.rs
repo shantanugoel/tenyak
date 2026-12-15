@@ -31,10 +31,10 @@ pub fn format_plan(plan: &MemoryPlan) -> String {
         crate::memguard::gib(plan.minima().boot)
     ));
     if let Some(d) = &p.dense {
-        out.push_str(&format!(", keep dense {:.4} GiB", crate::memguard::gib(d.min_available)));
+        out.push_str(&format!(", keep dense (plan-level) {:.4} GiB", crate::memguard::gib(d.min_available)));
     }
     if let Some(h) = &p.hc {
-        out.push_str(&format!(", keep HC {:.4} GiB", crate::memguard::gib(h.min_available)));
+        out.push_str(&format!(", keep HC (plan-level) {:.4} GiB", crate::memguard::gib(h.min_available)));
     }
     out.push('\n');
     out.push_str(&format!(
@@ -56,7 +56,7 @@ pub fn format_plan(plan: &MemoryPlan) -> String {
 pub fn format_lines(plan: &MemoryPlan) -> Vec<String> {
     let m = plan.minima();
     let mut v = vec![format!(
-        "[memory] minimum MemAvailable: boot {:.4} GiB keep_dense {} keep_hc {}",
+        "[memory] minimum MemAvailable: boot {:.4} GiB keep_dense {} (plan-level) keep_hc {} (plan-level)",
         crate::memguard::gib(m.boot),
         m.dense
             .map(|b| format!("{:.4} GiB", crate::memguard::gib(b)))
