@@ -7,10 +7,13 @@
 //! the state carry-over between calls.
 //!
 //! Run with:
-//!   ./target/release/decodecheck tools/oracle/tiny-model-stacked tools/oracle/goldens/tiny-bf16
+//!   tools/gpu --needs-gib 4 ./target/release/decodecheck tools/oracle/tiny-model-stacked \
+//!       tools/oracle/goldens/tiny-fp32
 //!
-//! `TENYAK_CHECK=max-layers=n` stops the forward after `n` layers, which is how the
-//! QSA layer can be skipped while its kernel is being fixed.
+//! `TENYAK_CHECK=max-layers=n` stops the forward after `n` layers; the gate's capped
+//! rows use n=3 to skip the QSA layer.  The uncapped FP32 row runs every layer and
+//! proves every captured integer tensor (including the QSA indexer selections) exactly.
+//! Uncapped BF16 shows one step-0 QSA order difference, tracked in #189.
 
 use std::path::Path;
 
@@ -122,22 +125,36 @@ fn main() {
                 skipped.push(full);
                 continue;
             }
-            let want: Vec<i64> = if g.shape(&full).unwrap().last() == Some(&(got.len() / rows.max(1)))
-            {
-                g.i64s(&full).unwrap()
-            } else {
-                g.i32s(&full).unwrap().into_iter().map(|x| x as i64).collect()
-            };
-            let n_diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-            let same = n_diff == 0;
-            println!(
-                "{:<40} {} ({} of {} entries differ)",
-                full,
-                if same { "ok" } else { "FAIL" },
-                n_diff,
-                want.len()
-            );
-            *ok &= same;
+            match g.ints(&full) {
+                Err(e) => {
+                    let head = format!("{full}: ");
+                    let reason = e.strip_prefix(&head).unwrap_or(&e);
+                    println!("{:<40} FAIL ({reason})", full);
+                    *ok = false;
+                }
+                Ok(want) => {
+                    if got.len() != want.len() {
+                        println!(
+                            "{:<40} FAIL (length: engine {}, golden {})",
+                            full,
+                            got.len(),
+                            want.len()
+                        );
+                        *ok = false;
+                    } else {
+                        let n_diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                        let same = n_diff == 0;
+                        println!(
+                            "{:<40} {} ({} of {} entries differ)",
+                            full,
+                            if same { "ok" } else { "FAIL" },
+                            n_diff,
+                            want.len()
+                        );
+                        *ok &= same;
+                    }
+                }
+            }
             *checked += 1;
         }
     };

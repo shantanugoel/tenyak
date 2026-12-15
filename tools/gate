@@ -24,8 +24,9 @@ Stages
   fast     tiny-model suite (opstest .. schedcheck/MTP, prefixcheck, forkcheck, both also with a
            pooled KV cache, prefixcheck --faults on tiny Qwen MTP and tiny Inkling,
            kvpoolcheck; forwardcheck on both the
-           stacked and the per-expert tiny checkpoint), decodecheck with exactly
-           its 3 known failures, moefp8check (FP8 expert kernels bitwise equal to
+           stacked and the per-expert tiny checkpoint), decodecheck capped with
+           exactly its 3 known failures and decodecheck uncapped on FP32 (all layers,
+           every QSA/router integer capture exact), moefp8check (FP8 expert kernels bitwise equal to
            the bf16 ones on dequantised weights), the model-free kernel checks
            ltcheck, moedcheck, qsatccheck and skinnyfp8 at the real shapes, and
            ngramcheck (the host n-gram row ids against the oracle's goldens),
@@ -1111,6 +1112,47 @@ def decodecheck_verdict(rc, out):
     if not done:
         return False, f"known failures but did not complete (rc={rc}, no summary line)"
     return True, "exactly the 3 known failures"
+
+
+DECODECHECK_UNCAPPED_QSA = [f"step.{i}.qsa.3.topk_indices" for i in range(8)]
+DECODECHECK_UNCAPPED_ROUTER = [f"step.{i}.router.{j}.topk_indices" for i in range(8) for j in range(4)]
+
+
+def decodecheck_uncapped_verdict(rc, out):
+    """(ok, why): the uncapped FP32 decodecheck ran to its end (positive count) and
+    proved every QSA and router index tensor exactly, with only the pinned floats."""
+    fails = sorted(set(re.findall(r"^((?:prefill|step)\.\S+)\s.*FAIL", out, re.M)))
+    qsa = {name: 0 for name in DECODECHECK_UNCAPPED_QSA}
+    router = {name: 0 for name in DECODECHECK_UNCAPPED_ROUTER}
+    for line in out.splitlines():
+        m = re.fullmatch(r"(step\.[0-7]\.qsa\.3\.topk_indices) +ok \(0 of 35 entries differ\)", line)
+        if m:
+            qsa[m.group(1)] += 1
+        m = re.fullmatch(r"(step\.[0-7]\.router\.[0-3]\.topk_indices) +ok \(0 of 2 entries differ\)", line)
+        if m:
+            router[m.group(1)] += 1
+    missing_q = [n for n, c in qsa.items() if c == 0]
+    dup_q = [n for n, c in qsa.items() if c > 1]
+    missing_r = [n for n, c in router.items() if c == 0]
+    dup_r = [n for n, c in router.items() if c > 1]
+    if missing_q or dup_q:
+        return False, f"QSA proof missing {missing_q[:2]} or duplicated {dup_q[:2]}"
+    if missing_r or dup_r:
+        return False, f"I64 router proof missing {missing_r[:2]} or duplicated {dup_r[:2]}"
+    summaries = re.findall(
+        r"^([1-9]\d*) checks over 32 prefill tokens \+ 8 decode steps, (all passed|SOME FAILED)$", out, re.M)
+    if len(summaries) != 1:
+        return False, f"expected one complete summary, found {len(summaries)}"
+    count, status = summaries[0]
+    if not fails:
+        if rc == 0 and status == "all passed":
+            return True, f"{count} checks, all passed; 8 QSA + 32 router integer tensors exact"
+        return False, f"no failures but did not pass cleanly (rc={rc}, {status}, {count} checks)"
+    if fails != sorted(DECODECHECK_KNOWN):
+        return False, f"failures {fails}"
+    if rc != 1 or status != "SOME FAILED":
+        return False, f"pinned float failures but did not complete cleanly (rc={rc}, {status}, {count} checks)"
+    return True, f"{count} checks; 8 QSA + 32 router integer tensors exact; pinned floats only"
 # compute-sanitizer suppressions (see docs/DEVELOPING.md "Sanitizer"): passed only if the file exists
 # the packer's own line: a coded run that silently stayed on the raw weights has none (N > 0 matrices coded)
 CODED_RAN = r"(?=.*^\[coded\] [1-9]\d*/\d+ matrices coded)"
@@ -1868,6 +1910,13 @@ class Gate:
             self.check("fast", "decodecheck coded", ok, why)
 
         items.append(("fast", "decodecheck coded", decodecheck_coded))
+        # the full-depth FP32 fixture, no layer cap: the QSA I32 and router I64 indices exact
+        def decodecheck_uncapped():
+            rc, out = self.run("decodecheck uncapped", [f"{T}/decodecheck", tiny, gold["fp32"]])
+            ok, why = decodecheck_uncapped_verdict(rc, out)
+            self.check("fast", "decodecheck uncapped", ok, why)
+
+        items.append(("fast", "decodecheck uncapped", decodecheck_uncapped))
         # forwardcheck / mtpcheck write and read back a scratch directory: one each,
         # so two of them can run at once
         check("forwardcheck tiny", [f"{T}/forwardcheck", tiny, *goldens,

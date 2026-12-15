@@ -678,7 +678,8 @@ def matrix_rows(catalog):
                                         _c("fast", "forwardcheck tiny per-expert")],
                                "inkling": [_c("fast", "forwardcheck tiny Inkling")]}), key="tiny")
     add("fast.tiny_decode", "fast · tiny decodecheck",
-        scoped(key="tiny", ev={"qwen": [_c("fast", "decodecheck"), _c("fast", "decodecheck coded")]}), key="tiny")
+        scoped(key="tiny", ev={"qwen": [_c("fast", "decodecheck"), _c("fast", "decodecheck coded"),
+                                        _c("fast", "decodecheck uncapped")]}), key="tiny")
     add("fast.tiny_mtp", "fast · tiny mtpcheck",
         scoped(need={"drafter": "mtp"}, key="tiny", ev={"qwen": [_c("fast", "mtpcheck tiny")]}), key="tiny")
     add("fast.tiny_sched", "fast · tiny schedcheck (incl. invariants)",
