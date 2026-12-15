@@ -17,6 +17,8 @@ agreement with the printed metrics.  So are `NumericsEpochTest`
 (tools/test_numerics_epoch.py, issue #99: the gate's NUMERICS_EPOCH drift rule
 and its `--update-baseline` reference decision) and `SasscmpTest`
 (tools/test_sasscmp.py, issue #99: the KERNEL_ID modes of `tools/sasscmp`).
+`AbTest` (tools/test_ab.py, issue #103) is imported the same way: the A/B
+tool's provenance rules, verdicts, lease refusals and results schema.
 """
 
 import contextlib
@@ -50,6 +52,7 @@ from test_gate_models import GateModelsTest  # noqa: E402,F401  the shared runne
 from test_provenance import ProvenanceTest  # noqa: E402,F401  the bench --json suite (issue #93)
 from test_numerics_epoch import NumericsEpochTest  # noqa: E402,F401  the gate's epoch drift rule (#99)
 from test_sasscmp import SasscmpTest  # noqa: E402,F401  sasscmp's KERNEL_ID modes (#99)
+from test_ab import AbTest  # noqa: E402,F401  tools/ab's provenance and verdict tests (#103)
 
 # a holder: opens and locks one file, then waits for its stdin to close
 HOLDER = r"""
