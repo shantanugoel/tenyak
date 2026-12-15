@@ -19,10 +19,12 @@
 //! **Provenance keys.**
 //!
 //! * `git_sha`, `dirty` — the build stamp (`crates/tenyak-engine/build.rs`), empty meaning
-//!   unknown, i.e. `null`.  `dirty` means *tracked build inputs* (`crates`, `kernels`,
-//!   `Cargo.toml`, `Cargo.lock`) differ from `git_sha`; it is narrower than the gate's
-//!   whole-tree flag (`tools/gate`), on purpose, so that editing a doc or a tool neither
-//!   rebuilds the engine nor reports a stale bit.
+//!   unknown, i.e. `null`.  `dirty` means *tracked build inputs* differ from `git_sha`; the
+//!   list is [`BUILD_INPUTS`] (`crates`, `kernels`, `tools/sasscmp`, `Cargo.toml`,
+//!   `Cargo.lock`), which `build.rs` includes from the same file, so the stamp and the test
+//!   that checks it cannot drift apart.  It is narrower than the gate's whole-tree flag
+//!   (`tools/gate`), on purpose, so that editing a doc or another tool neither rebuilds the
+//!   engine nor reports a stale bit.
 //! * `kernel_id`, `numerics_epoch`, `lt_table_hash` — [`identity`], never `null`: the same
 //!   values the prefix store's build identity is built from.  `kernel_id` is
 //!   `tenyak_cuda::KERNEL_ID`, the digest of every kernel's canonical SASS (equal for two
@@ -124,6 +126,14 @@ extern "C" {
     /// cuBLASLt's own version (`size_t`); the shim already reads it for its cache name.
     fn cublasLtGetVersion() -> usize;
 }
+
+#[path = "build_inputs.rs"]
+mod build_inputs;
+
+/// The tracked paths `dirty` is scoped to: `crates`, `kernels`, `tools/sasscmp`,
+/// `Cargo.toml` and `Cargo.lock`.  `build.rs` includes the same file, so the stamp and the
+/// provenance test read one list.
+pub use build_inputs::BUILD_INPUTS;
 
 /// `cublasLtGetVersion()`, the one reader of that symbol in the engine (#99 reuses this).
 pub fn cublaslt_version() -> usize {
@@ -298,7 +308,7 @@ impl Run {
         let stamp = Stamp {
             tool: self.tool,
             started_unix_s: self.started_unix_s,
-            // #99 fills this in; it is read at the end of the run, with the engine alive
+            // read at the end of the run, with the engine alive
             identity: identity(engine),
             model_fingerprint: engine.prefix_fingerprint(),
             knobs: knobs::resolved(),
@@ -987,7 +997,7 @@ mod tests {
 
     #[test]
     fn build_has_the_schema_keys_and_types() {
-        let v = build(stamp(identity_of_nulls(), vec![("TENYAK_SPEC_K", "0".to_string())]));
+        let v = build(stamp(sample_identity(), vec![("TENYAK_SPEC_K", "0".to_string())]));
         assert_eq!(v["schema_version"], Value::from(1));
         assert_eq!(v["tool"], Value::from("ctxbench"));
         assert_eq!(v["started_unix_s"], Value::from(1_700_000_000u64));
@@ -1032,7 +1042,7 @@ mod tests {
     /// A filled identity, the shape [`identity`] returns.  The live values are checked by
     /// `tools/test_provenance.py` against the captures (and against the build's `kernel_id` in
     /// the test report): they need the shim's pick table, which no CPU-only test may read.
-    fn identity_of_nulls() -> Map<String, Value> {
+    fn sample_identity() -> Map<String, Value> {
         let mut m = Map::new();
         m.insert("kernel_id".to_string(), Value::from("aa".repeat(32)));
         m.insert("numerics_epoch".to_string(), Value::from(3));
@@ -1057,7 +1067,7 @@ mod tests {
         ];
         let obs = knobs::classify(&pairs);
         assert_eq!(obs.secrets, 1, "the API key is a registered secret");
-        let v = build(stamp(identity_of_nulls(), obs.resolved()));
+        let v = build(stamp(sample_identity(), obs.resolved()));
         let text = serde_json::to_string(&v).expect("serialize");
         for forbidden in ["canary", "API_KEY", "FOO_TOKEN", "redacted"] {
             assert!(!text.contains(forbidden), "{forbidden} is in {text}");
@@ -1083,17 +1093,10 @@ mod tests {
                 .output()
         };
         let out = git(&["rev-parse", "--verify", "HEAD"]);
-        let status = git(&[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-            "--",
-            "crates",
-            "kernels",
-            "Cargo.toml",
-            "Cargo.lock",
-        ]);
+        let mut status_args =
+            vec!["--no-optional-locks", "status", "--porcelain", "--untracked-files=no", "--"];
+        status_args.extend_from_slice(&BUILD_INPUTS);
+        let status = git(&status_args);
         let toplevel = git(&["rev-parse", "--show-toplevel"]);
         let usable = matches!((&toplevel, &out, &status), (Ok(t), Ok(o), Ok(s))
             if t.status.success()
@@ -1104,7 +1107,7 @@ mod tests {
         if !usable {
             assert_eq!(git_sha(), None, "no usable Git: the stamp must be empty");
             assert_eq!(git_dirty(), None, "no usable Git: the stamp must be empty");
-            let v = build(stamp(identity_of_nulls(), vec![]));
+            let v = build(stamp(sample_identity(), vec![]));
             assert_eq!(v["provenance"]["git_sha"], Value::Null);
             assert_eq!(v["provenance"]["dirty"], Value::Null);
             return;
@@ -1113,7 +1116,7 @@ mod tests {
         assert_eq!(git_sha().as_deref(), Some(head.as_str()));
         let dirty = !status.as_ref().expect("status").stdout.is_empty();
         assert_eq!(git_dirty(), Some(dirty));
-        let v = build(stamp(identity_of_nulls(), vec![]));
+        let v = build(stamp(sample_identity(), vec![]));
         assert_eq!(v["provenance"]["git_sha"], Value::from(head));
         assert_eq!(v["provenance"]["dirty"], Value::Bool(dirty));
     }

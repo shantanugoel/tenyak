@@ -10,9 +10,10 @@
 //!   commit, `0` when none does, empty when the question cannot be answered.
 //!
 //! `dirty` is deliberately narrower than the gate's whole-tree flag (`tools/gate`): only the
-//! tracked paths compiled into these binaries count, so editing a doc or a tool neither
-//! rebuilds the engine nor reports a stale bit.  A failed or unusable command makes its own
-//! value unknown, independently of the other; nothing guesses a clean tree.
+//! tracked paths compiled into these binaries count ([`build_inputs::BUILD_INPUTS`]), so
+//! editing a doc or another tool neither rebuilds the engine nor reports a stale bit.  A failed
+//! or unusable command makes its own value unknown, independently of the other; nothing guesses
+//! a clean tree.
 //!
 //! Every `cargo:rerun-if-changed` path is absolute and exists when it is emitted.  Cargo
 //! resolves a relative path against this manifest's directory (`crates/tenyak-engine`, where
@@ -24,16 +25,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The tracked paths compiled into these binaries; `dirty` is scoped to them.  `tools/sasscmp`
-/// is in the list because `tenyak-cuda`'s build reads it to compute the `KERNEL_ID` it stamps
-/// into the archive (#99), so an edit to it changes what the binaries are.
-const BUILD_INPUTS: [&str; 5] = ["crates", "kernels", "tools/sasscmp", "Cargo.toml", "Cargo.lock"];
+// one list, shared with the library's provenance test, so the stamp and the test cannot drift
+#[path = "src/build_inputs.rs"]
+mod build_inputs;
+
+use build_inputs::BUILD_INPUTS;
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     // this script itself, always watched (the absolute path resolves the same way the plain
-    // name would, and says what it is)
+    // name would, and says what it is), and the input list it shares with the library
     watch(&manifest.join("build.rs"));
+    watch(&manifest.join("src/build_inputs.rs"));
 
     let Some(root) = canonical(&manifest.join("../..")) else {
         return emit(None, None);
