@@ -522,7 +522,7 @@ its token tables built from this tokenizer, `src/grammar.rs`):
   throughput under a JSON schema is within ~2% of unconstrained at 1 and 4
   streams with MTP (`docs/bench/qwen4-35b-a3b.md`).  Requests without a grammar do not touch
   any of it.
-  `TENYAK_GRAMMAR_TRACE=1` logs each constrained request's mask times.
+  `TENYAK_DEBUG=grammar-trace` logs each constrained request's mask times.
 
 `grammarcheck` (CPU only) feeds valid and corrupted responses through every
 kind of grammar on the real tokenizer and checks they are accepted and

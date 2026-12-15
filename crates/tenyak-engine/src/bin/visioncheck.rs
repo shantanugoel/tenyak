@@ -53,6 +53,8 @@
 use std::path::Path;
 use std::time::Instant;
 
+use knobs::Ns;
+
 use tenyak_cuda::{bf16_to_f32, DeviceBuf, Stream};
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::golden::Golden;
@@ -475,9 +477,9 @@ fn main() {
     let out_own = tower.encode(&stream, &pixel_values, &grid).expect("encode (free)");
     let caps_own = tower.take_captures();
 
-    // TENYAK_DUMP_DIR=<dir> writes every capture as a raw little-endian f32
+    // TENYAK_DEBUG=dump-dir=<dir> writes every capture as a raw little-endian f32
     // file (name sanitised) so mismatches can be inspected offline.
-    if let Ok(dir) = std::env::var("TENYAK_DUMP_DIR") {
+    if let Some(dir) = knobs::ns::value(Ns::Debug, "dump-dir") {
         let dir = Path::new(&dir);
         std::fs::create_dir_all(dir).expect("dump dir");
         for (tag, caps) in [("inj", &caps_inj), ("own", &caps_own)] {

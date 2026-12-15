@@ -5,6 +5,7 @@
 //! `knobgen` example is the only writer, and `--check` and the tests only
 //! compare bytes.
 
+use crate::keys::{Key, Legacy, Ns, Value, KEYS, VALUE_ALIAS_ENV};
 use crate::{Class, Gate, Knob, Scope, Source, KNOBS, REDACTED};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -161,9 +162,68 @@ const BLURB: &str = "Generated from `crates/tenyak-knobs/src/table.rs`: run `car
 const TUNING_INTRO: &str = concat!(
     "For benchmarks, checks and A/B measurements; the defaults are the measured\n",
     "best. The `TENYAK_",
-    "QSA_*SELFCHECK` checks are how the tensor-core QSA path is\n",
+    "CHECK=qsa-*selfcheck` checks are how the tensor-core QSA path is\n",
     "validated ([`DEVELOPING.md`](DEVELOPING.md)).",
 );
+
+/// The one sentence that ties the deprecated variables of the Debug group to
+/// the two namespaces (#108).  Generated, so `docs/CONFIG.md` stays 100 %
+/// knobgen's.
+const NS_INTRO: &str = concat!(
+    "Debug and check switches are entries of `TENYAK_",
+    "DEBUG` / `TENYAK_",
+    "CHECK` (tables below); the old variable names still work, warn, and go in 0.11.0.",
+);
+
+const KEY_HEADER: &str = "| key | value | effect | owner | numerics | deprecated name |\n|---|---|---|---|---|---|";
+
+/// A key's value column: how the entry is written, in short.
+fn value_cell(k: &Key) -> String {
+    match k.value {
+        Value::Flag => "flag".to_string(),
+        Value::Int { min, max } => {
+            if max >= i32::MAX as i64 {
+                format!("integer >= {min}")
+            } else {
+                format!("integer {min}..={max}")
+            }
+        }
+        Value::Mask => "mask (`0x..` or decimal)".to_string(),
+        Value::Path => "path".to_string(),
+        Value::Names => "`a+b`".to_string(),
+        Value::Enum { values, bare_ok } => {
+            let mut s = values.join(" | ");
+            if bare_ok {
+                s.push_str(" (or bare)");
+            }
+            s
+        }
+    }
+}
+
+/// The deprecated spelling column: the variable, or the variable and the
+/// table's literal for a value alias.
+fn alias_cell(k: &Key) -> String {
+    match k.alias {
+        None => "\u{2014}".to_string(),
+        Some(a) => match (a.env == VALUE_ALIAS_ENV, a.read) {
+            (true, Legacy::Eq(literal)) => format!("`{}={literal}`", a.env),
+            _ => format!("`{}`", a.env),
+        },
+    }
+}
+
+fn key_row(k: &Key) -> String {
+    format!(
+        "| `{}` | {} | {} | {} | {} | {} |",
+        k.key,
+        cell(&value_cell(k)),
+        cell(k.doc),
+        k.owner.as_str(),
+        if k.affects_numerics { "yes" } else { "no" },
+        alias_cell(k),
+    )
+}
 
 /// The generated region of the registry, markers included, ending with a newline.
 pub fn config_region() -> String {
@@ -196,11 +256,24 @@ pub fn config_region_of(rows: &[&'static Knob]) -> String {
             continue;
         }
         let _ = writeln!(out, "{heading}\n");
+        if group == Group::Debug {
+            let _ = writeln!(out, "{NS_INTRO}\n");
+        }
         let _ = writeln!(out, "{HEADER}");
         for k in group_rows {
             let _ = writeln!(out, "{}", row(k));
         }
         out.push('\n');
+        if group == Group::Debug {
+            for ns in Ns::ALL {
+                let _ = writeln!(out, "### {} keys\n", ns.env());
+                let _ = writeln!(out, "{KEY_HEADER}");
+                for k in KEYS.iter().filter(|k| k.ns == ns) {
+                    let _ = writeln!(out, "{}", key_row(k));
+                }
+                out.push('\n');
+            }
+        }
     }
     // the region ends with the marker on its own line
     while out.ends_with("\n\n") {

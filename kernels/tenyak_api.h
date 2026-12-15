@@ -450,6 +450,12 @@ TY_CUDA_ONLY int ty_qsa_attention_tc_kv(const void *q, const int *out_idx, const
                                         size_t workspace_bytes, void *stream, int *ran);
 
 /* ---- tenyak_shim.cu ---- */
+/* #108: the entry `key` of a TENYAK_DEBUG / TENYAK_CHECK value: 1 and its value ("" when bare)
+ * copied into buf (NUL-terminated, truncated to cap - 1; buf may be NULL when cap == 0), else 0.
+ * Lookup only: Rust refused any invalid value at start-up.  Pure; the Rust tests bind it. */
+int ty_ns_find(const char *text, const char *key, char *buf, size_t cap);
+/* ty_ns_find over getenv(ns).  No allocation: the caller passes a stack buffer. */
+TY_CUDA_ONLY int ty_ns_get(const char *ns, const char *key, char *buf, size_t cap);
 int ty_device_info(char *name, int name_len, int *cc_major, int *cc_minor, size_t *total_mem,
                    int *sm_count);
 int ty_malloc(void **p, size_t bytes);

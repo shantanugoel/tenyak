@@ -133,7 +133,8 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertEqual(sorted(p["dropped"]), ["TENYAK_HOLD"])
         self.assertEqual(sorted(p["secret"]), [SECRET])
         self.assertEqual(p["earliest"]["release"], [0, 10, 0])
-        self.assertGreaterEqual(p["earliest"]["count"], 60)
+        # 52 at 0.10.0 after #108 moved the 29 deprecated alias rows to 0.11.0
+        self.assertGreaterEqual(p["earliest"]["count"], 50)
         self.assertTrue(p["earliest"]["name"].startswith("TENYAK_"))
         # the file is a projection, not a second inventory
         raw = json.loads(pathlib.Path(REAL_ROOT, "tools", "knob-policy.json").read_text())
@@ -321,7 +322,7 @@ class KnobPolicyTest(unittest.TestCase):
         g.stages, g.cur_stage = [s for s in mod.STAGES if s not in mod.OPTIONAL], "unit"
         g.checks = [("unit", "unit tests", True, "300 passed")]
         # a step whose own overrides carry a secret
-        g.record("a step", time.time(), 1.0, 0, env={SECRET: SENTINEL, "TENYAK_MAX_LAYERS": "3"})
+        g.record("a step", time.time(), 1.0, 0, env={SECRET: SENTINEL, "TENYAK_CHECK": "max-layers=3"})
         note = {}
         real_run = mod.subprocess.run
 
@@ -343,13 +344,110 @@ class KnobPolicyTest(unittest.TestCase):
         self.assertIn("non-default", report)
         self.assertIn("TENYAK_CODED=0", report)
         self.assertIn("secret=<redacted>", report)
-        self.assertIn("TENYAK_MAX_LAYERS=3", report)  # an ordinary step override survives
+        self.assertIn("TENYAK_CHECK=max-layers=3", report)  # an ordinary step override survives
         self.assertIn("text", note)
         for text in (report, data, note["text"]):
             self.assertNotIn(SENTINEL, text)
             self.assertNotIn(SECRET, text)
         # and the step table's env column keeps the two entries apart
-        self.assertEqual(sorted(g.steps[0]["env"]), ["TENYAK_MAX_LAYERS", "secret"])
+        self.assertEqual(sorted(g.steps[0]["env"]), ["TENYAK_CHECK", "secret"])
+
+    # ---- the namespace-aware env merge (#108) ------------------------------
+    def test_merge_env_joins_namespace_entries(self):
+        mod = gate_module(self.root())
+        ns = "TENYAK_" + "CHECK"
+        dbg = "TENYAK_" + "DEBUG"
+        L3 = {ns: "max-layers=3"}
+        CF = {ns: "coded-force"}
+        self.assertEqual(mod.merge_env(L3, CF), {ns: "max-layers=3,coded-force"})
+        self.assertEqual(mod.merge_env(CF, L3), {ns: "coded-force,max-layers=3"})
+        # an identical entry is kept once; an empty string contributes nothing
+        self.assertEqual(mod.merge_env(L3, {ns: "max-layers=3"}), L3)
+        self.assertEqual(mod.merge_env({ns: ""}, CF), CF)
+        self.assertEqual(mod.merge_env({dbg: "trace"}, {dbg: ""}), {dbg: "trace"})
+        # different values, and bare vs valued, both refuse -- naming the variable and the key only
+        for a, b in [("max-layers=3", "max-layers=4"), ("reset-poison", "reset-poison=all")]:
+            with self.assertRaises(ValueError) as x:
+                mod.merge_env({ns: a}, {ns: b})
+            self.assertIn(ns, str(x.exception))
+            self.assertIn(a.split("=")[0], str(x.exception))
+            for value in (a, b):
+                self.assertNotIn(value, str(x.exception).replace(a.split("=")[0], ""))
+        # a secret-looking key is never echoed
+        with self.assertRaises(ValueError) as x:
+            mod.merge_env({dbg: "api_key=1"}, {dbg: "api_key=2"})
+        self.assertNotIn("api_key", str(x.exception))
+        # a malformed entry is never repaired: it must reach knobs::scan(), which refuses it
+        self.assertEqual(mod.merge_env({ns: "max-layers=3,max-layers=4"}, {}), {ns: "max-layers=3,max-layers=4"})
+        self.assertEqual(mod.merge_env({dbg: "trace,,profile"}, {dbg: "load-trace"}), {dbg: "trace,,profile,load-trace"})
+        self.assertEqual(mod.merge_env({dbg: "trace,trace"}, {dbg: "load-trace"}), {dbg: "trace,trace,load-trace"})
+        self.assertEqual(mod.merge_env({dbg: "trace"}, {dbg: "load-trace,,"}), {dbg: "trace,load-trace,,"})
+        # ordinary keys still merge as a dict
+        self.assertEqual(mod.merge_env({"TENYAK_WARM": "1"}, {"TENYAK_WARM": "2", "PATH": "/bin"}),
+                         {"TENYAK_WARM": "2", "PATH": "/bin"})
+        # the gate's own constants and every tiny step's env merge without a conflict
+        with contextlib.redirect_stdout(io.StringIO()):
+            g = mod.Gate(self.args(stages=["unit"]))
+        g.tiny_items()
+        for name, (cmd, env, pattern) in g.tiny_specs.items():
+            mod.merge_env(g.env, env or {})
+        mod.merge_env(mod.CPU_ENV, mod.DFLASH_ENV, mod.DFLASH_MTP_ENV, mod.DFLASH_FP8_ENV)
+
+    def test_run_conflict_fails_the_step(self):
+        mod = gate_module(self.root())
+        ns = "TENYAK_" + "CHECK"
+        os.environ[ns] = "max-layers=4"
+        with contextlib.redirect_stdout(io.StringIO()):
+            g = mod.Gate(self.args(stages=["unit"], allow_env=True))
+        started = []
+        real_popen = mod.subprocess.Popen
+
+        def fake_popen(*a, **k):
+            started.append(a)
+            raise AssertionError("no process may start on an env conflict")
+
+        mod.subprocess.Popen = fake_popen
+        try:
+            rc, out = g._run("a step", ["python3", "-c", "pass"], env={ns: "max-layers=3"})
+        finally:
+            mod.subprocess.Popen = real_popen
+        self.assertEqual(rc, 97)
+        self.assertTrue(out.startswith("env conflict: "), out)
+        self.assertIn("max-layers", out)
+        self.assertEqual(started, [])
+        self.assertEqual(len(g.steps), 1)
+        self.assertEqual(g.steps[0]["rc"], 97)
+        self.assertIn("max-layers", g.steps[0]["env"][ns])
+        # a step that does not conflict still runs (a CPU command: this suite never touches the GPU)
+        g.env.pop(ns)
+        rc, out = g._run("another step", ["python3", "-c", "print('ran')"], env={ns: "max-layers=3"})
+        self.assertEqual(rc, 0)
+        self.assertIn("ran", out)
+
+    def test_manifest_env_conflict_is_a_manifest_error(self):
+        mod = gate_module(self.root())
+        ns = "TENYAK_" + "CHECK"
+        catalog = json.loads(json.dumps(mod.CATALOG))
+        dflash = catalog["drafters"]["dflash"]
+        dflash["env"][ns] = "max-layers=3"
+        dflash["with_head"][ns] = "max-layers=4"
+        with self.assertRaises(mod.gate_models.ManifestError) as x:
+            mod._project(catalog)
+        text = str(x.exception)
+        self.assertIn("bench/models.toml", text)
+        self.assertIn("max-layers", text)
+        self.assertNotIn("=3", text)
+        self.assertNotIn("=4", text)
+        # and the same merge is fine when the two sides agree
+        dflash["with_head"][ns] = "max-layers=3"
+        self.assertEqual(mod._project(catalog)["DFLASH_MTP_ENV"][ns], "max-layers=3")
+
+    def test_stray_namespace_is_refused(self):
+        root = self.root(name="stray-ns")
+        rc, out = self.run_gate(root, ["exact"], env={"TENYAK_" + "DEBUG": "trace"})
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing to run", out)
+        self.assertFalse(os.path.isdir(os.path.join(root, "tmp", "gate")))
 
     def test_gate_ignores_the_dropped_name(self):
         mod = gate_module(self.root())

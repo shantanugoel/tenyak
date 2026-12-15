@@ -33,6 +33,8 @@ pub mod vocab;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use knobs::Ns;
+
 pub use bpe::{CoreBpe, O200K_PAT_STR, PAT_STR};
 pub use chat::{
     ChatEncoder, ChatFormat, ChatOptions, Message, ParsedResponse, ParsedToolCall, ReasoningEffort,
@@ -213,10 +215,10 @@ impl Tokenizer {
             return;
         };
         let held = cache.encode(segments, |text, special| self.tokenize_segment(text, special));
-        // `TENYAK_TOKCACHE_CHECK=1`: encode everything again and compare.
+        // `TENYAK_CHECK=tokcache-check`: encode everything again and compare.
         static CHECK: OnceLock<bool> = OnceLock::new();
         let check = *CHECK.get_or_init(|| {
-            std::env::var("TENYAK_TOKCACHE_CHECK").is_ok_and(|v| v == "1")
+            knobs::ns::flag(Ns::Check, "tokcache-check")
         });
         for (i, (segment, ids)) in segments.iter().zip(&held).enumerate() {
             if check {

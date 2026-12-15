@@ -59,14 +59,48 @@ extern "C" int ty_device_info(char *name, int name_len, int *cc_major,
     return 0;
 }
 
-// TENYAK_POISON=<byte> fills every fresh allocation with that byte (debug: an
+// #108: the namespace lookup every kernel reads its keys through.  Lookup only -- Rust validated
+// every entry at start-up, so there is nothing to reject here -- and no allocation: the caller
+// passes a stack buffer (or NULL, 0 for a flag key).
+extern "C" int ty_ns_find(const char *text, const char *key, char *buf, size_t cap) {
+    if (!text || !key) return 0;
+    const size_t klen = strlen(key);
+    const char *p = text;
+    for (;;) {
+        const char *comma = strchr(p, ',');
+        const size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        const char *eq = (const char *)memchr(p, '=', len);
+        const size_t nlen = eq ? (size_t)(eq - p) : len;
+        if (nlen == klen && memcmp(p, key, klen) == 0) {
+            const char *val = eq ? eq + 1 : p + len;  // a bare entry's value is ""
+            const size_t vlen = eq ? len - nlen - 1 : 0;
+            if (buf && cap) {
+                const size_t n = vlen < cap - 1 ? vlen : cap - 1;
+                memcpy(buf, val, n);
+                buf[n] = '\0';
+            }
+            return 1;
+        }
+        if (!comma) return 0;
+        p = comma + 1;
+    }
+}
+
+extern "C" int ty_ns_get(const char *ns, const char *key, char *buf, size_t cap) {
+    const char *e = getenv(ns);
+    return e ? ty_ns_find(e, key, buf, cap) : 0;
+}
+
+// TENYAK_CHECK=poison=<byte> fills every fresh allocation with that byte (debug: an
 // uninitialised read then shows up as a fixed pattern, e.g. 255 -> NaN).
 extern "C" int ty_malloc(void **p, size_t bytes) {
     TY_CHECK(cudaMalloc(p, bytes));
     static int poison = -2;
     if (poison == -2) {
-        const char *e = getenv("TENYAK_POISON");
-        poison = e ? atoi(e) : -1;
+        char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
+        if (ty_ns_get("TENYAK_CHECK", "poison", b, sizeof b)) poison = atoi(b);
+        else { const char *e = getenv("TENYAK_POISON");  // deprecated alias, goes in 0.11.0 (#108)
+               poison = e ? atoi(e) : -1; }
     }
     if (poison >= 0 && bytes) {
         TY_CHECK(cudaMemset(*p, poison, bytes));

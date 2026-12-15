@@ -780,7 +780,7 @@ extern "C" int ty_qsa_select_rows(const float *scores, const int *pos, int *out_
 }
 
 // ============================================================================
-// TENYAK_QSA_EXACTCHECK: compare the production selection with the legacy one
+// TENYAK_CHECK=qsa-exactcheck: compare the production selection with the legacy one
 // ============================================================================
 
 void qsa_exactcheck_report(const QsaExactArgs &a) {

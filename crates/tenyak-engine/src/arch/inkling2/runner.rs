@@ -9,6 +9,7 @@ use tenyak_cuda::bufspec::{
     check_drift, observe, observe_device, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow,
     BufTable,
 };
+use knobs::Ns;
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{f32_to_bf16, inkling2, inkling2_mma, ops, DeviceBuf, Lt, Stream};
 use tenyak_model::safetensors::Dtype;
@@ -2011,9 +2012,8 @@ impl Inkling2Runner {
             visits,
             num_pre_loop_blocks,
             image_token_id: model_cfg.image_token_id,
-            inject_router_dir: std::env::var("TENYAK_ROUTER_DIR").ok(),
-            max_visits: std::env::var("TENYAK_MAX_LAYERS")
-                .ok()
+            inject_router_dir: knobs::ns::value(Ns::Check, "router-dir").map(str::to_string),
+            max_visits: knobs::ns::value(Ns::Check, "max-layers")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(usize::MAX),
             extra_logits: None,

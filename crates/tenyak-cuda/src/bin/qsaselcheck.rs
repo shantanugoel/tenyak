@@ -462,7 +462,7 @@ fn median(v: &mut [f64]) -> f64 {
 /// 192 MB of keys in all, far over the L2), and a CUDA graph of `REPS` launches walks the sets in
 /// turn, so no launch finds the keys of the last call in the L2, as between two layers of a real
 /// decode step.  The graph is replayed `passes` times (host-timed around launch + sync, 30 us over
-/// `REPS` calls); the median is reported with the spread.  Run with `TENYAK_PDL=0` for the kernel
+/// `REPS` calls); the median is reported with the spread.  Run with `TENYAK_DEBUG=nopdl` for the kernel
 /// alone, without the early launch of the next call.
 fn bench_score(args: &[String]) -> Result<(), String> {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<i64>().ok());

@@ -1,3 +1,5 @@
+use knobs::Ns;
+
 use super::lookup::{Lookup, LookupCfg, Proposal};
 use super::{Live, Scheduler, StepReport};
 
@@ -162,10 +164,10 @@ fn geometric(q: f64, len: usize) -> Vec<f64> {
     (1..=len as i32).map(|i| q.powi(i)).collect()
 }
 
-/// `TENYAK_SPEC_TRACE=1`: log every multi-sequence speculative step.
+/// `TENYAK_DEBUG=spec-trace`: log every multi-sequence speculative step.
 fn spec_trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var("TENYAK_SPEC_TRACE").as_deref() == Ok("1"))
+    *T.get_or_init(|| knobs::ns::flag(Ns::Debug, "spec-trace"))
 }
 
 /// Speculative-decoding totals over every request (see

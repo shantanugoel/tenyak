@@ -72,7 +72,7 @@
 //!   `decode_ms_per_step`, `decode_tps`, `decode_ms_per_token`, `state {prefill, decode,
 //!   after}`, `graphs`, nullable `promotion {tensors, malloc_s, copy_s, drop_s, total_s, gib,
 //!   gb_per_s}` (null when nothing was promoted) and nullable `profile {decode, prefill}`,
-//!   each `{calls, wall_s, total_s, stages: {name: s}}` (null unless `TENYAK_PROFILE` is on).
+//!   each `{calls, wall_s, total_s, stages: {name: s}}` (null unless `TENYAK_DEBUG=profile` is on).
 //! * `multibench`: `prompt_tokens[], decode, repeat, slots, max_len, budget`, nullable
 //!   `kv_cache_bytes`, `spec_k`, nullable `drafter`, `readahead_dropped`, nullable `cmp[]`
 //!   `{request, len, ref_len, matched, identical, first_diff}` (`matched` counts the leading

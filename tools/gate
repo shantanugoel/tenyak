@@ -187,6 +187,42 @@ CPU_ONLY_STAGES = {"unit", "cpu"}
 # every CPU-only cargo row: the GPU hidden (a test that reaches for it fails here instead of
 # waiting on the lease) and no weight-holder IPC (`TENYAK_HOLD=0`, see store.rs)
 CPU_ENV = {"CUDA_VISIBLE_DEVICES": "", "TENYAK_HOLD": "0"}
+# #108: the two namespace variables hold comma-separated `key` / `key=value` entries, so two env
+# dicts that both name one must be joined, never replace each other.
+NS_VARS = ("TENYAK_DEBUG", "TENYAK_CHECK")
+
+
+def ns_join(var, a, b):
+    """The entries of `a`, then those of `b` that `a` does not already carry.  An empty string
+    contributes nothing (no leading or trailing comma); an identical entry is kept once; the same key
+    twice with different values (`max-layers=3` vs `max-layers=4`, or bare vs valued: `reset-poison`
+    vs `reset-poison=all`) raises ValueError naming the variable and the key, never a value.  Only
+    `a` against `b` is compared, so a malformed duplicate inside one side is never echoed."""
+    # each non-empty side is kept verbatim: a malformed entry (an empty one, a duplicate key)
+    # must reach `knobs::scan()`, which refuses it, rather than be repaired here.  An empty
+    # string (an unset variable) contributes nothing, so there is no leading or trailing comma.
+    left = a.split(",") if a else []
+    right = b.split(",") if b else []
+    left_keys = {e.split("=", 1)[0] for e in left}
+    out = list(left)
+    for e in right:
+        if e in left:  # an identical entry is kept once
+            continue
+        key = e.split("=", 1)[0]
+        if key in left_keys:  # the same key, another entry -- only `a` against `b`
+            shown = "a key" if SECRET_RE.search(key) else key
+            raise ValueError(f"{var}: {shown} is set twice with different values")
+        out.append(e)
+    return ",".join(out)
+
+
+def merge_env(*envs):
+    """A dict merge, except a namespace variable's entries are joined instead of replaced."""
+    out = {}
+    for env in envs:
+        for k, v in (env or {}).items():
+            out[k] = ns_join(k, out[k], v) if k in NS_VARS and k in out else v
+    return out
 # The knob registry's projection (crates/tenyak-knobs/src/table.rs -> tools/knob-policy.json, #92):
 # the names the gate may accept from the caller's environment, the one it drops, the ones it must
 # never show, and the earliest expiry.  Loaded in main() after the arguments parse, so `--help` and
@@ -561,6 +597,12 @@ def _project(c):
          "the gate's Inkling KV rows run a 4-stream multibench")
     # a variant's own metrics never collide with the checkpoint it is a variant of
     prefixes = sorted((models[mid]["prefix"] for mid in order if models[mid]["prefix"]), key=len, reverse=True)
+    # the manifest's own two envs for DFlash2 join like every other env merge; a namespace key both
+    # name differently is a manifest error (exit 2, naming the file and the key), not a traceback
+    try:
+        dflash_mtp_env = merge_env(dflash["env"], dflash["with_head"])
+    except ValueError as x:
+        raise gate_models.ManifestError(f"{gate_models.MANIFEST}: drafters.dflash: {x}") from None
     return {
         "MODEL": models[primary]["path"],
         "FP8_MODEL": models[fp8_mid]["path"],
@@ -580,7 +622,7 @@ def _project(c):
         "MIXED_ENV": mixed_env,
         "PREFIXES": prefixes,
         "DFLASH_ENV": dict(dflash["env"]),
-        "DFLASH_MTP_ENV": {**dflash["env"], **dflash["with_head"]},
+        "DFLASH_MTP_ENV": dflash_mtp_env,
         "DFLASH_FP8_ENV": dict(dflash["fp8_drafter"]),
         "KV_DTYPES": [dt for dt in models[primary]["kv_dtypes"] if dt != "bf16"],
         "INK_KV": next(dt for dt in models[ink_mid]["kv_dtypes"] if dt != "bf16"),
@@ -919,7 +961,7 @@ def holder_pid(model):
 
 def holder_problems(out):
     """Why the output of a step that must run under a holder does not show that
-    it did.  Reads the TENYAK_LOAD_TRACE=1 lines: one `store open` per engine."""
+    it did.  Reads the `TENYAK_DEBUG=load-trace` lines: one `store open` per engine."""
     probs = []
     mapped = len(re.findall(r"^\[load\].*store open \(holder mapped\)\s*$", out, re.M))
     cold = len(re.findall(r"^\[load\].*store open\s*$", out, re.M))
@@ -1157,21 +1199,27 @@ class Gate:
         assert "tools/gpu" not in cmd[:2], "the gate already holds the lease"
         if hold == "default":
             hold = None if real else ANY
-        e = dict(self.env)
-        e.update(env or {})
-        held = hold in HOLDER_TAG
-        # perf runs exactly as it is measured: no holder checks, no trace
-        traced = held or (hold is None and real and self.cur_stage != "perf")
-        if held:
-            e.pop("TENYAK_HOLD", None)
-        if traced:
-            e["TENYAK_LOAD_TRACE"] = "1"
+        t0 = time.time()
+        try:
+            e = merge_env(self.env, env or {})
+            held = hold in HOLDER_TAG
+            # perf runs exactly as it is measured: no holder checks, no trace
+            traced = held or (hold is None and real and self.cur_stage != "perf")
+            if held:
+                e.pop("TENYAK_HOLD", None)
+            if traced:
+                e = merge_env(e, {"TENYAK_DEBUG": "load-trace"})
+        except ValueError as x:
+            # a namespace key the caller and the step both set, differently: this step fails, the
+            # gate goes on.  The message names the variable and the key, never a value.
+            out = f"env conflict: {x}"
+            self.log_step(name, cmd, out, 97, t0, hold, env)
+            return 97, out
         if real:
             cmd = ["tools/memwatch"] + cmd
         if hold != ANY:
             assert threading.current_thread() is threading.main_thread(), "lanes never touch holders"
         why = self.holders.ensure(hold)
-        t0 = time.time()
         if why:
             out = f"holder check failed: {why}"
             self.holder_failed.append((name, why))
@@ -1464,7 +1512,7 @@ class Gate:
         tiny, mtp, per_expert = TINY_MODELS
         gold = TINY_QWEN["goldens"]
         goldens = [gold["bf16"], gold["fp32"]]
-        L3 = {"TENYAK_MAX_LAYERS": "3"}
+        L3 = {"TENYAK_CHECK": "max-layers=3"}
         items = []
         self.tiny_specs = {}  # name -> (cmd, env, pass regex): `sanitize` runs the same commands
 
@@ -1519,16 +1567,16 @@ class Gate:
             self.check("fast", "decodecheck", ok, why)
 
         items.append(("fast", "decodecheck", decodecheck))
-        # the same two on lossless coded weights: TENYAK_CODED=force codes the tiny model's matrices (below the
-        # perf thresholds) and packs synchronously after the first forward, so every later step decodes through
+        # the same two on lossless coded weights: TENYAK_CHECK=coded-force codes the tiny model's matrices (below
+        # the perf thresholds) and packs synchronously after the first forward, so every later step decodes through
         # the coded kernels -- and must stay as exact as before.  The pass line also needs the packer's own
         # `[coded] N/M matrices coded` (N > 0), so a run that silently stayed raw cannot pass.
-        CF = {"TENYAK_CODED": "force"}
+        CF = {"TENYAK_CHECK": "coded-force"}
         coded_ran = CODED_RAN
-        self.tiny_specs["decodecheck coded"] = ([f"{T}/decodecheck", tiny, gold["fp32"]], {**L3, **CF}, None)
+        self.tiny_specs["decodecheck coded"] = ([f"{T}/decodecheck", tiny, gold["fp32"]], merge_env(L3, CF), None)
 
         def decodecheck_coded():
-            rc, out = self.run("decodecheck coded", [f"{T}/decodecheck", tiny, gold["fp32"]], env={**L3, **CF})
+            rc, out = self.run("decodecheck coded", [f"{T}/decodecheck", tiny, gold["fp32"]], env=merge_env(L3, CF))
             ok, why = decodecheck_verdict(rc, out)
             if ok and not re.search(r"(?s)" + coded_ran, out, re.M):
                 ok, why = False, "the coded weights were never packed"
@@ -1642,7 +1690,7 @@ class Gate:
             kv = {"TENYAK_KV_DTYPE": dt}
             ink(f"schedcheck tiny Inkling, {dt} KV", "schedcheck", [f"{T}/schedcheck", I], env=kv)
             ink(f"prefixcheck tiny Inkling pooled, {dt} KV", "prefixcheck", [f"{T}/prefixcheck", I],
-                env={**kv, "TENYAK_KV_CACHE_GB": "2"})
+                env=merge_env(kv, {"TENYAK_KV_CACHE_GB": "2"}))
             ink(f"forkcheck tiny Inkling, {dt} KV", "forkcheck", [f"{T}/forkcheck", I], env=kv)
             ink(f"kvpoolcheck tiny Inkling, {dt} KV", "kvpoolcheck", [f"{T}/kvpoolcheck", I], env=kv)
             ink(f"graphcheck tiny Inkling, {dt} KV", "graphcheck", [f"{T}/graphcheck", I], env=kv)
@@ -1654,7 +1702,7 @@ class Gate:
             kv = {"TENYAK_KV_DTYPE": dt}
             check(f"schedcheck tiny MTP, {dt} KV", [f"{T}/schedcheck", mtp], r"schedcheck: PASS", env=kv)
             check(f"prefixcheck tiny pooled, {dt} KV", [f"{T}/prefixcheck", mtp], r"prefixcheck: PASS",
-                  env={**kv, "TENYAK_KV_CACHE_GB": "2"}, detail_re=r"^(\d+ hits checked against cold references)$")
+                  env=merge_env(kv, {"TENYAK_KV_CACHE_GB": "2"}), detail_re=r"^(\d+ hits checked against cold references)$")
             check(f"forkcheck tiny, {dt} KV", [f"{T}/forkcheck", mtp], r"forkcheck: PASS", env=kv,
                   detail_re=r"^(n=6 on 4 slots, prefix cache on: .*)$")
             check(f"kvpoolcheck tiny, {dt} KV", [f"{T}/kvpoolcheck", mtp], r"kvpoolcheck: all passed", env=kv,
@@ -1710,7 +1758,7 @@ class Gate:
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (359: 313 on main -- 301 before #105 -- 235 at
+        # recount when the tree gains or loses a `--lib` test (371: 359 on main -- 301 before #105 -- 235 at
         # c1846ce, 229 at the train top plus #71's 6 coded hyper-connection verdict / late-check
         # tests in `coded.rs`, plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry /
         # validity tests in `tenyak-engine`, plus #93's 20 bench-provenance tests in
@@ -1718,9 +1766,10 @@ class Gate:
         # segment pin and #95's `fold_into_vocab` test in `benchprompt.rs` -- plus #99's 12
         # build-identity, pick-chain, header-v3, verdict, removal-counter and directory-lock
         # tests -- plus #105's 12: 11 in `mixload.rs` and `MinAvail` in `memguard.rs` -- plus
-        # #112's 46 buffer-table tests: 6 in `tenyak-cuda`'s `bufspec.rs`, 2 in its `coded.rs`, 1 for its `Lt` workspace row, 5 in the engine's Qwen4 owners, 2 in Inkling's, 1 for the DSpark drafter's state plan, 1 for its ingest growth, 3 for the MTP head, the DFlash2 drafter and the DSpark workspace tables, 16 for the vision / rollback / logits / spec-record / prefix owners, 1 for the coded projections and 8 for the store's reservation, mapping, promotion, staging, holder placement, import plan, import and export rows).
+        # #112's 46 buffer-table tests: 6 in `tenyak-cuda`'s `bufspec.rs`, 2 in its `coded.rs`, 1 for its `Lt` workspace row, 5 in the engine's Qwen4 owners, 2 in Inkling's, 1 for the DSpark drafter's state plan, 1 for its ingest growth, 3 for the MTP head, the DFlash2 drafter and the DSpark workspace tables, 16 for the vision / rollback / logits / spec-record / prefix owners, 1 for the coded projections and 8 for the store's reservation, mapping, promotion, staging, holder placement, import plan, import and export rows -- plus #108's 12 namespace tests: 11 in `tenyak-knobs` and the
+        # `ty_ns_find` agreement test in `tenyak-cuda`).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=359, forbid="skipping")
+             min_passed=371, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -1911,8 +1960,8 @@ class Gate:
         # parses its lines for the QSA counts.
         def qsa_exact():
             name = "qsa select exact (rowinv, 16.6k prefix)"
-            env = {"TENYAK_QSA_SELECT": "force", "TENYAK_GRAPH_MAX_T": "0", "TENYAK_QSA_EXACTCHECK": "120",
-                   "TENYAK_QSA_EXACTCHECK_MIN_POS": "16384", "TENYAK_QSA_SCORE_WS_MIB": "1"}
+            env = {"TENYAK_QSA_SELECT": "force", "TENYAK_GRAPH_MAX_T": "0", "TENYAK_QSA_SCORE_WS_MIB": "1",
+                   "TENYAK_CHECK": "qsa-exactcheck=120,qsa-exactcheck-min-pos=16384"}
             rc, out = self.run(name, [f"{T}/rowinv", M, "--prompt", FIX["prompt_16k"], "--cont",
                                       FIX["longdoc_ids"], "--skip", "256", "--t", "8"],
                                env=env, real=True, hold=M)
@@ -1937,7 +1986,7 @@ class Gate:
             # that only ad-hoc measurement caught, so it gets its own row.
             if d == "DFlash2":
                 check("schedcheck spec DFlash2 FP8 drafter", [f"{T}/schedcheck", M, "--spec-only"],
-                      r"schedcheck: PASS", env={**env, **DFLASH_FP8_ENV})
+                      r"schedcheck: PASS", env=merge_env(env, DFLASH_FP8_ENV))
             check(f"structcheck {d}", [f"{T}/structcheck", M], r"structcheck: PASS", env=env,
                   detail_re=r"^ok   (CONTROL: rows of a verify.*)$")
             lp_args = ["--golden", OQ["forward"]] if d == "MTP" else ["--spec-only"]
@@ -2062,7 +2111,7 @@ class Gate:
             for name, env in DRAFTERS.items():
                 extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
                 # one pass: exactness is judged on pass 1 and the tok/s is not used
-                rc, out, _ = self.multibench(f"kv {dt} 2x-{name}", SETS["2x"], {**env, **kv}, extra, hold=MODEL, repeat=1)
+                rc, out, _ = self.multibench(f"kv {dt} 2x-{name}", SETS["2x"], merge_env(env, kv), extra, hold=MODEL, repeat=1)
                 if name == "plain":
                     if rc != 0:
                         self.check("correct", f"{dt} KV: multibench 2x plain", False, fail_detail(rc, out)[:110])
@@ -2187,7 +2236,7 @@ class Gate:
         files = INK_SETS["4x"]
         for name, env in INK_DRAFTERS.items():
             extra = ["--save", plain_dir] if name == "plain" else ["--cmp", plain_dir]
-            rc, out, _ = self.multibench(f"inkling kv {INK_KV} 4x-{name}", files, {**env, **kv}, extra, model=INK_MODEL, hold=None, repeat=1)
+            rc, out, _ = self.multibench(f"inkling kv {INK_KV} 4x-{name}", files, merge_env(env, kv), extra, model=INK_MODEL, hold=None, repeat=1)
             if name == "plain":
                 if rc != 0:
                     self.check("inkling", f"{INK_KV} KV: multibench 4x plain", False, fail_detail(rc, out)[:110])

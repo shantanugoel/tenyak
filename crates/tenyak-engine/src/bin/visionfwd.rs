@@ -7,7 +7,7 @@
 //!
 //! This is deliberately *not* a full 27-layer run.  The splice is the only
 //! thing `forward.rs` contributes, and it happens between `gather_rows` and
-//! `repeat_streams`, so `TENYAK_MAX_LAYERS=0` (set below) stops the forward
+//! `repeat_streams`, so `TENYAK_CHECK=max-layers=0` (set below) stops the forward
 //! immediately after the embedding stage.  That keeps the check cheap while
 //! still running the real `Engine` on the real checkpoint — the point is that
 //! the integration path is exercised, not that 100 GiB of text weights are
@@ -34,6 +34,14 @@ use tenyak_engine::Engine;
 use tenyak_model::Config;
 
 fn main() {
+    // The splice is read out of the embedding matrix, so stop right after it: the
+    // forward always runs zero layers, whatever the caller set.  The override goes
+    // above the snapshot, so the banner shows it too.
+    std::env::remove_var("TENYAK_MAX_LAYERS");  // deprecated alias, goes in 0.11.0 (#108)
+    std::env::set_var(
+        "TENYAK_CHECK",
+        knobs::ns::with_entry(std::env::var("TENYAK_CHECK").ok().as_deref(), "max-layers", Some("0")),
+    );
     knobs::scan();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -42,9 +50,6 @@ fn main() {
     }
     let model_dir = Path::new(&args[1]);
     let golden_dir = Path::new(&args[2]);
-
-    // The splice is read out of the embedding matrix, so stop right after it.
-    std::env::set_var("TENYAK_MAX_LAYERS", "0");
 
     let full = Config::load(model_dir).expect("config");
     let vcfg = full

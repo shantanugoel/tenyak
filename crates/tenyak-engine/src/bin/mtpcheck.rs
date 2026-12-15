@@ -17,6 +17,8 @@
 
 use std::path::{Path, PathBuf};
 
+use knobs::Ns;
+
 use tenyak_cuda::DeviceBuf;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::Engine;
@@ -214,7 +216,7 @@ fn main() {
             ok = false;
             continue;
         }
-        if std::env::var("TENYAK_MTP_DEBUG").is_ok() {
+        if knobs::ns::flag(Ns::Debug, "mtp-debug") {
             println!("  {name}: got  {:?}", &got[..8.min(got.len())]);
             println!("  {name}: want {:?}", &golden[..8.min(golden.len())]);
         }

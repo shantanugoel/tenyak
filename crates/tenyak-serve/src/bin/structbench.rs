@@ -17,7 +17,7 @@
 //! Every request decodes exactly `--decode` tokens (`min_tokens`); decode
 //! tok/s counts the tokens generated after the last prompt is prefilled, over
 //! the wall time from then to idle.  Also reports the draft acceptance.  With
-//! `TENYAK_GRAMMAR_TRACE=1` each constrained request logs how long sampling
+//! `TENYAK_DEBUG=grammar-trace` each constrained request logs how long sampling
 //! spent getting its masks.
 
 use std::path::Path;

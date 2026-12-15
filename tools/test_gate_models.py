@@ -147,7 +147,7 @@ EXPECTED_CALLS = [
      [], True, 'models/qwen4-35b-a3b', 3600),
     ("qsa select exact (rowinv, 16.6k prefix)",
      ["./target/release/rowinv", "models/qwen4-35b-a3b", "--prompt", "refdata/prompts/prompt-16k.txt", "--cont", "refdata/prompts/longdoc.ids", "--skip", "256", "--t", "8"],
-     [("TENYAK_GRAPH_MAX_T", "0"), ("TENYAK_QSA_EXACTCHECK", "120"), ("TENYAK_QSA_EXACTCHECK_MIN_POS", "16384"), ("TENYAK_QSA_SCORE_WS_MIB", "1"), ("TENYAK_QSA_SELECT", "force")], True, 'models/qwen4-35b-a3b', 3600),
+     [("TENYAK_CHECK", "qsa-exactcheck=120,qsa-exactcheck-min-pos=16384"), ("TENYAK_GRAPH_MAX_T", "0"), ("TENYAK_QSA_SCORE_WS_MIB", "1"), ("TENYAK_QSA_SELECT", "force")], True, 'models/qwen4-35b-a3b', 3600),
     ("schedcheck spec MTP",
      ["./target/release/schedcheck", "models/qwen4-35b-a3b", "--spec-only"],
      [], True, 'models/qwen4-35b-a3b', 3600),

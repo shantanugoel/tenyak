@@ -12,12 +12,14 @@
 //! Run with:
 //!   ./target/release/schedcheck tools/oracle/tiny-model-stacked
 //!
-//! `TENYAK_MAX_LAYERS=n` stops the forward after `n` layers.  Without logits the
+//! `TENYAK_CHECK=max-layers=n` stops the forward after `n` layers.  Without logits the
 //! scheduler cannot sample, so the check then only verifies the row planning
 //! (every sequence reaches its target length and the batch never exceeds the
 //! budget).
 
 use std::path::Path;
+
+use knobs::Ns;
 use std::sync::{Arc, Mutex};
 
 use tenyak_engine::kvpool::KvPoolCorrupt;
@@ -190,7 +192,7 @@ fn main() {
     let max_len = 256;
     // Without logits (an early-stopped model) the scheduler runs in dry-run mode
     // and only the row planning is checked.
-    let dry = std::env::var("TENYAK_MAX_LAYERS").is_ok();
+    let dry = knobs::ns::value(Ns::Check, "max-layers").is_some();
     // `--spec-only`: just the speculative section (the batched-vs-solo section
     // needs batch-invariant kernels, which the tiny model has and the real
     // checkpoint's T > 2 paths do not)
@@ -980,9 +982,9 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     let vocab = cfg.common.unpadded_vocab_size;
     // Every section below samples tokens, which a model stopped early cannot
     // produce.  Fail with a message instead of panicking deep in the scheduler.
-    if std::env::var_os("TENYAK_MAX_LAYERS").is_some() {
+    if knobs::ns::value(Ns::Check, "max-layers").is_some() {
         println!(
-            "invariants: TENYAK_MAX_LAYERS stops the forward before any logits, so --invariants \
+            "invariants: TENYAK_CHECK=max-layers stops the forward before any logits, so --invariants \
              cannot sample; unset it (the default schedcheck path plans rows in dry-run mode instead)"
         );
         println!("schedcheck: FAIL");
@@ -999,8 +1001,8 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
             fails += 1;
         }};
     }
-    // `TENYAK_INV_TRACE`: print the scheduler's shape after every step.
-    let trace = std::env::var_os("TENYAK_INV_TRACE").is_some();
+    // `TENYAK_DEBUG=inv-trace`: print the scheduler's shape after every step.
+    let trace = knobs::ns::flag(Ns::Debug, "inv-trace");
     let geom = |sc: &Scheduler, label: &str| {
         if trace {
             let in_use: Vec<bool> = (0..sc.engine().slots()).map(|s| sc.engine().is_slot_in_use(s)).collect();
