@@ -276,10 +276,30 @@ Per sequence, on top:
 | QSA K+V (10 layers × 2 heads × 256 × 2 × 2 B) + pooled indexer keys (640 B) | 20.6 KiB/token bf16; fp8 / nvfp4 KV hold 1.89× / 3.14× the tokens (§5.7) |
 | DeltaNet + conv + PLE conv + indexer tails + MTP head bookkeeping | **61.6 MiB fixed**, any length |
 
-With BF16 weights and bf16 KV: 2 streams at 1M, 5 at 512k, 20 at 128k. 4 ×
-512k plans 129.2 of 121.7 GiB (over budget) — use fp8 KV, `--kv-cache-gb`
-(§5.6) or the FP8 checkpoint. `memplan` prints the plan for any configuration,
-counting the n-gram table and `MemAvailable`.
+With BF16 weights and bf16 KV: 2 streams at 1M, 5 at 512k, 20 at 128k. The
+measured max-context rows, the drafter each was taken with and the headroom the
+plan still overstates are in [`docs/bench/qwen4-35b-a3b.md`](bench/qwen4-35b-a3b.md).
+`memplan` prints the plan for any configuration, counting the n-gram table and
+`MemAvailable`, and the engine refuses one that does not fit before it
+allocates anything.
+
+Every allocation the engine makes is a row of a CPU-only layout table
+(`crates/tenyak-cuda/src/bufspec.rs`): a `BufSpec { name, bytes, alias_of }`,
+the `BufBacking` its bytes are made of — `Device`, `Pinned`, `Reserve` (address
+space only), `Map` (memory committed inside a reservation) or `External`
+(already resident in another process) — and the instance `index` that tells
+repeated names apart (a layer, a slot, a visit, a tensor id, a mapping
+ordinal). The allocator consumes the rows in order and allocates exactly the
+bytes they carry, so a plan and an allocation cannot drift; each owner then
+checks its live buffers against the table it allocated from. A row with
+`alias_of` is a view (`DeviceBuf::borrowed`): it has the view's length and its
+root's backing, and adds nothing to a total. `Device` plus live `Map` is the
+local committed payload; `Pinned` is host staging and `External` is counted
+where it already lives. The trunk `snap_buf` is one of these tables' rows; the
+numbers `memplan` and the startup check print for the rest are named compatibility
+projections kept alongside them until #113, not projections of a table --
+`Qwen4Plan::head_kv` is still an arithmetic approximation and `dflash_bytes_with`
+the drafter's file-length estimate.
 
 ### 3.1 Loader
 

@@ -573,14 +573,30 @@ struct PinnedRing {
 }
 
 impl PinnedRing {
+    /// The rows [`Self::new`] allocates, in allocation order: one aligned
+    /// pinned staging slot per ring position.
+    fn specs(count: usize, slot_bytes: usize) -> tenyak_cuda::bufspec::BufTable {
+        let rows: Vec<tenyak_cuda::bufspec::BufRow> = (0..count)
+            .map(|i| tenyak_cuda::bufspec::BufRow::pinned_at("staging", i, slot_bytes))
+            .collect();
+        tenyak_cuda::bufspec::BufTable::from_rows("prefix disk ring", rows)
+    }
+
     fn new(count: usize, slot_bytes: usize) -> Result<Arc<Self>, String> {
         if !slot_bytes.is_multiple_of(DIRECT_ALIGN) || !slot_bytes.is_multiple_of(CHECKSUM_CHUNK) {
             return Err(format!("prefix disk: ring slot size {slot_bytes} must be aligned to {CHECKSUM_CHUNK}"));
         }
+        let table = Self::specs(count, slot_bytes);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let mut slots = Vec::with_capacity(count);
         for i in 0..count {
-            let buf = PinnedBuf::new(slot_bytes)
-                .map_err(|e| format!("prefix disk: pinned staging slot {i} ({slot_bytes} B): cuda {e}"))?;
+            let buf = cur.alloc_pinned("staging", Some(i)).map_err(|e| match e {
+                tenyak_cuda::bufspec::BufAllocError::Cuda { row, code } => format!(
+                    "prefix disk: pinned staging slot {i} ({} B): cuda {code}",
+                    row.spec.bytes
+                ),
+                other => other.to_string(),
+            })?;
             if !(buf.host_ptr() as usize).is_multiple_of(DIRECT_ALIGN) {
                 return Err(format!(
                     "prefix disk: pinned staging slot {i} ({:p}) is not {DIRECT_ALIGN}-byte aligned",
@@ -589,6 +605,27 @@ impl PinnedRing {
             }
             slots.push(buf);
         }
+        cur.finish().map_err(|e| e.to_string())?;
+        // the observations come from the live slots alone: a slot the table
+        // does not know about is drift, not a truncated zip (a pinned buffer
+        // always owns its bytes)
+        let observed: Vec<tenyak_cuda::bufspec::BufObservation> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, buf)| {
+                tenyak_cuda::bufspec::observe(
+                    "staging",
+                    Some(i),
+                    tenyak_cuda::bufspec::BufBacking::Pinned,
+                    buf.bytes(),
+                    buf.host_ptr() as *mut std::os::raw::c_void,
+                    true,
+                    None,
+                )
+            })
+            .collect();
+        tenyak_cuda::bufspec::check_drift("prefix disk ring", table.rows(), &observed)
+            .map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {
             slots,
             slot_bytes,
@@ -3002,5 +3039,34 @@ mod tests {
         assert!(check_direct_alignment(4097 as *const u8, 4096, 0).is_err());
         assert!(check_direct_alignment(4096 as *const u8, 4095, 0).is_err());
         assert!(check_direct_alignment(4096 as *const u8, 4096, 512).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the disk tier's pinned staging ring.
+    use super::*;
+
+    /// One aligned pinned slot per ring position: 4 MiB below a 512 MiB disk
+    /// budget, 64 MiB above it.
+    #[test]
+    fn bufspec_prefix_disk_ring_table() {
+        for (count, slot_bytes) in [(RING_SLOTS, SMALL_RING_SLOT_BYTES), (RING_SLOTS, RING_SLOT_BYTES)] {
+            let ctx = format!("count={count} slot={slot_bytes}");
+            let table = PinnedRing::specs(count, slot_bytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows().len(), count, "{ctx}");
+            for (i, row) in table.rows().iter().enumerate() {
+                assert_eq!(row.key(), ("staging", Some(i)), "{ctx}");
+                assert_eq!(row.backing, tenyak_cuda::bufspec::BufBacking::Pinned, "{ctx}");
+                assert_eq!(row.spec.bytes, slot_bytes, "{ctx}");
+            }
+            assert_eq!(
+                table.total(tenyak_cuda::bufspec::BufBacking::Pinned).unwrap(),
+                count * slot_bytes,
+                "{ctx}"
+            );
+            assert_eq!(table.committed().unwrap(), 0, "{ctx}");
+        }
     }
 }

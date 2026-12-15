@@ -12,6 +12,7 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 
+pub mod bufspec;
 pub mod coded;
 pub mod dflash;
 pub mod inkling2;
@@ -571,7 +572,27 @@ pub struct Lt {
 }
 
 impl Lt {
+    /// The one row an Lt workspace is created from, in bytes.  `ty_lt_create`
+    /// takes whole MiB, so the row converts back exactly; nothing is allocated
+    /// here (the workspace is the driver's own `cudaMalloc`).
+    pub fn specs(workspace_mb: usize) -> Option<crate::bufspec::BufTable> {
+        let bytes = workspace_mb.checked_mul(1 << 20)?;
+        Some(crate::bufspec::BufTable::from_rows(
+            "lt workspace",
+            [crate::bufspec::BufRow::device("workspace", bytes)],
+        ))
+    }
+
     pub fn new(workspace_mb: usize) -> Option<Self> {
+        let table = Self::specs(workspace_mb)?;
+        let mut cur = table.cursor().ok()?;
+        let bytes = cur.next_device("workspace", None).ok()?;
+        cur.finish().ok()?;
+        // the row came from whole MiB and goes back as whole MiB
+        let workspace_mb = bytes / (1 << 20);
+        if workspace_mb * (1 << 20) != bytes {
+            return None;
+        }
         let handle = unsafe { ty_lt_create(workspace_mb) };
         if handle.is_null() {
             return None;
@@ -893,4 +914,29 @@ pub fn f32_to_bf16(v: f32) -> u16 {
     let b = v.to_bits();
     let rounding_bias = 0x7fff + ((b >> 16) & 1);
     ((b + rounding_bias) >> 16) as u16
+}
+
+#[cfg(test)]
+mod lt_bufspec_tests {
+    //! CPU only: the Lt workspace's request row.
+    use super::*;
+
+    /// One byte row, consumed in order and converted back to whole MiB.
+    #[test]
+    fn bufspec_lt_workspace_row() {
+        for mb in [32usize, 64] {
+            let ctx = format!("mb={mb}");
+            let table = Lt::specs(mb).unwrap_or_else(|| panic!("{ctx}: no row"));
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows().len(), 1, "{ctx}");
+            assert_eq!(table.rows()[0].key(), ("workspace", None), "{ctx}");
+            assert_eq!(table.rows()[0].spec.bytes, mb << 20, "{ctx}");
+            let mut cur = table.cursor().unwrap();
+            let bytes = cur.next_device("workspace", None).unwrap();
+            assert_eq!(bytes / (1 << 20), mb, "{ctx}");
+            cur.finish().unwrap();
+        }
+        // an absurd workspace has no row at all
+        assert!(Lt::specs(usize::MAX).is_none());
+    }
 }

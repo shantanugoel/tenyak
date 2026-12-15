@@ -4,6 +4,7 @@ use std::os::raw::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
+use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation};
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{bf16_to_f32, ops, DeviceBuf, PinnedBuf, Stream, VmmRange};
 use tenyak_model::{ModelConfig, ModelStore, NgramHasher, TextConfig};
@@ -11,7 +12,7 @@ use tenyak_model::{ModelConfig, ModelStore, NgramHasher, TextConfig};
 use crate::rope::RopeTable;
 use crate::runner::{decode_u32_slice, encode_u32_slice, DraftVocabPolicy, MropeSpan, Runtime};
 use crate::spec::Drafter;
-use crate::state::StatePool;
+use crate::state::{StatePlan, StatePool};
 use crate::vision::VisionTower;
 use crate::weights::{ExpertFormat, Weights};
 use crate::workspace::Workspace;
@@ -173,17 +174,18 @@ impl Qwen4Runner {
         } else {
             max_len
         };
+        // one plan, bound once: the pool is built from it, and #113 clamps the
+        // warm budget below with it
+        let state_plan = StatePlan::new(&cfg, slots, max_len, kv_cache.is_some(), kv_dtype)?;
         let rope = RopeTable::new(&cfg, stream, max_len)?;
         let ws = Workspace::new(&cfg, max_tokens, logits_rows)?;
-        let state = match kv_cache {
-            Some(_) => StatePool::new_paged(&cfg, slots, max_len, kv_dtype)?,
-            None => StatePool::new(&cfg, slots, max_len, kv_dtype)?,
-        };
+        let state = StatePool::build_from(&cfg, &state_plan)?;
 
         // Cap the background warmer so it cannot spend memory the state pool
         // and workspace already claimed.
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
+            // #113: clamp with kv_counted_for(&state_plan, include_mtp && w.mtp.is_some(), ...)
             let base_claimed = state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + margin;
             // the coded slab (#60) must not come out of the warmer's budget or the box's margin:
             // if it would, coding (or just its HC part) is off for this run, decided here before anything is reduced
@@ -210,6 +212,21 @@ impl Qwen4Runner {
             }
         }
 
+        // The runner's own buffers, in the order they are allocated below
+        // (`crate::memplan::forward_rows`): the DeltaNet layers' fp32
+        // `A_log`/`dt_bias` pairs, the MoE scratch, the GDN chunk pre-pass, the
+        // shared QSA workspace and the pinned n-gram staging.
+        let ngram_row_bytes = store.ngram.as_ref().map(|t| t.row_bytes).unwrap_or(0);
+        let gdn_layers: Vec<usize> = w
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, lw)| lw.gdn.is_some())
+            .map(|(l, _)| l)
+            .collect();
+        let rows = crate::memplan::forward_rows(&cfg, max_tokens, slots, state.max_groups, ngram_row_bytes, &gdn_layers);
+        let mut cur = rows.cursor().map_err(|e| e.to_string())?;
+
         // PLE hashers
         let mut hashers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
@@ -222,7 +239,7 @@ impl Qwen4Runner {
         // A_log / dt_bias are bf16 in the checkpoint but the kernels want fp32
         let hv = cfg.linear_num_value_heads;
         let mut gdn_params = Vec::with_capacity(cfg.num_hidden_layers);
-        for lw in &w.layers {
+        for (l, lw) in w.layers.iter().enumerate() {
             gdn_params.push(match lw.gdn {
                 None => None,
                 Some(g) => {
@@ -238,7 +255,8 @@ impl Qwen4Runner {
                     let mut v = read(g.a_log);
                     v.extend(read(g.dt_bias));
                     assert_eq!(v.len(), 2 * hv);
-                    let b = DeviceBuf::new(v.len() * 4).map_err(|e| format!("gdn params: {e}"))?;
+                    let bytes = cur.next_device("gdn_params", Some(l)).map_err(|e| e.to_string())?;
+                    let b = DeviceBuf::new(bytes).map_err(|e| format!("gdn params: {e}"))?;
                     b.copy_from_host(&v).map_err(|e| format!("gdn params: {e}"))?;
                     Some(b)
                 }
@@ -249,16 +267,29 @@ impl Qwen4Runner {
             .ok_or_else(|| format!("unsupported output_gate_type {:?}", cfg.output_gate()))?;
 
         // the same sizes `memplan` and `check_memory` plan with (already `.max(256)`)
-        let (moe_bytes, gdn_bytes, qsa_bytes, _) =
-            crate::memplan::forward_workspaces(&cfg, max_tokens, slots, state.max_groups);
-        let moe_ws = DeviceBuf::new(moe_bytes as usize).map_err(|e| format!("moe ws: {e}"))?;
-        let gdn_ws = DeviceBuf::new(gdn_bytes as usize).map_err(|e| format!("gdn ws: {e}"))?;
-        let qsa_ws = DeviceBuf::new(qsa_bytes as usize).map_err(|e| format!("qsa ws: {e}"))?;
+        let moe_ws = DeviceBuf::new(cur.next_device("moe_ws", None).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("moe ws: {e}"))?;
+        let gdn_ws = DeviceBuf::new(cur.next_device("gdn_ws", None).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("gdn ws: {e}"))?;
+        let qsa_ws = DeviceBuf::new(cur.next_device("qsa_ws", None).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("qsa ws: {e}"))?;
 
-        let ngram_row_bytes = store.ngram.as_ref().map(|t| t.row_bytes).unwrap_or(0);
         let pinned_stride = max_tokens * cfg.ngram_heads() * ngram_row_bytes;
-        let pinned = PinnedBuf::new(crate::memplan::pinned_bytes(&cfg, max_tokens, ngram_row_bytes) as usize)
+        let pinned = PinnedBuf::new(cur.next_pinned("pinned", None).map_err(|e| e.to_string())?)
             .map_err(|e| format!("pinned: {e}"))?;
+        cur.finish().map_err(|e| e.to_string())?;
+        // and what was allocated must be exactly what the table asked for
+        let mut observed = Vec::with_capacity(rows.len());
+        for (l, b) in gdn_params.iter().enumerate() {
+            if let Some(b) = b {
+                observed.push(BufObservation::root("gdn_params", Some(l), BufBacking::Device, b.bytes(), b.as_ptr()));
+            }
+        }
+        for (name, b) in [("moe_ws", &moe_ws), ("gdn_ws", &gdn_ws), ("qsa_ws", &qsa_ws)] {
+            observed.push(BufObservation::root(name, None, BufBacking::Device, b.bytes(), b.as_ptr()));
+        }
+        observed.push(BufObservation::root("pinned", None, BufBacking::Pinned, pinned.bytes(), pinned.device_ptr()));
+        check_drift("qwen4 runner", rows.rows(), &observed).map_err(|e| e.to_string())?;
 
         stream.sync().map_err(|e| format!("sync: {e}"))?;
 

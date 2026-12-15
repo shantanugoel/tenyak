@@ -39,12 +39,28 @@ const NSPLIT: usize = 8;
 pub(crate) const SWA_RING_SLACK: usize = 32;
 const SPECIAL_FIRST: usize = 199_998;
 
+use tenyak_cuda::bufspec::{
+    check_drift, observe, observe_device, BufAllocError, BufBacking, BufRow, BufTable,
+};
+
 fn dbuf(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
     DeviceBuf::new(bytes.max(16)).map_err(|e| format!("dspark {what}: cuda {e}"))
 }
 
 fn pbuf(bytes: usize, what: &str) -> Result<PinnedBuf, String> {
     PinnedBuf::new(bytes.max(16)).map_err(|e| format!("dspark {what}: cuda {e}"))
+}
+
+/// The two buffers one ingest growth allocates, in allocation order, both with
+/// the 16-byte floor `dbuf` / `pbuf` apply.  Pure: no GPU, no environment.
+pub(crate) fn ingest_cap_specs(bytes: usize) -> BufTable {
+    BufTable::from_rows(
+        "dspark ingest",
+        [
+            BufRow::device("ingest_meta", bytes.max(16)),
+            BufRow::pinned("ingest_stage", bytes.max(16)),
+        ],
+    )
 }
 
 fn req_mtp_tensor(
@@ -297,31 +313,184 @@ pub struct DsparkDrafter {
     max_tokens: usize,
 }
 
-/// The drafter's per-sequence state as `load_with_lt` allocates it, computed
-/// without allocating: `(committed, kv)`, where `committed` is what `load`
-/// backs up front and `kv` the bytes of its full-attention layers' K/V rows at
-/// `max_len` for every slot (in `committed` unless `paged`).  At 4 x 512k the
-/// rows alone are 8 GiB, which `memplan` used to leave out (issue #55).
-pub fn plan_state_bytes(mtp_cfg: &Inkling2MtpConfig, slots: usize, max_len: usize, paged: bool) -> (usize, usize) {
+/// The drafter's per-sequence state as arithmetic: what `load_with_lt`
+/// allocates, with no GPU, no allocation and no driver query.  Pure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DsparkStatePlan {
+    pub slots: usize,
+    /// `max_len`, after a paged layout's rounding.
+    pub max_len: usize,
+    pub paged: bool,
+    pub num_full: usize,
+    pub num_swa: usize,
+    /// Bytes of one full-attention layer's K (or V) row.
+    pub kv_row: usize,
+    /// Bytes of one `(layer, slot)` slice of the full-attention K (or V) rows.
+    pub kv_slice: usize,
+    /// The `kv_len` tables' bytes.
+    pub kv_len_bytes: usize,
+    pub ring_cap: usize,
+    /// The SWA rings' bytes (0 without local layers).
+    pub swa_bytes: usize,
+    pub f_rnn_bytes: usize,
+    /// The VMM granularity the layout was made for (read by `kv_fresh` only).
+    pub granularity: usize,
+}
+
+impl DsparkStatePlan {
+    /// The bytes of the full-attention K/V rows at `max_len` for every slot.
+    pub fn kv_bytes(&self) -> usize {
+        2 * self.num_full * self.slots * self.kv_slice
+    }
+
+    /// What `load` backs up front: everything but a paged pool's KV rows.
+    pub fn committed(&self) -> usize {
+        self.kv_len_bytes + self.swa_bytes + self.f_rnn_bytes + if self.paged { 0 } else { self.kv_bytes() }
+    }
+
+    /// Bytes one slot's full-attention rows map to write rows below `end` (0
+    /// when not paged), for the pooled-KV clamp of #113.
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.paged || self.num_full == 0 {
+            return 0;
+        }
+        let rows = (end + crate::state::KV_PAD).min(self.max_len);
+        let g = self.granularity.max(1);
+        self.num_full * 2 * (rows * self.kv_row).next_multiple_of(g).min(self.kv_slice)
+    }
+
+    /// The ordered requests the state is allocated from: the full-attention
+    /// bank's three rows (a reservation when paged), then the SWA rings and
+    /// the recurrent row.  Pure.
+    pub fn specs(&self) -> Vec<BufRow> {
+        let mut rows = Vec::with_capacity(5);
+        if self.num_full > 0 {
+            rows.extend(crate::state::dense_rows(
+                self.kv_slice,
+                self.num_full,
+                self.slots,
+                self.paged,
+                self.granularity,
+            ));
+        }
+        if self.num_swa > 0 {
+            rows.push(BufRow::device("swa_ring", self.swa_bytes));
+        }
+        rows.push(BufRow::device("f_rnn", self.f_rnn_bytes));
+        rows
+    }
+}
+
+/// [`DsparkStatePlan`] for a VMM granularity `g`: pure, no driver query.
+pub fn plan_state_with_granularity(
+    mtp_cfg: &Inkling2MtpConfig,
+    slots: usize,
+    max_len: usize,
+    paged: bool,
+    g: usize,
+) -> DsparkStatePlan {
     let nl = mtp_cfg.num_hidden_layers;
     let num_swa = (0..nl).filter(|l| mtp_cfg.local_layer_ids.contains(l)).count();
     let num_full = nl - num_swa;
     let nkv = mtp_cfg.num_key_value_heads;
     let hd = mtp_cfg.head_dim;
     let kv_dim = nkv * hd;
-    let (kv, kv_len) = if num_full > 0 {
-        let row = nkv * hd * 2;
-        let len = if paged { KvBank::paged_max_len(nkv, hd, max_len) } else { max_len };
-        let slice = crate::state::kv_slice_bytes(len, row, paged);
-        (2 * num_full * slots * slice, num_full * slots * 4)
+    let kv_row = nkv * hd * 2;
+    let (max_len, kv_slice, kv_len_bytes) = if num_full > 0 {
+        let len = if paged { KvBank::paged_max_len_g(nkv, hd, max_len, g) } else { max_len };
+        (len, crate::state::kv_slice_bytes_g(len, kv_row, paged, g), num_full * slots * 4)
     } else {
-        (0, 0)
+        (max_len, 0, 0)
     };
-    let ring = mtp_cfg.sliding_window_size + SWA_RING_SLACK;
-    let swa = if num_swa > 0 { (slots * num_swa * ring * 2 * kv_dim * 2).max(16) } else { 0 };
-    let f_rnn = (slots * mtp_cfg.hidden_size * 2).max(16);
-    let committed = kv_len + swa + f_rnn + if paged { 0 } else { kv };
-    (committed, kv)
+    let ring_cap = mtp_cfg.sliding_window_size + SWA_RING_SLACK;
+    let swa_bytes = if num_swa > 0 { (slots * num_swa * ring_cap * 2 * kv_dim * 2).max(16) } else { 0 };
+    DsparkStatePlan {
+        slots,
+        max_len,
+        paged,
+        num_full,
+        num_swa,
+        kv_row,
+        kv_slice,
+        kv_len_bytes,
+        ring_cap,
+        swa_bytes,
+        f_rnn_bytes: (slots * mtp_cfg.hidden_size * 2).max(16),
+        granularity: g,
+    }
+}
+
+/// The resolved sizes the DSpark workspace's table is built from.
+pub(crate) struct DsparkWorkspaceSizes {
+    pub cap_tokens: usize,
+    pub ntaps: usize,
+    pub h: usize,
+    pub kv_dim: usize,
+    pub ingest_meta_bytes: usize,
+    pub max_batch: usize,
+    pub max_rows: usize,
+    pub qkv_dim: usize,
+    pub q_dim: usize,
+    pub inter: usize,
+    pub block_size: usize,
+    pub nq: usize,
+    pub hd: usize,
+    pub gamma: usize,
+    pub vocab_unpadded: usize,
+    pub rank: usize,
+    pub fold_val: usize,
+    pub fold_idx: usize,
+}
+
+/// The DSpark workspace's buffers, in the order they are allocated (every
+/// row carries the 16-byte floor `dbuf` / `pbuf` apply).  Pure: no GPU, no
+/// environment.
+pub(crate) fn dspark_workspace_rows(s: &DsparkWorkspaceSizes) -> BufTable {
+    let mut rows = BufTable::new("dspark workspace");
+    rows.push(BufRow::device("taps", (s.cap_tokens * s.ntaps * s.h * 2).max(16)));
+    rows.push(BufRow::device("ctx_mix", (s.cap_tokens * s.h * 2).max(16)));
+    rows.push(BufRow::device("ctx_kv", (s.cap_tokens * 2 * s.kv_dim * 2).max(16)));
+    rows.push(BufRow::device("ingest_meta", s.ingest_meta_bytes.max(16)));
+    rows.push(BufRow::pinned("ingest_stage", s.ingest_meta_bytes.max(16)));
+    rows.push(BufRow::device("anchor_ids", (s.max_batch * 4).max(16)));
+    rows.push(BufRow::pinned("anchor_stage", (s.max_batch * 4).max(16)));
+    rows.push(BufRow::device("anchor_emb", (s.max_batch * s.h * 2).max(16)));
+    rows.push(BufRow::device("x", (s.max_rows * s.h * 2).max(16)));
+    rows.push(BufRow::device("n", (s.max_rows * s.h * 2).max(16)));
+    rows.push(BufRow::device("n2", (s.max_rows * s.h * 2).max(16)));
+    rows.push(BufRow::device("qkv", (s.max_rows * s.qkv_dim * 2).max(16)));
+    rows.push(BufRow::device("att", (s.max_rows * s.q_dim * 2).max(16)));
+    rows.push(BufRow::device("gu", (s.max_rows * 2 * s.inter * 2).max(16)));
+    rows.push(BufRow::device("act", (s.max_rows * s.inter * 2).max(16)));
+    rows.push(BufRow::device("ml", (s.block_size * s.nq * NSPLIT * 2 * 4).max(16)));
+    rows.push(BufRow::device("acc", (s.block_size * s.nq * NSPLIT * s.hd * 4).max(16)));
+    rows.push(BufRow::device("draft_hidden", (s.max_batch * s.gamma * s.h * 2).max(16)));
+    rows.push(BufRow::device("base_logits", (s.max_batch * s.gamma * s.vocab_unpadded * 2 + 32).max(16)));
+    rows.push(BufRow::device("f_rnn_batch", (s.max_batch * s.h * 2).max(16)));
+    rows.push(BufRow::device("rnn_state_a", (s.max_batch * s.rank * 2).max(16)));
+    rows.push(BufRow::device("rnn_state_b", (s.max_batch * s.rank * 2).max(16)));
+    rows.push(BufRow::device("latent", (s.max_batch * s.rank * 2).max(16)));
+    rows.push(BufRow::device("rnn_in", (s.max_batch * (2 * s.rank + 2 * s.h) * 2).max(16)));
+    rows.push(BufRow::device("rnn_proj_out", (s.max_batch * 3 * s.rank * 2).max(16)));
+    rows.push(BufRow::device("prev_tok", (s.max_batch * 4).max(16)));
+    rows.push(BufRow::device("out_toks", (s.max_batch * s.gamma * 4).max(16)));
+    rows.push(BufRow::device("out_probs", (s.max_batch * s.gamma * 4).max(16)));
+    rows.push(BufRow::pinned("out_tok_stage", (s.max_batch * s.gamma * 4).max(16)));
+    rows.push(BufRow::pinned("out_prob_stage", (s.max_batch * s.gamma * 4).max(16)));
+    rows.push(BufRow::device("fold_val", s.fold_val.max(16)));
+    rows.push(BufRow::device("fold_idx", s.fold_idx.max(16)));
+    rows
+}
+
+/// The drafter's per-sequence state as `load_with_lt` allocates it, computed
+/// without allocating: `(committed, kv)`, where `committed` is what `load`
+/// backs up front and `kv` the bytes of its full-attention layers' K/V rows at
+/// `max_len` for every slot (in `committed` unless `paged`).  At 4 x 512k the
+/// rows alone are 8 GiB, which `memplan` used to leave out (issue #55).
+pub fn plan_state_bytes(mtp_cfg: &Inkling2MtpConfig, slots: usize, max_len: usize, paged: bool) -> (usize, usize) {
+    let g = if paged { tenyak_cuda::VmmRange::granularity() } else { 1 };
+    let plan = plan_state_with_granularity(mtp_cfg, slots, max_len, paged, g);
+    (plan.committed(), plan.kv_bytes())
 }
 
 impl DsparkDrafter {
@@ -443,7 +612,10 @@ impl DsparkDrafter {
                 alpha_host.push(bf16_to_f32(f32_to_bf16(e / sum)));
             }
         }
-        let alpha_f32 = dbuf(alpha_host.len() * 4, "alpha_f32")?;
+        let alpha_table = BufTable::from_rows("dspark alpha", [BufRow::device("alpha_f32", (alpha_host.len() * 4).max(16))]);
+        let mut alpha_cur = alpha_table.cursor().map_err(|e| e.to_string())?;
+        let alpha_f32 = dbuf(alpha_cur.next_device("alpha_f32", None).map_err(|e| e.to_string())?, "alpha_f32")?;
+        alpha_cur.finish().map_err(|e| e.to_string())?;
         alpha_f32
             .copy_from_host(&alpha_host)
             .map_err(|e| format!("dspark alpha upload: {e}"))?;
@@ -485,18 +657,35 @@ impl DsparkDrafter {
             let up_id = req_mtp_tensor(&store, &p("mlp.up_proj.weight"), &[inter, h])?;
             let down_id = req_mtp_tensor(&store, &p("mlp.down_proj.weight"), &[h, inter])?;
 
+            // This layer's fused copies, in the order they are allocated: every
+            // row's bytes come from the checkpoint's own tensor lengths and the
+            // caller's 16-byte minimum.
+            let mut lrows = BufTable::new("dspark layer weights");
+            lrows.push(crate::weights::concat_row(&store, &[q_id, k_id, v_id], 16, "qkv_proj"));
+            lrows.push(crate::weights::concat_row(&store, &[k_ctx_id, v_ctx_id], 16, "kv_proj_ctx"));
+            lrows.push(crate::weights::concat_row(&store, &[gate_id, up_id], 16, "gate_up_proj"));
+            let mut lcur = lrows.cursor().map_err(|e| e.to_string())?;
+
             // Fuse [q_proj; k_proj; v_proj] into one contiguous weight for single-GEMM QKV.
             // (packed on the device from the resident weights, not from the
             // mmap, whose pages a holder or the warmer has evicted; #54)
-            let qkv_proj = crate::weights::concat_resident(&store, &[q_id, k_id, v_id], 16, "dspark qkv_proj")?;
+            let qkv_bytes = lcur.next_device("qkv_proj", None).map_err(|e| e.to_string())?;
+            let qkv_proj = crate::weights::concat_resident_row(&store, &[q_id, k_id, v_id], qkv_bytes, "dspark qkv_proj")?;
 
             // Fuse [k_proj_ctx; v_proj_ctx] into one contiguous weight for single-GEMM context KV.
-            let kv_proj_ctx =
-                crate::weights::concat_resident(&store, &[k_ctx_id, v_ctx_id], 16, "dspark kv_proj_ctx")?;
+            let kvc_bytes = lcur.next_device("kv_proj_ctx", None).map_err(|e| e.to_string())?;
+            let kv_proj_ctx = crate::weights::concat_resident_row(
+                &store,
+                &[k_ctx_id, v_ctx_id],
+                kvc_bytes,
+                "dspark kv_proj_ctx",
+            )?;
 
             // Fuse [gate_proj; up_proj] into one contiguous weight for single-GEMM MLP.
+            let gu_bytes = lcur.next_device("gate_up_proj", None).map_err(|e| e.to_string())?;
             let gate_up_proj =
-                crate::weights::concat_resident(&store, &[gate_id, up_id], 16, "dspark gate_up_proj")?;
+                crate::weights::concat_resident_row(&store, &[gate_id, up_id], gu_bytes, "dspark gate_up_proj")?;
+            lcur.finish().map_err(|e| e.to_string())?;
 
             layers.push(DsparkLayerWeights {
                 dflare_norm: store.device_ptr(dflare_id)? as *const c_void,
@@ -534,8 +723,17 @@ impl DsparkDrafter {
         let hidden_out_w_ptr = store.device_ptr(hidden_out_w_id)? as *const c_void;
         let hidden_out_b_ptr = store.device_ptr(hidden_out_b_id)? as *const c_void;
 
-        let fold_w = dbuf(vocab_unpadded * rank * 2, "fold_w")?;
-        let fold_b = dbuf(vocab_unpadded * 2, "fold_b")?;
+        let fold_table = BufTable::from_rows(
+            "dspark fold",
+            [
+                BufRow::device("fold_w", (vocab_unpadded * rank * 2).max(16)),
+                BufRow::device("fold_b", (vocab_unpadded * 2).max(16)),
+            ],
+        );
+        let mut fold_cur = fold_table.cursor().map_err(|e| e.to_string())?;
+        let fold_w = dbuf(fold_cur.next_device("fold_w", None).map_err(|e| e.to_string())?, "fold_w")?;
+        let fold_b = dbuf(fold_cur.next_device("fold_b", None).map_err(|e| e.to_string())?, "fold_b")?;
+        fold_cur.finish().map_err(|e| e.to_string())?;
         // The fold is ~118 G FP64 FMAs (1.3 s on GB10) and depends only on the
         // checkpoint: take it from the on-disk cache when it is there (#54).
         let (w_bytes, b_bytes) = (vocab_unpadded * rank * 2, vocab_unpadded * 2);
@@ -590,15 +788,26 @@ impl DsparkDrafter {
             _store: store,
         };
 
+        // every state buffer below comes from the pure state plan's table
+        let state_plan = plan_state_with_granularity(
+            mtp_cfg,
+            slots,
+            max_len,
+            paged,
+            if paged { tenyak_cuda::VmmRange::granularity() } else { 1 },
+        );
+        let state_table = BufTable::from_rows("dspark state", state_plan.specs());
+        let mut state_cur = state_table.cursor().map_err(|e| e.to_string())?;
         let full_kv = if num_full > 0 {
-            Some(KvBank::new_dense(
-                slots,
-                max_len,
+            Some(KvBank::from_dense_cursor(
+                &mut state_cur,
+                state_plan.kv_slice,
                 num_full,
-                nkv,
-                hd,
-                KvDtype::Bf16,
+                slots,
+                state_plan.max_len,
+                state_plan.kv_row,
                 paged,
+                KvDtype::Bf16,
             )?)
         } else {
             None
@@ -607,14 +816,15 @@ impl DsparkDrafter {
         let swa_slot_elems = num_swa * ring_cap * 2 * kv_dim;
         let swa_slot_bytes = swa_slot_elems * 2;
         let swa_ring = if num_swa > 0 {
-            let b = dbuf(slots * swa_slot_bytes, "swa_ring")?;
+            let b = dbuf(state_cur.next_device("swa_ring", None).map_err(|e| e.to_string())?, "swa_ring")?;
             b.zero()
                 .map_err(|e| format!("dspark swa_ring zero: cuda {e}"))?;
             Some(b)
         } else {
             None
         };
-        let f_rnn = dbuf(slots * h * 2, "f_rnn")?;
+        let f_rnn = dbuf(state_cur.next_device("f_rnn", None).map_err(|e| e.to_string())?, "f_rnn")?;
+        state_cur.finish().map_err(|e| e.to_string())?;
         f_rnn
             .zero()
             .map_err(|e| format!("dspark f_rnn zero: cuda {e}"))?;
@@ -644,45 +854,77 @@ impl DsparkDrafter {
         let ingest_seq_cap = max_batch;
         let ingest_meta_bytes = (3 * ingest_cap + 2 * ingest_seq_cap) * 4;
         let (fv, fi) = dk::dspark_fold_scratch_bytes(max_batch);
+        // the workspace's buffers, in the order they are allocated (every row
+        // carries the 16-byte floor `dbuf` / `pbuf` apply)
+        let wrows = dspark_workspace_rows(&DsparkWorkspaceSizes {
+            cap_tokens,
+            ntaps,
+            h,
+            kv_dim,
+            ingest_meta_bytes,
+            max_batch,
+            max_rows,
+            qkv_dim,
+            q_dim,
+            inter,
+            block_size,
+            nq,
+            hd,
+            gamma,
+            vocab_unpadded,
+            rank,
+            fold_val: fv,
+            fold_idx: fi,
+        });
+        let mut wcur = wrows.cursor().map_err(|e| e.to_string())?;
+        let mut wbytes = |name: &'static str, pinned: bool| -> Result<usize, String> {
+            if pinned {
+                wcur.next_pinned(name, None)
+            } else {
+                wcur.next_device(name, None)
+            }
+            .map_err(|e| e.to_string())
+        };
         let ws = DsparkWorkspace {
-            taps: dbuf(cap_tokens * ntaps * h * 2, "taps")?,
-            ctx_mix: dbuf(cap_tokens * h * 2, "ctx_mix")?,
-            ctx_kv: dbuf(cap_tokens * 2 * kv_dim * 2, "ctx_kv")?,
+            taps: dbuf(wbytes("taps", false)?, "taps")?,
+            ctx_mix: dbuf(wbytes("ctx_mix", false)?, "ctx_mix")?,
+            ctx_kv: dbuf(wbytes("ctx_kv", false)?, "ctx_kv")?,
             ingest_cap,
             ingest_seq_cap,
-            ingest_meta: dbuf(ingest_meta_bytes, "ingest_meta")?,
-            ingest_stage: pbuf(ingest_meta_bytes, "ingest_stage")?,
+            ingest_meta: dbuf(wbytes("ingest_meta", false)?, "ingest_meta")?,
+            ingest_stage: pbuf(wbytes("ingest_stage", true)?, "ingest_stage")?,
             ingest_event: Event::new().map_err(|e| format!("dspark ingest_event: cuda {e}"))?,
-            anchor_ids: dbuf(max_batch * 4, "anchor_ids")?,
-            anchor_stage: pbuf(max_batch * 4, "anchor_stage")?,
+            anchor_ids: dbuf(wbytes("anchor_ids", false)?, "anchor_ids")?,
+            anchor_stage: pbuf(wbytes("anchor_stage", true)?, "anchor_stage")?,
             draft_event: Event::new().map_err(|e| format!("dspark draft_event: cuda {e}"))?,
-            anchor_emb: dbuf(max_batch * h * 2, "anchor_emb")?,
-            x: dbuf(max_rows * h * 2, "x")?,
-            n: dbuf(max_rows * h * 2, "n")?,
-            n2: dbuf(max_rows * h * 2, "n2")?,
-            qkv: dbuf(max_rows * qkv_dim * 2, "qkv")?,
-            att: dbuf(max_rows * q_dim * 2, "att")?,
-            gu: dbuf(max_rows * 2 * inter * 2, "gu")?,
-            act: dbuf(max_rows * inter * 2, "act")?,
-            ml: dbuf(block_size * nq * NSPLIT * 2 * 4, "ml")?,
-            acc: dbuf(block_size * nq * NSPLIT * hd * 4, "acc")?,
-            draft_hidden: dbuf(max_batch * gamma * h * 2, "draft_hidden")?,
-            base_logits: dbuf(max_batch * gamma * vocab_unpadded * 2 + 32, "base_logits")?,
+            anchor_emb: dbuf(wbytes("anchor_emb", false)?, "anchor_emb")?,
+            x: dbuf(wbytes("x", false)?, "x")?,
+            n: dbuf(wbytes("n", false)?, "n")?,
+            n2: dbuf(wbytes("n2", false)?, "n2")?,
+            qkv: dbuf(wbytes("qkv", false)?, "qkv")?,
+            att: dbuf(wbytes("att", false)?, "att")?,
+            gu: dbuf(wbytes("gu", false)?, "gu")?,
+            act: dbuf(wbytes("act", false)?, "act")?,
+            ml: dbuf(wbytes("ml", false)?, "ml")?,
+            acc: dbuf(wbytes("acc", false)?, "acc")?,
+            draft_hidden: dbuf(wbytes("draft_hidden", false)?, "draft_hidden")?,
+            base_logits: dbuf(wbytes("base_logits", false)?, "base_logits")?,
             step_logits_f32: None,
-            f_rnn_batch: dbuf(max_batch * h * 2, "f_rnn_batch")?,
-            rnn_state_a: dbuf(max_batch * rank * 2, "rnn_state_a")?,
-            rnn_state_b: dbuf(max_batch * rank * 2, "rnn_state_b")?,
-            latent: dbuf(max_batch * rank * 2, "latent")?,
-            rnn_in: dbuf(max_batch * (2 * rank + 2 * h) * 2, "rnn_in")?,
-            rnn_proj_out: dbuf(max_batch * 3 * rank * 2, "rnn_proj_out")?,
-            prev_tok: dbuf(max_batch * 4, "prev_tok")?,
-            out_toks: dbuf(max_batch * gamma * 4, "out_toks")?,
-            out_probs: dbuf(max_batch * gamma * 4, "out_probs")?,
-            out_tok_stage: pbuf(max_batch * gamma * 4, "out_tok_stage")?,
-            out_prob_stage: pbuf(max_batch * gamma * 4, "out_prob_stage")?,
-            fold_val: dbuf(fv, "fold_val")?,
-            fold_idx: dbuf(fi, "fold_idx")?,
+            f_rnn_batch: dbuf(wbytes("f_rnn_batch", false)?, "f_rnn_batch")?,
+            rnn_state_a: dbuf(wbytes("rnn_state_a", false)?, "rnn_state_a")?,
+            rnn_state_b: dbuf(wbytes("rnn_state_b", false)?, "rnn_state_b")?,
+            latent: dbuf(wbytes("latent", false)?, "latent")?,
+            rnn_in: dbuf(wbytes("rnn_in", false)?, "rnn_in")?,
+            rnn_proj_out: dbuf(wbytes("rnn_proj_out", false)?, "rnn_proj_out")?,
+            prev_tok: dbuf(wbytes("prev_tok", false)?, "prev_tok")?,
+            out_toks: dbuf(wbytes("out_toks", false)?, "out_toks")?,
+            out_probs: dbuf(wbytes("out_probs", false)?, "out_probs")?,
+            out_tok_stage: pbuf(wbytes("out_tok_stage", true)?, "out_tok_stage")?,
+            out_prob_stage: pbuf(wbytes("out_prob_stage", true)?, "out_prob_stage")?,
+            fold_val: dbuf(wbytes("fold_val", false)?, "fold_val")?,
+            fold_idx: dbuf(wbytes("fold_idx", false)?, "fold_idx")?,
         };
+        wcur.finish().map_err(|e| e.to_string())?;
 
         let draft_vocab_limit = std::env::var("TENYAK_DSPARK_VOCAB")
             .ok()
@@ -986,8 +1228,36 @@ impl DsparkDrafter {
         let new_rows = rows.max(self.ws.ingest_cap);
         let new_seqs = n_seq.max(self.ws.ingest_seq_cap);
         let bytes = (3 * new_rows + 2 * new_seqs) * 4;
-        self.ws.ingest_meta = dbuf(bytes, "ingest_meta")?;
-        self.ws.ingest_stage = pbuf(bytes, "ingest_stage")?;
+        // the growth's two buffers, in allocation order; each field is replaced
+        // as its row is consumed, exactly as before
+        let table = ingest_cap_specs(bytes);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        self.ws.ingest_meta = cur.alloc_device("ingest_meta", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("dspark ingest_meta: cuda {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        self.ws.ingest_stage = cur.alloc_pinned("ingest_stage", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("dspark ingest_stage: cuda {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        cur.finish().map_err(|e| e.to_string())?;
+        let observed = [
+            observe_device("ingest_meta", None, &self.ws.ingest_meta, None),
+            observe(
+                "ingest_stage",
+                None,
+                BufBacking::Pinned,
+                self.ws.ingest_stage.bytes(),
+                self.ws.ingest_stage.host_ptr() as *mut c_void,
+                true,
+                None,
+            ),
+        ];
+        check_drift("dspark ingest", table.rows(), &observed).map_err(|e| e.to_string())?;
         self.ws.ingest_cap = new_rows;
         self.ws.ingest_seq_cap = new_seqs;
         Ok(())
@@ -1630,10 +1900,15 @@ impl DsparkDrafter {
         };
 
         if return_logits && self.ws.step_logits_f32.is_none() {
-            self.ws.step_logits_f32 = Some(dbuf(
-                self.gamma * self.vocab_unpadded * 4,
-                "step_logits_f32",
-            )?);
+            // the lazily allocated per-step logits, as its own one-row request
+            let table = BufTable::from_rows(
+                "dspark step logits",
+                [BufRow::device("step_logits_f32", (self.gamma * self.vocab_unpadded * 4).max(16))],
+            );
+            let mut cur = table.cursor().map_err(|e| e.to_string())?;
+            let buf = dbuf(cur.next_device("step_logits_f32", None).map_err(|e| e.to_string())?, "step_logits_f32")?;
+            cur.finish().map_err(|e| e.to_string())?;
+            self.ws.step_logits_f32 = Some(buf);
         }
 
         let mut state_a_is_in = true;
@@ -1859,5 +2134,178 @@ impl DsparkDrafter {
     #[doc(hidden)]
     pub fn f_rnn_for_test(&self) -> &DeviceBuf {
         &self.state.f_rnn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        dspark_workspace_rows, ingest_cap_specs, plan_state_with_granularity, DsparkStatePlan,
+        DsparkWorkspaceSizes,
+    };
+    use tenyak_cuda::bufspec::{BufBacking, BufTable};
+
+    /// The two buffers one ingest growth allocates, in allocation order, both
+    /// with the 16-byte floor `dbuf` / `pbuf` apply.
+    #[test]
+    fn bufspec_dspark_ingest_rows() {
+        for bytes in [0usize, 8, 4096] {
+            let ctx = format!("bytes={bytes}");
+            let table = ingest_cap_specs(bytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let rows = table.rows();
+            assert_eq!(rows.len(), 2, "{ctx}");
+            assert_eq!(rows[0].key(), ("ingest_meta", None), "{ctx}");
+            assert_eq!(rows[0].backing, BufBacking::Device, "{ctx}");
+            assert_eq!(rows[1].key(), ("ingest_stage", None), "{ctx}");
+            assert_eq!(rows[1].backing, BufBacking::Pinned, "{ctx}");
+            assert_eq!(rows[0].spec.bytes, bytes.max(16), "{ctx}");
+            assert_eq!(rows[1].spec.bytes, bytes.max(16), "{ctx}");
+            assert_eq!(table.total(BufBacking::Device).unwrap(), bytes.max(16), "{ctx}");
+            assert_eq!(table.total(BufBacking::Pinned).unwrap(), bytes.max(16), "{ctx}");
+            // the pinned staging is host memory, not device payload
+            assert_eq!(table.committed().unwrap(), bytes.max(16), "{ctx}");
+        }
+    }
+
+    /// The tracked tiny Inkling checkpoint's DSpark drafter config.
+    fn tiny_mtp() -> tenyak_model::Inkling2MtpConfig {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/tiny-inkling2");
+        tenyak_model::ModelConfig::from_dir(&dir)
+            .expect("tools/oracle/tiny-inkling2")
+            .mtp
+            .expect("the tiny checkpoint has a DSpark drafter")
+    }
+
+    /// The drafter's state plan is pure: its table's committed bytes are the
+    /// plan's own arithmetic, only the full-attention rows can be a
+    /// reservation, and `kv_fresh` rounds like the bank does.
+    #[test]
+    fn bufspec_dspark_state_plan() {
+        let base = tiny_mtp();
+        let nl = base.num_hidden_layers;
+        let mut all_local = base.clone();
+        all_local.local_layer_ids = (0..nl).collect();
+        let mut no_local = base.clone();
+        no_local.local_layer_ids = Vec::new();
+        for (label, mtp) in [("mixed", base), ("all-local", all_local), ("no-local", no_local)] {
+        for (slots, len, paged, g) in [
+            (1usize, 64usize, false, 1usize),
+            (2, 256, false, 1),
+            (2, 4096, true, 2 << 20),
+            (2, 4096, true, 64 << 10),
+            (0, 64, false, 1),
+        ] {
+            let ctx = format!("{label} {slots}x{len} paged={paged} g={g}");
+            let plan: DsparkStatePlan = plan_state_with_granularity(&mtp, slots, len, paged, g);
+            let table = BufTable::from_rows("dspark state", plan.specs());
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let r = table.rows();
+            let mut want: Vec<&str> = if plan.num_full > 0 { vec!["kv_k", "kv_v", "kv_len"] } else { Vec::new() };
+            if plan.num_swa > 0 {
+                want.push("swa_ring");
+            }
+            want.push("f_rnn");
+            let names: Vec<&str> = r.iter().map(|row| row.spec.name).collect();
+            assert_eq!(names, want, "{ctx}");
+            for row in r {
+                let positional = row.spec.name == "kv_k" || row.spec.name == "kv_v";
+                let backing = if paged && positional { BufBacking::Reserve } else { BufBacking::Device };
+                assert_eq!(row.backing, backing, "{ctx}: {}", row.spec.name);
+                assert!(row.spec.bytes >= 16 || row.spec.name.starts_with("kv_"), "{ctx}: {}", row.spec.name);
+            }
+            // the table's committed bytes are the plan's own arithmetic
+            assert_eq!(table.total(BufBacking::Device).unwrap(), plan.committed(), "{ctx}");
+            assert_eq!(table.committed().unwrap(), plan.committed(), "{ctx}");
+            if paged {
+                assert_eq!(table.total(BufBacking::Device).unwrap(), plan.kv_len_bytes + plan.swa_bytes + plan.f_rnn_bytes, "{ctx}");
+                assert_eq!(plan.committed(), plan.kv_len_bytes + plan.swa_bytes + plan.f_rnn_bytes, "{ctx}");
+                assert!(plan.num_full == 0 || plan.kv_fresh(0) > 0, "{ctx}");
+                assert!(plan.kv_fresh(plan.max_len) >= plan.kv_fresh(0), "{ctx}");
+            } else {
+                assert_eq!(table.total(BufBacking::Reserve).unwrap(), 0, "{ctx}");
+                assert_eq!(plan.kv_fresh(0), 0, "{ctx}");
+                assert_eq!(plan.committed(), plan.kv_len_bytes + plan.swa_bytes + plan.f_rnn_bytes + plan.kv_bytes(), "{ctx}");
+            }
+        }
+        }
+    }
+
+    /// The workspace's rows, in allocation order, each with the 16-byte floor;
+    /// the ingest pair is device metadata plus pinned staging.
+    #[test]
+    fn bufspec_dspark_workspace_rows() {
+        let s = DsparkWorkspaceSizes {
+            cap_tokens: 8,
+            ntaps: 2,
+            h: 64,
+            kv_dim: 32,
+            ingest_meta_bytes: 1024,
+            max_batch: 2,
+            max_rows: 16,
+            qkv_dim: 96,
+            q_dim: 64,
+            inter: 128,
+            block_size: 8,
+            nq: 4,
+            hd: 16,
+            gamma: 7,
+            vocab_unpadded: 1000,
+            rank: 8,
+            fold_val: 4096,
+            fold_idx: 2048,
+        };
+        let table = dspark_workspace_rows(&s);
+        table.validate().unwrap();
+        let r = table.rows();
+        assert_eq!(r.len(), 32);
+        assert_eq!(r[0].key(), ("taps", None));
+        assert_eq!(r[0].spec.bytes, 8 * 2 * 64 * 2);
+        assert!(r.iter().all(|row| row.spec.bytes >= 16));
+        let meta = r.iter().find(|x| x.spec.name == "ingest_meta").unwrap();
+        let stage = r.iter().find(|x| x.spec.name == "ingest_stage").unwrap();
+        assert_eq!(meta.backing, BufBacking::Device);
+        assert_eq!(stage.backing, BufBacking::Pinned);
+        assert_eq!(meta.spec.bytes, 1024);
+        assert_eq!(stage.spec.bytes, 1024);
+        // the pinned rows are host staging, not device payload
+        let pinned: usize = r.iter().filter(|x| x.backing == BufBacking::Pinned).map(|x| x.spec.bytes).sum();
+        assert_eq!(table.total(BufBacking::Pinned).unwrap(), pinned);
+        assert_eq!(table.committed().unwrap(), table.total(BufBacking::Device).unwrap());
+        // the cursor hands the rows out in that order
+        let mut cur = table.cursor().unwrap();
+        for row in r {
+            let bytes = if row.backing == BufBacking::Pinned {
+                cur.next_pinned(row.spec.name, None).unwrap()
+            } else {
+                cur.next_device(row.spec.name, None).unwrap()
+            };
+            assert_eq!(bytes, row.spec.bytes);
+        }
+        cur.finish().unwrap();
+        // a zero-sized request still asks for the floor
+        let zero = DsparkWorkspaceSizes {
+            cap_tokens: 0,
+            ntaps: 0,
+            h: 0,
+            kv_dim: 0,
+            ingest_meta_bytes: 0,
+            max_batch: 0,
+            max_rows: 0,
+            qkv_dim: 0,
+            q_dim: 0,
+            inter: 0,
+            block_size: 0,
+            nq: 0,
+            hd: 0,
+            gamma: 0,
+            vocab_unpadded: 0,
+            rank: 0,
+            fold_val: 0,
+            fold_idx: 0,
+        };
+        let t0 = dspark_workspace_rows(&zero);
+        t0.validate().unwrap();
+        assert!(t0.rows().iter().all(|row| row.spec.bytes >= 16));
     }
 }

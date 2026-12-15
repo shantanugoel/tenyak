@@ -56,6 +56,7 @@
 
 use std::os::raw::c_void;
 
+use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_cuda::{ops, DeviceBuf, Stream};
 use tenyak_model::TextConfig;
 
@@ -97,6 +98,30 @@ pub struct MtpHead {
     pub snap_rows: usize,
 }
 
+/// The MTP head's own buffers, in the order they are allocated; the workspace
+/// and the QSA bank are their own owners' tables.  Pure: no GPU, no
+/// environment.
+pub(crate) fn mtp_head_specs(cfg: &TextConfig, slots: usize, max_rows: usize, snap_rows: usize) -> BufTable {
+    let h = cfg.hidden_size;
+    let hdim = cfg.hc_count * h;
+    let ratio = cfg.indexer_compress_ratio;
+    let idx_dim = cfg.indexer_head_dim;
+    let snap_layout = [ratio * idx_dim * 2, ratio * 4, 4, 4, 4];
+    let per: usize = snap_layout.iter().sum();
+    let snap_rows = snap_rows.max(2);
+    BufTable::from_array(
+        "mtp head",
+        [
+            BufRow::device("last_multi", slots * hdim * 2),
+            BufRow::device("last_sample", slots * h * 2),
+            BufRow::device("z", max_rows * h * 2),
+            BufRow::device("f", max_rows * hdim * 2),
+            BufRow::device("zr", max_rows * hdim * 2),
+            BufRow::device("snapshots", slots * snap_rows * per),
+        ],
+    )
+}
+
 impl MtpHead {
     pub fn new(
         w: MtpWeights,
@@ -112,23 +137,29 @@ impl MtpHead {
         // logits are only ever taken for a few rows (a draft is one row; the
         // checks take a chunk's worth), so the buffer is not sized by
         // max_rows: at 2048 rows it would be 1 GB
-        let ws = Workspace::new(cfg, max_rows, max_rows.min(256))?;
-        let state = QsaBank::new(cfg, 1, slots, max_len, max_groups, paged, kv_dtype, "mtp")?;
         let h = cfg.hidden_size;
         let hdim = cfg.hc_count * h;
-        let last_multi =
-            DeviceBuf::new(slots * hdim * 2).map_err(|e| format!("mtp multi: {e}"))?;
-        let last_sample = DeviceBuf::new(slots * h * 2).map_err(|e| format!("mtp sample: {e}"))?;
         let ratio = cfg.indexer_compress_ratio;
         let idx_dim = cfg.indexer_head_dim;
-        let z = DeviceBuf::new(max_rows * h * 2).map_err(|e| format!("mtp z: {e}"))?;
-        let f = DeviceBuf::new(max_rows * hdim * 2).map_err(|e| format!("mtp f: {e}"))?;
-        let zr = DeviceBuf::new(max_rows * hdim * 2).map_err(|e| format!("mtp zr: {e}"))?;
         let snap_layout = [ratio * idx_dim * 2, ratio * 4, 4, 4, 4];
-        let per: usize = snap_layout.iter().sum();
         let snap_rows = snap_rows.max(2);
-        let snapshots = DeviceBuf::new(slots * snap_rows * per)
-            .map_err(|e| format!("mtp snapshot: {e}"))?;
+        // The head's own buffers, in the order they are allocated; the
+        // workspace and the QSA bank are their own owners' tables.
+        let table = mtp_head_specs(cfg, slots, max_rows, snap_rows);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let mut next = |name: &'static str, what: &str| -> Result<DeviceBuf, String> {
+            let bytes = cur.next_device(name, None).map_err(|e| e.to_string())?;
+            DeviceBuf::new(bytes).map_err(|e| format!("mtp {what}: {e}"))
+        };
+        let ws = Workspace::new(cfg, max_rows, max_rows.min(256))?;
+        let state = QsaBank::new(cfg, 1, slots, max_len, max_groups, paged, kv_dtype, "mtp")?;
+        let last_multi = next("last_multi", "multi")?;
+        let last_sample = next("last_sample", "sample")?;
+        let z = next("z", "z")?;
+        let f = next("f", "f")?;
+        let zr = next("zr", "zr")?;
+        let snapshots = next("snapshots", "snapshot")?;
+        cur.finish().map_err(|e| e.to_string())?;
         Ok(Self {
             w,
             ws,
@@ -1028,5 +1059,61 @@ mod ctrl_tests {
         assert_eq!(d, 10);
         let z = (0.0f32 - 3.0).exp() + (2.0f32 - 3.0).exp() + 1.0 + (0.0f32 - 3.0).exp();
         assert!((conf - 1.0 / z).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod bufspec_tests {
+    //! CPU only: the MTP head's request table.
+    use super::*;
+    use crate::testcfg;
+    use tenyak_cuda::bufspec::BufBacking;
+
+    /// Six device rows in allocation order, sized by the config, the slots and
+    /// the rows; a snapshot keeps at least two rows.
+    #[test]
+    fn bufspec_mtp_head_table() {
+        for (name, cfg) in testcfg::all() {
+            for (slots, max_rows, snap_rows) in [(1usize, 1usize, 1usize), (2, 16, 8), (4, 2048, 2)] {
+                let ctx = format!("{name} slots={slots} rows={max_rows} snap={snap_rows}");
+                let table = mtp_head_specs(&cfg, slots, max_rows, snap_rows);
+                table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                let r = table.rows();
+                assert_eq!(r.len(), 6, "{ctx}");
+                let h = cfg.hidden_size;
+                let hdim = cfg.hc_count * h;
+                let per: usize = [
+                    cfg.indexer_compress_ratio * cfg.indexer_head_dim * 2,
+                    cfg.indexer_compress_ratio * 4,
+                    4,
+                    4,
+                    4,
+                ]
+                .iter()
+                .sum();
+                let want = [
+                    slots * hdim * 2,
+                    slots * h * 2,
+                    max_rows * h * 2,
+                    max_rows * hdim * 2,
+                    max_rows * hdim * 2,
+                    slots * snap_rows.max(2) * per,
+                ];
+                for (row, w) in r.iter().zip(want) {
+                    assert_eq!(row.spec.bytes, w, "{ctx}: {}", row.spec.name);
+                }
+                assert!(
+                    r.iter().all(|row| row.backing == BufBacking::Device && !row.is_alias() && row.index.is_none()),
+                    "{ctx}"
+                );
+                assert_eq!(table.total(BufBacking::Device).unwrap(), want.iter().sum::<usize>(), "{ctx}");
+                // the cursor hands the rows out in that order
+                let mut cur = table.cursor().unwrap();
+                for row in r {
+                    assert_eq!(cur.next_device(row.spec.name, None).unwrap(), row.spec.bytes, "{ctx}");
+                }
+                cur.finish().unwrap();
+            }
+        }
     }
 }

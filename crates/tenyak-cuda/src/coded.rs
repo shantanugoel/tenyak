@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
 use std::time::Instant;
 
+use crate::bufspec::{check_drift, BufAllocError, BufBacking, BufObservation, BufRow, BufTable};
 use crate::{legacy_sync, memcpy_async, memset_async, DeviceBuf, Event, Lt, PinnedBuf, Stream, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
 
 extern "C" {
@@ -278,6 +279,29 @@ impl SlabLayout {
         }
         Self { items, bytes: off.next_multiple_of(ALIGN) }
     }
+
+    /// The packer's four buffers for this layout, in allocation order: the slab, the
+    /// device scratch and the pinned `down` / `up` mirrors.  `lists` is the raw-table
+    /// reserve of every item, at least one each; the scratch and `down` hold the
+    /// histograms, the per-item stats and the overflow lists, `up` the sorted lists.
+    pub fn packer_rows(&self) -> Vec<BufRow> {
+        let n = self.items.len();
+        let lists: usize = self.items.iter().map(|it| it.raw_cap.max(1)).sum();
+        let scratch = ((128 + STATS_PER_ITEM) * n * 8 + lists * 4).max(256);
+        vec![
+            BufRow::device("slab", self.bytes),
+            BufRow::device("scratch", scratch),
+            BufRow::pinned("down", scratch),
+            BufRow::pinned("up", (lists * 4).max(256)),
+        ]
+    }
+}
+
+/// The raw-table divisor of each matrix: its raw table holds `blocks / div` blocks
+/// (`100` = the 1 % rule, `25` = the hyper-connection one).  Shared by
+/// [`slab_bytes_with`], [`CodedPacker::start_with`] and the engine's two projections.
+pub fn raw_divisors(raw_pcts: &[u64]) -> Vec<usize> {
+    raw_pcts.iter().map(|p| (100 / p.max(&1)) as usize).collect()
 }
 
 /// Bytes of the slab for these shapes (what the engine reserves before the warm budget).
@@ -288,8 +312,7 @@ pub fn slab_bytes(shapes: &[(usize, usize, i32)]) -> usize {
 /// [`slab_bytes`] with the raw-block share (percent) each matrix is held to.
 pub fn slab_bytes_with(shapes: &[(usize, usize, i32)], raw_pcts: &[u64]) -> usize {
     assert_eq!(shapes.len(), raw_pcts.len(), "one raw-block share per matrix");
-    let divs: Vec<usize> = raw_pcts.iter().map(|p| (100 / p.max(&1)) as usize).collect();
-    SlabLayout::with_reserve(shapes, &divs).bytes
+    SlabLayout::with_reserve(shapes, &raw_divisors(raw_pcts)).bytes
 }
 
 // ------------------------------------------------------------------ packer
@@ -414,25 +437,56 @@ impl CodedPacker {
     pub fn start_with(items: Vec<PackItem>, zero_trailer: bool, rule: PackRule) -> Result<Self, String> {
         let t0 = Instant::now();
         let shapes: Vec<(usize, usize, i32)> = items.iter().map(|i| (i.n, i.k, i.ks)).collect();
-        let divs: Vec<usize> = items
-            .iter()
-            .map(|i| if rule == PackRule::Any { 1 } else { (100 / i.raw_pct.max(1)) as usize })
-            .collect();
+        let divs: Vec<usize> = if rule == PackRule::Any {
+            vec![1; items.len()]
+        } else {
+            raw_divisors(&items.iter().map(|i| i.raw_pct).collect::<Vec<u64>>())
+        };
         let layout = SlabLayout::with_reserve(&shapes, &divs);
-        let slab = DeviceBuf::new(layout.bytes).map_err(|e| format!("coded slab {} MiB: cuda {e}", layout.bytes >> 20))?;
+        let table = BufTable::from_rows("coded packer", layout.packer_rows());
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let slab = cur.alloc_device("slab", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("coded slab {} MiB: cuda {code}", row.spec.bytes >> 20)
+            }
+            other => other.to_string(),
+        })?;
         let ni = items.len();
         let hist_u64 = ni * 128;
-        let stats_u64 = ni * STATS_PER_ITEM;
         let mut list_off = Vec::with_capacity(ni);
         let mut lists = 0usize;
         for it in &layout.items {
             list_off.push(lists);
             lists += it.raw_cap.max(1);
         }
-        let scratch_bytes = (hist_u64 + stats_u64) * 8 + lists * 4;
-        let scratch = DeviceBuf::new(scratch_bytes.max(256)).map_err(|e| format!("coded scratch: cuda {e}"))?;
-        let down = PinnedBuf::new(scratch_bytes.max(256)).map_err(|e| format!("coded pinned: cuda {e}"))?;
-        let up = PinnedBuf::new((lists * 4).max(256)).map_err(|e| format!("coded pinned: cuda {e}"))?;
+        // the table's `up` row is this same list total, one i32 per entry
+        debug_assert_eq!(table.rows()[3].spec.bytes, (lists * 4).max(256));
+        let scratch = cur.alloc_device("scratch", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("coded scratch: cuda {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        let down = cur.alloc_pinned("down", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("coded pinned: cuda {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        let up = cur.alloc_pinned("up", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("coded pinned: cuda {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        cur.finish().map_err(|e| e.to_string())?;
+        let observed = [
+            BufObservation::root("slab", None, BufBacking::Device, slab.bytes(), slab.as_ptr()),
+            BufObservation::root("scratch", None, BufBacking::Device, scratch.bytes(), scratch.as_ptr()),
+            BufObservation::root("down", None, BufBacking::Pinned, down.bytes(), down.host_ptr() as *mut c_void),
+            BufObservation::root("up", None, BufBacking::Pinned, up.bytes(), up.host_ptr() as *mut c_void),
+        ];
+        check_drift("coded packer", table.rows(), &observed).map_err(|e| e.to_string())?;
         let stream = Stream::new_nonblocking().map_err(|e| format!("coded stream: cuda {e}"))?;
         let ev = Event::new().map_err(|e| format!("coded event: cuda {e}"))?;
         let p = Self {
@@ -786,6 +840,49 @@ pub fn skinny_gemm_coded(s: &Stream, x: *const c_void, c: &CodedMat, y: *mut c_v
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packer's four buffers, in allocation order, sized from the layout the
+    /// divisor rule produced.
+    #[test]
+    fn bufspec_coded_packer_rows() {
+        let shapes = [(2048usize, 4096usize, 2i32), (256, 8192, 1)];
+        let layout =
+            SlabLayout::with_reserve(&shapes, &raw_divisors(&[MAX_RAW_BLOCK_PCT, HC_RAW_BLOCK_PCT]));
+        let table = BufTable::from_rows("coded packer", layout.packer_rows());
+        table.validate().unwrap();
+        let rows = table.rows();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].key(), ("slab", None));
+        assert_eq!(rows[0].spec.bytes, layout.bytes);
+        assert_eq!(rows[1].key(), ("scratch", None));
+        assert_eq!(rows[2].key(), ("down", None));
+        assert_eq!(rows[3].key(), ("up", None));
+        assert_eq!(rows[2].backing, BufBacking::Pinned);
+        assert_eq!(rows[3].backing, BufBacking::Pinned);
+        // one list slot per raw block the reserve admits, at least one per item
+        let lists: usize = layout.items.iter().map(|it| it.raw_cap.max(1)).sum();
+        let scratch = ((128 + STATS_PER_ITEM) * 2 * 8 + lists * 4).max(256);
+        assert_eq!(rows[1].spec.bytes, scratch);
+        assert_eq!(rows[2].spec.bytes, scratch);
+        assert_eq!(rows[3].spec.bytes, (lists * 4).max(256));
+        assert_eq!(table.total(BufBacking::Device).unwrap(), layout.bytes + scratch);
+        assert_eq!(table.total(BufBacking::Pinned).unwrap(), scratch + (lists * 4).max(256));
+        assert_eq!(table.committed().unwrap(), layout.bytes + scratch);
+    }
+
+    /// The divisor rule is shared: the 1 % rule, the hyper-connection one, and a
+    /// zero share that still reserves one percent.
+    #[test]
+    fn bufspec_coded_divisors() {
+        assert_eq!(raw_divisors(&[MAX_RAW_BLOCK_PCT, HC_RAW_BLOCK_PCT, 0]), vec![100, 25, 100]);
+        assert_eq!(raw_divisors(&[]), Vec::<usize>::new());
+        // the same divisors the layout walk uses
+        let shapes = [(2048usize, 4096usize, 2i32)];
+        assert_eq!(
+            SlabLayout::with_reserve(&shapes, &raw_divisors(&[MAX_RAW_BLOCK_PCT])).bytes,
+            slab_bytes_with(&shapes, &[MAX_RAW_BLOCK_PCT])
+        );
+    }
 
     /// The K split follows `TENYAK_SKINNY_BIG_N`: with it set these shape tests would assert something
     /// else (or pass vacuously), so a stray value fails them loudly.

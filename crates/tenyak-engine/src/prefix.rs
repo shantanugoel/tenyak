@@ -714,6 +714,17 @@ pub(crate) fn resume_limit(engine: &Engine, prompt: &[u32]) -> usize {
 }
 
 impl PrefixCache {
+    /// The rows [`Self::new`] allocates, in allocation order: one 256-rounded
+    /// segment per checkpoint slot, and none at all when a snapshot is empty.
+    pub(crate) fn specs(n: usize, seg: usize) -> tenyak_cuda::bufspec::BufTable {
+        let rows: Vec<tenyak_cuda::bufspec::BufRow> = if seg == 0 {
+            Vec::new()
+        } else {
+            (0..n).map(|i| tenyak_cuda::bufspec::BufRow::device_at("snapshot", i, seg)).collect()
+        };
+        tenyak_cuda::bufspec::BufTable::from_rows("prefix cache", rows)
+    }
+
     /// Allocate a pool of `cfg.checkpoints * slots` snapshots for `engine`
     /// (call after the DFlash2 drafter, if any, is enabled: its ring is part
     /// of a snapshot).
@@ -741,16 +752,24 @@ impl PrefixCache {
                 ),
             )?;
         }
+        let table = Self::specs(n, seg);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let mut bufs = Vec::with_capacity(n);
         for i in 0..n {
             if seg == 0 {
                 bufs.push(None);
             } else {
-                let b = DeviceBuf::new(seg)
-                    .map_err(|e| format!("prefix cache: snapshot {i} of {n} ({seg} bytes): cuda {e}"))?;
+                let b = cur.alloc_device("snapshot", Some(i)).map_err(|e| match e {
+                    tenyak_cuda::bufspec::BufAllocError::Cuda { row, code } => format!(
+                        "prefix cache: snapshot {i} of {n} ({} bytes): cuda {code}",
+                        row.spec.bytes
+                    ),
+                    other => other.to_string(),
+                })?;
                 bufs.push(Some(b));
             }
         }
+        cur.finish().map_err(|e| e.to_string())?;
         let store = if cfg.store_bytes > 0 || cfg.store_dir.is_some() {
             Some(Store::new(
                 cfg.store_bytes,
@@ -2656,5 +2675,33 @@ mod tests {
         ];
         let (gone, prot) = evict_n(EvictPolicy::Fair, pool, 2);
         assert_eq!((gone[0].0, gone[1].0, prot), (7000, 6000, 0));
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the prefix cache's snapshot pool.
+    use super::*;
+
+    /// `checkpoints * slots` 256-rounded segments, one row each, and no row at
+    /// all when a snapshot is empty.
+    #[test]
+    fn bufspec_prefix_cache_table() {
+        for (n, seg) in [(0usize, 4096usize), (1, 4096), (4, 4096), (8, 1 << 20), (4, 0)] {
+            let ctx = format!("n={n} seg={seg}");
+            let table = PrefixCache::specs(n, seg);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            if seg == 0 {
+                assert!(table.is_empty(), "{ctx}");
+                assert_eq!(table.total(tenyak_cuda::bufspec::BufBacking::Device).unwrap(), 0, "{ctx}");
+                continue;
+            }
+            assert_eq!(table.rows().len(), n, "{ctx}");
+            for (i, row) in table.rows().iter().enumerate() {
+                assert_eq!(row.key(), ("snapshot", Some(i)), "{ctx}");
+                assert_eq!(row.spec.bytes, seg, "{ctx}");
+            }
+            assert_eq!(table.total(tenyak_cuda::bufspec::BufBacking::Device).unwrap(), n * seg, "{ctx}");
+        }
     }
 }

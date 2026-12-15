@@ -5,6 +5,10 @@ use std::os::raw::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use tenyak_cuda::bufspec::{
+    check_drift, observe, observe_device, BufAllocError, BufBacking, BufCursor, BufObservation, BufRow,
+    BufTable,
+};
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{f32_to_bf16, inkling2, inkling2_mma, ops, DeviceBuf, Lt, Stream};
 use tenyak_model::safetensors::Dtype;
@@ -366,15 +370,43 @@ impl Inkling2Weights {
                 Dtype::BF16,
             )?;
 
-            // packed on the device from the resident weights, not from the
-            // mmap (whose pages a holder or the warmer has evicted; #54)
-            let qrg_sink_w = crate::weights::concat_resident(
+            // This layer's derived copies, in the order they are allocated:
+            // every row's bytes come from the checkpoint's own tensor lengths
+            // and the caller's minimum (`concat_row`), or from the config.
+            let norms = if is_global {
+                Some((
+                    req_tensor(store, &format!("{lp}.q_input_norm.weight"), &[h], Dtype::BF16)?,
+                    req_tensor(store, &format!("{lp}.k_input_norm.weight"), &[h], Dtype::BF16)?,
+                    req_tensor(store, &format!("{lp}.v_input_norm.weight"), &[h], Dtype::BF16)?,
+                ))
+            } else {
+                None
+            };
+            let mut rows = BufTable::new("inkling2 layer weights");
+            rows.push(crate::weights::concat_row(
                 store,
                 &[wq_du, wr_du, gate_attn, attn_sink_proj],
                 256,
                 "qrg_sink_w",
+            ));
+            rows.push(crate::weights::concat_row(store, &[wk_dv, wv_dv], 256, "kv_w"));
+            rows.push(BufRow::device("rel_proj_t", (rel_extent * d_rel * 2).max(256)));
+            if let Some((q, k, v)) = norms {
+                rows.push(crate::weights::concat_row(store, &[q, k, v], 0, "qkv_input_norm"));
+            }
+            let mut cur = rows.cursor().map_err(|e| e.to_string())?;
+
+            // packed on the device from the resident weights, not from the
+            // mmap (whose pages a holder or the warmer has evicted; #54)
+            let qrg_bytes = cur.next_device("qrg_sink_w", None).map_err(|e| e.to_string())?;
+            let qrg_sink_w = crate::weights::concat_resident_row(
+                store,
+                &[wq_du, wr_du, gate_attn, attn_sink_proj],
+                qrg_bytes,
+                "qrg_sink_w",
             )?;
-            let kv_w = crate::weights::concat_resident(store, &[wk_dv, wv_dv], 256, "kv_w")?;
+            let kv_bytes = cur.next_device("kv_w", None).map_err(|e| e.to_string())?;
+            let kv_w = crate::weights::concat_resident_row(store, &[wk_dv, wv_dv], kv_bytes, "kv_w")?;
 
             let rel_src = &crate::weights::resident_bytes(store, rel_logits_proj, "rel_logits_proj")?;
             let mut rel_t_host = vec![0u8; rel_extent * d_rel * 2];
@@ -386,7 +418,8 @@ impl Inkling2Weights {
                     rel_t_host[d_off + 1] = rel_src[s_off + 1];
                 }
             }
-            let rel_proj_t = DeviceBuf::new(rel_t_host.len().max(256))
+            let rel_bytes = cur.next_device("rel_proj_t", None).map_err(|e| e.to_string())?;
+            let rel_proj_t = DeviceBuf::new(rel_bytes)
                 .map_err(|e| format!("rel_proj_t alloc: {e}"))?;
             rel_proj_t
                 .copy_from_host(&rel_t_host)
@@ -417,29 +450,13 @@ impl Inkling2Weights {
                     &[nkv * k_sz, h],
                     Dtype::BF16,
                 )?;
-                let q_input_norm = req_tensor(
-                    store,
-                    &format!("{lp}.q_input_norm.weight"),
-                    &[h],
-                    Dtype::BF16,
-                )?;
-                let k_input_norm = req_tensor(
-                    store,
-                    &format!("{lp}.k_input_norm.weight"),
-                    &[h],
-                    Dtype::BF16,
-                )?;
-                let v_input_norm = req_tensor(
-                    store,
-                    &format!("{lp}.v_input_norm.weight"),
-                    &[h],
-                    Dtype::BF16,
-                )?;
+                let (q_input_norm, k_input_norm, v_input_norm) = norms.expect("a global layer's input norms");
 
-                let packed_buf = crate::weights::concat_resident(
+                let norm_bytes = cur.next_device("qkv_input_norm", None).map_err(|e| e.to_string())?;
+                let packed_buf = crate::weights::concat_resident_row(
                     store,
                     &[q_input_norm, k_input_norm, v_input_norm],
-                    0,
+                    norm_bytes,
                     "qkv_input_norm",
                 )?;
                 let qkv_input_norm = qkv_norms_packed.len();
@@ -476,6 +493,7 @@ impl Inkling2Weights {
                     attn_norm,
                 }
             };
+            cur.finish().map_err(|e| e.to_string())?;
 
             let attn_sconv = req_tensor(
                 store,
@@ -722,9 +740,14 @@ pub struct Inkling2StatePlan {
     pub global_sconv_slice: usize,
     pub swa_sconv_slice: usize,
     pub hidden_sconv_slice: usize,
+    /// The VMM granularity the layout was made for (read by
+    /// [`Inkling2StatePlan::kv_fresh`] only).
+    pub granularity: usize,
 }
 
 impl Inkling2StatePlan {
+    /// The plan the engine builds: the environment is validated here, and a
+    /// paged plan reads the driver's granularity.
     pub fn new(
         cfg: &Inkling2TextConfig,
         slots: usize,
@@ -732,8 +755,28 @@ impl Inkling2StatePlan {
         paged: bool,
         kv_dtype: KvDtype,
     ) -> Result<Self, String> {
-        inkling2_kv_dtype_ok(kv_dtype)?;
         inkling2_moed_max_t_ok()?;
+        let g = if paged { tenyak_cuda::VmmRange::granularity() } else { 1 };
+        Self::with_granularity(cfg, slots, max_len, paged, kv_dtype, g)
+    }
+
+    /// The plan for a VMM granularity `g`: pure, with no driver query and no
+    /// environment.  It refuses what [`Inkling2StatePlan::new`] refuses -- an
+    /// unsupported KV dtype, and a paged plan whose granularity is 0 (the
+    /// CUDA virtual memory API is not available) -- so #113's GPU-free caller
+    /// cannot accept a configuration the engine would reject.
+    pub fn with_granularity(
+        cfg: &Inkling2TextConfig,
+        slots: usize,
+        max_len: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+        g: usize,
+    ) -> Result<Self, String> {
+        inkling2_kv_dtype_ok(kv_dtype)?;
+        if paged && g == 0 {
+            return Err("kv_k: the CUDA virtual memory API is not available".into());
+        }
         let visits = cfg.effective_visits();
         let num_global_visits = visits.iter().filter(|&&(_, p, _)| cfg.is_global_layer(p)).count();
         let num_swa_visits = visits.len() - num_global_visits;
@@ -741,7 +784,7 @@ impl Inkling2StatePlan {
         let glob_hd = cfg.head_dim;
         let swa_kv_dim = cfg.swa_num_key_value_heads * cfg.swa_head_dim;
         let kv_row = crate::state::kv_row_bytes(glob_nkv, glob_hd, kv_dtype)?;
-        let max_len = if paged { KvBank::paged_max_len(glob_nkv, glob_hd, max_len) } else { max_len };
+        let max_len = if paged { KvBank::paged_max_len_g(glob_nkv, glob_hd, max_len, g) } else { max_len };
         let ring_cap = cfg.sliding_window_size + 32;
         let conv_hist = cfg.sconv_kernel_size.saturating_sub(1);
         Ok(Self {
@@ -753,16 +796,56 @@ impl Inkling2StatePlan {
             num_visits: visits.len(),
             ring_cap,
             kv_row,
-            kv_slice: crate::state::kv_slice_bytes(max_len, kv_row, paged),
+            kv_slice: crate::state::kv_slice_bytes_g(max_len, kv_row, paged, g),
             swa_kv_slice: ring_cap * swa_kv_dim * 2,
             global_sconv_slice: conv_hist * glob_nkv * glob_hd * 4,
             swa_sconv_slice: conv_hist * swa_kv_dim * 4,
             hidden_sconv_slice: conv_hist * cfg.hidden_size * 4,
+            granularity: g,
         })
     }
 
-    /// Per-slot bytes that do not grow with the context: the SWA rings, every
-    /// sconv history and the global bank's `kv_len`.
+    /// The ordered requests [`Inkling2StatePool::build`] allocates from: the
+    /// global bank's three rows first, then the SWA rings, the global and SWA
+    /// K/V histories and the attention and MLP histories, by effective visit.
+    /// Only the global K/V rows can be a reservation (and only they can hold
+    /// quantised rows).  Pure: no GPU, no allocation.
+    pub fn specs(&self) -> Vec<BufRow> {
+        let mut rows = Vec::with_capacity(11);
+        rows.extend(crate::state::dense_rows(
+            self.kv_slice,
+            self.num_global_visits,
+            self.slots,
+            self.paged,
+            self.granularity,
+        ));
+        let fixed = |name: &'static str, layers: usize, per: usize| BufRow::device(name, layers * self.slots * per);
+        rows.push(fixed("swa_k", self.num_swa_visits, self.swa_kv_slice));
+        rows.push(fixed("swa_v", self.num_swa_visits, self.swa_kv_slice));
+        rows.push(fixed("global_k_sconv", self.num_global_visits, self.global_sconv_slice));
+        rows.push(fixed("global_v_sconv", self.num_global_visits, self.global_sconv_slice));
+        rows.push(fixed("swa_k_sconv", self.num_swa_visits, self.swa_sconv_slice));
+        rows.push(fixed("swa_v_sconv", self.num_swa_visits, self.swa_sconv_slice));
+        rows.push(fixed("attn_sconv", self.num_visits, self.hidden_sconv_slice));
+        rows.push(fixed("mlp_sconv", self.num_visits, self.hidden_sconv_slice));
+        rows
+    }
+
+    /// Bytes one slot's global K/V rows map to write rows below `end` (0 when
+    /// not paged): the page rounding [`KvBank::kv_fresh`] applies, for the
+    /// pooled-KV clamp of #113.
+    pub fn kv_fresh(&self, end: usize) -> usize {
+        if !self.paged {
+            return 0;
+        }
+        let rows = (end + crate::state::KV_PAD).min(self.max_len);
+        let g = self.granularity.max(1);
+        self.num_global_visits * 2 * (rows * self.kv_row).next_multiple_of(g).min(self.kv_slice)
+    }
+
+    /// Per-slot bytes that do not grow with the context: the SWA rings and
+    /// every sconv history.  The global bank's `kv_len` is counted once, in
+    /// [`Inkling2StatePlan::device_bytes`].
     pub fn fixed_per_slot(&self) -> usize {
         2 * self.num_swa_visits * (self.swa_kv_slice + self.swa_sconv_slice)
             + 2 * self.num_global_visits * self.global_sconv_slice
@@ -824,27 +907,35 @@ impl Inkling2StatePool {
         }
 
         let ring_cap = plan.ring_cap;
-        let global_kv = KvBank::new_dense(
-            slots,
-            max_len,
+        // every buffer below is allocated from the plan's request table, in
+        // the table's order
+        let table = BufTable::from_rows("inkling2 state", plan.specs());
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let global_kv = KvBank::from_dense_cursor(
+            &mut cur,
+            plan.kv_slice,
             num_global_visits,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-            kv_dtype,
+            slots,
+            plan.max_len,
+            plan.kv_row,
             paged,
+            kv_dtype,
         )?;
         let actual_max_len = global_kv.max_len;
 
-        let swa_k = Layered::new(num_swa_visits, slots, plan.swa_kv_slice, "swa_k")?;
-        let swa_v = Layered::new(num_swa_visits, slots, plan.swa_kv_slice, "swa_v")?;
-        let global_k_sconv =
-            Layered::new(num_global_visits, slots, plan.global_sconv_slice, "global_k_sconv")?;
-        let global_v_sconv =
-            Layered::new(num_global_visits, slots, plan.global_sconv_slice, "global_v_sconv")?;
-        let swa_k_sconv = Layered::new(num_swa_visits, slots, plan.swa_sconv_slice, "swa_k_sconv")?;
-        let swa_v_sconv = Layered::new(num_swa_visits, slots, plan.swa_sconv_slice, "swa_v_sconv")?;
-        let attn_sconv = Layered::new(visits.len(), slots, plan.hidden_sconv_slice, "attn_sconv")?;
-        let mlp_sconv = Layered::new(visits.len(), slots, plan.hidden_sconv_slice, "mlp_sconv")?;
+        let mut next = |name: &'static str, layers: usize, per: usize| -> Result<Layered, String> {
+            let row = cur.next_root(name, None, BufBacking::Device).map_err(|e| e.to_string())?;
+            Layered::from_row(row, layers, slots, per, name)
+        };
+        let swa_k = next("swa_k", num_swa_visits, plan.swa_kv_slice)?;
+        let swa_v = next("swa_v", num_swa_visits, plan.swa_kv_slice)?;
+        let global_k_sconv = next("global_k_sconv", num_global_visits, plan.global_sconv_slice)?;
+        let global_v_sconv = next("global_v_sconv", num_global_visits, plan.global_sconv_slice)?;
+        let swa_k_sconv = next("swa_k_sconv", num_swa_visits, plan.swa_sconv_slice)?;
+        let swa_v_sconv = next("swa_v_sconv", num_swa_visits, plan.swa_sconv_slice)?;
+        let attn_sconv = next("attn_sconv", visits.len(), plan.hidden_sconv_slice)?;
+        let mlp_sconv = next("mlp_sconv", visits.len(), plan.hidden_sconv_slice)?;
+        cur.finish().map_err(|e| e.to_string())?;
 
         let pool = Self {
             slots,
@@ -868,6 +959,12 @@ impl Inkling2StatePool {
             seq_len: vec![0; slots],
             in_use: vec![false; slots],
         };
+        // The table is what memplan and the startup guard trust: what was
+        // allocated must be exactly what it asked for, key for key.  The
+        // observations come from the live buffers alone, so a buffer the table
+        // does not know about is drift, not a truncated zip.
+        let observed: Vec<BufObservation> = pool.observations();
+        check_drift("inkling2 state", table.rows(), &observed).map_err(|e| e.to_string())?;
         // The plan is what memplan and the startup guard trust; it must be
         // exactly what was allocated.
         if pool.max_len != plan.max_len
@@ -886,6 +983,55 @@ impl Inkling2StatePool {
             ));
         }
         Ok(pool)
+    }
+
+    /// The live buffers as `check_drift` observations, in the order the state
+    /// plan's table asks for them: the ownership comes from each buffer.
+    pub fn observations(&self) -> Vec<BufObservation> {
+        let mut v = Vec::with_capacity(11);
+        for (name, l) in [
+            ("kv_k", Some(&self.global_kv.kv_k)),
+            ("kv_v", Some(&self.global_kv.kv_v)),
+            ("kv_len", Some(&self.global_kv.kv_len)),
+            ("swa_k", Some(&self.swa_k)),
+            ("swa_v", Some(&self.swa_v)),
+            ("global_k_sconv", Some(&self.global_k_sconv)),
+            ("global_v_sconv", Some(&self.global_v_sconv)),
+            ("swa_k_sconv", Some(&self.swa_k_sconv)),
+            ("swa_v_sconv", Some(&self.swa_v_sconv)),
+            ("attn_sconv", Some(&self.attn_sconv)),
+            ("mlp_sconv", Some(&self.mlp_sconv)),
+        ] {
+            if let Some(l) = l {
+                v.push(observe(name, None, l.backing(), l.requested_bytes(), l.base(), l.is_owned(), None));
+            }
+        }
+        v
+    }
+
+    /// The live buffers in the order [`Inkling2StatePlan::specs`] asks for
+    /// them: the name, what backs them, the bytes they were requested with
+    /// (the whole dense allocation, or the reserved range) and their base.
+    pub fn buffers(&self) -> Vec<(&'static str, BufBacking, usize, *mut c_void)> {
+        let mut v = Vec::with_capacity(11);
+        for (name, l) in [
+            ("kv_k", Some(&self.global_kv.kv_k)),
+            ("kv_v", Some(&self.global_kv.kv_v)),
+            ("kv_len", Some(&self.global_kv.kv_len)),
+            ("swa_k", Some(&self.swa_k)),
+            ("swa_v", Some(&self.swa_v)),
+            ("global_k_sconv", Some(&self.global_k_sconv)),
+            ("global_v_sconv", Some(&self.global_v_sconv)),
+            ("swa_k_sconv", Some(&self.swa_k_sconv)),
+            ("swa_v_sconv", Some(&self.swa_v_sconv)),
+            ("attn_sconv", Some(&self.attn_sconv)),
+            ("mlp_sconv", Some(&self.mlp_sconv)),
+        ] {
+            if let Some(l) = l {
+                v.push((name, l.backing(), l.requested_bytes(), l.base()));
+            }
+        }
+        v
     }
 
     pub fn alloc_slot(&mut self) -> Option<usize> {
@@ -1085,6 +1231,111 @@ fn alloc(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
         .map_err(|e| format!("alloc inkling2 {what} ({bytes} bytes): {e}"))
 }
 
+/// The ordered requests [`Inkling2Workspace::new`] allocates from: the
+/// pre-loop blocks first, then the 58 buffers from `token_ids` through
+/// `logits_f32`.  Pure: no GPU, no allocation and no environment (the caller
+/// resolves `moed_max_t`).  Every row has the 256-byte floor `alloc` applies.
+pub fn workspace_rows(
+    cfg: &Inkling2TextConfig,
+    max_tokens: usize,
+    logits_rows: usize,
+    num_pre_loop_blocks: usize,
+    moed_max_t: usize,
+) -> BufTable {
+    let t = max_tokens;
+    let h = cfg.hidden_size;
+    let e = cfg.n_routed_experts;
+    let top_k = cfg.num_experts_per_tok;
+    let i_dim = cfg.intermediate_size;
+    let v_unpad = cfg.unpadded_vocab_size();
+    let l_core = cfg
+        .loop_config
+        .core_end
+        .saturating_sub(cfg.loop_config.core_start);
+    let gate_rank = cfg.loop_config.gate_rank;
+
+    let max_nq = cfg.num_attention_heads.max(cfg.swa_num_attention_heads);
+    let max_nkv = cfg.num_key_value_heads.max(cfg.swa_num_key_value_heads);
+    let max_hd = cfg.head_dim.max(cfg.swa_head_dim);
+    let max_rel_ext = cfg.rel_extent.max(cfg.sliding_window_size);
+    let max_q_dim = max_nq * max_hd;
+    let max_kv_dim = max_nkv * max_hd;
+    let max_qrg_dim = 2 * max_q_dim + max_nq * cfg.d_rel + max_nq;
+    let small_t = t.min(SMALL_T_THRESHOLD);
+    let moed_t = t.min(moed_max_t);
+
+    let max_tiles_cap = inkling2_mma::moe_max_tiles(t.min(255), e, top_k, 16).max(
+        inkling2_mma::moe_max_tiles(t, e, top_k, inkling2_mma::moe_tile_bm(t)),
+    );
+    let attn_dec_bytes =
+        inkling2::attn_decode_workspace_bytes(small_t, max_nq, max_hd, ATTN_DEC_MAX_SPLITS);
+    let has_loop = cfg.loop_config.num_passes > 1 && l_core > 0;
+
+    let row = |name: &'static str, bytes: usize| BufRow::device(name, bytes.max(256));
+    let mut table = BufTable::new("inkling2 workspace");
+    for b in 0..num_pre_loop_blocks {
+        table.push(BufRow::device_at("pre_loop_block", b, (t * h * 2).max(256)));
+    }
+    table.push(row("token_ids", t * 4));
+    table.push(row("positions", t * 4));
+    table.push(row("slots", t * 4));
+    table.push(row("row_idx", logits_rows * 4));
+    table.push(row("partial", t * h * 2));
+    table.push(row("pre_loop_partial", t * h * 2));
+    for i in 0..4 {
+        table.push(BufRow::device_at("block", i, (t * h * 2).max(256)));
+    }
+    table.push(row("residual_f32", t * h * 4));
+    table.push(row("prev_pass_b", if has_loop { t * h * 2 } else { 0 }));
+    table.push(row("prev_pass_partial", if has_loop { t * h * 2 } else { 0 }));
+    table.push(row("layer_msgs", if has_loop { 4 * t * h * 4 } else { 0 }));
+    table.push(row("u_qkv_f32", 3 * t * h * 4));
+    table.push(row("u_mlp_f32", t * h * 4));
+    table.push(row("msg_cat_bf16", t * 2 * h * 2));
+    table.push(row("msg_low_bf16", t * gate_rank * 2));
+    table.push(row("msg_tmp_f32", if has_loop { small_t * (h + 64) * 4 } else { 0 }));
+    table.push(row("x_qkv", 3 * t * h * 2));
+    table.push(row("qrg_sink", t * max_qrg_dim * 2));
+    table.push(row("kv_raw", t * 2 * max_kv_dim * 2));
+    table.push(row("q", t * max_q_dim * 2));
+    table.push(row("k_raw", t * max_kv_dim * 2));
+    table.push(row("v_raw", t * max_kv_dim * 2));
+    table.push(row("k", t * max_kv_dim * 2));
+    table.push(row("v", t * max_kv_dim * 2));
+    table.push(row("dyn_w", t * max_nkv * 4 * 2));
+    table.push(row("r", t * max_nq * cfg.d_rel * 2));
+    table.push(row("gate_attn", t * max_q_dim * 2));
+    table.push(row("sink", t * max_nq * 2));
+    table.push(row("rel_logits_f32", small_t * max_nq * max_rel_ext * 4));
+    table.push(row("attn_dec_ws", attn_dec_bytes));
+    table.push(row("attn_out", t * max_q_dim * 2));
+    table.push(row("attn_proj", t * h * 2));
+    table.push(row("x_mlp", t * h * 2));
+    table.push(row("router_logits_f32", t * e * 4));
+    table.push(row("router_w_f32", t * top_k * 4));
+    table.push(row("router_idx", t * top_k * 4));
+    table.push(row("x_q", t * h));
+    table.push(row("x_s", t * (h / 16)));
+    table.push(row("x_amax", t * 4));
+    table.push(row("mid_bf16", moed_t * top_k * i_dim * 2));
+    table.push(row("mid_q", t * top_k * i_dim));
+    table.push(row("mid_s", t * top_k * (i_dim / 16)));
+    table.push(row("mid_amax", t * top_k * 4));
+    table.push(row("dst2src", t * top_k * 4));
+    table.push(row("src2dst", t * top_k * 4));
+    table.push(row("pair_token", t * top_k * 4));
+    table.push(row("tile_expert", max_tiles_cap * 4));
+    table.push(row("tile_start", max_tiles_cap * 4));
+    table.push(row("tile_count", max_tiles_cap * 4));
+    table.push(row("w13_out", if t > moed_max_t { t * top_k * 2 * i_dim * 2 } else { 0 }));
+    table.push(row("w2_out", if t > moed_max_t { t * top_k * h * 2 } else { 0 }));
+    table.push(row("moe_out", t * h * 2));
+    table.push(row("final_norm", t * h * 2));
+    table.push(row("logits_in", logits_rows * h * 2));
+    table.push(row("logits_f32", logits_rows * v_unpad * 4));
+    table
+}
+
 impl Inkling2Workspace {
     pub fn new(
         cfg: &Inkling2TextConfig,
@@ -1093,239 +1344,201 @@ impl Inkling2Workspace {
         num_pre_loop_blocks: usize,
     ) -> Result<Self, String> {
         let t = max_tokens;
-        let h = cfg.hidden_size;
         let e = cfg.n_routed_experts;
         let top_k = cfg.num_experts_per_tok;
-        let i_dim = cfg.intermediate_size;
-        let v_unpad = cfg.unpadded_vocab_size();
-        let l_core = cfg
-            .loop_config
-            .core_end
-            .saturating_sub(cfg.loop_config.core_start);
-        let gate_rank = cfg.loop_config.gate_rank;
-
-        let max_nq = cfg.num_attention_heads.max(cfg.swa_num_attention_heads);
-        let max_nkv = cfg.num_key_value_heads.max(cfg.swa_num_key_value_heads);
-        let max_hd = cfg.head_dim.max(cfg.swa_head_dim);
-        let max_rel_ext = cfg.rel_extent.max(cfg.sliding_window_size);
-        let max_q_dim = max_nq * max_hd;
-        let max_kv_dim = max_nkv * max_hd;
-        let max_qrg_dim = 2 * max_q_dim + max_nq * cfg.d_rel + max_nq;
-        let small_t = t.min(SMALL_T_THRESHOLD);
-        let moed_t = t.min(moed_max_t());
 
         let max_tiles_cap = inkling2_mma::moe_max_tiles(t.min(255), e, top_k, 16).max(
             inkling2_mma::moe_max_tiles(t, e, top_k, inkling2_mma::moe_tile_bm(t)),
         );
-        let attn_dec_bytes =
-            inkling2::attn_decode_workspace_bytes(small_t, max_nq, max_hd, ATTN_DEC_MAX_SPLITS);
+
+        // every buffer comes from the request table, in the table's order
+        let table = workspace_rows(cfg, max_tokens, logits_rows, num_pre_loop_blocks, moed_max_t());
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let mut a = |name: &'static str, index: Option<usize>| -> Result<DeviceBuf, String> {
+            let bytes = cur.next_device(name, index).map_err(|e| e.to_string())?;
+            let what = match index {
+                Some(i) => format!("{name}_{i}"),
+                None => name.to_string(),
+            };
+            alloc(bytes, &what)
+        };
 
         let mut pre_loop_blocks = Vec::with_capacity(num_pre_loop_blocks);
         for b in 0..num_pre_loop_blocks {
-            pre_loop_blocks.push(alloc(t * h * 2, &format!("pre_loop_block_{b}"))?);
+            pre_loop_blocks.push(a("pre_loop_block", Some(b))?);
         }
-
-        let has_loop = cfg.loop_config.num_passes > 1 && l_core > 0;
 
         let ws = Self {
             max_tokens: t,
             logits_rows,
             max_tiles_cap,
 
-            token_ids: alloc(t * 4, "token_ids")?,
-            positions: alloc(t * 4, "positions")?,
-            slots: alloc(t * 4, "slots")?,
-            row_idx: alloc(logits_rows * 4, "row_idx")?,
+            token_ids: a("token_ids", None)?,
+            positions: a("positions", None)?,
+            slots: a("slots", None)?,
+            row_idx: a("row_idx", None)?,
 
-            partial: alloc(t * h * 2, "partial")?,
-            pre_loop_partial: alloc(t * h * 2, "pre_loop_partial")?,
+            partial: a("partial", None)?,
+            pre_loop_partial: a("pre_loop_partial", None)?,
             blocks: [
-                alloc(t * h * 2, "block_0")?,
-                alloc(t * h * 2, "block_1")?,
-                alloc(t * h * 2, "block_2")?,
-                alloc(t * h * 2, "block_3")?,
+                a("block", Some(0))?,
+                a("block", Some(1))?,
+                a("block", Some(2))?,
+                a("block", Some(3))?,
             ],
             pre_loop_blocks,
-            residual_f32: alloc(t * h * 4, "residual_f32")?,
+            residual_f32: a("residual_f32", None)?,
 
-            prev_pass_b: alloc(if has_loop { t * h * 2 } else { 0 }, "prev_pass_b")?,
-            prev_pass_partial: alloc(if has_loop { t * h * 2 } else { 0 }, "prev_pass_partial")?,
-            layer_msgs: alloc(if has_loop { 4 * t * h * 4 } else { 0 }, "layer_msgs")?,
-            u_qkv_f32: alloc(3 * t * h * 4, "u_qkv_f32")?,
-            u_mlp_f32: alloc(t * h * 4, "u_mlp_f32")?,
-            msg_cat_bf16: alloc(t * 2 * h * 2, "msg_cat_bf16")?,
-            msg_low_bf16: alloc(t * gate_rank * 2, "msg_low_bf16")?,
-            msg_tmp_f32: alloc(
-                if has_loop { small_t * (h + 64) * 4 } else { 0 },
-                "msg_tmp_f32",
-            )?,
+            prev_pass_b: a("prev_pass_b", None)?,
+            prev_pass_partial: a("prev_pass_partial", None)?,
+            layer_msgs: a("layer_msgs", None)?,
+            u_qkv_f32: a("u_qkv_f32", None)?,
+            u_mlp_f32: a("u_mlp_f32", None)?,
+            msg_cat_bf16: a("msg_cat_bf16", None)?,
+            msg_low_bf16: a("msg_low_bf16", None)?,
+            msg_tmp_f32: a("msg_tmp_f32", None)?,
 
-            x_qkv: alloc(3 * t * h * 2, "x_qkv")?,
-            qrg_sink: alloc(t * max_qrg_dim * 2, "qrg_sink")?,
-            kv_raw: alloc(t * 2 * max_kv_dim * 2, "kv_raw")?,
-            q: alloc(t * max_q_dim * 2, "q")?,
-            k_raw: alloc(t * max_kv_dim * 2, "k_raw")?,
-            v_raw: alloc(t * max_kv_dim * 2, "v_raw")?,
-            k: alloc(t * max_kv_dim * 2, "k")?,
-            v: alloc(t * max_kv_dim * 2, "v")?,
-            dyn_w: alloc(t * max_nkv * 4 * 2, "dyn_w")?,
-            r: alloc(t * max_nq * cfg.d_rel * 2, "r")?,
-            gate_attn: alloc(t * max_q_dim * 2, "gate_attn")?,
-            sink: alloc(t * max_nq * 2, "sink")?,
-            rel_logits_f32: alloc(small_t * max_nq * max_rel_ext * 4, "rel_logits_f32")?,
-            attn_dec_ws: alloc(attn_dec_bytes, "attn_dec_ws")?,
-            attn_out: alloc(t * max_q_dim * 2, "attn_out")?,
-            attn_proj: alloc(t * h * 2, "attn_proj")?,
+            x_qkv: a("x_qkv", None)?,
+            qrg_sink: a("qrg_sink", None)?,
+            kv_raw: a("kv_raw", None)?,
+            q: a("q", None)?,
+            k_raw: a("k_raw", None)?,
+            v_raw: a("v_raw", None)?,
+            k: a("k", None)?,
+            v: a("v", None)?,
+            dyn_w: a("dyn_w", None)?,
+            r: a("r", None)?,
+            gate_attn: a("gate_attn", None)?,
+            sink: a("sink", None)?,
+            rel_logits_f32: a("rel_logits_f32", None)?,
+            attn_dec_ws: a("attn_dec_ws", None)?,
+            attn_out: a("attn_out", None)?,
+            attn_proj: a("attn_proj", None)?,
 
-            x_mlp: alloc(t * h * 2, "x_mlp")?,
-            router_logits_f32: alloc(t * e * 4, "router_logits_f32")?,
-            router_w_f32: alloc(t * top_k * 4, "router_w_f32")?,
-            router_idx: alloc(t * top_k * 4, "router_idx")?,
+            x_mlp: a("x_mlp", None)?,
+            router_logits_f32: a("router_logits_f32", None)?,
+            router_w_f32: a("router_w_f32", None)?,
+            router_idx: a("router_idx", None)?,
 
-            x_q: alloc(t * h, "x_q")?,
-            x_s: alloc(t * (h / 16), "x_s")?,
-            x_amax: alloc(t * 4, "x_amax")?,
-            mid_bf16: alloc(moed_t * top_k * i_dim * 2, "mid_bf16")?,
-            mid_q: alloc(t * top_k * i_dim, "mid_q")?,
-            mid_s: alloc(t * top_k * (i_dim / 16), "mid_s")?,
-            mid_amax: alloc(t * top_k * 4, "mid_amax")?,
-            dst2src: alloc(t * top_k * 4, "dst2src")?,
-            src2dst: alloc(t * top_k * 4, "src2dst")?,
-            pair_token: alloc(t * top_k * 4, "pair_token")?,
-            tile_expert: alloc(max_tiles_cap * 4, "tile_expert")?,
-            tile_start: alloc(max_tiles_cap * 4, "tile_start")?,
-            tile_count: alloc(max_tiles_cap * 4, "tile_count")?,
-            w13_out: alloc(
-                if t > moed_max_t() {
-                    t * top_k * 2 * i_dim * 2
-                } else {
-                    0
-                },
-                "w13_out",
-            )?,
-            w2_out: alloc(
-                if t > moed_max_t() {
-                    t * top_k * h * 2
-                } else {
-                    0
-                },
-                "w2_out",
-            )?,
-            moe_out: alloc(t * h * 2, "moe_out")?,
+            x_q: a("x_q", None)?,
+            x_s: a("x_s", None)?,
+            x_amax: a("x_amax", None)?,
+            mid_bf16: a("mid_bf16", None)?,
+            mid_q: a("mid_q", None)?,
+            mid_s: a("mid_s", None)?,
+            mid_amax: a("mid_amax", None)?,
+            dst2src: a("dst2src", None)?,
+            src2dst: a("src2dst", None)?,
+            pair_token: a("pair_token", None)?,
+            tile_expert: a("tile_expert", None)?,
+            tile_start: a("tile_start", None)?,
+            tile_count: a("tile_count", None)?,
+            w13_out: a("w13_out", None)?,
+            w2_out: a("w2_out", None)?,
+            moe_out: a("moe_out", None)?,
 
-            final_norm: alloc(t * h * 2, "final_norm")?,
-            logits_in: alloc(logits_rows * h * 2, "logits_in")?,
-            logits_f32: alloc(logits_rows * v_unpad * 4, "logits_f32")?,
+            final_norm: a("final_norm", None)?,
+            logits_in: a("logits_in", None)?,
+            logits_f32: a("logits_f32", None)?,
         };
-        let planned = Self::plan_bytes(cfg, max_tokens, logits_rows, num_pre_loop_blocks);
-        if ws.device_bytes() != planned {
-            return Err(format!(
-                "inkling2 workspace plan drifted: planned {planned} B, allocated {} B",
-                ws.device_bytes()
-            ));
-        }
+        cur.finish().map_err(|e| e.to_string())?;
+        // the plan (`plan_bytes`) is what `memplan` and the startup guard
+        // count: what was allocated must be exactly what the table asked for,
+        // and the observations come from the live buffers alone
+        check_drift("inkling2 workspace", table.rows(), &ws.observations())
+            .map_err(|e| e.to_string())?;
         Ok(ws)
     }
 
+    /// The live buffers as `check_drift` observations, in the order
+    /// [`workspace_rows`] asks for them.
+    pub fn observations(&self) -> Vec<BufObservation> {
+        self.buffers()
+            .into_iter()
+            .map(|(name, index, buf)| observe_device(name, index, buf, None))
+            .collect()
+    }
+
+    /// The live buffers in the order [`workspace_rows`] asks for them.
+    pub fn buffers(&self) -> Vec<(&'static str, Option<usize>, &DeviceBuf)> {
+        let mut v: Vec<(&'static str, Option<usize>, &DeviceBuf)> =
+            Vec::with_capacity(58 + 4 + self.pre_loop_blocks.len());
+        for (b, buf) in self.pre_loop_blocks.iter().enumerate() {
+            v.push(("pre_loop_block", Some(b), buf));
+        }
+        v.push(("token_ids", None, &self.token_ids));
+        v.push(("positions", None, &self.positions));
+        v.push(("slots", None, &self.slots));
+        v.push(("row_idx", None, &self.row_idx));
+        v.push(("partial", None, &self.partial));
+        v.push(("pre_loop_partial", None, &self.pre_loop_partial));
+        for (i, buf) in self.blocks.iter().enumerate() {
+            v.push(("block", Some(i), buf));
+        }
+        v.push(("residual_f32", None, &self.residual_f32));
+        v.push(("prev_pass_b", None, &self.prev_pass_b));
+        v.push(("prev_pass_partial", None, &self.prev_pass_partial));
+        v.push(("layer_msgs", None, &self.layer_msgs));
+        v.push(("u_qkv_f32", None, &self.u_qkv_f32));
+        v.push(("u_mlp_f32", None, &self.u_mlp_f32));
+        v.push(("msg_cat_bf16", None, &self.msg_cat_bf16));
+        v.push(("msg_low_bf16", None, &self.msg_low_bf16));
+        v.push(("msg_tmp_f32", None, &self.msg_tmp_f32));
+        v.push(("x_qkv", None, &self.x_qkv));
+        v.push(("qrg_sink", None, &self.qrg_sink));
+        v.push(("kv_raw", None, &self.kv_raw));
+        v.push(("q", None, &self.q));
+        v.push(("k_raw", None, &self.k_raw));
+        v.push(("v_raw", None, &self.v_raw));
+        v.push(("k", None, &self.k));
+        v.push(("v", None, &self.v));
+        v.push(("dyn_w", None, &self.dyn_w));
+        v.push(("r", None, &self.r));
+        v.push(("gate_attn", None, &self.gate_attn));
+        v.push(("sink", None, &self.sink));
+        v.push(("rel_logits_f32", None, &self.rel_logits_f32));
+        v.push(("attn_dec_ws", None, &self.attn_dec_ws));
+        v.push(("attn_out", None, &self.attn_out));
+        v.push(("attn_proj", None, &self.attn_proj));
+        v.push(("x_mlp", None, &self.x_mlp));
+        v.push(("router_logits_f32", None, &self.router_logits_f32));
+        v.push(("router_w_f32", None, &self.router_w_f32));
+        v.push(("router_idx", None, &self.router_idx));
+        v.push(("x_q", None, &self.x_q));
+        v.push(("x_s", None, &self.x_s));
+        v.push(("x_amax", None, &self.x_amax));
+        v.push(("mid_bf16", None, &self.mid_bf16));
+        v.push(("mid_q", None, &self.mid_q));
+        v.push(("mid_s", None, &self.mid_s));
+        v.push(("mid_amax", None, &self.mid_amax));
+        v.push(("dst2src", None, &self.dst2src));
+        v.push(("src2dst", None, &self.src2dst));
+        v.push(("pair_token", None, &self.pair_token));
+        v.push(("tile_expert", None, &self.tile_expert));
+        v.push(("tile_start", None, &self.tile_start));
+        v.push(("tile_count", None, &self.tile_count));
+        v.push(("w13_out", None, &self.w13_out));
+        v.push(("w2_out", None, &self.w2_out));
+        v.push(("moe_out", None, &self.moe_out));
+        v.push(("final_norm", None, &self.final_norm));
+        v.push(("logits_in", None, &self.logits_in));
+        v.push(("logits_f32", None, &self.logits_f32));
+        v
+    }
+
     /// The bytes [`Self::new`] allocates, computed without allocating
-    /// (`memplan` and the startup memory guard; issue #55).  `new` checks its
-    /// own total against this, so the two cannot drift apart unnoticed.
+    /// (`memplan` and the startup memory guard; issue #55): the device roots
+    /// of [`workspace_rows`], summed with checked arithmetic (an absurd
+    /// configuration saturates instead of wrapping).
     pub fn plan_bytes(
         cfg: &Inkling2TextConfig,
         max_tokens: usize,
         logits_rows: usize,
         num_pre_loop_blocks: usize,
     ) -> usize {
-        let t = max_tokens;
-        let h = cfg.hidden_size;
-        let e = cfg.n_routed_experts;
-        let top_k = cfg.num_experts_per_tok;
-        let i_dim = cfg.intermediate_size;
-        let v_unpad = cfg.unpadded_vocab_size();
-        let l_core = cfg
-            .loop_config
-            .core_end
-            .saturating_sub(cfg.loop_config.core_start);
-        let gate_rank = cfg.loop_config.gate_rank;
-
-        let max_nq = cfg.num_attention_heads.max(cfg.swa_num_attention_heads);
-        let max_nkv = cfg.num_key_value_heads.max(cfg.swa_num_key_value_heads);
-        let max_hd = cfg.head_dim.max(cfg.swa_head_dim);
-        let max_rel_ext = cfg.rel_extent.max(cfg.sliding_window_size);
-        let max_q_dim = max_nq * max_hd;
-        let max_kv_dim = max_nkv * max_hd;
-        let max_qrg_dim = 2 * max_q_dim + max_nq * cfg.d_rel + max_nq;
-        let small_t = t.min(SMALL_T_THRESHOLD);
-        let moed_t = t.min(moed_max_t());
-
-        let max_tiles_cap = inkling2_mma::moe_max_tiles(t.min(255), e, top_k, 16).max(
-            inkling2_mma::moe_max_tiles(t, e, top_k, inkling2_mma::moe_tile_bm(t)),
-        );
-        let attn_dec_bytes =
-            inkling2::attn_decode_workspace_bytes(small_t, max_nq, max_hd, ATTN_DEC_MAX_SPLITS);
-
-        let has_loop = cfg.loop_config.num_passes > 1 && l_core > 0;
-        let a = |b: usize| b.max(256);
-        let mut sum = num_pre_loop_blocks * a(t * h * 2);
-        sum += a(t * 4);
-        sum += a(t * 4);
-        sum += a(t * 4);
-        sum += a(logits_rows * 4);
-        sum += a(t * h * 2);
-        sum += a(t * h * 2);
-        sum += a(t * h * 2);
-        sum += a(t * h * 2);
-        sum += a(t * h * 2);
-        sum += a(t * h * 2);
-        sum += a(t * h * 4);
-        sum += a(if has_loop { t * h * 2 } else { 0 });
-        sum += a(if has_loop { t * h * 2 } else { 0 });
-        sum += a(if has_loop { 4 * t * h * 4 } else { 0 });
-        sum += a(3 * t * h * 4);
-        sum += a(t * h * 4);
-        sum += a(t * 2 * h * 2);
-        sum += a(t * gate_rank * 2);
-        sum += a(if has_loop { small_t * (h + 64) * 4 } else { 0 });
-        sum += a(3 * t * h * 2);
-        sum += a(t * max_qrg_dim * 2);
-        sum += a(t * 2 * max_kv_dim * 2);
-        sum += a(t * max_q_dim * 2);
-        sum += a(t * max_kv_dim * 2);
-        sum += a(t * max_kv_dim * 2);
-        sum += a(t * max_kv_dim * 2);
-        sum += a(t * max_kv_dim * 2);
-        sum += a(t * max_nkv * 4 * 2);
-        sum += a(t * max_nq * cfg.d_rel * 2);
-        sum += a(t * max_q_dim * 2);
-        sum += a(t * max_nq * 2);
-        sum += a(small_t * max_nq * max_rel_ext * 4);
-        sum += a(attn_dec_bytes);
-        sum += a(t * max_q_dim * 2);
-        sum += a(t * h * 2);
-        sum += a(t * h * 2);
-        sum += a(t * e * 4);
-        sum += a(t * top_k * 4);
-        sum += a(t * top_k * 4);
-        sum += a(t * h);
-        sum += a(t * (h / 16));
-        sum += a(t * 4);
-        sum += a(moed_t * top_k * i_dim * 2);
-        sum += a(t * top_k * i_dim);
-        sum += a(t * top_k * (i_dim / 16));
-        sum += a(t * top_k * 4);
-        sum += a(t * top_k * 4);
-        sum += a(t * top_k * 4);
-        sum += a(t * top_k * 4);
-        sum += a(max_tiles_cap * 4);
-        sum += a(max_tiles_cap * 4);
-        sum += a(max_tiles_cap * 4);
-        sum += a(if t > moed_max_t() { t * top_k * 2 * i_dim * 2 } else { 0 });
-        sum += a(if t > moed_max_t() { t * top_k * h * 2 } else { 0 });
-        sum += a(t * h * 2);
-        sum += a(t * h * 2);
-        sum += a(logits_rows * h * 2);
-        sum += a(logits_rows * v_unpad * 4);
-        sum
+        workspace_rows(cfg, max_tokens, logits_rows, num_pre_loop_blocks, moed_max_t())
+            .total(BufBacking::Device)
+            .unwrap_or(usize::MAX)
     }
 
     pub fn device_bytes(&self) -> usize {
@@ -1406,6 +1619,41 @@ pub(crate) struct Inkling2ExtraLogits {
     pub host: Vec<f32>,
 }
 
+/// Allocate the next device row, keeping the owner's error context.
+fn alloc_row(cur: &mut BufCursor<'_>, name: &'static str, what: &str) -> Result<DeviceBuf, String> {
+    cur.alloc_device(name, None).map_err(|e| match e {
+        BufAllocError::Cuda { row, code } => format!("{what} ({} bytes): {code}", row.spec.bytes),
+        other => other.to_string(),
+    })
+}
+
+/// The one row the Inkling vision output buffer is allocated from, at its
+/// initial size and at every growth.
+fn vision_out_specs(bytes: usize) -> BufTable {
+    BufTable::from_rows("inkling2 vision_out", [BufRow::device("vision_out", bytes.max(256))])
+}
+
+fn vision_out_row(bytes: usize) -> Result<DeviceBuf, String> {
+    let table = vision_out_specs(bytes);
+    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+    let buf = alloc_row(&mut cur, "vision_out", "inkling2 vision_out alloc")?;
+    cur.finish().map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// The three lazily allocated prompt-logits buffers of one Inkling runner.
+fn prompt_logits_specs(h: usize, v_unpad: usize) -> BufTable {
+    BufTable::from_rows(
+        "inkling2 prompt logits",
+        [
+            BufRow::device("input", EXTRA_LOGITS_ROWS * h * 2),
+            BufRow::device("idx", EXTRA_LOGITS_ROWS * 4),
+            // the unpadded vocabulary, fp32
+            BufRow::device("out", EXTRA_LOGITS_ROWS * v_unpad * 4),
+        ],
+    )
+}
+
 pub(crate) struct VerifySconvRec {
     pub buf: DeviceBuf,
     pub cap_rows: usize,
@@ -1421,6 +1669,20 @@ pub(crate) struct VerifySconvRec {
 }
 
 impl VerifySconvRec {
+    /// The rows [`Self::new`] allocates, in allocation order: the packed
+    /// per-visit K / V / attention / MLP history, the per-slot snapshot and
+    /// the descriptor array, each with its 256-byte floor.
+    fn specs(packed_bytes: usize, snap_bytes: usize, desc_bytes: usize) -> BufTable {
+        BufTable::from_rows(
+            "inkling2 verify_sconv",
+            [
+                BufRow::device("packed", packed_bytes.max(256)),
+                BufRow::device("snap_buf", snap_bytes.max(256)),
+                BufRow::device("desc", desc_bytes.max(256)),
+            ],
+        )
+    }
+
     fn new(
         cfg: &Inkling2TextConfig,
         visits: &[(usize, usize, usize)],
@@ -1455,11 +1717,15 @@ impl VerifySconvRec {
             mlp_off.push(off);
             off += cap * h * 2;
         }
-        let buf = DeviceBuf::new(off.max(256))
-            .map_err(|e| format!("inkling2 verify_sconv alloc ({off} bytes): {e}"))?;
         let snap_bytes = (snap_slots * sconv_snap_bytes).max(256);
-        let snap_buf = DeviceBuf::new(snap_bytes)
-            .map_err(|e| format!("inkling2 verify_sconv snap alloc ({snap_bytes} bytes): {e}"))?;
+        let table = Self::specs(
+            off,
+            snap_bytes,
+            visits.len() * 4 * std::mem::size_of::<inkling2::SconvDesc>(),
+        );
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let buf = alloc_row(&mut cur, "packed", "inkling2 verify_sconv alloc")?;
+        let snap_buf = alloc_row(&mut cur, "snap_buf", "inkling2 verify_sconv snap alloc")?;
 
         let mut descs = Vec::with_capacity(visits.len() * 4);
         let mut snap_at = 0usize;
@@ -1510,9 +1776,14 @@ impl VerifySconvRec {
             }
         }
         let n_convs = descs.len();
-        let desc_bytes = (n_convs * std::mem::size_of::<inkling2::SconvDesc>()).max(256);
-        let desc_buf = DeviceBuf::new(desc_bytes)
-            .map_err(|e| format!("inkling2 verify_sconv desc alloc ({desc_bytes} bytes): {e}"))?;
+        let desc_buf = alloc_row(&mut cur, "desc", "inkling2 verify_sconv desc alloc")?;
+        cur.finish().map_err(|e| e.to_string())?;
+        let observed = [
+            BufObservation::root("packed", None, BufBacking::Device, buf.bytes(), buf.as_ptr()),
+            BufObservation::root("snap_buf", None, BufBacking::Device, snap_buf.bytes(), snap_buf.as_ptr()),
+            BufObservation::root("desc", None, BufBacking::Device, desc_buf.bytes(), desc_buf.as_ptr()),
+        ];
+        check_drift("inkling2 verify_sconv", table.rows(), &observed).map_err(|e| e.to_string())?;
         let desc_slice = unsafe {
             std::slice::from_raw_parts(
                 descs.as_ptr() as *const u8,
@@ -1772,8 +2043,7 @@ impl Inkling2Runner {
             rt.lt.clone(),
         )?;
         let out_bytes = max_tokens * self.cfg.hidden_size * 2;
-        let vision_out = DeviceBuf::new(out_bytes.max(256))
-            .map_err(|e| format!("inkling2 vision_out alloc: {e}"))?;
+        let vision_out = vision_out_row(out_bytes)?;
         self.vision = Some(tower);
         self.vision_out = Some(vision_out);
         rt.drop_graphs();
@@ -1954,9 +2224,14 @@ impl Inkling2Runner {
             if rec.snap_slots < need_slots {
                 rt.stream.sync().map_err(|e| format!("sync: {e}"))?;
                 let snap_bytes = (need_slots * sconv_snap_bytes).max(256);
-                rec.snap_buf = DeviceBuf::new(snap_bytes).map_err(|e| {
-                    format!("inkling2 verify_sconv snap alloc ({snap_bytes} bytes): {e}")
-                })?;
+                let table = BufTable::from_rows(
+                    "inkling2 verify_sconv snap",
+                    [BufRow::device("snap_buf", snap_bytes)],
+                );
+                let mut cur = table.cursor().map_err(|e| e.to_string())?;
+                let snap_buf = alloc_row(&mut cur, "snap_buf", "inkling2 verify_sconv snap alloc")?;
+                cur.finish().map_err(|e| e.to_string())?;
+                rec.snap_buf = snap_buf;
                 rec.snap_slots = need_slots;
             }
         }
@@ -2110,10 +2385,7 @@ impl Inkling2Runner {
             let h = self.cfg.hidden_size;
             let need = total_img_tokens.max(1) * h * 2;
             if self.vision_out.as_ref().is_none_or(|b| b.bytes() < need) {
-                self.vision_out = Some(
-                    DeviceBuf::new(need.max(256))
-                        .map_err(|e| format!("inkling2 vision_out alloc: {e}"))?,
-                );
+                self.vision_out = Some(vision_out_row(need)?);
             }
             let vision = self.vision.as_mut().expect("checked above");
             let vision_out = self.vision_out.as_mut().expect("allocated above");
@@ -2348,13 +2620,23 @@ impl Inkling2Runner {
         if self.extra_logits.is_none() {
             let h = self.cfg.hidden_size;
             let v_unpad = self.cfg.unpadded_vocab_size();
+            let table = prompt_logits_specs(h, v_unpad);
+            let mut cur = table.cursor().map_err(|e| e.to_string())?;
+            let input = alloc_row(&mut cur, "input", "prompt logits input")?;
+            let idx = alloc_row(&mut cur, "idx", "prompt logits idx")?;
+            let out = alloc_row(&mut cur, "out", "prompt logits out")?;
+            cur.finish().map_err(|e| e.to_string())?;
+            let observed = [
+                BufObservation::root("input", None, BufBacking::Device, input.bytes(), input.as_ptr()),
+                BufObservation::root("idx", None, BufBacking::Device, idx.bytes(), idx.as_ptr()),
+                BufObservation::root("out", None, BufBacking::Device, out.bytes(), out.as_ptr()),
+            ];
+            check_drift("inkling2 prompt logits", table.rows(), &observed)
+                .map_err(|e| e.to_string())?;
             self.extra_logits = Some(Inkling2ExtraLogits {
-                input: DeviceBuf::new(EXTRA_LOGITS_ROWS * h * 2)
-                    .map_err(|e| format!("prompt logits input: {e}"))?,
-                idx: DeviceBuf::new(EXTRA_LOGITS_ROWS * 4)
-                    .map_err(|e| format!("prompt logits idx: {e}"))?,
-                out: DeviceBuf::new(EXTRA_LOGITS_ROWS * v_unpad * 4)
-                    .map_err(|e| format!("prompt logits out: {e}"))?,
+                input,
+                idx,
+                out,
                 host: vec![0f32; EXTRA_LOGITS_ROWS * v_unpad],
             });
         }
@@ -4062,7 +4344,138 @@ impl Inkling2Runner {
 
 #[cfg(test)]
 mod tests {
-    use super::{moed_max_t_check, MOED_DEFAULT_MAX_T};
+    use super::{moed_max_t, moed_max_t_check, workspace_rows, Inkling2StatePlan, Inkling2Workspace, MOED_DEFAULT_MAX_T};
+    use tenyak_cuda::bufspec::{BufBacking, BufTable};
+    use tenyak_cuda::kernels::KvDtype;
+
+    /// The tracked tiny Inkling checkpoint's text config.
+    fn tiny_inkling() -> tenyak_model::Inkling2TextConfig {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/tiny-inkling2");
+        match tenyak_model::ModelConfig::from_dir(&dir).expect("tools/oracle/tiny-inkling2").arch {
+            tenyak_model::ArchConfig::Inkling2Loop(tc) => *tc,
+            _ => panic!("not an Inkling config"),
+        }
+    }
+
+    /// The request table `Inkling2Workspace::new` allocates from: the pre-loop
+    /// blocks first, then the 58 buffers from `token_ids` through
+    /// `logits_f32`, every one of them at least 256 bytes.
+    #[test]
+    fn bufspec_inkling2_workspace_table() {
+        let cfg = tiny_inkling();
+        for (t, rows, blocks, moed) in [
+            (1usize, 1usize, 0usize, 16usize),
+            (17, 5, 2, 16),
+            (256, 16, 3, 0),
+            (64, 1, 1, 32),
+        ] {
+            let ctx = format!("t={t} rows={rows} blocks={blocks} moed={moed}");
+            let table = workspace_rows(&cfg, t, rows, blocks, moed);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let r = table.rows();
+            // 58 allocations from `token_ids` through `logits_f32`, the four blocks included
+            assert_eq!(r.len(), blocks + 58, "{ctx}");
+            for (b, row) in r[..blocks].iter().enumerate() {
+                assert_eq!(row.key(), ("pre_loop_block", Some(b)), "{ctx}");
+            }
+            // the four blocks are the only indexed rows besides the pre-loop ones
+            let indexed: Vec<(&str, usize)> = r.iter().filter_map(|row| row.index.map(|i| (row.spec.name, i))).collect();
+            let mut want_indexed: Vec<(&str, usize)> = (0..blocks).map(|b| ("pre_loop_block", b)).collect();
+            want_indexed.extend((0..4).map(|i| ("block", i)));
+            assert_eq!(indexed, want_indexed, "{ctx}");
+            // every buffer is device memory with the 256-byte floor
+            assert!(r.iter().all(|row| row.backing == BufBacking::Device && row.spec.bytes >= 256), "{ctx}");
+            assert_eq!(table.total(BufBacking::Device).unwrap(), table.committed().unwrap(), "{ctx}");
+            assert_eq!(table.total(BufBacking::Pinned).unwrap(), 0, "{ctx}");
+            // anchors: the unpadded vocabulary, the i32 inputs, the loop-only buffers
+            let by_name = |n: &str| r.iter().find(|row| row.spec.name == n).unwrap().spec.bytes;
+            assert_eq!(by_name("logits_f32"), (rows * cfg.unpadded_vocab_size() * 4).max(256), "{ctx}");
+            assert_eq!(by_name("token_ids"), (t * 4).max(256), "{ctx}");
+            let has_loop = cfg.loop_config.num_passes > 1
+                && cfg.loop_config.core_end.saturating_sub(cfg.loop_config.core_start) > 0;
+            assert_eq!(by_name("prev_pass_b") > 256, has_loop, "{ctx}");
+            // the cursor hands them out in the order `new` allocates
+            let mut cur = table.cursor().unwrap();
+            for row in r {
+                assert_eq!(cur.next_device(row.spec.name, row.index).unwrap(), row.spec.bytes, "{ctx}");
+            }
+            cur.finish().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        }
+        // the plan is the table's roots, with the engine's own `moed_max_t`
+        for (t, rows, blocks) in [(1usize, 1usize, 0usize), (256, 16, 3)] {
+            let table = workspace_rows(&cfg, t, rows, blocks, moed_max_t());
+            assert_eq!(
+                Inkling2Workspace::plan_bytes(&cfg, t, rows, blocks),
+                table.total(BufBacking::Device).unwrap()
+            );
+        }
+    }
+
+    /// The request table `Inkling2StatePool::build` allocates from: the global
+    /// bank's three rows, then the SWA rings and the six histories.  Only the
+    /// global K/V rows can be a reservation, and only when paged.
+    #[test]
+    fn bufspec_inkling2_state_table() {
+        let cfg = tiny_inkling();
+        for (slots, len, dt, paged, g) in [
+            (1usize, 64usize, KvDtype::Bf16, false, 1usize),
+            (2, 256, KvDtype::Fp8, false, 1),
+            (2, 4096, KvDtype::Bf16, true, 2 << 20),
+            (2, 4096, KvDtype::Bf16, true, 64 << 10),
+            (0, 64, KvDtype::Bf16, false, 1),
+        ] {
+            let ctx = format!("{slots}x{len} {} paged={paged} g={g}", dt.name());
+            let plan = Inkling2StatePlan::with_granularity(&cfg, slots, len, paged, dt, g)
+                .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let table = BufTable::from_rows("inkling2 state", plan.specs());
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let r = table.rows();
+            assert_eq!(r.len(), 11, "{ctx}");
+            let names: Vec<&str> = r.iter().map(|row| row.spec.name).collect();
+            assert_eq!(
+                names,
+                [
+                    "kv_k", "kv_v", "kv_len", "swa_k", "swa_v", "global_k_sconv", "global_v_sconv",
+                    "swa_k_sconv", "swa_v_sconv", "attn_sconv", "mlp_sconv",
+                ],
+                "{ctx}"
+            );
+            for (i, row) in r.iter().enumerate() {
+                let want = if paged && i < 2 { BufBacking::Reserve } else { BufBacking::Device };
+                assert_eq!(row.backing, want, "{ctx}: {}", row.spec.name);
+                assert!(row.index.is_none(), "{ctx}");
+            }
+            // the plan's own arithmetic is the table's committed bytes
+            assert_eq!(table.total(BufBacking::Device).unwrap(), plan.device_bytes(), "{ctx}");
+            assert_eq!(table.committed().unwrap(), plan.device_bytes(), "{ctx}");
+            if paged {
+                assert!(table.total(BufBacking::Reserve).unwrap() >= 2 * g, "{ctx}");
+                // one slot's global rows, as #113 clamps with
+                assert!(plan.kv_fresh(0) > 0, "{ctx}");
+                assert!(plan.kv_fresh(plan.max_len) >= plan.kv_fresh(0), "{ctx}");
+            } else {
+                assert_eq!(table.total(BufBacking::Reserve).unwrap(), 0, "{ctx}");
+                assert_eq!(plan.kv_fresh(0), 0, "{ctx}");
+            }
+            // the layout `build` checks against the pool (a reservation is at least one page)
+            let kv_bytes = plan.num_global_visits * slots * plan.kv_slice;
+            assert_eq!(r[0].spec.bytes, if paged { kv_bytes.max(g) } else { kv_bytes }, "{ctx}");
+            assert_eq!(r[2].spec.bytes, plan.num_global_visits * slots * 4, "{ctx}");
+            assert_eq!(r[3].spec.bytes, plan.num_swa_visits * slots * plan.swa_kv_slice, "{ctx}");
+            assert_eq!(r[9].spec.bytes, plan.num_visits * slots * plan.hidden_sconv_slice, "{ctx}");
+        }
+        // the pure plan refuses what `new` refuses: an unsupported KV dtype,
+        // and a paged plan whose granularity is 0 (#113's GPU-free caller)
+        let e = Inkling2StatePlan::with_granularity(&cfg, 2, 256, false, KvDtype::Nvfp4, 1)
+            .expect_err("nvfp4 must be refused");
+        assert!(e.contains("bf16 and fp8"), "{e}");
+        let e = Inkling2StatePlan::with_granularity(&cfg, 2, 4096, true, KvDtype::Bf16, 0)
+            .expect_err("a paged plan with no granularity must be refused");
+        assert!(e.contains("virtual memory API"), "{e}");
+        // a dense plan never reads the granularity
+        Inkling2StatePlan::with_granularity(&cfg, 2, 256, false, KvDtype::Bf16, 0)
+            .expect("a dense plan has no granularity to check");
+    }
 
     #[test]
     fn moed_max_t_refuses_only_the_values_that_split_a_verify_batch() {
@@ -4073,6 +4486,69 @@ mod tests {
         for bad in [1, 8, MOED_DEFAULT_MAX_T - 1] {
             let e = moed_max_t_check(bad).unwrap_err();
             assert!(e.contains(&format!("MOED_MAX_T={bad}")), "{e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c4_tests {
+    //! CPU only: the Inkling verify record, vision output and prompt logits.
+    use super::*;
+
+    /// The packed record, its snapshot and the descriptor array, each with the
+    /// 256-byte floor, in allocation order.
+    #[test]
+    fn bufspec_inkling2_verify_sconv_table() {
+        for (packed, snap, desc) in [(4096usize, 1024usize, 512usize), (0, 0, 0)] {
+            let ctx = format!("packed={packed} snap={snap} desc={desc}");
+            let table = VerifySconvRec::specs(packed, snap, desc);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let rows = table.rows();
+            assert_eq!(rows.len(), 3, "{ctx}");
+            assert_eq!(rows[0].key(), ("packed", None), "{ctx}");
+            assert_eq!(rows[1].key(), ("snap_buf", None), "{ctx}");
+            assert_eq!(rows[2].key(), ("desc", None), "{ctx}");
+            assert_eq!(rows[0].spec.bytes, packed.max(256), "{ctx}");
+            assert_eq!(rows[1].spec.bytes, snap.max(256), "{ctx}");
+            assert_eq!(rows[2].spec.bytes, desc.max(256), "{ctx}");
+            assert_eq!(
+                table.total(BufBacking::Device).unwrap(),
+                packed.max(256) + snap.max(256) + desc.max(256),
+                "{ctx}"
+            );
+        }
+    }
+
+    /// The vision output buffer is one row at its initial size and at every
+    /// growth.
+    #[test]
+    fn bufspec_inkling2_vision_out_row() {
+        for bytes in [0usize, 64, 4096] {
+            let table = vision_out_specs(bytes);
+            table.validate().unwrap();
+            assert_eq!(table.rows().len(), 1);
+            assert_eq!(table.rows()[0].spec.bytes, bytes.max(256));
+        }
+    }
+
+    /// The lazily allocated prompt logits: a bf16 input, the i32 row index and
+    /// the unpadded fp32 output.
+    #[test]
+    fn bufspec_inkling2_prompt_logits_table() {
+        for (h, v) in [(64usize, 100usize), (2048, 248320)] {
+            let ctx = format!("h={h} v={v}");
+            let table = prompt_logits_specs(h, v);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let rows = table.rows();
+            assert_eq!(rows.len(), 3, "{ctx}");
+            assert_eq!(rows[0].spec.bytes, EXTRA_LOGITS_ROWS * h * 2, "{ctx}");
+            assert_eq!(rows[1].spec.bytes, EXTRA_LOGITS_ROWS * 4, "{ctx}");
+            assert_eq!(rows[2].spec.bytes, EXTRA_LOGITS_ROWS * v * 4, "{ctx}");
+            assert_eq!(
+                table.total(BufBacking::Device).unwrap(),
+                EXTRA_LOGITS_ROWS * (h * 2 + 4 + v * 4),
+                "{ctx}"
+            );
         }
     }
 }

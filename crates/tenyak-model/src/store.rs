@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::{Arc, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
+use tenyak_cuda::bufspec::{BufAllocError, BufBacking, BufCursor, BufRow, BufTable};
 use tenyak_cuda::{memcpy_async, DeviceBuf, PinnedBuf, Stream, VmmRange, MEMCPY_HOST_TO_DEVICE};
 
 use crate::config::{ModelArch, ModelConfig};
@@ -48,6 +49,89 @@ use crate::layout::LayoutAdapter;
 use crate::ngram_table::{self, NgramTable};
 use crate::safetensors::{Dtype, ShardHeader};
 use crate::weight::{QuantFormat, WeightMatrix};
+
+/// The one row a sliceable tensor's reservation is made from: the tensor's
+/// whole bytes, already a multiple of the VMM granularity.
+fn slice_reserve_specs(id: usize, nbytes: usize) -> BufTable {
+    BufTable::from_rows("store slice reservation", [BufRow::reserve_at("slice", id, nbytes)])
+}
+
+/// The one row a promoted run's mapping is made from: `len` bytes at the run's
+/// own offset inside its reservation.
+fn slice_map_specs(e0: usize, len: usize) -> BufTable {
+    BufTable::from_rows("store slice mapping", [BufRow::map_at("slice_map", e0, len)])
+}
+
+/// The one row a whole-tensor promotion is made from.
+fn tensor_promotion_specs(id: usize, nbytes: usize) -> BufTable {
+    BufTable::from_rows("store tensor promotion", [BufRow::device_at("tensor", id, nbytes)])
+}
+
+/// The two pinned staging buffers one promoting thread allocates on its first
+/// staged copy.
+fn thread_staging_specs() -> BufTable {
+    let bytes = STAGE_BYTES + 2 * DIRECT_ALIGN;
+    BufTable::from_rows(
+        "store thread staging",
+        [BufRow::pinned_at("stage", 0, bytes), BufRow::pinned_at("stage", 1, bytes)],
+    )
+}
+
+/// The holder import's rows, in allocation order: the manifest-sized External
+/// root, then one view per imported tensor (its id, its offset, its length).
+fn holder_import_specs(arena_bytes: usize, views: &[(usize, usize, usize)]) -> BufTable {
+    let mut rows = Vec::with_capacity(views.len() + 1);
+    rows.push(BufRow::external("holder_arena", arena_bytes));
+    for &(id, _off, n) in views {
+        rows.push(BufRow::alias_at("tensor", BufBacking::External, id, "holder_arena", n));
+    }
+    BufTable::from_rows("holder import", rows)
+}
+
+/// The one row the holder's export arena is made from: big tensors first on
+/// 2 MiB boundaries, the rest packed at 4 KiB, the whole rounded to 2 MiB.
+fn holder_export_specs(bytes: usize) -> BufTable {
+    BufTable::from_rows("holder export", [BufRow::device("holder_arena", bytes)])
+}
+
+/// The tensors a holder manifest must carry, with their offsets in the arena:
+/// every tensor the store warms (the streamed n-gram table and the metadata
+/// are not), each with the length the store has and inside the arena.  Pure.
+fn holder_placement(
+    infos: &[TensorInfo],
+    policy: &StorePolicy,
+    table: &HashMap<&str, (usize, usize)>,
+    bytes: usize,
+) -> Result<Vec<(usize, usize)>, String> {
+    let mut place = Vec::new();
+    for i in infos.iter().filter(|i| !policy.is_host_stream(&i.name)) {
+        match table.get(i.name.as_str()) {
+            Some(&(off, n)) if n == i.nbytes && off.checked_add(n).is_some_and(|end| end <= bytes) => {
+                place.push((i.id, off))
+            }
+            _ => return Err(format!("the holder has no matching {}", i.name)),
+        }
+    }
+    Ok(place)
+}
+
+/// The whole holder import, validated before anything is opened: the
+/// manifest-sized External root, then every tensor's view inside it at its own
+/// offset.  Returns the `(id, offset, bytes)` of each view to borrow.  Pure.
+fn holder_import_plan(bytes: usize, views: &[(usize, usize, usize)]) -> Result<Vec<(usize, usize, usize)>, String> {
+    let table = holder_import_specs(bytes, views);
+    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+    let arena_bytes = cur.next_external("holder_arena", None).map_err(|e| e.to_string())?;
+    let mut planned = Vec::with_capacity(views.len());
+    for &(id, off, _n) in views {
+        let row = cur
+            .next_alias("tensor", Some(id), arena_bytes, off)
+            .map_err(|e| e.to_string())?;
+        planned.push((id, off, row.spec.bytes));
+    }
+    cur.finish().map_err(|e| e.to_string())?;
+    Ok(planned)
+}
 
 /// Options controlling which tensors [`ModelStore`] warms and counts as resident.
 #[derive(Debug, Clone, Copy)]
@@ -889,8 +973,19 @@ impl ModelStore {
                     && per > 0
                     && n / per > 1;
                 v.push(if ok {
-                    let range = VmmRange::reserve(i.nbytes)
-                        .map_err(|e| format!("reserve {}: cuda error {e}", i.name))?;
+                    // the driver rounds a reservation to whole granules: an eligible
+                    // tensor's bytes already are, and the row is checked against the
+                    // range that comes back
+                    debug_assert!(gran > 0 && i.nbytes.is_multiple_of(gran));
+                    let table = slice_reserve_specs(i.id, i.nbytes);
+                    let mut cur = table.cursor().map_err(|e| e.to_string())?;
+                    let range = cur.alloc_reserve("slice", Some(i.id)).map_err(|e| match e {
+                        BufAllocError::Cuda { row, code } => {
+                            format!("reserve {}: cuda error {code} ({} bytes)", i.name, row.spec.bytes)
+                        }
+                        other => other.to_string(),
+                    })?;
+                    cur.finish().map_err(|e| e.to_string())?;
                     Some(Sliced {
                         range,
                         slice_bytes: per_expert * per,
@@ -982,22 +1077,17 @@ impl ModelStore {
         if pid <= 0 || unsafe { libc::kill(pid, 0) } != 0 {
             return Ok(false);
         }
-        let mut place = Vec::new();
-        for i in self
-            .infos
-            .iter()
-            .filter(|i| !self.policy.is_host_stream(&i.name))
-        {
-            match table.get(i.name.as_str()) {
-                Some(&(off, n)) if n == i.nbytes && off + n <= bytes => place.push((i.id, off)),
-                _ => return Err(format!("the holder has no matching {}", i.name)),
-            }
-        }
+        let place = holder_placement(&self.infos, &self.policy, &table, bytes)?;
+        // every row and every offset is validated before the mapping is opened
+        // and before any tensor is marked resident: a failure half-way would
+        // otherwise leave borrowed views of a closed arena behind
+        let views: Vec<(usize, usize, usize)> =
+            place.iter().map(|&(id, off)| (id, off, self.infos[id].nbytes)).collect();
+        let planned = holder_import_plan(bytes, &views)?;
         let arena = tenyak_cuda::IpcImport::open(&handle)
             .map_err(|e| format!("cudaIpcOpenMemHandle: cuda error {e}"))?;
         let base = arena.as_ptr() as *mut u8;
-        for (id, off) in place {
-            let n = self.infos[id].nbytes;
+        for (id, off, n) in planned {
             let view = unsafe { DeviceBuf::borrowed(base.add(off) as *mut c_void, n) };
             let _ = self.resident[id].set(view);
             self.warmed_bytes.fetch_add(n as u64, Ordering::Relaxed);
@@ -1046,7 +1136,15 @@ impl ModelStore {
             total += n;
         }
         total = total.div_ceil(BIG) * BIG;
-        let arena = DeviceBuf::new(total.max(BIG)).map_err(|e| format!("arena cudaMalloc: {e}"))?;
+        let table = holder_export_specs(total.max(BIG));
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let arena = cur.alloc_device("holder_arena", None).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("arena cudaMalloc: {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        cur.finish().map_err(|e| e.to_string())?;
         let base = arena.as_ptr() as usize;
         let next = AtomicUsize::new(0);
         let err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1460,10 +1558,14 @@ impl ModelStore {
         let off = e0 * sl.slice_bytes;
         let len = (e1 - e0) * sl.slice_bytes;
         let t0 = std::time::Instant::now();
+        let table = slice_map_specs(e0, len);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let map_bytes = cur.next_map("slice_map", Some(e0)).map_err(|e| e.to_string())?;
+        cur.finish().map_err(|e| e.to_string())?;
         let mapped: Result<(), String> = if self.promote_fault_fires(true) {
             Err("injected map failure".to_string())
         } else {
-            sl.range.map(off, len).map_err(|rc| format!("cuda error {rc}"))
+            sl.range.map(off, map_bytes).map_err(|rc| format!("cuda error {rc}"))
         };
         if let Err(msg) = mapped {
             // Nothing was mapped: no unmap, but the slices are terminally failed.
@@ -1550,7 +1652,15 @@ impl ModelStore {
     fn copy_to_device(&self, id: usize) -> Result<DeviceBuf, String> {
         let t0 = std::time::Instant::now();
         let info = &self.infos[id];
-        let buf = DeviceBuf::new(info.nbytes).map_err(|e| format!("cudaMalloc: {e}"))?;
+        let table = tensor_promotion_specs(id, info.nbytes);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let buf = cur.alloc_device("tensor", Some(id)).map_err(|e| match e {
+            BufAllocError::Cuda { row, code } => {
+                format!("cudaMalloc: {code} ({} bytes)", row.spec.bytes)
+            }
+            other => other.to_string(),
+        })?;
+        cur.finish().map_err(|e| e.to_string())?;
         let t_malloc = t0.elapsed();
         let t1 = std::time::Instant::now();
         if staged_promotion() {
@@ -1656,13 +1766,22 @@ impl ModelStore {
         STAGE.with(|cell| -> Result<(), String> {
             let mut st = cell.borrow_mut();
             if st.is_none() {
-                let mk = || {
-                    PinnedBuf::new(STAGE_BYTES + 2 * DIRECT_ALIGN)
-                        .map_err(|e| format!("staging buffer: {e}"))
+                let table = thread_staging_specs();
+                let mut cur = table.cursor().map_err(|e| e.to_string())?;
+                let mk = |cur: &mut BufCursor<'_>, i: usize| {
+                    cur.alloc_pinned("stage", Some(i)).map_err(|e| match e {
+                        BufAllocError::Cuda { row, code } => {
+                            format!("staging buffer: {code} ({} bytes)", row.spec.bytes)
+                        }
+                        other => other.to_string(),
+                    })
                 };
+                let b0 = mk(&mut cur, 0)?;
+                let b1 = mk(&mut cur, 1)?;
+                cur.finish().map_err(|e| e.to_string())?;
                 let ms = || Stream::new_nonblocking().map_err(|e| format!("staging stream: {e}"));
                 *st = Some(Stage {
-                    buf: [mk()?, mk()?],
+                    buf: [b0, b1],
                     streams: [ms()?, ms()?],
                 });
             }
@@ -2633,5 +2752,159 @@ mod tests {
             s_fp8.weight_matrix("m.experts.gate_up_proj").unwrap().format,
             QuantFormat::Fp8Block128 { scale: gu_s.id }
         );
+    }
+}
+
+#[cfg(test)]
+mod bufspec_c6_tests {
+    //! CPU only: the store's request tables.
+    use super::*;
+
+    /// One reservation per sliceable tensor, keyed by its id and sized by its
+    /// own bytes (the driver rounds to whole granules; an eligible tensor is
+    /// already a multiple of them).
+    #[test]
+    fn bufspec_store_slice_reserve_row() {
+        for (id, nbytes) in [(0usize, 1usize << 20), (7, 64 << 20)] {
+            let ctx = format!("id={id} nbytes={nbytes}");
+            let table = slice_reserve_specs(id, nbytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows().len(), 1, "{ctx}");
+            assert_eq!(table.rows()[0].key(), ("slice", Some(id)), "{ctx}");
+            assert_eq!(table.rows()[0].backing, BufBacking::Reserve, "{ctx}");
+            assert_eq!(table.total(BufBacking::Reserve).unwrap(), nbytes, "{ctx}");
+            // a reservation is virtual capacity, not committed payload
+            assert_eq!(table.committed().unwrap(), 0, "{ctx}");
+        }
+    }
+
+    /// One mapping per promoted run, keyed by the run's first expert.
+    #[test]
+    fn bufspec_store_slice_map_row() {
+        for (e0, len) in [(0usize, 4096usize), (5, 3 << 20)] {
+            let ctx = format!("e0={e0} len={len}");
+            let table = slice_map_specs(e0, len);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows()[0].key(), ("slice_map", Some(e0)), "{ctx}");
+            assert_eq!(table.rows()[0].backing, BufBacking::Map, "{ctx}");
+            assert_eq!(table.committed().unwrap(), len, "{ctx}");
+        }
+    }
+
+    /// A whole-tensor promotion is one device row.
+    #[test]
+    fn bufspec_store_tensor_promotion_row() {
+        for (id, nbytes) in [(3usize, 512usize), (11, 40 << 20)] {
+            let ctx = format!("id={id}");
+            let table = tensor_promotion_specs(id, nbytes);
+            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(table.rows()[0].key(), ("tensor", Some(id)), "{ctx}");
+            assert_eq!(table.total(BufBacking::Device).unwrap(), nbytes, "{ctx}");
+        }
+    }
+
+    /// Two pinned staging buffers per promoting thread, on its first staged copy.
+    #[test]
+    fn bufspec_store_thread_staging_rows() {
+        let table = thread_staging_specs();
+        table.validate().unwrap();
+        let rows = table.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key(), ("stage", Some(0)));
+        assert_eq!(rows[1].key(), ("stage", Some(1)));
+        let want = STAGE_BYTES + 2 * DIRECT_ALIGN;
+        assert_eq!(rows[0].spec.bytes, want);
+        assert_eq!(rows[1].spec.bytes, want);
+        assert_eq!(table.total(BufBacking::Pinned).unwrap(), 2 * want);
+        // host staging, not device payload
+        assert_eq!(table.committed().unwrap(), 0);
+    }
+
+    /// The holder import: the manifest-sized External root, then one view per
+    /// imported tensor, each inside the root at its own offset.
+    #[test]
+    fn bufspec_store_holder_import_table() {
+        let views = [(0usize, 0usize, 4096usize), (3, 4096, 1 << 20), (9, 4096 + (1 << 20), 512)];
+        let arena = 4096 + (1 << 20) + 512;
+        let table = holder_import_specs(arena, &views);
+        table.validate().unwrap_or_else(|e| panic!("{e}"));
+        let rows = table.rows();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].key(), ("holder_arena", None));
+        assert_eq!(rows[0].backing, BufBacking::External);
+        for (row, (id, _off, n)) in rows[1..].iter().zip(views) {
+            assert_eq!(row.key(), ("tensor", Some(id)));
+            assert_eq!(row.spec.alias_of, Some("holder_arena"));
+            assert_eq!(row.spec.bytes, n);
+        }
+        // the views contribute nothing: the root's bytes already count
+        assert_eq!(table.total(BufBacking::External).unwrap(), arena);
+        assert_eq!(table.committed().unwrap(), 0);
+        // a view that runs past the root is refused by the cursor
+        let bad = holder_import_specs(4096, &[(0, 4096, 4096)]);
+        let mut cur = bad.cursor().unwrap();
+        assert_eq!(cur.next_external("holder_arena", None).unwrap(), 4096);
+        assert!(cur.next_alias("tensor", Some(0), 4096, 4096).is_err());
+    }
+
+    /// The placement refuses a manifest that does not carry a tensor, carries
+    /// it at another length, or places it outside (or overflowing) the arena.
+    #[test]
+    fn bufspec_store_holder_placement() {
+        let policy = StorePolicy::qwen4_default();
+        let info = |id: usize, name: &str, nbytes: usize| TensorInfo {
+            id,
+            name: name.to_string(),
+            shard: 0,
+            offset: 0,
+            nbytes,
+            shape: Vec::new(),
+            dtype: Dtype::BF16,
+            pieces: Vec::new(),
+        };
+        let infos = vec![info(0, "model.embed.weight", 4096), info(1, "model.layers.0.mlp.gate.weight", 1024)];
+        let mut table: HashMap<&str, (usize, usize)> = HashMap::new();
+        table.insert("model.embed.weight", (0, 4096));
+        table.insert("model.layers.0.mlp.gate.weight", (4096, 1024));
+        let place = holder_placement(&infos, &policy, &table, 4096 + 1024).unwrap();
+        assert_eq!(place, vec![(0, 0), (1, 4096)]);
+        let mut missing = table.clone();
+        missing.remove("model.embed.weight");
+        assert!(holder_placement(&infos, &policy, &missing, 4096 + 1024).is_err());
+        let mut wrong = table.clone();
+        wrong.insert("model.embed.weight", (0, 2048));
+        assert!(holder_placement(&infos, &policy, &wrong, 4096 + 1024).is_err());
+        let mut past = table.clone();
+        past.insert("model.embed.weight", (4096, 4096));
+        assert!(holder_placement(&infos, &policy, &past, 4096 + 1024).is_err());
+        let mut over = table.clone();
+        over.insert("model.embed.weight", (usize::MAX, 4096));
+        assert!(holder_placement(&infos, &policy, &over, usize::MAX).is_err());
+    }
+
+    /// The import plan validates the whole table before anything is opened: a
+    /// view past the arena, an overflowing offset and a duplicate id are all
+    /// refused, and nothing is borrowed.
+    #[test]
+    fn bufspec_store_holder_import_plan() {
+        let views = [(0usize, 0usize, 4096usize), (3, 4096, 1 << 20)];
+        let planned = holder_import_plan(4096 + (1 << 20), &views).unwrap();
+        assert_eq!(planned, vec![(0, 0, 4096), (3, 4096, 1 << 20)]);
+        assert!(holder_import_plan(4096, &[(0, 4096, 4096)]).is_err());
+        assert!(holder_import_plan(usize::MAX, &[(0, usize::MAX, 4096)]).is_err());
+        assert!(holder_import_plan(1 << 20, &[(0, 0, 4096), (0, 4096, 4096)]).is_err());
+        // a manifest with nothing to import still has its root row
+        assert_eq!(holder_import_plan(4096, &[]).unwrap(), Vec::new());
+    }
+
+    /// The holder's export arena is one device row.
+    #[test]
+    fn bufspec_store_holder_export_row() {
+        for bytes in [2usize << 20, 70 << 30] {
+            let table = holder_export_specs(bytes);
+            table.validate().unwrap();
+            assert_eq!(table.rows()[0].key(), ("holder_arena", None));
+            assert_eq!(table.total(BufBacking::Device).unwrap(), bytes);
+        }
     }
 }

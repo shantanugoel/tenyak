@@ -22,6 +22,9 @@
 
 use std::os::raw::c_void;
 
+use tenyak_cuda::bufspec::{
+    check_drift, observe, BufBacking, BufCursor, BufObservation, BufRow, BufTable,
+};
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{memset, DeviceBuf, Stream, VmmRange};
 use tenyak_model::{ArchConfig, ModelConfig, TextConfig};
@@ -55,31 +58,87 @@ struct Paged {
 }
 
 impl Layered {
-    pub fn new(layers: usize, slots: usize, per: usize, what: &str) -> Result<Self, String> {
+    /// Build the buffer a row asks for: a device allocation, or a reservation
+    /// whose `(layer, slot)` slices are backed on demand.  `per` is the size of
+    /// one slice, and the row's bytes are `layers * slots * per` (a reservation
+    /// is at least one page).  `what` names the buffer in errors.
+    pub fn from_row(row: &BufRow, layers: usize, slots: usize, per: usize, what: &str) -> Result<Self, String> {
         let bytes = layers * slots * per;
-        let b = DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))?;
-        b.zero().map_err(|e| format!("zero {what}: {e}"))?;
-        Ok(Self { buf: Backing::Dense(b), per, layers, slots })
+        match row.backing {
+            BufBacking::Device => {
+                if row.spec.bytes != bytes {
+                    return Err(format!(
+                        "{what}: the row asks for {} bytes, the layout is {bytes}",
+                        row.spec.bytes
+                    ));
+                }
+                let b = DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))?;
+                b.zero().map_err(|e| format!("zero {what}: {e}"))?;
+                Ok(Self { buf: Backing::Dense(b), per, layers, slots })
+            }
+            BufBacking::Reserve => {
+                let g = VmmRange::granularity();
+                if g == 0 {
+                    return Err(format!("{what}: the CUDA virtual memory API is not available"));
+                }
+                if !per.is_multiple_of(g) {
+                    return Err(format!("{what}: slice of {per} bytes is not a multiple of the {g}-byte page"));
+                }
+                let want = bytes.max(g);
+                if row.spec.bytes != want {
+                    return Err(format!(
+                        "{what}: the row asks for {} bytes, the layout reserves {want}",
+                        row.spec.bytes
+                    ));
+                }
+                let range = VmmRange::reserve(want).map_err(|e| format!("reserve {what} ({want} bytes): cuda {e}"))?;
+                let maps = std::cell::RefCell::new(vec![Vec::new(); layers * slots]);
+                Ok(Self { buf: Backing::Paged(Paged { range, maps }), per, layers, slots })
+            }
+            other => Err(format!("{what}: a layered buffer cannot be made of {other:?}")),
+        }
+    }
+
+    pub fn new(layers: usize, slots: usize, per: usize, what: &'static str) -> Result<Self, String> {
+        Self::from_row(&BufRow::device(what, layers * slots * per), layers, slots, per, what)
     }
 
     /// A buffer with the same layout whose slices take physical memory only
     /// as [`Layered::commit`] maps it.  `per` must be a multiple of the VMM
     /// granularity, so each slice starts on a page.
-    pub fn new_paged(layers: usize, slots: usize, per: usize, what: &str) -> Result<Self, String> {
-        let g = VmmRange::granularity();
-        if g == 0 {
-            return Err(format!("{what}: the CUDA virtual memory API is not available"));
-        }
-        if !per.is_multiple_of(g) {
-            return Err(format!("{what}: slice of {per} bytes is not a multiple of the {g}-byte page"));
-        }
-        let bytes = layers * slots * per;
-        let range = VmmRange::reserve(bytes.max(g)).map_err(|e| format!("reserve {what} ({bytes} bytes): cuda {e}"))?;
-        let maps = std::cell::RefCell::new(vec![Vec::new(); layers * slots]);
-        Ok(Self { buf: Backing::Paged(Paged { range, maps }), per, layers, slots })
+    pub fn new_paged(layers: usize, slots: usize, per: usize, what: &'static str) -> Result<Self, String> {
+        let g = VmmRange::granularity().max(1);
+        Self::from_row(&BufRow::reserve(what, (layers * slots * per).max(g)), layers, slots, per, what)
     }
 
-    fn base(&self) -> *mut c_void {
+    /// The bytes this buffer was requested with: the whole dense allocation,
+    /// or the reserved range ([`Layered::bytes`] is what is backed).
+    pub fn requested_bytes(&self) -> usize {
+        match &self.buf {
+            Backing::Dense(b) => b.bytes(),
+            Backing::Paged(p) => p.range.bytes(),
+        }
+    }
+
+    /// Whether dropping this buffer frees its bytes (a view would not).
+    pub fn is_owned(&self) -> bool {
+        match &self.buf {
+            Backing::Dense(b) => b.is_owned(),
+            Backing::Paged(_) => true,
+        }
+    }
+
+    /// What this buffer's bytes are made of ([`BufBacking::Device`] or
+    /// [`BufBacking::Reserve`]).
+    pub fn backing(&self) -> BufBacking {
+        match &self.buf {
+            Backing::Dense(_) => BufBacking::Device,
+            Backing::Paged(_) => BufBacking::Reserve,
+        }
+    }
+
+    /// The buffer's base pointer: the dense allocation, or the reservation.
+    pub fn base(&self) -> *mut c_void {
         match &self.buf {
             Backing::Dense(b) => b.as_ptr(),
             Backing::Paged(p) => p.range.as_ptr(),
@@ -150,32 +209,46 @@ impl Layered {
     /// slice of `slot`; each layer's growth is one new mapping (two for the
     /// first: the first page alone, then the rest).  Returns the
     /// bytes mapped.  A dense buffer has nothing to do.
+    ///
+    /// Every mapping is a row of this call's table, in the order it is made;
+    /// where it goes (the slice and its offset) stays in this buffer's own
+    /// bookkeeping.
     pub fn commit(&self, slot: usize, want: usize) -> Result<usize, String> {
         let Backing::Paged(p) = &self.buf else { return Ok(0) };
         let want = self.page_round(want);
         let mut maps = p.maps.borrow_mut();
-        let mut added = 0usize;
+        let g = VmmRange::granularity().max(1);
+        let mut table = BufTable::new("paged commit");
+        let mut todo: Vec<(usize, usize, usize)> = Vec::new();
         for l in 0..self.layers {
-            let m = &mut maps[l * self.slots + slot];
-            let mut have = top(m);
+            let mut have = top(&maps[l * self.slots + slot]);
             if have >= want {
                 continue;
             }
-            let off = (l * self.slots + slot) * self.per;
             // the first page is a mapping of its own, so that releasing a
             // finished sequence down to it (a free slot keeps it) can unmap
             // the rest: a mapping is only ever released whole
-            let g = VmmRange::granularity().max(1);
             if have == 0 && want > g {
-                p.range.map(off, g).map_err(|e| format!("map {g} bytes: cuda {e}"))?;
-                m.push((0, g));
-                added += g;
+                table.push(BufRow::map_at("map", todo.len(), g));
+                todo.push((l, 0, g));
                 have = g;
             }
-            p.range.map(off + have, want - have).map_err(|e| format!("map {} bytes: cuda {e}", want - have))?;
-            m.push((have, want - have));
-            added += want - have;
+            table.push(BufRow::map_at("map", todo.len(), want - have));
+            todo.push((l, have, want - have));
         }
+        if todo.is_empty() {
+            return Ok(0);
+        }
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let mut added = 0usize;
+        for (i, (l, at, len)) in todo.into_iter().enumerate() {
+            let bytes = cur.next_map("map", Some(i)).map_err(|e| e.to_string())?;
+            let off = (l * self.slots + slot) * self.per;
+            p.range.map(off + at, bytes).map_err(|e| format!("map {bytes} bytes: cuda {e}"))?;
+            maps[l * self.slots + slot].push((at, len));
+            added += len;
+        }
+        cur.finish().map_err(|e| e.to_string())?;
         Ok(added)
     }
 
@@ -216,7 +289,11 @@ impl Layered {
             .find(|&&(s, n)| s <= at && at < s + n)
             .ok_or("no mapping covers that byte")?;
         p.range.unmap(off + s, n).map_err(|e| format!("unmap: cuda {e}"))?;
-        p.range.map(off + s, n).map_err(|e| format!("map: cuda {e}"))?;
+        let table = BufTable::from_rows("paged remap", [BufRow::map_at("map", 0, n)]);
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let bytes = cur.next_map("map", Some(0)).map_err(|e| e.to_string())?;
+        p.range.map(off + s, bytes).map_err(|e| format!("map: cuda {e}"))?;
+        cur.finish().map_err(|e| e.to_string())?;
         // a fresh page's contents are undefined (it may even be the old
         // physical page); zero it so the control is deterministic
         let at = unsafe { (p.range.as_ptr() as *mut u8).add(off + s) } as *mut c_void;
@@ -257,8 +334,8 @@ pub struct QsaState {
 /// KV-only attention banks.
 pub struct KvBank {
     /// `[layers, slots, max_len, kv_row]` in `kv_dtype`.
-    kv_k: Layered,
-    kv_v: Layered,
+    pub(crate) kv_k: Layered,
+    pub(crate) kv_v: Layered,
     /// bf16 `[layers, slots, max_groups, indexer_head_dim]` — pooled indexer keys (`None` for dense KV).
     pub idx_k: Option<Layered>,
     /// bf16 `[layers, slots, ratio, indexer_head_dim]` — incomplete group tail keys (`None` for dense KV).
@@ -270,7 +347,7 @@ pub struct KvBank {
     /// i32 `[layers, slots]` — completed groups so far (`None` for dense KV).
     idx_ngroups: Option<Layered>,
     /// i32 `[layers, slots]` — KV length per layer per slot.
-    kv_len: Layered,
+    pub(crate) kv_len: Layered,
 
     pub layers: usize,
     pub max_len: usize,
@@ -284,6 +361,91 @@ pub struct KvBank {
 
 /// Backward-compatible alias for [`KvBank`].
 pub type QsaBank = KvBank;
+
+/// The per-slice sizes a QSA bank's rows are made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QsaBankSlices {
+    /// Bytes of one token's row of `kv_k` (and of `kv_v`).
+    pub kv_row: usize,
+    /// One slice of `kv_k` (and of `kv_v`): `max_len` rows, whole pages when paged.
+    pub kv_per: usize,
+    pub idx_k_per: usize,
+    pub idx_tail_per: usize,
+    pub idx_tail_pos_per: usize,
+    pub idx_tail_len_per: usize,
+    pub idx_ngroups_per: usize,
+    pub kv_len_per: usize,
+    /// `indexer_compress_ratio`: tokens per pooled indexer key.
+    pub ratio: usize,
+    /// Bytes of one pooled indexer key (`indexer_head_dim * 2`).
+    pub group: usize,
+}
+
+/// The per-slice sizes of a QSA bank for a VMM granularity `g` (pure: no
+/// driver query, no allocation).
+pub fn qsa_slices(
+    cfg: &TextConfig,
+    max_len: usize,
+    max_groups: usize,
+    paged: bool,
+    kv_dtype: KvDtype,
+    g: usize,
+) -> Result<QsaBankSlices, String> {
+    let ratio = cfg.indexer_compress_ratio;
+    let idx_dim = cfg.indexer_head_dim;
+    let kv_row = StatePool::kv_row_bytes(cfg, kv_dtype)?;
+    Ok(QsaBankSlices {
+        kv_row,
+        kv_per: kv_slice_bytes_g(max_len, kv_row, paged, g),
+        idx_k_per: max_groups * idx_dim * 2,
+        idx_tail_per: ratio * idx_dim * 2,
+        idx_tail_pos_per: ratio * 4,
+        idx_tail_len_per: 4,
+        idx_ngroups_per: 4,
+        kv_len_per: 4,
+        ratio,
+        group: idx_dim * 2,
+    })
+}
+
+/// The eight ordered requests a QSA bank allocates: `kv_k`, `kv_v` and `idx_k`
+/// (reservations when paged, at least one page), then the fixed per-slot
+/// tables and `kv_len`.  Every row is `layers * slots` slices.
+pub fn qsa_rows(s: &QsaBankSlices, layers: usize, slots: usize, paged: bool, g: usize) -> [BufRow; 8] {
+    let positional = |name: &'static str, per: usize| {
+        let bytes = layers * slots * per;
+        if paged {
+            BufRow::reserve(name, bytes.max(g.max(1)))
+        } else {
+            BufRow::device(name, bytes)
+        }
+    };
+    let fixed = |name: &'static str, per: usize| BufRow::device(name, layers * slots * per);
+    [
+        positional("kv_k", s.kv_per),
+        positional("kv_v", s.kv_per),
+        positional("idx_k", s.idx_k_per),
+        fixed("idx_tail", s.idx_tail_per),
+        fixed("idx_tail_pos", s.idx_tail_pos_per),
+        fixed("idx_tail_len", s.idx_tail_len_per),
+        fixed("idx_ngroups", s.idx_ngroups_per),
+        fixed("kv_len", s.kv_len_per),
+    ]
+}
+
+/// The three ordered requests a dense KV-only bank allocates: `kv_k`, `kv_v`
+/// (reservations when paged) and `kv_len`.
+pub fn dense_rows(kv_per: usize, n_layers: usize, slots: usize, paged: bool, g: usize) -> [BufRow; 3] {
+    let positional = |name: &'static str| {
+        let bytes = n_layers * slots * kv_per;
+        if paged {
+            BufRow::reserve(name, bytes.max(g.max(1)))
+        } else {
+            BufRow::device(name, bytes)
+        }
+    };
+    [positional("kv_k"), positional("kv_v"), BufRow::device("kv_len", n_layers * slots * 4)]
+}
 
 impl KvBank {
     #[allow(clippy::too_many_arguments)]
@@ -311,11 +473,29 @@ impl KvBank {
         kv_dtype: KvDtype,
         prefix: &str,
     ) -> Result<Self, String> {
-        let ratio = cfg.indexer_compress_ratio;
-        let idx_dim = cfg.indexer_head_dim;
-        let positional = if paged { Layered::new_paged } else { Layered::new };
-        let kv_row = StatePool::kv_row_bytes(cfg, kv_dtype)?;
-        let kv_per = kv_slice_bytes(max_len, kv_row, paged);
+        let g = if paged { VmmRange::granularity() } else { 1 };
+        let s = qsa_slices(cfg, max_len, max_groups, paged, kv_dtype, g)?;
+        let table = BufTable::from_array("qwen4 kv bank", qsa_rows(&s, layers, slots, paged, g));
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let bank = Self::from_cursor(&mut cur, &s, layers, slots, max_len, max_groups, paged, kv_dtype, prefix)?;
+        cur.finish().map_err(|e| e.to_string())?;
+        Ok(bank)
+    }
+
+    /// Allocate the eight rows of [`qsa_rows`] from `cur`, in order.
+    #[allow(clippy::too_many_arguments)]
+    fn from_cursor(
+        cur: &mut BufCursor<'_>,
+        s: &QsaBankSlices,
+        layers: usize,
+        slots: usize,
+        max_len: usize,
+        max_groups: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        let positional = if paged { BufBacking::Reserve } else { BufBacking::Device };
         let lbl = |name: &str| {
             if prefix.is_empty() {
                 name.to_string()
@@ -323,21 +503,25 @@ impl KvBank {
                 format!("{prefix} {name}")
             }
         };
+        let mut next = |name: &'static str, backing: BufBacking, per: usize| -> Result<Layered, String> {
+            let row = cur.next_root(name, None, backing).map_err(|e| e.to_string())?;
+            Layered::from_row(row, layers, slots, per, &lbl(name))
+        };
         Ok(Self {
-            kv_k: positional(layers, slots, kv_per, &lbl("kv_k"))?,
-            kv_v: positional(layers, slots, kv_per, &lbl("kv_v"))?,
-            idx_k: Some(positional(layers, slots, max_groups * idx_dim * 2, &lbl("idx_k"))?),
-            idx_tail: Some(Layered::new(layers, slots, ratio * idx_dim * 2, &lbl("idx_tail"))?),
-            idx_tail_pos: Some(Layered::new(layers, slots, ratio * 4, &lbl("idx_tail_pos"))?),
-            idx_tail_len: Some(Layered::new(layers, slots, 4, &lbl("idx_tail_len"))?),
-            idx_ngroups: Some(Layered::new(layers, slots, 4, &lbl("idx_ngroups"))?),
-            kv_len: Layered::new(layers, slots, 4, &lbl("kv_len"))?,
+            kv_k: next("kv_k", positional, s.kv_per)?,
+            kv_v: next("kv_v", positional, s.kv_per)?,
+            idx_k: Some(next("idx_k", positional, s.idx_k_per)?),
+            idx_tail: Some(next("idx_tail", BufBacking::Device, s.idx_tail_per)?),
+            idx_tail_pos: Some(next("idx_tail_pos", BufBacking::Device, s.idx_tail_pos_per)?),
+            idx_tail_len: Some(next("idx_tail_len", BufBacking::Device, s.idx_tail_len_per)?),
+            idx_ngroups: Some(next("idx_ngroups", BufBacking::Device, s.idx_ngroups_per)?),
+            kv_len: next("kv_len", BufBacking::Device, s.kv_len_per)?,
             layers,
             max_len,
             max_groups,
-            kv_row,
-            group: idx_dim * 2,
-            ratio,
+            kv_row: s.kv_row,
+            group: s.group,
+            ratio: s.ratio,
             paged,
             kv_dtype,
         })
@@ -375,17 +559,64 @@ impl KvBank {
         } else {
             max_len
         };
-        let positional = if paged { Layered::new_paged } else { Layered::new };
-        let kv_per = kv_slice_bytes(max_len, kv_row, paged);
-        Ok(Self {
-            kv_k: positional(n_layers, slots, kv_per, "kv_k")?,
-            kv_v: positional(n_layers, slots, kv_per, "kv_v")?,
+        let g = if paged { VmmRange::granularity() } else { 1 };
+        let kv_per = kv_slice_bytes_g(max_len, kv_row, paged, g);
+        let positional = if paged { BufBacking::Reserve } else { BufBacking::Device };
+        let table = BufTable::from_array("dense kv bank", dense_rows(kv_per, n_layers, slots, paged, g));
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let mut next = |name: &'static str, backing: BufBacking, per: usize| -> Result<Layered, String> {
+            let row = cur.next_root(name, None, backing).map_err(|e| e.to_string())?;
+            Layered::from_row(row, n_layers, slots, per, name)
+        };
+        let bank = Self {
+            kv_k: next("kv_k", positional, kv_per)?,
+            kv_v: next("kv_v", positional, kv_per)?,
             idx_k: None,
             idx_tail: None,
             idx_tail_pos: None,
             idx_tail_len: None,
             idx_ngroups: None,
-            kv_len: Layered::new(n_layers, slots, 4, "kv_len")?,
+            kv_len: next("kv_len", BufBacking::Device, 4)?,
+            layers: n_layers,
+            max_len,
+            max_groups: 0,
+            kv_row,
+            group: 0,
+            ratio: 1,
+            paged,
+            kv_dtype,
+        };
+        cur.finish().map_err(|e| e.to_string())?;
+        Ok(bank)
+    }
+
+    /// Allocate the three rows of [`dense_rows`] from `cur`, in order: a
+    /// dense KV-only bank with no sparse indexer tables.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_dense_cursor(
+        cur: &mut BufCursor<'_>,
+        kv_per: usize,
+        n_layers: usize,
+        slots: usize,
+        max_len: usize,
+        kv_row: usize,
+        paged: bool,
+        kv_dtype: KvDtype,
+    ) -> Result<Self, String> {
+        let positional = if paged { BufBacking::Reserve } else { BufBacking::Device };
+        let mut next = |name: &'static str, backing: BufBacking, per: usize| -> Result<Layered, String> {
+            let row = cur.next_root(name, None, backing).map_err(|e| e.to_string())?;
+            Layered::from_row(row, n_layers, slots, per, name)
+        };
+        Ok(Self {
+            kv_k: next("kv_k", positional, kv_per)?,
+            kv_v: next("kv_v", positional, kv_per)?,
+            idx_k: None,
+            idx_tail: None,
+            idx_tail_pos: None,
+            idx_tail_len: None,
+            idx_ngroups: None,
+            kv_len: next("kv_len", BufBacking::Device, 4)?,
             layers: n_layers,
             max_len,
             max_groups: 0,
@@ -711,7 +942,7 @@ impl StatePlan {
         } else {
             (max_len, max_len.div_ceil(ratio) + 1)
         };
-        let kv_row = StatePool::kv_row_bytes(cfg, kv_dtype)?;
+        let s = qsa_slices(cfg, max_len, max_groups, paged, kv_dtype, g)?;
         let n_linear = (0..cfg.num_hidden_layers).filter(|&l| !cfg.is_full_attention(l)).count();
         let hv = cfg.linear_num_value_heads;
         let dk = cfg.linear_key_head_dim;
@@ -719,31 +950,68 @@ impl StatePlan {
         let conv_dim = dk * cfg.linear_num_key_heads * 2 + dv * hv;
         let hdim = cfg.hc_count * cfg.hidden_size;
         let ple_state = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
-        let idx_dim = cfg.indexer_head_dim;
         Ok(Self {
             slots,
             max_len,
             max_groups,
             paged,
             kv_dtype,
-            kv_row,
+            kv_row: s.kv_row,
             n_linear,
             n_full: cfg.num_hidden_layers - n_linear,
             n_ple: cfg.ple_layer_ids.len(),
-            ratio,
-            group: idx_dim * 2,
+            ratio: s.ratio,
+            group: s.group,
             granularity: g,
             gdn_state_per: hv * dk * dv * 4,
             gdn_conv_per: conv_dim * (cfg.linear_conv_kernel_dim - 1) * 2,
             ple_conv_per: hdim * ple_state * 2,
-            kv_per: kv_slice_bytes_g(max_len, kv_row, paged, g),
-            idx_k_per: max_groups * idx_dim * 2,
-            idx_tail_per: ratio * idx_dim * 2,
-            idx_tail_pos_per: ratio * 4,
-            idx_tail_len_per: 4,
-            idx_ngroups_per: 4,
-            kv_len_per: 4,
+            kv_per: s.kv_per,
+            idx_k_per: s.idx_k_per,
+            idx_tail_per: s.idx_tail_per,
+            idx_tail_pos_per: s.idx_tail_pos_per,
+            idx_tail_len_per: s.idx_tail_len_per,
+            idx_ngroups_per: s.idx_ngroups_per,
+            kv_len_per: s.kv_len_per,
         })
+    }
+
+    /// The per-slice sizes of the QSA bank's rows ([`qsa_slices`]).
+    pub fn qsa_slices(&self) -> QsaBankSlices {
+        QsaBankSlices {
+            kv_row: self.kv_row,
+            kv_per: self.kv_per,
+            idx_k_per: self.idx_k_per,
+            idx_tail_per: self.idx_tail_per,
+            idx_tail_pos_per: self.idx_tail_pos_per,
+            idx_tail_len_per: self.idx_tail_len_per,
+            idx_ngroups_per: self.idx_ngroups_per,
+            kv_len_per: self.kv_len_per,
+            ratio: self.ratio,
+            group: self.group,
+        }
+    }
+
+    /// The ordered requests [`StatePool::build_from`] allocates from: the QSA
+    /// bank's eight rows ([`qsa_rows`]), then the DeltaNet state and conv and
+    /// the PLE conv.  Pure arithmetic: no GPU, no allocation.
+    pub fn specs(&self) -> [BufRow; 11] {
+        let s = self.qsa_slices();
+        let bank = qsa_rows(&s, self.n_full, self.slots, self.paged, self.granularity.max(1));
+        let fixed = |name: &'static str, layers: usize, per: usize| BufRow::device(name, layers * self.slots * per);
+        [
+            bank[0],
+            bank[1],
+            bank[2],
+            bank[3],
+            bank[4],
+            bank[5],
+            bank[6],
+            bank[7],
+            fixed("gdn_state", self.n_linear, self.gdn_state_per),
+            fixed("gdn_conv", self.n_linear, self.gdn_conv_per),
+            fixed("ple_conv", self.n_ple, self.ple_conv_per),
+        ]
     }
 
     /// The plan the engine allocates: a paged one reads the driver's granularity.
@@ -908,18 +1176,35 @@ impl StatePool {
 
     /// Allocate the pool `plan` describes, and check that what was allocated
     /// is what it says (the allocation order is the QSA bank, then the
-    /// DeltaNet state and conv, then the PLE conv).
-    fn build_from(cfg: &TextConfig, plan: &StatePlan) -> Result<Self, String> {
+    /// DeltaNet state and conv, then the PLE conv).  Every buffer is
+    /// allocated from [`StatePlan::specs`], in the table's order.
+    pub(crate) fn build_from(cfg: &TextConfig, plan: &StatePlan) -> Result<Self, String> {
         let slots = plan.slots;
-        let qsa = QsaBank::new(cfg, plan.n_full, slots, plan.max_len, plan.max_groups, plan.paged, plan.kv_dtype, "")?;
+        let table = BufTable::from_array("qwen4 state", plan.specs());
+        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+        let qsa = KvBank::from_cursor(
+            &mut cur,
+            &plan.qsa_slices(),
+            plan.n_full,
+            slots,
+            plan.max_len,
+            plan.max_groups,
+            plan.paged,
+            plan.kv_dtype,
+            "",
+        )?;
         let ngram_ctx = (0..slots).map(|_| vec![0u64; cfg.ngram_size - 1]).collect();
+        let mut next = |name: &'static str, layers: usize, per: usize| -> Result<Layered, String> {
+            let row = cur.next_root(name, None, BufBacking::Device).map_err(|e| e.to_string())?;
+            Layered::from_row(row, layers, slots, per, name)
+        };
         let pool = Self {
             slots,
             max_len: plan.max_len,
-            gdn_state: Layered::new(plan.n_linear, slots, plan.gdn_state_per, "gdn_state")?,
-            gdn_conv: Layered::new(plan.n_linear, slots, plan.gdn_conv_per, "gdn_conv")?,
+            gdn_state: next("gdn_state", plan.n_linear, plan.gdn_state_per)?,
+            gdn_conv: next("gdn_conv", plan.n_linear, plan.gdn_conv_per)?,
             qsa,
-            ple_conv: Layered::new(plan.n_ple, slots, plan.ple_conv_per, "ple_conv")?,
+            ple_conv: next("ple_conv", plan.n_ple, plan.ple_conv_per)?,
             ngram_ctx,
             seq_len: vec![0; slots],
             in_use: vec![false; slots],
@@ -932,8 +1217,66 @@ impl StatePool {
             kv_dtype: plan.kv_dtype,
             kv_row: plan.kv_row,
         };
+        cur.finish().map_err(|e| e.to_string())?;
+        // The table is what `memplan` and the startup check count: what was
+        // allocated must be exactly what it asked for, key for key.
+        // the observations come from the live buffers alone: a buffer the
+        // table does not know about is drift, not a truncated zip
+        check_drift("qwen4 state", table.rows(), &pool.observations()).map_err(|e| e.to_string())?;
         pool.check_plan(plan)?;
         Ok(pool)
+    }
+
+    /// The live buffers as `check_drift` observations, in the order
+    /// [`StatePlan::specs`] asks for them: the ownership comes from each
+    /// buffer, never from the table.
+    pub fn observations(&self) -> Vec<BufObservation> {
+        let q = &self.qsa;
+        let mut v = Vec::with_capacity(11);
+        for (name, l) in [
+            ("kv_k", Some(&q.kv_k)),
+            ("kv_v", Some(&q.kv_v)),
+            ("idx_k", q.idx_k.as_ref()),
+            ("idx_tail", q.idx_tail.as_ref()),
+            ("idx_tail_pos", q.idx_tail_pos.as_ref()),
+            ("idx_tail_len", q.idx_tail_len.as_ref()),
+            ("idx_ngroups", q.idx_ngroups.as_ref()),
+            ("kv_len", Some(&q.kv_len)),
+        ] {
+            if let Some(l) = l {
+                v.push(observe(name, None, l.backing(), l.requested_bytes(), l.base(), l.is_owned(), None));
+            }
+        }
+        for (name, l) in [("gdn_state", &self.gdn_state), ("gdn_conv", &self.gdn_conv), ("ple_conv", &self.ple_conv)] {
+            v.push(observe(name, None, l.backing(), l.requested_bytes(), l.base(), l.is_owned(), None));
+        }
+        v
+    }
+
+    /// The live buffers in the order [`StatePlan::specs`] asks for them: the
+    /// name, what backs them, the bytes they were requested with (the whole
+    /// dense allocation, or the reserved range) and their base pointer.
+    pub fn buffers(&self) -> Vec<(&'static str, BufBacking, usize, *mut c_void)> {
+        let q = &self.qsa;
+        let mut v = Vec::with_capacity(11);
+        for (name, l) in [
+            ("kv_k", Some(&q.kv_k)),
+            ("kv_v", Some(&q.kv_v)),
+            ("idx_k", q.idx_k.as_ref()),
+            ("idx_tail", q.idx_tail.as_ref()),
+            ("idx_tail_pos", q.idx_tail_pos.as_ref()),
+            ("idx_tail_len", q.idx_tail_len.as_ref()),
+            ("idx_ngroups", q.idx_ngroups.as_ref()),
+            ("kv_len", Some(&q.kv_len)),
+        ] {
+            if let Some(l) = l {
+                v.push((name, l.backing(), l.requested_bytes(), l.base()));
+            }
+        }
+        for (name, l) in [("gdn_state", &self.gdn_state), ("gdn_conv", &self.gdn_conv), ("ple_conv", &self.ple_conv)] {
+            v.push((name, l.backing(), l.requested_bytes(), l.base()));
+        }
+        v
     }
 
     /// `Err` when this pool is not what `plan` says: every quantity the plan
@@ -1310,12 +1653,8 @@ impl StateSnapshot {
 
 /// Bytes of one `(layer, slot)` slice of KV rows: `max_len` rows, rounded
 /// up to whole pages when paged (a no-op for bf16, whose paged `max_len` is
-/// already a whole number of pages).
-pub(crate) fn kv_slice_bytes(max_len: usize, row: usize, paged: bool) -> usize {
-    kv_slice_bytes_g(max_len, row, paged, if paged { VmmRange::granularity() } else { 1 })
-}
-
-/// [`kv_slice_bytes`] for a VMM granularity `g` (pure: no driver query).
+/// already a whole number of pages).  Pure: the caller passes the VMM
+/// granularity `g` (the engine's is the driver's, `memplan`'s 2 MiB).
 pub(crate) fn kv_slice_bytes_g(max_len: usize, row: usize, paged: bool, g: usize) -> usize {
     let b = max_len * row;
     if paged { b.next_multiple_of(g.max(1)) } else { b }
@@ -1487,5 +1826,83 @@ mod tests {
         let p = StatePlan::with_granularity(&tc, 0, 4096, true, KvDtype::Fp8, 2 << 20).unwrap();
         assert_eq!(p.device_bytes(), 0);
         assert_eq!(p.kv_fresh(0), (StatePlan::with_granularity(&tc, 1, 4096, true, KvDtype::Fp8, 2 << 20).unwrap()).kv_fresh(0));
+    }
+
+    /// The request table `StatePool::build_from` allocates from: the QSA
+    /// bank's eight rows, then the DeltaNet state and conv and the PLE conv,
+    /// summing to the arithmetic written out above (`want`).  Only the KV rows
+    /// and the pooled keys can be reservations, and only when paged.
+    #[test]
+    fn bufspec_state_table() {
+        const G: usize = 2 << 20;
+        let mut n = 0;
+        for (name, tc) in testcfg::all() {
+            for slots in [0usize, 1, 4] {
+                for &len in &[1usize, 4097, 131072] {
+                    for dt in KvDtype::ALL {
+                        if dt.row_bytes(tc.num_key_value_heads, tc.head_dim()).is_none() {
+                            continue;
+                        }
+                        for (paged, g) in [(false, 1), (true, G), (true, 64 << 10)] {
+                            let ctx = format!("{name} {slots}x{len} {} paged={paged} g={g}", dt.name());
+                            let p = StatePlan::with_granularity(&tc, slots, len, paged, dt, g)
+                                .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                            let w = want(&tc, slots, len, paged, dt, g);
+                            let table = BufTable::from_array("qwen4 state", p.specs());
+                            table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                            let r = table.rows();
+                            assert_eq!(r.len(), 11, "{ctx}");
+                            let names: Vec<&str> = r.iter().map(|row| row.spec.name).collect();
+                            assert_eq!(
+                                names,
+                                [
+                                    "kv_k", "kv_v", "idx_k", "idx_tail", "idx_tail_pos", "idx_tail_len",
+                                    "idx_ngroups", "kv_len", "gdn_state", "gdn_conv", "ple_conv",
+                                ],
+                                "{ctx}"
+                            );
+                            let (s, f, l) = (p.slots, p.n_full, p.n_linear);
+                            let slices = [
+                                f * s * p.kv_per,
+                                f * s * p.kv_per,
+                                f * s * p.idx_k_per,
+                                f * s * p.idx_tail_per,
+                                f * s * p.idx_tail_pos_per,
+                                f * s * p.idx_tail_len_per,
+                                f * s * p.idx_ngroups_per,
+                                f * s * p.kv_len_per,
+                                l * s * p.gdn_state_per,
+                                l * s * p.gdn_conv_per,
+                                p.n_ple * s * p.ple_conv_per,
+                            ];
+                            for (i, (row, bytes)) in r.iter().zip(slices).enumerate() {
+                                let positional = i < 3;
+                                let backing = if paged && positional { BufBacking::Reserve } else { BufBacking::Device };
+                                assert_eq!(row.backing, backing, "{ctx}: {}", row.spec.name);
+                                assert!(row.index.is_none(), "{ctx}");
+                                // a reservation is at least one page
+                                let want_bytes = if backing == BufBacking::Reserve { bytes.max(g) } else { bytes };
+                                assert_eq!(row.spec.bytes, want_bytes, "{ctx}: {}", row.spec.name);
+                            }
+                            let fixed = table.total(BufBacking::Device).unwrap();
+                            let reserved = table.total(BufBacking::Reserve).unwrap();
+                            assert_eq!(table.committed().unwrap(), fixed, "{ctx}");
+                            if paged {
+                                // a paged pool commits only its fixed buffers; the KV rows are address space
+                                assert_eq!(fixed, w.device, "{ctx}: device bytes");
+                                assert!(reserved >= 3 * g, "{ctx}: three reservations of at least one page");
+                            } else {
+                                assert_eq!(reserved, 0, "{ctx}");
+                                assert_eq!(fixed, w.device, "{ctx}: device bytes");
+                            }
+                            // the plan's own arithmetic is the table's
+                            assert_eq!(fixed, p.device_bytes(), "{ctx}");
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n > 100, "{n} cases");
     }
 }
