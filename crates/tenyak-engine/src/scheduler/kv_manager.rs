@@ -157,11 +157,11 @@ impl Scheduler {
                         // running prefill, whose prompt is mapped call by call
                         // and was never `kv_ensure`d.  Left alone it reaches
                         // the forward's `kv_ensure` and fails the whole step
-                        // (after `step_inner` has already drained a chunk of
-                        // `remaining`), so end it here with `Length`, the way
+                        // (after `step_inner` has already advanced the prompt
+                        // cursor), so end it here with `Length`, the way
                         // `admit_forks` -> `kv_unfit_pending` ends a queued
                         // one and the arm above ends a decoder: `step_inner`
-                        // then skips it without draining anything and `reap`
+                        // then skips it without feeding anything and `reap`
                         // frees its slot and fires `on_finish`.
                         for l in self.live.iter_mut().filter(|l| !l.finished && l.is_prefilling()) {
                             let end = l.prompt_len.min(max_len);

@@ -127,8 +127,10 @@ use vision_plan::{adjust_for_runs, placeholder_runs};
 pub(super) struct Live {
     pub(super) id: u64,
     pub(super) slot: usize,
-    /// Prompt tokens not yet fed to the model.
+    /// The prompt token buffer: the tokens not yet fed are `remaining[remaining_off..]`.
     pub(super) remaining: Vec<u32>,
+    /// The read cursor into `remaining`: how many of its tokens have been fed.
+    pub(super) remaining_off: usize,
     /// Tokens generated so far, including the first one sampled from the prompt.
     pub(super) generated: Vec<u32>,
     pub(super) max_new_tokens: usize,
@@ -187,8 +189,13 @@ pub(super) struct Live {
 }
 
 impl Live {
+    /// The prompt tokens not yet fed to the model.
+    pub(super) fn rest(&self) -> &[u32] {
+        &self.remaining[self.remaining_off..]
+    }
+
     pub(super) fn is_prefilling(&self) -> bool {
-        !self.remaining.is_empty()
+        !self.rest().is_empty()
     }
 
     /// Choose this sequence's next token from `row`, record it, and finish
@@ -907,6 +914,7 @@ impl Scheduler {
                 slot,
                 prompt_len: cached + tokens.len(),
                 remaining: tokens,
+                remaining_off: 0,
                 generated,
                 max_new_tokens: p.max_new_tokens,
                 finished: false,
@@ -1062,14 +1070,14 @@ impl Scheduler {
             if budget == 0 {
                 break;
             }
-            let off = seq.prompt_len - seq.remaining.len();
+            let off = seq.prompt_len - seq.rest().len();
             // A prompt that still carries placeholder rows is not chunked below
             // the size of its largest run, so that no image is ever split
             // across two calls.
             let want = if seq.runs.is_empty() {
-                seq.remaining.len().min(chunk_cap).min(budget)
+                seq.rest().len().min(chunk_cap).min(budget)
             } else {
-                seq.remaining.len().min(budget)
+                seq.rest().len().min(budget)
             };
             let mut take = adjust_for_runs(&seq.runs, off, want, budget);
             if take == 0 {
@@ -1094,9 +1102,14 @@ impl Scheduler {
                     chunk_images.push(img);
                 }
             }
-            let chunk: Vec<u32> = seq.remaining.drain(..take).collect();
+            // the prompt cursor: the chunk is a slice of `remaining`, and the
+            // cursor only truncates the buffer once the whole prompt is fed
+            debug_assert!(take <= seq.rest().len());
+            let start = seq.remaining_off;
+            seq.remaining_off += take;
+            let chunk = &seq.remaining[start..start + take];
             if seq.via_cache {
-                seq.fed.extend_from_slice(&chunk);
+                seq.fed.extend_from_slice(chunk);
                 if self.prefix.as_ref().is_some_and(|p| p.recording()) {
                     seq.calls.push(off + take);
                 }
@@ -1104,16 +1117,20 @@ impl Scheduler {
             // Sample only once the whole prompt has been consumed, and only if
             // the request asked for any tokens at all (and was not preempted:
             // its next input is then the last token it generated).
-            let last = seq.remaining.is_empty() && seq.max_new_tokens > 0 && !seq.resumed;
+            let last = seq.rest().is_empty() && seq.max_new_tokens > 0 && !seq.resumed;
             if chunk_images.is_empty() {
-                text_tokens.extend_from_slice(&chunk);
+                text_tokens.extend_from_slice(chunk);
                 text_slots.extend(std::iter::repeat_n(seq.slot, take));
                 text_plan.push((i, take, last));
             } else {
-                img_tokens.extend_from_slice(&chunk);
+                img_tokens.extend_from_slice(chunk);
                 img_slots.extend(std::iter::repeat_n(seq.slot, take));
                 img_images.extend(chunk_images);
                 img_plan.push((i, take, last));
+            }
+            if seq.remaining_off == seq.remaining.len() {
+                seq.remaining.clear();
+                seq.remaining_off = 0;
             }
             budget -= take;
         }
@@ -1156,17 +1173,17 @@ impl Scheduler {
                 let fed = &tokens[off..off + rows];
                 off += rows;
                 let seq = &self.live[i];
-                if seq.remaining.is_empty() {
+                if seq.rest().is_empty() {
                     continue;
                 }
                 // the next chunk: up to the cap, ending at the next cut
-                let done = seq.prompt_len - seq.remaining.len();
-                let mut next = seq.remaining.len().min(chunk_cap);
+                let done = seq.prompt_len - seq.rest().len();
+                let mut next = seq.rest().len().min(chunk_cap);
                 if let Some(&(c, _)) = seq.cuts.iter().find(|(c, _)| *c > done) {
                     next = next.min(c - done);
                 }
                 if next > 0 {
-                    items.push((seq.slot, fed, &seq.remaining[..next]));
+                    items.push((seq.slot, fed, &seq.rest()[..next]));
                 }
             }
         }
@@ -1189,14 +1206,14 @@ impl Scheduler {
         let limit = crate::prefix::resume_limit(&self.engine, &p.tokens);
         let mut deepest = 0usize;
         for l in self.live.iter().filter(|l| l.via_cache && !l.finished && l.is_prefilling()) {
-            let done = l.prompt_len - l.remaining.len();
+            let done = l.prompt_len - l.rest().len();
             for &(c, kind) in &l.cuts {
                 if kind.is_none() || c <= done || c > limit || c <= deepest {
                     continue;
                 }
-                // the prompts agree up to c (l was fed `fed`, the rest is in `remaining`)
+                // the prompts agree up to c (l was fed `fed`, the rest is `rest()`)
                 let fed = l.fed.len().min(done);
-                if p.tokens[..fed] == l.fed[..fed] && p.tokens[fed..c] == l.remaining[..c - fed] {
+                if p.tokens[..fed] == l.fed[..fed] && p.tokens[fed..c] == l.rest()[..c - fed] {
                     deepest = c;
                 }
             }
@@ -1230,7 +1247,7 @@ impl Scheduler {
         if self.dry_run {
             // no sampling: a sequence is done once its prompt is consumed
             for &(i, _, _) in plan {
-                if self.live[i].remaining.is_empty() {
+                if self.live[i].rest().is_empty() {
                     self.live[i].finished = true;
                     self.live[i].finish = Some(FinishReason::DryRun);
                 }
@@ -1283,7 +1300,7 @@ impl Scheduler {
             if !sample {
                 // prompt fully consumed but no tokens requested: done
                 let seq = &mut self.live[i];
-                if seq.remaining.is_empty() && seq.max_new_tokens == 0 {
+                if seq.rest().is_empty() && seq.max_new_tokens == 0 {
                     seq.finished = true;
                     seq.finish = Some(FinishReason::Length);
                 }
@@ -1304,7 +1321,7 @@ impl Scheduler {
             if !seq.finished || seq.via_cache {
                 // the token after this call's rows: the next prompt token, or
                 // the one just sampled
-                let next = match seq.remaining.first() {
+                let next = match seq.rest().first() {
                     Some(&t) => Some(t),
                     None => seq.generated.last().copied(),
                 };
@@ -1325,7 +1342,7 @@ impl Scheduler {
                 let pos = self.engine.seq_len(seq.slot);
                 if let Some(&(_, Some(kind))) = seq.cuts.iter().find(|c| c.0 == pos) {
                     let head_next = if seq.head_synced {
-                        seq.remaining.first().or(seq.generated.last()).copied()
+                        seq.rest().first().or(seq.generated.last()).copied()
                     } else {
                         None
                     };
@@ -1442,7 +1459,7 @@ impl Scheduler {
                     Some(pc) => {
                         // the token the head's last row consumed (see run_call)
                         let head_next = if seq.head_synced {
-                            seq.remaining.first().or(seq.generated.last()).copied()
+                            seq.rest().first().or(seq.generated.last()).copied()
                         } else {
                             None
                         };

@@ -168,6 +168,24 @@ fn emit_rtok(
     }
 }
 
+/// The role tag, then one text content block: `CONTENT_TEXT`, the text itself
+/// and `END_MESSAGE`, all under the same `{role_prefix}/content` tag.
+fn emit_text_content(
+    segs: &mut Vec<Segment>,
+    emitted_role_tag: &mut bool,
+    role_tok: &str,
+    header_name: Option<&str>,
+    role_prefix: &str,
+    trainable: bool,
+    text: &str,
+) {
+    emit_rtok(segs, emitted_role_tag, role_tok, header_name, role_prefix, trainable);
+    let tag = format!("{role_prefix}/content");
+    sp(segs, CONTENT_TEXT, &tag, trainable);
+    dt(segs, text, &tag, trainable);
+    sp(segs, END_MESSAGE, &tag, trainable);
+}
+
 fn parse_tool_call_args(arguments: Option<&Value>) -> Result<Map<String, Value>> {
     let Some(args) = arguments else {
         return Ok(Map::new());
@@ -251,52 +269,28 @@ pub(crate) fn encode(messages: &[Message], opts: &ChatOptions) -> Result<Vec<Seg
             Some(Value::String(s))
                 if !s.is_empty() || !(m.role == "assistant" && (has_tool_calls || has_reasoning)) =>
             {
-                emit_rtok(
+                emit_text_content(
                     &mut segs,
                     &mut emitted_role_tag,
                     role_tok,
                     header_name.as_deref(),
                     role_prefix,
                     trainable,
-                );
-                sp(
-                    &mut segs,
-                    CONTENT_TEXT,
-                    &format!("{role_prefix}/content"),
-                    trainable,
-                );
-                dt(&mut segs, s, &format!("{role_prefix}/content"), trainable);
-                sp(
-                    &mut segs,
-                    END_MESSAGE,
-                    &format!("{role_prefix}/content"),
-                    trainable,
+                    s,
                 );
             }
             Some(Value::Array(parts)) if !parts.is_empty() => {
                 for part in parts {
                     match part {
                         Value::String(s) => {
-                            emit_rtok(
+                            emit_text_content(
                                 &mut segs,
                                 &mut emitted_role_tag,
                                 role_tok,
                                 header_name.as_deref(),
                                 role_prefix,
                                 trainable,
-                            );
-                            sp(
-                                &mut segs,
-                                CONTENT_TEXT,
-                                &format!("{role_prefix}/content"),
-                                trainable,
-                            );
-                            dt(&mut segs, s, &format!("{role_prefix}/content"), trainable);
-                            sp(
-                                &mut segs,
-                                END_MESSAGE,
-                                &format!("{role_prefix}/content"),
-                                trainable,
+                                s,
                             );
                         }
                         Value::Object(obj) => {
@@ -307,31 +301,14 @@ pub(crate) fn encode(messages: &[Message], opts: &ChatOptions) -> Result<Vec<Seg
                                         .get("text")
                                         .and_then(Value::as_str)
                                         .unwrap_or_default();
-                                    emit_rtok(
+                                    emit_text_content(
                                         &mut segs,
                                         &mut emitted_role_tag,
                                         role_tok,
                                         header_name.as_deref(),
                                         role_prefix,
                                         trainable,
-                                    );
-                                    sp(
-                                        &mut segs,
-                                        CONTENT_TEXT,
-                                        &format!("{role_prefix}/content"),
-                                        trainable,
-                                    );
-                                    dt(
-                                        &mut segs,
                                         text,
-                                        &format!("{role_prefix}/content"),
-                                        trainable,
-                                    );
-                                    sp(
-                                        &mut segs,
-                                        END_MESSAGE,
-                                        &format!("{role_prefix}/content"),
-                                        trainable,
                                     );
                                 }
                                 Some("image") | Some("input_image") | Some("image_url") => {
@@ -630,6 +607,170 @@ mod tests {
             .find("<|message_tool|>fn_a<|content_text|>res_a<|end_message|>")
             .expect("first tool call result rendered with resolved name");
         assert!(pos_b < pos_a, "consecutive tool results must not be reordered: {rendered}");
+    }
+
+    #[test]
+    fn encode_segments_are_pinned() {
+        // One encode() over every path that emits a text segment, in order.  The
+        // expected segments are the output of the encoder before emit_text_content()
+        // was extracted, with all four Segment fields: allow_special included, so
+        // swapping sp() and dt() inside the helper cannot pass unnoticed.
+        let messages = vec![
+            // 1. system, string content: the sys/role path, trainable false
+            Message::new("system", "be brief"),
+            // 2. user, string content: the string branch with emitted_role_tag false
+            Message::new("user", "hello"),
+            // 3. user, array content: the string-part arm; the text-object arm with
+            //    "text", without it, as input_text and with no "type"; the image arm;
+            //    an empty string part, for which dt emits nothing
+            Message::from_value(&json!({
+                "role": "user",
+                "content": ["plain", {"type": "text", "text": "t1"}, {"type": "text"},
+                            {"type": "input_text", "text": "t2"}, {"text": "t3"},
+                            {"type": "image_url"}, ""]
+            }))
+            .unwrap(),
+            // 4. tool with a name, array content: the header name
+            Message::from_value(&json!({
+                "role": "tool",
+                "name": "fn_a",
+                "content": [{"type": "text", "text": "r"}]
+            }))
+            .unwrap(),
+            // 5. assistant with reasoning, empty string content and tool calls: the
+            //    guard skips the content
+            Message::from_value(&json!({
+                "role": "assistant",
+                "reasoning_content": "why",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": "fn_a", "arguments": {}}}]
+            }))
+            .unwrap(),
+            // 6. assistant with reasoning and non-empty string content: the string
+            //    branch with emitted_role_tag already true (asst/part), trainable true
+            Message::from_value(&json!({
+                "role": "assistant",
+                "reasoning_content": "think",
+                "content": "answer"
+            }))
+            .unwrap(),
+            // 7. assistant with array content: both array arms with trainable true,
+            //    and the asst/role -> asst/part transition
+            Message::from_value(&json!({
+                "role": "assistant",
+                "content": ["a1", {"type": "text", "text": "a2"}]
+            }))
+            .unwrap(),
+            // 8. assistant with a name and string content
+            Message::from_value(&json!({"role": "assistant", "name": "bot", "content": "named"})).unwrap(),
+            // 9. user with empty string content
+            Message::new("user", ""),
+        ];
+        let segs = encode(&messages, &ChatOptions::new()).unwrap();
+        let got: Vec<(&str, bool, bool, &str)> = segs
+            .iter()
+            .map(|s| (s.text.as_str(), s.allow_special, s.trainable, s.tag.as_str()))
+            .collect();
+        let want: Vec<(&str, bool, bool, &str)> = vec![
+            // 1. system: sys/role, then its text content
+            ("<|message_system|>", true, false, "sys/role"),
+            ("<|content_text|>", true, false, "sys/content"),
+            ("be brief", false, false, "sys/content"),
+            ("<|end_message|>", true, false, "sys/content"),
+            // the thinking effort, emitted once before the first non-system message
+            ("<|message_system|>", true, false, "sys/role"),
+            ("<|content_text|>", true, false, "sys/effort"),
+            ("Thinking effort level: 0.9", false, false, "sys/effort"),
+            ("<|end_message|>", true, false, "sys/effort"),
+            // 2. user "hello": user/role, then the text content
+            ("<|message_user|>", true, false, "user/role"),
+            ("<|content_text|>", true, false, "user/content"),
+            ("hello", false, false, "user/content"),
+            ("<|end_message|>", true, false, "user/content"),
+            // 3. user array: the string part (user/role), then every later part (user/part)
+            ("<|message_user|>", true, false, "user/role"),
+            ("<|content_text|>", true, false, "user/content"),
+            ("plain", false, false, "user/content"),
+            ("<|end_message|>", true, false, "user/content"),
+            //    {"type":"text","text":"t1"}
+            ("<|message_user|>", true, false, "user/part"),
+            ("<|content_text|>", true, false, "user/content"),
+            ("t1", false, false, "user/content"),
+            ("<|end_message|>", true, false, "user/content"),
+            //    {"type":"text"} with no "text": dt emits nothing
+            ("<|message_user|>", true, false, "user/part"),
+            ("<|content_text|>", true, false, "user/content"),
+            ("<|end_message|>", true, false, "user/content"),
+            //    {"type":"input_text","text":"t2"}
+            ("<|message_user|>", true, false, "user/part"),
+            ("<|content_text|>", true, false, "user/content"),
+            ("t2", false, false, "user/content"),
+            ("<|end_message|>", true, false, "user/content"),
+            //    {"text":"t3"} with no "type"
+            ("<|message_user|>", true, false, "user/part"),
+            ("<|content_text|>", true, false, "user/content"),
+            ("t3", false, false, "user/content"),
+            ("<|end_message|>", true, false, "user/content"),
+            //    {"type":"image_url"}: the image arm, never trainable
+            ("<|message_user|>", true, false, "user/part"),
+            ("<|content_image|>", true, false, "user/image"),
+            ("<|unused_200054|>", true, false, "user/image"),
+            ("<|end_message|>", true, false, "user/image"),
+            //    "": an empty string part, for which dt emits nothing
+            ("<|message_user|>", true, false, "user/part"),
+            ("<|content_text|>", true, false, "user/content"),
+            ("<|end_message|>", true, false, "user/content"),
+            // 4. tool: the header name, then the text content
+            ("<|message_tool|>", true, false, "tool/role"),
+            ("fn_a", false, false, "tool/name"),
+            ("<|content_text|>", true, false, "tool/content"),
+            ("r", false, false, "tool/content"),
+            ("<|end_message|>", true, false, "tool/content"),
+            // 5. assistant with reasoning, empty content and a tool call: no content
+            ("<|message_model|>", true, true, "asst/role"),
+            ("<|content_thinking|>", true, true, "asst/think"),
+            ("why", false, true, "asst/think"),
+            ("<|end_message|>", true, true, "asst/think"),
+            ("<|message_model|>", true, true, "asst/part"),
+            ("fn_a", false, true, "asst/name"),
+            ("<|content_invoke_tool_json|>", true, true, "tc/open"),
+            ("{\"name\":\"fn_a\",\"args\":{}}", false, true, "tc/body"),
+            ("<|end_message|>", true, true, "tc/close"),
+            ("<|content_model_end_sampling|>", true, true, "asst/end"),
+            // 6. assistant with reasoning and "answer": asst/part, trainable
+            ("<|message_model|>", true, true, "asst/role"),
+            ("<|content_thinking|>", true, true, "asst/think"),
+            ("think", false, true, "asst/think"),
+            ("<|end_message|>", true, true, "asst/think"),
+            ("<|message_model|>", true, true, "asst/part"),
+            ("<|content_text|>", true, true, "asst/content"),
+            ("answer", false, true, "asst/content"),
+            ("<|end_message|>", true, true, "asst/content"),
+            ("<|content_model_end_sampling|>", true, true, "asst/end"),
+            // 7. assistant array: both array arms, trainable, asst/role then asst/part
+            ("<|message_model|>", true, true, "asst/role"),
+            ("<|content_text|>", true, true, "asst/content"),
+            ("a1", false, true, "asst/content"),
+            ("<|end_message|>", true, true, "asst/content"),
+            ("<|message_model|>", true, true, "asst/part"),
+            ("<|content_text|>", true, true, "asst/content"),
+            ("a2", false, true, "asst/content"),
+            ("<|end_message|>", true, true, "asst/content"),
+            ("<|content_model_end_sampling|>", true, true, "asst/end"),
+            // 8. assistant with a name
+            ("<|message_model|>", true, true, "asst/role"),
+            ("bot", false, true, "asst/name"),
+            ("<|content_text|>", true, true, "asst/content"),
+            ("named", false, true, "asst/content"),
+            ("<|end_message|>", true, true, "asst/content"),
+            ("<|content_model_end_sampling|>", true, true, "asst/end"),
+            // 9. user "": the empty content still frames the message
+            ("<|message_user|>", true, false, "user/role"),
+            ("<|content_text|>", true, false, "user/content"),
+            ("<|end_message|>", true, false, "user/content"),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]

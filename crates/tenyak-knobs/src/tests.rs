@@ -259,7 +259,7 @@ fn collector_refuses_a_missing_root() {
 #[test]
 fn every_binary_scans() {
     // One banner per process: every check and bench binary, the model tools
-    // and the server call scan(); the two pure helpers do not.
+    // and the server call scan(); the pure helper does not.
     let mut bins: Vec<PathBuf> = Vec::new();
     for crate_dir in std::fs::read_dir(root().join("crates")).unwrap() {
         let dir = crate_dir.unwrap().path().join("src/bin");
@@ -273,8 +273,8 @@ fn every_binary_scans() {
         }
     }
     bins.sort();
-    assert!(bins.len() >= 60, "only {} binaries found", bins.len());
-    let exempt = ["memhog.rs", "mktinytok.rs"];
+    assert!(bins.len() >= 58, "only {} binaries found", bins.len());
+    let exempt = ["mktinytok.rs"];
     let mut missing_bins = Vec::new();
     for b in &bins {
         let name = b.file_name().unwrap().to_string_lossy().to_string();

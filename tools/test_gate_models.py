@@ -450,9 +450,10 @@ class GateModelsTest(unittest.TestCase):
         g.dir = "<run>"
         # #71 (c1846ce) added the two `hccheck small-coded` rows to `tiny_items` and one
         # `hccheck small-coded quick` row to each sanitizer list; #92 added the knob registry's
-        # own Python tests to `unit_items`
+        # own Python tests to `unit_items`; #126 gated ltcheck, moedcheck, qsatccheck, skinnyfp8
+        # and ngramcheck
         self.assertEqual([len(g.unit_items()), len(g.tiny_items()), len(g.gpu_test_items()), len(g.cpu_items())],
-                         [9, 42, 3, 6])
+                         [9, 47, 3, 6])
         self.assertEqual((len(mod.SANITIZE_MEMCHECK), len(mod.SANITIZE_RACECHECK)), (22, 12))
         self.assertEqual(len(mod.MULTI_KEYS), 22)
 

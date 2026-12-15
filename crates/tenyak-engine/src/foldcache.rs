@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use tenyak_cuda::{memcpy_async, Stream, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
 use tenyak_model::ModelStore;
 
-use crate::prefixdisk::Sha256;
+use crate::util::Sha256;
 
 const MAGIC: &[u8; 8] = b"TYFOLD02";
 /// Bump when `k_dspark_fold_fp64`'s arithmetic changes (the kernel in
