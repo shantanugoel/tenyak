@@ -33,7 +33,8 @@ Stages
            cache), qsaselcheck (the QSA indexer's three selects, legacy / multi-block /
            tile-max, byte-identical to a host transcription of the legacy kernel's tie rule,
            and its decode scorer bit-identical to the legacy scorer, 5 negative controls), inkattncheck (Inkling's attn_res / cross-pass / message-gate-prep
-           kernels bit-identical to their reference kernels, 4 negative controls), inkmoedcheck (Inkling's decode expert
+           kernels bit-identical to their reference kernels, and the fused decode message-gate chain bit-identical to the
+           four-launch chain it replaces, 7 negative controls), inkmoedcheck (Inkling's decode expert
            kernels k_moed_*: all four against f32 and float64 models, row invariance, negative controls) and schedcheck / prefixcheck / forkcheck / kvpoolcheck under
            TENYAK_KV_DTYPE fp8 and nvfp4, the tiny-Inkling GPU tests (cargo test --test
            gpu_inkling2, engine and cuda: DSpark vs its oracle, decode wraparound, fp8 KV,
@@ -1596,7 +1597,9 @@ class Gate:
         # the QSA indexer's selects against the host transcription of the legacy tie rule
         check("qsaselcheck", [f"{T}/qsaselcheck"], r"qsaselcheck: PASS", detail_re=r"^(\d+ negative controls caught)")
         # Inkling's loop-state kernels (k_attn_res, k_cross_pass_msgs_layer, k_msg_gate_prep) against their
-        # untouched reference kernels, bit for bit, plus a changed-tree control per kernel (#66)
+        # untouched reference kernels, bit for bit, plus a changed-tree control per kernel (#66), and the
+        # fused decode message-gate chain against the four-launch chain it replaces, with its own two
+        # changed-order controls (#70)
         check("inkattncheck", [f"{T}/inkattncheck"], r"inkattncheck: PASS",
               detail_re=r"^(\d+ negative controls caught)")
         # Inkling's decode expert kernels (k_moed_*, default for T <= 16 rows): all four against a

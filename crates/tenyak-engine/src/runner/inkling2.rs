@@ -137,6 +137,18 @@ pub(crate) struct LayerControllers {
     pub mlp: ControllerWeights,
 }
 
+/// One loop-layer message gate as `Inkling2Runner::run_msg_gates` takes it: the two f32 inputs
+/// (`u` and one cross-pass message), its controller weights, the norm applied to the gate output
+/// and where that BF16 output goes.
+#[derive(Clone, Copy)]
+pub(crate) struct MsgGate<'a> {
+    pub h: *const f32,
+    pub m: *const f32,
+    pub ctrl: &'a ControllerWeights,
+    pub norm_w: *const c_void,
+    pub out: *mut c_void,
+}
+
 pub(crate) enum LayerSconvAndNorm {
     Local {
         k_sconv: TensorId,
@@ -2687,7 +2699,21 @@ impl Inkling2Runner {
         Ok(false)
     }
 
-    fn run_msg_gate(
+    /// One message gate for [`Self::run_msg_gates`]: the two inputs, its controller weights, the
+    /// norm applied to the gate output, and where that output goes.
+    fn msg_gate<'a>(
+        h: *const f32,
+        m: *const f32,
+        ctrl: &'a ControllerWeights,
+        norm_w: *const c_void,
+        out: *mut c_void,
+    ) -> MsgGate<'a> {
+        MsgGate { h, m, ctrl, norm_w, out }
+    }
+
+    /// One message gate, four launches: prep, the down GEMV, the up tiles and the norm epilogue.
+    /// Kept byte-for-byte as the oracle every other shape still runs.
+    fn run_msg_gate_ref(
         &self,
         rt: &Runtime,
         h_f32: *const f32,
@@ -2735,6 +2761,85 @@ impl Inkling2Runner {
             eps,
         )
         .map_err(|e| format!("msg_gate_up_apply: {e}"))?;
+        Ok(())
+    }
+
+    /// The message gates of one visit step, in the order they must run: the fused two-launch chain
+    /// when it covers this exact group (one row, Inkling's shape, the Batched loop kernel), else
+    /// [`Self::run_msg_gate_ref`] per gate.  The choice depends only on shape and process-constant
+    /// knobs, so it is fixed for a captured graph.  A refusal or a launch error from the fused
+    /// path is returned, never retried on the old path.
+    fn run_msg_gates(&self, rt: &Runtime, gates: &[MsgGate<'_>], t: usize) -> Result<(), String> {
+        let h = self.cfg.hidden_size;
+        let gate_rank = self.cfg.loop_config.gate_rank;
+        let eps = self.cfg.rms_norm_eps;
+        let s = &rt.stream;
+        debug_assert!(gates.len() == 1 || gates.len() == 3);
+
+        let null = inkling2::MsgGatePtrs {
+            h: std::ptr::null(),
+            m: std::ptr::null(),
+            down_w: std::ptr::null(),
+            forget_w: std::ptr::null(),
+            gain_w: std::ptr::null(),
+            norm_w: std::ptr::null(),
+            out: std::ptr::null_mut(),
+        };
+        let mut ptrs = [null; 3];
+        for (i, g) in gates.iter().enumerate() {
+            ptrs[i] = inkling2::MsgGatePtrs {
+                h: g.h,
+                m: g.m,
+                down_w: rt.store.device_ptr(g.ctrl.down_weight)? as *const c_void,
+                forget_w: rt.store.device_ptr(g.ctrl.forget_weight)? as *const c_void,
+                gain_w: rt.store.device_ptr(g.ctrl.gain_weight)? as *const c_void,
+                norm_w: g.norm_w,
+                out: g.out,
+            };
+        }
+        let ptrs = &ptrs[..gates.len()];
+
+        // The fused chain's scratch is the gate workspace itself: `low` is the BF16 down output of
+        // the group and `tmp` holds the tile values, the tile sums and one ticket per gate
+        // (G * (h + 19) floats).  With max_tokens == 1 the workspace is sized for one gate, so a
+        // group of three declines here and runs the old chain; production engines (max_tokens >=
+        // 16) fuse all 96 gates.
+        let low = self.ws.msg_cat_bf16.as_ptr();
+        let low_bytes = self.ws.msg_cat_bf16.bytes();
+        let tmp = self.ws.msg_tmp_f32.as_ptr() as *mut f32;
+        let tmp_floats = self.ws.msg_tmp_f32.bytes() / 4;
+        if inkling2::loop_kernel_from_env() == inkling2::LoopKernel::Batched
+            && inkling2::msg_gate_decode_ok(
+                ptrs,
+                t,
+                h,
+                gate_rank,
+                eps,
+                low as *const c_void,
+                low_bytes,
+                tmp as *const f32,
+                tmp_floats,
+            )
+        {
+            inkling2::msg_gate_decode(
+                inkling2::MsgGateDecode::Fused,
+                s,
+                ptrs,
+                t,
+                h,
+                gate_rank,
+                eps,
+                low,
+                low_bytes,
+                tmp,
+                tmp_floats,
+            )
+            .map_err(|e| format!("msg_gate_decode: {e}"))?;
+            return Ok(());
+        }
+        for g in gates {
+            self.run_msg_gate_ref(rt, g.h, g.m, g.ctrl, g.norm_w, g.out, t)?;
+        }
         Ok(())
     }
 
@@ -2843,9 +2948,15 @@ impl Inkling2Runner {
                         )
                         .map_err(|e| format!("v{v} attn_res: {e}"))?;
                         let u_ptr = self.ws.u_qkv_f32.as_ptr() as *const f32;
-                        self.run_msg_gate(rt, u_ptr, msg_ptr(0), &ctrl.attn, norm_w, x_q_ptr, t)?;
-                        self.run_msg_gate(rt, u_ptr, msg_ptr(1), &ctrl.k, norm_w, x_k_ptr, t)?;
-                        self.run_msg_gate(rt, u_ptr, msg_ptr(2), &ctrl.v, norm_w, x_v_ptr, t)?;
+                        self.run_msg_gates(
+                            rt,
+                            &[
+                                Self::msg_gate(u_ptr, msg_ptr(0), &ctrl.attn, norm_w, x_q_ptr),
+                                Self::msg_gate(u_ptr, msg_ptr(1), &ctrl.k, norm_w, x_k_ptr),
+                                Self::msg_gate(u_ptr, msg_ptr(2), &ctrl.v, norm_w, x_v_ptr),
+                            ],
+                            t,
+                        )?;
                         (x_k_ptr as *const c_void, x_v_ptr as *const c_void)
                     } else {
                         inkling2::attn_res(
@@ -2908,9 +3019,15 @@ impl Inkling2Runner {
                         let u_q = self.ws.u_qkv_f32.as_ptr() as *const f32;
                         let u_k = unsafe { u_q.add(t * h) };
                         let u_v = unsafe { u_q.add(2 * t * h) };
-                        self.run_msg_gate(rt, u_q, msg_ptr(0), &ctrl.attn, qn, x_q_ptr, t)?;
-                        self.run_msg_gate(rt, u_k, msg_ptr(1), &ctrl.k, kn, x_k_ptr, t)?;
-                        self.run_msg_gate(rt, u_v, msg_ptr(2), &ctrl.v, vn, x_v_ptr, t)?;
+                        self.run_msg_gates(
+                            rt,
+                            &[
+                                Self::msg_gate(u_q, msg_ptr(0), &ctrl.attn, qn, x_q_ptr),
+                                Self::msg_gate(u_k, msg_ptr(1), &ctrl.k, kn, x_k_ptr),
+                                Self::msg_gate(u_v, msg_ptr(2), &ctrl.v, vn, x_v_ptr),
+                            ],
+                            t,
+                        )?;
                     } else {
                         let qkv_norm = self.w.qkv_norms_packed[*qkv_input_norm].as_ptr();
                         inkling2::attn_res(
@@ -3440,13 +3557,15 @@ impl Inkling2Runner {
                 eps,
             )
             .map_err(|e| format!("v{v} mlp attn_res: {e}"))?;
-            self.run_msg_gate(
+            self.run_msg_gates(
                 rt,
-                self.ws.u_mlp_f32.as_ptr() as *const f32,
-                msg_ptr(3),
-                &ctrl.mlp,
-                mlp_norm_w,
-                self.ws.x_mlp.as_ptr(),
+                &[Self::msg_gate(
+                    self.ws.u_mlp_f32.as_ptr() as *const f32,
+                    msg_ptr(3),
+                    &ctrl.mlp,
+                    mlp_norm_w,
+                    self.ws.x_mlp.as_ptr(),
+                )],
                 t,
             )?;
         } else {
