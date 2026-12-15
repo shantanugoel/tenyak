@@ -562,7 +562,7 @@ def required_paths(catalog):
     if mx:
         out += list(mx["agents"]) + [mx["long"]]
         if any(m["prompt_source"] == "json" for m in catalog["models"].values()):  # re-tokenized from the .json
-            out += [p.removesuffix(".ids") + ".json" for p in mx["agents"]]
+            out += [p.removesuffix(".ids") + ".json" for p in mx["agents"] if p.endswith(".ids")]
     out += list(catalog["fixtures"].values())
     for t in catalog["tiny"].values():
         out += list(t["paths"].values()) + list(t["goldens"].values())

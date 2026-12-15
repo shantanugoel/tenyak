@@ -128,12 +128,39 @@ pub fn compare(a: &[u32], b: &[u32]) -> Verdict {
 /// window, i.e. it must still be emitting after the long request was submitted
 /// and before the long prompt's first token.  An agent whose turn ends before
 /// that first token still overlaps (its intervals up to its last one intersect
-/// the window); whether it *outlives* the long prompt is reported as a note,
-/// because a turn that ends at the model's EOS cannot be lengthened by
-/// `--decode` (Inkling's agent turns end at ~512 tokens, well inside a 64k
-/// prefill).
+/// the window).
 pub fn overlapped(events: &[(Instant, usize)], t_submit_long: Instant, t_long_first: Instant) -> bool {
     events.windows(2).any(|w| w[1].0 > t_submit_long && w[0].0 < t_long_first)
+}
+
+/// How an agent's turn ended relative to the long prompt's first token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// Still emitting after it: the agent outlives the long prompt's prefill.
+    Live,
+    /// Stopped before it at the `--decode` cap: a hard failure, `--decode` is too small.
+    HitDecode(usize),
+    /// Stopped before it at the model's EOS: a note, no `--decode` can lengthen it
+    /// (Inkling answers these turns in 512 / 48 / 43 tokens, well inside a 64k prefill).
+    HitEos(usize),
+}
+
+/// What an agent that emitted `tokens` tokens, whose last emission was `last`,
+/// did relative to the long prompt's first token.
+pub fn turn_end(last: Option<Instant>, tokens: usize, decode: usize, t_long_first: Instant) -> TurnEnd {
+    match last {
+        Some(l) if l > t_long_first => TurnEnd::Live,
+        _ if tokens >= decode => TurnEnd::HitDecode(tokens),
+        _ => TurnEnd::HitEos(tokens),
+    }
+}
+
+/// Whether an agent's next turn may be submitted now: `ready` is when its
+/// previous turn finished (or the replay started), and `None` while a turn is
+/// still in flight -- a closed loop never releases a second turn before the
+/// first one has finished.
+pub fn turn_due(ready: Option<Instant>, delay_s: f64, now: Instant) -> bool {
+    ready.is_some_and(|d| now >= d + Duration::from_secs_f64(delay_s))
 }
 
 /// `len` tokens made by cycling `src` at token level; an empty source is refused.
@@ -331,7 +358,12 @@ impl Pass {
         let done = sched.take_finished();
         let tokens = streams
             .iter()
-            .map(|s| done.iter().find(|(id, _)| *id == s.id).map(|(_, v)| v.clone()).unwrap_or_default())
+            .map(|s| {
+                done.iter()
+                    .find(|(id, _)| *id == s.id)
+                    .map(|(_, v)| v.clone())
+                    .expect("a finished request is missing from take_finished")
+            })
             .collect();
         Pass { streams, tokens }
     }
@@ -528,8 +560,8 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs, run: Option<Run>) -> i32 {
     let alone_secs = t0.elapsed().as_secs_f64();
     let gd = sched.engine().graph_stats().since(&g0);
     println!(
-        "  agents alone: {} tokens each in {alone_secs:.1} s; graphs: {gd}",
-        alone.tokens.first().map_or(0, |t| t.len())
+        "  agents alone: {} tokens in {alone_secs:.1} s; graphs: {gd}",
+        alone.tokens.iter().map(|t| t.len().to_string()).collect::<Vec<_>>().join("/")
     );
     if let Some(b) = sched.engine().kv_budget() {
         println!("  pooled KV: budget {:.2} GiB", b as f64 / (1u64 << 30) as f64);
@@ -602,14 +634,20 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs, run: Option<Run>) -> i32 {
                             "mixed: agent {i} ({}) never overlapped the long prompt: raise --decode",
                             s.name
                         ));
-                    } else if s.last().is_some_and(|l| l <= tf) {
-                        let total = s.tokens.len();
-                        notes.push(format!(
-                            "note: agent {i} ({}) finished before the long prompt's first token \
-                             ({} of {total} tokens left)",
-                            s.name,
-                            total - s.tokens_by(tf)
-                        ));
+                    } else {
+                        match turn_end(s.last(), s.tokens.len(), a.decode, tf) {
+                            TurnEnd::Live => {}
+                            TurnEnd::HitDecode(n) => fails.push(format!(
+                                "mixed: agent {i} ({}) hit --decode ({n}) before the long prompt's \
+                                 first token: raise --decode",
+                                s.name
+                            )),
+                            TurnEnd::HitEos(n) => notes.push(format!(
+                                "note: agent {i} ({}) hit EOS at {n} tokens before the long prompt's \
+                                 first token",
+                                s.name
+                            )),
+                        }
                     }
                 }
                 _ => fails.push(
@@ -719,6 +757,8 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs, run: Option<Run>) -> i32 {
         num(queues.iter().cloned().reduce(f64::max)),
         pct3(&queues)
     );
+    // the pooled long TTFT is the median over the timed passes: with `passes = 2` that is
+    // the lower of the two, and the baseline is recorded the same way
     println!(
         "mixed long: ttft {} ms ({}); tpot {} ms; {} tok/s",
         num(percentile(&long_ttfts, 0.5)),
@@ -728,10 +768,8 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs, run: Option<Run>) -> i32 {
     );
     print_min_avail("mixed", min_avail);
 
-    finish_run(
-        run,
-        &sched,
-        serde_json::json!({
+    // a failed run never reaches `Run::finish` (#93): an older file at PATH survives it
+    let json = serde_json::json!({
             "mixed": {
                 "agents": n,
                 "decode": a.decode,
@@ -748,10 +786,9 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs, run: Option<Run>) -> i32 {
                 "long_ttft_ms": opt_num(percentile(&long_ttfts, 0.5)),
                 "queue_max_ms": opt_num(queues.iter().cloned().reduce(f64::max)),
                 "min_avail_gib": min_avail.map_or(serde_json::Value::Null, |(b, _)| provenance::num(memguard_gib(b))),
-                "verdict": if fails.is_empty() { "identical" } else { "failed" },
+                "verdict": "identical",
             }
-        }),
-    );
+        });
 
     if fails.is_empty() {
         let mut seen = Vec::new();
@@ -765,6 +802,7 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs, run: Option<Run>) -> i32 {
             "mixed: agents identical to the agents-only run ({n} streams, {} tokens)",
             alone.tokens.iter().map(|t| t.len().to_string()).collect::<Vec<_>>().join("/")
         );
+        finish_run(run, &sched, json);
         return 0;
     }
     for f in &fails {
@@ -798,22 +836,23 @@ fn replay(sched: &mut Scheduler, turns: &[Turn], jobs: &[Job]) -> Vec<(usize, St
         per_agent[t.agent].push(i);
     }
     let mut pos = vec![0usize; n_agents];
-    let mut due = vec![t_start; n_agents];
+    // `None` while the agent's turn is in flight: a closed loop never releases the next
+    // turn before the previous one finished
+    let mut ready: Vec<Option<Instant>> = vec![Some(t_start); n_agents];
     let mut streams: Vec<(usize, Stream)> = Vec::new();
     let mut active: Vec<(usize, usize)> = Vec::new(); // (turn, index into `streams`)
     loop {
         let now = Instant::now();
         for a in 0..n_agents {
-            while pos[a] < per_agent[a].len() {
-                let ti = per_agent[a][pos[a]];
-                if now < due[a] + Duration::from_secs_f64(turns[ti].delay_s) {
-                    break;
-                }
-                let id = sched.submit(jobs[ti].tokens.clone(), jobs[ti].max_new);
-                streams.push((ti, Stream::new(&jobs[ti].name, id, Instant::now())));
-                active.push((ti, streams.len() - 1));
-                pos[a] += 1;
+            if pos[a] >= per_agent[a].len() || !turn_due(ready[a], turns[per_agent[a][pos[a]]].delay_s, now) {
+                continue;
             }
+            let ti = per_agent[a][pos[a]];
+            let id = sched.submit(jobs[ti].tokens.clone(), jobs[ti].max_new);
+            streams.push((ti, Stream::new(&jobs[ti].name, id, Instant::now())));
+            active.push((ti, streams.len() - 1));
+            pos[a] += 1;
+            ready[a] = None;
         }
         let all_submitted = (0..n_agents).all(|a| pos[a] >= per_agent[a].len());
         if sched.is_idle() {
@@ -823,7 +862,7 @@ fn replay(sched: &mut Scheduler, turns: &[Turn], jobs: &[Job]) -> Vec<(usize, St
             // nothing running: wait for the next arrival instead of spinning
             let next_due = (0..n_agents)
                 .filter(|&a| pos[a] < per_agent[a].len())
-                .map(|a| due[a] + Duration::from_secs_f64(turns[per_agent[a][pos[a]]].delay_s))
+                .filter_map(|a| ready[a].map(|d| d + Duration::from_secs_f64(turns[per_agent[a][pos[a]]].delay_s)))
                 .min();
             let wait = next_due
                 .map(|d| d.saturating_duration_since(Instant::now()))
@@ -841,7 +880,7 @@ fn replay(sched: &mut Scheduler, turns: &[Turn], jobs: &[Job]) -> Vec<(usize, St
         // a finished turn starts its agent's closed-loop clock
         for &(ti, si) in &active {
             if r.finished.contains(&streams[si].1.id) {
-                due[turns[ti].agent] = now;
+                ready[turns[ti].agent] = Some(now);
             }
         }
         active.retain(|&(_, si)| !r.finished.contains(&streams[si].1.id));
@@ -991,9 +1030,16 @@ fn refuse(what: &str) -> ! {
 /// capture.
 pub fn main(dir: &Path, args: &[String], run: Option<Run>) -> i32 {
     let mixed = args.iter().any(|a| a == "--mixed");
+    let trace_mode = args.iter().any(|a| a == "--trace");
     let trace = opt(args, "--trace");
-    if mixed && trace.is_some() {
+    if mixed && trace_mode {
         refuse("--mixed and --trace are exclusive");
+    }
+    if trace_mode && trace.is_none() {
+        refuse("--trace needs a trace file");
+    }
+    if parse_arg(args, "--prefill-chunk", 1024usize) == 0 {
+        refuse("--prefill-chunk must be at least 1");
     }
     for bad in ["--synth", "--save", "--cmp", "--len"] {
         if args.iter().any(|a| a == bad) {
@@ -1149,6 +1195,38 @@ mod tests {
         let (a, mut b) = (vec![1u32, 2, 3, 4, 5], vec![1u32, 2, 3, 4, 5]);
         b[4] = 6;
         assert_eq!(compare(&a, &b), Verdict::Differs { at: 4, of: 5, a: 5, b: 6 });
+    }
+
+    #[test]
+    fn a_closed_loop_never_releases_a_turn_while_one_is_in_flight() {
+        let t0 = Instant::now();
+        // the agent's first turn: due `delay_s` after the replay started
+        assert!(!turn_due(Some(t0), 0.5, at(t0, 400)));
+        assert!(turn_due(Some(t0), 0.5, at(t0, 500)));
+        // its second turn: the previous one finished at 10 s, so the next is due at 10.5 s
+        let done = at(t0, 10_000);
+        assert!(!turn_due(Some(done), 0.5, at(t0, 10_400)));
+        assert!(turn_due(Some(done), 0.5, at(t0, 10_500)));
+        // while a turn is in flight the agent is not ready, whatever the clock says: this is
+        // what the old replay got wrong (it kept the start instant, so every later turn of an
+        // agent was released while its first turn was still running)
+        assert!(!turn_due(None, 0.0, at(t0, 10_000)));
+        assert!(!turn_due(None, 0.0, t0));
+    }
+
+    #[test]
+    fn a_turn_that_stops_before_the_long_prompt_is_capped_or_eos() {
+        let t0 = Instant::now();
+        let tf = at(t0, 500);
+        // still emitting after the long prompt's first token: the agent outlives the prefill
+        assert_eq!(turn_end(Some(at(t0, 600)), 896, 896, tf), TurnEnd::Live);
+        // stopped before it at the --decode cap: a hard failure, --decode is too small
+        assert_eq!(turn_end(Some(at(t0, 400)), 24, 24, tf), TurnEnd::HitDecode(24));
+        assert_eq!(turn_end(Some(at(t0, 400)), 896, 896, tf), TurnEnd::HitDecode(896));
+        // stopped before it at the model's EOS: a note, no --decode can lengthen the turn
+        assert_eq!(turn_end(Some(at(t0, 400)), 48, 896, tf), TurnEnd::HitEos(48));
+        // no emission at all is not a live turn either
+        assert_eq!(turn_end(None, 0, 896, tf), TurnEnd::HitEos(0));
     }
 
     #[test]

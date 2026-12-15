@@ -29,6 +29,9 @@ same `ctxbench --chunk 16384` method, #91), recorded by `tools/gate perf --merge
 `20261213-183939` on `ca7f4a9`.
 Not re-measured since #60/#66: Inkling 128k decode, Inkling's short-prompt 1- and 4-stream rows,
 and the TTFT rows.
+The mixed-load row is #105's, recorded by `tools/gate perf --merge-baseline` on this branch
+(`mixed_itl_p99_ms` and `mixed_ttft_long_ms`, 2 pooled timed passes); see
+[Mixed-load latency](#mixed-load-latency-105) for the method.
 
 The decode, prefill, boot and TTFT rows were measured at the earlier preset contexts (4 slots at FP8 512k,
 BF16 128k, Inkling 384k), not at the maxima in the first rows; they were not re-measured.
@@ -150,6 +153,7 @@ The geomean is carried by the short turns, where a control token is a large
 share of the output; on the 400–1000-token turns the slice is worth under 1%.
 
 ### Prompt lookup (#61)
+
 DFlash2, `--decode 1024`, passes 2–3, `TENYAK_LOOKUP_MIN=6 TENYAK_LOOKUP_K=15` (and the default
 `TENYAK_LOOKUP_SKIP_DRAFT=0`), alternated with lookup off, 2 rounds, weight holder, tokens identical to plain.
 The control rows were measured with `TENYAK_LOOKUP_SKIP_DRAFT=1` (they hardly ever propose a lookup draft, so
@@ -185,10 +189,10 @@ raw text (DEVELOPING): these are the prompts.
 
 `multibench --mixed` measures what a decoding agent feels while someone pastes a
 large uncached prompt. Three agents decode agent-style turns
-(`bench/prompts/agent-edit.ids`, `agent-edit-rs.ids`, `agent-diff.ids`); once
-every agent has emitted 16 tokens a fourth request arrives with a 64k-token
-prompt, cycled at token level from `refdata/prompts/essay.txt`, and decodes 32
-tokens. Everything goes through the scheduler exactly as `tenyak-serve` drives
+(`bench/prompts/agent-edit-rs.ids`, `agent-write.ids`, `agent-fresh.ids`, 896
+tokens each); once every agent has emitted 16 tokens a fourth request arrives
+with a 64k-token prompt, cycled at token level from `refdata/prompts/essay.txt`,
+and decodes 32 tokens. Everything goes through the scheduler exactly as `tenyak-serve` drives
 it: 4 slots, row budget 16384, prefill chunk 1024, the drafter `--drafter auto`
 would pick for the checkpoint (DFlash2 on Qwen4, DSpark on Inkling), and no
 prefix cache, so the long prompt is uncached. The workload is declared once in
@@ -206,14 +210,16 @@ then `--repeat` **timed mixed passes**, each bracketed by `BenchState::read` /
 tools/gpu --exclusive ./target/release/multibench M --mixed \
   --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids \
   --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 \
-  --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 1
+  --decode 896 --budget 16384 --prefill-chunk 1024 --repeat 2
 tools/gpu --exclusive ./target/release/multibench M --trace bench/prompts/agent/trace-4agent.tsv   # 4 agents, wall-clock arrivals
 ```
 
 `--json PATH` (#93) records the run's provenance and the same numbers as
 `metrics.mixed` (overlap / alone / whole ITL percentiles, the agents' TTFT, the
 long prompt's TTFT, the maximum queue time, the minimum `MemAvailable` and the
-verdict); stdout is unchanged and the gate reads the text.
+verdict); `--trace` writes `metrics.trace` (the pooled TTFT / ITL / queue
+percentiles) instead.  The schema lives in `tenyak_engine::provenance`; stdout is
+unchanged and the gate reads the text.
 
 ### What the numbers mean
 
@@ -248,11 +254,11 @@ spread is `(max − min) / median`; `S(m)` is the largest over the presets and t
 gated metrics. The rule is the smallest `m` with `S(m) ≤ 5%`, and the tolerance
 is `max(3.0, round_up_0.5(2 × spread at that m))`.
 
-Measured (`tmp/plan75/105/impl-notes.md` has the full table): `S(1) = 5.81%`
-(Qwen4 BF16's overlap p99), `S(2) = 2.65%`, `S(3) = 2.13%` — so `passes = 2`.
-At `m = 2` the overlap mean's worst preset spread is 0.67% against p95's 1.63%,
-so the **mean** is the second gated key. Overlap p50 is not gated: its spread
-stays at 8.0% even with three passes pooled, because it sits on the 50/50 cliff.
+Measured: `S(1) = 5.81%` (Qwen4 BF16's overlap p99), `S(2) = 2.65%`,
+`S(3) = 2.13%` — so `passes = 2`. At `m = 2` the overlap mean's worst preset
+spread is 0.67% against p95's 1.63%, so the **mean** is the second gated key.
+Overlap p50 is not gated: its spread stays at 8.04% at `m = 2` and 7.65% at
+`m = 3`, because it sits on the 50/50 cliff.
 
 First numbers (the 3-pass pool, median of the 4 runs; ms unless noted):
 
@@ -267,6 +273,25 @@ decode steps (~85–125 ms) and half carry a 1024-row prefill chunk (~400–600 
 Inkling's agent turns are short (512 / 48 / 43 tokens), so all three finish
 before the long prompt's first token; the row reports a `note:` for that and the
 overlap window still covers every interval they emit during the prefill.
+
+### Reading the report's `## mixed load` table
+
+- **overlap** is the agents' inter-token latency while the long prompt is
+  prefilled; **alone** is the same agents with no long prompt. The gap between
+  the two columns is the prefill stall, and the gated keys are overlap p99 and
+  overlap mean.
+- **n** is the number of overlap intervals pooled over the `--repeat` timed
+  passes (3 agents x intervals), so a preset whose turns are short has a small
+  `n`.
+- **long TTFT** is what the person who pasted waits, the median over the timed
+  passes; **agent TTFT** is the agents' shared prefill, p50 / p95 / p99.
+- **max queue** is ~0 ms here (4 slots, dense KV, no contention) and rises only
+  when a request waits for a slot; **min MemAvailable** is the 100 ms host
+  minimum over the timed passes.
+- On Inkling the three turns end at EOS after 512 / 48 / 43 tokens, so they all
+  stop before the long prompt's first token (the run prints a `note:` per
+  agent): agent 0 covers most of the 64k prefill, the other two only its first
+  chunks.
 
 ### Hard checks
 

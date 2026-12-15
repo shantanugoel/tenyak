@@ -28,8 +28,8 @@
 //! Two latency modes branch to `tenyak_engine::mixload` before anything else:
 //!
 //! ```text
-//! ./target/release/multibench M --mixed --prompts bench/prompts/agent-edit.ids,bench/prompts/agent-edit-rs.ids,bench/prompts/agent-diff.ids \
-//!     --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 512 --repeat 1
+//! ./target/release/multibench M --mixed --prompts bench/prompts/agent-edit-rs.ids,bench/prompts/agent-write.ids,bench/prompts/agent-fresh.ids \
+//!     --long refdata/prompts/essay.txt --long-len 65536 --long-after 16 --long-decode 32 --decode 896 --repeat 1
 //! ./target/release/multibench M --trace bench/prompts/agent/trace-4agent.tsv
 //! ```
 //!
@@ -224,6 +224,10 @@ fn main() {
     let trace_arg = arg(&args, "--trace");
     for f in [long_arg.as_deref(), trace_arg.as_deref()].into_iter().flatten() {
         others.push(PathArg::File(f));
+    }
+    // `--mixed` without `--long` reads the default source (mixload.rs)
+    if args.iter().any(|a| a == "--mixed") && long_arg.is_none() {
+        others.push(PathArg::File("refdata/prompts/essay.txt"));
     }
     let run = match provenance::parse_json_arg(&args, &others) {
         Ok(Some(path)) => Some(Run::start("multibench", path)),

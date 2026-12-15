@@ -87,6 +87,16 @@
 //!   `{kind: "pooled", used_peak_gib, budget_gib, state_gib, total_peak_gib, live_peak,
 //!   grows, map_ms, releases, preemptions, evictions, unfit}`) and `matches_pass1` (null on
 //!   pass 1).
+//! * `multibench --mixed` (#105): `mixed {agents, decode, long_len, long_after, long_decode,
+//!   repeat, budget, prefill_chunk, overlap, alone, whole, agents_ttft_ms, long_ttft_ms,
+//!   queue_max_ms, min_avail_gib, verdict}` — the first three of `overlap` / `alone` /
+//!   `whole` / `agents_ttft_ms` are `{n, p50_ms, p95_ms, p99_ms, mean_ms}` (null when the
+//!   window holds no interval), `long_ttft_ms` is the median over the timed passes,
+//!   `queue_max_ms` the largest queue time and `min_avail_gib` the 100 ms host minimum
+//!   across them; `verdict` is `"identical"` (a failed run never writes the file).
+//! * `multibench --trace` (#105): `trace {turns, agents, slots, repeat, budget,
+//!   prefill_chunk, ttft_ms, itl_ms, queue_ms, min_avail_gib}`, the three pooled samples in
+//!   the same `{n, p50_ms, p95_ms, p99_ms, mean_ms}` shape.
 //! * `nllcheck`: `positions, chunk, decode, mean_nll, ppl, kld_k, kld_stride,
 //!   kld_tail_stride`, nullable `kld_reference {positions, mean_captured_mass}`, nullable
 //!   `kld` and `tail_kld` (`{positions, mean, p99, mean_captured_mass}`), nullable

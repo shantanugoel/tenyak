@@ -797,7 +797,7 @@ NEEDS = {
     "exact": [MODEL, DFLASH] + sorted({p for s in SETS.values() for p in s}),
     "perf": [MODEL, "tools/coldcache", DFLASH, MIXED["long"]] + list(MIXED["agents"])
             + sorted({p.removesuffix(".ids") + ".json" for p in MIXED["agents"]
-                      if any(m["prompt_source"] == "json" for m in CATALOG["models"].values())}),
+                      if p.endswith(".ids") and any(m["prompt_source"] == "json" for m in CATALOG["models"].values())}),
     "fp8": [FP8_MODEL, MODEL, DFLASH, FIX["essay_ids"]] + sorted({p for s in SETS.values() for p in s})
            + sorted(FILE_TEST["fp8"]),
     # multibench re-tokenizes each saved .ids from its .json source for Inkling
@@ -1707,16 +1707,16 @@ class Gate:
         test_pkgs = ["-p", "tenyak-tokenizer", "-p", "tenyak-serve", "-p", "tenyak-engine", "-p", "tenyak-model", "-p", "tenyak-cuda", "-p", "tenyak-knobs"]
         # --nocapture plus `forbid`: a test that printed a skip instead of failing would show here.
         # The floor is the exact `--lib` count of this tree: pin it to what the row prints, and
-        # recount when the tree gains or loses a `--lib` test (311: 301 on main -- 235 at
+        # recount when the tree gains or loses a `--lib` test (313: 301 on main -- 235 at
         # c1846ce, 229 at the train top plus #71's 6 coded hyper-connection verdict / late-check
         # tests in `coded.rs`, plus #92's 29 registry tests in `tenyak-knobs` and its 2 expiry /
         # validity tests in `tenyak-engine`, plus #93's 20 bench-provenance tests in
         # `provenance.rs` and its `decode_stats` test in `benchstate.rs`, plus #126's Inkling
         # segment pin and #95's `fold_into_vocab` test in `benchprompt.rs` -- plus #99's 12
         # build-identity, pick-chain, header-v3, verdict, removal-counter and directory-lock
-        # tests -- plus #105's 10: 9 in `mixload.rs` and `MinAvail` in `memguard.rs`).
+        # tests -- plus #105's 12: 11 in `mixload.rs` and `MinAvail` in `memguard.rs`).
         test("unit tests", ["cargo", "test", "--release", "-q", *test_pkgs, "--lib", "--", "--nocapture"],
-             min_passed=311, forbid="skipping")
+             min_passed=313, forbid="skipping")
         # the C header vs Rust declarations checker (build/ffi_check.rs) and its negative fixtures
         test("ffi_check tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-cuda", "--test", "ffi_check"], min_passed=18)
         test("sampler tests", ["cargo", "test", "--release", "-q", "-p", "tenyak-serve", "--test", "sampler"], min_passed=16)
@@ -2460,7 +2460,6 @@ class Gate:
         """The base build to A/B `metric` against: --base, else the commit the
         metric was recorded at (`--merge-baseline` records it per metric), else
         the baseline's commit."""
-        rec = self.baseline.get("metrics", {}).get(metric, {}) if metric else {}
         base = self.base_commit(metric)
         if not base:
             return None, None
@@ -2549,7 +2548,7 @@ class Gate:
                 for row in rows:
                     k = row[0]
                     n, b = news[k], bases[k]
-                    if None in n or None in b:
+                    if not n or not b or None in n or None in b:
                         detail = self.metric_fail_ab.get(k, "")
                         row[5], row[6] = "FAIL", "A/B run failed" + (f": {detail}" if detail else "")
                         continue
@@ -2734,7 +2733,7 @@ class Gate:
 
         lines = ["", "## mixed load",
                  "agents' inter-token latency (ms) while a 64k uncached prompt is prefilled beside them "
-                 "(overlap), over the whole timed pass (whole) and alone; "
+                 "(overlap) and alone; "
                  f"{MIXED['long_len']} tokens, "
                  f"{len(MIXED['agents'])} agents, {MIXED['passes']} timed pass(es) pooled",
                  "", "| preset | overlap p50 | p95 | p99 | mean | n | alone p50 | alone p99 | long TTFT | "
