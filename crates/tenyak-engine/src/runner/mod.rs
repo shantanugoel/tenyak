@@ -254,6 +254,9 @@ pub struct Runtime {
     pub spec_settle: bool,
     pub last_rows: Vec<usize>,
     pub last_off: Vec<usize>,
+    /// The one pure memory plan this engine was built from and rechecks
+    /// (issue #113).
+    pub(crate) memory_plan: crate::memplan::MemoryPlan,
 }
 
 impl Drop for Runtime {

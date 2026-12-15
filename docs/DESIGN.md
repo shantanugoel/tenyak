@@ -295,11 +295,45 @@ checks its live buffers against the table it allocated from. A row with
 `alias_of` is a view (`DeviceBuf::borrowed`): it has the view's length and its
 root's backing, and adds nothing to a total. `Device` plus live `Map` is the
 local committed payload; `Pinned` is host staging and `External` is counted
-where it already lives. The trunk `snap_buf` is one of these tables' rows; the
-numbers `memplan` and the startup check print for the rest are named compatibility
-projections kept alongside them until #113, not projections of a table --
-`Qwen4Plan::head_kv` is still an arithmetic approximation and `dflash_bytes_with`
-the drafter's file-length estimate.
+where it already lives.
+
+One pure `memplan::MemoryPlan` (issue #113) assembles those tables and the
+model-specific metadata into a single row ledger (device, pinned, mapped and
+real host storage; reserves and views cost nothing beyond their roots), four
+phases — **Boot**, **Warm**, **Steady**, **LongPrefill** — and their simultaneous
+substeps. A phase's peak is the largest substep, never a sum; replacement
+substeps charge the new and predecessor roots while both are live, and packing
+charges the selected slab plus scratch while background loader staging is gone
+(the foreground staging pair persists). `Engine::build`, `memplan` and
+`tenyak-serve` all project this object; the old `Qwen4Plan`/`dflash_bytes` and
+ad-hoc coded/prefix guards are gone. `memguard::MarginPolicy` owns the one
+startup allowance `STARTUP_UNMODELED = 3328 MiB` (3.25 GiB = 3,489,660,928 B;
+provisional until #114; user-approved after the #113 policy decisions, 18-row
+comparison, six boot smokes and max-context replays), the 8 GiB optional
+floor and HC's 1 GiB live drift (9 GiB). Under this reserve some published
+configurations need more than 115 GiB free and refuse there; the list is in
+[the benchmark notes](bench/README.md#verified-maximum-context). The README's
+recommended contexts still boot at 110 GiB. Static capacity uses `total`: `required peak + 3.25 GiB` and a
+corrected forecast `total - max(T, H + gap)` (H is the
+historical subtotal without newly itemised rows, gap 8.7 GiB Qwen / 10.1 GiB
+Inkling; provisional until #114). Live admission uses the fresh
+`MemAvailable`: the required check, then optional dense/RAM at `whole peak +
+8 GiB` and HC at `whole peak + 9 GiB`. Missing values or
+`TENYAK_SKIP_MEMGUARD=1` follow the existing guard semantics, while structural
+validation and total/warmer checks remain. Late checks reuse the same plan
+with the updated outstanding rows (pending weights, remaining pooled pages,
+pending slab/scratch, lazy growth); they only downgrade still-unallocated
+choices. `memplan` and the startup log print the minimum `MemAvailable` to
+boot, the **plan-level** figures to keep dense and keep HC, the required peak,
+the four phase peaks (Boot/Warm/Steady/LongPrefill), one line per automatic
+downgrade (requested, effective, failed comparison), and
+`[memory] effective_peak_bytes=N`. The plan-level figures are not live safety
+floors: the pack-time live check also sees the unmodeled draw; the measured
+live start `MemAvailable` needed to keep dense coding is in
+[the benchmark notes](bench/README.md#verified-maximum-context). Boot smokes
+record the startup residual `R_boot = draw −
+allocated slab − required_peak` (with `effective_peak` residual informational)
+and the memory/RSS breakdown.
 
 ### 3.1 Loader
 
@@ -931,7 +965,14 @@ in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
 * **Memory.**  One `cudaMalloc` of G at startup (it is one budget with
   everything else on the unified memory: the startup log and `memplan
   --prefix-cache-gb` print it with an estimate of conversations held),
-  cut into 2 MiB blocks; an entry's rows and each point take a run of
+  cut into 2 MiB blocks.  The RAM arena is optional and whole-block: an
+  explicit positive sub-block request is refused, and under memory pressure
+  the plan drops the whole request to 0 (never an intermediate size) with one
+  `[memory] prefix RAM requested=... effective=0 reason=...` line while
+  retaining snapshots and the configured disk tier.  The disk tier's pinned
+  staging ring is 4 × 64 MiB (4 × 4 MiB under a 512 MiB disk budget);
+  snapshots and the ring are charged in the plan even for pooled KV, separately
+  from the budget. An entry's rows and each point take a run of
   blocks, contiguous when the arena allows, else scattered (more copies,
   nothing else).  A save evicts entries until it fits, then drops its
   oldest points, then gives up (`skipped`).  All copies go on the engine

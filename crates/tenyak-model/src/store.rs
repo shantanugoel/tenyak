@@ -374,6 +374,167 @@ fn sliced_promotion() -> bool {
     })
 }
 
+/// Whether `info` is promoted one expert at a time with the given flags, and
+/// if so its `(experts per slice, slice_bytes)`.  Pure: takes the VMM
+/// granularity and the sliced-promotion decision instead of querying them.
+pub fn slice_eligibility(
+    info: &TensorInfo,
+    is_companion: bool,
+    policy: &StorePolicy,
+    sliced_enabled: bool,
+    granularity: usize,
+) -> Option<(usize, usize)> {
+    let n = info.shape.first().copied().unwrap_or(0);
+    if !sliced_enabled
+        || granularity == 0
+        || !policy.is_sliceable(&info.name)
+        || is_companion
+        || info.shape.len() < 2
+        || n <= 1
+        || !info.nbytes.is_multiple_of(n)
+    {
+        return None;
+    }
+    let per_expert = info.nbytes / n;
+    let per = if per_expert == 0 {
+        0
+    } else if per_expert.is_multiple_of(granularity) {
+        1
+    } else if granularity.is_multiple_of(per_expert) && n.is_multiple_of(granularity / per_expert) {
+        granularity / per_expert
+    } else {
+        0
+    };
+    (per > 0 && n / per > 1).then_some((per, per_expert * per))
+}
+
+/// One row of the pure residency visitor: what promoting the warm weights
+/// allocates, per store tensor.  Logical warmable bytes stay distinct from
+/// the physical rows: a sliced tensor reserves its whole range (VA only) and
+/// maps expert slices on demand; a holder-imported tensor is an already-paid
+/// External root with one view per tensor; a companion is visited with its
+/// matrix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResidencyRow {
+    pub id: usize,
+    pub name: String,
+    pub backing: BufBacking,
+    pub bytes: usize,
+    /// Number of physical rows this entry stands for (a sliced tensor's max
+    /// mapped slices, or 1).
+    pub count: usize,
+    pub current: bool,
+}
+
+/// What the residency visitor found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResidencyTotals {
+    /// Logical warmable bytes over the tensors visited (n-grams and an
+    /// excluded head are not visited).
+    pub logical_warmable: u64,
+    /// Logical bytes already resident (holder or warming so far).
+    pub resident: u64,
+    /// Local device/pinned storage the process still owes.
+    pub physical_local: u64,
+    /// An imported External arena's bytes (already paid; counted once).
+    pub external_bytes: u64,
+}
+
+/// The pure residency visitor (issue #113): for every warm tensor, call `f`
+/// once per row.  No device, no environment, no VMM query and no payload
+/// read.  `sliced_enabled` and `granularity` are passed in; `imported` is
+/// true when a holder already mapped the weights (External, zero local
+/// promotion), and `resident` marks tensors already resident (partial holder
+/// or warming).  Companions are visited with their matrix once; `should_warm`
+/// decides the head exclusion and streamed n-grams.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_residency(
+    infos: &[TensorInfo],
+    companions: &[[Option<usize>; 3]],
+    is_companion: &[bool],
+    policy: &StorePolicy,
+    include_mtp: bool,
+    sliced_enabled: bool,
+    granularity: usize,
+    imported: bool,
+    resident: &[bool],
+    mut f: impl FnMut(ResidencyRow),
+) -> ResidencyTotals {
+    let mut t = ResidencyTotals::default();
+    let should_warm = |i: &TensorInfo| -> bool {
+        !policy.is_host_stream(&i.name) && (include_mtp || !i.name.starts_with("mtp."))
+    };
+    for i in infos {
+        if !should_warm(i) || is_companion[i.id] {
+            continue;
+        }
+        // the tensor and its own companions (each companion belongs to one matrix)
+        let mut ids = vec![i.id];
+        for c in companions[i.id].into_iter().flatten() {
+            if c < infos.len() && should_warm(&infos[c]) {
+                ids.push(c);
+            }
+        }
+        let logical: u64 = ids.iter().map(|&id| infos[id].nbytes as u64).sum();
+        t.logical_warmable += logical;
+        if imported {
+            t.resident += logical;
+            t.external_bytes += logical;
+            for &id in &ids {
+                f(ResidencyRow {
+                    id,
+                    name: infos[id].name.clone(),
+                    backing: BufBacking::External,
+                    bytes: infos[id].nbytes,
+                    count: 1,
+                    current: true,
+                });
+            }
+            continue;
+        }
+        let slice = slice_eligibility(i, false, policy, sliced_enabled, granularity);
+        for &id in &ids {
+            let info = &infos[id];
+            let bytes = info.nbytes;
+            let is_res = resident.get(id).copied().unwrap_or(false);
+            if is_res {
+                t.resident += bytes as u64;
+            } else {
+                t.physical_local += bytes as u64;
+            }
+            let mut count = 1usize;
+            let mut backing = BufBacking::Device;
+            if id == i.id {
+                if let Some((per, _)) = slice {
+                    // the reserve is address space only; every slice mapped is
+                    // physical memory, one row per slice up to full residency
+                    f(ResidencyRow {
+                        id,
+                        name: info.name.clone(),
+                        backing: BufBacking::Reserve,
+                        bytes,
+                        count: 1,
+                        current: false,
+                    });
+                    let n = info.shape.first().copied().unwrap_or(0);
+                    count = n / per;
+                    backing = BufBacking::Map;
+                }
+            }
+            let row_bytes = if backing == BufBacking::Map { bytes / count.max(1) } else { bytes };
+            f(ResidencyRow {
+                id,
+                name: info.name.clone(),
+                backing,
+                bytes: row_bytes,
+                count,
+                current: is_res,
+            });
+        }
+    }
+    t
+}
+
 /// Decrements `prefetch_running` however an n-gram readahead thread exits.
 struct PrefetchGuard(Arc<AtomicUsize>);
 impl Drop for PrefetchGuard {
@@ -625,7 +786,21 @@ impl ModelStore {
     /// imported, so nothing touches the GPU (the import opens a CUDA IPC
     /// handle).  [`Self::is_imported`] is then always false.
     pub fn open_index(dir: &Path, opts: StoreOptions) -> Result<Self, String> {
-        Self::open_impl(dir, None, StorePolicy::qwen4_default(), opts, false)
+        Self::open_index_with_policy(dir, StorePolicy::qwen4_default(), opts)
+    }
+
+    /// [`Self::open_index`] with the same config-derived [`StorePolicy`] the
+    /// runtime opens with: no holder import, no promotion, no VMM query, no
+    /// warm thread and no payload scan.  Inkling's separate `mtp.safetensors`
+    /// is included when `policy` carries it and the file is present; a
+    /// missing file is not an error here (the caller checks for
+    /// `mtp.fuse_weight`).
+    pub fn open_index_with_policy(
+        dir: &Path,
+        policy: StorePolicy,
+        opts: StoreOptions,
+    ) -> Result<Self, String> {
+        Self::open_impl(dir, None, policy, opts, false)
     }
 
     /// Open only the tensors whose name starts with `prefix`.
@@ -952,51 +1127,32 @@ impl ModelStore {
             let gran = VmmRange::granularity();
             let do_slice = sliced_promotion();
             for i in &self.infos {
-                let n = i.shape.first().copied().unwrap_or(0);
-                let per_expert = i.nbytes.checked_div(n).unwrap_or(0);
-                // experts per slice: 1 if an expert is whole granules, else the
-                // number of experts that make one granule
-                let per = if gran == 0 || per_expert == 0 {
-                    0
-                } else if per_expert % gran == 0 {
-                    1
-                } else if gran.is_multiple_of(per_expert) && n.is_multiple_of(gran / per_expert) {
-                    gran / per_expert
-                } else {
-                    0
-                };
-                let ok = do_slice
-                    && self.policy.is_sliceable(&i.name)
-                    && !self.is_companion[i.id]
-                    && i.shape.len() >= 2
-                    && n > 1
-                    && i.nbytes % n == 0
-                    && per > 0
-                    && n / per > 1;
-                v.push(if ok {
-                    // the driver rounds a reservation to whole granules: an eligible
-                    // tensor's bytes already are, and the row is checked against the
-                    // range that comes back
-                    debug_assert!(gran > 0 && i.nbytes.is_multiple_of(gran));
-                    let table = slice_reserve_specs(i.id, i.nbytes);
-                    let mut cur = table.cursor().map_err(|e| e.to_string())?;
-                    let range = cur.alloc_reserve("slice", Some(i.id)).map_err(|e| match e {
-                        BufAllocError::Cuda { row, code } => {
-                            format!("reserve {}: cuda error {code} ({} bytes)", i.name, row.spec.bytes)
-                        }
-                        other => other.to_string(),
-                    })?;
-                    cur.finish().map_err(|e| e.to_string())?;
-                    Some(Sliced {
-                        range,
-                        slice_bytes: per_expert * per,
-                        per,
-                        state: (0..n / per).map(|_| AtomicU8::new(0)).collect(),
-                        nres: AtomicUsize::new(0),
-                        error: std::sync::Mutex::new(None),
-                    })
-                } else {
-                    None
+                v.push(match slice_eligibility(i, self.is_companion[i.id], &self.policy, do_slice, gran) {
+                    Some((per, slice_bytes)) => {
+                        // the driver rounds a reservation to whole granules: an
+                        // eligible tensor's bytes already are, and the row is checked against the
+                        // range that comes back
+                        debug_assert!(gran > 0 && i.nbytes.is_multiple_of(gran));
+                        let table = slice_reserve_specs(i.id, i.nbytes);
+                        let mut cur = table.cursor().map_err(|e| e.to_string())?;
+                        let range = cur.alloc_reserve("slice", Some(i.id)).map_err(|e| match e {
+                            BufAllocError::Cuda { row, code } => {
+                                format!("reserve {}: cuda error {code} ({} bytes)", i.name, row.spec.bytes)
+                            }
+                            other => other.to_string(),
+                        })?;
+                        cur.finish().map_err(|e| e.to_string())?;
+                        let nslices = i.shape.first().copied().unwrap_or(0) / per;
+                        Some(Sliced {
+                            range,
+                            slice_bytes,
+                            per,
+                            state: (0..nslices).map(|_| AtomicU8::new(0)).collect(),
+                            nres: AtomicUsize::new(0),
+                            error: std::sync::Mutex::new(None),
+                        })
+                    }
+                    None => None,
                 });
             }
             self.expert_gate.store(!do_slice, Ordering::Release);
@@ -2896,6 +3052,77 @@ mod bufspec_c6_tests {
         assert!(holder_import_plan(1 << 20, &[(0, 0, 4096), (0, 4096, 4096)]).is_err());
         // a manifest with nothing to import still has its root row
         assert_eq!(holder_import_plan(4096, &[]).unwrap(), Vec::new());
+    }
+
+    /// The pure residency visitor: sliced eligibility takes the flags and
+    /// granularity, visits whole promotions or Reserve + max mapped slices,
+    /// includes companions once, excludes streamed n-grams and an excluded
+    /// head, and keeps imported/partial-resident inputs local-free.
+    #[test]
+    fn residency_visitor_is_pure_and_complete() {
+        let info = |id: usize, name: &str, shape: Vec<usize>, nbytes: usize| TensorInfo {
+            id,
+            name: name.to_string(),
+            shard: 0,
+            offset: 0,
+            nbytes,
+            shape,
+            dtype: Dtype::BF16,
+            pieces: Vec::new(),
+        };
+        // expert tensor: 4 experts, each 2 MiB -> whole-granule slices at 2 MiB
+        let infos = vec![
+            info(0, "model.layers.0.mlp.experts.w1", vec![4, 1024, 512], 4 * (2 << 20)),
+            info(1, "model.layers.0.mlp.experts.w1_scale", vec![4, 1], 4),
+            info(2, "ngram_embedding", vec![16, 2], 64),
+            info(3, "mtp.layers.0.q", vec![2, 2], 8),
+            info(4, "model.embed", vec![2, 2], 8),
+        ];
+        let companions = [[Some(1), None, None], [None; 3], [None; 3], [None; 3], [None; 3]];
+        let is_companion = [false, true, false, false, false];
+        let policy = StorePolicy::qwen4_default();
+        // slicing enabled with a 2 MiB granularity
+        assert_eq!(slice_eligibility(&infos[0], false, &policy, true, 2 << 20), Some((1, 2 << 20)));
+        assert_eq!(slice_eligibility(&infos[0], true, &policy, true, 2 << 20), None);
+        assert_eq!(slice_eligibility(&infos[0], false, &policy, false, 2 << 20), None);
+        assert_eq!(slice_eligibility(&infos[0], false, &policy, true, 0), None);
+        let mut rows = Vec::new();
+        let t = visit_residency(
+            &infos, &companions, &is_companion, &policy, false, true, 2 << 20, false,
+            &[false; 5], |r| rows.push(r),
+        );
+        // warm tensors: 0 (+ companion 1) and 4; n-gram and excluded head skipped
+        assert_eq!(t.logical_warmable, (4 * (2 << 20)) + 4 + 8);
+        assert_eq!(t.resident, 0);
+        assert_eq!(t.physical_local, (4 * (2 << 20)) + 4 + 8);
+        assert_eq!(t.external_bytes, 0);
+        // sliceable tensor: Reserve + 4 Map slices, then its companion, then whole promote
+        assert_eq!(rows[0].backing, BufBacking::Reserve);
+        assert_eq!(rows[0].bytes, 4 * (2 << 20));
+        assert_eq!((rows[1].backing, rows[1].count, rows[1].bytes), (BufBacking::Map, 4, 2 << 20));
+        assert_eq!((rows[2].name.as_str(), rows[2].backing), ("model.layers.0.mlp.experts.w1_scale", BufBacking::Device));
+        assert_eq!((rows[3].name.as_str(), rows[3].backing, rows[3].bytes), ("model.embed", BufBacking::Device, 8));
+        // include the head: the mtp tensor is visited once
+        let t = visit_residency(
+            &infos, &companions, &is_companion, &policy, true, true, 2 << 20, false,
+            &[false; 5], |_| {},
+        );
+        assert_eq!(t.logical_warmable, (4 * (2 << 20)) + 4 + 64 - 64 + 8 + 8);
+        // partial residency credits only the resident tensors
+        let t = visit_residency(
+            &infos, &companions, &is_companion, &policy, false, true, 2 << 20, false,
+            &[true, false, false, false, false], |_| {},
+        );
+        assert_eq!(t.resident, 4 * (2 << 20));
+        // imported holder: External only, zero local promotion
+        let mut rows = Vec::new();
+        let t = visit_residency(
+            &infos, &companions, &is_companion, &policy, false, true, 2 << 20, true,
+            &[false; 5], |r| rows.push(r),
+        );
+        assert_eq!((t.physical_local, t.resident), (0, t.logical_warmable));
+        assert!(rows.iter().all(|r| r.backing == BufBacking::External));
+        assert_eq!(rows.len(), 3);
     }
 
     /// The holder's export arena is one device row.

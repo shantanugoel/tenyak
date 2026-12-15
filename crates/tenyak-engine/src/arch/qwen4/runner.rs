@@ -1,13 +1,12 @@
 //! Qwen4-35B-A3B model runner (hybrid DeltaNet + QSA + PLE + MoE).
 
 use std::os::raw::c_void;
-use std::path::Path;
 use std::sync::Arc;
 
 use tenyak_cuda::bufspec::{check_drift, BufBacking, BufObservation};
 use knobs::Ns;
 use tenyak_cuda::kernels::KvDtype;
-use tenyak_cuda::{bf16_to_f32, ops, DeviceBuf, PinnedBuf, Stream, VmmRange};
+use tenyak_cuda::{bf16_to_f32, ops, DeviceBuf, PinnedBuf, Stream};
 use tenyak_model::{ModelConfig, ModelStore, NgramHasher, TextConfig};
 
 use crate::rope::RopeTable;
@@ -75,73 +74,6 @@ pub struct Qwen4Runner {
 }
 
 impl Qwen4Runner {
-    /// Refuse a configuration whose state, workspaces, drafter, KV budget and
-    /// not-yet-resident weights do not fit `MemAvailable`, before any of it
-    /// is allocated (issues #55 and #86).  `Engine` calls this before it
-    /// starts the weight warmers, so nothing is in flight; weights already
-    /// mapped from a `tenyak-hold` holder count as resident.
-    ///
-    /// The plan is arithmetic (`memplan::Qwen4Plan`: the allocators build from
-    /// the same functions), so it touches the GPU for nothing but the VMM
-    /// granularity of a pooled cache.  A pooled cache counts its
-    /// `--kv-cache-gb` budget, or all slots at `--max-len` when the pool cannot
-    /// reach the cap (`Qwen4Plan::kv_pool_max`).  `dflash` is the DFlash2
-    /// directory the server will attach once the engine is up (its drafter is
-    /// allocated then, not here).  Not counted, as in `memplan`: the prefix
-    /// cache and store (their own guard, `PrefixCache::new`), the vision tower
-    /// and the CUDA context (the margin).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn check_memory(
-        model_cfg: &ModelConfig,
-        store: &Arc<ModelStore>,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-        include_mtp: bool,
-        dflash: Option<&Path>,
-    ) -> Result<(), String> {
-        use crate::coded::{coded_mode, CodedMode, CodedState};
-        use crate::memplan::{qwen4_fit, qwen4_what, Qwen4Plan, Qwen4PlanArgs};
-        if crate::memguard::skip_requested() {
-            return Ok(());
-        }
-        let tc = model_cfg.as_qwen4().ok_or("Qwen4Runner requires a Qwen4Moe ModelConfig")?;
-        let paged = kv_cache.is_some();
-        let plan = Qwen4Plan::new(
-            tc,
-            &Qwen4PlanArgs {
-                slots,
-                max_len,
-                max_tokens,
-                logits_rows,
-                paged,
-                kv_dtype,
-                // `memplan`'s rule: conservative against `w.mtp.is_some()`
-                mtp: include_mtp && tc.mtp_num_hidden_layers.unwrap_or(0) > 0,
-                dflash,
-                ngram_row_bytes: store.ngram.as_ref().map(|t| t.row_bytes).unwrap_or(0),
-                granularity: if paged { VmmRange::granularity() } else { 1 },
-            },
-        )?;
-        // The coded copy of the decode weights (#60): metadata only.  Weights that
-        // do not resolve fail `build` with their own message right after.
-        let mode = coded_mode();
-        let coded = if mode == CodedMode::Off {
-            0
-        } else {
-            Weights::resolve(store.clone(), tc)
-                .map(|w| CodedState::new(&w, store, tc, mode).planned_bytes() as u64)
-                .unwrap_or(0)
-        };
-        let kv = kv_cache.unwrap_or(0) as u64;
-        let weights = store.warmable_bytes().saturating_sub(store.resident_bytes());
-        let what = qwen4_what(&plan, slots, max_len, kv, coded, weights);
-        qwen4_fit(&plan, kv, coded, weights, crate::memguard::mem_available(), false, &what).map(|_| ())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         model_cfg: &ModelConfig,
@@ -154,6 +86,7 @@ impl Qwen4Runner {
         kv_cache: Option<usize>,
         kv_dtype: KvDtype,
         include_mtp: bool,
+        plan: &crate::memplan::MemoryPlan,
     ) -> Result<Self, String> {
         let cfg = model_cfg
             .as_qwen4()
@@ -170,6 +103,13 @@ impl Qwen4Runner {
         let w = Weights::resolve(store.clone(), &cfg)?;
         // the coded copy of the decode weights (#60): planned from shapes alone, packed after the first forward
         let mut coded = crate::coded::CodedState::new(&w, store, &cfg, crate::coded::coded_mode());
+        // the one plan's effective choices (issue #113 C5)
+        let eff = plan.effective();
+        if !eff.dense_coded {
+            coded.disable_silent();
+        } else if !eff.hc_coded {
+            coded.drop_hc_silent();
+        }
         let max_len = if kv_cache.is_some() {
             StatePool::paged_layout(&cfg, max_len).0
         } else {
@@ -178,28 +118,37 @@ impl Qwen4Runner {
         // one plan, bound once: the pool is built from it, and #113 clamps the
         // warm budget below with it
         let state_plan = StatePlan::new(&cfg, slots, max_len, kv_cache.is_some(), kv_dtype)?;
+        if state_plan.max_len != plan.layout.layout_max_len {
+            return Err(format!(
+                "qwen4 memory plan drift: state layout max_len {} vs plan {}",
+                state_plan.max_len, plan.layout.layout_max_len
+            ));
+        }
         let rope = RopeTable::new(&cfg, stream, max_len)?;
         let ws = Workspace::new(&cfg, max_tokens, logits_rows)?;
         let state = StatePool::build_from(&cfg, &state_plan)?;
 
-        // Cap the background warmer so it cannot spend memory the state pool
-        // and workspace already claimed.
+        // The one memory plan's claim (issue #113 C5): state + counted pool +
+        // trunk workspace + 8 GiB, plus the selected coded slab.  It must
+        // match what was actually allocated.
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
-            // #113: clamp with kv_counted_for(&state_plan, include_mtp && w.mtp.is_some(), ...)
-            let base_claimed = state.device_bytes() + kv_cache.unwrap_or(0) + ws.device_bytes() + margin;
-            // the coded slab (#60) must not come out of the warmer's budget or the box's margin:
-            // if it would, coding (or just its HC part) is off for this run, decided here before anything is reduced
-            // (weights imported from a holder are resident in the holder: only the margin check applies)
-            let (warmable, resident) = if store.is_imported() {
-                (0, 0)
+            let counted = crate::memplan::kv_counted_for(&state_plan, w.mtp.is_some() && include_mtp, kv_cache.unwrap_or(0) as u64)? as usize;
+            let actual_no_margin = state.device_bytes() + counted + ws.device_bytes() + margin;
+            let plan_no_margin = plan.layout.warm_claim_without_slab;
+            if plan_no_margin as usize != actual_no_margin {
+                return Err(format!(
+                    "qwen4 memory plan drift: warmer claim {plan_no_margin} vs actual {actual_no_margin}"
+                ));
+            }
+            let selected_slab = if eff.hc_coded {
+                plan.layout.both_slab_bytes
+            } else if eff.dense_coded {
+                plan.layout.dense_slab_bytes
             } else {
-                (store.warmable_bytes(), store.resident_bytes())
+                0
             };
-            // the hyper-connection part (#71) goes first, under its own 8 GiB floor, and never takes the
-            // dense copy with it
-            coded.fit(info.total_mem as u64, base_claimed as u64, warmable, resident, crate::memguard::mem_available());
-            let claimed = base_claimed + coded.planned_bytes();
+            let claimed = (plan.layout.warm_claim_without_slab + selected_slab) as usize;
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);
             if budget < store.warmable_bytes() {
@@ -225,7 +174,7 @@ impl Qwen4Runner {
             .filter(|(_, lw)| lw.gdn.is_some())
             .map(|(l, _)| l)
             .collect();
-        let rows = crate::memplan::forward_rows(&cfg, max_tokens, slots, state.max_groups, ngram_row_bytes, &gdn_layers);
+        let rows = crate::memplan::forward_rows(&cfg, max_tokens, slots, state.max_groups, ngram_row_bytes, &gdn_layers)?;
         let mut cur = rows.cursor().map_err(|e| e.to_string())?;
 
         // PLE hashers

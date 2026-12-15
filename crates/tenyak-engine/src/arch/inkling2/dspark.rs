@@ -420,6 +420,140 @@ pub fn plan_state_with_granularity(
     }
 }
 
+/// The initial ingest capacity and sequence capacity for `slots` and
+/// `max_tokens`; shared by the loader and the planner.
+pub(crate) fn ingest_initial_caps(slots: usize, max_tokens: usize) -> (usize, usize) {
+    let cap_tokens = max_tokens.max(1);
+    let max_batch = slots.max(1);
+    ((max_batch * SWA_RING_SLACK).min(cap_tokens).max(64), max_batch)
+}
+
+/// The two ingest metadata/staging buffer bytes for `(rows, seqs)`.
+pub(crate) fn ingest_buffer_bytes(rows: usize, seqs: usize) -> usize {
+    (3 * rows + 2 * seqs) * 4
+}
+
+/// The workspace table the DSpark drafter allocates for `slots` and
+/// `max_tokens`, pure from the configs.  Used by the planner and checked
+/// against the loader's allocation (`dspark_workspace_rows`).
+pub(crate) fn dspark_workspace_table(
+    text_cfg: &Inkling2TextConfig,
+    mtp_cfg: &Inkling2MtpConfig,
+    slots: usize,
+    max_tokens: usize,
+) -> Result<BufTable, String> {
+    if mtp_cfg.hidden_size != text_cfg.hidden_size {
+        return Err(format!(
+            "dspark: mtp hidden_size {} != text hidden_size {}",
+            mtp_cfg.hidden_size, text_cfg.hidden_size
+        ));
+    }
+    if !mtp_cfg.hidden_size.is_multiple_of(8) {
+        return Err(format!("dspark: hidden_size {} must be divisible by 8", mtp_cfg.hidden_size));
+    }
+    if !mtp_cfg.local_layer_ids.is_empty() && mtp_cfg.sliding_window_size == 0 {
+        return Err("dspark: sliding_window_size must be > 0 when local_layer_ids is non-empty".into());
+    }
+    if mtp_cfg.q_bias || mtp_cfg.o_bias {
+        return Err("dspark: q_bias / o_bias are not supported".into());
+    }
+    if mtp_cfg.block_size < 2 {
+        return Err(format!("dspark: block_size {} must be >= 2", mtp_cfg.block_size));
+    }
+    if mtp_cfg.num_hidden_layers == 0 || mtp_cfg.markov_rank == 0 {
+        return Err("dspark: num_hidden_layers and markov_rank must be > 0".into());
+    }
+    let h = mtp_cfg.hidden_size;
+    let nq = mtp_cfg.num_attention_heads;
+    let nkv = mtp_cfg.num_key_value_heads;
+    let hd = mtp_cfg.head_dim;
+    let inter = mtp_cfg.intermediate_size;
+    let rank = mtp_cfg.markov_rank;
+    let ntaps = mtp_cfg.target_layer_ids.len();
+    let block_size = mtp_cfg.block_size;
+    let gamma = block_size - 1;
+    let vocab_unpadded = text_cfg.unpadded_vocab_size();
+    let q_dim = nq * hd;
+    let kv_dim = nkv * hd;
+    let qkv_dim = q_dim + 2 * kv_dim;
+    let cap_tokens = max_tokens.max(1);
+    let max_batch = slots.max(1);
+    let max_rows = max_batch * block_size;
+    let (ingest_cap, ingest_seq_cap) = ingest_initial_caps(slots, max_tokens);
+    let ingest_meta_bytes = ingest_buffer_bytes(ingest_cap, ingest_seq_cap);
+    let (fold_val, fold_idx) = tenyak_cuda::dflash::dspark_fold_scratch_bytes(max_batch);
+    Ok(dspark_workspace_rows(&DsparkWorkspaceSizes {
+        cap_tokens,
+        ntaps,
+        h,
+        kv_dim,
+        ingest_meta_bytes,
+        max_batch,
+        max_rows,
+        qkv_dim,
+        q_dim,
+        inter,
+        block_size,
+        nq,
+        hd,
+        gamma,
+        vocab_unpadded,
+        rank,
+        fold_val,
+        fold_idx,
+    }))
+}
+
+/// The drafter's derived weight copies as `(name, bytes, count)` rows, read
+/// from the store's metadata only (no device allocation or promotion).
+pub(crate) fn dspark_derived_rows(
+    store: &ModelStore,
+    text_cfg: &Inkling2TextConfig,
+    mtp_cfg: &Inkling2MtpConfig,
+) -> Result<Vec<(&'static str, u64, u64)>, String> {
+    let h = mtp_cfg.hidden_size;
+    let nl = mtp_cfg.num_hidden_layers;
+    let nq = mtp_cfg.num_attention_heads;
+    let nkv = mtp_cfg.num_key_value_heads;
+    let hd = mtp_cfg.head_dim;
+    let q_dim = nq * hd;
+    let kv_dim = nkv * hd;
+    let ntaps = mtp_cfg.target_layer_ids.len();
+    let rank = mtp_cfg.markov_rank;
+    let vocab_unpadded = text_cfg.unpadded_vocab_size();
+    let alpha = (((nl + 1) * ntaps * 4).max(16)) as u64;
+    let mut qkv = 0u64;
+    let mut kv_ctx = 0u64;
+    let mut gate_up = 0u64;
+    for l in 0..nl {
+        let p = |s: &str| format!("mtp.layers.{l}.{s}");
+        let g = |name: &str, shape: &[usize]| -> Result<u64, String> {
+            let id = req_mtp_tensor(store, name, shape)?;
+            Ok(store.infos()[id].nbytes as u64)
+        };
+        let q = g(&p("self_attn.q_proj.weight"), &[q_dim, h])?;
+        let k = g(&p("self_attn.k_proj.weight"), &[kv_dim, h])?;
+        let v = g(&p("self_attn.v_proj.weight"), &[kv_dim, h])?;
+        let kc = g(&p("self_attn.k_proj_ctx.weight"), &[kv_dim, h])?;
+        let vc = g(&p("self_attn.v_proj_ctx.weight"), &[kv_dim, h])?;
+        let gate = g(&p("mlp.gate_proj.weight"), &[mtp_cfg.intermediate_size, h])?;
+        let up = g(&p("mlp.up_proj.weight"), &[mtp_cfg.intermediate_size, h])?;
+        qkv += q + k + v;
+        kv_ctx += kc + vc;
+        gate_up += gate + up;
+    }
+    let fold_w = (vocab_unpadded as u64 * rank as u64 * 2).max(16);
+    let fold_b = (vocab_unpadded as u64 * 2).max(16);
+    Ok(vec![
+        ("alpha_f32", alpha, 1),
+        ("qkv_proj", qkv, 1),
+        ("kv_proj_ctx", kv_ctx, 1),
+        ("gate_up_proj", gate_up, 1),
+        ("fold_w", fold_w, 1),
+        ("fold_b", fold_b, 1),
+    ])
+}
+
 /// The resolved sizes the DSpark workspace's table is built from.
 pub(crate) struct DsparkWorkspaceSizes {
     pub cap_tokens: usize,
@@ -850,9 +984,8 @@ impl DsparkDrafter {
         let cap_tokens = max_tokens.max(1);
         let max_batch = slots.max(1);
         let max_rows = max_batch * block_size;
-        let ingest_cap = (max_batch * SWA_RING_SLACK).min(cap_tokens).max(64);
-        let ingest_seq_cap = max_batch;
-        let ingest_meta_bytes = (3 * ingest_cap + 2 * ingest_seq_cap) * 4;
+        let (ingest_cap, ingest_seq_cap) = ingest_initial_caps(slots, max_tokens);
+        let ingest_meta_bytes = ingest_buffer_bytes(ingest_cap, ingest_seq_cap);
         let (fv, fi) = dk::dspark_fold_scratch_bytes(max_batch);
         // the workspace's buffers, in the order they are allocated (every row
         // carries the 16-byte floor `dbuf` / `pbuf` apply)

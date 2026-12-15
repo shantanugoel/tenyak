@@ -36,7 +36,7 @@ use crate::runner::ImageInput;
 const ROPE_THETA: f64 = 10_000.0;
 
 #[derive(Debug, Clone)]
-struct Inkling2TowerCfg {
+pub(crate) struct Inkling2TowerCfg {
     num_hidden_layers: usize,
     hidden_size: usize,
     intermediate_size: usize,
@@ -54,7 +54,7 @@ struct Inkling2TowerCfg {
 }
 
 impl Inkling2TowerCfg {
-    fn from_config(cfg: &Inkling2VisionConfig) -> Result<Self, String> {
+    pub(crate) fn from_config(cfg: &Inkling2VisionConfig) -> Result<Self, String> {
         let h = cfg.hidden_size;
         let nh = cfg.num_attention_heads;
         if h == 0 || nh == 0 || !h.is_multiple_of(nh) {
@@ -299,6 +299,29 @@ impl Inkling2VisionWeights {
             .map(|l| l.qkv_w.bytes() + l.qkv_b.bytes())
             .sum()
     }
+}
+
+/// The ordered workspace rows for a vision tower configured for `max_tokens`
+/// merged image tokens.  Pure: metadata only, no GPU allocation.
+pub(crate) fn vision_workspace_rows(
+    cfg: &Inkling2VisionConfig,
+    max_tokens: usize,
+) -> Result<Vec<BufRow>, String> {
+    let tc = Inkling2TowerCfg::from_config(cfg)?;
+    Ok(Inkling2Workspace::specs(&tc, max_tokens))
+}
+
+/// The derived fused per-layer weight copies (`qkv_w`, `qkv_b`), one pair per
+/// vision layer, as rows.  Pure: derived from the config's shapes.
+pub(crate) fn vision_weight_rows(cfg: &Inkling2VisionConfig) -> Result<Vec<BufRow>, String> {
+    let tc = Inkling2TowerCfg::from_config(cfg)?;
+    let h = tc.hidden_size;
+    let mut rows = Vec::with_capacity(2 * tc.num_hidden_layers);
+    for _ in 0..tc.num_hidden_layers {
+        let table = layer_specs(3 * h * h * 2, 3 * h * 2);
+        rows.extend(table.rows().iter().copied());
+    }
+    Ok(rows)
 }
 
 // ----------------------------------------------------------------- geometry

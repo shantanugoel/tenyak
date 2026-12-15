@@ -368,7 +368,9 @@ impl SpecRecord {
         )
     }
 
-    pub(crate) fn new(cfg: &TextConfig, rows: usize) -> Result<Self, String> {
+    /// Bytes of the packed record for `rows`: `rows * 2 * (gdn*(conv+2hv)
+    /// + qsa*idx_w + ple*hdim)`.  Pure, shared by the allocator and the plan.
+    pub(crate) fn bytes_for(cfg: &TextConfig, rows: usize) -> usize {
         let n_gdn = (0..cfg.num_hidden_layers)
             .filter(|&l| !cfg.is_full_attention(l))
             .count();
@@ -380,7 +382,21 @@ impl SpecRecord {
         let idx_w =
             (cfg.indexer_n_heads.unwrap_or(0) + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
         let hdim = cfg.hc_count * cfg.hidden_size;
-        let bytes = rows * 2 * (n_gdn * (conv_dim + 2 * hv) + n_qsa * idx_w + n_ple * hdim);
+        rows * 2 * (n_gdn * (conv_dim + 2 * hv) + n_qsa * idx_w + n_ple * hdim)
+    }
+
+    pub(crate) fn new(cfg: &TextConfig, rows: usize) -> Result<Self, String> {
+        let n_gdn = (0..cfg.num_hidden_layers)
+            .filter(|&l| !cfg.is_full_attention(l))
+            .count();
+        let n_qsa = cfg.num_hidden_layers - n_gdn;
+        let key_dim = cfg.linear_key_head_dim * cfg.linear_num_key_heads;
+        let conv_dim = key_dim * 2 + cfg.linear_value_head_dim * cfg.linear_num_value_heads;
+        let hv = cfg.linear_num_value_heads;
+        let idx_w =
+            (cfg.indexer_n_heads.unwrap_or(0) + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
+        let hdim = cfg.hc_count * cfg.hidden_size;
+        let bytes = Self::bytes_for(cfg, rows);
         let table = Self::specs(bytes);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let buf = cur.alloc_device("record", None).map_err(|e| match e {

@@ -216,6 +216,65 @@ pub struct Inkling2Weights {
     pub(crate) layers: Vec<Inkling2LayerWeights>,
 }
 
+/// The derived per-physical-layer weight rows (repacked copies), pure from
+/// the store's metadata.  The planner never calls device weight resolution;
+/// this helper mirrors the shape checks and tensor names `resolve` uses.
+pub(crate) fn derived_weight_rows(
+    store: &ModelStore,
+    cfg: &Inkling2TextConfig,
+) -> Result<Vec<Vec<BufRow>>, String> {
+    let h = cfg.hidden_size;
+    let l_num = cfg.num_hidden_layers;
+    let d_rel = cfg.d_rel;
+    let mut out = Vec::with_capacity(l_num);
+    for l in 0..l_num {
+        let is_global = cfg.is_global_layer(l);
+        let (nq, nkv, hd, rel_extent) = if is_global {
+            (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent)
+        } else {
+            (
+                cfg.swa_num_attention_heads,
+                cfg.swa_num_key_value_heads,
+                cfg.swa_head_dim,
+                cfg.sliding_window_size,
+            )
+        };
+        let q_dim = nq * hd;
+        let kv_dim = nkv * hd;
+        let lp = format!("model.llm.layers.{l}");
+        let wq_du = req_tensor(store, &format!("{lp}.attn.wq_du.weight"), &[q_dim, h], Dtype::BF16)?;
+        let wk_dv = req_tensor(store, &format!("{lp}.attn.wk_dv.weight"), &[kv_dim, h], Dtype::BF16)?;
+        let wv_dv = req_tensor(store, &format!("{lp}.attn.wv_dv.weight"), &[kv_dim, h], Dtype::BF16)?;
+        let gate_attn = req_tensor(store, &format!("{lp}.attn.gate_attn.weight"), &[q_dim, h], Dtype::BF16)?;
+        let attn_sink_proj = req_tensor(store, &format!("{lp}.attn.attn_sink_proj.weight"), &[nq, h], Dtype::BF16)?;
+        let wr_du = req_tensor(store, &format!("{lp}.attn.wr_du.weight"), &[nq * d_rel, h], Dtype::BF16)?;
+        let norms = if is_global {
+            Some((
+                req_tensor(store, &format!("{lp}.q_input_norm.weight"), &[h], Dtype::BF16)?,
+                req_tensor(store, &format!("{lp}.k_input_norm.weight"), &[h], Dtype::BF16)?,
+                req_tensor(store, &format!("{lp}.v_input_norm.weight"), &[h], Dtype::BF16)?,
+            ))
+        } else {
+            None
+        };
+        let mut rows = vec![
+            crate::weights::concat_row(
+                store,
+                &[wq_du, wr_du, gate_attn, attn_sink_proj],
+                256,
+                "qrg_sink_w",
+            ),
+            crate::weights::concat_row(store, &[wk_dv, wv_dv], 256, "kv_w"),
+            BufRow::device("rel_proj_t", (rel_extent * d_rel * 2).max(256)),
+        ];
+        if let Some((q, k, v)) = norms {
+            rows.push(crate::weights::concat_row(store, &[q, k, v], 0, "qkv_input_norm"));
+        }
+        out.push(rows);
+    }
+    Ok(out)
+}
+
 impl Inkling2Weights {
     pub fn resolve(
         store: &Arc<ModelStore>,
@@ -1643,7 +1702,7 @@ fn vision_out_row(bytes: usize) -> Result<DeviceBuf, String> {
 }
 
 /// The three lazily allocated prompt-logits buffers of one Inkling runner.
-fn prompt_logits_specs(h: usize, v_unpad: usize) -> BufTable {
+pub(crate) fn prompt_logits_specs(h: usize, v_unpad: usize) -> BufTable {
     BufTable::from_rows(
         "inkling2 prompt logits",
         [
@@ -1833,56 +1892,6 @@ pub struct Inkling2Runner {
 }
 
 impl Inkling2Runner {
-    /// Refuse a configuration whose state, workspace, drafter state, KV
-    /// budget and not-yet-resident weights do not fit `MemAvailable`, before
-    /// any of it is allocated (issue #55).  `Engine` calls this before it
-    /// starts the weight warmers, so nothing is in flight; weights already
-    /// mapped from a `tenyak-hold` holder count as resident.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn check_memory(
-        model_cfg: &ModelConfig,
-        store: &ModelStore,
-        max_tokens: usize,
-        slots: usize,
-        max_len: usize,
-        logits_rows: usize,
-        kv_cache: Option<usize>,
-        kv_dtype: KvDtype,
-        include_mtp: bool,
-    ) -> Result<(), String> {
-        let cfg = model_cfg
-            .as_inkling2()
-            .ok_or("Inkling2Runner requires an Inkling2Loop ModelConfig")?;
-        let paged = kv_cache.is_some();
-        let n_block = cfg.n_layers_per_attn_res_block.max(1);
-        let num_pre_loop_blocks = (0..cfg.loop_config.core_start)
-            .filter(|l| l.is_multiple_of(n_block))
-            .count();
-        let state_plan = Inkling2StatePool::plan(cfg, slots, max_len, paged, kv_dtype)?;
-        let state = state_plan.device_bytes();
-        let ws = Inkling2Workspace::plan_bytes(cfg, max_tokens, logits_rows, num_pre_loop_blocks);
-        let drafter = match (include_mtp, model_cfg.mtp.as_ref()) {
-            (true, Some(m)) if store.index.contains_key("mtp.fuse_weight") => {
-                crate::dspark::plan_state_bytes(m, slots, state_plan.max_len, paged).0
-            }
-            _ => 0,
-        };
-        let kv = kv_cache.unwrap_or(0);
-        let weights = store.warmable_bytes().saturating_sub(store.resident_bytes());
-        let g = |b: usize| crate::memguard::gib(b as u64);
-        crate::memguard::check_fits(
-            (state + ws + drafter + kv) as u64 + weights,
-            &format!(
-                "{slots} slots x {max_len} tokens (state {:.1} GiB, drafter state {:.1} GiB, workspace {:.1} GiB, KV budget {:.1} GiB, weights still to load {:.1} GiB)",
-                g(state),
-                g(drafter),
-                g(ws),
-                g(kv),
-                crate::memguard::gib(weights)
-            ),
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         model_cfg: &ModelConfig,
@@ -1896,6 +1905,7 @@ impl Inkling2Runner {
         kv_cache: Option<usize>,
         kv_dtype: KvDtype,
         include_mtp: bool,
+        plan: &crate::memplan::MemoryPlan,
     ) -> Result<Self, String> {
         let cfg = model_cfg
             .as_inkling2()
@@ -1988,12 +1998,15 @@ impl Inkling2Runner {
             let ds_bytes = dspark.as_ref().map_or(0, |d| {
                 d.state_device_bytes() + d.ws_device_bytes() + d.weight_device_bytes()
             });
-            let claimed = state.device_bytes()
-                + kv_cache.unwrap_or(0)
-                + ws.device_bytes()
-                + w.device_bytes()
-                + ds_bytes
-                + margin;
+            let actual_no_margin =
+                state.device_bytes() + plan.layout.kv_counted as usize + ws.device_bytes() + w.device_bytes() + ds_bytes + margin;
+            if plan.layout.warm_claim_without_slab as usize != actual_no_margin {
+                return Err(format!(
+                    "inkling2 memory plan drift: warmer claim {} vs actual {actual_no_margin}",
+                    plan.layout.warm_claim_without_slab
+                ));
+            }
+            let claimed = plan.layout.warm_claim_without_slab as usize;
             let budget = info.total_mem.saturating_sub(claimed) as u64;
             store.set_warm_budget(budget);
         }

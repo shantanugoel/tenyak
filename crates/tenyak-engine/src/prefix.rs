@@ -727,31 +727,34 @@ impl PrefixCache {
 
     /// Allocate a pool of `cfg.checkpoints * slots` snapshots for `engine`
     /// (call after the DFlash2 drafter, if any, is enabled: its ring is part
-    /// of a snapshot).
+    /// of a snapshot).  This direct form prepares its own effective prefix
+    /// config from a copy of the engine's plan (the scheduler uses
+    /// [`Self::new_prepared`] after recording the preparation on the engine).
     pub fn new(engine: &Engine, cfg: PrefixConfig) -> Result<Self, String> {
+        let mut plan = engine.memory_plan().clone();
+        let before = plan.auto_offs.len();
+        let eff = Engine::prepare_prefix_on_plan(
+            &mut plan,
+            engine.prefix_snapshot_bytes() as u64,
+            cfg.store_disk_bytes,
+            engine.rt.store.pending_warm_bytes(),
+            engine.kv_used() as u64,
+            crate::memguard::mem_available(),
+            crate::memguard::skip_requested(),
+            &cfg,
+        )?;
+        for a in plan.auto_offs.iter().skip(before) {
+            eprintln!("{}", a.line());
+        }
+        Self::new_prepared(engine, eff)
+    }
+
+    /// Allocate the prefix cache with an already prepared effective config.
+    pub(crate) fn new_prepared(engine: &Engine, cfg: PrefixConfig) -> Result<Self, String> {
         let raw_snap = engine.prefix_snapshot_bytes();
         let seg = if raw_snap == 0 { 0 } else { raw_snap.next_multiple_of(256) };
         let slots = engine.slots();
         let n = cfg.checkpoints * slots;
-        // the snapshot pool and the RAM store are allocated in full here;
-        // refuse them rather than be OOM-killed part-way (issue #55).  On a
-        // cold boot the weight warmers are still promoting, so what they have
-        // left to promote is spoken for too.  The engine is up, so the small
-        // margin, not the startup one.
-        let own = (n * seg + cfg.store_bytes) as u64;
-        if own > 0 {
-            let pending = engine.store().pending_warm_bytes();
-            crate::memguard::check_fits_margin(
-                own + pending,
-                crate::memguard::LATE_MARGIN,
-                &format!(
-                    "the prefix cache ({n} snapshots of {:.1} MiB + a {:.1} GiB store; {:.1} GiB of weights still loading)",
-                    seg as f64 / 1048576.0,
-                    crate::memguard::gib(cfg.store_bytes as u64),
-                    crate::memguard::gib(pending)
-                ),
-            )?;
-        }
         let table = Self::specs(n, seg);
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
         let mut bufs = Vec::with_capacity(n);
@@ -2181,6 +2184,60 @@ impl PrefixCache {
 }
 
 impl Engine {
+    /// Prepare a prefix config against the retained plan: mandatory
+    /// snapshots/ring check against LATE_MARGIN; requested RAM is dropped as
+    /// a whole to 0 when its 8 GiB floor fails (never shrunk), keeping
+    /// snapshots and the configured disk tier.
+    pub(crate) fn prepare_prefix_on_plan(
+        plan: &mut crate::memplan::MemoryPlan,
+        raw_snapshot_bytes: u64,
+        disk_budget: u64,
+        pending_warm: u64,
+        mapped_pool: u64,
+        available: Option<u64>,
+        skip: bool,
+        cfg: &PrefixConfig,
+    ) -> Result<PrefixConfig, String> {
+        let effective_ram = plan
+            .prepare_prefix(
+                cfg.checkpoints,
+                cfg.store_bytes as u64,
+                cfg.store_dir.is_some(),
+                disk_budget,
+                raw_snapshot_bytes,
+                available,
+                skip,
+                pending_warm,
+                mapped_pool,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut eff = cfg.clone();
+        eff.store_bytes = effective_ram as usize;
+        Ok(eff)
+    }
+
+    /// [`Self::prepare_prefix_on_plan`] on this engine's retained plan, logging
+    /// any new downgrade lines and updating its effective peak.
+    pub(crate) fn prepare_prefix_config(&mut self, cfg: &PrefixConfig) -> Result<PrefixConfig, String> {
+        let pending_warm = self.rt.store.pending_warm_bytes();
+        let mapped = self.kv_used() as u64;
+        let available = crate::memguard::mem_available();
+        let skip = crate::memguard::skip_requested();
+        let raw_snapshot_bytes = self.prefix_snapshot_bytes() as u64;
+        let eff = Self::prepare_prefix_on_plan(
+            &mut self.rt.memory_plan,
+            raw_snapshot_bytes,
+            cfg.store_disk_bytes,
+            pending_warm,
+            mapped,
+            available,
+            skip,
+            cfg,
+        )?;
+        self.rt.memory_plan.log_pending_auto_offs();
+        Ok(eff)
+    }
+
     /// The device pieces a prefix-cache snapshot holds for `slot`.
     pub(crate) fn prefix_pieces(&self, slot: usize) -> Vec<(*mut c_void, usize)> {
         self.runner.prefix_pieces(slot)

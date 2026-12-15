@@ -130,8 +130,11 @@ fn usage() -> ! {
  resumes from that state, copied over if it is in another slot)
   --no-prefix-cache         prefill every prompt from scratch
   --prefix-checkpoints N    recurrent-state snapshots in the pool, per slot
-                            (default 4, ~62 MiB each); 0 keeps only each
-                            slot's live end
+                            (default 4; each snapshot is the slot's aligned
+                            state, ~62 MiB on Qwen4, ~177 MiB on Inkling, +10.3
+                            MiB with DFlash2; the pool is slots x checkpoints
+                            segments, counted outside --kv-cache-gb too); 0 keeps
+                            only each slot's live end
   --prefix-min-split N      a chat message boundary (end of the system and
                             tools block, start of the last user message) is
                             snapshotted only N+ tokens past the previous
@@ -144,18 +147,24 @@ fn usage() -> ! {
                             kept per slot), so a next turn that arrives before the
                             reply is done resumes near its end instead of at the
                             end of the prompt (default 64; 0: off)
-  --prefix-cache-gb G       a prefix store of G GiB, allocated at startup: an
-                            idle slot about to lose its cached state (another
-                            conversation takes it, or --kv-cache-gb evicts it)
-                            is copied there at its actual length, and prompts
-                            resume from it too, so more conversations stay
-                            warm than there are slots (default: none)
+  --prefix-cache-gb G       a prefix store RAM arena of G GiB (whole 2 MiB
+                            blocks), allocated at startup: an idle slot about to
+                            lose its cached state (another conversation takes it,
+                            or --kv-cache-gb evicts it) is copied there at its
+                            actual length, and prompts resume from it too, so more
+                            conversations stay warm than there are slots (default:
+                            none).  It is held to the 8 GiB optional floor: below
+                            it the whole request drops to 0 with one [memory]
+                            auto-off line, keeping snapshots and the disk tier
   --prefix-store-dir DIR    O_DIRECT disk spill tier for the prefix store (must
                             live on an O_DIRECT-capable filesystem, e.g. NVMe):
                             keeps warm entries on disk without touching the OS
-                            page cache (default: off)
+                            page cache (default: off); it allocates a 4 x 64 MiB
+                            (4 x 4 MiB below a 512 MiB budget) pinned staging
+                            ring, and works with --prefix-cache-gb 0 (disk-only)
   --prefix-store-gb G       byte budget in GiB for --prefix-store-dir
-                            (default: 64 when --prefix-store-dir is set)
+                            (default: 64 when --prefix-store-dir is set; disk
+                            capacity is not RAM)
   --prefix-store-ttl S      TTL in seconds for disk entries (default: 604800 =
                             7 days; 0 disables expiry)
   --prefix-store-trust-build
@@ -198,8 +207,9 @@ fn usage() -> ! {
   --no-preserve-thinking    drop earlier turns' reasoning from the prompt
 
  images and video
-  --no-vision               do not build the vision tower (saves ~1 GB);
-                            image and video parts are then refused
+  --no-vision               do not build the vision tower (saves its workspace,
+                            ~0.17 GiB on Qwen4 and ~0.35 GiB on Inkling); image
+                            and video parts are then refused
   --vision-max-patches N    patches the tower allocates for (default 4096); a
                             larger image or video frame is scaled down to fit
   --no-video                refuse video parts even with the tower built
@@ -584,7 +594,11 @@ fn main() {
             info.prefix_store_bytes / conv(4096).max(1),
             info.prefix_store_bytes / conv(32768).max(1)
         );
-    } else if a.prefix_cache_gb.is_some_and(|g| g > 0.0) {
+    } else if a.prefix_cache && a.prefix_store_dir.is_some() {
+        eprintln!("prefix store RAM: off (effective 0 bytes; disk-only tier keeps the configured budget)");
+    } else if a.prefix_cache && a.prefix_cache_gb.is_some_and(|g| g > 0.0) {
+        eprintln!("prefix store RAM: off (effective 0 bytes)");
+    } else if !a.prefix_cache && a.prefix_cache_gb.is_some_and(|g| g > 0.0) {
         eprintln!("prefix store off (the prefix cache is off)");
     }
     if info.prefix_store_disk_bytes > 0 {

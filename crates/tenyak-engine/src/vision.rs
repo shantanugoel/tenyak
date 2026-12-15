@@ -470,7 +470,7 @@ unsafe fn at(p: *mut c_void, bytes: usize) -> *mut c_void {
 
 // ------------------------------------------------------------- workspace
 
-struct VisionWorkspace {
+pub(crate) struct VisionWorkspace {
     /// `[P, patch_elems]` bf16 — the patchified pixels.
     pixel: DeviceBuf,
     /// `[P, hidden]` bf16 — the residual stream.
@@ -526,7 +526,7 @@ impl VisionWorkspace {
     /// `mout`, every one device memory with the 256-byte floor.  `cos` / `sin`
     /// are sized once for `max_patches`; `cu` starts at 4096 bytes and grows
     /// ([`grow_cu`]) when an image set needs more segment boundaries.
-    fn specs(cfg: &TowerConfig, max_patches: usize) -> Vec<BufRow> {
+    pub(crate) fn specs(cfg: &TowerConfig, max_patches: usize) -> Vec<BufRow> {
         let p = max_patches.max(1);
         let h = cfg.hidden_size;
         let bf = |rows: usize, cols: usize| rows * cols * 2;

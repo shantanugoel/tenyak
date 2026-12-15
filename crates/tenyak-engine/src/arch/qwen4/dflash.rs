@@ -211,6 +211,151 @@ fn e4m3_rn(x: f32) -> u8 {
     code
 }
 
+/// One checked 256-aligned layout walk for the DFlash2 checkpoint: validates
+/// every tensor span against the file length and computes the packed device
+/// weight length and each tensor's offset in it.  No payload is read; the
+/// loader must build the same bytes in the same order.
+#[derive(Clone, Debug)]
+pub(crate) struct DflashLayout {
+    pub file_len: u64,
+    pub packed_len: u64,
+}
+
+pub(crate) fn dflash_layout(
+    file_len: u64,
+    hdr: &ShardHeader,
+    vocab: usize,
+) -> Result<DflashLayout, String> {
+    let data_len = file_len
+        .checked_sub(hdr.data_start as u64)
+        .ok_or("dflash: header longer than the file")?;
+    let meta = |name: &str, numel: usize| -> Result<(u64, u64), String> {
+        let m = hdr.tensors.get(name).ok_or_else(|| format!("dflash: missing tensor {name}"))?;
+        let len = m
+            .end
+            .checked_sub(m.start)
+            .ok_or_else(|| format!("dflash: {name} has a reversed byte span"))?;
+        let expected = numel.checked_mul(2).ok_or_else(|| format!("dflash: {name} bytes overflow"))?;
+        if len != expected {
+            return Err(format!("dflash: {name} has {len} bytes, expected {expected}"));
+        }
+        let end = hdr
+            .data_start
+            .checked_add(m.end)
+            .ok_or_else(|| format!("dflash: {name} span overflows usize"))?;
+        if end as u64 > file_len || m.end as u64 > data_len || m.start > m.end {
+            return Err(format!("dflash: {name} span [{}..{}) is outside the {file_len}-byte file", m.start, m.end));
+        }
+        Ok((len as u64, m.end as u64))
+    };
+    let mut host_len = 0u64;
+    let mut push = |names: &[(&str, usize)]| -> Result<u64, String> {
+        host_len = host_len
+            .checked_add(255)
+            .map(|v| v & !255)
+            .ok_or("dflash: packed layout alignment overflows u64")?;
+        let at = host_len;
+        for &(name, numel) in names {
+            let (len, _) = meta(name, numel)?;
+            host_len = host_len
+                .checked_add(len)
+                .ok_or("dflash: packed layout overflows u64")?;
+        }
+        Ok(at)
+    };
+    for l in 0..NL {
+        let p = |s: &str| format!("layers.{l}.{s}");
+        let qkv = [p("self_attn.q_proj.weight"), p("self_attn.k_proj.weight"), p("self_attn.v_proj.weight")];
+        let qkv_ref: Vec<(&str, usize)> = qkv
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), if i == 0 { H * H } else { 256 * H }))
+            .collect();
+        push(&qkv_ref)?;
+        push(&[(&p("self_attn.o_proj.weight"), H * H)])?;
+        push(&[(&p("mlp.gate_proj.weight"), FF * H)])?;
+        push(&[(&p("mlp.up_proj.weight"), FF * H)])?;
+        push(&[(&p("mlp.down_proj.weight"), H * FF)])?;
+        push(&[(&p("input_layernorm.weight"), H)])?;
+        push(&[(&p("post_attention_layernorm.weight"), H)])?;
+        push(&[(&p("self_attn.q_norm.weight"), 128)])?;
+        push(&[(&p("self_attn.k_norm.weight"), 128)])?;
+        push(&[(&p("attention_conv.base_kernel"), 4 * H)])?;
+        push(&[(&p("attention_conv.kernel_projection.weight"), 512 * H)])?;
+        push(&[(&p("mlp_conv.base_kernel"), 4 * H)])?;
+        push(&[(&p("mlp_conv.kernel_projection.weight"), 512 * H)])?;
+    }
+    push(&[("fc.weight", H * NTAP * H)])?;
+    push(&[("hidden_norm.weight", H)])?;
+    push(&[("norm.weight", H)])?;
+    push(&[("candidate_selector.hidden_projection.weight", RANK * H)])?;
+    push(&[("candidate_selector.predecessor_codebook", vocab * RANK)])?;
+    push(&[("candidate_selector.successor_codebook", vocab * RANK)])?;
+    {
+        let mut names = Vec::new();
+        for l in 0..NL {
+            names.push((format!("layers.{l}.self_attn.k_proj.weight"), 256 * H));
+            names.push((format!("layers.{l}.self_attn.v_proj.weight"), 256 * H));
+        }
+        let refs: Vec<(&str, usize)> = names.iter().map(|(n, e)| (n.as_str(), *e)).collect();
+        push(&refs)?;
+    }
+    {
+        let mut names = Vec::new();
+        for l in 0..NL {
+            names.push((format!("layers.{l}.self_attn.k_norm.weight"), 128));
+        }
+        let refs: Vec<(&str, usize)> = names.iter().map(|(n, e)| (n.as_str(), *e)).collect();
+        push(&refs)?;
+    }
+    let packed_len = host_len;
+    Ok(DflashLayout { file_len, packed_len })
+}
+
+/// Read only the bounded header of `dir/model.safetensors` and compute its
+/// checked packed length (no payload read).  `Ok(None)` when the directory has
+/// no weight file or it is empty.
+pub fn dflash_meta(dir: &Path) -> Result<Option<(u64, u64)>, String> {
+    use std::io::Read;
+    let path = dir.join("model.safetensors");
+    let file_len = match std::fs::metadata(&path) {
+        Ok(m) => m.len(),
+        Err(_) => return Ok(None),
+    };
+    if file_len == 0 {
+        return Ok(None);
+    }
+    let mut f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut first = [0u8; 8];
+    f.read_exact(&mut first).map_err(|e| format!("{}: {e}", path.display()))?;
+    let n64 = u64::from_le_bytes(first);
+    if 8u64
+        .checked_add(n64)
+        .is_none_or(|e| e > file_len)
+    {
+        return Err(format!("dflash: header length {n64} exceeds the {file_len}-byte file"));
+    }
+    let n = usize::try_from(n64).map_err(|_| format!("dflash: header length {n64} exceeds usize"))?;
+    let total = n
+        .checked_add(8)
+        .ok_or_else(|| format!("dflash: header length {n64} overflows usize"))?;
+    let mut buf = vec![0u8; total];
+    buf[..8].copy_from_slice(&first);
+    f.read_exact(&mut buf[8..]).map_err(|e| format!("{}: {e}", path.display()))?;
+    // ShardHeader::parse checks 8 + n <= buf.len() and parses only the header
+    let hdr = ShardHeader::parse(&buf)?;
+    // vocab is validated by the layout walk against the checkpoint's own
+    // codebook sizes; the drafter's target vocabulary comes from the model.
+    // Read the vocab from the successor codebook's shape when present.
+    let vocab = hdr
+        .tensors
+        .get("candidate_selector.successor_codebook")
+        .and_then(|m| m.shape.first().copied())
+        .ok_or("dflash: missing candidate_selector.successor_codebook")?;
+    let layout = dflash_layout(file_len, &hdr, vocab)?;
+    Ok(Some((layout.file_len, layout.packed_len)))
+}
+
 /// `(offset, own byte length)` of the drafter's GEMM weights, from their
 /// shapes.  The length must be the tensor's own, not the distance to the next
 /// pushed offset: `push` interleaves norms, conv base kernels and the 242 MiB
@@ -299,6 +444,7 @@ impl DflashDraft {
         let path = dir.join("model.safetensors");
         let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let hdr = ShardHeader::parse(&file)?;
+        let checked_layout = dflash_layout(file.len() as u64, &hdr, vocab)?;
         let mut hdr_hash: u64 = 0xcbf29ce484222325;
         for &b in &file[..hdr.data_start] {
             hdr_hash ^= b as u64;
@@ -375,6 +521,13 @@ impl DflashDraft {
         }
         let kv_all = push(&mut host, &kv_parts);
         let knorm_all = push(&mut host, &kn_parts);
+        if host.len() as u64 != checked_layout.packed_len {
+            return Err(format!(
+                "dflash: packed layout {} bytes, loader built {} bytes",
+                checked_layout.packed_len,
+                host.len()
+            ));
+        }
         // The drafter's buffers, in the order they are allocated (every row
         // carries `dbuf`'s 16-byte floor).
         let fp8 = std::env::var("TENYAK_DFLASH_FP8").map(|v| v == "1").unwrap_or(false);
