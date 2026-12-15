@@ -219,9 +219,6 @@ fn e4m3_rn(x: f32) -> u8 {
 pub(crate) struct DflashLayout {
     pub file_len: u64,
     pub packed_len: u64,
-    /// Tensor name -> `(offset in packed host vector, byte length)`.
-    #[allow(dead_code)]
-    pub offsets: std::collections::HashMap<String, (u64, u64)>,
 }
 
 pub(crate) fn dflash_layout(
@@ -232,15 +229,15 @@ pub(crate) fn dflash_layout(
     let data_len = file_len
         .checked_sub(hdr.data_start as u64)
         .ok_or("dflash: header longer than the file")?;
-    let mut offsets = std::collections::HashMap::new();
     let meta = |name: &str, numel: usize| -> Result<(u64, u64), String> {
         let m = hdr.tensors.get(name).ok_or_else(|| format!("dflash: missing tensor {name}"))?;
         let len = m
             .end
             .checked_sub(m.start)
             .ok_or_else(|| format!("dflash: {name} has a reversed byte span"))?;
-        if len != numel * 2 {
-            return Err(format!("dflash: {name} has {len} bytes, expected {}", numel * 2));
+        let expected = numel.checked_mul(2).ok_or_else(|| format!("dflash: {name} bytes overflow"))?;
+        if len != expected {
+            return Err(format!("dflash: {name} has {len} bytes, expected {expected}"));
         }
         let end = hdr
             .data_start
@@ -253,11 +250,13 @@ pub(crate) fn dflash_layout(
     };
     let mut host_len = 0u64;
     let mut push = |names: &[(&str, usize)]| -> Result<u64, String> {
-        host_len = host_len.next_multiple_of(256);
+        host_len = host_len
+            .checked_add(255)
+            .map(|v| v & !255)
+            .ok_or("dflash: packed layout alignment overflows u64")?;
         let at = host_len;
         for &(name, numel) in names {
             let (len, _) = meta(name, numel)?;
-            offsets.insert(name.to_string(), (host_len, len));
             host_len = host_len
                 .checked_add(len)
                 .ok_or("dflash: packed layout overflows u64")?;
@@ -310,7 +309,7 @@ pub(crate) fn dflash_layout(
         push(&refs)?;
     }
     let packed_len = host_len;
-    Ok(DflashLayout { file_len, packed_len, offsets })
+    Ok(DflashLayout { file_len, packed_len })
 }
 
 /// Read only the bounded header of `dir/model.safetensors` and compute its
@@ -329,11 +328,18 @@ pub fn dflash_meta(dir: &Path) -> Result<Option<(u64, u64)>, String> {
     let mut f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut first = [0u8; 8];
     f.read_exact(&mut first).map_err(|e| format!("{}: {e}", path.display()))?;
-    let n = u64::from_le_bytes(first) as usize;
-    if 8u64.checked_add(n as u64).is_some_and(|e| e > file_len) {
-        return Err(format!("dflash: header length {n} exceeds the {file_len}-byte file"));
+    let n64 = u64::from_le_bytes(first);
+    if 8u64
+        .checked_add(n64)
+        .is_none_or(|e| e > file_len)
+    {
+        return Err(format!("dflash: header length {n64} exceeds the {file_len}-byte file"));
     }
-    let mut buf = vec![0u8; 8 + n];
+    let n = usize::try_from(n64).map_err(|_| format!("dflash: header length {n64} exceeds usize"))?;
+    let total = n
+        .checked_add(8)
+        .ok_or_else(|| format!("dflash: header length {n64} overflows usize"))?;
+    let mut buf = vec![0u8; total];
     buf[..8].copy_from_slice(&first);
     f.read_exact(&mut buf[8..]).map_err(|e| format!("{}: {e}", path.display()))?;
     // ShardHeader::parse checks 8 + n <= buf.len() and parses only the header

@@ -735,6 +735,8 @@ impl PrefixCache {
         let before = plan.auto_offs.len();
         let eff = Engine::prepare_prefix_on_plan(
             &mut plan,
+            engine.prefix_snapshot_bytes() as u64,
+            cfg.store_disk_bytes,
             engine.rt.store.pending_warm_bytes(),
             engine.kv_used() as u64,
             crate::memguard::mem_available(),
@@ -2188,6 +2190,8 @@ impl Engine {
     /// snapshots and the configured disk tier.
     pub(crate) fn prepare_prefix_on_plan(
         plan: &mut crate::memplan::MemoryPlan,
+        raw_snapshot_bytes: u64,
+        disk_budget: u64,
         pending_warm: u64,
         mapped_pool: u64,
         available: Option<u64>,
@@ -2199,6 +2203,8 @@ impl Engine {
                 cfg.checkpoints,
                 cfg.store_bytes as u64,
                 cfg.store_dir.is_some(),
+                disk_budget,
+                raw_snapshot_bytes,
                 available,
                 skip,
                 pending_warm,
@@ -2217,8 +2223,11 @@ impl Engine {
         let mapped = self.kv_used() as u64;
         let available = crate::memguard::mem_available();
         let skip = crate::memguard::skip_requested();
+        let raw_snapshot_bytes = self.prefix_snapshot_bytes() as u64;
         let eff = Self::prepare_prefix_on_plan(
             &mut self.rt.memory_plan,
+            raw_snapshot_bytes,
+            cfg.store_disk_bytes,
             pending_warm,
             mapped,
             available,

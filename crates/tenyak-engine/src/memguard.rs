@@ -72,7 +72,7 @@ impl MarginPolicy {
     };
 
     pub const fn hc_floor(&self) -> u64 {
-        self.optional_floor.saturating_add(self.hc_drift)
+        self.optional_floor + self.hc_drift
     }
 
     /// The minimum initial `MemAvailable` to boot a configuration whose
@@ -87,7 +87,9 @@ impl MarginPolicy {
         if skip {
             return true;
         }
-        available.is_none_or(|a| self.required_min(required_peak) <= a)
+        available.is_none_or(|a| {
+            (required_peak as u128) + (self.startup_unmodeled as u128) <= a as u128
+        })
     }
 
     /// Minimum initial `MemAvailable` to keep a candidate whose whole-machine
@@ -102,7 +104,7 @@ impl MarginPolicy {
         if skip {
             return true;
         }
-        available.is_none_or(|a| peak.saturating_add(floor) <= a)
+        available.is_none_or(|a| (peak as u128) + (floor as u128) <= a as u128)
     }
 
     /// The corrected static forecast (bytes) for an optional candidate:
@@ -116,7 +118,7 @@ impl MarginPolicy {
         gap: u64,
     ) -> Option<i128> {
         total.map(|t| {
-            let adjusted = peak.max(historical_subtotal.saturating_add(gap));
+            let adjusted = (peak as u128).max(historical_subtotal as u128 + gap as u128);
             t as i128 - adjusted as i128
         })
     }
@@ -143,6 +145,10 @@ pub fn mem_total() -> Option<u64> {
 }
 
 pub fn gib(b: u64) -> f64 {
+    b as f64 / (1u64 << 30) as f64
+}
+
+pub fn gib128(b: u128) -> f64 {
     b as f64 / (1u64 << 30) as f64
 }
 

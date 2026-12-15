@@ -11,7 +11,7 @@ use tenyak_model::{
     Inkling2MtpConfig, Inkling2TextConfig, Inkling2VisionConfig, TextConfig, VisionConfig,
 };
 
-use crate::memguard::{MarginPolicy, QWEN_GAP, INKLING_GAP};
+use crate::memguard::{gib128, MarginPolicy, QWEN_GAP, INKLING_GAP};
 use crate::memplan::plan::{Phase, PhaseKind, PlannedRow};
 use crate::memplan::layout;
 
@@ -73,12 +73,30 @@ pub struct DflashInfo {
 pub struct PrefixInfo {
     /// Snapshots per slot (`--prefix-checkpoints`); 0 keeps only live ends.
     pub checkpoints: usize,
-    /// Requested RAM arena bytes, already normalized to whole 2 MiB blocks
-    /// (an explicit positive sub-block request is an input error).
+    /// Requested RAM arena bytes: a positive sub-block request is invalid and
+    /// requests of at least one 2 MiB block round down to whole blocks in the
+    /// plan, matching `Store::new`.
     pub store_ram_requested: u64,
     /// Disk tier configured: the tier's ring is allocated.
     pub disk_dir: bool,
     pub disk_budget: u64,
+}
+
+
+/// Match `Store::new`: zero stays zero; an explicit positive request
+/// smaller than one 2 MiB block is an input error; larger requests round down
+/// to whole 2 MiB blocks.
+pub fn normalize_prefix_ram(raw: u64) -> Result<u64, PlanError> {
+    let block = crate::prefixstore::BLOCK as u64;
+    if raw == 0 {
+        return Ok(0);
+    }
+    if raw < block {
+        return Err(PlanError::Invalid(format!(
+            "prefix store: {raw} bytes is less than one {block}-byte block"
+        )));
+    }
+    Ok((raw / block) * block)
 }
 
 /// Resolved weight-store facts.
@@ -119,15 +137,7 @@ impl CodedInfo {
     pub fn both_bytes(&self) -> u64 {
         self.both_rows.first().map_or(0, |r| r.spec.bytes as u64)
     }
-    pub fn dense_pack_bytes(&self) -> u64 {
-        self.dense_rows.iter().map(|r| r.spec.bytes as u64).sum()
-    }
-    pub fn both_pack_bytes(&self) -> u64 {
-        self.both_rows.iter().map(|r| r.spec.bytes as u64).sum()
-    }
-    pub fn hc_bytes(&self) -> u64 {
-        self.both_bytes().saturating_sub(self.dense_bytes())
-    }
+
 }
 
 /// Resolved Qwen4 metadata the pure layout needs.
@@ -363,7 +373,6 @@ pub struct Projections {
     pub dense: Option<CandidateCheck>,
     pub hc: Option<CandidateCheck>,
     pub ram: Option<CandidateCheck>,
-    pub warmer_reason: Option<String>,
     pub available: Option<u64>,
     pub total: Option<u64>,
     pub effective: EffectiveChoices,
@@ -502,36 +511,7 @@ impl MemoryPlan {
     /// The winning substep's reconcilable rows and limiting row for a refusal
     /// or diagnostic (owner, row, bytes, phase, sum).
     pub fn peak_summary(&self) -> String {
-        let phase = self.phase(self.peak_phase);
-        let Some(s) = phase.peak_substep() else {
-            return format!("{} peak {} bytes", self.peak_phase.name(), phase.peak_bytes);
-        };
-        let mut by_owner = std::collections::BTreeMap::new();
-        for &id in &s.rows {
-            let r = &self.rows[id];
-            if let Ok(b) = r.charge() {
-                if b > 0 {
-                    *by_owner.entry(r.owner).or_insert(0u64) += b;
-                }
-            }
-        }
-        let owners: Vec<String> = by_owner
-            .iter()
-            .map(|(o, b)| format!("{o}={b}"))
-            .collect();
-        let limit = s
-            .limiting
-            .map(|(o, n, b)| format!("limiting row {o}:{n} = {b} bytes"))
-            .unwrap_or_else(|| "no limiting row".into());
-        format!(
-            "phase={} substep={} bytes={} sum_check={} {} owners[{}]",
-            phase.kind.name(),
-            s.name,
-            s.bytes,
-            s.totals.bytes,
-            limit,
-            owners.join(" ")
-        )
+        crate::memplan::report::format_peak_table(self)
     }
 
     /// Project static and live checks and choose effective options.  This is
@@ -550,15 +530,10 @@ impl MemoryPlan {
         let skip = snapshot.skip;
 
         // Structural validation of the requested RAM store happens even under
-        // pressure: 0 is valid, positive bytes must be whole 2 MiB blocks.
-        let block = crate::prefixstore::BLOCK as u64;
+        // pressure: 0 is valid, a positive sub-block request is invalid, and
+        // requests of at least one block round down exactly as `Store::new`.
         let raw_ram = inputs.prefix.as_ref().map(|p| p.store_ram_requested).unwrap_or(0);
-        if raw_ram > 0 && !raw_ram.is_multiple_of(block) {
-            return Err(PlanError::Invalid(format!(
-                "prefix store: {raw_ram} bytes is not a whole {block}-byte block"
-            )));
-        }
-        let ram_requested = raw_ram;
+        let ram_requested = normalize_prefix_ram(raw_ram)?;
         let snapshots = inputs.prefix.is_some();
         let disk = inputs.prefix.as_ref().is_some_and(|p| p.disk_dir);
         let coded = &inputs.coded;
@@ -594,8 +569,9 @@ impl MemoryPlan {
             self.auto_offs = Vec::new();
             return Ok(());
         }
+        let required_min_u128 = required_peak as u128 + policy.startup_unmodeled as u128;
         let required_static_ok = match total {
-            Some(t) => t >= required_min,
+            Some(t) => required_min_u128 <= t as u128,
             None => true,
         };
         let required_static_reason = if required_static_ok {
@@ -616,7 +592,8 @@ impl MemoryPlan {
             self.projections.required_static_ok = false;
             self.projections.required_static_reason = required_static_reason.clone();
             self.projections.required_refusal = required_static_reason;
-            self.projections.required_deficit = required_min.saturating_sub(t);
+            self.projections.required_deficit =
+                required_min_u128.saturating_sub(t as u128).min(u64::MAX as u128) as u64;
             self.projections.total = total;
             self.projections.available = avail;
             self.projections.effective = EffectiveChoices {
@@ -651,11 +628,13 @@ impl MemoryPlan {
             None
         };
         if let Some(reason) = &live_refusal {
+            let a = avail.unwrap_or(0);
             self.projections.required_peak = required_peak;
             self.projections.required_min_available = required_min;
             self.projections.required_static_ok = true;
             self.projections.required_refusal = Some(reason.clone());
-            self.projections.required_deficit = required_min.saturating_sub(avail.unwrap_or(0));
+            self.projections.required_deficit =
+                required_min_u128.saturating_sub(a as u128).min(u64::MAX as u128) as u64;
             self.projections.total = total;
             self.projections.available = avail;
         }
@@ -667,9 +646,11 @@ impl MemoryPlan {
         let warm_claim_base = self.layout.warm_claim_without_slab;
         let warmer_ok = |slab: u64| -> Result<(), String> {
             let Some(t) = total else { return Ok(()) };
-            let claimed = warm_claim_base.saturating_add(slab);
+            let claimed = warm_claim_base
+                .checked_add(slab)
+                .ok_or_else(|| "warmer claim overflows u64".to_string())?;
             let budget = t.saturating_sub(claimed);
-            if budget < warmable_for_budget {
+            if (budget as u128) < warmable_for_budget as u128 {
                 Err(format!(
                     "the warmer needs {:.4} GiB of weights but the budget would be {:.4} GiB (total {:.4} GiB - claimed {:.4} GiB)",
                     crate::memguard::gib(warmable_for_budget),
@@ -689,8 +670,11 @@ impl MemoryPlan {
                                ram: u64,
                                slope_h: u64|
          -> Result<CandidateCheck, String> {
-            let whole_peak = self.layout.candidate_peak(kind, ram);
-            let h = h_base.saturating_add(slope_h).saturating_add(ram);
+            let whole_peak = self.layout.candidate_peak(kind, ram)?;
+            let h = h_base
+                .checked_add(slope_h)
+                .and_then(|v| v.checked_add(ram))
+                .ok_or_else(|| "historical subtotal overflows u64".to_string())?;
             // Static capacity holds every optional feature to the 8 GiB
             // forecast; live admission holds HC to 9 GiB (its 1 GiB drift).
             let static_floor = policy.optional_floor;
@@ -704,13 +688,13 @@ impl MemoryPlan {
                 Some(t) => {
                     let forecast = policy.corrected_forecast(Some(t), whole_peak, h, gap).unwrap_or(0);
                     if forecast < static_floor as i128 {
-                        let adjusted = whole_peak.max(h.saturating_add(gap));
+                        let adjusted = (whole_peak as u128).max(h as u128 + gap as u128);
                         reason = Some(format!(
                             "static capacity: corrected forecast {:.4} GiB < {:.4} GiB floor (T {:.4} GiB, H+gap {:.4} GiB, total {:.4} GiB)",
-                            crate::memguard::gib(forecast.max(0) as u64),
+                            gib128(forecast.max(0) as u128),
                             crate::memguard::gib(static_floor),
                             crate::memguard::gib(whole_peak),
-                            crate::memguard::gib(adjusted),
+                            gib128(adjusted),
                             crate::memguard::gib(t)
                         ));
                         false
@@ -734,12 +718,12 @@ impl MemoryPlan {
             let live_ok = if skip {
                 true
             } else if let Some(a) = avail {
-                if whole_peak.saturating_add(live_floor) > a {
+                if (whole_peak as u128) + (live_floor as u128) > a as u128 {
                     if reason.is_none() {
-                        let head = a.saturating_sub(whole_peak);
+                        let head = (a as u128).saturating_sub(whole_peak as u128);
                         reason = Some(format!(
                             "live headroom {:.4} GiB < {:.4} GiB floor (peak {:.4} GiB, MemAvailable {:.4} GiB)",
-                            crate::memguard::gib(head),
+                            gib128(head),
                             crate::memguard::gib(live_floor),
                             crate::memguard::gib(whole_peak),
                             crate::memguard::gib(a)
@@ -792,30 +776,31 @@ impl MemoryPlan {
             v
         };
         let mut cache: Vec<(CandidateKind, u64, CandidateCheck)> = Vec::new();
-        let mut check_of = |kind: CandidateKind, ram: u64| -> CandidateCheck {
-            if let Some((_, _, c)) = cache.iter().find(|(k, r, _)| *k == kind && *r == ram) {
-                return c.clone();
+        for &ram in &ram_modes {
+            if dense_planned && hc_planned {
+                let c = check_candidate("dense+hc", CandidateKind::Hc, ram, coded.both_bytes())
+                    .map_err(PlanError::Invalid)?;
+                cache.push((CandidateKind::Hc, ram, c));
             }
-            let slope = match kind {
-                CandidateKind::Dense => coded.dense_bytes(),
-                CandidateKind::Hc => coded.both_bytes(),
-                CandidateKind::Ram => 0,
-            };
-            let c = check_candidate(
-                match kind {
-                    CandidateKind::Dense => "dense",
-                    CandidateKind::Hc => "dense+hc",
-                    CandidateKind::Ram => "prefix RAM",
-                },
-                kind,
-                ram,
-                slope,
-            )
-            .unwrap_or_else(|_| unreachable!());
-            cache.push((kind, ram, c.clone()));
-            c
+            if dense_planned {
+                let c = check_candidate("dense", CandidateKind::Dense, ram, coded.dense_bytes())
+                    .map_err(PlanError::Invalid)?;
+                cache.push((CandidateKind::Dense, ram, c));
+            }
+            if ram > 0 {
+                let c = check_candidate("prefix RAM", CandidateKind::Ram, ram, 0)
+                    .map_err(PlanError::Invalid)?;
+                cache.push((CandidateKind::Ram, ram, c));
+            }
+        }
+        let check_of = |kind: CandidateKind, ram: u64| -> CandidateCheck {
+            cache
+                .iter()
+                .find(|(k, r, _)| *k == kind && *r == ram)
+                .map(|(_, _, c)| c.clone())
+                .expect("candidate cache is populated before selection")
         };
-        let eval_opt = |o: &Opt, live: bool, check_of: &mut dyn FnMut(CandidateKind, u64) -> CandidateCheck| -> bool {
+        let eval_opt = |o: &Opt, live: bool, check_of: &dyn Fn(CandidateKind, u64) -> CandidateCheck| -> bool {
             match o.kind {
                 None => true, // raw with no RAM can never fail an optional check
                 Some(kind) => {
@@ -827,7 +812,7 @@ impl MemoryPlan {
         let mut static_eff = None;
         'outer_static: for &ram in &ram_modes {
             for o in build_opts(ram) {
-                if eval_opt(&o, false, &mut check_of) {
+                if eval_opt(&o, false, &check_of) {
                     static_eff = Some(EffectiveChoices {
                         dense_coded: o.dense,
                         hc_coded: o.hc,
@@ -849,7 +834,7 @@ impl MemoryPlan {
         let mut eff_opt = None;
         'outer_live: for &ram in &ram_modes {
             for o in build_opts(ram) {
-                if eval_opt(&o, true, &mut check_of) {
+                if eval_opt(&o, true, &check_of) {
                     eff_opt = Some(EffectiveChoices {
                         dense_coded: o.dense,
                         hc_coded: o.hc,
@@ -862,16 +847,21 @@ impl MemoryPlan {
             }
         }
         let eff = eff_opt.ok_or_else(|| PlanError::Invalid("no candidate matched".into()))?;
-
-        // Candidate checks to report: the dense/HC checks at the effective
-        // RAM setting, and the requested-RAM check when one was asked for.
+        let final_eff = if self.projections.required_refusal.is_some() {
+            static_eff.clone()
+        } else {
+            eff.clone()
+        };
+        // Candidate checks to report use the final effective choice: when a
+        // required refusal selects the static choice, dense/HC minima use its
+        // RAM setting so they do not drift with the live sample.
         let dense_check = if dense_planned {
-            Some(check_of(CandidateKind::Dense, eff.ram_store_bytes))
+            Some(check_of(CandidateKind::Dense, final_eff.ram_store_bytes))
         } else {
             None
         };
         let hc_check = if dense_planned && hc_planned {
-            Some(check_of(CandidateKind::Hc, eff.ram_store_bytes))
+            Some(check_of(CandidateKind::Hc, final_eff.ram_store_bytes))
         } else {
             None
         };
@@ -880,6 +870,7 @@ impl MemoryPlan {
         } else {
             None
         };
+
         // Failure reasons at the requested RAM setting, for the drop lines.
         let first_ram_reasons = if ram_requested > 0 {
             let mut v = Vec::new();
@@ -942,7 +933,10 @@ impl MemoryPlan {
         } else {
             (eff, auto_offs)
         };
-        let eff_peak = self.layout.effective_peak(eff.dense_coded, eff.hc_coded, eff.ram_store_bytes);
+        let eff_peak = self
+            .layout
+            .effective_peak(eff.dense_coded, eff.hc_coded, eff.ram_store_bytes)
+            .map_err(PlanError::Invalid)?;
         self.effective_peak_bytes = eff_peak;
         self.auto_offs = std::mem::take(&mut auto_offs);
         self.projections = Projections {
@@ -955,7 +949,6 @@ impl MemoryPlan {
             dense: dense_check,
             hc: hc_check,
             ram: ram_check,
-            warmer_reason: None,
             available: avail,
             total,
             effective: eff,
@@ -997,30 +990,30 @@ impl MemoryPlan {
         mapped_pool_bytes: u64,
         pending_warm_bytes: u64,
         outstanding_extra: u64,
-    ) -> Vec<AutoOff> {
+    ) -> Result<Vec<AutoOff>, PlanError> {
         let mut drops = Vec::new();
         if !self.projections.effective.dense_coded {
-            return drops;
+            return Ok(drops);
         }
         let floor_dense = self.policy.optional_floor;
         let floor_hc = self.policy.hc_floor();
         let kv_remaining = self.layout.kv_counted.saturating_sub(mapped_pool_bytes);
-        let base_out = outstanding_extra
-            .saturating_add(kv_remaining)
-            .saturating_add(pending_warm_bytes);
+        let base_out = (outstanding_extra as u128)
+            + (kv_remaining as u128)
+            + (pending_warm_bytes as u128);
         let test = |slab: u64, floor: u64| -> Option<String> {
             if skip {
                 return None;
             }
             let avail = available?;
-            let need = base_out.saturating_add(slab);
-            let head = avail.saturating_sub(need);
-            if head < floor {
+            let need = base_out + slab as u128;
+            if need + floor as u128 > avail as u128 {
+                let head = (avail as u128).saturating_sub(need);
                 Some(format!(
                     "live headroom {:.4} GiB < {:.4} GiB floor (outstanding {:.4} GiB, MemAvailable {:.4} GiB)",
-                    crate::memguard::gib(head),
+                    gib128(head),
                     crate::memguard::gib(floor),
-                    crate::memguard::gib(need),
+                    gib128(need),
                     crate::memguard::gib(avail)
                 ))
             } else {
@@ -1056,8 +1049,24 @@ impl MemoryPlan {
             }
         }
         let eff = self.projections.effective.clone();
-        self.effective_peak_bytes = self.layout.effective_peak(eff.dense_coded, eff.hc_coded, eff.ram_store_bytes);
-        drops
+        self.effective_peak_bytes = self
+            .layout
+            .effective_peak(eff.dense_coded, eff.hc_coded, eff.ram_store_bytes)
+            .map_err(PlanError::Invalid)?;
+        Ok(drops)
+    }
+
+    /// Record that the runtime dropped coding after a packer failure: the
+    /// retained effective choices and peak must describe the raw run.
+    pub fn record_runtime_coded_off(&mut self) -> Result<(), PlanError> {
+        self.projections.effective.dense_coded = false;
+        self.projections.effective.hc_coded = false;
+        let eff = self.projections.effective.clone();
+        self.effective_peak_bytes = self
+            .layout
+            .effective_peak(eff.dense_coded, eff.hc_coded, eff.ram_store_bytes)
+            .map_err(PlanError::Invalid)?;
+        Ok(())
     }
 
     /// Prepare the prefix RAM store before allocation: validate and apply the
@@ -1065,126 +1074,151 @@ impl MemoryPlan {
     /// (never shrinking to an intermediate value) while retaining snapshots
     /// and the disk tier.  Mandatory snapshot/ring rows are checked against
     /// LATE_MARGIN separately; a shortfall there is an error.
+    ///
+    /// The live comparison uses only outstanding increments still to come
+    /// (`mandatory` snapshots/ring/KV/pending weights + future lazy rows +
+    /// the selected coded pack + the requested RAM arena), on the same basis
+    /// as [`Self::recheck_packing`].  Snapshot and ring bytes are computed
+    /// from the supplied raw snapshot size and disk budget, so attaching a
+    /// prefix cache to an engine built without `PlannedStartup::prefix`
+    /// charges them too.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_prefix(
         &mut self,
         checkpoints: usize,
         requested_ram: u64,
         disk_dir: bool,
+        disk_budget: u64,
+        raw_snapshot_bytes: u64,
         available: Option<u64>,
         skip: bool,
         pending_warm: u64,
         mapped_pool_bytes: u64,
     ) -> Result<u64, PlanError> {
-        let block = crate::prefixstore::BLOCK as u64;
-        if requested_ram > 0 && !requested_ram.is_multiple_of(block) {
-            return Err(PlanError::Invalid(format!(
-                "prefix store: {requested_ram} bytes is not a whole {block}-byte block"
-            )));
-        }
-        // Mandatory rows to allocate now: snapshots + disk ring + remaining KV.
-        let snap_rows = if checkpoints > 0 {
-            self.layout.prefix_snapshot_seg.saturating_mul((checkpoints * self.slots) as u64)
+        let requested = normalize_prefix_ram(requested_ram)?;
+        let snap_seg = if raw_snapshot_bytes == 0 {
+            0
+        } else {
+            raw_snapshot_bytes
+                .checked_add(255)
+                .map(|v| v & !255)
+                .ok_or_else(|| PlanError::Invalid("prefix snapshot segment overflows u64".into()))?
+        };
+        let count = checkpoints
+            .checked_mul(self.slots)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| PlanError::Invalid("prefix snapshot count overflows".into()))?;
+        let snap_rows = if checkpoints > 0 && self.slots > 0 && snap_seg > 0 {
+            snap_seg
+                .checked_mul(count)
+                .ok_or_else(|| PlanError::Invalid("prefix snapshot bytes overflow u64".into()))?
         } else {
             0
         };
-        let ring = if disk_dir { self.layout.disk_ring_bytes } else { 0 };
+        let ring = if disk_dir {
+            let slot_bytes: u64 = if disk_budget < (512u64 << 20) { 4 << 20 } else { 64 << 20 };
+            slot_bytes
+                .checked_mul(4)
+                .ok_or_else(|| PlanError::Invalid("prefix disk ring overflows u64".into()))?
+        } else {
+            0
+        };
         let kv_remaining = self.layout.kv_counted.saturating_sub(mapped_pool_bytes);
         let mandatory = snap_rows
-            .saturating_add(ring)
-            .saturating_add(kv_remaining)
-            .saturating_add(pending_warm);
+            .checked_add(ring)
+            .and_then(|v| v.checked_add(kv_remaining))
+            .and_then(|v| v.checked_add(pending_warm))
+            .ok_or_else(|| PlanError::Invalid("prefix mandatory demand overflows u64".into()))?;
         let late = self.policy.late_margin;
         if !skip {
             if let Some(a) = available {
-                if mandatory.saturating_add(late) > a {
+                let need = mandatory as u128 + late as u128;
+                if need > a as u128 {
+                    let deficit = (need - a as u128).min(u64::MAX as u128) as u64;
                     return Err(PlanError::DoesNotFit {
                         required_peak: mandatory,
                         allowance: late,
                         available: a,
-                        deficit: mandatory.saturating_add(late).saturating_sub(a),
+                        deficit,
                         reason: "prefix snapshots/ring mandatory shortfall".into(),
                     });
                 }
             }
         }
-        let mut effective = requested_ram;
-        if requested_ram > 0 {
-            let base = self
-                .layout
-                .ram_attach_bytes()
-                .saturating_add(self.layout.prefix_snapshot_seg.saturating_mul((checkpoints * self.slots) as u64))
-                .saturating_add(ring)
-                .saturating_add(kv_remaining);
-            let whole = base.saturating_add(requested_ram);
+        let mut effective = requested;
+        if requested > 0 {
             let floor = self.policy.optional_floor;
-            let mut fail: Option<String> = None;
-            if self.projections.effective.dense_coded {
-                let pack = self.layout.dense_pack_bytes().saturating_add(requested_ram);
-                if let Some(a) = available {
-                    if !skip && pack.saturating_add(floor) > a {
-                        fail = Some(format!(
-                            "live headroom {:.4} GiB < {:.4} GiB floor (peak {:.4} GiB, MemAvailable {:.4} GiB)",
-                            crate::memguard::gib(a.saturating_sub(pack)),
-                            crate::memguard::gib(floor),
-                            crate::memguard::gib(pack),
-                            crate::memguard::gib(a)
-                        ));
-                    }
-                }
-                if let Some(t) = self.snapshot.total {
-                    let forecast = self
-                        .policy
-                        .corrected_forecast(
-                            Some(t),
-                            pack,
-                            self.layout.historical_base.saturating_add(requested_ram).saturating_add(self.layout.selected_slab_bytes(self.projections.effective.hc_coded)),
-                            self.arch.gap(),
-                        )
-                        .unwrap_or(0);
-                    if fail.is_none() && forecast < floor as i128 {
-                        fail = Some(format!(
-                            "static capacity: corrected forecast {:.4} GiB < {:.4} GiB floor",
-                            crate::memguard::gib(forecast.max(0) as u64),
-                            crate::memguard::gib(floor)
-                        ));
-                    }
-                }
+            let pending_slab_pack = if self.projections.effective.hc_coded {
+                self.layout.both_pack_bytes
+            } else if self.projections.effective.dense_coded {
+                self.layout.dense_pack_bytes
             } else {
+                0
+            };
+            let outstanding = mandatory
+                .checked_add(self.layout.lazy_extra_bytes)
+                .and_then(|v| v.checked_add(pending_slab_pack))
+                .and_then(|v| v.checked_add(requested))
+                .ok_or_else(|| PlanError::Invalid("prefix outstanding demand overflows u64".into()))?;
+            let mut fail: Option<String> = None;
+            if !skip {
                 if let Some(a) = available {
-                    if !skip && whole.saturating_add(floor) > a {
+                    if (outstanding as u128) + (floor as u128) > a as u128 {
+                        let head = (a as u128).saturating_sub(outstanding as u128);
                         fail = Some(format!(
-                            "live headroom {:.4} GiB < {:.4} GiB floor (peak {:.4} GiB, MemAvailable {:.4} GiB)",
-                            crate::memguard::gib(a.saturating_sub(whole)),
+                            "live headroom {:.4} GiB < {:.4} GiB floor (outstanding {:.4} GiB, MemAvailable {:.4} GiB)",
+                            gib128(head),
                             crate::memguard::gib(floor),
-                            crate::memguard::gib(whole),
+                            crate::memguard::gib(outstanding),
                             crate::memguard::gib(a)
                         ));
                     }
                 }
-                if let Some(t) = self.snapshot.total {
-                    let forecast = self
-                        .policy
-                        .corrected_forecast(
-                            Some(t),
-                            whole,
-                            self.layout.historical_base.saturating_add(requested_ram),
-                            self.arch.gap(),
-                        )
-                        .unwrap_or(0);
-                    if fail.is_none() && forecast < floor as i128 {
-                        fail = Some(format!(
-                            "static capacity: corrected forecast {:.4} GiB < {:.4} GiB floor",
-                            crate::memguard::gib(forecast.max(0) as u64),
-                            crate::memguard::gib(floor)
-                        ));
-                    }
+            }
+            if let Some(t) = self.snapshot.total {
+                let kind = if self.projections.effective.hc_coded {
+                    CandidateKind::Hc
+                } else if self.projections.effective.dense_coded {
+                    CandidateKind::Dense
+                } else {
+                    CandidateKind::Ram
+                };
+                let snap_delta = snap_rows.saturating_sub(self.layout.prefix_snapshot_bytes);
+                let ring_delta = ring.saturating_sub(self.layout.disk_ring_bytes);
+                let base_peak = self.layout.candidate_peak(kind, requested).map_err(PlanError::Invalid)?;
+                let whole = base_peak
+                    .checked_add(snap_delta)
+                    .and_then(|v| v.checked_add(ring_delta))
+                    .ok_or_else(|| PlanError::Invalid("prefix RAM whole peak overflows u64".into()))?;
+                let selected_slab = if self.projections.effective.hc_coded {
+                    self.layout.both_slab_bytes
+                } else if self.projections.effective.dense_coded {
+                    self.layout.dense_slab_bytes
+                } else {
+                    0
+                };
+                let historical = self.layout.historical_base
+                    .checked_add(snap_delta)
+                    .and_then(|v| v.checked_add(requested))
+                    .and_then(|v| v.checked_add(selected_slab))
+                    .ok_or_else(|| PlanError::Invalid("prefix historical subtotal overflows u64".into()))?;
+                let forecast = self
+                    .policy
+                    .corrected_forecast(Some(t), whole, historical, self.arch.gap())
+                    .unwrap_or(0);
+                if fail.is_none() && forecast < floor as i128 {
+                    fail = Some(format!(
+                        "static capacity: corrected forecast {:.4} GiB < {:.4} GiB floor",
+                        gib128(forecast.max(0) as u128),
+                        crate::memguard::gib(floor)
+                    ));
                 }
             }
             if let Some(reason) = fail {
                 effective = 0;
                 let a = AutoOff {
                     feature: "prefix RAM",
-                    requested: format_gib(requested_ram),
+                    requested: format_gib(requested),
                     effective: "0".into(),
                     reason,
                 };
@@ -1195,13 +1229,20 @@ impl MemoryPlan {
         self.projections.effective.snapshots = checkpoints > 0;
         self.projections.effective.disk = disk_dir;
         let eff = self.projections.effective.clone();
-        self.effective_peak_bytes = self.layout.effective_peak(eff.dense_coded, eff.hc_coded, eff.ram_store_bytes);
-        // update the retained prefix facts for display
-        if let Some(p) = &self.layout.prefix_info {
-            let _ = (p.checkpoints, p.disk_dir);
-        }
+        self.effective_peak_bytes = self
+            .layout
+            .effective_peak(eff.dense_coded, eff.hc_coded, eff.ram_store_bytes)
+            .map_err(PlanError::Invalid)?;
+        self.layout.prefix_snapshot_seg = snap_seg;
         self.layout.prefix_snapshot_bytes = snap_rows;
         self.layout.disk_ring_bytes = ring;
+        self.layout.prefix_info = Some(PrefixInfo {
+            checkpoints,
+            store_ram_requested: requested,
+            disk_dir,
+            disk_budget,
+        });
+        self.layout.ram_store_max = requested;
         Ok(effective)
     }
 

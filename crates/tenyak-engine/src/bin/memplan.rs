@@ -31,7 +31,7 @@ usage: memplan MODEL_DIR [options]\n\
   --slots N                  sequences (default 8)\n\
   --len N                    max context per sequence in tokens (default 32768)\n\
   --tokens N, --row-budget N rows one forward may feed (default 16384)\n\
-  --seq N                    prompt length for store-capacity estimates (default 4096)\n\
+  --seq N                    accepted for compatibility (store capacity is not modelled)\n\
   --kv-cache-gb G            pooled KV cache budget in GiB; normalized like tenyak-serve\n\
   --kv-cache-dtype T         bf16 (default), fp8 or nvfp4 (Inkling: bf16 or fp8)\n\
   --drafter D                auto (default), dflash2, mtp or off\n\
@@ -71,7 +71,6 @@ fn main() {
     let mut checkpoints = tenyak_engine::prefix::DEFAULT_CHECKPOINTS;
     let mut choice = tenyak_engine::drafter::DrafterChoice::Auto;
     let mut kv_gb: Option<f64> = None;
-    let mut seq = 4096usize;
     let mut dtype = KvDtype::Bf16;
     let mut prefix_ram_gb = 0.0f64;
     let mut prefix_disk_gb: Option<f64> = None;
@@ -133,15 +132,33 @@ fn main() {
                 "--len" => max_len = parse_usize(value),
                 "--tokens" | "--row-budget" => max_tokens = parse_usize(value),
                 "--prefix-checkpoints" => checkpoints = parse_usize(value),
-                "--kv-cache-gb" => kv_gb = Some(parse_f64(value)),
-                "--seq" => seq = parse_usize(value),
+                "--kv-cache-gb" => {
+                    let gb = parse_f64(value);
+                    if !gb.is_finite() || gb < 0.0 {
+                        eprintln!("memplan: --kv-cache-gb must be a non-negative finite number (got {value})");
+                        std::process::exit(2);
+                    }
+                    kv_gb = Some(gb);
+                }
+                "--seq" => {
+                    // accepted for compatibility; the itemised plan does not
+                    // model per-conversation store capacity
+                    let _ = parse_usize(value);
+                }
                 "--kv-cache-dtype" => {
                     dtype = KvDtype::parse(value).unwrap_or_else(|e| {
                         eprintln!("memplan: --kv-cache-dtype: {e}");
                         std::process::exit(2);
                     })
                 }
-                "--prefix-cache-gb" => prefix_ram_gb = parse_f64(value),
+                "--prefix-cache-gb" => {
+                    let gb = parse_f64(value);
+                    if !gb.is_finite() || gb < 0.0 {
+                        eprintln!("memplan: --prefix-cache-gb must be a non-negative finite number (got {value})");
+                        std::process::exit(2);
+                    }
+                    prefix_ram_gb = gb;
+                }
                 "--prefix-store-dir" => store_dir = Some(std::path::PathBuf::from(value)),
                 "--prefix-store-gb" => prefix_disk_gb = Some(parse_f64(value)),
                 "--drafter" => {
@@ -304,12 +321,20 @@ fn main() {
         ..Default::default()
     };
 
-    let (store, inputs) = match open_and_collect(model_dir, &model_cfg, &req) {
+    let (_store, inputs) = match open_and_collect(model_dir, &model_cfg, &req) {
         Ok(v) => v,
         Err(e) => {
-            println!("weights not fully present: {e}");
-            println!("memory plan: partial/unknown (metadata or weights missing; not a fit claim)");
-            return;
+            let missing_weights = e.contains("no model.safetensors")
+                || e.contains("missing shard ")
+                || e.contains("no shard in ")
+                || e.contains("No such file or directory");
+            if missing_weights {
+                println!("weights not fully present: {e}");
+                println!("memory plan: partial/unknown (metadata or weights missing; not a fit claim)");
+                return;
+            }
+            eprintln!("memplan: {e}");
+            std::process::exit(1);
         }
     };
     let snapshot = collect_snapshot(false, false, paged && matches!(req.granularity_source, tenyak_engine::memplan::GranularitySource::Driver));
@@ -340,32 +365,27 @@ fn main() {
     } else {
         0
     };
+    let coded_state = if plan.layout.dense_slab_bytes == 0 {
+        "n/a".to_string()
+    } else if coded_eff > 0 {
+        format!(
+            "{:.2} GiB effective ({})",
+            gib(coded_eff),
+            plan.projections
+                .effective
+                .coding_name(plan.layout.dense_slab_bytes, plan.layout.both_slab_bytes)
+        )
+    } else {
+        "off (raw decode)".to_string()
+    };
     println!(
         "weights: {:.2} GiB raw warmable ({} resident), n-gram table {:.2} GiB streamed (reclaimable){}, coded copy {}",
         gib(raw),
         format_gib(resident),
         gib(inputs.weights.ngram_bytes),
         match &req.prefix { Some(_) => "", None => " (prefix cache off)" },
-        if coded_eff > 0 {
-            format!("{:.2} GiB effective ({})", gib(coded_eff), plan.projections.effective.coding_name(plan.layout.dense_slab_bytes, plan.layout.both_slab_bytes))
-        } else {
-            "off (raw decode)".into()
-        }
+        coded_state
     );
-    // State/workspace summary from plan rows (owner subtotals of the limiting substep)
-    let peak_phase = plan.phase(plan.peak_phase);
-    let peak = peak_phase.peak_substep();
-    if let Some(s) = peak {
-        let mut by_owner = std::collections::BTreeMap::new();
-        for &id in &s.rows {
-            let r = &plan.rows[id];
-            if let Ok(b) = r.charge() {
-                if b > 0 {
-                    *by_owner.entry(r.owner).or_insert(0u64) += b;
-                }
-            }
-        }
-    }
     // ---- actionable lines (same three minima + auto-off lines as startup) ----
     for line in plan.report_lines() {
         println!("{line}");
@@ -387,35 +407,9 @@ fn main() {
         plan.required_min_available,
         gib(plan.required_min_available)
     );
-    for p in plan.phases() {
-        println!(
-            "  phase {:<11} peak {} : {} ({:.4} GiB){}",
-            p.kind.name(),
-            p.substeps[p.peak].name,
-            p.peak_bytes,
-            gib(p.peak_bytes),
-            if p.kind == plan.peak_phase && p.peak == peak_phase.peak && p.peak_bytes == plan.required_peak {
-                "  <- limiting"
-            } else {
-                ""
-            }
-        );
-    }
-    if let Some(s) = peak {
-        println!("  limiting substep {} / {} rows:", plan.peak_phase.name(), s.name);
-        let mut by_owner = std::collections::BTreeMap::new();
-        for &id in &s.rows {
-            let r = &plan.rows[id];
-            if let Ok(b) = r.charge() {
-                if b > 0 {
-                    *by_owner.entry(r.owner).or_insert(0u64) += b;
-                }
-            }
-        }
-        for (owner, b) in by_owner {
-            println!("    {owner}: {b} ({:.4} GiB)", gib(b));
-        }
-    }
+    print!("{}", tenyak_engine::memplan::report::format_phase_headroom(&plan));
+    println!("  limiting substep {} / {} rows:", plan.peak_phase.name(), plan.phase(plan.peak_phase).substeps[plan.phase(plan.peak_phase).peak].name);
+    print!("{}", tenyak_engine::memplan::report::format_peak_table(&plan));
     let sc = &plan.projections.static_choices;
     let coding_static = if plan.layout.dense_slab_bytes == 0 {
         "n/a".to_string()
@@ -525,7 +519,5 @@ fn main() {
             }
         );
     }
-    // KV format/stream diagnostics as projections of the state plan
-    let n = plan.rows.iter().filter(|r| r.owner == "qwen4 state" || r.owner == "inkling2 state").count();
-    let _ = (store, n, seq);
+
 }

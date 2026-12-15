@@ -269,8 +269,8 @@ route to mostly different experts.
   104.6 GiB. The itemised plan (#113) instead holds the coded copy to the 8 GiB optional floor of live
   `MemAvailable` (HC 9 GiB with its 1 GiB drift). At a 115 GiB boot-time sample its startup projection shows
   dense + HC for the recommended rows, but that is not a pack-time guarantee: the live pack check also sees the
-  unmodeled draw. The measured live start `MemAvailable` needed to keep dense coding is **115.5–117.0 GiB** for
-  BF16/fp8 640k, **115.1–115.9 GiB** for FP8/bf16 704k and **113.7–115.0 GiB** for BF16/bf16 320k. The
+  unmodeled draw. The measured live start `MemAvailable` needed to keep dense coding is in
+  [README.md](README.md#verified-maximum-context). The
   `keep_dense`/`keep_hc` figures printed by `memplan`/startup are **plan-level** figures (tightest published row:
   Qwen BF16, fp8 KV, 640k, dense ~112.95 GiB, HC ~114.61 GiB; recommended BF16/fp8 576k: ~110.17/~111.83 GiB).
   The 640k config remains published and still boots, but it may run without coded weights below about 117 GiB free;
@@ -337,13 +337,14 @@ so it is safe next to a server or a holder. `tenyak-serve` (`Engine`) checks the
 or starts promoting weights and refuses a configuration whose itemised required peak plus the fixed provisional 3.25 GiB
 (3328 MiB = 3,489,660,928 B) `STARTUP_UNMODELED` allowance exceeds `MemAvailable`; the coded copy and prefix RAM are
 optional and drop on the 8 GiB floor (HC 9 GiB live) rather than refusing. The reserve is provisional until #114. Under
-it, the published configs that need more than 115 GiB free and refuse at 115 GiB are Inkling fp8 1M with the disk tier,
-vision, or both, Qwen BF16/fp8 768k with MTP, and bare Qwen FP8/bf16 768k with MTP. The plan counts state, workspaces,
+it, the configurations that need more than 115 GiB free and refuse at 115 GiB are listed in
+[README.md](README.md#verified-maximum-context); for Qwen4 this includes the BF16/fp8 768k MTP rows and the bare
+FP8/bf16 768k MTP row. The plan counts state, workspaces,
 drafter (MTP head rows or DFlash2), the counted `--kv-cache-gb` budget (or all slots at `--max-len`, whichever is
 smaller), vision, prefix snapshots and disk ring, staging, lazy growth, weights still to load and the selected optional
 slab/RAM. The recommended DFlash2 row (BF16, fp8 KV, 576k, vision + disk) boots from 103.16 GiB with plan-level
 dense/HC minima ~110.17/~111.83 GiB; FP8/bf16 704k boots from 105.35 GiB with plan-level ~112.36/~114.02 GiB, and
-full speed needs about 116 GiB free. Keeping dense live needs the measured start values above (the pack-time check
+full speed needs about 116 GiB free. Keeping dense live needs the measured start values in [README.md](README.md#verified-maximum-context) (the pack-time check
 also sees the unmodeled draw), and the 640k config remains published, still boots, and may run without coded weights
 below about 117 GiB free. The `memplan` report prints the boot/plan-level figures and every downgrade line. With MTP
 instead of DFlash2 at 115 GiB the recommended F/bf16 704k and Q/bf16 320k rows fall from dense to raw (the published

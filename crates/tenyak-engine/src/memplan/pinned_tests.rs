@@ -12,6 +12,7 @@ use crate::memplan::layout::LayoutFacts;
 use crate::memplan::model::{
     CodedInfo, DflashInfo, DsparkDerivedInfo, DrafterInfo, GranularitySource, InklingInfo, MemoryPlan,
     MemorySnapshot, PlanError, PlanInputs, PlanArch, PrefixInfo, QwenInfo, VisionInfo, WeightInfo,
+    normalize_prefix_ram,
 };
 use crate::memplan::plan::RowKind;
 use crate::memplan::PLAN_VMM_GRANULARITY;
@@ -240,10 +241,8 @@ impl Builder {
         };
         let mut warmable = (warmable as i64 + self.weights_delta) as u64;
         if qwen && self.drafter == "mtp" {
-            warmable += if self.dtype == KvDtype::Fp8 && false { 0 } else {
-                // Q vs F checkpoint is carried in weights_delta (F set it above)
-                if warmable < 50_000_000_000 { MTP_QWEN_FP8 } else { MTP_QWEN_BF16 }
-            };
+            // Q vs F checkpoint is carried in weights_delta (F set it above)
+            warmable += if warmable < 50_000_000_000 { MTP_QWEN_FP8 } else { MTP_QWEN_BF16 };
         }
         let drafter = match (qwen, self.drafter) {
             (true, "dflash2") => DrafterInfo::Dflash2(DflashInfo {
@@ -831,22 +830,29 @@ fn ram_auto_off_static_and_live_floors_and_validation() {
     let ring = sp.layout.disk_ring_bytes;
     let mandatory = snapshots + ring + pending;
     let mapped = sp.layout.kv_counted;
-    let r = sp.prepare_prefix(4, 0, true, Some(mandatory + LATE_MARGIN - 1), false, pending, mapped);
+    let disk_budget = sp.layout.prefix_info.as_ref().unwrap().disk_budget;
+    let raw_snap = sp.layout.prefix_snapshot_seg;
+    let r = sp.prepare_prefix(4, 0, true, disk_budget, raw_snap, Some(mandatory + LATE_MARGIN - 1), false, pending, mapped);
     assert!(r.is_err(), "one byte below LATE_MARGIN must refuse");
-    assert!(sp.prepare_prefix(4, 0, true, Some(mandatory + LATE_MARGIN), false, pending, mapped).is_ok());
+    assert!(sp.prepare_prefix(4, 0, true, disk_budget, raw_snap, Some(mandatory + LATE_MARGIN), false, pending, mapped).is_ok());
 }
 
 #[test]
 fn static_projection_is_invariant_across_live_samples() {
-    let inputs = builder_for("Q", "fp8", 655360, "dflash2").build();
-    let p115 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
-    let p35 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(35 * GIB));
-    assert_eq!(p115.required_peak, p35.required_peak);
-    assert_eq!(p115.required_min_available, p35.required_min_available);
-    assert_eq!(p115.projections.static_choices, p35.projections.static_choices);
-    assert_eq!(p115.minima(), p35.minima());
-    assert!(p35.projections.required_refusal.is_some(), "35 GiB refuses the published maximum");
-    assert!(p115.projections.required_refusal.is_none());
+    for ram in [0u64, 4 * GIB] {
+        let mut b = builder_for("Q", "fp8", 655360, "dflash2");
+        b.ram = ram;
+        let inputs = b.build();
+        let p115 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+        let p35 = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(35 * GIB));
+        assert_eq!(p115.required_peak, p35.required_peak, "ram={ram}");
+        assert_eq!(p115.required_min_available, p35.required_min_available, "ram={ram}");
+        assert_eq!(p115.projections.static_choices, p35.projections.static_choices, "ram={ram}");
+        assert_eq!(p115.minima(), p35.minima(), "ram={ram}");
+        assert_eq!(p115.effective_peak_bytes, p35.effective_peak_bytes, "ram={ram}");
+        assert!(p35.projections.required_refusal.is_some(), "35 GiB refuses the published maximum");
+        assert!(p115.projections.required_refusal.is_none());
+    }
 }
 
 #[test]
@@ -899,7 +905,6 @@ fn resolve_facts_is_consistent() {
 #[test]
 fn warm_budget_deltas_follow_the_pool_clamp_and_selected_slab() {
     let gib = |b: u64| format!("{:.4}", b as f64 / GIB as f64);
-    let budget = |p: &MemoryPlan, slab: u64| (TOTAL_DEFAULT - p.layout.warm_claim_without_slab - slab) as f64 / GIB as f64;
     // Q 4x10432 MTP cap64: counted 1.117188 GiB; raw 109.0331; selected H 105.5526
     let mut q = Builder::qwen("bf16", 10432, "mtp");
     q.cap = Some(64 * GIB);
@@ -929,7 +934,6 @@ fn warm_budget_deltas_follow_the_pool_clamp_and_selected_slab() {
     let ip = raw_plan(&i.build(), Some(TOTAL_DEFAULT), None);
     assert_eq!(format!("{:.6}", ip.layout.kv_counted as f64 / GIB as f64), "1.546875");
     assert_eq!(gib(TOTAL_DEFAULT - ip.layout.warm_claim_without_slab), "105.1487");
-    assert_eq!(gib(TOTAL_DEFAULT - ip.layout.warm_claim_without_slab), "105.1487");
     let mut ioff = i.clone_builder();
     ioff.drafter = "off";
     let iop = raw_plan(&ioff.build(), Some(TOTAL_DEFAULT), None);
@@ -954,12 +958,11 @@ fn warm_budget_deltas_follow_the_pool_clamp_and_selected_slab() {
         let want = if drafter == "mtp" { "96.9792" } else { "97.0417" };
         assert_eq!(gib(TOTAL_DEFAULT - p.layout.warm_claim_without_slab - sel), want, "{model} {dtype} {drafter}");
     }
-    let _ = budget;
 }
 
 #[test]
 fn old_new_boundaries_at_equality_and_one_byte_including_newly_admitted() {
-    // Negative diff (newly admitted interval): bare Q/fp8 640k MTP
+    // Bare Q/fp8 640k MTP threshold under the 3.25 GiB reserve
     let mut b = builder_for("Q", "fp8", 655360, "mtp");
     b.prefix = false;
     b.vision = false;
@@ -1067,13 +1070,9 @@ fn recheck_packing_640k_drops_hc_then_dense_and_keeps_dense_above_116_gib() {
 
     // The measured 10.8346 GiB pack-time sample: HC first, then dense.
     let mut low = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
-    let drops = low.recheck_packing(
-        Some((10.8346 * GIB as f64) as u64),
-        false,
-        0,
-        0,
-        outstanding,
-    );
+    let drops = low
+        .recheck_packing(Some((10.8346 * GIB as f64) as u64), false, 0, 0, outstanding)
+        .unwrap();
     assert_eq!(drops.len(), 2, "Q BF16 fp8 640k at 10.8346 GiB");
     assert_eq!(drops[0].feature, "coded hc");
     assert_eq!(drops[1].feature, "coded");
@@ -1081,14 +1080,188 @@ fn recheck_packing_640k_drops_hc_then_dense_and_keeps_dense_above_116_gib() {
 
     // At 11.6 GiB HC goes but dense stays.
     let mut mid = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
-    let drops = mid.recheck_packing(
-        Some((11.6 * GIB as f64) as u64),
-        false,
-        0,
-        0,
-        outstanding,
-    );
+    let drops = mid
+        .recheck_packing(Some((11.6 * GIB as f64) as u64), false, 0, 0, outstanding)
+        .unwrap();
     assert_eq!(drops.len(), 1, "Q BF16 fp8 640k at 11.6 GiB");
     assert_eq!(drops[0].feature, "coded hc");
     assert!(mid.effective().dense_coded && !mid.effective().hc_coded);
+}
+
+#[test]
+fn prefix_ram_rounds_down_to_whole_blocks_like_store() {
+    use crate::prefixstore::BLOCK;
+    let block = BLOCK as u64;
+    assert_eq!(normalize_prefix_ram(0).unwrap(), 0);
+    for bad in [1u64, block - 1] {
+        assert!(matches!(normalize_prefix_ram(bad), Err(PlanError::Invalid(_))), "{bad} bytes");
+    }
+    assert_eq!(normalize_prefix_ram(block).unwrap(), block);
+    assert_eq!(normalize_prefix_ram(block + 1).unwrap(), block);
+    assert_eq!(normalize_prefix_ram(block + block - 1).unwrap(), block);
+    let ram_0_1 = crate::kvpool::gib_bytes(0.1).unwrap() as u64;
+    let norm_0_1 = normalize_prefix_ram(ram_0_1).unwrap();
+    assert_eq!(norm_0_1, (ram_0_1 / block) * block);
+    assert!(norm_0_1 >= block && norm_0_1 < ram_0_1);
+    let ram_1_3 = crate::kvpool::gib_bytes(1.3).unwrap() as u64;
+    let norm_1_3 = normalize_prefix_ram(ram_1_3).unwrap();
+    assert_eq!(norm_1_3, (ram_1_3 / block) * block);
+    assert!(norm_1_3 >= block && norm_1_3 < ram_1_3);
+    for (raw, want) in [(ram_0_1, norm_0_1), (ram_1_3, norm_1_3), (block + 1, block)] {
+        let mut b = builder_for("Q", "bf16", 131072, "dflash2");
+        b.ram = raw;
+        b.coded_requested = false;
+        let inputs = b.build();
+        let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+        assert_eq!(p.layout.ram_store_max, want, "raw={raw}");
+        assert_eq!(p.effective().ram_store_bytes, want, "raw={raw}");
+    }
+    for bad in [1u64, block - 1] {
+        let mut b = builder_for("Q", "bf16", 131072, "dflash2");
+        b.ram = bad;
+        let snap = snapshot(Some(TOTAL_DEFAULT), Some(115 * GIB));
+        let r = MemoryPlan::build(&b.build(), &snap, &MarginPolicy::DEFAULT);
+        assert!(matches!(r, Err(PlanError::Invalid(_))), "raw={bad} projection");
+        let mut base_b = builder_for("Q", "bf16", 131072, "dflash2");
+        base_b.ram = 0;
+        let mut p = raw_plan(&base_b.build(), Some(TOTAL_DEFAULT), Some(115 * GIB));
+        let disk_budget = p.layout.prefix_info.as_ref().unwrap().disk_budget;
+        let raw_snap = p.layout.prefix_snapshot_seg;
+        let r = p.prepare_prefix(4, bad, true, disk_budget, raw_snap, Some(60 * GIB), false, 0, 0);
+        assert!(matches!(r, Err(PlanError::Invalid(_))), "raw={bad} prepare_prefix");
+    }
+}
+
+fn prepare_prefix_case(label: &str, inputs: &PlanInputs, raw_snap: u64, disk_budget: u64) {
+    let base = raw_plan(inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    assert!(base.projections.required_refusal.is_none(), "{label}: base refuses");
+    let mut fit = base.clone();
+    let eff = fit
+        .prepare_prefix(4, 4 * GIB, true, disk_budget, raw_snap, Some(60 * GIB), false, 0, 0)
+        .unwrap_or_else(|e| panic!("{label}: fit: {e}"));
+    assert_eq!(eff, 4 * GIB, "{label}: fits and keeps requested RAM");
+    assert_eq!(fit.effective().ram_store_bytes, 4 * GIB, "{label}");
+    assert!(fit.effective().snapshots && fit.effective().disk, "{label}");
+    assert!(fit.auto_offs.iter().all(|a| a.feature != "prefix RAM"), "{label}: {:?}", fit.auto_offs);
+
+    let mut drop = base.clone();
+    let eff = drop
+        .prepare_prefix(4, 4 * GIB, true, disk_budget, raw_snap, Some(9 * GIB), false, 0, 0)
+        .unwrap_or_else(|e| panic!("{label}: drop: {e}"));
+    assert_eq!(eff, 0, "{label}: tight sample drops RAM to 0");
+    assert_eq!(drop.effective().ram_store_bytes, 0, "{label}");
+    assert!(drop.effective().snapshots && drop.effective().disk, "{label}: keeps snapshots/disk");
+    let offs: Vec<_> = drop.auto_offs.iter().filter(|a| a.feature == "prefix RAM").collect();
+    assert_eq!(offs.len(), 1, "{label}: {:?}", drop.auto_offs);
+    let line = offs[0].line();
+    assert!(line.starts_with("[memory] prefix RAM requested=4.0GiB effective=0 reason=live headroom"), "{label}: {line}");
+    let logged = drop.log_pending_auto_offs();
+    assert!(logged.iter().any(|a| a.line() == line), "{label}: log line");
+    assert_eq!(drop.effective_peak_bytes, base.effective_peak_bytes, "{label}");
+}
+
+#[test]
+fn prepare_prefix_keeps_and_drops_ram_on_outstanding_demand_both_models() {
+    // Qwen dense, with and without prefix planned.
+    for with_prefix in [true, false] {
+        let mut b = builder_for("Q", "bf16", 131072, "dflash2");
+        b.prefix = with_prefix;
+        b.vision = with_prefix;
+        b.disk = with_prefix;
+        let inputs = b.build();
+        let (raw_snap, disk_budget) = if with_prefix {
+            let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+            (p.layout.prefix_snapshot_seg, p.layout.prefix_info.as_ref().unwrap().disk_budget)
+        } else {
+            (64 * 1024, 128 * GIB)
+        };
+        prepare_prefix_case(&format!("Q dense prefix={with_prefix}"), &inputs, raw_snap, disk_budget);
+    }
+    // Qwen raw, with and without prefix planned.
+    for with_prefix in [true, false] {
+        let mut b = builder_for("Q", "bf16", 131072, "dflash2");
+        b.prefix = with_prefix;
+        b.vision = with_prefix;
+        b.disk = with_prefix;
+        b.coded_requested = false;
+        let inputs = b.build();
+        let (raw_snap, disk_budget) = if with_prefix {
+            let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+            (p.layout.prefix_snapshot_seg, p.layout.prefix_info.as_ref().unwrap().disk_budget)
+        } else {
+            (64 * 1024, 128 * GIB)
+        };
+        prepare_prefix_case(&format!("Q raw prefix={with_prefix}"), &inputs, raw_snap, disk_budget);
+    }
+    // Inkling raw, with and without prefix planned.
+    for with_prefix in [true, false] {
+        let mut b = builder_for("I", "bf16", 131072, "dspark");
+        b.prefix = with_prefix;
+        b.vision = with_prefix;
+        b.disk = with_prefix;
+        let inputs = b.build();
+        let (raw_snap, disk_budget) = if with_prefix {
+            let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+            (p.layout.prefix_snapshot_seg, p.layout.prefix_info.as_ref().unwrap().disk_budget)
+        } else {
+            (64 * 1024, 128 * GIB)
+        };
+        prepare_prefix_case(&format!("I raw prefix={with_prefix}"), &inputs, raw_snap, disk_budget);
+    }
+}
+
+#[test]
+fn overflow_controls_refuse_instead_of_wrapping() {
+    let policy = MarginPolicy::DEFAULT;
+    assert!(!policy.required_fits(u64::MAX, Some(u64::MAX), false));
+    assert!(!policy.optional_fits(u64::MAX, policy.optional_floor, Some(u64::MAX), false));
+    assert_eq!(policy.required_min(u64::MAX), u64::MAX);
+    assert!(policy.corrected_forecast(Some(u64::MAX), u64::MAX, u64::MAX, u64::MAX).is_some());
+
+    let snap = snapshot(Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let mut bad_prefix = builder_for("Q", "bf16", 327680, "dflash2");
+    bad_prefix.checkpoints = usize::MAX;
+    assert!(matches!(
+        MemoryPlan::build(&bad_prefix.build(), &snap, &MarginPolicy::DEFAULT),
+        Err(PlanError::Invalid(_))
+    ));
+
+    let mut huge_ram = builder_for("Q", "bf16", 131072, "dflash2");
+    huge_ram.ram = u64::MAX;
+    assert!(matches!(
+        MemoryPlan::build(&huge_ram.build(), &snap, &MarginPolicy::DEFAULT),
+        Err(PlanError::Invalid(_))
+    ));
+
+    let dir = std::env::temp_dir().join(format!("tenyak-dflash-overflow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), u64::MAX.to_le_bytes()).unwrap();
+    let err = crate::dflash::dflash_meta(&dir).unwrap_err();
+    assert!(err.contains("header length"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn report_peak_table_and_phase_headroom_are_reconcilable() {
+    let inputs = builder_for("Q", "bf16", 327680, "dflash2").build();
+    let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+    let table = crate::memplan::report::format_peak_table(&p);
+    assert!(table.contains("phase=") && table.contains("substep="), "{table}");
+    assert!(table.contains("limiting row "), "{table}");
+    assert!(table.contains("row owner="), "{table}");
+    assert!(table.contains("backing="), "{table}");
+    assert!(table.contains("count="), "{table}");
+    assert!(table.contains("owner_totals:"), "{table}");
+    assert!(table.contains("sum_check: ok"), "{table}");
+    let phases = crate::memplan::report::format_phase_headroom(&p);
+    for kind in ["Boot", "Warm", "Steady", "LongPrefill"] {
+        assert!(phases.contains(&format!("phase {kind}")), "{phases}");
+    }
+    assert!(phases.contains("planned_headroom_total="), "{phases}");
+    assert!(phases.contains("planned_headroom_live="), "{phases}");
+    let full = crate::memplan::report::format_plan(&p);
+    assert!(full.contains("owner_totals:") && full.contains("planned_headroom_live="), "{full}");
+    let err = plan(&inputs, Some(TOTAL_DEFAULT), Some(p.required_min_available - 1)).unwrap_err().to_string();
+    assert!(err.contains("row owner=") && err.contains("owner_totals:"), "{err}");
 }

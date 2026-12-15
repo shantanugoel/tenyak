@@ -48,8 +48,13 @@ tenyak-serve --model M --reasoning-effort off --temperature 0.7 --top-p 0.8 --pr
 | `--prefill-chunk N` | 1024 | prompt tokens per sequence per step while others decode |
 
 With the defaults, KV costs 20.6 KiB per token per slot (2.6 GiB at 128k).
-`./target/release/memplan M --slots N --len L [--kv-cache-gb G] [--kv-cache-dtype T]`
-prints the memory plan for any combination (built with `cargo build --release --workspace`).
+`./target/release/memplan M --slots N --len L [options]` prints the memory plan
+for any combination (built with `cargo build --release --workspace`). It is
+GPU-free for both Qwen4 and Inkling-2: it reads configs, weight headers and
+`/proc/meminfo`, never CUDA or weight payloads. It accepts `--kv-cache-gb`,
+`--kv-cache-dtype`, `--drafter`, `--drafter-dir`, `--prefix-checkpoints`,
+`--no-prefix-cache`, `--prefix-cache-gb`, `--prefix-store-dir`,
+`--prefix-store-gb`, `--vision`/`--no-vision` and `--vision-max-patches`.
 
 ## Prefix cache
 
@@ -64,8 +69,8 @@ history: 0.3 s instead of 13 s).
 | `--prefix-min-split N` | 2048 | snapshot a message boundary only N+ tokens past the previous one |
 | `--prefix-min-spacing N` | 8192 | minimum spacing of boundaries in between |
 | `--prefix-reply-every N` | 64 | a request that is still generating takes a snapshot of its live end every N committed tokens (the newest two per slot are kept, taken between steps, never for a request with images), so a next turn that arrives before the reply is done resumes within N tokens of it instead of at the previous prompt's end; 0 turns it off. A snapshot is one 61.6 MiB device copy (decode tok/s measured unchanged within 0.5 %) and takes at most 2 pool segments per decoding slot |
-| `--prefix-cache-gb G` | none | a RAM store of G GiB for prefixes evicted from slots, so more conversations stay warm than there are slots |
-| `--prefix-store-dir DIR` | none | `O_DIRECT` disk spill tier for the prefix store (must be on an `O_DIRECT`-capable filesystem, not `tmpfs`); works with `--prefix-cache-gb G` (L2 write-behind) or `--prefix-cache-gb 0` (disk-only) |
+| `--prefix-cache-gb G` | none | a RAM store of G GiB for prefixes evicted from slots, so more conversations stay warm than there are slots; rounded down to whole 2 MiB blocks (a positive sub-block request is refused), and dropped as a whole to 0 under the 8 GiB live `MemAvailable` floor (keeping snapshots and disk) with one `[memory] prefix RAM requested=... effective=0 reason=...` line |
+| `--prefix-store-dir DIR` | none | `O_DIRECT` disk spill tier for the prefix store (must be on an `O_DIRECT`-capable filesystem, not `tmpfs`); works with `--prefix-cache-gb G` (L2 write-behind) or `--prefix-cache-gb 0` (disk-only); its pinned staging ring is 4 × 64 MiB (4 × 4 MiB under a 512 MiB disk budget), charged in the memory plan, and snapshots and the ring are retained when the RAM store auto-offs |
 | `--prefix-store-gb G` | 64 | byte budget in GiB for `--prefix-store-dir` |
 | `--prefix-store-ttl S` | 604800 | TTL in seconds for disk prefix entries (7 days; 0 disables expiry) |
 | `--prefix-store-trust-build` | | development only: restore disk entries written by another kernel build or numerics epoch, and tag what this process writes so no normal run ever restores it; outputs can differ from a cold run. Needs `--prefix-store-dir` |

@@ -25,6 +25,23 @@ const STAGE_BYTES: u64 = 16 << 20;
 const DIRECT_ALIGN: u64 = 4096;
 const STAGE_BUF_BYTES: u64 = STAGE_BYTES + 2 * DIRECT_ALIGN;
 
+fn checked_add(a: u64, b: u64, what: &str) -> Result<u64, String> {
+    a.checked_add(b).ok_or_else(|| format!("{what} overflows u64"))
+}
+
+fn checked_mul(a: u64, b: u64, what: &str) -> Result<u64, String> {
+    a.checked_mul(b).ok_or_else(|| format!("{what} overflows u64"))
+}
+
+fn align_up(v: u64, align: u64) -> Result<u64, String> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(format!("invalid alignment {align}"));
+    }
+    v.checked_add(align - 1)
+        .map(|x| x & !(align - 1))
+        .ok_or_else(|| format!("alignment of {v} overflows u64"))
+}
+
 /// Facts the projections and rechecks need after the ledger and required
 /// phases are built.  Row ids stay valid when the ledger's rows move into
 /// `MemoryPlan::rows`.
@@ -80,29 +97,25 @@ impl LayoutFacts {
         self.both_pack_bytes
     }
 
-    pub fn ram_attach_bytes(&self) -> u64 {
-        self.ram_base_bytes
-    }
-
     /// Whole-machine peak of an optional candidate (bytes, before allowance
     /// and optional floor): the maximum of the required peak, the pack peak
     /// with its slab/scratch, and (when a RAM arena is selected) the attach
     /// and pack peaks with the arena.
-    pub fn candidate_peak(&self, kind: CandidateKind, ram: u64) -> u64 {
+    pub fn candidate_peak(&self, kind: CandidateKind, ram: u64) -> Result<u64, String> {
         let pack = match kind {
-            CandidateKind::Dense => self.pack_base_bytes.saturating_add(self.dense_pack_bytes),
-            CandidateKind::Hc => self.pack_base_bytes.saturating_add(self.both_pack_bytes),
+            CandidateKind::Dense => checked_add(self.pack_base_bytes, self.dense_pack_bytes, "dense pack peak")?,
+            CandidateKind::Hc => checked_add(self.pack_base_bytes, self.both_pack_bytes, "HC pack peak")?,
             CandidateKind::Ram => self.pack_base_bytes,
         };
         let mut p = self.required_peak.max(pack);
         if ram > 0 {
-            p = p.max(self.ram_base_bytes.saturating_add(ram));
-            p = p.max(pack.saturating_add(ram));
+            p = p.max(checked_add(self.ram_base_bytes, ram, "prefix RAM attach peak")?);
+            p = p.max(checked_add(pack, ram, "prefix RAM pack peak")?);
         }
-        p
+        Ok(p)
     }
 
-    pub fn effective_peak(&self, dense: bool, hc: bool, ram: u64) -> u64 {
+    pub fn effective_peak(&self, dense: bool, hc: bool, ram: u64) -> Result<u64, String> {
         let kind = if hc {
             CandidateKind::Hc
         } else if dense {
@@ -116,7 +129,13 @@ impl LayoutFacts {
 
 /// Build the pure layout for the model described by `inputs`.
 pub fn build_layout(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
-    if inputs.slots > 1_000_000 || inputs.max_len > 1 << 30 || inputs.max_tokens > 1 << 30 {
+    if inputs.slots > 1_000_000
+        || inputs.max_len > 1 << 30
+        || inputs.max_tokens > 1 << 30
+        || inputs.logits_rows > 1 << 30
+        || inputs.prefix.as_ref().is_some_and(|p| p.checkpoints > 1_000_000)
+        || inputs.vision.is_some_and(|v| v.max_patches > 1 << 30)
+    {
         return Err(PlanError::Invalid("plan dimensions are out of range".into()));
     }
     match inputs.arch {
@@ -177,19 +196,23 @@ fn historical_base(ledger: &Ledger) -> Result<u64, String> {
 fn staging_rows(
     ledger: &mut Ledger,
     inputs: &PlanInputs,
-) -> (Vec<usize>, Vec<usize>) {
+) -> Result<(Vec<usize>, Vec<usize>), String> {
     if inputs.weights.imported || inputs.weights.warmable == 0 {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let worker_pairs = if inputs.warm_mode == 1 { inputs.warm_threads.max(1) } else { 0 };
     let mut w = Vec::new();
     if worker_pairs > 0 {
+        let count = u64::try_from(worker_pairs)
+            .ok()
+            .and_then(|v| v.checked_mul(2))
+            .ok_or("worker staging count overflows u64")?;
         let id = ledger.add(
             "store thread staging",
             "stage",
             PlanBacking::Pinned,
             STAGE_BUF_BYTES,
-            (worker_pairs * 2) as u64,
+            count,
             STAGE_BUF_BYTES,
             Lifetime::Warm,
             RowKind::Required,
@@ -210,7 +233,7 @@ fn staging_rows(
         false,
         false,
     );
-    (w, vec![fg])
+    Ok((w, vec![fg]))
 }
 
 fn add_pre_prefix(
@@ -227,10 +250,14 @@ fn add_pre_prefix(
         return Ok((pre, ring, pre_seg, pre_bytes, ring_bytes));
     };
     if p.checkpoints > 0 && inputs.slots > 0 && snapshot_raw > 0 {
-        let seg = snapshot_raw.next_multiple_of(256);
-        let count = (p.checkpoints * inputs.slots) as u64;
+        let seg = align_up(snapshot_raw, 256)?;
+        let count = p
+            .checkpoints
+            .checked_mul(inputs.slots)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or("prefix snapshot count overflows")?;
         pre_seg = seg;
-        pre_bytes = seg.checked_mul(count).ok_or("prefix snapshot bytes overflow")?;
+        pre_bytes = checked_mul(seg, count, "prefix snapshot bytes")?;
         let id = ledger.add(
             "prefix cache",
             "snapshot",
@@ -251,7 +278,7 @@ fn add_pre_prefix(
         } else {
             64 << 20
         };
-        ring_bytes = slot_bytes * 4;
+        ring_bytes = checked_mul(slot_bytes, 4, "prefix disk ring")?;
         let id = ledger.add(
             "prefix disk ring",
             "staging",
@@ -325,9 +352,16 @@ fn phase_by_peak(mut phases: Vec<Phase>, required_peak: &mut u64) -> Result<Vec<
 
 // ------------------------------------------------------------------ Qwen4
 
-fn qwen_snapshot_head_bytes(cfg: &tenyak_model::TextConfig) -> u64 {
-    let ratio = cfg.indexer_compress_ratio;
-    (ratio * cfg.indexer_head_dim * 2 + ratio * 4 + 12 + (cfg.hc_count + 1) * cfg.hidden_size * 2) as u64
+fn qwen_snapshot_head_bytes(cfg: &tenyak_model::TextConfig) -> Result<u64, String> {
+    let ratio = cfg.indexer_compress_ratio as u64;
+    let head_dim = cfg.indexer_head_dim as u64;
+    let hc = cfg.hc_count as u64;
+    let hidden = cfg.hidden_size as u64;
+    let a = checked_mul(checked_mul(ratio, head_dim, "snapshot head")?, 2, "snapshot head")?;
+    let b = checked_mul(ratio, 4, "snapshot head")?;
+    let c = checked_mul(checked_add(hc, 1, "snapshot head")?, hidden, "snapshot head")?;
+    let c = checked_mul(c, 2, "snapshot head")?;
+    checked_add(checked_add(checked_add(a, b, "snapshot head")?, 12, "snapshot head")?, c, "snapshot head")
 }
 
 fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
@@ -377,7 +411,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         .map_err(PlanError::Invalid)?;
     let kv_pool_cap = inputs.kv_pool.unwrap_or(0);
     let kv_counted = if paged {
-        crate::memplan::kv_counted_for(&state_plan, mtp, kv_pool_cap)
+        crate::memplan::kv_counted_for(&state_plan, mtp, kv_pool_cap).map_err(PlanError::Invalid)?
     } else {
         0
     };
@@ -400,13 +434,17 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     // workspace rows
     let ws_sizes = WorkspaceSizes::new(cfg, max_tokens, logits_rows);
     let ws_table = BufTable::from_array("qwen4 workspace", ws_sizes.specs());
-    let ws_device = ws_table.total(BufBacking::Device).map(|v| v as u64).unwrap_or(0);
+    let ws_device = ws_table
+        .total(BufBacking::Device)
+        .map_err(|e| PlanError::Invalid(e.to_string()))
+        .and_then(|v| u64::try_from(v).map_err(|_| PlanError::Invalid("workspace bytes exceed u64".into())))?;
     let ws_ids = ledger
         .add_table("qwen4 workspace", &ws_table, Lifetime::Boot, RowKind::Required, false, |_| true)
         .map_err(PlanError::Invalid)?;
 
     // runner forward rows
-    let fwd_table = forward_rows(cfg, max_tokens, slots, state_plan.max_groups, qinfo.ngram_row_bytes, &qinfo.gdn_layers);
+    let fwd_table = forward_rows(cfg, max_tokens, slots, state_plan.max_groups, qinfo.ngram_row_bytes, &qinfo.gdn_layers)
+        .map_err(PlanError::Invalid)?;
     let fwd_ids = ledger
         .add_table(
             "qwen4 runner",
@@ -428,9 +466,19 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         .map_err(PlanError::Invalid)?;
 
     // rollback snapshot (initial one segment)
-    let head_bytes = if mtp { qwen_snapshot_head_bytes(cfg) } else { 0 };
-    let raw_snap = if slots == 0 { 0 } else { state_plan.snapshot_bytes() as u64 + head_bytes };
-    let snap_seg = if raw_snap == 0 { 0 } else { raw_snap.max(4).next_multiple_of(256) };
+    let head_bytes = if mtp { qwen_snapshot_head_bytes(cfg).map_err(PlanError::Invalid)? } else { 0 };
+    let raw_snap = if slots == 0 {
+        0
+    } else {
+        let state_snap = u64::try_from(state_plan.snapshot_bytes())
+            .map_err(|_| PlanError::Invalid("snapshot bytes exceed u64".into()))?;
+        checked_add(state_snap, head_bytes, "snapshot bytes").map_err(PlanError::Invalid)?
+    };
+    let snap_seg = if raw_snap == 0 {
+        0
+    } else {
+        align_up(raw_snap.max(4), 256).map_err(PlanError::Invalid)?
+    };
     let snap_init_id = if snap_seg > 0 {
         Some(ledger.add(
             "rollback snapshot",
@@ -569,7 +617,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         false,
     );
 
-    let (worker_stage_ids, fg_stage_ids) = staging_rows(&mut ledger, inputs);
+    let (worker_stage_ids, fg_stage_ids) = staging_rows(&mut ledger, inputs).map_err(PlanError::Invalid)?;
     let mut staging_ids = worker_stage_ids.clone();
     staging_ids.extend(fg_stage_ids.iter().copied());
 
@@ -597,9 +645,18 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             )
             .map_err(PlanError::Invalid)?;
         let merge = tcfg.spatial_merge_size.max(1);
-        let cap = qinfo
-            .mrope_pool
-            .unwrap_or_else(|| slots.saturating_mul((vinfo.max_patches.max(1) / (merge * merge)).max(1)));
+        let cap = match qinfo.mrope_pool {
+            Some(cap) => cap,
+            None => {
+                let merge2 = merge.checked_mul(merge).ok_or_else(|| {
+                    PlanError::Invalid("vision merge size overflows".into())
+                })?;
+                let per_slot = (vinfo.max_patches.max(1) / merge2).max(1);
+                slots
+                    .checked_mul(per_slot)
+                    .ok_or_else(|| PlanError::Invalid("vision rope pool overflows".into()))?
+            }
+        };
         let grown = BufTable::from_array(
             "rope table (vision)",
             crate::rope::RopeTable::specs(cfg, layout_max_len, cap).map_err(PlanError::Invalid)?,
@@ -681,13 +738,15 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     if speculative && max_n >= 2 && snap_seg > 0 {
         let old_segs = (max_n - 1) as u64;
         let new_segs = max_n as u64;
+        let prior_bytes = checked_mul(old_segs, snap_seg, "rollback snapshot prior").map_err(PlanError::Invalid)?;
+        let grown_bytes = checked_mul(new_segs, snap_seg, "rollback snapshot grown").map_err(PlanError::Invalid)?;
         snap_old_id = Some(ledger.push(PlannedRow {
             owner: "rollback snapshot",
             name: "snap_buf_prior",
             index: None,
             backing: PlanBacking::Device,
             alias_of: None,
-            bytes: old_segs * snap_seg,
+            bytes: prior_bytes,
             count: 1,
             stride_bytes: 0,
             lifetime: Lifetime::LongPrefill,
@@ -702,7 +761,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             index: None,
             backing: PlanBacking::Device,
             alias_of: None,
-            bytes: new_segs * snap_seg,
+            bytes: grown_bytes,
             count: 1,
             stride_bytes: 0,
             lifetime: Lifetime::LongPrefill,
@@ -734,7 +793,9 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         add_packer_rows(&mut ledger, &inputs.coded.dense_rows).map_err(PlanError::Invalid)?;
     let (_both_pack_ids, both_slab_bytes, both_pack_bytes) =
         add_packer_rows(&mut ledger, &inputs.coded.both_rows).map_err(PlanError::Invalid)?;
-    let ram_requested = inputs.prefix.as_ref().map_or(0, |p| p.store_ram_requested);
+    let ram_requested = crate::memplan::model::normalize_prefix_ram(
+        inputs.prefix.as_ref().map_or(0, |p| p.store_ram_requested),
+    )?;
     if ram_requested > 0 {
         ledger.add(
             "prefix store arena",
@@ -885,9 +946,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     let pack_ids = variant(&long_ids, pack_remove, &[]);
     let pack_base_bytes = ledger.totals(&pack_ids).map_err(PlanError::Invalid)?.bytes;
 
-    let mut ram_remove = Vec::new();
-    ram_remove.extend(worker_stage_ids.iter().copied());
-    let mut ram_ids = variant(&long_ids, &ram_remove, &[]);
     // also the busy attach substep with workers and attachments
     let mut attach_workers = variant(&base_ids, &[], &[]);
     if vision_enabled {
@@ -898,18 +956,16 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     attach_workers.extend(ring_ids.iter().copied());
     attach_workers.extend(vision_ws_ids.iter().copied());
     let attach_workers_bytes = ledger.totals(&attach_workers).map_err(PlanError::Invalid)?.bytes;
-    let pack_no_workers_bytes = pack_base_bytes;
-    if attach_workers_bytes > ledger.totals(&ram_ids).map_err(PlanError::Invalid)?.bytes {
-        ram_ids.push(usize::MAX); // placeholder not used; recompute bytes separately
-        ram_ids.pop();
-    }
-    let ram_base_bytes = pack_no_workers_bytes.max(attach_workers_bytes);
+    let ram_base_bytes = pack_base_bytes.max(attach_workers_bytes);
 
     let historical_base = historical_base(&ledger).map_err(PlanError::Invalid)?;
-    let warm_claim_without_slab = state_plan.device_bytes() as u64
-        + kv_counted
-        + ws_device
-        + (8u64 << 30);
+    let warm_claim_without_slab = {
+        let state_bytes = u64::try_from(state_plan.device_bytes())
+            .map_err(|_| PlanError::Invalid("state bytes exceed u64".into()))?;
+        let a = checked_add(state_bytes, kv_counted, "warmer claim").map_err(PlanError::Invalid)?;
+        let b = checked_add(a, ws_device, "warmer claim").map_err(PlanError::Invalid)?;
+        checked_add(b, 8u64 << 30, "warmer claim").map_err(PlanError::Invalid)?
+    };
     let long_peak_bytes = phases
         .iter()
         .find(|p| p.kind == PhaseKind::LongPrefill)
@@ -923,8 +979,9 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     // `pack_base_bytes`, so take its difference out of the phase delta.
     let worker_bytes = ledger.totals(&worker_stage_ids).map_err(PlanError::Invalid)?.bytes;
     let lazy_extra_bytes = long_peak_bytes
-        .saturating_sub(worker_bytes)
-        .saturating_sub(steady_attach_bytes);
+        .checked_sub(worker_bytes)
+        .and_then(|v| v.checked_sub(steady_attach_bytes))
+        .ok_or_else(|| PlanError::Invalid("lazy growth underflows phase peak".into()))?;
 
     Ok(LayoutFacts {
         ledger,
@@ -984,9 +1041,15 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     };
     let kv_reach = if paged && slots > 0 {
         let end = layout_max_len;
-        let trunk = state_plan.kv_fresh(end) as u64;
-        let draft = dspark_plan.as_ref().map_or(0, |d| d.kv_fresh(end) as u64);
-        (slots as u64).saturating_mul(trunk.saturating_add(draft))
+        let trunk = u64::try_from(state_plan.kv_fresh(end))
+            .map_err(|_| PlanError::Invalid("Inkling KV bytes exceed u64".into()))?;
+        let draft = match dspark_plan.as_ref() {
+            Some(d) => u64::try_from(d.kv_fresh(end))
+                .map_err(|_| PlanError::Invalid("DSpark KV bytes exceed u64".into()))?,
+            None => 0,
+        };
+        let per_slot = checked_add(trunk, draft, "Inkling reachable KV").map_err(PlanError::Invalid)?;
+        checked_mul(slots as u64, per_slot, "Inkling reachable KV").map_err(PlanError::Invalid)?
     } else {
         0
     };
@@ -1032,7 +1095,10 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     }
 
     let ws_table = inkling_workspace_rows(cfg, max_tokens, logits_rows, num_pre_loop_blocks, iinfo.moed_max_t);
-    let ws_device = ws_table.total(BufBacking::Device).map(|v| v as u64).unwrap_or(0);
+    let ws_device = ws_table
+        .total(BufBacking::Device)
+        .map_err(|e| PlanError::Invalid(e.to_string()))
+        .and_then(|v| u64::try_from(v).map_err(|_| PlanError::Invalid("workspace bytes exceed u64".into())))?;
     let ws_ids = ledger
         .add_table("inkling2 workspace", &ws_table, Lifetime::Boot, RowKind::Required, false, |_| true)
         .map_err(PlanError::Invalid)?;
@@ -1052,8 +1118,12 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 false,
                 false,
             );
+            let row_bytes = ledger.rows[id]
+                .bytes
+                .checked_mul(ledger.rows[id].count)
+                .ok_or_else(|| PlanError::Invalid("derived weight bytes overflow".into()))?;
             derived_bytes = derived_bytes
-                .checked_add(ledger.rows[id].bytes * ledger.rows[id].count)
+                .checked_add(row_bytes)
                 .ok_or_else(|| PlanError::Invalid("derived weight bytes overflow".into()))?;
             derived_ids.push(id);
         }
@@ -1074,7 +1144,6 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     let mut sconv_old_id = None;
     let mut sconv_new_id = None;
     let mut old_stage_id = None;
-    let mut old_stage_rows_used = 0usize;
     if dspark {
         let m = mtp_cfg.unwrap();
         let dp = dspark_plan.unwrap();
@@ -1084,7 +1153,10 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             .add_table("dspark state", &st, Lifetime::Boot, RowKind::Required, false, |_| true)
             .map_err(PlanError::Invalid)?;
         let wt = crate::dspark::dspark_workspace_table(cfg, m, slots, max_tokens).map_err(PlanError::Invalid)?;
-        dspark_ws_device = wt.total(BufBacking::Device).map(|v| v as u64).unwrap_or(0);
+        dspark_ws_device = wt
+            .total(BufBacking::Device)
+            .map_err(|e| PlanError::Invalid(e.to_string()))
+            .and_then(|v| u64::try_from(v).map_err(|_| PlanError::Invalid("DSpark workspace bytes exceed u64".into())))?;
         dspark_ws_ids = ledger
             .add_table("dspark workspace", &wt, Lifetime::Boot, RowKind::Required, false, |_| false)
             .map_err(PlanError::Invalid)?;
@@ -1157,7 +1229,10 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         }
         // step logits
         let gamma = m.block_size.saturating_sub(1) as u64;
-        let step_bytes = (gamma * cfg.unpadded_vocab_size() as u64 * 4).max(16);
+        let step_bytes = checked_mul(gamma, cfg.unpadded_vocab_size() as u64, "dspark step logits")
+            .and_then(|v| checked_mul(v, 4, "dspark step logits"))
+            .map_err(PlanError::Invalid)?
+            .max(16);
         step_logits_id = Some(ledger.add(
             "dspark step logits",
             "step_logits_f32",
@@ -1174,14 +1249,38 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         let visits = cfg.effective_visits();
         let mut packed = 0u64;
         for &(_, phys, _) in &visits {
-            let kv_dim = if cfg.is_global_layer(phys) {
-                cfg.num_key_value_heads * cfg.head_dim
+            let (heads, head_dim) = if cfg.is_global_layer(phys) {
+                (cfg.num_key_value_heads, cfg.head_dim)
             } else {
-                cfg.swa_num_key_value_heads * cfg.swa_head_dim
+                (cfg.swa_num_key_value_heads, cfg.swa_head_dim)
             };
-            packed += 16u64 * ((2 * kv_dim * 2 + 2 * cfg.hidden_size * 2) as u64);
+            let kv_dim = checked_mul(heads as u64, head_dim as u64, "verify_sconv kv_dim")
+                .map_err(PlanError::Invalid)?;
+            let hidden = cfg.hidden_size as u64;
+            let a = checked_mul(kv_dim, 2, "verify_sconv packed").map_err(PlanError::Invalid)?;
+            let b = checked_mul(hidden, 2, "verify_sconv packed").map_err(PlanError::Invalid)?;
+            let per_layer = checked_mul(
+                checked_add(
+                    checked_mul(a, 2, "verify_sconv packed").map_err(PlanError::Invalid)?,
+                    checked_mul(b, 2, "verify_sconv packed").map_err(PlanError::Invalid)?,
+                    "verify_sconv packed",
+                )
+                .map_err(PlanError::Invalid)?,
+                16,
+                "verify_sconv packed",
+            )
+            .map_err(PlanError::Invalid)?;
+            packed = checked_add(packed, per_layer, "verify_sconv packed").map_err(PlanError::Invalid)?;
         }
-        let desc = (visits.len() as u64) * 4 * std::mem::size_of::<tenyak_cuda::inkling2::SconvDesc>() as u64;
+        let desc = checked_mul(visits.len() as u64, 4, "verify_sconv desc")
+            .and_then(|v| {
+                checked_mul(
+                    v,
+                    std::mem::size_of::<tenyak_cuda::inkling2::SconvDesc>() as u64,
+                    "verify_sconv desc",
+                )
+            })
+            .map_err(PlanError::Invalid)?;
         packed_id = Some(ledger.add(
             "inkling2 verify_sconv",
             "packed",
@@ -1207,17 +1306,27 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             false,
         ));
         // sconv snapshot bytes per slot (computed below for the rollback)
-        let sconv_slot_bytes = state_plan.fixed_per_slot() as u64
-            - (2 * state_plan.num_swa_visits * state_plan.swa_kv_slice) as u64;
+        let sconv_kv = checked_mul(state_plan.num_swa_visits as u64, 2, "sconv slot bytes")
+            .and_then(|v| {
+                checked_mul(v, state_plan.swa_kv_slice as u64, "sconv slot bytes")
+            })
+            .map_err(PlanError::Invalid)?;
+        let fixed = u64::try_from(state_plan.fixed_per_slot())
+            .map_err(|_| PlanError::Invalid("Inkling fixed state bytes exceed u64".into()))?;
+        let sconv_slot_bytes = fixed
+            .checked_sub(sconv_kv)
+            .ok_or_else(|| PlanError::Invalid("Inkling sconv slot bytes underflow".into()))?;
         let max_n = slots.min(16);
         let new_slots = max_n as u64;
         let old_slots = if max_n > 1 { (max_n - 1) as u64 } else { 0 };
         if old_slots > 0 {
+            let bytes = checked_mul(old_slots, sconv_slot_bytes, "verify_sconv prior")
+                .map_err(PlanError::Invalid)?;
             sconv_old_id = Some(ledger.add(
                 "inkling2 verify_sconv",
                 "snap_buf_prior",
                 PlanBacking::Device,
-                old_slots * sconv_slot_bytes,
+                bytes,
                 1,
                 0,
                 Lifetime::LongPrefill,
@@ -1227,11 +1336,13 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             ));
         }
         if new_slots > 0 {
+            let bytes = checked_mul(new_slots, sconv_slot_bytes, "verify_sconv grown")
+                .map_err(PlanError::Invalid)?;
             sconv_new_id = Some(ledger.add(
                 "inkling2 verify_sconv",
                 "snap_buf_grown",
                 PlanBacking::Device,
-                new_slots * sconv_slot_bytes,
+                bytes,
                 1,
                 0,
                 Lifetime::LongPrefill,
@@ -1240,27 +1351,50 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 false,
             ));
         }
-        let _ = old_slots;
     }
 
     // rollback snapshot and prefix snapshot raw
-    let sconv_slot_bytes_base = state_plan.fixed_per_slot() as u64
-        - (2 * state_plan.num_swa_visits * state_plan.swa_kv_slice) as u64;
-    let swa_kv_slot = (2 * state_plan.num_swa_visits * state_plan.swa_kv_slice) as u64;
-    let kv_len_slot = (state_plan.num_global_visits * 4) as u64;
-    let state_snap_raw = swa_kv_slot + sconv_slot_bytes_base + kv_len_slot;
+    let swa_kv_slot = checked_mul(state_plan.num_swa_visits as u64, 2, "Inkling snapshot")
+        .and_then(|v| checked_mul(v, state_plan.swa_kv_slice as u64, "Inkling snapshot"))
+        .map_err(PlanError::Invalid)?;
+    let fixed_slot = u64::try_from(state_plan.fixed_per_slot())
+        .map_err(|_| PlanError::Invalid("Inkling fixed state bytes exceed u64".into()))?;
+    let sconv_slot_bytes_base = fixed_slot
+        .checked_sub(swa_kv_slot)
+        .ok_or_else(|| PlanError::Invalid("Inkling rollback snapshot underflows".into()))?;
+    let kv_len_slot = checked_mul(state_plan.num_global_visits as u64, 4, "Inkling snapshot")
+        .map_err(PlanError::Invalid)?;
+    let state_snap_raw = checked_add(
+        checked_add(swa_kv_slot, sconv_slot_bytes_base, "Inkling snapshot").map_err(PlanError::Invalid)?,
+        kv_len_slot,
+        "Inkling snapshot",
+    )
+    .map_err(PlanError::Invalid)?;
     let dspark_snap_raw = if dspark {
         let m = mtp_cfg.unwrap();
         let dp = dspark_plan.unwrap();
-        let kv_dim = m.num_key_value_heads * m.head_dim;
-        let ring = (dp.num_swa * dp.ring_cap * 2 * kv_dim * 2) as u64;
-        let frnn = (m.hidden_size * 2) as u64;
-        ring + frnn
+        let kv_dim = checked_mul(m.num_key_value_heads as u64, m.head_dim as u64, "DSpark snapshot")
+            .map_err(PlanError::Invalid)?;
+        let a = checked_mul(dp.num_swa as u64, dp.ring_cap as u64, "DSpark snapshot")
+            .and_then(|v| checked_mul(v, 2, "DSpark snapshot"))
+            .and_then(|v| checked_mul(v, kv_dim, "DSpark snapshot"))
+            .and_then(|v| checked_mul(v, 2, "DSpark snapshot"))
+            .map_err(PlanError::Invalid)?;
+        let frnn = checked_mul(m.hidden_size as u64, 2, "DSpark snapshot").map_err(PlanError::Invalid)?;
+        checked_add(a, frnn, "DSpark snapshot").map_err(PlanError::Invalid)?
     } else {
         0
     };
-    let raw_snap = if slots == 0 { 0 } else { state_snap_raw + dspark_snap_raw };
-    let snap_seg = if raw_snap == 0 { 0 } else { raw_snap.max(4).next_multiple_of(256) };
+    let raw_snap = if slots == 0 {
+        0
+    } else {
+        checked_add(state_snap_raw, dspark_snap_raw, "Inkling snapshot").map_err(PlanError::Invalid)?
+    };
+    let snap_seg = if raw_snap == 0 {
+        0
+    } else {
+        align_up(raw_snap.max(4), 256).map_err(PlanError::Invalid)?
+    };
     let snap_init_id = if snap_seg > 0 {
         Some(ledger.add(
             "rollback snapshot",
@@ -1287,7 +1421,10 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             .as_ref()
             .ok_or_else(|| PlanError::Invalid("vision requested but the checkpoint has no vision_config".into()))?;
         let merge = vcfg.adapter_merge_size.max(1);
-        let max_tokens_img = vinfo.max_patches.div_ceil(merge * merge).max(1);
+        let merge2 = merge
+            .checked_mul(merge)
+            .ok_or_else(|| PlanError::Invalid("vision merge size overflows".into()))?;
+        let max_tokens_img = vinfo.max_patches.div_ceil(merge2).max(1);
         let ws_rows = crate::vision_inkling2::vision_workspace_rows(vcfg, max_tokens_img)
             .map_err(PlanError::Invalid)?;
         let vwt = BufTable::from_rows("inkling2 vision workspace", ws_rows);
@@ -1364,7 +1501,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         false,
         false,
     );
-    let (worker_stage_ids, fg_stage_ids) = staging_rows(&mut ledger, inputs);
+    let (worker_stage_ids, fg_stage_ids) = staging_rows(&mut ledger, inputs).map_err(PlanError::Invalid)?;
     let mut staging_ids = worker_stage_ids.clone();
     staging_ids.extend(fg_stage_ids.iter().copied());
 
@@ -1387,7 +1524,9 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         index: None,
         backing: PlanBacking::Host,
         alias_of: None,
-        bytes: (crate::runner::EXTRA_LOGITS_ROWS as u64) * (v_unpad as u64) * 4,
+        bytes: checked_mul(crate::runner::EXTRA_LOGITS_ROWS as u64, v_unpad as u64, "prompt logits host")
+            .and_then(|v| checked_mul(v, 4, "prompt logits host"))
+            .map_err(PlanError::Invalid)?,
         count: 1,
         stride_bytes: 0,
         lifetime: Lifetime::LongPrefill,
@@ -1397,7 +1536,9 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         confidence: Confidence::Exact,
     });
     let stage_rows = logits_rows.max(1) as u64;
-    let stage_new_bytes = stage_rows * v_unpad as u64 * 4;
+    let stage_new_bytes = checked_mul(stage_rows, v_unpad as u64, "logits staging growth")
+        .and_then(|v| checked_mul(v, 4, "logits staging growth"))
+        .map_err(PlanError::Invalid)?;
     let stage_new_id = ledger.add(
         "logits staging",
         "logits_stage_grown",
@@ -1411,13 +1552,16 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         false,
     );
     if dspark && slots.min(16) > 1 {
-        old_stage_rows_used = logits_rows.max(1).saturating_sub(1);
+        let old_stage_rows_used = logits_rows.max(1).saturating_sub(1);
         if old_stage_rows_used > 0 {
+            let old_stage_bytes = checked_mul(old_stage_rows_used as u64, v_unpad as u64, "logits staging prior")
+                .and_then(|v| checked_mul(v, 4, "logits staging prior"))
+                .map_err(PlanError::Invalid)?;
             old_stage_id = Some(ledger.add(
                 "logits staging",
                 "logits_stage_prior",
                 PlanBacking::Pinned,
-                (old_stage_rows_used as u64) * v_unpad as u64 * 4,
+                old_stage_bytes,
                 1,
                 0,
                 Lifetime::LongPrefill,
@@ -1427,9 +1571,9 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
             ));
         }
     }
-    let _ = old_stage_rows_used;
-
-    let ram_requested = inputs.prefix.as_ref().map_or(0, |p| p.store_ram_requested);
+    let ram_requested = crate::memplan::model::normalize_prefix_ram(
+        inputs.prefix.as_ref().map_or(0, |p| p.store_ram_requested),
+    )?;
     if ram_requested > 0 {
         ledger.add(
             "prefix store arena",
@@ -1451,10 +1595,13 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     base_ids.extend(derived_ids);
     base_ids.extend(dspark_state_ids);
     base_ids.extend(dspark_ws_ids);
-    let dspark_derived_bytes: u64 = dspark_derived_ids
-        .iter()
-        .map(|&id| ledger.rows[id].charge().unwrap_or(0))
-        .sum();
+    let mut dspark_derived_bytes = 0u64;
+    for &id in &dspark_derived_ids {
+        let bytes = ledger.rows[id].charge().map_err(PlanError::Invalid)?;
+        dspark_derived_bytes = dspark_derived_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| PlanError::Invalid("DSpark derived bytes overflow".into()))?;
+    }
     base_ids.extend(dspark_derived_ids.iter().copied());
     if let Some(id) = snap_init_id {
         base_ids.push(id);
@@ -1580,14 +1727,25 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     let ram_base_bytes = pack_base_bytes.max(attach_workers_bytes);
 
     let historical_base = historical_base(&ledger).map_err(PlanError::Invalid)?;
-    let warm_claim_without_slab = state_plan.device_bytes() as u64
-        + kv_counted
-        + ws_device
-        + derived_bytes
-        + dspark_state_bytes
-        + dspark_ws_device
-        + dspark_derived_bytes
-        + (8u64 << 30);
+    let warm_claim_without_slab = {
+        let state_bytes = u64::try_from(state_plan.device_bytes())
+            .map_err(|_| PlanError::Invalid("Inkling state bytes exceed u64".into()))?;
+        let sums = [
+            (state_bytes, "warmer claim"),
+            (kv_counted, "warmer claim"),
+            (ws_device, "warmer claim"),
+            (derived_bytes, "warmer claim"),
+            (dspark_state_bytes, "warmer claim"),
+            (dspark_ws_device, "warmer claim"),
+            (dspark_derived_bytes, "warmer claim"),
+            (8u64 << 30, "warmer claim"),
+        ];
+        let mut total = 0u64;
+        for (v, what) in sums {
+            total = checked_add(total, v, what).map_err(PlanError::Invalid)?;
+        }
+        total
+    };
     let long_peak_bytes = phases
         .iter()
         .find(|p| p.kind == PhaseKind::LongPrefill)
@@ -1601,8 +1759,9 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     // `pack_base_bytes`, so take its difference out of the phase delta.
     let worker_bytes = ledger.totals(&worker_stage_ids).map_err(PlanError::Invalid)?.bytes;
     let lazy_extra_bytes = long_peak_bytes
-        .saturating_sub(worker_bytes)
-        .saturating_sub(steady_attach_bytes);
+        .checked_sub(worker_bytes)
+        .and_then(|v| v.checked_sub(steady_attach_bytes))
+        .ok_or_else(|| PlanError::Invalid("lazy growth underflows phase peak".into()))?;
 
     Ok(LayoutFacts {
         ledger,

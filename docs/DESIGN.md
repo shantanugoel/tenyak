@@ -310,11 +310,10 @@ ad-hoc coded/prefix guards are gone. `memguard::MarginPolicy` owns the one
 startup allowance `STARTUP_UNMODELED = 3328 MiB` (3.25 GiB = 3,489,660,928 B;
 provisional until #114; user-approved after the #113 policy decisions, 18-row
 comparison, six boot smokes and max-context replays), the 8 GiB optional
-floor and HC's 1 GiB live drift (9 GiB). Under this reserve the published
-Inkling fp8 1M rows with the disk tier, vision, or both, the Qwen BF16/fp8
-768k MTP rows and the bare Qwen FP8/bf16 768k MTP rows need more than 115 GiB
-free and refuse there; the README's recommended contexts still boot at
-110 GiB. Static capacity uses `total`: `required peak + 3.25 GiB` and a
+floor and HC's 1 GiB live drift (9 GiB). Under this reserve some published
+configurations need more than 115 GiB free and refuse there; the list is in
+[the benchmark notes](bench/README.md#verified-maximum-context). The README's
+recommended contexts still boot at 110 GiB. Static capacity uses `total`: `required peak + 3.25 GiB` and a
 corrected forecast `total - max(T, H + gap)` (H is the
 historical subtotal without newly itemised rows, gap 8.7 GiB Qwen / 10.1 GiB
 Inkling; provisional until #114). Live admission uses the fresh
@@ -329,10 +328,10 @@ boot, the **plan-level** figures to keep dense and keep HC, the required peak,
 the four phase peaks (Boot/Warm/Steady/LongPrefill), one line per automatic
 downgrade (requested, effective, failed comparison), and
 `[memory] effective_peak_bytes=N`. The plan-level figures are not live safety
-floors: the pack-time live check also sees the unmodeled draw. The measured
-live start `MemAvailable` needed to keep dense coding is 115.5–117.0 GiB for
-BF16/fp8 640k, 115.1–115.9 GiB for FP8/bf16 704k and 113.7–115.0 GiB for
-BF16/bf16 320k. Boot smokes record the startup residual `R_boot = draw −
+floors: the pack-time live check also sees the unmodeled draw; the measured
+live start `MemAvailable` needed to keep dense coding is in
+[the benchmark notes](bench/README.md#verified-maximum-context). Boot smokes
+record the startup residual `R_boot = draw −
 allocated slab − required_peak` (with `effective_peak` residual informational)
 and the memory/RSS breakdown.
 
@@ -973,7 +972,7 @@ in (and the slot it lands in a copy out): ~5-15 ms of TTFT at 4k.
   retaining snapshots and the configured disk tier.  The disk tier's pinned
   staging ring is 4 × 64 MiB (4 × 4 MiB under a 512 MiB disk budget);
   snapshots and the ring are charged in the plan even for pooled KV, separately
-  from the budget. an entry's rows and each point take a run of
+  from the budget. An entry's rows and each point take a run of
   blocks, contiguous when the arena allows, else scattered (more copies,
   nothing else).  A save evicts entries until it fits, then drops its
   oldest points, then gives up (`skipped`).  All copies go on the engine

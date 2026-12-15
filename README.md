@@ -71,10 +71,9 @@ how each number was taken.
   4 × 896k with `--kv-cache-dtype fp8` (12.9 GiB free). Past those the
   headroom is thin, and a configuration that does not fit is refused at startup (Qwen4 too;
   the one memory plan's provisional 3.25 GiB startup allowance and 8 GiB optional floor are in
-  [docs/bench/README.md](docs/bench/README.md#verified-maximum-context)). Under the 3.25 GiB reserve,
-  Inkling fp8 1M with the disk tier, vision, or both, Qwen BF16/fp8 768k with MTP, and bare
-  Qwen FP8/bf16 768k with MTP need more than 115 GiB free and refuse there; the recommended
-  contexts above still boot at 110 GiB.
+  [docs/bench/README.md](docs/bench/README.md#verified-maximum-context)). Configurations that need more
+  than 115 GiB free under the provisional 3.25 GiB reserve (listed there) refuse at startup; the
+  recommended contexts above still boot at 110 GiB.
 - **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter and
   `TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code. Both
   numbers predate the coded weights (#60) and were not re-measured, so they do

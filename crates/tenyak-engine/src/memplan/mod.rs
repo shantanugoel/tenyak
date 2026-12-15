@@ -37,7 +37,12 @@ pub const PLAN_VMM_GRANULARITY: usize = 2 << 20;
 /// QSA workspace (`qsa_ws` = the larger of the indexer's row-batched score
 /// buffer and the attention's split-K scratch; the indexer's part is returned
 /// too).  Pure: no GPU, no allocation.
-pub fn forward_workspaces(tc: &TextConfig, max_tokens: usize, slots: usize, max_groups: usize) -> (u64, u64, u64, u64) {
+pub fn forward_workspaces(
+    tc: &TextConfig,
+    max_tokens: usize,
+    slots: usize,
+    max_groups: usize,
+) -> Result<(u64, u64, u64, u64), String> {
     let moe = tenyak_cuda::kernels::moe_workspace_bytes(
         max_tokens,
         tc.num_experts,
@@ -45,42 +50,62 @@ pub fn forward_workspaces(tc: &TextConfig, max_tokens: usize, slots: usize, max_
         tc.hidden_size,
         tc.moe_intermediate_size,
     ) as u64;
+    let gdn_rows = slots
+        .checked_mul(64)
+        .and_then(|v| max_tokens.checked_add(v))
+        .ok_or("gdn workspace rows overflow usize")?;
     let gdn = tenyak_cuda::kernels::gdn_chunk_workspace_bytes_ex(
-        max_tokens + 64 * slots,
+        gdn_rows,
         tc.linear_num_value_heads,
         64,
     ) as u64;
     let qsa_idx = tenyak_cuda::kernels::qsa_indexer_workspace_bytes(max_tokens, slots, max_groups) as u64;
+    let budget_rows = tc
+        .indexer_budget
+        .checked_add(tc.indexer_compress_ratio)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or("indexer budget rows overflow usize")?;
     let qsa_attn = tenyak_cuda::kernels::qsa_attention_workspace_bytes(
         max_tokens,
         slots,
         tc.num_attention_heads,
         tc.num_key_value_heads,
         tc.head_dim(),
-        tc.indexer_budget + tc.indexer_compress_ratio - 1,
+        budget_rows,
     ) as u64;
     let qsa = qsa_idx.max(qsa_attn);
-    (moe.max(256), gdn.max(256), qsa.max(256), qsa_idx)
+    Ok((moe.max(256), gdn.max(256), qsa.max(256), qsa_idx))
 }
 
 /// Pinned n-gram staging: `max_tokens x ngram_heads() x row_bytes x layers`.
 /// The row size comes from the store when it has an n-gram table (128 dims x
 /// 2 B); without one it is 0 and this is the 4096-byte floor.
-pub fn pinned_bytes(tc: &TextConfig, max_tokens: usize, ngram_row_bytes: usize) -> u64 {
-    ((max_tokens as u64)
-        * (tc.ngram_heads() as u64)
-        * ngram_row_bytes as u64
-        * (tc.ple_layer_ids.len().max(1) as u64))
-        .max(4096)
+pub fn pinned_bytes(tc: &TextConfig, max_tokens: usize, ngram_row_bytes: usize) -> Result<u64, String> {
+    let mut bytes = max_tokens as u64;
+    for (value, what) in [
+        (tc.ngram_heads() as u64, "pinned n-gram bytes"),
+        (ngram_row_bytes as u64, "pinned n-gram bytes"),
+        (tc.ple_layer_ids.len().max(1) as u64, "pinned n-gram bytes"),
+    ] {
+        bytes = bytes
+            .checked_mul(value)
+            .ok_or_else(|| format!("{what} overflow u64"))?;
+    }
+    Ok(bytes.max(4096))
 }
 
 /// What one slot of a pooled KV cache maps when it holds `end` rows: the
 /// trunk's [`StatePlan::kv_fresh`] plus the MTP head's share of it (the head
 /// is one layer, `n_full` of them make the trunk), 0 without the head.
 /// 0 for a dense pool (its rows are in `device_bytes`).
-pub fn kv_at(pool: &StatePlan, mtp: bool, end: usize) -> u64 {
-    let fresh = pool.kv_fresh(end) as u64;
-    fresh + if mtp { fresh / pool.n_full.max(1) as u64 } else { 0 }
+pub fn kv_at(pool: &StatePlan, mtp: bool, end: usize) -> Result<u64, String> {
+    let fresh = u64::try_from(pool.kv_fresh(end)).map_err(|_| "KV fresh bytes exceed u64".to_string())?;
+    if mtp {
+        let share = fresh / pool.n_full.max(1) as u64;
+        fresh.checked_add(share).ok_or_else(|| "KV bytes overflow u64".to_string())
+    } else {
+        Ok(fresh)
+    }
 }
 
 /// The runner's own buffers, outside `Workspace` and `StatePool`, in the order
@@ -95,17 +120,23 @@ pub fn forward_rows(
     max_groups: usize,
     ngram_row_bytes: usize,
     gdn_layers: &[usize],
-) -> BufTable {
-    let (moe, gdn, qsa, _) = forward_workspaces(tc, max_tokens, slots, max_groups);
+) -> Result<BufTable, String> {
+    let (moe, gdn, qsa, _) = forward_workspaces(tc, max_tokens, slots, max_groups)?;
     let mut table = BufTable::new("qwen4 runner");
     for &l in gdn_layers {
-        table.push(BufRow::device_at("gdn_params", l, 8 * tc.linear_num_value_heads));
+        let bytes = tc
+            .linear_num_value_heads
+            .checked_mul(8)
+            .ok_or("gdn parameter bytes overflow usize")?;
+        table.push(BufRow::device_at("gdn_params", l, bytes));
     }
-    table.push(BufRow::device("moe_ws", moe as usize));
-    table.push(BufRow::device("gdn_ws", gdn as usize));
-    table.push(BufRow::device("qsa_ws", qsa as usize));
-    table.push(BufRow::pinned("pinned", pinned_bytes(tc, max_tokens, ngram_row_bytes) as usize));
-    table
+    let to_usize = |v: u64, what: &str| usize::try_from(v).map_err(|_| format!("{what} exceeds usize"));
+    table.push(BufRow::device("moe_ws", to_usize(moe, "moe_ws")?));
+    table.push(BufRow::device("gdn_ws", to_usize(gdn, "gdn_ws")?));
+    table.push(BufRow::device("qsa_ws", to_usize(qsa, "qsa_ws")?));
+    let pinned = pinned_bytes(tc, max_tokens, ngram_row_bytes)?;
+    table.push(BufRow::pinned("pinned", to_usize(pinned, "pinned bytes")?));
+    Ok(table)
 }
 
 /// Rows of the MTP head's own `Workspace` (`MtpHead::new`, as
@@ -116,17 +147,20 @@ pub fn mtp_rows(max_tokens: usize) -> usize {
 
 /// [`kv_at`] over the design's state plan: what a pooled KV cache can ever
 /// map (0 for a dense pool).
-pub fn kv_pool_max_for(state: &StatePlan, mtp: bool) -> u64 {
+pub fn kv_pool_max_for(state: &StatePlan, mtp: bool) -> Result<u64, String> {
     if !state.paged {
-        return 0;
+        return Ok(0);
     }
-    (state.slots as u64).saturating_mul(kv_at(state, mtp, state.max_len))
+    let per_slot = kv_at(state, mtp, state.max_len)?;
+    (state.slots as u64)
+        .checked_mul(per_slot)
+        .ok_or_else(|| "KV pool reach overflows u64".to_string())
 }
 
 /// The `--kv-cache-gb` budget clamped to the reachable maximum: a cap above the
 /// reach is a ceiling the pool never hits.
-pub fn kv_counted_for(state: &StatePlan, mtp: bool, kv_budget: u64) -> u64 {
-    kv_budget.min(kv_pool_max_for(state, mtp))
+pub fn kv_counted_for(state: &StatePlan, mtp: bool, kv_budget: u64) -> Result<u64, String> {
+    Ok(kv_budget.min(kv_pool_max_for(state, mtp)?))
 }
 
 #[cfg(test)]
@@ -149,10 +183,10 @@ mod tests {
         ] {
             let ctx = format!("tokens={tokens} slots={slots} groups={groups} ngram={ngram}");
             let layers: Vec<usize> = (0..tc.num_hidden_layers).filter(|l| !tc.is_full_attention(*l)).collect();
-            let table = forward_rows(&tc, tokens, slots, groups, ngram, &layers);
+            let table = forward_rows(&tc, tokens, slots, groups, ngram, &layers).unwrap();
             table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
-            let (moe, gdn, qsa, _) = forward_workspaces(&tc, tokens, slots, groups);
-            assert_eq!(table.total(BufBacking::Pinned).unwrap(), pinned_bytes(&tc, tokens, ngram) as usize, "{ctx}");
+            let (moe, gdn, qsa, _) = forward_workspaces(&tc, tokens, slots, groups).unwrap();
+            assert_eq!(table.total(BufBacking::Pinned).unwrap(), pinned_bytes(&tc, tokens, ngram).unwrap() as usize, "{ctx}");
             assert_eq!(
                 table.total(BufBacking::Device).unwrap(),
                 layers.len() * 8 * hv + (moe + gdn + qsa) as usize,
@@ -179,20 +213,20 @@ mod tests {
         const G: usize = 2 << 20;
         let mib = 1u64 << 20;
         let p = StatePlan::with_granularity(&tc, 4, 10432, true, KvDtype::Bf16, G).unwrap();
-        let reach = kv_pool_max_for(&p, false);
+        let reach = kv_pool_max_for(&p, false).unwrap();
         assert_eq!(reach, 4 * 260 * mib);
-        assert_eq!(kv_pool_max_for(&p, true), 4 * 286 * mib);
-        assert_eq!(kv_counted_for(&p, false, reach - 1), reach - 1);
-        assert_eq!(kv_counted_for(&p, false, reach), reach);
-        assert_eq!(kv_counted_for(&p, false, reach + 1), reach);
-        assert_eq!(kv_counted_for(&p, false, u64::MAX), reach);
+        assert_eq!(kv_pool_max_for(&p, true).unwrap(), 4 * 286 * mib);
+        assert_eq!(kv_counted_for(&p, false, reach - 1).unwrap(), reach - 1);
+        assert_eq!(kv_counted_for(&p, false, reach).unwrap(), reach);
+        assert_eq!(kv_counted_for(&p, false, reach + 1).unwrap(), reach);
+        assert_eq!(kv_counted_for(&p, false, u64::MAX).unwrap(), reach);
         let d = StatePlan::with_granularity(&tc, 4, 10432, false, KvDtype::Bf16, 1).unwrap();
-        assert_eq!(kv_pool_max_for(&d, true), 0);
-        assert_eq!(kv_counted_for(&d, true, u64::MAX), 0);
+        assert_eq!(kv_pool_max_for(&d, true).unwrap(), 0);
+        assert_eq!(kv_counted_for(&d, true, u64::MAX).unwrap(), 0);
         let q = StatePlan::with_granularity(&tc, 32, 131072, true, KvDtype::Fp8, G).unwrap();
-        assert!(kv_pool_max_for(&q, false) > 8 << 30);
-        assert_eq!(kv_counted_for(&q, false, 8 << 30), 8 << 30);
-        assert_eq!(kv_counted_for(&q, false, u64::MAX), kv_pool_max_for(&q, false));
+        assert!(kv_pool_max_for(&q, false).unwrap() > 8 << 30);
+        assert_eq!(kv_counted_for(&q, false, 8 << 30).unwrap(), 8 << 30);
+        assert_eq!(kv_counted_for(&q, false, u64::MAX).unwrap(), kv_pool_max_for(&q, false).unwrap());
     }
 
     #[test]

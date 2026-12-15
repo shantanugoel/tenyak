@@ -485,10 +485,14 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         info.prefix_store_disk_bytes = pc.store_stats().map_or(0, |s| s.disk_budget_bytes);
         info.prefix_store_disk_recovered = pc.store_stats().map_or(0, |s| s.disk_entries);
     }
-    // One startup report from the retained plan, after prefix resolution.
-    for line in sched.engine().memory_plan().report_lines() {
+    // One startup report from the retained plan, after prefix resolution:
+    // the machine-parsed [memory] lines plus the shared owner totals,
+    // per-buffer table and per-phase planned headroom.
+    let plan = sched.engine().memory_plan();
+    for line in plan.report_lines() {
         eprintln!("{line}");
     }
+    eprint!("{}", tenyak_engine::memplan::report::format_plan(plan));
     Ok((sched, info))
 }
 

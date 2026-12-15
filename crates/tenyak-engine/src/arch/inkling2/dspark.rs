@@ -518,7 +518,6 @@ pub(crate) fn dspark_derived_rows(
     let hd = mtp_cfg.head_dim;
     let q_dim = nq * hd;
     let kv_dim = nkv * hd;
-    let nl_u64 = nl as u64;
     let ntaps = mtp_cfg.target_layer_ids.len();
     let rank = mtp_cfg.markov_rank;
     let vocab_unpadded = text_cfg.unpadded_vocab_size();
@@ -545,7 +544,6 @@ pub(crate) fn dspark_derived_rows(
     }
     let fold_w = (vocab_unpadded as u64 * rank as u64 * 2).max(16);
     let fold_b = (vocab_unpadded as u64 * 2).max(16);
-    let _ = nl_u64;
     Ok(vec![
         ("alpha_f32", alpha, 1),
         ("qkv_proj", qkv, 1),

@@ -547,6 +547,9 @@ impl CodedState {
                             Ok(()) => self.finish(p),
                             Err(e) => {
                                 eprintln!("[coded] off: {e}");
+                                if let Err(plan_err) = ctx.plan.record_runtime_coded_off() {
+                                    eprintln!("[coded] off: memory plan update failed: {plan_err}");
+                                }
                                 Phase::Off
                             }
                         },
@@ -556,6 +559,9 @@ impl CodedState {
                         Ok(None) => Phase::Off,
                         Err(e) => {
                             eprintln!("[coded] off: {e}");
+                            if let Err(plan_err) = ctx.plan.record_runtime_coded_off() {
+                                eprintln!("[coded] off: memory plan update failed: {plan_err}");
+                            }
                             Phase::Off
                         }
                     }
@@ -566,6 +572,9 @@ impl CodedState {
                 Ok(true) => self.finish(*p),
                 Err(e) => {
                     eprintln!("[coded] off: {e}");
+                    if let Err(plan_err) = ctx.plan.record_runtime_coded_off() {
+                        eprintln!("[coded] off: memory plan update failed: {plan_err}");
+                    }
                     Phase::Off
                 }
             },
@@ -668,7 +677,10 @@ impl CodedState {
         let mapped = crate::kvpool::qwen_bank_committed(ctx.state, ctx.drafter, ctx.slots) as u64;
         let pending = ctx.store.pending_warm_bytes();
         let outstanding = ctx.plan.layout.lazy_extra_bytes;
-        let drops = ctx.plan.recheck_packing(avail, skip, mapped, pending, outstanding);
+        let drops = ctx
+            .plan
+            .recheck_packing(avail, skip, mapped, pending, outstanding)
+            .map_err(|e| format!("memory plan update failed: {e}"))?;
         if !drops.is_empty() {
             let fresh = ctx.plan.log_pending_auto_offs();
             let _ = fresh;

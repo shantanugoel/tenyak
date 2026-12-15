@@ -1,44 +1,165 @@
 //! The single formatting path for refusal, `memplan` and the server startup
 //! report (issue #113 C4/C5).
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
 use crate::memplan::model::{format_gib, MemoryPlan};
 
+fn headroom(v: Option<i128>) -> String {
+    match v {
+        Some(b) => format!("{:.4} GiB", b as f64 / (1u64 << 30) as f64),
+        None => "unknown".into(),
+    }
+}
+
+/// The winning substep's reconcilable per-buffer table: every charged row
+/// (owner, name/index, backing, count, bytes), owner subtotals, the limiting
+/// row and a sum check.
+pub fn format_peak_table(plan: &MemoryPlan) -> String {
+    let phase = plan.phase(plan.peak_phase);
+    let Some(s) = phase.peak_substep() else {
+        return format!("phase={} peak {} bytes", phase.kind.name(), phase.peak_bytes);
+    };
+    let limit = s
+        .limiting
+        .map(|(o, n, b)| format!("limiting row {o}:{n} = {b} bytes"))
+        .unwrap_or_else(|| "no limiting row".into());
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "phase={} substep={} bytes={} sum_check={} {}",
+        phase.kind.name(),
+        s.name,
+        s.bytes,
+        s.totals.bytes,
+        limit,
+    );
+    let mut sum = 0u128;
+    for &id in &s.rows {
+        let r = &plan.rows[id];
+        let charged = r.charge().unwrap_or(0);
+        sum += charged as u128;
+        if charged == 0 {
+            continue;
+        }
+        let index = r.index.map(|i| format!("[{i}]")).unwrap_or_default();
+        let alias = r
+            .alias_of
+            .map(|(root, idx)| {
+                format!(
+                    " alias_of={root}{}",
+                    idx.map(|i| format!("[{i}]")).unwrap_or_default()
+                )
+            })
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  row owner={} buffer={}{} backing={} count={} bytes={}{}",
+            r.owner,
+            r.name,
+            index,
+            r.backing.name(),
+            r.count,
+            charged,
+            alias,
+        );
+    }
+    let mut by_owner: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for (owner, bytes) in &s.totals.by_owner {
+        *by_owner.entry(owner).or_insert(0) += *bytes;
+    }
+    let owners: Vec<String> = by_owner
+        .iter()
+        .map(|(o, b)| format!("{o}={b}"))
+        .collect();
+    let _ = writeln!(out, "  owner_totals: {}", owners.join(" "));
+    let _ = writeln!(
+        out,
+        "  sum_check: {} (rows={} bytes, recorded={} bytes)",
+        if sum == s.bytes as u128 { "ok" } else { "MISMATCH" },
+        sum,
+        s.bytes,
+    );
+    out
+}
+
+/// Planned headroom per phase (against total and the live sample), with each
+/// phase peak's owner subtotals.
+pub fn format_phase_headroom(plan: &MemoryPlan) -> String {
+    let mut out = String::new();
+    for p in plan.phases() {
+        let mut by_owner: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for (owner, bytes) in &p.totals.by_owner {
+            *by_owner.entry(owner).or_insert(0) += *bytes;
+        }
+        let owners: Vec<String> = by_owner
+            .iter()
+            .map(|(o, b)| format!("{o}={b}"))
+            .collect();
+        let total_head = plan
+            .projections
+            .total
+            .map(|t| t as i128 - p.peak_bytes as i128);
+        let live_head = plan
+            .projections
+            .available
+            .map(|a| a as i128 - p.peak_bytes as i128);
+        let _ = writeln!(
+            out,
+            "phase {:<11} peak {} : {} bytes ({:.4} GiB) planned_headroom_total={} planned_headroom_live={} owners[{}]",
+            p.kind.name(),
+            p.substeps[p.peak].name,
+            p.peak_bytes,
+            crate::memguard::gib(p.peak_bytes),
+            headroom(total_head),
+            headroom(live_head),
+            owners.join(" "),
+        );
+    }
+    out
+}
+
+/// Full human-readable plan summary (heading, per-buffer peak table, phase
+/// headroom, minima, effective choices and auto-offs).
 pub fn format_plan(plan: &MemoryPlan) -> String {
     let mut out = String::new();
     let p = &plan.projections;
-    out.push_str(&format!(
-        "memory plan: {} {} slots x {} tokens, required peak {:.4} GiB ({:.4} GiB with {:.4} GiB startup allowance)\n",
+    let _ = writeln!(
+        out,
+        "memory plan: {} {} slots x {} tokens, required peak {} ({:.4} GiB, {:.4} GiB with {:.4} GiB startup allowance)",
         plan.arch.name(),
         plan.slots,
         plan.layout_max_len,
+        plan.required_peak,
         crate::memguard::gib(plan.required_peak),
         crate::memguard::gib(plan.required_min_available),
         crate::memguard::gib(plan.policy.startup_unmodeled),
-    ));
-    let peak = plan.phase(plan.peak_phase);
-    if let Some(s) = peak.peak_substep() {
-        out.push_str(&format!(
-            "  limiting substep: {} / {}: {:.4} GiB\n",
-            peak.kind.name(),
-            s.name,
-            crate::memguard::gib(s.bytes)
-        ));
-        for (owner, bytes) in &s.totals.by_owner {
-            out.push_str(&format!("    {owner}: {:.4} GiB\n", crate::memguard::gib(*bytes)));
-        }
-    }
-    out.push_str(&format!(
-        "  minimum MemAvailable: boot {:.4} GiB",
+    );
+    out.push_str(&format_peak_table(plan));
+    out.push_str(&format_phase_headroom(plan));
+    let _ = write!(
+        out,
+        "minimum MemAvailable: boot {:.4} GiB",
         crate::memguard::gib(plan.minima().boot)
-    ));
+    );
     if let Some(d) = &p.dense {
-        out.push_str(&format!(", keep dense (plan-level) {:.4} GiB", crate::memguard::gib(d.min_available)));
+        let _ = write!(
+            out,
+            ", keep dense (plan-level) {:.4} GiB",
+            crate::memguard::gib(d.min_available)
+        );
     }
     if let Some(h) = &p.hc {
-        out.push_str(&format!(", keep HC (plan-level) {:.4} GiB", crate::memguard::gib(h.min_available)));
+        let _ = write!(
+            out,
+            ", keep HC (plan-level) {:.4} GiB",
+            crate::memguard::gib(h.min_available)
+        );
     }
     out.push('\n');
-    out.push_str(&format!(
-        "  effective: coded {}, prefix RAM {}, snapshots {}, disk {}\n",
+    let _ = writeln!(
+        out,
+        "effective: coded {}, prefix RAM {}, snapshots {}, disk {}",
         p.effective.coding_name(
             plan.layout.dense_slab_bytes,
             plan.layout.both_slab_bytes
@@ -46,9 +167,9 @@ pub fn format_plan(plan: &MemoryPlan) -> String {
         format_gib(p.effective.ram_store_bytes),
         p.effective.snapshots,
         p.effective.disk
-    ));
+    );
     for a in &plan.auto_offs {
-        out.push_str(&format!("  {}\n", a.line()));
+        let _ = writeln!(out, "{}", a.line());
     }
     out
 }

@@ -133,7 +133,7 @@ impl Qwen4Runner {
         // match what was actually allocated.
         if let Ok(info) = tenyak_cuda::device_info() {
             let margin = 8usize << 30;
-            let counted = crate::memplan::kv_counted_for(&state_plan, w.mtp.is_some() && include_mtp, kv_cache.unwrap_or(0) as u64) as usize;
+            let counted = crate::memplan::kv_counted_for(&state_plan, w.mtp.is_some() && include_mtp, kv_cache.unwrap_or(0) as u64)? as usize;
             let actual_no_margin = state.device_bytes() + counted + ws.device_bytes() + margin;
             let plan_no_margin = plan.layout.warm_claim_without_slab;
             if plan_no_margin as usize != actual_no_margin {
@@ -174,7 +174,7 @@ impl Qwen4Runner {
             .filter(|(_, lw)| lw.gdn.is_some())
             .map(|(l, _)| l)
             .collect();
-        let rows = crate::memplan::forward_rows(&cfg, max_tokens, slots, state.max_groups, ngram_row_bytes, &gdn_layers);
+        let rows = crate::memplan::forward_rows(&cfg, max_tokens, slots, state.max_groups, ngram_row_bytes, &gdn_layers)?;
         let mut cur = rows.cursor().map_err(|e| e.to_string())?;
 
         // PLE hashers
