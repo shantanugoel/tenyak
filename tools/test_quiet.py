@@ -13,7 +13,10 @@ process it ever signals, and only by PID.
 scope and runs here too, so `tools/gate unit` covers the model manifest with the
 same CPU-only Python test command.  `ProvenanceTest` (tools/test_provenance.py,
 issue #93) is imported the same way: the bench `--json` schema and its
-agreement with the printed metrics.
+agreement with the printed metrics.  So are `NumericsEpochTest`
+(tools/test_numerics_epoch.py, issue #99: the gate's NUMERICS_EPOCH drift rule
+and its `--update-baseline` reference decision) and `SasscmpTest`
+(tools/test_sasscmp.py, issue #99: the KERNEL_ID modes of `tools/sasscmp`).
 """
 
 import contextlib
@@ -44,6 +47,8 @@ if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_gate_models import GateModelsTest  # noqa: E402,F401  the shared runner's second suite
 from test_provenance import ProvenanceTest  # noqa: E402,F401  the bench --json suite (issue #93)
+from test_numerics_epoch import NumericsEpochTest  # noqa: E402,F401  the gate's epoch drift rule (#99)
+from test_sasscmp import SasscmpTest  # noqa: E402,F401  sasscmp's KERNEL_ID modes (#99)
 
 # a holder: opens and locks one file, then waits for its stdin to close
 HOLDER = r"""

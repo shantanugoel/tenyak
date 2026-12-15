@@ -7,7 +7,7 @@
 //! ```text
 //! { "schema_version": 1, "tool": "ctxbench|multibench|nllcheck", "started_unix_s": int,
 //!   "provenance": { "git_sha": str|null, "dirty": bool|null,
-//!                   "kernel_id": null, "numerics_epoch": null, "lt_table_hash": null,
+//!                   "kernel_id": "64 hex", "numerics_epoch": int, "lt_table_hash": "64 hex",
 //!                   "model_fingerprint": "64 hex", "knobs": {name: str},
 //!                   "coded": {"phase": str, "matrices": int, "ready_s": num|null},
 //!                   "mem_available_start_gib": num|null, "mem_available_min_gib": num|null,
@@ -19,12 +19,21 @@
 //! **Provenance keys.**
 //!
 //! * `git_sha`, `dirty` — the build stamp (`crates/tenyak-engine/build.rs`), empty meaning
-//!   unknown, i.e. `null`.  `dirty` means *tracked build inputs* (`crates`, `kernels`,
-//!   `Cargo.toml`, `Cargo.lock`) differ from `git_sha`; it is narrower than the gate's
-//!   whole-tree flag (`tools/gate`), on purpose, so that editing a doc or a tool neither
-//!   rebuilds the engine nor reports a stale bit.
-//! * `kernel_id`, `numerics_epoch`, `lt_table_hash` — `null` until #99 fills
-//!   [`identity`].  `null` means unknown; it is never evidence that two builds match.
+//!   unknown, i.e. `null`.  `dirty` means *tracked build inputs* differ from `git_sha`; the
+//!   list is [`BUILD_INPUTS`] (`crates`, `kernels`, `tools/sasscmp`, `Cargo.toml`,
+//!   `Cargo.lock`), which `build.rs` includes from the same file, so the stamp and the test
+//!   that checks it cannot drift apart.  It is narrower than the gate's whole-tree flag
+//!   (`tools/gate`), on purpose, so that editing a doc or another tool neither rebuilds the
+//!   engine nor reports a stale bit.
+//! * `kernel_id`, `numerics_epoch`, `lt_table_hash` — [`identity`], never `null`: the same
+//!   values the prefix store's build identity is built from.  `kernel_id` is
+//!   `tenyak_cuda::KERNEL_ID`, the digest of every kernel's canonical SASS (equal for two
+//!   builds exactly when `tools/sasscmp` reports IDENTICAL for their objects);
+//!   `numerics_epoch` is [`crate::NUMERICS_EPOCH`]; `lt_table_hash` is the head of the
+//!   cuBLASLt pick chain, read at the end of the run, after the last timer, so it covers every
+//!   pick any measured pass could have used.  Equal hashes mean identical *ordered* picks for
+//!   every shape either run touched; a run that tuned extra shapes differs, which errs on the
+//!   conservative side.
 //! * `model_fingerprint` — [`Engine::prefix_fingerprint`] as 64 lowercase hex digits: the
 //!   checkpoint, the per-layer weight format, the KV format and per-slot snapshot geometry and
 //!   the active drafter, i.e. the model, not the build.  The geometry it hashes is per token and
@@ -117,6 +126,14 @@ extern "C" {
     /// cuBLASLt's own version (`size_t`); the shim already reads it for its cache name.
     fn cublasLtGetVersion() -> usize;
 }
+
+#[path = "build_inputs.rs"]
+mod build_inputs;
+
+/// The tracked paths `dirty` is scoped to: `crates`, `kernels`, `tools/sasscmp`,
+/// `Cargo.toml` and `Cargo.lock`.  `build.rs` includes the same file, so the stamp and the
+/// provenance test read one list.
+pub use build_inputs::BUILD_INPUTS;
 
 /// `cublasLtGetVersion()`, the one reader of that symbol in the engine (#99 reuses this).
 pub fn cublaslt_version() -> usize {
@@ -291,7 +308,7 @@ impl Run {
         let stamp = Stamp {
             tool: self.tool,
             started_unix_s: self.started_unix_s,
-            // #99 fills this in; it is read at the end of the run, with the engine alive
+            // read at the end of the run, with the engine alive
             identity: identity(engine),
             model_fingerprint: engine.prefix_fingerprint(),
             knobs: knobs::resolved(),
@@ -350,14 +367,15 @@ fn spawn_sampler(
 
 // ---- identity and the environment ---------------------------------------
 
-/// The build identity #99 fills in: `kernel_id`, `numerics_epoch` and `lt_table_hash`, each
-/// read from the symbol the prefix fingerprint reads, never recomputed.  All three are `null`
-/// in #93; #99 edits only this function.
+/// The build identity: `kernel_id`, `numerics_epoch` and `lt_table_hash`, each read from the
+/// symbol the prefix store's build identity reads, never recomputed.  `lt_table_hash` is taken
+/// here, in [`Run::finish`] after the last timer, so it covers every pick a measured pass could
+/// have used.
 pub fn identity(_engine: &Engine) -> Map<String, Value> {
     let mut m = Map::new();
-    m.insert("kernel_id".to_string(), Value::Null);
-    m.insert("numerics_epoch".to_string(), Value::Null);
-    m.insert("lt_table_hash".to_string(), Value::Null);
+    m.insert("kernel_id".to_string(), Value::from(tenyak_cuda::kernel_id_hex()));
+    m.insert("numerics_epoch".to_string(), Value::from(crate::NUMERICS_EPOCH));
+    m.insert("lt_table_hash".to_string(), Value::from(crate::fingerprint::lt_table_hash()));
     m
 }
 
@@ -979,7 +997,7 @@ mod tests {
 
     #[test]
     fn build_has_the_schema_keys_and_types() {
-        let v = build(stamp(identity_of_nulls(), vec![("TENYAK_SPEC_K", "0".to_string())]));
+        let v = build(stamp(sample_identity(), vec![("TENYAK_SPEC_K", "0".to_string())]));
         assert_eq!(v["schema_version"], Value::from(1));
         assert_eq!(v["tool"], Value::from("ctxbench"));
         assert_eq!(v["started_unix_s"], Value::from(1_700_000_000u64));
@@ -1005,9 +1023,9 @@ mod tests {
         ];
         want.sort_unstable();
         assert_eq!(keys, want);
-        assert_eq!(p["kernel_id"], Value::Null);
-        assert_eq!(p["numerics_epoch"], Value::Null);
-        assert_eq!(p["lt_table_hash"], Value::Null);
+        assert_eq!(p["kernel_id"], Value::from("aa".repeat(32)));
+        assert_eq!(p["numerics_epoch"], Value::from(3));
+        assert_eq!(p["lt_table_hash"], Value::from("bb".repeat(32)));
         assert_eq!(p["model_fingerprint"], Value::from("11".repeat(32)));
         assert_eq!(p["knobs"], serde_json::json!({"TENYAK_SPEC_K": "0"}));
         assert_eq!(p["coded"], serde_json::json!({"phase": "ready", "matrices": 157, "ready_s": 4.5}));
@@ -1021,11 +1039,14 @@ mod tests {
         assert_eq!(v["metrics"], serde_json::json!({"passes": []}));
     }
 
-    fn identity_of_nulls() -> Map<String, Value> {
+    /// A filled identity, the shape [`identity`] returns.  The live values are checked by
+    /// `tools/test_provenance.py` against the captures (and against the build's `kernel_id` in
+    /// the test report): they need the shim's pick table, which no CPU-only test may read.
+    fn sample_identity() -> Map<String, Value> {
         let mut m = Map::new();
-        m.insert("kernel_id".to_string(), Value::Null);
-        m.insert("numerics_epoch".to_string(), Value::Null);
-        m.insert("lt_table_hash".to_string(), Value::Null);
+        m.insert("kernel_id".to_string(), Value::from("aa".repeat(32)));
+        m.insert("numerics_epoch".to_string(), Value::from(3));
+        m.insert("lt_table_hash".to_string(), Value::from("bb".repeat(32)));
         m
     }
 
@@ -1046,7 +1067,7 @@ mod tests {
         ];
         let obs = knobs::classify(&pairs);
         assert_eq!(obs.secrets, 1, "the API key is a registered secret");
-        let v = build(stamp(identity_of_nulls(), obs.resolved()));
+        let v = build(stamp(sample_identity(), obs.resolved()));
         let text = serde_json::to_string(&v).expect("serialize");
         for forbidden in ["canary", "API_KEY", "FOO_TOKEN", "redacted"] {
             assert!(!text.contains(forbidden), "{forbidden} is in {text}");
@@ -1072,17 +1093,10 @@ mod tests {
                 .output()
         };
         let out = git(&["rev-parse", "--verify", "HEAD"]);
-        let status = git(&[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-            "--",
-            "crates",
-            "kernels",
-            "Cargo.toml",
-            "Cargo.lock",
-        ]);
+        let mut status_args =
+            vec!["--no-optional-locks", "status", "--porcelain", "--untracked-files=no", "--"];
+        status_args.extend_from_slice(&BUILD_INPUTS);
+        let status = git(&status_args);
         let toplevel = git(&["rev-parse", "--show-toplevel"]);
         let usable = matches!((&toplevel, &out, &status), (Ok(t), Ok(o), Ok(s))
             if t.status.success()
@@ -1093,7 +1107,7 @@ mod tests {
         if !usable {
             assert_eq!(git_sha(), None, "no usable Git: the stamp must be empty");
             assert_eq!(git_dirty(), None, "no usable Git: the stamp must be empty");
-            let v = build(stamp(identity_of_nulls(), vec![]));
+            let v = build(stamp(sample_identity(), vec![]));
             assert_eq!(v["provenance"]["git_sha"], Value::Null);
             assert_eq!(v["provenance"]["dirty"], Value::Null);
             return;
@@ -1102,7 +1116,7 @@ mod tests {
         assert_eq!(git_sha().as_deref(), Some(head.as_str()));
         let dirty = !status.as_ref().expect("status").stdout.is_empty();
         assert_eq!(git_dirty(), Some(dirty));
-        let v = build(stamp(identity_of_nulls(), vec![]));
+        let v = build(stamp(sample_identity(), vec![]));
         assert_eq!(v["provenance"]["git_sha"], Value::from(head));
         assert_eq!(v["provenance"]["dirty"], Value::Bool(dirty));
     }

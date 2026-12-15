@@ -1,22 +1,22 @@
 {
   "schema_version": 1,
   "tool": "nllcheck",
-  "started_unix_s": 1797265388,
+  "started_unix_s": 1797289110,
   "provenance": {
-    "kernel_id": null,
-    "numerics_epoch": null,
-    "lt_table_hash": null,
-    "git_sha": "d43e64edcc0f4d4707c80391d89f36f1a30ffc66",
+    "kernel_id": "3525e6e561c52d0fdcbd76234e5fed95c6e3f849e1986e422f9d914408032daa",
+    "numerics_epoch": 1,
+    "lt_table_hash": "e679351a246e3d15db0d40a45199f1e85b0e699ce684dab84acf221e20fd8322",
+    "git_sha": "1b7c72258ac76a326bf4f19efc8e6f979202f753",
     "dirty": false,
     "model_fingerprint": "2a18a90ec5e64083f21144bef763d76322156d5f6f3f9bca89f5bb0141147da0",
     "knobs": {},
     "coded": {
       "phase": "ready",
       "matrices": 279,
-      "ready_s": 1.083279503
+      "ready_s": 0.945968084
     },
-    "mem_available_start_gib": 114.73570251464844,
-    "mem_available_min_gib": 36.761940002441406,
+    "mem_available_start_gib": 114.11376571655273,
+    "mem_available_min_gib": 39.31758117675781,
     "gpu_clock_mhz": 2093,
     "mem_clock_mhz": null,
     "cublaslt_version": 130101,

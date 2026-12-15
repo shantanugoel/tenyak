@@ -75,7 +75,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use tenyak_engine::forward::ImageInput;
-use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, EvictPolicy, Fault, PrefixConfig, RestoreFault, REPLY_KEEP};
+use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, EvictPolicy, Fault, IdentityTweak, PrefixConfig, RestoreFault, REPLY_KEEP};
 use tenyak_engine::prefixstore::{StoreFault, BLOCK};
 use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
@@ -2286,8 +2286,12 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     let mut bad: Vec<String> = Vec::new();
     let fault_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-faults-disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&fault_dir);
-    let make_disk_entry = |dir_p: &std::path::Path, seed_id: usize| -> (Vec<u32>, Vec<u32>, std::path::PathBuf) {
-        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+    let make_disk_entry = |dir_p: &std::path::Path, seed_id: usize, kv: Option<tenyak_engine::KvDtype>, trust: bool|
+     -> (Vec<u32>, Vec<u32>, std::path::PathBuf) {
+        let eng = match kv {
+            Some(dt) => Engine::with_kv_options(dir, 32, 2, 256, SPEC_MAX_ROWS, None, dt).expect("engine"),
+            None => Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine"),
+        };
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             checkpoints: 0,
@@ -2298,6 +2302,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
             store_bytes: 0,
             store_dir: Some(dir_p.to_path_buf()),
             store_disk_bytes: 128 << 20,
+            trust_build: trust,
             ..PrefixConfig::default()
         })
         .expect("prefix cache");
@@ -2332,7 +2337,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     // 6a. Torn header (truncated mid-header to 2048 bytes): dropped on startup scan.
     {
         let d = fault_dir.join("torn-hdr");
-        let (_, _, fpath) = make_disk_entry(&d, 60);
+        let (_, _, fpath) = make_disk_entry(&d, 60, None, false);
         let f = std::fs::OpenOptions::new().write(true).open(&fpath).expect("open");
         f.set_len(2048).expect("truncate");
         drop(f);
@@ -2357,7 +2362,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     // 6b. Single-bit flip in header: caught on restore/scan, dropped cleanly.
     {
         let d = fault_dir.join("flip-hdr");
-        let (_, _, fpath) = make_disk_entry(&d, 70);
+        let (_, _, fpath) = make_disk_entry(&d, 70, None, false);
         let mut bytes = std::fs::read(&fpath).expect("read");
         bytes[32] ^= 0x01;
         std::fs::write(&fpath, &bytes).expect("write");
@@ -2380,7 +2385,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     //     payload checksum catches it during restore, unlinks file, falls back to cold prefill!
     {
         let d = fault_dir.join("flip-payload");
-        let (p_t2, cold_toks, fpath) = make_disk_entry(&d, 80);
+        let (p_t2, cold_toks, fpath) = make_disk_entry(&d, 80, None, false);
         let mut bytes = std::fs::read(&fpath).expect("read");
         let flip_off = bytes.len() - 4096;
         bytes[flip_off] ^= 0x80;
@@ -2417,7 +2422,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     // 6d. Fingerprint mismatch: entry saved under current KvDtype is rejected by another KvDtype.
     {
         let d = fault_dir.join("fp-mismatch");
-        let (_, _, fpath) = make_disk_entry(&d, 90);
+        let (_, _, fpath) = make_disk_entry(&d, 90, None, false);
         let cur_dt = Engine::new(dir, 32, 1, 256, SPEC_MAX_ROWS).expect("eng").kv_dtype();
         let other_dt = if cur_dt == tenyak_engine::KvDtype::Fp8 {
             tenyak_engine::KvDtype::Bf16
@@ -2452,8 +2457,263 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         if s6_ok { "ok" } else { "FAILED" }
     );
 
+    // ---- section 7: build identity (#99) ----------------------------------
+    // Another build's, another numerics epoch's, another pick table's and this
+    // model's own pre-#99 entries are kept on disk and never restored; a
+    // trust-written entry is stale to a normal run; only --prefix-store-prune
+    // deletes, and only this model's stale entries, under the directory lock.
+    let mut bad7: Vec<String> = Vec::new();
+    let id_dir = std::path::PathBuf::from(format!("tmp/prefixcheck-faults-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&id_dir);
+    let epoch = tenyak_engine::NUMERICS_EPOCH;
+    let flipped_kernel = {
+        let mut k = tenyak_cuda::KERNEL_ID;
+        k[0] ^= 0xff;
+        k
+    };
+
+    // Open `d` as another build, run `p` through it and report what it did.
+    let open_and_run = |d: &std::path::Path, p: &[u32], tweak: Option<IdentityTweak>, trust: bool, prune: bool|
+     -> Result<(tenyak_engine::prefixstore::StoreStats, Vec<u32>, Admission), String> {
+        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc.enable_prefix_cache(PrefixConfig {
+            store_bytes: 0,
+            store_dir: Some(d.to_path_buf()),
+            store_disk_bytes: 128 << 20,
+            trust_build: trust,
+            prune,
+            identity_tweak: tweak,
+            ..PrefixConfig::default()
+        })?;
+        sc.prefix_cache_mut().unwrap().set_record(true);
+        let id = sc.submit(p.to_vec(), 4);
+        while !sc.is_idle() {
+            sc.step()?;
+        }
+        let toks = sc.take_finished().into_iter().find(|(i, _)| *i == id).unwrap().1;
+        let adm = sc.take_admissions().pop().expect("admission").1;
+        let st = sc.prefix_cache().unwrap().store_stats().unwrap();
+        Ok((st, toks, adm))
+    };
+
+    // A kept-and-skipped entry: not indexed, not corrupt, never restored, and
+    // the output is a cold run's.
+    let expect_stale = |what: &str, d: &std::path::Path, fpath: &std::path::Path, tweak: Option<IdentityTweak>,
+                        p: &[u32], cold: &[u32], bad7: &mut Vec<String>| {
+        match open_and_run(d, p, tweak, false, false) {
+            Ok((st, toks, adm)) => {
+                if st.disk_entries != 0 || st.disk_stale != 1 || st.disk_corrupt != 0 || adm.from_disk
+                    || adm.cached != 0 || !fpath.exists() || toks != cold
+                {
+                    bad7.push(format!(
+                        "{what} not kept-and-skipped: entries={}, stale={}, corrupt={}, from_disk={}, cached={}, \
+                         file_kept={}, cold_equal={}",
+                        st.disk_entries, st.disk_stale, st.disk_corrupt, adm.from_disk, adm.cached,
+                        fpath.exists(), toks == cold
+                    ));
+                }
+            }
+            Err(e) => bad7.push(format!("{what}: {e}")),
+        }
+    };
+
+    // 7a. Another numerics epoch.
+    let d7a = id_dir.join("stale-epoch");
+    let (p7a, cold7a, f7a) = make_disk_entry(&d7a, 100, None, false);
+    expect_stale("7a stale epoch", &d7a, &f7a, Some(IdentityTweak::Epoch(epoch + 1)), &p7a, &cold7a, &mut bad7);
+
+    // 7b. Another kernel build.
+    let d7b = id_dir.join("stale-kernel");
+    let (p7b, cold7b, f7b) = make_disk_entry(&d7b, 110, None, false);
+    expect_stale("7b stale kernel", &d7b, &f7b, Some(IdentityTweak::Kernel(flipped_kernel)), &p7b, &cold7b, &mut bad7);
+
+    // 7c. Trust restores another kernel's entry; the output is the cold run split alike.
+    let d7c = id_dir.join("trust");
+    let (p7c, cold7c, f7c) = make_disk_entry(&d7c, 120, None, false);
+    match open_and_run(&d7c, &p7c, Some(IdentityTweak::Kernel(flipped_kernel)), true, false) {
+        Ok((st, toks, adm)) => {
+            if !adm.from_disk || adm.cached == 0 || toks != cold7c || !f7c.exists() || st.disk_entries != 1 {
+                bad7.push(format!(
+                    "7c trust did not restore: entries={}, from_disk={}, cached={}, cold_equal={}",
+                    st.disk_entries, adm.from_disk, adm.cached, toks == cold7c
+                ));
+            }
+        }
+        Err(e) => bad7.push(format!("7c trust: {e}")),
+    }
+
+    // 7d. A reader whose pick table is empty: stale, unless the entry used no picks.
+    let d7d = id_dir.join("no-picks");
+    let (p7d, cold7d, f7d) = make_disk_entry(&d7d, 130, None, false);
+    {
+        let bytes = std::fs::read(&f7d).expect("read entry");
+        let lt_count = u64::from_le_bytes(bytes[120..128].try_into().unwrap());
+        if lt_count == 0 {
+            bad7.push("7d: the entry holds no cuBLASLt picks, so the pick control would pass vacuously".into());
+        }
+        expect_stale("7d no picks", &d7d, &f7d, Some(IdentityTweak::NoPicks), &p7d, &cold7d, &mut bad7);
+    }
+
+    // 7e. An older layout: the version is checked first, so no checksum reseal is needed.
+    // 7e1. This model's own v2 entry: its v2 fingerprint (bytes 24..56) is the model digest.
+    let d7e1 = id_dir.join("own-v2");
+    let (p7e1, cold7e1, f7e1) = make_disk_entry(&d7e1, 140, None, false);
+    {
+        let mut bytes = std::fs::read(&f7e1).expect("read entry");
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let model_fp: [u8; 32] = bytes[56..88].try_into().unwrap();
+        bytes[24..56].copy_from_slice(&model_fp);
+        std::fs::write(&f7e1, &bytes).expect("write entry");
+        expect_stale("7e1 own v2", &d7e1, &f7e1, None, &p7e1, &cold7e1, &mut bad7);
+    }
+
+    // 7e2. Another model's v2 entry: bytes 24..56 hold its build digest, not the model digest.
+    let d7e2 = id_dir.join("other-v2");
+    let (p7e2, cold7e2, f7e2) = make_disk_entry(&d7e2, 150, None, false);
+    {
+        let mut bytes = std::fs::read(&f7e2).expect("read entry");
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        std::fs::write(&f7e2, &bytes).expect("write entry");
+        match open_and_run(&d7e2, &p7e2, None, false, false) {
+            Ok((st, toks, adm)) => {
+                if st.disk_fingerprint_mismatches != 1 || st.disk_stale != 0 || st.disk_entries != 0
+                    || adm.from_disk || !f7e2.exists() || toks != cold7e2
+                {
+                    bad7.push(format!(
+                        "7e2 other-model v2 not kept as foreign: mismatches={}, stale={}, entries={}, \
+                         from_disk={}, file_kept={}, cold_equal={}",
+                        st.disk_fingerprint_mismatches, st.disk_stale, st.disk_entries, adm.from_disk,
+                        f7e2.exists(), toks == cold7e2
+                    ));
+                }
+            }
+            Err(e) => bad7.push(format!("7e2 other-model v2: {e}")),
+        }
+    }
+
+    // 7f. An entry a trust-mode process wrote is stale to a normal process of the same build.
+    let d7f = id_dir.join("trust-written");
+    let (p7f, cold7f, f7f) = make_disk_entry(&d7f, 160, None, true);
+    expect_stale("7f trust-written", &d7f, &f7f, None, &p7f, &cold7f, &mut bad7);
+
+    // 7g. The prune: only this model's stale entries, only with the directory to itself.
+    {
+        // another model's entry, from a different KV dtype (the 6d control, in a fresh dir)
+        let cur_dt = Engine::new(dir, 32, 1, 256, SPEC_MAX_ROWS).expect("eng").kv_dtype();
+        let other_dt = if cur_dt == tenyak_engine::KvDtype::Fp8 {
+            tenyak_engine::KvDtype::Bf16
+        } else {
+            tenyak_engine::KvDtype::Fp8
+        };
+        let d7g_other = id_dir.join("other-kv");
+        let (_, _, f7g_other) = make_disk_entry(&d7g_other, 170, Some(other_dt), false);
+
+        // refused while a normal tier has the directory open, and nothing is touched
+        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let mut sc_open = Scheduler::new(eng, 32, 16).expect("scheduler");
+        sc_open
+            .enable_prefix_cache(PrefixConfig {
+                store_bytes: 0,
+                store_dir: Some(d7a.clone()),
+                store_disk_bytes: 128 << 20,
+                ..PrefixConfig::default()
+            })
+            .expect("prefix cache");
+        let refused = open_and_run(&d7a, &p7a, Some(IdentityTweak::Epoch(epoch + 1)), false, true);
+        match refused {
+            Err(e) => {
+                if !e.contains("needs") || !e.contains("to itself") {
+                    bad7.push(format!("7g prune refusal message: {e}"));
+                }
+            }
+            Ok(_) => bad7.push("7g prune was not refused while another tier had the directory open".into()),
+        }
+        if !f7a.exists() {
+            bad7.push("7g a refused prune touched a file".into());
+        }
+        drop(sc_open);
+
+        // alone on the directory: this model's stale entries go, foreign ones stay
+        for (what, d, f, tweak, want_pruned) in [
+            ("7g prune stale epoch", &d7a, &f7a, Some(IdentityTweak::Epoch(epoch + 1)), 1u64),
+            ("7g prune own v2", &d7e1, &f7e1, None, 1u64),
+            ("7g prune other-model v2", &d7e2, &f7e2, None, 0u64),
+            ("7g prune other KV", &d7g_other, &f7g_other, None, 0u64),
+        ] {
+            let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+            let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
+            if let Err(e) = sc.enable_prefix_cache(PrefixConfig {
+                store_bytes: 0,
+                store_dir: Some(d.clone()),
+                store_disk_bytes: 128 << 20,
+                prune: true,
+                identity_tweak: tweak,
+                ..PrefixConfig::default()
+            }) {
+                bad7.push(format!("{what}: {e}"));
+                continue;
+            }
+            let st = sc.prefix_cache().unwrap().store_stats().unwrap();
+            let gone = !f.exists();
+            if st.disk_pruned != want_pruned || gone != (want_pruned == 1) {
+                bad7.push(format!(
+                    "{what}: pruned={} (want {want_pruned}), file_gone={gone}",
+                    st.disk_pruned
+                ));
+            }
+            // `sc` stays open on purpose: a second normal tier opening next to it
+            // is only possible if the pruner really downgraded `LOCK_EX` to
+            // `LOCK_SH` (a released lock would pass this too, which the next
+            // check rules out).
+            let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+            let mut sc2 = Scheduler::new(eng, 32, 16).expect("scheduler");
+            if let Err(e) = sc2.enable_prefix_cache(PrefixConfig {
+                store_bytes: 0,
+                store_dir: Some(d.clone()),
+                store_disk_bytes: 128 << 20,
+                ..PrefixConfig::default()
+            }) {
+                bad7.push(format!("{what}: a normal tier was refused while the pruner still held the directory: {e}"));
+            }
+            drop(sc2);
+            // ... and the pruner still holds the lock: a second prune is refused.
+            let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+            let mut sc3 = Scheduler::new(eng, 32, 16).expect("scheduler");
+            match sc3.enable_prefix_cache(PrefixConfig {
+                store_bytes: 0,
+                store_dir: Some(d.clone()),
+                store_disk_bytes: 128 << 20,
+                prune: true,
+                identity_tweak: tweak,
+                ..PrefixConfig::default()
+            }) {
+                Err(e) => {
+                    if !e.contains("needs") || !e.contains("to itself") {
+                        bad7.push(format!("{what}: the second prune was refused for the wrong reason: {e}"));
+                    }
+                }
+                Ok(_) => bad7.push(format!(
+                    "{what}: a second prune was accepted while the first pruner still had the directory open"
+                )),
+            }
+            drop(sc3);
+            drop(sc);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&id_dir);
+    let s7_ok = bad7.is_empty();
+    for b in bad7 {
+        fail(format!("section 7: {b}"));
+    }
+    println!(
+        "faults: build identity controls (stale epoch/kernel/picks, trust, older layouts, prune): {}",
+        if s7_ok { "ok" } else { "FAILED" }
+    );
+
     if fails == 0 {
-        println!("faults: all 6 sections passed");
+        println!("faults: all 7 sections passed");
         println!("prefixcheck: PASS");
     } else {
         println!("prefixcheck: FAIL ({fails})");

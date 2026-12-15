@@ -87,6 +87,13 @@ pub struct StoreStats {
     pub disk_corrupt: u64,
     pub disk_skipped: u64,
     pub disk_fingerprint_mismatches: u64,
+    /// Disk entries of this model written by another build or numerics: kept
+    /// on disk, never indexed, outside the budget (issue #99).
+    pub disk_stale: u64,
+    pub disk_stale_bytes: u64,
+    /// Stale disk entries `--prefix-store-prune` unlinked.
+    pub disk_pruned: u64,
+    pub disk_pruned_bytes: u64,
 }
 
 /// A run of blocks: `(byte offset in the arena, bytes)` extents, in order.
@@ -270,6 +277,7 @@ impl Store {
         disk_bytes: u64,
         disk_ttl_secs: u64,
         engine: &Engine,
+        disk_opts: crate::prefixdisk::DiskOpts,
     ) -> Result<Self, String> {
         let nblocks = bytes / BLOCK;
         if bytes > 0 && nblocks == 0 {
@@ -287,7 +295,7 @@ impl Store {
             None
         };
         let disk = match disk_dir {
-            Some(dir) => Some(DiskTier::new(dir, disk_bytes, disk_ttl_secs, engine)?),
+            Some(dir) => Some(DiskTier::new(dir, disk_bytes, disk_ttl_secs, engine, disk_opts)?),
             None => None,
         };
         Ok(Self {
@@ -428,6 +436,9 @@ impl Store {
             ranges,
             points,
             ready_event: ev,
+            // filled by `start_spill_from_extents` from the tier's pick chain
+            lt_count: 0,
+            lt_chain: [0u8; 32],
         };
         if let Some(disk) = self.disk.as_mut() {
             match disk.start_spill_from_extents(job) {
@@ -492,6 +503,10 @@ impl Store {
             s.disk_corrupt = d.corrupt;
             s.disk_skipped = d.skipped;
             s.disk_fingerprint_mismatches = d.fingerprint_mismatches;
+            s.disk_stale = d.stale;
+            s.disk_stale_bytes = d.stale_bytes;
+            s.disk_pruned = d.pruned;
+            s.disk_pruned_bytes = d.pruned_bytes;
         }
         s
     }

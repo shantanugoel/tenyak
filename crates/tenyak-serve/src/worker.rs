@@ -96,6 +96,12 @@ pub struct EngineConfig {
     pub prefix_store_disk_bytes: u64,
     /// `--prefix-store-ttl`: entry TTL in seconds (0 disables expiry).
     pub prefix_store_ttl_secs: u64,
+    /// `--prefix-store-trust-build` (development only): restore disk entries
+    /// from another kernel build or numerics epoch; see
+    /// `tenyak_engine::prefix::PrefixConfig::trust_build`.
+    pub prefix_store_trust_build: bool,
+    /// `--prefix-store-prune`: delete this model's stale disk entries.
+    pub prefix_store_prune: bool,
     /// At most this many requests wait for a slot; more are refused
     /// (`SubmitError::QueueFull`).  `None`: no bound.
     pub max_queue: Option<usize>,
@@ -460,6 +466,8 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
             store_dir: cfg.prefix_store_dir.clone(),
             store_disk_bytes: cfg.prefix_store_disk_bytes,
             store_ttl_secs: cfg.prefix_store_ttl_secs,
+            trust_build: cfg.prefix_store_trust_build,
+            prune: cfg.prefix_store_prune,
             ..PrefixConfig::default()
         })?;
         let pc = sched.prefix_cache_mut().expect("just enabled");

@@ -60,8 +60,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tenyak_cuda::{memcpy_async, Event, PinnedBuf, Stream, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE};
 
+use crate::fingerprint::{path_knob_names, with_build_identity, BuildIdentity, LtChain};
 use crate::forward::Engine;
-use crate::prefix::CachePoint;
+use crate::prefix::{CachePoint, IdentityTweak};
 use crate::prefixstore::{Part, Restored};
 
 /// Required alignment for `O_DIRECT` buffers, file offsets, and transfer sizes.
@@ -89,9 +90,16 @@ pub const DEFAULT_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const DEFAULT_DISK_BYTES: u64 = 64u64 << 30;
 
 const MAGIC: [u8; 8] = *b"TYPFX001";
-pub(crate) const FORMAT_VERSION: u32 = 2;
-const FIXED_HEADER_LEN: usize = 120;
-const CHECKSUM_FIELD_OFF: usize = 112;
+pub(crate) const FORMAT_VERSION: u32 = 3;
+const FIXED_HEADER_LEN: usize = 224;
+const CHECKSUM_FIELD_OFF: usize = 216;
+/// A v2 header's `fingerprint` field: #98's model digest.
+const V2_FINGERPRINT_OFF: usize = 24;
+const V2_FINGERPRINT_END: usize = 56;
+/// The directory lock every open tier holds (shared) and a prune takes
+/// exclusively.  It is not an `entry-*.tpx`, so the scan ignores it, and it is
+/// never unlinked.
+const LOCK_FILE: &str = ".tenyak-prefix-store.lock";
 
 /// Statistics for the disk spill tier.
 #[derive(Clone, Copy, Debug, Default)]
@@ -109,6 +117,25 @@ pub struct DiskStats {
     pub corrupt: u64,
     pub skipped: u64,
     pub fingerprint_mismatches: u64,
+    /// Entries of this model written by another build or numerics: kept on
+    /// disk, never indexed, outside `budget_bytes`.
+    pub stale: u64,
+    pub stale_bytes: u64,
+    /// Stale entries `--prefix-store-prune` unlinked.
+    pub pruned: u64,
+    pub pruned_bytes: u64,
+}
+
+/// How `DiskTier::new` opens a directory.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DiskOpts {
+    /// Restore entries of other kernels and epochs, and tag what this process
+    /// writes so no normal run ever restores it.
+    pub trust_build: bool,
+    /// Delete this model's stale entries, under the exclusive directory lock.
+    pub prune: bool,
+    /// A check control: open as if this were another build.
+    pub tweak: Option<IdentityTweak>,
 }
 
 /// One positional range stored on disk.
@@ -196,6 +223,9 @@ pub(crate) struct ExtentsSpillJob {
     pub points: Vec<SpillPointDesc>,
     /// Recorded on `engine.stream` right after the L1 D2D writes finished.
     pub ready_event: Event,
+    /// The pick chain's head when the spill was queued (#99).
+    pub lt_count: u64,
+    pub lt_chain: [u8; 32],
 }
 
 /// Point metadata + device slices for a direct slot -> L2 spill (L1 = 0 mode).
@@ -270,7 +300,6 @@ fn hash_chunks(buf: &[u8]) -> Vec<u64> {
     }
     buf.chunks(CHECKSUM_CHUNK).map(fnv1a_bytes).collect()
 }
-
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -279,9 +308,119 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Compute a 256-bit fingerprint identifying the exact model checkpoint,
-/// weight format, KV dtype/layout, and active drafter state.
-pub(crate) fn compute_fingerprint(engine: &Engine) -> [u8; 32] {
+/// weight format, KV dtype/layout, and active drafter state: the model digest
+/// `M` every entry's identity is built on.
+pub(crate) fn model_digest(engine: &Engine) -> [u8; 32] {
     engine.prefix_fingerprint()
+}
+
+// ------------------------------------------------------------------ identity (#99)
+
+/// What an entry's header says about who wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderIdent {
+    /// `Engine::prefix_fingerprint()`: the model, KV geometry and drafter.
+    pub model_fp: [u8; 32],
+    /// `with_build_identity(M, id, trust)` of the writing process.
+    pub fingerprint: [u8; 32],
+    /// `with_build_identity(M, id, true)`.
+    pub trust_fp: [u8; 32],
+    /// How many cuBLASLt picks the writer held at spill time, and their chain.
+    pub lt_count: u64,
+    pub lt_chain: [u8; 32],
+}
+
+/// This process's identity, built once in [`DiskTier::new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoreIdentity {
+    pub model: [u8; 32],
+    /// `with_build_identity(M, id, false)`.
+    pub full: [u8; 32],
+    /// `with_build_identity(M, id, true)`.
+    pub trusted: [u8; 32],
+    pub trust: bool,
+}
+
+/// The static parts the writer thread needs.  A trust-mode process writes
+/// `trusted` in `fingerprint`, so no normal run -- the same build's included --
+/// ever restores what it wrote.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriterIdentity {
+    fingerprint: [u8; 32],
+    model_fp: [u8; 32],
+    trust_fp: [u8; 32],
+}
+
+/// What a reader may do with an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Reusable.
+    Ours,
+    /// Another model, KV format or drafter (or a layout this build cannot
+    /// read): kept, never indexed, never pruned.
+    Foreign,
+    /// This model's, but from another build, numerics or pick table: kept,
+    /// never indexed, never restored; only `--prefix-store-prune` deletes it.
+    Stale,
+}
+
+/// The whole identity decision, pure (CPU unit-testable).
+pub(crate) fn verdict(h: &HeaderIdent, me: &StoreIdentity, lt: &LtChain) -> Verdict {
+    if h.model_fp != me.model {
+        return Verdict::Foreign;
+    }
+    if if me.trust { h.trust_fp != me.trusted } else { h.fingerprint != me.full } {
+        return Verdict::Stale;
+    }
+    if !lt.matches(h.lt_count, &h.lt_chain) {
+        return Verdict::Stale;
+    }
+    Verdict::Ours
+}
+
+/// Why a header cannot be decoded as this build's layout.
+#[derive(Debug)]
+pub(crate) enum HeaderErr {
+    Corrupt(String),
+    /// An older layout.  `v2_model` is #98's model digest (bytes 24..56) when
+    /// the file is a v2 one: equal to this model means stale, anything else
+    /// means another model's entry.
+    Older { ver: u32, v2_model: Option<[u8; 32]>, file_bytes: u64 },
+    /// A layout from the future: kept, never pruned.
+    Newer(u32),
+}
+
+/// An older layout is this model's own pre-#99 entry (stale) when its v2
+/// fingerprint is the model digest; anything else is another model's.
+fn older_is_stale(v2_model: Option<[u8; 32]>, me: &StoreIdentity) -> bool {
+    v2_model == Some(me.model)
+}
+
+/// `flock(2)`, retrying on `EINTR`.
+fn flock(file: &fs::File, op: libc::c_int) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// `DIR/.tenyak-prefix-store.lock`: `O_RDWR | O_CREAT` (Rust adds
+/// `O_CLOEXEC`), 0 bytes, never read and never unlinked.
+fn open_dir_lock(dir: &Path) -> Result<fs::File, String> {
+    let p = dir.join(LOCK_FILE);
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false) // an existing lock file is opened as it is, never emptied
+        .open(&p)
+        .map_err(|e| format!("prefix disk: open {}: {e}", p.display()))
 }
 
 // ------------------------------------------------------------------ strict O_DIRECT I/O
@@ -605,7 +744,9 @@ fn compute_layout(
 
 #[allow(clippy::too_many_arguments)]
 fn encode_header(
-    fingerprint: &[u8; 32],
+    ident: &WriterIdentity,
+    lt_count: u64,
+    lt_chain: &[u8; 32],
     uid: u64,
     created_unix: u64,
     head_rows: usize,
@@ -622,7 +763,11 @@ fn encode_header(
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // header_bytes patched below
     out.extend_from_slice(&header_region_bytes.to_le_bytes());
-    out.extend_from_slice(fingerprint);
+    out.extend_from_slice(&ident.fingerprint);
+    out.extend_from_slice(&ident.model_fp);
+    out.extend_from_slice(&ident.trust_fp);
+    out.extend_from_slice(&lt_count.to_le_bytes());
+    out.extend_from_slice(lt_chain);
     out.extend_from_slice(&uid.to_le_bytes());
     out.extend_from_slice(&created_unix.to_le_bytes());
     out.extend_from_slice(&(head_rows as u64).to_le_bytes());
@@ -685,7 +830,7 @@ fn header_checksum(hdr: &[u8]) -> u64 {
 }
 
 struct DecodedHeader {
-    fingerprint: [u8; 32],
+    ident: HeaderIdent,
     entry: DiskEntry,
 }
 
@@ -707,18 +852,43 @@ fn read_u64(buf: &[u8], off: &mut usize) -> Result<u64, String> {
     Ok(v)
 }
 
-fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedHeader, String> {
+fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedHeader, HeaderErr> {
+    // The version comes first, before any length field: a layout that moved
+    // `header_region_bytes` must be recognised as newer, never as corrupt.
+    if buf.len() < 24 {
+        return Err(HeaderErr::Corrupt("prefix disk: header buffer too small".into()));
+    }
+    if buf[0..8] != MAGIC {
+        return Err(HeaderErr::Corrupt("prefix disk: bad magic (torn or foreign file)".into()));
+    }
+    let ver = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    if ver == 0 {
+        return Err(HeaderErr::Corrupt("prefix disk: format version 0".into()));
+    }
+    if ver < FORMAT_VERSION {
+        let v2_model = if ver == 2 {
+            if buf.len() < V2_FINGERPRINT_END {
+                return Err(HeaderErr::Corrupt("prefix disk: truncated v2 header".into()));
+            }
+            let mut m = [0u8; 32];
+            m.copy_from_slice(&buf[V2_FINGERPRINT_OFF..V2_FINGERPRINT_END]);
+            Some(m)
+        } else {
+            None
+        };
+        return Err(HeaderErr::Older { ver, v2_model, file_bytes: actual_file_len });
+    }
+    if ver > FORMAT_VERSION {
+        return Err(HeaderErr::Newer(ver));
+    }
+    decode_v3(buf, path, actual_file_len).map_err(HeaderErr::Corrupt)
+}
+
+fn decode_v3(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<DecodedHeader, String> {
     if buf.len() < FIXED_HEADER_LEN {
         return Err("prefix disk: header buffer too small".into());
     }
-    if buf[0..8] != MAGIC {
-        return Err("prefix disk: bad magic (torn or foreign file)".into());
-    }
-    let mut off = 8;
-    let ver = read_u32(buf, &mut off)?;
-    if ver != FORMAT_VERSION {
-        return Err(format!("prefix disk: unsupported format version {ver}"));
-    }
+    let mut off = 12;
     let header_bytes = read_u32(buf, &mut off)? as usize;
     let header_region_bytes = read_u64(buf, &mut off)?;
     if header_bytes < FIXED_HEADER_LEN
@@ -729,8 +899,21 @@ fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<Deco
             "prefix disk: invalid header length {header_bytes} (region {header_region_bytes})"
         ));
     }
-    let mut fingerprint = [0u8; 32];
-    fingerprint.copy_from_slice(&buf[off..off + 32]);
+    let mut ident = HeaderIdent {
+        model_fp: [0u8; 32],
+        fingerprint: [0u8; 32],
+        trust_fp: [0u8; 32],
+        lt_count: 0,
+        lt_chain: [0u8; 32],
+    };
+    ident.fingerprint.copy_from_slice(&buf[off..off + 32]);
+    off += 32;
+    ident.model_fp.copy_from_slice(&buf[off..off + 32]);
+    off += 32;
+    ident.trust_fp.copy_from_slice(&buf[off..off + 32]);
+    off += 32;
+    ident.lt_count = read_u64(buf, &mut off)?;
+    ident.lt_chain.copy_from_slice(&buf[off..off + 32]);
     off += 32;
     let uid = read_u64(buf, &mut off)?;
     let created_unix = read_u64(buf, &mut off)?;
@@ -844,7 +1027,7 @@ fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<Deco
     }
     let stamp = points.iter().map(|p| p.stamp).max().unwrap_or(0);
     Ok(DecodedHeader {
-        fingerprint,
+        ident,
         entry: DiskEntry {
             uid,
             path,
@@ -862,21 +1045,38 @@ fn decode_header(buf: &[u8], path: PathBuf, actual_file_len: u64) -> Result<Deco
 }
 
 /// Read and decode an entry header via `O_DIRECT` using `ring`.
-fn read_header_direct(path: &Path, ring: &Arc<PinnedRing>) -> Result<(DecodedHeader, DirectFd), String> {
+fn read_header_direct(path: &Path, ring: &Arc<PinnedRing>) -> Result<(DecodedHeader, DirectFd), HeaderErr> {
     let fd = DirectFd::open_read(path)
-        .map_err(|e| format!("prefix disk: open(O_RDONLY|O_DIRECT) {}: {e}", path.display()))?;
+        .map_err(|e| HeaderErr::Corrupt(format!("prefix disk: open(O_RDONLY|O_DIRECT) {}: {e}", path.display())))?;
     let file_len = fd
         .file_len()
-        .map_err(|e| format!("prefix disk: fstat {}: {e}", path.display()))?;
+        .map_err(|e| HeaderErr::Corrupt(format!("prefix disk: fstat {}: {e}", path.display())))?;
     if file_len < DIRECT_ALIGN as u64 {
-        return Err(format!("prefix disk: truncated file {} ({file_len} B)", path.display()));
+        return Err(HeaderErr::Corrupt(format!("prefix disk: truncated file {} ({file_len} B)", path.display())));
     }
     // Read the first 4 KiB page to learn `header_region_bytes`.
     let g = ring.acquire();
-    pread_all_direct(fd.raw(), g.host_ptr(), DIRECT_ALIGN, 0)?;
+    pread_all_direct(fd.raw(), g.host_ptr(), DIRECT_ALIGN, 0).map_err(HeaderErr::Corrupt)?;
     let first = g.as_slice(DIRECT_ALIGN);
     if first[0..8] != MAGIC {
-        return Err("prefix disk: bad magic (torn or foreign file)".into());
+        return Err(HeaderErr::Corrupt("prefix disk: bad magic (torn or foreign file)".into()));
+    }
+    // The version before any further read: a layout that moved
+    // `header_region_bytes` must be kept as newer, not deleted as corrupt.
+    let ver = u32::from_le_bytes(first[8..12].try_into().unwrap());
+    if ver == 0 {
+        return Err(HeaderErr::Corrupt("prefix disk: format version 0".into()));
+    }
+    if ver < FORMAT_VERSION {
+        let v2_model = (ver == 2).then(|| {
+            let mut m = [0u8; 32];
+            m.copy_from_slice(&first[V2_FINGERPRINT_OFF..V2_FINGERPRINT_END]);
+            m
+        });
+        return Err(HeaderErr::Older { ver, v2_model, file_bytes: file_len });
+    }
+    if ver > FORMAT_VERSION {
+        return Err(HeaderErr::Newer(ver));
     }
     let header_region_bytes = u64::from_le_bytes(first[16..24].try_into().unwrap());
     if header_region_bytes < DIRECT_ALIGN as u64
@@ -884,7 +1084,7 @@ fn read_header_direct(path: &Path, ring: &Arc<PinnedRing>) -> Result<(DecodedHea
         || header_region_bytes > file_len
         || header_region_bytes > (256 << 20)
     {
-        return Err(format!("prefix disk: bogus header_region_bytes {header_region_bytes}"));
+        return Err(HeaderErr::Corrupt(format!("prefix disk: bogus header_region_bytes {header_region_bytes}")));
     }
     if header_region_bytes as usize <= DIRECT_ALIGN {
         let dec = decode_header(first, path.to_path_buf(), file_len)?;
@@ -897,7 +1097,7 @@ fn read_header_direct(path: &Path, ring: &Arc<PinnedRing>) -> Result<(DecodedHea
     let mut pos = DIRECT_ALIGN;
     while pos < total {
         let step = (total - pos).min(ring.slot_bytes());
-        pread_all_direct(fd.raw(), g.host_ptr(), step, pos as u64)?;
+        pread_all_direct(fd.raw(), g.host_ptr(), step, pos as u64).map_err(HeaderErr::Corrupt)?;
         full.extend_from_slice(g.as_slice(step));
         pos += step;
     }
@@ -941,6 +1141,9 @@ struct DirectWritePlan {
     snap_bytes: usize,
     stamp: u64,
     layout: HeaderLayout,
+    /// The pick chain's head when the spill was queued (#99).
+    lt_count: u64,
+    lt_chain: [u8; 32],
 }
 
 struct ActiveDirect {
@@ -1047,7 +1250,7 @@ fn write_header_direct(
 fn run_extents_job(
     job: ExtentsSpillJob,
     dir: &Path,
-    fingerprint: &[u8; 32],
+    ident: &WriterIdentity,
     copy_stream: &Stream,
     ring: &Arc<PinnedRing>,
 ) -> Result<DiskEntry, String> {
@@ -1101,7 +1304,9 @@ fn run_extents_job(
         fd.fdatasync()?;
         // Encode and write header LAST, then fsync.
         let hdr_buf = encode_header(
-            fingerprint,
+            ident,
+            job.lt_count,
+            &job.lt_chain,
             job.uid,
             created_unix,
             job.head_rows,
@@ -1142,7 +1347,7 @@ fn writer_loop(
     done_tx: Sender<SpillFinished>,
     in_flight: Arc<AtomicUsize>,
     dir: PathBuf,
-    fingerprint: [u8; 32],
+    ident: WriterIdentity,
     ring: Arc<PinnedRing>,
 ) {
     let copy_stream = match Stream::new_nonblocking() {
@@ -1158,7 +1363,7 @@ fn writer_loop(
         match msg {
             WriterMsg::Extents(job) => {
                 let uid = job.uid;
-                let res = run_extents_job(*job, &dir, &fingerprint, &copy_stream, &ring);
+                let res = run_extents_job(*job, &dir, &ident, &copy_stream, &ring);
                 in_flight.fetch_sub(1, Ordering::AcqRel);
                 let _ = done_tx.send(SpillFinished { uid, result: res });
             }
@@ -1228,7 +1433,9 @@ fn writer_loop(
                     (|| -> Result<DiskEntry, String> {
                         fd.fdatasync()?;
                         let hdr_buf = encode_header(
-                            &fingerprint,
+                            &ident,
+                            act.plan.lt_count,
+                            &act.plan.lt_chain,
                             act.plan.uid,
                             act.plan.created_unix,
                             act.plan.head_rows,
@@ -1292,11 +1499,180 @@ fn entry_file_path(dir: &Path, uid: u64) -> PathBuf {
 
 // ------------------------------------------------------------------ DiskTier
 
+/// Unlink one stale entry the prune pass owns.  Counted only when the unlink
+/// really succeeded: a file that survives is reported once, as stale, by the
+/// normal scan that follows.
+fn prune_one(path: &Path, file_bytes: u64, stats: &mut DiskStats) {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            stats.pruned += 1;
+            stats.pruned_bytes += file_bytes;
+        }
+        Err(e) => eprintln!("[tenyak] prefix disk: prune failed for {}: {e}", path.display()),
+    }
+}
+
+/// Scan `dir`'s `entry-*.tpx` files.
+///
+/// Normal mode: index the entries that are [`Verdict::Ours`], keep foreign and
+/// stale ones (counting each), and drop the torn, corrupt and expired ones.
+///
+/// Prune mode (`prune_only`): delete **only** this model's stale entries and
+/// record `pruned` / `pruned_bytes`; index nothing, delete nothing else and
+/// print nothing, so the normal scan that follows is the only pass that builds
+/// the index.
+#[allow(clippy::too_many_arguments)]
+fn scan_dir(
+    dir: &Path,
+    ring: &Arc<PinnedRing>,
+    ident: &StoreIdentity,
+    lt: &LtChain,
+    ttl_secs: u64,
+    prune_only: bool,
+    stats: &mut DiskStats,
+) -> Result<(Vec<DiskEntry>, u64), String> {
+    let now = unix_now_secs();
+    let mut entries: Vec<DiskEntry> = Vec::new();
+    let mut seen_uids = std::collections::BTreeSet::new();
+    let mut max_seen_uid = 0u64;
+    let read_dir = fs::read_dir(dir)
+        .map_err(|e| format!("prefix disk: read_dir {}: {e}", dir.display()))?;
+    for dent in read_dir {
+        let Ok(dent) = dent else { continue };
+        let path = dent.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        if !name.starts_with("entry-") || !name.ends_with(".tpx") {
+            continue;
+        }
+        let file_uid = name
+            .strip_prefix("entry-")
+            .and_then(|s| s.strip_suffix(".tpx"))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+        if let Some(u) = file_uid {
+            max_seen_uid = max_seen_uid.max(u);
+        }
+        match read_header_direct(&path, ring) {
+            Ok((dec, _fd)) => {
+                max_seen_uid = max_seen_uid.max(dec.entry.uid);
+                match verdict(&dec.ident, ident, lt) {
+                    Verdict::Foreign => {
+                        if !prune_only {
+                            stats.fingerprint_mismatches += 1;
+                        }
+                    }
+                    Verdict::Stale => {
+                        if prune_only {
+                            prune_one(&path, dec.entry.file_bytes, stats);
+                        } else {
+                            stats.stale += 1;
+                            stats.stale_bytes += dec.entry.file_bytes;
+                        }
+                    }
+                    Verdict::Ours => {
+                        if prune_only {
+                            continue;
+                        }
+                        if file_uid != Some(dec.entry.uid) || !seen_uids.insert(dec.entry.uid) {
+                            eprintln!(
+                                "[tenyak] prefix disk: dropping duplicate/mismatched-uid file {}",
+                                path.display()
+                            );
+                            let _ = fs::remove_file(&path);
+                            stats.corrupt += 1;
+                            continue;
+                        }
+                        if ttl_secs > 0 && now.saturating_sub(dec.entry.created_unix) > ttl_secs {
+                            let _ = fs::remove_file(&path);
+                            stats.expired += 1;
+                            continue;
+                        }
+                        entries.push(dec.entry);
+                    }
+                }
+            }
+            Err(HeaderErr::Corrupt(err)) => {
+                if prune_only {
+                    continue;
+                }
+                eprintln!("[tenyak] prefix disk: dropping torn/corrupt file {}: {err}", path.display());
+                let _ = fs::remove_file(&path);
+                stats.corrupt += 1;
+            }
+            Err(HeaderErr::Older { ver: _, v2_model, file_bytes }) => {
+                // this model's own pre-#99 entry is stale; another model's v2
+                // entry, or any other older layout, is foreign
+                if older_is_stale(v2_model, ident) {
+                    if prune_only {
+                        prune_one(&path, file_bytes, stats);
+                    } else {
+                        stats.stale += 1;
+                        stats.stale_bytes += file_bytes;
+                    }
+                } else if !prune_only {
+                    stats.fingerprint_mismatches += 1;
+                }
+            }
+            Err(HeaderErr::Newer(_)) => {
+                if !prune_only {
+                    stats.fingerprint_mismatches += 1;
+                }
+            }
+        }
+    }
+    Ok((entries, max_seen_uid))
+}
+
+
+/// Why an entry leaves the index (exactly one counter per reason).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Removal {
+    Corrupt,
+    Expired,
+    Stale,
+    Foreign,
+}
+
+/// The index removal, on its own so a CPU test can drive it without a tier.
+#[allow(clippy::too_many_arguments)]
+fn remove_from(
+    entries: &mut Vec<DiskEntry>,
+    used_bytes: &mut u64,
+    stats: &mut DiskStats,
+    uid: u64,
+    path: &Path,
+    unlink: bool,
+    why: Removal,
+) {
+    let mut bytes = 0u64;
+    if let Some(i) = entries.iter().position(|e| e.uid == uid) {
+        let e = entries.swap_remove(i);
+        bytes = e.file_bytes;
+        *used_bytes = used_bytes.saturating_sub(e.file_bytes);
+    }
+    if unlink {
+        let _ = fs::remove_file(path);
+    }
+    match why {
+        Removal::Corrupt => stats.corrupt += 1,
+        Removal::Expired => stats.expired += 1,
+        Removal::Stale => {
+            stats.stale += 1;
+            stats.stale_bytes += bytes;
+        }
+        Removal::Foreign => stats.fingerprint_mismatches += 1,
+    }
+}
+
 pub(crate) struct DiskTier {
     dir: PathBuf,
     budget_bytes: u64,
     ttl_secs: u64,
-    fingerprint: [u8; 32],
+    ident: StoreIdentity,
+    lt: LtChain,
+    /// The directory lock, held shared for the tier's lifetime: dropping it is
+    /// what lets a prune run.
+    #[allow(dead_code)]
+    lock: fs::File,
     ring: Arc<PinnedRing>,
     entries: Vec<DiskEntry>,
     /// Highest UID seen across all `entry-*.tpx` files (including preserved
@@ -1313,13 +1689,42 @@ pub(crate) struct DiskTier {
 impl DiskTier {
     /// Initialise the O_DIRECT disk spill tier in `dir`, probing O_DIRECT
     /// support up front and scanning any existing valid entries matching
-    /// `engine`'s fingerprint.
-    pub fn new(dir: PathBuf, budget_bytes: u64, ttl_secs: u64, engine: &Engine) -> Result<Self, String> {
+    /// `engine`'s model digest and this build's numerics identity.
+    pub fn new(
+        dir: PathBuf,
+        budget_bytes: u64,
+        ttl_secs: u64,
+        engine: &Engine,
+        opts: DiskOpts,
+    ) -> Result<Self, String> {
         if budget_bytes < DIRECT_ALIGN as u64 {
             return Err(format!("prefix disk: budget {budget_bytes} bytes is too small"));
         }
         fs::create_dir_all(&dir)
             .map_err(|e| format!("prefix disk: create_dir_all {}: {e}", dir.display()))?;
+
+        // The directory lock comes before the ring and the O_DIRECT probe, so a
+        // refused prune fails cheaply without touching the directory.
+        let lock_path = dir.join(LOCK_FILE);
+        let lock = open_dir_lock(&dir)?;
+        if opts.prune {
+            match flock(&lock, libc::LOCK_EX | libc::LOCK_NB) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(format!(
+                        "prefix disk: --prefix-store-prune needs {} to itself: another tenyak process has it \
+                         open; stop it, or start without --prefix-store-prune",
+                        dir.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!("prefix disk: flock(exclusive) {}: {e}", lock_path.display()));
+                }
+            }
+        } else {
+            flock(&lock, libc::LOCK_SH)
+                .map_err(|e| format!("prefix disk: flock(shared) {}: {e}", lock_path.display()))?;
+        }
 
         let slot_bytes = if budget_bytes < (512u64 << 20) {
             SMALL_RING_SLOT_BYTES
@@ -1345,64 +1750,60 @@ impl DiskTier {
             res?;
         }
 
-        let fingerprint = compute_fingerprint(engine);
+        // This process's identity: the model digest, the build identity and
+        // the cuBLASLt picks it holds right now.
+        let mut bid = BuildIdentity::current();
+        match opts.tweak {
+            Some(IdentityTweak::Epoch(e)) => bid.numerics_epoch = e,
+            Some(IdentityTweak::Kernel(k)) => bid.kernel_id = k,
+            _ => {}
+        }
+        let mut lt = match opts.tweak {
+            Some(IdentityTweak::NoPicks) => LtChain::frozen(),
+            _ => LtChain::new(),
+        };
+        let model = model_digest(engine);
+        let ident = StoreIdentity {
+            model,
+            full: with_build_identity(&model, &bid, false),
+            trusted: with_build_identity(&model, &bid, true),
+            trust: opts.trust_build,
+        };
+        let wident = WriterIdentity {
+            fingerprint: if opts.trust_build { ident.trusted } else { ident.full },
+            model_fp: model,
+            trust_fp: ident.trusted,
+        };
+        if opts.trust_build {
+            eprintln!(
+                "WARNING: --prefix-store-trust-build: prefix-store entries from other kernels or numerics \
+                 epochs are restored, and entries written now are never reused by a normal run; outputs can \
+                 differ from a cold run (development only)"
+            );
+        }
+        for name in path_knob_names(&bid) {
+            eprintln!("[tenyak] prefix disk: {name} is set: entries this process writes are not reused by another");
+        }
+        lt.refresh();
+
         let mut stats = DiskStats {
             enabled: true,
             budget_bytes,
             ..DiskStats::default()
         };
 
-        // Scan existing files in `dir`.
-        let now = unix_now_secs();
-        let mut entries: Vec<DiskEntry> = Vec::new();
-        let mut seen_uids = std::collections::BTreeSet::new();
-        let mut max_seen_uid = 0u64;
-        let read_dir = fs::read_dir(&dir)
-            .map_err(|e| format!("prefix disk: read_dir {}: {e}", dir.display()))?;
-        for dent in read_dir {
-            let Ok(dent) = dent else { continue };
-            let path = dent.path();
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
-            if !name.starts_with("entry-") || !name.ends_with(".tpx") {
-                continue;
-            }
-            let file_uid = name
-                .strip_prefix("entry-")
-                .and_then(|s| s.strip_suffix(".tpx"))
-                .and_then(|hex| u64::from_str_radix(hex, 16).ok());
-            if let Some(u) = file_uid {
-                max_seen_uid = max_seen_uid.max(u);
-            }
-            match read_header_direct(&path, &ring) {
-                Ok((dec, _fd)) => {
-                    max_seen_uid = max_seen_uid.max(dec.entry.uid);
-                    if dec.fingerprint != fingerprint {
-                        stats.fingerprint_mismatches += 1;
-                        continue;
-                    }
-                    if file_uid != Some(dec.entry.uid) || !seen_uids.insert(dec.entry.uid) {
-                        eprintln!(
-                            "[tenyak] prefix disk: dropping duplicate/mismatched-uid file {}",
-                            path.display()
-                        );
-                        let _ = fs::remove_file(&path);
-                        stats.corrupt += 1;
-                        continue;
-                    }
-                    if ttl_secs > 0 && now.saturating_sub(dec.entry.created_unix) > ttl_secs {
-                        let _ = fs::remove_file(&path);
-                        stats.expired += 1;
-                        continue;
-                    }
-                    entries.push(dec.entry);
-                }
-                Err(err) => {
-                    eprintln!("[tenyak] prefix disk: dropping torn/corrupt file {}: {err}", path.display());
-                    let _ = fs::remove_file(&path);
-                    stats.corrupt += 1;
-                }
-            }
+        // A prune runs in two phases: delete this model's stale entries under
+        // the exclusive lock without indexing anything, then downgrade and run
+        // the normal scan, so `self.entries` only ever reflects disk while no
+        // other pruner can take the lock.
+        if opts.prune {
+            scan_dir(&dir, &ring, &ident, &lt, ttl_secs, true, &mut stats)?;
+            flock(&lock, libc::LOCK_SH)
+                .map_err(|e| format!("prefix disk: flock(shared) {}: {e}", lock_path.display()))?;
         }
+        let (mut entries, max_seen_uid) =
+            scan_dir(&dir, &ring, &ident, &lt, ttl_secs, false, &mut stats)?;
+
         // Sort oldest first so budget trimming evicts oldest.
         entries.sort_by_key(|e| (e.created_unix, e.stamp, e.uid));
         let mut used_bytes: u64 = entries.iter().map(|e| e.file_bytes).sum();
@@ -1413,6 +1814,24 @@ impl DiskTier {
             stats.evictions += 1;
         }
 
+        if stats.pruned > 0 {
+            eprintln!(
+                "[tenyak] prefix disk: pruned {} stale entries ({:.1} GiB)",
+                stats.pruned,
+                crate::memguard::gib(stats.pruned_bytes)
+            );
+        }
+        if stats.stale > 0 {
+            eprintln!(
+                "[tenyak] prefix disk: skipped {} stale entries ({:.1} GiB) from another build or numerics \
+                 (kernel id {}, numerics epoch {}); they are kept, --prefix-store-prune removes them",
+                stats.stale,
+                crate::memguard::gib(stats.stale_bytes),
+                bid.kernel_id[..6].iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                bid.numerics_epoch
+            );
+        }
+
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -1421,14 +1840,16 @@ impl DiskTier {
         let inflight_bg = in_flight.clone();
         let writer = thread::Builder::new()
             .name("tenyak-prefix-writer".into())
-            .spawn(move || writer_loop(rx, done_tx, inflight_bg, dir_bg, fingerprint, ring_bg))
+            .spawn(move || writer_loop(rx, done_tx, inflight_bg, dir_bg, wident, ring_bg))
             .map_err(|e| format!("prefix disk: spawn writer thread: {e}"))?;
 
         Ok(Self {
             dir,
             budget_bytes,
             ttl_secs,
-            fingerprint,
+            ident,
+            lt,
+            lock,
             ring,
             entries,
             max_seen_uid,
@@ -1441,8 +1862,9 @@ impl DiskTier {
         })
     }
 
+    /// The model digest this tier indexes entries for.
     pub fn fingerprint(&self) -> [u8; 32] {
-        self.fingerprint
+        self.ident.model
     }
 
     pub fn entries(&self) -> &[DiskEntry] {
@@ -1567,10 +1989,16 @@ impl DiskTier {
     /// Start an asynchronous spill from pinned L1 extents.
     /// Returns `Ok(false)` (back-pressure) without blocking if the writer is busy.
     /// Caller must drain completed spills via [`DiskTier::poll`] before calling.
-    pub fn start_spill_from_extents(&mut self, job: ExtentsSpillJob) -> Result<bool, String> {
+    pub fn start_spill_from_extents(&mut self, mut job: ExtentsSpillJob) -> Result<bool, String> {
         if self.in_flight.load(Ordering::Acquire) > 0 {
             return Ok(false);
         }
+        // Every pick the spilled state used was appended before this call
+        // returned, so the head taken here covers them.
+        self.lt.refresh();
+        let (lt_count, lt_chain) = self.lt.head();
+        job.lt_count = lt_count;
+        job.lt_chain = lt_chain;
         // Check upfront whether the full file fits in the disk budget so we don't
         // waste NVMe writes on an oversized entry.
         let pts_meta: Vec<(usize, CachePoint, usize, Option<u32>, &[u8], u64)> = job
@@ -1626,6 +2054,10 @@ impl DiskTier {
             self.stats.skipped += 1;
             return Ok(false);
         }
+        // Every pick this slot's state used was appended before this call
+        // returned, so the head taken here covers them.
+        self.lt.refresh();
+        let (lt_count, lt_chain) = self.lt.head();
         let Some(first_guard) = self.ring.try_acquire() else {
             self.stats.skipped += 1;
             return Ok(false);
@@ -1669,6 +2101,8 @@ impl DiskTier {
             snap_bytes,
             stamp,
             layout,
+            lt_count,
+            lt_chain,
         };
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         if tx.send(WriterMsg::DirectBegin(Box::new(plan))).is_err() {
@@ -1800,17 +2234,15 @@ impl DiskTier {
         Ok(true)
     }
 
+    /// Drop `uid` from the index, optionally unlink it, and bump exactly one
+    /// counter.  A stale or foreign entry is never unlinked here: only the
+    /// explicit locked prune deletes another build's file.
+    fn remove_entry(&mut self, uid: u64, path: &Path, unlink: bool, why: Removal) {
+        remove_from(&mut self.entries, &mut self.used_bytes, &mut self.stats, uid, path, unlink, why);
+    }
+
     fn remove_corrupt(&mut self, uid: u64, path: &Path, expired: bool) {
-        if let Some(i) = self.entries.iter().position(|e| e.uid == uid) {
-            let e = self.entries.swap_remove(i);
-            self.used_bytes = self.used_bytes.saturating_sub(e.file_bytes);
-        }
-        let _ = fs::remove_file(path);
-        if expired {
-            self.stats.expired += 1;
-        } else {
-            self.stats.corrupt += 1;
-        }
+        self.remove_entry(uid, path, true, if expired { Removal::Expired } else { Removal::Corrupt });
     }
 
     /// Restore `slot` from disk entry `uid` at point `pos` using parallel
@@ -1841,20 +2273,44 @@ impl DiskTier {
             return Err(RestoreError::Corrupt(format!("prefix disk: entry {uid} expired")));
         }
 
-        // 2. Open with O_DIRECT and re-validate on-disk header + fingerprint + checksum.
+        // 2. Open with O_DIRECT and re-validate on-disk header + identity + checksum.
         let (dec, fd) = match read_header_direct(&path, &self.ring) {
             Ok(v) => v,
-            Err(e) => {
+            Err(HeaderErr::Corrupt(e)) => {
                 self.remove_corrupt(uid, &path, false);
                 return Err(RestoreError::Corrupt(e));
             }
+            Err(HeaderErr::Older { ver, v2_model, .. }) => {
+                let stale = older_is_stale(v2_model, &self.ident);
+                self.remove_entry(uid, &path, false, if stale { Removal::Stale } else { Removal::Foreign });
+                return Err(RestoreError::Corrupt(format!(
+                    "prefix disk: entry {uid} has an older layout (v{ver})"
+                )));
+            }
+            Err(HeaderErr::Newer(ver)) => {
+                self.remove_entry(uid, &path, false, Removal::Foreign);
+                return Err(RestoreError::Corrupt(format!(
+                    "prefix disk: entry {uid} has a newer layout (v{ver})"
+                )));
+            }
         };
-        if dec.fingerprint != self.fingerprint {
-            self.remove_corrupt(uid, &path, false);
-            self.stats.fingerprint_mismatches += 1;
-            return Err(RestoreError::Corrupt(format!(
-                "prefix disk: entry {uid} fingerprint mismatch on restore"
-            )));
+        // The picks may have grown since the scan: bind against the chain as
+        // it stands now.
+        self.lt.refresh();
+        match verdict(&dec.ident, &self.ident, &self.lt) {
+            Verdict::Ours => {}
+            Verdict::Stale => {
+                self.remove_entry(uid, &path, false, Removal::Stale);
+                return Err(RestoreError::Corrupt(format!(
+                    "prefix disk: entry {uid} was written by another build or numerics"
+                )));
+            }
+            Verdict::Foreign => {
+                self.remove_entry(uid, &path, false, Removal::Foreign);
+                return Err(RestoreError::Corrupt(format!(
+                    "prefix disk: entry {uid} belongs to another model"
+                )));
+            }
         }
         let disk_e = dec.entry;
         let k = match disk_e.points.iter().position(|p| p.pos == pos) {
@@ -2230,9 +2686,11 @@ pub fn file_resident_pages(path: &Path) -> Result<(usize, usize), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn header_roundtrip_and_corruption_controls() {
-        let fp = [0xABu8; 32];
+    fn writer_ident() -> WriterIdentity {
+        WriterIdentity { fingerprint: [0xABu8; 32], model_fp: [0xCDu8; 32], trust_fp: [0xEFu8; 32] }
+    }
+
+    fn encoded_header() -> (Vec<u8>, HeaderLayout) {
         let tokens = vec![10u32, 20, 30, 40, 50];
         let calls = vec![3, 5];
         let sizes = vec![1024usize, 5000, 0];
@@ -2243,9 +2701,10 @@ mod tests {
         layout.ranges[0].chunk_checksums[0] = 0x1111;
         layout.ranges[1].chunk_checksums[0] = 0x2222;
         layout.points[0].chunk_checksums[0] = 0x3333;
-
         let encoded = encode_header(
-            &fp,
+            &writer_ident(),
+            3,
+            &[0x77u8; 32],
             7,
             1_700_000_000,
             5,
@@ -2257,13 +2716,23 @@ mod tests {
             &layout.ranges,
             &layout.points,
         );
+        (encoded, layout)
+    }
+
+    #[test]
+    fn header_roundtrip_and_corruption_controls() {
+        let (encoded, layout) = encoded_header();
         assert_eq!(encoded.len(), layout.header_region_bytes as usize);
         let dec = decode_header(&encoded, PathBuf::from("entry.tpx"), layout.total_file_bytes).unwrap();
-        assert_eq!(dec.fingerprint, fp);
+        assert_eq!(dec.ident.fingerprint, [0xABu8; 32]);
+        assert_eq!(dec.ident.model_fp, [0xCDu8; 32]);
+        assert_eq!(dec.ident.trust_fp, [0xEFu8; 32]);
+        assert_eq!(dec.ident.lt_count, 3);
+        assert_eq!(dec.ident.lt_chain, [0x77u8; 32]);
         assert_eq!(dec.entry.uid, 7);
-        assert_eq!(dec.entry.tokens, tokens);
-        assert_eq!(dec.entry.calls, calls);
-        assert_eq!(dec.entry.ranges.iter().map(|r| r.exact_len as usize).collect::<Vec<_>>(), sizes);
+        assert_eq!(dec.entry.tokens, vec![10u32, 20, 30, 40, 50]);
+        assert_eq!(dec.entry.calls, vec![3, 5]);
+        assert_eq!(dec.entry.ranges.iter().map(|r| r.exact_len as usize).collect::<Vec<_>>(), vec![1024, 5000, 0]);
         assert_eq!(dec.entry.points.len(), 1);
         assert_eq!(dec.entry.points[0].head_next, Some(99));
         assert_eq!(crate::runner::decode_u32_slice(&dec.entry.points[0].point_meta), vec![111, 222]);
@@ -2271,15 +2740,260 @@ mod tests {
         // Negative control 1: single-bit flip in header fails checksum.
         let mut flipped = encoded.clone();
         flipped[30] ^= 0x01;
-        assert!(decode_header(&flipped, PathBuf::from("entry.tpx"), layout.total_file_bytes).is_err());
+        assert!(matches!(
+            decode_header(&flipped, PathBuf::from("entry.tpx"), layout.total_file_bytes),
+            Err(HeaderErr::Corrupt(_))
+        ));
 
         // Negative control 2: truncated file size fails check.
-        assert!(decode_header(&encoded, PathBuf::from("entry.tpx"), layout.total_file_bytes - 4096).is_err());
+        assert!(matches!(
+            decode_header(&encoded, PathBuf::from("entry.tpx"), layout.total_file_bytes - 4096),
+            Err(HeaderErr::Corrupt(_))
+        ));
 
         // Negative control 3: torn magic (all zeros) fails check.
         let mut torn = encoded.clone();
         torn[0..8].fill(0);
-        assert!(decode_header(&torn, PathBuf::from("entry.tpx"), layout.total_file_bytes).is_err());
+        assert!(matches!(
+            decode_header(&torn, PathBuf::from("entry.tpx"), layout.total_file_bytes),
+            Err(HeaderErr::Corrupt(_))
+        ));
+    }
+
+    /// The version is read before any length field, so a layout that moved
+    /// `header_region_bytes` is kept as newer, never deleted as corrupt.
+    #[test]
+    fn header_version_is_checked_first() {
+        // a 120-byte v2 buffer is Older(2), not Corrupt, and carries #98's model digest
+        let mut v2 = vec![0u8; 120];
+        v2[0..8].copy_from_slice(&MAGIC);
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        v2[24..56].copy_from_slice(&[0x5Au8; 32]);
+        match decode_header(&v2, PathBuf::from("entry.tpx"), 120) {
+            Err(HeaderErr::Older { ver, v2_model, file_bytes }) => {
+                assert_eq!(ver, 2);
+                assert_eq!(v2_model, Some([0x5Au8; 32]));
+                assert_eq!(file_bytes, 120);
+            }
+            other => panic!("expected Older(2), got {}", match other {
+                Ok(_) => "a decoded header".to_string(),
+                Err(e) => format!("{e:?}"),
+            }),
+        }
+        // a truncated v2 buffer cannot carry the fingerprint: Corrupt, never a panic
+        assert!(matches!(
+            decode_header(&v2[..40], PathBuf::from("entry.tpx"), 40),
+            Err(HeaderErr::Corrupt(_))
+        ));
+        // ver 0 is corrupt
+        let mut zero = v2.clone();
+        zero[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(decode_header(&zero, PathBuf::from("entry.tpx"), 120), Err(HeaderErr::Corrupt(_))));
+        // an older layout that is not v2 has no model digest to compare
+        let mut v1 = v2.clone();
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            decode_header(&v1, PathBuf::from("entry.tpx"), 120),
+            Err(HeaderErr::Older { ver: 1, v2_model: None, .. })
+        ));
+        // ver 4 is Newer, whatever its header_region_bytes says
+        let (encoded, layout) = encoded_header();
+        let mut newer = encoded.clone();
+        newer[8..12].copy_from_slice(&4u32.to_le_bytes());
+        newer[16..24].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        assert!(matches!(
+            decode_header(&newer, PathBuf::from("entry.tpx"), layout.total_file_bytes),
+            Err(HeaderErr::Newer(4))
+        ));
+        // a v3 header with a garbage header_region_bytes is still Corrupt
+        let mut bogus = encoded.clone();
+        bogus[16..24].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        assert!(matches!(
+            decode_header(&bogus, PathBuf::from("entry.tpx"), layout.total_file_bytes),
+            Err(HeaderErr::Corrupt(_))
+        ));
+        // the caller maps an older layout by its v2 model digest
+        let me = StoreIdentity { model: [0x5Au8; 32], full: [1; 32], trusted: [2; 32], trust: false };
+        assert!(older_is_stale(Some([0x5Au8; 32]), &me));
+        assert!(!older_is_stale(Some([0x5Bu8; 32]), &me));
+        assert!(!older_is_stale(None, &me));
+    }
+
+    fn me() -> StoreIdentity {
+        StoreIdentity { model: [0x01u8; 32], full: [0x02u8; 32], trusted: [0x03u8; 32], trust: false }
+    }
+
+    fn header_for(me: &StoreIdentity, lt_count: u64, lt_chain: [u8; 32]) -> HeaderIdent {
+        HeaderIdent {
+            model_fp: me.model,
+            fingerprint: me.full,
+            trust_fp: me.trusted,
+            lt_count,
+            lt_chain,
+        }
+    }
+
+    #[test]
+    fn verdict_ours_foreign_and_stale() {
+        let picks = [[8, 16, 32, 64, 3], [8, 16, 64, 64, 1]];
+        let lt = LtChain::from_picks(&picks);
+        let (count, head) = lt.head();
+        let id = me();
+        assert_eq!(verdict(&header_for(&id, count, head), &id, &lt), Verdict::Ours);
+
+        // another model
+        let mut other = header_for(&id, count, head);
+        other.model_fp = [0x99u8; 32];
+        assert_eq!(verdict(&other, &id, &lt), Verdict::Foreign);
+
+        // another build (B differs)
+        let mut stale = header_for(&id, count, head);
+        stale.fingerprint = [0x42u8; 32];
+        assert_eq!(verdict(&stale, &id, &lt), Verdict::Stale);
+
+        // another pick table: a diverged pick, and a reader with fewer picks
+        let diverged = LtChain::from_picks(&[[8, 16, 32, 64, 3], [8, 16, 64, 64, 2]]);
+        let (_, d) = diverged.head();
+        assert_eq!(verdict(&header_for(&id, count, d), &id, &lt), Verdict::Stale);
+        let shorter = LtChain::from_picks(&picks[..1]);
+        assert_eq!(verdict(&header_for(&id, count, head), &id, &shorter), Verdict::Stale);
+        // a header written with no picks at all is ours for an empty reader
+        let empty = LtChain::from_picks(&[]);
+        let (_, seed) = empty.head();
+        assert_eq!(verdict(&header_for(&id, 0, seed), &id, &lt), Verdict::Ours);
+    }
+
+    #[test]
+    fn verdict_trust_and_trust_written_entries() {
+        let picks = [[8, 16, 32, 64, 3]];
+        let lt = LtChain::from_picks(&picks);
+        let (count, head) = lt.head();
+        let normal = me();
+        let trust = StoreIdentity { trust: true, ..normal };
+
+        // a trust reader compares trust_fp: another kernel is accepted
+        let mut other_kernel = header_for(&normal, count, head);
+        other_kernel.fingerprint = [0x42u8; 32];
+        assert_eq!(verdict(&other_kernel, &trust, &lt), Verdict::Ours);
+        // ... but another knob (a different trust_fp) is not
+        let mut other_knob = header_for(&normal, count, head);
+        other_knob.trust_fp = [0x43u8; 32];
+        assert_eq!(verdict(&other_knob, &trust, &lt), Verdict::Stale);
+        // ... and neither is another model
+        let mut other_model = header_for(&normal, count, head);
+        other_model.model_fp = [0x99u8; 32];
+        assert_eq!(verdict(&other_model, &trust, &lt), Verdict::Foreign);
+
+        // a trust-written entry carries the trust digest in `fingerprint`: a
+        // normal process of the same build must treat it as stale, and another
+        // trust process as its own
+        let written = HeaderIdent {
+            model_fp: normal.model,
+            fingerprint: normal.trusted,
+            trust_fp: normal.trusted,
+            lt_count: count,
+            lt_chain: head,
+        };
+        assert_eq!(verdict(&written, &normal, &lt), Verdict::Stale);
+        assert_eq!(verdict(&written, &trust, &lt), Verdict::Ours);
+    }
+
+    #[test]
+    fn removal_counters_bump_exactly_one_and_stale_keeps_the_file() {
+        let dir = std::env::temp_dir().join(format!("tenyak-prefixdisk-rm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("entry-0000000000000001.tpx");
+        fs::write(&path, b"x").unwrap();
+        let entry = |uid: u64| DiskEntry {
+            uid,
+            path: path.clone(),
+            file_bytes: 4096,
+            created_unix: 0,
+            stamp: 0,
+            tokens: vec![1],
+            calls: vec![],
+            head_rows: 0,
+            snap_bytes: 0,
+            ranges: vec![],
+            points: vec![],
+        };
+        let mut entries = vec![entry(1)];
+        let mut used = 4096u64;
+        let mut stats = DiskStats::default();
+
+        // stale: dropped from the index, file kept, only `stale` moves
+        remove_from(&mut entries, &mut used, &mut stats, 1, &path, false, Removal::Stale);
+        assert!(path.exists(), "a stale entry is never unlinked automatically");
+        assert!(entries.is_empty());
+        assert_eq!(used, 0);
+        assert_eq!((stats.stale, stats.stale_bytes, stats.corrupt, stats.fingerprint_mismatches), (1, 4096, 0, 0));
+
+        // foreign: the same, with the mismatch counter
+        let mut entries = vec![entry(2)];
+        let mut used = 4096u64;
+        let mut stats = DiskStats::default();
+        remove_from(&mut entries, &mut used, &mut stats, 2, &path, false, Removal::Foreign);
+        assert!(path.exists(), "another model's entry is never unlinked");
+        assert_eq!((stats.stale, stats.corrupt, stats.fingerprint_mismatches), (0, 0, 1));
+
+        // corrupt: unlinked, and counted as corrupt
+        let mut entries = vec![entry(3)];
+        let mut used = 4096u64;
+        let mut stats = DiskStats::default();
+        remove_from(&mut entries, &mut used, &mut stats, 3, &path, true, Removal::Corrupt);
+        assert!(!path.exists());
+        assert_eq!((stats.stale, stats.corrupt, stats.expired), (0, 1, 0));
+
+        // expired: unlinked, and counted as expired
+        fs::write(&path, b"x").unwrap();
+        let mut stats = DiskStats::default();
+        remove_from(&mut vec![entry(4)], &mut 4096, &mut stats, 4, &path, true, Removal::Expired);
+        assert!(!path.exists());
+        assert_eq!((stats.corrupt, stats.expired), (0, 1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_lock_shared_blocks_exclusive_and_a_downgrade_frees_it() {
+        let dir = std::env::temp_dir().join(format!("tenyak-prefixdisk-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // a tier holds the lock shared
+        let a = open_dir_lock(&dir).unwrap();
+        flock(&a, libc::LOCK_SH).unwrap();
+        // a prune on a second descriptor is refused, exactly as for another process
+        let b = open_dir_lock(&dir).unwrap();
+        let err = flock(&b, libc::LOCK_EX | libc::LOCK_NB).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        // two shared holders do not conflict
+        flock(&b, libc::LOCK_SH).unwrap();
+        drop(b);
+        drop(a);
+
+        // a pruner takes it exclusively, then downgrades
+        let c = open_dir_lock(&dir).unwrap();
+        flock(&c, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        let d = open_dir_lock(&dir).unwrap();
+        assert_eq!(
+            flock(&d, libc::LOCK_EX | libc::LOCK_NB).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        flock(&c, libc::LOCK_SH).unwrap();
+        // after the downgrade a second shared lock succeeds and no prune can
+        flock(&d, libc::LOCK_SH).unwrap();
+        assert_eq!(
+            flock(&d, libc::LOCK_EX | libc::LOCK_NB).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(c);
+        drop(d);
+
+        // the lock file is never unlinked, so every open shares one inode
+        assert!(dir.join(LOCK_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

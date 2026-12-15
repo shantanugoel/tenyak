@@ -9,8 +9,8 @@
 //! `Inkling2Runner::prefix_fingerprint`) call these in this order and keep their
 //! model-specific parts (config fields, per-layer weight format, drafter) themselves:
 //!
-//! 1. [`base`]: header, format version, arch and quant tags, config files
-//!    (then the runner's config fields),
+//! 1. [`base`]: header, the pinned layout version, arch and quant tags, config
+//!    files (then the runner's config fields),
 //! 2. [`shard_manifest`],
 //! 3. the runner's per-layer weight format,
 //! 4. [`kv_geometry`],
@@ -18,22 +18,29 @@
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tenyak_cuda::kernels::KvDtype;
 use tenyak_model::store::Shard;
 use tenyak_model::{ModelArch, QuantScheme};
 
+use crate::numerics_epoch::NUMERICS_EPOCH;
 use crate::util::Sha256;
 
 const TAG: &[u8] = b"tenyak-prefix-store-fingerprint-v2\0";
 const CONFIG_FILES: [&str; 2] = ["config.json", "hf_quant_config.json"];
+
+/// The layout version when #98 pinned the goldens.  `decode_header` refuses
+/// other layouts itself, so a layout bump does not move the model digest.
+const MODEL_FP_FORMAT: u64 = 2;
 
 /// A hasher that has taken the header, format version, arch and quant tags and
 /// the checkpoint's config files (length and bytes of each; `0` when unreadable).
 pub(crate) fn base(arch: ModelArch, quant: &QuantScheme, model_dir: &Path) -> Sha256 {
     let mut h = Sha256::new();
     h.update(TAG);
-    h.update_u64(crate::prefixdisk::FORMAT_VERSION as u64);
+    h.update_u64(MODEL_FP_FORMAT);
     h.update_u64(match arch {
         ModelArch::Qwen4Moe => 0,
         ModelArch::Inkling2Loop => 1,
@@ -107,6 +114,230 @@ pub(crate) fn kv_geometry(
             }
         }
     }
+}
+
+// ------------------------------------------------------------------ build identity (#99)
+
+/// One numerics knob's value as the build identity hashes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KnobValue {
+    Text(String),
+    /// A `Kind::Path` value, replaced by the process nonce: a path is never
+    /// hashed, and an entry written by such a process is private to it.
+    Private([u8; 16]),
+}
+
+/// Everything about a build that can move its outputs without moving its SASS.
+#[derive(Clone, Debug)]
+pub(crate) struct BuildIdentity {
+    /// `tenyak_cuda::KERNEL_ID`: the canonical SASS of every kernel.
+    pub kernel_id: [u8; 32],
+    pub numerics_epoch: u32,
+    /// The cuBLASLt the picks came from.
+    pub cublaslt_version: u64,
+    /// The registry's `affects_numerics` rows this process overrides, sorted by name.
+    pub knobs: Vec<(&'static str, KnobValue)>,
+}
+
+impl BuildIdentity {
+    /// This process's identity.  Logs nothing: `DiskTier::new` owns the one-time
+    /// line a `Kind::Path` override needs.
+    pub(crate) fn current() -> Self {
+        let nonce = process_nonce();
+        let knobs = crate::knobs::resolved()
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let row = crate::knobs::find(name)?;
+                if !row.affects_numerics {
+                    return None;
+                }
+                let v = if row.kind == crate::knobs::Kind::Path {
+                    KnobValue::Private(nonce)
+                } else {
+                    KnobValue::Text(value)
+                };
+                Some((name, v))
+            })
+            .collect();
+        Self {
+            kernel_id: tenyak_cuda::KERNEL_ID,
+            numerics_epoch: NUMERICS_EPOCH,
+            cublaslt_version: cublaslt_version(),
+            knobs,
+        }
+    }
+}
+
+/// The names in `id.knobs` whose value is a path: the ones whose entries are
+/// private to this process.
+pub(crate) fn path_knob_names(id: &BuildIdentity) -> Vec<&'static str> {
+    id.knobs
+        .iter()
+        .filter(|(_, v)| matches!(v, KnobValue::Private(_)))
+        .map(|(n, _)| *n)
+        .collect()
+}
+
+/// 16 bytes of process entropy.  Two processes never share one, so a
+/// path-valued knob makes an entry private without hashing the path.
+fn process_nonce() -> [u8; 16] {
+    static NONCE: OnceLock<[u8; 16]> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut b = [0u8; 16];
+            if f.read_exact(&mut b).is_ok() {
+                return b;
+            }
+        }
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let mut h1 = std::collections::hash_map::RandomState::new().build_hasher();
+        h1.write_u64(pid);
+        h1.write_u128(nanos);
+        let a = h1.finish();
+        let mut h2 = std::collections::hash_map::RandomState::new().build_hasher();
+        h2.write_u64(a);
+        h2.write_u64(pid);
+        let b = h2.finish();
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&a.to_le_bytes());
+        out[8..].copy_from_slice(&b.to_le_bytes());
+        out
+    })
+}
+
+/// The cuBLASLt the picks come from: `provenance::cublaslt_version()`, the only reader of
+/// that symbol in the engine (#93).
+fn cublaslt_version() -> u64 {
+    crate::provenance::cublaslt_version() as u64
+}
+
+/// The one place the model digest and the build identity are combined.
+///
+/// `trust` is hashed, so a trust-written entry never equals any normal
+/// process's digest, the same build's included.  With `trust` the kernel id and
+/// the epoch are skipped (they are what the caller has chosen to ignore); the
+/// knobs, the cuBLASLt version and the pick binding still count.
+pub(crate) fn with_build_identity(model: &[u8; 32], id: &BuildIdentity, trust: bool) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"tenyak-prefix-store-build-identity-v1\0");
+    h.update(model);
+    h.update_u64(trust as u64);
+    if !trust {
+        h.update(&id.kernel_id);
+        h.update_u64(id.numerics_epoch as u64);
+    }
+    h.update_u64(id.cublaslt_version);
+    h.update_u64(id.knobs.len() as u64);
+    for (name, value) in &id.knobs {
+        h.update_u64(name.len() as u64);
+        h.update(name.as_bytes());
+        match value {
+            KnobValue::Text(s) => {
+                h.update_u64(0);
+                h.update_u64(s.len() as u64);
+                h.update(s.as_bytes());
+            }
+            KnobValue::Private(nonce) => {
+                h.update_u64(1);
+                h.update_u64(nonce.len() as u64);
+                h.update(nonce);
+            }
+        }
+    }
+    h.finish()
+}
+
+// ------------------------------------------------------------------ cuBLASLt pick chain (#99)
+
+/// A hash chain over this process's cuBLASLt picks, in order.
+///
+/// `links[0] = H("tenyak-lt-picks-v1\0")` and
+/// `links[i + 1] = H(links[i] || m n k ws_mb idx as i32 LE)`, so `links[count]`
+/// commits to the first `count` picks.  A reader whose chain is shorter than
+/// the stored count has no match: its table was deleted, altered or never
+/// persisted.
+#[derive(Clone, Debug)]
+pub(crate) struct LtChain {
+    links: Vec<[u8; 32]>,
+    frozen: bool,
+}
+
+impl LtChain {
+    pub(crate) fn new() -> Self {
+        let mut h = Sha256::new();
+        h.update(b"tenyak-lt-picks-v1\0");
+        Self { links: vec![h.finish()], frozen: false }
+    }
+
+    /// A chain that never reads the shim: it holds no picks at all (a check
+    /// control, `IdentityTweak::NoPicks`).
+    pub(crate) fn frozen() -> Self {
+        Self { frozen: true, ..Self::new() }
+    }
+
+    /// Pull the picks appended since the last refresh.
+    pub(crate) fn refresh(&mut self) {
+        if self.frozen {
+            return;
+        }
+        let have = self.links.len() - 1;
+        let count = tenyak_cuda::lt_pick_count();
+        if count <= have {
+            return;
+        }
+        let mut picks = Vec::with_capacity(count - have);
+        tenyak_cuda::lt_picks(have, &mut picks);
+        for p in picks {
+            self.link(p);
+        }
+    }
+
+    /// Append one pick to the chain.
+    fn link(&mut self, p: [i32; 5]) {
+        let prev = self.links[self.links.len() - 1];
+        let mut h = Sha256::new();
+        h.update(&prev);
+        for v in p {
+            h.update(&v.to_le_bytes());
+        }
+        self.links.push(h.finish());
+    }
+
+    /// A chain over canned picks (tests only: `refresh` reads the shim).
+    #[cfg(test)]
+    pub(crate) fn from_picks(picks: &[[i32; 5]]) -> Self {
+        let mut c = Self::new();
+        for p in picks {
+            c.link(*p);
+        }
+        c
+    }
+
+    /// `(picks covered, digest of those picks)`.
+    pub(crate) fn head(&self) -> (u64, [u8; 32]) {
+        (self.links.len() as u64 - 1, self.links[self.links.len() - 1])
+    }
+
+    /// Whether this reader's first `count` picks hash to `d`.
+    pub(crate) fn matches(&self, count: u64, d: &[u8; 32]) -> bool {
+        (count as usize) < self.links.len() && self.links[count as usize] == *d
+    }
+}
+
+/// The digest of every pick a run could have used, as 64 lowercase hex digits
+/// (the end-of-run `lt_table_hash` of #93's provenance).  Equal hashes mean
+/// identical ordered picks for every shape either run touched.
+pub fn lt_table_hash() -> String {
+    let mut c = LtChain::new();
+    c.refresh();
+    let (_, d) = c.head();
+    d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -204,5 +435,177 @@ mod tests {
         assert_eq!(empty, "4abfafa54538e5a95cd9ecb36c6d80c1b009f392c13e2f500ecb64acffe7e27f");
         assert_ne!(none, empty);
         assert_ne!(digest(Some(&[4096, 8192])), digest(Some(&[8192, 4096])));
+    }
+
+    // ---- build identity (#99) -------------------------------------------
+
+    // Every synthetic name is assembled from fragments: `registry_complete`
+    // scans `crates/` for `TENYAK_[A-Z0-9_]+` tokens, and this file is part of
+    // the tree it scans.
+    const KNOB_A: &str = concat!("TENYAK_", "A");
+    const KNOB_B: &str = concat!("TENYAK_", "B");
+
+    fn identity() -> BuildIdentity {
+        BuildIdentity {
+            kernel_id: [0x22; 32],
+            numerics_epoch: 7,
+            cublaslt_version: 130_101,
+            knobs: vec![
+                (KNOB_A, KnobValue::Text("1".into())),
+                (KNOB_B, KnobValue::Private([0x33; 16])),
+            ],
+        }
+    }
+
+    /// The layout, byte for byte: a pinned golden that an independent
+    /// `hashlib` computation of the same field order reproduces.
+    #[test]
+    fn with_build_identity_golden() {
+        let model = [0x11u8; 32];
+        assert_eq!(
+            hex(with_build_identity(&model, &identity(), false)),
+            "b04f53a651eed0438cb7b9aefd5f714f8e410ac77f96ed07f715e0b478c785ff"
+        );
+        assert_eq!(
+            hex(with_build_identity(&model, &identity(), true)),
+            "e21810b41bde454a5c649c6d047626dafc214f0f3193fc56f23fadf258c2f9c2"
+        );
+    }
+
+    /// Each part of the identity moves the digest.
+    #[test]
+    fn with_build_identity_is_sensitive_to_every_part() {
+        let model = [0x11u8; 32];
+        let base = with_build_identity(&model, &identity(), false);
+        let mut id = identity();
+        id.kernel_id[31] ^= 1;
+        assert_ne!(with_build_identity(&model, &id, false), base, "kernel id");
+        let mut id = identity();
+        id.numerics_epoch += 1;
+        assert_ne!(with_build_identity(&model, &id, false), base, "epoch");
+        let mut id = identity();
+        id.cublaslt_version += 1;
+        assert_ne!(with_build_identity(&model, &id, false), base, "cuBLASLt version");
+        let mut id = identity();
+        id.knobs[0].1 = KnobValue::Text("2".into());
+        assert_ne!(with_build_identity(&model, &id, false), base, "a knob value");
+        let mut id = identity();
+        id.knobs[0].0 = KNOB_B;
+        assert_ne!(with_build_identity(&model, &id, false), base, "a knob name");
+        let mut id = identity();
+        id.knobs.pop();
+        assert_ne!(with_build_identity(&model, &id, false), base, "the knob count");
+        let mut id = identity();
+        id.knobs.swap(0, 1);
+        assert_ne!(with_build_identity(&model, &id, false), base, "the knob order");
+        let mut other_model = model;
+        other_model[0] ^= 1;
+        assert_ne!(with_build_identity(&other_model, &identity(), false), base, "the model");
+    }
+
+    /// Trust skips the kernel id and the epoch, and nothing else.
+    #[test]
+    fn with_build_identity_trust_skips_kernel_and_epoch_only() {
+        let model = [0x11u8; 32];
+        let base = with_build_identity(&model, &identity(), true);
+        let mut id = identity();
+        id.kernel_id[0] ^= 0xff;
+        id.numerics_epoch += 9;
+        assert_eq!(with_build_identity(&model, &id, true), base, "kernel and epoch are ignored");
+        let mut id = identity();
+        id.cublaslt_version += 1;
+        assert_ne!(with_build_identity(&model, &id, true), base, "the version still counts");
+        let mut id = identity();
+        id.knobs[0].1 = KnobValue::Text("2".into());
+        assert_ne!(with_build_identity(&model, &id, true), base, "a knob still counts");
+        // and a trust digest is never a normal one, the same build included
+        assert_ne!(with_build_identity(&model, &identity(), true), with_build_identity(&model, &identity(), false));
+    }
+
+    /// A path-valued knob is hashed as its nonce: two nonces differ, one nonce
+    /// repeats, and the path's bytes never enter the digest.
+    #[test]
+    fn with_build_identity_private_values_are_the_nonce() {
+        let model = [0x11u8; 32];
+        let with = |nonce: [u8; 16]| {
+            let mut id = identity();
+            id.knobs[1].1 = KnobValue::Private(nonce);
+            with_build_identity(&model, &id, false)
+        };
+        let a = with([1u8; 16]);
+        let b = with([2u8; 16]);
+        assert_ne!(a, b, "two processes' nonces");
+        assert_eq!(a, with([1u8; 16]), "the same nonce");
+        // the nonce is the only thing that varies: a same-length text value of
+        // the same bytes is a different digest (the tag differs)
+        let mut id = identity();
+        id.knobs[1].1 = KnobValue::Text("\u{1}".repeat(16));
+        assert_ne!(with_build_identity(&model, &id, false), a, "tag 0 vs tag 1");
+    }
+
+    /// `BuildIdentity::current()` is the registry's `affects_numerics` rows
+    /// only, and a path row becomes private without hashing the path.
+    #[test]
+    fn build_identity_current_uses_the_registry() {
+        let id = BuildIdentity::current();
+        for (name, _) in &id.knobs {
+            assert!(crate::knobs::find(name).is_some_and(|k| k.affects_numerics), "{name}");
+        }
+        assert_eq!(id.kernel_id, tenyak_cuda::KERNEL_ID);
+        assert_eq!(id.numerics_epoch, NUMERICS_EPOCH);
+        // a knob that is not a numerics knob is never in it
+        for (name, _) in crate::knobs::resolved() {
+            if !crate::knobs::find(name).is_some_and(|k| k.affects_numerics) {
+                assert!(!id.knobs.iter().any(|(n, _)| *n == name), "{name}");
+            }
+        }
+    }
+
+    // ---- the cuBLASLt pick chain (#99) ----------------------------------
+
+    fn chain(picks: &[[i32; 5]]) -> LtChain {
+        LtChain::from_picks(picks)
+    }
+
+    #[test]
+    fn lt_chain_prefix_property() {
+        let picks = [[8, 16, 32, 64, 3], [8, 16, 64, 64, 1], [16, 32, 128, 32, 7]];
+        let full = chain(&picks);
+        let (n, head) = full.head();
+        assert_eq!(n, 3);
+        assert!(full.matches(3, &head));
+        // a reader holding a prefix of the picks agrees with the writer
+        for k in 0..=3 {
+            let (_, d) = chain(&picks[..k]).head();
+            assert!(full.matches(k as u64, &d), "prefix of {k}");
+            assert_eq!(chain(&picks[..k]).head(), (k as u64, d));
+        }
+        // the empty chain: count 0 is the seed, nothing above it
+        let empty = chain(&[]);
+        assert_eq!(empty.head().0, 0);
+        assert!(empty.matches(0, &empty.head().1));
+        assert!(!empty.matches(1, &head));
+    }
+
+    #[test]
+    fn lt_chain_diverged_shorter_and_zero() {
+        let picks = [[8, 16, 32, 64, 3], [8, 16, 64, 64, 1]];
+        let writer = chain(&picks);
+        let (n, head) = writer.head();
+        // a diverged pick: same shapes, one different index
+        let mut diverged = picks;
+        diverged[1][4] = 2;
+        let (_, d) = chain(&diverged).head();
+        assert!(!writer.matches(n, &d), "a diverged pick must not match");
+        // a reader with fewer picks than the count: no match, never a false hit
+        let shorter = chain(&picks[..1]);
+        assert!(!shorter.matches(n, &head));
+        // count 0 against a reader that has picks: only its own seed matches
+        assert!(writer.matches(0, &chain(&[]).head().1));
+        assert!(!writer.matches(0, &head));
+        // a frozen chain never reads the shim
+        let mut frozen = LtChain::frozen();
+        frozen.refresh();
+        assert_eq!(frozen.head().0, 0);
     }
 }

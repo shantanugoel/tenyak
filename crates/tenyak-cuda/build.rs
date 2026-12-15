@@ -572,6 +572,99 @@ fn main() {
         }
     }
 
+    // ---- KERNEL_ID (#99) -------------------------------------------------
+    // The digest of every kernel's canonical SASS, per kernel and not per
+    // object, so it equals `tools/sasscmp`'s notion of IDENTICAL.  Each
+    // object's lines live in a cache sidecar keyed by its full key and by the
+    // script's own digest (an edit to tools/sasscmp recomputes every sidecar).
+    let sasscmp = manifest
+        .join("../../tools/sasscmp")
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("tenyak-cuda: KERNEL_ID needs tools/sasscmp: {e}"));
+    println!("cargo:rerun-if-changed={}", sasscmp.display());
+    let sasscmp_digest = ctx.file_digest(&sasscmp);
+    // nvcc may come from PATH, and then cuda_root() is only a guess: prefer the
+    // toolkit's own cuobjdump when it is really there, else the one on PATH.
+    let cuobjdump = {
+        let p = cuda.join("bin/cuobjdump");
+        if p.exists() { p } else { PathBuf::from("cuobjdump") }
+    };
+    let kid_path = |i: usize| ctx.cache.join(format!("{}.{}.kid", full[i].as_ref().unwrap(), sasscmp_digest));
+    let obj_str = |i: usize| objs[i].to_string_lossy().into_owned();
+    let missing: Vec<usize> = (0..objs.len()).filter(|&i| !kid_path(i).exists()).collect();
+    let kid_fail = |what: &str, stderr: &str| -> ! {
+        panic!("tenyak-cuda: KERNEL_ID needs python3 and cuobjdump ({what}): {stderr}")
+    };
+    if !missing.is_empty() {
+        let mut args: Vec<String> =
+            vec!["--kernel-lines".into(), "--cuobjdump".into(), cuobjdump.to_string_lossy().into_owned()];
+        args.extend(missing.iter().map(|&i| obj_str(i)));
+        let out = Command::new("python3")
+            .arg(&sasscmp)
+            .args(&args)
+            .output()
+            .unwrap_or_else(|e| kid_fail(&cuobjdump.display().to_string(), &e.to_string()));
+        if !out.status.success() {
+            kid_fail(&cuobjdump.display().to_string(), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        // split per `== <path>`; every requested object must appear exactly
+        // once and nothing else may, so a sidecar is never written empty by
+        // accident
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut blocks: HashMap<String, Vec<&str>> = HashMap::new();
+        let mut cur: Option<&str> = None;
+        for line in stdout.lines() {
+            if let Some(p) = line.strip_prefix("== ") {
+                if blocks.insert(p.to_string(), Vec::new()).is_some() {
+                    panic!("tenyak-cuda: KERNEL_ID: {p} appears twice in the sasscmp output");
+                }
+                cur = Some(p);
+            } else if let Some(p) = cur {
+                blocks.get_mut(p).unwrap().push(line);
+            } else {
+                panic!("tenyak-cuda: KERNEL_ID: sasscmp output before any `== <path>`: {line:?}");
+            }
+        }
+        let want: Vec<String> = missing.iter().map(|&i| obj_str(i)).collect();
+        for w in &want {
+            if !blocks.contains_key(w.as_str()) {
+                panic!("tenyak-cuda: KERNEL_ID: {w} is missing from the sasscmp output");
+            }
+        }
+        for p in blocks.keys() {
+            if !want.iter().any(|w| w == p) {
+                panic!("tenyak-cuda: KERNEL_ID: unexpected object {p} in the sasscmp output");
+            }
+        }
+        for &i in &missing {
+            let p = kid_path(i);
+            let t = ctx.tmp(&p);
+            let body: String = blocks[obj_str(i).as_str()].iter().map(|l| format!("{l}\n")).collect();
+            fs::write(&t, body).unwrap_or_else(|e| panic!("tenyak-cuda: KERNEL_ID: write {}: {e}", t.display()));
+            fs::rename(&t, &p).unwrap_or_else(|e| panic!("tenyak-cuda: KERNEL_ID: rename {}: {e}", p.display()));
+        }
+    }
+    let mut cargs: Vec<String> = vec!["--combine".into()];
+    cargs.extend((0..objs.len()).map(|i| kid_path(i).to_string_lossy().into_owned()));
+    let cout = Command::new("python3")
+        .arg(&sasscmp)
+        .args(&cargs)
+        .output()
+        .unwrap_or_else(|e| kid_fail(&cuobjdump.display().to_string(), &e.to_string()));
+    if !cout.status.success() {
+        kid_fail(&cuobjdump.display().to_string(), String::from_utf8_lossy(&cout.stderr).trim());
+    }
+    let kernel_id = String::from_utf8_lossy(&cout.stdout).trim().to_string();
+    if kernel_id.len() != 64 || !kernel_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        kid_fail(&cuobjdump.display().to_string(), &format!("sasscmp printed {kernel_id:?}"));
+    }
+    let bytes: Vec<String> = (0..32).map(|i| format!("0x{}", &kernel_id[2 * i..2 * i + 2])).collect();
+    let kid_rs = out_dir.join("kernel_id.rs");
+    let tkid = ctx.tmp(&kid_rs);
+    fs::write(&tkid, format!("pub const KERNEL_ID: [u8; 32] = [{}];\n", bytes.join(", ")))
+        .unwrap_or_else(|e| panic!("write {}: {e}", tkid.display()));
+    fs::rename(&tkid, &kid_rs).unwrap_or_else(|e| panic!("rename {}: {e}", kid_rs.display()));
+
     // the archive is rewritten only when the set of (file, key) changed
     let archive = out_dir.join("libtenyak_kernels.a");
     let keys_file = out_dir.join("archive.keys");
@@ -605,7 +698,7 @@ fn main() {
 
     // visible with `cargo build -vv` and in target/*/build/tenyak-cuda/*/output
     println!(
-        "tenyak-cuda: {}/{} kernels from cache ({} compiled{}); lookup {:.2} s, {} jobs; cache {}; OUT_DIR {}",
+        "tenyak-cuda: {}/{} kernels from cache ({} compiled{}); lookup {:.2} s, {} jobs; cache {}; OUT_DIR {}; kernel_id {}",
         sources.len() - compiled.len(),
         sources.len(),
         compiled.len(),
@@ -624,7 +717,8 @@ fn main() {
         lookup_secs,
         jobs,
         ctx.cache.display(),
-        out_dir.display()
+        out_dir.display(),
+        kernel_id
     );
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());

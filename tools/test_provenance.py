@@ -191,9 +191,12 @@ class ProvenanceTest(unittest.TestCase):
             if p["git_sha"] is not None:
                 self.assertRegex(p["git_sha"], r"^[0-9a-f]{40}([0-9a-f]{24})?$")
             self.assertIn(p["dirty"], (True, False, None))
-            # #99 fills these; null means unknown, never that two builds match
-            for k in ("kernel_id", "numerics_epoch", "lt_table_hash"):
-                self.assertIsNone(p[k], f"{tool}: {k}")
+            # the build identity (#99): never null
+            self.assertRegex(p["kernel_id"], r"^[0-9a-f]{64}$", f"{tool}: kernel_id")
+            self.assertRegex(p["lt_table_hash"], r"^[0-9a-f]{64}$", f"{tool}: lt_table_hash")
+            self.assertIsInstance(p["numerics_epoch"], int, f"{tool}: numerics_epoch")
+            self.assertNotIsInstance(p["numerics_epoch"], bool, f"{tool}: numerics_epoch")
+            self.assertGreaterEqual(p["numerics_epoch"], 1, f"{tool}: numerics_epoch")
             self.assertRegex(p["model_fingerprint"], r"^[0-9a-f]{64}$")
             self.assertIsInstance(p["knobs"], dict)
             for k, v in p["knobs"].items():
@@ -213,6 +216,13 @@ class ProvenanceTest(unittest.TestCase):
             self.assertIsInstance(p["holder_mapped"], bool)
         # the positive control of the live secret run: a real knob is there, nothing else
         self.assertEqual(load("multibench.json")["provenance"]["knobs"], {SPEC_K: "0"})
+        # the cross-tool check: one build, one kernel id in all three captures.  (The live
+        # build's KERNEL_ID is compared in the test report, not here: a later kernel change
+        # would otherwise fail this committed test.)
+        ids = {load(t + ".json")["provenance"]["kernel_id"] for t in ("ctxbench", "multibench", "nllcheck")}
+        self.assertEqual(len(ids), 1, f"kernel_id differs across the captures: {sorted(ids)}")
+        hashes = {load(t + ".json")["provenance"]["lt_table_hash"] for t in ("ctxbench", "multibench", "nllcheck")}
+        self.assertEqual(len(hashes), 1, f"lt_table_hash differs across the captures: {sorted(hashes)}")
 
     def check_state(self, s, what):
         self.assert_keys(s, STATE, what)

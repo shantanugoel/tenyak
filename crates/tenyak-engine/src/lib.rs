@@ -23,6 +23,7 @@ pub mod imageproc_inkling2;
 pub mod kvpool;
 pub mod memguard;
 pub mod memplan;
+pub mod numerics_epoch;
 pub mod videoproc;
 pub mod jpeg;
 pub mod profile;
@@ -40,6 +41,7 @@ pub mod workspace;
 
 pub use forward::Engine;
 pub use knobs;
+pub use numerics_epoch::NUMERICS_EPOCH;
 pub use runner::{DraftVocabPolicy, GraphStats, Inkling2Runner, ModelRunner, Qwen4Runner, Runtime};
 pub use tenyak_cuda::kernels::KvDtype;
 pub use profile::{Profile, Stage};

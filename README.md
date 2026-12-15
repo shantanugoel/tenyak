@@ -57,7 +57,7 @@ how each number was taken.
   drafter in `models/dflash2` (found next to the model; or `--drafter-dir DIR`),
   plus `--slots 4 --max-len 524288 --prefix-store-dir ~/.cache/tenyak/prefix-store
   --prefix-store-gb 128`. The prefix store lives on NVMe, uses no RAM and survives
-  restarts. That leaves plenty of room: the FP8 checkpoint was verified up to
+  restarts of the same build. That leaves plenty of room: the FP8 checkpoint was verified up to
   4 × 704k with bf16 KV (9.7 GiB free at the minimum), or 4 × 1M with
   `--kv-cache-dtype fp8` (22.8 GiB free). The BF16 checkpoint fits 4 × 320k
   (11.1 GiB free), or 4 × 640k with `--kv-cache-dtype fp8` (9.2 GiB free).
@@ -76,8 +76,9 @@ how each number was taken.
 ## Run it
 
 You need a DGX Spark (or another GB10 box) with CUDA 13, Rust ≥ 1.88
-(`rustup`), and free disk for the checkpoint: about 120 GB for Qwen4 BF16, 60 GB
-for FP8, or 20 GB for Inkling-2-Mini.
+(`rustup`), `python3` (the build uses it with the toolkit's `cuobjdump` to
+stamp the kernel identity), and free disk for the checkpoint: about 120 GB for
+Qwen4 BF16, 60 GB for FP8, or 20 GB for Inkling-2-Mini.
 Prebuilt binaries are on the [releases](https://github.com/shantanugoel/tenyak/releases) page.
 
 ```bash
@@ -128,7 +129,8 @@ Any server started afterwards maps them instead of reading the disk.
 - **Memory:** prefix caching across turns, conversations and slots, with an
   optional RAM store (`--prefix-cache-gb`) and strict `O_DIRECT` NVMe disk
   spill tier (`--prefix-store-dir`, zero page-cache footprint, survives
-  restarts); shared KV budget (`--kv-cache-gb`) for many concurrent requests;
+  restarts of the same build); shared KV budget (`--kv-cache-gb`) for many
+  concurrent requests;
   fp8 / nvfp4 KV cache.
 - **Operations:** API key, CORS, bounded queue, request timeouts, graceful
   shutdown.
