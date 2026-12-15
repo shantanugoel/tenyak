@@ -620,9 +620,29 @@ fn poison_outs(outs: &[DeviceBuf]) {
     }
 }
 
-fn outs_untouched(outs: &[DeviceBuf]) -> bool {
+/// Every word of each output from `start` on is still poison: `start = MG_H` checks the guard
+/// words after a run that wrote the row, `start = 0` the whole buffer when nothing may have run.
+fn outs_untouched(outs: &[DeviceBuf], start: usize) -> bool {
     outs.iter()
-        .all(|o| down_u16(o, MG_H + MG_GUARD)[MG_H..].iter().all(|w| *w == POISON_OUT))
+        .all(|o| down_u16(o, MG_H + MG_GUARD)[start..].iter().all(|w| *w == POISON_OUT))
+}
+
+/// The host array the C entries read: seven device pointers per gate.
+fn flat_gates(gates: &[MsgGatePtrs]) -> Vec<*const c_void> {
+    gates
+        .iter()
+        .flat_map(|g| {
+            [
+                g.h as *const c_void,
+                g.m as *const c_void,
+                g.down_w,
+                g.forget_w,
+                g.gain_w,
+                g.norm_w,
+                g.out as *const c_void,
+            ]
+        })
+        .collect()
 }
 
 /// The fused chain's shared scratch, sized for `g` gates as the runner's workspace is and
@@ -739,7 +759,7 @@ fn run_fused(
         sums: tmp[g * MG_H..g * MG_H + MG_TILES * g].to_vec(),
         tickets: tmp[g * MG_H + MG_TILES * g..].to_vec(),
         outs: (0..g).map(|i| down_u16(&outs[i], MG_H)).collect(),
-        untouched: fs.untouched(g) && outs_untouched(outs),
+        untouched: fs.untouched(g) && outs_untouched(outs, MG_H),
     })
 }
 
@@ -1110,7 +1130,7 @@ fn check_graph(
         tally.report(&format!("{what}: tile values"), vals_d.0, vals_d.1);
         tally.report(&format!("{what}: tile sums"), sums_d.0, sums_d.1);
         tally.report(&format!("{what}: outputs"), outs_d.0, outs_d.1);
-        if !fs.untouched(3) || !outs.iter().all(|o| outs_untouched(o)) {
+        if !fs.untouched(3) || !outs.iter().all(|o| outs_untouched(o, MG_H)) {
             tally.failures += 1;
             eprintln!("inkattncheck: FAIL {what}: the graph wrote past its buffers");
         }
@@ -1174,7 +1194,7 @@ fn expect_decline(
         tmp_floats,
     );
     s.sync().unwrap();
-    let untouched = fs.untouched(0) && outs_untouched(outs);
+    let untouched = fs.untouched(0) && outs_untouched(outs, 0);
     if ok || rc != Err(-3) || !untouched {
         tally.failures += 1;
         eprintln!(
@@ -1187,8 +1207,9 @@ fn offset(p: *const c_void, bytes: usize) -> *const c_void {
     unsafe { (p as *const u8).add(bytes) as *const c_void }
 }
 
-/// Every decline of the fused chain's eligibility predicate, and the two sizes one unit above the
-/// minimum that must still be accepted.  Returns the number of declines checked.
+/// Every decline of the fused chain's eligibility predicate, the exact minimum `low` and `tmp`
+/// sizes that must still be accepted, and the modes outside 0..=2.  Returns the number of declines
+/// checked.
 fn check_declines(
     s: &Stream,
     seed: u64,
@@ -1290,11 +1311,39 @@ fn check_declines(
         )
     };
     s.sync().unwrap();
-    let untouched = fs.untouched(0) && outs_untouched(outs);
+    let untouched = fs.untouched(0) && outs_untouched(outs, 0);
     n += 1;
     if ok != 0 || rc != -3 || !untouched {
         tally.failures += 1;
         eprintln!("inkattncheck: FAIL decline null gate_ptrs: ok={ok} rc={rc} untouched={untouched}");
+    }
+
+    // a mode outside 0..=2 is refused before any launch, however eligible the group is
+    let flat = flat_gates(&base);
+    for mode in [-1, 3] {
+        let rc = unsafe {
+            inkling2::ty_inkling_msg_gate_decode(
+                mode,
+                flat.as_ptr(),
+                3,
+                1,
+                MG_H as c_int,
+                MG_RANK as c_int,
+                EPS,
+                low,
+                low_bytes,
+                tmp,
+                tmp_floats,
+                s.as_ptr(),
+            )
+        };
+        s.sync().unwrap();
+        let untouched = fs.untouched(0) && outs_untouched(outs, 0);
+        n += 1;
+        if rc != -3 || !untouched {
+            tally.failures += 1;
+            eprintln!("inkattncheck: FAIL decline mode={mode}: rc={rc} untouched={untouched}");
+        }
     }
 
     let mut g = base.clone();
@@ -1314,6 +1363,28 @@ fn check_declines(
         }
         expect!(what, &g, 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
     }
+    // h and m are floats: 2 bytes off is not 4-byte aligned
+    for (what, which) in [("h +2", 0usize), ("m +2", 1)] {
+        let mut g = base.clone();
+        if which == 0 {
+            g[0].h = unsafe { (g[0].h as *const u8).add(2) as *const f32 };
+        } else {
+            g[0].m = unsafe { (g[0].m as *const u8).add(2) as *const f32 };
+        }
+        expect!(what, &g, 1, MG_H, MG_RANK, EPS, low, low_bytes, tmp, tmp_floats);
+    }
+    expect!(
+        "tmp +2",
+        &base,
+        1,
+        MG_H,
+        MG_RANK,
+        EPS,
+        low,
+        low_bytes,
+        unsafe { (tmp as *mut u8).add(2) as *mut f32 },
+        tmp_floats,
+    );
     expect!(
         "low +2",
         &base,
@@ -1813,6 +1884,10 @@ fn main() {
             ok = false;
         }
     }
+    // the two controls above ran after `ok` was first computed and wrote into `tally` (the crafted
+    // case's 1152 assertion, and each control's own production run against the oracle): fold that
+    // back in, or a failure there would print FAIL and still exit 0
+    ok &= tally.failures == 0 && tally.differing == 0;
     if neg_down.0 > 0 && neg_down.1 > 0 {
         caught += 1;
     } else {
