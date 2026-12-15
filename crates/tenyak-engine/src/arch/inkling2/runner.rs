@@ -2520,7 +2520,8 @@ impl Inkling2Runner {
 
         let key = GraphKey {
             t,
-            lens: groups.iter().map(|g| g.len).collect(),
+            ngroups: 0,
+            gdn_chunked: false,
             nrows,
             rec: rt.recording,
             mrope: false,

@@ -59,11 +59,20 @@ pub struct Group {
 
 /// What a captured device pass depends on besides device memory: every kernel
 /// argument and launch shape is a function of these (token ids, positions,
-/// slots and logits rows are uploaded to fixed buffers before the launch).
+/// slots, row indices and group starts are uploaded to fixed device buffers
+/// before the launch). The audit of both `device_pass` bodies and their helpers
+/// found only the group count and Qwen4's recurrent-vs-chunked DeltaNet branch
+/// derived from the individual group lengths; per-group lengths themselves are
+/// device inputs.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct GraphKey {
     pub t: usize,
-    pub lens: Vec<usize>,
+    /// Number of sequence groups in the batch (Qwen4 `groups.len()`; Inkling2
+    /// does not pass groups to `device_pass` and keys 0).
+    pub ngroups: usize,
+    /// Whether any group needs Qwen4's chunked DeltaNet kernel (a segment longer
+    /// than [`crate::ROW_INVARIANT_MAX_T`]); always false on Inkling2.
+    pub gdn_chunked: bool,
     pub nrows: usize,
     /// Whether the pass records its stateful inputs (a speculative verify).
     pub rec: bool,
@@ -1028,7 +1037,8 @@ impl ModelRunner {
 
 #[cfg(test)]
 mod graph_stats_tests {
-    use super::GraphStats;
+    use super::{GraphKey, GraphStats};
+    use std::collections::HashSet;
 
     fn st(hits: u64, captures: u64, failures: u64, misses: u64, ungraphable: u64) -> GraphStats {
         GraphStats {
@@ -1041,6 +1051,51 @@ mod graph_stats_tests {
             evicted_entries: 0,
             invalidated_entries: 0,
         }
+    }
+
+    fn gkey(
+        t: usize,
+        ngroups: usize,
+        gdn_chunked: bool,
+        nrows: usize,
+        rec: bool,
+        mrope: bool,
+    ) -> GraphKey {
+        GraphKey { t, ngroups, gdn_chunked, nrows, rec, mrope }
+    }
+
+    #[test]
+    fn graph_key_keeps_only_the_audited_group_fields() {
+        let base = gkey(20, 4, false, 20, false, false);
+        // groups of 16,2,1,1 and 5,5,5,5 (or any redistribution) share one class
+        assert_eq!(base, gkey(20, 4, false, 20, false, false));
+        // changing the group count at a fixed total and row count is a different key
+        assert_ne!(base, gkey(20, 2, false, 20, false, false));
+        assert_ne!(gkey(16, 4, false, 16, false, false), gkey(16, 2, false, 16, false, false));
+        // 16 vs 17 rows in a group at fixed total: only the GDN branch bit moves
+        assert_ne!(base, gkey(20, 4, true, 20, false, false));
+        assert_eq!(gkey(32, 4, true, 32, false, false), gkey(32, 4, true, 32, false, false));
+        // every retained dimension participates in equality
+        for other in [
+            gkey(21, 4, false, 20, false, false),
+            gkey(20, 5, false, 20, false, false),
+            gkey(20, 4, true, 20, false, false),
+            gkey(20, 4, false, 19, false, false),
+            gkey(20, 4, false, 20, true, false),
+            gkey(20, 4, false, 20, false, true),
+        ] {
+            assert_ne!(base, other);
+        }
+        // equal keys collide in the cache map, unequal ones do not
+        let keys: HashSet<GraphKey> = [
+            base.clone(),
+            gkey(20, 4, false, 20, false, false),
+            gkey(20, 4, true, 20, false, false),
+            gkey(20, 2, false, 20, false, false),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys.len(), 3);
     }
 
     #[test]
