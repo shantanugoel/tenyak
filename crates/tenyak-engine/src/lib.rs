@@ -1,16 +1,14 @@
 //! tenyak-engine: forward pass, decode loop and scheduler across supported
 //! model architectures (Qwen4-35B-A3B, Inkling-2).
 
+pub mod arch;
 pub mod benchprompt;
 pub mod benchstate;
 pub mod coded;
-pub mod dflash;
 pub mod drafter;
-pub mod dspark;
 pub(crate) mod fingerprint;
 pub mod foldcache;
 pub mod forward;
-pub mod mtp;
 pub mod pick;
 pub mod prefix;
 pub mod prefixdisk;
@@ -19,7 +17,6 @@ pub mod provenance;
 pub mod golden;
 pub mod hc;
 pub mod imageproc;
-pub mod imageproc_inkling2;
 pub mod kvpool;
 pub mod memguard;
 pub mod memplan;
@@ -36,7 +33,6 @@ pub mod spec;
 pub mod state;
 pub(crate) mod util;
 pub mod vision;
-pub mod vision_inkling2;
 pub mod weights;
 pub mod workspace;
 
@@ -51,6 +47,9 @@ pub use row_window::ROW_INVARIANT_MAX_T;
 pub use scheduler::{Scheduler, StepReport};
 pub use vision::{Grid, VisionOutput, VisionTower};
 pub use weights::Weights;
+// The old paths of the modules that moved under `arch/` (#102).
+pub use arch::inkling2::{dspark, imageproc_inkling2, vision_inkling2};
+pub use arch::qwen4::{dflash, mtp};
 
 /// Whether the MTP head should be built and its weights promoted from the
 /// environment (`TENYAK_MTP` overrides; otherwise off when `TENYAK_DFLASH` is set).

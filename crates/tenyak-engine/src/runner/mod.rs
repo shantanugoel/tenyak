@@ -22,8 +22,8 @@ use crate::spec::DrafterCaps;
 use crate::state::KvBank;
 use crate::vision::Grid;
 
-pub mod inkling2;
-pub mod qwen4;
+pub use crate::arch::inkling2::runner as inkling2;
+pub use crate::arch::qwen4::runner as qwen4;
 pub use inkling2::Inkling2Runner;
 pub use qwen4::Qwen4Runner;
 
