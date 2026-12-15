@@ -27,10 +27,10 @@
 //! tokens equal the agents-only run, pass k equals pass 1, every agent
 //! contributes an interval to the overlap window (and the long prompt produced
 //! a token at all), and a pooled KV cache neither preempted nor refused a
-//! request.  An agent whose turn ends before the long prompt's first token is a
-//! `note:`, not a failure: a turn that ends at the model's EOS cannot be
-//! lengthened by `--decode`.  A steady-state failure exits 2
-//! (`benchstate::fail`).
+//! request.  An agent that hits `--decode` before the long prompt's first token
+//! is a hard exit 1 (`raise --decode`); only a turn that ends at the model's EOS
+//! before that token is a `note:`, because no `--decode` can lengthen it.  A
+//! steady-state failure exits 2 (`benchstate::fail`).
 //!
 //! `multibench --trace FILE` replays a scripted sequence of agent turns with
 //! wall-clock arrivals (informational: its pass-to-pass comparison is a note,

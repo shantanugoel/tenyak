@@ -89,9 +89,9 @@
 //!   pass 1).
 //! * `multibench --mixed` (#105): `mixed {agents, decode, long_len, long_after, long_decode,
 //!   repeat, budget, prefill_chunk, overlap, alone, whole, agents_ttft_ms, long_ttft_ms,
-//!   queue_max_ms, min_avail_gib, verdict}` — the first three of `overlap` / `alone` /
-//!   `whole` / `agents_ttft_ms` are `{n, p50_ms, p95_ms, p99_ms, mean_ms}` (null when the
-//!   window holds no interval), `long_ttft_ms` is the median over the timed passes,
+//!   queue_max_ms, min_avail_gib, verdict}` — all four of `overlap` / `alone` / `whole` /
+//!   `agents_ttft_ms` are `{n, p50_ms, p95_ms, p99_ms, mean_ms}` (null when the window holds
+//!   no interval), `long_ttft_ms` is the median over the timed passes,
 //!   `queue_max_ms` the largest queue time and `min_avail_gib` the 100 ms host minimum
 //!   across them; `verdict` is `"identical"` (a failed run never writes the file).
 //! * `multibench --trace` (#105): `trace {turns, agents, slots, repeat, budget,

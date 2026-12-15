@@ -20,7 +20,7 @@
 | prefill at 8k / 64k | 5,519 / 5,227 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 8k / 32k / 64k | 0.21 / 0.23 / 0.21 s | 0.30 / 0.34 / 0.30 s | 0.30 / 0.35 / 0.47 s |
 | same turn, cold | 1.7 / 6.5 / 13.3 s | 1.6 / 6.6 / 13.4 s | 3.6 / 14.0 / 29.6 s |
-| agents' p99 inter-token latency while a 64k prompt is prefilled beside them / that prompt's TTFT | 390 ms / 27.2 s | 526 ms / 36.5 s | 602 ms / 35.9 s |
+| agents' p99 inter-token latency while a 64k prompt is prefilled beside them / that prompt's TTFT | 389 ms / 27.2 s | 516 ms / 36.6 s | 614 ms / 36.4 s |
 
 Updated 2026-12-12 from the full gate run that re-recorded `bench/baseline.json`
 (`20261212-221803`, `96bff14`) and the #66 re-measure (`ctxbench --chunk 16384`, FP8 and BF16 8k/128k).
@@ -29,8 +29,8 @@ same `ctxbench --chunk 16384` method, #91), recorded by `tools/gate perf --merge
 `20261213-183939` on `ca7f4a9`.
 Not re-measured since #60/#66: Inkling 128k decode, Inkling's short-prompt 1- and 4-stream rows,
 and the TTFT rows.
-The mixed-load row is #105's, recorded by `tools/gate perf --merge-baseline` on this branch
-(`mixed_itl_p99_ms` and `mixed_ttft_long_ms`, 2 pooled timed passes); see
+The mixed-load row is #105's: `mixed_itl_p99_ms` and `mixed_ttft_long_ms` as
+`tools/gate perf --merge-baseline` recorded them on this branch (2 pooled timed passes); see
 [Mixed-load latency](#mixed-load-latency-105) for the method.
 
 The decode, prefill, boot and TTFT rows were measured at the earlier preset contexts (4 slots at FP8 512k,
@@ -269,7 +269,7 @@ overlap p99, whose spread is 5.05% (515.2–541.4 ms) and whose tolerance is
 therefore 10.5%. More passes would not help: the drift is between leases, and
 within one lease the same metric already pools to 2.13% at `m = 3`.
 
-First numbers (the 3-pass pool, median of the 4 runs; ms unless noted):
+The A/A series the tolerances come from (the 3-pass pool, median of the 4 runs; ms unless noted):
 
 | preset | overlap p50 | p95 | p99 | mean | alone p50 | alone p99 | long TTFT |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -307,13 +307,14 @@ overlap window still covers every interval they emit during the prefill.
 `--mixed` exits 1, with the verdict as the last printed line, when the agents'
 tokens differ from the agents-only run (including length), when pass k differs
 from pass 1 (`--repeat` ≥ 2), when an agent contributes no interval to the
-overlap window or the long prompt never produced a token (`raise --decode`), or
-when a pooled KV cache preempted or refused a request (identity is not defined
-then; give more `--kv-cache-gb`). An agent whose turn ends before the long
-prompt's first token is a `note:`, not a failure: a turn that ends at the
-model's EOS cannot be lengthened by `--decode` (Inkling's agent turns end at
-about 512 tokens, well inside a 64k prefill), and its intervals up to its last
-one still intersect the overlap window. A
+overlap window or the long prompt never produced a token (`raise --decode`),
+when an agent hits `--decode` before the long prompt's first token (a hard exit
+1: `raise --decode`), or when a pooled KV cache preempted or refused a request
+(identity is not defined then; give more `--kv-cache-gb`). Only a turn that
+ends at the model's EOS before that first token is a `note:`, not a failure: no
+`--decode` can lengthen it (Inkling's agent turns end at about 512 tokens, well
+inside a 64k prefill), and its intervals up to its last one still intersect the
+overlap window. A
 steady-state failure exits 2, as in every other bench. `--trace` replays a
 scripted sequence of agent turns with **wall-clock** arrivals, so its
 pass-to-pass comparison is a note, never a failure: identity is mixed mode's
