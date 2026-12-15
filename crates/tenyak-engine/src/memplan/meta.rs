@@ -113,8 +113,10 @@ pub fn collect_inputs(
     let (arch, qwen, inkling) = match &model_cfg.arch {
         ArchConfig::Qwen4Moe(tc) => {
             let cfg = (**tc).clone();
-            let has_mtp = cfg.mtp_num_hidden_layers.unwrap_or(0) > 0
-                && store.index.contains_key("mtp.fc_embedding.weight");
+            // Match `Weights::resolve`: the runtime builds the MTP head whenever
+            // the checkpoint carries `mtp.fc_embedding.weight`, even when a tiny
+            // test config has no `mtp_num_hidden_layers` count.
+            let has_mtp = store.index.contains_key("mtp.fc_embedding.weight");
             let mut gdn_layers = Vec::new();
             for l in 0..cfg.num_hidden_layers {
                 if !cfg.is_full_attention(l) {

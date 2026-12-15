@@ -5,10 +5,11 @@ use std::path::Path;
 
 use tenyak_cuda::bufspec::BufRow;
 use tenyak_cuda::kernels::KvDtype;
-use tenyak_model::{ArchConfig, ModelConfig, VisionArchConfig};
+use tenyak_model::{ArchConfig, ModelConfig, StoreOptions, StorePolicy, VisionArchConfig};
 
 use crate::memguard::{MarginPolicy, LATE_MARGIN};
 use crate::memplan::layout::LayoutFacts;
+use crate::memplan::meta::{collect_inputs, PlanRequest};
 use crate::memplan::model::{
     CodedInfo, DflashInfo, DsparkDerivedInfo, DrafterInfo, GranularitySource, InklingInfo, MemoryPlan,
     MemorySnapshot, PlanError, PlanInputs, PlanArch, PrefixInfo, QwenInfo, VisionInfo, WeightInfo,
@@ -1390,4 +1391,70 @@ fn startup_summary_is_compact_and_has_no_duplicate_lines() {
     let stat = format_phase_headroom_static(&p);
     assert!(stat.contains("planned_headroom_total="), "{stat}");
     assert!(!stat.contains("planned_headroom_live="), "{stat}");
+}
+
+#[test]
+fn tiny_mtp_pooled_kv_warmer_claim_matches_state_pool_with_head_share() {
+    use crate::state::StatePlan;
+    use crate::workspace::WorkspaceSizes;
+    // The tiny MTP config carries mtp.* tensors but no mtp_num_hidden_layers
+    // count; Weights::resolve still builds the head, so the plan must count
+    // the MTP head's page-rounded KV share in a pooled cache just as the runner.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/tiny-model-mtp");
+    let cfg = ModelConfig::from_dir(&dir).expect("tiny mtp config");
+    let tc = match &cfg.arch {
+        ArchConfig::Qwen4Moe(t) => (**t).clone(),
+        _ => panic!("qwen config"),
+    };
+    let policy = StorePolicy::from_config(&cfg, true);
+    let store = std::sync::Arc::new(
+        tenyak_model::ModelStore::open_index_with_policy(&dir, policy, StoreOptions { include_mtp: true })
+            .expect("tiny mtp store"),
+    );
+    let req = PlanRequest {
+        slots: 4,
+        max_len: 1024,
+        max_tokens: 512,
+        logits_rows: 16,
+        kv_dtype: KvDtype::Bf16,
+        kv_pool: Some(2 * GIB),
+        granularity: PLAN_VMM_GRANULARITY as u64,
+        granularity_source: GranularitySource::Assumed,
+        drafter: Some(crate::drafter::Kind::Mtp),
+        include_mtp: true,
+        vision_patches: None,
+        ..PlanRequest::default()
+    };
+    let inputs = collect_inputs(&cfg, &store, &req).expect("plan inputs");
+    let qinfo = inputs.qwen.as_ref().expect("qwen info");
+    assert!(qinfo.has_mtp, "tiny mtp checkpoint must be detected from mtp.* tensors");
+    let state_plan = StatePlan::with_granularity(
+        &tc,
+        req.slots,
+        req.max_len,
+        true,
+        req.kv_dtype,
+        PLAN_VMM_GRANULARITY,
+    )
+    .expect("state plan");
+    let n_full = (0..tc.num_hidden_layers).filter(|&l| tc.is_full_attention(l)).count() as u64;
+    let fresh = state_plan.kv_fresh(state_plan.max_len) as u64;
+    let without_head = req.slots as u64 * fresh;
+    let with_head = req.slots as u64 * (fresh + fresh / n_full);
+    assert_eq!(crate::memplan::kv_counted_for(&state_plan, false, 2 * GIB).unwrap(), without_head);
+    assert_eq!(crate::memplan::kv_counted_for(&state_plan, true, 2 * GIB).unwrap(), with_head);
+    assert!(with_head > without_head, "MTP head KV share must be nonzero");
+
+    let plan = MemoryPlan::build(
+        &inputs,
+        &MemorySnapshot { total: Some(TOTAL_DEFAULT), available: None, ..MemorySnapshot::default() },
+        &MarginPolicy::DEFAULT,
+    )
+    .expect("plan");
+    assert_eq!(plan.layout.kv_counted, with_head);
+    let ws_device = WorkspaceSizes::new(&tc, req.max_tokens, req.logits_rows).owned_total().unwrap() as u64;
+    assert_eq!(
+        plan.layout.warm_claim_without_slab,
+        state_plan.device_bytes() as u64 + with_head + ws_device + (8u64 << 30)
+    );
 }

@@ -386,9 +386,6 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         .map_err(PlanError::Invalid)?;
     let layout_max_len = state_plan.max_len;
     let mtp = inputs.mtp_built() && qinfo.has_mtp;
-    if mtp && cfg.mtp_num_hidden_layers.unwrap_or(0) == 0 {
-        return Err(PlanError::Invalid("MTP requested on a checkpoint without a head".into()));
-    }
     let dflash = inputs.dflash();
     let speculative = mtp || dflash.is_some();
     let mut ledger = Ledger::new();
