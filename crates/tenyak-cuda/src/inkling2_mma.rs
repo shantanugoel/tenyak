@@ -8,7 +8,7 @@ use std::os::raw::{c_int, c_void};
 use crate::{CudaResult, Stream};
 
 extern "C" {
-    fn ty_inkling_quant_nvfp4(
+    fn ty_nvfp4_quant(
         x: *const c_void,
         x_q: *mut c_void,
         x_s: *mut c_void,
@@ -18,7 +18,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_quant_mxfp8(
+    fn ty_mxfp8_quant(
         x: *const c_void,
         x_q: *mut c_void,
         x_s: *mut c_void,
@@ -27,7 +27,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_swiglu_quant_nvfp4(
+    fn ty_nvfp4_swiglu_quant(
         w13_out: *const c_void,
         mid_q: *mut c_void,
         mid_s: *mut c_void,
@@ -40,7 +40,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_swiglu_quant_mxfp8(
+    fn ty_mxfp8_swiglu_quant(
         w13_out: *const c_void,
         mid_q: *mut c_void,
         mid_s: *mut c_void,
@@ -52,7 +52,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_swiglu_interleaved_bf16(
+    fn ty_bf16_swiglu_interleaved(
         w13_out: *const c_void,
         out: *mut c_void,
         r: c_int,
@@ -62,7 +62,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_moed_w13_nvfp4(
+    fn ty_nvfp4_moed_w13(
         x_q: *const c_void,
         x_s: *const c_void,
         x_amax: *const f32,
@@ -82,7 +82,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_moed_w2_nvfp4(
+    fn ty_nvfp4_moed_w2(
         mid_q: *const c_void,
         mid_s: *const c_void,
         mid_amax: *const f32,
@@ -101,7 +101,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_moed_w13_mxfp8(
+    fn ty_mxfp8_moed_w13(
         x_q: *const c_void,
         x_s: *const c_void,
         w_q: *const c_void,
@@ -118,7 +118,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_moed_w2_mxfp8(
+    fn ty_mxfp8_moed_w2(
         mid_q: *const c_void,
         mid_s: *const c_void,
         w_q: *const c_void,
@@ -155,7 +155,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_moe_gemm_nvfp4(
+    fn ty_nvfp4_moe_gemm(
         x_q: *const c_void,
         x_s: *const c_void,
         x_amax: *const f32,
@@ -175,7 +175,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
-    fn ty_inkling_moe_gemm_mxfp8(
+    fn ty_mxfp8_moe_gemm(
         x_q: *const c_void,
         x_s: *const c_void,
         w_q: *const c_void,
@@ -238,7 +238,7 @@ pub unsafe fn quant_nvfp4(
     r: usize,
     k: usize,
 ) -> CudaResult<()> {
-    check(ty_inkling_quant_nvfp4(
+    check(ty_nvfp4_quant(
         x,
         x_q,
         x_s,
@@ -262,7 +262,7 @@ pub unsafe fn quant_mxfp8(
     r: usize,
     k: usize,
 ) -> CudaResult<()> {
-    check(ty_inkling_quant_mxfp8(
+    check(ty_mxfp8_quant(
         x,
         x_q,
         x_s,
@@ -289,7 +289,7 @@ pub unsafe fn swiglu_quant_nvfp4(
     up_cap: f32,
     in_is_f32: bool,
 ) -> CudaResult<()> {
-    check(ty_inkling_swiglu_quant_nvfp4(
+    check(ty_nvfp4_swiglu_quant(
         w13_out,
         mid_q,
         mid_s,
@@ -319,7 +319,7 @@ pub unsafe fn swiglu_quant_mxfp8(
     up_cap: f32,
     in_is_f32: bool,
 ) -> CudaResult<()> {
-    check(ty_inkling_swiglu_quant_mxfp8(
+    check(ty_mxfp8_swiglu_quant(
         w13_out,
         mid_q,
         mid_s,
@@ -345,7 +345,7 @@ pub unsafe fn swiglu_interleaved_bf16(
     gate_cap: f32,
     up_cap: f32,
 ) -> CudaResult<()> {
-    check(ty_inkling_swiglu_interleaved_bf16(
+    check(ty_bf16_swiglu_interleaved(
         w13_out,
         out,
         r as c_int,
@@ -379,7 +379,7 @@ pub unsafe fn moed_w13_nvfp4(
     gate_cap: f32,
     up_cap: f32,
 ) -> CudaResult<()> {
-    check(ty_inkling_moed_w13_nvfp4(
+    check(ty_nvfp4_moed_w13(
         x_q,
         x_s,
         x_amax,
@@ -422,7 +422,7 @@ pub unsafe fn moed_w2_nvfp4(
     h: usize,
     i: usize,
 ) -> CudaResult<()> {
-    check(ty_inkling_moed_w2_nvfp4(
+    check(ty_nvfp4_moed_w2(
         mid_q,
         mid_s,
         mid_amax,
@@ -462,7 +462,7 @@ pub unsafe fn moed_w13_mxfp8(
     gate_cap: f32,
     up_cap: f32,
 ) -> CudaResult<()> {
-    check(ty_inkling_moed_w13_mxfp8(
+    check(ty_mxfp8_moed_w13(
         x_q,
         x_s,
         w_q,
@@ -499,7 +499,7 @@ pub unsafe fn moed_w2_mxfp8(
     h: usize,
     i: usize,
 ) -> CudaResult<()> {
-    check(ty_inkling_moed_w2_mxfp8(
+    check(ty_mxfp8_moed_w2(
         mid_q,
         mid_s,
         w_q,
@@ -590,7 +590,7 @@ pub unsafe fn moe_gemm_nvfp4(
     max_tiles: usize,
     bm: usize,
 ) -> CudaResult<()> {
-    check(ty_inkling_moe_gemm_nvfp4(
+    check(ty_nvfp4_moe_gemm(
         x_q,
         x_s,
         x_amax,
@@ -632,7 +632,7 @@ pub unsafe fn moe_gemm_mxfp8(
     max_tiles: usize,
     bm: usize,
 ) -> CudaResult<()> {
-    check(ty_inkling_moe_gemm_mxfp8(
+    check(ty_mxfp8_moe_gemm(
         x_q,
         x_s,
         w_q,

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use tenyak_cuda::bufspec::BufRow;
 use tenyak_cuda::{memcpy_async, DeviceBuf, Stream, MEMCPY_DEVICE_TO_DEVICE, MEMCPY_DEVICE_TO_HOST};
-use tenyak_model::{Dtype, ModelStore, TextConfig, FP8_BLOCK};
+use tenyak_model::{Dtype, ModelStore, QuantFormat, TensorId, TextConfig, WeightMatrix, FP8_BLOCK};
 
 /// One device buffer of at least `min_bytes` holding the tensors `ids`
 /// back to back (a fused `[q; k; v]` or `[gate; up]` weight), copied on the
@@ -115,26 +115,51 @@ pub struct QsaWeights {
     pub index_k_norm: usize,
 }
 
-/// The routed experts' weight format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExpertFormat {
-    /// bf16 weights
-    Bf16,
-    /// E4M3 weights with fp32 `weight_scale_inv` per 128x128 block:
-    /// `gate_up_scale` `[E, 2*ceil(I/128), ceil(H/128)]` (gate blocks, then up
-    /// blocks), `down_scale` `[E, ceil(H/128), ceil(I/128)]`.
-    Fp8Block { gate_up_scale: usize, down_scale: usize },
+/// Validate the expert projection pair: matched BF16 gives no scales, a
+/// matched FP8-block pair gives its `(gate_up_scale, down_scale)` ids in that
+/// order, and every other pair is refused.
+pub(crate) fn expert_scale_pair(
+    gate_up: WeightMatrix,
+    down: WeightMatrix,
+) -> Result<Option<(TensorId, TensorId)>, String> {
+    match (gate_up.format, down.format) {
+        (QuantFormat::Bf16, QuantFormat::Bf16) => Ok(None),
+        (
+            QuantFormat::Fp8Block128 { scale: gate_up_scale },
+            QuantFormat::Fp8Block128 { scale: down_scale },
+        ) => Ok(Some((gate_up_scale, down_scale))),
+        (g, d) => Err(format!(
+            "expert weights must be a matched pair (bf16 or FP8-block): gate_up_proj {g:?}, down_proj {d:?}"
+        )),
+    }
+}
+
+/// The single binary weight-format tag per validated pair: 0 bf16, 1 FP8-block.
+pub(crate) fn expert_format_bit(gate_up: WeightMatrix, down: WeightMatrix) -> u64 {
+    expert_scale_pair(gate_up, down)
+        .expect("validated by Resolver::moe")
+        .is_some() as u64
+}
+
+/// Hash a drafter's MoE format the way the Qwen4 fingerprint does: presence
+/// marker, then the pair's format tag (0/1).
+pub(crate) fn hash_drafter_format(h: &mut crate::util::Sha256, moe: Option<&MoeWeights>) {
+    match moe {
+        Some(m) => {
+            h.update_u64(1);
+            h.update_u64(expert_format_bit(m.gate_up_proj, m.down_proj));
+        }
+        None => h.update_u64(0),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct MoeWeights {
     pub router: usize,
-    /// Stacked `[E, 2*I, H]`.  A per-expert checkpoint is presented stacked
-    /// by the store (`tenyak_model::layout`).
-    pub gate_up_proj: usize,
-    /// Stacked `[E, H, I]`
-    pub down_proj: usize,
-    pub format: ExpertFormat,
+    /// Stacked `[E, 2*I, H]` (`WeightMatrix::bf16` or `Fp8Block128`).
+    pub gate_up_proj: WeightMatrix,
+    /// Stacked `[E, H, I]`.
+    pub down_proj: WeightMatrix,
     pub shared_gate_proj: usize,
     pub shared_up_proj: usize,
     pub shared_down_proj: usize,
@@ -239,17 +264,22 @@ impl<'a> Resolver<'a> {
         let si = cfg.shared_expert_intermediate_size;
         let gu = format!("{m}experts.gate_up_proj");
         let dn = format!("{m}experts.down_proj");
-        let (gate_up_proj, down_proj, format) = match self.store.require(&gu)?.dtype {
-            Dtype::BF16 => (self.shaped(&gu, &[e, 2 * i, h])?, self.shaped(&dn, &[e, h, i])?, ExpertFormat::Bf16),
+        let (gate_up_proj, down_proj) = match self.store.require(&gu)?.dtype {
+            Dtype::BF16 => (
+                WeightMatrix::bf16(self.shaped(&gu, &[e, 2 * i, h])?),
+                WeightMatrix::bf16(self.shaped(&dn, &[e, h, i])?),
+            ),
             Dtype::F8E4M3 => {
                 let (bi, bh) = (i.div_ceil(FP8_BLOCK), h.div_ceil(FP8_BLOCK));
+                let gate_up = self.typed(&gu, &[e, 2 * i, h], Dtype::F8E4M3)?;
+                let down = self.typed(&dn, &[e, h, i], Dtype::F8E4M3)?;
+                let gate_up_scale =
+                    self.typed(&format!("{gu}_scale_inv"), &[e, 2 * bi, bh], Dtype::F32)?;
+                let down_scale =
+                    self.typed(&format!("{dn}_scale_inv"), &[e, bh, bi], Dtype::F32)?;
                 (
-                    self.typed(&gu, &[e, 2 * i, h], Dtype::F8E4M3)?,
-                    self.typed(&dn, &[e, h, i], Dtype::F8E4M3)?,
-                    ExpertFormat::Fp8Block {
-                        gate_up_scale: self.typed(&format!("{gu}_scale_inv"), &[e, 2 * bi, bh], Dtype::F32)?,
-                        down_scale: self.typed(&format!("{dn}_scale_inv"), &[e, bh, bi], Dtype::F32)?,
-                    },
+                    WeightMatrix::new(gate_up, QuantFormat::Fp8Block128 { scale: gate_up_scale }),
+                    WeightMatrix::new(down, QuantFormat::Fp8Block128 { scale: down_scale }),
                 )
             }
             d => return Err(format!("{gu}: expert weights in {d:?} are not supported")),
@@ -258,7 +288,6 @@ impl<'a> Resolver<'a> {
             router: self.shaped(&format!("{m}gate.weight"), &[e, h])?,
             gate_up_proj,
             down_proj,
-            format,
             shared_gate_proj: self.shaped(&format!("{m}shared_expert.gate_proj.weight"), &[si, h])?,
             shared_up_proj: self.shaped(&format!("{m}shared_expert.up_proj.weight"), &[si, h])?,
             shared_down_proj: self.shaped(&format!("{m}shared_expert.down_proj.weight"), &[h, si])?,
@@ -441,5 +470,77 @@ impl Weights {
             layers,
             mtp,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn moe(gate_up: WeightMatrix, down: WeightMatrix) -> MoeWeights {
+        MoeWeights {
+            router: 1,
+            gate_up_proj: gate_up,
+            down_proj: down,
+            shared_gate_proj: 2,
+            shared_up_proj: 3,
+            shared_down_proj: 4,
+            shared_gate: 5,
+        }
+    }
+
+    fn fp8(data: TensorId, scale: TensorId) -> WeightMatrix {
+        WeightMatrix::new(data, QuantFormat::Fp8Block128 { scale })
+    }
+
+    #[test]
+    fn expert_pair_accepts_matched_bf16_and_fp8_and_rejects_every_other_pair() {
+        let bf16 = WeightMatrix::bf16(10);
+        assert_eq!(expert_scale_pair(bf16, WeightMatrix::bf16(11)), Ok(None));
+
+        // matched FP8 with distinct scale ids keeps the gate_up/down order
+        let up = fp8(20, 21);
+        let down = fp8(22, 23);
+        assert_eq!(expert_scale_pair(up, down), Ok(Some((21, 23))));
+        assert_eq!(expert_scale_pair(down, up), Ok(Some((23, 21))));
+        assert_eq!(expert_scale_pair(fp8(20, 21), fp8(22, 21)), Ok(Some((21, 21))));
+
+        // mixed and swapped pairs are refused
+        for (a, b) in [(bf16, up), (up, bf16), (up, WeightMatrix::f32(22)), (WeightMatrix::f32(20), down)] {
+            let e = expert_scale_pair(a, b).unwrap_err();
+            assert!(e.contains("matched pair"), "{e}");
+        }
+        // unsupported formats are refused even when both sides agree
+        for (a, b) in [
+            (WeightMatrix::f32(20), WeightMatrix::f32(22)),
+            (
+                WeightMatrix::new(20, QuantFormat::Mxfp8 { scale: 21 }),
+                WeightMatrix::new(22, QuantFormat::Mxfp8 { scale: 23 }),
+            ),
+            (
+                WeightMatrix::new(20, QuantFormat::Nvfp4 { scale: 21, amax: 24, denom: 25 }),
+                WeightMatrix::new(22, QuantFormat::Nvfp4 { scale: 23, amax: 26, denom: 27 }),
+            ),
+        ] {
+            assert!(expert_scale_pair(a, b).is_err());
+        }
+    }
+
+    #[test]
+    fn binary_format_tags_pin_bf16_fp8_and_synthetic_fp8_mtp() {
+        let bf16 = moe(WeightMatrix::bf16(10), WeightMatrix::bf16(11));
+        let fp8 = moe(fp8(20, 21), fp8(22, 23));
+        // trunk per-layer tag: 0 bf16, 1 FP8-block
+        assert_eq!(expert_format_bit(bf16.gate_up_proj, bf16.down_proj), 0);
+        assert_eq!(expert_format_bit(fp8.gate_up_proj, fp8.down_proj), 1);
+        // the exact bytes a drafter hashes: absence, bf16 MTP, synthetic FP8 MTP
+        let hex = |moe: Option<&MoeWeights>| {
+            let mut h = crate::util::Sha256::new();
+            hash_drafter_format(&mut h, moe);
+            h.finish().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        assert_eq!(hex(None), "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc");
+        assert_eq!(hex(Some(&bf16)), "4cbbd8ca5215b8d161aec181a74b694f4e24b001d5b081dc0030ed797a8973e0");
+        assert_eq!(hex(Some(&fp8)), "814dd7b9784d57c15b9c2972e9b4fd6cf7e164f8162a934bdb2452a413dab1f7");
     }
 }

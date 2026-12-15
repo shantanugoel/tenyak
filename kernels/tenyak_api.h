@@ -276,44 +276,86 @@ int ty_inkling_sconv_rollback_batched(const void *descs, int n_convs, int slot,
                                       int state_len, void *stream);
 
 /* ---- tenyak_inkling2_mma.cu ---- */
-int ty_inkling_quant_nvfp4(const void *x, void *x_q, void *x_s, float *x_amax, int R, int K,
-                           void *stream);
-int ty_inkling_quant_mxfp8(const void *x, void *x_q, void *x_s, int R, int K, void *stream);
-int ty_inkling_swiglu_quant_nvfp4(const void *w13_out, void *mid_q, void *mid_s, float *mid_amax,
-                                  int R, int I, float gate_cap, float up_cap, int in_is_f32,
-                                  void *stream);
-int ty_inkling_swiglu_quant_mxfp8(const void *w13_out, void *mid_q, void *mid_s, int R, int I,
-                                  float gate_cap, float up_cap, int in_is_f32, void *stream);
-int ty_inkling_swiglu_interleaved_bf16(const void *w13_out, void *out, int R, int I,
-                                       float gate_cap, float up_cap, void *stream);
-int ty_inkling_moed_w13_nvfp4(const void *x_q, const void *x_s, const float *x_amax,
-                              const void *w_q, const void *w_s, const float *w_amax,
-                              const float *w_denom, const int *router_idx, void *out, int T, int E,
-                              int top_k, int H, int I, float gate_cap, float up_cap, void *stream);
-int ty_inkling_moed_w2_nvfp4(const void *mid_q, const void *mid_s, const float *mid_amax,
-                             const void *w_q, const void *w_s, const float *w_amax,
-                             const float *w_denom, const int *router_idx, const float *router_w,
-                             void *out, int T, int E, int top_k, int H, int I, void *stream);
-int ty_inkling_moed_w13_mxfp8(const void *x_q, const void *x_s, const void *w_q, const void *w_s,
-                              const int *router_idx, void *out, int T, int E, int top_k, int H,
-                              int I, float gate_cap, float up_cap, void *stream);
-int ty_inkling_moed_w2_mxfp8(const void *mid_q, const void *mid_s, const void *w_q,
-                             const void *w_s, const int *router_idx, const float *router_w,
-                             void *out, int T, int E, int top_k, int H, int I, void *stream);
+/* The format-named entry points below forward to these old exports, which stay
+   in the archive for the C++ checks; Rust calls only the format-named names. */
+TY_CUDA_ONLY int ty_inkling_quant_nvfp4(const void *x, void *x_q, void *x_s, float *x_amax,
+                                        int R, int K, void *stream);
+TY_CUDA_ONLY int ty_inkling_quant_mxfp8(const void *x, void *x_q, void *x_s, int R, int K,
+                                        void *stream);
+TY_CUDA_ONLY int ty_inkling_swiglu_quant_nvfp4(const void *w13_out, void *mid_q, void *mid_s,
+                                               float *mid_amax, int R, int I, float gate_cap,
+                                               float up_cap, int in_is_f32, void *stream);
+TY_CUDA_ONLY int ty_inkling_swiglu_quant_mxfp8(const void *w13_out, void *mid_q, void *mid_s,
+                                               int R, int I, float gate_cap, float up_cap,
+                                               int in_is_f32, void *stream);
+TY_CUDA_ONLY int ty_inkling_swiglu_interleaved_bf16(const void *w13_out, void *out, int R, int I,
+                                                    float gate_cap, float up_cap, void *stream);
+TY_CUDA_ONLY int ty_inkling_moed_w13_nvfp4(const void *x_q, const void *x_s, const float *x_amax,
+                                           const void *w_q, const void *w_s, const float *w_amax,
+                                           const float *w_denom, const int *router_idx, void *out,
+                                           int T, int E, int top_k, int H, int I, float gate_cap,
+                                           float up_cap, void *stream);
+TY_CUDA_ONLY int ty_inkling_moed_w2_nvfp4(const void *mid_q, const void *mid_s,
+                                          const float *mid_amax, const void *w_q, const void *w_s,
+                                          const float *w_amax, const float *w_denom,
+                                          const int *router_idx, const float *router_w, void *out,
+                                          int T, int E, int top_k, int H, int I, void *stream);
+TY_CUDA_ONLY int ty_inkling_moed_w13_mxfp8(const void *x_q, const void *x_s, const void *w_q,
+                                           const void *w_s, const int *router_idx, void *out,
+                                           int T, int E, int top_k, int H, int I, float gate_cap,
+                                           float up_cap, void *stream);
+TY_CUDA_ONLY int ty_inkling_moed_w2_mxfp8(const void *mid_q, const void *mid_s, const void *w_q,
+                                          const void *w_s, const int *router_idx,
+                                          const float *router_w, void *out, int T, int E, int top_k,
+                                          int H, int I, void *stream);
+TY_CUDA_ONLY int ty_inkling_moe_gemm_nvfp4(const void *x_q, const void *x_s,
+                                           const float *x_amax, const void *w_q, const void *w_s,
+                                           const float *w_amax, const float *w_denom,
+                                           const int *tile_expert, const int *tile_start,
+                                           const int *tile_count, const int *pair_token, void *out,
+                                           int N, int K, int max_tiles, int BM, void *stream);
+TY_CUDA_ONLY int ty_inkling_moe_gemm_mxfp8(const void *x_q, const void *x_s, const void *w_q,
+                                           const void *w_s, const int *tile_expert,
+                                           const int *tile_start, const int *tile_count,
+                                           const int *pair_token, void *out, int N, int K,
+                                           int max_tiles, int BM, void *stream);
+int ty_nvfp4_quant(const void *x, void *x_q, void *x_s, float *x_amax, int R, int K,
+                   void *stream);
+int ty_mxfp8_quant(const void *x, void *x_q, void *x_s, int R, int K, void *stream);
+int ty_nvfp4_swiglu_quant(const void *w13_out, void *mid_q, void *mid_s, float *mid_amax, int R,
+                          int I, float gate_cap, float up_cap, int in_is_f32, void *stream);
+int ty_mxfp8_swiglu_quant(const void *w13_out, void *mid_q, void *mid_s, int R, int I,
+                          float gate_cap, float up_cap, int in_is_f32, void *stream);
+int ty_bf16_swiglu_interleaved(const void *w13_out, void *out, int R, int I, float gate_cap,
+                               float up_cap, void *stream);
+int ty_nvfp4_moed_w13(const void *x_q, const void *x_s, const float *x_amax, const void *w_q,
+                      const void *w_s, const float *w_amax, const float *w_denom,
+                      const int *router_idx, void *out, int T, int E, int top_k, int H, int I,
+                      float gate_cap, float up_cap, void *stream);
+int ty_nvfp4_moed_w2(const void *mid_q, const void *mid_s, const float *mid_amax,
+                     const void *w_q, const void *w_s, const float *w_amax, const float *w_denom,
+                     const int *router_idx, const float *router_w, void *out, int T, int E,
+                     int top_k, int H, int I, void *stream);
+int ty_mxfp8_moed_w13(const void *x_q, const void *x_s, const void *w_q, const void *w_s,
+                      const int *router_idx, void *out, int T, int E, int top_k, int H, int I,
+                      float gate_cap, float up_cap, void *stream);
+int ty_mxfp8_moed_w2(const void *mid_q, const void *mid_s, const void *w_q, const void *w_s,
+                     const int *router_idx, const float *router_w, void *out, int T, int E,
+                     int top_k, int H, int I, void *stream);
+int ty_nvfp4_moe_gemm(const void *x_q, const void *x_s, const float *x_amax, const void *w_q,
+                      const void *w_s, const float *w_amax, const float *w_denom,
+                      const int *tile_expert, const int *tile_start, const int *tile_count,
+                      const int *pair_token, void *out, int N, int K, int max_tiles, int BM,
+                      void *stream);
+int ty_mxfp8_moe_gemm(const void *x_q, const void *x_s, const void *w_q, const void *w_s,
+                      const int *tile_expert, const int *tile_start, const int *tile_count,
+                      const int *pair_token, void *out, int N, int K, int max_tiles, int BM,
+                      void *stream);
 int ty_inkling_moe_tile_bm(int T);
 size_t ty_inkling_moe_max_tiles(int T, int E, int top_k, int BM);
 int ty_inkling_moe_sort(const int *router_idx, int *dst2src, int *src2dst, int *pair_token,
                         int *expert_count, int *expert_offset, int *tile_expert, int *tile_start,
                         int *tile_count, int T, int E, int top_k, int BM, void *stream);
-int ty_inkling_moe_gemm_nvfp4(const void *x_q, const void *x_s, const float *x_amax,
-                              const void *w_q, const void *w_s, const float *w_amax,
-                              const float *w_denom, const int *tile_expert, const int *tile_start,
-                              const int *tile_count, const int *pair_token, void *out, int N,
-                              int K, int max_tiles, int BM, void *stream);
-int ty_inkling_moe_gemm_mxfp8(const void *x_q, const void *x_s, const void *w_q, const void *w_s,
-                              const int *tile_expert, const int *tile_start, const int *tile_count,
-                              const int *pair_token, void *out, int N, int K, int max_tiles,
-                              int BM, void *stream);
 int ty_inkling_moe_scatter_reduce(const void *y_sorted, const int *dst2src, const float *router_w,
                                   void *out, float *acc_f32, int T, int top_k, int H, void *stream);
 int ty_inkling_moe_combine_sorted(const void *y_sorted, const int *src2dst, const float *router_w,

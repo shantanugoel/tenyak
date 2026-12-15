@@ -50,7 +50,7 @@ pub use crate::runner::{
 };
 use crate::state::QsaState;
 use crate::vision::{splice_image_embeddings_device, VisionTower};
-use crate::weights::{ExpertFormat, GdnWeights, MoeWeights, QsaWeights};
+use crate::weights::{expert_scale_pair, GdnWeights, MoeWeights, QsaWeights};
 use crate::workspace::Workspace;
 
 /// Longest DeltaNet segment that still takes the recurrent kernel.
@@ -2254,15 +2254,17 @@ impl Qwen4Runner {
         let si = cfg.shared_expert_intermediate_size;
 
         let wr = rt.store.device_ptr(moe.router)?;
-        let wgu = rt.store.base_ptr(moe.gate_up_proj)?;
-        let wd = rt.store.base_ptr(moe.down_proj)?;
+        let wgu = rt.store.base_ptr(moe.gate_up_proj.data_id())?;
+        let wd = rt.store.base_ptr(moe.down_proj.data_id())?;
         let wsg = rt.store.device_ptr(moe.shared_gate_proj)?;
         let wsu = rt.store.device_ptr(moe.shared_up_proj)?;
         let wsd = rt.store.device_ptr(moe.shared_down_proj)?;
         let wgate = rt.store.device_ptr(moe.shared_gate)?;
-        let fp8 = match moe.format {
-            ExpertFormat::Bf16 => None,
-            ExpertFormat::Fp8Block { gate_up_scale, down_scale } => Some(kernels::Fp8Scales {
+        let fp8 = match expert_scale_pair(moe.gate_up_proj, moe.down_proj)
+            .map_err(|e| format!("moe.{tag}: {e}"))?
+        {
+            None => None,
+            Some((gate_up_scale, down_scale)) => Some(kernels::Fp8Scales {
                 gate_up: rt.store.device_ptr(gate_up_scale)? as *const f32,
                 down: rt.store.device_ptr(down_scale)? as *const f32,
             }),
@@ -2300,7 +2302,9 @@ impl Qwen4Runner {
             )
             .map_err(|e| format!("route: {e}"))?;
         }
-        if !(rt.store.is_resident(moe.gate_up_proj) && rt.store.is_resident(moe.down_proj)) {
+        if !(rt.store.is_resident(moe.gate_up_proj.data_id())
+            && rt.store.is_resident(moe.down_proj.data_id()))
+        {
             let mut idx = vec![0i32; t * k];
             ws.route_idx.copy_to_host(&mut idx).map_err(|e| format!("route_idx d2h: {e}"))?;
             let mut used = vec![false; e];
@@ -2310,8 +2314,8 @@ impl Qwen4Runner {
                 }
             }
             let which: Vec<usize> = (0..e).filter(|&x| used[x]).collect();
-            rt.store.ensure_slices(moe.gate_up_proj, &which)?;
-            rt.store.ensure_slices(moe.down_proj, &which)?;
+            rt.store.ensure_slices(moe.gate_up_proj.data_id(), &which)?;
+            rt.store.ensure_slices(moe.down_proj.data_id(), &which)?;
         }
         if t <= moe_decode_max_t() && kernels::moe_decode_ok(t, k, h, i, si)
             && kernels::moe_decode_workspace_bytes(t, k, i, si) <= self.moe_ws.bytes()
