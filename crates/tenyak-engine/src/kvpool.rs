@@ -109,7 +109,7 @@ pub(crate) fn bank_committed_slots(banks: &[&crate::state::KvBank], slots: usize
 /// Qwen4's banks: the trunk QSA bank plus the optional MTP head's QSA bank; 0
 /// for a dense pool (its rows are charged in the state device bytes).
 pub(crate) fn qwen_bank_committed(
-    state: &crate::state::StatePool,
+    state: &crate::state::Qwen4StatePool,
     drafter: &crate::spec::Drafter,
     slots: usize,
 ) -> usize {

@@ -1,5 +1,5 @@
-//! Qwen4: the runner, the MTP head and the DFlash2 drafter. Its forward pass,
-//! `Weights`, `Workspace` and `StatePool` still live at the crate root (#124).
+//! Qwen4: the runner, the MTP head and the DFlash2 drafter. Its forward pass
+//! stays at the crate root; its Qwen4-only types carry the `Qwen4` prefix.
 
 pub mod dflash;
 pub mod mtp;

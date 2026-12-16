@@ -62,14 +62,14 @@ use tenyak_model::TextConfig;
 
 use crate::state::{copy_device_to_device as copy_d2d, QsaBank, QsaState};
 use crate::weights::MtpWeights;
-use crate::workspace::Workspace;
+use crate::workspace::Qwen4Workspace;
 
 /// The MTP head: weights, workspace, state.
 pub struct MtpHead {
     pub w: MtpWeights,
     /// The head's own activation workspace.
-    pub ws: Workspace,
-    /// The head's own 1-layer QSA state bank (shared implementation with [`crate::state::StatePool`]).
+    pub ws: Qwen4Workspace,
+    /// The head's own 1-layer QSA state bank (shared implementation with [`crate::state::Qwen4StatePool`]).
     pub state: QsaBank,
     /// `hidden_size`.
     h: usize,
@@ -151,7 +151,7 @@ impl MtpHead {
             let bytes = cur.next_device(name, None).map_err(|e| e.to_string())?;
             DeviceBuf::new(bytes).map_err(|e| format!("mtp {what}: {e}"))
         };
-        let ws = Workspace::new(cfg, max_rows, max_rows.min(256))?;
+        let ws = Qwen4Workspace::new(cfg, max_rows, max_rows.min(256))?;
         let state = QsaBank::new(cfg, 1, slots, max_len, max_groups, paged, kv_dtype, "mtp")?;
         let last_multi = next("last_multi", "multi")?;
         let last_sample = next("last_sample", "sample")?;
@@ -199,7 +199,7 @@ impl MtpHead {
     }
 
     /// [`MtpHead::reset_slot`] without the positional buffers (see
-    /// [`crate::state::StatePool::reset_slot_state`]).
+    /// [`crate::state::Qwen4StatePool::reset_slot_state`]).
     pub fn reset_slot_state(&mut self, slot: usize) -> Result<(), String> {
         self.state.reset_slot_state(slot)?;
         for (buf, n) in [(&self.last_multi, self.hdim * 2), (&self.last_sample, self.h * 2)] {

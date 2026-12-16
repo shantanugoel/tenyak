@@ -178,7 +178,7 @@ pub enum SlotReset {
     /// Everything, as [`crate::Engine::new_sequence`] does.
     All,
     /// Only what is not addressed by position (see
-    /// [`crate::state::StatePool::reset_slot_state`]).
+    /// [`crate::state::Qwen4StatePool::reset_slot_state`]).
     State,
     /// Nothing: the slot resumes where it was (a prefix-cache hit).
     Keep,

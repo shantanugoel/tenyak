@@ -151,7 +151,7 @@ pub struct QwenInfo {
     pub ngram_row_bytes: usize,
     /// `TENYAK_CHECK=mrope-pool` override, resolved by the adapter.
     pub mrope_pool: Option<usize>,
-    /// The checkpoint carries an MTP head (`mtp.fc_embedding.weight` in the store), matching `Weights::resolve`.
+    /// The checkpoint carries an MTP head (`mtp.fc_embedding.weight` in the store), matching `Qwen4Weights::resolve`.
     pub has_mtp: bool,
 }
 

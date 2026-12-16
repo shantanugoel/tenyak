@@ -10,8 +10,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use tenyak_cuda::bufspec::{BufBacking, BufTable};
-use tenyak_engine::state::{StatePlan, StatePool};
-use tenyak_engine::workspace::{Workspace, WorkspaceSizes};
+use tenyak_engine::state::{Qwen4StatePlan, Qwen4StatePool};
+use tenyak_engine::workspace::{Qwen4Workspace, Qwen4WorkspaceSizes};
 use tenyak_engine::{KvDtype, RopeTable};
 
 /// The tests share one GPU.
@@ -31,8 +31,8 @@ fn workspace_allocates_its_table() {
     let cfg = qwen_cfg();
     // equal and unequal token / logits rows
     for (t, rows) in [(1usize, 1usize), (17, 5), (64, 1), (256, 16)] {
-        let ws = Workspace::new(&cfg, t, rows).expect("workspace");
-        let table = BufTable::from_array("qwen4 workspace", WorkspaceSizes::new(&cfg, t, rows).specs());
+        let ws = Qwen4Workspace::new(&cfg, t, rows).expect("workspace");
+        let table = BufTable::from_array("qwen4 workspace", Qwen4WorkspaceSizes::new(&cfg, t, rows).specs());
         table.validate().expect("table");
         let live = ws.buffers();
         assert_eq!(live.len(), table.rows().len(), "t={t} rows={rows}");
@@ -48,7 +48,7 @@ fn workspace_allocates_its_table() {
         assert_eq!(ws.ple_conv_out.bytes(), ws.ple_key.bytes());
         // the device bytes are the table's roots, and what `memplan` plans
         assert_eq!(ws.device_bytes(), table.total(BufBacking::Device).unwrap());
-        assert_eq!(ws.device_bytes(), Workspace::plan_bytes(&cfg, t, rows).unwrap());
+        assert_eq!(ws.device_bytes(), Qwen4Workspace::plan_bytes(&cfg, t, rows).unwrap());
         // nothing else is allocated here
         assert_eq!(table.total(BufBacking::Pinned).unwrap(), 0);
         assert_eq!(table.total(BufBacking::Reserve).unwrap(), 0);
@@ -68,11 +68,11 @@ fn state_pool_allocates_its_table() {
     ] {
         let ctx = format!("{slots}x{len} {} paged={paged}", dt.name());
         let g = if paged { tenyak_cuda::VmmRange::granularity() } else { 1 };
-        let plan = StatePlan::with_granularity(&cfg, slots, len, paged, dt, g).expect("plan");
+        let plan = Qwen4StatePlan::with_granularity(&cfg, slots, len, paged, dt, g).expect("plan");
         let pool = if paged {
-            StatePool::new_paged(&cfg, slots, len, dt)
+            Qwen4StatePool::new_paged(&cfg, slots, len, dt)
         } else {
-            StatePool::new(&cfg, slots, len, dt)
+            Qwen4StatePool::new(&cfg, slots, len, dt)
         }
         .unwrap_or_else(|e| panic!("{ctx}: {e}"));
         let table = BufTable::from_array("qwen4 state", plan.specs());
@@ -105,7 +105,7 @@ fn state_pool_allocates_its_table() {
 fn paged_commit_and_trim_follow_the_rows() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = qwen_cfg();
-    let pool = StatePool::new_paged(&cfg, 2, 8192, KvDtype::Bf16).expect("paged pool");
+    let pool = Qwen4StatePool::new_paged(&cfg, 2, 8192, KvDtype::Bf16).expect("paged pool");
     let base = pool.device_bytes();
     let mut committed = 0usize;
     // the ends cross page boundaries (2048 bf16 rows to a 2 MiB page)

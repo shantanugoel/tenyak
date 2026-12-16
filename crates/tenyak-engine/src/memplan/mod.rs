@@ -10,7 +10,7 @@
 use tenyak_cuda::bufspec::{BufRow, BufTable};
 use tenyak_model::TextConfig;
 
-use crate::state::StatePlan;
+use crate::state::Qwen4StatePlan;
 
 pub mod layout;
 pub mod meta;
@@ -27,13 +27,13 @@ pub use model::{
 pub use plan::{Ledger, Lifetime, Phase, PhaseKind, PlanBacking, PlannedRow, RowKind};
 
 /// The VMM mapping granularity `memplan` plans a pooled KV cache with: 2 MiB,
-/// GB10's (see [`crate::state::StatePool::paged_layout`]).  The binary takes
+/// GB10's (see [`crate::state::Qwen4StatePool::paged_layout`]).  The binary takes
 /// no driver query so that it never touches the GPU; the engine's own check
 /// asks the driver.
 pub const PLAN_VMM_GRANULARITY: usize = 2 << 20;
 
 /// The per-forward workspaces `Qwen4Runner::build` allocates *outside*
-/// `Workspace`: the MoE grouped-GEMM scratch, the GDN chunk pre-pass and the
+/// `Qwen4Workspace`: the MoE grouped-GEMM scratch, the GDN chunk pre-pass and the
 /// QSA workspace (`qsa_ws` = the larger of the indexer's row-batched score
 /// buffer and the attention's split-K scratch; the indexer's part is returned
 /// too).  Pure: no GPU, no allocation.
@@ -95,10 +95,10 @@ pub fn pinned_bytes(tc: &TextConfig, max_tokens: usize, ngram_row_bytes: usize) 
 }
 
 /// What one slot of a pooled KV cache maps when it holds `end` rows: the
-/// trunk's [`StatePlan::kv_fresh`] plus the MTP head's share of it (the head
+/// trunk's [`Qwen4StatePlan::kv_fresh`] plus the MTP head's share of it (the head
 /// is one layer, `n_full` of them make the trunk), 0 without the head.
 /// 0 for a dense pool (its rows are in `device_bytes`).
-pub fn kv_at(pool: &StatePlan, mtp: bool, end: usize) -> Result<u64, String> {
+pub fn kv_at(pool: &Qwen4StatePlan, mtp: bool, end: usize) -> Result<u64, String> {
     let fresh = u64::try_from(pool.kv_fresh(end)).map_err(|_| "KV fresh bytes exceed u64".to_string())?;
     if mtp {
         let share = fresh / pool.n_full.max(1) as u64;
@@ -108,7 +108,7 @@ pub fn kv_at(pool: &StatePlan, mtp: bool, end: usize) -> Result<u64, String> {
     }
 }
 
-/// The runner's own buffers, outside `Workspace` and `StatePool`, in the order
+/// The runner's own buffers, outside `Qwen4Workspace` and `Qwen4StatePool`, in the order
 /// `Qwen4Runner::build` allocates them: one fp32 `A_log`/`dt_bias` pair per
 /// DeltaNet layer that has one (`gdn_layers`, `8 * Hv` bytes each), the MoE
 /// grouped-GEMM scratch, the GDN chunk pre-pass, the shared QSA workspace and
@@ -139,7 +139,7 @@ pub fn forward_rows(
     Ok(table)
 }
 
-/// Rows of the MTP head's own `Workspace` (`MtpHead::new`, as
+/// Rows of the MTP head's own `Qwen4Workspace` (`MtpHead::new`, as
 /// `Qwen4Runner::build` calls it): `max_tokens.clamp(8, 2048)`.
 pub fn mtp_rows(max_tokens: usize) -> usize {
     max_tokens.clamp(8, 2048)
@@ -147,7 +147,7 @@ pub fn mtp_rows(max_tokens: usize) -> usize {
 
 /// [`kv_at`] over the design's state plan: what a pooled KV cache can ever
 /// map (0 for a dense pool).
-pub fn kv_pool_max_for(state: &StatePlan, mtp: bool) -> Result<u64, String> {
+pub fn kv_pool_max_for(state: &Qwen4StatePlan, mtp: bool) -> Result<u64, String> {
     if !state.paged {
         return Ok(0);
     }
@@ -159,7 +159,7 @@ pub fn kv_pool_max_for(state: &StatePlan, mtp: bool) -> Result<u64, String> {
 
 /// The `--kv-cache-gb` budget clamped to the reachable maximum: a cap above the
 /// reach is a ceiling the pool never hits.
-pub fn kv_counted_for(state: &StatePlan, mtp: bool, kv_budget: u64) -> Result<u64, String> {
+pub fn kv_counted_for(state: &Qwen4StatePlan, mtp: bool, kv_budget: u64) -> Result<u64, String> {
     Ok(kv_budget.min(kv_pool_max_for(state, mtp)?))
 }
 
@@ -212,7 +212,7 @@ mod tests {
         let tc = real();
         const G: usize = 2 << 20;
         let mib = 1u64 << 20;
-        let p = StatePlan::with_granularity(&tc, 4, 10432, true, KvDtype::Bf16, G).unwrap();
+        let p = Qwen4StatePlan::with_granularity(&tc, 4, 10432, true, KvDtype::Bf16, G).unwrap();
         let reach = kv_pool_max_for(&p, false).unwrap();
         assert_eq!(reach, 4 * 260 * mib);
         assert_eq!(kv_pool_max_for(&p, true).unwrap(), 4 * 286 * mib);
@@ -220,10 +220,10 @@ mod tests {
         assert_eq!(kv_counted_for(&p, false, reach).unwrap(), reach);
         assert_eq!(kv_counted_for(&p, false, reach + 1).unwrap(), reach);
         assert_eq!(kv_counted_for(&p, false, u64::MAX).unwrap(), reach);
-        let d = StatePlan::with_granularity(&tc, 4, 10432, false, KvDtype::Bf16, 1).unwrap();
+        let d = Qwen4StatePlan::with_granularity(&tc, 4, 10432, false, KvDtype::Bf16, 1).unwrap();
         assert_eq!(kv_pool_max_for(&d, true).unwrap(), 0);
         assert_eq!(kv_counted_for(&d, true, u64::MAX).unwrap(), 0);
-        let q = StatePlan::with_granularity(&tc, 32, 131072, true, KvDtype::Fp8, G).unwrap();
+        let q = Qwen4StatePlan::with_granularity(&tc, 32, 131072, true, KvDtype::Fp8, G).unwrap();
         assert!(kv_pool_max_for(&q, false).unwrap() > 8 << 30);
         assert_eq!(kv_counted_for(&q, false, 8 << 30).unwrap(), 8 << 30);
         assert_eq!(kv_counted_for(&q, false, u64::MAX).unwrap(), kv_pool_max_for(&q, false).unwrap());

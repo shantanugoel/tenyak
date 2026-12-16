@@ -2,13 +2,13 @@
 //! allocated once for `max_tokens` and reused by every call.
 //!
 //! Nothing here is per-sequence; the sequence-dependent state lives in
-//! [`crate::state::StatePool`].
+//! [`crate::state::Qwen4StatePool`].
 
 use tenyak_cuda::bufspec::{check_drift, observe_device, BufBacking, BufObservation, BufRow, BufTable};
 use tenyak_cuda::DeviceBuf;
 use tenyak_model::TextConfig;
 
-pub struct Workspace {
+pub struct Qwen4Workspace {
     pub max_tokens: usize,
 
     // hyper-connection
@@ -67,7 +67,7 @@ pub struct Workspace {
     // host -> device inputs
     pub token_ids: DeviceBuf,
     pub positions: DeviceBuf,
-    /// i32 `[T]`: each row's rotary-table row, when [`Workspace::mrope`] is
+    /// i32 `[T]`: each row's rotary-table row, when [`Qwen4Workspace::mrope`] is
     /// set (a sequence that has seen an image); otherwise the rotary rows are
     /// the positions and this is not read.
     pub rope_pos: DeviceBuf,
@@ -88,13 +88,13 @@ pub struct Workspace {
     pub logits_rows: usize,
 }
 
-/// Bytes of every buffer of a [`Workspace`], one field per buffer, as
-/// arithmetic: no GPU, no allocation.  [`Workspace::new`] allocates exactly
+/// Bytes of every buffer of a [`Qwen4Workspace`], one field per buffer, as
+/// arithmetic: no GPU, no allocation.  [`Qwen4Workspace::new`] allocates exactly
 /// these and returns an error if what it allocated differs, so
-/// [`Workspace::plan_bytes`] (what `memplan` and `Qwen4Runner::check_memory`
+/// [`Qwen4Workspace::plan_bytes`] (what `memplan` and `Qwen4Runner::check_memory`
 /// plan with) cannot drift from the allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WorkspaceSizes {
+pub struct Qwen4WorkspaceSizes {
     // hyper-connection
     pub hidden: usize,
     pub normed: usize,
@@ -138,7 +138,7 @@ pub struct WorkspaceSizes {
     pub ple_gated: usize,
     pub ple_gated_n: usize,
     /// An alias of `ple_key`'s bytes, not an allocation: left out of
-    /// [`WorkspaceSizes::owned_total`].
+    /// [`Qwen4WorkspaceSizes::owned_total`].
     pub ple_conv_out: usize,
     // host -> device inputs
     pub token_ids: usize,
@@ -153,7 +153,7 @@ pub struct WorkspaceSizes {
     pub row_idx: usize,
 }
 
-impl WorkspaceSizes {
+impl Qwen4WorkspaceSizes {
     pub fn new(cfg: &TextConfig, max_tokens: usize, logits_rows: usize) -> Self {
         let t = max_tokens;
         let h = cfg.hidden_size;
@@ -231,7 +231,7 @@ impl WorkspaceSizes {
         }
     }
 
-    /// The ordered requests [`Workspace::new`] allocates from: `ple_key`, its
+    /// The ordered requests [`Qwen4Workspace::new`] allocates from: `ple_key`, its
     /// `ple_conv_out` view, then `hidden` through `row_idx` (46 roots and one
     /// view).  Pure arithmetic: no GPU, no allocation.
     pub fn specs(&self) -> [BufRow; 47] {
@@ -286,7 +286,7 @@ impl WorkspaceSizes {
         ]
     }
 
-    /// The bytes [`Workspace::device_bytes`] counts: the table's device roots,
+    /// The bytes [`Qwen4Workspace::device_bytes`] counts: the table's device roots,
     /// which is every buffer but the `ple_conv_out` view (checked arithmetic).
     pub fn owned_total(&self) -> Result<usize, String> {
         BufTable::from_array("qwen4 workspace", self.specs())
@@ -299,16 +299,16 @@ fn b(bytes: usize, what: &str) -> Result<DeviceBuf, String> {
     DeviceBuf::new(bytes).map_err(|e| format!("alloc {what} ({bytes} bytes): {e}"))
 }
 
-impl Workspace {
+impl Qwen4Workspace {
     /// `logits_rows` is how many rows of logits to keep: 1 is enough for
     /// decode and for prefill (only the last position is sampled), and avoids
     /// allocating `max_tokens * vocab` which is gigabytes for a long prefill.
     ///
-    /// Every buffer is allocated from [`WorkspaceSizes::specs`], in the table's
+    /// Every buffer is allocated from [`Qwen4WorkspaceSizes::specs`], in the table's
     /// order, and checked against it afterwards.
     pub fn new(cfg: &TextConfig, max_tokens: usize, logits_rows: usize) -> Result<Self, String> {
         let t = max_tokens;
-        let sz = WorkspaceSizes::new(cfg, max_tokens, logits_rows);
+        let sz = Qwen4WorkspaceSizes::new(cfg, max_tokens, logits_rows);
         let table = BufTable::from_array("qwen4 workspace", sz.specs());
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
 
@@ -396,7 +396,7 @@ impl Workspace {
         };
         cur.finish().map_err(|e| e.to_string())?;
 
-        // The table is what `Workspace::plan_bytes` (and so `memplan` and the
+        // The table is what `Qwen4Workspace::plan_bytes` (and so `memplan` and the
         // startup memory check) counts: what was allocated must be exactly
         // what it asked for, key for key, and the view must really be a view
         // of `ple_key`.  The observations come from the live buffers alone, so
@@ -406,7 +406,7 @@ impl Workspace {
     }
 
     /// The live buffers as `check_drift` observations, in the order
-    /// [`WorkspaceSizes::specs`] asks for them: the ownership comes from each
+    /// [`Qwen4WorkspaceSizes::specs`] asks for them: the ownership comes from each
     /// buffer, and the one view says which root it points into.
     pub fn observations(&self) -> Vec<BufObservation> {
         self.buffers()
@@ -418,7 +418,7 @@ impl Workspace {
             .collect()
     }
 
-    /// The live buffers in the order [`WorkspaceSizes::specs`] asks for them.
+    /// The live buffers in the order [`Qwen4WorkspaceSizes::specs`] asks for them.
     pub fn buffers(&self) -> [(&'static str, &DeviceBuf); 47] {
         [
             ("ple_key", &self.ple_key),
@@ -471,13 +471,13 @@ impl Workspace {
         ]
     }
 
-    /// What [`Workspace::new`] allocates, in bytes, without allocating or
+    /// What [`Qwen4Workspace::new`] allocates, in bytes, without allocating or
     /// touching the GPU.
     pub fn plan_bytes(cfg: &TextConfig, max_tokens: usize, logits_rows: usize) -> Result<usize, String> {
-        WorkspaceSizes::new(cfg, max_tokens, logits_rows).owned_total()
+        Qwen4WorkspaceSizes::new(cfg, max_tokens, logits_rows).owned_total()
     }
 
-    /// The rotary rows the kernels read: [`Workspace::rope_pos`] or the
+    /// The rotary rows the kernels read: [`Qwen4Workspace::rope_pos`] or the
     /// positions.
     pub fn rope_rows(&self) -> *const i32 {
         if self.mrope.get() {
@@ -511,7 +511,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    //! CPU only.  `Workspace::new` checks the plan against what it allocated on
+    //! CPU only.  `Qwen4Workspace::new` checks the plan against what it allocated on
     //! every engine start (the `fast` and `correct` gate stages build real ones).
     use super::*;
     use crate::testcfg;
@@ -546,7 +546,7 @@ mod tests {
                 for rows in [1, 16, 256] {
                     // `logits`, `logits_in` (bf16) and `row_idx` (i32) per logits row
                     let want = t * row_bytes(&cfg) + rows * (2 * cfg.vocab_size + 2 * cfg.hidden_size + 4);
-                    assert_eq!(Workspace::plan_bytes(&cfg, t, rows).unwrap(), want, "{name} t={t} rows={rows}");
+                    assert_eq!(Qwen4Workspace::plan_bytes(&cfg, t, rows).unwrap(), want, "{name} t={t} rows={rows}");
                 }
             }
         }
@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn owned_total_leaves_out_the_alias() {
         let cfg = testcfg::real();
-        let sz = WorkspaceSizes::new(&cfg, 16384, 16);
+        let sz = Qwen4WorkspaceSizes::new(&cfg, 16384, 16);
         assert_eq!(sz.ple_conv_out, sz.ple_key);
         let mut shifted = sz;
         shifted.ple_conv_out += 1 << 20;
@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(grown.owned_total().unwrap(), sz.owned_total().unwrap() + (1 << 20));
     }
 
-    /// The request table [`Workspace::new`] allocates from: 46 device roots in
+    /// The request table [`Qwen4Workspace::new`] allocates from: 46 device roots in
     /// allocation order and one view of `ple_key`, summing to the old
     /// arithmetic (`row_bytes`, written out above from the field list).
     #[test]
@@ -575,7 +575,7 @@ mod tests {
             for t in [1, 8, 2048, 16384] {
                 for rows in [1, 16, 256] {
                     let ctx = format!("{name} t={t} rows={rows}");
-                    let sz = WorkspaceSizes::new(&cfg, t, rows);
+                    let sz = Qwen4WorkspaceSizes::new(&cfg, t, rows);
                     let table = BufTable::from_array("qwen4 workspace", sz.specs());
                     table.validate().unwrap_or_else(|e| panic!("{ctx}: {e}"));
                     let r = table.rows();
@@ -596,7 +596,7 @@ mod tests {
                     assert_eq!(table.total(BufBacking::Device).unwrap(), want, "{ctx}");
                     assert_eq!(table.committed().unwrap(), want, "{ctx}");
                     assert_eq!(sz.owned_total().unwrap(), want, "{ctx}");
-                    // and the cursor hands them out in the order `Workspace::new` allocates
+                    // and the cursor hands them out in the order `Qwen4Workspace::new` allocates
                     let mut cur = table.cursor().unwrap();
                     assert_eq!(cur.next_device("ple_key", None).unwrap(), sz.ple_key, "{ctx}");
                     assert_eq!(cur.next_alias("ple_conv_out", None, sz.ple_key, 0).unwrap().spec.bytes, sz.ple_conv_out, "{ctx}");
