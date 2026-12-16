@@ -14,31 +14,23 @@ keeps the detail it does not render.
 | | Qwen4-35B-A3B FP8 | Qwen4-35B-A3B BF16 | Inkling-2-Mini |
 |---|---:|---:|---:|
 | resident weights | 37.0 GiB | 67.7 GiB | 18.8 GiB |
-| plain decode at 8k / 64k / 128k | 42.7 / 41.4 / 41.1 | 35.4 / 35.3 / 34.4 | 32.6 / 25.3 / 18.3 |
+| plain decode at 8k / 64k / 128k | 42.7 / 41.4 / 41.1 | 35.4 / 35.3 / 34.4 | 32.7 / 25.4 / 18.3 |
 | next-turn TTFT, cached, about 8k / 32k / 64k | 0.21 / 0.23 / 0.21 s | 0.30 / 0.34 / 0.30 s | 0.30 / 0.35 / 0.47 s |
 | same turn, cold | 1.7 / 6.5 / 13.3 s | 1.6 / 6.6 / 13.4 s | 3.6 / 14.0 / 29.6 s |
-| agents' p99 inter-token latency while a 64k prompt is prefilled beside them / that prompt's TTFT | 389 ms / 27.2 s | 516 ms / 36.6 s | 614 ms / 36.4 s |
+| agents' p99 inter-token latency while a 64k prompt is prefilled beside them / that prompt's TTFT | 388 ms / 27.1 s | 513 ms / 36.4 s | 601 ms / 35.9 s |
 
-Updated 2026-12-16: the 22 Qwen decode and multibench metrics in `bench/baseline.json` were refreshed
-as the per-metric median of four gate runs on the same engine: `31a4044` (with its two `ab-new` ctxbench
-replicates, run `20261216-024511`), `607fb83`, `20261216-073710` and `20261216-075126`; they are
-stamped `commit` `fb0304b` (`M`), except the three FP8 4-stream multibench metrics below.
-After #111, those three (`fp8_multi_4x_{plain,mtp,dflash}_tps`) and the two Inkling 4-stream
-multibench metrics (`inkling_multi_4x_{plain,dspark}_tps`) were re-recorded on `8023c3d` as the
-per-metric median of three clean `tools/gate fp8 inkling perf --merge-baseline` runs
-(`20261216-111820`, `20261216-113537`, `20261216-115233`); they are stamped `commit` `8023c3d`, and
-the README headline's FP8 4-stream cell quotes them.
+Updated 2026-12-16 (#121): all 52 metrics in `bench/baseline.json` were re-recorded on `dd4561a51`
+as the per-metric median of three clean `tools/gate exact fp8 inkling perf --merge-baseline` runs
+(`20261216-212820`, `20261216-220146`, `20261216-223551`), because the gate cannot build an A/B base
+older than the engine flags. No median moved beyond its tolerance.
+The mixed-load row (see [Mixed-load latency](#mixed-load-latency-105) for the method) and the Inkling
+8k/64k plain-decode cells quote those medians.
 The other rows are from the 2026-12-12 full gate run (`20261212-221803`, `96bff14`) and the #66
 re-measure (`ctxbench --chunk 16384`, FP8 and BF16 8k/128k).
-FP8 64k prefill is the gate's own `fp8_prefill_64k_tps` (same `ctxbench --chunk 16384` method, #91),
-recorded by `tools/gate perf --merge-baseline` run `20261213-183939` on `ca7f4a9`; the `41.4` 64k
-plain-decode cell is that run's figure too. `fp8_decode_64k_ms` is one of the #186 metrics above,
-stamped `commit` `fb0304b` (`M`).
+The `41.4` FP8 64k plain-decode cell is `tools/gate perf --merge-baseline` run `20261213-183939` on
+`ca7f4a9` (#91).
 Not re-measured since #60/#66: Inkling 128k decode, Inkling's short-prompt 1- and 4-stream rows,
 and the TTFT rows.
-The mixed-load row is #105's: `mixed_itl_p99_ms` and `mixed_ttft_long_ms` as
-`tools/gate perf --merge-baseline` recorded them on this branch (2 pooled timed passes); see
-[Mixed-load latency](#mixed-load-latency-105) for the method.
 
 The decode, prefill, boot and TTFT rows were measured at the earlier preset contexts (4 slots at FP8 512k,
 BF16 128k, Inkling 384k), not at the maxima in the first rows; they were not re-measured.

@@ -17,8 +17,8 @@ under `tools/gpu --exclusive`. Method and hardware: [README](README.md).
 | resident weights | 18.8 GiB |
 | 1 stream, short prompt: plain / DSpark MTP | 31.5 / **42.0** tok/s (through `tenyak-serve`: 44.6–46.8) |
 | 4 streams, short prompts: plain / DSpark MTP | 108.2 / **132.9** tok/s total |
-| plain decode at 8k / 64k | **32.6 / 25.3** tok/s at `96bff14` (30.71 / 39.55 ms, gate run `20261212-221803`; 128k not re-measured: 18.3 tok/s at `c08b105`) |
-| prefill at 8k / 64k / 128k | 3,494 / 2,790 tok/s at `96bff14` (128k: 2,100 at v0.8.1) |
+| plain decode at 8k / 64k | **32.7 / 25.4** tok/s at `dd4561a51` (30.58 / 39.33 ms, gate baseline; 128k not re-measured: 18.3 tok/s at `c08b105`) |
+| prefill at 8k / 64k / 128k | 3,467 / 2,773 tok/s at `dd4561a51` (gate baseline; 128k: 2,100 at v0.8.1) |
 | next-turn TTFT, cached, 10k / 38k / 69k history | **0.30 / 0.35 / 0.47 s** (cold: 3.6 / 14.0 / 29.6 s) |
 | boot: cold, every weight on the device / warm first token | 2.9 s / **0.94 s** (were 5.2–5.4 s / 2.3–3.3 s) |
 | daily server: 4 × 393,216 context | 54.7 GiB KV, ready in 7.4 s, about 30 GiB left free |

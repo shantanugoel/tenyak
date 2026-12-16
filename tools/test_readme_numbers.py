@@ -76,12 +76,12 @@ class ReadmeNumbersTest(unittest.TestCase):
                     gate_cells += 1
                     metrics += len(cell["metrics"])
         self.assertEqual((gate_cells, metrics), (10, 13))
-        self.assertIn("5,427", readme)
+        self.assertIn("5,428", readme)
         # labels and the bold move: 4-stream bold is the gate set's FP8 value, not Inkling's short chat
-        self.assertIn("**73.7 tok/s** (gate 1x)", readme)
-        self.assertIn("52.4 tok/s (gate 1x)", readme)
+        self.assertIn("**73.4 tok/s** (gate 1x)", readme)
+        self.assertIn("52.3 tok/s (gate 1x)", readme)
         self.assertIn("42.0 tok/s (32-token chat, v0.8.1)", readme)
-        self.assertIn("**115.5 tok/s** (gate 4x)", readme)
+        self.assertIn("**115.4 tok/s** (gate 4x)", readme)
         self.assertIn("132.9 tok/s (32-token chat, v0.8.1)", readme)
         self.assertNotIn("**132.9 tok/s**", readme)
         # every non-gate display is rendered
@@ -108,7 +108,7 @@ class ReadmeNumbersTest(unittest.TestCase):
         self.assertEqual(len(diff), 1)
         self.assertIn("| 1-stream decode", diff[0][0])
         self.assertIn("**80.0 tok/s** (gate 1x)", diff[0][1])
-        self.assertIn("**73.7 tok/s** (gate 1x)", diff[0][0])
+        self.assertIn("**73.4 tok/s** (gate 1x)", diff[0][0])
 
     # ---- validation failures ---------------------------------------------
     def test_anchor_and_value_failures(self):
@@ -172,7 +172,7 @@ measured = "x"
     def test_hand_edit_in_generated_region_fails_check(self):
         root = self.tree()
         readme = self.read(root, "README.md")
-        bad = readme.replace("5,427", "5,428", 1)
+        bad = readme.replace("5,428", "5,429", 1)
         self.assertNotEqual(bad, readme)
         self.write(root, "README.md", bad)
         out = io.StringIO()
@@ -182,8 +182,8 @@ measured = "x"
         diff = out.getvalue()
         self.assertIn("-", diff)
         self.assertIn("+", diff)
+        self.assertIn("5,429", diff)
         self.assertIn("5,428", diff)
-        self.assertIn("5,427", diff)
 
     def test_check_write_round_trip(self):
         root = self.tree()
