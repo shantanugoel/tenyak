@@ -30,6 +30,8 @@ use tenyak_cuda::kernels::KvDtype;
 use tenyak_cuda::{memset, DeviceBuf, Stream, VmmRange};
 use tenyak_model::{ArchConfig, ModelConfig, TextConfig};
 
+use crate::slots::{ResetScope, SlotCx, SlotState};
+
 /// A `[n_layer, slots, ...]` buffer plus the size of one `(layer, slot)` slice.
 pub struct Layered {
     buf: Backing,
@@ -1086,8 +1088,6 @@ pub struct Qwen4StatePool {
     pub ngram_ctx: Vec<Vec<u64>>,
     /// Host-side, per slot: tokens written so far.
     pub seq_len: Vec<usize>,
-    /// Host-side, per slot: whether it is in use.
-    pub in_use: Vec<bool>,
 
     pub n_linear: usize,
     pub n_full: usize,
@@ -1208,7 +1208,6 @@ impl Qwen4StatePool {
             ple_conv: next("ple_conv", plan.n_ple, plan.ple_conv_per)?,
             ngram_ctx,
             seq_len: vec![0; slots],
-            in_use: vec![false; slots],
             n_linear: plan.n_linear,
             n_full: plan.n_full,
             n_ple: plan.n_ple,
@@ -1406,34 +1405,6 @@ impl Qwen4StatePool {
         (fixed, self.qsa.per_token_bytes())
     }
 
-    pub fn alloc_slot(&mut self, eos: u64) -> Option<usize> {
-        let slot = self.in_use.iter().position(|u| !*u)?;
-        self.in_use[slot] = true;
-        self.seq_len[slot] = 0;
-        self.ngram_ctx[slot] = vec![eos; self.ngram_ctx[slot].len()];
-        Some(slot)
-    }
-
-    /// Take `slot` for a new sequence.  With `keep`, the slot's length and
-    /// n-gram context stay as they are (a prefix-cache hit resumes from
-    /// them); otherwise they start over as in [`Qwen4StatePool::alloc_slot`].
-    pub fn claim_slot(&mut self, slot: usize, eos: u64, keep: bool) -> Result<(), String> {
-        if self.in_use[slot] {
-            return Err(format!("slot {slot} is in use"));
-        }
-        self.in_use[slot] = true;
-        if !keep {
-            self.seq_len[slot] = 0;
-            self.ngram_ctx[slot] = vec![eos; self.ngram_ctx[slot].len()];
-        }
-        Ok(())
-    }
-
-    pub fn free_slot(&mut self, slot: usize) {
-        self.in_use[slot] = false;
-        self.seq_len[slot] = 0;
-    }
-
     /// Zero one slot's device state, so a reused slot never inherits the
     /// previous sequence's recurrence, conv history, KV or indexer tables.
     ///
@@ -1578,6 +1549,27 @@ impl Qwen4StatePool {
             off += n;
         }
         Ok(())
+    }
+}
+
+impl SlotState for Qwen4StatePool {
+    /// Without `keep` the length and the n-gram context start over.
+    fn claim(&mut self, slot: usize, keep: bool, cx: &SlotCx) {
+        if !keep {
+            self.seq_len[slot] = 0;
+            self.ngram_ctx[slot] = vec![cx.eos; self.ngram_ctx[slot].len()];
+        }
+    }
+
+    fn reset(&mut self, slot: usize, scope: ResetScope) -> Result<(), String> {
+        match scope {
+            ResetScope::All => self.reset_slot(slot),
+            ResetScope::State => self.reset_slot_state(slot),
+        }
+    }
+
+    fn free(&mut self, slot: usize) {
+        self.seq_len[slot] = 0;
     }
 }
 

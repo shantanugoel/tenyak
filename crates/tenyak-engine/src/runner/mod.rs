@@ -19,6 +19,7 @@ use crate::mtp::SpecTiming;
 use crate::prefix::{CopyFault, RestoreFault};
 use crate::prefixstore::Part;
 use crate::profile::{Profile, Stage};
+use crate::slots::{SlotState, SlotTable};
 use crate::spec::DrafterCaps;
 use crate::state::KvBank;
 use crate::vision::Grid;
@@ -151,6 +152,8 @@ pub struct Runtime {
     pub(crate) kv_budget_shrunk: bool,
     pub(crate) kv_stats: KvStats,
     pub(crate) kv_ahead: Vec<usize>,
+    /// Which slots are free, live or kept (#123).
+    pub(crate) slot_table: SlotTable,
     pub(crate) snap_buf: Option<DeviceBuf>,
     pub(crate) snap_seg: usize,
     pub prof: Option<Arc<Profile>>,
@@ -496,20 +499,6 @@ impl ModelRunner {
         }
     }
 
-    pub fn is_slot_in_use(&self, slot: usize) -> bool {
-        match self {
-            Self::Qwen4(q) => q.state.in_use[slot],
-            Self::Inkling2(i) => i.state.in_use[slot],
-        }
-    }
-
-    pub(crate) fn set_slot_in_use_for_test(&mut self, slot: usize, in_use: bool) -> Option<bool> {
-        match self {
-            Self::Qwen4(q) => q.state.in_use.get_mut(slot).map(|u| std::mem::replace(u, in_use)),
-            Self::Inkling2(i) => i.state.in_use.get_mut(slot).map(|u| std::mem::replace(u, in_use)),
-        }
-    }
-
     pub(crate) fn seq_len_mut(&mut self) -> &mut Vec<usize> {
         match self {
             Self::Qwen4(q) => &mut q.state.seq_len,
@@ -517,17 +506,19 @@ impl ModelRunner {
         }
     }
 
-    pub(crate) fn check_state_lengths(&self) -> Result<(), String> {
+    /// The pool's and the slot table's per-slot vectors all cover every slot.  `tracked` is
+    /// the slot table's length.
+    pub(crate) fn check_state_lengths(&self, tracked: usize) -> Result<(), String> {
         match self {
             Self::Qwen4(q) => {
                 let slots = q.state.slots;
-                if q.state.in_use.len() != slots
+                if tracked != slots
                     || q.state.seq_len.len() != slots
                     || q.state.ngram_ctx.len() != slots
                 {
                     return Err(format!(
                         "kvpool/slot-vectors: slot vectors have lengths ({}, {}, {}), expected {slots}",
-                        q.state.in_use.len(),
+                        tracked,
                         q.state.seq_len.len(),
                         q.state.ngram_ctx.len(),
                     ));
@@ -536,15 +527,23 @@ impl ModelRunner {
             }
             Self::Inkling2(i) => {
                 let slots = i.state.slots;
-                if i.state.in_use.len() != slots || i.state.seq_len.len() != slots {
+                if tracked != slots || i.state.seq_len.len() != slots {
                     return Err(format!(
                         "kvpool/slot-vectors: slot vectors have lengths ({}, {}), expected {slots}",
-                        i.state.in_use.len(),
+                        tracked,
                         i.state.seq_len.len(),
                     ));
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// The per-slot state owners a slot transition drives: the state pool, then the drafter.
+    pub(crate) fn slot_parts_mut(&mut self) -> (&mut dyn SlotState, Option<&mut dyn SlotState>) {
+        match self {
+            Self::Qwen4(q) => (&mut q.state, Some(&mut q.drafter)),
+            Self::Inkling2(i) => (&mut i.state, i.dspark.as_mut().map(|d| d as &mut dyn SlotState)),
         }
     }
 

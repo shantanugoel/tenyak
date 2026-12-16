@@ -454,6 +454,10 @@ KV rows, the pooled keys of the `r / 4` complete groups, the head's rows:
 `r` (`Engine::copy_prefix`; `Engine::copy_running` + `fork_sequence` copy a
 live state, for `n > 1`).
 
+One lifecycle driver (`slots.rs`) owns which slots are free, live or kept
+(released with their state, as a finished request's is); the model's state pool
+and the drafter implement `SlotState` to claim, reset and free their part.
+
 **Matching.** A prompt resumes at `r = max cache point <= min(LCP,
 prompt_len - 1, first image row)` over every slot, where LCP is against the
 tokens that slot was fed. An idle slot offers its live end and the snapshots

@@ -554,8 +554,8 @@ impl Engine {
             ));
         }
 
-        // 3. slot-vectors (checked before indexing seq_len / in_use below)
-        self.runner.check_state_lengths()?;
+        // 3. slot-vectors (checked before indexing seq_len / the slot table below)
+        self.runner.check_state_lengths(self.rt.slot_table.len())?;
 
         // 4. kv-accounting
         let used = self.kv_used();
