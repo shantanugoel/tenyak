@@ -74,9 +74,9 @@ how each number was taken.
   31 GiB free. Verified maxima: 4 × 512k with bf16 KV (12.9 GiB free), or
   4 × 896k with `--kv-cache-dtype fp8` (12.9 GiB free). Past those the
   headroom is thin, and a configuration that does not fit is refused at startup (Qwen4 too;
-  the one memory plan's provisional 3.25 GiB startup allowance and 8 GiB optional floor are in
+  the one memory plan's calibrated 3.4375 GiB startup allowance (#114) and 8 GiB optional floor are in
   [docs/bench/README.md](docs/bench/README.md#verified-maximum-context)). Configurations that need more
-  than 115 GiB free under the provisional 3.25 GiB reserve (listed there) refuse at startup; the
+  than 115 GiB free under the calibrated reserve (listed there) refuse at startup; the
   recommended contexts above still boot at 110 GiB.
 - **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter and
   `TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code. Both

@@ -231,7 +231,7 @@ and MTP (DSpark) on. Times are TTFT.
 | 4 × 1M | 128.7 GiB + 16.0 GiB drafter | `*** DOES NOT FIT ***` (over by 59 GiB) |
 | 4 × 393,216, fp8 | 25.4 GiB + 6.0 GiB drafter | `memplan`: 57.7 GiB planned (bf16 81.0), 64.0 GiB headroom against the device total |
 | 4 × 512k, fp8 | 33.7 GiB + 8.0 GiB drafter | `memplan`: 68.0 GiB planned (bf16 99.0) |
-| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device; under the 3.25 GiB startup reserve the disk, vision or both variants pass the startup check from about 114.35 / 114.44 / 114.69 GiB `MemAvailable` free, never completed a run, not recommended; use 896k |
+| 4 × 1M, fp8 | 66.7 GiB + 16.0 GiB drafter | `memplan`: 109.0 GiB planned, 12.7 GiB under the device total. It fits the device; under the calibrated 3.4375 GiB startup reserve (#114) the disk, vision or both variants pass the startup check from about 114.54 / 114.63 / 114.88 GiB `MemAvailable` free, never completed a run, not recommended; use 896k |
 
 With fp8 KV a token costs 16.5 + 4.0 KiB (global KV + the drafter's bf16 KV)
 instead of 32.0 + 4.0: 1.76× as many tokens in the same memory. `memplan` prints
@@ -241,14 +241,14 @@ whole page (at most 32 MiB per slot), so small contexts save a little less.
 `memplan` plans Inkling arithmetically and allocates nothing, GPU-free like Qwen4 (no CUDA, no holder import).
 It counts the DSpark drafter's state (one full-attention layer, 4 KiB/token), its workspace and derived copies,
 the vision tower, the workspace, the prefix-cache snapshot pool and rollback, and applies the same one plan as
-Qwen4: a fixed provisional 3.25 GiB (3328 MiB = 3,489,660,928 B) startup allowance above the required peak
-(provisional until #114), and an 8 GiB optional floor (HC 9 GiB where applicable). The plan-level dense/HC figures printed by `memplan` are not live
+Qwen4: the calibrated 3.4375 GiB (3520 MiB = 3,690,987,520 B, #114) startup allowance above the required peak,
+and an 8 GiB optional floor (HC 9 GiB where applicable). The plan-level dense/HC figures printed by `memplan` are not live
 safety floors: the pack-time live check also sees the unmodeled draw (measured Qwen4 live start needs and the
 published refusal list are in [README.md](README.md#verified-maximum-context)). `tenyak-serve` (`Engine`) runs the same check before it allocates anything or starts
 promoting weights. A configuration that does not fit fails at startup with its itemised rows instead of being
 OOM-killed (`TENYAK_SKIP_MEMGUARD=1` skips the check). Up to v0.8.0, `memplan` left out the drafter's 8 GiB and
-the snapshot pool. With the itemised plan and the 3.25 GiB reserve the bare and prefix-only fp8 1M variants fit at
-115 GiB; the disk, vision and vision+disk variants **pass the startup check** from about 114.35 / 114.44 / 114.69 GiB
+the snapshot pool. With the itemised plan and the calibrated 3.4375 GiB reserve the bare and prefix-only fp8 1M variants fit at
+115 GiB; the disk, vision and vision+disk variants **pass the startup check** from about 114.54 / 114.63 / 114.88 GiB
 free, never completed a run, not recommended; use 896k.
 
 ### Verified maximum context (4 slots)
@@ -270,7 +270,7 @@ tools/gpu --exclusive ./target/release/tenyak-serve --model models/inkling-2-min
 | fp8 | 768k | 88.5 / 33.2 | 23.49 | pass; 725k-token prompt, 1,254 s |
 | fp8 | 896k (917,504) | 98.7 / 23.0 | **12.93** | **recommended max**; 840k-token prompt, 1,559 s |
 | fp8 | 960k | 103.8 / 17.8 | 7.91 | absolute max, not recommended; 897k-token prompt, 1,720 s (startup check passes from about 109.57 GiB since #133; not re-run) |
-| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (historical; under the 3.25 GiB reserve the disk, vision or both variants pass the startup check from about 114.35 / 114.44 / 114.69 GiB free, never completed a run, not recommended; use 896k) |
+| fp8 | 1M (model max) | 109.0 / 12.7 | 5.57 | aborted by the watchdog while booting (historical; under the calibrated 3.4375 GiB reserve the disk, vision or both variants pass the startup check from about 114.54 / 114.63 / 114.88 GiB free, never completed a run, not recommended; use 896k) |
 
 Every passing run: four short chats correct, the long answer a correct one-sentence summary of the corpus, the three
 streaming slots kept decoding during the long prefill, a short chat correct afterwards, `oom_kill` unchanged. (The first
@@ -278,7 +278,7 @@ streaming slots kept decoding during the long prefill, a short chat correct afte
 at 512k and the fp8 runs allowed 1,500 tokens.) `memplan`'s headroom overstated the real minimum by 9.5–10.1 GiB in every run
 that completed, so about 18 GiB of old plan headroom is what 8 GiB of real `MemAvailable` took. The rows are historical
 and the `memplan` columns are the old plan's arithmetic, not a measurement:
-[`README.md`](README.md#verified-maximum-context) describes the itemised plan and its provisional allowances.
+[`README.md`](README.md#verified-maximum-context) describes the itemised plan and its calibrated allowances.
 
 ## Boot
 

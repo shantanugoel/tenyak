@@ -19,8 +19,8 @@ use crate::memplan::plan::RowKind;
 use crate::memplan::PLAN_VMM_GRANULARITY;
 
 const GIB: u64 = 1 << 30;
-/// STARTUP_UNMODELED rose from 2 GiB to 3328 MiB (3.25 GiB).
-const BOOT_DELTA: u64 = 1_342_177_280;
+/// STARTUP_UNMODELED rose from 2 GiB to 3520 MiB (3.4375 GiB, #114 D2).
+const BOOT_DELTA: u64 = 1_543_503_872;
 /// The repacked attention copy #133 removed: one `qrg_sink_w` plus `kv_w` per
 /// layer, 24 layers of the real (and fixture) Inkling config.
 const INKLING_ATTN_COPY: u64 = 951_091_200;
@@ -412,7 +412,7 @@ fn published_rows_pin_verdicts_thresholds_and_choices_at_115_gib() {
 fn six_recommended_maxima_boot_at_110_gib() {
     let maxima = [
         ("Q", "bf16", 327680, "dflash2", 110563480248u64 + BOOT_DELTA),
-        ("Q", "fp8", 589824, "dflash2", 110_772_141_752u64),
+        ("Q", "fp8", 589824, "dflash2", 110_973_468_344u64),
         ("F", "bf16", 720896, "dflash2", 111779297976 + BOOT_DELTA),
         ("F", "fp8", 1048576, "dflash2", 98031416504 + BOOT_DELTA),
         ("I", "bf16", 524288, "dspark", 112020039540 - INKLING_ATTN_COPY + BOOT_DELTA),
@@ -466,17 +466,17 @@ fn recommended_dflash2_presets_boot_time_admission_keeps_dense_and_hc_at_115() {
     let p = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
     let m = p.minima();
     let fmt = |b: u64| format!("{:.4}", b as f64 / GIB as f64);
-    assert_eq!(fmt(m.boot), "105.9390");
-    assert_eq!(fmt(m.dense.unwrap()), "116.1989");
-    assert_eq!(fmt(m.hc.unwrap()), "117.8576");
+    assert_eq!(fmt(m.boot), "106.1265");
+    assert_eq!(fmt(m.dense.unwrap()), "116.3864");
+    assert_eq!(fmt(m.hc.unwrap()), "118.0451");
     assert_eq!(p.layout.lazy_extra_bytes, 531_808_256);
     // Inkling fp8 1M with vision and disk passes the startup check from
-    // 114.6910 GiB under the 3.25 GiB reserve after #133 removed one attention
+    // 114.8785 GiB under the 3.4375 GiB reserve after #133 removed one attention
     // copy (D1: passes the startup check, never completed a run, not
     // recommended; use 896k).
     let iinputs = builder_for("I", "fp8", 1048576, "dspark").build();
     let ip = raw_plan(&iinputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
-    assert_eq!(fmt(ip.minima().boot), "114.6910");
+    assert_eq!(fmt(ip.minima().boot), "114.8785");
     assert!(ip.projections.required_refusal.is_none());
     assert!(plan(&iinputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_ok());
     assert_eq!(ip.layout.lazy_extra_bytes, 467_259_504);
@@ -535,7 +535,7 @@ fn f_bf16_768k_mtp_all_variants_refuse_at_115() {
         assert!(p115.projections.required_refusal.is_some());
         assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB)).is_err());
     }
-    // Even the bare prefix-off variant needs more than 115 GiB under 3.25 GiB.
+    // Even the bare prefix-off variant needs more than 115 GiB under 3.4375 GiB.
     let mut b = builder_for("F", "bf16", 786432, "mtp");
     b.prefix = false;
     b.vision = false;
@@ -550,7 +550,7 @@ fn f_bf16_768k_mtp_all_variants_refuse_at_115() {
 #[test]
 fn qwen_bf16_fp8_768k_mtp_prefix_variants_and_inkling_fp8_1m_flip() {
     // Qwen BF16 checkpoint, fp8 KV, 768k MTP: every prefix attachment variant
-    // that was admitted at 115 GiB under 2 GiB now refuses under 3.25 GiB.
+    // that was admitted at 115 GiB under 2 GiB now refuses under 3.4375 GiB.
     let q_cases = [
         (true, false, false, 122_272_957_208u64 + BOOT_DELTA),
         (true, true, false, 122_442_830_616 + BOOT_DELTA),
@@ -588,7 +588,7 @@ fn qwen_bf16_fp8_768k_mtp_prefix_variants_and_inkling_fp8_1m_flip() {
         (true, true, true, 122_756_955_868u64 - INKLING_ATTN_COPY + 501_912 + BOOT_DELTA),
     ];
     // D1: after #133 those three configs pass the startup check at 115 GiB
-    // (114.35 / 114.44 / 114.69 GiB free); they never completed a run and are
+    // (114.54 / 114.63 / 114.88 GiB free); they never completed a run and are
     // not recommended.
     for (prefix, vision, disk, expected_new) in i_cases {
         let mut b = builder_for("I", "fp8", 1048576, "dspark");
@@ -1041,7 +1041,7 @@ fn warm_budget_deltas_follow_the_pool_clamp_and_selected_slab() {
 
 #[test]
 fn old_new_boundaries_at_equality_and_one_byte_including_newly_admitted() {
-    // Bare Q/fp8 640k MTP threshold under the 3.25 GiB reserve
+    // Bare Q/fp8 640k MTP threshold under the 3.4375 GiB reserve
     let mut b = builder_for("Q", "fp8", 655360, "mtp");
     b.prefix = false;
     b.vision = false;
@@ -1051,7 +1051,7 @@ fn old_new_boundaries_at_equality_and_one_byte_including_newly_admitted() {
     let new = 114_722_957_080u64 + BOOT_DELTA;
     let old = 115_616_454_824u64;
     assert_eq!(p.required_min_available, new);
-    assert!(new > old, "the 3.25 GiB reserve closes the former newly admitted interval");
+    assert!(new > old, "the 3.4375 GiB reserve closes the former newly admitted interval");
     assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(new)).is_ok());
     assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(new - 1)).is_err());
     assert!(plan(&inputs, Some(TOTAL_DEFAULT), Some(old)).is_err());
@@ -1098,7 +1098,7 @@ fn optional_floors_warmer_and_negative_headroom_boundaries() {
 
     // negative total-based forecast: optional choices blocked, raw still fits
     let inputs = builder_for("Q", "fp8", 655360, "dflash2").build();
-    let p = raw_plan(&inputs, Some(106 * GIB), None);
+    let p = raw_plan(&inputs, Some(107 * GIB), None);
     assert!(p.projections.required_refusal.is_none());
     assert!(!p.projections.static_choices.dense_coded);
     let h = p.projections.hc.as_ref().unwrap();

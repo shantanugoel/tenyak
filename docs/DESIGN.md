@@ -311,10 +311,10 @@ charges the selected slab plus scratch while background loader staging is gone
 (the foreground staging pair persists). `Engine::build`, `memplan` and
 `tenyak-serve` all project this object; the old `Qwen4Plan`/`dflash_bytes` and
 ad-hoc coded/prefix guards are gone. `memguard::MarginPolicy` owns the one
-startup allowance `STARTUP_UNMODELED = 3328 MiB` (3.25 GiB = 3,489,660,928 B;
-provisional until #114; user-approved after the #113 policy decisions, 18-row
-comparison, six boot smokes and max-context replays), the 8 GiB optional
-floor and HC's 1 GiB live drift (9 GiB). Under this reserve some published
+calibrated startup allowance `STARTUP_UNMODELED = 3520 MiB` (3.4375 GiB =
+3,690,987,520 B; #114 D2: `U = max(3.25 GiB, ceil_64MiB(max R_boot over the
+counted runs) + 256 MiB)`, one constant for both models, max counted `R_boot`
+3,414,553,416 B), the 8 GiB optional floor and HC's 1 GiB live drift (9 GiB). Under this reserve some published
 configurations need more than 115 GiB free and refuse there; the list is in
 [the benchmark notes](bench/README.md#verified-maximum-context). The README's
 recommended contexts still boot at 110 GiB. Static capacity uses `total`: `required peak + U`. Optional
