@@ -24,7 +24,7 @@
 //!   choice still decoding;
 //!   a waiting choice cancelled before it starts, and the rest unaffected;
 //! * `max_new_tokens` 0: every choice ends without a token;
-//! * speculative decoding (MTP k = 1 and 3; DFlash2 with `TENYAK_DFLASH`):
+//! * speculative decoding (MTP k = 1 and 3; DFlash2 with `--drafter dflash2`):
 //!   the choices of `n = 4` and `n = 6` are token-identical to plain.
 //!
 //! Negative controls: a fork that copies the rows but not the running state,
@@ -38,7 +38,7 @@
 //!
 //! ```text
 //! tools/gpu ./target/release/forkcheck tools/oracle/tiny-model-mtp
-//! TENYAK_DFLASH=models/dflash2 tools/gpu ./target/release/forkcheck models/qwen4-35b-a3b
+//! tools/gpu ./target/release/forkcheck models/qwen4-35b-a3b --drafter dflash2 --drafter-dir models/dflash2
 //! tools/gpu --exclusive ./target/release/forkcheck models/qwen4-35b-a3b --bench 4096,16384
 //! ```
 
@@ -47,6 +47,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::prefix::PrefixConfig;
 use tenyak_engine::scheduler::{FinishReason, ForkFault, ForkInfo, RequestHooks, SPEC_MAX_ROWS};
 use tenyak_engine::{Engine, Scheduler};
@@ -277,7 +278,7 @@ fn bench(dir: &Path, lens: &[usize]) {
         doc.iter().map(|&t| if (t as usize) < vocab { t } else { 8 + t % (vocab as u32 - 9) }).collect()
     };
     let max = lens.iter().copied().max().unwrap_or(0);
-    let mut eng = Some(Engine::new(dir, 16384, 4, max + 64, SPEC_MAX_ROWS).expect("engine"));
+    let mut eng = Some(checkkit::build(checkkit::options(dir, 16384, 4, max + 64, SPEC_MAX_ROWS)).expect("engine"));
     println!("| prompt | n=1 | n=4: first choice / all 4 | 4 requests of n=1: first / all 4 |");
     println!("|---|---|---|---|");
     for &len in lens {
@@ -317,7 +318,8 @@ fn bench(dir: &Path, lens: &[usize]) {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: forkcheck <model-dir> [--bench L[,L...]]");
         std::process::exit(2);
@@ -351,7 +353,7 @@ fn main() {
             .collect();
         doc[1031..1031 + 2600].to_vec()
     };
-    let eng = Engine::new(dir, budget, 4, max_len, SPEC_MAX_ROWS).expect("engine");
+    let eng = checkkit::build(checkkit::options(dir, budget, 4, max_len, SPEC_MAX_ROWS)).expect("engine");
     let has_head = eng.mtp().is_some();
     let has_dspark = eng.drafter_caps().name == "dspark";
     let mut ctx = Ctx { eng: Some(eng), budget, chunk, pcfg, m };
@@ -545,9 +547,9 @@ fn main() {
     for (name, k) in &runs {
         check_spec(name, &mut ctx, *k, &mut fail);
     }
-    if let Ok(df) = std::env::var("TENYAK_DFLASH") {
+    if let Some(df) = ctx.eng.as_ref().and_then(|e| e.planned_dflash()).map(Path::to_path_buf) {
         let mut e = ctx.eng.take().unwrap();
-        e.enable_dflash(Path::new(&df), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+        e.enable_dflash(&df, tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
         ctx.eng = Some(e);
         let p = ctx.group(&prompt, 4, m, true, 0, true, none, &[]);
         let same = p.outs == a.outs;

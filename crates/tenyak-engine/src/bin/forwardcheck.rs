@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use knobs::Ns;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::golden::Golden;
-use tenyak_engine::Engine;
 use tenyak_model::{Config, ModelArch, ModelConfig, ModelStore};
 
 #[path = "oracle_bounds/mod.rs"]
@@ -140,7 +140,8 @@ fn write_injections(g: &Golden, dir: &Path) {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 3 {
         eprintln!("usage: forwardcheck <model-dir> <oracle-dump-dir> [fp32-dump-dir] [inject-dir]");
         std::process::exit(2);
@@ -298,7 +299,7 @@ fn run_inkling2(
         assert_eq!(bin_logits, sf_logits, "logits.bin vs forward.safetensors mismatch");
     }
 
-    let mut engine = Engine::new(model_dir, t, 4, t.max(512), t).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model_dir, t, 4, t.max(512), t)).expect("engine");
     engine.set_capture(true);
 
     write_inkling2_injections(&g, n_visits, &inject_dir);
@@ -745,7 +746,7 @@ fn run_qwen4(
         + tc.linear_value_head_dim * tc.linear_num_value_heads;
     let k = tc.linear_conv_kernel_dim;
 
-    let mut engine = Engine::new(model_dir, t, 2, 512, t).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model_dir, t, 2, 512, t)).expect("engine");
     engine.set_capture(true);
 
     // Two runs of the same input.  The first replays the goldens' own discrete

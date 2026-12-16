@@ -8,7 +8,7 @@
 //! ./target/release/mmcheck ... --inject-vision refdata/oracle/vision   # upstream's tower stream
 //! ./target/release/mmcheck ... --spec 160          # speculative decoding after an image (below)
 //! ./target/release/mmcheck models/qwen4-35b-a3b refdata/mm/video-ref   # a video (mm_video_dump.py)
-//! TENYAK_DFLASH=models/dflash2 ./target/release/mmcheck ... --spec 160
+//! ./target/release/mmcheck ... --spec 160 --drafter dflash2 --drafter-dir models/dflash2
 //! ```
 //!
 //! `--spec N` runs the scheduler instead: the image request alone, then the
@@ -39,10 +39,11 @@
 
 use std::path::Path;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::golden::Golden;
 use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
-use tenyak_engine::{Engine, Scheduler};
+use tenyak_engine::Scheduler;
 use tenyak_model::{Config, ModelArch, ModelConfig};
 
 fn argmax(v: &[f32]) -> usize {
@@ -57,7 +58,8 @@ fn argmax(v: &[f32]) -> usize {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 3 {
         eprintln!("usage: mmcheck <model-dir> <ref-dir> [--image PNG] [--spec N]");
         std::process::exit(2);
@@ -126,7 +128,7 @@ fn main() {
     }
 
     let max_len = t + gen.len() + 16;
-    let mut e = Engine::new(dir, t, 1, max_len, t).expect("engine");
+    let mut e = checkkit::build(checkkit::options(dir, t, 1, max_len, t)).expect("engine");
     // a text-only control run has an empty grid
     let images: Vec<ImageInput> = if inputs.is_empty() {
         Vec::new()
@@ -280,15 +282,15 @@ fn spec_check(dir: &Path, ids: &[u32], images: Vec<ImageInput>, image_token: u64
 
     let slots = 3;
     let budget = 2 * ids.len() + text.len() + SPEC_MAX_ROWS;
-    let mut e = Engine::new(dir, budget, slots, ids.len() + n + 32, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS))
+    let mut e = checkkit::build(checkkit::options(dir, budget, slots, ids.len() + n + 32, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)))
         .expect("engine");
     let max_patches = images.iter().map(|x| (x.grid[0] * x.grid[1] * x.grid[2]) as usize).max().expect("an image");
     e.enable_vision(max_patches).expect("vision");
-    let dflash = e.enable_dflash_from_env().expect("dflash");
+    let dflash = e.enable_planned_dflash().expect("dflash");
     let mut sched = Scheduler::new(e, budget, budget).expect("scheduler");
     let k0 = sched.speculative();
     if k0 == 0 {
-        println!("speculation is off in this build/environment (TENYAK_SPEC_K=0?)");
+        println!("speculation is off (`--spec-k 0`?)");
         return false;
     }
     let drafter = if dflash { "DFlash2" } else { "MTP" };
@@ -414,7 +416,7 @@ fn run_inkling2(dir: &Path, ref_dir: &Path, mcfg: &ModelConfig, args: &[String])
     let n_steps = dec_ids.len();
     let max_len = t + n_steps + 16;
 
-    let mut e = Engine::new(dir, t, 1, max_len, t).expect("engine");
+    let mut e = checkkit::build(checkkit::options(dir, t, 1, max_len, t)).expect("engine");
     e.enable_vision(max_patches).expect("enable_vision");
 
     let rows: Vec<usize> = (0..t).collect();
@@ -525,13 +527,7 @@ fn spec_check_inkling2(
 
     let slots = 3;
     let budget = 2 * ids.len() + text.len() + SPEC_MAX_ROWS;
-    let mut e = Engine::new(
-        dir,
-        budget,
-        slots,
-        ids.len() + n + 32,
-        slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS),
-    )
+    let mut e = checkkit::build(checkkit::options(dir, budget, slots, ids.len() + n + 32, slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS)))
     .expect("engine");
     let n_tokens = images
         .iter()

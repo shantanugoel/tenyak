@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use knobs::Ns;
 
 use tenyak_cuda::DeviceBuf;
+use tenyak_engine::checkkit;
 use tenyak_engine::golden::Golden;
-use tenyak_engine::Engine;
 use tenyak_model::Config;
 
 /// Largest elementwise disagreement between two equally shaped tensors.
@@ -115,7 +115,8 @@ fn compare_terms(
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 3 {
         eprintln!("usage: mtpcheck <model-dir> <mtp-dump-dir> [inject-dir]");
         std::process::exit(2);
@@ -144,7 +145,7 @@ fn main() {
     let hdim = tc.hc_count * tc.hidden_size;
     assert_eq!(trunk_hidden.len(), t * hdim);
 
-    let mut engine = Engine::new(model_dir, t.max(8), 2, 512, t).expect("engine");
+    let mut engine = checkkit::build(checkkit::options(model_dir, t.max(8), 2, 512, t)).expect("engine");
     if engine.mtp().is_none() {
         eprintln!("this checkpoint has no MTP head");
         std::process::exit(1);

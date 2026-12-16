@@ -25,7 +25,7 @@
 //!   different images behind the same text), when the checkpoint has a
 //!   vision tower;
 //! * speculative decoding after hits (MTP k = 1 and 3, greedy and sampled;
-//!   DFlash2 with `TENYAK_DFLASH`) commits the same tokens as plain decoding.
+//!   DFlash2 with `--drafter dflash2`) commits the same tokens as plain decoding.
 //!
 //! Across slots (the engine has 4):
 //!
@@ -67,13 +67,14 @@
 //!
 //! ```text
 //! tools/gpu ./target/release/prefixcheck tools/oracle/tiny-model-mtp
-//! TENYAK_DFLASH=models/dflash2 tools/gpu ./target/release/prefixcheck models/qwen4-35b-a3b
+//! tools/gpu ./target/release/prefixcheck models/qwen4-35b-a3b --drafter dflash2 --drafter-dir models/dflash2
 //! ```
 
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::forward::ImageInput;
 use tenyak_engine::prefix::{Admission, CachePoint, CopyFault, EvictPolicy, Fault, IdentityTweak, PrefixConfig, RestoreFault, REPLY_KEEP};
 use tenyak_engine::prefixstore::{StoreFault, BLOCK};
@@ -925,7 +926,8 @@ fn synthetic_text_from(vocab: usize, image: Option<u64>, video: Option<u64>, eos
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: prefixcheck <model-dir> [--faults]");
         std::process::exit(2);
@@ -987,7 +989,7 @@ fn main() {
         Prompts { p1: text(0, 2600), x: text(1, 300), y: text(2, 200), z: text(3, 2000), m }
     };
 
-    let mut eng = Engine::new(dir, budget, 4, max_len, SPEC_MAX_ROWS).expect("engine");
+    let mut eng = checkkit::build(checkkit::options(dir, budget, 4, max_len, SPEC_MAX_ROWS)).expect("engine");
     // (the tiny model's vision config is not one the engine's tower supports)
     let has_vision = has_vision && eng.enable_vision(256).map_err(|e| println!("images: no vision tower ({e})")).is_ok();
     let has_head = eng.mtp().is_some();
@@ -1741,9 +1743,9 @@ fn main() {
         reply_check(&mut ctx, &rp, 1, "DSpark", Some(&plain_a), true, false, &mut fail);
         check_spec("DSpark sampled", &mut ctx, 1, true, &mut fail);
     }
-    if let Ok(df) = std::env::var("TENYAK_DFLASH") {
+    if let Some(df) = ctx.eng.as_ref().and_then(|e| e.planned_dflash()).map(Path::to_path_buf) {
         let mut e = ctx.eng.take().unwrap();
-        e.enable_dflash(Path::new(&df), tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
+        e.enable_dflash(&df, tenyak_engine::dflash::MAX_BLOCK).expect("dflash");
         ctx.eng = Some(e);
         // plain decoding with the drafter loaded (its ring is now in every
         // snapshot) must not change, and DFlash2 must match it
@@ -1825,7 +1827,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     // ---- section 1: a store copy failure leaks no blocks -----------------
     // (one 2-slot engine, handed from scheduler to scheduler)
     let pcfg1 = PrefixConfig { checkpoints: 4, tail_min_prompt: 48, tail: 4, min_spacing: 64, min_split: 16, store_bytes: 32 << 20, ..PrefixConfig::default() };
-    let mut eng = Engine::new(dir, 32, 2, 1024, SPEC_MAX_ROWS).expect("engine");
+    let mut eng = checkkit::build(checkkit::options(dir, 32, 2, 1024, SPEC_MAX_ROWS)).expect("engine");
     let n_ranges = eng.store_range_count();
     let n_pieces = eng.prefix_piece_count();
     let per_tok = eng.kv_token_bytes();
@@ -1985,7 +1987,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     let long_len = BLOCK / per_tok + 64;
     let faults_max_len = (long_len + 512).max(2560);
     let pcfg2 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 4 * BLOCK, ..PrefixConfig::default() };
-    let eng2 = Engine::new(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS).expect("engine");
+    let eng2 = checkkit::build(checkkit::options(dir, 256, 4, faults_max_len, SPEC_MAX_ROWS)).expect("engine");
     let mut sc = Scheduler::new(eng2, 256, 256).expect("scheduler");
     if sc.engine().drafter_caps().max_k > 0 {
         sc.set_speculative(1);
@@ -2050,7 +2052,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     drop(sc);
 
     // ---- section 3: a spill that does not fit keeps the superseded entry --
-    let eng3 = Engine::new(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS).expect("engine");
+    let eng3 = checkkit::build(checkkit::options(dir, 256, 1, faults_max_len, SPEC_MAX_ROWS)).expect("engine");
     // The store holds exactly one short live end (its rows plus its snapshot),
     // whatever that costs on this model: X1's spill is then skipped while T1
     // is protected, and M1's spill of the long T2 does not fit at all.
@@ -2163,7 +2165,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     let u2 = text(32, 20);
     let mut s4_ok = 0usize;
     for (name, arm_copy) in [("CopyFault", true), ("RestoreFault", false)] {
-        let eng4 = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let eng4 = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
         let mut sc = Scheduler::new(eng4, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(pcfg4.clone()).expect("prefix cache");
         sc.prefix_cache_mut().expect("a cache").set_record(true);
@@ -2218,7 +2220,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
 
     // ---- section 5: a failed store resume still frees its slot -----------
     let pcfg5 = PrefixConfig { checkpoints: 0, tail_min_prompt: 4096, tail: 4, min_spacing: 4096, min_split: 4096, store_bytes: 16 << 20, ..PrefixConfig::default() };
-    let mut eng5 = Engine::with_kv_cache(dir, 32, 2, 256, SPEC_MAX_ROWS, Some(64 << 20)).expect("engine");
+    let mut eng5 = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS).kv_pool(Some(64 << 20))).expect("engine");
     let unit = eng5.kv_fresh(255);
     eng5.set_kv_budget(unit).expect("budget");
     let mut sc = Scheduler::new(eng5, 32, 16).expect("scheduler");
@@ -2289,8 +2291,8 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     let make_disk_entry = |dir_p: &std::path::Path, seed_id: usize, kv: Option<tenyak_engine::KvDtype>, trust: bool|
      -> (Vec<u32>, Vec<u32>, std::path::PathBuf) {
         let eng = match kv {
-            Some(dt) => Engine::with_kv_options(dir, 32, 2, 256, SPEC_MAX_ROWS, None, dt).expect("engine"),
-            None => Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine"),
+            Some(dt) => checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS).kv_pool(None).kv_dtype(dt)).expect("engine"),
+            None => checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine"),
         };
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
@@ -2324,7 +2326,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         p1_t2.extend(&p1_reply);
         p1_t2.extend(text(seed_id + 9, 12));
         drop(sc);
-        let eng_cold = Engine::new(dir, 32, 1, 256, SPEC_MAX_ROWS).expect("engine cold");
+        let eng_cold = checkkit::build(checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS)).expect("engine cold");
         let mut sc_cold = Scheduler::new(eng_cold, 32, 16).expect("sched cold");
         let id = sc_cold.submit(p1_t2.clone(), 4);
         while !sc_cold.is_idle() {
@@ -2341,7 +2343,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         let f = std::fs::OpenOptions::new().write(true).open(&fpath).expect("open");
         f.set_len(2048).expect("truncate");
         drop(f);
-        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
@@ -2366,7 +2368,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         let mut bytes = std::fs::read(&fpath).expect("read");
         bytes[32] ^= 0x01;
         std::fs::write(&fpath, &bytes).expect("write");
-        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
@@ -2390,7 +2392,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         let flip_off = bytes.len() - 4096;
         bytes[flip_off] ^= 0x80;
         std::fs::write(&fpath, &bytes).expect("write");
-        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
@@ -2423,13 +2425,13 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     {
         let d = fault_dir.join("fp-mismatch");
         let (_, _, fpath) = make_disk_entry(&d, 90, None, false);
-        let cur_dt = Engine::new(dir, 32, 1, 256, SPEC_MAX_ROWS).expect("eng").kv_dtype();
+        let cur_dt = checkkit::build(checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS)).expect("eng").kv_dtype();
         let other_dt = if cur_dt == tenyak_engine::KvDtype::Fp8 {
             tenyak_engine::KvDtype::Bf16
         } else {
             tenyak_engine::KvDtype::Fp8
         };
-        let eng_other = Engine::with_kv_options(dir, 32, 2, 256, SPEC_MAX_ROWS, None, other_dt).expect("other engine");
+        let eng_other = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS).kv_pool(None).kv_dtype(other_dt)).expect("other engine");
         let mut sc = Scheduler::new(eng_other, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
@@ -2475,7 +2477,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     // Open `d` as another build, run `p` through it and report what it did.
     let open_and_run = |d: &std::path::Path, p: &[u32], tweak: Option<IdentityTweak>, trust: bool, prune: bool|
      -> Result<(tenyak_engine::prefixstore::StoreStats, Vec<u32>, Admission), String> {
-        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
         let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc.enable_prefix_cache(PrefixConfig {
             store_bytes: 0,
@@ -2600,7 +2602,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
     // 7g. The prune: only this model's stale entries, only with the directory to itself.
     {
         // another model's entry, from a different KV dtype (the 6d control, in a fresh dir)
-        let cur_dt = Engine::new(dir, 32, 1, 256, SPEC_MAX_ROWS).expect("eng").kv_dtype();
+        let cur_dt = checkkit::build(checkkit::options(dir, 32, 1, 256, SPEC_MAX_ROWS)).expect("eng").kv_dtype();
         let other_dt = if cur_dt == tenyak_engine::KvDtype::Fp8 {
             tenyak_engine::KvDtype::Bf16
         } else {
@@ -2610,7 +2612,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
         let (_, _, f7g_other) = make_disk_entry(&d7g_other, 170, Some(other_dt), false);
 
         // refused while a normal tier has the directory open, and nothing is touched
-        let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+        let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
         let mut sc_open = Scheduler::new(eng, 32, 16).expect("scheduler");
         sc_open
             .enable_prefix_cache(PrefixConfig {
@@ -2641,7 +2643,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
             ("7g prune other-model v2", &d7e2, &f7e2, None, 0u64),
             ("7g prune other KV", &d7g_other, &f7g_other, None, 0u64),
         ] {
-            let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+            let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
             let mut sc = Scheduler::new(eng, 32, 16).expect("scheduler");
             if let Err(e) = sc.enable_prefix_cache(PrefixConfig {
                 store_bytes: 0,
@@ -2666,7 +2668,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
             // is only possible if the pruner really downgraded `LOCK_EX` to
             // `LOCK_SH` (a released lock would pass this too, which the next
             // check rules out).
-            let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+            let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
             let mut sc2 = Scheduler::new(eng, 32, 16).expect("scheduler");
             if let Err(e) = sc2.enable_prefix_cache(PrefixConfig {
                 store_bytes: 0,
@@ -2678,7 +2680,7 @@ fn run_faults(dir: &Path, cfg: &ModelConfig) {
             }
             drop(sc2);
             // ... and the pruner still holds the lock: a second prune is refused.
-            let eng = Engine::new(dir, 32, 2, 256, SPEC_MAX_ROWS).expect("engine");
+            let eng = checkkit::build(checkkit::options(dir, 32, 2, 256, SPEC_MAX_ROWS)).expect("engine");
             let mut sc3 = Scheduler::new(eng, 32, 16).expect("scheduler");
             match sc3.enable_prefix_cache(PrefixConfig {
                 store_bytes: 0,

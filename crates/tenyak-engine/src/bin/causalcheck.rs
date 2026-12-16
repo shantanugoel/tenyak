@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use tenyak_engine::Engine;
+use tenyak_engine::checkkit;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -19,7 +19,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     let model = Path::new(&args[1]);
     let ids: Vec<u32> = std::fs::read_to_string(arg(&args, "--ids").expect("--ids"))
         .expect("ids")
@@ -29,7 +30,7 @@ fn main() {
     let n1: usize = arg(&args, "--n1").map(|v| v.parse().unwrap()).unwrap_or(1024);
     let n2: usize = arg(&args, "--n2").map(|v| v.parse().unwrap()).unwrap_or(2048);
     let all = args.iter().any(|a| a == "--all");
-    let mut e = Engine::new(model, n2, 2, n2 + 1, n2).expect("engine");
+    let mut e = checkkit::build(checkkit::options(model, n2, 2, n2 + 1, n2)).expect("engine");
     let v = e.unpadded_vocab_size();
     let a = e.new_sequence().unwrap();
     let b = e.new_sequence().unwrap();

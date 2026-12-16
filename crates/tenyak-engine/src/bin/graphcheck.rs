@@ -29,6 +29,7 @@
 
 use std::path::Path;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::benchprompt::fold_into_vocab;
 use tenyak_engine::{benchstate, Engine, GraphStats};
 use tenyak_model::{ModelArch, ModelConfig};
@@ -334,7 +335,8 @@ fn longest_slot(groups_per_call: &[&[usize]]) -> usize {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     let model = Path::new(&args[1]);
     let plen = arg(&args, "--prompt", 300);
     let steps = arg(&args, "--steps", 12);
@@ -375,7 +377,7 @@ fn main() {
     }
     let max_tokens = plen.max(64);
     let max_len = (plen + 5 * steps + 16).max(longest + 16);
-    let mut e = Engine::new(model, max_tokens, SLOTS, max_len, 64).expect("engine");
+    let mut e = checkkit::build(checkkit::options(model, max_tokens, SLOTS, max_len, 64)).expect("engine");
 
     // Warm once, free every slot and wait for the steady state before measuring.
     {

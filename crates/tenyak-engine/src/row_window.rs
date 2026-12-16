@@ -14,7 +14,7 @@
 //! | `TENYAK_HC_SMALL_MAX_T` | the unfused hyper-connection path |
 //!
 //! `1..window` is always refused, `0` only while speculating (a drafter is configured and
-//! `TENYAK_SPEC_K > 0`), a value that is not a non-negative integer always, and `>= window` never:
+//! `spec_k` (`--spec-k`) above 0), a value that is not a non-negative integer always, and `>= window` never:
 //! above the window the kernels refuse the shape and fall back, which leaves the window alone.
 //!
 //! All three share one grammar, `ty_row_knob_parse` in `kernels/tenyak_skinny.cu`, so a typo is an
@@ -100,7 +100,7 @@ pub(crate) fn check_knob(k: Knob, v: Result<usize, String>, speculating: bool) -
         Ok(0) if speculating => Err(format!(
             "{env}=0 while speculating: 0 means {}, which is not guaranteed row-invariant across \
              verify batch sizes, so speculative output can differ from plain; use >= {w}, or turn \
-             speculation off (TENYAK_SPEC_K=0, TENYAK_MTP=0 or --drafter off)",
+             speculation off (--spec-k 0 or --drafter off)",
             k.zero_means()
         )),
         Ok(0) => Ok(()),
@@ -120,13 +120,13 @@ pub fn row_window_ok(speculating: bool) -> Result<(), String> {
 }
 
 /// Whether an engine with (or about to get) a drafter will speculate: the drafter exists and
-/// `spec_k` ([`crate::Engine::spec_k`]) is not 0.
+/// `spec_k` (`--spec-k`) is not 0.
 pub fn speculating(drafter: bool, spec_k: usize) -> bool {
     drafter && spec_k > 0
 }
 
 /// The check every engine entry runs before it opens any weights: [`row_window_ok`] for an engine
-/// that will speculate when `drafter` is true and `spec_k` is not 0.
+/// that will speculate when `drafter` is true and `spec_k` (`--spec-k`) is not 0.
 pub fn start_check(drafter: bool, spec_k: usize) -> Result<(), String> {
     row_window_ok(speculating(drafter, spec_k))
 }
