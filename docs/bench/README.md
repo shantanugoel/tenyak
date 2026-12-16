@@ -215,7 +215,7 @@ share of the output; on the 400–1000-token turns the slice is worth under 1%.
 
 ### Prompt lookup (#61)
 
-DFlash2, `--decode 1024`, passes 2–3, `TENYAK_LOOKUP_MIN=6 TENYAK_LOOKUP_K=15`, the model always drafting,
+DFlash2, `--decode 1024`, passes 2–3, min match 6 and draft length 15, the model always drafting,
 alternated with lookup off, 2 rounds, weight holder, tokens identical to plain.
 The control rows were measured with a since-removed option that skipped the model's draft on a strong, proven
 match (they hardly ever propose a lookup draft, so it makes no difference there); for the copy prompts it gave

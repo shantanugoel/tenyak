@@ -235,7 +235,7 @@ impl Scheduler {
     }
 
     /// Prompt-lookup drafting for the requests admitted from now on (see
-    /// [`LookupCfg`]); the default is `TENYAK_LOOKUP*`.
+    /// [`LookupCfg`]); the default is [`LookupCfg::from_env`]'s.
     pub fn set_lookup(&mut self, cfg: LookupCfg) {
         self.lookup_cfg = cfg;
     }

@@ -50,21 +50,18 @@ pub struct LookupCfg {
 }
 
 impl LookupCfg {
+    /// Lookup off, with the sizes the request's drafts have when it is on: a match of 6 tokens
+    /// proposes up to 15, which fills the verify window with its input row (the best of the grid
+    /// in `docs/research/README.md`, "Prompt lookup inside the 16-row verify").
     pub const OFF: Self = Self { on: false, min: 6, k: crate::ROW_INVARIANT_MAX_T - 1, strong: 16, full_width: false };
 
-    /// `TENYAK_LOOKUP` (0/1), `TENYAK_LOOKUP_MIN`, `TENYAK_LOOKUP_K`.
+    /// [`Self::OFF`], on unless `TENYAK_LOOKUP` is unset or `0`.
     pub fn from_env() -> Self {
-        let num = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let flag = |k: &str, d: bool| std::env::var(k).map_or(d, |v| v != "0");
-        Self {
-            on: flag("TENYAK_LOOKUP", Self::OFF.on),
-            min: num("TENYAK_LOOKUP_MIN", Self::OFF.min).max(NGRAM),
-            k: num("TENYAK_LOOKUP_K", Self::OFF.k).clamp(1, crate::ROW_INVARIANT_MAX_T - 1),
-            strong: Self::OFF.strong,
-            full_width: false,
-        }
+        Self { on: std::env::var("TENYAK_LOOKUP").map_or(Self::OFF.on, |v| v != "0"), ..Self::OFF }
     }
 }
+
+const _: () = assert!(LookupCfg::OFF.min >= NGRAM);
 
 #[derive(Clone)]
 pub(crate) struct Proposal {
@@ -247,6 +244,24 @@ impl Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_draft_needs_six_matching_tokens_and_fills_the_verify_window() {
+        let cfg = LookupCfg::OFF;
+        let base: Vec<u32> = (100..130).collect();
+        // `base`, then its first `n` tokens again
+        let repeat = |n: usize| {
+            let mut h = base.clone();
+            h.push(999);
+            h.extend_from_slice(&base[..n]);
+            h
+        };
+        assert!(Lookup::new(repeat(5), 0).propose(cfg.k, cfg.min).is_none());
+        let p = Lookup::new(repeat(6), 0).propose(cfg.k, cfg.min).expect("a match of 6");
+        assert_eq!(p.match_len, 6);
+        assert_eq!(p.toks.len() + 1, crate::ROW_INVARIANT_MAX_T);
+        assert_eq!(p.toks, base[6..21]);
+    }
 
     /// A reference: every occurrence of the suffix's last `NGRAM` tokens, the
     /// longest backward match, newest on ties (no chain limit).
