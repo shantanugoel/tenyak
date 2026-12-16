@@ -29,6 +29,7 @@ import json
 import os
 import pathlib
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -101,6 +102,9 @@ try:
 except BlockingIOError:
     print("held")
 """
+
+
+WAITING_RE = re.compile(r"^\[quiet\] waiting for the (?:shared|exclusive) quiet window \(([^)]*)\)(?: for .*)?$")
 
 
 def scrub_env(extra=None):
@@ -191,6 +195,8 @@ class QuietTest(unittest.TestCase):
         self.roots = Roots(self.id().rsplit(".", 1)[-1])
         self.main, self.wt = self.roots.main, self.roots.wt
         self.owned = set()
+        self._pending = {}  # pid -> every stdout byte read by wait_blocked (for finish)
+        self._wait_next = {}  # pid -> complete lines already examined
         self._env, self._cwd = dict(os.environ), os.getcwd()
         self._sigs = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGALRM)}
         self._itimer = signal.getitimer(signal.ITIMER_REAL)
@@ -233,13 +239,16 @@ class QuietTest(unittest.TestCase):
         code = ("import os, signal, sys\n"
                 f"signal.signal(signal.SIGHUP, {int(sighup)})\n"
                 f"signal.signal(signal.SIGTERM, {int(sigterm)})\n"
+                "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
                 "os.execvp(sys.argv[1], sys.argv[1:])\n")
         return self.spawn([sys.executable, "-c", code, *argv], **kw)
 
     def finish(self, p, timeout=30):
-        out = p.communicate(timeout=timeout)[0]
+        pre = self._pending.pop(p.pid, b"").decode("utf-8", "replace")
+        self._wait_next.pop(p.pid, None)
+        out = p.communicate(timeout=timeout)[0] or ""
         self.owned.discard(p.pid)
-        return p.returncode, out
+        return p.returncode, pre + out
 
     def run_tool(self, argv, **kw):
         return self.finish(self.spawn(argv, **kw))
@@ -277,6 +286,64 @@ class QuietTest(unittest.TestCase):
                     return float(t)
             time.sleep(0.02)
         self.fail(f"no {label} {what} in {self.events()}")
+
+    def _wait_fail(self, p, path, want, why):
+        raw = self._pending.get(p.pid, b"")
+        captured = raw.decode("utf-8", "replace").splitlines()
+        self.fail(f"wait_blocked for {os.path.realpath(path)} (pid {p.pid}, status {p.poll()}): {why}; "
+                  f"expected {want!r}; captured lines: {captured[-20:]}")
+
+    def wait_blocked(self, p, path, timeout=20.0):
+        """Wait for `p` to print `[quiet] waiting for the shared quiet window (<path>)`
+        for this exact resolved path.  One bounded os.read per selector readiness event;
+        every byte read from this child is kept per PID for finish() and for a second
+        wait (`r` waits on turn, then on quiet) without touching the blocking fd."""
+        want = f"[quiet] waiting for the shared quiet window ({os.path.realpath(path)})"
+        fd = p.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        checked = self._wait_next.get(p.pid, 0)
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                raw = self._pending.get(p.pid, b"")
+                complete = raw.split(b"\n")[:-1]
+                while checked < len(complete):
+                    line = complete[checked].decode("utf-8", "replace").rstrip("\r")
+                    checked += 1
+                    self._wait_next[p.pid] = checked
+                    if line == want or line.startswith(want + " for "):
+                        return line
+                    m = WAITING_RE.fullmatch(line)
+                    if m:
+                        self._wait_fail(p, path, want, f"message names another path {m.group(1)!r}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._wait_fail(p, path, want, f"timed out after {timeout:.1f} s")
+                if not sel.select(timeout=remaining):
+                    self._wait_fail(p, path, want, f"timed out after {timeout:.1f} s")
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=0.5)
+                    self._wait_fail(p, path, want, "child closed its output before the message")
+                self._pending[p.pid] = raw + chunk
+
+    def reap(self, *procs):
+        """Exceptional cleanup: kill still-live owned test children, reap any already
+        exited one, and forget their buffers (only PIDs this test spawned)."""
+        for p in procs:
+            if p is None:
+                continue
+            if p.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(p.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                p.wait(timeout=10)
+            with contextlib.suppress(Exception):
+                p.stdout.close()
+            self._pending.pop(p.pid, None)
+            self._wait_next.pop(p.pid, None)
+            self.owned.discard(p.pid)
 
     def probe(self, path):
         rc, out = self.run_tool([self.roots.script("probe.py"), path])
@@ -471,39 +538,111 @@ class QuietTest(unittest.TestCase):
         quiet = self.roots.quiet(self.main, "gpu.quiet.lock")
         turn = self.roots.quiet(self.main, "gpu.quiet.turn.lock")
         wrapper = os.path.join(self.main, "tools", "quiet")
-        h = self.holder(quiet, "ex")  # exclusive: even a shared job has to wait
-        try:
-            # the dispositions are set explicitly: under `nohup` the child would inherit
-            # SIG_IGN for SIGHUP and the signal below would do nothing at all
-            w = self.spawn_signalled(["python3", wrapper, "sleep", "30"])  # admission: waits for the quiet lock
-            time.sleep(0.5)
-            r = self.worker(self.main, "shared", "r", hold=0.05, timeout=60)  # waits for the turn
-            time.sleep(0.5)
-            self.assertEqual(self.probe(turn), "held")
-            w.send_signal(signal.SIGTERM)
-            rc, out = self.finish(w)
-            self.assertEqual(rc, 128 + signal.SIGTERM, f"admission must unwind as SystemExit(128+signum): {out}")
-            self.release(h)  # the reader behind the dead writer now gets in
-            self.finish(r)
-            self.assertEqual(self.probe(quiet), "free")
-            self.assertEqual(self.probe(turn), "free")
-        finally:
-            if h.poll() is None:
+        with self.subTest(signal="SIGTERM"):
+            h = self.holder(quiet, "ex")  # exclusive: even a shared job has to wait
+            w = r = None
+            try:
+                # the dispositions are set explicitly: under `nohup` the child would inherit
+                # SIG_IGN for SIGHUP and the signal below would do nothing at all
+                w = self.spawn_signalled(["python3", wrapper, "sleep", "30"])
+                self.wait_blocked(w, quiet)  # admission is queued, handlers installed
+                r = self.worker(self.main, "shared", "r-term", hold=0.05, timeout=60)
+                self.wait_blocked(r, turn)  # behind w's turn, not merely "held"
+                self.assertEqual(self.probe(turn), "held")
+                w.send_signal(signal.SIGTERM)
+                rc, out = self.finish(w)
+                self.assertEqual(rc, 128 + signal.SIGTERM,
+                                 f"admission must unwind as SystemExit(128+signum): {out}")
+                self.wait_blocked(r, quiet)  # the reader now waits behind h, not a sleep
                 self.release(h)
+                h = None
+                rc, out = self.finish(r)
+                self.assertEqual(rc, 0, out)
+                ev = [what for t, lab, what in self.events() if lab == "r-term"]
+                self.assertIn("acquired", ev)
+                self.assertIn("released", ev)
+                self.assertEqual(self.probe(quiet), "free")
+                self.assertEqual(self.probe(turn), "free")
+                rc, out = self.run_tool(["python3", wrapper, "true"])
+                self.assertEqual(rc, 0, out)
+            finally:
+                self.reap(w, r)
+                if h is not None:
+                    self.release(h)
         for sig, code in ((signal.SIGHUP, 128 + signal.SIGHUP), (signal.SIGINT, -signal.SIGINT),
                           (signal.SIGKILL, -signal.SIGKILL)):
-            h = self.holder(quiet, "ex")
-            try:
-                w = self.spawn_signalled(["python3", wrapper, "sleep", "30"])
-                time.sleep(0.5)
-                w.send_signal(sig)
-                rc, out = self.finish(w)
-                self.assertEqual(rc, code, f"{sig.name}: {out}")
-            finally:
-                if h.poll() is None:
-                    self.release(h)
-            self.assertEqual(self.probe(quiet), "free")
-            self.assertEqual(self.probe(turn), "free")
+            with self.subTest(signal=sig.name):
+                h = self.holder(quiet, "ex")
+                w = None
+                try:
+                    w = self.spawn_signalled(["python3", wrapper, "sleep", "30"])
+                    self.wait_blocked(w, quiet)
+                    w.send_signal(sig)
+                    rc, out = self.finish(w)
+                    self.assertEqual(rc, code, f"{sig.name}: {out}")
+                finally:
+                    self.reap(w)
+                    if h.poll() is None:
+                        self.release(h)
+                    else:
+                        self.owned.discard(h.pid)
+                self.assertEqual(self.probe(quiet), "free")
+                self.assertEqual(self.probe(turn), "free")
+                rc, out = self.run_tool(["python3", wrapper, "true"])
+                self.assertEqual(rc, 0, out)
+
+    def test_wait_blocked_failures(self):
+        """EOF/no marker, a wrong path and a partial line without a newline fail
+        with a bounded diagnostic naming the path, PID, status and captured lines."""
+        quiet = self.roots.quiet(self.main, "gpu.quiet.lock")
+        p = self.spawn(["python3", "-c", "import sys; print('bye'); sys.exit(7)"])
+        t0 = time.monotonic()
+        with self.assertRaises(AssertionError) as x:
+            self.wait_blocked(p, quiet, timeout=5)
+        self.assertLess(time.monotonic() - t0, 3)
+        msg = str(x.exception)
+        for needle in (os.path.realpath(quiet), str(p.pid), "status 7", "bye"):
+            self.assertIn(needle, msg)
+        self.reap(p)
+        other = os.path.join(self.roots.base, "other.quiet.lock")
+        p = self.spawn(["python3", "-c",
+                        "import time; print('[quiet] waiting for the shared quiet window "
+                        f"({other}) for x', flush=True); time.sleep(30)"])
+        t0 = time.monotonic()
+        with self.assertRaises(AssertionError) as x:
+            self.wait_blocked(p, quiet, timeout=5)
+        self.assertLess(time.monotonic() - t0, 2)
+        msg = str(x.exception)
+        for needle in (os.path.realpath(quiet), str(p.pid), other):
+            self.assertIn(needle, msg)
+        self.reap(p)
+        p = self.spawn(["python3", "-c",
+                        "import sys, time; sys.stdout.write('[quiet] waiting for the shared'); "
+                        "sys.stdout.flush(); time.sleep(30)"])
+        t0 = time.monotonic()
+        with self.assertRaises(AssertionError) as x:
+            self.wait_blocked(p, quiet, timeout=0.3)
+        self.assertLess(time.monotonic() - t0, 2)
+        msg = str(x.exception)
+        self.assertIn("timed out", msg)
+        self.assertIn(str(p.pid), msg)
+        self.assertIn("waiting for the shared", msg)
+        self.assertIn("captured lines", msg)
+        self.reap(p)
+        # two waiting lines read in one chunk satisfy two consecutive waits and
+        # both lines are preserved in finish()'s returned output
+        turn = self.roots.quiet(self.main, "gpu.quiet.turn.lock")
+        lines = (f"[quiet] waiting for the shared quiet window ({os.path.realpath(turn)}) for a\n"
+                 f"[quiet] waiting for the shared quiet window ({os.path.realpath(quiet)}) for b\n")
+        p = self.spawn(["python3", "-c",
+                        "import sys, time; sys.stdout.write(" + repr(lines) + "); "
+                        "sys.stdout.flush(); time.sleep(30)"])
+        self.assertIn("for a", self.wait_blocked(p, turn, timeout=5))
+        self.assertIn("for b", self.wait_blocked(p, quiet, timeout=5))
+        p.kill()
+        rc, out = self.finish(p)
+        self.assertIn(f"[quiet] waiting for the shared quiet window ({os.path.realpath(turn)}) for a", out)
+        self.assertIn(f"[quiet] waiting for the shared quiet window ({os.path.realpath(quiet)}) for b", out)
 
     def test_ignored_hup_stays_ignored(self):
         """`tools/quiet` honours an inherited SIG_IGN for SIGHUP -- `nohup tools/quiet

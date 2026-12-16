@@ -169,6 +169,9 @@ inherited from an outer lease — that is how a shell started under a quiet
 window would otherwise wait for itself. The lock lives as long as the last
 copy of its descriptor, so never wrap a daemon or an idle shell, and never
 wait for the GPU while holding host access. Wrap the actual foreground job.
+A test that signals a waiting job first proves the child is queued on the exact
+resolved lock path (its `[quiet] waiting for the shared quiet window (<path>)`
+line), never from a fixed sleep.
 
 **Do not run a long benchmark unless the task asks for one.** The parent
 thread owns the long-context runs (512k / 1M). Delegated tasks use short
