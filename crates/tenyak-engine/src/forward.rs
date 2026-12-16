@@ -95,11 +95,6 @@ fn moe_zero_force() -> bool {
     *V.get_or_init(|| knobs::ns::flag(Ns::Check, "moe-zero"))
 }
 
-fn mrope_enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("TENYAK_MROPE").as_deref() != Ok("0"))
-}
-
 fn mrope_trace() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| knobs::ns::flag(Ns::Debug, "mrope-trace"))
@@ -1274,7 +1269,7 @@ impl Qwen4Runner {
             let base = self.state.seq_len[g.slot];
             self.mrope_spans[g.slot].retain(|sp| sp.end <= base);
         }
-        if !images.is_empty() && mrope_enabled() {
+        if !images.is_empty() {
             self.plan_image_rope(rt, tokens, &groups, images)?;
         }
         {
