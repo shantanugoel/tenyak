@@ -139,6 +139,9 @@ ignored): add explicit paths.
   alone. Inkling has no coded copy yet (#69): its phase reads `none`.
 * **Two processes cannot both load the BF16 checkpoint**, and any timing taken
   while another process is on the GPU is worthless.
+* **A PR that adds memory resident through Steady** must add its rows to
+  `MemoryPlan`, ship an auto-off on the 8 GiB optional floor unless the memory
+  is required, and re-run its preset with `tools/maxctx` and record the minimum.
 
 So **every command that touches the GPU runs through `tools/gpu`**:
 
@@ -730,7 +733,8 @@ tools/gpu tools/serve_e2e.py                                                    
 tools/gpu --exclusive tools/serve_e2e.py --store-bench                            # prefix store TTFT
 tools/gpu --exclusive ./target/release/structbench M --streams 1,4 --decode 256   # decode under a grammar
 ./target/release/memplan M --slots N --len L [--kv-cache-gb G] [--kv-cache-dtype T]
-./target/release/memplan --help     # GPU-free for both models; static + live plan, minima, auto-off lines
+./target/release/memplan --help     # GPU-free for both models; invariant figures, live plan, forecast, minima
+tools/gpu --exclusive python3 tools/maxctx run --model M --kv-cache-dtype T --max-len L --mode boot --ledger
 ```
 
 Images and video end to end against HF (one 67 GB model at a time):
@@ -771,6 +775,7 @@ and `/v1/responses` through the official `anthropic` and `openai` SDKs.
 | `tools/gate`, `tools/gpu`, `tools/ab`, `tools/readme-numbers` | the merge gate, the GPU lease, the A/B runner (fresh processes, ABBA, provenance/verdicts), and the README headline renderer |
 | `tools/gate_models.py` | `bench/models.toml`: the gate's model manifest and the report's model × check matrix |
 | `tools/quiet`, `tools/quiet_lock.py` | the host quiet window: `tools/quiet` wraps one foreground host job, the module is what `tools/gpu` and the gate share |
+| `tools/maxctx`, `tools/test_maxctx.py` | the max-context verification harness (boot/warm/short/settle/long, memory sampling, ledger parse, calibration) and its unit tests |
 | `tools/test_quiet.py`, `tools/test_gate_models.py`, `tools/test_knob_policy.py`, `tools/test_provenance.py`, `tools/test_numerics_epoch.py`, `tools/test_sasscmp.py`, `tools/test_ab.py`, `tools/test_readme_numbers.py` | the quiet window's, the model manifest's, the knob registry's, the bench JSON's, the epoch drift rule's, `sasscmp`'s `KERNEL_ID`, `tools/ab`'s and `tools/readme-numbers`'s tests (the gate's `unit` stage runs them; the last five are imported into `test_quiet.py`) |
 | `tools/docrefs` | checks that every `*.rs` reference in the docs resolves to a tracked file (the gate's `unit` stage runs it) |
 | `tools/oracle/` | the HF correctness oracle and golden dumpers |
