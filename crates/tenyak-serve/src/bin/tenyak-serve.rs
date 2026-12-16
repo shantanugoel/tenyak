@@ -513,18 +513,12 @@ fn main() {
         &model_cfg,
         a.drafter,
         a.drafter_dir.as_deref(),
-        std::env::var("TENYAK_DFLASH").ok().as_deref(),
-        std::env::var("TENYAK_MTP").ok().as_deref(),
     )
     .unwrap_or_else(|e| {
         eprintln!("--drafter: {e}");
         std::process::exit(1);
     });
 
-    let spec_k = tenyak_engine::checkkit::spec_k_or_env(a.spec_k).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2);
-    });
     // the one memory plan (issue #113) includes every start-up attachment
     let store_disk_bytes = match (a.prefix_cache && a.prefix_store_dir.is_some(), a.prefix_store_gb) {
         (false, _) => 0,
@@ -554,7 +548,7 @@ fn main() {
         .kv_dtype(a.kv_dtype)
         .kv_pool(a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes))
         .drafter(drafter.into())
-        .spec_k(spec_k)
+        .spec_k(a.spec_k)
         .startup(PlannedStartup {
             vision_max_patches: a.vision.unwrap_or(model_cfg.vision.is_some()).then_some(a.vision_max_patches),
             prefix,

@@ -34,7 +34,7 @@ decoding at 1, 2 and 4 streams (`multibench --cmp`, `tools/gate exact`).
 
 Commands: `multibench --decode 256` (gate prompt sets), `ctxbench --len L
 --chunk 8192|16384 --decode 256 --repeat 2 --wait-resident` (pass 2,
-`TENYAK_SPEC_K=0`), and `tools/coldcache` followed by `ctxbench --len 8
+`--spec-k 0`), and `tools/coldcache` followed by `ctxbench --len 8
 --wait-resident` for boot.
 
 ## Decode
@@ -54,7 +54,7 @@ stays almost flat as context grows.
 (`lm_head`, GDN `in_proj_qkv`/`in_proj_z`/`out_proj`, QSA `q_proj`/`o_proj`, PLE, the MTP head) are
 also kept as a lossless 12-bit coded copy (1,552 B per 1,024 weights, 0.758× the bytes) that the skinny GEMV
 decodes back to the exact BF16 bit patterns: every logit is bit-identical to the BF16 path. One stream, plain
-(`TENYAK_SPEC_K=0`), `ctxbench --slots 1 --len L --chunk L --decode 256 --repeat 2 --wait-resident`, pass 2,
+(`--spec-k 0`), `ctxbench --slots 1 --len L --chunk L --decode 256 --repeat 2 --wait-resident`, pass 2,
 `tools/gpu --exclusive`, `TENYAK_CODED=0` and `1` alternated twice:
 
 | ms/token | FP8, 512 | FP8, 8k | BF16, 512 | BF16, 8k |
@@ -81,7 +81,7 @@ CTXBENCH.log` prints both from the engine's `[coded] ... raw_replaced_bytes= cod
 ### Decode by context: where the time goes
 
 Decode kernels as of `3b3d3a1` (main `f509cae`: G4's multi-block select, G6's coded weights). One stream, plain
-(`TENYAK_SPEC_K=0`), `ctxbench --chunk 16384 --decode 256 --repeat 2 --wait-resident`, pass 2 (512k:
+(`--spec-k 0`), `ctxbench --chunk 16384 --decode 256 --repeat 2 --wait-resident`, pass 2 (512k:
 `--repeat 1 --warm-first`, a second 2.5-minute prefill was not worth it), `tools/gpu --exclusive`. The floor is
 the weights plus the DRAM context a token must read (`tools/prof/floor.py`: the 2,051 selected KV positions and
 the pooled indexer keys of the 10 QSA layers). Two floors, both at 235 GB/s: the **raw** one charges every dense
@@ -204,7 +204,7 @@ FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap P
 | 7k-token document | 32.0 | 23.6 | 21.3 | 1.50× |
 | **mean of 7** | 31.6 | 23.5 | **18.9** | **1.67×** |
 
-- DFlash2 (`TENYAK_DFLASH=models/dflash2`, 0.74 GiB) drafts up to 7 tokens and
+- DFlash2 (`--drafter dflash2`, 0.74 GiB) drafts up to 7 tokens and
   cuts the draft where its confidence product falls below `TENYAK_DF_TAU` (0.3).
 - Each verify row costs about 7.7 ms, because a distinct token reads distinct
   experts. That is why the draft length adapts.

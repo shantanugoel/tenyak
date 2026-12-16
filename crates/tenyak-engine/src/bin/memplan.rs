@@ -7,7 +7,7 @@
 //!
 //! Run with:
 //!   ./target/release/memplan models/qwen4-35b-a3b [--slots 4] [--len 131072] [--tokens 16384]
-//!       [--prefix-checkpoints 4] [--drafter auto|dflash2|mtp|off] [--drafter-dir DIR]
+//!       [--prefix-checkpoints 4] [--drafter auto|dflash2|mtp|off] [--drafter-dir DIR] [--spec-k N]
 //!       [--kv-cache-gb G] [--seq N] [--kv-cache-dtype bf16|fp8|nvfp4]
 //!       [--prefix-cache-gb G] [--no-prefix-cache] [--prefix-store-dir DIR]
 //!       [--prefix-store-gb G] [--vision | --no-vision] [--vision-max-patches N]
@@ -19,6 +19,7 @@ use tenyak_engine::memplan::meta::{collect_snapshot, open_and_collect};
 use tenyak_engine::memplan::model::{format_gib, MemoryPlan, MemorySnapshot};
 use tenyak_engine::memplan::PLAN_VMM_GRANULARITY;
 use tenyak_engine::prefix::PrefixConfig;
+use tenyak_engine::scheduler::SPEC_MAX_K;
 use tenyak_engine::{EngineOptions, KvDtype, PlannedStartup};
 use tenyak_model::{ArchConfig, ModelConfig};
 
@@ -38,6 +39,7 @@ usage: memplan MODEL_DIR [options]\n\
   --drafter D                auto (default), dflash2, mtp or off\n\
   --drafter-dir DIR          DFlash2 checkpoint directory\n\
   --dflash [DIR]             same as --drafter dflash2 [--drafter-dir DIR]\n\
+  --spec-k N                 draft length, 0..=7, as tenyak-serve takes it (the plan is the same)\n\
   --prefix-checkpoints N     snapshots per slot in the prefix pool (default 4)\n\
   --no-prefix-cache          disable the prefix cache, snapshots and disk tier\n\
   --prefix-cache-gb G        prefix store RAM arena in GiB (auto-off to 0 under\n\
@@ -82,6 +84,7 @@ fn main() {
     let mut vision_flag: Option<bool> = None;
     let mut vision_patches = 4096usize;
     let mut dflash_dir: Option<std::path::PathBuf> = None;
+    let mut spec_k: Option<usize> = None;
     let mut i = 1;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -172,6 +175,14 @@ fn main() {
                     })
                 }
                 "--drafter-dir" => dflash_dir = Some(std::path::PathBuf::from(value)),
+                "--spec-k" => {
+                    let k = parse_usize(value);
+                    if k > SPEC_MAX_K {
+                        eprintln!("memplan: --spec-k: 0..={SPEC_MAX_K}, got {k}");
+                        std::process::exit(2);
+                    }
+                    spec_k = Some(k);
+                }
                 "--vision-max-patches" => vision_patches = parse_usize(value),
                 other => {
                     eprintln!("memplan: unknown argument {other}");
@@ -202,8 +213,6 @@ fn main() {
         &model_cfg,
         choice,
         dflash_dir.as_deref(),
-        std::env::var("TENYAK_DFLASH").ok().as_deref(),
-        std::env::var("TENYAK_MTP").ok().as_deref(),
     )
     .unwrap_or_else(|e| {
         eprintln!("memplan: --drafter: {e}");
@@ -295,10 +304,6 @@ fn main() {
     };
     let vision_on = vision_flag.unwrap_or(model_cfg.vision.is_some());
     // the server's sizing and the engine's own refusals, from the one place
-    let spec_k = tenyak_engine::checkkit::spec_k_or_env(None).unwrap_or_else(|e| {
-        eprintln!("memplan: {e}");
-        std::process::exit(2);
-    });
     let spec = EngineOptions::serving(model_dir, slots, max_len, max_tokens)
         .kv_dtype(dtype)
         .kv_pool(kv_pool)

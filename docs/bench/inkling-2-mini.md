@@ -41,7 +41,7 @@ costs 0.00 ms: short-conv snapshots are batched, so nothing replays.
   the experts are small, and decode is cheap per row.
 
 **Plain decode by context** (`ctxbench --slots 1 --len L --decode 128
---repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`):
+--repeat 2 --wait-resident`, pass 2, `--spec-k 0`):
 
 | context | 8k | 64k | 128k |
 |---|---:|---:|---:|
@@ -54,7 +54,7 @@ global-attention visits read an E4M3 cache with one fp32 scale per (token, kv
 head), the same format as Qwen4's: 1,056 B per token and layer instead of 2,048
 (16.5 KiB per token across the 8 visits, not 32). The SWA rings and the DSpark
 drafter's KV stay bf16. `ctxbench --slots 1 --len L --chunk C --decode 256
---repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`, one bf16/fp8 pair after
+--repeat 2 --wait-resident`, pass 2, `--spec-k 0`, one bf16/fp8 pair after
 the other under `tools/gpu --exclusive` (a second 8k pair reproduced the first
 to 0.04 ms):
 
@@ -71,9 +71,9 @@ The kernel realises 76–80% of the bytes saving at 64k and 128k (and 80% at 8k)
 72% at 384k; the rest is the dequantisation work in the kernel. At short
 context fp8 costs 0.15 ms (0.4%), in the noise of the run. At 384k, where the
 saving is largest, fp8 decodes 21% faster per token (14.0 against 11.0 tok/s;
-`TENYAK_KV_DTYPE={bf16,fp8} TENYAK_SPEC_K=0 tools/gpu --exclusive
-./target/release/ctxbench models/inkling-2-mini --slots 1 --len 393216 --chunk
-16384 --decode 256 --repeat 2 --wait-resident`, one bf16 run then one fp8 run,
+`tools/gpu --exclusive ./target/release/ctxbench models/inkling-2-mini --slots 1
+--len 393216 --chunk 16384 --decode 256 --repeat 2 --wait-resident --spec-k 0
+--kv-cache-dtype {bf16,fp8}`, one bf16 run then one fp8 run,
 pass 2; pass 1 agrees to 0.1%: 90.70 and 71.53 ms). The 384k state is 7.87 GiB
 under fp8 against 13.68 GiB. The 384k prefill is 5% slower under fp8, from the
 same tile dequantisation that costs 2.6% at 128k: 1,146 tok/s against 1,207
@@ -95,7 +95,7 @@ gives 478, +1.4e-2 and 1.0e-2, so the change is within the noise.
 
 **Floor and where plain decode goes** (issue #66; decode kernels before = main `f509cae` with #60/#62, after = `0fe882a`;
 `tools/prof/floor.py` for bytes, `tools/prof/decbreak` for the trace, `ctxbench
---decode 256 --repeat 2 --wait-resident`, pass 2, `TENYAK_SPEC_K=0`, `tools/gpu --exclusive`):
+--decode 256 --repeat 2 --wait-resident`, pass 2, `--spec-k 0`, `tools/gpu --exclusive`):
 
 A token reads 5.49 GB of weights (48 layer visits: 2.73 GB dense, 1.84 GB for 8
 of 128 experts per visit, 0.92 GB `lm_head`), 23.4 ms at 235 GB/s, plus the KV
