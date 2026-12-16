@@ -969,6 +969,73 @@ fn run_invariants_smoke(model_dir: &Path, vocab: usize) {
     let shrunk_after = smoke.sc.engine().kv_budget_shrunk();
     smoke.drain("phase4", 96);
 
+    // ---- phase 5: the per-slot KV floor (#136), with an n > 1 fork and
+    // the KvFloorReserved negative control on a fresh scheduler -----------
+    if unit > 0 {
+        let max_len = smoke.sc.engine().max_len();
+        let rows = (max_len / 2).max(1);
+        let eng = Engine::with_kv_cache(model_dir, 32, 3, max_len, SPEC_MAX_ROWS, Some(64 << 20))
+            .expect("phase5 engine");
+        let floor_bytes = eng.kv_fresh(rows);
+        let mut fs = Smoke {
+            sc: Scheduler::new(eng, 16, 8).expect("phase5 scheduler"),
+            steps: 0,
+            checks: 0,
+            violations: 0,
+        };
+        // T11: 0, >= max_len and an insufficient budget are refused
+        for (name, bad) in [("rows 0", 0usize), ("rows max_len", max_len)] {
+            if fs.sc.set_kv_floor(bad).is_ok() {
+                fs.violations += 1;
+                println!("violation phase5: set_kv_floor({name}) was accepted");
+            }
+        }
+        fs.sc.engine_mut().set_kv_budget((3 * floor_bytes).saturating_sub(1)).expect("phase5 small budget");
+        if fs.sc.set_kv_floor(rows).is_ok() {
+            fs.violations += 1;
+            println!("violation phase5: set_kv_floor below slots*floor was accepted");
+        }
+        fs.sc.engine_mut().set_kv_budget(3 * floor_bytes).expect("phase5 budget");
+        match fs.sc.set_kv_floor(rows) {
+            Ok(()) => {
+                fs.check("phase5 floor set");
+                let fhooks: Vec<Option<Box<dyn RequestHooks>>> = (0..3).map(|_| None).collect();
+                fs.sc
+                    .submit_n(smoke_prompt(40, 24), 5, Vec::new(), None, vec![16], fhooks)
+                    .expect("phase5 submit_n");
+                fs.check("phase5 submit_n");
+                fs.drain("phase5 fork", 96);
+                let before = fs.sc.check_invariants();
+                if before.is_err() {
+                    fs.violations += 1;
+                    println!("violation phase5: {before:?}");
+                }
+                match fs.sc.corrupt_for_test(SchedulerCorrupt::KvFloorReserved) {
+                    Ok(undo) => {
+                        let err = fs.sc.check_invariants();
+                        if !matches!(&err, Err(e) if e.contains("kv-floor-reserved")) {
+                            fs.violations += 1;
+                            println!("violation phase5 negative: expected kv-floor-reserved, got {err:?}");
+                        }
+                        fs.sc.restore_for_test(undo);
+                        fs.check("phase5 restored");
+                    }
+                    Err(e) => {
+                        fs.violations += 1;
+                        println!("violation phase5 negative setup: {e}");
+                    }
+                }
+                println!("invariants-smoke floor: rows={rows} reserved=floor_slot");
+            }
+            Err(e) => {
+                fs.violations += 1;
+                println!("violation phase5 floor setup: {e}");
+            }
+        }
+        smoke.checks += fs.checks;
+        smoke.violations += fs.violations;
+    }
+
     println!(
         "invariants-smoke: {} steps, {} checks, {} violations (kv_budget_shrunk: {shrunk_before} -> {shrunk_after})",
         smoke.steps, smoke.checks, smoke.violations
@@ -1830,6 +1897,10 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     }
     drop(sc5);
 
+    // ---- section 6b: the per-slot KV floor (#136) ----------------------
+    let floor_fails = run_floor_block(model_dir, vocab);
+    fails += floor_fails;
+
     // ---- section 7: the negative controls -----------------------------
     // Every corruptor breaks one invariant on one pooled 3-slot engine and
     // undoes itself, so the next control starts from a clean state.
@@ -1852,6 +1923,83 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
         println!("schedcheck: FAIL");
         std::process::exit(1);
     }
+}
+
+/// #136 floor block: per-slot floor admission, an n > 1 fork under the floor,
+/// the KvFloorReserved negative control, and the set_kv_floor errors.
+fn run_floor_block(model_dir: &Path, vocab: usize) -> usize {
+    let mut fails = 0usize;
+    let mut eng = match Engine::with_kv_cache(model_dir, 32, 3, 256, SPEC_MAX_ROWS, Some(64 << 20)) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("FAIL floor engine: {e}");
+            return 1;
+        }
+    };
+    let unit = eng.kv_fresh(1);
+    let rows = (eng.max_len() / 2).max(1);
+    let floor_bytes = eng.kv_fresh(rows);
+    if unit == 0 || floor_bytes == 0 {
+        println!("FAIL floor: the test engine is not pooled");
+        return 1;
+    }
+    eng.set_kv_budget(3 * floor_bytes).expect("floor budget");
+    let mut sc = Scheduler::new(eng, 32, 32).expect("floor scheduler");
+    if sc.set_kv_floor(0).is_ok() || sc.set_kv_floor(sc.engine().max_len()).is_ok() {
+        fails += 1;
+        println!("FAIL floor: out-of-range rows accepted");
+    }
+    if let Err(e) = sc.set_kv_floor(rows) {
+        fails += 1;
+        println!("FAIL floor set: {e}");
+        return fails;
+    }
+    let hooks = no_eos_hooks_for(vocab, 3);
+    if let Err(e) = sc.submit_n(inv_prompt_for(vocab, 51, 16), 4, Vec::new(), None, Vec::new(), hooks) {
+        fails += 1;
+        println!("FAIL floor submit_n: {e}");
+        return fails;
+    }
+    let mut steps = 0usize;
+    while !sc.is_idle() && steps < 256 {
+        if let Err(e) = sc.step() {
+            fails += 1;
+            println!("FAIL floor step {steps}: {e}");
+            break;
+        }
+        steps += 1;
+        if let Err(e) = sc.check_invariants() {
+            fails += 1;
+            println!("FAIL floor invariant step {steps}: {e}");
+            break;
+        }
+    }
+    if !sc.is_idle() {
+        fails += 1;
+        println!("FAIL floor: not idle after {steps} steps");
+    }
+    match sc.corrupt_for_test(SchedulerCorrupt::KvFloorReserved) {
+        Ok(undo) => {
+            let err = sc.check_invariants();
+            if !matches!(&err, Err(e) if e.contains("kv-floor-reserved")) {
+                fails += 1;
+                println!("FAIL floor negative: expected kv-floor-reserved, got {err:?}");
+            }
+            sc.restore_for_test(undo);
+            if let Err(e) = sc.check_invariants() {
+                fails += 1;
+                println!("FAIL floor restore: {e}");
+            }
+        }
+        Err(e) => {
+            fails += 1;
+            println!("FAIL floor negative setup: {e}");
+        }
+    }
+    if fails == 0 {
+        println!("invariants: floor block passed (rows={rows}, floor_bytes={floor_bytes})");
+    }
+    fails
 }
 
 /// Deterministic hook that always picks a fixed non-EOS token (avoiding 0..=5)

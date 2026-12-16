@@ -351,6 +351,24 @@ pub struct CandidateCheck {
     pub min_available: u64,
 }
 
+/// The per-slot KV floor report (issue #136): floor bytes for `rows`, the
+/// smallest pooled budget that keeps this floor and one slot at max context,
+/// and the slot cap at the plan's budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvFloorReport {
+    pub rows: usize,
+    pub floor_bytes: u64,
+    /// The plan's pooled budget (clamped to reach: `layout.kv_counted`).
+    pub budget: u64,
+    /// `budget - (slots - 1) * floor_bytes`, saturating at 0.
+    pub slot_cap: u64,
+    /// `kv_fresh(max_len) + (slots - 1) * floor_bytes`: the budget that
+    /// admits one slot at max context with the other slots at their floor.
+    pub needed: u64,
+    /// `slots * kv_fresh(max_len)`: the largest budget the pool can use.
+    pub reach: u64,
+}
+
 /// The two projections of the same candidate rows (C4.4).
 #[derive(Clone, Debug, Default)]
 pub struct Projections {
@@ -487,6 +505,38 @@ impl MemoryPlan {
             dense: self.projections.dense.as_ref().map(|c| c.min_available),
             hc: self.projections.hc.as_ref().map(|c| c.min_available),
         }
+    }
+
+    /// Per-slot KV floor report for `rows` (issue #136): requires a pooled
+    /// plan, `0 < rows < max_len`.  The floor bytes are what one fresh slot
+    /// maps at `rows`; `needed` is the smallest pooled budget that keeps the
+    /// floor and admits one slot at max context; `needed - 1` does not.
+    pub fn kv_floor_report(&self, rows: usize) -> Result<KvFloorReport, PlanError> {
+        let model = self
+            .layout
+            .kv_slot
+            .ok_or_else(|| PlanError::Invalid("a KV slot floor needs a pooled KV cache (--kv-cache-gb)".into()))?;
+        if rows == 0 {
+            return Err(PlanError::Invalid("--kv-slot-floor must be at least 1 row".into()));
+        }
+        if rows >= self.max_len {
+            return Err(PlanError::Invalid(format!(
+                "--kv-slot-floor {rows} must be below --max-len {}",
+                self.max_len
+            )));
+        }
+        let slots = self.slots as u64;
+        let floor_bytes = model.bytes_at(rows);
+        let max_fresh = model.bytes_at(self.max_len);
+        let needed = max_fresh
+            .checked_add((slots.saturating_sub(1)).saturating_mul(floor_bytes))
+            .ok_or_else(|| PlanError::Invalid("KV floor needed budget overflows u64".into()))?;
+        let reach = slots
+            .checked_mul(max_fresh)
+            .ok_or_else(|| PlanError::Invalid("KV pool reach overflows u64".into()))?;
+        let budget = self.layout.kv_counted;
+        let slot_cap = budget.saturating_sub(slots.saturating_sub(1).saturating_mul(floor_bytes));
+        Ok(KvFloorReport { rows, floor_bytes, budget, slot_cap, needed, reach })
     }
 
     /// Log auto-off lines not emitted yet (returns them too).

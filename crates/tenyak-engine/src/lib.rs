@@ -17,6 +17,7 @@ pub mod provenance;
 pub mod golden;
 pub mod hc;
 pub mod imageproc;
+pub mod kvfloor;
 pub mod kvpool;
 pub mod memguard;
 pub mod memplan;

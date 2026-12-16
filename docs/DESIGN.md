@@ -819,6 +819,20 @@ Policy (the scheduler; module docs "The pooled KV cache"):
   uninterrupted run (the `--prefill-chunk` class of difference).  A request
   with images is never preempted (its embeddings are not kept), and a lone
   request that cannot grow ends with `length`.
+* **Per-slot floor (`--kv-slot-floor N`, #136).**  With `--kv-cache-gb` a
+  slot may be given a floor of `N` rows (`0 < N < max-len`): within the same
+  budget every slot keeps at least `kv_fresh(N)` bytes, like the dense
+  layout's per-slot reservation but counted in the shared budget.  An idle
+  slot below that floor is not evicted for another slot's growth, and
+  admission needs room for the other slots' floors (`slot_cap = budget -
+  (slots - 1) × floor`); an `n > 1` fork credits the destination slot's
+  unfilled floor and protects the source and destination slots.  The floor
+  bytes are what one fresh slot maps at `N` rows; `memplan --kv-slot-floor N`
+  prints the floor, slot cap and the budget `needed` to admit one slot at
+  `max-len` while the others hold their floors.  The floor is a guarantee on
+  the KV **budget**, not on live host memory: `--kv-cache-gb` and the floor
+  can promise budget that host `MemAvailable` no longer has, so the live
+  checks below still govern startup and runtime growth.
 * **The prefix cache lives in the free pages.**  An idle slot keeps its pages
   as cached state (`--kv-cache-gb` counts them) until admission or growth
   needs them; evicting a slot drops its live end and the snapshots no other

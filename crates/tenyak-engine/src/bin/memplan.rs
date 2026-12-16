@@ -34,6 +34,8 @@ usage: memplan MODEL_DIR [options]\n\
   --seq N                    accepted for compatibility (store capacity is not modelled)\n\
   --kv-cache-gb G            pooled KV cache budget in GiB; normalized like tenyak-serve\n\
   --kv-cache-dtype T         bf16 (default), fp8 or nvfp4 (Inkling: bf16 or fp8)\n\
+  --kv-slot-floor N          per-slot KV floor rows (requires a pooled cache; without\n\
+                             --kv-cache-gb prints the needed budget rounded up at 4 decimals)\n\
   --drafter D                auto (default), dflash2, mtp or off\n\
   --drafter-dir DIR          DFlash2 checkpoint directory\n\
   --dflash [DIR]             same as --drafter dflash2 [--drafter-dir DIR]\n\
@@ -72,6 +74,7 @@ fn main() {
     let mut checkpoints = tenyak_engine::prefix::DEFAULT_CHECKPOINTS;
     let mut choice = tenyak_engine::drafter::DrafterChoice::Auto;
     let mut kv_gb: Option<f64> = None;
+    let mut kv_slot_floor: Option<usize> = None;
     let mut dtype = KvDtype::Bf16;
     let mut prefix_ram_gb = 0.0f64;
     let mut prefix_disk_gb: Option<f64> = None;
@@ -146,6 +149,7 @@ fn main() {
                     // model per-conversation store capacity
                     let _ = parse_usize(value);
                 }
+                "--kv-slot-floor" => kv_slot_floor = Some(parse_usize(value)),
                 "--kv-cache-dtype" => {
                     dtype = KvDtype::parse(value).unwrap_or_else(|e| {
                         eprintln!("memplan: --kv-cache-dtype: {e}");
@@ -264,8 +268,14 @@ fn main() {
         println!("memory: MemTotal unknown; static capacity unverified");
     }
 
-    let kv_pool = kv_gb.and_then(tenyak_engine::kvpool::gib_bytes);
-    let paged = kv_pool.is_some();
+    let mut kv_pool = kv_gb.and_then(tenyak_engine::kvpool::gib_bytes);
+    let mut paged = kv_pool.is_some();
+    if kv_slot_floor.is_some() && !paged {
+        // plan twice: first with a zero pooled budget to get the slot model,
+        // then with the needed budget rounded up at 4 decimals.
+        kv_pool = Some(0);
+        paged = true;
+    }
     let ram_requested = if prefix_cache {
         tenyak_engine::kvpool::gib_bytes(prefix_ram_gb).map(|b| b as u64).unwrap_or(0)
     } else {
@@ -326,7 +336,7 @@ fn main() {
         ..Default::default()
     };
 
-    let (_store, inputs) = match open_and_collect(model_dir, &model_cfg, &req) {
+    let (_store, mut inputs) = match open_and_collect(model_dir, &model_cfg, &req) {
         Ok(v) => v,
         Err(e) => {
             let missing_weights = e.contains("no model.safetensors")
@@ -350,13 +360,65 @@ fn main() {
         holder: false,
         granularity_from_driver: snapshot.granularity_from_driver,
     };
-    let plan = match MemoryPlan::build(&inputs, &snapshot, &MarginPolicy::DEFAULT) {
+    let mut plan = match MemoryPlan::build(&inputs, &snapshot, &MarginPolicy::DEFAULT) {
         Ok(p) => p,
         Err(e) => {
             println!("cannot plan: {e}");
             std::process::exit(1);
         }
     };
+    if let Some(rows) = kv_slot_floor {
+        let first = match plan.kv_floor_report(rows) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("memplan: --kv-slot-floor: {e}");
+                std::process::exit(1);
+            }
+        };
+        if kv_gb.is_none() {
+            let mut gb = ((first.needed as f64 / (1u64 << 30) as f64) * 10000.0).ceil() / 10000.0;
+            let mut bytes = tenyak_engine::kvpool::gib_bytes(gb);
+            while bytes.is_none_or(|b| (b as u64) < first.needed) {
+                gb += 0.0001;
+                bytes = tenyak_engine::kvpool::gib_bytes(gb);
+            }
+            println!("kv floor budget: --kv-cache-gb {:.4} (needed {} bytes)", gb, first.needed);
+            let mut req2 = req.clone();
+            req2.kv_pool = bytes.map(|b| b as u64);
+            let (_store2, inputs2) = match open_and_collect(model_dir, &model_cfg, &req2) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("memplan: {e}");
+                    std::process::exit(1);
+                }
+            };
+            inputs = inputs2;
+            plan = match MemoryPlan::build(&inputs, &snapshot, &MarginPolicy::DEFAULT) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("cannot plan: {e}");
+                    std::process::exit(1);
+                }
+            };
+        }
+        let report = match plan.kv_floor_report(rows) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("memplan: --kv-slot-floor: {e}");
+                std::process::exit(1);
+            }
+        };
+        let slots = plan.slots;
+        let reserve = (slots as u64).saturating_mul(report.floor_bytes);
+        if report.budget < reserve {
+            eprintln!(
+                "memplan: --kv-slot-floor {rows}: budget {} is below {} slots x {} floor bytes = {}",
+                report.budget, slots, report.floor_bytes, reserve
+            );
+            std::process::exit(1);
+        }
+        println!("{}", tenyak_engine::memplan::report::format_kv_floor(&plan, &report));
+    }
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     // weights line
     let raw = inputs.weights.warmable;

@@ -42,6 +42,45 @@ fn align_up(v: u64, align: u64) -> Result<u64, String> {
         .ok_or_else(|| format!("alignment of {v} overflows u64"))
 }
 
+/// The pooled-KV slot model of a plan (issue #136): the state plan of the
+/// trunk and of its checkpoint-owned drafter, with the bytes a slot with
+/// nothing backed maps to write rows below `end` (`#136` A4/A6, T10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvSlotModel {
+    Qwen { state: Qwen4StatePlan, mtp: bool },
+    Inkling {
+        state: Inkling2StatePlan,
+        dspark: Option<crate::arch::inkling2::dspark::DsparkStatePlan>,
+    },
+}
+
+impl KvSlotModel {
+    /// Bytes a slot with nothing backed maps to write rows below `end` (0
+    /// when dense).
+    pub fn bytes_at(&self, end: usize) -> u64 {
+        match self {
+            KvSlotModel::Qwen { state, mtp } => {
+                let fresh = state.kv_fresh(end) as u64;
+                let share = if *mtp { fresh / state.n_full.max(1) as u64 } else { 0 };
+                fresh + share
+            }
+            KvSlotModel::Inkling { state, dspark } => {
+                let trunk = state.kv_fresh(end) as u64;
+                let draft = dspark.map_or(0, |d| d.kv_fresh(end) as u64);
+                trunk + draft
+            }
+        }
+    }
+
+    /// The state plan's paged `max_len` (end clamped here by `kv_fresh`).
+    pub fn max_len(&self) -> usize {
+        match self {
+            KvSlotModel::Qwen { state, .. } => state.max_len,
+            KvSlotModel::Inkling { state, .. } => state.max_len,
+        }
+    }
+}
+
 /// Facts the projections and rechecks need after the ledger and required
 /// phases are built.  Row ids stay valid when the ledger's rows move into
 /// `MemoryPlan::rows`.
@@ -56,6 +95,8 @@ pub struct LayoutFacts {
     pub warm_claim_without_slab: u64,
     /// Reachable/counted pooled KV bytes (0 for dense).
     pub kv_counted: u64,
+    /// The per-slot KV model when the cache is pooled (`#136`).
+    pub kv_slot: Option<KvSlotModel>,
     /// Required peak `P` (bytes).
     pub required_peak: u64,
     /// Required rows live at packing (workers gone: foreground TLS kept).
@@ -386,9 +427,12 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     let mut state_ids = ledger
         .add_table("qwen4 state", &state_table, Lifetime::Boot, RowKind::Required, false)
         .map_err(PlanError::Invalid)?;
+    let kv_slot = paged.then_some(KvSlotModel::Qwen { state: state_plan, mtp });
     let kv_pool_cap = inputs.kv_pool.unwrap_or(0);
     let kv_counted = if paged {
-        crate::memplan::kv_counted_for(&state_plan, mtp, kv_pool_cap).map_err(PlanError::Invalid)?
+        let reach = checked_mul(slots as u64, kv_slot.expect("paged").bytes_at(layout_max_len), "KV pool reach")
+            .map_err(PlanError::Invalid)?;
+        kv_pool_cap.min(reach)
     } else {
         0
     };
@@ -934,6 +978,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         base_bytes: boot_base_bytes,
         warm_claim_without_slab,
         kv_counted,
+        kv_slot,
         required_peak,
         pack_base_bytes,
         ram_base_bytes,
@@ -984,16 +1029,9 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     } else {
         None
     };
+    let kv_slot = paged.then_some(KvSlotModel::Inkling { state: state_plan, dspark: dspark_plan });
     let kv_reach = if paged && slots > 0 {
-        let end = layout_max_len;
-        let trunk = u64::try_from(state_plan.kv_fresh(end))
-            .map_err(|_| PlanError::Invalid("Inkling KV bytes exceed u64".into()))?;
-        let draft = match dspark_plan.as_ref() {
-            Some(d) => u64::try_from(d.kv_fresh(end))
-                .map_err(|_| PlanError::Invalid("DSpark KV bytes exceed u64".into()))?,
-            None => 0,
-        };
-        let per_slot = checked_add(trunk, draft, "Inkling reachable KV").map_err(PlanError::Invalid)?;
+        let per_slot = kv_slot.expect("paged").bytes_at(layout_max_len);
         checked_mul(slots as u64, per_slot, "Inkling reachable KV").map_err(PlanError::Invalid)?
     } else {
         0
@@ -1676,6 +1714,7 @@ fn build_inkling(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         base_bytes: base_total,
         warm_claim_without_slab,
         kv_counted,
+        kv_slot,
         required_peak,
         pack_base_bytes,
         ram_base_bytes,
