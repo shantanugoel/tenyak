@@ -37,7 +37,7 @@ use tenyak_model::{Dtype, ModelStore, TextConfig};
 
 use crate::hc::HcCoded;
 use crate::memguard;
-use crate::weights::{HcWeights, Weights};
+use crate::weights::{HcWeights, Qwen4Weights};
 
 /// `TENYAK_CODED`: `0` off, `1` on (the default).  The two test modes are namespace keys now:
 /// `TENYAK_CHECK=coded-force` lifts the shape and byte thresholds, so it also codes every matrix the
@@ -292,7 +292,7 @@ pub struct CodedState {
 pub(crate) struct LateCtx<'a> {
     pub plan: &'a mut crate::memplan::MemoryPlan,
     pub store: &'a ModelStore,
-    pub state: &'a crate::state::StatePool,
+    pub state: &'a crate::state::Qwen4StatePool,
     pub drafter: &'a crate::spec::Drafter,
     pub slots: usize,
 }
@@ -301,7 +301,7 @@ impl CodedState {
     /// Metadata only: no I/O, no device allocation.  Qwen4's dense weights, by store tensor id, in the order the
     /// slab is laid out, then the hyper-connection down / up matrices of every layer (#71), which
     /// [`Self::plan_hc`] keeps in a plan of their own so they can be dropped alone.
-    pub fn new(w: &Weights, store: &ModelStore, cfg: &TextConfig, mode: CodedMode) -> Self {
+    pub fn new(w: &Qwen4Weights, store: &ModelStore, cfg: &TextConfig, mode: CodedMode) -> Self {
         let mut sources = Vec::new();
         if mode != CodedMode::Off {
             // the MTP head is coded like the rest, but plain decode never reads it
@@ -366,7 +366,7 @@ impl CodedState {
     /// the decode-sized HC kernels take.  `down` is `[lowr, hc*h]`, `up` is `[hc*h, lowr]`; a shape they do not
     /// take (the tiny test models: `lowr = 32`) is not packed even under `force`.  Each matrix is its own
     /// label (a store tensor, the whole packed matrix), so `views` keeps indexing `plan` ++ `hc_plan`.
-    fn plan_hc(&mut self, w: &Weights, store: &ModelStore, cfg: &TextConfig) {
+    fn plan_hc(&mut self, w: &Qwen4Weights, store: &ModelStore, cfg: &TextConfig) {
         if self.mode == CodedMode::Off {
             return;
         }

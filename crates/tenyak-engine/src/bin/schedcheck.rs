@@ -28,7 +28,7 @@ use tenyak_engine::prefixstore::StoreCorrupt;
 use tenyak_engine::scheduler::{
     FinishReason, ForkFault, RequestHooks, SchedulerCorrupt, SPEC_MAX_K, SPEC_MAX_ROWS,
 };
-use tenyak_engine::state::{StatePool, KV_PAD};
+use tenyak_engine::state::{Qwen4StatePool, KV_PAD};
 use tenyak_engine::{Engine, KvDtype, Scheduler};
 
 /// Temperature sampling with a seeded generator, so two runs that sample the
@@ -1103,7 +1103,7 @@ fn run_invariants(model_dir: &Path, cfg: &ModelConfig, seed: u64) {
     // ---- section 2: a forked choice is not preempted at its first step --
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");
-    let row = StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
+    let row = Qwen4StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
     let rows_per_page = page / row;
     let pos = rows_per_page - KV_PAD - 4;
     let max_len = (2 * rows_per_page).max(16384);
@@ -2461,7 +2461,7 @@ fn run_negative_controls(model_dir: &Path, cfg: &ModelConfig, vocab: usize) -> (
     // A prompt must be able to straddle a KV page boundary, or `kv_reserved()`
     // is structurally 0 and `scheduler/kv-budget` cannot be controlled.
     let page = tenyak_cuda::VmmRange::granularity();
-    let row = StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
+    let row = Qwen4StatePool::kv_row_bytes_for_model(cfg, KvDtype::Bf16).expect("kv row");
     let rows_per_page = page / row;
     let max_len = (2 * rows_per_page).max(16384);
     let long_pos = rows_per_page - KV_PAD + 4;

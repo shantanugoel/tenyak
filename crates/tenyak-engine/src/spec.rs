@@ -1125,7 +1125,7 @@ impl Engine {
                         continue;
                     }
                     if let Some(snap_buf) = rt.snap_buf.as_ref() {
-                        crate::state::StateSnapshot::restore_at(
+                        crate::state::Qwen4StateSnapshot::restore_at(
                             &q.state,
                             seq.slot,
                             &rt.stream,
@@ -1165,7 +1165,7 @@ impl Engine {
                 {
                     let (rt, q) = self.split_qwen4_mut();
                     if let Some(snap_buf) = rt.snap_buf.as_ref() {
-                        crate::state::StateSnapshot::restore_at(
+                        crate::state::Qwen4StateSnapshot::restore_at(
                             &q.state, seq.slot, &rt.stream, snap_buf, 0,
                         )?;
                     }
@@ -1290,7 +1290,7 @@ impl Engine {
         {
             let (rt, q) = self.split_qwen4_mut();
             let snap_buf = rt.snap_buf.as_ref().ok_or("no snapshot buffer")?;
-            crate::state::StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
+            crate::state::Qwen4StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
             q.replay_stateful(rt, slot, l, 0, n)?;
         }
         let full = download(self)? == f;
@@ -1298,7 +1298,7 @@ impl Engine {
         {
             let (rt, q) = self.split_qwen4_mut();
             let snap_buf = rt.snap_buf.as_ref().ok_or("no snapshot buffer")?;
-            crate::state::StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
+            crate::state::Qwen4StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
             q.replay_stateful(rt, slot, l, 0, n - 1)?;
         }
         let differs = download(self)? != f;
@@ -1335,7 +1335,7 @@ impl Engine {
         {
             let (rt, q) = self.split_qwen4_mut();
             let snap_buf = rt.snap_buf.as_ref().ok_or("no snapshot buffer")?;
-            crate::state::StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
+            crate::state::Qwen4StateSnapshot::restore(&q.state, slot, &rt.stream, snap_buf)?;
             q.state.ngram_ctx[slot] = ngram_ctx;
             q.state.seq_len[slot] = l;
         }

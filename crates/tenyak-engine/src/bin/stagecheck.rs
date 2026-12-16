@@ -23,7 +23,7 @@ use tenyak_cuda::{bf16_to_f32, f32_to_bf16, ops, DeviceBuf, Lt, Stream};
 use tenyak_engine::golden::{compare, compare_chained, Golden};
 use tenyak_engine::hc::hyper_connection;
 use tenyak_engine::weights::PleWeights;
-use tenyak_engine::{RopeTable, Weights};
+use tenyak_engine::{RopeTable, Qwen4Weights};
 use tenyak_model::{Config, ModelStore, NgramHasher, TextConfig};
 
 fn upload_bf16(v: &[f32]) -> DeviceBuf {
@@ -114,7 +114,7 @@ fn main() {
     let cfg = Config::load(model_dir).expect("config");
     let tc = &cfg.text_config;
     let store = Arc::new(ModelStore::open(model_dir).expect("store"));
-    let w = Weights::resolve(store.clone(), tc).expect("weights");
+    let w = Qwen4Weights::resolve(store.clone(), tc).expect("weights");
     let s = Stream::new().expect("stream");
     let lt = Lt::new(32).expect("cublaslt");
 

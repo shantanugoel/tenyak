@@ -17,9 +17,9 @@ use crate::prefix;
 use crate::runner::inkling2::{
     self as inkling_runner, workspace_rows as inkling_workspace_rows, Inkling2StatePlan,
 };
-use crate::state::{self, StatePlan};
+use crate::state::{self, Qwen4StatePlan};
 use crate::vision::TowerConfig;
-use crate::workspace::WorkspaceSizes;
+use crate::workspace::Qwen4WorkspaceSizes;
 
 const STAGE_BYTES: u64 = 16 << 20;
 const DIRECT_ALIGN: u64 = 4096;
@@ -382,7 +382,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
         return Err(PlanError::Invalid("paged KV cache needs a VMM granularity".into()));
     }
     let g = if paged { inputs.granularity as usize } else { 1 };
-    let state_plan = StatePlan::with_granularity(cfg, slots, inputs.max_len, paged, inputs.kv_dtype, g)
+    let state_plan = Qwen4StatePlan::with_granularity(cfg, slots, inputs.max_len, paged, inputs.kv_dtype, g)
         .map_err(PlanError::Invalid)?;
     let layout_max_len = state_plan.max_len;
     let mtp = inputs.mtp_built() && qinfo.has_mtp;
@@ -433,7 +433,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
     }
 
     // workspace rows
-    let ws_sizes = WorkspaceSizes::new(cfg, max_tokens, logits_rows);
+    let ws_sizes = Qwen4WorkspaceSizes::new(cfg, max_tokens, logits_rows);
     let ws_table = BufTable::from_array("qwen4 workspace", ws_sizes.specs());
     let ws_device = ws_table
         .total(BufBacking::Device)
@@ -572,7 +572,7 @@ fn build_qwen(inputs: &PlanInputs) -> Result<LayoutFacts, PlanError> {
                 |_| true,
             )
             .map_err(PlanError::Invalid)?;
-        let mws_sizes = WorkspaceSizes::new(cfg, mrows, mrows.min(256));
+        let mws_sizes = Qwen4WorkspaceSizes::new(cfg, mrows, mrows.min(256));
         let mws_table = BufTable::from_array("qwen4 mtp workspace", mws_sizes.specs());
         let mws_ids = ledger
             .add_table(

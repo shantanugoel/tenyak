@@ -12,10 +12,10 @@ use tenyak_model::{ModelConfig, ModelStore, NgramHasher, TextConfig};
 use crate::rope::RopeTable;
 use crate::runner::{decode_u32_slice, encode_u32_slice, DraftVocabPolicy, MropeSpan, Runtime};
 use crate::spec::Drafter;
-use crate::state::{StatePlan, StatePool};
+use crate::state::{Qwen4StatePlan, Qwen4StatePool};
 use crate::vision::VisionTower;
-use crate::weights::{expert_format_bit, hash_drafter_format, Weights};
-use crate::workspace::Workspace;
+use crate::weights::{expert_format_bit, hash_drafter_format, Qwen4Weights};
+use crate::workspace::Qwen4Workspace;
 
 /// Architecture-specific state and workspaces for Qwen4-MoE.
 pub struct Qwen4Runner {
@@ -24,10 +24,10 @@ pub struct Qwen4Runner {
     /// on purpose: fields drop in order, and the packer's side stream may still be reading the
     /// raw weights, which `w` (the last owner of the store) frees or, from a holder, unmaps.
     pub(crate) coded: crate::coded::CodedState,
-    pub w: Weights,
+    pub w: Qwen4Weights,
     pub rope: RopeTable,
-    pub ws: Workspace,
-    pub state: StatePool,
+    pub ws: Qwen4Workspace,
+    pub state: Qwen4StatePool,
     /// Per layer, `Some` on PLE layers.
     pub(crate) hashers: Vec<Option<NgramHasher>>,
     /// Per DeltaNet layer: fp32 `[2 * Hv]`, `A_log` then `dt_bias`.
@@ -100,7 +100,7 @@ impl Qwen4Runner {
         let image_token_id = model_cfg.image_token_id;
         let video_token_id = model_cfg.video_token_id;
 
-        let w = Weights::resolve(store.clone(), &cfg)?;
+        let w = Qwen4Weights::resolve(store.clone(), &cfg)?;
         // the coded copy of the decode weights (#60): planned from shapes alone, packed after the first forward
         let mut coded = crate::coded::CodedState::new(&w, store, &cfg, crate::coded::coded_mode());
         // the one plan's effective choices (issue #113 C5)
@@ -111,13 +111,13 @@ impl Qwen4Runner {
             coded.drop_hc_silent();
         }
         let max_len = if kv_cache.is_some() {
-            StatePool::paged_layout(&cfg, max_len).0
+            Qwen4StatePool::paged_layout(&cfg, max_len).0
         } else {
             max_len
         };
         // one plan, bound once: the pool is built from it, and #113 clamps the
         // warm budget below with it
-        let state_plan = StatePlan::new(&cfg, slots, max_len, kv_cache.is_some(), kv_dtype)?;
+        let state_plan = Qwen4StatePlan::new(&cfg, slots, max_len, kv_cache.is_some(), kv_dtype)?;
         if state_plan.max_len != plan.layout.layout_max_len {
             return Err(format!(
                 "qwen4 memory plan drift: state layout max_len {} vs plan {}",
@@ -125,8 +125,8 @@ impl Qwen4Runner {
             ));
         }
         let rope = RopeTable::new(&cfg, stream, max_len)?;
-        let ws = Workspace::new(&cfg, max_tokens, logits_rows)?;
-        let state = StatePool::build_from(&cfg, &state_plan)?;
+        let ws = Qwen4Workspace::new(&cfg, max_tokens, logits_rows)?;
+        let state = Qwen4StatePool::build_from(&cfg, &state_plan)?;
 
         // The one memory plan's claim (issue #113 C5): state + counted pool +
         // trunk workspace + 8 GiB, plus the selected coded slab.  It must

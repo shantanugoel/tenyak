@@ -14,7 +14,7 @@ use crate::memplan::model::{
     CodedInfo, DflashInfo, DrafterInfo, DsparkDerivedInfo, GranularitySource, InklingInfo, PlanArch, PlanInputs,
     PrefixInfo, QwenInfo, WeightInfo,
 };
-use crate::weights::Weights;
+use crate::weights::Qwen4Weights;
 use crate::KvDtype;
 
 /// Inputs the caller has already resolved (flags, drafter, vision, prefix).
@@ -110,7 +110,7 @@ pub fn collect_inputs(
     let (arch, qwen, inkling) = match &model_cfg.arch {
         ArchConfig::Qwen4Moe(tc) => {
             let cfg = (**tc).clone();
-            // Match `Weights::resolve`: the runtime builds the MTP head whenever
+            // Match `Qwen4Weights::resolve`: the runtime builds the MTP head whenever
             // the checkpoint carries `mtp.fc_embedding.weight`, even when a tiny
             // test config has no `mtp_num_hidden_layers` count.
             let has_mtp = store.index.contains_key("mtp.fc_embedding.weight");
@@ -216,7 +216,7 @@ pub fn collect_inputs(
         PlanArch::Qwen4Moe => {
             let mode = coded_mode();
             let tc = qwen.as_ref().map(|q| &q.cfg).ok_or("missing QwenInfo")?;
-            let w = Weights::resolve(Arc::clone(store), tc)?;
+            let w = Qwen4Weights::resolve(Arc::clone(store), tc)?;
             let st = CodedState::new(&w, store, tc, mode);
             let dense_rows = st.packer_rows_dense().rows().to_vec();
             let both_rows = st.packer_rows_both().rows().to_vec();

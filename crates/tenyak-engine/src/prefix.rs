@@ -94,7 +94,7 @@
 //! tracked per slot rather than by a hash of the tokens because two slots
 //! that prefilled the same tokens in different calls hold different bits.
 //!
-//! A snapshot holds [`crate::state::StatePool`]'s running pieces, the MTP
+//! A snapshot holds [`crate::state::Qwen4StatePool`]'s running pieces, the MTP
 //! head's (indexer tail, groups, `kv_len`, last row's outputs and row count),
 //! the DFlash2 context ring when the drafter is on, and the n-gram context.
 //!
@@ -700,7 +700,7 @@ pub(crate) fn plan_cache_points(
 /// Bytes of one snapshot for a state `plan` of a model with `cfg`, with or
 /// without an MTP head and the DFlash2 drafter (what
 /// [`Engine::prefix_snapshot_bytes`] gives for a built engine; for `memplan`).
-pub fn snapshot_bytes(plan: &crate::state::StatePlan, cfg: &tenyak_model::TextConfig, mtp: bool, dflash: bool) -> usize {
+pub fn snapshot_bytes(plan: &crate::state::Qwen4StatePlan, cfg: &tenyak_model::TextConfig, mtp: bool, dflash: bool) -> usize {
     let ratio = cfg.indexer_compress_ratio;
     let head = ratio * cfg.indexer_head_dim * 2 + ratio * 4 + 12 + (cfg.hc_count + 1) * cfg.hidden_size * 2;
     plan.snapshot_bytes() + if mtp { head } else { 0 } + if dflash { crate::dflash::RING_BYTES } else { 0 }

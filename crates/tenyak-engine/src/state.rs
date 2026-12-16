@@ -394,7 +394,7 @@ pub fn qsa_slices(
 ) -> Result<QsaBankSlices, String> {
     let ratio = cfg.indexer_compress_ratio;
     let idx_dim = cfg.indexer_head_dim;
-    let kv_row = StatePool::kv_row_bytes(cfg, kv_dtype)?;
+    let kv_row = Qwen4StatePool::kv_row_bytes(cfg, kv_dtype)?;
     Ok(QsaBankSlices {
         kv_row,
         kv_per: kv_slice_bytes_g(max_len, kv_row, paged, g),
@@ -880,21 +880,21 @@ pub fn kv_row_bytes(num_key_value_heads: usize, head_dim: usize, kv_dtype: KvDty
     })
 }
 
-/// What a [`StatePool`] allocates, as arithmetic: no GPU, no allocation.
+/// What a [`Qwen4StatePool`] allocates, as arithmetic: no GPU, no allocation.
 ///
-/// [`StatePool::new`] and [`StatePool::new_paged`] build the pool from this
+/// [`Qwen4StatePool::new`] and [`Qwen4StatePool::new_paged`] build the pool from this
 /// and return an error if what they allocated differs from it, so the plan and
 /// the allocation cannot drift.  `memplan` and `Qwen4Runner::check_memory`
 /// use it to say what a configuration needs before anything is allocated
 /// (issue #86; Inkling-2 has `Inkling2StatePlan`).
 ///
 /// One field per `(layer, slot)` slice, with the layout the buffers have (see
-/// [`StatePool`]); the accessors below are the pool's accessors computed
+/// [`Qwen4StatePool`]); the accessors below are the pool's accessors computed
 /// without the pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatePlan {
+pub struct Qwen4StatePlan {
     pub slots: usize,
-    /// `max_len`, after a paged pool's rounding ([`StatePool::paged_layout`]).
+    /// `max_len`, after a paged pool's rounding ([`Qwen4StatePool::paged_layout`]).
     pub max_len: usize,
     pub max_groups: usize,
     pub paged: bool,
@@ -908,7 +908,7 @@ pub struct StatePlan {
     pub ratio: usize,
     /// Bytes of one pooled indexer key (`indexer_head_dim * 2`).
     pub group: usize,
-    /// The VMM granularity the layout was made for (read by [`StatePlan::kv_fresh`] only).
+    /// The VMM granularity the layout was made for (read by [`Qwen4StatePlan::kv_fresh`] only).
     pub granularity: usize,
     pub gdn_state_per: usize,
     pub gdn_conv_per: usize,
@@ -923,7 +923,7 @@ pub struct StatePlan {
     pub kv_len_per: usize,
 }
 
-impl StatePlan {
+impl Qwen4StatePlan {
     /// The plan for a VMM granularity `g` (pure; only a paged plan reads it).
     /// A paged plan with `g == 0` is refused, as [`Layered::new_paged`] does.
     pub fn with_granularity(
@@ -939,7 +939,7 @@ impl StatePlan {
             if g == 0 {
                 return Err("kv_k: the CUDA virtual memory API is not available".into());
             }
-            StatePool::paged_layout_g(cfg, max_len, g)
+            Qwen4StatePool::paged_layout_g(cfg, max_len, g)
         } else {
             (max_len, max_len.div_ceil(ratio) + 1)
         };
@@ -993,7 +993,7 @@ impl StatePlan {
         }
     }
 
-    /// The ordered requests [`StatePool::build_from`] allocates from: the QSA
+    /// The ordered requests [`Qwen4StatePool::build_from`] allocates from: the QSA
     /// bank's eight rows ([`qsa_rows`]), then the DeltaNet state and conv and
     /// the PLE conv.  Pure arithmetic: no GPU, no allocation.
     pub fn specs(&self) -> [BufRow; 11] {
@@ -1020,7 +1020,7 @@ impl StatePlan {
         Self::with_granularity(cfg, slots, max_len, paged, kv_dtype, if paged { VmmRange::granularity() } else { 1 })
     }
 
-    /// Device bytes the pool holds at construction ([`StatePool::device_bytes`]):
+    /// Device bytes the pool holds at construction ([`Qwen4StatePool::device_bytes`]):
     /// a paged pool's KV rows and pooled keys are reserved address space, backed
     /// only as they are committed.
     pub fn device_bytes(&self) -> usize {
@@ -1034,7 +1034,7 @@ impl StatePlan {
         b
     }
 
-    /// Bytes one sequence costs, as [`StatePool::per_slot_bytes`]: the fixed
+    /// Bytes one sequence costs, as [`Qwen4StatePool::per_slot_bytes`]: the fixed
     /// part and the per-token part (the pooled keys' share is an integer floor).
     pub fn per_slot_bytes(&self) -> (usize, usize) {
         let fixed = self.n_linear * (self.gdn_state_per + self.gdn_conv_per)
@@ -1043,7 +1043,7 @@ impl StatePlan {
         (fixed, self.n_full * (2 * self.kv_row + self.idx_k_per / self.max_len.max(1)))
     }
 
-    /// Bytes of one slot's snapshot ([`StatePool::snapshot_bytes`]).
+    /// Bytes of one slot's snapshot ([`Qwen4StatePool::snapshot_bytes`]).
     pub fn snapshot_bytes(&self) -> usize {
         (self.n_linear * (self.gdn_state_per + self.gdn_conv_per)
             + self.n_ple * self.ple_conv_per
@@ -1053,7 +1053,7 @@ impl StatePlan {
     }
 
     /// Bytes a slot with nothing backed maps to write rows below `end`
-    /// ([`StatePool::kv_fresh`]; 0 when not paged).
+    /// ([`Qwen4StatePool::kv_fresh`]; 0 when not paged).
     pub fn kv_fresh(&self, end: usize) -> usize {
         if !self.paged {
             return 0;
@@ -1067,7 +1067,7 @@ impl StatePlan {
     }
 }
 
-pub struct StatePool {
+pub struct Qwen4StatePool {
     pub slots: usize,
     pub max_len: usize,
 
@@ -1096,7 +1096,7 @@ pub struct StatePool {
     /// `indexer_compress_ratio`: tokens per pooled indexer key.
     pub ratio: usize,
     /// The KV rows and pooled indexer keys are paged (`--kv-cache-gb`):
-    /// backed on demand, see [`StatePool::new_paged`].
+    /// backed on demand, see [`Qwen4StatePool::new_paged`].
     pub paged: bool,
     /// The KV rows' format (`--kv-cache-dtype`); the pooled indexer keys
     /// are bf16 whatever it is.
@@ -1112,19 +1112,19 @@ pub struct StatePool {
 pub const KV_PAD: usize = 128;
 
 
-impl StatePool {
+impl Qwen4StatePool {
     pub fn new(cfg: &TextConfig, slots: usize, max_len: usize, kv_dtype: KvDtype) -> Result<Self, String> {
-        Self::build_from(cfg, &StatePlan::new(cfg, slots, max_len, false, kv_dtype)?)
+        Self::build_from(cfg, &Qwen4StatePlan::new(cfg, slots, max_len, false, kv_dtype)?)
     }
 
-    /// What [`StatePool::new`] (or, `paged`, [`StatePool::new_paged`]) would
+    /// What [`Qwen4StatePool::new`] (or, `paged`, [`Qwen4StatePool::new_paged`]) would
     /// allocate, without allocating or touching the GPU (a paged plan asks
-    /// the driver for its granularity: [`StatePlan::with_granularity`] takes it).
-    pub fn plan(cfg: &TextConfig, slots: usize, max_len: usize, paged: bool, kv_dtype: KvDtype) -> Result<StatePlan, String> {
-        StatePlan::new(cfg, slots, max_len, paged, kv_dtype)
+    /// the driver for its granularity: [`Qwen4StatePlan::with_granularity`] takes it).
+    pub fn plan(cfg: &TextConfig, slots: usize, max_len: usize, paged: bool, kv_dtype: KvDtype) -> Result<Qwen4StatePlan, String> {
+        Qwen4StatePlan::new(cfg, slots, max_len, paged, kv_dtype)
     }
 
-    /// [`StatePool::plan`]'s [`StatePlan::device_bytes`].
+    /// [`Qwen4StatePool::plan`]'s [`Qwen4StatePlan::device_bytes`].
     pub fn plan_bytes(cfg: &TextConfig, slots: usize, max_len: usize, paged: bool, kv_dtype: KvDtype) -> Result<usize, String> {
         Ok(Self::plan(cfg, slots, max_len, paged, kv_dtype)?.device_bytes())
     }
@@ -1156,7 +1156,7 @@ impl StatePool {
         Self::paged_layout_g(cfg, max_len, VmmRange::granularity())
     }
 
-    /// [`StatePool::paged_layout`] for a VMM granularity `g` (pure: no driver
+    /// [`Qwen4StatePool::paged_layout`] for a VMM granularity `g` (pure: no driver
     /// query).
     pub fn paged_layout_g(cfg: &TextConfig, max_len: usize, g: usize) -> (usize, usize) {
         let g = g.max(1);
@@ -1168,18 +1168,18 @@ impl StatePool {
     }
 
     /// A pool whose KV rows and pooled indexer keys (the per-token part) are
-    /// reserved address space, backed page by page as [`StatePool::kv_commit`]
-    /// asks, at [`StatePool::paged_layout`]'s `max_len`.  Everything else is
-    /// allocated for every slot as in [`StatePool::new`].
+    /// reserved address space, backed page by page as [`Qwen4StatePool::kv_commit`]
+    /// asks, at [`Qwen4StatePool::paged_layout`]'s `max_len`.  Everything else is
+    /// allocated for every slot as in [`Qwen4StatePool::new`].
     pub fn new_paged(cfg: &TextConfig, slots: usize, max_len: usize, kv_dtype: KvDtype) -> Result<Self, String> {
-        Self::build_from(cfg, &StatePlan::new(cfg, slots, max_len, true, kv_dtype)?)
+        Self::build_from(cfg, &Qwen4StatePlan::new(cfg, slots, max_len, true, kv_dtype)?)
     }
 
     /// Allocate the pool `plan` describes, and check that what was allocated
     /// is what it says (the allocation order is the QSA bank, then the
     /// DeltaNet state and conv, then the PLE conv).  Every buffer is
-    /// allocated from [`StatePlan::specs`], in the table's order.
-    pub(crate) fn build_from(cfg: &TextConfig, plan: &StatePlan) -> Result<Self, String> {
+    /// allocated from [`Qwen4StatePlan::specs`], in the table's order.
+    pub(crate) fn build_from(cfg: &TextConfig, plan: &Qwen4StatePlan) -> Result<Self, String> {
         let slots = plan.slots;
         let table = BufTable::from_array("qwen4 state", plan.specs());
         let mut cur = table.cursor().map_err(|e| e.to_string())?;
@@ -1229,7 +1229,7 @@ impl StatePool {
     }
 
     /// The live buffers as `check_drift` observations, in the order
-    /// [`StatePlan::specs`] asks for them: the ownership comes from each
+    /// [`Qwen4StatePlan::specs`] asks for them: the ownership comes from each
     /// buffer, never from the table.
     pub fn observations(&self) -> Vec<BufObservation> {
         let q = &self.qsa;
@@ -1254,7 +1254,7 @@ impl StatePool {
         v
     }
 
-    /// The live buffers in the order [`StatePlan::specs`] asks for them: the
+    /// The live buffers in the order [`Qwen4StatePlan::specs`] asks for them: the
     /// name, what backs them, the bytes they were requested with (the whole
     /// dense allocation, or the reserved range) and their base pointer.
     pub fn buffers(&self) -> Vec<(&'static str, BufBacking, usize, *mut c_void)> {
@@ -1283,7 +1283,7 @@ impl StatePool {
     /// `Err` when this pool is not what `plan` says: every quantity the plan
     /// answers is read back from the allocation (a drifted `memplan` would be
     /// a wrong refusal, or none).
-    fn check_plan(&self, plan: &StatePlan) -> Result<(), String> {
+    fn check_plan(&self, plan: &Qwen4StatePlan) -> Result<(), String> {
         let idx_per = self.qsa.idx_k.as_ref().map(|k| k.per);
         // `snapshot_bytes(0)` reads slot 0's pointers, which a pool of no slots has none of
         let snap = (self.slots > 0).then(|| self.snapshot_bytes(0));
@@ -1318,7 +1318,7 @@ impl StatePool {
 
     // ---- the paged KV cache ---------------------------------------------
 
-    /// Bytes [`StatePool::kv_commit`] of `end` would map for `slot` (0 when
+    /// Bytes [`Qwen4StatePool::kv_commit`] of `end` would map for `slot` (0 when
     /// not paged).
     pub fn kv_need(&self, slot: usize, end: usize) -> usize {
         self.qsa.kv_need(slot, end)
@@ -1347,7 +1347,7 @@ impl StatePool {
         self.qsa.kv_rows(slot)
     }
 
-    /// Bytes [`StatePool::kv_commit`] would map for a slot that has nothing
+    /// Bytes [`Qwen4StatePool::kv_commit`] would map for a slot that has nothing
     /// backed, to write rows below `end`.
     pub fn kv_fresh(&self, end: usize) -> usize {
         self.qsa.kv_fresh(end)
@@ -1416,7 +1416,7 @@ impl StatePool {
 
     /// Take `slot` for a new sequence.  With `keep`, the slot's length and
     /// n-gram context stay as they are (a prefix-cache hit resumes from
-    /// them); otherwise they start over as in [`StatePool::alloc_slot`].
+    /// them); otherwise they start over as in [`Qwen4StatePool::alloc_slot`].
     pub fn claim_slot(&mut self, slot: usize, eos: u64, keep: bool) -> Result<(), String> {
         if self.in_use[slot] {
             return Err(format!("slot {slot} is in use"));
@@ -1441,7 +1441,7 @@ impl StatePool {
     /// buffers (KV rows, pooled indexer keys) with bf16 NaN instead of
     /// zeros: a kernel that read a row at or past `kv_len` / `ngroups` would
     /// then turn the logits into NaN.  That is how
-    /// [`StatePool::reset_slot_state`] (which leaves those buffers alone) was
+    /// [`Qwen4StatePool::reset_slot_state`] (which leaves those buffers alone) was
     /// shown to be enough.  `TENYAK_CHECK=reset-poison=all` poisons every buffer,
     /// the control that shows the poison does reach the logits when read.
     pub fn reset_slot(&self, slot: usize) -> Result<(), String> {
@@ -1495,7 +1495,7 @@ impl StatePool {
         self.qsa.positional(slot, r, true, idx)
     }
 
-    /// [`StatePool::positional`]'s pooled-key ranges alone.
+    /// [`Qwen4StatePool::positional`]'s pooled-key ranges alone.
     pub(crate) fn pooled_keys(&self, slot: usize, r: usize) -> Vec<(*mut c_void, usize)> {
         self.qsa.pooled_keys(slot, r)
     }
@@ -1525,9 +1525,9 @@ impl StatePool {
         self.gdn_state.per
     }
 
-    /// [`StatePool::snapshot_into`] without the DeltaNet recurrent states:
+    /// [`Qwen4StatePool::snapshot_into`] without the DeltaNet recurrent states:
     /// the speculative verify's recurrent kernel saves those itself
-    /// ([`StatePool::gdn_state_bytes`] per layer from the start of `data`)
+    /// ([`Qwen4StatePool::gdn_state_bytes`] per layer from the start of `data`)
     /// as it loads them.
     pub fn snapshot_into_except_gdn(
         &self,
@@ -1548,8 +1548,8 @@ impl StatePool {
         self.snapshot_at(slot, stream, data, 0, skip == 0)
     }
 
-    /// [`StatePool::snapshot_into`] (or, without `with_gdn`,
-    /// [`StatePool::snapshot_into_except_gdn`]) into `data` at byte offset
+    /// [`Qwen4StatePool::snapshot_into`] (or, without `with_gdn`,
+    /// [`Qwen4StatePool::snapshot_into_except_gdn`]) into `data` at byte offset
     /// `at`: a multi-sequence verify keeps one snapshot per sequence.
     pub fn snapshot_at(
         &self,
@@ -1581,7 +1581,7 @@ impl StatePool {
     }
 }
 
-/// `TENYAK_CHECK=reset-poison`: see [`StatePool::reset_slot`].  The bare key poisons the
+/// `TENYAK_CHECK=reset-poison`: see [`Qwen4StatePool::reset_slot`].  The bare key poisons the
 /// positional buffers, `all` (the control) every buffer.
 pub(crate) fn reset_poison(positional: bool) -> bool {
     static P: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -1619,12 +1619,12 @@ pub(crate) fn copy_device_to_device(
 ///
 /// The buffer is the caller's, so a snapshot can be taken and restored
 /// without allocating.
-pub struct StateSnapshot;
+pub struct Qwen4StateSnapshot;
 
-impl StateSnapshot {
+impl Qwen4StateSnapshot {
     /// Copy a saved state back over `slot`.
     pub fn restore(
-        pool: &StatePool,
+        pool: &Qwen4StatePool,
         slot: usize,
         stream: &Stream,
         data: &DeviceBuf,
@@ -1632,9 +1632,9 @@ impl StateSnapshot {
         Self::restore_at(pool, slot, stream, data, 0)
     }
 
-    /// [`StateSnapshot::restore`] from byte offset `at` of `data`.
+    /// [`Qwen4StateSnapshot::restore`] from byte offset `at` of `data`.
     pub fn restore_at(
-        pool: &StatePool,
+        pool: &Qwen4StatePool,
         slot: usize,
         stream: &Stream,
         data: &DeviceBuf,
@@ -1668,14 +1668,14 @@ fn gcd(a: usize, b: usize) -> usize {
 #[cfg(test)]
 mod tests {
     //! CPU only: the plan is arithmetic.  Whether the pool the plan builds is
-    //! the pool it describes is checked by `StatePool::build_from` on every
+    //! the pool it describes is checked by `Qwen4StatePool::build_from` on every
     //! engine start (the `fast` and `correct` gate stages build real pools).
     use super::*;
     use crate::testcfg;
 
-    /// What the layout doc comments on [`StatePool`], [`KvBank`] and
-    /// [`StatePool::paged_layout`] say, written out here from scratch: nothing
-    /// below calls a `StatePlan` helper.
+    /// What the layout doc comments on [`Qwen4StatePool`], [`KvBank`] and
+    /// [`Qwen4StatePool::paged_layout`] say, written out here from scratch: nothing
+    /// below calls a `Qwen4StatePlan` helper.
     struct Want {
         device: usize,
         fixed: usize,
@@ -1700,7 +1700,7 @@ mod tests {
         // bf16 [n_ple, slots, hc_count*hidden, (k-1)*dilation], the dilation being the n-gram size
         let ple_conv = tc.hc_count * tc.hidden_size * (tc.ple_conv_kernel_size - 1) * tc.ngram_size * 2;
         let (ratio, idx_dim) = (tc.indexer_compress_ratio, tc.indexer_head_dim);
-        let row = StatePool::kv_row_bytes(tc, dt).unwrap();
+        let row = Qwen4StatePool::kv_row_bytes(tc, dt).unwrap();
         // a paged pool rounds `max_len` up until a slot's bf16 rows are whole pages, and
         // `max_groups` until its pooled keys are
         let (max_len, max_groups) = if paged {
@@ -1759,7 +1759,7 @@ mod tests {
                         }
                         for (paged, g) in [(false, 1), (true, G), (true, 64 << 10)] {
                             let ctx = format!("{name} {slots}x{len} {} paged={paged} g={g}", dt.name());
-                            let p = StatePlan::with_granularity(&tc, slots, len, paged, dt, g).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                            let p = Qwen4StatePlan::with_granularity(&tc, slots, len, paged, dt, g).unwrap_or_else(|e| panic!("{ctx}: {e}"));
                             let w = want(&tc, slots, len, paged, dt, g);
                             assert_eq!(p.device_bytes(), w.device, "{ctx}: device_bytes");
                             assert_eq!(p.per_slot_bytes(), (w.fixed, w.per_token), "{ctx}: per_slot_bytes");
@@ -1782,7 +1782,7 @@ mod tests {
     #[test]
     fn real_anchors() {
         let tc = testcfg::real();
-        let plan = |slots, len, paged, dt| StatePlan::with_granularity(&tc, slots, len, paged, dt, 2 << 20).unwrap();
+        let plan = |slots, len, paged, dt| Qwen4StatePlan::with_granularity(&tc, slots, len, paged, dt, 2 << 20).unwrap();
         let p = plan(1, 4096, false, KvDtype::Bf16);
         // 30 DeltaNet layers x (2 MiB state + 48 KiB conv) + the PLE conv + 10 layers of indexer tails
         assert_eq!(p.per_slot_bytes(), (64_547_056, 21_120));
@@ -1811,25 +1811,25 @@ mod tests {
     #[test]
     fn paged_g0_refuses() {
         let tc = testcfg::real();
-        let e = StatePlan::with_granularity(&tc, 4, 131072, true, KvDtype::Bf16, 0).unwrap_err();
+        let e = Qwen4StatePlan::with_granularity(&tc, 4, 131072, true, KvDtype::Bf16, 0).unwrap_err();
         assert!(e.contains("virtual memory API is not available"), "{e}");
         // a dense plan does not read the granularity
-        assert!(StatePlan::with_granularity(&tc, 4, 131072, false, KvDtype::Bf16, 0).is_ok());
+        assert!(Qwen4StatePlan::with_granularity(&tc, 4, 131072, false, KvDtype::Bf16, 0).is_ok());
     }
 
     /// A pool of no slots is a plan of its fixed buffers' zero bytes, not a panic.
     #[test]
     fn no_slots() {
         let tc = testcfg::real();
-        let p = StatePlan::with_granularity(&tc, 0, 4096, false, KvDtype::Bf16, 1).unwrap();
+        let p = Qwen4StatePlan::with_granularity(&tc, 0, 4096, false, KvDtype::Bf16, 1).unwrap();
         assert_eq!(p.device_bytes(), 0);
         assert_eq!(p.per_slot_bytes().0, 64_547_056);
-        let p = StatePlan::with_granularity(&tc, 0, 4096, true, KvDtype::Fp8, 2 << 20).unwrap();
+        let p = Qwen4StatePlan::with_granularity(&tc, 0, 4096, true, KvDtype::Fp8, 2 << 20).unwrap();
         assert_eq!(p.device_bytes(), 0);
-        assert_eq!(p.kv_fresh(0), (StatePlan::with_granularity(&tc, 1, 4096, true, KvDtype::Fp8, 2 << 20).unwrap()).kv_fresh(0));
+        assert_eq!(p.kv_fresh(0), (Qwen4StatePlan::with_granularity(&tc, 1, 4096, true, KvDtype::Fp8, 2 << 20).unwrap()).kv_fresh(0));
     }
 
-    /// The request table `StatePool::build_from` allocates from: the QSA
+    /// The request table `Qwen4StatePool::build_from` allocates from: the QSA
     /// bank's eight rows, then the DeltaNet state and conv and the PLE conv,
     /// summing to the arithmetic written out above (`want`).  Only the KV rows
     /// and the pooled keys can be reservations, and only when paged.
@@ -1846,7 +1846,7 @@ mod tests {
                         }
                         for (paged, g) in [(false, 1), (true, G), (true, 64 << 10)] {
                             let ctx = format!("{name} {slots}x{len} {} paged={paged} g={g}", dt.name());
-                            let p = StatePlan::with_granularity(&tc, slots, len, paged, dt, g)
+                            let p = Qwen4StatePlan::with_granularity(&tc, slots, len, paged, dt, g)
                                 .unwrap_or_else(|e| panic!("{ctx}: {e}"));
                             let w = want(&tc, slots, len, paged, dt, g);
                             let table = BufTable::from_array("qwen4 state", p.specs());

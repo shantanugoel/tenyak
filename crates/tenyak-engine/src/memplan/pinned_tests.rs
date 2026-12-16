@@ -1395,10 +1395,10 @@ fn startup_summary_is_compact_and_has_no_duplicate_lines() {
 
 #[test]
 fn tiny_mtp_pooled_kv_warmer_claim_matches_state_pool_with_head_share() {
-    use crate::state::StatePlan;
-    use crate::workspace::WorkspaceSizes;
+    use crate::state::Qwen4StatePlan;
+    use crate::workspace::Qwen4WorkspaceSizes;
     // The tiny MTP config carries mtp.* tensors but no mtp_num_hidden_layers
-    // count; Weights::resolve still builds the head, so the plan must count
+    // count; Qwen4Weights::resolve still builds the head, so the plan must count
     // the MTP head's page-rounded KV share in a pooled cache just as the runner.
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/oracle/tiny-model-mtp");
     let cfg = ModelConfig::from_dir(&dir).expect("tiny mtp config");
@@ -1428,7 +1428,7 @@ fn tiny_mtp_pooled_kv_warmer_claim_matches_state_pool_with_head_share() {
     let inputs = collect_inputs(&cfg, &store, &req).expect("plan inputs");
     let qinfo = inputs.qwen.as_ref().expect("qwen info");
     assert!(qinfo.has_mtp, "tiny mtp checkpoint must be detected from mtp.* tensors");
-    let state_plan = StatePlan::with_granularity(
+    let state_plan = Qwen4StatePlan::with_granularity(
         &tc,
         req.slots,
         req.max_len,
@@ -1452,7 +1452,7 @@ fn tiny_mtp_pooled_kv_warmer_claim_matches_state_pool_with_head_share() {
     )
     .expect("plan");
     assert_eq!(plan.layout.kv_counted, with_head);
-    let ws_device = WorkspaceSizes::new(&tc, req.max_tokens, req.logits_rows).owned_total().unwrap() as u64;
+    let ws_device = Qwen4WorkspaceSizes::new(&tc, req.max_tokens, req.logits_rows).owned_total().unwrap() as u64;
     assert_eq!(
         plan.layout.warm_claim_without_slab,
         state_plan.device_bytes() as u64 + with_head + ws_device + (8u64 << 30)

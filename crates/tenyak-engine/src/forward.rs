@@ -50,8 +50,8 @@ pub use crate::runner::{
 };
 use crate::state::QsaState;
 use crate::vision::{splice_image_embeddings_device, VisionTower};
-use crate::weights::{expert_scale_pair, GdnWeights, MoeWeights, QsaWeights};
-use crate::workspace::Workspace;
+use crate::weights::{expert_scale_pair, GdnWeights, Qwen4MoeWeights, QsaWeights};
+use crate::workspace::Qwen4Workspace;
 
 /// Longest DeltaNet segment that still takes the recurrent kernel.
 ///
@@ -1190,7 +1190,7 @@ impl Qwen4Runner {
         (row as i64 + delta) as i32
     }
 
-    pub(crate) fn set_rope_rows(&self, ws: &Workspace, rows: impl Iterator<Item = (usize, usize)> + Clone) -> Result<(), String> {
+    pub(crate) fn set_rope_rows(&self, ws: &Qwen4Workspace, rows: impl Iterator<Item = (usize, usize)> + Clone) -> Result<(), String> {
         let on = !self.mrope_spans.iter().all(|v| v.is_empty())
             && rows.clone().any(|(s, _)| !self.mrope_spans[s].is_empty());
         if on {
@@ -2090,7 +2090,7 @@ impl Qwen4Runner {
     pub(crate) fn qsa_block(
         &self,
         rt: &Runtime,
-        ws: &Workspace,
+        ws: &Qwen4Workspace,
         st: &QsaState,
         qsa: &QsaWeights,
         tag: &str,
@@ -2246,8 +2246,8 @@ impl Qwen4Runner {
     pub(crate) fn moe_block(
         &self,
         rt: &Runtime,
-        ws: &Workspace,
-        moe: &MoeWeights,
+        ws: &Qwen4Workspace,
+        moe: &Qwen4MoeWeights,
         tag: &str,
         inject: Option<&str>,
         t: usize,

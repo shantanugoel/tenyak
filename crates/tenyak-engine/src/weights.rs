@@ -143,7 +143,7 @@ pub(crate) fn expert_format_bit(gate_up: WeightMatrix, down: WeightMatrix) -> u6
 
 /// Hash a drafter's MoE format the way the Qwen4 fingerprint does: presence
 /// marker, then the pair's format tag (0/1).
-pub(crate) fn hash_drafter_format(h: &mut crate::util::Sha256, moe: Option<&MoeWeights>) {
+pub(crate) fn hash_drafter_format(h: &mut crate::util::Sha256, moe: Option<&Qwen4MoeWeights>) {
     match moe {
         Some(m) => {
             h.update_u64(1);
@@ -154,7 +154,7 @@ pub(crate) fn hash_drafter_format(h: &mut crate::util::Sha256, moe: Option<&MoeW
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct MoeWeights {
+pub struct Qwen4MoeWeights {
     pub router: WeightMatrix,
     /// Stacked `[E, 2*I, H]` (`WeightMatrix::bf16` or `Fp8Block128`).
     pub gate_up_proj: WeightMatrix,
@@ -179,21 +179,21 @@ pub struct PleWeights {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct LayerWeights {
+pub struct Qwen4LayerWeights {
     pub attn_hc: HcWeights,
     pub mlp_hc: HcWeights,
     pub gdn: Option<GdnWeights>,
     pub qsa: Option<QsaWeights>,
-    pub moe: MoeWeights,
+    pub moe: Qwen4MoeWeights,
     pub ple: Option<PleWeights>,
 }
 
-pub struct Weights {
+pub struct Qwen4Weights {
     pub store: Arc<ModelStore>,
     pub embed_tokens: WeightMatrix,
     pub lm_head: WeightMatrix,
     pub final_hc: HcWeights,
-    pub layers: Vec<LayerWeights>,
+    pub layers: Vec<Qwen4LayerWeights>,
     /// The MTP (multi-token prediction) head, when the checkpoint has one.
     ///
     /// `Qwen/Qwen4-35B-A3B` ships a one-layer `mtp.*` head; a checkpoint
@@ -223,7 +223,7 @@ pub struct MtpWeights {
     pub attn_hc: HcWeights,
     pub mlp_hc: HcWeights,
     pub qsa: QsaWeights,
-    pub moe: MoeWeights,
+    pub moe: Qwen4MoeWeights,
 }
 
 struct Resolver<'a> {
@@ -264,7 +264,7 @@ impl<'a> Resolver<'a> {
 
     /// An MoE block's weights (`m` ends in `mlp.`): bf16 or FP8 experts,
     /// decided by the checkpoint's dtype.
-    fn moe(&self, m: &str, cfg: &TextConfig) -> Result<MoeWeights, String> {
+    fn moe(&self, m: &str, cfg: &TextConfig) -> Result<Qwen4MoeWeights, String> {
         let (e, h, i) = (cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size);
         let si = cfg.shared_expert_intermediate_size;
         let gu = format!("{m}experts.gate_up_proj");
@@ -289,7 +289,7 @@ impl<'a> Resolver<'a> {
             }
             d => return Err(format!("{gu}: expert weights in {d:?} are not supported")),
         };
-        Ok(MoeWeights {
+        Ok(Qwen4MoeWeights {
             router: self.mat(&format!("{m}gate.weight"), &[e, h])?,
             gate_up_proj,
             down_proj,
@@ -370,7 +370,7 @@ impl<'a> Resolver<'a> {
     }
 }
 
-impl Weights {
+impl Qwen4Weights {
     pub fn resolve(store: Arc<ModelStore>, cfg: &TextConfig) -> Result<Self, String> {
         let r = Resolver { store: &store };
         let h = cfg.hidden_size;
@@ -456,7 +456,7 @@ impl Weights {
                 }
             };
 
-            layers.push(LayerWeights {
+            layers.push(Qwen4LayerWeights {
                 attn_hc,
                 mlp_hc,
                 gdn,
@@ -482,8 +482,8 @@ impl Weights {
 mod tests {
     use super::*;
 
-    fn moe(gate_up: WeightMatrix, down: WeightMatrix) -> MoeWeights {
-        MoeWeights {
+    fn moe(gate_up: WeightMatrix, down: WeightMatrix) -> Qwen4MoeWeights {
+        Qwen4MoeWeights {
             router: WeightMatrix::bf16(1),
             gate_up_proj: gate_up,
             down_proj: down,
@@ -539,7 +539,7 @@ mod tests {
         assert_eq!(expert_format_bit(bf16.gate_up_proj, bf16.down_proj), 0);
         assert_eq!(expert_format_bit(fp8.gate_up_proj, fp8.down_proj), 1);
         // the exact bytes a drafter hashes: absence, bf16 MTP, synthetic FP8 MTP
-        let hex = |moe: Option<&MoeWeights>| {
+        let hex = |moe: Option<&Qwen4MoeWeights>| {
             let mut h = crate::util::Sha256::new();
             hash_drafter_format(&mut h, moe);
             h.finish().iter().map(|b| format!("{b:02x}")).collect::<String>()

@@ -113,7 +113,7 @@ fn main() {
     let cfg = ModelConfig::from_dir(dir).expect("config");
     // (TENYAK_KV_DTYPE: the KV rows' format, as the engines below take it)
     let dtype = tenyak_engine::KvDtype::from_env().expect("TENYAK_KV_DTYPE");
-    let row = tenyak_engine::state::StatePool::kv_row_bytes_for_model(&cfg, dtype).expect("kv row");
+    let row = tenyak_engine::state::Qwen4StatePool::kv_row_bytes_for_model(&cfg, dtype).expect("kv row");
     let page = tenyak_cuda::VmmRange::granularity();
     assert!(page > 0, "the CUDA virtual memory API is not available");
     // whole rows per page of KV (a quantised row need not divide the page)
