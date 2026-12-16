@@ -195,7 +195,8 @@ impl EngineOptions {
                     Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
                     _ => text("TENYAK_DFLASH").is_none(),
                 };
-                DrafterPlan { head, dflash: dflash_dir.map(Path::to_path_buf).or(env_dflash), why: "environment".into() }
+                let why = if get("TENYAK_MTP").or(get("TENYAK_DFLASH")).is_some() { "environment" } else { "default" };
+                DrafterPlan { head, dflash: dflash_dir.map(Path::to_path_buf).or(env_dflash), why: why.into() }
             }
         };
         let spec_k = text("TENYAK_SPEC_K").and_then(|v| v.parse::<usize>().ok()).map(|k| k.min(SPEC_MAX_K));

@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! ./target/release/schedbench models/qwen4-35b-a3b --prompt refdata/prompts/prompt-16k.txt --len 8192 --decode 128
-//! TENYAK_SPEC_K=0 ./target/release/schedbench ...     # plain decoding
+//! ./target/release/schedbench ... --spec-k 0          # plain decoding
 //! ```
 //!
 //! `--prompt` is a file of token ids, one per line.  The request runs
@@ -14,8 +14,9 @@
 use std::path::Path;
 use std::time::Instant;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::scheduler::SPEC_MAX_K;
-use tenyak_engine::{Engine, Scheduler};
+use tenyak_engine::Scheduler;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -23,7 +24,8 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::NONE);
     if args.len() < 2 {
         eprintln!("usage: schedbench <model-dir> --prompt FILE [--len N] [--decode N] [--repeat N] [--budget N]");
         std::process::exit(2);
@@ -40,8 +42,8 @@ fn main() {
     let budget: usize = arg(&args, "--budget").and_then(|v| v.parse().ok()).unwrap_or(8192);
     let max_len = prompt.len() + decode + 16;
 
-    let mut engine = Engine::new(dir, budget, 1, max_len, SPEC_MAX_K + 1).expect("engine");
-    engine.enable_dflash_from_env().expect("dflash");
+    let mut engine = checkkit::build(checkkit::options(dir, budget, 1, max_len, SPEC_MAX_K + 1)).expect("engine");
+    engine.enable_planned_dflash().expect("dflash");
     let mut sched = Scheduler::new(engine, budget, budget).expect("scheduler");
     println!(
         "prompt {} tokens, decode {decode}, speculative k={}",

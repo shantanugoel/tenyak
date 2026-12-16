@@ -39,12 +39,13 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::checkkit;
 use crate::benchprompt::PromptLoader;
 use crate::benchstate::{self, BenchState};
 use crate::memguard::MinAvail;
 use crate::provenance::{self, Run};
 use crate::scheduler::{KvCounts, Scheduler, StepReport, SPEC_MAX_K, SPEC_MAX_ROWS};
-use crate::{Engine, GraphStats};
+use crate::GraphStats;
 
 // ---- pure helpers ---------------------------------------------------------
 
@@ -483,9 +484,6 @@ pub struct MixedArgs {
     pub repeat: usize,
     pub budget: usize,
     pub prefill_chunk: usize,
-    pub slots: Option<usize>,
-    pub max_len: Option<usize>,
-    pub kv_cache_gb: Option<f64>,
 }
 
 /// Run the mixed workload.  Returns the process exit status: 0, or 1 when a
@@ -506,23 +504,13 @@ pub fn run_mixed(dir: &Path, a: &MixedArgs, run: Option<Run>) -> i32 {
     let warm_len = (long_src.len() + 16).min(a.long_len);
     let warm_tokens = cycle_to(&long_src, warm_len).expect("a non-empty source");
     let n = agents.len();
-    let slots = a.slots.unwrap_or(n + 1);
+    let sizing = checkkit::sizing();
+    let slots = sizing.slots.unwrap_or(n + 1);
     let longest = agents.iter().map(|(_, p)| p.len()).max().unwrap_or(0);
-    let max_len = a.max_len.unwrap_or(longest.max(a.long_len) + a.decode.max(a.long_decode) + 16);
-    let kv = match a.kv_cache_gb {
-        Some(g) => crate::kvpool::gib_bytes(g),
-        None => crate::kvpool::kv_cache_env().expect("TENYAK_KV_CACHE_GB"),
-    };
-    let mut engine = Engine::with_kv_cache(
-        dir,
-        a.budget,
-        slots,
-        max_len,
-        slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS),
-        kv,
-    )
-    .expect("engine");
-    engine.enable_dflash_from_env().expect("dflash");
+    let max_len = sizing.max_len.unwrap_or(longest.max(a.long_len) + a.decode.max(a.long_decode) + 16);
+    let logits_rows = slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS);
+    let mut engine = checkkit::build(checkkit::options(dir, a.budget, slots, max_len, logits_rows)).expect("engine");
+    engine.enable_planned_dflash().expect("dflash");
     let mut sched = Scheduler::new(engine, a.budget, a.prefill_chunk).expect("scheduler");
     println!(
         "mixed: {n} agents ({} tokens) decode {} each; long {len} tokens ({src}, {period} source tokens) \
@@ -820,9 +808,6 @@ pub struct TraceArgs {
     pub repeat: usize,
     pub budget: usize,
     pub prefill_chunk: usize,
-    pub slots: Option<usize>,
-    pub max_len: Option<usize>,
-    pub kv_cache_gb: Option<f64>,
 }
 
 /// Replay one pass of the trace with wall-clock arrivals: an agent's first turn
@@ -911,22 +896,12 @@ pub fn run_trace(dir: &Path, a: &TraceArgs, run: Option<Run>) -> i32 {
         })
         .collect();
     let n_agents = turns.iter().map(|t| t.agent + 1).max().unwrap_or(1);
-    let slots = a.slots.unwrap_or(4);
-    let max_len = a.max_len.unwrap_or(jobs.iter().map(|j| j.tokens.len() + j.max_new).max().unwrap_or(0) + 16);
-    let kv = match a.kv_cache_gb {
-        Some(g) => crate::kvpool::gib_bytes(g),
-        None => crate::kvpool::kv_cache_env().expect("TENYAK_KV_CACHE_GB"),
-    };
-    let mut engine = Engine::with_kv_cache(
-        dir,
-        a.budget,
-        slots,
-        max_len,
-        slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS),
-        kv,
-    )
-    .expect("engine");
-    engine.enable_dflash_from_env().expect("dflash");
+    let sizing = checkkit::sizing();
+    let slots = sizing.slots.unwrap_or(4);
+    let max_len = sizing.max_len.unwrap_or(jobs.iter().map(|j| j.tokens.len() + j.max_new).max().unwrap_or(0) + 16);
+    let logits_rows = slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS);
+    let mut engine = checkkit::build(checkkit::options(dir, a.budget, slots, max_len, logits_rows)).expect("engine");
+    engine.enable_planned_dflash().expect("dflash");
     let mut sched = Scheduler::new(engine, a.budget, a.prefill_chunk).expect("scheduler");
     println!(
         "trace: {} turns over {n_agents} agents; slots {slots}, max_len {max_len}, budget {}, prefill chunk {}, \
@@ -1046,9 +1021,6 @@ pub fn main(dir: &Path, args: &[String], run: Option<Run>) -> i32 {
             refuse(&format!("{bad} is not taken in --mixed / --trace mode"));
         }
     }
-    let kv_cache_gb = opt(args, "--kv-cache-gb").map(|g| g.parse().expect("--kv-cache-gb"));
-    let slots = opt(args, "--slots").map(|v| v.parse().expect("--slots"));
-    let max_len = opt(args, "--max-len").map(|v| v.parse().expect("--max-len"));
     if let Some(file) = trace {
         if opt(args, "--prompts").is_some() {
             refuse("--trace takes its prompts from the trace file, not --prompts");
@@ -1064,9 +1036,6 @@ pub fn main(dir: &Path, args: &[String], run: Option<Run>) -> i32 {
                 repeat,
                 budget: parse_arg(args, "--budget", 16384),
                 prefill_chunk: parse_arg(args, "--prefill-chunk", 1024),
-                slots,
-                max_len,
-                kv_cache_gb,
             },
             run,
         );
@@ -1082,7 +1051,7 @@ pub fn main(dir: &Path, args: &[String], run: Option<Run>) -> i32 {
     if repeat < 1 {
         refuse("--repeat must be at least 1");
     }
-    if let Some(s) = slots {
+    if let Some(s) = checkkit::sizing().slots {
         if s < prompts.len() + 1 {
             refuse("--slots must leave room for the agents and the long request");
         }
@@ -1099,9 +1068,6 @@ pub fn main(dir: &Path, args: &[String], run: Option<Run>) -> i32 {
             repeat,
             budget: parse_arg(args, "--budget", 16384),
             prefill_chunk: parse_arg(args, "--prefill-chunk", 1024),
-            slots,
-            max_len,
-            kv_cache_gb,
         },
         run,
     )

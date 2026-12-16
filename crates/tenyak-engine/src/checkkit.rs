@@ -317,7 +317,7 @@ mod tests {
         .unwrap();
         assert_eq!(rest, ["bin", "model", "--decode", "8", "tail"]);
         assert_eq!((f.kv_pool, f.kv_dtype, f.spec_k, f.print_options), (Some(2 << 30), KvDtype::Fp8, Some(0), true));
-        assert_eq!(f.drafter, Drafter::Plan(DrafterPlan { why: "environment".into(), ..DrafterPlan::head() }));
+        assert_eq!(f.drafter, Drafter::Plan(DrafterPlan::head()));
     }
 
     #[test]

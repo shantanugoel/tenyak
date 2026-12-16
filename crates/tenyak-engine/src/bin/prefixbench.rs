@@ -24,7 +24,7 @@
 //! its reply and `--new` tokens; `--store-gb G` gives the prefix cache a
 //! prefix store of G GiB (`tenyak-serve --prefix-cache-gb`).  It prints each
 //! turn's TTFT and cached tokens per conversation, and the memory the prefix
-//! cache holds (`TENYAK_KV_CACHE_GB` pools the KV cache, as elsewhere).
+//! cache holds (`--kv-cache-gb` pools the KV cache, as elsewhere).
 //!
 //! `--agent a|b|a,b` reproduces issue #59 (agent clients with long prompts), in
 //! two separate phases, each on `--slots` slots (default 4):
@@ -61,8 +61,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
+use tenyak_engine::checkkit;
 use tenyak_engine::prefix::{Admission, CachePoint, EvictPolicy, PrefixConfig, PrefixStats};
-use tenyak_engine::scheduler::{FinishReason, RequestHooks, SPEC_MAX_K, SPEC_MAX_ROWS};
+use tenyak_engine::scheduler::{FinishReason, RequestHooks};
 use tenyak_engine::{Engine, Scheduler};
 
 /// Submit, step until the request emits, then run it to the end.  Returns
@@ -370,6 +371,18 @@ fn phase_b(
     ArmB { reply_every, rep, adm, ttft: ttft.unwrap_or(f64::NAN), prompt2: p2.len(), solo_tps, stats, seconds: t_arm.elapsed().as_secs_f64() }
 }
 
+/// `--max-len` when given, else the longest conversation plus some slack.
+fn max_len_for(given: Option<usize>, longest: usize) -> usize {
+    match given {
+        Some(n) if n < longest => {
+            eprintln!("prefixbench: --max-len {n} is below the longest conversation ({longest} tokens)");
+            std::process::exit(2);
+        }
+        Some(n) => n,
+        None => longest + 64,
+    }
+}
+
 fn agent(dir: &Path, a: &AgentArgs) {
     let cfg = tenyak_model::ModelConfig::from_dir(dir).expect("config");
     let mut ban: Vec<usize> = cfg.common.eos_token_ids.iter().map(|&t| t as usize).collect();
@@ -395,9 +408,9 @@ fn agent(dir: &Path, a: &AgentArgs) {
     }
     let max_a = if want_a { a.hist.iter().max().unwrap() + a.turns * (a.reply + a.new) } else { 0 };
     let max_b = if want_b { a.long + a.long_reply + a.new } else { 0 };
-    let max_len = max_a.max(max_b) + 64;
+    let max_len = max_len_for(checkkit::sizing().max_len, max_a.max(max_b));
     let budget = 16384;
-    let engine = Engine::new(dir, budget, a.slots, max_len, SPEC_MAX_K.max(SPEC_MAX_ROWS) + 1).expect("engine");
+    let engine = checkkit::build(checkkit::serving(dir, a.slots, max_len, budget)).expect("engine");
     let mut eng = Some(engine);
     {
         let mut sc = Scheduler::new(eng.take().unwrap(), budget, 1024).expect("scheduler");
@@ -408,7 +421,7 @@ fn agent(dir: &Path, a: &AgentArgs) {
         "agent bench: {} slots, max_len {max_len}, speculation k={}",
         a.slots,
         // (the scheduler's default)
-        tenyak_engine::scheduler::default_spec_k()
+        eng.as_ref().expect("engine").spec_k()
     );
     let mut json: Vec<serde_json::Value> = Vec::new();
     let mut failed = 0usize;
@@ -569,13 +582,17 @@ fn agent(dir: &Path, a: &AgentArgs) {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::SIZING);
     let dir = Path::new(args.get(1).map(String::as_str).unwrap_or("models/qwen4-35b-a3b"));
     let mut hist: Vec<usize> = vec![8192, 32768, 65536];
     let mut splitcost: Vec<usize> = Vec::new();
     let mut shared: Vec<usize> = Vec::new();
     let (mut reply, mut new, mut reps) = (64usize, 256usize, 2usize);
-    let (mut interleave, mut nslots, mut turns, mut store_gb) = (0usize, 4usize, 3usize, 0.0f64);
+    // `--slots` and `--max-len` (checkkit's) override what each mode computes
+    let sizing = checkkit::sizing();
+    let nslots = sizing.slots.unwrap_or(4);
+    let (mut interleave, mut turns, mut store_gb) = (0usize, 3usize, 0.0f64);
     let mut store_dir: Option<std::path::PathBuf> = None;
     let mut store_disk_gb: f64 = 64.0;
     let mut ag = AgentArgs {
@@ -607,7 +624,6 @@ fn main() {
             "--splitcost" => splitcost = v.split(',').map(|x| x.parse().expect("--splitcost")).collect(),
             "--shared" => shared = v.split(',').map(|x| x.parse().expect("--shared")).collect(),
             "--interleave" => interleave = v.parse().expect("--interleave"),
-            "--slots" => nslots = v.parse().expect("--slots"),
             "--turns" => turns = v.parse().expect("--turns"),
             "--store-gb" => store_gb = v.parse().expect("--store-gb"),
             "--store-dir" => store_dir = Some(std::path::PathBuf::from(v)),
@@ -661,20 +677,25 @@ fn main() {
             text.extend(s);
         }
     }
-    let max_len = if interleave > 0 {
-        hist[0] + turns * (reply + new) + 64
+    let longest = if interleave > 0 {
+        hist[0] + turns * (reply + new)
     } else {
-        hist.iter().max().unwrap() + reply + 2 * new + 64
+        hist.iter().max().unwrap() + reply + 2 * new
     };
+    let max_len = max_len_for(sizing.max_len, longest);
     let budget = 16384;
     let slots = if interleave > 0 {
         nslots
     } else if shared.is_empty() {
-        1
+        sizing.slots.unwrap_or(1)
     } else {
-        2
+        sizing.slots.unwrap_or(2)
     };
-    let engine = Engine::new(dir, budget, slots, max_len, SPEC_MAX_K.max(SPEC_MAX_ROWS) + 1).expect("engine");
+    if !shared.is_empty() && slots < 2 {
+        eprintln!("prefixbench: --shared needs at least 2 slots");
+        std::process::exit(2);
+    }
+    let engine = checkkit::build(checkkit::serving(dir, slots, max_len, budget)).expect("engine");
     let mut eng = Some(engine);
     // warm-up: the first prefill of a process pays the weight promotion
     {

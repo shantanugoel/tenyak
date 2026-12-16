@@ -9,7 +9,7 @@
 //! model whose tokenizer is not Qwen4's, a `.ids` file is replaced by its
 //! `.json` / `.txt` source tokenized with the model's own tokenizer
 //! (`tenyak_engine::benchprompt`).
-//! TENYAK_SPEC_K=0 ./target/release/multibench ... --save tmp/multi/plain   # plain decoding, keep the outputs
+//! ./target/release/multibench ... --spec-k 0 --save tmp/multi/plain   # plain decoding, keep the outputs
 //! ./target/release/multibench ... --cmp tmp/multi/plain                    # speculative, compare
 //! ```
 //!
@@ -59,10 +59,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::Value;
+use tenyak_engine::checkkit;
 use tenyak_engine::benchstate::{self, BenchState};
 use tenyak_engine::provenance::{self, PathArg, Run};
 use tenyak_engine::scheduler::{SPEC_MAX_K, SPEC_MAX_ROWS};
-use tenyak_engine::{Engine, GraphStats, Scheduler};
+use tenyak_engine::{GraphStats, Scheduler};
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter()
@@ -195,7 +196,8 @@ fn pass_json(p: &Pass) -> Value {
 
 fn main() {
     knobs::scan();
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    checkkit::init(&mut args, checkkit::Accept::SIZING);
     if args.len() < 2 {
         eprintln!("usage: multibench <model-dir> --prompts F1,F2,.. [--decode N] [--repeat N] [--len N] [--save DIR] [--cmp DIR]");
         eprintln!("       multibench <model-dir> --mixed --prompts F1,.. [--long FILE] [--long-len N] [--decode N] [--repeat N]");
@@ -302,29 +304,16 @@ fn main() {
                 .max(SPEC_MAX_ROWS)
                 .max(n)
         });
-    let max_len = arg(&args, "--max-len")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(longest + decode + 16);
-    let slots: usize = arg(&args, "--slots")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(n);
-    let kv = match arg(&args, "--kv-cache-gb") {
-        Some(g) => tenyak_engine::kvpool::gib_bytes(g.parse().expect("--kv-cache-gb")),
-        None => tenyak_engine::kvpool::kv_cache_env().expect("TENYAK_KV_CACHE_GB"),
-    };
+    let sizing = checkkit::sizing();
+    let max_len = sizing.max_len.unwrap_or(longest + decode + 16);
+    let slots: usize = sizing.slots.unwrap_or(n);
+    let kv = checkkit::kv_pool();
     let prompt_tokens: Option<Vec<usize>> = capturing.then(|| prompts.iter().map(|p| p.len()).collect());
 
-    let mut engine = Engine::with_kv_cache(
-        dir,
-        budget,
-        slots,
-        max_len,
-        slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS),
-        kv,
-    )
-    .expect("engine");
+    let logits_rows = slots.max(SPEC_MAX_K + 1).max(SPEC_MAX_ROWS);
+    let mut engine = checkkit::build(checkkit::options(dir, budget, slots, max_len, logits_rows)).expect("engine");
     let state_bytes = engine.state_device_bytes();
-    engine.enable_dflash_from_env().expect("dflash");
+    engine.enable_planned_dflash().expect("dflash");
     // `--prefill-chunk` defaults to the whole budget, which is what every row ran with
     let prefill_chunk: usize = arg(&args, "--prefill-chunk")
         .and_then(|v| v.parse().ok())
