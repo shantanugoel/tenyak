@@ -455,6 +455,8 @@ impl Engine {
             logits_stage,
             extra_logits: None,
             kv_budget: kv_cache,
+            kv_live: None,
+            kv_live_pinned: false,
             kv_budget_shrunk: false,
             kv_stats: Default::default(),
             kv_ahead: vec![usize::MAX; slots],

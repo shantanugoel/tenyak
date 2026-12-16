@@ -624,6 +624,17 @@ impl Worker {
                         self.active.remove(&id);
                     }
                     publish(sched, &stats);
+                    if report.kv_waiting {
+                        match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(cmd) => {
+                                if !self.handle(cmd, sched) {
+                                    return;
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
                 }
                 Err(e) => {
                     // A step failed.  Everything live is failed and dropped: a

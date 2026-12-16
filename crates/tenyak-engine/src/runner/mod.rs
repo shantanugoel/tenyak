@@ -240,6 +240,12 @@ pub struct Runtime {
     pub(crate) logits_stage: PinnedBuf,
     pub(crate) extra_logits: Option<ExtraLogits>,
     pub(crate) kv_budget: Option<usize>,
+    /// Last live `MemAvailable` reading for the pooled-KV guard (#185); None
+    /// when off (dense layout or a direct caller that never refreshed).
+    pub(crate) kv_live: Option<u64>,
+    /// Verification only: pin the reading set by `set_kv_live_for_test` so
+    /// `refresh_kv_live` leaves it alone.
+    pub(crate) kv_live_pinned: bool,
     pub(crate) kv_budget_shrunk: bool,
     pub(crate) kv_stats: KvStats,
     pub(crate) kv_ahead: Vec<usize>,

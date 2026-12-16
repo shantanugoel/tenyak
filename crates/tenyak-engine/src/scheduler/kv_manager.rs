@@ -44,31 +44,9 @@ impl Scheduler {
     /// Releases nothing and returns `false` when even all of them would not
     /// make enough room.
     pub(super) fn kv_room(&mut self, need: usize, protect: &[usize]) -> Result<bool, String> {
-        // what prefilling sequences were promised but have not mapped yet
-        let need = need + self.kv_reserved();
-        let free = self.engine.kv_free();
-        if free >= need {
-            return Ok(true);
-        }
         let slots = self.engine.slots();
-        let mut idle: Vec<usize> = (0..slots)
-            .filter(|&s| !self.engine.is_slot_in_use(s) && !protect.contains(&s) && self.engine.kv_slot_bytes(s) > 0)
-            .collect();
-        let avail = free + idle.iter().map(|&s| self.engine.kv_slot_bytes(s)).sum::<usize>();
-        if avail < need {
-            return Ok(false);
-        }
-        idle.sort_by_key(|&s| {
-            let rows_wanted = self.groups.iter().any(|g| g.point.as_ref().is_some_and(|p| p.row_slots.contains(&s)));
-            (rows_wanted, self.prefix.as_ref().map_or(0, |pc| pc.last_used(s)))
-        });
-        for s in idle {
-            if self.engine.kv_free() >= need {
-                break;
-            }
-            self.kv_evict(s)?;
-        }
-        Ok(self.engine.kv_free() >= need)
+        let reserved = self.kv_reserved();
+        self.kv_plan_room(None, &[(slots, need)], protect, reserved.saturating_add(need), crate::kvfloor::Mode::Admit)
     }
 
     /// Budget promised to prefilling sequences and not yet backed: a prompt
@@ -94,104 +72,6 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Back the rows every decoding sequence may write in this step (its
-    /// next `SPEC_MAX_K + 1`, a verify's, plus the slack) while keeping what
-    /// prefilling sequences have reserved ([`Scheduler::kv_reserved`]: their
-    /// whole prompt, mapped by the calls themselves, each call the next
-    /// one's pages while it runs).  When the budget is short after releasing
-    /// idle slots, the youngest running request is preempted (queued again
-    /// at the head of the queue, its pages and reservation released), until
-    /// the rest fit; a request alone that cannot grow ends with `Length`, and
-    /// so does a running prefill whose reservation can no longer be backed.
-    pub(super) fn kv_grow(&mut self) -> Result<(), String> {
-        let max_len = self.engine.max_len();
-        for l in &self.live {
-            let ahead = if !l.finished && l.is_prefilling() { l.prompt_len.min(max_len) } else { 0 };
-            self.engine.set_kv_ahead(l.slot, ahead);
-        }
-        loop {
-            let wants: Vec<(usize, usize)> = self
-                .live
-                .iter()
-                .filter(|l| !l.finished && !l.is_prefilling())
-                .map(|l| (l.slot, (self.engine.seq_len(l.slot) + SPEC_MAX_K + 1).min(max_len)))
-                .collect();
-            let need: usize = wants.iter().map(|&(s, e)| self.engine.kv_need(s, e)).sum();
-            if self.kv_room(need, &[])? {
-                for (s, e) in wants {
-                    self.engine.kv_ensure(s, e)?;
-                }
-                return Ok(());
-            }
-            let alive = self.live.iter().filter(|l| !l.finished).count();
-            let victim = (0..self.live.len())
-                .filter(|&i| {
-                    let l = &self.live[i];
-                    !l.finished && !l.has_images && !(l.prompt_logits && l.is_prefilling())
-                })
-                .max_by_key(|&i| self.live[i].id);
-            match victim {
-                Some(i) if alive >= 2 => self.preempt(i)?,
-                _ => {
-                    // nothing left to give up: whoever cannot grow (or finish mapping its
-                    // prompt after a budget shrink) ends here
-                    let mut ended = 0;
-                    for l in self.live.iter_mut().filter(|l| !l.finished && !l.is_prefilling()) {
-                        let seq_len = self.engine.seq_len(l.slot);
-                        let end = (seq_len + SPEC_MAX_K + 1).min(max_len);
-                        if self.engine.kv_need(l.slot, end) > 0 {
-                            eprintln!(
-                                "[tenyak] KV cache: request {} cannot grow past {seq_len} tokens within the budget; it ends here (length)",
-                                l.id
-                            );
-                            l.finished = true;
-                            l.finish = Some(FinishReason::Length);
-                            self.kv_counts.unfit += 1;
-                            ended += 1;
-                        }
-                    }
-                    if ended == 0 {
-                        // Only reservations are short: every decoder already
-                        // has its rows, so `need` is 0 and `kv_room` failed
-                        // on `kv_reserved()` alone -- a budget lowered under a
-                        // running prefill, whose prompt is mapped call by call
-                        // and was never `kv_ensure`d.  Left alone it reaches
-                        // the forward's `kv_ensure` and fails the whole step
-                        // (after `step_inner` has already advanced the prompt
-                        // cursor), so end it here with `Length`, the way
-                        // `admit_forks` -> `kv_unfit_pending` ends a queued
-                        // one and the arm above ends a decoder: `step_inner`
-                        // then skips it without feeding anything and `reap`
-                        // frees its slot and fires `on_finish`.
-                        for l in self.live.iter_mut().filter(|l| !l.finished && l.is_prefilling()) {
-                            let end = l.prompt_len.min(max_len);
-                            if self.engine.kv_need(l.slot, end) > 0 {
-                                eprintln!(
-                                    "[tenyak] KV cache: request {} cannot map the rest of its {} token prompt within the budget; it ends here (length)",
-                                    l.id, l.prompt_len
-                                );
-                                l.finished = true;
-                                l.finish = Some(FinishReason::Length);
-                                self.kv_counts.unfit += 1;
-                                ended += 1;
-                            }
-                        }
-                        if ended == 0 {
-                            // nothing at all has anything left to map
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Queue `live[i]` again at the head of the queue and release its slot
-    /// and pages: it is admitted again when there is room, prefills its
-    /// prompt and the tokens it had generated (recomputing their KV), and
-    /// carries on decoding from its last token with the same hooks.  The
-    /// tokens it already emitted stand; the rest is not bit-identical to an
-    /// uninterrupted run (prefill rounds differently from decode).
     fn preempt(&mut self, i: usize) -> Result<(), String> {
         let seq = self.live.remove(i);
         let slot = seq.slot;
@@ -251,9 +131,9 @@ impl Scheduler {
     }
 }
 
-// ---- per-slot KV floor planner (issue #136) -------------------------------
+// ---- pooled KV planner: per-slot floor + live growth guard (#136, #185) ---
 
-use crate::kvfloor::{self, KvFloor, PoolView, SeqView, VictimChoice};
+use crate::kvfloor::{self, KvFloor, LiveRoom, Mode, PoolView, SeqView, Shortfall, VictimChoice};
 
 impl Scheduler {
     pub(super) fn kv_pool_components(&self) -> (Vec<usize>, Vec<usize>, Vec<bool>, Vec<usize>) {
@@ -287,6 +167,7 @@ impl Scheduler {
         pre: &'a [usize],
         in_use: &'a [bool],
         idle: &'a [usize],
+        live_need: usize,
     ) -> PoolView<'a> {
         PoolView {
             budget: self.engine.kv_budget().unwrap_or(0),
@@ -295,22 +176,33 @@ impl Scheduler {
             pre,
             in_use,
             idle_order: idle,
+            live: self.engine.kv_live().map(|avail| LiveRoom {
+                avail,
+                soft: crate::memguard::OPTIONAL_FLOOR,
+                hard: crate::memguard::KV_HARD_FLOOR,
+            }),
+            live_need,
         }
     }
 
-    /// Run the floor planner and apply its idle evictions only when it fits.
-    fn kv_plan_room_floor(
+    /// Run the one planner and apply its idle evictions only when it fits.
+    fn kv_plan_room(
         &mut self,
-        floor: KvFloor,
+        floor: Option<KvFloor>,
         wants: &[(usize, usize)],
         protect: &[usize],
+        live_need: usize,
+        mode: Mode,
     ) -> Result<bool, String> {
         let (held, pre, in_use, idle) = self.kv_pool_components();
         let plan = {
-            let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
-            kvfloor::room_plan(&view, wants, protect)
+            let view = self.kv_view(floor, &held, &pre, &in_use, &idle, live_need);
+            kvfloor::room_plan(&view, wants, protect, mode)
         };
-        if !plan.fits {
+        if plan.short.is_some() {
+            if mode == Mode::Admit && plan.short == Some(Shortfall::Live) {
+                self.live_wait = true;
+            }
             return Ok(false);
         }
         for s in plan.evict {
@@ -322,13 +214,21 @@ impl Scheduler {
     pub(super) fn kv_admit_fits(&self, floor: KvFloor, need: usize, protect: &[usize]) -> bool {
         let (held, pre, in_use, idle) = self.kv_pool_components();
         let slots = self.engine.slots();
-        let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
-        kvfloor::room_plan(&view, &[(slots, need)], protect).fits
+        let live_need = self.kv_reserved().saturating_add(need);
+        let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle, live_need);
+        kvfloor::room_plan(&view, &[(slots, need)], protect, Mode::Admit).fits()
     }
 
     pub(super) fn kv_admit_room(&mut self, floor: KvFloor, need: usize, protect: &[usize]) -> Result<bool, String> {
         let slots = self.engine.slots();
-        self.kv_plan_room_floor(floor, &[(slots, need)], protect)
+        let reserved = self.kv_reserved();
+        self.kv_plan_room(
+            Some(floor),
+            &[(slots, need)],
+            protect,
+            reserved.saturating_add(need),
+            Mode::Admit,
+        )
     }
 
     pub(super) fn kv_fork_room_floor(
@@ -343,13 +243,21 @@ impl Scheduler {
             return Ok(true);
         }
         let commit = held_dst.saturating_add(need);
-        self.kv_plan_room_floor(floor, &[(dst, commit)], protect)
+        let reserved = self.kv_reserved();
+        self.kv_plan_room(
+            Some(floor),
+            &[(dst, commit)],
+            protect,
+            reserved.saturating_add(need),
+            Mode::Admit,
+        )
     }
 
-    /// Grow under a per-slot floor (#136): decoders want `held + kv_need`,
-    /// prefilling slots reserve their whole unmapped prompt in `pre`, and the
-    /// pure planner decides whether the budget and floors hold.
-    pub(super) fn kv_grow_floor(&mut self, floor: KvFloor) -> Result<(), String> {
+    /// One grow step for both layouts: `floor = None` uses `F = 0` (today's
+    /// pooled arithmetic); with a floor `F = kv_fresh(rows)`.  Includes the
+    /// live guard: soft (8 GiB) releases idle pages best effort, hard
+    /// (1 GiB) preempts or ends before the step maps anything.
+    pub(super) fn kv_grow_unified(&mut self, floor: Option<KvFloor>) -> Result<(), String> {
         let max_len = self.engine.max_len();
         for l in &self.live {
             let ahead = if !l.finished && l.is_prefilling() { l.prompt_len.min(max_len) } else { 0 };
@@ -359,7 +267,8 @@ impl Scheduler {
             let (held, pre, in_use, idle) = self.kv_pool_components();
             let mut wants: Vec<(usize, usize)> = Vec::new();
             let mut seqs: Vec<SeqView> = Vec::new();
-            let view_for_delta = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+            let mut live_need = 0usize;
+            let view_for_delta = self.kv_view(floor, &held, &pre, &in_use, &idle, 0);
             for l in self.live.iter() {
                 if l.finished {
                     continue;
@@ -370,6 +279,7 @@ impl Scheduler {
                 let is_pre = l.is_prefilling();
                 let dec_need = if is_pre { 0 } else { self.engine.kv_need(slot, end) };
                 let pre_s = if is_pre { self.engine.kv_need(slot, l.prompt_len.min(max_len)) } else { 0 };
+                live_need = live_need.saturating_add(dec_need).saturating_add(pre_s);
                 let cur_held = held.get(slot).copied().unwrap_or(0);
                 let commit = cur_held.saturating_add(dec_need);
                 let d = kvfloor::delta(&view_for_delta, slot, commit);
@@ -388,10 +298,10 @@ impl Scheduler {
                 });
             }
             let plan = {
-                let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
-                kvfloor::room_plan(&view, &wants, &[])
+                let view = self.kv_view(floor, &held, &pre, &in_use, &idle, live_need);
+                kvfloor::room_plan(&view, &wants, &[], Mode::Grow)
             };
-            if plan.fits {
+            if plan.short.is_none() {
                 for s in plan.evict {
                     self.kv_evict(s)?;
                 }
@@ -403,8 +313,70 @@ impl Scheduler {
                 }
                 return Ok(());
             }
+            if plan.short == Some(Shortfall::Live) {
+                // Release every allowed idle slot's pages first (LRU), then
+                // re-plan; the live shortfall below is only when they were
+                // not enough.  This never fails and keeps the deficit down.
+                if !plan.evict.is_empty() {
+                    for s in plan.evict {
+                        self.kv_evict(s)?;
+                    }
+                    continue;
+                }
+                let victim = kvfloor::live_victim(&seqs);
+                match victim {
+                    VictimChoice::Preempt(idx) => {
+                        let sv = seqs[idx];
+                        if let Some(i) = self.live.iter().position(|l| l.id == sv.id && l.slot == sv.slot) {
+                            self.preempt(i)?;
+                            continue;
+                        }
+                    }
+                    VictimChoice::EndLength(indices) => {
+                        let mut ended = 0usize;
+                        for idx in indices {
+                            let sv = seqs[idx];
+                            let info = self
+                                .live
+                                .iter()
+                                .find(|l| l.id == sv.id && l.slot == sv.slot && !l.finished)
+                                .map(|l| (l.is_prefilling(), l.prompt_len, self.engine.seq_len(l.slot)));
+                            if let Some((is_pre, prompt_len, seq_len)) = info {
+                                if let Some(l) = self
+                                    .live
+                                    .iter_mut()
+                                    .find(|l| l.id == sv.id && l.slot == sv.slot && !l.finished)
+                                {
+                                    if is_pre {
+                                        eprintln!(
+                                            "[tenyak] KV cache guard: request {} cannot map its {} token prompt within live memory; it ends here (length)",
+                                            l.id, prompt_len
+                                        );
+                                    } else {
+                                        eprintln!(
+                                            "[tenyak] KV cache guard: request {} cannot grow past {} tokens within live memory; it ends here (length)",
+                                            l.id, seq_len
+                                        );
+                                    }
+                                    l.finished = true;
+                                    l.finish = Some(FinishReason::Length);
+                                    self.kv_counts.unfit += 1;
+                                    ended += 1;
+                                }
+                            }
+                        }
+                        if ended > 0 {
+                            continue;
+                        }
+                    }
+                    VictimChoice::Nothing => {}
+                }
+                return Ok(());
+            }
+            // Budget shortfall: #136's competitor rule with a floor, today's
+            // rule with F = 0.
             let victim = {
-                let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+                let view = self.kv_view(floor, &held, &pre, &in_use, &idle, live_need);
                 kvfloor::victim(&view, &seqs)
             };
             match victim {
