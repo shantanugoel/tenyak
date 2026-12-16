@@ -22,6 +22,7 @@ pub mod kvpool;
 pub mod memguard;
 pub mod memplan;
 pub mod numerics_epoch;
+pub mod options;
 pub mod mixload;
 pub mod videoproc;
 pub mod jpeg;
@@ -38,6 +39,7 @@ pub mod weights;
 pub mod workspace;
 
 pub use forward::Engine;
+pub use options::{CheckValues, DrafterPlan, EngineOptions, EngineSpec, PlannedStartup, WarmKnobs};
 pub use knobs;
 
 /// Host-side bf16 conversions, for checks that model the prompt hooks' rounding.

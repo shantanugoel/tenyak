@@ -498,7 +498,8 @@ impl Scheduler {
         })
         .and_then(|mut sc| {
             // a refused row-crossover knob is an error here, not a panic
-            sc.try_set_speculative(default_spec_k())?;
+            let k = sc.engine.spec_k();
+            sc.try_set_speculative(k)?;
             Ok(sc)
         })
     }

@@ -120,15 +120,15 @@ pub fn row_window_ok(speculating: bool) -> Result<(), String> {
 }
 
 /// Whether an engine with (or about to get) a drafter will speculate: the drafter exists and
-/// `spec_k` (`TENYAK_SPEC_K`, [`crate::scheduler::default_spec_k`]) is not 0.
+/// `spec_k` ([`crate::Engine::spec_k`]) is not 0.
 pub fn speculating(drafter: bool, spec_k: usize) -> bool {
     drafter && spec_k > 0
 }
 
 /// The check every engine entry runs before it opens any weights: [`row_window_ok`] for an engine
-/// that will speculate when `drafter` is true and `TENYAK_SPEC_K` is not 0.
-pub fn start_check(drafter: bool) -> Result<(), String> {
-    row_window_ok(speculating(drafter, crate::scheduler::default_spec_k()))
+/// that will speculate when `drafter` is true and `spec_k` is not 0.
+pub fn start_check(drafter: bool, spec_k: usize) -> Result<(), String> {
+    row_window_ok(speculating(drafter, spec_k))
 }
 
 #[cfg(test)]

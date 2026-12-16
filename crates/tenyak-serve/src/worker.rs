@@ -408,7 +408,7 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
     // Before any weights open (#85): a row-crossover knob that breaks `speculative == plain` is
     // refused when a drafter is chosen.  The engine's own check cannot see a DFlash2 drafter here
     // (it is built with `include_mtp: Some(false)` and enabled below).
-    tenyak_engine::row_window::start_check(cfg.drafter.kind != Kind::Off)?;
+    tenyak_engine::row_window::start_check(cfg.drafter.kind != Kind::Off, tenyak_engine::scheduler::default_spec_k())?;
     let logits_rows = cfg.slots.max(tenyak_engine::scheduler::SPEC_MAX_K + 1).max(tenyak_engine::scheduler::SPEC_MAX_ROWS);
     // Resolve the prefix config and vision patches up front so the one
     // memory plan (issue #113) includes every startup attachment.

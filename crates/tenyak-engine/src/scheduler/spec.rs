@@ -226,11 +226,7 @@ impl Scheduler {
         let new_k = if caps.max_k == 0 || k == 0 {
             0
         } else if !caps.needs_post_sync {
-            if std::env::var("TENYAK_SPEC_K")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .is_some()
-            {
+            if self.engine.spec_k_explicit().is_some() {
                 k.min(caps.max_k)
             } else {
                 caps.max_k

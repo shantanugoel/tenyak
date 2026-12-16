@@ -707,13 +707,22 @@ impl Engine {
         Ok(true)
     }
 
+    /// Load the DFlash2 drafter the engine was built for, if it was built for one
+    /// ([`Engine::planned_dflash`]), with the block of `TENYAK_DFLASH_BLOCK`.
+    pub fn enable_planned_dflash(&mut self) -> Result<bool, String> {
+        let Some(dir) = self.planned_dflash().map(Path::to_path_buf) else { return Ok(false) };
+        let block = dflash_block_from_env(self.logits_rows())?;
+        self.enable_dflash(&dir, block)?;
+        Ok(true)
+    }
+
     pub fn enable_dflash(&mut self, dir: &Path, block: usize) -> Result<(), String> {
         if !self.model_cfg().caps().supports_drafter(tenyak_model::DrafterKind::Dflash2) {
             return Err("DFlash2 drafter is only supported for Qwen4Moe".into());
         }
         // before the drafter's weights load: a drafter is about to exist, so a row-crossover knob
         // that breaks `speculative == plain` is refused (`TENYAK_SPEC_K=0` still allows it)
-        crate::row_window::start_check(true)?;
+        crate::row_window::start_check(true, self.spec_k())?;
         let slots = self.slots();
         let max_tokens = self.max_tokens();
         let vocab = self.unpadded_vocab_size();
