@@ -30,7 +30,7 @@ tenyak-serve --model M --reasoning-effort off --temperature 0.7 --top-p 0.8 --pr
 | option | default | what it does |
 |---|---|---|
 | `--model DIR` | required | checkpoint directory (BF16 or FP8; the format is read from it) |
-| `--tokenizer DIR` | `--model` | tokenizer directory |
+| `--tokenizer DIR` | `--model` | tokenizer directory; its chat format must be the model's |
 | `--model-id NAME` | directory name | the id `/v1/models` reports; any name is accepted in requests |
 | `--listen ADDR` | `127.0.0.1:8080` | address to serve on |
 | `--api-key KEY` | none | require `Authorization: Bearer KEY` or `x-api-key` (also `TENYAK_API_KEY`) |

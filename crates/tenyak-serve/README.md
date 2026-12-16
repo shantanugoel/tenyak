@@ -47,7 +47,7 @@ cargo test  --release -p tenyak-serve
 | flag | default | meaning |
 |---|---|---|
 | `--model DIR` | required | checkpoint (weights + `config.json`) |
-| `--tokenizer DIR` | `--model` | tokenizer files |
+| `--tokenizer DIR` | `--model` | tokenizer files; their chat format must be the model's |
 | `--listen ADDR` | `127.0.0.1:8080` | |
 | `--model-id NAME` | the directory name | what `/v1/models` reports |
 | `--api-key KEY` | `$TENYAK_API_KEY`, else none | require `Authorization: Bearer KEY` (or `x-api-key`); `/health` and `/metrics` stay open |

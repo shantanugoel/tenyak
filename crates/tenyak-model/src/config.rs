@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use tenyak_cuda::kernels::KvDtype;
+use tenyak_tokenizer::{ChatFormat, Tokenizer, TokenizerError};
 
 fn d_theta() -> f64 {
     10_000_000.0
@@ -565,6 +566,8 @@ pub struct ModelCaps {
     pub name: &'static str,
     /// The `quant_method`s this architecture loads, besides unquantised weights.
     pub quant_methods: &'static [&'static str],
+    /// The chat format a tokenizer for this architecture has.
+    pub chat_format: ChatFormat,
     pub prompt_lookup: bool,
     pub coded_weights: bool,
     pub qsa_indexer: bool,
@@ -612,6 +615,7 @@ impl ModelArch {
             ModelArch::Qwen4Moe => ModelCaps {
                 name: "Qwen4",
                 quant_methods: &["fp8"],
+                chat_format: ChatFormat::Qwen4,
                 prompt_lookup: true,
                 coded_weights: true,
                 qsa_indexer: true,
@@ -626,6 +630,7 @@ impl ModelArch {
             ModelArch::Inkling2Loop => ModelCaps {
                 name: "Inkling2",
                 quant_methods: &["inkling2"],
+                chat_format: ChatFormat::Inkling2,
                 prompt_lookup: false,
                 coded_weights: false,
                 qsa_indexer: false,
@@ -1604,6 +1609,26 @@ impl ModelConfig {
         })
     }
 
+    /// The tokenizer in `dir` for this model, refused unless its chat format
+    /// is the architecture's.
+    pub fn load_tokenizer(&self, dir: &Path) -> Result<Tokenizer, String> {
+        let tok = Tokenizer::load(dir).map_err(|e| match e {
+            TokenizerError::ChatFormat(m) => m,
+            e => format!("{}: {e}", dir.display()),
+        })?;
+        let caps = self.caps();
+        if tok.chat_format() != caps.chat_format {
+            return Err(format!(
+                "{}: the tokenizer's chat format is {}, but {} models use {}",
+                dir.display(),
+                tok.chat_format().name(),
+                caps.name,
+                caps.chat_format.name()
+            ));
+        }
+        Ok(tok)
+    }
+
     pub fn kv_bytes_per_token(&self) -> usize {
         match &self.arch {
             ArchConfig::Qwen4Moe(tc) => tc.kv_bytes_per_token(),
@@ -2113,6 +2138,7 @@ mod tests {
     fn assert_qwen4_caps(c: ModelCaps) {
         assert_eq!(c.name, "Qwen4");
         assert_eq!(c.quant_methods, &["fp8"]);
+        assert_eq!(c.chat_format, ChatFormat::Qwen4);
         assert!(c.prompt_lookup);
         assert!(c.coded_weights);
         assert!(c.qsa_indexer);
@@ -2134,6 +2160,7 @@ mod tests {
     fn assert_inkling2_caps(c: ModelCaps) {
         assert_eq!(c.name, "Inkling2");
         assert_eq!(c.quant_methods, &["inkling2"]);
+        assert_eq!(c.chat_format, ChatFormat::Inkling2);
         assert!(!c.prompt_lookup, "Inkling lookup stays disabled until #134");
         assert!(!c.coded_weights);
         assert!(!c.qsa_indexer);
@@ -2196,6 +2223,18 @@ mod tests {
         assert_inkling2_caps(ic.common.arch.caps());
         assert!(!ic.caps().vision);
         assert!(ic.caps().supports_drafter(DrafterKind::Dspark));
+    }
+
+    #[test]
+    fn a_tokenizer_must_have_the_models_chat_format() {
+        let oracle = |name: &str| repo_root().join("tools/oracle").join(name);
+        let load = |model: &str, tok: &str| {
+            ModelConfig::from_dir(&oracle(model)).unwrap().load_tokenizer(&oracle(tok))
+        };
+        assert!(load("tiny-model-stacked", "tiny-qwen4-tokenizer").is_ok());
+        assert!(load("tiny-inkling2", "tiny-inkling2-tokenizer").is_ok());
+        let e = load("tiny-model-stacked", "tiny-inkling2-tokenizer").err().expect("refused");
+        assert!(e.contains("chat format is inkling2, but Qwen4 models use qwen4"), "{e}");
     }
 
     #[test]

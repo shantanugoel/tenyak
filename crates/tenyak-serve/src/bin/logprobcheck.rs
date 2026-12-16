@@ -268,7 +268,7 @@ fn main() {
         eprintln!("usage: logprobcheck <model-dir>: --ink-floor is only for Inkling2");
         std::process::exit(2);
     }
-    let tok = Arc::new(Tokenizer::load(&tok_dir).expect("tokenizer"));
+    let tok = Arc::new(cfg.load_tokenizer(&tok_dir).expect("tokenizer"));
     if let Some(lens) = bench {
         run_bench(dir, &tok_dir, tok, &lens);
         return;

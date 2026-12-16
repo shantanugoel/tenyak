@@ -25,7 +25,6 @@ use tenyak_serve::media::MediaPolicy;
 use tenyak_serve::signals;
 use tenyak_serve::video::{FfmpegVideoProcessor, NoVideoProcessor, VideoProcessor};
 use tenyak_serve::worker::{self, EngineConfig};
-use tenyak_tokenizer::Tokenizer;
 
 struct Args {
     model: PathBuf,
@@ -91,7 +90,8 @@ fn usage() -> ! {
         "usage: tenyak-serve --model DIR [options]
 
   --model DIR               checkpoint directory (weights + config.json)
-  --tokenizer DIR           tokenizer directory (default: --model)
+  --tokenizer DIR           tokenizer directory (default: --model); its chat
+                            format must be the model's
   --listen ADDR             default 127.0.0.1:8080
   --model-id NAME           the id /v1/models reports (default: the directory name)
   --slots N                 concurrent sequences (default 4)
@@ -569,9 +569,10 @@ fn main() {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(64);
     let tok = Arc::new(
-        Tokenizer::load(&a.tokenizer)
+        model_cfg
+            .load_tokenizer(&a.tokenizer)
             .unwrap_or_else(|e| {
-                eprintln!("could not load the tokenizer from {}: {e}", a.tokenizer.display());
+                eprintln!("could not load the tokenizer: {e}");
                 std::process::exit(1);
             })
             .with_segment_cache(tok_cache_mb.saturating_mul(1 << 20)),

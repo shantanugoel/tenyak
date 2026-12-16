@@ -23,7 +23,7 @@
 
 use std::path::Path;
 
-use tenyak_tokenizer::{ChatFormat, Tokenizer, TokenizerError};
+use tenyak_tokenizer::{ChatFormat, Tokenizer};
 
 /// The vocabulary the saved `.ids` were tokenized with (Qwen4's, 248,044
 /// mergeable + 276 special tokens).
@@ -48,10 +48,7 @@ impl PromptLoader {
         // only a directory with no vocabulary is "no tokenizer": one that is
         // refused is an error
         let tok = if tenyak_tokenizer::vocab::has_vocab(tokenizer_dir) {
-            Some(Tokenizer::load(tokenizer_dir).map_err(|e| match e {
-                TokenizerError::ChatFormat(m) => m,
-                e => format!("{}: {e}", tokenizer_dir.display()),
-            })?)
+            Some(cfg.load_tokenizer(tokenizer_dir)?)
         } else {
             None
         };
@@ -240,6 +237,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let e = refused.unwrap_err();
         assert!(e.contains("unknown chat format"), "{e}");
+
+        // another architecture's tokenizer is refused too
+        let other = root().join("tools/oracle/tiny-inkling2-tokenizer");
+        let e = PromptLoader::with_tokenizer(&tiny, &other).map(|_| ()).unwrap_err();
+        assert!(e.contains("Qwen4 models use qwen4"), "{e}");
     }
 
     /// Qwen4 reads saved ids as they are, and re-tokenizing their sources

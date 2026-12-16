@@ -19,7 +19,8 @@
 //! may declare it instead, as `"tenyak_chat_format": "qwen4" | "inkling2"`,
 //! for a synthetic vocabulary too small to hold any; `tokenizer_class` is no
 //! declaration.  No complete set, both, or a declaration the vocabulary
-//! contradicts is an error.
+//! contradicts is an error.  Where there is a model, its format must be the
+//! tokenizer's too (`ModelConfig::load_tokenizer` in `tenyak-model`).
 //!
 //! ```no_run
 //! use std::path::Path;
