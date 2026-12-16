@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+"""A/B two benchmark configurations in fresh processes, in ABBA order.
+
+    tools/ab --bench multibench --model qwen_fp8 --set 1x --drafter mtp \
+        --bin target/release --a 'TENYAK_SPEC_K=0' --b '' \
+        --expect-a SHA --expect-b SHA [--repeat 4] [--out DIR]
+
+The three modes are a null test (`--null --bin DIR`), a knob A/B
+(`--bin DIR --a 'K=V ...' --b 'K=V ...'`) and a commit A/B (`--a-bin DIR
+--b-bin DIR`).  Every run is a fresh process with `--repeat 2 --json`, and the
+last steady pass supplies the metric (`decode_tps` for multibench;
+`decode_ms_per_token` or `prefill_tps` for ctxbench, selected by `--metric`).
+Stdout is never parsed for a metric.
+
+Provenance is checked on every run and before any comparison: the compared
+provenance set must not drift within an arm, the coded phase must be settled
+(`ready`, `none` or `off`), holder state must agree everywhere, `model_fingerprint`,
+`kv_dtype` and `(coded.phase, coded.matrices)` must match across arms unless
+named in `--allow-change` (`coded,model_fingerprint,kv_dtype` only), knob arms
+must report their declared differences, and each arm's `git_sha` must equal its
+`--expect-a`/`--expect-b` (with `dirty` false unless `--allow-dirty`).
+
+One lease covers the whole run: under `tools/gpu --exclusive` it is already
+held (the gpu, bench and quiet descriptors); otherwise this script re-executes
+itself through `tools/gpu --exclusive --needs-gib ...`, so no timing shares the
+window.  A partial inherited lease is refused, never reused or bypassed.
+
+Verdicts per pair (d_i = (B_i - A_i)/A_i * 100, negated for ms metrics; + means
+B is better; noise = max(range_A/mean_A, range_B/mean_B) * 100):
+
+    B faster            all d_i > 0 and mean(d) > noise
+    B slower            all d_i < 0 and -mean(d) > noise
+    no difference       neither, noise <= --max-noise and |mean(d)| <= --max-noise
+    inconclusive (noisy) otherwise; repeat, or check machine state
+
+"Unchanged" may be claimed only on `no difference`.  Results land in
+`<out>/result.json` (default `tmp/ab/<UTC>/`) and `<out>/summary.txt` (one
+paste-ready line, verdict first).
+
+Exit codes: 0 B faster / B slower / no difference; 1 run failure; 2 usage error;
+3 refusal; 4 inconclusive (noisy), and for `--null` anything but `no difference`.
+"""
+
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import namedtuple
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ALLOWED_CHANGE = ("coded", "model_fingerprint", "kv_dtype")
+KNOWN_PROVENANCE = (
+    "git_sha", "dirty", "kernel_id", "numerics_epoch", "lt_table_hash",
+    "model_fingerprint", "knobs", "coded", "mem_available_start_gib",
+    "mem_available_min_gib", "gpu_clock_mhz", "mem_clock_mhz",
+    "cublaslt_version", "kv_dtype", "holder_mapped",
+)
+COMPARED = (
+    "git_sha", "dirty", "kernel_id", "numerics_epoch", "cublaslt_version",
+    "model_fingerprint", "knobs", "coded.phase", "coded.matrices", "kv_dtype",
+    "holder_mapped",
+)
+UNITS = {
+    ("multibench", "decode"): ("decode_tps", "tok/s", True),
+    ("ctxbench", "decode"): ("decode_ms_per_token", "ms/token", False),
+    ("ctxbench", "prefill"): ("prefill_tps", "tok/s", True),
+}
+
+
+class UsageError(Exception):
+    """Bad command line: exit 2."""
+
+
+class Refusal(Exception):
+    """A provenance, lease, environment or safety refusal: exit 3."""
+
+
+class RunFailure(Exception):
+    """A benchmark process failed or its JSON is unusable: exit 1."""
+
+
+ProcResult = namedtuple("ProcResult", "rc doc detail")
+
+
+def _module(path, tag):
+    loader = importlib.machinery.SourceFileLoader(tag, path)
+    spec = importlib.util.spec_from_loader(tag, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+_CACHE = {}
+
+
+def load_gate(root=ROOT):
+    key = ("gate", os.path.realpath(root))
+    if key not in _CACHE:
+        _CACHE[key] = _module(os.path.join(root, "tools", "gate"), "ab_gate")
+    return _CACHE[key]
+
+
+def load_quiet(root=ROOT):
+    key = ("quiet", os.path.realpath(root))
+    if key not in _CACHE:
+        _CACHE[key] = _module(os.path.join(root, "tools", "quiet_lock.py"), "ab_quiet_lock")
+    return _CACHE[key]
+
+
+# ---- arguments ------------------------------------------------------------
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError(message)
+
+
+def parse_knobs(text):
+    """`K=V K=V` -> {K: V}; an empty string is the empty set."""
+    if text is None:
+        return None
+    out = {}
+    for tok in text.split():
+        if "=" not in tok:
+            raise UsageError("knob override: expected K=V")
+        k, v = tok.split("=", 1)
+        if not k:
+            raise UsageError("knob override: empty name")
+        if k in out:
+            raise UsageError("knob override: a name is declared twice")
+        out[k] = v
+    return out
+
+
+def parse_args(argv):
+    p = _Parser(prog="tools/ab", add_help=True)
+    p.add_argument("--bench", required=True, choices=("multibench", "ctxbench"))
+    p.add_argument("--model", required=True)
+    p.add_argument("--set", dest="prompt_set", default="1x")
+    p.add_argument("--drafter", default="plain")
+    p.add_argument("--len", dest="length", type=int, default=8192)
+    p.add_argument("--chunk", type=int, default=8192)
+    p.add_argument("--metric", choices=("decode", "prefill"), default="decode")
+    p.add_argument("--repeat", type=int, default=4)
+    p.add_argument("--decode", type=int, default=256)
+    p.add_argument("--expect-a", required=True)
+    p.add_argument("--expect-b", required=True)
+    p.add_argument("--allow-dirty", action="store_true")
+    p.add_argument("--allow-change", default=None)
+    p.add_argument("--max-noise", type=float, default=1.0)
+    p.add_argument("--out", default=None)
+    p.add_argument("--null", action="store_true")
+    p.add_argument("--bin", dest="bin_dir", default=None)
+    p.add_argument("--a", dest="a_text", default=None)
+    p.add_argument("--b", dest="b_text", default=None)
+    p.add_argument("--a-bin", dest="a_bin", default=None)
+    p.add_argument("--b-bin", dest="b_bin", default=None)
+    p.add_argument("--leased", action="store_true", help=argparse.SUPPRESS)
+    a = p.parse_args(argv)
+    if a.repeat < 2:
+        raise UsageError("--repeat must be at least 2")
+    if not math.isfinite(a.max_noise) or a.max_noise < 0:
+        raise UsageError("--max-noise must be a finite number >= 0")
+    if a.length <= 0 or a.chunk <= 0 or a.decode <= 0:
+        raise UsageError("--len, --chunk and --decode must be positive")
+    if a.bench == "multibench" and a.metric != "decode":
+        raise UsageError("--metric prefill is only for --bench ctxbench")
+    a.allow_change_fields = set()
+    if a.allow_change is not None:
+        if a.null:
+            raise UsageError("--allow-change cannot be used with --null")
+        fields = [f.strip() for f in a.allow_change.split(",") if f.strip()]
+        if not fields:
+            raise UsageError(f"--allow-change needs a field from {', '.join(ALLOWED_CHANGE)}")
+        bad = [f for f in fields if f not in ALLOWED_CHANGE]
+        if bad:
+            raise UsageError(f"--allow-change takes only {', '.join(ALLOWED_CHANGE)}, not {', '.join(bad)}")
+        a.allow_change_fields = set(fields)
+    has_null = a.null
+    has_knob = a.a_text is not None or a.b_text is not None
+    has_commit = a.a_bin is not None or a.b_bin is not None
+    if sum((has_null, has_knob, has_commit)) != 1:
+        raise UsageError("choose exactly one mode: --null --bin DIR, --bin DIR --a ... --b ..., or --a-bin DIR --b-bin DIR")
+    if has_null:
+        if a.bin_dir is None:
+            raise UsageError("--null needs --bin DIR")
+        if a.a_text is not None or a.b_text is not None or a.a_bin or a.b_bin:
+            raise UsageError("--null takes only --bin DIR")
+        a.a_knobs, a.b_knobs = {}, {}
+        a.mode = "null"
+    elif has_knob:
+        if a.bin_dir is None:
+            raise UsageError("knob A/B needs --bin DIR")
+        if a.a_text is None or a.b_text is None:
+            raise UsageError("knob A/B needs both --a and --b")
+        if a.a_bin or a.b_bin:
+            raise UsageError("--a-bin/--b-bin cannot be combined with --a/--b")
+        a.a_knobs, a.b_knobs = parse_knobs(a.a_text), parse_knobs(a.b_text)
+        if not (set(a.a_knobs) | set(a.b_knobs)) or all(a.a_knobs.get(k) == a.b_knobs.get(k)
+                                                          for k in set(a.a_knobs) | set(a.b_knobs)):
+            raise UsageError("--a and --b declare the same knobs; use --null for a null A/B")
+        a.mode = "knobs"
+    else:
+        if a.a_bin is None or a.b_bin is None:
+            raise UsageError("commit A/B needs both --a-bin and --b-bin")
+        if a.bin_dir is not None or a.a_text is not None or a.b_text is not None:
+            raise UsageError("--a-bin/--b-bin cannot be combined with --bin or --a/--b")
+        a.a_knobs, a.b_knobs = {}, {}
+        a.mode = "commits"
+    for flag, val in (("--bin", a.bin_dir), ("--a-bin", a.a_bin), ("--b-bin", a.b_bin)):
+        if val is not None and not val.strip():
+            raise UsageError(f"{flag}: empty directory")
+    return a
+
+
+# ---- lease ----------------------------------------------------------------
+def probe_lease(quiet, root):
+    held = {}
+    for kind in ("gpu", "bench", "quiet"):
+        try:
+            fd = quiet.held_fd(kind, root=root)
+        except Exception as x:  # noqa: BLE001 - a broken lease check is a refusal
+            raise Refusal(str(x)) from None
+        held[kind] = fd is not None
+    return held
+
+
+def lease_decision(held, leased):
+    """('run', None), ('refuse', message) from the three descriptors."""
+    if all(held.values()):
+        return "run", None
+    if any(held.values()):
+        return "partial", None
+    if leased:
+        return "refuse", "--leased needs the gpu, bench and quiet lease descriptors (run under tools/gpu --exclusive)"
+    return "reexec", None
+
+
+def needs_gib(model):
+    if model.get("quantized"):
+        return 50
+    if model.get("arch") == "inkling2":
+        return 30
+    return 80
+
+
+# ---- benchmark processes --------------------------------------------------
+def bench_argv(tool, bin_dir, spec):
+    """The one argv builder for every benchmark process (#121 hooks in here)."""
+    bin_dir = bin_dir.rstrip("/")
+    if tool == "multibench":
+        return [
+            f"{bin_dir}/multibench", spec["model"],
+            "--prompts", ",".join(spec["prompt_files"]),
+            "--decode", str(spec["decode"]),
+            "--repeat", "2",
+            "--json", spec["json"],
+        ]
+    if tool == "ctxbench":
+        return [
+            f"{bin_dir}/ctxbench", spec["model"],
+            "--len", str(spec["length"]),
+            "--chunk", str(spec["chunk"]),
+            "--decode", str(spec["decode"]),
+            "--repeat", "2",
+            "--wait-resident",
+            "--json", spec["json"],
+        ]
+    raise ValueError(f"unknown bench tool {tool!r}")
+
+
+def default_runner(argv, env):
+    """Run one bench process and read the JSON it wrote after exit 0."""
+    proc = subprocess.run(argv, env=env, capture_output=True, text=True)
+    jp = argv[argv.index("--json") + 1] if "--json" in argv else None
+    doc, detail = None, ""
+    if proc.returncode == 0 and jp:
+        try:
+            with open(jp, encoding="utf-8") as f:
+                doc = json.load(f)
+        except OSError as x:
+            detail = f"{jp}: {x}"
+        except ValueError as x:
+            detail = f"{jp}: invalid JSON: {x}"
+    else:
+        tail = [l for l in (proc.stderr or proc.stdout or "").strip().splitlines() if l.strip()]
+        detail = tail[-1] if tail else ""
+    return ProcResult(proc.returncode, doc, detail)
+
+
+def call_runner(runner, argv, env):
+    res = runner(argv, env)
+    if isinstance(res, ProcResult):
+        return res
+    if hasattr(res, "rc"):
+        return ProcResult(res.rc, getattr(res, "doc", None), getattr(res, "detail", ""))
+    if isinstance(res, tuple) and len(res) == 2:
+        return ProcResult(res[0], res[1], "")
+    if isinstance(res, tuple) and len(res) == 3:
+        return ProcResult(*res)
+    raise RunFailure(f"bad runner result {res!r}")
+
+
+def metric_from_doc(doc, tool, metric):
+    """(value, provenance) from one run's JSON; bad shapes are run failures."""
+    if not isinstance(doc, dict):
+        raise RunFailure("no JSON object from the benchmark")
+    if doc.get("schema_version") != 1:
+        raise RunFailure(f"schema_version {doc.get('schema_version')!r} != 1")
+    if doc.get("tool") != tool:
+        raise RunFailure(f"JSON tool {doc.get('tool')!r} != {tool!r}")
+    prov = doc.get("provenance")
+    if not isinstance(prov, dict):
+        raise RunFailure("JSON has no provenance object")
+    m = doc.get("metrics")
+    if not isinstance(m, dict):
+        raise RunFailure("JSON has no metrics object")
+    passes = m.get("passes")
+    if not isinstance(passes, list) or len(passes) < 2:
+        raise RunFailure(f"passes has {len(passes) if isinstance(passes, list) else 'no'} entries; need at least 2")
+    last = passes[-1]
+    if not isinstance(last, dict) or last.get("steady") is not True:
+        raise RunFailure("last pass is not steady")
+    key, _, _ = UNITS[(tool, metric)]
+    value = last.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RunFailure(f"last pass has no numeric {key}")
+    if not math.isfinite(value):
+        raise RunFailure(f"last pass {key} is not finite: {value!r}")
+    return float(value), prov
+
+
+# ---- provenance -----------------------------------------------------------
+def snapshot(prov):
+    coded = prov.get("coded") if isinstance(prov.get("coded"), dict) else {}
+    return {
+        "git_sha": prov.get("git_sha"),
+        "dirty": prov.get("dirty"),
+        "kernel_id": prov.get("kernel_id"),
+        "numerics_epoch": prov.get("numerics_epoch"),
+        "cublaslt_version": prov.get("cublaslt_version"),
+        "model_fingerprint": prov.get("model_fingerprint"),
+        "knobs": prov.get("knobs"),
+        "coded.phase": coded.get("phase"),
+        "coded.matrices": coded.get("matrices"),
+        "kv_dtype": prov.get("kv_dtype"),
+        "holder_mapped": prov.get("holder_mapped"),
+    }
+
+
+def is_secret_name(name, policy, gate):
+    return isinstance(name, str) and (name in policy["secret"] or gate.SECRET_RE.search(name) is not None)
+
+
+def validate_run_prov(prov, arm, expected, args, policy, gate, unknown_seen):
+    """Return the within-arm snapshot after checking this run's provenance."""
+    knobs = prov.get("knobs")
+    if not isinstance(knobs, dict):
+        raise RunFailure("provenance.knobs is not an object")
+    for k in knobs:
+        if is_secret_name(k, policy, gate):
+            raise Refusal("refusing a provenance knobs entry with a secret name")
+    for f in prov:
+        if f not in KNOWN_PROVENANCE:
+            if is_secret_name(f, policy, gate):
+                raise Refusal("refusing an unknown provenance field with a secret name")
+            if f not in unknown_seen:
+                unknown_seen.add(f)
+                print(f"unknown provenance field {f}: reported, not compared", file=sys.stderr)
+    actual = prov.get("git_sha")
+    flag = "--expect-a" if arm == "A" else "--expect-b"
+    if actual != expected:
+        raise Refusal(f"arm {arm} git_sha {actual} does not equal {flag} {expected}")
+    dirty = prov.get("dirty")
+    if dirty is not False and not args.allow_dirty:
+        raise Refusal(f"arm {arm} tree is dirty ({dirty}); commit it or pass --allow-dirty")
+    coded = prov.get("coded")
+    if not isinstance(coded, dict):
+        raise RunFailure("provenance.coded is not an object")
+    phase = coded.get("phase")
+    if phase not in ("ready", "none", "off"):
+        raise Refusal(f"arm {arm}: coded phase {phase!r} is not settled (ready, none or off)")
+    if not isinstance(prov.get("holder_mapped"), bool):
+        raise RunFailure("provenance.holder_mapped is not a boolean")
+    return snapshot(prov)
+
+
+def check_within_arm(arm, snap, first):
+    if first is None:
+        return snap
+    diffs = [k for k in COMPARED if snap.get(k) != first.get(k)]
+    if diffs:
+        raise Refusal(f"arm {arm} provenance drifted within the arm: {', '.join(diffs)}")
+    return first
+
+
+def load_defaults(root):
+    """The generated knob reference's default column, for omission checks."""
+    path = os.path.join(root, "docs", "CONFIG.md")
+    out = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if not line.startswith("| `TENYAK_"):
+                    continue
+                cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line)[1:-1]]
+                if len(cells) < 3:
+                    continue
+                name = cells[0].strip("`")
+                out[name] = cells[2].strip("`")
+    except OSError:
+        pass
+    return out
+
+
+def is_default_value(name, value, defaults):
+    """Whether a declared value reads as the knob's default (so absence is allowed)."""
+    if name not in defaults:
+        return value in ("0", "off", "false", "")
+    d = defaults[name].strip()
+    low = d.lower()
+    v = value.strip().lower()
+    if low in ("on", "yes"):
+        return v in ("1", "on", "true")
+    if low in ("off", "no"):
+        return v in ("0", "off", "false")
+    if low and all(c in "0123456789.+-" for c in low):
+        try:
+            return float(value) == float(low)
+        except ValueError:
+            return False
+    if low and all(c.isalnum() or c in "_-" for c in low):
+        return v == low
+    return False
+
+
+def check_knob_rule(a_decl, b_decl, a_knobs, b_knobs, defaults):
+    differing = {k for k in set(a_decl) | set(b_decl) if a_decl.get(k) != b_decl.get(k)}
+    if not differing:
+        raise UsageError("--a and --b declare the same knobs; use --null for a null A/B")
+    for arm, decl, reported in (("A", a_decl, a_knobs), ("B", b_decl, b_knobs)):
+        for k in decl:
+            if not k.startswith("TENYAK_"):
+                raise UsageError(f"--{arm.lower()} {k!r}: a knob name must start with TENYAK_*")
+    sym = set(a_knobs) ^ set(b_knobs)
+    undeclared_diff = sym - differing
+    if undeclared_diff:
+        raise Refusal(f"undeclared knob(s) differ between arms: {', '.join(sorted(undeclared_diff))}")
+    never = [k for k in differing if k not in a_knobs and k not in b_knobs]
+    if never:
+        raise Refusal(f"declared knob(s) never reached the engine (unregistered, not read, or default in both arms): "
+                      f"{', '.join(sorted(never))}")
+    for k in differing:
+        for arm, decl, reported in (("A", a_decl, a_knobs), ("B", b_decl, b_knobs)):
+            declared = decl.get(k)
+            if k in reported:
+                if reported[k] != declared:
+                    raise Refusal(f"arm {arm} reported {k}={reported[k]!r} but declared {declared!r}")
+            elif k in decl and not is_default_value(k, declared, defaults):
+                raise Refusal(f"arm {arm} omitted {k} but declared {declared!r}, which is not its default")
+    for k in (set(a_knobs) | set(b_knobs)) - differing:
+        if a_knobs.get(k) != b_knobs.get(k):
+            raise Refusal(f"undeclared knob {k} differs between arms: {a_knobs.get(k)!r} vs {b_knobs.get(k)!r}")
+
+
+def check_cross_arm(a_prov, b_prov, args, defaults):
+    if a_prov.get("holder_mapped") != b_prov.get("holder_mapped"):
+        raise Refusal("holder_mapped differs between arms")
+    a_coded = a_prov.get("coded") if isinstance(a_prov.get("coded"), dict) else {}
+    b_coded = b_prov.get("coded") if isinstance(b_prov.get("coded"), dict) else {}
+    if (a_coded.get("phase"), a_coded.get("matrices")) != (b_coded.get("phase"), b_coded.get("matrices")):
+        if "coded" not in args.allow_change_fields:
+            raise Refusal("coded (phase, matrices) differs between arms; pass --allow-change coded")
+    if a_prov.get("model_fingerprint") != b_prov.get("model_fingerprint"):
+        if "model_fingerprint" not in args.allow_change_fields:
+            raise Refusal("model_fingerprint differs between arms; pass --allow-change model_fingerprint")
+    if a_prov.get("kv_dtype") != b_prov.get("kv_dtype"):
+        if "kv_dtype" not in args.allow_change_fields:
+            raise Refusal("kv_dtype differs between arms; pass --allow-change kv_dtype")
+    if a_prov.get("cublaslt_version") != b_prov.get("cublaslt_version"):
+        raise Refusal("cublaslt_version differs between arms")
+    if args.mode == "knobs":
+        check_knob_rule(args.a_knobs, args.b_knobs, a_prov["knobs"], b_prov["knobs"], defaults)
+    else:
+        if a_prov.get("knobs") != b_prov.get("knobs"):
+            raise Refusal("knobs differ between arms without a declared difference")
+    if args.mode in ("null", "knobs"):
+        if a_prov.get("kernel_id") != b_prov.get("kernel_id"):
+            raise Refusal("kernel_id differs between arms for a same-binary run")
+        if a_prov.get("numerics_epoch") != b_prov.get("numerics_epoch"):
+            raise Refusal("numerics_epoch differs between arms for a same-binary run")
+
+
+def provenance_subset(prov, gate, policy):
+    out = {}
+    for k in KNOWN_PROVENANCE:
+        if k not in prov:
+            continue
+        v = prov[k]
+        if k == "knobs":
+            v = gate.safe_env(v if isinstance(v, dict) else {}, policy)
+        out[k] = v
+    return out
+
+
+# ---- result and summary ---------------------------------------------------
+def sanitize_argv(argv):
+    path_flags = {"--bin", "--a-bin", "--b-bin", "--out"}
+    out = []
+    skip = False
+    for tok in argv:
+        if skip:
+            out.append("<path>")
+            skip = False
+            continue
+        if tok in path_flags:
+            out.append(tok)
+            skip = True
+            continue
+        if any(tok.startswith(f + "=") for f in path_flags):
+            out.append(tok.split("=", 1)[0] + "=<path>")
+            continue
+        out.append(tok)
+    return out
+
+
+def env_text(d):
+    return " ".join(f"{k}={v}" for k, v in sorted(d.items())) or "-"
+
+
+def summary_line(args, values, means, diffs, noise, mean_d, verdict, a_sha, b_sha, dirty):
+    key, unit, higher = UNITS[(args.bench, args.metric)]
+    if args.bench == "multibench":
+        what = f"multibench {args.model} {args.prompt_set} {args.drafter}"
+    else:
+        what = f"ctxbench {args.model} {args.length} {args.chunk} {args.metric}"
+    if mean_d >= 0:
+        agree = sum(1 for d in diffs if d > 0)
+    else:
+        agree = sum(1 for d in diffs if d < 0)
+    commit = f"A=B={a_sha[:9]}" if a_sha == b_sha else f"A={a_sha[:9]} B={b_sha[:9]}"
+    if dirty:
+        commit += " (dirty)"
+    knobs = f"A {env_text(args.a_knobs)} | B {env_text(args.b_knobs)}"
+    line = (f"ab: {verdict} — {what}, {unit}: A {means['A']:.1f} B {means['B']:.1f}, "
+            f"paired {mean_d:+.1f}% ({agree}/{len(diffs)}), noise {noise:.1f}%; {commit}, {knobs}")
+    if verdict == "inconclusive (noisy)":
+        line += "; repeat, or check machine state"
+    return line
+
+
+def verdict_of(values, higher, max_noise):
+    a, b = values["A"], values["B"]
+    n = len(a)
+    if any(x <= 0 for x in a + b):
+        raise Refusal("refusing to compare a metric value <= 0")
+    diffs = []
+    for i in range(n):
+        d = (b[i] - a[i]) / a[i] * 100.0
+        diffs.append(d if higher else -d)
+    mean_a, mean_b = sum(a) / n, sum(b) / n
+    if mean_a <= 0 or mean_b <= 0:
+        raise Refusal("refusing to compare a metric value <= 0")
+    spread_a = (max(a) - min(a)) / mean_a * 100.0
+    spread_b = (max(b) - min(b)) / mean_b * 100.0
+    noise = max(spread_a, spread_b)
+    mean_d = sum(diffs) / n
+    if all(d > 0 for d in diffs) and mean_d > noise:
+        verdict = "B faster"
+    elif all(d < 0 for d in diffs) and -mean_d > noise:
+        verdict = "B slower"
+    elif noise <= max_noise and abs(mean_d) <= max_noise:
+        verdict = "no difference"
+    else:
+        verdict = "inconclusive (noisy)"
+    return verdict, mean_a, mean_b, diffs, noise, mean_d
+
+
+# ---- the run --------------------------------------------------------------
+def run(argv=None, *, runner=None, quiet=None, gate_mod=None, root=ROOT,
+        exec_fn=None, environ=None):
+    """Run tools/ab with the given argv; return the process exit code.
+
+    `runner`, `quiet`, `gate_mod`, `exec_fn`, `root` and `environ` are injection
+    points for `tools/test_ab.py`; the executable passes none of them.
+    """
+    t0 = time.monotonic()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(argv)
+    root = os.path.abspath(root)
+    environ = dict(os.environ if environ is None else environ)
+
+    # The lease's descriptors are checked before any model/manifest/environment
+    # work; a partial lease or a `--leased` run without all three is refused now.
+    quiet = quiet or load_quiet(root)
+    held = probe_lease(quiet, root)
+    action, why = lease_decision(held, args.leased)
+    if action == "partial":
+        try:
+            quiet.reject_inherited(("gpu", "bench", "quiet"), "tools/ab", root=root)
+        except Exception as x:  # noqa: BLE001 - report the lease module's own message
+            raise Refusal(str(x)) from None
+        raise Refusal("tools/ab inherited a partial lease; unwrap the outer tool")
+    if action == "refuse":
+        raise Refusal(why)
+
+    gate = gate_mod or load_gate(root)
+    catalog = gate.CATALOG
+    if args.model not in catalog["models"]:
+        raise UsageError(f"unknown manifest model {args.model!r}; known: {', '.join(catalog['model_order'])}")
+    model = catalog["models"][args.model]
+    if args.bench == "multibench":
+        if args.prompt_set not in model["sets"]:
+            raise UsageError(f"model {args.model} has no prompt set {args.prompt_set!r} (has {', '.join(model['sets'])})")
+        if args.drafter not in model["drafters"]:
+            raise UsageError(f"model {args.model} has no drafter {args.drafter!r} (has {', '.join(model['drafters'])})")
+        prompt_files = list(catalog["prompt_sets"][args.prompt_set])
+        drafter_env = dict(catalog["drafters"][args.drafter]["env"])
+    else:
+        prompt_files, drafter_env = [], {}
+
+    policy = gate.load_knob_policy(root)
+    # declared knob names: secrets are refused without ever echoing the name
+    for arm, decl in (("a", args.a_knobs), ("b", args.b_knobs)):
+        for k in decl:
+            if is_secret_name(k, policy, gate):
+                raise Refusal("refusing a secret-named knob override")
+    for decl in (args.a_knobs, args.b_knobs):
+        for k in decl:
+            if not k.startswith("TENYAK_"):
+                raise UsageError(f"knob override {k!r}: a knob name must start with TENYAK_*")
+    internal, stray = gate.env_check(environ, policy)
+    if stray:
+        raise Refusal("refusing inherited environment: " + ", ".join(gate.safe_names(stray, policy)))
+    base_env = {k: v for k, v in environ.items() if k not in policy["dropped"]}
+
+    def resolve(rev, flag):
+        if not rev or not rev.strip():
+            raise UsageError(f"{flag}: empty commit")
+        proc = subprocess.run(["git", "rev-parse", "--verify", f"{rev}^{{commit}}"], cwd=root,
+                              capture_output=True, text=True)
+        sha = proc.stdout.strip()
+        if proc.returncode != 0 or not sha:
+            raise UsageError(f"{flag} {rev!r} is not a commit")
+        return sha
+
+    a_sha = resolve(args.expect_a, "--expect-a")
+    b_sha = resolve(args.expect_b, "--expect-b")
+    if args.mode in ("null", "knobs") and a_sha != b_sha:
+        raise UsageError(f"{args.mode} runs compare one binary: --expect-a and --expect-b must name the same commit")
+
+    if action == "reexec":
+        gib = needs_gib(model)
+        cmd = [os.path.join(root, "tools", "gpu"), "--exclusive", "--needs-gib", str(gib),
+               sys.executable, os.path.abspath(__file__), *argv, "--leased"]
+        if exec_fn is not None:
+            return exec_fn(cmd)
+        os.chdir(root)
+        os.execv(cmd[0], cmd)
+
+    out = args.out or os.path.join("tmp", "ab", datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    out = out if os.path.isabs(out) else os.path.join(root, out)
+    os.makedirs(out, exist_ok=True)
+    runner = runner or default_runner
+    defaults = load_defaults(root)
+
+    if args.mode == "commits":
+        arms = {"A": (args.a_bin, a_sha, {}), "B": (args.b_bin, b_sha, {})}
+    else:
+        arms = {"A": (args.bin_dir, a_sha, args.a_knobs), "B": (args.bin_dir, b_sha, args.b_knobs)}
+
+    # ABBA...: 2*repeat runs, an equal number of A and B, fresh process each
+    order = ["A" if i % 4 in (0, 3) else "B" for i in range(2 * args.repeat)]
+    values = {"A": [], "B": []}
+    runs = []
+    first_snap, first_prov, unknown_seen = {}, {}, set()
+    run_provs = []
+    dirty_any = False
+    for i, arm in enumerate(order):
+        bin_dir, expected, arm_knobs = arms[arm]
+        spec = {
+            "model": model["path"], "prompt_files": prompt_files, "decode": args.decode,
+            "length": args.length, "chunk": args.chunk, "json": os.path.join(out, f"{i + 1}-{arm}.json"),
+        }
+        argv_run = bench_argv(args.bench, bin_dir, spec)
+        try:
+            env = gate.merge_env(base_env, drafter_env, arm_knobs)
+        except ValueError as x:
+            raise Refusal(str(x)) from None
+        res = call_runner(runner, argv_run, env)
+        if res.rc != 0:
+            raise RunFailure(f"{args.bench} {arm} run {i + 1} exited {res.rc}"
+                             + (f": {res.detail}" if res.detail else ""))
+        value, prov = metric_from_doc(res.doc, args.bench, args.metric)
+        snap = validate_run_prov(prov, arm, expected, args, policy, gate, unknown_seen)
+        run_provs.append(prov)
+        if arm not in first_snap:
+            first_snap[arm] = snap
+            first_prov[arm] = prov
+        else:
+            check_within_arm(arm, snap, first_snap[arm])
+        if prov.get("dirty"):
+            dirty_any = True
+        values[arm].append(value)
+        runs.append({"run": i + 1, "arm": arm, "value": value})
+
+    check_cross_arm(first_prov["A"], first_prov["B"], args, defaults)
+
+    # every arm's compared holder state, not just the first run
+    holders = { (first_prov[a].get("holder_mapped")) for a in ("A", "B") }
+    if len(holders) != 1:
+        raise Refusal("holder_mapped differs between arms")
+
+    key, unit, higher = UNITS[(args.bench, args.metric)]
+    verdict, mean_a, mean_b, diffs, noise, mean_d = verdict_of(values, higher, args.max_noise)
+    means = {"A": mean_a, "B": mean_b}
+    if args.mode == "null":
+        code = 0 if verdict == "no difference" else 4
+    else:
+        code = 4 if verdict == "inconclusive (noisy)" else 0
+
+    mem_values = []
+    gpu_clocks, mem_clocks = [], []
+    for p in run_provs:
+        for k in ("mem_available_start_gib", "mem_available_min_gib"):
+            if isinstance(p.get(k), (int, float)) and not isinstance(p.get(k), bool):
+                mem_values.append(float(p[k]))
+        gpu_clocks.append(p.get("gpu_clock_mhz"))
+        mem_clocks.append(p.get("mem_clock_mhz"))
+
+    # merge-base with main is information only
+    merge_base = None
+    for ref in ("refs/remotes/tenyak/main", "refs/remotes/origin/main", "refs/heads/main", "main"):
+        mb = subprocess.run(["git", "merge-base", b_sha, ref], cwd=root, capture_output=True, text=True)
+        if mb.returncode == 0 and mb.stdout.strip():
+            merge_base = mb.stdout.strip()
+            break
+    if merge_base:
+        print(f"ab: merge-base with main: {merge_base}", file=sys.stderr)
+
+    dirty = dirty_any or any(first_prov[a].get("dirty") for a in ("A", "B"))
+    line = summary_line(args, values, means, diffs, noise, mean_d, verdict, a_sha, b_sha, dirty)
+    result = {
+        "argv": sanitize_argv(argv),
+        "declared": {
+            "mode": args.mode,
+            "knobs": {"A": args.a_knobs, "B": args.b_knobs},
+            "expected": {"A": a_sha, "B": b_sha},
+            "allow_change": sorted(args.allow_change_fields),
+            "allow_dirty": bool(args.allow_dirty),
+            "max_noise_pct": args.max_noise,
+            "bench": args.bench, "model": args.model, "set": args.prompt_set, "drafter": args.drafter,
+            "metric": args.metric, "unit": unit, "repeat": args.repeat, "decode": args.decode,
+            "len": args.length, "chunk": args.chunk,
+        },
+        "provenance": {
+            "A": provenance_subset(first_prov["A"], gate, policy),
+            "B": provenance_subset(first_prov["B"], gate, policy),
+        },
+        "runs": runs,
+        "values": values,
+        "means": means,
+        "pairs": [{"pair": i + 1, "A": values["A"][i], "B": values["B"][i], "delta_pct": diffs[i]}
+                  for i in range(args.repeat)],
+        "diffs_pct": diffs,
+        "noise_pct": noise,
+        "mean_delta_pct": mean_d,
+        "verdict": verdict,
+        "exit_code": code,
+        "duration_s": time.monotonic() - t0,
+        "gpu_clock_mhz": gpu_clocks,
+        "mem_clock_mhz": mem_clocks,
+        "min_mem_available_gib": min(mem_values) if mem_values else None,
+        "merge_base_main": merge_base,
+    }
+    with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as f:
+        f.write(line + "\n")
+    print(line)
+    return code
+
+
+def main(argv=None):
+    try:
+        return run(argv)
+    except UsageError as x:
+        print(f"ab: {x}", file=sys.stderr)
+        return 2
+    except Refusal as x:
+        print(f"ab: refusal: {x}", file=sys.stderr)
+        return 3
+    except RunFailure as x:
+        print(f"ab: run failed: {x}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
