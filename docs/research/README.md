@@ -15,6 +15,8 @@ An **open** row with no issue is a parked idea: not planned, but not ruled out.
 Outcomes: **adopted** (in the engine), **rejected** (measured, or *analysis*
 when not worth building), **superseded** (overtaken by something else),
 **open** (not yet settled).
+`old: FILE` in a pointer marks a removed override switch (#106):
+`git show 5d471ea:FILE` reads the path it selected.
 
 The original long reports (`RESEARCH.md`, `RESEARCH-2.md`, `ADVICE.md`,
 `MTP.md`, `RESEARCH-MTP.md`, `RESEARCH-MTP-CLAIMS.md`, `RESEARCH-DFLASH2.md`)
@@ -59,7 +61,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 |---|---|---|
 | `MADV_RANDOM`, 8-thread gather, next-chunk `WILLNEED` | **adopted**: prefill per 2k chunk at 64k 6.3 → 2.06 s (readahead read 200× the bytes) | 7106c9d |
 | Overlap the gather with the previous step; mapped pinned rows | **adopted** | bc48edc, 827b8be |
-| `O_DIRECT` / `io_uring` reads | **rejected**: −6.5% decode, frees no page cache (prefill's `WILLNEED` fills it anyway) | 03099ca |
+| `O_DIRECT` / `io_uring` reads | **rejected**: −6.5% decode, frees no page cache (prefill's `WILLNEED` fills it anyway) | 03099ca; old: `crates/tenyak-model/src/ngram_table.rs` |
 | …the same under memory pressure (8 × 128k) | **rejected**: page cache still +3.3%: a free hot-row cache (~22% hits) | c8a75d5 |
 | Prefetch rows for draft tokens | **rejected**: −3.7% (~144 syscalls to hide a 0.154 ms gather) | f93ebc9 |
 | Wider gather fan-out (rows/8) | **rejected**: −2.5% decode when warm; default stays rows/64 | — |

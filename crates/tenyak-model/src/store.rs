@@ -680,8 +680,6 @@ pub struct ModelStore {
     imported: Option<tenyak_cuda::IpcImport>,
     /// Whether `mtp.*` tensors are warmed and counted toward `all_resident`.
     include_mtp: bool,
-    /// Whether `gather_ngram_row` bypasses the page cache with `O_DIRECT`.
-    ngram_direct: AtomicBool,
     /// Readahead threads of `prefault_ngram_rows_async` still running.  Its
     /// own `Arc`: a thread counts itself out after it has let go of the store.
     prefetch_running: Arc<AtomicUsize>,
@@ -1036,7 +1034,6 @@ impl ModelStore {
             warm_halted: AtomicBool::new(false),
             imported: None,
             include_mtp: opts.include_mtp,
-            ngram_direct: AtomicBool::new(ngram_table::ngram_direct_env()),
             prefetch_running: Arc::default(),
             prefetch_dropped: AtomicU64::new(0),
         };
@@ -2618,16 +2615,6 @@ impl ModelStore {
             .collect()
     }
 
-    /// Whether `gather_ngram_row` uses `O_DIRECT`.
-    pub fn ngram_direct(&self) -> bool {
-        self.ngram_direct.load(Ordering::Relaxed)
-    }
-
-    /// Toggle `O_DIRECT` n-gram reads (primarily for probes/tests).
-    pub fn set_ngram_direct(&self, on: bool) {
-        self.ngram_direct.store(on, Ordering::Relaxed);
-    }
-
     /// Copy one n-gram row into `dst`.  `dst` must be `row_bytes` long.
     pub fn gather_ngram_row(&self, row: usize, dst: &mut [u8]) -> Result<(), String> {
         ngram_table::gather_row(self, row, dst)
@@ -2668,7 +2655,7 @@ impl ModelStore {
     /// still running, this one is dropped and counted.  The thread owns a
     /// reference to the store, and `stop_warmers` waits for it.
     pub fn prefault_ngram_rows_async(self: &Arc<Self>, rows: Vec<u32>) {
-        if rows.is_empty() || self.ngram.is_none() || self.ngram_direct() || self.stopping() {
+        if rows.is_empty() || self.ngram.is_none() || self.stopping() {
             return;
         }
         let running = Arc::clone(&self.prefetch_running);
