@@ -303,7 +303,7 @@ The run is CPU-only in the oracle venv and deterministic (a re-run gives a
 byte-identical `forward.safetensors`), but another torch build will not match bit
 for bit: back the files up rather than rebuild them.
 
-### The tiny Inkling decode goldens and tokenizer
+### The tiny Inkling decode goldens, and the tiny tokenizers
 
 `tools/oracle/goldens/tiny-inkling2-fp32-w4a4-decode/` and
 `tools/oracle/goldens/tiny-inkling2-bf16-w4a4-decode/` are the teacher-forced
@@ -334,6 +334,12 @@ ranks plus the named Inkling specials) is generated without reading `models/` by
 `cargo run --release --bin mktinytok -- --inkling tools/oracle/tiny-inkling2-tokenizer`;
 `crates/tenyak-serve/src/tinytok.rs` writes the same bytes and a lib test
 compares them with the tracked files.
+
+`tools/oracle/tiny-qwen4-tokenizer/` serves the tiny Qwen4 models the same way
+(`mktinytok tools/oracle/tiny-qwen4-tokenizer`).  Their embedding table is 256
+rows, all taken by the byte ranks, and the reserved special slots start above
+it, so no control token can be a single id: its `tokenizer_config.json` declares
+`"tenyak_chat_format": "qwen4"` instead.
 
 How much the row proves: a random model amplifies tiny differences through the
 NVFP4 activation fake-quant, so the floor-derived bounds exceed `max|ref|` from

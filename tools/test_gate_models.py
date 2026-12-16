@@ -509,7 +509,7 @@ class GateModelsTest(unittest.TestCase):
             "bench/prompts/agent-edit-rs.json", "bench/prompts/agent-write.json", "bench/prompts/agent-fresh.json"]))
         self.assertEqual(sorted(mod.NEEDS["fast"]), sorted([
             "tools/oracle/tiny-model-stacked", "tools/oracle/goldens/tiny-bf16", "tools/oracle/goldens/tiny-fp32",
-            "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "refdata/tiny-tokenizer",
+            "tools/oracle/tiny-model-mtp", "tools/oracle/goldens/tiny-mtp", "tools/oracle/tiny-qwen4-tokenizer",
             "refdata/prompts/prompt-16k.txt", "tools/oracle/tiny-inkling2",
             "tools/oracle/goldens/tiny-dspark/dspark_ref.safetensors",
             "tools/oracle/goldens/tiny-inkling2-fp32-w4a4", "tools/oracle/goldens/tiny-inkling2-bf16-w4a4",

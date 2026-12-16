@@ -232,8 +232,8 @@ environment.
 * The `Engine` is `!Send` (raw CUDA handles): build it on the thread that uses
   it, which is why `tenyak-serve` builds it inside its worker thread.
 * The tiny oracle model cannot carry the real tokenizer's control tokens (a
-  256-wide vocabulary has no room for them); `tenyak-serve`'s `mktinytok`
-  makes a byte-level tokenizer instead.
+  256-wide vocabulary has no room for them), so it is served with the
+  byte-level `tools/oracle/tiny-qwen4-tokenizer`.
 * The QSA attention writes its output over `q`; a self-check that re-runs it
   must copy `q` first.
 * `ncu` works without root (`RmProfilingAdminOnly: 0`); run it under

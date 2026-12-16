@@ -1,12 +1,12 @@
 //! Write a synthetic tokenizer directory for an oracle tiny model.
 //!
 //! ```text
-//! mktinytok refdata/tiny-tokenizer
+//! mktinytok tools/oracle/tiny-qwen4-tokenizer
 //! mktinytok --inkling tools/oracle/tiny-inkling2-tokenizer
 //! ```
 //!
-//! The Qwen layout is the original 256 single-byte ranks with no named
-//! specials, for `tools/oracle/tiny-model-stacked`.  `--inkling` writes the
+//! The Qwen layout is 256 single-byte ranks with no named specials and a
+//! declared chat format, for `tools/oracle/tiny-model-stacked`.  `--inkling` writes the
 //! tiny Inkling-2-Mini tokenizer with its named specials at ids 256–319
 //! (image 310, end-of-sampling 318).  The generator lives in
 //! `tenyak_serve::tinytok`; it never reads `models/`.
