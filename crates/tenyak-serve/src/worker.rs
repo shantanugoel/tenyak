@@ -74,6 +74,8 @@ pub struct EngineConfig {
     pub kv_cache: Option<usize>,
     /// `--kv-cache-dtype`: the format of the KV rows (trunk and MTP head).
     pub kv_dtype: tenyak_engine::KvDtype,
+    /// `--kv-slot-floor`: per-slot KV floor rows on a pooled cache.
+    pub kv_slot_floor: Option<usize>,
     /// Build the vision tower, for this many patches at most.
     pub vision_max_patches: Option<usize>,
     /// The prefix cache with this many snapshots per slot; `None`: off.
@@ -470,6 +472,14 @@ fn build(cfg: &EngineConfig) -> Result<(Scheduler, EngineInfo), String> {
         kv_slot_max_bytes: engine.kv_fresh(engine.max_len()),
     };
     let mut sched = Scheduler::new(engine, cfg.row_budget, cfg.prefill_chunk)?;
+    if let Some(rows) = cfg.kv_slot_floor {
+        sched.set_kv_floor(rows)?;
+        let plan = sched.engine().memory_plan();
+        match plan.kv_floor_report(rows) {
+            Ok(r) => eprintln!("{}", tenyak_engine::memplan::report::format_kv_floor(plan, &r)),
+            Err(e) => return Err(format!("--kv-slot-floor: {e}")),
+        }
+    }
     if cfg.drafter.kind == Kind::Off {
         sched.set_speculative(0);
     }

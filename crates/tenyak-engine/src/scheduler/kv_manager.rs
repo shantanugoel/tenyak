@@ -250,3 +250,210 @@ impl Scheduler {
         }
     }
 }
+
+// ---- per-slot KV floor planner (issue #136) -------------------------------
+
+use crate::kvfloor::{self, KvFloor, PoolView, SeqView, VictimChoice};
+
+impl Scheduler {
+    pub(super) fn kv_pool_components(&self) -> (Vec<usize>, Vec<usize>, Vec<bool>, Vec<usize>) {
+        let slots = self.engine.slots();
+        let max_len = self.engine.max_len();
+        let held: Vec<usize> = (0..slots).map(|s| self.engine.kv_slot_bytes(s)).collect();
+        let mut pre = vec![0usize; slots];
+        for l in self.live.iter().filter(|l| !l.finished && l.is_prefilling()) {
+            if l.slot < slots {
+                pre[l.slot] += self.engine.kv_need(l.slot, l.prompt_len.min(max_len));
+            }
+        }
+        let in_use: Vec<bool> = (0..slots).map(|s| self.engine.is_slot_in_use(s)).collect();
+        let mut idle: Vec<usize> = (0..slots)
+            .filter(|&s| !in_use[s] && self.engine.kv_slot_bytes(s) > 0)
+            .collect();
+        idle.sort_by_key(|&s| {
+            let rows_wanted = self
+                .groups
+                .iter()
+                .any(|g| g.point.as_ref().is_some_and(|p| p.row_slots.contains(&s)));
+            (rows_wanted, self.prefix.as_ref().map_or(0, |pc| pc.last_used(s)))
+        });
+        (held, pre, in_use, idle)
+    }
+
+    pub(super) fn kv_view<'a>(
+        &self,
+        floor: Option<KvFloor>,
+        held: &'a [usize],
+        pre: &'a [usize],
+        in_use: &'a [bool],
+        idle: &'a [usize],
+    ) -> PoolView<'a> {
+        PoolView {
+            budget: self.engine.kv_budget().unwrap_or(0),
+            floor: floor.map_or(0, |f| f.slot_bytes),
+            held,
+            pre,
+            in_use,
+            idle_order: idle,
+        }
+    }
+
+    /// Run the floor planner and apply its idle evictions only when it fits.
+    fn kv_plan_room_floor(
+        &mut self,
+        floor: KvFloor,
+        wants: &[(usize, usize)],
+        protect: &[usize],
+    ) -> Result<bool, String> {
+        let (held, pre, in_use, idle) = self.kv_pool_components();
+        let plan = {
+            let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+            kvfloor::room_plan(&view, wants, protect)
+        };
+        if !plan.fits {
+            return Ok(false);
+        }
+        for s in plan.evict {
+            self.kv_evict(s)?;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn kv_admit_fits(&self, floor: KvFloor, need: usize, protect: &[usize]) -> bool {
+        let (held, pre, in_use, idle) = self.kv_pool_components();
+        let slots = self.engine.slots();
+        let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+        kvfloor::room_plan(&view, &[(slots, need)], protect).fits
+    }
+
+    pub(super) fn kv_admit_room(&mut self, floor: KvFloor, need: usize, protect: &[usize]) -> Result<bool, String> {
+        let slots = self.engine.slots();
+        self.kv_plan_room_floor(floor, &[(slots, need)], protect)
+    }
+
+    pub(super) fn kv_fork_room_floor(
+        &mut self,
+        floor: KvFloor,
+        dst: usize,
+        held_dst: usize,
+        need: usize,
+        protect: &[usize],
+    ) -> Result<bool, String> {
+        if need == 0 {
+            return Ok(true);
+        }
+        let commit = held_dst.saturating_add(need);
+        self.kv_plan_room_floor(floor, &[(dst, commit)], protect)
+    }
+
+    /// Grow under a per-slot floor (#136): decoders want `held + kv_need`,
+    /// prefilling slots reserve their whole unmapped prompt in `pre`, and the
+    /// pure planner decides whether the budget and floors hold.
+    pub(super) fn kv_grow_floor(&mut self, floor: KvFloor) -> Result<(), String> {
+        let max_len = self.engine.max_len();
+        for l in &self.live {
+            let ahead = if !l.finished && l.is_prefilling() { l.prompt_len.min(max_len) } else { 0 };
+            self.engine.set_kv_ahead(l.slot, ahead);
+        }
+        loop {
+            let (held, pre, in_use, idle) = self.kv_pool_components();
+            let mut wants: Vec<(usize, usize)> = Vec::new();
+            let mut seqs: Vec<SeqView> = Vec::new();
+            let view_for_delta = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+            for l in self.live.iter() {
+                if l.finished {
+                    continue;
+                }
+                let slot = l.slot;
+                let seq_len = self.engine.seq_len(slot);
+                let end = (seq_len + SPEC_MAX_K + 1).min(max_len);
+                let is_pre = l.is_prefilling();
+                let dec_need = if is_pre { 0 } else { self.engine.kv_need(slot, end) };
+                let pre_s = if is_pre { self.engine.kv_need(slot, l.prompt_len.min(max_len)) } else { 0 };
+                let cur_held = held.get(slot).copied().unwrap_or(0);
+                let commit = cur_held.saturating_add(dec_need);
+                let d = kvfloor::delta(&view_for_delta, slot, commit);
+                if !is_pre && dec_need > 0 {
+                    wants.push((slot, commit));
+                }
+                let eligible = !l.has_images && !(l.prompt_logits && is_pre);
+                seqs.push(SeqView {
+                    slot,
+                    id: l.id,
+                    eligible,
+                    held: cur_held,
+                    pre: pre_s,
+                    dec_need,
+                    delta: d,
+                });
+            }
+            let plan = {
+                let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+                kvfloor::room_plan(&view, &wants, &[])
+            };
+            if plan.fits {
+                for s in plan.evict {
+                    self.kv_evict(s)?;
+                }
+                for &(slot, _) in &wants {
+                    let end = (self.engine.seq_len(slot) + SPEC_MAX_K + 1).min(max_len);
+                    if self.engine.kv_need(slot, end) > 0 {
+                        self.engine.kv_ensure(slot, end)?;
+                    }
+                }
+                return Ok(());
+            }
+            let victim = {
+                let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+                kvfloor::victim(&view, &seqs)
+            };
+            match victim {
+                VictimChoice::Preempt(idx) => {
+                    let sv = seqs[idx];
+                    if let Some(i) = self.live.iter().position(|l| l.id == sv.id && l.slot == sv.slot) {
+                        self.preempt(i)?;
+                        continue;
+                    }
+                }
+                VictimChoice::EndLength(indices) => {
+                    let mut ended = 0usize;
+                    for idx in indices {
+                        let sv = seqs[idx];
+                        if let Some(l) = self.live.iter_mut().find(|l| l.id == sv.id && l.slot == sv.slot && !l.finished) {
+                            let seq_len = self.engine.seq_len(l.slot);
+                            eprintln!(
+                                "[tenyak] KV cache: request {} cannot grow past {seq_len} tokens within the budget; it ends here (length)",
+                                l.id
+                            );
+                            l.finished = true;
+                            l.finish = Some(FinishReason::Length);
+                            self.kv_counts.unfit += 1;
+                            ended += 1;
+                        }
+                    }
+                    if ended > 0 {
+                        continue;
+                    }
+                }
+                VictimChoice::Nothing => {}
+            }
+            let mut ended = 0usize;
+            for l in self.live.iter_mut().filter(|l| !l.finished && l.is_prefilling()) {
+                let end = l.prompt_len.min(max_len);
+                if self.engine.kv_need(l.slot, end) > 0 {
+                    eprintln!(
+                        "[tenyak] KV cache: request {} cannot map the rest of its {} token prompt within the budget; it ends here (length)",
+                        l.id, l.prompt_len
+                    );
+                    l.finished = true;
+                    l.finish = Some(FinishReason::Length);
+                    self.kv_counts.unfit += 1;
+                    ended += 1;
+                }
+            }
+            if ended == 0 {
+                return Ok(());
+            }
+        }
+    }
+}

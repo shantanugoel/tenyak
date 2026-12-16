@@ -31,6 +31,7 @@ struct Args {
     slots: usize,
     max_len: usize,
     kv_cache_gb: Option<f64>,
+    kv_slot_floor: Option<usize>,
     kv_dtype: tenyak_engine::KvDtype,
     row_budget: usize,
     prefill_chunk: usize,
@@ -103,6 +104,8 @@ fn usage() -> ! {
                             --slots may exceed what slots x max-len would
                             fit; a prompt waits until it fits, and a request
                             that cannot grow is preempted (default: off)
+  --kv-slot-floor N         pooled KV cache per-slot floor in rows (requires
+                            --kv-cache-gb; must be below --max-len)
   --kv-cache-dtype T        the KV cache's format: bf16 (default), fp8 (E4M3,
                             a scale per token and head: 1.89x the tokens per
                             GiB) or nvfp4 (E2M1 + E4M3 block scales:
@@ -233,6 +236,7 @@ fn parse() -> Args {
         slots: 4,
         max_len: 131072,
         kv_cache_gb: None,
+        kv_slot_floor: None,
         kv_dtype: tenyak_engine::KvDtype::Bf16,
         row_budget: 16384,
         prefill_chunk: 1024,
@@ -302,6 +306,7 @@ fn parse() -> Args {
             "--slots" => a.slots = value(&mut i).parse().expect("slots"),
             "--max-len" => a.max_len = value(&mut i).parse().expect("max-len"),
             "--kv-cache-gb" => a.kv_cache_gb = Some(num(flag, value(&mut i))),
+            "--kv-slot-floor" => a.kv_slot_floor = Some(num(flag, value(&mut i))),
             "--kv-cache-dtype" => {
                 a.kv_dtype = tenyak_engine::KvDtype::parse(&value(&mut i)).unwrap_or_else(|e| {
                     eprintln!("--kv-cache-dtype: {e}");
@@ -427,6 +432,22 @@ fn main() {
     let a = parse();
     // host-only mark: no CUDA call before masking, parsing and the memory plan
     tenyak_engine::memledger::mark_host("process_start");
+    if let Some(rows) = a.kv_slot_floor {
+        if rows == 0 {
+            eprintln!("--kv-slot-floor must be at least 1 row");
+            usage()
+        }
+        if rows >= a.max_len {
+            eprintln!("--kv-slot-floor {rows} must be below --max-len {}", a.max_len);
+            usage()
+        }
+        if a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes).is_none() {
+            eprintln!(
+                "--kv-slot-floor needs --kv-cache-gb (find the budget with: memplan MODEL --slots N --len L --kv-slot-floor {rows})"
+            );
+            usage()
+        }
+    }
     // after the arguments parse (so `--help` and a usage error print alone) and before any worker exists
     knobs::scan();
     let cors = Cors::parse(&a.cors).unwrap_or_else(|e| {
@@ -499,6 +520,7 @@ fn main() {
             max_len: a.max_len,
             prefill_chunk: a.prefill_chunk,
             kv_cache: a.kv_cache_gb.and_then(tenyak_engine::kvpool::gib_bytes),
+            kv_slot_floor: a.kv_slot_floor,
             kv_dtype: a.kv_dtype,
             vision_max_patches: a
                 .vision

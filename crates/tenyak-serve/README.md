@@ -54,6 +54,7 @@ cargo test  --release -p tenyak-serve
 | `--slots N` | 4 | concurrent sequences |
 | `--max-len N` | 131072 | context per sequence (61.6 MiB + 20.6 KiB per token per slot; 10.9 KiB with `--kv-cache-dtype fp8`, 6.6 KiB with `nvfp4`) |
 | `--kv-cache-gb G` | off | one KV-cache budget of G GiB shared by the slots and backed on demand, instead of `slots × max-len` reserved up front (see "Pooled KV cache") |
+| `--kv-slot-floor N` | off | with `--kv-cache-gb`: give every slot a floor of N rows (`0 < N < max-len`, computed as the bytes one fresh slot maps at N rows) inside the shared budget; admission reserves the other slots' floors and idle slots below their floor are kept (see "Pooled KV cache") |
 | `--kv-cache-dtype T` | `bf16` | `bf16`, `fp8` or `nvfp4` (experimental): store the attention KV cache quantised (see "Quantised KV cache") |
 | `--drafter D` | `auto` | the speculative drafter: `auto` (the DFlash2 drafter when its checkpoint is next to the model, else the MTP head), `dflash2`, `mtp` or `off`; the startup log says which runs and why (see `docs/CONFIG.md`, "Speculative decoding") |
 | `--drafter-dir DIR` | found | the DFlash2 checkpoint (`<model>/dflash2` or `<model>/../dflash2` when omitted); implies `--drafter dflash2` unless `--drafter` says otherwise |
@@ -671,6 +672,11 @@ dense (`docs/bench/qwen4-35b-a3b.md`).  What changes:
   tokens after the resume are not bit-identical to an uninterrupted run).
   A request that cannot grow even alone ends with `length`;
 * `max_len` is rounded up to a multiple of 2048;
+* `--kv-slot-floor N` keeps a per-slot floor inside the pooled budget:
+  every slot is accounted at least `kv_fresh(N)` bytes, admission needs
+  `slot_cap = budget - (slots - 1) × floor` and idle slots below their floor
+  are not evicted for growth; `memplan --kv-slot-floor N` prints the floor,
+  cap and needed budget (`docs/DESIGN.md` §5.6);
 * the prefix-cache snapshot pool is still `--prefix-checkpoints` × `--slots`
   × the aligned segment (~61.6 MiB on Qwen4, ~176.8 MiB on Inkling, +10.3 MiB
   with DFlash2), outside the budget: lower `--prefix-checkpoints` with many

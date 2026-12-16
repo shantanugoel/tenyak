@@ -378,6 +378,37 @@ fn main() {
         );
     }
 
+    // ---- appended block: the per-slot KV floor report matches the engine
+    // and the needed budget is exact (issue #136) ---------------------------
+    {
+        let feng = Engine::with_kv_cache(dir, CHUNK, SLOTS, max_len, logits, Some(64 << 30))
+            .expect("floor report engine");
+        let rows = (max_len / 2).max(1);
+        match feng.memory_plan().kv_floor_report(rows) {
+            Ok(rep) => {
+                check(
+                    rep.floor_bytes == feng.kv_fresh(rows) as u64,
+                    "floor: report floor_bytes equals kv_fresh(rows)",
+                    format!("{} vs {}", rep.floor_bytes, feng.kv_fresh(rows)),
+                );
+                check(
+                    rep.needed >= feng.kv_fresh(max_len) as u64 + (SLOTS - 1) as u64 * rep.floor_bytes,
+                    "floor: needed covers one max-context slot plus the other floors",
+                    format!("needed={} floor={} reach={}", rep.needed, rep.floor_bytes, rep.reach),
+                );
+                let max_fresh = feng.kv_fresh(max_len) as u64;
+                let slots_minus_1 = (SLOTS as u64).saturating_sub(1);
+                let cap_needed = rep.needed.saturating_sub(slots_minus_1 * rep.floor_bytes);
+                check(
+                    cap_needed == max_fresh && cap_needed.saturating_sub(1) < max_fresh,
+                    "floor: needed budget admits a max-context slot and needed - 1 does not",
+                    format!("needed={} slot_cap_at_needed={} max_fresh={}", rep.needed, cap_needed, max_fresh),
+                );
+            }
+            Err(e) => check(false, "floor: report", e.to_string()),
+        }
+    }
+
     if fails > 0 {
         println!("kvpoolcheck: {fails} FAILED");
         std::process::exit(1);

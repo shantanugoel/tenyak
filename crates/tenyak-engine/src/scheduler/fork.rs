@@ -199,8 +199,16 @@ impl Scheduler {
             // the pooled KV cache: a choice that does not fit with its first
             // decode step waits (matching ordinary admission and `kv_grow`)
             let need = self.engine.kv_need(dst, (pos + SPEC_MAX_K + 1).min(self.engine.max_len()));
-            if need > 0 && !self.kv_room(need, &[pslot, dst])? {
-                break;
+            if need > 0 {
+                let ok = if let Some(floor) = self.kv_floor {
+                    let held_dst = self.engine.kv_slot_bytes(dst);
+                    self.kv_fork_room_floor(floor, dst, held_dst, need, &[pslot, dst])?
+                } else {
+                    self.kv_room(need, &[pslot, dst])?
+                };
+                if !ok {
+                    break;
+                }
             }
             if let Some(pc) = self.prefix.as_mut() {
                 pc.evict(&self.engine, dst);
@@ -372,7 +380,14 @@ impl Scheduler {
                 // own, so ordinary admission ends them through
                 // `kv_unfit_pending` instead of waiting here forever.
                 if let Some(budget) = self.engine.kv_budget() {
-                    if self.engine.kv_fresh(pos) > budget {
+                    let cap = if let Some(floor) = self.kv_floor {
+                        budget.saturating_sub(
+                            self.engine.slots().saturating_sub(1).saturating_mul(floor.slot_bytes),
+                        )
+                    } else {
+                        budget
+                    };
+                    if self.engine.kv_fresh(pos) > cap {
                         self.fork_fallback(gi, "the prompt no longer fits the KV budget");
                         break;
                     }
@@ -385,8 +400,17 @@ impl Scheduler {
                 // never becomes true.  So require only what the choice needs
                 // to *start* in that case; `kv_grow` still decides whether it
                 // can go on to decode.
+                let cap = match self.engine.kv_budget() {
+                    Some(b) => match self.kv_floor {
+                        Some(floor) => b.saturating_sub(
+                            self.engine.slots().saturating_sub(1).saturating_mul(floor.slot_bytes),
+                        ),
+                        None => b,
+                    },
+                    None => 0,
+                };
                 let target = match self.engine.kv_budget() {
-                    Some(b) if self.engine.kv_fresh(end) > b => pos,
+                    Some(_) if self.engine.kv_fresh(end) > cap => pos,
                     _ => end,
                 };
                 let need = self.engine.kv_need(dst, target);
@@ -396,7 +420,17 @@ impl Scheduler {
                     // survive: a third idle slot of the group can be evicted.
                     let mut protect = prefer.clone();
                     protect.push(dst);
-                    if !self.kv_room(need, &protect)? && !self.kv_room(need, &[src, dst])? {
+                    let held_dst = self.engine.kv_slot_bytes(dst);
+                    let ok = if let Some(floor) = self.kv_floor {
+                        let ok1 = self.kv_fork_room_floor(floor, dst, held_dst, need, &protect)?;
+                        room_fallback(ok1, || {
+                            self.kv_fork_room_floor(floor, dst, held_dst, need, &[src, dst])
+                        })?
+                    } else {
+                        let ok1 = self.kv_room(need, &protect)?;
+                        room_fallback(ok1, || self.kv_room(need, &[src, dst]))?
+                    };
+                    if !ok {
                         break;
                     }
                 }
@@ -554,12 +588,32 @@ impl Scheduler {
     }
 }
 
+/// Evaluate the fallback room check only when the first check failed.
+fn room_fallback(
+    ok: bool,
+    fallback: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if ok {
+        Ok(true)
+    } else {
+        fallback()
+    }
+}
+
 #[cfg(test)]
 mod bufspec_c4_tests {
     //! CPU only: the fork point snapshot's request.
     use super::*;
 
     /// One unrounded raw snapshot per due point with waiters.
+    #[test]
+    fn room_fallback_short_circuits() {
+        assert!(room_fallback(true, || panic!("fallback must not run when the first check fits")).unwrap());
+        assert!(!room_fallback(false, || Ok(false)).unwrap());
+        assert!(room_fallback(false, || Ok(true)).unwrap());
+        assert!(room_fallback(false, || Err("boom".into())).is_err());
+    }
+
     #[test]
     fn bufspec_fork_snapshot_row() {
         for bytes in [1usize, 4096, 1 << 20] {

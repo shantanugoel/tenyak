@@ -143,6 +143,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Staged `O_DIRECT` → pinned → DMA promotion | **adopted**: cold fully resident 8.19 s (BF16) | 7b9fb5b |
 | Fuse Inkling attention projections at load | **adopted**: +0.89 GiB headroom | #133 |
 | Runtime memory ledger (plan vs driver vs host) | **adopted**: names planned and driver bytes; 0.75–1.8 GiB still unattributed on long runs (#208); calibrated one reserve | #114 |
+| Per-slot KV floor inside the pooled cache | **adopted**: `--kv-slot-floor N` keeps per-slot floors under a shared budget | #136 |
 | `posix_fadvise` eviction of promoted source pages | **adopted**: memory accounting, not speed (`MADV_DONTNEED` keeps the page cache) | ec7b767 |
 | Weight holder process + CUDA IPC | **adopted**: warm first token 0.84 s | `tenyak-hold` |
 | Slab allocator | **rejected**: 19.9 → 36.7 s; for small tensors saves ~13 MiB | aae07f4, 8c9fd21 |

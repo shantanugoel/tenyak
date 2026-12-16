@@ -223,7 +223,35 @@ impl Scheduler {
             }
         }
 
-        // 11. kv-budget
+        // 11. kv-floor-valid / kv-floor-reserved (issue #136)
+        if let Some(floor) = self.kv_floor {
+            let slots = self.engine.slots();
+            let Some(budget) = self.engine.kv_budget() else {
+                return Err("scheduler/kv-floor-valid: a KV slot floor is set on a dense KV cache".into());
+            };
+            // The reserved check comes first: the corruption test raises
+            // `slot_bytes` host-side to trip this invariant specifically.
+            if !self.engine.kv_budget_shrunk() {
+                let (held, pre, in_use, idle) = self.kv_pool_components();
+                let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+                let sum = crate::kvfloor::foot(&view);
+                if sum > budget as i128 {
+                    return Err(format!(
+                        "scheduler/kv-floor-reserved: floors reserve {sum} bytes of a {budget}-byte budget"
+                    ));
+                }
+            }
+            if crate::kvfloor::validate(budget, slots, floor, self.engine.max_len()).is_err()
+                || floor.slot_bytes != self.engine.kv_fresh(floor.rows)
+            {
+                return Err(format!(
+                    "scheduler/kv-floor-valid: floor rows={} slot_bytes={} is invalid for {slots} slots, budget {budget}",
+                    floor.rows, floor.slot_bytes
+                ));
+            }
+        }
+
+        // 11b. kv-budget
         if let Some(b) = self.engine.kv_budget() {
             if !self.engine.kv_budget_shrunk() {
                 let used = self.engine.kv_used();
@@ -287,6 +315,9 @@ pub enum SchedulerCorrupt {
     /// `scheduler/kv-budget`: a budget below what is mapped plus reserved, set
     /// directly so `kv_budget_shrunk` stays false.
     KvBudget,
+    /// `scheduler/kv-floor-reserved`: raise the floor's `slot_bytes`
+    /// host-side so the reserved floors exceed the budget.
+    KvFloorReserved,
 }
 
 /// What [`Scheduler::corrupt_for_test`] replaced, for
@@ -305,6 +336,7 @@ enum SchedulerUndoInner {
     GroupStarted(usize, Vec<u64>),
     PendingSyncPop,
     Budget(Option<usize>),
+    KvFloorSlotBytes(usize),
 }
 
 impl Scheduler {
@@ -532,6 +564,21 @@ impl Scheduler {
                 let old = self.engine.set_kv_budget_for_test(Some(used));
                 Ok(SchedulerUndo(SchedulerUndoInner::Budget(old)))
             }
+            SchedulerCorrupt::KvFloorReserved => {
+                let Some(floor) = self.kv_floor.as_mut() else {
+                    return Err("scheduler/kv-floor-reserved: no KV slot floor is set".into());
+                };
+                if self.engine.kv_budget().is_none() {
+                    return Err("scheduler/kv-floor-reserved: the KV cache is not pooled".into());
+                }
+                if self.engine.kv_budget_shrunk() {
+                    return Err("scheduler/kv-floor-reserved: kv_budget_shrunk is already set, so the check is off".into());
+                }
+                let budget = self.engine.kv_budget().unwrap_or(0);
+                let old = floor.slot_bytes;
+                floor.slot_bytes = budget.saturating_add(1);
+                Ok(SchedulerUndo(SchedulerUndoInner::KvFloorSlotBytes(old)))
+            }
         }
     }
 
@@ -574,6 +621,11 @@ impl Scheduler {
             }
             SchedulerUndoInner::Budget(v) => {
                 self.engine.set_kv_budget_for_test(v);
+            }
+            SchedulerUndoInner::KvFloorSlotBytes(v) => {
+                if let Some(floor) = self.kv_floor.as_mut() {
+                    floor.slot_bytes = v;
+                }
             }
         }
     }

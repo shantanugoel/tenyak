@@ -940,6 +940,56 @@ fn skipped_and_missing_samples_keep_structural_validation() {
 }
 
 #[test]
+fn kv_floor_report_matches_a_one_slot_plan_and_the_needed_budget() {
+    for (model, dtype, drafter) in [
+        ("Q", "bf16", "dflash2"),
+        ("Q", "fp8", "dflash2"),
+        ("I", "bf16", "dspark"),
+        ("I", "fp8", "dspark"),
+    ] {
+        let slots = 4usize;
+        let max_len = 262144usize;
+        // 128k rows minus KV_PAD: the floor at this row count maps the same
+        // pages as a one-slot plan whose max_len is rounded up to 128k.
+        let rows = 131072usize - 128;
+        let mut b = builder_for(model, dtype, max_len, drafter);
+        b.slots = slots;
+        b.cap = Some(64 * GIB);
+        let inputs = b.build();
+        let plan = raw_plan(&inputs, Some(TOTAL_DEFAULT), Some(115 * GIB));
+        let r = plan.kv_floor_report(rows).unwrap_or_else(|e| panic!("{model} {dtype}: {e}"));
+        // floor bytes equal a one-slot plan's counted KV at the same length
+        let mut b1 = builder_for(model, dtype, rows, drafter);
+        b1.slots = 1;
+        b1.cap = Some(64 * GIB);
+        let p1 = raw_plan(&b1.build(), Some(TOTAL_DEFAULT), Some(115 * GIB));
+        assert_eq!(r.floor_bytes, p1.layout.kv_counted, "{model} {dtype} one-slot floor");
+        assert!(r.rows == rows && r.reach >= r.needed && r.needed > 0);
+        // needed fits and needed - 1 does not: slot_cap covers kv_fresh(max_len)
+        let max_fresh = r.needed - (slots as u64 - 1) * r.floor_bytes;
+        let check = |cap: u64| {
+            let mut b2 = builder_for(model, dtype, max_len, drafter);
+            b2.slots = slots;
+            b2.cap = Some(cap);
+            let p = raw_plan(&b2.build(), Some(TOTAL_DEFAULT), Some(115 * GIB));
+            p.kv_floor_report(rows).unwrap()
+        };
+        let fit = check(r.needed);
+        assert_eq!(fit.slot_cap, max_fresh, "{model} {dtype} needed slot_cap");
+        let short = check(r.needed - 1);
+        assert_eq!(short.slot_cap, max_fresh - 1, "{model} {dtype} needed-1 slot_cap");
+        assert!(short.slot_cap < max_fresh);
+        // refused inputs: rows 0, rows >= max_len, dense plan
+        assert!(plan.kv_floor_report(0).is_err());
+        assert!(plan.kv_floor_report(max_len).is_err());
+        let mut dense = builder_for(model, dtype, max_len, drafter);
+        dense.slots = slots;
+        dense.cap = None;
+        assert!(raw_plan(&dense.build(), Some(TOTAL_DEFAULT), Some(115 * GIB)).kv_floor_report(rows).is_err());
+    }
+}
+
+#[test]
 fn memledger_scope_names_are_plan_owners() {
     let mut owners: std::collections::BTreeSet<&'static str> = Default::default();
     let cases: Vec<(&str, Builder)> = vec![

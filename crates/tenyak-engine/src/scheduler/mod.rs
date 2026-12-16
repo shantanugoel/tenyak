@@ -87,6 +87,11 @@
 //!   from prefilled rather than decoded rows, so it is not bit-identical to an
 //!   uninterrupted run.  A sequence that cannot grow even alone ends with
 //!   `Length`.
+//! * **Per-slot floor.**  `--kv-slot-floor N` (#136) keeps at least
+//!   `kv_fresh(N)` bytes per slot inside the budget: admission reserves the
+//!   other slots' floors, idle slots below their floor cannot be evicted for
+//!   growth, and an `n > 1` fork credits the destination's unfilled floor
+//!   while protecting source and destination.
 //! * **Release.**  A finished request's pages are released at once without
 //!   the prefix cache (unless waiting `n > 1` choices need its rows), but
 //!   for the first page of each buffer and layer, which the free slot keeps
@@ -118,6 +123,7 @@ pub use spec::{SPEC_MAX_K, SPEC_MAX_ROWS, SpecCounts, default_spec_k, lookup_sup
 use std::collections::VecDeque;
 
 use crate::forward::{Engine, ImageInput};
+use crate::kvfloor::{self, KvFloor};
 use crate::prefix::{Admission, CachePoint, Owed, PrefixCache, PrefixConfig};
 
 use fork::ForkGroup;
@@ -398,6 +404,8 @@ pub struct Scheduler {
     ngram_prefetch: bool,
     /// The pooled KV cache: what made room (see [`KvCounts`]).
     pub(super) kv_counts: KvCounts,
+    /// The per-slot KV floor (`--kv-slot-floor`, issue #136), when set.
+    pub(super) kv_floor: Option<KvFloor>,
     /// Prompt-lookup drafting (see [`LookupCfg`], [`Scheduler::set_lookup`]).
     pub(super) lookup_cfg: LookupCfg,
 }
@@ -475,6 +483,7 @@ impl Scheduler {
             decode_streak: 0,
             ngram_prefetch: std::env::var("TENYAK_NGRAM_PREFETCH").map_or(true, |v| v != "0"),
             kv_counts: KvCounts::default(),
+            kv_floor: None,
             lookup_cfg: LookupCfg::from_env(),
         })
         .and_then(|mut sc| {
@@ -498,6 +507,31 @@ impl Scheduler {
         self.prefix = Some(PrefixCache::new_prepared(&self.engine, eff)?);
         self.engine.set_spec_settle(true);
         Ok(())
+    }
+
+    /// Set the per-slot KV floor (`--kv-slot-floor N`, issue #136).  Must be
+    /// called before any request is submitted, on a pooled KV cache; refuses
+    /// `N == 0`, `N >= max_len` and a budget below `slots * kv_fresh(N)`.
+    pub fn set_kv_floor(&mut self, rows: usize) -> Result<(), String> {
+        if self.engine.kv_budget().is_none() {
+            return Err("--kv-slot-floor needs a pooled KV cache (--kv-cache-gb)".into());
+        }
+        if self.next_id != 0 || !self.is_idle() {
+            return Err("set --kv-slot-floor before submitting any request".into());
+        }
+        let slots = self.engine.slots();
+        let max_len = self.engine.max_len();
+        let slot_bytes = self.engine.kv_fresh(rows);
+        let floor = KvFloor { rows, slot_bytes };
+        let budget = self.engine.kv_budget().unwrap_or(0);
+        kvfloor::validate(budget, slots, floor, max_len)?;
+        self.kv_floor = Some(floor);
+        Ok(())
+    }
+
+    /// The configured per-slot KV floor rows, if any.
+    pub fn kv_floor(&self) -> Option<usize> {
+        self.kv_floor.map(|f| f.rows)
     }
     pub fn prefix_cache(&self) -> Option<&PrefixCache> {
         self.prefix.as_ref()
@@ -628,12 +662,20 @@ impl Scheduler {
         }
         if let Some(budget) = self.engine.kv_budget() {
             let need = self.engine.kv_fresh(tokens.len());
-            if need > budget {
+            let limit = if let Some(floor) = self.kv_floor {
+                let slots = self.engine.slots();
+                budget.saturating_sub(slots.saturating_sub(1).saturating_mul(floor.slot_bytes))
+            } else {
+                budget
+            };
+            if need > limit {
                 return Err(format!(
-                    "a prompt of {} tokens needs {:.1} MiB of KV cache; the whole budget is {:.1} MiB (--kv-cache-gb)",
+                    "a prompt of {} tokens needs {:.1} MiB of KV cache; the {} is {:.1} MiB ({})",
                     tokens.len(),
                     need as f64 / 1048576.0,
-                    budget as f64 / 1048576.0
+                    if self.kv_floor.is_some() { "per-slot cap" } else { "whole budget" },
+                    limit as f64 / 1048576.0,
+                    if self.kv_floor.is_some() { "--kv-slot-floor" } else { "--kv-cache-gb" },
                 ));
             }
         }
@@ -772,7 +814,10 @@ impl Scheduler {
         // the pooled KV cache: running requests grow first, then admission
         // takes what is left
         if self.engine.kv_budget().is_some() {
-            self.kv_grow()?;
+            match self.kv_floor {
+                Some(floor) => self.kv_grow_floor(floor)?,
+                None => self.kv_grow()?,
+            }
         }
 
         // ---- admit: fill free slots from the queue ----------------------
@@ -1009,7 +1054,48 @@ impl Scheduler {
                 next += 1;
                 continue;
             }
-            let Some(p) = self.pending.remove(next) else {
+            let mut pick = next;
+            if let Some(floor) = self.kv_floor {
+                // A3: when the head is blocked on shared room under a floor,
+                // the first later request in the 4*slots window whose delta is
+                // zero may start; the head keeps its place.
+                if next == 0 && self.pending.len() > 1 {
+                    let eligible = {
+                        let head = &self.pending[0];
+                        !head.tokens.is_empty() && head.tokens.len() < max_len
+                    };
+                    if eligible {
+                        let budget = self.engine.kv_budget().unwrap_or(0);
+                        let cap = budget.saturating_sub(slots.saturating_sub(1).saturating_mul(floor.slot_bytes));
+                        let head = &self.pending[0];
+                        let need = self.engine.kv_fresh(head.tokens.len() + SPEC_MAX_K + 1).min(cap);
+                        let protect = match self.prefix.as_ref() {
+                            Some(pc) if !self.dry_run && !head.cold => pc.sources(&self.engine, &head.tokens),
+                            _ => Vec::new(),
+                        };
+                        if !self.kv_admit_fits(floor, need, &protect) && !self.kv_admit_fits(floor, need, &[]) {
+                            let limit = (4 * slots).min(self.pending.len());
+                            let mut deltas = vec![1i128; limit];
+                            for j in 1..limit {
+                                let pj = &self.pending[j];
+                                if pj.tokens.is_empty() || pj.tokens.len() >= max_len {
+                                    continue;
+                                }
+                                let nj = self.engine.kv_fresh(pj.tokens.len() + SPEC_MAX_K + 1).min(cap);
+                                if nj <= floor.slot_bytes && !self.should_wait(j) {
+                                    deltas[j] = 0;
+                                }
+                            }
+                            let (held, pre, in_use, idle) = self.kv_pool_components();
+                            let view = self.kv_view(Some(floor), &held, &pre, &in_use, &idle);
+                            if let Some(j) = kvfloor::bypass(&view, &deltas) {
+                                pick = j;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(p) = self.pending.remove(pick) else {
                 break;
             };
             if p.tokens.is_empty() {
@@ -1034,19 +1120,36 @@ impl Scheduler {
             // idle slots' cached state (the slots this prompt could resume
             // from last); otherwise it waits at the head of the queue.
             if let Some(budget) = self.engine.kv_budget() {
-                if self.engine.kv_fresh(p.tokens.len()) > budget {
-                    // a preempted request that has outgrown the whole budget
-                    self.kv_unfit_pending(p, report);
-                    continue;
-                }
-                let need = self.engine.kv_fresh(p.tokens.len() + SPEC_MAX_K + 1).min(budget);
-                let protect = match self.prefix.as_ref() {
-                    Some(pc) if !self.dry_run && !p.cold => pc.sources(&self.engine, &p.tokens),
-                    _ => Vec::new(),
-                };
-                if !self.kv_room(need, &protect)? && !self.kv_room(need, &[])? {
-                    self.pending.insert(next, p);
-                    break;
+                if let Some(floor) = self.kv_floor {
+                    let cap = budget.saturating_sub(slots.saturating_sub(1).saturating_mul(floor.slot_bytes));
+                    if self.engine.kv_fresh(p.tokens.len()) > cap {
+                        self.kv_unfit_pending(p, report);
+                        continue;
+                    }
+                    let need = self.engine.kv_fresh(p.tokens.len() + SPEC_MAX_K + 1).min(cap);
+                    let protect = match self.prefix.as_ref() {
+                        Some(pc) if !self.dry_run && !p.cold => pc.sources(&self.engine, &p.tokens),
+                        _ => Vec::new(),
+                    };
+                    if !self.kv_admit_room(floor, need, &protect)? && !self.kv_admit_room(floor, need, &[])? {
+                        self.pending.insert(pick, p);
+                        break;
+                    }
+                } else {
+                    if self.engine.kv_fresh(p.tokens.len()) > budget {
+                        // a preempted request that has outgrown the whole budget
+                        self.kv_unfit_pending(p, report);
+                        continue;
+                    }
+                    let need = self.engine.kv_fresh(p.tokens.len() + SPEC_MAX_K + 1).min(budget);
+                    let protect = match self.prefix.as_ref() {
+                        Some(pc) if !self.dry_run && !p.cold => pc.sources(&self.engine, &p.tokens),
+                        _ => Vec::new(),
+                    };
+                    if !self.kv_room(need, &protect)? && !self.kv_room(need, &[])? {
+                        self.pending.insert(pick, p);
+                        break;
+                    }
                 }
             }
             let mut head_synced = self.spec_k > 0 && self.needs_head_sync();

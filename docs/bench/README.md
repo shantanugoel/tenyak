@@ -99,6 +99,34 @@ buffers the old plan left out), and are kept as dated observations, not as curre
 GPU-free now: `memplan` reads configs, weight headers and `/proc/meminfo`, never CUDA or weight payloads.
 Commands, plans and raw minima are in [`qwen4-35b-a3b.md`](qwen4-35b-a3b.md#verified-maximum-context-4-slots) and [`inkling-2-mini.md`](inkling-2-mini.md#verified-maximum-context-4-slots).
 
+## One long context and short slots
+
+`--kv-slot-floor N` gives every slot a floor of `N` rows inside a pooled KV
+budget (`--kv-cache-gb`): 1 × 1M + 3 × 128k keeps a full-length slot beside
+three short ones. `memplan MODEL --slots 4 --len 1048576 --kv-slot-floor 131072`
+(the preset's vision and disk flags on) prints the exact needed budget and the
+floor; the other three presets fit on paper from the same table:
+
+| preset | per-slot floor (128k, GiB) | `--kv-cache-gb` (needed, 4 decimals) | boot / keep dense / keep HC (plan-level, GiB) |
+|---|---:|---:|---|
+| Qwen BF16, bf16 KV | 2.637 | 28.5547 | 107.60 / 117.86 / 119.52 |
+| Qwen BF16, fp8 KV | 1.426 | 15.2344 | 94.28 / 104.54 / 106.20 |
+| Qwen FP8, bf16 KV | 2.637 | 28.5547 | 77.61 / 87.87 / 89.53 |
+| Qwen FP8, fp8 KV | 1.426 | 15.2344 | 64.29 / 74.55 / 76.21 |
+| Inkling, bf16 KV | 4.535 | 49.6055 | 82.61 / n/a / n/a |
+| Inkling, fp8 KV | 2.598 | 28.2930 | 61.30 / n/a / n/a |
+
+The three measured harness runs (1 × 1M + 3 × 128k, `--short-prompt-tokens 98304`):
+
+| preset | start (GiB) | min (GiB) | short-slot ITL p99 (ms) |
+|---|---:|---:|---:|
+| Qwen BF16, fp8 KV | 115.09 | 25.70 | 576.1 |
+| Inkling, fp8 KV | 115.71 | 64.30 | 1,174.8 |
+| Qwen BF16, bf16 KV | 115.73 | 16.61 | 583.2 |
+
+Qwen BF16/bf16 runs without coded weights on this machine (about 15% slower decode).
+The other three presets fit on paper, not run.
+
 ## Method
 
 - **Hardware:** NVIDIA DGX Spark (GB10, sm_121), 48 SMs, 24 MB L2 (8–12 MB effective), 121.6 GiB

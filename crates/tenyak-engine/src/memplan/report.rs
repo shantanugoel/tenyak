@@ -300,3 +300,11 @@ pub fn print_memledger(stage: &str, plan: &MemoryPlan) {
     let rows = steady_owner_rows(plan);
     tenyak_cuda::memledger::print_table(stage, &rows);
 }
+
+/// The one `[memory] kv floor:` line (issue #136).
+pub fn format_kv_floor(_plan: &MemoryPlan, r: &crate::memplan::model::KvFloorReport) -> String {
+    format!(
+        "[memory] kv floor: rows={} floor_bytes={} budget={} slot_cap={} needed_budget={} reach={}",
+        r.rows, r.floor_bytes, r.budget, r.slot_cap, r.needed, r.reach
+    )
+}
