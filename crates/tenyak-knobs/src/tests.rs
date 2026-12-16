@@ -480,7 +480,7 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
     // #106 and #109 lower this again and must restate it
-    assert_eq!(due.len(), 18, "{} rows due", due.len());
+    assert_eq!(due.len(), 13, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
@@ -488,7 +488,7 @@ fn engine_version_is_the_authority() {
         assert!(!due.iter().any(|k| k.name == name), "{name} must not expire at 0.10.0");
     }
     // every removal / migration row does
-    for name in ["TENYAK_QSA_SCORE_GPB", "TENYAK_DFLASH_FP8", "TENYAK_LOOKUP"] {
+    for name in ["TENYAK_DFLASH_FP8", "TENYAK_LOOKUP"] {
         assert!(due.iter().any(|k| k.name == name), "{name} must expire at 0.10.0");
     }
     // nothing is dated after 0.10.0
@@ -676,8 +676,8 @@ fn per_model_and_automatic_defaults_are_always_overrides() {
 
 #[test]
 fn masks_and_malformed_values_are_listed() {
-    let obs = classify(&pairs(&[(DBG, "pdl=0"), ("TENYAK_DECODE_STEPS", "abc"), ("TENYAK_QSA_SCORE_GPB", "0")]));
-    assert_eq!(names(&obs), [DBG, "TENYAK_DECODE_STEPS", "TENYAK_QSA_SCORE_GPB"]);
+    let obs = classify(&pairs(&[(DBG, "pdl=0"), ("TENYAK_DECODE_STEPS", "abc"), ("TENYAK_SPEC_ROWS", "0")]));
+    assert_eq!(names(&obs), [DBG, "TENYAK_DECODE_STEPS", "TENYAK_SPEC_ROWS"]);
     assert_eq!(obs.overrides[1].display(), "abc");
 }
 

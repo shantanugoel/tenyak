@@ -20,13 +20,15 @@
 // prepared queries of the tensor-core scorer: [T][4 heads][128] bf16
 #define QSA_QPREP_ROW_BYTES (4 * 128 * 2)
 
-// the check keys qsa-select and qsa-score-ws-mib and the size thresholds, read once
+// size thresholds of the select paths (490d0d1; the 512k measurements are in docs/research/README.md)
+#define QSA_MB_MIN_GROUPS 8192  // multi-block from this many groups (auto)
+#define QSA_MB_SLICE 4096       // groups per multi-block slice
+#define QSA_TM_MIN_GROUPS 8192  // tile-max from this many groups (auto)
+
+// the check keys qsa-select and qsa-score-ws-mib, read once
 enum QsaSelectMode { QSA_SEL_AUTO = 0, QSA_SEL_LEGACY = 1, QSA_SEL_FORCE = 2, QSA_SEL_BSEARCH = 3 };
 struct QsaSelEnv {
     int mode;              // QsaSelectMode
-    int mb_min_groups;     // multi-block from this many groups (auto)
-    int mb_slice;          // groups per multi-block slice
-    int tm_min_groups;     // tile-max from this many groups (auto)
     size_t score_ws_bytes; // budget for the row-batched score buffer
 };
 const QsaSelEnv &qsa_sel_env();

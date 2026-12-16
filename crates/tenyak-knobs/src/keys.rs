@@ -324,7 +324,7 @@ pub static KEYS: &[Key] = &[
         ns: Ns::Check,
         key: "qsa-select",
         value: Value::Enum { values: &["auto", "legacy", "force", "bsearch"], bare_ok: false },
-        doc: "`auto`: multi-block select for T <= 32 rows (decode, verify) from `TENYAK_QSA_MB_MIN_GROUPS` groups, tile-max select for T >= 64 rows (every setting row-batches T >= 64: see `qsa-score-ws-mib`) from `TENYAK_QSA_TM_MIN_GROUPS` groups, the one-block-per-row `k_qsa_select` otherwise; `legacy`: that kernel everywhere (the oracle); `force`: the new selects at any size (tests, the tiny model); `bsearch`: the 32-pass threshold search (lowest-index ties). Every setting except `bsearch` produces the same `out_idx` bit for bit",
+        doc: "`auto`: multi-block select for T <= 32 rows (decode, verify) from 8192 groups, tile-max select for T >= 64 rows (every setting row-batches T >= 64: see `qsa-score-ws-mib`) from 8192 groups, the one-block-per-row `k_qsa_select` otherwise; `legacy`: that kernel everywhere (the oracle); `force`: the new selects at any size (tests, the tiny model); `bsearch`: the 32-pass threshold search (lowest-index ties). Every setting except `bsearch` produces the same `out_idx` bit for bit",
         owner: Owner::CudaQsa,
         affects_numerics: true,
         tracking: "#107",

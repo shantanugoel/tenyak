@@ -1079,6 +1079,7 @@ static cudaError_t qsa_score_dec_launch(bool rev_heads, const bf16 *qk_b, const 
 // distinct slot and writes only that slot's rows.
 #define QSM_BQ 64
 #define QSM_KG 32  // 64 does not fit sm_121's 99 KB per block
+#define QSM_BLOCK_TARGET 512  // blocks one score launch is split into, where the groups allow
 #define QSM_HQ 4
 #define QSM_D 128
 #define QSM_QS (QSM_HQ * QSM_D + 8)  // query row stride (bf16), 16 B pad
@@ -1667,15 +1668,11 @@ static int qsa_cg_max(int max_groups, int compress_ratio) {
 // times over, but keep at least ~512 groups per block so the per-block
 // query preparation stays amortised.
 //
-// TENYAK_QSA_SCORE_GPB: minimum groups per block (default 64).  It was
-// 512, which at decode left a 2048-group (8k-token) scan on 5 of 48 SMs:
-// 75 us per layer; the query preparation it amortises is ~1 us.
+// The minimum is 64 groups per block (b05a4b6).  It was 512, which at decode
+// left a 2048-group (8k-token) scan on 5 of 48 SMs: 75 us per layer; the query
+// preparation it amortises is ~1 us.
 static int qsa_legacy_score_chunks(int cg_max, int rows) {
-    static int gpb = -1;
-    if (gpb < 0) {
-        const char *e = getenv("TENYAK_QSA_SCORE_GPB");
-        gpb = (e && atoi(e) > 0) ? atoi(e) : 64;
-    }
+    constexpr int gpb = 64;
     int nchunks = (cg_max + gpb - 1) / gpb;
     if (nchunks < 1) nchunks = 1;
     if (nchunks > 512) nchunks = 512;
@@ -1809,7 +1806,7 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
     const bool new_sel = senv.mode == QSA_SEL_AUTO || senv.mode == QSA_SEL_FORCE;
     const bool use_tm = new_sel && mma_ok && L.tm_reserved;
     const bool use_mb = new_sel && !mma_ok && T <= QSA_MB_MAX_T &&
-                        (senv.mode == QSA_SEL_FORCE || max_groups >= senv.mb_min_groups);
+                        (senv.mode == QSA_SEL_FORCE || max_groups >= QSA_MB_MIN_GROUPS);
     const char *path = bsearch ? "bsearch" : use_tm ? "tilemax" : use_mb ? "multiblock" : "legacy";
     const int R = L.R;
     const int nbatch = (T + R - 1) / R;
@@ -1823,21 +1820,13 @@ extern "C" int ty_qsa_indexer(const void *qk_raw, const void *q_norm_w,
         const int nchunks = score_chunks(Rb);
         dim3 sgrid(Rb, nchunks);
         if (mma_ok) {
-            // 64 queries per block; split the groups so the grid is ~512 blocks
+            // 64 queries per block; split the groups so the grid is ~QSM_BLOCK_TARGET blocks
             const int nq = (Rb + QSM_BQ - 1) / QSM_BQ;
-            int mchunk = (int)(((long long)512 + nq - 1) / nq);
+            int mchunk = (int)(((long long)QSM_BLOCK_TARGET + nq - 1) / nq);
             int max_mchunk = cg_max / QSM_KG;
             if (max_mchunk < 1) max_mchunk = 1;
             if (mchunk > max_mchunk) mchunk = max_mchunk;
             if (mchunk < 1) mchunk = 1;
-            {
-                static int fc = -2;
-                if (fc == -2) {
-                    const char *e = getenv("TENYAK_QSA_MMA_CHUNK");
-                    fc = e ? atoi(e) : -1;
-                }
-                if (fc > 0) mchunk = fc;
-            }
             const size_t msmem = qsa_score_mma_smem();
             if (!mattr) {
                 const cudaError_t e = cudaFuncSetAttribute(

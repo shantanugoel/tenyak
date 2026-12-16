@@ -53,13 +53,6 @@ const QsaSelEnv &qsa_sel_env() {
             else if (!strcmp(sel, "force")) env.mode = QSA_SEL_FORCE;
             else if (!strcmp(sel, "bsearch")) env.mode = QSA_SEL_BSEARCH;
         }
-        auto geti = [](const char *name, int d) {
-            const char *e = getenv(name);
-            return (e && atoi(e) > 0) ? atoi(e) : d;
-        };
-        env.mb_min_groups = geti("TENYAK_QSA_MB_MIN_GROUPS", 8192);
-        env.mb_slice = geti("TENYAK_QSA_MB_SLICE", 4096);
-        env.tm_min_groups = geti("TENYAK_QSA_TM_MIN_GROUPS", 8192);
         int mib = 512;
         if (ty_ns_get("TENYAK_CHECK", "qsa-score-ws-mib", b, sizeof b)) {
             int v = atoi(b);
@@ -100,7 +93,7 @@ QsaIdxLayout qsa_idx_layout(int T, int S, int max_groups) {
     const size_t mg = max_groups > 0 ? (size_t)max_groups : 1;
     L.ntile_max = (int)((mg + QSA_TM_TILE - 1) / QSA_TM_TILE);
     const bool new_paths = env.mode == QSA_SEL_AUTO || env.mode == QSA_SEL_FORCE;
-    L.tm_reserved = new_paths && T >= 64 && (env.mode == QSA_SEL_FORCE || (int)mg >= env.tm_min_groups);
+    L.tm_reserved = new_paths && T >= 64 && (env.mode == QSA_SEL_FORCE || (int)mg >= QSA_TM_MIN_GROUPS);
     // rows per score batch.  Below 64 rows (decode, verify) there is nothing to
     // batch; above, the score buffer is capped (and a multiple of the 64-row
     // mma block, so a batch is whole blocks).
@@ -483,7 +476,7 @@ cudaError_t qsa_mb_select_launch(const int *slot, const int *pos, const float *s
     (void)slot;
     if (T < 1 || T > QSA_MB_MAX_T || sh.npow2_pairs > QSA_MAX_NPOW2) return cudaErrorInvalidValue;
     const QsaSelEnv &env = qsa_sel_env();
-    int nb = (sh.max_groups + env.mb_slice - 1) / env.mb_slice;
+    int nb = (sh.max_groups + QSA_MB_SLICE - 1) / QSA_MB_SLICE;
     if (nb > QSA_MB_MAX_NB) nb = QSA_MB_MAX_NB;
     const int cap = 256 / T; // 256 blocks per pass already fill the 48 SMs several times
     if (nb > cap) nb = cap;
