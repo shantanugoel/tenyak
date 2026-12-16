@@ -25,8 +25,8 @@ slots, with the prefix cache on. Every row was measured under
 | max context per slot, 4 slots, fp8 KV | 1M | 576k | 896k |
 | memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 9.7 / 22.8 GiB | 11.1 / 9.86 GiB | 12.9 / 12.9 GiB |
 | cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
-| 1-stream decode, best drafter | **72.2 tok/s** | 51.5 tok/s | 42.0 tok/s |
-| 4-stream decode, total | 110.8 tok/s | 84.9 tok/s | **132.9 tok/s** |
+| 1-stream decode, best drafter | **73.7 tok/s** | 52.4 tok/s | 42.0 tok/s |
+| 4-stream decode, total | 111.5 tok/s | 85.5 tok/s | **132.9 tok/s** |
 | prefill, 8k / 64k | 5,519 / 5,227 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 64k history | **0.21 s** (cold: 13.3 s) | 0.30 s (cold: 13.4 s) | 0.47 s (cold: 29.6 s) |
 
@@ -77,7 +77,7 @@ how each number was taken.
 - **Solo, fastest:** Qwen4 FP8 with the DFlash2 drafter and
   `TENYAK_DFLASH_FP8=1`, for about 67 tok/s on prose and 91 on code. Both
   numbers predate the coded weights (#60) and were not re-measured, so they do
-  not compare with the 72.2 tok/s in the table above.
+  not compare with the table above.
 - **Many users:** Qwen4 FP8 with `--slots 32 --max-len 131072 --kv-cache-gb 8
   --prefix-checkpoints 1`, for about 134 tok/s in total. Snapshots are charged
   separately from the KV budget as slots × checkpoints × the aligned snapshot size

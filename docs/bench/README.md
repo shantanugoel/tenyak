@@ -14,19 +14,24 @@
 | memory headroom at that max (MemAvailable, minimum during the run), bf16 / fp8 KV | 9.7 / 22.8 GiB | 11.1 / 9.86 GiB | 12.9 / 12.9 GiB |
 | resident weights | 37.0 GiB | 67.7 GiB | 18.8 GiB |
 | cold boot, every weight on the device | 5.2 s | 8.1 s | 2.9 s |
-| 1-stream decode, best drafter | 72.2 tok/s (DFlash2) | 51.5 tok/s (DFlash2) | 42.0 tok/s (DSpark) |
-| 4-stream decode, best drafter | 110.8 tok/s | 84.9 tok/s | 132.9 tok/s |
+| 1-stream decode, best drafter | 73.7 tok/s (DFlash2) | 52.4 tok/s (DFlash2) | 42.0 tok/s (DSpark) |
+| 4-stream decode, best drafter | 111.5 tok/s | 85.5 tok/s | 132.9 tok/s |
 | plain decode at 8k / 64k / 128k | 42.7 / 41.4 / 41.1 | 35.4 / 35.3 / 34.4 | 32.6 / 25.3 / 18.3 |
 | prefill at 8k / 64k | 5,519 / 5,227 tok/s | 5,427 / 5,299 tok/s | 3,494 / 2,790 tok/s |
 | next-turn TTFT, cached, about 8k / 32k / 64k | 0.21 / 0.23 / 0.21 s | 0.30 / 0.34 / 0.30 s | 0.30 / 0.35 / 0.47 s |
 | same turn, cold | 1.7 / 6.5 / 13.3 s | 1.6 / 6.6 / 13.4 s | 3.6 / 14.0 / 29.6 s |
 | agents' p99 inter-token latency while a 64k prompt is prefilled beside them / that prompt's TTFT | 389 ms / 27.2 s | 516 ms / 36.6 s | 614 ms / 36.4 s |
 
-Updated 2026-12-12 from the full gate run that re-recorded `bench/baseline.json`
-(`20261212-221803`, `96bff14`) and the #66 re-measure (`ctxbench --chunk 16384`, FP8 and BF16 8k/128k).
-FP8 64k prefill and decode are the gate's own metrics (`fp8_prefill_64k_tps`, `fp8_decode_64k_ms`,
-same `ctxbench --chunk 16384` method, #91), recorded by `tools/gate perf --merge-baseline` run
-`20261213-183939` on `ca7f4a9`.
+Updated 2026-12-16: the 22 Qwen decode and multibench metrics in `bench/baseline.json` are the
+per-metric median of four gate runs on the same engine: `31a4044` (with its two `ab-new` ctxbench
+replicates, run `20261216-024511`), `607fb83`, `20261216-073710` and `20261216-075126`; each metric is
+stamped `commit` `fb0304b` (`M`), and the README headline's Qwen decode cells quote them.
+The other rows are from the 2026-12-12 full gate run (`20261212-221803`, `96bff14`) and the #66
+re-measure (`ctxbench --chunk 16384`, FP8 and BF16 8k/128k).
+FP8 64k prefill is the gate's own `fp8_prefill_64k_tps` (same `ctxbench --chunk 16384` method, #91),
+recorded by `tools/gate perf --merge-baseline` run `20261213-183939` on `ca7f4a9`; the `41.4` 64k
+plain-decode cell is that run's figure too. `fp8_decode_64k_ms` is one of the #186 metrics above,
+stamped `commit` `fb0304b` (`M`).
 Not re-measured since #60/#66: Inkling 128k decode, Inkling's short-prompt 1- and 4-stream rows,
 and the TTFT rows.
 The mixed-load row is #105's: `mixed_itl_p99_ms` and `mixed_ttft_long_ms` as
