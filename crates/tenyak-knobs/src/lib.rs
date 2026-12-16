@@ -33,14 +33,10 @@ pub use table::KNOBS;
 /// How a knob's text is read: the display type in the generated reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// Only whether the variable is set matters.
-    Presence,
     /// A flag compared against one spelling (`== "1"`, `!= "0"`).
     Switch,
     Integer,
     Float,
-    /// A bit mask read as a C integer.
-    Mask,
     /// A closed set of spellings.
     Enum,
     /// `A,B`.
@@ -56,11 +52,9 @@ pub enum Kind {
 impl Kind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Kind::Presence => "presence",
             Kind::Switch => "switch",
             Kind::Integer => "integer",
             Kind::Float => "float",
-            Kind::Mask => "mask",
             Kind::Enum => "enum",
             Kind::Pair => "pair",
             Kind::List => "list",
@@ -247,7 +241,6 @@ pub enum Gate {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rule {
     /// Only presence is read: any value, empty included, is an override.
-    Presence,
     /// Unset is the default; any value at all is an override.
     Any,
     /// Unset or empty is the default (the reader filters the empty string out).
@@ -336,15 +329,11 @@ pub fn expired(version: (u16, u16, u16)) -> Vec<&'static Knob> {
 /// `Ok(())` when no row has expired at `version`, else the diagnostic the gate
 /// and the tests print: how many rows are due, the first one and its owner.
 pub fn validate_expiry(version: (u16, u16, u16)) -> Result<(), String> {
-    validate_expiry_of(&KNOBS.iter().collect::<Vec<_>>(), KEYS, version)
+    validate_expiry_of(&KNOBS.iter().collect::<Vec<_>>(), version)
 }
 
-/// [`validate_expiry`] over any table and key list (the tests build synthetic
-/// ones).  The namespace aliases go with their rows: a key that still carries
-/// one at [`keys::ALIAS_EXPIRY`] fails even when no registry row is due, so the
-/// two `TENYAK_CODED` value aliases (which have no row of their own) cannot
-/// outlive the 29 that have one.
-pub fn validate_expiry_of(rows: &[&'static Knob], keys: &'static [Key], version: (u16, u16, u16)) -> Result<(), String> {
+/// [`validate_expiry`] over any table (the tests build synthetic ones).
+pub fn validate_expiry_of(rows: &[&'static Knob], version: (u16, u16, u16)) -> Result<(), String> {
     let due: Vec<&'static Knob> = rows.iter().copied().filter(|k| k.expires.is_expired(version)).collect();
     if let Some(first) = due.first() {
         return Err(format!(
@@ -356,25 +345,6 @@ pub fn validate_expiry_of(rows: &[&'static Knob], keys: &'static [Key], version:
             first.name,
             first.owner.as_str(),
         ));
-    }
-    if keys::ALIAS_EXPIRY.is_expired(version) {
-        let aliased = keys.iter().filter(|k| k.alias.is_some()).count();
-        if let Some(first) = keys.iter().find(|k| k.alias.is_some()) {
-            let alias = first.alias.expect("filtered on alias");
-            // only a value alias names a literal; every other alias fires on "set at all"
-            let from = match (alias.env == keys::VALUE_ALIAS_ENV, alias.read) {
-                (true, keys::Legacy::Eq(literal)) => format!("{}={literal}", alias.env),
-                _ => alias.env.to_string(),
-            };
-            return Err(format!(
-                "{aliased} namespace key(s) still carry a deprecated alias at {} (first: {}={} <- {from}, owner {}); \
-                 remove the alias rows and the legacy branches",
-                keys::ALIAS_EXPIRY.text(),
-                first.ns.env(),
-                first.key,
-                first.owner.as_str(),
-            ));
-        }
     }
     Ok(())
 }
@@ -391,8 +361,8 @@ pub fn validate() -> Result<(), Vec<String>> {
     }
 }
 
-/// Self-check of the namespace key table: order, spelling, docs, aliases and
-/// the conflict table.
+/// Self-check of the namespace key table: order, spelling, docs and the
+/// conflict table.
 pub fn validate_keys() -> Result<(), Vec<String>> {
     let mut bad = Vec::new();
     let mut prev: Option<(Ns, &str)> = None;
@@ -414,11 +384,6 @@ pub fn validate_keys() -> Result<(), Vec<String>> {
         }
         if k.tracking.is_empty() {
             bad.push(format!("{at}: a key must name the issue that decides it"));
-        }
-        if let Some(alias) = k.alias {
-            if find(alias.env).is_none() {
-                bad.push(format!("{at}: alias {} is not a registered row", alias.env));
-            }
         }
         if let keys::Value::Enum { values, .. } = k.value {
             if values.is_empty() {
@@ -529,30 +494,6 @@ pub fn validate_rows(rows: &[Knob]) -> Result<(), Vec<String>> {
             }
         }
     }
-    // #108: a deprecated alias row expires with the namespace aliases, names
-    // the issue that decides it, and is never secret.  `TENYAK_CODED` stays
-    // STABLE: its two value aliases are guarded by `validate_expiry` instead.
-    for k in keys::KEYS {
-        let Some(alias) = k.alias else { continue };
-        if alias.env == keys::VALUE_ALIAS_ENV {
-            continue;
-        }
-        if let Some(row) = rows.iter().find(|r| r.name == alias.env) {
-            if row.expires != keys::ALIAS_EXPIRY {
-                bad.push(format!(
-                    "{}: a deprecated alias row must expire at {}",
-                    row.name,
-                    keys::ALIAS_EXPIRY.text()
-                ));
-            }
-            if row.tracking.is_empty() {
-                bad.push(format!("{}: a deprecated alias row must name the issue that decides it", row.name));
-            }
-            if row.secret {
-                bad.push(format!("{}: a deprecated alias row must not be secret", row.name));
-            }
-        }
-    }
     let own = rows.iter().filter(|k| k.gate == Gate::OwnKernels).count();
     if own != 1 {
         bad.push(format!("exactly one row may be the gate's own kernel directory, found {own}"));
@@ -597,10 +538,6 @@ pub enum Warning {
     UnknownSecret,
     /// A registered compile-time or historical name, set in the environment.
     NoRuntimeEffect(&'static Knob),
-    /// A deprecated spelling of a namespace key (#108): the variable (and, for
-    /// a value alias, the table's literal), the key it spells, and never the
-    /// value the caller wrote.
-    Deprecated { old: &'static str, key: &'static Key, literal: Option<&'static str> },
 }
 
 /// What one process environment says about the registry.
@@ -613,7 +550,7 @@ pub struct Observation {
     pub secrets: usize,
     /// Sorted by name.
     pub warnings: Vec<Warning>,
-    /// The two namespaces and their deprecated spellings (#108).
+    /// The two namespaces (#108).
     pub ns: ns::Resolved,
 }
 
@@ -651,18 +588,6 @@ impl Observation {
                         Source::Env => "not a runtime variable",
                     }
                 ),
-                Warning::Deprecated { old, key, literal } => {
-                    let from = match literal {
-                        Some(l) => format!("{old}={l}"),
-                        None => old.to_string(),
-                    };
-                    format!(
-                        "[knobs] warning: {from} is deprecated and goes in {}: use {}={}",
-                        keys::ALIAS_EXPIRY.text(),
-                        key.ns.env(),
-                        key.form()
-                    )
-                }
             })
             .collect()
     }
@@ -722,7 +647,7 @@ fn is_default(knob: &Knob, raw: &[u8]) -> bool {
     // default: it is listed, whatever the reader would do with it.
     let Ok(text) = std::str::from_utf8(raw) else { return false };
     match knob.rule {
-        Rule::Presence | Rule::Any => false,
+        Rule::Any => false,
         Rule::Path => text.is_empty(),
         Rule::Eq(lits) => !lits.contains(&text),
         Rule::EqCi(lits) => !lits.iter().any(|l| l.eq_ignore_ascii_case(text)),
@@ -792,13 +717,6 @@ pub fn classify_with(knobs: &[&'static Knob], pairs: &[(OsString, OsString)]) ->
     for (name, secret) in unknown {
         obs.warnings.push(if secret { Warning::UnknownSecret } else { Warning::Unknown(escape(&name)) });
     }
-    let deprecated: Vec<Warning> = obs
-        .ns
-        .deprecated()
-        .iter()
-        .map(|(old, key, literal)| Warning::Deprecated { old, key, literal: *literal })
-        .collect();
-    obs.warnings.extend(deprecated);
     obs
 }
 

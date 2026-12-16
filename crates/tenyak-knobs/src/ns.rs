@@ -3,9 +3,9 @@
 //! * [`parse`] applies the grammar to one namespace's text: comma-separated
 //!   entries, each `key` or `key=value` (the value is everything after the
 //!   first `=`), nothing trimmed, every value checked against its [`Value`].
-//! * [`resolve`] reads both namespaces and every deprecated spelling out of a
-//!   list of environment pairs, fires the aliases, and runs the conflict table
-//!   on the combined state.  It is pure: no environment, no I/O.
+//! * [`resolve`] reads both namespaces out of a list of environment pairs and
+//!   runs the conflict table on the combined state.  It is pure: no
+//!   environment, no I/O.
 //! * [`flag`], [`value`] and [`list`] read the process snapshot (`scan()` has
 //!   already refused an invalid namespace, so they never see one).
 //!
@@ -16,7 +16,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
-use crate::keys::{self, Key, Legacy, Ns, Value, CONFLICTS, KEYS, VALUE_ALIAS_ENV};
+use crate::keys::{self, Key, Ns, Value, CONFLICTS, KEYS};
 
 /// One parsed entry: a registered key and its value (`None` when bare).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,21 +25,11 @@ pub struct Entry {
     pub value: Option<String>,
 }
 
-/// Where a resolved key came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin {
-    /// An entry of its own namespace.
-    Ns,
-    /// A deprecated spelling (`TENYAK_TRACE`, `TENYAK_CODED=force`, ...).
-    Alias(&'static str),
-}
-
 /// What one environment says about the two namespaces.
 #[derive(Clone, Debug, Default)]
 pub struct Resolved {
-    entries: Vec<(&'static Key, Option<String>, Origin)>,
+    entries: Vec<Entry>,
     errors: Vec<String>,
-    deprecated: Vec<(&'static str, &'static Key, Option<&'static str>)>,
     bad_vars: Vec<Ns>,
 }
 
@@ -50,52 +40,37 @@ impl Resolved {
         &self.errors
     }
 
-    /// `(deprecated variable, the key it spells, the literal of a value alias)`
-    /// for every alias that fired, in table order.
-    pub fn deprecated(&self) -> &[(&'static str, &'static Key, Option<&'static str>)] {
-        &self.deprecated
-    }
-
     /// The namespaces whose variable is invalid: dropped from the banner, from
     /// provenance and from every accessor.
     pub fn bad_vars(&self) -> &[Ns] {
         &self.bad_vars
     }
 
-    /// Every resolved key with its value (`None` when bare) and its origin.
-    pub fn entries(&self) -> &[(&'static Key, Option<String>, Origin)] {
+    /// Every resolved entry.
+    pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
     /// The resolved entry of `(ns, key)`.  Panics when the key is not
     /// registered: that is a programming error, never a caller's.
-    pub fn entry(&self, ns: Ns, key: &str) -> Option<(&'static Key, Option<&str>, Origin)> {
+    pub fn entry(&self, ns: Ns, key: &str) -> Option<&Entry> {
         let k = registered(ns, key);
-        self.entries
-            .iter()
-            .find(|(cand, _, _)| std::ptr::eq(*cand, k))
-            .map(|(k, v, o)| (*k, v.as_deref(), *o))
+        self.entries.iter().find(|e| std::ptr::eq(e.key, k))
     }
 
     /// The key is set and carries no value.
     pub fn flag(&self, ns: Ns, key: &str) -> bool {
-        matches!(self.entry(ns, key), Some((_, None, _)))
+        matches!(self.entry(ns, key), Some(Entry { value: None, .. }))
     }
 
     /// The key's value, `""` when the entry is bare, `None` when it is not set.
     pub fn value(&self, ns: Ns, key: &str) -> Option<&str> {
-        self.entry(ns, key).map(|(_, v, _)| v.unwrap_or(""))
+        self.entry(ns, key).map(|e| e.value.as_deref().unwrap_or(""))
     }
 
-    /// The key's list, split the way its origin spells it: `+` for an entry of
-    /// its own namespace, `,` plus a trim for the deprecated `TENYAK_CAP_ONLY`.
+    /// The key's list, split at `+`.
     pub fn list(&self, ns: Ns, key: &str) -> Option<Vec<String>> {
-        let (_, v, origin) = self.entry(ns, key)?;
-        let text = v.unwrap_or("");
-        Some(match origin {
-            Origin::Ns => text.split('+').map(str::to_string).collect(),
-            Origin::Alias(_) => text.split(',').map(|s| s.trim().to_string()).collect(),
-        })
+        Some(self.value(ns, key)?.split('+').map(str::to_string).collect())
     }
 }
 
@@ -141,33 +116,6 @@ fn is_mask(text: &[u8]) -> bool {
                 && !(text.len() > 1 && text[0] == b'0')
                 && std::str::from_utf8(text).ok().and_then(|d| d.parse::<u64>().ok()).is_some_and(|v| v <= MAX)
         }
-    }
-}
-
-/// C's `atoi(e) > 0`: leading whitespace, an optional sign, then digits.
-fn atoi_pos(raw: &[u8]) -> bool {
-    let mut i = 0;
-    while i < raw.len() && raw[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let mut negative = false;
-    if i < raw.len() && (raw[i] == b'+' || raw[i] == b'-') {
-        negative = raw[i] == b'-';
-        i += 1;
-    }
-    let start = i;
-    let mut n: i64 = 0;
-    while i < raw.len() && raw[i].is_ascii_digit() {
-        n = n.saturating_mul(10).saturating_add((raw[i] - b'0') as i64);
-        i += 1;
-    }
-    if i == start {
-        return false; // no digits: atoi reads 0
-    }
-    if negative {
-        -n > 0
-    } else {
-        n > 0
     }
 }
 
@@ -301,30 +249,22 @@ pub fn lookup_raw(text: &[u8], key: &str) -> Option<String> {
     None
 }
 
-/// Resolve both namespaces and every deprecated spelling out of `pairs`.
+/// Resolve both namespaces out of `pairs`.
 ///
-/// `pairs` may repeat a name: the last one wins, as the classifier does.  The
-/// conflicts run on the combined state (namespace entries plus fired aliases),
-/// and a namespace that takes part in one is dropped whole.
+/// `pairs` may repeat a name: the last one wins, as the classifier does.  A
+/// namespace that takes part in a conflict is dropped whole.
 pub fn resolve(pairs: &[(OsString, OsString)]) -> Resolved {
-    let mut deduped: Vec<(OsString, OsString)> = Vec::new();
-    for (name, value) in pairs {
-        match deduped.iter_mut().find(|(n, _)| n == name) {
-            Some(slot) => slot.1 = value.clone(),
-            None => deduped.push((name.clone(), value.clone())),
-        }
-    }
     let get = |name: &str| -> Option<&[u8]> {
-        deduped.iter().find(|(n, _)| n.as_os_str() == name).map(|(_, v)| v.as_bytes())
+        pairs.iter().rev().find(|(n, _)| n.as_os_str() == name).map(|(_, v)| v.as_bytes())
     };
 
     let mut out = Resolved::default();
-    let mut from_ns: Vec<(&'static Key, Option<String>)> = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
     for ns in Ns::ALL {
         // unset or empty means no entries
         let Some(raw) = get(ns.env()).filter(|raw| !raw.is_empty()) else { continue };
         match parse(ns, raw) {
-            Ok(list) => from_ns.extend(list.into_iter().map(|e| (e.key, e.value))),
+            Ok(list) => entries.extend(list),
             Err(errors) => {
                 out.errors.extend(errors);
                 out.bad_vars.push(ns);
@@ -332,60 +272,8 @@ pub fn resolve(pairs: &[(OsString, OsString)]) -> Resolved {
         }
     }
 
-    // fire the aliases: the 29 deprecated variables on "set at all", the two
-    // TENYAK_CODED value aliases on their literal only
-    let mut fired: Vec<(&'static Key, &'static str, Option<&'static str>)> = Vec::new();
-    for key in KEYS {
-        let Some(alias) = key.alias else { continue };
-        let Some(raw) = get(alias.env) else { continue };
-        if alias.env == VALUE_ALIAS_ENV {
-            let Legacy::Eq(literal) = alias.read else { continue };
-            if raw == literal.as_bytes() {
-                fired.push((key, alias.env, Some(literal)));
-            }
-        } else {
-            fired.push((key, alias.env, None));
-        }
-    }
-
-    // what each fired alias resolves to (its legacy read rule, verbatim)
-    let mut from_alias: Vec<(&'static Key, Option<String>, Origin)> = Vec::new();
-    for (key, env, _) in &fired {
-        let Some(alias) = key.alias else { continue };
-        let raw = get(env).unwrap_or_default();
-        let value: Option<Option<String>> = match alias.read {
-            Legacy::Presence => Some(None),
-            Legacy::Eq(literal) => (raw == literal.as_bytes()).then_some(None),
-            Legacy::AtoiPos => atoi_pos(raw).then_some(None),
-            Legacy::Raw => Some(Some(String::from_utf8_lossy(raw).into_owned())),
-            // an empty target is the bare key
-            Legacy::Map(table) => table
-                .iter()
-                .find(|(from, _)| from.as_bytes() == raw)
-                .map(|(_, to)| if to.is_empty() { None } else { Some((*to).to_string()) }),
-        };
-        if let Some(value) = value {
-            from_alias.push((key, value, Origin::Alias(env)));
-        }
-    }
-
-    let mut combined: Vec<(&'static Key, Option<String>, Origin)> =
-        from_ns.iter().map(|(k, v)| (*k, v.clone(), Origin::Ns)).chain(from_alias.iter().cloned()).collect();
-    let present = |name: &str| combined.iter().any(|(k, _, _)| k.key == name);
-    let in_ns = |key: &'static Key| from_ns.iter().any(|(k, _)| std::ptr::eq(*k, key));
-
-    // a deprecated variable set together with its key
-    for (key, env, _) in &fired {
-        if in_ns(key) {
-            out.errors.push(format!(
-                "{}: {} is also set through its deprecated name {env}",
-                key.ns.env(),
-                key.key
-            ));
-            out.bad_vars.push(key.ns);
-        }
-    }
-    // the conflict table, on the combined state
+    let present = |name: &str| entries.iter().any(|e| e.key.key == name);
+    // the conflict table, across both namespaces
     for (a, b) in CONFLICTS {
         if present(a) && present(b) {
             let ns = KEYS.iter().find(|k| k.key == *a).map(|k| k.ns).unwrap_or(Ns::Debug);
@@ -398,7 +286,7 @@ pub fn resolve(pairs: &[(OsString, OsString)]) -> Resolved {
         }
     }
     // either coded key with TENYAK_CODED switched off
-    let coded_off = get(VALUE_ALIAS_ENV).is_some_and(|raw| matches!(raw, b"0" | b"off" | b"false"));
+    let coded_off = get("TENYAK_CODED").is_some_and(|raw| matches!(raw, b"0" | b"off" | b"false"));
     if coded_off && (present("coded-force") || present("coded-zero-trailer")) {
         out.errors.push("TENYAK_CHECK: coded-force / coded-zero-trailer need TENYAK_CODED not to be off".to_string());
         out.bad_vars.push(Ns::Check);
@@ -406,9 +294,8 @@ pub fn resolve(pairs: &[(OsString, OsString)]) -> Resolved {
 
     out.bad_vars.sort();
     out.bad_vars.dedup();
-    combined.retain(|(k, _, _)| !out.bad_vars.contains(&k.ns));
-    out.entries = combined;
-    out.deprecated = fired.iter().map(|(k, env, lit)| (*env, *k, *lit)).collect();
+    entries.retain(|e| !out.bad_vars.contains(&e.key.ns));
+    out.entries = entries;
     out
 }
 
@@ -464,7 +351,7 @@ pub fn value(ns: Ns, key: &str) -> Option<&'static str> {
     snapshot().value(ns, key)
 }
 
-/// The key's list, split the way its origin spells it.
+/// The key's `+`-separated list.
 pub fn list(ns: Ns, key: &str) -> Option<Vec<String>> {
     snapshot().list(ns, key)
 }

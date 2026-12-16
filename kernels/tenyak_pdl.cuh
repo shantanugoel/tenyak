@@ -45,10 +45,7 @@ static inline bool pdl_on() {
         char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
         if (ty_ns_get("TENYAK_DEBUG", "nopdl", nullptr, 0)) v = 0;
         else if (ty_ns_get("TENYAK_DEBUG", "pdl", b, sizeof b)) v = (int)strtol(b, nullptr, 0);
-        else {
-            const char *e = getenv("TENYAK_PDL");  // deprecated alias, goes in 0.11.0 (#108)
-            v = e ? (int)strtol(e, nullptr, 0) : 1;
-        }
+        else v = 1;
     }
     return v == 1 || (v & PDL_GROUP) != 0;
 }

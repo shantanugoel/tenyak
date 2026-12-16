@@ -1,14 +1,12 @@
 //! The key table of the two namespaces (#108): every entry `TENYAK_DEBUG` and
-//! `TENYAK_CHECK` accept, its value form, its deprecated spelling and its
-//! owner.  `ns.rs` parses and resolves against it, `render.rs` prints it into
-//! `docs/CONFIG.md`, and `table.rs` keeps one registry row per deprecated name
-//! until [`ALIAS_EXPIRY`].
+//! `TENYAK_CHECK` accept, its value form and its owner.  `ns.rs` parses and
+//! resolves against it, and `render.rs` prints it into `docs/CONFIG.md`.
 //!
 //! Sorted by `(ns, key)`; `validate_keys` checks that, and everything else a
 //! row must satisfy.  A key is never secret: a namespace entry is ordinary
 //! configuration, and an *invalid* one is never printed (`ns.rs`).
 
-use crate::{Expiry, Owner};
+use crate::Owner;
 
 /// Which namespace a key belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,34 +54,6 @@ pub enum Value {
     Enum { values: &'static [&'static str], bare_ok: bool },
 }
 
-/// How the deprecated spelling of a key is read, exactly as the old reader did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Legacy {
-    /// Set at all (`var_os`) -> on.
-    Presence,
-    /// Exactly this text -> on; anything else is off.
-    Eq(&'static str),
-    /// C's `atoi(e) > 0`: skip leading whitespace, an optional sign and the
-    /// leading digits; on iff that number is positive.
-    AtoiPos,
-    /// The text, as the old reader parsed it.
-    Raw,
-    /// Legacy text -> the key's value; anything else is unset.
-    Map(&'static [(&'static str, &'static str)]),
-}
-
-/// The deprecated spelling of a key, and how it reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Alias {
-    pub env: &'static str,
-    pub read: Legacy,
-}
-
-/// The stable variable whose `force` / `zero-trailer` values are deprecated
-/// spellings of two keys: its aliases fire on their literal only, and the row
-/// has no expiry of its own (see `validate_expiry`).
-pub const VALUE_ALIAS_ENV: &str = "TENYAK_CODED";
-
 /// One key of one namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
@@ -94,8 +64,6 @@ pub struct Key {
     pub doc: &'static str,
     pub owner: Owner,
     pub affects_numerics: bool,
-    /// The deprecated spelling, until [`ALIAS_EXPIRY`].
-    pub alias: Option<Alias>,
     /// The issue that decides this key's disposition.
     pub tracking: &'static str,
 }
@@ -156,10 +124,6 @@ impl Key {
     }
 }
 
-/// The release in which every deprecated spelling must be gone: the 29
-/// registry rows and the two `TENYAK_CODED` value aliases alike.
-pub const ALIAS_EXPIRY: Expiry = Expiry::Release(0, 11, 0);
-
 /// Pairs of keys that cannot both be set: no silent precedence anywhere.
 pub static CONFLICTS: &[(&str, &str)] = &[("nopdl", "pdl"), ("coded-force", "coded-zero-trailer")];
 
@@ -168,8 +132,8 @@ pub fn find(ns: Ns, name: &str) -> Option<&'static Key> {
     KEYS.iter().find(|k| k.ns == ns && k.key == name)
 }
 
-const fn flag(ns: Ns, key: &'static str, doc: &'static str, owner: Owner, alias: Option<Alias>) -> Key {
-    Key { ns, key, value: Value::Flag, doc, owner, affects_numerics: false, alias, tracking: "#108" }
+const fn flag(ns: Ns, key: &'static str, doc: &'static str, owner: Owner) -> Key {
+    Key { ns, key, value: Value::Flag, doc, owner, affects_numerics: false, tracking: "#108" }
 }
 
 const fn int(
@@ -180,22 +144,15 @@ const fn int(
     doc: &'static str,
     owner: Owner,
     numerics: bool,
-    alias: Option<Alias>,
 ) -> Key {
-    Key { ns, key, value: Value::Int { min, max }, doc, owner, affects_numerics: numerics, alias, tracking: "#108" }
+    Key { ns, key, value: Value::Int { min, max }, doc, owner, affects_numerics: numerics, tracking: "#108" }
 }
 
-const fn path(ns: Ns, key: &'static str, doc: &'static str, owner: Owner, numerics: bool, alias: Option<Alias>) -> Key {
-    Key { ns, key, value: Value::Path, doc, owner, affects_numerics: numerics, alias, tracking: "#108" }
+const fn path(ns: Ns, key: &'static str, doc: &'static str, owner: Owner, numerics: bool) -> Key {
+    Key { ns, key, value: Value::Path, doc, owner, affects_numerics: numerics, tracking: "#108" }
 }
 
 const I32: i64 = i32::MAX as i64;
-
-macro_rules! alias {
-    ($env:expr, $read:expr) => {
-        Some(Alias { env: $env, read: $read })
-    };
-}
 
 /// Every key, sorted by `(ns, key)`.
 pub static KEYS: &[Key] = &[
@@ -207,24 +164,23 @@ pub static KEYS: &[Key] = &[
         doc: "capture mode only: keep just the named captures (`a+b`, exact names), so a long sequence can dump a few tensors without syncing and downloading every stage",
         owner: Owner::EngineCore,
         affects_numerics: false,
-        alias: alias!("TENYAK_CAP_ONLY", Legacy::Raw),
         tracking: "#108",
     },
     path(Ns::Debug, "dump-dir",
         "`forwardcheck` and `visioncheck` write every capture as a raw little-endian file into this directory",
-        Owner::EngineCore, false, alias!("TENYAK_DUMP_DIR", Legacy::Raw)),
+        Owner::EngineCore, false),
     flag(Ns::Debug, "gpuprof",
         "sync at stage boundaries and report real GPU time (attribution only, never headline numbers)",
-        Owner::EngineCore, alias!("TENYAK_GPUPROF", Legacy::Presence)),
+        Owner::EngineCore),
     flag(Ns::Debug, "grammar-trace",
         "log each constrained request's mask counts and times",
-        Owner::Serve, alias!("TENYAK_GRAMMAR_TRACE", Legacy::Eq("1"))),
+        Owner::Serve),
     flag(Ns::Debug, "inv-trace",
         "`schedcheck` prints the scheduler's shape after every step",
-        Owner::EngineScheduler, alias!("TENYAK_INV_TRACE", Legacy::Presence)),
+        Owner::EngineScheduler),
     flag(Ns::Debug, "load-trace",
         "print the time of each engine-load stage (`[load]` lines; `tools/gate` reads them to tell a mapped weight holder from a cold load)",
-        Owner::EngineCore, alias!("TENYAK_LOAD_TRACE", Legacy::Eq("1"))),
+        Owner::EngineCore),
     Key {
         ns: Ns::Debug,
         key: "mem-ledger",
@@ -232,18 +188,17 @@ pub static KEYS: &[Key] = &[
         doc: "runtime memory ledger: bracket allocations and marks with `cudaMemGetInfo` and print the component table at steady and shutdown",
         owner: Owner::EngineMem,
         affects_numerics: false,
-        alias: None,
         tracking: "#114",
     },
     flag(Ns::Debug, "mrope-trace",
         "log where image rows land",
-        Owner::EngineCore, alias!("TENYAK_MROPE_TRACE", Legacy::Presence)),
+        Owner::EngineCore),
     flag(Ns::Debug, "mtp-debug",
         "`mtpcheck` prints the MTP head's per-row draft diagnostics",
-        Owner::EngineQwen4, alias!("TENYAK_MTP_DEBUG", Legacy::Presence)),
+        Owner::EngineQwen4),
     flag(Ns::Debug, "nopdl",
         "launch every kernel normally, without programmatic dependent launch (the same as `pdl=0`)",
-        Owner::CudaShim, None),
+        Owner::CudaShim),
     Key {
         ns: Ns::Debug,
         key: "pdl",
@@ -251,27 +206,26 @@ pub static KEYS: &[Key] = &[
         doc: "programmatic dependent launch (for attribution). A bit mask: `0` = off, `1` = every kernel file, otherwise the OR of the per-file `PDL_GROUP` bits",
         owner: Owner::CudaShim,
         affects_numerics: false,
-        alias: alias!("TENYAK_PDL", Legacy::Raw),
         tracking: "#108",
     },
     flag(Ns::Debug, "profile",
         "host-side stage profile: it never syncs, so the host returns long before the GPU finishes",
-        Owner::EngineCore, alias!("TENYAK_PROFILE", Legacy::Presence)),
+        Owner::EngineCore),
     flag(Ns::Debug, "qsa-tc-stats",
         "print the tensor-core attention's tile-union statistics per call",
-        Owner::CudaQsa, alias!("TENYAK_QSA_TC_STATS", Legacy::Presence)),
+        Owner::CudaQsa),
     flag(Ns::Debug, "qsa-timing",
         "cudaEvent split of the indexer into pool, score and select; it synchronises, so at decode it needs `TENYAK_CHECK=graph-max-t=0`",
-        Owner::CudaQsa, alias!("TENYAK_QSA_TIMING", Legacy::AtoiPos)),
+        Owner::CudaQsa),
     flag(Ns::Debug, "slice-log",
         "log every sliced expert promotion",
-        Owner::ModelStore, alias!("TENYAK_SLICE_LOG", Legacy::Presence)),
+        Owner::ModelStore),
     flag(Ns::Debug, "spec-trace",
         "log every speculative step's plan and acceptance",
-        Owner::EngineScheduler, alias!("TENYAK_SPEC_TRACE", Legacy::Eq("1"))),
+        Owner::EngineScheduler),
     flag(Ns::Debug, "trace",
         "capture and download a tensor at every stage of the forward (the trace path syncs; `TENYAK_DEBUG=profile` does not)",
-        Owner::EngineCore, alias!("TENYAK_TRACE", Legacy::Presence)),
+        Owner::EngineCore),
     // ---- TENYAK_CHECK ----------------------------------------------------
     Key {
         ns: Ns::Check,
@@ -280,7 +234,6 @@ pub static KEYS: &[Key] = &[
         doc: "pack the coded weight copy synchronously right after the first forward and lift the shape and byte thresholds, so the tiny test models are coded (the escape and raw-block rule still applies; tests)",
         owner: Owner::EngineMem,
         affects_numerics: true,
-        alias: alias!(VALUE_ALIAS_ENV, Legacy::Eq("force")),
         tracking: "#108",
     },
     Key {
@@ -290,7 +243,6 @@ pub static KEYS: &[Key] = &[
         doc: "`coded-force` with the escape trailers zeroed (negative control: must diverge)",
         owner: Owner::EngineMem,
         affects_numerics: true,
-        alias: alias!(VALUE_ALIAS_ENV, Legacy::Eq("zero-trailer")),
         tracking: "#108",
     },
     Key {
@@ -300,7 +252,6 @@ pub static KEYS: &[Key] = &[
         doc: "largest row count replayed as a CUDA graph (default 64); `0` disables capture and replay and also lets the QSA self-checks and exact check run, which are skipped under graph capture (set `TENYAK_CHECK=graph-max-t=0` for a decode)",
         owner: Owner::EngineCore,
         affects_numerics: false,
-        alias: alias!("TENYAK_GRAPH_MAX_T", Legacy::Raw),
         tracking: "#107",
     },
     Key {
@@ -310,12 +261,11 @@ pub static KEYS: &[Key] = &[
         doc: "pooled KV growth guard override: treat MemAvailable as N KiB (as /proc/meminfo reports it); 0..=i32::MAX KiB",
         owner: Owner::EngineMem,
         affects_numerics: false,
-        alias: None,
         tracking: "#185",
     },
     int(Ns::Check, "max-layers", 0, I32,
         "run only N layers (forward then returns **empty logits**); `schedcheck` also takes its presence as a dry run",
-        Owner::EngineCore, true, alias!("TENYAK_MAX_LAYERS", Legacy::Raw)),
+        Owner::EngineCore, true),
     Key {
         ns: Ns::Check,
         key: "moe-zero",
@@ -323,7 +273,6 @@ pub static KEYS: &[Key] = &[
         doc: "roll the MoE's workspace descriptors without a prior shape (an invalid negative control: it leaves stale descriptors, so it is not a reference path)",
         owner: Owner::EngineCore,
         affects_numerics: true,
-        alias: alias!("TENYAK_MOE_ZERO", Legacy::Eq("force")),
         tracking: "#108",
     },
     Key {
@@ -333,12 +282,11 @@ pub static KEYS: &[Key] = &[
         doc: "Inkling-2-Mini runs its expert GEMMs for up to N rows per forward with the memory-bound decode kernels (`k_moed_*`) instead of the tensor-core GEMM (#66). `0` restores the tensor-core path. 16 = `SPEC_MAX_ROWS`, so plain decode and every speculative verify batch take the same kernels and speculation stays bit-identical to plain decoding. Values 1..15 are refused at start-up (a verify batch would run on a different kernel than plain decode); any forward of up to N rows takes them, a short prompt or the last chunk of a prefill included; values above 16 are for checks (`forwardcheck` at 32). The two paths differ in rounding (the decode kernels sum in f32 per row; the GEMM accumulates in its MMA order), not in format: the gate's `decode experts` rows bound the end-to-end difference",
         owner: Owner::EngineInkling2,
         affects_numerics: true,
-        alias: alias!("TENYAK_INKLING_MOED_MAX_T", Legacy::Raw),
         tracking: "#107",
     },
     int(Ns::Check, "mrope-pool", 1, I32,
         "start the image rotary pool at N rows (exercises growth)",
-        Owner::EngineCore, false, alias!("TENYAK_MROPE_POOL", Legacy::Raw)),
+        Owner::EngineCore, false),
     Key {
         ns: Ns::Check,
         key: "poison",
@@ -346,24 +294,23 @@ pub static KEYS: &[Key] = &[
         doc: "fill every fresh device allocation with this byte (debug: an uninitialised read then shows up as a fixed pattern, e.g. 255 -> NaN)",
         owner: Owner::CudaShim,
         affects_numerics: true,
-        alias: alias!("TENYAK_POISON", Legacy::Raw),
         tracking: "#108",
     },
     int(Ns::Check, "qsa-attn-selfcheck", 1, I32,
         "TC attention vs the FMA `k_qsa_attn`: for N calls, also run the FMA kernel on a copy of `q` (the call is in place) and report how far the tensor-core output is from it",
-        Owner::CudaQsa, false, alias!("TENYAK_QSA_ATTN_SELFCHECK", Legacy::Raw)),
+        Owner::CudaQsa, false),
     int(Ns::Check, "qsa-exactcheck", 1, I32,
         "the first N indexer calls (whose largest position is `>= qsa-exactcheck-min-pos`, default 0) also run the pre-batching scorer launch and the legacy `k_qsa_select`, and compare `out_idx` byte for byte with what the production path wrote, plus the production scores (and tile maxima) of the last row batch. One line per call: `path=legacy|multiblock|tilemax batches=B: out_idx IDENTICAL, last-batch scores BIT-IDENTICAL (binding rows, n_eq>need rows, v==0 rows, ...)`. It synchronises and allocates `T x max_groups x 4 + T x idx_width x 4` B (a score matrix for the legacy scorer and an index matrix: the production path reuses `qsa_ws`): at 512k use `--chunk 4096`. Skipped under graph capture (`TENYAK_CHECK=graph-max-t=0`)",
-        Owner::CudaQsa, false, alias!("TENYAK_QSA_EXACTCHECK", Legacy::Raw)),
+        Owner::CudaQsa, false),
     int(Ns::Check, "qsa-exactcheck-min-pos", 0, I32,
         "the smallest row position `qsa-exactcheck` checks",
-        Owner::CudaQsa, false, alias!("TENYAK_QSA_EXACTCHECK_MIN_POS", Legacy::Raw)),
+        Owner::CudaQsa, false),
     path(Ns::Check, "qsa-idx",
         "inject this indexer-selection file into the run (a check's A/B of the QSA index)",
-        Owner::EngineQwen4, true, alias!("TENYAK_QSA_IDX", Legacy::Raw)),
+        Owner::EngineQwen4, true),
     path(Ns::Check, "qsa-idx-dir",
         "inject the indexer-selection files of this directory into the run",
-        Owner::EngineQwen4, true, alias!("TENYAK_QSA_IDX_DIR", Legacy::Raw)),
+        Owner::EngineQwen4, true),
     Key {
         ns: Ns::Check,
         key: "qsa-score-ws-mib",
@@ -371,7 +318,6 @@ pub static KEYS: &[Key] = &[
         doc: "the indexer scores T rows in batches that fit this many MiB of score (and tile-max) buffer (default 512), a multiple of 64 rows; `qsa_ws` is sized with it",
         owner: Owner::CudaQsa,
         affects_numerics: true,
-        alias: alias!("TENYAK_QSA_SCORE_WS_MIB", Legacy::Raw),
         tracking: "#107",
     },
     Key {
@@ -381,15 +327,14 @@ pub static KEYS: &[Key] = &[
         doc: "`auto`: multi-block select for T <= 32 rows (decode, verify) from `TENYAK_QSA_MB_MIN_GROUPS` groups, tile-max select for T >= 64 rows (every setting row-batches T >= 64: see `qsa-score-ws-mib`) from `TENYAK_QSA_TM_MIN_GROUPS` groups, the one-block-per-row `k_qsa_select` otherwise; `legacy`: that kernel everywhere (the oracle); `force`: the new selects at any size (tests, the tiny model); `bsearch`: the 32-pass threshold search (lowest-index ties). Every setting except `bsearch` produces the same `out_idx` bit for bit",
         owner: Owner::CudaQsa,
         affects_numerics: true,
-        alias: alias!("TENYAK_QSA_SELECT", Legacy::Raw),
         tracking: "#107",
     },
     int(Ns::Check, "qsa-selfcheck", 1, I32,
         "indexer scores vs the legacy FMA scorer `k_qsa_score` (the tiled / mma scorers at T >= 32, the decode scorer at T < 32), and selections vs the **lowest-index** `bsearch` select (so rows with more ties at the threshold than slots to fill differ by design; differing rows get an fp64 exact top-k). Not a bit-exact oracle for the select: use `TENYAK_CHECK=qsa-exactcheck`. Skipped under graph capture, so set `TENYAK_CHECK=graph-max-t=0` for a decode",
-        Owner::CudaQsa, false, alias!("TENYAK_QSA_SELFCHECK", Legacy::Raw)),
+        Owner::CudaQsa, false),
     int(Ns::Check, "qsa-tc-selfcheck", 1, I32,
         "TC attention, compacted vs uncompacted: for N calls, rerun with the identity entry list (the unpacked kernel) and report how far the packed output is",
-        Owner::CudaQsa, false, alias!("TENYAK_QSA_TC_SELFCHECK", Legacy::Raw)),
+        Owner::CudaQsa, false),
     Key {
         ns: Ns::Check,
         key: "reset-poison",
@@ -397,13 +342,12 @@ pub static KEYS: &[Key] = &[
         doc: "a slot reset fills KV rows and pooled keys (bare) or every state buffer (`all`) with NaN; output must not change with the bare key",
         owner: Owner::EngineCore,
         affects_numerics: true,
-        alias: alias!("TENYAK_RESET_POISON", Legacy::Map(&[("1", ""), ("all", "all")])),
         tracking: "#108",
     },
     path(Ns::Check, "router-dir",
         "inject the router-weight files of this directory into the run (a check's A/B of the MoE router)",
-        Owner::EngineCore, true, alias!("TENYAK_ROUTER_DIR", Legacy::Raw)),
+        Owner::EngineCore, true),
     flag(Ns::Check, "tokcache-check",
         "encode every chat segment again and compare with the token cache; a difference logs `token cache MISMATCH` and uses the fresh ids",
-        Owner::Tokenizer, alias!("TENYAK_TOKCACHE_CHECK", Legacy::Eq("1"))),
+        Owner::Tokenizer),
 ];

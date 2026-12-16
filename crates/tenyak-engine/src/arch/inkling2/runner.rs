@@ -53,9 +53,8 @@ pub(crate) fn inkling2_kv_dtype_ok(kv_dtype: KvDtype) -> Result<(), String> {
 /// by `moed_max_t_check` (they would send a plain row and a verify row to different kernels).
 const MOED_DEFAULT_MAX_T: usize = crate::ROW_INVARIANT_MAX_T;
 
-/// The one resolved reader of `TENYAK_CHECK=moed-max-t` (legacy `TENYAK_INKLING_MOED_MAX_T`
-/// alias), shared by the runner and the GPU-free planner.  A malformed legacy value falls
-/// back to the default, as the old `var().parse().ok().unwrap_or(16)` did.
+/// The one resolved reader of `TENYAK_CHECK=moed-max-t`, shared by the runner and the
+/// GPU-free planner.
 pub(crate) fn moed_max_t() -> usize {
     static MAX_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX_T.get_or_init(|| {

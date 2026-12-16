@@ -144,7 +144,7 @@ BF16 (the routed experts are bf16: 2.01 GB, 8.6 ms of bytes):
 | **GPU span** | 27.35 | 28.72 |
 | host gap between steps | 0.71 | 0.73 |
 
-FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap PDL hides):
+FP8, `TENYAK_DEBUG=nopdl` (the true kernel durations; the idle gap is the launch gap PDL hides):
 
 | bucket | 8k | 128k |
 |---|---:|---:|
@@ -171,7 +171,7 @@ FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap P
   besides #71's 8k hyper-connection cell, is still `3b3d3a1`.
 - **`lm_head`** streams its coded 771 MB in 3.06 ms (252 GB/s): the head is as fast as the box reads.
 - **Routed MoE + shared expert** is 6.6–6.9 ms with PDL on for 1,259 MB (1.01 GB routed FP8 + 0.25 GB bf16
-  shared), 5.36 ms of bytes. The kernels themselves are near the floor: with `TENYAK_PDL=0` `k_moed_up` takes 96 µs
+  shared), 5.36 ms of bytes. The kernels themselves are near the floor: with `TENYAK_DEBUG=nopdl` `k_moed_up` takes 96 µs
   for 21.0 MB (219 GB/s) and `k_moed_down` 49 µs for 10.5 MB (215 GB/s), 6.08 ms for the bucket; PDL on adds the
   overlap of their weight loads with the previous kernel's tail back, not a slower kernel.
 - **Hyper-connections** are 2.5 ms of small kernels (`k_hcs_up_mix` 81 launches × 20 µs and `k_hcs_down` 80 × 21 µs
@@ -181,12 +181,12 @@ FP8, `TENYAK_PDL=0` (the true kernel durations; the idle gap is the launch gap P
   which is why #71 codes those weights (0.76× the bytes, 528 MB/token) rather than fusing launches. With the coded
   weights, at FP8 8k the bucket's **busy** time falls 1.13 ms (7.92 → 6.78) but its PDL-on **marginal** only 0.10 ms
   (2.52 → 2.42): PDL already overlapped most of it, so the saving shows up in the neighbouring `dense_gemm` / `moe`
-  marginals instead (span −1.06 ms); with `TENYAK_PDL=0` marginal == busy and the row goes 3.60 → 2.88. **Only the
+  marginals instead (span −1.06 ms); with `TENYAK_DEBUG=nopdl` marginal == busy and the row goes 3.60 → 2.88. **Only the
   hyper-connection cell at FP8 8k was re-traced** (both tables): every other cell, the span rows, the 128k and 512k
   columns and the BF16 table are the pre-#71 trace.
 - At 512k scoring is 1.69 ms against a 1.43 ms floor for the pooled keys (1.18×), still the only bucket that
   grows with context; at 1M it is 3.19 ms (4.14 ms before #130, `tools/prof/decbreak`). At `3b3d3a1` (before
-  #130), with `TENYAK_PDL=0` the select and scoring rows did not move (0.47 / 0.73 at 128k; the PDL-off and
+  #130), with `TENYAK_DEBUG=nopdl` the select and scoring rows did not move (0.47 / 0.73 at 128k; the PDL-off and
   BF16 tables above were not re-measured).
 
 **Speculative, one stream, by prompt** (BF16, `schedbench`, 256 tokens, ms/token):

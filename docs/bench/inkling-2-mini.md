@@ -303,7 +303,7 @@ inside one exclusive lease. Warm is `ctxbench --len 8` with the holder up.
 These are the gate's `inkling_cold_*` and `inkling_warm_first_s` metrics.
 After upgrading, restart `tenyak-hold`; a holder from an older build is ignored (cold load).
 
-Where the time went (issue #54, `TENYAK_LOAD_TRACE=1` prints the engine-load
+Where the time went (issue #54, `TENYAK_DEBUG=load-trace` prints the engine-load
 stages):
 
 - **The DSpark fold, 1.34 s.** The drafter folds the 200,058 × 2,304

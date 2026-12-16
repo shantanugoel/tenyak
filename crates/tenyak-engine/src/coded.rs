@@ -39,12 +39,11 @@ use crate::hc::HcCoded;
 use crate::memguard;
 use crate::weights::{HcWeights, Qwen4Weights};
 
-/// `TENYAK_CODED`: `0` off, `1` on (the default).  The two test modes are namespace keys now:
+/// `TENYAK_CODED`: `0` off, `1` on (the default).  The two test modes are namespace keys:
 /// `TENYAK_CHECK=coded-force` lifts the shape and byte thresholds, so it also codes every matrix the
 /// format can hold (the tiny oracle model's, whose shapes are below the perf thresholds and whose coded
 /// rows are bigger than raw), and `TENYAK_CHECK=coded-zero-trailer` is the packer-side negative control
-/// (`force` with every escape count zeroed: outputs must then differ).  The deprecated `TENYAK_CODED=force`
-/// / `=zero-trailer` spellings arrive through the namespace alias and go in 0.11.0.
+/// (`coded-force` with every escape count zeroed: outputs must then differ).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CodedMode {
     Off,
@@ -67,7 +66,7 @@ pub enum CodedPhase {
 }
 
 pub fn coded_mode() -> CodedMode {
-    // the namespace keys first; `TENYAK_CODED=force` / `=zero-trailer` reach them through the alias
+    // the namespace keys first
     if knobs::ns::flag(Ns::Check, "coded-zero-trailer") {
         return CodedMode::ZeroTrailer;
     }

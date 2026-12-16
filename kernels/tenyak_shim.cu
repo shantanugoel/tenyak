@@ -110,9 +110,7 @@ extern "C" int ty_malloc(void **p, size_t bytes) {
     static int poison = -2;
     if (poison == -2) {
         char b[32];  // the largest validated value is 10 characters (0x7fffffff / 2147483647)
-        if (ty_ns_get("TENYAK_CHECK", "poison", b, sizeof b)) poison = atoi(b);
-        else { const char *e = getenv("TENYAK_POISON");  // deprecated alias, goes in 0.11.0 (#108)
-               poison = e ? atoi(e) : -1; }
+        poison = ty_ns_get("TENYAK_CHECK", "poison", b, sizeof b) ? atoi(b) : -1;
     }
     if (poison >= 0 && bytes) {
         TY_CHECK(cudaMemset(*p, poison, bytes));

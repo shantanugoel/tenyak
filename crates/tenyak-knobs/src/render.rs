@@ -5,7 +5,7 @@
 //! `knobgen` example is the only writer, and `--check` and the tests only
 //! compare bytes.
 
-use crate::keys::{Key, Legacy, Ns, Value, KEYS, VALUE_ALIAS_ENV};
+use crate::keys::{Key, Ns, Value, KEYS};
 use crate::{Class, Gate, Knob, Scope, Source, KNOBS, REDACTED};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -166,16 +166,15 @@ const TUNING_INTRO: &str = concat!(
     "validated ([`DEVELOPING.md`](DEVELOPING.md)).",
 );
 
-/// The one sentence that ties the deprecated variables of the Debug group to
-/// the two namespaces (#108).  Generated, so `docs/CONFIG.md` stays 100 %
-/// knobgen's.
+/// The one sentence that ties the two namespace variables to their key tables (#108).
+/// Generated, so `docs/CONFIG.md` stays 100 % knobgen's.
 const NS_INTRO: &str = concat!(
     "Debug and check switches are entries of `TENYAK_",
     "DEBUG` / `TENYAK_",
-    "CHECK` (tables below); the old variable names still work, warn, and go in 0.11.0.",
+    "CHECK` (tables below).",
 );
 
-const KEY_HEADER: &str = "| key | value | effect | owner | numerics | deprecated name |\n|---|---|---|---|---|---|";
+const KEY_HEADER: &str = "| key | value | effect | owner | numerics |\n|---|---|---|---|---|";
 
 /// A key's value column: how the entry is written, in short.
 fn value_cell(k: &Key) -> String {
@@ -208,27 +207,14 @@ fn value_cell(k: &Key) -> String {
     }
 }
 
-/// The deprecated spelling column: the variable, or the variable and the
-/// table's literal for a value alias.
-fn alias_cell(k: &Key) -> String {
-    match k.alias {
-        None => "\u{2014}".to_string(),
-        Some(a) => match (a.env == VALUE_ALIAS_ENV, a.read) {
-            (true, Legacy::Eq(literal)) => format!("`{}={literal}`", a.env),
-            _ => format!("`{}`", a.env),
-        },
-    }
-}
-
 fn key_row(k: &Key) -> String {
     format!(
-        "| `{}` | {} | {} | {} | {} | {} |",
+        "| `{}` | {} | {} | {} | {} |",
         k.key,
         cell(&value_cell(k)),
         cell(k.doc),
         k.owner.as_str(),
         if k.affects_numerics { "yes" } else { "no" },
-        alias_cell(k),
     )
 }
 
