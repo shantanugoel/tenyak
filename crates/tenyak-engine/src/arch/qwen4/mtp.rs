@@ -648,7 +648,7 @@ impl Engine {
     /// could never be proposed).  Costs one more small GEMM of 276 columns.
     fn mtp_head_logits(&mut self, src: *const c_void, rows: usize, cols: usize, ctrl: bool) -> Result<HeadLogits, String> {
         let vocab = self.unpadded_vocab_size();
-        let (ctrl_first, nctrl) = if ctrl && mtp_ctrl_on() { ctrl_span(cols, vocab) } else { (cols, 0) };
+        let (ctrl_first, nctrl) = if ctrl { ctrl_span(cols, vocab) } else { (cols, 0) };
         let logits_ptr = {
             let (rt, q) = self.split_qwen4();
             let mtp = q.drafter.mtp().ok_or("this checkpoint has no MTP head")?;
@@ -951,13 +951,6 @@ impl Engine {
 
 /// The tokenizer's control tokens start here (`DraftVocabPolicy::special_first`).
 const CTRL_FIRST: usize = 248044;
-
-/// `TENYAK_MTP_CTRL=0` leaves the control tokens out of the head's draft
-/// vocabulary (measurement knob, as `TENYAK_DFLASH_CTRL` for DFlash2).
-fn mtp_ctrl_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TENYAK_MTP_CTRL").as_deref() != Ok("0"))
-}
 
 /// The id range `[first, vocab)` appended to a draft over the first `cols`
 /// ids: the control tokens, but never ids the main span already covers.

@@ -31,13 +31,6 @@ const H: usize = 2048;
 /// could never propose them until #25.
 const CTRL_FIRST: u32 = 248044;
 
-/// `TENYAK_DFLASH_CTRL=0` turns the control-token slice off (a debug and
-/// measurement knob: the draft vocabulary is then the first `DRAFT_PREFIX`
-/// ids only, as before #25).
-fn dflash_ctrl_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TENYAK_DFLASH_CTRL").as_deref() != Ok("0"))
-}
 const NL: usize = 5;
 const QKV: usize = 2560; // 16*128 q + 2*128 k + 2*128 v
 const FF: usize = 6144;
@@ -869,7 +862,7 @@ impl Engine {
         dk::topk16(s, df.logits.as_ptr(), nr, cols, cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.cand_v.as_ptr() as *mut f32, df.cand_i.as_ptr() as *mut i32)
             .map_err(e("topk"))?;
         let ctrl_cols = (df.vocab as u32).saturating_sub(CTRL_FIRST) as usize;
-        if ctrl_cols > 0 && cols < df.vocab && dflash_ctrl_on() {
+        if ctrl_cols > 0 && cols < df.vocab {
             let head_ctrl = unsafe { (head as *const u8).add(CTRL_FIRST as usize * H * 2) } as *const c_void;
             gemm(src, head_ctrl, df.logits.as_ptr(), nr, ctrl_cols, H, "lm_head ctrl")?;
             dk::topk16(s, df.logits.as_ptr(), nr, ctrl_cols, ctrl_cols, df.tk_v.as_ptr(), df.tk_i.as_ptr(), df.ctrl_v.as_ptr() as *mut f32, df.ctrl_i.as_ptr() as *mut i32)

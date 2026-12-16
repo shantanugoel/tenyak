@@ -196,7 +196,8 @@ writes the `.json`, `bench/prompts/agent/ids.sh` tokenizes them.
 
 Greedy, `--decode 1024`, passes 2–4 of `multibench --repeat 4`, weight holder, tokens
 identical to plain (`--cmp`).  `spec_steps` are exact, tok/s spread was ≤ 0.1.
-`on` / `off` is `TENYAK_DFLASH_CTRL` (DFlash2) or `TENYAK_MTP_CTRL` (MTP head).
+`on` / `off` compares the control-token slice against a build without it
+(both drafters; the override that selected it is removed).
 
 | prompt | DFlash2 steps on/off | DFlash2 tok/s gain | MTP steps on/off | MTP tok/s gain |
 |---|---:|---:|---:|---:|
