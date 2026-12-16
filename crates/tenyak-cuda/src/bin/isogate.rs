@@ -8,7 +8,7 @@
 //! recurrence against the DRAM-bound MoE / QSA / hyper-connection kernels.  The
 //! document specifies this experiment before building anything, and says the
 //! answer at chunk size 64 was guaranteed to be "no" — its prerequisite
-//! (`TENYAK_GDN_CHUNK=32`, 49 KiB of shared memory) has since landed, so the
+//! (chunk 32, 49 KiB of shared memory) has since landed, so the
 //! question is now live.
 //!
 //! Times each kernel alone, then both concurrently on two streams.  Co-residency

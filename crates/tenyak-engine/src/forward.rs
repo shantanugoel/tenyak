@@ -77,17 +77,8 @@ pub(crate) fn takes_moe_decode(t: usize, k: usize, h: usize, i: usize, si: usize
         && kernels::moe_decode_workspace_bytes(t, k, i, si) <= ws_bytes
 }
 
-/// Rows per DeltaNet chunk (`TENYAK_GDN_CHUNK`, default 32).
-fn gdn_chunk_rows() -> i32 {
-    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("TENYAK_GDN_CHUNK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&c| c > 0 && c % 4 == 0 && c <= 64)
-            .unwrap_or(32)
-    })
-}
+/// Rows per DeltaNet chunk: 64 -> 32 halved the shared memory, two blocks per SM (9fb886f).
+pub(crate) const GDN_CHUNK_ROWS: usize = 32;
 
 fn moe_zero_force() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1867,7 +1858,7 @@ impl Qwen4Runner {
                 a_log, dt_bias, slot_ptr, state_ptr,
                 self.ws.core.as_ptr(),
                 self.gdn_ws.as_ptr(), self.gdn_ws.bytes(),
-                t, hk, hv, dk, dv, gdn_chunk_rows() as usize,
+                t, hk, hv, dk, dv, GDN_CHUNK_ROWS,
             )
             .map_err(|e| format!("gdn chunk: {e}"))?;
         }

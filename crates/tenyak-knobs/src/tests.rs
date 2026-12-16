@@ -480,7 +480,7 @@ fn engine_version_is_the_authority() {
     assert!(err.contains("owner "), "{err}");
     let due = expired((0, 10, 0));
     // #106 and #109 lower this again and must restate it
-    assert_eq!(due.len(), 19, "{} rows due", due.len());
+    assert_eq!(due.len(), 18, "{} rows due", due.len());
     // the six swept tunables and the permanent config stay
     for name in ["TENYAK_SPEC_COST", "TENYAK_SPEC_CALIB", "TENYAK_SPEC_MTP_K", "TENYAK_SPEC_ROWS",
                  "TENYAK_DF_TAU", "TENYAK_DSPARK_TAU", "TENYAK_LT_TUNE", "TENYAK_LT_CACHE",
@@ -676,8 +676,8 @@ fn per_model_and_automatic_defaults_are_always_overrides() {
 
 #[test]
 fn masks_and_malformed_values_are_listed() {
-    let obs = classify(&pairs(&[(DBG, "pdl=0"), ("TENYAK_GDN_CHUNK", "abc"), ("TENYAK_QSA_SCORE_GPB", "0")]));
-    assert_eq!(names(&obs), [DBG, "TENYAK_GDN_CHUNK", "TENYAK_QSA_SCORE_GPB"]);
+    let obs = classify(&pairs(&[(DBG, "pdl=0"), ("TENYAK_DECODE_STEPS", "abc"), ("TENYAK_QSA_SCORE_GPB", "0")]));
+    assert_eq!(names(&obs), [DBG, "TENYAK_DECODE_STEPS", "TENYAK_QSA_SCORE_GPB"]);
     assert_eq!(obs.overrides[1].display(), "abc");
 }
 
