@@ -808,8 +808,10 @@ def matrix_rows(catalog):
         "real.serve": ("real · servecheck", ["servecheck"]),
         "real.moe_tile": ("real · moecheck (narrow MoE tile)",
                           ["moecheck T=32 (narrow MoE tile)", "moecheck T=128 (narrow MoE tile)"]),
-        "real.detcheck": ("real · detcheck (narrow MoE tile)", ["detcheck T=200 (narrow MoE tile)"]),
-        "real.rowinv": ("real · rowinv (Qwen: T=8 rows only)", ["qsa select exact (rowinv, 16.6k prefix)"]),
+        "real.detcheck": ("real · detcheck (Qwen T=200; Inkling T=1, 20, 400)",
+                          ["detcheck T=200 (narrow MoE tile)"]),
+        "real.rowinv": ("real · rowinv (Qwen T=8 at 16.6k; Inkling T=8, 16 across the SWA window)",
+                        ["qsa select exact (rowinv, 16.6k prefix)"]),
         "real.spec_sched": ("real · schedcheck --spec-only",
                             ["schedcheck spec MTP", "schedcheck spec DFlash2", "schedcheck spec DFlash2 FP8 drafter"]),
         "real.structcheck": ("real · structcheck", ["structcheck MTP", "structcheck DFlash2"]),
@@ -824,10 +826,21 @@ def matrix_rows(catalog):
                          ["mmcheck --spec MTP", "mmcheck --spec DFlash2",
                           "mmcheck video --spec MTP", "mmcheck video --spec DFlash2"]),
     }
+    INK_REAL_ROWS = {
+        "real.forward": ["forwardcheck Inkling"],
+        "real.prefix": ["prefixcheck Inkling"],
+        "real.fork": ["forkcheck Inkling"],
+        "real.vision": ["visioncheck Inkling"],
+        "real.logprob": ["logprobcheck Inkling"],
+        "real.rowinv": ["rowinv Inkling T=8", "rowinv Inkling T=16"],
+        "real.detcheck": ["detcheck Inkling T=1", "detcheck Inkling T=20", "detcheck Inkling T=400"],
+    }
     for rid, (label, names) in real.items():
         ev = {"qwen_bf16": [_c("correct", n) for n in names]}
         if rid == "real.structcheck":
             ev["inkling"] = [_c("inkling", "structcheck DSpark")]
+        elif rid in INK_REAL_ROWS:
+            ev["inkling"] = [_c("inkling", n) for n in INK_REAL_ROWS[rid]]
         add(rid, label, scoped(key="model", ev=ev))
     # an oracle cargo target is its own row: it does not stand in for visioncheck
     add("real.gpu_oracles", "real · GPU oracle tests (cargo)",
@@ -989,7 +1002,7 @@ def coverage(catalog, checks, metric_rows):
 
 LEGEND = (
     "cells: PASS, FAIL, not run, not applicable. `not run` also covers a check the manifest expects that "
-    "no stage ran yet (the gaps #96 and #167 fill), a reference that was re-seeded or a drift that was "
+    "no stage ran yet (the gaps #167 fills), a reference that was re-seeded or a drift that was "
     "allowed, and a metric that was filtered out, is new or was never measured.",
     "A row marked (shared by arch) runs once per tiny fixture family or kernel set, not once per "
     "checkpoint, and never exercises the real weights; a combined row's failure flags every family it "

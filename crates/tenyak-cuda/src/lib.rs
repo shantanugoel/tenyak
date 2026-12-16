@@ -918,6 +918,52 @@ pub fn f32_to_bf16(v: f32) -> u16 {
 }
 
 #[cfg(test)]
+mod bf16_tie_tests {
+    //! Round-to-nearest-even at the f32/bf16 tie, for the inputs the engine's f32
+    //! logits actually carry: finite values and canonical quiet NaN (`f32::NAN`,
+    //! `0x7fc0_0000` -> `0x7fc0`).  The helper is unchanged; a signalling NaN
+    //! (`0x7f80_0001`) rounds to +inf and `0x7fff_ffff` overflows the u32 add,
+    //! which is a known follow-up outside this check.
+    use super::{bf16_to_f32, f32_to_bf16};
+
+    #[test]
+    fn ties_round_to_even_at_both_parities() {
+        // upper half even: a tie stays; one ulp above rounds up, below stays
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8000)), 0x3f80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_7fff)), 0x3f80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8001)), 0x3f81);
+        // upper half odd: a tie rounds up
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f81_8000)), 0x3f82);
+        // negative values follow the same bit-pattern rule
+        assert_eq!(f32_to_bf16(f32::from_bits(0xbf80_8000)), 0xbf80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0xbf81_8000)), 0xbf82);
+    }
+
+    #[test]
+    fn exact_values_signs_and_specials() {
+        assert_eq!(f32_to_bf16(1.0), 0x3f80);
+        assert_eq!(f32_to_bf16(-1.0), 0xbf80);
+        assert_eq!(f32_to_bf16(0.0), 0x0000);
+        assert_eq!(f32_to_bf16(-0.0), 0x8000);
+        // a subnormal and its tie at both parities
+        assert_eq!(f32_to_bf16(f32::from_bits(0x0001_0000)), 0x0001);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x0000_8000)), 0x0000);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x0001_8000)), 0x0002);
+        assert_eq!(f32_to_bf16(f32::INFINITY), 0x7f80);
+        assert_eq!(f32_to_bf16(f32::NEG_INFINITY), 0xff80);
+        assert_eq!(f32_to_bf16(f32::NAN), 0x7fc0);
+    }
+
+    #[test]
+    fn bf16_roundtrip_is_the_rounded_value() {
+        for bits in [0x3f80_0000u32, 0x3f80_8000, 0x3f81_8000, 0xbf80_8000, 0x0001_0000, 0x7f00_0000] {
+            let x = f32::from_bits(bits);
+            assert_eq!(bf16_to_f32(f32_to_bf16(x)).to_bits(), f32::from_bits((f32_to_bf16(x) as u32) << 16).to_bits());
+        }
+    }
+}
+
+#[cfg(test)]
 mod lt_bufspec_tests {
     //! CPU only: the Lt workspace's request row.
     use super::*;
