@@ -23,7 +23,7 @@
 
 use std::path::Path;
 
-use tenyak_tokenizer::{ChatFormat, Tokenizer};
+use tenyak_tokenizer::{ChatFormat, Tokenizer, TokenizerError};
 
 /// The vocabulary the saved `.ids` were tokenized with (Qwen4's, 248,044
 /// mergeable + 276 special tokens).
@@ -45,9 +45,19 @@ impl PromptLoader {
     /// The tokenizer from `tokenizer_dir`, for the model in `model_dir`.
     pub fn with_tokenizer(model_dir: &Path, tokenizer_dir: &Path) -> Result<Self, String> {
         let cfg = tenyak_model::ModelConfig::from_dir(model_dir)?;
+        // only a directory with no vocabulary is "no tokenizer": one that is
+        // refused is an error
+        let tok = if tenyak_tokenizer::vocab::has_vocab(tokenizer_dir) {
+            Some(Tokenizer::load(tokenizer_dir).map_err(|e| match e {
+                TokenizerError::ChatFormat(m) => m,
+                e => format!("{}: {e}", tokenizer_dir.display()),
+            })?)
+        } else {
+            None
+        };
         // the unpadded vocabulary: rows past it are padding the logits never
         // carry
-        Ok(Self { tok: Tokenizer::load(tokenizer_dir).ok(), vocab: cfg.common.unpadded_vocab_size })
+        Ok(Self { tok, vocab: cfg.common.unpadded_vocab_size })
     }
 
     pub fn tokenizer(&self) -> Option<&Tokenizer> {
@@ -199,9 +209,9 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
-    /// A file the test cannot do without.  `PromptLoader::with_tokenizer`
-    /// swallows a tokenizer that does not load (and `takes_saved_ids` is then
-    /// true for a checkpoint with none), so every input is required by name.
+    /// A file the test cannot do without.  A directory with no vocabulary is
+    /// read as "no tokenizer" (and `takes_saved_ids` is then true), so every
+    /// input is required by name.
     fn require(path: &Path) -> std::path::PathBuf {
         assert!(
             path.is_file(),
@@ -209,6 +219,27 @@ mod tests {
             path.display()
         );
         path.to_path_buf()
+    }
+
+    /// A directory with no vocabulary is "no tokenizer"; a refused one is an
+    /// error, not absent.
+    #[test]
+    fn a_refused_tokenizer_is_not_an_absent_one() {
+        let tiny = root().join("tools/oracle/tiny-model-stacked");
+        assert!(PromptLoader::new(&tiny).unwrap().tokenizer().is_none());
+
+        // byte ranks and no control tokens: no chat format
+        let dir = std::env::temp_dir().join(format!("tenyak-benchprompt-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(
+            root().join("tools/oracle/tiny-qwen4-tokenizer/tiktoken.model"),
+            dir.join("tiktoken.model"),
+        )
+        .unwrap();
+        let refused = PromptLoader::with_tokenizer(&tiny, &dir).map(|_| ());
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = refused.unwrap_err();
+        assert!(e.contains("unknown chat format"), "{e}");
     }
 
     /// Qwen4 reads saved ids as they are, and re-tokenizing their sources

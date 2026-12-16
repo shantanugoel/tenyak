@@ -1,0 +1,20 @@
+{
+  "added_tokens_decoder": {
+    "256": {
+      "content": "<|begin_of_text|>",
+      "special": true
+    },
+    "257": {
+      "content": "<|start_header_id|>",
+      "special": true
+    },
+    "258": {
+      "content": "<|end_header_id|>",
+      "special": true
+    },
+    "259": {
+      "content": "<|eot_id|>",
+      "special": true
+    }
+  }
+}
