@@ -85,8 +85,8 @@ check and the pack-time re-check decide the effective choice), plus one line per
 live safety floors: the pack-time live check also sees the unmodeled draw. The plan-level keep-dense minima at
 U = 3.4375 GiB are **114.67 GiB** for BF16/bf16 320k, **116.39 GiB** for BF16/fp8 640k and **115.80 GiB** for
 FP8/bf16 704k; the measured live start `MemAvailable` needed to keep dense coding is **115.5–117.0 GiB** for
-BF16/fp8 640k, **115.1–115.9 GiB** for FP8/bf16 704k and **113.7–115.0 GiB** for BF16/bf16 320k (the #114
-re-verification runs are recorded in the model files). Boot runs record the startup residual
+BF16/fp8 640k, **115.1–115.9 GiB** for FP8/bf16 704k and **113.7–115.0 GiB** for BF16/bf16 320k (the measured
+ranges from the #113 runs; the #114 re-verification harness rows are pending). Boot runs record the startup residual
 `R_boot = draw − allocated slab − required_peak` (the `effective_peak` residual is informational), check the
 measured minimum and OOM count, and check coding. The recommended Qwen4 DFlash2 row (Qwen4 BF16, fp8 KV, 576k,
 vision and disk on) boots from 103.35 GiB and its plan-level dense/HC minima are ~113.61/~115.27 GiB; its newest
