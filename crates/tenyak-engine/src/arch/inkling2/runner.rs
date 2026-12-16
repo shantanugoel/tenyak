@@ -3150,12 +3150,9 @@ impl Inkling2Runner {
         num_blocks: &mut usize,
         t: usize,
     ) -> Result<(), String> {
-        let lw = &self.w.layers[phys];
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let s = &rt.stream;
-        let seq_ids = self.ws.slots.as_ptr() as *const i32;
-        let positions = self.ws.positions.as_ptr() as *const i32;
 
         if let Some(l_idx) = loop_layer_idx {
             let q_mlp_q = rt.store.device_ptr(
@@ -3191,17 +3188,38 @@ impl Inkling2Runner {
             .map_err(|e| format!("v{v} cross_pass_msgs_layer: {e}"))?;
         }
 
+
+
+        let (x_k_in, x_v_in): (*const c_void, *const c_void) = self.visit_attn_input(rt, v, phys, loop_layer_idx, num_blocks, t)?;
+        // ---- 2. Attention projections + K/V short convs -----------------
+
+        let (q_ptr, r_ptr, gate_ptr, sink_ptr): (*mut c_void, *mut c_void, *mut c_void, *mut c_void) = self.visit_attn_proj(rt, v, phys, x_k_in, x_v_in, t)?;
+        self.visit_attention(rt, v, phys, q_ptr, r_ptr, gate_ptr, sink_ptr, t)?;
+        self.visit_o_proj(rt, v, phys, num_blocks, t)?;
+        self.visit_mlp_input(rt, v, phys, loop_layer_idx, num_blocks, t)?;
+        // ---- 6. MoE router + experts ------------------------------------
+
+        self.visit_router(rt, v, phys, t)?;
+        self.visit_experts(rt, v, phys, t)?;
+        self.visit_mlp_out(rt, v, phys, t)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_attn_input(&self, rt: &Runtime, v: usize, phys: usize, loop_layer_idx: Option<usize>, num_blocks: &usize, t: usize) -> Result<(*const c_void, *const c_void), String> {
+        let lw = &self.w.layers[phys];
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let s = &rt.stream;
         let x_q_ptr = self.ws.x_qkv.as_ptr();
         let x_k_ptr = unsafe { (self.ws.x_qkv.as_ptr() as *mut u8).add(t * h * 2) as *mut c_void };
         let x_v_ptr =
             unsafe { (self.ws.x_qkv.as_ptr() as *mut u8).add(2 * t * h * 2) as *mut c_void };
-
         let msg_ptr = |m: usize| -> *const f32 {
             debug_assert!(loop_layer_idx.is_some());
             let off_elems = m * t * h;
             unsafe { (self.ws.layer_msgs.as_ptr() as *const f32).add(off_elems) }
         };
-
         let block_ptrs: Vec<*const c_void> = self.ws.blocks[..*num_blocks]
             .iter()
             .map(|b| b.as_ptr() as *const c_void)
@@ -3350,14 +3368,21 @@ impl Inkling2Runner {
 
         rt.cap(&format!("v{v}.attn_in"), x_q_ptr, t * h);
 
-        // ---- 2. Attention projections + K/V short convs -----------------
+        Ok((x_k_in, x_v_in))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_attn_proj(&self, rt: &Runtime, v: usize, phys: usize, x_k_in: *const c_void, x_v_in: *const c_void, t: usize) -> Result<(*mut c_void, *mut c_void, *mut c_void, *mut c_void), String> {
+        let lw = &self.w.layers[phys];
+        let h = self.cfg.hidden_size;
+        let s = &rt.stream;
+        let seq_ids = self.ws.slots.as_ptr() as *const i32;
+        let positions = self.ws.positions.as_ptr() as *const i32;
+        let x_q_ptr = self.ws.x_qkv.as_ptr();
         let nq = lw.nq;
         let nkv = lw.nkv;
         let hd = lw.hd;
         let d_rel = self.cfg.d_rel;
-        let rel_extent = lw.rel_extent;
-        let window = lw.window;
-
         let q_dim = nq * hd;
         let r_dim = nq * d_rel;
         let qrg_dim = 2 * q_dim + r_dim + nq;
@@ -3585,6 +3610,23 @@ impl Inkling2Runner {
             _ => return Err("mismatched layer/visit KV kind".into()),
         }
 
+        Ok((q_ptr, r_ptr, gate_ptr, sink_ptr))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_attention(&self, rt: &Runtime, v: usize, phys: usize, q_ptr: *mut c_void, r_ptr: *mut c_void, gate_ptr: *mut c_void, sink_ptr: *mut c_void, t: usize) -> Result<(), String> {
+        let lw = &self.w.layers[phys];
+        let eps = self.cfg.rms_norm_eps;
+        let s = &rt.stream;
+        let seq_ids = self.ws.slots.as_ptr() as *const i32;
+        let positions = self.ws.positions.as_ptr() as *const i32;
+        let visit_kv = self.state.visit_kv[v];
+        let nq = lw.nq;
+        let nkv = lw.nkv;
+        let hd = lw.hd;
+        let d_rel = self.cfg.d_rel;
+        let rel_extent = lw.rel_extent;
+        let window = lw.window;
         // ---- 3. qkvr_prep + Attention -----------------------------------
         let q_scale = rt.store.device_ptr(lw.q_l2_clip_scale)?;
         let rel_scale = rt.store.device_ptr(lw.rel_l2_clip_scale)?;
@@ -3730,6 +3772,18 @@ impl Inkling2Runner {
             }
         }
 
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_o_proj(&self, rt: &Runtime, v: usize, phys: usize, num_blocks: &mut usize, t: usize) -> Result<(), String> {
+        let lw = &self.w.layers[phys];
+        let h = self.cfg.hidden_size;
+        let s = &rt.stream;
+        let seq_ids = self.ws.slots.as_ptr() as *const i32;
+        let positions = self.ws.positions.as_ptr() as *const i32;
+        let nq = lw.nq;
+        let hd = lw.hd;
         // ---- 4. o_proj + attn_sconv + block boundary --------------------
         let wo = rt.store.device_ptr(lw.wo_ud.data_id())?;
         rt.lt
@@ -3831,6 +3885,20 @@ impl Inkling2Runner {
             .map_err(|e| format!("v{v} attn_sconv: {e}"))?;
         }
 
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_mlp_input(&self, rt: &Runtime, v: usize, phys: usize, loop_layer_idx: Option<usize>, num_blocks: &usize, t: usize) -> Result<(), String> {
+        let lw = &self.w.layers[phys];
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let s = &rt.stream;
+        let msg_ptr = |m: usize| -> *const f32 {
+            debug_assert!(loop_layer_idx.is_some());
+            let off_elems = m * t * h;
+            unsafe { (self.ws.layer_msgs.as_ptr() as *const f32).add(off_elems) }
+        };
         // ---- 5. MLP input -----------------------------------------------
         let mlp_q = rt.store.device_ptr(self.w.mlp_queries[phys].data_id())? as *const f32;
         let mlp_norm_w = rt.store.device_ptr(lw.mlp_norm)? as *const c_void;
@@ -3884,13 +3952,15 @@ impl Inkling2Runner {
         }
         rt.cap(&format!("v{v}.mlp_in"), self.ws.x_mlp.as_ptr(), t * h);
 
-        // ---- 6. MoE router + experts ------------------------------------
+        Ok(())
+    }
+
+    fn visit_router(&self, rt: &Runtime, v: usize, phys: usize, t: usize) -> Result<(), String> {
+        let lw = &self.w.layers[phys];
+        let h = self.cfg.hidden_size;
+        let s = &rt.stream;
         let e = self.cfg.n_routed_experts;
         let top_k = self.cfg.num_experts_per_tok;
-        let i_dim = self.cfg.intermediate_size;
-        let gate_cap = self.cfg.mlp_gate_softcap;
-        let up_cap = self.cfg.mlp_up_softcap;
-
         let gw = rt.store.device_ptr(lw.gate_weight.data_id())?;
         let gb = match lw.gate_bias {
             Some(id) => rt.store.device_ptr(id)? as *const f32,
@@ -3959,6 +4029,350 @@ impl Inkling2Runner {
             t * top_k,
         );
 
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_experts_nvfp4(&self, rt: &Runtime, v: usize, t: usize, w13_q: *const c_void, w2_q: *const c_void, s13: TensorId, a13: TensorId, d13: TensorId, s2: TensorId, a2: TensorId, d2: TensorId) -> Result<(), String> {
+        let s = &rt.stream;
+        let h = self.cfg.hidden_size;
+        let e = self.cfg.n_routed_experts;
+        let top_k = self.cfg.num_experts_per_tok;
+        let i_dim = self.cfg.intermediate_size;
+        let gate_cap = self.cfg.mlp_gate_softcap;
+        let up_cap = self.cfg.mlp_up_softcap;
+        let w13_s = rt.store.device_ptr(s13)? as *const c_void;
+        let w13_a = rt.store.device_ptr(a13)? as *const f32;
+        let w13_d = rt.store.device_ptr(d13)? as *const f32;
+        let w2_s = rt.store.device_ptr(s2)? as *const c_void;
+        let w2_a = rt.store.device_ptr(a2)? as *const f32;
+        let w2_d = rt.store.device_ptr(d2)? as *const f32;
+
+        if t <= moed_max_t() {
+            unsafe {
+                inkling2_mma::quant_nvfp4(
+                    s,
+                    self.ws.x_mlp.as_ptr() as *const c_void,
+                    self.ws.x_q.as_ptr(),
+                    self.ws.x_s.as_ptr(),
+                    self.ws.x_amax.as_ptr() as *mut f32,
+                    t,
+                    h,
+                )
+                .map_err(|er| format!("v{v} quant_nvfp4: {er}"))?;
+                inkling2_mma::moed_w13_nvfp4(
+                    s,
+                    self.ws.x_q.as_ptr() as *const c_void,
+                    self.ws.x_s.as_ptr() as *const c_void,
+                    self.ws.x_amax.as_ptr() as *const f32,
+                    w13_q,
+                    w13_s,
+                    w13_a,
+                    w13_d,
+                    self.ws.router_idx.as_ptr() as *const i32,
+                    self.ws.mid_bf16.as_ptr(),
+                    t,
+                    e,
+                    top_k,
+                    h,
+                    i_dim,
+                    gate_cap,
+                    up_cap,
+                )
+                .map_err(|er| format!("v{v} moed_w13_nvfp4: {er}"))?;
+                inkling2_mma::quant_nvfp4(
+                    s,
+                    self.ws.mid_bf16.as_ptr() as *const c_void,
+                    self.ws.mid_q.as_ptr(),
+                    self.ws.mid_s.as_ptr(),
+                    self.ws.mid_amax.as_ptr() as *mut f32,
+                    t * top_k,
+                    i_dim,
+                )
+                .map_err(|er| format!("v{v} quant_nvfp4 mid: {er}"))?;
+                inkling2_mma::moed_w2_nvfp4(
+                    s,
+                    self.ws.mid_q.as_ptr() as *const c_void,
+                    self.ws.mid_s.as_ptr() as *const c_void,
+                    self.ws.mid_amax.as_ptr() as *const f32,
+                    w2_q,
+                    w2_s,
+                    w2_a,
+                    w2_d,
+                    self.ws.router_idx.as_ptr() as *const i32,
+                    self.ws.router_w_f32.as_ptr() as *const f32,
+                    self.ws.moe_out.as_ptr(),
+                    t,
+                    e,
+                    top_k,
+                    h,
+                    i_dim,
+                )
+                .map_err(|er| format!("v{v} moed_w2_nvfp4: {er}"))?;
+            }
+        } else {
+            let bm = inkling2_mma::moe_tile_bm(t);
+            let max_tiles = inkling2_mma::moe_max_tiles(t, e, top_k, bm);
+            unsafe {
+                inkling2_mma::moe_sort(
+                    s,
+                    self.ws.router_idx.as_ptr() as *const i32,
+                    self.ws.dst2src.as_ptr() as *mut i32,
+                    self.ws.src2dst.as_ptr() as *mut i32,
+                    self.ws.pair_token.as_ptr() as *mut i32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    self.ws.tile_expert.as_ptr() as *mut i32,
+                    self.ws.tile_start.as_ptr() as *mut i32,
+                    self.ws.tile_count.as_ptr() as *mut i32,
+                    t,
+                    e,
+                    top_k,
+                    bm,
+                )
+                .map_err(|er| format!("v{v} moe_sort: {er}"))?;
+                inkling2_mma::quant_nvfp4(
+                    s,
+                    self.ws.x_mlp.as_ptr() as *const c_void,
+                    self.ws.x_q.as_ptr(),
+                    self.ws.x_s.as_ptr(),
+                    self.ws.x_amax.as_ptr() as *mut f32,
+                    t,
+                    h,
+                )
+                .map_err(|er| format!("v{v} quant_nvfp4: {er}"))?;
+                inkling2_mma::moe_gemm_nvfp4(
+                    s,
+                    self.ws.x_q.as_ptr() as *const c_void,
+                    self.ws.x_s.as_ptr() as *const c_void,
+                    self.ws.x_amax.as_ptr() as *const f32,
+                    w13_q,
+                    w13_s,
+                    w13_a,
+                    w13_d,
+                    self.ws.tile_expert.as_ptr() as *const i32,
+                    self.ws.tile_start.as_ptr() as *const i32,
+                    self.ws.tile_count.as_ptr() as *const i32,
+                    self.ws.pair_token.as_ptr() as *const i32,
+                    self.ws.w13_out.as_ptr(),
+                    2 * i_dim,
+                    h,
+                    max_tiles,
+                    bm,
+                )
+                .map_err(|er| format!("v{v} moe_gemm_nvfp4 w13: {er}"))?;
+                inkling2_mma::swiglu_quant_nvfp4(
+                    s,
+                    self.ws.w13_out.as_ptr() as *const c_void,
+                    self.ws.mid_q.as_ptr(),
+                    self.ws.mid_s.as_ptr(),
+                    self.ws.mid_amax.as_ptr() as *mut f32,
+                    t * top_k,
+                    i_dim,
+                    gate_cap,
+                    up_cap,
+                    false,
+                )
+                .map_err(|er| format!("v{v} swiglu_quant_nvfp4: {er}"))?;
+                inkling2_mma::moe_gemm_nvfp4(
+                    s,
+                    self.ws.mid_q.as_ptr() as *const c_void,
+                    self.ws.mid_s.as_ptr() as *const c_void,
+                    self.ws.mid_amax.as_ptr() as *const f32,
+                    w2_q,
+                    w2_s,
+                    w2_a,
+                    w2_d,
+                    self.ws.tile_expert.as_ptr() as *const i32,
+                    self.ws.tile_start.as_ptr() as *const i32,
+                    self.ws.tile_count.as_ptr() as *const i32,
+                    std::ptr::null(),
+                    self.ws.w2_out.as_ptr(),
+                    h,
+                    i_dim,
+                    max_tiles,
+                    bm,
+                )
+                .map_err(|er| format!("v{v} moe_gemm_nvfp4 w2: {er}"))?;
+                inkling2_mma::moe_combine(
+                    s,
+                    self.ws.w2_out.as_ptr() as *const c_void,
+                    self.ws.src2dst.as_ptr() as *const i32,
+                    self.ws.router_w_f32.as_ptr() as *const f32,
+                    self.ws.moe_out.as_ptr(),
+                    t,
+                    top_k,
+                    h,
+                )
+                .map_err(|er| format!("v{v} moe_combine: {er}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_experts_mxfp8(&self, rt: &Runtime, v: usize, t: usize, w13_q: *const c_void, w2_q: *const c_void, s13: TensorId, s2: TensorId) -> Result<(), String> {
+        let s = &rt.stream;
+        let h = self.cfg.hidden_size;
+        let e = self.cfg.n_routed_experts;
+        let top_k = self.cfg.num_experts_per_tok;
+        let i_dim = self.cfg.intermediate_size;
+        let gate_cap = self.cfg.mlp_gate_softcap;
+        let up_cap = self.cfg.mlp_up_softcap;
+        let w13_s = rt.store.device_ptr(s13)? as *const c_void;
+        let w2_s = rt.store.device_ptr(s2)? as *const c_void;
+
+        if t <= moed_max_t() {
+            unsafe {
+                inkling2_mma::quant_mxfp8(
+                    s,
+                    self.ws.x_mlp.as_ptr() as *const c_void,
+                    self.ws.x_q.as_ptr(),
+                    self.ws.x_s.as_ptr(),
+                    t,
+                    h,
+                )
+                .map_err(|er| format!("v{v} quant_mxfp8: {er}"))?;
+                inkling2_mma::moed_w13_mxfp8(
+                    s,
+                    self.ws.x_q.as_ptr() as *const c_void,
+                    self.ws.x_s.as_ptr() as *const c_void,
+                    w13_q,
+                    w13_s,
+                    self.ws.router_idx.as_ptr() as *const i32,
+                    self.ws.mid_bf16.as_ptr(),
+                    t,
+                    e,
+                    top_k,
+                    h,
+                    i_dim,
+                    gate_cap,
+                    up_cap,
+                )
+                .map_err(|er| format!("v{v} moed_w13_mxfp8: {er}"))?;
+                inkling2_mma::quant_mxfp8(
+                    s,
+                    self.ws.mid_bf16.as_ptr() as *const c_void,
+                    self.ws.mid_q.as_ptr(),
+                    self.ws.mid_s.as_ptr(),
+                    t * top_k,
+                    i_dim,
+                )
+                .map_err(|er| format!("v{v} quant_mxfp8 mid: {er}"))?;
+                inkling2_mma::moed_w2_mxfp8(
+                    s,
+                    self.ws.mid_q.as_ptr() as *const c_void,
+                    self.ws.mid_s.as_ptr() as *const c_void,
+                    w2_q,
+                    w2_s,
+                    self.ws.router_idx.as_ptr() as *const i32,
+                    self.ws.router_w_f32.as_ptr() as *const f32,
+                    self.ws.moe_out.as_ptr(),
+                    t,
+                    e,
+                    top_k,
+                    h,
+                    i_dim,
+                )
+                .map_err(|er| format!("v{v} moed_w2_mxfp8: {er}"))?;
+            }
+        } else {
+            let bm = inkling2_mma::moe_tile_bm(t);
+            let max_tiles = inkling2_mma::moe_max_tiles(t, e, top_k, bm);
+            unsafe {
+                inkling2_mma::moe_sort(
+                    s,
+                    self.ws.router_idx.as_ptr() as *const i32,
+                    self.ws.dst2src.as_ptr() as *mut i32,
+                    self.ws.src2dst.as_ptr() as *mut i32,
+                    self.ws.pair_token.as_ptr() as *mut i32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    self.ws.tile_expert.as_ptr() as *mut i32,
+                    self.ws.tile_start.as_ptr() as *mut i32,
+                    self.ws.tile_count.as_ptr() as *mut i32,
+                    t,
+                    e,
+                    top_k,
+                    bm,
+                )
+                .map_err(|er| format!("v{v} moe_sort: {er}"))?;
+                inkling2_mma::quant_mxfp8(
+                    s,
+                    self.ws.x_mlp.as_ptr() as *const c_void,
+                    self.ws.x_q.as_ptr(),
+                    self.ws.x_s.as_ptr(),
+                    t,
+                    h,
+                )
+                .map_err(|er| format!("v{v} quant_mxfp8: {er}"))?;
+                inkling2_mma::moe_gemm_mxfp8(
+                    s,
+                    self.ws.x_q.as_ptr() as *const c_void,
+                    self.ws.x_s.as_ptr() as *const c_void,
+                    w13_q,
+                    w13_s,
+                    self.ws.tile_expert.as_ptr() as *const i32,
+                    self.ws.tile_start.as_ptr() as *const i32,
+                    self.ws.tile_count.as_ptr() as *const i32,
+                    self.ws.pair_token.as_ptr() as *const i32,
+                    self.ws.w13_out.as_ptr(),
+                    2 * i_dim,
+                    h,
+                    max_tiles,
+                    bm,
+                )
+                .map_err(|er| format!("v{v} moe_gemm_mxfp8 w13: {er}"))?;
+                inkling2_mma::swiglu_quant_mxfp8(
+                    s,
+                    self.ws.w13_out.as_ptr() as *const c_void,
+                    self.ws.mid_q.as_ptr(),
+                    self.ws.mid_s.as_ptr(),
+                    t * top_k,
+                    i_dim,
+                    gate_cap,
+                    up_cap,
+                    false,
+                )
+                .map_err(|er| format!("v{v} swiglu_quant_mxfp8: {er}"))?;
+                inkling2_mma::moe_gemm_mxfp8(
+                    s,
+                    self.ws.mid_q.as_ptr() as *const c_void,
+                    self.ws.mid_s.as_ptr() as *const c_void,
+                    w2_q,
+                    w2_s,
+                    self.ws.tile_expert.as_ptr() as *const i32,
+                    self.ws.tile_start.as_ptr() as *const i32,
+                    self.ws.tile_count.as_ptr() as *const i32,
+                    std::ptr::null(),
+                    self.ws.w2_out.as_ptr(),
+                    h,
+                    i_dim,
+                    max_tiles,
+                    bm,
+                )
+                .map_err(|er| format!("v{v} moe_gemm_mxfp8 w2: {er}"))?;
+                inkling2_mma::moe_combine(
+                    s,
+                    self.ws.w2_out.as_ptr() as *const c_void,
+                    self.ws.src2dst.as_ptr() as *const i32,
+                    self.ws.router_w_f32.as_ptr() as *const f32,
+                    self.ws.moe_out.as_ptr(),
+                    t,
+                    top_k,
+                    h,
+                )
+                .map_err(|er| format!("v{v} moe_combine: {er}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_experts(&self, rt: &Runtime, v: usize, phys: usize, t: usize) -> Result<(), String> {
+        let lw = &self.w.layers[phys];
+        let h = self.cfg.hidden_size;
+        let e = self.cfg.n_routed_experts;
+        let top_k = self.cfg.num_experts_per_tok;
         let need_w13_sliced = !rt.store.is_resident(lw.w13.data_id()) && rt.store.is_sliced(lw.w13.data_id());
         let need_w2_sliced = !rt.store.is_resident(lw.w2.data_id()) && rt.store.is_sliced(lw.w2.data_id());
         if need_w13_sliced || need_w2_sliced {
@@ -4004,326 +4418,25 @@ impl Inkling2Runner {
                     denom: d2,
                 },
             ) => {
-                let w13_s = rt.store.device_ptr(s13)? as *const c_void;
-                let w13_a = rt.store.device_ptr(a13)? as *const f32;
-                let w13_d = rt.store.device_ptr(d13)? as *const f32;
-                let w2_s = rt.store.device_ptr(s2)? as *const c_void;
-                let w2_a = rt.store.device_ptr(a2)? as *const f32;
-                let w2_d = rt.store.device_ptr(d2)? as *const f32;
-
-                if t <= moed_max_t() {
-                    unsafe {
-                        inkling2_mma::quant_nvfp4(
-                            s,
-                            self.ws.x_mlp.as_ptr() as *const c_void,
-                            self.ws.x_q.as_ptr(),
-                            self.ws.x_s.as_ptr(),
-                            self.ws.x_amax.as_ptr() as *mut f32,
-                            t,
-                            h,
-                        )
-                        .map_err(|er| format!("v{v} quant_nvfp4: {er}"))?;
-                        inkling2_mma::moed_w13_nvfp4(
-                            s,
-                            self.ws.x_q.as_ptr() as *const c_void,
-                            self.ws.x_s.as_ptr() as *const c_void,
-                            self.ws.x_amax.as_ptr() as *const f32,
-                            w13_q,
-                            w13_s,
-                            w13_a,
-                            w13_d,
-                            self.ws.router_idx.as_ptr() as *const i32,
-                            self.ws.mid_bf16.as_ptr(),
-                            t,
-                            e,
-                            top_k,
-                            h,
-                            i_dim,
-                            gate_cap,
-                            up_cap,
-                        )
-                        .map_err(|er| format!("v{v} moed_w13_nvfp4: {er}"))?;
-                        inkling2_mma::quant_nvfp4(
-                            s,
-                            self.ws.mid_bf16.as_ptr() as *const c_void,
-                            self.ws.mid_q.as_ptr(),
-                            self.ws.mid_s.as_ptr(),
-                            self.ws.mid_amax.as_ptr() as *mut f32,
-                            t * top_k,
-                            i_dim,
-                        )
-                        .map_err(|er| format!("v{v} quant_nvfp4 mid: {er}"))?;
-                        inkling2_mma::moed_w2_nvfp4(
-                            s,
-                            self.ws.mid_q.as_ptr() as *const c_void,
-                            self.ws.mid_s.as_ptr() as *const c_void,
-                            self.ws.mid_amax.as_ptr() as *const f32,
-                            w2_q,
-                            w2_s,
-                            w2_a,
-                            w2_d,
-                            self.ws.router_idx.as_ptr() as *const i32,
-                            self.ws.router_w_f32.as_ptr() as *const f32,
-                            self.ws.moe_out.as_ptr(),
-                            t,
-                            e,
-                            top_k,
-                            h,
-                            i_dim,
-                        )
-                        .map_err(|er| format!("v{v} moed_w2_nvfp4: {er}"))?;
-                    }
-                } else {
-                    let bm = inkling2_mma::moe_tile_bm(t);
-                    let max_tiles = inkling2_mma::moe_max_tiles(t, e, top_k, bm);
-                    unsafe {
-                        inkling2_mma::moe_sort(
-                            s,
-                            self.ws.router_idx.as_ptr() as *const i32,
-                            self.ws.dst2src.as_ptr() as *mut i32,
-                            self.ws.src2dst.as_ptr() as *mut i32,
-                            self.ws.pair_token.as_ptr() as *mut i32,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            self.ws.tile_expert.as_ptr() as *mut i32,
-                            self.ws.tile_start.as_ptr() as *mut i32,
-                            self.ws.tile_count.as_ptr() as *mut i32,
-                            t,
-                            e,
-                            top_k,
-                            bm,
-                        )
-                        .map_err(|er| format!("v{v} moe_sort: {er}"))?;
-                        inkling2_mma::quant_nvfp4(
-                            s,
-                            self.ws.x_mlp.as_ptr() as *const c_void,
-                            self.ws.x_q.as_ptr(),
-                            self.ws.x_s.as_ptr(),
-                            self.ws.x_amax.as_ptr() as *mut f32,
-                            t,
-                            h,
-                        )
-                        .map_err(|er| format!("v{v} quant_nvfp4: {er}"))?;
-                        inkling2_mma::moe_gemm_nvfp4(
-                            s,
-                            self.ws.x_q.as_ptr() as *const c_void,
-                            self.ws.x_s.as_ptr() as *const c_void,
-                            self.ws.x_amax.as_ptr() as *const f32,
-                            w13_q,
-                            w13_s,
-                            w13_a,
-                            w13_d,
-                            self.ws.tile_expert.as_ptr() as *const i32,
-                            self.ws.tile_start.as_ptr() as *const i32,
-                            self.ws.tile_count.as_ptr() as *const i32,
-                            self.ws.pair_token.as_ptr() as *const i32,
-                            self.ws.w13_out.as_ptr(),
-                            2 * i_dim,
-                            h,
-                            max_tiles,
-                            bm,
-                        )
-                        .map_err(|er| format!("v{v} moe_gemm_nvfp4 w13: {er}"))?;
-                        inkling2_mma::swiglu_quant_nvfp4(
-                            s,
-                            self.ws.w13_out.as_ptr() as *const c_void,
-                            self.ws.mid_q.as_ptr(),
-                            self.ws.mid_s.as_ptr(),
-                            self.ws.mid_amax.as_ptr() as *mut f32,
-                            t * top_k,
-                            i_dim,
-                            gate_cap,
-                            up_cap,
-                            false,
-                        )
-                        .map_err(|er| format!("v{v} swiglu_quant_nvfp4: {er}"))?;
-                        inkling2_mma::moe_gemm_nvfp4(
-                            s,
-                            self.ws.mid_q.as_ptr() as *const c_void,
-                            self.ws.mid_s.as_ptr() as *const c_void,
-                            self.ws.mid_amax.as_ptr() as *const f32,
-                            w2_q,
-                            w2_s,
-                            w2_a,
-                            w2_d,
-                            self.ws.tile_expert.as_ptr() as *const i32,
-                            self.ws.tile_start.as_ptr() as *const i32,
-                            self.ws.tile_count.as_ptr() as *const i32,
-                            std::ptr::null(),
-                            self.ws.w2_out.as_ptr(),
-                            h,
-                            i_dim,
-                            max_tiles,
-                            bm,
-                        )
-                        .map_err(|er| format!("v{v} moe_gemm_nvfp4 w2: {er}"))?;
-                        inkling2_mma::moe_combine(
-                            s,
-                            self.ws.w2_out.as_ptr() as *const c_void,
-                            self.ws.src2dst.as_ptr() as *const i32,
-                            self.ws.router_w_f32.as_ptr() as *const f32,
-                            self.ws.moe_out.as_ptr(),
-                            t,
-                            top_k,
-                            h,
-                        )
-                        .map_err(|er| format!("v{v} moe_combine: {er}"))?;
-                    }
-                }
+                self.visit_experts_nvfp4(rt, v, t, w13_q, w2_q, s13, a13, d13, s2, a2, d2)?;
             }
             (QuantFormat::Mxfp8 { scale: s13 }, QuantFormat::Mxfp8 { scale: s2 }) => {
-                let w13_s = rt.store.device_ptr(s13)? as *const c_void;
-                let w2_s = rt.store.device_ptr(s2)? as *const c_void;
-
-                if t <= moed_max_t() {
-                    unsafe {
-                        inkling2_mma::quant_mxfp8(
-                            s,
-                            self.ws.x_mlp.as_ptr() as *const c_void,
-                            self.ws.x_q.as_ptr(),
-                            self.ws.x_s.as_ptr(),
-                            t,
-                            h,
-                        )
-                        .map_err(|er| format!("v{v} quant_mxfp8: {er}"))?;
-                        inkling2_mma::moed_w13_mxfp8(
-                            s,
-                            self.ws.x_q.as_ptr() as *const c_void,
-                            self.ws.x_s.as_ptr() as *const c_void,
-                            w13_q,
-                            w13_s,
-                            self.ws.router_idx.as_ptr() as *const i32,
-                            self.ws.mid_bf16.as_ptr(),
-                            t,
-                            e,
-                            top_k,
-                            h,
-                            i_dim,
-                            gate_cap,
-                            up_cap,
-                        )
-                        .map_err(|er| format!("v{v} moed_w13_mxfp8: {er}"))?;
-                        inkling2_mma::quant_mxfp8(
-                            s,
-                            self.ws.mid_bf16.as_ptr() as *const c_void,
-                            self.ws.mid_q.as_ptr(),
-                            self.ws.mid_s.as_ptr(),
-                            t * top_k,
-                            i_dim,
-                        )
-                        .map_err(|er| format!("v{v} quant_mxfp8 mid: {er}"))?;
-                        inkling2_mma::moed_w2_mxfp8(
-                            s,
-                            self.ws.mid_q.as_ptr() as *const c_void,
-                            self.ws.mid_s.as_ptr() as *const c_void,
-                            w2_q,
-                            w2_s,
-                            self.ws.router_idx.as_ptr() as *const i32,
-                            self.ws.router_w_f32.as_ptr() as *const f32,
-                            self.ws.moe_out.as_ptr(),
-                            t,
-                            e,
-                            top_k,
-                            h,
-                            i_dim,
-                        )
-                        .map_err(|er| format!("v{v} moed_w2_mxfp8: {er}"))?;
-                    }
-                } else {
-                    let bm = inkling2_mma::moe_tile_bm(t);
-                    let max_tiles = inkling2_mma::moe_max_tiles(t, e, top_k, bm);
-                    unsafe {
-                        inkling2_mma::moe_sort(
-                            s,
-                            self.ws.router_idx.as_ptr() as *const i32,
-                            self.ws.dst2src.as_ptr() as *mut i32,
-                            self.ws.src2dst.as_ptr() as *mut i32,
-                            self.ws.pair_token.as_ptr() as *mut i32,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            self.ws.tile_expert.as_ptr() as *mut i32,
-                            self.ws.tile_start.as_ptr() as *mut i32,
-                            self.ws.tile_count.as_ptr() as *mut i32,
-                            t,
-                            e,
-                            top_k,
-                            bm,
-                        )
-                        .map_err(|er| format!("v{v} moe_sort: {er}"))?;
-                        inkling2_mma::quant_mxfp8(
-                            s,
-                            self.ws.x_mlp.as_ptr() as *const c_void,
-                            self.ws.x_q.as_ptr(),
-                            self.ws.x_s.as_ptr(),
-                            t,
-                            h,
-                        )
-                        .map_err(|er| format!("v{v} quant_mxfp8: {er}"))?;
-                        inkling2_mma::moe_gemm_mxfp8(
-                            s,
-                            self.ws.x_q.as_ptr() as *const c_void,
-                            self.ws.x_s.as_ptr() as *const c_void,
-                            w13_q,
-                            w13_s,
-                            self.ws.tile_expert.as_ptr() as *const i32,
-                            self.ws.tile_start.as_ptr() as *const i32,
-                            self.ws.tile_count.as_ptr() as *const i32,
-                            self.ws.pair_token.as_ptr() as *const i32,
-                            self.ws.w13_out.as_ptr(),
-                            2 * i_dim,
-                            h,
-                            max_tiles,
-                            bm,
-                        )
-                        .map_err(|er| format!("v{v} moe_gemm_mxfp8 w13: {er}"))?;
-                        inkling2_mma::swiglu_quant_mxfp8(
-                            s,
-                            self.ws.w13_out.as_ptr() as *const c_void,
-                            self.ws.mid_q.as_ptr(),
-                            self.ws.mid_s.as_ptr(),
-                            t * top_k,
-                            i_dim,
-                            gate_cap,
-                            up_cap,
-                            false,
-                        )
-                        .map_err(|er| format!("v{v} swiglu_quant_mxfp8: {er}"))?;
-                        inkling2_mma::moe_gemm_mxfp8(
-                            s,
-                            self.ws.mid_q.as_ptr() as *const c_void,
-                            self.ws.mid_s.as_ptr() as *const c_void,
-                            w2_q,
-                            w2_s,
-                            self.ws.tile_expert.as_ptr() as *const i32,
-                            self.ws.tile_start.as_ptr() as *const i32,
-                            self.ws.tile_count.as_ptr() as *const i32,
-                            std::ptr::null(),
-                            self.ws.w2_out.as_ptr(),
-                            h,
-                            i_dim,
-                            max_tiles,
-                            bm,
-                        )
-                        .map_err(|er| format!("v{v} moe_gemm_mxfp8 w2: {er}"))?;
-                        inkling2_mma::moe_combine(
-                            s,
-                            self.ws.w2_out.as_ptr() as *const c_void,
-                            self.ws.src2dst.as_ptr() as *const i32,
-                            self.ws.router_w_f32.as_ptr() as *const f32,
-                            self.ws.moe_out.as_ptr(),
-                            t,
-                            top_k,
-                            h,
-                        )
-                        .map_err(|er| format!("v{v} moe_combine: {er}"))?;
-                    }
-                }
+                self.visit_experts_mxfp8(rt, v, t, w13_q, w2_q, s13, s2)?;
             }
             _ => return Err(format!("v{v}: mismatched w13/w2 QuantFormat")),
         }
 
         rt.cap(&format!("v{v}.moe_out"), self.ws.moe_out.as_ptr(), t * h);
 
+        Ok(())
+    }
+
+    fn visit_mlp_out(&self, rt: &Runtime, v: usize, phys: usize, t: usize) -> Result<(), String> {
+        let lw = &self.w.layers[phys];
+        let h = self.cfg.hidden_size;
+        let s = &rt.stream;
+        let seq_ids = self.ws.slots.as_ptr() as *const i32;
+        let positions = self.ws.positions.as_ptr() as *const i32;
         // ---- 7. mlp_sconv + residual -> partial (BF16) ------------------
         if rt.recording {
             let rec = self
