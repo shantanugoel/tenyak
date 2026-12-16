@@ -96,7 +96,7 @@ and the pre-split `BENCH.md` with full methods and profiles are in git:
 | Sector-aware expert staging (FP8 MoE; Inkling NVFP4/MXFP8 block scales) | **rejected** (measured): loads are sector-exact; DRAM traffic 1.00–1.05× the bytes needed (FP8 gate/up 1.16×, from re-read activations: ≤ 2.5% of prefill); memory throughput 30–50% | #67 |
 | Fused hyper-connection prefill (2 kernels per mix) | **adopted**: 218 → 91 ms per 4096-row call | 3d1cc96 |
 | `hc_post` fused into the next down projection | **rejected**: 4.44 vs 2.70 + 1.92 ms, no end-to-end gain | fccb1fe |
-| HC tile sweep (BMX, stages) | **rejected**: defaults best (3.81 ms vs 3.96–4.82) | — |
+| HC tile sweep (BMX, stages) | **rejected**: defaults best (3.81 ms vs 3.96–4.82) | old: `kernels/tenyak_hc.cu` |
 | QSA TC attention: 3-stage K/V pipeline; 64-group scorer tiles | **rejected**: no gain; does not fit 99 KB smem | — |
 | Coded tensor-core GEMM for M > 16 (drop raw BF16) | **rejected** (measured, NO-GO; bar ≤ 1.02× cuBLASLt): the coded `mma.sync` GEMM takes 1.10–1.59× cuBLASLt's time at M=32 and 1.6–3.2× at M ≥ 128 on A in_proj_qkv / B in_proj_z / C out_proj (its raw twin is already 1.10–1.32× the best cuBLASLt candidate at M ≥ 1024; the T=1 layout is no faster: decode, not sectors); only `lm_head` wins, at M=32 (0.85×). Decode-to-scratch + cuBLASLt (bit-identical): +4–9% at M ≥ 8192 (prefill +1.37% at 8192, +0.66% at 16384), 1.4–1.7× at M=1024. Side result: `coded_max_m(2)` 8 → 16 pays (KS-2 coded / raw 0.87–0.94 at M=9–16) | #74, 223a75d |
 
