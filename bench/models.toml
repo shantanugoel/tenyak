@@ -51,23 +51,25 @@ row_budget = 16384
 prefill_chunk = 1024
 passes = 2
 
-# drafters: the env that enables each one, and the variants the gate overlays
+# drafters: the engine settings that select each one (`gate_models.engine_args`
+# turns them into flags), and the variants the gate overlays.  No settings means the
+# checks' default, `--drafter mtp`: the checkpoint's own drafter.
 [drafters.plain]
-env = { TENYAK_SPEC_K = "0" }
+engine = { spec_k = 0 }
 
 [drafters.mtp]
-env = {}
+engine = {}
 
 [drafters.dflash]
 path = "models/dflash2"
-env = { TENYAK_DFLASH = "models/dflash2" }
-# Engine::new skips the MTP head when TENYAK_DFLASH is set, so the two unpaired
-# checks (prefixcheck, forkcheck) run with the head back on.
-with_head = { TENYAK_MTP = "1" }
+engine = { drafter = "dflash2", drafter_dir = "models/dflash2" }
+# `--drafter dflash2` plans no MTP head, so the two unpaired checks (prefixcheck,
+# forkcheck) add it back.
+with_head = { mtp_head = true }
 fp8_drafter = { TENYAK_DFLASH_FP8 = "1" }
 
 [drafters.dspark]
-env = {}
+engine = {}
 
 # tiny fixtures: one family per architecture, shared by every checkpoint of it
 [tiny.qwen]

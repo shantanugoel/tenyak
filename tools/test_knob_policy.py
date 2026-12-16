@@ -391,7 +391,7 @@ class KnobPolicyTest(unittest.TestCase):
         g.tiny_items()
         for name, (cmd, env, pattern) in g.tiny_specs.items():
             mod.merge_env(g.env, env or {})
-        mod.merge_env(mod.CPU_ENV, mod.DFLASH_ENV, mod.DFLASH_MTP_ENV, mod.DFLASH_FP8_ENV)
+        mod.merge_env(mod.CPU_ENV, mod.DFLASH_FP8_ENV)
 
     def test_run_conflict_fails_the_step(self):
         mod = gate_module(self.root())
@@ -423,24 +423,6 @@ class KnobPolicyTest(unittest.TestCase):
         rc, out = g._run("another step", ["python3", "-c", "print('ran')"], env={ns: "max-layers=3"})
         self.assertEqual(rc, 0)
         self.assertIn("ran", out)
-
-    def test_manifest_env_conflict_is_a_manifest_error(self):
-        mod = gate_module(self.root())
-        ns = "TENYAK_" + "CHECK"
-        catalog = json.loads(json.dumps(mod.CATALOG))
-        dflash = catalog["drafters"]["dflash"]
-        dflash["env"][ns] = "max-layers=3"
-        dflash["with_head"][ns] = "max-layers=4"
-        with self.assertRaises(mod.gate_models.ManifestError) as x:
-            mod._project(catalog)
-        text = str(x.exception)
-        self.assertIn("bench/models.toml", text)
-        self.assertIn("max-layers", text)
-        self.assertNotIn("=3", text)
-        self.assertNotIn("=4", text)
-        # and the same merge is fine when the two sides agree
-        dflash["with_head"][ns] = "max-layers=3"
-        self.assertEqual(mod._project(catalog)["DFLASH_MTP_ENV"][ns], "max-layers=3")
 
     def test_stray_namespace_is_refused(self):
         root = self.root(name="stray-ns")

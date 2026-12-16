@@ -36,6 +36,13 @@ VERSION = 1
 # the gate's stages, in run order (tools/gate asserts it has exactly these)
 STAGES = ("unit", "fast", "cpu", "sanitize", "correct", "exact", "fp8", "inkling", "perf")
 KV_DTYPES = ("bf16", "fp8", "nvfp4")
+# what a drafter or a gate row may ask of the engine (#121), in command-line order; checkkit
+# parses these flags in every bench and check
+ENGINE_SETTINGS = ("drafter", "drafter_dir", "mtp_head", "spec_k", "kv_dtype", "kv_cache_gb")
+ENGINE_FLAGS = {"drafter": "--drafter", "drafter_dir": "--drafter-dir", "mtp_head": "--mtp-head",
+                "spec_k": "--spec-k", "kv_dtype": "--kv-cache-dtype", "kv_cache_gb": "--kv-cache-gb"}
+ENGINE_DRAFTERS = ("mtp", "off", "dflash2")
+SPEC_MAX_K = 7
 PROMPT_SOURCES = ("ids", "json")
 KV_ROWS = ("nll", "kld", "tail", "spec")
 # not in the index and not ours: only these prefixes are exempt from validate_tracked
@@ -59,7 +66,7 @@ _MODEL_REQUIRED = ("label", "path", "arch", "tiny", "oracles", "prefix", "primar
                    "stages", "sets", "prompt_source", "drafters", "kv_dtypes", "kv_rows", "holder")
 _PRESET_KEYS = {"model", "slots", "min_mem_available_gib", "max_context_tokens", "decode", "prefill",
                 "multibench", "quality", "mixed", "mixed_drafter", "mixed_tol_pct"}
-_DRAFTER_KEYS = {"path", "env", "with_head", "fp8_drafter"}
+_DRAFTER_KEYS = {"path", "engine", "with_head", "fp8_drafter"}
 _TINY_KEYS = {"paths", "goldens", "tokenizer", "not_applicable"}
 # the mixed-load workload (#105): one table for every preset, and per preset the
 # metrics it gates, the drafter the server's `--drafter auto` would run, and
@@ -81,6 +88,61 @@ class ManifestError(Exception):
 
 def _err(key, problem):
     raise ManifestError(f"{MANIFEST}: {key}: {problem}")
+
+
+# ---- engine settings -----------------------------------------------------
+def engine_args(settings):
+    """The flags asking a bench or check binary for `settings`; the only place a
+    setting becomes a command line."""
+    settings = settings or {}
+    unknown = sorted(set(settings) - set(ENGINE_SETTINGS))
+    if unknown:
+        raise ValueError(f"unknown engine setting(s): {', '.join(unknown)}")
+    argv = []
+    for k in ENGINE_SETTINGS:
+        if k not in settings:
+            continue
+        if k != "mtp_head":
+            argv += [ENGINE_FLAGS[k], str(settings[k])]
+        elif settings[k]:
+            argv.append(ENGINE_FLAGS[k])
+    return argv
+
+
+def takes_engine_flags(root, sha):
+    """Whether the benches built from commit `sha` take the engine flags (#121).  An older
+    ctxbench ignores them and would be measured with the wrong engine, so such a build is
+    not compared."""
+    return subprocess.run(["git", "cat-file", "-e", f"{sha}:crates/tenyak-engine/src/checkkit.rs"],
+                          cwd=root, capture_output=True).returncode == 0
+
+
+def _engine(table, key):
+    """Validate one settings table's values (not how they combine)."""
+    _table(table, key, "a table of engine settings")
+    for k, v in table.items():
+        at = f"{key}.{k}"
+        if k not in ENGINE_SETTINGS:
+            _err(at, f"is not an engine setting ({', '.join(ENGINE_SETTINGS)})")
+        if k == "drafter" and v not in ENGINE_DRAFTERS:
+            _err(at, f"must be one of {', '.join(ENGINE_DRAFTERS)}, not {v!r}")
+        elif k == "drafter_dir":
+            _relpath(v, at)
+        elif k == "mtp_head" and v is not True:
+            _err(at, f"must be true or absent, not {v!r}")
+        elif k == "spec_k" and not 0 <= _int(v, at) <= SPEC_MAX_K:
+            _err(at, f"must be 0..={SPEC_MAX_K}, not {v}")
+        elif k == "kv_dtype" and v not in KV_DTYPES:
+            _err(at, f"must be one of {', '.join(KV_DTYPES)}, not {v!r}")
+        elif k == "kv_cache_gb" and not (isinstance(v, (int, float)) and not isinstance(v, bool)
+                                         and math.isfinite(v) and v > 0):
+            _err(at, f"must be a positive number, not {v!r}")
+
+
+def _engine_combines(settings, key):
+    for k in ("drafter_dir", "mtp_head"):
+        if k in settings and settings.get("drafter") != "dflash2":
+            _err(f"{key}.{k}", 'needs drafter = "dflash2"')
 
 
 # ---- parsing -------------------------------------------------------------
@@ -181,21 +243,25 @@ def _validate(raw):
         key = f"drafters.{name}"
         _table(d, key)
         _known(d, key, _DRAFTER_KEYS)
-        if "env" not in d:
-            _err(f"{key}.env", "is required (a drafter with no engine overrides declares an empty table)")
-        for field in ("env", "with_head", "fp8_drafter"):
-            if field in d:
-                _table(d[field], f"{key}.{field}", "a table of string values")
-                for k, v in d[field].items():
-                    if not k.startswith("TENYAK_"):
-                        _err(f"{key}.{field}.{k}", "a drafter override must be a TENYAK_* engine variable")
-                    if SECRET_RE.search(k):
-                        _err(f"{key}.{field}.{k}", "a secret-named variable cannot be a drafter override")
-                    _str(v, f"{key}.{field}.{k}")
+        if "engine" not in d:
+            _err(f"{key}.engine", "is required (a drafter with no engine overrides declares an empty table)")
+        _engine(d["engine"], f"{key}.engine")
+        _engine_combines(d["engine"], f"{key}.engine")
+        if "with_head" in d:
+            _engine(d["with_head"], f"{key}.with_head")
+            _engine_combines({**d["engine"], **d["with_head"]}, f"{key}.with_head")
+        if "fp8_drafter" in d:  # not a flag: the FP8 drafter is still a knob
+            _table(d["fp8_drafter"], f"{key}.fp8_drafter", "a table of string values")
+            for k, v in d["fp8_drafter"].items():
+                if not k.startswith("TENYAK_"):
+                    _err(f"{key}.fp8_drafter.{k}", "a drafter override must be a TENYAK_* engine variable")
+                if SECRET_RE.search(k):
+                    _err(f"{key}.fp8_drafter.{k}", "a secret-named variable cannot be a drafter override")
+                _str(v, f"{key}.fp8_drafter.{k}")
         if "path" in d:
             _relpath(d["path"], f"{key}.path")
-            if d.get("env", {}).get("TENYAK_DFLASH") not in (None, d["path"]):
-                _err(f"{key}.path", f"must be the path TENYAK_DFLASH enables ({d['env']['TENYAK_DFLASH']})")
+            if d["engine"].get("drafter_dir") not in (None, d["path"]):
+                _err(f"{key}.path", f"must be engine.drafter_dir ({d['engine']['drafter_dir']})")
 
     tiny = _table(raw.get("tiny"), "tiny")
     for name, t in tiny.items():

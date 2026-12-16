@@ -1,29 +1,58 @@
 {
   "schema_version": 1,
   "tool": "multibench",
-  "started_unix_s": 1797289076,
+  "started_unix_s": 1797414268,
   "provenance": {
-    "kernel_id": "3525e6e561c52d0fdcbd76234e5fed95c6e3f849e1986e422f9d914408032daa",
+    "kernel_id": "7959cf847edf3e02c43761343a77b7e8e1a66045c6f75c7f6c3af2d7c682c02e",
     "numerics_epoch": 1,
-    "lt_table_hash": "e679351a246e3d15db0d40a45199f1e85b0e699ce684dab84acf221e20fd8322",
-    "git_sha": "1b7c72258ac76a326bf4f19efc8e6f979202f753",
+    "lt_table_hash": "bec058615ca832ccbcfbb5eebd66b50c2c7c143c0b5ff171e0ff052c1558cbf2",
+    "git_sha": "d18bcb1d68ec610cc7c505f64ed86e83a1057281",
     "dirty": false,
     "model_fingerprint": "2a18a90ec5e64083f21144bef763d76322156d5f6f3f9bca89f5bb0141147da0",
     "knobs": {
-      "TENYAK_SPEC_K": "0"
+      "TENYAK_SPEC_MTP_K": "1"
     },
     "coded": {
       "phase": "ready",
       "matrices": 279,
-      "ready_s": 0.259307659
+      "ready_s": 0.232937498
     },
-    "mem_available_start_gib": 114.6339111328125,
-    "mem_available_min_gib": 40.66808319091797,
+    "mem_available_start_gib": 115.32477188110352,
+    "mem_available_min_gib": 41.080020904541016,
     "gpu_clock_mhz": 2093,
     "mem_clock_mhz": null,
     "cublaslt_version": 130101,
     "kv_dtype": "bf16",
-    "holder_mapped": false
+    "holder_mapped": false,
+    "engine": {
+      "arch": "Qwen4Moe",
+      "max_tokens": 118,
+      "slots": 2,
+      "max_len": 147,
+      "logits_rows": 16,
+      "kv_dtype": "bf16",
+      "kv_pool": null,
+      "drafter": {
+        "head": true,
+        "dflash2": false
+      },
+      "spec_k": 0,
+      "check": {
+        "graph_max_t": 64,
+        "moed_max_t": 16,
+        "qsa_select": null,
+        "qsa_score_ws_mib": null
+      },
+      "warm": {
+        "mode": 1,
+        "threads": 16,
+        "window": 24
+      },
+      "dflash_fp8": false,
+      "mrope_pool": null,
+      "vision_patches": null,
+      "prefix": null
+    }
   },
   "metrics": {
     "prompt_tokens": [
@@ -58,20 +87,20 @@
       }
     ],
     "summary": {
-      "cold_tps": 19.970870649739243,
-      "steady_mean_tps": 53.121317957504445,
-      "steady_min_tps": 53.121317957504445,
-      "steady_max_tps": 53.121317957504445
+      "cold_tps": 23.446216205015894,
+      "steady_mean_tps": 55.78513539400353,
+      "steady_min_tps": 55.78513539400353,
+      "steady_max_tps": 55.78513539400353
     },
     "passes": [
       {
         "pass": 1,
         "steady": false,
         "barrier_s": null,
-        "prefill_first_ms": 6059.951511,
+        "prefill_first_ms": 5881.189179,
         "decode_tokens": 126,
-        "decode_ms": 6309.189129,
-        "decode_tps": 19.970870649739243,
+        "decode_ms": 5374.0014550000005,
+        "decode_tps": 23.446216205015894,
         "steps": 63,
         "spec_steps": 0,
         "drafts": 0,
@@ -80,7 +109,7 @@
           "before": {
             "resident": false,
             "warming": true,
-            "resident_gib": 2.6700348183512688,
+            "resident_gib": 2.0860024988651276,
             "coded": "pending",
             "coded_matrices": 0,
             "coded_ready_s": null,
@@ -89,7 +118,7 @@
           "after": {
             "resident": false,
             "warming": true,
-            "resident_gib": 66.02382420748472,
+            "resident_gib": 66.22108983248472,
             "coded": "pending",
             "coded_matrices": 0,
             "coded_ready_s": null,
@@ -120,11 +149,11 @@
       {
         "pass": 2,
         "steady": true,
-        "barrier_s": 0.440835126,
-        "prefill_first_ms": 209.144644,
+        "barrier_s": 0.394780236,
+        "prefill_first_ms": 198.79635100000002,
         "decode_tokens": 126,
-        "decode_ms": 2371.929102,
-        "decode_tps": 53.121317957504445,
+        "decode_ms": 2258.6662039999997,
+        "decode_tps": 55.78513539400353,
         "steps": 63,
         "spec_steps": 0,
         "drafts": 0,
@@ -136,7 +165,7 @@
             "resident_gib": 67.69374608248472,
             "coded": "ready",
             "coded_matrices": 279,
-            "coded_ready_s": 0.259307659,
+            "coded_ready_s": 0.232937498,
             "graphs": 0
           },
           "after": {
@@ -145,7 +174,7 @@
             "resident_gib": 67.69374608248472,
             "coded": "ready",
             "coded_matrices": 279,
-            "coded_ready_s": 0.259307659,
+            "coded_ready_s": 0.232937498,
             "graphs": 1
           }
         },

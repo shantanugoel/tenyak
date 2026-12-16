@@ -139,8 +139,8 @@ EXPECTED_CALLS = [
      ["./target/release/graphcheck", "models/qwen4-35b-a3b"],
      [], True, None, 3600),
     ("graphcheck head off",
-     ["./target/release/graphcheck", "models/qwen4-35b-a3b"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, None, 3600),
+     ["./target/release/graphcheck", "models/qwen4-35b-a3b", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, None, 3600),
     ("visioncheck",
      ["./target/release/visioncheck", "models/qwen4-35b-a3b", "refdata/oracle/vision", "--fp32", "refdata/oracle/vision-fp32", "--capture-blocks", "0,6,13,20,26", "--neg-control"],
      [], True, None, 3600),
@@ -172,23 +172,23 @@ EXPECTED_CALLS = [
      ["./target/release/logprobcheck", "models/qwen4-35b-a3b", "--golden", "refdata/oracle/real-bf16"],
      [], True, 'models/qwen4-35b-a3b', 3600),
     ("schedcheck spec DFlash2",
-     ["./target/release/schedcheck", "models/qwen4-35b-a3b", "--spec-only"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/schedcheck", "models/qwen4-35b-a3b", "--spec-only", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("schedcheck spec DFlash2 FP8 drafter",
-     ["./target/release/schedcheck", "models/qwen4-35b-a3b", "--spec-only"],
-     [("TENYAK_DFLASH", "models/dflash2"), ("TENYAK_DFLASH_FP8", "1")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/schedcheck", "models/qwen4-35b-a3b", "--spec-only", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [("TENYAK_DFLASH_FP8", "1")], True, 'models/qwen4-35b-a3b', 3600),
     ("structcheck DFlash2",
-     ["./target/release/structcheck", "models/qwen4-35b-a3b"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/structcheck", "models/qwen4-35b-a3b", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("logprobcheck DFlash2",
-     ["./target/release/logprobcheck", "models/qwen4-35b-a3b", "--spec-only"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/logprobcheck", "models/qwen4-35b-a3b", "--spec-only", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("prefixcheck",
-     ["./target/release/prefixcheck", "models/qwen4-35b-a3b"],
-     [("TENYAK_DFLASH", "models/dflash2"), ("TENYAK_MTP", "1")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/prefixcheck", "models/qwen4-35b-a3b", "--drafter", "dflash2", "--drafter-dir", "models/dflash2", "--mtp-head"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("forkcheck",
-     ["./target/release/forkcheck", "models/qwen4-35b-a3b"],
-     [("TENYAK_DFLASH", "models/dflash2"), ("TENYAK_MTP", "1")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/forkcheck", "models/qwen4-35b-a3b", "--drafter", "dflash2", "--drafter-dir", "models/dflash2", "--mtp-head"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("kvpoolcheck",
      ["./target/release/kvpoolcheck", "models/qwen4-35b-a3b"],
      [], True, 'models/qwen4-35b-a3b', 3600),
@@ -199,8 +199,8 @@ EXPECTED_CALLS = [
      ["./target/release/mmcheck", "models/qwen4-35b-a3b", "refdata/mm/ref", "--spec", "96"],
      [], True, 'models/qwen4-35b-a3b', 3600),
     ("mmcheck --spec DFlash2",
-     ["./target/release/mmcheck", "models/qwen4-35b-a3b", "refdata/mm/ref", "--spec", "96"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/mmcheck", "models/qwen4-35b-a3b", "refdata/mm/ref", "--spec", "96", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("mmcheck video",
      ["./target/release/mmcheck", "models/qwen4-35b-a3b", "refdata/mm/video-ref"],
      [], True, 'models/qwen4-35b-a3b', 3600),
@@ -208,8 +208,8 @@ EXPECTED_CALLS = [
      ["./target/release/mmcheck", "models/qwen4-35b-a3b", "refdata/mm/video-ref", "--spec", "96"],
      [], True, 'models/qwen4-35b-a3b', 3600),
     ("mmcheck video --spec DFlash2",
-     ["./target/release/mmcheck", "models/qwen4-35b-a3b", "refdata/mm/video-ref", "--spec", "96"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/mmcheck", "models/qwen4-35b-a3b", "refdata/mm/video-ref", "--spec", "96", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("nllcheck kv bf16 2048",
      ["./target/release/nllcheck", "models/qwen4-35b-a3b", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--save", "<run>/run/nll-kv-bf16-2048.txt", "--decode", "256"],
      [], True, 'models/qwen4-35b-a3b', 3600),
@@ -217,56 +217,56 @@ EXPECTED_CALLS = [
      ["./target/release/nllcheck", "models/qwen4-35b-a3b", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "1024", "--cmp", "<run>/run/nll-kv-bf16-2048.txt", "--decode", "256"],
      [], True, 'models/qwen4-35b-a3b', 3600),
     ("nllcheck kv fp8 2048",
-     ["./target/release/nllcheck", "models/qwen4-35b-a3b", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--cmp", "<run>/run/nll-kv-bf16-2048.txt", "--decode", "256"],
-     [("TENYAK_KV_DTYPE", "fp8")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/nllcheck", "models/qwen4-35b-a3b", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--cmp", "<run>/run/nll-kv-bf16-2048.txt", "--decode", "256", "--kv-cache-dtype", "fp8"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("multibench kv fp8 2x-plain",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--save", "<run>/run/kv-fp8-2x-plain", "--repeat", "1"],
-     [("TENYAK_KV_DTYPE", "fp8"), ("TENYAK_SPEC_K", "0")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--save", "<run>/run/kv-fp8-2x-plain", "--repeat", "1", "--spec-k", "0", "--kv-cache-dtype", "fp8"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("multibench kv fp8 2x-mtp",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/kv-fp8-2x-plain", "--repeat", "1"],
-     [("TENYAK_KV_DTYPE", "fp8")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/kv-fp8-2x-plain", "--repeat", "1", "--kv-cache-dtype", "fp8"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("multibench kv fp8 2x-dflash",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/kv-fp8-2x-plain", "--repeat", "1"],
-     [("TENYAK_DFLASH", "models/dflash2"), ("TENYAK_KV_DTYPE", "fp8")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/kv-fp8-2x-plain", "--repeat", "1", "--drafter", "dflash2", "--drafter-dir", "models/dflash2", "--kv-cache-dtype", "fp8"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("nllcheck kv nvfp4 2048",
-     ["./target/release/nllcheck", "models/qwen4-35b-a3b", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--cmp", "<run>/run/nll-kv-bf16-2048.txt", "--decode", "256"],
-     [("TENYAK_KV_DTYPE", "nvfp4")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/nllcheck", "models/qwen4-35b-a3b", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--cmp", "<run>/run/nll-kv-bf16-2048.txt", "--decode", "256", "--kv-cache-dtype", "nvfp4"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("multibench kv nvfp4 2x-plain",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--save", "<run>/run/kv-nvfp4-2x-plain", "--repeat", "1"],
-     [("TENYAK_KV_DTYPE", "nvfp4"), ("TENYAK_SPEC_K", "0")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--save", "<run>/run/kv-nvfp4-2x-plain", "--repeat", "1", "--spec-k", "0", "--kv-cache-dtype", "nvfp4"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("multibench kv nvfp4 2x-mtp",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/kv-nvfp4-2x-plain", "--repeat", "1"],
-     [("TENYAK_KV_DTYPE", "nvfp4")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/kv-nvfp4-2x-plain", "--repeat", "1", "--kv-cache-dtype", "nvfp4"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("multibench kv nvfp4 2x-dflash",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/kv-nvfp4-2x-plain", "--repeat", "1"],
-     [("TENYAK_DFLASH", "models/dflash2"), ("TENYAK_KV_DTYPE", "nvfp4")], True, 'models/qwen4-35b-a3b', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/kv-nvfp4-2x-plain", "--repeat", "1", "--drafter", "dflash2", "--drafter-dir", "models/dflash2", "--kv-cache-dtype", "nvfp4"],
+     [], True, 'models/qwen4-35b-a3b', 3600),
     ("multibench 4x-plain",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/multi/4x-plain"],
-     [("TENYAK_SPEC_K", "0")], True, None, 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/multi/4x-plain", "--spec-k", "0"],
+     [], True, None, 3600),
     ("multibench 4x-mtp",
      ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/multi/4x-plain"],
      [], True, None, 3600),
     ("multibench 4x-dflash",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/multi/4x-plain"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, None, 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/multi/4x-plain", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, None, 3600),
     ("multibench 2x-plain",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--save", "<run>/run/multi/2x-plain"],
-     [("TENYAK_SPEC_K", "0")], True, None, 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--save", "<run>/run/multi/2x-plain", "--spec-k", "0"],
+     [], True, None, 3600),
     ("multibench 2x-mtp",
      ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/multi/2x-plain"],
      [], True, None, 3600),
     ("multibench 2x-dflash",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/multi/2x-plain"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, None, 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/multi/2x-plain", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, None, 3600),
     ("multibench 1x-plain",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/multi/1x-plain"],
-     [("TENYAK_SPEC_K", "0")], True, None, 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/multi/1x-plain", "--spec-k", "0"],
+     [], True, None, 3600),
     ("multibench 1x-mtp",
      ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/multi/1x-plain"],
      [], True, None, 3600),
     ("multibench 1x-dflash",
-     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/multi/1x-plain"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, None, 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/multi/1x-plain", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, None, 3600),
     ("qwen4 fp8 config test",
      ["cargo", "test", "--release", "-q", "-p", "tenyak-model", "--test", "qwen4_fp8_config", "--", "--nocapture"],
      [("CUDA_VISIBLE_DEVICES", ""), ("TENYAK_HOLD", "0")], False, 'default', 3600),
@@ -283,44 +283,44 @@ EXPECTED_CALLS = [
      ["./target/release/nllcheck", "models/qwen4-35b-a3b-fp8", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--cmp", "<run>/run/nll-bf16-2048.txt", "--kld-cmp", "<run>/run/kld-bf16-2048.txt"],
      [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_4x-plain",
-     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/fp8_multi/4x-plain"],
-     [("TENYAK_SPEC_K", "0")], True, 'models/qwen4-35b-a3b-fp8', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/fp8_multi/4x-plain", "--spec-k", "0"],
+     [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_4x-mtp",
      ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/4x-plain"],
      [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_4x-dflash",
-     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/4x-plain"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, 'models/qwen4-35b-a3b-fp8', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/4x-plain", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_2x-plain",
-     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--save", "<run>/run/fp8_multi/2x-plain"],
-     [("TENYAK_SPEC_K", "0")], True, 'models/qwen4-35b-a3b-fp8', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--save", "<run>/run/fp8_multi/2x-plain", "--spec-k", "0"],
+     [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_2x-mtp",
      ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/2x-plain"],
      [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_2x-dflash",
-     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/2x-plain"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, 'models/qwen4-35b-a3b-fp8', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids,bench/prompts/code.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/2x-plain", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_1x-plain",
-     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/fp8_multi/1x-plain"],
-     [("TENYAK_SPEC_K", "0")], True, 'models/qwen4-35b-a3b-fp8', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/fp8_multi/1x-plain", "--spec-k", "0"],
+     [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_1x-mtp",
      ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/1x-plain"],
      [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("multibench fp8_1x-dflash",
-     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/1x-plain"],
-     [("TENYAK_DFLASH", "models/dflash2")], True, 'models/qwen4-35b-a3b-fp8', 3600),
+     ["./target/release/multibench", "models/qwen4-35b-a3b-fp8", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/fp8_multi/1x-plain", "--drafter", "dflash2", "--drafter-dir", "models/dflash2"],
+     [], True, 'models/qwen4-35b-a3b-fp8', 3600),
     ("inkling store test (real checkpoint)",
      ["cargo", "test", "--release", "-q", "-p", "tenyak-model", "--test", "inkling2_store", "--", "--nocapture"],
      [("CUDA_VISIBLE_DEVICES", ""), ("TENYAK_HOLD", "0")], False, 'default', 3600),
     ("multibench inkling_4x-plain",
-     ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/inkling_multi/4x-plain"],
-     [("TENYAK_SPEC_K", "0")], True, None, 3600),
+     ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/inkling_multi/4x-plain", "--spec-k", "0"],
+     [], True, None, 3600),
     ("multibench inkling_4x-dspark",
      ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/inkling_multi/4x-plain"],
      [], True, None, 3600),
     ("multibench inkling_1x-plain",
-     ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/inkling_multi/1x-plain"],
-     [("TENYAK_SPEC_K", "0")], True, None, 3600),
+     ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/inkling_multi/1x-plain", "--spec-k", "0"],
+     [], True, None, 3600),
     ("multibench inkling_1x-dspark",
      ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/inkling_multi/1x-plain"],
      [], True, None, 3600),
@@ -367,14 +367,14 @@ EXPECTED_CALLS = [
      ["./target/release/nllcheck", "models/inkling-2-mini", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "1024", "--cmp", "<run>/run/ink-nll-kv-bf16.txt", "--kld-cmp", "<run>/run/ink-kld-kv-bf16.txt", "--decode", "256"],
      [], True, None, 3600),
     ("nllcheck inkling kv fp8 2048",
-     ["./target/release/nllcheck", "models/inkling-2-mini", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--cmp", "<run>/run/ink-nll-kv-bf16.txt", "--kld-cmp", "<run>/run/ink-kld-kv-bf16.txt", "--decode", "256"],
-     [("TENYAK_KV_DTYPE", "fp8")], True, None, 3600),
+     ["./target/release/nllcheck", "models/inkling-2-mini", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--cmp", "<run>/run/ink-nll-kv-bf16.txt", "--kld-cmp", "<run>/run/ink-kld-kv-bf16.txt", "--decode", "256", "--kv-cache-dtype", "fp8"],
+     [], True, None, 3600),
     ("multibench inkling kv fp8 4x-plain",
-     ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/ink-kv-fp8-4x-plain", "--repeat", "1"],
-     [("TENYAK_KV_DTYPE", "fp8"), ("TENYAK_SPEC_K", "0")], True, None, 3600),
+     ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--save", "<run>/run/ink-kv-fp8-4x-plain", "--repeat", "1", "--spec-k", "0", "--kv-cache-dtype", "fp8"],
+     [], True, None, 3600),
     ("multibench inkling kv fp8 4x-dspark",
-     ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/ink-kv-fp8-4x-plain", "--repeat", "1"],
-     [("TENYAK_KV_DTYPE", "fp8")], True, None, 3600),
+     ["./target/release/multibench", "models/inkling-2-mini", "--prompts", "bench/prompts/analyze.ids,bench/prompts/zh.ids,refdata/prompts/longdoc.ids,bench/prompts/write.ids", "--decode", "256", "--cmp", "<run>/run/ink-kv-fp8-4x-plain", "--repeat", "1", "--kv-cache-dtype", "fp8"],
+     [], True, None, 3600),
     ("nllcheck inkling moed off 2048",
      ["./target/release/nllcheck", "models/inkling-2-mini", "--ids", "refdata/prompts/essay.ids", "--n", "6144", "--chunk", "2048", "--save", "<run>/run/ink-nll-moed0-2048.txt", "--kld-save", "<run>/run/ink-kld-moed0-2048.txt", "--decode", "512", "--kld-tail-stride", "1"],
      [("TENYAK_CHECK", "moed-max-t=0")], True, None, 3600),
@@ -476,8 +476,12 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(list(mod.DRAFTERS), ["plain", "mtp", "dflash"])
         self.assertEqual(list(mod.INK_DRAFTERS), ["plain", "dspark"])
         self.assertEqual(list(mod.MODELS), ["", "fp8_", "inkling_"])
-        self.assertEqual(mod.DFLASH_ENV, {"TENYAK_DFLASH": "models/dflash2"})
-        self.assertEqual(mod.DFLASH_MTP_ENV, {"TENYAK_DFLASH": "models/dflash2", "TENYAK_MTP": "1"})
+        dflash = {"drafter": "dflash2", "drafter_dir": "models/dflash2"}
+        self.assertEqual(mod.DFLASH_ENGINE, dflash)
+        self.assertEqual(mod.DFLASH_MTP_ENGINE, {**dflash, "mtp_head": True})
+        # plain keeps the checkpoint's drafter loaded with speculation off: not `drafter = "off"`
+        self.assertEqual(mod.PLAIN_ENGINE, {"spec_k": 0})
+        self.assertEqual(mod.DRAFTERS["plain"], {"spec_k": 0})
         self.assertEqual(mod.DFLASH_FP8_ENV, {"TENYAK_DFLASH_FP8": "1"})
         self.assertEqual(mod.KV_DTYPES, ["fp8", "nvfp4"])
         self.assertEqual(mod.INK_KV_DTYPES, ["fp8"])
@@ -529,8 +533,50 @@ class GateModelsTest(unittest.TestCase):
         self.assertEqual(mod.MIXED["long_len"], 65536)
         self.assertEqual(sorted(mod.MIXED_KEYS), sorted(k for p in c["presets"].values() for k in p["mixed"]))
         self.assertEqual(mod.MIXED_TOL, gm.mixed_tol(c))
-        self.assertEqual(mod.MIXED_ENV, {"": {"TENYAK_DFLASH": "models/dflash2"},
-                                         "fp8_": {"TENYAK_DFLASH": "models/dflash2"}, "inkling_": {}})
+        self.assertEqual(mod.MIXED_ENGINE, {"": dflash, "fp8_": dflash, "inkling_": {}})
+
+    # ---- engine settings (#121) -------------------------------------------
+    def gate_settings(self):
+        """Every settings combination a gate row asks for."""
+        mod = gate_module()
+        drafters = [*mod.DRAFTERS.values(), *mod.INK_DRAFTERS.values(), *mod.MIXED_ENGINE.values(),
+                    mod.DFLASH_ENGINE, mod.DFLASH_MTP_ENGINE, mod.PLAIN_ENGINE]
+        kv = [{}, mod.POOLED]
+        for dt in (*mod.KV_DTYPES, mod.INK_KV):
+            kv += [{"kv_dtype": dt}, {"kv_dtype": dt, **mod.POOLED}]
+        return [{**d, **k} for d in drafters for k in kv]
+
+    def test_engine_args_round_trip_every_gate_combination(self):
+        flags = {v: k for k, v in gm.ENGINE_FLAGS.items()}
+        for settings in self.gate_settings():
+            got, it = {}, iter(gm.engine_args(settings))
+            for a in it:
+                got[flags[a]] = "True" if flags[a] == "mtp_head" else next(it)
+            self.assertEqual(got, {k: str(v) for k, v in settings.items()}, settings)
+        self.assertEqual(gm.engine_args(None), [])
+        self.assertEqual(gm.engine_args({"drafter": "mtp", "mtp_head": False}), ["--drafter", "mtp"])
+        with self.assertRaises(ValueError):
+            gm.engine_args({"slots": 4})
+
+    def test_takes_engine_flags_reads_the_commit(self):
+        root = os.path.join(self.base, "tree")
+        os.makedirs(root)
+        for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "before the flags"]):
+            subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                            "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+        self.assertFalse(gm.takes_engine_flags(root, "HEAD"))
+        self.assertTrue(gm.takes_engine_flags(REAL_ROOT, "HEAD"))
+
+    def test_a_base_older_than_the_engine_flags_is_not_built(self):
+        mod = gate_module()
+        g = types.SimpleNamespace(base_commit=lambda metric: "HEAD", base_cache={})
+        with mock.patch.object(mod.gate_models, "takes_engine_flags", return_value=False), \
+                mock.patch.object(mod.subprocess, "run", wraps=subprocess.run) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            bins, _ = mod.Gate.base_bins(g)
+        self.assertIsNone(bins)
+        self.assertNotIn("worktree", [a for c in run.call_args_list for a in c.args[0]])
+        self.assertIn("predates the engine flags", out.getvalue())
 
     def test_pinned_models_presets_and_published_floors(self):
         """The three daily presets and the six published maxima: deleting both sides
@@ -728,7 +774,10 @@ class GateModelsTest(unittest.TestCase):
     def test_schema_rejects(self):
         """Every one of these is a manifest error that names the offending key."""
         def mtp_env(r):
-            r["drafters"]["mtp"]["env"] = {"TENYAK_API_KEY": "s3cret"}
+            r["drafters"]["dflash"]["fp8_drafter"] = {"TENYAK_API_KEY": "s3cret"}
+
+        def engine(**settings):
+            return lambda r: r["drafters"]["mtp"].__setitem__("engine", settings)
 
         def unknown_metric(r):
             r["presets"]["qwen_bf16"]["decode"] = ["decode_16k_ms", "decode_64k_ms"]
@@ -777,7 +826,7 @@ class GateModelsTest(unittest.TestCase):
             a["model"], b["model"] = b["model"], a["model"]
 
         def no_drafter_env(r):
-            del r["drafters"]["mtp"]["env"]
+            del r["drafters"]["mtp"]["engine"]
 
         def list_tiny(r):
             r["models"]["inkling"]["tiny"] = ["qwen"]
@@ -797,7 +846,18 @@ class GateModelsTest(unittest.TestCase):
         cases = [
             ("perf_order is not a permutation of model_order",
              lambda r: r.__setitem__("perf_order", ["qwen_bf16", "inkling"]), "perf_order"),
-            ("a secret-named drafter override", mtp_env, "drafters.mtp.env.TENYAK_API_KEY"),
+            ("a secret-named drafter override", mtp_env, "drafters.dflash.fp8_drafter.TENYAK_API_KEY"),
+            ("an unknown engine setting", engine(slots=4), "drafters.mtp.engine.slots"),
+            ("an unknown drafter", engine(drafter="auto"), "drafters.mtp.engine.drafter"),
+            ("a draft length over 7", engine(spec_k=8), "drafters.mtp.engine.spec_k"),
+            ("a draft length that is a string", engine(spec_k="0"), "drafters.mtp.engine.spec_k"),
+            ("a zero KV pool", engine(kv_cache_gb=0), "drafters.mtp.engine.kv_cache_gb"),
+            ("an unknown KV format", engine(kv_dtype="int4"), "drafters.mtp.engine.kv_dtype"),
+            ("a drafter directory without DFlash2", engine(drafter_dir="models/dflash2"),
+             "drafters.mtp.engine.drafter_dir"),
+            ("a head kept beside nothing", engine(mtp_head=True), "drafters.mtp.engine.mtp_head"),
+            ("a drafter path that is not the directory run",
+             lambda r: r["drafters"]["dflash"].__setitem__("path", "models/other"), "drafters.dflash.path"),
             ("an unknown speed metric", unknown_metric, "presets.qwen_bf16.decode"),
             ("an unsupported KV dtype", bad_kv, "models.inkling.kv_dtypes"),
             ("a 7 GiB memory floor", low_floor, "presets.qwen_bf16.min_mem_available_gib"),
@@ -813,7 +873,7 @@ class GateModelsTest(unittest.TestCase):
             ("an unknown key", unknown_key, "models.inkling.nope"),
             ("two checkpoints with one path", shared_path, "models.inkling.path"),
             ("a preset that is not named for its checkpoint", swap_preset_models, "presets.qwen_fp8.model"),
-            ("a drafter without env", no_drafter_env, "drafters.mtp.env"),
+            ("a drafter without engine settings", no_drafter_env, "drafters.mtp.engine"),
             ("a tiny reference that is not a string", list_tiny, "models.inkling.tiny"),
             ("an oracles reference that is not a string", list_oracles, "models.inkling.oracles"),
             ("a holder tag that is not a string", list_tag, "models.inkling.holder.tag"),
@@ -1090,7 +1150,8 @@ class GateModelsTest(unittest.TestCase):
             names.append(name)
             self.assertIn("--mixed", cmd)
             self.assertIn("--repeat", cmd)
-            self.assertEqual(env, mod.MIXED_ENV[""])
+            self.assertEqual(cmd[-4:], ["--drafter", "dflash2", "--drafter-dir", "models/dflash2"])
+            self.assertIsNone(env)
             return 0, self.MIXED_OUT
 
         g.run = run
@@ -1661,7 +1722,7 @@ class GateModelsTest(unittest.TestCase):
             seen.append(("boot", tag, model))
             return 3.0, 4.0, 5.0
 
-        def multibench(key, files, env, extra, model=None, bin_dir=None, hold="default", repeat=None):
+        def multibench(key, files, engine, extra, model=None, bin_dir=None, hold="default", repeat=None):
             seen.append(("multi", key, model))
             return 0, "", 6.0
 

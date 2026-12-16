@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REAL_ROOT = os.path.dirname(HERE)
@@ -378,6 +379,33 @@ class AbTest(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(runner.calls, [])
             self.assertIn("declare the same knobs", err)
+
+    def test_a_drafters_engine_settings_go_as_flags(self):
+        argv = self.argv(out_name="plain")
+        argv[argv.index("--drafter") + 1] = "plain"
+        code, runner, _, _, err = self.run_ab(argv, self.docs([100.0, 100.0], [100.0, 100.0]))
+        self.assertEqual(code, 0, err)
+        for got_argv, _ in runner.calls:
+            self.assertEqual(got_argv[-2:], ["--spec-k", "0"])
+
+    def test_a_commit_older_than_the_engine_flags_is_refused(self):
+        gm = AB.load_gate(REAL_ROOT).gate_models
+        with mock.patch.object(gm, "takes_engine_flags", return_value=False):
+            code, runner, _, _, err = self.run_ab(self.argv(out_name="old"),
+                                                  self.docs([100.0, 100.0], [100.0, 100.0]))
+        self.assertEqual(code, 3, err)
+        self.assertEqual(runner.calls, [])
+        self.assertIn("predates the engine flags", err)
+
+    def test_differing_engine_provenance_is_refused(self):
+        a, b = make_prov(engine={"spec_k": 2}), make_prov(engine={"spec_k": 1})
+        docs = self.docs([100.0, 100.0], [100.0, 100.0], prov_a=a, prov_b=b)
+        code, _, _, _, err = self.run_ab(self.argv(out_name="engine"), docs)
+        self.assertEqual(code, 3)
+        self.assertIn("engine differs", err)
+        docs = self.docs([100.0, 100.0], [100.0, 100.0], prov_a=a, prov_b=b)
+        code, _, _, _, err = self.run_ab(self.argv(out_name="allowed", allow_change="engine"), docs)
+        self.assertEqual(code, 0, err)
 
     def test_within_arm_drift_and_ready_s_clocks_memory_excluded(self):
         pa = [make_prov(coded={"phase": "ready", "matrices": 279, "ready_s": 0.1},

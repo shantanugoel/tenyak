@@ -28,7 +28,7 @@ GATE = os.path.join(ROOT, "tools", "gate")
 # too, and this file must not look like a reference to an unregistered name
 API_KEY = "TENYAK_" + "API_KEY"
 TOKEN = "TENYAK_" + "FAKE_TOKEN"
-SPEC_K = "TENYAK_" + "SPEC_K"
+SPEC_MTP_K = "TENYAK_" + "SPEC_MTP_K"
 
 # ---- the gate's own patterns, verbatim (see the drift guard) --------------
 PREFILL_TPS = r"prefill 1 x \d+ tokens: .*\(([0-9.]+) tok/s overall"
@@ -50,7 +50,9 @@ TEMPLATES = [PREFILL_TPS, DECODE_MS_PER_TOKEN, ENGINE_LOAD, FIRST_CHUNK, ALL_RES
 TOP = {"schema_version", "tool", "started_unix_s", "provenance", "metrics"}
 PROVENANCE = {"git_sha", "dirty", "kernel_id", "numerics_epoch", "lt_table_hash", "model_fingerprint",
               "knobs", "coded", "mem_available_start_gib", "mem_available_min_gib", "gpu_clock_mhz",
-              "mem_clock_mhz", "cublaslt_version", "kv_dtype", "holder_mapped"}
+              "mem_clock_mhz", "cublaslt_version", "kv_dtype", "holder_mapped", "engine"}
+ENGINE = {"arch", "max_tokens", "slots", "max_len", "logits_rows", "kv_dtype", "kv_pool", "drafter", "spec_k",
+          "check", "warm", "dflash_fp8", "mrope_pool", "vision_patches", "prefix"}
 CODED = {"phase", "matrices", "ready_s"}
 STATE = {"resident", "warming", "resident_gib", "coded", "coded_matrices", "coded_ready_s", "graphs"}
 GRAPHS = {"hits", "captures", "capture_failures", "misses_eager", "eager_steps_ungraphable", "flushes",
@@ -176,6 +178,9 @@ class ProvenanceTest(unittest.TestCase):
             for s in strings(load(tool + ".json")):
                 for bad in ("/home/", "canary", API_KEY, TOKEN, "redacted"):
                     self.assertNotIn(bad, s, f"{tool}: {bad} in {s!r}")
+            # the engine block holds no path at all, relative ones included
+            for s in strings(load(tool + ".json")["provenance"]["engine"]):
+                self.assertNotIn("/", s, f"{tool}: engine")
 
     # ---- the schema ------------------------------------------------------
 
@@ -214,8 +219,19 @@ class ProvenanceTest(unittest.TestCase):
             self.assert_int(p, "cublaslt_version")
             self.assertIn(p["kv_dtype"], ("bf16", "fp8", "nvfp4"))
             self.assertIsInstance(p["holder_mapped"], bool)
+            e = p["engine"]
+            self.assert_keys(e, ENGINE, f"{tool} engine")
+            self.assert_keys(e["drafter"], {"head", "dflash2"}, f"{tool} engine drafter")
+            self.assert_keys(e["check"], {"graph_max_t", "moed_max_t", "qsa_select", "qsa_score_ws_mib"},
+                             f"{tool} engine check")
+            self.assert_keys(e["warm"], {"mode", "threads", "window"}, f"{tool} engine warm")
+            self.assertEqual(e["kv_dtype"], p["kv_dtype"])
+            for k in ("max_tokens", "slots", "max_len", "logits_rows"):
+                self.assert_int(e, k)
+        # `--spec-k 0` is a flag, not a knob: it shows in the engine block
+        self.assertEqual(load("multibench.json")["provenance"]["engine"]["spec_k"], 0)
         # the positive control of the live secret run: a real knob is there, nothing else
-        self.assertEqual(load("multibench.json")["provenance"]["knobs"], {SPEC_K: "0"})
+        self.assertEqual(load("multibench.json")["provenance"]["knobs"], {SPEC_MTP_K: "1"})
         # the cross-tool check: one build, one kernel id in all three captures.  (The live
         # build's KERNEL_ID is compared in the test report, not here: a later kernel change
         # would otherwise fail this committed test.)

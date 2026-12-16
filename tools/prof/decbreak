@@ -7,7 +7,7 @@
 # Weights are made resident and the coded copy packed before the prefill
 # (`ctxbench --warm-first`), so the decode steps replay CUDA graphs as in
 # steady state.  Outputs go to tmp/prof/decbreak/TAG.{log,nsys-rep,sqlite,csv,txt}.
-# Plain decoding (TENYAK_SPEC_K=0).  `TENYAK_DEBUG=nopdl` gives the view without
+# Plain decoding (--spec-k 0).  `TENYAK_DEBUG=nopdl` gives the view without
 # programmatic dependent launch.  nsys inflates ms/step: attribution only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -31,12 +31,12 @@ fi
 (( CHUNK > LEN )) && CHUNK=$LEN
 TAG=${TAG:-$(basename "$M")-$LEN}
 OUT=tmp/prof/decbreak; mkdir -p $OUT
-BENCH=(./target/release/ctxbench "$M" --slots 1 --len "$LEN" --chunk "$CHUNK" --decode "$DECODE" --repeat 1 --warm-first)
+BENCH=(./target/release/ctxbench "$M" --slots 1 --len "$LEN" --chunk "$CHUNK" --decode "$DECODE" --repeat 1 --warm-first --spec-k 0)
 [[ -n $PROMPT ]] && BENCH+=(--prompt "$PROMPT")
 LEASE=(tools/gpu --exclusive)
 [[ -n $NEED ]] && LEASE+=(--needs-gib "$NEED")
 
-env TENYAK_SPEC_K=0 "${ENVS[@]}" "${LEASE[@]}" nsys profile --trace=cuda --cuda-graph-trace=node \
+env "${ENVS[@]}" "${LEASE[@]}" nsys profile --trace=cuda --cuda-graph-trace=node \
   --sample=none --cpuctxsw=none --force-overwrite=true -o $OUT/$TAG "${BENCH[@]}" > $OUT/$TAG.log 2>&1 \
   || { tail -20 $OUT/$TAG.log >&2; exit 1; }
 nsys export --type sqlite --force-overwrite=true -o $OUT/$TAG.sqlite $OUT/$TAG.nsys-rep > $OUT/$TAG.export.log 2>&1 || { tail -5 $OUT/$TAG.export.log >&2; exit 1; }

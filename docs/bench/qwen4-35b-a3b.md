@@ -310,8 +310,8 @@ least 8 GiB of `MemAvailable` at the minimum; "absolute max" ran but with less, 
 left to count on it.
 
 ```bash
-TENYAK_DFLASH=models/dflash2 tools/gpu --exclusive ./target/release/tenyak-serve --model models/qwen4-35b-a3b[-fp8] \
-  --listen 127.0.0.1:8123 --slots 4 --max-len L --prefix-store-dir DIR --prefix-store-gb 128 [--kv-cache-dtype fp8]
+tools/gpu --exclusive ./target/release/tenyak-serve --model models/qwen4-35b-a3b[-fp8] \
+  --drafter-dir models/dflash2 --listen 127.0.0.1:8123 --slots 4 --max-len L --prefix-store-dir DIR --prefix-store-gb 128 [--kv-cache-dtype fp8]
 ```
 
 | checkpoint | KV | `--max-len` | `memplan` planned / headroom (GiB) | min `MemAvailable` (GiB) | result |

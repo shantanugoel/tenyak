@@ -2,7 +2,7 @@
 """A/B two benchmark configurations in fresh processes, in ABBA order.
 
     tools/ab --bench multibench --model qwen_fp8 --set 1x --drafter mtp \
-        --bin target/release --a 'TENYAK_SPEC_K=0' --b '' \
+        --bin target/release --a 'TENYAK_WARM=0' --b '' \
         --expect-a SHA --expect-b SHA [--repeat 4] [--out DIR]
 
 The three modes are a null test (`--null --bin DIR`), a knob A/B
@@ -16,9 +16,10 @@ Provenance is checked on every run and before any comparison: the compared
 provenance set must not drift within an arm, the coded phase must be settled
 (`ready`, `none` or `off`), holder state must agree everywhere, `model_fingerprint`,
 `kv_dtype` and `(coded.phase, coded.matrices)` must match across arms unless
-named in `--allow-change` (`coded,model_fingerprint,kv_dtype` only), knob arms
+named in `--allow-change` (`coded,engine,model_fingerprint,kv_dtype` only), knob arms
 must report their declared differences, and each arm's `git_sha` must equal its
-`--expect-a`/`--expect-b` (with `dirty` false unless `--allow-dirty`).
+`--expect-a`/`--expect-b` (with `dirty` false unless `--allow-dirty`).  Both
+commits must take the engine flags (#121 or later).
 
 One lease covers the whole run: under `tools/gpu --exclusive` it is already
 held (the gpu, bench and quiet descriptors); otherwise this script re-executes
@@ -55,17 +56,17 @@ import time
 from collections import namedtuple
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ALLOWED_CHANGE = ("coded", "model_fingerprint", "kv_dtype")
+ALLOWED_CHANGE = ("coded", "engine", "model_fingerprint", "kv_dtype")
 KNOWN_PROVENANCE = (
     "git_sha", "dirty", "kernel_id", "numerics_epoch", "lt_table_hash",
     "model_fingerprint", "knobs", "coded", "mem_available_start_gib",
     "mem_available_min_gib", "gpu_clock_mhz", "mem_clock_mhz",
-    "cublaslt_version", "kv_dtype", "holder_mapped",
+    "cublaslt_version", "kv_dtype", "holder_mapped", "engine",
 )
 COMPARED = (
     "git_sha", "dirty", "kernel_id", "numerics_epoch", "cublaslt_version",
     "model_fingerprint", "knobs", "coded.phase", "coded.matrices", "kv_dtype",
-    "holder_mapped",
+    "holder_mapped", "engine",
 )
 UNITS = {
     ("multibench", "decode"): ("decode_tps", "tok/s", True),
@@ -251,7 +252,7 @@ def needs_gib(model):
 
 # ---- benchmark processes --------------------------------------------------
 def bench_argv(tool, bin_dir, spec):
-    """The one argv builder for every benchmark process (#121 hooks in here)."""
+    """The one argv builder for every benchmark process; `spec["flags"]` are its engine flags."""
     bin_dir = bin_dir.rstrip("/")
     if tool == "multibench":
         return [
@@ -260,6 +261,7 @@ def bench_argv(tool, bin_dir, spec):
             "--decode", str(spec["decode"]),
             "--repeat", "2",
             "--json", spec["json"],
+            *spec.get("flags", []),
         ]
     if tool == "ctxbench":
         return [
@@ -270,6 +272,7 @@ def bench_argv(tool, bin_dir, spec):
             "--repeat", "2",
             "--wait-resident",
             "--json", spec["json"],
+            *spec.get("flags", []),
         ]
     raise ValueError(f"unknown bench tool {tool!r}")
 
@@ -350,6 +353,7 @@ def snapshot(prov):
         "coded.matrices": coded.get("matrices"),
         "kv_dtype": prov.get("kv_dtype"),
         "holder_mapped": prov.get("holder_mapped"),
+        "engine": prov.get("engine"),
     }
 
 
@@ -482,6 +486,9 @@ def check_cross_arm(a_prov, b_prov, args, defaults):
     if a_prov.get("kv_dtype") != b_prov.get("kv_dtype"):
         if "kv_dtype" not in args.allow_change_fields:
             raise Refusal("kv_dtype differs between arms; pass --allow-change kv_dtype")
+    if a_prov.get("engine") != b_prov.get("engine"):
+        if "engine" not in args.allow_change_fields:
+            raise Refusal("engine differs between arms; pass --allow-change engine")
     if a_prov.get("cublaslt_version") != b_prov.get("cublaslt_version"):
         raise Refusal("cublaslt_version differs between arms")
     if args.mode == "knobs":
@@ -620,9 +627,9 @@ def run(argv=None, *, runner=None, quiet=None, gate_mod=None, root=ROOT,
         if args.drafter not in model["drafters"]:
             raise UsageError(f"model {args.model} has no drafter {args.drafter!r} (has {', '.join(model['drafters'])})")
         prompt_files = list(catalog["prompt_sets"][args.prompt_set])
-        drafter_env = dict(catalog["drafters"][args.drafter]["env"])
+        settings = dict(catalog["drafters"][args.drafter]["engine"])
     else:
-        prompt_files, drafter_env = [], {}
+        prompt_files, settings = [], {}
 
     policy = gate.load_knob_policy(root)
     # declared knob names: secrets are refused without ever echoing the name
@@ -651,6 +658,9 @@ def run(argv=None, *, runner=None, quiet=None, gate_mod=None, root=ROOT,
 
     a_sha = resolve(args.expect_a, "--expect-a")
     b_sha = resolve(args.expect_b, "--expect-b")
+    for sha in (a_sha, b_sha):
+        if not gate.gate_models.takes_engine_flags(root, sha):
+            raise Refusal(f"{sha[:9]} predates the engine flags (#121): its benches would ignore them")
     if args.mode in ("null", "knobs") and a_sha != b_sha:
         raise UsageError(f"{args.mode} runs compare one binary: --expect-a and --expect-b must name the same commit")
 
@@ -687,9 +697,10 @@ def run(argv=None, *, runner=None, quiet=None, gate_mod=None, root=ROOT,
             "model": model["path"], "prompt_files": prompt_files, "decode": args.decode,
             "length": args.length, "chunk": args.chunk, "json": os.path.join(out, f"{i + 1}-{arm}.json"),
         }
+        spec["flags"] = gate.gate_models.engine_args(settings)
         argv_run = bench_argv(args.bench, bin_dir, spec)
         try:
-            env = gate.merge_env(base_env, drafter_env, arm_knobs)
+            env = gate.merge_env(base_env, arm_knobs)
         except ValueError as x:
             raise Refusal(str(x)) from None
         res = call_runner(runner, argv_run, env)
